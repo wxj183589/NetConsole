@@ -80,6 +80,20 @@ const migrationDomainNames: Record<string, string> = {
 const importSiteId = ref('')
 const importDisplayName = ref('')
 const importTargetSiteId = ref('')
+const engineeringInspection = ref<SitePackageInspection | null>(null)
+const engineeringChecking = ref(false)
+let engineeringGeneration = 0
+watch([importPackagePath, importTargetSiteId, importMode, importDialogVisible], () => {
+  engineeringGeneration += 1
+  engineeringInspection.value = null
+  engineeringChecking.value = false
+}, { flush: 'sync' })
+const engineeringTargetMerge = computed(() => engineeringMerge.value && importMode.value === 'replace')
+const shownInspection = computed(() => engineeringTargetMerge.value
+  ? engineeringInspection.value : importInspection.value)
+const engineeringPreviewReady = computed(() => Boolean(engineeringInspection.value?.can_import
+  && engineeringInspection.value.engineering_merge?.preview_token))
+
 const importRawOnly = ref(false)
 const returnLldpPreview = computed(() => importInspection.value?.lldp_history)
 const unresolvedIdentity = computed(() => importInspection.value?.conflicts.some((item) => item.resolvable === false) ?? false)
@@ -929,24 +943,35 @@ async function executeImport(): Promise<void> {
     ElMessage.warning('请选择要替换的局点')
     return
   }
-  if (mode === 'replace' && engineeringMerge.value) {
-    if (!importTargetSiteId.value) return
+  if (engineeringTargetMerge.value) {
+    if (!importTargetSiteId.value || engineeringChecking.value || engineeringInspection.value?.can_import === false) return
+    const generation = engineeringGeneration
+    const isCurrent = () => panelMounted && importDialogVisible.value && generation === engineeringGeneration
+    const previousToken = engineeringInspection.value?.engineering_merge?.preview_token
+    engineeringChecking.value = true
+    engineeringInspection.value = null
     try {
       const current = await inspectSitePackage(importPackagePath.value, importTargetSiteId.value)
-      importInspection.value = current
-      if (!current.can_import || !current.engineering_merge) return
+      if (!isCurrent()) return
+      if (current.package_id !== inspected.package_id || current.site_uuid !== inspected.site_uuid
+          || current.package_type !== inspected.package_type) {
+        throw new Error('所选数据包已变化，请重新打开预检')
+      }
+      engineeringInspection.value = current
       const preview = current.engineering_merge
-      if (inspected.engineering_merge?.preview_token !== preview.preview_token) return
-      engineeringPreviewToken = preview.preview_token
+      if (!current.can_import || !preview?.preview_token || previousToken !== preview.preview_token) return
       const confirmed = await confirmAction({
         type: 'DANGER', title: '确认合并 AP 工程资料',
         message: `新增 ${preview.inserts} 条，更新 ${preview.updates} 条，新增文件 ${preview.new_files || 0} 个，待匹配设备 ${preview.unmatched_ap_refs.length} 台。`,
         confirmText: '确认合并',
       })
-      if (!confirmed) return
+      if (!confirmed || !isCurrent() || busy.value) return
+      engineeringPreviewToken = preview.preview_token
     } catch (cause) {
-      showError(cause, '工程迁移预览失败')
+      if (isCurrent()) showError(cause, '工程迁移预览失败')
       return
+    } finally {
+      if (isCurrent()) engineeringChecking.value = false
     }
   } else if (mode === 'replace') {
     const target = sites.value.find((site) => site.site_id === importTargetSiteId.value)
@@ -1438,7 +1463,7 @@ function displayValue(value: unknown): string { if (value === null || value === 
           <span><strong>{{ importInspection.ap_design_engineering.counts.rail_ap_design_point_identity || 0 }}</strong> 设计点位身份</span>
           <span><strong>{{ importInspection.ap_design_engineering.counts.rail_ap_design_association || 0 }}</strong> 设备关联记录</span>
         </div>
-        <el-alert v-if="importInspection.engineering_conflict_reason" type="error" :title="importInspection.engineering_conflict_reason" :closable="false" />
+        <el-alert v-if="shownInspection?.engineering_conflict_reason" type="error" :title="shownInspection.engineering_conflict_reason" :closable="false" />
         <p v-if="importInspection.app_version">来源版本 {{ importInspection.app_version }}</p>
         <p v-if="importInspection.included_domains?.length">
           {{ importInspection.included_domains.map((domain) => migrationDomainNames[domain] || domain).join(' · ') }}
@@ -1451,17 +1476,17 @@ function displayValue(value: unknown): string { if (value === null || value === 
             <template v-else>{{ file.file_name || '外部图纸引用' }} · {{ ({ included: '随包迁移', missing: '源文件缺失', external: '需重新配置' })[file.status] }}</template>
           </li>
         </ul>
-        <div v-if="importInspection.engineering_merge" class="preflight-grid">
-          <span><strong>{{ importInspection.engineering_merge.inserts }}</strong> 新增</span>
-          <span><strong>{{ importInspection.engineering_merge.updates }}</strong> 更新</span>
-          <span v-if="importInspection.engineering_merge.new_files"><strong>{{ importInspection.engineering_merge.new_files }}</strong> 新增文件</span>
-          <span><strong>{{ importInspection.engineering_merge.conflicts.length }}</strong> 冲突</span>
-          <span><strong>{{ importInspection.engineering_merge.unmatched_ap_refs.length }}</strong> 待匹配设备</span>
+        <div v-if="shownInspection?.engineering_merge" class="preflight-grid">
+          <span><strong>{{ shownInspection.engineering_merge.inserts }}</strong> 新增</span>
+          <span><strong>{{ shownInspection.engineering_merge.updates }}</strong> 更新</span>
+          <span v-if="shownInspection?.engineering_merge.new_files"><strong>{{ shownInspection.engineering_merge.new_files }}</strong> 新增文件</span>
+          <span><strong>{{ shownInspection.engineering_merge.conflicts.length }}</strong> 冲突</span>
+          <span><strong>{{ shownInspection.engineering_merge.unmatched_ap_refs.length }}</strong> 待匹配设备</span>
         </div>
-        <ul v-if="importInspection.engineering_merge?.conflicts.length">
-          <li v-for="(reason, index) in importInspection.engineering_merge.conflicts" :key="index">{{ reason }}</li>
+        <ul v-if="shownInspection?.engineering_merge?.conflicts.length">
+          <li v-for="(reason, index) in shownInspection.engineering_merge.conflicts" :key="index">{{ reason }}</li>
         </ul>
-        <details v-for="publication in importInspection.engineering_merge?.publications" :key="publication.project_id">
+        <details v-for="publication in shownInspection?.engineering_merge?.publications" :key="publication.project_id">
           <summary>{{ publication.before_version }} → {{ publication.after_version }}（{{ publication.points.length }} 点）</summary>
           <ul><li v-for="point in publication.points" :key="point.point_id">
             {{ point.code || point.point_id }} · {{ ({ added: '新增', removed: '移除', changed: '变更' })[point.kind] || point.kind }}
@@ -1482,7 +1507,7 @@ function displayValue(value: unknown): string { if (value === null || value === 
         <div v-if="importInspection.package_type !== 'collection_return'" class="import-options">
           <el-radio-group v-model="importMode">
             <el-radio-button value="new">恢复为新局点</el-radio-button>
-            <el-radio-button value="replace">{{ engineeringMerge ? '合并至现有局点' : '替换现有局点' }}</el-radio-button>
+            <el-radio-button value="replace" data-testid="package-replace-mode">{{ engineeringMerge ? '合并至现有局点' : '替换现有局点' }}</el-radio-button>
           </el-radio-group>
           <el-form label-position="top">
             <template v-if="importMode === 'new'">
@@ -1491,7 +1516,7 @@ function displayValue(value: unknown): string { if (value === null || value === 
             </template>
             <template v-else>
               <el-form-item :label="engineeringMerge ? '合并目标' : '替换目标'">
-                <el-select v-model="importTargetSiteId" class="full-width" @change="engineeringMerge && (importInspection.can_import = true)">
+                <el-select v-model="importTargetSiteId" class="full-width" data-testid="package-merge-target" :teleported="false">
                   <el-option v-for="site in sites" :key="site.site_id" :label="site.display_name" :value="site.site_id" />
                 </el-select>
               </el-form-item>
@@ -1550,8 +1575,8 @@ function displayValue(value: unknown): string { if (value === null || value === 
       <template #footer>
         <el-button @click="importDialogVisible = false">取消</el-button>
         <el-button v-if="verifiedReturnMode" data-testid="return-submit" type="primary" :loading="busy || returnConfirming" :disabled="!verifiedReturnPreview || !importInspection?.can_import || !returnReadyToInspect || importIdentityBlocked || busy || returnPicking || returnInspecting || returnConfirming" @click="executeImport">导入已核验回传</el-button>
-        <el-button v-else type="primary" :loading="busy" :disabled="!importInspection?.can_import || importIdentityBlocked" @click="executeImport">
-          {{ engineeringMerge && importMode === 'replace' ? (importInspection?.engineering_merge ? '确认合并…' : '预览工程变更') : '导入并合并' }}
+        <el-button v-else data-testid="package-import-submit" type="primary" :loading="busy || engineeringChecking" :disabled="!importInspection?.can_import || importIdentityBlocked || (engineeringTargetMerge && (!importTargetSiteId || engineeringChecking || engineeringInspection?.can_import === false))" @click="executeImport">
+          {{ engineeringTargetMerge ? (engineeringPreviewReady ? '确认合并…' : '预览工程变更') : '导入并合并' }}
         </el-button>
       </template>
     </el-dialog>

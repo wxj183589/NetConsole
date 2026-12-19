@@ -503,6 +503,78 @@ describe('SiteStoragePanel', () => {
     expect(wrapper.get('[data-testid="lightweight-merge-contract"]').text()).toContain('未随包携带的本地记录会保留')
   })
 
+  it('binds lightweight engineering previews and confirmation to the current target', async () => {
+    const path = '/isolated/lightweight.zip'
+    const source: api.SitePackageInspection = {
+      site_id: 'source', site_uuid: 'stable-site', site_name: '来源',
+      package_type: 'lightweight', package_profile: 'lightweight', package_id: 'package-lightweight',
+      base_revision: 1, file_count: 8, conflict_count: 0, conflicts: [], invalid_count: 0,
+      estimated_additional_bytes: 4096, can_import: true, contains_credentials: false,
+      credentials_encrypted: false, encrypted: false, credential_reentry_count: 0,
+      ap_design_engineering: { schema_version: 3, counts: {} },
+    }
+    const reason = '同一稳定设备 UUID 在两端的本地编号不同，已阻止覆盖或自动换号'
+    const merge = { inserts: 1, updates: 0, conflicts: [], unmatched_ap_refs: [], publications: [], preview_token: 'alpha-token' }
+    const alpha = { ...source, engineering_merge: merge }
+    const beta = { ...source, can_import: false, engineering_conflict_reason: reason,
+      engineering_merge: { ...merge, conflicts: [reason], preview_token: 'beta-token',
+        device_conflict_counts: { DEVICE_STABLE_UUID_DIFFERENT_LOCAL_ID: 1 } } }
+    let finishAlpha!: (response: api.SitePackageInspection) => void
+    let accept!: () => void
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockImplementationOnce(() => new Promise(resolve => { accept = () => resolve('confirm' as never) }))
+    vi.mocked(api.inspectSitePackage).mockResolvedValueOnce(source)
+      .mockImplementationOnce(() => new Promise(resolve => { finishAlpha = resolve }))
+      .mockResolvedValueOnce(beta).mockResolvedValue(alpha)
+    vi.mocked(api.listSites).mockResolvedValue([
+      site({site_id:'alpha', display_name:'接收甲'}), site({site_id:'beta', display_name:'接收乙', active:false}),
+    ])
+    adapter.selectSitePackage.mockResolvedValueOnce({ cancelled: false, path } as never)
+    const wrapper = mountPanel()
+    const submit = () => wrapper.get('[data-testid="package-import-submit"]')
+    const select = async (label: string) => {
+      await wrapper.get('[data-testid="package-merge-target"] .el-select__wrapper').trigger('click')
+      await flushPromises()
+      const option = wrapper.findAll('.el-select-dropdown__item').find(item => item.text() === label)
+      expect(option).toBeDefined()
+      await option!.trigger('click')
+      await flushPromises()
+    }
+    await flushPromises()
+    await wrapper.get('[data-testid="import-site"]').trigger('click')
+    await flushPromises()
+    await wrapper.get('[data-testid="package-replace-mode"] input').setValue(true)
+    expect(submit().text()).toBe('预览工程变更')
+    await submit().trigger('click')
+    expect(api.inspectSitePackage).toHaveBeenLastCalledWith(path, 'alpha')
+    await select('接收乙')
+    expect(submit().text()).toBe('预览工程变更')
+    await submit().trigger('click')
+    await flushPromises()
+    expect(api.inspectSitePackage).toHaveBeenLastCalledWith(path, 'beta')
+    expect(wrapper.text()).toContain(reason)
+    expect(submit().attributes('disabled')).toBeDefined()
+    finishAlpha(alpha)
+    await flushPromises()
+    expect(wrapper.text()).toContain(reason)
+    expect(submit().attributes('disabled')).toBeDefined()
+    expect(api.importSite).not.toHaveBeenCalled()
+    await select('接收甲')
+    expect(wrapper.text()).not.toContain(reason)
+    expect(submit().text()).toBe('预览工程变更')
+    await submit().trigger('click')
+    await flushPromises()
+    expect(submit().text()).toBe('确认合并…')
+    expect(confirm).not.toHaveBeenCalled()
+    await submit().trigger('click')
+    await flushPromises()
+    expect(confirm).toHaveBeenCalledOnce()
+    await select('接收乙')
+    accept()
+    await flushPromises()
+    expect(submit().text()).toBe('预览工程变更')
+    expect(api.importSite).not.toHaveBeenCalled()
+  })
+
   it('describes portable credentials in the unified lightweight package', async () => {
     const passwordPrompt = vi.spyOn(ElMessageBox, 'prompt')
     adapter.selectSitePackage.mockResolvedValueOnce({ cancelled: false, path: 'C:\\packages\\lightweight.zip' } as never)

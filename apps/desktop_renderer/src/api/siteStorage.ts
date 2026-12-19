@@ -186,7 +186,7 @@ export interface SitePackageInspection {
   engineering_conflict_reason?: string
   engineering_merge?: {
     inserts: number; updates: number; conflicts: string[]; unmatched_ap_refs: string[]; preview_token: string; new_files?: number
-    device_conflict_counts?: Partial<Record<'DEVICE_LOCAL_ID_COLLISION' | 'DEVICE_STABLE_UUID_CONTENT_CONFLICT', number>>
+    device_conflict_counts?: Partial<Record<'DEVICE_LOCAL_ID_COLLISION' | 'DEVICE_STABLE_UUID_CONTENT_CONFLICT' | 'DEVICE_STABLE_UUID_DIFFERENT_LOCAL_ID', number>>
     publications: { project_id: string; before_version: string; after_version: string; points: {
       point_id: string; code?: string; kind: string; fields: Record<string, [unknown, unknown]>
     }[] }[]
