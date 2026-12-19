@@ -1147,12 +1147,7 @@ def build_trackside_ap_business_rows(
         switch_optical_history_rows or []
     )
     lldp_indexes = {
-        device_uuid: _latest_rows_by_normalized_interface(
-            deduplicate_lldp_snapshot_rows(
-                select_latest_lldp_snapshot_rows(rows)
-            ),
-            "local_interface",
-        )
+        device_uuid: _trackside_current_lldp_ports(rows)
         for device_uuid, rows in (lldp_by_device or {}).items()
     }
     fit_ap_optical_rows = merge_fit_ap_rows_by_identity(fit_ap_optical_rows)
@@ -1263,7 +1258,7 @@ def build_trackside_ap_business_rows(
         device_mac = normalize_mac_key(device.mac_address)
         unique_switch_mac = bool(device_mac and switch_uuids_by_mac.get(device_mac) == {device_uuid})
         optical_index = optical_indexes.get(device_uuid, {})
-        lldp_index = lldp_indexes.get(device_uuid, {})
+        lldp_index, lldp_conflicts = lldp_indexes.get(device_uuid, ({}, set()))
         for interface in interfaces_by_device.get(device_uuid, []):
             matched, match_source = is_trackside_ap_interface(device, interface, trackside_ap_plan)
             if not matched:
@@ -1295,6 +1290,7 @@ def build_trackside_ap_business_rows(
                 optical_data_status = "stale"
             optical = stored_optical if optical_data_status == "current" else {}
             lldp = lldp_index.get(normalized_interface, {})
+            lldp_conflict = normalized_interface in lldp_conflicts
             interface_resource = None
             if lldp:
                 # Diagnostic only when a current switch LLDP observation exists.
@@ -1333,11 +1329,15 @@ def build_trackside_ap_business_rows(
                 ap_match_source,
                 ap_match_confidence,
                 lldp_match_status,
-            ) = _match_fit_ap_resource_from_lldp(
-                lldp,
-                fit_ap_resources_by_ip,
-                fit_ap_resources_by_mac,
-                fit_ap_resources_by_name,
+            ) = (
+                (None, "LLDP_MAC", 0, "AMBIGUOUS")
+                if lldp_conflict
+                else _match_fit_ap_resource_from_lldp(
+                    lldp,
+                    fit_ap_resources_by_ip,
+                    fit_ap_resources_by_mac,
+                    fit_ap_resources_by_name,
+                )
             )
             # Keep the previous link as diagnostic evidence, never as identity
             # for a port with a current observation awaiting FIT-AP discovery.
@@ -1700,7 +1700,7 @@ def build_trackside_ap_business_rows(
                     "ap_match_source": ap_match_source,
                     "ap_match_confidence": ap_match_confidence,
                     "lldp_match_status": lldp_match_status,
-                    "lldp_observed_neighbor_mac": format_mac(
+                    "lldp_observed_neighbor_mac": "" if lldp_conflict else format_mac(
                         lldp.get("neighbor_mac") or lldp.get("chassis_id")
                     ),
                     "has_current_lldp": bool(lldp),
@@ -1742,7 +1742,7 @@ def build_trackside_ap_business_rows(
                     row["lldp_match_status"] = "LLDP_EXACT_MATCH_PENDING"
                 else:
                     row["lldp_match_status"] = "NO_CURRENT_EVIDENCE"
-            row["lldp_history_status"] = classify_lldp_history_status(
+            row["lldp_history_status"] = "current_conflict" if lldp_conflict else classify_lldp_history_status(
                 [lldp] if lldp else [],
                 [historical_lldp] if historical_lldp else [],
             )
@@ -1824,6 +1824,22 @@ def _latest_rows_by_normalized_interface(rows: list[dict[str, object | None]], f
         if existing is None or _fact_prefer_score(row) >= _fact_prefer_score(existing):
             latest[key] = row
     return latest
+
+
+def _trackside_current_lldp_ports(
+    rows: Sequence[Mapping[str, object | None]],
+) -> tuple[dict[str, dict[str, object | None]], set[str]]:
+    current = deduplicate_lldp_snapshot_rows(select_latest_lldp_snapshot_rows(rows))
+    macs_by_port: dict[str, set[str]] = {}
+    for row in current:
+        if row.get("neighbor_present") in (0, "0"):
+            continue
+        port = normalize_interface_name(row.get("local_interface")).casefold()
+        mac = normalize_mac_key(row.get("neighbor_mac") or row.get("chassis_id"))
+        if port and mac:
+            macs_by_port.setdefault(port, set()).add(mac)
+    conflicts = {port for port, macs in macs_by_port.items() if len(macs) > 1}
+    return _latest_rows_by_normalized_interface(current, "local_interface"), conflicts
 
 
 def _build_historical_lldp_index(

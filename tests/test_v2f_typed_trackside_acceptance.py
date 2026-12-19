@@ -468,6 +468,63 @@ def test_trackside_ap_sample_freshness_uses_dom_time_not_business_update(tmp_pat
     assert (row["ap_name"] in abnormal_aps) is (sample_age == "fresh")
 
 
+@pytest.mark.parametrize(("neighbors", "older_second"), [
+    (("ap1", "ap2"), False), (("ap2", "ap1"), False), (("ap1", "ap1"), False),
+    (("ap1", "ap2"), True),
+])
+def test_trackside_first_multi_neighbor_snapshot_does_not_choose_ap_by_row_order(tmp_path, neighbors, older_second):
+    paths = PathResolver(app_root=tmp_path, data_root=tmp_path / "data")
+    keys = seed(paths)
+    switch_uuid = keys["f21-main"]
+    db = Database(paths.site_db_path(SITE))
+    facts = DeviceFactRepository(db)
+    sample = datetime.fromisoformat(facts._now()) + timedelta(seconds=2)
+    facts.replace_lldp_neighbors(switch_uuid, [{
+        "local_interface": "XGE1/0/1",
+        "neighbor_mac": {"ap1": "0200-0000-2101", "ap2": "0200-0000-2102"}[ap],
+        "neighbor_interface": f"GE1/0/{index}",
+        "chassis_id": {"ap1": "0200-0000-2101", "ap2": "0200-0000-2102"}[ap],
+        "collect_run_uuid": "f21-older-lldp" if older_second and index == 2 else "f21-one-lldp-snapshot",
+        "collected_at": (sample - timedelta(minutes=1 if older_second and index == 2 else 0)).isoformat(),
+    } for index, ap in enumerate(neighbors, 1)], preserve_existing=False, complete_snapshot=True)
+    persisted = facts.list_lldp_neighbors(switch_uuid)
+    selected_batch = [row for row in persisted if row["collect_run_uuid"] == "f21-one-lldp-snapshot"]
+    assert {row["neighbor_mac"] for row in selected_batch} == (
+        {"0200-0000-2101"} if older_second or neighbors[0] == neighbors[1]
+        else {"0200-0000-2101", "0200-0000-2102"}
+    ), [(row["collect_run_uuid"], row["neighbor_mac"], row["neighbor_interface"], row["neighbor_present"]) for row in persisted]
+    app = create_app(
+        RuntimeMode.TEST, paths=paths, agent_service=_NoopAsyncService(),
+        traffic_service=_NoopAsyncService(), frontend_dist=tmp_path / "absent",
+    )
+    export_rows = neighbors == ("ap1", "ap2") and not older_second
+    if export_rows:
+        export = FakeExportProcessAdapter(app.state.task_service)
+        app.state.rail_transit_web_application_service = RailTransitWebApplicationService(
+            paths, app.state.task_service, process_adapter=FakeLocalProcessAdapter(app.state.task_service),
+            export_adapter=export,
+        )
+        for feature in ("capability.trackside_ap.export", "capability.rail_transit.task_control"):
+            _enable_feature(app, feature)
+    _enable_feature(app, "module.trackside_ap")
+    with TestClient(app) as client:
+        page = _response(client.get(BUSINESS + "/rows", params={"expected_site": SITE}))
+        if export_rows:
+            workbook = current_workbook(client, app, export)
+            assert len(workbook["轨旁AP业务"][0]) == 12
+    row = next(row for row in page["items"] if row["switch_device_uuid"] == switch_uuid)
+    if neighbors[0] != neighbors[1] and not older_second:
+        assert row["lldp_match_status"] == "AMBIGUOUS"
+        assert row["lldp_history_status"] == "current_conflict"
+        assert not row["lldp_observed_neighbor_mac"] and row["identity_match_status"] != "matched"
+        assert not row["ap_uuid"] and not row["ap_mac"] and not row["ap_optical"]["rx_power"]
+        assert row["effective_station_id"] == "f21-main"
+        assert page["optical_abnormal_count"] == 0
+    else:
+        assert row["lldp_match_status"] == "MATCHED" and row["ap_uuid"] == "F21-AP-1"
+        assert row["ap_optical"]["rx_power"] == "-22.50"
+
+
 @pytest.mark.parametrize("evidence", [
     "other_switch", "unlocated", "multiple_aps", "exact_switch", "unique_name", "current_lldp",
     "other_phase", "out_of_work_scope",
