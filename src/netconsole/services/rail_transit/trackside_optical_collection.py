@@ -2146,11 +2146,13 @@ def _persist_result(
                 )
                 modules = [{**row, **metadata} for row in diagnostics]
             else:
+                # Preserve the command-response observation time on each new DOM row.
+                # Write time still advances independently as updated_at.
                 modules = merge_existing_optical_modules(
                     existing,
                     diagnostics,
                     [],
-                    metadata,
+                    {key: value for key, value in metadata.items() if key != "collected_at"},
                 )
             fact_repository.replace_optical_modules(device_uuid, modules)
         if result.lldp_rows:
@@ -2197,7 +2199,13 @@ def _result_row(
     *,
     raw_log_path: str = "",
 ) -> dict[str, object | None]:
-    collected_at = _now()
+    updated_at = _now()
+    if target.device.vendor_key == "h3c":
+        collected_at = parsed.get("collected_at")
+        if not collected_at:
+            raise ValueError("H3C optical observation is missing its response time")
+    else:
+        collected_at = updated_at
     if target.device.vendor_key == "zte":
         parsed = normalize_zte_optical_record(parsed)
         collector_status = str(parsed.get("status") or "").strip().casefold()
@@ -2238,7 +2246,7 @@ def _result_row(
         "collection_status": "success",
         "tx_status": "unknown",
         "collected_at": collected_at,
-        "updated_at": collected_at,
+        "updated_at": updated_at,
         "raw_log_path": raw_log_path,
     }
 

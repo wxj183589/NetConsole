@@ -643,3 +643,61 @@ def test_optical_uuid_index_is_experimental_and_preserves_complete_query(tmp_pat
         assert measure()[:2] == before[:2]
     print("index-experiment", before[2], index_only[2], after[2], "create_ms", round(elapsed, 3),
           "allocated_growth_bytes", (after_pages - before_pages) * page_size)
+
+
+def test_registered_h3c_optical_failure_retry_preserves_raw_and_sample_time(tmp_path, monkeypatch):
+    import os
+    from pathlib import Path
+    from tempfile import TemporaryDirectory
+
+    from netconsole.services.h3c_command_journal import IsolatedH3CJournal
+
+    if os.name != "posix":
+        pytest.skip("isolated H3C journal requires POSIX directory fsync")
+    paths, db, connections = _setup(tmp_path, monkeypatch, count=1)
+    original_send = _SimulatedCli.send_command
+    fail_switch_lldp = True
+    write_time = "2026-12-19T18:00:00+00:00"
+
+    def send_with_fault(self, command, **kwargs):
+        if fail_switch_lldp and self.host == SWITCH_HOST and command == "display lldp neighbor-information list":
+            raise ConnectionError("synthetic LLDP failure after confirmed DOM")
+        return original_send(self, command, **kwargs)
+
+    monkeypatch.setattr(_SimulatedCli, "send_command", send_with_fault)
+    monkeypatch.setattr(collector, "_now", lambda: write_time)
+
+    with TemporaryDirectory(prefix="nc-g05b-h3c-", dir="/tmp") as root, _client(paths, tmp_path) as client:
+        journal = IsolatedH3CJournal(Path(root))
+        monkeypatch.setattr(collector, "isolated_factory_from_environment", lambda *_: journal.bind)
+
+        failed = _run(paths, db, "failed-after-dom")
+        assert (failed["switch_success_count"], failed["switch_failed_count"]) == (0, 1)
+        first_session = failed["session_id"]
+        first_dom = journal.read(SITE, first_session, SWITCH_ID, 3)
+        first_lldp = journal.read(SITE, first_session, SWITCH_ID, 4)
+        assert first_dom.selector == "optical"
+        assert first_dom.text and "-6.10" in first_dom.text
+        assert first_lldp.failure_type == "ConnectionError" and first_lldp.text is None
+        first_row, = _readback(client)["items"]
+        assert not first_row["switch_optical"]["rx_power"]
+        assert not first_row["switch_optical"]["collected_at"]
+        assert not first_row["switch_optical_updated_at"]
+
+        fail_switch_lldp = False
+        retried = _run(paths, db, "retried")
+        assert (retried["switch_success_count"], retried["switch_failed_count"]) == (1, 0)
+        second_session = retried["session_id"]
+        assert second_session != first_session
+        second_dom = journal.read(SITE, second_session, SWITCH_ID, 3)
+        assert second_dom.text == first_dom.text
+        assert journal.read(SITE, first_session, SWITCH_ID, 3) == first_dom
+        assert journal.read(SITE, first_session, SWITCH_ID, 4) == first_lldp
+
+        row, = _readback(client)["items"]
+        assert row["switch_optical"]["rx_power"] == "-6.10"
+        assert row["switch_optical_updated_at"] == write_time
+        assert row["switch_optical"]["collected_at"] == second_dom.observed_at_utc
+        assert row["local_sample_time"] == second_dom.observed_at_utc
+        assert row["switch_optical_updated_at"] != row["switch_optical"]["collected_at"]
+    assert all(connection.disconnected for connection in connections)

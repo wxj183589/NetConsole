@@ -522,6 +522,7 @@ class H3CTracksideSwitchAdapter(TracksideSwitchAdapter):
             "optical": "display transceiver diagnosis interface",
             "lldp": "display lldp neighbor-information list",
         }
+        optical_received_at = ""
         for ordinal, (selector, command) in enumerate(commands.items(), 1):
             if response_sink is None:
                 command_result = self._execute(connection, command, cancel_check)
@@ -539,19 +540,24 @@ class H3CTracksideSwitchAdapter(TracksideSwitchAdapter):
                         None, None, type(exc).__name__,
                     ))
                     raise
+            observed_at = datetime.now(timezone.utc).isoformat()
+            if response_sink is not None:
                 # No cancellation, parser, or next command between reception and acknowledgement.
                 response_sink(CommandObservation(
-                    ordinal, selector, command, datetime.now(timezone.utc).isoformat(),
+                    ordinal, selector, command, observed_at,
                     command_result.raw_output, command_result.page_count, None,
                 ))
                 if cancel_check and cancel_check():
                     raise CommandCancelled("设备命令已取消")
+            if selector == "optical":
+                optical_received_at = observed_at
             result.raw_outputs[selector] = command_result.raw_output
             result.command_pages[selector] = command_result.page_count
         result.interfaces = parse_h3c_interfaces(result.raw_outputs["interfaces"])
-        result.optical_modules = parse_transceiver_diagnosis(
-            result.raw_outputs["optical"]
-        )
+        result.optical_modules = [
+            {**row, "collected_at": optical_received_at}
+            for row in parse_transceiver_diagnosis(result.raw_outputs["optical"])
+        ]
         result.lldp_neighbors = parse_lldp_neighbors(result.raw_outputs["lldp"])
         result.lldp_status = "OK" if result.lldp_neighbors else "NO_NEIGHBOR"
         self._write_artifacts(artifact_dir, result, commands)
