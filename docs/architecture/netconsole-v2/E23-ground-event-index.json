@@ -1,0 +1,58 @@
+{
+  "rows": 120000,
+  "sqlite": "3.46.1",
+  "rounds_per_arm": 12,
+  "baseline_bytes": 18649088,
+  "candidate_bytes": 23347200,
+  "index_and_statistics_ms": 96.05,
+  "query_service": {
+    "narrow-one": {
+      "events": 36,
+      "response_sha256": "7d977683eec28b814cc1d47cf4813646afa0eeb408cf5f7aa503098f3954250d",
+      "baseline": {
+        "p50_ms": 1.374,
+        "p95_ms": 1.557
+      },
+      "candidate": {
+        "p50_ms": 0.276,
+        "p95_ms": 0.347
+      }
+    },
+    "wide-one": {
+      "events": 360,
+      "response_sha256": "96487d385b15d83168b3e9a1279ec607a0757710e967de0526a04d66328cbf16",
+      "baseline": {
+        "p50_ms": 13.611,
+        "p95_ms": 13.829
+      },
+      "candidate": {
+        "p50_ms": 1.991,
+        "p95_ms": 2.581
+      }
+    },
+    "narrow-all": {
+      "events": 1000,
+      "response_sha256": "54f718067569dd9de6afbe589084a013997bc078d2b5ece2f6ebd85bfc5be3c5",
+      "baseline": {
+        "p50_ms": 8.893,
+        "p95_ms": 10.713
+      },
+      "candidate": {
+        "p50_ms": 8.996,
+        "p95_ms": 37.303
+      }
+    },
+    "wide-all": {
+      "events": 1000,
+      "response_sha256": "46e9a9c83061a6b5ca17c47c7dc1f29ddd85e3819d9b37c2d73cc24070ac3088",
+      "baseline": {
+        "p50_ms": 45.959,
+        "p95_ms": 60.167
+      },
+      "candidate": {
+        "p50_ms": 46.424,
+        "p95_ms": 56.854
+      }
+    }
+  }
+}
