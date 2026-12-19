@@ -3517,17 +3517,20 @@ def test_saved_threshold_invalidates_trackside_snapshot_without_rewriting_histor
 
 
 @pytest.mark.parametrize(
-    ("ap_delta_microseconds", "expected_calculation"),
+    ("ap_delta_microseconds", "switch_format", "expected_calculation"),
     [
-        (None, "REMOTE_DOM_UNAVAILABLE"),
-        (120_000_000, "CALCULATED"),
-        (1_799_999_999, "CALCULATED"),
-        (1_800_000_000, "CALCULATED"),
-        (1_800_000_001, "STALE_SAMPLE"),
+        (None, "full", "REMOTE_DOM_UNAVAILABLE"),
+        (120_000_000, "full", "CALCULATED"),
+        (1_799_999_999, "full", "CALCULATED"),
+        (1_800_000_000, "full", "CALCULATED"),
+        (1_800_000_001, "full", "STALE_SAMPLE"),
+        (0, "date_only", "STALE_SAMPLE"),
+        (0, "hour_only", "STALE_SAMPLE"),
+        (0, "midnight", "CALCULATED"),
     ],
 )
 def test_trackside_rows_http_keeps_each_dom_time_separate_from_updates(
-    tmp_path, ap_delta_microseconds, expected_calculation,
+    tmp_path, ap_delta_microseconds, switch_format, expected_calculation,
 ):
     from datetime import datetime, timedelta, timezone
 
@@ -3542,7 +3545,15 @@ def test_trackside_rows_http_keeps_each_dom_time_separate_from_updates(
     )
     switch_uuid = str(switch.device_uuid)
     stamp = datetime.now(timezone.utc).replace(microsecond=0)
-    switch_time = (stamp - timedelta(minutes=10)).isoformat()
+    if switch_format in {"date_only", "hour_only", "midnight"}:
+        # Pin to the same future midnight as the AP sample so day precision
+        # cannot pass only because its invented precision lies within 30 min.
+        stamp = (stamp + timedelta(days=1)).replace(hour=0, minute=10, second=0)
+    actual_switch_time = stamp - timedelta(minutes=10)
+    switch_time = {
+        "date_only": actual_switch_time.date().isoformat(),
+        "hour_only": actual_switch_time.isoformat(timespec="hours"),
+    }.get(switch_format, actual_switch_time.isoformat())
     ap_has_dom = ap_delta_microseconds is not None
     ap_time = (
         stamp - timedelta(minutes=10, microseconds=ap_delta_microseconds or 0)
@@ -3582,6 +3593,7 @@ def test_trackside_rows_http_keeps_each_dom_time_separate_from_updates(
     assert response.status_code == 200, response.text
     assert len(response.json()["items"]) == 1, response.text
     row, = response.json()["items"]
+    assert row["updated_at"] == write_time
     assert row["switch_interface_updated_at"] == write_time
     assert row["switch_optical_updated_at"] == write_time
     assert row["switch_optical"]["collected_at"] == switch_time
@@ -3589,7 +3601,9 @@ def test_trackside_rows_http_keeps_each_dom_time_separate_from_updates(
     assert row["ap_optical"]["collected_at"] == (ap_time if ap_has_dom else "")
     assert row["ap_optical"]["rx_power"] == ("-12.21" if ap_has_dom else "")
     assert row["calculation_status"] == expected_calculation
-    if ap_has_dom:
+    if switch_format in {"date_only", "hour_only"}:
+        assert row["sample_time_delta_seconds"] is None
+    elif ap_has_dom:
         assert row["sample_time_delta_seconds"] == ap_delta_microseconds // 1_000_000
     if expected_calculation == "CALCULATED":
         assert row["forward_loss_db"] == pytest.approx(9.96)

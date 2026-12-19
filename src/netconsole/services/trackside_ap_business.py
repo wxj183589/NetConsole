@@ -3843,8 +3843,8 @@ def _build_bidirectional_attenuation(
             calculation_reason="对端关系缺少可靠 LLDP 或人工绑定证据",
         )
         return result
-    local_time = _parse_sample_time(local_sample_time)
-    remote_time = _parse_sample_time(remote_sample_time)
+    local_time = _parse_sample_time(local_sample_time, require_minute=True)
+    remote_time = _parse_sample_time(remote_sample_time, require_minute=True)
     if local_time is None or remote_time is None:
         result.update(
             calculation_status="STALE_SAMPLE",
@@ -3874,9 +3874,13 @@ def _reasonable_power(value: object) -> float | None:
     return parsed if parsed is not None and -50.0 <= parsed <= 20.0 else None
 
 
-def _parse_sample_time(value: object) -> datetime | None:
+def _parse_sample_time(value: object, *, require_minute: bool = False) -> datetime | None:
     text = str(value or "").strip()
     if not text:
+        return None
+    # fromisoformat fills omitted clock fields; do not invent midnight or
+    # the start of an hour when comparing two physical DOM samples.
+    if require_minute and not re.search(r"[Tt ]\d{2}:?\d{2}", text):
         return None
     try:
         parsed = datetime.fromisoformat(text.replace("Z", "+00:00"))
