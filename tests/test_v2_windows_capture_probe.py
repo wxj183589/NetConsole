@@ -146,6 +146,18 @@ def test_private_windows_capture_checks_same_handle_owner_dacl(tmp_path, monkeyp
     with probe.probe_private_windows_capture(root, scope, leaf="1.raw") as result:
         assert result.volume and result.leaf_id and result.leaf_id != result.stream_id
 
+    with probe.open_private_windows_test_raw(root, scope) as writer:
+        assert writer.read() == b"synthetic and never read by the ACL probe"
+        assert writer.write(b"-appended") == len(b"-appended")
+        os.fsync(writer.fileno())
+        with pytest.raises(OSError) as busy:
+            with probe.open_private_windows_test_raw(root, scope):
+                pytest.fail("a second writer obtained the same Raw object")
+        assert busy.value.winerror == 32
+    assert leaf.read_bytes().endswith(b"-appended")
+    with probe.open_private_windows_test_raw(root, scope) as reopened:
+        assert reopened.read().endswith(b"-appended")
+
     set_fixture_acl(leaf, wide=True)
     with pytest.raises(ValueError, match="unrelated identity"):
         with probe.probe_private_windows_capture(root, scope, leaf="1.raw"):

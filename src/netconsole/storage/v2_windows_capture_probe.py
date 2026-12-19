@@ -12,7 +12,7 @@ from contextlib import ExitStack, contextmanager
 from ctypes import wintypes
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Iterator
+from typing import BinaryIO, Iterator
 
 from netconsole.core.runtime_environment import repository_workspace_root, runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
@@ -120,8 +120,11 @@ class _Win32:
 
     def open_checked(
         self, path: Path, stack: ExitStack, *, directory: bool, read_control: bool = False,
+        raw_writer: bool = False,
     ) -> tuple[int, _FileId]:
-        access = _FILE_READ_ATTRIBUTES | (_FILE_LIST_DIRECTORY if directory else 0)
+        if directory and raw_writer:
+            raise ValueError("a capture writer requires an existing regular file")
+        access = 0xC0000000 if raw_writer else _FILE_READ_ATTRIBUTES | (_FILE_LIST_DIRECTORY if directory else 0)
         if read_control:
             access |= 0x20000  # READ_CONTROL: inspect owner and DACL on the same handle.
         # FILE_READ_ATTRIBUTES alone does not participate in Windows rename
@@ -199,3 +202,28 @@ def _probe_windows_capture(root: Path, scope: str, leaf: str | None, *, private:
                 raise ValueError("capture file crossed a volume boundary")
             leaf_id = bytes(current.file_id)
         yield WindowsCaptureProbe(volume, stream_id, leaf_id)
+
+@contextmanager
+def open_private_windows_test_raw(root: Path, scope: str) -> Iterator[BinaryIO]:
+    """Open the actual pinned TEST Raw object once, without creation or truncation."""
+    leaf = "1.raw"
+    _, stream = _test_paths(root, scope, leaf)
+    import msvcrt
+
+    with probe_private_windows_capture(root, scope, leaf=leaf) as expected, ExitStack() as owned:
+        api = _Win32()
+        native, identity = api.open_checked(
+            stream / leaf, owned, directory=False, read_control=True, raw_writer=True,
+        )
+        if expected.volume != identity.volume or expected.leaf_id != bytes(identity.file_id):
+            raise ValueError("opened Raw object does not match the pinned TEST file")
+        _PrivateCaptureAcl().check(native, protected=False)
+        descriptor = msvcrt.open_osfhandle(native, os.O_BINARY | os.O_RDWR)
+        owned.pop_all()  # CRT owns the handle after successful adaptation.
+        try:
+            handle = os.fdopen(descriptor, "r+b", buffering=0)
+        except BaseException:
+            os.close(descriptor)
+            raise
+        with handle:
+            yield handle
