@@ -18,6 +18,7 @@ from netconsole import export_worker
 from netconsole.application.rail_transit.web_application_service import RailTransitWebApplicationService
 from netconsole.backend.api.main import create_app
 from netconsole.core.database import Database
+from netconsole.core.optical_severity_engine import display_optical_status
 from netconsole.core.paths import PathResolver
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.models.device import Device
@@ -409,7 +410,13 @@ def test_trackside_ap_sample_freshness_uses_dom_time_not_business_update(tmp_pat
         RuntimeMode.TEST, paths=paths, agent_service=_NoopAsyncService(),
         traffic_service=_NoopAsyncService(), frontend_dist=tmp_path / "absent",
     )
-    for feature in ("capability.trackside_ap.plan", "module.trackside_ap"):
+    export = FakeExportProcessAdapter(app.state.task_service)
+    app.state.rail_transit_web_application_service = RailTransitWebApplicationService(
+        paths, app.state.task_service, process_adapter=FakeLocalProcessAdapter(app.state.task_service),
+        export_adapter=export,
+    )
+    for feature in ("capability.trackside_ap.plan", "module.trackside_ap",
+                    "capability.trackside_ap.export", "capability.rail_transit.task_control"):
         _enable_feature(app, feature)
     with TestClient(app) as client:
         rows = _response(client.get(BUSINESS + "/rows", params={"expected_site": SITE}))
@@ -417,6 +424,7 @@ def test_trackside_ap_sample_freshness_uses_dom_time_not_business_update(tmp_pat
             "expected_site": SITE, "optical_anomaly_only": True,
         }))
         status = _response(client.get(BUSINESS + "/plan/online-status", params={"expected_site": SITE}))
+        workbook = current_workbook(client, app, export)
 
     row = next(item for item in rows["items"] if item["effective_station_id"] == "f21-main")
     switch = row["switch_optical"]
@@ -438,3 +446,20 @@ def test_trackside_ap_sample_freshness_uses_dom_time_not_business_update(tmp_pat
             assert ap["last_known_collected_at"] == sample_time
         else:
             assert ap["last_known_collected_at"] == ""
+
+
+    main = workbook["轨旁AP业务"]
+    headers = main[0]
+    assert len(headers) == 12 and headers[-1] == "业务更新时间"
+    col = {field: index for index, (_, field) in enumerate(TRACKSIDE_AP_BUSINESS_EXPORT_COLUMNS)}
+    main_row = next(source for source in main[1:] if source[col["ap_name"]] == row["ap_name"])
+    assert main_row[col["switch_rx_power"]] == -9
+    assert main_row[col["ap_rx_power"]] == (-22.5 if sample_age == "fresh" else None)
+    assert main_row[col["ap_optical_status"]] == display_optical_status(row["ap_optical_status"])
+    local_zone = timezone(timedelta(hours=8))
+    assert main_row[col["updated_at"]] == datetime.fromisoformat(row["updated_at"]).astimezone(local_zone).replace(tzinfo=None)
+    abnormal = workbook["当前异常光衰"]
+    abnormal_aps = {
+        source[abnormal[0].index("AP名称")] for source in abnormal[1:] if source[0] is not None
+    }
+    assert (row["ap_name"] in abnormal_aps) is (sample_age == "fresh")

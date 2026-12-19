@@ -4351,6 +4351,9 @@ def _export_value(
     if field == "completed_at" and row.get("treatment_status") == TREATMENT_OPEN_LABEL:
         return ""
     if structured_values and field in {"switch_rx_power", "ap_rx_power"}:
+        if field == "ap_rx_power" and str(row.get("ap_optical_data_freshness") or "").strip().casefold() == "stale":
+            # The main numeric column represents current power, never a last-known reading.
+            return None
         return _export_power_value(row.get(field))
     if structured_values and field == "updated_at":
         return _export_datetime_value(row.get(field))
