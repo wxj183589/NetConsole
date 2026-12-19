@@ -2,6 +2,7 @@
 import json
 import os
 import queue
+import socket
 import subprocess
 import sys
 import threading
@@ -20,8 +21,10 @@ import pytest
 from netconsole.backend.api.main import DESKTOP_SESSION_HEADER
 from netconsole.core.runtime_environment import repository_workspace_root
 from netconsole.core.v2_collection_engine import CollectionMode, CollectionProgress
+from netconsole.core.v2_identity_contract import ObservationKey, StreamKey
 from netconsole.repositories.v2_shadow import Shadow
 from netconsole.services.v2_ground_run_registry import GroundRunRegistry
+from netconsole.storage.v2_collection_file_raw import FileReceiptSink
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="private POSIX TEST replay only")
 
@@ -29,6 +32,7 @@ _HANDSHAKE = "synthetic-electron-session-abcdefghijklmnopqrstuvwxyz"
 _SITE = str(UUID(int=1))
 _PROGRAM = [sys.executable, "-m", "netconsole.backend.electron_runtime", "--port", "0"]
 _MODE = ["--dev-mode", "--v2-repository-replay"]
+_SYSLOG_MODE = ["--dev-mode", "--v2-synthetic-syslog"]
 
 
 @pytest.fixture
@@ -66,11 +70,14 @@ def _snapshot(repo):
     return {p.name: sha256(p.read_bytes()).hexdigest() for p in repo.iterdir()}
 
 
-def _request(port, path, method="GET", token=_HANDSHAKE):
+def _request(port, path, method="GET", token=_HANDSHAKE, *, payload=None):
     with_connection = HTTPConnection("127.0.0.1", port, timeout=2)
     try:
         headers = {DESKTOP_SESSION_HEADER: token} if token else {}
-        with_connection.request(method, path, headers=headers)
+        data = json.dumps(payload) if payload is not None else None
+        if data is not None:
+            headers["Content-Type"] = "application/json"
+        with_connection.request(method, path, body=data, headers=headers)
         result = with_connection.getresponse()
         return result.status, result.read()
     finally:
@@ -78,9 +85,9 @@ def _request(port, path, method="GET", token=_HANDSHAKE):
 
 
 @contextmanager
-def _replay_child(**initial):
+def _replay_child(*, options=_MODE, runtime="v2_repository_replay", **initial):
     with subprocess.Popen(
-        _PROGRAM + _MODE, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        _PROGRAM + options, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
     ) as process:
         lines = queue.Queue()
 
@@ -116,7 +123,7 @@ def _replay_child(**initial):
             else:
                 pytest.fail("loopback health did not become ready")
             assert status == 200 and json.loads(health) == {
-                "status": "ok", "runtime": "v2_repository_replay",
+                "status": "ok", "runtime": runtime,
             }
             yield port
             process.stdin.write('{"command":"shutdown"}\n{"command":"exit"}\n')
@@ -280,6 +287,9 @@ def test_actual_electron_backend_rejects_ineligible_replay_before_listen(replay_
     (True, _MODE),
     (False, [*_MODE, "--allow-production-write"]),
     (False, ["--v2-repository-replay"]),
+    (True, _SYSLOG_MODE),
+    (False, [*_SYSLOG_MODE, "--port", "43121"]),
+    (False, [*_SYSLOG_MODE, "--allow-production-write"]),
 ])
 def test_parse_refuses_unsupported_replay_without_changing_production_guard(monkeypatch, packaged, args):
     from netconsole.backend import electron_runtime
@@ -290,3 +300,136 @@ def test_parse_refuses_unsupported_replay_without_changing_production_guard(monk
         electron_runtime.parse_options(["--port", "0", *args])
     assert error.value.code == 2
     assert os.environ["NETCONSOLE_ALLOW_PRODUCTION_WRITE"] == "0"
+
+
+
+@pytest.mark.parametrize("cancel", [False, True])
+def test_actual_cli_runs_only_the_bound_synthetic_syslog(replay_env, cancel):
+    active, repo = replay_env
+    before = _snapshot(repo)
+    base = "/api/rail-transit/ground-unattended"
+    raw = active.parent / "v2-capture"
+    body = {"mode": "COLLECT_ONLY", "expected_site_id": "demo"}
+    with _replay_child(options=_SYSLOG_MODE, runtime="v2_synthetic_syslog") as port:
+        assert _request(port, base + "/start", "POST", token=None, payload=body)[0] == 401
+        assert _request(port, base + "/start", "POST", payload={**body, "expected_site_id": "wrong"})[0] == 409
+        for extra in ({"listen_host": "0.0.0.0"}, {"listen_port": 6514}, {"payload": "external"}, {"path": "/tmp"}):
+            assert _request(port, base + "/start", "POST", payload={**body, **extra})[0] == 422
+        assert _request(port, base + "/start", "POST", payload={**body, "mode": "OFFLINE_REPLAY"})[0] == 422
+        assert _request(port, "/api/v1/sites")[0] == 404
+        assert _request(port, f"/api/v2/sites/{_SITE}/repository")[0] == 404
+        assert not raw.exists()
+        code, data = _request(port, base + "/start", "POST", payload=body)
+        assert code == 202, data
+        endpoint = base + "/execution-runs/" + json.loads(data)["run_id"]
+        query = "?" + urlencode(body)
+        assert _request(port, base + "/start", "POST", payload=body)[0] == 409
+        assert _request(port, endpoint + query.replace("demo", "wrong"))[0] == 409
+        if cancel:
+            deadline = monotonic() + 3
+            while not list(raw.glob("*/1.json")) and monotonic() < deadline:
+                sleep(0.005)
+            assert list(raw.glob("*/1.json"))
+            code, data = _request(port, endpoint + "/stop", "POST", payload=body)
+            assert code == 200 and json.loads(data)["state"] == "STOP_REQUESTED", data
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            code, data = _request(port, endpoint + query)
+            assert code == 200, data
+            terminal = json.loads(data)
+            if terminal["state"] in {"COMPLETED", "FAILED", "CANCELLED"}:
+                break
+            sleep(0.025)
+        assert terminal["state"] == ("CANCELLED" if cancel else "COMPLETED"), terminal
+        progress = terminal["progress"]
+        count = 1 if cancel else 2
+        assert (progress["received"], progress["persisted"], progress["parsed"], progress["projected"]) == (
+            count, count, 0, 0,
+        )
+        assert progress["raw_segment_state"] == ("SEALED_PARTIAL" if cancel else "SEALED")
+
+    receipt = json.loads(next(raw.glob("*/1.json")).read_bytes())
+    stream = StreamKey(**receipt["stream"])
+    sink = FileReceiptSink(raw, stream, create=False)
+    assert sink.verify_seal().confirmed_count == count
+    for sequence in range(1, count + 1):
+        item = sink.replay(ObservationKey(stream, sequence))
+        assert item.received.capture.payload == f"<31>NetConsole synthetic Syslog sample {sequence}\r\n".encode()
+    assert _snapshot(repo) == before and not any(active.iterdir())
+
+
+def test_synthetic_syslog_refuses_production_or_preexisting_writer_storage(replay_env, monkeypatch):
+    active, _ = replay_env
+    for reason in ("production", "stale"):
+        if reason == "production":
+            monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "1")
+        else:
+            monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+            (active.parent / "ground-run-ledger").mkdir(mode=0o700)
+        process = subprocess.run(
+            _PROGRAM + _SYSLOG_MODE, input=_handshake(), capture_output=True, text=True, timeout=20, check=False,
+        )
+        assert process.returncode == 3, process.stderr
+        assert [event["event"] for event in _events(process.stdout)] == ["netconsole.electron_backend.startup_failed"]
+        assert not (active.parent / "v2-capture").exists() and not any(active.iterdir())
+
+
+
+@pytest.mark.parametrize("reject_bind", [False, True])
+def test_synthetic_syslog_source_releases_both_udp_sockets(replay_env, monkeypatch, reject_bind):
+    from netconsole.backend.electron_loopback_syslog import _capture
+
+    active, _ = replay_env
+    original = socket.socket
+    sockets = []
+
+    class RecordedSocket(original):
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            sockets.append(self)
+
+        def bind(self, address):
+            assert address[0] == "127.0.0.1"
+            if reject_bind and len(sockets) == 2:
+                raise OSError("synthetic receiver bind failure")
+            return super().bind(address)
+
+    monkeypatch.setattr(socket, "socket", RecordedSocket)
+    if reject_bind:
+        with pytest.raises(OSError, match="bind failure"):
+            _capture(active, _SITE)
+        assert not (active.parent / "v2-capture").exists()
+    else:
+        ports = _capture(active, _SITE)
+        bound = sockets[1].getsockname()
+        assert ports.close_source is not None
+        ports.close_source()
+        with original(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.bind(bound)
+    assert len(sockets) >= 2
+    assert all(sock.fileno() == -1 for sock in sockets)
+
+
+def test_actual_synthetic_syslog_child_shutdown_drains_running_job(replay_env):
+    active, _ = replay_env
+    raw = active.parent / "v2-capture"
+    base = "/api/rail-transit/ground-unattended"
+    body = {"mode": "COLLECT_ONLY", "expected_site_id": "demo"}
+    with _replay_child(options=_SYSLOG_MODE, runtime="v2_synthetic_syslog") as port:
+        status, data = _request(port, base + "/start", "POST", payload=body)
+        assert status == 202, data
+        run = json.loads(data)["run_id"]
+        deadline = monotonic() + 3
+        while not list(raw.glob("*/1.json")) and monotonic() < deadline:
+            sleep(0.005)
+        assert list(raw.glob("*/1.json"))
+        status, data = _request(port, base + f"/execution-runs/{run}?" + urlencode(body))
+        assert status == 200 and json.loads(data)["state"] == "RUNNING", data
+    ledger = json.loads((active.parent / "ground-run-ledger" / "runs.json").read_bytes())
+    assert len(ledger["runs"]) == 1 and ledger["runs"][0]["run_id"] == run
+    terminal = ledger["runs"][0]
+    assert terminal["state"] == "CANCELLED"
+    assert terminal["progress"]["raw_segment_state"] == "SEALED_PARTIAL"
+    assert terminal["progress"]["received"] == terminal["progress"]["persisted"] == 1
+    with pytest.raises(OSError):
+        _request(port, "/api/health")

@@ -141,6 +141,7 @@ class ElectronRuntimeOptions:
     development: bool = False
     allow_production_write: bool = False
     v2_repository_replay: bool = False
+    v2_synthetic_syslog: bool = False
 
 
 @dataclass(frozen=True)
@@ -157,12 +158,18 @@ def parse_options(argv: list[str] | None = None) -> ElectronRuntimeOptions:
     parser.add_argument("--renderer-origin", type=_loopback_http_origin)
     parser.add_argument("--dev-mode", action="store_true")
     parser.add_argument("--allow-production-write", action="store_true")
-    parser.add_argument("--v2-repository-replay", action="store_true")
+    isolated = parser.add_mutually_exclusive_group()
+    isolated.add_argument("--v2-repository-replay", action="store_true")
+    isolated.add_argument("--v2-synthetic-syslog", action="store_true")
     values = parser.parse_args(argv)
     if values.dev_mode and is_packaged_runtime():
         parser.error("development mode is unavailable in packaged runtime")
-    if values.v2_repository_replay and (not values.dev_mode or values.allow_production_write or values.renderer_origin):
+    if (values.v2_repository_replay or values.v2_synthetic_syslog) and (
+        not values.dev_mode or values.allow_production_write or values.renderer_origin
+    ):
         parser.error("V2 repository replay requires standalone development with no renderer or production writes")
+    if values.v2_synthetic_syslog and values.port != 0:
+        parser.error("Synthetic Syslog requires an ephemeral local HTTP listener")
     if values.allow_production_write:
         import os
 
@@ -174,6 +181,7 @@ def parse_options(argv: list[str] | None = None) -> ElectronRuntimeOptions:
         values.dev_mode,
         values.allow_production_write,
         values.v2_repository_replay,
+        values.v2_synthetic_syslog,
     )
 
 
@@ -269,7 +277,9 @@ def _emit_startup_sql_profile(profile, started_at: float, status: str) -> None:
     print(json.dumps(payload, separators=(",", ":")), flush=True)
 
 
-def _build_v2_repository_replay(session_token: str, ground_terminal_pin: object) -> FastAPI:
+def _build_v2_repository_replay(
+    session_token: str, ground_terminal_pin: object, *, synthetic_syslog: bool = False,
+) -> FastAPI:
     """Bind isolated metadata and optional terminal receipt; no product workers."""
     from netconsole.backend.api.v2_product_repository_router import repository
 
@@ -306,16 +316,21 @@ def _build_v2_repository_replay(session_token: str, ground_terminal_pin: object)
         raise ValueError("V2 repository replay requires the enrolled repository")
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.state.v2_repository_reader = reader
-    app.add_api_route("/api/v2/sites/{site_uuid}/repository", repository, methods=["GET"])
+    if not synthetic_syslog:
+        app.add_api_route("/api/v2/sites/{site_uuid}/repository", repository, methods=["GET"])
     if ground_terminal_pin is not None:
         from netconsole.backend.electron_terminal_receipt import register_terminal_receipt
 
         register_terminal_receipt(app, active=active, authority_site=reader.site, payload=ground_terminal_pin)
+    if synthetic_syslog:
+        from netconsole.backend.electron_loopback_syslog import register_synthetic_syslog
+
+        register_synthetic_syslog(app, active=active, authority_site=reader.site)
     app.add_middleware(DesktopSessionMiddleware, token=session_token)
 
     @app.get("/api/health")
     def replay_health() -> dict[str, str]:
-        return {"status": "ok", "runtime": "v2_repository_replay"}
+        return {"status": "ok", "runtime": "v2_synthetic_syslog" if synthetic_syslog else "v2_repository_replay"}
 
     return app
 
@@ -327,18 +342,21 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
     session_token = handshake.session_token
     started_at = monotonic()
     startup_profile().mark("backend.process_started")
+    isolated = options.v2_repository_replay or options.v2_synthetic_syslog
     try:
         # DESKTOP does not assemble the isolated V2 repository. Reject its settings
         # before path resolution, storage recovery, the instance lock, or binding.
-        if not options.v2_repository_replay and product_repository_is_requested():
+        if not isolated and product_repository_is_requested():
             raise ValueError("V2 repository settings require the isolated TEST backend, not Electron Desktop")
         if not options.v2_repository_replay and handshake.ground_terminal_pin is not None:
             raise ValueError("Ground terminal receipts require isolated V2 repository replay")
         app = None
-        if options.v2_repository_replay:
+        if isolated:
             if handshake.warm_handoff_owner_id:
                 raise ValueError("V2 repository replay cannot replace a Desktop runtime")
-            app = _build_v2_repository_replay(session_token, handshake.ground_terminal_pin)
+            app = _build_v2_repository_replay(
+                session_token, handshake.ground_terminal_pin, synthetic_syslog=options.v2_synthetic_syslog,
+            )
             lock = nullcontext()
         else:
             _emit_startup_stage("paths_resolving", started_at)
@@ -355,7 +373,7 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
                 warm_handoff_owner_id=handshake.warm_handoff_owner_id,
             )
         with lock as instance_lock:
-            if not options.v2_repository_replay:
+            if not isolated:
                 _emit_startup_stage("instance_lock_acquired", started_at)
                 read_only_snapshot = (
                     os.environ.get("NETCONSOLE_DEV_REAL_DATA") == "1"
@@ -421,12 +439,14 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
                 control_thread = threading.Thread(
                     target=watch_control_stream,
                     args=(control_stream, server, sys.stdout, lambda: _begin_runtime_shutdown(app, sys.stdout)),
-                    kwargs={"restart_app": None if options.v2_repository_replay else app},
+                    kwargs={"restart_app": None if isolated else app},
                     name="netconsole-electron-control",
                     daemon=True,
                 )
                 control_thread.start()
                 server.run(sockets=[listener])
+                if options.v2_synthetic_syslog and not _restart_drain_succeeded(app, server):
+                    raise RuntimeError("synthetic Syslog shutdown not confirmed")
                 _emit_shutdown_component(
                     sys.stdout,
                     "uvicorn",
@@ -464,8 +484,10 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
             json.dumps(
                 {
                     "event": "netconsole.electron_backend.startup_failed",
-                    "message": ("V2 repository replay startup refused or failed"
-                                if options.v2_repository_replay else str(exc)),
+                    "message": (
+                        "Synthetic Syslog development startup refused or failed" if options.v2_synthetic_syslog
+                        else "V2 repository replay startup refused or failed" if isolated else str(exc)
+                    ),
                     **(
                         {"active_site_recovery": exc.recovery_sites}
                         if isinstance(exc, ActiveSiteStartupError)
