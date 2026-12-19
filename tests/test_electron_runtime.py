@@ -514,6 +514,36 @@ def test_startup_failure_protocol_is_ascii_and_preserves_chinese(monkeypatch, ca
     assert events[-1]["message"] == "数据目录初始化失败"
 
 
+@pytest.mark.parametrize("setting,value", [
+    ("NETCONSOLE_V2_REPOSITORY_ROOT", "not-a-production-path"),
+    ("NETCONSOLE_V2_SITE_UUID", "not-a-site"),
+    ("NETCONSOLE_V2_REPOSITORY_PROFILE", ""),
+])
+def test_desktop_rejects_isolated_v2_before_any_storage_preflight(
+    monkeypatch, capsys, setting, value,
+) -> None:
+    from netconsole.backend import electron_runtime
+
+    monkeypatch.setenv("NETCONSOLE_STORAGE_MODE", "isolated_test")
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv(setting, value)
+
+    def unexpected_storage():
+        pytest.fail("unsupported V2 configuration reached path resolution")
+
+    monkeypatch.setattr(electron_runtime, "PathResolver", unexpected_storage)
+    result = electron_runtime.main(
+        ["--port", "0"],
+        stdin=io.StringIO(f'{{"session_token":"{TOKEN}"}}\n'),
+    )
+    events = [json.loads(line) for line in capsys.readouterr().out.splitlines()]
+    assert result == 3
+    assert events == [{
+        "event": "netconsole.electron_backend.startup_failed",
+        "message": "V2 repository settings require the isolated TEST backend, not Electron Desktop",
+    }]
+
+
 def test_slow_storage_manifest_is_announced_before_work_starts(monkeypatch, capsys) -> None:
     from netconsole.backend import electron_runtime
     from netconsole.core.storage_manifest import StorageCompatibilityError

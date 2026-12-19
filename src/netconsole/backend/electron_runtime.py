@@ -37,6 +37,7 @@ from netconsole.core.storage_manifest import (
 )
 from netconsole.core.runtime_profile import read_host_environment_profile
 from netconsole.core.startup_detailed_profile import startup_profile
+from netconsole.services.v2_product_repository import product_repository_is_requested
 
 
 _SESSION_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,256}$")
@@ -256,6 +257,10 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
     started_at = monotonic()
     startup_profile().mark("backend.process_started")
     try:
+        # DESKTOP does not assemble the isolated V2 repository. Reject its settings
+        # before path resolution, storage recovery, the instance lock, or binding.
+        if product_repository_is_requested():
+            raise ValueError("V2 repository settings require the isolated TEST backend, not Electron Desktop")
         _emit_startup_stage("paths_resolving", started_at)
         paths = PathResolver()
         if hasattr(paths, "data_root"):

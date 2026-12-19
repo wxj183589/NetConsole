@@ -183,15 +183,25 @@ class ProductRepositoryReader:
         }
 
 
+_PRODUCT_REPOSITORY_SETTINGS = (
+    "NETCONSOLE_V2_REPOSITORY_ROOT",
+    "NETCONSOLE_V2_SITE_UUID",
+    "NETCONSOLE_V2_REPOSITORY_PROFILE",
+)
+
+
+def product_repository_is_requested() -> bool:
+    """An explicitly present setting is an opt-in attempt, even if empty."""
+    return any(name in os.environ for name in _PRODUCT_REPOSITORY_SETTINGS)
+
+
 def product_reader_from_environment(
     mode: RuntimeMode, paths: PathResolver
 ) -> ProductRepositoryReader | None:
     """Reject a partial or unsafe opt-in before product startup/recovery can write anything."""
-    root = os.environ.get("NETCONSOLE_V2_REPOSITORY_ROOT")
-    site = os.environ.get("NETCONSOLE_V2_SITE_UUID")
-    profile = os.environ.get("NETCONSOLE_V2_REPOSITORY_PROFILE")
-    if root is None and site is None and profile is None:
+    if not product_repository_is_requested():
         return None
+    root, site, profile = (os.environ.get(name) for name in _PRODUCT_REPOSITORY_SETTINGS)
     active = os.environ.get("NETCONSOLE_DATA_ROOT")
     profiles = {"base", "foundation", "legacy_history", "foundation+legacy_history"}
     if (
