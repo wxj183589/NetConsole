@@ -2434,6 +2434,34 @@ describe('TracksideApBusinessView mounted behavior', () => {
     wrapper.unmount()
   })
 
+  it('does not sync an old workbook when the completed optical update found no targets', async () => {
+    const targets = wpsTargets(true)
+    targets[0].runtime_capability = 'VERIFIED'
+    targets[0].binding_status = 'BOUND'
+    api.listTracksideWpsTargets.mockResolvedValue(targets)
+    api.listTracksideApBusiness.mockResolvedValue(snapshotPage('rev-original'))
+    api.startTracksideApUpdate.mockResolvedValueOnce(task('update-1', 'RUNNING'))
+    api.getTracksideApTask.mockResolvedValueOnce(task('update-1', 'COMPLETED', 'trackside_ap_optical_update', {
+      status: 'NO_TARGET', success_count: 0, failed_count: 0, skipped_count: 0,
+    }))
+    api.syncTracksideWpsDocument.mockResolvedValueOnce(task('sync-1', 'COMPLETED', 'trackside_ap_wps_sync', { status: 'SUCCESS' }))
+    taskApi.listTasks.mockResolvedValue([globalTask('update-1', 'COMPLETED')])
+    const successMessage = vi.spyOn(ElMessage, 'success').mockImplementation(() => '' as never)
+    const wrapper = await mountView()
+    try {
+      await button(wrapper, '更新光衰并同步').trigger('click')
+      await flushPromises()
+
+      expect(api.getTracksideApTask).toHaveBeenCalledWith('update-1')
+      expect(api.syncTracksideWpsDocument).not.toHaveBeenCalled()
+      expect(successMessage).not.toHaveBeenCalled()
+      expect(wrapper.text()).toContain('未找到光衰采集目标，未执行云文档同步')
+    } finally {
+      successMessage.mockRestore()
+      wrapper.unmount()
+    }
+  })
+
   it('keeps a WPS failure as partial success after the optical update succeeds', async () => {
     const targets = wpsTargets(true)
     targets[0].runtime_capability = 'VERIFIED'

@@ -1181,6 +1181,10 @@ async function updateAndSync(): Promise<void> {
       actionError.value = '光衰更新已取消，未执行云文档同步'
       return
     }
+    if (updateResultStatus === 'NO_TARGET') {
+      actionError.value = '未找到光衰采集目标，未执行云文档同步'
+      return
+    }
     if (!isSuccessfulTask(updateDone)) {
       actionError.value = `光衰更新失败，未执行云文档同步：${taskFailureDetail(updateDone)}`
       return
