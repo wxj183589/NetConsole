@@ -1258,7 +1258,7 @@ def build_trackside_ap_business_rows(
         device_mac = normalize_mac_key(device.mac_address)
         unique_switch_mac = bool(device_mac and switch_uuids_by_mac.get(device_mac) == {device_uuid})
         optical_index = optical_indexes.get(device_uuid, {})
-        lldp_index, lldp_conflicts = lldp_indexes.get(device_uuid, ({}, set()))
+        lldp_index, lldp_conflicts, lldp_absences = lldp_indexes.get(device_uuid, ({}, set(), set()))
         for interface in interfaces_by_device.get(device_uuid, []):
             matched, match_source = is_trackside_ap_interface(device, interface, trackside_ap_plan)
             if not matched:
@@ -1291,9 +1291,11 @@ def build_trackside_ap_business_rows(
             optical = stored_optical if optical_data_status == "current" else {}
             lldp = lldp_index.get(normalized_interface, {})
             lldp_conflict = normalized_interface in lldp_conflicts
+            lldp_absent = normalized_interface in lldp_absences
             interface_resource = None
-            if lldp:
-                # Diagnostic only when a current switch LLDP observation exists.
+            if lldp or lldp_absent:
+                # AP-side history remains diagnostic after either a positive
+                # observation or an explicit disappearance on the switch.
                 historical_lldp = next((
                     max(bucket, key=_fact_prefer_score)
                     for name in device_names
@@ -1341,7 +1343,7 @@ def build_trackside_ap_business_rows(
             )
             # Keep the previous link as diagnostic evidence, never as identity
             # for a port with a current observation awaiting FIT-AP discovery.
-            historical_identity = historical_lldp if not lldp else {}
+            historical_identity = historical_lldp if not lldp and not lldp_absent else {}
             historical_lldp_used = False
             if historical_identity:
                 neighbor_mac = normalize_mac_key(
@@ -1543,7 +1545,7 @@ def build_trackside_ap_business_rows(
             )
             ap_status = ""
             offline_reason = ""
-            status_reason = ""
+            status_reason = "最近一次完整 LLDP 采集确认端口未发现邻居" if lldp_absent else ""
             data_source = "current"
             if historical_lldp_used and not lldp:
                 status_reason = "沿用历史LLDP映射，本轮未采到当前LLDP"
@@ -1595,7 +1597,9 @@ def build_trackside_ap_business_rows(
                 calculation_enabled=bidirectional_attenuation_enabled,
             )
             if not lldp_match_status:
-                if lldp:
+                if lldp_absent:
+                    lldp_match_status = "NO_NEIGHBOR"
+                elif lldp:
                     lldp_match_status = "UNRESOLVED"
                 elif (
                     capability_statuses.get("lldp")
@@ -1735,17 +1739,22 @@ def build_trackside_ap_business_rows(
             if source_ac_device_uuids:
                 row["source_ac_device_uuids"] = source_ac_device_uuids
             _ensure_ap_optical_status(row)
-            if runtime_snapshot is not None and not lldp:
+            if runtime_snapshot is not None and not lldp and not lldp_absent:
                 if runtime_snapshot.snapshot_status == "lldp_stale":
                     row["lldp_match_status"] = "LLDP_SNAPSHOT_STALE"
                 elif runtime_snapshot.has_current_lldp:
                     row["lldp_match_status"] = "LLDP_EXACT_MATCH_PENDING"
                 else:
                     row["lldp_match_status"] = "NO_CURRENT_EVIDENCE"
-            row["lldp_history_status"] = "current_conflict" if lldp_conflict else classify_lldp_history_status(
-                [lldp] if lldp else [],
-                [historical_lldp] if historical_lldp else [],
-            )
+            if lldp_conflict:
+                row["lldp_history_status"] = "current_conflict"
+            elif lldp_absent:
+                row["lldp_history_status"] = "stale_snapshot"
+            else:
+                row["lldp_history_status"] = classify_lldp_history_status(
+                    [lldp] if lldp else [],
+                    [historical_lldp] if historical_lldp else [],
+                )
             if runtime_snapshot is not None:
                 row["runtime_snapshot_status"] = runtime_snapshot.snapshot_status
                 row["fit_ap_snapshot_collected_at"] = runtime_snapshot.fit_ap_collected_at
@@ -1828,18 +1837,28 @@ def _latest_rows_by_normalized_interface(rows: list[dict[str, object | None]], f
 
 def _trackside_current_lldp_ports(
     rows: Sequence[Mapping[str, object | None]],
-) -> tuple[dict[str, dict[str, object | None]], set[str]]:
-    current = deduplicate_lldp_snapshot_rows(select_latest_lldp_snapshot_rows(rows))
+) -> tuple[dict[str, dict[str, object | None]], set[str], set[str]]:
+    # The retention authority keeps the previous MAC in an explicitly missing
+    # row. Select the successful generation as before but never match that MAC.
+    current = deduplicate_lldp_snapshot_rows(
+        row for row in select_latest_lldp_snapshot_rows(rows)
+        if row.get("neighbor_present") not in (0, "0")
+    )
+    current_by_port = _latest_rows_by_normalized_interface(current, "local_interface")
+    absent_ports = {
+        port for row in rows
+        if row.get("neighbor_present") in (0, "0")
+        and (port := normalize_interface_name(row.get("local_interface")).casefold())
+        and port not in current_by_port
+    }
     macs_by_port: dict[str, set[str]] = {}
     for row in current:
-        if row.get("neighbor_present") in (0, "0"):
-            continue
         port = normalize_interface_name(row.get("local_interface")).casefold()
         mac = normalize_mac_key(row.get("neighbor_mac") or row.get("chassis_id"))
         if port and mac:
             macs_by_port.setdefault(port, set()).add(mac)
     conflicts = {port for port, macs in macs_by_port.items() if len(macs) > 1}
-    return _latest_rows_by_normalized_interface(current, "local_interface"), conflicts
+    return current_by_port, conflicts, absent_ports
 
 
 def _build_historical_lldp_index(

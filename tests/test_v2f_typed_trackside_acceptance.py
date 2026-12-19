@@ -513,6 +513,80 @@ def test_infrastructure_switch_ap_context_returns_only_confirmed_aps_for_device_
             assert unconfirmed["total"] == 0 and unconfirmed["items"] == []
 
 
+@pytest.mark.parametrize("ap_side_evidence", [False, True])
+def test_trackside_confirmed_lldp_disappearance_is_not_current_ap_evidence(tmp_path, ap_side_evidence):
+    paths = PathResolver(app_root=tmp_path, data_root=tmp_path / "data")
+    keys = seed(paths)
+    db = Database(paths.site_db_path(SITE))
+    facts = DeviceFactRepository(db)
+    switch_uuid = keys["f21-main"]
+    if ap_side_evidence:
+        # Bounded AP-side evidence still suggests the same historical link.
+        # Keep this distinguishable from an absent or failing switch poll.
+        devices = DeviceRepository(db)
+        switch = devices.get_by_uuid(switch_uuid)
+        assert switch is not None
+        switch.name = "F21-scope-disappearance"
+        devices.update(switch)
+        with closing(db.connect()) as conn, conn:
+            upsert_lldp_current_and_history(conn, {
+                "ac_device_uuid": "f21-simulated-controller", "ap_uuid": "F21-AP-1",
+                "ap_name": "F21-AP-1", "ap_mac": "0200-0000-2101", "local_interface": "GE1/0/1",
+                "neighbor_device_name": switch.name, "neighbor_interface": "XGE1/0/1",
+                "collected_at": (datetime.now(UTC) - timedelta(minutes=1)).isoformat(),
+            })
+    app = create_app(
+        RuntimeMode.TEST, paths=paths, agent_service=_NoopAsyncService(),
+        traffic_service=_NoopAsyncService(), frontend_dist=tmp_path / "absent",
+    )
+    for feature in ("module.trackside_ap", "module.rail_infrastructure"):
+        _enable_feature(app, feature)
+    interface = "XGE1/0/1"
+    context_endpoint = "/api/rail-transit/infrastructure/switch-aps"
+    with TestClient(app) as client:
+        def read_row():
+            page = _response(client.get(BUSINESS + "/rows", params={"expected_site": SITE}))
+            return next(row for row in page["items"] if row["switch_device_uuid"] == switch_uuid), page
+
+        def context():
+            return _response(client.get(context_endpoint, params={"device_uuid": switch_uuid, "site_id": SITE}))
+
+        first, _ = read_row()
+        assert first["lldp_match_status"] == "MATCHED" and first["ap_optical"]["rx_power"] == "-22.50"
+        facts.replace_lldp_neighbors(switch_uuid, [], complete_snapshot=False)
+        assert read_row()[0]["lldp_match_status"] == "MATCHED"
+        facts.replace_lldp_neighbors(switch_uuid, [], complete_snapshot=True)
+        retained = facts.list_lldp_neighbors(switch_uuid)
+        assert len(retained) == 1 and retained[0]["neighbor_present"] == 0
+        assert retained[0]["neighbor_mac"] == "0200-0000-2101"
+        assert any(row["change_kind"] == "missing" for row in facts.list_lldp_history(switch_uuid, interface))
+        after, page = read_row()
+        assert after["lldp_match_status"] == "NO_NEIGHBOR"
+        assert after["lldp_history_status"] == "stale_snapshot"
+        assert after["effective_station_id"] == "f21-main"
+        assert not after["lldp_observed_neighbor_mac"] and not after["ap_uuid"] and not after["ap_mac"]
+        assert not after["ap_terminal_available"] and not after["ap_optical"]["rx_power"]
+        assert page["optical_abnormal_count"] == 0
+        assert context()["items"] == []
+        facts.replace_lldp_neighbors(switch_uuid, [{
+            "local_interface": interface, "neighbor_mac": "0200-0000-2101",
+            "collected_at": (datetime.fromisoformat(facts._now()) + timedelta(seconds=2)).isoformat(),
+            "collect_run_uuid": "f21-after-lldp-disappearance",
+        }], preserve_existing=False, complete_snapshot=True)
+        # The production update job rebuilds physical identity after publishing
+        # a collection. The fixture above invokes the writer directly.
+        ApIdentityQueryService(db).rebuild_index("f21_synthetic_return")
+        recovered, _ = read_row()
+        assert recovered["lldp_match_status"] == "MATCHED" and recovered["ap_uuid"] == "F21-AP-1"
+        assert recovered["ap_optical"]["rx_power"] == "-22.50"
+        if not ap_side_evidence:
+            assert [row["ap_uuid"] for row in context()["items"]] == ["F21-AP-1"], {
+                label: recovered[label] for label in (
+                    "ap_identity_entity_id", "identity_match_status", "ap_match_source", "lldp_history_status",
+                )
+            }
+
+
 @pytest.mark.parametrize(("neighbors", "older_second"), [
     (("ap1", "ap2"), False), (("ap2", "ap1"), False), (("ap1", "ap1"), False),
     (("ap1", "ap2"), True),
@@ -576,7 +650,7 @@ def test_trackside_first_multi_neighbor_snapshot_does_not_choose_ap_by_row_order
 ])
 def test_trackside_missing_switch_lldp_does_not_infer_another_stations_ap(tmp_path, evidence):
     paths = PathResolver(app_root=tmp_path, data_root=tmp_path / "data")
-    keys = seed(paths)
+    keys = seed(paths, skip_lldp_stations=("f21-depot",))
     if evidence == "other_phase":
         # Keep the phase selection real and leave the excluded switch in this
         # site's inventory, where its unscoped AP-side observation still exists.
