@@ -1217,6 +1217,17 @@ def build_trackside_ap_business_rows(
         if scoped_identity:
             fit_ap_resources_by_scoped_identity.setdefault(scoped_identity, []).append(row)
     historical_lldp_index = _build_historical_lldp_index(historical_lldp_rows or [])
+    switch_names_by_uuid: dict[str, set[str]] = {}
+    switch_uuids_by_name: dict[str, set[str]] = {}
+    switch_uuids_by_mac: dict[str, set[str]] = {}
+    for device in devices:
+        device_uuid = str(device.device_uuid or "")
+        names = {_normalize_name(device.name), _normalize_name(device.system_name)} - {""}
+        switch_names_by_uuid[device_uuid] = names
+        for name in names:
+            switch_uuids_by_name.setdefault(name, set()).add(device_uuid)
+        if switch_mac := normalize_mac_key(device.mac_address):
+            switch_uuids_by_mac.setdefault(switch_mac, set()).add(device_uuid)
 
     result: list[dict[str, object | None]] = []
     for device in devices:
@@ -1244,8 +1255,9 @@ def build_trackside_ap_business_rows(
         except ValueError:
             capability_statuses = {}
             bidirectional_attenuation_enabled = True
-        device_names = {_normalize_name(device.name), _normalize_name(device.system_name)}
-        device_names.discard("")
+        device_names = switch_names_by_uuid[device_uuid]
+        device_mac = normalize_mac_key(device.mac_address)
+        unique_switch_mac = bool(device_mac and len(switch_uuids_by_mac[device_mac]) == 1)
         optical_index = optical_indexes.get(device_uuid, {})
         lldp_index = lldp_indexes.get(device_uuid, {})
         for interface in interfaces_by_device.get(device_uuid, []):
@@ -1279,7 +1291,35 @@ def build_trackside_ap_business_rows(
                 optical_data_status = "stale"
             optical = stored_optical if optical_data_status == "current" else {}
             lldp = lldp_index.get(normalized_interface, {})
-            historical_lldp = _find_historical_lldp_row(historical_lldp_index, device_names, interface_name)
+            interface_resource = None
+            if lldp:
+                # Diagnostic only when a current switch LLDP observation exists.
+                historical_lldp = next((
+                    max(bucket, key=_fact_prefer_score)
+                    for name in device_names
+                    if (bucket := historical_lldp_index.get((name, normalized_interface)))
+                ), {})
+            else:
+                historical_candidates = _scoped_switch_port_candidates(
+                    historical_lldp_index, device_names, normalized_interface,
+                    switch_uuids_by_name, device_mac if unique_switch_mac else "",
+                )
+                optical_candidates = _scoped_switch_port_candidates(
+                    fit_ap_optical_by_switch_interface, device_names, normalized_interface,
+                    switch_uuids_by_name, device_mac if unique_switch_mac else "",
+                )
+                candidates = historical_candidates + optical_candidates
+                # Both projections may carry one AP observation. Distinct APs
+                # on the same inferred port cannot be separated without switch LLDP.
+                ap_macs = {
+                    mac for candidate in candidates
+                    if (mac := normalize_mac_key(candidate.get("ap_mac")))
+                }
+                if len(ap_macs) <= 1 and len({ap_identity_key(candidate) for candidate in candidates}) <= 1:
+                    historical_lldp = max(historical_candidates, key=_fact_prefer_score, default={})
+                    interface_resource = _select_interface_candidate(optical_candidates)
+                else:
+                    historical_lldp = {}
             neighbor_mac = normalize_mac_key(lldp.get("neighbor_mac"))
             (
                 resource_from_current_lldp,
@@ -1417,39 +1457,28 @@ def build_trackside_ap_business_rows(
                         ap_match_source = "LLDP_SWITCH_INTERFACE"
                         ap_match_confidence = 100
                         lldp_match_status = "MATCHED"
-            if not fit_ap and not lldp:
-                interface_candidates = [
-                    fit_ap_optical_by_switch_interface.get(
-                        (name, normalized_interface),
-                        [],
-                    )
-                    for name in device_names
-                ]
-                interface_resource = _select_interface_candidate(
-                    [candidate for items in interface_candidates for candidate in items]
+            if not fit_ap and interface_resource:
+                resource_from_identity = _unique_scoped_identity_candidate(
+                    interface_resource,
+                    fit_ap_resources_by_scoped_identity,
+                    fit_ap_resources_by_identity,
                 )
-                if interface_resource:
-                    resource_from_identity = _unique_scoped_identity_candidate(
-                        interface_resource,
-                        fit_ap_resources_by_scoped_identity,
-                        fit_ap_resources_by_identity,
+                fit_ap = (
+                    _merge_resource_with_optical(
+                        resource_from_identity,
+                        fit_ap_optical_by_mac,
+                        fit_ap_optical_by_identity,
+                        fit_ap_optical_by_scoped_identity,
                     )
-                    fit_ap = (
-                        _merge_resource_with_optical(
-                            resource_from_identity,
-                            fit_ap_optical_by_mac,
-                            fit_ap_optical_by_identity,
-                            fit_ap_optical_by_scoped_identity,
-                        )
-                        or resource_from_identity
-                        or interface_resource
-                    )
-                    neighbor_mac = normalize_mac_key(
-                        interface_resource.get("ap_mac")
-                    )
-                    ap_match_source = "INTERFACE_UNIQUE"
-                    ap_match_confidence = 80
-                    lldp_match_status = "INFERRED_INTERFACE"
+                    or resource_from_identity
+                    or interface_resource
+                )
+                neighbor_mac = normalize_mac_key(
+                    interface_resource.get("ap_mac")
+                )
+                ap_match_source = "INTERFACE_UNIQUE"
+                ap_match_confidence = 80
+                lldp_match_status = "INFERRED_INTERFACE"
             switch_collection_status = _switch_collection_status(
                 device,
                 current_interface,
@@ -1790,36 +1819,39 @@ def _latest_rows_by_normalized_interface(rows: list[dict[str, object | None]], f
     return latest
 
 
-def _build_historical_lldp_index(rows: list[dict[str, object | None]]) -> dict[tuple[str, str], dict[str, object | None]]:
-    latest: dict[tuple[str, str], dict[str, object | None]] = {}
-    for row in rows or []:
+def _build_historical_lldp_index(
+    rows: list[dict[str, object | None]],
+) -> dict[tuple[str, str], list[dict[str, object | None]]]:
+    index: dict[tuple[str, str], list[dict[str, object | None]]] = {}
+    for row in rows:
         interface = normalize_interface_name(row.get("neighbor_interface")).casefold()
         if not interface:
             continue
-        for name_field in ("neighbor_device_name", "neighbor_switch_name", "neighbor_switch_sysname", "lldp_neighbor"):
-            switch_name = _normalize_name(row.get(name_field))
-            if not switch_name:
-                continue
-            key = (switch_name, interface)
-            current = latest.get(key)
-            if current is None or _fact_prefer_score(row) >= _fact_prefer_score(current):
-                latest[key] = row
-    return latest
+        names = {
+            _normalize_name(row.get(field))
+            for field in ("neighbor_device_name", "neighbor_switch_name", "neighbor_switch_sysname", "lldp_neighbor")
+        } - {""}
+        for name in names:
+            index.setdefault((name, interface), []).append(row)
+    return index
 
 
-def _find_historical_lldp_row(
-    index: dict[tuple[str, str], dict[str, object | None]],
+def _scoped_switch_port_candidates(
+    index: Mapping[tuple[str, str], Sequence[dict[str, object | None]]],
     device_names: set[str],
-    interface_name: object,
-) -> dict[str, object | None]:
-    interface = normalize_interface_name(interface_name).casefold()
-    if not interface:
-        return {}
+    normalized_interface: str,
+    switch_uuids_by_name: Mapping[str, set[str]],
+    unique_switch_mac: str,
+) -> list[dict[str, object | None]]:
+    exact, by_name = [], []
     for name in device_names:
-        row = index.get((name, interface))
-        if row:
-            return row
-    return {}
+        for candidate in index.get((name, normalized_interface), ()):
+            neighbor_mac = normalize_mac_key(candidate.get("neighbor_mac") or candidate.get("neighbor_chassis_mac"))
+            if unique_switch_mac and neighbor_mac == unique_switch_mac:
+                exact.append(candidate)
+            elif not neighbor_mac and len(switch_uuids_by_name[name]) == 1:
+                by_name.append(candidate)
+    return exact or by_name
 
 
 def _log_trackside_identity_coverage(

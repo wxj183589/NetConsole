@@ -468,6 +468,66 @@ def test_trackside_ap_sample_freshness_uses_dom_time_not_business_update(tmp_pat
     assert (row["ap_name"] in abnormal_aps) is (sample_age == "fresh")
 
 
+@pytest.mark.parametrize("evidence", ["other_switch", "unlocated", "multiple_aps", "exact_switch", "unique_name", "current_lldp"])
+def test_trackside_missing_switch_lldp_does_not_infer_another_stations_ap(tmp_path, evidence):
+    paths = PathResolver(app_root=tmp_path, data_root=tmp_path / "data")
+    keys = seed(paths)
+    db = Database(paths.site_db_path(SITE))
+    devices, facts, ac = DeviceRepository(db), DeviceFactRepository(db), AcRepository(db)
+    for station, mac in (("f21-main", "0200-0000-aa01"), ("f21-depot", "0200-0000-aa02")):
+        switch = devices.get_by_uuid(keys[station])
+        assert switch is not None
+        switch.mac_address = mac
+        if station == "f21-depot" and evidence == "unique_name":
+            switch.name = "F21-unique-depot"
+        devices.update(switch)
+    depot_uuid = keys["f21-depot"]
+    facts.replace_device_interfaces(depot_uuid, [{
+        "interface_name": "XGE1/0/1", "description": "Trackside AP",
+        "link_status": "UP", "port_status": "access", "pvid": "922",
+    }])
+    facts.replace_lldp_neighbors(depot_uuid, (
+        [{"local_interface": "XGE1/0/1", "neighbor_mac": "0200-0000-2102"}]
+        if evidence == "current_lldp" else []
+    ), preserve_existing=False, complete_snapshot=True)
+    candidate_index = 1 if evidence in {"other_switch", "unlocated", "current_lldp"} else 2
+    sample = datetime.now(UTC).isoformat()
+    ac.replace_fit_ap_optical("f21-simulated-controller", [{
+        "ap_uuid": f"F21-AP-{index}", "ap_name": f"F21-AP-{index}", "ap_mac": f"0200-0000-210{index}",
+        "status": "success", "rx_power": "-22.50" if index == 1 else "-9.00",
+        "collected_at": sample, "updated_at": sample,
+        **({
+            "neighbor_device_name": "F21-unique-depot" if evidence == "unique_name" else "同名交换机",
+            "neighbor_interface": "XGE1/0/1",
+            "neighbor_mac": {"other_switch": "0200-0000-aa01", "exact_switch": "0200-0000-aa02",
+                             "multiple_aps": "0200-0000-aa02", "current_lldp": "0200-0000-aa01"}.get(evidence),
+        } if index == candidate_index or evidence == "multiple_aps" and index == 1 else {}),
+    } for index in (1, 2, 3)])
+    app = create_app(
+        RuntimeMode.TEST, paths=paths, agent_service=_NoopAsyncService(),
+        traffic_service=_NoopAsyncService(), frontend_dist=tmp_path / "absent",
+    )
+    _enable_feature(app, "module.trackside_ap")
+    with TestClient(app) as client:
+        rows = _response(client.get(BUSINESS + "/rows", params={"expected_site": SITE}))["items"]
+    main = next(row for row in rows if row["switch_device_uuid"] == keys["f21-main"])
+    depot = next(row for row in rows if row["switch_device_uuid"] == depot_uuid and row["interface_name"].endswith("1/0/1"))
+    assert main["ap_uuid"] == "F21-AP-1" and main["lldp_match_status"] == "MATCHED"
+    assert main["ap_optical"]["rx_power"] == "-22.50"
+    if evidence in {"other_switch", "unlocated", "multiple_aps"}:
+        assert not depot["ap_uuid"] and not depot["ap_mac"]
+        assert not depot["ap_optical"]["rx_power"]
+        assert depot["ap_optical_status"] != "offline"
+    else:
+        assert depot["ap_uuid"] == "F21-AP-2"
+        assert depot["ap_optical"]["rx_power"] == "-9.00"
+        if evidence == "current_lldp":
+            assert depot["lldp_match_status"] == "MATCHED"
+        else:
+            assert depot["lldp_match_status"] == "LLDP_EXACT_MATCH_PENDING"
+            assert depot["lldp_history_status"] == "stale_snapshot"
+
+
 def test_trackside_selected_offline_ledger_keeps_current_station_and_historical_neighbor(tmp_path):
     paths = PathResolver(app_root=tmp_path, data_root=tmp_path / "data")
     keys = seed(paths)
