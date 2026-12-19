@@ -3612,3 +3612,64 @@ def test_switch_last_known_evidence_cannot_borrow_time_from_current_row() -> Non
     assert row.switch_last_known_optical_updated_at == "2026-12-01T10:15:00+08:00"
     assert row.switch_optical.last_known_rx_power == "-11.10"
     assert row.switch_optical.last_known_collected_at == ""
+
+
+@pytest.mark.parametrize("current_evidence", ["absent", "unresolved", "matched"])
+def test_trackside_rows_http_never_borrows_identity_from_old_ap_on_current_port(
+    tmp_path, current_evidence,
+):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    paths = PathResolver(app_root=tmp_path, data_root=tmp_path / "data")
+    database = Database(paths.site_db_path("demo"))
+    database.initialize()
+    switch = _seed_trackside_switch(
+        DeviceRepository(database), name="SW-NEW-MAC", station="测试站", address="192.0.2.119",
+    )
+    facts = DeviceFactRepository(database)
+    ac = AcRepository(database)
+    old = {"ap_uuid": "old-ap", "ap_name": "AP-OLD", "ap_mac": "0200-0000-9901"}
+    new = {"ap_uuid": "new-ap", "ap_name": "AP-NEW", "ap_mac": "0200-0000-9902"}
+    resources = [{
+        **old, "state": "R/M", "model": "WA6638",
+        "lldp_local_interface": "GE1/0/1", "lldp_neighbor_name": "SW-NEW-MAC",
+        "lldp_neighbor_interface": "XGE1/0/1",
+    }]
+    if current_evidence == "matched":
+        resources.append({**new, "state": "R/M", "model": "WA6638"})
+    ac.replace_fit_ap_resources("fixture-ac", resources)
+    ac.replace_fit_ap_optical("fixture-ac", [{
+        **old, "rx_power": "-14.81", "tx_power": "-2.25", "status": "success",
+    }])
+    cached_link, = ac.list_current_ap_lldp_states()
+    assert cached_link["ap_uuid"] == old["ap_uuid"]
+    assert cached_link["neighbor_interface"] == "Ten-GigabitEthernet1/0/1"
+    if current_evidence != "absent":
+        facts.replace_lldp_neighbors(
+            str(switch.device_uuid),
+            [{"local_interface": "XGE1/0/1", "neighbor_mac": "02:00:00:00:99:02"}],
+            preserve_existing=False,
+        )
+
+    app = FastAPI()
+    app.state.paths = paths
+    app.state.trackside_ap_business_query_service = trackside_ap_business_query_service.TracksideApBusinessQueryService(paths)
+    app.include_router(trackside_ap_business_router.router, prefix="/api")
+    with TestClient(app) as client:
+        response = client.get("/api/rail-transit/trackside-ap-business/rows", params={"query": "SW-NEW-MAC"})
+    assert response.status_code == 200, response.text
+    row, = response.json()["items"]
+
+    if current_evidence == "absent":
+        assert row["ap_uuid"] == old["ap_uuid"]
+        assert row["ap_name"] == old["ap_name"]
+        assert row["ap_optical"]["rx_power"] == "-14.81"
+        assert row["lldp_history_status"] == "stale_snapshot"
+    else:
+        assert row["lldp_observed_neighbor_mac"] == new["ap_mac"]
+        assert row["ap_mac"] == new["ap_mac"]
+        assert row["ap_uuid"] == (new["ap_uuid"] if current_evidence == "matched" else "")
+        assert row["ap_name"] == (new["ap_name"] if current_evidence == "matched" else "")
+        assert row["ap_optical"]["rx_power"] == ""
+        assert row["lldp_match_status"] == ("MATCHED" if current_evidence == "matched" else "UNRESOLVED")

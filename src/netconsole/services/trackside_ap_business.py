@@ -1264,16 +1264,19 @@ def build_trackside_ap_business_rows(
                 fit_ap_resources_by_mac,
                 fit_ap_resources_by_name,
             )
+            # Keep the previous link as diagnostic evidence, never as identity
+            # for a port with a current observation awaiting FIT-AP discovery.
+            historical_identity = historical_lldp if not lldp else {}
             historical_lldp_used = False
-            if not lldp and not neighbor_mac and historical_lldp:
+            if historical_identity:
                 neighbor_mac = normalize_mac_key(
-                    historical_lldp.get("ap_mac")
-                    or historical_lldp.get("neighbor_mac")
+                    historical_identity.get("ap_mac")
+                    or historical_identity.get("neighbor_mac")
                 )
                 historical_lldp_used = bool(
                     neighbor_mac
-                    or historical_lldp.get("ap_name")
-                    or historical_lldp.get("ap_uuid")
+                    or historical_identity.get("ap_name")
+                    or historical_identity.get("ap_uuid")
                 )
             resource_from_neighbor = (
                 None
@@ -1285,7 +1288,7 @@ def build_trackside_ap_business_rows(
                 ap_match_source = "LLDP_MAC"
                 ap_match_confidence = 92
                 lldp_match_status = "MATCHED"
-            identity_context = resource_from_neighbor or historical_lldp or {}
+            identity_context = resource_from_neighbor or historical_identity
             fit_ap_from_identity = _unique_scoped_identity_candidate(
                 identity_context,
                 fit_ap_optical_by_scoped_identity,
@@ -1445,7 +1448,7 @@ def build_trackside_ap_business_rows(
             switch_offline = _is_switch_collection_offline(switch_collection_status)
             ap_candidate = {
                 "ap_mac": format_mac(fit_ap.get("ap_mac") or neighbor_mac),
-                "ap_name": fit_ap.get("ap_name") or (historical_lldp or {}).get("ap_name"),
+                "ap_name": fit_ap.get("ap_name") or historical_identity.get("ap_name"),
                 "ap_rx_power": fit_ap.get("rx_power"),
                 "ap_tx_power": fit_ap.get("tx_power"),
             }
@@ -1554,7 +1557,7 @@ def build_trackside_ap_business_rows(
                     **station_projection,
                     "site": base_station_name,
                     "ac_device_uuid": fit_ap.get("ac_device_uuid"),
-                    "ap_uuid": fit_ap.get("ap_uuid") or (historical_lldp or {}).get("ap_uuid"),
+                    "ap_uuid": fit_ap.get("ap_uuid") or historical_identity.get("ap_uuid"),
                     "serial_number": fit_ap.get("serial_number")
                     or (
                         _unique_scoped_identity_candidate(
