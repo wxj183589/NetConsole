@@ -887,3 +887,115 @@ def test_structured_return_preserves_pending_data_and_intervening_device_commit(
         result = service.import_site(inbox, site_id=SITE, return_authority=authority, raw_only=True)
         assert result["package_type"] == "collection_return"
         assert names() == {a: "field-change-a", b: "other-writer-b"}
+
+
+@pytest.mark.skipif(os.name != "posix", reason="uses cloud Desktop child Workers for site packages")
+@pytest.mark.parametrize("interruption", ["hot", "cold", "missing-task-receipt", "changed-metadata"])
+def test_asset_free_return_can_finish_from_two_committed_databases(tmp_path, monkeypatch, interruption):
+    import subprocess
+    import sys
+
+    from netconsole.services import site_sync
+    from netconsole.services.site_storage import SitePackageService, SiteStorageError
+
+    for key, value in {
+        "NETCONSOLE_RUNTIME_MODE": "test", "NETCONSOLE_ALLOW_PRODUCTION_WRITE": "0",
+        "NETCONSOLE_STORAGE_MODE": "persistent", "NETCONSOLE_COLLECTION_MODE": "disabled",
+    }.items():
+        monkeypatch.setenv(key, value)
+    for key in ("NETCONSOLE_ACTIVE_SITE_ID", "NETCONSOLE_DEV_REAL_DATA", "NETCONSOLE_SITE_DATA_MODE"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr("netconsole.backend.api.main.find_iperf_tool", lambda *_: None)
+    host_root, field_root = tmp_path / "host", tmp_path / "field"
+    with _client(host_root) as host, _client(field_root) as field:
+        host_paths, field_paths = host.app.state.paths, field.app.state.paths
+        _make_site(host, SITE)
+        _switch(host, SITE)
+        group = _group(host, "TEST devices")
+        a = _device(host, "original-a", "198.51.100.81", group)["device_uuid"]
+        b = _device(host, "original-b", "198.51.100.82", group)["device_uuid"]
+        outbound = host_root / "issued.ncsite"
+        _, issued, _ = _export(host, outbound, "field_collection")
+        _publish(field, _deliver(outbound, field_root / "inbox"))
+        _switch(field, SITE)
+        field_group = next(row["group_id"] for row in _inventory(field_paths, SITE) if row["device_uuid"] == a)
+        _device(field, "returned-a", "198.51.100.81", field_group, update_uuid=a)
+        returned = field_root / "returned.ncresult"
+        _, manifest, digest = _export(field, returned, "collection_return")
+        assert manifest["file_entries"] == []
+        import_file = _deliver(returned, host_root / "inbox")
+        authority = {
+            "package_sha256": digest, "site_uuid": issued["site_uuid"],
+            "baseline_id": issued["baseline_id"], "source_package_id": issued["package_id"],
+        }
+        original_mark = site_sync.SitePackageStagingLifecycle.mark_sync_import
+        injected = False
+
+        def inventory():
+            return {row["device_uuid"]: row["name"] for row in _inventory(host_paths, SITE)}
+
+        class SimulatedCrash(BaseException):
+            pass
+
+        def pause_after_evidence(lifecycle, journal, state, **kwargs):
+            nonlocal injected
+            if state == "APPLIED" and not injected:
+                injected = True
+                _device(host, "newer-local-b", "198.51.100.82", group, update_uuid=b)
+                subprocess.run([
+                    sys.executable, "-c",
+                    "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); "
+                    "r = c.execute('UPDATE devices SET name=? WHERE device_uuid=?', (sys.argv[3], sys.argv[2])); "
+                    "assert r.rowcount == 1; c.commit(); c.close()",
+                    str(host_paths.site_db_path(SITE)), b, "separate-process-b",
+                ], check=True, timeout=10)
+                if interruption == "hot":
+                    raise RuntimeError("injected terminal journal failure")
+                raise SimulatedCrash()
+            return original_mark(lifecycle, journal, state, **kwargs)
+
+        service = SitePackageService(host_paths)
+        with monkeypatch.context() as patch:
+            patch.setattr(site_sync.SitePackageStagingLifecycle, "mark_sync_import", pause_after_evidence)
+            if interruption == "hot":
+                response = service.import_site(import_file, site_id=SITE, return_authority=authority)
+                assert response["package_type"] == "collection_return"
+                assert not list(service.staging_lifecycle.sync_import_journal_dir.glob("*.json"))
+            else:
+                with pytest.raises(SimulatedCrash):
+                    service.import_site(import_file, site_id=SITE, return_authority=authority)
+        assert injected
+        expected = {a: "returned-a", b: "separate-process-b"}
+        assert inventory() == expected
+        cold = SitePackageService(host_paths)
+        if interruption in {"missing-task-receipt", "changed-metadata"}:
+            if interruption == "missing-task-receipt":
+                with closing(Database(host_paths.site_tasks_db_path(SITE)).connect()) as db, db:
+                    db.execute("DELETE FROM netconsole_sync_commit_receipt")
+            else:
+                metadata = host_paths.site_dir(SITE) / "site_meta.json"
+                payload = json.loads(metadata.read_text(encoding="utf-8"))
+                payload["revision"] += 1
+                metadata.write_text(json.dumps(payload), encoding="utf-8")
+            interrupted = cold.recover_orphaned_staging()
+            assert interrupted.status == "PARTIAL" and interrupted.pending_sync_imports == 1
+            with pytest.raises(SiteStorageError) as unresolved:
+                cold.import_site(import_file, site_id=SITE, return_authority=authority)
+            assert unresolved.value.code == "SITE_IMPORT_RECOVERY_REQUIRED"
+        else:
+            recovery = cold.recover_orphaned_staging()
+            assert recovery.status == "PASS"
+            assert recovery.completed_sync_imports == (1 if interruption == "cold" else 0)
+            replay = cold.import_site(import_file, site_id=SITE, return_authority=authority)
+            assert replay["idempotent_replay"] is True
+            copy = host_root / "next-issue.ncsite"
+            _export(host, copy, "field_collection")
+            with zipfile.ZipFile(copy) as package:
+                for index, name in enumerate(entry for entry in package.namelist() if entry.endswith(".db")):
+                    portable = tmp_path / f"exported-{index}.sqlite"
+                    portable.write_bytes(package.read(name))
+                    with closing(Database(portable).connect_readonly()) as db:
+                        assert db.execute(
+                            "SELECT name FROM sqlite_master WHERE name='netconsole_sync_commit_receipt'"
+                        ).fetchone() is None
+        assert inventory() == expected

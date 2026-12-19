@@ -56,6 +56,24 @@ def _unknown_sync_database_outcome(payload: dict[str, object], *, before_databas
     )
 
 
+# Local transaction receipts are never copied into a portable site package.
+def strip_local_sync_receipts(connection: sqlite3.Connection) -> None:
+    connection.execute("DROP TABLE IF EXISTS netconsole_sync_commit_receipt")
+
+
+def write_local_sync_receipt(
+    connection: sqlite3.Connection, receipt: tuple[str, str, str], role: str,
+) -> None:
+    connection.execute(
+        "CREATE TABLE IF NOT EXISTS netconsole_sync_commit_receipt ("
+        "operation_id TEXT PRIMARY KEY, package_sha256 TEXT NOT NULL, "
+        "site_uuid TEXT NOT NULL, role TEXT NOT NULL)"
+    )
+    connection.execute(
+        "INSERT INTO netconsole_sync_commit_receipt VALUES (?, ?, ?, ?)", (*receipt, role),
+    )
+
+
 @dataclass
 class SitePackageStagingRecovery:
     removed_internal_entries: int = 0
@@ -413,6 +431,77 @@ class SitePackageStagingLifecycle:
             )
             self._write_sync_import_journal(Path(journal), payload)
 
+    def record_sync_finalization_evidence(self, journal: Path, site_uuid: str) -> None:
+        """Bind the audit and metadata bytes for an asset-free committed return."""
+        target, payload = self._validated_sync_import_journal(journal)
+        if payload["state"] != "APPLYING" or payload.get("raw_only") is not False or payload["created_paths"]:
+            raise ValueError("Sync return is outside asset-free finalization scope")
+        payload["finalization"] = {
+            "site_uuid": site_uuid,
+            "audit_sha256": self._sync_final_file(Path(str(payload["audit_path"])))[0],
+            "metadata_sha256": self._sync_final_file(target / "site_meta.json")[0],
+        }
+        self._write_sync_import_journal(journal, payload)
+
+    @staticmethod
+    def _sync_final_file(path: Path) -> tuple[str, dict]:
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0)
+        attributes = path.lstat()
+        if not stat.S_ISREG(attributes.st_mode) or (
+            getattr(attributes, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+        ):
+            raise ValueError("invalid sync finalization evidence file")
+        with os.fdopen(os.open(path, flags), "rb") as handle:
+            data = handle.read(256 * 1024 + 1)
+        if len(data) > 256 * 1024:
+            raise ValueError("oversized sync finalization evidence")
+        payload = json.loads(data.decode("utf-8"))
+        if not isinstance(payload, dict):
+            raise ValueError("invalid sync finalization evidence")
+        return hashlib.sha256(data).hexdigest(), payload
+
+    def _can_finalize_structured_sync(self, target: Path, payload: dict[str, object]) -> int | None:
+        evidence = payload.get("finalization")
+        if (
+            not isinstance(evidence, dict) or payload.get("raw_only") is not False
+            or payload.get("schema_version") not in {2, 3} or payload.get("created_paths") != []
+        ):
+            return None
+        site_uuid = evidence.get("site_uuid")
+        if not isinstance(site_uuid, str) or not site_uuid:
+            return None
+        operation_id = str(payload["operation_id"])
+        package_sha = str(payload["package_sha256"])
+        try:
+            audit_hash, audit = self._sync_final_file(Path(str(payload["audit_path"])))
+            metadata_hash, metadata = self._sync_final_file(target / "site_meta.json")
+            revision = metadata.get("revision")
+            result = audit.get("result")
+            if (
+                audit_hash != evidence.get("audit_sha256") or metadata_hash != evidence.get("metadata_sha256")
+                or type(revision) is not int or revision < 1 or revision != audit.get("applied_revision")
+                or audit.get("raw_only") is not False or audit.get("format") != "netconsole-site-sync-import"
+                or audit.get("package_id") != payload.get("package_id") or audit.get("package_sha256") != package_sha
+                or audit.get("site_uuid") != site_uuid or audit.get("base_revision") != payload.get("base_revision")
+                or str(audit.get("import_id") or "").replace("-", "") != operation_id
+                or not isinstance(result, dict) or result.get("import_id") != audit.get("import_id")
+            ):
+                return None
+            for role in ("devices", "tasks"):
+                database = target / "db" / (role + ".db")
+                _check_lightweight_path(database, target)
+                with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
+                    row = connection.execute(
+                        "SELECT role FROM netconsole_sync_commit_receipt "
+                        "WHERE operation_id=? AND package_sha256=? AND site_uuid=?",
+                        (operation_id, package_sha, site_uuid),
+                    ).fetchone()
+                    if row != (role,):
+                        return None
+        except (OSError, ValueError, UnicodeError, sqlite3.Error):
+            return None
+        return revision
+
     def has_pending_structured_sync_import(self, target: Path) -> bool:
         """Called under the package/site import leases; never remove suspected journals."""
         site = target.resolve()
@@ -596,8 +685,13 @@ class SitePackageStagingLifecycle:
         if _unknown_sync_database_outcome(payload, before_database=before_database):
             # An independent writer may have committed after our snapshot.
             # Preserve the whole evidence set without replacing either live database.
-            result.pending_sync_imports += 1
-            return "PENDING_REVIEW"
+            revision = self._can_finalize_structured_sync(target, payload)
+            if revision is None:
+                result.pending_sync_imports += 1
+                return "PENDING_REVIEW"
+            self.mark_sync_import(journal, "APPLIED", applied_revision=revision)
+            payload["applied_revision"] = revision
+            state = "APPLIED"
         # Only the live importer can attest that a failed intent update or
         # rejected pre-write check never made database changes. Startup must
         # treat APPLYING as potentially written.

@@ -66,6 +66,7 @@ from netconsole.services.site_sync import (
 from netconsole.services.site_package_staging import (
     LIGHTWEIGHT_ASSET_COMMIT,
     SitePackageStagingLifecycle,
+    strip_local_sync_receipts,
     SitePackageStagingRecovery,
 )
 from netconsole.services.site_operation_authority import require_site_operation
@@ -3919,6 +3920,7 @@ def _copy_sanitized_database(source: Path, target: Path) -> int:
     target_connection = sqlite3.connect(target)
     try:
         source_connection.backup(target_connection)
+        strip_local_sync_receipts(target_connection)
         count = sanitize_device_credentials_for_package(target_connection)
         target_connection.commit()
         return count
@@ -4208,6 +4210,7 @@ def _copy_database_snapshot(source: Path, target: Path) -> None:
         ) from exc
     try:
         source_connection.backup(target_connection)
+        strip_local_sync_receipts(target_connection)
         target_connection.commit()
     finally:
         target_connection.close()

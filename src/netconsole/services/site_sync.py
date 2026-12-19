@@ -28,6 +28,8 @@ from netconsole.core.version import APP_VERSION
 from netconsole.services.site_package_staging import (
     SitePackageStagingLifecycle,
     is_site_database_relative_path,
+    strip_local_sync_receipts,
+    write_local_sync_receipt,
 )
 from netconsole.repositories.task_result_blob_repository import (
     TaskResultBlobError,
@@ -327,7 +329,7 @@ class SiteSyncService:
             tasks = record.root_path / "db" / "tasks.db"
             if tasks.is_file():
                 task_copy = payload_root / "databases" / "current" / "tasks.db"
-                _copy_database(tasks, task_copy)
+                _copy_sanitized_database(tasks, task_copy)
                 if exporting_task_id:
                     _omit_active_export_envelope(task_copy, exporting_task_id)
 
@@ -581,6 +583,12 @@ class SiteSyncService:
                 verify_scope()
             if check_cancel:
                 check_cancel()
+            local_commit_receipt = None
+            if (
+                not raw_only and pinned_return and manifest.get("file_entries") == []
+                and tasks_returned.is_file() and not database_plan.lldp.actions
+            ):
+                local_commit_receipt = (import_id.replace("-", ""), package_sha256, str(manifest["site_uuid"]))
             staged_asset_phase = not raw_only and os.name == "posix" and hasattr(os, "O_DIRECTORY")
             recovery.mkdir(parents=True, exist_ok=False)
             journal = self.staging_lifecycle.begin_sync_import(
@@ -598,6 +606,7 @@ class SiteSyncService:
                 staged_asset_phase=staged_asset_phase,
             )
             before_database = not raw_only
+            published_result = None
             try:
                 _copy_database(devices_local, recovery / "db" / "devices.db")
                 if tasks_local.is_file():
@@ -643,6 +652,7 @@ class SiteSyncService:
                         devices_local,
                         database_plan,
                         resolution_map,
+                        **({"receipt": local_commit_receipt} if local_commit_receipt else {}),
                     )
                     task_result = _apply_task_merge(
                         tasks_local,
@@ -650,6 +660,7 @@ class SiteSyncService:
                         resolution_map,
                         site_id=target.site_id,
                         site_aliases={target.display_name, target.root_path.name},
+                        **({"receipt": local_commit_receipt} if local_commit_receipt else {}),
                     )
 
                 metadata = self._read_metadata(target.root_path)
@@ -699,6 +710,11 @@ class SiteSyncService:
                 }
                 audit["result"] = result
                 _atomic_json(audit_path, audit)
+                published_result = result
+                if local_commit_receipt is not None:
+                    self.staging_lifecycle.record_sync_finalization_evidence(
+                        journal, local_commit_receipt[2],
+                    )
                 self.staging_lifecycle.mark_sync_import(
                     journal,
                     "APPLIED",
@@ -715,6 +731,8 @@ class SiteSyncService:
                 outcome = self.staging_lifecycle.reconcile_sync_import(journal, before_database=before_database)
                 if outcome == "PENDING_REVIEW":
                     _pending_database_recovery()
+                if outcome == "COMMITTED" and published_result is not None:
+                    return published_result
                 raise
 
     def record_field_baseline(
@@ -1559,6 +1577,8 @@ def _apply_database_plan(
     local: Path,
     plan: DatabaseMergePlan,
     resolutions: dict[str, dict[str, object]],
+    *,
+    receipt: tuple[str, str, str] | None = None,
 ) -> dict[str, int]:
     _require_resolvable_database_plan(plan)
     actions_by_entity = _chosen_database_updates(plan, resolutions)
@@ -1683,6 +1703,8 @@ def _apply_database_plan(
                          json.dumps(previous, ensure_ascii=False), json.dumps(current, ensure_ascii=False),
                          datetime.now(timezone.utc).isoformat()),
                     )
+            if receipt is not None:
+                write_local_sync_receipt(connection, receipt, "devices")
             connection.commit()
         except Exception:
             connection.rollback()
@@ -1771,6 +1793,7 @@ def _apply_task_merge(
     *,
     site_id: str = "",
     site_aliases: Collection[str] = (),
+    receipt: tuple[str, str, str] | None = None,
 ) -> dict[str, int]:
     if not returned.is_file():
         return {"new_tasks": 0, "updated_tasks": 0, "duplicate_tasks": 0}
@@ -1896,6 +1919,8 @@ def _apply_task_merge(
                     mapping,
                     skip=set(),
                 )
+            if receipt is not None:
+                write_local_sync_receipt(local_db, receipt, "tasks")
             local_db.commit()
         except Exception:
             local_db.rollback()
@@ -2623,9 +2648,8 @@ def _copy_database(source: Path, target: Path) -> None:
 def _copy_sanitized_database(source: Path, target: Path) -> int:
     _copy_database(source, target)
     with closing(connect_sqlite(target)) as connection:
-        if "devices" not in _table_names(connection):
-            return 0
-        count = sanitize_device_credentials_for_package(connection)
+        strip_local_sync_receipts(connection)
+        count = sanitize_device_credentials_for_package(connection) if "devices" in _table_names(connection) else 0
         connection.commit()
         return count
 
