@@ -209,6 +209,45 @@ def _active_raw(repo, run_id):
     return out
 
 
+@pytest.mark.parametrize("archive_first", [False, True], ids=["normal-first", "archive-first"])
+def test_overlapping_stop_modes_report_the_durable_existing_mode(legacy, archive_first):
+    paths, _, repo, supervisor, client = legacy
+    run_id = _start(client, supervisor)["run_id"]
+    _inject(supervisor.syslog_receiver, _FIRST)
+    _wait(lambda: supervisor.syslog_receiver.health_snapshot()["written"] == 1)
+    first_route, other_route = (
+        ("stop-and-archive", "stop") if archive_first else ("stop", "stop-and-archive")
+    )
+    accepted = client.post(f"{_ROOT}/{first_route}")
+    assert accepted.status_code == 202, accepted.text
+    operation_id = accepted.json()["operation_id"]
+    duplicate = client.post(f"{_ROOT}/{first_route}")
+    assert duplicate.status_code == 202 and duplicate.json()["operation_id"] == operation_id
+    assert "existing_stop_mode" not in duplicate.json()
+    before = repo.get_run(run_id)
+    pending = repo.get_operation(operation_id)
+
+    conflicting = client.post(f"{_ROOT}/{other_route}")
+    assert conflicting.status_code == 202, conflicting.text
+    assert conflicting.json()["operation_id"] == operation_id
+    assert conflicting.json()["existing_stop_mode"] == ("STOP_AND_ARCHIVE" if archive_first else "STOP")
+    assert "未切换" in conflicting.json()["message"]
+    assert repo.get_run(run_id) == before and repo.list_operations(run_id=run_id) == [pending]
+
+    supervisor._tick()
+    terminal = client.get(f"{_ROOT}/operations/{operation_id}")
+    assert terminal.status_code == 200 and terminal.json()["operation_state"] == "COMPLETED"
+    assert len(repo.list_operations(run_id=run_id)) == 1 and repo.get_active_run() is None
+    if archive_first:
+        assert terminal.json()["archive_outcome"] == {"kind": "READY"}
+        [row] = repo.list_archives()
+        artifact = paths.ground_unattended_root(_SITE) / row["relative_path"]
+        assert sha256(artifact.read_bytes()).hexdigest() == row["sha256"]
+    else:
+        assert terminal.json()["operation_type"] == "STOP"
+        assert "archive_outcome" not in terminal.json() and repo.list_archives() == []
+
+
 @pytest.mark.parametrize("stale_route", ["stop", "stop-and-archive"])
 def test_delayed_stop_does_not_reopen_a_run_that_finished_archiving(legacy, monkeypatch, stale_route):
     paths, _, repo, supervisor, client = legacy

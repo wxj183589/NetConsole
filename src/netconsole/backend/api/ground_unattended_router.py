@@ -18,6 +18,7 @@ from netconsole.core import app_logger
 from netconsole.core.v2_collection_engine import CollectionMode
 from netconsole.models.api.ground_unattended import (
     GroundActionResponseDTO,
+    GroundStopActionResponseDTO,
     GroundExecutionModesDTO,
     GroundReplayPreflightDTO,
     GroundReplaySource,
@@ -430,19 +431,21 @@ def resume(request: Request) -> GroundActionResponseDTO:
 
 @router.post(
     "/stop",
-    response_model=GroundActionResponseDTO,
+    response_model=GroundStopActionResponseDTO,
+    response_model_exclude_none=True,
     status_code=status.HTTP_202_ACCEPTED,
 )
-def stop(request: Request) -> GroundActionResponseDTO:
+def stop(request: Request) -> GroundStopActionResponseDTO:
     return _call(lambda: _service(request).stop(_site_id(request), archive=False))
 
 
 @router.post(
     "/stop-and-archive",
-    response_model=GroundActionResponseDTO,
+    response_model=GroundStopActionResponseDTO,
+    response_model_exclude_none=True,
     status_code=status.HTTP_202_ACCEPTED,
 )
-def stop_and_archive(request: Request) -> GroundActionResponseDTO:
+def stop_and_archive(request: Request) -> GroundStopActionResponseDTO:
     return _call(lambda: _service(request).stop(_site_id(request), archive=True))
 
 

@@ -1152,7 +1152,8 @@ async function runAction(key: string, callback: () => Promise<unknown>): Promise
   try {
     const result = await callback()
     if (isActionResponse(result)) {
-      ElMessage.success(result.message)
+      if (result.existing_stop_mode) ElMessage.warning(result.message)
+      else ElMessage.success(result.message)
       if (result.operation_id) {
         const operation = await getGroundOperation(result.operation_id)
         applyOperation({

@@ -31,6 +31,7 @@ from netconsole.services.ground_unattended.heartbeat_supervisor import HEARTBEAT
 from netconsole.models.api.ground_unattended import (
     GroundApIdentityDiagnosticsDTO,
     GroundActionResponseDTO,
+    GroundStopActionResponseDTO,
     GroundExecutionModesDTO,
     GroundReplaySource,
     GroundReplayPreflightDTO,
@@ -1887,7 +1888,7 @@ class GroundUnattendedApplicationService:
             state="RUNNING", run_id=str(run["run_id"]), message="深度采集调度将继续"
         )
 
-    def stop(self, site_id: str, *, archive: bool) -> GroundActionResponseDTO:
+    def stop(self, site_id: str, *, archive: bool) -> GroundStopActionResponseDTO:
         run = self._active(site_id)
         run_id = str(run["run_id"])
         now = datetime.now().astimezone().isoformat(timespec="milliseconds")
@@ -1942,16 +1943,23 @@ class GroundUnattendedApplicationService:
                 status_code=503,
             ) from exc
         if not created:
-            return GroundActionResponseDTO(
+            existing_mode = operation.get("operation_type")
+            mode_conflict = existing_mode in ("STOP", "STOP_AND_ARCHIVE") and existing_mode != values["operation_type"]
+            message = str(operation.get("message") or "停止请求正在处理")
+            if mode_conflict:
+                mode_text = "停止并归档" if existing_mode == "STOP_AND_ARCHIVE" else "正常停止（不创建归档）"
+                message = f"正在处理{mode_text}，未切换到本次请求的停止方式。"
+            return GroundStopActionResponseDTO(
                 state="STOPPING",
                 run_id=run_id,
                 operation_id=str(operation["operation_id"]),
-                message=str(operation.get("message") or "停止请求正在处理"),
+                existing_stop_mode=existing_mode if mode_conflict else None,
+                message=message,
             )
         self.supervisor.request(
             "stop", archive=archive, operation_id=operation_id
         )
-        return GroundActionResponseDTO(
+        return GroundStopActionResponseDTO(
             state="STOPPING",
             run_id=run_id,
             operation_id=operation_id,

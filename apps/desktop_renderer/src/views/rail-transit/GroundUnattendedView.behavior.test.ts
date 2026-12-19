@@ -1515,6 +1515,35 @@ describe('Ground unattended page loading behavior', () => {
     wrapper.unmount()
   })
 
+  it('warns when an existing normal stop is not switched to stop and archive', async () => {
+    const message = '正在处理正常停止（不创建归档），未切换到本次请求的停止方式。'
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    const warn = vi.spyOn(ElMessage, 'warning').mockImplementation(() => undefined as never)
+    const success = vi.spyOn(ElMessage, 'success').mockImplementation(() => undefined as never)
+    api.stopAndArchiveGroundRun.mockResolvedValueOnce({
+      accepted: true, state: 'STOPPING', run_id: 'run-1', operation_id: 'op-1',
+      existing_stop_mode: 'STOP', message,
+    })
+    api.getGroundOperation.mockResolvedValueOnce({
+      operation_id: 'op-1', run_id: 'run-1', operation_type: 'STOP', operation_state: 'PENDING',
+    })
+    const wrapper = mountPage()
+    try {
+      await flushPromises()
+      const view = wrapper.vm as unknown as { submitStop: (archive: boolean) => Promise<void> }
+      await view.submitStop(true)
+      expect(api.stopAndArchiveGroundRun).toHaveBeenCalledTimes(1)
+      expect(api.getGroundOperation).toHaveBeenCalledWith('op-1')
+      expect(warn).toHaveBeenCalledWith(message)
+      expect(success).not.toHaveBeenCalled()
+    } finally {
+      wrapper.unmount()
+      confirm.mockRestore()
+      warn.mockRestore()
+      success.mockRestore()
+    }
+  })
+
   it('keeps an older backend stop message when no archive category is present', async () => {
     api.getGroundStatus.mockResolvedValue({ ...status(), latest_operation_id: 'old-api', latest_operation_state: 'FAILED' })
     api.getGroundOperation.mockResolvedValue({

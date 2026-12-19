@@ -219,7 +219,15 @@ export interface GroundArchiveDetail {
     archive_sha256: string; manifest_sha256: string; file_count: number; legacy_manifest: boolean; message: string
   }
 }
-export interface GroundActionResponse { accepted: boolean; state: GroundRunState; run_id: string; operation_id: string; task_id?: string; message: string }
+export interface GroundActionResponse {
+  accepted: boolean
+  state: GroundRunState
+  run_id: string
+  operation_id: string
+  task_id?: string
+  message: string
+  existing_stop_mode?: 'STOP' | 'STOP_AND_ARCHIVE'
+}
 export type GroundQuickPingState = 'RUNNING' | 'STOPPING' | 'COMPLETED' | 'FAILED' | 'CANCELLED' | 'TIME_LIMIT' | 'INTERRUPTED'
 export type GroundDataMode = 'LIVE_COLLECTION' | 'HISTORICAL_PLAYBACK'
 export interface GroundQuickPingTarget {

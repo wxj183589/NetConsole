@@ -1364,6 +1364,10 @@ class GroundActionResponseDTO(ApiModel):
     message: str = ""
 
 
+class GroundStopActionResponseDTO(GroundActionResponseDTO):
+    existing_stop_mode: Literal["STOP", "STOP_AND_ARCHIVE"] | None = None
+
+
 class GroundModeSourceProgressDTO(ApiModel):
     name: str = Field(min_length=1, max_length=64, pattern=r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
     received: int = Field(ge=0, strict=True)
