@@ -1141,6 +1141,10 @@ _RUN_STATES_ACTIVE = {
 }
 
 
+class GroundRunNoLongerActiveError(RuntimeError):
+    """The run selected by an HTTP stop request is no longer active."""
+
+
 class GroundUnattendedRepository:
     def __init__(self, db_path: Path, *, site_id: str, read_only: bool = False) -> None:
         self.db_path = Path(db_path)
@@ -3839,6 +3843,7 @@ class GroundUnattendedRepository:
         *,
         run_state: str | None = None,
         requested_action: str | None = None,
+        require_active_run: bool = False,
     ) -> tuple[dict[str, Any], bool]:
         """Atomically claim the single active stop-operation slot for one run."""
 
@@ -3852,6 +3857,15 @@ class GroundUnattendedRepository:
             )
         run_id = str(row.get("run_id") or "")
         with self._transaction() as conn:
+            if require_active_run:
+                # The service's earlier active-run read can outlive a completed
+                # stop. Validate the same run under this write transaction.
+                run = conn.execute(
+                    "SELECT state FROM ground_unattended_runs WHERE site_id=? AND run_id=?",
+                    (self.site_id, run_id),
+                ).fetchone()
+                if run is None or str(run["state"]).upper() not in _RUN_STATES_ACTIVE:
+                    raise GroundRunNoLongerActiveError
             existing = conn.execute(
                 "SELECT * FROM ground_unattended_operations "
                 "WHERE site_id=? AND run_id=? "

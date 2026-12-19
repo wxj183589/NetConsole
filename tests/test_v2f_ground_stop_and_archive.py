@@ -8,6 +8,7 @@ import io
 import json
 import socket
 import zipfile
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from datetime import datetime
 from hashlib import sha256
@@ -206,6 +207,48 @@ def _active_raw(repo, run_id):
         assert sha256(data).hexdigest() == row["sha256"]
         out[rel] = (row["file_id"], tuple(_payload(json.loads(line)) for line in data.splitlines()), registered.stat().st_mtime_ns, stored)
     return out
+
+
+@pytest.mark.parametrize("stale_route", ["stop", "stop-and-archive"])
+def test_delayed_stop_does_not_reopen_a_run_that_finished_archiving(legacy, monkeypatch, stale_route):
+    paths, _, repo, supervisor, client = legacy
+    run = _start(client, supervisor)
+    run_id = run["run_id"]
+    _inject(supervisor.syslog_receiver, _FIRST)
+    _wait(lambda: supervisor.syslog_receiver.health_snapshot()["written"] == 1)
+    entered, release = Event(), Event()
+    original = repo.create_active_operation_if_absent
+
+    def delay_first_stop(values, **kwargs):
+        if not entered.is_set():
+            entered.set()
+            assert release.wait(10)
+        return original(values, **kwargs)
+
+    monkeypatch.setattr(repo, "create_active_operation_if_absent", delay_first_stop)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        stale = pool.submit(client.post, f"{_ROOT}/{stale_route}")
+        try:
+            assert entered.wait(10)
+            completed = _stop(client, supervisor, run_id)
+            assert completed["archive_outcome"] == {"kind": "READY"}
+            row = repo.get_archive(completed["result_summary"]["archive_id"])
+            artifact = paths.ground_unattended_root(_SITE) / row["relative_path"]
+            before = artifact.read_bytes()
+            terminal = repo.get_run(run_id)
+            assert repo.get_active_run() is None
+        finally:
+            release.set()
+        rejected = stale.result(timeout=10)
+
+    assert rejected.status_code == 409, rejected.text
+    assert rejected.json()["detail"]["code"] == "RUN_NOT_ACTIVE"
+    assert repo.get_run(run_id) == terminal and repo.get_active_run() is None
+    assert [item["operation_id"] for item in repo.list_operations(run_id=run_id)] == [
+        completed["operation_id"]
+    ]
+    assert artifact.read_bytes() == before
+    assert sha256(before).hexdigest() == row["sha256"]
 
 
 def test_ready_archive_survives_cold_catalog_and_does_not_claim_resident_ping_stopped(legacy, monkeypatch):

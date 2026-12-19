@@ -115,6 +115,7 @@ from netconsole.models.api.ground_unattended import (
 )
 from netconsole.repositories.ground_probe_facts import GroundProbeFactsRepository
 from netconsole.repositories.ground_unattended_repository import (
+    GroundRunNoLongerActiveError,
     GroundUnattendedRepository,
 )
 from netconsole.services.ground_unattended.deep_scheduler import (
@@ -1924,7 +1925,12 @@ class GroundUnattendedApplicationService:
                 values,
                 run_state="STOPPING",
                 requested_action="stop_and_archive" if archive else "stop",
+                require_active_run=True,
             )
+        except GroundRunNoLongerActiveError as exc:
+            raise GroundUnattendedError(
+                "RUN_NOT_ACTIVE", "原运行已不再活动，停止请求未受理", status_code=409
+            ) from exc
         except sqlite3.OperationalError as exc:
             if (getattr(exc, "sqlite_errorcode", 0) & 0xFF) not in (
                 sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED,
