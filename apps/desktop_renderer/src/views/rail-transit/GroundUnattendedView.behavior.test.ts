@@ -1418,6 +1418,107 @@ describe('Ground unattended page loading behavior', () => {
     wrapper.unmount()
   })
 
+  function scheduledFailure(kind = 'RAW_INCOMPLETE', overrides: Record<string, unknown> = {}) {
+    return {
+      operation_id: 'op-night', site_id: 'line-12', run_id: 'run-night',
+      operation_type: 'STOP_AND_ARCHIVE', operation_state: 'FAILED', operation_stage: 'FAILED',
+      stop_trigger: 'SCHEDULE_END', progress_percent: 100,
+      completed_at: new Date(Date.now() - 4 * 60 * 60 * 1_000).toISOString(),
+      archive_outcome: { kind }, result_summary: {},
+      ...overrides,
+    }
+  }
+
+  function nightStatus(overrides: Record<string, unknown> = {}) {
+    return { ...status(), latest_run_id: 'run-night', latest_operation_id: 'op-night', latest_operation_state: 'FAILED', ...overrides }
+  }
+
+  it.each(['RAW_INCOMPLETE', 'PROJECTION_DEFERRED'])('shows a same-run historical day-end %s after a cold page open', async (kind) => {
+    api.getGroundStatus.mockResolvedValue(nightStatus({ latest_archive_status: 'READY' }))
+    api.getGroundOperation.mockResolvedValue(scheduledFailure(kind))
+    api.listGroundRuns.mockResolvedValue({
+      items: [{ site_id: 'line-other', run_id: 'run-night', archive_status: 'READY', archive_id: 'another-site-ready' }],
+      total: 1,
+    })
+    const wrapper = mountPage()
+    await flushPromises()
+    const notice = wrapper.get('[data-testid="ground-archive-outcome"]')
+    expect(notice.text()).toContain('上次自动日终')
+    expect(notice.text()).toContain('不表示当前恢复状态')
+    expect(notice.text()).toContain('run-night')
+    expect(api.listGroundRuns).toHaveBeenCalledWith(expect.objectContaining({ signal: expect.anything() }), 1)
+    expect(api.stopAndArchiveGroundRun).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each(['too old', 'manual', 'different run', 'different site', 'same run READY', 'newer operation'])(
+    'does not resurrect a day-end notice for %s', async (scenario) => {
+      const overrides = scenario === 'too old'
+        ? { completed_at: new Date(Date.now() - 25 * 60 * 60 * 1_000).toISOString() }
+        : scenario === 'manual' ? { stop_trigger: 'USER_STOP_AND_ARCHIVE' }
+        : scenario === 'different run' ? { run_id: 'older-run' }
+        : scenario === 'different site' ? { site_id: 'line-old' }
+        : {}
+      const scenarioId = scenario === 'same run READY' ? 'op-ready-cold' : 'op-night'
+      api.getGroundStatus.mockResolvedValue(nightStatus({ latest_operation_id: scenario === 'newer operation' ? 'op-newer' : scenarioId }))
+      api.getGroundOperation.mockResolvedValue(scheduledFailure('RAW_INCOMPLETE', { ...overrides, operation_id: scenarioId }))
+      if (scenario === 'same run READY') {
+        api.listGroundRuns.mockResolvedValue({
+          items: [{ site_id: 'line-12', run_id: 'run-night', archive_id: 'ready-night', archive_status: 'READY' }],
+          total: 1,
+        })
+      }
+      const wrapper = mountPage()
+      await flushPromises()
+      expect(wrapper.find('[data-testid="ground-archive-outcome"]').exists()).toBe(false)
+      wrapper.unmount()
+    },
+  )
+
+  it('removes the historical notice when the same run later has a READY receipt', async () => {
+    api.getGroundStatus.mockResolvedValue(nightStatus({ latest_operation_id: 'op-ready-transition' }))
+    api.getGroundOperation.mockResolvedValue(scheduledFailure('RAW_INCOMPLETE', { operation_id: 'op-ready-transition' }))
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="ground-archive-outcome"]').exists()).toBe(true)
+    api.listGroundRuns.mockResolvedValue({
+      items: [{ site_id: 'line-12', run_id: 'run-night', archive_status: 'READY', archive_id: 'ready-night' }],
+      total: 1,
+    })
+    const view = wrapper.vm as unknown as { loadOperation: () => Promise<void> }
+    await view.loadOperation()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="ground-archive-outcome"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
+
+  it('remembers closing the scheduled notice across sites and page mounts without hiding another site', async () => {
+    let currentSite = 'line-12'
+    api.getGroundStatus.mockImplementation(async () => nightStatus({ site_id: currentSite, latest_operation_id: 'op-close-night' }))
+    api.getGroundOperation.mockImplementation(async () => scheduledFailure('RAW_INCOMPLETE', { site_id: currentSite, operation_id: 'op-close-night' }))
+    const wrapper = mountPage()
+    await flushPromises()
+    expect(wrapper.find('[data-testid="ground-archive-outcome"]').exists()).toBe(true)
+    const view = wrapper.vm as unknown as { dismissOperation: () => void }
+    view.dismissOperation()
+
+    currentSite = 'line-10'
+    window.dispatchEvent(new CustomEvent(SITE_CONTEXT_CHANGED_EVENT, { detail: { siteId: currentSite } }))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="ground-archive-outcome"]').exists()).toBe(true)
+
+    currentSite = 'line-12'
+    window.dispatchEvent(new CustomEvent(SITE_CONTEXT_CHANGED_EVENT, { detail: { siteId: currentSite } }))
+    await flushPromises()
+    expect(wrapper.find('[data-testid="ground-archive-outcome"]').exists()).toBe(false)
+    wrapper.unmount()
+
+    const reopened = mountPage()
+    await flushPromises()
+    expect(reopened.find('[data-testid="ground-archive-outcome"]').exists()).toBe(false)
+    reopened.unmount()
+  })
+
   it.each([
     ['PROJECTION_DEFERRED', '原文已保存，结构化解析待恢复', 'SYSLOG_PROJECTION_DEFERRED'],
     ['RAW_INCOMPLETE', '原始记录有缺口或尚未确认', 'SYSLOG_RAW_INCOMPLETE'],

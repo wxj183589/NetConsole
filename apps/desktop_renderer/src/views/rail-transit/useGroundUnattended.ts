@@ -66,6 +66,57 @@ interface SyslogCategoryPage {
   diagnostics: GroundQueryDiagnostics | null
 }
 
+const scheduledNoticeDurationMs = 24 * 60 * 60 * 1_000
+const scheduledNoticeStorageKey = 'netconsole.ground-scheduled-archive-dismissals.v1'
+const scheduledNoticeLimit = 64
+let transientScheduledDismissals: string[] = []
+
+function isScheduledArchiveIncident(operation: GroundOperation | null | undefined): boolean {
+  return operation?.operation_state === 'FAILED'
+    && operation.operation_type === 'STOP_AND_ARCHIVE'
+    && operation.stop_trigger === 'SCHEDULE_END'
+    && (operation.archive_outcome?.kind === 'RAW_INCOMPLETE' || operation.archive_outcome?.kind === 'PROJECTION_DEFERRED')
+}
+
+function scheduledNoticeKey(siteId: string, operationId: string): string {
+  return JSON.stringify([siteId, operationId])
+}
+
+function scheduledNoticeDismissals(): string[] {
+  try {
+    const stored = window.sessionStorage.getItem(scheduledNoticeStorageKey)
+    const parsed: unknown = stored && stored.length < 32_768 ? JSON.parse(stored) : []
+    return Array.isArray(parsed)
+      ? [...new Set([...parsed.slice(0, scheduledNoticeLimit).filter((key): key is string => typeof key === 'string' && key.length <= 384),
+        ...transientScheduledDismissals])].slice(-scheduledNoticeLimit)
+      : transientScheduledDismissals
+  } catch {
+    return transientScheduledDismissals
+  }
+}
+
+function rememberScheduledNotice(operation: GroundOperation): void {
+  const key = scheduledNoticeKey(operation.site_id, operation.operation_id)
+  if (key.length > 384) return
+  transientScheduledDismissals = [...scheduledNoticeDismissals().filter(value => value !== key), key].slice(-scheduledNoticeLimit)
+  try {
+    window.sessionStorage.setItem(scheduledNoticeStorageKey, JSON.stringify(transientScheduledDismissals))
+  } catch { /* Keep in-memory dismissals if storage is unavailable. */ }
+}
+
+function scheduledIncidentAge(operation: GroundOperation): number {
+  return Date.now() - Date.parse(operation.completed_at || operation.updated_at)
+}
+
+function isCurrentScheduledIncident(operation: GroundOperation, status: GroundStatus | null): boolean {
+  const elapsed = scheduledIncidentAge(operation)
+  return Boolean(operation.site_id && operation.run_id && operation.operation_id
+    && operation.site_id === status?.site_id && operation.run_id === status.latest_run_id
+    && operation.operation_id === status.latest_operation_id && status.latest_operation_state === 'FAILED'
+    && elapsed >= 0 && elapsed < scheduledNoticeDurationMs
+    && !scheduledNoticeDismissals().includes(scheduledNoticeKey(operation.site_id, operation.operation_id)))
+}
+
 export function createGroundContext(mode: 'live' | 'replay' = 'live') {
 const replay = mode === 'replay'
 const activeTab = ref(replay ? 'playback' : 'overview')
@@ -353,7 +404,13 @@ const monitoringRunning = computed(() => status.value?.state === 'RUNNING')
 
 const operationActive = computed(() => Boolean(activeOperation.value && ['PENDING', 'RUNNING'].includes(activeOperation.value.operation_state)))
 
-const visibleOperation = computed(() => activeOperation.value ?? latestTerminalOperation.value)
+const visibleOperation = computed(() => {
+  const terminal = latestTerminalOperation.value
+  if (activeOperation.value) return activeOperation.value
+  return terminal && (!isScheduledArchiveIncident(terminal) || isCurrentScheduledIncident(terminal, status.value))
+    ? terminal : null
+})
+const visibleScheduledArchiveIncident = computed(() => isScheduledArchiveIncident(visibleOperation.value))
 
 const selectedRun = computed(() => runs.value.find((row) => row.run_id === selectedRunId.value) ?? null)
 
@@ -885,15 +942,35 @@ async function loadOperation(silent = true): Promise<void> {
     const active = await getActiveGroundOperation({ signal })
     if (active) return { active, terminal: null }
     const operationId = status.value?.latest_operation_id
+    const key = scheduledNoticeKey(status.value?.site_id ?? '', operationId ?? '')
     if (
       !operationId
       || dismissedTerminalOperationIds.has(operationId)
+      || scheduledNoticeDismissals().includes(key)
       || !['COMPLETED', 'FAILED'].includes(status.value?.latest_operation_state || '')
     ) return { active: null, terminal: null }
-    if (latestTerminalOperation.value?.operation_id === operationId) {
-      return { active: null, terminal: latestTerminalOperation.value }
+    const terminal = latestTerminalOperation.value?.operation_id === operationId
+      ? latestTerminalOperation.value : await getGroundOperation(operationId, { signal })
+    if (isScheduledArchiveIncident(terminal)) {
+      if (terminal.operation_id === operationId && terminal.site_id === status.value?.site_id
+          && scheduledIncidentAge(terminal) >= scheduledNoticeDurationMs) {
+        dismissedTerminalOperationIds.add(operationId)
+      }
+      if (!isCurrentScheduledIncident(terminal, status.value)) return { active: null, terminal: null }
+      // A later archive registration may repair the same run without rewriting its historical stop receipt.
+      // An unavailable lookup is not recovery evidence; this notice is about what happened at stop time.
+      const exactRun = (await listGroundRuns({ signal }, 1).catch(() => undefined))?.items.find(
+        run => run.site_id === terminal.site_id && run.run_id === terminal.run_id,
+      )
+      if (isCurrentScheduledIncident(terminal, status.value) && exactRun?.archive_status === 'READY' && exactRun.archive_id) {
+        rememberScheduledNotice(terminal)
+        return { active: null, terminal: null }
+      }
+      return { active: null, terminal: isCurrentScheduledIncident(terminal, status.value) ? terminal : null }
     }
-    const terminal = await getGroundOperation(operationId, { signal })
+    if (latestTerminalOperation.value?.operation_id === operationId) {
+      return { active: null, terminal }
+    }
     // A blocked archive still needs its owners protected after a restart.
     // Keep this one terminal notice until dismissed; leave the old brief
     // treatment of unrelated historical terminal notices unchanged.
@@ -945,6 +1022,7 @@ function applyOperation(value: { active: GroundOperation | null; terminal: Groun
 function dismissOperation(): void {
   const operation = latestTerminalOperation.value
   if (!operation) return
+  if (isScheduledArchiveIncident(operation)) rememberScheduledNotice(operation)
   dismissedTerminalOperationIds.add(operation.operation_id)
   latestTerminalOperation.value = null
 }
@@ -1030,9 +1108,14 @@ function schedulePoll(): void {
       pollDue('status', monitoringRunning.value ? 5_000 : 20_000, () => loadStatus())
       if (operationActive.value || status.value?.active_operation_id) {
         pollDue('operation', 2_000, () => loadOperation())
+      } else if (isScheduledArchiveIncident(latestTerminalOperation.value)) {
+        pollDue('operation', 20_000, () => loadOperation())
       } else if (
         status.value?.latest_operation_id
         && !dismissedTerminalOperationIds.has(status.value.latest_operation_id)
+        && !scheduledNoticeDismissals().includes(
+          scheduledNoticeKey(status.value.site_id, status.value.latest_operation_id),
+        )
         && latestTerminalOperation.value?.operation_id !== status.value.latest_operation_id
       ) {
         pollDue('operation', 2_000, () => loadOperation())
@@ -2519,6 +2602,7 @@ running,
 monitoringRunning,
 operationActive,
 visibleOperation,
+visibleScheduledArchiveIncident,
 selectedRun,
 historicalRun,
 runHistoryDeleteBlocked,

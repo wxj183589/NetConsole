@@ -2,7 +2,7 @@
 import { computed } from 'vue'
 import type { GroundArchiveOutcome } from '../../types/groundUnattended'
 
-const props = defineProps<{ outcome: GroundArchiveOutcome; runId: string }>()
+const props = defineProps<{ outcome: GroundArchiveOutcome; runId: string; historicalSchedule?: boolean }>()
 const descriptions: Record<GroundArchiveOutcome['kind'], { title: string; detail: string }> = {
   READY: { title: '归档目录已登记', detail: '可按运行编号在历史归档单独校验这个 ZIP。' },
   OWNERSHIP_CONFLICT: { title: '归档被原文归属保护阻止', detail: '同日目录还有其他运行的已登记原文。本次未发布归档 ZIP，系统未自动清理这些原文。' },
@@ -10,7 +10,15 @@ const descriptions: Record<GroundArchiveOutcome['kind'], { title: string; detail
   PROJECTION_DEFERRED: { title: '原文已保存，结构化解析待恢复', detail: '待解析不等于原文丢失，本次未完成归档。' },
   RAW_INCOMPLETE: { title: '原始记录有缺口或尚未确认', detail: '不能作为完整归档发布。' },
 }
-const notice = computed(() => descriptions[props.outcome.kind])
+const notice = computed(() => {
+  if (props.historicalSchedule && props.outcome.kind === 'RAW_INCOMPLETE') {
+    return { title: '上次自动日终曾发现 Syslog 原文缺口或未确认完整性', detail: '该次未发布完整归档。此为当时的回执，不表示当前恢复状态。' }
+  }
+  if (props.historicalSchedule && props.outcome.kind === 'PROJECTION_DEFERRED') {
+    return { title: '上次自动日终已保存 Syslog 原文，当时结构化解析延期', detail: '该次未完成归档。此为当时的回执，不表示当前恢复状态。' }
+  }
+  return descriptions[props.outcome.kind]
+})
 const conflicting = computed(() => (props.outcome.conflicting_run_ids || []).filter(id => id !== props.runId && /^[A-Za-z0-9][A-Za-z0-9._-]{0,99}$/.test(id)).slice(0, 8))
 </script>
 
