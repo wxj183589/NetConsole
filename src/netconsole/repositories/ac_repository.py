@@ -5,6 +5,7 @@ from netconsole.core.settings import site_database_optical_rx_threshold
 
 import json
 import re
+import sqlite3
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -52,6 +53,7 @@ from netconsole.core.storage.lldp_retention import (
     upsert_lldp_current_and_history,
 )
 from netconsole.core.storage.optical_retention import (
+    OPTICAL_RETENTION_AUTHORITY,
     optical_observation_is_older,
     update_ap_optical_treatment,
     upsert_optical_current_and_history,
@@ -2232,6 +2234,31 @@ class AcRepository:
                 conn, self.database.path, ("ap_endpoints", self.site_id, ap_uuid),
                 "trackside_ap_history_revision", load,
             )
+
+    def list_ap_optical_endpoints_for_page(
+        self, ap_uuids: list[str],
+    ) -> list[dict[str, object | None]]:
+        """Read exact AP endpoints from the bounded authority, never the history."""
+        if len(ap_uuids) > 200:
+            raise ValueError("AP optical endpoint page is limited to 200 identities")
+        uuids = sorted({value for value in ap_uuids if value})
+        if not uuids:
+            return []
+        placeholders = ", ".join("?" for _ in uuids)
+        with self.database.connect_readonly() as conn:
+            try:
+                rows = conn.execute(
+                    "SELECT ap_uuid, ap_mac_normalized, rx_dbm, status, collected_at, payload_json "
+                    "FROM optical_current WHERE site_id=? AND side='AP' "
+                    f"AND ap_identity IN ({placeholders}) AND ap_identity = ap_uuid "
+                    "AND EXISTS (SELECT 1 FROM optical_retention_meta WHERE key='authority' AND value=?)",
+                    [self.site_id, *uuids, OPTICAL_RETENTION_AUTHORITY],
+                ).fetchall()
+            except sqlite3.OperationalError as exc:
+                if str(exc) in {"no such table: optical_current", "no such table: optical_retention_meta"}:
+                    return []
+                raise
+        return [dict(row) for row in rows]
 
     def list_ap_optical_treatments(self) -> list[dict[str, object | None]]:
         with self.database.connect_readonly() as conn:

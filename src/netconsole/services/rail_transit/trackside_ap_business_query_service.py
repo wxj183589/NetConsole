@@ -1,11 +1,13 @@
 from __future__ import annotations
 
-from netconsole.core.optical_rx_threshold import OPTICAL_BUSINESS_RX_MIN_DBM
+import json
 
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
+from datetime import datetime
 
 from netconsole.core.database import Database
+from netconsole.core.optical_rx_threshold import OPTICAL_BUSINESS_RX_MIN_DBM, parse_optical_rx_dbm
 from netconsole.core.paths import PathResolver
 from netconsole.core.performance_profiling import profile_repository
 from netconsole.services.site_manager import SiteManager
@@ -17,6 +19,7 @@ from netconsole.models.api.trackside_ap_business import (
     TracksideSwitchDeviceDTO,
 )
 from netconsole.models.device import Device
+from netconsole.repositories.ac_repository import AcRepository
 from netconsole.repositories.device_repository import DeviceRepository
 from netconsole.adapters.trackside_switch import resolve_trackside_switch_adapter
 from netconsole.parsers.h3c.ac.state_mapper import classify_fit_ap_state
@@ -47,6 +50,68 @@ from netconsole.services.rail_transit.effective_trackside_ap_scope import (
     TracksideApScopeContext,
     configured_maintenance_device_ids,
 )
+
+
+def _failed_ap_with_current_binding(row: Mapping[str, object | None]) -> str:
+    if (
+        str(row.get("ap_optical_collection_status") or "").strip().casefold() not in {"failed", "timeout", "error"}
+        or not row.get("ap_optical_applicable", True)
+        or row.get("lldp_match_status") != "MATCHED"
+        or row.get("identity_match_status") == "ambiguous"
+        or not row.get("ac_device_uuid")
+    ):
+        return ""
+    mac = normalize_mac_key(row.get("ap_mac"))
+    if not mac or mac != normalize_mac_key(row.get("lldp_observed_neighbor_mac")):
+        return ""
+    return str(row.get("ap_uuid") or "")
+
+
+def _optical_sample_time(value: object) -> datetime | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    return parsed if parsed.tzinfo is not None else None
+
+
+def _verified_previous_ap_sample(
+    row: Mapping[str, object | None],
+    endpoint: Mapping[str, object | None],
+) -> Mapping[str, object | None]:
+    mac = normalize_mac_key(row.get("ap_mac"))
+    if not mac or mac != endpoint.get("ap_mac_normalized"):
+        return {}
+    try:
+        payload = json.loads(str(endpoint.get("payload_json") or ""))
+    except ValueError:
+        return {}
+    if (
+        not isinstance(payload, dict)
+        or payload.get("ac_device_uuid") != row.get("ac_device_uuid")
+        or payload.get("ap_uuid") != row.get("ap_uuid")
+        or normalize_mac_key(payload.get("ap_mac")) != mac
+        or str(payload.get("status") or "").strip().casefold() != "success"
+    ):
+        return {}
+    rx = parse_optical_rx_dbm(endpoint.get("rx_dbm"))
+    # The bounded endpoint may advance without a new payload for unchanged
+    # values. Do not relabel that timestamp as a verified original sample.
+    sampled_at = _optical_sample_time(payload.get("collected_at"))
+    failed_at = _optical_sample_time(row.get("ap_optical_collected_at"))
+    if (
+        rx is None
+        or parse_optical_rx_dbm(payload.get("rx_power")) != rx
+        or payload.get("collected_at") != endpoint.get("collected_at")
+        or sampled_at is None
+        or failed_at is None
+        or sampled_at >= failed_at
+    ):
+        return {}
+    return endpoint
+
 
 class TracksideApBusinessQueryService:
     """读取 Qt 轨旁 AP 业务页同一份 Repository 与光衰规则。"""
@@ -219,9 +284,16 @@ class TracksideApBusinessQueryService:
         size = max(1, min(int(page_size), 200))
         start = (current_page - 1) * size
         terminal_devices = self._terminal_devices_by_uuid(snapshot.all_devices)
+        page_rows = enriched[start : start + size]
+        failed_ap_ids = [_failed_ap_with_current_binding(row) for row, _ in page_rows]
+        ids_to_read = [ap_id for ap_id in failed_ap_ids if ap_id]
+        endpoints = {
+            str(endpoint["ap_uuid"]): endpoint
+            for endpoint in AcRepository(database).list_ap_optical_endpoints_for_page(ids_to_read)
+        } if ids_to_read else {}
         items = [
-            self._row(row, severity, terminal_devices)
-            for row, severity in enriched[start : start + size]
+            self._row(row, severity, terminal_devices, _verified_previous_ap_sample(row, endpoints.get(ap_id, {})))
+            for (row, severity), ap_id in zip(page_rows, failed_ap_ids, strict=True)
         ]
         return TracksideApBusinessPageDTO(
             items=items,
@@ -370,7 +442,9 @@ class TracksideApBusinessQueryService:
         row: dict[str, object | None],
         severity: str,
         terminal_devices: Mapping[str, Device],
+        ap_last_known: Mapping[str, object | None] | None = None,
     ) -> TracksideApBusinessRowDTO:
+        ap_last_known = ap_last_known or {}
         observed_neighbor_mac = str(row.get("lldp_observed_neighbor_mac") or "")
         lldp_match_status = str(row.get("lldp_match_status") or "")
         effective_station_id = str(
@@ -406,6 +480,9 @@ class TracksideApBusinessQueryService:
                 collected_at=row.get("ap_optical_collected_at"), threshold_dbm=threshold,
                 collection_status=row.get("ap_optical_collection_status"),
                 error=row.get("ap_optical_collection_error"),
+                last_known_rx_power=ap_last_known.get("rx_dbm"),
+                last_known_collected_at=ap_last_known.get("collected_at"),
+                last_known_status=ap_last_known.get("status"),
             ),
             switch_engineering_context=row.get("switch_engineering_context") or {},
             point_engineering_context=row.get("point_engineering_context") or {},

@@ -45,7 +45,7 @@ NODES = (
 )
 
 
-def seed(paths, *, separate_dom_time=False, first_sample_time=None):
+def seed(paths, *, separate_dom_time=False, first_sample_time=None, include_first_dom=True):
     db = Database(paths.site_db_path(SITE))
     db.initialize()
     site = SiteManager(paths)
@@ -111,11 +111,12 @@ def seed(paths, *, separate_dom_time=False, first_sample_time=None):
             }),
         })
         resources.append({"ap_uuid": ap, "ap_name": ap, "ap_mac": mac, "state": state, "updated_at": stamp})
-        optics.append({
-            "ap_uuid": ap, "ap_name": ap, "ap_mac": mac, "rx_power": "-22.50" if i == 1 else "-9.00",
-            "collected_at": first_sample_time if i == 1 and first_sample_time is not None else sample_stamp,
-            "updated_at": stamp, "status": "success",
-        })
+        if i != 1 or include_first_dom:
+            optics.append({
+                "ap_uuid": ap, "ap_name": ap, "ap_mac": mac, "rx_power": "-22.50" if i == 1 else "-9.00",
+                "collected_at": first_sample_time if i == 1 and first_sample_time is not None else sample_stamp,
+                "updated_at": stamp, "status": "success",
+            })
         iface = f"XGE1/0/{i}"
         facts.replace_device_interfaces(key, [{
             "interface_name": iface, "description": "Trackside AP", "link_status": "UP",
@@ -463,3 +464,99 @@ def test_trackside_ap_sample_freshness_uses_dom_time_not_business_update(tmp_pat
         source[abnormal[0].index("AP名称")] for source in abnormal[1:] if source[0] is not None
     }
     assert (row["ap_name"] in abnormal_aps) is (sample_age == "fresh")
+
+
+
+@pytest.mark.parametrize(
+    "authority",
+    ["valid", "shared_uuid", "wrong_mac", "never_succeeded", "unproven_time", "newer_read", "missing_authority"],
+)
+def test_trackside_failed_ap_keeps_only_its_verified_earlier_dom_in_last_known(tmp_path, monkeypatch, authority):
+    paths = PathResolver(app_root=tmp_path, data_root=tmp_path / "data")
+    now = datetime.now(timezone.utc).replace(microsecond=0)
+    first_at = (now - timedelta(minutes=5)).isoformat()
+    failed_at = (now - timedelta(minutes=1)).isoformat()
+    seed(paths, first_sample_time=first_at, include_first_dom=authority != "never_succeeded")
+    db = Database(paths.site_db_path(SITE))
+    ac = AcRepository(db)
+    controller = "f21-simulated-controller"
+    target = {"ap_uuid": "F21-AP-1", "ap_name": "F21-AP-1", "ap_mac": "0200-0000-2101"}
+    ac.replace_fit_ap_optical(controller, [{
+        **target, "status": "failed", "error_message": "fixture optical timeout",
+        "collected_at": failed_at, "updated_at": now.isoformat(),
+    }])
+    if authority == "shared_uuid":
+        ac.replace_fit_ap_optical("different-controller", [{
+            **target, "status": "success", "rx_power": "-23.20",
+            "collected_at": (now - timedelta(minutes=4)).isoformat(),
+        }])
+    else:
+        # Synthetic authority corruption or a newer concurrent endpoint, after
+        # the failed legacy snapshot was written; do not modify the app data path.
+        with closing(db.connect()) as conn, conn:
+            if authority == "wrong_mac":
+                conn.execute(
+                    "UPDATE optical_current SET ap_mac=?, ap_mac_normalized=? "
+                    "WHERE site_id=? AND ap_identity=? AND side='AP'",
+                    ("0200-0000-99ff", "0200000099ff", SITE, target["ap_uuid"]),
+                )
+            elif authority == "unproven_time":
+                conn.execute(
+                    "UPDATE optical_current SET collected_at=? "
+                    "WHERE site_id=? AND ap_identity=? AND side='AP'",
+                    ((now - timedelta(minutes=3)).isoformat(), SITE, target["ap_uuid"]),
+                )
+            elif authority == "missing_authority":
+                conn.execute("DROP TABLE optical_retention_meta")
+            elif authority == "newer_read":
+                conn.execute(
+                    "UPDATE optical_current SET collected_at=?, "
+                    "payload_json=json_set(payload_json, '$.collected_at', ?) "
+                    "WHERE site_id=? AND ap_identity=? AND side='AP'",
+                    (now.isoformat(), now.isoformat(), SITE, target["ap_uuid"]),
+                )
+    app = create_app(
+        RuntimeMode.TEST, paths=paths, agent_service=_NoopAsyncService(),
+        traffic_service=_NoopAsyncService(), frontend_dist=tmp_path / "absent",
+    )
+    for feature in ("capability.trackside_ap.plan", "module.trackside_ap"):
+        _enable_feature(app, feature)
+
+    sql = []
+    if authority == "valid":
+        original_connect = Database.connect_readonly
+
+        def trace_reads(self):
+            connection = original_connect(self)
+            connection.set_trace_callback(sql.append)
+            return connection
+
+        monkeypatch.setattr(Database, "connect_readonly", trace_reads)
+
+    with TestClient(app) as client:
+        rows = _response(client.get(BUSINESS + "/rows", params={
+            "query": target["ap_name"], "page_size": 1, "expected_site": SITE,
+        }))
+        status = _response(client.get(BUSINESS + "/plan/online-status", params={"expected_site": SITE}))
+    row, = rows["items"]
+    assert rows["total"] == 1
+    assert row["ap_name"] == target["ap_name"]
+    assert row["ap_rx_power"] in (None, "")
+    assert row["ap_optical"]["collection_status"] == "failed"
+    assert row["ap_optical"]["rx_power"] == row["ap_optical"]["collected_at"] == ""
+    if authority == "valid":
+        assert float(row["ap_optical"]["last_known_rx_power"]) == -22.50
+        assert row["ap_optical"]["last_known_collected_at"] == first_at
+        assert row["ap_optical"]["last_known_collected_at"] != failed_at
+        endpoint_reads = [statement for statement in sql if "ap_identity IN" in statement and "optical_current" in statement]
+        statement, = endpoint_reads
+        assert "ap_identity IN ('F21-AP-1')" in statement
+        with closing(db.connect_readonly()) as conn:
+            steps = conn.execute(f"EXPLAIN QUERY PLAN {statement}").fetchall()
+        assert any("SEARCH optical_current USING INDEX" in str(step[3]) for step in steps)
+        assert not any("SCAN optical_current" in str(step[3]) for step in steps)
+        with pytest.raises(ValueError, match="limited to 200"):
+            ac.list_ap_optical_endpoints_for_page(["fixture-ap"] * 201)
+    else:
+        assert row["ap_optical"]["last_known_rx_power"] == row["ap_optical"]["last_known_collected_at"] == ""
+    assert rows["optical_abnormal_count"] == status["optical_problem_count"] == 0
