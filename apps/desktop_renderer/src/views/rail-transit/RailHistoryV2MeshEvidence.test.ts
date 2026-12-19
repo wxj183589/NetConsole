@@ -40,7 +40,12 @@ it('opens the actual mesh archive event table and inspects only the selected rec
   }}})
   try {
     await flushPromises(); await w.get('#mesh-tab').trigger('click'); await flushPromises()
-    await w.get('select[aria-label="数据源"]').setValue('archive'); await flushPromises()
+    const source = w.get('select[aria-label="数据源"]')
+    const clockNotice = '时间按 AC 原样钟值以 UTC+08:00 展示，未经跨源校准'
+    expect(w.text()).not.toContain(clockNotice)
+    await source.setValue('archive'); await flushPromises()
+    const notice = w.findAll('[role="status"]').find(node => node.text().includes(clockNotice))
+    expect(notice?.text()).toContain('不表示事件已对齐，也不能据此判断切换或丢包原因')
     await w.get('.track-toolbar-actions button').trigger('click'); await flushPromises()
     await w.get('.events-panel .observation').trigger('click'); await flushPromises()
     expect(requests).toEqual([])
@@ -80,5 +85,7 @@ it('opens the actual mesh archive event table and inspects only the selected rec
     await scope.setValue('all')
     expect(context.findAll('tbody tr').map(row => row.get('td').text())).toEqual(['9', '10', '11', '12'])
     expect(requests).toHaveLength(2)
+    await source.setValue('business'); await flushPromises()
+    expect(w.text()).not.toContain(clockNotice)
   } finally { w.unmount(); clearSiteContext() }
 })

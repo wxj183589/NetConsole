@@ -399,7 +399,12 @@ export class ArchiveMeshDataAdapter implements HistoryV2Adapter {
         } : {}),
       },
     }))
-    return { domain: this.domain, query, points, events, full_start_time: query.start_time, full_end_time: query.end_time, next_cursor: nextCursor, truncated: Boolean(nextCursor) || eventItems.length > events.length, cache: 'miss', source_mode: 'archive-read-only' }
+    return {
+      domain: this.domain, query, points, events, full_start_time: query.start_time, full_end_time: query.end_time,
+      next_cursor: nextCursor, truncated: Boolean(nextCursor) || eventItems.length > events.length,
+      cache: 'miss', source_mode: 'archive-read-only',
+      source_status: 'AC Mesh-Link 归档：时间按 AC 原样钟值以 UTC+08:00 展示，未经跨源校准。与 MR、Syslog 或 Ping 的时间接近，不表示事件已对齐，也不能据此判断切换或丢包原因。',
+    }
   }
 }
 
