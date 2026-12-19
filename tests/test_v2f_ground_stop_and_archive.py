@@ -10,7 +10,7 @@ import socket
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
-from datetime import datetime
+from datetime import datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from queue import Full
@@ -422,10 +422,28 @@ def test_same_day_restart_after_write_failure_preserves_confirmed_owner_and_neve
 
 
 @pytest.mark.parametrize("fault", ["projection", "raw_gap"])
-@pytest.mark.parametrize("ac_stop_timeout", [False, True])
-def test_stop_status_separates_projection_deferral_from_unwritten_raw(legacy, monkeypatch, fault, ac_stop_timeout):
-    _paths, _, repo, supervisor, client = legacy
-    run = _start(client, supervisor)
+@pytest.mark.parametrize(("trigger", "ac_stop_timeout"), [
+    ("manual", False),
+    ("manual", True),
+    ("schedule", True),
+])
+def test_stop_status_separates_projection_deferral_from_unwritten_raw(legacy, monkeypatch, fault, trigger, ac_stop_timeout):
+    paths, _, repo, supervisor, client = legacy
+    clock = [supervisor.now_provider()]
+    frozen_end = None
+    if trigger == "manual":
+        run = _start(client, supervisor)
+    else:
+        repo.save_profile(repo.get_profile().model_copy(update={
+            "schedule_start_time": "07:00", "schedule_end_time": "23:00", "timezone": "Asia/Shanghai",
+        }))
+        monkeypatch.setattr(supervisor, "now_provider", lambda: clock[0])
+        supervisor._tick()  # Real scheduling decision; no manual start or stop request.
+        run = repo.get_active_run()
+        assert run and run["state"] == "RUNNING"
+        frozen_end = datetime.fromisoformat(run["scheduled_end_at"])
+        assert frozen_end.hour == 23
+        repo.save_profile(repo.get_profile().model_copy(update={"schedule_end_time": "16:00"}))
     receiver = supervisor.syslog_receiver
     with monkeypatch.context() as hook:
         if ac_stop_timeout:
@@ -457,7 +475,29 @@ def test_stop_status_separates_projection_deferral_from_unwritten_raw(legacy, mo
         health = client.get(_ROOT + "/health")
         assert health.status_code == 200, health.text
         assert health.json()["received"] == 2
-        op = _stop(client, supervisor, run["run_id"])
+        if frozen_end is None:
+            op = _stop(client, supervisor, run["run_id"])
+            assert op["stop_trigger"] == "USER_STOP_AND_ARCHIVE"
+        else:
+            clock[0] = frozen_end - timedelta(seconds=1)
+            supervisor._tick()
+            assert repo.get_active_run()["state"] == "RUNNING"
+            assert client.get(_ROOT + "/operations/latest").json() is None
+            clock[0] = frozen_end
+            supervisor._tick()
+            accepted = client.get(_ROOT + "/operations/active")
+            assert accepted.status_code == 200, accepted.text
+            receipt = accepted.json()
+            assert receipt["run_id"] == run["run_id"] and receipt["operation_type"] == "STOP_AND_ARCHIVE"
+            assert receipt["stop_trigger"] == "SCHEDULE_END" and receipt["requested_by"] == "schedule"
+            assert receipt["operation_state"] == "RUNNING" and receipt["operation_stage"] == "STOP_REQUESTED"
+            supervisor._tick()  # Finalize the scheduled operation using the same real worker and archive boundary.
+            latest = client.get(_ROOT + "/operations/latest")
+            assert latest.status_code == 200, latest.text
+            op = latest.json()
+            assert op["operation_id"] == receipt["operation_id"] and op["stop_trigger"] == "SCHEDULE_END"
+            assert client.get(_ROOT + "/operations/" + op["operation_id"]).json() == op
+            assert client.get(_ROOT + "/operations/active").json() is None
     assert op["operation_state"] == "FAILED"
     summary = op["result_summary"]
     assert summary.get("archive_status") != "READY"
@@ -482,6 +522,7 @@ def test_stop_status_separates_projection_deferral_from_unwritten_raw(legacy, mo
         assert not summary["syslog"]["data_complete"] and summary["syslog"]["dropped_count"] == 1
         assert retained == {_FIRST}
     assert client.get(_ROOT + "/archives").json()["items"] == []
+    assert not list(paths.ground_unattended_archives_dir(_SITE).glob("*.zip"))
 
 
 def test_actual_managed_dual_stop_drains_two_sources_and_never_reopens_their_sealed_generations(managed_setup):
