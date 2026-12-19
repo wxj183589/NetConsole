@@ -162,6 +162,7 @@ def test_private_windows_capture_checks_same_handle_owner_dacl(tmp_path, monkeyp
     _assert_native_writer_receipt_composition(root)
     _assert_native_product_receiver(root, active)
     _assert_native_receiver_process_interruption(tmp_path, root, active)
+    _assert_crash_snapshot_guard(tmp_path, root, set_fixture_acl)
 
     set_fixture_acl(leaf, wide=True)
     with pytest.raises(ValueError, match="unrelated identity"):
@@ -271,6 +272,10 @@ def _assert_native_product_receiver(root, active):
                 registration = receiver.start(**args)
                 assert registration is not None
                 assert receiver.start(**args) == registration
+                # The real receiver holds the Raw writer until it has drained.
+                with pytest.raises(OSError) as busy:
+                    probe.read_private_windows_test_crash_snapshot(root, slot)
+                assert busy.value.winerror == 32
                 (sender if expected else other).sendto(suite_payload, registration.address)
                 try:
                     deadline = time.monotonic() + 3
@@ -302,7 +307,6 @@ def _assert_native_product_receiver(root, active):
 def _assert_native_receiver_process_interruption(workspace, root, active):
     import hashlib
     import json
-    import shutil
     import sys
     from contextlib import closing
 
@@ -338,7 +342,11 @@ def _assert_native_receiver_process_interruption(workspace, root, active):
         assert marker["transaction"] is (phase != "after-confirm")
 
         # Quarantined originals must not be altered to make the test pass.
-        files = {child.name: child.read_bytes() for child in stream.iterdir()}
+        captured = probe.read_private_windows_test_crash_snapshot(root, slot)
+        files = dict(captured.files)
+        assert captured.volume and captured.stream_id and len(captured.file_ids) == len(files)
+        assert len({identity for _, identity in captured.file_ids}) == len(files)
+        assert {child.name: child.read_bytes() for child in stream.iterdir()} == files
         assert f"{index_name}-wal" in files and f"{index_name}-shm" in files
         assert files["1.raw"] == payload  # Observed after process exit, not proof of power-loss durability.
         with pytest.raises(ValueError, match="unverified sidecars"):
@@ -351,7 +359,7 @@ def _assert_native_receiver_process_interruption(workspace, root, active):
         forensic = workspace / ("forensic-" + phase)
         forensic.mkdir()
         for name in (index_name, index_name + "-wal", index_name + "-shm"):
-            shutil.copyfile(stream / name, forensic / name)
+            (forensic / name).write_bytes(files[name])
         with closing(Database(forensic / index_name).connect_readonly()) as copied:
             scope, sealed_count = copied.execute("SELECT scope, sealed_count FROM test_syslog_segment").fetchone()
             assert json.loads(scope) == marker["stream"] and sealed_count is None
@@ -430,3 +438,39 @@ def _run_native_receiver_crash(workspace_text, root_text, active_text, slot, pha
                 os.fsync = native_sync
                 TestSyslogReceiptSegment._transaction = original_transaction
             raise AssertionError("Windows receiver did not reach the selected interruption point")
+
+
+def _assert_crash_snapshot_guard(workspace, root, set_acl):
+    slot = "7" * 64
+    stream = root / slot
+    stream.mkdir()
+    members = {"1.raw": b"fixture Raw", "receipts.sqlite3": b"fixture index"}
+    for name, data in members.items():
+        (stream / name).write_bytes(data)
+    with pytest.raises(ValueError, match="exact files and a WAL"):
+        probe.read_private_windows_test_crash_snapshot(root, slot)
+
+    wal = stream / "receipts.sqlite3-wal"
+    external = workspace / "synthetic outside-WAL fixture"
+    external.write_bytes(b"byte-addressable fixture, deliberately not real WAL")
+    os.link(external, wal)
+    with pytest.raises(ValueError, match="type, alias, or link count"):
+        probe.read_private_windows_test_crash_snapshot(root, slot)
+    wal.unlink()  # A deliberately created alias in this fixture, not interrupted source data.
+    tested_wal = b"arbitrary raw evidence, including a partial tail"
+    wal.write_bytes(tested_wal)
+    members[wal.name] = tested_wal
+    assert dict(probe.read_private_windows_test_crash_snapshot(root, slot).files) == members  # No SHM required.
+    extra = stream / "receipts.sqlite3-journal"
+    extra.touch()
+    with pytest.raises(ValueError, match="exact files and a WAL"):
+        probe.read_private_windows_test_crash_snapshot(root, slot)
+    extra.unlink()
+    set_acl(wal, wide=True)
+    with pytest.raises(ValueError, match="unrelated identity"):
+        probe.read_private_windows_test_crash_snapshot(root, slot)
+    set_acl(wal)
+    with wal.open("r+b") as writer:
+        writer.truncate(probe._CRASH_REQUIRED[wal.name] + 1)
+    with pytest.raises(ValueError, match="exceeds its read limit"):
+        probe.read_private_windows_test_crash_snapshot(root, slot)

@@ -11,7 +11,7 @@ import re
 import sqlite3
 from contextlib import ExitStack, closing, contextmanager
 from ctypes import wintypes
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import BinaryIO, Iterator
 
@@ -31,6 +31,12 @@ _BACKUP_SEMANTICS = 0x02000000
 _OPEN_REPARSE_POINT = 0x00200000
 _REPARSE_ATTRIBUTE = 0x0400
 _DRIVE_FIXED = 3
+_CRASH_REQUIRED = {
+    "1.raw": 8 * 1024 * 1024,
+    "receipts.sqlite3": 4 * 1024 * 1024,
+    "receipts.sqlite3-wal": 16 * 1024 * 1024,
+}
+_CRASH_OPTIONAL = {"receipts.sqlite3-shm": 1024 * 1024}
 
 
 class _Attributes(ctypes.Structure):
@@ -90,6 +96,16 @@ def _test_paths(root: Path, scope: str, leaf: str | None) -> tuple[Path, Path]:
     return active, root / scope
 
 
+@dataclass(frozen=True, slots=True)
+class WindowsTestCrashSnapshot:
+    """Byte evidence only. These files have not been interpreted as SQLite receipts."""
+
+    volume: int
+    stream_id: bytes
+    file_ids: tuple[tuple[str, bytes], ...]
+    files: tuple[tuple[str, bytes], ...] = field(repr=False)
+
+
 class _Win32:
     def __init__(self) -> None:
         kernel = ctypes.WinDLL("kernel32", use_last_error=True)
@@ -105,6 +121,11 @@ class _Win32:
         self.info = kernel.GetFileInformationByHandleEx
         self.info.argtypes = [wintypes.HANDLE, ctypes.c_int, wintypes.LPVOID, wintypes.DWORD]
         self.info.restype = wintypes.BOOL
+        self.read_file = kernel.ReadFile
+        self.read_file.argtypes = [
+            wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID,
+        ]
+        self.read_file.restype = wintypes.BOOL
         self.drive_type = kernel.GetDriveTypeW
         self.drive_type.argtypes = [wintypes.LPCWSTR]
         self.drive_type.restype = wintypes.UINT
@@ -121,11 +142,16 @@ class _Win32:
 
     def open_checked(
         self, path: Path, stack: ExitStack, *, directory: bool, read_control: bool = False,
-        raw_writer: bool = False, pinned_index: bool = False,
+        raw_writer: bool = False, pinned_index: bool = False, snapshot_reader: bool = False,
     ) -> tuple[int, _FileId]:
-        if directory and (raw_writer or pinned_index) or raw_writer and pinned_index:
-            raise ValueError("a capture writer or index pin requires an existing regular file")
-        access = 0xC0000000 if raw_writer else _FILE_READ_ATTRIBUTES | (_FILE_LIST_DIRECTORY if directory else 0)
+        file_modes = sum((raw_writer, pinned_index, snapshot_reader))
+        if file_modes > 1 or directory and file_modes:
+            raise ValueError("a capture writer, index pin or snapshot requires an existing regular file")
+        access = _FILE_READ_ATTRIBUTES | (_FILE_LIST_DIRECTORY if directory else 0)
+        if raw_writer:
+            access = 0xC0000000  # GENERIC_READ | GENERIC_WRITE
+        if snapshot_reader:
+            access = 0x80000000  # GENERIC_READ, with FILE_SHARE_READ only.
         if pinned_index:
             access |= 0x0001  # FILE_READ_DATA participates in the no-delete share.
         if read_control:
@@ -152,6 +178,29 @@ class _Win32:
         if not file_id.volume or not any(file_id.file_id):
             raise ValueError("capture object has no stable native identity")
         return handle, file_id
+
+    def snapshot_length(self, handle: int, limit: int) -> int:
+        opened = _Standard()
+        self._query(handle, 1, opened)
+        if not 0 <= opened.end_of_file <= limit or opened.link_count != 1 or opened.delete_pending:
+            raise ValueError("Windows TEST crash evidence exceeds its read limit or lost its identity")
+        return opened.end_of_file
+
+    def read_snapshot(self, handle: int, length: int) -> bytes:
+        remaining = length
+        buffer = ctypes.create_string_buffer(min(max(1, remaining), 64 * 1024))
+        data = bytearray()
+        while remaining:
+            received = wintypes.DWORD()
+            if not self.read_file(handle, buffer, min(remaining, len(buffer)), ctypes.byref(received), None):
+                raise ctypes.WinError(ctypes.get_last_error())
+            if not 0 < received.value <= remaining:
+                raise ValueError("Windows TEST crash evidence ended before its fixed length")
+            data.extend(buffer.raw[:received.value])
+            remaining -= received.value
+        if self.snapshot_length(handle, length) != length:
+            raise ValueError("Windows TEST crash evidence changed while reading")
+        return bytes(data)
 
     def _require_local_ntfs(self, drive: str, handle: int) -> None:
         filesystem = ctypes.create_unicode_buffer(32)
@@ -259,3 +308,40 @@ def open_private_windows_test_receipt_index(root: Path, scope: str) -> Iterator[
                 raise ValueError("pre-existing WAL receipt index required")
             db.execute("PRAGMA synchronous=FULL")
             yield db
+
+
+def read_private_windows_test_crash_snapshot(root: Path, scope: str) -> WindowsTestCrashSnapshot:
+    """Read only known crash artifacts, and only while every source handle excludes writers/deletes."""
+    _, stream = _test_paths(root, scope, None)
+    limits = _CRASH_REQUIRED | _CRASH_OPTIONAL
+    with probe_private_windows_capture(root, scope) as owner, ExitStack() as held:
+        api = _Win32()
+        acl = _PrivateCaptureAcl()
+
+        def hold(name: str):
+            handle, identity = api.open_checked(
+                stream / name, held, directory=False, read_control=True, snapshot_reader=True,
+            )
+            if identity.volume != owner.volume:
+                raise ValueError("Windows TEST crash evidence crossed a volume boundary")
+            acl.check(handle, protected=False)
+            return handle, bytes(identity.file_id)
+
+        # The receiver takes a Raw writer first. Pin it before even enumerating
+        # files, so an active receiver cannot be mistaken for an interrupted one.
+        raw = hold("1.raw")
+        names = {entry.name for entry in stream.iterdir()}
+        if names - limits.keys() or _CRASH_REQUIRED.keys() - names:
+            raise ValueError("Windows TEST crash evidence requires the exact files and a WAL")
+        handles = {"1.raw": raw}
+        for name in limits:
+            if name != "1.raw" and name in names:
+                handles[name] = hold(name)
+        ids = tuple((name, identity) for name, (_handle, identity) in handles.items())
+        if len({identity for _, identity in ids}) != len(ids):
+            raise ValueError("Windows TEST crash evidence file identities are not distinct")
+        lengths = {name: api.snapshot_length(handle, limits[name]) for name, (handle, _) in handles.items()}
+        files = tuple((name, api.read_snapshot(handle, lengths[name])) for name, (handle, _) in handles.items())
+        if {entry.name for entry in stream.iterdir()} != names:
+            raise ValueError("Windows TEST crash evidence inventory changed while reading")
+        return WindowsTestCrashSnapshot(owner.volume, owner.stream_id, ids, files)
