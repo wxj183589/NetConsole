@@ -210,6 +210,9 @@ export class PythonBackendManager {
   private readonly expectedExit = new WeakSet<ManagedChildProcess>()
   private readonly shutdownReceived = new WeakSet<ManagedChildProcess>()
   private readonly shutdownComplete = new WeakSet<ManagedChildProcess>()
+  private readonly shutdownFailed = new WeakSet<ManagedChildProcess>()
+  private readonly childExits = new WeakMap<ManagedChildProcess, { code: number | null; signal: NodeJS.Signals | null }>()
+  private ordinaryShutdownFailure?: string
   private readonly restartDrainComplete = new WeakSet<ManagedChildProcess>()
   private readonly restartShutdownChildren = new WeakSet<ManagedChildProcess>()
   private restartProbe?: {
@@ -220,6 +223,7 @@ export class PythonBackendManager {
   private readonly listeners = new Set<(status: BackendStatus) => void>()
   private readonly shutdownReceivedListeners = new Set<(child: ManagedChildProcess) => void>()
   private readonly shutdownCompleteListeners = new Set<(child: ManagedChildProcess) => void>()
+  private readonly shutdownFailedListeners = new Set<(child: ManagedChildProcess) => void>()
   private readonly options: Required<Pick<
     PythonBackendManagerOptions,
     'startupTimeoutMs' | 'startupHardTimeoutMs' | 'shutdownAckTimeoutMs' | 'shutdownGracefulTimeoutMs' | 'processExitTimeoutMs' | 'stopTimeoutMs' | 'pollIntervalMs' | 'spawnProcess' | 'fetchImpl' | 'createToken' | 'delay' | 'forceTerminateProcessTree' | 'logger'
@@ -470,6 +474,7 @@ export class PythonBackendManager {
     this.startupStartedAt = undefined
     this.startupLastProgressAt = undefined
     this.error = undefined
+    this.ordinaryShutdownFailure = undefined
     this.transition('starting')
     if (this.stopRequested) throw new Error('Python backend startup was cancelled')
     const isolated = this.isolatedSidecar
@@ -689,6 +694,11 @@ export class PythonBackendManager {
           for (const listener of this.shutdownReceivedListeners) listener(child)
           return
         }
+        if (event === 'netconsole.electron_backend.shutdown_failed') {
+          this.shutdownFailed.add(child)
+          for (const listener of this.shutdownFailedListeners) listener(child)
+          return
+        }
         if (event === 'netconsole.electron_backend.shutdown_complete') {
           this.shutdownComplete.add(child)
           for (const listener of this.shutdownCompleteListeners) listener(child)
@@ -823,6 +833,7 @@ export class PythonBackendManager {
       }
     })
     child.once('exit', (code: number | null, signal: NodeJS.Signals | null) => {
+      this.childExits.set(child, { code, signal })
       this.options.logger(
         'ELECTRON_BACKEND_PROCESS_EXITED',
         `pid=${child.pid ?? 'none'} code=${code ?? 'none'} signal=${signal ?? 'none'}`,
@@ -832,6 +843,7 @@ export class PythonBackendManager {
       const detail = `Python backend exited unexpectedly (code=${code ?? 'none'}, signal=${signal ?? 'none'})`
       this.startupFailure ??= new Error(detail)
       if (this.state === 'ready') {
+        this.ordinaryShutdownFailure = detail
         this.error = detail
         this.runtime = undefined
         this.transition('failed')
@@ -843,6 +855,7 @@ export class PythonBackendManager {
   private async stopInternal(restart?: BackendRestartShutdown): Promise<void> {
     const child = this.child
     if (restart && (!child || child.exitCode !== null)) throw new Error('Backend restart drain was not confirmed')
+    if (!restart && !child && this.ordinaryShutdownFailure) throw new Error(this.ordinaryShutdownFailure)
     if (child) {
       this.options.logger('ELECTRON_BACKEND_STOPPING')
       try {
@@ -854,12 +867,14 @@ export class PythonBackendManager {
         this.error = message
         this.transition('failed')
         this.options.logger('ELECTRON_BACKEND_STOP_FAILED', message)
+        if (!restart && this.gracefulShutdownRequested) this.ordinaryShutdownFailure = message
         throw new Error(message)
       }
     }
     this.child = undefined
     this.runtime = undefined
     this.error = undefined
+    this.ordinaryShutdownFailure = undefined
     this.transition('stopped')
     this.options.logger('ELECTRON_BACKEND_STOPPED')
   }
@@ -871,7 +886,8 @@ export class PythonBackendManager {
   ): Promise<boolean> {
     if (restart) this.restartShutdownChildren.add(child)
     this.expectedExit.add(child)
-    if (child.exitCode !== null) {
+    if (child.exitCode !== null || this.childExits.has(child)) {
+      if (!restart && graceful) this.throwOrdinaryShutdownFailure(child, true)
       child.stdin.end()
       return true
     }
@@ -879,67 +895,100 @@ export class PythonBackendManager {
       await this.escalateTermination(child)
       return true
     }
-    let receivedListener!: (value: ManagedChildProcess) => void
-    const received = new Promise<boolean>((resolvePromise) => {
-      if (this.shutdownReceived.has(child)) {
-        resolvePromise(true)
-        return
-      }
-      receivedListener = (value) => {
-        if (value === child) resolvePromise(true)
-      }
-      this.shutdownReceivedListeners.add(receivedListener)
-    })
+    if (!restart) this.throwOrdinaryShutdownFailure(child, true)
+    let endUnconfirmed!: () => void
+    const failure = new Promise<false>((resolvePromise) => { endUnconfirmed = () => resolvePromise(false) })
+    const onFailure = (value: ManagedChildProcess) => { if (value === child) endUnconfirmed() }
+    if (!restart) {
+      this.shutdownFailedListeners.add(onFailure)
+      child.once('exit', endUnconfirmed)
+      if (this.shutdownFailed.has(child) || this.childExits.has(child)) endUnconfirmed()
+    }
+    const checkpoint = (signal: Promise<boolean>) => restart ? signal : Promise.race([signal, failure])
     try {
-      this.sendRestartControl(child, { command: 'shutdown', ...restart })
-      this.options.logger('ELECTRON_BACKEND_SHUTDOWN_SENT')
-    } catch {
+      let receivedListener!: (value: ManagedChildProcess) => void
+      const received = new Promise<boolean>((resolvePromise) => {
+        if (this.shutdownReceived.has(child)) {
+          resolvePromise(true)
+          return
+        }
+        receivedListener = (value) => {
+          if (value === child) resolvePromise(true)
+        }
+        this.shutdownReceivedListeners.add(receivedListener)
+      })
+      try {
+        this.sendRestartControl(child, { command: 'shutdown', ...restart })
+        this.options.logger('ELECTRON_BACKEND_SHUTDOWN_SENT')
+      } catch {
+        this.shutdownReceivedListeners.delete(receivedListener)
+        this.options.logger('ELECTRON_BACKEND_SHUTDOWN_SEND_FAILED')
+        return false
+      }
+      const acknowledged = await this.waitForSignal(checkpoint(received), this.options.shutdownAckTimeoutMs)
       this.shutdownReceivedListeners.delete(receivedListener)
-      this.options.logger('ELECTRON_BACKEND_SHUTDOWN_SEND_FAILED')
-      return false
-    }
-    const acknowledged = await this.waitForSignal(received, this.options.shutdownAckTimeoutMs)
-    this.shutdownReceivedListeners.delete(receivedListener)
-    if (!acknowledged) {
-      this.options.logger('ELECTRON_BACKEND_SHUTDOWN_RECEIVED_TIMEOUT')
-      return false
-    }
-    this.options.logger('ELECTRON_BACKEND_SHUTDOWN_ACKNOWLEDGED')
-    let completeListener!: (value: ManagedChildProcess) => void
-    const complete = new Promise<boolean>((resolvePromise) => {
-      if (this.shutdownComplete.has(child)) {
-        resolvePromise(true)
-        return
+      if (!acknowledged) {
+        if (!restart) this.throwOrdinaryShutdownFailure(child, true)
+        this.options.logger('ELECTRON_BACKEND_SHUTDOWN_RECEIVED_TIMEOUT')
+        return false
       }
-      completeListener = (value) => {
-        if (value === child) resolvePromise(true)
+      this.options.logger('ELECTRON_BACKEND_SHUTDOWN_ACKNOWLEDGED')
+      let completeListener!: (value: ManagedChildProcess) => void
+      const complete = new Promise<boolean>((resolvePromise) => {
+        if (this.shutdownComplete.has(child)) {
+          resolvePromise(true)
+          return
+        }
+        completeListener = (value) => {
+          if (value === child) resolvePromise(true)
+        }
+        this.shutdownCompleteListeners.add(completeListener)
+      })
+      const shutdownComplete = await this.waitForSignal(checkpoint(complete), this.options.shutdownGracefulTimeoutMs)
+      this.shutdownCompleteListeners.delete(completeListener)
+      if (!shutdownComplete) {
+        if (!restart) this.throwOrdinaryShutdownFailure(child, true)
+        this.options.logger('ELECTRON_BACKEND_SHUTDOWN_COMPLETE_TIMEOUT')
+        return false
       }
-      this.shutdownCompleteListeners.add(completeListener)
-    })
-    const shutdownComplete = await this.waitForSignal(complete, this.options.shutdownGracefulTimeoutMs)
-    this.shutdownCompleteListeners.delete(completeListener)
-    if (!shutdownComplete) {
-      this.options.logger('ELECTRON_BACKEND_SHUTDOWN_COMPLETE_TIMEOUT')
-      return false
+      if (!restart) this.throwOrdinaryShutdownFailure(child, false)
+      this.options.logger('ELECTRON_BACKEND_SHUTDOWN_COMPLETE', 'backend marker received; waiting for process exit')
+      if (child.exitCode === null && !this.childExits.has(child)) {
+        try {
+          child.stdin.write(`${JSON.stringify({ command: 'exit' })}\n`, 'utf8')
+        } catch {
+          // stdin may already be closed after the runtime completed its shutdown.
+        }
+        child.stdin.end()
+      }
+      this.options.logger('ELECTRON_BACKEND_CONTROL_CLOSED')
+      const exitTimeoutMs = restart && this.restartDrainComplete.has(child)
+        ? Math.max(this.options.processExitTimeoutMs, this.options.restartProcessExitTimeoutMs ?? 15_000)
+        : this.options.processExitTimeoutMs
+      if (!(await this.waitForProcessExitWithin(child, exitTimeoutMs))) {
+        if (this.restartShutdownChildren.has(child)) return false
+        if (!this.childExits.has(child) && child.exitCode === null) {
+          await this.escalateTermination(child)
+          throw new Error('Python backend required forced termination after the graceful shutdown marker')
+        }
+      }
+      if (!restart) this.throwOrdinaryShutdownFailure(child, false, true)
+      if (restart && (!this.restartDrainComplete.has(child) || child.exitCode !== 0)) return false
+      this.options.logger('ELECTRON_BACKEND_PROCESS_RELEASED')
+      return true
+    } finally {
+      this.shutdownFailedListeners.delete(onFailure)
+      child.removeListener('exit', endUnconfirmed)
     }
-    this.options.logger('ELECTRON_BACKEND_SHUTDOWN_COMPLETE')
-    try {
-      child.stdin.write(`${JSON.stringify({ command: 'exit' })}\n`, 'utf8')
-    } catch {
-      // stdin may already be closed after the runtime completed its shutdown.
+  }
+
+  private throwOrdinaryShutdownFailure(child: ManagedChildProcess, incomplete: boolean, requireExit = false): void {
+    if (this.shutdownFailed.has(child)) throw new Error('Python backend reported unconfirmed shutdown drain')
+    const exit = this.childExits.get(child)
+    const code = exit ? exit.code : child.exitCode
+    if ((requireExit || exit || code !== null) && (incomplete || code !== 0 || exit?.signal)) {
+      throw new Error(`Python backend exited without confirmed graceful shutdown (code=${code ?? 'none'} signal=${exit?.signal ?? 'none'})`)
     }
-    child.stdin.end()
-    this.options.logger('ELECTRON_BACKEND_CONTROL_CLOSED')
-    const exitTimeoutMs = restart && this.restartDrainComplete.has(child)
-      ? Math.max(this.options.processExitTimeoutMs, this.options.restartProcessExitTimeoutMs ?? 15_000)
-      : this.options.processExitTimeoutMs
-    if (!(await this.waitForProcessExitWithin(child, exitTimeoutMs))) {
-      if (this.restartShutdownChildren.has(child)) return false
-      await this.escalateTermination(child)
-    }
-    if (restart && (!this.restartDrainComplete.has(child) || child.exitCode !== 0)) return false
-    this.options.logger('ELECTRON_BACKEND_PROCESS_RELEASED')
-    return true
   }
 
   private async waitForSignal(signal: Promise<boolean>, timeoutMs: number): Promise<boolean> {
@@ -955,7 +1004,7 @@ export class PythonBackendManager {
   }
 
   private async waitForProcessExitWithin(child: ManagedChildProcess, timeoutMs: number): Promise<boolean> {
-    if (child.exitCode !== null) return true
+    if (child.exitCode !== null || this.childExits.has(child)) return true
     const exited = this.waitForProcessExit(child).then(() => true)
     let timer: ReturnType<typeof setTimeout> | undefined
     const timeout = new Promise<boolean>((resolvePromise) => {
@@ -969,12 +1018,14 @@ export class PythonBackendManager {
   }
 
   private async escalateTermination(child: ManagedChildProcess): Promise<void> {
+    const hasExited = () => child.exitCode !== null || this.childExits.has(child)
+    if (hasExited()) return
     child.stdin.end()
     this.options.logger('ELECTRON_BACKEND_TERMINATE_REQUESTED')
     child.kill('SIGTERM')
-    if (await this.waitForProcessExitWithin(child, this.options.processExitTimeoutMs)) return
+    if (await this.waitForProcessExitWithin(child, this.options.processExitTimeoutMs) || hasExited()) return
     child.kill('SIGKILL')
-    if (await this.waitForProcessExitWithin(child, this.options.processExitTimeoutMs)) return
+    if (await this.waitForProcessExitWithin(child, this.options.processExitTimeoutMs) || hasExited()) return
     const pid = child.pid
     if (process.platform === 'win32' && typeof pid === 'number' && Number.isInteger(pid) && pid > 0) {
       const terminated = await this.options.forceTerminateProcessTree(pid)
@@ -984,7 +1035,7 @@ export class PythonBackendManager {
   }
 
   private waitForProcessExit(child: ManagedChildProcess): Promise<void> {
-    if (child.exitCode !== null) return Promise.resolve()
+    if (child.exitCode !== null || this.childExits.has(child)) return Promise.resolve()
     return new Promise((resolvePromise) => {
       let settled = false
       const finish = (): void => {
@@ -1133,6 +1184,7 @@ function logBackendOutput(
       'netconsole.electron_backend.shutdown_progress',
       'netconsole.electron_backend.shutdown_component',
       'netconsole.electron_backend.shutdown_complete',
+      'netconsole.electron_backend.shutdown_failed',
     ])
     logger(
       event === 'netconsole.electron_backend.startup_sql_profile' ? 'ELECTRON_BACKEND_STARTUP_SQL_PROFILE' : 'ELECTRON_BACKEND_STDOUT',

@@ -344,9 +344,12 @@ describe('PythonBackendManager', () => {
     expect(manager.getStatus()).not.toHaveProperty('baseUrl')
     expect(() => manager.getRuntimeInfo()).toThrow('not ready')
     expect(statuses).toEqual(['starting', 'ready', 'failed'])
+    await expect(manager.stop()).rejects.toThrow('code=7')
+    expect(child.signals).toEqual([])
+    expect(manager.getStatus().state).toBe('failed')
   })
 
-  it('escalates after shutdown completion when the backend process never exits', async () => {
+  it('reports escalation as failure even after a shutdown marker', async () => {
     const child = new FakeChild(false)
     child.stdin.on('data', (chunk) => {
       if (chunk.toString('utf8').includes('"command":"shutdown"')) {
@@ -357,11 +360,77 @@ describe('PythonBackendManager', () => {
     const { manager } = createManager({ child, processExitTimeoutMs: 5 })
 
     await manager.start()
-    await manager.stop()
+    await expect(manager.stop()).rejects.toThrow('required forced termination')
 
     expect(child.signals).toContain('SIGTERM')
     expect(manager.isOwnedProcessAlive()).toBe(false)
-    expect(manager.getStatus().state).toBe('stopped')
+    expect(manager.getStatus().state).toBe('failed')
+  })
+
+  it.each([
+    { ack: false, explicit: true, code: 4, reason: /unconfirmed shutdown drain/ },
+    { ack: true, explicit: false, code: 7, reason: /code=7/ },
+    { ack: false, explicit: false, code: 9, reason: /code=9/ },
+    { ack: true, explicit: false, code: null, reason: /signal=SIGTERM/ },
+  ])('fails promptly without forcing an already exiting ordinary child ($ack/$explicit/$code)', async (
+    { ack, explicit, code, reason },
+  ) => {
+    const child = new FakeChild(false)
+    child.stdin.on('data', (chunk) => {
+      if (!chunk.toString('utf8').includes('"command":"shutdown"')) return
+      if (ack) child.stdout.write('{"event":"netconsole.electron_backend.shutdown_received"}\n')
+      if (explicit) child.stdout.write('{"event":"netconsole.electron_backend.shutdown_failed","reason":"DRAIN_UNCONFIRMED"}\n')
+      queueMicrotask(() => child.exit(code, code === null ? 'SIGTERM' : null))
+    })
+    const logs: string[] = []
+    const { manager } = createManager({
+      child, shutdownAckTimeoutMs: 5_000, shutdownGracefulTimeoutMs: 5_000,
+      logger: event => logs.push(event),
+    })
+    await manager.start()
+    await expect(manager.stop()).rejects.toThrow(reason)
+    await expect(manager.stop()).rejects.toThrow(reason) // Preserve the failed exit result, without another kill.
+    expect(manager.getStatus().state).toBe('failed')
+    expect(manager.isOwnedProcessAlive()).toBe(false)
+    expect(child.signals).toEqual([])
+    expect(logs).not.toContain('ELECTRON_BACKEND_STOPPED')
+    expect(logs).not.toContain('ELECTRON_BACKEND_SHUTDOWN_COMPLETE_TIMEOUT')
+    expect(logs).not.toContain('ELECTRON_BACKEND_SHUTDOWN_RECEIVED_TIMEOUT')
+  })
+
+  it('does not promote a graceful marker with a nonzero natural process exit', async () => {
+    const child = new FakeChild(false)
+    child.stdin.on('data', (chunk) => {
+      const { command } = JSON.parse(chunk.toString('utf8')) as { command?: string }
+      if (command === 'shutdown') {
+        child.stdout.write('{"event":"netconsole.electron_backend.shutdown_received"}\n')
+        child.stdout.write('{"event":"netconsole.electron_backend.shutdown_complete"}\n')
+      }
+      if (command === 'exit') queueMicrotask(() => child.exit(6))
+    })
+    const { manager } = createManager({ child })
+    await manager.start()
+    await expect(manager.stop()).rejects.toThrow('code=6')
+    expect(manager.getStatus().state).toBe('failed')
+    expect(child.signals).toEqual([])
+  })
+
+  it('requires an actual zero exit even if a process emits close after the graceful marker', async () => {
+    const child = new FakeChild(false)
+    child.stdin.on('data', (chunk) => {
+      const { command } = JSON.parse(chunk.toString('utf8')) as { command?: string }
+      if (command === 'shutdown') {
+        child.stdout.write('{"event":"netconsole.electron_backend.shutdown_received"}\n')
+        child.stdout.write('{"event":"netconsole.electron_backend.shutdown_complete"}\n')
+      }
+      if (command === 'exit') queueMicrotask(() => child.emit('close', null, null))
+    })
+    const { manager } = createManager({ child })
+    await manager.start()
+    await expect(manager.stop()).rejects.toThrow('without confirmed graceful shutdown')
+    expect(manager.getStatus().state).toBe('failed')
+    expect(child.signals).toEqual([])
+    child.exit(0)
   })
 
   it.each([
