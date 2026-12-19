@@ -3,6 +3,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import re
 import shutil
 import sqlite3
 import tempfile
@@ -86,6 +87,7 @@ _MERGE_TABLES = {
     "ap_lldp_history": ("history_uuid",),
     "ap_optical_history": ("history_uuid",),
 }
+_LLDP_RETURN_TABLE = "fit_ap_lldp_history"
 _TASK_STATUS_PRIORITY = {
     "COMPLETED": 50,
     "PARTIAL": 40,
@@ -130,6 +132,7 @@ class MergeAction:
     key_values: tuple[object, ...]
     insert_values: dict[str, object] | None
     update_values: dict[str, object]
+    raw_sha256: str | None = None
 
 
 @dataclass(frozen=True)
@@ -350,6 +353,7 @@ class SiteSyncService:
         manifest: dict[str, object],
         *,
         target_site_id: str | None = None,
+        pinned_return: bool = False,
     ) -> dict[str, object]:
         target = self._resolve_target(
             str(manifest.get("site_uuid") or ""), target_site_id
@@ -369,6 +373,7 @@ class SiteSyncService:
                 target.root_path / "db" / "devices.db",
                 extracted / "return" / "databases" / "base" / "devices.db",
                 extracted / "return" / "databases" / "current" / "devices.db",
+                lldp_manifest=manifest if pinned_return else None,
             )
             task_preview = _preview_task_merge(
                 target.root_path / "db" / "tasks.db",
@@ -443,6 +448,7 @@ class SiteSyncService:
         conflict_resolutions: Iterable[dict[str, object]],
         verify_scope: Callable[[], None] | None = None,
         check_cancel: Callable[[], None] | None = None,
+        pinned_return: bool = False,
     ) -> dict[str, object]:
         if verify_scope:
             verify_scope()
@@ -488,7 +494,8 @@ class SiteSyncService:
             devices_local = target.root_path / "db" / "devices.db"
             tasks_local = target.root_path / "db" / "tasks.db"
             database_plan = _plan_database_merge(
-                devices_local, devices_base, devices_returned
+                devices_local, devices_base, devices_returned,
+                lldp_manifest=manifest if pinned_return and not raw_only else None,
             )
             if not raw_only:
                 _require_resolvable_database_plan(database_plan)
@@ -578,6 +585,7 @@ class SiteSyncService:
                 }
                 task_result = {"new_tasks": 0, "updated_tasks": 0, "duplicate_tasks": 0}
                 if not raw_only:
+                    _require_returned_lldp_raw(target.root_path, database_plan)
                     if staged_asset_phase:
                         self.staging_lifecycle.mark_sync_import(journal, "APPLYING")
                         before_database = False
@@ -1017,7 +1025,9 @@ class SiteSyncService:
             return installation_id
 
 
-def _plan_database_merge(local: Path, base: Path, returned: Path) -> DatabaseMergePlan:
+def _plan_database_merge(
+    local: Path, base: Path, returned: Path, *, lldp_manifest: dict[str, object] | None = None,
+) -> DatabaseMergePlan:
     if not local.is_file() or not base.is_file() or not returned.is_file():
         _raise("SITE_SYNC_DATABASE_INVALID", "回传包主数据库副本不完整")
     actions: list[MergeAction] = []
@@ -1040,6 +1050,15 @@ def _plan_database_merge(local: Path, base: Path, returned: Path) -> DatabaseMer
         if "ac_fit_ap_metadata" in tables and rail_table in _table_names(local_db):
             tables.discard("ac_fit_ap_metadata")
             tables.add(rail_table)
+        if _LLDP_RETURN_TABLE in tables and lldp_manifest is not None:
+            tables.remove(_LLDP_RETURN_TABLE)
+            count, lldp_action, equivalent = _plan_return_lldp(local_db, base_db, returned_db, lldp_manifest)
+            unsupported_records += count
+            duplicate_records += equivalent
+            if lldp_action is not None:
+                new_records += 1
+        else:
+            lldp_action = None
         for table in sorted(tables):
             key_columns = _MERGE_TABLES.get(table)
             if not key_columns:
@@ -1166,6 +1185,8 @@ def _plan_database_merge(local: Path, base: Path, returned: Path) -> DatabaseMer
                 elif not row_conflicts:
                     duplicate_records += 1
                 conflicts.extend(row_conflicts)
+        if lldp_action is not None:
+            actions.append(lldp_action)
     return DatabaseMergePlan(
         tuple(actions),
         tuple(conflicts),
@@ -1175,6 +1196,88 @@ def _plan_database_merge(local: Path, base: Path, returned: Path) -> DatabaseMer
         deletion_requests,
         unsupported_records,
     )
+
+
+
+def _plan_return_lldp(
+    local: sqlite3.Connection, base: sqlite3.Connection, returned: sqlite3.Connection,
+    manifest: dict[str, object],
+) -> tuple[int, MergeAction | None, int]:
+    """Admit only one bulk-LLDP history event for a newly discovered AP."""
+    count = _table_count(returned, _LLDP_RETURN_TABLE)
+    unsupported = (count, None, 0)
+    if count != 1 or _LLDP_RETURN_TABLE not in _table_names(local):
+        return unsupported
+    row = dict(returned.execute(f"SELECT * FROM {_LLDP_RETURN_TABLE}").fetchone())
+    ac, ap, run_id = (row.get(key) for key in ("ac_device_uuid", "ap_uuid", "collect_run_uuid"))
+    if any(not isinstance(item, str) or not re.fullmatch(r"[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}", item)
+           for item in (ac, ap, run_id)):
+        return unsupported
+    digest_of_state = row.get("state_fingerprint")
+    state = row.get("state_json")
+    if (
+        row.get("resource_key") != ap or row.get("source") != "ac_bulk_lldp"
+        or row.get("change_kind") != "change" or not row.get("changed_at")
+        or row["changed_at"] != row.get("collected_at")
+        or not row.get("neighbor_mac_normalized") or not row.get("neighbor_interface_normalized")
+        or not isinstance(state, str) or hashlib.sha256(state.encode()).hexdigest() != digest_of_state
+    ):
+        return unsupported
+    if not {"ap_entities", "ac_fit_ap_resources"} <= _table_names(base):
+        return unsupported
+    if base.execute("SELECT 1 FROM ap_entities WHERE ap_uuid=?", (ap,)).fetchone():
+        return unsupported
+    if not {"ap_entities", "ac_fit_ap_resources", "collect_runs", "devices"} <= _table_names(returned):
+        return unsupported
+    resource = returned.execute(
+        "SELECT ac_device_uuid, collect_run_uuid FROM ac_fit_ap_resources WHERE ap_uuid=? LIMIT 2", (ap,),
+    ).fetchall()
+    entity = returned.execute("SELECT site_id FROM ap_entities WHERE ap_uuid=?", (ap,)).fetchone()
+    if len(resource) != 1 or tuple(resource[0]) != (ac, run_id) or not entity or entity[0] != manifest.get("site_id"):
+        return unsupported
+    if not returned.execute("SELECT 1 FROM devices WHERE device_uuid=?", (ac,)).fetchone():
+        return unsupported
+    raw_dir = f"files/rail_transit/trackside_ap/raw/ac/{run_id}"
+    raw = f"{raw_dir}/{ac}.log"
+    run = returned.execute(
+        "SELECT collect_type, status, raw_log_dir FROM collect_runs WHERE collect_run_uuid=?", (run_id,),
+    ).fetchone()
+    if not run or tuple(run) != ("fit_ap_resources", "success", raw_dir) or row.get("raw_log_path") != raw:
+        return unsupported
+    file_entries = manifest.get("file_entries")
+    if not isinstance(file_entries, list):
+        return unsupported
+    entries = [item for item in file_entries if isinstance(item, dict) and item.get("relative_path") == raw]
+    checksums = manifest.get("checksums")
+    digest = entries[0].get("sha256") if len(entries) == 1 else None
+    if not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+        return unsupported
+    payload = f"return/files/{digest}"
+    if entries[0].get("payload") != payload or not isinstance(checksums, dict) or checksums.get(payload) != digest:
+        return unsupported
+    existing = _return_lldp_rows(local, ap)
+    if existing:
+        return (0, None, 1) if len(existing) == 1 and _comparable_row(existing[0]) == _comparable_row(row) else unsupported
+    if "ap_entities" not in _table_names(local) or local.execute("SELECT 1 FROM ap_entities WHERE ap_uuid=?", (ap,)).fetchone():
+        return unsupported
+    keys = ("ac_device_uuid", "ap_uuid", "collect_run_uuid")
+    return 0, MergeAction(_LLDP_RETURN_TABLE, keys, (ac, ap, run_id), _writable_row(row), {}, digest), 0
+
+
+def _return_lldp_rows(connection: sqlite3.Connection, ap: object) -> list[dict[str, object]]:
+    return [dict(row) for row in connection.execute(
+        "SELECT * FROM fit_ap_lldp_history WHERE ap_uuid=? LIMIT 2", (ap,),
+    )]
+
+
+def _require_returned_lldp_raw(site_root: Path, plan: DatabaseMergePlan) -> None:
+    for action in plan.actions:
+        if action.raw_sha256 is None:
+            continue
+        relative = _safe_relative(str((action.insert_values or {}).get("raw_log_path") or ""))
+        raw = site_root / relative
+        if raw.resolve() != site_root.resolve() / relative or not raw.is_file() or _sha256(raw) != action.raw_sha256:
+            _raise("SITE_IMPORT_LLDP_EVIDENCE_CONFLICT", "回传 LLDP 原文未按证据路径核验，未合并历史。")
 
 
 def _split_device_engineering(
@@ -1319,6 +1422,17 @@ def _apply_database_plan(
             for action in plan.actions:
                 engineering = {}
                 if action.insert_values is not None:
+                    if action.table == _LLDP_RETURN_TABLE:
+                        ac, ap, run = action.key_values
+                        linked = connection.execute(
+                            "SELECT collect_run_uuid, ap_mac FROM ac_fit_ap_resources WHERE ac_device_uuid=? AND ap_uuid=?",
+                            (ac, ap),
+                        ).fetchone()
+                        if (
+                            not linked or tuple(linked) != (run, action.insert_values["ap_mac"])
+                            or _return_lldp_rows(connection, ap)
+                        ):
+                            _raise("SITE_IMPORT_LLDP_EVIDENCE_CONFLICT", "接收局点 AP 的身份或历史与回传证据不一致。")
                     values, engineering = _split_device_engineering(action, action.insert_values, rail_enabled)
                     columns = sorted(values)
                     connection.execute(

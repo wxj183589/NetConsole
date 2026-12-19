@@ -65,7 +65,7 @@ def _publish(client, package, *, authority=None):
     return _wait(client, task)["result"]
 
 
-def _discover(paths, controller, *, serial, mac, label, monkeypatch):
+def _discover(paths, controller, *, serial, mac, label, monkeypatch, lldp_port=None):
     required = collector.FIT_AP_RESOURCE_REQUIRED_COMMANDS
     outputs = {
         "display version": "H3C Comware Software, Version 7.1.070, Release 6607P20",
@@ -74,6 +74,11 @@ def _discover(paths, controller, *, serial, mac, label, monkeypatch):
         required[2]: f"{AP_NAME} 1 up 36 20 12 17 0\n",
         "display wlan ap unauthenticated": "format not recognized",
     }
+    if lldp_port is not None:
+        outputs["display wlan ap all lldp"] = (
+            "AP name Local Interface Neighbor Name Neighbor MAC Neighbor Interface\n"
+            f"{AP_NAME} GE1/0/2 TEST-SW 0200-0000-19ff GigabitEthernet2/0/{lldp_port}\n"
+        )
     calls = []
 
     class Session:
@@ -145,10 +150,11 @@ def _audit_workers(client, owner, worker_processes, monkeypatch):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="cloud Desktop child Worker")
-@pytest.mark.parametrize("scenario", ["different-serial", "same-serial", "changed-serial", "resolved-serial"])
+@pytest.mark.parametrize("scenario", ["different-serial", "same-serial", "changed-serial", "resolved-serial", "lldp-history"])
 def test_issued_field_package_and_return_roundtrip_reads_new_fit_ap_with_same_name_address_int_isolated(
     tmp_path, monkeypatch, scenario,
 ):
+    lldp_history = scenario == "lldp-history"
     same_serial = scenario == "same-serial"
     resolved_serial = scenario == "resolved-serial"
     changed_serial = scenario == "changed-serial" or resolved_serial
@@ -212,11 +218,19 @@ def test_issued_field_package_and_return_roundtrip_reads_new_fit_ap_with_same_na
         assert retained["device_uuid"] not in {r["device_uuid"] for r in _inventory(station_paths, SITE)}
 
         station1 = _discover(station_paths, ac1, serial="F19-SERIAL-COLLECTOR", mac="0200-0000-19b1",
-                             label="f19-from-ac1", monkeypatch=monkeypatch)
-        station2 = _discover(station_paths, ac2, serial="F19-SERIAL-COLLECTOR", mac="0200-0000-19b1",
-                             label="f19-from-ac2", monkeypatch=monkeypatch)
-        assert station1["uuid"] == station2["uuid"] and station1["resource_id"] != station2["resource_id"]
-        assert station1["entity_serial"] == station2["entity_serial"] == "F19-SERIAL-COLLECTOR"
+                             label="f19-from-ac1", monkeypatch=monkeypatch,
+                             lldp_port=19 if lldp_history else None)
+        if lldp_history:
+            first_station_uuid = station1["uuid"]
+            station1 = _discover(station_paths, ac1, serial="F19-SERIAL-COLLECTOR", mac="0200-0000-19b1",
+                                 label="f19-from-ac1-neighbor-change", monkeypatch=monkeypatch, lldp_port=20)
+            assert station1["uuid"] == first_station_uuid
+            station2 = None
+        else:
+            station2 = _discover(station_paths, ac2, serial="F19-SERIAL-COLLECTOR", mac="0200-0000-19b1",
+                                 label="f19-from-ac2", monkeypatch=monkeypatch)
+            assert station1["uuid"] == station2["uuid"] and station1["resource_id"] != station2["resource_id"]
+            assert station1["entity_serial"] == station2["entity_serial"] == "F19-SERIAL-COLLECTOR"
         assert station1["entity_site"] == SITE
         assert _records(host_paths) == []
 
@@ -281,6 +295,12 @@ def test_issued_field_package_and_return_roundtrip_reads_new_fit_ap_with_same_na
 
         planned = _call(host, "POST", f"{SITES}/import/inspect", json=params)
         assert planned["target_site_id"] == SITE and planned["site_identity_match"]
+        if lldp_history:
+            unpinned = _call(host, "POST", f"{SITES}/import/inspect", json={
+                "package_path": str(host_inbox), "target_site_id": SITE,
+            })
+            assert unpinned["new_records"] + 1 == planned["new_records"]
+            assert unpinned["unsupported_records"] == planned["unsupported_records"] + 1
         if resolved_serial:
             conflict, = planned["conflicts"]
             assert (conflict["entity_id"], conflict["field"]) == (existing_uuid, "serial_number")
@@ -359,7 +379,7 @@ def test_issued_field_package_and_return_roundtrip_reads_new_fit_ap_with_same_na
         previous, = [row for row in imported if row["uuid"] == local["uuid"]]
         assert previous == local
         discovered = [row for row in imported if row["uuid"] == station1["uuid"]]
-        assert len(discovered) == 2
+        assert len(discovered) == (1 if lldp_history else 2)
         with closing(Database(host_paths.site_db_path(SITE)).connect_readonly()) as host_db:
             merged_runs = {row[0] for row in host_db.execute("SELECT collect_run_uuid FROM collect_runs")}
         assert {row["collect_run"] for row in discovered} <= merged_runs
@@ -372,6 +392,33 @@ def test_issued_field_package_and_return_roundtrip_reads_new_fit_ap_with_same_na
             page = _call(host, "GET", APS, params={"expected_site_id": SITE, "ac_id": observed["ac_id"]})
             [linked] = [row for row in page["items"] if row["id"] == observed["uuid"]]
             assert linked["ac_id"] == observed["ac_id"] and linked["ip"] == AP_IP
+        lldp_uri = f"{APS}/{station1['uuid']}/history/lldp"
+        if lldp_history:
+            source_history = _call(station, "GET", lldp_uri, params={"expected_site_id": SITE})
+            [source_event] = source_history["items"]
+            assert source_history["ac_device_uuid"] == ac1["device_uuid"]
+            with closing(Database(station_paths.site_db_path(SITE)).connect_readonly()) as source_db:
+                [evidence] = source_db.execute(
+                    "SELECT collect_run_uuid, source, raw_log_path, state_fingerprint FROM fit_ap_lldp_history WHERE ap_uuid=?",
+                    (station1["uuid"],),
+                ).fetchall()
+            assert evidence[0] == station1["collect_run"] and evidence[1] == "ac_bulk_lldp"
+            assert evidence[2].endswith(f"/{evidence[0]}/{ac1['device_uuid']}.log") and len(evidence[3]) == 64
+            actual = _call(host, "GET", lldp_uri, params={"expected_site_id": SITE})
+            assert actual["ac_device_uuid"] == ac1["device_uuid"]
+            assert [{key: value for key, value in item.items() if key != "id"} for item in actual["items"]] == [
+                {key: value for key, value in source_event.items() if key != "id"}
+            ]
+            with closing(Database(host_paths.site_db_path(SITE)).connect_readonly()) as host_db:
+                [merged_evidence] = host_db.execute(
+                    "SELECT collect_run_uuid, source, raw_log_path, state_fingerprint FROM fit_ap_lldp_history WHERE ap_uuid=?",
+                    (station1["uuid"],),
+                ).fetchall()
+                assert tuple(merged_evidence) == tuple(evidence)
+                assert not host_db.execute("SELECT 1 FROM fit_ap_lldp_current WHERE ap_uuid=?", (station1["uuid"],)).fetchone()
+            published_events = actual["items"]
+            unrelated = _call(host, "GET", f"{APS}/{local['uuid']}/history/lldp", params={"expected_site_id": SITE})
+            assert unrelated["items"] == []
         assert _scope_hash(host_paths, OTHER) == other_before
         sealed = _scope_hash(host_paths)
         collector_before = _scope_hash(station_paths)
@@ -398,6 +445,27 @@ def test_issued_field_package_and_return_roundtrip_reads_new_fit_ap_with_same_na
         assert _call(host, "GET", f"/api/tasks/{export_task}")["status"] == "COMPLETED"
         _call(host, "GET", f"/api/tasks/{new_export_task}", 404)
         assert _records(host_paths) == imported and _scope_hash(host_paths, OTHER) == other_before
+        if lldp_history:
+            assert _call(host, "GET", lldp_uri, params={"expected_site_id": SITE})["items"] == published_events
+            _discover(station_paths, ac1, serial="F19-SERIAL-COLLECTOR", mac="0200-0000-19b1",
+                      label="f19-outside-single-event-bound", monkeypatch=monkeypatch, lldp_port=21)
+            assert _call(station, "GET", lldp_uri, params={"expected_site_id": SITE})["total"] == 2
+            extra_path = collecting_root / "outside-bound.ncresult"
+            _, _, extra_sha = _export(station, extra_path, "collection_return")
+            extra_inbox = _deliver(extra_path, main_root / "inbox")
+            extra_pin = authority | {"package_sha256": extra_sha}
+            extra = _call(host, "POST", f"{SITES}/import/inspect", json={
+                "package_path": str(extra_inbox), "target_site_id": SITE, "return_authority": extra_pin,
+            })
+            assert extra["unsupported_records"] >= 2
+            extra_task = _call(host, "POST", f"{SITES}/import", 202, json={
+                "package_path": str(extra_inbox), "site_id": SITE, "return_authority": extra_pin,
+                "conflict_resolutions": [
+                    {"conflict_id": item["conflict_id"], "choice": "local"} for item in extra["conflicts"]
+                ],
+            })
+            _wait(host, extra_task)
+            assert _call(host, "GET", lldp_uri, params={"expected_site_id": SITE})["items"] == published_events
         assert _sha(host_inbox) == returned_sha and _sha(field) == field_sha
 
     assert {root for root, _, _ in workers} == {host_paths.data_root, station_paths.data_root}

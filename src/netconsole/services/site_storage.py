@@ -2751,10 +2751,11 @@ class SitePackageService:
         validate_extension: bool = True,
         return_authority: dict[str, object] | None = None,
         _verified_lightweight_manifest: dict[str, object] | None = None,
+        _pinned_return: bool = False,
     ) -> dict[str, object]:
         if return_authority is not None:
             with self._freeze_collection_return(package, target_site_id, return_authority) as copy:
-                return self.inspect_package(copy, target_site_id=target_site_id, validate_extension=validate_extension)
+                return self.inspect_package(copy, target_site_id=target_site_id, validate_extension=validate_extension, _pinned_return=True)
         package = Path(package).resolve()
         try:
             with zipfile.ZipFile(package) as archive:
@@ -3067,6 +3068,7 @@ class SitePackageService:
                             package,
                             manifest,
                             target_site_id=target_site_id,
+                            pinned_return=_pinned_return,
                         ),
                     }
                 if package_type == LIGHTWEIGHT and _verified_lightweight_manifest is not None:
@@ -3226,6 +3228,7 @@ class SitePackageService:
         check_cancel: Callable[[], None] | None = None,
         verify_scope: Callable[[], None] | None = None,
         return_authority: dict[str, object] | None = None,
+        _pinned_return: bool = False,
     ) -> dict[str, object]:
         if verify_scope:
             verify_scope()
@@ -3247,12 +3250,14 @@ class SitePackageService:
                     copy, site_id=site_id, display_name=display_name, replace_site_id=replace_site_id,
                     raw_only=raw_only, conflict_resolutions=conflict_resolutions, authorization_token=authorization_token,
                     engineering_preview_token=engineering_preview_token, check_cancel=check_cancel, verify_scope=verify_scope,
+                    _pinned_return=True,
                 )
         verified_lightweight_manifest: dict[str, object] = {}
         info = self.inspect_package(
             package,
             target_site_id=site_id or replace_site_id,
             _verified_lightweight_manifest=verified_lightweight_manifest,
+            _pinned_return=_pinned_return,
         )
         if not bool(info.get("can_import")):
             if info.get("engineering_conflict_reason"):
@@ -3279,6 +3284,7 @@ class SitePackageService:
                     conflict_resolutions=conflict_resolutions or [],
                     verify_scope=verify_scope,
                     check_cancel=check_cancel,
+                    pinned_return=_pinned_return,
                 )
         original_id = validate_site_id(str(info["site_id"]))
         wanted_id = validate_site_id(site_id or replace_site_id or original_id)
