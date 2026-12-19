@@ -892,7 +892,9 @@ def test_structured_return_preserves_pending_data_and_intervening_device_commit(
 
 
 @pytest.mark.skipif(os.name != "posix", reason="uses cloud Desktop child Workers for site packages")
-@pytest.mark.parametrize("interruption", ["hot", "cold", "missing-task-receipt", "changed-metadata"])
+@pytest.mark.parametrize(
+    "interruption", ["hot", "cold", "missing-task-receipt", "changed-metadata", "undeclared-member"],
+)
 def test_asset_free_return_can_finish_from_two_committed_databases(tmp_path, monkeypatch, interruption):
     import subprocess
     import sys
@@ -925,6 +927,10 @@ def test_asset_free_return_can_finish_from_two_committed_databases(tmp_path, mon
         returned = field_root / "returned.ncresult"
         _, manifest, digest = _export(field, returned, "collection_return")
         assert manifest["file_entries"] == []
+        if interruption == "undeclared-member":
+            with zipfile.ZipFile(returned, "a") as package:
+                package.writestr("extra-synthetic-note.txt", "Not an enrolled recovery member.")
+            digest = _sha(returned)
         import_file = _deliver(returned, host_root / "inbox")
         authority = {
             "package_sha256": digest, "site_uuid": issued["site_uuid"],
@@ -970,15 +976,21 @@ def test_asset_free_return_can_finish_from_two_committed_databases(tmp_path, mon
         expected = {a: "returned-a", b: "separate-process-b"}
         assert inventory() == expected
         cold = SitePackageService(host_paths)
-        if interruption in {"missing-task-receipt", "changed-metadata"}:
+        if interruption in {"missing-task-receipt", "changed-metadata", "undeclared-member"}:
             if interruption == "missing-task-receipt":
                 with closing(Database(host_paths.site_tasks_db_path(SITE)).connect()) as db, db:
                     db.execute("DELETE FROM netconsole_sync_commit_receipt")
-            else:
+            elif interruption == "changed-metadata":
                 metadata = host_paths.site_dir(SITE) / "site_meta.json"
                 payload = json.loads(metadata.read_text(encoding="utf-8"))
                 payload["revision"] += 1
                 metadata.write_text(json.dumps(payload), encoding="utf-8")
+            else:
+                for local in (host_paths.site_db_path(SITE), host_paths.site_tasks_db_path(SITE)):
+                    with closing(Database(local).connect_readonly()) as db:
+                        assert not db.execute(
+                            "SELECT 1 FROM sqlite_master WHERE name='netconsole_sync_commit_receipt'"
+                        ).fetchone()
             interrupted = cold.recover_orphaned_staging()
             assert interrupted.status == "PARTIAL" and interrupted.pending_sync_imports == 1
             with pytest.raises(SiteStorageError) as unresolved:
@@ -991,8 +1003,10 @@ def test_asset_free_return_can_finish_from_two_committed_databases(tmp_path, mon
                 with pytest.raises(SiteStorageError) as uncertain:
                     cold.import_site(import_file, site_id=SITE, return_authority=authority)
                 assert "尚未取得可核对的提交证据" in str(uncertain.value)
-            else:
+            elif interruption == "changed-metadata":
                 assert "设备库和任务库提交已确认，回传收尾尚未确认" in str(unresolved.value)
+            else:
+                assert "尚未取得可核对的提交证据" in str(unresolved.value)
         else:
             recovery = cold.recover_orphaned_staging()
             assert recovery.status == "PASS"

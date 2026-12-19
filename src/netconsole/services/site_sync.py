@@ -6,6 +6,7 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import tempfile
 import uuid
 import zipfile
@@ -589,6 +590,7 @@ class SiteSyncService:
             if (
                 not raw_only and pinned_return and manifest.get("file_entries") == []
                 and tasks_returned.is_file() and not database_plan.lldp.actions
+                and _eligible_for_asset_free_recovery(package, manifest)
             ):
                 local_commit_receipt = (import_id.replace("-", ""), package_sha256, str(manifest["site_uuid"]))
             staged_asset_phase = not raw_only and os.name == "posix" and hasattr(os, "O_DIRECTORY")
@@ -2680,6 +2682,64 @@ def _restore_database(source: Path, target: Path) -> None:
         closing(connect_sqlite(target, row_factory=False)) as target_connection,
     ):
         source_connection.backup(target_connection)
+
+
+_AUTO_RECOVERY_PAYLOAD = frozenset({
+    "return/databases/base/devices.db", "return/databases/current/devices.db",
+    "return/databases/current/tasks.db",
+})
+_AUTO_RECOVERY_CONTROL = frozenset({"manifest.json", "checksums.json", "README.txt"})
+_AUTO_RECOVERY_COMPRESSED_LIMIT = 32 * 1024 * 1024
+_AUTO_RECOVERY_UNPACKED_LIMIT = 64 * 1024 * 1024
+
+
+def _strict_json_pairs(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = {}
+    for name, value in pairs:
+        if name in result:
+            raise ValueError("duplicate return control key")
+        result[name] = value
+    return result
+
+
+def _eligible_for_asset_free_recovery(package: Path, manifest: dict[str, object]) -> bool:
+    """Narrow auto-recovery eligibility. Not a change to ordinary package admission."""
+    checksums = manifest.get("checksums")
+    if (
+        manifest.get("package_type") != COLLECTION_RETURN or manifest.get("file_entries") != []
+        or not isinstance(checksums, dict) or set(checksums) != _AUTO_RECOVERY_PAYLOAD
+    ):
+        return False
+    try:
+        if not 0 < package.stat().st_size <= _AUTO_RECOVERY_COMPRESSED_LIMIT:
+            return False
+        with zipfile.ZipFile(package) as archive:
+            entries = archive.infolist()
+            allowed = _AUTO_RECOVERY_PAYLOAD | _AUTO_RECOVERY_CONTROL
+            if len(entries) != len(allowed) or {info.orig_filename for info in entries} != allowed:
+                return False
+            if sum(info.file_size for info in entries) > _AUTO_RECOVERY_UNPACKED_LIMIT:
+                return False
+            for info in entries:
+                if (
+                    info.is_dir() or info.flag_bits & 1
+                    or stat.S_IFMT(info.external_attr >> 16) not in {0, stat.S_IFREG}
+                ):
+                    return False
+            # Control documents are much smaller than the payload budget.
+            if any(archive.getinfo(name).file_size > 512 * 1024 for name in _AUTO_RECOVERY_CONTROL):
+                return False
+            if json.loads(archive.read("manifest.json"), object_pairs_hook=_strict_json_pairs) != manifest:
+                return False
+            if json.loads(archive.read("checksums.json"), object_pairs_hook=_strict_json_pairs) != checksums:
+                return False
+            for name in _AUTO_RECOVERY_PAYLOAD:
+                with archive.open(name) as member:
+                    if hashlib.file_digest(member, "sha256").hexdigest() != checksums[name]:
+                        return False
+    except (OSError, KeyError, ValueError, NotImplementedError, RuntimeError, zipfile.BadZipFile):
+        return False
+    return True
 
 
 def _extract_selected(package: Path, target: Path, selected: set[str]) -> None:
