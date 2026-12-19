@@ -1657,7 +1657,8 @@ def create_app(
             app.state.ground_unattended_application_service = target_ground_application_service
             app.state.ground_unattended_startup_error = ""
             app.state.unattended_error = ""
-            app.state.unattended_ready = old_ground_started
+            # A bound playback service is ready even though no collector is running.
+            app.state.unattended_ready = old_ground_started or collection_disabled
             app.state.unattended_status = (
                 "ready"
                 if old_ground_started

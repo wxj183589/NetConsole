@@ -377,6 +377,60 @@ def test_ground_runtime_rebinds_across_site_switch_and_restart(tmp_path: Path) -
         assert restarted.app.state.ground_unattended_supervisor.site_id == "line-10"
 
 
+def test_desktop_playback_remains_ready_across_site_rebind(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    import sys
+    from time import monotonic, sleep
+
+    from netconsole.backend import electron_runtime
+    from netconsole.backend.api import main
+    from netconsole.services.ground_unattended.heartbeat_supervisor import (
+        HeartbeatSupervisor,
+    )
+
+    monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
+    if sys.platform != "win32":
+        # The unrelated bundled traffic tool has no Linux desktop build.
+        monkeypatch.setattr(main, "find_iperf_tool", lambda _paths: None)
+
+    def reject_collection(*_args: object, **_kwargs: object) -> None:
+        pytest.fail("playback-only desktop rebind attempted to start collection")
+
+    monkeypatch.setattr(main.GroundUnattendedSupervisor, "start", reject_collection)
+    monkeypatch.setattr(HeartbeatSupervisor, "start", reject_collection)
+    paths = PathResolver(app_root=tmp_path / "app", data_root=tmp_path / "data")
+    app = electron_runtime.build_app(
+        electron_runtime.ElectronRuntimeOptions(host="127.0.0.1", port=8123),
+        TOKEN, paths=paths,
+    )
+    with TestClient(app, base_url="http://127.0.0.1", headers={"X-NetConsole-Session": TOKEN}) as client:
+        site_service = app.state.site_application_service
+        site_service.create_site("playback-a", "Playback A")
+        site_service.create_site("playback-b", "Playback B")
+
+        def assert_playback_ready() -> None:
+            response = client.get("/api/health")
+            assert response.status_code == 200, response.text
+            payload = response.json()
+            assert payload["data_environment"] == "test"
+            assert payload["production_write_allowed"] is False
+            assert payload["unattended_status"] == "playback_only"
+            assert payload["unattended_ready"] is True
+            assert payload["unattended_error"] == ""
+
+        deadline = monotonic() + 10
+        while not client.get("/api/health").json()["runtime_services_ready"]:
+            assert monotonic() < deadline, "desktop deferred startup did not finish"
+            sleep(0.05)
+        assert_playback_ready()
+        for site_id in ("playback-a", "playback-b", "playback-a"):
+            activated = client.post(f"/api/v1/sites/{site_id}/activate", json={"confirmed": True})
+            assert activated.status_code == 200, activated.text
+            assert client.get("/api/v1/sites/active").json()["site_id"] == site_id
+            assert_playback_ready()
+
+
 def test_site_export_freezes_requested_stable_context_before_worker_start(
     tmp_path: Path,
 ) -> None:
