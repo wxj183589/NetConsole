@@ -115,6 +115,12 @@ def _service(request: Request) -> GroundUnattendedApplicationService:
         )
     service = getattr(request.app.state, "ground_unattended_application_service", None)
     if service is None:
+        rebind_error = getattr(request.app.state, "unattended_error", "")
+        if rebind_error in {"GROUND_SITE_RESTORE_BUILD_FAILED", "GROUND_SITE_RESTORE_START_FAILED"}:
+            raise HTTPException(
+                status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
+                detail={"code": rebind_error, "message": "原局点地面采集未恢复，请查看运行日志"},
+            )
         startup_error = str(
             getattr(request.app.state, "ground_unattended_startup_error", "") or ""
         )

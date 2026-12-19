@@ -1610,12 +1610,12 @@ def create_app(
         if target == site_name and old_supervisor is not None and not ground_restart_pending:
             return
         old_service = app.state.ground_unattended_application_service
+        restoring_old_site = target == site_name and ground_restart_pending
         should_start = not collection_disabled and (
             ground_restart_pending or bool(app.state.unattended_ready)
             or (old_supervisor is not None and old_supervisor.running)
         )
         prior_status = str(app.state.unattended_status)
-        app.state.ground_site_rebind_status = "switching"
 
         def publish(repository, supervisor, service) -> None:
             nonlocal ground_unattended_repository, ground_unattended_supervisor
@@ -1647,7 +1647,8 @@ def create_app(
             app.state.unattended_ready = False
             app.state.unattended_status = "failed"
             app.state.unattended_error = code
-            app.state.ground_site_rebind_status = "blocked" if blocked else ""
+            if blocked:
+                app.state.ground_site_rebind_status = "blocked"
 
         app.state.unattended_ready = False
         app.state.unattended_status = "switching"
@@ -1662,7 +1663,7 @@ def create_app(
         try:
             candidate = build_ground_runtime(target)
         except Exception:
-            fail("GROUND_SITE_BUILD_FAILED")
+            fail("GROUND_SITE_RESTORE_BUILD_FAILED" if restoring_old_site else "GROUND_SITE_BUILD_FAILED")
             raise
         _, supervisor, service = candidate
         ground_start_attempted = False
@@ -1677,10 +1678,11 @@ def create_app(
                 # Retain the possibly active target for process shutdown, but
                 # fence it from the old site's requests and rollback starts.
                 publish(*candidate)
-            fail(
-                "GROUND_SITE_NEW_START_FAILED" if stopped else "GROUND_SITE_NEW_DRAIN_FAILED",
-                blocked=not stopped,
-            )
+            if restoring_old_site:
+                code = "GROUND_SITE_RESTORE_START_FAILED" if stopped else "GROUND_SITE_RESTORE_DRAIN_FAILED"
+            else:
+                code = "GROUND_SITE_NEW_START_FAILED" if stopped else "GROUND_SITE_NEW_DRAIN_FAILED"
+            fail(code, blocked=not stopped)
             raise
 
         publish(*candidate)
@@ -1689,7 +1691,6 @@ def create_app(
         app.state.unattended_error = ""
         app.state.unattended_ready = should_start or collection_disabled
         app.state.unattended_status = "ready" if should_start else "playback_only" if collection_disabled else prior_status
-        app.state.ground_site_rebind_status = ""
 
     def rebind_runtime_site(target_site_name: str) -> None:
         """在 Backend 进程内切换所有持有 Site-scoped 状态的服务。"""
@@ -1697,37 +1698,45 @@ def create_app(
         nonlocal site_name
 
         target = str(target_site_name or "demo")
-        rebind = getattr(task_service, "rebind_site", None)
-        if callable(rebind):
-            rebind(target)
-        else:
-            task_service.site_name = target
-        rebind = getattr(device_management_service, "rebind_site", None)
-        if callable(rebind):
-            rebind(target)
-        rebind = getattr(traffic_service, "rebind_site", None)
-        if callable(rebind):
-            rebind(target)
-        app.state.network_tools_service.rebind_site(target)
-        rebind = getattr(file_management_service, "rebind_site", None)
-        if callable(rebind):
-            rebind(target)
-        rebind = getattr(online_mr_application_service, "rebind_site", None)
-        if callable(rebind):
-            rebind(target)
-        settings_application_service.site_name = target
-        runtime_self_check_service.site_name = target
-        desktop_action_service.resolver.replace_directory_group(
-            "config_snapshots:",
-            {f"config_snapshots:{target}": paths.config_center_snapshots_root(target)},
-        )
-        desktop_action_service.resolver.replace_directory_group(
-            "config_exports:",
-            {f"config_exports:{target}": paths.config_center_outputs_dir(target)},
-        )
-        with ground_site_lock:
-            bind_ground_site(target)
-            site_name = target
+        # Fence Ground before rebinding auxiliary services. Their site pointer
+        # may already be new while Ground still holds the old runtime.
+        if ground_unattended_feature_enabled and app.state.ground_site_rebind_status != "blocked":
+            app.state.ground_site_rebind_status = "switching"
+        try:
+            rebind = getattr(task_service, "rebind_site", None)
+            if callable(rebind):
+                rebind(target)
+            else:
+                task_service.site_name = target
+            rebind = getattr(device_management_service, "rebind_site", None)
+            if callable(rebind):
+                rebind(target)
+            rebind = getattr(traffic_service, "rebind_site", None)
+            if callable(rebind):
+                rebind(target)
+            app.state.network_tools_service.rebind_site(target)
+            rebind = getattr(file_management_service, "rebind_site", None)
+            if callable(rebind):
+                rebind(target)
+            rebind = getattr(online_mr_application_service, "rebind_site", None)
+            if callable(rebind):
+                rebind(target)
+            settings_application_service.site_name = target
+            runtime_self_check_service.site_name = target
+            desktop_action_service.resolver.replace_directory_group(
+                "config_snapshots:",
+                {f"config_snapshots:{target}": paths.config_center_snapshots_root(target)},
+            )
+            desktop_action_service.resolver.replace_directory_group(
+                "config_exports:",
+                {f"config_exports:{target}": paths.config_center_outputs_dir(target)},
+            )
+            with ground_site_lock:
+                bind_ground_site(target)
+                site_name = target
+        finally:
+            if app.state.ground_site_rebind_status == "switching":
+                app.state.ground_site_rebind_status = ""
         app_logger.log_info("SITE_RUNTIME_REBOUND", f"site_name={target}")
         try:
             close_site_jump_sessions(paths=paths)

@@ -431,7 +431,7 @@ def test_desktop_playback_remains_ready_across_site_rebind(
             assert_playback_ready()
 
 
-@pytest.mark.parametrize("failure", ["none", "old-stop", "new-start", "new-stop"])
+@pytest.mark.parametrize("failure", ["none", "old-stop", "new-start", "new-stop", "restore-start"])
 def test_desktop_ground_handoff_drains_old_workers_before_starting_target(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, failure: str,
 ) -> None:
@@ -459,8 +459,10 @@ def test_desktop_ground_handoff_drains_old_workers_before_starting_target(
         active.add((worker.site_id, kind))
         if kind == "ground":
             ground_starts.append(worker)
-            if worker.site_id == "handoff-b" and failure in {"new-start", "new-stop"}:
+            if worker.site_id == "handoff-b" and failure in {"new-start", "new-stop", "restore-start"}:
                 raise RuntimeError("synthetic target Ground start failure")
+            if failure == "restore-start" and worker.site_id == "demo" and len(ground_starts) > 1:
+                raise RuntimeError("synthetic original Ground start failure")
 
     def close(worker, kind: str) -> None:
         site = worker.site_id
@@ -504,6 +506,15 @@ def test_desktop_ground_handoff_drains_old_workers_before_starting_target(
                 assert active == {("demo", "heartbeat"), ("demo", "ground")}
                 assert health["active_site_id"] == "demo" and health["unattended_ready"]
                 assert ground_starts[-1] is not original
+            elif failure == "restore-start":
+                assert response.status_code == 409, response.text
+                assert "未确认恢复" in response.json()["detail"]["message"]
+                assert health["active_site_id"] == "demo" and not health["unattended_ready"]
+                assert health["unattended_error"] == "GROUND_SITE_RESTORE_START_FAILED"
+                unavailable = client.get("/api/rail-transit/ground-unattended/status")
+                assert unavailable.status_code == 503
+                assert unavailable.json()["detail"]["code"] == "GROUND_SITE_RESTORE_START_FAILED"
+                assert not active and len(ground_starts) == 3
             else:
                 assert response.status_code == 409, response.text
                 assert health["active_site_id"] == "demo" and not health["unattended_ready"]
@@ -522,6 +533,101 @@ def test_desktop_ground_handoff_drains_old_workers_before_starting_target(
                     assert sum(worker.site_id == "demo" for worker in ground_starts) == 1
         finally:
             armed = False
+
+
+@pytest.mark.parametrize("during_startup", [False, True])
+def test_desktop_site_rebind_fences_ground_before_auxiliary_services(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, during_startup: bool,
+) -> None:
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+    from time import monotonic, sleep
+
+    from fastapi import HTTPException
+
+    from netconsole.backend import electron_runtime
+    from netconsole.backend.api import main
+    from netconsole.services.ground_unattended.heartbeat_supervisor import (
+        HeartbeatSupervisor,
+    )
+
+    monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "enabled")
+    monkeypatch.setattr(main, "find_iperf_tool", lambda _paths: None)
+    monkeypatch.setattr(main, "_DESKTOP_DEFERRED_RUNTIME_DELAY_SECONDS", 0)
+    entered, release, rebind_entered, release_rebind = Event(), Event(), Event(), Event()
+    events: list[tuple[str, str]] = []
+    writes: list[str] = []
+
+    def start_heartbeat(worker) -> None:
+        events.append(("heartbeat-start", worker.site_id))
+        if during_startup and worker.site_id == "demo":
+            entered.set()
+            assert release.wait(10), "test did not release initial Ground startup"
+
+    def intercept_start_now(service, site_id, *_args, **_kwargs) -> None:
+        writes.append(site_id)
+        raise HTTPException(status_code=400, detail="synthetic write reached old Ground service")
+
+    monkeypatch.setattr(HeartbeatSupervisor, "start", start_heartbeat)
+    monkeypatch.setattr(HeartbeatSupervisor, "close", lambda self, **_: events.append(("heartbeat-stop", self.site_id)))
+    monkeypatch.setattr(main.GroundUnattendedSupervisor, "start", lambda self: events.append(("ground-start", self.site_id)))
+    monkeypatch.setattr(main.GroundUnattendedSupervisor, "close", lambda self, **_: events.append(("ground-stop", self.site_id)))
+    monkeypatch.setattr(main.GroundUnattendedApplicationService, "start_now", intercept_start_now)
+    paths = PathResolver(app_root=tmp_path / "app", data_root=tmp_path / "data")
+    app = electron_runtime.build_app(
+        electron_runtime.ElectronRuntimeOptions(host="127.0.0.1", port=8123),
+        TOKEN, paths=paths,
+    )
+    with (
+        TestClient(app, base_url="http://127.0.0.1", headers={"X-NetConsole-Session": TOKEN}) as client,
+        ThreadPoolExecutor(max_workers=1) as executor,
+    ):
+        site_service = app.state.site_application_service
+        site_service.create_site("concurrent-b", "Concurrent B")
+        # Block the first auxiliary binding after the persisted site pointer
+        # changes, before Ground begins to drain.
+        task_service = app.state.task_service
+        original = task_service.rebind_site
+
+        def pause_auxiliary_binding(target: str) -> None:
+            if target == "concurrent-b":
+                rebind_entered.set()
+                assert release_rebind.wait(10), "test did not release auxiliary rebind"
+            original(target)
+
+        monkeypatch.setattr(task_service, "rebind_site", pause_auxiliary_binding)
+        try:
+            if during_startup:
+                assert entered.wait(10)
+            else:
+                deadline = monotonic() + 10
+                while not client.get("/api/health").json()["runtime_services_ready"]:
+                    assert monotonic() < deadline
+                    sleep(0.05)
+            pending = executor.submit(client.post, "/api/v1/sites/concurrent-b/activate", json={"confirmed": True})
+            assert rebind_entered.wait(10)
+            assert client.get("/api/v1/sites/active").json()["site_id"] == "concurrent-b"
+            health = client.get("/api/health").json()
+            assert health["unattended_status"] == "switching" and not health["unattended_ready"]
+            prefix = "/api/rail-transit/ground-unattended"
+            reading = client.get(f"{prefix}/status")
+            writing = client.post(f"{prefix}/start")
+            assert reading.status_code == 503, reading.text
+            assert reading.json()["detail"]["code"] == "GROUND_SITE_SWITCHING"
+            assert writing.status_code == 503, writing.text
+            assert not writes
+            assert ("ground-start", "concurrent-b") not in events
+            release.set()
+            release_rebind.set()
+            response = pending.result(timeout=10)
+            assert response.status_code == 200, response.text
+            assert events.index(("ground-stop", "demo")) < events.index(("heartbeat-start", "concurrent-b"))
+            restored = client.get(f"{prefix}/status")
+            assert restored.status_code == 200, restored.text
+            assert restored.json()["site_id"] == "concurrent-b"
+        finally:
+            release.set()
+            release_rebind.set()
 
 
 def test_site_export_freezes_requested_stable_context_before_worker_start(
