@@ -16,6 +16,7 @@ from typing import Iterator
 
 from netconsole.core.runtime_environment import repository_workspace_root, runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
+from netconsole.storage.v2_windows_capture_acl import _PrivateCaptureAcl
 
 _RUN_ID = re.compile(r"(?!CON$|PRN$|AUX$|NUL$|COM[0-9]$|LPT[0-9]$)[A-Za-z0-9][A-Za-z0-9_-]{0,95}", re.I)
 _STREAM = re.compile(r"[0-9a-f]{64}")
@@ -117,8 +118,12 @@ class _Win32:
         if not self.info(handle, kind, ctypes.byref(result), ctypes.sizeof(result)):
             raise ctypes.WinError(ctypes.get_last_error())
 
-    def open_checked(self, path: Path, stack: ExitStack, *, directory: bool) -> tuple[int, _FileId]:
+    def open_checked(
+        self, path: Path, stack: ExitStack, *, directory: bool, read_control: bool = False,
+    ) -> tuple[int, _FileId]:
         access = _FILE_READ_ATTRIBUTES | (_FILE_LIST_DIRECTORY if directory else 0)
+        if read_control:
+            access |= 0x20000  # READ_CONTROL: inspect owner and DACL on the same handle.
         # FILE_READ_ATTRIBUTES alone does not participate in Windows rename
         # share checking. Pin directories using the native listing access.
         handle = self.create(
@@ -152,11 +157,22 @@ class _Win32:
             raise ValueError("capture requires a fixed local NTFS volume")
 
 
+def probe_existing_windows_capture(root: Path, scope: str, *, leaf: str | None = None):
+    """Inspect NTFS identities without imposing an ACL on the diagnostic probe."""
+    return _probe_windows_capture(root, scope, leaf, private=False)
+
+
+def probe_private_windows_capture(root: Path, scope: str, *, leaf: str | None = None):
+    """Pin and require a caller-owned, protected TEST run and private descendants."""
+    return _probe_windows_capture(root, scope, leaf, private=True)
+
+
 @contextmanager
-def probe_existing_windows_capture(root: Path, scope: str, *, leaf: str | None = None) -> Iterator[WindowsCaptureProbe]:
-    """Pin the existing directory chain; inspect an optional existing file without opening its data."""
+def _probe_windows_capture(root: Path, scope: str, leaf: str | None, *, private: bool) -> Iterator[WindowsCaptureProbe]:
     active, stream = _test_paths(root, scope, leaf)
     api = _Win32()
+    acl = _PrivateCaptureAcl() if private else None
+    run = root.parent
     with ExitStack() as stack:
         chain = (*reversed(stream.parents), stream)
         root_handle, identity = api.open_checked(chain[0], stack, directory=True)
@@ -164,16 +180,21 @@ def probe_existing_windows_capture(root: Path, scope: str, *, leaf: str | None =
         volume = int(identity.volume)
         stream_id = b""
         for path in (*chain[1:], active):
-            _, current = api.open_checked(path, stack, directory=True)
+            check_acl = acl is not None and path.is_relative_to(run)
+            handle, current = api.open_checked(path, stack, directory=True, read_control=check_acl)
             if int(current.volume) != volume:
                 raise ValueError("capture path crossed a volume boundary")
+            if acl is not None and check_acl:
+                acl.check(handle, protected=path == run)
             if path == stream:
                 stream_id = bytes(current.file_id)
         if not stream_id:
             raise ValueError("capture stream was not pinned")
         leaf_id = None
         if leaf is not None:
-            _, current = api.open_checked(stream / leaf, stack, directory=False)
+            handle, current = api.open_checked(stream / leaf, stack, directory=False, read_control=private)
+            if acl is not None:
+                acl.check(handle, protected=False)
             if int(current.volume) != volume:
                 raise ValueError("capture file crossed a volume boundary")
             leaf_id = bytes(current.file_id)

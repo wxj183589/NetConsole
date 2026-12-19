@@ -87,3 +87,80 @@ def test_native_probe_rejects_intermediate_junction(capture):
     finally:
         root.rmdir()
     assert (replacement / scope / "1.raw").is_file()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows NTFS and its native access checks")
+def test_private_windows_capture_checks_same_handle_owner_dacl(tmp_path, monkeypatch):
+    monkeypatch.setattr(probe, "repository_workspace_root", lambda: tmp_path)
+    run = tmp_path / "test-data" / "NetConsole" / "_runs" / "acl-task" / "acl-run"
+    run.mkdir(parents=True)
+    root = run / "v2-capture"
+    active = run / "active"
+    scope = "c" * 64
+    stream = root / scope
+
+    def set_fixture_acl(path, *, wide=False):
+        # Only the fixture's own path is modified. Do not depend on an
+        # interactive PowerShell profile or an optional PowerShell module.
+        import ctypes
+        from ctypes import wintypes
+
+        native = ctypes.WinDLL("advapi32", use_last_error=True)
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        owner = probe._PrivateCaptureAcl()._owner
+        convert = native.ConvertStringSecurityDescriptorToSecurityDescriptorW
+        convert.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p,
+        ]
+        convert.restype = wintypes.BOOL
+        apply_acl = native.SetFileSecurityW
+        apply_acl.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p]
+        apply_acl.restype = wintypes.BOOL
+        free = kernel.LocalFree
+        free.argtypes = [ctypes.c_void_p]
+        free.restype = ctypes.c_void_p
+        descriptor = ctypes.c_void_p()
+        propagation = "OICI" if path.is_dir() else ""
+        everyone = "(A;;FR;;;WD)" if wide else ""
+        sddl = f"D:P(A;{propagation};FA;;;{owner}){everyone}"
+        if not convert(sddl, 1, ctypes.byref(descriptor), None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            flags = 4 | 0x80000000  # protected DACL on the owned fixture only
+            if not apply_acl(str(path), flags, descriptor):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            free(descriptor)
+
+    set_fixture_acl(run)
+    active.mkdir()
+    stream.mkdir(parents=True)
+    leaf = stream / "1.raw"
+    leaf.write_bytes(b"synthetic and never read by the ACL probe")
+    for key, value in {
+        "NETCONSOLE_DATA_ROOT": str(active), "NETCONSOLE_RUNTIME_MODE": "test",
+        "NETCONSOLE_STORAGE_MODE": "isolated_test", "NETCONSOLE_COLLECTION_MODE": "disabled",
+        "NETCONSOLE_ALLOW_PRODUCTION_WRITE": "0",
+    }.items():
+        monkeypatch.setenv(key, value)
+    with probe.probe_private_windows_capture(root, scope, leaf="1.raw") as result:
+        assert result.volume and result.leaf_id and result.leaf_id != result.stream_id
+
+    set_fixture_acl(leaf, wide=True)
+    with pytest.raises(ValueError, match="unrelated identity"):
+        with probe.probe_private_windows_capture(root, scope, leaf="1.raw"):
+            pytest.fail("Everyone must not have access to a private capture")
+    # The metadata-only diagnostic remains intentionally separate.
+    with probe.probe_existing_windows_capture(root, scope, leaf="1.raw") as result:
+        assert result.leaf_id
+
+    # Start from a separate, newly inherited directory. SetFileSecurityW does
+    # not reliably clear an already protected descriptor on this TEST host.
+    inherited_run = run.with_name("inherited-run")
+    inherited_root = inherited_run / "v2-capture"
+    (inherited_run / "active").mkdir(parents=True)
+    (inherited_root / scope).mkdir(parents=True)
+    monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(inherited_run / "active"))
+    with pytest.raises(ValueError, match="protected from inheritance"):
+        with probe.probe_private_windows_capture(inherited_root, scope):
+            pytest.fail("a TEST run must not inherit the outer directory's policy")
