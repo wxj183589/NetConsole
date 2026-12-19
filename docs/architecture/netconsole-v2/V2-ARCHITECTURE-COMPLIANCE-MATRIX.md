@@ -388,3 +388,7 @@
 ## G05-A Desktop 采集配置入口校验（2026-12-19）
 
 - 真实 Python Electron Desktop 启动前拒绝无法识别的显式采集配置，不从拼错的禁采滑回常规采集。保留 unset、空值、enabled、standard、disabled（大小写/空白兼容），不更改隔离 TEST、默认接管或 Windows/现场验收。
+
+## G05-B 基础设施 AP 分组读回（2026-12-19）
+
+- 基础设施与轨旁共同投影在当前 LLDP MAC 唯一绑定时读取同 AC FIT-AP 的 group_name。不借未确认或历史组名，真实无规划合成 HTTP 对照两个已确认分组及未采 LLDP 的同组 AP，AC 过滤和 12 列业务 XLSX 保持。

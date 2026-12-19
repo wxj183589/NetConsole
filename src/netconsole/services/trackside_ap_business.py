@@ -1637,6 +1637,7 @@ def build_trackside_ap_business_rows(
                     **station_projection,
                     "site": base_station_name,
                     "ac_device_uuid": fit_ap.get("ac_device_uuid"),
+                    "group_name": (resource_from_current_lldp or {}).get("group_name"),
                     "ap_uuid": fit_ap.get("ap_uuid") or historical_identity.get("ap_uuid"),
                     "serial_number": fit_ap.get("serial_number")
                     or (

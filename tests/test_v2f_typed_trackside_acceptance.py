@@ -47,7 +47,10 @@ NODES = (
 )
 
 
-def seed(paths, *, separate_dom_time=False, first_sample_time=None, include_first_dom=True, skip_lldp_stations=()):
+def seed(
+    paths, *, separate_dom_time=False, first_sample_time=None, include_first_dom=True,
+    skip_lldp_stations=(), ap_groups: dict[str, str] | None = None,
+):
     db = Database(paths.site_db_path(SITE))
     db.initialize()
     site = SiteManager(paths)
@@ -112,7 +115,10 @@ def seed(paths, *, separate_dom_time=False, first_sample_time=None, include_firs
                 "station_node_uid": uid, "operation_status": "in_service", "project_id": SITE, "ap_uuid": ap,
             }),
         })
-        resources.append({"ap_uuid": ap, "ap_name": ap, "ap_mac": mac, "state": state, "updated_at": stamp})
+        resources.append({
+            "ap_uuid": ap, "ap_name": ap, "ap_mac": mac, "state": state, "updated_at": stamp,
+            "group_name": (ap_groups or {}).get(stable),
+        })
         if i != 1 or include_first_dom:
             optics.append({
                 "ap_uuid": ap, "ap_name": ap, "ap_mac": mac, "rx_power": "-22.50" if i == 1 else "-9.00",
@@ -467,6 +473,45 @@ def test_trackside_ap_sample_freshness_uses_dom_time_not_business_update(tmp_pat
         source[abnormal[0].index("AP名称")] for source in abnormal[1:] if source[0] is not None
     }
     assert (row["ap_name"] in abnormal_aps) is (sample_age == "fresh")
+
+
+def test_infrastructure_ap_group_uses_only_current_confirmed_fit_ap_without_plan(tmp_path):
+    paths = PathResolver(app_root=tmp_path, data_root=tmp_path / "data")
+    seed(
+        paths, skip_lldp_stations=("f21-yard",),
+        ap_groups={"f21-main": "F21-A", "f21-depot": "F21-B", "f21-yard": "F21-B"},
+    )
+    AcRepository(Database(paths.site_db_path(SITE))).replace_trackside_ap_plan_rows(
+        TRACKSIDE_AP_PLAN_MODE, [],
+    )
+    app = create_app(
+        RuntimeMode.TEST, paths=paths, agent_service=_NoopAsyncService(),
+        traffic_service=_NoopAsyncService(), frontend_dist=tmp_path / "absent",
+    )
+    for feature in ("module.trackside_ap", "module.rail_infrastructure"):
+        _enable_feature(app, feature)
+
+    endpoint = "/api/rail-transit/infrastructure/ap-resources"
+    with TestClient(app) as client:
+        business = _response(client.get(BUSINESS + "/rows", params={"expected_site": SITE}))
+        infrastructure = _response(client.get(endpoint, params={"site_id": SITE}))
+        filtered = _response(client.get(endpoint, params={"site_id": SITE, "ap_group": "F21-B"}))
+        wrong_controller = _response(client.get(endpoint, params={
+            "site_id": SITE, "ap_group": "F21-B", "ac_device_uuid": "other-controller",
+        }))
+
+    assert business["planned_ap_total"] == 0
+    source = {row["effective_station_id"]: row for row in business["items"]}
+    assert source["f21-main"]["lldp_match_status"] == source["f21-depot"]["lldp_match_status"] == "MATCHED"
+    assert source["f21-yard"]["lldp_match_status"] != "MATCHED"
+    expected = {"f21-main": "F21-A", "f21-depot": "F21-B", "f21-yard": ""}
+    assert {station: row["ap_group_name"] for station, row in source.items()} == expected
+    assert {row["effective_station_id"]: row["ap_group_name"] for row in infrastructure["items"]} == expected
+    assert filtered["total"] == 1
+    assert [(row["ap_uuid"], row["effective_station_id"]) for row in filtered["items"]] == [
+        ("F21-AP-2", "f21-depot"),
+    ]
+    assert wrong_controller["total"] == 0 and wrong_controller["items"] == []
 
 
 def test_infrastructure_switch_ap_context_returns_only_confirmed_aps_for_device_uuid(tmp_path):
