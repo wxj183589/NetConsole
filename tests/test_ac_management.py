@@ -4132,7 +4132,7 @@ def test_trackside_export_sorts_main_sheet_by_switch_then_interface(tmp_path):
     workbook = load_workbook(export_path, read_only=True)
     sheet = workbook["轨旁AP业务"]
     assert [
-        (row[1], row[2])
+        (row[1], row[3])
         for row in sheet.iter_rows(min_row=2, values_only=True)
     ] == [
         ("SW-1", "GE1/0/1"),

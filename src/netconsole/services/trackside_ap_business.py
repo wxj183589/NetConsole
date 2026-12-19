@@ -236,19 +236,18 @@ TRACKSIDE_AP_BUSINESS_VISIBLE_COLUMNS = (
 TRACKSIDE_AP_BUSINESS_COLUMNS = TRACKSIDE_AP_BUSINESS_VISIBLE_COLUMNS
 
 TRACKSIDE_AP_BUSINESS_EXPORT_COLUMNS = (
-    ("ac.station", "site"),
-    ("ac.indoor_switch", "device_name"),
-    ("details.interface_name", "interface_name"),
-    ("details.link", "link_status"),
-    ("ac.indoor_switch_rx_power", "switch_rx_power"),
-    ("trackside.switch_optical_status", "switch_device_optical_status"),
-    ("ac.ap_mac", "ap_mac"),
-    ("ac.ap_name", "ap_name"),
-    ("ac.ap_side_rx_power", "ap_rx_power"),
-    ("trackside.ap_device_optical_status", "ap_device_optical_status"),
-    ("trackside.ap_optical_status", "ap_business_optical_status"),
-    ("trackside.switch_collected_at", "switch_interface_updated_at"),
-    ("trackside.ap_collected_at", "ap_optical_collected_at"),
+    ("trackside.site", "site"),
+    ("trackside.station_switch", "device_name"),
+    ("trackside.switch_vendor", "switch_vendor"),
+    ("trackside.interface", "interface_name"),
+    ("trackside.link", "link_status"),
+    ("trackside.ap_mac", "ap_mac"),
+    ("trackside.ap_name", "ap_name"),
+    ("trackside.export.switch_rx", "switch_rx_power"),
+    ("trackside.export.switch_status", "switch_optical_status"),
+    ("trackside.export.ap_rx", "ap_rx_power"),
+    ("trackside.export.ap_status", "ap_optical_status"),
+    ("trackside.business_updated_at", "updated_at"),
 )
 
 CURRENT_OPTICAL_ABNORMAL_COLUMNS = (
@@ -3412,7 +3411,7 @@ def export_trackside_ap_business_xlsx(
             column_index = export_field_columns.get(field)
             if column_index:
                 sheet.cell(row=row_index, column=column_index).number_format = "0.00"
-        for field in ("switch_interface_updated_at", "ap_optical_collected_at"):
+        for field in ("updated_at",):
             column_index = export_field_columns.get(field)
             if column_index:
                 sheet.cell(row=row_index, column=column_index).number_format = "yyyy-mm-dd hh:mm:ss"
@@ -4309,16 +4308,10 @@ def _export_value(
         return ""
     if structured_values and field in {"switch_rx_power", "ap_rx_power"}:
         return _export_power_value(row.get(field))
-    if structured_values and field in {"switch_interface_updated_at", "ap_optical_collected_at"}:
+    if structured_values and field == "updated_at":
         return _export_datetime_value(row.get(field))
-    if structured_values and field in {"switch_device_optical_status", "ap_device_optical_status", "ap_business_optical_status"}:
+    if structured_values and field in {"switch_optical_status", "ap_optical_status"}:
         value = row.get(field)
-        if value in (None, "") and field == "switch_device_optical_status":
-            value = row.get("switch_optical_status")
-        elif value in (None, "") and field == "ap_device_optical_status":
-            value = row.get("ap_optical_status")
-        elif value in (None, "") and field == "ap_business_optical_status":
-            value = row.get("ap_optical_status")
         return display_optical_status(value) if value not in (None, "") else AP_SIDE_MISSING_DISPLAY
     if preserve_ap_identity and field in {"ap_name", "ap_mac", "serial_number"}:
         value = row.get(field)

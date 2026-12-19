@@ -26,4 +26,20 @@ describe('text measurement', () => {
     const width = measureTextWidth('轨旁 AP 室外侧收光', '14px sans-serif')
     expect(width).toBeGreaterThan(70)
   })
+
+  it('bounds the measurement cache and evicts the least recently used entry', () => {
+    const measureText = vi.fn(() => ({ width: 12 }))
+    vi.spyOn(HTMLCanvasElement.prototype, 'getContext').mockReturnValue({
+      font: '',
+      measureText,
+    } as unknown as CanvasRenderingContext2D)
+
+    measureTextWidth('oldest')
+    for (let index = 0; index < 513; index += 1) {
+      measureTextWidth(`entry-${index}`)
+    }
+    measureTextWidth('oldest')
+
+    expect(measureText).toHaveBeenCalledTimes(515)
+  })
 })

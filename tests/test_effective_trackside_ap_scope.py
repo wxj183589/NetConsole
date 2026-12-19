@@ -566,7 +566,7 @@ def test_duplicate_reference_mac_is_deduplicated_even_when_uuids_differ() -> Non
     assert any(item.reason == "同一 AP 稳定身份重复，已去重。" for item in scope.excluded_items)
 
 
-def test_missing_plan_with_online_ap_marks_total_anomalous() -> None:
+def test_missing_plan_with_online_ap_remains_visible_and_anomalous() -> None:
     stations = [_station(100, "16-双陈站", "node-shuangchen", 16)]
     scope = _resolve(
         stations=stations,
@@ -589,10 +589,15 @@ def test_missing_plan_with_online_ap_marks_total_anomalous() -> None:
     )
 
     overview = scope.overview_export_rows()
-    assert scope.station_statistics() == []
-    assert overview == [overview[-1]]
-    assert overview[-1]["total"] == 0
-    assert overview[-1]["online"] == 0
+    station_row, total_row = overview
+    assert station_row["site"] == "16-双陈站"
+    assert station_row["total"] is None
+    assert station_row["online"] == 1
+    assert station_row["offline"] == 0
+    assert station_row["status"] == "unplanned_online"
+    assert total_row["site"] == "合计"
+    assert total_row["total"] == 0
+    assert total_row["online"] == 1
 
 
 def test_station_statistics_retains_unassigned_optical_problem_count() -> None:
@@ -1177,6 +1182,39 @@ def test_conflicting_ac_lldp_reports_evidence_gap_without_name_or_ip_fallback() 
     assert "精确 AP MAC" in item.reason
     assert "名称" not in item.suggested_action
     assert "补充轨旁 AP 基础资料 MAC" in item.suggested_action
+
+
+def test_exact_switch_lldp_includes_online_ap_without_ap_plan() -> None:
+    station = _station(1, "01站点", "node-1", 1)
+    station_id = station["station_id"]
+    resource = _resource(
+        None,
+        "AP-NO-PLAN",
+        "0011-2233-4455",
+        ap_uuid="ap-no-plan",
+    )
+    resource["lldp_neighbor_device_uuid"] = "switch-1"
+    resource["lldp_match_status"] = "matched"
+
+    scope = resolve_effective_trackside_ap_scope(
+        context=TracksideApScopeContext(site_id="extension"),
+        station_rows=[station],
+        plan_rows=[],
+        reference_rows=[],
+        resource_rows=[resource],
+        switch_identity_rows=[{
+            "device_uuid": "switch-1",
+            "device_type": "SW",
+            "name": "SW-1",
+            "station_id": station_id,
+            "work_scope_status": "included",
+        }],
+    )
+
+    assert scope.fit_ap_unmatched_online_count == 0
+    assert scope.fit_ap_matched_count == 1
+    assert scope.planned_ap_total == 0
+    assert scope.station_statistics()[0]["actual_online_count"] == 1
 
 
 def test_unique_lldp_station_evidence_projects_runtime_ap_into_station() -> None:
