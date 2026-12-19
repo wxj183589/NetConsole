@@ -120,6 +120,8 @@ import { ApiRequestError } from '../../api/client'
 import { SITE_CONTEXT_CHANGED_EVENT } from '../../workspace/site-switch'
 import { setRendererFeaturesForTest } from '../../features'
 import { GROUND_TAB_FEATURES } from './groundFeatures'
+import { useGroundContext } from './useGroundUnattended'
+import type { GroundArchiveDetail } from '../../types/groundUnattended'
 
 const passthrough = defineComponent({
   inheritAttrs: false,
@@ -352,6 +354,8 @@ function mountPage(component = GroundUnattendedView) {
 beforeEach(() => {
   setRendererFeaturesForTest(Object.fromEntries([...Object.values(GROUND_TAB_FEATURES), 'capability.ground_unattended.quick_ping', 'capability.ground_unattended.history_export'].map((id) => [id, { visible: true, enabled: true }])))
   vi.clearAllMocks()
+  api.getGroundArchiveDetail.mockReset()
+  api.verifyGroundArchive.mockReset()
   api.deleteGroundRunHistory.mockResolvedValue({
     accepted: true,
     state: 'WAITING_WINDOW',
@@ -1415,6 +1419,118 @@ describe('Ground unattended page loading behavior', () => {
     await flushPromises()
 
     expect(view.syslogAutoRefresh).toBe(false)
+    wrapper.unmount()
+  })
+
+  function archiveDetail(id: string, site = 'line-12'): GroundArchiveDetail {
+    return {
+      archive: {
+        archive_id: id, run_id: 'run-' + id, site_id: site, run_date: '2026-12-19',
+        actual_started_at: '', actual_ended_at: '', mainline_train_count: 0, ping_target_count: 0,
+        ping_sample_count: 0, covered_train_count: 0, session_count: 0, complete_session_count: 0,
+        partial_session_count: 0, syslog_record_count: 0, archive_size_bytes: 9,
+        sha256: 'previous-zip-sha', manifest_sha256: 'previous-manifest-sha', archive_status: 'READY',
+        file_count: 0, integrity_status: 'READY', retention_until: '', summary: {}, message: '',
+        created_at: '', updated_at: '',
+      },
+      files: [],
+      validation: {
+        status: 'READY', checked_at: '2026-12-19T12:00:00Z', archive_size_bytes: 9,
+        archive_sha256: 'previous-zip-sha', manifest_sha256: 'previous-manifest-sha',
+        file_count: 0, legacy_manifest: false, message: '上次 ZIP 校验通过',
+      },
+    }
+  }
+
+  function mountArchiveReplay() {
+    let activeSite = 'line-12'
+    const ArchiveDriver = defineComponent({
+      name: 'ArchivePage',
+      setup() {
+        const { showArchive } = useGroundContext()
+        return () => h('div', ['a', 'b'].map(id => h('button', {
+          'data-testid': 'open-archive-' + id,
+          onClick: () => showArchive(archiveDetail(id, activeSite).archive),
+        }, id)))
+      },
+    })
+    const DialogStub = defineComponent({
+      props: { modelValue: Boolean },
+      setup(props, { slots }) {
+        return () => props.modelValue ? h('section', { 'data-testid': 'archive-dialog' }, [
+          slots.default?.(), slots.footer?.(),
+        ]) : null
+      },
+    })
+    const ButtonStub = defineComponent({
+      inheritAttrs: false,
+      props: { disabled: Boolean, loading: Boolean },
+      setup(props, { slots }) {
+        const attrs = useAttrs()
+        return () => h('button', { ...attrs, disabled: props.disabled || props.loading }, slots.default?.())
+      },
+    })
+    const wrapper = mount(GroundUnattendedReplayView, {
+      global: { stubs: { ...stubs, ElDialog: DialogStub, ElButton: ButtonStub, ArchivePage: ArchiveDriver },
+        directives: { loading: {} } },
+    })
+    return { wrapper, siteChanged(site: string) {
+      activeSite = site
+      window.dispatchEvent(new CustomEvent(SITE_CONTEXT_CHANGED_EVENT, { detail: { siteId: site } }))
+    } }
+  }
+
+  it.each([
+    [new ApiRequestError('ARCHIVE FAILURE', 409, 'ARCHIVE_INTEGRITY_FAILED'), '当前 ZIP 未通过完整性校验'],
+    [new ApiRequestError('OFFLINE', 0, 'NETWORK_ERROR'), '本次未能确认归档完整性'],
+  ])('separates catalog and current ZIP after a failed archive recheck: %s', async (reason, label) => {
+    api.getGroundArchiveDetail.mockResolvedValue(archiveDetail('a'))
+    api.verifyGroundArchive.mockRejectedValueOnce(reason).mockResolvedValueOnce(archiveDetail('a'))
+    const { wrapper } = mountArchiveReplay()
+    await flushPromises()
+    await wrapper.get('[data-testid="open-archive-a"]').trigger('click')
+    await flushPromises()
+    const dialog = wrapper.get('[data-testid="archive-dialog"]')
+    const button = (text: string) => dialog.findAll('button').find(item => item.text() === text)!
+    expect(dialog.text()).toContain('上次 ZIP 校验通过')
+    await button('重新校验').trigger('click')
+    await flushPromises()
+    expect(dialog.get('[data-testid="ground-archive-verification"]').text()).toContain(label)
+    expect(dialog.get('[label="目录登记状态"]').text()).toBe('已登记')
+    expect(dialog.text()).not.toContain('上次 ZIP 校验通过')
+    expect(dialog.text()).toContain('run-a')
+    expect((button('下载原始 ZIP').element as HTMLButtonElement).disabled).toBe(true)
+    expect((button('下载 JSON').element as HTMLButtonElement).disabled).toBe(false)
+    await button('重新校验').trigger('click')
+    await flushPromises()
+    expect(dialog.find('[data-testid="ground-archive-verification"]').exists()).toBe(false)
+    expect(dialog.text()).toContain('上次 ZIP 校验通过')
+    expect((button('下载原始 ZIP').element as HTMLButtonElement).disabled).toBe(false)
+    wrapper.unmount()
+  })
+
+  it.each([false, true])('discards a late archive verification on a new selection (site change: %s)', async (changeSite) => {
+    api.getGroundArchiveDetail.mockResolvedValueOnce(archiveDetail('a'))
+      .mockResolvedValueOnce(archiveDetail('b', changeSite ? 'line-other' : 'line-12'))
+    let resolveCheck!: (detail: GroundArchiveDetail) => void
+    api.verifyGroundArchive.mockImplementation(() => new Promise(resolve => { resolveCheck = resolve }))
+    const { wrapper, siteChanged } = mountArchiveReplay()
+    await flushPromises()
+    await wrapper.get('[data-testid="open-archive-a"]').trigger('click')
+    await flushPromises()
+    const dialog = () => wrapper.get('[data-testid="archive-dialog"]')
+    await dialog().findAll('button').find(button => button.text() === '重新校验')!.trigger('click')
+    await flushPromises()
+    expect(dialog().text()).toContain('正在复核当前 ZIP')
+    if (changeSite) siteChanged('line-other')
+    await flushPromises()
+    await wrapper.get('[data-testid="open-archive-b"]').trigger('click')
+    await flushPromises()
+    expect(dialog().text()).toContain('run-b')
+    resolveCheck(archiveDetail('a'))
+    await flushPromises()
+    expect(dialog().text()).toContain('run-b')
+    expect(dialog().text()).not.toContain('run-a')
     wrapper.unmount()
   })
 

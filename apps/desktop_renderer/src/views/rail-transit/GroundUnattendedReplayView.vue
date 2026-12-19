@@ -12,13 +12,20 @@ const SyslogPage = defineAsyncComponent(() => import('./SyslogPage.vue'))
 const {
   t, Refresh, activeTab, pageVisible, pageActivated, profile, runs, runHistoryDeleteLoading, loading,
   historySyslogRunId, generalLoadIssues, loadIssueDescription, loadAll, deleteSelectedRunHistory,
-  archiveDialog, archiveDetailTab, selectedArchive, archiveRecordCount, groundStatusLabel,
+  archiveDialog, archiveVerification, archiveDetailTab, selectedArchive, archiveRecordCount, groundStatusLabel,
   groundRunModeLabel, bytes, verifyArchive, downloadArchiveSummary, downloadArchiveZip,
 } = provideGroundContext('replay')
 const active = computed(() => activeTab.value === 'playback' && pageVisible.value && pageActivated.value)
 const historicalRuns = computed(() => runs.value.filter((run) => run.actual_started_at && run.actual_ended_at
   && ['COMPLETED', 'FAILED', 'CANCELLED', 'ERROR'].includes(run.state)))
 const { archives: archiveFeature, syslog: syslogFeature } = GROUND_TAB_FEATURES
+const archiveVerificationLabel = computed(() => ({
+  checking: '正在复核当前 ZIP',
+  'integrity-failed': '当前 ZIP 未通过完整性校验',
+  unconfirmed: '本次未能确认归档完整性',
+  '': '',
+})[archiveVerification.value])
+
 </script>
 
 <template>
@@ -60,12 +67,15 @@ const { archives: archiveFeature, syslog: syslogFeature } = GROUND_TAB_FEATURES
     </el-tabs>
     <GroundSyslogDetail />
     <el-dialog v-model="archiveDialog" :title="t('ground.archive_summary', '无人值守归档汇总')" width="min(1100px, 96vw)" top="4vh">
+      <p v-if="selectedArchive && archiveVerification" data-testid="ground-archive-verification" role="status">
+        {{ archiveVerificationLabel }}。目录登记及下方元数据仅供参考，不代表当前 ZIP 可读。
+      </p>
       <el-tabs v-if="selectedArchive" v-model="archiveDetailTab">
         <el-tab-pane label="归档概览" name="overview">
           <el-descriptions :column="2" border>
             <el-descriptions-item :label="t('ground.run_date', '运行日期')">{{ selectedArchive.archive.run_date }}</el-descriptions-item>
             <el-descriptions-item label="运行编号"><code>{{ selectedArchive.archive.run_id }}</code></el-descriptions-item>
-            <el-descriptions-item :label="t('ground.archive_status', '归档状态')">{{ groundStatusLabel(selectedArchive.archive.archive_status) }}</el-descriptions-item>
+            <el-descriptions-item label="目录登记状态">{{ selectedArchive.archive.archive_status === 'READY' ? '已登记' : groundStatusLabel(selectedArchive.archive.archive_status) }}</el-descriptions-item>
             <el-descriptions-item label="实际开始">{{ selectedArchive.archive.actual_started_at || '—' }}</el-descriptions-item>
             <el-descriptions-item label="实际结束">{{ selectedArchive.archive.actual_ended_at || '—' }}</el-descriptions-item>
             <el-descriptions-item label="运行模式">{{ groundRunModeLabel(selectedArchive.archive.summary.running_mode) }}</el-descriptions-item>
@@ -126,15 +136,15 @@ const { archives: archiveFeature, syslog: syslogFeature } = GROUND_TAB_FEATURES
         </el-tab-pane>
         <el-tab-pane label="完整性校验" name="integrity">
           <el-descriptions :column="2" border>
-            <el-descriptions-item label="校验状态">{{ groundStatusLabel(selectedArchive.validation.status) }}</el-descriptions-item>
-            <el-descriptions-item label="最后校验">{{ selectedArchive.validation.checked_at || '—' }}</el-descriptions-item>
+            <el-descriptions-item label="校验状态">{{ archiveVerificationLabel || groundStatusLabel(selectedArchive.validation.status) }}</el-descriptions-item>
+            <el-descriptions-item label="上次通过校验">{{ selectedArchive.validation.checked_at || '—' }}</el-descriptions-item>
             <el-descriptions-item label="清单文件数">{{ selectedArchive.validation.file_count }}</el-descriptions-item>
             <el-descriptions-item label="总记录数">{{ archiveRecordCount }}</el-descriptions-item>
             <el-descriptions-item label="ZIP 大小">{{ bytes(selectedArchive.validation.archive_size_bytes) }}</el-descriptions-item>
             <el-descriptions-item label="旧版 Manifest">{{ selectedArchive.validation.legacy_manifest ? '是' : '否' }}</el-descriptions-item>
             <el-descriptions-item label="ZIP SHA-256" :span="2"><code>{{ selectedArchive.validation.archive_sha256 }}</code></el-descriptions-item>
             <el-descriptions-item label="Manifest SHA-256" :span="2"><code>{{ selectedArchive.validation.manifest_sha256 }}</code></el-descriptions-item>
-            <el-descriptions-item label="校验说明" :span="2">{{ selectedArchive.validation.message }}</el-descriptions-item>
+            <el-descriptions-item v-if="!archiveVerification" label="校验说明" :span="2">{{ selectedArchive.validation.message }}</el-descriptions-item>
           </el-descriptions>
         </el-tab-pane>
         <el-tab-pane label="保留策略" name="retention">
@@ -146,9 +156,9 @@ const { archives: archiveFeature, syslog: syslogFeature } = GROUND_TAB_FEATURES
         </el-tab-pane>
       </el-tabs>
       <template #footer>
-        <el-button v-if="selectedArchive" @click="verifyArchive">重新校验</el-button>
+        <el-button v-if="selectedArchive" :loading="archiveVerification === 'checking'" @click="verifyArchive">重新校验</el-button>
         <el-button v-if="selectedArchive" @click="downloadArchiveSummary(selectedArchive.archive)">下载 JSON</el-button>
-        <el-button v-if="selectedArchive" type="primary" @click="downloadArchiveZip(selectedArchive.archive)">下载原始 ZIP</el-button>
+        <el-button v-if="selectedArchive" type="primary" :disabled="Boolean(archiveVerification)" @click="downloadArchiveZip(selectedArchive.archive)">下载原始 ZIP</el-button>
       </template>
     </el-dialog>
   </main>

@@ -364,6 +364,37 @@ def test_ready_archive_survives_cold_catalog_and_does_not_claim_resident_ping_st
         _close(supervisor2, app2)
 
 
+def test_published_archive_registration_is_not_a_fresh_integrity_check(legacy):
+    paths, _, repo, supervisor, client = legacy
+    run = _start(client, supervisor)
+    _inject(supervisor.syslog_receiver, _FIRST)
+    _wait(lambda: supervisor.syslog_receiver.health_snapshot()["written"] == 1)
+    completed = _stop(client, supervisor, run["run_id"])
+    assert completed["archive_outcome"] == {"kind": "READY"}
+    archive_id = completed["result_summary"]["archive_id"]
+    detail_url = f"{_ROOT}/archives/{archive_id}"
+    download_url = f"{_ROOT}/artifacts/{archive_id}/download"
+    original = repo.get_archive(archive_id)
+    archive = paths.ground_unattended_root(_SITE) / original["relative_path"]
+    saved = archive.read_bytes()
+    checked = client.get(detail_url + "/detail")
+    assert checked.status_code == 200 and checked.json()["validation"]["archive_sha256"] == sha256(saved).hexdigest()
+    assert client.get(download_url).content == saved
+
+    archive.write_bytes(saved[:-1])  # TEST-only disk fault, not a change to the persisted archive receipt.
+    for failed in (client.post(detail_url + "/verify"), client.get(download_url)):
+        assert failed.status_code == 409 and failed.json()["detail"]["code"] == "ARCHIVE_INTEGRITY_FAILED"
+    assert client.get(detail_url + "/summary-download").status_code == 200
+    assert repo.get_archive(archive_id) == original
+    assert client.get(detail_url).json()["archive_status"] == "READY"
+
+    archive.write_bytes(saved)
+    verified = client.post(detail_url + "/verify")
+    assert verified.status_code == 200 and verified.json()["validation"]["archive_sha256"] == sha256(saved).hexdigest()
+    assert client.get(download_url).content == saved
+    assert repo.get_archive(archive_id) == original
+
+
 @pytest.mark.parametrize("retained_plain", [False, True], ids=["managed-gzip", "cleanup-pending-plain"])
 def test_same_day_restart_after_write_failure_preserves_confirmed_owner_and_never_publishes_mixed_zip(
     legacy, monkeypatch, retained_plain,

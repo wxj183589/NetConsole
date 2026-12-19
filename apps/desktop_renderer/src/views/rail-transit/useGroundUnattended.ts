@@ -331,6 +331,8 @@ const archiveDetailTab = ref('overview')
 const selectedTrain = ref<GroundTrain | null>(null)
 
 const archiveDialog = ref(false)
+const archiveVerification = ref<'checking' | 'integrity-failed' | 'unconfirmed' | ''>('')
+let archiveSelectionRequest = 0
 
 const trainDialog = ref(false)
 
@@ -1837,12 +1839,26 @@ async function openDeepSession(sessionId: string): Promise<void> {
 }
 
 async function showArchive(row: GroundArchive): Promise<void> {
+  const request = ++archiveSelectionRequest
+  const revision = quickContextRevision.value
+  const current = () => !disposed && revision === quickContextRevision.value && request === archiveSelectionRequest
+  if (selectedArchive.value) {
+    archiveDialog.value = false
+    selectedArchive.value = null
+  }
+  archiveVerification.value = ''
   try {
-    selectedArchive.value = await getGroundArchiveDetail(row.archive_id)
+    const detail = await getGroundArchiveDetail(row.archive_id)
+    if (!current()) return
+    if (detail.archive.archive_id !== row.archive_id || detail.archive.site_id !== row.site_id) {
+      throw new Error('归档回执不属于所选归档')
+    }
+    selectedArchive.value = detail
     archiveDetailTab.value = 'overview'
     archiveDialog.value = true
+  } catch (reason) {
+    if (current()) ElMessage.error(errorText(reason, t('ground.archive_load_failed', '归档汇总读取失败')))
   }
-  catch (reason) { ElMessage.error(errorText(reason, t('ground.archive_load_failed', '归档汇总读取失败'))) }
 }
 
 async function removeArchive(row: GroundArchive): Promise<void> {
@@ -1918,12 +1934,29 @@ async function downloadArchiveZip(row: GroundArchive): Promise<void> {
 }
 
 async function verifyArchive(): Promise<void> {
-  if (!selectedArchive.value) return
+  const selection = selectedArchive.value?.archive
+  if (!selection || !archiveDialog.value || archiveVerification.value === 'checking') return
+  const request = archiveSelectionRequest
+  const revision = quickContextRevision.value
+  const current = () => !disposed && revision === quickContextRevision.value
+    && request === archiveSelectionRequest && archiveDialog.value
+  archiveVerification.value = 'checking'
   try {
-    selectedArchive.value = await verifyGroundArchive(selectedArchive.value.archive.archive_id)
+    const checked = await verifyGroundArchive(selection.archive_id)
+    if (!current()) return
+    if (checked.archive.archive_id !== selection.archive_id || checked.archive.site_id !== selection.site_id
+        || checked.validation.status !== 'READY') {
+      throw new Error('归档复核回执不属于所选归档或未确认完整性')
+    }
+    selectedArchive.value = checked
+    archiveVerification.value = ''
     ElMessage.success('归档完整性校验通过')
   } catch (reason) {
-    ElMessage.error(errorText(reason, '归档完整性校验失败'))
+    if (!current()) return
+    const detail = apiErrorDetail(reason)
+    const confirmedFailure = detail.status === 409 && detail.code === 'ARCHIVE_INTEGRITY_FAILED'
+    archiveVerification.value = confirmedFailure ? 'integrity-failed' : 'unconfirmed'
+    ElMessage.error(confirmedFailure ? '当前 ZIP 未通过完整性校验' : '本次未能确认归档完整性')
   }
 }
 
@@ -2092,6 +2125,8 @@ function resetPageStateForSiteContext(): void {
   localIpv4Addresses.value = []
   sourceRecommendation.value = null
   udpPortCheck.value = null
+  archiveDialog.value = false
+  archiveVerification.value = ''
   selectedArchive.value = null
   selectedTrain.value = null
   deepWindowOpen.value = false
@@ -2572,6 +2607,7 @@ selectedArchive,
 archiveDetailTab,
 selectedTrain,
 archiveDialog,
+archiveVerification,
 trainDialog,
 openingSessionId,
 trainFilter,
