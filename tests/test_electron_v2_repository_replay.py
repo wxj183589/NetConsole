@@ -85,18 +85,23 @@ def _request(port, path, method="GET", token=_HANDSHAKE, *, payload=None):
 
 
 @contextmanager
-def _replay_child(*, options=_MODE, runtime="v2_repository_replay", **initial):
+def _replay_child(
+    *, options=_MODE, runtime="v2_repository_replay", program=_PROGRAM, expected_rc=0, observed_events=None, **initial,
+):
     with subprocess.Popen(
-        _PROGRAM + options, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+        program + options, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
     ) as process:
         lines = queue.Queue()
 
         def drain():
             for line in process.stdout:
+                if observed_events is not None:
+                    observed_events.extend(_events(line))
                 lines.put(line)
             lines.put(None)
 
-        threading.Thread(target=drain, daemon=True).start()
+        stdout_reader = threading.Thread(target=drain, daemon=True)
+        stdout_reader.start()
         try:
             process.stdin.write(_handshake(**initial))
             process.stdin.flush()
@@ -122,13 +127,15 @@ def _replay_child(*, options=_MODE, runtime="v2_repository_replay", **initial):
                     sleep(0.02)
             else:
                 pytest.fail("loopback health did not become ready")
-            assert status == 200 and json.loads(health) == {
-                "status": "ok", "runtime": runtime,
-            }
+            assert status == 200 and json.loads(health)["status"] == "ok"
+            if runtime is not None:
+                assert json.loads(health) == {"status": "ok", "runtime": runtime}
             yield port
             process.stdin.write('{"command":"shutdown"}\n{"command":"exit"}\n')
             process.stdin.flush()
-            assert process.wait(timeout=10) == 0
+            assert process.wait(timeout=15) == expected_rc
+            stdout_reader.join(timeout=2)
+            assert not stdout_reader.is_alive()
         finally:
             if process.poll() is None:
                 process.kill()
@@ -458,3 +465,54 @@ def test_synthetic_syslog_refuses_unenrolled_private_handshake_alias(replay_env,
     assert [event["event"] for event in _events(process.stdout)] == ["netconsole.electron_backend.startup_failed"]
     assert not (active.parent / "ground-run-ledger").exists()
     assert not (active.parent / "v2-capture").exists() and not any(active.iterdir())
+
+
+
+@pytest.mark.parametrize("fail_ground", [True, False])
+def test_ordinary_desktop_child_confirms_ground_drain_before_reporting_success(replay_env, monkeypatch, fail_ground):
+    _, repo = replay_env
+    monkeypatch.delenv("NETCONSOLE_V2_REPOSITORY_ROOT")
+    monkeypatch.delenv("NETCONSOLE_V2_SITE_UUID")
+    monkeypatch.delenv("NETCONSOLE_ACTIVE_SITE_ID", raising=False)
+    before = _snapshot(repo)
+    code = r"""
+import sys
+from netconsole.backend import electron_runtime
+from netconsole.backend.api import main as api
+
+# Bundled Windows iperf discovery is outside this POSIX test. Keep the
+# actual Desktop app, component shutdown wrapper, server and control pipe.
+api.find_iperf_tool = lambda paths: None
+original = electron_runtime.create_app
+def configure(*args, **kwargs):
+    app = original(*args, **kwargs)
+    if sys.argv[1] == "fail":
+        def unconfirmed():
+            raise OSError("synthetic unconfirmed Ground drain")
+        app.state.ground_unattended_application_service.close = unconfirmed
+    return app
+
+electron_runtime.create_app = configure
+raise SystemExit(electron_runtime.main(["--port", "0"]))
+"""
+    events = []
+    with _replay_child(
+        options=[], program=[sys.executable, "-c", code, "fail" if fail_ground else "ok"], runtime=None,
+        expected_rc=4 if fail_ground else 0, observed_events=events,
+    ) as port:
+        assert _request(port, "/api/health")[0] == 200
+    with pytest.raises(OSError):
+        _request(port, "/api/health")
+    assert _snapshot(repo) == before
+    components = [e for e in events if e["event"] == "netconsole.electron_backend.shutdown_component"]
+    expected = "FAILED" if fail_ground else "STOPPED"
+    assert any(e["component_name"] == "ground_application_service" and e["status"] == expected for e in components)
+    assert any(e["component_name"] == "uvicorn" and e["status"] == "STOPPED" for e in components)
+    assert any(e["component_name"] == "backend_runtime" and e["status"] == expected for e in components)
+    outcome = [e["event"].rsplit(".", 1)[1] for e in events if e["event"].rsplit(".", 1)[1] in {
+        "shutdown_received", "shutdown_progress", "shutdown_complete", "shutdown_failed", "startup_failed",
+    }]
+    assert "shutdown_received" in outcome and "shutdown_progress" in outcome
+    assert outcome[-1] == ("shutdown_failed" if fail_ground else "shutdown_complete")
+    assert ("shutdown_complete" in outcome) is not fail_ground
+    assert "startup_failed" not in outcome

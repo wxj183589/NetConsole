@@ -467,6 +467,21 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
                 )
                 _stop_shutdown_progress_monitor(app)
                 _emit_shutdown_progress_from_app(app, sys.stdout, "persistence_draining")
+                restart_reason = getattr(app.state, "restart_reason", None)
+                if not isolated and restart_reason is None and not _restart_drain_succeeded(app, server):
+                    # A released listener does not establish that the Ground
+                    # services (or other lifespan components) drained safely.
+                    _emit_shutdown_component(
+                        sys.stdout,
+                        "backend_runtime",
+                        "FAILED",
+                        "shutdown_drain_unconfirmed",
+                        requested_at=getattr(app.state, "shutdown_requested_at", None),
+                        failure_reason="DRAIN_UNCONFIRMED",
+                    )
+                    print('{"event":"netconsole.electron_backend.shutdown_failed","reason":"DRAIN_UNCONFIRMED"}',
+                          flush=True)
+                    return 4
                 _emit_shutdown_component(
                     sys.stdout,
                     "backend_runtime",
@@ -478,7 +493,7 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
                     active_threads=threading.active_count(),
                     active_processes=0,
                 )
-                if getattr(app.state, "restart_reason", None):
+                if restart_reason:
                     print(json.dumps({
                         "event": "netconsole.electron_backend.restart_drain",
                         "successful": _restart_drain_succeeded(app, server),
