@@ -110,6 +110,11 @@ function format(value: unknown): string {
   const formatted = formatBusinessDateTime(String(value || ''))
   return formatted === '--' ? '—' : formatted
 }
+function switchEventTimeBasis(source: string): string {
+  if (source === 'RECEIVE_TIME') return '按接收时间'
+  if (source === 'DEVICE_TIME') return '按设备时间'
+  return '来源未确认'
+}
 const timelineColumns: NcTableColumn<GroundHistoryRecord>[] = [
   { key: 'ts', label: '时间', prop: 'ts', valueType: 'datetime', minWidth: 170, displayValue: row => format(row.ts) },
   { key: 'event_type', label: '事件', prop: 'event_type', minWidth: 120 },
@@ -525,7 +530,16 @@ onBeforeUnmount(() => { stopResultRequests(); stopHistoryRequest(); clearTimelin
       <section v-if="backupQuickRows.length" class="track quick-replay-track"><button class="track-toggle track-heading" @click="backupQuickExpanded = !backupQuickExpanded"><h3>备用地址 Quick Ping <el-tag size="small" type="success">真实归档数据</el-tag></h3><span>{{ backupQuickExpanded ? '收起' : '展开' }}</span></button><Transition name="chart-collapse"><div v-if="backupQuickExpanded" class="track-body"><QuickPingChart :rows="backupQuickRows" :second-loss-buckets="backupQuickBuckets" :interval-ms="1000" :start="fullStart" :end="fullEnd" :visible-start="visibleStart" :visible-end="visibleEnd" :selected-time="cursorTime" :active="active" @viewport-change="changeViewport" @cursor-change="updateCursor" /><div class="quick-stats"><span>Ping 总数 {{ backupQuickStats.ping_total }}</span><span>成功 {{ backupQuickStats.ping_success }}</span><span>丢包 {{ backupQuickStats.ping_lost }} ({{ backupQuickStats.packet_loss_rate == null ? '无数据' : `${backupQuickStats.packet_loss_rate.toFixed(2)}%` }})</span><span>平均 RTT {{ backupQuickStats.average_rtt_ms == null ? '无数据' : `${backupQuickStats.average_rtt_ms.toFixed(2)} ms` }}</span><span>最小 / 最大 RTT {{ backupQuickStats.min_rtt_ms ?? '无数据' }} / {{ backupQuickStats.max_rtt_ms ?? '无数据' }} ms</span></div></div></Transition></section>
       <section class="track"><button class="track-toggle" @click="peerExpanded = !peerExpanded"><b>Peer AP 主用区间 · RSSI 0–100 展示</b><span>{{ peerExpanded ? '收起' : '展开' }}</span></button><Transition name="chart-collapse"><div v-if="peerExpanded" class="track-body"><MrMonitoringChart mode="peer" :data="result" :start="fullStart" :end="fullEnd" :visible-start="visibleStart" :visible-end="visibleEnd" :active="active" :selected-time="cursorTime" @viewport-change="changeViewport" @cursor-change="updateCursor" /><p v-if="!result.peer_intervals.length" class="empty">当前窗口无可由相邻切换记录证明的 Peer AP 区间。</p></div></Transition></section>
       <div class="event-grid">
-        <section><h3>当前可视窗口最近 3 次主链路切换</h3><button v-for="event in recentSwitchEvents" :key="event.id" class="event-row" @click="locate(event.event_time)"><b>{{ event.old_ap_name || event.old_bssid || '无数据' }} → {{ event.new_ap_name || event.bssid || '无数据' }}</b><span>{{ format(event.event_time) }} · {{ event.bssid || '无 MAC' }} · {{ event.data_quality || '无数据' }}</span><span>切入 RSSI {{ formatDisplayRssi(event.raw_rssi ?? event.rssi) }} · 切出 RSSI {{ formatDisplayRssi(event.previous_rssi) }}</span></button><p v-if="!recentSwitchEvents.length" class="empty">无切换记录</p></section>
+        <section>
+          <h3>当前可视窗口最近 3 次主链路切换</h3>
+          <button v-for="event in recentSwitchEvents" :key="event.id" class="event-row" @click="locate(event.event_time)">
+            <b>{{ event.old_ap_name || event.old_bssid || '无数据' }} → {{ event.new_ap_name || event.bssid || '无数据' }}</b>
+            <span>定位时间（{{ switchEventTimeBasis(event.event_time_source) }}）：{{ format(event.event_time) }} · {{ event.bssid || '无 MAC' }} · {{ event.data_quality || '无数据' }}</span>
+            <span>接收时间（原值）：{{ event.receive_time || '未记录' }} · 设备时间（原值）：{{ event.device_time || '未记录' }}</span>
+            <span>切入 RSSI {{ formatDisplayRssi(event.raw_rssi ?? event.rssi) }} · 切出 RSSI {{ formatDisplayRssi(event.previous_rssi) }}</span>
+          </button>
+          <p v-if="!recentSwitchEvents.length" class="empty">无切换记录</p>
+        </section>
         <section><details><summary><b>丢包事件 · 当前窗口最近 3 条</b><span>{{ lossTotal }} 条</span></summary><button v-for="event in lossEvents" :key="String(event.id || event.event_key)" class="event-row" @click="locate(String(event.started_at || ''))"><b>{{ lossStateLabel(event.state) }} · {{ event.target_ip || '无 IP' }}</b><span>开始 {{ format(event.started_at) }} · 恢复 {{ format(event.ended_at) }}</span><span>丢包 {{ event.loss_count ?? '无数据' }} · {{ event.ap_name || '无 AP' }}</span></button><p v-if="!lossEvents.length" class="empty">无丢包事件</p><el-pagination v-if="lossTotal > 3" small layout="prev, pager, next" :page-size="3" :total="lossTotal" :current-page="lossPage" @current-change="loadVisibleEvents" /></details></section>
       </div>
     </template>

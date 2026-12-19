@@ -45,7 +45,7 @@
 | CH11 | 无人值守业务架构（L903） | C/D | C,L,H | PARTIAL | 完整旧无人值守生命周期、归档及双地址业务对账 |
 | CH12 | MR 原始日志架构（L1018） | C/D | C15,C | PARTIAL | MR 原始片段回执以外，需失序、百万行增量和血缘 |
 | CH13 | 统一时间系统与多源事件融合（L1106） | B/D/F | B,H | PARTIAL | 三种时间及可信度；跨机校准和因果待证 |
-| CH14 | 统一通信质量历史回放（L1174） | D/E | H,E | PARTIAL | [D11](D11-ground-archive-target-ping.md) 支持归档 Ping 精确目标，[D12](D12-ground-loss-bucket-event-context.md) 支持同站明确时区事件与桶起点邻近证据；跨源、车辆/区间及导出仍待验 |
+| CH14 | 统一通信质量历史回放（L1174） | D/E | H,E | PARTIAL | [D11](D11-ground-archive-target-ping.md) 支持归档 Ping 精确目标，[D12](D12-ground-loss-bucket-event-context.md) 支持同站明确时区事件与桶起点邻近证据；跨源、车辆/区间及导出仍待验 [F28](../../development/V2-F28-ground-playback-switch-clocks.md) 隔离回放视图分别显示接收、设备和定位时间依据，保留旧定位和缺失语义。 |
 | CH15 | AP 接入、线路拓扑与车辆运行模型（L1271） | D/F | S,C15 | UNVERIFIED | AP 接入区间、线路方向及车辆多次经过的产品联调 |
 | CH16 | 通信质量分析体系（L1349） | D/F | C15、[D13](D13-mesh-physical-ap-scope.md) | PARTIAL | 单会话物理 AP 信号统计可精确筛选；车辆×AP、可信度、切换及多层跨源模型待验；[D14](D14-vehicle-history-signal-evidence.md) 已接实际列车页面的按端别返回事件 RSSI 证据计数，非全量采样率和跨源模型。 [D15](D15-archive-observation-ap-identity.md) 仅追溯已有归档行的历史身份记录，不做当前库存倒推。 [D20](D20-archive-vehicle-ap-context.md) 既有 AC 归档事件下钻取同站、同会话、同车、同快照及原样时钟的观测，定位未证实独立列出；不充当切换因果或跨源模型。 [D21](D21-ground-archive-wmesh-switch-evidence.md) 既有 Ground 归档按单 MR、接收钟与 ≤24h 查看明确 WMESH 切换，保留原钟、重复原始行和不确定性；不推断因果、区间或物理身份。 |
 | CH17 | 轨旁 AP、光衰与统一业务事实（L1454） | D/E/F | F,S | PARTIAL | 统一光衰采集时刻、业务时刻与场段汇总 |

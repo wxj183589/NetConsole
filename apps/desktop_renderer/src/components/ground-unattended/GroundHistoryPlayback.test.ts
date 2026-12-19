@@ -17,6 +17,50 @@ vi.mock('../../features', async (original) => ({ ...await original<typeof import
 afterEach(() => { clearSiteContext(); sessionStorage.clear(); vi.resetAllMocks() })
 
 describe('Ground history playback isolation', () => {
+  it('distinguishes WMESH positioning, reception and device clocks without changing the cursor', async () => {
+    const run = { run_id: 'run-1', actual_started_at: '2026-11-07T00:00:00Z', actual_ended_at: '2026-11-07T01:00:00Z' } as GroundRun
+    const train = { train_id: 'train-1', train_no: '001', endpoints: [{ mr_id: 'mr-1', endpoint: 'CT', mr_name: 'MR-1' }] } as GroundTrain
+    const received = '2026-11-07T00:20:00.120Z'
+    const displayEvent = {
+      event_type: 'MESH_ACTIVELINK_SWITCH', event_time: received, old_ap_name: 'AP-1', new_ap_name: 'AP-2',
+      receive_time: received, device_time: '2026-11-07 08:19:58.123',
+    }
+    api.heartbeat.mockResolvedValue({ mrs: [] })
+    api.quickRuns.mockResolvedValue({ items: [] })
+    api.monitor.mockResolvedValue({
+      mr: { mr_uuid: 'mr-1', management_ip: '192.0.2.1' },
+      queried_start: run.actual_started_at, queried_end: run.actual_ended_at,
+      series: { points: [], diagnostics: { truncated: false } },
+      mesh_events: [
+        { ...displayEvent, id: 1, event_time_source: 'RECEIVE_TIME' },
+        { ...displayEvent, id: 2, event_time: '2026-11-07T00:21:00Z', event_time_source: 'DEVICE_TIME' },
+        { ...displayEvent, id: 3, event_time: '2026-11-07T00:22:00Z', receive_time: '', device_time: '', event_time_source: '' },
+      ],
+      peer_intervals: [], loss_events: [], loss_event_total: 0,
+    } as unknown as GroundMrMonitoring)
+    const wrapper = shallowMount(GroundHistoryPlayback, {
+      props: { siteId: 'demo', runs: [run], trains: [train], active: true },
+      global: { stubs: { ElSelect: true, ElOption: true, ElDatePicker: true, ElButton: true, ElAlert: true } },
+    })
+    try {
+      const view = wrapper.vm as unknown as { query: () => Promise<void>; cursorTime: string }
+      await flushPromises()
+      await view.query()
+      await wrapper.vm.$nextTick()
+      const rows = wrapper.findAll('button.event-row')
+      expect(rows).toHaveLength(3)
+      expect(rows[0]!.text()).toContain('定位时间（按接收时间）')
+      expect(rows[0]!.text()).toContain('接收时间（原值）：' + received)
+      expect(rows[0]!.text()).toContain('设备时间（原值）：2026-11-07 08:19:58.123')
+      expect(rows[1]!.text()).toContain('定位时间（按设备时间）')
+      expect(rows[2]!.text()).toContain('定位时间（来源未确认）')
+      expect(rows[2]!.text()).toContain('接收时间（原值）：未记录')
+      expect(rows[2]!.text()).toContain('设备时间（原值）：未记录')
+      await rows[0]!.trigger('click')
+      expect(view.cursorTime).toBe(received)
+    } finally { wrapper.unmount() }
+  })
+
   it('shows independent same-day run outcomes after reopening history', async () => {
     const a = {
       run_id: 'run-a', state: 'COMPLETED', run_date: '2026-12-18',
