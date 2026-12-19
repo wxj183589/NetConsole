@@ -1332,6 +1332,7 @@ class SyslogUdpReceiver:
             raise ValueError("explicit Syslog capture capability required")
         self._v2_capture = v2_capture
         self._v2_bound: BoundSyslogCapture | None = None
+        self._v2_udp_only = False
         self._v2_persisted = 0
         self._v2_persisted_bytes = 0
         self._v2_capture_failed = 0
@@ -1493,6 +1494,8 @@ class SyslogUdpReceiver:
         ingress_spool_budget_kib: str | None = None,
         ingress_spool_reserve_bytes: int = 0,
     ) -> LoopbackSyslogRegistration | None:
+        if self._v2_udp_only and self._stop.is_set():
+            raise RuntimeError("previous Syslog receiver drain is unconfirmed")
         capture = self._v2_capture
         ingress_spool_limit_bytes = ingress_spool_budget(ingress_spool_budget_kib) if capture is None else 0
         if capture is not None:
@@ -1726,6 +1729,7 @@ class SyslogUdpReceiver:
             self._stop.set()
             raise
         self._v2_bound = bound
+        self._v2_udp_only = self._v2_collect_only and not tcp_enabled
         self._socket = sock
         actual = sock.getsockname()
         self._listen_host = str(actual[0])
@@ -1763,7 +1767,8 @@ class SyslogUdpReceiver:
 
     def _loopback_registration(self) -> LoopbackSyslogRegistration | None:
         bound = self._v2_bound
-        if not self._v2_collect_only or bound is None or self._tcp_server is not None:
+        if (not self._v2_collect_only or bound is None or self._tcp_server is not None
+                or self._stop.is_set() or self._socket is None):
             return None
         return LoopbackSyslogRegistration(
             (self._listen_host, self._listen_port), bound.capability.site_uuid, bound.session, bound.generation,
@@ -1779,9 +1784,16 @@ class SyslogUdpReceiver:
 
     def stop(self, *, timeout_seconds: float = 5.0) -> dict[str, Any]:
         """Stop receiver, writer and parser in bounded dependency order."""
-        with self._ingress_lock:
+        bounded_capture = self._v2_udp_only
+        if bounded_capture:
+            deadline = time.monotonic() + max(0.1, float(timeout_seconds))
+            # The UDP receive thread checks this event before admitting a frame.
+            # Do not wait on its ingress lock while an admitted Raw write is blocked.
             self._stop.set()
-        deadline = time.monotonic() + max(0.1, float(timeout_seconds))
+        else:
+            with self._ingress_lock:
+                self._stop.set()
+            deadline = time.monotonic() + max(0.1, float(timeout_seconds))
         if self._tcp_server is not None:
             self._tcp_server.shutdown()
             self._tcp_server.server_close()
@@ -1839,9 +1851,19 @@ class SyslogUdpReceiver:
             if thread is not None
         ]
         alive = [thread.name for thread in threads if thread.is_alive()]
-        if alive or not writer_finished or not metadata_flushed or not compression_flushed:
+        drain_timed_out = bool(
+            bounded_capture and self._recv_thread is not None
+            and (self._recv_thread.is_alive() or time.monotonic() >= deadline)
+        )
+        if drain_timed_out or alive or not writer_finished or not metadata_flushed or not compression_flushed:
+            capture_drain = {
+                "data_complete": False,
+                "drain_timed_out": drain_timed_out,
+                **self._v2_capture_metrics(),
+            } if bounded_capture else {}
             return {
                 "success": False,
+                **capture_drain,
                 "udp_port_released": udp_port_released,
                 "alive_thread_names": alive,
                 "queue_empty": self._queue.empty(),
@@ -1889,6 +1911,7 @@ class SyslogUdpReceiver:
         self._spool_dir = None
         self._run_id = ""
         self._v2_bound = None
+        self._v2_udp_only = False
         self._listen_address = ""
         self._listen_host = ""
         self._listen_port = 0

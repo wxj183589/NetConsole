@@ -343,3 +343,52 @@ def test_exact_tcp_line_limit_and_legacy_default_framing(isolated, monkeypatch):
     legacy.rfile = io.BytesIO(b"legacy\r\r\nold-final-fragment")
     legacy.handle()
     assert seen == [b"legacy", b"old-final-fragment"]
+
+
+def test_collect_only_real_udp_drain_timeout_does_not_confirm_pending_bytes(isolated):
+    from concurrent.futures import ThreadPoolExecutor
+    import socket
+
+    work, root = isolated
+    entered = Event()
+    release = Event()
+    writes = []
+
+    def persist(_scope, received):
+        entered.set()
+        if not release.wait(8):
+            raise RuntimeError("fixture did not resume the pending write")
+        persisted = FileReceiptSink(root, received.key.stream).commit(received)
+        writes.append(received)
+        return persisted
+
+    receiver = runtime.SyslogUdpReceiver(
+        repository=object(), site_id="site",
+        v2_capture=SyslogV2Capture("site", SITE, persist, CollectionMode.COLLECT_ONLY),
+    )
+    args = dict(
+        run_id=RUN, run_date="2026-12-18", active_dir=work, listen_host="127.0.0.1",
+        listen_port=0, queue_capacity=100, flush_records=1, flush_interval_seconds=0.1,
+        event_batch_size=1, event_batch_interval_seconds=0.1, tcp_enabled=False,
+    )
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender, ThreadPoolExecutor(max_workers=1) as pool:
+        sender.bind(("127.0.0.1", 0))
+        registered = receiver.start(**args)
+        assert registered is not None
+        sender.sendto(b"<19>pending", registered.address)
+        assert entered.wait(2)
+        sender.sendto(b"<19>not admitted", registered.address)
+        try:
+            result = pool.submit(receiver.stop, timeout_seconds=0.15).result(timeout=1.5)
+            assert not result["success"] and not result["data_complete"]
+            assert result["drain_timed_out"] and result["alive_thread_names"]
+            assert result["received_count"] == 1 and result["v2_raw_persisted"] == 0
+            with pytest.raises(RuntimeError, match="drain is unconfirmed"):
+                receiver.start(**args)
+        finally:
+            release.set()
+        result = receiver.stop(timeout_seconds=1.5)
+    assert result["success"] and result["data_complete"] and result["udp_port_released"]
+    assert result["received_count"] == result["v2_raw_persisted"] == len(writes) == 1
+    stored = FileReceiptSink(root, writes[0].key.stream).replay(writes[0].key)
+    assert stored.received.capture.payload == b"<19>pending"
