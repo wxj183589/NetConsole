@@ -201,8 +201,11 @@ def test_roundtrip_lightweight_reexport_keeps_authority_and_blocks_ambiguous_edi
         delivered = _deliver(source_package, roots[1] / "inbox")
         # A mismatched service assembly is blocked before even reading or
         # staging the package. Normal route tests below use the real B assembly.
-        with monkeypatch.context() as invalid:
-            invalid.setattr(receiver.app.state, "site_package_service", SitePackageService(hosts[0]))
+        # Starlette State attributes live behind __getattr__; restore the
+        # original service explicitly after exercising the invalid assembly.
+        original_packages = receiver.app.state.site_package_service
+        try:
+            receiver.app.state.site_package_service = SitePackageService(hosts[0])
             for endpoint, payload in (
                 (SITES + "/import/inspect", {"target_site_id": SITE}),
                 (SITES + "/import", {"site_id": SITE}),
@@ -211,6 +214,8 @@ def test_roundtrip_lightweight_reexport_keeps_authority_and_blocks_ambiguous_edi
                     "package_path": str(delivered), **payload,
                 })
                 assert rejected["detail"]["code"] == "SITE_IMPORT_SCOPE_CONFLICT"
+        finally:
+            receiver.app.state.site_package_service = original_packages
         assert not _inspect(receiver, delivered, OTHER)["can_import"]
         preview = _inspect(receiver, delivered)
         assert preview["can_import"] and preview["site_uuid"] == exported["site_uuid"]
@@ -265,6 +270,27 @@ def test_roundtrip_lightweight_reexport_keeps_authority_and_blocks_ambiguous_edi
         _receive(sender, no_op, token=preview["engineering_merge"]["preview_token"])
         assert _inventory(hosts[0]) == stable_a
         assert _all_names(_inventory(hosts[0])) == {"Original TEST switch", "B discovery before collision", "Only in A"}
+
+        # Model a receiver with the same stable device UUID but a different
+        # local SQLite ID; the incoming number is now unused on this receiver.
+        shared_uuid = fresh["device_uuid"]
+        db_path = hosts[0].site_db_path(SITE)
+        original_local_id = _asset(stable_a, shared_uuid)["local_id"]
+        alternate_local_id = max(row["local_id"] for row in stable_a) + 100
+        with closing(Database(db_path).connect()) as db, db:
+            db.execute("UPDATE devices SET id=? WHERE device_uuid=?", (alternate_local_id, shared_uuid))
+        diverged_fingerprint = _business_fingerprint(hosts[0])
+        split_id = _inspect(sender, no_op)
+        assert not split_id["can_import"]
+        assert split_id["conflict_count"] == 1
+        assert split_id["engineering_merge"]["device_conflict_counts"] == {"DEVICE_STABLE_UUID_DIFFERENT_LOCAL_ID": 1}
+        assert "同一稳定设备 UUID 在两端的本地编号不同" in split_id["engineering_conflict_reason"]
+        split_failure = _receive(sender, no_op, token=split_id["engineering_merge"]["preview_token"], expected="FAILED")
+        assert "同一稳定设备 UUID 在两端的本地编号不同" in split_failure["error_message"]
+        assert _business_fingerprint(hosts[0]) == diverged_fingerprint
+        with closing(Database(db_path).connect()) as db, db:
+            db.execute("UPDATE devices SET id=? WHERE device_uuid=?", (original_local_id, shared_uuid))
+        assert _inventory(hosts[0]) == stable_a
 
         independently_added = _device(receiver, "Only in B, same integer ID", "198.51.100.76", shared_group)
         assert independently_added["device_uuid"] != local["device_uuid"]

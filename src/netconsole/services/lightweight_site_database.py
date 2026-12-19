@@ -250,8 +250,19 @@ def merge_engineering(
                 business_keys = _BUSINESS_KEYS.get(table, ())
                 if table in existing and business_keys and all(row[field] for field in business_keys):
                     where = " AND ".join(f'"{field}"=?' for field in business_keys)
-                    if conn.execute(f'SELECT 1 FROM main."{table}" WHERE {where}', tuple(row[field] for field in business_keys)).fetchone():
-                        conflicts.append(f"{table} {key}：业务身份已被其他 ID 使用")
+                    classify_device = migration and table == "devices" and keys == ("id",)
+                    projection = "id, device_uuid" if classify_device else "1"
+                    owner = conn.execute(
+                        f'SELECT {projection} FROM main."{table}" WHERE {where}',
+                        tuple(row[field] for field in business_keys),
+                    ).fetchone()
+                    if owner is not None:
+                        if classify_device and owner["device_uuid"] == row["device_uuid"] and owner["id"] != key[0]:
+                            code = "DEVICE_STABLE_UUID_DIFFERENT_LOCAL_ID"
+                            device_conflict_counts[code] = device_conflict_counts.get(code, 0) + 1
+                            conflicts.append("同一稳定设备 UUID 在两端的本地编号不同，已阻止覆盖或自动换号")
+                        else:
+                            conflicts.append(f"{table} {key}：业务身份已被其他 ID 使用")
                         continue
                 if table == "ap_extension_points" and row["belong_type"] == "__base_section__":
                     conflict = _interval_conflict(conn, row)
