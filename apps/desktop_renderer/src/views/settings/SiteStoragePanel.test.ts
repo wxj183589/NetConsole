@@ -1027,6 +1027,7 @@ describe('SiteStoragePanel independent field return', () => {
     await flushPromises()
     expect(api.inspectSitePackage).toHaveBeenCalledExactlyOnceWith(returned, 'receiver', trusted, expect.any(AbortSignal))
     expect(wrapper.get('[data-testid="return-verified"]').text()).toContain('独立登记')
+    expect(wrapper.get('[data-testid="return-lldp-preview"]').text()).toContain('预检未提供 LLDP 历史统计')
     expect(api.importSite).not.toHaveBeenCalled()
     await wrapper.get('[data-testid="return-submit"]').trigger('click')
     await flushPromises()
@@ -1060,6 +1061,7 @@ describe('SiteStoragePanel independent field return', () => {
     expect(wrapper.get('[data-testid="return-identity-conflict"]').text()).toContain('不能合并设备资料')
     expect(wrapper.get('[data-testid="return-submit"]').attributes('disabled')).toBeDefined()
     await wrapper.get('.raw-only-option input').setValue(true)
+    expect(wrapper.get('[data-testid="return-lldp-preview"]').text()).toContain('不合并 LLDP 历史')
     expect(wrapper.get('[data-testid="return-submit"]').attributes('disabled')).toBeUndefined()
     await wrapper.get('[data-testid="return-submit"]').trigger('click')
     await flushPromises()
@@ -1067,6 +1069,34 @@ describe('SiteStoragePanel independent field return', () => {
       package_path: returned, site_id: 'receiver', return_authority: trusted,
       raw_only: true, conflict_resolutions: [],
     })
+  })
+
+  it('reports actual LLDP omissions rather than reusing preview counts', async () => {
+    vi.mocked(api.inspectSitePackage).mockResolvedValue({
+      ...preview(), unsupported_records: 32,
+      lldp_history: { admitted: 0, already_present: 0, skipped: 2, reason: 'ambiguous_batch' },
+    })
+    vi.mocked(api.importSite).mockResolvedValue({ task_id: 'return-history', task_type: 'site_import' })
+    vi.mocked(tasks.getTask).mockResolvedValueOnce({ status: 'COMPLETED' } as never)
+    vi.mocked(api.getSiteReturnImportReceipt).mockResolvedValue({
+      result: { lldp_history: { imported: 0, already_present: 0, skipped: 1, reason: 'existing_history' } },
+    })
+    vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    const warning = vi.spyOn(ElMessage, 'warning')
+    const wrapper = await openReturn()
+    pick(returned)
+    await wrapper.get('[data-testid="return-pick-package"]').trigger('click')
+    await chooseTarget(wrapper)
+    await enterPin(wrapper)
+    await wrapper.get('[data-testid="return-inspect"]').trigger('click')
+    await flushPromises()
+    const previewNotice = wrapper.get('[data-testid="return-lldp-preview"]').text()
+    expect(previewNotice).toContain('2 条 LLDP 历史预计不合并')
+    expect(previewNotice).not.toContain('32')
+    await wrapper.get('[data-testid="return-submit"]').trigger('click')
+    await flushPromises()
+    expect(api.getSiteReturnImportReceipt).toHaveBeenCalledExactlyOnceWith('return-history')
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining('1 条 LLDP 历史未合并（接收局点已有不等价的 LLDP 历史，不覆盖）'))
   })
 
   it('keeps failed and mislabeled previews from submitting or retrying unpinned', async () => {

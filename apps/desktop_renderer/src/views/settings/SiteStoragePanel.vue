@@ -3,7 +3,7 @@ import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { ArrowDown, MoreFilled } from '@element-plus/icons-vue'
 
-import { activateSite, applySiteCleanup, applySiteRetention, auditSite, createSite, exportSite, exportLightweightBundle, getDataRoot, getLatestSiteAudit, getLatestSiteRetention, importSite, inspectSitePackage, listSites, migrateDataRoot, migrateSite, preflightSiteActivation, prepareSiteCleanup, rebuildDemoSite, scanSiteRetention, trashSite, updateSite, validateDataRoot, type DataRootSnapshot, type SiteCollectionReturnAuthority, type SiteConflictChoice, type SiteConflictResolution, type SitePackageInspection, type SitePackageType, type SiteRecord, type SiteRetentionCandidate, type SiteRetentionReport } from '../../api/siteStorage'
+import { activateSite, applySiteCleanup, applySiteRetention, auditSite, createSite, exportSite, exportLightweightBundle, getDataRoot, getLatestSiteAudit, getLatestSiteRetention, getSiteReturnImportReceipt, importSite, inspectSitePackage, listSites, migrateDataRoot, migrateSite, preflightSiteActivation, prepareSiteCleanup, rebuildDemoSite, scanSiteRetention, trashSite, updateSite, validateDataRoot, type DataRootSnapshot, type SiteCollectionReturnAuthority, type SiteConflictChoice, type SiteConflictResolution, type SitePackageInspection, type SitePackageType, type SiteRecord, type SiteRetentionCandidate, type SiteRetentionReport, type SiteReturnLldpCounts } from '../../api/siteStorage'
 import { ApiRequestError } from '../../api/client'
 import { getPlatformAdapter } from '../../platform/runtime'
 import { getTask } from '../../api/tasks'
@@ -81,6 +81,7 @@ const importSiteId = ref('')
 const importDisplayName = ref('')
 const importTargetSiteId = ref('')
 const importRawOnly = ref(false)
+const returnLldpPreview = computed(() => importInspection.value?.lldp_history)
 const unresolvedIdentity = computed(() => importInspection.value?.conflicts.some((item) => item.resolvable === false) ?? false)
 const importIdentityBlocked = computed(() => unresolvedIdentity.value && !importRawOnly.value)
 const conflictChoices = ref<Record<string, { choice: SiteConflictChoice; manualValue: string }>>({})
@@ -867,6 +868,37 @@ async function importPackage(): Promise<void> {
   finally { busy.value = false }
 }
 
+function lldpSkipReason(reason: SiteReturnLldpCounts['reason']): string {
+  switch (reason) {
+    case 'ambiguous_batch': return '采集时间或状态顺序无法核验'
+    case 'existing_history': return '接收局点已有不等价的 LLDP 历史，不覆盖'
+    case 'existing_ap': return '接收局点已有该 AP，不追加历史'
+    case 'outside_supported_scope_or_evidence': return '超出受支持范围或缺少采集证据'
+    case 'unverified_return': return '回传未通过独立校验'
+    case 'raw_only': return '选择了仅导入原始采集数据'
+    default: return '未提供跳过原因'
+  }
+}
+
+function showReturnLldpReceipt(
+  receipt: Awaited<ReturnType<typeof getSiteReturnImportReceipt>> | undefined, rawOnly: boolean,
+): void {
+  const result = receipt?.result
+  const lldp = result?.lldp_history
+  if (!lldp) {
+    ElMessage.warning(rawOnly ? '原始采集数据导入任务完成；未合并 LLDP 历史。' : '回传导入任务完成；未获取到 LLDP 历史统计，请保留原回传包。')
+  } else if (rawOnly) {
+    ElMessage.success('原始采集数据导入任务完成；未合并 LLDP 历史。')
+  } else if (lldp.skipped > 0) {
+    const scope = result?.idempotent_replay ? '本次未重复写入，原导入有' : '回传导入任务完成；有'
+    ElMessage.warning(`${scope} ${lldp.skipped} 条 LLDP 历史未合并（${lldpSkipReason(lldp.reason)}），请保留原回传包。`)
+  } else if (result?.idempotent_replay) {
+    ElMessage.success('同一回传包已处理，本次未重复写入。')
+  } else {
+    ElMessage.success(`回传导入任务完成；本次新增 ${lldp.imported} 条 LLDP 历史，已有 ${lldp.already_present} 条等价记录。`)
+  }
+}
+
 async function executeImport(): Promise<void> {
   const inspected = importInspection.value
   let engineeringPreviewToken = ''
@@ -929,26 +961,34 @@ async function executeImport(): Promise<void> {
       ...(selection.choice === 'manual' ? { manual_value: selection.manualValue } : {}),
     }
   })
+  const submittedRawOnly = importRawOnly.value
   busy.value = true
   try {
     const task = await importSite(protectedReturn ? {
       package_path: protectedReturn.path,
       site_id: protectedReturn.target,
       return_authority: protectedReturn.authority,
-      raw_only: importRawOnly.value,
+      raw_only: submittedRawOnly,
       conflict_resolutions: resolutions,
     } : {
       package_path: importPackagePath.value,
       ...(mode === 'new' ? { site_id: importSiteId.value.trim(), display_name: importDisplayName.value.trim() } : {}),
       ...(mode === 'replace' ? { replace_site_id: importTargetSiteId.value, display_name: importDisplayName.value.trim(),
         ...(engineeringPreviewToken ? { engineering_preview_token: engineeringPreviewToken } : {}) } : {}),
-      ...(mode === 'merge' ? { site_id: inspected.target_site_id || importTargetSiteId.value, raw_only: importRawOnly.value, conflict_resolutions: resolutions } : {}),
+      ...(mode === 'merge' ? { site_id: inspected.target_site_id || importTargetSiteId.value, raw_only: submittedRawOnly, conflict_resolutions: resolutions } : {}),
     })
     importDialogVisible.value = false
     await openTask(task.task_id)
     ElMessage.success('数据包导入任务已提交')
     const completed = await waitForTask(task.task_id)
     if (completed !== 'COMPLETED') throw new Error(`局点导入任务状态：${completed}`)
+    let receipt: Awaited<ReturnType<typeof getSiteReturnImportReceipt>> | undefined
+    if (inspected.package_type === 'collection_return') {
+      // The completed import task belongs to the current context. Read its
+      // receipt before a legacy unpinned import can switch to the target site.
+      try { receipt = await getSiteReturnImportReceipt(task.task_id) }
+      catch { /* Import is complete even when this optional receipt is unavailable. */ }
+    }
     if (!protectedReturn) await restoreImportedTablePreferences(inspected.table_preferences)
     const importedSiteId = protectedReturn?.target || (mode === 'new'
       ? importSiteId.value.trim()
@@ -971,7 +1011,8 @@ async function executeImport(): Promise<void> {
       notifySiteContextChanged(currentContext)
       await getPlatformAdapter().refreshSiteContext()
     }
-    ElMessage.success('局点数据包导入完成')
+    if (inspected.package_type === 'collection_return') showReturnLldpReceipt(receipt, submittedRawOnly)
+    else ElMessage.success('局点数据包导入完成')
   } catch (cause) {
     if (protectedReturn && importDialogVisible.value && verifiedReturnMode.value) {
       invalidateVerifiedReturn('导入未获确认，请重新核验回传；不会改走未核验的导入。')
@@ -1465,6 +1506,17 @@ function displayValue(value: unknown): string { if (value === null || value === 
             FIT-AP 序列号对应不同设备身份，不能合并设备资料。仍可仅导入原始采集数据。
           </p>
           <el-checkbox v-model="importRawOnly" class="raw-only-option">仅导入原始采集数据</el-checkbox>
+          <p role="status" data-testid="return-lldp-preview">
+            <template v-if="importRawOnly">仅导入原始采集数据，不合并 LLDP 历史。</template>
+            <template v-else-if="returnLldpPreview">
+              LLDP 历史预计新增 {{ returnLldpPreview.admitted }} 条，已有等价记录 {{ returnLldpPreview.already_present }} 条。
+              <template v-if="returnLldpPreview.skipped > 0">
+                {{ returnLldpPreview.skipped }} 条 LLDP 历史预计不合并（{{ lldpSkipReason(returnLldpPreview.reason) }}），请保留原回传包。
+              </template>
+            </template>
+            <template v-else>预检未提供 LLDP 历史统计，不能确认是否随回传合并。</template>
+          </p>
+
           <div v-if="importInspection.conflicts.length" class="conflict-section">
             <div class="section-heading"><strong>冲突处理</strong><span>默认保留本地值，可逐项选择回传值或手工填写。</span></div>
             <div class="conflict-table-wrap">

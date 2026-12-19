@@ -381,7 +381,22 @@ def test_issued_field_package_and_return_roundtrip_reads_new_fit_ap_with_same_na
             return
         assert planned["new_records"] >= 3 and planned["conflict_count"] == 0
         assert planned["deletion_requests"] == 0
+        if scenario == "lldp-tied":
+            assert planned["lldp_history"] == {
+                "admitted": 0, "already_present": 0, "skipped": 2, "reason": "ambiguous_batch",
+            }
+            raw_task = _call(host, "POST", f"{SITES}/import", 202, json={
+                "package_path": str(host_inbox), "site_id": SITE, "return_authority": authority, "raw_only": True,
+            })
+            assert _wait(host, raw_task)["result"]["lldp_history"] == {
+                "imported": 0, "already_present": 0, "skipped": 2, "reason": "raw_only",
+            }
         first = _publish(host, host_inbox, authority=authority)
+        if lldp_history:
+            assert first["lldp_history"] == {
+                "imported": admitted_lldp_count, "already_present": 0, "skipped": 2 if scenario == "lldp-tied" else 0,
+                **({"reason": "ambiguous_batch"} if scenario == "lldp-tied" else {}),
+            }
         _call(host, "GET", f"/api/tasks/{export_task}", 404)
         assert first["new_records"] == planned["new_records"] and first["backup_created"]
         assert first["deletion_requests_ignored"] == 0
@@ -438,6 +453,8 @@ def test_issued_field_package_and_return_roundtrip_reads_new_fit_ap_with_same_na
         collector_before = _scope_hash(station_paths)
         again = _publish(host, host_inbox, authority=authority)
         assert again["idempotent_replay"] and not again["backup_created"]
+        if lldp_history:
+            assert again["lldp_history"] == {**first["lldp_history"], "imported": 0}
         assert again["import_id"] == first["import_id"]
         assert all(again[key] == 0 for key in ("new_records", "updated_records", "new_files", "new_tasks"))
         assert _scope_hash(host_paths) == sealed and _scope_hash(station_paths) == collector_before

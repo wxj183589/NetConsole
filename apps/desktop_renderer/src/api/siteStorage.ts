@@ -164,6 +164,23 @@ export interface SitePackageConflict {
   resolvable?: boolean
 }
 
+export interface SiteReturnLldpCounts {
+  already_present: number
+  skipped: number
+  reason?: 'ambiguous_batch' | 'existing_history' | 'existing_ap' | 'outside_supported_scope_or_evidence' | 'unverified_return' | 'raw_only'
+}
+
+export interface SiteReturnImportReceipt {
+  result?: {
+    lldp_history?: SiteReturnLldpCounts & { imported: number }
+    idempotent_replay?: boolean
+  }
+}
+
+export function getSiteReturnImportReceipt(taskId: string): Promise<SiteReturnImportReceipt> {
+  return apiRequest(`/api/tasks/${encodeURIComponent(taskId)}`)
+}
+
 export interface SitePackageInspection {
   ap_design_engineering?: { schema_version: number; counts: Record<string, number> }
   engineering_conflict_reason?: string
@@ -193,6 +210,7 @@ export interface SitePackageInspection {
   updated_records?: number
   duplicate_records?: number
   unsupported_records?: number
+  lldp_history?: SiteReturnLldpCounts & { admitted: number }
   deletion_requests?: number
   conflict_count: number
   conflicts: SitePackageConflict[]

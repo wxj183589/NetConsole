@@ -136,6 +136,22 @@ class MergeAction:
 
 
 @dataclass(frozen=True)
+class LldpReturnPlan:
+    actions: tuple[MergeAction, ...] = ()
+    already_present: int = 0
+    skipped: int = 0
+    reason: str | None = None
+
+    def counts(self, admitted_key: str) -> dict[str, object]:
+        return {
+            admitted_key: len(self.actions),
+            "already_present": self.already_present,
+            "skipped": self.skipped,
+            **({"reason": self.reason} if self.reason else {}),
+        }
+
+
+@dataclass(frozen=True)
 class DatabaseMergePlan:
     actions: tuple[MergeAction, ...]
     conflicts: tuple[MergeConflict, ...]
@@ -144,6 +160,7 @@ class DatabaseMergePlan:
     duplicate_records: int
     deletion_requests: int
     unsupported_records: int
+    lldp: LldpReturnPlan = LldpReturnPlan()
 
 
 class SiteSyncService:
@@ -421,6 +438,7 @@ class SiteSyncService:
             "updated_records": database_plan.updated_records,
             "duplicate_records": database_plan.duplicate_records,
             "unsupported_records": database_plan.unsupported_records,
+            "lldp_history": database_plan.lldp.counts("admitted"),
             "deletion_requests": database_plan.deletion_requests
             + int(task_preview["deletion_requests"])
             + len(
@@ -496,6 +514,7 @@ class SiteSyncService:
             database_plan = _plan_database_merge(
                 devices_local, devices_base, devices_returned,
                 lldp_manifest=manifest if pinned_return and not raw_only else None,
+                raw_only=raw_only,
             )
             if not raw_only:
                 _require_resolvable_database_plan(database_plan)
@@ -644,6 +663,7 @@ class SiteSyncService:
                     **file_result,
                     **database_result,
                     **task_result,
+                    "lldp_history": database_plan.lldp.counts("imported"),
                     "deletion_requests_ignored": audit["deletion_requests_ignored"],
                 }
                 audit["result"] = result
@@ -855,8 +875,11 @@ class SiteSyncService:
                     "SITE_IMPORT_AUDIT_INCOMPLETE",
                     "回传包已有导入审计但缺少可验证结果，拒绝重复执行",
                 )
+            lldp_history = result.get("lldp_history")
             return {
                 **result,
+                **({"lldp_history": {**lldp_history, "imported": 0, "already_present": 0}}
+                   if isinstance(lldp_history, dict) else {}),
                 "import_id": str(audit.get("import_id") or result.get("import_id") or ""),
                 "backup_created": False,
                 "idempotent_replay": True,
@@ -1026,7 +1049,8 @@ class SiteSyncService:
 
 
 def _plan_database_merge(
-    local: Path, base: Path, returned: Path, *, lldp_manifest: dict[str, object] | None = None,
+    local: Path, base: Path, returned: Path, *,
+    lldp_manifest: dict[str, object] | None = None, raw_only: bool = False,
 ) -> DatabaseMergePlan:
     if not local.is_file() or not base.is_file() or not returned.is_file():
         _raise("SITE_SYNC_DATABASE_INVALID", "回传包主数据库副本不完整")
@@ -1050,14 +1074,17 @@ def _plan_database_merge(
         if "ac_fit_ap_metadata" in tables and rail_table in _table_names(local_db):
             tables.discard("ac_fit_ap_metadata")
             tables.add(rail_table)
-        if _LLDP_RETURN_TABLE in tables and lldp_manifest is not None:
+        lldp = LldpReturnPlan()
+        if _LLDP_RETURN_TABLE in tables:
             tables.remove(_LLDP_RETURN_TABLE)
-            count, lldp_actions, equivalent = _plan_return_lldp(local_db, base_db, returned_db, lldp_manifest)
-            unsupported_records += count
-            duplicate_records += equivalent
-            new_records += len(lldp_actions)
-        else:
-            lldp_actions = ()
+            if raw_only or lldp_manifest is None:
+                count = _table_count(returned_db, _LLDP_RETURN_TABLE)
+                lldp = LldpReturnPlan(skipped=count, reason=("raw_only" if raw_only else "unverified_return") if count else None)
+            else:
+                lldp = _plan_return_lldp(local_db, base_db, returned_db, lldp_manifest)
+            unsupported_records += lldp.skipped
+            duplicate_records += lldp.already_present
+            new_records += len(lldp.actions)
         for table in sorted(tables):
             key_columns = _MERGE_TABLES.get(table)
             if not key_columns:
@@ -1184,7 +1211,7 @@ def _plan_database_merge(
                 elif not row_conflicts:
                     duplicate_records += 1
                 conflicts.extend(row_conflicts)
-        actions.extend(lldp_actions)
+        actions.extend(lldp.actions)
     return DatabaseMergePlan(
         tuple(actions),
         tuple(conflicts),
@@ -1193,6 +1220,7 @@ def _plan_database_merge(
         duplicate_records,
         deletion_requests,
         unsupported_records,
+        lldp,
     )
 
 
@@ -1200,10 +1228,12 @@ def _plan_database_merge(
 def _plan_return_lldp(
     local: sqlite3.Connection, base: sqlite3.Connection, returned: sqlite3.Connection,
     manifest: dict[str, object],
-) -> tuple[int, tuple[MergeAction, ...], int]:
+) -> LldpReturnPlan:
     """Admit one or two linked bulk-LLDP changes for a newly discovered AP."""
     count = _table_count(returned, _LLDP_RETURN_TABLE)
-    unsupported = (count, (), 0)
+    if not count:
+        return LldpReturnPlan()
+    unsupported = LldpReturnPlan(skipped=count, reason="outside_supported_scope_or_evidence")
     if count not in {1, 2} or _LLDP_RETURN_TABLE not in _table_names(local):
         return unsupported
     if not {"ap_entities", "ac_fit_ap_resources"} <= _table_names(base):
@@ -1220,7 +1250,7 @@ def _plan_return_lldp(
     latest = actions[-1]
     ac, ap, run_id = latest.key_values
     if len(actions) == 2 and not _consecutive_returned_lldp(actions):
-        return unsupported
+        return LldpReturnPlan(skipped=count, reason="ambiguous_batch")
     if base.execute("SELECT 1 FROM ap_entities WHERE ap_uuid=?", (ap,)).fetchone():
         return unsupported
     resource = returned.execute(
@@ -1238,10 +1268,14 @@ def _plan_return_lldp(
     if existing:
         old_by_run = {row["collect_run_uuid"]: _comparable_row(row) for row in existing}
         new_by_run = {row["collect_run_uuid"]: _comparable_row(row) for row in rows}
-        return (0, (), count) if len(existing) == count and old_by_run == new_by_run else unsupported
-    if "ap_entities" not in _table_names(local) or local.execute("SELECT 1 FROM ap_entities WHERE ap_uuid=?", (ap,)).fetchone():
+        if len(existing) == count and old_by_run == new_by_run:
+            return LldpReturnPlan(already_present=count)
+        return LldpReturnPlan(skipped=count, reason="existing_history")
+    if "ap_entities" not in _table_names(local):
         return unsupported
-    return 0, actions, 0
+    if local.execute("SELECT 1 FROM ap_entities WHERE ap_uuid=?", (ap,)).fetchone():
+        return LldpReturnPlan(skipped=count, reason="existing_ap")
+    return LldpReturnPlan(actions=actions)
 
 
 def _returned_lldp_event(
