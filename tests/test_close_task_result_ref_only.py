@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import sqlite3
+import subprocess
+import sys
 from pathlib import Path
 
 import pytest
@@ -147,12 +149,28 @@ def test_ref_only_postcheck_failure_restores_external_backup(
     db = tmp_path / "sites" / "demo" / "db" / "tasks.db"
     db.parent.mkdir(parents=True)
     _make_db(db)
+    with sqlite3.connect(db) as connection:
+        expected_results = connection.execute(
+            "SELECT result_id, canonical_json FROM task_results ORDER BY result_id"
+        ).fetchall()
+    assert len(expected_results) == 2 and all(canonical for _, canonical in expected_results)
     plan = build_ref_only_plan(db, site_id="demo", data_root=tmp_path)
     plan_path = write_ref_only_plan(plan, tmp_path / "plan.json")
 
     def fail_postcheck(_path: Path) -> dict[str, object]:
         raise TaskResultClosureError("forced post-check failure")
 
+    original_restore = ref_only._restore_database
+    restore_calls = []
+
+    def verify_lease_around_restore(*args, **kwargs):
+        assert _probe_task_maintenance_lease(tmp_path, "demo") == "busy"
+        assert _probe_task_maintenance_lease(tmp_path, "neighbor") == "acquired"
+        original_restore(*args, **kwargs)
+        assert _probe_task_maintenance_lease(tmp_path, "demo") == "busy"
+        restore_calls.append(True)
+
+    monkeypatch.setattr(ref_only, "_restore_database", verify_lease_around_restore)
     monkeypatch.setattr(ref_only, "_collect", fail_postcheck)
     with pytest.raises(TaskResultClosureError, match="forced post-check failure"):
         apply_ref_only_plan(
@@ -162,7 +180,43 @@ def test_ref_only_postcheck_failure_restores_external_backup(
             authorization="PRODUCTION_MAINTENANCE_AUTHORIZED",
         )
 
+    assert restore_calls == [True]
+    assert _probe_task_maintenance_lease(tmp_path, "demo") == "acquired"
     with sqlite3.connect(db) as connection:
         assert connection.execute(
-            "SELECT COUNT(*) FROM task_results WHERE canonical_json<>''"
-        ).fetchone()[0] == 2
+            "SELECT result_id, canonical_json FROM task_results ORDER BY result_id"
+        ).fetchall() == expected_results
+
+
+def _probe_task_maintenance_lease(data_root: Path, site_id: str) -> str:
+    root = Path(__file__).resolve().parents[1]
+    program = """
+import sys
+from functools import partial
+from pathlib import Path
+
+sys.path.insert(0, str(Path.cwd() / "src"))
+from netconsole.core.paths import PathResolver
+from netconsole.services.database_upgrade import coordinator
+
+# Only shorten the wait. Use the real coordinator's key/path and OS locking.
+bounded_lock = partial(coordinator.interprocess_file_lock, timeout_seconds=0.15)
+coordinator.interprocess_file_lock = lambda path, *, timeout_seconds: bounded_lock(path)
+paths = PathResolver(data_root=Path(sys.argv[1]))
+try:
+    with coordinator.database_maintenance_lock(paths, coordinator.site_database_maintenance_key(sys.argv[2])):
+        print("acquired")
+except TimeoutError:
+    print("busy")
+"""
+    child = subprocess.run(
+        [sys.executable, "-c", program, str(data_root), site_id],
+        cwd=root,
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=True,
+    )
+    result = child.stdout.strip()
+    assert result in {"acquired", "busy"}, (result, child.stderr)
+    return result
