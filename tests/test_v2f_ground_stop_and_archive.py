@@ -16,6 +16,7 @@ from pathlib import Path
 from queue import Full
 from threading import Event
 from time import monotonic, sleep
+from types import SimpleNamespace
 from zoneinfo import ZoneInfo
 
 import pytest
@@ -421,11 +422,20 @@ def test_same_day_restart_after_write_failure_preserves_confirmed_owner_and_neve
 
 
 @pytest.mark.parametrize("fault", ["projection", "raw_gap"])
-def test_stop_status_separates_projection_deferral_from_unwritten_raw(legacy, monkeypatch, fault):
+@pytest.mark.parametrize("ac_stop_timeout", [False, True])
+def test_stop_status_separates_projection_deferral_from_unwritten_raw(legacy, monkeypatch, fault, ac_stop_timeout):
     _paths, _, repo, supervisor, client = legacy
     run = _start(client, supervisor)
     receiver = supervisor.syslog_receiver
     with monkeypatch.context() as hook:
+        if ac_stop_timeout:
+            def request_stop_run(*, site_name, run_id, timeout_seconds):
+                assert site_name == _SITE and run_id == run["run_id"] and timeout_seconds > 0
+                return SimpleNamespace(success=False, pollers=[])
+
+            hook.setattr(supervisor, "ac_resident_service", SimpleNamespace(
+                request_stop_run=request_stop_run, list_statuses=lambda **_scope: [],
+            ))
         if fault == "projection":
             def full(*_args):
                 raise Full("F23 simulated parser queue admission pressure")
@@ -452,7 +462,13 @@ def test_stop_status_separates_projection_deferral_from_unwritten_raw(legacy, mo
     summary = op["result_summary"]
     assert summary.get("archive_status") != "READY"
     assert summary["syslog"]["received_count"] == 2 and not summary["syslog"]["alive_thread_names"]
-    codes = {row["code"] for row in summary["stop_failures"]}
+    ac_failures = [row for row in summary["stop_failures"] if row["component"] == "ac_resident_poller"]
+    assert [row["code"] for row in ac_failures] == (["AC_POLLER_STOP_TIMEOUT"] if ac_stop_timeout else [])
+    if ac_stop_timeout:
+        assert op["failure_code"] == "AC_POLLER_STOP_TIMEOUT"
+        assert summary["ac_resident_stop_state"] == "TIMED_OUT"
+        assert repo.get_run(run["run_id"])["state"] == "COMPLETED"  # Ended, not a safe-stop/ZIP receipt.
+    codes = {row["code"] for row in summary["stop_failures"] if row["component"] == "syslog"}
     retained = {payload for _, records, _, _ in _active_raw(repo, run["run_id"]).values() for payload in records}
     if fault == "projection":
         assert op["archive_outcome"] == {"kind": "PROJECTION_DEFERRED"}

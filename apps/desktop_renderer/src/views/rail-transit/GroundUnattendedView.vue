@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import GroundArchiveOutcomeNotice from '../../components/ground-unattended/GroundArchiveOutcomeNotice.vue'
 import EngineeringContextPanel from '../../components/rail-transit/EngineeringContextPanel.vue'
-import { defineAsyncComponent, ref, watch, watchEffect } from 'vue'
+import { computed, defineAsyncComponent, ref, watch, watchEffect } from 'vue'
 import GroundSyslogDetail from './GroundSyslogDetail.vue'
 import { isFeatureVisible, isFeatureEnabled } from '../../features'
 import { GROUND_TAB_FEATURES } from './groundFeatures'
@@ -20,6 +20,22 @@ const props = defineProps<{ initialTab?: string }>()
 const groundContext = provideGroundContext()
 defineExpose(groundContext)
 const { Box, CopyDocument, Delete, Refresh, SwitchButton, VideoPause, VideoPlay, pauseGroundRun, resumeGroundRun, startGroundRun, GroundPingChart, NcFloatingWindow, t, groundDisplayNameSourceLabel, groundEventLabel, groundOperationStageLabel, groundRunModeLabel, groundSeverityLabel, groundStopTriggerLabel, groundSourceLabel, groundStatusLabel, groundTransitionContextLabel, activeTab, pageVisible, pageActivated, quickContextRevision, loading, action, status, profile, trains, positionRendererTiming, pingTargets, selectedDeepCollector, deepRecords, deepWindowOpen, deepRecordsLoading, deepCategory, deepKeyword, deepPaused, deepAutoRefresh, acMeshSummary, acMeshLinks, acMeshMrs, acMeshSnapshots, acMeshRawTail, acMeshLoading, acControllers, selectedAcControllerId, acControllersLoading, acControllersError, runs, selectedRunId, runHistoryDeleteLoading, pingSeries, selectedPingTarget, pingWindowOpen, pingSeriesLoading, pingIncrementalLoading, includeWarmup, pingRange, pingCustomRange, pingAutoRefresh, pingPaused, pingFollowLatest, pingInitialLoadSucceeded, pingBackendState, pingRequestId, pingErrorCode, selectedSyslogRecord, syslogDetailDrawer, selectedArchive, archiveDetailTab, selectedTrain, archiveDialog, trainDialog, openingSessionId, trainFilter, pingFilter, generalLoadIssues, pingIssue, loadIssueDescription, running, operationActive, visibleOperation, selectedRun, historicalRun, runHistoryDeleteBlocked, selectedPingHistorical, runScopedTab, archiveRecordCount, selectedTrainCollection, trainTableMaxHeight, pingTableMaxHeight, startBlockedReason, pingAvailability, pingEmptyDescription, pingLiveStats, locationStats, trainColumns, pingColumns, refreshAcMesh, dismissOperation, loadAll, runAction, submitStop, showPingSeries, openPingBackendLogs, togglePriority, syncInventory, updatePolicy, checkConfigs, confirmTargetPortChange, showTrain, showTrainPing, showTrainTimeline, openDeepSession, deleteSelectedRunHistory, downloadArchiveSummary, downloadArchiveZip, verifyArchive, endpoint, groundControlSourceLabel, endpointRadioTooltip, duration, metric, bytes, statusType, useFullPingRange, togglePingPaused, returnPingToLive, copyPingDiagnostics, handlePingDialogClosed, loadDeepRecords, toggleDeepPaused, handleDeepWindowClosed, copyDeepRecords } = groundContext
+const additionalStopWarnings = computed(() => {
+  const operation = visibleOperation.value
+  const kind = operation?.archive_outcome?.kind
+  if (operation?.operation_state !== 'FAILED' || (kind !== 'RAW_INCOMPLETE' && kind !== 'PROJECTION_DEFERRED')) return []
+  const failures = operation.result_summary?.stop_failures
+  if (!Array.isArray(failures)) return []
+  const components = [
+    { component: 'ac_resident_poller', code: 'AC_POLLER_STOP_TIMEOUT', label: 'AC 常驻轮询未确认停止' },
+    { component: 'deep_collection', code: 'DEEP_COLLECTION_STOP_TIMEOUT', label: '深度采集未在停止预算内终结' },
+  ]
+  return components.filter(({ component, code }) => failures.some((failure: unknown) =>
+    !!failure && typeof failure === 'object'
+    && 'component' in failure && failure.component === component
+    && 'code' in failure && failure.code === code,
+  ))
+})
 if (props.initialTab === 'syslog') activeTab.value = 'syslog'
 const quickPingMrId = ref('')
 watch(quickContextRevision, () => { quickPingMrId.value = '' })
@@ -78,6 +94,11 @@ function openQuickPing(mrId: string) {
         </div>
       </div>
       <el-progress :percentage="visibleOperation.progress_percent" :status="visibleOperation.operation_state === 'FAILED' ? 'exception' : visibleOperation.operation_state === 'COMPLETED' ? 'success' : undefined" />
+      <div v-if="additionalStopWarnings.length" data-testid="ground-additional-stop-warning" role="status">
+        <strong>运行已结束，但部分采集组件未确认安全停机</strong>
+        <p>下方原文状态仅指 Syslog，不代表所有采集组件已停稳。</p>
+        <ul><li v-for="warning in additionalStopWarnings" :key="warning.code">{{ warning.label }}</li></ul>
+      </div>
       <GroundArchiveOutcomeNotice v-if="visibleOperation.archive_outcome" :outcome="visibleOperation.archive_outcome" :run-id="visibleOperation.run_id" />
       <p v-else>{{ visibleOperation.message }}<span v-if="visibleOperation.failure_reason">：{{ visibleOperation.failure_reason }}</span></p>
       <details>

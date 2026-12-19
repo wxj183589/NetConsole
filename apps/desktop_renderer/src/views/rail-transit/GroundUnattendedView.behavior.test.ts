@@ -1419,6 +1419,39 @@ describe('Ground unattended page loading behavior', () => {
   })
 
   it.each([
+    ['PROJECTION_DEFERRED', '原文已保存，结构化解析待恢复', 'SYSLOG_PROJECTION_DEFERRED'],
+    ['RAW_INCOMPLETE', '原始记录有缺口或尚未确认', 'SYSLOG_RAW_INCOMPLETE'],
+  ])('keeps the stop warning separate from %s without echoing raw diagnostics', async (kind, text, syslogCode) => {
+    api.getGroundStatus.mockResolvedValue({
+      ...status(), latest_operation_id: 'op-mixed', latest_operation_state: 'FAILED',
+    })
+    api.getGroundOperation.mockResolvedValue({
+      operation_id: 'op-mixed', site_id: 'line-12', run_id: 'run-mixed',
+      operation_type: 'STOP_AND_ARCHIVE', operation_state: 'FAILED', operation_stage: 'FAILED',
+      completed_at: new Date().toISOString(), progress_percent: 100,
+      failure_code: 'AC_POLLER_STOP_TIMEOUT', failure_reason: 'private failure reason',
+      archive_outcome: { kind },
+      result_summary: { stop_failures: [
+        { component: 'ac_resident_poller', code: 'AC_POLLER_STOP_TIMEOUT', message: 'private poller diagnostic' },
+        { component: 'ac_resident_poller', code: 'AC_POLLER_STOP_TIMEOUT' },
+        { component: 'syslog', code: syslogCode },
+        { component: 'other', code: 'DEEP_COLLECTION_STOP_TIMEOUT' },
+        null,
+      ] },
+    })
+    const wrapper = mountPage()
+    await flushPromises()
+    const warning = wrapper.get('[data-testid="ground-additional-stop-warning"]')
+    expect(warning.text()).toContain('部分采集组件未确认安全停机')
+    expect(warning.findAll('li').map(item => item.text())).toEqual(['AC 常驻轮询未确认停止'])
+    expect(wrapper.get('[data-testid="ground-archive-outcome"]').text()).toContain(text)
+    expect(wrapper.text()).not.toContain('private poller diagnostic')
+    expect(wrapper.text()).not.toContain('private failure reason')
+    expect(wrapper.text()).not.toContain('归档目录已登记')
+    wrapper.unmount()
+  })
+
+  it.each([
     ['OWNERSHIP_CONFLICT', '归档被原文归属保护阻止'],
     ['ZIP_FAILED', '归档 ZIP 生成或校验失败'],
     ['PROJECTION_DEFERRED', '原文已保存，结构化解析待恢复'],
@@ -1444,6 +1477,7 @@ describe('Ground unattended page loading behavior', () => {
     const wrapper = mountPage()
     await flushPromises()
     const notice = wrapper.get('[data-testid="ground-archive-outcome"]')
+    expect(wrapper.find('[data-testid="ground-additional-stop-warning"]').exists()).toBe(false)
     expect(notice.text()).toContain(text)
     expect(notice.text()).toContain('run-newer')
     expect(notice.text()).not.toContain('/private/path')
