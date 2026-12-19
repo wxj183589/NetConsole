@@ -63,6 +63,7 @@ class CollectionIssue(str, Enum):
     RESOURCE_HOLD = "RESOURCE_HOLD"
     RESOURCE_STOP = "RESOURCE_STOP"
     RESOURCE_UNAVAILABLE = "RESOURCE_UNAVAILABLE"
+    SOURCE_DRAIN_UNCONFIRMED = "SOURCE_DRAIN_UNCONFIRMED"
     SEAL_FAILED = "SEAL_FAILED"
     EXPORT_UNCONFIRMED = "EXPORT_UNCONFIRMED"
     EXPORT_DEFERRED = "EXPORT_DEFERRED"
@@ -220,7 +221,7 @@ class CollectionEngine:
         timeout_s: float,
         selectors: tuple[str, ...] = (),
         first_sequence: int = 1,
-        acquire: Callable[[str, float, Event], Capture] | None = None,
+        acquire: Callable[[str, float, Event], Capture | Received] | None = None,
         persist: Callable[[Received], DurableReceipt] | None = None,
         replay: Iterable[VerifiedReplay] | None = None,
         parse: Callable[[Received], object] | None = None,
@@ -355,11 +356,22 @@ class CollectionEngine:
                         failed += 1
                         issue = CollectionIssue.RECEIVE_FAILED
                         break
-                    if type(capture) is not Capture or len(capture.payload) > self.limits.max_response_bytes:
+                    key = ObservationKey(stream, first + index)
+                    if type(capture) is Received:
+                        # Some trusted sources record the observation at ingress.
+                        # Preserve that clock, but never adopt another observation.
+                        if capture.key != key or capture.selector != item or capture.attempt != attempt:
+                            failed += 1
+                            issue = CollectionIssue.RECEIVE_FAILED
+                            break
+                        payload = capture.capture
+                    else:
+                        payload = capture
+                    if type(payload) is not Capture or len(payload.payload) > self.limits.max_response_bytes:
                         failed += 1
                         issue = CollectionIssue.RAW_LIMIT
                         break
-                    response = Received(ObservationKey(stream, first + index), item, attempt, capture, time_ns())
+                    response = capture if type(capture) is Received else Received(key, item, attempt, payload, time_ns())
                     break
                 if response is None:
                     break

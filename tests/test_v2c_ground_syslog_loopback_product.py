@@ -10,6 +10,8 @@ from datetime import date
 from pathlib import Path
 from queue import Queue
 from tempfile import TemporaryDirectory
+from threading import Event
+from time import monotonic, sleep
 from uuid import UUID, uuid5
 
 import pytest
@@ -26,6 +28,7 @@ from netconsole.core.v2_identity_contract import CaptureFormat, ObservationKey, 
 from netconsole.repositories.v2_shadow import Shadow
 from netconsole.services.ground_unattended import syslog_runtime
 from netconsole.services.ground_unattended.syslog_v2 import SyslogV2Capture
+from netconsole.services.v2_ground_run_registry import GroundRunRegistry
 from netconsole.storage.v2_collection_file_raw import FileReceiptSink
 
 API = "/api/rail-transit/ground-unattended"
@@ -41,7 +44,7 @@ class NoBusiness:
         pytest.fail(f"COLLECT_ONLY touched the legacy business repository: {name}")
 
 
-def enroll(root, resources, bindings, commits, fail_second):
+def enroll(root, resources, bindings, commits, fail_second, managed=None):
     # Called exactly once by the actual HTTP work. Never infer or claim durable
     # data from emulator output; only the real receiver can write Raw.
     queue = Queue(maxsize=1)
@@ -65,6 +68,9 @@ def enroll(root, resources, bindings, commits, fail_second):
         try:
             if fail_second and item.key.sequence == 2:
                 raise OSError("simulated second device-independent write failure")
+            if managed is not None:
+                managed["persisting"].set()
+                assert managed["release_receipt"].wait(8)
             receipt = sink.commit(item)
             return receipt
         finally:
@@ -106,15 +112,15 @@ def enroll(root, resources, bindings, commits, fail_second):
         assert original.key.stream == key and original.capture.payload == data
         index += 1
         provisional.append((original, receipt))
-        if index == len(PAYLOADS):
+        if managed is None and index == len(PAYLOADS):
             outcome = receiver.stop(timeout_seconds=1.5)
             assert outcome["success"] and outcome["data_complete"] is not fail_second
             assert outcome["received_count"] == 2
-        return original.capture
+        return original
 
     def confirm(observed):
         original, receipt = provisional.pop()
-        assert observed.key == original.key and observed.capture == original.capture
+        assert observed == original
         if receipt is None:
             raise OSError("actual receiver did not confirm these bytes")
         stored = sink.replay(original.key)
@@ -122,12 +128,22 @@ def enroll(root, resources, bindings, commits, fail_second):
         assert stored.received.host_received_ns > 0  # source timestamp, not an inferred one
         return receipt  # No second commit or replacement of the source's receipt.
 
-    return CapturePorts(key, (SELECTOR,) * len(PAYLOADS), read, confirm, segment=sink)
+    def close_source():
+        assert managed is not None
+        result = receiver.stop(timeout_seconds=1.5)
+        assert result["success"] and result["data_complete"] and result["received_count"] == 1
+        managed["draining"].set()
+        assert managed["release_drain"].wait(8)
+        if managed["uncertain"]:
+            raise OSError("synthetic unconfirmed adapter shutdown")
+
+    options = {"close_source": close_source, "transfer_destination": managed["transfer"]} if managed is not None else {}
+    return CapturePorts(key, (SELECTOR,) * len(PAYLOADS), read, confirm, segment=sink, **options)
 
 
 @pytest.mark.skipif(os.name != "posix", reason="isolated Raw authority requires POSIX")
-@pytest.mark.parametrize("fail_second", [False, True])
-def test_ground_http_collect_only_uses_actual_syslog_receipts_through_existing_ports(fail_second, monkeypatch):
+@pytest.mark.parametrize("scenario", ["complete", "write-failure", "managed-stop", "managed-drain-unconfirmed"])
+def test_ground_http_collect_only_uses_actual_syslog_receipts_through_existing_ports(scenario, monkeypatch):
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
     monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
     monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
@@ -145,9 +161,20 @@ def test_ground_http_collect_only_uses_actual_syslog_receipts_through_existing_p
         monkeypatch.setenv("NETCONSOLE_V2_SITE_UUID", SITE)
         raw = root / "v2-capture"
         bindings, sends, commits = [], [], []
+        fail_second = scenario == "write-failure"
+        managed = None
+        runs = None
+        if scenario.startswith("managed-"):
+            managed = {name: Event() for name in ("persisting", "release_receipt", "draining", "release_drain")}
+            managed["uncertain"] = scenario == "managed-drain-unconfirmed"
+            managed["transfer"] = root / "v2-transfer" / "syslog.zip"
+            managed["transfer"].parent.mkdir(mode=0o700)
+            registry = root / "v2-run-registry"
+            registry.mkdir(mode=0o700)
+            runs = GroundRunRegistry(registry, active_data_root=active)
         wiring = GroundV2Wiring(DEFAULT_SITE, SITE, CollectionEngine(), capture=lambda: enroll(
-            raw, resources, bindings, commits, fail_second,
-        ))
+            raw, resources, bindings, commits, fail_second, managed,
+        ), runs=runs)
         app = create_app(RuntimeMode.TEST, paths=PathResolver(data_root=active), ground_v2_wiring=wiring)
         service = app.state.ground_unattended_application_service
 
@@ -198,6 +225,51 @@ def test_ground_http_collect_only_uses_actual_syslog_receipts_through_existing_p
             response = client.post(API + "/start", json=body)
             assert response.status_code == 202, response.text
             report = response.json()
+            if managed is not None:
+                endpoint = API + "/execution-runs/" + report["run_id"]
+                try:
+                    assert managed["persisting"].wait(8)
+                    stop = client.post(endpoint + "/stop", json=body)
+                    assert stop.status_code == 200, stop.text
+                    assert stop.json()["state"] == "STOP_REQUESTED"
+                    managed["release_receipt"].set()
+                    assert managed["draining"].wait(4), "engine did not drain the actual receiver"
+                    pending = client.get(endpoint, params=body).json()
+                    assert pending["state"] == "STOP_REQUESTED"
+                    assert pending["progress"]["received"] == pending["progress"]["persisted"] == 1
+                finally:
+                    managed["release_receipt"].set()
+                    managed["release_drain"].set()
+                deadline = monotonic() + 8
+                while monotonic() < deadline:
+                    observed = client.get(endpoint, params=body)
+                    assert observed.status_code == 200, observed.text
+                    report = observed.json()
+                    if report["state"] in {"CANCELLED", "FAILED", "COMPLETED"}:
+                        break
+                    sleep(0.01)
+                else:
+                    pytest.fail("managed Syslog stop did not reach terminal state")
+                uncertain = managed["uncertain"]
+                assert report["state"] == ("FAILED" if uncertain else "CANCELLED")
+                p = report["progress"]
+                assert (p["received"], p["persisted"], p["parsed"], p["projected"]) == (1, 1, 0, 0)
+                assert p["last_issue"] == ("SOURCE_DRAIN_UNCONFIRMED" if uncertain else "CANCELLED")
+                assert p["raw_segment_state"] == ("NOT_SEALED" if uncertain else "SEALED_PARTIAL")
+                assert p["raw_transfer_state"] == "NOT_EXPORTED" and not managed["transfer"].exists()
+                assert sends == [PAYLOADS[0]] and file_commits == commits and len(commits) == 1
+                sink = FileReceiptSink(raw, commits[0].key.stream)
+                assert sink.inspect_receipt(commits[0].key, max_bytes=128).received == commits[0]
+                if uncertain:
+                    with pytest.raises(FileNotFoundError):
+                        sink.verify_seal()
+                    blocked = client.post(API + "/start", json=body)
+                    assert blocked.status_code == 409, blocked.text
+                    assert blocked.json()["detail"]["code"] == "GROUND_V2_SOURCE_DRAIN_UNCONFIRMED"
+                    assert sends == [PAYLOADS[0]]
+                else:
+                    assert sink.verify_seal().confirmed_count == 1
+                return
             assert report["state"] == ("ERROR" if fail_second else "COMPLETED")
             p = report["progress"]
             assert (p["received"], p["persisted"], p["parsed"], p["projected"]) == (

@@ -39,6 +39,31 @@ def capture_args(**extra):
                 acquire=lambda _s, _t, _e: data(), persist=ack) | extra
 
 
+@pytest.mark.parametrize("wrong_scope", [None, "stream", "sequence", "selector", "attempt"])
+def test_source_recorded_ingress_clock_is_preserved_only_for_exact_admitted_observation(wrong_scope):
+    assigned = ObservationKey(stream(), 1)
+    original = Received(
+        ObservationKey(stream(site=9) if wrong_scope == "stream" else stream(), 2 if wrong_scope == "sequence" else 1),
+        "other" if wrong_scope == "selector" else "first",
+        2 if wrong_scope == "attempt" else 1, data(), 123456789,
+    )
+    persisted = []
+
+    def commit(item):
+        persisted.append(item)
+        return ack(item)
+
+    report = CollectionEngine().execute(CollectionMode.COLLECT_ONLY, **capture_args(
+        selectors=("first",), acquire=lambda *_: original, persist=commit,
+    ))
+    if wrong_scope is None:
+        assert persisted == [original] and persisted[0].key == assigned
+        assert report.received == report.persisted == 1 and report.last_issue is None
+    else:
+        assert not persisted and report.received == report.persisted == 0
+        assert report.last_issue is CollectionIssue.RECEIVE_FAILED
+
+
 def test_standard_acknowledges_before_parse_or_next_receive():
     calls = []
 

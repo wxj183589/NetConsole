@@ -132,8 +132,8 @@ def bind_segment_confirmation(
 
 
 def bind_segment_acquisition(
-    read: Callable[[str, float, Event], Capture], segment: FileReceiptSink | None,
-) -> Callable[[str, float, Event], Capture]:
+    read: Callable[[str, float, Event], Capture | Received], segment: FileReceiptSink | None,
+) -> Callable[[str, float, Event], Capture | Received]:
     if segment is None:
         return read
     admitted = False

@@ -52,10 +52,12 @@ from netconsole.services.ground_unattended.application_service import GroundUnat
 class CapturePorts:
     stream: StreamKey
     selectors: tuple[str, ...]
-    read: Callable[[str, float, Event], Capture]
+    read: Callable[[str, float, Event], Capture | Received]
     confirm: Callable[[Received], DurableReceipt]
     segment: FileReceiptSink | None = None
     transfer_destination: Path | None = None
+    # Only a trusted, registered adapter owns this bounded stop/drain callback.
+    close_source: Callable[[], None] | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -136,6 +138,7 @@ class GroundV2Wiring:
     _dual_replay_busy: tuple[Lock, Lock] = field(default_factory=lambda: (Lock(), Lock()), init=False,
                                                 repr=False, compare=False)
     _standard_state: _StandardState = field(default_factory=_StandardState, init=False, repr=False, compare=False)
+    _capture_source_unconfirmed: Event = field(default_factory=Event, init=False, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         _uuid(self.authority_site)
@@ -289,6 +292,8 @@ class GroundV2Wiring:
         pending_managed = self.runs is not None and not self.runs.close()
         if pending_standard or pending_managed:
             raise TimeoutError("Ground V2 cooperative stop still pending")
+        if self._capture_source_unconfirmed.is_set():
+            raise RuntimeError("Ground V2 capture source drain is unconfirmed")
 
     def _resources(self, site: str) -> GroundModeResourceDTO:
         if site != self.legacy_site or self.resource_probe is None:
@@ -376,10 +381,18 @@ class GroundV2Wiring:
         finally:
             state.lock.release()
 
+    def _require_source_drained(self) -> None:
+        if self._capture_source_unconfirmed.is_set():
+            raise GroundUnattendedError(
+                "GROUND_V2_SOURCE_DRAIN_UNCONFIRMED", "上一次采集源未确认排空；本进程不再启动采集", status_code=409,
+            )
+
     def _capture(self, site: str) -> GroundActionResponseDTO:
+        self._require_source_drained()
         return self._start(site, CollectionMode.COLLECT_ONLY, lambda stop, observe: self._collect(site, stop, observe))
 
     def _collect(self, site: str, stop: Event, observe: Callable[[CollectionProgress], None] | None) -> CollectionProgress:
+        self._require_source_drained()
         if self.capture_plan is not None:
             return self._collect_many(site, stop, observe)
         if site != self.legacy_site or self.capture is None:
@@ -387,19 +400,39 @@ class GroundV2Wiring:
         opts = self.capture()
         if type(opts) is not CapturePorts:
             raise GroundUnattendedError("GROUND_V2_SCOPE", "V2 采集通道错误", status_code=409)
-        self._require_scope(site, opts.stream)
-        if opts.segment is not None and (type(opts.segment) is not FileReceiptSink or opts.segment.stream != opts.stream):
-            raise GroundUnattendedError("GROUND_V2_SCOPE", "原始数据封段与采集作用域不符", status_code=409)
-        if opts.transfer_destination is not None and (
-            opts.segment is None or not isinstance(opts.transfer_destination, Path)
-        ):
-            raise GroundUnattendedError("GROUND_V2_SCOPE", "导出必须使用本地登记的封段和目标", status_code=409)
-        outcome = self.engine.execute(
-            CollectionMode.COLLECT_ONLY, stream=opts.stream, stop=stop, timeout_s=5,
-            selectors=opts.selectors, acquire=bind_segment_acquisition(opts.read, opts.segment),
-            persist=bind_segment_confirmation(opts.confirm, opts.segment),
-            pressure=self._pressure if self.resource_probe is not None else None, observe=observe,
-        )
+        if opts.close_source is not None and not callable(opts.close_source):
+            raise GroundUnattendedError("GROUND_V2_SCOPE", "采集源未提供有效排空回调", status_code=409)
+        try:
+            if opts.close_source is not None and self.runs is None:
+                raise GroundUnattendedError("GROUND_V2_SCOPE", "采集源的排空必须由受管任务确认", status_code=409)
+            self._require_scope(site, opts.stream)
+            if opts.segment is not None and (type(opts.segment) is not FileReceiptSink or opts.segment.stream != opts.stream):
+                raise GroundUnattendedError("GROUND_V2_SCOPE", "原始数据封段与采集作用域不符", status_code=409)
+            if opts.transfer_destination is not None and (
+                opts.segment is None or not isinstance(opts.transfer_destination, Path)
+            ):
+                raise GroundUnattendedError("GROUND_V2_SCOPE", "导出必须使用本地登记的封段和目标", status_code=409)
+            outcome = self.engine.execute(
+                CollectionMode.COLLECT_ONLY, stream=opts.stream, stop=stop, timeout_s=5,
+                selectors=opts.selectors, acquire=bind_segment_acquisition(opts.read, opts.segment),
+                persist=bind_segment_confirmation(opts.confirm, opts.segment),
+                pressure=self._pressure if self.resource_probe is not None else None, observe=observe,
+            )
+        finally:
+            if opts.close_source is not None:
+                try:
+                    opts.close_source()
+                except Exception:
+                    self._capture_source_unconfirmed.set()
+        if self._capture_source_unconfirmed.is_set():
+            issue = outcome.last_issue
+            return replace(
+                outcome, failed=outcome.failed + 1,
+                last_issue=CollectionIssue.SOURCE_DRAIN_UNCONFIRMED
+                if issue is None or issue is CollectionIssue.CANCELLED else issue,
+                raw_segment_state=SegmentState.NOT_SEALED if opts.segment is not None else None,
+                raw_transfer_state=TransferState.NOT_EXPORTED if opts.transfer_destination is not None else None,
+            )
         if opts.segment is None:
             return outcome
         if opts.transfer_destination is not None:

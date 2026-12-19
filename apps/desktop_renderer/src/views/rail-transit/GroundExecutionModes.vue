@@ -65,6 +65,7 @@ const issueLabels = new Map([
   ['CANCELLED', '采集或重放已停止'],
   ['CAPTURE_GENERATION_UNAVAILABLE', '当前采集代次已封段或无法核验，未启动该源采集'],
   ['DURABILITY_UNCONFIRMED', '本次原始数据写入未获确认'],
+  ['SOURCE_DRAIN_UNCONFIRMED', '采集源未确认排空，未封段或导出'],
   ['RECEIPT_READ_FAILED', '无法读取或校验原始回执'],
   ['ANALYSIS_LEDGER_FAILED', '无法核对已有的处理记录，尚未写入本次结果'],
   ['FAILURE_RECEIPT_FAILED', '处理失败，且未能保存失败记录'],
