@@ -20,6 +20,11 @@ from tests.test_v2e_trackside_optical_first_write import (
 )
 
 
+pytestmark = pytest.mark.skipif(
+    os.name != "posix",
+    reason="The registered-worker suite verifies the POSIX isolated H3C journal",
+)
+
 def _port(client):
     reply = client.get(ROW_URL, params={"expected_site": SITE})
     assert reply.status_code == 200, reply.text

@@ -588,7 +588,7 @@ class H3CTracksideSwitchAdapter(TracksideSwitchAdapter):
         self._write_artifacts(artifact_dir, result, commands)
         if result.lldp_status == "CONFIRMED_ZERO" and response_sink is None:
             assert artifact_dir is not None
-            with (artifact_dir / _artifact_file_name("lldp")).open("rb") as raw_file:
+            with (artifact_dir / _artifact_file_name("lldp")).open("r+b") as raw_file:
                 os.fsync(raw_file.fileno())
         return result
 
