@@ -305,6 +305,10 @@ const onlineOverviewRate = computed(() => {
   return '—'
 })
 const onlinePlanningMissing = computed(() => onlineStatus.value?.planning_missing === true)
+const onlinePlanningMissingMessage = '正式 AP 规划缺失，来源可用时仍显示实际在线数量；规划数量、计划离线及上线率待补充。'
+function actualOnlineMetric(value: number | undefined): string | number {
+  return metricValue(value, ['fit_ap_resources'])
+}
 function onlinePlanningMetric(value: number): string | number {
   return onlinePlanningMissing.value ? '待补充' : value
 }
@@ -349,7 +353,7 @@ function onlineStatusSummaryMethod({ columns }: { columns: Array<{ property: str
     if (column.property === 'station_name') return '合计'
     if (!status) return '—'
     if (column.property === 'planned_ap_count') return onlinePlanningMissing.value ? '待补充' : String(status.planned_ap_count)
-    if (column.property === 'actual_online_count') return onlinePlanningMissing.value ? '待补充' : String(status.actual_online_count)
+    if (column.property === 'actual_online_count') return String(actualOnlineMetric(status.actual_online_count))
     if (column.property === 'offline_count') return onlinePlanningMissing.value ? '待补充' : String(status.offline_count)
     if (column.property === 'online_rate') return formatOnlineRate(status.online_rate)
     if (column.property === 'optical_problem_count') return String(status.optical_problem_count ?? 0)
@@ -1498,7 +1502,7 @@ onBeforeUnmount(() => {
         <span class="kpi-item" data-metric="planned-ap"><small>规划 AP</small><strong>{{ onlinePlanningMissing ? '待补充' : metricValue(page?.planned_ap_total, ['planning']) }}</strong></span>
         <span class="kpi-item" data-metric="fit-ap-resources"><small>AC 资源</small><strong>{{ metricValue(onlineOverviewValues.fitTotal, ['fit_ap_resources']) }}</strong></span>
         <span class="kpi-item" data-metric="physical-ap"><small>物理 AP</small><strong>{{ metricValue(page?.physical_ap_total, ['fit_ap_resources']) }}</strong></span>
-        <span class="kpi-item kpi-online"><small>在线</small><strong>{{ onlinePlanningMissing ? '待补充' : metricValue(onlineOverviewValues.actualOnline, ['fit_ap_resources']) }}</strong><em>/ {{ onlineOverviewRate }}</em></span>
+        <span class="kpi-item kpi-online"><small>在线</small><strong>{{ actualOnlineMetric(onlineOverviewValues.actualOnline) }}</strong><em>/ {{ onlineOverviewRate }}</em></span>
         <span class="kpi-item" data-metric="offline-ap"><small>离线</small><strong>{{ onlinePlanningMissing ? '待补充' : metricValue(onlineOverviewValues.offline, ['fit_ap_resources']) }}</strong></span>
         <span class="kpi-item" data-metric="port-down"><small>端口 DOWN</small><strong>{{ metricValue(page?.link_down_count, ['interfaces']) }}</strong></span>
         <span class="kpi-item online-overview-optical-problem"><small v-for="line in TRACKSIDE_AP_ONLINE_OPTICAL_PROBLEM_HEADER_LINES" :key="line">{{ line }}</small><strong>{{ metricValue(onlineOverviewValues.opticalProblem, ['fit_ap_resources']) }}</strong></span>
@@ -1514,7 +1518,7 @@ onBeforeUnmount(() => {
     </section>
     <el-alert
       v-if="onlinePlanningMissing"
-      title="正式 AP 规划缺失，规划/上线数量暂不可用，请先发布或导入正式规划。"
+      :title="onlinePlanningMissingMessage"
       type="warning"
       :closable="false"
       show-icon
@@ -1609,7 +1613,7 @@ onBeforeUnmount(() => {
         <div v-if="onlineStatusSummary" class="online-status-summary" data-testid="trackside-online-status-summary">
           <strong class="online-status-summary-title">总计</strong>
           <span><small>规划 AP</small><b>{{ onlinePlanningMetric(onlineStatusSummary.plannedApCount) }}</b></span>
-          <span><small>实际在线</small><b>{{ onlinePlanningMetric(onlineStatusSummary.actualOnlineCount) }}</b></span>
+          <span><small>实际在线</small><b>{{ actualOnlineMetric(onlineStatusSummary.actualOnlineCount) }}</b></span>
           <span :class="{ 'online-status-summary-offline': onlineStatusSummary.offlineCount > 0 }"><small>离线</small><b>{{ onlinePlanningMetric(onlineStatusSummary.offlineCount) }}</b></span>
           <span><small>上线率</small><b>{{ formatOnlineRate(onlineStatusSummary.onlineRate) }}</b></span>
           <span class="online-status-summary-optical-problem">
@@ -1620,7 +1624,7 @@ onBeforeUnmount(() => {
         </div>
         <el-alert
           v-if="onlinePlanningMissing"
-          title="正式 AP 规划缺失，规划/上线数量暂不可用，请先发布或导入正式规划。"
+          :title="onlinePlanningMissingMessage"
           type="warning"
           :closable="false"
           show-icon

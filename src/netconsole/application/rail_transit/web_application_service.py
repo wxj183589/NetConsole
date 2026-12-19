@@ -1303,7 +1303,9 @@ class RailTransitWebApplicationService:
         planning_missing = bool(scope.station_names) and not scope.plans_by_station
         warning_parts = []
         if planning_missing:
-            warning_parts.append("正式 AP 规划缺失，规划/上线数量暂不可用，请先发布或导入正式规划。")
+            warning_parts.append(
+                "正式 AP 规划缺失，来源可用时仍显示实际在线数量；规划数量、计划离线及上线率待补充。"
+            )
         if unmatched_summary := scope.unmatched_online_summary():
             warning_parts.append(unmatched_summary)
         if scope.excluded_device_count:

@@ -259,3 +259,43 @@ def test_f21_legacy_name_fallback_requires_unique_scope_and_no_conflicting_id():
     assert count_current_optical_abnormal_by_site(
         [base, duplicate, same_name, wrong_id, known, conflict], station_names_by_id=names,
     ) == {"yard": 1, "depot": 1, "": 3}
+
+
+
+def test_no_formal_plan_retains_typed_business_and_actual_online_http(tmp_path):
+    paths = PathResolver(app_root=tmp_path, data_root=tmp_path / "data")
+    keys = seed(paths)
+    AcRepository(Database(paths.site_db_path(SITE))).replace_trackside_ap_plan_rows(
+        TRACKSIDE_AP_PLAN_MODE, [],
+    )
+    app = create_app(
+        RuntimeMode.TEST, paths=paths, agent_service=_NoopAsyncService(),
+        traffic_service=_NoopAsyncService(), frontend_dist=tmp_path / "absent",
+    )
+    for feature in ("capability.trackside_ap.plan", "module.trackside_ap"):
+        _enable_feature(app, feature)
+    with TestClient(app) as client:
+        business = _response(client.get(BUSINESS + "/rows", params={"expected_site": SITE}))
+        status = _response(client.get(BUSINESS + "/plan/online-status", params={"expected_site": SITE}))
+
+    assert business["total"] == business["physical_ap_total"] == 3
+    assert business["planned_ap_total"] == 0
+    assert {row["effective_station_id"]: row["switch_device_uuid"] for row in business["items"]} == keys
+    assert {row["effective_station_id"]: row["ap_rx_power"] for row in business["items"]} == {
+        "f21-main": "-22.50", "f21-depot": "-9.00", "f21-yard": "-9.00",
+    }
+    assert status["planning_missing"] is True and status["online_rate"] is None
+    assert status["planned_ap_count"] == status["offline_count"] == 0
+    assert status["actual_online_count"] == status["fit_ap_online_total_count"] == 2
+    assert status["fit_ap_offline_total_count"] == 1
+    assert "仍显示实际在线数量" in status["warning"]
+    rows = {item["station_id"]: item for item in status["items"]}
+    assert set(rows) == set(keys)
+    assert {key: (row["actual_online_count"], row["status"]) for key, row in rows.items()} == {
+        "f21-main": (1, "unplanned_online"), "f21-depot": (1, "unplanned_online"),
+        "f21-yard": (0, "planning_missing"),
+    }
+    assert all(
+        row["planning_missing"] and row["planned_ap_count"] == row["offline_count"] == 0
+        and row["online_rate"] is None for row in rows.values()
+    )

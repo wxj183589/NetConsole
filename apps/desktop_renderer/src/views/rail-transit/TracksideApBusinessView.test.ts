@@ -1409,28 +1409,47 @@ describe('TracksideApBusinessView mounted behavior', () => {
     errorWrapper.unmount()
   })
 
-  it('shows an explicit missing-planning state instead of silent zero online totals', async () => {
+  it.each(['loaded', 'failed'] as const)('keeps unplanned online counts distinct with %s FIT-AP data', async (source) => {
+    api.listTracksideApBusiness.mockResolvedValue({
+      ...page(),
+      source_statuses: { fit_ap_resources: source },
+    })
     api.getTracksideApOnlineStatus.mockResolvedValue({
       ...onlineStatus(),
-      items: [],
+      items: [{ ...onlineStatus().items[0]!, actual_online_count: 7, planning_missing: true }],
       planned_ap_count: 0,
-      actual_online_count: 0,
+      actual_online_count: 7,
+      fit_ap_online_total_count: 11,
       offline_count: 0,
       online_rate: null,
       planning_missing: true,
-      warning: '正式 AP 规划缺失，规划/上线数量暂不可用，请先发布或导入正式规划。',
       status: 'anomaly',
     })
     const wrapper = await mountView()
 
-    expect(wrapper.get('[data-testid="trackside-online-planning-missing"]').text()).toContain('正式 AP 规划缺失')
+    const warning = wrapper.get('[data-testid="trackside-online-planning-missing"]').text()
+    expect(warning).toContain('正式 AP 规划缺失')
+    expect(warning).not.toContain('规划/上线数量暂不可用')
     expect(wrapper.get('[data-metric="planned-ap"]').text()).toContain('待补充')
     expect(wrapper.get('[data-metric="offline-ap"]').text()).toContain('待补充')
+    expect(wrapper.get('.kpi-online strong').text()).toBe(source === 'failed' ? '加载失败' : '11')
 
     await button(wrapper, '站点明细').trigger('click')
     await flushPromises()
     expect(wrapper.get('[data-testid="trackside-online-dialog-planning-missing"]').text()).toContain('正式 AP 规划缺失')
-    expect(wrapper.get('[data-testid="trackside-online-status-summary"]').text()).toContain('规划 AP待补充')
+    const summary = wrapper.get('[data-testid="trackside-online-status-summary"]').text()
+    expect(summary).toContain('规划 AP待补充')
+    expect(summary).toContain(source === 'failed' ? '实际在线加载失败' : '实际在线7')
+    const table = wrapper.findAllComponents(NcDataTableStub).find(
+      (candidate) => candidate.props('tableId') === 'trackside-ap-business-online-status',
+    )
+    expect(table?.props('data')).toHaveLength(1)
+    const summarize = table?.props('summaryMethod') as (input: {
+      columns: Array<{ property: string }>
+    }) => string[]
+    expect(summarize({ columns: onlineStatusColumnsForTest() }).slice(0, 5)).toEqual(
+      ['合计', '待补充', source === 'failed' ? '加载失败' : '7', '待补充', '—'],
+    )
     wrapper.unmount()
   })
 

@@ -3026,11 +3026,14 @@ def test_trackside_ap_online_status_marks_missing_formal_plan(
 
     assert status.planning_missing is True
     assert status.status == "anomaly"
-    assert status.items == []
-    assert status.planned_ap_count == 0
-    assert status.actual_online_count == 1
-    assert status.offline_count == 0
+    row, = status.items
+    assert row.station_id == _stable_station_id("station-node-1")
+    assert row.station_name == "01-站点A"
+    assert row.planning_missing and row.count_anomaly and row.status == "unplanned_online"
+    assert (row.planned_ap_count, row.actual_online_count, row.offline_count, row.online_rate) == (0, 1, 0, None)
+    assert (status.planned_ap_count, status.actual_online_count, status.offline_count, status.online_rate) == (0, 1, 0, None)
     assert "正式 AP 规划缺失" in status.warning
+    assert "仍显示实际在线数量" in status.warning
 
 
 def test_trackside_ap_online_status_uses_final_business_rows_for_optical_counts(
