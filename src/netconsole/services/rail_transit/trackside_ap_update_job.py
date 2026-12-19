@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from pathlib import Path
 from threading import Event
 
 from netconsole.core.database import Database
@@ -38,7 +39,10 @@ def run_trackside_ap_optical_update(context: JobContext) -> dict[str, object]:
     site_id = str(context.params.get("site_name") or "").strip()
     if not site_id:
         raise ValueError("轨旁 AP 更新缺少局点")
-    database = Database(context.params["db_path"])
+    db_path = Path(context.params["db_path"])
+    if context.paths.site_db_path(site_id).resolve() != db_path.resolve():
+        raise ValueError("轨旁 AP 更新数据库与任务局点不一致")
+    database = Database(db_path)
     repository = DeviceRepository(database)
     snapshot = load_trackside_ap_business_snapshot(repository, site_id, generation=0)
     require_complete_trackside_snapshot(snapshot, "轨旁 AP 光衰更新")
@@ -175,6 +179,7 @@ def run_trackside_ap_optical_update(context: JobContext) -> dict[str, object]:
             else ""
         ),
         "persistence_errors": persistence_errors,
+        "switch_publications": list(getattr(result, "switch_publications", []) or []),
         "warnings": warnings,
         "port_errors": port_errors,
         "concurrency": result.concurrency,

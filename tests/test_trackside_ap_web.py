@@ -1524,7 +1524,7 @@ def test_trackside_update_job_calls_existing_collection_service(monkeypatch, tmp
         "trackside_ap_optical_update",
         {
             "site_name": "demo",
-            "db_path": str(tmp_path / "site.sqlite"),
+            "db_path": str(PathResolver(app_root=tmp_path, data_root=tmp_path).site_db_path("demo")),
             "station": "站点A",
             "concurrency": 500,
             "runtime_concurrency_limit": 2,
@@ -1650,7 +1650,7 @@ def test_trackside_update_job_rejects_partial_source_snapshot(
     context = JobContext(
         "task-partial",
         "trackside_ap_optical_update",
-        {"site_name": "demo", "db_path": str(tmp_path / "site.sqlite")},
+        {"site_name": "demo", "db_path": str(PathResolver(app_root=tmp_path, data_root=tmp_path).site_db_path("demo"))},
         lambda *_args: None,
         None,
         PathResolver(app_root=tmp_path, data_root=tmp_path),
@@ -1720,7 +1720,7 @@ def test_trackside_update_job_maps_result_status_to_task_terminal_state(
     context = JobContext(
         "task-1",
         "trackside_ap_optical_update",
-        {"site_name": "demo", "db_path": str(tmp_path / "site.sqlite")},
+        {"site_name": "demo", "db_path": str(PathResolver(app_root=tmp_path, data_root=tmp_path).site_db_path("demo"))},
         lambda *_args: None,
         lambda: False,
         PathResolver(app_root=tmp_path, data_root=tmp_path),

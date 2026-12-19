@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass, field
@@ -493,6 +494,18 @@ class TracksideSwitchAdapter(ABC):
         )
 
 
+def _explicit_h3c_lldp_zero(raw: str) -> bool:
+    lines = [line.strip() for line in raw.splitlines() if line.strip()]
+    if len(lines) == 3:
+        boundary = re.fullmatch(r"(<[^<>\s]+>)\s*display lldp neighbor-information list", lines[0], re.I)
+        if boundary is None or lines[2] != boundary[1]:
+            return False
+        lines = lines[1:2]
+    return len(lines) == 1 and re.fullmatch(
+        r"total(?: number of)?(?: LLDP)? neighbors?\s*[:=]\s*0", lines[0], re.I
+    ) is not None
+
+
 class H3CTracksideSwitchAdapter(TracksideSwitchAdapter):
     vendor = "H3C"
     platform_family = "Comware"
@@ -558,9 +571,25 @@ class H3CTracksideSwitchAdapter(TracksideSwitchAdapter):
             {**row, "collected_at": optical_received_at}
             for row in parse_transceiver_diagnosis(result.raw_outputs["optical"])
         ]
-        result.lldp_neighbors = parse_lldp_neighbors(result.raw_outputs["lldp"])
-        result.lldp_status = "OK" if result.lldp_neighbors else "NO_NEIGHBOR"
+        lldp_raw = result.raw_outputs["lldp"]
+        result.lldp_neighbors = parse_lldp_neighbors(lldp_raw)
+        # Only the full command above can establish a trustworthy absence.
+        # A blank/parser-empty, truncated, or contradictory reply is not zero.
+        explicit_zero = (
+            result.command_pages["lldp"] <= 1
+            and not result.lldp_neighbors
+            and _explicit_h3c_lldp_zero(lldp_raw)
+        )
+        result.lldp_status = (
+            "OK" if result.lldp_neighbors else
+            "CONFIRMED_ZERO" if explicit_zero and (response_sink is not None or artifact_dir is not None) else
+            "UNCONFIRMED_EMPTY"
+        )
         self._write_artifacts(artifact_dir, result, commands)
+        if result.lldp_status == "CONFIRMED_ZERO" and response_sink is None:
+            assert artifact_dir is not None
+            with (artifact_dir / _artifact_file_name("lldp")).open("rb") as raw_file:
+                os.fsync(raw_file.fileno())
         return result
 
     def describe_capabilities(self) -> TracksideAdapterDescription:

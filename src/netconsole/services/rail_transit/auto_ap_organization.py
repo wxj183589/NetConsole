@@ -11,6 +11,7 @@ import hashlib
 import json
 import sqlite3
 from collections import defaultdict
+from contextlib import nullcontext
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
@@ -20,6 +21,7 @@ from netconsole.core.ap_identity.normalizers import normalize_mac_key
 from netconsole.core.database import Database
 from netconsole.repositories.ap_identity_repository import ApIdentityRepository
 from netconsole.repositories.rail_infrastructure_repository import RailInfrastructureRepository
+from netconsole.utils.interface_normalize import normalize_interface_name
 
 RELATION_TYPE = "ap_physical"
 
@@ -91,13 +93,16 @@ class AutomaticApOrganizationService:
         device_uuid: str | None = None,
         complete_snapshot: bool = False,
         reason: str = "switch_lldp_refresh",
+        transaction: sqlite3.Connection | None = None,
+        complete_interfaces: set[str] | None = None,
     ) -> AutoApOrganizationResult:
         result = AutoApOrganizationResult(site_id=_text(site_id) or "current")
         if not self.database.exists():
             result.skipped = True
             result.reasons.append("database_missing")
             return result
-        with self.database.connect() as conn:
+        connection = self.database.connect() if transaction is None else nullcontext(transaction)
+        with connection as conn:
             if not self._schema_available(conn):
                 result.skipped = True
                 result.reasons.append("organization_schema_missing")
@@ -112,7 +117,8 @@ class AutomaticApOrganizationService:
             station_affiliations = RailInfrastructureRepository(
                 self.database
             ).station_device_affiliations()
-            conn.execute("BEGIN IMMEDIATE")
+            if transaction is None:
+                conn.execute("BEGIN IMMEDIATE")
             identities_by_mac: dict[str, list[dict[str, Any]]] = defaultdict(list)
             identities_by_uuid: dict[str, list[dict[str, Any]]] = defaultdict(list)
             for row in identity_rows:
@@ -273,6 +279,10 @@ class AutomaticApOrganizationService:
                 for entity_id, (old_row, old_state) in existing.items():
                     if entity_id in observed_ids or _text(old_row.get("target_uid")) != _text(device_uuid):
                         continue
+                    if complete_interfaces is not None and (
+                        normalize_interface_name(old_state.get("interface_name")).casefold() not in complete_interfaces
+                    ):
+                        continue
                     if _text(old_state.get("status")) == "historical":
                         result.historical_relations += 1
                         continue
@@ -297,7 +307,8 @@ class AutomaticApOrganizationService:
                         result.site_id,
                         "lldp_complete_snapshot_missing",
                     )
-            conn.commit()
+            if transaction is None:
+                conn.commit()
         return result
 
     @staticmethod

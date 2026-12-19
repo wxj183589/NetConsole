@@ -1,7 +1,9 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Iterable
+import sqlite3
+from collections.abc import Iterable, Iterator
+from contextlib import closing, contextmanager
 from datetime import datetime
 from uuid import uuid4
 
@@ -291,8 +293,22 @@ _NUMERIC_SORT_FIELDS = frozenset(
 
 
 class DeviceFactRepository:
-    def __init__(self, database: Database) -> None:
+    def __init__(self, database: Database, *, transaction: sqlite3.Connection | None = None) -> None:
         self.database = database
+        self._transaction = transaction
+
+    @contextmanager
+    def _scoped_connection(self, *, readonly: bool = False) -> Iterator[sqlite3.Connection]:
+        if self._transaction is not None:
+            yield self._transaction
+            return
+        connection = self.database.connect_readonly() if readonly else self.database.connect()
+        with closing(connection) as conn, conn:
+            yield conn
+
+    def _commit_if_owned(self, conn: sqlite3.Connection) -> None:
+        if self._transaction is None:
+            conn.commit()
 
     def upsert_device_fact(self, data: dict[str, object | None]) -> dict[str, object | None]:
         payload = self._payload(FACT_FIELDS, data)
@@ -300,7 +316,7 @@ class DeviceFactRepository:
         columns = ", ".join(FACT_FIELDS)
         placeholders = ", ".join("?" for _ in FACT_FIELDS)
         updates = ", ".join(f"{field} = excluded.{field}" for field in FACT_FIELDS if field != "device_uuid")
-        with self.database.connect() as conn:
+        with self._scoped_connection() as conn:
             previous = conn.execute(
                 "SELECT * FROM device_facts WHERE device_uuid = ?",
                 (str(payload["device_uuid"]),),
@@ -319,11 +335,11 @@ class DeviceFactRepository:
                 previous=dict(previous) if previous is not None else None,
                 now=str(payload["collected_at"]),
             )
-            conn.commit()
+            self._commit_if_owned(conn)
         return self.get_device_fact(str(payload["device_uuid"])) or payload
 
     def get_device_fact(self, device_uuid: str) -> dict[str, object | None] | None:
-        with self.database.connect() as conn:
+        with self._scoped_connection() as conn:
             row = conn.execute("SELECT * FROM device_facts WHERE device_uuid = ?", (device_uuid,)).fetchone()
         return dict(row) if row is not None else None
 
@@ -352,7 +368,7 @@ class DeviceFactRepository:
         raw_log_path: str = "",
     ) -> None:
         now = self._now()
-        with self.database.connect() as conn:
+        with self._scoped_connection() as conn:
             conn.execute(
                 """
                 INSERT INTO device_facts (
@@ -368,7 +384,7 @@ class DeviceFactRepository:
                 """,
                 (device_uuid, collect_run_uuid, raw_log_path, now, now),
             )
-            conn.commit()
+            self._commit_if_owned(conn)
 
     def list_device_facts(self) -> list[dict[str, object | None]]:
         with self.database.connect() as conn:
@@ -412,7 +428,7 @@ class DeviceFactRepository:
         if any(not str(item.get("interface_name") or "").strip() for item in interfaces):
             raise ValueError("接口快照包含空接口名，保留上一份有效数据")
         now = self._now()
-        with self.database.connect() as conn:
+        with self._scoped_connection() as conn:
             site_id = self.database.path.parent.parent.name or self.database.path.parent.name
             current_names: list[str] = []
             for item in interfaces:
@@ -439,17 +455,17 @@ class DeviceFactRepository:
                 f"AND interface_name NOT IN ({placeholders})",
                 [device_uuid, *current_names],
             )
-            conn.commit()
+            self._commit_if_owned(conn)
 
     def list_device_interfaces(self, device_uuid: str) -> list[dict[str, object | None]]:
-        with self.database.connect() as conn:
+        with self._scoped_connection() as conn:
             rows = conn.execute(
                 "SELECT * FROM device_interfaces WHERE device_uuid = ?",
                 (device_uuid,),
             ).fetchall()
         latest = _latest_rows_by_interface([dict(row) for row in rows], "interface_name")
         ordered = sorted(latest, key=lambda row: interface_sort_key(row.get("interface_name")))
-        return self._annotate_interface_engineering(device_uuid, ordered)
+        return ordered if self._transaction is not None else self._annotate_interface_engineering(device_uuid, ordered)
 
     def list_device_interfaces_for_uuids(
         self, device_uuids: list[str]
@@ -579,7 +595,7 @@ class DeviceFactRepository:
         if any(not str(item.get("interface_name") or "").strip() for item in modules):
             raise ValueError("光模块快照包含空接口名，保留上一份有效数据")
         now = self._now()
-        with self.database.connect() as conn:
+        with self._scoped_connection() as conn:
             site_id = self.database.path.parent.parent.name or self.database.path.parent.name
             for item in modules:
                 if is_zte_optical_record(item):
@@ -591,11 +607,12 @@ class DeviceFactRepository:
                 upsert_device_optical_current_and_history(
                     conn, payload, site_id=site_id, now=now
                 )
-            conn.commit()
+            self._commit_if_owned(conn)
 
     def list_optical_modules(self, device_uuid: str) -> list[dict[str, object | None]]:
-        with self.database.connect_readonly() as conn:
-            conn.execute("BEGIN")
+        with self._scoped_connection(readonly=True) as conn:
+            if self._transaction is None:
+                conn.execute("BEGIN")
 
             def load() -> list[dict[str, object | None]]:
                 rows = conn.execute(
@@ -607,6 +624,8 @@ class DeviceFactRepository:
                 )
                 return sorted(latest, key=lambda row: interface_sort_key(row.get("interface_name")))
 
+            if self._transaction is not None:
+                return load()
             return committed_optical_rows(
                 conn, self.database.path, ("switch_modules", device_uuid),
                 "trackside_ap_switch_facts_revision", load,
@@ -768,12 +787,15 @@ class DeviceFactRepository:
         *,
         preserve_existing: bool = True,
         complete_snapshot: bool | None = None,
+        complete_interfaces: set[str] | None = None,
+        observed_at: str = "",
     ) -> None:
         if complete_snapshot is None:
             complete_snapshot = False
-        now = self._now()
-        with self.database.connect() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+        now = observed_at or self._now()
+        with self._scoped_connection() as conn:
+            if self._transaction is None:
+                conn.execute("BEGIN IMMEDIATE")
             existing_rows = conn.execute(
                 "SELECT * FROM device_lldp_neighbors WHERE device_uuid = ?",
                 (device_uuid,),
@@ -812,13 +834,17 @@ class DeviceFactRepository:
                     previous = dict(row)
                     if previous["id"] in observed_ids or not previous.get("local_interface"):
                         continue
+                    if complete_interfaces is not None and (
+                        normalize_interface_name(previous["local_interface"]).casefold() not in complete_interfaces
+                    ):
+                        continue
                     mark_device_lldp_neighbor_missing(
                         conn,
                         previous,
                         site_id=site_id,
                         now=now,
                     )
-            conn.commit()
+            self._commit_if_owned(conn)
 
     def list_lldp_neighbors(self, device_uuid: str) -> list[dict[str, object | None]]:
         with self.database.connect() as conn:
@@ -1243,16 +1269,16 @@ class DeviceFactRepository:
         payload["created_at"] = payload.get("created_at") or now
         columns = ", ".join(COLLECT_RUN_FIELDS)
         placeholders = ", ".join("?" for _ in COLLECT_RUN_FIELDS)
-        with self.database.connect() as conn:
+        with self._scoped_connection() as conn:
             conn.execute(
                 f"INSERT INTO collect_runs ({columns}) VALUES ({placeholders})",
                 [payload[field] for field in COLLECT_RUN_FIELDS],
             )
-            conn.commit()
+            self._commit_if_owned(conn)
         return self.get_collect_run(str(payload["collect_run_uuid"])) or payload
 
     def get_collect_run(self, collect_run_uuid: str) -> dict[str, object | None] | None:
-        with self.database.connect() as conn:
+        with self._scoped_connection() as conn:
             row = conn.execute(
                 "SELECT * FROM collect_runs WHERE collect_run_uuid = ?",
                 (collect_run_uuid,),
@@ -1291,7 +1317,7 @@ class DeviceFactRepository:
         error_message: str | None = None,
     ) -> dict[str, object | None] | None:
         ended = ended_at or self._now()
-        with self.database.connect() as conn:
+        with self._scoped_connection() as conn:
             conn.execute(
                 """
                 UPDATE collect_runs
@@ -1300,7 +1326,7 @@ class DeviceFactRepository:
                 """,
                 (status, ended, error_message, collect_run_uuid),
             )
-            conn.commit()
+            self._commit_if_owned(conn)
         return self.get_collect_run(collect_run_uuid)
 
     def recover_orphaned_collect_runs(

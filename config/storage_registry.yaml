@@ -989,7 +989,7 @@
           "source_locations": ["src/netconsole/core/database.py"]
         },
         {
-          "tables": ["ap_extension_import_batches", "ap_resource_snapshots", "cloud_sync_runs", "collect_runs", "config_snapshots"],
+          "tables": ["ap_extension_import_batches", "ap_resource_snapshots", "cloud_sync_runs", "collect_runs", "config_snapshots", "trackside_switch_publications"],
           "data_class": "HISTORICAL_RAW_FACT",
           "authority": "domain-owned import, collection, configuration and cloud-sync history",
           "producer": ["Owning repositories"],

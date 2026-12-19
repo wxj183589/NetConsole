@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -86,24 +87,59 @@ class SiteManager:
         self.set_current_site_reference(site_name, site_id=site_id)
         return site
 
+    def trackside_publication_scope(self) -> tuple[str, str, str]:
+        """Read the physical site, stable identity, and transition token together."""
+        config = self._load_config()
+        return tuple(str(config.get(key) or "") for key in (
+            "current_site", "active_site_id", "trackside_site_activation",
+        ))
+
     def set_current_site_reference(self, site_name: str, *, site_id: str = "") -> None:
         """Persist the physical compatibility pointer and its stable ID together."""
+        from netconsole.core.database import Database
+        from netconsole.repositories.trackside_switch_publication import TracksideSwitchPublicationRepository
 
         site_name = self.validate_site_name(site_name)
+        stable_id = str(site_id or "").strip()
+
+        def save(config: dict[str, object]) -> None:
+            if (config.get("current_site"), str(config.get("active_site_id") or "")) != (site_name, stable_id):
+                config["trackside_site_activation"] = uuid.uuid4().hex
+            config["current_site"] = site_name
+            if stable_id:
+                config["active_site_id"] = stable_id
+            else:
+                config.pop("active_site_id", None)
+            recent_sites = [site_name]
+            for name in config.get("recent_sites", []):
+                if isinstance(name, str) and name != site_name and (self.paths.site_dir(name)).is_dir():
+                    recent_sites.append(name)
+            config["recent_sites"] = recent_sites[:10]
+            self._save_config(config)
+
         config = self._load_config()
-        config["current_site"] = site_name
-        if site_id:
-            config["active_site_id"] = str(site_id).strip()
-        else:
-            # Direct legacy callers only know the physical directory.  Do not
-            # leave a stable ID from a previous switch pointing elsewhere.
-            config.pop("active_site_id", None)
-        recent_sites = [site_name]
-        for name in config.get("recent_sites", []):
-            if isinstance(name, str) and name != site_name and (self.paths.site_dir(name)).is_dir():
-                recent_sites.append(name)
-        config["recent_sites"] = recent_sites[:10]
-        self._save_config(config)
+        outgoing = config.get("current_site")
+        if (
+            not isinstance(outgoing, str) or outgoing not in self.list_sites()
+            or (outgoing, str(config.get("active_site_id") or "")) == (site_name, stable_id)
+        ):
+            save(config)
+            return
+        path = self.paths.site_db_path(outgoing)
+        if not path.is_file():
+            save(config)
+            return
+        # Use the same write boundary as the outgoing site's worker. A worker
+        # either publishes before the reference changes or observes revocation.
+        with closing(Database(path).connect()) as conn, conn:
+            conn.execute("BEGIN IMMEDIATE")
+            current = self._load_config()
+            if (current.get("current_site"), current.get("active_site_id"), current.get("trackside_site_activation")) != (
+                outgoing, config.get("active_site_id"), config.get("trackside_site_activation"),
+            ):
+                raise RuntimeError("Current site changed before the site transition could finish")
+            TracksideSwitchPublicationRepository.invalidate_site_in_transaction(conn, outgoing)
+            save(current)
 
     def get_current_site(self) -> str:
         snapshot_site = self._read_only_snapshot_site()

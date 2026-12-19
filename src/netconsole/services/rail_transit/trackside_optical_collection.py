@@ -37,6 +37,7 @@ from netconsole.parsers.zte.vlan import merge_interface_vlan_facts
 from netconsole.parsers.zte.zxr10 import merge_optical_snapshot as merge_zte_optical_snapshot
 from netconsole.repositories.ac_repository import AcRepository
 from netconsole.repositories.device_fact_repository import DeviceFactRepository
+from netconsole.repositories.trackside_switch_publication import TracksideSwitchPublicationRepository
 from netconsole.repositories.device_group_repository import DeviceGroupRepository
 from netconsole.repositories.device_repository import DeviceRepository
 from netconsole.services import netmiko_connection
@@ -62,6 +63,7 @@ from netconsole.services.netmiko_connection import (
     sanitize_sensitive_text,
 )
 from netconsole.services.offline_ap_ledger import is_fit_ap_offline
+from netconsole.services.site_manager import SiteManager
 from netconsole.services.trackside_ap_business import build_trackside_ap_business_rows, is_trackside_ap_interface
 from netconsole.services.rail_transit.auto_ap_organization import AutomaticApOrganizationService
 from netconsole.utils.interface_normalize import normalize_interface_name
@@ -229,6 +231,7 @@ class TracksideOpticalSessionResult:
     failure_reason_counts: dict[str, int] = field(default_factory=dict)
     failures: list[dict[str, object]] = field(default_factory=list)
     fit_ap_resource_failed_count: int = 0
+    switch_publications: list[dict[str, object]] = field(default_factory=list)
 
 
 ProgressCallback = Callable[..., None]
@@ -699,6 +702,24 @@ def collect_trackside_optical(
         directory.mkdir(parents=True, exist_ok=True)
     started_at = _now()
     cancel_event = cancel_event or Event()
+    site_manager = SiteManager(paths)
+    publication_scope = site_manager.trackside_publication_scope()
+
+    def scope_is_current() -> bool:
+        current = site_manager.trackside_publication_scope()
+        return current == publication_scope and current[0] in {"", site_name}
+
+    switch_publications = TracksideSwitchPublicationRepository(repository.database)
+    switch_attempts = switch_publications.admit(
+        site_name,
+        [str(target.device_uuid or "") for target in targets],
+        task_id or session_id,
+        session_id,
+    )
+    switch_receipts: list[dict[str, object]] = []
+    repeated_switch_task = bool(switch_attempts) and all(
+        attempt.session_id != session_id for attempt in switch_attempts.values()
+    )
     platform_concurrency_limit = min(
         fit_ap_optical_platform_concurrency_limit(),
         max(1, int(runtime_concurrency_limit or fit_ap_optical_platform_concurrency_limit())),
@@ -755,20 +776,56 @@ def collect_trackside_optical(
     fit_ap_persistence_errors: list[dict[str, object]] = []
 
     def persist_switch_result(result: TracksideDeviceCollectionResult) -> None:
+        device_uuid = str(result.target.device_uuid or "")
+        attempt = switch_attempts[device_uuid]
+
+        def publish(conn) -> None:
+            _persist_result(
+                repository, ac_repository, result, site_name=site_name,
+                fact_repository=DeviceFactRepository(repository.database, transaction=conn),
+            )
+            if result.lldp_rows or result.lldp_status == "CONFIRMED_ZERO":
+                covered = _covered_switch_interfaces(result)
+                AutomaticApOrganizationService(repository.database).sync(
+                    site_id=site_name, device_uuid=device_uuid, reason="switch_lldp_refresh",
+                    complete_snapshot=result.lldp_status == "CONFIRMED_ZERO",
+                    complete_interfaces=covered, transaction=conn,
+                )
+
         try:
             with persistence_lock:
-                _persist_result(repository, ac_repository, result, site_name=site_name)
+                if cancel_event.is_set() or (should_cancel is not None and should_cancel()):
+                    cancel_event.set()
+                    state = "cancelled"
+                elif not result.success:
+                    state = "failed"
+                else:
+                    state = "published"
+                completed = switch_publications.finish(
+                    attempt, state=state, lldp_status=result.lldp_status,
+                    publish=publish if state == "published" else None,
+                    scope_is_current=scope_is_current,
+                )
         except Exception as exc:
+            # The fact transaction has rolled back. Keep the failed generation
+            # as the ordering barrier; a late older result must not revive it.
             switch_persistence_errors.append(
                 _persistence_error(
-                    "switch_optical.persist",
-                    exc,
-                    repository.database.path,
-                    "switch_optical_upsert",
-                    len(result.rows),
-                    persistence_started,
+                    "switch_optical.persist", exc, repository.database.path,
+                    "switch_optical_upsert", len(result.rows), persistence_started,
                 )
             )
+            completed = switch_publications.finish(attempt, state="failed", lldp_status=result.lldp_status)
+            result.error_type = "persistence_failed"
+        switch_receipts.append(completed.receipt())
+        if completed.state != "published":
+            result.success = False
+            result.error_type = result.error_type or (
+                "lldp_response_unconfirmed" if result.lldp_status == "UNCONFIRMED_EMPTY"
+                else f"switch_publication_{completed.state}"
+            )
+            result.error_message = result.error_message or f"交换机采集结果未发布（{completed.state}）"
+            result.lldp_rows = []
 
     def persist_fit_ap_result(result: object) -> object:
         rows = list(getattr(result, "optical_rows", []) or [])
@@ -816,7 +873,14 @@ def collect_trackside_optical(
                     if target is None:
                         exhausted = True
                         break
+                    attempt = switch_attempts[str(target.device_uuid or "")]
+                    if attempt.session_id != session_id:
+                        switch_receipts.append(attempt.receipt())
+                        skipped.append(TracksideSkippedTarget(target.name, target.target_type, "duplicate_task", target.host))
+                        continue
                     if cancel_event.is_set():
+                        completed = switch_publications.finish(attempt, state="cancelled")
+                        switch_receipts.append(completed.receipt())
                         skipped.append(TracksideSkippedTarget(target.name, target.target_type, "cancelled", target.host))
                         continue
                     device_artifact_dir = (
@@ -847,7 +911,13 @@ def collect_trackside_optical(
                 done, pending = wait(pending, return_when=FIRST_COMPLETED)
                 for future in done:
                     result = future.result()
+                    attempt = switch_attempts[str(result.target.device_uuid or "")]
+                    result.collect_run_uuid = attempt.run_uuid
                     if result.skipped_reason:
+                        completed = switch_publications.finish(
+                            attempt, state="cancelled" if cancel_event.is_set() else "failed"
+                        )
+                        switch_receipts.append(completed.receipt())
                         skipped.append(
                             TracksideSkippedTarget(
                                 result.target.name,
@@ -864,6 +934,8 @@ def collect_trackside_optical(
         return branch_results
 
     def collect_fit_ap_branch() -> tuple[list[object], int, list[TracksideSkippedTarget], list[dict[str, object]]]:
+        if repeated_switch_task:
+            return [], 0, [], []
         return _collect_fit_ap_optical_subtasks(
             repository,
             site_name,
@@ -1002,7 +1074,13 @@ def collect_trackside_optical(
         cancelled=cancel_event.is_set(),
         warning_count=warning_count + len(persistence_errors),
     )
-    if persistence_errors and not cancel_event.is_set():
+    if not cancel_event.is_set() and (
+        persistence_errors or any(
+            observation["state"] in {"superseded", "site_changed"}
+            for observation in switch_receipts
+        )
+    ):
+        # Do not let another subtask's success auto-synchronize stale rows.
         status = "FAILED"
     coverage = _trackside_update_coverage(
         repository,
@@ -1085,6 +1163,7 @@ def collect_trackside_optical(
         "target_ap_offline": target_ap_offline,
         "switch_scope": switch_scope,
         "switch_scope_reason": switch_scope_reason,
+        "switch_publications": switch_receipts,
         "persistence_errors": persistence_errors,
         "failure_reason_counts": failure_reason_counts,
         "failures": failures,
@@ -1149,6 +1228,7 @@ def collect_trackside_optical(
         failure_reason_counts=failure_reason_counts,
         failures=failures,
         fit_ap_resource_failed_count=len(fit_ap_resource_failures),
+        switch_publications=switch_receipts,
     )
 
 
@@ -2054,9 +2134,11 @@ def _persist_result(
     result: TracksideDeviceCollectionResult,
     *,
     site_name: str = "",
+    fact_repository: DeviceFactRepository | None = None,
 ) -> None:
+    managed = fact_repository is not None
     if result.target.target_type == "SWITCH":
-        fact_repository = DeviceFactRepository(repository.database)
+        fact_repository = fact_repository or DeviceFactRepository(repository.database)
         device_uuid = str(result.target.device_uuid or "")
         collect_status = "success" if result.success else "failed"
         collect_run = fact_repository.get_collect_run(result.collect_run_uuid)
@@ -2157,19 +2239,34 @@ def _persist_result(
             fact_repository.replace_optical_modules(device_uuid, modules)
         if result.lldp_rows:
             fact_repository.replace_lldp_neighbors(device_uuid, [{**row, **metadata} for row in result.lldp_rows])
-            if site_name:
-                try:
-                    AutomaticApOrganizationService(repository.database).sync(
-                        site_id=site_name,
-                        device_uuid=device_uuid,
-                        reason="switch_lldp_refresh",
-                    )
-                except Exception as exc:  # collection data remains durable if projection fails
-                    app_logger.log_error(
-                        "AUTO_AP_ORGANIZATION_SYNC_FAILED",
-                        f"device_uuid={device_uuid}; error={exc}",
-                    )
+            if not managed:
+                _sync_switch_organization(repository, site_name, device_uuid)
+        elif managed and result.lldp_status == "CONFIRMED_ZERO":
+            covered = _covered_switch_interfaces(result)
+            if not covered or result.interface_snapshot_status != "OK":
+                raise ValueError("Confirmed zero did not carry a verified interface scope")
+            fact_repository.replace_lldp_neighbors(
+                device_uuid, [], complete_snapshot=True, complete_interfaces=covered, observed_at=collected_at,
+            )
         return
+
+
+def _covered_switch_interfaces(result: TracksideDeviceCollectionResult) -> set[str]:
+    return {
+        name.casefold() for row in result.interfaces
+        if (name := normalize_interface_name(row.get("interface_name")))
+    }
+
+
+def _sync_switch_organization(repository: DeviceRepository, site_name: str, device_uuid: str) -> None:
+    if not site_name:
+        return
+    try:
+        AutomaticApOrganizationService(repository.database).sync(
+            site_id=site_name, device_uuid=device_uuid, reason="switch_lldp_refresh",
+        )
+    except Exception as exc:  # collection data remains durable if projection fails
+        app_logger.log_error("AUTO_AP_ORGANIZATION_SYNC_FAILED", f"device_uuid={device_uuid}; error={exc}")
 
 
 def _persistence_error(
