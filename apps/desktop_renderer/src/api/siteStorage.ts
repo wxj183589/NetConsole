@@ -167,6 +167,7 @@ export interface SitePackageConflict {
 export interface SiteReturnLldpCounts {
   already_present: number
   skipped: number
+  existing_raw_unverified?: number
   reason?: 'ambiguous_batch' | 'existing_history' | 'existing_ap' | 'outside_supported_scope_or_evidence' | 'unverified_return' | 'raw_only'
 }
 

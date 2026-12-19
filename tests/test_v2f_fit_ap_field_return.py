@@ -494,6 +494,30 @@ def test_issued_field_package_and_return_roundtrip_reads_new_fit_ap_with_same_na
         if lldp_history:
             assert _call(host, "GET", lldp_uri, params={"expected_site_id": SITE})["items"] == published_events
         if scenario == "lldp-history":
+            assert fresh["lldp_history"] == {"admitted": 0, "already_present": 1, "skipped": 0}
+            assert applied_fresh["lldp_history"] == {"imported": 0, "already_present": 1, "skipped": 0}
+            # Archived away locally: keep the existing logical event and its
+            # preserved bytes, but do not claim the original locator was verified.
+            retained_raw = archived_raw.with_name("retained-after-return.log")
+            canonical_raw.rename(retained_raw)
+            archived_copy_path = collecting_root / "returned-after-local-archive.ncresult"
+            _, archived_manifest, archived_sha = _export(station, archived_copy_path, "collection_return")
+            assert archived_manifest["package_id"] != fresh_return["package_id"]
+            archived_inbox = _deliver(archived_copy_path, main_root / "inbox")
+            archived_pin = authority | {"package_sha256": archived_sha}
+            archived_preview = _call(host, "POST", f"{SITES}/import/inspect", json=params | {
+                "package_path": str(archived_inbox), "return_authority": archived_pin,
+            })
+            existing_diagnostic = {"already_present": 1, "skipped": 0, "existing_raw_unverified": 1}
+            assert archived_preview["lldp_history"] == {"admitted": 0, **existing_diagnostic}
+            archived_result = _publish(host, archived_inbox, authority=archived_pin)
+            assert archived_result["lldp_history"] == {"imported": 0, **existing_diagnostic}
+            assert archived_result["new_records"] == archived_result["updated_records"] == 0
+            audit_replay = _publish(host, archived_inbox, authority=archived_pin)
+            assert audit_replay["idempotent_replay"]
+            assert audit_replay["lldp_history"] == {"imported": 0, "already_present": 0, "skipped": 0}
+            assert not canonical_raw.exists() and retained_raw.read_bytes() == archived_raw.read_bytes() == original_raw
+            assert _call(host, "GET", lldp_uri, params={"expected_site_id": SITE})["items"] == published_events
             _discover(station_paths, ac1, serial="F19-SERIAL-COLLECTOR", mac="0200-0000-19b1",
                       label="f19-outside-single-event-bound", monkeypatch=monkeypatch, lldp_port=21)
             assert _call(station, "GET", lldp_uri, params={"expected_site_id": SITE})["total"] == 2

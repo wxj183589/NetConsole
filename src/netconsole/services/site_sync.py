@@ -141,6 +141,7 @@ class LldpReturnPlan:
     already_present: int = 0
     skipped: int = 0
     reason: str | None = None
+    existing_raw_unverified: int = 0
 
     def counts(self, admitted_key: str) -> dict[str, object]:
         return {
@@ -148,6 +149,7 @@ class LldpReturnPlan:
             "already_present": self.already_present,
             "skipped": self.skipped,
             **({"reason": self.reason} if self.reason else {}),
+            **({"existing_raw_unverified": self.existing_raw_unverified} if self.existing_raw_unverified else {}),
         }
 
 
@@ -880,10 +882,12 @@ class SiteSyncService:
                     "回传包已有导入审计但缺少可验证结果，拒绝重复执行",
                 )
             lldp_history = result.get("lldp_history")
+            if isinstance(lldp_history, dict):
+                lldp_history = {**lldp_history, "imported": 0, "already_present": 0}
+                lldp_history.pop("existing_raw_unverified", None)  # No evidence comparison on audit replay.
             return {
                 **result,
-                **({"lldp_history": {**lldp_history, "imported": 0, "already_present": 0}}
-                   if isinstance(lldp_history, dict) else {}),
+                **({"lldp_history": lldp_history} if isinstance(lldp_history, dict) else {}),
                 "import_id": str(audit.get("import_id") or result.get("import_id") or ""),
                 "backup_created": False,
                 "idempotent_replay": True,
@@ -1085,7 +1089,7 @@ def _plan_database_merge(
                 count = _table_count(returned_db, _LLDP_RETURN_TABLE)
                 lldp = LldpReturnPlan(skipped=count, reason=("raw_only" if raw_only else "unverified_return") if count else None)
             else:
-                lldp = _plan_return_lldp(local_db, base_db, returned_db, lldp_manifest)
+                lldp = _plan_return_lldp(local_db, base_db, returned_db, lldp_manifest, local.parent.parent)
             unsupported_records += lldp.skipped
             duplicate_records += lldp.already_present
             new_records += len(lldp.actions)
@@ -1231,7 +1235,7 @@ def _plan_database_merge(
 
 def _plan_return_lldp(
     local: sqlite3.Connection, base: sqlite3.Connection, returned: sqlite3.Connection,
-    manifest: dict[str, object],
+    manifest: dict[str, object], site_root: Path,
 ) -> LldpReturnPlan:
     """Admit one or two linked bulk-LLDP changes for a newly discovered AP."""
     count = _table_count(returned, _LLDP_RETURN_TABLE)
@@ -1273,7 +1277,15 @@ def _plan_return_lldp(
         old_by_run = {row["collect_run_uuid"]: _comparable_row(row) for row in existing}
         new_by_run = {row["collect_run_uuid"]: _comparable_row(row) for row in rows}
         if len(existing) == count and old_by_run == new_by_run:
-            return LldpReturnPlan(already_present=count)
+            unverified = 0
+            for action in actions:
+                path = str((action.insert_values or {}).get("raw_log_path") or "")
+                try:
+                    verified = action.raw_sha256 is not None and _return_lldp_raw_matches(site_root, path, action.raw_sha256)
+                except OSError:  # An unreadable or offline original is not proof the event was lost.
+                    verified = False
+                unverified += not verified
+            return LldpReturnPlan(already_present=count, existing_raw_unverified=unverified)
         return LldpReturnPlan(skipped=count, reason="existing_history")
     if "ap_entities" not in _table_names(local):
         return unsupported

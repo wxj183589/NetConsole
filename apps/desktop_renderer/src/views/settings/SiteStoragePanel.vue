@@ -908,6 +908,8 @@ function showReturnLldpReceipt(
     ElMessage.warning(`${scope} ${lldp.skipped} 条 LLDP 历史未合并（${lldpSkipReason(lldp.reason)}），请保留原回传包。`)
   } else if (result?.idempotent_replay) {
     ElMessage.success('同一回传包已处理，本次未重复写入。')
+  } else if ((lldp.existing_raw_unverified ?? 0) > 0) {
+    ElMessage.warning(`回传导入任务完成；已有 ${lldp.already_present} 条等价 LLDP 记录，其中 ${lldp.existing_raw_unverified} 条本次未核验原文。`)
   } else {
     ElMessage.success(`回传导入任务完成；本次新增 ${lldp.imported} 条 LLDP 历史，已有 ${lldp.already_present} 条等价记录。`)
   }
@@ -1539,6 +1541,9 @@ function displayValue(value: unknown): string { if (value === null || value === 
             <template v-if="importRawOnly">仅导入原始采集数据，不合并 LLDP 历史。</template>
             <template v-else-if="returnLldpPreview">
               LLDP 历史预计新增 {{ returnLldpPreview.admitted }} 条，已有等价记录 {{ returnLldpPreview.already_present }} 条。
+              <template v-if="(returnLldpPreview.existing_raw_unverified ?? 0) > 0">
+                其中 {{ returnLldpPreview.existing_raw_unverified }} 条本次未核验原文。
+              </template>
               <template v-if="returnLldpPreview.skipped > 0">
                 {{ returnLldpPreview.skipped }} 条 LLDP 历史预计不合并（{{ lldpSkipReason(returnLldpPreview.reason) }}），请保留原回传包。
               </template>

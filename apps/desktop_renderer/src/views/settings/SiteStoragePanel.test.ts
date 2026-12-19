@@ -1173,6 +1173,32 @@ describe('SiteStoragePanel independent field return', () => {
     expect(warning).toHaveBeenCalledWith(expect.stringContaining('1 条 LLDP 历史未合并（接收局点已有不等价的 LLDP 历史，不覆盖）'))
   })
 
+  it('distinguishes an existing LLDP event from verified original bytes', async () => {
+    vi.mocked(api.inspectSitePackage).mockResolvedValue({
+      ...preview(), lldp_history: { admitted: 0, already_present: 2, skipped: 0, existing_raw_unverified: 2 },
+    })
+    vi.mocked(api.importSite).mockResolvedValue({ task_id: 'return-existing-lldp', task_type: 'site_import' })
+    vi.mocked(tasks.getTask).mockResolvedValueOnce({ status: 'COMPLETED' } as never)
+    vi.mocked(api.getSiteReturnImportReceipt).mockResolvedValue({
+      result: { lldp_history: { imported: 0, already_present: 2, skipped: 0, existing_raw_unverified: 1 } },
+    })
+    vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    const warning = vi.spyOn(ElMessage, 'warning')
+    const wrapper = await openReturn()
+    pick(returned)
+    await wrapper.get('[data-testid="return-pick-package"]').trigger('click')
+    await chooseTarget(wrapper)
+    await enterPin(wrapper)
+    await wrapper.get('[data-testid="return-inspect"]').trigger('click')
+    await flushPromises()
+    const notice = wrapper.get('[data-testid="return-lldp-preview"]').text()
+    expect(notice).toContain('已有等价记录 2 条')
+    expect(notice).toContain('其中 2 条本次未核验原文')
+    await wrapper.get('[data-testid="return-submit"]').trigger('click')
+    await flushPromises()
+    expect(warning).toHaveBeenCalledWith(expect.stringContaining('其中 1 条本次未核验原文'))
+  })
+
   it('keeps failed and mislabeled previews from submitting or retrying unpinned', async () => {
     const wrong = { ...trusted, package_sha256: 'b'.repeat(64) }
     vi.mocked(api.inspectSitePackage).mockRejectedValueOnce(new ApiRequestError(
