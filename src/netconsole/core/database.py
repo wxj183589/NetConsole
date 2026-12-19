@@ -559,6 +559,24 @@ CREATE INDEX IF NOT EXISTS idx_trackside_switch_publications_scope
     ON trackside_switch_publications(site_id, device_uuid, generation DESC);
 """
 
+TRACKSIDE_FIT_AP_PUBLICATION_SCHEMA = """
+CREATE TABLE IF NOT EXISTS trackside_fit_ap_publications (
+    generation INTEGER PRIMARY KEY AUTOINCREMENT,
+    site_id TEXT NOT NULL,
+    device_uuid TEXT NOT NULL,
+    task_id TEXT NOT NULL,
+    session_id TEXT NOT NULL,
+    run_uuid TEXT NOT NULL UNIQUE,
+    state TEXT NOT NULL CHECK(state IN (
+        'admitted', 'published', 'superseded', 'failed', 'cancelled', 'site_changed'
+    )),
+    lldp_status TEXT NOT NULL DEFAULT '',
+    UNIQUE(site_id, device_uuid, task_id)
+);
+CREATE INDEX IF NOT EXISTS idx_trackside_fit_ap_publications_scope
+    ON trackside_fit_ap_publications(site_id, device_uuid, generation DESC);
+"""
+
 DEVICE_FACTS_SCHEMA = """
 CREATE TABLE IF NOT EXISTS device_facts (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -2707,11 +2725,14 @@ class Database:
         from contextlib import closing
 
         with closing(self.connect()) as conn:
-            if self._table_exists(conn, "trackside_switch_publications"):
+            if all(self._table_exists(conn, table) for table in (
+                "trackside_switch_publications", "trackside_fit_ap_publications",
+            )):
                 return
             with conn:
                 conn.execute("BEGIN IMMEDIATE")
                 _execute_sql_script_in_transaction(conn, TRACKSIDE_SWITCH_PUBLICATION_SCHEMA)
+                _execute_sql_script_in_transaction(conn, TRACKSIDE_FIT_AP_PUBLICATION_SCHEMA)
 
     def initialize(self, *, startup_policy: str = "default") -> None:
         if startup_policy not in {"default", "production_safe"}:
@@ -5487,6 +5508,7 @@ class Database:
             DEVICE_GROUPS_SCHEMA,
             COLLECT_RUNS_SCHEMA,
             TRACKSIDE_SWITCH_PUBLICATION_SCHEMA,
+            TRACKSIDE_FIT_AP_PUBLICATION_SCHEMA,
             DEVICE_FACTS_SCHEMA,
             DEVICE_INTERFACES_SCHEMA,
             DEVICE_OPTICAL_MODULES_SCHEMA,

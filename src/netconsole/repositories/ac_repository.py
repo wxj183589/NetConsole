@@ -6,6 +6,7 @@ from netconsole.core.settings import site_database_optical_rx_threshold
 import json
 import re
 import sqlite3
+from contextlib import nullcontext
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -1907,10 +1908,14 @@ class AcRepository:
         self.upsert_fit_ap_metadata({"ap_uuid": matches[0][0], **{aliases.get(key, key): value for key, value in values.items()}})
         return 1
 
-    def replace_fit_ap_optical(self, ac_device_uuid: str, rows: list[dict[str, object | None]]) -> None:
+    def replace_fit_ap_optical(
+        self, ac_device_uuid: str, rows: list[dict[str, object | None]],
+        *, transaction: sqlite3.Connection | None = None,
+    ) -> None:
         threshold_dbm = site_database_optical_rx_threshold(self.database.path)
         now = self._now()
-        with self.database.connect() as conn:
+        connection = self.database.connect() if transaction is None else nullcontext(transaction)
+        with connection as conn:
             current_rows = [
                 dict(row)
                 for row in conn.execute(
@@ -2025,7 +2030,8 @@ class AcRepository:
                     and _fit_ap_lldp_changed(previous, payload)
                 ):
                     self._append_resource_lldp_history(conn, payload)
-            conn.commit()
+            if transaction is None:
+                conn.commit()
 
     def list_fit_ap_optical(self, ac_device_uuid: str) -> list[dict[str, object | None]]:
         with self.database.connect_readonly() as conn:

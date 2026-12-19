@@ -232,6 +232,7 @@ class TracksideOpticalSessionResult:
     failures: list[dict[str, object]] = field(default_factory=list)
     fit_ap_resource_failed_count: int = 0
     switch_publications: list[dict[str, object]] = field(default_factory=list)
+    fit_ap_publications: list[dict[str, object]] = field(default_factory=list)
 
 
 ProgressCallback = Callable[..., None]
@@ -720,6 +721,16 @@ def collect_trackside_optical(
     repeated_switch_task = bool(switch_attempts) and all(
         attempt.session_id != session_id for attempt in switch_attempts.values()
     )
+    # Resource refresh already addresses every included H3C AC in this task.
+    # Reserve each of those ACs before either branch can issue device I/O.
+    ac_devices = _trackside_fit_ap_controllers(repository, ac_repository)
+    fit_publications = TracksideSwitchPublicationRepository(repository.database, stream="fit_ap_optical")
+    fit_attempts = fit_publications.admit(
+        site_name, [str(device.device_uuid or "") for device in ac_devices],
+        task_id or session_id, session_id,
+    )
+    fit_receipts: list[dict[str, object]] = []
+    fit_finished: set[str] = set()
     platform_concurrency_limit = min(
         fit_ap_optical_platform_concurrency_limit(),
         max(1, int(runtime_concurrency_limit or fit_ap_optical_platform_concurrency_limit())),
@@ -830,34 +841,49 @@ def collect_trackside_optical(
     def persist_fit_ap_result(result: object) -> object:
         rows = list(getattr(result, "optical_rows", []) or [])
         ac_device_uuid = str(getattr(result, "ac_device_uuid", "") or "")
-        if not ac_device_uuid or not rows:
-            return
+        attempt = fit_attempts.get(ac_device_uuid)
+        if attempt is None or attempt.session_id != session_id:
+            raise ValueError("FIT-AP result has no matching task admission")
+
+        def publish(conn) -> None:
+            ac_repository.replace_fit_ap_optical(ac_device_uuid, rows, transaction=conn)
+
+        cancelled = cancel_event.is_set() or (should_cancel is not None and should_cancel())
+        if cancelled:
+            cancel_event.set()
+        can_publish = not cancelled and any(str(row.get("status") or "").casefold() == "success" for row in rows)
+        state = "published" if can_publish else "cancelled" if cancelled else "failed"
         try:
             with persistence_lock:
-                ac_repository.replace_fit_ap_optical(ac_device_uuid, rows)
+                completed = fit_publications.finish(
+                    attempt, state=state,
+                    publish=publish if state == "published" else None,
+                    scope_is_current=scope_is_current,
+                )
         except Exception as exc:
             fit_ap_persistence_errors.append(
                 _persistence_error(
-                    "fit_ap_optical.persist",
-                    exc,
-                    repository.database.path,
-                    "fit_ap_optical_upsert",
-                    len(rows),
-                    persistence_started,
+                    "fit_ap_optical.persist", exc, repository.database.path,
+                    "fit_ap_optical_upsert", len(rows), persistence_started,
                 )
             )
-        # Keep only failures for the final task report; successful rows are
-        # already durable and no longer need to occupy the task heap.
-        if hasattr(result, "optical_rows"):
+            completed = fit_publications.finish(attempt, state="failed")
+        fit_finished.add(ac_device_uuid)
+        fit_receipts.append(completed.receipt())
+        # A parsed optical row or durable command receipt is not proof of
+        # business publication; do not count rejected rows as updated.
+        if completed.state != "published":
             failure_rows = [
-                row for row in rows
-                if str(row.get("status") or "").casefold() != "success"
-            ]
-            try:
-                return replace(result, optical_rows=failure_rows)
-            except TypeError:
-                result.optical_rows = failure_rows
-        return result
+                row for row in rows if str(row.get("status") or "").casefold() != "success"
+            ] if completed.state == "failed" else []
+            return replace(
+                result,
+                success=False, partial_success=False, optical_rows_updated=0, failed_aps=len(failure_rows),
+                error_message=f"FIT-AP 采集结果未发布（{completed.state}）", optical_rows=failure_rows,
+            )
+        return replace(result, optical_rows=[
+            row for row in rows if str(row.get("status") or "").casefold() != "success"
+        ])
 
     def collect_switch_branch() -> list[TracksideDeviceCollectionResult]:
         branch_results: list[TracksideDeviceCollectionResult] = []
@@ -954,6 +980,8 @@ def collect_trackside_optical(
             session_id=session_id,
             connection_semaphore=connection_semaphore,
             result_callback=persist_fit_ap_result,
+            controllers=[device for device in ac_devices
+                         if fit_attempts[str(device.device_uuid or "")].session_id == session_id],
         )
 
     stage("trackside_ap.switch.collect")
@@ -979,6 +1007,14 @@ def collect_trackside_optical(
         results = switch_future.result()
         fit_ap_results, fit_ap_total, fit_ap_skipped, fit_ap_resource_failures = fit_ap_future.result()
     progress_tracker.mark_fit_ap_branch_done()
+    for device_uuid, attempt in fit_attempts.items():
+        if device_uuid not in fit_finished:
+            if attempt.session_id == session_id:
+                attempt = fit_publications.finish(
+                    attempt, state="cancelled" if cancel_event.is_set() else "failed",
+                    scope_is_current=scope_is_current,
+                )
+            fit_receipts.append(attempt.receipt())
     persistence_errors = [*switch_persistence_errors, *fit_ap_persistence_errors]
     fit_ap_effective_concurrency = max(
         (int(getattr(result, "effective_concurrency", 0) or 0) for result in fit_ap_results),
@@ -1077,7 +1113,7 @@ def collect_trackside_optical(
     if not cancel_event.is_set() and (
         persistence_errors or any(
             observation["state"] in {"superseded", "site_changed"}
-            for observation in switch_receipts
+            for observation in [*switch_receipts, *fit_receipts]
         )
     ):
         # Do not let another subtask's success auto-synchronize stale rows.
@@ -1164,6 +1200,7 @@ def collect_trackside_optical(
         "switch_scope": switch_scope,
         "switch_scope_reason": switch_scope_reason,
         "switch_publications": switch_receipts,
+        "fit_ap_publications": fit_receipts,
         "persistence_errors": persistence_errors,
         "failure_reason_counts": failure_reason_counts,
         "failures": failures,
@@ -1229,6 +1266,7 @@ def collect_trackside_optical(
         failures=failures,
         fit_ap_resource_failed_count=len(fit_ap_resource_failures),
         switch_publications=switch_receipts,
+        fit_ap_publications=fit_receipts,
     )
 
 
@@ -1510,6 +1548,19 @@ def _fit_ap_result_round_summaries(results: list[object]) -> list[dict[str, obje
     return summaries
 
 
+def _trackside_fit_ap_controllers(repository: DeviceRepository, ac_repository: AcRepository) -> list[Device]:
+    summaries = {str(row.get("ac_device_uuid") or ""): row for row in ac_repository.list_ac_ap_summaries()}
+    return sorted(
+        [
+            device
+            for device in repository.list(vendor="H3C", work_scope_status="included")
+            if is_ac_device_type(device.device_type, vendor=device.device_vendor)
+            if not _is_excluded_device(device)
+        ],
+        key=lambda item: rank_ac_device_for_trackside(item, summaries.get(str(item.device_uuid or ""))),
+    )
+
+
 def _collect_fit_ap_optical_subtasks(
     repository: DeviceRepository,
     site_name: str,
@@ -1528,6 +1579,7 @@ def _collect_fit_ap_optical_subtasks(
     session_id: str | None = None,
     connection_semaphore: Semaphore | None = None,
     result_callback: Callable[[object], object | None] | None = None,
+    controllers: list[Device] | None = None,
 ):
     safe_platform_limit = max(
         1,
@@ -1539,16 +1591,7 @@ def _collect_fit_ap_optical_subtasks(
     skipped: list[TracksideSkippedTarget] = []
     failures: list[dict[str, object]] = []
     total = 0
-    summaries = {str(row.get("ac_device_uuid") or ""): row for row in ac_repository.list_ac_ap_summaries()}
-    ac_devices = sorted(
-        [
-            device
-            for device in repository.list(vendor="H3C", work_scope_status="included")
-            if is_ac_device_type(device.device_type, vendor=device.device_vendor)
-            if not _is_excluded_device(device)
-        ],
-        key=lambda item: rank_ac_device_for_trackside(item, summaries.get(str(item.device_uuid or ""))),
-    )
+    ac_devices = controllers if controllers is not None else _trackside_fit_ap_controllers(repository, ac_repository)
     ac_total = len(ac_devices)
     for ac_index, ac_device in enumerate(ac_devices, start=1):
         if cancel_event.is_set():

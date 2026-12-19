@@ -1,4 +1,4 @@
-"""Durable ordering of switch observations in a site's device database."""
+"""Durable ordering of trackside observation streams in a site database."""
 from __future__ import annotations
 
 import sqlite3
@@ -35,8 +35,12 @@ class SwitchPublication:
 
 
 class TracksideSwitchPublicationRepository:
-    def __init__(self, database: Database) -> None:
+    def __init__(self, database: Database, *, stream: str = "switch") -> None:
         self.database = database
+        self._table = {
+            "switch": "trackside_switch_publications",
+            "fit_ap_optical": "trackside_fit_ap_publications",
+        }[stream]
 
     def admit(
         self, site_id: str, device_ids: list[str], task_id: str, session_id: str,
@@ -51,14 +55,14 @@ class TracksideSwitchPublicationRepository:
             conn.execute("BEGIN IMMEDIATE")
             for device_uuid in sorted(set(device_ids)):
                 conn.execute(
-                    "INSERT INTO trackside_switch_publications"
+                    f"INSERT INTO {self._table}"
                     "(site_id, device_uuid, task_id, session_id, run_uuid, state) "
                     "VALUES (?, ?, ?, ?, ?, 'admitted') "
                     "ON CONFLICT(site_id, device_uuid, task_id) DO NOTHING",
                     (site_id, device_uuid, task_id, session_id, uuid4().hex),
                 )
                 row = conn.execute(
-                    "SELECT * FROM trackside_switch_publications "
+                    f"SELECT * FROM {self._table} "
                     "WHERE site_id=? AND device_uuid=? AND task_id=?",
                     (site_id, device_uuid, task_id),
                 ).fetchone()
@@ -69,14 +73,14 @@ class TracksideSwitchPublicationRepository:
 
     @staticmethod
     def invalidate_site_in_transaction(conn: sqlite3.Connection, site_id: str) -> None:
-        if conn.execute(
-            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='trackside_switch_publications'"
-        ).fetchone():
-            conn.execute(
-                "UPDATE trackside_switch_publications SET state='site_changed' "
-                "WHERE site_id=? AND state='admitted'",
-                (site_id,),
-            )
+        for table in ("trackside_switch_publications", "trackside_fit_ap_publications"):
+            if conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (table,),
+            ).fetchone():
+                conn.execute(
+                    f"UPDATE {table} SET state='site_changed' WHERE site_id=? AND state='admitted'",
+                    (site_id,),
+                )
 
     def finish(
         self,
@@ -94,7 +98,7 @@ class TracksideSwitchPublicationRepository:
         with closing(self.database.connect()) as conn, conn:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
-                "SELECT * FROM trackside_switch_publications WHERE generation=?",
+                f"SELECT * FROM {self._table} WHERE generation=?",
                 (attempt.generation,),
             ).fetchone()
             if row is None or any(row[k] != getattr(attempt, k) for k in
@@ -103,7 +107,7 @@ class TracksideSwitchPublicationRepository:
             if row["state"] != "admitted":
                 return SwitchPublication(**dict(row))
             latest = conn.execute(
-                "SELECT generation FROM trackside_switch_publications "
+                f"SELECT generation FROM {self._table} "
                 "WHERE site_id=? AND device_uuid=? ORDER BY generation DESC LIMIT 1",
                 (attempt.site_id, attempt.device_uuid),
             ).fetchone()
@@ -114,11 +118,11 @@ class TracksideSwitchPublicationRepository:
             elif publish is not None:
                 publish(conn)
             conn.execute(
-                "UPDATE trackside_switch_publications SET state=?, lldp_status=? WHERE generation=?",
+                f"UPDATE {self._table} SET state=?, lldp_status=? WHERE generation=?",
                 (state, lldp_status, attempt.generation),
             )
             updated = conn.execute(
-                "SELECT * FROM trackside_switch_publications WHERE generation=?",
+                f"SELECT * FROM {self._table} WHERE generation=?",
                 (attempt.generation,),
             ).fetchone()
         return SwitchPublication(**dict(updated))
