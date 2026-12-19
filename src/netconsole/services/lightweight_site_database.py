@@ -234,6 +234,10 @@ def merge_engineering(
                     elif table == "rail_ap_design_association" and changes <= {"review_required", "updated_at"}:
                         continue
                     elif migration and table == "devices" and keys == ("id",) and local["device_uuid"] and row["device_uuid"]:
+                        # A no-op save only advances updated_at. Exact equality
+                        # of every other field (including UUID) needs no write.
+                        if changes == {"updated_at"}:
+                            continue
                         # Device group/FK references and the integer key belong
                         # to this database. A shared number is not a shared device.
                         different = str(local["device_uuid"]).casefold() != str(row["device_uuid"]).casefold()

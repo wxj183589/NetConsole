@@ -395,6 +395,115 @@ def test_roundtrip_lightweight_reexport_keeps_authority_and_blocks_ambiguous_edi
     assert _tree_signature(third) == third_before
 
 
+
+@pytest.mark.skipif(os.name != "posix", reason="Desktop fixture uses local Linux worker processes")
+def test_unchanged_device_resave_does_not_block_lightweight_addition_or_local_ap_history(tmp_path, monkeypatch):
+    from datetime import datetime, timedelta
+    from netconsole.repositories.ac_repository import AcRepository
+    from netconsole.repositories import device_repository
+
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    monkeypatch.setenv("NETCONSOLE_STORAGE_MODE", "persistent")
+    monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
+    monkeypatch.setattr("netconsole.backend.api.main.find_iperf_tool", lambda *_: None)
+    host_root, receiver_root = tmp_path / "host", tmp_path / "receiver"
+    with _client(host_root) as host, _client(receiver_root) as receiver:
+        host_paths, receiver_paths = host.app.state.paths, receiver.app.state.paths
+        _make_site(host, SITE)
+        _switch(host, SITE)
+        group = _group(host, "Shared TEST equipment")
+        device = _device(host, "Original TEST inventory", "198.51.100.80", group)
+        ctl = _call(host, "POST", f"{DEVICES}/devices", 201, json={
+            "name": "TEST controller", "primary_address": "192.0.2.81", "group_id": group,
+            "device_vendor": "H3C", "device_type": "AC",
+        })["device"]
+        initial = host_root / "initial.zip"
+        _export(host, initial)
+        _receive(receiver, _deliver(initial, receiver_root / "inbox"), first=True)
+        _switch(receiver, SITE)
+        ap_repo = AcRepository(Database(receiver_paths.site_db_path(SITE)))
+        ap = {"ap_name": "Receiver-only AP", "ap_mac": "0200-0000-ab01", "serial_number": "D26-LOCAL-AP",
+              "lldp_local_interface": "GE1/0/1", "lldp_neighbor_name": "TEST switch",
+              "lldp_neighbor_mac": "02:00:00:00:ab:02", "lldp_neighbor_interface": "GE1/0/8"}
+        ap_uuid = ap_repo.upsert_fit_ap_resource(ctl["device_uuid"], ap)["ap_uuid"]
+        ap_repo.upsert_fit_ap_resource(ctl["device_uuid"], {**ap, "lldp_neighbor_interface": "GE1/0/9"})
+        lldp_path = f"/api/ac-management/aps/{ap_uuid}/history/lldp"
+        scope = {"expected_site_id": SITE}
+        old_history = _call(receiver, "GET", lldp_path, params=scope)
+        assert old_history["total"] == 1
+        raw = receiver_paths.site_dir(SITE) / "files/ap-local/raw/local-observation.log"
+        raw.parent.mkdir(parents=True)
+        raw.write_bytes(b"synthetic receiver-only AP observation")
+        raw_sha = _sha(raw)
+
+        def device_record(paths):
+            with closing(Database(paths.site_db_path(SITE)).connect_readonly()) as db:
+                db.row_factory = sqlite3.Row
+                return dict(db.execute("SELECT * FROM devices WHERE device_uuid=?", (device["device_uuid"],)).fetchone())
+
+        old_target = device_record(receiver_paths)
+        old_source = device_record(host_paths)
+        later = datetime.fromisoformat(old_source["updated_at"]) + timedelta(seconds=10)
+
+        class Later(datetime):
+            @classmethod
+            def now(cls, tz=None):
+                return later if tz is None else later.astimezone(tz)
+
+        with monkeypatch.context() as clock:
+            clock.setattr(device_repository, "datetime", Later)
+            _device(host, "Original TEST inventory", "198.51.100.80", group, update_uuid=device["device_uuid"])
+        new_source = device_record(host_paths)
+        assert {key for key in old_source if old_source[key] != new_source[key]} == {"updated_at"}
+        added = _device(host, "New legitimate device", "198.51.100.83", group)
+        revised = host_root / "revised.zip"
+        _export(host, revised)
+        received = _deliver(revised, receiver_root / "inbox")
+        preview = _inspect(receiver, received)
+        assert preview["can_import"], preview["engineering_merge"]["conflicts"]
+        assert preview["engineering_merge"]["inserts"] == 1
+        assert preview["engineering_merge"]["updates"] == 0
+        result = _receive(receiver, received, token=preview["engineering_merge"]["preview_token"])["result"]
+        assert result["engineering_merge"]["inserts"] == 1 and result["engineering_merge"]["updates"] == 0
+        assert _asset(_inventory(receiver_paths), added["device_uuid"])["name"] == "New legitimate device"
+        assert device_record(receiver_paths) == old_target
+        assert _call(receiver, "GET", lldp_path, params=scope) == old_history
+        assert _sha(raw) == raw_sha
+        assert ap_repo.list_fit_ap_resources(ctl["device_uuid"])[0]["ap_uuid"] == ap_uuid
+
+        accepted_state = _business_fingerprint(receiver_paths)
+        repeated = _inspect(receiver, received)
+        assert repeated["can_import"] and repeated["engineering_merge"]["inserts"] == repeated["engineering_merge"]["updates"] == 0
+        replay = _receive(receiver, received, token=repeated["engineering_merge"]["preview_token"])["result"]
+        assert replay["engineering_merge"]["inserts"] == replay["engineering_merge"]["updates"] == 0
+        assert _business_fingerprint(receiver_paths) == accepted_state
+
+        with monkeypatch.context() as clock:
+            clock.setattr(device_repository, "datetime", Later)
+            _device(host, "Actually changed inventory name", "198.51.100.80", group, update_uuid=device["device_uuid"])
+        changed_source = device_record(host_paths)
+        assert {key for key in new_source if new_source[key] != changed_source[key]} == {"name"}
+        blocked_device = _device(host, "Blocked candidate device", "198.51.100.84", group)
+        blocked_package = host_root / "real-change.zip"
+        _export(host, blocked_package)
+        blocked = _deliver(blocked_package, receiver_root / "inbox")
+        protected = _business_fingerprint(receiver_paths)
+        blocked_preview = _inspect(receiver, blocked)
+        assert not blocked_preview["can_import"] and blocked_preview["engineering_merge"]["inserts"] == 1
+        assert blocked_preview["engineering_merge"]["device_conflict_counts"] == {"DEVICE_STABLE_UUID_CONTENT_CONFLICT": 1}
+        failure = _receive(receiver, blocked, token=blocked_preview["engineering_merge"]["preview_token"], expected="FAILED")
+        for diagnostic in (blocked_preview["engineering_merge"]["conflicts"], failure):
+            serialized = json.dumps(diagnostic, ensure_ascii=False)
+            assert "资料内容不同" in serialized
+            assert all(detail not in serialized for detail in (
+                "Actually changed inventory name", "Original TEST inventory", "198.51.100.80", device["device_uuid"],
+            ))
+        assert _business_fingerprint(receiver_paths) == protected
+        assert blocked_device["device_uuid"] not in {row["device_uuid"] for row in _inventory(receiver_paths)}
+        assert _call(receiver, "GET", lldp_path, params=scope) == old_history and _sha(raw) == raw_sha
+
+
 def _all_names(rows):
     return {row["name"] for row in rows}
 
