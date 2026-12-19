@@ -220,3 +220,44 @@ except TimeoutError:
     result = child.stdout.strip()
     assert result in {"acquired", "busy"}, (result, child.stderr)
     return result
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+def test_ref_only_checkpoint_closes_the_owned_connection(tmp_path: Path, monkeypatch: pytest.MonkeyPatch, interrupt: bool):
+    db = tmp_path / "checkpoint.db"
+    original_connect = sqlite3.connect
+    initial = original_connect(db)
+    try:
+        assert initial.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        initial.execute("CREATE TABLE fixture (id INTEGER)")
+        initial.commit()
+    finally:
+        initial.close()
+
+    opened = []
+
+    class ObservedConnection(sqlite3.Connection):
+        def execute(self, sql, parameters=(), /):
+            if interrupt and sql == "PRAGMA wal_checkpoint(TRUNCATE)":
+                raise sqlite3.OperationalError("fixture checkpoint interrupted")
+            return super().execute(sql, parameters)
+
+    def tracked_connect(path, **kwargs):
+        assert path == db
+        connection = original_connect(path, factory=ObservedConnection, **kwargs)
+        opened.append(connection)
+        return connection
+
+    monkeypatch.setattr(ref_only.sqlite3, "connect", tracked_connect)
+    try:
+        if interrupt:
+            with pytest.raises(sqlite3.OperationalError, match="fixture checkpoint interrupted"):
+                ref_only._checkpoint_wal(db)
+        else:
+            ref_only._checkpoint_wal(db)
+        assert len(opened) == 1
+        with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+            opened[0].execute("SELECT 1")
+    finally:
+        for connection in opened:
+            connection.close()
