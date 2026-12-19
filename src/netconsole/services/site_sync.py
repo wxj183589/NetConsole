@@ -514,6 +514,10 @@ class SiteSyncService:
                     "回传包仍有未处理冲突，请先在预检页面选择处理方式",
                 )
 
+            if not raw_only:
+                changes = _chosen_database_updates(database_plan, resolution_map)
+                with closing(connect_sqlite(devices_local)) as db:
+                    _require_ap_serial_resolutions(db, database_plan, changes)
             if verify_scope:
                 verify_scope()
             if check_cancel:
@@ -1171,20 +1175,22 @@ def _rail_engineering_snapshot(connection: sqlite3.Connection, ap_uuid: str) -> 
     return {key: row[key] for key in row.keys() if key != "id"} if row else {}
 
 
+def _raise_ap_serial_identity_conflict(*, chosen: bool = False) -> None:
+    _raise(
+        "SITE_IMPORT_AP_SERIAL_IDENTITY_CONFLICT",
+        "所选 FIT-AP 序列号已属于另一设备，请重新选择或仅导入原始采集数据。"
+        if chosen else "FIT-AP 序列号对应不同设备身份，不能自动合并；可仅导入原始采集数据。",
+    )
+
+
 def _require_resolvable_database_plan(plan: DatabaseMergePlan) -> None:
     if any(not conflict.resolvable for conflict in plan.conflicts):
-        _raise(
-            "SITE_IMPORT_AP_SERIAL_IDENTITY_CONFLICT",
-            "FIT-AP 序列号对应不同设备身份，不能自动合并；可仅导入原始采集数据。",
-        )
+        _raise_ap_serial_identity_conflict()
 
 
-def _apply_database_plan(
-    local: Path,
-    plan: DatabaseMergePlan,
-    resolutions: dict[str, dict[str, object]],
-) -> dict[str, int]:
-    _require_resolvable_database_plan(plan)
+def _chosen_database_updates(
+    plan: DatabaseMergePlan, resolutions: dict[str, dict[str, object]],
+) -> dict[tuple[str, str], dict[str, object]]:
     actions_by_entity: dict[tuple[str, str], dict[str, object]] = {}
     for conflict in plan.conflicts:
         resolution = resolutions.get(conflict.conflict_id, {})
@@ -1200,6 +1206,67 @@ def _apply_database_plan(
             conflict.field
         ] = value
 
+    return actions_by_entity
+
+
+def _require_ap_serial_resolutions(
+    connection: sqlite3.Connection,
+    plan: DatabaseMergePlan,
+    chosen: dict[tuple[str, str], dict[str, object]],
+) -> None:
+    serial_choices = [
+        (entity_id, values["serial_number"])
+        for (table, entity_id), values in chosen.items()
+        if table == "ap_entities" and "__entity__" not in values and "serial_number" in values
+    ]
+    if not serial_choices:
+        return
+    keys = {
+        owner: fit_ap_serial_identity_key(serial)
+        for owner, serial in connection.execute("SELECT ap_uuid, serial_number FROM ap_entities")
+    }
+    owners: dict[str, set[str]] = {}
+    for owner, key in keys.items():
+        if key:
+            owners.setdefault(key, set()).add(owner)
+
+    def assign(owner: str, serial: object, *, check: bool) -> None:
+        serial_key = fit_ap_serial_identity_key(serial)
+        if check and serial_key and owners.get(serial_key, set()) - {owner}:
+            _raise_ap_serial_identity_conflict(chosen=True)
+        previous = keys.get(owner)
+        if previous:
+            owners[previous].discard(owner)
+        keys[owner] = serial_key
+        if serial_key:
+            owners.setdefault(serial_key, set()).add(owner)
+
+    # The SQLite index checks each write immediately. Project ordinary plan
+    # actions first, then check chosen serials in their application order.
+    for action in plan.actions:
+        if action.table != "ap_entities":
+            continue
+        owner = str(action.key_values[0])
+        if action.insert_values is not None:
+            assign(owner, action.insert_values.get("serial_number"), check=False)
+        if "serial_number" in action.update_values and owner in keys:
+            assign(owner, action.update_values["serial_number"], check=False)
+    for owner, serial in serial_choices:
+        if owner not in keys:
+            continue
+        if serial is not None and not isinstance(serial, str):
+            _raise("SITE_IMPORT_AP_SERIAL_INVALID", "FIT-AP 序列号必须是文本或空值。")
+        assign(owner, serial, check=True)
+
+
+def _apply_database_plan(
+    local: Path,
+    plan: DatabaseMergePlan,
+    resolutions: dict[str, dict[str, object]],
+) -> dict[str, int]:
+    _require_resolvable_database_plan(plan)
+    actions_by_entity = _chosen_database_updates(plan, resolutions)
+
     from netconsole.repositories.rail_device_engineering_repository import save_device_engineering
 
     inserted = 0
@@ -1208,6 +1275,7 @@ def _apply_database_plan(
         connection.row_factory = sqlite3.Row
         connection.execute("BEGIN IMMEDIATE")
         try:
+            _require_ap_serial_resolutions(connection, plan, actions_by_entity)
             # Materialize legacy rows only when a merge needs to update their rail-owned projection.
             rail_keys = {action.key_values[0] for action in plan.actions if action.table == "rail_ap_engineering" and action.update_values}
             rail_keys.update(key for (table, key), values in actions_by_entity.items() if table == "rail_ap_engineering" and "__entity__" not in values)

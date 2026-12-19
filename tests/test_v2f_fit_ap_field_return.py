@@ -145,12 +145,13 @@ def _audit_workers(client, owner, worker_processes, monkeypatch):
 
 
 @pytest.mark.skipif(os.name != "posix", reason="cloud Desktop child Worker")
-@pytest.mark.parametrize("scenario", ["different-serial", "same-serial", "changed-serial"])
+@pytest.mark.parametrize("scenario", ["different-serial", "same-serial", "changed-serial", "resolved-serial"])
 def test_issued_field_package_and_return_roundtrip_reads_new_fit_ap_with_same_name_address_int_isolated(
     tmp_path, monkeypatch, scenario,
 ):
     same_serial = scenario == "same-serial"
-    changed_serial = scenario == "changed-serial"
+    resolved_serial = scenario == "resolved-serial"
+    changed_serial = scenario == "changed-serial" or resolved_serial
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
     monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
     monkeypatch.setenv("NETCONSOLE_STORAGE_MODE", "persistent")
@@ -230,6 +231,13 @@ def test_issued_field_package_and_return_roundtrip_reads_new_fit_ap_with_same_na
         _device(host, "Independent same IP", AP_IP, _group(host, "Independent TEST"))
         other_before = _scope_hash(host_paths, OTHER)
         _switch(host, SITE)
+        if resolved_serial:
+            with closing(Database(host_paths.site_db_path(SITE)).connect()) as db:
+                assert db.execute(
+                    "UPDATE ap_entities SET serial_number = ? WHERE ap_uuid = ?",
+                    ("F19-LOCAL-SERIAL", existing_uuid),
+                ).rowcount == 1
+                db.commit()
         host_before = _scope_hash(host_paths)
 
         raw_rel = Path("files/fit-ap/raw/synthetic-sample.txt")
@@ -273,6 +281,38 @@ def test_issued_field_package_and_return_roundtrip_reads_new_fit_ap_with_same_na
 
         planned = _call(host, "POST", f"{SITES}/import/inspect", json=params)
         assert planned["target_site_id"] == SITE and planned["site_identity_match"]
+        if resolved_serial:
+            conflict, = planned["conflicts"]
+            assert (conflict["entity_id"], conflict["field"]) == (existing_uuid, "serial_number")
+            assert conflict.get("resolvable", True)
+            assert conflict["local_value"] == "F19-LOCAL-SERIAL"
+            assert conflict["returned_value"] == "f19-serial-host"
+            collector_before = _scope_hash(station_paths)
+            payload = {"package_path": str(host_inbox), "site_id": SITE, "return_authority": authority}
+            target_raw = host_paths.site_dir(SITE) / raw_rel
+            for item in ({"choice": "returned"}, {"choice": "manual", "manual_value": " Ｆ１９-SERIAL-HOST "}):
+                submit = _call(host, "POST", f"{SITES}/import", 202, json=payload | {
+                    "conflict_resolutions": [{"conflict_id": conflict["conflict_id"], **item}],
+                })
+                failed = _wait(host, submit, expected="FAILED")
+                assert "FIT-AP 序列号" in str(failed) and "UNIQUE constraint" not in str(failed)
+                assert workers[-1][1]["job_id"] == submit["task_id"]
+                assert workers[-1][2].pid != os.getpid()
+                assert not target_raw.exists()
+                assert _scope_hash(host_paths) == host_before and _scope_hash(host_paths, OTHER) == other_before
+                assert _scope_hash(station_paths) == collector_before and _sha(host_inbox) == returned_sha
+            raw = _call(host, "POST", f"{SITES}/import", 202, json=payload | {"raw_only": True})
+            assert _wait(host, raw)["result"]["new_files"] >= 1
+            assert target_raw.read_bytes() == raw_sample and _sha(host_paths.site_db_path(SITE)) == host_before[0]
+            keep = _call(host, "POST", f"{SITES}/import", 202, json=payload | {
+                "conflict_resolutions": [{"conflict_id": conflict["conflict_id"], "choice": "local"}],
+            })
+            assert _wait(host, keep)["result"]["new_records"] >= 3
+            with closing(Database(host_paths.site_db_path(SITE)).connect_readonly()) as host_db:
+                assert host_db.execute("SELECT serial_number FROM ap_entities WHERE ap_uuid=?", (existing_uuid,)).fetchone()[0] == "F19-LOCAL-SERIAL"
+                assert host_db.execute("SELECT serial_number FROM ap_entities WHERE ap_uuid=?", (local["uuid"],)).fetchone()[0] == local["serial"]
+            assert target_raw.read_bytes() == raw_sample
+            return
         if same_serial or changed_serial:
             conflict, = planned["conflicts"]
             assert planned["conflict_count"] == 1
@@ -425,7 +465,8 @@ def test_ap_serial_key_is_derived_not_an_independent_return_conflict(tmp_path, l
 
 
 
-def test_return_plan_does_not_block_owner_changing_earlier_in_same_plan(tmp_path):
+@pytest.mark.parametrize("explicit_choice", [False, True], ids=["automatic", "returned-choice"])
+def test_return_plan_does_not_block_owner_changing_earlier_in_same_plan(tmp_path, explicit_choice):
     local, base, returned = [tmp_path / f"{role}.db" for role in ("host", "baseline", "returned")]
     # Existing merge order applies the first UUID before the second UUID.
     first, second = "11111111-1111-4111-8111-111111111120", "22222222-2222-4222-8222-222222222120"
@@ -433,6 +474,8 @@ def test_return_plan_does_not_block_owner_changing_earlier_in_same_plan(tmp_path
         db = Database(path)
         db.initialize()
         serials = ("RELEASED", "AVAILABLE-NOW") if path == returned else ("AVAILABLE-NOW", "KEEP")
+        if explicit_choice and path == local:
+            serials = ("AVAILABLE-NOW", "LOCAL-EDIT")
         with closing(db.connect()) as conn:
             conn.executemany(
                 "INSERT INTO ap_entities(ap_uuid, site_id, serial_number, created_at, updated_at) "
@@ -441,8 +484,14 @@ def test_return_plan_does_not_block_owner_changing_earlier_in_same_plan(tmp_path
             )
             conn.commit()
     plan = _plan_database_merge(local, base, returned)
-    assert not plan.conflicts
-    assert _apply_database_plan(local, plan, {})["updated_records"] == 2
+    choices = {}
+    if explicit_choice:
+        [conflict] = plan.conflicts
+        assert conflict.field == "serial_number" and conflict.resolvable
+        choices[conflict.conflict_id] = {"choice": "returned"}
+    else:
+        assert not plan.conflicts
+    assert _apply_database_plan(local, plan, choices)["updated_records"] == 2
     with closing(Database(local).connect_readonly()) as db:
         actual = db.execute("SELECT ap_uuid, serial_identity_key FROM ap_entities ORDER BY ap_uuid").fetchall()
     assert [tuple(row) for row in actual] == [(first, "released"), (second, "available-now")]
