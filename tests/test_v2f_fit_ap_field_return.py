@@ -306,6 +306,15 @@ def test_issued_field_package_and_return_roundtrip_reads_new_fit_ap_with_same_na
         assert _scope_hash(host_paths) == host_before and _scope_hash(host_paths, OTHER) == other_before
 
         planned = _call(host, "POST", f"{SITES}/import/inspect", json=params)
+        if scenario == "lldp-history":
+            raw_evidence = Path(f"files/rail_transit/trackside_ap/raw/ac/{station1['collect_run']}/{ac1['device_uuid']}.log")
+            original_raw = (station_paths.site_dir(SITE) / raw_evidence).read_bytes()
+            canonical_raw = host_paths.site_dir(SITE) / raw_evidence
+            archived_raw = host_paths.site_dir(SITE) / "files/local-diagnostics/copied-ac-observation.log"
+            archived_raw.parent.mkdir(parents=True)
+            archived_raw.write_bytes(original_raw)
+            assert not canonical_raw.exists()
+            with_copy = _call(host, "POST", f"{SITES}/import/inspect", json=params)
         assert planned["target_site_id"] == SITE and planned["site_identity_match"]
         if lldp_history:
             unpinned = _call(host, "POST", f"{SITES}/import/inspect", json={
@@ -392,6 +401,12 @@ def test_issued_field_package_and_return_roundtrip_reads_new_fit_ap_with_same_na
                 "imported": 0, "already_present": 0, "skipped": 2, "reason": "raw_only",
             }
         first = _publish(host, host_inbox, authority=authority)
+        if scenario == "lldp-history":
+            assert with_copy["lldp_history"]["admitted"] == 1
+            assert with_copy["new_files"] == planned["new_files"]
+            assert with_copy["duplicate_files"] == planned["duplicate_files"]
+            assert first["new_files"] == with_copy["new_files"]
+            assert canonical_raw.read_bytes() == archived_raw.read_bytes() == original_raw
         if lldp_history:
             assert first["lldp_history"] == {
                 "imported": admitted_lldp_count, "already_present": 0, "skipped": 2 if scenario == "lldp-tied" else 0,

@@ -407,10 +407,13 @@ class SiteSyncService:
         entries = [
             item for item in manifest.get("file_entries", []) if isinstance(item, dict)
         ]
-        duplicate_files = sum(
-            1 for item in entries if str(item.get("sha256") or "") in file_hashes
-        )
-        new_files = len(entries) - duplicate_files
+        required_lldp_raw = _required_return_lldp_raw(database_plan)
+        pending_files = [
+            item for item in entries
+            if not _return_file_is_duplicate(target.root_path, item, file_hashes, required_lldp_raw)
+        ]
+        duplicate_files = len(entries) - len(pending_files)
+        new_files = len(pending_files)
         conflicts = [item.to_public() for item in database_plan.conflicts]
         conflicts.extend(task_preview["conflicts"])
         local_metadata = self._read_metadata(target.root_path)
@@ -418,8 +421,7 @@ class SiteSyncService:
         local_revision = int(local_metadata.get("revision") or 1)
         estimated_bytes = sum(
             int(item.get("size_bytes") or 0)
-            for item in entries
-            if str(item.get("sha256") or "") not in file_hashes
+            for item in pending_files
         )
         return {
             "package_type": COLLECTION_RETURN,
@@ -595,6 +597,7 @@ class SiteSyncService:
                     archived_files,
                     sync_journal=journal,
                     raw_only=raw_only,
+                    required_lldp_raw=_required_return_lldp_raw(database_plan),
                     staged_asset_phase=staged_asset_phase,
                 )
                 database_result = {
@@ -774,6 +777,7 @@ class SiteSyncService:
         *,
         sync_journal: Path,
         raw_only: bool,
+        required_lldp_raw: dict[str, str],
         staged_asset_phase: bool = False,
     ) -> dict[str, int]:
         existing_by_hash = {
@@ -791,7 +795,7 @@ class SiteSyncService:
             if not isinstance(entry, dict):
                 continue
             digest = str(entry.get("sha256") or "")
-            if digest in existing_by_hash:
+            if _return_file_is_duplicate(site_root, entry, existing_by_hash, required_lldp_raw):
                 duplicates += 1
                 continue
             relative = _safe_relative(str(entry.get("relative_path") or ""))
@@ -1369,13 +1373,36 @@ def _apply_return_lldp_batch(connection: sqlite3.Connection, actions: tuple[Merg
     return len(actions)
 
 
+def _required_return_lldp_raw(plan: DatabaseMergePlan) -> dict[str, str]:
+    return {
+        str((action.insert_values or {}).get("raw_log_path") or ""): action.raw_sha256
+        for action in plan.lldp.actions if action.raw_sha256 is not None
+    }
+
+
+def _return_lldp_raw_matches(site_root: Path, relative_path: str, digest: str) -> bool:
+    relative = _safe_relative(relative_path)
+    raw = site_root / relative
+    return raw.resolve() == site_root.resolve() / relative and raw.is_file() and _sha256(raw) == digest
+
+
+def _return_file_is_duplicate(
+    site_root: Path, entry: dict, existing_hashes: set[str] | dict[str, Path],
+    required_lldp_raw: dict[str, str],
+) -> bool:
+    digest = str(entry.get("sha256") or "")
+    if digest not in existing_hashes:
+        return False
+    relative = str(entry.get("relative_path") or "")
+    if required_lldp_raw.get(relative) != digest:
+        return True
+    # An identical copy elsewhere cannot satisfy this history row's locator.
+    return _return_lldp_raw_matches(site_root, relative, digest)
+
+
 def _require_returned_lldp_raw(site_root: Path, plan: DatabaseMergePlan) -> None:
-    for action in plan.actions:
-        if action.raw_sha256 is None:
-            continue
-        relative = _safe_relative(str((action.insert_values or {}).get("raw_log_path") or ""))
-        raw = site_root / relative
-        if raw.resolve() != site_root.resolve() / relative or not raw.is_file() or _sha256(raw) != action.raw_sha256:
+    for relative, digest in _required_return_lldp_raw(plan).items():
+        if not _return_lldp_raw_matches(site_root, relative, digest):
             _raise("SITE_IMPORT_LLDP_EVIDENCE_CONFLICT", "回传 LLDP 原文未按证据路径核验，未合并历史。")
 
 
