@@ -6,10 +6,13 @@ import json
 import os
 import re
 import socket
+import stat
 import sys
 import threading
+from contextlib import nullcontext
 from time import monotonic, perf_counter
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Callable, TextIO
 from urllib.parse import urlsplit
 
@@ -22,13 +25,19 @@ from uvicorn.protocols.websockets.websockets_sansio_impl import WebSocketsSansIO
 from websockets.exceptions import InvalidState
 from websockets.protocol import State
 
-from netconsole.backend.api.main import ActiveSiteStartupError, DESKTOP_SESSION_HEADER, create_app
+from netconsole.backend.api.main import (
+    DESKTOP_SESSION_HEADER,
+    ActiveSiteStartupError,
+    DesktopSessionMiddleware,
+    create_app,
+)
 from netconsole.core.backend_instance_lock import BackendInstanceLock
 from netconsole.core.paths import PathResolver
 from netconsole.core.performance_profiling import begin_request_profile, end_request_profile
 from netconsole.core.runtime_environment import (
     is_packaged_runtime,
     prepare_startup_environment,
+    repository_workspace_root,
 )
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.storage_manifest import (
@@ -37,7 +46,11 @@ from netconsole.core.storage_manifest import (
 )
 from netconsole.core.runtime_profile import read_host_environment_profile
 from netconsole.core.startup_detailed_profile import startup_profile
-from netconsole.services.v2_product_repository import product_repository_is_requested
+from netconsole.core.test_storage import safe_path
+from netconsole.services.v2_product_repository import (
+    product_reader_from_environment,
+    product_repository_is_requested,
+)
 
 
 _SESSION_TOKEN_RE = re.compile(r"^[A-Za-z0-9_-]{32,256}$")
@@ -127,6 +140,7 @@ class ElectronRuntimeOptions:
     renderer_origin: str | None = None
     development: bool = False
     allow_production_write: bool = False
+    v2_repository_replay: bool = False
 
 
 @dataclass(frozen=True)
@@ -142,9 +156,12 @@ def parse_options(argv: list[str] | None = None) -> ElectronRuntimeOptions:
     parser.add_argument("--renderer-origin", type=_loopback_http_origin)
     parser.add_argument("--dev-mode", action="store_true")
     parser.add_argument("--allow-production-write", action="store_true")
+    parser.add_argument("--v2-repository-replay", action="store_true")
     values = parser.parse_args(argv)
     if values.dev_mode and is_packaged_runtime():
         parser.error("development mode is unavailable in packaged runtime")
+    if values.v2_repository_replay and (not values.dev_mode or values.allow_production_write or values.renderer_origin):
+        parser.error("V2 repository replay requires standalone development with no renderer or production writes")
     if values.allow_production_write:
         import os
 
@@ -155,6 +172,7 @@ def parse_options(argv: list[str] | None = None) -> ElectronRuntimeOptions:
         values.renderer_origin,
         values.dev_mode,
         values.allow_production_write,
+        values.v2_repository_replay,
     )
 
 
@@ -249,6 +267,53 @@ def _emit_startup_sql_profile(profile, started_at: float, status: str) -> None:
     print(json.dumps(payload, separators=(",", ":")), flush=True)
 
 
+def _build_v2_repository_replay(session_token: str) -> FastAPI:
+    """Bind only pinned repository metadata; do not instantiate product services."""
+    from netconsole.backend.api.v2_product_repository_router import repository
+
+    if (
+        os.name != "posix"
+        or os.environ.get("NETCONSOLE_RUNTIME_MODE") != "test"
+        or os.environ.get("NETCONSOLE_STORAGE_MODE") != "isolated_test"
+        or os.environ.get("NETCONSOLE_COLLECTION_MODE") != "disabled"
+        or os.environ.get("NETCONSOLE_ALLOW_PRODUCTION_WRITE") != "0"
+        or os.environ.get("NETCONSOLE_DEV_REAL_DATA") == "1"
+        or any(key in os.environ for key in ("NETCONSOLE_V2_H3C_CAPTURE_ROOT", "NETCONSOLE_V2_H3C_SITE_KEY"))
+    ):
+        raise ValueError("V2 repository replay requires explicitly isolated TEST storage with collection disabled")
+    active = Path(os.environ.get("NETCONSOLE_DATA_ROOT", ""))
+    repo = Path(os.environ.get("NETCONSOLE_V2_REPOSITORY_ROOT", ""))
+    base = safe_path(repository_workspace_root() / "test-data" / "NetConsole" / "_runs")
+    if (
+        not active.is_absolute() or not repo.is_absolute()
+        or safe_path(active) != active or safe_path(repo) != repo
+        or not active.is_relative_to(base) or len(active.relative_to(base).parts) != 3
+        or repo != active.parent / "v2-shadow"
+    ):
+        raise ValueError("V2 repository replay requires independent roots in the same TEST run")
+    for directory in (active.parent, active, repo):
+        info = directory.lstat()
+        if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or info.st_mode & 0o077:
+            raise ValueError("V2 repository replay requires owner-only directories")
+    if any(active.iterdir()):
+        raise ValueError("V2 repository replay requires a fresh empty active DataRoot")
+
+    paths = PathResolver(data_root=active)
+    reader = product_reader_from_environment(RuntimeMode.TEST, paths)
+    if reader is None:
+        raise ValueError("V2 repository replay requires the enrolled repository")
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
+    app.state.v2_repository_reader = reader
+    app.add_api_route("/api/v2/sites/{site_uuid}/repository", repository, methods=["GET"])
+    app.add_middleware(DesktopSessionMiddleware, token=session_token)
+
+    @app.get("/api/health")
+    def replay_health() -> dict[str, str]:
+        return {"status": "ok", "runtime": "v2_repository_replay"}
+
+    return app
+
+
 def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
     options = parse_options(argv)
     control_stream = stdin or sys.stdin
@@ -259,35 +324,44 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
     try:
         # DESKTOP does not assemble the isolated V2 repository. Reject its settings
         # before path resolution, storage recovery, the instance lock, or binding.
-        if product_repository_is_requested():
+        if not options.v2_repository_replay and product_repository_is_requested():
             raise ValueError("V2 repository settings require the isolated TEST backend, not Electron Desktop")
-        _emit_startup_stage("paths_resolving", started_at)
-        paths = PathResolver()
-        if hasattr(paths, "data_root"):
-            data_environment(paths.data_root)
-        _emit_startup_stage("paths_resolved", started_at)
-        _log_host_environment_summary(paths)
-        _emit_startup_stage("instance_lock_acquiring", started_at)
-        active_site_id = str(os.environ.get("NETCONSOLE_ACTIVE_SITE_ID") or "").strip()
-        with BackendInstanceLock(
-            paths,
-            active_site_id=active_site_id,
-            warm_handoff_owner_id=handshake.warm_handoff_owner_id,
-        ) as instance_lock:
-            _emit_startup_stage("instance_lock_acquired", started_at)
-            read_only_snapshot = (
-                os.environ.get("NETCONSOLE_DEV_REAL_DATA") == "1"
-                and os.environ.get("NETCONSOLE_SITE_DATA_MODE", "").strip().casefold() == "read_only"
+        app = None
+        if options.v2_repository_replay:
+            if handshake.warm_handoff_owner_id:
+                raise ValueError("V2 repository replay cannot replace a Desktop runtime")
+            app = _build_v2_repository_replay(session_token)
+            lock = nullcontext()
+        else:
+            _emit_startup_stage("paths_resolving", started_at)
+            paths = PathResolver()
+            if hasattr(paths, "data_root"):
+                data_environment(paths.data_root)
+            _emit_startup_stage("paths_resolved", started_at)
+            _log_host_environment_summary(paths)
+            _emit_startup_stage("instance_lock_acquiring", started_at)
+            active_site_id = str(os.environ.get("NETCONSOLE_ACTIVE_SITE_ID") or "").strip()
+            lock = BackendInstanceLock(
+                paths,
+                active_site_id=active_site_id,
+                warm_handoff_owner_id=handshake.warm_handoff_owner_id,
             )
-            if getattr(instance_lock, "warm_handoff", False):
-                _emit_startup_stage("storage_manifest_reused", started_at)
-            elif read_only_snapshot:
-                validate_storage_manifest_read_only(paths)
-                _emit_startup_stage("storage_manifest_read_only_validated", started_at)
-            else:
-                _emit_startup_stage("storage_manifest_preparing", started_at)
-                prepare_storage_manifest(paths)
-                _emit_startup_stage("storage_manifest_ready", started_at)
+        with lock as instance_lock:
+            if not options.v2_repository_replay:
+                _emit_startup_stage("instance_lock_acquired", started_at)
+                read_only_snapshot = (
+                    os.environ.get("NETCONSOLE_DEV_REAL_DATA") == "1"
+                    and os.environ.get("NETCONSOLE_SITE_DATA_MODE", "").strip().casefold() == "read_only"
+                )
+                if getattr(instance_lock, "warm_handoff", False):
+                    _emit_startup_stage("storage_manifest_reused", started_at)
+                elif read_only_snapshot:
+                    validate_storage_manifest_read_only(paths)
+                    _emit_startup_stage("storage_manifest_read_only_validated", started_at)
+                else:
+                    _emit_startup_stage("storage_manifest_preparing", started_at)
+                    prepare_storage_manifest(paths)
+                    _emit_startup_stage("storage_manifest_ready", started_at)
             _emit_startup_stage("listener_binding", started_at)
             listener = socket.create_server((options.host, options.port), family=socket.AF_INET)
             actual_port = int(listener.getsockname()[1])
@@ -305,12 +379,13 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
                     flush=True,
                 )
                 _emit_startup_stage("application_building", started_at)
-                app = build_app(
-                    options,
-                    session_token,
-                    paths=paths,
-                    startup_stage=lambda stage: _emit_startup_stage(stage, started_at),
-                )
+                if app is None:
+                    app = build_app(
+                        options,
+                        session_token,
+                        paths=paths,
+                        startup_stage=lambda stage: _emit_startup_stage(stage, started_at),
+                    )
                 _emit_startup_stage("application_built", started_at)
                 _emit_startup_stage("listener_ready", started_at)
                 server = _DesktopUvicornServer(
@@ -338,7 +413,7 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
                 control_thread = threading.Thread(
                     target=watch_control_stream,
                     args=(control_stream, server, sys.stdout, lambda: _begin_runtime_shutdown(app, sys.stdout)),
-                    kwargs={"restart_app": app},
+                    kwargs={"restart_app": None if options.v2_repository_replay else app},
                     name="netconsole-electron-control",
                     daemon=True,
                 )
@@ -381,7 +456,8 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
             json.dumps(
                 {
                     "event": "netconsole.electron_backend.startup_failed",
-                    "message": str(exc),
+                    "message": ("V2 repository replay startup refused or failed"
+                                if options.v2_repository_replay else str(exc)),
                     **(
                         {"active_site_recovery": exc.recovery_sites}
                         if isinstance(exc, ActiveSiteStartupError)
