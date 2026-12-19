@@ -5,18 +5,23 @@ import queue
 import subprocess
 import sys
 import threading
+from contextlib import contextmanager
+from dataclasses import asdict
 from hashlib import sha256
 from http.client import HTTPConnection
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import monotonic, sleep
+from urllib.parse import urlencode
 from uuid import UUID
 
 import pytest
 
 from netconsole.backend.api.main import DESKTOP_SESSION_HEADER
 from netconsole.core.runtime_environment import repository_workspace_root
+from netconsole.core.v2_collection_engine import CollectionMode, CollectionProgress
 from netconsole.repositories.v2_shadow import Shadow
+from netconsole.services.v2_ground_run_registry import GroundRunRegistry
 
 pytestmark = pytest.mark.skipif(os.name != "posix", reason="private POSIX TEST replay only")
 
@@ -53,8 +58,8 @@ def _events(stdout):
     return [json.loads(line) for line in stdout.splitlines() if line.startswith("{")]
 
 
-def _handshake():
-    return json.dumps({"session_token": _HANDSHAKE}) + "\n"
+def _handshake(**initial):
+    return json.dumps({"session_token": _HANDSHAKE, **initial}) + "\n"
 
 
 def _snapshot(repo):
@@ -72,9 +77,8 @@ def _request(port, path, method="GET", token=_HANDSHAKE):
         with_connection.close()
 
 
-def test_actual_electron_backend_subprocess_replays_only_repository_metadata(replay_env):
-    active, repo = replay_env
-    before = _snapshot(repo)
+@contextmanager
+def _replay_child(**initial):
     with subprocess.Popen(
         _PROGRAM + _MODE, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
     ) as process:
@@ -87,7 +91,7 @@ def test_actual_electron_backend_subprocess_replays_only_repository_metadata(rep
 
         threading.Thread(target=drain, daemon=True).start()
         try:
-            process.stdin.write(_handshake())
+            process.stdin.write(_handshake(**initial))
             process.stdin.flush()
             deadline = monotonic() + 20
             announcement = None
@@ -114,15 +118,7 @@ def test_actual_electron_backend_subprocess_replays_only_repository_metadata(rep
             assert status == 200 and json.loads(health) == {
                 "status": "ok", "runtime": "v2_repository_replay",
             }
-            path = f"/api/v2/sites/{_SITE}/repository"
-            assert _request(port, path, token=None)[0] == 401
-            assert _request(port, path, token="wrong-token")[0] == 401
-            status, result = _request(port, path)
-            assert status == 200 and json.loads(result)["site_id"] == _SITE
-            assert _request(port, f"/api/v2/sites/{UUID(int=2)}/repository")[0] == 404
-            assert _request(port, path, method="POST")[0] == 405
-            assert _request(port, "/api/rail-transit/ground-unattended/start", method="POST")[0] == 404
-            assert _request(port, "/openapi.json")[0] == 404
+            yield port
             process.stdin.write('{"command":"shutdown"}\n{"command":"exit"}\n')
             process.stdin.flush()
             assert process.wait(timeout=10) == 0
@@ -130,7 +126,112 @@ def test_actual_electron_backend_subprocess_replays_only_repository_metadata(rep
             if process.poll() is None:
                 process.kill()
                 process.wait(timeout=5)
+
+
+def test_actual_electron_backend_subprocess_replays_only_repository_metadata(replay_env):
+    active, repo = replay_env
+    before = _snapshot(repo)
+    with _replay_child() as port:
+        path = f"/api/v2/sites/{_SITE}/repository"
+        assert _request(port, path, token=None)[0] == 401
+        assert _request(port, path, token="wrong-token")[0] == 401
+        status, result = _request(port, path)
+        assert status == 200 and json.loads(result)["site_id"] == _SITE
+        assert _request(port, f"/api/v2/sites/{UUID(int=2)}/repository")[0] == 404
+        assert _request(port, path, method="POST")[0] == 405
+        assert _request(port, "/api/rail-transit/ground-unattended/start", method="POST")[0] == 404
+        assert _request(port, "/openapi.json")[0] == 404
+        assert _request(port, "/api/rail-transit/ground-unattended/execution-runs/v2run_" + "1" * 32)[0] == 404
     assert _snapshot(repo) == before and not any(active.iterdir())
+
+
+@pytest.fixture
+def writer_pin(replay_env):
+    active, _ = replay_env
+    ledger = active.parent / "ground-run-ledger"
+    ledger.mkdir(mode=0o700)
+    site = "demo"
+    mode = CollectionMode.OFFLINE_REPLAY
+    writer = GroundRunRegistry(ledger, active_data_root=active)
+    try:
+        start = writer.submit(site, mode, lambda _stop: CollectionProgress())
+        deadline = monotonic() + 5
+        while monotonic() < deadline:
+            finished = writer.status(site, mode, start.run_id)
+            if finished.state == "COMPLETED":
+                break
+            sleep(0.01)
+        else:
+            pytest.fail(f"writer did not confirm the synthetic terminal run: {finished.state}")
+        pin = writer.pin_terminal(_SITE, site, mode, start.run_id)
+    finally:
+        assert writer.close()
+    yield asdict(pin), finished.model_dump(mode="json"), ledger
+
+
+def test_actual_child_reads_writer_pinned_terminal_only(replay_env, writer_pin):
+    active, repo = replay_env
+    pin, expected, ledger = writer_pin
+    before = _snapshot(repo), _snapshot(ledger)
+    base = "/api/rail-transit/ground-unattended/execution-runs/"
+    query = urlencode({"mode": pin["mode"].value, "expected_site_id": pin["site"]})
+    endpoint = base + pin["run_id"] + "?" + query
+    for ledger_part in ledger.iterdir():
+        ledger_part.chmod(0o400)
+    with _replay_child(ground_terminal_pin=pin) as port:
+        assert _request(port, endpoint, token=None)[0] == 401
+        status, payload = _request(port, endpoint)
+        assert status == 200 and json.loads(payload) == expected
+        assert _request(port, base + "v2run_" + "1" * 32 + "?" + query)[0] == 404
+        assert _request(port, endpoint.replace("demo", "other"))[0] == 409
+        assert _request(port, endpoint.replace("OFFLINE_REPLAY", "COLLECT_ONLY"))[0] == 404
+        assert _request(port, endpoint + "&path=/ignored")[0] == 422
+        assert _request(port, base + pin["run_id"] + "/stop", method="POST")[0] == 404
+        assert _request(port, "/api/rail-transit/ground-unattended/start", method="POST")[0] == 404
+        assert (_snapshot(repo), _snapshot(ledger)) == before
+        # Reverification returns unavailable if the confirmed ledger is no
+        # longer the same bytes; the reader never repairs the file.
+        ledger_file = ledger / "runs.json"
+        ledger_file.chmod(0o600)
+        ledger_file.write_bytes(ledger_file.read_bytes() + b"\n")
+        changed = _snapshot(ledger)
+        assert _request(port, endpoint)[0] == 503
+        assert _snapshot(ledger) == changed
+    assert _snapshot(repo) == before[0] and not any(active.iterdir())
+
+
+@pytest.mark.parametrize("case", ["extra-path", "wrong-authority", "wrong-digest", "warm", "desktop", "open-writer"])
+def test_replay_child_refuses_ineligible_terminal_handoff_before_listen(replay_env, writer_pin, monkeypatch, case):
+    active, repo = replay_env
+    pin, _, ledger = writer_pin
+    options = _MODE
+    initial = {"ground_terminal_pin": pin}
+    if case == "extra-path":
+        pin["ledger_path"] = str(ledger)
+    elif case == "wrong-authority":
+        pin["authority_site"] = str(UUID(int=2))
+    elif case == "wrong-digest":
+        pin["ledger_sha256"] = "0" * 64
+    elif case == "warm":
+        initial["warm_handoff_owner_id"] = "a" * 32
+    elif case == "desktop":
+        options = []
+        monkeypatch.delenv("NETCONSOLE_V2_REPOSITORY_ROOT")
+        monkeypatch.delenv("NETCONSOLE_V2_SITE_UUID")
+    open_writer = GroundRunRegistry(ledger, active_data_root=active) if case == "open-writer" else None
+    try:
+        before = _snapshot(repo), _snapshot(ledger)
+        process = subprocess.run(
+            _PROGRAM + options, input=_handshake(**initial), capture_output=True, text=True, timeout=20, check=False,
+        )
+    finally:
+        if open_writer is not None:
+            assert open_writer.close()
+    assert process.returncode == 3, process.stderr
+    events = _events(process.stdout)
+    assert len(events) == 1 and events[0]["event"] == "netconsole.electron_backend.startup_failed"
+    assert str(ledger) not in process.stdout and pin["run_id"] not in process.stdout
+    assert (_snapshot(repo), _snapshot(ledger)) == before and not any(active.iterdir())
 
 
 @pytest.mark.parametrize("case", ["default", "collection", "persistent", "production", "nonempty", "alias", "wrong-pin", "permissions",

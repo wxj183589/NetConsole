@@ -147,6 +147,7 @@ class ElectronRuntimeOptions:
 class ElectronRuntimeHandshake:
     session_token: str
     warm_handoff_owner_id: str = ""
+    ground_terminal_pin: object = None
 
 
 def parse_options(argv: list[str] | None = None) -> ElectronRuntimeOptions:
@@ -190,7 +191,8 @@ def read_runtime_handshake(stream: TextIO) -> ElectronRuntimeHandshake:
     owner_id = payload.get("warm_handoff_owner_id", "") if isinstance(payload, dict) else ""
     if not isinstance(owner_id, str) or (owner_id and _WARM_HANDOFF_OWNER_RE.fullmatch(owner_id) is None):
         raise ValueError("invalid Electron runtime warm handoff owner")
-    return ElectronRuntimeHandshake(token, owner_id)
+    # Only the explicit development replay entry interprets the writer pin.
+    return ElectronRuntimeHandshake(token, owner_id, payload.get("ground_terminal_pin", None))
 
 
 def read_session_token(stream: TextIO) -> str:
@@ -267,8 +269,8 @@ def _emit_startup_sql_profile(profile, started_at: float, status: str) -> None:
     print(json.dumps(payload, separators=(",", ":")), flush=True)
 
 
-def _build_v2_repository_replay(session_token: str) -> FastAPI:
-    """Bind only pinned repository metadata; do not instantiate product services."""
+def _build_v2_repository_replay(session_token: str, ground_terminal_pin: object) -> FastAPI:
+    """Bind isolated metadata and optional terminal receipt; no product workers."""
     from netconsole.backend.api.v2_product_repository_router import repository
 
     if (
@@ -305,6 +307,10 @@ def _build_v2_repository_replay(session_token: str) -> FastAPI:
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None)
     app.state.v2_repository_reader = reader
     app.add_api_route("/api/v2/sites/{site_uuid}/repository", repository, methods=["GET"])
+    if ground_terminal_pin is not None:
+        from netconsole.backend.electron_terminal_receipt import register_terminal_receipt
+
+        register_terminal_receipt(app, active=active, authority_site=reader.site, payload=ground_terminal_pin)
     app.add_middleware(DesktopSessionMiddleware, token=session_token)
 
     @app.get("/api/health")
@@ -326,11 +332,13 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
         # before path resolution, storage recovery, the instance lock, or binding.
         if not options.v2_repository_replay and product_repository_is_requested():
             raise ValueError("V2 repository settings require the isolated TEST backend, not Electron Desktop")
+        if not options.v2_repository_replay and handshake.ground_terminal_pin is not None:
+            raise ValueError("Ground terminal receipts require isolated V2 repository replay")
         app = None
         if options.v2_repository_replay:
             if handshake.warm_handoff_owner_id:
                 raise ValueError("V2 repository replay cannot replace a Desktop runtime")
-            app = _build_v2_repository_replay(session_token)
+            app = _build_v2_repository_replay(session_token, handshake.ground_terminal_pin)
             lock = nullcontext()
         else:
             _emit_startup_stage("paths_resolving", started_at)
