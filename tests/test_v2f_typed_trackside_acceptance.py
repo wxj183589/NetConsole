@@ -10,6 +10,7 @@ from pathlib import Path
 from unittest.mock import patch
 from uuid import UUID
 
+import pytest
 from fastapi.testclient import TestClient
 from openpyxl import load_workbook
 
@@ -336,3 +337,55 @@ def test_no_formal_plan_retains_typed_business_and_actual_online_http(tmp_path):
         api = by_ap[export_row[headers.index("AP名称")]]
         assert api["ap_optical"]["collected_at"] != api["updated_at"]
         assert export_row[-1] == datetime.fromisoformat(api["updated_at"]).astimezone(local_zone).replace(tzinfo=None)
+
+
+
+@pytest.mark.parametrize(
+    ("plan_station_id", "diagnostic"),
+    [
+        (None, ""),
+        ("", "未填写正式站点 ID"),
+        ("another-site-station", "引用无效站点 ID"),
+        ("f21-main", ""),
+    ],
+)
+def test_online_status_reports_bad_same_name_plan_without_claiming_its_station(
+    tmp_path, plan_station_id, diagnostic,
+):
+    paths = PathResolver(app_root=tmp_path, data_root=tmp_path / "data")
+    seed(paths)
+    replacement = [] if plan_station_id is None else [{
+        "station_id": plan_station_id, "station_name": "同名地点", "ap_count": 1,
+    }]
+    AcRepository(Database(paths.site_db_path(SITE))).replace_trackside_ap_plan_rows(
+        TRACKSIDE_AP_PLAN_MODE, replacement,
+    )
+    app = create_app(
+        RuntimeMode.TEST, paths=paths, agent_service=_NoopAsyncService(),
+        traffic_service=_NoopAsyncService(), frontend_dist=tmp_path / "absent",
+    )
+    for feature in ("capability.trackside_ap.plan", "module.trackside_ap"):
+        _enable_feature(app, feature)
+    with TestClient(app) as client:
+        status = _response(client.get(BUSINESS + "/plan/online-status", params={"expected_site": SITE}))
+    by_id = {row["station_id"]: row for row in status["items"]}
+    assert status["actual_online_count"] == status["fit_ap_matched_online_count"] == 2
+    assert status["fit_ap_unmatched_online_count"] == 0
+    assert status["fit_ap_plan_station_missing_count"] == status["fit_ap_plan_station_invalid_count"] == 0
+    assert status["planned_ap_count"] == (1 if plan_station_id == "f21-main" else 0)
+    for stable in ("f21-main", "f21-depot"):
+        row = by_id[stable]
+        assert row["actual_online_count"] == 1
+        if stable == plan_station_id:
+            assert not row["planning_missing"]
+            assert row["planned_ap_count"] == 1
+        else:
+            assert row["planning_missing"] and row["status"] == "unplanned_online"
+            assert row["planned_ap_count"] == 0 and row["online_rate"] is None
+            assert "缺少有效正式 AP 规划" in row["warning"]
+        if diagnostic:
+            assert "同名 AP 规划记录" in row["warning"]
+            assert diagnostic in row["warning"]
+        else:
+            assert "同名 AP 规划记录" not in row["warning"]
+    assert "同名 AP 规划记录" not in by_id["f21-yard"]["warning"]

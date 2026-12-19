@@ -418,6 +418,7 @@ class EffectiveTracksideApScope:
     )
     optical_problem_counts: dict[str, int] = field(default_factory=dict)
     maintenance_station_ids: set[str] = field(default_factory=set)
+    _plan_warnings_by_name: dict[str, tuple[str, ...]] = field(default_factory=dict, repr=False)
 
     @property
     def eligible_station_ids(self) -> set[str]:
@@ -803,6 +804,7 @@ class EffectiveTracksideApScope:
             warning_parts: list[str] = []
             if planning_missing:
                 warning_parts.append("当前运维站点缺少有效正式 AP 规划。")
+                warning_parts.extend(self._plan_warnings_by_name.get(_station_key(station_name), ()))
             if planned == 0 and observed_online > 0:
                 status = "unplanned_online"
                 warning_parts.append("存在未纳入规划的在线 AP。")
@@ -1278,7 +1280,7 @@ def resolve_effective_trackside_ap_scope(
     station_names, station_sort_orders, station_aliases, station_node_uids = (
         _build_station_index(context.site_id, all_station_rows, plans)
     )
-    plans_by_station, plan_rows_by_station_name = _build_plan_index(
+    plans_by_station, plan_rows_by_station_name, plan_warnings_by_name = _build_plan_index(
         plans,
         station_names,
         station_aliases,
@@ -1893,6 +1895,7 @@ def resolve_effective_trackside_ap_scope(
         runtime_snapshot=snapshot,
         optical_problem_counts=dict(optical_problem_counts or {}),
         maintenance_station_ids=maintenance_station_ids,
+        _plan_warnings_by_name=plan_warnings_by_name,
     )
 
 
@@ -2073,9 +2076,11 @@ def _build_plan_index(
 ) -> tuple[
     dict[str, dict[str, object | None]],
     dict[str, list[dict[str, object | None]]],
+    dict[str, tuple[str, ...]],
 ]:
     plans_by_station: dict[str, dict[str, object | None]] = {}
     plans_by_name: dict[str, list[dict[str, object | None]]] = defaultdict(list)
+    warnings_by_name: dict[str, set[str]] = defaultdict(set)
     for raw in plans:
         plan = dict(raw)
         station_id, _reason = _resolve_plan_station_id(
@@ -2083,12 +2088,23 @@ def _build_plan_index(
             station_aliases,
             station_node_uids,
         )
-        if station_id and station_id in station_names:
+        valid_station = bool(station_id and station_id in station_names)
+        if valid_station:
             plans_by_station[station_id] = plan
         name_key = _station_key(plan.get("station_name"))
         if name_key:
             plans_by_name[name_key].append(plan)
-    return plans_by_station, plans_by_name
+            # Same-name evidence is diagnostic only; it never supplies plan ownership.
+            if not valid_station:
+                problem = (
+                    "引用无效站点 ID"
+                    if str(plan.get("station_id") or "").strip()
+                    else "未填写正式站点 ID"
+                )
+                warnings_by_name[name_key].add(f"有同名 AP 规划记录{problem}，未纳入统计。")
+    return plans_by_station, plans_by_name, {
+        name: tuple(sorted(warnings)) for name, warnings in warnings_by_name.items()
+    }
 
 
 def _has_ac_lldp_switch_identity(
