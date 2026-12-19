@@ -49,6 +49,7 @@ const trackedCapability = computed(() => {
   if (track && capability.value?.site_id === track.site_id) return capability.value.modes.find(row => row.mode === track.mode)
 })
 const tracking = computed(() => Boolean(runKey.value && !terminal.has(run.value?.state || '')))
+const returnBlocked = computed(() => pending.value || stopping.value || tracking.value)
 const displayedProgress = computed(() => runKey.value ? run.value?.progress : result.value?.progress)
 const segmentLabels = {
   SEALED: '封段完成',
@@ -110,9 +111,10 @@ async function poll() {
     runError.value = ''
   } catch (e) {
     if (polling !== controller || generation !== revision) return
-    if (e instanceof ApiRequestError && [404, 409].includes(e.status)) {
+    // A temporary control conflict is not proof the exact scoped run is absent.
+    if (e instanceof ApiRequestError && e.status === 404 && e.code === 'GROUND_V2_RUN_NOT_FOUND') {
       forgetRun()
-      runError.value = '当前局点无此任务，或任务操作已不可用'
+      runError.value = '当前局点无此任务'
       result.value = null
       return
     }
@@ -253,7 +255,11 @@ onBeforeUnmount(() => {
 </script>
 <template>
   <section class="mode-card">
-    <header><h1>地面无人值守 · 执行模式</h1><RouterLink :to="{ name: 'ground-unattended' }">返回标准工作区</RouterLink></header>
+    <header>
+      <h1>地面无人值守 · 执行模式</h1>
+      <RouterLink v-if="!returnBlocked" :to="{ name: 'ground-unattended' }">返回标准工作区</RouterLink>
+      <span v-else data-test="return-standard-blocked" role="status">请先确认当前任务结束，再返回标准工作区。</span>
+    </header>
     <p>局点：{{ capability?.site_id || '正在读取' }}</p>
     <label>运行模式
       <select v-model="selected" :disabled="!capability || pending || tracking" @change="forgetRun(); clearPreflight(); result = null; replaySource = ''; error = ''">

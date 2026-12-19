@@ -1,3 +1,4 @@
+import { ApiRequestError } from '../../api/client'
 // @vitest-environment happy-dom
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
@@ -210,6 +211,95 @@ describe('existing Ground route mode selection', () => {
     expect(api.start).not.toHaveBeenCalled()
     wrapper.unmount()
   })
+  it('keeps the return link unavailable while collecting or waiting for a verified stop', async () => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
+    const key = { run_id: `v2run_${'d'.repeat(32)}`, site_id: modes.site_id, mode: 'COLLECT_ONLY' }
+    api.modes.mockResolvedValueOnce({ ...modes, modes: modes.modes.map(row => row.mode === key.mode
+      ? { ...row, available: true, reason: '', can_status: true, can_stop: true } : row) })
+    let admit!: (reply: unknown) => void
+    api.start.mockImplementationOnce(() => new Promise(resolve => { admit = resolve }))
+    api.status.mockResolvedValueOnce({ ...key, state: 'RUNNING' })
+      .mockRejectedValueOnce(new ApiRequestError('运行状态暂不可查', 409, 'GROUND_V2_RUN_CONTROL_UNAVAILABLE'))
+      .mockResolvedValueOnce({ ...key, state: 'RUNNING' })
+      .mockResolvedValueOnce({ ...key, state: 'CANCELLED' })
+    let failStop!: (error: Error) => void
+    api.stop.mockImplementationOnce(() => new Promise((_resolve, reject) => { failStop = reject }))
+      .mockResolvedValueOnce({ ...key, state: 'STOP_REQUESTED' })
+    const wrapper = mount(GroundExecutionModes, options)
+    const canReturn = () => wrapper.findAll('a').some(link => link.text() === '返回标准工作区')
+    await flushPromises()
+    expect(canReturn()).toBe(true)
+    await wrapper.get('select').setValue(key.mode)
+    await wrapper.get('button').trigger('click')
+    expect(canReturn()).toBe(false)
+    expect(wrapper.get('[data-test="return-standard-blocked"]').text()).toContain('先确认当前任务结束')
+    admit({ run_id: key.run_id, accepted: true, state: 'STARTING' })
+    await flushPromises()
+    expect(wrapper.text()).toContain('RUNNING')
+    expect(canReturn()).toBe(false)
+    await wrapper.get('[data-test="stop-managed"]').trigger('click')
+    expect(canReturn()).toBe(false)
+    failStop(new Error('停止请求未确认'))
+    await flushPromises()
+    expect(wrapper.text()).toContain('停止请求未确认')
+    expect(canReturn()).toBe(false)
+    await vi.advanceTimersByTimeAsync(1_000)
+    await flushPromises()
+    expect(wrapper.text()).toContain('运行状态暂不可查')
+    expect(canReturn()).toBe(false)
+    await vi.advanceTimersByTimeAsync(5_000)
+    await flushPromises()
+    await wrapper.get('[data-test="stop-managed"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('STOP_REQUESTED')
+    expect(canReturn()).toBe(false)
+    await vi.advanceTimersByTimeAsync(1_000)
+    await flushPromises()
+    expect(wrapper.text()).toContain('CANCELLED')
+    expect(canReturn()).toBe(true)
+    expect(api.stop).toHaveBeenNthCalledWith(2, key)
+    wrapper.unmount()
+  })
+
+  it('restores the return link after a rejected startup and a verified failed terminal run', async () => {
+    const key = { run_id: `v2run_${'e'.repeat(32)}`, site_id: modes.site_id, mode: 'OFFLINE_REPLAY' }
+    api.modes.mockResolvedValueOnce({ ...modes, modes: modes.modes.map(row => row.mode === key.mode
+      ? { ...row, can_status: true, can_stop: true } : row) })
+    api.start.mockRejectedValueOnce(new ApiRequestError('隔离执行位已满', 409, 'GROUND_V2_RUN_BUSY'))
+      .mockResolvedValueOnce({ run_id: key.run_id, accepted: true, state: 'STARTING' })
+    api.status.mockResolvedValueOnce({ ...key, state: 'FAILED' })
+    const wrapper = mount(GroundExecutionModes, options)
+    await flushPromises()
+    await wrapper.get('select').setValue(key.mode)
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('隔离执行位已满')
+    expect(wrapper.findAll('a').some(link => link.text() === '返回标准工作区')).toBe(true)
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('FAILED')
+    expect(wrapper.findAll('a').some(link => link.text() === '返回标准工作区')).toBe(true)
+    expect(api.stop).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('restores the return link when the scoped backend confirms the run does not exist', async () => {
+    const key = { run_id: `v2run_${'f'.repeat(32)}`, site_id: modes.site_id, mode: 'OFFLINE_REPLAY' }
+    api.modes.mockResolvedValueOnce({ ...modes, modes: modes.modes.map(row => row.mode === key.mode
+      ? { ...row, can_status: true, can_stop: true } : row) })
+    api.start.mockResolvedValueOnce({ run_id: key.run_id, accepted: true, state: 'STARTING' })
+    api.status.mockRejectedValueOnce(new ApiRequestError('当前局点未找到此任务', 404, 'GROUND_V2_RUN_NOT_FOUND'))
+    const wrapper = mount(GroundExecutionModes, options)
+    await flushPromises()
+    await wrapper.get('select').setValue(key.mode)
+    await wrapper.get('button').trigger('click')
+    await flushPromises()
+    expect(wrapper.findAll('a').some(link => link.text() === '返回标准工作区')).toBe(true)
+    expect(wrapper.text()).toContain('当前局点无此任务')
+    expect(api.stop).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('polls a backend-issued run once at a time and requests dedicated cooperative stop', async () => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] })
     const run = { run_id: `v2run_${'a'.repeat(32)}`, site_id: modes.site_id, mode: 'OFFLINE_REPLAY' }
