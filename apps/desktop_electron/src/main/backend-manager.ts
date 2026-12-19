@@ -569,8 +569,11 @@ export class PythonBackendManager {
       this.options.onStartupMilestone?.('backend.handshake_received')
       this.runtime = runtime
       const buildIdentity = await this.pollUntilReady(child, runtime)
+      // A buffered health response may arrive after the child already exited
+      // or reported a startup failure. Publish only for the still-owned child.
+      this.requireActiveStartupChild(child)
       this.options.onStartupMilestone?.('backend.health_ready')
-      if (this.stopRequested) throw new Error('Python backend startup was cancelled')
+      this.requireActiveStartupChild(child)
       this.error = undefined
       this.transition('ready')
       this.options.logger('ELECTRON_BACKEND_READY', `base_url=${runtime.baseUrl}`)
@@ -778,18 +781,22 @@ export class PythonBackendManager {
     })
   }
 
+  private requireActiveStartupChild(child: ManagedChildProcess): void {
+    if (this.stopRequested) throw new Error('Python backend startup was cancelled')
+    if (this.startupFailure) throw this.startupFailure
+    const timeoutError = this.currentStartupTimeoutError()
+    if (timeoutError) throw timeoutError
+    if (this.child !== child || child.exitCode !== null || this.childExits.has(child)) {
+      throw new Error('Python backend exited before becoming ready')
+    }
+  }
+
   private async pollUntilReady(
     child: ManagedChildProcess,
     runtime: BackendRuntimeInfo,
   ): Promise<BackendBuildIdentity> {
     while (true) {
-      if (this.stopRequested) throw new Error('Python backend startup was cancelled')
-      if (this.startupFailure) throw this.startupFailure
-      const timeoutError = this.currentStartupTimeoutError()
-      if (timeoutError) throw timeoutError
-      if (this.child !== child || child.exitCode !== null) {
-        throw new Error('Python backend exited before becoming ready')
-      }
+      this.requireActiveStartupChild(child)
       const controller = new AbortController()
       this.startupAbortControllers.add(controller)
       const remainingHardDeadline = this.options.startupHardTimeoutMs - (

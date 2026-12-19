@@ -171,6 +171,38 @@ describe('PythonBackendManager', () => {
     expect(manager.getStatus().state).toBe('failed')
   })
 
+  it.each([
+    { failure: 'exited', diagnostic: /code=7/ },
+    { failure: 'startup_failed', diagnostic: /startup became unavailable/ },
+  ])('does not adopt a valid health body after the child $failure', async ({ failure, diagnostic }) => {
+    const child = new FakeChild(false)
+    const fetchImpl = vi.fn(async () => {
+      const response = new Response(JSON.stringify({ status: 'ok' }), { status: 200 })
+      const readHealth = response.json.bind(response)
+      response.json = async () => {
+        const body = await readHealth()
+        if (failure === 'exited') child.exit(7)
+        else child.announceStartupFailure('startup became unavailable')
+        return body
+      }
+      return response
+    }) as typeof fetch
+    const logs: string[] = []
+    const { manager } = createManager({
+      child, fetchImpl, startupTimeoutMs: 10_000, logger: event => logs.push(event),
+    })
+    const states: string[] = []
+    manager.onStatusChange(value => states.push(value.state))
+
+    await expect(manager.start()).rejects.toThrow(diagnostic)
+    expect(states).not.toContain('ready')
+    expect(manager.getStatus()).toMatchObject({ state: 'failed' })
+    expect(manager.getStatus()).not.toHaveProperty('baseUrl')
+    expect(logs).not.toContain('ELECTRON_BACKEND_READY')
+    expect(fetchImpl).toHaveBeenCalledTimes(1)
+    if (failure === 'exited') expect(child.signals).toEqual([])
+  })
+
   it('preserves valid registered choices for an Active Site startup failure', async () => {
     const child = new FakeChild(false)
     const fetchImpl = vi.fn(async () => {
