@@ -351,9 +351,12 @@ class SitePackageStagingLifecycle:
         metadata_existed: bool,
         audit_path: Path,
         staged_asset_phase: bool = False,
+        receipt_site_uuid: str | None = None,
     ) -> Path:
         if staged_asset_phase and (os.name != "posix" or raw_only):
             raise ValueError("durable Site Sync asset phase requires structured POSIX import")
+        if receipt_site_uuid is not None and (raw_only or not self._valid_receipt_site_uuid(receipt_site_uuid)):
+            raise ValueError("invalid structured sync receipt scope")
         normalized_operation = operation_id.replace("-", "")
         if not _OPERATION_ID_RE.fullmatch(normalized_operation):
             raise ValueError("invalid Site Sync import operation id")
@@ -376,6 +379,7 @@ class SitePackageStagingLifecycle:
                 "package_sha256": str(package_sha256),
                 "base_revision": int(base_revision),
                 "raw_only": bool(raw_only),
+                **({"receipt_site_uuid": receipt_site_uuid} if receipt_site_uuid is not None else {}),
                 "devices_existed": bool(devices_existed),
                 "tasks_existed": bool(tasks_existed),
                 "metadata_existed": bool(metadata_existed),
@@ -434,7 +438,10 @@ class SitePackageStagingLifecycle:
     def record_sync_finalization_evidence(self, journal: Path, site_uuid: str) -> None:
         """Bind the audit and metadata bytes for an asset-free committed return."""
         target, payload = self._validated_sync_import_journal(journal)
-        if payload["state"] != "APPLYING" or payload.get("raw_only") is not False or payload["created_paths"]:
+        if (
+            payload["state"] != "APPLYING" or payload.get("raw_only") is not False or payload["created_paths"]
+            or payload.get("receipt_site_uuid", site_uuid) != site_uuid
+        ):
             raise ValueError("Sync return is outside asset-free finalization scope")
         payload["finalization"] = {
             "site_uuid": site_uuid,
@@ -468,7 +475,7 @@ class SitePackageStagingLifecycle:
         ):
             return None
         site_uuid = evidence.get("site_uuid")
-        if not isinstance(site_uuid, str) or not site_uuid:
+        if not self._valid_receipt_site_uuid(site_uuid) or payload.get("receipt_site_uuid", site_uuid) != site_uuid:
             return None
         operation_id = str(payload["operation_id"])
         package_sha = str(payload["package_sha256"])
@@ -502,9 +509,50 @@ class SitePackageStagingLifecycle:
             return None
         return revision
 
-    def has_pending_structured_sync_import(self, target: Path) -> bool:
-        """Called under the package/site import leases; never remove suspected journals."""
+    @staticmethod
+    def _valid_receipt_site_uuid(value: object) -> bool:
+        if not isinstance(value, str):
+            return False
+        try:
+            # Site packages historically use a site- namespace prefix.
+            literal = value.removeprefix('site-')
+            identity = uuid.UUID(literal)
+            return literal in {identity.hex, str(identity)}
+        except ValueError:
+            return False
+
+    def _pending_receipt_stage(self, target: Path, payload: dict[str, object]) -> str:
+        site_uuid = payload.get("receipt_site_uuid")
+        if not self._valid_receipt_site_uuid(site_uuid) or payload.get("raw_only") is not False:
+            return "UNKNOWN"
+        matched = []
+        for role in ("devices", "tasks"):
+            database = target / "db" / (role + ".db")
+            try:
+                _check_lightweight_path(database, target)
+                with closing(sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)) as connection:
+                    exists = connection.execute(
+                        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='netconsole_sync_commit_receipt'"
+                    ).fetchone()
+                    row = connection.execute(
+                        "SELECT package_sha256, site_uuid, role FROM netconsole_sync_commit_receipt WHERE operation_id=?",
+                        (payload["operation_id"],),
+                    ).fetchone() if exists is not None else None
+            except (OSError, ValueError, sqlite3.Error):
+                return "UNKNOWN"
+            if row is not None and row != (payload["package_sha256"], site_uuid, role):
+                return "UNKNOWN"
+            matched.append(row is not None)
+        if matched == [True, True]:
+            return "DATABASES_CONFIRMED_FINALIZATION_UNCONFIRMED"
+        if matched == [True, False]:
+            return "DEVICES_CONFIRMED_TASKS_UNCONFIRMED"
+        return "UNKNOWN"
+
+    def pending_structured_sync_stage(self, target: Path) -> str | None:
+        """After package/site leases; absence of a receipt is not proof of non-commit."""
         site = target.resolve()
+        pending = None
         for journal in self.sync_import_journal_dir.glob("*.json"):
             try:
                 owner, payload = self._validated_sync_import_journal(journal)
@@ -512,8 +560,13 @@ class SitePackageStagingLifecycle:
                 # Unvalidated metadata is not an authority over any site.
                 continue
             if owner == site and _unknown_sync_database_outcome(payload):
-                return True
-        return False
+                if pending is not None:  # No single operation to diagnose.
+                    return "UNKNOWN"
+                pending = payload
+        return None if pending is None else self._pending_receipt_stage(site, pending)
+
+    def has_pending_structured_sync_import(self, target: Path) -> bool:
+        return self.pending_structured_sync_stage(target) is not None
 
     def reconcile_sync_import(self, journal: Path, *, before_database: bool = False) -> str:
         result = SitePackageStagingRecovery()

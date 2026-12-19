@@ -862,6 +862,7 @@ def test_structured_return_preserves_pending_data_and_intervening_device_commit(
                 with pytest.raises(SiteStorageError) as pending:
                     SitePackageService(host_paths).import_site(inbox, site_id=SITE, return_authority=authority)
                 assert pending.value.code == "SITE_IMPORT_RECOVERY_REQUIRED"
+                assert "设备库提交已确认，任务库提交尚未确认" in str(pending.value)
                 assert "other-writer-b" not in str(pending.value)
         service = SitePackageService(host_paths)
         [journal] = service.staging_lifecycle.sync_import_journal_dir.glob("*.json")
@@ -884,6 +885,7 @@ def test_structured_return_preserves_pending_data_and_intervening_device_commit(
         with pytest.raises(SiteStorageError) as pending:
             service.import_site(inbox, site_id=SITE, return_authority=authority)
         assert pending.value.code == "SITE_IMPORT_RECOVERY_REQUIRED"
+        assert "设备库提交已确认，任务库提交尚未确认" in str(pending.value)
         result = service.import_site(inbox, site_id=SITE, return_authority=authority, raw_only=True)
         assert result["package_type"] == "collection_return"
         assert names() == {a: "field-change-a", b: "other-writer-b"}
@@ -982,6 +984,15 @@ def test_asset_free_return_can_finish_from_two_committed_databases(tmp_path, mon
             with pytest.raises(SiteStorageError) as unresolved:
                 cold.import_site(import_file, site_id=SITE, return_authority=authority)
             assert unresolved.value.code == "SITE_IMPORT_RECOVERY_REQUIRED"
+            if interruption == "missing-task-receipt":
+                assert "任务库提交尚未确认" in str(unresolved.value)
+                with closing(Database(host_paths.site_db_path(SITE)).connect()) as db, db:
+                    db.execute("UPDATE netconsole_sync_commit_receipt SET package_sha256=?", ("e" * 64,))
+                with pytest.raises(SiteStorageError) as uncertain:
+                    cold.import_site(import_file, site_id=SITE, return_authority=authority)
+                assert "尚未取得可核对的提交证据" in str(uncertain.value)
+            else:
+                assert "设备库和任务库提交已确认，回传收尾尚未确认" in str(unresolved.value)
         else:
             recovery = cold.recover_orphaned_staging()
             assert recovery.status == "PASS"

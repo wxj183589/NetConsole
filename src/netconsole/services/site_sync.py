@@ -484,8 +484,10 @@ class SiteSyncService:
         target = self._resolve_target(
             str(manifest.get("site_uuid") or ""), target_site_id
         )
-        if not raw_only and self.staging_lifecycle.has_pending_structured_sync_import(target.root_path):
-            _pending_database_recovery()
+        if not raw_only:
+            pending_stage = self.staging_lifecycle.pending_structured_sync_stage(target.root_path)
+            if pending_stage is not None:
+                _pending_database_recovery(pending_stage)
         package_sha256 = _sha256(package)
         completed = self._completed_return_import(
             target.root_path,
@@ -604,6 +606,7 @@ class SiteSyncService:
                 metadata_existed=(target.root_path / "site_meta.json").is_file(),
                 audit_path=audit_path,
                 staged_asset_phase=staged_asset_phase,
+                receipt_site_uuid=local_commit_receipt[2] if local_commit_receipt else None,
             )
             before_database = not raw_only
             published_result = None
@@ -730,7 +733,7 @@ class SiteSyncService:
             except Exception:
                 outcome = self.staging_lifecycle.reconcile_sync_import(journal, before_database=before_database)
                 if outcome == "PENDING_REVIEW":
-                    _pending_database_recovery()
+                    _pending_database_recovery(self.staging_lifecycle.pending_structured_sync_stage(target.root_path))
                 if outcome == "COMMITTED" and published_result is not None:
                     return published_result
                 raise
@@ -2416,8 +2419,15 @@ class _DeviceNameReviewChanged(RuntimeError):
     pass
 
 
-def _pending_database_recovery() -> None:
-    _raise("SITE_IMPORT_RECOVERY_REQUIRED", "上一次结构化回传未确认完成，已保留局点数据及恢复记录，需先完成核对。")
+def _pending_database_recovery(stage: str | None) -> None:
+    evidence = {
+        "DEVICES_CONFIRMED_TASKS_UNCONFIRMED": "设备库提交已确认，任务库提交尚未确认。",
+        "DATABASES_CONFIRMED_FINALIZATION_UNCONFIRMED": "设备库和任务库提交已确认，回传收尾尚未确认。",
+    }.get(stage, "尚未取得可核对的提交证据。")
+    _raise(
+        "SITE_IMPORT_RECOVERY_REQUIRED",
+        f"上一次结构化回传未确认完成，已保留局点数据及恢复记录。{evidence}",
+    )
 
 
 def _stale_device_name_review() -> None:
