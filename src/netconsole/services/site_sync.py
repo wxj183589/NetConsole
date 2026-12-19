@@ -482,6 +482,8 @@ class SiteSyncService:
         target = self._resolve_target(
             str(manifest.get("site_uuid") or ""), target_site_id
         )
+        if not raw_only and self.staging_lifecycle.has_pending_structured_sync_import(target.root_path):
+            _pending_database_recovery()
         package_sha256 = _sha256(package)
         completed = self._completed_return_import(
             target.root_path,
@@ -595,7 +597,7 @@ class SiteSyncService:
                 audit_path=audit_path,
                 staged_asset_phase=staged_asset_phase,
             )
-            before_database = staged_asset_phase
+            before_database = not raw_only
             try:
                 _copy_database(devices_local, recovery / "db" / "devices.db")
                 if tasks_local.is_file():
@@ -636,7 +638,7 @@ class SiteSyncService:
                     _require_returned_lldp_raw(target.root_path, database_plan)
                     if staged_asset_phase:
                         self.staging_lifecycle.mark_sync_import(journal, "APPLYING")
-                        before_database = False
+                    before_database = False
                     database_result = _apply_database_plan(
                         devices_local,
                         database_plan,
@@ -710,7 +712,9 @@ class SiteSyncService:
                 self.staging_lifecycle.reconcile_sync_import(journal, before_database=True)
                 _stale_device_name_review()
             except Exception:
-                self.staging_lifecycle.reconcile_sync_import(journal, before_database=before_database)
+                outcome = self.staging_lifecycle.reconcile_sync_import(journal, before_database=before_database)
+                if outcome == "PENDING_REVIEW":
+                    _pending_database_recovery()
                 raise
 
     def record_field_baseline(
@@ -2385,6 +2389,10 @@ _DEVICE_NAME_REVIEW_PREFIX = "device-name-review-v1-"
 
 class _DeviceNameReviewChanged(RuntimeError):
     pass
+
+
+def _pending_database_recovery() -> None:
+    _raise("SITE_IMPORT_RECOVERY_REQUIRED", "上一次结构化回传未确认完成，已保留局点数据及恢复记录，需先完成核对。")
 
 
 def _stale_device_name_review() -> None:

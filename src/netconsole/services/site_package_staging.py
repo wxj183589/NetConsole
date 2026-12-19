@@ -48,6 +48,14 @@ def _verified_raw_only_sync_import(payload: dict[str, object]) -> bool:
     return payload.get("schema_version") == 2 and payload.get("raw_only") is True
 
 
+def _unknown_sync_database_outcome(payload: dict[str, object], *, before_database: bool = False) -> bool:
+    return (
+        payload["state"] == "APPLYING"
+        and not _verified_raw_only_sync_import(payload)
+        and not (before_database and payload["schema_version"] in {2, 3})
+    )
+
+
 @dataclass
 class SitePackageStagingRecovery:
     removed_internal_entries: int = 0
@@ -57,13 +65,14 @@ class SitePackageStagingRecovery:
     completed_site_imports: int = 0
     restored_sync_imports: int = 0
     completed_sync_imports: int = 0
+    pending_sync_imports: int = 0
     rolled_back_lightweight_assets: int = 0
     completed_lightweight_assets: int = 0
     failures: list[dict[str, str]] = field(default_factory=list)
 
     @property
     def status(self) -> str:
-        return "PASS" if not self.failures else "PARTIAL"
+        return "PARTIAL" if self.failures or self.pending_sync_imports else "PASS"
 
     def to_dict(self) -> dict[str, object]:
         return {"status": self.status, **asdict(self)}
@@ -404,6 +413,19 @@ class SitePackageStagingLifecycle:
             )
             self._write_sync_import_journal(Path(journal), payload)
 
+    def has_pending_structured_sync_import(self, target: Path) -> bool:
+        """Called under the package/site import leases; never remove suspected journals."""
+        site = target.resolve()
+        for journal in self.sync_import_journal_dir.glob("*.json"):
+            try:
+                owner, payload = self._validated_sync_import_journal(journal)
+            except (OSError, ValueError, UnicodeError):
+                # Unvalidated metadata is not an authority over any site.
+                continue
+            if owner == site and _unknown_sync_database_outcome(payload):
+                return True
+        return False
+
     def reconcile_sync_import(self, journal: Path, *, before_database: bool = False) -> str:
         result = SitePackageStagingRecovery()
         outcome = self._recover_one_sync_import(Path(journal), result, before_database=before_database)
@@ -571,6 +593,11 @@ class SitePackageStagingLifecycle:
         recovery = Path(str(payload["recovery_path"])).resolve()
         audit_path = Path(str(payload["audit_path"])).resolve()
         state = str(payload.get("state") or "")
+        if _unknown_sync_database_outcome(payload, before_database=before_database):
+            # An independent writer may have committed after our snapshot.
+            # Preserve the whole evidence set without replacing either live database.
+            result.pending_sync_imports += 1
+            return "PENDING_REVIEW"
         # Only the live importer can attest that a failed intent update or
         # rejected pre-write check never made database changes. Startup must
         # treat APPLYING as potentially written.
@@ -600,23 +627,7 @@ class SitePackageStagingLifecycle:
             outcome = "COMMITTED"
         else:
             if state == "APPLYING" or assets_only:
-                if _verified_raw_only_sync_import(payload) or assets_only:
-                    self._verify_sync_non_database_assets(target, payload)
-                else:
-                    devices_backup = recovery / "db" / "devices.db"
-                    if not devices_backup.is_file():
-                        raise ValueError("Site Sync devices rollback snapshot is missing")
-                    _restore_sqlite_snapshot(
-                        devices_backup, target / "db" / "devices.db"
-                    )
-                    tasks_backup = recovery / "db" / "tasks.db"
-                    tasks_target = target / "db" / "tasks.db"
-                    if bool(payload.get("tasks_existed")):
-                        if not tasks_backup.is_file():
-                            raise ValueError("Site Sync tasks rollback snapshot is missing")
-                        _restore_sqlite_snapshot(tasks_backup, tasks_target)
-                    else:
-                        tasks_target.unlink(missing_ok=True)
+                self._verify_sync_non_database_assets(target, payload)
                 if not assets_only:
                     metadata_backup = recovery / "site_meta.json"
                     metadata_target = target / "site_meta.json"
@@ -944,29 +955,6 @@ def _check_lightweight_path(path: Path, root: Path) -> None:
         if candidate == path and not stat.S_ISREG(attributes.st_mode):
             raise ValueError("lightweight transaction path must be a regular file")
     raise ValueError("lightweight transaction path escaped sites root")
-
-
-def _restore_sqlite_snapshot(source: Path, target: Path) -> None:
-    target.parent.mkdir(parents=True, exist_ok=True)
-    temporary = target.with_name(f".{target.name}.{uuid.uuid4().hex}.restore")
-    try:
-        shutil.copy2(source, temporary)
-        with temporary.open("r+b") as handle:
-            os.fsync(handle.fileno())
-        connection = sqlite3.connect(
-            f"{temporary.resolve().as_uri()}?mode=ro", uri=True, timeout=30.0
-        )
-        try:
-            row = connection.execute("PRAGMA quick_check").fetchone()
-            if not row or str(row[0]).casefold() != "ok":
-                raise ValueError("Site Sync rollback snapshot quick_check failed")
-        finally:
-            connection.close()
-        for suffix in ("-wal", "-shm", "-journal"):
-            target.with_name(target.name + suffix).unlink(missing_ok=True)
-        _replace_with_retry(temporary, target)
-    finally:
-        temporary.unlink(missing_ok=True)
 
 
 def _remove_sync_created_path(path: Path, target_root: Path) -> None:

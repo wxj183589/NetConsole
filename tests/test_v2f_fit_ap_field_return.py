@@ -804,3 +804,86 @@ def test_device_name_return_requires_fresh_review_and_preserves_intervening_edit
         committed = _scope_hash(host_paths)
         assert _publish(host, inbox, authority=authority)["idempotent_replay"] is True
         assert _scope_hash(host_paths) == committed
+
+
+@pytest.mark.skipif(os.name != "posix", reason="uses cloud Desktop child Workers for export")
+@pytest.mark.parametrize("cold_recovery", [False, True])
+def test_structured_return_preserves_pending_data_and_intervening_device_commit(tmp_path, monkeypatch, cold_recovery):
+    from netconsole.services import site_sync
+    from netconsole.services.site_storage import SitePackageService, SiteStorageError
+
+    for key, value in {
+        "NETCONSOLE_RUNTIME_MODE": "test", "NETCONSOLE_ALLOW_PRODUCTION_WRITE": "0",
+        "NETCONSOLE_STORAGE_MODE": "persistent", "NETCONSOLE_COLLECTION_MODE": "disabled",
+    }.items():
+        monkeypatch.setenv(key, value)
+    for key in ("NETCONSOLE_ACTIVE_SITE_ID", "NETCONSOLE_DEV_REAL_DATA", "NETCONSOLE_SITE_DATA_MODE"):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr("netconsole.backend.api.main.find_iperf_tool", lambda *_: None)
+    host_root, field_root = tmp_path / "host", tmp_path / "field"
+    with _client(host_root) as host, _client(field_root) as field:
+        host_paths, field_paths = host.app.state.paths, field.app.state.paths
+        _make_site(host, SITE)
+        _switch(host, SITE)
+        group = _group(host, "Test group")
+        a = _device(host, "original-a", "198.51.100.81", group)["device_uuid"]
+        b = _device(host, "original-b", "198.51.100.82", group)["device_uuid"]
+        outbound = host_root / "issued.ncsite"
+        _, issued, _ = _export(host, outbound, "field_collection")
+        _publish(field, _deliver(outbound, field_root / "inbox"))
+        _switch(field, SITE)
+        field_group = next(row["group_id"] for row in _inventory(field_paths, SITE) if row["device_uuid"] == a)
+        _device(field, "field-change-a", "198.51.100.81", field_group, update_uuid=a)
+        returned = field_root / "return.ncresult"
+        _, _, digest = _export(field, returned, "collection_return")
+        inbox = _deliver(returned, host_root / "inbox")
+        authority = {
+            "package_sha256": digest, "site_uuid": issued["site_uuid"],
+            "baseline_id": issued["baseline_id"], "source_package_id": issued["package_id"],
+        }
+
+        def names():
+            return {row["device_uuid"]: row["name"] for row in _inventory(host_paths, SITE)}
+
+        def later_failure(*_args, **_kwargs):
+            assert names()[a] == "field-change-a"
+            _device(host, "other-writer-b", "198.51.100.82", group, update_uuid=b)
+            assert names()[b] == "other-writer-b"
+            raise RuntimeError("injected before tasks merge")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(site_sync, "_apply_task_merge", later_failure)
+            if cold_recovery:
+                patch.setattr(site_sync.SitePackageStagingLifecycle, "reconcile_sync_import", lambda *_a, **_k: None)
+            if cold_recovery:
+                with pytest.raises(RuntimeError, match="injected before tasks merge"):
+                    SitePackageService(host_paths).import_site(inbox, site_id=SITE, return_authority=authority)
+            else:
+                with pytest.raises(SiteStorageError) as pending:
+                    SitePackageService(host_paths).import_site(inbox, site_id=SITE, return_authority=authority)
+                assert pending.value.code == "SITE_IMPORT_RECOVERY_REQUIRED"
+                assert "other-writer-b" not in str(pending.value)
+        service = SitePackageService(host_paths)
+        [journal] = service.staging_lifecycle.sync_import_journal_dir.glob("*.json")
+        state = json.loads(journal.read_text(encoding="utf-8"))
+        assert state["state"] == "APPLYING"
+        # A crash can also leave the audit file before the APPLIED marker.
+        # Its presence alone must not advertise the unfinished return as a success.
+        audit_path = Path(state["audit_path"])
+        audit_path.parent.mkdir(parents=True, exist_ok=True)
+        audit_path.write_text(json.dumps({
+            "package_id": state["package_id"], "package_sha256": state["package_sha256"],
+            "base_revision": state["base_revision"], "raw_only": False,
+            "result": {"unfinished": True},
+        }), encoding="utf-8")
+        for _ in range(2):
+            recovery = service.recover_orphaned_staging()
+            assert recovery.status == "PARTIAL" and recovery.pending_sync_imports == 1
+            assert audit_path.is_file() and Path(state["recovery_path"]).is_dir()
+            assert names() == {a: "field-change-a", b: "other-writer-b"}
+        with pytest.raises(SiteStorageError) as pending:
+            service.import_site(inbox, site_id=SITE, return_authority=authority)
+        assert pending.value.code == "SITE_IMPORT_RECOVERY_REQUIRED"
+        result = service.import_site(inbox, site_id=SITE, return_authority=authority, raw_only=True)
+        assert result["package_type"] == "collection_return"
+        assert names() == {a: "field-change-a", b: "other-writer-b"}

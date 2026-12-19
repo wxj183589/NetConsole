@@ -120,6 +120,7 @@ def test_site_package_staging_recovers_interrupted_internal_and_publish_work(
         "completed_site_imports": 0,
         "restored_sync_imports": 0,
         "completed_sync_imports": 0,
+        "pending_sync_imports": 0,
         "rolled_back_lightweight_assets": 0,
         "completed_lightweight_assets": 0,
         "failures": [],
@@ -162,7 +163,7 @@ def test_site_package_staging_recovery_rejects_unbound_external_path(
 
 
 @pytest.mark.parametrize("mode", ["structured", "raw", "legacy-raw", "missing-mode", "invalid-mode", "assets-phase", "database-intent"])
-def test_site_sync_import_startup_recovery_restores_applying_operation(
+def test_site_sync_import_startup_recovery_only_removes_verified_assets(
     tmp_path: Path, mode: str,
 ) -> None:
     staged_asset_phase = mode in {"assets-phase", "database-intent"}
@@ -234,13 +235,24 @@ def test_site_sync_import_startup_recovery_restores_applying_operation(
     else:
         assert result.failures == []
 
-    expected = ("after",) if mode in {"raw", "assets-phase"} or untrusted_mode else ("before",)
+    expected = ("after",)
     with sqlite3.connect(devices) as connection:
         assert connection.execute("SELECT value FROM samples").fetchone() == expected
     with sqlite3.connect(tasks) as connection:
         assert connection.execute("SELECT value FROM samples").fetchone() == expected
     if untrusted_mode:
         return
+    if mode in {"structured", "legacy-raw", "database-intent"}:
+        assert result.status == "PARTIAL"
+        assert result.pending_sync_imports == 1 and result.restored_sync_imports == 0
+        assert lifecycle.has_pending_structured_sync_import(target)
+        assert not lifecycle.has_pending_structured_sync_import(paths.sites_dir / "another-site")
+        assert created.read_text(encoding="utf-8") == "new"
+        assert json.loads(metadata.read_text(encoding="utf-8"))["revision"] == 2
+        assert audit.is_file() and journal.is_file() and recovery.is_dir()
+        assert lifecycle.recover_orphans().pending_sync_imports == 1
+        return
+    assert result.pending_sync_imports == 0
     assert json.loads(metadata.read_text(encoding="utf-8"))["revision"] == (2 if mode == "assets-phase" else 1)
     assert not created.exists()
     assert not audit.exists()
