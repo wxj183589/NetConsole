@@ -5,12 +5,12 @@ import { fileURLToPath } from 'node:url'
 
 const appRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const projectRoot = resolve(appRoot, '..', '..')
-const selection = String(process.argv[2] || 'full').trim().toLowerCase()
-const python = discoverPython()
-
-if (selection !== 'full') {
-  throw new Error(`当前正式交付仅允许 Full Installer，当前为：${selection}`)
+const [edition = 'full', ...extraArgs] = process.argv.slice(2)
+const selection = edition.trim().toLowerCase()
+if (selection !== 'full' || extraArgs.length > 0) {
+  throw new Error('NETCONSOLE_PACKAGE_SELECTION_UNSUPPORTED: 旧版安装器只接受 full，不接受测试版或额外参数。')
 }
+const python = discoverPython()
 if (!python) throw new Error('未找到项目 .venv Python，无法构建版本安装包')
 
 const sourceRoot = resolve(projectRoot, 'src')

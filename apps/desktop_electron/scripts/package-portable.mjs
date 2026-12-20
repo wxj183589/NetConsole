@@ -3,6 +3,9 @@ import { existsSync, readFileSync, writeFileSync } from 'node:fs'
 import { dirname, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
+if (process.argv.length !== 2) {
+  throw new Error('NETCONSOLE_PACKAGE_SELECTION_UNSUPPORTED: 旧版便携入口不接受参数，不得用于测试版构建。')
+}
 if (process.platform !== 'win32') {
   throw new Error('免安装版仅支持在 Windows 环境打包')
 }

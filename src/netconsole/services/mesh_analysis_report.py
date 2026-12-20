@@ -648,15 +648,6 @@ def build_analysis_parameter_rows(
     return rows
 
 
-_SOURCE_PRIORITY = {"global_default": 0, "site_config": 1, "source_snapshot": 1, "report_override": 2}
-
-
-def _higher_priority_source(left: object, right: object) -> str:
-    left_text = str(left or "global_default")
-    right_text = str(right or "global_default")
-    return left_text if _SOURCE_PRIORITY.get(left_text, 0) >= _SOURCE_PRIORITY.get(right_text, 0) else right_text
-
-
 def _parameter_choice(
     key: str,
     override: Mapping[str, object],
