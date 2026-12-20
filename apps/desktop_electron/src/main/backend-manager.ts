@@ -1034,16 +1034,18 @@ export class PythonBackendManager {
 
   private async waitForProcessExitWithin(child: ManagedChildProcess, timeoutMs: number): Promise<boolean> {
     if (child.exitCode !== null || this.childExits.has(child)) return true
-    const exited = this.waitForProcessExit(child).then(() => true)
-    let timer: ReturnType<typeof setTimeout> | undefined
-    const timeout = new Promise<boolean>((resolvePromise) => {
-      timer = setTimeout(() => resolvePromise(false), timeoutMs)
+    return new Promise((resolvePromise) => {
+      const finish = (exited: boolean): void => {
+        clearTimeout(timer)
+        child.removeListener('exit', onExit)
+        child.removeListener('close', onExit)
+        resolvePromise(exited)
+      }
+      const onExit = (): void => finish(true)
+      const timer = setTimeout(() => finish(false), timeoutMs)
+      child.once('exit', onExit)
+      child.once('close', onExit)
     })
-    try {
-      return await Promise.race([exited, timeout])
-    } finally {
-      if (timer) clearTimeout(timer)
-    }
   }
 
   private async escalateTermination(child: ManagedChildProcess): Promise<void> {
@@ -1062,22 +1064,6 @@ export class PythonBackendManager {
       if (terminated && await this.waitForProcessExitWithin(child, this.options.processExitTimeoutMs)) return
     }
     throw new Error('Python backend did not exit after termination escalation')
-  }
-
-  private waitForProcessExit(child: ManagedChildProcess): Promise<void> {
-    if (child.exitCode !== null || this.childExits.has(child)) return Promise.resolve()
-    return new Promise((resolvePromise) => {
-      let settled = false
-      const finish = (): void => {
-        if (settled) return
-        settled = true
-        child.removeListener('exit', finish)
-        child.removeListener('close', finish)
-        resolvePromise()
-      }
-      child.once('exit', finish)
-      child.once('close', finish)
-    })
   }
 
   private transition(state: BackendStatus['state']): void {

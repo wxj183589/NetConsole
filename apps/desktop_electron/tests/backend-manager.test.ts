@@ -449,6 +449,29 @@ describe('PythonBackendManager', () => {
     expect(manager.getStatus().state).toBe('failed')
   })
 
+  it('releases timed-out exit observers without forgetting a still-owned child', async () => {
+    const child = new FakeChild(false, false)
+    child.stdin.on('data', (chunk) => {
+      if (!chunk.toString('utf8').includes('"command":"shutdown"')) return
+      child.stdout.write('{"event":"netconsole.electron_backend.shutdown_received"}\n')
+      child.stdout.write('{"event":"netconsole.electron_backend.shutdown_complete"}\n')
+    })
+    const { manager } = createManager({ child, processExitTimeoutMs: 5 })
+    await manager.start()
+    const exitObservers = child.listeners('exit')
+    const closeObservers = child.listeners('close')
+
+    await expect(manager.stop()).rejects.toThrow('did not exit after termination escalation')
+    expect(child.signals).toEqual(['SIGTERM', 'SIGKILL'])
+    expect(child.listeners('exit')).toEqual(exitObservers)
+    expect(child.listeners('close')).toEqual(closeObservers)
+    expect(manager.isOwnedProcessAlive()).toBe(true)
+    expect(manager.getStatus().state).toBe('failed')
+
+    child.exit(4)
+    expect(manager.isOwnedProcessAlive()).toBe(false)
+  })
+
   it.each([
     { ack: false, explicit: true, code: 4, reason: /unconfirmed shutdown drain/ },
     { ack: true, explicit: false, code: 7, reason: /code=7/ },
