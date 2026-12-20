@@ -527,6 +527,8 @@ def test_live_projection_pressure_binds_batch_and_preserves_raw(tmp_path, monkey
 
 
 def test_standard_product_start_health_and_stop_archive_expose_projection_deferral(tmp_path, monkeypatch):
+    import subprocess
+
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
@@ -535,10 +537,46 @@ def test_standard_product_start_health_and_stop_archive_expose_projection_deferr
     from netconsole.core.paths import PathResolver
     from netconsole.services.ground_unattended.application_service import GroundUnattendedApplicationService
     from netconsole.services.ground_unattended.supervisor import GroundUnattendedSupervisor
+    from tests.test_ground_unattended_api import _admit_synthetic_control
     from tests.test_ground_unattended_schedule import _BaseQuery, _MeshQuery, _VehicleQuery, _network_service
 
-    monkeypatch.delenv("NETCONSOLE_COLLECTION_MODE", raising=False)  # Exercise the actual legacy STANDARD router.
+    monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
     paths = PathResolver(tmp_path / "app", tmp_path / "data")
+    assert paths.data_environment.mode.value == "test"
+
+    def forbid(*_args, **_kwargs):
+        pytest.fail("this fixture can only exercise the local Syslog receiver")
+
+    def assert_loopback(address):
+        assert isinstance(address, tuple)
+        assert address[0] in {"127.0.0.1", "::1"}, address
+
+    class LoopbackSocket(socket.socket):
+        def bind(self, address):
+            assert_loopback(address)
+            return super().bind(address)
+
+        def connect(self, address):
+            assert_loopback(address)
+            return super().connect(address)
+
+        def connect_ex(self, address):
+            assert_loopback(address)
+            return super().connect_ex(address)
+
+        def sendto(self, data, *args):
+            assert_loopback(args[-1])
+            return super().sendto(data, *args)
+
+    resolve = socket.getaddrinfo
+
+    def resolve_loopback(host, *args, **kwargs):
+        assert_loopback((host,))
+        return resolve(host, *args, **kwargs)
+
+    monkeypatch.setattr(socket, "socket", LoopbackSocket)
+    monkeypatch.setattr(socket, "getaddrinfo", resolve_loopback)
+    monkeypatch.setattr(subprocess, "Popen", forbid)
     site = "site-a"
     paths.site_dir(site).mkdir(parents=True)
     repository = GroundUnattendedRepository(paths.ground_unattended_db_path(site), site_id=site)
@@ -559,6 +597,10 @@ def test_standard_product_start_health_and_stop_archive_expose_projection_deferr
         return start_receiver(**{**options, "listen_host": "127.0.0.1"})
 
     monkeypatch.setattr(receiver, "start", start_loopback)
+    monkeypatch.setattr(supervisor, "start", forbid)
+    monkeypatch.setattr(supervisor.heartbeat, "start", forbid)
+    monkeypatch.setattr(supervisor.fleet_ping, "start", forbid)
+    monkeypatch.setattr(supervisor.arp_collector, "collect", forbid)
     monkeypatch.setattr(supervisor, "_schedule_arp_poll", lambda *_: None)
     monkeypatch.setattr(supervisor, "_ensure_ac_resident_pollers", lambda *_: None)
     monkeypatch.setattr(supervisor, "_poll_if_due", lambda *_a, **_kw: None)
@@ -569,6 +611,7 @@ def test_standard_product_start_health_and_stop_archive_expose_projection_deferr
     app.state.ground_unattended_application_service = GroundUnattendedApplicationService(
         paths, site_id=site, repository=repository, supervisor=supervisor, network_service=_network_service(),
     )
+    _admit_synthetic_control(app.state.ground_unattended_application_service, monkeypatch)
     app.include_router(router, prefix="/api")
     root = "/api/rail-transit/ground-unattended"
     release = threading.Event()
