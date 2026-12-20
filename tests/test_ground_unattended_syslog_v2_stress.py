@@ -760,15 +760,27 @@ def test_gzip_replay_never_reads_unverified_replacement(registered_gzip_for_repl
     with gzip.open(path, "rb") as before:
         payload = before.read()
     replacement.write_bytes(gzip.compress(payload.replace(b"0200-0000-", b"0700-0000-"), mtime=0))
+    original_bytes = path.read_bytes()
+    replacement_bytes = replacement.read_bytes()
+    replacement_blocked = False
 
     def swap_on_rewind(*args, **kwargs):
-        os.replace(replacement, path)
+        nonlocal replacement_blocked
+        try:
+            os.replace(replacement, path)
+        except PermissionError as exc:
+            # Windows may prevent replacement of the open verified stream. Do
+            # not change the reader's sharing mode to force this fixture.
+            if os.name != "nt" or getattr(exc, "winerror", None) not in {5, 32}:
+                raise
+            replacement_blocked = True
         return seek(*args, **kwargs)
 
     monkeypatch.setattr(syslog_runtime, "_seek_recovery_cursor", swap_on_rewind)
     try:
         result = receiver.replay_pending_events()
     except ValueError as exc:
+        assert not replacement_blocked, "an unopened replacement must not invalidate the original stream"
         assert "source changed" in str(exc)
         assert repository.get_raw_file(row["file_id"])["parse_status"] == "PENDING_RECOVERY"
         assert repository.list_wmesh_events(run_id=receiver._run_id) == []
@@ -777,6 +789,12 @@ def test_gzip_replay_never_reads_unverified_replacement(registered_gzip_for_repl
         # Continuing is only valid if the original verified FD is still read.
         assert result["events_projected"] == 105
         assert all(item["peer_mac"].startswith("0200-") for item in repository.list_wmesh_events(run_id=receiver._run_id))
+    if replacement_blocked:
+        assert path.read_bytes() == original_bytes
+        assert replacement.read_bytes() == replacement_bytes
+    else:
+        assert not replacement.exists()
+        assert path.read_bytes() == replacement_bytes
 
 
 def test_in_place_gzip_change_preserves_only_already_confirmed_prefix(registered_gzip_for_replay, monkeypatch):
