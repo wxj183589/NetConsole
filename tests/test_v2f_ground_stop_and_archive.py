@@ -732,6 +732,138 @@ def test_actual_managed_dual_stop_drains_two_sources_and_never_reopens_their_sea
     assert snapshot() == before
 
 
+def test_managed_dual_stop_during_lifespan_exit_retains_only_confirmed_raw(managed_setup, monkeypatch):
+    from netconsole.services.ground_unattended.application_service import GroundUnattendedError
+
+    build_app, reader, snapshot, active, ledger = managed_setup
+    payloads = {
+        "quick_ping": (b'{"resp":{"host":"127.0.0.1","seq":1,"rtt":0}}\r\n',
+                       b'{"resp":{"host":"127.0.0.1","seq":2,"rtt":0.25}}\r\n'),
+        "syslog": (_FIRST, _SECOND),
+    }
+    sources = (
+        ("quick_ping", TargetRole.PRIMARY, CaptureFormat.PROCESS_OUTPUT_BYTES),
+        ("syslog", TargetRole.UNKNOWN, CaptureFormat.SYSLOG_APPLICATION_BYTES),
+    )
+    pending = {name: Event() for name, _, _ in sources}
+    release = {name: Event() for name, _, _ in sources}
+    sinks, lanes, acquisitions = {}, [], []
+    for index, (name, role, fmt) in enumerate(sources):
+        stream = StreamKey(V2, uid(110 + index), uid(120 + index), uid(130 + index))
+        sink = sinks[name] = FileReceiptSink(active.parent / "v2-capture", stream)
+
+        def read(selector, _remaining, _token, *, lane=name, observation_kind=fmt, target_role=role):
+            acquisitions.append((lane, selector))
+            assert selector in {"first", "last"}
+            return Capture(payloads[lane][selector == "last"], observation_kind, target_role)
+
+        def confirm(item, *, lane=name, store=sink):
+            if item.key.sequence == 2:
+                pending[lane].set()
+                assert release[lane].wait(4), "fixture did not release owned confirmation"
+                if lane == "syslog":
+                    raise OSError("synthetic sink rejected the second Syslog receipt before write")
+            return store.commit(item)
+
+        lanes.append(CaptureLane(name, stream, ("first", "last", "must-not-acquire"), read, confirm, fmt, role, segment=sink))
+
+    plan = MultiSourceCapturePlan(V2, tuple(lanes))
+    owner = GroundRunRegistry(ledger, active_data_root=active)
+    closing = Event()
+    close = owner.close
+
+    def observe_actual_close(*args, **kwargs):
+        closing.set()
+        return close(*args, **kwargs)
+
+    monkeypatch.setattr(owner, "close", observe_actual_close)
+    app = build_app(ground_v2_wiring=GroundV2Wiring(SITE, V2, CollectionEngine(), runs=owner, capture_plan=lambda: plan))
+    scope = {"expected_site_id": SITE, "mode": MODE.value}
+    requested = Event()
+    run_ids = []
+
+    def run_lifespan():
+        with TestClient(app) as client:
+            started = client.post(_ROOT + "/start", json=scope)
+            assert started.status_code == 202, started.text
+            run_ids.append(started.json()["run_id"])
+            assert all(event.wait(3) for event in pending.values())
+            assert client.get(_ROOT + "/archives").json()["items"] == []
+            stopped = client.post(_ROOT + f"/execution-runs/{run_ids[0]}/stop", json=scope)
+            assert stopped.status_code == 200 and stopped.json()["state"] == "STOP_REQUESTED"
+            still_pending = get(client, run_ids[0])
+            assert still_pending.status_code == 200 and still_pending.json()["state"] == "STOP_REQUESTED"
+            with pytest.raises(GroundUnattendedError) as rejected:
+                owner.pin_terminal(V2, SITE, MODE, run_ids[0])
+            assert rejected.value.code == "GROUND_V2_RUN_NOT_TERMINAL"
+            requested.set()
+
+    try:
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            exited = worker.submit(run_lifespan)
+            try:
+                assert requested.wait(12)
+                assert closing.wait(3)
+                run_id, = run_ids
+                assert not exited.done()
+                release["quick_ping"].set()
+                wait_until_sealed = monotonic() + 2
+                while True:
+                    try:
+                        confirm_count = sinks["quick_ping"].verify_seal().confirmed_count
+                    except FileNotFoundError:
+                        assert monotonic() < wait_until_sealed, "healthy lane never confirmed its seal"
+                        sleep(0.01)
+                    else:
+                        assert confirm_count == 2
+                        break
+                document = json.loads((ledger / "runs.json").read_bytes())
+                assert [(row["run_id"], row["state"]) for row in document["runs"]] == [(run_id, "STOP_REQUESTED")]
+                with pytest.raises(GroundUnattendedError) as rejected_pin:
+                    owner.pin_terminal(V2, SITE, MODE, run_id)
+                assert rejected_pin.value.code == "GROUND_V2_RUN_REGISTRY_UNAVAILABLE"
+                assert not exited.done()
+            finally:
+                for event in release.values():
+                    event.set()
+            exited.result(timeout=8)
+        assert not getattr(app.state, "shutdown_failed", False)
+        assert sorted(acquisitions) == [(name, selector) for name, _, _ in sources for selector in ("first", "last")]
+    finally:
+        assert owner.close()
+
+    writer = GroundRunRegistry(ledger, active_data_root=active)
+    try:
+        pin = writer.pin_terminal(V2, SITE, MODE, run_id)
+    finally:
+        assert writer.close()
+    original = snapshot()
+    with TestClient(build_app(ground_v2_terminal_reader=reader(pin))) as cold:
+        response = get(cold, run_id)
+        assert response.status_code == 200, response.text
+        status = response.json()
+        assert status["state"] == "FAILED"
+        progress = status["progress"]
+        assert (progress["received"], progress["persisted"], progress["failed"], progress["projected"]) == (4, 3, 1, 0)
+        assert progress["last_issue"] == "DURABILITY_UNCONFIRMED"
+        assert "raw_transfer_state" not in progress and "raw_segment_state" not in progress
+        assert [(row["name"], row["received"], row["persisted"], row["last_issue"], row["raw_segment_state"])
+                for row in progress["source_counts"]] == [
+            ("quick_ping", 2, 2, "CANCELLED", "SEALED_PARTIAL"),
+            ("syslog", 2, 1, "DURABILITY_UNCONFIRMED", "NOT_SEALED"),
+        ]
+        assert cold.get(_ROOT + "/archives").json()["items"] == []
+    assert snapshot() == original
+    assert not list(active.rglob("*.zip"))
+    for name, sink in sinks.items():
+        assert sink.replay(ObservationKey(sink.stream, 1)).received.capture.payload == payloads[name][0]
+    assert sinks["quick_ping"].replay(ObservationKey(sinks["quick_ping"].stream, 2)).received.capture.payload == payloads["quick_ping"][1]
+    with pytest.raises(FileNotFoundError):
+        sinks["syslog"].replay(ObservationKey(sinks["syslog"].stream, 2))
+    with pytest.raises(FileNotFoundError):
+        sinks["syslog"].verify_seal()
+
+
 @pytest.mark.parametrize("ac_failed_to_drain", [False, True])
 def test_cold_recovery_between_run_end_and_normal_stop_receipt_keeps_drain_result(
     legacy, monkeypatch, ac_failed_to_drain,
