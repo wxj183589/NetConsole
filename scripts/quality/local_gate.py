@@ -439,6 +439,10 @@ def required_suites(context: GateContext) -> tuple[str, ...]:
 def _run_step(step: CommandStep, environment: Mapping[str, str]) -> int:
     print(f"  $ {' '.join(step.argv)}")
     step_environment = dict(environment)
+    if step.label == "electron-tests":
+        # The linked checkout need not contain its own .venv. Use the same
+        # interpreter that already runs the gate, not a machine PATH lookup.
+        step_environment.setdefault("NETCONSOLE_PYTHON", sys.executable)
     if "pytest" in step.argv and step_environment.get("NETCONSOLE_TEST_RUN_ID"):
         step_environment["NETCONSOLE_TEST_RUN_ID"] = (
             f"{step_environment['NETCONSOLE_TEST_RUN_ID']}-{step.label}"

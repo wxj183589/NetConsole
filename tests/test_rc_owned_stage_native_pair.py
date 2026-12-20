@@ -11,14 +11,15 @@ from netconsole.core.rc_storage_admission import RcStorageRejected
 from netconsole.storage import v2_windows_rc_test_preflight as native
 from scripts.build import prepare_rc_stage
 from scripts.testing import verify_rc_owned_stage as verification
-from tests.test_v2_windows_rc_test_preflight import _set_fixture_acl, test_env  # noqa: F401
+from tests.test_v2_windows_rc_test_preflight import _configure_test_env, _set_fixture_acl
 
 _RUN = "same-stage"
 _MARKER = ".netconsole-rc-owner.json"
 
 
 @pytest.fixture
-def fixture(tmp_path, monkeypatch, test_env):
+def fixture(tmp_path, monkeypatch):
+    _configure_test_env(monkeypatch)
     workspace = tmp_path.resolve(strict=True)
     assert workspace == tmp_path and workspace.is_dir()
     run = workspace / "test-data" / "NetConsole" / "_runs" / "rc-owner" / _RUN

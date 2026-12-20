@@ -10,6 +10,12 @@ import {
   WINDOWS_TEST_DATA_ROOT,
 } from '../src/main/development-data-root'
 
+function isolatedRun(prefix: string): string {
+  const runs = join(WINDOWS_TEST_DATA_ROOT, '_runs', 'electron-unit')
+  mkdirSync(runs, { recursive: true })
+  return mkdtempSync(join(runs, prefix))
+}
+
 describe('Electron desktop storage context', () => {
   it('uses persistent storage without temporary markers', () => {
     expect(resolveDesktopStorageContext({
@@ -69,7 +75,7 @@ describe('Electron desktop storage context', () => {
   })
 
   it('accepts and cleans only the exact isolated runtime layout', () => {
-    const tempRoot = mkdtempSync(join(tmpdir(), 'netconsole-electron-test-'))
+    const tempRoot = isolatedRun('storage-')
     const runtimeRoot = join(tempRoot, 'NetConsole-Codex-safe')
     const dataRoot = runtimeRoot
     const userDataRoot = join(runtimeRoot, 'runtime', 'electron', 'user-data')
@@ -83,7 +89,7 @@ describe('Electron desktop storage context', () => {
         NETCONSOLE_DATA_ROOT: dataRoot,
       }, tempRoot)
       expect(context).toMatchObject({ mode: 'isolated_test', persistent: false, dataRoot: runtimeRoot, userDataRoot })
-      cleanupIsolatedDesktopRuntime(context.dataRoot, tempRoot)
+      cleanupIsolatedDesktopRuntime(context.dataRoot)
       expect(existsSync(runtimeRoot)).toBe(false)
     } finally {
       rmSync(tempRoot, { recursive: true, force: true })
@@ -104,8 +110,7 @@ describe('Electron desktop storage context', () => {
 
   it('rejects sibling-prefix paths and redirected isolated roots', () => {
     const tempRoot = mkdtempSync(join(tmpdir(), 'netconsole-electron-boundary-'))
-    const root = join(WINDOWS_TEST_DATA_ROOT, 'boundary-test')
-    mkdirSync(root, { recursive: true })
+    const root = isolatedRun('boundary-')
     try {
       expect(() => resolveDesktopStorageContext({
         NETCONSOLE_STORAGE_MODE: 'isolated_test',

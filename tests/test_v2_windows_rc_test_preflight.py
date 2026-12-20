@@ -13,8 +13,7 @@ _RUN = "probe-1"
 _NATIVE = pytest.mark.skipif(os.name != "nt", reason="requires Windows local NTFS")
 
 
-@pytest.fixture
-def test_env(monkeypatch):
+def _configure_test_env(monkeypatch):
     for key, value in (
         ("NETCONSOLE_RUNTIME_MODE", "test"),
         ("NETCONSOLE_STORAGE_MODE", "isolated_test"),
@@ -24,6 +23,11 @@ def test_env(monkeypatch):
         monkeypatch.setenv(key, value)
     for key in ("NETCONSOLE_DATA_ROOT", "NETCONSOLE_RUNTIME_ROOT", "NETCONSOLE_DEV_REAL_DATA"):
         monkeypatch.delenv(key, raising=False)
+
+
+@pytest.fixture
+def test_env(monkeypatch):
+    _configure_test_env(monkeypatch)
 
 
 def test_rejects_wrong_mode_role_run_and_overrides_before_native(test_env, monkeypatch):
