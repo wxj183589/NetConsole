@@ -672,3 +672,42 @@ def test_actual_ground_managed_mode_starts_two_scoped_sources_in_one_task(monkey
             assert (item.capture.format, item.capture.role, item.capture.payload) == (
                 lane.expected_format, lane.expected_role, payload,
             )
+
+
+def test_product_close_revokes_stale_capture_and_replay_ports(monkeypatch):
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
+    for key in (
+        "NETCONSOLE_ACTIVE_SITE_ID", "NETCONSOLE_SITE_DATA_MODE",
+        "NETCONSOLE_V2_REPOSITORY_PROFILE", "NETCONSOLE_DEV_REAL_DATA",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    task = repository_workspace_root() / "test-data" / "NetConsole" / "_runs" / "pc14-owner-close"
+    task.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=task) as temporary:
+        root = Path(temporary).resolve()
+        active = root / "active"
+        shadow = Shadow(root / "v2-shadow", uid(1))
+        shadow.create()
+        monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(active))
+        monkeypatch.setenv("NETCONSOLE_V2_REPOSITORY_ROOT", str(shadow.root))
+        monkeypatch.setenv("NETCONSOLE_V2_SITE_UUID", shadow.site)
+
+        def reject_late_factory():
+            pytest.fail("an ended owner must not construct a new capture or replay")
+
+        wiring = GroundV2Wiring(
+            DEFAULT_SITE, shadow.site, CollectionEngine(),
+            capture=reject_late_factory, replay=reject_late_factory,
+        )
+        app = create_app(RuntimeMode.TEST, paths=PathResolver(data_root=active), ground_v2_wiring=wiring)
+        with TestClient(app):
+            ports = app.state.ground_unattended_application_service.v2_mode_ports
+            assert callable(ports.collect_only) and callable(ports.offline_replay)
+
+        for start in (ports.collect_only, ports.offline_replay):
+            result = start(DEFAULT_SITE)
+            assert not result.accepted and result.state == "ERROR"
+            assert result.progress.last_issue == "CANCELLED"
+            assert result.progress.received == result.progress.persisted == result.progress.projected == 0

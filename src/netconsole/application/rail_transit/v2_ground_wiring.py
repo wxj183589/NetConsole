@@ -309,8 +309,11 @@ class GroundV2Wiring:
                ) -> GroundActionResponseDTO:
         if site != self.legacy_site:
             raise GroundUnattendedError("GROUND_V2_SCOPE", "V2 任务绑定与当前局点不符", status_code=409)
+        if self._standard_state.closing.is_set():
+            return _dto(CollectionProgress(last_issue=CollectionIssue.CANCELLED), mode)
         if self.runs is not None:
             return self.runs.submit_observed(site, mode, work)
+        # A request may cancel itself; its token must not close the owner.
         return _dto(work(Event(), None), mode)
 
     def _require_scope(self, site: str, stream: StreamKey) -> None:
