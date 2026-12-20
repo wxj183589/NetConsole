@@ -10,6 +10,7 @@ from pathlib import Path
 from threading import Event
 from uuid import UUID, uuid4, uuid5
 
+from netconsole.core.ping.fping_v5_models import TIMED_OUTPUT_SELECTOR
 from netconsole.core.ping.fping_v5_runner import FPING_OUTPUT_LIMIT
 from netconsole.core.v2_collection_engine import (
     Capture, CollectionEngine, CollectionMode, DurableReceipt, Limits, Received,
@@ -79,7 +80,7 @@ class QuickPingV2Output:
             if timed is not None:
                 if stamp is None or timeout is None:
                     raise ValueError("capture-time parser inputs are missing")
-                selector = "fping_combined_output_timed_v1"
+                selector = TIMED_OUTPUT_SELECTOR
 
                 def write(received: Received) -> DurableReceipt:
                     return timed(scope, received, stamp, timeout)

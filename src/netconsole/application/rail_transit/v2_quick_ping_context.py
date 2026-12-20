@@ -5,12 +5,11 @@ import json
 import math
 import os
 from dataclasses import asdict, dataclass
-from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
 
 from netconsole.application.rail_transit.v2_quick_ping_transfer import QuickPingOriginPin, _validated_output
-from netconsole.core.ping.fping_v5_models import FpingV5Sample
+from netconsole.core.ping.fping_v5_models import FpingV5Sample, TIMED_OUTPUT_SELECTOR, validate_timed_parser_inputs
 from netconsole.core.ping.fping_v5_runner import FPING_OUTPUT_LIMIT
 from netconsole.core.ping.fping_v5_parser import parse_fping_v5_json_line
 from netconsole.core.v2_collection_engine import CollectionMode, Received
@@ -20,17 +19,14 @@ from netconsole.storage.v2_collection_file_raw import FileReceiptSink, _director
 from netconsole.storage.v2_sealed_transfer import SealedTransferPin
 from netconsole.storage.v2_single_transfer_adoption import restore_single
 
-_SELECTOR = "fping_combined_output_timed_v1"
+_SELECTOR = TIMED_OUTPUT_SELECTOR
 _LIMIT = 8192
 
 
 def _witness(origin: QuickPingOriginPin, stamp: str, timeout: int) -> bytes:
-    if (type(origin) is not QuickPingOriginPin or type(timeout) is not int or not 1 <= timeout <= 60_000
-            or type(stamp) is not str or len(stamp) > 40):
+    if type(origin) is not QuickPingOriginPin:
         raise ValueError("invalid capture-time parser inputs")
-    moment = datetime.fromisoformat(stamp)
-    if moment.utcoffset() is None or moment.isoformat(timespec="milliseconds") != stamp:
-        raise ValueError("explicit canonical host receive time and offset required")
+    validate_timed_parser_inputs(stamp, timeout)
     return _wire({
         "schema": "netconsole.quick_ping.parser_inputs/v1", "clock": "host_output_read_local_offset",
         "origin": asdict(origin), "received_ts": stamp, "timeout_ms": timeout,

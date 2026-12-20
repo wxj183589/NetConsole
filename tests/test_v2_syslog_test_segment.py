@@ -230,3 +230,57 @@ def test_crash_verification_uses_only_committed_wal_copy(paths, tmp_path, case):
         assert raw_path.read_bytes() == original[0] and index_path.read_bytes() == original[1]
         assert index_path.with_name(index_path.name + "-wal").read_bytes() == original[2]
         assert not list(tmp_path.glob("v2-crash-verify-*"))
+
+
+def test_quick_ping_timed_bytes_are_not_syslog_and_need_paired_confirmation(paths):
+    from netconsole.storage import v2_syslog_test_segment as storage
+
+    stamp = "2026-12-20T14:00:00.007+08:00"
+    received = Received(
+        ObservationKey(STREAM, 1), "fping_combined_output_timed_v1", 1,
+        Capture(b'{"resp":{"host":"127.0.0.1","seq":1,"rtt":1.2,"size":64}}\n',
+                CaptureFormat.PROCESS_OUTPUT_BYTES, TargetRole.PRIMARY),
+        123_456,
+    )
+    raw, index = paths
+    with _open(paths) as (syslog, db):
+        with pytest.raises(ValueError, match="does not belong"):
+            syslog.persist(received)
+        assert db.execute("SELECT count(*) FROM test_syslog_receipt").fetchone()[0] == 0
+    assert raw.read_bytes() == b""
+
+    qp_index = index.with_name("quick-ping.db")
+    with closing(Database(qp_index).connect()) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+    with raw.open("r+b", buffering=0) as handle, closing(Database(qp_index).connect()) as db:
+        db.row_factory = None
+        db.execute("PRAGMA synchronous=FULL")
+        quick_ping = storage.TestQuickPingReceiptSegment(handle, db, STREAM, role=TargetRole.PRIMARY)
+        with pytest.raises(ValueError, match="parser inputs"):
+            quick_ping.persist(received, stamp, True)
+        assert raw.read_bytes() == b""
+        with pytest.raises(ValueError, match="canonical host receive time"):
+            quick_ping.persist(received, "2026-12-20T14:00:00.007", 200)
+        assert raw.read_bytes() == b""
+        receipt = quick_ping.persist(received, stamp, 200)
+        assert receipt.raw.byte_length == len(received.capture.payload) and not receipt.replayed
+        with pytest.raises(ValueError, match="immutable"):
+            quick_ping.persist(received, stamp, 201)
+        quick_ping.seal(1)
+
+    with raw.open("r+b", buffering=0) as handle, closing(Database(qp_index).connect()) as db:
+        db.row_factory = None
+        db.execute("PRAGMA synchronous=FULL")
+        with pytest.raises(ValueError, match="another stream"):
+            TestSyslogReceiptSegment(handle, db, STREAM)
+        with pytest.raises(ValueError, match="another stream"):
+            storage.TestQuickPingReceiptSegment(handle, db, STREAM, role=TargetRole.BACKUP)
+        quick_ping = storage.TestQuickPingReceiptSegment(handle, db, STREAM, role=TargetRole.PRIMARY)
+        (entry,) = quick_ping.replay_sealed()
+        assert entry.capture.received == received
+        assert (entry.received_ts, entry.timeout_ms) == (stamp, 200)
+        db.execute("UPDATE test_syslog_receipt SET witness=json_remove(witness, '$.timeout_ms')")
+        db.commit()
+        with pytest.raises(ValueError, match="parser inputs"):
+            quick_ping.replay_sealed()
+    assert raw.read_bytes() == received.capture.payload

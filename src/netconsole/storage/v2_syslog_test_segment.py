@@ -1,4 +1,4 @@
-"""Bounded Syslog receipt-segment experiment with caller-owned TEST handles.
+"""Bounded receipt-segment experiment with caller-owned TEST handles.
 
 This implements the ordering contract, not the Windows product authority.
 The caller owns and pre-provisions the segment and SQLite index. This module
@@ -8,13 +8,14 @@ does not create a directory or file, register a source, or enable a listener.
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 import json
 import os
 import sqlite3
 import stat
 from typing import BinaryIO, Iterator
 
+from netconsole.core.ping.fping_v5_models import TIMED_OUTPUT_SELECTOR, validate_timed_parser_inputs
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_engine import Capture, DurableReceipt, Received, VerifiedReplay
@@ -39,19 +40,26 @@ def _canonical(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
-class TestSyslogReceiptSegment:
+class _TestReceiptSegment:
     """One pre-existing segment and a dedicated WAL/FULL SQLite confirmation index."""
 
     __test__ = False
 
-    def __init__(self, raw: BinaryIO, index: sqlite3.Connection, stream: StreamKey) -> None:
+    def __init__(
+        self, raw: BinaryIO, index: sqlite3.Connection, stream: StreamKey,
+        *, capture_format: CaptureFormat, role: TargetRole, selector: str | None = None,
+    ) -> None:
         _require_test()
         if type(stream) is not StreamKey:
             raise ValueError("one adopted TEST stream is required")
         self._raw = raw
         self._index = index
         self._stream = stream
-        self._scope = _canonical(asdict(stream))
+        self._format, self._role, self._selector = capture_format, role, selector
+        # Scope encoding for existing Syslog segments (including crash recovery) stays unchanged.
+        self._scope = _canonical(asdict(stream) if selector is None else {
+            "stream": asdict(stream), "selector": selector, "role": role.value,
+        })
         self._size()
         with self._transaction():
             index.execute(
@@ -121,23 +129,37 @@ class TestSyslogReceiptSegment:
         if raw.byte_length != size or raw.sha256 != digest:
             raise ValueError("Raw bytes do not match the committed receipt")
         metadata = json.loads(witness)
+        if self._selector is not None:
+            if metadata.get("selector") != self._selector:
+                raise ValueError("invalid timed Quick Ping selector")
+            self._parser_inputs(metadata)
         received = Received(
             ObservationKey(self._stream, sequence), metadata["selector"], metadata["attempt"],
-            Capture(payload, CaptureFormat.SYSLOG_APPLICATION_BYTES, TargetRole.UNKNOWN), metadata["received_at"],
+            Capture(payload, self._format, self._role), metadata["received_at"],
         )
         return VerifiedReplay(received, DurableReceipt(received.key, raw, replayed=True))
 
-    def persist(self, received: Received) -> DurableReceipt:
+    @staticmethod
+    def _parser_inputs(metadata: dict) -> tuple[str, int]:
+        return validate_timed_parser_inputs(metadata.get("received_ts"), metadata.get("timeout_ms"))
+
+    def _persist(self, received: Received, parser: tuple[str, int] | None = None) -> DurableReceipt:
         if (
             type(received) is not Received or received.key.stream != self._stream
-            or received.capture.format is not CaptureFormat.SYSLOG_APPLICATION_BYTES
-            or received.capture.role is not TargetRole.UNKNOWN
+            or received.capture.format is not self._format
+            or received.capture.role is not self._role
+            or (self._selector is not None and received.selector != self._selector)
             or len(received.capture.payload) > _MAX_PAYLOAD
         ):
-            raise ValueError("Syslog input does not belong to the adopted TEST stream")
-        witness = _canonical({
+            raise ValueError("capture input does not belong to the adopted TEST stream")
+        metadata = {
             "selector": received.selector, "attempt": received.attempt, "received_at": received.host_received_ns,
-        })
+        }
+        if self._selector is not None:
+            if parser is None:
+                raise ValueError("missing capture-time parser inputs")
+            metadata["received_ts"], metadata["timeout_ms"] = validate_timed_parser_inputs(*parser)
+        witness = _canonical(metadata)
         sequence = received.key.sequence
         with self._transaction():
             sealed = self._sealed()
@@ -147,15 +169,15 @@ class TestSyslogReceiptSegment:
             ).fetchone()
             if prior is not None:
                 replay = self._read_row(prior)
-                if replay.received != received:
-                    raise ValueError("immutable Syslog observation conflict")
+                if replay.received != received or (parser is not None and prior[4] != witness):
+                    raise ValueError("immutable capture observation conflict")
                 return replay.receipt
             if sealed is not None:
-                raise ValueError("the Syslog generation is sealed")
+                raise ValueError("the capture generation is sealed")
             last = self._last_sequence()
             expected, confirmed_end = (1, 0) if last is None else (last[0] + 1, last[1])
             if sequence != expected or sequence > _MAX_COUNT:
-                raise ValueError("non-contiguous or oversized Syslog generation")
+                raise ValueError("non-contiguous or oversized capture generation")
             if self._size() != confirmed_end:
                 raise ValueError("unconfirmed Raw tail; preserve the segment for review")
             payload = received.capture.payload
@@ -164,7 +186,7 @@ class TestSyslogReceiptSegment:
             raw = RawObject.from_bytes(self._stream.site_id, payload)
             self._raw.seek(confirmed_end)
             if self._raw.write(payload) != len(payload):
-                raise OSError("short Syslog segment write")
+                raise OSError("short Raw segment write")
             self._raw.flush()
             os.fsync(self._raw.fileno())
             self._index.execute(
@@ -173,7 +195,7 @@ class TestSyslogReceiptSegment:
             )
         return DurableReceipt(received.key, raw)
 
-    def _verify_sealed_inventory(self, expected_count: int) -> tuple[VerifiedReplay, ...]:
+    def _verify_sealed_inventory(self, expected_count: int):
         if type(expected_count) is not int or not 0 <= expected_count <= _MAX_COUNT:
             raise ValueError("invalid confirmed source count")
         rows = self._index.execute(
@@ -185,8 +207,8 @@ class TestSyslogReceiptSegment:
         verified = []
         for sequence, row in enumerate(rows, 1):
             if row[:2] != (sequence, offset):
-                raise ValueError("gap or overlap in confirmed Syslog receipts")
-            verified.append(self._read_row(row))
+                raise ValueError("gap or overlap in confirmed Raw receipts")
+            verified.append((self._read_row(row), row[4]))
             offset += row[2]
         if self._size() != offset:
             raise ValueError("unconfirmed Raw tail; preserve the segment for review")
@@ -196,7 +218,7 @@ class TestSyslogReceiptSegment:
         with self._transaction():
             prior = self._sealed()
             if prior is not None and prior != confirmed_source_count:
-                raise ValueError("conflicting Syslog seal")
+                raise ValueError("conflicting Raw seal")
             self._verify_sealed_inventory(confirmed_source_count)
             if prior is None:
                 self._index.execute(
@@ -204,9 +226,48 @@ class TestSyslogReceiptSegment:
                     (confirmed_source_count,),
                 )
 
-    def replay_sealed(self) -> tuple[VerifiedReplay, ...]:
+    def _sealed_rows(self):
         with self._transaction():
             count = self._sealed()
             if count is None:
-                raise ValueError("no confirmed Syslog generation seal")
+                raise ValueError("no confirmed capture generation seal")
             return self._verify_sealed_inventory(count)
+
+
+
+@dataclass(frozen=True, slots=True)
+class TimedQuickPingReplay:
+    capture: VerifiedReplay
+    received_ts: str
+    timeout_ms: int
+
+
+class TestSyslogReceiptSegment(_TestReceiptSegment):
+    def __init__(self, raw: BinaryIO, index: sqlite3.Connection, stream: StreamKey) -> None:
+        super().__init__(raw, index, stream, capture_format=CaptureFormat.SYSLOG_APPLICATION_BYTES,
+                         role=TargetRole.UNKNOWN)
+
+    def persist(self, received: Received) -> DurableReceipt:
+        return self._persist(received)
+
+    def replay_sealed(self) -> tuple[VerifiedReplay, ...]:
+        return tuple(entry for entry, _ in self._sealed_rows())
+
+
+class TestQuickPingReceiptSegment(_TestReceiptSegment):
+    """Original fping output and parser-time inputs confirmed in the same receipt."""
+
+    def __init__(self, raw: BinaryIO, index: sqlite3.Connection, stream: StreamKey, *, role: TargetRole) -> None:
+        if role is not TargetRole.PRIMARY and role is not TargetRole.BACKUP:
+            raise ValueError("explicit Quick Ping target role required")
+        super().__init__(raw, index, stream, capture_format=CaptureFormat.PROCESS_OUTPUT_BYTES, role=role,
+                         selector=TIMED_OUTPUT_SELECTOR)
+
+    def persist(self, received: Received, stamp: str, timeout: int) -> DurableReceipt:
+        return self._persist(received, (stamp, timeout))
+
+    def replay_sealed(self) -> tuple[TimedQuickPingReplay, ...]:
+        return tuple(
+            TimedQuickPingReplay(entry, *self._parser_inputs(json.loads(witness)))
+            for entry, witness in self._sealed_rows()
+        )

@@ -11,7 +11,7 @@
 | R0 | Git、架构与台账 PC-00 | PARTIAL | 旧版历史保留；单 nc-v2、Git 对象可恢复、ROG 正常快进和独立回读；C15 全 34 行及现有 12 门 | ROG 实际中转；完整 L4 未通过 | 不适用 | 固定 HEAD、父树、证据来源、合同版本；仅补缺证 | [C15](C15-module-migration.md)、[原架构矩阵](V2-ARCHITECTURE-COMPLIANCE-MATRIX.md) |
 | R0 | 数据分层、身份与旧依赖 PC-01 | PARTIAL | 旧 SQLite/文件兼容；Raw/Facts/Derived、Static/Dynamic/Jobs、稳定身份与局点隔离已有底座 | 分项隔离 | 未验 | 核对事实源、兼容读取和所有者。F 可逐模块退役已替换的旧运行源码；保留仍有效的历史读取、迁移和数据 | [原架构矩阵](V2-ARCHITECTURE-COMPLIANCE-MATRIX.md) |
 | R1 | Windows Syslog PC-10 / A/W | ISOLATED | 旧 Ground Syslog 仍默认；真实 UDP→私有 NTFS Raw→WAL/FULL 回执，三点进程中断保全。副本核验 0/0/1，拒错代次、摘要、范围；当前 Windows 22 项、Linux 32 项（4 Windows 专项跳过） | ROG 真实隔离；未验原件冷恢复、断电或 Electron 正式装配 | 未验 | 把确认结果接入隔离冷启动只读消费入口；禁止删 WAL、伪封段或提前切默认 | 14ab43d4ac6b892675f3e9e610bed3a0954ff3bb |
-| R1 | Quick Ping PC-11 | ISOLATED | 旧手动采集/历史；真实 worker + 合成 fping 已核进程退出、停机排空和切站拒旧 | 未验真实 Windows fping 整链 | 未验 | 固定真实 fping 的输出/超时/取消和 A→B→A、区分历史与原始帧 | [C15 M11](C15-module-migration.md) |
+| R1 | Quick Ping PC-11 | ISOLATED | 旧手动采集/历史；真实 worker + 合成 fping 已核进程退出、停机排空和切站拒旧。隔离回执将 fping 进程原字节与解析时间、超时在同一确认事务中持久化 | Windows 本机回环已验旧 API → 实际 fping → 停止及冷读历史（`f293e17e`）；新回执未接入 Windows 产品 | 未验 | 固定真实产品进程、局点及目标身份；验证 Windows V2 Raw 和 A→B→A。旧历史不是 Raw | [C15 M11](C15-module-migration.md) |
 | R1 | Heartbeat / 基础采集 PC-12 | ISOLATED | 保留旧驻留路径；隔离分片有 Raw 与回执、GAP 不填零。终态落盘未确认时禁止假停用或提前重启 | Windows 定向 4/4；整模块 26/29，3 项在同配置正式基线复现，未豁免 | 未验 | 依赖 PC-10/PC-15；调度、身份/重试/故障恢复先取证，不把历史当实时帧 | 37877ef1f94a963c816d4e02ac4954a0ebbf261f；[C15 M12](C15-module-migration.md) |
 | R1 | 轨旁 AP/AC PC-13 | PARTIAL | 旧交换机/AC/FIT-AP、LLDP/光衰；无规划可用，Vue/XLSX 同序 12 列；显式零/迟到及首次发现有定向证据，AC 旧组不当当前 | 既有杭9/10 各自开发数据隔离对账 336/958 行；不是当前采集或原生 Excel/WPS GUI | 未验 | B 已恢复产品研发；普通 Electron 更新光衰仍需把受信 Raw 确认接入登记 Worker。杭9/10 独立保留缺证；V5/V9/ZTE/Excel/WPS 分别取证 | [C15 M07/M09/M23](C15-module-migration.md)、[原架构矩阵](V2-ARCHITECTURE-COMPLIANCE-MATRIX.md) |
 | R1 | 地面无人值守 PC-14 | PARTIAL | 旧实时/停止归档/回放；隔离 HTTP 覆盖目标、重叠、晚到、ZIP、Raw 缺口及只读终态；ZIP 已就绪但终态回执未写时，冷恢复保留已记录的原件清理状态（不重删） | 未验全源 Windows 正式链 | 未验 | 依赖 PC-10/11/12/15；普通 STOP 不是 READY，手动 Quick Ping 仍独立，不承诺全源一键归档 | [原架构矩阵 T16](V2-ARCHITECTURE-COMPLIANCE-MATRIX.md) |
@@ -83,7 +83,7 @@ F（G08/G09）与产品接管及 Windows 构建并行。已经证实被替换并
 | M08 AC MESH Link | REUSE / P1 | R2 / PC-21 | ISOLATED | AC Mesh-Link 手动与常驻 worker；等采集钟和设备钟及同刻冲突复核 |
 | M09 轨旁 AP 业务与光衰 | REFACTOR / P0 | R1 / PC-13 | PARTIAL | 12 列、不依赖规划、定向发布与两站开发核对；真实默认仍未验 |
 | M10 无人值守生命周期 | REFACTOR / P0 | R1 / PC-14 | PARTIAL | 受管 STOP 与归档分证据；全源、停机和冷恢复未闭环 |
-| M11 Quick Ping | REUSE / P0 | R1 / PC-11 | ISOLATED | 实际 worker 与合成 fping；待 Windows 真进程、原文和切站 |
+| M11 Quick Ping | REUSE / P0 | R1 / PC-11 | ISOLATED | Windows 旧链已验真实 fping；隔离回执已配对保存 Raw 与解析证据，待真实 Windows V2 接线及切站 |
 | M12 Heartbeat | REUSE / P0 | R1 / PC-12 | ISOLATED | Heartbeat 记录与原始采样不同层；待真实停机/重试 |
 | M13 Syslog | REFACTOR / P0 | R1 / PC-10 | ISOLATED | 真实 Windows TEST UDP、原件保全、私有副本核验；未开启原件自动冷恢复 |
 | M14 历史归档/回放 | REFACTOR / P0 | R2 / PC-20 | PARTIAL | 精确目标、缺口与事件上下文；未验全部 History V2 正式入口和导出 |
