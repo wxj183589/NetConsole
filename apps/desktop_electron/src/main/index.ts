@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process'
 import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { dirname, join, resolve } from 'node:path'
+import { requireLegacyPackagedStartup } from './rc-packaged-identity.mjs'
 
 import { DESKTOP_IPC, DESKTOP_SESSION_COOKIE, DESKTOP_SESSION_HEADER, type CloseToTrayState, type DesktopResolvedTheme, type NativeActionResult, type RendererHostReport, type RendererRecoveryState, type RendererWorkloadReport, type SiteStorageRestartRequest, type TaskWindowContext, type WorkspaceWindowOpenRequest, type WorkspaceWindowSnapshot, type WorkspaceWindowStateResult } from '../shared/bridge'
 import { BackendActiveSiteStartupError, PythonBackendManager, type BackendRestartShutdown, type BackendRuntimeInfo } from './backend-manager'
@@ -69,6 +70,19 @@ import {
   isTrustedRendererSender,
   secureWebPreferences,
 } from './security'
+
+// Resolve package identity before selecting any storage, legacy portable
+// fallback, or single-instance lock. Missing/malformed packaged metadata and
+// any RC identity fail closed until the paired RC Backend is ready.
+if (app.isPackaged) {
+  requireLegacyPackagedStartup(
+    () => JSON.parse(readFileSync(join(app.getAppPath(), 'package.json'), 'utf8')),
+    () => {
+      console.error('NETCONSOLE_PACKAGED_STARTUP_IDENTITY_BLOCKED')
+      app.exit(78)
+    },
+  )
+}
 
 let desktopDataRootResolution!: ReturnType<typeof resolveDesktopDataRootConfiguration>
 let desktopStorageContext!: ReturnType<typeof resolveDesktopStorageContext>
