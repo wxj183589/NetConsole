@@ -15,7 +15,9 @@ from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.site_identity import validate_site_name
 from netconsole.core.v2_heartbeat_shard_contract import HeartbeatRoster, heartbeat_shard_source
 from netconsole.core.v2_identity_contract import StreamKey
-from netconsole.models.api.ground_unattended import GroundHistoryPageDTO, GroundHistoryRecordDTO
+from netconsole.models.api.ground_unattended import (
+    GroundHistoryPageDTO, GroundHistoryRecordDTO, WindowsLocalHeartbeatBindingDTO,
+)
 from netconsole.storage.v2_windows_capture_probe import (
     probe_private_windows_capture, read_windows_test_active_app_config, require_windows_test_capture_scope,
 )
@@ -58,6 +60,9 @@ def require_local_test_heartbeat_scope(mode: RuntimeMode, registration: LocalTes
         mode is not RuntimeMode.TEST
         or type(registration) is not LocalTestHeartbeatRegistration
         or os.environ.get("NETCONSOLE_RUNTIME_MODE") != "test"
+        or os.environ.get("NETCONSOLE_STORAGE_MODE") != "isolated_test"
+        or os.environ.get("NETCONSOLE_COLLECTION_MODE") != "disabled"
+        or os.environ.get("NETCONSOLE_ALLOW_PRODUCTION_WRITE") != "0"
         or os.environ.get("NETCONSOLE_DEV_REAL_DATA") not in {None, "0"}
         or any(key in os.environ for key in (
             "NETCONSOLE_V2_REPOSITORY_ROOT",
@@ -145,6 +150,27 @@ class WindowsLocalHeartbeatOwner:
             raise ValueError("invalid local TEST application pointer")
         return tuple(config.get(key, "") for key in ("current_site", "active_site_id", "trackside_site_activation"))
 
+    def binding(self, alias: str) -> WindowsLocalHeartbeatBindingDTO | None:
+        """Describe a current registration without opening the sealed observations."""
+        registration = self._registration
+        with self._lock:
+            pointer = self._startup_pointer
+            if self._closed or pointer is None or alias != registration.active_site_alias:
+                return None
+        try:
+            require_local_test_heartbeat_scope(RuntimeMode.TEST, registration)
+            if self._active_pointer() != pointer:
+                return None
+        except (OSError, ValueError):
+            return None
+        with self._lock:
+            if self._closed:
+                return None
+            stream = registration.stream
+            return WindowsLocalHeartbeatBindingDTO(
+                site_alias=alias, site_uuid=stream.site_id, run_id=stream.session_id, generation_id=stream.generation_id,
+            )
+
     def read(self, *, alias: str, site: str, run: str, generation: str, page: int, page_size: int) -> GroundHistoryPageDTO:
         registration = self._registration
         stream = registration.stream
@@ -172,6 +198,8 @@ class WindowsLocalHeartbeatOwner:
                 probe = row.probe
                 details = {
                     "source_mode": "windows_local_test_heartbeat",
+                    "site_alias": alias,
+                    "site_uuid": site,
                     "time_basis": "host_output_read",
                     "generation_id": generation,
                     "sequence": row.key.sequence,

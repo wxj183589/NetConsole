@@ -1282,6 +1282,15 @@ class GroundModeAvailabilityDTO(ApiModel):
     can_read_terminal: bool | None = None
 
 
+class WindowsLocalHeartbeatBindingDTO(ApiModel):
+    """An in-process TEST registration, not evidence verification status."""
+
+    site_alias: str
+    site_uuid: str
+    run_id: str
+    generation_id: str
+
+
 class GroundExecutionModesDTO(ApiModel):
     site_id: str
     modes: list[GroundModeAvailabilityDTO]
@@ -1289,6 +1298,7 @@ class GroundExecutionModesDTO(ApiModel):
     isolated_standard_available: bool | None = None
     v2_quick_ping_history_available: bool | None = None
     v2_heartbeat_history_available: bool | None = None
+    windows_local_heartbeat_history: WindowsLocalHeartbeatBindingDTO | None = None
     v2_quick_ping_history_batch: bool | None = None
     v2_syslog_history_available: bool | None = None
     v2_replay_sources: tuple[GroundReplaySource, ...] | None = None

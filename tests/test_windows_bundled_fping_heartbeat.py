@@ -333,6 +333,13 @@ def test_local_heartbeat_readback_through_session_protected_ground_history(priva
              "run_id": stream.session_id, "expected_generation_id": stream.generation_id, "page_size": 1}
     with TestClient(app) as client:
         path = "/api/rail-transit/ground-unattended/history"
+        modes = client.get(path.rsplit("/", 1)[0] + "/execution-modes", headers={"x-netconsole-session": token})
+        assert modes.status_code == 200 and modes.headers["Cache-Control"] == "no-store"
+        assert modes.json()["windows_local_heartbeat_history"] == {
+            "site_alias": "demo", "site_uuid": stream.site_id, "run_id": stream.session_id,
+            "generation_id": stream.generation_id,
+        }
+        assert modes.json().get("v2_heartbeat_history_available") is not True
         assert client.get(path, params=query).status_code == 401
         first = client.get(path, params=query, headers={"x-netconsole-session": token})
         assert first.status_code == 200, first.text
