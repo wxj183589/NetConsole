@@ -14,6 +14,7 @@ from uuid import UUID
 
 import pytest
 
+from netconsole.application.rail_transit.v2_heartbeat_timed_replay import _eligible
 from netconsole.core.database import Database
 from netconsole.core.v2_heartbeat_shard_contract import heartbeat_shard_source
 from netconsole.core.v2_identity_contract import CaptureFormat, StreamKey, TargetRole
@@ -104,6 +105,7 @@ def test_bundled_loopback_child_has_three_responses_and_durable_replay(private_g
     ))
     count = heartbeat_v2.capture_windows_test_heartbeat_loopback(root, stream, site_alias=_SITE, roster=_ROSTER)
     assert len(launched) == 1 and launched[0].poll() == 0
+    replay_roster = {ip: (mr, role) for ip, mr, role in _ROSTER}
     with open_private_windows_test_heartbeat(root, stream, site_alias=_SITE, roster=_ROSTER) as reader:
         sealed = reader.read_sealed()
         assert len(sealed) == count
@@ -119,21 +121,31 @@ def test_bundled_loopback_child_has_three_responses_and_durable_replay(private_g
             assert durable.raw.sha256 == sha256(payload).hexdigest()
             stamp, timeout = verified_inputs(HeartbeatTimingWitness(witness, sha256(witness).hexdigest()), item)
             assert timeout == 1000 and reader.confirm_timed(item, stamp, timeout).replayed
+            projection = _eligible(item, stamp, timeout, replay_roster)
             # Stderr or summaries are still part of Raw; only actual replies
             # count toward proof that all three fixed loopback probes ran.
             try:
                 value = json.loads(payload)
             except (UnicodeError, json.JSONDecodeError):
+                assert projection is None
                 continue
             response = value.get("resp") if isinstance(value, dict) else None
             if response is not None:
                 assert response["host"] == "127.0.0.1"
                 assert type(response["seq"]) is int
+                assert projection is not None
+                assert (projection.target, projection.mr_id, projection.address_role) == _ROSTER[0]
+                assert projection.fping_sequence == response["seq"] and projection.result == "REPLY"
+                assert projection.rtt_ms == response["rtt"] and projection.size == response["size"]
+                # Qualification is roster-scoped; Raw is untouched if no identity is authorized.
+                assert _eligible(item, stamp, timeout, {}) is None
                 observed_sequences.append(response["seq"])
                 timing = response["probe_timing"]
                 for key in ("planned_ns", "send_started_ns", "send_returned_ns", "deadline_ns", "event_ns"):
                     assert type(timing[key]) is int and timing[key] > 0
                 assert timing["deadline_ns"] - timing["send_started_ns"] == 1_000_000_000
+            else:
+                assert projection is None
         assert sorted(observed_sequences) == [0, 1, 2]
     assert raw.read_bytes() == b"".join(item.capture.payload for item, _, _ in sealed)
     with pytest.raises(ValueError, match="new generation"):
