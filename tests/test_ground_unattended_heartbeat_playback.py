@@ -197,3 +197,59 @@ def test_historical_playback_does_not_use_resident_samples_outside_window(tmp_pa
         start=datetime.fromisoformat(START),
         end=datetime.fromisoformat(END),
     ) == "archive-run"
+
+
+def test_historical_playback_retains_backup_failure_when_primary_alone_hits_point_budget(tmp_path: Path) -> None:
+    from datetime import timedelta
+
+    paths = PathResolver(tmp_path / "app", tmp_path / "data")
+    repository = GroundUnattendedRepository(paths.ground_unattended_db_path("site-a"), site_id="site-a")
+    start = datetime.fromisoformat(START)
+    end = start + timedelta(hours=4)
+    primary, backup = "192.0.2.10", "192.0.2.11"
+    repository.sync_inventory(
+        trains=[{"train_id": "train:35", "train_no": "35"}],
+        endpoints=[{
+            "train_id": "train:35", "device_uuid": MR_UUID, "mr_role": "CT",
+            "management_ip": primary, "backup_management_ip": backup,
+        }],
+    )
+    repository.create_or_get_run(
+        run_id="archive-run", run_date="2026-11-20",
+        scheduled_start_at=start.isoformat(), scheduled_end_at=end.isoformat(),
+    )
+    repository.update_run(
+        "archive-run", state="COMPLETED", actual_started_at=start.isoformat(), actual_ended_at=end.isoformat(),
+    )
+    repository.upsert_heartbeat_snapshot(
+        "archive-run", {
+            "mr_uuid": MR_UUID, "train_id": "train:35", "train_no": "35", "role": "CT", "status": "ONLINE",
+            "ip_states": [{"ip": primary}, {"ip": backup}],
+        }, entity_type="MR", entity_id=MR_UUID,
+    )
+    sample_time = (start + timedelta(seconds=10_001)).isoformat()
+    resident = paths.ground_unattended_active_dir("site-a", "2026-11-20") / "heartbeat" / "ct.ndjson"
+    _register_ping_file(
+        repository, resident, run_id="heartbeat-resident", rows=[
+            *[_sample((start + timedelta(seconds=i)).isoformat(), primary, ok=False) for i in range(1, 10_001)],
+            _sample(sample_time, backup, ok=False),
+        ],
+    )
+    service = GroundUnattendedApplicationService(paths, site_id="site-a", repository=repository, supervisor=SimpleNamespace())
+    # Control: the raw query independently retrieves the actual retained backup packet.
+    source = service.ping_series(
+        "site-a", run_id="heartbeat-resident", mr_id=MR_UUID, target_ip=backup,
+        start_time=start.isoformat(), end_time=end.isoformat(),
+    )
+    assert [(point.ts, point.heartbeat_status) for point in source.points] == [(sample_time, "PACKET_LOSS")]
+    playback = service.mr_monitoring(
+        "site-a", mr_uuid=MR_UUID, run_id="archive-run", start_time=start.isoformat(), end_time=end.isoformat(),
+    )
+    assert playback.mr.backup_management_ip == backup
+    assert playback.series.raw_sample_count == playback.series.loss_count == 10_001
+    assert len(playback.series.points) == 10_000
+    stamps = [datetime.fromisoformat(point.ts) for point in playback.series.points]
+    assert stamps == sorted(stamps) and stamps[-1] == datetime.fromisoformat(sample_time)
+    backup_points = [point for point in playback.series.points if point.target_ip == backup]
+    assert [(point.ts, point.heartbeat_status) for point in backup_points] == [(sample_time, "PACKET_LOSS")]
+    assert any(point.target_ip == primary and point.heartbeat_status == "PACKET_LOSS" for point in playback.series.points)

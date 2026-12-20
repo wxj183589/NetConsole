@@ -28,6 +28,7 @@ from netconsole.services.ground_unattended.identity import (
     GroundIdentityResolutionError,
     GroundResolvedPingIdentity,
 )
+from netconsole.services.ground_unattended.ping_business import classify_heartbeat_status
 from netconsole.services.ground_unattended.syslog_runtime import (
     WmeshRealtimeParser,
 )
@@ -91,6 +92,7 @@ class GroundRawStreamQueryService:
         end_time: str = "",
         include_warmup: bool = False,
         max_points: int = 3000,
+        heartbeat_loss_targets: tuple[str, ...] = (),
     ) -> dict[str, Any]:
         identity = self._resolve_ping_identity(
             run_id=run_id,
@@ -121,6 +123,10 @@ class GroundRawStreamQueryService:
         bucket_seconds = max(0.001, duration / max_points)
         success_buckets: dict[tuple[str, int], dict[str, Any]] = {}
         loss_points: list[dict[str, Any]] = []
+        # Historical MR playback can protect one original confirmed failure
+        # per enrolled management address within the shared display budget.
+        protected_targets = frozenset(heartbeat_loss_targets[:2])
+        first_heartbeat_losses: dict[str, dict[str, Any]] = {}
         counts = {
             "raw": 0,
             "effective": 0,
@@ -235,7 +241,12 @@ class GroundRawStreamQueryService:
                     loss_state[address] = current
                 current["ended_at"] = str(item["ts"])
                 current["loss_count"] = int(current["loss_count"]) + 1
-                if len(loss_points) < max_points:
+                if (
+                    address in protected_targets and address not in first_heartbeat_losses
+                    and classify_heartbeat_status(item) in {"TIMEOUT", "PACKET_LOSS"}
+                ):
+                    first_heartbeat_losses[address] = item
+                elif len(loss_points) < max_points:
                     loss_points.append(item)
             else:
                 current = loss_state.pop(address, None)
@@ -275,6 +286,9 @@ class GroundRawStreamQueryService:
             if len(loss_windows) < max_points:
                 loss_windows.append(current)
 
+        if first_heartbeat_losses:
+            loss_points = loss_points[:max_points - len(first_heartbeat_losses)]
+            loss_points.extend(first_heartbeat_losses.values())
         remaining = max(0, max_points - len(loss_points))
         successes = sorted(success_buckets.values(), key=_ping_sort_key)
         if len(successes) > remaining and remaining:
