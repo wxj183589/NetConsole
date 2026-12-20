@@ -897,16 +897,41 @@ def test_concurrent_stop_requests_share_one_durable_operation(tmp_path: Path) ->
     assert len(supervisor._commands) == 1
 
 
-def test_stop_intent_is_not_overwritten_by_pause_or_resume(tmp_path: Path) -> None:
+@pytest.fixture
+def control_state_only(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    """Exercise queued state changes without enabling collection in the test process."""
     supervisor, repository, _mesh = _supervisor(tmp_path)
+    assert supervisor.paths.data_environment.mode.value == "test"
+
+    def deny(*_args, **_kwargs):
+        pytest.fail("the state-machine fixture must not run a collector or archive")
+
+    for name in ("start", "_tick", "_start_run", "_finalize_run"):
+        monkeypatch.setattr(supervisor, name, deny)
+    for collector in (supervisor.heartbeat, supervisor.fleet_ping, supervisor.syslog_receiver):
+        monkeypatch.setattr(collector, "start", deny)
+    monkeypatch.setattr(supervisor.arp_collector, "collect", deny)
     service = GroundUnattendedApplicationService(
         supervisor.paths,
         site_id="site-a",
         repository=repository,
         supervisor=supervisor,
         base_query=_BaseQuery(),  # type: ignore[arg-type]
+        quick_ping_service=SimpleNamespace(close=lambda: None),  # type: ignore[arg-type]
     )
+    if service._legacy_collection_is_blocked():
+        with pytest.raises(GroundUnattendedError) as blocked:
+            service.resume("site-a")
+        assert blocked.value.code == "GROUND_COLLECTION_DISABLED"
 
+    # Only this synthetic service evaluates transitions as if admitted. The
+    # process-wide collection setting and actual acquisition remain unchanged.
+    monkeypatch.setattr(service, "_legacy_collection_is_blocked", lambda: False)
+    return service, supervisor, repository
+
+
+def test_stop_intent_is_not_overwritten_by_pause_or_resume(control_state_only) -> None:
+    service, supervisor, repository = control_state_only
     response = service.stop("site-a", archive=True)
 
     with pytest.raises(GroundUnattendedError, match="仅运行中的") as pause_error:
@@ -928,15 +953,8 @@ def test_stop_intent_is_not_overwritten_by_pause_or_resume(tmp_path: Path) -> No
     assert operation is not None and operation["operation_state"] == "RUNNING"
 
 
-def test_pause_and_resume_only_allow_exact_state_transitions(tmp_path: Path) -> None:
-    supervisor, repository, _mesh = _supervisor(tmp_path)
-    service = GroundUnattendedApplicationService(
-        supervisor.paths,
-        site_id="site-a",
-        repository=repository,
-        supervisor=supervisor,
-        base_query=_BaseQuery(),  # type: ignore[arg-type]
-    )
+def test_pause_and_resume_only_allow_exact_state_transitions(control_state_only) -> None:
+    service, supervisor, repository = control_state_only
 
     with pytest.raises(GroundUnattendedError) as resume_error:
         service.resume("site-a")

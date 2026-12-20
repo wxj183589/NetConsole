@@ -1,4 +1,4 @@
-from contextlib import contextmanager
+from contextlib import closing
 
 import pytest
 
@@ -927,6 +927,7 @@ def test_recover_orphaned_collect_runs_does_not_overwrite_a_concurrent_terminal_
     )
     original_connect = repository.database.connect
     raced = False
+    owned_connections = []
 
     class RacingConnection:
         def __init__(self, connection):
@@ -943,7 +944,7 @@ def test_recover_orphaned_collect_runs_does_not_overwrite_a_concurrent_terminal_
             nonlocal raced
             if sql.lstrip().startswith("UPDATE collect_runs") and not raced:
                 raced = True
-                with original_connect() as competing:
+                with closing(original_connect()) as competing:
                     competing.execute(
                         """
                         UPDATE collect_runs
@@ -958,19 +959,24 @@ def test_recover_orphaned_collect_runs_does_not_overwrite_a_concurrent_terminal_
         def __getattr__(self, name):
             return getattr(self._connection, name)
 
-    @contextmanager
     def racing_connect():
-        with original_connect() as connection:
-            yield RacingConnection(connection)
+        connection = original_connect()
+        owned_connections.append(connection)
+        return RacingConnection(connection)
 
     monkeypatch.setattr(repository.database, "connect", racing_connect)
 
-    assert repository.recover_orphaned_collect_runs(
-        stale_before="2026-09-20T10:00:00",
-    ) == []
-    assert repository.get_collect_run(run["collect_run_uuid"]) == {
-        **run,
-        "status": "success",
-        "ended_at": "2026-09-20T11:00:00",
-        "error_message": "worker-completed",
-    }
+    try:
+        assert repository.recover_orphaned_collect_runs(
+            stale_before="2026-09-20T10:00:00",
+        ) == []
+        assert raced
+        assert repository.get_collect_run(run["collect_run_uuid"]) == {
+            **run,
+            "status": "success",
+            "ended_at": "2026-09-20T11:00:00",
+            "error_message": "worker-completed",
+        }
+    finally:
+        for connection in owned_connections:
+            connection.close()
