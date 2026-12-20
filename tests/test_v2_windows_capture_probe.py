@@ -669,13 +669,15 @@ def _assert_native_finite_quick_ping(root, active):
     )
     scope = QuickPingOutputScope("finite-test", str(UUID(int=81)), "test-mr", "127.0.0.1", "PRIMARY")
     site = str(UUID(int=80))
+    pristine_index = index.read_bytes()
     with pytest.raises(ValueError, match="active TEST site"):
         capture_preallocated_windows_test_loopback(
             root, slot, site, replace(scope, site_alias="other"), Event(),
         )
     assert raw.read_bytes() == b""
-    with closing(Database(index).connect_readonly()) as db:
-        assert db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone() is None
+    assert index.read_bytes() == pristine_index
+    assert not index.with_name(index.name + "-wal").exists()
+    assert not index.with_name(index.name + "-shm").exists()
     proof = capture_preallocated_windows_test_loopback(root, slot, site, scope, Event())
     assert [x.capture.received.key.sequence for x in proof] == [1, 2, 3, 4]
     lines = [x.capture.received.capture.payload for x in proof]
