@@ -13,7 +13,7 @@ from itertools import islice
 from pathlib import Path
 from typing import Iterator
 
-from netconsole.core.runtime_environment import repository_workspace_root, runtime_mode
+from netconsole.core.runtime_environment import external_v2_test_run_root, repository_workspace_root, runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.test_storage import safe_path
 from netconsole.core.v2_identity_contract import (
@@ -195,6 +195,12 @@ class Shadow:
         ):
             raise ValueError("explicit TEST and production write denial required")
         _uuid(self.site)
+        external = external_v2_test_run_root()
+        if external is not None:
+            expected = external / "v2-shadow"
+            if not self.root.is_absolute() or self.root != expected or safe_path(self.root) != expected:
+                raise ValueError("expected v2-shadow beside the enrolled active TEST root")
+            return expected
         base = safe_path(
             repository_workspace_root() / "test-data" / "NetConsole" / "_runs"
         )

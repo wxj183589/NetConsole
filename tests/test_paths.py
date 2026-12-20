@@ -420,3 +420,67 @@ def test_nuitka_startup_context_does_not_create_development_dirs(tmp_path, monke
     assert not (tmp_path / "docs").exists()
     assert not (tmp_path / "tests").exists()
     assert not (tmp_path / "project").exists()
+
+
+@pytest.fixture
+def enrolled_external_v2_test_home(tmp_path, monkeypatch):
+    home = tmp_path / "dedicated-v2"
+    active = home / "_runs" / "directory-contract" / "fresh" / "active"
+    active.mkdir(parents=True)
+    (home / ".netconsole-v2-test-home").write_bytes(b"netconsole-v2-test-home:v1\n")
+    monkeypatch.setenv("NETCONSOLE_V2_TEST_HOME", str(home))
+    monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(active))
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_STORAGE_MODE", "isolated_test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    return home, active
+
+
+def test_explicit_v2_test_root_can_initialize_site_and_reopen_shadow(enrolled_external_v2_test_home):
+    from uuid import UUID
+
+    from netconsole.core.v2_identity_contract import DeviceKey, LocalDeviceBinding, ReplayDisposition
+    from netconsole.repositories.v2_shadow import Shadow
+    from netconsole.services.site_manager import SiteManager
+
+    _, active = enrolled_external_v2_test_home
+    paths = PathResolver()
+    assert paths.data_root == active and paths.runtime_root == active / "runtime"
+    with pytest.raises(RuntimeError, match="本次运行自己的 runtime"):
+        PathResolver(data_root=active, runtime_root=active.parent / "extra-runtime")
+    site = SiteManager(paths).create_site("v2-test")
+    assert site.database_path.is_file() and site.database_path.is_relative_to(active)
+    assert "v2-test" in SiteManager(PathResolver()).list_sites()
+
+    uid = lambda n: str(UUID(int=n))
+    box = Shadow(active.parent / "v2-shadow", uid(1))
+    box.create()
+    identity = LocalDeviceBinding(uid(2), 1, DeviceKey(uid(1), uid(3)), uid(4), "static")
+    assert box.register_binding(identity) is ReplayDisposition.NEW
+    reopened = Shadow(active.parent / "v2-shadow", uid(1))
+    assert reopened.register_binding(identity) is ReplayDisposition.IDENTICAL_REPLAY
+    assert {p.name for p in reopened.root.glob("*.sqlite")} == {
+        "v2-static.sqlite", "v2-dynamic.sqlite", "v2-tasks.sqlite", "v2-history.sqlite",
+    }
+
+
+@pytest.mark.parametrize("unsafe", ["home", "neighbor", "marker", "persistent", "packaged", "policy", "legacy"])
+def test_external_v2_test_root_fails_closed(enrolled_external_v2_test_home, monkeypatch, unsafe):
+    home, active = enrolled_external_v2_test_home
+    target = active
+    if unsafe == "home":
+        target = home
+    elif unsafe == "neighbor":
+        target = active.parent.parent / "another" / "foreign"
+    elif unsafe == "marker":
+        (home / ".netconsole-v2-test-home").unlink()
+    elif unsafe == "persistent":
+        (active / "runtime_mode.json").write_text("{}", encoding="utf-8")
+    elif unsafe == "packaged":
+        monkeypatch.setattr(runtime_environment, "is_packaged_runtime", lambda: True)
+    elif unsafe == "policy":
+        monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "1")
+    else:
+        (home / "sites").mkdir()
+    with pytest.raises(RuntimeError, match="独立 V2 测试数据根"):
+        runtime_environment.validate_data_root(target)
