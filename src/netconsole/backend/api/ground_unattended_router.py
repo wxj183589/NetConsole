@@ -557,8 +557,9 @@ def history(
     page_size: int = Query(default=100, ge=1, le=500),
     cursor: str = Query(default="", max_length=4096),
     include_total: bool = True,
-    projection: Literal["legacy", "v2_syslog", "v2_quick_ping", "v2_heartbeat"] = "legacy",
+    projection: Literal["legacy", "v2_syslog", "v2_quick_ping", "v2_heartbeat", "windows_local_test_heartbeat"] = "legacy",
     expected_site_id: str = Query(default="", max_length=255),
+    expected_generation_id: str = Query(default="", max_length=36),
 ) -> GroundHistoryPageDTO:
     query = dict(
         data_type=data_type, run_id=run_id, train_id=train_id, mr_id=mr_id,
@@ -568,6 +569,33 @@ def history(
     )
     if len(request.query_params.getlist("projection")) > 1:
         raise HTTPException(status_code=422, detail="只能选择一种历史来源")
+    if projection == "windows_local_test_heartbeat":
+        headers = {"Cache-Control": "no-store"}
+        if not getattr(request.state, "desktop_session_authenticated", False):
+            raise HTTPException(401, "desktop session required", headers=headers)
+        owner = request.app.state.local_test_heartbeat_owner
+        if owner is None:
+            raise HTTPException(409, "local TEST Heartbeat unavailable", headers=headers)
+        allowed = {"projection", "expected_site_id", "run_id", "expected_generation_id", "page", "page_size"}
+        names = [key for key, _ in request.query_params.multi_items()]
+        if (set(names) - allowed or len(names) != len(set(names))
+                or not all((expected_site_id, run_id, expected_generation_id))
+                or page > 4096 or page_size > 100):
+            raise HTTPException(422, "explicit local Heartbeat scope and limited pagination required", headers=headers)
+        try:
+            result = owner.read(
+                alias=_site_id(request), site=expected_site_id, run=run_id, generation=expected_generation_id,
+                page=page, page_size=page_size,
+            )
+        except BlockingIOError as exc:
+            raise HTTPException(503, "local TEST Heartbeat busy", headers=headers) from exc
+        except (OSError, ValueError) as exc:
+            raise HTTPException(409, "local TEST Heartbeat unavailable", headers=headers) from exc
+        except HTTPException as exc:
+            exc.headers = {**(exc.headers or {}), **headers}
+            raise
+        response.headers.update(headers)
+        return result
     if projection != "legacy":
         known = set(query) | {"projection", "expected_site_id"}
         names = [key for key, _ in request.query_params.multi_items()]

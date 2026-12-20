@@ -96,6 +96,11 @@ def _test_paths(root: Path, scope: str, leaf: str | None) -> tuple[Path, Path]:
     return active, root / scope
 
 
+def require_windows_test_capture_scope(root: Path, scope: str) -> None:
+    """Validate TEST configuration and root shape without opening files."""
+    _test_paths(root, scope, None)
+
+
 @dataclass(frozen=True, slots=True)
 class WindowsTestCrashSnapshot:
     """Byte evidence only. These files have not been interpreted as SQLite receipts."""
@@ -258,6 +263,23 @@ def _probe_windows_capture(
                 raise ValueError("capture file crossed a volume boundary")
             leaf_id = bytes(current.file_id)
         yield WindowsCaptureProbe(volume, stream_id, leaf_id)
+
+def read_windows_test_active_app_config(root: Path, scope: str) -> bytes:
+    """Read only the current TEST application pointer; do not discover or create files."""
+    active, _ = _test_paths(root, scope, None)
+    api = _Win32()
+    acl = _PrivateCaptureAcl()
+    with probe_private_windows_capture(root, scope) as owner, ExitStack() as held:
+        config, config_id = api.open_checked(active / "config", held, directory=True, read_control=True)
+        acl.check(config, protected=False)
+        fd, file_id = api.open_checked(
+            active / "config" / "application.json", held, directory=False, read_control=True, snapshot_reader=True,
+        )
+        acl.check(fd, protected=False)
+        if int(config_id.volume) != owner.volume or int(file_id.volume) != owner.volume:
+            raise ValueError("local TEST application pointer crossed a volume boundary")
+        return api.read_snapshot(fd, api.snapshot_length(fd, 256 * 1024))
+
 
 @contextmanager
 def open_private_windows_test_raw(root: Path, scope: str) -> Iterator[BinaryIO]:
