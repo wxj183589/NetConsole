@@ -232,7 +232,7 @@ class Shadow:
         (root / "ready").touch(exist_ok=False)
 
     @contextmanager
-    def _db(self, domain: Domain, *, write=False) -> Iterator[sqlite3.Connection]:
+    def _db(self, domain: Domain, *, write=False, closed_snapshot=False) -> Iterator[sqlite3.Connection]:
         root = self._root()
         path = safe_path(root / _FILES[domain])
         for item in [
@@ -249,6 +249,15 @@ class Shadow:
                 continue
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 raise ValueError("non-private shadow object")
+            if closed_snapshot and item != path and item.name != "ready":
+                raise ValueError("migration requires a closed SQLite snapshot")
+        if closed_snapshot:
+            # An existing WAL-mode database can cause SQLite to open sidecars
+            # even with mode=ro. Detect it before SQLite sees this sealed input.
+            with path.open("rb") as snapshot:
+                header = snapshot.read(20)
+            if not header.startswith(b"SQLite format 3\x00") or header[18:20] != b"\x01\x01":
+                raise ValueError("closed SQLite snapshot requires a DELETE journal header")
         with closing(
             sqlite3.connect(
                 path.as_uri() + ("?mode=rw" if write else "?mode=ro"), uri=True
@@ -295,12 +304,8 @@ class Shadow:
 
     def validated_files(self) -> tuple[str, ...]:
         """Check all four registered closed SQLite files without mutating them."""
-        for domain, name in _FILES.items():
-            path = self._root() / name
-            for suffix in ("-wal", "-shm", "-journal"):
-                if os.path.lexists(str(path) + suffix):
-                    raise ValueError("migration requires a closed SQLite snapshot")
-            with self._db(domain) as connection:
+        for domain in _FILES:
+            with self._db(domain, closed_snapshot=True) as connection:
                 if connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
                     raise ValueError("invalid shadow database integrity")
                 if (

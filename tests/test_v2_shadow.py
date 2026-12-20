@@ -125,7 +125,23 @@ def test_catalog_receipts_and_scope(shadow):
         shadow.receipt(batch, "received", "c" * 64)
 
 
-@pytest.mark.parametrize("kind", [k for k in FactKind if k not in (FactKind.SYSLOG_EVENT, FactKind.QUICK_PING_SAMPLE)])
+_HISTORY_FACTS = (FactKind.SYSLOG_EVENT, FactKind.QUICK_PING_SAMPLE, FactKind.HEARTBEAT_PROBE)
+
+
+@pytest.mark.parametrize("kind", _HISTORY_FACTS)
+def test_history_facts_are_source_scoped_and_do_not_rebuild_current(shadow, kind):
+    event = obs()
+    shadow.record(event)
+    with pytest.raises(ValueError, match="scoped to their observation source"):
+        shadow.fact(event.key, kind, uid(5), "parser.v1", {"value": 0})
+    source = event.key.stream.source_id
+    assert shadow.fact(event.key, kind, source, "parser.v1", {"value": 0}) is ReplayDisposition.NEW
+    assert shadow.find_fact(event.key, kind, source, "parser.v1") is not None
+    assert shadow.rebuild_current() == 0
+    assert shadow.current(event.key, kind, source, "parser.v1") is None
+
+
+@pytest.mark.parametrize("kind", [k for k in FactKind if k not in _HISTORY_FACTS])
 def test_current_is_rebuilt_only_from_versioned_evidence(shadow, kind):
     import sqlite3
 
@@ -257,3 +273,24 @@ def test_history_only_source_scoped_immutable_sample(shadow, kind):
         shadow.fact(*args, {"value": 1})
     assert shadow.find_fact(*args) == {"value": 0}
     assert shadow.rebuild_current() == 0 and shadow.current(*args) is None
+
+
+def test_closed_shadow_admission_rejects_wal_header_before_sqlite(shadow, monkeypatch):
+    from netconsole.repositories import v2_shadow
+
+    # Header read/write format 2 is WAL, even when no sidecar is present.
+    path = shadow.root / shadow.registered_files()[0]
+    with path.open("r+b") as fixture:
+        fixture.seek(18)
+        assert fixture.read(2) == b"\x01\x01"
+        fixture.seek(18)
+        fixture.write(b"\x02\x02")
+    before = files(shadow)
+
+    def unexpected_open(*args, **kwargs):
+        pytest.fail("SQLite opened a detached WAL-mode candidate")
+
+    monkeypatch.setattr(v2_shadow.sqlite3, "connect", unexpected_open)
+    with pytest.raises(ValueError, match="DELETE journal header"):
+        shadow.validated_files()
+    assert files(shadow) == before
