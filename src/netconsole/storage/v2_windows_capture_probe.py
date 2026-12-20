@@ -13,7 +13,7 @@ from contextlib import ExitStack, closing, contextmanager
 from ctypes import wintypes
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import BinaryIO, Iterator
+from typing import BinaryIO, Callable, Iterator
 
 from netconsole.core.runtime_environment import repository_workspace_root, runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
@@ -282,7 +282,9 @@ def read_windows_test_active_app_config(root: Path, scope: str) -> bytes:
 
 
 @contextmanager
-def open_private_windows_test_raw(root: Path, scope: str) -> Iterator[BinaryIO]:
+def open_private_windows_test_raw(
+    root: Path, scope: str, *, enroll: Callable[[WindowsCaptureProbe], None] | None = None,
+) -> Iterator[BinaryIO]:
     """Open the actual pinned TEST Raw object once, without creation or truncation."""
     leaf = "1.raw"
     _, stream = _test_paths(root, scope, leaf)
@@ -296,6 +298,8 @@ def open_private_windows_test_raw(root: Path, scope: str) -> Iterator[BinaryIO]:
         if expected.volume != identity.volume or expected.leaf_id != bytes(identity.file_id):
             raise ValueError("opened Raw object does not match the pinned TEST file")
         _PrivateCaptureAcl().check(native, protected=False)
+        if enroll is not None:
+            enroll(expected)
         descriptor = msvcrt.open_osfhandle(native, os.O_BINARY | os.O_RDWR)
         owned.pop_all()  # CRT owns the handle after successful adaptation.
         try:
@@ -309,7 +313,9 @@ def open_private_windows_test_raw(root: Path, scope: str) -> Iterator[BinaryIO]:
 
 
 @contextmanager
-def open_private_windows_test_receipt_index(root: Path, scope: str) -> Iterator[sqlite3.Connection]:
+def open_private_windows_test_receipt_index(
+    root: Path, scope: str, *, enroll: Callable[[WindowsCaptureProbe], None] | None = None,
+) -> Iterator[sqlite3.Connection]:
     """Use a dedicated, pre-existing WAL index while pinning its actual TEST file identity."""
     leaf = "receipts.sqlite3"
     _, stream = _test_paths(root, scope, leaf)
@@ -322,6 +328,8 @@ def open_private_windows_test_receipt_index(root: Path, scope: str) -> Iterator[
         if expected.volume != identity.volume or expected.leaf_id != bytes(identity.file_id):
             raise ValueError("opened receipt index does not match the pinned TEST file")
         _PrivateCaptureAcl().check(native, protected=False)
+        if enroll is not None:
+            enroll(expected)
         # Do not offer crash recovery of an unvalidated WAL/SHM pair on this entry point.
         if any(os.path.lexists(path.with_name(leaf + suffix)) for suffix in ("-wal", "-shm", "-journal")):
             raise ValueError("receipt index has pre-existing unverified sidecars")
@@ -370,8 +378,8 @@ def read_private_windows_test_crash_snapshot(root: Path, scope: str) -> WindowsT
 
 
 @contextmanager
-def open_private_windows_test_closed_heartbeat_view(
-    root: Path, scope: str,
+def _open_private_windows_test_closed_receipt_view(
+    root: Path, scope: str, *, syslog_identity: tuple[WindowsCaptureProbe, WindowsCaptureProbe] | None = None,
 ) -> Iterator[tuple[bytes, sqlite3.Connection]]:
     """Pin the ordinary closed TEST files without creating or recovering anything.
 
@@ -390,13 +398,13 @@ def open_private_windows_test_closed_heartbeat_view(
                 stream / name, held, directory=False, read_control=True, snapshot_reader=True,
             )
             if identity.volume != owner.volume:
-                raise ValueError("Windows closed Heartbeat evidence crossed a volume boundary")
+                raise ValueError("Windows closed TEST receipt evidence crossed a volume boundary")
             acl.check(handle, protected=False)
             return handle, bytes(identity.file_id)
 
         def verify_inventory():
             if {entry.name for entry in stream.iterdir()} != expected_names:
-                raise ValueError("Windows closed Heartbeat requires exact Raw/index without sidecars")
+                raise ValueError("Windows closed TEST receipt requires exact Raw/index without sidecars")
 
         # The ordinary writer takes Raw exclusively first; a read view must
         # exclude that writer before even examining the SQLite file inventory.
@@ -404,28 +412,60 @@ def open_private_windows_test_closed_heartbeat_view(
         verify_inventory()
         index_handle, index_id = hold(index_name)
         if raw_id == index_id or owner.stream_id in {raw_id, index_id}:
-            raise ValueError("Windows closed Heartbeat file identities are not distinct")
+            raise ValueError("Windows closed TEST receipt file identities are not distinct")
+        if syslog_identity is not None and syslog_identity != (
+            WindowsCaptureProbe(owner.volume, owner.stream_id, raw_id),
+            WindowsCaptureProbe(owner.volume, owner.stream_id, index_id),
+        ):
+            raise ValueError("Windows TEST Syslog enrolled file identity changed")
         raw_length = api.snapshot_length(raw_handle, 16 * 1024 * 1024)
         index_length = api.snapshot_length(index_handle, 32 * 1024 * 1024)
         if not raw_length or not index_length:
-            raise ValueError("Windows closed Heartbeat Raw and index must already exist")
+            raise ValueError("Windows closed TEST receipt Raw and index must already exist")
         verify_inventory()
         raw = api.read_snapshot(raw_handle, raw_length)
         # Both source handles remain held without write/delete sharing across
         # SQLite access. Immutable mode is allowed only for this closed pair.
-        uri = (stream / index_name).as_uri() + "?mode=ro&immutable=1"
-        with closing(sqlite3.connect(uri, uri=True, timeout=0.0)) as db:
-            db.execute("PRAGMA query_only=ON")
-            db.execute("PRAGMA trusted_schema=OFF")
-            # Only in-process SELECTs over the held index are needed. In
-            # particular a caller must not attach/create another database or
-            # turn off query_only through this view.
-            read_actions = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION}
-            db.set_authorizer(lambda action, *_: sqlite3.SQLITE_OK if action in read_actions else sqlite3.SQLITE_DENY)
+        with _connect_closed_receipt_index(stream / index_name, syslog=syslog_identity is not None) as db:
             yield raw, db
         verify_inventory()
         if (
             api.snapshot_length(raw_handle, raw_length) != raw_length
             or api.snapshot_length(index_handle, index_length) != index_length
         ):
-            raise ValueError("Windows closed Heartbeat evidence changed while reading")
+            raise ValueError("Windows closed TEST receipt evidence changed while reading")
+
+
+@contextmanager
+def _connect_closed_receipt_index(path: Path, *, syslog: bool) -> Iterator[sqlite3.Connection]:
+    """SQLite half of the closed-pair reader; caller must already exclude writers and sidecars."""
+    uri = path.as_uri() + "?mode=ro&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True, timeout=0.0)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA trusted_schema=OFF")
+        _restrict_closed_receipt_index(db, syslog=syslog)
+        yield db
+
+
+def _restrict_closed_receipt_index(db: sqlite3.Connection, *, syslog: bool) -> None:
+    read_actions = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION}
+    if syslog:
+        db.setlimit(sqlite3.SQLITE_LIMIT_LENGTH, 256 * 1024)
+
+    def authorize(action, first, second, database, _origin):
+        if action in read_actions:
+            return sqlite3.SQLITE_OK
+        if syslog and action == sqlite3.SQLITE_PRAGMA and database == "main" and (
+            (first, second) in {
+                ("table_list", None), ("table_xinfo", "test_syslog_segment"),
+                ("table_xinfo", "test_syslog_receipt"), ("quick_check", "1"),
+            }
+        ):
+            return sqlite3.SQLITE_OK
+        return sqlite3.SQLITE_DENY
+
+    db.set_authorizer(authorize)
+
+
+def open_private_windows_test_closed_heartbeat_view(root: Path, scope: str):
+    return _open_private_windows_test_closed_receipt_view(root, scope)

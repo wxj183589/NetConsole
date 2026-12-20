@@ -238,10 +238,10 @@ def _assert_native_product_receiver(root, active):
     from netconsole.core.v2_collection_engine import CollectionMode
     from netconsole.services.ground_unattended.syslog_runtime import SyslogUdpReceiver
     from netconsole.services.ground_unattended.syslog_v2 import SyslogV2Capture, _WindowsTestSyslogSink
-    from netconsole.storage.v2_syslog_test_segment import TestSyslogReceiptSegment
 
     site = "00000000-0000-4000-8000-000000000007"
     suite_payload = b"<31>actual receiver on private Windows loopback"
+    second_payload = b"<30>distinct frame on private Windows loopback"
     args = dict(
         run_id="syslog_win_test", run_date="2026-12-20", active_dir=active, listen_host="127.0.0.1",
         listen_port=0, queue_capacity=100, flush_records=1, flush_interval_seconds=0.1,
@@ -277,30 +277,62 @@ def _assert_native_product_receiver(root, active):
                 with pytest.raises(OSError) as busy:
                     probe.read_private_windows_test_crash_snapshot(root, slot)
                 assert busy.value.winerror == 32
-                (sender if expected else other).sendto(suite_payload, registration.address)
+                with pytest.raises(ValueError, match="closed seal"):
+                    sink.read_closed_witness()
+                payloads = (suite_payload, second_payload) if expected else (suite_payload,)
+                for body in payloads:
+                    (sender if expected else other).sendto(body, registration.address)
                 try:
                     deadline = time.monotonic() + 3
-                    while not (receiver._v2_persisted or receiver._v2_capture_failed) and time.monotonic() < deadline:
+                    while not (receiver._v2_persisted == len(payloads) or receiver._v2_capture_failed) and time.monotonic() < deadline:
                         time.sleep(0.005)
                 finally:
                     outcome = receiver.stop(timeout_seconds=2)
-                assert outcome["success"] and outcome["udp_port_released"] and outcome["received_count"] == 1
+                assert outcome["success"] and outcome["udp_port_released"] and outcome["received_count"] == len(payloads)
                 if expected:
-                    assert outcome["data_complete"] and outcome["v2_raw_persisted"] == 1
-                    sink.seal_after_stop(outcome, 1)
+                    assert outcome["data_complete"] and outcome["v2_raw_persisted"] == len(payloads)
+                    sink.seal_after_stop(outcome, len(payloads))
                 else:
                     assert not outcome["data_complete"] and outcome["v2_raw_persisted"] == 0
                     with pytest.raises(ValueError, match="drain is not confirmed"):
                         sink.seal_after_stop(outcome, 1)
             if expected:
                 stream = registration.stream_for_peer(sender.getsockname())
-                with (
-                    probe.open_private_windows_test_raw(root, slot) as raw,
-                    probe.open_private_windows_test_receipt_index(root, slot) as index,
-                ):
-                    (readback,) = TestSyslogReceiptSegment(raw, index, stream).replay_sealed()
-                    assert readback.received.capture.payload == suite_payload
+                index_path = stream_dir / "receipts.sqlite3"
+                files_before = {entry.name: entry.read_bytes() for entry in stream_dir.iterdir()}
+                assert set(files_before) == {"1.raw", "receipts.sqlite3"}
+                result = sink.read_closed_witness()
+                assert result.summary.confirmed_count == result.summary.sealed_count == 2
+                assert result.witnesses is not None
+                assert [w.payload for w in result.witnesses] == list(payloads)
+                assert [w.key.sequence for w in result.witnesses] == [1, 2]
+                assert all(w.key.stream == stream and w.scope.peer_port == sender.getsockname()[1] for w in result.witnesses)
+                assert all(w.scope.site_alias == "site" and w.scope.run_id == args["run_id"] for w in result.witnesses)
+                assert {entry.name: entry.read_bytes() for entry in stream_dir.iterdir()} == files_before
+                sidecar = stream_dir / "receipts.sqlite3-wal"
+                sidecar.touch()
+                try:
+                    with pytest.raises(ValueError, match="without sidecars"):
+                        sink.read_closed_witness()
+                    assert sidecar.read_bytes() == b""
+                    assert index_path.read_bytes() == files_before[index_path.name]
+                finally:
+                    sidecar.unlink()
+                # Identical bytes at the same name are not the enrolled file.
+                retired = root / "retired-syslog-test-raw"
+                raw_path.rename(retired)
+                try:
+                    raw_path.write_bytes(files_before[raw_path.name])
+                    with pytest.raises(ValueError, match="enrolled file identity changed"):
+                        sink.read_closed_witness()
+                    assert raw_path.read_bytes() == retired.read_bytes()
+                finally:
+                    if raw_path.exists():
+                        raw_path.unlink()
+                    retired.rename(raw_path)
             else:
+                with pytest.raises(ValueError, match="closed seal"):
+                    sink.read_closed_witness()
                 assert raw_path.read_bytes() == b""
 
 
