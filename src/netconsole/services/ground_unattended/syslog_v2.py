@@ -9,7 +9,7 @@ import re
 import socket
 from collections.abc import Callable
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from threading import Lock
 from uuid import UUID, uuid4, uuid5
@@ -17,6 +17,7 @@ from uuid import UUID, uuid4, uuid5
 from netconsole.core.v2_collection_engine import Capture, CollectionMode, DurableReceipt, Received
 from netconsole.core.v2_identity_contract import CaptureFormat, ObservationKey, RawObject, StreamKey, TargetRole, _uuid
 from netconsole.services.v2_raw_response_store import _guard_workspace
+from netconsole.storage.v2_syslog_receipt_witness import WindowsTestSyslogScopeWitness
 from netconsole.storage.v2_syslog_test_segment import TestSyslogReceiptSegment
 from netconsole.storage.v2_windows_capture_probe import (
     _test_paths,
@@ -175,7 +176,7 @@ class _WindowsTestSyslogSink:
                 or scope.peer_receive_sequence != observation.key.sequence
             ):
                 raise PermissionError("Windows TEST observation is outside the enrolled loopback source")
-            return self._segment.persist(observation)
+            return self._segment.persist(observation, scope=WindowsTestSyslogScopeWitness(**asdict(scope)))
 
     def seal_after_stop(self, outcome: dict, count: int) -> None:
         with self._lock:

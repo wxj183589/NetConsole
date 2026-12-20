@@ -15,6 +15,8 @@ import sqlite3
 import stat
 from typing import BinaryIO, Iterator
 
+from netconsole.storage.v2_syslog_receipt_witness import WindowsTestSyslogScopeWitness, decode_syslog_receipt_witness
+
 from netconsole.core.ping.fping_v5_models import TIMED_OUTPUT_SELECTOR, validate_timed_parser_inputs
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
@@ -128,13 +130,17 @@ class _TestReceiptSegment:
         raw = RawObject.from_bytes(self._stream.site_id, payload)
         if raw.byte_length != size or raw.sha256 != digest:
             raise ValueError("Raw bytes do not match the committed receipt")
-        metadata = json.loads(witness)
+        key = ObservationKey(self._stream, sequence)
+        if self._format is CaptureFormat.SYSLOG_APPLICATION_BYTES:
+            metadata = decode_syslog_receipt_witness(witness, key, raw)
+        else:
+            metadata = json.loads(witness)
         if self._selector is not None:
             if metadata.get("selector") != self._selector:
                 raise ValueError("invalid timed Quick Ping selector")
             self._parser_inputs(metadata)
         received = Received(
-            ObservationKey(self._stream, sequence), metadata["selector"], metadata["attempt"],
+            key, metadata["selector"], metadata["attempt"],
             Capture(payload, self._format, self._role), metadata["received_at"],
         )
         return VerifiedReplay(received, DurableReceipt(received.key, raw, replayed=True))
@@ -143,7 +149,10 @@ class _TestReceiptSegment:
     def _parser_inputs(metadata: dict) -> tuple[str, int]:
         return validate_timed_parser_inputs(metadata.get("received_ts"), metadata.get("timeout_ms"))
 
-    def _persist(self, received: Received, parser: tuple[str, int] | None = None) -> DurableReceipt:
+    def _persist(
+        self, received: Received, parser: tuple[str, int] | None = None,
+        *, syslog_scope: WindowsTestSyslogScopeWitness | None = None,
+    ) -> DurableReceipt:
         if (
             type(received) is not Received or received.key.stream != self._stream
             or received.capture.format is not self._format
@@ -159,7 +168,15 @@ class _TestReceiptSegment:
             if parser is None:
                 raise ValueError("missing capture-time parser inputs")
             metadata["received_ts"], metadata["timeout_ms"] = validate_timed_parser_inputs(*parser)
+        syslog_raw = (RawObject.from_bytes(self._stream.site_id, received.capture.payload)
+                      if self._format is CaptureFormat.SYSLOG_APPLICATION_BYTES else None)
+        if syslog_scope is not None:
+            if type(syslog_scope) is not WindowsTestSyslogScopeWitness or syslog_raw is None:
+                raise ValueError("only a typed Syslog scope witness can bind this receipt")
+            metadata["scope"] = syslog_scope.encode_fields(received.key, syslog_raw)
         witness = _canonical(metadata)
+        if syslog_raw is not None:
+            decode_syslog_receipt_witness(witness, received.key, syslog_raw)
         sequence = received.key.sequence
         with self._transaction():
             sealed = self._sealed()
@@ -169,7 +186,7 @@ class _TestReceiptSegment:
             ).fetchone()
             if prior is not None:
                 replay = self._read_row(prior)
-                if replay.received != received or (parser is not None and prior[4] != witness):
+                if replay.received != received or prior[4] != witness:
                     raise ValueError("immutable capture observation conflict")
                 return replay.receipt
             if sealed is not None:
@@ -183,7 +200,7 @@ class _TestReceiptSegment:
             payload = received.capture.payload
             if confirmed_end + len(payload) > _MAX_SEGMENT:
                 raise ValueError("TEST segment byte limit exceeded")
-            raw = RawObject.from_bytes(self._stream.site_id, payload)
+            raw = syslog_raw or RawObject.from_bytes(self._stream.site_id, payload)
             self._raw.seek(confirmed_end)
             if self._raw.write(payload) != len(payload):
                 raise OSError("short Raw segment write")
@@ -247,8 +264,8 @@ class TestSyslogReceiptSegment(_TestReceiptSegment):
         super().__init__(raw, index, stream, capture_format=CaptureFormat.SYSLOG_APPLICATION_BYTES,
                          role=TargetRole.UNKNOWN)
 
-    def persist(self, received: Received) -> DurableReceipt:
-        return self._persist(received)
+    def persist(self, received: Received, *, scope: WindowsTestSyslogScopeWitness | None = None) -> DurableReceipt:
+        return self._persist(received, syslog_scope=scope)
 
     def replay_sealed(self) -> tuple[VerifiedReplay, ...]:
         return tuple(entry for entry, _ in self._sealed_rows())

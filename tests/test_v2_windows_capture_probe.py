@@ -374,6 +374,14 @@ def _assert_native_receiver_process_interruption(workspace, root, active):
             rows = copied.execute("SELECT sequence, offset, size, digest FROM test_syslog_receipt").fetchall()
             expected = [(1, 0, len(payload), hashlib.sha256(payload).hexdigest())] if receipt_count else []
             assert [tuple(row) for row in rows] == expected
+            if phase == "after-confirm":
+                encoded, = copied.execute("SELECT witness FROM test_syslog_receipt").fetchone()
+                witness = json.loads(encoded)["scope"]
+                assert witness["version"] == 2 and witness["site_alias"] == "demo"
+                assert witness["run_id"] == "syslog_win_interrupted"
+                assert (witness["peer_ip"], witness["peer_port"]) == ("127.0.0.1", marker["peer_port"])
+                assert witness["stream"] == marker["stream"] and witness["peer_receive_sequence"] == 1
+                assert witness["raw_sha256"] == hashlib.sha256(payload).hexdigest()
         assert {child.name: child.read_bytes() for child in stream.iterdir()} == files
         if phase == "after-confirm":
             _assert_native_crash_product_readback(root, active, slot, StreamKey(**marker["stream"]), verified)
@@ -419,7 +427,7 @@ def _run_native_receiver_crash(workspace_text, root_text, active_text, slot, pha
             def exit_at_phase():
                 assert current_thread() is receiver._recv_thread
                 print("NATIVE_SYSLOG_CRASH " + json.dumps({
-                    "phase": phase, "slot": slot, "stream": asdict(stream),
+                    "phase": phase, "slot": slot, "stream": asdict(stream), "peer_port": sender.getsockname()[1],
                     "acknowledged": receiver._v2_persisted, "transaction": sink._db.in_transaction,
                 }), flush=True)
                 os._exit(17)

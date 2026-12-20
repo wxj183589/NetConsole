@@ -2,14 +2,14 @@
 
 from __future__ import annotations
 
-import json
 import sqlite3
 from contextlib import closing
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from netconsole.core.v2_identity_contract import RawObject, StreamKey
+from netconsole.core.v2_identity_contract import ObservationKey, RawObject, StreamKey
+from netconsole.storage.v2_syslog_receipt_witness import decode_syslog_receipt_witness
 from netconsole.storage.v2_syslog_test_segment import _MAX_COUNT, _MAX_PAYLOAD, _canonical, _require_test
 from netconsole.storage.v2_windows_capture_probe import (
     WindowsTestCrashSnapshot,
@@ -108,15 +108,13 @@ def _verify_index(db: sqlite3.Connection, raw: bytes, expected: StreamKey) -> Ve
             or type(digest) is not str or len(digest) != 64 or type(witness) is not str or len(witness) > 1024
         ):
             raise ValueError("invalid TEST crash receipt extent")
-        if RawObject.from_bytes(expected.site_id, raw[begin:begin + size]).sha256 != digest:
+        object_ref = RawObject.from_bytes(expected.site_id, raw[begin:begin + size])
+        if object_ref.sha256 != digest:
             raise ValueError("TEST crash Raw differs from committed receipt")
-        info = json.loads(witness)
-        if (
-            not isinstance(info, dict) or set(info) != {"selector", "attempt", "received_at"}
-            or info["selector"] != "syslog_udp_application" or type(info["attempt"]) is not int or info["attempt"] != 1
-            or type(info["received_at"]) is not int or info["received_at"] < 0 or witness != _canonical(info)
-        ):
-            raise ValueError("invalid TEST crash receipt witness")
+        try:
+            decode_syslog_receipt_witness(witness, ObservationKey(expected, sequence), object_ref)
+        except ValueError as exc:
+            raise ValueError("invalid TEST crash receipt witness") from exc
         offset += size
     if sealed is not None and (type(sealed) is not int or sealed != len(rows) or offset != len(raw)):
         raise ValueError("TEST crash seal conflicts with validated bytes or receipts")

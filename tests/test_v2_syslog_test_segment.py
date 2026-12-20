@@ -1,5 +1,7 @@
 """Cross-platform confirmation ordering, not the Windows product collector."""
 from contextlib import closing, contextmanager
+from dataclasses import replace
+import json
 from pathlib import Path
 import os
 import socket
@@ -44,13 +46,13 @@ def paths(tmp_path):
 
 
 @contextmanager
-def _open(paths, *, synchronous="FULL"):
+def _open(paths, *, synchronous="FULL", stream=STREAM):
     raw, index = paths
     assert raw.is_file() and index.is_file()
     with raw.open("r+b", buffering=0) as handle, closing(Database(index).connect()) as db:
         db.row_factory = None
         db.execute(f"PRAGMA synchronous={synchronous}")
-        yield TestSyslogReceiptSegment(handle, db, STREAM), db
+        yield TestSyslogReceiptSegment(handle, db, stream), db
 
 
 def test_loopback_datagrams_read_back_after_seal_without_opening_the_product_gate(paths):
@@ -79,6 +81,93 @@ def test_loopback_datagrams_read_back_after_seal_without_opening_the_product_gat
         with pytest.raises(ValueError, match="sealed"):
             segment.persist(_received(3))
     assert paths[0].read_bytes() == b"<31>isolated syslog 1<31>isolated syslog 2"
+
+
+def test_windows_syslog_scope_receipt_is_atomic_versioned_and_replayed_exactly(paths, tmp_path, monkeypatch):
+    from uuid import UUID, uuid5
+    from netconsole.storage.v2_syslog_crash_verifier import _verify_crash_copy
+    from netconsole.storage.v2_syslog_receipt_witness import WindowsTestSyslogScopeWitness
+    from netconsole.storage.v2_windows_capture_probe import WindowsTestCrashSnapshot
+
+    # Synthetic source context on the known native format. No UDP or Windows APIs here.
+    namespace = UUID(STREAM.site_id)
+    scope = WindowsTestSyslogScopeWitness(
+        "demo", "scope-test-run", "UDP", "127.0.0.1", 14001, 2, "2026-12-20T10:11:12.123+08:00",
+    )
+    session = uuid5(namespace, "netconsole.ground-syslog.session.v1:" + scope.run_id)
+    source = uuid5(namespace, '["netconsole.syslog.peer.application.v1","UDP","127.0.0.1",14001]')
+    stream = StreamKey(str(namespace), str(source), str(session), STREAM.generation_id)
+    first, second = (
+        replace(_received(i, f"<31>retained sample {i}".encode()), key=ObservationKey(stream, i)) for i in (1, 2)
+    )
+    with _open(paths, stream=stream) as (segment, db):
+        segment.persist(first)  # v1 remains readable but gains no provenance.
+        for invalid in (
+            replace(scope, peer_port=14002), replace(scope, run_id="different-run"),
+            replace(scope, peer_receive_sequence=1), replace(scope, receive_time="2026-12-20T10:11:12.123"),
+            replace(scope, receive_time="2026-12-20T10:11:12.123-00:00"),
+        ):
+            with pytest.raises(ValueError):
+                segment.persist(second, scope=invalid)
+        assert paths[0].read_bytes() == first.capture.payload
+        assert db.execute("SELECT COUNT(*) FROM test_syslog_receipt").fetchone() == (1,)
+
+        calls = []
+        sync = os.fsync
+
+        def observe_sync(fd):
+            sync(fd)
+            calls.append("Raw fsync")
+
+        def observe_sql(statement):
+            if statement.startswith("INSERT INTO test_syslog_receipt"):
+                calls.append("receipt insert")
+            elif statement == "COMMIT":
+                calls.append("WAL commit")
+
+        db.set_trace_callback(observe_sql)
+        with monkeypatch.context() as patch:
+            patch.setattr(os, "fsync", observe_sync)
+            receipt = segment.persist(second, scope=scope)
+        assert calls == ["Raw fsync", "receipt insert", "WAL commit"]
+        assert segment.persist(second, scope=scope).replayed
+        for mismatch in (None, replace(scope, receive_time="2026-12-20T02:11:12.123+00:00"), replace(scope, site_alias="another")):
+            with pytest.raises(ValueError, match="immutable"):
+                segment.persist(second, scope=mismatch)
+        rows = dict(db.execute("SELECT sequence, witness FROM test_syslog_receipt").fetchall())
+        assert set(json.loads(rows[1])) == {"selector", "attempt", "received_at"}
+        v2 = json.loads(rows[2])["scope"]
+        assert v2["version"] == 2 and v2["receive_time"] == scope.receive_time
+        assert v2["raw_sha256"] == receipt.raw.sha256 and v2["stream"]["generation_id"] == stream.generation_id
+        assert v2["site_alias"] == scope.site_alias and v2["peer_receive_sequence"] == 2
+        segment.seal(2)
+        assert [replayed.received for replayed in segment.replay_sealed()] == [first, second]
+
+        raw, index = paths
+        def verify_analysis_copy():
+            inventory = (
+                ("1.raw", raw.read_bytes()), ("receipts.sqlite3", index.read_bytes()),
+                ("receipts.sqlite3-wal", index.with_name(index.name + "-wal").read_bytes()),
+            )
+            snapshot = WindowsTestCrashSnapshot(1, b"S" * 16, tuple(
+                (name, bytes([i]) * 16) for i, (name, _) in enumerate(inventory, 1)
+            ), inventory)
+            return _verify_crash_copy(snapshot, stream, tmp_path)
+
+        verified = verify_analysis_copy()
+        assert verified.confirmed_count == verified.sealed_count == 2
+        assert verified.unconfirmed_raw_bytes == 0
+        for field, value in (("version", 99), ("raw_sha256", "0" * 64)):
+            edited = json.loads(rows[2])
+            edited["scope"][field] = value
+            with db:
+                db.execute("UPDATE test_syslog_receipt SET witness=? WHERE sequence=2", (
+                    json.dumps(edited, sort_keys=True, separators=(",", ":")),))
+            with pytest.raises(ValueError):
+                segment.replay_sealed()
+            with pytest.raises(ValueError):
+                verify_analysis_copy()
+        assert raw.read_bytes() == first.capture.payload + second.capture.payload
 
 
 def test_reject_non_full_index_without_receipt(paths):
