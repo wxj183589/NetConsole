@@ -17,6 +17,7 @@ from netconsole.backend.api import main as api_main
 from netconsole.backend.api import ground_unattended_router
 from netconsole.backend.api.main import create_app
 from netconsole.core.paths import PathResolver
+from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.models.api.ground_unattended import GroundUnattendedProfileDTO
 from netconsole.models.api.ground_unattended import (
     GroundQuickPingConfigDTO,
@@ -191,9 +192,47 @@ def test_ground_unattended_default_profile_does_not_overwrite_concurrent_save(
     assert repository.get_profile().enabled is True
 
 
-def test_ground_unattended_profile_status_and_actions_are_site_scoped(tmp_path) -> None:
+def _admit_synthetic_control(service, monkeypatch):
+    assert service.paths.data_environment.mode.value == "test"
+    if service._legacy_collection_is_blocked():
+        with pytest.raises(GroundUnattendedError) as outcome:
+            service._require_collection_enabled()
+        assert outcome.value.code == "GROUND_COLLECTION_DISABLED"
+    # Instance only, after the caller has installed its no-device command
+    # boundary. The process-wide collection configuration never changes.
+    monkeypatch.setattr(service, "_legacy_collection_is_blocked", lambda: False)
+
+
+def _start_inert_ground_api(paths, monkeypatch):
+    app = create_app(RuntimeMode.TEST, paths=paths)
+    service = app.state.ground_unattended_application_service
+    supervisor = service.supervisor
+
+    def forbid(*_args, **_kwargs):
+        pytest.fail("this HTTP fixture may record a command but cannot collect")
+
+    monkeypatch.setattr(supervisor, "start", lambda: None)
+    monkeypatch.setattr(supervisor.heartbeat, "start", lambda: None)
+    for method in ("_tick", "_start_run", "_finalize_run"):
+        monkeypatch.setattr(supervisor, method, forbid)
+    monkeypatch.setattr(supervisor.fleet_ping, "start", forbid)
+    monkeypatch.setattr(supervisor.syslog_receiver, "start", forbid)
+    monkeypatch.setattr(supervisor.arp_collector, "collect", forbid)
+    # Keep the real address validator; it reads a local-interface fixture and
+    # does not inspect the machine's current physical adapters for these cases.
+    monkeypatch.setattr(
+        service.network_service.provider, "list_ipv4_addresses",
+        lambda: [SimpleNamespace(ipv4="192.0.2.50", prefix_length=24, is_up=True)],
+    )
+    return app, service
+
+
+def test_ground_unattended_profile_status_and_actions_are_site_scoped(tmp_path, monkeypatch) -> None:
     paths = PathResolver(tmp_path / "app", tmp_path / "data")
-    app = create_app(paths=paths)
+    app, service = _start_inert_ground_api(paths, monkeypatch)
+    recorded = _Supervisor()
+    monkeypatch.setattr(service.supervisor, "request", recorded.request)
+    monkeypatch.setattr(service.supervisor, "profile_updated", recorded.profile_updated)
     local_syslog_ip = _local_syslog_ip(app)
     with TestClient(app) as client:
         profile = client.get("/api/rail-transit/ground-unattended/profile")
@@ -213,11 +252,19 @@ def test_ground_unattended_profile_status_and_actions_are_site_scoped(tmp_path) 
         saved = client.put("/api/rail-transit/ground-unattended/profile", json=payload)
         assert saved.status_code == 200
         assert saved.json()["schedule_end_time"] == "22:30"
-        started = client.post("/api/rail-transit/ground-unattended/start")
+        start_route = "/api/rail-transit/ground-unattended/start"
+        if service._legacy_collection_is_blocked():
+            denied = client.post(start_route)
+            assert denied.status_code == 409
+            assert denied.json()["detail"]["code"] == "GROUND_COLLECTION_DISABLED"
+            assert recorded.requests == []
+        _admit_synthetic_control(service, monkeypatch)
+        started = client.post(start_route)
         assert started.status_code == 202
         status = client.get("/api/rail-transit/ground-unattended/status")
         assert status.status_code == 200
         assert status.json()["site_id"] == "demo"
+        assert recorded.requests == [("start", False)]
 
 
 def test_heartbeat_route_reads_durable_run_scoped_facts(tmp_path) -> None:
@@ -453,10 +500,9 @@ def test_ground_history_forwards_filters_and_enforces_page_bounds(tmp_path) -> N
     assert invalid.status_code == 422
 
 
-def test_ground_quick_ping_start_only_accepts_current_mr_addresses(tmp_path) -> None:
+def test_ground_quick_ping_start_only_accepts_current_mr_addresses(tmp_path, monkeypatch) -> None:
     paths = PathResolver(tmp_path / "app", tmp_path / "data")
-    app = create_app(paths=paths)
-    service = app.state.ground_unattended_application_service
+    app, service = _start_inert_ground_api(paths, monkeypatch)
     mr = VehicleMrDTO(
         id="mr-1",
         name="MR CT",
@@ -472,8 +518,12 @@ def test_ground_quick_ping_start_only_accepts_current_mr_addresses(tmp_path) -> 
         )
     )
 
+    runner_targets = []
+
     def fake_runner(**kwargs):
+        assert kwargs["targets"] == ["192.0.2.10"]
         target = kwargs["targets"][0]
+        runner_targets.append(target)
         yield FpingV5Sample(
             ts="2026-11-06T10:00:00+08:00",
             target=target,
@@ -505,7 +555,13 @@ def test_ground_quick_ping_start_only_accepts_current_mr_addresses(tmp_path) -> 
     }
 
     with TestClient(app) as client:
+        if service._legacy_collection_is_blocked():
+            disabled = client.post(base, json=payload)
+            assert disabled.status_code == 409 and disabled.json()["detail"]["code"] == "GROUND_COLLECTION_DISABLED"
+            assert not runner_targets
+        _admit_synthetic_control(service, monkeypatch)
         rejected = client.post(base, json={**payload, "targets": [{**payload["targets"][0], "target_ip": "192.0.2.99"}]})
+        assert not runner_targets
         started = client.post(base, json=payload)
 
     assert rejected.status_code == 409
@@ -514,6 +570,7 @@ def test_ground_quick_ping_start_only_accepts_current_mr_addresses(tmp_path) -> 
     assert started.json()["targets"][0]["train_id"] == "train-1"
     assert started.json()["targets"][0]["train_no"] == "001"
     assert started.json()["targets"][0]["mr_role"] == "CT"
+    assert runner_targets == ["192.0.2.10"]
 
 
 def test_quick_ping_runtime_contract_accepts_sampled_rtt() -> None:
@@ -1734,7 +1791,7 @@ def test_legacy_evaluated_train_snapshot_gets_auditable_effective_decision(
 
 
 def test_target_port_change_requires_single_mr_confirmation_and_is_audited(
-    tmp_path,
+    tmp_path, monkeypatch,
 ) -> None:
     paths = PathResolver(tmp_path / "app", tmp_path / "data")
     repository = GroundUnattendedRepository(
@@ -1772,11 +1829,13 @@ def test_target_port_change_requires_single_mr_confirmation_and_is_audited(
         site_id="site-a",
         repository=repository,
         supervisor=supervisor,  # type: ignore[arg-type]
+        quick_ping_service=SimpleNamespace(close=lambda: None),  # type: ignore[arg-type]
         network_service=SimpleNamespace(
             validate_profile_addresses=lambda **_kwargs: None
         ),  # type: ignore[arg-type]
     )
 
+    _admit_synthetic_control(service, monkeypatch)
     with pytest.raises(GroundUnattendedError) as fleet_error:
         service.request_config_check(
             "site-a",
@@ -1795,6 +1854,10 @@ def test_target_port_change_requires_single_mr_confirmation_and_is_audited(
         == "TARGET_PORT_CHANGE_CONFIRMATION_REQUIRED"
     )
 
+    assert supervisor.config_checks == []
+    assert not repository.list_events(
+        "run-port-change", event_type="mr_loghost_port_change_authorized"
+    )
     service.request_config_check(
         "site-a",
         device_uuid="mr-ct",
@@ -1823,7 +1886,7 @@ def test_syslog_control_route_persists_job_center_task_without_500(
     tmp_path, monkeypatch
 ) -> None:
     paths = PathResolver(tmp_path / "app", tmp_path / "data")
-    app = create_app(paths=paths)
+    app, service = _start_inert_ground_api(paths, monkeypatch)
     repository = app.state.ground_unattended_repository
     repository.save_profile(
         repository.get_profile().model_copy(
@@ -1854,8 +1917,10 @@ def test_syslog_control_route_persists_job_center_task_without_500(
     )
     repository.update_run("run-syslog-route", state="RUNNING")
     supervisor = app.state.ground_unattended_supervisor
-    monkeypatch.setattr(supervisor, "start", lambda: None)
-    monkeypatch.setattr(supervisor, "request_syslog_exit", lambda *args, **kwargs: None)
+    requests = []
+    monkeypatch.setattr(supervisor, "request_syslog_exit",
+                        lambda device_uuid, *, task_id: requests.append((device_uuid, task_id)))
+    _admit_synthetic_control(service, monkeypatch)
 
     with TestClient(app) as client:
         created = client.post(
@@ -1864,6 +1929,7 @@ def test_syslog_control_route_persists_job_center_task_without_500(
         )
         assert created.status_code == 202, created.text
         task_id = created.json()["task_id"]
+        assert requests == [("mr-syslog", task_id)]
         detail = client.get(f"/api/job-center/tasks/{task_id}")
         assert detail.status_code == 200, detail.text
         assert detail.json()["status"] == "PENDING"
@@ -1873,7 +1939,7 @@ def test_syslog_control_route_persists_job_center_task_without_500(
     assert cancelled.json()["status"] == "CANCELLED"
 
 
-def test_start_is_idempotent_for_active_run_and_rejects_archived_day(tmp_path) -> None:
+def test_start_is_idempotent_for_active_run_and_rejects_archived_day(tmp_path, monkeypatch) -> None:
     paths = PathResolver(tmp_path / "app", tmp_path / "data")
     repository = GroundUnattendedRepository(
         paths.ground_unattended_db_path("site-a"), site_id="site-a"
@@ -1893,10 +1959,12 @@ def test_start_is_idempotent_for_active_run_and_rejects_archived_day(tmp_path) -
         site_id="site-a",
         repository=repository,
         supervisor=supervisor,  # type: ignore[arg-type]
+        quick_ping_service=SimpleNamespace(close=lambda: None),  # type: ignore[arg-type]
         network_service=SimpleNamespace(
             validate_profile_addresses=lambda **_kwargs: None
         ),  # type: ignore[arg-type]
     )
+    _admit_synthetic_control(service, monkeypatch)
     window = schedule_window(
         datetime.now().astimezone(),
         profile.schedule_start_time,
