@@ -17,6 +17,9 @@ from uuid import UUID, uuid4, uuid5
 from netconsole.core.v2_collection_engine import Capture, CollectionMode, DurableReceipt, Received
 from netconsole.core.v2_identity_contract import CaptureFormat, ObservationKey, RawObject, StreamKey, TargetRole, _uuid
 from netconsole.services.v2_raw_response_store import _guard_workspace
+from netconsole.storage.v2_syslog_crash_verifier import (
+    VerifiedClosedWindowsTestSyslog, _verify_closed_windows_test_syslog,
+)
 from netconsole.storage.v2_syslog_receipt_witness import WindowsTestSyslogScopeWitness
 from netconsole.storage.v2_syslog_test_segment import TestSyslogReceiptSegment
 from netconsole.storage.v2_windows_capture_probe import (
@@ -134,13 +137,20 @@ class _WindowsTestSyslogSink:
         self._registration: LoopbackSyslogRegistration | None = None
         self._stream: StreamKey | None = None
         self._segment: TestSyslogReceiptSegment | None = None
+        self._enrolled_files = None
+        self._sealed_count: int | None = None
+        self._closed_cleanly = False
 
     def __enter__(self):
         if self._lifetime is not None or self._registration is not None:
             raise ValueError("Windows TEST capture authority is not reusable")
         with ExitStack() as stack:
-            self._raw = stack.enter_context(open_private_windows_test_raw(self._root, self._slot))
-            self._db = stack.enter_context(open_private_windows_test_receipt_index(self._root, self._slot))
+            enrolled = []
+            self._raw = stack.enter_context(open_private_windows_test_raw(self._root, self._slot, enroll=enrolled.append))
+            self._db = stack.enter_context(
+                open_private_windows_test_receipt_index(self._root, self._slot, enroll=enrolled.append)
+            )
+            self._enrolled_files = tuple(enrolled)
             self._lifetime = stack.pop_all()
         return self
 
@@ -149,6 +159,7 @@ class _WindowsTestSyslogSink:
             if self._lifetime is not None:
                 try:
                     self._lifetime.close()
+                    self._closed_cleanly = True
                 finally:
                     self._lifetime = None
 
@@ -187,6 +198,21 @@ class _WindowsTestSyslogSink:
             ):
                 raise ValueError("Windows TEST receiver drain is not confirmed")
             self._segment.seal(count)
+            self._sealed_count = count
+
+    def read_closed_witness(self) -> VerifiedClosedWindowsTestSyslog:
+        """Same receiver and file pair only, not restart restoration or business history."""
+        with self._lock:
+            if (
+                self._lifetime is not None or not self._closed_cleanly or self._sealed_count is None
+                or self._stream is None or self._enrolled_files is None
+            ):
+                raise ValueError("Syslog TEST witness requires the enrolled receiver's closed seal")
+            site_alias, _, run_id = self._scope
+            return _verify_closed_windows_test_syslog(
+                self._root, self._slot, self._stream, identity=self._enrolled_files,
+                enrollment=(site_alias, run_id, self._peer, self._sealed_count),
+            )
 
 
 @dataclass(frozen=True, slots=True)

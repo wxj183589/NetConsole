@@ -373,3 +373,57 @@ def test_quick_ping_timed_bytes_are_not_syslog_and_need_paired_confirmation(path
         with pytest.raises(ValueError, match="parser inputs"):
             quick_ping.replay_sealed()
     assert raw.read_bytes() == received.capture.payload
+
+
+@pytest.mark.parametrize("scenario", ("complete", "mixed", "bad-last", "unsealed", "wrong-alias", "wrong-generation"))
+def test_closed_syslog_requires_entire_enrolled_receipt_batch(paths, scenario):
+    from uuid import UUID, uuid5
+    import sqlite3
+    from netconsole.storage.v2_syslog_crash_verifier import _verify_index
+    from netconsole.storage.v2_syslog_receipt_witness import WindowsTestSyslogScopeWitness
+    from netconsole.storage.v2_windows_capture_probe import _restrict_closed_receipt_index
+
+    namespace = UUID(STREAM.site_id)
+    run = "closed-test"
+    session = uuid5(namespace, "netconsole.ground-syslog.session.v1:" + run)
+    source = uuid5(namespace, '["netconsole.syslog.peer.application.v1","UDP","127.0.0.1",14001]')
+    stream = StreamKey(str(namespace), str(source), str(session), STREAM.generation_id)
+    payloads = (b"<30>first frame", b"<31>different last frame")
+    with _open(paths, stream=stream) as (segment, db):
+        for i, payload in enumerate(payloads, 1):
+            scope = WindowsTestSyslogScopeWitness("demo", run, "UDP", "127.0.0.1", 14001, i, f"2026-12-20T05:06:0{i}.001+08:00")
+            if i == 2 and scenario == "mixed":
+                scope = None
+            segment.persist(replace(_received(i, payload), key=ObservationKey(stream, i)), scope=scope)
+        if scenario != "unsealed":
+            segment.seal(2)
+        if scenario == "bad-last":
+            with db:
+                db.execute("UPDATE test_syslog_receipt SET digest=? WHERE sequence=2", ("0" * 64,))
+
+    raw, index = paths
+    before = index.read_bytes(), raw.read_bytes()
+    assert not index.with_name(index.name + "-wal").exists()
+    with closing(sqlite3.connect(index.as_uri() + "?mode=ro&immutable=1", uri=True)) as index_db:
+        index_db.execute("PRAGMA query_only=ON")
+        index_db.execute("PRAGMA trusted_schema=OFF")
+        _restrict_closed_receipt_index(index_db, syslog=True)
+        enrollment = ("other" if scenario == "wrong-alias" else "demo", run, ("127.0.0.1", 14001), 2)
+        expected = stream if scenario != "wrong-generation" else replace(stream, generation_id=STREAM.session_id)
+        if scenario in ("complete", "mixed"):
+            report, witnesses = _verify_index(index_db, before[1], expected, enrollment=enrollment)
+            assert report.confirmed_count == report.sealed_count == 2 and report.unconfirmed_raw_bytes == 0
+            if scenario == "mixed":
+                assert witnesses is None
+            else:
+                assert [entry.payload for entry in witnesses] == list(payloads)
+                assert [entry.scope.receive_time for entry in witnesses] == [
+                    "2026-12-20T05:06:01.001+08:00", "2026-12-20T05:06:02.001+08:00",
+                ]
+        else:
+            with pytest.raises(ValueError):
+                _verify_index(index_db, before[1], expected, enrollment=enrollment)
+        with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+            index_db.execute("PRAGMA query_only=OFF")
+    assert (index.read_bytes(), raw.read_bytes()) == before
+    assert not index.with_name(index.name + "-wal").exists()
