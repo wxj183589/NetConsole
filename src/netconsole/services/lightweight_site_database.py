@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Callable
 from uuid import uuid4
 
+from netconsole.core.fit_ap_serial_identity import fit_ap_serial_identity_key
 from netconsole.core.ap_design_schema import AP_DESIGN_BASELINE_SCHEMA, AP_DESIGN_SCHEMA
 from netconsole.core.database import Database
 from netconsole.core.sqlite_utils import configure_sqlite_connection
@@ -286,6 +287,19 @@ def merge_engineering(
                         (row["ap_uuid"], row["point_id"]),
                     ).fetchone():
                         conflicts.append(f"{table} {key}：设备或点位已有活动关联")
+                        continue
+                if (
+                    migration and table == "ac_fit_ap_resources" and table in existing
+                    and "serial_identity_key" in target_columns
+                    and row.get("ac_device_uuid") and row.get("ap_uuid")
+                ):
+                    serial_key = fit_ap_serial_identity_key(row.get("serial_number"))
+                    if serial_key and conn.execute(
+                        "SELECT 1 FROM main.ac_fit_ap_resources "
+                        "WHERE ac_device_uuid=? AND serial_identity_key=? AND ap_uuid<>? LIMIT 1",
+                        (row["ac_device_uuid"], serial_key, row["ap_uuid"]),
+                    ).fetchone():
+                        conflicts.append("同一 AC 的 FIT-AP 序列号已归属另一设备，未导入或覆盖。")
                         continue
                 insert_columns = columns
                 if migration and table == "devices":

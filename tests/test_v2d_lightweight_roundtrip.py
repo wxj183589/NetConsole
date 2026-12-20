@@ -504,6 +504,117 @@ def test_unchanged_device_resave_does_not_block_lightweight_addition_or_local_ap
         assert _call(receiver, "GET", lldp_path, params=scope) == old_history and _sha(raw) == raw_sha
 
 
+@pytest.mark.parametrize("other_controller", [False, True])
+def test_migration_merge_ac_serial_checks_same_controller_in_plan_and_apply(tmp_path, other_controller):
+    from netconsole.core.fit_ap_serial_identity import fit_ap_serial_identity_key
+    from netconsole.services.lightweight_site_database import merge_engineering
+
+    source, target = tmp_path / "incoming.db", tmp_path / "target.db"
+    for file, row in (
+        (source, (8, "other-ac" if other_controller else "same-ac", "incoming-ap", "d26-serial")),
+        (target, (7, "same-ac", "existing-ap", "D26-SERIAL")),
+    ):
+        with closing(sqlite3.connect(file)) as db, db:
+            db.executescript(
+                """CREATE TABLE ac_fit_ap_resources (
+                    id INTEGER PRIMARY KEY, ac_device_uuid TEXT NOT NULL, ap_uuid TEXT NOT NULL,
+                    serial_number TEXT, serial_identity_key TEXT,
+                    UNIQUE(ac_device_uuid, ap_uuid), UNIQUE(ac_device_uuid, serial_identity_key)
+                );
+                CREATE TABLE rail_infra_relation_audit (
+                    audit_id TEXT, site_id TEXT, operation TEXT, payload_json TEXT, created_at TEXT
+                );"""
+            )
+            db.execute("INSERT INTO ac_fit_ap_resources VALUES (?, ?, ?, ?, ?)",
+                       (*row, fit_ap_serial_identity_key(row[-1])))
+    before = (source.read_bytes(), target.read_bytes())
+    preview = merge_engineering(source, target, apply=False, package_id="synthetic", migration=True)
+    applied = merge_engineering(source, target, apply=True, package_id="synthetic", migration=True,
+                                expected_preview=preview["preview_token"])
+    assert source.read_bytes() == before[0]
+    if other_controller:
+        assert preview["conflicts"] == applied["conflicts"] == []
+        assert preview["inserts"] == applied["inserts"] == 1
+        with closing(sqlite3.connect(target)) as db:
+            assert db.execute("SELECT ap_uuid FROM ac_fit_ap_resources ORDER BY id").fetchall() == [
+                ("existing-ap",), ("incoming-ap",),
+            ]
+    else:
+        assert preview["inserts"] == applied["inserts"] == 0
+        assert preview["conflicts"] == applied["conflicts"] == [
+            "同一 AC 的 FIT-AP 序列号已归属另一设备，未导入或覆盖。",
+        ]
+        assert target.read_bytes() == before[1]
+
+
+@pytest.mark.skipif(os.name != "posix", reason="cloud Desktop fixture uses local Linux worker processes")
+def test_lightweight_preview_and_worker_reject_duplicate_ac_serial_across_two_discoveries(tmp_path, monkeypatch):
+    from netconsole.core.fit_ap_serial_identity import fit_ap_serial_identity_key
+    from netconsole.repositories.ac_repository import AcRepository
+
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    monkeypatch.setenv("NETCONSOLE_STORAGE_MODE", "persistent")
+    monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
+    monkeypatch.setattr("netconsole.backend.api.main.find_iperf_tool", lambda *_: None)
+    host_root, receiver_root = tmp_path / "host", tmp_path / "receiver"
+    with _client(host_root) as host, _client(receiver_root) as receiver:
+        host_paths, receiver_paths = host.app.state.paths, receiver.app.state.paths
+        _make_site(host, SITE)
+        _switch(host, SITE)
+        ctl = _call(host, "POST", f"{DEVICES}/devices", 201, json={
+            "name": "TEST controller", "primary_address": "192.0.2.81",
+            "group_id": _group(host, "Shared TEST equipment"),
+            "device_vendor": "H3C", "device_type": "AC",
+        })["device"]
+        initial = host_root / "initial.zip"
+        _export(host, initial)
+        _receive(receiver, _deliver(initial, receiver_root / "inbox"), first=True)
+        _switch(receiver, SITE)
+        ac_id = ctl["device_uuid"]
+        left = "D26-SERIAL-SHARED"
+        right = "d26-serial-shared"
+        assert fit_ap_serial_identity_key(left) == fit_ap_serial_identity_key(right)
+        host_db = Database(host_paths.site_db_path(SITE))
+        target_db = Database(receiver_paths.site_db_path(SITE))
+        incoming = AcRepository(host_db).upsert_fit_ap_resource(ac_id, {
+            "ap_name": "Sender discovery", "ap_mac": "0200-0000-ab01", "serial_number": left,
+        })
+        existing = AcRepository(target_db).upsert_fit_ap_resource(ac_id, {
+            "ap_name": "Receiver discovery", "ap_mac": "0200-0000-ab02", "serial_number": right,
+        })
+        assert incoming["ap_uuid"] != existing["ap_uuid"]
+        with closing(host_db.connect_readonly()) as db:
+            row_id = db.execute(
+                "SELECT id FROM ac_fit_ap_resources WHERE ac_device_uuid=? AND ap_uuid=?",
+                (ac_id, incoming["ap_uuid"]),
+            ).fetchone()[0]
+        with closing(target_db.connect()) as db, db:
+            # The mismatch is a stable serial conflict, not a local integer-ID collision.
+            db.execute("UPDATE ac_fit_ap_resources SET id=? WHERE ac_device_uuid=? AND ap_uuid=?",
+                       (row_id + 500, ac_id, existing["ap_uuid"]))
+            assert not db.execute("SELECT 1 FROM ac_fit_ap_resources WHERE id=?", (row_id,)).fetchone()
+        output = host_root / "independent-discovery.zip"
+        _export(host, output)
+        received = _deliver(output, receiver_root / "inbox")
+        target_state = _business_fingerprint(receiver_paths)
+        source_hash = _sha(host_db.path)
+        package_hash = _sha(received)
+
+        preview = _inspect(receiver, received)
+        assert not preview["can_import"]
+        assert preview["engineering_merge"]["inserts"] == 0
+        failure = _receive(receiver, received, expected="FAILED")
+        for diagnostic in (preview["engineering_merge"]["conflicts"], failure):
+            serialized = json.dumps(diagnostic, ensure_ascii=False)
+            assert "序列号已归属另一设备" in serialized
+            assert not any(value in serialized for value in (left, right, incoming["ap_uuid"], existing["ap_uuid"], "UNIQUE"))
+        assert _business_fingerprint(receiver_paths) == target_state
+        assert (_sha(host_db.path), _sha(received)) == (source_hash, package_hash)
+        rows = AcRepository(target_db).list_fit_ap_resources(ac_id)
+        assert [row["ap_uuid"] for row in rows] == [existing["ap_uuid"]]
+
+
 def _all_names(rows):
     return {row["name"] for row in rows}
 
