@@ -174,7 +174,7 @@
 | CH04 | 统一数据库与设备身份设计（L188） | B/D | B,S | PARTIAL | 安装点与更换史、跨机冲突和正式业务映射 |
 | CH05 | 数据精简与查询性能设计（L356） | D/E | S,H,E | PARTIAL | 扩到大型热门视口，排除逐行身份与版本回查 |
 | CH06 | 统一采集引擎（L448） | C/D | C,L | PARTIAL | 逐源迁移老默认，保留不同协议及并发限制 |
-| CH07 | 原始数据优先存储（L533） | C/D | C,L | PARTIAL | 逐协议确认字节、文本及结构化记录边界和中断封段；[F18](../../development/V2-F18-fit-ap-direct-handoff.md) 实际注册 FIT-AP 任务的已登记 AP 仅在本侧 LLDP/光诊断均完整时单独交接；中断前已确认 CLI 文本保留，非传输帧。 |
+| CH07 | 原始数据优先存储（L533） | C/D | C,L | PARTIAL | 逐协议确认字节、文本及结构化记录边界和中断封段；[F18](../../archive/netconsole-v2/V2-F18-fit-ap-direct-handoff.md) 实际注册 FIT-AP 任务的已登记 AP 仅在本侧 LLDP/光诊断均完整时单独交接；中断前已确认 CLI 文本保留，非传输帧。 |
 | CH08 | 资源自适应调度（L628） | C/D/E | Q,L | PARTIAL | 真实低配负载联动、持久化及无静默丢弃 |
 | CH09 | 软件启动、局点切换与按需加载（L741） | D/E/F | C15,E | PARTIAL | [E04](E04-site-runtime-context.md) 已核实普通 API 同一请求复用 Registry 快照；[F27](../../development/V2-F27-ground-stop-target.md) 隔离真实页面验证 A→B→A 的旧停止确认失效、迟到回执不串站；Windows 启动、完整 A→B→A 资源释放及污染仍待验 |
 | CH10 | 实时查询与历史查询引擎（L819） | D/E | H,E | PARTIAL | 统一多粒度用户视口与实时 UI；缓存未命中不等于物理冷盘 |
@@ -243,7 +243,7 @@
 | T08 | A → B → A 多次局点切换 | C15,F | PARTIAL | [D24](D24-trackside-site-switch.md) 两 TEST 站同键轨旁 AP、真实热切、浏览器取消及旧 Ground 工作者退出已验；不代替全模块 / 实地采集退出或 Windows。 |
 | T09 | 主机无 FIT-AP、从机独立发现后汇总 | B,X | PARTIAL | [F19](../../development/V2-F19-fit-ap-field-return.md) 在两套隔离产品通过明确的现场发行/回传接口和独立 SHA，保留 FIT-AP 物理实体与两个 AC 关联；同名同址不同实体、未携带对象保留，重放 0。[D32](D32-field-return-storage-panel.md) 增加现有桌面面板显式手工核验与失效处理。普通轻量包不携带此权威，物理多机、Windows、签名认证仍未验。 |
 | T10 | 轻量包 V1 直接升级至 V5 | X | UNVERIFIED | [F20](../../development/V2-F20-lightweight-generation-evidence.md) 执行原 Git 轻量 V1 导出与旧预览，现行 HTTP/冷 Worker 按版本拒绝且零写入；原 V4→当前外层 V4 的导入/回读/回滚验证另记。未发现外层 V5 合约，不以子表版本或相邻用例代替 V1→V5。 |
-| T11 | 同一数据包重复导入十次 | X,B | PARTIAL | [F01](F01-lightweight-repeat-import.md)：现有轻量包实际 Worker 首次导入后同包十次重放、错站拒绝，[F02](F02-native-transfer-handoff.md) 原生包跨运行暂存核验通过；[F03](../../development/V2-F03-single-syslog-receiver.md) 单条合成 Syslog 已验证独立接收、离线重放新增 1 后 0；整包重复入库、多源、Windows 桌面链未验；[F04](../../development/V2-F04-single-quick-ping-raw-receiver.md) 只接收单条 Quick Ping 原文，未历史重建。 [F05](../../development/V2-F05-single-quick-ping-parser-context.md) 新单条带采集凭证可同构离线解析，未写 History。 [F06](../../development/V2-F06-single-quick-ping-history.md) 新采集单条可信样本经现有离线入口入 History，冷重放零新增；无页面读回或整批证据。 [F07](../../development/V2-F07-quick-ping-ground-history-reader.md) 既有归档页可显式读一条已核验事实；非批量、多源或 Windows。 [F08](../../development/V2-F08-finite-quick-ping-receiver.md) 同站点同流 2–32 条受信观测验真后接收 Raw、回执及封段，可独立进程恢复；只承诺 Raw 接收。 [F09](../../development/V2-F09-finite-quick-ping-history.md) 明确登记的 2–32 条同流记录可经现有离线回放，同库事务发布 Catalog/History，在原归档页读回，重复新增为 0。[F10](../../development/V2-F10-selected-dual-ground-replay.md) 在同一隔离产品进程显式选择独立 Quick Ping/Syslog，坏源不污染另一已提交来源，冷重放新增 0；未验任意整包、跨源事务、全源或跨电脑生产切换。 [F11](../../development/V2-F11-ground-replay-preflight.md) 隔离产品增加按来源只读预检，32 条 Ping + 1 条 Syslog 分别交接、重放、历史查读和冷重试，重复新增 0；[F12](../../development/V2-F12-native-ground-sender-handoff.md) 采集时记录受信见证，一键双源隔离闭环，见证失败不抹去已落盘 Raw；[F13](../../development/V2-F13-heartbeat-native-shard-handoff.md) Heartbeat 独立登记和整档验证，拒绝尾片/强退前缀；[F14](../../development/V2-F14-heartbeat-timed-qualification.md) 新的显式计时分片只读核对合格回应或超时与在线 parser 一致，旧分片与诊断保留原语义；[F15](../../development/V2-F15-heartbeat-managed-history.md) 新计时分片经托管 Raw 和原站点凭据进入既有隔离离线/归档读链；仅合格采样写 History，诊断只登记 Catalog，移走收件档后独立冷重放新增 0。未验现场、长时持续采集或多机。 |
+| T11 | 同一数据包重复导入十次 | X,B | PARTIAL | [F01](F01-lightweight-repeat-import.md)：现有轻量包实际 Worker 首次导入后同包十次重放、错站拒绝，[F02](../../archive/netconsole-v2/F02-native-transfer-handoff.md) 原生包跨运行暂存核验通过；[F03](../../development/V2-F03-single-syslog-receiver.md) 单条合成 Syslog 已验证独立接收、离线重放新增 1 后 0；整包重复入库、多源、Windows 桌面链未验；[F04](../../development/V2-F04-single-quick-ping-raw-receiver.md) 只接收单条 Quick Ping 原文，未历史重建。 [F05](../../development/V2-F05-single-quick-ping-parser-context.md) 新单条带采集凭证可同构离线解析，未写 History。 [F06](../../development/V2-F06-single-quick-ping-history.md) 新采集单条可信样本经现有离线入口入 History，冷重放零新增；无页面读回或整批证据。 [F07](../../development/V2-F07-quick-ping-ground-history-reader.md) 既有归档页可显式读一条已核验事实；非批量、多源或 Windows。 [F08](../../development/V2-F08-finite-quick-ping-receiver.md) 同站点同流 2–32 条受信观测验真后接收 Raw、回执及封段，可独立进程恢复；只承诺 Raw 接收。 [F09](../../development/V2-F09-finite-quick-ping-history.md) 明确登记的 2–32 条同流记录可经现有离线回放，同库事务发布 Catalog/History，在原归档页读回，重复新增为 0。[F10](../../development/V2-F10-selected-dual-ground-replay.md) 在同一隔离产品进程显式选择独立 Quick Ping/Syslog，坏源不污染另一已提交来源，冷重放新增 0；未验任意整包、跨源事务、全源或跨电脑生产切换。 [F11](../../development/V2-F11-ground-replay-preflight.md) 隔离产品增加按来源只读预检，32 条 Ping + 1 条 Syslog 分别交接、重放、历史查读和冷重试，重复新增 0；[F12](../../archive/netconsole-v2/V2-F12-native-ground-sender-handoff.md) 采集时记录受信见证，一键双源隔离闭环，见证失败不抹去已落盘 Raw；[F13](../../archive/netconsole-v2/V2-F13-heartbeat-native-shard-handoff.md) Heartbeat 独立登记和整档验证，拒绝尾片/强退前缀；[F14](../../development/V2-F14-heartbeat-timed-qualification.md) 新的显式计时分片只读核对合格回应或超时与在线 parser 一致，旧分片与诊断保留原语义；[F15](../../development/V2-F15-heartbeat-managed-history.md) 新计时分片经托管 Raw 和原站点凭据进入既有隔离离线/归档读链；仅合格采样写 History，诊断只登记 Catalog，移走收件档后独立冷重放新增 0。未验现场、长时持续采集或多机。 |
 | T12 | 多电脑循环转发数据 | X | PARTIAL | [D26](D26-lightweight-roundtrip.md) 两个隔离根的真实 HTTP 与各自 Worker，A→B 及 B 新导出→A 实证增量、重复 0、A 独有保留与冲突拒绝。物理多机、认证、三方合并、tombstone 未验。 |
 | T13 | 主机删除设备后保留历史 | B,X | PARTIAL | [D27](D27-device-deletion-evidence-retention.md) 既有两站 Ground 归档、History V2 和旧 UUID 报表在删除、同 IP/整数 ID 复用后维持。设备管理提供显式光模块历史保护，发现原记录即拒绝，不自动归档；旧永久删除仍会清设备专属历史。其他数据域、地址视图、tombstone 与现场未验。 |
 | T14 | 采集、导入、压缩过程中异常关机 | L,B | PARTIAL | 进程退出非断电；三类写入窗口与恢复逐一注入 |
@@ -252,7 +252,7 @@
 | T17 | 8 / 24 / 72 小时长期运行 | Q,E | LOCAL_REQUIRED | 持续混合负载，记录实际有效小时、资源与释放 |
 | T18 | 安装版与免安装版实际运行 | C15 | LOCAL_REQUIRED | 用户 Windows 安装版/免安装版真实打开、升级和回退 |
 | T19 | 低配置环境下自动资源降级 | Q,E | LOCAL_REQUIRED | 4C/8G、2C/4G 真机和降载优先级 |
-| T20 | 原始数据、结构化事实、报告结果对账 | B,H,X | PARTIAL | 逐源原字节、结构化事实、工程报告贯通对照；[F18](../../development/V2-F18-fit-ap-direct-handoff.md) 仅可独立核验 FIT-AP 两条本侧响应，未发布 History、业务报告或现场结果。 |
+| T20 | 原始数据、结构化事实、报告结果对账 | B,H,X | PARTIAL | 逐源原字节、结构化事实、工程报告贯通对照；[F18](../../archive/netconsole-v2/V2-F18-fit-ap-direct-handoff.md) 仅可独立核验 FIT-AP 两条本侧响应，未发布 History、业务报告或现场结果。 |
 
 ## 原路线：R 不是内部任务编号
 
@@ -280,7 +280,7 @@
 | M05 | 轨道基础资料、关系 | REFACTOR / P0 | 底座相邻证据 | 按 C15 本行原验收准则验证产品调用、默认行为和回退 |
 | M06 | AP 布点与工程设计 | KEEP / P1 | 未切换 | 按 C15 本行原验收准则验证产品调用、默认行为和回退 |
 | M07 | AC 管理和 FIT-AP 资源 | REFACTOR / P0 | 相邻证据 | F：仅单 AP 的目标历史，不是 AC 资源发现 [D17](../../development/V2-D17-AC-inventory-receipts.md) 验证必需清单失败不覆盖有效库存、权威空表仍可发布；并未宣称全资源迁移。 |
-| M08 | AC MESH Link | REUSE / P1 | 隔离接入 | [F17](../../development/V2-F17-ac-mesh-command-handoff.md) 现有手动/常驻 C08 仅为正常完成的独立轮次交接逐命令已解码原文；失败/取消保留 Raw，不提升为业务解析或 D17 清单。 |
+| M08 | AC MESH Link | REUSE / P1 | 隔离接入 | [F17](../../archive/netconsole-v2/V2-F17-ac-mesh-command-handoff.md) 现有手动/常驻 C08 仅为正常完成的独立轮次交接逐命令已解码原文；失败/取消保留 Raw，不提升为业务解析或 D17 清单。 |
 | M09 | 轨旁 AP 业务与光衰 | REFACTOR / P0 | 局部接管 | G05-B：无 AP 规划时实际业务、站点统计仍可生成；主表/主导出已统一规范 12 字段（`457fcbed`、`d0177da0`、`b04d99fd`），相关 Python/Renderer 定向证据已登记。仍需光衰/LLDP 首次发现、Windows Electron、实际采集引擎和现场数据对账；不等于 V2 默认采集完成。 |
 | M10 | 无人值守生命周期 | REFACTOR / P0 | 隔离接入 | L：D09 回执优先、D10 已关闭代次拒绝重读；[D22](D22-syslog-projection-backpressure.md) 区分原始缺失和待投影，未完成不生成归档。[D23](D23-syslog-ingress-budget.md) 显式暂存预算区分接纳与缺口；旧默认不变。 |
 | M11 | Quick Ping | REUSE / P0 | 隔离接入 | 按 C15 本行原验收准则验证产品调用、默认行为和回退 |
@@ -288,7 +288,7 @@
 | M13 | Syslog | REFACTOR / P0 | 隔离接入 | H/L：D04、D06 单 Syslog 和 D09 封段证明；[D22](D22-syslog-projection-backpressure.md) 投影写堵时保护已收 Raw，[D22c](D22c-syslog-recovery-integrity.md) 副本坏行不越游标，压缩复验不切换文件；整体容量/低配待证。 |
 | M14 | 历史归档/回放 | REFACTOR / P0 | 局部接入 | H/E：D11 按地址与 D12 丢包邻近时间证据已接旧页，不新增缓存；[D22c](D22c-syslog-recovery-integrity.md) Syslog 可按 Raw 补回待恢复项，非完整跨源回放。 |
 | M15 | 车载 MR 在线/离线会话 | REFACTOR / P0 | 局部接入 | 按 C15 本行原验收准则验证产品调用、默认行为和回退 |
-| M16 | MR 原始 MESH 日志 | REUSE / P0 | 隔离接入 | [F16](../../development/V2-F16-online-mr-repeat-handoff.md) 既有 Online MR worker 的 MESH / Channel Busy 解码片段按来源和主备独立封段、复验；未离线解析、非网络帧、未现场验。 |
+| M16 | MR 原始 MESH 日志 | REUSE / P0 | 隔离接入 | [F16](../../archive/netconsole-v2/V2-F16-online-mr-repeat-handoff.md) 既有 Online MR worker 的 MESH / Channel Busy 解码片段按来源和主备独立封段、复验；未离线解析、非网络帧、未现场验。 |
 | M17 | 车辆主备映射与在线信息 | REUSE / P0 | 相邻证据 | 按 C15 本行原验收准则验证产品调用、默认行为和回退 |
 | M18 | 通信质量模型 | REFACTOR / P1 | D13 单会话 AP 精确范围；完整模型未切换 | 按 C15 本行原验收准则验证产品调用、默认行为和回退 |
 | M19 | 任务中心、队列与结果 | REFACTOR / P0 | 局部接入 | H/L：D05/D07 终态只读与受管作业；非全局任务中心 |

@@ -127,12 +127,12 @@ def _transient_active_docs_files(docs_root: Path) -> list[Path]:
     valid active documentation.
     """
 
-    return [
+    return sorted(
         path
         for path in _active_docs_markdown(docs_root)
         if FORBIDDEN_ACTIVE_DOC_STEM_RE.search(path.stem)
         and path.relative_to(docs_root).as_posix() not in FIXED_REPORT_PATHS
-    ]
+    )
 
 
 def _retired_renderer_path_references(docs_root: Path) -> list[str]:

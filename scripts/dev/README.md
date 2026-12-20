@@ -8,4 +8,4 @@
 
 运行前使用项目虚拟环境并准备脱敏样本；输出写入临时目录或 `.local/`。修改后执行脚本对应的定向测试，确认不依赖当前工作目录。
 
-NetConsole V2 的隔离原生双源验收：`python scripts/dev/run_v2_native_ground_acceptance.py`（Linux、Python 3.13+、已有测试环境）。不连网、不需要真实数据或额外路径参数；结果位于脚本打印的私有 TEST 目录，含 JUnit 和 SHA-256。见 [F12 原生发送侧交接](../../docs/development/V2-F12-native-ground-sender-handoff.md)。
+NetConsole V2 的隔离原生双源验收：`python scripts/dev/run_v2_native_ground_acceptance.py`（Linux、Python 3.13+、已有测试环境）。不连网、不需要真实数据或额外路径参数；结果位于脚本打印的私有 TEST 目录，含 JUnit 和 SHA-256。见 [F12 原生发送侧交接](../../docs/archive/netconsole-v2/V2-F12-native-ground-sender-handoff.md)。
