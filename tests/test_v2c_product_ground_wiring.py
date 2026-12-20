@@ -701,7 +701,8 @@ def test_product_close_revokes_stale_capture_and_replay_ports(monkeypatch):
             DEFAULT_SITE, shadow.site, CollectionEngine(),
             capture=reject_late_factory, replay=reject_late_factory,
         )
-        app = create_app(RuntimeMode.TEST, paths=PathResolver(data_root=active), ground_v2_wiring=wiring)
+        paths = PathResolver(data_root=active)
+        app = create_app(RuntimeMode.TEST, paths=paths, ground_v2_wiring=wiring)
         with TestClient(app):
             ports = app.state.ground_unattended_application_service.v2_mode_ports
             assert callable(ports.collect_only) and callable(ports.offline_replay)
@@ -711,3 +712,11 @@ def test_product_close_revokes_stale_capture_and_replay_ports(monkeypatch):
             assert not result.accepted and result.state == "ERROR"
             assert result.progress.last_issue == "CANCELLED"
             assert result.progress.received == result.progress.persisted == result.progress.projected == 0
+
+        # Verify native release without discarding app/port references.
+        tasks = paths.site_tasks_db_path(DEFAULT_SITE)
+        assert tasks.is_file()
+        if os.name == "nt":
+            moved = tasks.with_name("tasks.closed.db")
+            tasks.rename(moved)
+            moved.rename(tasks)

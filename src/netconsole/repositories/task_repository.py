@@ -4,7 +4,8 @@ from collections import OrderedDict
 import hashlib
 import json
 import sqlite3
-from collections.abc import Callable, Collection
+from collections.abc import Callable, Collection, Iterator
+from contextlib import closing, contextmanager
 from dataclasses import asdict, replace
 from datetime import UTC, datetime
 from pathlib import Path
@@ -323,6 +324,12 @@ class TaskRepository:
             return Database(self.db_path).connect_readonly()
         return connect_sqlite(self.db_path, foreign_keys=True)
 
+    @contextmanager
+    def _connection(self) -> Iterator[sqlite3.Connection]:
+        # Connection.__exit__ only finishes the transaction, not the handle.
+        with closing(self._connect()) as conn, conn:
+            yield conn
+
     @staticmethod
     def _table_exists(conn: sqlite3.Connection, table: str) -> bool:
         return conn.execute(
@@ -331,7 +338,7 @@ class TaskRepository:
 
     def initialize(self) -> None:
         def operation() -> None:
-            with self._connect() as conn:
+            with self._connection() as conn:
                 initialize_sqlite_wal(conn)
                 conn.executescript(TASK_SCHEMA)
                 # ``executescript`` runs DDL in its own implicit transaction.
@@ -346,7 +353,7 @@ class TaskRepository:
 
     def save(self, snapshot: TaskSnapshot) -> None:
         def operation() -> None:
-            with self._connect() as conn:
+            with self._connection() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 self._ensure_not_retired(conn, snapshot.task_id)
                 stored_snapshot = snapshot
@@ -395,7 +402,7 @@ class TaskRepository:
 
         def operation() -> None:
             nonlocal conflict
-            with self._connect() as conn:
+            with self._connection() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 self._ensure_not_retired(conn, snapshot.task_id)
                 active_values = sorted(state.value for state in active_statuses)
@@ -424,7 +431,7 @@ class TaskRepository:
         return conflict
 
     def clear_task_resource_keys(self, task_id: str, *, owner: str) -> None:
-        with self._connect() as conn:
+        with self._connection() as conn:
             conn.execute(
                 "UPDATE task_snapshots SET resource_keys_json = '[]' WHERE task_id = ? AND owner = ?",
                 (task_id, owner),
@@ -441,7 +448,7 @@ class TaskRepository:
 
         def operation() -> None:
             nonlocal recorded
-            with self._connect() as conn:
+            with self._connection() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 exists = conn.execute(
                     "SELECT 1 FROM task_events WHERE event_id = ?",
@@ -550,7 +557,7 @@ class TaskRepository:
             "protected_online_task_ids": [],
             "skipped_invalid_finished_time": 0,
         }
-        with self._connect() as conn:
+        with self._connection() as conn:
             tables = {
                 str(row[0])
                 for row in conn.execute(
@@ -642,7 +649,7 @@ class TaskRepository:
         }
 
         def operation() -> None:
-            with self._connect() as conn:
+            with self._connection() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 try:
                     tables = {
@@ -749,7 +756,7 @@ class TaskRepository:
 
         def operation() -> None:
             nonlocal recorded
-            with self._connect() as conn:
+            with self._connection() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 exists = conn.execute(
                     "SELECT 1 FROM task_events WHERE event_id = ?",
@@ -976,18 +983,18 @@ class TaskRepository:
             )
 
     def get_result(self, result_id: str) -> dict[str, Any] | None:
-        with self._connect() as conn:
+        with self._connection() as conn:
             row = self._result_row(conn, str(result_id))
             if row is None:
                 return None
             return self._verified_result_for_read(dict(row), conn=conn)
 
     def task_result_rollout_status(self) -> TaskResultRolloutStatus:
-        with self._connect() as conn:
+        with self._connection() as conn:
             return self._task_result_rollout_status_from_connection(conn)
 
     def task_result_count(self) -> int:
-        with self._connect() as conn:
+        with self._connection() as conn:
             row = conn.execute("SELECT COUNT(*) AS count FROM task_results").fetchone()
             return int(row["count"]) if row is not None else 0
 
@@ -1030,7 +1037,7 @@ class TaskRepository:
 
         def operation() -> None:
             nonlocal updated
-            with self._connect() as conn:
+            with self._connection() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 changed_at = utc_now_iso()
                 next_revision = int(expected_revision) + 1
@@ -1077,7 +1084,7 @@ class TaskRepository:
         return updated
 
     def list_task_result_rollout_audit(self) -> list[dict[str, object]]:
-        with self._connect() as conn:
+        with self._connection() as conn:
             rows = conn.execute(
                 """
                 SELECT revision, from_state, to_state, changed_at,
@@ -1089,7 +1096,7 @@ class TaskRepository:
             return [dict(row) for row in rows]
 
     def get(self, task_id: str) -> TaskSnapshot | None:
-        with self._connect() as conn:
+        with self._connection() as conn:
             row = conn.execute(
                 "SELECT * FROM task_snapshots WHERE task_id = ?", (task_id,)
             ).fetchone()
@@ -1105,7 +1112,7 @@ class TaskRepository:
         normalized = str(task_id or "").strip()
         if not normalized:
             return False
-        with self._connect() as conn:
+        with self._connection() as conn:
             return self._is_retention_tombstoned(conn, normalized)
 
     def list(
@@ -1142,7 +1149,7 @@ class TaskRepository:
             include_dismissed=include_dismissed,
         )
         params.extend((max(1, min(int(limit), 1000)), max(0, int(offset))))
-        with self._connect() as conn:
+        with self._connection() as conn:
             rows = conn.execute(
                 f"SELECT * FROM task_snapshots {where} "
                 "ORDER BY updated_time DESC, created_time DESC, task_id DESC LIMIT ? OFFSET ?",
@@ -1172,7 +1179,7 @@ class TaskRepository:
             device_aliases=device_aliases,
             include_dismissed=include_dismissed,
         )
-        with self._connect() as conn:
+        with self._connection() as conn:
             row = conn.execute(
                 f"SELECT COUNT(*) AS total FROM task_snapshots {where}", params
             ).fetchone()
@@ -1242,7 +1249,7 @@ class TaskRepository:
         acknowledged: list[str] = []
 
         def operation() -> None:
-            with self._connect() as conn:
+            with self._connection() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 rows = conn.execute(
                     """
@@ -1300,7 +1307,7 @@ class TaskRepository:
 
         def operation() -> None:
             nonlocal skipped_active, skipped_unacknowledged
-            with self._connect() as conn:
+            with self._connection() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 row = conn.execute(
                     """
@@ -1403,7 +1410,7 @@ class TaskRepository:
 
         def operation() -> None:
             nonlocal skipped_active, skipped_unacknowledged
-            with self._connect() as conn:
+            with self._connection() as conn:
                 # Preview is a read-only candidate scan.  A deferred read
                 # transaction avoids taking a writer lock on a live tasks.db.
                 conn.execute("BEGIN" if dry_run else "BEGIN IMMEDIATE")
@@ -1541,7 +1548,7 @@ class TaskRepository:
         task_snapshots_payload_bytes = 0
         task_results_payload_bytes = 0
 
-        with self._connect() as conn:
+        with self._connection() as conn:
             conn.execute("BEGIN IMMEDIATE")
             if normalized:
                 schema_profile = inspect_task_cleanup_schema_connection(conn)
@@ -1738,7 +1745,7 @@ class TaskRepository:
         normalized = str(device_uuid or "").strip()
         if not normalized:
             return {"tasks": 0, "task_logs": 0, "shared_tasks": 0, "shared_task_logs": 0, "active_tasks": 0}
-        with self._connect() as conn:
+        with self._connection() as conn:
             owned, shared, active = self._device_history_rows(conn, {normalized})
             event_counts: dict[str, int] = {}
             if self._table_exists(conn, "task_events"):
@@ -1894,7 +1901,7 @@ class TaskRepository:
         normalized = str(task_id or "").strip()
         if not normalized:
             return None
-        with self._connect() as conn:
+        with self._connection() as conn:
             tables = {
                 str(row[0])
                 for row in conn.execute(
@@ -2029,7 +2036,7 @@ class TaskRepository:
         }
 
         def operation() -> None:
-            with self._connect() as conn:
+            with self._connection() as conn:
                 conn.execute("BEGIN IMMEDIATE")
                 tables = {
                     str(row["name"])
@@ -2246,7 +2253,7 @@ class TaskRepository:
 
     def visible_attention_summary(self) -> dict[str, int]:
         summary = {"running": 0, "queued": 0, "failed": 0, "warning": 0}
-        with self._connect() as conn:
+        with self._connection() as conn:
             rows = conn.execute(
                 """
                 SELECT status, error_message, result_json, acknowledged_at
@@ -2283,7 +2290,7 @@ class TaskRepository:
     ) -> list[dict[str, Any]]:
         safe_after = max(0, int(after_sequence))
         safe_limit = max(1, min(int(limit), 2000))
-        with self._connect() as conn:
+        with self._connection() as conn:
             rows = conn.execute(
                 """
                 SELECT sequence, event_id, task_id, event_type, event_time, source, payload_json
@@ -2318,7 +2325,7 @@ class TaskRepository:
                 if str(event_type).strip()
             }
         )
-        with self._connect() as conn:
+        with self._connection() as conn:
             for start in range(0, len(ids), 500):
                 chunk = ids[start : start + 500]
                 clauses = [f"task_id IN ({','.join('?' for _ in chunk)})"]
@@ -2347,7 +2354,7 @@ class TaskRepository:
     def list_all_events(
         self, *, after_sequence: int = 0, limit: int = 500
     ) -> list[dict[str, Any]]:
-        with self._connect() as conn:
+        with self._connection() as conn:
             rows = conn.execute(
                 """
                 SELECT sequence, event_id, task_id, event_type, event_time, source, payload_json
@@ -2361,7 +2368,7 @@ class TaskRepository:
             return [self._event_from_connection_row(conn, dict(row)) for row in rows]
 
     def last_event_sequence(self) -> int:
-        with self._connect() as conn:
+        with self._connection() as conn:
             row = conn.execute("SELECT COALESCE(MAX(sequence), 0) AS value FROM task_events").fetchone()
         return int(row["value"] if row is not None else 0)
 
