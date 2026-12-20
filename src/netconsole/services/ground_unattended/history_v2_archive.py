@@ -729,7 +729,7 @@ class GroundArchiveHistoryV2Service:
             SELECT id,ts,event_type,severity,mr_id,title,message,details_json
             FROM ground_unattended_events
             WHERE site_id=? AND julianday(ts)>=julianday(?) AND julianday(ts)<=julianday(?) {mr_where}
-            ORDER BY ts,id LIMIT ?
+            ORDER BY julianday(ts),id LIMIT ?
             """,
             (self.site_id, start.isoformat(), end.isoformat(), *mr_params, limit + int(with_clocks)),
         ).fetchall()
