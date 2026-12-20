@@ -8,6 +8,7 @@ import sqlite3
 from contextlib import contextmanager
 from dataclasses import asdict
 from hashlib import sha256
+from io import BytesIO
 from pathlib import Path
 from threading import Lock
 from typing import BinaryIO, Iterator
@@ -26,6 +27,7 @@ from netconsole.storage.v2_heartbeat_timing_witness import (
 )
 from netconsole.storage.v2_syslog_test_segment import _require_test
 from netconsole.storage.v2_windows_capture_probe import (
+    open_private_windows_test_closed_heartbeat_view,
     open_private_windows_test_raw,
     open_private_windows_test_receipt_index,
 )
@@ -65,10 +67,10 @@ def open_private_windows_test_heartbeat(
             yield _HeartbeatReceiptSegment(raw, db, stream, site_alias=site_alias, roster=roster)
 
 
-class _HeartbeatReceiptSegment:
+class _HeartbeatReceiptReadModel:
     def __init__(
         self, raw: BinaryIO, db: sqlite3.Connection, stream: StreamKey, *,
-        site_alias: str, roster: HeartbeatRoster,
+        site_alias: str, roster: HeartbeatRoster, snapshot_size: int | None = None,
     ) -> None:
         _require_test()
         if (
@@ -86,42 +88,16 @@ class _HeartbeatReceiptSegment:
         ):
             raise ValueError("native Heartbeat shard descriptor mismatch")
         self._raw, self._db, self._stream = raw, db, stream
-        self._lock = Lock()
+        self._snapshot_size = snapshot_size
         self._identity = _wire(asdict(stream)), _wire(
             heartbeat_shard_descriptor(site_alias, CollectionMode.COLLECT_ONLY, roster, timed=True)
         )
-        db.execute("PRAGMA trusted_schema=OFF")
-        with self._transaction():
-            schema = self._schema()
-            if not schema and self._size() == 0:
-                db.execute(_META_SQL)
-                db.execute(_RECEIPT_SQL)
-                db.execute("INSERT INTO heartbeat_segment VALUES (1, ?, ?, NULL)", self._identity)
-            self._seal_count()
 
     def _schema(self) -> list[tuple]:
         return [tuple(row) for row in self._db.execute("SELECT type, name, sql FROM sqlite_schema LIMIT 3")]
 
-    @contextmanager
-    def _transaction(self) -> Iterator[None]:
-        _require_test()
-        with self._lock:
-            db = self._db
-            if (
-                db.in_transaction or db.execute("PRAGMA journal_mode").fetchone()[0] != "wal"
-                or db.execute("PRAGMA synchronous").fetchone()[0] != 2
-            ):
-                raise ValueError("independent WAL/FULL transaction required")
-            db.execute("BEGIN IMMEDIATE")
-            try:
-                yield
-                db.commit()
-            except BaseException:
-                db.rollback()
-                raise
-
     def _size(self) -> int:
-        size = os.fstat(self._raw.fileno()).st_size
+        size = self._snapshot_size if self._snapshot_size is not None else os.fstat(self._raw.fileno()).st_size
         if size > _MAX_SEGMENT:
             raise ValueError("Heartbeat Raw exceeds the TEST segment budget")
         return size
@@ -168,6 +144,62 @@ class _HeartbeatReceiptSegment:
         verified_inputs(witness, item)
         return item, obj
 
+    def _inventory(self, count: int) -> Iterator[tuple[Received, DurableReceipt, bytes]]:
+        rows = self._db.execute(
+            f"SELECT {_RECEIPT_COLUMNS} FROM heartbeat_receipt ORDER BY sequence LIMIT ?",
+            (_MAX_RECEIPTS + 1,),
+        )
+        end, seen = 0, 0
+        for seen, row in enumerate(rows, 1):
+            if seen > count or row[0] != seen or row[1] != end:
+                raise ValueError("non-contiguous Heartbeat receipts")
+            item, obj = self._verified_row(row)
+            end += obj.byte_length
+            yield item, DurableReceipt(item.key, obj, replayed=True), row[4]
+        if seen != count or end != self._size():
+            raise ValueError("unconfirmed Heartbeat Raw tail or count mismatch; preserve for review")
+
+    def _sealed_records(self) -> tuple[tuple[Received, DurableReceipt, bytes], ...]:
+        count = self._seal_count()
+        if count is None:
+            raise ValueError("validated Heartbeat seal required")
+        return tuple(self._inventory(count))
+
+
+class _HeartbeatReceiptSegment(_HeartbeatReceiptReadModel):
+    def __init__(
+        self, raw: BinaryIO, db: sqlite3.Connection, stream: StreamKey, *,
+        site_alias: str, roster: HeartbeatRoster,
+    ) -> None:
+        super().__init__(raw, db, stream, site_alias=site_alias, roster=roster)
+        self._lock = Lock()
+        db.execute("PRAGMA trusted_schema=OFF")
+        with self._transaction():
+            schema = self._schema()
+            if not schema and self._size() == 0:
+                db.execute(_META_SQL)
+                db.execute(_RECEIPT_SQL)
+                db.execute("INSERT INTO heartbeat_segment VALUES (1, ?, ?, NULL)", self._identity)
+            self._seal_count()
+
+    @contextmanager
+    def _transaction(self) -> Iterator[None]:
+        _require_test()
+        with self._lock:
+            db = self._db
+            if (
+                db.in_transaction or db.execute("PRAGMA journal_mode").fetchone()[0] != "wal"
+                or db.execute("PRAGMA synchronous").fetchone()[0] != 2
+            ):
+                raise ValueError("independent WAL/FULL transaction required")
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+                db.commit()
+            except BaseException:
+                db.rollback()
+                raise
+
     def confirm_timed(self, item: Received, host_read_time: str, launch_timeout_ms: int) -> DurableReceipt:
         if type(item) is not Received or item.key.stream != self._stream:
             raise ValueError("wrong Heartbeat stream")
@@ -209,21 +241,6 @@ class _HeartbeatReceiptSegment:
             ))
         return DurableReceipt(item.key, obj)
 
-    def _inventory(self, count: int) -> Iterator[tuple[Received, DurableReceipt, bytes]]:
-        rows = self._db.execute(
-            f"SELECT {_RECEIPT_COLUMNS} FROM heartbeat_receipt ORDER BY sequence LIMIT ?",
-            (_MAX_RECEIPTS + 1,),
-        )
-        end, seen = 0, 0
-        for seen, row in enumerate(rows, 1):
-            if seen > count or row[0] != seen or row[1] != end:
-                raise ValueError("non-contiguous Heartbeat receipts")
-            item, obj = self._verified_row(row)
-            end += obj.byte_length
-            yield item, DurableReceipt(item.key, obj, replayed=True), row[4]
-        if seen != count or end != self._size():
-            raise ValueError("unconfirmed Heartbeat Raw tail or count mismatch; preserve for review")
-
     def seal(self, expected_count: int) -> None:
         if type(expected_count) is not int or not 1 <= expected_count <= _MAX_RECEIPTS:
             raise ValueError("explicit completed Heartbeat record count required")
@@ -245,9 +262,19 @@ class _HeartbeatReceiptSegment:
                 raise ValueError("finite Heartbeat producer requires a new generation")
 
     def read_sealed(self) -> tuple[tuple[Received, DurableReceipt, bytes], ...]:
-        # This is the local closed-generation witness, not a sender-origin transfer proof.
+        # Existing writer-owned, local read; no sender-origin transfer proof.
         with self._transaction():
-            count = self._seal_count()
-            if count is None:
-                raise ValueError("validated Heartbeat seal required")
-            return tuple(self._inventory(count))
+            return self._sealed_records()
+
+
+def read_closed_windows_test_heartbeat(
+    root: Path, stream: StreamKey, *, site_alias: str, roster: HeartbeatRoster,
+) -> tuple[tuple[Received, DurableReceipt, bytes], ...]:
+    """Verify an entire locally sealed TEST generation without writer authority."""
+    with open_private_windows_test_closed_heartbeat_view(root, heartbeat_windows_test_scope(stream)) as (raw, db):
+        with BytesIO(raw) as snapshot:
+            model = _HeartbeatReceiptReadModel(
+                snapshot, db, stream, site_alias=site_alias, roster=roster, snapshot_size=len(raw),
+            )
+            result = model._sealed_records()
+    return result

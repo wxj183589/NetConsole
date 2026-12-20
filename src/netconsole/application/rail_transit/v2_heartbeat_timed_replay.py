@@ -4,13 +4,15 @@ from __future__ import annotations
 import json
 import math
 from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 
 from netconsole.application.rail_transit.v2_heartbeat_transfer import TimedHeartbeatShardOrigin
 from netconsole.application.rail_transit.v2_quick_ping_context import _strict_object
 from netconsole.core.ping.fping_v5_parser import parse_fping_v5_json_line
 from netconsole.core.v2_collection_engine import Received
-from netconsole.core.v2_identity_contract import ObservationKey, RawObject
+from netconsole.core.v2_heartbeat_shard_contract import HeartbeatRoster
+from netconsole.core.v2_identity_contract import ObservationKey, RawObject, StreamKey
 from netconsole.storage.v2_collection_file_raw import FileReceiptSink
 from netconsole.storage.v2_heartbeat_timing_witness import (
     HeartbeatTimingWitness, inspect_sender_witness, verified_inputs,
@@ -18,6 +20,8 @@ from netconsole.storage.v2_heartbeat_timing_witness import (
 from netconsole.storage.v2_sealed_transfer import (
     MAX_RECEIVER_BATCH_BYTES, MAX_RECEIVER_RECORDS, SealedTransferPin, export_sealed_transfer, read_registered_shard,
 )
+
+from netconsole.storage.v2_windows_heartbeat_test_storage import read_closed_windows_test_heartbeat
 
 _OPTIONAL_NATIVE_FIELDS = frozenset({"timestamp", "probe_timing"})
 
@@ -51,6 +55,14 @@ class HeartbeatQualifiedObservation:
     host_output_read_time: str
     launch_timeout_ms: int
     probe: HeartbeatProbe | None  # None retains the recorded output as Raw only.
+
+
+@dataclass(frozen=True, slots=True)
+class WindowsLocalTestHeartbeatBatch:
+    """A local TEST read only, never an enrolled detached transfer."""
+
+    stream: StreamKey
+    observations: tuple[HeartbeatQualifiedObservation, ...]
 
 
 def export_timed_heartbeat_shard(
@@ -141,3 +153,26 @@ def qualify_timed_heartbeat_shard(
                                       _eligible(item, stamp, timeout, roster))
         for item, (stamp, timeout) in zip(items, timing, strict=True)
     )
+
+
+def qualify_closed_windows_test_heartbeat(
+    root: Path, stream: StreamKey, *, site_alias: str, roster: HeartbeatRoster,
+) -> WindowsLocalTestHeartbeatBatch:
+    """Use existing qualification for local Windows TEST evidence only.
+
+    No detached archive pin or sender enrollment is created. The native
+    reader validates every record and closes its view before returning any
+    inputs; diagnostics remain Raw-only and no Facts are published here.
+    """
+    records = read_closed_windows_test_heartbeat(root, stream, site_alias=site_alias, roster=roster)
+    targets = {target: (mr, role) for target, mr, role in roster}
+    result = []
+    for item, receipt, encoded in records:
+        # The digest here is only the local witness container's shape;
+        # it is not an independent sender pin.
+        witness = HeartbeatTimingWitness(encoded, sha256(encoded).hexdigest())
+        stamp, timeout = verified_inputs(witness, item)
+        result.append(HeartbeatQualifiedObservation(
+            item.key, receipt.raw, stamp, timeout, _eligible(item, stamp, timeout, targets),
+        ))
+    return WindowsLocalTestHeartbeatBatch(stream, tuple(result))

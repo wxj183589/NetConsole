@@ -1,6 +1,7 @@
 """Synthetic receipt ordering; native handle composition is in test_v2_windows_capture_probe."""
 
 from contextlib import closing
+from io import BytesIO
 import json
 import os
 import sqlite3
@@ -12,7 +13,7 @@ from netconsole.core.database import Database
 from netconsole.core.v2_collection_engine import Capture, Received
 from netconsole.core.v2_identity_contract import CaptureFormat, ObservationKey, StreamKey, TargetRole
 from netconsole.core.v2_heartbeat_shard_contract import heartbeat_shard_source
-from netconsole.storage.v2_windows_heartbeat_test_storage import _HeartbeatReceiptSegment
+from netconsole.storage.v2_windows_heartbeat_test_storage import _HeartbeatReceiptReadModel, _HeartbeatReceiptSegment
 from netconsole.storage.v2_heartbeat_timing_witness import TIMED_HEARTBEAT_SELECTOR
 
 _ROSTER = (("127.0.0.1", "synthetic-mr", "PRIMARY"),)
@@ -62,6 +63,32 @@ def fixture_parts(tmp_path, monkeypatch):
 def _record(stream, sequence, payload):
     return Received(ObservationKey(stream, sequence), TIMED_HEARTBEAT_SELECTOR, 1,
                     Capture(payload, CaptureFormat.PROCESS_OUTPUT_BYTES, TargetRole.UNKNOWN), sequence)
+
+
+def test_closed_read_model_only_selects_and_validates_whole_inventory(fixture_parts):
+    raw, raw_path, db, stream = fixture_parts
+    writer = _HeartbeatReceiptSegment(raw, db, stream, site_alias="fixture", roster=_ROSTER)
+    record = _record(stream, 1, b"synthetic local receipt\n")
+    writer.confirm_timed(record, _READ, 1000)
+    writer.seal(1)
+    original = raw_path.read_bytes()
+    db.execute("PRAGMA query_only=ON")
+    statements = []
+    db.set_trace_callback(statements.append)
+    try:
+        model = _HeartbeatReceiptReadModel(
+            BytesIO(original), db, stream, site_alias="fixture", roster=_ROSTER, snapshot_size=len(original),
+        )
+        assert model._sealed_records()[0][0] == record
+        tail = original + b"unconfirmed tail"
+        with pytest.raises(ValueError, match="Raw tail"):
+            _HeartbeatReceiptReadModel(
+                BytesIO(tail), db, stream, site_alias="fixture", roster=_ROSTER, snapshot_size=len(tail),
+            )._sealed_records()
+    finally:
+        db.set_trace_callback(None)
+    assert statements and all(statement.lstrip().upper().startswith("SELECT") for statement in statements)
+    assert not db.in_transaction and raw_path.read_bytes() == original
 
 
 def test_exact_local_heartbeat_receipt_and_reopen(fixture_parts):
