@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import csv
+import sqlite3
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -259,6 +261,59 @@ def test_site_primary_ip_bulk_update_preserves_identity_and_blank_credentials(
     assert saved.name == "New"
     assert saved.primary_address == "192.0.2.20"
     assert saved.ssh_password == "secret"
+
+
+def test_credential_schema_and_field_write_preserve_caller_transaction():
+    from netconsole.core.device_credential_store import (
+        CredentialFieldResolution,
+        ensure_device_credential_schema,
+        replace_device_credential_state,
+    )
+
+    with closing(sqlite3.connect(":memory:")) as conn:
+        conn.execute("CREATE TABLE devices (device_uuid TEXT PRIMARY KEY)")
+        conn.execute("BEGIN IMMEDIATE")
+        conn.execute("INSERT INTO devices VALUES ('test-device')")
+        ensure_device_credential_schema(conn)
+        assert conn.in_transaction
+        replace_device_credential_state(
+            conn, "test-device", "ssh_password", CredentialFieldResolution("available", "local_database")
+        )
+        assert conn.in_transaction
+        conn.rollback()
+        assert conn.execute("SELECT * FROM devices").fetchall() == []
+        assert conn.execute(
+            "SELECT name FROM sqlite_master WHERE name='device_credential_states'"
+        ).fetchone() is None
+
+
+def test_bulk_import_rolls_back_after_update_and_credential_write(tmp_path, monkeypatch):
+    from netconsole.services.device_bulk_import import DeviceBulkImportService
+
+    database, repository, service = _service(tmp_path / "site-a" / "db" / "devices.db")
+    existing = repository.create(Device(name="Old", primary_address="192.0.2.10"))
+    source = tmp_path / "update.csv"
+    _write_csv(source, {"设备名称": "New", "主用地址": "192.0.2.20", "原主用地址": "192.0.2.10", "密码": "test-only"})
+    original = DeviceBulkImportService._update_device
+    transaction_states = []
+
+    def fail_after_update(self, conn, row):
+        original(self, conn, row)
+        transaction_states.append(conn.in_transaction)
+        raise RuntimeError("injected bulk failure")
+
+    monkeypatch.setattr(DeviceBulkImportService, "_update_device", fail_after_update)
+    with pytest.raises(RuntimeError, match="injected bulk failure"):
+        service.import_csv_atomic(source, match_strategy="SITE_PRIMARY_IP", write_mode="UPDATE_ONLY")
+
+    with closing(database.connect()) as check:
+        assert tuple(check.execute(
+            "SELECT primary_address, normalized_primary_address FROM devices WHERE id=?", (existing.id,)
+        ).fetchone()) == ("192.0.2.10", "192.0.2.10")
+        assert check.execute(
+            "SELECT count(*) FROM device_credential_states WHERE device_uuid=?", (existing.device_uuid,)
+        ).fetchone()[0] == 0
+    assert transaction_states == [True]
 
 
 def test_bulk_update_only_not_found_has_no_writes_and_upsert_can_create(
