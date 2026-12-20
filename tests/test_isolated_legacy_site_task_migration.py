@@ -177,3 +177,107 @@ def test_isolated_legacy_rebuild_refuses_wal_format_without_sidecars(
     with pytest.raises(MigrationBlocked, match="rollback-journal"):
         rehearse_site(tmp_path, "rail-test", _sha256(source))
     assert not (tmp_path / "candidate").exists()
+
+
+def _legacy_ref_source(tmp_path: Path) -> Path:
+    from netconsole.models.task_snapshot import TaskEvent, TaskSnapshot
+    from netconsole.models.task_state import TaskState
+
+    source = tmp_path / "source" / "sites" / "rail-test" / "db" / "tasks.db"
+    source.parent.mkdir(parents=True)
+    owner = TaskRepository(source)
+    timestamp = "2026-01-02T01:00:00Z"
+    result = {"status": "synthetic terminal result"}
+    for task_id in ("first-task", "second-task"):
+        owner.record(
+            TaskSnapshot(
+                task_id=task_id, task_type="fixture", task_name="fixture",
+                site_name="rail-test", status=TaskState.COMPLETED,
+                created_time=timestamp, finished_time=timestamp,
+                updated_time=timestamp, progress=100, result=result,
+            ),
+            TaskEvent(
+                event_id=f"event-{task_id}", task_id=task_id, type="finished",
+                time=timestamp, source="test", payload={"result": result},
+            ),
+        )
+    with closing(sqlite3.connect(source)) as connection, connection:
+        assert connection.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+        connection.executescript("""
+            CREATE TABLE online_mr_task_session_schema (singleton INTEGER PRIMARY KEY, version INTEGER NOT NULL);
+            INSERT INTO online_mr_task_session_schema VALUES (1, 3);
+            CREATE TABLE online_mr_task_sessions (controller_task_id TEXT PRIMARY KEY);
+        """)
+    return source
+
+
+def test_rehearse_preserves_ref_only_task_results_and_shared_blob_after_restart(tmp_path):
+    source = _legacy_ref_source(tmp_path)
+    digest = _sha256(source)
+    assert rehearse_site(tmp_path, "rail-test", digest, batch_size=1, batch_limit=3)["status"] == "IN_PROGRESS"
+    report = rehearse_site(tmp_path, "rail-test", digest, batch_size=1)
+    assert report["status"] == "PASS"
+    assert report["source_online_mr_marker_version"] == 3
+    assert report["tables"]["task_results"]["count"] == 2
+    assert report["tables"]["task_result_blobs"]["count"] == 1
+    target = TaskRepository(report["candidate"], read_only=True)
+    for task_id in ("first-task", "second-task"):
+        snapshot = target.get(task_id)
+        assert snapshot.result_id
+        assert target.list_events(task_id)[0]["id"] == f"event-{task_id}"
+        assert target.get_result(snapshot.result_id)["result"] == {"status": "synthetic terminal result"}
+    assert _sha256(source) == digest
+    assert rehearse_site(tmp_path, "rail-test", digest, batch_size=1) == report
+
+
+@pytest.mark.parametrize("corruption", ["blob", "event", "session", "marker"])
+def test_rehearse_rejects_unverified_result_or_session_before_candidate(tmp_path, corruption):
+    source = _legacy_ref_source(tmp_path)
+    statements = {
+        "blob": "UPDATE task_result_blobs SET compressed_blob=zeroblob(compressed_bytes)",
+        "event": """UPDATE task_events SET payload_json='{"result_id":"missing","result_hash":"wrong"}'""",
+        "session": "INSERT INTO online_mr_task_sessions VALUES ('actual-session-is-not-mapped')",
+        "marker": "UPDATE online_mr_task_session_schema SET version=999",
+    }
+    with closing(sqlite3.connect(source)) as connection, connection:
+        connection.execute(statements[corruption])
+    with pytest.raises(MigrationBlocked):
+        rehearse_site(tmp_path, "rail-test", _sha256(source), batch_size=1)
+    assert not (tmp_path / "candidate").exists()
+
+
+def test_rehearse_ref_results_in_enrolled_v2_home(tmp_path, monkeypatch):
+    home = tmp_path / "dedicated-v2"
+    run = home / "_runs" / "migration-check" / "first"
+    (run / "active").mkdir(parents=True)
+    (home / ".netconsole-v2-test-home").write_bytes(b"netconsole-v2-test-home:v1\n")
+    for name, value in {
+        "NETCONSOLE_RUNTIME_MODE": "test",
+        "NETCONSOLE_STORAGE_MODE": "isolated_test",
+        "NETCONSOLE_ALLOW_PRODUCTION_WRITE": "0",
+        "NETCONSOLE_V2_TEST_HOME": str(home),
+        "NETCONSOLE_DATA_ROOT": str(run / "active"),
+    }.items():
+        monkeypatch.setenv(name, value)
+    source = _legacy_ref_source(run)
+    digest = _sha256(source)
+    with pytest.raises(MigrationBlocked, match="本次登记"):
+        rehearse_site(run.parent / "another", "rail-test", digest)
+    report = rehearse_site(run, "rail-test", digest)
+    assert report["status"] == "PASS"
+    assert Path(report["candidate"]).is_relative_to(run / "candidate")
+    assert report["tables"]["task_results"]["count"] == 2
+    assert report["tables"]["task_result_blobs"]["count"] == 1
+    assert _sha256(source) == digest
+
+
+def test_rehearse_refuses_event_refs_without_result_tables(tmp_path):
+    source = _legacy_source(tmp_path)
+    with closing(sqlite3.connect(source)) as connection, connection:
+        connection.execute(
+            "UPDATE task_events SET payload_json=? WHERE event_id=?",
+            ('{"result_id":"unmapped-id","result_hash":"unmapped-digest"}', "evt-15"),
+        )
+    with pytest.raises(MigrationBlocked, match="缺失的正式结果表"):
+        rehearse_site(tmp_path, "rail-test", _sha256(source))
+    assert not (tmp_path / "candidate").exists()

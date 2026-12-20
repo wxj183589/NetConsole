@@ -7,12 +7,14 @@ import hashlib
 import json
 import re
 import sqlite3
+import zlib
 from collections.abc import Callable
 from contextlib import closing, contextmanager
 from pathlib import Path
 
 from netconsole.core.runtime_environment import (
     RuntimeMode,
+    external_v2_test_run_root,
     require_non_production_data_root,
     runtime_mode,
     test_data_root_base,
@@ -20,6 +22,8 @@ from netconsole.core.runtime_environment import (
 from netconsole.core.sqlite_utils import connect_sqlite
 from netconsole.core.test_storage import safe_path
 from netconsole.models.task_state import TaskState
+from netconsole.repositories.history_store import verify_task_result_row
+from netconsole.repositories.online_mr_task_session_repository import SCHEMA_VERSION as MR_SESSION_SCHEMA_VERSION
 from netconsole.repositories.task_repository import TaskRepository
 from netconsole.services.site_storage import validate_site_id
 
@@ -40,7 +44,24 @@ REQUIRED_COLUMNS = {
     },
     "task_events": {"sequence", "event_id", "task_id", "event_type", "event_time"},
 }
-INTERNAL_TABLES = {"task_schema_meta", "task_result_storage_rollout"}
+RESULT_TABLES = (
+    ("task_result_blobs", "content_sha256", "created_time"),
+    ("task_results", "result_id", "created_time"),
+)
+RESULT_COLUMNS = {
+    "task_result_blobs": {
+        "content_sha256", "codec", "compressed_blob", "uncompressed_bytes",
+        "compressed_bytes", "created_time", "verified_at",
+    },
+    "task_results": {
+        "result_id", "task_id", "terminal_event_type", "canonical_json", "sha256",
+        "byte_size", "schema_version", "created_time", "content_sha256", "blob_codec", "blob_ready",
+    },
+}
+MR_MARKER = "online_mr_task_session_schema"
+MAX_RESULT_BYTES = 8 * 1024 * 1024
+MAX_RESULT_BLOB_BATCH = 4
+INTERNAL_TABLES = {"task_schema_meta", "task_result_storage_rollout", MR_MARKER}
 SIDECARS = ("-wal", "-shm", "-journal")
 
 
@@ -76,6 +97,108 @@ def _check_integrity(connection: sqlite3.Connection) -> None:
         raise MigrationBlocked("SQLite foreign_key_check 失败")
 
 
+def _mr_marker_version(connection: sqlite3.Connection) -> int | None:
+    if not connection.execute(
+        "SELECT 1 FROM sqlite_schema WHERE name=? AND type='table'", (MR_MARKER,)
+    ).fetchone():
+        return None
+    fields = connection.execute("PRAGMA table_xinfo(online_mr_task_session_schema)").fetchall()
+    if (
+        [row[1] for row in fields] != ["singleton", "version"]
+        or [row[1] for row in fields if row[5]] != ["singleton"]
+        or any(row[6] for row in fields)
+    ):
+        raise MigrationBlocked("Online MR 架构标记格式未识别")
+    marker = connection.execute("SELECT singleton, version FROM online_mr_task_session_schema LIMIT 2").fetchall()
+    if (len(marker) != 1 or marker[0][0] != 1 or type(marker[0][1]) is not int
+            or not 0 <= marker[0][1] <= MR_SESSION_SCHEMA_VERSION):
+        raise MigrationBlocked("Online MR 架构标记版本未识别")
+    return marker[0][1]
+
+
+def _check_result_links(connection: sqlite3.Connection, *, with_results: bool) -> None:
+    if not with_results:
+        fields = {row[1] for row in connection.execute("PRAGMA table_info(task_events)")}
+        if "payload_json" in fields and connection.execute("""
+            SELECT 1 FROM task_events WHERE CASE WHEN json_valid(payload_json) THEN
+                json_type(payload_json,'$.result_id') IS NOT NULL
+                OR json_type(payload_json,'$.result_hash') IS NOT NULL
+                ELSE 0 END LIMIT 1
+        """).fetchone():
+            raise MigrationBlocked("旧任务事件引用了缺失的正式结果表")
+        return
+    rollout = connection.execute(
+        "SELECT singleton_id, state, schema_version FROM task_result_storage_rollout LIMIT 2"
+    ).fetchall() if connection.execute(
+        "SELECT 1 FROM sqlite_schema WHERE name='task_result_storage_rollout' AND type='table'"
+    ).fetchone() else []
+    if rollout != [(1, "RESULT_REF_AUTHORITY", 5)]:
+        raise MigrationBlocked("旧任务结果权威状态不支持隔离迁移")
+    if connection.execute("""
+        SELECT 1 FROM task_results AS r
+        LEFT JOIN task_snapshots AS t ON r.task_id=t.task_id
+        LEFT JOIN task_result_blobs AS b ON r.content_sha256=b.content_sha256
+        WHERE t.task_id IS NULL OR b.content_sha256 IS NULL
+           OR r.schema_version IS NOT 1 OR r.blob_ready IS NOT 1
+           OR r.canonical_json IS NOT '' OR r.blob_codec IS NOT 'zlib'
+           OR r.sha256 IS NOT b.content_sha256 OR b.codec IS NOT 'zlib'
+           OR typeof(r.byte_size) <> 'integer' OR r.byte_size < 1 OR r.byte_size > ?
+           OR r.byte_size IS NOT b.uncompressed_bytes
+           OR typeof(b.compressed_blob) <> 'blob'
+           OR b.compressed_bytes IS NOT length(b.compressed_blob)
+           OR b.compressed_bytes > ? LIMIT 1
+    """, (MAX_RESULT_BYTES, MAX_RESULT_BYTES)).fetchone():
+        raise MigrationBlocked("旧任务结果与任务、结果块、字节规模或存储版本不一致")
+    if connection.execute("""
+        SELECT 1 FROM task_result_blobs AS b WHERE NOT EXISTS (
+            SELECT 1 FROM task_results AS r WHERE r.content_sha256=b.content_sha256
+        ) LIMIT 1
+    """).fetchone():
+        raise MigrationBlocked("旧任务库存在未归属结果块")
+    if connection.execute("""
+        SELECT 1 FROM task_snapshots AS t
+        LEFT JOIN task_results AS r ON t.result_id=r.result_id
+        WHERE (COALESCE(t.result_id,'') <> '' OR COALESCE(t.result_hash,'') <> '')
+          AND (r.result_id IS NULL OR t.task_id IS NOT r.task_id OR t.result_hash IS NOT r.sha256)
+        LIMIT 1
+    """).fetchone():
+        raise MigrationBlocked("旧任务快照的结果引用不一致")
+    if connection.execute("""
+        SELECT 1 FROM task_events WHERE CASE WHEN json_valid(payload_json)=1 THEN
+            json_type(payload_json) IS NOT 'object' ELSE 1 END LIMIT 1
+    """).fetchone():
+        raise MigrationBlocked("旧任务事件的结果引用无法安全解析")
+    if connection.execute("""
+        SELECT 1 FROM task_events AS e
+        LEFT JOIN task_results AS r ON json_extract(e.payload_json,'$.result_id')=r.result_id
+        WHERE (json_type(e.payload_json,'$.result_id') IS NOT NULL
+               OR json_type(e.payload_json,'$.result_hash') IS NOT NULL)
+          AND (json_type(e.payload_json,'$.result_id') IS NOT 'text'
+               OR json_type(e.payload_json,'$.result_hash') IS NOT 'text'
+               OR r.result_id IS NULL OR e.task_id IS NOT r.task_id
+               OR e.event_type IS NOT r.terminal_event_type
+               OR json_extract(e.payload_json,'$.result_hash') IS NOT r.sha256)
+        LIMIT 1
+    """).fetchone():
+        raise MigrationBlocked("旧任务事件的结果身份或摘要不一致")
+    for result_id, task_id, event, digest, size, compressed in connection.execute("""
+        SELECT r.result_id, r.task_id, r.terminal_event_type, r.sha256, r.byte_size, b.compressed_blob
+        FROM task_results AS r JOIN task_result_blobs AS b ON r.content_sha256=b.content_sha256
+    """):
+        # Bound expansion before using the existing product authority verifier.
+        try:
+            decoder = zlib.decompressobj()
+            body = decoder.decompress(compressed, size + 1)
+            if len(body) != size or not decoder.eof or decoder.unused_data or decoder.unconsumed_tail:
+                raise ValueError("invalid bounded zlib stream")
+            verify_task_result_row({
+                "result_id": result_id, "task_id": task_id, "terminal_event_type": event,
+                "sha256": digest, "byte_size": size, "canonical_json": body.decode("utf-8"),
+            })
+        except (ValueError, zlib.error, sqlite3.DatabaseError) as exc:
+            raise MigrationBlocked("旧任务结果内容、身份摘要或压缩完整性校验失败") from exc
+
+
 def _inspect_source(
     connection: sqlite3.Connection, site_id: str
 ) -> dict[str, tuple[str, ...]]:
@@ -89,12 +212,22 @@ def _inspect_source(
             raise MigrationBlocked(f"未识别的 SQLite 对象：{name}")
         tables.add(name)
     selected = {}
-    for table, key, _ in TABLES:
-        columns = connection.execute(f"PRAGMA table_info({_quoted(table)})").fetchall()
+    result_tables = {table for table, _, _ in RESULT_TABLES}
+    with_results = bool(result_tables & tables and any(
+        connection.execute(f"SELECT 1 FROM {_quoted(table)} LIMIT 1").fetchone()
+        for table in result_tables & tables
+    ))
+    if with_results and not result_tables <= tables:
+        raise MigrationBlocked("旧任务结果表或结果块表缺失")
+    specs = (*TABLES[:1], *RESULT_TABLES, *TABLES[1:]) if with_results else TABLES
+    for table, key, _ in specs:
+        columns = connection.execute(f"PRAGMA table_xinfo({_quoted(table)})").fetchall()
         selected[table] = tuple(row[1] for row in columns)
-        if not REQUIRED_COLUMNS[table].issubset(selected[table]) or [
-            row[1] for row in columns if row[5]
-        ] != [key]:
+        if (
+            any(row[6] for row in columns)
+            or not (REQUIRED_COLUMNS | RESULT_COLUMNS)[table].issubset(selected[table])
+            or [row[1] for row in columns if row[5]] != [key]
+        ):
             raise MigrationBlocked(f"未识别的旧 Task Center 表结构：{table}")
         if connection.execute(
             f"SELECT 1 FROM {_quoted(table)} WHERE {_quoted(key)} IS NULL LIMIT 1"
@@ -110,7 +243,8 @@ def _inspect_source(
         (site_id, *status_values),
     ).fetchone():
         raise MigrationBlocked("旧任务存在站点归属冲突或无法识别的状态")
-    for field in ("result_path", "result_id", "result_hash"):
+    _mr_marker_version(connection)
+    for field in (("result_path",) if with_results else ("result_path", "result_id", "result_hash")):
         if (
             field in selected["task_snapshots"]
             and connection.execute(
@@ -127,6 +261,10 @@ def _inspect_source(
     """).fetchone():
         raise MigrationBlocked("旧任务或事件存在无法由正式业务读取的标识")
     _check_task_links(connection, selected["task_snapshots"])
+    if with_results and (not {"result_id", "result_hash"} <= set(selected["task_snapshots"])
+                         or "payload_json" not in selected["task_events"]):
+        raise MigrationBlocked("旧任务快照或事件无法保留正式结果引用")
+    _check_result_links(connection, with_results=with_results)
     return selected
 
 
@@ -222,6 +360,8 @@ def _copy_batch(
 ) -> bool:
     columns = ", ".join(map(_quoted, fields))
     keys = (key,) if isinstance(key, str) else key
+    if table == "task_result_blobs":
+        batch_size = min(batch_size, MAX_RESULT_BLOB_BATCH)
     with target:
         target.execute("BEGIN IMMEDIATE")
         checkpoint = target.execute(
@@ -267,9 +407,10 @@ def _verify_rows(
         query = f"SELECT {columns} FROM {_quoted(table)} ORDER BY {order}"
         left = source.execute(query)
         right = target.execute(query)
+        size = min(batch_size, MAX_RESULT_BLOB_BATCH) if table == "task_result_blobs" else batch_size
         while True:
-            source_rows = left.fetchmany(batch_size)
-            if source_rows != right.fetchmany(batch_size):
+            source_rows = left.fetchmany(size)
+            if source_rows != right.fetchmany(size):
                 raise MigrationBlocked(f"候选库与来源的主键或字段不一致：{table}")
             if not source_rows:
                 break
@@ -315,11 +456,19 @@ def _isolated_paths(
     if batch_limit is not None and batch_limit <= 0:
         raise MigrationBlocked("批数必须为正整数")
     root = safe_path(run_root)
-    runs = safe_path(test_data_root_base() / "_runs")
-    if not root.is_relative_to(runs) or len(root.relative_to(runs).parts) < 2:
-        raise MigrationBlocked("演练目录必须位于 Workspace 隔离运行根")
-    require_non_production_data_root(root, "旧局点隔离迁移演练")
-    require_non_production_data_root(safe_path(root / "candidate"), "旧局点候选库")
+    external = external_v2_test_run_root()
+    if external is not None:
+        if root != external or any(
+            (safe_path(path) / "runtime_mode.json").exists()
+            for path in (root, root / "source", root / "candidate")
+        ):
+            raise MigrationBlocked("迁移演练必须属于本次登记的 V2 测试运行，且不得使用持久数据目录")
+    else:
+        runs = safe_path(test_data_root_base() / "_runs")
+        if not root.is_relative_to(runs) or len(root.relative_to(runs).parts) < 2:
+            raise MigrationBlocked("演练目录必须位于 Workspace 隔离运行根")
+        require_non_production_data_root(root, "旧局点隔离迁移演练")
+        require_non_production_data_root(safe_path(root / "candidate"), "旧局点候选库")
     relative = (
         snapshot_path(root, site_id) if callable(snapshot_path) else snapshot_path
     )
@@ -392,12 +541,19 @@ def rehearse_site(
         )
         report["source_schema_version"] = version[0] if version else None
         report["mapped_columns"] = selected
+        mr_version = _mr_marker_version(old)
+        if mr_version is not None:
+            # The marker has no history rows. Preserve its meaning in evidence,
+            # not by manufacturing a session or changing target schema authority.
+            report["source_online_mr_marker_version"] = mr_version
+        with_results = "task_results" in selected
+        specs = (*TABLES[:1], *RESULT_TABLES, *TABLES[1:]) if with_results else TABLES
         with _open_owned_candidate(
             target, source, expected_sha256, TaskRepository
         ) as new:
             _check_target_columns(new, selected)
             completed_batches = 0
-            for table, key, _ in TABLES:
+            for table, key, _ in specs:
                 while _copy_batch(old, new, table, key, selected[table], batch_size):
                     completed_batches += 1
                     if batch_limit == completed_batches:
@@ -406,7 +562,8 @@ def rehearse_site(
                 new.execute("BEGIN")
                 _check_integrity(new)
                 _check_task_links(new, selected["task_snapshots"])
-                report["tables"] = _verify_rows(old, new, selected, batch_size)
+                _check_result_links(new, with_results=with_results)
+                report["tables"] = _verify_rows(old, new, selected, batch_size, specs)
             report["target_schema_version"] = new.execute(
                 "SELECT value FROM task_schema_meta WHERE key = 'schema_version'"
             ).fetchone()[0]
