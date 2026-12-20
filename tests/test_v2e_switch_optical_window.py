@@ -7,7 +7,6 @@ import json
 import math
 import os
 from pathlib import Path
-import socket
 import sys
 import time
 import subprocess
@@ -16,22 +15,17 @@ from types import ModuleType
 from netconsole.core.database import Database
 from netconsole.core.paths import PathResolver
 from fastapi.testclient import TestClient
-import pytest
 
 from netconsole.backend.api.main import create_app
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.models.device import Device
 from netconsole.repositories.device_repository import DeviceRepository
 from netconsole.repositories.device_fact_repository import DeviceFactRepository
+from tests.support.isolated_http_network import guard_isolated_http_network
 
 
 def test_optical_window_http(tmp_path, monkeypatch):
-    def deny(*args, **kwargs):
-        pytest.fail("isolated optical profile must not use a network")
-
-    for name in ("bind", "connect", "connect_ex"):
-        monkeypatch.setattr(socket.socket, name, deny)
-    monkeypatch.setattr(socket, "getaddrinfo", deny)
+    guard_isolated_http_network(monkeypatch, "isolated optical profile must not use a network")
     monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(tmp_path / "runtime"))
     monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
     monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")

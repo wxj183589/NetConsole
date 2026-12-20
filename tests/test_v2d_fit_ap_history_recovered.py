@@ -3,7 +3,6 @@
 from collections import Counter
 from hashlib import file_digest
 from pathlib import Path
-import socket
 
 import pytest
 from fastapi.testclient import TestClient
@@ -12,6 +11,7 @@ from netconsole.backend.api.main import create_app
 from netconsole.core.database import Database
 from netconsole.core.runtime_mode import RuntimeMode
 from tests.support.ac_management_web_fixture import build_ac_management_fixture
+from tests.support.isolated_http_network import guard_isolated_http_network
 
 
 def _digest(db: Path):
@@ -27,12 +27,7 @@ def _digest(db: Path):
 
 
 def test_existing_history_api_is_byte_identical_with_one_target_projection(tmp_path, monkeypatch):
-    def no_network(*_args, **_kwargs):
-        pytest.fail("isolated history test must not use networks or devices")
-
-    for name in ("bind", "connect", "connect_ex"):
-        monkeypatch.setattr(socket.socket, name, no_network)
-    monkeypatch.setattr(socket, "getaddrinfo", no_network)
+    guard_isolated_http_network(monkeypatch, "isolated history test must not use networks or devices")
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
     monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
     monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")

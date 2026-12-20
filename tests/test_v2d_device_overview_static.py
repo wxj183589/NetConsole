@@ -3,7 +3,6 @@
 import gc
 import hashlib
 import json
-import socket
 import sqlite3
 from datetime import datetime
 from uuid import UUID
@@ -32,6 +31,7 @@ from netconsole.repositories.v2_shadow_foundation import FoundationExchange
 from netconsole.services.rail_transit import engineering_context_query_service
 from netconsole.services.site_manager import SiteManager
 from netconsole.services.site_storage import SiteRecord, SiteRegistryRepository
+from tests.support.isolated_http_network import guard_isolated_http_network
 
 
 def uid(n):
@@ -50,15 +50,9 @@ PINS = {
 }
 
 
-def deny(*_args, **_kwargs):
-    pytest.fail("isolated overview must not access a network")
-
-
 @pytest.fixture
 def setup(tmp_path, monkeypatch):
-    for name in ("bind", "connect", "connect_ex"):
-        monkeypatch.setattr(socket.socket, name, deny)
-    monkeypatch.setattr(socket, "getaddrinfo", deny)
+    guard_isolated_http_network(monkeypatch, "isolated overview must not access a network")
     for flag in (
         *PINS,
         "NETCONSOLE_V2_STATIC_OVERVIEW_LOCATION",
