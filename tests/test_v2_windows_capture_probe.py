@@ -160,6 +160,7 @@ def test_private_windows_capture_checks_same_handle_owner_dacl(tmp_path, monkeyp
         assert reopened.read().endswith(b"-appended")
 
     _assert_native_writer_receipt_composition(root)
+    _assert_native_heartbeat_receipt(root)
     _assert_native_product_receiver(root, active)
     _assert_native_receiver_process_interruption(tmp_path, root, active)
     _assert_crash_snapshot_guard(tmp_path, root, set_fixture_acl)
@@ -481,3 +482,40 @@ def _assert_crash_snapshot_guard(workspace, root, set_acl):
         writer.truncate(probe._CRASH_REQUIRED[wal.name] + 1)
     with pytest.raises(ValueError, match="exceeds its read limit"):
         probe.read_private_windows_test_crash_snapshot(root, slot)
+
+def _assert_native_heartbeat_receipt(root):
+    from contextlib import closing
+    from uuid import UUID
+
+    from netconsole.core.database import Database
+    from netconsole.core.v2_collection_engine import Capture, Received
+    from netconsole.core.v2_identity_contract import CaptureFormat, ObservationKey, StreamKey, TargetRole
+    from netconsole.core.v2_heartbeat_shard_contract import heartbeat_shard_source
+    from netconsole.storage.v2_windows_heartbeat_test_storage import (
+        heartbeat_windows_test_scope,
+        open_private_windows_test_heartbeat,
+    )
+    from netconsole.storage.v2_heartbeat_timing_witness import TIMED_HEARTBEAT_SELECTOR
+
+    roster = (("127.0.0.1", "synthetic-mr", "PRIMARY"),)
+    site = str(UUID(int=11))
+    stream = StreamKey(site, heartbeat_shard_source(site, roster, timed=True), str(UUID(int=12)), str(UUID(int=13)))
+    directory = root / heartbeat_windows_test_scope(stream)
+    directory.mkdir()
+    (directory / "1.raw").touch()
+    with closing(Database(directory / "receipts.sqlite3").connect()) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    read_time = "2026-12-20T01:02:03.400+08:00"
+    item = Received(ObservationKey(stream, 1), TIMED_HEARTBEAT_SELECTOR, 1,
+                    Capture(b"native fixture: 0.8 ms\r\n", CaptureFormat.PROCESS_OUTPUT_BYTES,
+                            TargetRole.UNKNOWN), 1)
+    with open_private_windows_test_heartbeat(root, stream, site_alias="fixture", roster=roster) as writer:
+        assert not writer.confirm_timed(item, read_time, 1000).replayed
+        with pytest.raises(OSError) as busy:
+            with open_private_windows_test_heartbeat(root, stream, site_alias="fixture", roster=roster):
+                pytest.fail("second Heartbeat writer obtained the scoped Raw")
+        assert busy.value.winerror == 32
+        writer.seal(1)
+    with open_private_windows_test_heartbeat(root, stream, site_alias="fixture", roster=roster) as reader:
+        assert reader.read_sealed()[0][0] == item
+        assert reader.confirm_timed(item, read_time, 1000).replayed
