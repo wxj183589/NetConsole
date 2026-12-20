@@ -8,6 +8,7 @@ from hashlib import sha256
 import json
 import os
 from pathlib import Path
+import sqlite3
 import subprocess
 from types import SimpleNamespace
 from uuid import UUID
