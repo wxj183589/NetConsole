@@ -7,6 +7,7 @@
 
 # 本边界文件自身必须进入 Git。
 !.gitignore
+!README.md
 
 # AOCI 正式认知与治理资产。
 !baseline.json
