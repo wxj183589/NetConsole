@@ -84,12 +84,16 @@ def test_warm_handoff_requires_live_primary_file_lock(tmp_path: Path, old_exits_
     pythonpath = os.pathsep.join(filter(None, (source, os.environ.get("PYTHONPATH", ""))))
     old_process = subprocess.Popen(
         [sys.executable, "-c", """
+import os
 import sys
 from pathlib import Path
 from netconsole.core.backend_instance_lock import BackendInstanceLock
 from netconsole.core.paths import PathResolver
 with BackendInstanceLock(PathResolver(data_root=Path(sys.argv[1])), active_site_id='line-a'):
-    Path(sys.argv[2]).touch()
+    ready = Path(sys.argv[2])
+    staged = ready.with_suffix(".tmp")
+    staged.write_text(str(os.getpid()), encoding="ascii")
+    staged.replace(ready)
     sys.stdin.readline()
 """, str(paths.data_root), str(ready)],
         stdin=subprocess.PIPE, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, text=True,
@@ -103,7 +107,11 @@ with BackendInstanceLock(PathResolver(data_root=Path(sys.argv[1])), active_site_
         primary = paths.locks_dir / "netconsole-backend.lock"
         old_bytes = primary.read_bytes()
         owner = json.loads(old_bytes)
-        assert owner["pid"] == old_process.pid
+        # A Windows venv launcher PID can differ from the Python interpreter PID.
+        pid_text = ready.read_text(encoding="ascii")
+        assert pid_text.isascii() and pid_text.isdecimal()
+        child_pid = int(pid_text)
+        assert child_pid > 0 and type(owner["pid"]) is int and owner["pid"] == child_pid
         candidate = BackendInstanceLock(
             paths, active_site_id="line-b", warm_handoff_owner_id=owner["instance_id"],
         )
@@ -133,8 +141,16 @@ with BackendInstanceLock(PathResolver(data_root=Path(sys.argv[1])), active_site_
                 assert json.loads(primary.read_bytes())["active_site_id"] == "line-b"
     finally:
         if old_process.poll() is None:
-            old_process.kill()
-            old_process.communicate(timeout=5)
+            # EOF releases the actual interpreter even if Popen wraps it.
+            if old_process.stdin is not None and not old_process.stdin.closed:
+                old_process.stdin.close()
+            try:
+                old_process.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                old_process.kill()
+                old_process.wait(timeout=5)
+        if old_process.stderr is not None:
+            old_process.stderr.close()
 
 
 def test_warm_handoff_ambiguous_primary_io_rejects_and_releases_transition(tmp_path: Path, monkeypatch) -> None:
