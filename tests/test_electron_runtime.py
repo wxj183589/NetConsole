@@ -1200,3 +1200,30 @@ def test_persistent_v2_never_enters_legacy_electron_bootstrap(tmp_path, monkeypa
     assert electron_runtime.main(["--port", "43123"], stdin=io.StringIO()) != 0
     assert not (path / "runtime").exists()
     assert not (path / "sites").exists()
+
+
+@pytest.mark.parametrize("reservation", ["name", "marker", "explicit"])
+@pytest.mark.parametrize("injected", [False, True])
+def test_direct_backend_factory_refuses_reserved_v2_before_storage(tmp_path, monkeypatch, reservation, injected):
+    from types import SimpleNamespace
+
+    from netconsole.backend.api import main
+    from netconsole.core.runtime_mode import RuntimeMode
+
+    path = tmp_path / ("NetConsoleData-dev-v2" if reservation == "name" else "custom-development")
+    if reservation == "marker":
+        path.mkdir()
+        (path / ".netconsole-v2-persistent").write_bytes(b"not a ready manifest")
+    if reservation == "explicit":
+        monkeypatch.setenv("NETCONSOLE_V2_PERSISTENT", "1")
+
+    def storage_entered(*_args, **_kwargs):
+        pytest.fail("legacy storage entered before reserved-root admission")
+
+    paths = SimpleNamespace(data_root=path)
+    monkeypatch.setattr(main, "PathResolver", lambda: paths)
+    monkeypatch.setattr(main, "prepare_startup_environment", storage_entered)
+    with pytest.raises(RuntimeError, match="V2_PERSISTENT_RUNTIME_NOT_WIRED"):
+        main.create_app(RuntimeMode.SERVER, paths=paths if injected else None)
+    assert not (path / "runtime").exists()
+    assert not (path / "sites").exists()

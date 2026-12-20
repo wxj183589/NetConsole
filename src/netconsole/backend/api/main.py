@@ -65,6 +65,7 @@ from netconsole.core.runtime_environment import (
     desktop_storage_mode,
     is_packaged_runtime,
     prepare_startup_environment,
+    reject_legacy_desktop_on_v2_root,
 )
 from netconsole.core.runtime_mode import DataEnvironmentInfo, DataEnvironmentMode, RuntimeMode
 from netconsole.core.runtime_profile import (
@@ -436,6 +437,8 @@ def create_app(
     ac_history_single_ap_reader: bool = False,
     trackside_online_age_clock: Callable[[], datetime] | None = None,
 ) -> FastAPI:
+    # Guard injected roots before TEST owners can claim them.
+    reject_legacy_desktop_on_v2_root(getattr(paths, "data_root", None))
     if type(ac_history_single_ap_reader) is not bool:
         raise ValueError("explicit boolean FIT-AP history reader policy required")
     if ac_history_single_ap_reader and runtime_mode is not RuntimeMode.TEST:
@@ -477,7 +480,9 @@ def create_app(
         if paths.data_environment.mode is not DataEnvironmentMode.TEST:
             local_test_heartbeat_owner.close()
             raise ValueError("the local Heartbeat owner requires a TEST data environment")
-    paths = paths or PathResolver()
+    if paths is None:
+        paths = PathResolver()
+        reject_legacy_desktop_on_v2_root(paths.data_root)
     if trackside_online_age_clock is not None:
         from netconsole.core.runtime_environment import test_data_root_base
 
