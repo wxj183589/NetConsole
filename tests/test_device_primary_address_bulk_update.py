@@ -316,6 +316,56 @@ def test_bulk_import_rolls_back_after_update_and_credential_write(tmp_path, monk
     assert transaction_states == [True]
 
 
+@pytest.mark.parametrize("operation", ["preview_csv", "import_csv_atomic"])
+@pytest.mark.parametrize("fail", [False, True], ids=["success", "exception"])
+def test_bulk_operation_closes_owned_connection(tmp_path, monkeypatch, operation, fail):
+    from netconsole.services.device_bulk_import import DeviceBulkImportService
+
+    database, repository, service = _service(tmp_path / "site-a" / "db" / "devices.db")
+    existing = repository.create(Device(name="Old", primary_address="192.0.2.10"))
+    source = tmp_path / "update.csv"
+    _write_csv(source, {"设备名称": "New", "主用地址": "192.0.2.20", "原主用地址": "192.0.2.10"})
+    connect = database.connect
+    retained = []
+
+    def retain_connection():
+        conn = connect()
+        retained.append(conn)
+        return conn
+
+    # Apply's fault happens after a real UPDATE inside the open transaction.
+    fault_point = "_build_plan" if operation == "preview_csv" else "_update_device"
+    original = getattr(DeviceBulkImportService, fault_point)
+
+    def fail_after_real_operation(self, conn, *args):
+        original(self, conn, *args)
+        raise RuntimeError("injected bulk failure")
+
+    try:
+        with monkeypatch.context() as scoped:
+            scoped.setattr(database, "connect", retain_connection)
+            if fail:
+                scoped.setattr(DeviceBulkImportService, fault_point, fail_after_real_operation)
+            call = getattr(service, operation)
+            options = {"match_strategy": "SITE_PRIMARY_IP", "write_mode": "UPDATE_ONLY"}
+            if fail:
+                with pytest.raises(RuntimeError, match="injected bulk failure"):
+                    call(source, **options)
+            else:
+                result = call(source, **options)
+                count = result.update_count if operation == "preview_csv" else result.updated
+                assert count == 1
+        saved = repository.get(int(existing.id))
+        committed = operation == "import_csv_atomic" and not fail
+        assert saved.primary_address == ("192.0.2.20" if committed else "192.0.2.10")
+        assert len(retained) == 1
+        with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+            retained[0].execute("SELECT 1")
+    finally:
+        for conn in retained:
+            conn.close()
+
+
 def test_bulk_update_only_not_found_has_no_writes_and_upsert_can_create(
     tmp_path: Path,
 ) -> None:
