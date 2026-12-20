@@ -15,3 +15,9 @@ python -m pytest tests/quality/test_nc_dev_mcp.py
 [MCP Python SDK 的 stdio 配置和真实客户端](https://py.sdk.modelcontextprotocol.io/client/transports/#stdio)适用于本地调用。不开通网络服务，不修改全局 Codex 配置。配置检查只证明源码脚本和依赖不在正式构建输入；安装包仍需另验。
 
 下一步使用已存在的 [Playwright Electron 窗口能力](https://playwright.dev/docs/api/class-electronapplication)和项目受控开发入口，绑定单次运行和子进程；授权开发窗口之外不可观察或操作。GUI 验收须见真实窗口并核验 Backend ready，截图只能取自本实例，随后定位和操作语义组件并验证退出。两处长期业务数据根不作为 T 通道的测试或证据目录。
+
+## 本地优先，远程预留
+
+工具能力只实现于 `nc_dev_capabilities.py`，不导入 SDK、网络或产品运行时。`nc_dev_mcp.py` 只适配本机 stdio；不支持 `--http`，不配置监听地址、持久服务、测试机代理或 WireGuard。后续窗口、日志及诊断能力也只实现一次，统一在能力层做实例隔离、输出限长和脱敏。
+
+仅在另行启用后，远程测试机才考虑独立的 Streamable HTTP 适配。准入默认关闭；显式绑定获准 VPN 地址，使用隔离的短期随机令牌和加密传输；只读默认，界面操作单列授权，支持撤销和最少审计。状态结构化、日志可分页增量、截图按需缩略，不持续传桌面或上传数据库和整份日志。不要求现场机安装 Codex 或运行模型；正式安装版不启用此适配。不内置 VPN、账号中心或中转。上述远程能力未实现、未开放、不影响 RC1。

@@ -8,7 +8,7 @@ from pathlib import Path
 
 import pytest
 
-from scripts.dev.nc_dev_mcp import SOURCE, _read_build
+from scripts.dev.nc_dev_capabilities import SOURCE, DevCapabilities, _read_build
 
 
 def test_source_metadata_fixed_scope(monkeypatch, tmp_path):
@@ -32,6 +32,17 @@ def test_dev_server_not_selected_by_product_package_configuration():
 def test_server_does_not_start_by_default():
     script = SOURCE / "scripts/dev/nc_dev_mcp.py"
     result = subprocess.run([sys.executable, str(script)], timeout=8, capture_output=True)
+    assert result.returncode == 2
+    assert not result.stdout
+
+
+def test_capabilities_run_without_transport_and_network_switch_is_rejected():
+    capabilities = DevCapabilities()
+    assert capabilities.get_build() == _read_build()
+    assert capabilities.list_instances()["scope"] == "server_owned_only"
+    script = SOURCE / "scripts/dev/nc_dev_mcp.py"
+    result = subprocess.run([sys.executable, str(script), "--stdio", "--http"],
+                            timeout=8, capture_output=True)
     assert result.returncode == 2
     assert not result.stdout
 
