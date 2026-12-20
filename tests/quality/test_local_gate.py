@@ -127,6 +127,9 @@ def test_pytest_step_uses_a_separate_conftest_namespace(tmp_path: Path) -> None:
         run_root=tmp_path / "_runs" / "local-gate" / "gate-unit",
     )
     step = _pytest_step("python-full", (), context)
+    assert "-v" in step.argv and "-q" not in step.argv
+    targeted = _pytest_step("python-direct", ("tests/example.py",), context)
+    assert "-q" in targeted.argv and "-v" not in targeted.argv
     basetemp = Path(step.argv[-1])
     assert basetemp == tmp_path / "_runs" / "local-gate-tests" / "gate-unit-python-full" / "pytest-python-full"
     assert not basetemp.exists()

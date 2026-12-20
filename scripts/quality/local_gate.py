@@ -213,7 +213,8 @@ def _pytest_step(label: str, targets: Iterable[str], context: GateContext) -> Co
             "-m",
             "pytest",
             *targets,
-            "-q",
+            # Retain completed node IDs even if the full run is interrupted.
+            "-v" if label == "python-full" else "-q",
             "--tb=short",
             "--basetemp",
             str(basetemp),
