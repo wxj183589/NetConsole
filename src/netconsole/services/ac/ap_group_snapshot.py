@@ -43,6 +43,20 @@ def _projection_revision(value: dict) -> tuple[int, str] | None:
     return generation, run_uuid
 
 
+def _valid_group_payload(value: dict) -> bool:
+    return (
+        value.get("status", "UNAVAILABLE") in ("SUCCESS", "PARTIAL", "EMPTY", "UNAVAILABLE", "FAILED")
+        and all(
+            isinstance(value[key], str)
+            for key in (
+                "message", "attempted_at", "collected_at", "output",
+                "inventory_collected_at", "inventory_output", "model_collected_at", "model_output",
+            )
+            if key in value
+        )
+    )
+
+
 def save_ap_group_attempt(
     paths: PathResolver, site: str, ac_id: str, started_at: str,
     status: str,
@@ -61,9 +75,11 @@ def save_ap_group_attempt(
             resource_revision is None or resource_revision[0] < prior_revision[0]
         ):
             return
-        if resource_revision is not None and resource_revision != prior_revision:
-            # Do not carry old successful outputs forward as evidence for a new resource generation.
-            previous = {"resource_generation": resource_revision[0], "resource_run_uuid": resource_revision[1]}
+        if resource_revision != prior_revision or not _valid_group_payload(previous):
+            # Never carry damaged evidence or a different generation's outputs into a refresh.
+            previous = {}
+            if resource_revision is not None:
+                previous.update(resource_generation=resource_revision[0], resource_run_uuid=resource_revision[1])
         if started_at >= previous.get("attempted_at", ""):
             if resource_revision is not None and status == "EMPTY" and successful_output is not None:
                 for key in ("inventory_output", "inventory_collected_at", "model_output", "model_collected_at"):
@@ -88,7 +104,7 @@ def read_ap_groups(
         current_revision = publication.latest_published_revision(site, ac_id)
     except sqlite3.Error:
         return AcApGroupSnapshotDTO(status="UNAVAILABLE", message="暂无法核对 AC 资源发布状态"), ()
-    if _projection_revision(value) != current_revision:
+    if _projection_revision(value) != current_revision or not _valid_group_payload(value):
         return AcApGroupSnapshotDTO(status="UNAVAILABLE", message="当前 AC 资源的分组快照待恢复，请重新刷新"), ()
     collections: list[tuple[WlanApGroup, ...]] = []
     parse_error = False
