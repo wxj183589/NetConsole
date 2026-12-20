@@ -740,10 +740,6 @@ class SiteCleanupApplicationService:
             registry_backup = (
                 self.registry.path.read_bytes() if registry_existed else b""
             )
-            app_existed = self.paths.app_config_path.is_file()
-            app_backup = (
-                self.paths.app_config_path.read_bytes() if app_existed else b""
-            )
             try:
                 _finalize_sqlite_files(source)
                 os.replace(source, destination)
@@ -765,9 +761,10 @@ class SiteCleanupApplicationService:
                     },
                 ) from exc
 
+            recent_write: tuple[bytes, bytes] | None = None
             try:
                 self.registry.unregister(record.site_id, source)
-                self._remove_from_recent_sites(source.name)
+                recent_write = self._publish_trash_recent_sites(source.name)
                 _atomic_json(
                     destination / ".netconsole-trash.json",
                     {
@@ -795,10 +792,8 @@ class SiteCleanupApplicationService:
                     _atomic_bytes(self.registry.path, registry_backup)
                 else:
                     self.registry.path.unlink(missing_ok=True)
-                if app_existed:
-                    _atomic_bytes(self.paths.app_config_path, app_backup)
-                else:
-                    self.paths.app_config_path.unlink(missing_ok=True)
+                if recent_write is not None:
+                    self._rollback_trash_recent_sites(*recent_write)
                 if isinstance(exc, SiteStorageError):
                     raise
                 raise SiteStorageError(
@@ -1124,6 +1119,46 @@ class SiteCleanupApplicationService:
         ):
             reasons.append("其他局点数据库仍有引用")
         return reasons
+
+    def _publish_trash_recent_sites(
+        self, directory_name: str
+    ) -> tuple[bytes, bytes] | None:
+        path = self.paths.app_config_path
+        with self.sites.manager.active_pointer_lock():
+            try:
+                previous = path.read_bytes()
+            except FileNotFoundError:
+                return None
+            config = json.loads(previous)
+            if not isinstance(config, dict):
+                raise ValueError("application config is not an object")
+            before = config.get("recent_sites", [])
+            recent = [
+                item for item in before
+                if isinstance(item, str) and item.casefold() != directory_name.casefold()
+            ]
+            if recent == before:
+                return None
+            config["recent_sites"] = recent
+            published = (json.dumps(config, ensure_ascii=False, indent=2) + "\n").encode("utf-8")
+            try:
+                _atomic_bytes(path, published)
+            except OSError:
+                # Replacement can succeed before temporary-file cleanup reports failure.
+                if not path.is_file() or path.read_bytes() != published:
+                    raise
+            return previous, published
+
+    def _rollback_trash_recent_sites(self, previous: bytes, published: bytes) -> None:
+        path = self.paths.app_config_path
+        with self.sites.manager.active_pointer_lock():
+            try:
+                current = path.read_bytes()
+            except FileNotFoundError:
+                return
+            # Only undo our publication; never overwrite a later pointer or edit.
+            if current == published:
+                _atomic_bytes(path, previous)
 
     def _remove_from_recent_sites(self, directory_name: str) -> None:
         config = _read_json(self.paths.app_config_path)

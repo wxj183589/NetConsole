@@ -943,6 +943,47 @@ def test_site_trash_catalog_failure_rolls_directory_back(
     assert sites.get_site("line-1")["display_name"] == "一号线"
 
 
+@pytest.mark.parametrize("publish_newer", [False, True])
+def test_site_trash_metadata_failure_only_rolls_back_own_pointer(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, publish_newer: bool
+) -> None:
+    from netconsole.services import site_lifecycle
+
+    paths = _paths(tmp_path)
+    sites = SiteApplicationService(paths)
+    sites.create_site("demo", "演示局点")
+    sites.create_site("line-1", "一号线")
+    sites.create_site("line-2", "二号线")
+    sites.manager.set_current_site_reference("demo", site_id="demo")
+    app_path = paths.app_config_path
+    config = json.loads(app_path.read_bytes())
+    config["recent_sites"] = ["demo", "line-1"]
+    app_path.write_text(json.dumps(config), encoding="utf-8")
+    expected = app_path.read_bytes()
+    real_atomic_json = site_lifecycle._atomic_json
+
+    def fail_trash_metadata(path: Path, payload: object) -> None:
+        nonlocal expected
+        if path.name == ".netconsole-trash.json":
+            if publish_newer:
+                sites.manager.set_current_site_reference("line-2", site_id="line-2")
+                expected = app_path.read_bytes()
+                assert json.loads(expected)["current_site"] == "line-2"
+            raise OSError("synthetic trash metadata failure")
+        real_atomic_json(path, payload)
+
+    monkeypatch.setattr(site_lifecycle, "_atomic_json", fail_trash_metadata)
+    with pytest.raises(SiteStorageError) as failed:
+        SiteCleanupApplicationService(paths, sites).trash_site(
+            "line-1", confirm_display_name="一号线"
+        )
+
+    assert failed.value.code == "SITE_TRASH_FAILED"
+    assert sites.get_site("line-1")["display_name"] == "一号线"
+    assert paths.site_dir("line-1").is_dir()
+    assert app_path.read_bytes() == expected
+
+
 def test_site_trash_rejects_out_of_root_and_locked_directory(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
