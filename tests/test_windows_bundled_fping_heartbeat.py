@@ -1,0 +1,160 @@
+"""Opt-in native Windows Heartbeat proof, limited to the bundled loopback child."""
+from __future__ import annotations
+
+import ctypes
+from contextlib import closing
+from ctypes import wintypes
+from hashlib import sha256
+import json
+import os
+from pathlib import Path
+import subprocess
+from types import SimpleNamespace
+from uuid import UUID
+
+import pytest
+
+from netconsole.core.database import Database
+from netconsole.core.v2_heartbeat_shard_contract import heartbeat_shard_source
+from netconsole.core.v2_identity_contract import CaptureFormat, StreamKey, TargetRole
+from netconsole.services.ground_unattended import heartbeat_v2
+from netconsole.storage import v2_windows_capture_probe as probe
+from netconsole.storage.v2_heartbeat_timing_witness import HeartbeatTimingWitness, TIMED_HEARTBEAT_SELECTOR, verified_inputs
+from netconsole.storage.v2_windows_heartbeat_test_storage import (
+    heartbeat_windows_test_scope,
+    open_private_windows_test_heartbeat,
+)
+
+pytestmark = pytest.mark.skipif(
+    os.name != "nt" or os.environ.get("NETCONSOLE_TEST_WINDOWS_HEARTBEAT_BUNDLED_FPING") != "1",
+    reason="requires explicit Windows NTFS loopback TEST opt-in",
+)
+
+_ROSTER = (("127.0.0.1", "synthetic-mr", "PRIMARY"),)
+_SITE = "win-fping-test"
+_STAMP = "2026-01-01T12:00:00.000+00:00"
+
+
+def _set_owner_private_acl(path: Path) -> None:
+    # As in the ROG-A3 draft, alter the new disposable run directory only.
+    native = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    owner = probe._PrivateCaptureAcl()._owner
+    convert = native.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+    convert.restype = wintypes.BOOL
+    apply_acl = native.SetFileSecurityW
+    apply_acl.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p]
+    apply_acl.restype = wintypes.BOOL
+    free = kernel.LocalFree
+    free.argtypes = [ctypes.c_void_p]
+    free.restype = ctypes.c_void_p
+    descriptor = ctypes.c_void_p()
+    if not convert(f"D:P(A;OICI;FA;;;{owner})", 1, ctypes.byref(descriptor), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if not apply_acl(str(path), 4 | 0x80000000, descriptor):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        free(descriptor)
+
+
+@pytest.fixture
+def private_generation(tmp_path, monkeypatch):
+    run = tmp_path / "test-data" / "NetConsole" / "_runs" / "heartbeat-fping" / "native"
+    run.mkdir(parents=True)
+    _set_owner_private_acl(run)
+    active, root = run / "active", run / "v2-capture"
+    active.mkdir()
+    monkeypatch.setattr(probe, "repository_workspace_root", lambda: tmp_path)
+    for name, value in {
+        "NETCONSOLE_DATA_ROOT": str(active), "NETCONSOLE_RUNTIME_MODE": "test",
+        "NETCONSOLE_STORAGE_MODE": "isolated_test", "NETCONSOLE_COLLECTION_MODE": "disabled",
+        "NETCONSOLE_ALLOW_PRODUCTION_WRITE": "0",
+    }.items():
+        monkeypatch.setenv(name, value)
+    site = str(UUID(int=71))
+    stream = StreamKey(site, heartbeat_shard_source(site, _ROSTER, timed=True), str(UUID(int=72)), str(UUID(int=73)))
+    directory = root / heartbeat_windows_test_scope(stream)
+    directory.mkdir(parents=True)
+    raw = directory / "1.raw"
+    raw.touch()
+    with closing(Database(directory / "receipts.sqlite3").connect()) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    return root, stream, raw
+
+
+def test_bundled_loopback_child_has_three_responses_and_durable_replay(private_generation, monkeypatch):
+    root, stream, raw = private_generation
+    launched = []
+    bundled = Path(__file__).resolve().parents[1] / "resources" / "tools" / "windows-x64" / "fping" / "fping.exe"
+
+    def observed_launch(argv, **kwargs):
+        assert argv == [str(bundled), "-J", "-D", "-b", "64", "-c", "3", "-p", "150", "-t", "1000", "127.0.0.1"]
+        assert kwargs["cwd"] == bundled.parent
+        assert kwargs["env"] == {"SystemRoot": os.environ["SystemRoot"], "NETCONSOLE_FPING_HEARTBEAT": "1"}
+        child = subprocess.Popen(argv, **kwargs)
+        launched.append(child)
+        return child
+
+    # Observe the exact invocation but still call the real Windows executable.
+    monkeypatch.setattr(heartbeat_v2, "subprocess", SimpleNamespace(
+        Popen=observed_launch, DEVNULL=subprocess.DEVNULL, PIPE=subprocess.PIPE,
+        STDOUT=subprocess.STDOUT, CREATE_NO_WINDOW=subprocess.CREATE_NO_WINDOW,
+    ))
+    count = heartbeat_v2.capture_windows_test_heartbeat_loopback(root, stream, site_alias=_SITE, roster=_ROSTER)
+    assert len(launched) == 1 and launched[0].poll() == 0
+    with open_private_windows_test_heartbeat(root, stream, site_alias=_SITE, roster=_ROSTER) as reader:
+        sealed = reader.read_sealed()
+        assert len(sealed) == count
+        observed_sequences = []
+        for sequence, (item, durable, witness) in enumerate(sealed, 1):
+            payload = item.capture.payload
+            assert item.key.stream == stream and item.key.sequence == sequence
+            assert item.selector == TIMED_HEARTBEAT_SELECTOR and item.attempt == 1
+            assert item.capture.format is CaptureFormat.PROCESS_OUTPUT_BYTES
+            assert item.capture.role is TargetRole.UNKNOWN and item.host_received_ns > 0
+            assert durable.replayed
+            assert durable.raw.byte_length == len(payload)
+            assert durable.raw.sha256 == sha256(payload).hexdigest()
+            stamp, timeout = verified_inputs(HeartbeatTimingWitness(witness, sha256(witness).hexdigest()), item)
+            assert timeout == 1000 and reader.confirm_timed(item, stamp, timeout).replayed
+            # Stderr or summaries are still part of Raw; only actual replies
+            # count toward proof that all three fixed loopback probes ran.
+            try:
+                value = json.loads(payload)
+            except (UnicodeError, json.JSONDecodeError):
+                continue
+            response = value.get("resp") if isinstance(value, dict) else None
+            if response is not None:
+                assert response["host"] == "127.0.0.1"
+                assert type(response["seq"]) is int
+                observed_sequences.append(response["seq"])
+                timing = response["probe_timing"]
+                for key in ("planned_ns", "send_started_ns", "send_returned_ns", "deadline_ns", "event_ns"):
+                    assert type(timing[key]) is int and timing[key] > 0
+                assert timing["deadline_ns"] - timing["send_started_ns"] == 1_000_000_000
+        assert sorted(observed_sequences) == [0, 1, 2]
+    assert raw.read_bytes() == b"".join(item.capture.payload for item, _, _ in sealed)
+    with pytest.raises(ValueError, match="new generation"):
+        heartbeat_v2.capture_windows_test_heartbeat_loopback(root, stream, site_alias=_SITE, roster=_ROSTER)
+    assert len(launched) == 1
+    with open_private_windows_test_heartbeat(root, stream, site_alias=_SITE, roster=_ROSTER) as reopened:
+        assert reopened.read_sealed() == sealed
+
+
+def test_interrupted_loopback_does_not_seal_confirmed_prefix(private_generation, monkeypatch):
+    root, stream, raw = private_generation
+    prefix = b"synthetic prefix for the interruption regression\n"
+
+    def injected_interruption(persist):
+        persist(prefix, _STAMP, 1000)
+        raise heartbeat_v2.HeartbeatRawDrainIncomplete()
+
+    monkeypatch.setattr(heartbeat_v2, "_capture_finite_windows_loopback", injected_interruption)
+    with pytest.raises(heartbeat_v2.HeartbeatRawDrainIncomplete):
+        heartbeat_v2.capture_windows_test_heartbeat_loopback(root, stream, site_alias=_SITE, roster=_ROSTER)
+    assert raw.read_bytes() == prefix
+    with open_private_windows_test_heartbeat(root, stream, site_alias=_SITE, roster=_ROSTER) as reader:
+        with pytest.raises(ValueError, match="seal required"):
+            reader.read_sealed()
