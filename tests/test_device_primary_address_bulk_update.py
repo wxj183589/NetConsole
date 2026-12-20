@@ -263,14 +263,14 @@ def test_site_primary_ip_bulk_update_preserves_identity_and_blank_credentials(
     assert saved.ssh_password == "secret"
 
 
-def test_credential_schema_and_field_write_preserve_caller_transaction():
+def test_credential_schema_and_field_write_preserve_caller_transaction(tmp_path):
     from netconsole.core.device_credential_store import (
         CredentialFieldResolution,
         ensure_device_credential_schema,
         replace_device_credential_state,
     )
 
-    with closing(sqlite3.connect(":memory:")) as conn:
+    with closing(Database(tmp_path / "transaction-proof.db").connect()) as conn:
         conn.execute("CREATE TABLE devices (device_uuid TEXT PRIMARY KEY)")
         conn.execute("BEGIN IMMEDIATE")
         conn.execute("INSERT INTO devices VALUES ('test-device')")
