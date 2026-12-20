@@ -102,9 +102,15 @@ def prepare_stage(project_root: Path, kind: str) -> Path:
     stage_parent = dist / "_v2_rc_isolated_stages"
     _ensure_plain_directory(stage_parent)
     stage = Path(mkdtemp(prefix=f"{kind}-", dir=stage_parent))
+    _write_closed_stage(stage, plan, manifest[kind]["packageName"])
+    return stage
+
+
+def _write_closed_stage(stage: Path, plan: dict, package_name: str) -> None:
+    """Write only the closed source-stage files into a fresh owned leaf."""
     pair_identity = {field: plan[field] for field in ("schemaVersion", "flavor", "artifactKind", "appId")}
     package_metadata = {
-        "name": manifest[kind]["packageName"],
+        "name": package_name,
         "netconsoleRcTestIdentity": pair_identity,
     }
     for name, value in (
@@ -115,7 +121,6 @@ def prepare_stage(project_root: Path, kind: str) -> Path:
     ):
         with (stage / name).open("x", encoding="utf-8") as file:
             file.write(value)
-    return stage
 
 
 def main() -> int:
