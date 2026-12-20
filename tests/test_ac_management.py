@@ -7051,34 +7051,45 @@ def test_trackside_update_combines_fit_ap_service_and_station_switch_collection(
     resource_calls = []
 
     def fake_resource_collect(
-        ac_device, site_name, repository=None, paths=None, progress=None, should_cancel=None, refresh_ac_overview=True
+        ac_device,
+        site_name,
+        repository=None,
+        paths=None,
+        progress=None,
+        should_cancel=None,
+        refresh_ac_overview=True,
+        *,
+        publish_resources=None,
+        project_groups=None,
     ):
         resource_calls.append((ac_device.device_uuid, site_name, refresh_ac_overview))
         run_dir = paths.trackside_ap_raw_dir(site_name) / "ac" / "resource-run"
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "resource.log").write_text("resource raw", encoding="utf-8")
-        repository.replace_fit_ap_resources(
-            ac_device.device_uuid,
-            [
-                {
-                    "ap_uuid": "ap-1",
-                    "serial_number": "SN-1",
-                    "ap_name": "AP1",
-                    "ap_ip": "10.0.0.21",
-                },
-                {
-                    "ap_uuid": "ap-2",
-                    "serial_number": "SN-2",
-                    "ap_name": "AP2",
-                    "ap_ip": "10.0.0.22",
-                },
-                {
-                    "ap_uuid": "ap-skip",
-                    "serial_number": "SN-SKIP",
-                    "ap_name": "AP-SKIP",
-                    "ap_ip": "",
-                },
-            ],
+        rows = [
+            {
+                "ap_uuid": "ap-1",
+                "serial_number": "SN-1",
+                "ap_name": "AP1",
+                "ap_ip": "10.0.0.21",
+            },
+            {
+                "ap_uuid": "ap-2",
+                "serial_number": "SN-2",
+                "ap_name": "AP2",
+                "ap_ip": "10.0.0.22",
+            },
+            {
+                "ap_uuid": "ap-skip",
+                "serial_number": "SN-SKIP",
+                "ap_name": "AP-SKIP",
+                "ap_ip": "",
+            },
+        ]
+        assert publish_resources(
+            lambda conn: AcRepository(repository.database, transaction=conn).replace_fit_ap_resources(
+                ac_device.device_uuid, rows
+            )
         )
         return SimpleNamespace(
             success=True, collect_run_uuid="resource-run", error_message=None
@@ -7097,6 +7108,8 @@ def test_trackside_update_combines_fit_ap_service_and_station_switch_collection(
         target_ap_names=None,
         target_stations=None,
         should_cancel=None,
+        *,
+        eligible_ap_identities=None,
     ):
         fit_calls.append(
             (
@@ -7112,8 +7125,23 @@ def test_trackside_update_combines_fit_ap_service_and_station_switch_collection(
         run_dir = paths.trackside_ap_raw_dir(site_name) / "ac" / "fit-run" / "fit_ap"
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "AP1.log").write_text("fit raw", encoding="utf-8")
+        rows = [
+            {**row, "status": "success", "collected_at": "2026-12-19T00:00:00+00:00", "rx_power": -18.2}
+            for row in repository.list_fit_ap_resources_with_metadata(ac_device.device_uuid)
+            if row.get("ap_ip") and (
+                eligible_ap_identities is None
+                or trackside_optical_collection.fit_ap_optical_identity_key(row) in eligible_ap_identities
+            )
+        ]
         return FitApOpticalCollectResult(
-            True, False, str(ac_device.device_uuid), "fit-run", 2, 0, None
+            success=bool(rows),
+            partial_success=False,
+            ac_device_uuid=str(ac_device.device_uuid),
+            collect_run_uuid="fit-run",
+            optical_rows_updated=len(rows),
+            failed_aps=0,
+            error_message=None,
+            optical_rows=rows,
         )
 
     FakeOpticalConnection.instances = []
@@ -7203,30 +7231,41 @@ def test_trackside_ap_update_scopes_switch_to_target_ap_and_reports_offline(
     fit_calls = []
 
     def fake_resource_collect(
-        ac_device, site_name, repository=None, paths=None, progress=None, should_cancel=None, refresh_ac_overview=True
+        ac_device,
+        site_name,
+        repository=None,
+        paths=None,
+        progress=None,
+        should_cancel=None,
+        refresh_ac_overview=True,
+        *,
+        publish_resources=None,
+        project_groups=None,
     ):
-        repository.replace_fit_ap_resources(
-            ac_device.device_uuid,
-            [
-                {
-                    "ap_uuid": "ap-1",
-                    "ap_name": "AP1",
-                    "ap_mac": "bc5a-3457-cbe0",
-                    "ap_ip": "10.0.0.21",
-                    "site": "Station A",
-                    "state": "I",
-                    "state_display": "Idle",
-                },
-                {
-                    "ap_uuid": "ap-2",
-                    "ap_name": "AP2",
-                    "ap_mac": "bc5a-3457-cbe1",
-                    "ap_ip": "10.0.0.22",
-                    "site": "Station A",
-                    "state": "R/M",
-                    "state_display": "Online",
-                },
-            ],
+        rows = [
+            {
+                "ap_uuid": "ap-1",
+                "ap_name": "AP1",
+                "ap_mac": "bc5a-3457-cbe0",
+                "ap_ip": "10.0.0.21",
+                "site": "Station A",
+                "state": "I",
+                "state_display": "Idle",
+            },
+            {
+                "ap_uuid": "ap-2",
+                "ap_name": "AP2",
+                "ap_mac": "bc5a-3457-cbe1",
+                "ap_ip": "10.0.0.22",
+                "site": "Station A",
+                "state": "R/M",
+                "state_display": "Online",
+            },
+        ]
+        assert publish_resources(
+            lambda conn: AcRepository(repository.database, transaction=conn).replace_fit_ap_resources(
+                ac_device.device_uuid, rows
+            )
         )
         return SimpleNamespace(
             success=True, collect_run_uuid="resource-run", error_message=None
@@ -7245,12 +7284,29 @@ def test_trackside_ap_update_scopes_switch_to_target_ap_and_reports_offline(
         target_ap_names=None,
         target_stations=None,
         should_cancel=None,
+        *,
+        eligible_ap_identities=None,
     ):
         fit_calls.append(
             (target_ap_uuids, target_ap_macs, target_ap_names, target_stations)
         )
+        # This call has an explicit AP target but no planning-scope whitelist.
+        assert eligible_ap_identities in (None, frozenset())
+        [target] = [
+            row
+            for row in repository.list_fit_ap_resources_with_metadata(ac_device.device_uuid)
+            if row.get("ap_uuid") in (target_ap_uuids or ())
+        ]
+        assert trackside_optical_collection.is_fit_ap_offline(target)
         return FitApOpticalCollectResult(
-            True, False, str(ac_device.device_uuid), "fit-run", 1, 0, None
+            success=False,
+            partial_success=False,
+            ac_device_uuid=str(ac_device.device_uuid),
+            collect_run_uuid="fit-run",
+            optical_rows_updated=0,
+            failed_aps=0,
+            error_message=None,
+            optical_rows=[],
         )
 
     FakeOpticalConnection.instances = []
@@ -7296,6 +7352,7 @@ def test_trackside_ap_update_scopes_switch_to_target_ap_and_reports_offline(
     with (result.session_dir / "session_meta.json").open(encoding="utf-8") as handle:
         meta = json.load(handle)
     assert meta["target_ap_offline"] is True
+    assert meta["fit_ap_optical_success_count"] == 0
     assert meta["switch_scope"] == "ap_switch"
 
 
