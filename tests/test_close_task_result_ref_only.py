@@ -1,8 +1,10 @@
 from __future__ import annotations
 
+import hashlib
 import sqlite3
 import subprocess
 import sys
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -93,16 +95,31 @@ def test_ref_only_apply_is_digest_bound_and_semantically_idempotent(
             authorization="PRODUCTION_MAINTENANCE_AUTHORIZED",
         )
 
+    backup = tmp_path.parent / f"{tmp_path.name}-backup.db"
     result = apply_ref_only_plan(
         plan_path,
         expected_plan_digest=plan["plan_digest"],
-        backup_path=tmp_path.parent / "backup.db",
+        backup_path=backup,
         authorization="PRODUCTION_MAINTENANCE_AUTHORIZED",
     )
 
     assert result["task_result_authority"] == "PASS"
     assert result["released_rows"] == 2
     assert result["logical_bytes_reclaimed"] > 0
+    witness = result["backup"]
+    backup_bytes = backup.read_bytes()
+    assert witness["plan_digest"] == plan["plan_digest"]
+    assert witness["site_id"] == plan["site_id"]
+    assert witness["database"] == "tasks.db"
+    assert witness["size_bytes"] == len(backup_bytes)
+    assert witness["sha256"] == hashlib.sha256(backup_bytes).hexdigest()
+    backup_uri = backup.resolve().as_uri() + "?mode=ro&immutable=1"
+    with closing(sqlite3.connect(backup_uri, uri=True)) as copied:
+        assert copied.execute("PRAGMA quick_check").fetchone() == ("ok",)
+        assert copied.execute(
+            "SELECT COUNT(*) FROM task_results WHERE canonical_json<>''"
+        ).fetchone() == (2,)
+    assert backup.read_bytes() == backup_bytes
     with sqlite3.connect(db) as connection:
         assert connection.execute("SELECT COUNT(*) FROM task_results").fetchone()[0] == 2
         assert connection.execute("SELECT COUNT(*) FROM task_result_blobs").fetchone()[0] == 2
