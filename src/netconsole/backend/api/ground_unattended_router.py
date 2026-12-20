@@ -310,9 +310,16 @@ def update_profile(
 
 
 @router.get("/execution-modes", response_model=GroundExecutionModesDTO, response_model_exclude_none=True)
-def get_execution_modes(request: Request) -> GroundExecutionModesDTO:
+def get_execution_modes(request: Request, response: Response) -> GroundExecutionModesDTO:
     service = _service(request)
-    return _call(lambda: service.execution_modes(service.current_site_id()))
+    alias = _call(service.current_site_id)
+    modes = _call(lambda: service.execution_modes(alias))
+    owner = getattr(request.app.state, "local_test_heartbeat_owner", None)
+    if owner is not None and getattr(request.state, "desktop_session_authenticated", False):
+        response.headers["Cache-Control"] = "no-store"
+        if not request.query_params:
+            return modes.model_copy(update={"windows_local_heartbeat_history": owner.binding(alias)})
+    return modes
 
 
 @router.get("/execution-replay-preflight", response_model=GroundReplayPreflightDTO, response_model_exclude_none=True)

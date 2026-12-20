@@ -172,6 +172,8 @@ def test_pointer_publication_gap_cannot_leak_completed_old_read(fixture, monkeyp
             assert started.wait(20), in_flight.result(timeout=1).text if in_flight.done() else "no native read"
             # Persist A->B before the existing product callback runs.
             sites.manager.set_current_site_reference("isolated-alt", site_id="isolated-alt")
+            stale = client.get(_PATH.rsplit("/", 1)[0] + "/execution-modes", headers=_HEADERS)
+            assert stale.status_code == 200 and "windows_local_heartbeat_history" not in stale.json()
         finally:
             finish.set()
         rejected = in_flight.result(timeout=10)
@@ -180,6 +182,10 @@ def test_pointer_publication_gap_cannot_leak_completed_old_read(fixture, monkeyp
         sites._runtime_rebind_handler("isolated-alt")
         sites.switch_site(previous_id)
         assert client.get(_PATH, headers=_HEADERS, params=query).status_code == 409
+        modes = client.get(_PATH.rsplit("/", 1)[0] + "/execution-modes", headers=_HEADERS)
+        assert modes.status_code == 200
+        assert "windows_local_heartbeat_history" not in modes.json()
+        assert modes.headers["Cache-Control"] == "no-store"
 
 
 def test_real_lifespan_shutdown_permanently_revokes_claim(fixture, monkeypatch):
@@ -223,3 +229,76 @@ def test_startup_rejects_mismatched_or_ambiguous_product_pointer(fixture, monkey
         monkeypatch.setattr(local, "read_windows_test_active_app_config", lambda *args: pointer)
         with pytest.raises(ValueError):
             _boot(fixture)
+
+
+def test_pinned_history_consumer_cannot_mistake_local_owner_for_detached_publisher(fixture, monkeypatch):
+    _, _, query, _, batch = fixture
+    reads = []
+    monkeypatch.setattr(local, "qualify_closed_windows_test_heartbeat", lambda *args, **kw: reads.append(args) or batch)
+    app = _boot(fixture)
+    with TestClient(app) as client:
+        capabilities = client.get(_PATH.rsplit("/", 1)[0] + "/execution-modes", headers=_HEADERS)
+        assert capabilities.status_code == 200
+        assert capabilities.json().get("v2_heartbeat_history_available") is not True
+        assert capabilities.headers["Cache-Control"] == "no-store"
+        assert capabilities.json()["windows_local_heartbeat_history"] == {
+            "site_alias": "demo", "site_uuid": query["expected_site_id"],
+            "run_id": query["run_id"], "generation_id": query["expected_generation_id"],
+        }
+        # Keep the exact current Renderer pinned call separate: it needs a
+        # detached publisher, not the presence of an unrelated local owner.
+        detached = {"projection": "v2_heartbeat", "data_type": "heartbeat", "expected_site_id": "demo",
+                    "page": 1, "page_size": 32, "sort_order": "asc"}
+        assert client.get(_PATH, headers=_HEADERS, params=detached).status_code == 409
+        assert client.get(
+            _PATH, headers=_HEADERS, params=query | {"data_type": "heartbeat", "sort_order": "asc"},
+        ).status_code == 422
+        assert not reads
+        response = client.get(_PATH, headers=_HEADERS, params=query)
+        assert response.status_code == 200, response.text
+        item = response.json()["items"][0]
+        assert item["details"]["source_mode"] == "windows_local_test_heartbeat"
+        assert item["details"]["site_uuid"] == query["expected_site_id"]
+        assert item["details"]["site_alias"] == "demo"
+        assert len(reads) == 1
+
+
+
+def test_local_binding_discovery_is_not_evidence_and_does_not_change_default_shape(fixture, monkeypatch):
+    def no_evidence(*args, **kwargs):
+        pytest.fail("discovery must not open the sealed observations")
+
+    monkeypatch.setattr(local, "qualify_closed_windows_test_heartbeat", no_evidence)
+    modes_path = _PATH.rsplit("/", 1)[0] + "/execution-modes"
+    ordinary = _boot(fixture, owner=False)
+    with TestClient(ordinary) as client:
+        original = client.get(modes_path, headers=_HEADERS)
+        assert original.status_code == 200
+        assert "windows_local_heartbeat_history" not in original.json()
+    app = _boot(fixture)
+    with TestClient(app) as client:
+        pointer_reads = []
+        read_pointer = local.read_windows_test_active_app_config
+
+        def count_pointer(*args):
+            pointer_reads.append(args)
+            return read_pointer(*args)
+
+        monkeypatch.setattr(local, "read_windows_test_active_app_config", count_pointer)
+        assert client.get(modes_path).status_code == 401
+        assert client.get(modes_path, headers=_HEADERS, params={"site_id": "arbitrary"}).json() == original.json()
+        assert pointer_reads == []
+        advertised = client.get(modes_path, headers=_HEADERS)
+        without_binding = advertised.json()
+        assert without_binding.pop("windows_local_heartbeat_history")["site_alias"] == "demo"
+        assert without_binding == original.json()
+        assert len(pointer_reads) == 1
+        monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "enabled")
+        try:
+            disabled = client.get(modes_path, headers=_HEADERS)
+            assert disabled.status_code == 200
+            assert "windows_local_heartbeat_history" not in disabled.json()
+            assert disabled.json().get("v2_heartbeat_history_available") is not True
+            assert len(pointer_reads) == 1
+        finally:
+            monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
