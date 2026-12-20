@@ -335,8 +335,15 @@ def test_archive_http_loss_context_retains_reported_clocks_only_on_request(tmp_p
 
         db.executemany(
             "INSERT INTO ground_unattended_events (id,site_id,ts,mr_id,event_type,title) "
-            "VALUES (?,'hzl10','2026-11-20T17:00:04+08:00','mr-busy','observation','archive event')",
-            [(row_id,) for row_id in range(20, 121)],
+            "VALUES (?,?,?,'mr-busy','observation','archive event')",
+            [
+                (row_id, "hzl10", "2026-11-20T09:00:04Z")
+                for row_id in range(21, 120)
+            ] + [
+                (20, "hzl10", "2026-11-20T17:00:04+08:00"),
+                (120, "hzl10", "2026-11-20T17:00:03+08:00"),
+                (121, "other-line", "2026-11-20T09:00:01Z"),
+            ],
         )
 
     root = _archive_fixture(tmp_path, seed=seed)
@@ -380,7 +387,12 @@ def test_archive_http_loss_context_retains_reported_clocks_only_on_request(tmp_p
         capped = query(archive_clock_evidence=True, limit=100, mr_id="mr-busy")
         assert capped["events_truncated"] is True and not capped["truncated"]
         assert len(capped["events"]) == 100
-        assert capped["events"][-1]["event_id"] == "archive-event-119"
+        assert [event["event_id"] for event in capped["events"]] == [
+            f"archive-event-{event_id}" for event_id in [120, *range(20, 119)]
+        ]
+        assert capped["events"][0]["archive_timestamp"] == "2026-11-20T17:00:03+08:00"
+        assert capped["events"][0]["timestamp"] == "2026-11-20T09:00:03.000Z"
+        assert capped["events"][1]["timestamp"] == capped["events"][2]["timestamp"]
         exact = query(archive_clock_evidence=True, limit=101, mr_id="mr-busy")
         assert exact["events_truncated"] is False and len(exact["events"]) == 101
         assert "events_truncated" not in query(limit=100, mr_id="mr-busy")

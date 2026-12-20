@@ -545,6 +545,15 @@ def create_app(
     with startup_profile().stage("backend.active_site_resolve"):
         site_name = _current_site_name(paths, startup_stage=startup_stage)
     _emit_startup_stage(startup_stage, "active_site_resolved")
+    writer_feature_gate = None
+    if ground_v2_wiring is not None and any(
+        callable(port) for port in (ground_v2_wiring.capture, ground_v2_wiring.capture_plan, ground_v2_wiring.standard)
+    ):
+        if ground_v2_wiring.legacy_site != site_name:
+            raise ValueError("Ground V2 writer requires the matching active site")
+        writer_feature_gate = FeatureGate(paths.app_root, runtime_path=paths.runtime_dir)
+        if not writer_feature_gate.is_enabled("module.ground_unattended"):
+            raise ValueError("Ground V2 writer requires the enabled Ground module")
     _emit_startup_stage(startup_stage, "application_services_initializing")
     defer_runtime_start = bool(runtime_mode is RuntimeMode.DESKTOP and desktop_session_token)
     if online_mr_web_control_enabled is None:
@@ -589,7 +598,9 @@ def create_app(
             ),
         )
     _emit_startup_stage(startup_stage, "feature_services_initializing")
-    feature_gate = FeatureGate(paths.app_root, runtime_path=paths.runtime_dir)
+    feature_gate = writer_feature_gate if writer_feature_gate is not None else FeatureGate(
+        paths.app_root, runtime_path=paths.runtime_dir,
+    )
     ground_unattended_feature_enabled = feature_gate.is_enabled("module.ground_unattended")
     if (
         ground_unattended_feature_enabled
