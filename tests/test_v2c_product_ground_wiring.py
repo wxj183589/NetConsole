@@ -37,6 +37,43 @@ def uid(n):
     return str(UUID(int=n))
 
 
+@pytest.mark.parametrize("case", ["wrong_site", "module_disabled"])
+def test_product_rejects_ground_wiring_that_cannot_bind(monkeypatch, case):
+    from netconsole.core.feature_flags import FeatureGate
+
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
+    for key in ("NETCONSOLE_ACTIVE_SITE_ID", "NETCONSOLE_SITE_DATA_MODE", "NETCONSOLE_V2_REPOSITORY_PROFILE"):
+        monkeypatch.delenv(key, raising=False)
+    task = repository_workspace_root() / "test-data" / "NetConsole" / "_runs" / "c03-wiring-eligibility"
+    task.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=task) as temporary:
+        root = Path(temporary).resolve()
+        active = root / "active"
+        shadow = Shadow(root / "v2-shadow", uid(1))
+        shadow.create()
+        monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(active))
+        monkeypatch.setenv("NETCONSOLE_V2_REPOSITORY_ROOT", str(shadow.root))
+        monkeypatch.setenv("NETCONSOLE_V2_SITE_UUID", shadow.site)
+        if case == "module_disabled":
+            original_is_enabled = FeatureGate.is_enabled
+
+            def disable_ground(self, feature):
+                return False if feature == "module.ground_unattended" else original_is_enabled(self, feature)
+
+            monkeypatch.setattr(FeatureGate, "is_enabled", disable_ground)
+        alias = "other-isolated-fixture" if case == "wrong_site" else DEFAULT_SITE
+        def deny_capture():
+            pytest.fail("Invalid application wiring must not invoke capture")
+
+        wiring = GroundV2Wiring(alias, shadow.site, CollectionEngine(), capture=deny_capture)
+        message = "matching active site" if case == "wrong_site" else "enabled Ground module"
+        with pytest.raises(ValueError, match=message):
+            create_app(RuntimeMode.TEST, paths=PathResolver(data_root=active), ground_v2_wiring=wiring)
+        assert not tuple(active.glob("sites/*/db/devices.db")), "rejected wiring initialized the active device store"
+
+
 @pytest.mark.skipif(os.name != "posix", reason="product Raw slice is POSIX TEST only")
 @pytest.mark.parametrize("transfer_case", ["export", "write_failure", "pressure_after_seal", "cancel_at_seal", "old_receipt"])
 def test_real_product_modes_use_durable_scope_and_actual_parser(monkeypatch, transfer_case):
