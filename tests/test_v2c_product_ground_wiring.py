@@ -71,6 +71,7 @@ def test_product_rejects_ground_wiring_that_cannot_bind(monkeypatch, case):
         message = "matching active site" if case == "wrong_site" else "enabled Ground module"
         with pytest.raises(ValueError, match=message):
             create_app(RuntimeMode.TEST, paths=PathResolver(data_root=active), ground_v2_wiring=wiring)
+        assert not tuple(active.glob("sites/*/db/devices.db")), "rejected wiring initialized the active device store"
 
 
 @pytest.mark.skipif(os.name != "posix", reason="product Raw slice is POSIX TEST only")

@@ -50,6 +50,7 @@ from netconsole.core.database import Database
 from netconsole.core.build_metadata import current_build_metadata
 from netconsole.services.field_diagnostic_bundle import safe_runtime_health
 from netconsole.core.paths import PathResolver
+from netconsole.core.site_identity import DEFAULT_SITE
 from netconsole.services.ac.mesh_link_archive_reader import AcMeshLinkArchiveReader
 from netconsole.core.performance_profiling import (
     begin_request_profile,
@@ -472,6 +473,21 @@ def create_app(
         or os.environ.get("NETCONSOLE_COLLECTION_MODE", "").strip().casefold() != "disabled"
     ):
         raise ValueError("Ground V2 wiring requires the matching isolated V2 repository and disabled legacy collection")
+    writer_feature_gate: FeatureGate | None = None
+    require_writer_site: Callable[[str], None] | None = None
+    if ground_v2_wiring is not None and any(
+        callable(port) for port in (ground_v2_wiring.capture, ground_v2_wiring.capture_plan, ground_v2_wiring.standard)
+    ):
+        writer_feature_gate = FeatureGate(paths.app_root, runtime_path=paths.runtime_dir)
+        if not writer_feature_gate.is_enabled("module.ground_unattended"):
+            raise ValueError("Ground V2 writer requires the enabled Ground module")
+        writer_site = ground_v2_wiring.legacy_site
+
+        def require_matching_site(site: str) -> None:
+            if writer_site != site:
+                raise ValueError("Ground V2 writer requires the matching active site")
+
+        require_writer_site = require_matching_site
     if ground_v2_terminal_reader is not None:
         if (
             type(ground_v2_terminal_reader) is not GroundTerminalRunReader
@@ -543,17 +559,8 @@ def create_app(
     _emit_startup_stage(startup_stage, "upgrade_recovery_complete")
     _emit_startup_stage(startup_stage, "active_site_resolving")
     with startup_profile().stage("backend.active_site_resolve"):
-        site_name = _current_site_name(paths, startup_stage=startup_stage)
+        site_name = _current_site_name(paths, startup_stage=startup_stage, before_initialize=require_writer_site)
     _emit_startup_stage(startup_stage, "active_site_resolved")
-    writer_feature_gate = None
-    if ground_v2_wiring is not None and any(
-        callable(port) for port in (ground_v2_wiring.capture, ground_v2_wiring.capture_plan, ground_v2_wiring.standard)
-    ):
-        if ground_v2_wiring.legacy_site != site_name:
-            raise ValueError("Ground V2 writer requires the matching active site")
-        writer_feature_gate = FeatureGate(paths.app_root, runtime_path=paths.runtime_dir)
-        if not writer_feature_gate.is_enabled("module.ground_unattended"):
-            raise ValueError("Ground V2 writer requires the enabled Ground module")
     _emit_startup_stage(startup_stage, "application_services_initializing")
     defer_runtime_start = bool(runtime_mode is RuntimeMode.DESKTOP and desktop_session_token)
     if online_mr_web_control_enabled is None:
@@ -2657,6 +2664,7 @@ def _current_site_name(
     paths: PathResolver,
     *,
     startup_stage: Callable[[str], None] | None = None,
+    before_initialize: Callable[[str], None] | None = None,
 ) -> str:
     environment = getattr(paths, "data_environment", None)
     registry = SiteRegistryRepository(paths)
@@ -2668,6 +2676,8 @@ def _current_site_name(
             except SiteStorageError:
                 selected = ""
             if selected and paths.site_dir(selected).is_dir():
+                if before_initialize is not None:
+                    before_initialize(selected)
                 _initialize_active_site_database(
                     paths,
                     selected,
@@ -2675,6 +2685,8 @@ def _current_site_name(
                 )
                 return selected
         startup_context = _production_startup_site(paths, preferred or None)
+        if before_initialize is not None:
+            before_initialize(startup_context.site_name)
         _initialize_active_site_database(
             paths,
             startup_context.site_name,
@@ -2691,6 +2703,8 @@ def _current_site_name(
         startup_context = None
         try:
             startup_context = _production_startup_site(paths, preferred or None)
+            if before_initialize is not None:
+                before_initialize(startup_context.site_name)
             _initialize_active_site_database(
                 paths,
                 startup_context.site_name,
@@ -2714,7 +2728,14 @@ def _current_site_name(
     if preferred:
         try:
             selected = registry.resolve_directory_name(preferred)
-            if paths.site_dir(selected).is_dir():
+            if not paths.site_dir(selected).is_dir():
+                selected = ""
+        except (SiteStorageError, ValueError):
+            selected = ""
+        if selected:
+            if before_initialize is not None:
+                before_initialize(selected)
+            try:
                 # Electron/bootstrap owns the stable identity at startup. Keep
                 # the legacy physical pointer in sync for older services while
                 # retaining the stable ID as the active-context fact.
@@ -2723,11 +2744,13 @@ def _current_site_name(
                 )
                 _initialize_active_site_database(paths, selected, startup_stage=startup_stage)
                 return selected
-        except (SiteStorageError, ValueError):
-            pass
+            except (SiteStorageError, ValueError):
+                pass
     if not any(path.is_dir() and not path.is_symlink() for path in paths.sites_dir.glob("*")):
+        if before_initialize is not None:
+            before_initialize(DEFAULT_SITE)
         DemoSiteSeedService(paths).seed()
-    selected = SiteManager(paths).get_current_site()
+    selected = SiteManager(paths).get_current_site(before_selection=before_initialize)
     _initialize_active_site_database(paths, selected, startup_stage=startup_stage)
     return selected
 

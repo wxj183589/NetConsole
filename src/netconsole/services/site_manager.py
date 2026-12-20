@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import uuid
+from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -141,22 +142,31 @@ class SiteManager:
             TracksideSwitchPublicationRepository.invalidate_site_in_transaction(conn, outgoing)
             save(current)
 
-    def get_current_site(self) -> str:
+    def get_current_site(self, *, before_selection: Callable[[str], None] | None = None) -> str:
         snapshot_site = self._read_only_snapshot_site()
         if snapshot_site:
+            if before_selection is not None:
+                before_selection(snapshot_site)
             return snapshot_site
         config = self._load_config()
         existing = self.list_sites()
         current_site = config.get("current_site")
         if isinstance(current_site, str) and current_site in existing:
+            if before_selection is not None:
+                before_selection(current_site)
             return current_site
+        seed_demo = False
         if len(existing) == 1:
             current_site = existing[0]
         elif not existing or not persistent_storage():
             current_site = DEFAULT_SITE
-            self.ensure_demo_site()
+            seed_demo = True
         else:
             raise RuntimeError("当前数据根包含多个局点，但没有有效的当前局点配置")
+        if before_selection is not None:
+            before_selection(current_site)
+        if seed_demo:
+            self.ensure_demo_site()
         if current_site == DEFAULT_SITE and not persistent_storage() and not self.paths.site_db_path(DEFAULT_SITE).is_file():
             self.ensure_demo_site()
         config["current_site"] = current_site
