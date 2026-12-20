@@ -53,6 +53,7 @@ from netconsole.models.api.ac_management import (
     AcApDTO,
     AcApDetailDTO,
     AcApFilterOptionsDTO,
+    AcApGroupSnapshotDTO,
     AcApHistoryPageDTO,
     AcApPageDTO,
     AcConfigContentDTO,
@@ -494,9 +495,21 @@ class AcManagementQueryService:
     ) -> AcApPageDTO:
         with profile_repository("ac.fit_ap.list_projection"):
             records = self._ap_records(site_id, ac_id=ac_id, include_details=False)
-        all_items = self._filter_ap_group(
-            site_id, ac_id, [record[0] for record in records], ap_group, ap_group_model,
-        )
+        roster = [record[0] for record in records]
+        group_views: dict[str, tuple[AcApGroupSnapshotDTO, bool]] = {}
+
+        def group_view(controller_id: str) -> tuple[AcApGroupSnapshotDTO, bool]:
+            # Reuse the same scoped evidence and roster for filtering and labels in this response.
+            if controller_id not in group_views:
+                members = [
+                    (item.id, item.name, item.mac) for item in roster
+                    if item.ac_id == controller_id and not item.is_unauthenticated
+                ]
+                snapshot, _, allow_legacy = read_ap_group_view(self.paths, site_id, controller_id, members)
+                group_views[controller_id] = snapshot, allow_legacy
+            return group_views[controller_id]
+
+        all_items = self._filter_ap_group(site_id, ac_id, roster, ap_group, ap_group_model, group_view=group_view)
         radio_keys = self._matching_radio_keys(records, radio_status)
         candidates = all_items if radio_keys is None else [
             item for item in all_items if (item.ac_id, item.id) in radio_keys
@@ -529,7 +542,7 @@ class AcManagementQueryService:
             page_size,
             filter_options=self._ap_filter_options(all_items),
         )
-        memberships, legacy_ac_ids = self._ap_group_names(site_id, [record[0] for record in records], page_result.items)
+        memberships, legacy_ac_ids = self._ap_group_names(page_result.items, group_view)
         page_result = page_result.model_copy(update={"items": [
             item.model_copy(update={
                 "ap_group_name": memberships.get((item.ac_id, item.id), ""),
@@ -540,16 +553,12 @@ class AcManagementQueryService:
         return self._enrich_ap_page_details(site_id, page_result, legacy_ac_ids)
 
     def _ap_group_names(
-        self, site_id: str, items: list[AcApDTO], page_items: list[AcApDTO],
+        self, page_items: list[AcApDTO], group_view: Callable[[str], tuple[AcApGroupSnapshotDTO, bool]],
     ) -> tuple[dict[tuple[str, str], str], set[str]]:
         names: dict[tuple[str, str], list[str]] = {}
         legacy_ac_ids: set[str] = set()
         for ac_id in {item.ac_id for item in page_items if item.ac_id}:
-            records = [
-                (item.id, item.name, item.mac)
-                for item in items if item.ac_id == ac_id and not item.is_unauthenticated
-            ]
-            snapshot, _, allow_legacy_group = read_ap_group_view(self.paths, site_id, ac_id, records)
+            snapshot, allow_legacy_group = group_view(ac_id)
             if allow_legacy_group:
                 legacy_ac_ids.add(ac_id)
             for group in snapshot.groups:
@@ -580,20 +589,28 @@ class AcManagementQueryService:
 
     def _filter_ap_group(
         self, site_id: str, ac_id: str, items: list[AcApDTO], name: str, model: str,
+        *, group_view: Callable[[str], tuple[AcApGroupSnapshotDTO, bool]] | None = None,
     ) -> list[AcApDTO]:
         if not name:
             return items
         if not ac_id:
             return []
-        _, groups = read_ap_groups(self.paths, site_id, ac_id)
-        group = next((group for group in groups if group.name == name), None)
+        if group_view is None:
+            records = [
+                (item.id, item.name, item.mac) for item in items
+                if item.ac_id == ac_id and not item.is_unauthenticated
+            ]
+            snapshot, _ = read_ap_groups(self.paths, site_id, ac_id, records)
+        else:
+            snapshot, _ = group_view(ac_id)
+        group = next((group for group in snapshot.groups if group.name == name), None)
         if group is None or (model and model not in group.models):
             return []
-        scoped_items = [item for item in items if item.ac_id == ac_id and not item.is_unauthenticated]
-        ids = group_member_ids(group, ((item.id, item.name, item.mac) for item in scoped_items))
+        ids = {member.ap_id for member in group.members if member.ap_id}
         return [
-            item for item in scoped_items
-            if item.id in ids and (not model or item.model.casefold() == model.casefold())
+            item for item in items
+            if item.ac_id == ac_id and not item.is_unauthenticated and item.id in ids
+            and (not model or item.model.casefold() == model.casefold())
         ]
 
     def _enrich_ap_page_details(

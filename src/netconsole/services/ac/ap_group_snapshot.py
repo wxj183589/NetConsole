@@ -115,6 +115,11 @@ def read_ap_group_view(
         return AcApGroupSnapshotDTO(status="UNAVAILABLE", message="暂无法核对 AC 资源发布状态"), (), False
     if _projection_revision(value) != current_revision or not _valid_group_payload(value):
         return AcApGroupSnapshotDTO(status="UNAVAILABLE", message="当前 AC 资源的分组快照待恢复，请重新刷新"), (), False
+    if value.get("status") == "EMPTY":
+        return AcApGroupSnapshotDTO(
+            status="EMPTY", message=value.get("message", ""),
+            attempted_at=value.get("attempted_at", ""), collected_at=value.get("collected_at", ""),
+        ), (), False
     collections: list[tuple[WlanApGroup, ...]] = []
     parse_error = False
     if value.get("output"):
