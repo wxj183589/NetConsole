@@ -22,6 +22,8 @@ SITE = str(UUID(int=41))
 
 @pytest.fixture
 def isolated(tmp_path, monkeypatch):
+    if os.name != "posix":
+        pytest.skip("requires the POSIX /tmp Quick Ping pilot and directory durability")
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
     monkeypatch.delenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", raising=False)
     monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(tmp_path.parent / "not-the-workspace"))

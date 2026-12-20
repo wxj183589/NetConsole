@@ -102,7 +102,7 @@ def test_fails_closed_on_link_escape_rebind_or_io_error(authority, monkeypatch):
     active, raw = authority
     p = IsolatedResourceProbe(raw)
     with pytest.raises(ValueError, match="isolated TEST run"):
-        IsolatedResourceProbe(Path("/tmp"))
+        IsolatedResourceProbe(Path(raw.anchor))
     with pytest.raises(ValueError, match="isolated TEST run"):
         IsolatedResourceProbe(raw.parents[2])
     link = active / "link"
