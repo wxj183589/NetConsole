@@ -514,7 +514,7 @@ def test_migration_merge_ac_serial_checks_same_controller_in_plan_and_apply(tmp_
         (source, (8, "other-ac" if other_controller else "same-ac", "incoming-ap", "d26-serial")),
         (target, (7, "same-ac", "existing-ap", "D26-SERIAL")),
     ):
-        with closing(sqlite3.connect(file)) as db, db:
+        with closing(Database(file).connect()) as db, db:
             db.executescript(
                 """CREATE TABLE ac_fit_ap_resources (
                     id INTEGER PRIMARY KEY, ac_device_uuid TEXT NOT NULL, ap_uuid TEXT NOT NULL,
@@ -535,7 +535,8 @@ def test_migration_merge_ac_serial_checks_same_controller_in_plan_and_apply(tmp_
     if other_controller:
         assert preview["conflicts"] == applied["conflicts"] == []
         assert preview["inserts"] == applied["inserts"] == 1
-        with closing(sqlite3.connect(target)) as db:
+        with closing(Database(target).connect_readonly()) as db:
+            db.row_factory = None
             assert db.execute("SELECT ap_uuid FROM ac_fit_ap_resources ORDER BY id").fetchall() == [
                 ("existing-ap",), ("incoming-ap",),
             ]
