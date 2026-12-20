@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import errno
 import json
 import os
+import stat
 import sys
 import threading
 import time
@@ -56,11 +58,19 @@ class BackendInstanceLock:
             raise BackendInstanceInUseError(self.paths.data_root, _read_owner(self.path)) from exc
 
         if self.warm_handoff_owner_id:
-            owner = _read_owner(self.path)
-            if not self._valid_warm_handoff_owner(owner):
-                _unlock(transition)
+            # Other cooperative owners must hold transition while taking primary.
+            # A normally exiting primary can still release it after this check.
+            owner: dict[str, object] = {}
+            try:
+                owner, primary_locked = _read_primary_authority(self.path)
+                if not primary_locked or not self._valid_warm_handoff_owner(owner):
+                    raise BackendInstanceInUseError(self.paths.data_root, owner)
+            except OSError as exc:
                 transition.close()
-                raise BackendInstanceInUseError(self.paths.data_root, owner)
+                raise BackendInstanceInUseError(self.paths.data_root, owner) from exc
+            except BaseException:
+                transition.close()
+                raise
             self.transition_handle = transition
             self.warm_handoff = True
             self._start_promotion_monitor()
@@ -210,6 +220,64 @@ def _write_owner(handle: BinaryIO, paths: PathResolver, active_site_id: str = ""
     handle.flush()
     os.fsync(handle.fileno())
     handle.seek(0)
+
+
+def _read_primary_authority(path: Path) -> tuple[dict[str, object], bool]:
+    original_stat = path.lstat()
+    if (
+        not stat.S_ISREG(original_stat.st_mode)
+        or getattr(original_stat, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    ):
+        return {}, False
+    with path.open("r+b") as primary:  # Do not create, truncate, or rewrite owner metadata.
+        handle_stat = os.fstat(primary.fileno())
+        if not os.path.samestat(handle_stat, original_stat):
+            return {}, False
+        try:
+            payload = json.load(primary)
+        except ValueError:
+            return {}, False
+        if not isinstance(payload, dict):
+            return {}, False
+        primary_locked = _primary_lock_is_held(primary)
+        if not os.path.samestat(handle_stat, path.lstat()):
+            return {}, False
+        return payload, primary_locked
+
+
+def _primary_lock_is_held(primary: BinaryIO) -> bool:
+    if os.name != "nt":
+        try:
+            _lock_nonblocking(primary)
+        except OSError as exc:
+            if exc.errno == errno.EWOULDBLOCK:
+                return True
+            raise
+        _unlock(primary)
+        return False
+
+    # CRT errno can conflate failures. Query the same byte as _locking with
+    # Win32 so only ERROR_LOCK_VIOLATION is positive evidence of contention.
+    import ctypes
+    from ctypes import wintypes
+    import msvcrt
+
+    kernel32 = ctypes.WinDLL("kernel32", use_last_error=True)
+    lock_file = kernel32.LockFile
+    unlock_file = kernel32.UnlockFile
+    region = (wintypes.HANDLE, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD, wintypes.DWORD)
+    for function in (lock_file, unlock_file):
+        function.argtypes = region
+        function.restype = wintypes.BOOL
+    handle = msvcrt.get_osfhandle(primary.fileno())
+    if not lock_file(handle, _LOCK_OFFSET, 0, 1, 0):
+        error = ctypes.get_last_error()
+        if error == 33:  # ERROR_LOCK_VIOLATION
+            return True
+        raise ctypes.WinError(error)
+    if not unlock_file(handle, _LOCK_OFFSET, 0, 1, 0):
+        raise ctypes.WinError(ctypes.get_last_error())
+    return False
 
 
 def _read_owner(path: Path) -> dict[str, object]:
