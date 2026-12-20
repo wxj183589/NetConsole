@@ -241,3 +241,22 @@ def test_canonical_main_checkout_is_not_reported_as_worktree_outside_container(t
     )
 
     assert violations == []
+
+
+def test_worktree_category_distinguishes_registered_from_unknown(tmp_path: Path) -> None:
+    root = tmp_path / "NetConsole-Workspace"
+    checkout = root / "worktrees" / "verification" / "verified"
+    checkout.mkdir(parents=True)
+    unknown = checkout.with_name("unknown")
+    unknown.mkdir()
+    problems = check_workspace_root(root, [checkout])
+    assert any(item.path == str(unknown) and item.kind == "UNMANAGED_WORKTREE_DIRECTORY" for item in problems)
+    assert not any(item.path in {str(checkout), str(checkout.parent)} for item in problems)
+    assert not check_worktree_locations(root / "NetConsole", root, [checkout])
+
+
+def test_worktree_checker_protects_both_long_lived_development_data_roots(tmp_path: Path) -> None:
+    repo = tmp_path / "NetConsole-Workspace" / "NetConsole"
+    for name in ("NetConsoleData-dev", "NetConsoleData-dev-v2"):
+        findings = check_worktree_locations(repo, repo.parent, [tmp_path / name / "artifacts"])
+        assert findings[0].kind == "WORKTREE_PROTECTED_DATA_PATH"

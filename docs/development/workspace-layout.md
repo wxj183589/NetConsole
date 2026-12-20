@@ -17,6 +17,8 @@ NetConsole
 NetConsole-DevStatus
 worktrees
 test-data
+outputs
+diagnostic
 release
 reports
 temp
@@ -29,7 +31,6 @@ backups
 
 ```text
 .idea
-diagnostic
 field-validation-recovery-20260920-full
 field-validation-recovery-20260920-full-fixed
 ```
@@ -44,30 +45,23 @@ field-validation-recovery-20260920-full-fixed
 
 ## 2. Git Worktree
 
-所有新 Codex Worktree 必须使用：
+新工作树按用途归类，不再直接堆在 Workspace 或 `D:\study` 根：
 
 ```text
-D:\study\NetConsole-Workspace\worktrees\<task-id-or-branch-name>
+worktrees/development/<task>
+worktrees/verification/<task>
+worktrees/build/<task>
 ```
 
-创建前必须检查分支是否已有 Worktree、目标目录是否同名或等价、Git Common Directory 是否正确，并确认目标属于 `worktrees` 容器。已有对应 Worktree 优先复用。
-
-`task_worktree create` 的创建前检查只覆盖本任务目标及其直接约束：canonical 主仓库/Workspace 身份、`worktrees` 容器、目标路径、Reparse Point、分支和工作树是否被占用、Git 注册及任务记录。它不把与本目标无关的既有 Workspace 历史遗留违规当作新 Worktree 的创建前置条件。全量 `python -m scripts.check_workspace_layout` 仍是独立的布局治理门禁，会继续报告全部既有和新增违规；创建成功不等于全量布局通过，不能用创建入口的局部检查结果掩盖历史问题。
-
-若 `codex-A/<task-id>` 本地分支已经存在、未被其他 Worktree 检出，且其 tip 正好等于 `--base` 解析出的 commit，`task_worktree create` 会复用该分支并把它绑定到 `worktrees/<task-id>`，不会重复创建分支。需要从非主工作树调用时，可在具备治理脚本的工作树中用 `--repo-root` 显式指向主仓库 `NetConsole` 检出；路径仍以 canonical 主仓库为准。
-
-`worktrees` 是 Workspace 内 Git Worktree 的统一容器。检查器同时核对 NetConsole 主仓库与固定 `NetConsole-DevStatus` 仓库的实际 `git worktree list --porcelain` 注册结果；只有被对应仓库真实注册的目录才视为已管理，普通副本或未知目录仍按违规报告。
-
-任务合并后进入回收候选检查；未合并、dirty、有未跟踪成果、存在活动进程或用途不明的 Worktree 不得自动删除。Git Worktree 只能使用 `git worktree add/remove` 管理，不能用普通目录移动或删除替代。
-
-从主仓库运行任务入口，登记实际负责人及仓库相对文件范围。
+优先复用同任务、同负责人、同文件范围且干净的固定工作树。先独立核对 GitHub `nc-v2` 完整 SHA；新任务使用 detached 工作树，不建立永久分支，不重置已有成果。创建入口核对 Git 注册及祖先目录重解析点，在操作前独占登记，发现已有不匹配工作树、未跟踪内容或错误就保留并停止；不以重复创建替代恢复。历史位置可保留待核验，不作为创建模板；全量布局检查仍单独运行。
 
 ```powershell
-python -m scripts.maintenance.task_worktree create <task-id> --owner <agent> --scope <path>
-python -m scripts.maintenance.task_worktree retire <task-id> --merged-into main
+python -m scripts.maintenance.task_worktree create <task> --category verification --base <verified-nc-v2-full-sha> --owner <agent> --scope <path>
 ```
 
-Git 原生注册是工作树事实源。 `reports/maintenance/worktree-<task-id>.json` 保存任务基线、范围和回收状态。主工作树检出已包含任务提交的集成分支后，先停止相关进程，核查和处理任务专属可重建产物，再执行回收。脚本遇到未跟踪或被忽略的残留文件时停止。创建失败保留记录与 Git 状态供定位。
+恢复时重读 GitHub `nc-v2`、任务登记和实际进程/租约。任务结束立即释放该任务租约、登记证据及交付 SHA，核对真正的 Git common dir、任务所有权和最新正式主线祖先关系，检查 staged、unstaged、untracked、ignored、独有提交、实际进程/租约、测试证据及真实数据。确认全空闲且可再生，才执行原生 `git worktree remove`（不加 `--force`）。迁移仍在用的工作树先停稳该任务、核对新旧归属和 Git 支持性，再用 `git worktree move` 并复验依赖和运行配置。无法核实活动占用或需要触及未授权的 Git 目录时保留。临时中转仅在已回读并核验可恢复后回收；不得整体归档所有残留或按名称删除。回收需要保留源 SHA、去向、原因及实际空间变化。已有历史兼容入口不能作为 ROG 自动回收依据。
+
+旧版 `D:\NetConsoleData-dev` 与 V2 `D:\NetConsoleData-dev-v2` 都是长期业务根，严禁自动化、合成、一次性数据库、故障注入、临时验证、中转或清理触及。V2 正常 Electron 开发运行只有在持久 V2 启动契约通过后才按进程配置选新根，不硬编码安装默认路径。
 
 Electron 测试 Profile 使用隔离运行根。截图和性能证据放在测试报告目录或相应隔离运行根，记录任务、提交和运行 ID。原始归档及迁移保全使用 Workspace 的 `archives/<task-id>`，保留原路径及校验清单。
 
@@ -76,9 +70,11 @@ Electron 测试 Profile 使用隔离运行根。截图和性能证据放在测�
 | 用途 | 规范路径 |
 | --- | --- |
 | 共享样本 | `test-data\fixtures\`、`test-data\mesh\`、`test-data\device\`、`test-data\integration\` |
-| 自动化测试隔离运行根 | `test-data\NetConsole\_runs\<task-id>\<run-id>\`。主仓库及 `worktrees\<task-id>` 中的受管理 Git worktree 共用此 Workspace 容器，CI 使用检出目录旁的隔离容器 |
+| 自动化测试隔离运行根 | `test-data\NetConsole\_runs\<task-id>\<run-id>\`。主仓库及三类 `worktrees\<category>\<task-id>` 中的受管理 Git worktree 共用此 Workspace 容器，CI 使用检出目录旁的隔离容器 |
 | 历史测试证据 | `test-data\historical\` 及既有旧式运行目录，按原位置保留 |
 | 仓库内可再生构建输出 | `NetConsole\dist\`；Renderer、Electron、PyInstaller、日志和 smoke 构建链的普通输出固定在这里 |
+| Workspace 级构建或测试输出 | `outputs\<task-id>\` |
+| 传输与下载缓存 | `temp\transfer\<task-id>\` 或 `temp\downloads\<task-id>\` |
 | 正式发布制品 | `release\<version>\` |
 | Workspace 级临时构建/暂存 | `temp\build\<task-id>\`；仅用于仓库外 staging 或明确任务隔离，不复制仓库 `dist\` 的普通输出 |
 | 安装器验收临时目录 | `temp\installer-test\<task-id>\` |

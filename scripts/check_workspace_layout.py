@@ -13,6 +13,7 @@ from typing import Iterable, Sequence
 ROOT = Path(__file__).absolute().parents[1]
 PROTECTED_DATA_ROOT = Path("D:/NetConsoleData")
 WORKSPACE_NAME = "NetConsole-Workspace"
+WORKTREE_CATEGORIES = frozenset({"development", "verification", "build"})
 WORKSPACE_TOP_LEVEL = frozenset(
     {
         "NetConsole",
@@ -27,6 +28,7 @@ WORKSPACE_TOP_LEVEL = frozenset(
         "backups",
         ".idea",
         "diagnostic",
+        "outputs",
         "field-validation-recovery-20260920-full",
         "field-validation-recovery-20260920-full-fixed",
     }
@@ -61,14 +63,14 @@ REPOSITORY_TOP_LEVEL = frozenset(
         "tools",
     }
 )
-CONTAINER_LINK_CHECKS = ("worktrees", "test-data", "release", "reports", "temp", "archives", "backups")
+CONTAINER_LINK_CHECKS = ("worktrees", "test-data", "release", "reports", "temp", "outputs", "diagnostic", "archives", "backups")
 INDEPENDENT_REPOSITORIES = {"NetConsole-Next": "https://github.com/wxj183589/NetConsole-Next.git"}
 WORKSPACE_REPOSITORIES = ("NetConsole-DevStatus",)
 CONTAINER_CHILDREN = {
     "reports": frozenset({"build", "diagnostic", "maintenance", "tests", "workspace-cleanup"}),
     # git-pack-quarantine is a retained historical maintenance container; new
     # temporary work must use one of the task-scoped categories.
-    "temp": frozenset({"analysis", "build", "git-pack-quarantine", "installer-test"}),
+    "temp": frozenset({"analysis", "build", "git-pack-quarantine", "installer-test", "transfer", "downloads"}),
 }
 PROHIBITED_ROOT_NAMES = frozenset(
     {
@@ -104,7 +106,10 @@ def _absolute(path: Path) -> Path:
 def _is_protected_data_path(path: Path) -> bool:
     candidate = _absolute(path).as_posix().casefold().rstrip("/")
     protected = _absolute(PROTECTED_DATA_ROOT).as_posix().casefold().rstrip("/")
-    return candidate == protected or candidate.startswith(f"{protected}/")
+    return (
+        candidate == protected or candidate.startswith(f"{protected}/")
+        or any(part.casefold() in {"netconsoledata-dev", "netconsoledata-dev-v2"} for part in _absolute(path).parts)
+    )
 
 
 def _is_reparse_point(path: Path) -> bool:
@@ -290,19 +295,32 @@ def check_workspace_root(workspace_root: Path, managed_worktrees: Iterable[Path]
                     )
                 )
         if container_name == "worktrees":
+            candidates = []
             for child in container_children:
                 if _is_reparse_point(child) or not child.is_dir():
                     continue
-                if _absolute(child).as_posix().casefold() not in worktree_paths:
-                    result.append(
-                        Violation(
-                            "UNMANAGED_WORKTREE_DIRECTORY",
-                            str(child),
-                            "worktrees 只保留由 Git worktree 管理的工作树",
-                            "git worktree add worktrees/<task-id>",
-                            "不要用普通目录删除绕过 Git；先核验后使用 git worktree remove。",
-                        )
-                    )
+                if child.name not in WORKTREE_CATEGORIES:
+                    candidates.append(child)
+                    continue
+                try:
+                    candidates.extend(_direct_children(child))
+                except OSError as exc:
+                    result.append(Violation(
+                        "CONTAINER_READ_ERROR", str(child), "无法核查分类内工作树",
+                        "可读的工作树分类", str(exc),
+                    ))
+            for child in candidates:
+                if _is_reparse_point(child):
+                    result.append(Violation(
+                        "UNSAFE_REPARSE_POINT", str(child), "不跟随工作树分类内重解析点",
+                        "真实注册工作树", "跳过且保留。",
+                    ))
+                elif child.is_dir() and _absolute(child).as_posix().casefold() not in worktree_paths:
+                    result.append(Violation(
+                        "UNMANAGED_WORKTREE_DIRECTORY", str(child), "只保留 Git 实际登记的工作树",
+                        "git worktree add worktrees/<category>/<task-id>",
+                        "不得用普通目录删除绕过 Git；先核对归属。",
+                    ))
 
     for child in children:
         if child.name in {"NetConsole", "NetConsole-DevStatus", "worktrees"} or _is_reparse_point(child) or _is_registered_independent_repository(child):
@@ -518,14 +536,19 @@ def check_worktree_locations(
             )
         elif enforce_workspace_container and (
             not _inside(path, worktree_root)
-            or _absolute(path).parent.as_posix().casefold() != _absolute(worktree_root).as_posix().casefold()
+            or not (
+                _same_path(_absolute(path).parent, worktree_root)
+                or (_absolute(path).parent.name in WORKTREE_CATEGORIES
+                    and _same_path(_absolute(path).parent.parent, worktree_root)
+                    and not _is_reparse_point(_absolute(path).parent))
+            )
         ):
             result.append(
                 Violation(
                     "WORKTREE_OUTSIDE_CONTAINER",
                     str(path),
-                    "所有新 Codex Worktree 必须位于 worktrees/<task-id>",
-                    str(worktree_root / "<task-id>"),
+                    "新工作树必须位于 worktrees/<category>/<task-id>",
+                    str(worktree_root / "<category>" / "<task-id>"),
                     "停止创建或切换，优先复用规范容器内已有工作树。",
                 )
             )
@@ -534,6 +557,8 @@ def check_worktree_locations(
 
 def _default_workspace(repo_root: Path) -> Path | None:
     candidate = _absolute(repo_root).parent
+    if candidate.name in WORKTREE_CATEGORIES and candidate.parent.name.casefold() == "worktrees":
+        candidate = candidate.parent
     if candidate.name.casefold() == "worktrees" and candidate.parent.name.casefold() == WORKSPACE_NAME.casefold():
         return candidate.parent
     return candidate if candidate.name.casefold() == WORKSPACE_NAME.casefold() else None

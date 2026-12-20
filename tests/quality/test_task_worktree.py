@@ -77,3 +77,38 @@ def test_worktree_create_reuses_existing_branch_only_at_requested_base(tmp_path:
     record = workspace / "reports" / "maintenance" / "worktree-demo-task.json"
     assert tree.is_dir()
     assert json.loads(record.read_text(encoding="utf-8"))["branch_mode"] == "reused"
+
+
+def test_typed_worktree_has_fixed_detached_checkout_and_guarded_reuse(tmp_path: Path) -> None:
+    workspace, repo = _make_repo(tmp_path)
+    sha = subprocess.check_output(("git", "-C", str(repo), "rev-parse", "HEAD"), text=True).strip()
+    args = _args(repo, category="verification", base=sha)
+    manage(repo, args)
+    tree = workspace / "worktrees" / "verification" / args.task
+    assert (tree / "AGENTS.md").is_file()
+    assert subprocess.check_output(("git", "-C", str(tree), "rev-parse", "--abbrev-ref", "HEAD"),
+                                   text=True).strip() == "HEAD"
+    manage(repo, args)
+    _write(tree / "local-evidence")
+    import pytest
+    with pytest.raises(RuntimeError, match="preserve it"):
+        manage(repo, args)
+    assert (tree / "local-evidence").is_file()
+
+
+def test_typed_worktree_rejects_moved_base_and_aliased_category(tmp_path: Path) -> None:
+    import pytest
+    workspace, repo = _make_repo(tmp_path)
+    with pytest.raises(RuntimeError, match="full commit"):
+        manage(repo, _args(repo, category="build"))
+    sha = subprocess.check_output(("git", "-C", str(repo), "rev-parse", "HEAD"), text=True).strip()
+    (workspace / "worktrees").mkdir()
+    elsewhere = tmp_path / "outside"
+    elsewhere.mkdir()
+    try:
+        (workspace / "worktrees" / "build").symlink_to(elsewhere, target_is_directory=True)
+    except OSError:
+        pytest.skip("directory symlink creation is not available")
+    with pytest.raises(RuntimeError, match="Reparse point"):
+        manage(repo, _args(repo, category="build", base=sha))
+    assert not (elsewhere / "demo-task").exists()
