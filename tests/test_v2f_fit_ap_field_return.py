@@ -897,7 +897,10 @@ def test_structured_return_preserves_pending_data_and_intervening_device_commit(
 
 @pytest.mark.skipif(os.name != "posix", reason="uses cloud Desktop child Workers for site packages")
 @pytest.mark.parametrize(
-    "interruption", ["hot", "cold", "missing-task-receipt", "changed-metadata", "undeclared-member"],
+    "interruption", [
+        "hot", "cold", "missing-task-receipt", "changed-metadata", "undeclared-member",
+        "before-audit-rename", "after-audit-rename", "changed-audit",
+    ],
 )
 def test_asset_free_return_can_finish_from_two_committed_databases(tmp_path, monkeypatch, interruption):
     import subprocess
@@ -941,6 +944,8 @@ def test_asset_free_return_can_finish_from_two_committed_databases(tmp_path, mon
             "baseline_id": issued["baseline_id"], "source_package_id": issued["package_id"],
         }
         original_mark = site_sync.SitePackageStagingLifecycle.mark_sync_import
+        original_replace = os.replace
+        imports_dir = host_paths.site_sync_dir(SITE) / "imports"
         injected = False
 
         def inventory():
@@ -949,26 +954,42 @@ def test_asset_free_return_can_finish_from_two_committed_databases(tmp_path, mon
         class SimulatedCrash(BaseException):
             pass
 
+        def separate_process_edit():
+            subprocess.run([
+                sys.executable, "-c",
+                "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); "
+                "r = c.execute('UPDATE devices SET name=? WHERE device_uuid=?', (sys.argv[3], sys.argv[2])); "
+                "assert r.rowcount == 1; c.commit(); c.close()",
+                str(host_paths.site_db_path(SITE)), b, "separate-process-b",
+            ], check=True, timeout=10)
+
         def pause_after_evidence(lifecycle, journal, state, **kwargs):
             nonlocal injected
             if state == "APPLIED" and not injected:
                 injected = True
                 _device(host, "newer-local-b", "198.51.100.82", group, update_uuid=b)
-                subprocess.run([
-                    sys.executable, "-c",
-                    "import sqlite3, sys; c = sqlite3.connect(sys.argv[1]); "
-                    "r = c.execute('UPDATE devices SET name=? WHERE device_uuid=?', (sys.argv[3], sys.argv[2])); "
-                    "assert r.rowcount == 1; c.commit(); c.close()",
-                    str(host_paths.site_db_path(SITE)), b, "separate-process-b",
-                ], check=True, timeout=10)
+                separate_process_edit()
                 if interruption == "hot":
                     raise RuntimeError("injected terminal journal failure")
                 raise SimulatedCrash()
             return original_mark(lifecycle, journal, state, **kwargs)
 
+        def interrupt_audit_replace(source, destination, *args, **kwargs):
+            nonlocal injected
+            if Path(destination).parent != imports_dir:
+                return original_replace(source, destination, *args, **kwargs)
+            if interruption != "before-audit-rename":
+                original_replace(source, destination, *args, **kwargs)
+            injected = True
+            separate_process_edit()
+            raise SimulatedCrash()
+
         service = SitePackageService(host_paths)
         with monkeypatch.context() as patch:
-            patch.setattr(site_sync.SitePackageStagingLifecycle, "mark_sync_import", pause_after_evidence)
+            if interruption in {"before-audit-rename", "after-audit-rename", "changed-audit"}:
+                patch.setattr(site_sync.os, "replace", interrupt_audit_replace)
+            else:
+                patch.setattr(site_sync.SitePackageStagingLifecycle, "mark_sync_import", pause_after_evidence)
             if interruption == "hot":
                 response = service.import_site(import_file, site_id=SITE, return_authority=authority)
                 assert response["package_type"] == "collection_return"
@@ -980,7 +1001,9 @@ def test_asset_free_return_can_finish_from_two_committed_databases(tmp_path, mon
         expected = {a: "returned-a", b: "separate-process-b"}
         assert inventory() == expected
         cold = SitePackageService(host_paths)
-        if interruption in {"missing-task-receipt", "changed-metadata", "undeclared-member"}:
+        if interruption in {
+            "missing-task-receipt", "changed-metadata", "undeclared-member", "before-audit-rename", "changed-audit",
+        }:
             if interruption == "missing-task-receipt":
                 with closing(Database(host_paths.site_tasks_db_path(SITE)).connect()) as db, db:
                     db.execute("DELETE FROM netconsole_sync_commit_receipt")
@@ -989,6 +1012,12 @@ def test_asset_free_return_can_finish_from_two_committed_databases(tmp_path, mon
                 payload = json.loads(metadata.read_text(encoding="utf-8"))
                 payload["revision"] += 1
                 metadata.write_text(json.dumps(payload), encoding="utf-8")
+            elif interruption == "before-audit-rename":
+                assert not list(imports_dir.glob("*.json"))
+            elif interruption == "changed-audit":
+                audit, = imports_dir.glob("*.json")
+                # Keep semantic identity identical; only exact bytes differ.
+                audit.write_bytes(audit.read_bytes() + b" ")
             else:
                 for local in (host_paths.site_db_path(SITE), host_paths.site_tasks_db_path(SITE)):
                     with closing(Database(local).connect_readonly()) as db:
@@ -1007,16 +1036,20 @@ def test_asset_free_return_can_finish_from_two_committed_databases(tmp_path, mon
                 with pytest.raises(SiteStorageError) as uncertain:
                     cold.import_site(import_file, site_id=SITE, return_authority=authority)
                 assert "尚未取得可核对的提交证据" in str(uncertain.value)
-            elif interruption == "changed-metadata":
+            elif interruption in {"changed-metadata", "before-audit-rename", "changed-audit"}:
                 assert "设备库和任务库提交已确认，回传收尾尚未确认" in str(unresolved.value)
             else:
                 assert "尚未取得可核对的提交证据" in str(unresolved.value)
         else:
             recovery = cold.recover_orphaned_staging()
             assert recovery.status == "PASS"
-            assert recovery.completed_sync_imports == (1 if interruption == "cold" else 0)
+            assert recovery.completed_sync_imports == (1 if interruption in {"cold", "after-audit-rename"} else 0)
             replay = cold.import_site(import_file, site_id=SITE, return_authority=authority)
             assert replay["idempotent_replay"] is True
+            if interruption == "after-audit-rename":
+                assert cold.recover_orphaned_staging().completed_sync_imports == 0
+                assert inventory() == expected
+                return
             copy = host_root / "next-issue.ncsite"
             _export(host, copy, "field_collection")
             with zipfile.ZipFile(copy) as package:

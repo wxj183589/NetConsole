@@ -435,18 +435,28 @@ class SitePackageStagingLifecycle:
             )
             self._write_sync_import_journal(Path(journal), payload)
 
-    def record_sync_finalization_evidence(self, journal: Path, site_uuid: str) -> None:
-        """Bind the audit and metadata bytes for an asset-free committed return."""
+    def record_sync_finalization_evidence(
+        self, journal: Path, site_uuid: str, *, audit_bytes: bytes, metadata_bytes: bytes,
+    ) -> None:
+        """Bind exact authored bytes before publishing the operation's audit."""
         target, payload = self._validated_sync_import_journal(journal)
         if (
             payload["state"] != "APPLYING" or payload.get("raw_only") is not False or payload["created_paths"]
-            or payload.get("receipt_site_uuid", site_uuid) != site_uuid
+            or payload.get("receipt_site_uuid") != site_uuid
         ):
             raise ValueError("Sync return is outside asset-free finalization scope")
+        audit_path = Path(str(payload["audit_path"]))
+        if os.path.lexists(audit_path):
+            raise ValueError("Sync return audit path already exists")
+        if len(audit_bytes) > 256 * 1024:
+            raise ValueError("oversized sync finalization evidence")
+        metadata_hash, _ = self._sync_final_file(target / "site_meta.json")
+        if metadata_hash != hashlib.sha256(metadata_bytes).hexdigest():
+            raise ValueError("Sync return metadata changed before audit publication")
         payload["finalization"] = {
             "site_uuid": site_uuid,
-            "audit_sha256": self._sync_final_file(Path(str(payload["audit_path"])))[0],
-            "metadata_sha256": self._sync_final_file(target / "site_meta.json")[0],
+            "audit_sha256": hashlib.sha256(audit_bytes).hexdigest(),
+            "metadata_sha256": metadata_hash,
         }
         self._write_sync_import_journal(journal, payload)
 

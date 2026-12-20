@@ -674,7 +674,8 @@ class SiteSyncService:
                 metadata = self._read_metadata(target.root_path)
                 metadata["revision"] = int(metadata.get("revision") or 1) + 1
                 metadata["updated_at"] = _now()
-                _atomic_json(metadata_path, metadata)
+                metadata_bytes = _json_bytes(metadata)
+                _atomic_bytes(metadata_path, metadata_bytes)
                 audit = {
                     "format": "netconsole-site-sync-import",
                     "version": 1,
@@ -717,12 +718,16 @@ class SiteSyncService:
                     "deletion_requests_ignored": audit["deletion_requests_ignored"],
                 }
                 audit["result"] = result
-                _atomic_json(audit_path, audit)
-                published_result = result
-                if local_commit_receipt is not None:
+                if local_commit_receipt is None:
+                    _atomic_json(audit_path, audit)
+                else:
+                    audit_bytes = _json_bytes(audit)
                     self.staging_lifecycle.record_sync_finalization_evidence(
                         journal, local_commit_receipt[2],
+                        audit_bytes=audit_bytes, metadata_bytes=metadata_bytes,
                     )
+                    _atomic_bytes(audit_path, audit_bytes)
+                published_result = result
                 self.staging_lifecycle.mark_sync_import(
                     journal,
                     "APPLIED",
@@ -2780,13 +2785,19 @@ def _read_json(path: Path) -> dict[str, object]:
 
 
 def _atomic_json(path: Path, value: object) -> None:
+    _atomic_bytes(path, _json_bytes(value))
+
+
+def _json_bytes(value: object) -> bytes:
+    # Match write_text's native newline translation, including Windows CRLF.
+    return json.dumps(value, ensure_ascii=False, indent=2).replace("\n", os.linesep).encode("utf-8")
+
+
+def _atomic_bytes(path: Path, content: bytes) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     temporary = path.with_name(f".{path.name}.{uuid.uuid4().hex}.tmp")
     try:
-        temporary.write_text(
-            json.dumps(value, ensure_ascii=False, indent=2),
-            encoding="utf-8",
-        )
+        temporary.write_bytes(content)
         os.replace(temporary, path)
     finally:
         temporary.unlink(missing_ok=True)
