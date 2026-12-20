@@ -84,6 +84,9 @@ const generation = shallowRef<RailDesignGeneratePreview>()
 const validation = shallowRef<RailDesignIssue[]>([])
 const publication = shallowRef<RailDesignPublishPreview>()
 const workbook = shallowRef<RailDesignWorkbookPreview>()
+type WorkbookOwner = { siteId: string; projectId: string; versionId: string; revision: number; generation: number }
+let workbookOwner: WorkbookOwner | undefined
+let workbookGeneration = 0
 const error = ref('')
 const stationError = ref('')
 const notice = ref('')
@@ -677,37 +680,67 @@ async function publish(): Promise<void> {
   })
 }
 
+function invalidateWorkbookPreview(): void {
+  workbookGeneration++
+  workbookOwner = undefined
+  workbook.value = undefined
+}
+
+function ownsWorkbookPreview(owner: WorkbookOwner): boolean {
+  const current = address.value
+  return owner.generation === workbookGeneration
+    && owner.siteId === current?.siteId && owner.projectId === current.projectId && owner.versionId === current.versionId
+    && owner.revision === workspace.value?.version.revision
+}
+
 async function previewWorkbook(event: Event): Promise<void> {
   const input = event.target as HTMLInputElement
   const files = Array.from(input.files || [])
   const file = files[0]
   input.value = ''
   const target = address.value
-  if (!target || !file || !editable.value) return
+  const revision = workspace.value?.version.revision
+  if (!target || revision == null || !file || !editable.value) return
   const numbering = files.length === 2 ? files.find(item => item.name.includes('区间AP编号表')) : file
   if (!numbering || files.length > 2) {
     ElMessage.warning(label('一期双表导入请选择编号表和工程方案'))
     return
   }
   await run(async () => {
-    const preview = await previewRailDesignWorkbook(target.siteId, target.projectId, numbering,
-      files.length === 2 ? files.find(item => item !== numbering) : undefined)
-    if (target.siteId !== siteId.value) return
+    invalidateWorkbookPreview()
+    const owner = { ...target, revision, generation: workbookGeneration }
+    let preview: RailDesignWorkbookPreview
+    try {
+      preview = await previewRailDesignWorkbook(target, numbering,
+        files.length === 2 ? files.find(item => item !== numbering) : undefined)
+    } catch (cause) {
+      if (ownsWorkbookPreview(owner)) throw cause
+      return
+    }
+    if (!ownsWorkbookPreview(owner)) return
+    const response = preview.target
+    if (response?.site_id !== owner.siteId || response.project_id !== owner.projectId
+      || response.version_id !== owner.versionId || response.revision !== owner.revision) {
+      throw new Error(label('工作簿预览对应的设计草稿已变化，请刷新后重试。'))
+    }
     importFileName.value = files.map(item => item.name).join(' + ')
+    workbookOwner = owner
     workbook.value = preview
   })
 }
 
 async function applyWorkbook(): Promise<void> {
-  if (!workbook.value || !editable.value) return
+  const preview = workbook.value
+  const owner = workbookOwner
+  if (!preview || !owner || !editable.value || !ownsWorkbookPreview(owner)) return
   try {
     await ElMessageBox.confirm(label('用导入内容替换当前草稿？'), label('应用到草稿'), { type: 'warning' })
   } catch {
     return
   }
-  if (!workbook.value || !editable.value) return
+  if (workbook.value !== preview || !editable.value || !ownsWorkbookPreview(owner)) return
   const existingRules = draft.value?.rules
-  const imported = workbook.value.data
+  const imported = preview.data
   draft.value = normalizeData({
     ...imported,
     rules: {
@@ -721,8 +754,8 @@ async function applyWorkbook(): Promise<void> {
         imported.rules.trackside_ap_business_allocations || existingRules?.trackside_ap_business_allocations,
     },
   })
-  validation.value = workbook.value.issues
-  workbook.value = undefined
+  validation.value = preview.issues
+  invalidateWorkbookPreview()
   notice.value = label('应用后保存草稿以保留导入结果')
 }
 
@@ -946,6 +979,9 @@ watch([address, projectionData, projectionAttempt, mode], ([target, data, attemp
   onCleanup(() => { window.clearTimeout(timer); controller.abort() })
 })
 
+// Invalidate synchronously on transitions, including A → B → A in one tick.
+watch([siteId, () => activeSiteContext.value?.revision, workspace, () => workspace.value?.version.revision, mode],
+  invalidateWorkbookPreview, { flush: 'sync' })
 watch(siteId, loadProjects, { immediate: true })
 watch(address, target => {
   planningController?.abort()
@@ -965,6 +1001,7 @@ onMounted(() => {
   window.addEventListener(BEFORE_SITE_SWITCH_EVENT, beforeSiteSwitch)
 })
 onBeforeUnmount(() => {
+  invalidateWorkbookPreview()
   loadController?.abort()
   planningController?.abort()
   compareController?.abort()

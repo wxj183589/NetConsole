@@ -42,6 +42,7 @@ const point: RailDesignPoint = {
 }
 const project = { id: 'project-1', name: '工程一', published_version_id: '' }
 const version = { id: 'version-1', number: 1, revision: 3, status: 'draft' as const }
+const workbookTarget = { site_id: 'test-site', project_id: project.id, version_id: version.id, revision: version.revision }
 const workspace: RailDesignWorkspace = {
   project, versions: [version],
   version: {
@@ -477,6 +478,7 @@ describe('AP placement design workspace', () => {
 
   it('previews the selected workbook for the project and imports into the draft only after confirmation', async () => {
     api.previewRailDesignWorkbook.mockResolvedValue({
+      target: workbookTarget,
       data: { ...workspace.version.data, points: [point] },
       issues: [{ code: 'UNCONFIGURED', message: '待确认', sheet: '站点信息', row: 3 }],
       layout: { schema: 'historical', sheets: [] },
@@ -490,7 +492,7 @@ describe('AP placement design workspace', () => {
     Object.defineProperty(input.element, 'files', { value: [file] })
     await input.trigger('change')
     await flushPromises()
-    expect(api.previewRailDesignWorkbook).toHaveBeenCalledWith('test-site', 'project-1', file, undefined)
+    expect(api.previewRailDesignWorkbook).toHaveBeenCalledWith({ siteId: 'test-site', projectId: project.id, versionId: version.id }, file, undefined)
     expect(view.text()).toContain('站点信息 · 3 · UNCONFIGURED · 待确认')
     expect(view.text()).not.toContain('草稿有未保存的修改')
     await button('应用到草稿').trigger('click')
@@ -498,6 +500,62 @@ describe('AP placement design workspace', () => {
     expect(view.text()).toContain('草稿有未保存的修改')
     expect(api.saveRailDesignVersion).not.toHaveBeenCalled()
     expect(api.publishRailDesignVersion).not.toHaveBeenCalled()
+  })
+
+  it('discards a delayed preview after a same-tick A → B → A site switch', async () => {
+    let resolvePreview!: (value: unknown) => void
+    api.previewRailDesignWorkbook.mockReturnValue(new Promise(resolve => { resolvePreview = resolve }))
+    const { view } = await openPage()
+    const input = view.get<HTMLInputElement>('input[type=file]')
+    Object.defineProperty(input.element, 'files', { value: [new File(['sample'], '工程资料.xlsx')] })
+    await input.trigger('change')
+    expect(api.previewRailDesignWorkbook).toHaveBeenCalledOnce()
+    setActiveSiteContext({ site_id: 'other-site' })
+    setActiveSiteContext({ site_id: 'test-site' })
+    resolvePreview({
+      target: workbookTarget, data: workspace.version.data,
+      issues: [{ code: 'STALE_WORKBOOK', message: '过期工作簿' }], layout: { schema: 'historical', sheets: [] },
+    })
+    await flushPromises()
+    expect(view.text()).not.toContain('过期工作簿')
+    expect(view.text()).not.toContain('应用到草稿')
+  })
+
+  it('rejects a preview read from another revision of the same draft', async () => {
+    api.previewRailDesignWorkbook.mockResolvedValue({
+      target: { ...workbookTarget, revision: version.revision + 1 }, data: workspace.version.data,
+      issues: [], layout: { schema: 'historical', sheets: [] },
+    })
+    const { view } = await openPage()
+    const input = view.get<HTMLInputElement>('input[type=file]')
+    Object.defineProperty(input.element, 'files', { value: [new File(['sample'], '工程资料.xlsx')] })
+    await input.trigger('change')
+    await flushPromises()
+    expect(view.text()).toContain('工作簿预览对应的设计草稿已变化')
+    expect(view.text()).not.toContain('应用到草稿')
+  })
+
+  it('does not apply a new preview under a stale confirmation for a previous workbook', async () => {
+    let approve!: (value: string) => void
+    confirm.mockReturnValue(new Promise<string>(resolve => { approve = resolve }))
+    api.previewRailDesignWorkbook.mockResolvedValue({
+      target: workbookTarget, data: { ...workspace.version.data, points: [point] },
+      issues: [], layout: { schema: 'historical', sheets: [] },
+    })
+    const { button, view } = await openPage()
+    const input = view.get<HTMLInputElement>('input[type=file]')
+    Object.defineProperty(input.element, 'files', { value: [new File(['one'], '原工作簿.xlsx')], configurable: true })
+    await input.trigger('change')
+    await flushPromises()
+    await button('应用到草稿').trigger('click')
+    expect(confirm).toHaveBeenCalledOnce()
+    Object.defineProperty(input.element, 'files', { value: [new File(['two'], '新工作簿.xlsx')] })
+    await input.trigger('change')
+    await flushPromises()
+    approve('confirm')
+    await flushPromises()
+    expect(view.text()).toContain('应用到草稿')
+    expect(view.text()).not.toContain('草稿有未保存的修改')
   })
 
   it('preserves station business allocations when applying a workbook to the draft', async () => {
@@ -509,6 +567,7 @@ describe('AP placement design workspace', () => {
       version: { ...workspace.version, data: { ...workspace.version.data, rules: { ...workspace.version.data.rules, trackside_ap_business_allocations: [allocation] } } },
     })
     api.previewRailDesignWorkbook.mockResolvedValue({
+      target: workbookTarget,
       data: { ...workspace.version.data, rules: { end_clearance_m: 30 }, points: [point] },
       issues: [], layout: { schema: 'historical', sheets: [] },
     })
@@ -538,6 +597,7 @@ describe('AP placement design workspace', () => {
       version: { ...workspace.version, data: { ...workspace.version.data, rules: { ...workspace.version.data.rules, trackside_ap_business_allocations: [existing] } } },
     })
     api.previewRailDesignWorkbook.mockResolvedValue({
+      target: workbookTarget,
       data: { ...workspace.version.data, rules: { trackside_ap_business_allocations: [imported] }, points: [point] },
       issues: [], layout: { schema: 'historical', sheets: [] },
     })
@@ -560,6 +620,7 @@ describe('AP placement design workspace', () => {
 
   it('passes the phase-one numbering workbook first when both sources are selected', async () => {
     api.previewRailDesignWorkbook.mockResolvedValue({
+      target: workbookTarget,
       data: workspace.version.data, issues: [], layout: { schema: 'hangzhou-line9-phase1', sheets: [] },
     })
     const { view } = await openPage()
@@ -569,7 +630,7 @@ describe('AP placement design workspace', () => {
     Object.defineProperty(input.element, 'files', { value: [plan, numbers] })
     await input.trigger('change')
     await flushPromises()
-    expect(api.previewRailDesignWorkbook).toHaveBeenCalledWith('test-site', 'project-1', numbers, plan)
+    expect(api.previewRailDesignWorkbook).toHaveBeenCalledWith({ siteId: 'test-site', projectId: project.id, versionId: version.id }, numbers, plan)
     expect(api.saveRailDesignVersion).not.toHaveBeenCalled()
   })
 })

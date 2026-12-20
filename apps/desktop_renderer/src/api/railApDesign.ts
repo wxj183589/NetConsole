@@ -426,6 +426,7 @@ export interface RailDesignGeneratePreview {
 }
 
 export interface RailDesignWorkbookPreview {
+  target: { site_id: string; project_id: string; version_id: string; revision: number }
   data: RailDesignData
   issues: RailDesignIssue[]
   layout: { schema: string; sheets: unknown[] }
@@ -516,11 +517,13 @@ export function publishRailDesignVersion(
   })
 }
 
-export function previewRailDesignWorkbook(siteId: string, projectId: string, file: File, engineeringPlan?: File): Promise<RailDesignWorkbookPreview> {
+export function previewRailDesignWorkbook(
+  { siteId, projectId, versionId }: VersionAddress, file: File, engineeringPlan?: File,
+): Promise<RailDesignWorkbookPreview> {
   const form = new FormData()
   form.append('file', file, file.name)
   if (engineeringPlan) form.append('engineering_plan', engineeringPlan, engineeringPlan.name)
-  return apiRequest(sitePath(`${projectPath(projectId)}/workbook-preview`, siteId), { method: 'POST', body: form })
+  return apiRequest(sitePath(`${projectPath(projectId)}/workbook-preview`, siteId, versionId), { method: 'POST', body: form })
 }
 
 export function startRailDesignExport(address: VersionAddress): Promise<{ task_id: string }> {
