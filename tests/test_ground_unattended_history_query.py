@@ -140,6 +140,21 @@ def test_cursor_page_bounds_each_source_before_merging(indexed):
     assert not any("COUNT(*) AS item_count" in sql for sql in statements)
     assert page["has_more"]
 
+    def index_reads():
+        return sum("sqlite_master WHERE type='index'" in sql for sql in statements)
+
+    assert index_reads() == 0  # Run-filtered pagination cannot use the global history index path.
+    statements.clear()
+    offset = service.query(page=2, page_size=2, include_total=False)
+    assert index_reads() == 0
+    statements.clear()
+    first = service.query(page_size=2, include_total=False)
+    assert index_reads() == 1
+    statements.clear()
+    second = service.query(page_size=2, cursor=first["next_cursor"], include_total=False)
+    assert index_reads() == 1
+    assert second["items"] == offset["items"]
+
 
 def test_pagination_timezone_and_export_consistent_snapshot(indexed):
     path, service = indexed

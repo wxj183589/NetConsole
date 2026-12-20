@@ -543,23 +543,25 @@ class GroundHistoryQueryService:
                     + ")",
                     count_params,
                 ).fetchone()[0])
-            history_indexes = {
-                str(row[0])
-                for row in conn.execute(
-                    "SELECT name FROM sqlite_master WHERE type='index'"
-                )
-            }
-            indexed_sources_ready = bool(queries) and not run_id
-            for source_sql, _source_params in queries:
-                source_table = next(
-                    table for table in _SOURCE_BY_TABLE
-                    if f"'{table}' AS source_table" in source_sql
-                )
-                source = _SOURCE_BY_TABLE[source_table]
-                if f"idx_ground_history_{source.table}_time_desc" not in history_indexes:
-                    indexed_sources_ready = False
-                    break
-            if indexed_sources_ready and not run_id and (cursor or page == 1):
+            indexed_sources_ready = False
+            if queries and not run_id and (cursor or page == 1):
+                indexed_sources_ready = True
+                history_indexes = {
+                    str(row[0])
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='index'"
+                    )
+                }
+                for source_sql, _source_params in queries:
+                    source_table = next(
+                        table for table in _SOURCE_BY_TABLE
+                        if f"'{table}' AS source_table" in source_sql
+                    )
+                    source = _SOURCE_BY_TABLE[source_table]
+                    if f"idx_ground_history_{source.table}_time_desc" not in history_indexes:
+                        indexed_sources_ready = False
+                        break
+            if indexed_sources_ready:
                 candidate_rows = self._indexed_source_page(
                     conn,
                     queries,
