@@ -38,7 +38,7 @@ def identity_plan(manifest: dict, kind: str) -> dict:
             or manifest.get("flavor") != "v2-rc-test"):
         raise ValueError("Unexpected RC identity contract")
     variants = [manifest[variant] for variant in _KINDS]
-    for key in ("backendExecutableName", "packageName", "appId", "backendDataNamespace"):
+    for key in ("backendExecutableName", "packageName", "appId", "profileNamespace", "backendDataNamespace"):
         values = [record[key] for record in variants]
         if any(not isinstance(value, str) or not value for value in values):
             raise ValueError(f"Missing RC identity field: {key}")
@@ -47,6 +47,8 @@ def identity_plan(manifest: dict, kind: str) -> dict:
     for variant in variants:
         if (not _SAFE_WINDOWS_STEM.fullmatch(variant["backendExecutableName"])
                 or not _SAFE_WINDOWS_STEM.fullmatch(variant["backendDataNamespace"])
+                or not _SAFE_WINDOWS_STEM.fullmatch(variant["profileNamespace"])
+                or variant["profileNamespace"].casefold() == variant["backendDataNamespace"].casefold()
                 or not variant["packageName"].startswith("netconsole-desktop-v2-rc-")
                 or not variant["appId"].startswith("com.loveok.netconsole.v2rc.")):
             raise ValueError("Expected a distinct Windows RC identity")
@@ -58,7 +60,23 @@ def identity_plan(manifest: dict, kind: str) -> dict:
         "appId": variant["appId"],
         "backendExecutableName": variant["backendExecutableName"],
         "backendDataNamespace": variant["backendDataNamespace"],
+        "profileNamespace": variant["profileNamespace"],
         "buildEnabled": False,
+    }
+
+
+def _freeze_plan(identity: dict) -> dict:
+    name = identity["backendExecutableName"]
+    return {
+        "enabled": False,
+        "analysisEntryPoint": "rc_backend_entry.py",
+        "specFile": f"{name}.spec",
+        "exeName": name,
+        "collectName": name,
+        "workPath": "_rc_freeze_work",
+        "distPath": "_rc_frozen",
+        "analysisToc": f"_rc_freeze_work/{name}/Analysis-00.toc",
+        "expectedExecutable": f"_rc_frozen/{name}/{name}.exe",
     }
 
 
@@ -93,7 +111,7 @@ def prepare_stage(project_root: Path, kind: str) -> Path:
         ("rc_backend_entry.py", _BOOTSTRAP.format(identity=repr(plan))),
         ("electron-package-metadata.json", json.dumps(package_metadata, indent=2) + "\n"),
         # Written last; partial stages have no stage descriptor.
-        ("rc-stage.json", json.dumps({**plan, "backendEntryPoint": "rc_backend_entry.py"}, indent=2) + "\n"),
+        ("rc-stage.json", json.dumps({**plan, "freezePlan": _freeze_plan(plan)}, indent=2) + "\n"),
     ):
         with (stage / name).open("x", encoding="utf-8") as file:
             file.write(value)
