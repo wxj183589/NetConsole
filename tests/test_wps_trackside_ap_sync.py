@@ -1302,47 +1302,34 @@ def test_workbook_dto_preserves_sheet_order_and_compresses_format_runs(
 def test_workbook_dto_emits_stable_layout_types_for_real_business_columns(
     tmp_path: Path,
 ) -> None:
-    path = tmp_path / "column-layouts.xlsx"
-    workbook = Workbook()
-    sheet = workbook.active
-    sheet.title = "轨旁AP业务"
-    sheet.append([f"字段{index}" for index in range(1, 16)])
-    sheet.append([f"值{index}" for index in range(1, 16)])
-    for column in range(1, 16):
-        sheet.column_dimensions[chr(64 + column)].width = 18
-    workbook.save(path)
-    workbook.close()
-
-    dto = workbook_dto_from_xlsx(path, include_format_mirror=True).sheets[0]
-
-    assert dto.auto_fit_columns == tuple(chr(64 + column) for column in range(1, 16))
-    assert tuple(layout["layout_type"] for layout in dto.column_layouts.values()) == (
-        "normal",
-        "normal",
-        "normal",
-        "normal",
-        "compact",
-        "normal",
-        "identifier",
-        "normal",
-        "compact",
-        "normal",
-        "normal",
-        "datetime",
-        "datetime",
-        "normal",
-        "normal",
+    from netconsole.core.i18n import I18n
+    from netconsole.services.trackside_ap_business import (
+        TRACKSIDE_AP_BUSINESS_EXPORT_COLUMNS,
+        export_trackside_ap_business_xlsx,
     )
-    assert dto.column_layouts["G"] == {
+
+    path = tmp_path / "column-layouts.xlsx"
+    columns = TRACKSIDE_AP_BUSINESS_EXPORT_COLUMNS
+    i18n = I18n("zh_CN")
+    headers = [i18n.t(key) for key, _ in columns]
+    export_trackside_ap_business_xlsx(path, [], columns, headers)
+    sheets = workbook_dto_from_xlsx(path, include_format_mirror=True).sheets
+    dto = next(sheet for sheet in sheets if sheet.sheet_name == "轨旁AP业务")
+
+    assert dto.column_count == 12
+    assert tuple(dto.cells[0]) == tuple(headers)
+    assert dto.auto_fit_columns == tuple("ABCDEFGHIJKL")
+    assert tuple(dto.column_layouts) == dto.auto_fit_columns
+    assert tuple(layout["layout_type"] for layout in dto.column_layouts.values()) == (
+        "normal", "normal", "normal", "normal", "normal", "identifier",
+        "normal", "compact", "normal", "compact", "normal", "datetime",
+    )
+    assert dto.column_layouts["F"] == {
         "layout_type": "identifier",
         "min_width": 10.0,
         "max_width": 28.0,
         "wrap_text": False,
     }
-    assert dto.column_layouts["E"]["layout_type"] == "compact"
-    assert dto.column_layouts["I"]["layout_type"] == "compact"
-    assert dto.column_layouts["L"]["layout_type"] == "datetime"
-    assert dto.column_layouts["M"]["layout_type"] == "datetime"
 
 
 def test_workbook_dto_enforces_final_freeze_contract(tmp_path: Path) -> None:
