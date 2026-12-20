@@ -441,3 +441,52 @@ def test_trackside_update_cannot_dispatch_legacy_worker_from_pinned_v2_factory(s
             task = response.json()
             assert adapter.jobs[task["task_id"]].task_type == "trackside_ap_optical_update"
             adapter.cancel_job(task["task_id"])
+
+
+@pytest.mark.parametrize("isolated", [False, True])
+def test_opt_in_wal_header_is_rejected_before_sqlite_or_active_startup(settings, monkeypatch, isolated):
+    from netconsole.repositories import v2_shadow
+
+    paths, shadow = settings
+    shadow.create()
+    enable(monkeypatch, shadow)
+    path = shadow.root / shadow.registered_files()[0]
+    with path.open("r+b") as fixture:
+        fixture.seek(18)
+        fixture.write(b"\x02\x02")  # WAL format, without including sidecars.
+    before = {file.name: sha256(file.read_bytes()).digest() for file in shadow.root.iterdir()}
+
+    def sqlite_open(*_args, **_kwargs):
+        pytest.fail("V2 startup entered SQLite before rejecting a WAL header")
+
+    monkeypatch.setattr(v2_shadow.sqlite3, "connect", sqlite_open)
+    with pytest.raises(RepositoryUnavailable, match="V2 repository is unavailable"):
+        if isolated:
+            create_isolated_v2_app()
+        else:
+            create_app(RuntimeMode.TEST, paths=paths)
+    assert not paths.data_root.exists()
+    assert {file.name: sha256(file.read_bytes()).digest() for file in shadow.root.iterdir()} == before
+
+
+def test_delete_mode_startup_keeps_incomplete_legacy_import_recoverable(settings, monkeypatch):
+    from dataclasses import replace
+
+    from netconsole.repositories.v2_shadow import LegacyCatalogReceipt
+
+    _, base = settings
+    shadow = replace(base, legacy_history=True)
+    shadow.create()
+    receipt = LegacyCatalogReceipt(StreamKey(*(uid(n) for n in range(1, 5))), "a" * 64, 1, 1, "b" * 64)
+    assert shadow.prepare_legacy_ingress(receipt) is False
+    enable(monkeypatch, shadow)
+    monkeypatch.setenv("NETCONSOLE_V2_REPOSITORY_PROFILE", "legacy_history")
+    before = {file.name: sha256(file.read_bytes()).digest() for file in shadow.root.iterdir()}
+
+    # Metadata admission must not impose the closed export's completeness fence.
+    with pytest.raises(ValueError, match="incomplete legacy History"):
+        shadow.validated_files()
+    with TestClient(create_isolated_v2_app()) as client:
+        response = client.get(f"/api/v2/sites/{shadow.site}/repository")
+        assert response.status_code == 200
+    assert {file.name: sha256(file.read_bytes()).digest() for file in shadow.root.iterdir()} == before

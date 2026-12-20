@@ -232,7 +232,9 @@ class Shadow:
         (root / "ready").touch(exist_ok=False)
 
     @contextmanager
-    def _db(self, domain: Domain, *, write=False, closed_snapshot=False) -> Iterator[sqlite3.Connection]:
+    def _db(
+        self, domain: Domain, *, write=False, closed_snapshot=False, verify_journal_header=False,
+    ) -> Iterator[sqlite3.Connection]:
         root = self._root()
         path = safe_path(root / _FILES[domain])
         for item in [
@@ -251,13 +253,13 @@ class Shadow:
                 raise ValueError("non-private shadow object")
             if closed_snapshot and item != path and item.name != "ready":
                 raise ValueError("migration requires a closed SQLite snapshot")
-        if closed_snapshot:
-            # An existing WAL-mode database can cause SQLite to open sidecars
-            # even with mode=ro. Detect it before SQLite sees this sealed input.
+        if closed_snapshot or verify_journal_header:
+            # Read-only SQLite can open sidecars for a WAL database. This
+            # header check does not assert the generation is closed or complete.
             with path.open("rb") as snapshot:
                 header = snapshot.read(20)
             if not header.startswith(b"SQLite format 3\x00") or header[18:20] != b"\x01\x01":
-                raise ValueError("closed SQLite snapshot requires a DELETE journal header")
+                raise ValueError("V2 shadow requires a DELETE journal header")
         with closing(
             sqlite3.connect(
                 path.as_uri() + ("?mode=rw" if write else "?mode=ro"), uri=True
@@ -298,7 +300,7 @@ class Shadow:
         """Verify site and schema of each domain, without data scans or opening writable DBs."""
         versions = {}
         for domain in Domain:
-            with self._db(domain):
+            with self._db(domain, verify_journal_header=True):
                 versions[domain.value] = self._schema(domain)[0]
         return versions
 
