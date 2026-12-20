@@ -26,16 +26,19 @@ const configuredProjectRoot = process.env.NETCONSOLE_PROJECT_ROOT?.trim()
 const projectRoot = configuredProjectRoot
   ? resolve(configuredProjectRoot)
   : resolve(process.cwd(), '..', '..')
-const repositoryParent = resolve(projectRoot, '..')
-const worktreesParent = ['development', 'verification', 'build'].includes(basename(repositoryParent).toLowerCase())
-  ? resolve(repositoryParent, '..')
-  : repositoryParent
-const workspaceRoot = basename(worktreesParent).toLowerCase() === 'worktrees'
-  && basename(resolve(worktreesParent, '..')).toLowerCase() === 'netconsole-workspace'
-  && existsSync(resolve(worktreesParent, '..', 'NetConsole', '.git'))
-  ? resolve(worktreesParent, '..')
-  : repositoryParent
-export const WINDOWS_TEST_DATA_ROOT = resolve(workspaceRoot, 'test-data', 'NetConsole')
+export function resolveDesktopTestDataRoot(repositoryRoot: string): string {
+  const repositoryParent = resolve(repositoryRoot, '..')
+  const worktreesParent = ['development', 'verification', 'build'].includes(basename(repositoryParent).toLowerCase())
+    ? resolve(repositoryParent, '..')
+    : repositoryParent
+  const workspaceRoot = basename(worktreesParent).toLowerCase() === 'worktrees'
+    && basename(resolve(worktreesParent, '..')).toLowerCase() === 'netconsole-workspace'
+    && existsSync(resolve(worktreesParent, '..', 'NetConsole', '.git'))
+    ? resolve(worktreesParent, '..')
+    : repositoryParent
+  return resolve(workspaceRoot, 'test-data', 'NetConsole')
+}
+export const WINDOWS_TEST_DATA_ROOT = resolveDesktopTestDataRoot(projectRoot)
 const FORBIDDEN_PERSISTENT_ROOTS = [
   'D:\\NetConsoleData',
   'D:\\NetConsoleData-dev',

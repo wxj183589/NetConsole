@@ -7,6 +7,7 @@ import { describe, expect, it } from 'vitest'
 import {
   cleanupIsolatedDesktopRuntime,
   resolveDesktopStorageContext,
+  resolveDesktopTestDataRoot,
   WINDOWS_TEST_DATA_ROOT,
 } from '../src/main/development-data-root'
 
@@ -17,6 +18,23 @@ function isolatedRun(prefix: string): string {
 }
 
 describe('Electron desktop storage context', () => {
+  it('uses one test root for each categorized verification worktree', () => {
+    const container = mkdtempSync(join(tmpdir(), 'netconsole-workspace-fixture-'))
+    const workspace = join(container, 'NetConsole-Workspace')
+    try {
+      mkdirSync(join(workspace, 'NetConsole'), { recursive: true })
+      writeFileSync(join(workspace, 'NetConsole', '.git'), 'fixture checkout marker')
+      const expected = join(workspace, 'test-data', 'NetConsole')
+      expect(resolveDesktopTestDataRoot(join(workspace, 'NetConsole'))).toBe(expected)
+      for (const category of ['development', 'verification', 'build']) {
+        const checkout = join(workspace, 'worktrees', category, 'fixture')
+        expect(resolveDesktopTestDataRoot(checkout)).toBe(expected)
+      }
+    } finally {
+      rmSync(container, { recursive: true, force: true })
+    }
+  })
+
   it('uses persistent storage without temporary markers', () => {
     expect(resolveDesktopStorageContext({
       NETCONSOLE_STORAGE_MODE: 'persistent',
