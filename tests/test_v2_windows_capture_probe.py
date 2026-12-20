@@ -375,6 +375,9 @@ def _assert_native_receiver_process_interruption(workspace, root, active):
             expected = [(1, 0, len(payload), hashlib.sha256(payload).hexdigest())] if receipt_count else []
             assert [tuple(row) for row in rows] == expected
         assert {child.name: child.read_bytes() for child in stream.iterdir()} == files
+        if phase == "after-confirm":
+            _assert_native_crash_product_readback(root, active, slot, StreamKey(**marker["stream"]), verified)
+            assert {child.name: child.read_bytes() for child in stream.iterdir()} == files
 
 
 def _run_native_receiver_crash(workspace_text, root_text, active_text, slot, phase):
@@ -394,12 +397,13 @@ def _run_native_receiver_crash(workspace_text, root_text, active_text, slot, pha
     probe.repository_workspace_root = lambda: workspace
     site = "00000000-0000-4000-8000-000000000007"
     run = "syslog_win_interrupted"
+    site_alias = "demo" if phase == "after-confirm" else "site"
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
         sender.bind(("127.0.0.1", 0))
-        with _WindowsTestSyslogSink(root, slot, "site", site, run, sender) as sink:
+        with _WindowsTestSyslogSink(root, slot, site_alias, site, run, sender) as sink:
             receiver = SyslogUdpReceiver(
-                repository=object(), site_id="site",
-                v2_capture=SyslogV2Capture("site", site, sink, CollectionMode.COLLECT_ONLY),
+                repository=object(), site_id=site_alias,
+                v2_capture=SyslogV2Capture(site_alias, site, sink, CollectionMode.COLLECT_ONLY),
             )
             registration = receiver.start(
                 run_id=run, run_date="2026-12-20", active_dir=active, listen_host="127.0.0.1",
@@ -446,6 +450,41 @@ def _run_native_receiver_crash(workspace_text, root_text, active_text, slot, pha
                 os.fsync = native_sync
                 TestSyslogReceiptSegment._transaction = original_transaction
             raise AssertionError("Windows receiver did not reach the selected interruption point")
+
+
+def _assert_native_crash_product_readback(root, active, slot, stream, verified):
+    from dataclasses import asdict, replace
+    from uuid import uuid4
+    from fastapi.testclient import TestClient
+    from netconsole.application.rail_transit.v2_windows_local_syslog_crash import (
+        LocalTestSyslogCrashRegistration, WindowsLocalSyslogCrashOwner,
+    )
+    from netconsole.backend.api.main import create_app
+    from netconsole.core.paths import PathResolver
+    from netconsole.core.runtime_mode import RuntimeMode
+
+    token = "T" * 48
+    url = "/api/v2/test/syslog/crash-evidence"
+    owner = WindowsLocalSyslogCrashOwner(
+        LocalTestSyslogCrashRegistration(root, "demo", "syslog_win_interrupted", slot, stream)
+    )
+    paths = PathResolver(root.parent / "app", active)
+    app = create_app(RuntimeMode.TEST, paths=paths, desktop_session_token=token, local_test_syslog_crash_owner=owner)
+    before = probe.read_private_windows_test_crash_snapshot(root, slot)
+    with TestClient(app) as client:
+        assert client.get(url).status_code == 401
+        response = client.get(url, headers={"x-netconsole-session": token})
+        assert response.status_code == 200 and response.json() == asdict(verified)
+        assert response.headers["Cache-Control"] == "no-store"
+    mismatch = WindowsLocalSyslogCrashOwner(LocalTestSyslogCrashRegistration(
+        root, "demo", "syslog_win_interrupted", slot, replace(stream, generation_id=str(uuid4())),
+    ))
+    wrong = create_app(RuntimeMode.TEST, paths=paths, desktop_session_token=token, local_test_syslog_crash_owner=mismatch)
+    with TestClient(wrong) as client:
+        result = client.get(url, headers={"x-netconsole-session": token})
+        assert result.status_code == 503 and result.json() == {"detail": "Syslog crash evidence unavailable"}
+    after = probe.read_private_windows_test_crash_snapshot(root, slot)
+    assert after == before
 
 
 def _assert_crash_snapshot_guard(workspace, root, set_acl):

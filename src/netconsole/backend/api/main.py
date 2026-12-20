@@ -11,7 +11,7 @@ import stat
 import sys
 import uuid
 from contextlib import asynccontextmanager, closing
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
 from http.cookies import SimpleCookie
 from pathlib import Path
@@ -27,6 +27,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 
 from netconsole.application.rail_transit.v2_windows_local_heartbeat_history import WindowsLocalHeartbeatOwner
+from netconsole.application.rail_transit.v2_windows_local_syslog_crash import WindowsLocalSyslogCrashOwner
 from netconsole.application.ac.web_application_service import AcWebApplicationService
 from netconsole.application.desktop import DesktopActionResolver, DesktopActionService
 from netconsole.application.device_detail import DeviceDetailApplicationService
@@ -431,6 +432,7 @@ def create_app(
     ground_v2_wiring: GroundV2Wiring | None = None,
     ground_v2_terminal_reader: GroundTerminalRunReader | None = None,
     local_test_heartbeat_owner: WindowsLocalHeartbeatOwner | None = None,
+    local_test_syslog_crash_owner: WindowsLocalSyslogCrashOwner | None = None,
     ac_history_single_ap_reader: bool = False,
     trackside_online_age_clock: Callable[[], datetime] | None = None,
 ) -> FastAPI:
@@ -447,6 +449,20 @@ def create_app(
         or os.environ.get("NETCONSOLE_DEV_REAL_DATA") == "1"
     ):
         raise ValueError("trackside request age candidate requires isolated TEST with collection disabled")
+    if local_test_syslog_crash_owner is not None:
+        if (
+            type(local_test_syslog_crash_owner) is not WindowsLocalSyslogCrashOwner
+            or runtime_mode is not RuntimeMode.TEST or type(paths) is not PathResolver
+            or type(desktop_session_token) is not str
+            or re.fullmatch(r"[A-Za-z0-9_-]{32,256}", desktop_session_token) is None
+            or ground_v2_wiring is not None or ground_v2_terminal_reader is not None
+            or local_test_heartbeat_owner is not None
+        ):
+            raise ValueError("local Syslog crash evidence requires a session-protected TEST app")
+        local_test_syslog_crash_owner.claim(runtime_mode, paths.data_root)
+        if paths.data_environment.mode is not DataEnvironmentMode.TEST:
+            local_test_syslog_crash_owner.close()
+            raise ValueError("local Syslog crash evidence requires a TEST data environment")
     if local_test_heartbeat_owner is not None:
         if (
             type(local_test_heartbeat_owner) is not WindowsLocalHeartbeatOwner
@@ -1089,6 +1105,8 @@ def create_app(
                 device_schedule_task = asyncio.create_task(dispatch_device_schedules())
             yield
         finally:
+            if local_test_syslog_crash_owner is not None:
+                local_test_syslog_crash_owner.close()
             if local_test_heartbeat_owner is not None:
                 local_test_heartbeat_owner.close()
             shutdown_requested_at = getattr(app.state, "shutdown_requested_at", None) or perf_counter()
@@ -1336,6 +1354,21 @@ def create_app(
     if local_test_heartbeat_owner is not None:
         local_test_heartbeat_owner.bind_active_pointer()
     app.state.local_test_heartbeat_owner = local_test_heartbeat_owner
+    if local_test_syslog_crash_owner is not None:
+        local_test_syslog_crash_owner.bind_active_pointer(site_name)
+
+        @app.get("/api/v2/test/syslog/crash-evidence", include_in_schema=False)
+        def read_local_syslog_crash_evidence(request: Request) -> JSONResponse:
+            if request.url.query:
+                return JSONResponse({"detail": "unexpected query"}, status_code=422)
+            try:
+                result = asdict(local_test_syslog_crash_owner.read())
+            except (OSError, ValueError):
+                return JSONResponse(
+                    {"detail": "Syslog crash evidence unavailable"}, status_code=503,
+                    headers={"Cache-Control": "no-store"},
+                )
+            return JSONResponse(result, headers={"Cache-Control": "no-store"})
     app.state.accepting_work = True
     app.state.restart_admission = RestartAdmission()
     app.add_middleware(
@@ -1740,6 +1773,8 @@ def create_app(
 
         nonlocal site_name
 
+        if local_test_syslog_crash_owner is not None:
+            local_test_syslog_crash_owner.close()
         if local_test_heartbeat_owner is not None:
             local_test_heartbeat_owner.close()
         target = str(target_site_name or "demo")
