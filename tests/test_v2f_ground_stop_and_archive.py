@@ -14,7 +14,7 @@ from datetime import datetime, timedelta
 from hashlib import sha256
 from pathlib import Path
 from queue import Full
-from threading import Event
+from threading import Event, local
 from time import monotonic, sleep
 from types import SimpleNamespace
 from zoneinfo import ZoneInfo
@@ -152,6 +152,67 @@ def _close(supervisor, app):
         executor.shutdown(wait=True, cancel_futures=True)
 
 
+def _guard_device_sockets(monkeypatch):
+    # asyncio may use CPython's TCP-loopback socketpair fallback on Windows.
+    # Keep the exception inside that stdlib call and permit only its own newly
+    # bound ephemeral endpoint. Application/device sockets remain denied.
+    original_pair = socket.socketpair
+    original_bind = socket.socket.bind
+    original_connect = socket.socket.connect
+    creating_pair = local()
+
+    def pair(*args, **kwargs):
+        if getattr(creating_pair, "active", False):
+            _deny()
+        creating_pair.active = True
+        creating_pair.endpoint = None
+        try:
+            return original_pair(*args, **kwargs)
+        finally:
+            creating_pair.active = False
+            creating_pair.endpoint = None
+
+    def bind(sock, address):
+        if not (getattr(creating_pair, "active", False)
+                and creating_pair.endpoint is None
+                and sock.type == socket.SOCK_STREAM
+                and isinstance(address, tuple)
+                and address[:2] in {("127.0.0.1", 0), ("::1", 0)}):
+            _deny()
+        original_bind(sock, address)
+        creating_pair.endpoint = sock.getsockname()[:2]
+
+    def connect(sock, address):
+        if not (getattr(creating_pair, "active", False)
+                and sock.type == socket.SOCK_STREAM
+                and isinstance(address, tuple)
+                and address[:2] == creating_pair.endpoint):
+            _deny()
+        return original_connect(sock, address)
+
+    monkeypatch.setattr(socket, "socketpair", pair)
+    monkeypatch.setattr(socket.socket, "bind", bind)
+    monkeypatch.setattr(socket.socket, "connect", connect)
+    monkeypatch.setattr(socket.socket, "connect_ex", _deny)
+    monkeypatch.setattr(socket, "getaddrinfo", _deny)
+
+
+def test_windows_style_event_loop_socketpair_keeps_direct_sockets_denied(monkeypatch):
+    fallback = getattr(socket, "_fallback_socketpair", None)
+    if fallback is None:
+        pytest.skip("This Python does not expose the TCP socketpair fallback")
+    monkeypatch.setattr(socket, "socketpair", fallback)
+    _guard_device_sockets(monkeypatch)
+    left, right = socket.socketpair()
+    with left, right:
+        left.sendall(b"F23")
+        right.settimeout(1)
+        assert right.recv(3) == b"F23"
+    with socket.socket() as direct:
+        with pytest.raises(pytest.fail.Exception, match="forbids actual socket"):
+            direct.bind(("127.0.0.1", 0))
+
+
 @pytest.fixture
 def legacy(tmp_path, monkeypatch):
     monkeypatch.delenv("NETCONSOLE_COLLECTION_MODE", raising=False)
@@ -159,9 +220,7 @@ def legacy(tmp_path, monkeypatch):
     monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
     monkeypatch.setattr(runtime, "socket", _SocketAPI())
     monkeypatch.setattr(runtime, "TcpServer", _NoTcp)
-    for name in ("bind", "connect", "connect_ex"):
-        monkeypatch.setattr(socket.socket, name, _deny)
-    monkeypatch.setattr(socket, "getaddrinfo", _deny)
+    _guard_device_sockets(monkeypatch)
     paths = PathResolver(tmp_path / "app", tmp_path / "data")
     paths.site_dir(_SITE).mkdir(parents=True)
     app, repo, supervisor = _legacy_app(paths, monkeypatch)
