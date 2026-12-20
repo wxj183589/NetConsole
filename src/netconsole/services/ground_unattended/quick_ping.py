@@ -295,6 +295,7 @@ class QuickPingRun:
     _target_threads: dict[str, threading.Thread] = field(default_factory=dict, repr=False)
     _stop_event: threading.Event = field(default_factory=threading.Event, repr=False)
     _time_limit_reached: bool = field(default=False, repr=False)
+    _terminal_persistence_unconfirmed: bool = field(default=False, repr=False)
     _thread: threading.Thread | None = field(default=None, repr=False)
     _lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
     _persistence_lock: threading.RLock = field(default_factory=threading.RLock, repr=False)
@@ -747,6 +748,8 @@ class QuickPingService:
             target.get("_close_confirmed") is False for run in runs for target in run.target_runtime.values()
         ):
             raise RuntimeError("Quick Ping child exit or Raw drain was not confirmed")
+        if any(run._terminal_persistence_unconfirmed for run in runs):
+            raise RuntimeError("Quick Ping terminal persistence was not confirmed")
 
     def _reserve_ips(self, run_id: str, ips: list[str]) -> None:
         with self._reservation_guard:
@@ -777,12 +780,13 @@ class QuickPingService:
         for local in list(self._runs.values()):
             if local._thread is not None and not local._thread.is_alive():
                 confirmed = [ip for ip, runtime in local.target_runtime.items() if runtime.get("_close_confirmed")]
-                if confirmed:
+                if confirmed or local._terminal_persistence_unconfirmed:
                     self._write_manifest(local)
                     self._persist_run(local, event_type="FINALIZE_RETRIED", force=True)
                     for ip in confirmed:
                         self._release_ip(local.run_id, ip)
                         local.target_runtime[ip].pop("_close_confirmed", None)
+                    local._terminal_persistence_unconfirmed = False
         rows = self.repository.quick_ping_reservations()
         interrupted: dict[str, list[str]] = {}
         for row in rows:
@@ -885,6 +889,7 @@ class QuickPingService:
                         self._write_manifest(run)
                         self._persist_run(run, event_type="FAILED", force=True)
                     except Exception as retry_error:
+                        run._terminal_persistence_unconfirmed = True
                         self._storage_error(run.run_id, "QUICK_PING_PERSISTENCE_FAILED", str(retry_error))
 
     def _run_target(self, run: QuickPingRun, target: QuickPingTarget, compressor: _QuickPingCompressionWorker) -> None:
