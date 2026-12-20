@@ -895,14 +895,16 @@ def test_structured_return_preserves_pending_data_and_intervening_device_commit(
         assert names() == {a: "field-change-a", b: "other-writer-b"}
 
 
-@pytest.mark.skipif(os.name != "posix", reason="uses cloud Desktop child Workers for site packages")
 @pytest.mark.parametrize(
     "interruption", [
         "hot", "cold", "missing-task-receipt", "changed-metadata", "undeclared-member",
-        "before-audit-rename", "after-audit-rename", "changed-audit",
+        "before-audit-rename", "after-audit-rename", "changed-audit", "after-audit-rename-service",
     ],
 )
 def test_asset_free_return_can_finish_from_two_committed_databases(tmp_path, monkeypatch, interruption):
+    service_only = interruption == "after-audit-rename-service"
+    if os.name != "posix" and not service_only:
+        pytest.skip("this variant uses cloud Desktop child Workers for site packages")
     import subprocess
     import sys
 
@@ -925,14 +927,26 @@ def test_asset_free_return_can_finish_from_two_committed_databases(tmp_path, mon
         group = _group(host, "TEST devices")
         a = _device(host, "original-a", "198.51.100.81", group)["device_uuid"]
         b = _device(host, "original-b", "198.51.100.82", group)["device_uuid"]
+        def export_fixture(client, paths, output, kind):
+            if not service_only:
+                return _export(client, output, kind)
+            result = SitePackageService(paths).export_site(SITE, output, package_type=kind)
+            assert result["package_type"] == kind and output.is_file()
+            with zipfile.ZipFile(output) as package:
+                return result, json.loads(package.read("manifest.json")), _sha(output)
+
         outbound = host_root / "issued.ncsite"
-        _, issued, _ = _export(host, outbound, "field_collection")
-        _publish(field, _deliver(outbound, field_root / "inbox"))
+        _, issued, _ = export_fixture(host, host_paths, outbound, "field_collection")
+        field_copy = _deliver(outbound, field_root / "inbox")
+        if service_only:
+            assert SitePackageService(field_paths).import_site(field_copy, site_id=SITE)["package_type"] == "field_collection"
+        else:
+            _publish(field, field_copy)
         _switch(field, SITE)
         field_group = next(row["group_id"] for row in _inventory(field_paths, SITE) if row["device_uuid"] == a)
         _device(field, "returned-a", "198.51.100.81", field_group, update_uuid=a)
         returned = field_root / "returned.ncresult"
-        _, manifest, digest = _export(field, returned, "collection_return")
+        _, manifest, digest = export_fixture(field, field_paths, returned, "collection_return")
         assert manifest["file_entries"] == []
         if interruption == "undeclared-member":
             with zipfile.ZipFile(returned, "a") as package:
@@ -986,7 +1000,7 @@ def test_asset_free_return_can_finish_from_two_committed_databases(tmp_path, mon
 
         service = SitePackageService(host_paths)
         with monkeypatch.context() as patch:
-            if interruption in {"before-audit-rename", "after-audit-rename", "changed-audit"}:
+            if interruption in {"before-audit-rename", "after-audit-rename", "changed-audit", "after-audit-rename-service"}:
                 patch.setattr(site_sync.os, "replace", interrupt_audit_replace)
             else:
                 patch.setattr(site_sync.SitePackageStagingLifecycle, "mark_sync_import", pause_after_evidence)
@@ -1041,12 +1055,45 @@ def test_asset_free_return_can_finish_from_two_committed_databases(tmp_path, mon
             else:
                 assert "尚未取得可核对的提交证据" in str(unresolved.value)
         else:
-            recovery = cold.recover_orphaned_staging()
-            assert recovery.status == "PASS"
-            assert recovery.completed_sync_imports == (1 if interruption in {"cold", "after-audit-rename"} else 0)
+            if service_only:
+                journal, = service.staging_lifecycle.sync_import_journal_dir.glob("*.json")
+                journal_data = json.loads(journal.read_bytes())
+                assert journal_data["state"] == "APPLYING"
+                assert journal_data["schema_version"] == (3 if os.name == "posix" and hasattr(os, "O_DIRECTORY") else 2)
+                operation = journal_data["operation_id"]
+                owner = (operation, digest, issued["site_uuid"])
+                databases = {
+                    "devices": host_paths.site_db_path(SITE), "tasks": host_paths.site_tasks_db_path(SITE),
+                }
+                for role, path in databases.items():
+                    with closing(Database(path).connect_readonly()) as connection:
+                        rows = connection.execute(
+                            "SELECT role FROM netconsole_sync_commit_receipt "
+                            "WHERE operation_id=? AND package_sha256=? AND site_uuid=?", owner,
+                        ).fetchall()
+                    assert [tuple(row) for row in rows] == [(role,)]
+                before = {role: _sha(path) for role, path in databases.items()}
+                # Cold recovery in a genuinely fresh interpreter, keeping the Desktop Worker
+                # transport out of scope. Only production services create/read the evidence.
+                output = subprocess.run([
+                    sys.executable, "-c",
+                    "import json, sys; from pathlib import Path; "
+                    "from netconsole.core.paths import PathResolver; "
+                    "from netconsole.services.site_storage import SitePackageService; "
+                    "r = SitePackageService(PathResolver(data_root=Path(sys.argv[1]))).recover_orphaned_staging(); "
+                    "print(json.dumps([r.status, r.completed_sync_imports, r.pending_sync_imports]))",
+                    str(host_paths.data_root),
+                ], check=True, timeout=30, text=True, capture_output=True)
+                assert json.loads(output.stdout.strip().splitlines()[-1]) == ["PASS", 1, 0]
+                assert not journal.exists()
+                assert {role: _sha(path) for role, path in databases.items()} == before
+            else:
+                recovery = cold.recover_orphaned_staging()
+                assert recovery.status == "PASS"
+                assert recovery.completed_sync_imports == (1 if interruption in {"cold", "after-audit-rename"} else 0)
             replay = cold.import_site(import_file, site_id=SITE, return_authority=authority)
             assert replay["idempotent_replay"] is True
-            if interruption == "after-audit-rename":
+            if interruption in {"after-audit-rename", "after-audit-rename-service"}:
                 assert cold.recover_orphaned_staging().completed_sync_imports == 0
                 assert inventory() == expected
                 return
