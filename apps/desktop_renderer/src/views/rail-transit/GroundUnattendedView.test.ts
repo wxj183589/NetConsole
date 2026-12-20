@@ -72,9 +72,8 @@ describe('Ground unattended page', () => {
     expect(source).toContain('辅助数据源异常使系统降级；心跳检测独立运行。')
   })
 
-  it('uses the dedicated API including stop-and-archive and confirmed deletion', () => {
+  it('uses the dedicated API and requires confirmed deletion', () => {
     expect(apiSource).toContain('/api/rail-transit/ground-unattended')
-    expect(apiSource).toContain('/stop-and-archive')
     expect(apiSource).toContain("explicit_confirmation: true")
   })
 

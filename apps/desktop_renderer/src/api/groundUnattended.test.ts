@@ -25,7 +25,34 @@ import {
   listGroundSyslogRecords,
   probeGroundSyslogTransportState,
   submitGroundSyslogDelete,
+  stopAndArchiveGroundRun,
+  stopGroundRun,
 } from './groundUnattended'
+
+describe('ground unattended stop requests', () => {
+  afterEach(() => {
+    vi.clearAllMocks()
+  })
+
+  it('uses distinct stop endpoints and sends explicit site and run scope only when supplied', async () => {
+    const target = { expected_site_id: 'site-A', expected_run_id: 'run-42' }
+    const stopPath = '/api/rail-transit/ground-unattended/stop'
+    const archivePath = '/api/rail-transit/ground-unattended/stop-and-archive'
+    const scopedPost = { method: 'POST', body: JSON.stringify(target) }
+
+    await stopGroundRun(target)
+    await stopAndArchiveGroundRun(target)
+    await stopGroundRun()
+    await stopAndArchiveGroundRun()
+
+    expect(client.apiRequest.mock.calls).toEqual([
+      [stopPath, scopedPost],
+      [archivePath, scopedPost],
+      [stopPath, { method: 'POST' }],
+      [archivePath, { method: 'POST' }],
+    ])
+  })
+})
 
 describe('ground unattended Syslog failure classification', () => {
   afterEach(() => {
