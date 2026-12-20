@@ -3,15 +3,23 @@
 from __future__ import annotations
 
 import os
-from collections.abc import Callable
+import subprocess
+import time
+from collections.abc import Callable, Iterator
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
+from datetime import datetime
+from hashlib import sha256
 from pathlib import Path
-from threading import Event, Lock
+from threading import Event, Lock, Thread, Timer
 from uuid import UUID, uuid4
 
-from netconsole.core.ping.fping_v5_runner import FPING_OUTPUT_LIMIT
-from netconsole.core.runtime_environment import repository_workspace_root, runtime_mode
+from netconsole.core.ping.fping_v5_runner import (
+    FPING_OUTPUT_LIMIT, FpingProcessExitUnconfirmed, _stop_process, _watch_stop_event,
+)
+from netconsole.core.runtime_environment import app_root, is_packaged_runtime, repository_workspace_root, runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
+from netconsole.core.shutdown_manager import shutdown_manager
 from netconsole.core.test_storage import safe_path
 from netconsole.core.v2_collection_engine import (
     Capture,
@@ -23,9 +31,12 @@ from netconsole.core.v2_collection_engine import (
 from netconsole.core.v2_heartbeat_shard_contract import (
     HeartbeatRoster, heartbeat_shard_descriptor, heartbeat_shard_source,
 )
-from netconsole.core.v2_identity_contract import CaptureFormat, StreamKey, TargetRole
+from netconsole.core.v2_identity_contract import CaptureFormat, ObservationKey, StreamKey, TargetRole
 from netconsole.storage.v2_collection_file_raw import FileReceiptSink
 from netconsole.storage.v2_heartbeat_timing_witness import TIMED_HEARTBEAT_SELECTOR, commit_witness
+from netconsole.storage.v2_syslog_test_segment import _require_test
+from netconsole.storage.v2_windows_capture_probe import _Win32
+from netconsole.storage.v2_windows_heartbeat_test_storage import open_private_windows_test_heartbeat
 
 
 UNTIMED_HEARTBEAT_SELECTOR = "fping_combined_output"
@@ -34,6 +45,122 @@ HEARTBEAT_TEST_PAYLOAD_BYTES = 16 * 1024 * 1024
 
 
 HEARTBEAT_RAW_INCOMPLETE = "HEARTBEAT_RAW_INCOMPLETE"
+
+_WINDOWS_LOOPBACK_ROSTER = (("127.0.0.1", "synthetic-mr", "PRIMARY"),)
+# Verified source-worktree Windows 5.5 build and its same-folder Cygwin runtime.
+_WINDOWS_LOOPBACK_ARTIFACTS = {
+    "fping.exe": (224763, "1d9758eb14e99123f5217020cbc19d8ecfd18a5a8afcd727e9b310c6edd53c1e"),
+    "cygwin1.dll": (3167285, "d5562774ec1475bd1dab84c5249b273e60cc53e6aa968981414a4d6a3f8e2bfd"),
+}
+
+
+@contextmanager
+def _pinned_windows_loopback_exe() -> Iterator[Path]:
+    directory = app_root() / "resources" / "tools" / "windows-x64" / "fping"
+    with ExitStack() as pins:
+        native = _Win32()
+        # Walk before probing descendants. No reparse traversal or replacement
+        # of either executable or runtime between verification and child exit.
+        anchor, *descendants = (*reversed(directory.parents), directory)
+        handle, identity = native.open_checked(anchor, pins, directory=True)
+        native._require_local_ntfs(anchor.anchor, handle)
+        for parent in descendants:
+            _, ancestor = native.open_checked(parent, pins, directory=True)
+            if ancestor.volume != identity.volume:
+                raise ValueError("isolated Heartbeat fping directory crosses a volume")
+        for name, (length, digest) in _WINDOWS_LOOPBACK_ARTIFACTS.items():
+            handle, file_id = native.open_checked(directory / name, pins, directory=False, snapshot_reader=True)
+            if file_id.volume != identity.volume or native.snapshot_length(handle, length) != length:
+                raise ValueError("isolated Heartbeat fping artifact identity mismatch")
+            if sha256(native.read_snapshot(handle, length)).hexdigest() != digest:
+                raise ValueError("isolated Heartbeat fping build identity mismatch")
+        yield directory / "fping.exe"
+
+
+def _capture_finite_windows_loopback(persist: Callable[[bytes, str, int], None]) -> None:
+    _require_test()
+    timeout_ms = 1000
+    with _pinned_windows_loopback_exe() as executable:
+        process = subprocess.Popen(
+            [str(executable), "-J", "-D", "-b", "64", "-c", "3", "-p", "150", "-t", str(timeout_ms), "127.0.0.1"],
+            cwd=executable.parent,
+            env={"SystemRoot": os.environ["SystemRoot"], "NETCONSOLE_FPING_HEARTBEAT": "1"},
+            stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            creationflags=subprocess.CREATE_NO_WINDOW,
+        )
+        stop, done = Event(), Event()
+        watchdog = Timer(12, stop.set)
+        watcher = Thread(target=_watch_stop_event, args=(process, stop, done), daemon=True)
+        try:
+            shutdown_manager.register_process(process, "fping-test-loopback", kind="internal_tool",
+                                              shutdown_policy="terminate")
+            watcher.start()
+            watchdog.start()
+            if process.stdout is None:
+                raise HeartbeatRawDrainIncomplete()
+            while line := process.stdout.readline(FPING_OUTPUT_LIMIT + 1):
+                if len(line) > FPING_OUTPUT_LIMIT:
+                    raise HeartbeatRawDrainIncomplete()
+                stamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
+                persist(line, stamp, timeout_ms)
+            if process.wait(timeout=1) != 0:
+                raise HeartbeatRawDrainIncomplete()
+        finally:
+            done.set()
+            watchdog.cancel()
+            if watchdog.ident is not None:
+                watchdog.join()
+            try:
+                if watcher.ident is not None:
+                    watcher.join(timeout=4.5)
+                if watcher.is_alive():
+                    raise FpingProcessExitUnconfirmed("isolated Heartbeat stop is still in progress")
+                try:
+                    _stop_process(process)
+                except Exception as exc:
+                    if process.poll() is None:
+                        raise FpingProcessExitUnconfirmed("isolated Heartbeat exit was not confirmed") from exc
+                if process.poll() is None:
+                    raise FpingProcessExitUnconfirmed("isolated Heartbeat exit was not confirmed")
+                shutdown_manager.unregister_process(process)
+            finally:
+                if process.stdout is not None:
+                    process.stdout.close()
+        if stop.is_set():
+            raise HeartbeatRawDrainIncomplete()
+
+
+def capture_windows_test_heartbeat_loopback(
+    root: Path, stream: StreamKey, *, site_alias: str, roster: HeartbeatRoster,
+) -> int:
+    """Capture a finite real TEST subprocess, not resident/default Heartbeat."""
+    if os.name != "nt" or runtime_mode() is not RuntimeMode.TEST or is_packaged_runtime():
+        raise PermissionError("Windows source TEST only; no product capture authority")
+    if roster != _WINDOWS_LOOPBACK_ROSTER:
+        raise ValueError("isolated Windows Heartbeat permits only its fixed synthetic loopback roster")
+    # This pins the private NTFS handles and verifies the isolated data/root
+    # configuration before any subprocess can start.
+    with open_private_windows_test_heartbeat(root, stream, site_alias=site_alias, roster=roster) as segment:
+        segment.require_empty()
+        count = size = 0
+
+        def persist(line: bytes, stamp: str, launch_timeout_ms: int) -> None:
+            nonlocal count, size
+            if count >= 128 or size + len(line) > 256 * 1024:
+                raise ValueError("finite Heartbeat output exceeded its TEST budget")
+            observed = Received(
+                ObservationKey(stream, count + 1), TIMED_HEARTBEAT_SELECTOR, 1,
+                Capture(line, CaptureFormat.PROCESS_OUTPUT_BYTES, TargetRole.UNKNOWN), time.time_ns(),
+            )
+            segment.confirm_timed(observed, stamp, launch_timeout_ms)
+            count += 1
+            size += len(line)
+
+        _capture_finite_windows_loopback(persist)
+        if not count:
+            raise HeartbeatRawDrainIncomplete()
+        segment.seal(count)
+        return count
 
 
 class HeartbeatRawDrainIncomplete(RuntimeError):

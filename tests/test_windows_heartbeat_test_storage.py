@@ -2,6 +2,7 @@
 
 from contextlib import closing
 import json
+import os
 import sqlite3
 from uuid import UUID
 
@@ -16,6 +17,29 @@ from netconsole.storage.v2_heartbeat_timing_witness import TIMED_HEARTBEAT_SELEC
 
 _ROSTER = (("127.0.0.1", "synthetic-mr", "PRIMARY"),)
 _READ = "2026-12-20T01:02:03.400+08:00"
+
+
+def test_loopback_producer_does_not_accept_desktop_mode(tmp_path, monkeypatch):
+    from netconsole.services.ground_unattended import heartbeat_v2
+
+    def never_open(*args, **kwargs):
+        pytest.fail("non-TEST producer must reject before opening any Windows capture handle")
+
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
+    monkeypatch.setattr(heartbeat_v2, "open_private_windows_test_heartbeat", never_open)
+    stream = StreamKey(str(UUID(int=1)), str(UUID(int=2)), str(UUID(int=3)), str(UUID(int=4)))
+    with pytest.raises(PermissionError, match="source TEST"):
+        heartbeat_v2.capture_windows_test_heartbeat_loopback(tmp_path, stream, site_alias="fixture", roster=_ROSTER)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires Windows native file sharing")
+def test_loopback_pins_its_source_executable_and_runtime_against_write_open():
+    from netconsole.services.ground_unattended import heartbeat_v2
+
+    with heartbeat_v2._pinned_windows_loopback_exe() as executable:
+        for artifact in (executable, executable.with_name("cygwin1.dll")):
+            with pytest.raises(PermissionError), artifact.open("r+b"):
+                pytest.fail("matched fping image must remain protected while capturing")
 
 
 @pytest.fixture
@@ -43,8 +67,11 @@ def _record(stream, sequence, payload):
 def test_exact_local_heartbeat_receipt_and_reopen(fixture_parts):
     raw, raw_path, db, stream = fixture_parts
     segment = _HeartbeatReceiptSegment(raw, db, stream, site_alias="fixture", roster=_ROSTER)
+    segment.require_empty()
     record = _record(stream, 1, b"0.8 ms\r\n")
     assert not segment.confirm_timed(record, _READ, 1000).replayed
+    with pytest.raises(ValueError, match="new generation"):
+        segment.require_empty()
     assert segment.confirm_timed(record, _READ, 1000).replayed
     with pytest.raises(ValueError, match="time conflict"):
         segment.confirm_timed(record, "2026-12-20T01:02:03.401+08:00", 1000)
