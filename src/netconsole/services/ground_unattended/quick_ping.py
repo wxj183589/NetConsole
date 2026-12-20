@@ -1195,6 +1195,14 @@ class QuickPingService:
             "sample": sample.as_dict(),
         }
         with run._lock:
+            # Publish results only after this writer accepts and flushes the
+            # record; this legacy buffer flush is not an fsync receipt.
+            writer.write(payload, sample.ts)
+            current = Path(writer.paths[-1])
+            relative = current.relative_to(self.output_root).as_posix()
+            if relative != run._active_segment_paths.get(target.target_ip):
+                run.segment_paths.append(relative)
+                run._active_segment_paths[target.target_ip] = relative
             run.stats.add(sample)
             run.target_stats[target.target_ip].add(sample)
             try:
@@ -1228,12 +1236,6 @@ class QuickPingService:
             run.recent_samples.append(payload)
             if len(run.recent_samples) > 256:
                 del run.recent_samples[:-256]
-            writer.write(payload, sample.ts)
-            current = Path(writer.paths[-1])
-            relative = current.relative_to(self.output_root).as_posix()
-            if relative != run._active_segment_paths.get(target.target_ip):
-                run.segment_paths.append(relative)
-                run._active_segment_paths[target.target_ip] = relative
         self._persist_run(run)
 
     def _persist_run(self, run: QuickPingRun, *, event_type: str = "", force: bool = False) -> None:

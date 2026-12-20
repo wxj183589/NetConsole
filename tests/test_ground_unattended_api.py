@@ -2424,3 +2424,76 @@ def test_disabled_ground_quick_ping_capability_rejects_start_and_stop(tmp_path, 
         for path in ("/quick-ping", "/quick-ping/mock-run/stop"):
             response = client.post("/api/rail-transit/ground-unattended" + path, json={})
             assert response.status_code == 404
+
+
+def test_quick_ping_write_failure_does_not_publish_ghost_success_after_reopen(tmp_path, monkeypatch):
+    from netconsole.services.ground_unattended.quick_ping import _QuickPingSegmentWriter
+
+    paths = PathResolver(tmp_path / "app", tmp_path / "data")
+    app, service = _start_inert_ground_api(paths, monkeypatch)
+    target = "192.0.2.10"
+    service.base_query = SimpleNamespace(
+        list_mrs=lambda site_id, *, page, page_size: VehicleMrPageDTO(
+            items=[VehicleMrDTO(id="mr-1", name="MR CT", train_id="train-1", train_no="001",
+                                mr_position_code="CT", management_ip=target)] if page == 1 else [],
+            total=1,
+        ),
+    )
+
+    def synthetic_runner(**options):
+        assert options["targets"] == [target]
+        for seq, success in enumerate((False, True), 1):
+            yield FpingV5Sample(
+                ts=f"2026-12-20T10:00:0{seq}+08:00", target=target, seq=seq, ok=success,
+                rtt_ms=17.25 if success else None, timeout_ms=1000, size=64 if success else None,
+                error="" if success else "timeout", backend="test", raw_type="response", raw={"seq": seq},
+            )
+
+    original = _QuickPingSegmentWriter.write
+
+    def synthetic_volume_error(writer, payload, timestamp):
+        if payload["sample"]["seq"] == 2:
+            raise OSError("synthetic second record write denied")
+        return original(writer, payload, timestamp)
+
+    monkeypatch.setattr(service.quick_ping, "runner", synthetic_runner)
+    monkeypatch.setattr(_QuickPingSegmentWriter, "write", synthetic_volume_error)
+    _admit_synthetic_control(service, monkeypatch)
+    base = "/api/rail-transit/ground-unattended/quick-ping"
+
+    def assert_only_written_failure(client, url, repository, *, recent_sequences):
+        detail = client.get(url)
+        assert detail.status_code == 200
+        state = detail.json()
+        assert state["state"] == "FAILED"
+        assert "synthetic second record write denied" in state["error"]
+        assert state["stats"]["received"] == 0 and state["stats"]["lost"] == state["stats"]["sent"] == 1
+        assert state["target_runtime"][target]["current_rtt_ms"] is None
+        target_stats = state["target_stats"][target]
+        assert (target_stats["sent"], target_stats["lost"], target_stats["received"]) == (1, 1, 0)
+        assert not target_stats["last_success_at"]
+        (loss,) = repository.list_ping_loss_intervals(state["run_id"], target_ip=target)
+        assert loss["loss_count"] == loss["sent_count"] == 1 and loss["success_count"] == 0
+        assert not loss["ended_at"] and not loss["recovered_at"]
+        assert [item["sample"]["seq"] for item in state["recent_samples"]] == recent_sequences
+        samples = client.get(f"{url}/samples", params={"target_ip": target})
+        assert samples.status_code == 200
+        assert [(item["sample"]["seq"], item["status"]) for item in samples.json()["items"]] == [(1, "TIMEOUT")]
+
+    with TestClient(app) as client:
+        started = client.post(base, json={"targets": [{
+            "target_ip": target, "mr_id": "mr-1", "mr_role": "CT", "address_role": "PRIMARY",
+        }]})
+        assert started.status_code == 202, started.text
+        run_id = started.json()["run_id"]
+        run = service.quick_ping.status(run_id)
+        assert run is not None and run._thread is not None
+        run._thread.join(timeout=4)
+        assert not run._thread.is_alive(), "synthetic Quick Ping did not finalize"
+        assert_only_written_failure(client, f"{base}/{run_id}", service.repository, recent_sequences=[1])
+
+    reopened, restored_service = _start_inert_ground_api(paths, monkeypatch)
+    with TestClient(reopened) as client:
+        # The reopened owner does not repopulate the in-memory recent tail;
+        # Raw history remains readable independently via the samples route.
+        assert_only_written_failure(client, f"{base}/{run_id}", restored_service.repository, recent_sequences=[])
