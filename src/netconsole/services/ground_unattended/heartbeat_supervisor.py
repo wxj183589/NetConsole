@@ -138,6 +138,7 @@ class HeartbeatSupervisor:
         self._inventory_refresh_at = 0.0
         self._restored = False
         self._fleet_started = False
+        self._terminal_flush_pending = False
         self._runtime_state = "STOPPED"
         self._capture_shutdown_pending = False
         self._capture_raw_incomplete = False
@@ -174,12 +175,14 @@ class HeartbeatSupervisor:
                 if self._thread.is_alive():
                     raise RuntimeError("Heartbeat supervisor did not stop within budget")
                 self._thread = None
-            result = self.fleet_ping.stop()
-            if not result.get("success"):
-                raise RuntimeError(f"Heartbeat workers did not stop: {result}")
-            self._fleet_started = False
-            self._applied_config = None
-            self._quiesce_heartbeat()
+            if not self._terminal_flush_pending:
+                result = self.fleet_ping.stop()
+                if not result.get("success"):
+                    raise RuntimeError(f"Heartbeat workers did not stop: {result}")
+                self._fleet_started = False
+                self._applied_config = None
+                self._terminal_flush_pending = True
+            self._flush_terminal_heartbeat()
             self._runtime_state = "STOPPED"
 
     def _require_capture_admission(self):
@@ -241,7 +244,8 @@ class HeartbeatSupervisor:
         # Serialize with start/close and the tick. A saved enabled=false alone
         # is insufficient: old workers and dirty buffers must already be drained.
         with self._lifecycle_lock, self._operation_lock:
-            if self._runtime_state not in {"DISABLED", "STOPPED"} or self.repository.get_heartbeat_config().enabled:
+            if (self._terminal_flush_pending or self._runtime_state not in {"DISABLED", "STOPPED"}
+                    or self.repository.get_heartbeat_config().enabled):
                 raise ValueError("HEARTBEAT_MONITORING_ACTIVE")
             self.repository.apply_heartbeat_inventory_action(action, expected_revision=expected_revision)
             self._restored = False
@@ -360,6 +364,8 @@ class HeartbeatSupervisor:
                 self.repository, HEARTBEAT_STREAM_ID,
             )
             self._heartbeat_projection_recovered = True
+        if self._terminal_flush_pending:
+            self._flush_terminal_heartbeat()
         if not self._config.enabled:
             if self._fleet_started:
                 result = self.fleet_ping.stop()
@@ -367,7 +373,8 @@ class HeartbeatSupervisor:
                     raise RuntimeError(f"Heartbeat disable pending: {result}")
                 self._fleet_started = False
                 self._applied_config = None
-                self._quiesce_heartbeat()
+                self._terminal_flush_pending = True
+                self._flush_terminal_heartbeat()
             self._runtime_state = "DISABLED"
             return
         if not self._restored:
@@ -1000,6 +1007,10 @@ class HeartbeatSupervisor:
             if not self._heartbeat_event_error.startswith("HEARTBEAT_EVENT_BACKLOG_FULL"):
                 self._heartbeat_event_error = ""
 
+
+    def _flush_terminal_heartbeat(self) -> None:
+        self._quiesce_heartbeat()
+        self._terminal_flush_pending = False
 
     def _quiesce_heartbeat(self) -> None:
         """Reject late samples and persist the terminal heartbeat state."""
