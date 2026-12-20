@@ -601,10 +601,10 @@ def _assert_native_heartbeat_receipt(root):
         assert reader.confirm_timed(item, read_time, 1000).replayed
 
 def _assert_native_quick_ping_receipt(root):
-    import sqlite3
     from contextlib import closing
     from uuid import UUID
 
+    from netconsole.core.database import Database
     from netconsole.core.ping.fping_v5_models import TIMED_OUTPUT_SELECTOR
     from netconsole.core.v2_collection_engine import Capture, Received
     from netconsole.core.v2_identity_contract import CaptureFormat, ObservationKey, StreamKey, TargetRole
@@ -616,7 +616,7 @@ def _assert_native_quick_ping_receipt(root):
     raw = directory / "1.raw"
     raw.touch(exist_ok=False)
     index = directory / "receipts.sqlite3"
-    with closing(sqlite3.connect(index)) as db:
+    with closing(Database(index).connect()) as db:
         assert db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
     stream = StreamKey(*(str(UUID(int=n)) for n in range(20, 24)))
     payload = b"native Quick Ping TEST fixture: 0.6 ms\r\n"
@@ -637,5 +637,5 @@ def _assert_native_quick_ping_receipt(root):
     with pytest.raises(ValueError, match="Raw slot is not new"):
         with open_private_windows_test_quick_ping(root, slot, stream, role=TargetRole.PRIMARY):
             pytest.fail("closed Quick Ping slot was adopted as a writer")
-    with closing(sqlite3.connect(index.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
-        assert db.execute("SELECT sealed_count FROM test_syslog_segment").fetchone() == (1,)
+    with closing(Database(index).connect_readonly()) as db:
+        assert tuple(db.execute("SELECT sealed_count FROM test_syslog_segment").fetchone()) == (1,)

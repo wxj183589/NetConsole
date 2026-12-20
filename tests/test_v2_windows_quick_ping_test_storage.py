@@ -1,11 +1,11 @@
 """Storage-only tests; native handle composition is in test_v2_windows_capture_probe."""
 
 from contextlib import closing, contextmanager
-import sqlite3
 from uuid import UUID
 
 import pytest
 
+from netconsole.core.database import Database
 from netconsole.core.ping.fping_v5_models import TIMED_OUTPUT_SELECTOR
 from netconsole.core.v2_collection_engine import Capture, Received
 from netconsole.core.v2_identity_contract import CaptureFormat, ObservationKey, StreamKey, TargetRole
@@ -45,7 +45,7 @@ def slots(tmp_path, monkeypatch):
     def receipt(root, slot):
         assert (root, slot) == (tmp_path, _SLOT)
         stack.append("index-open")
-        with closing(sqlite3.connect(db_path)) as db:
+        with closing(Database(db_path).connect()) as db:
             db.execute("PRAGMA journal_mode=WAL")
             db.execute("PRAGMA synchronous=FULL")
             yield db
@@ -84,8 +84,8 @@ def test_unfinished_outcome_remains_unsealed_and_writer_cannot_adopt_index(tmp_p
     _, db_path, _ = slots
     with _open(tmp_path):
         pass
-    with closing(sqlite3.connect(db_path)) as db:
-        assert db.execute("SELECT sealed_count FROM test_syslog_segment").fetchone() == (None,)
+    with closing(Database(db_path).connect_readonly()) as db:
+        assert tuple(db.execute("SELECT sealed_count FROM test_syslog_segment").fetchone()) == (None,)
     with pytest.raises(ValueError, match="receipt slot is not new"):
         with _open(tmp_path):
             pytest.fail("used slot was adopted")
