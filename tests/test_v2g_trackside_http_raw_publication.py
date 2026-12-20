@@ -15,7 +15,7 @@ from netconsole.services.trackside_ap_business import TRACKSIDE_AP_BUSINESS_EXPO
 from netconsole.utils.interface_normalize import normalize_interface_name
 from tests.support.job_process_test_support import FakeExportProcessAdapter, FakeLocalProcessAdapter
 from tests.test_trackside_ap_business_export_web import _enable_feature
-from tests.test_v2e_trackside_optical_first_write import SITE, SWITCH_HOST, SWITCH_ID, _SimulatedCli, _client, _setup, collector
+from tests.test_v2e_trackside_optical_first_write import SITE, SWITCH_HOST, SWITCH_ID, _SimulatedCli, _client, _setup
 from tests.test_v2f_typed_trackside_acceptance import current_workbook
 from tests.test_v2g_trackside_publication import _port, _switch_result
 
@@ -24,6 +24,8 @@ from tests.test_v2g_trackside_publication import _port, _switch_result
 def test_trackside_http_update_requires_raw_before_replacing_latest_zero_and_export(tmp_path, monkeypatch):
     paths, db, _ = _setup(tmp_path, monkeypatch, count=1)
     monkeypatch.setattr("netconsole.backend.api.main.find_iperf_tool", lambda *_: None)
+    monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(paths.data_root))
+    monkeypatch.setenv("NETCONSOLE_V2_H3C_SITE_KEY", SITE)
     current_send = _SimulatedCli.send_command
     zero = drop_receipt = False
     zero_reads = []
@@ -37,6 +39,8 @@ def test_trackside_http_update_requires_raw_before_replacing_latest_zero_and_exp
     monkeypatch.setattr(_SimulatedCli, "send_command", read_cli)
     with TemporaryDirectory(prefix="nc-trackside-http-raw-", dir="/tmp") as journal_dir, _client(paths, tmp_path) as client:
         journal = IsolatedH3CJournal(Path(journal_dir))
+        monkeypatch.setenv("NETCONSOLE_V2_H3C_CAPTURE_ROOT", journal_dir)
+        native_bind = IsolatedH3CJournal.bind
         app = client.app
         tasks = app.state.task_service
         process, export = FakeLocalProcessAdapter(tasks), FakeExportProcessAdapter(tasks)
@@ -47,9 +51,10 @@ def test_trackside_http_update_requires_raw_before_replacing_latest_zero_and_exp
                         "capability.trackside_ap.export", "capability.rail_transit.task_control"):
             _enable_feature(app, feature)
 
-        def bind(site, session, device):
+        def bind(owner, site, session, device):
+            assert owner.workspace == Path(journal_dir)
             assert site == SITE and device == SWITCH_ID
-            persist = journal.bind(site, session, device)
+            persist = native_bind(owner, site, session, device)
 
             def commit(observation):
                 if zero and observation.sequence == 4:
@@ -61,7 +66,9 @@ def test_trackside_http_update_requires_raw_before_replacing_latest_zero_and_exp
 
             return commit
 
-        monkeypatch.setattr(collector, "isolated_factory_from_environment", lambda *_: bind)
+        # Keep the real Worker factory and TEST site/DataRoot admission. Only
+        # simulate a sink failure after the approved factory opens its journal.
+        monkeypatch.setattr(IsolatedH3CJournal, "bind", bind)
 
         def submit():
             response = client.post("/api/rail-transit/trackside-ap-business/update",
