@@ -220,12 +220,13 @@ class ConfigLifecycleService:
             diff = compare_config_text(clean_running, clean_saved)
             if check_cancelled is not None:
                 check_cancelled()
-            running_snapshot = self._record_collected_snapshot(device, "running", timestamp, clean_running, relative_raw_log_path)
-            saved_snapshot = self._record_collected_snapshot(device, "saved", timestamp, clean_saved, relative_raw_log_path)
-            diff_snapshot = self._record_collected_snapshot(device, "diff", timestamp, diff.raw_diff, relative_raw_log_path)
+            snapshots = self._record_collected_snapshots(
+                device, timestamp, relative_raw_log_path,
+                [("running", clean_running), ("saved", clean_saved), ("diff", diff.raw_diff)],
+            )
             warning_message = "配置正文裁剪失败，已保留原始输出用于排查" if not (has_complete_config_body(running_output) and has_complete_config_body(saved_output)) else None
             app_logger.log_info("CONFIG_FETCH_SUCCESS", self._detail(device, raw_log_path=raw_log_file))
-            return ConfigOperationResult(True, str(device.device_uuid), timestamp, [running_snapshot, saved_snapshot, diff_snapshot], diff, str(raw_log_file), warning_message=warning_message, command_audit_id=collect_uuid)
+            return ConfigOperationResult(True, str(device.device_uuid), timestamp, snapshots, diff, str(raw_log_file), warning_message=warning_message, command_audit_id=collect_uuid)
         except BackgroundTaskCancelled:
             raise
         except Exception as exc:
@@ -382,17 +383,37 @@ class ConfigLifecycleService:
     def _record_collected_snapshot(
         self, device: Device, snapshot_type: str, timestamp: str, text: str, raw_log_path: str,
     ) -> ConfigSnapshot:
-        latest = self.repository.list_for_device_page(str(device.device_uuid), snapshot_type, limit=1)
-        normalized = clean_h3c_device_text(text)
-        if latest and latest[0].hash == sha256_text(normalized):
-            path = self._safe_managed_file(latest[0].file_path, self._device_config_dir(device))
-            if path is not None:
-                try:
-                    if path.read_text(encoding="utf-8") == normalized:
-                        return latest[0]
-                except (OSError, UnicodeError):
-                    pass
-        return self._write_snapshot(device, snapshot_type, timestamp, normalized, raw_log_path=raw_log_path)
+        return self._record_collected_snapshots(
+            device, timestamp, raw_log_path, [(snapshot_type, text)],
+        )[0]
+
+    def _record_collected_snapshots(
+        self, device: Device, timestamp: str, raw_log_path: str,
+        parts: list[tuple[str, str]],
+    ) -> list[ConfigSnapshot]:
+        selected: list[ConfigSnapshot | None] = []
+        pending: list[ConfigSnapshot] = []
+        for snapshot_type, text in parts:
+            latest = self.repository.list_for_device_page(str(device.device_uuid), snapshot_type, limit=1)
+            normalized = clean_h3c_device_text(text)
+            if latest and latest[0].hash == sha256_text(normalized):
+                path = self._safe_managed_file(latest[0].file_path, self._device_config_dir(device))
+                if path is not None:
+                    try:
+                        if path.read_text(encoding="utf-8") == normalized:
+                            selected.append(latest[0])
+                            continue
+                    except (OSError, UnicodeError):
+                        pass
+            selected.append(None)
+            pending.append(self._stage_snapshot(
+                device, snapshot_type, timestamp, normalized, raw_log_path,
+            ))
+        # Metadata for this collection becomes visible in one transaction or not at all.
+        # Keep Raw and any unreferenced staged files on failure for diagnosis; never
+        # try to undo publication by deleting a snapshot from another request.
+        created = iter(self.repository.create_many(pending))
+        return [snapshot if snapshot is not None else next(created) for snapshot in selected]
 
     def snapshot_version_metadata(self, snapshot: ConfigSnapshot) -> dict[str, object]:
         path = self._safe_managed_file(snapshot.file_path, self.paths.config_center_root(self.site_name))
@@ -409,24 +430,39 @@ class ConfigLifecycleService:
         }
 
     def _write_snapshot(self, device: Device, snapshot_type: str, timestamp: str, text: str, raw_log_path: str | None = None) -> ConfigSnapshot:
+        return self.repository.create(self._stage_snapshot(device, snapshot_type, timestamp, text, raw_log_path))
+
+    def _stage_snapshot(
+        self, device: Device, snapshot_type: str, timestamp: str, text: str,
+        raw_log_path: str | None,
+    ) -> ConfigSnapshot:
         directory = self._device_config_dir(device) / snapshot_type
         directory.mkdir(parents=True, exist_ok=True)
         suffix = "diff" if snapshot_type == "diff" else "txt"
-        path = unique_snapshot_path(directory / f"{timestamp}.{suffix}")
+        base = directory / f"{timestamp}.{suffix}"
         normalized_text = clean_h3c_device_text(text)
-        path.write_text(normalized_text, encoding="utf-8")
-        relative_path = self._relative_to_site(path)
-        return self.repository.create(
-            ConfigSnapshot(
-                id=None,
-                device_id=device.id,
-                device_uuid=str(device.device_uuid),
-                timestamp=timestamp,
-                type=snapshot_type,
-                file_path=relative_path,
-                hash=sha256_text(normalized_text),
-                raw_log_path=raw_log_path,
-            )
+        for _ in range(1000):
+            path = unique_snapshot_path(base)
+            try:
+                file = path.open("x", encoding="utf-8")
+            except FileExistsError:
+                continue
+            with file:
+                file.write(normalized_text)
+                file.flush()
+                os.fsync(file.fileno())
+            break
+        else:
+            raise RuntimeError(f"Cannot allocate unique snapshot path: {base}")
+        return ConfigSnapshot(
+            id=None,
+            device_id=device.id,
+            device_uuid=str(device.device_uuid),
+            timestamp=timestamp,
+            type=snapshot_type,
+            file_path=self._relative_to_site(path),
+            hash=sha256_text(normalized_text),
+            raw_log_path=raw_log_path,
         )
 
     def _snapshot_body_text(self, device: Device, snapshot_type: str, text: str) -> str:

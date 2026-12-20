@@ -201,3 +201,39 @@ def test_ac_summary_does_not_show_unpublished_group_as_current_after_restart(tmp
         independent = client.get("/api/ac-management/summary", params={"site_id": SITE})
         groups = next(ac["ap_groups"] for ac in independent.json()["acs"] if ac["id"] == AC_ID)
         assert groups["status"] == "EMPTY" and groups["groups"] == []
+
+
+def test_malformed_group_sidecar_does_not_break_page_or_refresh(tmp_path, monkeypatch):
+    import json
+
+    paths, db, _ = _setup(tmp_path, monkeypatch, count=1)
+    _run(paths, db, "ac-before-corrupt-projection")
+    sidecar = group_path(paths, SITE, AC_ID)
+    value = json.loads(sidecar.read_bytes())
+    original = value.copy()
+    value.update(status="BAD_STATUS", attempted_at=[], collected_at=42)
+    sidecar.write_text(json.dumps(value), encoding="utf-8")
+
+    def groups(client):
+        response = client.get("/api/ac-management/summary", params={"site_id": SITE})
+        assert response.status_code == 200, response.text
+        return next(ac["ap_groups"] for ac in response.json()["acs"] if ac["id"] == AC_ID)
+
+    with _client(paths, tmp_path) as client:
+        unavailable = groups(client)
+        assert unavailable["status"] == "UNAVAILABLE"
+        assert "待恢复" in unavailable["message"]
+        assert unavailable["groups"] == []
+        # The published AC resources do not depend on the private group sidecar.
+        inventory = client.get("/api/rail-transit/infrastructure/ap-resources", params={
+            "site_id": SITE, "ap_group": "TRACK",
+        })
+        assert inventory.status_code == 200, inventory.text
+        [row] = inventory.json()["items"]
+        assert row["ap_group_name"] == "TRACK"
+        ac = DeviceRepository(db).get_by_uuid(AC_ID)
+        assert ac is not None
+        assert h3c.collect_h3c_fit_ap_resources(ac, SITE, repository=AcRepository(db), paths=paths).success
+        recovered = groups(client)
+        assert [group["name"] for group in recovered["groups"]] == ["TRACK"]
+        assert json.loads(sidecar.read_bytes())["resource_run_uuid"] == original["resource_run_uuid"]

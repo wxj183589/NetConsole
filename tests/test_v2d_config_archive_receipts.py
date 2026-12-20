@@ -22,7 +22,7 @@ def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
-@pytest.mark.parametrize("outcome", ["incomplete", "unrecognized", "empty", "cancel", "storage_error", "repeat"])
+@pytest.mark.parametrize("outcome", ["incomplete", "unrecognized", "empty", "cancel", "storage_error", "publish_saved_error", "repeat"])
 def test_config_fetch_keeps_receipts_and_prior_versions(tmp_path, monkeypatch, outcome):
     paths = PathResolver(app_root=tmp_path, data_root=tmp_path / "isolated")
     site_id = "demo"
@@ -74,6 +74,8 @@ def test_config_fetch_keeps_receipts_and_prior_versions(tmp_path, monkeypatch, o
         assert command == service.SAVED_COMMAND
         if not first and outcome in {"incomplete", "unrecognized", "empty"}:
             return {"incomplete": "#\nvlan 22", "unrecognized": "% command unavailable", "empty": ""}[outcome]
+        if not first and outcome == "publish_saved_error":
+            return "sysname TEST-SW\nvlan 21\nRETURN\n<TEST-SW>"
         # Recognized legacy body beginning without the optional initial delimiter.
         return "sysname TEST-SW\nRETURN\n<TEST-SW>"
 
@@ -97,6 +99,12 @@ def test_config_fetch_keeps_receipts_and_prior_versions(tmp_path, monkeypatch, o
                 raise OSError("synthetic receipt write failure")
             return original_write(self, raw_log_file, device, timestamp, protocol, results, *args, **kwargs)
         monkeypatch.setattr(service.ConfigLifecycleService, "_write_raw_log", fail_on_saved)
+    if outcome == "publish_saved_error":
+        with db.connect() as conn:
+            conn.execute(
+                "CREATE TRIGGER fixture_fail_saved BEFORE INSERT ON config_snapshots "
+                "WHEN NEW.type = 'saved' BEGIN SELECT RAISE(ABORT, 'synthetic publication stop'); END"
+            )
     result = fetch()
     assert result.status == {"repeat": "COMPLETED", "cancel": "CANCELLED"}.get(outcome, "FAILED"), result.error_message
     if outcome in {"incomplete", "unrecognized", "empty"}:
