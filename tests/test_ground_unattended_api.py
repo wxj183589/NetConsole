@@ -500,6 +500,38 @@ def test_ground_history_forwards_filters_and_enforces_page_bounds(tmp_path) -> N
     assert invalid.status_code == 422
 
 
+@pytest.mark.parametrize(
+    ("start_at", "end_at"),
+    [
+        ("20261107T095959+0800", "2026-11-07T10:00:01+0800"),
+        ("2026-11-07T10:00:29+08:00:30", "2026-11-07T10:00:31+08:00:30"),
+    ],
+)
+def test_ground_history_time_filter_returns_real_timeline_event(tmp_path, monkeypatch, start_at, end_at) -> None:
+    paths = PathResolver(tmp_path / "app", tmp_path / "data")
+    app, service = _start_inert_ground_api(paths, monkeypatch)
+    timeline = service.repository
+    for ts, title in (
+        ("2026-11-07T01:59:58Z", "earlier"),
+        ("2026-11-07T02:00:00Z", "in range"),
+        ("2026-11-07T02:00:02Z", "later"),
+    ):
+        timeline.add_event(event_type="FILTER_TIME_TEST", title=title, ts=ts)
+
+    with TestClient(app) as client:
+        response = client.get(
+            "/api/rail-transit/ground-unattended/history",
+            params={
+                "data_type": "timeline", "event_type": "FILTER_TIME_TEST",
+                "start_at": start_at, "end_at": end_at,
+            },
+        )
+    assert response.status_code == 200
+    page = response.json()
+    assert page["total"] == 1
+    assert [row["ts"] for row in page["items"]] == ["2026-11-07T02:00:00Z"]
+
+
 def test_ground_quick_ping_start_only_accepts_current_mr_addresses(tmp_path, monkeypatch) -> None:
     paths = PathResolver(tmp_path / "app", tmp_path / "data")
     app, service = _start_inert_ground_api(paths, monkeypatch)

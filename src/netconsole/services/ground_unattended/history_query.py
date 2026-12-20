@@ -13,7 +13,7 @@ import json
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime
+from datetime import UTC, datetime
 from pathlib import Path
 from threading import BoundedSemaphore
 from time import monotonic
@@ -133,7 +133,7 @@ class GroundHistoryQueryService:
             _INTERACTIVE_READ_SLOTS.release()
 
     @staticmethod
-    def _validate(filters: dict[str, Any]) -> None:
+    def _validate(filters: dict[str, Any]) -> dict[str, Any]:
         if filters["data_type"] and filters["data_type"] not in HISTORY_DATA_TYPES:
             raise GroundHistoryQueryError("GROUND_HISTORY_TYPE_INVALID", "历史数据类型无效")
         if filters["mr_role"] and filters["mr_role"] not in {"CT", "CW"}:
@@ -141,6 +141,7 @@ class GroundHistoryQueryService:
         if filters["sort_order"] not in {"asc", "desc"}:
             raise GroundHistoryQueryError("GROUND_HISTORY_SORT_INVALID", "历史排序必须为 asc 或 desc")
         times = []
+        sql_filters = filters.copy()
         for name in ("start_at", "end_at"):
             value = filters[name]
             if not value:
@@ -150,11 +151,16 @@ class GroundHistoryQueryService:
                 stamp = datetime.fromisoformat(value.replace("Z", "+00:00"))
                 if stamp.tzinfo is None:
                     raise ValueError("timezone required")
-                times.append(stamp)
-            except (ValueError, TypeError) as exc:
+                utc_stamp = stamp.astimezone(UTC)
+                times.append(utc_stamp)
+                # SQLite does not accept every ISO spelling accepted by Python.
+                # Keep the original inputs for cursor binding, not SQL bounds.
+                sql_filters[name] = utc_stamp.isoformat()
+            except (ValueError, TypeError, OverflowError) as exc:
                 raise GroundHistoryQueryError("GROUND_HISTORY_TIME_INVALID", "历史时间范围必须包含时区") from exc
         if all(times) and times[0] > times[1]:
             raise GroundHistoryQueryError("GROUND_HISTORY_TIME_RANGE_INVALID", "历史开始时间不能晚于结束时间")
+        return sql_filters
 
     @staticmethod
     def validate_filters(
@@ -514,7 +520,7 @@ class GroundHistoryQueryService:
         page: int = 1, page_size: int = 100, cursor: str = "", include_total: bool = True,
     ) -> dict[str, Any]:
         filters = {name: value for name, value in locals().items() if name not in {"self", "page", "page_size", "cursor", "include_total"}}
-        self._validate(filters)
+        sql_filters = self._validate(filters)
         page, page_size = max(1, int(page)), max(1, min(500, int(page_size)))
         anchor = self._decode_cursor(cursor, filters=filters, page_size=page_size) if cursor else None
         result: dict[str, Any] = {"items": [], "total": 0, "page": page, "page_size": page_size, "sources": {name: "UNAVAILABLE" for name in HISTORY_DATA_TYPES}, "has_more": False, "next_cursor": ""}
@@ -522,7 +528,7 @@ class GroundHistoryQueryService:
         with self._interactive_snapshot() as conn:
             if conn is None:
                 return result
-            queries, counts, result["sources"] = self._plan(conn, filters, keys_only=True)
+            queries, counts, result["sources"] = self._plan(conn, sql_filters, keys_only=True)
             if include_total and counts:
                 count_parts = [
                     query.replace("SELECT COUNT(*)", "SELECT COUNT(*) AS item_count", 1)
@@ -633,11 +639,11 @@ class GroundHistoryQueryService:
     ) -> Iterator[dict[str, Any]]:
         """Export every matching indexed row in one read snapshot, without page caps."""
         filters = {name: value for name, value in locals().items() if name != "self"}
-        self._validate(filters)
+        sql_filters = self._validate(filters)
         with self._read_snapshot() as conn:
             if conn is None:
                 return
-            queries, _counts, _sources = self._plan(conn, filters)
+            queries, _counts, _sources = self._plan(conn, sql_filters)
             if not queries:
                 return
             sql = " UNION ALL ".join(query for query, _values in queries)

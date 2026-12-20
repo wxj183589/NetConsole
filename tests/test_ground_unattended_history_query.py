@@ -174,6 +174,23 @@ def test_pagination_timezone_and_export_consistent_snapshot(indexed):
     assert actual_ids == expected_ids
 
 
+def test_history_export_and_cursor_share_noncanonical_time_bounds(indexed):
+    path, service = indexed
+    with sqlite3.connect(path) as conn:
+        insert(conn, "events", site_id="demo", run_id="run-1", ts=STAMP, event_type="same-instant")
+    filters = {
+        "data_type": "timeline",
+        "start_at": "20261107T100000+0800",
+        "end_at": "2026-11-07T10:00:30+08:00:30",
+    }
+    canonical = {"data_type": "timeline", "start_at": STAMP, "end_at": STAMP}
+    first = service.query(**filters, page_size=1)
+    assert first["total"] == 2
+    second = service.query(**filters, page_size=1, cursor=first["next_cursor"])
+    assert [*first["items"], *second["items"]] == list(service.iter_export_rows(**filters))
+    assert list(service.iter_export_rows(**filters)) == list(service.iter_export_rows(**canonical))
+
+
 def test_history_page_batches_detail_reads_and_keeps_site_filter(indexed):
     path, service = indexed
     with sqlite3.connect(path) as conn:
@@ -277,6 +294,7 @@ def test_history_query_timeout_releases_snapshot_and_slot(indexed, monkeypatch):
 @pytest.mark.parametrize("filters", [
     {"sort_order": "desc; DROP TABLE events"}, {"data_type": "arbitrary"}, {"mr_role": "mr1"}, {"start_at": "2026-11-07T10:00:00"},
     {"start_at": "2026-11-08T00:00:00Z", "end_at": "2026-11-07T00:00:00Z"},
+    {"start_at": "0001-01-01T00:00:00+01:00"},
 ])
 def test_invalid_filters_fail_before_read(tmp_path, filters):
     with pytest.raises(GroundHistoryQueryError):
