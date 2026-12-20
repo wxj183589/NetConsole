@@ -965,6 +965,7 @@ async function handoffManagedBackend(update: SiteStorageRestartRequest): Promise
   const previousRuntime = currentBackend.getRuntimeInfo()
   const previousRoot = desktopDataRoot
   const previousContext = await readBackendSiteContext(previousRuntime.baseUrl, previousRuntime.apiToken)
+  if (shuttingDown) throw new Error('NetConsole 正在安全退出，无法切换局点')
   if (!previousContext) throw new Error('无法读取 Backend 当前局点，已取消切换')
   const previousSite = previousContext.activeSiteId
   const nextRoot = update.dataRoot ?? previousRoot
