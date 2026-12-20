@@ -654,7 +654,7 @@ def _assert_native_finite_quick_ping(root, active):
     from netconsole.core.database import Database
     from netconsole.services.ground_unattended.quick_ping_v2 import QuickPingOutputScope
 
-    slot = "7" * 64
+    slot = "b" * 64
     directory = root / slot
     directory.mkdir()
     raw = directory / "1.raw"
