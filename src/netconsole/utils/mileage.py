@@ -74,10 +74,6 @@ def normalize_mileage_prefix(value: object) -> str | None:
     return PREFIX_ALIASES.get(compact) or PREFIX_ALIASES.get(text)
 
 
-def format_mileage_k(value: object, direction: str | None = None, prefix: str | None = None) -> str:
-    return format_track_mileage(value, direction=direction, prefix=prefix)
-
-
 def format_track_mileage(
     value: object,
     direction: str | None = None,
