@@ -1,0 +1,2 @@
+# Development tool environment only; never install into the product or packaging venv.
+mcp==2.4.0
