@@ -981,3 +981,72 @@ def test_ready_archive_cold_receipt_retains_active_cleanup_state(legacy, monkeyp
         assert live_dir.is_dir() is cleanup_pending
     finally:
         _close(cold, restarted)
+
+
+@pytest.mark.parametrize("same_operation_scope", [True, False], ids=["verified", "wrong-scope"])
+def test_cold_recovery_keeps_stop_and_archive_raw_gap_reason_without_promoting_partial_raw(
+    legacy, monkeypatch, same_operation_scope,
+):
+    paths, _, repo, supervisor, client = legacy
+    run_id = _start(client, supervisor)["run_id"]
+    _inject(supervisor.syslog_receiver, _FIRST)
+    _wait(lambda: supervisor.syslog_receiver.health_snapshot()["written"] == 1)
+    original_write = runtime.RawStreamWriter.write
+    update = repo.update_operation
+
+    class LostTerminalPublication(RuntimeError):
+        pass
+
+    def reject_second(writer, record, timestamp):
+        if _payload(record) == _SECOND:
+            raise OSError("synthetic Syslog Raw write denied before second record")
+        return original_write(writer, record, timestamp)
+
+    with monkeypatch.context() as hook:
+        hook.setattr(runtime.RawStreamWriter, "write", reject_second)
+        _inject(supervisor.syslog_receiver, _SECOND)
+        _wait(lambda: supervisor.syslog_receiver.health_snapshot()["raw_write_failed_count"] == 1)
+        accepted = client.post(_ROOT + "/stop-and-archive", json={"expected_site_id": _SITE, "expected_run_id": run_id})
+        assert accepted.status_code == 202, accepted.text
+        operation_id = accepted.json()["operation_id"]
+
+        def interrupt_terminal_write(target, **changes):
+            if target == operation_id and changes.get("operation_state") == "FAILED":
+                raise LostTerminalPublication("synthetic interruption before terminal receipt")
+            return update(target, **changes)
+
+        hook.setattr(repo, "update_operation", interrupt_terminal_write)
+        with pytest.raises(LostTerminalPublication):
+            supervisor._tick()
+
+    run = repo.get_run(run_id)
+    assert run["state"] == "COMPLETED" and run["error_code"] == "SYSLOG_RAW_INCOMPLETE"
+    operation = repo.get_operation(operation_id)
+    assert operation["operation_stage"] == "FINALIZING"
+    if not same_operation_scope:
+        # Corrupt only the disposable evidence scope after the real stop path.
+        repo.update_operation(operation_id, result_summary={**operation["result_summary"], "run_id": "unrelated-run"})
+    before = _active_raw(repo, run_id)
+    assert {payload for _, records, _, _ in before.values() for payload in records} == {_FIRST}
+
+    restarted, cold_repo, cold = _legacy_app(paths, monkeypatch)
+    try:
+        cold._recover_on_start()
+        with TestClient(restarted) as cold_client:
+            result = cold_client.get(_ROOT + "/operations/" + operation_id)
+            assert result.status_code == 200, result.text
+            receipt = result.json()
+            assert receipt["operation_state"] == "FAILED"
+            if same_operation_scope:
+                assert receipt["failure_code"] == "SYSLOG_RAW_INCOMPLETE"
+                assert receipt["failure_reason"] == run["error_message"]
+                assert receipt["archive_outcome"] == {"kind": "RAW_INCOMPLETE"}
+            else:
+                assert receipt["failure_code"] == "GROUND_OPERATION_RECOVERY_INCOMPLETE"
+                assert receipt["failure_reason"] != run["error_message"]
+            assert receipt["result_summary"]["ping"] == {"success": True, "state": "RESIDENT"}
+            assert cold_client.get(_ROOT + "/archives").json()["items"] == []
+        assert cold_repo.get_run(run_id) == run and _active_raw(cold_repo, run_id) == before
+        assert not list(paths.ground_unattended_archives_dir(_SITE).glob("*.zip"))
+    finally:
+        _close(cold, restarted)

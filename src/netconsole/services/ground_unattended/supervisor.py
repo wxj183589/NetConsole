@@ -1242,6 +1242,27 @@ class GroundUnattendedSupervisor:
                     and isinstance(stop_failures, list) and not stop_failures
                     and not stop_failure_code and not stop_failure_reason
                 )
+            if (
+                operation_type == "STOP_AND_ARCHIVE" and run and run_state == "COMPLETED"
+                and archive_status != "READY" and operation.get("operation_stage") == "FINALIZING"
+                and result_summary.get("run_id") == run_id and bool(run.get("actual_ended_at"))
+                and isinstance(stop_failures, list)
+            ):
+                # An interrupted terminal operation update must not erase an
+                # exact, already recorded Syslog failure. Require agreement
+                # between the same run's end record and finalization receipt.
+                code, reason = run.get("error_code"), run.get("error_message")
+                if (
+                    type(code) is str and code in {"SYSLOG_RAW_INCOMPLETE", "SYSLOG_PROJECTION_DEFERRED"}
+                    and type(reason) is str and bool(reason.strip())
+                    and any(
+                        isinstance(item, dict) and item.get("component") == "syslog"
+                        and item.get("state") == "FAILED"
+                        and item.get("code") == code and item.get("message") == reason
+                        for item in stop_failures
+                    )
+                ):
+                    stop_failure_code, stop_failure_reason = code, reason
             completed = bool(
                 run and run_state == "COMPLETED"
                 and (stop_proven or (operation_type == "STOP_AND_ARCHIVE" and archive_status == "READY"))
@@ -1283,7 +1304,7 @@ class GroundUnattendedSupervisor:
             elif operation_type == "STOP":
                 reason = stop_failure_reason or "运行已结束，但没有可核验的正常停止回执"
             else:
-                reason = "运行已结束，但停止并归档未形成 READY 归档"
+                reason = stop_failure_reason or "运行已结束，但停止并归档未形成 READY 归档"
             self.repository.update_operation(
                 operation_id,
                 operation_state="FAILED",
