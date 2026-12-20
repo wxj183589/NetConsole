@@ -11,7 +11,8 @@
     "profileNamespace": "NetConsoleV2RcTestInstalledProfile",
     "backendDataNamespace": "NetConsoleV2RcTestInstalledData",
     "nsisGuid": "7ff24682-1b35-451c-a22d-aa38db33f78a",
-    "registrySubkey": "NetConsoleV2RcTestInstalled"
+    "registrySubkey": "NetConsoleV2RcTestInstalled",
+    "backendExecutableName": "NetConsoleV2RcBackendInstalled"
   },
   "portable": {
     "packageName": "netconsole-desktop-v2-rc-portable",
@@ -21,6 +22,7 @@
     "artifactStem": "NetConsoleV2RcTest-x64-portable",
     "profileNamespace": "NetConsoleV2RcTestPortableProfile",
     "backendDataNamespace": "NetConsoleV2RcTestPortableData",
-    "modeMarker": "netconsole-v2-rc-portable.mode"
+    "modeMarker": "netconsole-v2-rc-portable.mode",
+    "backendExecutableName": "NetConsoleV2RcBackendPortable"
   }
 }
