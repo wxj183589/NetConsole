@@ -645,12 +645,26 @@ def test_standard_product_start_health_and_stop_archive_expose_projection_deferr
             assert active["state"] == "RUNNING"
             receiver._PROJECTION_INPUT_BYTES = 300  # Test the byte admission edge before the row limit.
             receiver._PARSER_SPOOL_MAX_BYTES = 1  # First parser spill is deferred to verified raw recovery.
-            for i in range(170):
+            def enqueue(i):
                 payload = (f"<134>%Jul  3 19:19:27:496 2026 FIXTURE WMESH/5/MESH_LINKUP: "
                            f"Mesh link on interface WLAN-Radio1 is up: peer MAC = 0200-0000-{i:04x}, "
                            "peer radio mode = 1, RSSI = -55").encode()
                 receiver._enqueue_tcp_frame(payload, ("192.0.2.40", 1514))
-            _wait(lambda: receiver.health_snapshot()["written"] == 170)
+                return len(payload)
+
+            # Raw completion is not a projection barrier. First establish
+            # backpressure while the commit is still blocked, then fill its queue.
+            for i in range(4):
+                enqueue(i)
+            _wait(lambda: receiver.health_snapshot()["projection_backpressured"])
+            for i in range(4, 170):
+                payload_size = enqueue(i)
+
+            def deferred_after_raw_write():
+                snapshot = receiver.health_snapshot()
+                return snapshot["written"] == 170 and snapshot["projection_deferred_count"] > 0
+
+            _wait(deferred_after_raw_write)
             health = client.get(f"{root}/health")
             assert health.status_code == 200, health.text
             snap = health.json()
@@ -658,7 +672,7 @@ def test_standard_product_start_health_and_stop_archive_expose_projection_deferr
             assert snap["projection_index_state"] == "WRITE_BLOCKED"
             assert snap["projection_defer_reason"] == "SYSLOG_PARSER_SPOOL_LIMIT"
             assert snap["database_pending_count"] < snap["parser_queue_capacity"]
-            assert 300 <= snap["projection_input_bytes"] <= 300 + len(payload)
+            assert 300 <= snap["projection_input_bytes"] <= 300 + payload_size
             assert snap["written"] == 170 and snap["dropped"] == 0
             stop = client.post(f"{root}/stop-and-archive")
             assert stop.status_code == 202, stop.text
