@@ -163,7 +163,7 @@ def test_mesh_raw_export_registration_across_batches(tmp_path: Path, monkeypatch
     _, repository, run_id = _setup_run(tmp_path)
     entry = "realtime/syslog/original.jsonl"
     relative = f"active/2026-07-25/{entry}"
-    original = b'{"raw_bytes_base64":"AP8="}\r\n{"raw_bytes_base64":"AQI="}\n'
+    original = b'{"raw_bytes_base64":"AP8="}\r\n{"raw_bytes_base64":"AQI="}\n{"raw_bytes_base64":"%%%"}\n{"raw_bytes_base64":""}\n'
     if archived:
         source = repository.db_path.parent / "archives" / "source.zip"
         source.parent.mkdir(parents=True, exist_ok=True)
@@ -177,12 +177,12 @@ def test_mesh_raw_export_registration_across_batches(tmp_path: Path, monkeypatch
     repository.upsert_raw_file({
         "file_id": "mesh-file", "run_id": run_id, "data_type": "syslog",
         "relative_path": relative, "archive_status": "ARCHIVED" if archived else "",
-        "status": "CLOSED", "record_count": 2, "start_time": START, "end_time": END,
+        "status": "CLOSED", "record_count": 4, "start_time": START, "end_time": END,
     })
     from netconsole.services.ground_unattended.history_query import GroundHistoryQueryService
 
     rows = [{"event_type": "MESH_LINKUP", "details": {"raw_file_id": "mesh-file", "raw_line_number": line}}
-            for line in (*([2] * 255), 1, 3)]
+            for line in (*([2] * 255), 1, 3, 4, 5)]
     rows[0]["details"]["raw_file_id"] = "unregistered-file"
     monkeypatch.setattr(GroundHistoryQueryService, "iter_export_rows", lambda *_, **__: iter(rows))
     opens = []
@@ -211,13 +211,14 @@ def test_mesh_raw_export_registration_across_batches(tmp_path: Path, monkeypatch
     assert export_ground_history_json(target, {
         "site_id": repository.site_id, "db_path": str(repository.db_path), "raw_records": True,
         "filters": {"run_id": run_id, "data_type": "syslog_parsed"},
-    }) == 257
+    }) == 259
     details = [row["details"] for row in json.loads(target.read_text(encoding="utf-8"))["items"]]
     assert opens == (["mesh-file", "mesh-file"] if archived else [])
     assert run_lookups == ([run_id] if archived else [])
     assert lookups == [("unregistered-file", "mesh-file"), ("mesh-file",)]
-    assert [row["raw_payload_base64"] for row in details] == [None] + ["AQI="] * 254 + ["AP8=", None]
-    assert details[0]["raw_status"] == details[-1]["raw_status"] == "NOT AVAILABLE"
+    assert [row["raw_payload_base64"] for row in details] == [None] + ["AQI="] * 254 + ["AP8=", None, None, None]
+    assert details[0]["raw_status"] == "NOT AVAILABLE"
+    assert [item["raw_status"] for item in details[-4:]] == ["AVAILABLE", "NOT AVAILABLE", "NOT AVAILABLE", "NOT AVAILABLE"]
 
 
 def test_ready_archive_is_queryable_and_mixed_sources_are_deduplicated(

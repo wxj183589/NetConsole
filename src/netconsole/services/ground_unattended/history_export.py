@@ -122,8 +122,13 @@ def _export_rows(payload, should_cancel):
                         if index in numbers:
                             record = json.loads(line)
                             raw = record.get("raw_bytes_base64") if isinstance(record, dict) else None
-                            if isinstance(raw, str):
-                                evidence[(file_id, index)] = raw
+                            if isinstance(raw, str) and raw:
+                                try:
+                                    decoded = base64.b64decode(raw, validate=True)
+                                except ValueError:
+                                    decoded = b""
+                                if decoded:
+                                    evidence[(file_id, index)] = raw
                         if index >= last_line:
                             break
                 finally:
