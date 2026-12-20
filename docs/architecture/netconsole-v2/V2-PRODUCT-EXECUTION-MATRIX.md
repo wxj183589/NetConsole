@@ -9,30 +9,30 @@
 | 阶段 | 模块 / 任务编号 | 状态 | 旧版能力 → V2 实现和测试证据 | Windows | 现场 | 阻塞 → 下一步 | 正式 SHA 或证据定位 |
 | --- | --- | --- | --- | --- | --- | --- | --- |
 | R0 | Git、架构与台账 PC-00 | PARTIAL | 旧版历史保留；单 nc-v2、Git 对象可恢复、ROG 正常快进和独立回读；C15 全 34 行及现有 12 门 | ROG 实际中转；完整 L4 未通过 | 不适用 | 固定 HEAD、父树、证据来源、合同版本；仅补缺证 | [C15](C15-module-migration.md)、[原架构矩阵](V2-ARCHITECTURE-COMPLIANCE-MATRIX.md) |
-| R0 | 数据分层、身份与旧依赖 PC-01 | PARTIAL | 旧 SQLite/文件兼容；Raw/Facts/Derived、Static/Dynamic/Jobs、稳定身份与局点隔离已有底座 | 分项隔离 | 未验 | 核对事实源、兼容读取和所有者；G08 只记退出条件，默认替代未验不得退役 | [原架构矩阵](V2-ARCHITECTURE-COMPLIANCE-MATRIX.md) |
+| R0 | 数据分层、身份与旧依赖 PC-01 | PARTIAL | 旧 SQLite/文件兼容；Raw/Facts/Derived、Static/Dynamic/Jobs、稳定身份与局点隔离已有底座 | 分项隔离 | 未验 | 核对事实源、兼容读取和所有者。F 可逐模块退役已替换的旧运行源码；保留仍有效的历史读取、迁移和数据 | [原架构矩阵](V2-ARCHITECTURE-COMPLIANCE-MATRIX.md) |
 | R1 | Windows Syslog PC-10 / A/W | ISOLATED | 旧 Ground Syslog 仍默认；真实 UDP→私有 NTFS Raw→WAL/FULL 回执，三点进程中断保全。副本核验 0/0/1，拒错代次、摘要、范围；当前 Windows 22 项、Linux 32 项（4 Windows 专项跳过） | ROG 真实隔离；未验原件冷恢复、断电或 Electron 正式装配 | 未验 | 把确认结果接入隔离冷启动只读消费入口；禁止删 WAL、伪封段或提前切默认 | 14ab43d4ac6b892675f3e9e610bed3a0954ff3bb |
 | R1 | Quick Ping PC-11 | ISOLATED | 旧手动采集/历史；真实 worker + 合成 fping 已核进程退出、停机排空和切站拒旧 | 未验真实 Windows fping 整链 | 未验 | 固定真实 fping 的输出/超时/取消和 A→B→A、区分历史与原始帧 | [C15 M11](C15-module-migration.md) |
-| R1 | Heartbeat / 基础采集 PC-12 | ISOLATED | 保留旧驻留路径，隔离分片有 Raw 与回执、GAP 不填零 | 未验全链 | 未验 | 依赖 PC-10/PC-15；调度、身份/重试/故障恢复先取证，不把历史当实时帧 | [C15 M12](C15-module-migration.md) |
-| R1 | 轨旁 AP/AC PC-13 | PARTIAL | 旧交换机/AC/FIT-AP、LLDP/光衰；无规划可用，Vue/XLSX 同序 12 列；显式零/迟到及首次发现有定向证据，AC 旧组不当当前 | 既有杭9/10 各自开发数据隔离对账 336/958 行；不是当前采集或原生 Excel/WPS GUI | 未验 | B 不新增功能；只读分清杭9 12 条缺当前精确 LLDP、杭10 256 条在范围内交换机索引零命中，不据此断定设备故障；后续 V5/V9/ZTE/Excel/WPS 各自取证 | [C15 M07/M09/M23](C15-module-migration.md)、[原架构矩阵](V2-ARCHITECTURE-COMPLIANCE-MATRIX.md) |
+| R1 | Heartbeat / 基础采集 PC-12 | ISOLATED | 保留旧驻留路径；隔离分片有 Raw 与回执、GAP 不填零。终态落盘未确认时禁止假停用或提前重启 | Windows 定向 4/4；整模块 26/29，3 项在同配置正式基线复现，未豁免 | 未验 | 依赖 PC-10/PC-15；调度、身份/重试/故障恢复先取证，不把历史当实时帧 | 37877ef1f94a963c816d4e02ac4954a0ebbf261f；[C15 M12](C15-module-migration.md) |
+| R1 | 轨旁 AP/AC PC-13 | PARTIAL | 旧交换机/AC/FIT-AP、LLDP/光衰；无规划可用，Vue/XLSX 同序 12 列；显式零/迟到及首次发现有定向证据，AC 旧组不当当前 | 既有杭9/10 各自开发数据隔离对账 336/958 行；不是当前采集或原生 Excel/WPS GUI | 未验 | B 已恢复产品研发；普通 Electron 更新光衰仍需把受信 Raw 确认接入登记 Worker。杭9/10 独立保留缺证；V5/V9/ZTE/Excel/WPS 分别取证 | [C15 M07/M09/M23](C15-module-migration.md)、[原架构矩阵](V2-ARCHITECTURE-COMPLIANCE-MATRIX.md) |
 | R1 | 地面无人值守 PC-14 | PARTIAL | 旧实时/停止归档/回放；隔离 HTTP 覆盖目标、重叠、晚到、ZIP、Raw 缺口及只读终态 | 未验全源 Windows 正式链 | 未验 | 依赖 PC-10/11/12/15；普通 STOP 不是 READY，手动 Quick Ping 仍独立，不承诺全源一键归档 | [原架构矩阵 T16](V2-ARCHITECTURE-COMPLIANCE-MATRIX.md) |
 | R1 | 统一采集引擎 PC-15 | PARTIAL | 旧 Ground supervisor 默认；显式 COLLECT_ONLY、STANDARD、回放及切站拒重启局部接入 | 已有 Desktop 后端隔离切站，不是 native 全进程 | 未验 | 单独数据目录、信任源、停止/取消/切站、资源和回退先完整验收；只按业务逐个评估默认 | [C15 M02/M10/M19](C15-module-migration.md) |
 | R2 | 历史时轴 PC-20 | PARTIAL | 旧归档/视窗/导出；D11 精确站/IP、UNKNOWN/GAP，有限丢包上下文有原文证据 | 未验全源/低配 | 未验 | 用同窗同 MR、不同目标做分母/零值/空窗/偏移/截断对账；不把邻近事件当因果 | [D11](D11-ground-archive-target-ping.md)、[D12](D12-ground-loss-bucket-event-context.md) |
-| R2 | MR/MESH 与车辆质量 PC-21 | PARTIAL | 原始切换/MR/MESH 与独立主备；补录保库，明确偏移且无冲突才上轴，同批 AP 标签证据可定位 | 未验工程时钟和原生界面 | 未验 | D 不新增功能；先核同站/同车/同会话/同快照、方向区间证据，未知不猜；完整跨源车辆质量未达 | [G06](G06-archive-vehicle-link-scope.md)、[C15 M15～M18/M34](C15-module-migration.md) |
-| R2 | 多机身份与安全续补 PC-22 / C | BLOCKED | 旧轻量包；FIT-AP 冲突保护和受信回执；原包私有保护候选 POSIX 19 项/Windows 兼容冒烟 12 项。真实合成账本能分辨已删、同ID重用、已提交/回滚的清理，库内 epoch 会随备份复制 | 已有 Windows API 冒烟，不是 POSIX 存储或完整 L4 | 未验 | 完整 L4 未达；删除证据、库实例代次和跨入口协调仍不完整。按下文 PC-22 防放行门处理，缺证不自动补写 | 候选 8861b40988af468d4a5ac6bb27b21330dadb6e44 未推，不能当正式 SHA |
-| R2 | 性能与代码治理 PC-23 | PARTIAL | 旧缓存及代码安全保留；E24 120k/200轮合成读写混合，单 MR 收益但全 MR、批写与盘退化，未启默认；本轮只读统计 1,288 文件、497,817 行 | 同负载低配未验 | 未验 | 固定基线 SHA、等价结果、冷热、读写权重、P50/P95/P99、吞吐、CPU/RSS/磁盘；E03 历史 475,710 行本轮未复算，目标 237,855，还差 259,962。100×和减 50% 都是目标；替代路径验收后才退役 | [E24](E24-ground-event-index-mixed.md)、[E03](E03-product-code-governance.md) |
-| R3 | Windows 制品、安装/升级/回滚 PC-30 | BLOCKED | 旧安装版/绿色版；已有原生构建脚本、分开的 package:full 与 package:portable、包 smoke 契约 | V2 安装、升级、回滚、便携重定位未验 | 不适用 | R1/R2 产品验收后固定同一源码、锁定工具链/安装包和便携包摘要；包 smoke 不代装机/升级 | [构建规范](../../release/BUILD_AND_RELEASE.md)、[Windows 清单](../../release/WINDOWS_SERVER_TEST_CHECKLIST.md) |
+| R2 | MR/MESH 与车辆质量 PC-21 | PARTIAL | 原始切换/MR/MESH 与独立主备；补录保库，明确偏移且无冲突才上轴，同批 AP 标签证据可定位 | 未验工程时钟和原生界面 | 未验 | E 继续历史、回放和真实原文取证；车辆质量建模/评分暂停至有足够现场数据。按同站、同车、同会话、同快照和方向区间核对，未知不猜 | [G06](G06-archive-vehicle-link-scope.md)、[C15 M15～M18/M34](C15-module-migration.md) |
+| R2 | 多机身份与安全续补 PC-22 / C | BLOCKED | G07-A 已有轻量包、身份冲突与受信回执保护；待人工核对的回传已在预检明确提示，结构暂停，仍可仅导入原始数据 | 原生界面 46/46，Linux 冷热回归 2/2；不是完整产品验收 | 未验 | G07-A 基础回传与幂等/人工处理纳入 RC2；G07-B 高级自动补偿、整库/整站自动续接独立延后。按下文防放行门，不自动补写 | b08af7779f4e009fe33aa63b326384ac6a745281；原包候选 8861b409 未推 |
+| R2 | 性能与代码治理 PC-23 | PARTIAL | F 已删除无有效调用的里程包装（−4 行），保留正式格式化及历史兼容；E24 是 120,000 事件、200 台 MR 的合成混合读写，未启默认。正式 37877ef1 同口径 1,289 文件、497,972 行 | 同负载低配未验 | 未验 | 固定同负载、等价结果，分冷热与读写权重，记录 P50/P95/P99、吞吐、CPU/RSS/磁盘。原 475,710 行，净增 22,262；目标 237,855，仍差 260,117。减半与 100× 不是首包门槛 | [E24](E24-ground-event-index-mixed.md)、[E03](E03-product-code-governance.md) |
+| R3 | Windows 制品、安装/升级/回滚 PC-30 | BLOCKED | Windows 构建准备与 RC1 并行；Full Installer 和 Portable 分开生成，现有包装不满足旧版安全共存 | 工具链已就绪；测试版制品、原生安装/卸载及 Portable 重定位未验 | 不适用 | 沿用旧 app ID/HKLM 指针及 Portable 用户配置查找，不可作为共存测试包。先隔离应用身份、两注册表视图、数据和 profile；普通启动与移动后各用合成旧版哨兵验不触碰，再固定同一 SHA 构建；包冒烟不代原生安装 | [构建规范](../../release/BUILD_AND_RELEASE.md)、[安装器数据根](../../../apps/desktop_electron/build/installer-data-root.nsh)、[Portable 数据根](../../../apps/desktop_electron/src/main/portable-data-root.ts) |
 | R3 | Electron 与低配长稳 PC-31 | BLOCKED | 旧 GUI/Backend 生命周期；只具备隔离实机、模拟及包 smoke 的分项路线 | 未验证真实 4C/8GiB、2C/4GiB 和 8/24/72h | 未验 | 依赖 PC-30；测 A→B→A、故障重启、停机资源释放、CPU/RSS/Private Bytes/线程/句柄/磁盘；模拟/强制回收不代正常退出和原生长稳 | [原架构 CH25/T19](V2-ARCHITECTURE-COMPLIANCE-MATRIX.md) |
 | R3 | 真设备、局点长期验收 PC-32 | NOT_STARTED | 杭9/杭10 旧版验收只作历史参考，不代 V2 | 先过固定制品与真实低配 | 无本期新授权，不接现场 | 依赖 PC-30/31 和独立一致性证据；每个授权局点单独留证，故障恢复和长稳通过后才进入正式发布决策 | [杭9](../../release/HZ9_FIELD_COLLECTION_ACCEPTANCE.md)、[杭10](../../release/HZ10_FIELD_COLLECTION_ACCEPTANCE.md) |
 
 ## 依赖图、并发和进入条件
 
-- 主链 PC-00/01 → PC-15 和 PC-10 → PC-11/12/14 → PC-30/31 → PC-32。PC-13 只做读盘点/验证准备；无规划运行与 12 列检验不能代替默认采集变更授权。
-- 历史链：PC-10/11/12 已可靠保存的 Raw → PC-20 → PC-21。PC-22 可独立推进，但依赖 PC-00/01 和完整 L4；PC-23 可先冻结热路径基准和只读规模，退役需通过每个替代业务的验收。
-- 当前调度：主控独占集成与矩阵；A/W 独占 Syslog 取证模块；C 仅合成试验和留存候选；R01-INV（模块/轨旁与地面）、R02-INV（历史与基准）、R03-INV-C（Windows/现场）为实际启动过的独立只读盘点，不改 B/D 功能或共享文件。不把主控/中转或已结束审查重复算作并发功能线。
-- 动态池 3～5 有效执行单元，最多 2 个重型测试/1 个重构建；资源低于 2 GiB 可用内存或 5 GiB 磁盘降载；ROG 忙时停重测，性能测量独占。新任务必须标明 ID、文件所有权、依赖、测试和交付责任；A/W、C 先达门禁再按依赖开放后续研发；不制造无效并发。
+- 主链 PC-00/01 → PC-15 与 PC-10 → PC-11/12/14 → RC1；PC-13/20/22-A 并行准备 RC2。W 的 PC-30 隔离与构建准备立即并行，实际制品仍按 RC 门禁；无规划运行及 12 列证据不能替代现场验证。
+- 历史链：PC-10/11/12 的 Raw → PC-20 历史；PC-21 仅原文证据及回放取证，车辆模型暂缓。PC-22 基础回传与高级自动续补分开，F 的 PC-23 同口径统计及经验证退役不等待整阶段。
+- 分工：A 采集引擎/Syslog，B 轨旁，C 基础回传，D Quick Ping/Heartbeat/无人值守，E 历史及回放，F 按模块退役与精简，W 原生门禁和独立制品；主控保留集成和台账。分工不是实际并发计数，单文件仅一个责任人。
+- 动态池通常维持 4～6 个有效执行单元，最多 2 组重型测试、1 个重构建；资源紧张降载，ROG 忙时暂停重测，性能测量独占。停留在基线失败的单项不阻断其他安全独立任务。
 - 每轮更新实际状态和证据；代码切片经验证后只走 ROG 正常快进并独立回读完整 SHA。未推与候选明确分开。默认、生产和现场保持授权边界，不因平台基线失败放宽门禁。
 
-**文档基线差异**：本台账的 34 个模块 ID、15 个产品任务 ID 和相对文件链接已对账。文档路径门禁与正式父提交均是 19 通过、3 失败；已补本目录 README，仍有两个无关目录缺 README，旧审计/交接命名与其 fixture 顺序问题未动。暂不将文档门禁记为全绿。
+**文档基线差异**：本台账的 34 个模块 ID、15 个产品任务 ID 和相对文件链接已对账。文档路径门禁与正式父提交均是 19 通过、3 失败；AOCI 和 Electron 测试夹具目录 README 后续已由 cc3bd301 补齐，两平台目录门禁各 9/9；旧路径审计不可视为全面 L4 通过。
 
 ## PC-22 恢复的所有权与放行门
 
