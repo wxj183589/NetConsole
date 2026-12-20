@@ -161,6 +161,7 @@ def test_private_windows_capture_checks_same_handle_owner_dacl(tmp_path, monkeyp
 
     _assert_native_writer_receipt_composition(root)
     _assert_native_heartbeat_receipt(root)
+    _assert_native_quick_ping_receipt(root)
     _assert_native_product_receiver(root, active)
     _assert_native_receiver_process_interruption(tmp_path, root, active)
     _assert_crash_snapshot_guard(tmp_path, root, set_fixture_acl)
@@ -598,3 +599,43 @@ def _assert_native_heartbeat_receipt(root):
     with open_private_windows_test_heartbeat(root, stream, site_alias="fixture", roster=roster) as reader:
         assert reader.read_sealed()[0][0] == item
         assert reader.confirm_timed(item, read_time, 1000).replayed
+
+def _assert_native_quick_ping_receipt(root):
+    import sqlite3
+    from contextlib import closing
+    from uuid import UUID
+
+    from netconsole.core.ping.fping_v5_models import TIMED_OUTPUT_SELECTOR
+    from netconsole.core.v2_collection_engine import Capture, Received
+    from netconsole.core.v2_identity_contract import CaptureFormat, ObservationKey, StreamKey, TargetRole
+    from netconsole.storage.v2_windows_quick_ping_test_storage import open_private_windows_test_quick_ping
+
+    slot = "6" * 64
+    directory = root / slot
+    directory.mkdir()
+    raw = directory / "1.raw"
+    raw.touch(exist_ok=False)
+    index = directory / "receipts.sqlite3"
+    with closing(sqlite3.connect(index)) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    stream = StreamKey(*(str(UUID(int=n)) for n in range(20, 24)))
+    payload = b"native Quick Ping TEST fixture: 0.6 ms\r\n"
+    item = Received(ObservationKey(stream, 1), TIMED_OUTPUT_SELECTOR, 1,
+                    Capture(payload, CaptureFormat.PROCESS_OUTPUT_BYTES, TargetRole.PRIMARY), 1)
+    stamp = "2026-12-21T02:10:00.000+08:00"
+    with open_private_windows_test_quick_ping(root, slot, stream, role=TargetRole.PRIMARY) as writer:
+        assert writer.persist(item, stamp, 1000).key == item.key
+        with pytest.raises(OSError) as busy:
+            with open_private_windows_test_quick_ping(root, slot, stream, role=TargetRole.PRIMARY):
+                pytest.fail("a second writer opened the same native Quick Ping slot")
+        assert busy.value.winerror == 32
+        writer.seal(1)
+        (proof,) = writer.replay_sealed()
+        assert proof.capture.received == item
+        assert (proof.received_ts, proof.timeout_ms) == (stamp, 1000)
+    assert raw.read_bytes() == payload
+    with pytest.raises(ValueError, match="Raw slot is not new"):
+        with open_private_windows_test_quick_ping(root, slot, stream, role=TargetRole.PRIMARY):
+            pytest.fail("closed Quick Ping slot was adopted as a writer")
+    with closing(sqlite3.connect(index.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        assert db.execute("SELECT sealed_count FROM test_syslog_segment").fetchone() == (1,)
