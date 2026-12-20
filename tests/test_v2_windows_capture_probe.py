@@ -162,6 +162,7 @@ def test_private_windows_capture_checks_same_handle_owner_dacl(tmp_path, monkeyp
     _assert_native_writer_receipt_composition(root)
     _assert_native_heartbeat_receipt(root)
     _assert_native_quick_ping_receipt(root)
+    _assert_native_finite_quick_ping(root, active)
     _assert_native_product_receiver(root, active)
     _assert_native_receiver_process_interruption(tmp_path, root, active)
     _assert_crash_snapshot_guard(tmp_path, root, set_fixture_acl)
@@ -639,3 +640,47 @@ def _assert_native_quick_ping_receipt(root):
             pytest.fail("closed Quick Ping slot was adopted as a writer")
     with closing(Database(index).connect_readonly()) as db:
         assert tuple(db.execute("SELECT sealed_count FROM test_syslog_segment").fetchone()) == (1,)
+
+def _assert_native_finite_quick_ping(root, active):
+    from contextlib import closing
+    from dataclasses import replace
+    import json
+    from threading import Event
+    from uuid import UUID
+
+    from netconsole.application.rail_transit.v2_windows_local_quick_ping import (
+        capture_preallocated_windows_test_loopback,
+    )
+    from netconsole.core.database import Database
+    from netconsole.services.ground_unattended.quick_ping_v2 import QuickPingOutputScope
+
+    slot = "7" * 64
+    directory = root / slot
+    directory.mkdir()
+    raw = directory / "1.raw"
+    raw.touch(exist_ok=False)
+    index = directory / "receipts.sqlite3"
+    with closing(Database(index).connect()) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    config = active / "config"
+    config.mkdir()
+    (config / "application.json").write_text(
+        '{"current_site":"finite-test","active_site_id":"finite-test"}', encoding="utf-8",
+    )
+    scope = QuickPingOutputScope("finite-test", str(UUID(int=81)), "test-mr", "127.0.0.1", "PRIMARY")
+    site = str(UUID(int=80))
+    with pytest.raises(ValueError, match="active TEST site"):
+        capture_preallocated_windows_test_loopback(
+            root, slot, site, replace(scope, site_alias="other"), Event(),
+        )
+    assert raw.read_bytes() == b""
+    with closing(Database(index).connect_readonly()) as db:
+        assert db.execute("SELECT 1 FROM sqlite_schema LIMIT 1").fetchone() is None
+    proof = capture_preallocated_windows_test_loopback(root, slot, site, scope, Event())
+    assert [x.capture.received.key.sequence for x in proof] == [1, 2, 3, 4]
+    lines = [x.capture.received.capture.payload for x in proof]
+    assert raw.read_bytes() == b"".join(lines)
+    assert [json.loads(line)["resp"]["seq"] for line in lines[:3]] == [0, 1, 2]
+    assert json.loads(lines[-1])["summary"]["rcv"] == 3
+    with pytest.raises(ValueError, match="Raw slot is not new"):
+        capture_preallocated_windows_test_loopback(root, slot, site, scope, Event())
