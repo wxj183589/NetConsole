@@ -98,14 +98,23 @@ def read_ap_groups(
     paths: PathResolver, site: str, ac_id: str,
     records: Iterable[tuple[str, str, str]] = (),
 ) -> tuple[AcApGroupSnapshotDTO, tuple[WlanApGroup, ...]]:
+    snapshot, groups, _ = read_ap_group_view(paths, site, ac_id, records)
+    return snapshot, groups
+
+
+def read_ap_group_view(
+    paths: PathResolver, site: str, ac_id: str,
+    records: Iterable[tuple[str, str, str]] = (),
+) -> tuple[AcApGroupSnapshotDTO, tuple[WlanApGroup, ...], bool]:
+    """Read the scoped projection and whether legacy verbose groups may supply gaps."""
     value = _read(_path(paths, site, ac_id))
     publication = TracksideSwitchPublicationRepository(Database(paths.site_db_path(site)), stream="ac_resources")
     try:
         current_revision = publication.latest_published_revision(site, ac_id)
     except sqlite3.Error:
-        return AcApGroupSnapshotDTO(status="UNAVAILABLE", message="暂无法核对 AC 资源发布状态"), ()
+        return AcApGroupSnapshotDTO(status="UNAVAILABLE", message="暂无法核对 AC 资源发布状态"), (), False
     if _projection_revision(value) != current_revision or not _valid_group_payload(value):
-        return AcApGroupSnapshotDTO(status="UNAVAILABLE", message="当前 AC 资源的分组快照待恢复，请重新刷新"), ()
+        return AcApGroupSnapshotDTO(status="UNAVAILABLE", message="当前 AC 资源的分组快照待恢复，请重新刷新"), (), False
     collections: list[tuple[WlanApGroup, ...]] = []
     parse_error = False
     if value.get("output"):
@@ -135,7 +144,7 @@ def read_ap_groups(
             parse_error = True
     groups = merge_wlan_ap_groups(*collections)
     if not groups and parse_error and value.get("output"):
-        return AcApGroupSnapshotDTO(status="FAILED", message="分组快照无法解析"), ()
+        return AcApGroupSnapshotDTO(status="FAILED", message="分组快照无法解析"), (), False
     by_mac, by_name, names = _membership_index(records)
     return AcApGroupSnapshotDTO(
         status=value.get("status", "UNAVAILABLE"),
@@ -156,7 +165,7 @@ def read_ap_groups(
                 for ap_id in [_resolve_member(member, by_mac, by_name)]
             ],
         ) for item in groups],
-    ), groups
+    ), groups, current_revision is None
 
 
 def group_member_ids(

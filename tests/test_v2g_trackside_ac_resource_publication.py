@@ -134,6 +134,12 @@ def test_ac_summary_does_not_show_unpublished_group_as_current_after_restart(tmp
     assert b"TRACK-BASE" in before
     old_revision = publications.latest_published_revision(SITE, AC_ID)
     assert old_revision is not None
+    old_ap, = AcRepository(db).list_fit_ap_resources(AC_ID)
+    ap_id = str(old_ap["ap_uuid"])
+    AcRepository(db).upsert_fit_ap_detail({
+        "ap_uuid": ap_id, "ac_device_uuid": AC_ID, "ap_group_name": "TRACK-BASE",
+        "software_version": "historical-details-still-readable",
+    })
     group_name = "TRACK-NEW"
 
     class InterruptedBeforeDerivedPublication(BaseException):
@@ -175,6 +181,17 @@ def test_ac_summary_does_not_show_unpublished_group_as_current_after_restart(tmp
         })
         assert filtered.status_code == 200 and filtered.json()["items"] == []
 
+        def independent_ap_groups():
+            listing = client.get("/api/ac-management/aps", params={"site_id": SITE, "ac_id": AC_ID})
+            details = client.get(f"/api/ac-management/aps/{ap_id}", params={"site_id": SITE})
+            assert listing.status_code == details.status_code == 200
+            [listed] = listing.json()["items"]
+            detail = details.json()["detail"]
+            assert listed["id"] == ap_id
+            assert detail["software_version"] == "historical-details-still-readable"
+            return listed.get("ap_group_name", ""), detail.get("ap_group_name") or ""
+
+        assert independent_ap_groups() == ("", "")
         ac = DeviceRepository(db).get_by_uuid(AC_ID)
         assert ac is not None
         refresh = h3c.collect_h3c_fit_ap_resources(ac, SITE, repository=AcRepository(db), paths=paths)
@@ -191,6 +208,7 @@ def test_ac_summary_does_not_show_unpublished_group_as_current_after_restart(tmp
         assert independent.status_code == 200, independent.text
         groups = next(ac["ap_groups"] for ac in independent.json()["acs"] if ac["id"] == AC_ID)
         assert [group["name"] for group in groups["groups"]] == ["TRACK-NEW"]
+        assert independent_ap_groups() == ("TRACK-NEW", "TRACK-NEW")
 
         revision = publications.latest_published_revision(SITE, AC_ID)
         assert revision is not None
@@ -201,6 +219,7 @@ def test_ac_summary_does_not_show_unpublished_group_as_current_after_restart(tmp
         independent = client.get("/api/ac-management/summary", params={"site_id": SITE})
         groups = next(ac["ap_groups"] for ac in independent.json()["acs"] if ac["id"] == AC_ID)
         assert groups["status"] == "EMPTY" and groups["groups"] == []
+        assert independent_ap_groups() == ("", "")
 
 
 def test_malformed_group_sidecar_does_not_break_page_or_refresh(tmp_path, monkeypatch):

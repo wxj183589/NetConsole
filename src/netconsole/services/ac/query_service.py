@@ -21,7 +21,7 @@ from typing import Any, Callable
 from netconsole.core import app_logger
 from netconsole.core.database import Database
 from netconsole.repositories.device_group_repository import DeviceGroupRepository
-from netconsole.services.ac.ap_group_snapshot import group_member_ids, read_ap_groups
+from netconsole.services.ac.ap_group_snapshot import group_member_ids, read_ap_group_view, read_ap_groups
 from netconsole.core.ap_optical_capability import (
     OPTICAL_NOT_APPLICABLE_REASON,
     OPTICAL_NOT_APPLICABLE_STATUS,
@@ -529,7 +529,7 @@ class AcManagementQueryService:
             page_size,
             filter_options=self._ap_filter_options(all_items),
         )
-        memberships = self._ap_group_names(site_id, [record[0] for record in records], page_result.items)
+        memberships, legacy_ac_ids = self._ap_group_names(site_id, [record[0] for record in records], page_result.items)
         page_result = page_result.model_copy(update={"items": [
             item.model_copy(update={
                 "ap_group_name": memberships.get((item.ac_id, item.id), ""),
@@ -537,22 +537,25 @@ class AcManagementQueryService:
             })
             for item in page_result.items
         ]})
-        return self._enrich_ap_page_details(site_id, page_result)
+        return self._enrich_ap_page_details(site_id, page_result, legacy_ac_ids)
 
     def _ap_group_names(
         self, site_id: str, items: list[AcApDTO], page_items: list[AcApDTO],
-    ) -> dict[tuple[str, str], str]:
+    ) -> tuple[dict[tuple[str, str], str], set[str]]:
         names: dict[tuple[str, str], list[str]] = {}
+        legacy_ac_ids: set[str] = set()
         for ac_id in {item.ac_id for item in page_items if item.ac_id}:
             records = [
                 (item.id, item.name, item.mac)
                 for item in items if item.ac_id == ac_id and not item.is_unauthenticated
             ]
-            snapshot, _ = read_ap_groups(self.paths, site_id, ac_id, records)
+            snapshot, _, allow_legacy_group = read_ap_group_view(self.paths, site_id, ac_id, records)
+            if allow_legacy_group:
+                legacy_ac_ids.add(ac_id)
             for group in snapshot.groups:
                 for ap_id in {member.ap_id for member in group.members if member.ap_id}:
                     names.setdefault((ac_id, ap_id), []).append(group.name)
-        return {key: "、".join(groups) for key, groups in names.items()}
+        return {key: "、".join(groups) for key, groups in names.items()}, legacy_ac_ids
 
     @classmethod
     def _matching_radio_keys(
@@ -593,7 +596,9 @@ class AcManagementQueryService:
             if item.id in ids and (not model or item.model.casefold() == model.casefold())
         ]
 
-    def _enrich_ap_page_details(self, site_id: str, page: AcApPageDTO) -> AcApPageDTO:
+    def _enrich_ap_page_details(
+        self, site_id: str, page: AcApPageDTO, legacy_ac_ids: set[str],
+    ) -> AcApPageDTO:
         keys = tuple(sorted({(item.ac_id, item.id) for item in page.items}))
         details = self._ap_detail_page(site_id, keys)
         return page.model_copy(
@@ -602,7 +607,8 @@ class AcManagementQueryService:
                     item.model_copy(
                         update={
                             "ap_group_name": item.ap_group_name or (
-                                "" if item.is_unauthenticated else str(details.get((item.ac_id, item.id), {}).get("ap_group_name") or "")
+                                str(details.get((item.ac_id, item.id), {}).get("ap_group_name") or "")
+                                if item.ac_id in legacy_ac_ids and not item.is_unauthenticated else ""
                             ),
                             "software_version": str(
                                 details.get((item.ac_id, item.id), {}).get("software_version") or ""
@@ -715,7 +721,10 @@ class AcManagementQueryService:
         repository = AcRepository(_ReadonlyDatabase(self._db_path(site_id)))  # type: ignore[arg-type]
         ac_device_uuid = str(raw.get("ac_device_uuid") or "")
         detail = repository.get_fit_ap_detail(item.id, ac_device_uuid) or {}
-        _, groups = read_ap_groups(self.paths, site_id, ac_device_uuid)
+        _, groups, allow_legacy_group = read_ap_group_view(self.paths, site_id, ac_device_uuid)
+        if not allow_legacy_group:
+            # Keep collected details, but a verbose group has no publication generation.
+            detail.pop("ap_group_name", None)
         if groups and not item.is_unauthenticated:
             candidates = [
                 (str(row.get("ap_uuid") or ""), str(row.get("ap_name") or ""), str(row.get("ap_mac") or ""))
