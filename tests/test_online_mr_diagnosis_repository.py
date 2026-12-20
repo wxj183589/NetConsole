@@ -530,7 +530,7 @@ def test_online_mr_diagnosis_repository_preserves_write_query_and_reset_contract
 
 
 def test_online_mr_diagnosis_repository_reads_bounded_identity_shadow_rows(
-    tmp_path: Path,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     db_path = tmp_path / "parsed" / "online_diagnosis.sqlite"
     repository = OnlineMrDiagnosisRepository(db_path)
@@ -571,7 +571,23 @@ def test_online_mr_diagnosis_repository_reads_bounded_identity_shadow_rows(
         ],
     )
 
-    rows = repository.load_identity_shadow_rows(limit=2)
+    native_connect = sqlite3.connect
+    opened = []
+
+    def track(*args, **kwargs):
+        connection = native_connect(*args, **kwargs)
+        opened.append(connection)
+        return connection
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(sqlite3, "connect", track)
+        rows = repository.load_identity_shadow_rows(limit=2)
+    assert len(opened) == 1
+    try:
+        with pytest.raises(sqlite3.ProgrammingError, match="closed database"):
+            opened[0].execute("SELECT 1")
+    finally:
+        opened[0].close()
 
     assert len(rows) == 2
     assert set(rows[0]) == {
