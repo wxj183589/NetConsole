@@ -664,25 +664,30 @@ def _assert_native_finite_quick_ping(root, active):
         assert db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
     config = active / "config"
     config.mkdir()
-    (config / "application.json").write_text(
+    pointer = config / "application.json"
+    pointer.write_text(
         '{"current_site":"finite-test","active_site_id":"finite-test"}', encoding="utf-8",
     )
-    scope = QuickPingOutputScope("finite-test", str(UUID(int=81)), "test-mr", "127.0.0.1", "PRIMARY")
-    site = str(UUID(int=80))
-    pristine_index = index.read_bytes()
-    with pytest.raises(ValueError, match="active TEST site"):
-        capture_preallocated_windows_test_loopback(
-            root, slot, site, replace(scope, site_alias="other"), Event(),
-        )
-    assert raw.read_bytes() == b""
-    assert index.read_bytes() == pristine_index
-    assert not index.with_name(index.name + "-wal").exists()
-    assert not index.with_name(index.name + "-shm").exists()
-    proof = capture_preallocated_windows_test_loopback(root, slot, site, scope, Event())
-    assert [x.capture.received.key.sequence for x in proof] == [1, 2, 3, 4]
-    lines = [x.capture.received.capture.payload for x in proof]
-    assert raw.read_bytes() == b"".join(lines)
-    assert [json.loads(line)["resp"]["seq"] for line in lines[:3]] == [0, 1, 2]
-    assert json.loads(lines[-1])["summary"]["rcv"] == 3
-    with pytest.raises(ValueError, match="Raw slot is not new"):
-        capture_preallocated_windows_test_loopback(root, slot, site, scope, Event())
+    try:
+        scope = QuickPingOutputScope("finite-test", str(UUID(int=81)), "test-mr", "127.0.0.1", "PRIMARY")
+        site = str(UUID(int=80))
+        pristine_index = index.read_bytes()
+        with pytest.raises(ValueError, match="active TEST site"):
+            capture_preallocated_windows_test_loopback(
+                root, slot, site, replace(scope, site_alias="other"), Event(),
+            )
+        assert raw.read_bytes() == b""
+        assert index.read_bytes() == pristine_index
+        assert not index.with_name(index.name + "-wal").exists()
+        assert not index.with_name(index.name + "-shm").exists()
+        proof = capture_preallocated_windows_test_loopback(root, slot, site, scope, Event())
+        assert [x.capture.received.key.sequence for x in proof] == [1, 2, 3, 4]
+        lines = [x.capture.received.capture.payload for x in proof]
+        assert raw.read_bytes() == b"".join(lines)
+        assert [json.loads(line)["resp"]["seq"] for line in lines[:3]] == [0, 1, 2]
+        assert json.loads(lines[-1])["summary"]["rcv"] == 3
+        with pytest.raises(ValueError, match="Raw slot is not new"):
+            capture_preallocated_windows_test_loopback(root, slot, site, scope, Event())
+    finally:
+        pointer.unlink()
+        config.rmdir()
