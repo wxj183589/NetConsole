@@ -1253,7 +1253,11 @@ class GroundUnattendedSupervisor:
                 # between the same run's end record and finalization receipt.
                 code, reason = run.get("error_code"), run.get("error_message")
                 if (
-                    type(code) is str and code in {"SYSLOG_RAW_INCOMPLETE", "SYSLOG_PROJECTION_DEFERRED"}
+                    type(code) is str and code in {
+                        "SYSLOG_RAW_INCOMPLETE",
+                        "SYSLOG_PROJECTION_DEFERRED",
+                        "SYSLOG_INGRESS_RECOVERY_REQUIRED",
+                    }
                     and type(reason) is str and bool(reason.strip())
                     and any(
                         isinstance(item, dict) and item.get("component") == "syslog"

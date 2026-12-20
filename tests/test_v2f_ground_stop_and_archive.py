@@ -984,8 +984,9 @@ def test_ready_archive_cold_receipt_retains_active_cleanup_state(legacy, monkeyp
 
 
 @pytest.mark.parametrize("same_operation_scope", [True, False], ids=["verified", "wrong-scope"])
+@pytest.mark.parametrize("ingress_pending", [False, True], ids=["raw-gap", "ingress-pending"])
 def test_cold_recovery_keeps_stop_and_archive_raw_gap_reason_without_promoting_partial_raw(
-    legacy, monkeypatch, same_operation_scope,
+    legacy, monkeypatch, same_operation_scope, ingress_pending,
 ):
     paths, _, repo, supervisor, client = legacy
     run_id = _start(client, supervisor)["run_id"]
@@ -993,6 +994,8 @@ def test_cold_recovery_keeps_stop_and_archive_raw_gap_reason_without_promoting_p
     _wait(lambda: supervisor.syslog_receiver.health_snapshot()["written"] == 1)
     original_write = runtime.RawStreamWriter.write
     update = repo.update_operation
+    actual_stop = supervisor.syslog_receiver.stop
+    expected_failure = "SYSLOG_INGRESS_RECOVERY_REQUIRED" if ingress_pending else "SYSLOG_RAW_INCOMPLETE"
 
     class LostTerminalPublication(RuntimeError):
         pass
@@ -1002,10 +1005,20 @@ def test_cold_recovery_keeps_stop_and_archive_raw_gap_reason_without_promoting_p
             raise OSError("synthetic Syslog Raw write denied before second record")
         return original_write(writer, record, timestamp)
 
+    def stop_with_pending_ingress(**options):
+        # Inject only at the receiver's stop receipt, after the real stop. This
+        # tests persisted status recovery, not recovery of queued spool bytes.
+        return {**actual_stop(**options), "success": False, "data_complete": False,
+                "alive_thread_names": [], "ingress_spool_bytes": 8,
+                "ingress_spool_state": "RECOVERY_REQUIRED"}
+
     with monkeypatch.context() as hook:
-        hook.setattr(runtime.RawStreamWriter, "write", reject_second)
-        _inject(supervisor.syslog_receiver, _SECOND)
-        _wait(lambda: supervisor.syslog_receiver.health_snapshot()["raw_write_failed_count"] == 1)
+        if ingress_pending:
+            hook.setattr(supervisor.syslog_receiver, "stop", stop_with_pending_ingress)
+        else:
+            hook.setattr(runtime.RawStreamWriter, "write", reject_second)
+            _inject(supervisor.syslog_receiver, _SECOND)
+            _wait(lambda: supervisor.syslog_receiver.health_snapshot()["raw_write_failed_count"] == 1)
         accepted = client.post(_ROOT + "/stop-and-archive", json={"expected_site_id": _SITE, "expected_run_id": run_id})
         assert accepted.status_code == 202, accepted.text
         operation_id = accepted.json()["operation_id"]
@@ -1020,7 +1033,7 @@ def test_cold_recovery_keeps_stop_and_archive_raw_gap_reason_without_promoting_p
             supervisor._tick()
 
     run = repo.get_run(run_id)
-    assert run["state"] == "COMPLETED" and run["error_code"] == "SYSLOG_RAW_INCOMPLETE"
+    assert run["state"] == "COMPLETED" and run["error_code"] == expected_failure
     operation = repo.get_operation(operation_id)
     assert operation["operation_stage"] == "FINALIZING"
     if not same_operation_scope:
@@ -1038,13 +1051,15 @@ def test_cold_recovery_keeps_stop_and_archive_raw_gap_reason_without_promoting_p
             receipt = result.json()
             assert receipt["operation_state"] == "FAILED"
             if same_operation_scope:
-                assert receipt["failure_code"] == "SYSLOG_RAW_INCOMPLETE"
+                assert receipt["failure_code"] == expected_failure
                 assert receipt["failure_reason"] == run["error_message"]
                 assert receipt["archive_outcome"] == {"kind": "RAW_INCOMPLETE"}
             else:
                 assert receipt["failure_code"] == "GROUND_OPERATION_RECOVERY_INCOMPLETE"
                 assert receipt["failure_reason"] != run["error_message"]
             assert receipt["result_summary"]["ping"] == {"success": True, "state": "RESIDENT"}
+            if ingress_pending:
+                assert receipt["result_summary"]["syslog"]["ingress_spool_state"] == "RECOVERY_REQUIRED"
             assert cold_client.get(_ROOT + "/archives").json()["items"] == []
         assert cold_repo.get_run(run_id) == run and _active_raw(cold_repo, run_id) == before
         assert not list(paths.ground_unattended_archives_dir(_SITE).glob("*.zip"))
