@@ -1261,6 +1261,10 @@ class GroundUnattendedSupervisor:
                             "archive_sha256": str(archive.get("sha256") or ""),
                         }
                     )
+                    if operation_type == "STOP_AND_ARCHIVE" and archive_status == "READY":
+                        # Recover the recorded cleanup outcome; do not retry
+                        # deletion or infer it from the archive's READY status.
+                        result_summary["active_cleanup_pending"] = bool(archive.get("active_cleanup_pending"))
                 self.repository.update_operation(
                     operation_id,
                     operation_state="COMPLETED",

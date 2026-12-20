@@ -727,3 +727,64 @@ def test_cold_recovery_between_run_end_and_normal_stop_receipt_keeps_drain_resul
         assert cold_repo.get_run(run_id) == durable_run
     finally:
         _close(cold, restarted)
+
+
+@pytest.mark.parametrize("cleanup_pending", [False, True], ids=["cleaned", "retained"])
+def test_ready_archive_cold_receipt_retains_active_cleanup_state(legacy, monkeypatch, cleanup_pending):
+    paths, _, repo, supervisor, client = legacy
+    run_id = _start(client, supervisor)["run_id"]
+    _inject(supervisor.syslog_receiver, _FIRST)
+    _wait(lambda: supervisor.syslog_receiver.health_snapshot()["written"] == 1)
+    accepted = client.post(
+        _ROOT + "/stop-and-archive", json={"expected_site_id": _SITE, "expected_run_id": run_id}
+    )
+    assert accepted.status_code == 202, accepted.text
+    operation_id = accepted.json()["operation_id"]
+    update = repo.update_operation
+
+    class LostTerminalPublication(RuntimeError):
+        pass
+
+    def interrupt_terminal_write(target, **changes):
+        if target == operation_id and changes.get("operation_state") in {"COMPLETED", "FAILED"}:
+            raise LostTerminalPublication("synthetic process exit before archive receipt")
+        return update(target, **changes)
+
+    def deny_active_cleanup(*_args):
+        raise OSError("synthetic active directory busy")
+
+    with monkeypatch.context() as fault:
+        fault.setattr(repo, "update_operation", interrupt_terminal_write)
+        if cleanup_pending:
+            fault.setattr(supervisor.archive_service, "_safe_remove_active_dir", deny_active_cleanup)
+        with pytest.raises(LostTerminalPublication):
+            supervisor._tick()
+
+    run = repo.get_run(run_id)
+    archive = repo.get_archive_by_run(run_id)
+    assert run["state"] == "COMPLETED"
+    assert repo.get_operation(operation_id)["operation_stage"] == "ARCHIVE_READY"
+    assert archive["archive_status"] == "READY"
+    assert bool(archive["active_cleanup_pending"]) is cleanup_pending
+    artifact = paths.ground_unattended_root(_SITE) / archive["relative_path"]
+    archived = artifact.read_bytes()
+    assert sha256(archived).hexdigest() == archive["sha256"]
+    live_dir = paths.ground_unattended_active_dir(_SITE, run["run_date"])
+    assert live_dir.is_dir() is cleanup_pending
+
+    restarted, cold_repo, cold = _legacy_app(paths, monkeypatch)
+    try:
+        cold._recover_on_start()
+        with TestClient(restarted) as cold_client:
+            lookup = cold_client.get(_ROOT + "/operations/" + operation_id)
+        assert lookup.status_code == 200, lookup.text
+        receipt = lookup.json()
+        assert receipt["operation_state"] == "COMPLETED"
+        assert receipt["archive_outcome"] == {"kind": "READY"}
+        assert receipt["result_summary"]["active_cleanup_pending"] is cleanup_pending
+        assert receipt["result_summary"]["archive_sha256"] == archive["sha256"]
+        assert cold_repo.get_archive_by_run(run_id) == archive
+        assert artifact.read_bytes() == archived
+        assert live_dir.is_dir() is cleanup_pending
+    finally:
+        _close(cold, restarted)
