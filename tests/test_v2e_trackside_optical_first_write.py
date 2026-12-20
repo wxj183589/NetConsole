@@ -25,6 +25,7 @@ from netconsole.repositories.ap_identity_repository import ApIdentityRepository
 from netconsole.repositories.device_fact_repository import DeviceFactRepository
 from netconsole.repositories.device_group_repository import DeviceGroupRepository
 from netconsole.repositories.device_repository import DeviceRepository
+from netconsole.repositories.trackside_switch_publication import TracksideSwitchPublicationRepository
 from netconsole.services import h3c_ac_collect_service as h3c
 from netconsole.services.job_center.job_context import JobContext
 from netconsole.services.job_center.job_registry import get_handler
@@ -359,29 +360,46 @@ def test_wal_readback_while_switch_write_waits_for_external_writer(tmp_path, mon
         monkeypatch.setattr(collector, "collect_h3c_ac_resources", after_external_writer)
     client = _client(paths, tmp_path)
     profile = _Profile(monkeypatch, use_previous_lookup=previous)
-    at_insert = Event()
+    before_begin = Event()
     writer_ready = Event()
     writing = Event()
     finished = Event()
-    statement = "device_optical_retention_meta(key,value)"
+    statement = ("switch_publication_begin", "BEGIN IMMEDIATE")
+    original_finish = TracksideSwitchPublicationRepository.finish
 
-    def position_at_insert():
-        at_insert.set()
+    @wraps(original_finish)
+    def observe_switch_finish(repository, *args, **kwargs):
+        if repository._table != "trackside_switch_publications" or kwargs.get("state") != "published":
+            return original_finish(repository, *args, **kwargs)
+        prior = getattr(profile.local, "stage", None)
+        profile.local.stage = statement[0]
+        try:
+            return original_finish(repository, *args, **kwargs)
+        finally:
+            profile.local.stage = prior
+
+    monkeypatch.setattr(TracksideSwitchPublicationRepository, "finish", observe_switch_finish)
+
+    def position_before_begin():
+        # Pause before the worker gets its transaction. Pausing at an INSERT
+        # inside finish() deadlocks the independent writer against the worker.
+        profile.wait_start.pop(statement)
+        before_begin.set()
         assert writer_ready.wait(5)
         writing.set()
 
-    profile.wait_start["switch_write", statement] = position_at_insert
-    profile.wait_finish["switch_write", statement] = finished
+    profile.wait_start[statement] = position_before_begin
+    profile.wait_finish[statement] = finished
     with ThreadPoolExecutor(max_workers=1) as executor, closing(db.connect()) as writer:
         future = executor.submit(_run, paths, db, "wal-writer-held")
         try:
-            assert at_insert.wait(5)
+            assert before_begin.wait(5)
             assert writer.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
             writer.execute("BEGIN IMMEDIATE")
             writer_ready.set()
             assert writing.wait(5)
             before, = _readback(client)["items"]
-            assert not finished.is_set(), "switch INSERT returned while the independent WAL writer held its lock"
+            assert not finished.is_set(), "switch write transaction began while the independent WAL writer held its lock"
             assert before["switch_optical"]["rx_power"] == ""
             if hold_to_deadline:
                 assert finished.wait(15), "expected the original SQLite busy timeout"
