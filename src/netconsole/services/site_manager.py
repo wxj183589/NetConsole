@@ -2,9 +2,10 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import uuid
 from collections.abc import Callable
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -106,7 +107,14 @@ class SiteManager:
         with self.active_pointer_lock():
             self._set_current_site_reference(site_name, site_id=site_id)
 
-    def _set_current_site_reference(self, site_name: str, *, site_id: str) -> None:
+    def recover_current_site_reference(self, site_name: str, *, site_id: str) -> None:
+        """Switch at authorized cold startup after validating the registered target."""
+        with self.active_pointer_lock():
+            self._set_current_site_reference(site_name, site_id=site_id, allow_unreadable_outgoing=True)
+
+    def _set_current_site_reference(
+        self, site_name: str, *, site_id: str, allow_unreadable_outgoing: bool = False,
+    ) -> None:
         from netconsole.core.database import Database
         from netconsole.repositories.trackside_switch_publication import TracksideSwitchPublicationRepository
 
@@ -142,14 +150,25 @@ class SiteManager:
             return
         # Use the same write boundary as the outgoing site's worker. A worker
         # either publishes before the reference changes or observes revocation.
-        with closing(Database(path).connect()) as conn, conn:
-            conn.execute("BEGIN IMMEDIATE")
+        with ExitStack() as stack:
+            try:
+                conn = stack.enter_context(closing(Database(path).connect()))
+                stack.enter_context(conn)
+                conn.execute("BEGIN IMMEDIATE")
+            except sqlite3.DatabaseError as exc:
+                # A non-SQLite outgoing file cannot publish through this DB.
+                # Never treat a busy, inaccessible, or partially corrupt DB
+                # as equivalent to it, and do not catch publication failures.
+                if not allow_unreadable_outgoing or getattr(exc, "sqlite_errorcode", None) != sqlite3.SQLITE_NOTADB:
+                    raise
+                conn = None
             current = self._load_config()
             if (current.get("current_site"), current.get("active_site_id"), current.get("trackside_site_activation")) != (
                 outgoing, config.get("active_site_id"), config.get("trackside_site_activation"),
             ):
                 raise RuntimeError("Current site changed before the site transition could finish")
-            TracksideSwitchPublicationRepository.invalidate_site_in_transaction(conn, outgoing)
+            if conn is not None:
+                TracksideSwitchPublicationRepository.invalidate_site_in_transaction(conn, outgoing)
             save(current)
 
     def get_current_site(self, *, before_selection: Callable[[str], None] | None = None) -> str:

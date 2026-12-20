@@ -2763,6 +2763,7 @@ def _current_site_name(
     )
     preferred = str(os.environ.get("NETCONSOLE_ACTIVE_SITE_ID") or "").strip()
     if _paths_are_production(paths) or persisted_development:
+        authorized_switch = str(os.environ.get("NETCONSOLE_ACTIVE_SITE_MODE") or "").strip().casefold() == "authorized_switch"
         startup_context = None
         try:
             startup_context = _production_startup_site(paths, preferred or None)
@@ -2776,17 +2777,18 @@ def _current_site_name(
             )
         except ActiveSiteStartupError as exc:
             if (
-                str(os.environ.get("NETCONSOLE_ACTIVE_SITE_MODE") or "").strip().casefold() != "authorized_switch"
+                not authorized_switch
                 and exc.code not in {"ACTIVE_SITE_REGISTRY_INVALID", "ACTIVE_SITE_CONFIG_INVALID"}
             ):
                 exc.recovery_sites = _registered_startup_recovery_sites(
                     paths, failed_site_id=startup_context.site_id if startup_context else None
                 )
             raise
-        SiteManager(paths).set_current_site_reference(
-            startup_context.site_name,
-            site_id=startup_context.site_id,
-        )
+        manager = SiteManager(paths)
+        if preferred and authorized_switch:
+            manager.recover_current_site_reference(startup_context.site_name, site_id=startup_context.site_id)
+        else:
+            manager.set_current_site_reference(startup_context.site_name, site_id=startup_context.site_id)
         return startup_context.site_name
     if preferred:
         try:
