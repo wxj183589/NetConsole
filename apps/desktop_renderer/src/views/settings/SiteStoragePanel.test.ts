@@ -1151,7 +1151,7 @@ describe('SiteStoragePanel independent field return', () => {
     })
     vi.mocked(api.importSite).mockResolvedValue({ task_id: 'return-raw', task_type: 'site_import' })
     vi.mocked(tasks.getTask).mockResolvedValueOnce({ status: 'COMPLETED' } as never)
-    vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
     const wrapper = await openReturn()
     pick(returned)
     await wrapper.get('[data-testid="return-pick-package"]').trigger('click')
@@ -1168,10 +1168,40 @@ describe('SiteStoragePanel independent field return', () => {
     expect(wrapper.get('[data-testid="return-submit"]').attributes('disabled')).toBeUndefined()
     await wrapper.get('[data-testid="return-submit"]').trigger('click')
     await flushPromises()
+    expect(confirm).toHaveBeenCalledExactlyOnceWith(
+      expect.stringContaining('不合并设备资料或 LLDP 历史'),
+      '仅导入已核验的原始数据',
+      expect.objectContaining({ confirmButtonText: '确认仅导入原始数据' }),
+    )
     expect(api.importSite).toHaveBeenCalledExactlyOnceWith({
       package_path: returned, site_id: 'receiver', return_authority: trusted,
       raw_only: true, conflict_resolutions: [],
     })
+  })
+
+  it.each([true, false])('does not submit a scope changed during confirmation (initial raw-only: %s)', async (rawOnly) => {
+    vi.mocked(api.inspectSitePackage).mockResolvedValue(preview())
+    let accept: (value: never) => void = () => undefined
+    vi.spyOn(ElMessageBox, 'confirm').mockImplementationOnce(() => new Promise((resolve) => { accept = resolve }))
+    const warning = vi.spyOn(ElMessage, 'warning')
+    const wrapper = await openReturn()
+    await chooseTarget(wrapper)
+    pick(returned)
+    await wrapper.get('[data-testid="return-pick-package"]').trigger('click')
+    await flushPromises()
+    await enterPin(wrapper)
+    await wrapper.get('[data-testid="return-inspect"]').trigger('click')
+    await flushPromises()
+    const scope = wrapper.get('.raw-only-option input')
+    if (rawOnly) await scope.setValue(true)
+    await wrapper.get('[data-testid="return-submit"]').trigger('click')
+    await flushPromises()
+    await scope.setValue(!rawOnly)
+    accept('confirm' as never)
+    await flushPromises()
+    expect(api.importSite).not.toHaveBeenCalled()
+    expect(warning).toHaveBeenCalledWith('导入范围已更改，请重新确认。')
+    expect(wrapper.get('[data-testid="return-submit"]').attributes('disabled')).toBeUndefined()
   })
 
   it('reports actual LLDP omissions rather than reusing preview counts', async () => {

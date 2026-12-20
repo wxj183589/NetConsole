@@ -925,16 +925,26 @@ async function executeImport(): Promise<void> {
   if (verifiedReturnMode.value && (!protectedReturn || !returnReadyToInspect.value || returnConfirming.value
       || returnPicking.value || returnInspecting.value || !importDialogVisible.value)) return
   const mode = importMode.value
+  const confirmedRawOnly = protectedReturn ? importRawOnly.value : undefined
   if (protectedReturn) {
+    const targetName = registeredReturnTarget.value?.display_name || protectedReturn.target
+    const operation = confirmedRawOnly
+      ? `仅导入原始采集数据到“${targetName}”，不合并设备资料或 LLDP 历史。`
+      : `将回传合并到“${targetName}”。`
     returnConfirming.value = true
     try {
       const accepted = await confirmAction({
-        type: 'WARNING', title: '导入已核验的现场回传',
-        message: `将回传合并到“${registeredReturnTarget.value?.display_name || protectedReturn.target}”。Backend 会重新核验原包和四项独立登记值，不会替换局点或切换当前局点。`,
-        confirmText: '确认导入回传',
+        type: 'WARNING',
+        title: confirmedRawOnly ? '仅导入已核验的原始数据' : '导入已核验的现场回传',
+        message: `${operation} 后端会重新核验原包和四项独立登记值，不会替换局点或切换当前局点。`,
+        confirmText: confirmedRawOnly ? '确认仅导入原始数据' : '确认导入回传',
       })
       if (!accepted || !panelMounted || !importDialogVisible.value || !returnReadyToInspect.value
           || protectedReturn !== verifiedReturnPreview.value || busy.value || importIdentityBlocked.value || structuredRecoveryBlocked.value) return
+      if (confirmedRawOnly !== importRawOnly.value) {
+        ElMessage.warning('导入范围已更改，请重新确认。')
+        return
+      }
     } finally {
       returnConfirming.value = false
     }
@@ -990,7 +1000,7 @@ async function executeImport(): Promise<void> {
       ...(selection.choice === 'manual' ? { manual_value: selection.manualValue } : {}),
     }
   })
-  const submittedRawOnly = importRawOnly.value
+  const submittedRawOnly = confirmedRawOnly ?? importRawOnly.value
   busy.value = true
   try {
     const task = await importSite(protectedReturn ? {
