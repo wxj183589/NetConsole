@@ -490,8 +490,8 @@ def _assert_native_heartbeat_receipt(root):
     from netconsole.core.database import Database
     from netconsole.core.v2_collection_engine import Capture, Received
     from netconsole.core.v2_identity_contract import CaptureFormat, ObservationKey, StreamKey, TargetRole
-    from netconsole.services.ground_unattended.heartbeat_v2 import heartbeat_shard_source
-    from netconsole.services.ground_unattended.windows_heartbeat_test_storage import (
+    from netconsole.core.v2_heartbeat_shard_contract import heartbeat_shard_source
+    from netconsole.storage.v2_windows_heartbeat_test_storage import (
         heartbeat_windows_test_scope,
         open_private_windows_test_heartbeat,
     )

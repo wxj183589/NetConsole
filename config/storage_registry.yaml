@@ -3747,6 +3747,26 @@
       "source_locations": ["src/netconsole/services/site_lifecycle.py", "docs/storage/DATA_LAYOUT.md"]
     },
     {
+      "id": "test.heartbeat.windows_receipt_index",
+      "relative_path": "test-data/NetConsole/_runs/{task_id}/{run_id}/v2-capture/{stream_id}/receipts.sqlite3",
+      "database_name_patterns": ["receipts.sqlite3", "receipts.sqlite3-wal", "receipts.sqlite3-shm"],
+      "owner": "Windows isolated Heartbeat receipt segment",
+      "code_owners": ["storage", "ground-unattended"],
+      "data_type": "STAGING_TEMPORARY",
+      "authority": "confirmed synthetic TEST Heartbeat observations and original host clock evidence only",
+      "producer": ["Windows isolated Heartbeat receipt segment"],
+      "consumers": ["Windows TEST seal and local read-back verification only"],
+      "retention_owner": "isolated TEST run; cleanup only after owner stops and explicit review; preserve interrupted Raw and receipts",
+      "rebuildable": false,
+      "site_package_policy": "exclude",
+      "backup_policy": "no production backup or deployment",
+      "migration_policy": "verify closed sealed TEST generations only; cleanup belongs to reviewed TEST runs; never open unverified WAL sidecars or migrate into the product DataRoot",
+      "schema_version": "isolated Heartbeat segment v1",
+      "allowed_data_classes": ["STAGING_TEMPORARY"],
+      "forbidden_data_classes": ["OPERATIONAL_CURRENT", "HISTORICAL_RAW_FACT", "BACKUP_ROLLBACK"],
+      "source_locations": ["src/netconsole/storage/v2_windows_heartbeat_test_storage.py"]
+    },
+    {
       "id": "test.syslog.segment_receipt_index",
       "relative_path": "test-data/NetConsole/_runs/{task_id}/{run_id}/**/index.db",
       "database_name_patterns": ["index.db", "index.db-wal", "index.db-shm"],

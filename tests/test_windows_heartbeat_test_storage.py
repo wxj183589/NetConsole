@@ -10,8 +10,8 @@ import pytest
 from netconsole.core.database import Database
 from netconsole.core.v2_collection_engine import Capture, Received
 from netconsole.core.v2_identity_contract import CaptureFormat, ObservationKey, StreamKey, TargetRole
-from netconsole.services.ground_unattended.heartbeat_v2 import heartbeat_shard_source
-from netconsole.services.ground_unattended.windows_heartbeat_test_storage import _HeartbeatReceiptSegment
+from netconsole.core.v2_heartbeat_shard_contract import heartbeat_shard_source
+from netconsole.storage.v2_windows_heartbeat_test_storage import _HeartbeatReceiptSegment
 from netconsole.storage.v2_heartbeat_timing_witness import TIMED_HEARTBEAT_SELECTOR
 
 _ROSTER = (("127.0.0.1", "synthetic-mr", "PRIMARY"),)
@@ -66,7 +66,7 @@ def test_raw_sync_precedes_receipt_and_failed_receipt_leaves_unconfirmed_tail(fi
     record = _record(stream, 1, b"confirmed\n")
     segment.confirm_timed(record, _READ, 1000)
     second = _record(stream, 2, b"not confirmed\n")
-    from netconsole.services.ground_unattended import windows_heartbeat_test_storage as module
+    from netconsole.storage import v2_windows_heartbeat_test_storage as module
     fsync = module.os.fsync
     synced = []
 

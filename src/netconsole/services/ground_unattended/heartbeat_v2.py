@@ -2,13 +2,12 @@
 
 from __future__ import annotations
 
-import json
 import os
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Event, Lock
-from uuid import UUID, uuid4, uuid5
+from uuid import UUID, uuid4
 
 from netconsole.core.ping.fping_v5_runner import FPING_OUTPUT_LIMIT
 from netconsole.core.runtime_environment import repository_workspace_root, runtime_mode
@@ -21,34 +20,17 @@ from netconsole.core.v2_collection_engine import (
     Limits,
     Received,
 )
+from netconsole.core.v2_heartbeat_shard_contract import (
+    HeartbeatRoster, heartbeat_shard_descriptor, heartbeat_shard_source,
+)
 from netconsole.core.v2_identity_contract import CaptureFormat, StreamKey, TargetRole
 from netconsole.storage.v2_collection_file_raw import FileReceiptSink
 from netconsole.storage.v2_heartbeat_timing_witness import TIMED_HEARTBEAT_SELECTOR, commit_witness
 
 
-# Sorted, immutable roster: target address, MR identity, PRIMARY/BACKUP/UNKNOWN.
-HeartbeatRoster = tuple[tuple[str, str, str], ...]
-HEARTBEAT_NATIVE_PROFILE = "netconsole.heartbeat.fping_shard.v1"
-HEARTBEAT_TIMED_PROFILE = "netconsole.heartbeat.fping_shard_timed.v1"
 UNTIMED_HEARTBEAT_SELECTOR = "fping_combined_output"
 HEARTBEAT_TEST_RECEIPTS = 4096
 HEARTBEAT_TEST_PAYLOAD_BYTES = 16 * 1024 * 1024
-
-
-def heartbeat_shard_source(site_uuid: str, roster: HeartbeatRoster, *, timed: bool = False) -> str:
-    profile = HEARTBEAT_TIMED_PROFILE if timed else HEARTBEAT_NATIVE_PROFILE
-    role_order = json.dumps([profile, roster], ensure_ascii=True, separators=(",", ":"))
-    return str(uuid5(UUID(site_uuid), role_order))
-
-
-def heartbeat_shard_descriptor(site: str, mode: CollectionMode, roster: HeartbeatRoster, *, timed: bool = False) -> dict:
-    return {
-        "source_profile": HEARTBEAT_TIMED_PROFILE if timed else HEARTBEAT_NATIVE_PROFILE,
-        "site_alias": site,
-        "collection_mode": mode.value,
-        "targets": [{"ip": ip, "mr_id": mr, "address_role": role} for ip, mr, role in roster],
-    }
-
 
 
 HEARTBEAT_RAW_INCOMPLETE = "HEARTBEAT_RAW_INCOMPLETE"

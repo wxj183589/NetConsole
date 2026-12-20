@@ -14,12 +14,8 @@ from typing import BinaryIO, Iterator
 
 from netconsole.core.v2_collection_engine import Capture, CollectionMode, DurableReceipt, Received
 from netconsole.core.v2_identity_contract import CaptureFormat, ObservationKey, RawObject, StreamKey, TargetRole
-from netconsole.services.ground_unattended.heartbeat_v2 import (
-    HEARTBEAT_TEST_PAYLOAD_BYTES,
-    HEARTBEAT_TEST_RECEIPTS,
-    HeartbeatRoster,
-    heartbeat_shard_descriptor,
-    heartbeat_shard_source,
+from netconsole.core.v2_heartbeat_shard_contract import (
+    HeartbeatRoster, heartbeat_shard_descriptor, heartbeat_shard_source,
 )
 from netconsole.storage.v2_collection_file_raw import _wire
 from netconsole.storage.v2_heartbeat_timing_witness import (
@@ -33,6 +29,9 @@ from netconsole.storage.v2_windows_capture_probe import (
     open_private_windows_test_raw,
     open_private_windows_test_receipt_index,
 )
+
+_MAX_SEGMENT = 16 * 1024 * 1024
+_MAX_RECEIPTS = 4096
 
 _META_SQL = (
     "CREATE TABLE heartbeat_segment (id INTEGER PRIMARY KEY CHECK(id=1), "
@@ -75,7 +74,7 @@ class _HeartbeatReceiptSegment:
         if (
             type(stream) is not StreamKey or type(site_alias) is not str or not site_alias.strip()
             or len(site_alias) > 128 or type(roster) is not tuple
-            or not 1 <= len(roster) <= HEARTBEAT_TEST_RECEIPTS
+            or not 1 <= len(roster) <= _MAX_RECEIPTS
             or any(
                 type(row) is not tuple or len(row) != 3
                 or any(type(value) is not str or not 0 < len(value) <= 128 for value in row)
@@ -123,7 +122,7 @@ class _HeartbeatReceiptSegment:
 
     def _size(self) -> int:
         size = os.fstat(self._raw.fileno()).st_size
-        if size > HEARTBEAT_TEST_PAYLOAD_BYTES:
+        if size > _MAX_SEGMENT:
             raise ValueError("Heartbeat Raw exceeds the TEST segment budget")
         return size
 
@@ -137,7 +136,7 @@ class _HeartbeatReceiptSegment:
         if row is None or row[:2] != self._identity:
             raise ValueError("Heartbeat index belongs to another shard")
         if row[2] is not None and (
-            type(row[2]) is not int or not 1 <= row[2] <= HEARTBEAT_TEST_RECEIPTS
+            type(row[2]) is not int or not 1 <= row[2] <= _MAX_RECEIPTS
         ):
             raise ValueError("invalid Heartbeat seal")
         return row[2]
@@ -145,7 +144,7 @@ class _HeartbeatReceiptSegment:
     def _verified_row(self, row: tuple) -> tuple[Received, RawObject]:
         sequence, offset, size, digest, encoded = row
         if (
-            type(sequence) is not int or not 1 <= sequence <= HEARTBEAT_TEST_RECEIPTS
+            type(sequence) is not int or not 1 <= sequence <= _MAX_RECEIPTS
             or type(offset) is not int or type(size) is not int
             or offset < 0 or size <= 0 or offset + size > self._size()
             or type(digest) is not str or len(digest) != 64
@@ -173,7 +172,7 @@ class _HeartbeatReceiptSegment:
         if type(item) is not Received or item.key.stream != self._stream:
             raise ValueError("wrong Heartbeat stream")
         payload = item.capture.payload
-        if not 0 < len(payload) <= HEARTBEAT_TEST_PAYLOAD_BYTES:
+        if not 0 < len(payload) <= _MAX_SEGMENT:
             raise ValueError("invalid Heartbeat Raw length")
         encoded = _encoded(item, host_read_time, launch_timeout_ms)
         obj = RawObject.from_bytes(self._stream.site_id, payload)
@@ -196,7 +195,7 @@ class _HeartbeatReceiptSegment:
                 "SELECT sequence, offset + size FROM heartbeat_receipt ORDER BY sequence DESC LIMIT 1"
             ).fetchone()
             expected, end = (1, 0) if last is None else (last[0] + 1, last[1])
-            if not (sequence == expected <= HEARTBEAT_TEST_RECEIPTS and 0 <= end <= HEARTBEAT_TEST_PAYLOAD_BYTES - len(payload)):
+            if not (sequence == expected <= _MAX_RECEIPTS and 0 <= end <= _MAX_SEGMENT - len(payload)):
                 raise ValueError("non-contiguous or oversized Heartbeat generation")
             if self._size() != end:
                 raise ValueError("unconfirmed Heartbeat Raw tail; preserve for review")
@@ -213,7 +212,7 @@ class _HeartbeatReceiptSegment:
     def _inventory(self, count: int) -> Iterator[tuple[Received, DurableReceipt, bytes]]:
         rows = self._db.execute(
             f"SELECT {_RECEIPT_COLUMNS} FROM heartbeat_receipt ORDER BY sequence LIMIT ?",
-            (HEARTBEAT_TEST_RECEIPTS + 1,),
+            (_MAX_RECEIPTS + 1,),
         )
         end, seen = 0, 0
         for seen, row in enumerate(rows, 1):
@@ -226,7 +225,7 @@ class _HeartbeatReceiptSegment:
             raise ValueError("unconfirmed Heartbeat Raw tail or count mismatch; preserve for review")
 
     def seal(self, expected_count: int) -> None:
-        if type(expected_count) is not int or not 1 <= expected_count <= HEARTBEAT_TEST_RECEIPTS:
+        if type(expected_count) is not int or not 1 <= expected_count <= _MAX_RECEIPTS:
             raise ValueError("explicit completed Heartbeat record count required")
         with self._transaction():
             sealed = self._seal_count()
