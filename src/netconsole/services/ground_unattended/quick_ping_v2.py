@@ -63,12 +63,29 @@ class QuickPingV2Output:
             raise PermissionError("Quick Ping site binding mismatch")
         _guard_workspace(output_root)
 
-    def bind(self, scope: QuickPingOutputScope) -> Callable[..., None]:
+    def _scope_identity(self, scope: QuickPingOutputScope) -> tuple[str, str, str]:
         if scope.site_alias != self.site_alias:
             raise PermissionError("Quick Ping site binding mismatch")
-        role = TargetRole(scope.address_role)
         source = quick_ping_source_id(self.site_uuid, scope)
-        stream = StreamKey(self.site_uuid, source, str(UUID(scope.run_id.removeprefix("quick-ping-"))), str(uuid4()))
+        return self.site_uuid, source, str(UUID(scope.run_id.removeprefix("quick-ping-")))
+
+    def prepare_stream(self, scope: QuickPingOutputScope) -> StreamKey:
+        """Allocate one generation before acquisition; do not open the sink."""
+        return StreamKey(*self._scope_identity(scope), str(uuid4()))
+
+    def bind(
+        self, scope: QuickPingOutputScope, *, admitted_stream: StreamKey | None = None,
+    ) -> Callable[..., None]:
+        identity = self._scope_identity(scope)
+        if admitted_stream is None:
+            stream = StreamKey(*identity, str(uuid4()))
+        elif type(admitted_stream) is StreamKey and (
+            admitted_stream.site_id, admitted_stream.source_id, admitted_stream.session_id
+        ) == identity:
+            stream = admitted_stream
+        else:
+            raise PermissionError("Quick Ping stream binding mismatch")
+        role = TargetRole(scope.address_role)
         sequence = 0
         # Upstream already owns a complete bounded record when it calls us.
         # User cancellation may suppress later parsing, not this one write.

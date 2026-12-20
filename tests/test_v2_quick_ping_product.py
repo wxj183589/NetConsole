@@ -2,6 +2,7 @@
 import io
 import os
 import tempfile
+from dataclasses import replace
 from pathlib import Path
 import threading
 from types import SimpleNamespace
@@ -14,7 +15,7 @@ import netconsole.core.ping.fping_v5_runner as runner
 from netconsole.core.v2_collection_engine import CollectionMode, DurableReceipt
 from netconsole.core.v2_identity_contract import RawObject
 import netconsole.services.ground_unattended.quick_ping as qp
-from netconsole.services.ground_unattended.quick_ping_v2 import QuickPingV2Output
+from netconsole.services.ground_unattended.quick_ping_v2 import QuickPingOutputScope, QuickPingV2Output
 
 SITE = str(UUID(int=41))
 
@@ -97,7 +98,22 @@ def test_product_task_fsync_before_parse_preserves_two_address_streams(isolated,
             assert any(path.read_bytes().decode("utf-8", "replace") == line for path, _, _ in saved.values())
         return parse(line, *args)
     monkeypatch.setattr(runner, "parse_fping_v5_json_line", checked_parse)
-    service = qp.QuickPingService(site_id="hz-test", output_root=isolated,
+    admitted = {}
+    original_prepare = QuickPingV2Output.prepare_stream
+
+    def prepare(output, scope):
+        assert not processes and not saved
+        admitted[scope.target_ip] = original_prepare(output, scope)
+        return admitted[scope.target_ip]
+
+    def resolve(name, _paths):
+        assert name == "fping" and set(admitted) == {primary, backup}
+        assert not processes
+        return SimpleNamespace(effective_path=isolated / "NEVER_EXECUTED")
+
+    monkeypatch.setattr(QuickPingV2Output, "prepare_stream", prepare)
+    monkeypatch.setattr(qp, "resolve_network_tool", resolve)
+    service = qp.QuickPingService(site_id="hz-test", output_root=isolated, paths=SimpleNamespace(),
                                   v2_output=QuickPingV2Output("hz-test", SITE, persist, mode))
     targets = [qp.QuickPingTarget(primary, mr_id="mr-123"), qp.QuickPingTarget(backup, mr_id="mr-123", address_role="BACKUP")]
     run = run_targets(service, targets)
@@ -114,7 +130,7 @@ def test_product_task_fsync_before_parse_preserves_two_address_streams(isolated,
         path, first, scope = saved[ip, 1]
         assert path.read_bytes() == rows[ip][0] and saved[ip, 2][0].read_bytes() == rows[ip][1]
         assert scope.run_id == run.run_id and scope.mr_id == target.mr_id
-        assert first.key.stream == saved[ip, 2][1].key.stream
+        assert first.key.stream == saved[ip, 2][1].key.stream == admitted[ip]
         ids.append(first.key.stream.source_id)
     assert ids[0] != ids[1]
 
@@ -280,3 +296,14 @@ def test_parser_failure_keeps_last_acknowledged_record(isolated, monkeypatch):
     assert (isolated / "ack-2").read_bytes() == b"second\n"
     assert not (isolated / "ack-3").exists()
     assert run.target_runtime[ip]["raw_persisted"] == run.target_runtime[ip]["raw_received"] == 2
+
+
+
+@pytest.mark.parametrize("field", ["site_id", "source_id", "session_id"])
+def test_v2_binding_rejects_a_foreign_preallocated_stream(field):
+    scope = QuickPingOutputScope("hz-test", "quick-ping-" + UUID(int=12).hex, "test-mr", "127.0.0.1", "PRIMARY")
+    output = QuickPingV2Output("hz-test", SITE, lambda *_: pytest.fail("foreign stream reached the sink"))
+    stream = output.prepare_stream(scope)
+
+    with pytest.raises(PermissionError, match="stream binding mismatch"):
+        output.bind(scope, admitted_stream=replace(stream, **{field: str(UUID(int=77))}))

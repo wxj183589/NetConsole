@@ -22,7 +22,8 @@ from collections import deque
 from dataclasses import dataclass, field
 from datetime import date, datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Callable, Iterator
+from types import MappingProxyType
+from typing import Any, Callable, Iterator, Mapping
 
 from netconsole.services.ground_unattended.byte_digest import file_sha256 as _file_sha256
 from netconsole.core.ping.fping_v5_models import FpingV5Sample
@@ -30,6 +31,7 @@ from netconsole.core.ping.fping_v5_runner import (
     FpingOutputError, FpingProcessExitUnconfirmed, run_fping_v5_json,
 )
 from netconsole.core.v2_collection_engine import CollectionMode
+from netconsole.core.v2_identity_contract import StreamKey
 from netconsole.services.ground_unattended.quick_ping_v2 import QuickPingOutputScope, QuickPingV2Output
 from netconsole.core.paths import PathResolver
 from netconsole.core.startup_detailed_profile import startup_profile
@@ -304,6 +306,7 @@ class QuickPingRun:
     _loss_trackers: dict[str, PingLossTracker] = field(default_factory=dict, repr=False)
     _pending_loss_events: list[dict[str, Any]] = field(default_factory=list, repr=False)
     _fping_path: Path | None = field(default=None, repr=False)
+    _v2_streams: Mapping[str, StreamKey] = field(default_factory=dict, repr=False)
 
     def as_dict(self) -> dict[str, Any]:
         with self._lock:
@@ -419,6 +422,16 @@ class QuickPingService:
             datetime.strptime(date_value, "%Y-%m-%d")
         except ValueError as exc:
             raise QuickPingError("QUICK_PING_RUN_DATE_INVALID", "run_date 必须为 YYYY-MM-DD") from exc
+        v2_run_id: str | None = None
+        v2_streams: Mapping[str, StreamKey] = {}
+        if self.v2_output is not None:
+            v2_run_id = f"quick-ping-{uuid.uuid4().hex}"
+            v2_streams = MappingProxyType({
+                target.target_ip: self.v2_output.prepare_stream(
+                    QuickPingOutputScope(self.site_id, v2_run_id, target.mr_id, target.target_ip, target.address_role)
+                )
+                for target in normalized
+            })
         fping_path: Path | None = None
         if self.runner is run_fping_v5_json and self.paths is not None:
             resolution = resolve_network_tool("fping", self.paths)
@@ -439,7 +452,7 @@ class QuickPingService:
             active = len(active_runs)
             if active >= self.max_active_runs:
                 raise QuickPingError("QUICK_PING_ACTIVE_LIMIT", "快速 Ping 活动任务数已达到上限", status_code=409)
-            run_id = f"quick-ping-{uuid.uuid4().hex}"
+            run_id = v2_run_id or f"quick-ping-{uuid.uuid4().hex}"
             self._reserve_ips(run_id, [target.target_ip for target in normalized])
             run = QuickPingRun(
                 run_id=run_id,
@@ -448,6 +461,7 @@ class QuickPingService:
                 targets=tuple(normalized),
                 config=config,
                 _fping_path=fping_path,
+                _v2_streams=v2_streams,
                 started_at=_now(),
                 target_stats={target.target_ip: QuickPingStats() for target in normalized},
                 target_runtime={target.target_ip: {"state": "QUEUED", "started_at": "", "ended_at": "", "error": ""} for target in normalized},
@@ -915,7 +929,10 @@ class QuickPingService:
             if self.v2_output is not None:
                 output = self.v2_output
                 output.guard(run.site_id, self.output_root)
-                commit = output.bind(QuickPingOutputScope(run.site_id, run.run_id, target.mr_id, ip, target.address_role))
+                commit = output.bind(
+                    QuickPingOutputScope(run.site_id, run.run_id, target.mr_id, ip, target.address_role),
+                    admitted_stream=run._v2_streams[ip],
+                )
                 with run._lock:
                     runtime.update(raw_received=0, raw_persisted=0, raw_failed=False, mode=output.mode.value)
 
