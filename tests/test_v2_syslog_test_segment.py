@@ -381,7 +381,7 @@ def test_closed_syslog_requires_entire_enrolled_receipt_batch(paths, scenario):
     import sqlite3
     from netconsole.storage.v2_syslog_crash_verifier import _verify_index
     from netconsole.storage.v2_syslog_receipt_witness import WindowsTestSyslogScopeWitness
-    from netconsole.storage.v2_windows_capture_probe import _restrict_closed_receipt_index
+    from netconsole.storage.v2_windows_capture_probe import _connect_closed_receipt_index
 
     namespace = UUID(STREAM.site_id)
     run = "closed-test"
@@ -404,10 +404,7 @@ def test_closed_syslog_requires_entire_enrolled_receipt_batch(paths, scenario):
     raw, index = paths
     before = index.read_bytes(), raw.read_bytes()
     assert not index.with_name(index.name + "-wal").exists()
-    with closing(sqlite3.connect(index.as_uri() + "?mode=ro&immutable=1", uri=True)) as index_db:
-        index_db.execute("PRAGMA query_only=ON")
-        index_db.execute("PRAGMA trusted_schema=OFF")
-        _restrict_closed_receipt_index(index_db, syslog=True)
+    with _connect_closed_receipt_index(index, syslog=True) as index_db:
         enrollment = ("other" if scenario == "wrong-alias" else "demo", run, ("127.0.0.1", 14001), 2)
         expected = stream if scenario != "wrong-generation" else replace(stream, generation_id=STREAM.session_id)
         if scenario in ("complete", "mixed"):

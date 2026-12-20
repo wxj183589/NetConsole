@@ -426,14 +426,7 @@ def _open_private_windows_test_closed_receipt_view(
         raw = api.read_snapshot(raw_handle, raw_length)
         # Both source handles remain held without write/delete sharing across
         # SQLite access. Immutable mode is allowed only for this closed pair.
-        uri = (stream / index_name).as_uri() + "?mode=ro&immutable=1"
-        with closing(sqlite3.connect(uri, uri=True, timeout=0.0)) as db:
-            db.execute("PRAGMA query_only=ON")
-            db.execute("PRAGMA trusted_schema=OFF")
-            # Only in-process SELECTs over the held index are needed. In
-            # particular a caller must not attach/create another database or
-            # turn off query_only through this view.
-            _restrict_closed_receipt_index(db, syslog=syslog_identity is not None)
+        with _connect_closed_receipt_index(stream / index_name, syslog=syslog_identity is not None) as db:
             yield raw, db
         verify_inventory()
         if (
@@ -441,6 +434,17 @@ def _open_private_windows_test_closed_receipt_view(
             or api.snapshot_length(index_handle, index_length) != index_length
         ):
             raise ValueError("Windows closed TEST receipt evidence changed while reading")
+
+
+@contextmanager
+def _connect_closed_receipt_index(path: Path, *, syslog: bool) -> Iterator[sqlite3.Connection]:
+    """SQLite half of the closed-pair reader; caller must already exclude writers and sidecars."""
+    uri = path.as_uri() + "?mode=ro&immutable=1"
+    with closing(sqlite3.connect(uri, uri=True, timeout=0.0)) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("PRAGMA trusted_schema=OFF")
+        _restrict_closed_receipt_index(db, syslog=syslog)
+        yield db
 
 
 def _restrict_closed_receipt_index(db: sqlite3.Connection, *, syslog: bool) -> None:
