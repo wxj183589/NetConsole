@@ -26,6 +26,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
+from netconsole.application.rail_transit.v2_windows_local_heartbeat_history import WindowsLocalHeartbeatOwner
 from netconsole.application.ac.web_application_service import AcWebApplicationService
 from netconsole.application.desktop import DesktopActionResolver, DesktopActionService
 from netconsole.application.device_detail import DeviceDetailApplicationService
@@ -429,6 +430,7 @@ def create_app(
     startup_stage: Callable[[str], None] | None = None,
     ground_v2_wiring: GroundV2Wiring | None = None,
     ground_v2_terminal_reader: GroundTerminalRunReader | None = None,
+    local_test_heartbeat_owner: WindowsLocalHeartbeatOwner | None = None,
     ac_history_single_ap_reader: bool = False,
     trackside_online_age_clock: Callable[[], datetime] | None = None,
 ) -> FastAPI:
@@ -445,6 +447,20 @@ def create_app(
         or os.environ.get("NETCONSOLE_DEV_REAL_DATA") == "1"
     ):
         raise ValueError("trackside request age candidate requires isolated TEST with collection disabled")
+    if local_test_heartbeat_owner is not None:
+        if (
+            type(local_test_heartbeat_owner) is not WindowsLocalHeartbeatOwner
+            or runtime_mode is not RuntimeMode.TEST
+            or type(desktop_session_token) is not str
+            or re.fullmatch(r"[A-Za-z0-9_-]{32,256}", desktop_session_token) is None
+            or ground_v2_wiring is not None or ground_v2_terminal_reader is not None
+            or type(paths) is not PathResolver
+        ):
+            raise ValueError("the local Heartbeat owner requires a session-protected TEST app")
+        local_test_heartbeat_owner.claim(runtime_mode, paths.data_root)
+        if paths.data_environment.mode is not DataEnvironmentMode.TEST:
+            local_test_heartbeat_owner.close()
+            raise ValueError("the local Heartbeat owner requires a TEST data environment")
     paths = paths or PathResolver()
     if trackside_online_age_clock is not None:
         from netconsole.core.runtime_environment import test_data_root_base
@@ -1073,6 +1089,8 @@ def create_app(
                 device_schedule_task = asyncio.create_task(dispatch_device_schedules())
             yield
         finally:
+            if local_test_heartbeat_owner is not None:
+                local_test_heartbeat_owner.close()
             shutdown_requested_at = getattr(app.state, "shutdown_requested_at", None) or perf_counter()
             app.state.shutdown_requested_at = shutdown_requested_at
 
@@ -1315,6 +1333,9 @@ def create_app(
     app.state.development_runtime_label = str(development_runtime_label)
     app.state.development_frontend_mode = str(development_frontend_mode)
     app.state.desktop_session_protected = bool(desktop_session_token)
+    if local_test_heartbeat_owner is not None:
+        local_test_heartbeat_owner.bind_active_pointer()
+    app.state.local_test_heartbeat_owner = local_test_heartbeat_owner
     app.state.accepting_work = True
     app.state.restart_admission = RestartAdmission()
     app.add_middleware(
@@ -1719,6 +1740,8 @@ def create_app(
 
         nonlocal site_name
 
+        if local_test_heartbeat_owner is not None:
+            local_test_heartbeat_owner.close()
         target = str(target_site_name or "demo")
         # Fence Ground before rebinding auxiliary services. Their site pointer
         # may already be new while Ground still holds the old runtime.

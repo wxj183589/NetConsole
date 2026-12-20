@@ -298,3 +298,50 @@ def test_closed_heartbeat_qualification_validates_last_witness_before_parsing(pr
         qualify_closed_windows_test_heartbeat(root, stream, site_alias=_SITE, roster=_ROSTER)
     assert {leaf.name: leaf.read_bytes() for leaf in (raw, index)} == before
     assert {entry.name for entry in raw.parent.iterdir()} == {"1.raw", "receipts.sqlite3"}
+
+
+def test_local_heartbeat_readback_through_session_protected_ground_history(private_generation, tmp_path):
+    from fastapi.testclient import TestClient
+
+    from netconsole.application.rail_transit.v2_windows_local_heartbeat_history import (
+        LocalTestHeartbeatRegistration, WindowsLocalHeartbeatOwner,
+    )
+    from netconsole.backend.api.main import create_app
+    from netconsole.core.paths import PathResolver
+    from netconsole.core.runtime_mode import RuntimeMode
+
+    root, stream, raw = private_generation
+    # Normal isolated TEST product fixture boots the demo alias. This evidence
+    # stays a local readback; it is not a detached transfer or powered device.
+    with open_private_windows_test_heartbeat(root, stream, site_alias="demo", roster=_ROSTER) as writer:
+        for n, payload in enumerate((
+            b'{"resp":{"host":"127.0.0.1","seq":1,"rtt":0.25,"size":64}}\n',
+            b"diagnostic only\n",
+        ), start=1):
+            writer.confirm_timed(Received(
+                ObservationKey(stream, n), TIMED_HEARTBEAT_SELECTOR, 1,
+                Capture(payload, CaptureFormat.PROCESS_OUTPUT_BYTES, TargetRole.UNKNOWN), n,
+            ), _STAMP, 1000)
+        writer.seal(2)
+    before = {leaf.name: leaf.read_bytes() for leaf in raw.parent.iterdir()}
+    owner = WindowsLocalHeartbeatOwner(LocalTestHeartbeatRegistration(root, "demo", stream.site_id, "demo", stream, _ROSTER))
+    active = root.parent / "active"
+    token = "X" * 48
+    app = create_app(RuntimeMode.TEST, paths=PathResolver(tmp_path / "app", active),
+                     desktop_session_token=token, local_test_heartbeat_owner=owner)
+    query = {"projection": "windows_local_test_heartbeat", "expected_site_id": stream.site_id,
+             "run_id": stream.session_id, "expected_generation_id": stream.generation_id, "page_size": 1}
+    with TestClient(app) as client:
+        path = "/api/rail-transit/ground-unattended/history"
+        assert client.get(path, params=query).status_code == 401
+        first = client.get(path, params=query, headers={"x-netconsole-session": token})
+        assert first.status_code == 200, first.text
+        payload = first.json()
+        assert payload["total"] == 2 and payload["has_more"]
+        assert payload["items"][0]["details"]["source_mode"] == "windows_local_test_heartbeat"
+        assert payload["items"][0]["details"]["rtt_ms"] == 0.25
+        second = client.get(path, params=query | {"page": 2}, headers={"x-netconsole-session": token})
+        assert second.status_code == 200
+        assert second.json()["items"][0]["status"] == "RAW_ONLY"
+        assert {leaf.name: leaf.read_bytes() for leaf in raw.parent.iterdir()} == before
+    assert not (root.parent / "v2-shadow").exists()
