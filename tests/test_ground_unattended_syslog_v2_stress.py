@@ -788,7 +788,14 @@ def test_gzip_replay_never_reads_unverified_replacement(registered_gzip_for_repl
         # An unlink/rename need not change timestamp metadata on every FS.
         # Continuing is only valid if the original verified FD is still read.
         assert result["events_projected"] == 105
-        assert all(item["peer_mac"].startswith("0200-") for item in repository.list_wmesh_events(run_id=receiver._run_id))
+        events = repository.list_wmesh_events(run_id=receiver._run_id)
+        assert len(events) == 105
+        # Compare the complete identity to its original raw line, independent
+        # of whether the repository presents H3C groups or colon octets.
+        assert {
+            event["raw_line_number"]: event["peer_mac"].replace("-", "").replace(":", "").lower()
+            for event in events
+        } == {line: f"02000000{line:04x}" for line in range(1, 106)}
     if replacement_blocked:
         assert path.read_bytes() == original_bytes
         assert replacement.read_bytes() == replacement_bytes
