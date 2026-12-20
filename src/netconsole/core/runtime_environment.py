@@ -21,9 +21,9 @@ FORBIDDEN_RUNTIME_DIR_NAMES = frozenset({"docs", "tests", "project"})
 STORAGE_MODES = frozenset({"persistent", "isolated_test"})
 RUNTIME_MODE_FILE_NAME = "runtime_mode.json"
 ALLOW_PRODUCTION_WRITE_ENV = "NETCONSOLE_ALLOW_PRODUCTION_WRITE"
-V2_TEST_HOME_ENV = "NETCONSOLE_V2_TEST_HOME"
-_V2_TEST_HOME_MARKER = ".netconsole-v2-test-home"
-_V2_TEST_HOME_ID = b"netconsole-v2-test-home:v1\n"
+_DEVELOPMENT_BUSINESS_ROOT_NAMES = frozenset({"netconsoledata-dev", "netconsoledata-dev-v2"})
+_RETIRED_TEST_HOME_ENV = "NETCONSOLE_V2_TEST_HOME"
+_WORKTREE_CATEGORIES = frozenset({"development", "verification", "build"})
 
 
 class ProductionWriteBlockedError(RuntimeError):
@@ -107,15 +107,6 @@ def test_data_root_base(repository_root: Path | None = None) -> Path:
             repository_root = Path(configured_project_root)
     source_root = Path(repository_root or _source_project_root()).expanduser().resolve()
     workspace_root = repository_workspace_root(source_root)
-    # A managed checkout lives at Workspace/worktrees/<task>. Keep its test
-    # runs in the same canonical test-data container as the main checkout.
-    if (
-        workspace_root.name.casefold() == "worktrees"
-        and workspace_root.parent.name.casefold() == "netconsole-workspace"
-        and (source_root / ".git").is_file()
-        and (workspace_root.parent / "NetConsole" / ".git").is_dir()
-    ):
-        workspace_root = workspace_root.parent
     return (workspace_root / "test-data" / "NetConsole").resolve()
 
 
@@ -129,102 +120,43 @@ def repository_workspace_root(repository_root: Path | None = None) -> Path:
 
     source_root = Path(repository_root or _source_project_root()).expanduser().resolve()
     checkout_parent = source_root.parent
+    managed = (
+        checkout_parent.parent if checkout_parent.name.casefold() in _WORKTREE_CATEGORIES
+        else checkout_parent
+    )
+    workspace = managed.parent
     if (
-        checkout_parent.name.casefold() == "worktrees"
-        and checkout_parent.parent.name.casefold() == "netconsole-workspace"
+        managed.name.casefold() == "worktrees"
+        and workspace.name.casefold() == "netconsole-workspace"
         and (source_root / ".git").is_file()
-        and (checkout_parent.parent / "NetConsole" / ".git").is_dir()
+        and (workspace / "NetConsole" / ".git").is_dir()
     ):
-        # Managed worktrees share the parent Workspace's test-data and report
-        # containers.  Returning ``Workspace\worktrees`` here incorrectly
-        # rejects those canonical isolated paths in maintenance safety guards.
-        return checkout_parent.parent
+        # Support both the older layout and the typed worktree categories.
+        return workspace
     return checkout_parent
 
 
-def _require_plain_test_home_path(path: Path) -> None:
-    """Reject an alias anywhere in an explicitly provisioned source TEST path."""
-    for part in (*reversed(path.parents), path):
-        metadata = part.lstat()
-        if _startup_metadata_path_is_link(metadata) or not stat.S_ISDIR(metadata.st_mode):
-            raise ValueError("V2 TEST home contains an alias or non-directory")
-
-
-def _require_windows_v2_test_volume(home: Path) -> None:
-    if os.name != "nt":
-        return
-    import ctypes
-
-    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-    anchor = ctypes.c_wchar_p(home.anchor)
-    filesystem = ctypes.create_unicode_buffer(32)
-    if kernel.GetDriveTypeW(anchor) != 3 or not kernel.GetVolumeInformationW(
-        anchor, None, 0, None, None, None, filesystem, len(filesystem),
-    ) or filesystem.value.upper() != "NTFS":
-        raise ValueError("V2 TEST home must be on a fixed NTFS volume")
-
-
-def _authorized_v2_test_run(raw: Path) -> Path:
-    """Admit only fresh bounded source TEST runs beneath an enrolled host directory."""
-    if (
-        is_packaged_runtime() or runtime_mode() is not RuntimeMode.TEST
-        or os.environ.get("NETCONSOLE_STORAGE_MODE") != "isolated_test"
-        or os.environ.get(ALLOW_PRODUCTION_WRITE_ENV) != "0"
+def _require_isolated_test_path(raw: Path, resolved: Path) -> None:
+    if os.environ.get(_RETIRED_TEST_HOME_ENV):
+        raise RuntimeError("外置 V2 TEST 根已停用；请使用 Workspace 隔离测试目录")
+    if any(
+        part.casefold() in _DEVELOPMENT_BUSINESS_ROOT_NAMES
+        for path in (raw, resolved)
+        for part in path.parts
     ):
-        raise RuntimeError("独立 V2 测试数据根只允许源码隔离测试模式")
-    home = Path(os.environ[V2_TEST_HOME_ENV]).expanduser()
-    try:
-        if (not home.is_absolute() or home.parent == home or home.resolve() != home
-                or raw.resolve() != raw):
-            raise ValueError("V2 TEST home or data root is not a canonical directory")
-        _reject_source_tree_data_root(home)
-        _reject_source_tree_data_root(raw)
-        _reject_temporary_data_root(home)
-        _require_plain_test_home_path(home)
-        _require_windows_v2_test_volume(home)
-        # A business root or a legacy site tree is never an enrollment home.
-        if any(os.path.lexists(home / name) for name in ("config", "sites", "runtime", RUNTIME_MODE_FILE_NAME)):
-            raise ValueError("existing business data root is not a V2 TEST home")
-        marker = home / _V2_TEST_HOME_MARKER
-        proof = marker.lstat()
-        if (_startup_metadata_path_is_link(proof) or not stat.S_ISREG(proof.st_mode)
-                or proof.st_nlink != 1 or proof.st_size != len(_V2_TEST_HOME_ID)
-                or marker.read_bytes() != _V2_TEST_HOME_ID):
-            raise ValueError("V2 TEST home marker is invalid")
-        runs = home / "_runs"
-        relative = raw.relative_to(runs)
-        # One distinct run per task. Never use a shared home, task bucket, or
-        # a directory already marked as a persistent business data root.
-        if len(relative.parts) != 3 or relative.parts[-1] != "active" or ".." in relative.parts:
-            raise ValueError("V2 TEST data root must be a task/run/active directory")
-        _require_plain_test_home_path(raw)
-        if os.path.lexists(raw / RUNTIME_MODE_FILE_NAME):
-            raise ValueError("persistent data root marker in a V2 TEST run")
-    except (OSError, RuntimeError, ValueError) as exc:
-        raise RuntimeError("独立 V2 测试数据根未通过安全校验") from exc
-    return raw
-
-
-def external_v2_test_run_root() -> Path | None:
-    """Return the enrolled run only to explicit source TEST consumers."""
-    if not os.environ.get(V2_TEST_HOME_ENV):
-        return None
-    configured = os.environ.get("NETCONSOLE_DATA_ROOT")
-    if not configured:
-        raise RuntimeError("独立 V2 测试运行必须显式配置数据根")
-    return _authorized_v2_test_run(Path(configured).expanduser()).parent
+        raise RuntimeError("旧版及 V2 开发业务数据根不能用于隔离测试")
 
 
 def validate_data_root(candidate: Path, *, mode: RuntimeMode | None = None) -> Path:
     raw = Path(candidate).expanduser()
     if not raw.is_absolute():
         raise RuntimeError("NETCONSOLE_DATA_ROOT must be an absolute path")
-    selected_mode = mode or runtime_mode()
-    if selected_mode is RuntimeMode.TEST and os.environ.get(V2_TEST_HOME_ENV):
-        return _authorized_v2_test_run(raw)
     resolved = raw.resolve()
+    selected_mode = mode or runtime_mode()
     _reject_source_tree_data_root(resolved)
-    if selected_mode is not RuntimeMode.TEST:
+    if selected_mode is RuntimeMode.TEST:
+        _require_isolated_test_path(raw, resolved)
+    else:
         _reject_temporary_data_root(resolved)
     if sys.platform == "win32":
         _validate_windows_data_root(resolved, selected_mode)
@@ -663,7 +595,7 @@ def require_non_production_data_root(
     resolved = Path(data_root).expanduser().resolve()
     if runtime_mode() is RuntimeMode.TEST:
         try:
-            resolved = validate_data_root(resolved, mode=RuntimeMode.TEST)
+            resolved = validate_data_root(Path(data_root).expanduser(), mode=RuntimeMode.TEST)
         except RuntimeError as exc:
             raise ProductionWriteBlockedError(
                 f"已阻止仅开发/隔离操作触及非隔离测试数据根：{operation}。"
@@ -759,9 +691,10 @@ def validate_runtime_write_path(path: Path) -> Path:
 def validate_runtime_root(runtime_root: Path, data_root: Path) -> Path:
     """Validate an optional runtime root kept outside the business data tree."""
 
-    if runtime_mode() is RuntimeMode.TEST and os.environ.get(V2_TEST_HOME_ENV):
-        raise RuntimeError("独立 V2 测试数据根必须使用本次运行自己的 runtime 子目录")
-    candidate = Path(runtime_root).expanduser().resolve()
+    raw_runtime = Path(runtime_root).expanduser()
+    candidate = raw_runtime.resolve()
+    if runtime_mode() is RuntimeMode.TEST:
+        _require_isolated_test_path(raw_runtime, candidate)
     business_root = Path(data_root).expanduser().resolve()
     if candidate == business_root or candidate.is_relative_to(business_root):
         raise RuntimeError(

@@ -5,10 +5,13 @@ import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'nod
 
 const repositoryRoot = resolve(import.meta.dirname, '..', '..', '..')
 const repositoryParent = resolve(repositoryRoot, '..')
-const workspaceRoot = basename(repositoryParent).toLowerCase() === 'worktrees'
-  && basename(resolve(repositoryParent, '..')).toLowerCase() === 'netconsole-workspace'
-  && existsSync(resolve(repositoryParent, '..', 'NetConsole', '.git'))
+const worktreesParent = ['development', 'verification', 'build'].includes(basename(repositoryParent).toLowerCase())
   ? resolve(repositoryParent, '..')
+  : repositoryParent
+const workspaceRoot = basename(worktreesParent).toLowerCase() === 'worktrees'
+  && basename(resolve(worktreesParent, '..')).toLowerCase() === 'netconsole-workspace'
+  && existsSync(resolve(worktreesParent, '..', 'NetConsole', '.git'))
+  ? resolve(worktreesParent, '..')
   : repositoryParent
 const WINDOWS_TEST_DATA_ROOT = resolve(workspaceRoot, 'test-data', 'NetConsole')
 const ownedRuns = new Map()
@@ -60,6 +63,7 @@ export function resolveTestArtifactPath(section, taskId) {
 }
 
 export function createIsolatedRuntime(testDataRoot = WINDOWS_TEST_DATA_ROOT, explicitRoot = '', taskId = 'electron-dev') {
+  if (process.env.NETCONSOLE_V2_TEST_HOME) throw new Error('External V2 TEST enrollment has been retired')
   if (!/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,95}$/.test(taskId)) throw new Error('Invalid isolated runtime task ID')
   const base = resolve(testDataRoot)
   const runParent = validateIsolatedRoot(resolve(base, '_runs', taskId), base)
@@ -188,6 +192,7 @@ function isPathWithin(candidate, parent) {
 }
 
 function isForbiddenPersistentRoot(value) {
+  if (value.toLowerCase().split(sep).some((part) => part === 'netconsoledata-dev' || part === 'netconsoledata-dev-v2')) return true
   return FORBIDDEN_PERSISTENT_ROOTS.some((root) => {
     const normalized = resolve(root)
     return value === normalized || isPathWithin(value, normalized)

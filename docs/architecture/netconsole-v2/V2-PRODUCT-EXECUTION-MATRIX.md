@@ -14,8 +14,9 @@
 
 ## V2 专用开发与迁移数据根
 
-- ROG 操作方配置的 V2 开发根是 `D:\NetConsoleData-dev-v2`，不是其他电脑的默认安装路径。旧 `D:\NetConsoleData-dev` 只作旧版运行、历史读取和迁移对照；V2 不原地修改旧库，也不默认用旧库运行。
-- 源码 TEST 可显式登记专用数据根，用 `NETCONSOLE_V2_TEST_HOME` 指向包含版本化登记标记的本地根，`NETCONSOLE_DATA_ROOT` 指向本次单独的 `_runs/<task>/<run>/active`，并保持 TEST / isolated_test / 禁止生产写入。默认的 Workspace TEST 路径不变；不能把整根、其他任务、重解析路径或持久生产数据根当作本次 TEST。Windows 要求固定 NTFS。隔离 V2 四库只用同一 run 内的 `v2-shadow`，不与 active 混放。
+- ROG 的 `D:\NetConsoleData-dev-v2` 是正式 V2 架构的长期开发业务根。通过启动进程的 `NETCONSOLE_DATA_ROOT` 指定，不写入安装默认值；生产与开发共享核心数据协议、结构和生命周期。旧 `D:\NetConsoleData-dev` 保留供旧版运行、迁移、对照。两根均不初始化为 TEST、不自动重建、不作缓存、中转或清理。
+- 自动化、故障注入、合成、迁移演练及一次性数据库仅进 Workspace 的 `test-data/NetConsole/_runs/<task>/<run>`。外置测试根登记及 `NETCONSOLE_V2_TEST_HOME` 已停用；此前遗留的标记、演练或脱离副本原位保护，核实可恢复后另行归集，不混入正式局点。
+- 正常 Electron 可读取进程级路径，但目前不能以换路径冒充持久 V2 接管；必须先验证正式 V2 启动及升级契约，未通过前不在新长期根启动旧兼容业务或填充示例。只有通过正式门禁的业务才登记为接管。
 - 实体布局沿用现有 V2 仓储：Static、Dynamic、Tasks（Jobs）、History 四 SQLite，配合 Raw 文件、Facts/Derived 与 Archive；不为逻辑分层另造重复数据库。兼容站点创建仍有旧库，桌面 Electron、原生 Raw 和其他用固定 Workspace 根的采集入口不据此升级；应逐入口迁移后验证。
 - 真实旧数据仅从业务已核实的单站输入做本机一致快照或正式导入。SQLite 只读连接也可能创建 WAL/SHM；旧根不得直接用此方式获取副本，优先使用已经核验的离线导出或不向原件写入的快照。不得把裸主文件当完整副本；任务结果不可代替整个站点，不混杭9/杭10，不迁同名误放包。各任务使用不同子目录，未核验时保持原件和目标可恢复。
 

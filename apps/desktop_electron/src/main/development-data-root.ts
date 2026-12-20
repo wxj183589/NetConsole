@@ -27,10 +27,13 @@ const projectRoot = configuredProjectRoot
   ? resolve(configuredProjectRoot)
   : resolve(process.cwd(), '..', '..')
 const repositoryParent = resolve(projectRoot, '..')
-const workspaceRoot = basename(repositoryParent).toLowerCase() === 'worktrees'
-  && basename(resolve(repositoryParent, '..')).toLowerCase() === 'netconsole-workspace'
-  && existsSync(resolve(repositoryParent, '..', 'NetConsole', '.git'))
+const worktreesParent = ['development', 'verification', 'build'].includes(basename(repositoryParent).toLowerCase())
   ? resolve(repositoryParent, '..')
+  : repositoryParent
+const workspaceRoot = basename(worktreesParent).toLowerCase() === 'worktrees'
+  && basename(resolve(worktreesParent, '..')).toLowerCase() === 'netconsole-workspace'
+  && existsSync(resolve(worktreesParent, '..', 'NetConsole', '.git'))
+  ? resolve(worktreesParent, '..')
   : repositoryParent
 export const WINDOWS_TEST_DATA_ROOT = resolve(workspaceRoot, 'test-data', 'NetConsole')
 const FORBIDDEN_PERSISTENT_ROOTS = [
@@ -70,6 +73,7 @@ export function resolveDesktopStorageContext(
     requestedMode !== 'isolated_test'
     || environment.NETCONSOLE_DEV_TEMP_DATA_ROOT !== '1'
     || environment.NETCONSOLE_RUNTIME_MODE !== 'test'
+    || Boolean(environment.NETCONSOLE_V2_TEST_HOME)
   ) {
     throw new Error('Desktop storage mode is invalid')
   }
@@ -220,5 +224,6 @@ function isPathWithinOrEqual(candidate: string, parent: string): boolean {
 }
 
 function isForbiddenPersistentRoot(value: string): boolean {
+  if (value.toLowerCase().split(sep).some((part) => part === 'netconsoledata-dev' || part === 'netconsoledata-dev-v2')) return true
   return FORBIDDEN_PERSISTENT_ROOTS.some((root) => isPathWithinOrEqual(value, root))
 }

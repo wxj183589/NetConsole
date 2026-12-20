@@ -14,7 +14,6 @@ from pathlib import Path
 
 from netconsole.core.runtime_environment import (
     RuntimeMode,
-    external_v2_test_run_root,
     require_non_production_data_root,
     runtime_mode,
     test_data_root_base,
@@ -456,19 +455,11 @@ def _isolated_paths(
     if batch_limit is not None and batch_limit <= 0:
         raise MigrationBlocked("批数必须为正整数")
     root = safe_path(run_root)
-    external = external_v2_test_run_root()
-    if external is not None:
-        if root != external or any(
-            (safe_path(path) / "runtime_mode.json").exists()
-            for path in (root, root / "source", root / "candidate")
-        ):
-            raise MigrationBlocked("迁移演练必须属于本次登记的 V2 测试运行，且不得使用持久数据目录")
-    else:
-        runs = safe_path(test_data_root_base() / "_runs")
-        if not root.is_relative_to(runs) or len(root.relative_to(runs).parts) < 2:
-            raise MigrationBlocked("演练目录必须位于 Workspace 隔离运行根")
-        require_non_production_data_root(root, "旧局点隔离迁移演练")
-        require_non_production_data_root(safe_path(root / "candidate"), "旧局点候选库")
+    runs = safe_path(test_data_root_base() / "_runs")
+    if not root.is_relative_to(runs) or len(root.relative_to(runs).parts) < 2:
+        raise MigrationBlocked("演练目录必须位于 Workspace 隔离运行根")
+    require_non_production_data_root(root, "旧局点隔离迁移演练")
+    require_non_production_data_root(safe_path(root / "candidate"), "旧局点候选库")
     relative = (
         snapshot_path(root, site_id) if callable(snapshot_path) else snapshot_path
     )

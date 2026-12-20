@@ -246,29 +246,12 @@ def test_rehearse_rejects_unverified_result_or_session_before_candidate(tmp_path
     assert not (tmp_path / "candidate").exists()
 
 
-def test_rehearse_ref_results_in_enrolled_v2_home(tmp_path, monkeypatch):
-    home = tmp_path / "dedicated-v2"
-    run = home / "_runs" / "migration-check" / "first"
-    (run / "active").mkdir(parents=True)
-    (home / ".netconsole-v2-test-home").write_bytes(b"netconsole-v2-test-home:v1\n")
-    for name, value in {
-        "NETCONSOLE_RUNTIME_MODE": "test",
-        "NETCONSOLE_STORAGE_MODE": "isolated_test",
-        "NETCONSOLE_ALLOW_PRODUCTION_WRITE": "0",
-        "NETCONSOLE_V2_TEST_HOME": str(home),
-        "NETCONSOLE_DATA_ROOT": str(run / "active"),
-    }.items():
-        monkeypatch.setenv(name, value)
-    source = _legacy_ref_source(run)
-    digest = _sha256(source)
-    with pytest.raises(MigrationBlocked, match="本次登记"):
-        rehearse_site(run.parent / "another", "rail-test", digest)
-    report = rehearse_site(run, "rail-test", digest)
-    assert report["status"] == "PASS"
-    assert Path(report["candidate"]).is_relative_to(run / "candidate")
-    assert report["tables"]["task_results"]["count"] == 2
-    assert report["tables"]["task_result_blobs"]["count"] == 1
-    assert _sha256(source) == digest
+def test_rehearse_refuses_business_root_and_old_test_enrollment(tmp_path, monkeypatch):
+    run = tmp_path / "NetConsoleData-dev-v2" / "_runs" / "migration-check"
+    monkeypatch.setenv("NETCONSOLE_V2_TEST_HOME", str(run.parent.parent))
+    with pytest.raises((MigrationBlocked, RuntimeError)):
+        rehearse_site(run, "rail-test", "a" * 64)
+    assert not run.exists()
 
 
 def test_rehearse_refuses_event_refs_without_result_tables(tmp_path):
