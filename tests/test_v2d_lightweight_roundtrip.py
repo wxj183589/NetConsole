@@ -11,8 +11,8 @@ import sys
 import zipfile
 from contextlib import closing
 from pathlib import Path
+from time import monotonic
 from uuid import uuid4
-from time import monotonic, sleep
 
 import pytest
 
@@ -95,15 +95,23 @@ def _inspect(client, package, site=SITE):
 
 
 def _wait(client, task, expected="COMPLETED"):
-    deadline = monotonic() + 20
-    while monotonic() < deadline:
-        current = _call(client, "GET", f"/api/tasks/{task['task_id']}")
-        if current["status"] in {"COMPLETED", "FAILED", "CANCELLED"}:
-            assert current["status"] == expected, current
-            assert current["owner"] == "site-storage" and current["type"] == task["task_type"]
-            return current
-        sleep(0.05)
-    pytest.fail(f"local product worker did not settle: {task['task_id']}")
+    task_id = task["task_id"]
+    started_at = monotonic()
+    # Wait for actual process/pipe/on-complete teardown, then independently
+    # verify the task result the product serves rather than trusting a file.
+    settled = client.app.state.site_process_adapter.wait(task_id, timeout=90)
+    elapsed = monotonic() - started_at
+    current = _call(client, "GET", f"/api/tasks/{task_id}")
+    assert current["id"] == task_id and current["owner"] == "site-storage"
+    assert current["type"] == task["task_type"]
+    assert settled, (
+        f"local product worker completion timed out after {elapsed:.2f}s: "
+        f"task={task_id} type={current['type']} status={current['status']} "
+        f"stage={current['stage']!r} progress={current['progress']} "
+        f"started={bool(current['started_time'])} finished={bool(current['finished_time'])}"
+    )
+    assert current["status"] == expected, current
+    return current
 
 
 def _export(client, output):
@@ -114,6 +122,7 @@ def _export(client, output):
     result = _wait(client, submit)["result"]
     assert result["package_type"] == "lightweight" and output.is_file()
     with zipfile.ZipFile(output) as archive:
+        assert archive.testzip() is None
         payload = json.loads(archive.read("manifest.json"))
         manifest = {key: payload[key] for key in ("site_id", "site_uuid", "package_id", "base_revision")}
         assert not any("tombstone" in member.casefold() for member in archive.namelist())
@@ -196,7 +205,11 @@ def test_roundtrip_lightweight_reexport_keeps_authority_and_blocks_ambiguous_edi
         independent = _inventory(hosts[1], OTHER)
 
         source_package = roots[0] / "first-forward.zip"
+        workers_before = len(worker_processes)
         exported, source_sha = _export(sender, source_package)
+        [(export_root, export_worker)] = worker_processes[workers_before:]
+        assert export_root == hosts[0].data_root
+        assert export_worker.pid != os.getpid() and export_worker.poll() == 0
         assert _tree_signature(third) == third_before, "export drifted to the inherited root"
         delivered = _deliver(source_package, roots[1] / "inbox")
         # A mismatched service assembly is blocked before even reading or

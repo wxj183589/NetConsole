@@ -547,6 +547,10 @@ class SitePackageStagingLifecycle:
             return "DATABASES_CONFIRMED_FINALIZATION_UNCONFIRMED"
         if matched == [True, False]:
             return "DEVICES_CONFIRMED_TASKS_UNCONFIRMED"
+        if matched == [False, True]:
+            # The importer writes devices first. This is evidence of a task
+            # commit, not proof that device changes were never committed.
+            return "TASKS_CONFIRMED_DEVICES_UNCONFIRMED"
         return "UNKNOWN"
 
     def _pending_structured_sync_journals(self, site: Path) -> Iterator[dict[str, object]]:

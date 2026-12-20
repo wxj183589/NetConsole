@@ -261,6 +261,63 @@ def test_site_sync_import_startup_recovery_only_removes_verified_assets(
     assert result.restored_sync_imports == 1
 
 
+@pytest.mark.parametrize("task_sha_matches", [True, False])
+def test_sync_import_with_task_receipt_without_device_receipt_stays_pending(
+    tmp_path: Path, task_sha_matches: bool,
+) -> None:
+    from contextlib import closing
+
+    from netconsole.services.site_package_staging import write_local_sync_receipt
+    from netconsole.services.site_sync import _pending_database_recovery
+    from netconsole.services.site_storage import SiteStorageError
+
+    paths = _paths(tmp_path)
+    lifecycle = SitePackageStagingLifecycle(paths)
+    import_uuid = "22222222-2222-2222-2222-222222222222"
+    operation_id = import_uuid.replace("-", "")
+    site_uuid = "site-33333333-3333-3333-3333-333333333333"
+    target = paths.sites_dir / "line-two"
+    recovery = target / "files" / "backups" / f"sync-import-{import_uuid}"
+    audit = target / "sync" / "imports" / f"{import_uuid}.json"
+    devices = target / "db" / "devices.db"
+    tasks = target / "db" / "tasks.db"
+    _create_auxiliary_sqlite(devices, "subsequent-edit")
+    _create_auxiliary_sqlite(tasks, "committed-tasks")
+    _create_auxiliary_sqlite(recovery / "db" / "devices.db", "old-snapshot")
+    with closing(sqlite3.connect(tasks)) as db, db:
+        digest = "b" * 64 if task_sha_matches else "c" * 64
+        write_local_sync_receipt(db, (operation_id, digest, site_uuid), "tasks")
+    journal = lifecycle.begin_sync_import(
+        operation_id=operation_id, target=target, recovery=recovery,
+        audit_path=audit, package_id="package-2", package_sha256="b" * 64,
+        base_revision=4, raw_only=False, devices_existed=True,
+        tasks_existed=True, metadata_existed=True, receipt_site_uuid=site_uuid,
+    )
+    lifecycle.mark_sync_import(journal, "PREPARED")
+    lifecycle.mark_sync_import(journal, "APPLYING")
+
+    for _ in range(2):
+        cold = SitePackageStagingLifecycle(paths)
+        result = cold.recover_orphans()
+        assert result.status == "PARTIAL"
+        assert result.pending_sync_imports == 1 and result.completed_sync_imports == 0
+        stage = cold.pending_structured_sync_stage(target)
+        with pytest.raises(SiteStorageError) as blocked:
+            _pending_database_recovery(stage)
+        assert blocked.value.code == "SITE_IMPORT_RECOVERY_REQUIRED"
+        expected = (
+            "任务库提交已确认，但缺少设备库提交证据，与正常提交顺序不符"
+            if task_sha_matches else "尚未取得可核对的提交证据"
+        )
+        assert expected in str(blocked.value)
+        assert journal.is_file() and recovery.is_dir()
+        with closing(sqlite3.connect(devices)) as db:
+            assert db.execute("SELECT value FROM samples").fetchone() == ("subsequent-edit",)
+        with closing(sqlite3.connect(tasks)) as db:
+            assert db.execute("SELECT value FROM samples").fetchone() == ("committed-tasks",)
+            assert db.execute("SELECT role FROM netconsole_sync_commit_receipt").fetchall() == [("tasks",)]
+
+
 def test_site_sync_import_startup_recovery_keeps_applied_operation(
     tmp_path: Path,
 ) -> None:
