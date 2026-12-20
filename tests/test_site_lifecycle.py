@@ -181,6 +181,94 @@ def test_cleanup_moves_empty_shell_and_updates_registry(tmp_path: Path) -> None:
     assert any(item["site_id"] == "legacy-d6f5fe256cadb4e1" for item in sites.list_sites())
 
 
+@pytest.mark.parametrize("rollback_case", ["own-publication", "later-activation", "source-occupied"])
+def test_cleanup_worker_rollback_only_undoes_its_own_pointer_edit(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, rollback_case: str,
+) -> None:
+    import subprocess
+    import sys
+
+    from netconsole.services.job_center.job_context import JobContext
+    from netconsole.services.job_center.job_registry import get_handler
+
+    paths = _paths(tmp_path)
+    assert paths.data_environment.mode is DataEnvironmentMode.TEST
+    manager = SiteManager(paths)
+    manager.create_site("line-a", display_name="一号线")
+    manager.create_site("line-b", display_name="二号线")
+    registry = SiteRegistryRepository(paths)
+    shell_id = "legacy-d6f5fe256cadb4e1"
+    shell = paths.ensure_site_dirs(shell_id)
+    Database(paths.site_db_path(shell_id)).initialize()
+    registry.register(SiteRecord(shell_id, "Legacy shell", shell))
+    manager.set_current_site_reference(shell_id, site_id=shell_id)
+    manager.set_current_site_reference("line-a", site_id="line-a")
+    before = paths.app_config_path.read_bytes()
+    previous_scope = manager.trackside_publication_scope()
+    assert shell_id in json.loads(before)["recent_sites"]
+
+    SiteAuditService(paths).audit_all()
+    clean = SiteCleanupApplicationService(paths)
+    plan = clean.prepare_cleanup(shell_id)
+    assert plan["can_delete"], plan["blocking_reasons"]
+    token = str(plan["cleanup_token"])
+    original_copy = site_lifecycle_module.shutil.copy2
+    latest = None
+
+    def fail_late(source, destination, *args, **kwargs):
+        nonlocal latest
+        if Path(destination).name != "cleanup-manifest.json":
+            return original_copy(source, destination, *args, **kwargs)
+        assert shell_id not in json.loads(paths.app_config_path.read_bytes())["recent_sites"]
+        assert manager.trackside_publication_scope() == previous_scope
+        if rollback_case == "later-activation":
+            command = (
+                "import sys; from pathlib import Path; "
+                "from netconsole.core.paths import PathResolver; "
+                "from netconsole.services.site_manager import SiteManager; "
+                "p = PathResolver(app_root=Path(sys.argv[1]), data_root=Path(sys.argv[2])); "
+                "SiteManager(p).set_current_site_reference('line-b', site_id='line-b')"
+            )
+            subprocess.run([sys.executable, "-c", command, str(paths.app_root), str(paths.data_root)],
+                           check=True, capture_output=True, timeout=30)
+            latest = paths.app_config_path.read_bytes()
+            after = manager.trackside_publication_scope()
+            assert after[:2] == ("line-b", "line-b") and after[2] != previous_scope[2]
+        if rollback_case == "source-occupied":
+            shell.mkdir()
+            (shell / "independent.txt").write_bytes(b"other operation owns this directory")
+        raise OSError("controlled TEST failure after recent-sites publication")
+
+    monkeypatch.setattr(site_lifecycle_module.shutil, "copy2", fail_late)
+    with pytest.raises(SiteStorageError) as caught:
+        get_handler("site_cleanup_apply")(JobContext(
+            token, "site_cleanup_apply", {"cleanup_token": token}, None, None, paths,
+        ))
+    assert caught.value.code == "SITE_CLEANUP_FAILED"
+    assert isinstance(caught.value.__cause__, OSError)
+    assert str(caught.value.__cause__) == "controlled TEST failure after recent-sites publication"
+    assert shell.is_dir() and registry.get(shell_id).root_path == shell
+    recycle = paths.archive_dir / "site-recycle" / f"{shell_id}-{token}"
+    transaction = json.loads((recycle / "transaction.json").read_text(encoding="utf-8"))
+    assert (recycle / "app.json").read_bytes() == before
+    assert (recycle / "registry.json").is_file()
+    if rollback_case == "source-occupied":
+        assert "回滚尚未确认" in str(caught.value)
+        assert clean.load_plan(token)["status"] == "rollback_required"
+        assert transaction["stage"] == "registry_updated" and (recycle / "site" / "db/devices.db").is_file()
+        assert (shell / "independent.txt").read_bytes() == b"other operation owns this directory"
+        return
+    assert clean.load_plan(token)["status"] == "rolled_back"
+    assert transaction["stage"] == "rolled_back" and not (recycle / "site").exists()
+    assert (latest is not None) == (rollback_case == "later-activation")
+    expected_config = latest if latest is not None else before
+    assert paths.app_config_path.read_bytes() == expected_config
+    # Enter the actual constructor's cold recovery: the handled failure's old
+    # app.json evidence must not be replayed over a newer activation.
+    SiteCleanupApplicationService(paths)
+    assert paths.app_config_path.read_bytes() == expected_config
+
+
 def test_cleanup_blocks_external_database_reference(tmp_path: Path) -> None:
     paths = _paths(tmp_path)
     manager = SiteManager(paths)
