@@ -345,3 +345,65 @@ def read_private_windows_test_crash_snapshot(root: Path, scope: str) -> WindowsT
         if {entry.name for entry in stream.iterdir()} != names:
             raise ValueError("Windows TEST crash evidence inventory changed while reading")
         return WindowsTestCrashSnapshot(owner.volume, owner.stream_id, ids, files)
+
+
+@contextmanager
+def open_private_windows_test_closed_heartbeat_view(
+    root: Path, scope: str,
+) -> Iterator[tuple[bytes, sqlite3.Connection]]:
+    """Pin the ordinary closed TEST files without creating or recovering anything.
+
+    This is a local read view, not seal verification or transfer authority.
+    Consume it within the context and validate the entire sealed receipt inventory
+    before publishing a projection. Crash WAL and unknown content fail closed.
+    """
+    _, stream = _test_paths(root, scope, None)
+    raw_name, index_name = "1.raw", "receipts.sqlite3"
+    expected_names = {raw_name, index_name}
+    with probe_private_windows_capture(root, scope) as owner, ExitStack() as held:
+        api, acl = _Win32(), _PrivateCaptureAcl()
+
+        def hold(name: str):
+            handle, identity = api.open_checked(
+                stream / name, held, directory=False, read_control=True, snapshot_reader=True,
+            )
+            if identity.volume != owner.volume:
+                raise ValueError("Windows closed Heartbeat evidence crossed a volume boundary")
+            acl.check(handle, protected=False)
+            return handle, bytes(identity.file_id)
+
+        def verify_inventory():
+            if {entry.name for entry in stream.iterdir()} != expected_names:
+                raise ValueError("Windows closed Heartbeat requires exact Raw/index without sidecars")
+
+        # The ordinary writer takes Raw exclusively first; a read view must
+        # exclude that writer before even examining the SQLite file inventory.
+        raw_handle, raw_id = hold(raw_name)
+        verify_inventory()
+        index_handle, index_id = hold(index_name)
+        if raw_id == index_id or owner.stream_id in {raw_id, index_id}:
+            raise ValueError("Windows closed Heartbeat file identities are not distinct")
+        raw_length = api.snapshot_length(raw_handle, 16 * 1024 * 1024)
+        index_length = api.snapshot_length(index_handle, 32 * 1024 * 1024)
+        if not raw_length or not index_length:
+            raise ValueError("Windows closed Heartbeat Raw and index must already exist")
+        verify_inventory()
+        raw = api.read_snapshot(raw_handle, raw_length)
+        # Both source handles remain held without write/delete sharing across
+        # SQLite access. Immutable mode is allowed only for this closed pair.
+        uri = (stream / index_name).as_uri() + "?mode=ro&immutable=1"
+        with closing(sqlite3.connect(uri, uri=True, timeout=0.0)) as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("PRAGMA trusted_schema=OFF")
+            # Only in-process SELECTs over the held index are needed. In
+            # particular a caller must not attach/create another database or
+            # turn off query_only through this view.
+            read_actions = {sqlite3.SQLITE_SELECT, sqlite3.SQLITE_READ, sqlite3.SQLITE_FUNCTION}
+            db.set_authorizer(lambda action, *_: sqlite3.SQLITE_OK if action in read_actions else sqlite3.SQLITE_DENY)
+            yield raw, db
+        verify_inventory()
+        if (
+            api.snapshot_length(raw_handle, raw_length) != raw_length
+            or api.snapshot_length(index_handle, index_length) != index_length
+        ):
+            raise ValueError("Windows closed Heartbeat evidence changed while reading")

@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import ctypes
-from contextlib import closing
+from contextlib import ExitStack, closing
 from ctypes import wintypes
 from hashlib import sha256
 import json
@@ -14,9 +14,11 @@ from uuid import UUID
 
 import pytest
 
+from netconsole.application.rail_transit.v2_heartbeat_timed_replay import _eligible
 from netconsole.core.database import Database
+from netconsole.core.v2_collection_engine import Capture, Received
 from netconsole.core.v2_heartbeat_shard_contract import heartbeat_shard_source
-from netconsole.core.v2_identity_contract import CaptureFormat, StreamKey, TargetRole
+from netconsole.core.v2_identity_contract import CaptureFormat, ObservationKey, StreamKey, TargetRole
 from netconsole.services.ground_unattended import heartbeat_v2
 from netconsole.storage import v2_windows_capture_probe as probe
 from netconsole.storage.v2_heartbeat_timing_witness import HeartbeatTimingWitness, TIMED_HEARTBEAT_SELECTOR, verified_inputs
@@ -104,6 +106,7 @@ def test_bundled_loopback_child_has_three_responses_and_durable_replay(private_g
     ))
     count = heartbeat_v2.capture_windows_test_heartbeat_loopback(root, stream, site_alias=_SITE, roster=_ROSTER)
     assert len(launched) == 1 and launched[0].poll() == 0
+    replay_roster = {ip: (mr, role) for ip, mr, role in _ROSTER}
     with open_private_windows_test_heartbeat(root, stream, site_alias=_SITE, roster=_ROSTER) as reader:
         sealed = reader.read_sealed()
         assert len(sealed) == count
@@ -119,21 +122,31 @@ def test_bundled_loopback_child_has_three_responses_and_durable_replay(private_g
             assert durable.raw.sha256 == sha256(payload).hexdigest()
             stamp, timeout = verified_inputs(HeartbeatTimingWitness(witness, sha256(witness).hexdigest()), item)
             assert timeout == 1000 and reader.confirm_timed(item, stamp, timeout).replayed
+            projection = _eligible(item, stamp, timeout, replay_roster)
             # Stderr or summaries are still part of Raw; only actual replies
             # count toward proof that all three fixed loopback probes ran.
             try:
                 value = json.loads(payload)
             except (UnicodeError, json.JSONDecodeError):
+                assert projection is None
                 continue
             response = value.get("resp") if isinstance(value, dict) else None
             if response is not None:
                 assert response["host"] == "127.0.0.1"
                 assert type(response["seq"]) is int
+                assert projection is not None
+                assert (projection.target, projection.mr_id, projection.address_role) == _ROSTER[0]
+                assert projection.fping_sequence == response["seq"] and projection.result == "REPLY"
+                assert projection.rtt_ms == response["rtt"] and projection.size == response["size"]
+                # Qualification is roster-scoped; Raw is untouched if no identity is authorized.
+                assert _eligible(item, stamp, timeout, {}) is None
                 observed_sequences.append(response["seq"])
                 timing = response["probe_timing"]
                 for key in ("planned_ns", "send_started_ns", "send_returned_ns", "deadline_ns", "event_ns"):
                     assert type(timing[key]) is int and timing[key] > 0
                 assert timing["deadline_ns"] - timing["send_started_ns"] == 1_000_000_000
+            else:
+                assert projection is None
         assert sorted(observed_sequences) == [0, 1, 2]
     assert raw.read_bytes() == b"".join(item.capture.payload for item, _, _ in sealed)
     with pytest.raises(ValueError, match="new generation"):
@@ -158,3 +171,66 @@ def test_interrupted_loopback_does_not_seal_confirmed_prefix(private_generation,
     with open_private_windows_test_heartbeat(root, stream, site_alias=_SITE, roster=_ROSTER) as reader:
         with pytest.raises(ValueError, match="seal required"):
             reader.read_sealed()
+
+
+def _seal_synthetic_private_generation(root, stream) -> bytes:
+    payload = b"closed read-only fixture\n"
+    item = Received(
+        ObservationKey(stream, 1), TIMED_HEARTBEAT_SELECTOR, 1,
+        Capture(payload, CaptureFormat.PROCESS_OUTPUT_BYTES, TargetRole.UNKNOWN), 1,
+    )
+    with open_private_windows_test_heartbeat(root, stream, site_alias=_SITE, roster=_ROSTER) as writer:
+        writer.confirm_timed(item, _STAMP, 1000)
+        writer.seal(1)
+    return payload
+
+
+def test_closed_heartbeat_view_never_changes_files(private_generation):
+    root, stream, raw = private_generation
+    expected = _seal_synthetic_private_generation(root, stream)
+    scope = heartbeat_windows_test_scope(stream)
+    index = raw.with_name("receipts.sqlite3")
+    inventory = {entry.name for entry in raw.parent.iterdir()}
+    assert inventory == {"1.raw", "receipts.sqlite3"}
+    before = {leaf.name: leaf.read_bytes() for leaf in (raw, index)}
+    with probe.open_private_windows_test_closed_heartbeat_view(root, scope) as (payload, db):
+        assert payload == expected
+        assert db.execute("SELECT sealed_count FROM heartbeat_segment WHERE id=1").fetchone() == (1,)
+        assert db.execute("SELECT SUM(size) FROM heartbeat_receipt").fetchone() == (len(payload),)
+        with pytest.raises(sqlite3.DatabaseError, match="not authorized|readonly"):
+            db.execute("UPDATE heartbeat_segment SET sealed_count=NULL")
+        with pytest.raises(sqlite3.DatabaseError, match="not authorized"):
+            db.execute("ATTACH DATABASE ? AS unexpected", (str(raw.with_name("unexpected.db")),))
+    assert {entry.name for entry in raw.parent.iterdir()} == inventory
+    assert {leaf.name: leaf.read_bytes() for leaf in (raw, index)} == before
+
+
+@pytest.mark.parametrize("name", ["receipts.sqlite3-wal", "receipts.sqlite3-shm", "receipts.sqlite3-journal", "unknown.bin"])
+def test_closed_heartbeat_view_rejects_unverified_inventory(private_generation, name):
+    root, stream, raw = private_generation
+    _seal_synthetic_private_generation(root, stream)
+    unknown = raw.with_name(name)
+    unknown.write_bytes(b"unverified TEST sidecar")
+    with pytest.raises(ValueError, match="without sidecars"):
+        with probe.open_private_windows_test_closed_heartbeat_view(root, heartbeat_windows_test_scope(stream)):
+            pytest.fail("must not offer bytes from an unresolved generation")
+    assert unknown.read_bytes() == b"unverified TEST sidecar"
+
+
+def test_closed_heartbeat_view_excludes_raw_and_index_writers(private_generation):
+    root, stream, raw = private_generation
+    _seal_synthetic_private_generation(root, stream)
+    scope = heartbeat_windows_test_scope(stream)
+    with probe.open_private_windows_test_raw(root, scope):
+        with pytest.raises(OSError) as raw_busy:
+            with probe.open_private_windows_test_closed_heartbeat_view(root, scope):
+                pytest.fail("cannot read an active Raw generation")
+        assert raw_busy.value.winerror == 32
+    with ExitStack() as held:
+        probe._Win32().open_checked(
+            raw.with_name("receipts.sqlite3"), held, directory=False, read_control=True, raw_writer=True,
+        )
+        with pytest.raises(OSError) as index_busy:
+            with probe.open_private_windows_test_closed_heartbeat_view(root, scope):
+                pytest.fail("cannot read an independently open writable index")
+        assert index_busy.value.winerror == 32
