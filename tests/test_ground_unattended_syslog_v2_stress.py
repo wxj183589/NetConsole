@@ -535,6 +535,8 @@ def test_standard_product_start_health_and_stop_archive_expose_projection_deferr
     from netconsole.backend.api.ground_unattended_router import router
     from netconsole.core.feature_flags import FeatureGate
     from netconsole.core.paths import PathResolver
+    from netconsole.core.storage_io import StorageProfileDetector, detect_storage_profile
+    from netconsole.services.ground_unattended import supervisor as ground_supervisor
     from netconsole.services.ground_unattended.application_service import GroundUnattendedApplicationService
     from netconsole.services.ground_unattended.supervisor import GroundUnattendedSupervisor
     from tests.test_ground_unattended_api import _admit_synthetic_control
@@ -577,6 +579,17 @@ def test_standard_product_start_health_and_stop_archive_expose_projection_deferr
     monkeypatch.setattr(socket, "socket", LoopbackSocket)
     monkeypatch.setattr(socket, "getaddrinfo", resolve_loopback)
     monkeypatch.setattr(subprocess, "Popen", forbid)
+
+    def no_cim_data(command, _timeout):
+        assert command[0] == "powershell"
+        assert f"DriveLetter '{paths.data_root.drive.upper().rstrip(':')}'" in command[-1]
+        return "[]"
+
+    def test_storage_profile(root, *, mode):
+        assert Path(root).resolve() == paths.data_root.resolve()
+        return detect_storage_profile(root, mode=mode, detector=StorageProfileDetector(command_runner=no_cim_data))
+
+    monkeypatch.setattr(ground_supervisor, "detect_storage_profile", test_storage_profile)
     site = "site-a"
     paths.site_dir(site).mkdir(parents=True)
     repository = GroundUnattendedRepository(paths.ground_unattended_db_path(site), site_id=site)
