@@ -37,6 +37,7 @@ from netconsole.core.performance_profiling import begin_request_profile, end_req
 from netconsole.core.runtime_environment import (
     is_packaged_runtime,
     prepare_startup_environment,
+    reject_legacy_desktop_on_v2_root,
     repository_workspace_root,
 )
 from netconsole.core.runtime_mode import RuntimeMode
@@ -220,6 +221,9 @@ def build_app(
 ) -> FastAPI:
     if _SESSION_TOKEN_RE.fullmatch(session_token) is None:
         raise ValueError("invalid Electron runtime session token")
+    reject_legacy_desktop_on_v2_root(None)
+    paths = paths if paths is not None else PathResolver()
+    reject_legacy_desktop_on_v2_root(paths.data_root)
     startup_profile_enabled = os.environ.get("NETCONSOLE_STARTUP_SQL_PROFILE") == "1"
     profile = token = None
     profile_started = monotonic()
@@ -371,9 +375,11 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
             if collection_profile not in {"", "disabled", "enabled", "standard"}:
                 # An invalid opt-out must not fall back to ordinary acquisition.
                 raise ValueError("NETCONSOLE_COLLECTION_MODE must be disabled, enabled, or standard for Electron Desktop")
+            reject_legacy_desktop_on_v2_root(None)
             _emit_startup_stage("paths_resolving", started_at)
             paths = PathResolver()
             if hasattr(paths, "data_root"):
+                reject_legacy_desktop_on_v2_root(paths.data_root)
                 data_environment(paths.data_root)
             _emit_startup_stage("paths_resolved", started_at)
             _log_host_environment_summary(paths)

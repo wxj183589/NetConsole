@@ -42,6 +42,32 @@ const FORBIDDEN_PERSISTENT_ROOTS = [
   'G:\\NetConsoleData',
 ]
 
+const V2_PERSISTENT_ROOT_MARKER = '.netconsole-v2-persistent'
+const V2_DESKTOP_NOT_READY = 'V2_PERSISTENT_RUNTIME_NOT_WIRED'
+
+function rejectLegacyDesktopOnV2Root(root: string): void {
+  try {
+    const canonical = safeRealPath(root)
+    for (const candidate of [root, canonical]) {
+      for (let current = candidate; ; current = dirname(current)) {
+        if (basename(current).toLowerCase() === 'netconsoledata-dev-v2') {
+          throw new Error(V2_DESKTOP_NOT_READY)
+        }
+        try {
+          lstatSync(resolve(current, V2_PERSISTENT_ROOT_MARKER))
+          throw new Error(V2_DESKTOP_NOT_READY)
+        } catch (error) {
+          const code = (error as NodeJS.ErrnoException).code
+          if (code !== 'ENOENT' && code !== 'ENOTDIR') throw error
+        }
+        if (dirname(current) === current) break
+      }
+    }
+  } catch {
+    throw new Error(V2_DESKTOP_NOT_READY)
+  }
+}
+
 export function resolveDesktopStorageContext(
   environment: NodeJS.ProcessEnv = process.env,
   systemTempRoot = tmpdir(),
@@ -50,6 +76,8 @@ export function resolveDesktopStorageContext(
 ): DesktopStorageContext {
   const requestedMode = environment.NETCONSOLE_STORAGE_MODE?.trim() || 'persistent'
   const configuredRoot = environment.NETCONSOLE_DATA_ROOT?.trim()
+  if (environment.NETCONSOLE_V2_PERSISTENT?.trim()) throw new Error(V2_DESKTOP_NOT_READY)
+  if (configuredRoot && isAbsolute(configuredRoot)) rejectLegacyDesktopOnV2Root(resolve(configuredRoot))
   if (requestedMode === 'persistent') {
     if (environment.NETCONSOLE_DEV_TEMP_DATA_ROOT === '1' || environment.NETCONSOLE_DEV_TEMP_USER_DATA_ROOT) {
       throw new Error('Persistent desktop runtime must not use temporary storage markers')

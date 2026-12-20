@@ -163,6 +163,38 @@ def validate_data_root(candidate: Path, *, mode: RuntimeMode | None = None) -> P
     return resolved
 
 
+V2_PERSISTENT_ROOT_MARKER = ".netconsole-v2-persistent"
+V2_PERSISTENT_INTENT_ENV = "NETCONSOLE_V2_PERSISTENT"
+V2_DESKTOP_NOT_READY = "V2_PERSISTENT_RUNTIME_NOT_WIRED"
+
+
+def reject_legacy_desktop_on_v2_root(root: Path | None) -> None:
+    """Leave a reserved V2 data root untouched until Desktop is wired to V2.
+
+    This is a read-only admission check, not a bootstrap operation. A marker
+    need not be valid to reserve its directory from legacy writes.
+    """
+
+    if os.environ.get(V2_PERSISTENT_INTENT_ENV, "").strip():
+        raise RuntimeError(V2_DESKTOP_NOT_READY)
+    if root is None:
+        return
+    raw = Path(root)
+    try:
+        canonical = raw.resolve()
+        for candidate in (raw, canonical):
+            for part in (candidate, *candidate.parents):
+                if part.name.casefold() == "netconsoledata-dev-v2":
+                    raise RuntimeError(V2_DESKTOP_NOT_READY)
+                try:
+                    (part / V2_PERSISTENT_ROOT_MARKER).lstat()
+                except (FileNotFoundError, NotADirectoryError):
+                    continue
+                raise RuntimeError(V2_DESKTOP_NOT_READY)
+    except OSError:
+        raise RuntimeError(V2_DESKTOP_NOT_READY) from None
+
+
 def data_environment(data_root: Path | None = None) -> DataEnvironmentInfo:
     """Read the explicit data-root environment marker.
 

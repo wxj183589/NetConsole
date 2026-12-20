@@ -1170,3 +1170,33 @@ def test_electron_runtime_cors_is_limited_to_declared_vite_origin(tmp_path, monk
     assert allowed.status_code == 200
     assert allowed.headers["access-control-allow-origin"] == "http://127.0.0.1:5173"
     assert "access-control-allow-origin" not in denied.headers
+
+
+@pytest.mark.parametrize("reservation", ["name", "marker", "explicit"])
+def test_persistent_v2_never_enters_legacy_electron_bootstrap(tmp_path, monkeypatch, reservation):
+    import io
+    from types import SimpleNamespace
+
+    from netconsole.backend import electron_runtime
+
+    path = tmp_path / ("NetConsoleData-dev-v2" if reservation == "name" else "custom-development")
+    if reservation == "marker":
+        path.mkdir()
+        # Corrupt metadata still reserves the directory from legacy writes.
+        (path / ".netconsole-v2-persistent").write_bytes(b"not a ready manifest")
+    if reservation == "explicit":
+        monkeypatch.setenv("NETCONSOLE_V2_PERSISTENT", "1")
+    monkeypatch.setattr(electron_runtime, "PathResolver", lambda: SimpleNamespace(data_root=path))
+    monkeypatch.setattr(
+        electron_runtime, "read_runtime_handshake",
+        lambda _: SimpleNamespace(session_token="a" * 32, ground_terminal_pin=None, synthetic_syslog_alias=None),
+    )
+    for operation in ("data_environment", "prepare_storage_manifest", "BackendInstanceLock", "create_app"):
+        monkeypatch.setattr(electron_runtime, operation, lambda *_a, **_k: pytest.fail("legacy bootstrap invoked"))
+    monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(path))
+    with pytest.raises(RuntimeError, match="V2_PERSISTENT_RUNTIME_NOT_WIRED"):
+        electron_runtime.build_app(electron_runtime.ElectronRuntimeOptions("127.0.0.1", 43123), "a" * 32)
+    # Real CLI reports the controlled backend startup failure instead of binding.
+    assert electron_runtime.main(["--port", "43123"], stdin=io.StringIO()) != 0
+    assert not (path / "runtime").exists()
+    assert not (path / "sites").exists()

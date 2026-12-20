@@ -1,4 +1,4 @@
-import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
@@ -132,5 +132,28 @@ describe('Electron desktop storage context', () => {
       rmSync(root, { recursive: true, force: true })
       rmSync(tempRoot, { recursive: true, force: true })
     }
+  })
+})
+
+describe('V2 business reservation before Desktop paths are created', () => {
+  it('never initializes the reserved development root or a damaged marker as legacy', () => {
+    const sandbox = mkdtempSync(join(tmpdir(), 'nc-v2-admission-'))
+    try {
+      const named = join(sandbox, 'NetConsoleData-dev-v2', 'sites')
+      expect(() => resolveDesktopStorageContext({ NETCONSOLE_DATA_ROOT: named }))
+        .toThrow('V2_PERSISTENT_RUNTIME_NOT_WIRED')
+      expect(existsSync(named)).toBe(false)
+      writeFileSync(join(sandbox, '.netconsole-v2-persistent'), 'damaged')
+      expect(() => resolveDesktopStorageContext({ NETCONSOLE_DATA_ROOT: join(sandbox, 'child') }))
+        .toThrow('V2_PERSISTENT_RUNTIME_NOT_WIRED')
+      expect(existsSync(join(sandbox, 'runtime'))).toBe(false)
+    } finally {
+      rmSync(sandbox, { recursive: true, force: true })
+    }
+  })
+
+  it('rejects explicit V2 intent before legacy path selection', () => {
+    expect(() => resolveDesktopStorageContext({ NETCONSOLE_V2_PERSISTENT: '1' }))
+      .toThrow('V2_PERSISTENT_RUNTIME_NOT_WIRED')
   })
 })
