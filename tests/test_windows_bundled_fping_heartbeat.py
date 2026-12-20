@@ -15,7 +15,8 @@ from uuid import UUID
 
 import pytest
 
-from netconsole.application.rail_transit.v2_heartbeat_timed_replay import _eligible
+from netconsole.application.rail_transit import v2_heartbeat_timed_replay as timed_replay
+from netconsole.application.rail_transit.v2_heartbeat_timed_replay import _eligible, qualify_closed_windows_test_heartbeat
 from netconsole.core.database import Database
 from netconsole.core.v2_collection_engine import Capture, Received
 from netconsole.core.v2_heartbeat_shard_contract import heartbeat_shard_source
@@ -108,6 +109,7 @@ def test_bundled_loopback_child_has_three_responses_and_durable_replay(private_g
     count = heartbeat_v2.capture_windows_test_heartbeat_loopback(root, stream, site_alias=_SITE, roster=_ROSTER)
     assert len(launched) == 1 and launched[0].poll() == 0
     replay_roster = {ip: (mr, role) for ip, mr, role in _ROSTER}
+    expected_observations = []
     with open_private_windows_test_heartbeat(root, stream, site_alias=_SITE, roster=_ROSTER) as reader:
         sealed = reader.read_sealed()
         assert len(sealed) == count
@@ -124,6 +126,7 @@ def test_bundled_loopback_child_has_three_responses_and_durable_replay(private_g
             stamp, timeout = verified_inputs(HeartbeatTimingWitness(witness, sha256(witness).hexdigest()), item)
             assert timeout == 1000 and reader.confirm_timed(item, stamp, timeout).replayed
             projection = _eligible(item, stamp, timeout, replay_roster)
+            expected_observations.append((item.key, durable.raw, stamp, timeout, projection))
             # Stderr or summaries are still part of Raw; only actual replies
             # count toward proof that all three fixed loopback probes ran.
             try:
@@ -149,7 +152,22 @@ def test_bundled_loopback_child_has_three_responses_and_durable_replay(private_g
             else:
                 assert projection is None
         assert sorted(observed_sequences) == [0, 1, 2]
-    assert raw.read_bytes() == b"".join(item.capture.payload for item, _, _ in sealed)
+    before_raw = raw.read_bytes()
+    index = raw.with_name("receipts.sqlite3")
+    before_index = index.read_bytes()
+    assert before_raw == b"".join(item.capture.payload for item, _, _ in sealed)
+    local_batch = qualify_closed_windows_test_heartbeat(root, stream, site_alias=_SITE, roster=_ROSTER)
+    assert local_batch.stream == stream
+    assert [
+        (obs.key, obs.raw, obs.host_output_read_time, obs.launch_timeout_ms, obs.probe)
+        for obs in local_batch.observations
+    ] == expected_observations
+    local_replies = [obs.probe for obs in local_batch.observations if obs.probe is not None]
+    assert sorted(probe.fping_sequence for probe in local_replies) == [0, 1, 2]
+    assert all((probe.target, probe.mr_id, probe.address_role) == _ROSTER[0] for probe in local_replies)
+    assert all(probe.result == "REPLY" for probe in local_replies)
+    assert raw.read_bytes() == before_raw and index.read_bytes() == before_index
+    assert {entry.name for entry in raw.parent.iterdir()} == {"1.raw", "receipts.sqlite3"}
     with pytest.raises(ValueError, match="new generation"):
         heartbeat_v2.capture_windows_test_heartbeat_loopback(root, stream, site_alias=_SITE, roster=_ROSTER)
     assert len(launched) == 1
@@ -235,3 +253,48 @@ def test_closed_heartbeat_view_excludes_raw_and_index_writers(private_generation
             with probe.open_private_windows_test_closed_heartbeat_view(root, scope):
                 pytest.fail("cannot read an independently open writable index")
         assert index_busy.value.winerror == 32
+
+
+@pytest.mark.parametrize("mismatch", ["tail", "alias"])
+def test_closed_heartbeat_qualification_rejects_entire_invalid_batch(private_generation, mismatch):
+    root, stream, raw = private_generation
+    payload = _seal_synthetic_private_generation(root, stream)
+    alias, error = _SITE, "Raw tail"
+    if mismatch == "tail":
+        raw.write_bytes(payload + b"unconfirmed synthetic tail")
+    else:
+        alias, error = "wrong-synthetic-site", "belongs to another shard"
+    before = raw.read_bytes()
+    index = raw.with_name("receipts.sqlite3")
+    before_index = index.read_bytes()
+    with pytest.raises(ValueError, match=error):
+        qualify_closed_windows_test_heartbeat(root, stream, site_alias=alias, roster=_ROSTER)
+    assert raw.read_bytes() == before
+    assert index.read_bytes() == before_index
+    assert {entry.name for entry in raw.parent.iterdir()} == {"1.raw", "receipts.sqlite3"}
+
+
+def test_closed_heartbeat_qualification_validates_last_witness_before_parsing(private_generation, monkeypatch):
+    root, stream, raw = private_generation
+    with open_private_windows_test_heartbeat(root, stream, site_alias=_SITE, roster=_ROSTER) as writer:
+        for n in (1, 2):
+            captured = Received(
+                ObservationKey(stream, n), TIMED_HEARTBEAT_SELECTOR, 1,
+                Capture(f"synthetic {n}\n".encode(), CaptureFormat.PROCESS_OUTPUT_BYTES, TargetRole.UNKNOWN), n,
+            )
+            writer.confirm_timed(captured, _STAMP, 1000)
+        writer.seal(2)
+    index = raw.with_name("receipts.sqlite3")
+    with closing(Database(index).connect()) as db:
+        db.execute("UPDATE heartbeat_receipt SET witness=? WHERE sequence=2", (b"{}",))
+        db.commit()
+    before = {leaf.name: leaf.read_bytes() for leaf in (raw, index)}
+
+    def no_prefix_parse(*args):
+        pytest.fail("an otherwise valid prefix must not escape batch verification")
+
+    monkeypatch.setattr(timed_replay, "_eligible", no_prefix_parse)
+    with pytest.raises(ValueError, match="receipt clock"):
+        qualify_closed_windows_test_heartbeat(root, stream, site_alias=_SITE, roster=_ROSTER)
+    assert {leaf.name: leaf.read_bytes() for leaf in (raw, index)} == before
+    assert {entry.name for entry in raw.parent.iterdir()} == {"1.raw", "receipts.sqlite3"}
