@@ -20,8 +20,8 @@
 | R2 | MR/MESH 与车辆质量 PC-21 | PARTIAL | 原始切换/MR/MESH 与独立主备；补录保库，明确偏移且无冲突才上轴，同批 AP 标签证据可定位；`40efb620` 的 MESH 切换报表和 XLSX 原文按真实来源隔离，缺少来源不推断；不是现场验证 | 未验工程时钟和原生界面 | 未验 | E 继续历史、回放和真实原文取证；车辆质量建模/评分暂停至有足够现场数据。按同站、同车、同会话、同快照和方向区间核对，未知不猜 | [G06](G06-archive-vehicle-link-scope.md)、[C15 M15～M18/M34](C15-module-migration.md) |
 | R2 | 多机身份与安全续补 PC-22 / C | BLOCKED | G07-A 已有轻量包、身份冲突与受信回执保护；待人工核对的回传已在预检明确提示，结构暂停，仍可仅导入原始数据。双库及收尾证据齐全时只补记完成，不回写并发编辑；证据不齐或漂移仍暂停 | 原生界面既有 46/46；本轮中断恢复 Linux 7/7，Windows 字节兼容和架构通过；Windows 完整回传尚未验证 | 未验 | G07-A 基础回传与幂等/人工处理纳入 RC2；G07-B 高级自动补偿、整库/整站自动续接独立延后。按下文防放行门，不自动补写 | 4845f3c4c2154a604853b3aa2ebb79f85f7e6026；不开放自动补写 |
 | R2 | 性能与代码治理 PC-23 | PARTIAL | F 已删除无有效调用的里程包装（−4 行），保留正式格式化及历史兼容；E24 是 120,000 事件、200 台 MR 的合成混合读写，未启默认。按 E03 同口径复测 392907de：1,296 文件、499,890 行，比 0a3253fe 增 487 行。Online MR 时间轴同一请求只查一次会话目录且避免混档；Linux 合成 4,393 个目录 P50 约 430→200 ms，37 次完整结果等价 | Online MR 查询与 API Windows 43/43；低配与现场性能未验 | 未验 | 固定同负载、等价结果，分冷热与读写权重，记录 P50/P95/P99、吞吐、CPU/RSS/磁盘。原 475,710 行，净增 24,180；目标 237,855，仍差 262,035。减半与 100× 不是首包门槛 | e591713c3155a101e7e791ac7cf701cb9256e5b0；[E24](E24-ground-event-index-mixed.md)、[E03](E03-product-code-governance.md) |
-| R3 | Windows 制品、安装/升级/回滚 PC-30 | BLOCKED | Windows 构建准备与 RC1 并行；Full Installer 和 Portable 分开生成，现有包装不满足旧版安全共存 | 工具链已就绪；测试版制品、原生安装/卸载及 Portable 重定位未验；干净源码 Renderer、Main、Preload 已构建，官方 Windows x64 运行时归档哈希匹配但 EXE 无 Authenticode，未启动 | 不适用 | 沿用旧 app ID/HKLM 指针及 Portable 用户配置查找，不可作为共存测试包。先隔离应用身份、两注册表视图、数据和 profile；普通启动与移动后各用合成旧版哨兵验不触碰，再固定同一 SHA 构建；包冒烟不代原生安装 | [构建规范](../../release/BUILD_AND_RELEASE.md)、[安装器数据根](../../../apps/desktop_electron/build/installer-data-root.nsh)、[Portable 数据根](../../../apps/desktop_electron/src/main/portable-data-root.ts) |
-| R3 | Electron 与低配长稳 PC-31 | BLOCKED | 旧 GUI/Backend 生命周期；只具备隔离实机、模拟及包 smoke 的分项路线 | 未验证真实 4C/8GiB、2C/4GiB 和 8/24/72h | 未验 | 依赖 PC-30；测 A→B→A、故障重启、停机资源释放、CPU/RSS/Private Bytes/线程/句柄/磁盘；模拟/强制回收不代正常退出和原生长稳；桌面 TEST 仍需同版本受信签名产物、启动前独立 profile 与网络边界证明 | [原架构 CH25/T19](V2-ARCHITECTURE-COMPLIANCE-MATRIX.md) |
+| R3 | Windows 制品、安装/升级/回滚 PC-30 | BLOCKED | Windows 构建准备与 RC1 并行；Full Installer 和 Portable 分开生成，现有包装不满足旧版安全共存 | 工具链已就绪；测试版制品、原生安装/卸载及 Portable 重定位未验；干净源码 Renderer、Main、Preload 已构建，锁定的官方 Windows x64 运行时归档 SHA-256 已验证；未完成隔离桌面启动及安装态验收 | 不适用 | 沿用旧 app ID/HKLM 指针及 Portable 用户配置查找，不可作为共存测试包。先隔离应用身份、两注册表视图、数据和 profile；普通启动与移动后各用合成旧版哨兵验不触碰，再固定同一 SHA 构建；包冒烟不代原生安装 | [构建规范](../../release/BUILD_AND_RELEASE.md)、[安装器数据根](../../../apps/desktop_electron/build/installer-data-root.nsh)、[Portable 数据根](../../../apps/desktop_electron/src/main/portable-data-root.ts) |
+| R3 | Electron 与低配长稳 PC-31 | BLOCKED | 旧 GUI/Backend 生命周期；只具备隔离实机、模拟及包 smoke 的分项路线 | 未验证真实 4C/8GiB、2C/4GiB 和 8/24/72h | 未验 | 依赖 PC-30；测 A→B→A、故障重启、停机资源释放、CPU/RSS/Private Bytes/线程/句柄/磁盘；模拟/强制回收不代正常退出和原生长稳；桌面 TEST 不要求 Authenticode；仍需启动前独立 profile 与网络边界证明，并遵守操作系统和执行环境的强制限制 | [原架构 CH25/T19](V2-ARCHITECTURE-COMPLIANCE-MATRIX.md) |
 | R3 | 真设备、局点长期验收 PC-32 | NOT_STARTED | 杭9/杭10 旧版验收只作历史参考，不代 V2 | 先过固定制品与真实低配 | 无本期新授权，不接现场 | 依赖 PC-30/31 和独立一致性证据；每个授权局点单独留证，故障恢复和长稳通过后才进入正式发布决策 | [杭9](../../release/HZ9_FIELD_COLLECTION_ACCEPTANCE.md)、[杭10](../../release/HZ10_FIELD_COLLECTION_ACCEPTANCE.md) |
 
 ## 依赖图、并发和进入条件
@@ -59,7 +59,7 @@
 | 阶段 | 验收边界和当前缺口 |
 | --- | --- |
 | RC0 接入准备 | 核对当前正式分支、已有候选、受信产品调用链及 Windows 工具链；同一整合 SHA 的 L4 结果要齐。已有锁定前端环境，A/W 待完整门禁。 |
-| RC1 核心采集 | PC-10/11/12/15 进入真实 Electron：Syslog、Quick Ping、Heartbeat 与统一采集调用链；PC-14 可启动、停止、确认排空及归档，失败不冒充完成。达成后构建独立数据根的内部包。当前只有源码构建和已核验的官方归档；现有桌面 EXE 未通过发布者签名门槛，未启动或构建测试安装包。 |
+| RC1 核心采集 | PC-10/11/12/15 进入真实 Electron：Syslog、Quick Ping、Heartbeat 与统一采集调用链；PC-14 可启动、停止、确认排空及归档，失败不冒充完成。达成后构建独立数据根的内部包。当前只有源码构建和已核验的官方归档；签名不再是内部测试门槛；隔离启动和新旧版本共存仍须验证。目前未完成桌面启动或测试安装包验收。 |
 | RC2 完整业务 | PC-13 轨旁 AP 与设备、PC-20 MR/MESH 基础历史回放、PC-22 基础轻量包和多机回传（待核对/人工恢复）。已验收的对应旧入口仅在测试版屏蔽，不双跑、双写或隐式回退；其他必需业务继续在原索引验收。交付 Windows x64 Full Installer 和 Portable。 |
 | RC3 现场候选 | 用同一制品验 PC-30/31：Windows 安装态、开发数据隔离、正常退出与资源释放、切站、多业务和故障恢复、回退；实际现场 PC-32 另行受控验收。 |
 

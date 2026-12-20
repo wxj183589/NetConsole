@@ -132,7 +132,9 @@ Package smoke 还会在最终冻结的 `resources/backend/NetConsoleBackend.exe`
 
 正式 Windows 用户入口固定为 `dist/electron/win-unpacked/NetConsole.exe`。`build.win.executableName` 必须保持为 `NetConsole`，并由 `package-smoke.mjs` 直接读取该构建配置，禁止在 smoke 脚本重复硬编码名称。`resources/backend/NetConsoleBackend.exe` 仅由 Electron Main 使用 `--electron-backend` 作为受管子进程启动；直接运行它会记录运行日志、显示提示并以非零状态退出，不能尝试启动源码 Electron 开发链。
 
-正式安装包发布门还需要在 Windows 图形环境完成人工启动、签名、安装/卸载和升级验收；必须额外覆盖全新 Windows 用户、无 Python/Node/pnpm/Git/Go/源码、普通用户、中文用户名或中文数据路径、工具集真实 UAC 接受/取消、不同第三方工具、包内 helper 存在且无控制台闪现、跨电脑 v4 普通 ZIP 完整包无需密码恢复全部凭据、导入/导出敏感警告、脱敏包凭据重录、本机 Electron 眼睛按钮显式读取与关闭清理，以及真实/仿真 H3C SSH 中文任务日志。这些工具提升项当前为 `IMPLEMENTED_UNVERIFIED`；单元测试、PyInstaller smoke 或 unpacked Electron smoke 不能替代人工验收。卸载不得删除 `D:\NetConsoleData`，也不得创建 LocalAppData 数据回退。
+当前 NetConsole V2 开发、内部 RC、安装版及免安装版允许无 Authenticode 构建，不要求购买或自签证书。内部测试先核实锁定 Electron 版本的官方来源与官方归档 SHA-256，仅在 Windows 和执行环境允许时运行；不得停用安全防护、修改系统信任或绕过强制限制。此决定不关闭 EXE 资源编辑，也不视为发布验收。
+
+正式安装包发布门仍需要在 Windows 图形环境完成人工启动、安装/卸载和升级验收；必须额外覆盖全新 Windows 用户、无 Python/Node/pnpm/Git/Go/源码、普通用户、中文用户名或中文数据路径、工具集真实 UAC 接受/取消、不同第三方工具、包内 helper 存在且无控制台闪现、跨电脑 v4 普通 ZIP 完整包无需密码恢复全部凭据、导入/导出敏感警告、脱敏包凭据重录、本机 Electron 眼睛按钮显式读取与关闭清理，以及真实/仿真 H3C SSH 中文任务日志。这些工具提升项当前为 `IMPLEMENTED_UNVERIFIED`；单元测试、PyInstaller smoke 或 unpacked Electron smoke 不能替代人工验收。卸载不得删除 `D:\NetConsoleData`，也不得创建 LocalAppData 数据回退。
 
 ## 外部工具与许可证阻塞
 
