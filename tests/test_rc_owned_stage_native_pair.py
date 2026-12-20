@@ -1,6 +1,8 @@
 """Actual source-only stage and marker admission, never an executable."""
 import json
 import os
+from pathlib import Path
+from tempfile import mkdtemp
 from types import SimpleNamespace
 
 import pytest
@@ -74,6 +76,15 @@ def fixture(tmp_path, monkeypatch, test_env):
     input_file.write_bytes(manifest_bytes)
     output = run / "stage-source" / "dist" / "_v2_rc_isolated_stages"
     output.mkdir(parents=True)
+    if os.name == "nt":
+        _set_fixture_acl(workspace, output)
+    else:
+        # The shared writer and admission are real. Only Win32 allocation and
+        # native pin/ACL operations are substituted in this Linux fixture.
+        monkeypatch.setattr(
+            verification, "_create_owned_stage_leaf",
+            lambda role, run_id, acl: Path(mkdtemp(prefix=f"{role.value}-", dir=output)),
+        )
     legacy = run / "NetConsole"
     legacy.mkdir()
     sentinel = legacy / "untouched"
@@ -153,3 +164,23 @@ def test_source_only_stage_does_not_trust_caller_modified_fixture_manifest(fixtu
         verification.verify_rc_owned_stage(native.RcTestRole.PORTABLE, _RUN)
     assert list(output.iterdir()) == []
     assert sentinel.read_bytes() == b"legacy TEST sentinel"
+
+
+
+def test_shared_writer_never_leaves_completed_descriptor_on_output_failure(fixture, monkeypatch):
+    _, _, output, sentinel, _ = fixture
+    _owners(fixture, native.RcTestRole.INSTALLED)
+    open_file = Path.open
+
+    def fail_one_stage_write(path, mode="r", *args, **kwargs):
+        if mode == "x" and path.parent.parent == output and path.name == "electron-package-metadata.json":
+            raise OSError("synthetic stage write failure")
+        return open_file(path, mode, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "open", fail_one_stage_write)
+    with pytest.raises(OSError, match="synthetic stage write"):
+        verification.verify_rc_owned_stage(native.RcTestRole.INSTALLED, _RUN)
+    stage, = output.iterdir()
+    assert {file.name for file in stage.iterdir()} == {"rc_backend_entry.py"}
+    assert sentinel.read_bytes() == b"legacy TEST sentinel"
+    stage.rename(output / "released-stage").rename(stage)
