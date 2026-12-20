@@ -24,6 +24,36 @@ export function projectRcPackagedIdentity(kind) {
   }
 }
 
+function exactOwnFields(value, expected) {
+  return Boolean(value && typeof value === 'object' && !Array.isArray(value)
+    && Object.keys(value).length === Object.keys(expected).length
+    && Object.entries(expected).every(([key, field]) => Object.hasOwn(value, key) && value[key] === field))
+}
+
+// Validate the closed, read-only staging contract. This does not verify a
+// binary or filesystem path and must never authorize packaged startup.
+export function matchesClosedRcPackagedPair(packageManifest, backendDescription, backendExecutableBasename) {
+  if (!packageManifest || typeof packageManifest !== 'object' || Array.isArray(packageManifest)
+      || !Object.hasOwn(packageManifest, 'name') || !Object.hasOwn(packageManifest, packageIdentityField)) {
+    return false
+  }
+  const metadata = packageManifest[packageIdentityField]
+  const kind = metadata?.artifactKind
+  if (kind !== 'installed' && kind !== 'portable') return false
+  const artifact = projectRcPackagedIdentity(kind)
+  const expectedMetadata = artifact.packageMetadata[packageIdentityField]
+  return packageManifest.name === artifact.packageName
+    && exactOwnFields(metadata, expectedMetadata)
+    && backendExecutableBasename === `${artifact.backendExecutableName}.exe`
+    && exactOwnFields(backendDescription, {
+      ...expectedMetadata,
+      backendExecutableName: artifact.backendExecutableName,
+      backendDataNamespace: artifact.backendDataNamespace,
+      profileNamespace: artifact.profileNamespace,
+      buildEnabled: false,
+    })
+}
+
 export function legacyPackagedStartupAllowed(packageManifest) {
   if (!packageManifest || typeof packageManifest !== 'object' || Array.isArray(packageManifest)
       || typeof packageManifest.name !== 'string' || !packageManifest.name) {

@@ -412,7 +412,9 @@ export function registerDesktopIpc(
     DESKTOP_IPC.restartBackend,
     trusted(async (value) => {
       try {
-        await dependencies.restartBackend?.(validateSiteStorageRestartRequest(value))
+        const request = validateSiteStorageRestartRequest(value)
+        if (!dependencies.restartBackend) return { success: false, error: '本地 Backend 重启服务尚未就绪。' }
+        await dependencies.restartBackend(request)
         return { success: true }
       } catch (cause) {
         return { success: false, error: backendRestartErrorMessage(cause) }

@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url'
 
 import {
   legacyPackagedStartupAllowed,
+  matchesClosedRcPackagedPair,
   projectRcPackagedIdentity,
   requireLegacyPackagedStartup,
 } from '../../apps/desktop_electron/src/main/rc-packaged-identity.mjs'
@@ -37,6 +38,40 @@ test('install and portable metadata share a manifest but no legacy or peer names
   assert.notEqual(installed.registrySubkey.toLowerCase(), 'netconsole')
   assert.equal(portable.nsisGuid, undefined)
   assert.notEqual(portable.modeMarker, 'portable.mode')
+})
+
+test('closed RC pairing rejects cross-artifact metadata and legacy executable aliases', () => {
+  for (const kind of ['installed', 'portable']) {
+    const other = kind === 'installed' ? 'portable' : 'installed'
+    const projected = projectRcPackagedIdentity(kind)
+    const peer = projectRcPackagedIdentity(other)
+    const manifest = projected.packageMetadata
+    const basename = `${projected.backendExecutableName}.exe`
+    const descriptor = {
+      ...manifest.netconsoleRcTestIdentity,
+      backendExecutableName: projected.backendExecutableName,
+      profileNamespace: projected.profileNamespace,
+      backendDataNamespace: projected.backendDataNamespace,
+      buildEnabled: false,
+    }
+    assert.equal(matchesClosedRcPackagedPair(manifest, descriptor, basename), true)
+    assert.equal(legacyPackagedStartupAllowed(manifest), false)
+    for (const rejected of ['NetConsoleBackend.exe', `./${basename}`, `${basename}.`, basename.toLowerCase(), `${peer.backendExecutableName}.exe`]) {
+      assert.equal(matchesClosedRcPackagedPair(manifest, descriptor, rejected), false)
+    }
+    for (const rejected of [
+      { ...descriptor, buildEnabled: true },
+      { ...descriptor, backendExecutableName: 'NetConsoleBackend' },
+      { ...descriptor, profileNamespace: peer.profileNamespace },
+      { ...descriptor, backendDataNamespace: peer.backendDataNamespace },
+      { ...descriptor, artifactKind: other },
+      { ...descriptor, legacyFallback: true },
+      // Inherited values are not emitted own build metadata.
+      Object.create(descriptor),
+    ]) assert.equal(matchesClosedRcPackagedPair(manifest, rejected, basename), false)
+    assert.equal(matchesClosedRcPackagedPair(peer.packageMetadata, descriptor, basename), false)
+    assert.equal(matchesClosedRcPackagedPair(legacy, descriptor, basename), false)
+  }
 })
 
 test('wrong, incomplete or unreadable identity cannot continue past the startup gate', () => {

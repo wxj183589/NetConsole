@@ -73,6 +73,31 @@ class RcBackendStageTests(unittest.TestCase):
             self.assertEqual(metadata, projection["packageMetadata"])
             self.assertFalse(projection["buildEnabled"])
 
+    @unittest.skipUnless(shutil.which("node"), "Node is needed to validate Python/Electron pairing")
+    def test_generated_backend_description_passes_the_closed_electron_pair_contract(self):
+        validator = _ROOT / "apps" / "desktop_electron" / "src" / "main" / "rc-packaged-identity.mjs"
+        check = (
+            'import { readFileSync } from "node:fs";'
+            'const { matchesClosedRcPackagedPair } = await import(process.argv[1]);'
+            'const [manifest, descriptor, basename] = JSON.parse(readFileSync(0, "utf8"));'
+            'if (!matchesClosedRcPackagedPair(manifest, descriptor, basename)) process.exitCode = 1;'
+        )
+        for kind in ("installed", "portable"):
+            with self.subTest(kind=kind):
+                stage = prepare_rc_stage.prepare_stage(self.root, kind)
+                manifest = json.loads((stage / "electron-package-metadata.json").read_text(encoding="utf-8"))
+                freeze = json.loads((stage / "rc-stage.json").read_text(encoding="utf-8"))["freezePlan"]
+                description = subprocess.run(
+                    [sys.executable, "-I", str(stage / "rc_backend_entry.py"), "--describe-rc-backend"],
+                    capture_output=True, text=True, timeout=10, check=True,
+                )
+                result = subprocess.run(
+                    [shutil.which("node"), "--input-type=module", "-e", check, validator.as_uri()],
+                    input=json.dumps([manifest, json.loads(description.stdout), Path(freeze["expectedExecutable"]).name]),
+                    capture_output=True, text=True, timeout=10,
+                )
+                self.assertEqual(result.returncode, 0, result.stderr)
+
     def test_detached_generated_entrypoint_has_identity_but_never_dispatches(self):
         stage = prepare_rc_stage.prepare_stage(self.root, "portable")
         detached = self.root / "detached.py"
