@@ -6,6 +6,7 @@ import base64
 import gzip
 import io
 import json
+import os
 import socket
 import zipfile
 from concurrent.futures import ThreadPoolExecutor
@@ -732,6 +733,7 @@ def test_actual_managed_dual_stop_drains_two_sources_and_never_reopens_their_sea
     assert snapshot() == before
 
 
+@pytest.mark.skipif(os.name != "posix", reason="requires the POSIX isolated V2 Raw and run ledger")
 def test_managed_dual_stop_during_lifespan_exit_retains_only_confirmed_raw(managed_setup, monkeypatch):
     from netconsole.services.ground_unattended.application_service import GroundUnattendedError
 
