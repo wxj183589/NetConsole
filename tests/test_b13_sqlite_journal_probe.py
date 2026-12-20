@@ -3,14 +3,14 @@ from pathlib import Path
 
 import pytest
 
-from scripts.dev.b13_sqlite_journal_probe import _scope, run
-
 pytestmark = pytest.mark.skipif(
     platform.system() != "Linux", reason="Linux SQLite worker probe"
 )
 
 
 def test_linux_probe_equivalence_and_recovery(tmp_path, monkeypatch):
+    from scripts.dev.b13_sqlite_journal_probe import run
+
     monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
     monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(tmp_path / "not-the-probe"))
     monkeypatch.setenv("PYTHONPATH", str(Path.cwd() / "src"))
@@ -29,6 +29,8 @@ def test_linux_probe_equivalence_and_recovery(tmp_path, monkeypatch):
 
 
 def test_scope_denies_overlap(tmp_path, monkeypatch):
+    from scripts.dev.b13_sqlite_journal_probe import _scope, run
+
     monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
     monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(tmp_path / "not-the-probe"))
     base = _scope()
