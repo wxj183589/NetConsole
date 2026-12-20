@@ -1016,3 +1016,45 @@ def test_query_service_has_no_qt_dependency() -> None:
     source = Path("src/netconsole/services/online_mr/query_service.py").read_text(encoding="utf-8")
     assert "PySide6" not in source
     assert "QObject" not in source
+
+
+def test_timeline_uses_one_session_lookup_for_notes_and_parsed_rows(tmp_path: Path, monkeypatch) -> None:
+    service = _service(tmp_path)
+    # Legacy archives can reuse a session basename for two different MR identities.
+    first = _session(service, "duplicate-session", mr="MR-01")
+    second = _session(service, "duplicate-session", mr="MR-02")
+    for folder, label in ((first, "first"), (second, "second")):
+        (folder / "manual_notes.jsonl").write_text(
+            "bad JSON\n" + json.dumps({"local_time": "2026-07-13 10:00:00", "note": f"{label}-note"}) + "\n",
+            encoding="utf-8",
+        )
+        with sqlite3.connect(folder / "parsed" / "online_diagnosis.sqlite") as connection:
+            connection.execute(
+                "CREATE TABLE analysis_events (id INTEGER PRIMARY KEY, collector_time TEXT, "
+                "event_type TEXT, severity TEXT, summary_text TEXT, details_json TEXT)"
+            )
+            connection.execute(
+                "INSERT INTO analysis_events VALUES (1, '2026-07-13 10:00:01', 'diagnosis', 'info', ?, '{}')",
+                (f"{label}-event",),
+            )
+
+    ordered = service.store.list_session_dirs("site-a")
+    assert len(ordered) == 2 and set(ordered) == {first, second}
+    label = "first" if ordered[0] == first else "second"
+    scans = []
+
+    def enumerate_sessions(site):
+        assert site == "site-a"
+        scans.append(site)
+        # Model a concurrent archive refresh changing which duplicate is first.
+        return ordered if len(scans) == 1 else ordered[::-1]
+
+    monkeypatch.setattr(service.store, "list_session_dirs", enumerate_sessions)
+    rows = service.query_timeline("site-a", "duplicate-session", limit=2)
+    assert [row.title for row in rows] == [f"{label}-note", f"{label}-event"]
+    assert rows[0].event_id == "note-1"
+    assert scans == ["site-a"]
+    scans.clear()
+    retained = service.list_notes("site-a", "duplicate-session", limit=1)
+    assert [row.title for row in retained] == [f"{label}-note"]
+    assert scans == ["site-a"]

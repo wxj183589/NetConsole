@@ -2427,6 +2427,11 @@ class OnlineMrQueryService:
     def list_notes(self, site_id: str, session_id: str, *, limit: int = 200, offset: int = 0) -> list[OnlineMrManualNoteDTO]:
         limit, offset = self._pagination(limit, offset)
         session_dir = self._find_session(site_id, session_id)
+        return self._read_manual_notes(session_dir, session_id, limit=limit, offset=offset)
+
+    def _read_manual_notes(
+        self, session_dir: Path, session_id: str, *, limit: int, offset: int,
+    ) -> list[OnlineMrManualNoteDTO]:
         path = session_dir / "manual_notes.jsonl"
         if not path.is_file():
             return []
@@ -2459,9 +2464,11 @@ class OnlineMrQueryService:
     def query_timeline(self, site_id: str, session_id: str, *, limit: int = 500, offset: int = 0) -> list[OnlineMrTimelineEventDTO]:
         limit, offset = self._pagination(limit, offset)
         fetch_limit = min(MAX_QUERY_LIMIT, offset + limit)
-        notes = self.list_notes(site_id, session_id, limit=fetch_limit)
-        rows = [OnlineMrTimelineEventDTO(**note.model_dump()) for note in notes]
+        # Keep both sources on the same selected archive, even if that basename
+        # appears in multiple MR directories and the inventory changes mid-read.
         session_dir = self._find_session(site_id, session_id)
+        notes = self._read_manual_notes(session_dir, session_id, limit=fetch_limit, offset=0)
+        rows = [OnlineMrTimelineEventDTO(**note.model_dump()) for note in notes]
         path = session_dir / "parsed" / "online_diagnosis.sqlite"
         if path.is_file():
             try:
