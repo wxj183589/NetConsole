@@ -2427,6 +2427,7 @@ class _DeviceNameReviewChanged(RuntimeError):
 def _pending_database_recovery(stage: str | None) -> None:
     evidence = {
         "DEVICES_CONFIRMED_TASKS_UNCONFIRMED": "设备库提交已确认，任务库提交尚未确认。",
+        "TASKS_CONFIRMED_DEVICES_UNCONFIRMED": "任务库提交已确认，但缺少设备库提交证据，与正常提交顺序不符，需人工核对。",
         "DATABASES_CONFIRMED_FINALIZATION_UNCONFIRMED": "设备库和任务库提交已确认，回传收尾尚未确认。",
     }.get(stage, "尚未取得可核对的提交证据。")
     _raise(
