@@ -4029,3 +4029,65 @@ def test_legacy_site_requires_audit_before_exporting_field_collection_package(
         )
 
     assert error.value.code == "SITE_SYNC_AUDIT_REQUIRED"
+
+
+def test_first_run_rollback_preserves_later_cooperating_pointer_writer(tmp_path, monkeypatch):
+    import time
+    from netconsole.services import site_storage
+
+    paths = _paths(tmp_path)
+    service = SiteApplicationService(paths)
+    ready = tmp_path / "pointer-child-ready"
+    acquired = tmp_path / "pointer-child-acquired"
+    child_code = """
+import sys
+from pathlib import Path
+from netconsole.core.paths import PathResolver
+from netconsole.services.site_manager import SiteManager
+from netconsole.core.interprocess_lock import interprocess_file_lock
+paths = PathResolver(app_root=Path(sys.argv[1]), data_root=Path(sys.argv[2]))
+Path(sys.argv[3]).touch()
+with interprocess_file_lock(paths.runtime_dir / "locks" / "site-pointer.lock"):
+    Path(sys.argv[4]).touch()
+    paths.site_dir("later").mkdir(parents=True)
+    SiteManager(paths).set_current_site_reference("later", site_id="later")
+"""
+    original_log = site_storage.app_logger.log_info
+    child = None
+    observed_wait = False
+
+    def fail_after_publication(code, *args, **kwargs):
+        nonlocal child, observed_wait
+        if code != "FIRST_RUN_INITIALIZED":
+            return original_log(code, *args, **kwargs)
+        assert service.manager.trackside_publication_scope()[:2] == ("demo", "demo")
+        child = subprocess.Popen([
+            sys.executable, "-c", child_code, str(paths.app_root), str(paths.data_root), str(ready), str(acquired),
+        ])
+        deadline = time.monotonic() + 15
+        while not ready.exists():
+            assert child.poll() is None
+            assert time.monotonic() < deadline
+            time.sleep(0.02)
+        deadline = time.monotonic() + 2
+        while not acquired.exists() and time.monotonic() < deadline:
+            assert child.poll() is None
+            time.sleep(0.02)
+        observed_wait = not acquired.exists()
+        raise OSError("synthetic failure after first-run publication")
+
+    monkeypatch.setattr(site_storage.app_logger, "log_info", fail_after_publication)
+    try:
+        with pytest.raises(SiteStorageError) as failed:
+            service.initialize_first_run_site(site_id="demo")
+        assert failed.value.code == "FIRST_RUN_INITIALIZATION_FAILED"
+        assert child is not None and child.wait(timeout=15) == 0
+        assert acquired.is_file()
+        assert observed_wait, "a competing pointer writer entered before first-run rollback"
+        assert service.manager.trackside_publication_scope()[:2] == ("later", "later")
+        assert not paths.site_dir("demo").exists()
+        assert not service.registry.path.exists()
+    finally:
+        if child is not None and child.poll() is None:
+            child.terminate()
+            child.wait(timeout=10)

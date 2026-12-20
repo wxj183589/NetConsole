@@ -1231,7 +1231,9 @@ class SiteApplicationService:
         selected_site_id = validate_site_id(site_id)
         selected_display_name = str(display_name or "默认局点").strip() or selected_site_id
 
-        with storage_lock(self.paths, "first-run-initialization"):
+        # Keep the empty-root observation, pointer publication and rollback
+        # ordered with normal active-site writers. The nested publish is reentrant.
+        with storage_lock(self.paths, "first-run-initialization"), self.manager.active_pointer_lock():
             records = self.registry.persisted_records()
             if records:
                 return None

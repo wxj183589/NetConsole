@@ -96,14 +96,14 @@ class SiteManager:
             "current_site", "active_site_id", "trackside_site_activation",
         ))
 
-    def _pointer_lock(self):
+    def active_pointer_lock(self):
         # Outer lifecycle locks -> this pointer lock -> outgoing database.
         # Trackside workers read the atomic pointer without taking this lock.
         return interprocess_file_lock(self.paths.runtime_dir / "locks" / "site-pointer.lock")
 
     def set_current_site_reference(self, site_name: str, *, site_id: str = "") -> None:
         """Persist the physical compatibility pointer and its stable ID together."""
-        with self._pointer_lock():
+        with self.active_pointer_lock():
             self._set_current_site_reference(site_name, site_id=site_id)
 
     def _set_current_site_reference(self, site_name: str, *, site_id: str) -> None:
@@ -165,7 +165,7 @@ class SiteManager:
             if before_selection is not None:
                 before_selection(current_site)
             return current_site
-        with self._pointer_lock():
+        with self.active_pointer_lock():
             return self._select_current_site(before_selection)
 
     def _select_current_site(self, before_selection: Callable[[str], None] | None) -> str:
@@ -281,7 +281,7 @@ class SiteManager:
         save_site_metadata(self.paths, site_name, metadata)
 
     def ensure_app_config(self) -> dict[str, object]:
-        with self._pointer_lock():
+        with self.active_pointer_lock():
             current_site = self.get_current_site()
             config = self._load_config()
             normalized = {
