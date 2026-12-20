@@ -905,3 +905,59 @@ def test_peer_quality_uses_radio_scoped_segments_and_switch_counts():
     assert by_radio[2]["switch_in_count"] == 0
     assert by_radio[2]["switch_out_count"] == 1
     assert by_radio[2]["flap_related_count"] == 1
+
+
+def test_report_switch_raw_evidence_stays_in_own_source_at_overlapping_radio_time(tmp_path):
+    paths = PathResolver(tmp_path)
+    profile = MeshStorageService("demo", paths).create_mr_profile("TEST-MR-Overlap")
+    first = tmp_path / "own" / "mesh.log"
+    unrelated = tmp_path / "overlapping" / "mesh.log"
+    first.parent.mkdir()
+    unrelated.parent.mkdir()
+    line = "[1] {state} {peer} 2025/12/03 10:12:30 0d 00h 00m 03s 1 36/43 2%/4% 45%/47% 3/1 15/27 60/72060 88/105 0/5000 2/297 314/0 0/93 0/0 0/0 0/0"
+    stamps = ("[1] 2025/12/03 10:12:33.000 (2)", "[1] 2025/12/03 10:12:34.000 (4)")
+    first.write_text("\n".join((
+        stamps[0], line.format(state="Active", peer="30f5-277a-5a2f"),
+        stamps[1], line.format(state="Active", peer="30f5-277a-5a30"),
+    )), encoding="utf-8")
+    unrelated.write_text("\n".join((
+        stamps[0], line.format(state="Active", peer="30f5-277a-5a31"),
+        line.format(state="Standy", peer="30f5-277a-5a2f"),
+        stamps[1], line.format(state="Active", peer="30f5-277a-5a31"),
+    )), encoding="utf-8")
+    MeshImportService("demo", paths).import_files(profile, [first, unrelated])
+    index_path = paths.mesh_mr_db_path("demo", profile.safe_folder_name)
+    assert len(MeshMrRepository(index_path, read_only=True).list_source_files()) == 2
+    report = MeshAnalysisReportService(index_path, profile.display_name).build_report(
+        MeshReportOptions(export_mode="diagnostic", include_raw_evidence=True)
+    )
+    (event,) = report.switch_events
+    assert event["switch_time"] == "2025-12-03 10:12:34"
+    evidence = [item for item in report.raw_evidence if item["evidence_id"] == event["evidence_id"]]
+    assert [item["peer_mac"] for item in evidence] == ["30f5-277a-5a2f", "30f5-277a-5a30"]
+    assert len({item["source_file"] for item in evidence}) == 1
+    report_path = MeshAnalysisExcelReportExporter().export(report, tmp_path / "source-isolation.xlsx")
+    with report_path.open("rb") as artifact:
+        workbook = load_workbook(artifact, read_only=True)
+        try:
+            evidence_rows = list(workbook["原始证据"].values)
+            ids = evidence_rows[0].index(REPORT_FIELD_LABELS["evidence_id"])
+            report_rows = [row for row in evidence_rows[1:] if row[ids] == event["evidence_id"]]
+            assert len(report_rows) == 2
+        finally:
+            workbook.close()
+
+
+
+def test_legacy_mesh_switch_does_not_claim_raw_evidence_without_source_identity():
+    from netconsole.services.mesh_quality_analysis import build_quality_report
+
+    rows = [
+        _row("2025-12-03 10:00:00.000", PEER_A),
+        _row("2025-12-03 10:00:01.000", PEER_B),
+    ]
+    report = build_quality_report(rows, [], [], "TEST-MR", "", "MR_RAW_MESH_LOG", MeshQualityRules())
+    (event,) = report.switch_events
+    assert event["source_file_id"] is None
+    assert event["switch_time"] == "2025-12-03 10:00:01"
+    assert all(item["evidence_id"] != event["evidence_id"] for item in report.raw_evidence)

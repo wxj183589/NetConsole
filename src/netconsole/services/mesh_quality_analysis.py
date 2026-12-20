@@ -597,6 +597,7 @@ def analyze_switch_events(segments: list[dict[str, object]], samples: list[dict[
                 {
                     "sequence": len(events) + 1,
                     "radio": radio,
+                    "source_file_id": current.get("source_file_id"),
                     "switch_time": current.get("start_time"),
                     "from_peer": previous.get("active_peer_mac"),
                     "from_peer_ap_name": previous.get("peer_ap_name") or "",
@@ -892,9 +893,18 @@ def collect_raw_evidence(rows: list[dict[str, object]], switches: list[dict[str,
             )
 
     for event in switches:
+        source_id = event.get("source_file_id")
+        # A legacy switch without a bound source is still a switch, but the
+        # overlapping radio/time window cannot prove ownership of raw lines.
+        if type(source_id) is not int or source_id <= 0:
+            continue
         radio = event.get("radio")
         switch_time = event.get("switch_time")
-        add("切换事件分析", event.get("sequence"), event.get("switch_type"), str(event.get("evidence_id") or ""), _rows_around(time_index, radio, switch_time, 5))
+        own_rows = [
+            row for row in _rows_around(time_index, radio, switch_time, 5)
+            if row.get("source_file_id") == source_id
+        ]
+        add("切换事件分析", event.get("sequence"), event.get("switch_type"), str(event.get("evidence_id") or ""), own_rows)
     for event in anomalies:
         radio = event.get("radio")
         add("异常事件分析", event.get("event_sequence"), event.get("event_type"), str(event.get("evidence_id") or ""), _rows_between_time(time_index, radio, event.get("event_time_start"), event.get("event_time_end")))
