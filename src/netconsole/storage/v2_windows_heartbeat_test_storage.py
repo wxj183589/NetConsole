@@ -236,6 +236,14 @@ class _HeartbeatReceiptSegment:
             if sealed is None:
                 self._db.execute("UPDATE heartbeat_segment SET sealed_count=? WHERE id=1", (expected_count,))
 
+    def require_empty(self) -> None:
+        """A new child must not reopen a generation with prior evidence."""
+        with self._transaction():
+            if self._seal_count() is not None or self._size() or self._db.execute(
+                "SELECT 1 FROM heartbeat_receipt LIMIT 1"
+            ).fetchone() is not None:
+                raise ValueError("finite Heartbeat producer requires a new generation")
+
     def read_sealed(self) -> tuple[tuple[Received, DurableReceipt, bytes], ...]:
         # This is the local closed-generation witness, not a sender-origin transfer proof.
         with self._transaction():
