@@ -163,6 +163,7 @@ def test_private_windows_capture_checks_same_handle_owner_dacl(tmp_path, monkeyp
     _assert_native_heartbeat_receipt(root)
     _assert_native_quick_ping_receipt(root)
     _assert_native_finite_quick_ping(root, active)
+    _assert_native_factory_quick_ping(root, set_fixture_acl, monkeypatch)
     _assert_native_product_receiver(root, active)
     _assert_native_receiver_process_interruption(tmp_path, root, active)
     _assert_crash_snapshot_guard(tmp_path, root, set_fixture_acl)
@@ -691,3 +692,61 @@ def _assert_native_finite_quick_ping(root, active):
     finally:
         pointer.unlink()
         config.rmdir()
+
+def _assert_native_factory_quick_ping(root, set_fixture_acl, monkeypatch):
+    from contextlib import closing
+    import json
+    from uuid import UUID
+
+    from fastapi.testclient import TestClient
+
+    from netconsole.application.rail_transit.v2_windows_local_quick_ping import (
+        LocalTestQuickPingRegistration, WindowsLocalQuickPingOwner,
+    )
+    from netconsole.backend.api.main import create_app
+    from netconsole.core.database import Database
+    from netconsole.core.paths import PathResolver
+    from netconsole.core.runtime_mode import RuntimeMode
+    from netconsole.services.ground_unattended.quick_ping_v2 import QuickPingOutputScope
+    from tests.test_trackside_ap_plan_endpoint_stability import _NoopAsyncService
+
+    run = root.parent.with_name("finite-product")
+    run.mkdir()
+    set_fixture_acl(run)
+    active = run / "active"
+    active.mkdir()
+    capture = run / "v2-capture"
+    slot = "9" * 64
+    directory = capture / slot
+    directory.mkdir(parents=True)
+    raw = directory / "1.raw"
+    raw.touch(exist_ok=False)
+    index = directory / "receipts.sqlite3"
+    with closing(Database(index).connect()) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    scope = QuickPingOutputScope("demo", str(UUID(int=91)), "owned-mr", "127.0.0.1", "PRIMARY")
+    owner = WindowsLocalQuickPingOwner(
+        LocalTestQuickPingRegistration(capture, slot, str(UUID(int=90)), scope),
+    )
+    with monkeypatch.context() as scoped:
+        scoped.setenv("NETCONSOLE_DATA_ROOT", str(active))
+        token = "Q" * 48
+        app = create_app(
+            RuntimeMode.TEST, paths=PathResolver(run / "app", active), desktop_session_token=token,
+            local_test_quick_ping_owner=owner,
+            agent_service=_NoopAsyncService(), traffic_service=_NoopAsyncService(),
+        )
+        assert raw.read_bytes() == b""
+        with TestClient(app, headers={"x-netconsole-session": token}) as client:
+            assert client.get("/api/health").status_code == 200
+            evidence = app.state.local_test_quick_ping_owner.capture()
+            assert len(evidence.samples) == 3
+            lines = [item.capture.received.capture.payload for item in evidence.samples]
+            summary = evidence.raw_summary.capture.received.capture.payload
+            assert [json.loads(line)["resp"]["seq"] for line in lines] == [0, 1, 2]
+            assert json.loads(summary)["summary"]["xmt"] == 3
+            assert raw.read_bytes() == b"".join([*lines, summary])
+            with pytest.raises(ValueError, match="one-use"):
+                owner.capture()
+        with pytest.raises(ValueError, match="not active"):
+            owner.capture()

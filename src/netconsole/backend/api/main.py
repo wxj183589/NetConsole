@@ -27,6 +27,7 @@ from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, Redirect
 from fastapi.staticfiles import StaticFiles
 
 from netconsole.application.rail_transit.v2_windows_local_heartbeat_history import WindowsLocalHeartbeatOwner
+from netconsole.application.rail_transit.v2_windows_local_quick_ping import WindowsLocalQuickPingOwner
 from netconsole.application.rail_transit.v2_windows_local_syslog_crash import WindowsLocalSyslogCrashOwner
 from netconsole.application.ac.web_application_service import AcWebApplicationService
 from netconsole.application.desktop import DesktopActionResolver, DesktopActionService
@@ -434,6 +435,7 @@ def create_app(
     ground_v2_terminal_reader: GroundTerminalRunReader | None = None,
     local_test_heartbeat_owner: WindowsLocalHeartbeatOwner | None = None,
     local_test_syslog_crash_owner: WindowsLocalSyslogCrashOwner | None = None,
+    local_test_quick_ping_owner: WindowsLocalQuickPingOwner | None = None,
     ac_history_single_ap_reader: bool = False,
     trackside_online_age_clock: Callable[[], datetime] | None = None,
 ) -> FastAPI:
@@ -452,6 +454,20 @@ def create_app(
         or os.environ.get("NETCONSOLE_DEV_REAL_DATA") == "1"
     ):
         raise ValueError("trackside request age candidate requires isolated TEST with collection disabled")
+    if local_test_quick_ping_owner is not None:
+        if (
+            type(local_test_quick_ping_owner) is not WindowsLocalQuickPingOwner
+            or runtime_mode is not RuntimeMode.TEST or type(paths) is not PathResolver
+            or type(desktop_session_token) is not str
+            or re.fullmatch(r"[A-Za-z0-9_-]{32,256}", desktop_session_token) is None
+            or ground_v2_wiring is not None or ground_v2_terminal_reader is not None
+            or local_test_heartbeat_owner is not None or local_test_syslog_crash_owner is not None
+        ):
+            raise ValueError("local Quick Ping requires a session-protected TEST app")
+        local_test_quick_ping_owner.claim(runtime_mode, paths.data_root)
+        if paths.data_environment.mode is not DataEnvironmentMode.TEST:
+            local_test_quick_ping_owner.close()
+            raise ValueError("local Quick Ping requires a TEST data environment")
     if local_test_syslog_crash_owner is not None:
         if (
             type(local_test_syslog_crash_owner) is not WindowsLocalSyslogCrashOwner
@@ -1108,8 +1124,12 @@ def create_app(
                     app.state.runtime_services_error = app.state.unattended_error or "unavailable"
             if not collection_disabled and app.state.device_task_application_service is not None:
                 device_schedule_task = asyncio.create_task(dispatch_device_schedules())
+            if local_test_quick_ping_owner is not None:
+                local_test_quick_ping_owner.start()
             yield
         finally:
+            if local_test_quick_ping_owner is not None:
+                local_test_quick_ping_owner.close()
             if local_test_syslog_crash_owner is not None:
                 local_test_syslog_crash_owner.close()
             if local_test_heartbeat_owner is not None:
@@ -1359,6 +1379,9 @@ def create_app(
     if local_test_heartbeat_owner is not None:
         local_test_heartbeat_owner.bind_active_pointer()
     app.state.local_test_heartbeat_owner = local_test_heartbeat_owner
+    if local_test_quick_ping_owner is not None:
+        local_test_quick_ping_owner.bind_active_pointer()
+        app.state.local_test_quick_ping_owner = local_test_quick_ping_owner
     if local_test_syslog_crash_owner is not None:
         local_test_syslog_crash_owner.bind_active_pointer(site_name)
 
@@ -1778,6 +1801,8 @@ def create_app(
 
         nonlocal site_name
 
+        if local_test_quick_ping_owner is not None:
+            local_test_quick_ping_owner.close()
         if local_test_syslog_crash_owner is not None:
             local_test_syslog_crash_owner.close()
         if local_test_heartbeat_owner is not None:
