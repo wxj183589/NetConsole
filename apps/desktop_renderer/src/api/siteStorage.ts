@@ -220,6 +220,7 @@ export interface SitePackageInspection {
   estimated_additional_bytes: number
   create_snapshot?: boolean
   can_import: boolean
+  structured_recovery_pending?: boolean
   app_version?: string
   included_domains?: string[]
   portable_files?: { kind: 'drawing' | 'trackside_workbook' | 'terminal_display'; status: 'included' | 'missing' | 'external'; file_name?: string; row_count?: number }[]

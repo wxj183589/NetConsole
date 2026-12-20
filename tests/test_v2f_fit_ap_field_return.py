@@ -882,6 +882,10 @@ def test_structured_return_preserves_pending_data_and_intervening_device_commit(
             assert recovery.status == "PARTIAL" and recovery.pending_sync_imports == 1
             assert audit_path.is_file() and Path(state["recovery_path"]).is_dir()
             assert names() == {a: "field-change-a", b: "other-writer-b"}
+        inspection = service.inspect_package(inbox, target_site_id=SITE, return_authority=authority)
+        assert inspection["structured_recovery_pending"] is True
+        assert inspection["can_import"] is True  # Raw-only remains available.
+        assert names() == {a: "field-change-a", b: "other-writer-b"}
         with pytest.raises(SiteStorageError) as pending:
             service.import_site(inbox, site_id=SITE, return_authority=authority)
         assert pending.value.code == "SITE_IMPORT_RECOVERY_REQUIRED"

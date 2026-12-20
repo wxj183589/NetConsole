@@ -1145,6 +1145,35 @@ describe('SiteStoragePanel independent field return', () => {
     })
   })
 
+  it('blocks a pending structured recovery but permits explicit raw-only import', async () => {
+    vi.mocked(api.inspectSitePackage).mockResolvedValue({
+      ...preview(), structured_recovery_pending: true,
+    })
+    vi.mocked(api.importSite).mockResolvedValue({ task_id: 'return-raw', task_type: 'site_import' })
+    vi.mocked(tasks.getTask).mockResolvedValueOnce({ status: 'COMPLETED' } as never)
+    vi.spyOn(ElMessageBox, 'confirm').mockResolvedValue('confirm' as never)
+    const wrapper = await openReturn()
+    pick(returned)
+    await wrapper.get('[data-testid="return-pick-package"]').trigger('click')
+    await chooseTarget(wrapper)
+    await enterPin(wrapper)
+    await wrapper.get('[data-testid="return-inspect"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="return-recovery-pending"]').text()).toContain('暂不能合并结构化数据')
+    expect(wrapper.get('[data-testid="return-submit"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-testid="return-submit"]').trigger('click')
+    expect(api.importSite).not.toHaveBeenCalled()
+    await wrapper.get('.raw-only-option input').setValue(true)
+    expect(wrapper.get('[data-testid="return-lldp-preview"]').text()).toContain('不合并 LLDP 历史')
+    expect(wrapper.get('[data-testid="return-submit"]').attributes('disabled')).toBeUndefined()
+    await wrapper.get('[data-testid="return-submit"]').trigger('click')
+    await flushPromises()
+    expect(api.importSite).toHaveBeenCalledExactlyOnceWith({
+      package_path: returned, site_id: 'receiver', return_authority: trusted,
+      raw_only: true, conflict_resolutions: [],
+    })
+  })
+
   it('reports actual LLDP omissions rather than reusing preview counts', async () => {
     vi.mocked(api.inspectSitePackage).mockResolvedValue({
       ...preview(), unsupported_records: 32, deletion_requests: 6,

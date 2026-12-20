@@ -98,6 +98,8 @@ const importRawOnly = ref(false)
 const returnLldpPreview = computed(() => importInspection.value?.lldp_history)
 const unresolvedIdentity = computed(() => importInspection.value?.conflicts.some((item) => item.resolvable === false) ?? false)
 const importIdentityBlocked = computed(() => unresolvedIdentity.value && !importRawOnly.value)
+const structuredRecoveryPending = computed(() => importInspection.value?.structured_recovery_pending === true)
+const structuredRecoveryBlocked = computed(() => structuredRecoveryPending.value && !importRawOnly.value)
 const conflictChoices = ref<Record<string, { choice: SiteConflictChoice; manualValue: string }>>({})
 
 const verifiedReturnMode = ref(false)
@@ -918,7 +920,7 @@ function showReturnLldpReceipt(
 async function executeImport(): Promise<void> {
   const inspected = importInspection.value
   let engineeringPreviewToken = ''
-  if (!inspected || !inspected.can_import || !importPackagePath.value || busy.value || importIdentityBlocked.value) return
+  if (!inspected || !inspected.can_import || !importPackagePath.value || busy.value || importIdentityBlocked.value || structuredRecoveryBlocked.value) return
   const protectedReturn = verifiedReturnMode.value ? verifiedReturnPreview.value : null
   if (verifiedReturnMode.value && (!protectedReturn || !returnReadyToInspect.value || returnConfirming.value
       || returnPicking.value || returnInspecting.value || !importDialogVisible.value)) return
@@ -932,7 +934,7 @@ async function executeImport(): Promise<void> {
         confirmText: '确认导入回传',
       })
       if (!accepted || !panelMounted || !importDialogVisible.value || !returnReadyToInspect.value
-          || protectedReturn !== verifiedReturnPreview.value || busy.value || importIdentityBlocked.value) return
+          || protectedReturn !== verifiedReturnPreview.value || busy.value || importIdentityBlocked.value || structuredRecoveryBlocked.value) return
     } finally {
       returnConfirming.value = false
     }
@@ -1542,6 +1544,9 @@ function displayValue(value: unknown): string { if (value === null || value === 
           <p v-if="unresolvedIdentity" role="status" data-testid="return-identity-conflict">
             FIT-AP 序列号对应不同设备身份，不能合并设备资料。仍可仅导入原始采集数据。
           </p>
+          <p v-if="structuredRecoveryPending" role="status" data-testid="return-recovery-pending">
+            上一次结构化回传仍待人工核对，暂不能合并结构化数据。仍可仅导入原始采集数据。
+          </p>
           <el-checkbox v-model="importRawOnly" class="raw-only-option">仅导入原始采集数据</el-checkbox>
           <p role="status" data-testid="return-lldp-preview">
             <template v-if="importRawOnly">仅导入原始采集数据，不合并 LLDP 历史。</template>
@@ -1589,8 +1594,8 @@ function displayValue(value: unknown): string { if (value === null || value === 
       </template>
       <template #footer>
         <el-button @click="importDialogVisible = false">取消</el-button>
-        <el-button v-if="verifiedReturnMode" data-testid="return-submit" type="primary" :loading="busy || returnConfirming" :disabled="!verifiedReturnPreview || !importInspection?.can_import || !returnReadyToInspect || importIdentityBlocked || busy || returnPicking || returnInspecting || returnConfirming" @click="executeImport">导入已核验回传</el-button>
-        <el-button v-else data-testid="package-import-submit" type="primary" :loading="busy || engineeringChecking" :disabled="!importInspection?.can_import || importIdentityBlocked || (engineeringTargetMerge && (!importTargetSiteId || engineeringChecking || engineeringInspection?.can_import === false))" @click="executeImport">
+        <el-button v-if="verifiedReturnMode" data-testid="return-submit" type="primary" :loading="busy || returnConfirming" :disabled="!verifiedReturnPreview || !importInspection?.can_import || !returnReadyToInspect || importIdentityBlocked || structuredRecoveryBlocked || busy || returnPicking || returnInspecting || returnConfirming" @click="executeImport">导入已核验回传</el-button>
+        <el-button v-else data-testid="package-import-submit" type="primary" :loading="busy || engineeringChecking" :disabled="!importInspection?.can_import || importIdentityBlocked || structuredRecoveryBlocked || (engineeringTargetMerge && (!importTargetSiteId || engineeringChecking || engineeringInspection?.can_import === false))" @click="executeImport">
           {{ engineeringTargetMerge ? (engineeringPreviewReady ? '确认合并…' : '预览工程变更') : '导入并合并' }}
         </el-button>
       </template>

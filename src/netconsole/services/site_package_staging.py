@@ -549,10 +549,7 @@ class SitePackageStagingLifecycle:
             return "DEVICES_CONFIRMED_TASKS_UNCONFIRMED"
         return "UNKNOWN"
 
-    def pending_structured_sync_stage(self, target: Path) -> str | None:
-        """After package/site leases; absence of a receipt is not proof of non-commit."""
-        site = target.resolve()
-        pending = None
+    def _pending_structured_sync_journals(self, site: Path) -> Iterator[dict[str, object]]:
         for journal in self.sync_import_journal_dir.glob("*.json"):
             try:
                 owner, payload = self._validated_sync_import_journal(journal)
@@ -560,13 +557,22 @@ class SitePackageStagingLifecycle:
                 # Unvalidated metadata is not an authority over any site.
                 continue
             if owner == site and _unknown_sync_database_outcome(payload):
-                if pending is not None:  # No single operation to diagnose.
-                    return "UNKNOWN"
-                pending = payload
-        return None if pending is None else self._pending_receipt_stage(site, pending)
+                yield payload
+
+    def pending_structured_sync_stage(self, target: Path) -> str | None:
+        """After package/site leases; absence of a receipt is not proof of non-commit."""
+        site = target.resolve()
+        pending_operations = self._pending_structured_sync_journals(site)
+        pending = next(pending_operations, None)
+        if pending is None:
+            return None
+        if next(pending_operations, None) is not None:
+            return "UNKNOWN"
+        return self._pending_receipt_stage(site, pending)
 
     def has_pending_structured_sync_import(self, target: Path) -> bool:
-        return self.pending_structured_sync_stage(target) is not None
+        """Read-only preview hint; not a write admission or recovery decision."""
+        return next(self._pending_structured_sync_journals(target.resolve()), None) is not None
 
     def reconcile_sync_import(self, journal: Path, *, before_database: bool = False) -> str:
         result = SitePackageStagingRecovery()

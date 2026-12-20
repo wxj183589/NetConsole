@@ -466,6 +466,9 @@ class SiteSyncService:
             "estimated_additional_bytes": estimated_bytes,
             "create_snapshot": True,
             "can_import": True,
+            **({"structured_recovery_pending": True}
+               if self.staging_lifecycle.has_pending_structured_sync_import(target.root_path)
+               else {}),
         }
 
     def import_return_package(
