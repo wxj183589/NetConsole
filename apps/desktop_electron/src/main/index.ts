@@ -989,6 +989,8 @@ async function handoffManagedBackend(update: SiteStorageRestartRequest): Promise
       },
       commit: async (active, runtime) => {
         await applyManagedBackendRuntime(runtime, nextRoot, nextSite)
+        // Shutdown must still own the previous Backend while Renderer reload is pending.
+        retiringBackends.add(currentBackend)
         backend = active
         bindManagedBackendStatus(active)
         publishManagedBackendStatus(active.getStatus())
@@ -996,6 +998,7 @@ async function handoffManagedBackend(update: SiteStorageRestartRequest): Promise
       },
       rollback: async () => {
         backend = currentBackend
+        retiringBackends.delete(currentBackend)
         bindManagedBackendStatus(currentBackend)
         await applyManagedBackendRuntime(previousRuntime, previousRoot, previousSite)
         publishManagedBackendStatus(currentBackend.getStatus())
