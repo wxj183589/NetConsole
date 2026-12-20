@@ -21,7 +21,7 @@ from netconsole.core.v2_identity_contract import (
     TargetRole,
     immutable_metadata_digest,
 )
-from netconsole.repositories.v2_shadow import LegacyCatalogReceipt, Shadow
+from netconsole.repositories.v2_shadow import Domain, FactKind, LegacyCatalogReceipt, Shadow
 from netconsole.repositories.v2_shadow_foundation import FoundationExchange
 from netconsole.storage.v2_shadow_switch import (
     FOUNDATION_LEGACY_PROFILE,
@@ -59,7 +59,7 @@ def switch(tmp_path, monkeypatch):
 
 
 def _candidate(
-    switch, gen, fail=False, *, profile=None, foundation=False, legacy_state=None
+    switch, gen, fail=False, *, profile=None, foundation=False, legacy_state=None, configure=None
 ):
     generation = uid(gen)
     directory = switch.root / generation
@@ -89,6 +89,8 @@ def _candidate(
         db.stage_legacy_records(receipt, records)
         if legacy_state == "complete":
             db.complete_legacy_ingress(receipt, records)
+    if configure is not None:
+        configure(db)
     schema = 2 if profile is not None else 1
     profile_fields = (
         {"schema": schema, "profile": profile} if profile is not None else {}
@@ -220,6 +222,37 @@ def test_hard_exit_reader_still_selects_verified_old_or_new(switch, phase):
             switch.publish(one, new).revision == 2
         )  # reuse interrupted staged manifest
     assert switch.select(new, old).generation == new.generation
+
+
+@pytest.mark.parametrize("variant", ["matching", "orphan", "different_payload"])
+def test_publish_checks_current_facts_against_same_generation_history(switch, variant):
+    def configure(shadow):
+        _, records = _catalog_sample(switch, 60)
+        envelope, _, _ = records[0]
+        key = envelope.key
+        shadow.record(envelope)
+        shadow.fact(key, FactKind.STATE, uid(80), "state.v1", {"state": "enabled"})
+        assert shadow.rebuild_current() == 1
+        # A newer History fact need not yet appear in Dynamic.
+        second_key = replace(key, sequence=2)
+        shadow.record(replace(envelope, key=second_key))
+        shadow.fact(second_key, FactKind.STATE, uid(80), "state.v1", {"state": "new"})
+        if variant != "matching":
+            with shadow._db(Domain.DYNAMIC, write=True) as db:
+                if variant == "orphan":
+                    db.execute("UPDATE current_fact SET seq=3")
+                else:
+                    db.execute("UPDATE current_fact SET payload=?", ('{"state":"other"}',))
+
+    pin = _candidate(switch, 60, configure=configure)
+    if variant == "matching":
+        assert switch.publish(Pointer(), pin).current.generation == pin.generation
+        assert switch.select(pin).generation == pin.generation
+    else:
+        with pytest.raises(ValueError, match="current fact lacks matching History evidence"):
+            switch.publish(Pointer(), pin)
+        assert switch.status() == Pointer()
+        assert switch.select().generation is None
 
 
 def test_previous_fallback_rollback_and_no_overwrite(switch):

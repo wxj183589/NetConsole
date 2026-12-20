@@ -6,7 +6,7 @@ import json
 import os
 import sqlite3
 import stat
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
 from enum import Enum
 from itertools import islice
@@ -306,8 +306,12 @@ class Shadow:
 
     def validated_files(self) -> tuple[str, ...]:
         """Check all four registered closed SQLite files without mutating them."""
-        for domain in _FILES:
-            with self._db(domain, closed_snapshot=True) as connection:
+        with ExitStack() as snapshots:
+            domains = {
+                domain: snapshots.enter_context(self._db(domain, closed_snapshot=True))
+                for domain in _FILES
+            }
+            for domain, connection in domains.items():
                 if connection.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
                     raise ValueError("invalid shadow database integrity")
                 if (
@@ -320,7 +324,23 @@ class Shadow:
                         "SELECT 1 FROM legacy_segment WHERE complete IS NOT 1 LIMIT 1"
                     ).fetchone() is not None:
                         raise ValueError("incomplete legacy History catalog receipt")
+            self._verify_current_history(domains[Domain.DYNAMIC], domains[Domain.HISTORY])
         return tuple(_FILES.values())
+
+    @staticmethod
+    def _verify_current_history(dynamic: sqlite3.Connection, history: sqlite3.Connection) -> None:
+        # Dynamic may lag History, but a visible current value must reproduce
+        # an actual fact in these same sealed files, not merely match a key.
+        history_only = {kind.value for kind in _HISTORY_ONLY}
+        for row in dynamic.execute(
+            f"SELECT {_IDS},kind,subject,parser,payload FROM current_fact"
+        ):
+            match = history.execute(
+                "SELECT payload FROM fact WHERE " + _WHERE + " AND kind=? AND subject=? AND parser=?",
+                row[:-1],
+            ).fetchone()
+            if row[4] in history_only or match != (row[-1],):
+                raise ValueError("current fact lacks matching History evidence")
 
     def register_binding(self, binding: LocalDeviceBinding):
         if (
