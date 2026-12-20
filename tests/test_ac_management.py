@@ -6590,6 +6590,16 @@ def test_trackside_switch_and_fit_ap_branches_overlap_and_persist_results_early(
             ssh_password="p",
         )
     )
+    controller = repository.create(
+        Device(
+            name="AC-OVERLAP",
+            device_type="AC",
+            device_vendor="H3C",
+            ip_address="192.0.2.40",
+            ssh_username="u",
+            ssh_password="p",
+        )
+    )
     target = trackside_optical_collection.TracksideOpticalTarget(
         key="device:sw-overlap",
         name=switch.name,
@@ -6625,22 +6635,26 @@ def test_trackside_switch_and_fit_ap_branches_overlap_and_persist_results_early(
     def fake_switch_persist(*_args, **_kwargs):
         events.append("switch-persisted")
 
-    def fake_fit_collect(*_args, result_callback=None, **_kwargs):
+    def fake_fit_collect(*_args, result_callback, controllers, **_kwargs):
+        assert [device.device_uuid for device in controllers] == [controller.device_uuid]
         assert switch_started.wait(1)
         events.append("fit-start")
         fit_started.set()
-        result = SimpleNamespace(
+        result = FitApOpticalCollectResult(
             success=True,
             partial_success=False,
-            ac_device_uuid="ac-overlap",
+            ac_device_uuid=str(controllers[0].device_uuid),
+            collect_run_uuid="fit-overlap-fixture",
+            error_message=None,
+            status="SUCCESS",
             optical_rows=[{"ap_uuid": "ap-overlap", "status": "success"}],
             optical_rows_updated=1,
             failed_aps=0,
             effective_concurrency=1,
             round_summaries=[],
         )
-        if result_callback is not None:
-            result_callback(result)
+        result = result_callback(result)
+        assert result.success
         events.append("fit-persisted")
         return [result], 1, [], []
 
