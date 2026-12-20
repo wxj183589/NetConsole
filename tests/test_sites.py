@@ -288,3 +288,61 @@ def test_persistent_storage_refuses_to_guess_between_existing_sites(tmp_path):
         manager.get_current_site()
 
     assert "demo" not in manager.list_sites()
+
+
+def test_config_normalization_keeps_current_publication_identity(tmp_path):
+    paths = PathResolver(tmp_path)
+    manager = SiteManager(paths)
+    manager.ensure_site("line-a")
+    manager.set_current_site_reference("line-a", site_id="stable-a")
+    scope = manager.trackside_publication_scope()
+    assert scope[:2] == ("line-a", "stable-a") and scope[2]
+    manager.ensure_app_config()
+    assert manager.trackside_publication_scope() == scope
+
+
+def test_reference_writer_waits_for_other_process_on_same_data_root(tmp_path):
+    import subprocess
+    import sys
+    import time
+
+    from netconsole.core.interprocess_lock import interprocess_file_lock
+
+    paths = PathResolver(tmp_path)
+    manager = SiteManager(paths)
+    for name in ("line-a", "line-b", "line-c"):
+        manager.ensure_site(name)
+    manager.set_current_site_reference("line-a", site_id="stable-a")
+    marker = tmp_path / "second-writer-ready"
+    child_code = """
+from pathlib import Path
+import sys
+from netconsole.core.paths import PathResolver
+from netconsole.services.site_manager import SiteManager
+root = Path(sys.argv[1])
+manager = SiteManager(PathResolver(root))
+(root / "second-writer-ready").touch()
+manager.set_current_site_reference("line-c", site_id="stable-c")
+"""
+    child = None
+    try:
+        with interprocess_file_lock(paths.runtime_dir / "locks" / "site-pointer.lock"):
+            child = subprocess.Popen([sys.executable, "-c", child_code, str(tmp_path)])
+            deadline = time.monotonic() + 15
+            while not marker.exists():
+                assert child.poll() is None
+                assert time.monotonic() < deadline
+                time.sleep(0.02)
+            with pytest.raises(subprocess.TimeoutExpired):
+                child.wait(timeout=0.5)
+            manager.set_current_site_reference("line-b", site_id="stable-b")
+            before = manager.trackside_publication_scope()
+            assert before[:2] == ("line-b", "stable-b")
+        assert child.wait(timeout=15) == 0
+        after = manager.trackside_publication_scope()
+        assert after[:2] == ("line-c", "stable-c")
+        assert after[2] and after[2] != before[2]
+    finally:
+        if child is not None and child.poll() is None:
+            child.terminate()
+            child.wait(timeout=10)

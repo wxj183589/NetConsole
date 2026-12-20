@@ -8,6 +8,7 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 
+from netconsole.core.interprocess_lock import interprocess_file_lock
 from netconsole.core.paths import PathResolver
 from netconsole.core.runtime_environment import persistent_storage
 from netconsole.core.site_identity import (
@@ -95,8 +96,17 @@ class SiteManager:
             "current_site", "active_site_id", "trackside_site_activation",
         ))
 
+    def _pointer_lock(self):
+        # Outer lifecycle locks -> this pointer lock -> outgoing database.
+        # Trackside workers read the atomic pointer without taking this lock.
+        return interprocess_file_lock(self.paths.runtime_dir / "locks" / "site-pointer.lock")
+
     def set_current_site_reference(self, site_name: str, *, site_id: str = "") -> None:
         """Persist the physical compatibility pointer and its stable ID together."""
+        with self._pointer_lock():
+            self._set_current_site_reference(site_name, site_id=site_id)
+
+    def _set_current_site_reference(self, site_name: str, *, site_id: str) -> None:
         from netconsole.core.database import Database
         from netconsole.repositories.trackside_switch_publication import TracksideSwitchPublicationRepository
 
@@ -148,6 +158,18 @@ class SiteManager:
             if before_selection is not None:
                 before_selection(snapshot_site)
             return snapshot_site
+        config = self._load_config()
+        existing = self.list_sites()
+        current_site = config.get("current_site")
+        if isinstance(current_site, str) and current_site in existing:
+            if before_selection is not None:
+                before_selection(current_site)
+            return current_site
+        with self._pointer_lock():
+            return self._select_current_site(before_selection)
+
+    def _select_current_site(self, before_selection: Callable[[str], None] | None) -> str:
+        # A different process may have published a selection while we waited.
         config = self._load_config()
         existing = self.list_sites()
         current_site = config.get("current_site")
@@ -259,16 +281,20 @@ class SiteManager:
         save_site_metadata(self.paths, site_name, metadata)
 
     def ensure_app_config(self) -> dict[str, object]:
-        config = self._load_config()
-        current_site = self.get_current_site()
-        normalized = {
-            "current_site": current_site,
-            "recent_sites": self._normalize_recent_sites(config.get("recent_sites", []), current_site),
-        }
-        if isinstance(config.get("active_site_id"), str) and config["active_site_id"].strip():
-            normalized["active_site_id"] = config["active_site_id"].strip()
-        self._save_config(normalized)
-        return normalized
+        with self._pointer_lock():
+            current_site = self.get_current_site()
+            config = self._load_config()
+            normalized = {
+                "current_site": current_site,
+                "recent_sites": self._normalize_recent_sites(config.get("recent_sites", []), current_site),
+            }
+            if config.get("current_site") == current_site:
+                for key in ("active_site_id", "trackside_site_activation"):
+                    value = config.get(key)
+                    if isinstance(value, str) and value.strip():
+                        normalized[key] = value.strip()
+            self._save_config(normalized)
+            return normalized
 
     def _load_config(self) -> dict[str, object]:
         self.paths.config_dir.mkdir(parents=True, exist_ok=True)
