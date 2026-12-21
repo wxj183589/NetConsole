@@ -2,11 +2,12 @@ from __future__ import annotations
 
 import hashlib
 import socket
-from threading import Event
+from threading import Event, Thread
 from time import monotonic, sleep
 
 import pytest
 
+from netconsole.core.v2_integer_identity import encode_id
 from netconsole.services.ground_unattended.integer_syslog_ingress import (
     IntegerSyslogDurableReceipt,
     IntegerSyslogEnvelope,
@@ -14,17 +15,28 @@ from netconsole.services.ground_unattended.integer_syslog_ingress import (
     IntegerSyslogIngressState,
     IntegerSyslogIngressUnavailable,
     IntegerSyslogRawAdmission,
+    IntegerSyslogTransport,
 )
-
 
 SITE_ID = 17
 RUN_ID = 23
 
 
 class MemoryIntegerRaw:
-    def __init__(self, *, admit: bool = True, receipt: bool = True) -> None:
+    def __init__(
+        self,
+        *,
+        admit: bool = True,
+        receipt: bool = True,
+        matching_receipt: bool = True,
+        session_id: int = 101,
+        raw_stream_id: int = 202,
+    ) -> None:
         self.admit_enabled = admit
         self.receipt_enabled = receipt
+        self.matching_receipt = matching_receipt
+        self.session_id = session_id
+        self.raw_stream_id = raw_stream_id
         self.admissions: list[tuple[int, int]] = []
         self.envelopes: list[IntegerSyslogEnvelope] = []
 
@@ -32,7 +44,7 @@ class MemoryIntegerRaw:
         self.admissions.append((site_id, run_id))
         if not self.admit_enabled:
             return None
-        return IntegerSyslogRawAdmission(site_id, run_id, 101, 202)
+        return IntegerSyslogRawAdmission(site_id, run_id, self.session_id, self.raw_stream_id)
 
     def persist(self, envelope: IntegerSyslogEnvelope) -> IntegerSyslogDurableReceipt | None:
         self.envelopes.append(envelope)
@@ -44,9 +56,22 @@ class MemoryIntegerRaw:
             envelope.session_id,
             envelope.raw_stream_id,
             envelope.sequence,
-            hashlib.sha256(envelope.payload).hexdigest(),
+            hashlib.sha256(envelope.payload).hexdigest() if self.matching_receipt else "0" * 64,
             len(envelope.payload),
         )
+
+
+class BlockingAdmissionRaw(MemoryIntegerRaw):
+    def __init__(self) -> None:
+        super().__init__()
+        self.admission_entered = Event()
+        self.release_admission = Event()
+
+    def admit(self, *, site_id: int, run_id: int) -> IntegerSyslogRawAdmission:
+        self.admission_entered.set()
+        if not self.release_admission.wait(2):
+            raise RuntimeError("test admission release timed out")
+        return super().admit(site_id=site_id, run_id=run_id)  # type: ignore[return-value]
 
 
 def _wait_for(predicate, timeout: float = 2.0) -> None:
@@ -126,6 +151,127 @@ def test_missing_or_invalid_receipt_never_publishes_received_bytes() -> None:
     assert ingress.stop()
     assert published == []
     assert [item.payload for item in durable.envelopes] == [payload]
+    assert "DURABILITY_UNCONFIRMED" in (ingress.last_error or "")
+
+
+def test_transport_independent_handoff_preserves_labeled_bytes_and_scope_sequence() -> None:
+    durable = MemoryIntegerRaw()
+    published: list[tuple[IntegerSyslogEnvelope, IntegerSyslogDurableReceipt]] = []
+    ingress = IntegerSyslogIngress(
+        site_id=SITE_ID,
+        run_id=RUN_ID,
+        durable=durable,
+        publish=lambda envelope, receipt: published.append((envelope, receipt)),
+    )
+
+    assert ingress.handoff(b"before admission", ("127.0.0.1", 5514), "TCP") is None
+    first = b"udp application\x00\xff"
+    second = b"tcp application\r\n\x80"
+    ingress.start()
+    assert ingress.handoff(first, ("127.0.0.1", 5514), IntegerSyslogTransport.UDP) is not None
+    assert ingress.stop()
+    ingress.start()
+    assert ingress.handoff(second, ("192.0.2.10", 6514), "TCP") is not None
+    assert ingress.stop()
+
+    assert [item.payload for item in durable.envelopes] == [first, second]
+    assert [item.transport for item in durable.envelopes] == [
+        IntegerSyslogTransport.UDP,
+        IntegerSyslogTransport.TCP,
+    ]
+    assert [item.source for item in durable.envelopes] == [
+        ("127.0.0.1", 5514),
+        ("192.0.2.10", 6514),
+    ]
+    assert [item.sequence for item in durable.envelopes] == [1, 2]
+    assert [item.payload for item, _receipt in published] == [first, second]
+
+
+def test_concurrent_start_stop_has_one_admission_lifecycle() -> None:
+    durable = BlockingAdmissionRaw()
+    ingress = IntegerSyslogIngress(
+        site_id=SITE_ID,
+        run_id=RUN_ID,
+        durable=durable,
+        publish=lambda *_: None,
+    )
+    starts: list[tuple[str, int]] = []
+    start_errors: list[Exception] = []
+    stopped: list[bool] = []
+    stop_started = Event()
+    stop_finished = Event()
+
+    def start() -> None:
+        try:
+            starts.append(ingress.start())
+        except Exception as exc:  # noqa: BLE001 - capture the losing race outcome
+            start_errors.append(exc)
+
+    def stop() -> None:
+        stop_started.set()
+        stopped.append(ingress.stop())
+        stop_finished.set()
+
+    first_start = Thread(target=start)
+    second_start = Thread(target=start)
+    stop_thread = Thread(target=stop)
+    first_start.start()
+    assert durable.admission_entered.wait(1)
+    second_start.start()
+    stop_thread.start()
+    assert stop_started.wait(1)
+    assert not stop_finished.wait(0.05)
+
+    durable.release_admission.set()
+    first_start.join(2)
+    second_start.join(2)
+    stop_thread.join(2)
+
+    assert len(starts) == 1
+    assert len(durable.admissions) == 1
+    assert len(start_errors) == 1
+    assert isinstance(start_errors[0], RuntimeError)
+    assert stopped == [True]
+
+
+def test_full_sqlite_integer_scope_stays_exact_and_wire_encoding_is_safe() -> None:
+    large_id = (1 << 53) + 1
+    durable = MemoryIntegerRaw(session_id=large_id, raw_stream_id=large_id + 1)
+    ingress = IntegerSyslogIngress(
+        site_id=large_id,
+        run_id=large_id + 2,
+        durable=durable,
+        publish=lambda *_: None,
+    )
+
+    ingress.start()
+    receipt = ingress.handoff(b"exact integer scope", ("127.0.0.1", 5514), "UDP")
+    assert ingress.stop()
+
+    assert receipt is not None
+    envelope = durable.envelopes[0]
+    assert (envelope.site_id, envelope.run_id) == (large_id, large_id + 2)
+    assert (envelope.session_id, envelope.raw_stream_id) == (large_id, large_id + 1)
+    assert encode_id(large_id) == str(large_id)
+    with pytest.raises(ValueError):
+        IntegerSyslogRawAdmission(SITE_ID, RUN_ID, 1 << 63, 1)
+
+
+def test_mismatched_receipt_never_publishes_exact_payload() -> None:
+    durable = MemoryIntegerRaw(matching_receipt=False)
+    published: list[object] = []
+    ingress = IntegerSyslogIngress(
+        site_id=SITE_ID,
+        run_id=RUN_ID,
+        durable=durable,
+        publish=lambda envelope, receipt: published.append((envelope, receipt)),
+    )
+
+    ingress.start()
+    assert ingress.handoff(b"must not publish", ("127.0.0.1", 5514), "TCP") is None
+    assert ingress.stop()
+
+    assert published == []
     assert "DURABILITY_UNCONFIRMED" in (ingress.last_error or "")
 
 
