@@ -615,7 +615,8 @@ def test_real_subprocess_same_size_raw_corruption_refuses_resume_without_mutatio
     _run_process_phase(paths, port, first, "UDP")
 
     committed = paths[0].read_bytes()
-    with closing(sqlite3.connect(paths[1])) as db:
+    with closing(sqlite3.connect(paths[1].as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("PRAGMA query_only=ON")
         before_rows = db.execute(
             "SELECT sequence, offset, size, digest FROM integer_syslog_receipt ORDER BY sequence"
         ).fetchall()
@@ -627,7 +628,8 @@ def test_real_subprocess_same_size_raw_corruption_refuses_resume_without_mutatio
 
     _run_process_phase(paths, port, second, "UDP", action="resume", expected="REFUSED")
     assert paths[0].read_bytes() == corrupted
-    with closing(sqlite3.connect(paths[1])) as db:
+    with closing(sqlite3.connect(paths[1].as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("PRAGMA query_only=ON")
         assert db.execute(
             "SELECT sequence, offset, size, digest FROM integer_syslog_receipt ORDER BY sequence"
         ).fetchall() == before_rows
