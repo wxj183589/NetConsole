@@ -1,0 +1,408 @@
+from __future__ import annotations
+
+import hashlib
+import socket
+from threading import Event, Thread
+from time import monotonic, sleep
+
+import pytest
+
+from netconsole.core.v2_integer_identity import encode_id
+from netconsole.services.ground_unattended.integer_syslog_ingress import (
+    IntegerSyslogDurableReceipt,
+    IntegerSyslogEnvelope,
+    IntegerSyslogIngress,
+    IntegerSyslogIngressState,
+    IntegerSyslogIngressUnavailable,
+    IntegerSyslogRawAdmission,
+    IntegerSyslogTransport,
+)
+
+SITE_ID = 17
+RUN_ID = 23
+
+
+def _dynamic_high_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = int(probe.getsockname()[1])
+    assert port >= 1024
+    return port
+
+
+class MemoryIntegerRaw:
+    def __init__(
+        self,
+        *,
+        admit: bool = True,
+        receipt: bool = True,
+        matching_receipt: bool = True,
+        session_id: int = 101,
+        raw_stream_id: int = 202,
+    ) -> None:
+        self.admit_enabled = admit
+        self.receipt_enabled = receipt
+        self.matching_receipt = matching_receipt
+        self.session_id = session_id
+        self.raw_stream_id = raw_stream_id
+        self.admissions: list[tuple[int, int]] = []
+        self.envelopes: list[IntegerSyslogEnvelope] = []
+
+    def admit(self, *, site_id: int, run_id: int) -> IntegerSyslogRawAdmission | None:
+        self.admissions.append((site_id, run_id))
+        if not self.admit_enabled:
+            return None
+        return IntegerSyslogRawAdmission(site_id, run_id, self.session_id, self.raw_stream_id)
+
+    def persist(self, envelope: IntegerSyslogEnvelope) -> IntegerSyslogDurableReceipt | None:
+        self.envelopes.append(envelope)
+        if not self.receipt_enabled:
+            return None
+        return IntegerSyslogDurableReceipt(
+            envelope.site_id,
+            envelope.run_id,
+            envelope.session_id,
+            envelope.raw_stream_id,
+            envelope.sequence,
+            hashlib.sha256(envelope.payload).hexdigest() if self.matching_receipt else "0" * 64,
+            len(envelope.payload),
+        )
+
+
+class BlockingAdmissionRaw(MemoryIntegerRaw):
+    def __init__(self) -> None:
+        super().__init__()
+        self.admission_entered = Event()
+        self.release_admission = Event()
+
+    def admit(self, *, site_id: int, run_id: int) -> IntegerSyslogRawAdmission:
+        self.admission_entered.set()
+        if not self.release_admission.wait(2):
+            raise RuntimeError("test admission release timed out")
+        return super().admit(site_id=site_id, run_id=run_id)  # type: ignore[return-value]
+
+
+def _wait_for(predicate, timeout: float = 2.0) -> None:
+    deadline = monotonic() + timeout
+    while monotonic() < deadline:
+        if predicate():
+            return
+        sleep(0.01)
+    assert predicate()
+
+
+def test_loopback_preserves_exact_bytes_and_publishes_after_real_receipt() -> None:
+    durable = MemoryIntegerRaw()
+    published: list[tuple[IntegerSyslogEnvelope, IntegerSyslogDurableReceipt]] = []
+    ingress = IntegerSyslogIngress(
+        site_id=SITE_ID,
+        run_id=RUN_ID,
+        durable=durable,
+        publish=lambda envelope, receipt: published.append((envelope, receipt)),
+    )
+    payload = b"\x00<189>H3C\xff\x01\r\n\x80"
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+        sender.bind(("127.0.0.1", 0))
+        address = ingress.start()
+        assert address[0] == "127.0.0.1" and address[1] > 0
+        assert sender.sendto(payload, address) == len(payload)
+        _wait_for(lambda: len(published) == 1)
+
+    assert ingress.stop()
+    assert ingress.state is IntegerSyslogIngressState.STOPPED
+    assert durable.admissions == [(SITE_ID, RUN_ID)]
+    assert len(durable.envelopes) == 1
+    envelope, receipt = published[0]
+    assert envelope.payload == payload
+    assert durable.envelopes[0] == envelope
+    assert receipt.raw_sha256 == hashlib.sha256(payload).hexdigest()
+    assert receipt.raw_byte_length == len(payload)
+
+
+def test_dual_listener_routes_udp_octet_counted_tcp_and_lf_tcp_through_one_handoff() -> None:
+    durable = MemoryIntegerRaw()
+    published: list[tuple[IntegerSyslogEnvelope, IntegerSyslogDurableReceipt]] = []
+    ingress = IntegerSyslogIngress(
+        site_id=SITE_ID,
+        run_id=RUN_ID,
+        durable=durable,
+        publish=lambda envelope, receipt: published.append((envelope, receipt)),
+    )
+    udp_payload = b"udp\x00\xff"
+    octet_payload = b"<13>octet\nembedded\xff"
+    line_payload = b"<14>line\x00"
+
+    address = ingress.start(port=_dynamic_high_port())
+    try:
+        assert ingress.state is IntegerSyslogIngressState.RUNNING
+        assert ingress.availability == "ready"
+        assert ingress.tcp_address == address == ingress.udp_address
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            sender.bind(("127.0.0.1", 0))
+            assert sender.sendto(udp_payload, address) == len(udp_payload)
+        _wait_for(lambda: len(published) == 1)
+
+        with socket.create_connection(ingress.tcp_address, timeout=2) as client:
+            frame = str(len(octet_payload)).encode() + b" " + octet_payload
+            client.sendall(frame)
+            _wait_for(lambda: len(published) == 2)
+            client.sendall(line_payload + b"\r\n")
+            _wait_for(lambda: len(published) == 3)
+    finally:
+        assert ingress.stop()
+
+    assert [item.payload for item in durable.envelopes] == [
+        udp_payload,
+        octet_payload,
+        line_payload,
+    ]
+    assert [item.transport for item in durable.envelopes] == [
+        IntegerSyslogTransport.UDP,
+        IntegerSyslogTransport.TCP,
+        IntegerSyslogTransport.TCP,
+    ]
+    assert all(item.source_ip == "127.0.0.1" for item in durable.envelopes)
+    assert all(item.source_port > 0 for item in durable.envelopes)
+    assert [item.sequence for item in durable.envelopes] == [1, 2, 3]
+    assert ingress.address is None
+    assert ingress.tcp_address is None
+    assert ingress.udp_address is None
+
+
+def test_stop_closes_an_owned_tcp_handler_within_the_bound() -> None:
+    durable = MemoryIntegerRaw()
+    published: list[tuple[IntegerSyslogEnvelope, IntegerSyslogDurableReceipt]] = []
+    ingress = IntegerSyslogIngress(
+        site_id=SITE_ID,
+        run_id=RUN_ID,
+        durable=durable,
+        publish=lambda envelope, receipt: published.append((envelope, receipt)),
+    )
+    ingress.start(port=_dynamic_high_port())
+    client = socket.create_connection(ingress.tcp_address, timeout=2)
+    try:
+        client.sendall(b"<13>active handler\n")
+        _wait_for(lambda: len(published) == 1)
+        assert ingress.stop(timeout=1)
+        client.settimeout(1)
+        assert client.recv(1) == b""
+    finally:
+        client.close()
+        ingress.stop()
+    assert ingress.address is None
+
+
+def test_partial_bind_keeps_udp_running_and_reports_supervisor_error() -> None:
+    durable = MemoryIntegerRaw()
+    published: list[tuple[IntegerSyslogEnvelope, IntegerSyslogDurableReceipt]] = []
+    ingress = IntegerSyslogIngress(
+        site_id=SITE_ID,
+        run_id=RUN_ID,
+        durable=durable,
+        publish=lambda envelope, receipt: published.append((envelope, receipt)),
+    )
+    port = _dynamic_high_port()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as owner:
+        owner.bind(("127.0.0.1", port))
+        owner.listen()
+        address = ingress.start(port=port)
+        try:
+            assert address == ("127.0.0.1", port)
+            assert ingress.state is IntegerSyslogIngressState.PARTIAL
+            assert ingress.availability == "partial"
+            assert set(ingress.bind_errors) == {"TCP"}
+            assert "INTEGER_SYSLOG_LISTENER_PARTIAL" in (ingress.last_error or "")
+            assert ingress.tcp_address is None
+            assert ingress.udp_address == address
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+                sender.bind(("127.0.0.1", 0))
+                assert sender.sendto(b"partial UDP", address) == len(b"partial UDP")
+            _wait_for(lambda: len(published) == 1)
+        finally:
+            assert ingress.stop()
+
+    assert ingress.address is None
+    assert ingress.handoff(b"after stop", ("127.0.0.1", 5514), "UDP") is None
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rebound:
+        rebound.bind(("127.0.0.1", port))
+
+
+def test_missing_admitted_session_fails_closed_before_binding_or_publication() -> None:
+    durable = MemoryIntegerRaw(admit=False)
+    published: list[object] = []
+    ingress = IntegerSyslogIngress(
+        site_id=SITE_ID,
+        run_id=RUN_ID,
+        durable=durable,
+        publish=lambda envelope, receipt: published.append((envelope, receipt)),
+    )
+
+    with pytest.raises(IntegerSyslogIngressUnavailable, match="ADMISSION_UNAVAILABLE"):
+        ingress.start()
+
+    assert ingress.state is IntegerSyslogIngressState.UNAVAILABLE
+    assert ingress.address is None
+    assert published == []
+    assert durable.envelopes == []
+
+
+def test_missing_or_invalid_receipt_never_publishes_received_bytes() -> None:
+    durable = MemoryIntegerRaw(receipt=False)
+    published: list[object] = []
+    ingress = IntegerSyslogIngress(
+        site_id=SITE_ID,
+        run_id=RUN_ID,
+        durable=durable,
+        publish=lambda envelope, receipt: published.append((envelope, receipt)),
+    )
+    payload = b"synthetic integer syslog"
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+        sender.bind(("127.0.0.1", 0))
+        address = ingress.start()
+        sender.sendto(payload, address)
+        _wait_for(lambda: ingress.state is IntegerSyslogIngressState.UNAVAILABLE)
+
+    assert ingress.stop()
+    assert published == []
+    assert [item.payload for item in durable.envelopes] == [payload]
+    assert "DURABILITY_UNCONFIRMED" in (ingress.last_error or "")
+
+
+def test_transport_independent_handoff_preserves_labeled_bytes_and_scope_sequence() -> None:
+    durable = MemoryIntegerRaw()
+    published: list[tuple[IntegerSyslogEnvelope, IntegerSyslogDurableReceipt]] = []
+    ingress = IntegerSyslogIngress(
+        site_id=SITE_ID,
+        run_id=RUN_ID,
+        durable=durable,
+        publish=lambda envelope, receipt: published.append((envelope, receipt)),
+    )
+
+    assert ingress.handoff(b"before admission", ("127.0.0.1", 5514), "TCP") is None
+    first = b"udp application\x00\xff"
+    second = b"tcp application\r\n\x80"
+    ingress.start()
+    assert ingress.handoff(first, ("127.0.0.1", 5514), IntegerSyslogTransport.UDP) is not None
+    assert ingress.stop()
+    ingress.start()
+    assert ingress.handoff(second, ("192.0.2.10", 6514), "TCP") is not None
+    assert ingress.stop()
+
+    assert [item.payload for item in durable.envelopes] == [first, second]
+    assert [item.transport for item in durable.envelopes] == [
+        IntegerSyslogTransport.UDP,
+        IntegerSyslogTransport.TCP,
+    ]
+    assert [item.source for item in durable.envelopes] == [
+        ("127.0.0.1", 5514),
+        ("192.0.2.10", 6514),
+    ]
+    assert [item.sequence for item in durable.envelopes] == [1, 2]
+    assert [item.payload for item, _receipt in published] == [first, second]
+
+
+def test_concurrent_start_stop_has_one_admission_lifecycle() -> None:
+    durable = BlockingAdmissionRaw()
+    ingress = IntegerSyslogIngress(
+        site_id=SITE_ID,
+        run_id=RUN_ID,
+        durable=durable,
+        publish=lambda *_: None,
+    )
+    starts: list[tuple[str, int]] = []
+    start_errors: list[Exception] = []
+    stopped: list[bool] = []
+    stop_started = Event()
+    stop_finished = Event()
+
+    def start() -> None:
+        try:
+            starts.append(ingress.start())
+        except Exception as exc:  # noqa: BLE001 - capture the losing race outcome
+            start_errors.append(exc)
+
+    def stop() -> None:
+        stop_started.set()
+        stopped.append(ingress.stop())
+        stop_finished.set()
+
+    first_start = Thread(target=start)
+    second_start = Thread(target=start)
+    stop_thread = Thread(target=stop)
+    first_start.start()
+    assert durable.admission_entered.wait(1)
+    second_start.start()
+    stop_thread.start()
+    assert stop_started.wait(1)
+    assert not stop_finished.wait(0.05)
+
+    durable.release_admission.set()
+    first_start.join(2)
+    second_start.join(2)
+    stop_thread.join(2)
+
+    assert len(starts) == 1
+    assert len(durable.admissions) == 1
+    assert len(start_errors) == 1
+    assert isinstance(start_errors[0], RuntimeError)
+    assert stopped == [True]
+
+
+def test_full_sqlite_integer_scope_stays_exact_and_wire_encoding_is_safe() -> None:
+    large_id = (1 << 53) + 1
+    durable = MemoryIntegerRaw(session_id=large_id, raw_stream_id=large_id + 1)
+    ingress = IntegerSyslogIngress(
+        site_id=large_id,
+        run_id=large_id + 2,
+        durable=durable,
+        publish=lambda *_: None,
+    )
+
+    ingress.start()
+    receipt = ingress.handoff(b"exact integer scope", ("127.0.0.1", 5514), "UDP")
+    assert ingress.stop()
+
+    assert receipt is not None
+    envelope = durable.envelopes[0]
+    assert (envelope.site_id, envelope.run_id) == (large_id, large_id + 2)
+    assert (envelope.session_id, envelope.raw_stream_id) == (large_id, large_id + 1)
+    assert encode_id(large_id) == str(large_id)
+    with pytest.raises(ValueError):
+        IntegerSyslogRawAdmission(SITE_ID, RUN_ID, 1 << 63, 1)
+
+
+def test_mismatched_receipt_never_publishes_exact_payload() -> None:
+    durable = MemoryIntegerRaw(matching_receipt=False)
+    published: list[object] = []
+    ingress = IntegerSyslogIngress(
+        site_id=SITE_ID,
+        run_id=RUN_ID,
+        durable=durable,
+        publish=lambda envelope, receipt: published.append((envelope, receipt)),
+    )
+
+    ingress.start()
+    assert ingress.handoff(b"must not publish", ("127.0.0.1", 5514), "TCP") is None
+    assert ingress.stop()
+
+    assert published == []
+    assert "DURABILITY_UNCONFIRMED" in (ingress.last_error or "")
+
+
+def test_uuid_only_or_invalid_integer_scope_is_not_accepted() -> None:
+    with pytest.raises(ValueError):
+        IntegerSyslogIngress(site_id=0, run_id=RUN_ID, durable=None, publish=lambda *_: None)
+    with pytest.raises(ValueError):
+        IntegerSyslogRawAdmission(site_id=SITE_ID, run_id=True, session_id=1, raw_stream_id=1)
+
+    ingress = IntegerSyslogIngress(
+        site_id=SITE_ID, run_id=RUN_ID, durable=None, publish=lambda *_: None
+    )
+    with pytest.raises(IntegerSyslogIngressUnavailable, match="UUID-only Raw primitive"):
+        ingress.start()
+    assert ingress.state is IntegerSyslogIngressState.UNAVAILABLE
+
+    with pytest.raises(ValueError, match="127.0.0.1"):
+        ingress.start(host="0.0.0.0", port=514)
