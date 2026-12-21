@@ -1,6 +1,7 @@
 from contextlib import contextmanager
 import json
 import os
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -51,7 +52,7 @@ def test_static_publish_exclusive_never_touches_existing_or_invalid_destination(
             publisher.publish_static_catalog_export(held, invalid, fixture_snapshot, site_id=12)
     with pytest.raises(ValueError):
         publisher.publish_static_catalog_export(held, "Other.json", fixture_snapshot, site_id=13)
-    assert final.read_bytes() == fixture_snapshot and not list(tmp_path.glob(".netconsole-export-*"))
+    assert final.read_bytes() == fixture_snapshot and not list(tmp_path.glob(".*.netconsole-v2-persistent-*"))
     assert not (tmp_path / "Other.json").exists()
 
 
@@ -64,7 +65,34 @@ def test_static_publish_error_does_not_expose_partial_bytes(tmp_path, monkeypatc
     monkeypatch.setattr(publisher.os, "fsync", reject_sync)
     with pytest.raises(OSError, match="write-through"):
         publisher.publish_static_catalog_export(held, "Static.json", fixture_snapshot, site_id=12)
-    assert not (tmp_path / "Static.json").exists() and not list(tmp_path.glob(".netconsole-export-*"))
+    assert not (tmp_path / "Static.json").exists() and not list(tmp_path.glob(".*.netconsole-v2-persistent-*"))
+
+
+def test_static_publish_reserves_inherited_stage_and_rejects_unrelated_acl_before_bytes(
+    tmp_path, monkeypatch, fixture_snapshot,
+):
+    held = _synthetic_held(tmp_path)
+    calls = []
+    original = Path.mkdir
+
+    def remember(directory, *args, **kwargs):
+        if directory.parent == tmp_path and ".netconsole-v2-persistent-" in directory.name:
+            calls.append((args, kwargs))
+        original(directory, *args, **kwargs)
+
+    def bad_acl(_handle, *, protected):
+        assert not protected
+        stage, = tmp_path.glob(".*.netconsole-v2-persistent-*")
+        assert not list(stage.iterdir())
+        raise ValueError("synthetic unrelated inherited identity")
+
+    monkeypatch.setattr(Path, "mkdir", remember)
+    monkeypatch.setattr(held.acl, "check", bad_acl)
+    monkeypatch.setattr(publisher, "_rename_no_replace", lambda *a: pytest.fail("unverified ACL reached publication"))
+    with pytest.raises(ValueError, match="unrelated inherited"):
+        publisher.publish_static_catalog_export(held, "Static.json", fixture_snapshot, site_id=12)
+    assert calls == [((), {})]  # Default mkdir mode; do not request Windows special 0o700.
+    assert not (tmp_path / "Static.json").exists() and not list(tmp_path.glob(".*.netconsole-v2-persistent-*"))
 
 
 def test_static_destination_uses_only_explicit_protected_receipt_and_independent_native_pin(tmp_path, monkeypatch):

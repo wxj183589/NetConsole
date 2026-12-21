@@ -4,9 +4,8 @@ import json
 import os
 from pathlib import Path
 import re
-import tempfile
 
-from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _rename_no_replace
+from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _new_stage, _rename_no_replace
 from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
 from netconsole.storage.v2_persistent_bootstrap import HeldPrivateWindowsDirectory, pin_operator_private_windows_profile
 
@@ -60,7 +59,9 @@ def publish_static_catalog_export(
     if not isinstance(filename, str) or not _FILE.fullmatch(filename) or _RESERVED.fullmatch(filename):
         raise ValueError("invalid Static Snapshot filename")
     preflight_static_snapshot(data, expected_site_id=site_id)
-    work = Path(tempfile.mkdtemp(prefix=".netconsole-export-", dir=held.canonical_root))
+    # Reuse default mkdir beneath the verified parent on Windows: Python
+    # 3.13 treats mkdtemp's 0o700 specially instead of inheriting the DACL.
+    work = _new_stage(held.canonical_root, site_id)
     staged = work / "snapshot.part"
     identity = None
     try:
