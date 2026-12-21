@@ -43,6 +43,7 @@ from netconsole.services.ground_unattended.radio_control import (
 )
 from netconsole.services.ground_unattended.position_engine import PositionApplyResult, PositionEngine
 from netconsole.services.ground_unattended.syslog_ingress_policy import ingress_evidence_paths, ingress_spool_budget
+from netconsole.services.ground_unattended.syslog_udp_transport import run_udp_receive_loop
 from netconsole.services.ground_unattended.syslog_v2 import (
     BoundSyslogCapture, LoopbackSyslogRegistration, SYSLOG_V2_MAX_PAYLOAD, SyslogCaptureScope,
     SyslogV2Capture, SyslogWitnessUnavailable,
@@ -2312,20 +2313,20 @@ class SyslogUdpReceiver:
                 self._last_error = reason
 
     def _recv_loop(self) -> None:
-        while not self._stop.is_set():
-            sock = self._socket
-            if sock is None:
-                return
-            try:
-                payload, address = sock.recvfrom(65_535)
-            except socket.timeout:
-                continue
-            except OSError as exc:
-                if not self._stop.is_set():
-                    self._udp_receive_error_count += 1
-                    self._last_error = f"{exc.__class__.__name__}: {exc}"
-                return
-            self._enqueue_frame(payload, address, transport="UDP")
+        sock = self._socket
+        if sock is None:
+            return
+        run_udp_receive_loop(
+            sock,
+            self._stop,
+            lambda payload, address: self._enqueue_frame(payload, address, transport="UDP"),
+            self._handle_udp_receive_error,
+        )
+
+    def _handle_udp_receive_error(self, exc: OSError) -> None:
+        if not self._stop.is_set():
+            self._udp_receive_error_count += 1
+            self._last_error = f"{exc.__class__.__name__}: {exc}"
 
     def _enqueue_tcp_frame(
         self,
