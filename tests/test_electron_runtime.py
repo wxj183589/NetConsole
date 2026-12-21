@@ -419,6 +419,35 @@ def test_restart_reservation_locks_write_admission_until_shutdown(ground_backlog
     assert app.state.restart_reason == "scheduled_restart"
 
 
+def test_restart_waits_for_global_process_budget() -> None:
+    from netconsole.backend import electron_runtime
+
+    app = FastAPI()
+    app.state.restart_admission = RestartAdmission()
+    app.state.accepting_work = True
+    app.state.runtime_services_status = "ready"
+    app.state.task_service = SimpleNamespace(
+        active_task_snapshot=lambda: {
+            "active_tasks": 0, "active_workers": 0, "process_budget_active": 1,
+        },
+    )
+    app.state.terminal_session_manager = SimpleNamespace(list_active=lambda: [])
+    app.state.terminal_sftp_manager = SimpleNamespace(list_sessions=lambda: [])
+    app.state.ground_unattended_supervisor = None
+
+    result = electron_runtime._prepare_runtime_restart(app, "c" * 36)
+
+    assert result == {
+        "active_requests": 0,
+        "active_tasks": 0,
+        "active_workers": 0,
+        "process_budget_active": 1,
+        "active_sessions": 0,
+        "ready": False,
+        "reason": "active_tasks",
+    }
+
+
 def test_shutdown_progress_monitor_emits_only_count_changes() -> None:
     output = io.StringIO()
     values = [{"active_tasks": 6, "active_workers": 2}, {"active_tasks": 3, "active_workers": 1}, {"active_tasks": 0, "active_workers": 0}]
@@ -743,6 +772,7 @@ def test_delayed_collect_run_recovery_waits_for_idle_task_owner(monkeypatch) -> 
     [
         ({"active_tasks": 1, "active_workers": 0}, True),
         ({"active_tasks": 0, "active_workers": 1}, True),
+        ({"active_tasks": 0, "active_workers": 0, "process_budget_active": 1}, True),
         ({"active_tasks": 0, "active_workers": 0}, False),
     ],
 )

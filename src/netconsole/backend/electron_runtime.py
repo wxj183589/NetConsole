@@ -937,6 +937,7 @@ def _prepare_runtime_restart(app: FastAPI, ticket: str) -> dict[str, object]:
         tasks = state.task_service.active_task_snapshot()
         snapshot["active_tasks"] = tasks["active_tasks"]
         snapshot["active_workers"] = tasks["active_workers"]
+        snapshot["process_budget_active"] = int(tasks.get("process_budget_active", 0) or 0)
         terminal_count = len(state.terminal_session_manager.list_active())
         sftp_count = sum(
             str(item.get("state", "")).upper() in {"CONNECTING", "CONNECTED"}
@@ -950,7 +951,7 @@ def _prepare_runtime_restart(app: FastAPI, ticket: str) -> dict[str, object]:
             snapshot["raw_queue"] = raw["udp_queue_length"]
             snapshot["parser_queue"] = raw["parser_queue_size"]
             snapshot["sqlite_pending"] = raw["database_pending_count"]
-        if snapshot["active_tasks"] or snapshot["active_workers"]:
+        if snapshot["active_tasks"] or snapshot["active_workers"] or snapshot["process_budget_active"]:
             return {**snapshot, "ready": False, "reason": "active_tasks"}
         if snapshot["active_sessions"]:
             return {**snapshot, "ready": False, "reason": "active_sessions"}
