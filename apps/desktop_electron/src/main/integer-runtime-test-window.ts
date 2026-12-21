@@ -7,6 +7,7 @@ import {
   INTEGER_RUNTIME_FLAG,
   parseIntegerRuntimeArguments,
   runIntegerRuntimeBrowserWindow,
+  type IntegerQuickPingScope,
   type IntegerRuntimeBrowserWindowConstructor,
   type IntegerRuntimeBrowserWindowOptions,
   type IntegerRuntimeBrowserWindowSession,
@@ -22,6 +23,7 @@ interface IntegerRuntimeStartupOptions {
   siteId: IntegerRuntimeSiteId
   launchId: string
   loggerRoot: string
+  quickPingScope?: IntegerQuickPingScope
   dataRoot: string
 }
 
@@ -49,6 +51,7 @@ export function readIntegerRuntimeTestStartupArguments(
     siteId: parsed.siteId,
     launchId: requireString(parsed.launchId, '--integer-launch-id'),
     loggerRoot: requireString(parsed.loggerRoot, '--integer-logger-root'),
+    ...(parsed.quickPingScope ? { quickPingScope: parsed.quickPingScope } : {}),
     dataRoot,
   })
 }
@@ -90,6 +93,7 @@ export async function startIntegerRuntimeTestWindow({
       launch_id: options.launchId,
     },
     loggerRoot: options.loggerRoot,
+    ...(options.quickPingScope ? { quickPingScope: options.quickPingScope } : {}),
     pythonExecutable,
     cwd,
     ...(existingWindow ? { existingWindow } : {}),

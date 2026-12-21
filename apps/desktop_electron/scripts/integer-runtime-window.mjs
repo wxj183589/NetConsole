@@ -19,6 +19,17 @@ const REQUIRED_ARGUMENTS = [
   '--integer-logger-root',
 ]
 
+const QUICK_PING_ID_ARGUMENTS = {
+  '--integer-quick-ping-task-id': 'task_id',
+  '--integer-quick-ping-session-id': 'session_id',
+  '--integer-quick-ping-source-id': 'source_id',
+  '--integer-quick-ping-generation-id': 'generation_id',
+  '--integer-quick-ping-device-id': 'device_id',
+  '--integer-quick-ping-address-id': 'address_id',
+}
+const QUICK_PING_ROLE_ARGUMENT = '--integer-quick-ping-role'
+const QUICK_PING_ARGUMENTS = [...Object.keys(QUICK_PING_ID_ARGUMENTS), QUICK_PING_ROLE_ARGUMENT]
+
 export { INTEGER_RUNTIME_FLAG }
 
 export function parseIntegerRuntimeArguments(argv = []) {
@@ -30,7 +41,7 @@ export function parseIntegerRuntimeArguments(argv = []) {
       values.set(argument, true)
       continue
     }
-    if (!REQUIRED_ARGUMENTS.includes(argument) && argument !== '--python') {
+    if (!REQUIRED_ARGUMENTS.includes(argument) && !QUICK_PING_ARGUMENTS.includes(argument) && argument !== '--python') {
       throw new Error(`Integer runtime caller does not accept ${argument}`)
     }
     if (values.has(argument)) throw new Error(`${argument} must be specified once`)
@@ -44,7 +55,22 @@ export function parseIntegerRuntimeArguments(argv = []) {
   for (const argument of REQUIRED_ARGUMENTS) {
     if (!values.has(argument)) throw new Error(`${argument} is required`)
   }
+  let quickPingScope
+  if (QUICK_PING_ARGUMENTS.some((argument) => values.has(argument))) {
+    if (QUICK_PING_ARGUMENTS.some((argument) => !values.has(argument))) {
+      throw new Error('Integer runtime Quick Ping requires all explicit TEST task and address arguments')
+    }
+    const role = values.get(QUICK_PING_ROLE_ARGUMENT)
+    if (!['PRIMARY', 'BACKUP'].includes(role)) throw new Error('Integer runtime Quick Ping requires PRIMARY or BACKUP')
+    quickPingScope = Object.freeze({
+      ...Object.fromEntries(Object.entries(QUICK_PING_ID_ARGUMENTS).map(([argument, key]) => [
+        key, parseIntegerRuntimeSiteId(values.get(argument)),
+      ])),
+      role,
+    })
+  }
   return Object.freeze({
+    ...(quickPingScope ? { quickPingScope } : {}),
     siteRoot: values.get('--integer-site-root'),
     siteId: parseIntegerRuntimeSiteId(values.get('--integer-site-id')),
     launchId: values.get('--integer-launch-id'),
@@ -88,6 +114,7 @@ export async function runIntegerRuntimeBrowserWindow({
   sessionToken,
   integerSite,
   loggerRoot,
+  quickPingScope,
   pythonExecutable,
   cwd,
   rendererOrigin,
@@ -113,6 +140,7 @@ export async function runIntegerRuntimeBrowserWindow({
     sessionToken,
     integerSite,
     loggerRoot,
+    ...(quickPingScope ? { quickPingScope } : {}),
     cwd,
     rendererOrigin,
     fetchImpl,
@@ -187,6 +215,7 @@ function commonCheckoutRoot(projectRoot) {
 
 async function runExplicitIntegerRuntimeWindow() {
   const options = parseIntegerRuntimeArguments(process.argv.slice(2))
+  if (options.quickPingScope) throw new Error('Integer runtime Quick Ping controls require the actual TEST desktop entry')
   const projectRoot = projectRootFromScript()
   if (options.pythonExecutable && (!isAbsolute(options.pythonExecutable) || !existsSync(options.pythonExecutable))) {
     throw new Error('Integer runtime Python executable must be an existing absolute path')
