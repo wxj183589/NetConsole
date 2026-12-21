@@ -1,0 +1,163 @@
+"""Isolated integer Heartbeat admission, owned Raw, and native TEST proof."""
+
+from contextlib import closing
+from dataclasses import replace
+from hashlib import sha256
+import json
+import os
+from threading import Event
+
+import pytest
+
+from netconsole.core.v2_integer_identity import SourceDeviceKey
+from netconsole.repositories.v2_integer_foundation import initialize_integer_site
+from netconsole.repositories.v2_integer_heartbeat_test import (
+    HeartbeatClaim, IntegerHeartbeatTestScope, require_heartbeat_test_claim,
+)
+from netconsole.services.ground_unattended import heartbeat_v2 as heartbeat
+from netconsole.storage.v2_integer_heartbeat_test import read_integer_heartbeat_test_raw
+
+_STAMP = "2026-01-01T00:00:00.000+00:00"
+
+
+@pytest.fixture
+def scope(tmp_path, monkeypatch):
+    for key, value in (
+        ("NETCONSOLE_RUNTIME_MODE", "test"), ("NETCONSOLE_STORAGE_MODE", "isolated_test"),
+        ("NETCONSOLE_COLLECTION_MODE", "disabled"), ("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0"),
+    ):
+        monkeypatch.setenv(key, value)
+    monkeypatch.delenv("NETCONSOLE_DEV_REAL_DATA", raising=False)
+    site = initialize_integer_site(tmp_path, 801)
+    device = site.register_device("synthetic MR", kind="mr")
+    address = site.register_management_address(device, "PRIMARY", "127.0.0.1")
+    source = site.register_source("synthetic-typed-heartbeat")
+    generation = site.enroll_source_generation(source)
+    site.bind_source_device(SourceDeviceKey(source, generation, 1), device)
+    with closing(site._open("tasks", writable=True)) as db, db:
+        task = db.execute("INSERT INTO tasks(state) VALUES (?)", (HeartbeatClaim.ADMITTED,)).lastrowid
+        session = db.execute(
+            "INSERT INTO sessions(task_id,source_id,generation_id) VALUES (?,?,?)", (task, source, generation),
+        ).lastrowid
+    return site, IntegerHeartbeatTestScope(site.site_id, task, session, source, generation, device, address, "PRIMARY")
+
+
+def _payload(sequence, *, host="127.0.0.1"):
+    return (json.dumps({
+        "resp": {
+            "host": host, "seq": sequence, "size": 64, "rtt": 0.125,
+            "probe_timing": {"planned_ns": 1000, "send_started_ns": 1010, "send_returned_ns": 1020,
+                             "deadline_ns": 1_000_001_010, "event_ns": 1100, "skipped_slots": 0},
+        },
+    }) + "\n").encode()
+
+
+def _synthetic_runner(persist, **_options):
+    for ordinal in range(3):
+        persist(_payload(ordinal), _STAMP, 1000)
+
+
+def _use_synthetic(monkeypatch, driver=_synthetic_runner):
+    # Linux proves the real SQLite/Raw owner; no runtime switch exposes this replacement.
+    monkeypatch.setattr(heartbeat, "_require_windows_loopback_runner", lambda: None)
+    monkeypatch.setattr(heartbeat, "run_windows_test_heartbeat_loopback", driver)
+
+
+def _raw_path(site, scope):
+    return site.directory / "raw" / "heartbeat" / f"task-{scope.task_id}-session-{scope.session_id}" / "capture.raw"
+
+
+def test_typed_integer_owner_proves_complete_receipts_before_cold_readback(scope, monkeypatch):
+    site, request = scope
+    _use_synthetic(monkeypatch)
+    result = heartbeat.capture_windows_test_integer_heartbeat(site, request)
+    assert result.raw == b"".join(_payload(i) for i in range(3))
+    assert [row.sha256 for row in result.receipts] == [sha256(_payload(i)).hexdigest() for i in range(3)]
+    assert read_integer_heartbeat_test_raw(site, request) == result
+    with pytest.raises(PermissionError):
+        read_integer_heartbeat_test_raw(site, replace(request, site_id=802))
+    with pytest.raises(PermissionError):
+        heartbeat.capture_windows_test_integer_heartbeat(site, request)
+    with _raw_path(site, request).open("ab") as raw:
+        raw.write(b"unconfirmed tail")
+    with pytest.raises(ValueError, match="unconfirmed tail"):
+        read_integer_heartbeat_test_raw(site, request)
+
+
+@pytest.mark.parametrize("fault", ("wrong-site", "wrong-role", "stale-generation", "quick-ping-task"))
+def test_unadmitted_or_stale_input_cannot_reach_raw_or_runner(scope, monkeypatch, fault):
+    site, request = scope
+    _use_synthetic(monkeypatch, lambda *_a, **_kw: pytest.fail("unauthorized runner was called"))
+    if fault == "wrong-site":
+        request = replace(request, site_id=802)
+    elif fault == "wrong-role":
+        request = replace(request, role="BACKUP")
+    elif fault == "stale-generation":
+        site.enroll_source_generation(request.source_id)
+    else:
+        with closing(site._open("tasks", writable=True)) as db, db:
+            db.execute("UPDATE tasks SET state='ADMITTED' WHERE task_id=?", (request.task_id,))
+    with pytest.raises(PermissionError):
+        heartbeat.capture_windows_test_integer_heartbeat(site, request)
+    assert not _raw_path(site, request).exists()
+
+
+@pytest.mark.parametrize("fault", ("cancel", "failed-complete", "mismatched-native-record"))
+def test_incomplete_or_failed_claim_preserves_raw_but_never_reads_as_complete(scope, monkeypatch, fault):
+    site, request = scope
+    stop = Event()
+    expected = _payload(0)
+
+    def capture(persist, **_options):
+        persist(_payload(0), _STAMP, 1000)
+        if fault == "cancel":
+            stop.set()
+        elif fault == "mismatched-native-record":
+            persist(_payload(1, host="wrong-host"), _STAMP, 1000)
+        else:
+            persist(_payload(1), _STAMP, 1000)
+            persist(_payload(2), _STAMP, 1000)
+
+    _use_synthetic(monkeypatch, capture)
+    mark = heartbeat.finish_heartbeat_test_claim
+
+    def refuse_completion(site, request, state):
+        if state is HeartbeatClaim.COMPLETED:
+            raise RuntimeError("injected final commit failure")
+        return mark(site, request, state)
+
+    monkeypatch.setattr(heartbeat, "finish_heartbeat_test_claim", refuse_completion)
+    error = {
+        "cancel": heartbeat.HeartbeatLoopbackCancelled,
+        "failed-complete": RuntimeError,
+        "mismatched-native-record": ValueError,
+    }[fault]
+    with pytest.raises(error):
+        heartbeat.capture_windows_test_integer_heartbeat(site, request, stop_event=stop)
+    state = HeartbeatClaim.CANCELLED if fault == "cancel" else HeartbeatClaim.FAILED
+    require_heartbeat_test_claim(site, request, state)
+    evidence = _raw_path(site, request).read_bytes()
+    if fault == "failed-complete":
+        expected += _payload(1) + _payload(2)
+    elif fault == "mismatched-native-record":
+        expected += _payload(1, host="wrong-host")
+    assert evidence == expected
+    with pytest.raises(PermissionError):
+        read_integer_heartbeat_test_raw(site, request)
+    with pytest.raises(PermissionError):
+        heartbeat.capture_windows_test_integer_heartbeat(site, request)
+
+
+@pytest.mark.skipif(
+    os.name != "nt" or os.environ.get("NETCONSOLE_TEST_WINDOWS_HEARTBEAT_BUNDLED_FPING") != "1",
+    reason="explicit native Windows bundled loopback Heartbeat test",
+)
+def test_actual_native_integer_heartbeat_reopens_exact_timed_receipts(scope):
+    site, request = scope
+    observed = []
+    replay = heartbeat.capture_windows_test_integer_heartbeat(site, request, process_observer=observed.append)
+    assert len(observed) == 1 and observed[0].poll() == 0
+    assert read_integer_heartbeat_test_raw(site, request) == replay
+    assert len(replay.receipts) >= 3
+    assert all(receipt.timeout_ms == 1000 for receipt in replay.receipts)
+    assert b'"probe_timing"' in replay.raw
