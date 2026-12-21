@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from netconsole.application.rail_transit import v2_integer_persistent_bootstrap as bootstrap
+from netconsole.application.rail_transit import v2_static_catalog_import as static_import
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.storage.v2_windows_capture_probe import _Win32
 
@@ -249,3 +250,77 @@ def test_native_no_replace_publish_preserves_complete_site_and_receipt_identity(
         assert old_receipt.volume == new_receipt.volume and bytes(old_receipt.file_id) == bytes(new_receipt.file_id)
         assert api.read_snapshot(handle, api.snapshot_length(handle, 4096)) == ready_bytes
     assert _read_static(root, 2)[1] == (1, "TEST switch 2", 1)
+
+
+def test_operator_static_import_protects_input_and_primary(prepared, tmp_path, monkeypatch):
+    root, approval, original = prepared
+    inbox = tmp_path / "private-inbox"
+    inbox.mkdir()
+    snapshot_path = inbox / "Static.json"
+    snapshot_path.write_bytes(_snapshot(2))
+    volume, inode = "1234567890abcdef", "00112233445566778899aabbccddeeff"
+    calls = []
+
+    class ReadOnlyInbox:
+        def open_checked(self, path, _held, **permissions):
+            assert path == snapshot_path
+            assert permissions == {"directory": False, "read_control": True, "snapshot_reader": True}
+            calls.append("open")
+            return path, SimpleNamespace(volume=int(volume, 16))
+
+        @staticmethod
+        def snapshot_length(path, limit):
+            assert limit == static_import.MAX_SNAPSHOT_BYTES
+            return path.stat().st_size
+
+        @staticmethod
+        def read_snapshot(path, length):
+            data = path.read_bytes()
+            assert len(data) == length
+            return data
+
+    @contextmanager
+    def hold_inbox(path):
+        assert path in (root, inbox)
+        yield SimpleNamespace(
+            canonical_root=path,
+            volume_id=volume,
+            file_id=inode,
+            api=ReadOnlyInbox(),
+            acl=SimpleNamespace(check=lambda *_a, **_k: calls.append("acl")),
+        )
+
+    monkeypatch.setattr(static_import, "pin_operator_private_windows_profile", hold_inbox)
+
+    def run(**override):
+        request = {
+            "inbox": inbox, "inbox_volume_id": volume, "inbox_file_id": inode, "filename": "Static.json",
+        } | override
+        return static_import.import_approved_static_snapshot(root, approval, **request)
+
+    with pytest.raises(ValueError, match="filename"):
+        run(filename="../Static.json")
+    with pytest.raises(ValueError, match="overlaps"):
+        run(inbox=root)
+    with pytest.raises(ValueError, match="identity changed"):
+        run(inbox_file_id="0" * 32)
+    assert calls == []
+    snapshot_path.write_bytes(_snapshot(1))
+    with pytest.raises(ValueError):
+        run()
+    tampered = _snapshot(2).replace(b"TEST switch", b"TEST tamper", 1)
+    snapshot_path.write_bytes(tampered)
+    with pytest.raises(ValueError, match="approved digest"):
+        run()
+    assert _tree_bytes(root) == original
+    snapshot_path.write_bytes(_snapshot(2))
+    result = run()
+    assert result.site_id == 2 and result.static_snapshot_sha256 == approval.candidate.static_snapshot_sha256
+    assert _read_static(root, 2)[1] == (1, "TEST switch 2", 1)
+    assert snapshot_path.read_bytes() == _snapshot(2)
+    after = _tree_bytes(root)
+    assert {key: after[key] for key in original} == original
+    with pytest.raises(FileExistsError):
+        run()
+    assert _tree_bytes(root) == after
+    assert calls == ["open", "acl"] * 4
