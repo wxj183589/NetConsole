@@ -18,7 +18,7 @@ from netconsole.core.v2_collection_engine import Capture, CollectionMode, Durabl
 from netconsole.core.v2_identity_contract import CaptureFormat, ObservationKey, RawObject, StreamKey, TargetRole, _uuid
 from netconsole.services.v2_raw_response_store import _guard_workspace
 from netconsole.storage.v2_syslog_crash_verifier import (
-    VerifiedClosedWindowsTestSyslog, _verify_closed_windows_test_syslog,
+    ClosedWindowsTestSyslogPin, VerifiedClosedWindowsTestSyslog, _verify_closed_windows_test_syslog,
 )
 from netconsole.storage.v2_syslog_receipt_witness import WindowsTestSyslogScopeWitness
 from netconsole.storage.v2_syslog_test_segment import TestSyslogReceiptSegment
@@ -217,6 +217,17 @@ class _WindowsTestSyslogSink:
                 self._root, self._slot, self._stream, identity=self._enrolled_files,
                 enrollment=(site_alias, run_id, self._peer, self._sealed_count),
             )
+
+    def pin_closed_witness(self) -> ClosedWindowsTestSyslogPin:
+        """Issue exact evidence at the enrolled receiver's closed read boundary."""
+        verified = self.read_closed_witness()
+        if verified.witnesses is None or not verified.witnesses:
+            raise ValueError("closed TEST Syslog pin requires all enrolled witnesses")
+        site_alias, _, run_id = self._scope
+        return ClosedWindowsTestSyslogPin(
+            self._slot, self._stream, site_alias, run_id, self._peer, self._sealed_count,
+            self._enrolled_files, verified.content_sha256,
+        )
 
 
 @dataclass(frozen=True, slots=True)

@@ -2,13 +2,16 @@
 
 from __future__ import annotations
 
+import os
+import re
 import sqlite3
 from contextlib import closing
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from uuid import UUID, uuid5
 
-from netconsole.core.v2_identity_contract import ObservationKey, RawObject, StreamKey
+from netconsole.core.v2_identity_contract import ObservationKey, RawObject, StreamKey, _hash
 from netconsole.storage.v2_syslog_receipt_witness import WindowsTestSyslogScopeWitness, decode_syslog_receipt_witness
 from netconsole.storage.v2_syslog_test_segment import _MAX_COUNT, _MAX_PAYLOAD, _MAX_SEGMENT, _canonical, _require_test
 from netconsole.storage.v2_windows_capture_probe import (
@@ -89,20 +92,77 @@ class VerifiedClosedWindowsTestSyslog:
     # None is deliberate: older-only or mixed generations have no attributable batch.
     witnesses: tuple[ClosedWindowsTestSyslogWitness, ...] | None = field(repr=False)
 
+    content_sha256: tuple[str, str]
+
+
+@dataclass(frozen=True, slots=True)
+class ClosedWindowsTestSyslogPin:
+    """External authority for reopening the same closed TEST pair, not a published run."""
+
+    slot: str
+    stream: StreamKey
+    site_alias: str
+    run_id: str
+    peer: tuple[str, int]
+    count: int
+    identity: tuple[WindowsCaptureProbe, WindowsCaptureProbe]
+    content_sha256: tuple[str, str]
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.slot) is not str or re.fullmatch(r"[0-9a-f]{64}", self.slot) is None
+            or type(self.stream) is not StreamKey
+            or any(type(value) is not str or re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}", value) is None
+                   for value in (self.site_alias, self.run_id))
+            or self.stream.session_id != str(uuid5(
+                UUID(self.stream.site_id), "netconsole.ground-syslog.session.v1:" + self.run_id,
+            ))
+            or type(self.peer) is not tuple or len(self.peer) != 2 or self.peer[0] != "127.0.0.1"
+            or type(self.peer[1]) is not int or not 0 < self.peer[1] <= 65535
+            or type(self.count) is not int or not 0 < self.count <= _MAX_COUNT
+            or type(self.identity) is not tuple or len(self.identity) != 2
+            or any(type(value) is not WindowsCaptureProbe for value in self.identity)
+            or type(self.content_sha256) is not tuple or len(self.content_sha256) != 2
+        ):
+            raise ValueError("invalid pinned closed TEST Syslog scope")
+        for digest in self.content_sha256:
+            _hash(digest)
+
+
+def verify_pinned_closed_windows_test_syslog(root: Path, pin: ClosedWindowsTestSyslogPin) -> VerifiedClosedWindowsTestSyslog:
+    """Read and authenticate exact closed files without the original receiver object."""
+    if (
+        not isinstance(root, Path) or type(pin) is not ClosedWindowsTestSyslogPin
+        or os.environ.get("NETCONSOLE_DEV_REAL_DATA") == "1"
+    ):
+        raise ValueError("explicit TEST root and closed Syslog pin are required")
+    result = _verify_closed_windows_test_syslog(
+        root, pin.slot, pin.stream, identity=pin.identity,
+        enrollment=(pin.site_alias, pin.run_id, pin.peer, pin.count), expected_sha256=pin.content_sha256,
+    )
+    if result.witnesses is None or len(result.witnesses) != pin.count or result.summary.unconfirmed_raw_bytes:
+        raise ValueError("pinned closed TEST Syslog requires every enrolled witness")
+    return result
+
 
 def _verify_closed_windows_test_syslog(
     root: Path, slot: str, expected: StreamKey, *,
     identity: tuple[WindowsCaptureProbe, WindowsCaptureProbe],
     enrollment: tuple[str, str, tuple[str, int], int],
+    expected_sha256: tuple[str, str] | None = None,
 ) -> VerifiedClosedWindowsTestSyslog:
     """Read a closed enrolled TEST pair. Only the owning receiver supplies enrollment."""
     _require_test()
-    with _open_private_windows_test_closed_receipt_view(root, slot, syslog_identity=identity) as (raw, db):
+    with _open_private_windows_test_closed_receipt_view(
+        root, slot, syslog_identity=identity, expected_sha256=expected_sha256,
+    ) as (raw, db, digests):
+        if digests is None:
+            raise ValueError("closed TEST Syslog requires Raw and index content pins")
         try:
             summary, witnesses = _verify_index(db, raw, expected, enrollment=enrollment)
         except sqlite3.Error as exc:
             raise ValueError("unreadable closed TEST Syslog index") from exc
-    return VerifiedClosedWindowsTestSyslog(summary, witnesses)
+    return VerifiedClosedWindowsTestSyslog(summary, witnesses, digests)
 
 
 def _verify_index(

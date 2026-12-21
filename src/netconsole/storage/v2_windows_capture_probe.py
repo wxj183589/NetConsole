@@ -12,6 +12,7 @@ import sqlite3
 from contextlib import ExitStack, closing, contextmanager
 from ctypes import wintypes
 from dataclasses import dataclass, field
+from hashlib import sha256
 from pathlib import Path
 from typing import BinaryIO, Callable, Iterator
 
@@ -384,7 +385,8 @@ def read_private_windows_test_crash_snapshot(root: Path, scope: str) -> WindowsT
 @contextmanager
 def _open_private_windows_test_closed_receipt_view(
     root: Path, scope: str, *, syslog_identity: tuple[WindowsCaptureProbe, WindowsCaptureProbe] | None = None,
-) -> Iterator[tuple[bytes, sqlite3.Connection]]:
+    expected_sha256: tuple[str, str] | None = None,
+) -> Iterator[tuple[bytes, sqlite3.Connection, tuple[str, str] | None]]:
     """Pin the ordinary closed TEST files without creating or recovering anything.
 
     This is a local read view, not seal verification or transfer authority.
@@ -428,10 +430,18 @@ def _open_private_windows_test_closed_receipt_view(
             raise ValueError("Windows closed TEST receipt Raw and index must already exist")
         verify_inventory()
         raw = api.read_snapshot(raw_handle, raw_length)
+        digests = None
+        if syslog_identity is not None:
+            index_hash = sha256()
+            for block in api.snapshot_chunks(index_handle, index_length):
+                index_hash.update(block)
+            digests = sha256(raw).hexdigest(), index_hash.hexdigest()
+        if expected_sha256 is not None and digests != expected_sha256:
+            raise ValueError("Windows closed TEST Syslog pair content pin mismatch")
         # Both source handles remain held without write/delete sharing across
         # SQLite access. Immutable mode is allowed only for this closed pair.
         with _connect_closed_receipt_index(stream / index_name, syslog=syslog_identity is not None) as db:
-            yield raw, db
+            yield raw, db, digests
         verify_inventory()
         if (
             api.snapshot_length(raw_handle, raw_length) != raw_length
@@ -471,5 +481,7 @@ def _restrict_closed_receipt_index(db: sqlite3.Connection, *, syslog: bool) -> N
     db.set_authorizer(authorize)
 
 
+@contextmanager
 def open_private_windows_test_closed_heartbeat_view(root: Path, scope: str):
-    return _open_private_windows_test_closed_receipt_view(root, scope)
+    with _open_private_windows_test_closed_receipt_view(root, scope) as (raw, db, _):
+        yield raw, db

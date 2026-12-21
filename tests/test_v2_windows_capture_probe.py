@@ -237,11 +237,14 @@ def _assert_native_product_receiver(root, active):
     import socket
     import time
     from contextlib import closing
+    from dataclasses import replace
+    from hashlib import sha256
 
     from netconsole.core.database import Database
     from netconsole.core.v2_collection_engine import CollectionMode
     from netconsole.services.ground_unattended.syslog_runtime import SyslogUdpReceiver
     from netconsole.services.ground_unattended.syslog_v2 import SyslogV2Capture, _WindowsTestSyslogSink
+    from netconsole.storage.v2_syslog_crash_verifier import verify_pinned_closed_windows_test_syslog
 
     site = "00000000-0000-4000-8000-000000000007"
     suite_payload = b"<31>actual receiver on private Windows loopback"
@@ -314,6 +317,22 @@ def _assert_native_product_receiver(root, active):
                 assert all(w.key.stream == stream and w.scope.peer_port == sender.getsockname()[1] for w in result.witnesses)
                 assert all(w.scope.site_alias == "site" and w.scope.run_id == args["run_id"] for w in result.witnesses)
                 assert {entry.name: entry.read_bytes() for entry in stream_dir.iterdir()} == files_before
+                pin = sink.pin_closed_witness()
+                assert pin.content_sha256 == tuple(
+                    sha256(files_before[name]).hexdigest() for name in ("1.raw", "receipts.sqlite3")
+                )
+                assert verify_pinned_closed_windows_test_syslog(root, pin) == result
+                wrong_digest = replace(pin, content_sha256=(pin.content_sha256[0], "f" * 64))
+                with pytest.raises(ValueError, match="pair content pin mismatch"):
+                    verify_pinned_closed_windows_test_syslog(root, wrong_digest)
+                original = files_before[index_path.name]
+                index_path.write_bytes(original[:-1] + bytes([original[-1] ^ 1]))
+                try:
+                    with pytest.raises(ValueError, match="pair content pin mismatch"):
+                        verify_pinned_closed_windows_test_syslog(root, pin)
+                finally:
+                    index_path.write_bytes(original)
+                assert verify_pinned_closed_windows_test_syslog(root, pin) == result
                 sidecar = stream_dir / "receipts.sqlite3-wal"
                 sidecar.touch()
                 try:
@@ -338,6 +357,8 @@ def _assert_native_product_receiver(root, active):
             else:
                 with pytest.raises(ValueError, match="closed seal"):
                     sink.read_closed_witness()
+                with pytest.raises(ValueError, match="closed seal"):
+                    sink.pin_closed_witness()
                 assert raw_path.read_bytes() == b""
 
 
