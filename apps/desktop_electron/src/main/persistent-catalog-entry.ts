@@ -1,7 +1,8 @@
-import { app, BrowserWindow, ipcMain, Menu } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu } from 'electron'
 import { existsSync, realpathSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { launchApprovedCatalog, type ApprovedCatalogActivation, type OwnedPersistentCatalog } from '../../scripts/persistent-catalog-launch.mjs'
+import { runStaticCatalogExport } from '../../scripts/persistent-catalog-export-action.mjs'
 import { runCatalogSiteWindows } from '../../scripts/persistent-catalog-switch.mjs'
 import { installWindowSecurity, isTrustedRendererSender, secureWebPreferences } from './security'
 
@@ -76,21 +77,56 @@ async function presentPersistentCatalog(
   const closing = new Promise<void>(resolveClose => window.once('closed', resolveClose))
   const partition = window.webContents.session
   let nextSite: string | undefined
+  let exportPending: Promise<void> | undefined
+  const menu: Electron.MenuItemConstructorOptions[] = []
+  const isCurrent = () => !window.isDestroyed() && !isStopping() && nextSite === undefined
+  if (owned.exportDirectory && owned.exportStaticSnapshot) {
+    menu.push({
+      label: '文件',
+      submenu: [{
+        label: '导出基础资料快照',
+        click: () => {
+          if (exportPending || !isCurrent()) return
+          exportPending = (async () => {
+            const result = await runStaticCatalogExport({
+              owned, isCurrent,
+              choose: defaultPath => dialog.showSaveDialog(window, {
+                title: '导出基础资料快照',
+                defaultPath,
+                filters: [{ name: 'NetConsole V2 Static Snapshot', extensions: ['json'] }],
+                properties: ['dontAddToRecent'],
+              }),
+            }).catch(() => 'failed' as const)
+            if (!isCurrent() || result === 'cancelled' || result === 'unavailable') return
+            const messages = {
+              saved: '已保存当前局点的基础资料快照。',
+              exists: '目标文件已存在，没有覆盖。请另选文件名。',
+              outside: '只能保存到管理员预先批准的独立导出目录。',
+              failed: '未能导出基础资料快照。',
+              unconfirmed: '没有收到保存确认，请先检查已批准的导出目录，不要直接重试。',
+            }
+            await dialog.showMessageBox(window, { message: messages[result], type: result === 'saved' ? 'info' : 'warning' })
+          })().catch(() => undefined).finally(() => { exportPending = undefined })
+        },
+      }],
+    })
+  }
   if (owned.siteChoices.length > 1) {
-    window.setMenu(Menu.buildFromTemplate([{
+    menu.push({
       label: '局点',
       submenu: owned.siteChoices.map(siteId => ({
         label: `局点 ${siteId}`,
         enabled: siteId !== owned.siteId,
         click: () => {
-          if (nextSite === undefined && !isStopping() && !window.isDestroyed()) {
+          if (!exportPending && isCurrent()) {
             nextSite = siteId
             window.close()
           }
         },
       })),
-    }]))
+    })
   }
+  if (menu.length) window.setMenu(Menu.buildFromTemplate(menu))
   installWindowSecurity(window, () => [owned.baseUrl], () => [], false)
   window.webContents.on('will-navigate', (event, url) => { if (url !== target) event.preventDefault() })
   window.webContents.on('will-redirect', (event, url) => { if (url !== target) event.preventDefault() })
@@ -116,6 +152,7 @@ async function presentPersistentCatalog(
     ipcMain.removeHandler(channel)
     if (!window.isDestroyed()) window.destroy()
     setWindow(undefined)
+    await exportPending
     await partition.clearStorageData()
     await partition.closeAllConnections()
   }

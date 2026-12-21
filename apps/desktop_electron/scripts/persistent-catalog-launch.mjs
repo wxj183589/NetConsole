@@ -86,6 +86,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     throw new Error('Unapproved Catalog selection key')
   }
   let siteChoices = []
+  let exportDirectory
   let siteId = fixedSelection ? undefined : approved.siteId
   const launchId = randomBytes(16).toString('hex')
   const token = randomBytes(32).toString('base64url')
@@ -114,6 +115,37 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     resolve({ code, signal })
   }))
   let closePromise
+  let exportPending
+  let exportUncertain = false
+  function settleExport(status) {
+    if (!exportPending) return
+    const { timer, resolve } = exportPending
+    exportPending = undefined
+    clearTimeout(timer)
+    resolve(status)
+  }
+
+  function exportStaticSnapshot(filename) {
+    if (!exportDirectory || exportPending || exportUncertain || closePromise || childClosed || stderrlessFailure
+        || typeof filename !== 'string' || filename.length > 101) return Promise.resolve('failed')
+    const requestId = randomBytes(16).toString('hex')
+    return new Promise(resolve => {
+      const timer = setTimeout(() => {
+        exportUncertain = true
+        settleExport('unconfirmed')
+      }, 10000)
+      timer.unref()
+      exportPending = { requestId, timer, resolve }
+      child.stdin.write(JSON.stringify({
+        command: 'export-static', request_id: requestId, launch_id: launchId, site_id: wireId(siteId), filename,
+      }) + '\n', error => {
+        if (error) {
+          exportUncertain = true
+          settleExport('unconfirmed')
+        }
+      })
+    })
+  }
   const close = () => closePromise ??= (async () => {
     child.stdin.end('{"command":"shutdown"}\n')
     const settled = await Promise.race([finished, pause(6500, null, { ref: false })])
@@ -150,13 +182,24 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
                 || !choices.every(canonicalSite) || !choices.includes(siteId)
                 || new Set(choices).size !== choices.length) throw new Error('Invalid owned Catalog roster')
             siteChoices = choices
+            if (msg.export_directory !== undefined) {
+              if (typeof msg.export_directory !== 'string' || !isAbsolute(msg.export_directory)
+                  || msg.export_directory.includes('\0') || msg.export_directory.length > 2048) {
+                throw new Error('Invalid approved Static export folder')
+              }
+              exportDirectory = msg.export_directory
+            }
           }
+        } else if (msg?.event === 'static-export') {
+          if (exportPending && msg.request_id === exportPending.requestId
+              && ['saved', 'exists', 'failed'].includes(msg.status)) settleExport(msg.status)
+          else if (!exportUncertain) stderrlessFailure = true
         } else if (msg?.event === 'closed' && !closedEvent) closedEvent = true
         else stderrlessFailure = true
       } catch { stderrlessFailure = true }
     }
   })
-  child.once('exit', () => { stderrlessFailure = true })
+  child.once('exit', () => { stderrlessFailure = true; settleExport('unconfirmed') })
   child.stdin.write(JSON.stringify({
     schema: 1, profile, ...selectionWire, session_token: token, launch_id: launchId,
   }) + '\n')
@@ -166,7 +209,10 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
       if (announced !== undefined && siteId !== undefined) {
         try {
           const baseUrl = await confirmCatalogReadiness({ port: announced, token, launchId, siteId, signal: deadline })
-          if (!stderrlessFailure) return Object.freeze({ baseUrl, launchId, siteId, token, siteChoices: Object.freeze([...siteChoices]), close })
+          if (!stderrlessFailure) return Object.freeze({
+            baseUrl, launchId, siteId, token, siteChoices: Object.freeze([...siteChoices]),
+            ...(exportDirectory ? { exportDirectory, exportStaticSnapshot } : {}), close,
+          })
         } catch (error) {
           // Connection refusal may just be a not-yet-listening owned child.
           // Any actual unauthenticated/wrong-scope response is a failure.

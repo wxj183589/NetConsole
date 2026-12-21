@@ -88,10 +88,14 @@ def open_v2_persistent_catalog(
             response.headers.update(_NO_STORE)
             return IntegerCatalog(site)
 
+        # Shared with the private owned Desktop save action, never bound to a
+        # renderer-supplied path or separate storage scope.
+        app.state.capture_static_snapshot = lambda: export_static_catalog(site, site_id=site.site_id)
+
         @app.get("/api/v2/integer/static-snapshot")
         def static_snapshot(response: Response, site_id: str) -> Response:
             scope(site_id, response)
-            payload = _read_catalog(lambda: export_static_catalog(site, site_id=site.site_id))
+            payload = _read_catalog(app.state.capture_static_snapshot)
             return Response(payload, media_type="application/json", headers=_NO_STORE)
 
         @app.get("/api/v2/integer/catalog/devices")
