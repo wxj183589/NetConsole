@@ -32,6 +32,7 @@ from netconsole.backend.api.main import (
     DesktopSessionMiddleware,
     create_app,
 )
+from netconsole.backend.electron_integer_heartbeat import IntegerHeartbeatTestApplication
 from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingTestApplication
 from netconsole.backend.electron_integer_syslog import IntegerSyslogTestApplication
 from netconsole.core.backend_instance_lock import BackendInstanceLock
@@ -159,6 +160,7 @@ class ElectronRuntimeHandshake:
     integer_site: object = None
     integer_syslog: object = None
     integer_quick_ping: object = None
+    integer_heartbeat: object = None
 
 
 def parse_options(argv: list[str] | None = None) -> ElectronRuntimeOptions:
@@ -221,7 +223,7 @@ def read_runtime_handshake(stream: TextIO) -> ElectronRuntimeHandshake:
         alias = ""  # Explicit malformed input is not the default demo.
     return ElectronRuntimeHandshake(
         token, owner_id, payload.get("ground_terminal_pin"), alias, payload.get("integer_site"),
-        payload.get("integer_syslog"), payload.get("integer_quick_ping"),
+        payload.get("integer_syslog"), payload.get("integer_quick_ping"), payload.get("integer_heartbeat"),
     )
 
 
@@ -367,6 +369,7 @@ def _build_integer_runtime(
     renderer_origin: str | None = None,
     raw_syslog: object = None,
     raw_quick_ping: object = None,
+    raw_heartbeat: object = None,
 ) -> FastAPI:
     """Open an already initialized isolated integer site without bootstrapping legacy storage."""
     from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
@@ -401,37 +404,36 @@ def _build_integer_runtime(
         raw_quick_ping, site=site, launch_id=raw_scope["launch_id"], session_token=session_token,
     )
 
+    heartbeat = None if raw_heartbeat is None else IntegerHeartbeatTestApplication(
+        raw_heartbeat, site=site, launch_id=raw_scope["launch_id"], session_token=session_token,
+    )
+    collection_owners = tuple(owner for owner in (syslog, quick_ping, heartbeat) if owner is not None)
+
     def signal_collection_shutdown() -> None:
-        # Signal both before either joined wait, including the stdin control
+        # Signal every owner before any joined wait, including the stdin control
         # path. No disk work, task join, or socket teardown in this phase.
-        if syslog is not None:
-            syslog.request_shutdown()
-        if quick_ping is not None:
-            quick_ping.request_shutdown()
+        for owner in collection_owners:
+            owner.request_shutdown()
 
     @asynccontextmanager
     async def collection_lifespan(app: FastAPI):
         async with AsyncExitStack() as stack:
-            if syslog is not None:
-                await stack.enter_async_context(syslog.lifespan(app))
-            if quick_ping is not None:
-                await stack.enter_async_context(quick_ping.lifespan(app))
+            for owner in collection_owners:
+                await stack.enter_async_context(owner.lifespan(app))
             try:
                 yield
             finally:
                 # SIGTERM or stdin EOF also use this path. ExitStack drains
-                # both owners even when an earlier wait is unconfirmed.
+                # all owners even when an earlier wait is unconfirmed.
                 signal_collection_shutdown()
 
     app = FastAPI(
         docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False,
-        lifespan=None if syslog is None and quick_ping is None else collection_lifespan,
+        lifespan=collection_lifespan if collection_owners else None,
     )
-    if syslog is not None:
-        syslog.register(app)
-    if quick_ping is not None:
-        quick_ping.register(app)
-    if syslog is not None or quick_ping is not None:
+    for owner in collection_owners:
+        owner.register(app)
+    if collection_owners:
         app.state.signal_integer_collection_shutdown = signal_collection_shutdown
     app.add_middleware(DesktopSessionMiddleware, token=session_token)
     if renderer_origin:
@@ -541,7 +543,9 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
         if not isolated and product_repository_is_requested():
             raise ValueError("V2 repository settings require the isolated TEST backend, not Electron Desktop")
         if not options.v2_integer_runtime and any(
-            scope is not None for scope in (handshake.integer_site, handshake.integer_syslog, handshake.integer_quick_ping)
+            scope is not None for scope in (
+                handshake.integer_site, handshake.integer_syslog, handshake.integer_quick_ping, handshake.integer_heartbeat,
+            )
         ):
             raise ValueError("integer site requires isolated integer runtime")
         if not options.v2_repository_replay and handshake.ground_terminal_pin is not None:
@@ -559,6 +563,7 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
                     options.renderer_origin,
                     handshake.integer_syslog,
                     handshake.integer_quick_ping,
+                    handshake.integer_heartbeat,
                 )
             else:
                 app = _build_v2_repository_replay(
@@ -660,7 +665,8 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
                 control_thread.start()
                 server.run(sockets=[listener])
                 requires_collection_drain = (
-                    options.v2_synthetic_syslog or handshake.integer_syslog is not None or handshake.integer_quick_ping is not None
+                    options.v2_synthetic_syslog or handshake.integer_syslog is not None
+                    or handshake.integer_quick_ping is not None or handshake.integer_heartbeat is not None
                 )
                 if requires_collection_drain and not _restart_drain_succeeded(app, server):
                     raise RuntimeError("isolated collection shutdown not confirmed")
