@@ -115,11 +115,20 @@ C15 34 项中：隔离接入 9（M08/M09/M10/M11/M12/M13/M16 等）、局部接�
 
 ## 9. 统计
 
-54 项能力：DONE 2（BIZ-05/BIZ-13，均 Legacy 正式口径）、PARTIAL 27、
-TEST_ONLY 11、SHADOW_ONLY 2、NOT_IMPLEMENTED 5（DAT-08、BIZ-07/08/12 等）、
-DESIGN_PENDING 3（BIZ-09/10 + 028~067 群）、NOT_VERIFIED 4（PERF-01/09/10/12）。
-TEST_ONLY/SHADOW_ONLY 合计 13 项——这是下一步路线图的主战场：不是开发新功能，
-而是**接管与整链验收**。
+68 项能力（按矩阵实际能力行逐行计数复核）：DONE 2（BIZ-05/BIZ-13，均 Legacy
+正式口径，不代表 V2 正式接管完成）、PARTIAL 41、TEST_ONLY 13、SHADOW_ONLY 2、
+NOT_IMPLEMENTED 4（DAT-08、BIZ-07/08/12）、DESIGN_PENDING 2（BIZ-09/10）、
+NOT_VERIFIED 4（PERF-01/09/10/12）。按类别：RUN 10、DAT 10、COL 12、BIZ 14、
+XCH 10、PERF 12，合计 68；按状态合计亦为 68（2+41+13+2+4+2+4），无重复编号、
+无缺失编号、每项只有一个主状态。TEST_ONLY/SHADOW_ONLY 合计 15 项——这是下一步
+路线图的主战场：不是把 Legacy 已有业务全部重新开发，而是**接管、统一契约与
+整链验收**；TEST_ONLY 仅表示隔离 TEST 域实现，不得描述为正式产品已经接管。
+NC-FIELD-028~067（40 项历史任务，台账 DESIGN_PENDING）是历史任务口径，不计入
+本矩阵能力数；此前将「028~067 群」额外计入 DESIGN_PENDING 系统计错误，已纠正。
+以上为未加权行数计数，不换算为 V2 完成百分比（无合理加权模型，不生成完成率）。
+修正前原文统计（54 项：PARTIAL 27、TEST_ONLY 11、NOT_IMPLEMENTED 5、
+DESIGN_PENDING 3）保留于 `review/originals-round3/02-CAPABILITY-GAP-MATRIX.md` §9，
+仅作历史快照，不再作为当前统计口径。
 
 ---
 

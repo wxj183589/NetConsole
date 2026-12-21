@@ -2,7 +2,7 @@
 
 > 一句话：**现行代码是双轨状态——Legacy 正式产品可运行，V2 整数底座已在 TEST 域
 > 验证了关键协议（落盘回执、整数身份、四域骨架），缺的是「接管」不是「开发」。**
-> 本套文档（01~08）把 54 项能力、21 项任务、12 项决策拆成可并行、可验收的施工图。
+> 本套文档（01~08）把 68 项能力、21 项任务、12 项决策拆成可并行、可验收的施工图。
 
 ## 当前正式产品实际完成度
 
@@ -10,8 +10,13 @@
 |---|---|
 | Legacy 正式产品（用户可装可用的那部分） | **完整在产**：Electron+Vue 全业务页、Ground 三件套、轨旁 12 列、任务中心、多局点进程隔离。按第一轮审计口径，正式发行链已完成 |
 | V2 规范接管度（30 章） | 28 章部分符合、2 章未实现（CH15 运行片段模型、CH21 专项报告体系）；25 红线 7 项无完整验证 |
-| 54 项能力（02 文档） | DONE 仅 2（且为 Legacy 口径）、PARTIAL 27、TEST_ONLY 11、SHADOW_ONLY 2、NOT_IMPLEMENTED 5、DESIGN_PENDING 3、NOT_VERIFIED 4 |
+| 68 项能力（02 文档，逐行计数；RUN 10 / DAT 10 / COL 12 / BIZ 14 / XCH 10 / PERF 12） | DONE 仅 2（且为 Legacy 口径，不代表 V2 接管完成）、PARTIAL 41、TEST_ONLY 13、SHADOW_ONLY 2、NOT_IMPLEMENTED 4、DESIGN_PENDING 2、NOT_VERIFIED 4；NC-FIELD 历史任务不计入能力数（见下行历史线口径） |
 | NC-FIELD 历史线 | 020~026 仍有效（带原 caveats）、027 仍 PARTIAL；028~067 全部仍 DESIGN_PENDING；013~019/068/069 无交付证据待补账 |
+
+注：68 项为未加权行数计数（PARTIAL 41 多为 Legacy 已交付业务的 V2 接管缺口，
+TEST_ONLY 13 + SHADOW_ONLY 2 为隔离/影子域，NOT_VERIFIED 4 为性能/现场验收缺失），
+不换算为完成百分比；核心判断不变——问题主要是正式接管、统一契约与现场验收，
+而非把 Legacy 已有业务全部重新开发。
 
 ## 五个最关键阻断问题
 
