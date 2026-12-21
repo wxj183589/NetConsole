@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import ExitStack, closing, contextmanager
 import hashlib
 import json
+import os
 from pathlib import Path
 import sqlite3
 from types import SimpleNamespace
@@ -11,6 +12,7 @@ import pytest
 
 from netconsole.application.rail_transit import v2_integer_persistent_bootstrap as bootstrap
 from netconsole.core.runtime_mode import RuntimeMode
+from netconsole.storage.v2_windows_capture_probe import _Win32
 
 
 def _snapshot(site_id: int) -> bytes:
@@ -198,3 +200,52 @@ def test_candidate_needs_independent_root_and_different_site(prepared):
     )
     with pytest.raises(ValueError, match="approved primary root"):
         bootstrap.IntegerPersistentAddSitePin(pin.primary, foreign, pin.primary_ready_marker_sha256)
+
+def test_inconsistent_staged_database_cannot_get_receipt(prepared, monkeypatch):
+    root, pin, before = prepared
+    real_build = bootstrap.foundation._build_integer_site
+
+    def build_then_corrupt(stage, site_id, *, snapshot):
+        real_build(stage, site_id, snapshot=snapshot)
+        with closing(sqlite3.connect(stage / "history.sqlite3")) as db, db:
+            db.execute("UPDATE site_meta SET site_id = ?", (site_id + 1,))
+
+    monkeypatch.setattr(bootstrap.foundation, "_build_integer_site", build_then_corrupt)
+    with pytest.raises(ValueError, match="failed its foundation verification"):
+        bootstrap.IntegerPersistentAddSiteOperator(root, pin, _snapshot(2)).construct()
+    assert not (root / "2").exists()
+    [stage] = list(root.glob(".2.netconsole-v2-persistent-*"))
+    assert (stage / "ready").is_file()  # not proof the foundation passed validation
+    assert not (stage / bootstrap.PERSISTENT_ADD_SITE_MARKER_NAME).exists()
+    assert {key: (root / key).read_bytes() for key in before} == before
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows native non-replacing publish primitive")
+def test_native_no_replace_publish_preserves_complete_site_and_receipt_identity(tmp_path):
+    root = tmp_path / "synthetic-rename-only"
+    root.mkdir()
+    stage = bootstrap._new_stage(root, 2)
+    snapshot = _snapshot(2)
+    bootstrap.foundation._build_integer_site(
+        stage, 2, snapshot=bootstrap.preflight_static_snapshot(snapshot, expected_site_id=2),
+    )
+    bootstrap._verify_built_site(stage, 2)
+    receipt_name = bootstrap.PERSISTENT_ADD_SITE_MARKER_NAME
+    pin = bootstrap.IntegerPersistentAddSitePin(_pin(1, _snapshot(1)), _pin(2, snapshot), "1" * 64)
+    ready_bytes = bootstrap._additive_ready_bytes(pin)
+    bootstrap._write_exclusive(stage / receipt_name, ready_bytes)
+    target = root / "2"
+    api = _Win32()
+
+    with ExitStack() as held:
+        _, old_dir = api.open_checked(stage, held, directory=True)
+        _, old_receipt = api.open_checked(stage / receipt_name, held, directory=False, snapshot_reader=True)
+    bootstrap._rename_no_replace(stage, target)
+    assert not stage.exists()
+    with ExitStack() as held:
+        _, new_dir = api.open_checked(target, held, directory=True)
+        handle, new_receipt = api.open_checked(target / receipt_name, held, directory=False, snapshot_reader=True)
+        assert old_dir.volume == new_dir.volume and bytes(old_dir.file_id) == bytes(new_dir.file_id)
+        assert old_receipt.volume == new_receipt.volume and bytes(old_receipt.file_id) == bytes(new_receipt.file_id)
+        assert api.read_snapshot(handle, api.snapshot_length(handle, 4096)) == ready_bytes
+    assert _read_static(root, 2)[1] == (1, "TEST switch 2", 1)
