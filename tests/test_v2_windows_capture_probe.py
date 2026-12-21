@@ -247,7 +247,7 @@ def _assert_native_product_receiver(root, active):
     suite_payload = b"<31>actual receiver on private Windows loopback"
     second_payload = b"<30>distinct frame on private Windows loopback"
     args = dict(
-        run_id="syslog_win_test", run_date="2026-12-20", active_dir=active, listen_host="127.0.0.1",
+        run_id="v2run_" + "5" * 32, run_date="2026-12-20", active_dir=active, listen_host="127.0.0.1",
         listen_port=0, queue_capacity=100, flush_records=1, flush_interval_seconds=0.1,
         event_batch_size=1, event_batch_interval_seconds=0.1, tcp_enabled=False,
     )
@@ -309,6 +309,7 @@ def _assert_native_product_receiver(root, active):
                 assert result.summary.confirmed_count == result.summary.sealed_count == 2
                 assert result.witnesses is not None
                 assert [w.payload for w in result.witnesses] == list(payloads)
+                _assert_native_ground_syslog_completion(sink, site, args["run_id"])
                 assert [w.key.sequence for w in result.witnesses] == [1, 2]
                 assert all(w.key.stream == stream and w.scope.peer_port == sender.getsockname()[1] for w in result.witnesses)
                 assert all(w.scope.site_alias == "site" and w.scope.run_id == args["run_id"] for w in result.witnesses)
@@ -339,6 +340,48 @@ def _assert_native_product_receiver(root, active):
                     sink.read_closed_witness()
                 assert raw_path.read_bytes() == b""
 
+
+
+def _assert_native_ground_syslog_completion(sink, site_uuid, run_id):
+    from hashlib import sha256
+
+    from netconsole.core.v2_collection_engine import CollectionMode, SegmentState
+    from netconsole.models.api.ground_unattended import (
+        GroundModeProgressDTO, GroundModeRunStatusDTO, GroundModeSourceProgressDTO,
+    )
+    from netconsole.services.v2_ground_run_registry import _encode, verify_windows_test_ground_syslog_completion
+
+    def make_row(count=2, *, state="COMPLETED"):
+        seal = SegmentState.SEALED if count else None
+        progress = GroundModeProgressDTO(
+            received=count, persisted=count, parsed=0, projected=0, failed=0,
+            duplicate_raw_receipts=0, last_issue=None, raw_segment_state=seal,
+            source_counts=[GroundModeSourceProgressDTO(
+                name="syslog", received=count, persisted=count, failed=0, raw_segment_state=seal,
+            )],
+        )
+        return GroundModeRunStatusDTO(
+            mode=CollectionMode.COLLECT_ONLY, site_id="site", run_id=run_id, state=state, progress=progress,
+        )
+
+    def verify(row, *, authority=site_uuid, digest=None):
+        ledger = _encode({row.run_id: row})
+        return verify_windows_test_ground_syslog_completion(
+            ledger, digest or sha256(ledger).hexdigest(),
+            authority_site=authority, site="site", run_id=run_id, owner=sink,
+        )
+
+    assert verify(make_row()) == make_row()
+    with pytest.raises(ValueError, match="explicit pinned"):
+        verify(make_row(), digest="f" * 64)
+    with pytest.raises(ValueError, match="completed Ground"):
+        verify(make_row(state="RUNNING"))
+    with pytest.raises(ValueError, match="positive single Syslog"):
+        verify(make_row(0))
+    with pytest.raises(ValueError, match="all sealed Syslog receipts"):
+        verify(make_row(1))
+    with pytest.raises(ValueError, match="outside the enrolled Syslog scope"):
+        verify(make_row(), authority="00000000-0000-4000-8000-000000000008")
 
 
 def _assert_native_receiver_process_interruption(workspace, root, active):

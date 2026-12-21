@@ -20,7 +20,9 @@ from uuid import uuid4
 from netconsole.core.runtime_environment import data_environment, production_write_allowed, runtime_mode, test_data_root_base
 from netconsole.core.runtime_mode import DataEnvironmentMode, RuntimeMode
 from netconsole.core.test_storage import safe_path
-from netconsole.core.v2_collection_engine import CollectionIssue, CollectionMode, CollectionProgress
+from netconsole.core.v2_collection_engine import (
+    CollectionIssue, CollectionMode, CollectionProgress, SegmentState, TransferState,
+)
 from netconsole.core.v2_identity_contract import _hash, _uuid
 from netconsole.models.api.ground_unattended import (
     GROUND_V2_RUN_ID_PATTERN,
@@ -444,6 +446,62 @@ def _decode(content: bytes) -> dict[str, GroundModeRunStatusDTO]:
             raise ValueError("invalid registry ledger entry")
         rows[row.run_id] = row
     return rows
+
+
+def verify_windows_test_ground_syslog_completion(
+    ledger: bytes, expected_sha256: str, *, authority_site: str, site: str, run_id: str,
+    owner: object,
+) -> GroundModeRunStatusDTO:
+    """Corroborate one independently pinned TEST ledger row with its live owner.
+
+    The supplied ledger is evidence, not writable state. This cannot publish
+    completion, reopen an owner after restart, or authorize a history reader.
+    """
+    from netconsole.services.ground_unattended.syslog_v2 import _WindowsTestSyslogSink
+
+    _uuid(authority_site)
+    _hash(expected_sha256)
+    if (
+        type(owner) is not _WindowsTestSyslogSink
+        or type(ledger) is not bytes or not 0 < len(ledger) <= _MAX_BYTES
+        or sha256(ledger).hexdigest() != expected_sha256
+        or not _valid_scope(site, CollectionMode.COLLECT_ONLY)
+        or type(run_id) is not str or re.fullmatch(GROUND_V2_RUN_ID_PATTERN, run_id) is None
+    ):
+        raise ValueError("explicit pinned Ground Syslog TEST completion required")
+    rows = _decode(ledger)
+    if _encode(rows) != ledger:
+        raise ValueError("Ground Syslog TEST ledger must be canonical")
+    row = rows.get(run_id)
+    if (
+        row is None or row.site_id != site or row.state != "COMPLETED"
+        or row.mode is not CollectionMode.COLLECT_ONLY or row.progress is None
+    ):
+        raise ValueError("no matching completed Ground Syslog TEST row")
+    progress = row.progress
+    count = progress.persisted
+    if (
+        not 0 < count == progress.received
+        or progress.failed or progress.duplicate_raw_receipts or progress.last_issue is not None
+        or progress.raw_segment_state is not SegmentState.SEALED
+        or progress.raw_transfer_state not in (None, TransferState.NOT_EXPORTED)
+        or len(progress.source_counts) != 1
+    ):
+        raise ValueError("Ground completion requires a complete positive single Syslog seal")
+    source = progress.source_counts[0]
+    if (
+        source.name != "syslog" or source.received != count or source.persisted != count
+        or source.failed or source.last_issue is not None or source.raw_segment_state is not SegmentState.SEALED
+    ):
+        raise ValueError("Ground completion source does not match the single Syslog seal")
+    verified = owner.read_closed_witness(ground_scope=(site, authority_site, run_id))
+    summary = verified.summary
+    if (
+        summary.confirmed_count != count or summary.sealed_count != count
+        or summary.unconfirmed_raw_bytes or verified.witnesses is None or len(verified.witnesses) != count
+    ):
+        raise ValueError("Ground completion is not corroborated by all sealed Syslog receipts")
+    return row
 
 
 def _unavailable() -> GroundUnattendedError:

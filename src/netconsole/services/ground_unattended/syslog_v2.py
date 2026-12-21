@@ -200,9 +200,13 @@ class _WindowsTestSyslogSink:
             self._segment.seal(count)
             self._sealed_count = count
 
-    def read_closed_witness(self) -> VerifiedClosedWindowsTestSyslog:
+    def read_closed_witness(
+        self, *, ground_scope: tuple[str, str, str] | None = None,
+    ) -> VerifiedClosedWindowsTestSyslog:
         """Same receiver and file pair only, not restart restoration or business history."""
         with self._lock:
+            if ground_scope is not None and ground_scope != self._scope:
+                raise ValueError("Ground completion is outside the enrolled Syslog scope")
             if (
                 self._lifetime is not None or not self._closed_cleanly or self._sealed_count is None
                 or self._stream is None or self._enrolled_files is None
