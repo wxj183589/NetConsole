@@ -757,6 +757,7 @@ def _assert_native_detached_shadow(root, set_fixture_acl, monkeypatch):
     from hashlib import sha256
     from uuid import UUID
 
+    from netconsole.core.v2_identity_contract import DeviceKey, LocalDeviceBinding
     from netconsole.repositories.v2_shadow import Shadow
     from netconsole.storage.v2_windows_detached_shadow import (
         WindowsDetachedShadowPin, verify_windows_test_detached_shadow,
@@ -768,6 +769,10 @@ def _assert_native_detached_shadow(root, set_fixture_acl, monkeypatch):
     directory = slot / "v2-shadow"
     shadow = Shadow(directory, pin.site)
     shadow.create()
+    authority, incarnation, device = (str(UUID(int=n)) for n in (153, 154, 155))
+    shadow.register_binding(LocalDeviceBinding(
+        authority, 7, DeviceKey(pin.site, device), incarnation, "static",
+    ))
     names = shadow.registered_files()
     # Python's Windows 0o700 directory creation can add a logon SID.
     # Provision the actual owned fixture with the required explicit DACL.
@@ -824,18 +829,22 @@ def _assert_native_detached_shadow(root, set_fixture_acl, monkeypatch):
         finally:
             late_sidecar.unlink(missing_ok=True)
     assert {p.name: p.read_bytes() for p in directory.iterdir()} == original_bytes
-    _assert_native_detached_migration(root, pin, slot, set_fixture_acl, monkeypatch)
+    _assert_native_detached_migration(
+        root, pin, slot, set_fixture_acl, monkeypatch, (authority, incarnation, device),
+    )
     after_release = slot / "post-verification"
     (directory / names[0]).rename(after_release)
     assert after_release.read_bytes() == original_bytes[names[0]]
 
-def _assert_native_detached_migration(root, shadow_pin, slot, set_fixture_acl, monkeypatch):
+def _assert_native_detached_migration(root, shadow_pin, slot, set_fixture_acl, monkeypatch, binding):
     from dataclasses import replace
     from hashlib import sha256
 
     from netconsole.repositories.v2_shadow import Shadow
     from netconsole.storage.v2_shadow_switch import GenerationPin, _encoded
-    from netconsole.storage.v2_windows_detached_shadow import verify_windows_test_detached_migration
+    from netconsole.storage.v2_windows_detached_shadow import (
+        resolve_windows_test_detached_binding, verify_windows_test_detached_migration,
+    )
 
     legacy = slot / "legacy.sqlite"
     report_path = slot / "parity.json"
@@ -883,3 +892,31 @@ def _assert_native_detached_migration(root, shadow_pin, slot, set_fixture_acl, m
     assert len(evidence.domain_bytes) == 4
     assert sha256(legacy.read_bytes()).hexdigest() == legacy_digest
     assert report_path.read_bytes() == report
+
+    authority, incarnation, device = binding
+    static = shadow.root / shadow.registered_files()[0]
+    original_read = Shadow._device_id_for_binding
+    looked_up = []
+
+    def read_under_lock(repository, *key, pinned_snapshot):
+        assert pinned_snapshot is True
+        looked_up.append(key)
+        for path in (legacy, report_path, static):
+            with pytest.raises(OSError) as locked:
+                path.rename(path.with_suffix(".renamed"))
+            assert locked.value.winerror == 32
+        return original_read(repository, *key, pinned_snapshot=pinned_snapshot)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Shadow, "_device_id_for_binding", read_under_lock)
+        invalid = replace(pin, parity_sha256="f" * 64)
+        with pytest.raises(ValueError, match="report pin mismatch"):
+            resolve_windows_test_detached_binding(root, invalid, authority, incarnation, "static", 7)
+        assert looked_up == []
+        assert resolve_windows_test_detached_binding(root, pin, authority, incarnation, "static", 7) == device
+        assert resolve_windows_test_detached_binding(root, pin, authority, incarnation, "static", 8) is None
+        assert len(looked_up) == 2
+    moved = legacy.with_suffix(".renamed")
+    legacy.rename(moved)
+    moved.rename(legacy)
+    assert sha256(legacy.read_bytes()).hexdigest() == legacy_digest

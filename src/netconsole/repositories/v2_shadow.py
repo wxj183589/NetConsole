@@ -372,11 +372,18 @@ class Shadow:
             )
 
     def device_id_for_binding(self, authority: str, incarnation: str, domain: str, local_id: int) -> str | None:
+        return self._device_id_for_binding(authority, incarnation, domain, local_id, pinned_snapshot=False)
+
+    def _device_id_for_binding(
+        self, authority: str, incarnation: str, domain: str, local_id: int, *, pinned_snapshot: bool,
+    ) -> str | None:
         _uuid(authority)
         _uuid(incarnation)
         _token(domain)
         _num(local_id)
-        with self._db(Domain.STATIC) as db:
+        with self._db(
+            Domain.STATIC, closed_snapshot=pinned_snapshot, immutable_snapshot=pinned_snapshot,
+        ) as db:
             row = db.execute(
                 "SELECT device FROM binding WHERE authority=? AND incarnation=? AND domain=? AND local_id=?",
                 (authority, incarnation, domain, local_id),

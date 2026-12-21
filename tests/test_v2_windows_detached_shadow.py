@@ -59,3 +59,19 @@ def test_migration_report_is_bound_to_external_source_generation_and_four_ordere
     duplicate = raw.replace(b'"version":1', b'"version":1,"version":1')
     with pytest.raises(ValueError, match="invalid or failing"):
         validate_pinned_migration_report(duplicate, replace(pin, parity_sha256=sha256(duplicate).hexdigest()))
+
+
+def test_detached_business_read_requires_full_migration_pin_and_test_scope(tmp_path, monkeypatch):
+    from netconsole.storage.v2_shadow_switch import GenerationPin
+    from netconsole.storage.v2_windows_detached_shadow import resolve_windows_test_detached_binding
+
+    monkeypatch.delenv("NETCONSOLE_STORAGE_MODE", raising=False)
+    site, generation = str(UUID(int=1)), str(UUID(int=2))
+    domains = ("a" * 64,) * 4
+    key = (site, generation, "static", 7)
+    with pytest.raises(ValueError, match="migration pin required"):
+        resolve_windows_test_detached_binding(tmp_path, WindowsDetachedShadowPin(site, generation, domains), *key)
+    pin = GenerationPin(site, generation, 1, "b" * 64, "c" * 64, domains)
+    with pytest.raises(ValueError, match="isolated Windows TEST"):
+        resolve_windows_test_detached_binding(tmp_path, pin, *key)
+    assert not list(tmp_path.iterdir())

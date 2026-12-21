@@ -1,7 +1,7 @@
 """Read-only verification of four pinned detached SQLite domains in Windows TEST.
 
-This returns evidence only. It does not mount a data root, authenticate a migration
-report independently, publish a generation, or keep a reader usable after the locks release.
+This exposes evidence and one bounded identity lookup. It does not mount a data root,
+authenticate comparison claims, publish a generation, or return a reader.
 """
 
 from contextlib import ExitStack
@@ -54,7 +54,7 @@ class WindowsDetachedShadowEvidence:
 def verify_windows_test_detached_shadow(root: Path, pin: WindowsDetachedShadowPin) -> WindowsDetachedShadowEvidence:
     if not isinstance(root, Path) or type(pin) is not WindowsDetachedShadowPin:
         raise ValueError("explicit private TEST root and detached shadow pin required")
-    sizes, _ = _verify_detached_shadow(root, pin, None)
+    sizes, _, _ = _verify_detached_shadow(root, pin, None)
     return WindowsDetachedShadowEvidence(pin, sizes)
 
 
@@ -67,20 +67,38 @@ class WindowsDetachedMigrationEvidence:
 
 def verify_windows_test_detached_migration(root: Path, pin: GenerationPin) -> WindowsDetachedMigrationEvidence:
     """Bind sealed TEST evidence to external pins; never publish or enable a reader."""
+    shadow_pin = _migration_shadow_pin(root, pin)
+    sizes, legacy_bytes, _ = _verify_detached_shadow(root, shadow_pin, pin)
+    return WindowsDetachedMigrationEvidence(pin, sizes, legacy_bytes)
+
+
+def resolve_windows_test_detached_binding(
+    root: Path, pin: GenerationPin, authority: str, incarnation: str, domain: str, local_id: int,
+) -> str | None:
+    """Resolve one Static identity under all native pins; never expose a connection."""
+    shadow_pin = _migration_shadow_pin(root, pin)
+    _, _, device_id = _verify_detached_shadow(
+        root, shadow_pin, pin, binding=(authority, incarnation, domain, local_id),
+    )
+    return device_id
+
+
+def _migration_shadow_pin(root: Path, pin: GenerationPin) -> WindowsDetachedShadowPin:
     if not isinstance(root, Path) or type(pin) is not GenerationPin:
         raise ValueError("explicit private TEST root and migration pin required")
-    shadow_pin = WindowsDetachedShadowPin(
+    return WindowsDetachedShadowPin(
         pin.site, pin.generation, pin.content_sha256,
         foundation=Domain.STATIC in pin.upgraded_domains,
         legacy_history=Domain.HISTORY in pin.upgraded_domains,
     )
-    sizes, legacy_bytes = _verify_detached_shadow(root, shadow_pin, pin)
-    return WindowsDetachedMigrationEvidence(pin, sizes, legacy_bytes)
 
 
 def _verify_detached_shadow(
     root: Path, pin: WindowsDetachedShadowPin, migration: GenerationPin | None,
-) -> tuple[tuple[int, ...], int]:
+    *, binding: tuple[str, str, str, int] | None = None,
+) -> tuple[tuple[int, ...], int, str | None]:
+    if binding is not None and migration is None:
+        raise ValueError("a complete migration pin is required for business reads")
     slot = pin.slot
     require_windows_test_capture_scope(root, slot)
     parent = root / slot
@@ -143,5 +161,9 @@ def _verify_detached_shadow(
                 raise ValueError(f"detached shadow content pin mismatch: {name}")
             sizes.append(size)
         shadow._validated_files(immutable_snapshot=True)
+        device_id = None
+        if binding is not None:
+            require_inventory()
+            device_id = shadow._device_id_for_binding(*binding, pinned_snapshot=True)
         require_inventory()
-        return tuple(sizes), legacy_bytes
+        return tuple(sizes), legacy_bytes, device_id
