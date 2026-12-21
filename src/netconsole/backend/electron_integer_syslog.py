@@ -1,4 +1,4 @@
-"""Explicit TEST-only integer Syslog owner for the Electron child."""
+"""Electron integer Syslog backends: formal Desktop service and TEST owner."""
 
 from __future__ import annotations
 
@@ -21,7 +21,9 @@ from netconsole.core.test_storage import safe_path
 from netconsole.core.v2_integer_identity import decode_id, encode_id
 from netconsole.repositories.v2_integer_foundation import IntegerSite
 from netconsole.services.ground_unattended.integer_syslog_ingress import validate_integer_syslog_test_config
-from netconsole.services.ground_unattended.integer_syslog_runtime import IntegerSyslogRuntimeSession
+from netconsole.services.ground_unattended.integer_syslog_runtime import (
+    IntegerSyslogDesktopRuntimeSession, IntegerSyslogFactsRawApi, IntegerSyslogRuntimeSession,
+)
 from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
 from netconsole.storage.v2_integer_syslog_test_receipt import IntegerSyslogTestReceiptStore
 
@@ -29,6 +31,32 @@ _API = "/api/v2/integer/syslog"
 _CAPABILITY = "x-netconsole-syslog-start"
 _CONFIG_REVISION = "x-netconsole-syslog-config-revision"
 _NO_STORE = {"Cache-Control": "no-store"}
+
+
+class IntegerSyslogDesktopApplication:
+    """Callable Desktop service over an explicitly supplied Raw/Facts owner."""
+
+    def __init__(self, *, site_id: int, run_id: int, durable: IntegerSyslogFactsRawApi):
+        if runtime_mode() is not RuntimeMode.DESKTOP:
+            raise ValueError("formal integer Syslog requires RuntimeMode.DESKTOP")
+        self._session = IntegerSyslogDesktopRuntimeSession(
+            site_id=site_id, run_id=run_id, durable=durable,
+        )
+
+    def start(self, config: SyslogListenerConfig) -> tuple[str, int]:
+        return self._session.start(config=config)
+
+    def reconfigure(self, config: SyslogListenerConfig, *, timeout: float = 2.0) -> tuple[str, int]:
+        return self._session.reconfigure(config, timeout=timeout)
+
+    def request_shutdown(self) -> None:
+        self._session.request_shutdown()
+
+    def stop(self, *, timeout: float = 2.0) -> bool:
+        return self._session.stop(timeout=timeout)
+
+    def readback(self) -> tuple[dict[str, object], ...]:
+        return self._session.readback()
 
 
 class IntegerSyslogTestApplication:

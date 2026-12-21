@@ -43,6 +43,12 @@ def validate_integer_syslog_test_config(config: SyslogListenerConfig) -> None:
         raise ValueError("integer TEST Syslog requires 127.0.0.1 and a high port")
 
 
+def validate_integer_syslog_desktop_config(config: SyslogListenerConfig) -> None:
+    """Desktop uses the saved product listener configuration without TEST limits."""
+    if type(config) is not SyslogListenerConfig:
+        raise TypeError("integer Syslog requires a validated listener configuration")
+
+
 class IntegerSyslogIngressUnavailable(RuntimeError):
     """The integer site/run Raw handoff is not admitted or not usable."""
 
@@ -328,6 +334,10 @@ class IntegerSyslogIngress:
     def start_configured(self, config: SyslogListenerConfig) -> tuple[str, int]:
         """Use the product configuration shape without granting field capture authority."""
         validate_integer_syslog_test_config(config)
+        return self._start_listeners(config)
+
+    def start_desktop_configured(self, config: SyslogListenerConfig) -> tuple[str, int]:
+        validate_integer_syslog_desktop_config(config)
         return self._start_listeners(config)
 
     def _start_listeners(self, config: SyslogListenerConfig | None) -> tuple[str, int]:
