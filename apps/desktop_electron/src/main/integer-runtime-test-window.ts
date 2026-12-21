@@ -60,6 +60,11 @@ export async function startIntegerRuntimeTestWindow({
   argv,
   environment,
   runWindow = runIntegerRuntimeBrowserWindow,
+  existingWindow,
+  rendererTarget,
+  rendererOrigin,
+  beforeLoad,
+  waitForRendererReady,
 }: {
   BrowserWindow: IntegerRuntimeBrowserWindowConstructor
   pythonExecutable: string
