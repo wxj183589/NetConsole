@@ -1727,6 +1727,38 @@ def test_fit_ap_optical_round_isolates_single_future_failure(monkeypatch, tmp_pa
     assert progress[-1] == (2, 2)
 
 
+@pytest.mark.parametrize("concurrency", [10, 20])
+def test_fit_ap_optical_round_submits_only_one_worker_window_before_first_result(
+    monkeypatch, tmp_path, concurrency,
+):
+    ac = make_ac_device()
+    resources = [{"ap_uuid": f"ap-{i}", "ap_name": f"AP-{i}"} for i in range(120)]
+    original = h3c_ac_collect_service.ThreadPoolExecutor
+    submitted = 0
+    progress = []
+
+    class CountedExecutor(original):
+        def submit(self, *args, **kwargs):
+            nonlocal submitted
+            submitted += 1
+            return super().submit(*args, **kwargs)
+
+    def collect_one(_ac, resource, *args, **kwargs):
+        return {**resource, "status": "success", "rx_power": "-7.10"}
+
+    monkeypatch.setattr(h3c_ac_collect_service, "ThreadPoolExecutor", CountedExecutor)
+    monkeypatch.setattr(h3c_ac_collect_service, "_collect_single_fit_ap_optical", collect_one)
+    rows = h3c_ac_collect_service._collect_fit_ap_optical_round(
+        ac, resources, "demo", "test-bounded-round", tmp_path, PathResolver(tmp_path),
+        concurrency, lambda: False, lambda current, total: progress.append((current, total, submitted)),
+    )
+    assert progress[0] == (1, len(resources), concurrency)
+    assert progress[-1] == (len(resources), len(resources), len(resources))
+    assert all(sent - (done - 1) <= concurrency for done, _total, sent in progress)
+    assert {row["ap_uuid"] for row in rows} == {resource["ap_uuid"] for resource in resources}
+    assert all(row["rx_power"] == "-7.10" for row in rows)
+
+
 def test_fit_ap_optical_round_emits_structured_item_progress(monkeypatch, tmp_path):
     ac_device = make_ac_device()
     ac_device.device_uuid = "ac-1"

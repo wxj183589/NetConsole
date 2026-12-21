@@ -5,11 +5,12 @@ import re
 import sys
 import time
 import traceback
-from concurrent.futures import ThreadPoolExecutor, as_completed
-from collections.abc import Mapping
+from concurrent.futures import Future, ThreadPoolExecutor
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
+from queue import SimpleQueue
 from threading import Semaphore
 from typing import Callable
 from uuid import uuid4
@@ -2014,8 +2015,19 @@ def _collect_fit_ap_optical_round(
     worker_count = max(1, min(total, int(concurrency or 1)))
     with ThreadPoolExecutor(max_workers=worker_count) as executor:
         futures = {}
-        submitted_at: dict[object, float] = {}
-        for index, row in enumerate(resources, start=1):
+        # One completion per submitted future, with at most worker_count futures admitted.
+        completed_queue: SimpleQueue[Future[tuple[dict[str, object | None], int]]] = SimpleQueue()
+        resources_to_submit = iter(enumerate(resources, start=1))
+
+        def submit_next() -> bool:
+            entry = next(resources_to_submit, None)
+            if entry is None:
+                return False
+            if should_cancel():
+                for pending in futures:
+                    pending.cancel()
+                raise CollectionCancelled(completed_rows=rows)
+            index, row = entry
             _emit_fit_ap_optical_progress(
                 item_progress,
                 _fit_ap_optical_started_progress(
@@ -2040,20 +2052,27 @@ def _collect_fit_ap_optical_round(
                 telnet_password,
                 connection_semaphore,
             )
-            futures[future] = row
-            submitted_at[future] = time.monotonic()
-        for future in as_completed(futures):
+            futures[future] = (row, time.monotonic())
+            future.add_done_callback(completed_queue.put)
+            return True
+
+        def completed_futures() -> Iterator[Future[tuple[dict[str, object | None], int]]]:
+            for _ in range(worker_count):
+                if not submit_next():
+                    break
+            while futures:
+                future = completed_queue.get()
+                yield future
+                futures.pop(future)
+                submit_next()
+
+        for future in completed_futures():
             if should_cancel():
                 for pending in futures:
                     pending.cancel()
                 raise CollectionCancelled(completed_rows=rows)
-            resource = futures[future]
-            queued_at = submitted_at.get(future)
-            elapsed_ms = (
-                max(0, int((time.monotonic() - queued_at) * 1000))
-                if queued_at is not None
-                else 0
-            )
+            resource, queued_at = futures[future]
+            elapsed_ms = max(0, int((time.monotonic() - queued_at) * 1000))
             try:
                 row, elapsed_ms = future.result()
             except CollectionCancelled as exc:
