@@ -387,7 +387,7 @@ class DeviceFactRepository:
             self._commit_if_owned(conn)
 
     def list_device_facts(self) -> list[dict[str, object | None]]:
-        with self.database.connect() as conn:
+        with closing(self.database.connect()) as conn, conn:
             rows = conn.execute("SELECT * FROM device_facts ORDER BY sysname, device_uuid").fetchall()
         return [dict(row) for row in rows]
 

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field, replace
 import hashlib
@@ -1139,7 +1140,7 @@ def _apply_published_business_allocations(
         return
     placeholders = ",".join("?" for _ in version_ids)
     allocations: list[dict[str, object]] = []
-    with database.connect_readonly() as connection:
+    with closing(database.connect_readonly()) as connection, connection:
         for row in connection.execute(
             f"SELECT id, data_json FROM rail_ap_design_version WHERE id IN ({placeholders})",
             tuple(sorted(version_ids)),
@@ -1221,7 +1222,7 @@ def _published_formal_reference_rows(
     published_points: Iterable[PublishedDesignPoint],
 ) -> list[dict[str, object | None]]:
     resources_by_uuid: dict[str, dict[str, object | None]] = {}
-    with database.connect_readonly() as connection:
+    with closing(database.connect_readonly()) as connection, connection:
         for row in connection.execute(
             "SELECT ap_uuid, ap_name, ap_mac FROM ac_fit_ap_resources"
         ):

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 import hashlib
 import json
 from dataclasses import replace
@@ -232,7 +233,7 @@ def _seed_effective_trackside_scope(
     assert result["error_rows"] == 0
     repository.replace_trackside_ap_plan_rows(TRACKSIDE_AP_PLAN_MODE, plan_rows)
     repository.replace_fit_ap_resources("ac-fixture", resource_rows)
-    with repository.database.connect() as connection:
+    with closing(repository.database.connect()) as connection, connection:
         device_columns = {
             str(row[1]) for row in connection.execute("PRAGMA table_info(devices)")
         }

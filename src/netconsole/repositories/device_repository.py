@@ -1524,7 +1524,7 @@ class DeviceRepository:
                 group_clauses.append("d.group_id IS NULL")
             clauses.append("(" + " OR ".join(group_clauses) + ")")
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self.database.connect() as conn:
+        with closing(self.database.connect()) as conn, conn:
             rows = conn.execute(
                 f"""
                 SELECT d.*

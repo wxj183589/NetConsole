@@ -1486,7 +1486,7 @@ class AcRepository:
     ) -> list[dict[str, object | None]]:
         """Return current-site switch identities for deterministic LLDP matching."""
 
-        with self.database.connect_readonly() as conn:
+        with closing(self.database.connect_readonly()) as conn, conn:
             rows = conn.execute(
                 f"""
                 SELECT d.device_uuid,
@@ -1525,7 +1525,7 @@ class AcRepository:
         self,
         station_affiliations: dict[str, object] | None = None,
     ) -> list[dict[str, object | None]]:
-        with self.database.connect_readonly() as conn:
+        with closing(self.database.connect_readonly()) as conn, conn:
             rows = conn.execute(
                 f"""
                 WITH normalized_lldp AS (
@@ -2158,7 +2158,7 @@ class AcRepository:
             return result
 
     def list_all_fit_ap_optical(self) -> list[dict[str, object | None]]:
-        with self.database.connect_readonly() as conn:
+        with closing(self.database.connect_readonly()) as conn, conn:
             rows = conn.execute(
                 "SELECT * FROM ac_fit_ap_optical ORDER BY ac_device_uuid, ap_name, id"
             ).fetchall()
@@ -2454,7 +2454,7 @@ class AcRepository:
     ) -> list[dict[str, object | None]]:
         """Read the bounded LLDP current authority without touching history."""
 
-        with self.database.connect_readonly() as conn:
+        with closing(self.database.connect_readonly()) as conn, conn:
             if ap_uuids:
                 keys = sorted({str(value).strip() for value in ap_uuids if str(value).strip()})
                 if not keys:
@@ -4773,7 +4773,7 @@ class AcRepository:
 
     def _list_trackside_ap_plan_by_mode(self, mode: str) -> list[dict[str, object | None]]:
         mode = self._normalize_trackside_plan_mode(mode)
-        with self.database.connect_readonly() as conn:
+        with closing(self.database.connect_readonly()) as conn, conn:
             rows = conn.execute(
                 """
                 SELECT * FROM ac_trackside_ap_plan

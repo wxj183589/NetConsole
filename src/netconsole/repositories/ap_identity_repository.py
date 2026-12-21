@@ -225,7 +225,7 @@ class ApIdentityRepository:
     ) -> tuple[dict[str, object] | None, int, list[dict[str, object]]]:
         keys = tuple(dict.fromkeys(str(key or "").strip() for key in mac_keys))
         keys = tuple(key for key in keys if key)
-        with self.database.connect_readonly() as connection:
+        with closing(self.database.connect_readonly()) as connection, connection:
             connection.execute("BEGIN")
             state = connection.execute(
                 "SELECT * FROM ap_identity_index_state WHERE site_id = ?",
