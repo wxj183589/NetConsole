@@ -205,7 +205,10 @@ function makeQuickPingController({ baseUrl, sessionToken, scope, capability, fet
         ...(startCapability ? { extraHeaders: { 'x-netconsole-quick-ping-start': startCapability } } : {}),
       })
       if (action === 'facts') {
-        if (!Array.isArray(payload?.facts) || payload.facts.length !== 3) {
+        if (!Array.isArray(payload?.facts) || payload.facts.length !== 3
+          || payload.facts.some((fact) => !(fact?.outcome === 'REPLY'
+            ? typeof fact.rtt_ms === 'number' && Number.isFinite(fact.rtt_ms) && fact.rtt_ms >= 0
+            : fact?.outcome === 'NO_REPLY' && fact.rtt_ms === null))) {
           throw new Error('Integer runtime Quick Ping Facts response is not a bounded batch')
         }
         return payload
