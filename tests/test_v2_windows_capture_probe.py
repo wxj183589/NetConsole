@@ -830,8 +830,6 @@ def _assert_native_detached_shadow(root, set_fixture_acl, monkeypatch):
     assert after_release.read_bytes() == original_bytes[names[0]]
 
 def _assert_native_detached_migration(root, shadow_pin, slot, set_fixture_acl, monkeypatch):
-    import sqlite3
-    from contextlib import closing
     from dataclasses import replace
     from hashlib import sha256
 
@@ -841,9 +839,9 @@ def _assert_native_detached_migration(root, shadow_pin, slot, set_fixture_acl, m
 
     legacy = slot / "legacy.sqlite"
     report_path = slot / "parity.json"
-    with closing(sqlite3.connect(legacy)) as connection, connection:
-        connection.execute("CREATE TABLE fixture (value INTEGER NOT NULL)")
-        connection.execute("INSERT INTO fixture VALUES (42)")
+    # Reuse an already closed synthetic SQLite file as opaque source evidence.
+    shadow = Shadow(slot / "v2-shadow", shadow_pin.site)
+    legacy.write_bytes((shadow.root / shadow.registered_files()[0]).read_bytes())
     legacy_digest = sha256(legacy.read_bytes()).hexdigest()
     report = _encoded({
         "version": 1, "site": shadow_pin.site, "generation": shadow_pin.generation,
