@@ -385,3 +385,111 @@ def test_dispatch_fails_without_mutation(pending_dispatch, monkeypatch, failure)
         assert len(opened) == before_open_count
     assert not exclusive
     assert _snapshot(root) == before
+
+
+def _raw_fixture(pending_dispatch, *, native):
+    from netconsole.application.rail_transit import v2_persistent_quick_ping_raw as raw
+    from netconsole.storage.v2_windows_capture_probe import _Win32
+
+    start, tasks, _guard, _opened, _exclusive = pending_dispatch
+    claim = collector.claim_persistent_quick_ping_dispatch(start, start.approved_admission)
+    capture = tasks.parent / "raw" / "quick_ping" / "task-1-session-1"
+    capture.mkdir(parents=True)
+    paths = [capture, capture / "1.raw", capture / "1.receipt"]
+    for path in paths[1:]:
+        path.touch()
+    enrollment = start.scope.reservation.enrollment
+    volume = int(enrollment.approved_root_volume_id, 16)
+    identities = {p: bytes([i + 1]) * 16 for i, p in enumerate(paths)}
+
+    class FixtureDriver:
+        def open_checked(self, path, stack, *, directory, read_control, raw_writer, snapshot_reader):
+            assert read_control and path.exists() and path.is_dir() is directory and not path.is_symlink()
+            assert snapshot_reader is (not directory and not raw_writer)
+            return path, SimpleNamespace(volume=volume, file_id=identities.get(path, b"p" * 16))
+
+        @staticmethod
+        def snapshot_length(handle, limit):
+            size = handle.stat().st_size
+            if size > limit:
+                raise ValueError("occupied synthetic slot")
+            return size
+
+        @staticmethod
+        def read_snapshot(handle, size):
+            return handle.read_bytes()[:size]
+
+    api = _Win32() if native else FixtureDriver()
+    if native:
+        with ExitStack() as held:
+            for path in paths:
+                _, identity = api.open_checked(path, held, directory=path.is_dir())
+                identities[path] = bytes(identity.file_id)
+                volume = int(identity.volume)
+    scope = SimpleNamespace(
+        volume_id=f"{volume:016x}", file_id=enrollment.approved_root_file_id,
+        api=api, acl=SimpleNamespace(check=lambda handle, protected: None),
+    )
+    slot = raw.TrustedQuickPingRawSlot(start, 1, *(identities[path].hex() for path in paths))
+    return raw, slot, claim, scope, paths
+
+
+_RAW_BYTES = b"opaque output already received\r\n"
+_RAW_TIME = "2026-12-21T00:01:00.123+08:00"
+
+
+@pytest.mark.parametrize("failure", [None, "receipt", "wrong-file", "wrong-claim"])
+def test_formal_raw_slot_only_receipts_after_verified_bytes(pending_dispatch, monkeypatch, failure):
+    raw, slot, claim, root, paths = _raw_fixture(pending_dispatch, native=False)
+    _directory, data, index = paths
+    writes = []
+
+    @contextmanager
+    def pin(_path):
+        yield root
+
+    def write(handle, payload):
+        if handle == index and failure == "receipt":
+            raise OSError("simulated receipt flush failure")
+        with handle.open("r+b") as output:
+            assert not output.read()
+            writes.append(handle)
+            output.write(payload)
+            output.flush()
+            os.fsync(output.fileno())
+
+    monkeypatch.setattr(raw, "pin_persistent_windows_root", pin)
+    monkeypatch.setattr(raw, "_write_marker_handle", write)
+    if failure in {"wrong-file", "wrong-claim"}:
+        if failure == "wrong-file":
+            slot = replace(slot, receipt_file_id="a" * 32)
+        else:
+            claim = replace(claim, address="192.0.2.99")
+        with pytest.raises(ValueError):
+            raw.persist_quick_ping_raw(slot, claim, _RAW_BYTES, _RAW_TIME, 100)
+        assert not writes and not data.read_bytes() and not index.read_bytes()
+        return
+    if failure == "receipt":
+        with pytest.raises(OSError, match="receipt flush"):
+            raw.persist_quick_ping_raw(slot, claim, _RAW_BYTES, _RAW_TIME, 100)
+        assert data.read_bytes() == _RAW_BYTES and not index.read_bytes() and writes == [data]
+    else:
+        receipt = raw.persist_quick_ping_raw(slot, claim, _RAW_BYTES, _RAW_TIME, 100)
+        saved = json.loads(index.read_bytes())
+        assert writes == [data, index] and data.read_bytes() == _RAW_BYTES
+        assert hashlib.sha256(data.read_bytes()).hexdigest() == saved["raw_sha256"] == receipt.raw_sha256
+        assert hashlib.sha256(index.read_bytes()).hexdigest() == receipt.receipt_sha256
+        assert saved["received_at"] == _RAW_TIME and saved["target"]["role"] == "BACKUP"
+    before = (data.read_bytes(), index.read_bytes())
+    with pytest.raises(ValueError, match="occupied"):
+        raw.persist_quick_ping_raw(slot, claim, b"cannot overwrite", _RAW_TIME, 100)
+    assert (data.read_bytes(), index.read_bytes()) == before
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows WriteFile and FlushFileBuffers")
+def test_native_formal_raw_pair_write_flush_reopen(pending_dispatch):
+    raw, slot, _claim, native, paths = _raw_fixture(pending_dispatch, native=True)
+    directory, data, index = paths
+    expected = hashlib.sha256(_RAW_BYTES).hexdigest().encode("ascii")
+    raw._publish_pair(native, slot, directory.parents[2], _RAW_BYTES, expected)
+    assert data.read_bytes() == _RAW_BYTES and index.read_bytes() == expected

@@ -159,3 +159,27 @@ def _claim_dispatch_under_held_pins(
         if updated != 1:
             raise ValueError("Quick Ping dispatch state is no longer current")
     return ClaimedQuickPingDispatch(admitted, request, approved_address)
+
+
+def _require_claimed_raw_scope(site: _ReadOnlySite, claim: ClaimedQuickPingDispatch) -> None:
+    """Read-only check under the same reservation, never changes task state."""
+    a, request = claim.admitted, claim.approved_target
+    address = _current_target_address(site, request)
+    if (
+        site.site_id != request.site_id or (a.site_id, a.admission_id) != (request.site_id, request.admission_id)
+        or address is None or str(ip_address(address)) != claim.address
+    ):
+        raise ValueError("Quick Ping Raw target is not current")
+    with closing(site._open("tasks")) as db:
+        row = db.execute(
+            """SELECT t.state, t.task_id, s.session_id, s.source_id, s.generation_id,
+                      a.device_id, a.address_id, a.role
+               FROM quick_ping_admissions AS a JOIN sessions AS s USING(session_id)
+               JOIN tasks AS t USING(task_id) WHERE a.admission_id=?""",
+            (a.admission_id,),
+        ).fetchone()
+    if row != (
+        "DISPATCH_CLAIMED", a.task_id, a.session_id, request.source_id, request.generation_id,
+        request.device_id, request.address_id, request.role,
+    ):
+        raise ValueError("Quick Ping Raw requires the exact durably claimed task")
