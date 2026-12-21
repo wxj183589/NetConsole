@@ -1,15 +1,13 @@
 """Create one complete V2 site copy inside an authorized TEST run.
 
-The source owner is a small, maintained read lease.  Copying is allowed only
-after that lease exits; the copier then acquires its own exclusive read handles
-and binds the bytes moved to the owner's closed-source digest.  No caller
-boolean or closure witness is accepted as proof.
+Copying requires a real source owner with a maintained single-owner read lease.
+That owner is stopped, drained and closed while the lease remains held; a
+caller boolean or closure witness is never accepted as proof.
 """
 
 from __future__ import annotations
 
-from collections.abc import Iterator
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from hashlib import sha256
 import os
@@ -36,10 +34,11 @@ _CHUNK_SIZE = 1024 * 1024
 
 
 @dataclass(frozen=True, slots=True)
-class _SourceFile:
+class SiteCopyManifestEntry:
     relative: str
-    size: int
-    digest: str
+    kind: str
+    size: int | None
+    digest: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -51,6 +50,7 @@ class IntegerSiteCopyResult:
     layers: tuple[str, ...]
     independently_reopened: bool
     files: tuple[str, ...]
+    manifest: tuple[SiteCopyManifestEntry, ...]
 
 
 def _conflict(code: str, detail: str) -> None:
@@ -118,80 +118,6 @@ def _validate_site(directory: Path, site_id: int) -> None:
             _conflict("foundation_mismatch", f"{domain} failed the V2 site identity/schema check: {exc}")
 
 
-def _files(directory: Path) -> tuple[Path, ...]:
-    result = []
-    for path in sorted(directory.rglob("*")):
-        try:
-            info = path.lstat()
-        except OSError:
-            _conflict("unreadable_source", f"cannot inspect source entry: {path.name}")
-        if stat.S_ISREG(info.st_mode):
-            result.append(path)
-    return tuple(result)
-
-
-@contextmanager
-def _exclusive_read(path: Path) -> Iterator[object]:
-    """Hold a non-sharing read handle for one source file while it is copied."""
-
-    stream = None
-    try:
-        if os.name == "nt":
-            import ctypes
-            import msvcrt
-            from ctypes import wintypes
-
-            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
-            create_file = kernel.CreateFileW
-            create_file.argtypes = [
-                wintypes.LPCWSTR,
-                wintypes.DWORD,
-                wintypes.DWORD,
-                wintypes.LPVOID,
-                wintypes.DWORD,
-                wintypes.DWORD,
-                wintypes.HANDLE,
-            ]
-            create_file.restype = wintypes.HANDLE
-            handle = create_file(
-                str(path),
-                0x80000000,
-                0x00000001,
-                None,
-                3,
-                0x00000080 | 0x00200000,
-                None,
-            )
-            if handle == ctypes.c_void_p(-1).value:
-                raise ctypes.WinError(ctypes.get_last_error())
-            try:
-                descriptor = msvcrt.open_osfhandle(handle, os.O_RDONLY | os.O_BINARY)
-            except BaseException:
-                kernel.CloseHandle(handle)
-                raise
-            stream = os.fdopen(descriptor, "rb", buffering=0)
-        else:
-            import fcntl
-
-            stream = path.open("rb", buffering=0)
-            fcntl.flock(stream.fileno(), fcntl.LOCK_EX | fcntl.LOCK_NB)
-        yield stream
-    except SiteCopyConflict:
-        raise
-    except OSError as exc:
-        _conflict("source_not_exclusive", f"source file is not exclusively readable: {path.name}: {exc}")
-    finally:
-        if stream is not None:
-            stream.close()
-
-
-def _open_source_files(directory: Path, paths: tuple[Path, ...], stack: ExitStack) -> dict[Path, object]:
-    streams = {path: stack.enter_context(_exclusive_read(path)) for path in paths}
-    if _files(directory) != paths:
-        _conflict("source_changed", "source inventory changed while acquiring exclusive handles")
-    return streams
-
-
 def _digest_stream(stream: object) -> tuple[int, str]:
     stream.seek(0)
     digest = sha256()
@@ -202,38 +128,101 @@ def _digest_stream(stream: object) -> tuple[int, str]:
     return size, digest.hexdigest()
 
 
-def _manifest(directory: Path, streams: dict[Path, object]) -> tuple[_SourceFile, ...]:
-    records = []
-    for path in sorted(streams):
-        size, digest = _digest_stream(streams[path])
-        records.append(_SourceFile(path.relative_to(directory).as_posix(), size, digest))
+def _manifest(directory: Path) -> tuple[SiteCopyManifestEntry, ...]:
+    """Hash every source entry, retaining empty directories in the manifest."""
+
+    _scan_tree(directory)
+    records: list[SiteCopyManifestEntry] = []
+
+    def visit(folder: Path) -> None:
+        try:
+            entries = sorted(folder.iterdir(), key=lambda path: path.name)
+        except OSError as exc:
+            _conflict("unreadable_source", f"cannot inspect source directory: {folder.name}: {exc}")
+        for path in entries:
+            try:
+                info = path.lstat()
+            except OSError as exc:
+                _conflict("unreadable_source", f"cannot inspect source entry: {path.name}: {exc}")
+            relative = path.relative_to(directory).as_posix()
+            if stat.S_ISDIR(info.st_mode):
+                records.append(SiteCopyManifestEntry(relative, "directory", None, None))
+                visit(path)
+                continue
+            if not stat.S_ISREG(info.st_mode):
+                _conflict("unsafe_file", f"source entry is not a regular file: {relative}")
+            try:
+                with path.open("rb", buffering=0) as stream:
+                    size, digest = _digest_stream(stream)
+            except OSError as exc:
+                _conflict("unreadable_source", f"cannot read source entry: {relative}: {exc}")
+            records.append(SiteCopyManifestEntry(relative, "file", size, digest))
+
+    visit(directory)
     return tuple(records)
 
 
-class MaintainedSourceOwner:
-    """Maintain a complete TEST source read lease until an explicit exit."""
+def _require_source_owner(owner: object | None) -> object:
+    if owner is None or any(
+        not callable(getattr(owner, name, None))
+        for name in ("acquire_read_lease", "stop", "drain", "close")
+    ):
+        _conflict(
+            "source_owner_authority_missing",
+            "copy requires an owner with acquire_read_lease, stop, drain and close",
+        )
+    return owner
 
-    def __init__(self, source_directory: Path) -> None:
+
+def _enter_source_lease(owner: object, source: Path, stack: ExitStack) -> None:
+    try:
+        lease = owner.acquire_read_lease(source)  # type: ignore[attr-defined]
+        if isinstance(lease, bool) or lease is None:
+            _conflict("source_lease_missing", "source owner did not provide a maintained read lease")
+        stack.enter_context(lease)
+    except SiteCopyConflict:
+        raise
+    except Exception as exc:
+        _conflict("source_lease_unavailable", f"source owner read lease was not acquired: {exc}")
+
+
+def _close_source_owner(owner: object) -> None:
+    for name in ("stop", "drain", "close"):
+        try:
+            outcome = getattr(owner, name)()
+        except SiteCopyConflict:
+            raise
+        except Exception as exc:
+            _conflict("source_owner_lifecycle", f"source owner {name} failed: {exc}")
+        if isinstance(outcome, bool):
+            _conflict("source_owner_lifecycle", f"source owner {name} returned an untrusted boolean")
+
+
+class MaintainedSourceOwner:
+    """Maintain one real source-owner lease through stop, drain and copy."""
+
+    def __init__(self, source_directory: Path, *, owner: object | None = None) -> None:
         if not isinstance(source_directory, Path):
             raise ValueError("source_directory must be a Path")
+        owner = _require_source_owner(owner)
         approved = _approved_test_root()
         directory = _require_test_directory(source_directory, "source_directory", approved)
         site_id = _site_id_from_directory(directory)
-        _validate_site(directory, site_id)
-        paths = _files(directory)
         stack = ExitStack()
         try:
-            streams = _open_source_files(directory, paths, stack)
-            manifest = _manifest(directory, streams)
+            _enter_source_lease(owner, directory, stack)
+            _validate_site(directory, site_id)
         except BaseException:
             stack.close()
             raise
+        self._owner = owner
         self._source_directory = directory
         self._site_id = site_id
-        self._manifest = manifest
-        self._handles = stack.pop_all()
+        self._lease = stack.pop_all()
+        self._manifest: tuple[SiteCopyManifestEntry, ...] | None = None
         self._exit_token: object | None = None
         self._consumed = False
+        self._released = False
 
     @property
     def source_directory(self) -> Path:
@@ -250,8 +239,13 @@ class MaintainedSourceOwner:
     def exit(self) -> None:
         if self._exit_token is not None:
             return
-        self._handles.close()
-        self._exit_token = object()
+        try:
+            _close_source_owner(self._owner)
+            self._manifest = _manifest(self._source_directory)
+            self._exit_token = object()
+        except BaseException:
+            self._release_lease()
+            raise
 
     close = exit
 
@@ -259,13 +253,27 @@ class MaintainedSourceOwner:
         return self
 
     def __exit__(self, _exc_type, _exc_value, _traceback) -> None:
-        self.exit()
+        try:
+            self.exit()
+        finally:
+            if not self._consumed:
+                self._release_lease()
 
-    def _take_copy_authority(self) -> tuple[Path, int, tuple[_SourceFile, ...]]:
+    def release(self) -> None:
+        self._release_lease()
+
+    def _release_lease(self) -> None:
+        if not self._released:
+            self._lease.close()
+            self._released = True
+
+    def _take_copy_authority(self) -> tuple[Path, int, tuple[SiteCopyManifestEntry, ...]]:
         if not self.exited:
             _conflict("source_owner_active", "maintained source owner must exit before copying")
         if self._consumed:
             _conflict("source_owner_consumed", "maintained source owner can authorize one copy only")
+        if self._released or self._manifest is None:
+            _conflict("source_lease_lost", "maintained source owner read lease is no longer held")
         self._consumed = True
         return self._source_directory, self._site_id, self._manifest
 
@@ -283,19 +291,17 @@ def _copy_stream(stream: object, target: Path) -> None:
         os.fsync(destination.fileno())
 
 
+def _copy_file(source: Path, target: Path) -> None:
+    try:
+        with source.open("rb", buffering=0) as stream:
+            _copy_stream(stream, target)
+    except OSError as exc:
+        _conflict("unreadable_source", f"cannot copy source entry: {source.name}: {exc}")
+
+
 def _reopen_site(root: Path, site_id: int) -> None:
     site = foundation.IntegerSite(root, site_id)
     _validate_site(site.directory, site_id)
-
-
-def _hash_target(directory: Path) -> tuple[_SourceFile, ...]:
-    paths = _files(directory)
-    records = []
-    for path in paths:
-        with path.open("rb", buffering=0) as stream:
-            size, digest = _digest_stream(stream)
-        records.append(_SourceFile(path.relative_to(directory).as_posix(), size, digest))
-    return tuple(records)
 
 
 def _cleanup_stage(stage_root: Path) -> None:
@@ -315,9 +321,10 @@ def copy_integer_site(
 ) -> IntegerSiteCopyResult:
     """Copy one complete owned V2 site to a new sibling TEST site.
 
-    The source owner is the only accepted closure authority.  A structurally
-    valid destination is never published until every source file has been
-    copied and the staged site independently reopens all four databases.
+    The source owner is the only accepted lifecycle authority.  A structurally
+    valid destination is never published until the complete source manifest,
+    including empty directories, matches the staged site and all four
+    databases independently reopen.
     """
 
     if type(source_owner) is not MaintainedSourceOwner:
@@ -360,31 +367,32 @@ def copy_integer_site(
     try:
         stage_root.mkdir()
         stage.mkdir()
-        for layer in _FOUNDATION_LAYERS:
-            (stage / layer).mkdir()
-        paths = tuple(source / record.relative for record in expected)
-        with ExitStack() as source_handles:
-            streams = _open_source_files(source, paths, source_handles)
-            actual = _manifest(source, streams)
-            if actual != expected:
-                _conflict("source_changed", "source content changed after the maintained owner exited")
-            for record in expected:
-                if record.relative == "ready":
-                    continue
-                _copy_stream(streams[source / record.relative], stage / record.relative)
-            _copy_stream(streams[source / "ready"], stage / "ready")
-            _require_layout(stage)
-            if _hash_target(stage) != expected:
-                _conflict("copy_mismatch", "staged site bytes do not match the exclusive source")
-            _reopen_site(stage_root, source_id)
+        actual = _manifest(source)
+        if actual != expected:
+            _conflict("source_changed", "source manifest changed after the maintained owner exited")
+        for record in expected:
+            if record.kind == "directory":
+                (stage / record.relative).mkdir(parents=True, exist_ok=True)
+        files = [record for record in expected if record.kind == "file" and record.relative != "ready"]
+        ready = [record for record in expected if record.kind == "file" and record.relative == "ready"]
+        for record in (*files, *ready):
+            _copy_file(source / record.relative, stage / record.relative)
+        if _manifest(source) != expected:
+            _conflict("source_changed", "source manifest changed before publishing the staged copy")
+        _require_layout(stage)
+        if _manifest(stage) != expected:
+            _conflict("copy_mismatch", "staged site manifest does not match the source")
+        _reopen_site(stage_root, source_id)
+        if _manifest(stage) != expected:
+            _conflict("copy_mismatch", "staged site changed during independent reopen")
 
         stage.rename(target)
         target_info = target.lstat()
         published_identity = (target_info.st_dev, target_info.st_ino)
         stage_root.rmdir()
         _reopen_site(target_container, source_id)
-        if _hash_target(target) != expected:
-            _conflict("copy_mismatch", "published site bytes changed before independent reopen")
+        if _manifest(target) != expected:
+            _conflict("copy_mismatch", "published site manifest does not match the source")
         return IntegerSiteCopyResult(
             source_directory=source,
             target_directory=target,
@@ -392,7 +400,8 @@ def copy_integer_site(
             domains=_FOUNDATION_DOMAINS,
             layers=_FOUNDATION_LAYERS,
             independently_reopened=True,
-            files=tuple(record.relative for record in expected),
+            files=tuple(record.relative for record in expected if record.kind == "file"),
+            manifest=expected,
         )
     except BaseException:
         try:
@@ -408,11 +417,14 @@ def copy_integer_site(
         except BaseException:
             pass
         raise
+    finally:
+        source_owner._release_lease()
 
 
 __all__ = [
     "IntegerSiteCopyResult",
     "MaintainedSourceOwner",
+    "SiteCopyManifestEntry",
     "SiteCopyConflict",
     "copy_integer_site",
 ]
