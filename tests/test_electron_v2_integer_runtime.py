@@ -31,6 +31,12 @@ def integer_scope(monkeypatch, tmp_path):
         monkeypatch.delenv(key, raising=False)
     run = isolated_base() / "_runs" / "electron-integer" / "one"
     run.mkdir(parents=True)
+    # The shared app logger resolves its own data path while importing the
+    # Electron module. Keep that path on the same disposable TEST base, but
+    # separate from the integer site and its four databases.
+    log_root = isolated_base() / "_runs" / "electron-integer" / "logger"
+    log_root.mkdir()
+    monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(log_root))
     site = initialize_integer_site(run, JSON_MAX_SAFE_ID + 1)
     site.register_device("source-only device")
     return site, {"root": str(run), "site_id": encode_id(site.site_id), "launch_id": LAUNCH_ID}
