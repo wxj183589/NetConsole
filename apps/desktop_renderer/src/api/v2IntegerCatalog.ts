@@ -72,3 +72,31 @@ export function listIntegerCatalogOrganizations(
     options.signal ? { signal: options.signal, coalesce: false } : { coalesce: false },
   )
 }
+
+interface IntegerCatalogRelatedPage<T> {
+  items: T[]
+  next_cursor: IntegerWireId | null
+  has_more: boolean
+}
+
+export interface IntegerCatalogDeviceDetail {
+  launch_id: string
+  site_id: IntegerWireId
+  device: IntegerCatalogDevice
+  controller_id: IntegerWireId | null
+  addresses: IntegerCatalogRelatedPage<{ address_id: IntegerWireId; role: string; address: string }>
+  ports: IntegerCatalogRelatedPage<{ port_id: IntegerWireId; name: string }>
+}
+
+export function getIntegerCatalogDevice(
+  siteId: string, deviceId: string,
+  options: { afterAddressId?: IntegerWireId; afterPortId?: IntegerWireId; signal?: AbortSignal } = {},
+): Promise<IntegerCatalogDeviceDetail> {
+  const params = new URLSearchParams({ site_id: siteId, limit: '100' })
+  if (options.afterAddressId !== undefined) params.set('after_address_id', String(options.afterAddressId))
+  if (options.afterPortId !== undefined) params.set('after_port_id', String(options.afterPortId))
+  return apiRequest<IntegerCatalogDeviceDetail>(
+    `/api/v2/integer/catalog/devices/${encodeURIComponent(deviceId)}?${params}`,
+    { signal: options.signal, coalesce: false },
+  )
+}

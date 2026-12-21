@@ -6,11 +6,13 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({
   activeSiteContext: { value: { siteId: '1', displayName: 'Site A', revision: 'a' } as null | { siteId: string; displayName: string; revision: string } },
+  getIntegerCatalogDevice: vi.fn(),
   listIntegerCatalogDevices: vi.fn(),
   listIntegerCatalogOrganizations: vi.fn(),
 }))
 
 vi.mock('../../api/v2IntegerCatalog', () => ({
+  getIntegerCatalogDevice: mocks.getIntegerCatalogDevice,
   listIntegerCatalogDevices: mocks.listIntegerCatalogDevices,
   listIntegerCatalogOrganizations: mocks.listIntegerCatalogOrganizations,
 }))
@@ -23,8 +25,8 @@ import V2IntegerDeviceManagementView from './V2IntegerDeviceManagementView.vue'
 const tableStub = defineComponent({
   name: 'NcDataTable',
   props: { data: { type: Array, default: () => [] } },
-  setup(props) {
-    return () => h('div', { 'data-testid': 'catalog-rows' }, props.data.map((row) => h('span', { key: String((row as { device_id: string }).device_id) }, (row as { name: string }).name)))
+  setup(props, { slots }) {
+    return () => h('div', { 'data-testid': 'catalog-rows' }, props.data.map((row) => h('span', { key: String((row as { device_id: string }).device_id) }, slots['cell-name']?.({ row }) ?? (row as { name: string }).name)))
   },
 })
 
@@ -36,6 +38,7 @@ function pendingRequest(): { promise: Promise<unknown>; resolve: (value: unknown
 
 afterEach(() => {
   mocks.activeSiteContext.value = { siteId: '1', displayName: 'Site A', revision: 'a' }
+  mocks.getIntegerCatalogDevice.mockReset()
   mocks.listIntegerCatalogDevices.mockReset()
   mocks.listIntegerCatalogOrganizations.mockReset()
 })
@@ -138,5 +141,70 @@ it('shows organizations only through the existing persistent view and keeps exac
   expect(wrapper.get('details').text()).toContain('Synthetic organization')
   expect(wrapper.get('details').text()).toContain('9007199254740994')
   expect(mocks.listIntegerCatalogOrganizations).toHaveBeenCalledWith(siteId, { signal: expect.any(AbortSignal) })
+  wrapper.unmount()
+})
+
+const exactDevice = { device_id: '9007199254740994', name: 'Synthetic FIT-AP', kind: 'fit_ap', org_id: null, retired: false }
+const relatedPage = <T,>(items: T[]) => ({ items, has_more: false, next_cursor: null })
+const scopeA = { site_id: '9007199254740993', launch_id: 'a'.repeat(32) }
+const scopeB = { site_id: '9007199254740995', launch_id: 'b'.repeat(32) }
+const exactDetail = {
+  ...scopeA, device: exactDevice, controller_id: '9007199254740996',
+  addresses: relatedPage([{ address_id: 1, role: 'PRIMARY', address: '192.0.2.1' }]),
+  ports: relatedPage([{ port_id: '9007199254740997', name: 'Synthetic port' }]),
+}
+
+function mountPersistent() {
+  mocks.listIntegerCatalogDevices.mockImplementation(async (site: string) => ({
+    ...(site === scopeA.site_id ? scopeA : scopeB), ...relatedPage([exactDevice]),
+  }))
+  mocks.listIntegerCatalogOrganizations.mockImplementation(async (site: string) => ({
+    ...(site === scopeA.site_id ? scopeA : scopeB), ...relatedPage([]),
+  }))
+  return mount(V2IntegerDeviceManagementView, {
+    props: { expectedSiteId: scopeA.site_id, expectedLaunchId: scopeA.launch_id, persistentReadOnly: true },
+    global: { stubs: { NcDataTable: tableStub, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
+  })
+}
+
+it('opens the exact row, shows only available addresses, and paginates ports independently', async () => {
+  mocks.getIntegerCatalogDevice
+    .mockResolvedValueOnce({ ...exactDetail, ports: { ...exactDetail.ports, has_more: true, next_cursor: '9007199254740997' } })
+    .mockResolvedValueOnce({ ...exactDetail, ports: relatedPage([{ port_id: '9007199254740998', name: 'Next synthetic port' }]) })
+  const wrapper = mountPersistent()
+  await flushPromises()
+  await wrapper.get('button.detail-link').trigger('click')
+  await flushPromises()
+  const panel = wrapper.get('section[aria-label="设备详情（只读）"]')
+  expect(panel.text()).toContain('主用（PRIMARY）：192.0.2.1')
+  expect(panel.text()).not.toContain('BACKUP')
+  expect(panel.text()).toContain('关联 AC ID：9007199254740996')
+  expect(panel.text()).toContain('Synthetic port')
+  expect(mocks.getIntegerCatalogDevice).toHaveBeenNthCalledWith(1, scopeA.site_id, exactDevice.device_id, { signal: expect.any(AbortSignal) })
+  await panel.findAll('button').find(button => button.text() === '端口下一页')!.trigger('click')
+  await flushPromises()
+  expect(panel.text()).toContain('Next synthetic port')
+  expect(panel.text()).toContain('192.0.2.1')
+  expect(mocks.getIntegerCatalogDevice).toHaveBeenNthCalledWith(2, scopeA.site_id, exactDevice.device_id, { signal: expect.any(AbortSignal), afterPortId: '9007199254740997' })
+  wrapper.unmount()
+})
+
+it('aborts a late wrong-site detail for the same device and rejects mismatched identities', async () => {
+  const pending = pendingRequest()
+  mocks.getIntegerCatalogDevice.mockImplementationOnce(() => pending.promise)
+    .mockResolvedValueOnce({ ...exactDetail, ...scopeB, device: { ...exactDevice, device_id: 3 } })
+  const wrapper = mountPersistent()
+  await flushPromises()
+  await wrapper.get('button.detail-link').trigger('click')
+  const signal = mocks.getIntegerCatalogDevice.mock.calls[0][2].signal as AbortSignal
+  await wrapper.setProps({ expectedSiteId: scopeB.site_id, expectedLaunchId: scopeB.launch_id })
+  await flushPromises()
+  expect(signal.aborted).toBe(true)
+  await wrapper.get('button.detail-link').trigger('click')
+  await flushPromises()
+  pending.resolve(exactDetail)
+  await flushPromises()
+  expect(wrapper.get('[role="alert"]').text()).toContain('不匹配')
+  expect(wrapper.text()).not.toContain('192.0.2.1')
   wrapper.unmount()
 })

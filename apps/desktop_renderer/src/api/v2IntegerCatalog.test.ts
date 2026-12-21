@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { getIntegerRuntimeReady, listIntegerCatalogDevices } from './v2IntegerCatalog'
+import { getIntegerCatalogDevice, getIntegerRuntimeReady, listIntegerCatalogDevices } from './v2IntegerCatalog'
 
 describe('V2 integer catalog API', () => {
   afterEach(() => vi.unstubAllGlobals())
@@ -16,9 +16,14 @@ describe('V2 integer catalog API', () => {
     await getIntegerRuntimeReady()
     await listIntegerCatalogDevices('41', { limit: 500, afterId: '7' })
 
+    await getIntegerCatalogDevice('9007199254740993', '9007199254740994', {
+      afterAddressId: '9007199254740995', signal: new AbortController().signal,
+    })
+
     expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
       '/api/v2/integer/ready',
       '/api/v2/integer/catalog/devices?site_id=41&limit=500&after_id=7',
+      '/api/v2/integer/catalog/devices/9007199254740994?site_id=9007199254740993&limit=100&after_address_id=9007199254740995',
     ])
   })
 })

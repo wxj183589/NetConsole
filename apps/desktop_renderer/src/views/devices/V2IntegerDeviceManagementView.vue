@@ -3,8 +3,8 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import { apiErrorDetail } from '../../api/client'
 import {
-  listIntegerCatalogDevices, listIntegerCatalogOrganizations,
-  type IntegerCatalogDevice, type IntegerCatalogOrganization, type IntegerWireId,
+  getIntegerCatalogDevice, listIntegerCatalogDevices, listIntegerCatalogOrganizations,
+  type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerCatalogOrganization, type IntegerWireId,
 } from '../../api/v2IntegerCatalog'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
@@ -32,6 +32,11 @@ const nextOrganization = ref<IntegerWireId | null>(null)
 const organizationError = ref('')
 const organizationLoading = ref(false)
 let organizationRequest: AbortController | undefined
+const detail = ref<IntegerCatalogDeviceDetail>()
+const selectedDevice = ref('')
+const detailError = ref('')
+const detailLoading = ref(false)
+let detailRequest: AbortController | undefined
 let requestGeneration = 0
 let requestController: AbortController | undefined
 
@@ -60,6 +65,7 @@ function toRow(item: IntegerCatalogDevice): IntegerDeviceRow {
 }
 
 async function load(afterId?: IntegerWireId): Promise<void> {
+  closeDetail()
   const generation = ++requestGeneration
   requestController?.abort()
   const controller = new AbortController()
@@ -123,6 +129,51 @@ async function loadOrganizations(afterId?: IntegerWireId): Promise<void> {
   }
 }
 
+function closeDetail(): void {
+  detailRequest?.abort()
+  detailRequest = undefined
+  selectedDevice.value = ''
+  detail.value = undefined
+  detailError.value = ''
+  detailLoading.value = false
+}
+
+async function loadDetail(deviceId: string, page?: 'addresses' | 'ports'): Promise<void> {
+  if (!props.persistentReadOnly || loading.value || !rows.value.some(row => row.device_id === deviceId)) return
+  const previous = detail.value
+  const cursor = page && previous?.[page].has_more ? previous[page].next_cursor : null
+  if (page && cursor == null) return
+  if (!page) closeDetail()
+  detailRequest?.abort()
+  const request = new AbortController()
+  detailRequest = request
+  selectedDevice.value = deviceId
+  detailLoading.value = true
+  detailError.value = ''
+  const requestedSite = props.expectedSiteId
+  const requestedLaunch = props.expectedLaunchId
+  const current = () => detailRequest === request && !request.signal.aborted && props.persistentReadOnly
+    && props.expectedSiteId === requestedSite && props.expectedLaunchId === requestedLaunch
+    && selectedDevice.value === deviceId
+  try {
+    const result = await getIntegerCatalogDevice(requestedSite, deviceId, {
+      signal: request.signal,
+      ...(page === 'addresses' && cursor != null ? { afterAddressId: cursor } : {}),
+      ...(page === 'ports' && cursor != null ? { afterPortId: cursor } : {}),
+    })
+    if (!current()) return
+    if (String(result.site_id) !== requestedSite || result.launch_id !== requestedLaunch
+        || String(result.device.device_id) !== deviceId) {
+      throw new Error('设备详情与当前局点或设备不匹配')
+    }
+    detail.value = page && previous ? { ...previous, [page]: result[page] } : result
+  } catch (cause) {
+    if (current()) detailError.value = apiErrorDetail(cause).message
+  } finally {
+    if (current()) detailLoading.value = false
+  }
+}
+
 function loadNextOrganization(): void {
   if (nextOrganization.value !== null) void loadOrganizations(nextOrganization.value)
 }
@@ -151,6 +202,7 @@ onBeforeUnmount(() => {
   requestGeneration += 1
   requestController?.abort()
   organizationRequest?.abort()
+  closeDetail()
 })
 </script>
 
@@ -187,8 +239,41 @@ onBeforeUnmount(() => {
         row-key="device_id"
         height="100%"
         :show-column-settings="false"
-      />
+      >
+        <template v-if="persistentReadOnly" #cell-name="{ row }">
+          <button type="button" class="detail-link" :disabled="loading" :aria-expanded="selectedDevice === row.device_id"
+            @click="loadDetail(row.device_id)">{{ row.name }}</button>
+        </template>
+      </NcDataTable>
     </div>
+    <section v-if="selectedDevice" class="device-detail" aria-label="设备详情（只读）">
+      <header class="detail-header">
+        <h2>设备详情（只读）</h2>
+        <button type="button" @click="closeDetail">关闭详情</button>
+      </header>
+      <p v-if="detailLoading" role="status">正在读取设备详情…</p>
+      <p v-if="detailError" role="alert">{{ detailError }}</p>
+      <template v-if="detail">
+        <p>{{ detail.device.name }} · {{ detail.device.kind }} · ID {{ detail.device.device_id }}</p>
+        <p v-if="detail.controller_id !== null">关联 AC ID：{{ detail.controller_id }}</p>
+        <h3>管理地址</h3>
+        <p v-if="!detail.addresses.items.length">无管理地址记录</p>
+        <ul v-else>
+          <li v-for="item in detail.addresses.items" :key="String(item.address_id)">
+            {{ item.role === 'PRIMARY' ? '主用（PRIMARY）' : item.role === 'BACKUP' ? '备用（BACKUP）' : item.role }}：{{ item.address }}
+          </li>
+        </ul>
+        <button v-if="detail.addresses.has_more" type="button" :disabled="detailLoading"
+          @click="loadDetail(selectedDevice, 'addresses')">地址下一页</button>
+        <h3>端口</h3>
+        <p v-if="!detail.ports.items.length">无端口记录</p>
+        <ul v-else>
+          <li v-for="port in detail.ports.items" :key="String(port.port_id)">{{ port.name }} · ID {{ port.port_id }}</li>
+        </ul>
+        <button v-if="detail.ports.has_more" type="button" :disabled="detailLoading"
+          @click="loadDetail(selectedDevice, 'ports')">端口下一页</button>
+      </template>
+    </section>
     <div v-if="loaded" class="catalog-pagination">
       <button type="button" :disabled="loading" @click="reset">返回首页</button>
       <button v-if="nextCursor !== null" type="button" :disabled="loading" @click="loadNext">下一页</button>
@@ -204,4 +289,8 @@ onBeforeUnmount(() => {
 .catalog-pagination { display: flex; gap: 8px; }
 .table-host { display: flex; flex: 1; min-height: 0; flex-direction: column; }
 .table-host :deep(.nc-data-table) { flex: 1; min-height: 0; }
+.detail-link { color: var(--el-color-primary); text-decoration: underline; background: none; border: 0; cursor: pointer; text-align: left; }
+.device-detail { max-height: 38%; overflow: auto; padding: 12px; border: 1px solid var(--el-border-color); }
+.detail-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.detail-header h2 { margin: 0; font-size: 16px; }
 </style>
