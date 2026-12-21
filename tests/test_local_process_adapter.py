@@ -17,6 +17,8 @@ from netconsole.services.job_center.job_events import cancelled_event, finished_
 from netconsole.services.job_center.local_process_adapter import (
     LocalProcessAdapter,
     LocalProcessCompletion,
+    ProcessBudget,
+    ProcessBudgetExceeded,
     _WindowsJobObject,
 )
 from netconsole.services.job_center.sensitive_bootstrap import read_sensitive_bootstrap
@@ -237,6 +239,37 @@ def test_local_process_adapter_completes_and_reads_both_pipes(tmp_path: Path) ->
     job_dir = paths.runtime_cache_dir / "background_jobs"
     assert not (job_dir / f"{job_id}.json").exists()
     assert not (job_dir / f"{job_id}.cancel").exists()
+
+
+def test_local_process_adapters_share_process_budget_and_release_on_exit(tmp_path: Path) -> None:
+    paths, service = _service(tmp_path)
+    first = _FakeProcess(auto_finish=False)
+    second = _FakeProcess()
+    budget = ProcessBudget(limit=1)
+    factory = _PopenFactory(first, second)
+    adapter_a = LocalProcessAdapter(service, popen_factory=factory, process_budget=budget)
+    adapter_b = LocalProcessAdapter(service, popen_factory=factory, process_budget=budget)
+
+    adapter_a.start_job(_job(paths, "budget-first"))
+    with pytest.raises(ProcessBudgetExceeded, match="全局 Worker 进程预算已满"):
+        adapter_b.start_job(_job(paths, "budget-rejected"))
+
+    rejected = service.get_task("budget-rejected")
+    assert rejected is not None and rejected.status is TaskState.FAILED
+    assert budget.snapshot().active == 1
+    assert adapter_a.active_worker_snapshot() == {
+        "active_workers": 1,
+        "active_tasks": 1,
+        "process_budget_active": 1,
+        "process_budget_limit": 1,
+        "process_budget_rejected": 1,
+    }
+
+    first.finish()
+    _wait_until(lambda: budget.snapshot().active == 0)
+    adapter_b.start_job(_job(paths, "budget-after-release"))
+    _wait_until(lambda: not adapter_b.is_running("budget-after-release"))
+    assert budget.snapshot().active == 0
 
 
 def test_local_process_adapter_streams_progress_before_worker_exit(tmp_path: Path) -> None:

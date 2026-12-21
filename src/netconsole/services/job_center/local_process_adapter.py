@@ -114,6 +114,70 @@ class LocalProcessCompletion:
 CompletionCallback = Callable[[LocalProcessCompletion], None]
 
 
+@dataclass(frozen=True, slots=True)
+class ProcessBudgetSnapshot:
+    limit: int
+    active: int
+    rejected: int
+
+
+class ProcessBudgetExceeded(RuntimeError):
+    def __init__(self, snapshot: ProcessBudgetSnapshot) -> None:
+        self.snapshot = snapshot
+        super().__init__(f"全局 Worker 进程预算已满：{snapshot.active}/{snapshot.limit}")
+
+
+class ProcessBudget:
+    """宿主进程内共享的 Worker 进程准入账本。"""
+
+    def __init__(self, limit: int = 8) -> None:
+        if type(limit) is not int or limit < 1:
+            raise ValueError("Worker 进程预算必须是正整数")
+        self._limit = limit
+        self._active = 0
+        self._rejected = 0
+        self._lock = threading.Lock()
+
+    def reserve(self) -> _ProcessBudgetLease:
+        with self._lock:
+            if self._active >= self._limit:
+                self._rejected += 1
+                raise ProcessBudgetExceeded(self._snapshot_locked())
+            self._active += 1
+        return _ProcessBudgetLease(self)
+
+    def snapshot(self) -> ProcessBudgetSnapshot:
+        with self._lock:
+            return self._snapshot_locked()
+
+    def _release(self) -> None:
+        with self._lock:
+            if self._active <= 0:
+                raise RuntimeError("Worker 进程预算释放次数不匹配")
+            self._active -= 1
+
+    def _snapshot_locked(self) -> ProcessBudgetSnapshot:
+        return ProcessBudgetSnapshot(self._limit, self._active, self._rejected)
+
+
+class _ProcessBudgetLease:
+    def __init__(self, budget: ProcessBudget) -> None:
+        self._budget = budget
+        self._released = False
+        self._lock = threading.Lock()
+
+    def release(self) -> None:
+        with self._lock:
+            if self._released:
+                return
+            self._released = True
+        self._budget._release()
+
+
+# shortcut: only Worker process slots are global here; migrate thread/device sites before claiming a three-dimensional budget.
+_DEFAULT_PROCESS_BUDGET = ProcessBudget()
+
+
 def _windows_process_tree_factory(process: subprocess.Popen[bytes]) -> ProcessTreeGuard | None:
     if os.name != "nt":
         return None
@@ -136,6 +200,7 @@ def _windows_process_tree_factory(process: subprocess.Popen[bytes]) -> ProcessTr
 class _RunningLocalProcess:
     launch: TaskLaunch
     process: subprocess.Popen[bytes]
+    budget_lease: _ProcessBudgetLease
     process_tree: ProcessTreeGuard | None = None
     on_complete: CompletionCallback | None = None
     done: threading.Event = field(default_factory=threading.Event)
@@ -150,6 +215,8 @@ class _RunningLocalProcess:
     finalized: bool = False
     terminalizing: bool = False
     process_tree_closed: bool = False
+    budget_release_scheduled: bool = False
+    budget_release_lock: threading.Lock = field(default_factory=threading.Lock)
     forced: bool = False
 
     @property
@@ -174,12 +241,14 @@ class LocalProcessAdapter:
         process_tree_factory: ProcessTreeFactory = _windows_process_tree_factory,
         terminate_timeout_seconds: float = 3.0,
         read_size: int = 65536,
+        process_budget: ProcessBudget | None = None,
     ) -> None:
         self.task_service = task_service
         self._popen_factory = popen_factory
         self._process_tree_factory = process_tree_factory
         self._terminate_timeout_seconds = max(0.01, float(terminate_timeout_seconds))
         self._read_size = max(1024, int(read_size))
+        self._process_budget = process_budget if process_budget is not None else _DEFAULT_PROCESS_BUDGET
         self._states: dict[str, _RunningLocalProcess] = {}
         self._state_lock = threading.RLock()
         self._service_lock = threading.RLock()
@@ -225,11 +294,18 @@ class LocalProcessAdapter:
             )
         with self._service_lock:
             launch = self.task_service.prepare(prepared_job)
+        try:
+            budget_lease = self._process_budget.reserve()
+        except ProcessBudgetExceeded as exc:
+            with self._service_lock:
+                self.task_service.fail_start(launch.job.job_id, str(exc))
+            raise
         if bootstrap_bytes is not None:
             self._pending_bootstraps[launch.job.job_id] = bootstrap_bytes
         try:
             process = self._start_process(launch)
         except Exception as exc:
+            budget_lease.release()
             with self._service_lock:
                 self.task_service.fail_start(launch.job.job_id, str(exc) or exc.__class__.__name__)
             raise
@@ -242,6 +318,7 @@ class LocalProcessAdapter:
         state = _RunningLocalProcess(
             launch=launch,
             process=process,
+            budget_lease=budget_lease,
             process_tree=process_tree,
             on_complete=on_complete,
         )
@@ -253,6 +330,7 @@ class LocalProcessAdapter:
             with self._service_lock:
                 self.task_service.fail_start(state.job_id, str(exc) or exc.__class__.__name__)
             state.done.set()
+            self._release_budget(state)
             raise
 
         start_error: Exception | None = None
@@ -275,6 +353,7 @@ class LocalProcessAdapter:
                     self.task_service.request_cancel(state.job_id)
                 self.task_service.fail_start(state.job_id, message)
             state.done.set()
+            self._release_budget(state)
             if rejected_by_shutdown:
                 raise RuntimeError(message)
             assert start_error is not None
@@ -322,7 +401,14 @@ class LocalProcessAdapter:
                 state for state in self._states.values()
                 if not state.done.is_set() and not state.terminalizing
             )
-        return {"active_workers": len(active), "active_tasks": len(active)}
+        budget = self._process_budget.snapshot()
+        return {
+            "active_workers": len(active),
+            "active_tasks": len(active),
+            "process_budget_active": budget.active,
+            "process_budget_limit": budget.limit,
+            "process_budget_rejected": budget.rejected,
+        }
 
     def wait(self, job_id: str, timeout: float | None = None) -> bool:
         with self._state_lock:
@@ -634,6 +720,30 @@ class LocalProcessAdapter:
             if self._states.get(state.job_id) is state:
                 self._states.pop(state.job_id, None)
         state.done.set()
+        self._release_budget(state)
+
+    def _release_budget(self, state: _RunningLocalProcess) -> None:
+        if state.process.poll() is not None:
+            state.budget_lease.release()
+            return
+        with state.budget_release_lock:
+            if state.budget_release_scheduled:
+                return
+            state.budget_release_scheduled = True
+        threading.Thread(
+            target=self._release_budget_after_exit,
+            args=(state,),
+            name=f"local-job-budget-release-{state.job_id}",
+            daemon=True,
+        ).start()
+
+    @staticmethod
+    def _release_budget_after_exit(state: _RunningLocalProcess) -> None:
+        try:
+            state.process.wait()
+        except Exception:
+            return
+        state.budget_lease.release()
 
     @staticmethod
     def _close_process_pipes(state: _RunningLocalProcess) -> None:
@@ -703,4 +813,11 @@ class LocalProcessAdapter:
 LocalWorkerProcessAdapter = LocalProcessAdapter
 
 
-__all__ = ["LocalProcessAdapter", "LocalProcessCompletion", "LocalWorkerProcessAdapter"]
+__all__ = [
+    "LocalProcessAdapter",
+    "LocalProcessCompletion",
+    "LocalWorkerProcessAdapter",
+    "ProcessBudget",
+    "ProcessBudgetExceeded",
+    "ProcessBudgetSnapshot",
+]
