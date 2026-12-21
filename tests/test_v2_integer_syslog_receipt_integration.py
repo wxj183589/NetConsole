@@ -18,6 +18,7 @@ from netconsole.services.ground_unattended.integer_syslog_ingress import (
     IntegerSyslogIngressState,
     IntegerSyslogTransport,
 )
+from netconsole.services.ground_unattended.integer_syslog_runtime import IntegerSyslogRuntimeSession
 from netconsole.storage import v2_integer_syslog_test_receipt as receipt_storage
 from netconsole.storage.v2_integer_syslog_test_receipt import IntegerSyslogTestReceiptStore
 
@@ -110,6 +111,41 @@ def _free_high_port() -> int:
         port = int(probe.getsockname()[1])
     assert port >= 1024
     return port
+
+
+def test_runtime_session_owns_loopback_lifecycle_and_reads_back_d7_facts(paths):
+    first = b"<189>1 2026-12-21T08:01:02Z runtime-host daemon 101 ID47 - first\x00"
+    second = b"<190>1 2026-12-21T08:01:03Z runtime-host daemon 102 ID48 - second\r\n"
+    with _open_store(paths) as (store, db):
+        session = IntegerSyslogRuntimeSession(site_id=SITE_ID, run_id=RUN_ID, durable=store)
+        address = session.start(port=_free_high_port())
+        assert address == session.udp_address == session.tcp_address
+        _send_udp(address, first)
+        _wait_for(lambda: len(session.readback()) == 1)
+        assert session.stop()
+
+        reopened = session.reopen(port=_free_high_port())
+        assert reopened[0] == "127.0.0.1"
+        _send_tcp(reopened, second, octet_counted=True)
+        _wait_for(lambda: len(session.readback()) == 2)
+        assert session.stop()
+
+        facts = session.readback()
+        assert [fact["sequence"] for fact in facts] == [1, 2]
+        assert [fact["message"] for fact in facts] == ["first", "second"]
+        assert all(
+            (fact["site_id"], fact["run_id"], fact["session_id"], fact["raw_stream_id"])
+            == (SITE_ID, RUN_ID, SESSION_ID, RAW_STREAM_ID)
+            for fact in facts
+        )
+        assert [fact["source_ip"] for fact in facts] == ["127.0.0.1", "127.0.0.1"]
+        assert [fact["transport"] for fact in facts] == ["UDP", "TCP"]
+        assert [fact["raw_sha256"] for fact in facts] == [
+            hashlib.sha256(first).hexdigest(), hashlib.sha256(second).hexdigest()
+        ]
+        assert paths[0].read_bytes() == first + second
+        assert db.execute("SELECT COUNT(*) FROM integer_syslog_receipt").fetchone() == (2,)
+        assert db.execute("SELECT COUNT(*) FROM integer_syslog_fact").fetchone() == (2,)
 
 
 def test_dual_listener_uses_actual_integer_raw_receipts_after_fsync(paths, monkeypatch):

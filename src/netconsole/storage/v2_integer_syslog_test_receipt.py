@@ -331,6 +331,20 @@ class IntegerSyslogTestReceiptStore:
                 projected += int(self.project(envelope, receipt))
             return projected
 
+    def read_facts(self) -> tuple[dict[str, object], ...]:
+        """Read the immutable isolated TEST Facts projection in sequence order."""
+        with self._lock:
+            rows = self._index.execute(
+                "SELECT fact_json FROM integer_syslog_fact ORDER BY sequence"
+            ).fetchall()
+            facts: list[dict[str, object]] = []
+            for (encoded,) in rows:
+                value = json.loads(encoded)
+                if type(value) is not dict:
+                    raise ValueError("integer Syslog Facts row is not an object")
+                facts.append(value)
+            return tuple(facts)
+
     def _matches(self, row: tuple, envelope: IntegerSyslogEnvelope, digest: str) -> bool:
         sequence, offset, size, stored_digest, *scope = row
         if (
