@@ -5,12 +5,13 @@ import json
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
-from threading import Event
+from threading import BoundedSemaphore, Event
 from types import SimpleNamespace
 
 import pytest
 from openpyxl import Workbook, load_workbook
 
+from netconsole import background_worker
 from tests.support.job_process_test_support import FakeExportProcessAdapter, FakeLocalProcessAdapter
 from netconsole.application.rail_transit.web_application_service import RailTransitWebApplicationService, RailTransitWebError
 from netconsole.application.rail_transit import web_application_service as web_application_service_module
@@ -21,6 +22,8 @@ from netconsole.core.paths import PathResolver
 from netconsole.models.device import Device
 from netconsole.models.api.trackside_ap_business import TracksideApUpdateRequestDTO
 from netconsole.services.job_center.job_context import JobContext
+from netconsole.services.job_center.job_models import JobSpec
+from netconsole.services.job_center.job_runner import run_job
 from netconsole.services.job_center.job_registry import registered_task_types
 from netconsole.services.job_center.task_application_service import TaskApplicationService
 from netconsole.services.export.export_handlers import run_generic_export_handler
@@ -1737,6 +1740,106 @@ def test_trackside_update_job_maps_result_status_to_task_terminal_state(
         assert result["switch_success_count"] == 1
         assert result["switch_failed_count"] == 0
         assert result["skipped"][0]["reason"] == "cancelled"
+
+
+def test_trackside_job_observes_worker_cancel_file_without_new_progress(monkeypatch, tmp_path: Path) -> None:
+    paths = PathResolver(app_root=tmp_path, data_root=tmp_path)
+    paths.ensure_site_dirs("demo")
+    db_path = paths.site_db_path("demo")
+    Database(db_path).initialize()
+    cancel_file = tmp_path / "worker.cancel"
+    job = JobSpec(
+        job_id="trackside-worker-cancel",
+        task_type="trackside_ap_optical_update",
+        cancel_path=str(cancel_file),
+        params={
+            "app_root": str(paths.app_root), "data_root": str(paths.data_root),
+            "site_name": "demo", "db_path": str(db_path), "runtime_concurrency_limit": 1,
+        },
+    )
+
+    waiting, held, drained = Event(), Event(), Event()
+    reads: list[int] = []
+    results: list[tuple[str, bytes]] = []
+    dial_attempts: list[object] = []
+    targets = [
+        trackside_optical_collection.TracksideOpticalTarget(
+            key=key, name=key, host=host, port=22, protocol="ssh",
+            target_type="SWITCH", group_name="fixture",
+            device=Device(name=key, primary_address=host, ssh_enabled=1,
+                          ssh_username="fixture", ssh_password="test-password"),
+        )
+        for key, host in (("finished-switch", "192.0.2.11"), ("quiet-waiter", "192.0.2.12"))
+    ]
+
+    class ObservedPermit(BoundedSemaphore):
+        def acquire(self, blocking=True, timeout=None):
+            if timeout is not None:
+                waiting.set()
+            return super().acquire(blocking, timeout)
+
+    actual_switch = trackside_optical_collection._collect_one_target
+
+    def collect_switch(target, artifact_dir, *args):
+        if target.key == "finished-switch":
+            artifact_dir.mkdir()
+            evidence = artifact_dir / "collected.log"
+            evidence.write_bytes(b"already acquired optical output")
+            return trackside_optical_collection.TracksideDeviceCollectionResult(
+                target=target, success=True, raw_log_path=str(evidence),
+            )
+        assert held.wait(3)
+        try:
+            return actual_switch(target, artifact_dir, *args)
+        finally:
+            drained.set()
+
+    def collect_fit_ap(*_args, connection_semaphore, **_kwargs):
+        with connection_semaphore:
+            held.set()
+            assert drained.wait(5)
+        return [], 0, [], []
+
+    def persist(_repository, _ac_repository, result, *, site_name):
+        assert site_name == "demo"
+        results.append((result.target.key, Path(result.raw_log_path).read_bytes()))
+
+    def unexpected_dial(**kwargs):
+        dial_attempts.append(kwargs)
+        raise AssertionError("the cancelled waiting switch must not dial")
+
+    def should_cancel() -> bool:
+        reads.append(1)
+        return background_worker._should_cancel(job)
+
+    monkeypatch.setattr(trackside_ap_update_job, "load_trackside_ap_business_snapshot", lambda *_args, **_kwargs: _snapshot())
+    monkeypatch.setattr(trackside_optical_collection, "Semaphore", ObservedPermit)
+    monkeypatch.setattr(trackside_optical_collection, "build_station_switch_targets", lambda *_args, **_kwargs: (targets, []))
+    monkeypatch.setattr(trackside_optical_collection, "_collect_one_target", collect_switch)
+    monkeypatch.setattr(trackside_optical_collection, "_collect_fit_ap_optical_subtasks", collect_fit_ap)
+    monkeypatch.setattr(trackside_optical_collection, "_persist_result", persist)
+    monkeypatch.setattr(trackside_optical_collection.netmiko_connection, "ConnectHandler", unexpected_dial)
+    progress: list[tuple[object, ...]] = []
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(run_job, job, lambda *args: progress.append(args), should_cancel)
+        assert waiting.wait(5), future.result(timeout=1) if future.done() else "collector never waited"
+        assert results == [("finished-switch", b"already acquired optical output")]
+        progress_before_stop = len(progress)
+        cancel_file.write_text("cancelled", encoding="utf-8")
+        outcome = future.result(timeout=4)
+
+    assert reads
+    assert len(progress) > progress_before_stop  # drainage may report progress without throwing away the result
+    assert dial_attempts == []
+    terminal = outcome.to_event()
+    assert terminal["type"] == "finished"
+    assert terminal["terminal_state"] == "CANCELLED"
+    assert terminal["result"]["status"] == "CANCELLED"
+    assert terminal["result"]["switch_success_count"] == 1
+    assert terminal["result"]["switch_failed_count"] == 0
+    assert terminal["result"]["skipped"][0]["reason"] == "cancelled"
+    metadata = paths.trackside_ap_update_session_dir("demo", terminal["result"]["session_id"]) / "session_meta.json"
+    assert json.loads(metadata.read_text(encoding="utf-8"))["status"] == "CANCELLED"
 
 
 def test_trackside_application_starts_scoped_update(tmp_path: Path) -> None:

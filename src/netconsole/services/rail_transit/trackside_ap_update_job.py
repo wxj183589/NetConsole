@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from threading import Event
 
 from netconsole.core.database import Database
@@ -17,6 +17,19 @@ from netconsole.services.trackside_ap_export_service import (
 )
 
 
+class _TracksideJobCancelEvent(Event):
+    """Expose the worker's cancel signal at every collection cancellation point."""
+
+    def __init__(self, should_cancel: Callable[[], bool] | None) -> None:
+        super().__init__()
+        self._should_cancel = should_cancel
+
+    def is_set(self) -> bool:
+        if not super().is_set() and self._should_cancel is not None and self._should_cancel():
+            self.set()
+        return super().is_set()
+
+
 def run_trackside_ap_optical_update(context: JobContext) -> dict[str, object]:
     """执行 Qt 轨旁 AP“轻量更新”同一套采集与持久化服务。"""
 
@@ -27,12 +40,11 @@ def run_trackside_ap_optical_update(context: JobContext) -> dict[str, object]:
     repository = DeviceRepository(database)
     snapshot = load_trackside_ap_business_snapshot(repository, site_id, generation=0)
     require_complete_trackside_snapshot(snapshot, "轨旁 AP 光衰更新")
-    cancel_event = Event()
+    cancel_event = _TracksideJobCancelEvent(context.should_cancel)
 
-    def cancelled_progress(current: int, total: int, details: Mapping[str, object] | None = None) -> None:
-        if context.should_cancel is not None and context.should_cancel():
-            cancel_event.set()
-            context.check_cancelled()
+    def report_progress(current: int, total: int, details: Mapping[str, object] | None = None) -> None:
+        # The collector owns cancellation and drainage; raising from progress
+        # would interrupt publishing rows and the structured terminal outcome.
         if isinstance(details, Mapping):
             payload = dict(details)
             stage = str(payload.pop("stage", "") or "trackside_ap_optical_update")
@@ -58,7 +70,7 @@ def run_trackside_ap_optical_update(context: JobContext) -> dict[str, object]:
         context.paths,
         snapshot.rows,
         cancel_event=cancel_event,
-        progress_callback=cancelled_progress,
+        progress_callback=report_progress,
         stage_callback=stage_progress,
         target_station=str(context.params.get("station") or "") or None,
         target_ap_uuid=str(context.params.get("ap_uuid") or "") or None,
