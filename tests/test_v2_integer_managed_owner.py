@@ -103,3 +103,20 @@ def test_shutdown_keeps_unconfirmed_drain_evidence(manifest_raw):
     owner.start(["a" * 48])
     assert not owner.stop_and_join()
     assert owner.snapshot().drain_unconfirmed
+
+def test_implicit_old_manifest_is_only_for_explicitly_approved_quick_ping_mount(manifest_raw):
+    raw = {key: value for key, value in manifest_raw.items() if key not in {"task", "profile"}}
+    with pytest.raises(ValueError, match="manifest"):
+        _manifest(raw)
+    owner = IntegerManagedTestManifest.from_raw(
+        raw, launch_id="launch", session_token="s" * 32,
+        expected_task=IntegerManagedTask.QUICK_PING, expected_profile=IntegerManagedProfile.QUICK_PING,
+        allow_existing_quick_ping_manifest=True,
+    )
+    assert owner.task is IntegerManagedTask.QUICK_PING and owner.profile is IntegerManagedProfile.QUICK_PING
+    with pytest.raises(ValueError, match="manifest"):
+        IntegerManagedTestManifest.from_raw(
+            raw, launch_id="launch", session_token="s" * 32,
+            expected_task=IntegerManagedTask.HEARTBEAT, expected_profile=IntegerManagedProfile.HEARTBEAT,
+            allow_existing_quick_ping_manifest=True,
+        )

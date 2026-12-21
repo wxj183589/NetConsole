@@ -54,6 +54,15 @@ def fixture_runner(*, target, persist_timed_output, stop_event, **_options):
         yield parse_fping_v5_json_line(frame.decode(), "2026-01-01T00:00:00.000+00:00", 100)
 
 quick_ping.run_fping_v5_json = fixture_runner
+if mode == "start-stop-race":
+    from netconsole.application.rail_transit.v2_integer_managed_owner import IntegerManagedOwner
+    original_start = IntegerManagedOwner.start
+    def start_after_shutdown(self, supplied):
+        # The actual HTTP controller has passed its outer admission checks.
+        # Initiating shutdown here deterministically exercises the owner's boundary.
+        self.request_shutdown()
+        return original_start(self, supplied)
+    IntegerManagedOwner.start = start_after_shutdown
 if mode == "dual":
     from threading import Event
     from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingTestApplication
@@ -220,9 +229,21 @@ def test_actual_child_denies_no_manifest_and_bad_manifest_before_bind(prepared):
     assert not (site.directory / "raw" / "quick_ping").exists()
 
 
-def test_actual_child_denies_cross_profile_manifest_before_bind(prepared):
+@pytest.mark.parametrize("variant", ("cross-profile", "heartbeat", "task-only", "profile-only", "unknown"))
+def test_actual_child_denies_unsupported_profile_manifest_before_bind(prepared, variant):
     site, _, handshake = prepared
-    malformed = {**handshake, "integer_quick_ping": {**handshake["integer_quick_ping"], "profile": "heartbeat"}}
+    manifest = dict(handshake["integer_quick_ping"])
+    if variant == "cross-profile":
+        manifest["profile"] = "heartbeat"
+    elif variant == "heartbeat":
+        manifest.update(task="heartbeat", profile="heartbeat")
+    elif variant == "task-only":
+        manifest.pop("profile")
+    elif variant == "profile-only":
+        manifest.pop("task")
+    else:
+        manifest["profile"] = "unknown"
+    malformed = {**handshake, "integer_quick_ping": manifest}
     completed = subprocess.run(
         _program("native"), input=json.dumps(malformed) + "\n", text=True,
         capture_output=True, check=False, timeout=55,
@@ -233,8 +254,12 @@ def test_actual_child_denies_cross_profile_manifest_before_bind(prepared):
     assert not (site.directory / "raw" / "quick_ping").exists()
 
 
-def test_actual_child_one_use_scope_stop_and_cold_receipts(prepared):
+@pytest.mark.parametrize("old_manifest", (False, True))
+def test_actual_child_one_use_scope_stop_and_cold_receipts(prepared, old_manifest):
     site, request, handshake = prepared
+    if old_manifest:
+        manifest = {key: value for key, value in handshake["integer_quick_ping"].items() if key not in {"task", "profile"}}
+        handshake = {**handshake, "integer_quick_ping": manifest}
     target = resolve_integer_quick_ping_target(site, request)
     mode = "native" if os.name == "nt" else "fixture"
     start = _route(site.site_id, "start")
@@ -282,6 +307,17 @@ def test_actual_child_one_use_scope_stop_and_cold_receipts(prepared):
     assert [row[1] for row in read_verified_integer_quick_ping_facts(site, target)] == [
         row["receipt_digest"] for row in view["facts"]
     ]
+
+
+def test_actual_http_stop_between_outer_check_and_owner_admission_is_503(prepared):
+    site, request, handshake = prepared
+    with _child(handshake, mode="start-stop-race") as port:
+        assert _call(
+            port, _route(site.site_id, "start"), method="POST", capability=_CAPABILITY,
+        ) == (503, "no-store", {"detail": "integer Quick Ping runtime is stopping"})
+        assert _call(port, _route(site.site_id, "facts"))[0] == 409
+        assert not (site.directory / "raw" / "quick_ping").exists()
+    assert _state(site, request.task_id) == "ADMITTED"
 
 
 @pytest.mark.parametrize("http_stop", (True, False))
