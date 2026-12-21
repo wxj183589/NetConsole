@@ -54,6 +54,22 @@ export interface IntegerSyslogController {
   stop(): Promise<IntegerSyslogStatus>
 }
 
+export type IntegerHeartbeatScope = IntegerQuickPingScope
+
+export interface IntegerHeartbeatStatus {
+  state: string
+  confirmed_facts: number
+  sealed_receipts: number
+  drain_unconfirmed: boolean
+}
+
+export interface IntegerHeartbeatController {
+  start(): Promise<IntegerHeartbeatStatus>
+  status(): Promise<IntegerHeartbeatStatus>
+  facts(): Promise<{ facts: Array<{ outcome: 'REPLY' | 'TIMEOUT'; rtt_ms: number | null }> }>
+  stop(): Promise<IntegerHeartbeatStatus>
+}
+
 export interface IntegerRuntimeArguments {
   siteRoot: string
   siteId: IntegerRuntimeSiteId
@@ -61,6 +77,7 @@ export interface IntegerRuntimeArguments {
   loggerRoot: string
   quickPingScope?: IntegerQuickPingScope
   syslogScope?: IntegerSyslogScope
+  heartbeatScope?: IntegerHeartbeatScope
   pythonExecutable?: string
 }
 
@@ -90,6 +107,7 @@ export interface IntegerRuntimeRuntime {
   port: number
   quickPing?: IntegerQuickPingController
   syslog?: IntegerSyslogController
+  heartbeat?: IntegerHeartbeatController
   stop(): Promise<void>
 }
 
@@ -100,6 +118,7 @@ export interface IntegerRuntimeLaunchOptions {
   loggerRoot?: string
   quickPingScope?: IntegerQuickPingScope
   syslogScope?: IntegerSyslogScope
+  heartbeatScope?: IntegerHeartbeatScope
   cwd?: string
   rendererOrigin?: string
   spawnImpl?: IntegerRuntimeSpawn
@@ -130,6 +149,7 @@ export interface IntegerRuntimeBrowserWindowOptions {
   loggerRoot: string
   quickPingScope?: IntegerQuickPingScope
   syslogScope?: IntegerSyslogScope
+  heartbeatScope?: IntegerHeartbeatScope
   pythonExecutable: string
   cwd: string
   rendererOrigin?: string

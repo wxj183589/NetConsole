@@ -17,9 +17,7 @@ from netconsole.repositories.v2_integer_foundation import IntegerSite
 from netconsole.repositories.v2_integer_heartbeat_test import (
     HeartbeatClaim, IntegerHeartbeatTestScope, require_heartbeat_test_claim, require_heartbeat_test_history,
 )
-from netconsole.services.ground_unattended.heartbeat_v2 import (
-    capture_windows_test_integer_heartbeat, read_verified_integer_heartbeat_test_facts,
-)
+from netconsole.services.ground_unattended import heartbeat_v2 as native_heartbeat
 
 _API = "/api/v2/integer/heartbeat"
 _START = "x-netconsole-heartbeat-start"
@@ -38,6 +36,7 @@ class IntegerHeartbeatTestApplication:
         )
         require_heartbeat_test_claim(site, scope, HeartbeatClaim.ADMITTED, current_target=True)
         require_heartbeat_test_history(site)
+        native_heartbeat._require_windows_loopback_runner()
         self._site, self._scope, self._launch_id = site, scope, launch_id
         self._stop = Event()
         self._lock, self._child_lock = Lock(), Lock()
@@ -57,7 +56,7 @@ class IntegerHeartbeatTestApplication:
             return self._child is None or self._child.poll() is not None
 
     def _capture(self):
-        return capture_windows_test_integer_heartbeat(
+        return native_heartbeat.capture_windows_test_integer_heartbeat(
             self._site, self._scope, stop_event=self._stop, process_observer=self._observe_child,
         )
 
@@ -136,7 +135,7 @@ class IntegerHeartbeatTestApplication:
                 if self._owner.snapshot().state != "COMPLETED":
                     raise HTTPException(409, "integer Heartbeat Facts are not confirmed", headers=_NO_STORE)
             try:
-                rows = read_verified_integer_heartbeat_test_facts(self._site, self._scope)
+                rows = native_heartbeat.read_verified_integer_heartbeat_test_facts(self._site, self._scope)
             except (OSError, RuntimeError, ValueError, SQLiteError):
                 raise HTTPException(503, "integer Heartbeat Facts verification failed", headers=_NO_STORE) from None
             return {"facts": [{

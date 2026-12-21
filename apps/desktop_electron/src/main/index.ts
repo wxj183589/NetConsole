@@ -345,7 +345,7 @@ async function showDesktopStartupConfigurationError(cause: unknown): Promise<voi
 
 function installIntegerCollectionTestMenu(
   window: BrowserWindow,
-  { quickPing, syslog }: IntegerRuntimeTestSession['runtime'],
+  { quickPing, syslog, heartbeat }: IntegerRuntimeTestSession['runtime'],
 ): void {
   let actionRunning = false
   const show = async (title: string, operation: () => Promise<string>): Promise<void> => {
@@ -392,6 +392,22 @@ function installIntegerCollectionTestMenu(
         { label: '启动 TCP / UDP（仅一次）', click: () => { void show(title, async () => describe(await syslog.start())) } },
         { label: '状态', click: () => { void show(title, async () => describe(await syslog.status())) } },
         { label: '停止并排空', click: () => { void show(title, async () => describe(await syslog.stop())) } },
+      ],
+    })
+  }
+  if (heartbeat) {
+    const title = 'V2 Heartbeat TEST'
+    const describe = (state: Awaited<ReturnType<typeof heartbeat.status>>): string =>
+      `${state.state} · 已确认 Facts ${state.confirmed_facts} · Raw 凭证 ${state.sealed_receipts}${state.drain_unconfirmed ? ' · 排空未确认' : ''}`
+    entries.push({
+      label: 'Heartbeat TEST',
+      submenu: [
+        { label: '启动（仅一次）', click: () => { void show(title, async () => describe(await heartbeat.start())) } },
+        { label: '状态', click: () => { void show(title, async () => describe(await heartbeat.status())) } },
+        { label: '已落地结果', click: () => { void show(title, async () => (await heartbeat.facts()).facts
+          .map((fact) => fact.outcome === 'REPLY' ? `收到回复：${fact.rtt_ms} ms` : '已确认超时')
+          .join('\n')) } },
+        { label: '停止并排空', click: () => { void show(title, async () => describe(await heartbeat.stop())) } },
       ],
     })
   }
@@ -505,10 +521,11 @@ async function startDesktop(): Promise<void> {
       if (!integerRuntimeSession) throw new Error('Integer runtime TEST startup was not admitted')
       const runtime = integerRuntimeSession.runtime
       if ((integerRuntimeStartup.quickPingScope && !runtime.quickPing)
-        || (integerRuntimeStartup.syslogScope && !runtime.syslog)) {
+        || (integerRuntimeStartup.syslogScope && !runtime.syslog)
+        || (integerRuntimeStartup.heartbeatScope && !runtime.heartbeat)) {
         throw new Error('Integer runtime TEST collection controller was not admitted')
       }
-      if (integerRuntimeStartup.quickPingScope || integerRuntimeStartup.syslogScope) {
+      if (integerRuntimeStartup.quickPingScope || integerRuntimeStartup.syslogScope || integerRuntimeStartup.heartbeatScope) {
         installIntegerCollectionTestMenu(integerWindow, runtime)
       }
       return

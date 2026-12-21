@@ -7,6 +7,7 @@ import {
   INTEGER_RUNTIME_FLAG,
   parseIntegerRuntimeArguments,
   runIntegerRuntimeBrowserWindow,
+  type IntegerHeartbeatScope,
   type IntegerQuickPingScope,
   type IntegerSyslogScope,
   type IntegerRuntimeBrowserWindowConstructor,
@@ -26,6 +27,7 @@ interface IntegerRuntimeStartupOptions {
   loggerRoot: string
   quickPingScope?: IntegerQuickPingScope
   syslogScope?: IntegerSyslogScope
+  heartbeatScope?: IntegerHeartbeatScope
   dataRoot: string
 }
 
@@ -55,6 +57,7 @@ export function readIntegerRuntimeTestStartupArguments(
     loggerRoot: requireString(parsed.loggerRoot, '--integer-logger-root'),
     ...(parsed.quickPingScope ? { quickPingScope: parsed.quickPingScope } : {}),
     ...(parsed.syslogScope ? { syslogScope: parsed.syslogScope } : {}),
+    ...(parsed.heartbeatScope ? { heartbeatScope: parsed.heartbeatScope } : {}),
     dataRoot,
   })
 }
@@ -98,6 +101,7 @@ export async function startIntegerRuntimeTestWindow({
     loggerRoot: options.loggerRoot,
     ...(options.quickPingScope ? { quickPingScope: options.quickPingScope } : {}),
     ...(options.syslogScope ? { syslogScope: options.syslogScope } : {}),
+    ...(options.heartbeatScope ? { heartbeatScope: options.heartbeatScope } : {}),
     pythonExecutable,
     cwd,
     ...(existingWindow ? { existingWindow } : {}),

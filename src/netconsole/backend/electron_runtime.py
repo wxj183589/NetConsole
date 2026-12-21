@@ -404,6 +404,11 @@ def _build_integer_runtime(
         raw_quick_ping, site=site, launch_id=raw_scope["launch_id"], session_token=session_token,
     )
 
+    if type(raw_heartbeat) is dict and any(
+        type(other) is dict and raw_heartbeat.get("start_capability") == other.get("start_capability")
+        for other in (raw_syslog, raw_quick_ping)
+    ):
+        raise ValueError("integer Heartbeat requires a distinct TEST start capability")
     heartbeat = None if raw_heartbeat is None else IntegerHeartbeatTestApplication(
         raw_heartbeat, site=site, launch_id=raw_scope["launch_id"], session_token=session_token,
     )
