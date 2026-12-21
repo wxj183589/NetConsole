@@ -1,11 +1,13 @@
 """H2 synthetic checks for the mounted integer TEST owner seam."""
 
-from threading import Event
+from threading import BoundedSemaphore, Event, Thread
 
 import pytest
 
+from netconsole.application.rail_transit import v2_integer_managed_owner as owner_module
 from netconsole.application.rail_transit.v2_integer_managed_owner import (
-    IntegerManagedOwner, IntegerManagedProfile, IntegerManagedTask, IntegerManagedTestManifest,
+    IntegerManagedCapacityFull, IntegerManagedOwner, IntegerManagedProfile, IntegerManagedStartUsed,
+    IntegerManagedTask, IntegerManagedTestManifest,
 )
 
 
@@ -23,13 +25,18 @@ def manifest_raw(monkeypatch):
     }
 
 
-def _manifest(raw):
+def _manifest(
+    raw,
+    *,
+    task=IntegerManagedTask.QUICK_PING,
+    profile=IntegerManagedProfile.QUICK_PING,
+):
     return IntegerManagedTestManifest.from_raw(
         raw,
         launch_id="launch",
         session_token="s" * 32,
-        expected_task=IntegerManagedTask.QUICK_PING,
-        expected_profile=IntegerManagedProfile.QUICK_PING,
+        expected_task=task,
+        expected_profile=profile,
     )
 
 
@@ -103,6 +110,135 @@ def test_shutdown_keeps_unconfirmed_drain_evidence(manifest_raw):
     owner.start(["a" * 48])
     assert not owner.stop_and_join()
     assert owner.snapshot().drain_unconfirmed
+
+
+def test_stop_signal_wins_while_worker_start_is_blocked(manifest_raw, monkeypatch):
+    worker_start_entered = Event()
+    release_worker_start = Event()
+    stopper_entered = Event()
+    stop_called = Event()
+    start_result = []
+    stop_result = []
+
+    class GatedWorker:
+        def __init__(self, *, target, name, daemon):
+            self._thread = Thread(target=target, name=name, daemon=daemon)
+
+        def start(self):
+            worker_start_entered.set()
+            assert release_worker_start.wait(2)
+            self._thread.start()
+
+        def join(self, timeout):
+            self._thread.join(timeout)
+
+        def is_alive(self):
+            return self._thread.is_alive()
+
+    monkeypatch.setattr(owner_module, "Thread", GatedWorker)
+
+    def capture():
+        assert stop_called.is_set()
+        raise RuntimeError("synthetic cancellation")
+
+    owner = IntegerManagedOwner(
+        _manifest(manifest_raw),
+        capture=capture,
+        stop=stop_called.set,
+        child_exit_confirmed=lambda: True,
+        on_completed=lambda _result: None,
+        on_failed=lambda _error: "CANCELLED",
+        thread_name="h2-test-owner",
+    )
+
+    def start_owner():
+        try:
+            start_result.append(owner.start(["a" * 48]))
+        except Exception as error:  # noqa: BLE001 - report the worker thread failure below
+            start_result.append(error)
+
+    def stop_owner():
+        stopper_entered.set()
+        stop_result.append(owner.stop_and_join())
+
+    starter = Thread(target=start_owner)
+    stopper = Thread(target=stop_owner)
+    starter.start()
+    assert worker_start_entered.wait(2)
+    stopper.start()
+    assert stopper_entered.wait(2)
+    try:
+        assert stop_called.wait(2)
+        assert owner.is_shutting_down()
+        assert starter.is_alive()
+    finally:
+        release_worker_start.set()
+        starter.join(2)
+        stopper.join(2)
+
+    assert not starter.is_alive() and not stopper.is_alive()
+    assert start_result and start_result[0].state == "RUNNING"
+    assert stop_result == [True]
+    assert owner.snapshot().state == "CANCELLED"
+
+
+def test_native_process_budget_refusal_preserves_authority_and_releases_on_terminal(manifest_raw):
+    budget = BoundedSemaphore(1)
+    holder_stop = Event()
+    candidate_stop = Event()
+
+    def cancelled_capture(stop_event):
+        assert stop_event.wait(2)
+        raise RuntimeError("synthetic cancellation")
+
+    holder = IntegerManagedOwner(
+        _manifest(manifest_raw),
+        capture=lambda: cancelled_capture(holder_stop),
+        stop=holder_stop.set,
+        child_exit_confirmed=lambda: True,
+        on_completed=lambda _result: None,
+        on_failed=lambda _error: "CANCELLED",
+        thread_name="quick-ping-budget-holder",
+        native_process_budget=budget,
+    )
+    candidate_raw = {
+        **manifest_raw,
+        "task_id": 12,
+        "session_id": 13,
+        "source_id": 14,
+        "generation_id": 15,
+        "device_id": 16,
+        "address_id": 17,
+        "task": "heartbeat",
+        "profile": "heartbeat",
+        "start_capability": "b" * 48,
+    }
+    candidate = IntegerManagedOwner(
+        _manifest(
+            candidate_raw,
+            task=IntegerManagedTask.HEARTBEAT,
+            profile=IntegerManagedProfile.HEARTBEAT,
+        ),
+        capture=lambda: cancelled_capture(candidate_stop),
+        stop=candidate_stop.set,
+        child_exit_confirmed=lambda: True,
+        on_completed=lambda _result: None,
+        on_failed=lambda _error: "CANCELLED",
+        thread_name="heartbeat-budget-candidate",
+        native_process_budget=budget,
+    )
+
+    holder.start(["a" * 48])
+    with pytest.raises(IntegerManagedCapacityFull, match="capacity"):
+        candidate.start(["b" * 48])
+    assert candidate.snapshot().state == "READY"
+
+    assert holder.stop_and_join()
+    candidate.start(["b" * 48])
+    with pytest.raises(IntegerManagedStartUsed):
+        candidate.start(["b" * 48])
+    assert candidate.stop_and_join()
+
 
 def test_implicit_old_manifest_is_only_for_explicitly_approved_quick_ping_mount(manifest_raw):
     raw = {key: value for key, value in manifest_raw.items() if key not in {"task", "profile"}}

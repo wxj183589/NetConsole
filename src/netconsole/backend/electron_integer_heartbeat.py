@@ -10,7 +10,8 @@ from threading import Event, Lock
 from fastapi import FastAPI, HTTPException, Request, Response
 
 from netconsole.application.rail_transit.v2_integer_managed_owner import (
-    IntegerManagedOwner, IntegerManagedOwnerStopping, IntegerManagedProfile, IntegerManagedStartUsed,
+    IntegerManagedCapacityFull, IntegerManagedOwner, IntegerManagedOwnerStopping, IntegerManagedProfile,
+    IntegerManagedStartUsed,
     IntegerManagedTask, IntegerManagedTestManifest, IntegerManagedWorkerNotStarted,
 )
 from netconsole.repositories.v2_integer_foundation import IntegerSite
@@ -112,6 +113,8 @@ class IntegerHeartbeatTestApplication:
                     raise HTTPException(403, "integer Heartbeat start authority required", headers=_NO_STORE) from None
                 except IntegerManagedOwnerStopping:
                     raise HTTPException(503, "integer Heartbeat runtime is stopping", headers=_NO_STORE) from None
+                except IntegerManagedCapacityFull:
+                    raise HTTPException(503, "integer native process capacity is temporarily full", headers=_NO_STORE) from None
                 except IntegerManagedWorkerNotStarted:
                     raise HTTPException(503, "integer Heartbeat worker did not start", headers=_NO_STORE) from None
                 except IntegerManagedStartUsed:
