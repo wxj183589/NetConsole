@@ -15,7 +15,6 @@ import pytest
 from netconsole.services.ground_unattended.integer_syslog_ingress import (
     IntegerSyslogIngress,
     IntegerSyslogIngressState,
-    IntegerSyslogIngressUnavailable,
     IntegerSyslogTransport,
 )
 from netconsole.storage import v2_integer_syslog_test_receipt as receipt_storage
@@ -196,10 +195,9 @@ def test_fsync_failure_never_publishes_or_confirms_integer_syslog_raw(paths, mon
         assert store._index.execute("SELECT sequence FROM integer_syslog_receipt").fetchall() == [(1,)]
         assert paths[0].read_bytes() == first + second
 
-    with _open_store(paths) as (store, _):
-        restarted = _new_ingress(store, [])
-        with pytest.raises(IntegerSyslogIngressUnavailable, match="unconfirmed integer Syslog Raw tail"):
-            restarted.start()
+    with pytest.raises(ValueError, match="unconfirmed integer Syslog Raw tail"):
+        with _open_store(paths) as (store, _):
+            _new_ingress(store, [])
 
 
 _CHILD = r'''
@@ -215,12 +213,36 @@ from netconsole.services.ground_unattended.integer_syslog_ingress import Integer
 from netconsole.storage.v2_integer_syslog_test_receipt import IntegerSyslogTestReceiptStore
 
 raw_path, index_path, port, *encoded = sys.argv[1:]
+action = encoded.pop(0)
 payloads = [base64.b64decode(item) for item in encoded]
+
+def corruption(path):
+    with Path(path).open("r+b", buffering=0) as raw:
+        raw.seek(0)
+        original = raw.read(1)
+        if not original:
+            raise RuntimeError("TEST corruption requires a committed Raw byte")
+        raw.seek(0)
+        raw.write(bytes((original[0] ^ 0xFF,)))
+        raw.flush()
+        os.fsync(raw.fileno())
+
+if action == "corruption":
+    corruption(raw_path)
+    print("CORRUPTED", flush=True)
+    sys.exit(0)
+
 with Path(raw_path).open("r+b", buffering=0) as raw, sqlite3.connect(index_path, check_same_thread=False) as db:
     db.execute("PRAGMA synchronous=FULL")
-    store = IntegerSyslogTestReceiptStore(
-        raw, db, site_id=17, run_id=23, session_id=101, raw_stream_id=202,
-    )
+    try:
+        store = IntegerSyslogTestReceiptStore(
+            raw, db, site_id=17, run_id=23, session_id=101, raw_stream_id=202,
+        )
+    except ValueError:
+        if action == "resume":
+            print("REFUSED", flush=True)
+            sys.exit(0)
+        raise
     done = Event()
     ingress = IntegerSyslogIngress(
         site_id=17, run_id=23, durable=store,
@@ -235,7 +257,10 @@ os._exit(0)
 '''
 
 
-def _run_process_phase(paths, port: int, payload: bytes, transport: str) -> None:
+def _run_process_phase(
+    paths, port: int, payload: bytes, transport: str | None, *,
+    action: str = "append", expected: str = "READY",
+) -> None:
     process = subprocess.Popen(
         [
             sys.executable,
@@ -244,6 +269,7 @@ def _run_process_phase(paths, port: int, payload: bytes, transport: str) -> None
             str(paths[0]),
             str(paths[1]),
             str(port),
+            action,
             base64.b64encode(payload).decode("ascii"),
         ],
         cwd=Path(__file__).resolve().parents[1],
@@ -254,12 +280,13 @@ def _run_process_phase(paths, port: int, payload: bytes, transport: str) -> None
     try:
         assert process.stdout is not None
         ready = process.stdout.readline().strip()
-        assert ready == "READY", process.stderr.read()
-        if transport == "UDP":
-            _send_udp(("127.0.0.1", port), payload)
-        else:
-            _send_tcp(("127.0.0.1", port), payload, octet_counted=True)
+        if ready == "READY":
+            if transport == "UDP":
+                _send_udp(("127.0.0.1", port), payload)
+            elif transport == "TCP":
+                _send_tcp(("127.0.0.1", port), payload, octet_counted=True)
         assert process.wait(timeout=8) == 0, process.stderr.read()
+        assert ready == expected, process.stderr.read()
     finally:
         if process.poll() is None:
             process.kill()
@@ -292,3 +319,28 @@ def test_integer_raw_receipts_continue_across_real_process_restart(paths):
         assert all(row[4:8] == (SITE_ID, RUN_ID, SESSION_ID, RAW_STREAM_ID) for row in rows)
         assert [row[8] for row in rows] == ["UDP", "TCP", "UDP", "TCP"]
     assert paths[0].read_bytes() == first + second + third + fourth
+
+
+def test_real_subprocess_same_size_raw_corruption_refuses_resume_without_mutation(paths):
+    first = b"<189>committed bytes before corruption"
+    second = b"<190>must never be admitted after corruption"
+    port = _free_high_port()
+    _run_process_phase(paths, port, first, "UDP")
+
+    committed = paths[0].read_bytes()
+    with closing(sqlite3.connect(paths[1])) as db:
+        before_rows = db.execute(
+            "SELECT sequence, offset, size, digest FROM integer_syslog_receipt ORDER BY sequence"
+        ).fetchall()
+
+    _run_process_phase(paths, port, b"", None, action="corruption", expected="CORRUPTED")
+    corrupted = paths[0].read_bytes()
+    assert len(corrupted) == len(committed)
+    assert corrupted != committed
+
+    _run_process_phase(paths, port, second, "UDP", action="resume", expected="REFUSED")
+    assert paths[0].read_bytes() == corrupted
+    with closing(sqlite3.connect(paths[1])) as db:
+        assert db.execute(
+            "SELECT sequence, offset, size, digest FROM integer_syslog_receipt ORDER BY sequence"
+        ).fetchall() == before_rows

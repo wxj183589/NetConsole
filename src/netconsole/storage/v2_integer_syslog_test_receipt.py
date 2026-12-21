@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 import hashlib
+import ipaddress
 import os
 import sqlite3
 import stat
@@ -16,6 +17,7 @@ from netconsole.services.ground_unattended.integer_syslog_ingress import (
     IntegerSyslogRawAdmission,
 )
 from netconsole.storage.v2_syslog_test_segment import (
+    _MAX_COUNT,
     _MAX_PAYLOAD,
     _MAX_SEGMENT,
     _require_test,
@@ -57,6 +59,9 @@ class IntegerSyslogTestReceiptStore:
         if any(type(value) is not int or value <= 0 for value in self._identity):
             raise ValueError("integer Syslog TEST scope must use positive integers")
         self._lock = RLock()
+        self._raw_identity: tuple[int, int] | None = None
+        self._confirmed_sequence = 0
+        self._confirmed_end = 0
         self._size()
         with self._transaction():
             index.execute(_SEGMENT_SQL)
@@ -70,6 +75,7 @@ class IntegerSyslogTestReceiptStore:
                 index.execute("INSERT INTO integer_syslog_segment VALUES (1, ?, ?, ?, ?)", self._identity)
             elif tuple(row) != self._identity:
                 raise ValueError("integer Syslog TEST receipt index belongs to another scope")
+            self._confirmed_sequence, self._confirmed_end = self._review_receipt_chain()
 
     @contextmanager
     def _transaction(self) -> Iterator[None]:
@@ -96,7 +102,79 @@ class IntegerSyslogTestReceiptStore:
             raise ValueError("integer Syslog TEST Raw must be a private regular file with one link")
         if not 0 <= opened.st_size <= _MAX_SEGMENT:
             raise ValueError("integer Syslog TEST Raw exceeds the segment budget")
+        identity = (int(opened.st_dev), int(opened.st_ino))
+        if self._raw_identity is None:
+            self._raw_identity = identity
+        elif identity != self._raw_identity:
+            raise ValueError("integer Syslog TEST Raw handle identity changed")
         return opened.st_size
+
+    @staticmethod
+    def _valid_digest(value: object) -> bool:
+        return (
+            type(value) is str
+            and len(value) == hashlib.sha256().digest_size * 2
+            and value == value.lower()
+            and all(char in "0123456789abcdef" for char in value)
+        )
+
+    def _review_receipt_chain(self) -> tuple[int, int]:
+        """Review the bounded committed chain once while its Raw handle is pinned."""
+        raw_size = self._size()
+        rows = self._index.execute(
+            "SELECT sequence, offset, size, digest, site_id, run_id, session_id, raw_stream_id, "
+            "source_ip, source_port, transport, received_ns "
+            "FROM integer_syslog_receipt ORDER BY sequence LIMIT ?",
+            (_MAX_COUNT + 1,),
+        ).fetchall()
+        if len(rows) > _MAX_COUNT:
+            raise ValueError("integer Syslog TEST receipt chain exceeds its bound")
+
+        confirmed_end = 0
+        for expected_sequence, row in enumerate(rows, 1):
+            (
+                sequence, offset, size, digest, site_id, run_id, session_id,
+                raw_stream_id, source_ip, source_port, transport, received_ns,
+            ) = row
+            if (
+                type(sequence) is not int
+                or sequence != expected_sequence
+                or type(offset) is not int
+                or type(size) is not int
+                or offset != confirmed_end
+                or offset < 0
+                or size < 0
+                or size > _MAX_PAYLOAD
+                or offset + size > _MAX_SEGMENT
+                or offset + size > raw_size
+            ):
+                raise ValueError("integer Syslog TEST receipt chain is not ordered and contiguous")
+            if (
+                (site_id, run_id, session_id, raw_stream_id) != self._identity
+                or not self._valid_digest(digest)
+            ):
+                raise ValueError("integer Syslog TEST receipt identity or digest is invalid")
+            try:
+                ipaddress.ip_address(source_ip)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("integer Syslog TEST receipt source identity is invalid") from exc
+            if (
+                type(source_port) is not int
+                or not 1 <= source_port <= 65_535
+                or transport not in {"UDP", "TCP"}
+                or type(received_ns) is not int
+                or received_ns < 0
+            ):
+                raise ValueError("integer Syslog TEST receipt metadata is invalid")
+            self._raw.seek(offset)
+            payload = self._raw.read(size)
+            if len(payload) != size or hashlib.sha256(payload).hexdigest() != digest:
+                raise ValueError("integer Syslog TEST Raw payload digest admission failed")
+            confirmed_end += size
+
+        if self._size() != raw_size or confirmed_end != raw_size:
+            raise ValueError("unconfirmed integer Syslog Raw tail; preserve the TEST evidence")
+        return (len(rows), confirmed_end)
 
     def admit(self, *, site_id: int, run_id: int) -> IntegerSyslogRawAdmission | None:
         if (site_id, run_id) != self._identity[:2]:
@@ -112,13 +190,9 @@ class IntegerSyslogTestReceiptStore:
         ) != self._identity:
             raise ValueError("integer Syslog TEST admission does not match the receipt scope")
         with self._transaction():
-            row = self._index.execute(
-                "SELECT sequence, offset + size FROM integer_syslog_receipt ORDER BY sequence DESC LIMIT 1"
-            ).fetchone()
-            next_sequence, confirmed_end = (1, 0) if row is None else (row[0] + 1, row[1])
-            if self._size() != confirmed_end:
+            if self._size() != self._confirmed_end:
                 raise ValueError("unconfirmed integer Syslog Raw tail; preserve the TEST evidence")
-            return next_sequence
+            return self._confirmed_sequence + 1
 
     def persist(self, envelope: IntegerSyslogEnvelope) -> IntegerSyslogDurableReceipt:
         if type(envelope) is not IntegerSyslogEnvelope or (
@@ -129,37 +203,47 @@ class IntegerSyslogTestReceiptStore:
         ) != self._identity:
             raise ValueError("integer Syslog envelope does not belong to the TEST receipt scope")
         digest = hashlib.sha256(envelope.payload).hexdigest()
-        with self._transaction():
-            prior = self._index.execute(
-                "SELECT sequence, offset, size, digest, site_id, run_id, session_id, raw_stream_id, "
-                "source_ip, source_port, transport, received_ns "
-                "FROM integer_syslog_receipt WHERE sequence=?",
-                (envelope.sequence,),
-            ).fetchone()
-            if prior is not None:
-                if not self._matches(prior, envelope, digest):
-                    raise ValueError("immutable integer Syslog Raw receipt conflict")
-                return self._receipt(envelope, digest)
-            last = self._index.execute(
-                "SELECT sequence, offset + size FROM integer_syslog_receipt ORDER BY sequence DESC LIMIT 1"
-            ).fetchone()
-            expected, confirmed_end = (1, 0) if last is None else (last[0] + 1, last[1])
-            if envelope.sequence != expected:
-                raise ValueError("non-contiguous integer Syslog TEST receipt sequence")
-            if self._size() != confirmed_end:
-                raise ValueError("unconfirmed integer Syslog Raw tail; preserve the TEST evidence")
-            if confirmed_end + len(envelope.payload) > _MAX_SEGMENT or len(envelope.payload) > _MAX_PAYLOAD:
-                raise ValueError("integer Syslog TEST Raw exceeds the segment budget")
-            append_durable_raw(self._raw, confirmed_end=confirmed_end, payload=envelope.payload)
-            self._index.execute(
-                "INSERT INTO integer_syslog_receipt VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
-                (
-                    envelope.sequence, confirmed_end, len(envelope.payload), digest,
-                    envelope.site_id, envelope.run_id, envelope.session_id, envelope.raw_stream_id,
-                    envelope.source_ip, envelope.source_port, envelope.transport.value, envelope.received_ns,
-                ),
-            )
-        return self._receipt(envelope, digest)
+        with self._lock:
+            with self._transaction():
+                if self._size() != self._confirmed_end:
+                    raise ValueError("unconfirmed integer Syslog Raw tail; preserve the TEST evidence")
+                prior = self._index.execute(
+                    "SELECT sequence, offset, size, digest, site_id, run_id, session_id, raw_stream_id, "
+                    "source_ip, source_port, transport, received_ns "
+                    "FROM integer_syslog_receipt WHERE sequence=?",
+                    (envelope.sequence,),
+                ).fetchone()
+                if prior is not None:
+                    if not self._matches(prior, envelope, digest):
+                        raise ValueError("immutable integer Syslog Raw receipt conflict")
+                    return self._receipt(envelope, digest)
+                last = self._index.execute(
+                    "SELECT sequence, offset + size FROM integer_syslog_receipt ORDER BY sequence DESC LIMIT 1"
+                ).fetchone()
+                expected, confirmed_end = (
+                    self._confirmed_sequence + 1,
+                    self._confirmed_end,
+                )
+                if last is not None and last != (self._confirmed_sequence, self._confirmed_end):
+                    raise ValueError("integer Syslog TEST receipt chain changed after admission")
+                if envelope.sequence != expected:
+                    raise ValueError("non-contiguous integer Syslog TEST receipt sequence")
+                if self._size() != confirmed_end:
+                    raise ValueError("unconfirmed integer Syslog Raw tail; preserve the TEST evidence")
+                if confirmed_end + len(envelope.payload) > _MAX_SEGMENT or len(envelope.payload) > _MAX_PAYLOAD:
+                    raise ValueError("integer Syslog TEST Raw exceeds the segment budget")
+                append_durable_raw(self._raw, confirmed_end=confirmed_end, payload=envelope.payload)
+                self._index.execute(
+                    "INSERT INTO integer_syslog_receipt VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (
+                        envelope.sequence, confirmed_end, len(envelope.payload), digest,
+                        envelope.site_id, envelope.run_id, envelope.session_id, envelope.raw_stream_id,
+                        envelope.source_ip, envelope.source_port, envelope.transport.value, envelope.received_ns,
+                    ),
+                )
+            self._confirmed_sequence = envelope.sequence
+            self._confirmed_end = confirmed_end + len(envelope.payload)
+            return self._receipt(envelope, digest)
 
     def _matches(self, row: tuple, envelope: IntegerSyslogEnvelope, digest: str) -> bool:
         sequence, offset, size, stored_digest, *scope = row
