@@ -401,6 +401,14 @@ def _build_integer_runtime(
         raw_quick_ping, site=site, launch_id=raw_scope["launch_id"], session_token=session_token,
     )
 
+    def signal_collection_shutdown() -> None:
+        # Signal both before either joined wait, including the stdin control
+        # path. No disk work, task join, or socket teardown in this phase.
+        if syslog is not None:
+            syslog.request_shutdown()
+        if quick_ping is not None:
+            quick_ping.request_shutdown()
+
     @asynccontextmanager
     async def collection_lifespan(app: FastAPI):
         async with AsyncExitStack() as stack:
@@ -408,7 +416,12 @@ def _build_integer_runtime(
                 await stack.enter_async_context(syslog.lifespan(app))
             if quick_ping is not None:
                 await stack.enter_async_context(quick_ping.lifespan(app))
-            yield
+            try:
+                yield
+            finally:
+                # SIGTERM or stdin EOF also use this path. ExitStack drains
+                # both owners even when an earlier wait is unconfirmed.
+                signal_collection_shutdown()
 
     app = FastAPI(
         docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False,
@@ -418,6 +431,8 @@ def _build_integer_runtime(
         syslog.register(app)
     if quick_ping is not None:
         quick_ping.register(app)
+    if syslog is not None or quick_ping is not None:
+        app.state.signal_integer_collection_shutdown = signal_collection_shutdown
     app.add_middleware(DesktopSessionMiddleware, token=session_token)
     if renderer_origin:
         app.add_middleware(
@@ -943,6 +958,9 @@ def _begin_runtime_shutdown(app: FastAPI, output: TextIO) -> None:
     """Close task admission before uvicorn starts lifespan teardown."""
     app.state.shutdown_requested_at = perf_counter()
     app.state.accepting_work = False
+    signal_collection = getattr(app.state, "signal_integer_collection_shutdown", None)
+    if callable(signal_collection):
+        signal_collection()
     begin_shutdown = getattr(app.state, "task_service", None)
     begin_shutdown = getattr(begin_shutdown, "begin_shutdown", None)
     snapshot = begin_shutdown() if callable(begin_shutdown) else {}

@@ -9,7 +9,7 @@ from pathlib import Path
 import re
 from secrets import compare_digest
 import sqlite3
-from threading import Lock
+from threading import Event, Lock
 
 from fastapi import FastAPI, HTTPException, Request, Response
 
@@ -47,6 +47,7 @@ class IntegerSyslogTestApplication:
         self._run, self._session, self._stream = (decode_id(raw[k]) for k in ("run_id", "session_id", "stream_id"))
         self._capability: str | None = raw["start_capability"]
         self._lock = Lock()
+        self._shutting_down = Event()
         self._session_owner: IntegerSyslogRuntimeSession | None = None
         self._resources: ExitStack | None = None
         self._terminal_count = 0
@@ -77,9 +78,8 @@ class IntegerSyslogTestApplication:
             **({"observed_loss": loss} if loss else {}),
         }
 
-    @staticmethod
-    def _ensure_accepting(app: FastAPI) -> None:
-        if getattr(app.state, "accepting_work", True) is False:
+    def _ensure_accepting(self, app: FastAPI) -> None:
+        if self._shutting_down.is_set() or getattr(app.state, "accepting_work", True) is False:
             raise HTTPException(503, "integer Syslog runtime is stopping", headers=_NO_STORE)
 
     def _open_and_start(self) -> None:
@@ -105,9 +105,17 @@ class IntegerSyslogTestApplication:
             owner = IntegerSyslogRuntimeSession(site_id=self._site_id, run_id=self._run, durable=durable)
             self._session_owner = owner
             self._resources = pending.pop_all()
+            if self._shutting_down.is_set():
+                owner.request_shutdown()
             owner.start(port=0)
         finally:
             pending.close()
+
+    def request_shutdown(self) -> None:
+        self._shutting_down.set()
+        owner = self._session_owner
+        if owner is not None:
+            owner.request_shutdown()
 
     def close(self) -> None:
         with self._lock:

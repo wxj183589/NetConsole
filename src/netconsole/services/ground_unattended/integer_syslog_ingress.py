@@ -223,6 +223,7 @@ class IntegerSyslogIngress:
         self._durable = durable
         self._publish = publish
         self._stop = Event()
+        self._shutdown_requested = Event()
         self._lock = Lock()
         self._lifecycle_lock = Lock()
         # One in-flight frame per existing socket worker. There is no secondary
@@ -326,6 +327,9 @@ class IntegerSyslogIngress:
                 if any(worker.is_alive() for worker in self._workers):
                     raise RuntimeError("integer Syslog ingress is already running")
                 self._stop.clear()
+                if self._shutdown_requested.is_set():
+                    self._stop.set()
+                    raise IntegerSyslogIngressUnavailable("integer Syslog owner shutdown requested")
             listeners: BoundSyslogListeners | None = None
             try:
                 listeners = bind_syslog_listeners(
@@ -342,6 +346,8 @@ class IntegerSyslogIngress:
                     self._fail_closed(reason)
                     raise IntegerSyslogIngressUnavailable(reason)
                 admission = self._admit()
+                if self._shutdown_requested.is_set():
+                    raise IntegerSyslogIngressUnavailable("integer Syslog owner shutdown requested")
             except IntegerSyslogIngressUnavailable:
                 if listeners is not None:
                     self._close_listeners(listeners)
@@ -377,7 +383,6 @@ class IntegerSyslogIngress:
             with self._lock:
                 self._listeners = listeners
                 self._admission = admission
-                self._stop.clear()
                 self._socket = listeners.udp
                 self._workers = workers
                 self._thread = udp_thread
@@ -397,6 +402,11 @@ class IntegerSyslogIngress:
                 self._fail_closed(reason)
                 raise IntegerSyslogIngressUnavailable(reason)
             return str(address[0]), int(address[1])
+
+    def request_shutdown(self) -> None:
+        """Permanently close this owner's admission without joining workers."""
+        self._shutdown_requested.set()
+        self._stop.set()
 
     def stop(self, *, timeout: float = 2.0) -> bool:
         with self._lifecycle_lock:

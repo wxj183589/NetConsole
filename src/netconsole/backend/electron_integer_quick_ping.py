@@ -8,7 +8,7 @@ import os
 import re
 from secrets import compare_digest
 from sqlite3 import Error as SQLiteError
-from threading import Lock, Thread
+from threading import Event, Lock, Thread
 
 from fastapi import FastAPI, HTTPException, Request, Response
 
@@ -51,6 +51,7 @@ class IntegerQuickPingTestApplication:
         self._launch_id = launch_id
         self._authority: str | None = raw["start_capability"]
         self._lock = Lock()
+        self._shutting_down = Event()
         self._worker: Thread | None = None
         self._state = "READY"
         self._samples = 0
@@ -97,13 +98,17 @@ class IntegerQuickPingTestApplication:
                 self._samples = len(outcome.samples)
                 self._receipts = len(outcome.replay.receipts)
 
+    def request_shutdown(self) -> None:
+        self._shutting_down.set()
+        self._owner.stop()
+
     def _stop_and_join(self) -> bool:
+        self.request_shutdown()
         with self._lock:
             self._authority = None
             worker = self._worker
             if self._state == "READY":
                 self._state = "STOPPED"
-        self._owner.stop()
         if worker is not None:
             worker.join(_DRAIN_SECONDS)
         drained = (worker is None or not worker.is_alive()) and self._owner.child_exit_confirmed()
@@ -112,9 +117,8 @@ class IntegerQuickPingTestApplication:
                 self._drain_unconfirmed = True
         return drained
 
-    @staticmethod
-    def _check_accepting(app: FastAPI) -> None:
-        if getattr(app.state, "accepting_work", True) is False:
+    def _check_accepting(self, app: FastAPI) -> None:
+        if self._shutting_down.is_set() or getattr(app.state, "accepting_work", True) is False:
             raise HTTPException(503, "integer Quick Ping runtime is stopping", headers=_NO_STORE)
 
     def register(self, app: FastAPI) -> None:

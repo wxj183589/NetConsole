@@ -101,6 +101,9 @@ class IntegerSyslogRuntimeSession:
             self._durable.replay_facts()
             return self._ingress.start(host="127.0.0.1", port=port)
 
+    def request_shutdown(self) -> None:
+        self._ingress.request_shutdown()
+
     def stop(self, *, timeout: float = 2.0) -> bool:
         with self._lock:
             return self._ingress.stop(timeout=timeout)

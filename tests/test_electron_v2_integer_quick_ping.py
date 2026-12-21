@@ -5,6 +5,7 @@ from http.client import HTTPConnection
 import json
 import os
 from queue import Queue
+import socket
 import subprocess
 import sys
 from threading import Thread
@@ -39,12 +40,36 @@ def fixture_runner(*, target, persist_timed_output, stop_event, **_options):
     assert target == "127.0.0.1"
     for frame in (b"first test frame\n", b"second test frame\n", b"third test frame\n"):
         persist_timed_output(frame, "2026-01-01T00:00:00.000+00:00", 100)
-        if mode == "cancel":
+        if mode in ("cancel", "dual"):
             assert stop_event.wait(4.0)
             return
         yield SimpleNamespace(target=target)
 
 quick_ping.run_fping_v5_json = fixture_runner
+if mode == "dual":
+    from threading import Event
+    from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingTestApplication
+    from netconsole.backend.electron_integer_syslog import IntegerSyslogTestApplication
+    ping_signal, syslog_signal = Event(), Event()
+
+    def mark_signal(owner, marker):
+        original = owner.request_shutdown
+        def checked(self):
+            original(self)
+            marker.set()
+        owner.request_shutdown = checked
+
+    def check_before_join(owner, method):
+        original = getattr(owner, method)
+        def checked(self):
+            assert ping_signal.is_set() and syslog_signal.is_set()
+            return original(self)
+        setattr(owner, method, checked)
+
+    mark_signal(IntegerQuickPingTestApplication, ping_signal)
+    mark_signal(IntegerSyslogTestApplication, syslog_signal)
+    check_before_join(IntegerQuickPingTestApplication, "_stop_and_join")
+    check_before_join(IntegerSyslogTestApplication, "close")
 raise SystemExit(main())
 '''
 
@@ -95,10 +120,10 @@ def _program(mode):
     return [sys.executable, "-c", _TEST_CHILD, mode, *_ARGS]
 
 
-def _call(port, path, *, method="GET", token=_SESSION, capability=None):
+def _call(port, path, *, method="GET", token=_SESSION, capability=None, start_header="x-netconsole-quick-ping-start"):
     headers = {"x-netconsole-session": token} if token else {}
     if capability is not None:
-        headers["x-netconsole-quick-ping-start"] = capability
+        headers[start_header] = capability
     with closing(HTTPConnection("127.0.0.1", port, timeout=16)) as conn:
         conn.request(method, path, headers=headers)
         response = conn.getresponse()
@@ -238,3 +263,36 @@ def test_actual_child_cancels_and_joins_incomplete_claim(prepared, http_stop):
     assert raw.read_bytes() == b"first test frame\n"
     with pytest.raises(PermissionError, match="required TEST state"):
         IntegerQuickPingRawStore.read_sealed(site, target)
+
+
+def test_dual_opted_in_child_signals_both_before_joining_either(prepared):
+    site, request, handshake = prepared
+    syslog_cap = "c" * 48
+    handshake["integer_syslog"] = {
+        "site_id": site.site_id, "launch_id": _LAUNCH, "run_id": 19,
+        "session_id": 20, "stream_id": 21, "start_capability": syslog_cap,
+    }
+    seed = b"<189>dual-owner isolated Syslog frame"
+    syslog_prefix = "/api/v2/integer/syslog"
+    query = f"?site_id={site.site_id}&launch_id={_LAUNCH}"
+    with _child(handshake, mode="dual") as port:
+        code, _, state = _call(
+            port, syslog_prefix + "/start" + query, method="POST", capability=syslog_cap,
+            start_header="x-netconsole-syslog-start",
+        )
+        assert code == 200 and state["state"] == "RUNNING"
+        address = ("127.0.0.1", state["port"])
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            assert sender.sendto(seed, address) == len(seed)
+        _wait_for(lambda: _call(port, syslog_prefix + "/status" + query)[2]["confirmed_facts"] == 1)
+        assert _call(port, _route(site.site_id, "start"), method="POST", capability=_CAPABILITY)[0] == 202
+        ping_raw = _wait_for(lambda: next((site.directory / "raw" / "quick_ping").glob("*/capture.raw"), None))
+        _wait_for(lambda: ping_raw.read_bytes() == b"first test frame\n")
+    # The subprocess fixture checks signal ordering before either bounded join.
+    # Both accepted prefixes survive genuine Electron control-stream shutdown.
+    assert _state(site, request.task_id) == TEST_CANCELLED
+    assert ping_raw.read_bytes() == b"first test frame\n"
+    assert (site.directory / "integer-syslog" / "19" / "integer-syslog.raw").read_bytes() == seed
+    for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
+        with socket.socket(socket.AF_INET, kind) as probe:
+            probe.bind(address)
