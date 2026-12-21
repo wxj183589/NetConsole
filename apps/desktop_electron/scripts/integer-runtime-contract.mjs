@@ -11,6 +11,9 @@ const INTEGER_RUNTIME_PYTHON_MODULE = 'netconsole.backend.electron_runtime'
 const INTEGER_RUNTIME_LAUNCH_ARGUMENT = '--v2-integer-runtime'
 const INTEGER_RUNTIME_READY_PATH = '/api/v2/integer/ready'
 const INTEGER_RUNTIME_HEALTH_PATH = '/api/v2/integer/health'
+const SYSLOG_PATH = '/api/v2/integer/syslog'
+const SYSLOG_IDS = ['run_id', 'session_id', 'stream_id']
+const SYSLOG_STATES = new Set(['READY', 'RUNNING', 'PARTIAL', 'STOPPED', 'UNAVAILABLE'])
 const QUICK_PING_PATH = '/api/v2/integer/quick-ping'
 const QUICK_PING_IDS = ['task_id', 'session_id', 'source_id', 'generation_id', 'device_id', 'address_id']
 const QUICK_PING_STATES = new Set(['READY', 'RUNNING', 'STOPPED', 'COMPLETED', 'CANCELLED', 'FAILED', 'FAILED_UNCONFIRMED'])
@@ -56,7 +59,9 @@ export function buildIntegerRuntimeLauncherArguments({ port = 0, rendererOrigin 
   return arguments_
 }
 
-export function buildIntegerRuntimeHandshake({ sessionToken, integerSite, quickPingScope, quickPingCapability } = {}) {
+export function buildIntegerRuntimeHandshake({
+  sessionToken, integerSite, quickPingScope, quickPingCapability, syslogScope, syslogCapability,
+} = {}) {
   validateSessionToken(sessionToken)
   const scope = validateIntegerSite(integerSite)
   const handshake = { session_token: sessionToken, integer_site: scope }
@@ -71,6 +76,18 @@ export function buildIntegerRuntimeHandshake({ sessionToken, integerSite, quickP
     })
   } else if (quickPingCapability !== undefined) {
     throw new TypeError('Integer runtime Quick Ping authority requires an explicit TEST scope')
+  }
+  if (syslogScope !== undefined) {
+    const syslog = validateSyslogScope(syslogScope)
+    if (typeof syslogCapability !== 'string' || !/^[a-f0-9]{64}$/u.test(syslogCapability)
+      || syslogCapability === sessionToken || syslogCapability === quickPingCapability) {
+      throw new TypeError('Integer runtime Syslog requires distinct trusted start authority')
+    }
+    handshake.integer_syslog = Object.freeze({
+      ...syslog, site_id: scope.site_id, launch_id: scope.launch_id, start_capability: syslogCapability,
+    })
+  } else if (syslogCapability !== undefined) {
+    throw new TypeError('Integer runtime Syslog authority requires an explicit TEST scope')
   }
   return Object.freeze(handshake)
 }
@@ -191,6 +208,58 @@ function validateQuickPingScope(value) {
   return Object.freeze(scope)
 }
 
+function validateSyslogScope(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)
+    || Object.keys(value).length !== SYSLOG_IDS.length || SYSLOG_IDS.some((key) => !Object.hasOwn(value, key))) {
+    throw new TypeError('Integer runtime Syslog requires the exact integer TEST run, session and stream')
+  }
+  const scope = {}
+  for (const key of SYSLOG_IDS) {
+    validateIntegerWireId(value[key])
+    scope[key] = value[key]
+  }
+  return Object.freeze(scope)
+}
+
+function makeSyslogController({ baseUrl, sessionToken, scope, capability, fetchImpl, child, transport }) {
+  let used = false
+  async function call(action, method, startCapability) {
+    if (!isChildAlive(child) || transport.stopPromise) throw new Error('Integer runtime Syslog owner is closing')
+    const url = new URL(`${SYSLOG_PATH}/${action}`, baseUrl)
+    url.searchParams.set('site_id', String(scope.site_id))
+    url.searchParams.set('launch_id', scope.launch_id)
+    const operation = createOperationSignal(undefined, INTEGER_RUNTIME_MAX_TIMEOUT_MS)
+    try {
+      const payload = await requestJson(fetchImpl, url, sessionToken, operation.signal, {
+        method,
+        ...(startCapability ? { extraHeaders: { 'x-netconsole-syslog-start': startCapability } } : {}),
+      })
+      if (!SYSLOG_STATES.has(payload?.state)
+        || (['RUNNING', 'PARTIAL'].includes(payload.state) ? !isValidPort(payload.port) : payload.port !== null)
+        || !Number.isInteger(payload.confirmed_facts) || payload.confirmed_facts < 0 || payload.confirmed_facts > 256
+        || (payload.observed_loss !== undefined && (!payload.observed_loss || typeof payload.observed_loss !== 'object'
+          || Array.isArray(payload.observed_loss)))) {
+        throw new Error('Integer runtime Syslog status response is invalid')
+      }
+      return Object.freeze({
+        state: payload.state, port: payload.port, confirmed_facts: payload.confirmed_facts,
+        observed_loss: Boolean(payload.observed_loss && Object.keys(payload.observed_loss).length),
+      })
+    } finally {
+      operation.dispose()
+    }
+  }
+  return Object.freeze({
+    start: () => {
+      if (used) return Promise.reject(new Error('Integer runtime Syslog start is one-use'))
+      used = true
+      return call('start', 'POST', capability)
+    },
+    status: () => call('status', 'GET'),
+    stop: () => call('stop', 'POST'),
+  })
+}
+
 function makeQuickPingController({ baseUrl, sessionToken, scope, capability, fetchImpl, timeoutMs, child, transport }) {
   let used = false
   async function call(action, method = 'GET', expectedStatus = 200, startCapability) {
@@ -242,6 +311,7 @@ export async function launchIntegerRuntime({
   integerSite,
   loggerRoot,
   quickPingScope,
+  syslogScope,
   cwd,
   rendererOrigin,
   spawnImpl = spawnChild,
@@ -261,10 +331,12 @@ export async function launchIntegerRuntime({
     loggerRoot: roots.logger.path,
   })
   const capability = quickPingScope === undefined ? undefined : randomBytes(32).toString('hex')
+  const syslogCapability = syslogScope === undefined ? undefined : randomBytes(32).toString('hex')
   const handshake = buildIntegerRuntimeHandshake({
     sessionToken, integerSite: authorizedScope, quickPingScope, quickPingCapability: capability,
+    syslogScope, syslogCapability,
   })
-  if (capability !== undefined) environment.NETCONSOLE_STORAGE_MODE = 'isolated_test'
+  if (capability !== undefined || syslogCapability !== undefined) environment.NETCONSOLE_STORAGE_MODE = 'isolated_test'
   if (typeof spawnImpl !== 'function') throw new TypeError('Integer runtime spawn implementation is required')
 
   const child = spawnImpl(
@@ -300,6 +372,9 @@ export async function launchIntegerRuntime({
       baseUrl,
       port: listening.port,
       stop: () => stopIntegerRuntime({ child, transport }),
+      ...(syslogCapability === undefined ? {} : { syslog: makeSyslogController({
+        baseUrl, sessionToken, scope: authorizedScope, capability: syslogCapability, fetchImpl, child, transport,
+      }) }),
       ...(capability === undefined ? {} : { quickPing: makeQuickPingController({
         baseUrl, sessionToken, scope: authorizedScope, capability, fetchImpl,
         timeoutMs: INTEGER_RUNTIME_MAX_TIMEOUT_MS, child, transport,
