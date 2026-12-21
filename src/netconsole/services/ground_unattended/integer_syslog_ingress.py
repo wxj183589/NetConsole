@@ -15,16 +15,24 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from threading import Event, Lock, Thread
-from time import time_ns
+from time import monotonic, time_ns
 from typing import Protocol
 
 from netconsole.core.v2_integer_identity import require_id
+from netconsole.services.local_network_services.protocols import TcpServer
+from netconsole.services.local_network_services.syslog_listener_config import (
+    BoundSyslogListeners,
+    SyslogListenerConfig,
+    bind_syslog_listeners,
+)
 from netconsole.services.ground_unattended.syslog_udp_transport import (
     UDP_MAX_PAYLOAD,
     run_udp_receive_loop,
 )
 
 _LOOPBACK_HOST = "127.0.0.1"
+_DYNAMIC_PORT_MIN = 49_152
+_DYNAMIC_PORT_RANGE = 16_384
 _RECEIVE_TIMEOUT_SECONDS = 0.1
 
 
@@ -35,6 +43,7 @@ class IntegerSyslogIngressUnavailable(RuntimeError):
 class IntegerSyslogIngressState(str, Enum):
     READY = "READY"
     RUNNING = "RUNNING"
+    PARTIAL = "PARTIAL"
     STOPPED = "STOPPED"
     UNAVAILABLE = "UNAVAILABLE"
 
@@ -42,6 +51,13 @@ class IntegerSyslogIngressState(str, Enum):
 class IntegerSyslogTransport(str, Enum):
     UDP = "UDP"
     TCP = "TCP"
+
+
+class _NoWaitThreadGroup:
+    """Prevent socketserver close from turning the bounded drain unbounded."""
+
+    def join(self) -> None:
+        return
 
 
 def _positive_integer(value: object, field: str) -> int:
@@ -202,8 +218,10 @@ class IntegerSyslogIngress:
         self._stop = Event()
         self._lock = Lock()
         self._lifecycle_lock = Lock()
+        self._listeners: BoundSyslogListeners | None = None
         self._socket: socket.socket | None = None
         self._thread: Thread | None = None
+        self._workers: list[Thread] = []
         self._admission: IntegerSyslogRawAdmission | None = None
         self._sequence = 0
         self._state = (
@@ -228,62 +246,164 @@ class IntegerSyslogIngress:
             return self._last_error
 
     @property
+    def availability(self) -> str:
+        with self._lock:
+            if self._listeners is not None:
+                return self._listeners.availability
+            return (
+                "unavailable"
+                if self._state is IntegerSyslogIngressState.UNAVAILABLE
+                else "stopped"
+            )
+
+    @property
+    def bind_errors(self) -> dict[str, int | None]:
+        with self._lock:
+            return {} if self._listeners is None else dict(self._listeners.bind_errors)
+
+    @property
     def address(self) -> tuple[str, int] | None:
         with self._lock:
-            return None if self._socket is None else self._socket.getsockname()
+            if self._listeners is None:
+                return None
+            if self._listeners.udp is not None:
+                return self._listeners.udp.getsockname()
+            if self._listeners.tcp is not None:
+                return self._listeners.tcp.server_address
+            return None
+
+    @property
+    def tcp_address(self) -> tuple[str, int] | None:
+        with self._lock:
+            return (
+                None
+                if self._listeners is None or self._listeners.tcp is None
+                else self._listeners.tcp.server_address
+            )
+
+    @property
+    def udp_address(self) -> tuple[str, int] | None:
+        with self._lock:
+            return (
+                None
+                if self._listeners is None or self._listeners.udp is None
+                else self._listeners.udp.getsockname()
+            )
 
     def start(self, *, host: str = _LOOPBACK_HOST, port: int = 0) -> tuple[str, int]:
         self._validate_listener(host, port)
+        actual_port = self._resolve_port(port)
+        config = SyslogListenerConfig(
+            address=host,
+            port=actual_port,
+            tcp_enabled=True,
+            udp_enabled=True,
+        )
         with self._lifecycle_lock:
             with self._lock:
-                if self._thread is not None and self._thread.is_alive():
+                if any(worker.is_alive() for worker in self._workers):
                     raise RuntimeError("integer Syslog ingress is already running")
-            sock: socket.socket | None = None
+                self._stop.clear()
+            listeners: BoundSyslogListeners | None = None
             try:
-                sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                sock.settimeout(_RECEIVE_TIMEOUT_SECONDS)
-                sock.bind((host, port))
+                listeners = bind_syslog_listeners(
+                    config,
+                    stop_requested=self._stop,
+                    submit=self._submit_frame,
+                    report_rejection=self._report_rejection,
+                )
+                if listeners.tcp is not None:
+                    # Keep this isolated owner bounded without changing shared framing.
+                    listeners.tcp.request_timeout = _RECEIVE_TIMEOUT_SECONDS
+                if listeners.tcp is None and listeners.udp is None:
+                    reason = self._listener_unavailable_reason(listeners)
+                    self._fail_closed(reason)
+                    raise IntegerSyslogIngressUnavailable(reason)
                 admission = self._admit()
             except IntegerSyslogIngressUnavailable:
-                if sock is not None:
-                    sock.close()
+                if listeners is not None:
+                    self._close_listeners(listeners)
                 raise
-            except OSError as exc:
-                if sock is not None:
-                    sock.close()
-                self._fail_closed(f"UDP loopback bind failed: {exc.__class__.__name__}: {exc}")
-                raise IntegerSyslogIngressUnavailable(
-                    self.last_error or "UDP loopback bind failed"
-                ) from exc
+            except Exception as exc:  # noqa: BLE001 - listener startup fails closed
+                if listeners is not None:
+                    self._close_listeners(listeners)
+                reason = f"INTEGER_SYSLOG_LISTENER_START_FAILED: {exc.__class__.__name__}: {exc}"
+                self._fail_closed(reason)
+                raise IntegerSyslogIngressUnavailable(reason) from exc
+            udp_thread = (
+                Thread(
+                    target=self._receive,
+                    args=(listeners.udp,),
+                    name="ground-integer-syslog-udp",
+                    daemon=True,
+                )
+                if listeners.udp is not None
+                else None
+            )
+            tcp_thread = (
+                Thread(
+                    target=self._serve_tcp,
+                    args=(listeners.tcp,),
+                    name="ground-integer-syslog-tcp",
+                    daemon=True,
+                )
+                if listeners.tcp is not None
+                else None
+            )
+            workers = [thread for thread in (udp_thread, tcp_thread) if thread is not None]
+            partial_error = self._partial_listener_reason(listeners)
             with self._lock:
+                self._listeners = listeners
                 self._admission = admission
                 self._stop.clear()
-                self._socket = sock
-                self._state = IntegerSyslogIngressState.RUNNING
-                self._last_error = None
-                self._thread = Thread(
-                    target=self._receive, name="ground-integer-syslog-udp", daemon=True
+                self._socket = listeners.udp
+                self._workers = workers
+                self._thread = udp_thread
+                self._state = (
+                    IntegerSyslogIngressState.PARTIAL
+                    if listeners.availability == "partial"
+                    else IntegerSyslogIngressState.RUNNING
                 )
-                self._thread.start()
-                return (str(sock.getsockname()[0]), int(sock.getsockname()[1]))
+                self._last_error = partial_error
+            for worker in workers:
+                worker.start()
+            address = self.address
+            if address is None:
+                self.stop(timeout=0)
+                reason = "INTEGER_SYSLOG_LISTENER_START_FAILED: no listener address"
+                self._fail_closed(reason)
+                raise IntegerSyslogIngressUnavailable(reason)
+            return str(address[0]), int(address[1])
 
     def stop(self, *, timeout: float = 2.0) -> bool:
         with self._lifecycle_lock:
+            deadline = monotonic() + max(0.0, float(timeout))
             self._stop.set()
             with self._lock:
-                thread = self._thread
-                sock = self._socket
+                listeners = self._listeners
+                workers = list(self._workers)
                 self._admission = None
-            if thread is not None:
-                thread.join(timeout=max(0.0, float(timeout)))
-            stopped = thread is None or not thread.is_alive()
-            if stopped and sock is not None:
-                sock.close()
-                with self._lock:
-                    if self._socket is sock:
-                        self._socket = None
-                        if self._state is IntegerSyslogIngressState.RUNNING:
-                            self._state = IntegerSyslogIngressState.STOPPED
+            handler_threads: tuple[Thread, ...] = ()
+            if listeners is not None:
+                handler_threads = self._close_listeners(listeners)
+            drain_threads = workers + list(handler_threads)
+            for worker in drain_threads:
+                worker.join(timeout=max(0.0, deadline - monotonic()))
+            stopped = all(not worker.is_alive() for worker in drain_threads)
+            with self._lock:
+                if self._listeners is listeners:
+                    self._listeners = None
+                    self._socket = None
+                self._workers = [worker for worker in drain_threads if worker.is_alive()]
+                self._thread = self._workers[0] if self._workers else None
+                if stopped and self._state in {
+                    IntegerSyslogIngressState.RUNNING,
+                    IntegerSyslogIngressState.PARTIAL,
+                }:
+                    self._state = IntegerSyslogIngressState.STOPPED
+                elif not stopped:
+                    self._state = IntegerSyslogIngressState.UNAVAILABLE
+                    self._last_error = "INTEGER_SYSLOG_STOP_DRAIN_PENDING"
             return stopped
 
     close = stop
@@ -306,10 +426,49 @@ class IntegerSyslogIngress:
             address = ipaddress.ip_address(host)
         except ValueError as exc:
             raise ValueError("host must be an IPv4 loopback address") from exc
-        if address.version != 4 or not address.is_loopback:
-            raise ValueError("host must be an IPv4 loopback address")
-        if type(port) is not int or not 0 <= port <= 65_535:
-            raise ValueError("port must be an integer in 0..65535")
+        if address.version != 4 or str(address) != _LOOPBACK_HOST:
+            raise ValueError("host must be 127.0.0.1")
+        if type(port) is not int or not (port == 0 or 1_024 <= port <= 65_535):
+            raise ValueError("port must be 0 or a high integer port")
+
+    @staticmethod
+    def _resolve_port(port: int) -> int:
+        if port:
+            return port
+        return _DYNAMIC_PORT_MIN + (time_ns() % _DYNAMIC_PORT_RANGE)
+
+    @staticmethod
+    def _partial_listener_reason(listeners: BoundSyslogListeners) -> str | None:
+        if listeners.availability != "partial":
+            return None
+        details = ", ".join(
+            f"{transport} errno={errno if errno is not None else 'unknown'}"
+            for transport, errno in sorted(listeners.bind_errors.items())
+        )
+        return f"INTEGER_SYSLOG_LISTENER_PARTIAL: {details}"
+
+    @classmethod
+    def _listener_unavailable_reason(cls, listeners: BoundSyslogListeners) -> str:
+        return cls._partial_listener_reason(listeners) or "INTEGER_SYSLOG_LISTENER_UNAVAILABLE"
+
+    @staticmethod
+    def _close_listeners(listeners: BoundSyslogListeners) -> tuple[Thread, ...]:
+        handler_threads: tuple[Thread, ...] = ()
+        if listeners.tcp is not None:
+            for client in tuple(getattr(listeners.tcp, "_clients", ())):
+                try:
+                    client.settimeout(_RECEIVE_TIMEOUT_SECONDS)
+                except OSError:
+                    pass
+            active_threads = getattr(listeners.tcp, "_threads", ())
+            if isinstance(active_threads, list):
+                handler_threads = tuple(
+                    thread for thread in active_threads if isinstance(thread, Thread)
+                )
+            listeners.tcp._threads = _NoWaitThreadGroup()
+            listeners.tcp.block_on_close = False
+        listeners.close()
+        return handler_threads
 
     def _admit(self) -> IntegerSyslogRawAdmission:
         if not self._has_supported_handoff():
@@ -334,11 +493,39 @@ class IntegerSyslogIngress:
             raise IntegerSyslogIngressUnavailable(reason)
         return admission
 
-    def _receive(self) -> None:
-        sock = self._socket
+    def _receive(self, sock: socket.socket | None = None) -> None:
+        sock = sock or self._socket
         if sock is None:
             return
         run_udp_receive_loop(sock, self._stop, self._on_datagram, self._on_socket_error)
+
+    def _serve_tcp(self, server: TcpServer | None) -> None:
+        if server is None:
+            return
+        server.timeout = _RECEIVE_TIMEOUT_SECONDS
+        while not self._stop.is_set():
+            try:
+                server.handle_request()
+            except OSError as exc:
+                if not self._stop.is_set():
+                    self._fail_closed(
+                        f"INTEGER_SYSLOG_TCP_RECEIVE_FAILED: {exc.__class__.__name__}: {exc}"
+                    )
+                return
+
+    def _submit_frame(
+        self, payload: bytes, source: tuple[str, int], transport: str
+    ) -> bool:
+        return self.handoff(payload, source, transport) is not None
+
+    def _report_rejection(self, source: tuple[str, int], reason: str) -> None:
+        del source
+        with self._lock:
+            if self._state in {
+                IntegerSyslogIngressState.RUNNING,
+                IntegerSyslogIngressState.PARTIAL,
+            } and self._last_error is None:
+                self._last_error = f"INTEGER_SYSLOG_FRAME_REJECTED: {reason}"
 
     def _on_datagram(self, payload: bytes, peer: tuple[str, int]) -> None:
         self.handoff(payload, peer, IntegerSyslogTransport.UDP)
@@ -365,7 +552,10 @@ class IntegerSyslogIngress:
 
         with self._lock:
             admission = self._admission
-            if self._state is not IntegerSyslogIngressState.RUNNING or admission is None:
+            if self._state not in {
+                IntegerSyslogIngressState.RUNNING,
+                IntegerSyslogIngressState.PARTIAL,
+            } or admission is None:
                 return None
             sequence = _positive_integer(self._sequence + 1, "sequence")
             self._sequence = sequence

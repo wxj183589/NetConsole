@@ -22,6 +22,14 @@ SITE_ID = 17
 RUN_ID = 23
 
 
+def _dynamic_high_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = int(probe.getsockname()[1])
+    assert port >= 1024
+    return port
+
+
 class MemoryIntegerRaw:
     def __init__(
         self,
@@ -110,6 +118,114 @@ def test_loopback_preserves_exact_bytes_and_publishes_after_real_receipt() -> No
     assert durable.envelopes[0] == envelope
     assert receipt.raw_sha256 == hashlib.sha256(payload).hexdigest()
     assert receipt.raw_byte_length == len(payload)
+
+
+def test_dual_listener_routes_udp_octet_counted_tcp_and_lf_tcp_through_one_handoff() -> None:
+    durable = MemoryIntegerRaw()
+    published: list[tuple[IntegerSyslogEnvelope, IntegerSyslogDurableReceipt]] = []
+    ingress = IntegerSyslogIngress(
+        site_id=SITE_ID,
+        run_id=RUN_ID,
+        durable=durable,
+        publish=lambda envelope, receipt: published.append((envelope, receipt)),
+    )
+    udp_payload = b"udp\x00\xff"
+    octet_payload = b"<13>octet\nembedded\xff"
+    line_payload = b"<14>line\x00"
+
+    address = ingress.start(port=_dynamic_high_port())
+    try:
+        assert ingress.state is IntegerSyslogIngressState.RUNNING
+        assert ingress.availability == "ready"
+        assert ingress.tcp_address == address == ingress.udp_address
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            sender.bind(("127.0.0.1", 0))
+            assert sender.sendto(udp_payload, address) == len(udp_payload)
+        _wait_for(lambda: len(published) == 1)
+
+        with socket.create_connection(ingress.tcp_address, timeout=2) as client:
+            frame = str(len(octet_payload)).encode() + b" " + octet_payload
+            client.sendall(frame)
+            _wait_for(lambda: len(published) == 2)
+            client.sendall(line_payload + b"\r\n")
+            _wait_for(lambda: len(published) == 3)
+    finally:
+        assert ingress.stop()
+
+    assert [item.payload for item in durable.envelopes] == [
+        udp_payload,
+        octet_payload,
+        line_payload,
+    ]
+    assert [item.transport for item in durable.envelopes] == [
+        IntegerSyslogTransport.UDP,
+        IntegerSyslogTransport.TCP,
+        IntegerSyslogTransport.TCP,
+    ]
+    assert all(item.source_ip == "127.0.0.1" for item in durable.envelopes)
+    assert all(item.source_port > 0 for item in durable.envelopes)
+    assert [item.sequence for item in durable.envelopes] == [1, 2, 3]
+    assert ingress.address is None
+    assert ingress.tcp_address is None
+    assert ingress.udp_address is None
+
+
+def test_stop_closes_an_owned_tcp_handler_within_the_bound() -> None:
+    durable = MemoryIntegerRaw()
+    published: list[tuple[IntegerSyslogEnvelope, IntegerSyslogDurableReceipt]] = []
+    ingress = IntegerSyslogIngress(
+        site_id=SITE_ID,
+        run_id=RUN_ID,
+        durable=durable,
+        publish=lambda envelope, receipt: published.append((envelope, receipt)),
+    )
+    ingress.start(port=_dynamic_high_port())
+    client = socket.create_connection(ingress.tcp_address, timeout=2)
+    try:
+        client.sendall(b"<13>active handler\n")
+        _wait_for(lambda: len(published) == 1)
+        assert ingress.stop(timeout=1)
+        client.settimeout(1)
+        assert client.recv(1) == b""
+    finally:
+        client.close()
+        ingress.stop()
+    assert ingress.address is None
+
+
+def test_partial_bind_keeps_udp_running_and_reports_supervisor_error() -> None:
+    durable = MemoryIntegerRaw()
+    published: list[tuple[IntegerSyslogEnvelope, IntegerSyslogDurableReceipt]] = []
+    ingress = IntegerSyslogIngress(
+        site_id=SITE_ID,
+        run_id=RUN_ID,
+        durable=durable,
+        publish=lambda envelope, receipt: published.append((envelope, receipt)),
+    )
+    port = _dynamic_high_port()
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as owner:
+        owner.bind(("127.0.0.1", port))
+        owner.listen()
+        address = ingress.start(port=port)
+        try:
+            assert address == ("127.0.0.1", port)
+            assert ingress.state is IntegerSyslogIngressState.PARTIAL
+            assert ingress.availability == "partial"
+            assert set(ingress.bind_errors) == {"TCP"}
+            assert "INTEGER_SYSLOG_LISTENER_PARTIAL" in (ingress.last_error or "")
+            assert ingress.tcp_address is None
+            assert ingress.udp_address == address
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+                sender.bind(("127.0.0.1", 0))
+                assert sender.sendto(b"partial UDP", address) == len(b"partial UDP")
+            _wait_for(lambda: len(published) == 1)
+        finally:
+            assert ingress.stop()
+
+    assert ingress.address is None
+    assert ingress.handoff(b"after stop", ("127.0.0.1", 5514), "UDP") is None
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as rebound:
+        rebound.bind(("127.0.0.1", port))
 
 
 def test_missing_admitted_session_fails_closed_before_binding_or_publication() -> None:
@@ -287,3 +403,6 @@ def test_uuid_only_or_invalid_integer_scope_is_not_accepted() -> None:
     with pytest.raises(IntegerSyslogIngressUnavailable, match="UUID-only Raw primitive"):
         ingress.start()
     assert ingress.state is IntegerSyslogIngressState.UNAVAILABLE
+
+    with pytest.raises(ValueError, match="127.0.0.1"):
+        ingress.start(host="0.0.0.0", port=514)
