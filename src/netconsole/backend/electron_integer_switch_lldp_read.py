@@ -1,4 +1,4 @@
-"""Headless TEST enrollment for one already closed switch LLDP publication."""
+"""Application readback for one already closed switch LLDP publication."""
 
 from dataclasses import asdict, dataclass
 import os
@@ -44,13 +44,22 @@ class IntegerSwitchLldpReadPin:
 
 @dataclass(frozen=True, slots=True)
 class IntegerSwitchLldpReadResult:
+    """Bounded readback of sealed Raw and the matching Dynamic LLDP fact."""
+
     page: SwitchLldpPortPage
     raw_sha256: str
     raw_byte_count: int
 
 
 @dataclass(frozen=True, slots=True)
-class _IntegerSwitchLldpTestRead:
+class IntegerSwitchLldpReadApplication:
+    """Read-only caller for one independently approved isolated TEST publication.
+
+    The caller never collects or chooses a device. It verifies the pinned
+    publication, reads the sealed Raw receipt and returns the matching
+    Dynamic latest-attempt/current-fact page.
+    """
+
     _site: IntegerSite
     _pin: IntegerSwitchLldpReadPin
 
@@ -114,10 +123,10 @@ def _require_isolated_test() -> None:
         raise PermissionError("closed LLDP reading requires isolated TEST authority")
 
 
-def register_integer_switch_lldp_test_read(
+def register_integer_switch_lldp_read_application(
     site: IntegerSite, *, launch_id: str, pin: IntegerSwitchLldpReadPin,
-) -> _IntegerSwitchLldpTestRead:
-    """Register one closed read service, without an HTTP route or collection authority."""
+) -> IntegerSwitchLldpReadApplication:
+    """Register one sealed LLDP readback application without collection authority."""
     _require_isolated_test()
     if (
         type(pin) is not IntegerSwitchLldpReadPin or type(pin.seal) is not GenerationSeal
@@ -139,7 +148,7 @@ def register_integer_switch_lldp_test_read(
         raise ValueError("Windows LLDP marker cannot authorize POSIX access")
     require_id(pin.port_id)
     require_id(pin.published_run_id)
-    reader = _IntegerSwitchLldpTestRead(site, pin)
+    reader = IntegerSwitchLldpReadApplication(site, pin)
     # Stale, substituted or still-open proof isn't an admitted capability.
     reader.read(limit=1)
     return reader

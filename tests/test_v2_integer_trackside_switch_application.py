@@ -505,8 +505,9 @@ def test_integer_port_read_pagination_keeps_scope_and_exact_publication(managed_
 @pytest.mark.skipif(os.name != "posix", reason="no no-create Windows B2 sealed receipt reader")
 def test_registered_headless_switch_reader_admits_only_closed_current_reference(managed_switch, monkeypatch):
     from netconsole.backend.electron_integer_switch_lldp_read import (
+        IntegerSwitchLldpReadApplication,
         IntegerSwitchLldpReadPin,
-        register_integer_switch_lldp_test_read,
+        register_integer_switch_lldp_read_application,
     )
 
     monkeypatch.setenv("NETCONSOLE_STORAGE_MODE", "isolated_test")
@@ -521,7 +522,7 @@ def test_registered_headless_switch_reader_admits_only_closed_current_reference(
     pin = IntegerSwitchLldpReadPin(launch, request, port, run.run_id, capture_root, seal)
 
     def register(enrollment=pin, launch_id=launch):
-        return register_integer_switch_lldp_test_read(site, launch_id=launch_id, pin=enrollment)
+        return register_integer_switch_lldp_read_application(site, launch_id=launch_id, pin=enrollment)
 
     with pytest.raises(ValueError, match="invalid closed LLDP registration"):
         register(launch_id="2" * 32)
@@ -532,6 +533,7 @@ def test_registered_headless_switch_reader_admits_only_closed_current_reference(
     assert not missing.exists()
 
     reader = register()
+    assert isinstance(reader, IntegerSwitchLldpReadApplication)
     scope_snapshot = {file.name: file.stat().st_mtime_ns for file in sink.stream_root.iterdir()}
     read = reader.read()
     assert read.page.current_run_id == run.run_id and read.page.neighbors[0]["local_port_id"] == port
@@ -550,7 +552,7 @@ def test_registered_headless_switch_reader_admits_only_closed_current_reference(
 def test_registered_headless_switch_reader_rejects_unpinned_raw_and_new_publication(managed_switch, monkeypatch):
     from netconsole.backend.electron_integer_switch_lldp_read import (
         IntegerSwitchLldpReadPin,
-        register_integer_switch_lldp_test_read,
+        register_integer_switch_lldp_read_application,
     )
 
     monkeypatch.setenv("NETCONSOLE_STORAGE_MODE", "isolated_test")
@@ -566,12 +568,12 @@ def test_registered_headless_switch_reader_rejects_unpinned_raw_and_new_publicat
     seal = sink.seal(first_sequence=1, confirmed_count=1)
     pin = IntegerSwitchLldpReadPin("a" * 32, request, port, run.run_id, capture_root, seal)
     with pytest.raises(ValueError, match="no longer matches"):
-        register_integer_switch_lldp_test_read(
+        register_integer_switch_lldp_read_application(
             site, launch_id=pin.launch_id,
             pin=replace(pin, seal=replace(seal, ordered_receipts_sha256="f" * 64)),
         )
 
-    reader = register_integer_switch_lldp_test_read(site, launch_id=pin.launch_id, pin=pin)
+    reader = register_integer_switch_lldp_read_application(site, launch_id=pin.launch_id, pin=pin)
     failed = collect("unexpected response")
     read = reader.read()
     assert read.page.latest_attempt.run_id == failed.run_id
@@ -654,7 +656,7 @@ def test_windows_seal_rejects_corrupt_existing_receipt_without_marker(managed_sw
 def test_windows_headless_switch_reads_independent_closed_pin_without_changes(managed_switch):
     from netconsole.backend.electron_integer_switch_lldp_read import (
         IntegerSwitchLldpReadPin,
-        register_integer_switch_lldp_test_read,
+        register_integer_switch_lldp_read_application,
     )
     from netconsole.storage.v2_windows_capture_probe import open_private_windows_test_raw
 
@@ -670,7 +672,7 @@ def test_windows_headless_switch_reads_independent_closed_pin_without_changes(ma
 
     def register(enrolled=pin):
         cold = foundation.IntegerSite(site.root, site.site_id)
-        return register_integer_switch_lldp_test_read(cold, launch_id=pin.launch_id, pin=enrolled)
+        return register_integer_switch_lldp_read_application(cold, launch_id=pin.launch_id, pin=enrolled)
 
     def snapshot():
         return {f.name: (f.read_bytes(), f.stat().st_mtime_ns) for f in raw.stream_root.iterdir()}
@@ -697,7 +699,7 @@ def test_windows_headless_switch_reads_independent_closed_pin_without_changes(ma
 def test_windows_headless_switch_never_recovers_missing_or_unclean_evidence(managed_switch):
     from netconsole.backend.electron_integer_switch_lldp_read import (
         IntegerSwitchLldpReadPin,
-        register_integer_switch_lldp_test_read,
+        register_integer_switch_lldp_read_application,
     )
 
     site, request, capture_root = managed_switch
@@ -711,7 +713,7 @@ def test_windows_headless_switch_never_recovers_missing_or_unclean_evidence(mana
     )
 
     def register(enrolled=pin):
-        return register_integer_switch_lldp_test_read(site, launch_id=pin.launch_id, pin=enrolled)
+        return register_integer_switch_lldp_read_application(site, launch_id=pin.launch_id, pin=enrolled)
 
     missing = capture_root.parent / "missing" / "v2-capture"
     with pytest.raises((OSError, ValueError)):

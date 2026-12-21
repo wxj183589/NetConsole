@@ -7,3 +7,18 @@ V2 端点要求显式绑定一台交换机的旧设备键及 V2 UUID、旧局点
 V2 回执保存分页器提供的解码文本 `raw_output`，在输出清洗后的结果进入业务解析前，完整文本和相应校验回执已经写盘。该文本不是 SSH/Telnet 原始传输字节。list 必须先得到回执才会发 verbose；持久化失败停止解析并标记任务失败。取消时完整返回的数据仍先保存；第二条命令传输故障时，只用已持久化的第一条按原业务规则返回部分结果，不伪造第二条响应。
 
 测试覆盖真实任务线程、实际分页/解析及真实磁盘回执、精确保留 CRLF / Unicode、第二条失败或取消不丢第一条、错误局点和任务类型拒绝。未连接现场设备，未修改正式数据库，未验证 Windows 存储与正式采集。
+
+## 当前 V2 caller 契约
+
+`register_integer_switch_lldp_read_application` 是这条切片的只读
+application caller。它只接受独立批准的整数请求、已发布 `run_id`、端口
+身份和已封闭 `GenerationSeal`；注册时及每次读取都重新校验当前 source /
+generation / device / address 绑定，调用现有分页服务，并通过已封闭 Raw
+回执返回 `raw_sha256`、`raw_byte_count` 以及 Dynamic 的最新尝试、当前事实
+和分页邻居。读取不创建、修改或补写任何数据。
+
+该 caller 当前仍明确限制在隔离 `RuntimeMode.TEST`、`isolated_test` 数据
+根和注入式采集链；它是可复核的 V2 隔离 caller/readback slice，不是已经
+接入 Electron 正式产品入口或 `D:\NetConsoleData-dev-v2` 的生产采集路由。
+正式 root 的 Dynamic 写入 lease、真实设备传输和 Electron 菜单接线留在后续
+切片，不能由本切片的测试通过替代。
