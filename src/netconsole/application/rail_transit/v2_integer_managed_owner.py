@@ -29,6 +29,7 @@ _IDS = ("site_id", "task_id", "session_id", "source_id", "generation_id", "devic
 _ROLES = frozenset({"PRIMARY", "BACKUP"})
 _CAPABILITY_RE = re.compile(r"[a-z0-9]{48,96}")
 _DRAIN_SECONDS = 12.0
+# In-process only: a child with unconfirmed exit keeps this capacity unavailable.
 _INTEGER_NATIVE_PROCESS_BUDGET = BoundedSemaphore(1)
 
 
@@ -224,27 +225,36 @@ class IntegerManagedOwner:
                 self._state = "STOPPED"
         if worker is not None:
             worker.join(_DRAIN_SECONDS)
-        try:
-            drained = (worker is None or not worker.is_alive()) and bool(self._child_exit_confirmed())
-        except Exception:  # noqa: BLE001 - failed child confirmation is a failed drain
-            drained = False
-        if not drained:
-            with self._lock:
-                self._drain_unconfirmed = True
+        drained = (worker is None or not worker.is_alive()) and self._native_child_exit_confirmed()
+        self._record_drain_observation(drained)
         return drained
+
+    def _native_child_exit_confirmed(self) -> bool:
+        try:
+            return self._child_exit_confirmed() is True
+        except Exception:  # noqa: BLE001 - failed process observation must not release the permit
+            return False
 
     def _release_native_process_permit_locked(self) -> None:
         if self._native_process_permit_held:
             self._native_process_permit_held = False
             self._native_process_budget.release()
 
-    def _release_native_process_permit(self) -> None:
+    def _record_drain_observation(self, confirmed: bool) -> None:
         with self._lock:
-            self._release_native_process_permit_locked()
+            if confirmed:
+                self._release_native_process_permit_locked()
+            else:
+                self._drain_unconfirmed = True
 
     def _execute(self) -> None:
         try:
             result = self._capture()
+            if not self._native_child_exit_confirmed():
+                with self._lock:
+                    self._state = "FAILED_UNCONFIRMED"
+                    self._drain_unconfirmed = True
+                return
             self._on_completed(result)
         except Exception as error:  # noqa: BLE001 - terminal state is supplied by the durable owner
             try:
@@ -257,4 +267,4 @@ class IntegerManagedOwner:
             with self._lock:
                 self._state = "COMPLETED"
         finally:
-            self._release_native_process_permit()
+            self._record_drain_observation(self._native_child_exit_confirmed())

@@ -7,7 +7,7 @@ import pytest
 from netconsole.application.rail_transit import v2_integer_managed_owner as owner_module
 from netconsole.application.rail_transit.v2_integer_managed_owner import (
     IntegerManagedCapacityFull, IntegerManagedOwner, IntegerManagedProfile, IntegerManagedStartUsed,
-    IntegerManagedTask, IntegerManagedTestManifest,
+    IntegerManagedTask, IntegerManagedTestManifest, IntegerManagedWorkerNotStarted,
 )
 
 
@@ -98,18 +98,22 @@ def test_shutdown_records_cancellation_and_confirms_child_drain(manifest_raw):
 
 
 def test_shutdown_keeps_unconfirmed_drain_evidence(manifest_raw):
+    finished = []
     owner = IntegerManagedOwner(
         _manifest(manifest_raw),
         capture=lambda: None,
         stop=lambda: None,
         child_exit_confirmed=lambda: False,
-        on_completed=lambda _result: None,
+        on_completed=finished.append,
         on_failed=lambda _error: "FAILED",
         thread_name="h2-test-owner",
+        native_process_budget=BoundedSemaphore(1),
     )
     owner.start(["a" * 48])
     assert not owner.stop_and_join()
     assert owner.snapshot().drain_unconfirmed
+    assert owner.snapshot().state == "FAILED_UNCONFIRMED"
+    assert finished == []
 
 
 def test_stop_signal_wins_while_worker_start_is_blocked(manifest_raw, monkeypatch):
@@ -238,6 +242,73 @@ def test_native_process_budget_refusal_preserves_authority_and_releases_on_termi
     with pytest.raises(IntegerManagedStartUsed):
         candidate.start(["b" * 48])
     assert candidate.stop_and_join()
+
+
+@pytest.mark.parametrize("probe_fails", (False, True))
+def test_unconfirmed_child_exit_blocks_peer_until_positive_owner_recheck(manifest_raw, probe_fails):
+    budget = BoundedSemaphore(1)
+    exited = Event()
+
+    def confirm():
+        if probe_fails and not exited.is_set():
+            raise OSError("synthetic child probe unavailable")
+        return exited.is_set()
+
+    def capture():
+        raise RuntimeError("worker ended but its native child might still live")
+
+    holder = IntegerManagedOwner(
+        _manifest(manifest_raw), capture=capture, stop=lambda: None,
+        child_exit_confirmed=confirm, on_completed=lambda _: pytest.fail("claimed completion"),
+        on_failed=lambda _: "FAILED", thread_name="quick-ping-unconfirmed-exit",
+        native_process_budget=budget,
+    )
+    peer = IntegerManagedOwner(
+        _manifest({**manifest_raw, "task": "heartbeat", "profile": "heartbeat", "start_capability": "b" * 48},
+                  task=IntegerManagedTask.HEARTBEAT, profile=IntegerManagedProfile.HEARTBEAT),
+        capture=lambda: None, stop=lambda: None, child_exit_confirmed=lambda: True,
+        on_completed=lambda _: None, on_failed=lambda _: "FAILED", thread_name="heartbeat-retry",
+        native_process_budget=budget,
+    )
+    holder.start(["a" * 48])
+    assert not holder.stop_and_join()
+    assert holder.snapshot().drain_unconfirmed
+    with pytest.raises(IntegerManagedCapacityFull):
+        peer.start(["b" * 48])
+    assert peer.snapshot().state == "READY"
+    exited.set()
+    assert holder.stop_and_join()
+    peer.start(["b" * 48])
+    assert peer.stop_and_join()
+
+
+def test_thread_start_failure_releases_capacity_to_another_owner(manifest_raw, monkeypatch):
+    budget = BoundedSemaphore(1)
+
+    def make_owner():
+        return IntegerManagedOwner(
+            _manifest(manifest_raw), capture=lambda: None, stop=lambda: None,
+            child_exit_confirmed=lambda: True, on_completed=lambda _: None,
+            on_failed=lambda _: "FAILED", thread_name="synthetic-thread-start",
+            native_process_budget=budget,
+        )
+
+    class UnstartedThread:
+        def __init__(self, **_kwargs):
+            pass
+
+        def start(self):
+            raise RuntimeError("synthetic thread did not start")
+
+    broken = make_owner()
+    with monkeypatch.context() as patch:
+        patch.setattr(owner_module, "Thread", UnstartedThread)
+        with pytest.raises(IntegerManagedWorkerNotStarted):
+            broken.start(["a" * 48])
+    assert broken.snapshot().state == "FAILED_UNCONFIRMED"
+    peer = make_owner()
+    peer.start(["a" * 48])
+    assert peer.stop_and_join()
 
 
 def test_implicit_old_manifest_is_only_for_explicitly_approved_quick_ping_mount(manifest_raw):
