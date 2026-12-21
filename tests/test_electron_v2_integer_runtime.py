@@ -294,7 +294,8 @@ def test_integer_syslog_real_child_one_use_and_no_cross_launch_writes(integer_sc
 
         code, cache, state = call(port, "start", query, capability=capability_a)
         assert (code, cache) == (200, "no-store")
-        assert state["state"] == "RUNNING" and 49152 <= state["port"] <= 65535
+        # The native ephemeral range is operating-system configuration, not an API promise.
+        assert state["state"] == "RUNNING" and 0 < state["port"] <= 65535
         assert call(port, "start", query, capability=capability_a)[0] == 409
         address = ("127.0.0.1", state["port"])
         with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
