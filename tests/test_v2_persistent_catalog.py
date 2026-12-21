@@ -240,13 +240,21 @@ def _windows_ipv4_table_has_catalog_listener(table: bytes, port: int) -> bool:
     if len(table) < 4:
         raise ValueError("invalid Windows TCP table")
     count = struct.unpack_from("<I", table)[0]
-    if len(table) != 4 + count * row_format.size:
+    declared_end = 4 + count * row_format.size
+    if declared_end > len(table):
         raise ValueError("invalid Windows TCP table length")
+    # Allow only bounded zero alignment bytes after the declared row array.
+    padding = table[declared_end:]
+    if len(padding) >= row_format.size or any(padding):
+        raise ValueError("invalid Windows TCP table padding")
     loopback = int.from_bytes(socket.inet_aton("127.0.0.1"), "little")
-    for state, local_address, local_port, _, _ in row_format.iter_unpack(table[4:]):
+    listening = False
+    for state, local_address, local_port, _, _ in row_format.iter_unpack(table[4:declared_end]):
+        if not 1 <= state <= 12:
+            raise ValueError("invalid Windows TCP row state")
         if state == 2 and local_address in (0, loopback) and socket.ntohs(local_port & 0xFFFF) == port:
-            return True
-    return False
+            listening = True
+    return listening
 
 
 def _windows_ipv4_catalog_listener_absent(port: int) -> bool:
@@ -324,9 +332,17 @@ def test_windows_tcp_table_filters_owned_ipv4_listener_and_rejects_invalid_size(
     other = row(2, "127.0.0.1", 515) + row(5, "127.0.0.1", 514)
     assert not _windows_ipv4_table_has_catalog_listener(struct.pack("<I", 2) + other, 514)
     for address in ("127.0.0.1", "0.0.0.0"):
-        assert _windows_ipv4_table_has_catalog_listener(struct.pack("<I", 3) + other + row(2, address, 514), 514)
+        matching = struct.pack("<I", 3) + other + row(2, address, 514)
+        assert _windows_ipv4_table_has_catalog_listener(matching, 514)
+        assert _windows_ipv4_table_has_catalog_listener(matching + bytes(8), 514)
+    assert not _windows_ipv4_table_has_catalog_listener(struct.pack("<I", 2) + other + bytes(8), 514)
     with pytest.raises(ValueError, match="table length"):
         _windows_ipv4_table_has_catalog_listener(struct.pack("<I", 3) + other, 514)
+    for trailer in (b"\x00\x01", bytes(20)):
+        with pytest.raises(ValueError, match="table padding"):
+            _windows_ipv4_table_has_catalog_listener(struct.pack("<I", 2) + other + trailer, 514)
+    with pytest.raises(ValueError, match="row state"):
+        _windows_ipv4_table_has_catalog_listener(struct.pack("<I", 1) + row(0, "127.0.0.1", 514), 514)
 
 
 @pytest.mark.skipif(sys.platform != "win32", reason="Windows IPv4 IP Helper contract")
