@@ -13,6 +13,7 @@ from netconsole.repositories.v2_integer_catalog import IntegerCatalog
 from netconsole.repositories.v2_persistent_catalog import (
     TrustedV2CatalogEnrollment, open_pinned_catalog_scope,
 )
+from netconsole.repositories.v2_static_catalog_export import export_static_catalog
 
 _NO_STORE = {"Cache-Control": "no-store"}
 
@@ -86,6 +87,12 @@ def open_v2_persistent_catalog(
                 raise HTTPException(409, "persistent V2 site scope changed", headers=_NO_STORE)
             response.headers.update(_NO_STORE)
             return IntegerCatalog(site)
+
+        @app.get("/api/v2/integer/static-snapshot")
+        def static_snapshot(response: Response, site_id: str) -> Response:
+            scope(site_id, response)
+            payload = _read_catalog(lambda: export_static_catalog(site, site_id=site.site_id))
+            return Response(payload, media_type="application/json", headers=_NO_STORE)
 
         @app.get("/api/v2/integer/catalog/devices")
         def devices(response: Response, site_id: str, after_id: str | None = None,
