@@ -188,10 +188,9 @@ def test_workspace_reports_nonstandard_output_container(tmp_path: Path) -> None:
 
 
 def test_worktree_must_be_direct_child_of_worktrees(tmp_path: Path) -> None:
-    repo = tmp_path / "NetConsole"
     workspace = tmp_path / "NetConsole-Workspace"
-    repo.mkdir()
-    workspace.mkdir()
+    repo = workspace / "NetConsole"
+    repo.mkdir(parents=True)
 
     violations = check_worktree_locations(repo, workspace, (repo, workspace / "package-worktrees" / "task"))
 
@@ -260,3 +259,43 @@ def test_worktree_checker_protects_both_long_lived_development_data_roots(tmp_pa
     for name in ("NetConsoleData-dev", "NetConsoleData-dev-v2"):
         findings = check_worktree_locations(repo, repo.parent, [tmp_path / name / "artifacts"])
         assert findings[0].kind == "WORKTREE_PROTECTED_DATA_PATH"
+
+
+def test_selected_outside_checkout_is_reported_with_real_git(tmp_path: Path, capsys) -> None:
+    workspace = tmp_path / "NetConsole-Workspace"
+    repo = workspace / "NetConsole"
+    task = workspace / "temp" / "build" / "misplaced-checkout"
+    repo.mkdir(parents=True)
+    task.parent.mkdir(parents=True)
+    subprocess.run(("git", "init", "-q", str(repo)), check=True)
+    subprocess.run(
+        ("git", "-C", str(repo), "-c", "user.name=Layout Fixture", "-c", "user.email=fixture@example.invalid",
+         "commit", "-qm", "fixture", "--allow-empty"),
+        check=True,
+    )
+    subprocess.run(("git", "-C", str(repo), "worktree", "add", "-q", "--detach", str(task)), check=True)
+
+    assert workspace_layout.main(("--repo-root", str(task), "--workspace-root", str(workspace))) == 1
+    output = capsys.readouterr().out
+    assert "KIND: WORKTREE_OUTSIDE_CONTAINER" in output
+    assert str(task) in output
+
+
+def test_full_audit_keeps_unrelated_findings_for_valid_selected_checkout(
+    tmp_path: Path, capsys,
+) -> None:
+    workspace = tmp_path / "NetConsole-Workspace"
+    task = workspace / "worktrees" / "verification" / "classified"
+    historical = workspace / "temp" / "historical-unclassified"
+    task.mkdir(parents=True)
+    historical.mkdir(parents=True)
+    subprocess.run(("git", "init", "-q", str(task)), check=True)
+
+    status = workspace_layout.main(("--repo-root", str(task), "--workspace-root", str(workspace)))
+
+    output = capsys.readouterr().out
+    assert status == 1
+    assert "WORKSPACE_SCOPE=WORKSPACE_AND_REPOSITORY" in output
+    assert "KIND: NONSTANDARD_OUTPUT_CONTAINER" in output
+    assert str(historical) in output
+    assert str(task) not in output
