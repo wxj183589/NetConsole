@@ -3,6 +3,9 @@ from __future__ import annotations
 import json
 from pathlib import Path
 
+import pytest
+
+from scripts.architecture import checks
 from scripts.architecture.checks import storage_registry_findings
 
 
@@ -99,6 +102,27 @@ def test_storage_registry_guard_rejects_second_database_in_registered_source(
     assert unregistered[0].path == source.as_posix()
     assert "rogue.db" in unregistered[0].message
     assert "physical database declaration" in unregistered[0].message
+
+
+@pytest.mark.parametrize("extension", ["db", "sqlite", "sqlite3", "sqlite3-wal"])
+@pytest.mark.parametrize("syntax", ["py", "ts"])
+def test_storage_registry_matches_complete_database_suffix_without_waiving_unknown(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, extension: str, syntax: str,
+) -> None:
+    monkeypatch.setattr(checks, "ROOT", tmp_path)
+    monkeypatch.setattr(checks, "relative_path", lambda path: path.relative_to(tmp_path).as_posix())
+    source = tmp_path / f"store.{syntax}"
+    source.write_text(
+        f'known = "known.{extension}"\nunknown = "unknown.{extension}"\n',
+        encoding="utf-8",
+    )
+    registry = _registry(tmp_path / "registry.json", source=source.name, database=f"known.{extension}")
+    findings = storage_registry_findings(
+        registry, source_roots=[tmp_path], direct_sql_path=_direct_sql(tmp_path / "direct.json"),
+    )
+    unregistered = [item for item in findings if item.rule_id == "UNREGISTERED_STORAGE"]
+    assert len(unregistered) == 1
+    assert f"database='unknown.{extension}';" in unregistered[0].message
 
 
 def test_storage_registry_guard_ignores_sqlite_suffix_constants(tmp_path: Path) -> None:

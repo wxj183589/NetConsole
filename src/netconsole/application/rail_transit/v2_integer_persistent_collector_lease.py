@@ -1,0 +1,131 @@
+"""An operator-approved exclusive writer *reservation*. No write/store API."""
+
+from collections.abc import Iterator
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import dataclass
+import re
+from pathlib import Path
+from threading import Event
+
+from netconsole.repositories.v2_integer_catalog import IntegerCatalog
+from netconsole.repositories.v2_persistent_catalog import (
+    _MAX_MARKER,
+    _ReadOnlySite,
+    _no_live_journals,
+    _ready_marker,
+    _rollback_header,
+    TrustedV2CatalogEnrollment,
+)
+from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
+
+_GUARD = ".netconsole-v2-collector.guard"
+_ROOT_MARKER = ".netconsole-v2-persistent"
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovedV2CollectorReservation:
+    """Supplied by a trusted operator host, not a renderer, task or data marker."""
+
+    enrollment: TrustedV2CatalogEnrollment
+    guard_file_id: str
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.enrollment) is not TrustedV2CatalogEnrollment
+            or self.enrollment.approved_root_volume_id is None
+            or self.enrollment.approved_root_file_id is None
+            or self.enrollment.approved_snapshot_sha256 is None
+            or type(self.guard_file_id) is not str
+            or re.fullmatch("[0-9a-f]{32}", self.guard_file_id) is None
+        ):
+            raise ValueError("independent collector root, snapshot and guard pins are required")
+
+
+@contextmanager
+def reserve_persistent_v2_collector(
+    approval: ApprovedV2CollectorReservation, *, approved_tasks_file_id: str | None = None,
+) -> Iterator[IntegerCatalog]:
+    """Hold one site's pre-provisioned guard and verified read-only Static.
+
+    The existing root-level READY receipt is required; this does not admit
+    additive sites. It opens no writable SQLite handle, creates nothing and
+    grants no permission to reach a device. A future writer must stay within
+    this lease and use separately proven storage/operation authorization.
+    An independently recorded Tasks file identity optionally preflights a
+    no-delete pin with read/write sharing, without granting or using writer
+    access. The catalog-only reservation does not open Tasks.
+    """
+    if type(approval) is not ApprovedV2CollectorReservation:
+        raise ValueError("explicit operator collector reservation is required")
+    if approved_tasks_file_id is not None and (
+        type(approved_tasks_file_id) is not str or re.fullmatch("[0-9a-f]{32}", approved_tasks_file_id) is None
+    ):
+        raise ValueError("invalid independently approved Tasks file identity")
+    enrollment = approval.enrollment
+    with pin_persistent_windows_root(enrollment.root) as root, ExitStack() as held:
+        if (root.volume_id, root.file_id) != (enrollment.approved_root_volume_id, enrollment.approved_root_file_id):
+            raise ValueError("collector root differs from operator receipt")
+
+        def pin(path: Path, *, directory: bool = False, reserve: bool = False) -> tuple[int, str]:
+            handle, identity = root.api.open_checked(
+                path, held, directory=directory, read_control=True, raw_writer=reserve,
+                snapshot_reader=not directory and not reserve,
+            )
+            root.acl.check(handle, protected=False)
+            if f"{int(identity.volume):016x}" != root.volume_id:
+                raise ValueError("collector object crossed its approved volume")
+            return handle, bytes(identity.file_id).hex()
+
+        marker, marker_id = pin(enrollment.root / _ROOT_MARKER)
+        raw = root.api.read_snapshot(marker, root.api.snapshot_length(marker, _MAX_MARKER))
+        _ready_marker(enrollment, raw, root.volume_id, root.file_id)
+
+        directory = enrollment.root / str(enrollment.site_id)
+        _, site_file_id = pin(directory, directory=True)
+        ready, ready_id = pin(directory / "ready")
+        if root.api.snapshot_length(ready, 1) != 0:
+            raise ValueError("invalid collector site readiness file")
+
+        # Share-read-only on a GENERIC_READ|GENERIC_WRITE guard handle forbids
+        # a competing reservation. Windows open checks regular identity, link
+        # count and reparse status on that same handle; it never creates a file.
+        guard, guard_file_id = pin(directory / _GUARD, reserve=True)
+        if (
+            guard_file_id != approval.guard_file_id or guard_file_id == site_file_id
+            or root.api.snapshot_length(guard, 1) != 0
+        ):
+            raise ValueError("collector guard is not the independently approved empty file")
+
+        static = directory / "static.sqlite3"
+        static_handle, static_id = pin(static)
+        _no_live_journals(static)
+        length = root.api.snapshot_length(static_handle, 1 << 50)
+        _rollback_header(next(root.api.snapshot_chunks(static_handle, length), b""))
+        closed = Event()
+        view = _ReadOnlySite(directory, enrollment.site_id, closed)
+        with closing(view._open("static")):
+            pass
+        if approved_tasks_file_id is not None:
+            tasks = directory / "tasks.sqlite3"
+            tasks_handle, tasks_identity = root.api.open_checked(
+                tasks, held, directory=False, read_control=True, pinned_index=True,
+            )
+            root.acl.check(tasks_handle, protected=False)
+            tasks_id = bytes(tasks_identity.file_id).hex()
+            if (
+                f"{int(tasks_identity.volume):016x}" != root.volume_id
+                or tasks_id != approved_tasks_file_id
+                or tasks_id in {static_id, marker_id, ready_id, guard_file_id, site_file_id}
+            ):
+                raise ValueError("Tasks file differs from the independently approved identity")
+            _no_live_journals(tasks)
+            length = root.api.snapshot_length(tasks_handle, 1 << 50)
+            _rollback_header(next(root.api.snapshot_chunks(tasks_handle, length), b""))
+            # The pin denies rename/delete, not writes; this checks a
+            # quiescent candidate only. The pin never exports a path, raw
+            # handle or general-purpose SQLite write connection.
+            with closing(view._open("tasks")):
+                pass
+            _no_live_journals(tasks)
+        held.callback(closed.set)
+        yield IntegerCatalog(view)

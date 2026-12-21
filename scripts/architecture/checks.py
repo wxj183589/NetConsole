@@ -69,7 +69,7 @@ STORAGE_SOURCE_DECLARATION_REQUIRED_FIELDS = {
 }
 SQLITE_LITERAL_PATTERN = re.compile(r"(?:^|[/\\])[^/\\]*(?:\.db|\.sqlite|\.sqlite3)(?:$|[-.])", re.IGNORECASE)
 SQLITE_LITERAL_TOKEN_PATTERN = re.compile(
-    r"(?P<database>[A-Za-z0-9_{}.*-]+\.(?:db|sqlite|sqlite3)(?:-[A-Za-z0-9_{}.*-]+)?)",
+    r"(?P<database>[A-Za-z0-9_{}.*-]+\.(?:db|sqlite3?)(?:-[A-Za-z0-9_{}.*-]+)?)",
     re.IGNORECASE,
 )
 SQLITE_SUFFIX_LITERALS = frozenset({".db", ".sqlite", ".sqlite3"})
