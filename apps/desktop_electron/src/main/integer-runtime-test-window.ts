@@ -3,28 +3,30 @@ import { isAbsolute, relative, resolve, sep } from 'node:path'
 
 import { WINDOWS_TEST_DATA_ROOT } from './development-data-root'
 
-// @ts-ignore G5 keeps the authenticated V2 caller in the existing script contract.
 import {
   INTEGER_RUNTIME_FLAG,
   parseIntegerRuntimeArguments,
   runIntegerRuntimeBrowserWindow,
+  type IntegerRuntimeBrowserWindowConstructor,
+  type IntegerRuntimeBrowserWindowOptions,
+  type IntegerRuntimeBrowserWindowSession,
 } from '../../scripts/integer-runtime-window.mjs'
 
 export { INTEGER_RUNTIME_FLAG }
 
-export interface IntegerRuntimeTestSession {
-  window: unknown
-  stop: () => Promise<void>
-}
+export type IntegerRuntimeTestSession = IntegerRuntimeBrowserWindowSession
 
 interface IntegerRuntimeStartupOptions {
   siteRoot: string
-  siteId: string | number
+  siteId: string
   launchId: string
   loggerRoot: string
+  dataRoot: string
 }
 
-type RuntimeWindowRunner = (options: Record<string, unknown>) => Promise<IntegerRuntimeTestSession>
+type RuntimeWindowRunner = (
+  options: IntegerRuntimeBrowserWindowOptions,
+) => Promise<IntegerRuntimeTestSession>
 
 export function readIntegerRuntimeTestStartupArguments(
   argv: readonly string[] = process.argv.slice(1),
@@ -33,23 +35,18 @@ export function readIntegerRuntimeTestStartupArguments(
   const flagIndex = argv.indexOf(INTEGER_RUNTIME_FLAG)
   if (flagIndex < 0) return undefined
 
-  const parsed = parseIntegerRuntimeArguments([...argv.slice(flagIndex)]) as {
-    siteRoot?: unknown
-    siteId?: unknown
-    launchId?: unknown
-    loggerRoot?: unknown
-    pythonExecutable?: unknown
-  }
+  const parsed = parseIntegerRuntimeArguments([...argv.slice(flagIndex)])
   if (parsed.pythonExecutable !== undefined) {
     throw new Error('Actual Electron integer runtime startup does not accept --python')
   }
-  requireIsolatedTestEnvironment(environment)
+  const dataRoot = requireIsolatedTestEnvironment(environment)
 
   return Object.freeze({
     siteRoot: requireString(parsed.siteRoot, '--integer-site-root'),
     siteId: requireString(parsed.siteId, '--integer-site-id'),
     launchId: requireString(parsed.launchId, '--integer-launch-id'),
     loggerRoot: requireString(parsed.loggerRoot, '--integer-logger-root'),
+    dataRoot,
   })
 }
 
@@ -59,9 +56,9 @@ export async function startIntegerRuntimeTestWindow({
   cwd,
   argv,
   environment,
-  runWindow = runIntegerRuntimeBrowserWindow as RuntimeWindowRunner,
+  runWindow = runIntegerRuntimeBrowserWindow,
 }: {
-  BrowserWindow: unknown
+  BrowserWindow: IntegerRuntimeBrowserWindowConstructor
   pythonExecutable: string
   cwd: string
   argv?: readonly string[]
@@ -85,7 +82,7 @@ export async function startIntegerRuntimeTestWindow({
   })
 }
 
-function requireIsolatedTestEnvironment(environment: NodeJS.ProcessEnv): void {
+function requireIsolatedTestEnvironment(environment: NodeJS.ProcessEnv): string {
   const required: Record<string, string> = {
     NETCONSOLE_RUNTIME_MODE: 'test',
     NETCONSOLE_STORAGE_MODE: 'isolated_test',
@@ -109,6 +106,7 @@ function requireIsolatedTestEnvironment(environment: NodeJS.ProcessEnv): void {
   if (parts.length !== 3 || parts[0] !== '_runs') {
     throw new Error('Integer runtime startup data root must be one authorized TEST run')
   }
+  return dataRoot
 }
 
 function requireString(value: unknown, argument: string): string {

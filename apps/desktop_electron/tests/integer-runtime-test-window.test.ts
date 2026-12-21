@@ -5,6 +5,7 @@ import {
   readIntegerRuntimeTestStartupArguments,
   startIntegerRuntimeTestWindow,
 } from '../src/main/integer-runtime-test-window'
+import type { IntegerRuntimeBrowserWindowOptions } from '../scripts/integer-runtime-window.mjs'
 import { WINDOWS_TEST_DATA_ROOT } from '../src/main/development-data-root'
 
 const args = [
@@ -45,9 +46,25 @@ describe('actual Electron V2 integer TEST startup consumer', () => {
   })
 
   it('hands the explicit scope to the authenticated hidden-window caller without defaults', async () => {
-    const calls: Record<string, unknown>[] = []
-    const browserWindow = class {}
-    const session = { window: {}, stop: async () => undefined }
+    expect(readIntegerRuntimeTestStartupArguments(args, testEnvironment())?.dataRoot)
+      .toBe(testEnvironment().NETCONSOLE_DATA_ROOT)
+    const calls: IntegerRuntimeBrowserWindowOptions[] = []
+    const browserWindow = class {
+      async loadURL(): Promise<void> {}
+      isDestroyed(): boolean { return false }
+      destroy(): void {}
+    }
+    const session = {
+      runtime: { baseUrl: 'http://127.0.0.1:43127', port: 43127, stop: async () => undefined },
+      snapshot: {
+        kind: 'netconsole-v2-static-snapshot' as const,
+        schema: 1 as const,
+        site_id: '9223372036854775807',
+        records: {},
+      },
+      window: new browserWindow(),
+      stop: async () => undefined,
+    }
     const result = await startIntegerRuntimeTestWindow({
       BrowserWindow: browserWindow,
       pythonExecutable: 'D:\\NetConsole-Workspace\\.venv\\Scripts\\python.exe',
