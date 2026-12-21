@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from datetime import UTC, datetime
 from sqlite3 import Error as SQLiteError
 from threading import Event, Lock
+from typing import Literal
 
-from fastapi import FastAPI, HTTPException, Request, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 
 from netconsole.application.rail_transit.v2_integer_managed_owner import (
     IntegerManagedCapacityFull, IntegerManagedOwner, IntegerManagedOwnerStopping, IntegerManagedProfile,
     IntegerManagedStartUsed,
     IntegerManagedTask, IntegerManagedTestManifest, IntegerManagedWorkerNotStarted,
 )
+from netconsole.core.v2_integer_identity import encode_id
 from netconsole.repositories.v2_integer_foundation import IntegerSite
 from netconsole.repositories.v2_integer_heartbeat_test import (
     HeartbeatClaim, IntegerHeartbeatTestScope, require_heartbeat_test_claim, require_heartbeat_test_history,
@@ -23,6 +26,20 @@ from netconsole.services.ground_unattended import heartbeat_v2 as native_heartbe
 _API = "/api/v2/integer/heartbeat"
 _START = "x-netconsole-heartbeat-start"
 _NO_STORE = {"Cache-Control": "no-store"}
+
+
+def _read_time(value: str) -> datetime:
+    stamp = datetime.fromisoformat(value)
+    if stamp.utcoffset() is None:
+        raise ValueError("explicit offset required")
+    return stamp.astimezone(UTC)
+
+
+def _heartbeat_fact(row: tuple) -> dict:
+    return {
+        "receipt_sequence": row[0], "receipt_digest": row[1], "host_read_time": row[2],
+        "probe_sequence": row[3], "outcome": row[4], "rtt_ms": row[5], "event_ns": str(row[11]),
+    }
 
 
 class IntegerHeartbeatTestApplication:
@@ -100,6 +117,15 @@ class IntegerHeartbeatTestApplication:
             "sealed_receipts": self._receipts if complete else 0, "drain_unconfirmed": snapshot.drain_unconfirmed,
         }
 
+    def _verified_facts(self) -> tuple[tuple, ...]:
+        with self._lock:
+            if self._owner.snapshot().state != "COMPLETED":
+                raise HTTPException(409, "integer Heartbeat Facts are not confirmed", headers=_NO_STORE)
+        try:
+            return native_heartbeat.read_verified_integer_heartbeat_test_facts(self._site, self._scope)
+        except (OSError, RuntimeError, ValueError, SQLiteError):
+            raise HTTPException(503, "integer Heartbeat Facts verification failed", headers=_NO_STORE) from None
+
     def register(self, app: FastAPI) -> None:
         @app.post(f"{_API}/start", status_code=202)
         def start(request: Request, response: Response, site_id: str, launch_id: str) -> dict:
@@ -134,17 +160,51 @@ class IntegerHeartbeatTestApplication:
         def facts(response: Response, site_id: str, launch_id: str) -> dict:
             self._verify_scope(site_id, launch_id)
             response.headers.update(_NO_STORE)
-            with self._lock:
-                if self._owner.snapshot().state != "COMPLETED":
-                    raise HTTPException(409, "integer Heartbeat Facts are not confirmed", headers=_NO_STORE)
+            return {"facts": [_heartbeat_fact(row) for row in self._verified_facts()]}
+
+        @app.get(f"{_API}/history")
+        def history(
+            response: Response, site_id: str, launch_id: str,
+            starts_at: str = Query(default="", max_length=40),
+            ends_at: str = Query(default="", max_length=40),
+            page: int = Query(default=1, ge=1, le=32),
+            page_size: int = Query(default=16, ge=1, le=32),
+            order: Literal["asc", "desc"] = "asc",
+        ) -> dict:
+            self._verify_scope(site_id, launch_id)
+            response.headers.update(_NO_STORE)
             try:
-                rows = native_heartbeat.read_verified_integer_heartbeat_test_facts(self._site, self._scope)
-            except (OSError, RuntimeError, ValueError, SQLiteError):
-                raise HTTPException(503, "integer Heartbeat Facts verification failed", headers=_NO_STORE) from None
-            return {"facts": [{
-                "receipt_sequence": row[0], "receipt_digest": row[1], "host_read_time": row[2],
-                "probe_sequence": row[3], "outcome": row[4], "rtt_ms": row[5], "event_ns": str(row[11]),
-            } for row in rows]}
+                lower = _read_time(starts_at) if starts_at else None
+                upper = _read_time(ends_at) if ends_at else None
+                if lower is not None and upper is not None and lower > upper:
+                    raise ValueError("invalid range")
+            except (ValueError, OverflowError):
+                raise HTTPException(422, "invalid integer Heartbeat receive-time range", headers=_NO_STORE) from None
+
+            # Reopen and verify the whole closed batch before limiting it.
+            verified = self._verified_facts()
+            matches = []
+            for row in verified:
+                try:
+                    received = _read_time(row[2])
+                except (ValueError, OverflowError):
+                    raise HTTPException(503, "invalid verified Heartbeat receive time", headers=_NO_STORE) from None
+                if (lower is None or received >= lower) and (upper is None or received <= upper):
+                    matches.append(row)
+            if order == "desc":
+                matches.reverse()  # Retain receipt order; host clocks may step.
+            offset = (page - 1) * page_size
+            return {
+                "scope": {
+                    "site_id": encode_id(self._scope.site_id), "task_id": encode_id(self._scope.task_id),
+                    "session_id": encode_id(self._scope.session_id), "source_id": encode_id(self._scope.source_id),
+                    "generation_id": encode_id(self._scope.generation_id), "device_id": encode_id(self._scope.device_id),
+                    "address_id": encode_id(self._scope.address_id), "role": self._scope.role,
+                },
+                "items": [_heartbeat_fact(row) for row in matches[offset:offset + page_size]],
+                "page": page, "page_size": page_size, "total": len(matches),
+                "has_more": offset + page_size < len(matches),
+            }
 
         @app.post(f"{_API}/stop")
         def stop(response: Response, site_id: str, launch_id: str) -> dict:

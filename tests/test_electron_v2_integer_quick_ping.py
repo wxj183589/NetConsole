@@ -1,6 +1,7 @@
 """Actual Electron backend child HTTP verification; Linux substitutes only fping."""
 
 from contextlib import closing, contextmanager
+from dataclasses import replace
 from http.client import HTTPConnection
 import json
 import os
@@ -10,6 +11,7 @@ import subprocess
 import sys
 from threading import Thread
 from time import monotonic, sleep
+from urllib.parse import urlencode
 
 import pytest
 
@@ -430,10 +432,18 @@ def test_actual_heartbeat_child_denies_cross_profile_before_bind(prepared):
     assert not (site.directory / "raw" / "heartbeat").exists()
 
 
-def test_actual_heartbeat_child_manual_start_verified_facts_and_stop(prepared):
+@pytest.mark.parametrize("role", ("PRIMARY", "BACKUP"))
+def test_actual_heartbeat_child_manual_start_verified_facts_and_stop(prepared, role):
     from netconsole.services.ground_unattended.heartbeat_v2 import read_verified_integer_heartbeat_test_facts
 
     site, scope, handshake = _heartbeat_fixture(prepared)
+    backup = site.register_management_address(scope.device_id, "BACKUP", "127.0.0.1")
+    assert backup != scope.address_id
+    other = replace(scope, role="BACKUP", address_id=backup)
+    if role == "BACKUP":
+        scope, other = other, scope
+        handshake["integer_heartbeat"].update({"role": scope.role, "address_id": scope.address_id})
+    route = _heartbeat_route(site, "history")
     mode = "native" if os.name == "nt" else "heartbeat-complete"
     with _child(handshake, mode=mode) as port:
         assert _call(port, _heartbeat_route(site, "status")) == (200, "no-store", {
@@ -441,6 +451,7 @@ def test_actual_heartbeat_child_manual_start_verified_facts_and_stop(prepared):
         })
         assert _call(port, _route(site.site_id, "status"))[0] == 404
         assert _call(port, _heartbeat_route(site, "facts"))[0] == 409
+        assert _call(port, route)[0] == 409
         assert _heartbeat_start(port, site, "c" * 48)[0] == 403
         assert not (site.directory / "raw" / "heartbeat").exists()
         assert _heartbeat_start(port, site)[0] == 202
@@ -458,10 +469,41 @@ def test_actual_heartbeat_child_manual_start_verified_facts_and_stop(prepared):
         assert (code, cache) == (200, "no-store")
         assert sorted(fact["probe_sequence"] for fact in view["facts"]) == [0, 1, 2]
         assert all(fact["event_ns"].isdecimal() for fact in view["facts"])
+        assert _call(port, route, token="")[0] == 401
+        assert _call(port, route.replace(f"site_id={site.site_id}", "site_id=1234"))[0] == 409
+        assert _call(port, route + "&page_size=33")[0] == 422
+        assert _call(port, route + "&starts_at=2026-01-01T01:00:00")[0] == 422
+        code, cache, result = _call(port, route + "&page=2&page_size=1&order=desc")
+        assert (code, cache) == (200, "no-store")
+        assert result == {
+            "scope": {
+                "site_id": scope.site_id, "task_id": scope.task_id, "session_id": scope.session_id,
+                "source_id": scope.source_id, "generation_id": scope.generation_id,
+                "device_id": scope.device_id, "address_id": scope.address_id, "role": role,
+            },
+            "items": view["facts"][1:2], "page": 2, "page_size": 1, "total": 3, "has_more": True,
+        }
+        observed = view["facts"][1]["host_read_time"]
+        bounds = urlencode({"starts_at": observed, "ends_at": observed})
+        assert _call(port, route + "&" + bounds)[2]["items"] == [
+            item for item in view["facts"] if item["host_read_time"] == observed
+        ]
+        empty_route = route + "&starts_at=9998-01-01T00:00:00Z"
+        assert _call(port, empty_route)[2]["items"] == []
+        raw_dir = site.directory / "raw" / "heartbeat" / f"task-{scope.task_id}-session-{scope.session_id}"
+        raw = raw_dir / "capture.raw"
+        before = raw.read_bytes()
+        raw.write_bytes(before + b"unconfirmed tail")
+        try:
+            assert _call(port, empty_route)[0] == 503
+        finally:
+            raw.write_bytes(before)
         assert _call(port, _heartbeat_route(site, "stop"), method="POST")[2] == status
     assert [fact[1] for fact in read_verified_integer_heartbeat_test_facts(site, scope)] == [
         fact["receipt_digest"] for fact in view["facts"]
     ]
+    with pytest.raises(ValueError, match="integer scope mismatch"):
+        read_verified_integer_heartbeat_test_facts(site, other)
 
 
 def test_actual_heartbeat_child_shutdown_preserves_prefix_without_facts(prepared):
