@@ -3,17 +3,20 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from math import isfinite
 from pathlib import Path
 from sqlite3 import Error as SQLiteError
 from threading import Event, Lock, Timer
 
 from netconsole.core.ping.fping_v5_models import FpingV5Sample
+from netconsole.core.ping.fping_v5_parser import parse_fping_v5_json_line
 from netconsole.core.ping.fping_v5_runner import run_fping_v5_json
 from netconsole.repositories.v2_integer_foundation import IntegerSite
 from netconsole.repositories.v2_integer_quick_ping import (
     TEST_CANCELLED, TEST_COMPLETED, TEST_FAILED,
     IntegerQuickPingRequest, IntegerQuickPingTarget,
-    finish_integer_quick_ping_target, require_running_integer_quick_ping_target, reserve_integer_quick_ping_target,
+    finish_integer_quick_ping_target, publish_integer_quick_ping_facts, read_integer_quick_ping_facts,
+    require_integer_quick_ping_facts_schema, require_running_integer_quick_ping_target, reserve_integer_quick_ping_target,
 )
 from netconsole.storage.v2_integer_quick_ping import (
     IntegerQuickPingRawStore, IntegerQuickPingReplay,
@@ -30,6 +33,34 @@ class IntegerQuickPingRun:
     target: IntegerQuickPingTarget
     samples: tuple[FpingV5Sample, ...]
     replay: IntegerQuickPingReplay
+
+
+def _verified_facts(replay: IntegerQuickPingReplay) -> tuple[tuple, ...]:
+    facts = []
+    for receipt in replay.receipts:
+        payload = replay.raw[receipt.offset:receipt.offset + receipt.size]
+        sample = parse_fping_v5_json_line(payload.decode("utf-8", errors="replace"), receipt.received_at, receipt.timeout_ms)
+        if sample is None or sample.ok is None:
+            continue
+        if (
+            sample.target != replay.target.address or type(sample.seq) is not int
+            or not 0 <= sample.seq < 2**63
+            or (sample.ok and (sample.rtt_ms is None or not isfinite(sample.rtt_ms) or sample.rtt_ms < 0))
+            or (not sample.ok and sample.rtt_ms is not None)
+        ):
+            raise ValueError("Quick Ping sample cannot be verified against its Raw receipt")
+        facts.append((receipt.sequence, receipt.sha256, receipt.received_at, sample.seq, int(sample.ok), sample.rtt_ms))
+    if len(facts) != _SAMPLE_COUNT or len({row[3] for row in facts}) != len(facts):
+        raise ValueError("Quick Ping Raw does not prove the required distinct sample count")
+    return tuple(facts)
+
+
+def read_verified_integer_quick_ping_facts(site: IntegerSite, target: IntegerQuickPingTarget) -> tuple[tuple, ...]:
+    replay = IntegerQuickPingRawStore.read_sealed(site, target)
+    facts = read_integer_quick_ping_facts(site, target)
+    if facts != _verified_facts(replay):
+        raise ValueError("Quick Ping History Facts do not match the verified Raw receipts")
+    return facts
 
 
 class _CaptureStopped(TimeoutError):
@@ -77,6 +108,7 @@ class IntegerQuickPingOwner:
         timer = Timer(_RUN_SECONDS, self.stop)
         timer.daemon = True
         try:
+            require_integer_quick_ping_facts_schema(self._site)
             target = reserve_integer_quick_ping_target(self._site, self._request)
             self._raise_if_stopped()
             timer.start()
@@ -99,6 +131,7 @@ class IntegerQuickPingOwner:
                     self._finishing = True
                 writer.seal()
             replay = IntegerQuickPingRawStore._verify_sealed_claim(self._site, target)
+            publish_integer_quick_ping_facts(self._site, target, _verified_facts(replay))
             finish_integer_quick_ping_target(self._site, self._request, TEST_COMPLETED)
             return IntegerQuickPingRun(target, samples, replay)
         except BaseException as error:

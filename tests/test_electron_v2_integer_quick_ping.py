@@ -30,7 +30,8 @@ _PREFIX = "/api/v2/integer/quick-ping"
 # Only the test-owned process harness replaces this dependency. Shipping code
 # has no environment, CLI or HTTP switch to select a runner.
 _TEST_CHILD = r'''
-from types import SimpleNamespace
+import json
+from netconsole.core.ping.fping_v5_parser import parse_fping_v5_json_line
 from netconsole.application.rail_transit import v2_integer_quick_ping as quick_ping
 from netconsole.backend.electron_runtime import main
 import sys
@@ -38,12 +39,19 @@ import sys
 mode = sys.argv.pop(1)
 def fixture_runner(*, target, persist_timed_output, stop_event, **_options):
     assert target == "127.0.0.1"
-    for frame in (b"first test frame\n", b"second test frame\n", b"third test frame\n"):
+    for seq in range(3):
+        body = {"host": target, "seq": seq}
+        kind = "timeout" if seq == 1 else "resp"
+        if kind == "resp":
+            body.update(rtt=0.125, size=64)
+        frame = (json.dumps({kind: body}) + "\n").encode()
+        if mode in ("cancel", "dual"):
+            frame = b"first test frame\n"
         persist_timed_output(frame, "2026-01-01T00:00:00.000+00:00", 100)
         if mode in ("cancel", "dual"):
             assert stop_event.wait(4.0)
             return
-        yield SimpleNamespace(target=target)
+        yield parse_fping_v5_json_line(frame.decode(), "2026-01-01T00:00:00.000+00:00", 100)
 
 quick_ping.run_fping_v5_json = fixture_runner
 if mode == "dual":
@@ -228,6 +236,7 @@ def test_actual_child_one_use_scope_stop_and_cold_receipts(prepared):
         ):
             assert _call(port, path, method="POST", token=auth, capability=cap)[0] == expected
         assert not (site.directory / "raw" / "quick_ping").exists()
+        assert _call(port, _route(site.site_id, "facts"))[0] == 409
         assert _call(port, start, method="POST", capability=_CAPABILITY)[:2] == (202, "no-store")
         assert _call(port, start, method="POST", capability=_CAPABILITY)[0] == 409
 
@@ -238,13 +247,25 @@ def test_actual_child_one_use_scope_stop_and_cold_receipts(prepared):
 
         state = _wait_for(terminal)
         assert state["samples"] == 3 and 3 <= state["sealed_receipts"] <= 8
+        assert _call(port, _route(site.site_id, "facts"), token="")[0] == 401
+        code, cache, view = _call(port, _route(site.site_id, "facts"))
+        assert (code, cache) == (200, "no-store")
+        assert len(view["facts"]) == 3
+        if mode == "fixture":
+            assert [row["outcome"] for row in view["facts"]] == ["REPLY", "NO_REPLY", "REPLY"]
+            assert view["facts"][1]["rtt_ms"] is None
         assert _call(port, _route(site.site_id, "stop"), method="POST", token="")[0] == 401
         assert _call(port, _route(site.site_id, "stop"), method="POST") == (200, "no-store", state)
     assert _state(site, request.task_id) == TEST_COMPLETED
     replay = IntegerQuickPingRawStore.read_sealed(site, target)
     assert replay.raw and len(replay.receipts) == state["sealed_receipts"]
-    if mode == "fixture":
-        assert replay.raw == b"first test frame\nsecond test frame\nthird test frame\n"
+    assert [row["receipt_digest"] for row in view["facts"]] == [
+        replay.receipts[row["receipt_sequence"] - 1].sha256 for row in view["facts"]
+    ]
+    from netconsole.application.rail_transit.v2_integer_quick_ping import read_verified_integer_quick_ping_facts
+    assert [row[1] for row in read_verified_integer_quick_ping_facts(site, target)] == [
+        row["receipt_digest"] for row in view["facts"]
+    ]
 
 
 @pytest.mark.parametrize("http_stop", (True, False))

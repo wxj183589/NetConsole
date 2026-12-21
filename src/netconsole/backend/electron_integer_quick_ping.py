@@ -12,14 +12,16 @@ from threading import Event, Lock, Thread
 
 from fastapi import FastAPI, HTTPException, Request, Response
 
-from netconsole.application.rail_transit.v2_integer_quick_ping import IntegerQuickPingOwner
+from netconsole.application.rail_transit.v2_integer_quick_ping import (
+    IntegerQuickPingOwner, read_verified_integer_quick_ping_facts,
+)
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_integer_identity import decode_id
 from netconsole.repositories.v2_integer_foundation import IntegerSite
 from netconsole.repositories.v2_integer_quick_ping import (
     TEST_CANCELLED, TEST_FAILED, IntegerQuickPingRequest,
-    require_integer_quick_ping_task, resolve_integer_quick_ping_target,
+    require_integer_quick_ping_facts_schema, require_integer_quick_ping_task, resolve_integer_quick_ping_target,
 )
 
 _API = "/api/v2/integer/quick-ping"
@@ -46,6 +48,7 @@ class IntegerQuickPingTestApplication:
             raise ValueError("invalid isolated integer Quick Ping authority")
         request = IntegerQuickPingRequest(**{key: decode_id(raw[key]) for key in _IDS}, role=raw["role"])
         self._target = resolve_integer_quick_ping_target(site, request)
+        require_integer_quick_ping_facts_schema(site)
         self._owner = IntegerQuickPingOwner(site, request)
         self._site = site
         self._launch_id = launch_id
@@ -152,6 +155,23 @@ class IntegerQuickPingTestApplication:
             response.headers.update(_NO_STORE)
             with self._lock:
                 return self._payload()
+
+        @app.get(f"{_API}/facts")
+        def facts(response: Response, site_id: str, launch_id: str) -> dict:
+            self._verify_scope(site_id, launch_id)
+            response.headers.update(_NO_STORE)
+            with self._lock:
+                if self._state != "COMPLETED":
+                    raise HTTPException(409, "integer Quick Ping Facts are not confirmed", headers=_NO_STORE)
+            try:
+                rows = read_verified_integer_quick_ping_facts(self._site, self._target)
+            except (OSError, RuntimeError, ValueError, SQLiteError):
+                raise HTTPException(503, "integer Quick Ping Facts verification failed", headers=_NO_STORE) from None
+            return {"facts": [
+                {"receipt_sequence": seq, "receipt_digest": digest, "received_at": stamp,
+                 "probe_sequence": probe, "outcome": "REPLY" if reply else "NO_REPLY", "rtt_ms": rtt}
+                for seq, digest, stamp, probe, reply, rtt in rows
+            ]}
 
         @app.post(f"{_API}/stop")
         def stop(response: Response, site_id: str, launch_id: str) -> dict:
