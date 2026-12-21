@@ -2,8 +2,10 @@ from __future__ import annotations
 
 import hashlib
 import json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
@@ -2142,6 +2144,87 @@ def test_trackside_collection_no_target_does_not_fake_success(tmp_path: Path) ->
     assert result.target_count == 0
     assert result.success_count == 0
     assert result.failed_count == 0
+
+
+@pytest.mark.parametrize(("concurrency", "cancel_after_first_result"), [(10, False), (20, False), (10, True)])
+def test_trackside_switch_branch_bounds_pending_and_drains_admitted_results(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    concurrency: int,
+    cancel_after_first_result: bool,
+) -> None:
+    paths = PathResolver(app_root=tmp_path, data_root=tmp_path)
+    paths.ensure_site_dirs("demo")
+    database = Database(paths.site_db_path("demo"))
+    database.initialize()
+    repository = DeviceRepository(database)
+    cancel = Event()
+    fit_ap_started = Event()
+    switch_started = Event()
+    permits = {}
+    target_count = 2 * concurrency + 3
+    targets = [
+        trackside_optical_collection.TracksideOpticalTarget(
+            key=f"switch-{index}", name=f"switch-{index}", host=f"fixture-{index}", port=22,
+            protocol="ssh", target_type="SWITCH", group_name="fixture", device=Device(),
+        )
+        for index in range(target_count)
+    ]
+    submitted = 0
+    peak_pending = 0
+    persisted: list[str] = []
+
+    class ObservingExecutor(ThreadPoolExecutor):
+        def submit(self, fn, *args, **kwargs):
+            nonlocal submitted, peak_pending
+            if fn is collect_switch:
+                submitted += 1
+                peak_pending = max(peak_pending, submitted - len(persisted))
+            return super().submit(fn, *args, **kwargs)
+
+    def collect_switch(target, artifact_dir, _cancel, _repository, _paths, _site, permit):
+        if target == targets[0]:
+            permits["switch"] = permit
+            switch_started.set()
+        assert fit_ap_started.wait(timeout=5)
+        return trackside_optical_collection.TracksideDeviceCollectionResult(
+            target=target, success=target != targets[1], raw_log_path=str(artifact_dir),
+        )
+
+    def collect_fit_ap(*_args, connection_semaphore, **_kwargs):
+        permits["fit_ap"] = connection_semaphore
+        fit_ap_started.set()
+        assert switch_started.wait(timeout=5)
+        return [], 0, [], []
+
+    def persist(_repository, _ac_repository, result, *, site_name):
+        assert site_name == "demo"
+        assert result.raw_log_path
+        persisted.append(result.target.key)
+        if cancel_after_first_result:
+            cancel.set()
+
+    monkeypatch.setattr(trackside_optical_collection, "ThreadPoolExecutor", ObservingExecutor)
+    monkeypatch.setattr(trackside_optical_collection, "build_station_switch_targets", lambda *_args, **_kwargs: (targets, []))
+    monkeypatch.setattr(trackside_optical_collection, "_collect_one_target", collect_switch)
+    monkeypatch.setattr(trackside_optical_collection, "_collect_fit_ap_optical_subtasks", collect_fit_ap)
+    monkeypatch.setattr(trackside_optical_collection, "_persist_result", persist)
+    result = trackside_optical_collection.collect_trackside_optical(
+        repository, "demo", paths, [], concurrency=concurrency, cancel_event=cancel,
+    )
+
+    admitted = concurrency if cancel_after_first_result else target_count
+    assert submitted == admitted
+    assert peak_pending == concurrency
+    assert permits["switch"] is permits["fit_ap"]
+    assert sorted(persisted) == sorted(target.key for target in targets[:admitted])
+    assert {record.target.key for record in result.results} == set(persisted)
+    assert result.target_count == target_count
+    assert result.success_count == admitted - 1
+    assert result.failed_count == 1
+    assert [(item.name, item.reason) for item in result.skipped] == [
+        (target.name, "cancelled") for target in targets[admitted:]
+    ]
 
 
 @pytest.mark.parametrize(

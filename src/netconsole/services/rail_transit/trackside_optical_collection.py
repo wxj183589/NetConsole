@@ -4,11 +4,12 @@ import json
 import inspect
 import re
 import time
-from concurrent.futures import ThreadPoolExecutor, as_completed
+from concurrent.futures import Future, ThreadPoolExecutor
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
+from queue import SimpleQueue
 from threading import Event, Lock, Semaphore
 from uuid import uuid4
 
@@ -792,21 +793,23 @@ def collect_trackside_optical(
     def collect_switch_branch() -> list[TracksideDeviceCollectionResult]:
         branch_results: list[TracksideDeviceCollectionResult] = []
         with ThreadPoolExecutor(max_workers=max_workers) as executor:
-            futures = []
-            for target in targets:
-                if cancel_event.is_set():
-                    skipped.append(TracksideSkippedTarget(target.name, target.target_type, "cancelled", target.host))
-                    continue
-                device_artifact_dir = (
-                    session_dir
-                    / re.sub(
-                        r"[^A-Za-z0-9._-]+",
-                        "-",
-                        str(target.device_uuid or target.name or "switch"),
-                    ).strip(".-")
-                )
-                futures.append(
-                    executor.submit(
+            remaining = iter(targets)
+            completed: SimpleQueue[Future[TracksideDeviceCollectionResult]] = SimpleQueue()
+
+            def submit_next() -> bool:
+                for target in remaining:
+                    if cancel_event.is_set():
+                        skipped.append(TracksideSkippedTarget(target.name, target.target_type, "cancelled", target.host))
+                        continue
+                    device_artifact_dir = (
+                        session_dir
+                        / re.sub(
+                            r"[^A-Za-z0-9._-]+",
+                            "-",
+                            str(target.device_uuid or target.name or "switch"),
+                        ).strip(".-")
+                    )
+                    future = executor.submit(
                         _collect_one_target,
                         target,
                         device_artifact_dir,
@@ -816,9 +819,15 @@ def collect_trackside_optical(
                         site_name,
                         connection_semaphore,
                     )
-                )
-            for future in as_completed(futures):
-                result = future.result()
+                    future.add_done_callback(completed.put)
+                    return True
+                return False
+
+            # Count both executing and completed-but-unpublished work in this
+            # window. Always drain admitted collectors, even after cancellation.
+            in_flight = sum(submit_next() for _ in range(max_workers))
+            while in_flight:
+                result = completed.get().result()
                 if result.skipped_reason:
                     skipped.append(
                         TracksideSkippedTarget(
@@ -829,10 +838,13 @@ def collect_trackside_optical(
                         )
                     )
                     progress_tracker.mark_switch_skipped(result)
-                    continue
-                branch_results.append(result)
-                persist_switch_result(result)
-                progress_tracker.mark_switch_completed(result)
+                else:
+                    branch_results.append(result)
+                    persist_switch_result(result)
+                    progress_tracker.mark_switch_completed(result)
+                in_flight -= 1
+                if submit_next():
+                    in_flight += 1
         return branch_results
 
     def collect_fit_ap_branch() -> tuple[list[object], int, list[TracksideSkippedTarget], list[dict[str, object]]]:
