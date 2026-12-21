@@ -1,4 +1,4 @@
-"""An operator-approved exclusive writer *reservation*. No write/store API."""
+"""The private, site-one operator-approved collector storage reservation."""
 
 from collections.abc import Iterator
 from contextlib import ExitStack, closing, contextmanager
@@ -15,6 +15,9 @@ from netconsole.repositories.v2_persistent_catalog import (
     _ready_marker,
     _rollback_header,
     TrustedV2CatalogEnrollment,
+)
+from netconsole.repositories.v2_persistent_quick_ping_admission import (
+    AdmittedQuickPing, QuickPingAdmission, _admit_under_held_pins,
 )
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 
@@ -42,9 +45,9 @@ class ApprovedV2CollectorReservation:
 
 
 @contextmanager
-def reserve_persistent_v2_collector(
+def _reserve_persistent_v2_collector(
     approval: ApprovedV2CollectorReservation, *, approved_tasks_file_id: str | None = None,
-) -> Iterator[IntegerCatalog]:
+) -> Iterator[_ReadOnlySite]:
     """Hold one site's pre-provisioned guard and verified read-only Static.
 
     The existing root-level READY receipt is required; this does not admit
@@ -128,4 +131,51 @@ def reserve_persistent_v2_collector(
                 pass
             _no_live_journals(tasks)
         held.callback(closed.set)
-        yield IntegerCatalog(view)
+        yield view
+
+
+@contextmanager
+def reserve_persistent_v2_collector(
+    approval: ApprovedV2CollectorReservation, *, approved_tasks_file_id: str | None = None,
+) -> Iterator[IntegerCatalog]:
+    """Public Catalog view is strictly read-only; never export the leased Tasks path."""
+    with _reserve_persistent_v2_collector(approval, approved_tasks_file_id=approved_tasks_file_id) as site:
+        yield IntegerCatalog(site)
+
+
+@dataclass(frozen=True, slots=True)
+class TrustedQuickPingApproval:
+    """Internal authority from an already-authenticated operator host.
+
+    This is not a request parser, renderer DTO, token minting interface, or
+    independently reachable authentication mechanism. No route consumes it.
+    """
+
+    reservation: ApprovedV2CollectorReservation
+    tasks_file_id: str
+    approved_request: QuickPingAdmission
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.reservation) is not ApprovedV2CollectorReservation
+            or type(self.approved_request) is not QuickPingAdmission
+            or self.reservation.enrollment.primary_site_id is not None
+            or self.reservation.enrollment.site_id != self.approved_request.site_id
+            or type(self.tasks_file_id) is not str
+            or re.fullmatch("[0-9a-f]{32}", self.tasks_file_id) is None
+        ):
+            raise ValueError("Quick Ping requires a scoped original-site Tasks approval")
+
+
+def admit_persistent_quick_ping(
+    authority: TrustedQuickPingApproval, request: QuickPingAdmission,
+) -> AdmittedQuickPing:
+    """Consume the exact one-use authorization, durably admit, never start."""
+    if type(authority) is not TrustedQuickPingApproval or type(request) is not QuickPingAdmission:
+        raise ValueError("explicit trusted operator approval is required")
+    if authority.approved_request != request:
+        raise ValueError("Quick Ping request differs from trusted approval")
+    with _reserve_persistent_v2_collector(
+        authority.reservation, approved_tasks_file_id=authority.tasks_file_id,
+    ) as site:
+        return _admit_under_held_pins(site, request)

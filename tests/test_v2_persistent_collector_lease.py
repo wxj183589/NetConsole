@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, contextmanager
 import os
+import sqlite3
 from dataclasses import replace
 import hashlib
 import json
@@ -184,7 +185,6 @@ def test_tasks_preflight_fails_closed_and_releases_guard(enrolled, drift):
 
 @pytest.mark.skipif(os.name != "nt", reason="requires native Windows file sharing")
 def test_native_tasks_pin_allows_sqlite_open_but_prevents_replacement(tmp_path):
-    import sqlite3
     from netconsole.storage.v2_windows_capture_probe import _Win32
 
     tasks = tmp_path / "tasks.sqlite3"
@@ -200,3 +200,111 @@ def test_native_tasks_pin_allows_sqlite_open_but_prevents_replacement(tmp_path):
         with pytest.raises(OSError):
             tasks.rename(tmp_path / "moved")
     tasks.rename(tmp_path / "moved")
+
+
+@pytest.fixture
+def quick_ping(enrolled):
+    from netconsole.repositories.v2_persistent_quick_ping_admission import _QUICK_PING_ADMISSION_DDL
+
+    reservation, leaf, guard, opened, exclusive = enrolled
+    with sqlite3.connect(leaf / "static.sqlite3") as db:
+        db.executescript(
+            """
+            INSERT INTO devices(device_id,name,kind) VALUES (11,'synthetic switch','switch');
+            INSERT INTO devices(device_id,name,kind,retired) VALUES (33,'retired fixture','switch',1);
+            INSERT INTO management_addresses VALUES (21,11,'PRIMARY','192.0.2.1');
+            INSERT INTO management_addresses VALUES (22,11,'BACKUP','192.0.2.2');
+            INSERT INTO management_addresses VALUES (23,33,'PRIMARY','192.0.2.3');
+            INSERT INTO sources VALUES (7,'synthetic source'),(9,'unbound source');
+            INSERT INTO source_generations VALUES (7,1),(7,2),(9,2);
+            INSERT INTO source_device_bindings VALUES (7,1,1,11),(7,2,1,11),(7,2,2,33);
+            """,
+        )
+    db.close()
+    tasks = leaf / "tasks.sqlite3"
+    with sqlite3.connect(tasks) as db:
+        db.execute(_QUICK_PING_ADMISSION_DDL)
+    db.close()
+    request = collector.QuickPingAdmission(8, 47, 7, 2, 11, 22, "BACKUP")
+    return collector.TrustedQuickPingApproval(reservation, (b"t" * 16).hex(), request), tasks, guard, opened, exclusive
+
+
+def test_positive_durable_typed_admission_and_replay(quick_ping):
+    approval, tasks, _guard, _opened, exclusive = quick_ping
+    request = approval.approved_request
+    before = _snapshot(approval.reservation.enrollment.root)
+    result = collector.admit_persistent_quick_ping(approval, request)
+    assert result == collector.AdmittedQuickPing(8, 47, 1, 1)
+    assert not exclusive
+    assert {p for p, data in _snapshot(approval.reservation.enrollment.root).items() if before.get(p) != data} == {
+        tasks.relative_to(approval.reservation.enrollment.root),
+    }
+    with sqlite3.connect(tasks.as_uri() + "?mode=ro", uri=True) as db:
+        assert db.execute("SELECT task_id,parent_task_id,state FROM tasks").fetchall() == [(1, None, "ADMITTED")]
+        assert db.execute("SELECT session_id,task_id,source_id,generation_id FROM sessions").fetchall() == [(1, 1, 7, 2)]
+        assert db.execute("SELECT * FROM quick_ping_admissions").fetchall() == [(47, 1, 11, 22, "BACKUP")]
+    db.close()
+    after = _snapshot(approval.reservation.enrollment.root)
+    with pytest.raises(ValueError, match="already consumed"):
+        collector.admit_persistent_quick_ping(approval, request)
+    assert not exclusive
+    assert _snapshot(approval.reservation.enrollment.root) == after
+
+
+@pytest.mark.parametrize("change", [
+    {"source_id": 9}, {"generation_id": 1}, {"device_id": 33},
+    {"device_id": 33, "address_id": 23, "role": "PRIMARY"}, {"role": "PRIMARY"}, {"address_id": 999},
+])
+def test_explicit_approval_cannot_override_stale_or_mismatched_static(quick_ping, change):
+    approval, _tasks, _guard, _opened, exclusive = quick_ping
+    request = replace(approval.approved_request, **change)
+    other = replace(approval, approved_request=request)
+    before = _snapshot(approval.reservation.enrollment.root)
+    with pytest.raises(ValueError, match="not current"):
+        collector.admit_persistent_quick_ping(other, request)
+    assert not exclusive
+    assert _snapshot(approval.reservation.enrollment.root) == before
+
+
+def test_scope_mismatch_fails_before_storage_access(quick_ping):
+    approval, _tasks, _guard, opened, _exclusive = quick_ping
+    with pytest.raises(ValueError, match="differs"):
+        collector.admit_persistent_quick_ping(approval, replace(approval.approved_request, admission_id=48))
+    assert not opened
+
+
+@pytest.mark.parametrize("failure", ["schema", "trigger", "partial"])
+def test_no_mutation_without_provisioning_or_after_failed_partial_admission(quick_ping, monkeypatch, failure):
+    approval, tasks, _guard, _opened, exclusive = quick_ping
+    from netconsole.repositories import v2_persistent_quick_ping_admission as store
+
+    if failure in {"schema", "trigger"}:
+        with sqlite3.connect(tasks) as db:
+            if failure == "schema":
+                db.execute("DROP TABLE quick_ping_admissions")
+            else:
+                db.execute("CREATE TRIGGER unexpected AFTER INSERT ON tasks BEGIN DELETE FROM tasks; END")
+        db.close()
+    else:
+        connect = sqlite3.connect
+
+        class InjectedErrorConnection(sqlite3.Connection):
+            def execute(self, sql, params=()):
+                if sql.startswith("INSERT INTO quick_ping_admissions"):
+                    assert self.execute("SELECT count(*) FROM tasks").fetchone() == (1,)
+                    assert self.execute("SELECT count(*) FROM sessions").fetchone() == (1,)
+                    raise sqlite3.OperationalError("injected failure after sessions")
+                return super().execute(sql, params)
+
+        def connect_with_fault(database_uri, *args, **kwargs):
+            if database_uri.endswith("?mode=rw"):
+                kwargs["factory"] = InjectedErrorConnection
+            return connect(database_uri, *args, **kwargs)
+
+        monkeypatch.setattr(store.sqlite3, "connect", connect_with_fault)
+    before = _snapshot(approval.reservation.enrollment.root)
+    expected = sqlite3.OperationalError if failure == "partial" else ValueError
+    with pytest.raises(expected, match={"schema": "provisioned", "trigger": "trigger", "partial": "injected"}[failure]):
+        collector.admit_persistent_quick_ping(approval, approval.approved_request)
+    assert not exclusive
+    assert _snapshot(approval.reservation.enrollment.root) == before
