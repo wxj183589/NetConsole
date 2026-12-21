@@ -1,0 +1,9 @@
+asset_id,path,asset_type,purpose,callers_refs,ownership,validity,problem,category,alternative,preconditions,expected_benefit,risk,evidence_level,analysis_sha,phase
+DCC-01,docs/ARCHITECTURE.md 数据根段,文档冲突,正式数据根定义,—,V1叙述,与V2目标冲突,根路径 D:\NetConsoleData 叙述与 V2 dev-v2 根并行双轨,CONSOLIDATE,目标结构文档体系,裁决,单源,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2
+DCC-02,docs/architecture/ARCHITECTURE_EXCEPTIONS.md,失效引用面,73 项豁免条目指向的历史模块路径,CI 基线,混合,部分失效,逐条路径存在性待核,INVESTIGATE,逐条复核,脚本核路径,门禁真实性,中,E3,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1 调查
+DCC-03,docs/CHANGELOG.md vs core/version.py(1.5.29),版本,版本叙述,发布,V1,有效(V1),V2 无 1.6.x 记录,MIGRATE-V2,V2 版本账,TASK-11,单源,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,接管后
+DCC-04,docs/architecture/netconsole-v2/V2-PRODUCT-EXECUTION-MATRIX.md,状态,34 模块接管状态,研发台账,V2,有效(基线内),随主线推进将过期,KEEP,随 TASK 更新,持续,不误导,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,持续
+DCC-05,docs/development/workspace-layout.md 等,路径叙述,ROG 本地目录规则,本地(E4),V1,仓外不可见,仓内引用本地布局为强制约束,KEEP-V1,V2 规则变量化,目标结构,可移植,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2
+DCC-06,多份总体架构(ARCHITECTURE.md/DESKTOP.md/RUNTIME.md/V2 B01),重复权威,主题重叠,全仓,混合,重复,单主题多源,CONSOLIDATE,逐主题单权威,裁决表,收敛,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2
+DCC-07,docs/reports/ 历史状态描述,时效,历史完成度叙述,引用,V1,历史语义保留,不得以现行实现倒推历史错误,KEEP-EVIDENCE,加索引注记基线,索引化,追溯,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+DCC-08,文档内命令/路径抽样未逐一复核面,失效引用风险,命令与路径声明,—,混合,待核,全量逐条核成本高，以抽样+脚本核路径,INVESTIGATE,脚本化路径存在性检查,工具化,真实性,中,E3,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2 调查

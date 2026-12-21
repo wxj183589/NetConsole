@@ -1,0 +1,13 @@
+asset_id,path,asset_type,purpose,callers_refs,ownership,validity,problem,category,alternative,preconditions,expected_benefit,risk,evidence_level,analysis_sha,phase
+TCA-01,tests/,Python 测试,671 文件 251200 行 6578 函数,pytest,混合,有效,TEST 专用面(124文件 test_v2* 36353行)与正式链混杂,KEEP,T-L0..L3 分层,TASK-22/23,默认集可分账,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+TCA-02,tests/test_v2*.py,V2/TEST 测试,124 文件,pytest,V2(隔离),部分失效预期,多验 TEST-only 接线(类别D),MIGRATE-V2,正式链 T-L3 测试,TASK-05 接线,接管后切换,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,接管后
+TCA-03,tests/test_v2_windows*.py 等11,Windows 专项,回环链/fping/句柄,pytest(Windows),V2,有效,CI Linux 跳过部分(skipif 78处主要来源推定),KEEP,Windows 专项门,TASK-28,真机回归面,低,E3,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+TCA-04,apps/desktop_renderer/**/*.spec.ts,Renderer 测试,295 文件 60631 行,前端门/CI,混合,有效,视觉夹具页(5+)与单元混杂,KEEP,分层标注, inventory 分账,可分账,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+TCA-05,apps/desktop_electron/scripts/*.test.mjs,Electron 契约测试,66 文件群,Electron 门,混合,有效,多为 TEST 窗口 identity 契约,MIGRATE-V2,正式装配契约测试,TASK-01/05,切换不停摆,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,接管后
+TCA-06,tests 中 skipif 标记,跳过标记,78 处原始计数(xfail 0),pytest,混合,长期跳过风险,以平台门为主推定，逐项待核,INVESTIGATE,逐项定性表,Linux collect 实测,假绿面收敛,中,E3,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1 调查
+TCA-07,tests/quality/,质量测试,含 nc_dev_mcp 等,质量门,通用,有效,—,KEEP,—,—,—,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+TCA-08,tests 中 Mock-only 断言抽样,过度Mock,TR-15(phase2),pytest,混合,检出能力弱,类别7假绿,REWRITE,真实调用契约 TASK-22,逐点重写,检出率提升,中,E3,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2
+TCA-09,tests 中字符串存在断言,弱断言,TR-09(phase2),pytest,混合,弱,类别8,REWRITE,行为断言,TASK-22,防回归,低,E3,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2
+TCA-10,继承 phase2 TR-01..18,退役候选,见 phase2 清单,—,混合,见TR表,不重编号,RETIRE-AFTER-TAKEOVER 等,co-retirement 单元,各 RU 触发,见 phase2 估算,见TR表,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,按单元
+TCA-11,tests 中旧轻量包/旧库兼容断言,V1兼容测试,待逐点,pytest,V1,与 V2 约束冲突,类别14/15,KEEP-V1,留 main 维护体系,V2 默认集移除该面,V2 环境纯度,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,V1 体系
+TCA-12,性能/压力测试,性能测试,仓内无 bench harness,无,—,缺失,TA-14,REWRITE,TASK-24 harness,立项,性能托底,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,RC 前

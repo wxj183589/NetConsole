@@ -1,0 +1,13 @@
+asset_id,path,asset_type,purpose,callers_refs,ownership,validity,problem,category,alternative,preconditions,expected_benefit,risk,evidence_level,analysis_sha,phase
+DEP-01,AGENTS.md → .agents/skills/*,依赖边,Skill 路由引用(138行段),Codex,通用,有效,27 技能路由面,CONSOLIDATE,最小技能集,目标结构,上下文,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2
+DEP-02,AGENTS.md → scripts/check_workspace_layout.py,依赖边,Workspace 强制规则引用,本地检查,V1,E4 对象,本地布局,KEEP-V1,留 V1 体系,—,隔离,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,V1
+DEP-03,.github/workflows → tests/ + scripts/quality/*,依赖边,回归入口,CI,混合,有效,仅 main 触发,REWRITE,双触发,TASK-26,证据,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,RC 前
+DEP-04,scripts/quality/baseline_aware_pytest.py → config/ci/baseline_failures.yaml,依赖边,基线排除执行,CI,通用,有效,73 项,KEEP,台账化,TASK-26,收敛,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+DEP-05,tests/ → src/netconsole 生产模块,依赖边,被测关系(phase2 MAP),pytest,混合,见MAP表,TEST-only 面,MIGRATE-V2,T-L3 承接,TASK-23,正式链覆盖,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,接管后
+DEP-06,tests/ → fixtures(conftest/样本字符串),依赖边,夹具依赖,pytest,通用,有效,样本散落,CONSOLIDATE,样本库集中,TASK-22,一致性,低,E3,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2
+DEP-07,scripts/build/* → apps/desktop_electron 构建,依赖边,制品构建,发布,V1,过时对象,appId/桩,MIGRATE-V2,V2 制品线,TASK-11,双装,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,接管后
+DEP-08,docs → scripts/命令引用,依赖边,文档引用脚本 124/209 名,文档,混合,部分失效待核,零引用 85 面,INVESTIGATE,逐个核查,七面法,真冗余,中,E3,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1 调查
+DEP-09,AGENTS.md → .aoci/ + aoci.code.txt,依赖边,AOCI 章驱动索引,Agent,通用,重复维护,双生成物,INVESTIGATE,按需生成,ROG 实测,体积-2.4MB,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1 调查
+DEP-10,scripts/dev/nc_dev_mcp.py → 本地代码检索,依赖边,MCP 检索面,本地(E4),V2开发,不可见运行态,与 ripgrep/AOCI 重叠,INVESTIGATE,裁决,ROG 实测,去重,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1 调查
+DEP-11,.agents/skills (netconsole-*) → 生产领域模块,依赖边,业务技能指向旧链,Codex,V1,迁移候选,技能内容锚 V1 模型,MIGRATE-V2,技能随域迁移,BIZ 接管,V2 语境,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,接管后
+DEP-12,docs/architecture/ARCHITECTURE_EXCEPTIONS.md → 历史模块路径,失效引用边,73 条目路径,CI 审计,混合,待核,路径存在性,INVESTIGATE,脚本核路径,工具化,真实性,中,E3,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1 调查

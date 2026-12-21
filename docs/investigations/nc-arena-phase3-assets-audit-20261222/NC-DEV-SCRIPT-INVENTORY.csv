@@ -1,0 +1,15 @@
+asset_id,path,asset_type,purpose,callers_refs,ownership,validity,problem,category,alternative,preconditions,expected_benefit,risk,evidence_level,analysis_sha,phase
+SCR-01,scripts/build/build_release.py,构建,发布构建（rmtree/copytree 面）,手工发布,V1,有效,含破坏性文件操作模式,REWRITE,V2 制品线,TASK-11,安全面,高,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,接管后
+SCR-02,scripts/build/package_windows.ps1/package_local.ps1,构建,Windows 打包(Remove-Item),手工,V1,有效,删除模式需范围确认,REWRITE,统一构建入口,TASK-11,收敛,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,接管后
+SCR-03,scripts/build/prepare_rc_stage.py,构建,RC stage 生成(buildEnabled=false),RC 流程,V2,桩,恒拒启动设计,KEEP,TASK-01 接线后定性,决策,RC 可达,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,接管后
+SCR-04,scripts/maintenance/compact_task_result_production.py,数据维护,生产任务结果压缩(硬编码盘符),手工,V1,危险模式,触碰生产数据脚本,RETIRE-AFTER-TAKEOVER,V2 台账批替代,TASK-04/07,安全,高,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,接管后
+SCR-05,scripts/maintenance/migrate_unified_data_root.py,数据维护,数据根迁移(copytree),手工,V1,危险模式,根迁移类操作,KEEP-V1,留 V1 体系,—,隔离,高,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,V1
+SCR-06,scripts/maintenance/build_release_site_schema.py,数据,schema 构建(DROP TABLE),手工,V1,危险模式,DROP 面,KEEP-V1,—,—,隔离,高,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,V1
+SCR-07,scripts/dev/nc_dev_mcp.py,MCP,本地 MCP 服务,开发者本地,V2开发,仓库侧有效,运行态 E4,INVESTIGATE,裁决重复面,ROG 实测,去重,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1 调查
+SCR-08,scripts/quality/baseline_aware_pytest.py,质量门,基线感知运行,CI,通用,有效,73 排除执行面,KEEP,加台账,TASK-26,可信,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+SCR-09,scripts/check_workspace_layout.py,治理,本地布局检查(E4 对象),ROG 本地,V1,仓内逻辑自洽,对象为本地文件系统,KEEP-V1,—,—,隔离,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,V1
+SCR-10,scripts/maintenance/benchmark_mesh_analysis_loading.py 等,实验,历史基准脚本,手工,V1,实验性,与 E 文档对应,EXPERIMENTAL,TASK-24 harness,立项,可复现,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+SCR-11,scripts/dev/ground_unattended_r2_3_1_simulation.py,实验,地面模拟(rmtree 面),手工,V2,实验性,临时模拟资产,EXPERIMENTAL,归档或 harness 化,定性,隔离,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+SCR-12,scripts/ 零引用候选 85 文件面,脚本群,静态零引用样本(audit_*/analyze_*等),未知(动态调用可能),混合,待核,静态无引用≠可删,INVESTIGATE,逐个动态核查,七面引用核查,真冗余识别,中,E3,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1 调查
+SCR-13,scripts/backfill_ap_optical_treatment_events.py 等硬编码盘符9文件,数据维护,回填/诊断类,手工,V1,危险模式面,硬编码 D:\ 路径,KEEP-V1,留 V1 体系,—,隔离,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,V1
+SCR-14,scripts/build/installer-data-root.nsh(apps侧),安装,安装器数据根写入,构建,V1,有效,V2 身份未接线,MIGRATE-V2,V2 独立身份,TASK-11,共存,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,接管后

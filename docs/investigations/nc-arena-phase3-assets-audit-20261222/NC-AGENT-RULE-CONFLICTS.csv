@@ -1,0 +1,11 @@
+asset_id,path,asset_type,purpose,callers_refs,ownership,validity,problem,category,alternative,preconditions,expected_benefit,risk,evidence_level,analysis_sha,phase
+AGC-01,AGENTS.md:171-278,Agent规范,AOCI 使用全章(108行/278行=39%),全仓 Agent,通用,有效但过重,单工具流程占近四成篇幅，与检索类脚本能力重叠未裁决,CONSOLIDATE,最小规则集(目标结构),ROG 侧 AOCI 实测,每任务必读范围下降,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2
+AGC-02,"AGENTS.md:10-24,57-63",Agent规范,Workspace Authority 与硬编码 D:\NetConsoleData(-dev),全仓,V1 现行,在 ROG 有效，仓外不可见,版本化文件硬编码本机路径；与 V2 dev-v2 根叙述并行,REWRITE,V2 规则引用变量化根名,目标结构设计,跨机可移植,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2
+AGC-03,AGENTS.md:90-98,Agent规范,Change Impact L1-L4 与共享层稳定窗口,变更流程,通用,有效,命名与测试层级 L0-L6 易混淆(phase2 已注记),KEEP,保留并注记区分,—,混淆消除,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+AGC-04,AGENTS.md:138-170,Agent规范,Skill 路由表,Codex,通用,有效,27 技能路由与目标最小集未对齐；桩技能路由价值待测,CONSOLIDATE,最小技能集,调用频次统计(ROG),上下文,低,E3,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2
+AGC-05,docs/DEVELOPMENT_RULES.md vs AGENTS.md,规范,双份研发规则来源,开发者,混合,潜在冲突,主题重叠(规则条文双源),CONSOLIDATE,单权威(AGENTS),逐条裁决,双源收敛,中,E3,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2
+AGC-06,docs/architecture/ARCHITECTURE_EXCEPTIONS.md + config/ci/baseline_failures.yaml,门禁规范,73 项架构发现基线豁免,CI,混合,长期豁免,与 AGENTS 严格门禁叙述张力；无到期,REWRITE,台账化(owner/到期),TASK-26,门禁可信,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+AGC-07,.aoci/config.json + baseline.json,认知基线,AOCI 基线 1.22MB,AOCI 流程,通用,重复维护,生成基线入 Git，每轮认知更新产生大 diff,INVESTIGATE,按需生成/瘦身,ROG 实测频次,仓库体积与噪声,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1 调查
+AGC-08,aoci.code.txt(根),生成索引,代码-volume 知识 1.24MB,AOCI,通用,生成资产,与 .aoci/baseline 双份生成物,GENERATED,生成但不入 Git(候选),流程裁决,-1.24MB,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1 调查
+AGC-09,AGENTS.md 全篇,上下文成本,278 行 20860 字符,每次任务,通用,负担可测,叠加 27 SKILL(总约 5.9万字符)与按任务路由相关技能精选,CONSOLIDATE,按任务最小集,路由实测,上下文可测下降,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2
+AGC-10,scripts/dev/nc_dev_mcp.py,MCP工具,本地 MCP 服务实现,开发者本地(E4),V2开发,仓库侧自洽,与 grep/rg/AOCI 检索重叠面未裁决；运行态不可见,INVESTIGATE,保留裁决后定,ROG 实测,避免重复建设,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1 调查

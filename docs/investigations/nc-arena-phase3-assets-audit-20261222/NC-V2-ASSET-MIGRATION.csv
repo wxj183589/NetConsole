@@ -1,0 +1,11 @@
+asset_id,path,asset_type,purpose,callers_refs,ownership,validity,problem,category,alternative,preconditions,expected_benefit,risk,evidence_level,analysis_sha,phase
+MIG-01,scripts/quality/* + baseline_aware_pytest,迁移,质量门脚本群,CI,通用,有效,73 排除无到期,MIGRATE-V2,台账化后入 V2 门,TASK-26,可信门禁,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,RC 前
+MIG-02,.agents/skills/netconsole-*-skill (业务7项),迁移,业务技能,Codex,V1,锚旧模型,随 BIZ 接管迁移语境,MIGRATE-V2,逐域迁移,BIZ 接管,V2 语境,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,接管后
+MIG-03,docs/architecture/netconsole-v2/,迁移,V2 规范集合,研发,V2,现行权威,与根级文档并行,KEEP,单权威裁决,DOCS 专项,单源,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2
+MIG-04,docs/release/ 构建发布规范,迁移,发布流程文档,发布,V1,历史证据,V2 流程未落字,MIGRATE-V2,V2 发布规范,TASK-11,双线,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,接管后
+MIG-05,scripts/build/installer-data-root.nsh,迁移,安装器根写入,构建,V1,有效,V2 身份键未接,MIGRATE-V2,V2 独立键,TASK-11,共存,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,接管后
+MIG-06,tests 中 F01-F13 契约(TR-17),迁移,缺陷防回归,pytest,混合,有效需迁移形态,规模探针承接,MIGRATE-V2,探针测试,TASK-23,回归不丢,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2
+MIG-07,scripts/dev/nc_dev_mcp.py,迁移,MCP 检索工具,本地,V2,待裁决,重叠面,INVESTIGATE,裁决后定,ROG 实测,去重,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1 调查
+MIG-08,.github/workflows,迁移,CI 工作流,GitHub,V1默认,过时触发面,双触发+分片(TASK-26),REWRITE,V2 门禁四件套,TASK-26,证据链,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,RC 前
+MIG-09,AGENTS.md,迁移,研发总规,全仓,V1叙述,锚本地/V1,V2 最小规则集,REWRITE,目标结构设计,S2,上下文,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2
+MIG-10,docs/ARCHITECTURE.md,迁移,总架构,全仓,混合,部分过时,与 V2 B01 对齐,CONSOLIDATE,单权威裁决,DOCS 专项,收敛,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2

@@ -1,0 +1,25 @@
+asset_id,path,asset_type,purpose,callers_refs,ownership,validity,problem,category,alternative,preconditions,expected_benefit,risk,evidence_level,analysis_sha,phase
+AST-01,tests/,测试代码,Python 测试主体 671 文件 251200 行,pytest/CI(仅main触发),V1+V2混合,有效,V2 TEST 专用面与正式链测试混杂；展开用例待测,KEEP,分层后 T-L0..L3(phase2),TASK-22/23 分层,冗余识别后默认集瘦身,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1 分层
+AST-02,scripts/maintenance/,研发脚本,85 文件 39318 行：数据维护/修复/分析一次性脚本沉积,手工执行为主，124/209脚本名被文档引用,V1为主,部分有效,多为一次性任务脚本，含硬编码盘符9文件、DELETE FROM 5文件,INVESTIGATE,逐个定性后分流域,逐脚本用途确认,可退役量待逐个点数(不先验),中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1 调查
+AST-03,scripts/dev/,研发脚本,56 文件 13053 行：开发辅助含 nc_dev_mcp,开发者手工,混合,有效,含 tray e2e ps1(Remove-Item),CONSOLIDATE,统一开发入口(目标体系),入口收敛设计,重复启动路径合并,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2
+AST-04,scripts/build/,构建脚本,23 文件 8188 行：安装包/发布构建,CI 外手工+部分CI,V1制品为主,部分过时,rc stage buildEnabled=false 桩；V1 appId,REWRITE,V2 制品线(TASK-01/11),TASK-01/11,V2 双形态制品可达,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,接管后
+AST-05,scripts/architecture+quality/,架构/质量门,29 文件 4410 行：架构契约/基线感知pytest/布局检查,CI 7 jobs,混合,有效,聚合门 73 项基线排除无到期,KEEP,保留并加台账,TASK-26,门禁可信度,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+AST-06,tools/,研发工具,6 文件 2166 行,手工,通用,有效,近月低更新(2026-11-14),KEEP,—,—,小,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+AST-07,docs/reports/,文档,460 文件 442885 行：历史研发/验收报告+截图证据,引用为主,V1历史,历史证据,占 docs 行数78%；含1.21MB runtime evidence json 与大量PNG,KEEP-EVIDENCE,证据索引(不进默认上下文),建索引后与日常集分离,Agent 上下文负担下降(按需读),低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1 索引
+AST-08,docs/architecture/netconsole-v2/,权威规范(V2),114 文件 B/C/D/E 编号体系,V2 研发默认,V2,有效,与根级 ARCHITECTURE.md 等并行权威,KEEP,单主题单权威(目标),合并裁决,权威收敛,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2
+AST-09,docs/architecture/(根级),规范群,ARCHITECTURE/ADR/COMPLIANCE/RUNTIME等130文件群内,全仓,V1+V2混合,部分过时,数据根/版本/分支叙述与V2目标不一致点,CONSOLIDATE,逐主题裁决权威源,DOCS 专项,冲突收敛,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2
+AST-10,docs/investigations/,历史证据,202 文件 51317 行：含 phase1/2 审计(本地新增于审计分支),引用,混合,历史证据,自维护索引缺失,KEEP-EVIDENCE,证据索引,索引化,按需加载,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+AST-11,docs/autonomous-development/ + archive/ + research/,历史文档群,161+163+192 文件：自主研发记录/归档/调研,引用,V1,历史证据,与现行规范并行易误读为现行,KEEP-EVIDENCE,归档区划与索引状态标注,目录状态声明,误读减少,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+AST-12,.agents/skills/ (27 SKILL.md),Agent 规范,27 技能 34 文件 1556 行,Codex 路由(AGENTS:138),混合,多数有效,4 个 8 行桩技能；多技能与 MCP/dev 工具重叠待查,CONSOLIDATE,最小技能集(目标结构),逐技能验证收益,上下文负担(见专项报告),低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2
+AST-13,AGENTS.md（根）,Agent 规范,278 行 20860 字符,全仓默认,V1叙述为主,部分过时,硬编码 ROG 本地路径与 Authority；AOCI 章108行占比36%,REWRITE,V2 最小规则集(本阶段设计),规则裁剪,每任务上下文下降,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2
+AST-14,.aoci/ + aoci.code.txt,生成索引,baseline.json 1.22MB + aoci.code.txt 1.24MB + config,AGENTS AOCI 章驱动,通用,重复维护,生成物入 Git 且体积各1.2MB；与脚本检索能力重叠,INVESTIGATE,按需生成不入Git(候选),流程实测(ROG侧E4),仓库体积-2.4MB量级+更新噪声,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1 调查
+AST-15,.github/workflows/engineering-hardening.yml,CI,364 行 7 jobs,GitHub Actions,V1默认对象,部分过时,仅 main 触发；75min 回归上限；73基线排除,REWRITE,V2 双触发+分片,TASK-26,V2 证据链,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,RC 前
+AST-16,config/,配置,19 文件 7834 行：CI 基线等,CI/脚本,混合,有效,baseline 无到期字段,KEEP,加 owner/到期,TASK-26,豁免收敛,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+AST-17,resources/tools/windows-x64/,第三方二进制,fping/iperf3 等 dll/exe 约10MB+146k行文本,正式采集运行时,通用,有效,cygwin dll 体积大但为发行需要,KEEP,—,—,—,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+AST-18,resources/(根+branding),资产,图标/品牌与根部数据文件,构建,通用,有效,—,KEEP,—,—,—,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+AST-19,README 文件群(267),文档,全仓目录 README(含 .github 3行桩),check_directory_readmes 门禁,混合,形式有效,多为极短占位，信噪比低,CONSOLIDATE,只保留有信息量者,门禁规则修订,检索噪声下降,低,E2,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2
+AST-20,apps/*/tests + fixtures,测试资产,Renderer 295测试文件 60631行+Electron 66文件群,前端/Electron 门,混合,有效,视觉夹具页与回归混杂,KEEP,分层标注,TEST 专项,可分账,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+AST-21,scripts/dev/nc_dev_mcp.py + docs/testing/NC_DEV_MCP.md,MCP 工具,4 文件群,开发者(本地运行E4),V2开发,仓库侧自洽,本地运行状态不可见,INVESTIGATE,ROG 侧确认后定性,本地实测,避免重复检索建设,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1 调查
+AST-22,*.ps1(7)+*.bat(2),脚本,2024+18 行：打包/tray e2e,手工,V1,部分有效,Remove-Item 3 文件,REWRITE,统一构建入口后退役,TASK-11 后,Windows 制品链收敛,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,接管后
+AST-23,docs/release/(16文件),发布文档,HZ9/HZ10 验收、BUILD_AND_RELEASE,发布流程,V1,历史证据,V2 制品流程未落字此处,MIGRATE-V2,V2 发布规范重写,TASK-11,双线发布可分,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,接管后
+AST-24,artifacts/,构建产物目录,13 文件 307 行,引用,通用,几乎空,—,KEEP,—,—,—,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1

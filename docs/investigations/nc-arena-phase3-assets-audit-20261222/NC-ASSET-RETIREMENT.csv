@@ -1,0 +1,13 @@
+asset_id,path,asset_type,purpose,callers_refs,ownership,validity,problem,category,alternative,preconditions,expected_benefit,risk,evidence_level,analysis_sha,phase
+RET-01,继承 PR-01/PR-03 (phase2),生产退役,identity_mapping/migration_preview,—,V2废止项,目标废止,—,RETIRE-NOW,无,引用七面复核,153行+,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1 立即
+RET-02,继承 TR-01/TR-02 (phase2),测试退役,对应测试,—,—,目标废止,—,RETIRE-NOW,无(同批),PR 同批,文件级,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1 立即
+RET-03,aoci.code.txt + .aoci/baseline.json,生成资产,双份生成索引 2.45MB,AOCI,通用,重复维护,与脚本检索重叠,GENERATED,按需生成不入Git(候选),ROG 侧频次实测,-2.45MB 与 diff 噪声,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1 调查
+RET-04,scripts/ 零引用候选 85 文件面,脚本,audit_*/analyze_* 一次性脚本,未知,混合,待核,动态调用未证伪,INVESTIGATE,逐个核查后定性,七面引用核查,真冗余(待定量),中,E3,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1 调查
+RET-05,docs/reports/ 与 autonomous-development/,文档,历史过程文档日常不可见化,引用,V1,历史证据,不进默认上下文,KEEP-EVIDENCE,证据索引,索引化,上下文按需,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+RET-06,README 桩群(267中的极短者),文档,占位 README,门禁,混合,信噪比低,多为极短占位无信息量,CONSOLIDATE,门禁修订,规则审,检索质量,低,E2,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2
+RET-07,scripts/maintenance/ 一次性数据脚本,脚本,回填/修复类,手工,V1,危险模式面,含硬编码盘符与DELETE,KEEP-V1,留 V1 维护,—,隔离,高,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,V1 体系
+RET-08,继承 PR-11/PR-13/PR-14/PR-20 (phase2),生产退役,域级旧链群,正式链,V1,接管后,—,RETIRE-AFTER-TAKEOVER,V2 正式链,各 BIZ 验收,域级大头,高,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,接管后
+RET-09,继承 TR-05/TR-13/TR-14/TR-16/TR-18 (phase2),测试退役,绑定测试群,pytest,混合,随生产,—,RETIRE-WITH-PRODUCTION,T-L3 承接,RU 单元触发,见 phase2,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,接管后
+RET-10,docs/phase582/ + phase584/,文档,阶段性过程文档,引用,V1,历史证据,—,KEEP-EVIDENCE,索引,—,按需,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+RET-11,resources/tools 二进制发行件,资产,dll/exe,运行时,通用,有效,体积为发行需要,KEEP,—,—,—,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+RET-12,scripts/dev/ground_unattended_r2_3_1_simulation.py,实验脚本,临时模拟,手工,V2,实验性,—,EXPERIMENTAL,归档/harness,定性,隔离,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1

@@ -1,0 +1,15 @@
+asset_id,path,asset_type,purpose,callers_refs,ownership,validity,problem,category,alternative,preconditions,expected_benefit,risk,evidence_level,analysis_sha,phase
+DOC-01,docs/reports/,历史报告,460 文件 442885 行(占docs 78%),引用,V1,历史证据,含截图与运行时证据大文件,KEEP-EVIDENCE,证据索引,索引化,按需加载,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+DOC-02,docs/investigations/,历史证据,202 文件 51317 行,引用,混合,历史证据,含本两阶段审计目录,KEEP-EVIDENCE,证据索引,索引化,可追溯,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+DOC-03,docs/architecture/netconsole-v2/,权威规范,114 文件 B/C/D/E,V2 研发,V2,当前权威,与根级架构文档并行,KEEP,V2 权威集合,合并裁决,单源,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2
+DOC-04,docs/architecture/(根级130文件群),规范群,总架构/ADR/合规/运行时等,全仓,混合,部分过时,数据根叙述与 V2 dev-v2 并行,CONSOLIDATE,逐主题裁决权威源,DOCS 专项,冲突收敛,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2
+DOC-05,docs/ARCHITECTURE.md,总架构,正式架构声明(Electron+Vue+FastAPI),全仓,混合,部分过时,数据根与任务书V2根不一致,CONSOLIDATE,与 DOC-03 对齐,裁决,单源,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2
+DOC-06,docs/autonomous-development/,历史记录,161 文件自主研发过程记录,引用,V1,历史证据,易误读为现行规范,KEEP-EVIDENCE,状态标注,目录声明,误读减少,低,E2,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+DOC-07,docs/archive/ + research/,历史文档,163+192 文件,引用,V1,历史证据,—,KEEP-EVIDENCE,索引,—,按需,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+DOC-08,docs/release/,发布,16 文件 HZ9/10 与构建发布,发布流程,V1,历史证据,V2 发布流程未在此,MIGRATE-V2,V2 发布规范,TASK-11,双线清晰,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,接管后
+DOC-09,docs/testing/ (含 NC_DEV_MCP.md),测试规范,12 文件,测试,混合,有效,MCP 文档与实现分置,KEEP,—,—,—,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+DOC-10,README 群(267),说明,目录说明(含3行桩),门禁生成驱动,混合,形式有效,信噪比低,CONSOLIDATE,有信息量保留,门禁修订,检索质量,低,E2,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2
+DOC-11,docs/CHANGELOG.md,版本记录,变更日志,发布,V1,有效,V2 版本线未启(1.5.29),KEEP-V1,V2 新账,TASK-11,版本单源,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,接管后
+DOC-12,docs/development/ + dev/,研发指南,101 文件群,开发者,混合,部分过时,仓库布局/工作区规则（含本地路径叙述）,CONSOLIDATE,与 AGENTS 对齐,裁决,双源收敛,中,E3,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2
+DOC-13,CSV 清单类文档(phase1/2/3),结构化清单,审计交付 CSV,Codex 研发,V2,当前证据,—,KEEP,随任务更新,—,可执行,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,持续
+DOC-14,Mermaid/架构图(docs内嵌),图,架构图多处,规范文档,混合,待逐图核,与实现一致性未逐图验,INVESTIGATE,逐图核对,抽样审计,真实性,中,E3,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2 调查

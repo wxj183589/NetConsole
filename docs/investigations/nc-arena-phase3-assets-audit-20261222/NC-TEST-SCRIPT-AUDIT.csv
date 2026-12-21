@@ -1,0 +1,11 @@
+asset_id,path,asset_type,purpose,callers_refs,ownership,validity,problem,category,alternative,preconditions,expected_benefit,risk,evidence_level,analysis_sha,phase
+TSA-01,scripts/quality/baseline_aware_pytest.py,运行器,基线感知 pytest 包装(73项排除执行面),CI python-regression,通用,有效,排除无到期(策略本身严格),KEEP,加台账到期,TASK-26,门禁收敛,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+TSA-02,tests/conftest.py,环境初始化,单文件,pytest,通用,有效,阶段内临时库策略需与 TASK-23 对齐,KEEP,—,—,—,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+TSA-03,scripts/testing/ (3文件 302行),测试辅助,测试启动/汇总类,手工/CI,混合,有效,与 CI job 功能重叠待核,CONSOLIDATE,统一测试入口,目标结构,单入口,低,E3,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2
+TSA-04,scripts/dev/tray_site_sync_e2e.ps1,E2E 脚本,托盘同步端到端(Remove-Item),手工,V1,待核,含破坏性删除模式，需人工确认范围,INVESTIGATE,V2 E2E(T-L4)替代,TASK-28,安全面收敛,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,调查
+TSA-05,scripts/maintenance/*bench*,性能脚本,benchmark_mesh_analysis_loading 等,手工,V1,历史实验,E 系列测量来源脚本混杂,EXPERIMENTAL,TASK-24 harness,立项,可复现,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+TSA-06,.github/workflows/engineering-hardening.yml,CI 运行器,7 jobs 含回归/前端/Electron,GitHub,V1默认,部分过时,仅 main 触发；连推取消掩盖失败,REWRITE,分片+双触发,TASK-26,V2 证据,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,RC 前
+TSA-07,pytest 默认收集(tests/),收集面,6578 函数+579 parametrize,本地默认,混合,待测展开数,展开/耗时未测,KEEP,collect 基线,环境就绪,可度量,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+TSA-08,Electron 测试运行器(mjs 契约),运行器,66 文件群,Electron 门,混合,有效,含 TEST 窗口面,MIGRATE-V2,正式装配契约,TASK-01,切换,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,接管后
+TSA-09,Renderer 测试运行器,运行器,295 spec,前端门,混合,有效,视觉夹具混杂,KEEP,分账,—,—,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+TSA-10,scripts/quality/check_*.py 群,检查脚本,布局/目录/路径守卫,CI Docs guards,通用,有效,多为文本级检查,KEEP,保留,—,—,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1

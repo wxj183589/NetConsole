@@ -1,0 +1,9 @@
+asset_id,path,asset_type,purpose,callers_refs,ownership,validity,problem,category,alternative,preconditions,expected_benefit,risk,evidence_level,analysis_sha,phase
+TFX-01,tests/conftest.py + tests/fixtures类目录,夹具,pytest 夹具面,tests 全集,通用,有效,与脚本内硬编码样本并存,KEEP,集中治理,—,一致性,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+TFX-02,apps/desktop_electron/tests/fixtures/,夹具,Electron fixtures(含终端回放脚本),Electron 测试,混合,有效,—,KEEP,—,—,—,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+TFX-03,apps/desktop_renderer/tests/visual/*Fixture.vue,视觉夹具,5+ 页面夹具,视觉门,混合,有效,属开发资产非回归本体,CONSOLIDATE,与回归分账,inventory,分账,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+TFX-04,仓内 .sqlite3/.db/.zip 跟踪文件,数据夹具,0 个(普查确认),—,—,优,无大二进制夹具入 Git,KEEP,保持,—,—,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+TFX-05,docs/reports/**/screenshots/*.png,证据图片,数十 MB 级截图群(单图至0.46MB),报告引用,V1历史,历史证据,体积大但为验收证据,KEEP-EVIDENCE,证据索引+按需,索引化,上下文按需,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+TFX-06,resources/tools/windows-x64/ 二进制,工具二进制,dll/exe 约10MB,正式运行时,通用,有效,第三方发行件,KEEP,哈希清单已有(.gitattributes),—,—,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+TFX-07,合成响应/日志样本(代码内字符串),样本,fping/syslog 合成文本,组件测试,混合,有效,散落于测试代码内,CONSOLIDATE,样本库集中,TASK-22,可维护,低,E3,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2
+TFX-08,docs/reports/mesh-phase11-9/sixth-round-runtime-evidence.json,运行证据,1.21MB 单文件,历史报告,V1,历史证据,生成型证据入 Git,KEEP-EVIDENCE,证据索引,—,体积账面,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1

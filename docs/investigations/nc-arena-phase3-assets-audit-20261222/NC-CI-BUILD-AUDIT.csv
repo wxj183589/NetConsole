@@ -1,0 +1,13 @@
+asset_id,path,asset_type,purpose,callers_refs,ownership,validity,problem,category,alternative,preconditions,expected_benefit,risk,evidence_level,analysis_sha,phase
+CI-01,.github/workflows/engineering-hardening.yml,CI,唯一 workflow 364行7 jobs,GitHub Actions,V1默认,部分过时,push 仅 main，nc-v2 直推无运行,REWRITE,双触发+分片,TASK-26,V2 证据链,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,RC 前
+CI-02,workflow: python-regression job,CI,全量回归 timeout 75min,CI,混合,畸高,含 73 项基线排除聚合门,REWRITE,T-L0/L1快集+T-L2/L3慢集,TASK-26,反馈分钟级,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,RC 前
+CI-03,workflow: concurrency cancel-in-progress,CI,连推取消策略,CI,通用,掩盖失败,cancelled 与 failure 难区分,REWRITE,限定取消范围,TASK-26,可信,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+CI-04,workflow: pip/pnpm cache,CI,依赖缓存,CI,通用,有效,缓存键与 lockfile 绑定待核,KEEP,—,—,构建加速,低,E3,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+CI-05,workflow: Architecture contract job,架构门,契约检查(聚合门被基线排除面),CI,混合,部分豁免,73 项以基线文件排除,REWRITE,台账化+聚合恢复,TASK-26,门禁真实,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,RC 前
+CI-06,scripts/build/build_edition_installers.py 等,构建,Full/Customer 制品线,手工/发布,V1,过时对象,V1 appId 制品,MIGRATE-V2,V2 双形态线,TASK-11,V2 制品,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,接管后
+CI-07,scripts/build/prepare_rc_stage.py,构建,RC stage(恒拒桩),RC 流程,V2,桩,buildEnabled=false,KEEP,接线决策,TASK-01,RC 路径,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,接管后
+CI-08,数字签名要求面,发布,无签名构建允许(既定),制品,V2,符合约束,未见强制签名门(与允许一致),KEEP,—,—,—,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
+CI-09,workflow: Main contract smoke,CI,主进程冒烟,CI,混合,有效,V2 正式入口冒烟缺位,MIGRATE-V2,正式装配冒烟(T-L3),TASK-01/05,正式链托底,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,接管后
+CI-10,workflow: Docs/path/diff guards,CI,文档与路径守卫,CI,通用,有效,README 门禁驱动 267 桩文件,CONSOLIDATE,门禁规则修订,DOCS 专项,信噪比,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S2
+CI-11,Windows 构建面(GitHub runner),构建,Linux runner 为主,CI,混合,V2 缺位,Windows 原生构建/安装验收不在 workflow,REWRITE,windows job(专项),TASK-28,真机证据,中,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,RC2
+CI-12,artifacts/ 与构建产物管理,产物,13 文件仓内产物,引用,通用,近空,本地构建产物治理在 AGENTS,KEEP,—,—,—,低,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5,S1
