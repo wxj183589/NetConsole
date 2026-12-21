@@ -117,7 +117,7 @@ describe('Job Center polling store', () => {
 
     store.acquirePolling('device-detail-panel')
     expect(FakeWebSocket.instances).toHaveLength(1)
-    expect(FakeWebSocket.instances[0].url).toBe('ws://127.0.0.1:5173/ws/tasks')
+    expect(FakeWebSocket.instances[0].url).toBe('ws://127.0.0.1:5173/ws/tasks?snapshot=metadata-v1')
 
     const completed = { ...task, status: 'COMPLETED' as const, progress: 100 }
     await vi.waitFor(() => expect(store.tasks).toEqual([task]))

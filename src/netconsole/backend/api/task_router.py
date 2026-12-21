@@ -109,15 +109,20 @@ async def task_events_socket(websocket: WebSocket) -> None:
     await websocket.accept()
     service: TaskApplicationService = websocket.app.state.task_service
     subscription = service.events.open_stream()
+    metadata_only = websocket.query_params.getlist("snapshot") == ["metadata-v1"]
+
     def initial_snapshot() -> tuple[int, dict]:
         sequence = service.last_event_sequence()
-        tasks = [task_dto(item).model_dump(mode="json") for item in service.list_tasks(limit=200)]
+        # The opt-in client refreshes the scoped list independently. Do not hydrate
+        # every historical result merely to notify it that the stream is ready.
+        tasks = [] if metadata_only else [task_dto(item).model_dump(mode="json") for item in service.list_tasks(limit=200)]
         return sequence, {
             "type": "snapshot",
             "time": "",
             "payload": {
                 "tasks": tasks,
                 "unicode_probe": "宁波地铁1号线 · 任务已完成",
+                **({"snapshot_mode": "metadata-v1"} if metadata_only else {}),
             },
         }
 

@@ -416,7 +416,7 @@ export const useTaskStore = defineStore('tasks', () => {
     if (typeof WebSocket === 'undefined' || !window.location) return
     if (socket && socket.readyState <= WebSocket.OPEN) return
     socketReconnectEnabled = true
-    socket = new WebSocket(resolveWebSocketUrl('/ws/tasks'))
+    socket = new WebSocket(resolveWebSocketUrl('/ws/tasks?snapshot=metadata-v1'))
     const connected = socket
     socket.onopen = () => {
       if (socket !== connected) return
