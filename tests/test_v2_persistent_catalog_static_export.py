@@ -1,0 +1,83 @@
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from netconsole.backend import v2_persistent_catalog as service
+from netconsole.repositories.v2_integer_foundation import initialize_integer_site
+
+
+_SITE = 7001
+_TOKEN = "a-synthetic-desktop-session-value-for-v2"
+_LAUNCH = "a" * 32
+_HEADERS = {"x-netconsole-session": _TOKEN}
+
+
+@pytest.fixture
+def synthetic_catalog_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    monkeypatch.delenv("NETCONSOLE_DEV_REAL_DATA", raising=False)
+    root = tmp_path / "_runs" / "catalog" / "one"
+    root.mkdir(parents=True)
+    monkeypatch.setattr("netconsole.repositories.v2_integer_foundation.test_data_root_base", lambda: tmp_path)
+    site = initialize_integer_site(root, _SITE)
+    line = site.register_organization("Synthetic line", "line")
+    depot = site.register_organization("Synthetic depot", "depot", parent_id=line)
+    site.register_site_profile("Synthetic site", line)
+    ac = site.register_device("Synthetic AC", kind="ac", org_id=depot)
+    fit_ap = site.register_device("Synthetic FIT-AP", kind="fit_ap", org_id=depot)
+    site.enroll_fit_ap(fit_ap, ac)
+    site.register_management_address(ac, "PRIMARY", "192.0.2.10")
+    site.register_management_address(ac, "BACKUP", "192.0.2.11")
+    site.register_port(ac, "synthetic-uplink")
+    scope = SimpleNamespace(
+        site_id=site.site_id,
+        active=lambda: True,
+        _open=site._open,
+    )
+
+    @contextmanager
+    def authorized_scope(_enrollment):
+        yield scope
+
+    monkeypatch.setattr(service, "open_pinned_catalog_scope", authorized_scope)
+    return site
+
+
+def test_persistent_service_static_export_is_read_only_and_no_clobber(synthetic_catalog_scope):
+    site = synthetic_catalog_scope
+    before = {
+        path.relative_to(site.root): path.read_bytes()
+        for path in site.root.rglob("*")
+        if path.is_file()
+    }
+    enrollment = object()
+
+    with service.open_v2_persistent_catalog(
+        enrollment, session_token=_TOKEN, launch_id=_LAUNCH,
+    ) as app, TestClient(app) as client:
+        assert client.get("/api/v2/integer/static-snapshot").status_code == 401
+        assert client.get(
+            "/api/v2/integer/static-snapshot",
+            params={"site_id": "7002"}, headers=_HEADERS,
+        ).status_code == 409
+        response = client.get(
+            "/api/v2/integer/static-snapshot",
+            params={"site_id": str(_SITE)}, headers=_HEADERS,
+        )
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+        assert response.content == site.export_static_snapshot(include_site_profile=True)
+        assert client.post(
+            "/api/v2/integer/static-snapshot",
+            params={"site_id": str(_SITE)}, headers=_HEADERS,
+        ).status_code == 405
+
+    assert {
+        path.relative_to(site.root): path.read_bytes()
+        for path in site.root.rglob("*")
+        if path.is_file()
+    } == before
