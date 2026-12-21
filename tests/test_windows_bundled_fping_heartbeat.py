@@ -10,6 +10,7 @@ import os
 from pathlib import Path
 import sqlite3
 import subprocess
+from threading import Event
 from types import SimpleNamespace
 from uuid import UUID
 
@@ -25,6 +26,7 @@ from netconsole.services.ground_unattended import heartbeat_v2
 from netconsole.storage import v2_windows_capture_probe as probe
 from netconsole.storage.v2_heartbeat_timing_witness import HeartbeatTimingWitness, TIMED_HEARTBEAT_SELECTOR, verified_inputs
 from netconsole.storage.v2_windows_heartbeat_test_storage import (
+    _HeartbeatReceiptSegment,
     heartbeat_windows_test_scope,
     open_private_windows_test_heartbeat,
 )
@@ -106,7 +108,11 @@ def test_bundled_loopback_child_has_three_responses_and_durable_replay(private_g
         Popen=observed_launch, DEVNULL=subprocess.DEVNULL, PIPE=subprocess.PIPE,
         STDOUT=subprocess.STDOUT, CREATE_NO_WINDOW=subprocess.CREATE_NO_WINDOW,
     ))
-    count = heartbeat_v2.capture_windows_test_heartbeat_loopback(root, stream, site_alias=_SITE, roster=_ROSTER)
+    observed = []
+    count = heartbeat_v2.capture_windows_test_heartbeat_loopback(
+        root, stream, site_alias=_SITE, roster=_ROSTER, stop_event=Event(), process_observer=observed.append,
+    )
+    assert launched == observed
     assert len(launched) == 1 and launched[0].poll() == 0
     replay_roster = {ip: (mr, role) for ip, mr, role in _ROSTER}
     expected_observations = []
@@ -179,14 +185,39 @@ def test_interrupted_loopback_does_not_seal_confirmed_prefix(private_generation,
     root, stream, raw = private_generation
     prefix = b"synthetic prefix for the interruption regression\n"
 
-    def injected_interruption(persist):
+    def injected_interruption(persist, **_options):
         persist(prefix, _STAMP, 1000)
         raise heartbeat_v2.HeartbeatRawDrainIncomplete()
 
-    monkeypatch.setattr(heartbeat_v2, "_capture_finite_windows_loopback", injected_interruption)
+    monkeypatch.setattr(heartbeat_v2, "run_windows_test_heartbeat_loopback", injected_interruption)
     with pytest.raises(heartbeat_v2.HeartbeatRawDrainIncomplete):
         heartbeat_v2.capture_windows_test_heartbeat_loopback(root, stream, site_alias=_SITE, roster=_ROSTER)
     assert raw.read_bytes() == prefix
+    with open_private_windows_test_heartbeat(root, stream, site_alias=_SITE, roster=_ROSTER) as reader:
+        with pytest.raises(ValueError, match="seal required"):
+            reader.read_sealed()
+
+
+def test_owner_stop_keeps_native_confirmed_prefix_unsealed_and_child_exited(private_generation, monkeypatch):
+    root, stream, raw = private_generation
+    stop = Event()
+    observed = []
+    confirmed = []
+    original = _HeartbeatReceiptSegment.confirm_timed
+
+    def abort_after_real_durable_write(self, item, stamp, timeout):
+        receipt = original(self, item, stamp, timeout)
+        confirmed.append(item.capture.payload)
+        stop.set()
+        return receipt
+
+    monkeypatch.setattr(_HeartbeatReceiptSegment, "confirm_timed", abort_after_real_durable_write)
+    with pytest.raises(heartbeat_v2.HeartbeatLoopbackCancelled):
+        heartbeat_v2.capture_windows_test_heartbeat_loopback(
+            root, stream, site_alias=_SITE, roster=_ROSTER, stop_event=stop, process_observer=observed.append,
+        )
+    assert len(observed) == 1 and observed[0].poll() is not None
+    assert len(confirmed) == 1 and raw.read_bytes() == confirmed[0]
     with open_private_windows_test_heartbeat(root, stream, site_alias=_SITE, roster=_ROSTER) as reader:
         with pytest.raises(ValueError, match="seal required"):
             reader.read_sealed()

@@ -78,9 +78,9 @@ def _pinned_windows_loopback_exe() -> Iterator[Path]:
 
 
 def _require_windows_loopback_runner() -> None:
-    _require_test()
     if os.name != "nt" or runtime_mode() is not RuntimeMode.TEST or is_packaged_runtime():
         raise PermissionError("Windows source TEST only; no product capture authority")
+    _require_test()
 
 
 @dataclass(frozen=True, slots=True)

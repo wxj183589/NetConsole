@@ -5,6 +5,7 @@ from io import BytesIO
 import json
 import os
 import sqlite3
+from threading import Event
 from uuid import UUID
 
 import pytest
@@ -31,6 +32,35 @@ def test_loopback_producer_does_not_accept_desktop_mode(tmp_path, monkeypatch):
     stream = StreamKey(str(UUID(int=1)), str(UUID(int=2)), str(UUID(int=3)), str(UUID(int=4)))
     with pytest.raises(PermissionError, match="source TEST"):
         heartbeat_v2.capture_windows_test_heartbeat_loopback(tmp_path, stream, site_alias="fixture", roster=_ROSTER)
+
+
+def test_finite_native_runner_cancelled_before_any_pin_or_spawn(monkeypatch):
+    from netconsole.services.ground_unattended import heartbeat_v2
+
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("pre-cancelled owner must not examine the executable, spawn or publish")
+
+    monkeypatch.setattr(heartbeat_v2, "_pinned_windows_loopback_exe", forbidden)
+    stop = Event()
+    stop.set()
+    with pytest.raises(heartbeat_v2.HeartbeatLoopbackCancelled):
+        heartbeat_v2.run_windows_test_heartbeat_loopback(
+            forbidden, stop_event=stop, process_observer=forbidden,
+        )
+
+
+def test_finite_native_runner_watchdog_is_not_owner_cancellation():
+    from netconsole.services.ground_unattended import heartbeat_v2
+
+    stop = Event()
+    deadline = Event()
+    signals = heartbeat_v2._HeartbeatStopSignals(stop, deadline)
+    assert not signals.is_set()
+    deadline.set()
+    assert signals.is_set() and not stop.is_set()
+    with pytest.raises(heartbeat_v2.HeartbeatRawDrainIncomplete) as error:
+        signals.check()
+    assert not isinstance(error.value, heartbeat_v2.HeartbeatLoopbackCancelled)
 
 
 @pytest.mark.skipif(os.name != "nt", reason="requires Windows native file sharing")
