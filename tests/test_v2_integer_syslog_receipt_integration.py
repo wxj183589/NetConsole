@@ -5,10 +5,12 @@ import base64
 import hashlib
 import json
 from pathlib import Path
+from queue import Empty, Queue
 import socket
 import sqlite3
 import subprocess
 import sys
+from threading import Thread
 from time import monotonic, sleep
 
 import pytest
@@ -18,7 +20,6 @@ from netconsole.services.ground_unattended.integer_syslog_ingress import (
     IntegerSyslogIngressState,
     IntegerSyslogTransport,
 )
-from netconsole.services.ground_unattended.integer_syslog_runtime import IntegerSyslogRuntimeSession
 from netconsole.storage import v2_integer_syslog_test_receipt as receipt_storage
 from netconsole.storage.v2_integer_syslog_test_receipt import IntegerSyslogTestReceiptStore
 
@@ -113,39 +114,195 @@ def _free_high_port() -> int:
     return port
 
 
-def test_runtime_session_owns_loopback_lifecycle_and_reads_back_d7_facts(paths):
+_NATIVE_RUNTIME_CHILD = r'''
+import json
+import sqlite3
+import socket
+import sys
+from pathlib import Path
+from time import monotonic, sleep
+
+sys.path.insert(0, str(Path.cwd() / "src"))
+from netconsole.services.ground_unattended.integer_syslog_runtime import IntegerSyslogRuntimeSession
+from netconsole.storage.v2_integer_syslog_test_receipt import IntegerSyslogTestReceiptStore
+
+phase, recovered_phase, raw_path, index_path = sys.argv[1:]
+expected_count = int(phase)
+recovered_count = int(recovered_phase)
+with Path(raw_path).open("r+b", buffering=0) as raw, sqlite3.connect(index_path, check_same_thread=False) as db:
+    db.execute("PRAGMA synchronous=FULL")
+    store = IntegerSyslogTestReceiptStore(
+        raw, db, site_id=17, run_id=23, session_id=101, raw_stream_id=202,
+    )
+    session = IntegerSyslogRuntimeSession(site_id=17, run_id=23, durable=store)
+    address = session.start(port=0)
+    assert session.udp_address == session.tcp_address == address
+    recovered = session.readback()
+    if len(recovered) != recovered_count:
+        raise RuntimeError(f"native TEST restart readback expected {recovered_count}, got {len(recovered)}")
+    events = []
+    persist = store.persist
+    project = store.project
+
+    def persist_and_mark(envelope):
+        receipt = persist(envelope)
+        events.append("Raw durable")
+        return receipt
+
+    def project_and_mark(envelope, receipt):
+        result = project(envelope, receipt)
+        events.append("Facts committed")
+        return result
+
+    store.persist = persist_and_mark
+    store.project = project_and_mark
+    print(json.dumps({
+        "state": session.state.value,
+        "address": address,
+        "tcp_address": session.tcp_address,
+        "udp_address": session.udp_address,
+        "facts": recovered,
+    }, ensure_ascii=False), flush=True)
+    last_count = recovered_count
+    deadline = monotonic() + 4
+    while monotonic() < deadline:
+        facts = session.readback()
+        if len(facts) > last_count:
+            expected_events = ["Raw durable", "Facts committed"] * (len(facts) - recovered_count)
+            if events != expected_events:
+                raise RuntimeError(f"Raw/Facts order was not durable-first: {events}")
+            print(json.dumps({"state": "FACTS", "facts": facts}, ensure_ascii=False), flush=True)
+            last_count = len(facts)
+        if last_count >= expected_count:
+            break
+        sleep(0.01)
+    facts = session.readback()
+    if len(facts) != expected_count:
+        raise TimeoutError(f"native TEST facts did not reach {expected_count}")
+    if not session.stop(timeout=1.5):
+        raise TimeoutError("native TEST runtime did not stop within 1.5 seconds")
+    expected_events = ["Raw durable", "Facts committed"] * (expected_count - recovered_count)
+    if events != expected_events:
+        raise RuntimeError(f"Raw/Facts order was not durable-first: {events}")
+    for socket_type in (socket.SOCK_STREAM, socket.SOCK_DGRAM):
+        with socket.socket(socket.AF_INET, socket_type) as probe:
+            if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+                probe.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+            probe.bind(address)
+    print(json.dumps({
+        "state": session.state.value,
+        "facts": facts,
+        "events": events,
+        "closed": True,
+    }, ensure_ascii=False), flush=True)
+'''
+
+
+def _run_native_runtime_phase(
+    paths,
+    phase: int,
+    payloads: tuple[bytes, ...],
+    transports: tuple[str, ...],
+    *,
+    recovered_count: int = 0,
+) -> tuple[dict, dict]:
+    assert len(payloads) == len(transports)
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            _NATIVE_RUNTIME_CHILD,
+            str(phase),
+            str(recovered_count),
+            str(paths[0]),
+            str(paths[1]),
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    lines: Queue[str] = Queue()
+
+    def read_stdout() -> None:
+        assert process.stdout is not None
+        for line in process.stdout:
+            lines.put(line)
+
+    reader = Thread(target=read_stdout, daemon=True)
+    reader.start()
+
+    def read_message() -> dict:
+        try:
+            return json.loads(lines.get(timeout=4))
+        except Empty as exc:
+            error = process.stderr.read() if process.poll() is not None and process.stderr else ""
+            raise AssertionError(f"native TEST runtime produced no protocol message: {error}") from exc
+
+    try:
+        ready = read_message()
+        assert ready["state"] == "RUNNING"
+        host, port = ready["address"]
+        assert host == "127.0.0.1" and type(port) is int and port >= 1024
+        for offset, (payload, transport) in enumerate(zip(payloads, transports), 1):
+            if transport == "UDP":
+                _send_udp((host, port), payload)
+            else:
+                _send_tcp((host, port), payload, octet_counted=True)
+            progress = read_message()
+            assert progress["state"] == "FACTS"
+            assert len(progress["facts"]) == recovered_count + offset
+        stopped = read_message()
+        assert stopped["state"] == "STOPPED"
+        assert stopped["events"] == ["Raw durable", "Facts committed"] * len(payloads)
+        assert stopped["closed"] is True
+        assert process.wait(timeout=3) == 0, process.stderr.read() if process.stderr else ""
+        return ready, stopped
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=3)
+        reader.join(timeout=1)
+
+
+def test_native_runtime_session_restarts_same_integer_scope_and_reads_facts(paths):
+    """One owned dual listener proves the restricted RuntimeSession boundary end to end."""
     first = b"<189>1 2026-12-21T08:01:02Z runtime-host daemon 101 ID47 - first\x00"
     second = b"<190>1 2026-12-21T08:01:03Z runtime-host daemon 102 ID48 - second\r\n"
+    third = b"<191>1 2026-12-21T08:01:04Z runtime-host daemon 103 ID49 - third"
+
+    ready_one, stopped_one = _run_native_runtime_phase(
+        paths, 2, (first, second), ("UDP", "TCP")
+    )
+    assert ready_one["facts"] == []
+    assert ready_one["address"] == ready_one["tcp_address"] == ready_one["udp_address"]
+    assert stopped_one["facts"][0]["source_ip"] == "127.0.0.1"
+    assert [fact["transport"] for fact in stopped_one["facts"]] == ["UDP", "TCP"]
+    first_raw = paths[0].read_bytes()
+    assert first_raw == first + second
+
+    ready_two, stopped_two = _run_native_runtime_phase(
+        paths, 3, (third,), ("UDP",), recovered_count=2
+    )
+    assert ready_two["facts"] == stopped_one["facts"]
+    assert ready_two["address"] == ready_two["tcp_address"] == ready_two["udp_address"]
+    assert [fact["transport"] for fact in stopped_two["facts"]] == ["UDP", "TCP", "UDP"]
+
     with _open_store(paths) as (store, db):
-        session = IntegerSyslogRuntimeSession(site_id=SITE_ID, run_id=RUN_ID, durable=store)
-        address = session.start(port=_free_high_port())
-        assert address == session.udp_address == session.tcp_address
-        _send_udp(address, first)
-        _wait_for(lambda: len(session.readback()) == 1)
-        assert session.stop()
-
-        reopened = session.reopen(port=_free_high_port())
-        assert reopened[0] == "127.0.0.1"
-        _send_tcp(reopened, second, octet_counted=True)
-        _wait_for(lambda: len(session.readback()) == 2)
-        assert session.stop()
-
-        facts = session.readback()
-        assert [fact["sequence"] for fact in facts] == [1, 2]
-        assert [fact["message"] for fact in facts] == ["first", "second"]
+        facts = store.read_facts()
+        assert [fact["sequence"] for fact in facts] == [1, 2, 3]
+        assert [fact["message"] for fact in facts] == ["first", "second", "third"]
         assert all(
             (fact["site_id"], fact["run_id"], fact["session_id"], fact["raw_stream_id"])
             == (SITE_ID, RUN_ID, SESSION_ID, RAW_STREAM_ID)
             for fact in facts
         )
-        assert [fact["source_ip"] for fact in facts] == ["127.0.0.1", "127.0.0.1"]
-        assert [fact["transport"] for fact in facts] == ["UDP", "TCP"]
         assert [fact["raw_sha256"] for fact in facts] == [
-            hashlib.sha256(first).hexdigest(), hashlib.sha256(second).hexdigest()
+            hashlib.sha256(item).hexdigest() for item in (first, second, third)
         ]
-        assert paths[0].read_bytes() == first + second
-        assert db.execute("SELECT COUNT(*) FROM integer_syslog_receipt").fetchone() == (2,)
-        assert db.execute("SELECT COUNT(*) FROM integer_syslog_fact").fetchone() == (2,)
+        assert db.execute("SELECT COUNT(*) FROM integer_syslog_receipt").fetchone() == (3,)
+        assert db.execute("SELECT COUNT(*) FROM integer_syslog_fact").fetchone() == (3,)
+    assert paths[0].read_bytes() == first_raw + third
 
 
 def test_dual_listener_uses_actual_integer_raw_receipts_after_fsync(paths, monkeypatch):
