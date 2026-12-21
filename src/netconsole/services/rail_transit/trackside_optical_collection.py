@@ -40,6 +40,7 @@ from netconsole.repositories.device_repository import DeviceRepository
 from netconsole.services import netmiko_connection
 from netconsole.services.ap_identity.normalizers import normalize_mac
 from netconsole.services.ac.fit_ap_optical_concurrency import (
+    acquire_collection_permit,
     fit_ap_optical_platform_concurrency_limit,
 )
 from netconsole.services.ac.ac_models import is_ac_device_type
@@ -1471,8 +1472,8 @@ def _collect_fit_ap_optical_subtasks(
 
         emit_ac_progress(f"正在刷新 AC {ac_index}/{ac_total} FIT-AP 资源：{ac_name}", event="ac_resource_refresh_started")
         resource_started_at = time.monotonic()
-        if connection_semaphore is not None:
-            connection_semaphore.acquire()
+        if not acquire_collection_permit(connection_semaphore, cancel_event.is_set):
+            break
         try:
             resource_result = collect_h3c_ac_resources(
                 ac_device,
@@ -1830,12 +1831,13 @@ def _collect_one_target(
             paths=paths,
             site_id=site_name,
         ):
-            if connection_semaphore is not None:
-                connection_semaphore.acquire()
-                permit_acquired = True
-            connection = netmiko_connection.ConnectHandler(
-                **build_netmiko_params(choose_connection_target(current_device))
-            )  # type: ignore[arg-type]
+            target_params = build_netmiko_params(choose_connection_target(current_device))  # type: ignore[arg-type]
+            if not acquire_collection_permit(
+                connection_semaphore, cancel_event.is_set if cancel_event is not None else None,
+            ):
+                return TracksideDeviceCollectionResult(target=target, success=True, skipped_reason="cancelled")
+            permit_acquired = connection_semaphore is not None
+            connection = netmiko_connection.ConnectHandler(**target_params)
         adapter = resolve_trackside_switch_adapter(current_device)
         collected = adapter.collect(
             connection,

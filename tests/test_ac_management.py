@@ -1,6 +1,8 @@
 import json
 import sqlite3
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
+from threading import BoundedSemaphore, Event
 from types import SimpleNamespace
 
 import pytest
@@ -1684,6 +1686,135 @@ def test_fit_ap_optical_final_rows_count_each_ap_once_after_retry():
     assert by_uuid["ap-retried"]["status"] == "success"
     assert by_uuid["ap-retried"]["rx_power"] == "-7.20"
     assert by_uuid["ap-stable"]["status"] == "success"
+
+
+@pytest.mark.parametrize("branch", ["switch", "fit_ap", "ac_resource"])
+def test_trackside_cancels_waiting_for_shared_permit_without_connecting(monkeypatch, tmp_path, branch):
+    entered_wait = Event()
+    cancel = Event()
+
+    class ObservedPermit(BoundedSemaphore):
+        def acquire(self, blocking=True, timeout=None):
+            if blocking and timeout is not None:
+                entered_wait.set()
+            return super().acquire(blocking, timeout)
+
+    semaphore = ObservedPermit()
+    assert semaphore.acquire()
+    ac = make_ac_device()
+    paths = PathResolver(tmp_path)
+    target = trackside_optical_collection.TracksideOpticalTarget(
+        key="fixture-switch", name="fixture-switch", host="192.0.2.1", port=22,
+        protocol="ssh", target_type="SWITCH", group_name="fixture", device=ac,
+    )
+    connects = []
+
+    def fixture_connect(*_args, **_kwargs):
+        connects.append(True)
+        assert not semaphore.acquire(blocking=False)
+        raise TimeoutError("fixture connect timeout")
+
+    monkeypatch.setattr(h3c_ac_collect_service.netmiko_connection, "ConnectHandler", fixture_connect)
+    monkeypatch.setattr(trackside_optical_collection, "collect_h3c_ac_resources", fixture_connect)
+    repository = SimpleNamespace(database=make_database(tmp_path), list=lambda **_kwargs: [ac])
+
+    def worker(expect_cancelled=True):
+        if branch == "switch":
+            result = trackside_optical_collection._collect_one_target(
+                target, tmp_path, cancel, connection_semaphore=semaphore,
+            )
+            return result.skipped_reason if expect_cancelled else result.error_type
+        if branch == "ac_resource":
+            results, total, skipped, failures = trackside_optical_collection._collect_fit_ap_optical_subtasks(
+                repository, "demo", paths, 20, cancel, connection_semaphore=semaphore,
+            )
+            assert (results, total, skipped, failures) == ([], 0, [], [])
+            return "cancelled"
+        def collect_ap():
+            return h3c_ac_collect_service._collect_single_fit_ap_optical(
+                ac, {"ap_name": "fixture-ap", "ap_ip": "192.0.2.2"}, "demo", "run-held", tmp_path, paths,
+                telnet_password="fixture-password", connection_semaphore=semaphore, should_cancel=cancel.is_set,
+            )
+
+        if not expect_cancelled:
+            row = collect_ap()
+            assert row["status"] == "failed"
+            assert str(row["error_message"]).startswith("connect_timeout:")
+            return "TimeoutError"
+        with pytest.raises(h3c_ac_collect_service.CollectionCancelled):
+            collect_ap()
+        return "cancelled"
+
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        future = executor.submit(worker)
+        try:
+            assert entered_wait.wait(2)
+            cancel.set()
+            assert future.result(timeout=2) == "cancelled"
+            assert not semaphore.acquire(blocking=False)
+        finally:
+            semaphore.release()
+    assert connects == []
+    cancel.clear()
+    if branch == "ac_resource":
+        with pytest.raises(TimeoutError, match="fixture connect timeout"):
+            worker(expect_cancelled=False)
+    else:
+        assert worker(expect_cancelled=False) == "TimeoutError"
+    assert connects == [True]
+    assert semaphore.acquire(blocking=False)
+    semaphore.release()
+
+
+def test_trackside_releases_permit_if_cancelled_at_the_moment_of_acquiring():
+    cancel = Event()
+
+    class RacePermit(BoundedSemaphore):
+        def acquire(self, blocking=True, timeout=None):
+            acquired = super().acquire(blocking, timeout)
+            if acquired:
+                cancel.set()
+            return acquired
+
+    permit = RacePermit()
+    assert not trackside_optical_collection.acquire_collection_permit(permit, cancel.is_set)
+    assert permit.acquire(blocking=False)
+    permit.release()
+
+
+def test_fit_ap_stop_drains_active_result_with_raw_evidence(monkeypatch, tmp_path):
+    ac = make_ac_device()
+    cancel = Event()
+    active = Event()
+    collected_ap_ids = []
+    progress = []
+    raw = tmp_path / "finalized-switch-neighbor.log"
+
+    def collect_one(_ac, resource, *_args, **_kwargs):
+        collected_ap_ids.append(resource["ap_uuid"])
+        if resource["ap_uuid"] == "ap-active":
+            active.set()
+            assert cancel.wait(2)
+            raw.write_bytes(b"finalized optical evidence")
+            return {**resource, "status": "success", "raw_log_path": str(raw)}
+        assert resource["ap_uuid"] == "ap-cancel"
+        assert active.wait(2)
+        cancel.set()
+        raise h3c_ac_collect_service.CollectionCancelled()
+
+    monkeypatch.setattr(h3c_ac_collect_service, "_collect_single_fit_ap_optical", collect_one)
+    with pytest.raises(h3c_ac_collect_service.CollectionCancelled) as exc:
+        h3c_ac_collect_service._collect_fit_ap_optical_round(
+            ac,
+            [{"ap_uuid": key, "ap_name": key} for key in ("ap-active", "ap-cancel", "ap-unadmitted")],
+            "demo", "run-stop", tmp_path, PathResolver(tmp_path), 2, cancel.is_set,
+            lambda current, total: progress.append((current, total)),
+        )
+
+    assert set(collected_ap_ids) == {"ap-active", "ap-cancel"}
+    assert [row["ap_uuid"] for row in exc.value.completed_rows] == ["ap-active"]
+    assert Path(str(exc.value.completed_rows[0]["raw_log_path"])).read_bytes() == b"finalized optical evidence"
+    assert progress == [(1, 3)]
 
 
 def test_fit_ap_optical_round_isolates_single_future_failure(monkeypatch, tmp_path):

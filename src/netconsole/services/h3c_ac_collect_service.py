@@ -57,6 +57,7 @@ from netconsole.repositories.device_fact_repository import DeviceFactRepository
 from netconsole.repositories.device_repository import DeviceRepository
 from netconsole.services.ac.fit_ap_optical_concurrency import (
     DEFAULT_FIT_AP_OPTICAL_CONCURRENCY,
+    acquire_collection_permit,
     clamp_fit_ap_optical_concurrency,
     fit_ap_optical_platform_concurrency_limit,
 )
@@ -2012,6 +2013,7 @@ def _collect_fit_ap_optical_round(
     completed = 0
     success_count = 0
     failed_count = 0
+    cancelled = False
     worker_count = max(1, min(total, int(concurrency or 1)))
     with ThreadPoolExecutor(max_workers=worker_count) as executor:
         futures = {}
@@ -2020,13 +2022,11 @@ def _collect_fit_ap_optical_round(
         resources_to_submit = iter(enumerate(resources, start=1))
 
         def submit_next() -> bool:
+            if cancelled or should_cancel():
+                return False
             entry = next(resources_to_submit, None)
             if entry is None:
                 return False
-            if should_cancel():
-                for pending in futures:
-                    pending.cancel()
-                raise CollectionCancelled(completed_rows=rows)
             index, row = entry
             _emit_fit_ap_optical_progress(
                 item_progress,
@@ -2051,6 +2051,7 @@ def _collect_fit_ap_optical_round(
                 paths,
                 telnet_password,
                 connection_semaphore,
+                should_cancel,
             )
             futures[future] = (row, time.monotonic())
             future.add_done_callback(completed_queue.put)
@@ -2067,18 +2068,16 @@ def _collect_fit_ap_optical_round(
                 submit_next()
 
         for future in completed_futures():
-            if should_cancel():
-                for pending in futures:
-                    pending.cancel()
-                raise CollectionCancelled(completed_rows=rows)
             resource, queued_at = futures[future]
             elapsed_ms = max(0, int((time.monotonic() - queued_at) * 1000))
             try:
                 row, elapsed_ms = future.result()
             except CollectionCancelled as exc:
-                for pending in futures:
-                    pending.cancel()
-                raise CollectionCancelled(completed_rows=[*rows, *exc.completed_rows]) from exc
+                # Stop admission, but drain already-started workers so their
+                # finalized Raw references and outcomes reach the parent.
+                cancelled = True
+                rows.extend(exc.completed_rows)
+                continue
             except Exception as exc:
                 message = sanitize_sensitive_text(str(exc), ac_device)
                 category = _fit_ap_optical_error_category(message)
@@ -2116,6 +2115,8 @@ def _collect_fit_ap_optical_round(
                 ),
             )
             progress_round(completed, total)
+    if cancelled or should_cancel():
+        raise CollectionCancelled(completed_rows=rows)
     return rows
 
 
@@ -2128,6 +2129,7 @@ def _collect_single_fit_ap_optical_timed(
     paths: PathResolver,
     telnet_password: str | None = None,
     connection_semaphore: Semaphore | None = None,
+    should_cancel: CancelCheck | None = None,
 ) -> tuple[dict[str, object | None], int]:
     started_at = time.monotonic()
     row = _collect_single_fit_ap_optical(
@@ -2139,6 +2141,7 @@ def _collect_single_fit_ap_optical_timed(
         paths,
         telnet_password=telnet_password,
         connection_semaphore=connection_semaphore,
+        should_cancel=should_cancel,
     )
     elapsed_ms = max(0, int((time.monotonic() - started_at) * 1000))
     return row, elapsed_ms
@@ -2788,6 +2791,7 @@ def _collect_single_fit_ap_optical(
     paths: PathResolver,
     telnet_password: str | None = None,
     connection_semaphore: Semaphore | None = None,
+    should_cancel: CancelCheck | None = None,
 ) -> dict[str, object | None]:
     started_at = time.monotonic()
     ap_name = str(ap_row.get("ap_name") or ap_row.get("ap_ip") or "fit_ap")
@@ -2832,9 +2836,7 @@ def _collect_single_fit_ap_optical(
         target = choose_connection_target(temp_device)
         if target is None:
             raise RuntimeError("AP Telnet target unavailable")
-        if connection_semaphore is not None:
-            connection_semaphore.acquire()
-            permit_acquired = True
+        target_params = build_netmiko_params(target)
         with netmiko_connection.ssh_connection_context(
             "optical",
             "collect",
@@ -2842,7 +2844,10 @@ def _collect_single_fit_ap_optical(
             paths=paths,
             site_id=site_name,
         ):
-            connection = netmiko_connection.ConnectHandler(**build_netmiko_params(target))
+            if not acquire_collection_permit(connection_semaphore, should_cancel):
+                raise CollectionCancelled()
+            permit_acquired = connection_semaphore is not None
+            connection = netmiko_connection.ConnectHandler(**target_params)
         command_guard.validate_command_list(FIT_AP_OPTICAL_COMMANDS, "fit_ap_optical_collect")
         outputs: dict[str, str] = {}
         for command in FIT_AP_OPTICAL_COMMANDS:
@@ -2925,6 +2930,8 @@ def _collect_single_fit_ap_optical(
             "duration_ms": max(0, int((time.monotonic() - started_at) * 1000)),
             "_diagnostic_command_results": command_results,
         }
+    except CollectionCancelled:
+        raise
     except Exception as exc:
         message = sanitize_sensitive_text(str(exc), temp_device)
         category = _fit_ap_optical_error_category(message)

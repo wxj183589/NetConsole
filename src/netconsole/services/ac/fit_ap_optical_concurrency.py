@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import os
+from collections.abc import Callable
+from threading import Semaphore
 
 from netconsole.core.settings import DEFAULT_TRACKSIDE_AP_CONCURRENCY
 
@@ -27,6 +29,26 @@ def clamp_fit_ap_optical_concurrency(
     return max(1, min(targets, requested, limit))
 
 
+def acquire_collection_permit(
+    semaphore: Semaphore | None, should_cancel: Callable[[], bool] | None,
+) -> bool:
+    """Admit a connection, or decline a stop while waiting without leaking a permit."""
+    if semaphore is None:
+        return should_cancel is None or not should_cancel()
+    if should_cancel is None:
+        return semaphore.acquire()
+    while not should_cancel():
+        if semaphore.acquire(timeout=0.1):
+            admitted = False
+            try:
+                admitted = not should_cancel()
+                return admitted
+            finally:
+                if not admitted:
+                    semaphore.release()
+    return False
+
+
 def _positive_int(value: object, default: int) -> int:
     try:
         parsed = int(value)
@@ -39,6 +61,7 @@ __all__ = [
     "DEFAULT_FIT_AP_OPTICAL_CONCURRENCY",
     "FIT_AP_OPTICAL_CONCURRENCY_OTHER",
     "FIT_AP_OPTICAL_CONCURRENCY_WINDOWS",
+    "acquire_collection_permit",
     "clamp_fit_ap_optical_concurrency",
     "fit_ap_optical_platform_concurrency_limit",
 ]
