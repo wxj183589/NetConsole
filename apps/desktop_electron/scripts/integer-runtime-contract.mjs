@@ -112,6 +112,48 @@ export async function checkIntegerRuntime({
   }
 }
 
+export async function readIntegerRuntimeStaticSnapshot({
+  baseUrl,
+  sessionToken,
+  integerSite,
+  fetchImpl = globalThis.fetch,
+  signal,
+  timeoutMs = INTEGER_RUNTIME_DEFAULT_TIMEOUT_MS,
+} = {}) {
+  const origin = validateLoopbackBaseUrl(baseUrl)
+  validateSessionToken(sessionToken)
+  const scope = validateIntegerSite(integerSite)
+  validateTimeout(timeoutMs)
+  if (typeof fetchImpl !== 'function') throw new TypeError('Integer runtime fetch implementation is required')
+  validateSignal(signal)
+
+  const operation = createOperationSignal(signal, timeoutMs)
+  try {
+    const snapshot = await requestJson(
+      fetchImpl,
+      new URL(INTEGER_RUNTIME_STATIC_SNAPSHOT_PATH, origin),
+      sessionToken,
+      operation.signal,
+    )
+    if (
+      !snapshot
+      || typeof snapshot !== 'object'
+      || Array.isArray(snapshot)
+      || snapshot.kind !== 'netconsole-v2-static-snapshot'
+      || snapshot.schema !== 1
+      || snapshot.site_id !== scope.site_id
+      || !snapshot.records
+      || typeof snapshot.records !== 'object'
+      || Array.isArray(snapshot.records)
+    ) {
+      throw new Error('Integer runtime static snapshot contract is missing or mismatched')
+    }
+    return Object.freeze(snapshot)
+  } finally {
+    operation.dispose()
+  }
+}
+
 export async function launchIntegerRuntime({
   pythonExecutable = process.env.NETCONSOLE_PYTHON || 'python',
   sessionToken,

@@ -1,0 +1,208 @@
+import { execFileSync } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import { existsSync } from 'node:fs'
+import { dirname, isAbsolute, resolve } from 'node:path'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+import { discoverProjectPython } from './dev-runtime.mjs'
+import {
+  launchIntegerRuntime,
+  readIntegerRuntimeStaticSnapshot,
+} from './integer-runtime-contract.mjs'
+
+const INTEGER_RUNTIME_FLAG = '--v2-integer-runtime'
+const REQUIRED_ARGUMENTS = [
+  '--integer-site-root',
+  '--integer-site-id',
+  '--integer-launch-id',
+  '--integer-logger-root',
+]
+
+export { INTEGER_RUNTIME_FLAG }
+
+export function parseIntegerRuntimeArguments(argv = []) {
+  const values = new Map()
+  for (let index = 0; index < argv.length; index += 1) {
+    const argument = argv[index]
+    if (argument === INTEGER_RUNTIME_FLAG) {
+      if (values.has(argument)) throw new Error(`${argument} must be specified once`)
+      values.set(argument, true)
+      continue
+    }
+    if (!REQUIRED_ARGUMENTS.includes(argument) && argument !== '--python') {
+      throw new Error(`Integer runtime caller does not accept ${argument}`)
+    }
+    if (values.has(argument)) throw new Error(`${argument} must be specified once`)
+    const value = argv[++index]
+    if (!value || value.startsWith('--')) throw new Error(`${argument} requires a value`)
+    values.set(argument, value)
+  }
+  if (!values.has(INTEGER_RUNTIME_FLAG)) {
+    throw new Error('Integer runtime caller requires the explicit --v2-integer-runtime switch')
+  }
+  for (const argument of REQUIRED_ARGUMENTS) {
+    if (!values.has(argument)) throw new Error(`${argument} is required`)
+  }
+  return Object.freeze({
+    siteRoot: values.get('--integer-site-root'),
+    siteId: values.get('--integer-site-id'),
+    launchId: values.get('--integer-launch-id'),
+    loggerRoot: values.get('--integer-logger-root'),
+    ...(values.has('--python') ? { pythonExecutable: values.get('--python') } : {}),
+  })
+}
+
+export function buildIntegerRuntimeSnapshotDocument(snapshot) {
+  if (!snapshot || typeof snapshot !== 'object' || Array.isArray(snapshot)) {
+    throw new TypeError('Integer runtime static snapshot must be an object')
+  }
+  const json = JSON.stringify(snapshot, null, 2)
+  const escaped = json.replace(/[&<>"']/gu, (character) => ({
+    '&': '&amp;',
+    '<': '&lt;',
+    '>': '&gt;',
+    '"': '&quot;',
+    "'": '&#39;',
+  }[character]))
+  return `<!doctype html><html><head><meta charset="utf-8"><title>NetConsole V2 Static Snapshot</title></head><body><pre>${escaped}</pre></body></html>`
+}
+
+export function buildIntegerRuntimeSnapshotUrl(snapshot) {
+  return `data:text/html;charset=utf-8,${encodeURIComponent(buildIntegerRuntimeSnapshotDocument(snapshot))}`
+}
+
+export async function runIntegerRuntimeBrowserWindow({
+  BrowserWindow,
+  sessionToken,
+  integerSite,
+  loggerRoot,
+  pythonExecutable,
+  cwd,
+  fetchImpl,
+  spawnImpl,
+  timeoutMs,
+  launchRuntime = launchIntegerRuntime,
+  readStaticSnapshot = readIntegerRuntimeStaticSnapshot,
+} = {}) {
+  if (typeof BrowserWindow !== 'function') throw new TypeError('Integer runtime BrowserWindow is required')
+  const runtime = await launchRuntime({
+    pythonExecutable,
+    sessionToken,
+    integerSite,
+    loggerRoot,
+    cwd,
+    fetchImpl,
+    spawnImpl,
+    timeoutMs,
+  })
+  let window
+  try {
+    const snapshot = await readStaticSnapshot({
+      baseUrl: runtime.baseUrl,
+      sessionToken,
+      integerSite,
+      fetchImpl,
+      timeoutMs,
+    })
+    window = new BrowserWindow({
+      show: false,
+      width: 1200,
+      height: 800,
+      backgroundColor: '#0f141c',
+      webPreferences: {
+        contextIsolation: true,
+        nodeIntegration: false,
+        sandbox: true,
+      },
+    })
+    await window.loadURL(buildIntegerRuntimeSnapshotUrl(snapshot))
+    return Object.freeze({
+      runtime,
+      snapshot,
+      window,
+      stop: async () => {
+        if (!window.isDestroyed?.()) window.destroy()
+        await runtime.stop()
+      },
+    })
+  } catch (error) {
+    if (window && !window.isDestroyed?.()) window.destroy()
+    await runtime.stop()
+    throw error
+  }
+}
+
+function projectRootFromScript() {
+  return resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
+}
+
+function commonCheckoutRoot(projectRoot) {
+  try {
+    const commonGitDir = execFileSync(
+      'git',
+      ['-C', projectRoot, 'rev-parse', '--path-format=absolute', '--git-common-dir'],
+      { encoding: 'utf8', windowsHide: true },
+    ).trim()
+    return resolve(commonGitDir, '..')
+  } catch {
+    return projectRoot
+  }
+}
+
+async function runExplicitIntegerRuntimeWindow() {
+  const options = parseIntegerRuntimeArguments(process.argv.slice(2))
+  const projectRoot = projectRootFromScript()
+  if (options.pythonExecutable && (!isAbsolute(options.pythonExecutable) || !existsSync(options.pythonExecutable))) {
+    throw new Error('Integer runtime Python executable must be an existing absolute path')
+  }
+  const pythonExecutable = options.pythonExecutable || discoverProjectPython({
+    projectRoot,
+    commonRoot: commonCheckoutRoot(projectRoot),
+    environment: {},
+    log: () => undefined,
+  })
+  const { app, BrowserWindow } = await import('electron')
+  const sessionToken = randomBytes(32).toString('base64url')
+  const integerSite = {
+    root: options.siteRoot,
+    site_id: options.siteId,
+    launch_id: options.launchId,
+  }
+
+  await app.whenReady()
+  let session
+  let stopping = false
+  const stop = async (exitCode) => {
+    if (stopping) return
+    stopping = true
+    try {
+      await session?.stop()
+    } finally {
+      app.exit(exitCode)
+    }
+  }
+  app.on('before-quit', (event) => {
+    if (stopping) return
+    event.preventDefault()
+    void stop(0)
+  })
+  app.on('window-all-closed', () => { void stop(0) })
+  try {
+    session = await runIntegerRuntimeBrowserWindow({
+      BrowserWindow,
+      sessionToken,
+      integerSite,
+      loggerRoot: options.loggerRoot,
+      pythonExecutable,
+      cwd: resolve(projectRoot, 'src'),
+    })
+    process.stdout.write('V2 integer runtime BrowserWindow is ready (hidden)\n')
+  } catch (error) {
+    process.stderr.write(`${error instanceof Error ? error.message : String(error)}\n`)
+    await stop(1)
+  }
+}
+
+if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+  void runExplicitIntegerRuntimeWindow()
+}

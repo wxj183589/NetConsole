@@ -8,6 +8,7 @@ import {
   buildIntegerRuntimeLauncherArguments,
   checkIntegerRuntime,
   launchIntegerRuntime,
+  readIntegerRuntimeStaticSnapshot,
   INTEGER_RUNTIME_DEFAULT_TIMEOUT_MS,
   INTEGER_RUNTIME_HEALTH_PATH,
   INTEGER_RUNTIME_LAUNCH_ARGUMENT,
@@ -15,6 +16,7 @@ import {
   INTEGER_RUNTIME_MODEL,
   INTEGER_RUNTIME_READY_PATH,
   INTEGER_RUNTIME_SCHEMA_VERSION,
+  INTEGER_RUNTIME_STATIC_SNAPSHOT_PATH,
 } from './integer-runtime-contract.mjs'
 import { resolveTestArtifactPath } from './dev-runtime.mjs'
 
@@ -190,6 +192,35 @@ test('accepts a synthetic real contract with authenticated headers and exact int
     schemaVersion: INTEGER_RUNTIME_SCHEMA_VERSION,
     status: 'ready',
   })
+})
+
+test('reads the Static snapshot only through the authenticated no-store path and exact site scope', async () => {
+  const requests = []
+  const snapshot = {
+    kind: 'netconsole-v2-static-snapshot',
+    schema: 1,
+    site_id: integerSite.site_id,
+    records: { devices: [] },
+  }
+  await assert.doesNotReject(
+    readIntegerRuntimeStaticSnapshot(checkOptions(async (url, options) => {
+      requests.push({ url, options })
+      return response(snapshot)
+    })),
+  )
+  assert.deepEqual(requests.map(({ url }) => url.pathname), [INTEGER_RUNTIME_STATIC_SNAPSHOT_PATH])
+  assert.equal(requests[0].options.cache, 'no-store')
+  assert.equal(requests[0].options.redirect, 'error')
+  assert.equal(requests[0].options.headers['x-netconsole-session'], sessionToken)
+  assert.equal(requests[0].url.href.includes(sessionToken), false)
+
+  await assert.rejects(
+    readIntegerRuntimeStaticSnapshot(checkOptions(async () => response({
+      ...snapshot,
+      site_id: '9007199254740993',
+    }))),
+    /static snapshot contract is missing or mismatched/,
+  )
 })
 
 test('rejects the old reflected proof and mismatched site or launch fields', async () => {
