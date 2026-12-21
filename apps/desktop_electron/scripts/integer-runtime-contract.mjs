@@ -1,4 +1,5 @@
 import { spawn as spawnChild } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
 import { lstatSync, realpathSync } from 'node:fs'
 import { dirname, parse, relative, resolve, sep } from 'node:path'
 
@@ -10,6 +11,9 @@ const INTEGER_RUNTIME_PYTHON_MODULE = 'netconsole.backend.electron_runtime'
 const INTEGER_RUNTIME_LAUNCH_ARGUMENT = '--v2-integer-runtime'
 const INTEGER_RUNTIME_READY_PATH = '/api/v2/integer/ready'
 const INTEGER_RUNTIME_HEALTH_PATH = '/api/v2/integer/health'
+const QUICK_PING_PATH = '/api/v2/integer/quick-ping'
+const QUICK_PING_IDS = ['task_id', 'session_id', 'source_id', 'generation_id', 'device_id', 'address_id']
+const QUICK_PING_STATES = new Set(['READY', 'RUNNING', 'STOPPED', 'COMPLETED', 'CANCELLED', 'FAILED', 'FAILED_UNCONFIRMED'])
 const INTEGER_RUNTIME_STATIC_SNAPSHOT_PATH = '/api/v2/integer/static-snapshot'
 const INTEGER_RUNTIME_DEFAULT_TIMEOUT_MS = 5_000
 const INTEGER_RUNTIME_MAX_TIMEOUT_MS = 30_000
@@ -52,10 +56,23 @@ export function buildIntegerRuntimeLauncherArguments({ port = 0, rendererOrigin 
   return arguments_
 }
 
-export function buildIntegerRuntimeHandshake({ sessionToken, integerSite } = {}) {
+export function buildIntegerRuntimeHandshake({ sessionToken, integerSite, quickPingScope, quickPingCapability } = {}) {
   validateSessionToken(sessionToken)
   const scope = validateIntegerSite(integerSite)
-  return Object.freeze({ session_token: sessionToken, integer_site: scope })
+  const handshake = { session_token: sessionToken, integer_site: scope }
+  if (quickPingScope !== undefined) {
+    const ping = validateQuickPingScope(quickPingScope)
+    if (typeof quickPingCapability !== 'string' || !/^[a-f0-9]{64}$/u.test(quickPingCapability) || quickPingCapability === sessionToken) {
+      throw new TypeError('Integer runtime Quick Ping requires distinct trusted start authority')
+    }
+    handshake.integer_quick_ping = Object.freeze({
+      ...ping, site_id: scope.site_id, launch_id: scope.launch_id,
+      task: 'quick_ping', profile: 'quick_ping', start_capability: quickPingCapability,
+    })
+  } else if (quickPingCapability !== undefined) {
+    throw new TypeError('Integer runtime Quick Ping authority requires an explicit TEST scope')
+  }
+  return Object.freeze(handshake)
 }
 
 export function buildIntegerRuntimeEnvironment({ integerSiteRoot, loggerRoot, baseEnvironment = process.env } = {}) {
@@ -159,11 +176,69 @@ export async function readIntegerRuntimeStaticSnapshot({
   }
 }
 
+function validateQuickPingScope(value) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)
+    || Object.keys(value).length !== QUICK_PING_IDS.length + 1 || !Object.hasOwn(value, 'role')
+    || !['PRIMARY', 'BACKUP'].includes(value.role)) {
+    throw new TypeError('Integer runtime Quick Ping requires the exact integer TEST task and address role')
+  }
+  const scope = { role: value.role }
+  for (const key of QUICK_PING_IDS) {
+    if (!Object.hasOwn(value, key)) throw new TypeError('Integer runtime Quick Ping requires all integer TEST identifiers')
+    validateIntegerWireId(value[key])
+    scope[key] = value[key]
+  }
+  return Object.freeze(scope)
+}
+
+function makeQuickPingController({ baseUrl, sessionToken, scope, capability, fetchImpl, timeoutMs, child, transport }) {
+  let used = false
+  async function call(action, method = 'GET', expectedStatus = 200, startCapability) {
+    if (!isChildAlive(child) || transport.stopPromise) throw new Error('Integer runtime Quick Ping owner is closing')
+    const url = new URL(`${QUICK_PING_PATH}/${action}`, baseUrl)
+    url.searchParams.set('site_id', String(scope.site_id))
+    url.searchParams.set('launch_id', scope.launch_id)
+    const operation = createOperationSignal(undefined, timeoutMs)
+    try {
+      const payload = await requestJson(fetchImpl, url, sessionToken, operation.signal, {
+        method, expectedStatus,
+        ...(startCapability ? { extraHeaders: { 'x-netconsole-quick-ping-start': startCapability } } : {}),
+      })
+      if (action === 'facts') {
+        if (!Array.isArray(payload?.facts) || payload.facts.length !== 3) {
+          throw new Error('Integer runtime Quick Ping Facts response is not a bounded batch')
+        }
+        return payload
+      }
+      if (!QUICK_PING_STATES.has(payload?.state)
+        || !Number.isInteger(payload.samples) || payload.samples < 0 || payload.samples > 3
+        || !Number.isInteger(payload.sealed_receipts) || payload.sealed_receipts < 0 || payload.sealed_receipts > 8
+        || typeof payload.drain_unconfirmed !== 'boolean') {
+        throw new Error('Integer runtime Quick Ping status response is invalid')
+      }
+      return payload
+    } finally {
+      operation.dispose()
+    }
+  }
+  return Object.freeze({
+    start: () => {
+      if (used) return Promise.reject(new Error('Integer runtime Quick Ping start is one-use'))
+      used = true
+      return call('start', 'POST', 202, capability)
+    },
+    status: () => call('status'),
+    facts: () => call('facts'),
+    stop: () => call('stop', 'POST'),
+  })
+}
+
 export async function launchIntegerRuntime({
   pythonExecutable = process.env.NETCONSOLE_PYTHON || 'python',
   sessionToken,
   integerSite,
   loggerRoot,
+  quickPingScope,
   cwd,
   rendererOrigin,
   spawnImpl = spawnChild,
@@ -182,6 +257,11 @@ export async function launchIntegerRuntime({
     integerSiteRoot: roots.site.path,
     loggerRoot: roots.logger.path,
   })
+  const capability = quickPingScope === undefined ? undefined : randomBytes(32).toString('hex')
+  const handshake = buildIntegerRuntimeHandshake({
+    sessionToken, integerSite: authorizedScope, quickPingScope, quickPingCapability: capability,
+  })
+  if (capability !== undefined) environment.NETCONSOLE_STORAGE_MODE = 'isolated_test'
   if (typeof spawnImpl !== 'function') throw new TypeError('Integer runtime spawn implementation is required')
 
   const child = spawnImpl(
@@ -197,7 +277,7 @@ export async function launchIntegerRuntime({
   )
   const transport = attachChildTransport(child)
   try {
-    child.stdin.write(`${JSON.stringify(buildIntegerRuntimeHandshake({ sessionToken, integerSite: authorizedScope }))}\n`, 'utf8')
+    child.stdin.write(`${JSON.stringify(handshake)}\n`, 'utf8')
     const listening = await waitWithTimeout(transport.listening, timeoutMs, 'listening')
     if (listening.host !== '127.0.0.1' || !isValidPort(listening.port)) {
       throw new Error('Integer runtime listener must be owned on 127.0.0.1 with an exact port')
@@ -217,6 +297,10 @@ export async function launchIntegerRuntime({
       baseUrl,
       port: listening.port,
       stop: () => stopIntegerRuntime({ child, transport }),
+      ...(capability === undefined ? {} : { quickPing: makeQuickPingController({
+        baseUrl, sessionToken, scope: authorizedScope, capability, fetchImpl,
+        timeoutMs: INTEGER_RUNTIME_MAX_TIMEOUT_MS, child, transport,
+      }) }),
     }
     return Object.freeze(runtime)
   } catch (error) {
@@ -267,14 +351,17 @@ function validateLoopbackBaseUrl(value) {
   return url
 }
 
-async function requestJson(fetchImpl, url, sessionToken, signal) {
+async function requestJson(fetchImpl, url, sessionToken, signal, {
+  method, expectedStatus = 200, extraHeaders,
+} = {}) {
   let response
   try {
     response = await awaitWithAbort(
       () => fetchImpl(url, {
         cache: 'no-store',
         redirect: 'error',
-        headers: { 'x-netconsole-session': sessionToken },
+        headers: { 'x-netconsole-session': sessionToken, ...extraHeaders },
+        ...(method ? { method } : {}),
         signal,
       }),
       signal,
@@ -290,7 +377,7 @@ async function requestJson(fetchImpl, url, sessionToken, signal) {
   ) {
     throw new Error(`Integer runtime redirect rejected: ${url.pathname}`)
   }
-  if (response?.status !== 200 || !response?.ok) {
+  if (response?.status !== expectedStatus || !response?.ok) {
     throw new Error(`Integer runtime request failed: ${url.pathname}`)
   }
   if (readHeader(response, 'cache-control') !== 'no-store') {
