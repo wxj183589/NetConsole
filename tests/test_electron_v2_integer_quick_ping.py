@@ -63,6 +63,23 @@ if mode == "start-stop-race":
         self.request_shutdown()
         return original_start(self, supplied)
     IntegerManagedOwner.start = start_after_shutdown
+if mode.startswith("heartbeat"):
+    from netconsole.services.ground_unattended import heartbeat_v2 as native_heartbeat
+
+    native_heartbeat._require_windows_loopback_runner = lambda: None
+
+    def heartbeat_fixture(persist, *, stop_event, **_options):
+        for seq in range(3):
+            body = {"host": "127.0.0.1", "seq": seq, "rtt": 0.125, "size": 64, "probe_timing": {
+                "planned_ns": 1000, "send_started_ns": 1010, "send_returned_ns": 1020,
+                "deadline_ns": 1000001010, "event_ns": 1100, "skipped_slots": 0,
+            }}
+            frame = (json.dumps({"resp": body}) + "\n").encode()
+            persist(frame, "2026-01-01T00:00:00.000+00:00", 1000)
+            if mode == "heartbeat-held":
+                assert stop_event.wait(4.0)
+                return
+    native_heartbeat.run_windows_test_heartbeat_loopback = heartbeat_fixture
 if mode == "dual":
     from threading import Event
     from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingTestApplication
@@ -369,3 +386,94 @@ def test_dual_opted_in_child_signals_both_before_joining_either(prepared):
     for kind in (socket.SOCK_DGRAM, socket.SOCK_STREAM):
         with socket.socket(socket.AF_INET, kind) as probe:
             probe.bind(address)
+
+
+def _heartbeat_fixture(prepared):
+    from netconsole.repositories.v2_integer_heartbeat_test import HeartbeatClaim, IntegerHeartbeatTestScope
+
+    site, ping, handshake = prepared
+    scope = IntegerHeartbeatTestScope(
+        ping.site_id, ping.task_id, ping.session_id, ping.source_id, ping.generation_id,
+        ping.device_id, ping.address_id, ping.role,
+    )
+    with closing(site._open("tasks", writable=True)) as db, db:
+        db.execute("UPDATE tasks SET state=? WHERE task_id=?", (HeartbeatClaim.ADMITTED, scope.task_id))
+    return site, scope, {
+        "session_token": handshake["session_token"],
+        "integer_site": handshake["integer_site"],
+        "integer_heartbeat": {**handshake["integer_quick_ping"], "task": "heartbeat", "profile": "heartbeat"},
+    }
+
+
+def _heartbeat_route(site, action):
+    return f"/api/v2/integer/heartbeat/{action}?site_id={site.site_id}&launch_id={_LAUNCH}"
+
+
+def _heartbeat_start(port, site, capability=_CAPABILITY):
+    return _call(
+        port, _heartbeat_route(site, "start"), method="POST",
+        capability=capability, start_header="x-netconsole-heartbeat-start",
+    )
+
+
+def test_actual_heartbeat_child_denies_cross_profile_before_bind(prepared):
+    site, _, handshake = _heartbeat_fixture(prepared)
+    handshake["integer_heartbeat"]["profile"] = "quick_ping"
+    completed = subprocess.run(
+        _program("native"), input=json.dumps(handshake) + "\n", text=True,
+        capture_output=True, check=False, timeout=55,
+    )
+    assert completed.returncode == 3
+    assert "netconsole.electron_backend.startup_failed" in completed.stdout
+    assert "netconsole.electron_backend.listening" not in completed.stdout
+    assert _CAPABILITY not in completed.stdout + completed.stderr
+    assert not (site.directory / "raw" / "heartbeat").exists()
+
+
+def test_actual_heartbeat_child_manual_start_verified_facts_and_stop(prepared):
+    from netconsole.services.ground_unattended.heartbeat_v2 import read_verified_integer_heartbeat_test_facts
+
+    site, scope, handshake = _heartbeat_fixture(prepared)
+    mode = "native" if os.name == "nt" else "heartbeat-complete"
+    with _child(handshake, mode=mode) as port:
+        assert _call(port, _heartbeat_route(site, "status")) == (200, "no-store", {
+            "state": "READY", "confirmed_facts": 0, "sealed_receipts": 0, "drain_unconfirmed": False,
+        })
+        assert _call(port, _route(site.site_id, "status"))[0] == 404
+        assert _call(port, _heartbeat_route(site, "facts"))[0] == 409
+        assert _heartbeat_start(port, site, "c" * 48)[0] == 403
+        assert not (site.directory / "raw" / "heartbeat").exists()
+        assert _heartbeat_start(port, site)[0] == 202
+        assert _heartbeat_start(port, site)[0] == 409
+
+        def completed():
+            outcome = _call(port, _heartbeat_route(site, "status"))[2]
+            assert outcome["state"] in {"RUNNING", "COMPLETED"}, outcome
+            return outcome if outcome["state"] == "COMPLETED" else None
+
+        status = _wait_for(completed)
+        assert status["confirmed_facts"] == 3 and status["sealed_receipts"] >= 3
+        assert _call(port, _heartbeat_route(site, "facts"), token="")[0] == 401
+        code, cache, view = _call(port, _heartbeat_route(site, "facts"))
+        assert (code, cache) == (200, "no-store")
+        assert sorted(fact["probe_sequence"] for fact in view["facts"]) == [0, 1, 2]
+        assert all(fact["event_ns"].isdecimal() for fact in view["facts"])
+        assert _call(port, _heartbeat_route(site, "stop"), method="POST")[2] == status
+    assert [fact[1] for fact in read_verified_integer_heartbeat_test_facts(site, scope)] == [
+        fact["receipt_digest"] for fact in view["facts"]
+    ]
+
+
+def test_actual_heartbeat_child_shutdown_preserves_prefix_without_facts(prepared):
+    from netconsole.services.ground_unattended.heartbeat_v2 import read_verified_integer_heartbeat_test_facts
+
+    site, scope, handshake = _heartbeat_fixture(prepared)
+    root = site.directory / "raw" / "heartbeat" / f"task-{scope.task_id}-session-{scope.session_id}"
+    raw = root / "capture.raw"
+    with _child(handshake, mode="heartbeat-held") as port:
+        assert _heartbeat_start(port, site)[0] == 202
+        _wait_for(lambda: raw.is_file() and raw.stat().st_size > 0)
+    assert _state(site, scope.task_id) == "HEARTBEAT_TEST_CANCELLED"
+    assert raw.read_bytes()
+    with pytest.raises(PermissionError):
+        read_verified_integer_heartbeat_test_facts(site, scope)

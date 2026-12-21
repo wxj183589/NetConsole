@@ -42,11 +42,14 @@ const syslogArgs = [
   '--integer-syslog-stream-id', '25',
 ]
 
+const heartbeatArgs = pingArgs.map((item) => item.replace('quick-ping', 'heartbeat'))
+
 describe('actual Electron V2 integer TEST startup consumer', () => {
   it('does nothing without the explicit switch and rejects an unscoped environment', () => {
     expect(readIntegerRuntimeTestStartupArguments([], {})).toBeUndefined()
     expect(readIntegerRuntimeTestStartupArguments(pingArgs, {})).toBeUndefined()
     expect(readIntegerRuntimeTestStartupArguments(syslogArgs, {})).toBeUndefined()
+    expect(readIntegerRuntimeTestStartupArguments(heartbeatArgs, {})).toBeUndefined()
     expect(() => readIntegerRuntimeTestStartupArguments([...args, ...syslogArgs.slice(0, -2)], testEnvironment()))
       .toThrow(/all explicit TEST run/)
     expect(() => readIntegerRuntimeTestStartupArguments([...args, ...pingArgs.slice(0, -2)], testEnvironment()))
@@ -100,7 +103,7 @@ describe('actual Electron V2 integer TEST startup consumer', () => {
       pythonExecutable: 'D:\\NetConsole-Workspace\\.venv\\Scripts\\python.exe',
       cwd: 'D:\\NetConsole-Workspace\\NetConsole\\src',
       rendererOrigin: 'http://127.0.0.1:5173',
-      argv: [...args, ...pingArgs, ...syslogArgs],
+      argv: [...args, ...pingArgs, ...syslogArgs, ...heartbeatArgs],
       environment: testEnvironment(),
       runWindow: async (options) => {
         calls.push(options)
@@ -122,6 +125,8 @@ describe('actual Electron V2 integer TEST startup consumer', () => {
     })
     expect(readIntegerRuntimeTestStartupArguments(args, testEnvironment())?.quickPingScope).toBeUndefined()
     expect(calls[0].syslogScope).toEqual({ run_id: 23, session_id: 24, stream_id: 25 })
+    expect(calls[0].heartbeatScope).toEqual(calls[0].quickPingScope)
+    expect(readIntegerRuntimeTestStartupArguments(args, testEnvironment())?.heartbeatScope).toBeUndefined()
     expect(readIntegerRuntimeTestStartupArguments(args, testEnvironment())?.syslogScope).toBeUndefined()
     expect(calls[0].loggerRoot).toBe(join(WINDOWS_TEST_DATA_ROOT, '_runs', 'g6', 'logger'))
     expect(calls[0].rendererOrigin).toBe('http://127.0.0.1:5173')

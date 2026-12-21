@@ -53,7 +53,8 @@ source_id = site.register_source("c13-loopback")
 generation_id = site.enroll_source_generation(source_id)
 site.bind_source_device(SourceDeviceKey(source_id, generation_id, 1), device_id)
 with closing(site._open("tasks", writable=True)) as db, db:
-    task_id = db.execute("INSERT INTO tasks(state) VALUES ('ADMITTED')").lastrowid
+    task_id = db.execute("INSERT INTO tasks(state) VALUES (?)",
+                         ("HEARTBEAT_TEST_ADMITTED" if len(sys.argv) > 2 else "ADMITTED",)).lastrowid
     session_id = db.execute("INSERT INTO sessions(task_id,source_id,generation_id) VALUES (?,?,?)",
                             (task_id, source_id, generation_id)).lastrowid
 print(json.dumps(dict(task_id=task_id, session_id=session_id, source_id=source_id,
@@ -102,6 +103,67 @@ test('Windows common Electron launcher admits existing integer owner without aut
     assert.equal((await quickPing.stop()).drain_unconfirmed, false)
     await runtime.stop()
     await assert.rejects(quickPing.status(), /owner is closing/)
+    passed = true
+  } finally {
+    await runtime?.stop()
+    if (passed) {
+      cleanupIsolatedRuntime(fixture.root)
+      cleanupIsolatedRuntime(logger.root)
+    }
+  }
+})
+
+test('Heartbeat accepts only its complete explicitly selected integer scope', () => {
+  const flags = task.map((item) => item.replace('quick-ping', 'heartbeat'))
+  const parsed = parseIntegerRuntimeArguments([...args, ...flags])
+  assert.equal(parsed.quickPingScope, undefined)
+  assert.equal(parsed.heartbeatScope.device_id, '9223372036854775807')
+  assert.throws(() => parseIntegerRuntimeArguments([...args, ...flags.slice(0, -2)]), /all explicit TEST/)
+})
+
+const heartbeatPython = process.env.NETCONSOLE_H7_TEST_PYTHON
+test('Windows common TEST launcher manually starts and closes actual pinned Heartbeat, without Quick Ping fallback', {
+  skip: process.platform !== 'win32' || !heartbeatPython, timeout: 75_000,
+}, async () => {
+  assert.ok(isAbsolute(heartbeatPython) && existsSync(heartbeatPython))
+  const fixture = createIsolatedRuntime(undefined, '', 'h7-node-heartbeat-fixture')
+  const logger = createIsolatedRuntime(undefined, '', 'h7-node-heartbeat-logger')
+  const cwd = fileURLToPath(new URL('../../../src', import.meta.url))
+  let runtime
+  let passed = false
+  try {
+    const heartbeatScope = JSON.parse(execFileSync(heartbeatPython, ['-c', initFixture, fixture.root, 'heartbeat'], {
+      cwd, encoding: 'utf8', windowsHide: true,
+      env: { ...process.env, NETCONSOLE_RUNTIME_MODE: 'test', NETCONSOLE_STORAGE_MODE: 'isolated_test',
+        NETCONSOLE_ALLOW_PRODUCTION_WRITE: '0', NETCONSOLE_COLLECTION_MODE: 'disabled' },
+    }))
+    runtime = await launchIntegerRuntime({
+      pythonExecutable: heartbeatPython, cwd, sessionToken: randomBytes(32).toString('base64url'),
+      integerSite: { root: fixture.root, site_id: 1, launch_id: randomBytes(16).toString('hex') },
+      loggerRoot: logger.root, heartbeatScope, timeoutMs: 30_000,
+    })
+    assert.equal(runtime.quickPing, undefined)
+    assert.equal(runtime.syslog, undefined)
+    const heartbeat = runtime.heartbeat
+    assert.deepEqual(await heartbeat.status(), { state: 'READY', confirmed_facts: 0, sealed_receipts: 0, drain_unconfirmed: false })
+    assert.equal(existsSync(join(fixture.root, '1', 'raw', 'heartbeat')), false)
+    assert.equal((await heartbeat.start()).state, 'RUNNING')
+    await assert.rejects(heartbeat.start(), /one-use/)
+    let state
+    const deadline = Date.now() + 15_000
+    do {
+      state = await heartbeat.status()
+      assert.ok(['RUNNING', 'COMPLETED'].includes(state.state))
+      if (state.state === 'RUNNING') await setTimeout(30)
+    } while (state.state === 'RUNNING' && Date.now() < deadline)
+    assert.equal(state.state, 'COMPLETED')
+    assert.equal(state.confirmed_facts, 3)
+    const { facts } = await heartbeat.facts()
+    assert.deepEqual(facts.map((probe) => probe.probe_sequence).sort(), [0, 1, 2])
+    assert.ok(facts.every((probe) => probe.outcome === 'REPLY' && /^[1-9][0-9]*$/u.test(probe.event_ns)))
+    assert.equal((await heartbeat.stop()).drain_unconfirmed, false)
+    await runtime.stop()
+    await assert.rejects(heartbeat.status(), /owner is closing/)
     passed = true
   } finally {
     await runtime?.stop()
