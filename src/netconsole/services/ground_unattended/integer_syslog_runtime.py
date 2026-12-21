@@ -78,6 +78,9 @@ class IntegerSyslogRuntimeSession:
     def state(self) -> IntegerSyslogIngressState:
         return self._ingress.state
 
+    def loss_snapshot(self) -> dict[str, int | str]:
+        return self._ingress.loss_snapshot()
+
     @property
     def address(self) -> tuple[str, int] | None:
         return self._ingress.address

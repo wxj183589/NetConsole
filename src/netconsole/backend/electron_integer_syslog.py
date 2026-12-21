@@ -51,6 +51,7 @@ class IntegerSyslogTestApplication:
         self._resources: ExitStack | None = None
         self._terminal_count = 0
         self._state = "READY"
+        self._terminal_loss: dict[str, int | str] = {}
 
     @asynccontextmanager
     async def lifespan(self, _app: FastAPI):
@@ -65,12 +66,21 @@ class IntegerSyslogTestApplication:
 
     def _state_payload(self) -> dict:
         owner = self._session_owner
-        port = owner.address[1] if owner and owner.address else None
+        state = owner.state.value if owner and self._state == "RUNNING" else self._state
+        address = owner.address if owner and state in {"RUNNING", "PARTIAL"} else None
+        observed = owner.loss_snapshot() if owner else self._terminal_loss
+        loss = {key: value for key, value in observed.items() if value}
         return {
-            "state": owner.state.value if owner and self._state == "RUNNING" else self._state,
-            "port": port if self._state == "RUNNING" else None,
+            "state": state,
+            "port": address[1] if address else None,
             "confirmed_facts": len(owner.readback()) if owner and self._state == "RUNNING" else self._terminal_count,
+            **({"observed_loss": loss} if loss else {}),
         }
+
+    @staticmethod
+    def _ensure_accepting(app: FastAPI) -> None:
+        if getattr(app.state, "accepting_work", True) is False:
+            raise HTTPException(503, "integer Syslog runtime is stopping", headers=_NO_STORE)
 
     def _open_and_start(self) -> None:
         # Only a fresh, exclusively created managed run is eligible for write.
@@ -111,9 +121,11 @@ class IntegerSyslogTestApplication:
                 raise RuntimeError("integer Syslog drain not confirmed")
             assert self._resources is not None
             try:
+                self._terminal_loss = self._session_owner.loss_snapshot()
                 self._terminal_count = len(self._session_owner.readback())
-                self._state = "STOPPED"
+                self._state = "UNAVAILABLE" if self._terminal_loss.get("failure_code") else "STOPPED"
             except (OSError, RuntimeError, ValueError, sqlite3.Error):
+                self._terminal_loss.setdefault("failure_code", "EVIDENCE_READ_FAILED")
                 self._state = "UNAVAILABLE"
                 raise
             finally:
@@ -125,8 +137,10 @@ class IntegerSyslogTestApplication:
         @app.post(f"{_API}/start")
         def start(request: Request, response: Response, site_id: str, launch_id: str) -> dict:
             self._check_scope(site_id, launch_id)
+            self._ensure_accepting(app)
             supplied = request.headers.getlist(_CAPABILITY)
             with self._lock:
+                self._ensure_accepting(app)
                 if self._capability is None:
                     raise HTTPException(409, "integer Syslog start authority used", headers=_NO_STORE)
                 if (

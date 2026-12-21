@@ -1,7 +1,9 @@
 """Drive the actual source Electron child protocol on a disposable TEST site."""
+import hashlib
 import json
 import queue
 import socket
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -338,3 +340,63 @@ def test_untrusted_integer_syslog_handshake_exits_before_listener(integer_scope,
     assert "netconsole.electron_backend.listening" not in completed.stdout
     assert "c" * 48 not in completed.stdout + completed.stderr
     assert not (site.directory / "integer-syslog").exists()
+
+
+def test_integer_syslog_real_child_capacity_refusal_remains_unavailable_after_stop(integer_scope, monkeypatch):
+    monkeypatch.setenv("NETCONSOLE_STORAGE_MODE", "isolated_test")
+    site, scope = integer_scope
+    message = b"<189>bounded fixture"
+    refused = b"<190>must not enter Raw"
+    prefix = "/api/v2/integer/syslog"
+
+    def call(port, action, query, *, start=False):
+        headers = {"x-netconsole-session": TOKEN}
+        if start:
+            headers["x-netconsole-syslog-start"] = "c" * 48
+        with closing(HTTPConnection("127.0.0.1", port, timeout=8)) as connection:
+            connection.request("GET" if action == "status" else "POST", f"{prefix}/{action}{query}", headers=headers)
+            response = connection.getresponse()
+            assert response.status == 200
+            return json.loads(response.read())
+
+    def frame(value):
+        return str(len(value)).encode() + b" " + value
+
+    with running_syslog_child(scope) as (port, query):
+        state = call(port, "start", query, start=True)
+        assert state["state"] == "RUNNING"
+        address = ("127.0.0.1", state["port"])
+        with socket.create_connection(address, timeout=4) as sender:
+            sender.sendall(256 * frame(message) + frame(refused))
+            deadline = monotonic() + 20
+            while True:
+                state = call(port, "status", query)
+                if state["state"] == "UNAVAILABLE":
+                    break
+                assert monotonic() < deadline
+                sleep(0.025)
+        expected = {
+            "state": "UNAVAILABLE", "port": None, "confirmed_facts": 256,
+            "observed_loss": {"failure_code": "CAPACITY_EXHAUSTED", "capacity_rejections": 1},
+        }
+        assert state == expected
+        assert call(port, "stop", query) == expected
+        assert call(port, "status", query) == expected
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.bind(address)
+    raw = site.directory / "integer-syslog" / "19" / "integer-syslog.raw"
+    assert raw.read_bytes() == 256 * message
+    index = raw.with_name("integer-syslog.sqlite3")
+    for suffix in ("-wal", "-shm"):
+        assert not index.with_name(index.name + suffix).exists()
+    with closing(sqlite3.connect(index.as_uri() + "?mode=ro&immutable=1", uri=True)) as db:
+        db.execute("PRAGMA query_only=ON")
+        assert db.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+        rows = db.execute(
+            "SELECT r.sequence,r.offset,r.size,r.digest,f.raw_sha256 "
+            "FROM integer_syslog_receipt r JOIN integer_syslog_fact f USING(sequence) ORDER BY r.sequence"
+        ).fetchall()
+        assert db.execute("SELECT COUNT(*) FROM integer_syslog_receipt").fetchone() == (256,)
+        assert db.execute("SELECT COUNT(*) FROM integer_syslog_fact").fetchone() == (256,)
+    digest = hashlib.sha256(message).hexdigest()
+    assert rows == [(number, (number - 1) * len(message), len(message), digest, digest) for number in range(1, 257)]

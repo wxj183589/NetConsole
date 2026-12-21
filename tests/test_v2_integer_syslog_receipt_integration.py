@@ -10,7 +10,7 @@ import socket
 import sqlite3
 import subprocess
 import sys
-from threading import Thread
+from threading import Event, Thread
 from time import monotonic, sleep
 
 import pytest
@@ -20,6 +20,7 @@ from netconsole.services.ground_unattended.integer_syslog_ingress import (
     IntegerSyslogIngressState,
     IntegerSyslogTransport,
 )
+from netconsole.services.ground_unattended.integer_syslog_runtime import IntegerSyslogRuntimeSession
 from netconsole.storage import v2_integer_syslog_test_receipt as receipt_storage
 from netconsole.storage.v2_integer_syslog_test_receipt import IntegerSyslogTestReceiptStore
 
@@ -478,6 +479,8 @@ def test_fsync_failure_never_publishes_or_confirms_integer_syslog_raw(paths, mon
             _send_udp(address, second)
             _wait_for(lambda: ingress.state is IntegerSyslogIngressState.UNAVAILABLE)
         assert ingress.stop()
+        assert ingress.state is IntegerSyslogIngressState.UNAVAILABLE
+        assert ingress.loss_snapshot()["failure_code"] == "DURABILITY_UNCONFIRMED"
         assert len(published) == 1
         assert store._index.execute("SELECT sequence FROM integer_syslog_receipt").fetchall() == [(1,)]
         assert paths[0].read_bytes() == first + second
@@ -633,3 +636,113 @@ def test_real_subprocess_same_size_raw_corruption_refuses_resume_without_mutatio
         assert db.execute(
             "SELECT sequence, offset, size, digest FROM integer_syslog_receipt ORDER BY sequence"
         ).fetchall() == before_rows
+
+
+@pytest.mark.parametrize("first_tcp", (False, True))
+@pytest.mark.parametrize("cancel_pending", (False, True))
+def test_dual_listener_serializes_admission_through_raw_and_facts(
+    paths, monkeypatch, first_tcp, cancel_pending,
+):
+    first = b"<189>first fixture frame"
+    second = b"<190>second fixture frame"
+    in_first_persist, second_at_boundary, release_first = Event(), Event(), Event()
+    attempts = []
+    with _open_store(paths) as (store, db):
+        session = IntegerSyslogRuntimeSession(site_id=SITE_ID, run_id=RUN_ID, durable=store)
+        durable_persist = store.persist
+        handoff = session._ingress.handoff
+
+        def delayed_persist(envelope):
+            attempts.append((envelope.sequence, envelope.payload))
+            if envelope.payload == first:
+                in_first_persist.set()
+                if not release_first.wait(8):
+                    raise TimeoutError("test did not release first persist")
+            return durable_persist(envelope)
+
+        def observe_boundary(payload, source, transport):
+            if payload == second:
+                second_at_boundary.set()
+            return handoff(payload, source, transport)
+
+        monkeypatch.setattr(store, "persist", delayed_persist)
+        monkeypatch.setattr(session._ingress, "handoff", observe_boundary)
+        address = session.start()
+        assert session.udp_address == session.tcp_address == address
+        send_first = (lambda payload: _send_tcp(address, payload, octet_counted=True)) if first_tcp else (
+            lambda payload: _send_udp(address, payload)
+        )
+        send_second = (lambda payload: _send_udp(address, payload)) if first_tcp else (
+            lambda payload: _send_tcp(address, payload, octet_counted=False)
+        )
+        try:
+            send_first(first)
+            assert in_first_persist.wait(4)
+            send_second(second)
+            assert second_at_boundary.wait(4)
+            if cancel_pending:
+                # No lifecycle/state mutex is held by the fsync path. The first
+                # accepted frame has not returned, so a timed stop cannot claim drain.
+                assert session.stop(timeout=0.05) is False
+                assert session.loss_snapshot()["failure_code"] == "DRAIN_UNCONFIRMED"
+            assert attempts == [(1, first)]
+            assert db.execute("SELECT COUNT(*) FROM integer_syslog_receipt").fetchone() == (0,)
+        finally:
+            release_first.set()
+            try:
+                expected = 1 if cancel_pending else 2
+                if not cancel_pending:
+                    _wait_for(lambda: len(session.readback()) == expected)
+            finally:
+                assert session.stop(timeout=4)
+        facts = session.readback()
+        assert len(facts) == expected
+        loss = session.loss_snapshot()
+        assert loss["rejected_before_admission"] == int(cancel_pending)
+        assert loss["capacity_rejections"] == 0
+        if cancel_pending:
+            assert session.state is IntegerSyslogIngressState.UNAVAILABLE
+            assert loss["failure_code"] == "DRAIN_UNCONFIRMED"
+        else:
+            assert session.state is IntegerSyslogIngressState.STOPPED
+            assert "failure_code" not in loss
+        rows = db.execute(
+            "SELECT r.sequence, r.offset, r.size, r.digest, r.transport, f.raw_sha256 "
+            "FROM integer_syslog_receipt r JOIN integer_syslog_fact f USING(sequence) ORDER BY r.sequence"
+        ).fetchall()
+        assert len(rows) == expected
+        frames = (first, second)[:expected]
+        transports = (("TCP", "UDP") if first_tcp else ("UDP", "TCP"))[:expected]
+        for index, (payload, protocol) in enumerate(zip(frames, transports, strict=True)):
+            digest = hashlib.sha256(payload).hexdigest()
+            assert rows[index] == (index + 1, sum(map(len, frames[:index])), len(payload), digest, protocol, digest)
+    assert paths[0].read_bytes() == b"".join(frames)
+    with _open_store(paths) as (closed, _db):
+        assert closed.read_facts() == facts
+        assert closed.replay_facts() == 0
+
+
+def test_publication_failure_survives_physical_drain_and_retains_receipted_raw(paths, monkeypatch):
+    payload = b"<189>confirmed before publication failure"
+    with _open_store(paths) as (store, db):
+        def fail_projection(_envelope, _receipt):
+            raise OSError("TEST projection failure")
+
+        monkeypatch.setattr(store, "project", fail_projection)
+        session = IntegerSyslogRuntimeSession(site_id=SITE_ID, run_id=RUN_ID, durable=store)
+        address = session.start()
+        try:
+            _send_udp(address, payload)
+            _wait_for(lambda: session.state is IntegerSyslogIngressState.UNAVAILABLE)
+        finally:
+            assert session.stop()
+        assert session.state is IntegerSyslogIngressState.UNAVAILABLE
+        assert session.loss_snapshot()["failure_code"] == "PUBLICATION_FAILED"
+        assert db.execute("SELECT sequence FROM integer_syslog_receipt").fetchall() == [(1,)]
+        assert session.readback() == ()
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+            probe.bind(address)
+    assert paths[0].read_bytes() == payload
+    with _open_store(paths) as (recovered, _db):
+        assert recovered.replay_facts() == 1
+        assert recovered.read_facts()[0]["raw_sha256"] == hashlib.sha256(payload).hexdigest()

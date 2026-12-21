@@ -40,6 +40,10 @@ class IntegerSyslogIngressUnavailable(RuntimeError):
     """The integer site/run Raw handoff is not admitted or not usable."""
 
 
+class IntegerSyslogReceiptCapacityExceeded(RuntimeError):
+    """The bounded TEST receipt owner refused the frame before Raw changed."""
+
+
 class IntegerSyslogIngressState(str, Enum):
     READY = "READY"
     RUNNING = "RUNNING"
@@ -221,6 +225,12 @@ class IntegerSyslogIngress:
         self._stop = Event()
         self._lock = Lock()
         self._lifecycle_lock = Lock()
+        # One in-flight frame per existing socket worker. There is no secondary
+        # queue; TCP backpressure and the existing UDP socket buffer still apply.
+        self._handoff_lock = Lock()
+        self._failure_code: str | None = None
+        self._capacity_rejections = 0
+        self._rejected_before_admission = 0
         self._listeners: BoundSyslogListeners | None = None
         self._socket: socket.socket | None = None
         self._thread: Thread | None = None
@@ -247,6 +257,15 @@ class IntegerSyslogIngress:
     def last_error(self) -> str | None:
         with self._lock:
             return self._last_error
+
+    def loss_snapshot(self) -> dict[str, int | str]:
+        """Only application-observed loss; never infer the OS UDP drop count."""
+        with self._lock:
+            return {
+                "capacity_rejections": self._capacity_rejections,
+                "rejected_before_admission": self._rejected_before_admission,
+                **({"failure_code": self._failure_code} if self._failure_code else {}),
+            }
 
     @property
     def availability(self) -> str:
@@ -368,6 +387,7 @@ class IntegerSyslogIngress:
                     else IntegerSyslogIngressState.RUNNING
                 )
                 self._last_error = partial_error
+                self._failure_code = None
             for worker in workers:
                 worker.start()
             address = self.address
@@ -406,7 +426,9 @@ class IntegerSyslogIngress:
                     self._state = IntegerSyslogIngressState.STOPPED
                 elif not stopped:
                     self._state = IntegerSyslogIngressState.UNAVAILABLE
-                    self._last_error = "INTEGER_SYSLOG_STOP_DRAIN_PENDING"
+                    if self._failure_code is None:
+                        self._last_error = "INTEGER_SYSLOG_STOP_DRAIN_PENDING"
+                        self._failure_code = "DRAIN_UNCONFIRMED"
             return stopped
 
     close = stop
@@ -564,12 +586,24 @@ class IntegerSyslogIngress:
         except (TypeError, ValueError) as exc:
             raise ValueError("transport must be explicitly UDP or TCP") from exc
 
+        received_ns = time_ns()
+        with self._handoff_lock:
+            return self._ordered_handoff(payload, source_ip, source_port, transport_value, received_ns)
+
+    def _ordered_handoff(
+        self, payload: bytes, source_ip: str, source_port: int,
+        transport: IntegerSyslogTransport, received_ns: int,
+    ) -> IntegerSyslogDurableReceipt | None:
+        # Admission/sequence assignment is short; neither lifecycle nor state
+        # mutex is held across Raw fsync, the durable receipt, or publication.
+        # Stop may revoke admission while the one already admitted frame drains.
         with self._lock:
             admission = self._admission
-            if self._state not in {
+            if self._stop.is_set() or self._state not in {
                 IntegerSyslogIngressState.RUNNING,
                 IntegerSyslogIngressState.PARTIAL,
             } or admission is None:
+                self._rejected_before_admission = min(self._rejected_before_admission + 1, 2**63 - 1)
                 return None
             sequence = _positive_integer(self._sequence + 1, "sequence")
             self._sequence = sequence
@@ -583,21 +617,30 @@ class IntegerSyslogIngress:
                 payload=payload,
                 source_ip=source_ip,
                 source_port=source_port,
-                transport=transport_value,
-                received_ns=time_ns(),
+                transport=transport,
+                received_ns=received_ns,
             )
             receipt = self._durable.persist(envelope)  # type: ignore[union-attr]
             receipt = self._validate_receipt(envelope, receipt)
+        except IntegerSyslogReceiptCapacityExceeded:
+            with self._lock:
+                self._capacity_rejections += 1
+            self._fail_closed("INTEGER_SYSLOG_TEST_CAPACITY_EXHAUSTED", code="CAPACITY_EXHAUSTED")
+            return None
         except Exception as exc:  # noqa: BLE001 - adapter failures must fail closed
             self._fail_closed(
                 "INTEGER_SYSLOG_DURABILITY_UNCONFIRMED: "
-                f"{exc.__class__.__name__}: {exc}"
+                f"{exc.__class__.__name__}: {exc}",
+                code="DURABILITY_UNCONFIRMED",
             )
             return None
         try:
             self._publish(envelope, receipt)
         except Exception as exc:  # noqa: BLE001 - publication failures must fail closed
-            self._fail_closed(f"integer Syslog publication failed: {exc.__class__.__name__}: {exc}")
+            self._fail_closed(
+                f"integer Syslog publication failed: {exc.__class__.__name__}: {exc}",
+                code="PUBLICATION_FAILED",
+            )
             return None
         return receipt
 
@@ -638,8 +681,10 @@ class IntegerSyslogIngress:
     def _on_socket_error(self, error: OSError) -> None:
         self._fail_closed(f"INTEGER_SYSLOG_UDP_RECEIVE_FAILED: {error.__class__.__name__}: {error}")
 
-    def _fail_closed(self, message: str) -> None:
+    def _fail_closed(self, message: str, *, code: str = "INGRESS_UNAVAILABLE") -> None:
         with self._lock:
-            self._last_error = message
+            if self._failure_code in {None, "DRAIN_UNCONFIRMED"}:
+                self._last_error = message
+                self._failure_code = code
             self._state = IntegerSyslogIngressState.UNAVAILABLE
-        self._stop.set()
+            self._stop.set()

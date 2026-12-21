@@ -16,6 +16,7 @@ from netconsole.services.ground_unattended.integer_syslog_ingress import (
     IntegerSyslogDurableReceipt,
     IntegerSyslogEnvelope,
     IntegerSyslogRawAdmission,
+    IntegerSyslogReceiptCapacityExceeded,
     IntegerSyslogTransport,
 )
 from netconsole.services.v2_syslog_history_replay import PARSER as SYSLOG_PARSER, _payload_fields
@@ -241,8 +242,12 @@ class IntegerSyslogTestReceiptStore:
                     raise ValueError("non-contiguous integer Syslog TEST receipt sequence")
                 if self._size() != confirmed_end:
                     raise ValueError("unconfirmed integer Syslog Raw tail; preserve the TEST evidence")
-                if confirmed_end + len(envelope.payload) > _MAX_SEGMENT or len(envelope.payload) > _MAX_PAYLOAD:
-                    raise ValueError("integer Syslog TEST Raw exceeds the segment budget")
+                if (
+                    envelope.sequence > _MAX_COUNT
+                    or confirmed_end + len(envelope.payload) > _MAX_SEGMENT
+                    or len(envelope.payload) > _MAX_PAYLOAD
+                ):
+                    raise IntegerSyslogReceiptCapacityExceeded("integer Syslog TEST receipt or Raw budget exhausted")
                 append_durable_raw(self._raw, confirmed_end=confirmed_end, payload=envelope.payload)
                 self._index.execute(
                     "INSERT INTO integer_syslog_receipt VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
@@ -311,8 +316,11 @@ class IntegerSyslogTestReceiptStore:
             rows = self._index.execute(
                 "SELECT sequence, offset, size, digest, site_id, run_id, session_id, raw_stream_id, "
                 "source_ip, source_port, transport, received_ns "
-                "FROM integer_syslog_receipt ORDER BY sequence"
+                "FROM integer_syslog_receipt ORDER BY sequence LIMIT ?",
+                (_MAX_COUNT + 1,),
             ).fetchall()
+            if len(rows) > _MAX_COUNT:
+                raise ValueError("integer Syslog TEST receipt count exceeds bound")
             projected = 0
             for row in rows:
                 (
@@ -335,8 +343,11 @@ class IntegerSyslogTestReceiptStore:
         """Read the immutable isolated TEST Facts projection in sequence order."""
         with self._lock:
             rows = self._index.execute(
-                "SELECT fact_json FROM integer_syslog_fact ORDER BY sequence"
+                "SELECT fact_json FROM integer_syslog_fact ORDER BY sequence LIMIT ?",
+                (_MAX_COUNT + 1,),
             ).fetchall()
+            if len(rows) > _MAX_COUNT:
+                raise ValueError("integer Syslog TEST Facts count exceeds bound")
             facts: list[dict[str, object]] = []
             for (encoded,) in rows:
                 value = json.loads(encoded)
