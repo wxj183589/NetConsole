@@ -295,7 +295,7 @@ def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]], s
             raise ValueError("site profile must identify a line organization")
         display_name = profile["display_name"]
         if not display_name.strip() or display_name != display_name.strip() or "\0" in display_name:
-            raise ValueError("site profile display name is invalid")
+            raise ValueError("invalid site profile name")
         fleet_codes = set()
         for row in records["vehicles"]:
             code, home_id = row["fleet_code"], row["home_org_id"]
