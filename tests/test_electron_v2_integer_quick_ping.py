@@ -45,6 +45,8 @@ def fixture_runner(*, target, persist_timed_output, stop_event, **_options):
         if kind == "resp":
             body.update(rtt=0.125, size=64)
         frame = (json.dumps({kind: body}) + "\n").encode()
+        if mode in ("cancel", "dual"):
+            frame = b"first test frame\n"
         persist_timed_output(frame, "2026-01-01T00:00:00.000+00:00", 100)
         if mode in ("cancel", "dual"):
             assert stop_event.wait(4.0)
