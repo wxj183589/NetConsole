@@ -166,6 +166,33 @@ def validate_data_root(candidate: Path, *, mode: RuntimeMode | None = None) -> P
 V2_PERSISTENT_ROOT_MARKER = ".netconsole-v2-persistent"
 V2_PERSISTENT_INTENT_ENV = "NETCONSOLE_V2_PERSISTENT"
 V2_DESKTOP_NOT_READY = "V2_PERSISTENT_RUNTIME_NOT_WIRED"
+_V2_PERSISTENT_FORBIDDEN_ROOT_NAMES = frozenset({
+    "_runs", "test-data", "netconsoledata", "netconsoledata-dev",
+})
+
+
+def validate_v2_persistent_root_path(
+    candidate: Path, *, mode: RuntimeMode | None = None,
+) -> Path:
+    """Admit only a non-TEST, non-legacy path for the native V2 data lease.
+
+    This is deliberately lexical and side-effect free. Native handle pinning
+    remains the physical identity and reparse-point gate for an existing root.
+    """
+
+    if not isinstance(candidate, Path) or not candidate.is_absolute():
+        raise ValueError("V2 persistent root requires an absolute path")
+    selected_mode = mode or runtime_mode()
+    if selected_mode is RuntimeMode.TEST:
+        raise ValueError("V2 persistent root cannot be admitted from TEST runtime")
+    if os.environ.get("NETCONSOLE_DEV_REAL_DATA") == "1":
+        raise ValueError("V2 persistent root cannot be admitted with real-data fixture mode")
+    if any(
+        part.casefold() in _V2_PERSISTENT_FORBIDDEN_ROOT_NAMES
+        for part in candidate.parts
+    ):
+        raise ValueError("V2 persistent root cannot overlap TEST or legacy data roots")
+    return candidate
 
 
 def reject_legacy_desktop_on_v2_root(root: Path | None) -> None:

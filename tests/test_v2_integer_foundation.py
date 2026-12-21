@@ -97,6 +97,16 @@ def test_foundation_does_not_initialize_other_root(isolated, monkeypatch):
     assert list(isolated.iterdir()) == []
 
 
+def test_foundation_remains_test_only_for_a_formal_root(tmp_path, monkeypatch):
+    root = tmp_path / "formal-v2-root"
+    root.mkdir()
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "server")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "1")
+    with pytest.raises(ValueError, match="isolated TEST"):
+        foundation.initialize_integer_site(root, 1)
+    assert list(root.iterdir()) == []
+
+
 @pytest.mark.parametrize("value", [1, 2, JSON_MAX_SAFE_ID, JSON_MAX_SAFE_ID + 1, SQLITE_MAX_ID])
 def test_id_wire_round_trips_without_precision_loss(value):
     wire = encode_id(value)

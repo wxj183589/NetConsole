@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from netconsole.application.rail_transit import v2_integer_persistent_bootstrap as writer
+from netconsole.core import runtime_environment
 from netconsole.storage import v2_persistent_bootstrap as shared
 
 
@@ -15,6 +16,8 @@ def native(monkeypatch, tmp_path):
     # fixture to exercise downstream ACL/ancestry logic; separate tests assert
     # that production entry points reject TEST paths without touching Win32.
     monkeypatch.setattr(shared, "_TEST_OR_OLD_ROOT", set())
+    monkeypatch.setattr(runtime_environment, "_V2_PERSISTENT_FORBIDDEN_ROOT_NAMES", frozenset())
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "server")
     monkeypatch.setattr(shared, "_windows_available", lambda: True)
     opened, released, checks = [], [], []
     changed_volume = set()
@@ -100,8 +103,18 @@ def test_reject_reserved_test_and_old_roots_before_native_call(monkeypatch):
         pytest.fail("operational root masquerading as control")
 
 
+def test_data_root_rejects_test_runtime_before_native_call(monkeypatch, tmp_path):
+    monkeypatch.setattr(shared, "_TEST_OR_OLD_ROOT", set())
+    monkeypatch.setattr(runtime_environment, "_V2_PERSISTENT_FORBIDDEN_ROOT_NAMES", frozenset())
+    monkeypatch.setattr(shared, "_windows_available", lambda: pytest.fail("TEST root reached Win32"))
+    with pytest.raises(ValueError, match="TEST runtime"), shared.pin_persistent_windows_root(tmp_path):
+        pytest.fail("TEST root must be rejected before native admission")
+
+
 def test_reparse_and_nonwindows_fail_without_opening_native_handles(monkeypatch, tmp_path):
     monkeypatch.setattr(shared, "_TEST_OR_OLD_ROOT", set())
+    monkeypatch.setattr(runtime_environment, "_V2_PERSISTENT_FORBIDDEN_ROOT_NAMES", frozenset())
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "server")
     monkeypatch.setattr(shared, "_Win32", lambda: pytest.fail("unsafe path reached native open"))
     monkeypatch.setattr(shared, "_windows_available", lambda: False)
     with pytest.raises(ValueError, match="requires Windows"), shared.pin_persistent_windows_root(tmp_path):
