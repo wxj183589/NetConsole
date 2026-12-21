@@ -49,6 +49,128 @@ _FACT_SQL = (
 _FACT_VERSION = "v1"
 
 
+def _valid_digest(value: object) -> bool:
+    return (
+        type(value) is str
+        and len(value) == hashlib.sha256().digest_size * 2
+        and value == value.lower()
+        and all(char in "0123456789abcdef" for char in value)
+    )
+
+def _review_receipt_chain(raw, index, identity, raw_size: int) -> tuple[int, int]:
+    """Review the bounded committed chain once while its Raw handle is pinned."""
+    rows = index.execute(
+        "SELECT sequence, offset, size, digest, site_id, run_id, session_id, raw_stream_id, "
+        "source_ip, source_port, transport, received_ns "
+        "FROM integer_syslog_receipt ORDER BY sequence LIMIT ?",
+        (_MAX_COUNT + 1,),
+    ).fetchall()
+    if len(rows) > _MAX_COUNT:
+        raise ValueError("integer Syslog TEST receipt chain exceeds its bound")
+
+    confirmed_end = 0
+    for expected_sequence, row in enumerate(rows, 1):
+        (
+            sequence, offset, size, digest, site_id, run_id, session_id,
+            raw_stream_id, source_ip, source_port, transport, received_ns,
+        ) = row
+        if (
+            type(sequence) is not int
+            or sequence != expected_sequence
+            or type(offset) is not int
+            or type(size) is not int
+            or offset != confirmed_end
+            or offset < 0
+            or size < 0
+            or size > _MAX_PAYLOAD
+            or offset + size > _MAX_SEGMENT
+            or offset + size > raw_size
+        ):
+            raise ValueError("integer Syslog TEST receipt chain is not ordered and contiguous")
+        if (
+            (site_id, run_id, session_id, raw_stream_id) != identity
+            or not _valid_digest(digest)
+        ):
+            raise ValueError("integer Syslog TEST receipt identity or digest is invalid")
+        try:
+            ipaddress.ip_address(source_ip)
+        except (TypeError, ValueError) as exc:
+            raise ValueError("integer Syslog TEST receipt source identity is invalid") from exc
+        if (
+            type(source_port) is not int
+            or not 1 <= source_port <= 65_535
+            or transport not in {"UDP", "TCP"}
+            or type(received_ns) is not int
+            or received_ns < 0
+        ):
+            raise ValueError("integer Syslog TEST receipt metadata is invalid")
+        raw.seek(offset)
+        payload = raw.read(size)
+        if len(payload) != size or hashlib.sha256(payload).hexdigest() != digest:
+            raise ValueError("integer Syslog TEST Raw payload digest admission failed")
+        confirmed_end += size
+
+    if confirmed_end != raw_size:
+        raise ValueError("unconfirmed integer Syslog Raw tail; preserve the TEST evidence")
+    return (len(rows), confirmed_end)
+
+
+def _encode_fact(envelope: IntegerSyslogEnvelope, receipt: IntegerSyslogDurableReceipt) -> str:
+    fields = _payload_fields(envelope.payload)
+    fact = {
+        **fields,
+        "site_id": envelope.site_id,
+        "run_id": envelope.run_id,
+        "session_id": envelope.session_id,
+        "raw_stream_id": envelope.raw_stream_id,
+        "sequence": envelope.sequence,
+        "raw_sha256": receipt.raw_sha256,
+        "raw_byte_length": receipt.raw_byte_length,
+        "source_ip": envelope.source_ip,
+        "source_port": envelope.source_port,
+        "transport": envelope.transport.value,
+        "received_ns": envelope.received_ns,
+    }
+    return json.dumps(fact, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+
+
+def _receipt(envelope: IntegerSyslogEnvelope, digest: str) -> IntegerSyslogDurableReceipt:
+    return IntegerSyslogDurableReceipt(
+        envelope.site_id, envelope.run_id, envelope.session_id, envelope.raw_stream_id,
+        envelope.sequence, digest, len(envelope.payload),
+    )
+
+
+def _verified_facts(raw, index, identity, confirmed_sequence: int):
+    count = index.execute("SELECT COUNT(*) FROM integer_syslog_fact").fetchone()[0]
+    if count != confirmed_sequence or index.execute(
+        "SELECT 1 FROM integer_syslog_receipt r LEFT JOIN integer_syslog_fact f USING(sequence) "
+        "WHERE f.sequence IS NULL OR f.raw_sha256 != r.digest OR f.parser != ? OR f.version != ? LIMIT 1",
+        (SYSLOG_PARSER, _FACT_VERSION),
+    ).fetchone():
+        raise ValueError("incomplete or inconsistent committed Syslog Facts")
+    rows = index.execute(
+        "SELECT r.sequence, r.offset, r.size, r.digest, r.source_ip, r.source_port, "
+        "r.transport, r.received_ns, f.fact_json FROM integer_syslog_receipt r "
+        "JOIN integer_syslog_fact f USING(sequence) "
+        "ORDER BY r.sequence LIMIT ?",
+        (_MAX_COUNT + 1,),
+    ).fetchall()
+    if len(rows) != count or len(rows) > _MAX_COUNT:
+        raise ValueError("Syslog History exceeds the committed receipt count")
+    for sequence, offset, size, digest, ip, port, transport, received_ns, fact in rows:
+        raw.seek(offset)
+        payload = raw.read(size)
+        if len(payload) != size or hashlib.sha256(payload).hexdigest() != digest:
+            raise ValueError("Syslog History payload changed during read")
+        envelope = IntegerSyslogEnvelope(
+            *identity, sequence, payload, ip, port, IntegerSyslogTransport(transport), received_ns,
+        )
+        if fact != _encode_fact(envelope, _receipt(envelope, digest)):
+            raise ValueError("Syslog History Facts differ from committed Raw")
+        yield sequence, received_ns, fact
+
+
 class IntegerSyslogTestReceiptStore:
     """Caller-owned Raw/index pair implementing the integer TEST handoff only."""
 
@@ -132,72 +254,12 @@ class IntegerSyslogTestReceiptStore:
             raise ValueError("integer Syslog TEST Raw handle identity changed")
         return opened.st_size
 
-    @staticmethod
-    def _valid_digest(value: object) -> bool:
-        return (
-            type(value) is str
-            and len(value) == hashlib.sha256().digest_size * 2
-            and value == value.lower()
-            and all(char in "0123456789abcdef" for char in value)
-        )
-
     def _review_receipt_chain(self) -> tuple[int, int]:
-        """Review the bounded committed chain once while its Raw handle is pinned."""
         raw_size = self._size()
-        rows = self._index.execute(
-            "SELECT sequence, offset, size, digest, site_id, run_id, session_id, raw_stream_id, "
-            "source_ip, source_port, transport, received_ns "
-            "FROM integer_syslog_receipt ORDER BY sequence LIMIT ?",
-            (_MAX_COUNT + 1,),
-        ).fetchall()
-        if len(rows) > _MAX_COUNT:
-            raise ValueError("integer Syslog TEST receipt chain exceeds its bound")
-
-        confirmed_end = 0
-        for expected_sequence, row in enumerate(rows, 1):
-            (
-                sequence, offset, size, digest, site_id, run_id, session_id,
-                raw_stream_id, source_ip, source_port, transport, received_ns,
-            ) = row
-            if (
-                type(sequence) is not int
-                or sequence != expected_sequence
-                or type(offset) is not int
-                or type(size) is not int
-                or offset != confirmed_end
-                or offset < 0
-                or size < 0
-                or size > _MAX_PAYLOAD
-                or offset + size > _MAX_SEGMENT
-                or offset + size > raw_size
-            ):
-                raise ValueError("integer Syslog TEST receipt chain is not ordered and contiguous")
-            if (
-                (site_id, run_id, session_id, raw_stream_id) != self._identity
-                or not self._valid_digest(digest)
-            ):
-                raise ValueError("integer Syslog TEST receipt identity or digest is invalid")
-            try:
-                ipaddress.ip_address(source_ip)
-            except (TypeError, ValueError) as exc:
-                raise ValueError("integer Syslog TEST receipt source identity is invalid") from exc
-            if (
-                type(source_port) is not int
-                or not 1 <= source_port <= 65_535
-                or transport not in {"UDP", "TCP"}
-                or type(received_ns) is not int
-                or received_ns < 0
-            ):
-                raise ValueError("integer Syslog TEST receipt metadata is invalid")
-            self._raw.seek(offset)
-            payload = self._raw.read(size)
-            if len(payload) != size or hashlib.sha256(payload).hexdigest() != digest:
-                raise ValueError("integer Syslog TEST Raw payload digest admission failed")
-            confirmed_end += size
-
-        if self._size() != raw_size or confirmed_end != raw_size:
-            raise ValueError("unconfirmed integer Syslog Raw tail; preserve the TEST evidence")
-        return (len(rows), confirmed_end)
+        confirmed = _review_receipt_chain(self._raw, self._index, self._identity, raw_size)
+        if self._size() != raw_size:
+            raise ValueError("integer Syslog TEST Raw size changed during admission")
+        return confirmed
 
     def admit(self, *, site_id: int, run_id: int) -> IntegerSyslogRawAdmission | None:
         if (site_id, run_id) != self._identity[:2]:
@@ -239,7 +301,7 @@ class IntegerSyslogTestReceiptStore:
                 if prior is not None:
                     if not self._matches(prior, envelope, digest):
                         raise ValueError("immutable integer Syslog Raw receipt conflict")
-                    return self._receipt(envelope, digest)
+                    return _receipt(envelope, digest)
                 last = self._index.execute(
                     "SELECT sequence, offset + size FROM integer_syslog_receipt ORDER BY sequence DESC LIMIT 1"
                 ).fetchone()
@@ -270,14 +332,14 @@ class IntegerSyslogTestReceiptStore:
                 )
             self._confirmed_sequence = envelope.sequence
             self._confirmed_end = confirmed_end + len(envelope.payload)
-            return self._receipt(envelope, digest)
+            return _receipt(envelope, digest)
 
     def project(self, envelope: IntegerSyslogEnvelope, receipt: IntegerSyslogDurableReceipt) -> bool:
         """Project one already-confirmed Raw record into the isolated TEST Facts table."""
         if type(envelope) is not IntegerSyslogEnvelope or type(receipt) is not IntegerSyslogDurableReceipt:
             raise ValueError("integer Syslog Facts require typed envelope and durable receipt")
         digest = hashlib.sha256(envelope.payload).hexdigest()
-        expected_receipt = self._receipt(envelope, digest)
+        expected_receipt = _receipt(envelope, digest)
         if receipt != expected_receipt:
             raise ValueError("integer Syslog Facts receipt does not match the admitted bytes")
 
@@ -299,31 +361,12 @@ class IntegerSyslogTestReceiptStore:
                     if prior[:3] != (receipt.raw_sha256, SYSLOG_PARSER, _FACT_VERSION):
                         raise ValueError("immutable integer Syslog Facts projection conflict")
                     return False
-                encoded = self._encode_fact(envelope, receipt)
+                encoded = _encode_fact(envelope, receipt)
                 self._index.execute(
                     "INSERT INTO integer_syslog_fact VALUES (?, ?, ?, ?, ?)",
                     (envelope.sequence, receipt.raw_sha256, SYSLOG_PARSER, _FACT_VERSION, encoded),
                 )
                 return True
-
-    @staticmethod
-    def _encode_fact(envelope: IntegerSyslogEnvelope, receipt: IntegerSyslogDurableReceipt) -> str:
-        fields = _payload_fields(envelope.payload)
-        fact = {
-            **fields,
-            "site_id": envelope.site_id,
-            "run_id": envelope.run_id,
-            "session_id": envelope.session_id,
-            "raw_stream_id": envelope.raw_stream_id,
-            "sequence": envelope.sequence,
-            "raw_sha256": receipt.raw_sha256,
-            "raw_byte_length": receipt.raw_byte_length,
-            "source_ip": envelope.source_ip,
-            "source_port": envelope.source_port,
-            "transport": envelope.transport.value,
-            "received_ns": envelope.received_ns,
-        }
-        return json.dumps(fact, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
     def replay_facts(self) -> int:
         """Rebuild only missing Facts from the committed Raw receipt chain."""
@@ -350,7 +393,7 @@ class IntegerSyslogTestReceiptStore:
                     site_id, run_id, session_id, raw_stream_id, sequence, payload,
                     source_ip, source_port, IntegerSyslogTransport(transport), received_ns,
                 )
-                receipt = self._receipt(envelope, digest)
+                receipt = _receipt(envelope, digest)
                 projected += int(self.project(envelope, receipt))
             return projected
 
@@ -380,34 +423,11 @@ class IntegerSyslogTestReceiptStore:
         if not 1 <= limit <= 100:
             raise ValueError("invalid Syslog History page size")
         with self._lock:
-            count = self._index.execute("SELECT COUNT(*) FROM integer_syslog_fact").fetchone()[0]
-            if count != self._confirmed_sequence or self._index.execute(
-                "SELECT 1 FROM integer_syslog_receipt r LEFT JOIN integer_syslog_fact f USING(sequence) "
-                "WHERE f.sequence IS NULL OR f.raw_sha256 != r.digest OR f.parser != ? OR f.version != ? LIMIT 1",
-                (SYSLOG_PARSER, _FACT_VERSION),
-            ).fetchone():
-                raise ValueError("incomplete or inconsistent committed Syslog Facts")
-            rows = self._index.execute(
-                "SELECT r.sequence, r.offset, r.size, r.digest, r.source_ip, r.source_port, "
-                "r.transport, r.received_ns, f.fact_json FROM integer_syslog_receipt r "
-                "JOIN integer_syslog_fact f USING(sequence) "
-                "ORDER BY r.sequence LIMIT ?",
-                (_MAX_COUNT + 1,),
-            ).fetchall()
-            if len(rows) != count or len(rows) > _MAX_COUNT:
-                raise ValueError("Syslog History exceeds the committed receipt count")
             items: list[dict[str, object]] = []
             next_cursor = None
-            for sequence, offset, size, digest, ip, port, transport, received_ns, fact in rows:
-                self._raw.seek(offset)
-                payload = self._raw.read(size)
-                if len(payload) != size or hashlib.sha256(payload).hexdigest() != digest:
-                    raise ValueError("Syslog History payload changed during read")
-                envelope = IntegerSyslogEnvelope(
-                    *self._identity, sequence, payload, ip, port, IntegerSyslogTransport(transport), received_ns,
-                )
-                if fact != self._encode_fact(envelope, self._receipt(envelope, digest)):
-                    raise ValueError("Syslog History Facts differ from committed Raw")
+            for sequence, received_ns, fact in _verified_facts(
+                self._raw, self._index, self._identity, self._confirmed_sequence,
+            ):
                 if sequence > after_sequence and start_ns <= received_ns < end_ns:
                     if len(items) < limit:
                         items.append(json.loads(fact))
@@ -431,10 +451,3 @@ class IntegerSyslogTestReceiptStore:
             raise ValueError("integer Syslog TEST receipt range is outside Raw")
         self._raw.seek(offset)
         return self._raw.read(size) == envelope.payload
-
-    @staticmethod
-    def _receipt(envelope: IntegerSyslogEnvelope, digest: str) -> IntegerSyslogDurableReceipt:
-        return IntegerSyslogDurableReceipt(
-            envelope.site_id, envelope.run_id, envelope.session_id, envelope.raw_stream_id,
-            envelope.sequence, digest, len(envelope.payload),
-        )

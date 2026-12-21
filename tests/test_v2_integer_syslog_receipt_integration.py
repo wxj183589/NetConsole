@@ -1,9 +1,11 @@
 from __future__ import annotations
 
-from contextlib import closing, contextmanager
+from contextlib import closing, contextmanager, ExitStack
 import base64
+from dataclasses import replace
 import hashlib
 import json
+import os
 from pathlib import Path
 from queue import Empty, Queue
 import socket
@@ -16,6 +18,7 @@ from time import monotonic, sleep
 import pytest
 
 from netconsole.services.ground_unattended.integer_syslog_ingress import (
+    IntegerSyslogEnvelope,
     IntegerSyslogIngress,
     IntegerSyslogIngressState,
     IntegerSyslogTransport,
@@ -24,6 +27,10 @@ from netconsole.services.ground_unattended.integer_syslog_runtime import Integer
 from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
 from netconsole.storage import v2_integer_syslog_test_receipt as receipt_storage
 from netconsole.storage.v2_integer_syslog_test_receipt import IntegerSyslogTestReceiptStore
+from netconsole.storage import v2_windows_capture_probe as native
+from netconsole.storage import v2_windows_integer_syslog_closed as closed
+
+from test_v2_windows_rc_test_preflight import _set_fixture_acl
 
 SITE_ID = 17
 RUN_ID = 23
@@ -780,3 +787,144 @@ def test_configured_syslog_rebind_preserves_one_raw_and_facts_stream(paths):
     with _open_store(paths) as (store, _):
         assert store.replay_facts() == 0
         assert len(store.read_facts()) == 2
+
+
+# Closed-pair fixtures share this file's explicitly classified TEST SQLite boundary.
+_CLOSED_SCOPE = "a" * 64
+_CLOSED_IDS = (17, 23, 101, 202)
+_CLOSED_PAYLOADS = (b"<189>synthetic UDP", b"<190>synthetic TCP")
+
+
+def _fill(raw, db):
+    owner = IntegerSyslogTestReceiptStore(
+        raw, db, site_id=_CLOSED_IDS[0], run_id=_CLOSED_IDS[1], session_id=_CLOSED_IDS[2], raw_stream_id=_CLOSED_IDS[3],
+    )
+    for i, (payload, protocol) in enumerate(zip(_CLOSED_PAYLOADS, IntegerSyslogTransport, strict=True), 1):
+        envelope = IntegerSyslogEnvelope(*_CLOSED_IDS, i, payload, "127.0.0.1", 55001, protocol, 50 + i)
+        assert owner.project(envelope, owner.persist(envelope))
+
+
+def _pin(identities, raw, index):
+    return closed.ClosedWindowsIntegerSyslogPin(
+        *identities, hashlib.sha256(raw.read_bytes()).hexdigest(),
+        hashlib.sha256(index.read_bytes()).hexdigest(), *_CLOSED_IDS, len(_CLOSED_PAYLOADS),
+    )
+
+
+@pytest.fixture
+def fixture_pair(tmp_path, monkeypatch):
+    for key, value in {
+        "NETCONSOLE_RUNTIME_MODE": "test", "NETCONSOLE_STORAGE_MODE": "isolated_test",
+        "NETCONSOLE_COLLECTION_MODE": "disabled", "NETCONSOLE_ALLOW_PRODUCTION_WRITE": "0",
+    }.items():
+        monkeypatch.setenv(key, value)
+    raw, index = tmp_path / "1.raw", tmp_path / "receipts.sqlite3"
+    with raw.open("x+b", buffering=0) as f, closing(sqlite3.connect(index)) as db:
+        db.execute("PRAGMA journal_mode=WAL")
+        db.execute("PRAGMA synchronous=FULL")
+        _fill(f, db)
+    return raw, index
+
+
+def test_closed_integer_replays_whole_pair_without_writer_constructor(fixture_pair, monkeypatch):
+    raw, index = fixture_pair
+    identities = (native.WindowsCaptureProbe(1, b"s" * 16, b"r" * 16),
+                  native.WindowsCaptureProbe(1, b"s" * 16, b"i" * 16))
+    pin = _pin(identities, raw, index)
+    before = raw.read_bytes(), index.read_bytes()
+
+    @contextmanager
+    def read_only(root, scope, *, syslog_identity, expected_sha256):
+        assert root == raw.parent and scope == _CLOSED_SCOPE
+        assert syslog_identity == identities
+        assert expected_sha256 == (pin.raw_sha256, pin.index_sha256)
+        with native._connect_closed_receipt_index(index, syslog=True) as db:
+            yield raw.read_bytes(), db, expected_sha256
+
+    monkeypatch.setattr(closed, "_open_private_windows_test_closed_receipt_view", read_only)
+    monkeypatch.setattr(IntegerSyslogTestReceiptStore, "__init__", lambda *_a, **_k: pytest.fail("writer constructed"))
+    assert closed.verify_closed_windows_integer_syslog(raw.parent, _CLOSED_SCOPE, pin) == closed.VerifiedWindowsIntegerSyslog(
+        *_CLOSED_IDS, 2, pin.raw_sha256, pin.index_sha256,
+    )
+    with pytest.raises(ValueError, match="scope mismatch"):
+        closed.verify_closed_windows_integer_syslog(raw.parent, _CLOSED_SCOPE, replace(pin, run_id=24))
+    with pytest.raises(ValueError, match="count mismatch"):
+        closed.verify_closed_windows_integer_syslog(raw.parent, _CLOSED_SCOPE, replace(pin, count=1))
+    assert (raw.read_bytes(), index.read_bytes()) == before
+
+
+@pytest.mark.parametrize(
+    ("corruption", "message"),
+    [
+        ("UPDATE integer_syslog_fact SET fact_json='{}' WHERE sequence=2", "Facts differ"),
+        ("DELETE FROM integer_syslog_fact WHERE sequence=2", "incomplete"),
+        ("CREATE TABLE unwanted(x INTEGER)", "schema mismatch"),
+    ],
+)
+def test_closed_integer_rejects_inconsistent_content_even_with_matching_file_hashes(
+    fixture_pair, corruption, message,
+):
+    raw, index = fixture_pair
+    with closing(sqlite3.connect(index)) as db, db:
+        db.execute(corruption)
+    identities = (native.WindowsCaptureProbe(1, b"s" * 16, b"r" * 16),
+                  native.WindowsCaptureProbe(1, b"s" * 16, b"i" * 16))
+    pin = _pin(identities, raw, index)
+    with native._connect_closed_receipt_index(index, syslog=True) as db:
+        with pytest.raises(ValueError, match=message):
+            closed._verify_closed_contents(raw.read_bytes(), db, pin)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires actual Windows NTFS ownership")
+def test_native_closed_pair_requires_exact_ids_hashes_and_no_live_writer_or_sidecars(tmp_path, monkeypatch):
+    workspace = tmp_path.resolve(strict=True)
+    monkeypatch.setattr(native, "repository_workspace_root", lambda: workspace)
+    run = workspace / "test-data" / "NetConsole" / "_runs" / "syslog-closed" / "fixture"
+    run.mkdir(parents=True)
+    _set_fixture_acl(workspace, run)
+    active, root = run / "active", run / "v2-capture"
+    active.mkdir()
+    stream = root / _CLOSED_SCOPE
+    stream.mkdir(parents=True)
+    for key, value in {
+        "NETCONSOLE_DATA_ROOT": str(active), "NETCONSOLE_RUNTIME_MODE": "test",
+        "NETCONSOLE_STORAGE_MODE": "isolated_test", "NETCONSOLE_COLLECTION_MODE": "disabled",
+        "NETCONSOLE_ALLOW_PRODUCTION_WRITE": "0",
+    }.items():
+        monkeypatch.setenv(key, value)
+    raw, index = stream / "1.raw", stream / "receipts.sqlite3"
+    raw.touch(exist_ok=False)
+    with closing(sqlite3.connect(index)) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+        db.execute("CREATE TABLE preparation_only (id INTEGER)")
+        db.execute("DROP TABLE preparation_only")
+        db.commit()
+    with ExitStack() as held:
+        identities = tuple(
+            held.enter_context(native.probe_private_windows_capture(root, _CLOSED_SCOPE, leaf=leaf))
+            for leaf in (raw.name, index.name)
+        )
+    with (
+        native.open_private_windows_test_raw(root, _CLOSED_SCOPE) as f,
+        native.open_private_windows_test_receipt_index(root, _CLOSED_SCOPE) as db,
+    ):
+        _fill(f, db)
+    pin = _pin(identities, raw, index)
+    before = raw.read_bytes(), index.read_bytes()
+    with native.open_private_windows_test_raw(root, _CLOSED_SCOPE):
+        with pytest.raises(OSError) as caught:
+            closed.verify_closed_windows_integer_syslog(root, _CLOSED_SCOPE, pin)
+        assert caught.value.winerror == 32
+    assert closed.verify_closed_windows_integer_syslog(root, _CLOSED_SCOPE, pin).count == 2
+    wrong = replace(pin.receipt_index, leaf_id=b"z" * 16)
+    with pytest.raises(ValueError, match="file identity changed"):
+        closed.verify_closed_windows_integer_syslog(root, _CLOSED_SCOPE, replace(pin, receipt_index=wrong))
+    with pytest.raises(ValueError, match="content pin mismatch"):
+        closed.verify_closed_windows_integer_syslog(root, _CLOSED_SCOPE, replace(pin, raw_sha256="a" * 64))
+    sidecar = index.with_suffix(".sqlite3-wal")
+    sidecar.touch(exist_ok=False)
+    with pytest.raises(ValueError, match="without sidecars"):
+        closed.verify_closed_windows_integer_syslog(root, _CLOSED_SCOPE, pin)
+    assert (raw.read_bytes(), index.read_bytes()) == before
+    with native.open_private_windows_test_raw(root, _CLOSED_SCOPE):  # No leaked read handle.
+        pass
