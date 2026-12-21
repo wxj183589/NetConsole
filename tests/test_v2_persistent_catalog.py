@@ -232,6 +232,115 @@ def test_readonly_organizations_fit_ap_controller_and_address_pages(enrolled):
     assert _snapshot(enrollment.root) == before
 
 
+def _windows_ipv4_table_has_catalog_listener(table: bytes, port: int) -> bool:
+    import socket
+    import struct
+
+    row_format = struct.Struct("<IIIII")
+    if len(table) < 4:
+        raise ValueError("invalid Windows TCP table")
+    count = struct.unpack_from("<I", table)[0]
+    if len(table) != 4 + count * row_format.size:
+        raise ValueError("invalid Windows TCP table length")
+    loopback = int.from_bytes(socket.inet_aton("127.0.0.1"), "little")
+    for state, local_address, local_port, _, _ in row_format.iter_unpack(table[4:]):
+        if state == 2 and local_address in (0, loopback) and socket.ntohs(local_port & 0xFFFF) == port:
+            return True
+    return False
+
+
+def _windows_ipv4_catalog_listener_absent(port: int) -> bool:
+    import ctypes
+    from ctypes import wintypes
+
+    # GetTcpTable returns the current IPv4 table from IP Helper. Do not
+    # interpret an error, missing result, or incomplete table as no listener.
+    get_table = ctypes.WinDLL("iphlpapi.dll").GetTcpTable
+    get_table.argtypes = [ctypes.c_void_p, ctypes.POINTER(wintypes.ULONG), wintypes.BOOL]
+    get_table.restype = wintypes.ULONG
+    size = wintypes.ULONG()
+    first_result = get_table(None, ctypes.byref(size), False)
+    if first_result != 122 or not 4 <= size.value <= 32 * 1024 * 1024:
+        raise OSError(f"Windows IPv4 TCP table size unconfirmed: {first_result}")
+    buffer = ctypes.create_string_buffer(size.value)
+    result = get_table(buffer, ctypes.byref(size), False)
+    if result != 0 or not 4 <= size.value <= len(buffer):
+        raise OSError(f"Windows IPv4 TCP table unavailable: {result}")
+    return not _windows_ipv4_table_has_catalog_listener(buffer.raw[:size.value], port)
+
+
+def _assert_closed_catalog_port(connection, port, *, platform=sys.platform,
+                                windows_listener_absent=_windows_ipv4_catalog_listener_absent):
+    with closing(connection):
+        try:
+            # Connection-level only: nothing is sent and no HTTP timeout can
+            # satisfy this negative check.
+            connection.connect()
+        except ConnectionRefusedError:
+            return
+        except TimeoutError:
+            if platform != "win32":
+                raise
+            assert windows_listener_absent(port), "Windows still reports the owned Catalog port listening"
+            return
+    pytest.fail("closed Catalog still accepts TCP connections")
+
+
+def test_post_close_timeout_requires_windows_tcp_table_proof():
+    from unittest.mock import Mock
+
+    connection = Mock()
+    proof = Mock(return_value=True)
+    connection.connect.side_effect = ConnectionRefusedError
+    _assert_closed_catalog_port(connection, 514, platform="win32", windows_listener_absent=proof)
+    proof.assert_not_called()
+    connection.connect.side_effect = TimeoutError
+    _assert_closed_catalog_port(connection, 514, platform="win32", windows_listener_absent=proof)
+    proof.assert_called_once_with(514)
+    proof.return_value = False
+    with pytest.raises(AssertionError, match="still reports"):
+        _assert_closed_catalog_port(connection, 514, platform="win32", windows_listener_absent=proof)
+    proof.side_effect = OSError("OS state unavailable")
+    with pytest.raises(OSError, match="unavailable"):
+        _assert_closed_catalog_port(connection, 514, platform="win32", windows_listener_absent=proof)
+    with pytest.raises(TimeoutError):
+        _assert_closed_catalog_port(connection, 514, platform="linux", windows_listener_absent=proof)
+    connection.connect.side_effect = None
+    with pytest.raises(pytest.fail.Exception, match="still accepts"):
+        _assert_closed_catalog_port(connection, 514, platform="win32", windows_listener_absent=proof)
+    connection.request.assert_not_called()
+    connection.getresponse.assert_not_called()
+    assert connection.close.call_count == 6
+
+
+def test_windows_tcp_table_filters_owned_ipv4_listener_and_rejects_invalid_size():
+    import socket
+    import struct
+
+    def row(state, address, port):
+        ip = int.from_bytes(socket.inet_aton(address), "little")
+        return struct.pack("<IIIII", state, ip, socket.htons(port), 0, 0)
+
+    other = row(2, "127.0.0.1", 515) + row(5, "127.0.0.1", 514)
+    assert not _windows_ipv4_table_has_catalog_listener(struct.pack("<I", 2) + other, 514)
+    for address in ("127.0.0.1", "0.0.0.0"):
+        assert _windows_ipv4_table_has_catalog_listener(struct.pack("<I", 3) + other + row(2, address, 514), 514)
+    with pytest.raises(ValueError, match="table length"):
+        _windows_ipv4_table_has_catalog_listener(struct.pack("<I", 3) + other, 514)
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="Windows IPv4 IP Helper contract")
+def test_windows_tcp_table_detects_live_ephemeral_loopback_listener():
+    import socket
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as listener:
+        listener.bind(("127.0.0.1", 0))
+        port = listener.getsockname()[1]
+        assert _windows_ipv4_catalog_listener_absent(port)
+        listener.listen()
+        assert not _windows_ipv4_catalog_listener_absent(port)
+
+
 def test_managed_catalog_child_real_loopback_admission_and_clean_pipe_shutdown(enrolled, monkeypatch):
     from http.client import HTTPConnection
     from io import StringIO
@@ -303,10 +412,10 @@ def test_managed_catalog_child_real_loopback_admission_and_clean_pipe_shutdown(e
     assert output.getvalue().splitlines()[-1] == '{"event":"closed"}'
     assert all(secret not in output.getvalue() for secret in [str(site.root), _TOKEN, _LAUNCH])
     assert _snapshot(site.root) == original
-    connection = HTTPConnection("127.0.0.1", event["port"], timeout=1)
-    with pytest.raises(ConnectionRefusedError):
-        connection.request("GET", "/api/v2/integer/ready")
-    connection.close()
+    # Only consult the IPv4 table after the original AF_INET owner has
+    # independently emitted CLOSED and exited; this is not a generic check
+    # for other host processes or IPv6 port availability.
+    _assert_closed_catalog_port(HTTPConnection("127.0.0.1", event["port"], timeout=1), event["port"])
 
 
 def test_managed_catalog_bad_or_unapproved_input_never_announces_listener(enrolled):
