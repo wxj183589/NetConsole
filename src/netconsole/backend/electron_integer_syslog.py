@@ -1,4 +1,4 @@
-"""Explicit TEST-only integer Syslog owner for the Electron child."""
+"""Electron integer Syslog backends: formal Desktop adapter and TEST owner."""
 
 from __future__ import annotations
 
@@ -15,6 +15,10 @@ from threading import Event, Lock
 
 from fastapi import FastAPI, HTTPException, Request, Response
 
+from netconsole.application.rail_transit.v2_integer_syslog_desktop import (
+    IntegerSyslogDesktopRuntime,
+    TrustedIntegerSyslogDesktopApproval,
+)
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.test_storage import safe_path
@@ -29,6 +33,48 @@ _API = "/api/v2/integer/syslog"
 _CAPABILITY = "x-netconsole-syslog-start"
 _CONFIG_REVISION = "x-netconsole-syslog-config-revision"
 _NO_STORE = {"Cache-Control": "no-store"}
+
+
+class IntegerSyslogDesktopApplication:
+    """Formal Desktop facade; the host approval owns config and persistence."""
+
+    def __init__(self, approval: TrustedIntegerSyslogDesktopApproval):
+        self._runtime = IntegerSyslogDesktopRuntime(approval)
+
+    @property
+    def state(self):
+        return self._runtime.state
+
+    @property
+    def address(self):
+        return self._runtime.address
+
+    @property
+    def tcp_address(self):
+        return self._runtime.tcp_address
+
+    @property
+    def udp_address(self):
+        return self._runtime.udp_address
+
+    @property
+    def loss_snapshot(self) -> dict[str, int | str]:
+        return self._runtime.loss_snapshot
+
+    def start(self) -> tuple[str, int]:
+        return self._runtime.start()
+
+    def stop(self, *, timeout: float = 2.0) -> bool:
+        return self._runtime.stop(timeout=timeout)
+
+    def request_shutdown(self) -> None:
+        self._runtime.request_shutdown()
+
+    def reopen(self) -> tuple[str, int]:
+        return self._runtime.reopen()
+
+    def readback(self) -> tuple[dict[str, object], ...]:
+        return self._runtime.readback()
 
 
 class IntegerSyslogTestApplication:
