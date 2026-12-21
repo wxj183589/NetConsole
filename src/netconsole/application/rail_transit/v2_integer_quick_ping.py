@@ -48,11 +48,20 @@ class IntegerQuickPingOwner:
         self._stop = Event()
         self._used = False
         self._finishing = False
+        self._child = None
 
     def stop(self) -> None:
         with self._lock:
             if not self._finishing:
                 self._stop.set()
+
+    def _observe_child(self, child) -> None:
+        with self._lock:
+            self._child = child
+
+    def child_exit_confirmed(self) -> bool:
+        with self._lock:
+            return self._child is None or self._child.poll() is not None
 
     def _raise_if_stopped(self) -> None:
         if self._stop.is_set():
@@ -79,7 +88,7 @@ class IntegerQuickPingOwner:
                 samples = tuple(run_fping_v5_json(
                     target=target.address, period_ms=100, timeout_ms=100, packet_size=64,
                     count_json=_SAMPLE_COUNT, stop_event=self._stop, fping_path=_BUNDLED_FPING,
-                    persist_timed_output=writer.persist,
+                    persist_timed_output=writer.persist, process_observer=self._observe_child,
                 ))
                 with self._lock:
                     self._raise_if_stopped()

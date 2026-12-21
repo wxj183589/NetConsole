@@ -10,7 +10,7 @@ from sqlite3 import DatabaseError
 import stat
 import sys
 import threading
-from contextlib import nullcontext
+from contextlib import AsyncExitStack, asynccontextmanager, nullcontext
 from time import monotonic, perf_counter
 from dataclasses import dataclass
 from pathlib import Path
@@ -32,6 +32,7 @@ from netconsole.backend.api.main import (
     DesktopSessionMiddleware,
     create_app,
 )
+from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingTestApplication
 from netconsole.backend.electron_integer_syslog import IntegerSyslogTestApplication
 from netconsole.core.backend_instance_lock import BackendInstanceLock
 from netconsole.core.paths import PathResolver
@@ -157,6 +158,7 @@ class ElectronRuntimeHandshake:
     synthetic_syslog_alias: object = None
     integer_site: object = None
     integer_syslog: object = None
+    integer_quick_ping: object = None
 
 
 def parse_options(argv: list[str] | None = None) -> ElectronRuntimeOptions:
@@ -219,7 +221,7 @@ def read_runtime_handshake(stream: TextIO) -> ElectronRuntimeHandshake:
         alias = ""  # Explicit malformed input is not the default demo.
     return ElectronRuntimeHandshake(
         token, owner_id, payload.get("ground_terminal_pin"), alias, payload.get("integer_site"),
-        payload.get("integer_syslog"),
+        payload.get("integer_syslog"), payload.get("integer_quick_ping"),
     )
 
 
@@ -364,6 +366,7 @@ def _build_integer_runtime(
     raw_scope: object,
     renderer_origin: str | None = None,
     raw_syslog: object = None,
+    raw_quick_ping: object = None,
 ) -> FastAPI:
     """Open an already initialized isolated integer site without bootstrapping legacy storage."""
     from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
@@ -394,12 +397,27 @@ def _build_integer_runtime(
         raw_syslog, directory=site.directory, site_id=site.site_id,
         launch_id=raw_scope["launch_id"], session_token=session_token,
     )
+    quick_ping = None if raw_quick_ping is None else IntegerQuickPingTestApplication(
+        raw_quick_ping, site=site, launch_id=raw_scope["launch_id"], session_token=session_token,
+    )
+
+    @asynccontextmanager
+    async def collection_lifespan(app: FastAPI):
+        async with AsyncExitStack() as stack:
+            if syslog is not None:
+                await stack.enter_async_context(syslog.lifespan(app))
+            if quick_ping is not None:
+                await stack.enter_async_context(quick_ping.lifespan(app))
+            yield
+
     app = FastAPI(
         docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False,
-        lifespan=None if syslog is None else syslog.lifespan,
+        lifespan=None if syslog is None and quick_ping is None else collection_lifespan,
     )
     if syslog is not None:
         syslog.register(app)
+    if quick_ping is not None:
+        quick_ping.register(app)
     app.add_middleware(DesktopSessionMiddleware, token=session_token)
     if renderer_origin:
         app.add_middleware(
@@ -507,7 +525,9 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
         # before path resolution, storage recovery, the instance lock, or binding.
         if not isolated and product_repository_is_requested():
             raise ValueError("V2 repository settings require the isolated TEST backend, not Electron Desktop")
-        if not options.v2_integer_runtime and (handshake.integer_site is not None or handshake.integer_syslog is not None):
+        if not options.v2_integer_runtime and any(
+            scope is not None for scope in (handshake.integer_site, handshake.integer_syslog, handshake.integer_quick_ping)
+        ):
             raise ValueError("integer site requires isolated integer runtime")
         if not options.v2_repository_replay and handshake.ground_terminal_pin is not None:
             raise ValueError("Ground terminal receipts require isolated V2 repository replay")
@@ -523,6 +543,7 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
                     handshake.integer_site,
                     options.renderer_origin,
                     handshake.integer_syslog,
+                    handshake.integer_quick_ping,
                 )
             else:
                 app = _build_v2_repository_replay(
@@ -623,8 +644,11 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
                 )
                 control_thread.start()
                 server.run(sockets=[listener])
-                if (options.v2_synthetic_syslog or handshake.integer_syslog is not None) and not _restart_drain_succeeded(app, server):
-                    raise RuntimeError("isolated Syslog shutdown not confirmed")
+                requires_collection_drain = (
+                    options.v2_synthetic_syslog or handshake.integer_syslog is not None or handshake.integer_quick_ping is not None
+                )
+                if requires_collection_drain and not _restart_drain_succeeded(app, server):
+                    raise RuntimeError("isolated collection shutdown not confirmed")
                 _emit_shutdown_component(
                     sys.stdout,
                     "uvicorn",
