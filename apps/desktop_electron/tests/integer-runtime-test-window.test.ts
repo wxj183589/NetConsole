@@ -126,6 +126,7 @@ describe('actual Electron V2 integer TEST startup consumer', () => {
     expect(readIntegerRuntimeTestStartupArguments(args, testEnvironment())?.quickPingScope).toBeUndefined()
     expect(calls[0].syslogScope).toEqual({ run_id: 23, session_id: 24, stream_id: 25 })
     expect(calls[0].heartbeatScope).toEqual(calls[0].quickPingScope)
+    expect(calls[0].timeoutMs).toBe(process.platform === 'win32' ? 12_000 : undefined)
     expect(readIntegerRuntimeTestStartupArguments(args, testEnvironment())?.heartbeatScope).toBeUndefined()
     expect(readIntegerRuntimeTestStartupArguments(args, testEnvironment())?.syslogScope).toBeUndefined()
     expect(calls[0].loggerRoot).toBe(join(WINDOWS_TEST_DATA_ROOT, '_runs', 'g6', 'logger'))
@@ -147,7 +148,7 @@ describe('actual Electron V2 integer TEST startup consumer', () => {
       BrowserWindow: browserWindow,
       pythonExecutable: 'D:\\NetConsole-Workspace\\NetConsole\\.venv\\Scripts\\python.exe',
       cwd: 'D:\\study\\NetConsole-Workspace\\NetConsole\\src',
-      argv: ordinaryArgs,
+      argv: [...ordinaryArgs, ...pingArgs, ...syslogArgs],
       environment: testEnvironment(),
       runWindow: async (options) => {
         calls.push(options)
@@ -161,5 +162,6 @@ describe('actual Electron V2 integer TEST startup consumer', () => {
     })
 
     expect(calls[0].integerSite?.site_id).toBe(7001)
+    expect(calls[0]).not.toHaveProperty('timeoutMs')
   })
 })

@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { EventEmitter } from 'node:events'
+import { PassThrough } from 'node:stream'
 import { dirname, join } from 'node:path'
 
 import {
@@ -18,7 +20,7 @@ import {
   INTEGER_RUNTIME_SCHEMA_VERSION,
   INTEGER_RUNTIME_STATIC_SNAPSHOT_PATH,
 } from './integer-runtime-contract.mjs'
-import { resolveTestArtifactPath } from './dev-runtime.mjs'
+import { cleanupIsolatedRuntime, createIsolatedRuntime, resolveTestArtifactPath } from './dev-runtime.mjs'
 
 const baseUrl = 'http://127.0.0.1:43127'
 const sessionToken = 'S'.repeat(32)
@@ -180,6 +182,42 @@ test('does not spawn for untrusted, nested, or same-identity TEST roots', async 
     /must not be nested/,
   )
   assert.equal(spawnCalls, 0)
+})
+
+test('listener deadline fails closed without authenticating and releases the owned child', {
+  skip: process.platform !== 'win32' && 'requires native Windows TEST root admission',
+}, async (context) => {
+  const site = createIsolatedRuntime(undefined, '', 'h7-node-timeout-site')
+  context.after(() => cleanupIsolatedRuntime(site.root))
+  const logger = createIsolatedRuntime(undefined, '', 'h7-node-timeout-logger')
+  context.after(() => cleanupIsolatedRuntime(logger.root))
+  const child = Object.assign(new EventEmitter(), {
+    stdin: new PassThrough(),
+    stdout: new PassThrough(),
+    stderr: new PassThrough(),
+    exitCode: null,
+  })
+  let kills = 0
+  child.kill = () => {
+    kills += 1
+    child.exitCode = 1
+    child.emit('exit', 1, null)
+  }
+  let requests = 0
+
+  await assert.rejects(launchIntegerRuntime({
+    sessionToken,
+    integerSite: { ...integerSite, root: site.root },
+    loggerRoot: logger.root,
+    timeoutMs: 10,
+    spawnImpl: () => child,
+    fetchImpl: async () => { requests += 1; throw new Error('must not authenticate') },
+  }), /listening exceeded 10ms/)
+
+  assert.equal(requests, 0)
+  assert.equal(kills, 1)
+  assert.equal(child.exitCode, 1)
+  assert.ok(child.stdin.destroyed)
 })
 
 test('accepts a synthetic real contract with authenticated headers and exact integer pairing', async () => {

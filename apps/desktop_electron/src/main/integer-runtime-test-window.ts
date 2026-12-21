@@ -16,6 +16,9 @@ import {
   type IntegerRuntimeSiteId,
 } from '../../scripts/integer-runtime-window.mjs'
 
+// Native TEST Heartbeat admission can exceed the shared default on a cold Windows start.
+const WINDOWS_HEARTBEAT_TEST_TIMEOUT_MS = 12_000
+
 export { INTEGER_RUNTIME_FLAG }
 
 export type IntegerRuntimeTestSession = IntegerRuntimeBrowserWindowSession
@@ -102,6 +105,9 @@ export async function startIntegerRuntimeTestWindow({
     ...(options.quickPingScope ? { quickPingScope: options.quickPingScope } : {}),
     ...(options.syslogScope ? { syslogScope: options.syslogScope } : {}),
     ...(options.heartbeatScope ? { heartbeatScope: options.heartbeatScope } : {}),
+    ...(options.heartbeatScope && process.platform === 'win32'
+      ? { timeoutMs: WINDOWS_HEARTBEAT_TEST_TIMEOUT_MS }
+      : {}),
     pythonExecutable,
     cwd,
     ...(existingWindow ? { existingWindow } : {}),
