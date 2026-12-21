@@ -238,3 +238,105 @@ def test_pack_rejects_other_site_unregistered_or_stale_sources_and_gaps(isolated
     with pytest.raises(ValueError, match="inactive"):
         site.apply_device_light_pack(body(), source_id=source, generation_id=1)
     assert site.apply_device_light_pack(body(epoch=2), source_id=source, generation_id=2)
+
+
+def test_static_snapshot_preserves_structure_and_leaves_other_domains_alone(isolated):
+    import json
+
+    one = foundation.initialize_integer_site(isolated, 1)
+    two = foundation.initialize_integer_site(isolated, 2)
+    line = one.register_organization("线路", "line")
+    large_id = JSON_MAX_SAFE_ID + 1
+    with closing(sqlite3.connect(one.directory / "static.sqlite3")) as db, db:
+        db.execute(
+            "INSERT INTO organizations(org_id,parent_org_id,kind,name) VALUES (?,?,?,?)",
+            (large_id, line, "depot", "车辆段"),
+        )
+    ac = one.register_device("ac", kind="ac", org_id=large_id)
+    fit = one.register_device("fit", kind="fit_ap", org_id=large_id)
+    one.enroll_fit_ap(fit, ac)
+    primary = one.register_management_address(ac, "PRIMARY", "192.0.2.1")
+    backup = one.register_management_address(ac, "BACKUP", "192.0.2.2")
+    port = one.register_port(ac, "p1")
+    source = one.register_source("internal source not exported")
+    one.bind_source_device(SourceDeviceKey(source, one.enroll_source_generation(source), 15), ac)
+    assert one.retire_device(fit)
+    two.register_device("other site not exported")
+    before = {p: p.read_bytes() for p in one.directory.glob("*.sqlite3")}
+    exported = one.export_static_snapshot()
+    assert exported == foundation.IntegerSite(isolated, 1).export_static_snapshot()
+    assert {p: p.read_bytes() for p in before} == before
+    assert b"internal source not exported" not in exported
+    assert b"other site not exported" not in exported
+    assert json.loads(exported) == {
+        "kind": "netconsole-v2-static-snapshot", "schema": 1, "site_id": 1,
+        "records": {
+            "organizations": [
+                {"org_id": line, "parent_org_id": None, "kind": "line", "name": "线路"},
+                {"org_id": str(large_id), "parent_org_id": line, "kind": "depot", "name": "车辆段"},
+            ],
+            "devices": [
+                {"device_id": ac, "name": "ac", "kind": "ac", "org_id": str(large_id), "retired": False},
+                {"device_id": fit, "name": "fit", "kind": "fit_ap", "org_id": str(large_id), "retired": True},
+            ],
+            "management_addresses": [
+                {"address_id": primary, "device_id": ac, "role": "PRIMARY", "address": "192.0.2.1"},
+                {"address_id": backup, "device_id": ac, "role": "BACKUP", "address": "192.0.2.2"},
+            ],
+            "ports": [{"port_id": port, "device_id": ac, "name": "p1"}],
+            "fit_ap_ac": [{"fit_ap_id": fit, "ac_id": ac}],
+        },
+    }
+
+
+def test_static_snapshot_refuses_exceeding_limits_instead_of_truncating(isolated, monkeypatch):
+    site = foundation.initialize_integer_site(isolated, 1)
+    site.register_device("d")
+    site.register_organization("line", "line")
+    monkeypatch.setattr(foundation, "_STATIC_EXPORT_LIMIT", 1)
+    with pytest.raises(ValueError, match="record limit"):
+        site.export_static_snapshot()
+    monkeypatch.setattr(foundation, "_STATIC_EXPORT_LIMIT", 2)
+    assert site.export_static_snapshot()
+    monkeypatch.setattr(foundation, "_STATIC_EXPORT_BYTES", 1)
+    with pytest.raises(ValueError, match="byte limit"):
+        site.export_static_snapshot()
+
+
+def test_static_snapshot_does_not_mix_concurrent_commits(isolated, monkeypatch):
+    import json
+
+    site = foundation.initialize_integer_site(isolated, 1)
+    device = site.register_device("before")
+    site.register_management_address(device, "PRIMARY", "192.0.2.1")
+    static = site.directory / "static.sqlite3"
+    with closing(sqlite3.connect(static)) as db, db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    phases = []
+    actual_open = foundation.IntegerSite._open
+
+    def interleave(sql):
+        if "FROM devices ORDER BY" not in sql or phases:
+            return
+        try:
+            with closing(sqlite3.connect(static, timeout=1)) as writer, writer:
+                writer.execute("UPDATE devices SET name='after'")
+                writer.execute("UPDATE management_addresses SET address='192.0.2.2'")
+        except sqlite3.Error as exc:
+            phases.append(exc)
+        else:
+            phases.append("committed")
+
+    def traced_open(self, store, *, writable=False):
+        db = actual_open(self, store, writable=writable)
+        db.set_trace_callback(interleave)
+        return db
+
+    monkeypatch.setattr(foundation.IntegerSite, "_open", traced_open)
+    first = json.loads(site.export_static_snapshot())["records"]
+    assert phases == ["committed"]
+    assert first["devices"][0]["name"] == "before"
+    assert first["management_addresses"][0]["address"] == "192.0.2.1"
+    second = json.loads(site.export_static_snapshot())["records"]
+    assert second["devices"][0]["name"] == "after"
+    assert second["management_addresses"][0]["address"] == "192.0.2.2"
