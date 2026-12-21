@@ -43,7 +43,7 @@ def _witness(source: Path) -> SourceClosureWitness:
     )
 
 
-def test_complete_detached_site_is_formally_eligible_only_with_closed_source_witness(isolated_site):
+def test_complete_detached_site_is_structurally_eligible_but_formal_admission_stays_closed(isolated_site):
     site_directory, active, run = isolated_site
     source = run / "original-site"
     source.mkdir()
@@ -59,8 +59,13 @@ def test_complete_detached_site_is_formally_eligible_only_with_closed_source_wit
 
     assert result.structure_eligible
     assert result.target_eligible
-    assert result.formal_eligible
-    assert result.open_eligible
+    assert not result.formal_eligible
+    assert not result.open_eligible
+    assert result.formal_rejection_codes == (
+        "source_closure_witness_untrusted",
+        "source_closure_provider_missing",
+        "moved_content_binding_missing",
+    )
     assert result.domains == ("static", "dynamic", "tasks", "history")
     assert result.layers == ("raw", "facts", "derived", "archive")
     assert {path: path.read_bytes() for path in site_directory.glob("*.sqlite3")} == before
@@ -148,7 +153,7 @@ def test_active_sqlite_sidecars_are_rejected(isolated_site):
     assert sidecar_error.value.code == "sqlite_sidecar"
 
 
-def test_consistent_export_requires_an_independent_receipt(isolated_site):
+def test_consistent_export_caller_claim_does_not_grant_formal_admission(isolated_site):
     site_directory, active, _run = isolated_site
     result = preflight_integer_site_copy(
         site_directory,
@@ -163,4 +168,32 @@ def test_consistent_export_requires_an_independent_receipt(isolated_site):
             independent_export_receipt="synthetic-closed-export-receipt",
         ),
     )
-    assert result.formal_eligible
+    assert not result.formal_eligible
+    assert "source_closure_provider_missing" in result.formal_rejection_codes
+    assert "moved_content_binding_missing" in result.formal_rejection_codes
+
+
+def test_forged_complete_caller_evidence_never_grants_formal_admission(isolated_site):
+    site_directory, active, run = isolated_site
+    forged_source = run / "source-that-is-not-proof"
+
+    result = preflight_integer_site_copy(
+        site_directory,
+        site_id=7,
+        active_path=active,
+        source_closure=SourceClosureWitness(
+            stop_complete=True,
+            drain_complete=True,
+            process_exited=True,
+            exclusive_source_permission=True,
+            disposition=CLOSED_DELETE,
+            source_path=forged_source,
+            independent_export_receipt="forged-complete-looking-receipt",
+        ),
+    )
+
+    assert result.structure_eligible
+    assert not result.formal_eligible
+    assert "source_closure_witness_untrusted" in result.formal_rejection_codes
+    assert "source_closure_provider_missing" in result.formal_rejection_codes
+    assert "moved_content_binding_missing" in result.formal_rejection_codes

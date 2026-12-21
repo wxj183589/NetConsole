@@ -27,7 +27,6 @@ from . import v2_integer_foundation as foundation
 
 CLOSED_DELETE = "closed_delete"
 CONSISTENT_EXPORT = "consistent_export"
-_DISPOSITIONS = frozenset({CLOSED_DELETE, CONSISTENT_EXPORT})
 _SQLITE_SIDECAR_SUFFIXES = ("-wal", "-shm", "-journal")
 _FOUNDATION_DOMAINS = tuple(foundation._STORES)
 _FOUNDATION_LAYERS = tuple(foundation._DATA_LAYERS)
@@ -46,11 +45,11 @@ class SiteCopyConflict(ValueError):
 
 @dataclass(frozen=True, slots=True)
 class SourceClosureWitness:
-    """External evidence supplied by the stop/drain owner.
+    """Untrusted caller claims retained for diagnostics only.
 
-    These flags are assertions from an independent coordinator, not facts this
-    read-only probe can create.  ``consistent_export`` additionally requires an
-    opaque receipt identifying the independent export check.
+    These fields are not an authorization mechanism.  Formal admission remains
+    closed until a maintained provider verifies the source lifecycle and binds
+    that proof to the content moved into this site copy.
     """
 
     stop_complete: bool
@@ -209,62 +208,20 @@ def _require_layout(directory: Path) -> None:
         _conflict("invalid_ready", "ready must be an individually owned regular file")
 
 
-def _check_witness(
-    witness: SourceClosureWitness | None,
-    *,
-    site_directory: Path,
-    active_path: Path,
-) -> tuple[str, ...]:
+def _formal_rejection_codes(witness: SourceClosureWitness | None) -> tuple[str, ...]:
     if witness is None:
-        return ("source_closure_witness_missing",)
+        return ("source_closure_provider_missing", "moved_content_binding_missing")
     if type(witness) is not SourceClosureWitness:
-        return ("source_closure_witness_invalid",)
-    missing = tuple(
-        code
-        for attribute, code in (
-            ("stop_complete", "stop_receipt_missing"),
-            ("drain_complete", "drain_receipt_missing"),
-            ("process_exited", "process_exit_receipt_missing"),
-            ("exclusive_source_permission", "exclusive_source_permission_missing"),
+        return (
+            "source_closure_witness_invalid",
+            "source_closure_provider_missing",
+            "moved_content_binding_missing",
         )
-        if getattr(witness, attribute) is not True
+    return (
+        "source_closure_witness_untrusted",
+        "source_closure_provider_missing",
+        "moved_content_binding_missing",
     )
-    reasons = list(missing)
-    if witness.disposition not in _DISPOSITIONS:
-        reasons.append("source_disposition_invalid")
-    if witness.disposition == CLOSED_DELETE:
-        if witness.source_path is None:
-            reasons.append("source_delete_witness_missing")
-        else:
-            try:
-                source = _canonical_path(Path(witness.source_path), "source_path")
-            except SiteCopyConflict:
-                reasons.append("source_delete_witness_invalid")
-            else:
-                if _overlaps(source, site_directory) or _overlaps(source, active_path):
-                    reasons.append("source_active_or_target_overlap")
-                else:
-                    try:
-                        source.lstat()
-                    except FileNotFoundError:
-                        pass
-                    except OSError:
-                        reasons.append("source_deletion_unverified")
-                    else:
-                        reasons.append("source_not_deleted")
-    elif witness.disposition == CONSISTENT_EXPORT:
-        receipt = witness.independent_export_receipt
-        if type(receipt) is not str or not receipt.strip():
-            reasons.append("consistent_export_witness_missing")
-        if witness.source_path is not None:
-            try:
-                source = _canonical_path(Path(witness.source_path), "source_path")
-            except SiteCopyConflict:
-                reasons.append("source_export_witness_invalid")
-            else:
-                if _overlaps(source, site_directory) or _overlaps(source, active_path):
-                    reasons.append("source_active_or_target_overlap")
-    return tuple(dict.fromkeys(reasons))
 
 
 def preflight_integer_site_copy(
@@ -277,10 +234,11 @@ def preflight_integer_site_copy(
 ) -> IntegerSiteCopyPreflight:
     """Evaluate one detached V2 site without mutating or opening its source.
 
-    A structurally valid copy is reported with ``formal_eligible=False`` when
-    stop/drain/process-exit and exclusive-source evidence is absent or
-    incomplete.  That result is an explicit rejection of formal opening, not a
-    recovery or product-acceptance claim.
+    A structurally valid copy is reported with ``formal_eligible=False`` until
+    a maintained provider verifies stop/drain/process exit and exclusive source
+    ownership, then binds that proof to the moved content.  Caller claims are
+    never formal evidence; this is an explicit rejection of formal opening, not
+    a recovery or product-acceptance claim.
     """
 
     try:
@@ -310,7 +268,10 @@ def preflight_integer_site_copy(
         except (OSError, ValueError, sqlite3.Error) as exc:
             _conflict("foundation_mismatch", f"{domain} failed the V2 site identity/schema check: {exc}")
 
-    rejection_codes = _check_witness(source_closure, site_directory=directory, active_path=active)
+    # Caller-supplied booleans, strings, and source absence are not proof.  A
+    # maintained provider must verify the source lifecycle and bind its proof
+    # to the moved content before formal admission can be enabled.
+    rejection_codes = _formal_rejection_codes(source_closure)
     return IntegerSiteCopyPreflight(
         site_directory=directory,
         site_id=site_id,
