@@ -23,6 +23,7 @@ from netconsole.repositories.v2_integer_foundation import IntegerSite
 from netconsole.repositories.v2_integer_heartbeat_test import (
     HeartbeatClaim, IntegerHeartbeatTestScope, require_heartbeat_test_claim, require_heartbeat_test_history,
 )
+from netconsole.services.job_center.local_process_adapter import default_process_budget
 from netconsole.services.ground_unattended import heartbeat_v2 as native_heartbeat
 
 _API = "/api/v2/integer/heartbeat"
@@ -76,6 +77,7 @@ class IntegerHeartbeatTestApplication:
         self._owner = IntegerManagedOwner(
             manifest, capture=self._capture, stop=self._stop.set, child_exit_confirmed=self._exit_confirmed,
             on_completed=self._completed, on_failed=self._failed, thread_name="integer-test-heartbeat",
+            process_budget=default_process_budget(),
         )
 
     def _observe_child(self, child) -> None:

@@ -13,6 +13,7 @@ from threading import BoundedSemaphore, Event, Lock, Semaphore, Thread
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_integer_identity import decode_id
+from netconsole.services.job_center.local_process_adapter import ProcessBudget, ProcessBudgetExceeded
 
 
 class IntegerManagedTask(str, Enum):
@@ -146,9 +147,12 @@ class IntegerManagedOwner:
         on_failed: Callable[[Exception], str],
         thread_name: str,
         native_process_budget: Semaphore | None = None,
+        process_budget: ProcessBudget | None = None,
     ) -> None:
         if type(manifest) is not IntegerManagedTestManifest or manifest.task.value != manifest.profile.value:
             raise ValueError("typed integer TEST manifest required")
+        if native_process_budget is not None and process_budget is not None:
+            raise ValueError("choose one integer native process budget")
         self._manifest = manifest
         self._capture = capture
         self._stop = stop
@@ -161,6 +165,8 @@ class IntegerManagedOwner:
             if native_process_budget is not None
             else _INTEGER_NATIVE_PROCESS_BUDGET
         )
+        self._process_budget = process_budget
+        self._process_budget_lease = None
         self._native_process_permit_held = False
         self._lock = Lock()
         self._shutting_down = Event()
@@ -192,10 +198,15 @@ class IntegerManagedOwner:
             if self._shutting_down.is_set():
                 raise IntegerManagedOwnerStopping("integer managed TEST owner is stopping")
             worker = Thread(target=self._execute, name=self._thread_name, daemon=False)
-            if not self._native_process_budget.acquire(blocking=False):
-                raise IntegerManagedCapacityFull(
-                    "integer managed TEST native-process capacity is temporarily full"
-                )
+            try:
+                if self._process_budget is not None:
+                    self._process_budget_lease = self._process_budget.reserve()
+                elif not self._native_process_budget.acquire(blocking=False):
+                    raise IntegerManagedCapacityFull(
+                        "integer managed TEST native-process capacity is temporarily full"
+                    )
+            except ProcessBudgetExceeded as exc:
+                raise IntegerManagedCapacityFull(str(exc)) from None
             self._native_process_permit_held = True
             if self._shutting_down.is_set():
                 self._release_native_process_permit_locked()
@@ -238,7 +249,11 @@ class IntegerManagedOwner:
     def _release_native_process_permit_locked(self) -> None:
         if self._native_process_permit_held:
             self._native_process_permit_held = False
-            self._native_process_budget.release()
+            if self._process_budget_lease is not None:
+                self._process_budget_lease.release()
+                self._process_budget_lease = None
+            else:
+                self._native_process_budget.release()
 
     def _record_drain_observation(self, confirmed: bool) -> None:
         with self._lock:

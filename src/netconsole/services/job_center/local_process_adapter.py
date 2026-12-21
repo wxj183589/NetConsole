@@ -178,6 +178,10 @@ class _ProcessBudgetLease:
 _DEFAULT_PROCESS_BUDGET = ProcessBudget()
 
 
+def default_process_budget() -> ProcessBudget:
+    return _DEFAULT_PROCESS_BUDGET
+
+
 def _windows_process_tree_factory(process: subprocess.Popen[bytes]) -> ProcessTreeGuard | None:
     if os.name != "nt":
         return None
@@ -820,4 +824,5 @@ __all__ = [
     "ProcessBudget",
     "ProcessBudgetExceeded",
     "ProcessBudgetSnapshot",
+    "default_process_budget",
 ]

@@ -9,6 +9,7 @@ from netconsole.application.rail_transit.v2_integer_managed_owner import (
     IntegerManagedCapacityFull, IntegerManagedOwner, IntegerManagedProfile, IntegerManagedStartUsed,
     IntegerManagedTask, IntegerManagedTestManifest, IntegerManagedWorkerNotStarted,
 )
+from netconsole.services.job_center.local_process_adapter import ProcessBudget
 
 
 @pytest.fixture
@@ -241,6 +242,41 @@ def test_native_process_budget_refusal_preserves_authority_and_releases_on_termi
     candidate.start(["b" * 48])
     with pytest.raises(IntegerManagedStartUsed):
         candidate.start(["b" * 48])
+    assert candidate.stop_and_join()
+
+
+def test_shared_process_budget_rejects_peer_and_releases_after_confirmed_exit(manifest_raw):
+    budget = ProcessBudget(limit=1)
+    holder_stop = Event()
+    candidate_stop = Event()
+
+    def cancelled_capture(stop_event):
+        assert stop_event.wait(2)
+        raise RuntimeError("synthetic cancellation")
+
+    holder = IntegerManagedOwner(
+        _manifest(manifest_raw), capture=lambda: cancelled_capture(holder_stop), stop=holder_stop.set,
+        child_exit_confirmed=lambda: True, on_completed=lambda _result: None,
+        on_failed=lambda _error: "CANCELLED", thread_name="shared-budget-holder", process_budget=budget,
+    )
+    candidate_raw = {
+        **manifest_raw, "task_id": 12, "session_id": 13, "source_id": 14, "generation_id": 15,
+        "device_id": 16, "address_id": 17, "task": "heartbeat", "profile": "heartbeat",
+        "start_capability": "b" * 48,
+    }
+    candidate = IntegerManagedOwner(
+        _manifest(candidate_raw, task=IntegerManagedTask.HEARTBEAT, profile=IntegerManagedProfile.HEARTBEAT),
+        capture=lambda: cancelled_capture(candidate_stop), stop=candidate_stop.set,
+        child_exit_confirmed=lambda: True, on_completed=lambda _result: None,
+        on_failed=lambda _error: "CANCELLED", thread_name="shared-budget-candidate", process_budget=budget,
+    )
+
+    holder.start(["a" * 48])
+    with pytest.raises(IntegerManagedCapacityFull, match="全局 Worker 进程预算已满"):
+        candidate.start(["b" * 48])
+    assert candidate.snapshot().state == "READY"
+    assert holder.stop_and_join()
+    candidate.start(["b" * 48])
     assert candidate.stop_and_join()
 
 
