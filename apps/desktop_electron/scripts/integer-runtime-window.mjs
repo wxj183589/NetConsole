@@ -30,6 +30,12 @@ const QUICK_PING_ID_ARGUMENTS = {
 const QUICK_PING_ROLE_ARGUMENT = '--integer-quick-ping-role'
 const QUICK_PING_ARGUMENTS = [...Object.keys(QUICK_PING_ID_ARGUMENTS), QUICK_PING_ROLE_ARGUMENT]
 
+const SYSLOG_ARGUMENTS = {
+  '--integer-syslog-run-id': 'run_id',
+  '--integer-syslog-session-id': 'session_id',
+  '--integer-syslog-stream-id': 'stream_id',
+}
+
 export { INTEGER_RUNTIME_FLAG }
 
 export function parseIntegerRuntimeArguments(argv = []) {
@@ -41,7 +47,7 @@ export function parseIntegerRuntimeArguments(argv = []) {
       values.set(argument, true)
       continue
     }
-    if (!REQUIRED_ARGUMENTS.includes(argument) && !QUICK_PING_ARGUMENTS.includes(argument) && argument !== '--python') {
+    if (!REQUIRED_ARGUMENTS.includes(argument) && !QUICK_PING_ARGUMENTS.includes(argument) && !Object.hasOwn(SYSLOG_ARGUMENTS, argument) && argument !== '--python') {
       throw new Error(`Integer runtime caller does not accept ${argument}`)
     }
     if (values.has(argument)) throw new Error(`${argument} must be specified once`)
@@ -69,7 +75,18 @@ export function parseIntegerRuntimeArguments(argv = []) {
       role,
     })
   }
+  const syslogEntries = Object.entries(SYSLOG_ARGUMENTS)
+  let syslogScope
+  if (syslogEntries.some(([argument]) => values.has(argument))) {
+    if (syslogEntries.some(([argument]) => !values.has(argument))) {
+      throw new Error('Integer runtime Syslog requires all explicit TEST run, session and stream arguments')
+    }
+    syslogScope = Object.freeze(Object.fromEntries(syslogEntries.map(([argument, key]) => [
+      key, parseIntegerRuntimeSiteId(values.get(argument)),
+    ])))
+  }
   return Object.freeze({
+    ...(syslogScope ? { syslogScope } : {}),
     ...(quickPingScope ? { quickPingScope } : {}),
     siteRoot: values.get('--integer-site-root'),
     siteId: parseIntegerRuntimeSiteId(values.get('--integer-site-id')),
@@ -115,6 +132,7 @@ export async function runIntegerRuntimeBrowserWindow({
   integerSite,
   loggerRoot,
   quickPingScope,
+  syslogScope,
   pythonExecutable,
   cwd,
   rendererOrigin,
@@ -141,6 +159,7 @@ export async function runIntegerRuntimeBrowserWindow({
     integerSite,
     loggerRoot,
     ...(quickPingScope ? { quickPingScope } : {}),
+    ...(syslogScope ? { syslogScope } : {}),
     cwd,
     rendererOrigin,
     fetchImpl,
@@ -215,7 +234,7 @@ function commonCheckoutRoot(projectRoot) {
 
 async function runExplicitIntegerRuntimeWindow() {
   const options = parseIntegerRuntimeArguments(process.argv.slice(2))
-  if (options.quickPingScope) throw new Error('Integer runtime Quick Ping controls require the actual TEST desktop entry')
+  if (options.quickPingScope || options.syslogScope) throw new Error('Integer runtime collection controls require the actual TEST desktop entry')
   const projectRoot = projectRootFromScript()
   if (options.pythonExecutable && (!isAbsolute(options.pythonExecutable) || !existsSync(options.pythonExecutable))) {
     throw new Error('Integer runtime Python executable must be an existing absolute path')

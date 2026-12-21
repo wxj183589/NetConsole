@@ -343,12 +343,12 @@ async function showDesktopStartupConfigurationError(cause: unknown): Promise<voi
   app.quit()
 }
 
-function installIntegerQuickPingTestMenu(
+function installIntegerCollectionTestMenu(
   window: BrowserWindow,
-  controller: NonNullable<IntegerRuntimeTestSession['runtime']['quickPing']>,
+  { quickPing, syslog }: IntegerRuntimeTestSession['runtime'],
 ): void {
   let actionRunning = false
-  const show = async (operation: () => Promise<string>): Promise<void> => {
+  const show = async (title: string, operation: () => Promise<string>): Promise<void> => {
     if (actionRunning || window.isDestroyed()) return
     actionRunning = true
     try {
@@ -356,28 +356,46 @@ function installIntegerQuickPingTestMenu(
       try {
         message = await operation()
       } catch {
-        message = 'Quick Ping 操作未确认。此测试会话不会自动重试。'
+        message = '操作未确认。此测试会话不会自动重试。'
       }
       if (!window.isDestroyed()) {
-        await dialog.showMessageBox(window, { title: 'V2 Quick Ping TEST', message, buttons: ['关闭'] })
+        await dialog.showMessageBox(window, { title, message, buttons: ['关闭'] }).catch(() => undefined)
       }
     } finally {
       actionRunning = false
     }
   }
-  const describe = (state: Awaited<ReturnType<typeof controller.status>>): string =>
-    `${state.state} · 样本 ${state.samples} · Raw 凭证 ${state.sealed_receipts}${state.drain_unconfirmed ? ' · 排空未确认' : ''}`
-  window.setMenu(Menu.buildFromTemplate([{
-    label: 'Quick Ping TEST',
-    submenu: [
-      { label: '启动（仅一次）', click: () => { void show(async () => describe(await controller.start())) } },
-      { label: '状态', click: () => { void show(async () => describe(await controller.status())) } },
-      { label: '已落地结果', click: () => { void show(async () => (await controller.facts()).facts
-        .map((fact) => fact.outcome === 'REPLY' ? `收到回复：${fact.rtt_ms} ms` : '已确认无回复')
-        .join('\n')) } },
-      { label: '停止并排空', click: () => { void show(async () => describe(await controller.stop())) } },
-    ],
-  }]))
+  const entries: Electron.MenuItemConstructorOptions[] = []
+  if (quickPing) {
+    const title = 'V2 Quick Ping TEST'
+    const describe = (state: Awaited<ReturnType<typeof quickPing.status>>): string =>
+      `${state.state} · 样本 ${state.samples} · Raw 凭证 ${state.sealed_receipts}${state.drain_unconfirmed ? ' · 排空未确认' : ''}`
+    entries.push({
+      label: 'Quick Ping TEST',
+      submenu: [
+        { label: '启动（仅一次）', click: () => { void show(title, async () => describe(await quickPing.start())) } },
+        { label: '状态', click: () => { void show(title, async () => describe(await quickPing.status())) } },
+        { label: '已落地结果', click: () => { void show(title, async () => (await quickPing.facts()).facts
+          .map((fact) => fact.outcome === 'REPLY' ? `收到回复：${fact.rtt_ms} ms` : '已确认无回复')
+          .join('\n')) } },
+        { label: '停止并排空', click: () => { void show(title, async () => describe(await quickPing.stop())) } },
+      ],
+    })
+  }
+  if (syslog) {
+    const title = 'V2 Syslog TEST'
+    const describe = (state: Awaited<ReturnType<typeof syslog.status>>): string =>
+      `${state.state}${state.port === null ? '' : ` · 回环端口 ${state.port}`} · 已确认 Facts ${state.confirmed_facts}${state.observed_loss ? ' · 有已记录异常或丢弃' : ''}`
+    entries.push({
+      label: 'Syslog TEST',
+      submenu: [
+        { label: '启动 TCP / UDP（仅一次）', click: () => { void show(title, async () => describe(await syslog.start())) } },
+        { label: '状态', click: () => { void show(title, async () => describe(await syslog.status())) } },
+        { label: '停止并排空', click: () => { void show(title, async () => describe(await syslog.stop())) } },
+      ],
+    })
+  }
+  window.setMenu(Menu.buildFromTemplate(entries))
   window.setMenuBarVisibility(true)
 }
 
@@ -485,10 +503,13 @@ async function startDesktop(): Promise<void> {
         }),
       })
       if (!integerRuntimeSession) throw new Error('Integer runtime TEST startup was not admitted')
-      if (integerRuntimeStartup.quickPingScope) {
-        const controller = integerRuntimeSession.runtime.quickPing
-        if (!controller) throw new Error('Integer runtime Quick Ping TEST controller was not admitted')
-        installIntegerQuickPingTestMenu(integerWindow, controller)
+      const runtime = integerRuntimeSession.runtime
+      if ((integerRuntimeStartup.quickPingScope && !runtime.quickPing)
+        || (integerRuntimeStartup.syslogScope && !runtime.syslog)) {
+        throw new Error('Integer runtime TEST collection controller was not admitted')
+      }
+      if (integerRuntimeStartup.quickPingScope || integerRuntimeStartup.syslogScope) {
+        installIntegerCollectionTestMenu(integerWindow, runtime)
       }
       return
     } catch (cause) {

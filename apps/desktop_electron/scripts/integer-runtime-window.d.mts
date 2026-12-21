@@ -35,12 +35,32 @@ export interface IntegerQuickPingController {
   stop(): Promise<IntegerQuickPingStatus>
 }
 
+export interface IntegerSyslogScope {
+  run_id: IntegerRuntimeSiteId
+  session_id: IntegerRuntimeSiteId
+  stream_id: IntegerRuntimeSiteId
+}
+
+export interface IntegerSyslogStatus {
+  state: 'READY' | 'RUNNING' | 'PARTIAL' | 'STOPPED' | 'UNAVAILABLE'
+  port: number | null
+  confirmed_facts: number
+  observed_loss: boolean
+}
+
+export interface IntegerSyslogController {
+  start(): Promise<IntegerSyslogStatus>
+  status(): Promise<IntegerSyslogStatus>
+  stop(): Promise<IntegerSyslogStatus>
+}
+
 export interface IntegerRuntimeArguments {
   siteRoot: string
   siteId: IntegerRuntimeSiteId
   launchId: string
   loggerRoot: string
   quickPingScope?: IntegerQuickPingScope
+  syslogScope?: IntegerSyslogScope
   pythonExecutable?: string
 }
 
@@ -69,6 +89,7 @@ export interface IntegerRuntimeRuntime {
   baseUrl: string
   port: number
   quickPing?: IntegerQuickPingController
+  syslog?: IntegerSyslogController
   stop(): Promise<void>
 }
 
@@ -78,6 +99,7 @@ export interface IntegerRuntimeLaunchOptions {
   integerSite?: IntegerRuntimeSite
   loggerRoot?: string
   quickPingScope?: IntegerQuickPingScope
+  syslogScope?: IntegerSyslogScope
   cwd?: string
   rendererOrigin?: string
   spawnImpl?: IntegerRuntimeSpawn
@@ -107,6 +129,7 @@ export interface IntegerRuntimeBrowserWindowOptions {
   integerSite: IntegerRuntimeSite
   loggerRoot: string
   quickPingScope?: IntegerQuickPingScope
+  syslogScope?: IntegerSyslogScope
   pythonExecutable: string
   cwd: string
   rendererOrigin?: string
