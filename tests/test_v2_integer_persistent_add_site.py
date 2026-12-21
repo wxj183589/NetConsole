@@ -11,6 +11,7 @@ from types import SimpleNamespace
 import pytest
 
 from netconsole.application.rail_transit import v2_integer_persistent_bootstrap as bootstrap
+from netconsole.application.rail_transit import v2_static_catalog_import as static_import
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.storage.v2_windows_capture_probe import _Win32
 
@@ -249,3 +250,188 @@ def test_native_no_replace_publish_preserves_complete_site_and_receipt_identity(
         assert old_receipt.volume == new_receipt.volume and bytes(old_receipt.file_id) == bytes(new_receipt.file_id)
         assert api.read_snapshot(handle, api.snapshot_length(handle, 4096)) == ready_bytes
     assert _read_static(root, 2)[1] == (1, "TEST switch 2", 1)
+
+
+def test_operator_static_import_protects_input_and_primary(prepared, tmp_path, monkeypatch):
+    root, approval, original = prepared
+    inbox = tmp_path / "private-inbox"
+    inbox.mkdir()
+    snapshot_path = inbox / "Static.json"
+    snapshot_path.write_bytes(_snapshot(2))
+    volume, inode = "1234567890abcdef", "00112233445566778899aabbccddeeff"
+    calls = []
+
+    class ReadOnlyInbox:
+        def open_checked(self, path, _held, **permissions):
+            assert path == snapshot_path
+            assert permissions == {"directory": False, "read_control": True, "snapshot_reader": True}
+            calls.append("open")
+            return path, SimpleNamespace(volume=int(volume, 16))
+
+        @staticmethod
+        def snapshot_length(path, limit):
+            assert limit == static_import.MAX_SNAPSHOT_BYTES
+            return path.stat().st_size
+
+        @staticmethod
+        def read_snapshot(path, length):
+            data = path.read_bytes()
+            assert len(data) == length
+            return data
+
+    @contextmanager
+    def hold_inbox(path):
+        assert path in (root, inbox)
+        yield SimpleNamespace(
+            canonical_root=path,
+            volume_id=volume,
+            file_id=inode,
+            api=ReadOnlyInbox(),
+            acl=SimpleNamespace(check=lambda *_a, **_k: calls.append("acl")),
+        )
+
+    monkeypatch.setattr(static_import, "pin_operator_private_windows_profile", hold_inbox)
+
+    def run(**override):
+        request = {
+            "inbox": inbox, "inbox_volume_id": volume, "inbox_file_id": inode, "filename": "Static.json",
+        } | override
+        return static_import.import_approved_static_snapshot(root, approval, **request)
+
+    with pytest.raises(ValueError, match="filename"):
+        run(filename="../Static.json")
+    with pytest.raises(ValueError, match="overlaps"):
+        run(inbox=root)
+    with pytest.raises(ValueError, match="identity changed"):
+        run(inbox_file_id="0" * 32)
+    assert calls == []
+    snapshot_path.write_bytes(_snapshot(1))
+    with pytest.raises(ValueError):
+        run()
+    tampered = _snapshot(2).replace(b"TEST switch", b"TEST tamper", 1)
+    snapshot_path.write_bytes(tampered)
+    with pytest.raises(ValueError, match="approved digest"):
+        run()
+    assert _tree_bytes(root) == original
+    snapshot_path.write_bytes(_snapshot(2))
+    result = run()
+    assert result.site_id == 2 and result.static_snapshot_sha256 == approval.candidate.static_snapshot_sha256
+    assert _read_static(root, 2)[1] == (1, "TEST switch 2", 1)
+    assert snapshot_path.read_bytes() == _snapshot(2)
+    after = _tree_bytes(root)
+    assert {key: after[key] for key in original} == original
+    with pytest.raises(FileExistsError):
+        run()
+    assert _tree_bytes(root) == after
+    assert calls == ["open", "acl"] * 4
+
+
+def test_owner_pipe_imports_only_after_explicit_request(prepared, tmp_path, monkeypatch):
+    from io import StringIO
+    from threading import Event, Thread
+
+    from fastapi import FastAPI
+    import uvicorn
+
+    from netconsole.application.rail_transit.v2_static_catalog_import_approval import ApprovedStaticCatalogImport
+    from netconsole.backend import v2_persistent_catalog_child as child
+    from netconsole.storage import v2_persistent_bootstrap as native
+    from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt
+
+    root, pin, before = prepared
+    operator, inbox = tmp_path / "operator", tmp_path / "inbox"
+    snapshot = _snapshot(2)
+    inbox.mkdir()
+    (inbox / "Static.json").write_bytes(snapshot)
+    primary = ApprovedCatalogReceipt(
+        root, pin.primary.root_volume_id, pin.primary.root_file_id, 1, 3,
+        pin.primary.static_snapshot_sha256, pin.primary_ready_marker_sha256,
+    )
+    volume, file_id = "01" * 8, "ab" * 16
+    approval = ApprovedStaticCatalogImport(pin, inbox, volume, file_id)
+
+    class InboxFile:
+        def open_checked(self, path, _held, **permissions):
+            assert permissions == {"directory": False, "read_control": True, "snapshot_reader": True}
+            return path, SimpleNamespace(volume=int(volume, 16))
+
+        @staticmethod
+        def snapshot_length(path, limit):
+            assert 0 < path.stat().st_size <= limit
+            return path.stat().st_size
+
+        @staticmethod
+        def read_snapshot(path, length):
+            assert len(snapshot) == length
+            return path.read_bytes()
+
+    @contextmanager
+    def hold_inbox(path):
+        assert path == inbox
+        yield SimpleNamespace(
+            canonical_root=path, volume_id=volume, file_id=file_id, api=InboxFile(),
+            acl=SimpleNamespace(check=lambda *_a, **_k: None),
+        )
+
+    @contextmanager
+    def runtime_only(path):
+        assert path == operator / "catalog-runtime"
+        yield
+
+    @contextmanager
+    def app_owner(enrolled, **_kwargs):
+        assert enrolled.site_id == 1
+        yield FastAPI()
+
+    def no_export(*_args):
+        raise FileNotFoundError("no synthetic export authority")
+
+    monkeypatch.setattr(static_import, "pin_operator_private_windows_profile", hold_inbox)
+    monkeypatch.setattr(native, "pin_operator_private_windows_profile", runtime_only)
+    monkeypatch.setattr(child, "open_static_export_destination", no_export)
+    monkeypatch.setattr(child, "read_fixed_catalog_selection", lambda _: SimpleNamespace(
+        location=operator, site_id=1, additive=False,
+    ))
+    monkeypatch.setattr(child, "read_fixed_catalog_roster", lambda *_: {})
+    monkeypatch.setattr(child, "read_approved_catalog_receipt", lambda *_args, **_kwargs: primary)
+    monkeypatch.setattr(child, "read_static_catalog_import_approval", lambda *_: approval)
+    monkeypatch.setattr(child, "_mount_fixed_renderer", lambda _app: None)
+    ready, start = Event(), uvicorn.Server.startup
+
+    async def observe(server, *args, **kwargs):
+        await start(server, *args, **kwargs)
+        if server.started:
+            ready.set()
+
+    monkeypatch.setattr(uvicorn.Server, "startup", observe)
+    read_fd, write_fd = os.pipe()
+    output, codes = StringIO(), []
+    launch_id = "c" * 32
+    with os.fdopen(read_fd) as incoming, os.fdopen(write_fd, "w") as sender:
+        worker = Thread(target=lambda: codes.append(child.serve_from_parent(
+            incoming, output, app_owner=app_owner,
+        )), daemon=True)
+        worker.start()
+        try:
+            sender.write(json.dumps({
+                "operator_directory": str(operator), "profile": "persistent-readonly", "schema": 1,
+                "session_token": "a-synthetic-private-session", "launch_id": launch_id,
+            }) + "\n")
+            sender.flush()
+            assert ready.wait(5) and _tree_bytes(root) == before
+            message = {"command": "import-static", "request_id": "d" * 32, "site_id": 1, "launch_id": launch_id}
+            for request in (message | {"site_id": 2}, message, message, {"command": "shutdown"}):
+                sender.write(json.dumps(request) + "\n")
+            sender.flush()
+            worker.join(10)
+        finally:
+            sender.close()
+            worker.join(10)
+    assert not worker.is_alive() and codes == [0]
+    events = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert events[0]["import_site_id"] == "2" and events[0]["site_choices"] == ["1"]
+    assert [event.get("status") for event in events[1:-1]] == ["failed", "imported", "exists"]
+    assert events[-1] == {"event": "closed"}
+    assert {key: (root / key).read_bytes() for key in before} == before
+    assert _read_static(root, 2)[1] == (1, "TEST switch 2", 1)
+    assert (inbox / "Static.json").read_bytes() == snapshot and not operator.exists()

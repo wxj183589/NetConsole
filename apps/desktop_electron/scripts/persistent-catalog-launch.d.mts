@@ -1,3 +1,5 @@
+import type { StaticCatalogImportStatus } from './persistent-catalog-import-action.mjs'
+
 interface DirectApprovedCatalogActivation {
   readonly controlDirectory: string
   readonly controlVolumeId: string
@@ -23,6 +25,8 @@ export interface OwnedPersistentCatalog {
   readonly siteId: string
   readonly token: string
   readonly siteChoices: readonly string[]
+  readonly importSiteId?: string
+  readonly importStaticSnapshot?: () => Promise<StaticCatalogImportStatus>
   readonly exportDirectory?: string
   readonly exportStaticSnapshot?: (filename: string) => Promise<StaticExportResult>
   close(): Promise<void>
