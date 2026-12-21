@@ -1,3 +1,4 @@
+import { join, resolve } from 'node:path'
 import { describe, expect, it } from 'vitest'
 
 import {
@@ -10,10 +11,10 @@ import { WINDOWS_TEST_DATA_ROOT } from '../src/main/development-data-root'
 
 const args = [
   INTEGER_RUNTIME_FLAG,
-  '--integer-site-root', `${WINDOWS_TEST_DATA_ROOT}\\_runs\\g6\\fixture`,
+  '--integer-site-root', join(WINDOWS_TEST_DATA_ROOT, '_runs', 'g6', 'fixture'),
   '--integer-site-id', '9223372036854775807',
   '--integer-launch-id', 'a'.repeat(32),
-  '--integer-logger-root', `${WINDOWS_TEST_DATA_ROOT}\\_runs\\g6\\logger`,
+  '--integer-logger-root', join(WINDOWS_TEST_DATA_ROOT, '_runs', 'g6', 'logger'),
 ]
 
 function testEnvironment(): NodeJS.ProcessEnv {
@@ -21,13 +22,28 @@ function testEnvironment(): NodeJS.ProcessEnv {
     NETCONSOLE_RUNTIME_MODE: 'test',
     NETCONSOLE_STORAGE_MODE: 'isolated_test',
     NETCONSOLE_DEV_TEMP_DATA_ROOT: '1',
-    NETCONSOLE_DATA_ROOT: `${WINDOWS_TEST_DATA_ROOT}\\_runs\\g6\\desktop`,
+    NETCONSOLE_DATA_ROOT: join(WINDOWS_TEST_DATA_ROOT, '_runs', 'g6', 'desktop'),
   }
 }
+
+const pingArgs = [
+  '--integer-quick-ping-task-id', '11',
+  '--integer-quick-ping-session-id', '12',
+  '--integer-quick-ping-source-id', '13',
+  '--integer-quick-ping-generation-id', '14',
+  '--integer-quick-ping-device-id', '15',
+  '--integer-quick-ping-address-id', '16',
+  '--integer-quick-ping-role', 'PRIMARY',
+]
 
 describe('actual Electron V2 integer TEST startup consumer', () => {
   it('does nothing without the explicit switch and rejects an unscoped environment', () => {
     expect(readIntegerRuntimeTestStartupArguments([], {})).toBeUndefined()
+    expect(readIntegerRuntimeTestStartupArguments(pingArgs, {})).toBeUndefined()
+    expect(() => readIntegerRuntimeTestStartupArguments([...args, ...pingArgs.slice(0, -2)], testEnvironment()))
+      .toThrow(/all explicit TEST/)
+    expect(() => readIntegerRuntimeTestStartupArguments([...args, ...pingArgs], testEnvironment(), true))
+      .toThrow(/development-only/)
     expect(() => readIntegerRuntimeTestStartupArguments(args, {
       ...testEnvironment(),
       NETCONSOLE_STORAGE_MODE: 'persistent',
@@ -41,7 +57,7 @@ describe('actual Electron V2 integer TEST startup consumer', () => {
     ], testEnvironment())).toThrow(/does not accept --python/)
     expect(() => readIntegerRuntimeTestStartupArguments(args, {
       ...testEnvironment(),
-      NETCONSOLE_DATA_ROOT: 'D:\\NetConsoleData-dev',
+      NETCONSOLE_DATA_ROOT: resolve(WINDOWS_TEST_DATA_ROOT, '..', 'outside-dev'),
     })).toThrow(/one authorized TEST run/)
   })
 
@@ -75,7 +91,7 @@ describe('actual Electron V2 integer TEST startup consumer', () => {
       pythonExecutable: 'D:\\NetConsole-Workspace\\.venv\\Scripts\\python.exe',
       cwd: 'D:\\NetConsole-Workspace\\NetConsole\\src',
       rendererOrigin: 'http://127.0.0.1:5173',
-      argv: args,
+      argv: [...args, ...pingArgs],
       environment: testEnvironment(),
       runWindow: async (options) => {
         calls.push(options)
@@ -88,11 +104,15 @@ describe('actual Electron V2 integer TEST startup consumer', () => {
     expect(calls[0].BrowserWindow).toBe(browserWindow)
     expect(calls[0].pythonExecutable).toContain('python.exe')
     expect(calls[0].integerSite).toEqual({
-      root: `${WINDOWS_TEST_DATA_ROOT}\\_runs\\g6\\fixture`,
+      root: join(WINDOWS_TEST_DATA_ROOT, '_runs', 'g6', 'fixture'),
       site_id: '9223372036854775807',
       launch_id: 'a'.repeat(32),
     })
-    expect(calls[0].loggerRoot).toBe(`${WINDOWS_TEST_DATA_ROOT}\\_runs\\g6\\logger`)
+    expect(calls[0].quickPingScope).toEqual({
+      task_id: 11, session_id: 12, source_id: 13, generation_id: 14, device_id: 15, address_id: 16, role: 'PRIMARY',
+    })
+    expect(readIntegerRuntimeTestStartupArguments(args, testEnvironment())?.quickPingScope).toBeUndefined()
+    expect(calls[0].loggerRoot).toBe(join(WINDOWS_TEST_DATA_ROOT, '_runs', 'g6', 'logger'))
     expect(calls[0].rendererOrigin).toBe('http://127.0.0.1:5173')
     expect(calls[0].sessionToken).toMatch(/^[A-Za-z0-9_-]{43}$/)
   })

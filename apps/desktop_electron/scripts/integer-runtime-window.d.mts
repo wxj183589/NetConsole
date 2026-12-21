@@ -11,11 +11,36 @@ export interface IntegerRuntimeSite {
   launch_id: string
 }
 
+export interface IntegerQuickPingScope {
+  task_id: IntegerRuntimeSiteId
+  session_id: IntegerRuntimeSiteId
+  source_id: IntegerRuntimeSiteId
+  generation_id: IntegerRuntimeSiteId
+  device_id: IntegerRuntimeSiteId
+  address_id: IntegerRuntimeSiteId
+  role: 'PRIMARY' | 'BACKUP'
+}
+
+export interface IntegerQuickPingStatus {
+  state: string
+  samples: number
+  sealed_receipts: number
+  drain_unconfirmed: boolean
+}
+
+export interface IntegerQuickPingController {
+  start(): Promise<IntegerQuickPingStatus>
+  status(): Promise<IntegerQuickPingStatus>
+  facts(): Promise<{ facts: Array<{ outcome: 'REPLY' | 'NO_REPLY'; rtt_ms: number | null }> }>
+  stop(): Promise<IntegerQuickPingStatus>
+}
+
 export interface IntegerRuntimeArguments {
   siteRoot: string
   siteId: IntegerRuntimeSiteId
   launchId: string
   loggerRoot: string
+  quickPingScope?: IntegerQuickPingScope
   pythonExecutable?: string
 }
 
@@ -43,6 +68,7 @@ export type IntegerRuntimeSpawn = typeof spawn
 export interface IntegerRuntimeRuntime {
   baseUrl: string
   port: number
+  quickPing?: IntegerQuickPingController
   stop(): Promise<void>
 }
 
@@ -51,6 +77,7 @@ export interface IntegerRuntimeLaunchOptions {
   sessionToken?: string
   integerSite?: IntegerRuntimeSite
   loggerRoot?: string
+  quickPingScope?: IntegerQuickPingScope
   cwd?: string
   rendererOrigin?: string
   spawnImpl?: IntegerRuntimeSpawn
@@ -79,6 +106,7 @@ export interface IntegerRuntimeBrowserWindowOptions {
   sessionToken: string
   integerSite: IntegerRuntimeSite
   loggerRoot: string
+  quickPingScope?: IntegerQuickPingScope
   pythonExecutable: string
   cwd: string
   rendererOrigin?: string
