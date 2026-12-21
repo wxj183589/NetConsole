@@ -36,10 +36,11 @@ export function getIntegerRuntimeReady(signal?: AbortSignal): Promise<IntegerRun
 
 export function listIntegerCatalogDevices(
   siteId: string,
-  options: { afterId?: IntegerWireId; limit?: number; signal?: AbortSignal } = {},
+  options: { afterId?: IntegerWireId; limit?: number; signal?: AbortSignal; search?: { field: 'name' | 'device_id'; value: string } } = {},
 ): Promise<IntegerCatalogDevicePage> {
   const params = new URLSearchParams({ site_id: siteId, limit: String(options.limit ?? 500) })
   if (options.afterId !== undefined) params.set('after_id', String(options.afterId))
+  if (options.search) params.set(options.search.field, options.search.value)
   return apiRequest<IntegerCatalogDevicePage>(
     `/api/v2/integer/catalog/devices?${params}`,
     options.signal ? { signal: options.signal, coalesce: false } : { coalesce: false },
