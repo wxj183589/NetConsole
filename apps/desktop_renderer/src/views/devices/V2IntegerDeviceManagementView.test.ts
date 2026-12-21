@@ -144,6 +144,19 @@ it('shows organizations only through the existing persistent view and keeps exac
   wrapper.unmount()
 })
 
+it('identifies the Electron V2 product slice without changing the read-only data contract', async () => {
+  mocks.listIntegerCatalogDevices.mockResolvedValue({
+    site_id: '1', launch_id: 'a'.repeat(32), items: [], next_cursor: null, has_more: false,
+  })
+  const wrapper = mount(V2IntegerDeviceManagementView, {
+    props: { expectedSiteId: '1', expectedLaunchId: 'a'.repeat(32), persistentReadOnly: true, productSurface: true },
+    global: { stubs: { NcDataTable: tableStub, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
+  })
+  await flushPromises()
+  expect(wrapper.get('.site').text()).toContain('基础资料切片')
+  wrapper.unmount()
+})
+
 const exactDevice = { device_id: '9007199254740994', name: 'Synthetic FIT-AP', kind: 'fit_ap', org_id: null, retired: false }
 const relatedPage = <T,>(items: T[]) => ({ items, has_more: false, next_cursor: null })
 const scopeA = { site_id: '9007199254740993', launch_id: 'a'.repeat(32) }

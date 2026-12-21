@@ -18,7 +18,12 @@ interface IntegerDeviceRow {
   state: string
 }
 
-const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; persistentReadOnly?: boolean }>()
+const props = defineProps<{
+  expectedSiteId: string
+  expectedLaunchId: string
+  persistentReadOnly?: boolean
+  productSurface?: boolean
+}>()
 const rows = ref<IntegerDeviceRow[]>([])
 const nextCursor = ref<IntegerWireId | null>(null)
 const pageSize = 100
@@ -241,7 +246,9 @@ onBeforeUnmount(() => {
     <header class="heading">
       <div>
         <h1>设备管理</h1>
-        <span v-if="persistentReadOnly" class="site">NetConsole V2 · 只读</span>
+        <span v-if="persistentReadOnly" class="site">
+          {{ productSurface ? 'NetConsole V2 · 基础资料切片' : 'NetConsole V2 · 只读' }}
+        </span>
         <span v-if="siteName" class="site">{{ siteName }} · {{ siteId }}</span>
       </div>
     </header>

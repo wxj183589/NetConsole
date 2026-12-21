@@ -60,7 +60,9 @@ async function measureStartupStage<T>(
 
 async function bootstrap(): Promise<void> {
   // The URL can only require a trusted binding, never grant one.
-  const requiresPersistentCatalog = new URL(window.location.href).searchParams.get('persistent_catalog') === '1'
+  const startupUrl = new URL(window.location.href)
+  const requiresV2Product = startupUrl.searchParams.get('v2_product') === '1'
+  const requiresPersistentCatalog = requiresV2Product || startupUrl.searchParams.get('persistent_catalog') === '1'
   if (requiresPersistentCatalog && !window.netconsoleDesktop) {
     const root = document.querySelector('#app')
     if (root) root.textContent = 'V2 只读目录未获得可信运行时，未启动旧版。'
@@ -98,6 +100,7 @@ async function bootstrap(): Promise<void> {
       const { default: Catalog } = await import('./views/devices/V2IntegerDeviceManagementView.vue')
       createApp(Catalog, {
         expectedSiteId: persistent.siteId, expectedLaunchId: persistent.launchId, persistentReadOnly: true,
+        productSurface: requiresV2Product,
       }).use(createPinia()).mount('#app')
     } catch {
       const root = document.querySelector('#app')

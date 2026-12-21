@@ -33,7 +33,7 @@ export interface OwnedPersistentCatalog {
 }
 
 export function dispatchCatalogDesktopEntry<T>(argv: readonly string[], packaged: boolean, entry: {
-  legacy: () => T; catalog: () => T; blocked: () => T
+  legacy: () => T; catalog: () => T; product: () => T; blocked: () => T
 }): T
 
 export function launchApprovedCatalog(approved: ApprovedCatalogActivation, options?: { requestedSiteId?: string; timeoutMs?: number }): Promise<OwnedPersistentCatalog>

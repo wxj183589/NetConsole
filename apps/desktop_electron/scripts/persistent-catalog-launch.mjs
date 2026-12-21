@@ -4,21 +4,29 @@ import { isAbsolute } from 'node:path'
 import { setTimeout as pause } from 'node:timers/promises'
 
 const flag = '--v2-persistent-catalog'
+const productFlag = '--v2-product'
 const profile = 'persistent-readonly'
 const maxWireId = (1n << 63n) - 1n
 const maxLine = 8192
 
 export function selectCatalogDesktopEntry(argv, packaged) {
-  const flags = argv.filter(value => value === flag || value.startsWith(flag + '='))
-  if (!flags.length) return 'legacy'
-  return !packaged && flags.length === 1 && flags[0] === flag && argv.at(-1) === flag
-    && !argv.includes('--v2-integer-runtime') ? 'catalog' : 'blocked'
+  const catalogFlags = argv.filter(value => value === flag || value.startsWith(flag + '='))
+  const productFlags = argv.filter(value => value === productFlag || value.startsWith(productFlag + '='))
+  if (!catalogFlags.length && !productFlags.length) return 'legacy'
+  if (packaged || argv.includes('--v2-integer-runtime') || catalogFlags.length && productFlags.length) return 'blocked'
+  if (productFlags.length) {
+    return productFlags.length === 1 && productFlags[0] === productFlag && argv.at(-1) === productFlag
+      ? 'product' : 'blocked'
+  }
+  return catalogFlags.length === 1 && catalogFlags[0] === flag && argv.at(-1) === flag
+    ? 'catalog' : 'blocked'
 }
 
-export function dispatchCatalogDesktopEntry(argv, packaged, { legacy, catalog, blocked }) {
+export function dispatchCatalogDesktopEntry(argv, packaged, { legacy, catalog, product, blocked }) {
   const mode = selectCatalogDesktopEntry(argv, packaged)
   if (mode === 'legacy') return legacy()
   if (mode === 'blocked') return blocked()
+  if (mode === 'product') return product()
   return catalog()
 }
 

@@ -10,6 +10,7 @@ import { installWindowSecurity, isTrustedRendererSender, secureWebPreferences } 
 /** The default source is the fixed per-user operator authority. There is no
  *  CLI, environment, renderer, or same-data-root alternative. */
 export type ApprovedCatalogSource = () => Promise<ApprovedCatalogActivation | undefined>
+export type PersistentCatalogSurface = 'catalog' | 'product'
 
 const operatorDirectory = (): string => join(app.getPath('appData'), 'NetConsole-V2-Operator')
 const channel = 'netconsole:v2-catalog:runtime'
@@ -28,6 +29,7 @@ const fixedOperatorApproval: ApprovedCatalogSource = async () => {
 
 export async function startSelectedPersistentCatalog(
   loadApproved: ApprovedCatalogSource = fixedOperatorApproval,
+  surface: PersistentCatalogSurface = 'catalog',
 ): Promise<void> {
   let stopping = false
   let currentWindow: BrowserWindow | undefined
@@ -40,17 +42,19 @@ export async function startSelectedPersistentCatalog(
   app.on('window-all-closed', keepAlive)
   app.on('before-quit', onQuit)
   try {
-    app.setName('NetConsole V2 Catalog')
+    app.setName(surface === 'product' ? 'NetConsole V2' : 'NetConsole V2 Catalog')
     const approved = await loadApproved()
     if (!approved || !('operatorDirectory' in approved)) throw new Error('Catalog activation unavailable')
     await runCatalogSiteWindows({
       launch: (requestedSiteId) => launchApprovedCatalog(approved, { requestedSiteId }),
-      present: (owned) => presentPersistentCatalog(owned, window => { currentWindow = window }, () => stopping),
+      present: (owned) => presentPersistentCatalog(owned, window => { currentWindow = window }, () => stopping, surface),
       isStopping: () => stopping,
     })
     app.exit(0)
   } catch {
-    process.stderr.write('NETCONSOLE_PERSISTENT_CATALOG_UNAVAILABLE\n')
+    process.stderr.write(surface === 'product'
+      ? 'NETCONSOLE_V2_PRODUCT_UNAVAILABLE\n'
+      : 'NETCONSOLE_PERSISTENT_CATALOG_UNAVAILABLE\n')
     app.exit(78)
   } finally {
     app.removeListener('before-quit', onQuit)
@@ -62,16 +66,18 @@ async function presentPersistentCatalog(
   owned: OwnedPersistentCatalog,
   setWindow: (window: BrowserWindow | undefined) => void,
   isStopping: () => boolean,
+  surface: PersistentCatalogSurface,
 ): Promise<string | undefined> {
   // The child holds the independently protected runtime directory. Per-site
   // sessions have separate ephemeral partitions, origins, tokens and windows.
   if (!app.isReady()) app.setPath('userData', join(operatorDirectory(), 'catalog-runtime'))
   await app.whenReady()
   if (isStopping()) return undefined
-  const target = owned.baseUrl + '/network/devices?persistent_catalog=1'
+  const target = owned.baseUrl + `/network/devices?persistent_catalog=1${surface === 'product' ? '&v2_product=1' : ''}`
   const webPreferences = secureWebPreferences(join(__dirname, '../preload/persistent-catalog.cjs'), false)
   const window = new BrowserWindow({
-    title: 'NetConsole V2 · 只读目录', show: false, width: 1120, height: 760,
+    title: surface === 'product' ? 'NetConsole V2 · 基础资料' : 'NetConsole V2 · 只读目录',
+    show: false, width: 1120, height: 760,
     webPreferences: { ...webPreferences, partition: 'v2-catalog-' + owned.launchId },
   })
   setWindow(window)

@@ -83,9 +83,23 @@ async function buildStaticProduct() {
     JSON.stringify({ name: 'netconsole-v2-static', version, main: 'dist/main/index.cjs' }))
 }
 
+async function buildV2Product() {
+  const productApp = resolve(appRoot, '..', '..', 'dist', 'v2-product-app')
+  const { version } = JSON.parse(await readFile(resolve(appRoot, 'package.json'), 'utf8'))
+  await Promise.all([
+    build({ ...common, entryPoints: [resolve(appRoot, 'src/main/v2-product-entry.ts')],
+      outfile: resolve(productApp, 'dist/main/index.cjs') }),
+    build({ ...common, entryPoints: [resolve(appRoot, 'src/preload/persistent-catalog.ts')],
+      outfile: resolve(productApp, 'dist/preload/persistent-catalog.cjs') }),
+  ])
+  await writeFile(resolve(productApp, 'package.json'),
+    JSON.stringify({ name: 'netconsole-v2-product', version, main: 'dist/main/index.cjs' }))
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2)
   if (args.length === 1 && args[0] === '--v2-static') await buildStaticProduct()
+  else if (args.length === 1 && args[0] === '--v2-product') await buildV2Product()
   else if (!args.length) {
     const outputRoot = resolve(appRoot, 'dist')
     await rm(outputRoot, { recursive: true, force: true })
