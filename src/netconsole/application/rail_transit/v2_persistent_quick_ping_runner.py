@@ -2,7 +2,7 @@
 
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from typing import Protocol
 
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
@@ -17,6 +17,7 @@ from netconsole.repositories.v2_persistent_quick_ping_admission import (
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 
 _RUN_SECONDS = 5.0
+_COMPLETE_OWNED_RUN = object()
 
 
 class _FiniteOwnedChild(Protocol):
@@ -38,6 +39,13 @@ class BoundedQuickPingRawRun:
 
     claim: ClaimedQuickPingDispatch
     receipts: tuple[PersistentQuickPingRawReceipt, ...]
+    _owner_proof: object | None = field(default=None, init=False, repr=False, compare=False)
+
+
+def _owner_confirmed_zero_exit(run: object) -> bool:
+    # In-process capability only: arbitrary/create-from-JSON records (or
+    # reconstructed cold receipts without an owner witness) are insufficient.
+    return type(run) is BoundedQuickPingRawRun and run._owner_proof is _COMPLETE_OWNED_RUN
 
 
 class _BoundedQuickPingOwner:
@@ -124,4 +132,6 @@ class _BoundedQuickPingOwner:
             self._child = None
         if status != 0 or not receipts:
             raise RuntimeError("Quick Ping did not produce zero-exit Raw evidence")
-        return BoundedQuickPingRawRun(claim, tuple(receipts))
+        proven = BoundedQuickPingRawRun(claim, tuple(receipts))
+        object.__setattr__(proven, "_owner_proof", _COMPLETE_OWNED_RUN)
+        return proven

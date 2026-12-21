@@ -50,34 +50,39 @@ class PersistentQuickPingRawReceipt:
     receipt_sha256: str
 
 
+def _pin_raw_object(root, path, stack, *, directory=False, write=False) -> tuple[int, str]:
+    handle, identity = root.api.open_checked(
+        path, stack, directory=directory, read_control=True, raw_writer=write,
+        snapshot_reader=not directory and not write,
+    )
+    root.acl.check(handle, protected=False)
+    if f"{int(identity.volume):016x}" != root.volume_id:
+        raise ValueError("Quick Ping Raw slot crossed its approved volume")
+    return handle, bytes(identity.file_id).hex()
+
+
+def _pin_slot_directory(root, slot, directory, held):
+    raw_layer = directory / "raw"
+    capture_layer = raw_layer / "quick_ping"
+    admitted = slot.start.approved_admission
+    scoped = capture_layer / f"task-{admitted.task_id}-session-{admitted.session_id}"
+    _pin_raw_object(root, raw_layer, held, directory=True)
+    _pin_raw_object(root, capture_layer, held, directory=True)
+    _, directory_id = _pin_raw_object(root, scoped, held, directory=True)
+    if directory_id != slot.directory_id:
+        raise ValueError("Quick Ping capture directory differs from approved identity")
+    return scoped
+
+
 def _publish_pair(root, slot: TrustedQuickPingRawSlot, directory, payload: bytes | None, receipt: bytes | None) -> None:
     with ExitStack() as held:
-        def pin(path, stack, *, directory=False, write=False) -> tuple[int, str]:
-            handle, identity = root.api.open_checked(
-                path, stack, directory=directory, read_control=True, raw_writer=write,
-                snapshot_reader=not directory and not write,
-            )
-            root.acl.check(handle, protected=False)
-            if f"{int(identity.volume):016x}" != root.volume_id:
-                raise ValueError("Quick Ping Raw slot crossed its approved volume")
-            return handle, bytes(identity.file_id).hex()
-
-        raw_layer = directory / "raw"
-        capture_layer = raw_layer / "quick_ping"
-        admitted = slot.start.approved_admission
-        scoped = capture_layer / f"task-{admitted.task_id}-session-{admitted.session_id}"
-        pin(raw_layer, held, directory=True)
-        pin(capture_layer, held, directory=True)
-        _, directory_id = pin(scoped, held, directory=True)
-        if directory_id != slot.directory_id:
-            raise ValueError("Quick Ping capture directory differs from approved identity")
-
+        scoped = _pin_slot_directory(root, slot, directory, held)
         raw = scoped / f"{slot.sequence}.raw"
         index = scoped / f"{slot.sequence}.receipt"
         with ExitStack() as receipt_hold:
             with ExitStack() as raw_hold:
-                raw_handle, raw_id = pin(raw, raw_hold, write=True)
-                receipt_handle, receipt_id = pin(index, receipt_hold, write=True)
+                raw_handle, raw_id = _pin_raw_object(root, raw, raw_hold, write=True)
+                receipt_handle, receipt_id = _pin_raw_object(root, index, receipt_hold, write=True)
                 if (raw_id, receipt_id) != (slot.raw_file_id, slot.receipt_file_id):
                     raise ValueError("Quick Ping Raw files differ from approved identities")
                 if root.api.snapshot_length(raw_handle, 1) != 0 or root.api.snapshot_length(receipt_handle, 1) != 0:
@@ -89,14 +94,14 @@ def _publish_pair(root, slot: TrustedQuickPingRawSlot, directory, payload: bytes
                 _write_marker_handle(raw_handle, payload)
 
             # Reopen the exact flushed raw file before publishing the receipt.
-            raw_reader, opened_id = pin(raw, held)
+            raw_reader, opened_id = _pin_raw_object(root, raw, held)
             if opened_id != raw_id or root.api.read_snapshot(
                 raw_reader, root.api.snapshot_length(raw_reader, len(payload)),
             ) != payload:
                 raise ValueError("Quick Ping flushed Raw readback mismatch")
             _write_marker_handle(receipt_handle, receipt)
 
-        receipt_reader, opened_id = pin(index, held)
+        receipt_reader, opened_id = _pin_raw_object(root, index, held)
         if opened_id != receipt_id or root.api.read_snapshot(
             receipt_reader, root.api.snapshot_length(receipt_reader, _MAX_RECEIPT),
         ) != receipt:
@@ -147,3 +152,26 @@ def _timed_receipt(
     return receipt, PersistentQuickPingRawReceipt(
         slot.sequence, len(payload), raw_digest, sha256(receipt).hexdigest(),
     )
+
+
+def _cold_verified_slot(root, slot, directory, held, claim, receipt):
+    scoped = _pin_slot_directory(root, slot, directory, held)
+    raw, raw_id = _pin_raw_object(root, scoped / f"{slot.sequence}.raw", held)
+    index, receipt_id = _pin_raw_object(root, scoped / f"{slot.sequence}.receipt", held)
+    if (raw_id, receipt_id) != (slot.raw_file_id, slot.receipt_file_id):
+        raise ValueError("Quick Ping cold Raw files differ from operator receipt")
+    raw_size = root.api.snapshot_length(raw, FPING_OUTPUT_LIMIT)
+    index_size = root.api.snapshot_length(index, _MAX_RECEIPT)
+    if receipt is None:
+        if raw_size or index_size:
+            raise ValueError("Quick Ping has unconfirmed Raw after the last receipt")
+        return None
+    payload = root.api.read_snapshot(raw, raw_size)
+    index_bytes = root.api.read_snapshot(index, index_size)
+    meta = json.loads(index_bytes)
+    if not isinstance(meta, dict):
+        raise ValueError("Quick Ping Raw receipt metadata is invalid")
+    packed, evidence = _timed_receipt(slot, claim, payload, meta.get("received_at"), meta.get("timeout_ms"))
+    if packed != index_bytes or evidence != receipt:
+        raise ValueError("Quick Ping Raw cold readback differs from complete run evidence")
+    return payload, meta["received_at"], meta["timeout_ms"]
