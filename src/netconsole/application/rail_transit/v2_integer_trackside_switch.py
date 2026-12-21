@@ -8,9 +8,12 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 import re
+from sqlite3 import Connection
 from threading import Event, Lock
+from typing import TYPE_CHECKING
 from uuid import UUID, uuid4, uuid5
 
+from netconsole.adapters.h3c.h3c_interface_parser import normalize_interface
 from netconsole.adapters.trackside_switch import H3C_TRACKSIDE_COMMAND_PROFILE
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
@@ -27,11 +30,18 @@ from netconsole.core.v2_integer_identity import require_id
 from netconsole.parsers.h3c.lldp_parser import _is_interface, parse_lldp_neighbors
 from netconsole.repositories.v2_integer_foundation import IntegerSite
 from netconsole.repositories.v2_integer_switch_lldp_test import (
+    SwitchLldpPortCursor,
+    SwitchLldpPortPage,
+    _read_switch_lldp_port_page,
     begin_switch_lldp_run,
     finish_switch_lldp_run,
 )
 from netconsole.services.switch_lldp_v2 import LLDP_CAPTURE_BYTES, LLDP_SELECTORS
 from netconsole.storage.v2_collection_file_raw import FileReceiptSink
+
+
+if TYPE_CHECKING:
+    from netconsole.storage.v2_windows_integer_trackside_switch_raw import WindowsSwitchTerminalProof
 
 _ROLES = frozenset({"PRIMARY", "BACKUP"})
 _INTEGER_RAW_NAMESPACE = UUID("b6e7a0d1-5a5d-4b2f-8e26-6f6a7cc7e21a")
@@ -132,6 +142,7 @@ class IntegerTracksideSwitchRun:
     status: str
     failure_code: str | None
     run_id: int
+    windows_terminal_proof: WindowsSwitchTerminalProof | None = None
 
     @property
     def raw_persisted(self) -> int:
@@ -152,32 +163,7 @@ def resolve_integer_trackside_switch_target(
     if request.site_id != site.site_id:
         raise PermissionError("trackside switch request is bound to another integer site")
     with closing(site._open("static")) as connection:
-        row = connection.execute(
-            """SELECT a.address
-               FROM devices d
-               JOIN management_addresses a ON a.device_id=d.device_id
-               WHERE d.device_id=? AND d.kind='switch' AND d.retired=0
-                 AND a.address_id=? AND a.role=?
-                 AND EXISTS (
-                   SELECT 1
-                   FROM source_device_bindings b
-                   WHERE b.source_id=? AND b.generation_id=?
-                     AND b.local_device_id=? AND b.device_id=d.device_id
-                     AND b.generation_id=(
-                       SELECT MAX(g.generation_id)
-                       FROM source_generations g
-                       WHERE g.source_id=b.source_id
-                     )
-                 )""",
-            (
-                request.device_id,
-                request.address_id,
-                request.role,
-                request.source_id,
-                request.generation_id,
-                request.local_device_id,
-            ),
-        ).fetchone()
+        row = _read_current_switch_address(connection, request)
     if row is None:
         raise PermissionError(
             "trackside switch requires the current source binding and managed address"
@@ -194,12 +180,113 @@ def resolve_integer_trackside_switch_target(
     )
 
 
-def _stream(target: IntegerTracksideSwitchTarget) -> StreamKey:
+def _read_current_switch_address(
+    connection: Connection, request: IntegerTracksideSwitchRequest,
+) -> tuple[str] | None:
+    return connection.execute(
+        """SELECT a.address
+           FROM devices d
+           JOIN management_addresses a ON a.device_id=d.device_id
+           WHERE d.device_id=? AND d.kind='switch' AND d.retired=0
+             AND a.address_id=? AND a.role=?
+             AND EXISTS (
+               SELECT 1
+               FROM source_device_bindings b
+               WHERE b.source_id=? AND b.generation_id=?
+                 AND b.local_device_id=? AND b.device_id=d.device_id
+                 AND b.generation_id=(
+                   SELECT MAX(g.generation_id)
+                   FROM source_generations g
+                   WHERE g.source_id=b.source_id
+                 )
+             )""",
+        (
+            request.device_id,
+            request.address_id,
+            request.role,
+            request.source_id,
+            request.generation_id,
+            request.local_device_id,
+        ),
+    ).fetchone()
+
+
+def _link_local_port_facts(
+    site: IntegerSite,
+    request: IntegerTracksideSwitchRequest,
+    target: IntegerTracksideSwitchTarget,
+    normalized: tuple[dict[str, object | None], ...],
+) -> list[dict[str, object | None]]:
+    """Bind local names to unique authorized Static port identities, never remote IDs."""
+    candidates: dict[str, int | None] = {}
+    local_names = {str(row["local_interface"]).casefold() for row in normalized}
+    with closing(site._open("static")) as connection, connection:
+        connection.execute("BEGIN")
+        row = _read_current_switch_address(connection, request)
+        if row is None or row[0] != target.address:
+            raise PermissionError("switch binding changed before LLDP projection")
+        if local_names:
+            for port_id, name in connection.execute(
+                "SELECT port_id, name FROM ports WHERE device_id = ?", (target.device_id,)
+            ):
+                if not _is_interface(name):
+                    continue
+                canonical = normalize_interface(name).casefold()
+                if canonical in local_names:
+                    candidates[canonical] = None if canonical in candidates else require_id(port_id)
+    facts: list[dict[str, object | None]] = []
+    for observation in normalized:
+        name = str(observation["local_interface"]).casefold()
+        port_id = candidates.get(name)
+        status = "BOUND" if port_id is not None else "AMBIGUOUS" if name in candidates else "UNREGISTERED"
+        facts.append({**observation, "local_port_id": port_id, "local_port_binding": status})
+    return facts
+
+
+def query_integer_trackside_switch_port_page(
+    site: IntegerSite, request: IntegerTracksideSwitchRequest, port_id: int, *,
+    limit: int = 50, cursor: SwitchLldpPortCursor | None = None,
+) -> SwitchLldpPortPage:
+    """Trusted TEST service query; validate managed device and port ownership."""
+    if type(site) is not IntegerSite or type(request) is not IntegerTracksideSwitchRequest:
+        raise ValueError("an integer TEST site and trackside switch request are required")
+    if request.site_id != site.site_id:
+        raise PermissionError("trackside switch request is bound to another integer site")
+    owned_port = require_id(port_id)
+    with closing(site._open("static")) as connection, connection:
+        connection.execute("BEGIN")
+        if _read_current_switch_address(connection, request) is None:
+            raise PermissionError("trackside switch read requires the current source binding and managed address")
+        if connection.execute(
+            "SELECT 1 FROM ports WHERE device_id = ? AND port_id = ?", (request.device_id, owned_port)
+        ).fetchone() is None:
+            raise PermissionError("trackside switch port is not registered to this managed device")
+    return _read_switch_lldp_port_page(
+        site, request.device_id, request.address_id, owned_port, limit=limit, cursor=cursor,
+    )
+
+
+def _stream(target: IntegerTracksideSwitchTarget, *, session_id: str | None = None) -> StreamKey:
     # StreamKey is the existing Raw key; integer IDs remain the authority in the descriptor.
     site = uuid5(_INTEGER_RAW_NAMESPACE, f"site:{target.site_id}")
     source = uuid5(site, f"source:{target.source_id}")
     generation = uuid5(source, f"generation:{target.generation_id}")
-    return StreamKey(str(site), str(source), str(uuid4()), str(generation))
+    return StreamKey(str(site), str(source), str(uuid4()) if session_id is None else session_id, str(generation))
+
+
+def _source_descriptor(target: IntegerTracksideSwitchTarget) -> dict[str, str | int]:
+    return {
+        "source_profile": "netconsole.switch.lldp.command_text.v1",
+        "selector": _LLDP_SELECTOR,
+        "command": _LLDP_COMMAND,
+        "integer_site_id": target.site_id,
+        "device_id": target.device_id,
+        "address_id": target.address_id,
+        "source_id": target.source_id,
+        "generation_id": target.generation_id,
+        "local_device_id": target.local_device_id,
+        "role": target.role,
+    }
 
 
 def _raw_sink(capture_root: Path, stream: StreamKey):
@@ -258,20 +345,8 @@ class IntegerTracksideSwitchOwner:
             local_device_id=target.local_device_id, raw_session=stream.session_id,
         )
         sink = _raw_sink(self._capture_root, stream)
-        sink.register_source_descriptor(
-            {
-                "source_profile": "netconsole.switch.lldp.command_text.v1",
-                "selector": _LLDP_SELECTOR,
-                "command": _LLDP_COMMAND,
-                "integer_site_id": target.site_id,
-                "device_id": target.device_id,
-                "address_id": target.address_id,
-                "source_id": target.source_id,
-                "generation_id": target.generation_id,
-                "local_device_id": target.local_device_id,
-                "role": target.role,
-            }
-        )
+        descriptor = _source_descriptor(target)
+        sink.register_source_descriptor(descriptor)
 
         current: list[dict[str, object | None]] | None = None
 
@@ -292,7 +367,7 @@ class IntegerTracksideSwitchOwner:
 
         def publish(_key, normalized: tuple[dict[str, object | None], ...]) -> None:
             nonlocal current
-            current = [dict(row) for row in normalized]
+            current = _link_local_port_facts(self._site, self._request, target, normalized)
 
         progress = CollectionEngine(
             Limits(concurrent=1, max_response_bytes=LLDP_CAPTURE_BYTES, max_steps=1)
@@ -318,6 +393,13 @@ class IntegerTracksideSwitchOwner:
             if isinstance(progress.last_issue, CollectionIssue)
             else "PROJECT_FAILED"
         )
+        terminal_proof = None
+        if os.name == "nt" and progress.persisted == 1:
+            try:
+                terminal_proof = sink.seal(descriptor, max_response_bytes=LLDP_CAPTURE_BYTES)
+            except (OSError, ValueError):
+                if failure is None:
+                    failure = "RAW_CLOSE_UNCONFIRMED"
         # Serialize stop vs. publication for this one owner. Other owners and
         # processes are ordered by the Dynamic SQLite transaction, not this lock.
         with self._lock:
@@ -338,6 +420,7 @@ class IntegerTracksideSwitchOwner:
             status="SUCCESS" if completion == "PUBLISHED" else completion,
             failure_code=failure,
             run_id=run_id,
+            windows_terminal_proof=terminal_proof,
         )
 
 
@@ -346,5 +429,6 @@ __all__ = [
     "IntegerTracksideSwitchRequest",
     "IntegerTracksideSwitchRun",
     "IntegerTracksideSwitchTarget",
+    "query_integer_trackside_switch_port_page",
     "resolve_integer_trackside_switch_target",
 ]

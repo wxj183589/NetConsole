@@ -11,6 +11,7 @@ from ctypes import wintypes
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
+from hashlib import sha256
 from threading import Event
 
 import pytest
@@ -406,3 +407,330 @@ def test_scoped_read_distinguishes_no_record_pending_failure_and_proven_empty(ma
     assert success.latest_attempt.status == "PUBLISHED"
     assert success.current.run_id == success.latest_attempt.run_id == emptied.run_id
     assert success.current.neighbors == ()
+
+
+@pytest.mark.parametrize("expected", ("BOUND", "UNREGISTERED", "AMBIGUOUS"))
+def test_owner_publishes_only_authoritative_local_integer_port_facts(managed_switch, expected):
+    site, request, capture_root = managed_switch
+    other = site.register_device("unrelated fixture switch", kind="switch")
+    other_id = site.register_port(other, "GE1/0/1")
+
+    expected_id = None
+    if expected != "UNREGISTERED":
+        expected_id = site.register_port(request.device_id, "GigabitEthernet1/0/1")
+        assert expected_id != other_id
+    if expected == "AMBIGUOUS":
+        site.register_port(request.device_id, "GE1/0/1")
+        expected_id = None
+
+    result = IntegerTracksideSwitchOwner(
+        site, request, capture_root, lambda *_: _LIST,
+    ).collect()
+    cold = foundation.IntegerSite(site.root, site.site_id)
+    published = read_switch_lldp_current(cold, request.device_id, request.address_id)
+    assert result.current_published and published.run_id == result.run_id
+    assert published.raw_session == result.stream.session_id
+    assert published.neighbors[0]["local_port_id"] == expected_id
+    assert published.neighbors[0]["local_port_binding"] == expected
+    assert published.neighbors[0]["neighbor_interface"] == "GigabitEthernet1/0/2"
+    raw = runtime._raw_sink(capture_root, result.stream).replay(ObservationKey(result.stream, 1))
+    assert raw.received.capture.payload == _LIST.encode()
+
+
+def test_source_rotation_before_port_projection_preserves_current_and_raw(managed_switch):
+    site, request, capture_root = managed_switch
+    port_id = site.register_port(request.device_id, "GE1/0/1")
+    first = IntegerTracksideSwitchOwner(site, request, capture_root, lambda *_: _LIST).collect()
+
+    def receive_then_rotate(*_):
+        assert site.enroll_source_generation(request.source_id) > request.generation_id
+        return _EMPTY
+
+    failed = IntegerTracksideSwitchOwner(site, request, capture_root, receive_then_rotate).collect()
+    assert failed.status == "FAILED" and failed.failure_code == "PROJECT_FAILED"
+    readback = read_switch_lldp_result(site, request.device_id, request.address_id)
+    assert readback.latest_attempt.raw_session == failed.stream.session_id
+    assert readback.latest_attempt.raw_persisted is True
+    assert readback.current.raw_session == first.stream.session_id
+    assert readback.current.neighbors[0]["local_port_id"] == port_id
+    assert runtime._raw_sink(capture_root, failed.stream).replay(
+        ObservationKey(failed.stream, 1),
+    ).received.capture.payload == _EMPTY.encode()
+
+
+def test_integer_port_read_pagination_keeps_scope_and_exact_publication(managed_switch):
+    site, request, capture_root = managed_switch
+    port = site.register_port(request.device_id, "GE1/0/1")
+    elsewhere = site.register_device("other TEST switch", kind="switch")
+    unrelated_port = site.register_port(elsewhere, "GE1/0/1")
+    unobserved_owned_port = site.register_port(request.device_id, "GE1/0/7")
+    elsewhere_addr = site.register_management_address(elsewhere, "PRIMARY", "192.0.2.17")
+    second_row = "GE1/0/1            SECOND              GE1/0/3               192.0.2.21\r\n"
+    unknown_row = "GE1/0/2            UNREGISTERED        GE1/0/4               192.0.2.22\r\n"
+    multiple = _LIST.replace(_CLOSE, second_row + unknown_row + _CLOSE)
+
+    def owner(reply):
+        return IntegerTracksideSwitchOwner(site, request, capture_root, lambda *_: reply).collect()
+
+    def page(port_id=port, **options):
+        return runtime.query_integer_trackside_switch_port_page(site, request, port_id, **options)
+
+    assert page().current_run_id is None
+    published = owner(multiple)
+    first = page(limit=1)
+    assert first.current_run_id == published.run_id and first.current_raw_session == published.stream.session_id
+    assert first.neighbors[0]["neighbor_ip"] == "192.0.2.20" and first.next_cursor is not None
+    with pytest.raises(ValueError, match="another scope"):
+        page(unobserved_owned_port, cursor=first.next_cursor)
+    assert not page(unobserved_owned_port).neighbors
+    with pytest.raises(PermissionError, match="not registered"):
+        page(unrelated_port)
+    with pytest.raises(PermissionError, match="current source binding"):
+        runtime.query_integer_trackside_switch_port_page(
+            site, replace(request, device_id=elsewhere, address_id=elsewhere_addr), unrelated_port,
+        )
+    with pytest.raises(ValueError, match="page limit"):
+        page(limit=101)
+    failed = owner("invalid reply")
+    second = page(limit=1, cursor=first.next_cursor)
+    assert second.latest_attempt.run_id == failed.run_id and second.latest_attempt.status == "FAILED"
+    assert second.current_run_id == first.current_run_id
+    assert second.neighbors[0]["neighbor_ip"] == "192.0.2.21" and second.next_cursor is None
+    cleared = owner(_EMPTY)
+    with pytest.raises(ValueError, match="cursor is stale"):
+        page(cursor=first.next_cursor)
+    assert page().current_run_id == cleared.run_id and not page().neighbors
+
+
+@pytest.mark.skipif(os.name != "posix", reason="no no-create Windows B2 sealed receipt reader")
+def test_registered_headless_switch_reader_admits_only_closed_current_reference(managed_switch, monkeypatch):
+    from netconsole.backend.electron_integer_switch_lldp_read import (
+        IntegerSwitchLldpReadPin,
+        register_integer_switch_lldp_test_read,
+    )
+
+    monkeypatch.setenv("NETCONSOLE_STORAGE_MODE", "isolated_test")
+    monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
+    site, request, capture_root = managed_switch
+    port = site.register_port(request.device_id, "GE1/0/1")
+    other_port = site.register_port(request.device_id, "GE1/0/5")
+    run = IntegerTracksideSwitchOwner(site, request, capture_root, lambda *_: _LIST).collect()
+    sink = FileReceiptSink(capture_root, run.stream, create=False)
+    seal = sink.seal(first_sequence=1, confirmed_count=1)
+    launch = "1" * 32
+    pin = IntegerSwitchLldpReadPin(launch, request, port, run.run_id, capture_root, seal)
+
+    def register(enrollment=pin, launch_id=launch):
+        return register_integer_switch_lldp_test_read(site, launch_id=launch_id, pin=enrollment)
+
+    with pytest.raises(ValueError, match="invalid closed LLDP registration"):
+        register(launch_id="2" * 32)
+
+    missing = capture_root.parent / "missing" / "v2-capture"
+    with pytest.raises((ValueError, OSError)):
+        register(replace(pin, capture_root=missing))
+    assert not missing.exists()
+
+    reader = register()
+    scope_snapshot = {file.name: file.stat().st_mtime_ns for file in sink.stream_root.iterdir()}
+    read = reader.read()
+    assert read.page.current_run_id == run.run_id and read.page.neighbors[0]["local_port_id"] == port
+    assert read.raw_sha256 == sha256(_LIST.encode()).hexdigest() and read.raw_byte_count == len(_LIST.encode())
+    assert not register(replace(pin, port_id=other_port)).read().page.neighbors
+    assert {file.name: file.stat().st_mtime_ns for file in sink.stream_root.iterdir()} == scope_snapshot
+
+    marker = sink.stream_root / "generation.seal"
+    marker.unlink()
+    with pytest.raises((OSError, ValueError)):
+        reader.read()
+    assert not marker.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="no no-create Windows B2 sealed receipt reader")
+def test_registered_headless_switch_reader_rejects_unpinned_raw_and_new_publication(managed_switch, monkeypatch):
+    from netconsole.backend.electron_integer_switch_lldp_read import (
+        IntegerSwitchLldpReadPin,
+        register_integer_switch_lldp_test_read,
+    )
+
+    monkeypatch.setenv("NETCONSOLE_STORAGE_MODE", "isolated_test")
+    monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
+    site, request, capture_root = managed_switch
+    port = site.register_port(request.device_id, "GE1/0/1")
+
+    def collect(reply):
+        return IntegerTracksideSwitchOwner(site, request, capture_root, lambda *_: reply).collect()
+
+    run = collect(_LIST)
+    sink = FileReceiptSink(capture_root, run.stream, create=False)
+    seal = sink.seal(first_sequence=1, confirmed_count=1)
+    pin = IntegerSwitchLldpReadPin("a" * 32, request, port, run.run_id, capture_root, seal)
+    with pytest.raises(ValueError, match="no longer matches"):
+        register_integer_switch_lldp_test_read(
+            site, launch_id=pin.launch_id,
+            pin=replace(pin, seal=replace(seal, ordered_receipts_sha256="f" * 64)),
+        )
+
+    reader = register_integer_switch_lldp_test_read(site, launch_id=pin.launch_id, pin=pin)
+    failed = collect("unexpected response")
+    read = reader.read()
+    assert read.page.latest_attempt.run_id == failed.run_id
+    assert read.page.latest_attempt.status == "FAILED" and read.page.current_run_id == run.run_id
+
+    next_run = collect(_EMPTY)
+    assert next_run.current_published
+    with pytest.raises(PermissionError, match="does not match the current publication"):
+        reader.read()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows native closed-writer test")
+def test_windows_finite_switch_issues_read_back_terminal_and_rejects_writer_reentry(managed_switch):
+    site, request, capture_root = managed_switch
+    result = IntegerTracksideSwitchOwner(site, request, capture_root, lambda *_: _LIST).collect()
+    proof = result.windows_terminal_proof
+    assert result.current_published and proof is not None
+    raw = runtime._raw_sink(capture_root, result.stream)
+    assert {f.name for f in raw.stream_root.iterdir()} == {"source.json", "1.raw", "1.json", "generation.seal"}
+    snapshot = {f.name: f.read_bytes() for f in raw.stream_root.iterdir()}
+    assert proof.marker_sha256 == sha256(snapshot["generation.seal"]).hexdigest()
+    assert proof.generation.raw_byte_count == len(_LIST.encode()) and proof.generation.confirmed_count == 1
+    assert proof.generation.source_descriptor_sha256 == sha256(snapshot["source.json"]).hexdigest()
+    retained = raw.replay(ObservationKey(result.stream, 1))
+    with pytest.raises(ValueError, match="cannot accept writes"):
+        raw.commit(retained.received)
+    with pytest.raises(ValueError, match="cannot accept writes"):
+        raw.register_source_descriptor(runtime._source_descriptor(result.target))
+    assert {f.name: f.read_bytes() for f in raw.stream_root.iterdir()} == snapshot
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows native closed-writer test")
+def test_windows_seal_failure_preserves_raw_and_prior_current(managed_switch, monkeypatch):
+    from netconsole.storage.v2_windows_integer_trackside_switch_raw import WindowsIntegerTracksideSwitchRaw
+
+    site, request, capture_root = managed_switch
+
+    def collect(reply):
+        return IntegerTracksideSwitchOwner(site, request, capture_root, lambda *_: reply).collect()
+
+    first = collect(_LIST)
+
+    def insert_unsettled_artifact(sink, *args, **kwargs):
+        outsider = sink.stream_root / "unexpected.sidecar"
+        outsider.write_bytes(b"unsettled synthetic evidence")
+        return original(sink, *args, **kwargs)
+
+    original = WindowsIntegerTracksideSwitchRaw.seal
+    monkeypatch.setattr(WindowsIntegerTracksideSwitchRaw, "seal", insert_unsettled_artifact)
+    failed = collect(_EMPTY)
+    assert failed.status == "FAILED" and failed.failure_code == "RAW_CLOSE_UNCONFIRMED"
+    assert failed.windows_terminal_proof is None and failed.raw_persisted == 1
+    assert read_switch_lldp_current(site, request.device_id, request.address_id).run_id == first.run_id
+    raw = runtime._raw_sink(capture_root, failed.stream)
+    assert not (raw.stream_root / "generation.seal").exists()
+    assert raw.replay(ObservationKey(failed.stream, 1)).received.capture.payload == _EMPTY.encode()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows native closed-writer test")
+def test_windows_seal_rejects_corrupt_existing_receipt_without_marker(managed_switch, monkeypatch):
+    from netconsole.storage.v2_windows_integer_trackside_switch_raw import WindowsIntegerTracksideSwitchRaw
+
+    site, request, capture_root = managed_switch
+    original = WindowsIntegerTracksideSwitchRaw.seal
+
+    def damage_receipt(sink, *args, **kwargs):
+        (sink.stream_root / "1.json").write_bytes(b"{}")
+        return original(sink, *args, **kwargs)
+
+    monkeypatch.setattr(WindowsIntegerTracksideSwitchRaw, "seal", damage_receipt)
+    result = IntegerTracksideSwitchOwner(site, request, capture_root, lambda *_: _LIST).collect()
+    assert result.failure_code == "RAW_CLOSE_UNCONFIRMED" and result.windows_terminal_proof is None
+    raw = runtime._raw_sink(capture_root, result.stream)
+    assert not (raw.stream_root / "generation.seal").exists()
+    assert (raw.stream_root / "1.raw").read_bytes() == _LIST.encode()
+    assert read_switch_lldp_current(site, request.device_id, request.address_id) is None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows native no-create closed reader")
+def test_windows_headless_switch_reads_independent_closed_pin_without_changes(managed_switch):
+    from netconsole.backend.electron_integer_switch_lldp_read import (
+        IntegerSwitchLldpReadPin,
+        register_integer_switch_lldp_test_read,
+    )
+    from netconsole.storage.v2_windows_capture_probe import open_private_windows_test_raw
+
+    site, request, capture_root = managed_switch
+    port = site.register_port(request.device_id, "GE1/0/1")
+    owner = IntegerTracksideSwitchOwner(site, request, capture_root, lambda *_: _LIST).collect()
+    proof = owner.windows_terminal_proof
+    assert owner.current_published and proof is not None
+    raw = runtime._raw_sink(capture_root, owner.stream)
+    pin = IntegerSwitchLldpReadPin(
+        "7" * 32, request, port, owner.run_id, capture_root, proof.generation, proof,
+    )
+
+    def register(enrolled=pin):
+        cold = foundation.IntegerSite(site.root, site.site_id)
+        return register_integer_switch_lldp_test_read(cold, launch_id=pin.launch_id, pin=enrolled)
+
+    def snapshot():
+        return {f.name: (f.read_bytes(), f.stat().st_mtime_ns) for f in raw.stream_root.iterdir()}
+
+    before = snapshot()
+    dynamic_before = (site.directory / "dynamic.sqlite3").read_bytes()
+    read = register().read()
+    assert read.page.neighbors[0]["local_port_id"] == port and read.page.current_run_id == owner.run_id
+    assert read.raw_sha256 == sha256(_LIST.encode()).hexdigest()
+    assert read.raw_byte_count == len(_LIST.encode())
+    with pytest.raises(ValueError, match="marker pin required"):
+        register(replace(pin, windows_proof=None))
+    with pytest.raises(ValueError, match="evidence mismatch"):
+        register(replace(pin, windows_proof=replace(proof, marker_sha256="f" * 64)))
+    with open_private_windows_test_raw(capture_root, raw.scope):
+        # Simulate a still-open native writer handle without writing a byte.
+        with pytest.raises(OSError):
+            register()
+    assert snapshot() == before
+    assert (site.directory / "dynamic.sqlite3").read_bytes() == dynamic_before
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows native no-create closed reader")
+def test_windows_headless_switch_never_recovers_missing_or_unclean_evidence(managed_switch):
+    from netconsole.backend.electron_integer_switch_lldp_read import (
+        IntegerSwitchLldpReadPin,
+        register_integer_switch_lldp_test_read,
+    )
+
+    site, request, capture_root = managed_switch
+    port = site.register_port(request.device_id, "GE1/0/1")
+    owner = IntegerTracksideSwitchOwner(site, request, capture_root, lambda *_: _LIST).collect()
+    proof = owner.windows_terminal_proof
+    assert proof is not None
+    native = runtime._raw_sink(capture_root, owner.stream)
+    pin = IntegerSwitchLldpReadPin(
+        "8" * 32, request, port, owner.run_id, capture_root, proof.generation, proof,
+    )
+
+    def register(enrolled=pin):
+        return register_integer_switch_lldp_test_read(site, launch_id=pin.launch_id, pin=enrolled)
+
+    missing = capture_root.parent / "missing" / "v2-capture"
+    with pytest.raises((OSError, ValueError)):
+        register(replace(pin, capture_root=missing))
+    assert not missing.exists()
+    journal = site.directory / "dynamic.sqlite3-wal"
+    journal.write_bytes(b"unverified synthetic sidecar")
+    with pytest.raises(PermissionError, match="SQLite sidecars"):
+        register()
+    assert journal.read_bytes() == b"unverified synthetic sidecar"
+    journal.unlink()
+    marker = native.stream_root / "generation.seal"
+    marker_bytes = marker.read_bytes()
+    marker.unlink()
+    with pytest.raises(ValueError, match="inventory mismatch"):
+        register()
+    assert not marker.exists()
+    marker.write_bytes(marker_bytes + b"corrupt")
+    with pytest.raises(ValueError, match="evidence mismatch"):
+        register()
+    assert marker.read_bytes() == marker_bytes + b"corrupt"
+    assert (native.stream_root / "1.raw").read_bytes() == _LIST.encode()
