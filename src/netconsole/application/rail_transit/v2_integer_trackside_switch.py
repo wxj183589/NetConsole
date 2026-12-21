@@ -260,12 +260,27 @@ def query_integer_trackside_switch_port_page(
     )
 
 
-def _stream(target: IntegerTracksideSwitchTarget) -> StreamKey:
+def _stream(target: IntegerTracksideSwitchTarget, *, session_id: str | None = None) -> StreamKey:
     # StreamKey is the existing Raw key; integer IDs remain the authority in the descriptor.
     site = uuid5(_INTEGER_RAW_NAMESPACE, f"site:{target.site_id}")
     source = uuid5(site, f"source:{target.source_id}")
     generation = uuid5(source, f"generation:{target.generation_id}")
-    return StreamKey(str(site), str(source), str(uuid4()), str(generation))
+    return StreamKey(str(site), str(source), str(uuid4()) if session_id is None else session_id, str(generation))
+
+
+def _source_descriptor(target: IntegerTracksideSwitchTarget) -> dict[str, str | int]:
+    return {
+        "source_profile": "netconsole.switch.lldp.command_text.v1",
+        "selector": _LLDP_SELECTOR,
+        "command": _LLDP_COMMAND,
+        "integer_site_id": target.site_id,
+        "device_id": target.device_id,
+        "address_id": target.address_id,
+        "source_id": target.source_id,
+        "generation_id": target.generation_id,
+        "local_device_id": target.local_device_id,
+        "role": target.role,
+    }
 
 
 def _raw_sink(capture_root: Path, stream: StreamKey):
@@ -324,20 +339,7 @@ class IntegerTracksideSwitchOwner:
             local_device_id=target.local_device_id, raw_session=stream.session_id,
         )
         sink = _raw_sink(self._capture_root, stream)
-        sink.register_source_descriptor(
-            {
-                "source_profile": "netconsole.switch.lldp.command_text.v1",
-                "selector": _LLDP_SELECTOR,
-                "command": _LLDP_COMMAND,
-                "integer_site_id": target.site_id,
-                "device_id": target.device_id,
-                "address_id": target.address_id,
-                "source_id": target.source_id,
-                "generation_id": target.generation_id,
-                "local_device_id": target.local_device_id,
-                "role": target.role,
-            }
-        )
+        sink.register_source_descriptor(_source_descriptor(target))
 
         current: list[dict[str, object | None]] | None = None
 

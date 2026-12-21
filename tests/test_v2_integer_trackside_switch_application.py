@@ -11,6 +11,7 @@ from ctypes import wintypes
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
+from hashlib import sha256
 from threading import Event
 
 import pytest
@@ -499,3 +500,84 @@ def test_integer_port_read_pagination_keeps_scope_and_exact_publication(managed_
     with pytest.raises(ValueError, match="cursor is stale"):
         page(cursor=first.next_cursor)
     assert page().current_run_id == cleared.run_id and not page().neighbors
+
+
+@pytest.mark.skipif(os.name != "posix", reason="no no-create Windows B2 sealed receipt reader")
+def test_registered_headless_switch_reader_admits_only_closed_current_reference(managed_switch, monkeypatch):
+    from netconsole.backend.electron_integer_switch_lldp_read import (
+        IntegerSwitchLldpReadPin,
+        register_integer_switch_lldp_test_read,
+    )
+
+    monkeypatch.setenv("NETCONSOLE_STORAGE_MODE", "isolated_test")
+    monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
+    site, request, capture_root = managed_switch
+    port = site.register_port(request.device_id, "GE1/0/1")
+    other_port = site.register_port(request.device_id, "GE1/0/5")
+    run = IntegerTracksideSwitchOwner(site, request, capture_root, lambda *_: _LIST).collect()
+    sink = FileReceiptSink(capture_root, run.stream, create=False)
+    seal = sink.seal(first_sequence=1, confirmed_count=1)
+    launch = "1" * 32
+    pin = IntegerSwitchLldpReadPin(launch, request, port, run.run_id, capture_root, seal)
+
+    def register(enrollment=pin, launch_id=launch):
+        return register_integer_switch_lldp_test_read(site, launch_id=launch_id, pin=enrollment)
+
+    with pytest.raises(ValueError, match="invalid closed LLDP registration"):
+        register(launch_id="2" * 32)
+
+    missing = capture_root.parent / "missing" / "v2-capture"
+    with pytest.raises((ValueError, OSError)):
+        register(replace(pin, capture_root=missing))
+    assert not missing.exists()
+
+    reader = register()
+    scope_snapshot = {file.name: file.stat().st_mtime_ns for file in sink.stream_root.iterdir()}
+    read = reader.read()
+    assert read.page.current_run_id == run.run_id and read.page.neighbors[0]["local_port_id"] == port
+    assert read.raw_sha256 == sha256(_LIST.encode()).hexdigest() and read.raw_byte_count == len(_LIST.encode())
+    assert not register(replace(pin, port_id=other_port)).read().page.neighbors
+    assert {file.name: file.stat().st_mtime_ns for file in sink.stream_root.iterdir()} == scope_snapshot
+
+    marker = sink.stream_root / "generation.seal"
+    marker.unlink()
+    with pytest.raises((OSError, ValueError)):
+        reader.read()
+    assert not marker.exists()
+
+
+@pytest.mark.skipif(os.name != "posix", reason="no no-create Windows B2 sealed receipt reader")
+def test_registered_headless_switch_reader_rejects_unpinned_raw_and_new_publication(managed_switch, monkeypatch):
+    from netconsole.backend.electron_integer_switch_lldp_read import (
+        IntegerSwitchLldpReadPin,
+        register_integer_switch_lldp_test_read,
+    )
+
+    monkeypatch.setenv("NETCONSOLE_STORAGE_MODE", "isolated_test")
+    monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
+    site, request, capture_root = managed_switch
+    port = site.register_port(request.device_id, "GE1/0/1")
+
+    def collect(reply):
+        return IntegerTracksideSwitchOwner(site, request, capture_root, lambda *_: reply).collect()
+
+    run = collect(_LIST)
+    sink = FileReceiptSink(capture_root, run.stream, create=False)
+    seal = sink.seal(first_sequence=1, confirmed_count=1)
+    pin = IntegerSwitchLldpReadPin("a" * 32, request, port, run.run_id, capture_root, seal)
+    with pytest.raises(ValueError, match="no longer matches"):
+        register_integer_switch_lldp_test_read(
+            site, launch_id=pin.launch_id,
+            pin=replace(pin, seal=replace(seal, ordered_receipts_sha256="f" * 64)),
+        )
+
+    reader = register_integer_switch_lldp_test_read(site, launch_id=pin.launch_id, pin=pin)
+    failed = collect("unexpected response")
+    read = reader.read()
+    assert read.page.latest_attempt.run_id == failed.run_id
+    assert read.page.latest_attempt.status == "FAILED" and read.page.current_run_id == run.run_id
+
+    next_run = collect(_EMPTY)
+    assert next_run.current_published
+    with pytest.raises(PermissionError, match="does not match the current publication"):
+        reader.read()
