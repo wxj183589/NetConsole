@@ -87,6 +87,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   }
   let siteChoices = []
   let exportDirectory
+  let importSiteId
   let siteId = fixedSelection ? undefined : approved.siteId
   const launchId = randomBytes(16).toString('hex')
   const token = randomBytes(32).toString('base64url')
@@ -115,37 +116,41 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     resolve({ code, signal })
   }))
   let closePromise
-  let exportPending
-  let exportUncertain = false
-  function settleExport(status) {
-    if (!exportPending) return
-    const { timer, resolve } = exportPending
-    exportPending = undefined
+  let actionPending
+  let actionUncertain = false
+  function settleAction(status) {
+    if (!actionPending) return
+    const { timer, resolve } = actionPending
+    actionPending = undefined
     clearTimeout(timer)
     resolve(status)
   }
 
-  function exportStaticSnapshot(filename) {
-    if (!exportDirectory || exportPending || exportUncertain || closePromise || childClosed || stderrlessFailure
-        || typeof filename !== 'string' || filename.length > 101) return Promise.resolve('failed')
+  function runAction(action, args, timeout) {
+    if (actionPending || actionUncertain || closePromise || childClosed || stderrlessFailure) {
+      return Promise.resolve('failed')
+    }
     const requestId = randomBytes(16).toString('hex')
     return new Promise(resolve => {
       const timer = setTimeout(() => {
-        exportUncertain = true
-        settleExport('unconfirmed')
-      }, 10000)
+        actionUncertain = true
+        settleAction('unconfirmed')
+      }, timeout)
       timer.unref()
-      exportPending = { requestId, timer, resolve }
+      actionPending = { requestId, timer, resolve, event: 'static-' + action }
       child.stdin.write(JSON.stringify({
-        command: 'export-static', request_id: requestId, launch_id: launchId, site_id: wireId(siteId), filename,
+        command: action + '-static', request_id: requestId, launch_id: launchId, site_id: wireId(siteId), ...args,
       }) + '\n', error => {
         if (error) {
-          exportUncertain = true
-          settleExport('unconfirmed')
+          actionUncertain = true
+          settleAction('unconfirmed')
         }
       })
     })
   }
+  const exportStaticSnapshot = filename => exportDirectory && typeof filename === 'string' && filename.length <= 101
+    ? runAction('export', { filename }, 10000) : Promise.resolve('failed')
+  const importStaticSnapshot = () => importSiteId ? runAction('import', {}, 30000) : Promise.resolve('failed')
   const close = () => closePromise ??= (async () => {
     child.stdin.end('{"command":"shutdown"}\n')
     const settled = await Promise.race([finished, pause(6500, null, { ref: false })])
@@ -189,17 +194,24 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               }
               exportDirectory = msg.export_directory
             }
+            if (msg.import_site_id !== undefined) {
+              if (!canonicalSite(msg.import_site_id) || choices.includes(msg.import_site_id)) {
+                throw new Error('Invalid approved Static import target')
+              }
+              importSiteId = msg.import_site_id
+            }
           }
-        } else if (msg?.event === 'static-export') {
-          if (exportPending && msg.request_id === exportPending.requestId
-              && ['saved', 'exists', 'failed'].includes(msg.status)) settleExport(msg.status)
-          else if (!exportUncertain) stderrlessFailure = true
+        } else if (['static-export', 'static-import'].includes(msg?.event)) {
+          const success = msg.event === 'static-export' ? 'saved' : 'imported'
+          if (actionPending && msg.event === actionPending.event && msg.request_id === actionPending.requestId
+              && [success, 'exists', 'failed'].includes(msg.status)) settleAction(msg.status)
+          else if (!actionUncertain) stderrlessFailure = true
         } else if (msg?.event === 'closed' && !closedEvent) closedEvent = true
         else stderrlessFailure = true
       } catch { stderrlessFailure = true }
     }
   })
-  child.once('exit', () => { stderrlessFailure = true; settleExport('unconfirmed') })
+  child.once('exit', () => { stderrlessFailure = true; settleAction('unconfirmed') })
   child.stdin.write(JSON.stringify({
     schema: 1, profile, ...selectionWire, session_token: token, launch_id: launchId,
   }) + '\n')
@@ -211,7 +223,8 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
           const baseUrl = await confirmCatalogReadiness({ port: announced, token, launchId, siteId, signal: deadline })
           if (!stderrlessFailure) return Object.freeze({
             baseUrl, launchId, siteId, token, siteChoices: Object.freeze([...siteChoices]),
-            ...(exportDirectory ? { exportDirectory, exportStaticSnapshot } : {}), close,
+            ...(exportDirectory ? { exportDirectory, exportStaticSnapshot } : {}),
+            ...(importSiteId ? { importSiteId, importStaticSnapshot } : {}), close,
           })
         } catch (error) {
           // Connection refusal may just be a not-yet-listening owned child.

@@ -15,6 +15,7 @@ import uvicorn
 from fastapi.responses import FileResponse
 from starlette.staticfiles import StaticFiles
 
+from netconsole.application.rail_transit.v2_static_catalog_import_approval import read_static_catalog_import_approval
 from netconsole.application.rail_transit.v2_static_catalog_publish import (
     open_static_export_destination, publish_static_catalog_export,
 )
@@ -102,6 +103,30 @@ def _export_command(message, *, destination, site_id, launch_id, capture, output
     return True
 
 
+def _import_command(message, *, approval, site_id, launch_id, apply, output):
+    """Accept only explicit owned import commands with no caller-selected file or target."""
+    if type(message) is not dict or message.get("command") != "import-static":
+        return False
+    request_id = message.get("request_id")
+    if type(request_id) is not str or not re.fullmatch("[0-9a-f]{32}", request_id):
+        return False
+    try:
+        if (
+            message.keys() != {"command", "request_id", "site_id", "launch_id"}
+            or approval is None or decode_id(message["site_id"]) != site_id
+            or message["launch_id"] != launch_id
+        ):
+            raise ValueError("Static import owner scope declined")
+        apply()
+        result = "imported"
+    except FileExistsError:
+        result = "exists"
+    except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
+        result = "failed"
+    _event(output, "static-import", request_id=request_id, status=result)
+    return True
+
+
 def serve_from_parent(control: TextIO, output: TextIO, *, app_owner=open_v2_persistent_catalog) -> int:
     """Read private parent input; never select an enrollment through argv or env."""
     failed = "startup-blocked"
@@ -166,7 +191,7 @@ def serve_from_parent(control: TextIO, output: TextIO, *, app_owner=open_v2_pers
             app = held.enter_context(app_owner(
                 enrollment, session_token=request["session_token"], launch_id=request["launch_id"],
             ))
-            export_destination = None
+            export_destination = import_approval = None
             if is_fixed:
                 from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
 
@@ -177,6 +202,13 @@ def serve_from_parent(control: TextIO, output: TextIO, *, app_owner=open_v2_pers
                 except (OSError, ValueError):
                     # Missing/invalid export-only authority cannot weaken or
                     # prevent the already approved read-only Catalog.
+                    pass
+                try:
+                    approved_import = read_static_catalog_import_approval(operator, receipt)
+                    if str(approved_import.target_site_id) not in site_choices:
+                        import_approval = approved_import
+                except (OSError, ValueError):
+                    # No independent approval does not affect read-only operation.
                     pass
             listener = held.enter_context(closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)))
             listener.bind(("127.0.0.1", 0))
@@ -190,13 +222,29 @@ def serve_from_parent(control: TextIO, output: TextIO, *, app_owner=open_v2_pers
                     raise ValueError("Static export owner is not ready")
                 return app.state.capture_static_snapshot()
 
+            def apply_import():
+                if not server.started or server.should_exit:
+                    raise ValueError("Static import owner is not ready")
+                current = read_static_catalog_import_approval(operator, receipt)
+                if current != import_approval:
+                    raise ValueError("Static import approval changed")
+                current.apply(receipt.root)
+
             def stop() -> None:
                 try:
-                    while _export_command(
-                        _read_control(control), destination=export_destination, site_id=site_id,
-                        launch_id=request["launch_id"], capture=capture, output=output,
-                    ):
-                        pass
+                    while True:
+                        command = _read_control(control)
+                        if not (
+                            _export_command(
+                                command, destination=export_destination, site_id=site_id,
+                                launch_id=request["launch_id"], capture=capture, output=output,
+                            )
+                            or _import_command(
+                                command, approval=import_approval, site_id=site_id,
+                                launch_id=request["launch_id"], apply=apply_import, output=output,
+                            )
+                        ):
+                            break
                 except (OSError, ValueError):
                     pass
                 finally:
@@ -206,6 +254,8 @@ def serve_from_parent(control: TextIO, output: TextIO, *, app_owner=open_v2_pers
                 {"site_id": str(site_id), "site_choices": site_choices} if is_fixed else {}
             ), **(
                 {"export_directory": str(export_destination.canonical_root)} if export_destination is not None else {}
+            ), **(
+                {"import_site_id": str(import_approval.target_site_id)} if import_approval is not None else {}
             ))
             Thread(target=stop, name="v2-catalog-owned-control", daemon=True).start()
             failed = "shutdown-unconfirmed"

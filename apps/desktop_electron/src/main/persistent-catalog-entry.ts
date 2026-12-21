@@ -2,6 +2,7 @@ import { app, BrowserWindow, dialog, ipcMain, Menu } from 'electron'
 import { existsSync, realpathSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { launchApprovedCatalog, type ApprovedCatalogActivation, type OwnedPersistentCatalog } from '../../scripts/persistent-catalog-launch.mjs'
+import { runStaticCatalogImport } from '../../scripts/persistent-catalog-import-action.mjs'
 import { runStaticCatalogExport } from '../../scripts/persistent-catalog-export-action.mjs'
 import { runCatalogSiteWindows } from '../../scripts/persistent-catalog-switch.mjs'
 import { installWindowSecurity, isTrustedRendererSender, secureWebPreferences } from './security'
@@ -77,40 +78,67 @@ async function presentPersistentCatalog(
   const closing = new Promise<void>(resolveClose => window.once('closed', resolveClose))
   const partition = window.webContents.session
   let nextSite: string | undefined
-  let exportPending: Promise<void> | undefined
+  let fileActionPending: Promise<void> | undefined
   const menu: Electron.MenuItemConstructorOptions[] = []
   const isCurrent = () => !window.isDestroyed() && !isStopping() && nextSite === undefined
+  const fileMenu: Electron.MenuItemConstructorOptions[] = []
   if (owned.exportDirectory && owned.exportStaticSnapshot) {
-    menu.push({
-      label: '文件',
-      submenu: [{
-        label: '导出基础资料快照',
-        click: () => {
-          if (exportPending || !isCurrent()) return
-          exportPending = (async () => {
-            const result = await runStaticCatalogExport({
-              owned, isCurrent,
-              choose: defaultPath => dialog.showSaveDialog(window, {
-                title: '导出基础资料快照',
-                defaultPath,
-                filters: [{ name: 'NetConsole V2 Static Snapshot', extensions: ['json'] }],
-                properties: ['dontAddToRecent'],
-              }),
-            }).catch(() => 'failed' as const)
-            if (!isCurrent() || result === 'cancelled' || result === 'unavailable') return
-            const messages = {
-              saved: '已保存当前局点的基础资料快照。',
-              exists: '目标文件已存在，没有覆盖。请另选文件名。',
-              outside: '只能保存到管理员预先批准的独立导出目录。',
-              failed: '未能导出基础资料快照。',
-              unconfirmed: '没有收到保存确认，请先检查已批准的导出目录，不要直接重试。',
-            }
-            await dialog.showMessageBox(window, { message: messages[result], type: result === 'saved' ? 'info' : 'warning' })
-          })().catch(() => undefined).finally(() => { exportPending = undefined })
-        },
-      }],
+    fileMenu.push({
+      label: '导出基础资料快照',
+      click: () => {
+        if (fileActionPending || !isCurrent()) return
+        fileActionPending = (async () => {
+          const result = await runStaticCatalogExport({
+            owned, isCurrent,
+            choose: defaultPath => dialog.showSaveDialog(window, {
+              title: '导出基础资料快照',
+              defaultPath,
+              filters: [{ name: 'NetConsole V2 Static Snapshot', extensions: ['json'] }],
+              properties: ['dontAddToRecent'],
+            }),
+          }).catch(() => 'failed' as const)
+          if (!isCurrent() || result === 'cancelled' || result === 'unavailable') return
+          const messages = {
+            saved: '已保存当前局点的基础资料快照。',
+            exists: '目标文件已存在，没有覆盖。请另选文件名。',
+            outside: '只能保存到管理员预先批准的独立导出目录。',
+            failed: '未能导出基础资料快照。',
+            unconfirmed: '没有收到保存确认，请先检查已批准的导出目录，不要直接重试。',
+          }
+          await dialog.showMessageBox(window, { message: messages[result], type: result === 'saved' ? 'info' : 'warning' })
+        })().catch(() => undefined).finally(() => { fileActionPending = undefined })
+      },
     })
   }
+  if (owned.importSiteId && owned.importStaticSnapshot) {
+    fileMenu.push({
+      label: '首次导入基础资料快照',
+      click: () => {
+        if (fileActionPending || !isCurrent()) return
+        fileActionPending = (async () => {
+          const result = await runStaticCatalogImport({
+            owned, isCurrent,
+            confirm: async siteId => (await dialog.showMessageBox(window, {
+              type: 'question', title: '首次导入基础资料快照',
+              message: `将已批准的基础资料快照导入新局点 ${siteId}？`,
+              detail: '不会覆盖任何现有局点，不会自动启用或切换到新局点。',
+              buttons: ['取消', '导入'], defaultId: 0, cancelId: 0, noLink: true,
+            })).response === 1,
+          }).catch(() => 'failed' as const)
+          if (!isCurrent() || result === 'cancelled' || result === 'unavailable') return
+          const messages = {
+            imported: '新局点基础资料已导入，仍需单独登记后才能打开。',
+            exists: '目标局点已存在或有未完成记录。没有覆盖，请先检查。',
+            failed: '未能导入基础资料快照。',
+            unconfirmed: '没有收到导入确认，请先检查目标局点，不要直接重试。',
+          }
+          await dialog.showMessageBox(window, { message: messages[result],
+            type: result === 'imported' ? 'info' : 'warning' })
+        })().catch(() => undefined).finally(() => { fileActionPending = undefined })
+      },
+    })
+  }
+  if (fileMenu.length) menu.push({ label: '文件', submenu: fileMenu })
   if (owned.siteChoices.length > 1) {
     menu.push({
       label: '局点',
@@ -118,7 +146,7 @@ async function presentPersistentCatalog(
         label: `局点 ${siteId}`,
         enabled: siteId !== owned.siteId,
         click: () => {
-          if (!exportPending && isCurrent()) {
+          if (!fileActionPending && isCurrent()) {
             nextSite = siteId
             window.close()
           }
@@ -152,7 +180,7 @@ async function presentPersistentCatalog(
     ipcMain.removeHandler(channel)
     if (!window.isDestroyed()) window.destroy()
     setWindow(undefined)
-    await exportPending
+    await fileActionPending
     await partition.clearStorageData()
     await partition.closeAllConnections()
   }

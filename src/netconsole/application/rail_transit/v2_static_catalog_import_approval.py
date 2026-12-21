@@ -1,0 +1,79 @@
+"""Read a fixed operator-side authorization for one initial Static import."""
+
+from contextlib import ExitStack
+from dataclasses import dataclass
+import json
+from pathlib import Path
+
+from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import (
+    IntegerPersistentAddSitePin,
+    IntegerPersistentBootstrapPin,
+)
+from netconsole.application.rail_transit.v2_static_catalog_import import import_approved_static_snapshot
+from netconsole.core.v2_integer_identity import decode_id
+from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt, _canonical_absolute, _hex
+from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
+
+_RECEIPT = "catalog-static-import.json"
+_FIELDS = {
+    "kind", "schema", "primary_site_id", "primary_ready_marker_sha256", "candidate_site_id",
+    "static_snapshot_sha256", "inbox", "inbox_volume_id", "inbox_file_id",
+}
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovedStaticCatalogImport:
+    plan: IntegerPersistentAddSitePin
+    inbox: Path
+    volume_id: str
+    file_id: str
+
+    @property
+    def target_site_id(self) -> int:
+        return self.plan.candidate.site_id_int
+
+    def apply(self, data_root: Path) -> None:
+        import_approved_static_snapshot(
+            data_root, self.plan, inbox=self.inbox, inbox_volume_id=self.volume_id,
+            inbox_file_id=self.file_id, filename="Static.json",
+        )
+
+
+def read_static_catalog_import_approval(
+    operator: Path, primary: ApprovedCatalogReceipt,
+) -> ApprovedStaticCatalogImport:
+    if primary.primary_site_id is not None:
+        raise ValueError("Static import requires the approved primary Catalog")
+    with pin_operator_private_windows_profile(operator) as control, ExitStack() as held:
+        handle, identity = control.api.open_checked(
+            control.canonical_root / _RECEIPT, held, directory=False, read_control=True, snapshot_reader=True,
+        )
+        control.acl.check(handle, protected=False)
+        if f"{int(identity.volume):016x}" != control.volume_id:
+            raise ValueError("Static import receipt crossed authority volume")
+        raw = control.api.read_snapshot(handle, control.api.snapshot_length(handle, 4096))
+    record = json.loads(raw.decode("utf-8"))
+    if (
+        type(record) is not dict or record.keys() != _FIELDS
+        or record["kind"] != "netconsole-v2-static-import-approval"
+        or type(record["schema"]) is not int or record["schema"] != 1
+        or json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8") != raw
+        or decode_id(record["primary_site_id"]) != primary.site_id
+        or record["primary_ready_marker_sha256"] != primary.ready_marker_sha256
+        or type(record["inbox"]) is not str
+        or not _hex(record["inbox_volume_id"], 16) or not _hex(record["inbox_file_id"], 32)
+    ):
+        raise ValueError("invalid protected Static import receipt")
+    inbox = Path(record["inbox"])
+    if str(inbox) != record["inbox"] or not _canonical_absolute(inbox) or any(
+        inbox.is_relative_to(other) or other.is_relative_to(inbox) for other in (control.canonical_root, primary.root)
+    ):
+        raise ValueError("Static import inbox must be separate from operator control and DATA")
+    source = IntegerPersistentBootstrapPin(
+        primary.root_volume_id, primary.root_file_id, primary.site_id, primary.static_snapshot_sha256,
+    )
+    candidate = IntegerPersistentBootstrapPin(
+        primary.root_volume_id, primary.root_file_id, record["candidate_site_id"], record["static_snapshot_sha256"],
+    )
+    plan = IntegerPersistentAddSitePin(source, candidate, primary.ready_marker_sha256)
+    return ApprovedStaticCatalogImport(plan, inbox, record["inbox_volume_id"], record["inbox_file_id"])
