@@ -58,20 +58,24 @@ class ApprovedCatalogReceipt:
     site_schema: int
     static_snapshot_sha256: str
     ready_marker_sha256: str
+    primary_site_id: int | None = None
+    primary_ready_marker_sha256: str | None = None
 
 
 def _parse(
     raw: bytes, location: TrustedCatalogReceiptLocation, expected_site_id: int, expected_site_schema: int,
+    *, additive: bool = False,
 ) -> ApprovedCatalogReceipt:
     if not 1 <= len(raw) <= _MAX_BYTES:
         raise ValueError("operator Catalog receipt size rejected")
     value = json.loads(raw.decode("utf-8"))
 
+    primary_fields = {"primary_site_id", "primary_ready_marker_sha256"} if additive else set()
     if (
-        type(value) is not dict or value.keys() != _KEYS
+        type(value) is not dict or value.keys() != _KEYS | primary_fields
         or json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8") != raw
         or value["kind"] != "netconsole-v2-catalog-enrollment" or value["state"] != "READY"
-        or type(value["schema"]) is not int or value["schema"] != 1
+        or type(value["schema"]) is not int or value["schema"] != (2 if additive else 1)
         or type(value["site_schema"]) is not int or value["site_schema"] != expected_site_schema
         or decode_id(value["site_id"]) != expected_site_id
         or not _hex(value["root_volume_id"], 16) or not _hex(value["root_file_id"], 32)
@@ -92,9 +96,17 @@ def _parse(
     ):
         raise ValueError("Catalog operational root must be separate from operator control")
 
+    primary_site_id = decode_id(value["primary_site_id"]) if additive else None
+    primary_digest = value["primary_ready_marker_sha256"] if additive else None
+    if additive and (
+        primary_site_id == expected_site_id or not _hex(primary_digest, 64)
+        or primary_digest == value["ready_marker_sha256"]
+    ):
+        raise ValueError("additive Catalog receipt requires a distinct independently approved primary anchor")
+
     return ApprovedCatalogReceipt(
         root, value["root_volume_id"], value["root_file_id"], expected_site_id, expected_site_schema,
-        value["static_snapshot_sha256"], value["ready_marker_sha256"],
+        value["static_snapshot_sha256"], value["ready_marker_sha256"], primary_site_id, primary_digest,
     )
 
 
@@ -114,6 +126,7 @@ def _protected_profile(directory: Path):
 
 def read_approved_catalog_receipt(
     location: TrustedCatalogReceiptLocation, *, expected_site_id: int, expected_site_schema: int,
+    additive: bool = False,
 ) -> ApprovedCatalogReceipt:
     """Read the exact operator receipt under its independently pinned physical identity."""
     require_id(expected_site_id)
@@ -130,13 +143,14 @@ def read_approved_catalog_receipt(
         if f"{int(receipt_id.volume):016x}" != identity.volume_id:
             raise ValueError("operator Catalog receipt crossed its approved volume")
         raw = api.read_snapshot(handle, api.snapshot_length(handle, _MAX_BYTES))
-        return _parse(raw, location, expected_site_id, expected_site_schema)
+        return _parse(raw, location, expected_site_id, expected_site_schema, additive=additive)
 
 
 @dataclass(frozen=True, slots=True)
 class ApprovedCatalogSelection:
     location: TrustedCatalogReceiptLocation
     site_id: int
+    additive: bool = False
 
 
 def read_fixed_catalog_selection(operator_directory: Path) -> ApprovedCatalogSelection:
@@ -163,12 +177,16 @@ def read_fixed_catalog_selection(operator_directory: Path) -> ApprovedCatalogSel
             type(value) is not dict or value.keys() != {"kind", "schema", "site_id", "volume_id", "file_id"}
             or json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8") != raw
             or value["kind"] != "netconsole-v2-catalog-selection" or type(value["schema"]) is not int
-            or value["schema"] != 1 or (value["volume_id"], value["file_id"]) == (
+            or value["schema"] not in {1, 2} or (value["volume_id"], value["file_id"]) == (
                 authority.volume_id, authority.file_id,
             )
         ):
             raise ValueError("Catalog selection does not independently pin the control directory")
+        site_id = decode_id(value["site_id"])
+        additive = value["schema"] == 2
+        dirname = f"catalog-control-{site_id}" if additive else "catalog-control"
         return ApprovedCatalogSelection(
-            TrustedCatalogReceiptLocation(operator_directory / "catalog-control", value["volume_id"], value["file_id"]),
-            decode_id(value["site_id"]),
+            TrustedCatalogReceiptLocation(operator_directory / dirname, value["volume_id"], value["file_id"]),
+            site_id,
+            additive,
         )
