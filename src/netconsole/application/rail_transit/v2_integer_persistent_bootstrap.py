@@ -1,0 +1,364 @@
+"""One-use, operator-controlled construction of a fresh persistent integer V2 site."""
+
+from __future__ import annotations
+
+import ctypes
+import hashlib
+import json
+import os
+import re
+import sqlite3
+import uuid
+from contextlib import ExitStack, closing, contextmanager
+from ctypes import wintypes
+from dataclasses import dataclass
+from pathlib import Path
+
+from netconsole.core.runtime_environment import runtime_mode
+from netconsole.core.runtime_mode import RuntimeMode
+from netconsole.core.test_storage import safe_path
+from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
+from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
+from netconsole.repositories import v2_integer_foundation as foundation
+from netconsole.storage.v2_persistent_bootstrap import HeldPrivateWindowsDirectory, pin_persistent_windows_root
+
+PERSISTENT_MARKER_NAME = ".netconsole-v2-persistent"
+PERSISTENT_MARKER_KIND = "netconsole-v2-persistent"
+PERSISTENT_MARKER_SCHEMA = 1
+PERSISTENT_MARKER_PROFILE = "integer-v2"
+_MARKER_READ_LIMIT = 64 * 1024
+_MOVEFILE_WRITE_THROUGH = 0x00000008
+_HEX16 = re.compile(r"[0-9a-f]{16}")
+_HEX32 = re.compile(r"[0-9a-f]{32}")
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+
+
+@dataclass(frozen=True, slots=True)
+class IntegerPersistentBootstrapPin:
+    """Independent root/site approval; the marker never supplies this pin."""
+
+    root_volume_id: str
+    root_file_id: str
+    site_id: int | str
+    static_snapshot_sha256: str
+
+    def __post_init__(self) -> None:
+        if type(self.root_volume_id) is not str or not _HEX16.fullmatch(self.root_volume_id):
+            raise ValueError("persistent root volume pin must be lowercase 16-hex")
+        if type(self.root_file_id) is not str or not _HEX32.fullmatch(self.root_file_id):
+            raise ValueError("persistent root file pin must be lowercase 32-hex")
+        if type(self.static_snapshot_sha256) is not str or not _HEX64.fullmatch(self.static_snapshot_sha256):
+            raise ValueError("independent Static snapshot digest is required")
+        object.__setattr__(self, "site_id", encode_id(decode_id(self.site_id)))
+
+    @property
+    def site_id_int(self) -> int:
+        return require_id(decode_id(self.site_id))
+
+
+@dataclass(frozen=True, slots=True)
+class IntegerPersistentBootstrapResult:
+    site_id: int
+    site_directory: Path
+    marker: Path
+    root_volume_id: str
+    root_file_id: str
+    site_schema: int
+    static_snapshot_sha256: str
+    ready_marker_sha256: str
+
+
+class IntegerPersistentBootstrapOperator:
+    """Construct exactly one fresh persistent site after explicit native admission."""
+
+    def __init__(self, root: Path, pin: IntegerPersistentBootstrapPin, static_snapshot: bytes) -> None:
+        if not isinstance(root, Path) or type(pin) is not IntegerPersistentBootstrapPin:
+            raise ValueError("an explicit persistent root and independent bootstrap pin are required")
+        if type(static_snapshot) is not bytes:
+            raise ValueError("canonical Static snapshot bytes are required")
+        self._root = root
+        self._pin = pin
+        self._static_snapshot = static_snapshot
+        self._used = False
+
+    def construct(self) -> IntegerPersistentBootstrapResult:
+        if self._used:
+            raise RuntimeError("persistent V2 bootstrap operator is one-use")
+        self._used = True
+        self._reject_test_promotion()
+        site_id = self._pin.site_id_int
+        if hashlib.sha256(self._static_snapshot).hexdigest() != self._pin.static_snapshot_sha256:
+            raise ValueError("Static snapshot does not match the independently approved digest")
+        snapshot = preflight_static_snapshot(self._static_snapshot, expected_site_id=site_id)
+        with _open_persistent_root(self._root, self._pin) as admission:
+            root = admission.canonical_root
+            root_marker = root / PERSISTENT_MARKER_NAME
+            target = root / str(site_id)
+            marker_bytes = _marker_bytes(self._pin, state="INCOMPLETE")
+            _require_fresh_root(root, root_marker, target)
+            with ExitStack() as marker_held:
+                marker_handle = None
+                marker_identity = None
+                marker_reserved = False
+                try:
+                    marker_handle, marker_identity = _reserve_incomplete_marker(
+                        admission, marker_bytes, marker_held,
+                    )
+                    marker_reserved = True
+                    stage = _new_stage(root, site_id)
+                    _verify_staging_directory(admission, stage)
+                    foundation._build_integer_site(stage, site_id, snapshot=snapshot)
+                    _verify_built_site(stage, site_id)
+                    _verify_staging_directory(admission, stage)
+                    _rename_no_replace(stage, target)
+                    _verify_published_site(admission, target, site_id)
+                    ready_bytes = _marker_bytes(self._pin, state="READY")
+                    _write_marker_handle(marker_handle, ready_bytes)
+                    # Windows sharing is symmetric: close the exclusive writer before reopening read-only.
+                    marker_held.close()
+                    marker_handle = None
+                    reopened = _reopen_marker_bytes(admission, root_marker, marker_identity, ready_bytes)
+                    ready_marker_sha256 = hashlib.sha256(reopened).hexdigest()
+                    return IntegerPersistentBootstrapResult(
+                        site_id=site_id,
+                        site_directory=target,
+                        marker=root_marker,
+                        root_volume_id=admission.volume_id,
+                        root_file_id=admission.file_id,
+                        site_schema=foundation._SCHEMA_VERSION,
+                        static_snapshot_sha256=self._pin.static_snapshot_sha256,
+                        ready_marker_sha256=ready_marker_sha256,
+                    )
+                except BaseException:
+                    if marker_reserved:
+                        if marker_handle is not None:
+                            _write_marker_handle(marker_handle, marker_bytes)
+                        else:
+                            _restore_incomplete_marker(admission, root_marker, marker_identity, marker_bytes)
+                    raise
+
+    @staticmethod
+    def _reject_test_promotion() -> None:
+        if runtime_mode() is RuntimeMode.TEST or os.environ.get("NETCONSOLE_DEV_REAL_DATA") == "1":
+            raise ValueError("persistent V2 bootstrap cannot promote TEST or real-data fixture state")
+
+
+@contextmanager
+def _open_persistent_root(root: Path, pin: IntegerPersistentBootstrapPin):
+    with pin_persistent_windows_root(root) as admission:
+        if (admission.volume_id, admission.file_id) != (pin.root_volume_id, pin.root_file_id):
+            raise ValueError("persistent root native identity does not match the independent pin")
+        yield admission
+
+
+def _require_fresh_root(root: Path, marker: Path, target: Path) -> None:
+    if marker.exists() or marker.is_symlink():
+        raise FileExistsError("persistent root marker already exists")
+    if target.exists() or target.is_symlink():
+        raise FileExistsError("persistent V2 site already exists")
+    try:
+        next(root.iterdir())
+    except StopIteration:
+        return
+    raise FileExistsError("persistent V2 root is not an empty fresh root")
+
+
+def _reserve_incomplete_marker(
+    admission: HeldPrivateWindowsDirectory, marker_bytes: bytes, marker_held: ExitStack,
+) -> tuple[int, object]:
+    marker = admission.canonical_root / PERSISTENT_MARKER_NAME
+    _write_exclusive(marker, marker_bytes)
+    entries = tuple(admission.canonical_root.iterdir())
+    if {entry.name for entry in entries} != {PERSISTENT_MARKER_NAME}:
+        raise FileExistsError("persistent root changed after exclusive marker reservation")
+    handle, identity = admission.api.open_checked(
+        marker, marker_held, directory=False, read_control=True, raw_writer=True,
+    )
+    admission.acl.check(handle, protected=False)
+    if int(identity.volume) != int(admission.volume_id, 16):
+        raise ValueError("persistent marker crossed the pinned root volume")
+    if admission.api.read_snapshot(handle, admission.api.snapshot_length(handle, _MARKER_READ_LIMIT)) != marker_bytes:
+        raise ValueError("persistent marker bytes changed during admission")
+    return handle, identity
+
+
+def _reopen_marker_bytes(
+    admission: HeldPrivateWindowsDirectory, marker: Path, expected_identity: object, expected: bytes,
+) -> bytes:
+    with ExitStack() as held:
+        handle, identity = admission.api.open_checked(
+            marker, held, directory=False, read_control=True, snapshot_reader=True,
+        )
+        admission.acl.check(handle, protected=False)
+        if (
+            int(identity.volume) != int(admission.volume_id, 16)
+            or bytes(identity.file_id) != bytes(expected_identity.file_id)
+        ):
+            raise ValueError("persistent marker identity changed while reopening")
+        data = admission.api.read_snapshot(handle, admission.api.snapshot_length(handle, _MARKER_READ_LIMIT))
+        if data != expected:
+            raise ValueError("persistent marker bytes changed while reopening")
+        return data
+
+
+def _require_absent(path: Path) -> None:
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        return
+    raise FileExistsError(f"persistent V2 target already exists: {path.name}")
+
+
+def _new_stage(root: Path, site_id: int) -> Path:
+    for _ in range(16):
+        stage = root / f".{site_id}.netconsole-v2-persistent-{uuid.uuid4().hex}"
+        try:
+            stage.mkdir()
+        except FileExistsError:
+            continue
+        return stage
+    raise FileExistsError("could not reserve a unique persistent V2 stage")
+
+
+def _verify_staging_directory(admission: HeldPrivateWindowsDirectory, folder: Path) -> None:
+    safe_path(folder)
+    with ExitStack() as held:
+        handle, identity = admission.api.open_checked(folder, held, directory=True, read_control=True)
+        admission.acl.check(handle, protected=False)
+        if int(identity.volume) != int(admission.volume_id, 16):
+            raise ValueError("persistent staging directory crossed the pinned root volume")
+
+
+def _rename_no_replace(source: Path, target: Path) -> None:
+    if os.name != "nt":
+        raise ValueError("persistent V2 publication requires Windows native rename")
+    _require_absent(target)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    move = kernel.MoveFileExW
+    move.argtypes = [wintypes.LPCWSTR, wintypes.LPCWSTR, wintypes.DWORD]
+    move.restype = wintypes.BOOL
+    if not move(str(source), str(target), _MOVEFILE_WRITE_THROUGH):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _verify_published_site(admission: HeldPrivateWindowsDirectory, folder: Path, site_id: int) -> None:
+    safe_path(folder)
+    handle, identity = admission.api.open_checked(
+        folder, admission.held, directory=True, read_control=True,
+    )
+    admission.acl.check(handle, protected=False)
+    if int(identity.volume) != int(admission.volume_id, 16):
+        raise ValueError("published V2 site crossed the pinned root volume")
+    _verify_built_site(folder, site_id)
+
+
+def _marker_bytes(pin: IntegerPersistentBootstrapPin, *, state: str) -> bytes:
+    if state not in {"INCOMPLETE", "READY"}:
+        raise ValueError("invalid persistent V2 marker state")
+    payload = {
+        "kind": PERSISTENT_MARKER_KIND,
+        "schema": PERSISTENT_MARKER_SCHEMA,
+        "profile": PERSISTENT_MARKER_PROFILE,
+        "state": state,
+        "root_volume_id": pin.root_volume_id,
+        "root_file_id": pin.root_file_id,
+        "site_id": pin.site_id,
+        "site_schema": foundation._SCHEMA_VERSION,
+        "static_snapshot_sha256": pin.static_snapshot_sha256,
+    }
+    return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def _write_exclusive(path: Path, data: bytes) -> None:
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(path, flags, 0o600)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            fd = -1
+            handle.write(data)
+            handle.flush()
+            os.fsync(handle.fileno())
+    finally:
+        if fd != -1:
+            os.close(fd)
+
+
+def _write_marker_handle(handle: int, data: bytes) -> None:
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    set_pointer = kernel.SetFilePointerEx
+    set_pointer.argtypes = [wintypes.HANDLE, ctypes.c_longlong, ctypes.POINTER(ctypes.c_longlong), wintypes.DWORD]
+    set_pointer.restype = wintypes.BOOL
+    set_end = kernel.SetEndOfFile
+    set_end.argtypes = [wintypes.HANDLE]
+    set_end.restype = wintypes.BOOL
+    write = kernel.WriteFile
+    write.argtypes = [
+        wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID,
+    ]
+    write.restype = wintypes.BOOL
+    flush = kernel.FlushFileBuffers
+    flush.argtypes = [wintypes.HANDLE]
+    flush.restype = wintypes.BOOL
+
+    position = ctypes.c_longlong()
+    if not set_pointer(handle, 0, ctypes.byref(position), 0) or not set_end(handle):
+        raise ctypes.WinError(ctypes.get_last_error())
+    buffer = ctypes.create_string_buffer(data)
+    offset = 0
+    while offset < len(data):
+        written = wintypes.DWORD()
+        if not write(handle, ctypes.byref(buffer, offset), len(data) - offset, ctypes.byref(written), None):
+            raise ctypes.WinError(ctypes.get_last_error())
+        if written.value <= 0:
+            raise OSError("Windows marker write made no progress")
+        offset += written.value
+    if not flush(handle):
+        raise ctypes.WinError(ctypes.get_last_error())
+
+
+def _restore_incomplete_marker(
+    admission: HeldPrivateWindowsDirectory, marker: Path, expected_identity: object, data: bytes,
+) -> None:
+    with ExitStack() as held:
+        handle, identity = admission.api.open_checked(
+            marker, held, directory=False, read_control=True, raw_writer=True,
+        )
+        admission.acl.check(handle, protected=False)
+        if (
+            int(identity.volume) != int(admission.volume_id, 16)
+            or bytes(identity.file_id) != bytes(expected_identity.file_id)
+        ):
+            raise ValueError("persistent marker identity changed while preserving INCOMPLETE evidence")
+        _write_marker_handle(handle, data)
+
+
+def _verify_built_site(folder: Path, site_id: int) -> None:
+    safe_path(folder)
+    expected = {*(f"{domain}.sqlite3" for domain in foundation._STORES), *foundation._DATA_LAYERS, "ready"}
+    entries = tuple(folder.iterdir())
+    if {entry.name for entry in entries} != expected:
+        raise ValueError("persistent V2 stage has an unexpected foundation inventory")
+    for entry in entries:
+        safe_path(entry)
+        if entry.name in foundation._DATA_LAYERS:
+            if not entry.is_dir():
+                raise ValueError("persistent V2 foundation layer is not a directory")
+        elif not entry.is_file():
+            raise ValueError("persistent V2 foundation file is not a regular file")
+    for domain in foundation._STORES:
+        path = folder / f"{domain}.sqlite3"
+        safe_path(path)
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as connection:
+            if connection.execute("SELECT site_id,domain,version FROM site_meta").fetchall() != [
+                (site_id, domain, foundation._SCHEMA_VERSION)
+            ] or connection.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
+                raise ValueError("persistent V2 stage failed its foundation verification")
+
+
+__all__ = [
+    "PERSISTENT_MARKER_NAME",
+    "IntegerPersistentBootstrapOperator",
+    "IntegerPersistentBootstrapPin",
+    "IntegerPersistentBootstrapResult",
+]
