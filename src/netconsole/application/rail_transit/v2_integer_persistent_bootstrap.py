@@ -1,4 +1,4 @@
-"""One-use, operator-controlled construction of a fresh persistent integer V2 site."""
+"""One-use, operator-controlled construction of persistent integer V2 sites."""
 
 from __future__ import annotations
 
@@ -26,6 +26,7 @@ PERSISTENT_MARKER_NAME = ".netconsole-v2-persistent"
 PERSISTENT_MARKER_KIND = "netconsole-v2-persistent"
 PERSISTENT_MARKER_SCHEMA = 1
 PERSISTENT_MARKER_PROFILE = "integer-v2"
+PERSISTENT_ADD_SITE_MARKER_NAME = ".netconsole-v2-site-ready"
 _MARKER_READ_LIMIT = 64 * 1024
 _MOVEFILE_WRITE_THROUGH = 0x00000008
 _HEX16 = re.compile(r"[0-9a-f]{16}")
@@ -141,6 +142,135 @@ class IntegerPersistentBootstrapOperator:
     def _reject_test_promotion() -> None:
         if runtime_mode() is RuntimeMode.TEST or os.environ.get("NETCONSOLE_DEV_REAL_DATA") == "1":
             raise ValueError("persistent V2 bootstrap cannot promote TEST or real-data fixture state")
+
+
+@dataclass(frozen=True, slots=True)
+class IntegerPersistentAddSitePin:
+    """Out-of-band primary authorization and the separate new Static import pin."""
+
+    primary: IntegerPersistentBootstrapPin
+    candidate: IntegerPersistentBootstrapPin
+    primary_ready_marker_sha256: str
+
+    def __post_init__(self) -> None:
+        if type(self.primary) is not IntegerPersistentBootstrapPin or type(self.candidate) is not IntegerPersistentBootstrapPin:
+            raise ValueError("independently approved primary and candidate site pins are required")
+        if (
+            (self.primary.root_volume_id, self.primary.root_file_id)
+            != (self.candidate.root_volume_id, self.candidate.root_file_id)
+            or self.primary.site_id_int == self.candidate.site_id_int
+        ):
+            raise ValueError("additive V2 site must be distinct and use the approved primary root")
+        digest = self.primary_ready_marker_sha256
+        if type(digest) is not str or not _HEX64.fullmatch(digest):
+            raise ValueError("independent primary READY marker digest is required")
+
+
+class IntegerPersistentAddSiteOperator:
+    """Publish a complete separate site without writing the original root READY marker."""
+
+    def __init__(self, root: Path, pin: IntegerPersistentAddSitePin, static_snapshot: bytes) -> None:
+        if not isinstance(root, Path) or type(pin) is not IntegerPersistentAddSitePin:
+            raise ValueError("explicit DATA root and independent additive site pin are required")
+        if type(static_snapshot) is not bytes:
+            raise ValueError("canonical candidate Static snapshot bytes are required")
+        self._root = root
+        self._pin = pin
+        self._snapshot = static_snapshot
+        self._used = False
+
+    def construct(self) -> IntegerPersistentBootstrapResult:
+        if self._used:
+            raise RuntimeError("persistent V2 additive site operator is one-use")
+        self._used = True
+        IntegerPersistentBootstrapOperator._reject_test_promotion()
+        candidate = self._pin.candidate
+        site_id = candidate.site_id_int
+        if hashlib.sha256(self._snapshot).hexdigest() != candidate.static_snapshot_sha256:
+            raise ValueError("candidate Static snapshot does not match the independently approved digest")
+        snapshot = preflight_static_snapshot(self._snapshot, expected_site_id=site_id)
+        if not snapshot.records.get("site_profile"):
+            raise ValueError("additive V2 site requires a verified Static site profile")
+        primary_bytes = _marker_bytes(self._pin.primary, state="READY")
+        if hashlib.sha256(primary_bytes).hexdigest() != self._pin.primary_ready_marker_sha256:
+            raise ValueError("primary READY bytes do not match the independently approved digest")
+        with _open_persistent_root(self._root, candidate) as admission, ExitStack() as held:
+            root = admission.canonical_root
+            primary_directory = root / str(self._pin.primary.site_id_int)
+            target = root / str(site_id)
+            _read_additive_receipt(admission, root / PERSISTENT_MARKER_NAME, held, primary_bytes)
+            _pin_additive_directory(admission, primary_directory, held)
+            _read_additive_receipt(admission, primary_directory / "ready", held, b"")
+            _require_absent(target)
+            stage_prefix = f".{site_id}.netconsole-v2-persistent-"
+            if any(entry.name.startswith(stage_prefix) for entry in root.iterdir()):
+                raise FileExistsError("unfinished additive site staging evidence requires independent review")
+            stage = _new_stage(root, site_id)
+            _verify_staging_directory(admission, stage)
+            foundation._build_integer_site(stage, site_id, snapshot=snapshot)
+            # The verified folder has the exact four stores and layers. Only
+            # this complete private stage ever receives a site admission receipt.
+            _verify_built_site(stage, site_id)
+            ready_bytes = _additive_ready_bytes(self._pin)
+            marker = stage / PERSISTENT_ADD_SITE_MARKER_NAME
+            _write_exclusive(marker, ready_bytes)
+            with ExitStack() as stage_held:
+                stage_identity = _pin_additive_directory(admission, stage, stage_held)
+                marker_identity = _read_additive_receipt(admission, marker, stage_held, ready_bytes)
+            # No-delete stage handles are released for the atomic same-root
+            # move, while the DATA root and primary receipts remain pinned.
+            _rename_no_replace(stage, target)
+            target_identity = _pin_additive_directory(admission, target, held)
+            if bytes(target_identity.file_id) != bytes(stage_identity.file_id):
+                raise ValueError("published additive V2 site directory identity changed")
+            marker = target / PERSISTENT_ADD_SITE_MARKER_NAME
+            published_identity = _read_additive_receipt(admission, marker, held, ready_bytes)
+            if bytes(published_identity.file_id) != bytes(marker_identity.file_id):
+                raise ValueError("published additive V2 site receipt identity changed")
+            # Do not mutate an operator enrollment here. Only independently
+            # enrolling the returned pin can make the new site launchable.
+            return IntegerPersistentBootstrapResult(
+                site_id=site_id,
+                site_directory=target,
+                marker=marker,
+                root_volume_id=admission.volume_id,
+                root_file_id=admission.file_id,
+                site_schema=foundation._SCHEMA_VERSION,
+                static_snapshot_sha256=candidate.static_snapshot_sha256,
+                ready_marker_sha256=hashlib.sha256(ready_bytes).hexdigest(),
+            )
+
+
+def _additive_ready_bytes(pin: IntegerPersistentAddSitePin) -> bytes:
+    ready = json.loads(_marker_bytes(pin.candidate, state="READY"))
+    ready["kind"] = "netconsole-v2-site-ready"
+    ready["primary_ready_marker_sha256"] = pin.primary_ready_marker_sha256
+    return json.dumps(ready, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def _pin_additive_directory(admission: HeldPrivateWindowsDirectory, directory: Path, held: ExitStack):
+    safe_path(directory)
+    handle, identity = admission.api.open_checked(directory, held, directory=True, read_control=True)
+    admission.acl.check(handle, protected=False)
+    if int(identity.volume) != int(admission.volume_id, 16):
+        raise ValueError("additive V2 directory crossed the approved DATA volume")
+    return identity
+
+
+def _read_additive_receipt(
+    admission: HeldPrivateWindowsDirectory, marker: Path, held: ExitStack, expected: bytes,
+):
+    safe_path(marker)
+    handle, identity = admission.api.open_checked(
+        marker, held, directory=False, read_control=True, snapshot_reader=True,
+    )
+    admission.acl.check(handle, protected=False)
+    if int(identity.volume) != int(admission.volume_id, 16):
+        raise ValueError("additive V2 marker crossed the approved DATA volume")
+    raw = admission.api.read_snapshot(handle, admission.api.snapshot_length(handle, _MARKER_READ_LIMIT))
+    if raw != expected:
+        raise ValueError("approved additive V2 marker bytes differ")
+    return identity
 
 
 @contextmanager
@@ -358,6 +488,9 @@ def _verify_built_site(folder: Path, site_id: int) -> None:
 
 __all__ = [
     "PERSISTENT_MARKER_NAME",
+    "PERSISTENT_ADD_SITE_MARKER_NAME",
+    "IntegerPersistentAddSiteOperator",
+    "IntegerPersistentAddSitePin",
     "IntegerPersistentBootstrapOperator",
     "IntegerPersistentBootstrapPin",
     "IntegerPersistentBootstrapResult",
