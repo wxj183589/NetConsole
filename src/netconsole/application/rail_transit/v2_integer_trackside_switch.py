@@ -26,6 +26,10 @@ from netconsole.core.v2_identity_contract import CaptureFormat, StreamKey, Targe
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.parsers.h3c.lldp_parser import _is_interface, parse_lldp_neighbors
 from netconsole.repositories.v2_integer_foundation import IntegerSite
+from netconsole.repositories.v2_integer_switch_lldp_test import (
+    begin_switch_lldp_run,
+    finish_switch_lldp_run,
+)
 from netconsole.services.switch_lldp_v2 import LLDP_CAPTURE_BYTES, LLDP_SELECTORS
 from netconsole.storage.v2_collection_file_raw import FileReceiptSink
 
@@ -127,6 +131,7 @@ class IntegerTracksideSwitchRun:
     neighbors: tuple[dict[str, object | None], ...] | None
     status: str
     failure_code: str | None
+    run_id: int
 
     @property
     def raw_persisted(self) -> int:
@@ -134,7 +139,7 @@ class IntegerTracksideSwitchRun:
 
     @property
     def current_published(self) -> bool:
-        """Whether the returned normalized value is safe to replace current with."""
+        """Whether the owner committed this run as current in the TEST result ledger."""
         return self.neighbors is not None and self.status == "SUCCESS"
 
 
@@ -230,7 +235,8 @@ class IntegerTracksideSwitchOwner:
         self._used = False
 
     def stop(self) -> None:
-        self._stop.set()
+        with self._lock:
+            self._stop.set()
 
     def collect(self) -> IntegerTracksideSwitchRun:
         with self._lock:
@@ -246,6 +252,11 @@ class IntegerTracksideSwitchOwner:
 
         target = resolve_integer_trackside_switch_target(self._site, self._request)
         stream = _stream(target)
+        run_id = begin_switch_lldp_run(
+            self._site, device_id=target.device_id, address_id=target.address_id,
+            source_id=target.source_id, generation_id=target.generation_id,
+            local_device_id=target.local_device_id, raw_session=stream.session_id,
+        )
         sink = _raw_sink(self._capture_root, stream)
         sink.register_source_descriptor(
             {
@@ -302,17 +313,31 @@ class IntegerTracksideSwitchOwner:
             and progress.failed == 0
             and progress.last_issue is None
         )
+        failure = None if success else (
+            progress.last_issue.value
+            if isinstance(progress.last_issue, CollectionIssue)
+            else "PROJECT_FAILED"
+        )
+        # Serialize stop vs. publication for this one owner. Other owners and
+        # processes are ordered by the Dynamic SQLite transaction, not this lock.
+        with self._lock:
+            if self._stop.is_set():
+                failure = "CANCELLED"
+            neighbors = tuple(current) if current is not None and failure is None else None
+            completion = finish_switch_lldp_run(
+                self._site, run_id, neighbors=neighbors,
+                raw_persisted=progress.persisted, failure_code=failure,
+            )
+        if completion == "STALE":
+            failure = "SUPERSEDED_RUN"
         return IntegerTracksideSwitchRun(
             target=target,
             stream=stream,
             progress=progress,
-            neighbors=None if current is None else tuple(current),
-            status="SUCCESS" if success else "FAILED",
-            failure_code=None if success else (
-                progress.last_issue.value
-                if isinstance(progress.last_issue, CollectionIssue)
-                else "PROJECT_FAILED"
-            ),
+            neighbors=neighbors if completion == "PUBLISHED" else None,
+            status="SUCCESS" if completion == "PUBLISHED" else completion,
+            failure_code=failure,
+            run_id=run_id,
         )
 
 

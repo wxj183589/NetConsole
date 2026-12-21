@@ -2,11 +2,16 @@
 
 from __future__ import annotations
 
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 import ctypes
+from dataclasses import replace
 import os
 from ctypes import wintypes
 from pathlib import Path
+import sqlite3
 from tempfile import TemporaryDirectory
+from threading import Event
 
 import pytest
 
@@ -19,6 +24,7 @@ from netconsole.core.runtime_environment import repository_workspace_root
 from netconsole.core.v2_identity_contract import ObservationKey
 from netconsole.core.v2_integer_identity import SourceDeviceKey
 from netconsole.repositories import v2_integer_foundation as foundation
+from netconsole.repositories.v2_integer_switch_lldp_test import read_switch_lldp_current
 from netconsole.storage import v2_windows_capture_probe as windows_probe
 from netconsole.storage.v2_collection_file_raw import FileReceiptSink
 
@@ -231,9 +237,8 @@ def test_unproven_reply_keeps_raw_but_cannot_replace_current(managed_switch, out
     stored = runtime._raw_sink(capture_root, failed.stream).replay(ObservationKey(failed.stream, 1))
     assert stored.received.capture.payload == output.encode()
 
-    # The caller checks the verdict; this test does not simulate a durable current store.
-    latest = failed.neighbors if failed.current_published else first.neighbors
-    assert latest == first.neighbors and latest
+    latest = read_switch_lldp_current(site, request.device_id, request.address_id)
+    assert latest.run_id == first.run_id and latest.neighbors == first.neighbors
     retry = IntegerTracksideSwitchOwner(site, request, capture_root, lambda *_: _EMPTY).collect()
     assert retry.current_published and retry.neighbors == ()
     assert retry.stream != failed.stream
@@ -253,3 +258,111 @@ def test_complete_h3c_chassis_header_accepts_proven_empty_and_good_row(managed_s
         site, request, capture_root, lambda *_: echo + header + _CLOSE
     ).collect()
     assert empty.current_published and empty.neighbors == ()
+
+
+@pytest.mark.parametrize("new_reply", (_EMPTY, "malformed", None))
+def test_newer_run_controls_current_even_when_older_finishes_last(managed_switch, new_reply):
+    site, request, capture_root = managed_switch
+    first = IntegerTracksideSwitchOwner(site, request, capture_root, lambda *_: _LIST).collect()
+    in_transport, release = Event(), Event()
+
+    def late_transport(*_):
+        in_transport.set()
+        assert release.wait(8)
+        return _LIST
+
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(
+            IntegerTracksideSwitchOwner(site, request, capture_root, late_transport).collect
+        )
+        try:
+            assert in_transport.wait(8)
+            newer_owner = IntegerTracksideSwitchOwner(
+                site, request, capture_root, lambda *_: new_reply
+            )
+            if new_reply is None:
+                newer_owner.stop()
+            newer = newer_owner.collect()
+        finally:
+            release.set()
+        late = pending.result(timeout=10)
+
+    assert first.run_id < late.run_id < newer.run_id
+    assert late.status == "STALE" and late.failure_code == "SUPERSEDED_RUN"
+    assert late.raw_persisted == 1 and late.neighbors is None
+    raw = runtime._raw_sink(capture_root, late.stream).replay(ObservationKey(late.stream, 1))
+    assert raw.received.capture.payload == _LIST.encode()
+    cold = foundation.IntegerSite(site.root, site.site_id)
+    latest = read_switch_lldp_current(cold, request.device_id, request.address_id)
+    if new_reply == _EMPTY:
+        assert newer.current_published and latest.run_id == newer.run_id and not latest.neighbors
+    else:
+        assert newer.status == ("CANCELLED" if new_reply is None else "FAILED")
+        assert latest.run_id == first.run_id and latest.neighbors == first.neighbors
+    with closing(cold._open("dynamic")) as db:
+        late_row = db.execute(
+            "SELECT status, raw_persisted, raw_session, failure_code FROM switch_lldp_test_runs_v1 WHERE run_id=?",
+            (late.run_id,),
+        ).fetchone()
+    assert late_row == ("STALE", 1, late.stream.session_id, "SUPERSEDED_RUN")
+
+
+def test_current_isolated_by_address_and_valid_results_can_refill(managed_switch):
+    site, request, capture_root = managed_switch
+    backup = replace(
+        request, address_id=site.register_management_address(request.device_id, "BACKUP", "192.0.2.12"),
+        role="BACKUP",
+    )
+    assert read_switch_lldp_current(site, request.device_id, request.address_id) is None
+
+    def collect(scope, reply):
+        return IntegerTracksideSwitchOwner(site, scope, capture_root, lambda *_: reply).collect()
+
+    empty = collect(request, _EMPTY)
+    alternate = collect(backup, _LIST)
+    refill = collect(request, _LIST)
+    assert empty.run_id < alternate.run_id < refill.run_id
+    assert read_switch_lldp_current(site, request.device_id, request.address_id).run_id == refill.run_id
+    assert read_switch_lldp_current(site, backup.device_id, backup.address_id).run_id == alternate.run_id
+
+
+def test_cancel_during_receive_never_replaces_prior_value(managed_switch):
+    site, request, capture_root = managed_switch
+    first = IntegerTracksideSwitchOwner(site, request, capture_root, lambda *_: _LIST).collect()
+
+    def stop_before_reply(*_):
+        owner.stop()
+        return _EMPTY
+
+    owner = IntegerTracksideSwitchOwner(site, request, capture_root, stop_before_reply)
+    cancelled = owner.collect()
+    assert cancelled.status == "CANCELLED" and cancelled.neighbors is None
+    assert read_switch_lldp_current(site, request.device_id, request.address_id).run_id == first.run_id
+
+
+def test_aborted_publication_keeps_current_and_raw_then_allows_a_new_run(managed_switch):
+    site, request, capture_root = managed_switch
+
+    def collect(reply):
+        return IntegerTracksideSwitchOwner(site, request, capture_root, lambda *_: reply).collect()
+
+    first = collect(_LIST)
+    with closing(site._open("dynamic", writable=True)) as db, db:
+        db.execute("""
+            CREATE TRIGGER abort_test_publication BEFORE UPDATE ON switch_lldp_test_runs_v1
+            WHEN NEW.status = 'PUBLISHED' BEGIN SELECT RAISE(ABORT, 'injected publication failure'); END
+        """)
+    with pytest.raises(sqlite3.IntegrityError, match="injected publication"):
+        collect(_EMPTY)
+    assert read_switch_lldp_current(site, request.device_id, request.address_id).run_id == first.run_id
+    with closing(site._open("dynamic", writable=True)) as db, db:
+        run_id, session, status = db.execute(
+            "SELECT run_id, raw_session, status FROM switch_lldp_test_runs_v1 ORDER BY run_id DESC LIMIT 1"
+        ).fetchone()
+        assert status == "STARTED"
+        db.execute("DROP TRIGGER abort_test_publication")
+    raw_stream = replace(first.stream, session_id=session)
+    raw = runtime._raw_sink(capture_root, raw_stream).replay(ObservationKey(raw_stream, 1))
+    assert raw.received.capture.payload == _EMPTY.encode()
+    retry = collect(_EMPTY)
+    assert retry.run_id > run_id and retry.current_published and retry.neighbors == ()

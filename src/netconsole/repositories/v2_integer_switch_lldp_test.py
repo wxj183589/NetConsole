@@ -1,0 +1,105 @@
+"""TEST-only completion ledger for the managed integer switch LLDP owner."""
+
+from contextlib import closing
+from dataclasses import dataclass
+import json
+
+from netconsole.core.v2_integer_identity import require_id
+from netconsole.repositories.v2_integer_foundation import IntegerSite
+
+
+@dataclass(frozen=True, slots=True)
+class SwitchLldpCurrent:
+    run_id: int
+    neighbors: tuple[dict[str, object | None], ...]
+
+
+def begin_switch_lldp_run(
+    site: IntegerSite, *, device_id: int, address_id: int, source_id: int,
+    generation_id: int, local_device_id: int, raw_session: str,
+) -> int:
+    # IntegerSite._open applies TEST-only path and site/domain/schema admission.
+    with closing(site._open("dynamic", writable=True)) as db, db:
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute("BEGIN IMMEDIATE")
+        db.execute("""
+            CREATE TABLE IF NOT EXISTS switch_lldp_test_runs_v1 (
+                run_id INTEGER PRIMARY KEY AUTOINCREMENT,
+                device_id INTEGER NOT NULL CHECK(device_id > 0),
+                address_id INTEGER NOT NULL CHECK(address_id > 0),
+                source_id INTEGER NOT NULL CHECK(source_id > 0),
+                generation_id INTEGER NOT NULL CHECK(generation_id > 0),
+                local_device_id INTEGER NOT NULL CHECK(local_device_id > 0),
+                raw_session TEXT NOT NULL UNIQUE,
+                status TEXT NOT NULL CHECK(status IN ('STARTED','PUBLISHED','FAILED','CANCELLED','STALE')),
+                raw_persisted INTEGER NOT NULL DEFAULT 0 CHECK(raw_persisted IN (0,1)),
+                failure_code TEXT,
+                neighbors TEXT,
+                CHECK((status = 'PUBLISHED') = (neighbors IS NOT NULL)),
+                CHECK(status <> 'PUBLISHED' OR raw_persisted = 1)
+            ) STRICT
+        """)
+        db.execute("""
+            CREATE INDEX IF NOT EXISTS switch_lldp_test_runs_scope_v1
+            ON switch_lldp_test_runs_v1(device_id, address_id, run_id)
+        """)
+        run = db.execute("""
+            INSERT INTO switch_lldp_test_runs_v1
+                (device_id, address_id, source_id, generation_id, local_device_id, raw_session, status)
+            VALUES (?, ?, ?, ?, ?, ?, 'STARTED')
+            RETURNING run_id
+        """, (device_id, address_id, source_id, generation_id, local_device_id, raw_session)).fetchone()
+        return int(run[0])
+
+
+def finish_switch_lldp_run(
+    site: IntegerSite, run_id: int, *, neighbors: tuple[dict[str, object | None], ...] | None,
+    raw_persisted: int, failure_code: str | None,
+) -> str:
+    if neighbors is not None and (raw_persisted != 1 or failure_code is not None):
+        raise ValueError("LLDP publication requires one durable Raw receipt and successful parsing")
+    with closing(site._open("dynamic", writable=True)) as db, db:
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("""
+            SELECT r.status, (
+                SELECT n.run_id FROM switch_lldp_test_runs_v1 n
+                WHERE n.device_id = r.device_id AND n.address_id = r.address_id
+                ORDER BY n.run_id DESC LIMIT 1
+            )
+            FROM switch_lldp_test_runs_v1 r WHERE r.run_id = ?
+        """, (require_id(run_id),)).fetchone()
+        if row is None or row[0] != "STARTED":
+            raise ValueError("LLDP run is not pending")
+        if failure_code == "CANCELLED":
+            status = "CANCELLED"
+        elif neighbors is None:
+            status = "FAILED"
+        elif row[1] != run_id:
+            status, failure_code = "STALE", "SUPERSEDED_RUN"
+        else:
+            status = "PUBLISHED"
+        encoded = json.dumps(neighbors, separators=(",", ":")) if status == "PUBLISHED" else None
+        db.execute("""
+            UPDATE switch_lldp_test_runs_v1
+            SET status = ?, raw_persisted = ?, failure_code = ?, neighbors = ?
+            WHERE run_id = ?
+        """, (status, raw_persisted, failure_code, encoded, run_id))
+        return status
+
+
+def read_switch_lldp_current(
+    site: IntegerSite, device_id: int, address_id: int,
+) -> SwitchLldpCurrent | None:
+    with closing(site._open("dynamic")) as db:
+        if db.execute("""
+            SELECT 1 FROM sqlite_master
+            WHERE type = 'table' AND name = 'switch_lldp_test_runs_v1'
+        """).fetchone() is None:
+            return None
+        row = db.execute("""
+            SELECT run_id, neighbors FROM switch_lldp_test_runs_v1
+            WHERE device_id = ? AND address_id = ? AND status = 'PUBLISHED'
+            ORDER BY run_id DESC LIMIT 1
+        """, (require_id(device_id), require_id(address_id))).fetchone()
+    return None if row is None else SwitchLldpCurrent(int(row[0]), tuple(json.loads(row[1])))
