@@ -10,7 +10,7 @@ from pathlib import Path
 import sqlite3
 import stat
 import sys
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 from fastapi.testclient import TestClient
@@ -19,6 +19,7 @@ from netconsole.backend.v2_persistent_catalog import open_v2_persistent_catalog
 from netconsole.repositories import v2_persistent_catalog as catalog
 from netconsole.core.runtime_environment import test_data_root_base as isolated_base
 from netconsole.repositories.v2_integer_foundation import initialize_integer_site
+from netconsole.storage import v2_persistent_bootstrap as bootstrap
 
 _SITE = 9007199254740993
 _VOLUME = 7
@@ -86,9 +87,7 @@ def enrolled(monkeypatch, tmp_path):
         def check(self, handle, *, protected):
             assert isinstance(handle, Path) and not protected
 
-    bootstrap = ModuleType("netconsole.storage.v2_persistent_bootstrap")
-    bootstrap.pin_persistent_windows_root = root_pin
-    monkeypatch.setitem(sys.modules, bootstrap.__name__, bootstrap)
+    monkeypatch.setattr(bootstrap, "pin_persistent_windows_root", root_pin)
     monkeypatch.setattr(catalog, "_Win32", WindowsFiles)
     monkeypatch.setattr(catalog, "_PrivateCaptureAcl", WindowsAcl)
 
@@ -584,8 +583,7 @@ def test_fixed_roster_opens_separate_authenticated_native_style_listeners(enroll
         assert directory == operator / "catalog-runtime"
         yield
 
-    monkeypatch.setattr(sys.modules["netconsole.storage.v2_persistent_bootstrap"],
-                        "pin_operator_private_windows_profile", runtime, raising=False)
+    monkeypatch.setattr(bootstrap, "pin_operator_private_windows_profile", runtime)
 
     args = {"operator_directory": str(operator), "profile": "persistent-readonly", "schema": 1}
     denied = StringIO()
@@ -646,8 +644,7 @@ def test_fixed_roster_opens_separate_authenticated_native_style_listeners(enroll
                 parent.close()
                 thread.join(10)
         assert not thread.is_alive() and codes == [0]
-        with closing(HTTPConnection("127.0.0.1", port, timeout=1)) as connection, pytest.raises(ConnectionRefusedError):
-            connection.request("GET", "/api/v2/integer/ready")
+        _assert_closed_catalog_port(HTTPConnection("127.0.0.1", port, timeout=1), port)
         prior_token = token
     assert _snapshot(first.root) == before
 
