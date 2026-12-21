@@ -644,8 +644,7 @@ def test_fixed_roster_opens_separate_authenticated_native_style_listeners(enroll
                 parent.close()
                 thread.join(10)
         assert not thread.is_alive() and codes == [0]
-        with closing(HTTPConnection("127.0.0.1", port, timeout=1)) as connection, pytest.raises(ConnectionRefusedError):
-            connection.request("GET", "/api/v2/integer/ready")
+        _assert_closed_catalog_port(HTTPConnection("127.0.0.1", port, timeout=1), port)
         prior_token = token
     assert _snapshot(first.root) == before
 
