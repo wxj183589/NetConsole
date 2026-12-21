@@ -387,15 +387,15 @@ def test_dispatch_fails_without_mutation(pending_dispatch, monkeypatch, failure)
     assert _snapshot(root) == before
 
 
-def _raw_fixture(pending_dispatch, *, native):
+def _raw_fixture(pending_dispatch, *, native, claim_task=True, slot_count=1):
     from netconsole.application.rail_transit import v2_persistent_quick_ping_raw as raw
     from netconsole.storage.v2_windows_capture_probe import _Win32
 
     start, tasks, _guard, _opened, _exclusive = pending_dispatch
-    claim = collector.claim_persistent_quick_ping_dispatch(start, start.approved_admission)
+    claim = collector.claim_persistent_quick_ping_dispatch(start, start.approved_admission) if claim_task else None
     capture = tasks.parent / "raw" / "quick_ping" / "task-1-session-1"
     capture.mkdir(parents=True)
-    paths = [capture, capture / "1.raw", capture / "1.receipt"]
+    paths = [capture, *(capture / f"{i}.{suffix}" for i in range(1, slot_count + 1) for suffix in ("raw", "receipt"))]
     for path in paths[1:]:
         path.touch()
     enrollment = start.scope.reservation.enrollment
@@ -430,8 +430,10 @@ def _raw_fixture(pending_dispatch, *, native):
         volume_id=f"{volume:016x}", file_id=enrollment.approved_root_file_id,
         api=api, acl=SimpleNamespace(check=lambda handle, protected: None),
     )
-    slot = raw.TrustedQuickPingRawSlot(start, 1, *(identities[path].hex() for path in paths))
-    return raw, slot, claim, scope, paths
+    slots = tuple(raw.TrustedQuickPingRawSlot(
+        start, i + 1, identities[capture].hex(), identities[paths[2 * i + 1]].hex(), identities[paths[2 * i + 2]].hex(),
+    ) for i in range(slot_count))
+    return raw, (slots[0] if slot_count == 1 else slots), claim, scope, paths
 
 
 _RAW_BYTES = b"opaque output already received\r\n"
@@ -493,3 +495,99 @@ def test_native_formal_raw_pair_write_flush_reopen(pending_dispatch):
     expected = hashlib.sha256(_RAW_BYTES).hexdigest().encode("ascii")
     raw._publish_pair(native, slot, directory.parents[2], _RAW_BYTES, expected)
     assert data.read_bytes() == _RAW_BYTES and index.read_bytes() == expected
+
+
+@pytest.fixture
+def bounded_owner(pending_dispatch, monkeypatch):
+    from netconsole.application.rail_transit import v2_persistent_quick_ping_runner as runner
+
+    raw, slots, _claim, root, paths = _raw_fixture(pending_dispatch, native=False, claim_task=False, slot_count=2)
+    start, tasks, _guard, _opened, exclusive = pending_dispatch
+    writes = []
+
+    @contextmanager
+    def pin(_path):
+        yield root
+
+    def write(handle, payload):
+        assert exclusive
+        with handle.open("r+b") as opened:
+            assert not opened.read()
+            opened.write(payload)
+            opened.flush()
+            os.fsync(opened.fileno())
+        writes.append(handle)
+
+    monkeypatch.setattr(runner, "pin_persistent_windows_root", pin)
+    monkeypatch.setattr(raw, "_write_marker_handle", write)
+    return runner._BoundedQuickPingOwner(start, slots), tasks, paths, writes, exclusive
+
+
+def test_bounded_runner_keeps_guard_for_opaque_records_through_confirmed_exit(bounded_owner):
+    owner, tasks, paths, writes, exclusive = bounded_owner
+    records = (b"diagnostic\r\n", b"sample not parsed here\xff\r\n")
+
+    class Child:
+        def records(self):
+            assert exclusive
+            yield (records[0], _RAW_TIME, 100)
+            assert writes == paths[1:3]
+            yield (records[1], _RAW_TIME, 100)
+
+        def finish(self):
+            assert exclusive and writes == paths[1:]
+            return 0
+
+    def spawn(address, capacity, deadline):
+        assert (address, capacity, deadline) == ("192.0.2.2", 2, 5.0)
+        assert exclusive
+        return Child()
+
+    result = owner.run(spawn)
+    assert not exclusive and [row.sequence for row in result.receipts] == [1, 2]
+    assert [paths[1].read_bytes(), paths[3].read_bytes()] == list(records)
+    with sqlite3.connect(tasks.as_uri() + "?mode=ro", uri=True) as db:
+        assert db.execute("SELECT state FROM tasks").fetchall() == [("DISPATCH_CLAIMED",)]
+    db.close()
+
+
+def test_bounded_runner_preflights_all_slots_before_claim_or_spawn(bounded_owner):
+    owner, tasks, paths, writes, exclusive = bounded_owner
+    paths[-1].write_bytes(b"prior unconfirmed")
+    with pytest.raises(ValueError, match="occupied"):
+        owner.run(lambda *_args: pytest.fail("spawn attempted with an occupied future slot"))
+    with sqlite3.connect(tasks.as_uri() + "?mode=ro", uri=True) as db:
+        assert db.execute("SELECT state FROM tasks").fetchall() == [("ADMITTED",)]
+    db.close()
+    assert not writes and not exclusive and paths[-1].read_bytes() == b"prior unconfirmed"
+
+
+@pytest.mark.parametrize("failure", ["overflow", "indeterminate-exit"])
+def test_bounded_runner_keeps_confirmed_records_on_failure(bounded_owner, failure):
+    owner, _tasks, paths, _writes, exclusive = bounded_owner
+
+    class Child:
+        exit_status = 0 if failure == "overflow" else None
+
+        def records(self):
+            assert exclusive
+            for _ in range(3 if failure == "overflow" else 2):
+                yield (_RAW_BYTES, _RAW_TIME, 100)
+
+        def finish(self):
+            assert exclusive
+            return self.exit_status
+
+    child = Child()
+    if failure == "overflow":
+        with pytest.raises(ValueError, match="exceeded"):
+            owner.run(lambda *_args: child)
+        assert not exclusive
+    else:
+        with pytest.raises(RuntimeError, match="unconfirmed"):
+            owner.run(lambda *_args: child)
+        assert exclusive and not owner.release_after_confirmed_exit()
+        child.exit_status = 1
+        assert owner.release_after_confirmed_exit() and not exclusive
+    assert paths[1].read_bytes() == paths[3].read_bytes() == _RAW_BYTES
+    assert paths[2].read_bytes() and paths[4].read_bytes()
