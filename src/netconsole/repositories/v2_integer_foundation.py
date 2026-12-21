@@ -3,6 +3,7 @@
 from contextlib import closing
 from dataclasses import dataclass
 from ipaddress import ip_address
+import json
 from pathlib import Path
 import os
 import sqlite3
@@ -10,7 +11,7 @@ import sqlite3
 from netconsole.core.runtime_environment import runtime_mode, test_data_root_base
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.test_storage import safe_path
-from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id
+from netconsole.core.v2_integer_identity import SourceDeviceKey, encode_id, require_id
 from netconsole.core.v2_integer_light_pack import decode_device_light_pack, device_light_pack_digest
 
 _SCHEMA_VERSION = 3
@@ -116,6 +117,15 @@ _STORES = {
     """,
 }
 _DATA_LAYERS = ("raw", "facts", "derived", "archive")
+_STATIC_EXPORT_LIMIT = 50_000
+_STATIC_EXPORT_BYTES = 16 * 1024 * 1024
+_STATIC_EXPORT_PROJECTIONS = (
+    ("organizations", ("org_id", "parent_org_id", "kind", "name"), (0, 1)),
+    ("devices", ("device_id", "name", "kind", "org_id", "retired"), (0, 3)),
+    ("management_addresses", ("address_id", "device_id", "role", "address"), (0, 1)),
+    ("ports", ("port_id", "device_id", "name"), (0, 1)),
+    ("fit_ap_ac", ("fit_ap_id", "ac_id"), (0, 1)),
+)
 
 
 def _scoped(root: Path) -> Path:
@@ -166,6 +176,44 @@ class IntegerSite:
         except BaseException:
             connection.close()
             raise
+
+    def export_static_snapshot(self) -> bytes:
+        """Export one read-only Static snapshot for a future V2 full-pack importer.
+
+        Source bindings/receipts and all other domains are deliberately excluded.
+        The exported IDs describe the source site, not local IDs at the receiver.
+        """
+        records = {}
+        remaining = _STATIC_EXPORT_LIMIT
+        with closing(self._open("static")) as db, db:
+            db.execute("BEGIN")
+            if db.execute("SELECT site_id,domain,version FROM site_meta").fetchall() != [
+                (self.site_id, "static", _SCHEMA_VERSION)
+            ]:
+                raise ValueError("Static snapshot site or schema mismatch")
+            for table, columns, integer_ids in _STATIC_EXPORT_PROJECTIONS:
+                rows = db.execute(
+                    f"SELECT {','.join(columns)} FROM {table} ORDER BY {columns[0]} LIMIT ?", (remaining + 1,),
+                ).fetchall()
+                if len(rows) > remaining:
+                    raise ValueError("Static snapshot exceeds its total record limit")
+                remaining -= len(rows)
+                items = []
+                for row in rows:
+                    payload = dict(zip(columns, row, strict=True))
+                    for index in integer_ids:
+                        if row[index] is not None:
+                            payload[columns[index]] = encode_id(row[index])
+                    if table == "devices":
+                        payload["retired"] = bool(payload["retired"])
+                    items.append(payload)
+                records[table] = items
+        snapshot = {"kind": "netconsole-v2-static-snapshot", "schema": 1,
+                    "site_id": encode_id(self.site_id), "records": records}
+        encoded = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+        if len(encoded) > _STATIC_EXPORT_BYTES:
+            raise ValueError("Static snapshot exceeds its byte limit")
+        return encoded
 
     def register_organization(self, name: str, kind: str, parent_id: int | None = None) -> int:
         if parent_id is not None:
