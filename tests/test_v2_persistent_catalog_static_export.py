@@ -6,7 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from netconsole.backend import v2_persistent_catalog as service
-from netconsole.repositories.v2_integer_foundation import initialize_integer_site
+from netconsole.repositories.v2_integer_foundation import initialize_integer_site, initialize_integer_site_from_snapshot
 
 
 _SITE = 7001
@@ -81,3 +81,21 @@ def test_persistent_service_static_export_is_read_only_and_no_clobber(synthetic_
         for path in site.root.rglob("*")
         if path.is_file()
     } == before
+
+
+def test_static_http_bytes_import_into_a_separate_fresh_v2_site(synthetic_catalog_scope):
+    source = synthetic_catalog_scope
+    destination = source.root.with_name("round-trip")
+    destination.mkdir()
+    with service.open_v2_persistent_catalog(object(), session_token=_TOKEN, launch_id=_LAUNCH) as app:
+        with TestClient(app) as client:
+            response = client.get(
+                "/api/v2/integer/static-snapshot", params={"site_id": str(_SITE)}, headers=_HEADERS,
+            )
+            assert response.status_code == 200
+    copy = initialize_integer_site_from_snapshot(destination, _SITE, response.content)
+    assert copy.root != source.root
+    assert copy.export_static_snapshot(include_site_profile=True) == response.content
+    with pytest.raises(FileExistsError):
+        initialize_integer_site_from_snapshot(destination, _SITE, response.content)
+    assert copy.export_static_snapshot(include_site_profile=True) == response.content
