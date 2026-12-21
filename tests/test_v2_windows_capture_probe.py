@@ -164,7 +164,7 @@ def test_private_windows_capture_checks_same_handle_owner_dacl(tmp_path, monkeyp
     _assert_native_quick_ping_receipt(root)
     _assert_native_finite_quick_ping(root, active)
     _assert_native_factory_quick_ping(root, set_fixture_acl, monkeypatch)
-    _assert_native_detached_shadow(root, monkeypatch)
+    _assert_native_detached_shadow(root, set_fixture_acl, monkeypatch)
     _assert_native_product_receiver(root, active)
     _assert_native_receiver_process_interruption(tmp_path, root, active)
     _assert_crash_snapshot_guard(tmp_path, root, set_fixture_acl)
@@ -752,7 +752,7 @@ def _assert_native_factory_quick_ping(root, set_fixture_acl, monkeypatch):
         with pytest.raises(ValueError, match="not active"):
             owner.capture()
 
-def _assert_native_detached_shadow(root, monkeypatch):
+def _assert_native_detached_shadow(root, set_fixture_acl, monkeypatch):
     from dataclasses import replace
     from hashlib import sha256
     from uuid import UUID
@@ -769,6 +769,11 @@ def _assert_native_detached_shadow(root, monkeypatch):
     shadow = Shadow(directory, pin.site)
     shadow.create()
     names = shadow.registered_files()
+    # Python's Windows 0o700 directory creation can add a logon SID.
+    # Provision the actual owned fixture with the required explicit DACL.
+    set_fixture_acl(directory)
+    for name in (*names, "ready"):
+        set_fixture_acl(directory / name)
     original_bytes = {name: (directory / name).read_bytes() for name in (*names, "ready")}
     pin = replace(pin, content_sha256=tuple(sha256(original_bytes[name]).hexdigest() for name in names))
     original_validate = Shadow._validated_files
