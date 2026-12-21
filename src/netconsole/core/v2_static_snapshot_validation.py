@@ -1,0 +1,266 @@
+"""Pure validation for the V2 integer Static snapshot wire format.
+
+This module only parses an already-produced payload.  It never opens a store,
+reads a path, or applies any of the validated relationships.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+import json
+
+from netconsole.core.v2_integer_identity import decode_id, require_id
+
+MAX_SNAPSHOT_ROWS = 50_000
+MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024
+
+_KIND = "netconsole-v2-static-snapshot"
+_SCHEMA = 1
+_TABLE_FIELDS = {
+    "organizations": ("org_id", "parent_org_id", "kind", "name"),
+    "devices": ("device_id", "name", "kind", "org_id", "retired"),
+    "management_addresses": ("address_id", "device_id", "role", "address"),
+    "ports": ("port_id", "device_id", "name"),
+    "fit_ap_ac": ("fit_ap_id", "ac_id"),
+}
+_TABLE_ID_FIELD = {
+    "organizations": "org_id",
+    "devices": "device_id",
+    "management_addresses": "address_id",
+    "ports": "port_id",
+    "fit_ap_ac": "fit_ap_id",
+}
+_DEVICE_KINDS = {"switch", "ac", "fit_ap", "mr", "other"}
+_ORGANIZATION_KINDS = {"line", "station", "depot", "parking_yard", "other"}
+_ADDRESS_ROLES = {"PRIMARY", "BACKUP"}
+
+
+@dataclass(frozen=True, slots=True)
+class StaticSnapshotPreflight:
+    """Validated, normalized Static records; no import or persistence occurs."""
+
+    site_id: int
+    records: dict[str, tuple[dict[str, object], ...]]
+
+    @property
+    def total_rows(self) -> int:
+        return sum(len(rows) for rows in self.records.values())
+
+
+def _unique_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result: dict[str, object] = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("duplicate JSON field")
+        result[key] = value
+    return result
+
+
+def _reject_number(value: str) -> None:
+    raise ValueError("floating-point and non-finite JSON numbers are not supported")
+
+
+def _canonical_bytes(value: object) -> bytes:
+    return json.dumps(
+        value,
+        ensure_ascii=False,
+        sort_keys=True,
+        separators=(",", ":"),
+        allow_nan=False,
+    ).encode("utf-8")
+
+
+def _keys(value: object, expected: set[str], where: str) -> dict[str, object]:
+    if type(value) is not dict or set(value) != expected:
+        raise ValueError(f"{where} has unknown or missing fields")
+    return value
+
+
+def _text(value: object, where: str, maximum: int) -> str:
+    if type(value) is not str or not 1 <= len(value) <= maximum:
+        raise ValueError(f"{where} is outside its text constraint")
+    return value
+
+
+def _id(value: object, where: str) -> int:
+    try:
+        return decode_id(value)
+    except ValueError as exc:
+        raise ValueError(f"{where} is not a canonical positive V2 ID") from exc
+
+
+def _nullable_id(value: object, where: str) -> int | None:
+    return None if value is None else _id(value, where)
+
+
+def _enum(value: object, allowed: set[str], where: str) -> str:
+    if type(value) is not str or value not in allowed:
+        raise ValueError(f"{where} is not a legal value")
+    return value
+
+
+def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
+    if table == "organizations":
+        return {
+            "org_id": _id(row["org_id"], "organizations.org_id"),
+            "parent_org_id": _nullable_id(row["parent_org_id"], "organizations.parent_org_id"),
+            "kind": _enum(row["kind"], _ORGANIZATION_KINDS, "organizations.kind"),
+            "name": _text(row["name"], "organizations.name", 255),
+        }
+    if table == "devices":
+        if type(row["retired"]) is not bool:
+            raise ValueError("devices.retired must be a JSON boolean")
+        return {
+            "device_id": _id(row["device_id"], "devices.device_id"),
+            "name": _text(row["name"], "devices.name", 255),
+            "kind": _enum(row["kind"], _DEVICE_KINDS, "devices.kind"),
+            "org_id": _nullable_id(row["org_id"], "devices.org_id"),
+            "retired": row["retired"],
+        }
+    if table == "management_addresses":
+        return {
+            "address_id": _id(row["address_id"], "management_addresses.address_id"),
+            "device_id": _id(row["device_id"], "management_addresses.device_id"),
+            "role": _enum(row["role"], _ADDRESS_ROLES, "management_addresses.role"),
+            "address": _text(row["address"], "management_addresses.address", 45),
+        }
+    if table == "ports":
+        return {
+            "port_id": _id(row["port_id"], "ports.port_id"),
+            "device_id": _id(row["device_id"], "ports.device_id"),
+            "name": _text(row["name"], "ports.name", 255),
+        }
+    return {
+        "fit_ap_id": _id(row["fit_ap_id"], "fit_ap_ac.fit_ap_id"),
+        "ac_id": _id(row["ac_id"], "fit_ap_ac.ac_id"),
+    }
+
+
+def _parse_records(records: dict[str, object]) -> dict[str, tuple[dict[str, object], ...]]:
+    if set(records) != set(_TABLE_FIELDS):
+        raise ValueError("Static snapshot must contain exactly the five approved tables")
+    parsed: dict[str, tuple[dict[str, object], ...]] = {}
+    total = 0
+    for table, fields in _TABLE_FIELDS.items():
+        rows = records[table]
+        if type(rows) is not list:
+            raise ValueError(f"{table} records must be an array")
+        total += len(rows)
+        if total > MAX_SNAPSHOT_ROWS:
+            raise ValueError("Static snapshot exceeds its total record limit")
+        items: list[dict[str, object]] = []
+        seen: set[int] = set()
+        previous = 0
+        for index, raw_row in enumerate(rows):
+            row = _keys(raw_row, set(fields), f"{table}[{index}]")
+            item = _parse_row(table, row)
+            row_id = item[_TABLE_ID_FIELD[table]]
+            if type(row_id) is not int:
+                raise ValueError(f"{table} primary key was not normalized")
+            if row_id in seen or row_id <= previous:
+                raise ValueError(f"{table} IDs must be unique and ascending")
+            seen.add(row_id)
+            previous = row_id
+            items.append(item)
+        parsed[table] = tuple(items)
+    return parsed
+
+
+def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]]) -> None:
+    organizations = {row["org_id"]: row for row in records["organizations"]}
+    parents: dict[int, int | None] = {}
+    for row in records["organizations"]:
+        org_id = row["org_id"]
+        parent = row["parent_org_id"]
+        if type(org_id) is not int or (parent is not None and type(parent) is not int):
+            raise ValueError("organization relationship was not normalized")
+        if parent is not None and parent not in organizations:
+            raise ValueError("organization parent foreign key is missing")
+        parents[org_id] = parent
+    validated: set[int] = set()
+    for start in parents:
+        chain: set[int] = set()
+        current: int | None = start
+        while current is not None and current not in validated:
+            if current in chain:
+                raise ValueError("organization hierarchy contains a cycle")
+            chain.add(current)
+            current = parents[current]
+        validated.update(chain)
+
+    devices = {row["device_id"]: row for row in records["devices"]}
+    for row in records["devices"]:
+        org_id = row["org_id"]
+        if org_id is not None and org_id not in organizations:
+            raise ValueError("device organization foreign key is missing")
+
+    address_keys: set[tuple[object, object, object]] = set()
+    for row in records["management_addresses"]:
+        device_id = row["device_id"]
+        if device_id not in devices:
+            raise ValueError("management address device foreign key is missing")
+        key = (device_id, row["role"], row["address"])
+        if key in address_keys:
+            raise ValueError("duplicate management address")
+        address_keys.add(key)
+
+    port_keys: set[tuple[object, object]] = set()
+    for row in records["ports"]:
+        device_id = row["device_id"]
+        if device_id not in devices:
+            raise ValueError("port device foreign key is missing")
+        key = (device_id, row["name"])
+        if key in port_keys:
+            raise ValueError("duplicate device port")
+        port_keys.add(key)
+
+    for row in records["fit_ap_ac"]:
+        fit_ap_id = row["fit_ap_id"]
+        ac_id = row["ac_id"]
+        if fit_ap_id not in devices or ac_id not in devices:
+            raise ValueError("FIT-AP relationship foreign key is missing")
+        if fit_ap_id == ac_id:
+            raise ValueError("FIT-AP relationship cannot self-attach")
+        if devices[fit_ap_id]["kind"] != "fit_ap" or devices[ac_id]["kind"] != "ac":
+            raise ValueError("FIT-AP relationship has incompatible device kinds")
+
+
+def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSnapshotPreflight:
+    """Parse and validate one canonical producer payload without side effects."""
+    expected_site_id = require_id(expected_site_id)
+    if type(raw) is not bytes or not 0 < len(raw) <= MAX_SNAPSHOT_BYTES:
+        raise ValueError("Static snapshot bytes are outside the supported limit")
+    try:
+        body = json.loads(
+            raw.decode("utf-8"),
+            object_pairs_hook=_unique_object,
+            parse_float=_reject_number,
+            parse_constant=_reject_number,
+        )
+        if _canonical_bytes(body) != raw:
+            raise ValueError("Static snapshot must use canonical bytes")
+    except (UnicodeDecodeError, UnicodeEncodeError, RecursionError, ValueError) as exc:
+        raise ValueError("invalid Static snapshot bytes") from exc
+
+    root = _keys(body, {"kind", "schema", "site_id", "records"}, "Static snapshot")
+    if root["kind"] != _KIND or type(root["schema"]) is not int or root["schema"] != _SCHEMA:
+        raise ValueError("unrecognized Static snapshot contract")
+    site_id = _id(root["site_id"], "site_id")
+    if site_id != expected_site_id:
+        raise ValueError("Static snapshot belongs to a different site")
+    if type(root["records"]) is not dict:
+        raise ValueError("Static snapshot records must be an object")
+    records = _parse_records(root["records"])
+    _validate_relationships(records)
+    return StaticSnapshotPreflight(site_id=site_id, records=records)
+
+
+validate_static_snapshot = preflight_static_snapshot
+
+__all__ = [
+    "MAX_SNAPSHOT_BYTES",
+    "MAX_SNAPSHOT_ROWS",
+    "StaticSnapshotPreflight",
+    "preflight_static_snapshot",
+    "validate_static_snapshot",
+]
