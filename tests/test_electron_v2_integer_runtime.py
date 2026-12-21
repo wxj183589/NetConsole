@@ -1,10 +1,11 @@
 """Drive the actual source Electron child protocol on a disposable TEST site."""
 import json
 import queue
+import socket
 import subprocess
 import sys
 import threading
-from contextlib import closing
+from contextlib import closing, contextmanager
 from http.client import HTTPConnection
 from time import monotonic, sleep
 
@@ -121,6 +122,7 @@ def test_real_integer_child_admission_reads_static_and_shuts_down(integer_scope)
             assert json.loads(request(port, f"{prefix}/health")[2]) == {**binding, "status": "ok"}
             assert request(port, f"{prefix}/ready", "")[0] == 401
             assert request(port, f"{prefix}/ready/")[0] == 404
+            assert request(port, f"{prefix}/syslog/status")[0] == 404
             health = request(port, "/api/health")
             assert health[:2] == (200, "no-store")
             assert json.loads(health[2]) == {
@@ -196,3 +198,143 @@ def test_incorrect_integer_site_exits_before_binding(integer_scope):
     assert "netconsole.electron_backend.startup_failed" in [entry["event"] for entry in events]
     assert "netconsole.electron_backend.listening" not in [entry["event"] for entry in events]
     assert TOKEN not in completed.stdout + completed.stderr
+
+@contextmanager
+def running_syslog_child(scope, *, token=TOKEN, capability="c" * 48):
+    authorization = {
+        "site_id": scope["site_id"], "launch_id": scope["launch_id"],
+        "run_id": 19, "session_id": 20, "stream_id": 21, "start_capability": capability,
+    }
+    with subprocess.Popen(PROGRAM, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
+        events = queue.Queue()
+
+        def drain():
+            for line in child.stdout:
+                if line.startswith("{"):
+                    events.put(json.loads(line))
+            events.put(None)
+
+        reader = threading.Thread(target=drain, daemon=True)
+        reader.start()
+        try:
+            child.stdin.write(json.dumps({
+                "session_token": token, "integer_site": scope, "integer_syslog": authorization,
+            }) + "\n")
+            child.stdin.flush()
+            deadline = monotonic() + 55
+            while True:
+                event = events.get(timeout=max(0.01, deadline - monotonic()))
+                assert event is not None
+                if event["event"] == "netconsole.electron_backend.listening":
+                    port = event["port"]
+                    break
+            while True:
+                try:
+                    assert request(port, "/api/v2/integer/ready", token=token)[0] == 200
+                    break
+                except OSError:
+                    assert monotonic() < deadline
+                    sleep(0.03)
+            query = f"?site_id={scope['site_id']}&launch_id={scope['launch_id']}"
+            yield port, query
+            child.stdin.write('{"command":"shutdown"}\n{"command":"exit"}\n')
+            child.stdin.flush()
+            assert child.wait(timeout=20) == 0
+            reader.join(timeout=3)
+            assert any(e and e["event"] == "netconsole.electron_backend.shutdown_complete" for e in list(events.queue))
+        finally:
+            if child.poll() is None:
+                child.kill()
+                child.wait(timeout=5)
+
+
+@pytest.mark.parametrize("explicit_stop", (True, False))
+def test_integer_syslog_real_child_one_use_and_no_cross_launch_writes(integer_scope, monkeypatch, explicit_stop):
+    monkeypatch.setenv("NETCONSOLE_STORAGE_MODE", "isolated_test")
+    site, scope = integer_scope
+    scope_b = {**scope, "launch_id": "b" * 32}
+    token_b = "distinct-desktop-session-token-for-second-child"
+    capability_a = "c" * 48
+    capability_b = "d" * 48
+    root = site.directory / "integer-syslog"
+    prefix = "/api/v2/integer/syslog"
+
+    def call(port, action, query, *, token=TOKEN, capability=None):
+        headers = {"x-netconsole-session": token}
+        if capability is not None:
+            headers["x-netconsole-syslog-start"] = capability
+        with closing(HTTPConnection("127.0.0.1", port, timeout=4)) as connection:
+            connection.request("GET" if action == "status" else "POST", f"{prefix}/{action}{query}", headers=headers)
+            response = connection.getresponse()
+            return response.status, response.getheader("Cache-Control"), json.loads(response.read())
+
+    def wait_facts(port, query, count):
+        deadline = monotonic() + 4
+        while True:
+            code, cache, state = call(port, "status", query)
+            assert (code, cache) == (200, "no-store")
+            if state["confirmed_facts"] == count:
+                return
+            assert monotonic() < deadline
+            sleep(0.025)
+
+    udp = b"<189>integer app UDP synthetic sample"
+    tcp = b"<188>integer app TCP synthetic sample"
+    with running_syslog_child(scope) as (port, query):
+        assert call(port, "status", query) == (200, "no-store", {
+            "state": "READY", "port": None, "confirmed_facts": 0,
+        })
+        assert call(port, "start", query, token=token_b, capability=capability_a)[0] == 401
+        assert call(port, "start", query, capability=capability_b)[0] == 403
+        assert call(port, "start", query.replace(f"site_id={scope['site_id']}", "site_id=1"), capability=capability_a)[0] == 409
+        assert call(port, "start", query.replace(LAUNCH_ID, "b" * 32), capability=capability_a)[0] == 409
+        assert not root.exists()
+
+        code, cache, state = call(port, "start", query, capability=capability_a)
+        assert (code, cache) == (200, "no-store")
+        assert state["state"] == "RUNNING" and 49152 <= state["port"] <= 65535
+        assert call(port, "start", query, capability=capability_a)[0] == 409
+        address = ("127.0.0.1", state["port"])
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+            assert sender.sendto(udp, address) == len(udp)
+        wait_facts(port, query, 1)
+        with socket.create_connection(address, timeout=4) as sender:
+            sender.sendall(str(len(tcp)).encode() + b" " + tcp)
+        wait_facts(port, query, 2)
+        raw = root / "19" / "integer-syslog.raw"
+        assert raw.read_bytes() == udp + tcp
+        with running_syslog_child(scope_b, token=token_b, capability=capability_b) as (other_port, other_query):
+            assert call(other_port, "start", query, token=token_b, capability=capability_b)[0] == 409
+            assert call(other_port, "start", other_query, token=token_b, capability=capability_a)[0] == 403
+            assert call(other_port, "start", other_query, token=token_b, capability=capability_b)[0] == 503
+            assert raw.read_bytes() == udp + tcp
+        assert call(port, "stop", query, token=token_b)[0] == 401
+        assert call(port, "stop", query.replace(LAUNCH_ID, "b" * 32))[0] == 409
+        if explicit_stop:
+            assert call(port, "stop", query) == (200, "no-store", {
+                "state": "STOPPED", "port": None, "confirmed_facts": 2,
+            })
+            assert call(port, "start", query, capability=capability_a)[0] == 409
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(address)
+    assert raw.read_bytes() == udp + tcp
+
+
+def test_untrusted_integer_syslog_handshake_exits_before_listener(integer_scope, monkeypatch):
+    monkeypatch.setenv("NETCONSOLE_STORAGE_MODE", "isolated_test")
+    site, scope = integer_scope
+    completed = subprocess.run(
+        PROGRAM, input=json.dumps({
+            "session_token": TOKEN, "integer_site": scope,
+            "integer_syslog": {
+                "site_id": 1, "launch_id": LAUNCH_ID, "run_id": 19,
+                "session_id": 20, "stream_id": 21, "start_capability": "c" * 48,
+            },
+        }) + "\n",
+        capture_output=True, text=True, timeout=55, check=False,
+    )
+    assert completed.returncode == 3
+    assert "netconsole.electron_backend.startup_failed" in completed.stdout
+    assert "netconsole.electron_backend.listening" not in completed.stdout
+    assert "c" * 48 not in completed.stdout + completed.stderr
+    assert not (site.directory / "integer-syslog").exists()

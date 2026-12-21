@@ -32,6 +32,7 @@ from netconsole.backend.api.main import (
     DesktopSessionMiddleware,
     create_app,
 )
+from netconsole.backend.electron_integer_syslog import IntegerSyslogTestApplication
 from netconsole.core.backend_instance_lock import BackendInstanceLock
 from netconsole.core.paths import PathResolver
 from netconsole.core.performance_profiling import begin_request_profile, end_request_profile
@@ -155,6 +156,7 @@ class ElectronRuntimeHandshake:
     ground_terminal_pin: object = None
     synthetic_syslog_alias: object = None
     integer_site: object = None
+    integer_syslog: object = None
 
 
 def parse_options(argv: list[str] | None = None) -> ElectronRuntimeOptions:
@@ -215,7 +217,10 @@ def read_runtime_handshake(stream: TextIO) -> ElectronRuntimeHandshake:
     alias = payload.get("synthetic_syslog_alias")
     if "synthetic_syslog_alias" in payload and not isinstance(alias, str):
         alias = ""  # Explicit malformed input is not the default demo.
-    return ElectronRuntimeHandshake(token, owner_id, payload.get("ground_terminal_pin"), alias, payload.get("integer_site"))
+    return ElectronRuntimeHandshake(
+        token, owner_id, payload.get("ground_terminal_pin"), alias, payload.get("integer_site"),
+        payload.get("integer_syslog"),
+    )
 
 
 def read_session_token(stream: TextIO) -> str:
@@ -358,6 +363,7 @@ def _build_integer_runtime(
     session_token: str,
     raw_scope: object,
     renderer_origin: str | None = None,
+    raw_syslog: object = None,
 ) -> FastAPI:
     """Open an already initialized isolated integer site without bootstrapping legacy storage."""
     from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
@@ -384,7 +390,16 @@ def _build_integer_runtime(
         "model": "netconsole-v2-integer", "schema_version": 1,
         "site_id": encode_id(site.site_id), "launch_id": raw_scope["launch_id"],
     }
-    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
+    syslog = None if raw_syslog is None else IntegerSyslogTestApplication(
+        raw_syslog, directory=site.directory, site_id=site.site_id,
+        launch_id=raw_scope["launch_id"], session_token=session_token,
+    )
+    app = FastAPI(
+        docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False,
+        lifespan=None if syslog is None else syslog.lifespan,
+    )
+    if syslog is not None:
+        syslog.register(app)
     app.add_middleware(DesktopSessionMiddleware, token=session_token)
     if renderer_origin:
         app.add_middleware(
@@ -492,7 +507,7 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
         # before path resolution, storage recovery, the instance lock, or binding.
         if not isolated and product_repository_is_requested():
             raise ValueError("V2 repository settings require the isolated TEST backend, not Electron Desktop")
-        if not options.v2_integer_runtime and handshake.integer_site is not None:
+        if not options.v2_integer_runtime and (handshake.integer_site is not None or handshake.integer_syslog is not None):
             raise ValueError("integer site requires isolated integer runtime")
         if not options.v2_repository_replay and handshake.ground_terminal_pin is not None:
             raise ValueError("Ground terminal receipts require isolated V2 repository replay")
@@ -507,6 +522,7 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
                     session_token,
                     handshake.integer_site,
                     options.renderer_origin,
+                    handshake.integer_syslog,
                 )
             else:
                 app = _build_v2_repository_replay(
@@ -607,8 +623,8 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
                 )
                 control_thread.start()
                 server.run(sockets=[listener])
-                if options.v2_synthetic_syslog and not _restart_drain_succeeded(app, server):
-                    raise RuntimeError("synthetic Syslog shutdown not confirmed")
+                if (options.v2_synthetic_syslog or handshake.integer_syslog is not None) and not _restart_drain_succeeded(app, server):
+                    raise RuntimeError("isolated Syslog shutdown not confirmed")
                 _emit_shutdown_component(
                     sys.stdout,
                     "uvicorn",

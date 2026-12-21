@@ -3781,8 +3781,8 @@
       "code_owners": ["storage", "ground-unattended"],
       "data_type": "STAGING_TEMPORARY",
       "authority": "One site/run/session/stream-bound synthetic TEST Raw receipt and Facts index only",
-      "producer": ["tests/test_v2_integer_syslog_receipt_integration.py", "src/netconsole/storage/v2_integer_syslog_test_receipt.py"],
-      "consumers": ["tests/test_v2_integer_syslog_receipt_integration.py"],
+      "producer": ["src/netconsole/backend/electron_integer_syslog.py", "tests/test_v2_integer_syslog_receipt_integration.py", "src/netconsole/storage/v2_integer_syslog_test_receipt.py"],
+      "consumers": ["src/netconsole/backend/electron_integer_syslog.py", "tests/test_v2_integer_syslog_receipt_integration.py"],
       "retention_owner": "owning isolated TEST run; preserve interrupted Raw and receipts for explicit review",
       "rebuildable": false,
       "site_package_policy": "exclude",
@@ -3791,7 +3791,7 @@
       "schema_version": "isolated integer Syslog segment/receipt/Fact v1",
       "allowed_data_classes": ["STAGING_TEMPORARY"],
       "forbidden_data_classes": ["OPERATIONAL_CURRENT", "HISTORICAL_RAW_FACT", "BACKUP_ROLLBACK"],
-      "source_locations": ["src/netconsole/storage/v2_integer_syslog_test_receipt.py"]
+      "source_locations": ["src/netconsole/backend/electron_integer_syslog.py", "src/netconsole/storage/v2_integer_syslog_test_receipt.py"]
     },
     {
       "id": "test.syslog.segment_receipt_index",
