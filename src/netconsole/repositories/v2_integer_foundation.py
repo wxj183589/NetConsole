@@ -177,6 +177,11 @@ class IntegerSite:
             connection.close()
             raise
 
+    def verify_ready(self) -> None:
+        """Verify all domain identities without reopening them for write."""
+        for domain in _STORES:
+            self._open(domain).close()
+
     def export_static_snapshot(self) -> bytes:
         """Export one read-only Static snapshot for a future V2 full-pack importer.
 

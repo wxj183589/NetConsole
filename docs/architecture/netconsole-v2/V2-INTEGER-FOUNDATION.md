@@ -14,3 +14,5 @@
 TEST 首层门禁：实际建四个 SQLite 库，检查每个主键和外键整数、外键及 SQLite 完整性；通过同本地 ID 不同来源、重启/退役、引用冲突和 JS 高值边界。正式发布仍需增补真实跨库、恢复高水位、并发、轻量包、采集和 Windows GUI 验收。
 
 基础快照可在一个只读 Static 事务中导出组织、设备及退役标志、主备管理地址、端口和 AC/FIT-AP 关系。输出是独立新格式，不含本机来源授权、回执、Raw 或历史；超过容量限制直接拒绝。快照尚无首次导入、局点工程区间/车辆/采集配置或正式 UI 接入。
+
+源代码开发运行可显式启动整数后端：`python -m netconsole.backend.electron_runtime --dev-mode --v2-integer-runtime --host 127.0.0.1 --port 0`。仅接受已初始化隔离 TEST 局点、禁采集、不创建数据根、不加载旧库。父进程经 stdin 交付短期会话和局点／启动标识，使用进程公告的回环端口访问鉴权 ready、health 及只读 Static 快照接口。Linux/Windows 后端协议验证和真实 Electron 桌面验收分别记录；本入口不改变默认启动模式。
