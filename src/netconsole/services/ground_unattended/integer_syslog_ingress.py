@@ -15,7 +15,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from threading import Event, Lock, Thread
-from time import monotonic, time_ns
+from time import monotonic
 from typing import Protocol
 
 from netconsole.core.v2_integer_identity import require_id
@@ -23,6 +23,7 @@ from netconsole.services.local_network_services.protocols import TcpServer
 from netconsole.services.local_network_services.syslog_listener_config import (
     BoundSyslogListeners,
     SyslogListenerConfig,
+    bind_integer_test_ephemeral_syslog_listeners,
     bind_syslog_listeners,
 )
 from netconsole.services.ground_unattended.syslog_udp_transport import (
@@ -31,8 +32,6 @@ from netconsole.services.ground_unattended.syslog_udp_transport import (
 )
 
 _LOOPBACK_HOST = "127.0.0.1"
-_DYNAMIC_PORT_MIN = 49_152
-_DYNAMIC_PORT_RANGE = 16_384
 _RECEIVE_TIMEOUT_SECONDS = 0.1
 
 
@@ -315,13 +314,6 @@ class IntegerSyslogIngress:
 
     def start(self, *, host: str = _LOOPBACK_HOST, port: int = 0) -> tuple[str, int]:
         self._validate_listener(host, port)
-        actual_port = self._resolve_port(port)
-        config = SyslogListenerConfig(
-            address=host,
-            port=actual_port,
-            tcp_enabled=True,
-            udp_enabled=True,
-        )
         with self._lifecycle_lock:
             with self._lock:
                 if any(worker.is_alive() for worker in self._workers):
@@ -332,12 +324,15 @@ class IntegerSyslogIngress:
                     raise IntegerSyslogIngressUnavailable("integer Syslog owner shutdown requested")
             listeners: BoundSyslogListeners | None = None
             try:
-                listeners = bind_syslog_listeners(
-                    config,
-                    stop_requested=self._stop,
-                    submit=self._submit_frame,
-                    report_rejection=self._report_rejection,
-                )
+                callbacks = {
+                    "stop_requested": self._stop,
+                    "submit": self._submit_frame,
+                    "report_rejection": self._report_rejection,
+                }
+                if port == 0:
+                    listeners = bind_integer_test_ephemeral_syslog_listeners(**callbacks)
+                else:
+                    listeners = bind_syslog_listeners(SyslogListenerConfig(address=host, port=port), **callbacks)
                 if listeners.tcp is not None:
                     # Keep this isolated owner bounded without changing shared framing.
                     listeners.tcp.request_timeout = _RECEIVE_TIMEOUT_SECONDS
@@ -465,12 +460,6 @@ class IntegerSyslogIngress:
             raise ValueError("host must be 127.0.0.1")
         if type(port) is not int or not (port == 0 or 1_024 <= port <= 65_535):
             raise ValueError("port must be 0 or a high integer port")
-
-    @staticmethod
-    def _resolve_port(port: int) -> int:
-        if port:
-            return port
-        return _DYNAMIC_PORT_MIN + (time_ns() % _DYNAMIC_PORT_RANGE)
 
     @staticmethod
     def _partial_listener_reason(listeners: BoundSyslogListeners) -> str | None:

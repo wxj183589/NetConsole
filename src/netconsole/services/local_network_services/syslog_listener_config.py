@@ -1,6 +1,7 @@
 """One V2 Syslog configuration and independently bound TCP / UDP sockets."""
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
+from errno import EADDRINUSE
 from ipaddress import IPv4Address
 import socket
 from threading import Event
@@ -83,20 +84,68 @@ def bind_syslog_listeners(
             except OSError as exc:
                 bound.bind_errors["TCP"] = exc.errno
         if config.udp_enabled:
-            udp = None
             try:
-                udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
-                if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
-                    udp.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
-                udp.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
-                udp.settimeout(0.5)
-                udp.bind(address)
-                bound.udp = udp
+                bound.udp = _open_udp(address)
             except OSError as exc:
-                if udp is not None:
-                    udp.close()
                 bound.bind_errors["UDP"] = exc.errno
         return bound
     except BaseException:
         bound.close()
         raise
+
+def _open_udp(address: tuple[str, int]) -> socket.socket:
+    udp = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+    try:
+        if hasattr(socket, "SO_EXCLUSIVEADDRUSE"):
+            udp.setsockopt(socket.SOL_SOCKET, socket.SO_EXCLUSIVEADDRUSE, 1)
+        udp.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 4 * 1024 * 1024)
+        udp.settimeout(0.5)
+        udp.bind(address)
+    except BaseException:
+        udp.close()
+        raise
+    return udp
+
+
+_TEST_EPHEMERAL_ATTEMPTS = 5
+_LOOPBACK = "127.0.0.1"
+
+
+class IntegerTestSyslogBindError(OSError):
+    def __init__(self, protocol: str, error_number: int | None, attempts: int):
+        super().__init__(f"integer TEST Syslog {protocol} bind errno={error_number} after {attempts} attempt(s)")
+
+
+def bind_integer_test_ephemeral_syslog_listeners(
+    *,
+    stop_requested: Event,
+    submit: Callable[[bytes, tuple[str, int], str], bool],
+    report_rejection: Callable[[tuple[str, int], str], None],
+) -> BoundSyslogListeners:
+    """Reserve both protocols on one OS-selected IPv4 loopback port before admission."""
+    for attempt in range(1, _TEST_EPHEMERAL_ATTEMPTS + 1):
+        if stop_requested.is_set():
+            raise IntegerTestSyslogBindError("paired", None, attempt - 1)
+        try:
+            tcp = open_integer_syslog_tcp(
+                (_LOOPBACK, 0), stop_requested=stop_requested, submit=submit, report_rejection=report_rejection,
+            )
+        except OSError as exc:
+            raise IntegerTestSyslogBindError("TCP", exc.errno, attempt) from exc
+        bound = BoundSyslogListeners(tcp=tcp)
+        try:
+            if stop_requested.is_set():
+                raise IntegerTestSyslogBindError("paired", None, attempt)
+            try:
+                bound.udp = _open_udp((_LOOPBACK, int(tcp.server_address[1])))
+            except OSError as exc:
+                error_number = getattr(exc, "winerror", None) or exc.errno
+                if error_number not in {EADDRINUSE, 10048} or attempt == _TEST_EPHEMERAL_ATTEMPTS:
+                    raise IntegerTestSyslogBindError("UDP", error_number, attempt) from exc
+                bound.close()
+                continue
+            return bound
+        except BaseException:
+            bound.close()
+            raise
+    raise AssertionError("exhausted integer TEST Syslog bind loop without a result")
