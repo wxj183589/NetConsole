@@ -1,0 +1,204 @@
+"""Shared lifecycle seam for explicitly admitted integer TEST profiles."""
+
+from __future__ import annotations
+
+from collections.abc import Callable, Sequence
+from dataclasses import dataclass
+from enum import Enum
+import os
+import re
+from secrets import compare_digest
+from threading import Event, Lock, Thread
+
+from netconsole.core.runtime_environment import runtime_mode
+from netconsole.core.runtime_mode import RuntimeMode
+from netconsole.core.v2_integer_identity import decode_id
+
+
+class IntegerManagedTask(str, Enum):
+    QUICK_PING = "quick_ping"
+    HEARTBEAT = "heartbeat"
+
+
+class IntegerManagedProfile(str, Enum):
+    QUICK_PING = "quick_ping"
+    HEARTBEAT = "heartbeat"
+
+
+_IDS = ("site_id", "task_id", "session_id", "source_id", "generation_id", "device_id", "address_id")
+_ROLES = frozenset({"PRIMARY", "BACKUP"})
+_CAPABILITY_RE = re.compile(r"[a-z0-9]{48,96}")
+_DRAIN_SECONDS = 12.0
+
+
+@dataclass(frozen=True, slots=True)
+class IntegerManagedTestManifest:
+    """Typed identity shared by a mounted TEST owner and its future profiles."""
+
+    task: IntegerManagedTask
+    profile: IntegerManagedProfile
+    site_id: int
+    task_id: int
+    session_id: int
+    source_id: int
+    generation_id: int
+    device_id: int
+    address_id: int
+    role: str
+    launch_id: str
+    start_capability: str
+
+    @classmethod
+    def from_raw(
+        cls,
+        raw: object,
+        *,
+        launch_id: str,
+        session_token: str,
+        expected_task: IntegerManagedTask,
+        expected_profile: IntegerManagedProfile,
+    ) -> "IntegerManagedTestManifest":
+        if (
+            runtime_mode() is not RuntimeMode.TEST
+            or os.environ.get("NETCONSOLE_STORAGE_MODE") != "isolated_test"
+            or os.environ.get("NETCONSOLE_ALLOW_PRODUCTION_WRITE") != "0"
+            or os.environ.get("NETCONSOLE_COLLECTION_MODE") != "disabled"
+        ):
+            raise ValueError("integer managed TEST owner requires isolated TEST storage")
+        expected_keys = {*_IDS, "task", "profile", "role", "launch_id", "start_capability"}
+        if type(raw) is not dict or raw.keys() != expected_keys:
+            raise ValueError("invalid isolated integer TEST manifest")
+        if raw["launch_id"] != launch_id:
+            raise ValueError("integer TEST launch scope changed")
+        try:
+            task = IntegerManagedTask(raw["task"])
+            profile = IntegerManagedProfile(raw["profile"])
+            values = {key: decode_id(raw[key]) for key in _IDS}
+        except (TypeError, ValueError):
+            raise ValueError("invalid isolated integer TEST manifest resource IDs") from None
+        role = raw["role"]
+        capability = raw["start_capability"]
+        if (
+            task.value != profile.value
+            or task is not expected_task
+            or profile is not expected_profile
+            or type(role) is not str
+            or role not in _ROLES
+            or type(capability) is not str
+            or _CAPABILITY_RE.fullmatch(capability) is None
+            or compare_digest(capability, session_token)
+        ):
+            raise ValueError("integer TEST task/profile/role authority mismatch")
+        return cls(
+            task=task,
+            profile=profile,
+            role=role,
+            launch_id=launch_id,
+            start_capability=capability,
+            **values,
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class IntegerManagedOwnerSnapshot:
+    state: str
+    drain_unconfirmed: bool
+
+
+class IntegerManagedOwner:
+    """One admitted TEST profile with shared authorization and shutdown semantics."""
+
+    def __init__(
+        self,
+        manifest: IntegerManagedTestManifest,
+        *,
+        capture: Callable[[], object],
+        stop: Callable[[], None],
+        child_exit_confirmed: Callable[[], bool],
+        on_completed: Callable[[object], None],
+        on_failed: Callable[[Exception], str],
+        thread_name: str,
+    ) -> None:
+        if type(manifest) is not IntegerManagedTestManifest or manifest.task.value != manifest.profile.value:
+            raise ValueError("typed integer TEST manifest required")
+        self._manifest = manifest
+        self._capture = capture
+        self._stop = stop
+        self._child_exit_confirmed = child_exit_confirmed
+        self._on_completed = on_completed
+        self._on_failed = on_failed
+        self._thread_name = thread_name
+        self._lock = Lock()
+        self._shutting_down = Event()
+        self._authority: str | None = manifest.start_capability
+        self._worker: Thread | None = None
+        self._state = "READY"
+        self._drain_unconfirmed = False
+
+    def is_shutting_down(self) -> bool:
+        return self._shutting_down.is_set()
+
+    def snapshot(self) -> IntegerManagedOwnerSnapshot:
+        with self._lock:
+            return IntegerManagedOwnerSnapshot(self._state, self._drain_unconfirmed)
+
+    def start(self, supplied: Sequence[str]) -> IntegerManagedOwnerSnapshot:
+        with self._lock:
+            if self._shutting_down.is_set():
+                raise RuntimeError("integer managed TEST owner is stopping")
+            if self._authority is None:
+                raise RuntimeError("integer managed TEST start authority used")
+            if (
+                len(supplied) != 1
+                or type(supplied[0]) is not str
+                or not supplied[0].isascii()
+                or not compare_digest(supplied[0], self._authority)
+            ):
+                raise PermissionError("integer managed TEST start authority required")
+            self._authority = None
+            self._worker = Thread(target=self._execute, name=self._thread_name, daemon=False)
+            self._state = "RUNNING"
+            try:
+                self._worker.start()
+            except RuntimeError:
+                self._worker = None
+                self._state = "FAILED_UNCONFIRMED"
+                raise RuntimeError("integer managed TEST worker did not start") from None
+            return IntegerManagedOwnerSnapshot(self._state, self._drain_unconfirmed)
+
+    def request_shutdown(self) -> None:
+        self._shutting_down.set()
+        self._stop()
+
+    def stop_and_join(self) -> bool:
+        self.request_shutdown()
+        with self._lock:
+            self._authority = None
+            worker = self._worker
+            if self._state == "READY":
+                self._state = "STOPPED"
+        if worker is not None:
+            worker.join(_DRAIN_SECONDS)
+        try:
+            drained = (worker is None or not worker.is_alive()) and bool(self._child_exit_confirmed())
+        except Exception:  # noqa: BLE001 - failed child confirmation is a failed drain
+            drained = False
+        if not drained:
+            with self._lock:
+                self._drain_unconfirmed = True
+        return drained
+
+    def _execute(self) -> None:
+        try:
+            result = self._capture()
+            self._on_completed(result)
+        except Exception as error:  # noqa: BLE001 - terminal state is supplied by the durable owner
+            try:
+                state = self._on_failed(error)
+            except Exception:  # noqa: BLE001 - preserve an unconfirmed terminal write
+                state = "FAILED_UNCONFIRMED"
+            with self._lock:
+                self._state = state
+        else:
+            with self._lock:
+                self._state = "COMPLETED"

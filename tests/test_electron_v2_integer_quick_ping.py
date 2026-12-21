@@ -118,7 +118,10 @@ def prepared(monkeypatch, tmp_path):
     return site, request, {
         "session_token": _SESSION,
         "integer_site": {"root": str(run), "site_id": site.site_id, "launch_id": _LAUNCH},
-        "integer_quick_ping": {**scope, "launch_id": _LAUNCH, "start_capability": _CAPABILITY},
+        "integer_quick_ping": {
+            **scope, "task": "quick_ping", "profile": "quick_ping",
+            "launch_id": _LAUNCH, "start_capability": _CAPABILITY,
+        },
     }
 
 
@@ -214,6 +217,19 @@ def test_actual_child_denies_no_manifest_and_bad_manifest_before_bind(prepared):
     assert "netconsole.electron_backend.startup_failed" in completed.stdout
     assert "netconsole.electron_backend.listening" not in completed.stdout
     assert _CAPABILITY not in completed.stdout + completed.stderr
+    assert not (site.directory / "raw" / "quick_ping").exists()
+
+
+def test_actual_child_denies_cross_profile_manifest_before_bind(prepared):
+    site, _, handshake = prepared
+    malformed = {**handshake, "integer_quick_ping": {**handshake["integer_quick_ping"], "profile": "heartbeat"}}
+    completed = subprocess.run(
+        _program("native"), input=json.dumps(malformed) + "\n", text=True,
+        capture_output=True, check=False, timeout=55,
+    )
+    assert completed.returncode == 3
+    assert "netconsole.electron_backend.startup_failed" in completed.stdout
+    assert "netconsole.electron_backend.listening" not in completed.stdout
     assert not (site.directory / "raw" / "quick_ping").exists()
 
 
