@@ -130,12 +130,13 @@ class _ReadOnlySite:
     directory: Path
     site_id: int
     closed: Event
+    domains: tuple[str, ...] = _DOMAINS
 
     def active(self) -> bool:
         return not self.closed.is_set()
 
     def _open(self, store: str) -> sqlite3.Connection:
-        if not self.active() or store not in _DOMAINS:
+        if not self.active() or store not in self.domains:
             raise ValueError("persistent V2 Catalog lease or domain is not active")
         database = self.directory / (store + ".sqlite3")
         _no_live_journals(database)
@@ -153,7 +154,9 @@ class _ReadOnlySite:
 
 
 @contextmanager
-def open_pinned_catalog_scope(enrollment: TrustedV2CatalogEnrollment) -> Iterator[_ReadOnlySite]:
+def _open_pinned_catalog_scope(
+    enrollment: TrustedV2CatalogEnrollment, *, approved_static_file_id: str | None,
+) -> Iterator[_ReadOnlySite]:
     # The bootstrap owner supplies the real local NTFS root-pin implementation;
     # this import intentionally grants no fallback when that owner is missing.
     try:
@@ -169,13 +172,15 @@ def open_pinned_catalog_scope(enrollment: TrustedV2CatalogEnrollment) -> Iterato
         api = _Win32()
         acl = _PrivateCaptureAcl()
 
-        def pin(path: Path, *, directory: bool = False) -> int:
+        def pin(path: Path, *, directory: bool = False, expected_file_id: str | None = None) -> int:
             handle, identity = api.open_checked(
                 path, held, directory=directory, read_control=True, snapshot_reader=not directory,
             )
             acl.check(handle, protected=False)
             if f"{int(identity.volume):016x}" != root.volume_id:
                 raise ValueError("persistent V2 child crossed its approved volume")
+            if expected_file_id is not None and bytes(identity.file_id).hex() != expected_file_id:
+                raise ValueError("live Static Catalog file differs from operator receipt")
             return handle
 
         manifest = pin(enrollment.root / _MARKER)
@@ -199,16 +204,61 @@ def open_pinned_catalog_scope(enrollment: TrustedV2CatalogEnrollment) -> Iterato
             candidate = pin(directory / _ADDITIVE_MARKER)
             candidate_raw = api.read_snapshot(candidate, api.snapshot_length(candidate, _MAX_MARKER))
             _ready_marker(enrollment, candidate_raw, root.volume_id, root.file_id)
-        for domain in _DOMAINS:
+        domains = ("static",) if approved_static_file_id is not None else _DOMAINS
+        for domain in domains:
             path = directory / (domain + ".sqlite3")
-            handle = pin(path)
+            handle = pin(path, expected_file_id=approved_static_file_id)
             _no_live_journals(path)
             length = api.snapshot_length(handle, 1 << 50)
             _rollback_header(next(api.snapshot_chunks(handle, length), b""))
         closed = Event()
         held.callback(closed.set)
-        site = _ReadOnlySite(directory, enrollment.site_id, closed)
-        for domain in _DOMAINS:
+        site = _ReadOnlySite(directory, enrollment.site_id, closed, domains)
+        for domain in domains:
             with closing(site._open(domain)):
                 pass
+        yield site
+
+
+@contextmanager
+def open_pinned_catalog_scope(enrollment: TrustedV2CatalogEnrollment) -> Iterator[_ReadOnlySite]:
+    """Existing four-domain closed reader; product callers are unchanged."""
+    with _open_pinned_catalog_scope(enrollment, approved_static_file_id=None) as site:
+        yield site
+
+
+@dataclass(frozen=True, slots=True)
+class TrustedLiveStaticCatalogEnrollment:
+    """Explicit operator lease separation, not a renderer/profile fallback."""
+
+    catalog: TrustedV2CatalogEnrollment
+    approved_static_file_id: str
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.catalog) is not TrustedV2CatalogEnrollment
+            or self.catalog.primary_site_id is not None
+            or self.catalog.approved_root_volume_id is None
+            or self.catalog.approved_root_file_id is None
+            or self.catalog.approved_snapshot_sha256 is None
+            or not _hex(self.approved_static_file_id, 32)
+        ):
+            raise ValueError("live Static requires an independently pinned original-site enrollment")
+
+
+@contextmanager
+def open_pinned_live_static_catalog_scope(
+    enrollment: TrustedLiveStaticCatalogEnrollment,
+) -> Iterator[_ReadOnlySite]:
+    """Hold only the authenticated Static domain, not a peer writer grant.
+
+    This does not permit reads/writes/journal recovery in Tasks, Dynamic,
+    History or Raw. Existing guarded collectors remain solely responsible
+    for their files and for confirming exit before any site switch.
+    """
+    if type(enrollment) is not TrustedLiveStaticCatalogEnrollment:
+        raise ValueError("explicit live Static enrollment is required")
+    with _open_pinned_catalog_scope(
+        enrollment.catalog, approved_static_file_id=enrollment.approved_static_file_id,
+    ) as site:
         yield site

@@ -591,3 +591,69 @@ def test_bounded_runner_keeps_confirmed_records_on_failure(bounded_owner, failur
         assert owner.release_after_confirmed_exit() and not exclusive
     assert paths[1].read_bytes() == paths[3].read_bytes() == _RAW_BYTES
     assert paths[2].read_bytes() and paths[4].read_bytes()
+
+
+def test_live_static_pages_during_exclusive_tasks_transaction(quick_ping, monkeypatch):
+    """Linux uses an emulated Windows driver; SQLite locks and transaction are real."""
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    from netconsole.repositories import v2_persistent_catalog as catalog
+    from netconsole.repositories import v2_persistent_quick_ping_admission as writer
+    from netconsole.repositories.v2_integer_catalog import IntegerCatalog
+    from netconsole.storage import v2_persistent_bootstrap
+
+    approval, tasks, guard, opened, exclusive = quick_ping
+    enrollment = approval.reservation.enrollment
+    pin = collector.pin_persistent_windows_root
+    monkeypatch.setattr(v2_persistent_bootstrap, "pin_persistent_windows_root", pin)
+    with pin(enrollment.root) as root:
+        monkeypatch.setattr(catalog, "_Win32", lambda: root.api)
+        monkeypatch.setattr(catalog, "_PrivateCaptureAcl", lambda: root.acl)
+        live = catalog.TrustedLiveStaticCatalogEnrollment(enrollment, (b"o" * 16).hex())
+        begin, commit = Event(), Event()
+        connect = sqlite3.connect
+
+        class PausingTasksTransaction(sqlite3.Connection):
+            def execute(self, sql, params=()):
+                if sql.startswith("INSERT INTO quick_ping_admissions"):
+                    assert self.in_transaction and exclusive == {guard}
+                    assert tasks.with_name(tasks.name + "-journal").exists()
+                    begin.set()
+                    assert commit.wait(5), "reader never released bounded writer"
+                return super().execute(sql, params)
+
+        def connect_with_pause(database_uri, *args, **kwargs):
+            if isinstance(database_uri, str) and database_uri.endswith("?mode=rw"):
+                kwargs["factory"] = PausingTasksTransaction
+            return connect(database_uri, *args, **kwargs)
+
+        monkeypatch.setattr(writer.sqlite3, "connect", connect_with_pause)
+        before = _snapshot(enrollment.root)
+        with catalog.open_pinned_live_static_catalog_scope(live) as site, ThreadPoolExecutor(max_workers=1) as pool:
+            assert tasks not in opened
+            listed = IntegerCatalog(site)
+            task = pool.submit(collector.admit_persistent_quick_ping, approval, approval.approved_request)
+            try:
+                assert begin.wait(5), "authorized Tasks transaction never reached precommit"
+                # This page reads actual Static SQLite while the independent
+                # Tasks rollback journal exists and the collector guard is held.
+                assert listed.list_devices(limit=1).items[0].device_id == 11
+                for domain in ("tasks", "dynamic", "history"):
+                    with pytest.raises(ValueError, match="domain"):
+                        site._open(domain)
+                assert not task.done()
+            finally:
+                commit.set()
+            assert task.result(timeout=5).task_id == 1
+            assert not exclusive
+            assert listed.list_devices(limit=1).items[0].device_id == 11
+        with pytest.raises(ValueError, match="lease"):
+            listed.list_devices(limit=1)
+        difference = {
+            path for path, value in _snapshot(enrollment.root).items() if before.get(path) != value
+        }
+        assert difference == {tasks.relative_to(enrollment.root)}
+        with pytest.raises(ValueError, match="operator receipt"):
+            with catalog.open_pinned_live_static_catalog_scope(replace(live, approved_static_file_id="b" * 32)):
+                pytest.fail("replaced Static identity reached reader")
