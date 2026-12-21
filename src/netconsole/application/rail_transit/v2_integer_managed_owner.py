@@ -190,7 +190,8 @@ class IntegerManagedOwner:
             return IntegerManagedOwnerSnapshot(self._state, self._drain_unconfirmed)
 
     def request_shutdown(self) -> None:
-        self._shutting_down.set()
+        with self._lock:
+            self._shutting_down.set()
         self._stop()
 
     def stop_and_join(self) -> bool:

@@ -1,9 +1,10 @@
 """H2 synthetic checks for the mounted integer TEST owner seam."""
 
-from threading import Event
+from threading import Event, Thread as TestThread
 
 import pytest
 
+from netconsole.application.rail_transit import v2_integer_managed_owner as owner_module
 from netconsole.application.rail_transit.v2_integer_managed_owner import (
     IntegerManagedOwner, IntegerManagedProfile, IntegerManagedTask, IntegerManagedTestManifest,
 )
@@ -103,6 +104,70 @@ def test_shutdown_keeps_unconfirmed_drain_evidence(manifest_raw):
     owner.start(["a" * 48])
     assert not owner.stop_and_join()
     assert owner.snapshot().drain_unconfirmed
+
+
+def test_stop_and_join_waits_for_start_admission(manifest_raw, monkeypatch):
+    worker_start_entered = Event()
+    release_worker_start = Event()
+    stopper_entered = Event()
+    stop_called = Event()
+    start_result = []
+    stop_result = []
+
+    class GatedWorker:
+        def __init__(self, *, target, name, daemon):
+            self.target = target
+            self.name = name
+            self.daemon = daemon
+
+        def start(self):
+            worker_start_entered.set()
+            assert release_worker_start.wait(2)
+
+        def join(self, _timeout):
+            return None
+
+        def is_alive(self):
+            return False
+
+    monkeypatch.setattr(owner_module, "Thread", GatedWorker)
+    owner = IntegerManagedOwner(
+        _manifest(manifest_raw),
+        capture=lambda: None,
+        stop=stop_called.set,
+        child_exit_confirmed=lambda: True,
+        on_completed=lambda _result: None,
+        on_failed=lambda _error: "FAILED",
+        thread_name="h2-test-owner",
+    )
+
+    def start_owner():
+        try:
+            start_result.append(owner.start(["a" * 48]))
+        except BaseException as error:  # noqa: BLE001 - report the worker thread failure below
+            start_result.append(error)
+
+    def stop_owner():
+        stopper_entered.set()
+        stop_result.append(owner.stop_and_join())
+
+    starter = TestThread(target=start_owner)
+    stopper = TestThread(target=stop_owner)
+    starter.start()
+    assert worker_start_entered.wait(2)
+    stopper.start()
+    assert stopper_entered.wait(2)
+    try:
+        assert not stop_called.wait(0.2)
+    finally:
+        release_worker_start.set()
+        starter.join(2)
+        stopper.join(2)
+
+    assert not starter.is_alive() and not stopper.is_alive()
+    assert start_result and start_result[0].state == "RUNNING"
+    assert stop_result == [True]
+    assert stop_called.is_set()
 
 def test_implicit_old_manifest_is_only_for_explicitly_approved_quick_ping_mount(manifest_raw):
     raw = {key: value for key, value in manifest_raw.items() if key not in {"task", "profile"}}
