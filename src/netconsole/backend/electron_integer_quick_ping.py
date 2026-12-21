@@ -1,4 +1,4 @@
-"""Authenticated, isolated Electron TEST ownership for one integer Quick Ping run."""
+"""Electron Quick Ping backends: isolated TEST compatibility and formal Desktop service."""
 
 from __future__ import annotations
 
@@ -12,6 +12,10 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from netconsole.application.rail_transit.v2_integer_quick_ping import (
     IntegerQuickPingOwner, read_verified_integer_quick_ping_facts,
 )
+from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (
+    TrustedQuickPingFactsApproval, publish_completed_quick_ping_facts,
+)
+from netconsole.application.rail_transit.v2_persistent_quick_ping_native import WindowsDesktopQuickPingAdapter
 from netconsole.application.rail_transit.v2_integer_managed_owner import (
     IntegerManagedCapacityFull, IntegerManagedOwner, IntegerManagedOwnerStopping, IntegerManagedProfile,
     IntegerManagedStartUsed,
@@ -29,6 +33,29 @@ from netconsole.services.job_center.local_process_adapter import default_process
 _API = "/api/v2/integer/quick-ping"
 _START_HEADER = "x-netconsole-quick-ping-start"
 _NO_STORE = {"Cache-Control": "no-store"}
+
+
+class IntegerQuickPingDesktopApplication:
+    """Callable Desktop service over the formally approved Raw/Facts chain."""
+
+    def __init__(self, approval: TrustedQuickPingFactsApproval):
+        if runtime_mode() is not RuntimeMode.DESKTOP:
+            raise ValueError("formal integer Quick Ping requires RuntimeMode.DESKTOP")
+        if type(approval) is not TrustedQuickPingFactsApproval:
+            raise ValueError("formal integer Quick Ping approval is required")
+        self._approval = approval
+        self._adapter = WindowsDesktopQuickPingAdapter(approval.start, approval.slots)
+        self._run = None
+
+    def run(self) -> int:
+        if self._run is None:
+            self._run = self._adapter.run()
+        return publish_completed_quick_ping_facts(
+            self._approval, self._run, current_launch_id=self._approval.launch_id,
+        )
+
+    def release_after_confirmed_exit(self) -> bool:
+        return self._adapter.release_after_confirmed_exit()
 
 
 class IntegerQuickPingTestApplication:

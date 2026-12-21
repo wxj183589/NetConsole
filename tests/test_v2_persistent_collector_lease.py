@@ -701,6 +701,15 @@ def test_formal_quick_ping_facts_written_and_read_back_before_terminal(facts_tri
     assert _snapshot(root) == after
 
 
+def test_formal_quick_ping_facts_approval_accepts_a_real_target(facts_trial):
+    facts, authority, _tasks, _history, _paths, _proof = facts_trial
+    start = collector.TrustedQuickPingDispatchApproval(
+        authority.start.scope, authority.start.approved_admission, "192.0.2.10",
+    )
+    slots = tuple(replace(slot, start=start) for slot in authority.slots)
+    facts.TrustedQuickPingFactsApproval(start, authority.launch_id, authority.history_file_id, slots)
+
+
 def test_formal_facts_exact_retry_only_if_terminal_failed(facts_trial, monkeypatch):
     facts, authority, tasks, history, _paths, proof = facts_trial
     run = proof()

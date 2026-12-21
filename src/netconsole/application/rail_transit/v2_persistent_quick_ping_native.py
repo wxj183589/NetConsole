@@ -1,8 +1,9 @@
-"""Optional detached Windows loopback qualification; no product caller."""
+"""Pinned Windows fping adapters for formal V2 Quick Ping execution."""
 
 from contextlib import ExitStack
 from datetime import datetime
 from hashlib import sha256
+from ipaddress import ip_address
 import os
 from pathlib import Path
 from queue import Empty, Full, Queue
@@ -16,6 +17,8 @@ from netconsole.application.rail_transit.v2_persistent_quick_ping_runner import 
     BoundedQuickPingRawRun, _BoundedQuickPingOwner,
 )
 from netconsole.core.ping.fping_v5_runner import FPING_OUTPUT_LIMIT, _stop_process, resolve_fping_v5_paths
+from netconsole.core.runtime_environment import runtime_mode
+from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.shutdown_manager import shutdown_manager
 from netconsole.core.test_storage import safe_path
 from netconsole.storage.v2_windows_capture_probe import _Win32
@@ -34,7 +37,19 @@ _EOF = object()
 def _loopback_command(exe: Path, target: str) -> list[str]:
     if target != _LOOPBACK or exe.name != "fping.exe":
         raise ValueError("finite trial is restricted to bundled fping and IPv4 loopback")
-    return [str(exe), "-J", "-b", "64", "-c", "3", "-p", "100", "-t", str(_TIMEOUT_MS), _LOOPBACK]
+    return _fping_command(exe, target)
+
+
+def _fping_command(exe: Path, target: str) -> list[str]:
+    if exe.name != "fping.exe":
+        raise ValueError("formal Quick Ping requires the bundled fping executable")
+    try:
+        address = ip_address(target)
+    except ValueError as exc:
+        raise ValueError("formal Quick Ping requires a canonical IP target") from exc
+    if str(address) != target or address.is_unspecified or address.is_multicast:
+        raise ValueError("formal Quick Ping target must be a usable canonical IP")
+    return [str(exe), "-J", "-b", "64", "-c", "3", "-p", "100", "-t", str(_TIMEOUT_MS), target]
 
 
 def _pin_tools(stack: ExitStack) -> Path:
@@ -147,16 +162,16 @@ class _FiniteNativeChild:
         return self._status
 
 
-def _spawn_loopback(target: str, count: int, elapsed: float) -> _FiniteNativeChild:
-    if target != _LOOPBACK or not 4 <= count <= 8 or not 0 < elapsed <= 5:
-        raise ValueError("finite native trial requires explicit Raw capacity for data and summary")
+def _spawn_fping(target: str, count: int, elapsed: float) -> _FiniteNativeChild:
+    if not 4 <= count <= 8 or not 0 < elapsed <= 5:
+        raise ValueError("formal Quick Ping requires explicit Raw capacity for data and summary")
     budget_lease = default_process_budget().reserve()
     tools = ExitStack()
     try:
         exe = _pin_tools(tools)
         deadline = monotonic() + elapsed
         process = subprocess.Popen(
-            _loopback_command(exe, target), cwd=exe.parent, stdout=subprocess.PIPE,
+            _fping_command(exe, target), cwd=exe.parent, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=False,
             env={k: v for k, v in os.environ.items() if k.upper() != "NETCONSOLE_FPING_HEARTBEAT"},
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
@@ -166,6 +181,33 @@ def _spawn_loopback(target: str, count: int, elapsed: float) -> _FiniteNativeChi
         budget_lease.release()
         raise
     return _FiniteNativeChild(process, tools, deadline, budget_lease)
+
+
+def _spawn_loopback(target: str, count: int, elapsed: float) -> _FiniteNativeChild:
+    if target != _LOOPBACK or not 4 <= count <= 8 or not 0 < elapsed <= 5:
+        raise ValueError("finite native trial requires explicit Raw capacity for data and summary")
+    return _spawn_fping(target, count, elapsed)
+
+
+def _spawn_desktop(target: str, count: int, elapsed: float) -> _FiniteNativeChild:
+    return _spawn_fping(target, count, elapsed)
+
+
+class WindowsDesktopQuickPingAdapter:
+    """Production host adapter for one already-approved formal Quick Ping."""
+
+    def __init__(
+        self, approval: TrustedQuickPingDispatchApproval, slots: tuple[TrustedQuickPingRawSlot, ...],
+    ) -> None:
+        if runtime_mode() is not RuntimeMode.DESKTOP:
+            raise PermissionError("formal Quick Ping execution requires RuntimeMode.DESKTOP")
+        self._owner = _BoundedQuickPingOwner(approval, slots)
+
+    def run(self) -> BoundedQuickPingRawRun:
+        return self._owner.run(_spawn_desktop)
+
+    def release_after_confirmed_exit(self) -> bool:
+        return self._owner.release_after_confirmed_exit()
 
 
 class WindowsDetachedQuickPingTrial:

@@ -8,6 +8,7 @@ from time import monotonic
 import pytest
 
 from netconsole.application.rail_transit import v2_persistent_quick_ping_native as native
+from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.services.job_center.local_process_adapter import ProcessBudget, ProcessBudgetExceeded
 
 
@@ -86,6 +87,33 @@ def test_native_child_rejects_when_global_process_budget_is_full(monkeypatch):
     finally:
         lease.release()
     assert budget.snapshot().rejected == 1 and budget.snapshot().active == 0
+
+
+def test_desktop_fping_adapter_preserves_an_approved_real_target(monkeypatch, registry):
+    child = _Child(b'{"type":"resp","seq":0}\n')
+    exe = Path("C:/Program Files/NetConsole/fping/fping.exe")
+    budget = ProcessBudget(limit=1)
+    monkeypatch.setattr(native, "default_process_budget", lambda: budget)
+    monkeypatch.setattr(native, "_pin_tools", lambda _stack: exe)
+    commands = []
+
+    def popen(command, **kwargs):
+        commands.append(command)
+        return child
+
+    monkeypatch.setattr(native.subprocess, "Popen", popen)
+    owner = native._spawn_desktop("192.0.2.10", 4, 5.0)
+    records = tuple(owner.records())
+    assert len(records) == 1 and records[0][0] == b'{"type":"resp","seq":0}\n' and records[0][2] == 100
+    assert owner.finish() == 0
+    assert commands == [[str(exe), "-J", "-b", "64", "-c", "3", "-p", "100", "-t", "100", "192.0.2.10"]]
+    assert not registry and budget.snapshot().active == 0
+
+
+def test_desktop_adapter_rejects_non_desktop_runtime(monkeypatch):
+    monkeypatch.setattr(native, "runtime_mode", lambda: RuntimeMode.TEST)
+    with pytest.raises(PermissionError, match="RuntimeMode.DESKTOP"):
+        native.WindowsDesktopQuickPingAdapter(object(), ())
 
 
 @pytest.mark.parametrize("target,slots", [("192.0.2.1", 4), ("127.0.0.1", 3)])

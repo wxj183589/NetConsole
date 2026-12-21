@@ -3,6 +3,7 @@
 from contextlib import ExitStack
 from dataclasses import dataclass
 from hashlib import sha256
+from ipaddress import ip_address
 import json
 from math import isfinite
 import re
@@ -35,7 +36,6 @@ class TrustedQuickPingFactsApproval:
         values = (self.launch_id, self.history_file_id)
         if (
             type(self.start) is not TrustedQuickPingDispatchApproval
-            or self.start.approved_address != "127.0.0.1"
             or any(type(value) is not str or re.fullmatch("[0-9a-f]{32}", value) is None for value in values)
             or type(self.slots) is not tuple or not 4 <= len(self.slots) <= 8
             or any(type(slot) is not TrustedQuickPingRawSlot or slot.start != self.start for slot in self.slots)
@@ -44,6 +44,9 @@ class TrustedQuickPingFactsApproval:
             or len({file for slot in self.slots for file in (slot.raw_file_id, slot.receipt_file_id)}) != 2 * len(self.slots)
         ):
             raise ValueError("Quick Ping Facts requires explicitly approved detached History and Raw slots")
+        address = ip_address(self.start.approved_address)
+        if address.is_unspecified or address.is_multicast:
+            raise ValueError("Quick Ping Facts requires a usable approved IP target")
 
 
 def _unique(pairs):
