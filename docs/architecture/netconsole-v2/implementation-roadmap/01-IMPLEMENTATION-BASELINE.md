@@ -14,18 +14,18 @@
 | 当前工作分支 | `arena/27e59c2e-netconsole`（Arena 会话分支，**不是**正式 `nc-v2`，本轮按会话约束不切换、不推送） |
 | 当前工作树 HEAD | `c3db7c06a453412ad38cbee533fabfbdc7e370fb`（2026-12-22 00:21，`整合 Windows 隔离环回验收的正式 Quick Ping 有限进程桥`） |
 | 产品版本 | `v1.5.29`（`src/netconsole/core/version.py`，HEAD 与远程 nc-v2 一致） |
-| 祖先关系 | `git merge-base HEAD FETCH_HEAD = c3db7c0`；`HEAD` 是远程 `nc-v2` 的**直接祖先**；`git rev-list --left-right --count HEAD...FETCH_HEAD = 0 / 3585`——本地落后、本地无自有提交、无分叉 |
-| 3585 提交的实质 | 第二父 `67b49a146` 一侧有 3580 个提交（平行研发线），但与本分支树内容高度重合：`git diff --stat HEAD FETCH_HEAD` 净差异仅 **18 个文件、+1801/−28**，全部位于 Persistent Catalog / Static 导出 / 整数轨旁交换机 TEST 范围（见 §2） |
+| 祖先关系 | `git merge-base HEAD FETCH_HEAD = c3db7c0`；`HEAD` 是远程 `nc-v2` 的**直接祖先**；`git rev-list --left-right --count HEAD...FETCH_HEAD = 0 / 3585`（第三轮快照；第四轮复核为 0/3593，见 §5）——本地落后、本地无自有提交、无分叉 |
+| 3585 提交的实质 | 第二父 `67b49a146` 一侧有 3580 个提交（平行研发线），但与本分支树内容高度重合：`git diff --stat HEAD FETCH_HEAD` 净差异仅 **18 个文件、+1801/−28（第三轮历史快照，`cbb259d` 时点；第四轮复核已更新为 28 文件、+2635/−111，基线 `afb4e33`，见 §5）**，全部位于 Persistent Catalog / Static 导出 / 整数轨旁交换机 TEST 范围（见 §2） |
 
 ### 1.1 `c3db7c0` 的基线归属
 
 `c3db7c0` 是前两轮 Arena 审计（全仓审计、规范逐项核查）使用的 HEAD，现确认它同时是
 远程正式分支 `nc-v2` 在 2026-12-22 00:21 的状态，00:43 被远程新 HEAD 以合并方式继承。
 即：**前两轮结论基于正式分支的真实祖先提交，不是 Arena 私有分叉**。本轮差距矩阵基于
-当前工作树（`c3db7c0` 内容）；远程多出的 18 文件差异在 §2 逐项登记，登记为
+当前工作树（`c3db7c0` 内容）；远程多出的 18 文件差异（第三轮历史快照）在 §2 逐项登记（第四轮 28 文件口径见 §5），登记为
 「远程已前进、本工作树未同步」的增量，不改变矩阵状态判定（均为 TEST/运营方工具域）。
 
-### 1.2 远程 18 文件差异清单（`git diff --name-status HEAD FETCH_HEAD`）
+### 1.2 远程 18 文件差异清单（`git diff --name-status HEAD FETCH_HEAD`，第三轮历史快照；第四轮 28 文件更新见 §5）
 
 新增：`apps/desktop_electron/scripts/persistent-catalog-export-action.{mjs,d.mts,test.mjs}`、
 `src/netconsole/application/rail_transit/{v2_integer_trackside_switch.py, v2_static_catalog_publish.py}`、

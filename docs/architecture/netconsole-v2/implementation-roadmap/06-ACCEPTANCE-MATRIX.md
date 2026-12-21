@@ -7,7 +7,7 @@
 
 | 套件 | 结果 | 说明 |
 |---|---|---|
-| `test_ground_unattended_syslog_field_validation.py` | 33 passed + 1 failed；`TZ=Asia/Shanghai` 复跑失败例 passed | 失败例根因：`device_time` 用机器本地时区（`syslog_runtime.py:4156`）。登记为 D04 决策输入 |
+| `test_ground_unattended_syslog_field_validation.py` | 33 passed + 1 failed；`TZ=Asia/Shanghai` 复跑失败例 passed | 失败例根因：`device_time` 用机器本地时区（`syslog_runtime.py:4156`）。登记为 D04（规范已定）实施输入 |
 | `test_v2_integer_foundation.py` + `test_v2_integer_catalog.py` | 43 passed | 整数地基/目录（DAT-01/07）Linux 可信 |
 | `test_v2_collection_engine.py`、`test_v2_collection_file_raw.py`、`test_v2_collection_resource_probe.py`、`test_v2_collection_resources.py`、`test_trackside_ap_business_statistics.py`、`test_trackside_ap_business_snapshot.py` | 80 passed | COL-01/02/11、BIZ-03 Linux 可信 |
 | Renderer 定向 4 文件（RSSI/图表/QuickPing/Syslog locale） | 29 passed | NC-FIELD-020/021/026/027 展示层 |
@@ -43,7 +43,7 @@ ruff check <改动范围> ; git diff --check
 
 | 任务 | 环境层 | 关键命令/方法 | 量化/明确门槛 | 证据须含 |
 |---|---|---|---|---|
-| T00 基线同步 | Linux/Win 代码层 | `git merge-base`/18 文件 diff 复核；同步后重跑 §1 两套件 | 与本地差异逐文件关闭或登记；两套件结果不低于 §1 基线（43/80） | 同步清单+复跑日志 |
+| T00 基线同步 | Linux/Win 代码层 | `git merge-base`/远程差异 diff 复核（快照数见 01 §5：第三轮 18 文件、第四轮 28 文件，启动时重新 fetch 为准）；同步后重跑 §1 两套件 | 与本地差异逐文件关闭或登记；两套件结果不低于 §1 基线（43/80） | 同步清单+复跑日志 |
 | T01 决策冻结 | 文档评审 | 08 文档 D01~D12 逐项签收 | 每项有结论或延期降级方式；无空项 | 签收记录 |
 | T02 四域契约 | 集成（隔离） | `pytest test_v2_integer_foundation/test_v2_batch_journal/test_v2_collection_engine -q` | 四库跨域引用完整性 0 违例；同包重放新增=0；契约版本递增并过 B01 检查 | Schema diff+回滚演练记录 |
 | T03 整数正式入口 | Windows 正式环境 | Electron 正式启动（packaged）→整数运行时→目录页只读真机 | packaged 状态可达（解除 `static-product-entry.mjs:15` 阻断的决议路径）；错站 409；非 win32/无 enrollment 明确失败文案 | 安装态截图+日志；enrollment 工具演练 |
