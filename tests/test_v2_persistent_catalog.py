@@ -232,29 +232,41 @@ def test_readonly_organizations_fit_ap_controller_and_address_pages(enrolled):
     assert _snapshot(enrollment.root) == before
 
 
-def test_managed_catalog_child_real_loopback_admission_and_clean_pipe_shutdown(enrolled):
+def test_managed_catalog_child_real_loopback_admission_and_clean_pipe_shutdown(enrolled, monkeypatch):
     from http.client import HTTPConnection
     from io import StringIO
     import os
     from threading import Thread
     from time import monotonic, sleep
 
-    from netconsole.backend.v2_persistent_catalog_child import serve_from_parent
+    from netconsole.backend import v2_persistent_catalog_child as child
+    from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt
 
     site, issue = enrolled
     enrollment = issue()
     original = _snapshot(site.root)
+    profile = Path(Path.cwd().anchor) / "synthetic-operator-control"
+
+    def read_enrollment(location, *, expected_site_id, expected_site_schema):
+        assert location.directory == profile
+        assert location.volume_id == f"{_VOLUME:016x}" and location.file_id == "1" * 32
+        assert expected_site_id == _SITE and expected_site_schema == 3
+        return ApprovedCatalogReceipt(
+            enrollment.root, f"{_VOLUME:016x}", _ROOT_ID, _SITE, 3, "a" * 64,
+            enrollment.approved_ready_marker_sha256,
+        )
+
+    monkeypatch.setattr(child, "read_approved_catalog_receipt", read_enrollment)
     payload = {
-        "root": str(enrollment.root), "site_id": str(enrollment.site_id),
-        "profile": "persistent-readonly", "schema": 1,
-        "marker_sha256": enrollment.approved_ready_marker_sha256,
+        "control_directory": str(profile), "control_volume_id": f"{_VOLUME:016x}", "control_file_id": "1" * 32,
+        "site_id": str(enrollment.site_id), "profile": "persistent-readonly", "schema": 1,
         "session_token": _TOKEN, "launch_id": _LAUNCH,
     }
     output = StringIO()
     codes = []
     read_fd, write_fd = os.pipe()
     with os.fdopen(read_fd) as incoming, os.fdopen(write_fd, "w") as parent:
-        thread = Thread(target=lambda: codes.append(serve_from_parent(incoming, output)), daemon=True)
+        thread = Thread(target=lambda: codes.append(child.serve_from_parent(incoming, output)), daemon=True)
         thread.start()
         try:
             parent.write(json.dumps(payload) + "\n")
@@ -312,3 +324,16 @@ def test_managed_catalog_bad_or_unapproved_input_never_announces_listener(enroll
         output = StringIO()
         assert serve_from_parent(StringIO(message + "\n"), output) == 1
         assert output.getvalue() == '{"event":"startup-blocked"}\n'
+
+
+def test_pinned_ready_digest_cannot_override_conflicting_operator_source_identity(enrolled):
+    _, issue = enrolled
+    original = issue()
+    for identity in [(_VOLUME + 1, _ROOT_ID, "a"), (_VOLUME, "f" * 32, "a"), (_VOLUME, _ROOT_ID, "b")]:
+        volume, root_id, source_digest = identity
+        mismatched = catalog.TrustedV2CatalogEnrollment(
+            original.root, _SITE, original.approved_ready_marker_sha256,
+            f"{volume:016x}", root_id, source_digest * 64,
+        )
+        with pytest.raises(ValueError), _open(mismatched):
+            pytest.fail("matching READY bytes do not override a mismatched control receipt")

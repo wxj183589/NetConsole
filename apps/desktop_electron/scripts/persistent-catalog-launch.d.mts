@@ -1,6 +1,7 @@
 export interface ApprovedCatalogActivation {
-  readonly root: string
-  readonly markerSha256: string
+  readonly controlDirectory: string
+  readonly controlVolumeId: string
+  readonly controlFileId: string
   readonly siteId: string
   readonly pythonExecutable: string
   readonly backendSourceRoot: string

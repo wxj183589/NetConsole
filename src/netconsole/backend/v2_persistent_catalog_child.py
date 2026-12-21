@@ -13,11 +13,18 @@ import uvicorn
 
 from netconsole.backend.v2_persistent_catalog import open_v2_persistent_catalog
 from netconsole.core.v2_integer_identity import decode_id
+from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
 from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
+from netconsole.storage.v2_catalog_operator_receipt import (
+    TrustedCatalogReceiptLocation, read_approved_catalog_receipt,
+)
 
 _MAX_LINE = 8192
 _PROFILE = "persistent-readonly"
-_FIELDS = {"schema", "profile", "root", "site_id", "marker_sha256", "session_token", "launch_id"}
+_FIELDS = {
+    "schema", "profile", "control_directory", "control_volume_id", "control_file_id",
+    "site_id", "session_token", "launch_id",
+}
 
 
 def _read_control(stream):
@@ -48,12 +55,20 @@ def serve_from_parent(control: TextIO, output: TextIO, *, app_owner=open_v2_pers
             type(request) is not dict or request.keys() != _FIELDS
             or type(request["schema"]) is not int or request["schema"] != 1
             or request["profile"] != _PROFILE
-            or not isinstance(request["root"], str) or not 1 <= len(request["root"]) <= 2048
-            or not isinstance(request["marker_sha256"], str)
+            or not isinstance(request["control_directory"], str)
+            or not 1 <= len(request["control_directory"]) <= 2048
         ):
             raise ValueError("invalid approved Catalog handoff")
+        control_directory = Path(request["control_directory"])
+        if str(control_directory) != request["control_directory"]:
+            raise ValueError("operator control path spelling must be canonical")
+        receipt = read_approved_catalog_receipt(
+            TrustedCatalogReceiptLocation(control_directory, request["control_volume_id"], request["control_file_id"]),
+            expected_site_id=decode_id(request["site_id"]), expected_site_schema=_SCHEMA_VERSION,
+        )
         enrollment = TrustedV2CatalogEnrollment(
-            Path(request["root"]), decode_id(request["site_id"]), request["marker_sha256"],
+            receipt.root, receipt.site_id, receipt.ready_marker_sha256,
+            receipt.root_volume_id, receipt.root_file_id, receipt.static_snapshot_sha256,
         )
         with app_owner(
             enrollment, session_token=request["session_token"], launch_id=request["launch_id"],

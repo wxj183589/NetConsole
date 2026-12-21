@@ -1,0 +1,143 @@
+"""Actual readonly receipt bytes; synthetic OS lease/identity on Linux."""
+from contextlib import contextmanager
+import hashlib
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from netconsole.storage import v2_catalog_operator_receipt as reader
+
+_VOLUME = "0000000000000007"
+_SITE = 9007199254740993
+
+
+@pytest.fixture
+def profile(tmp_path, monkeypatch):
+    # Physical data stays under pytest TEST. The logical owner profile and
+    # operational root below are fabricated handles, never accessed by Path.
+    loc = reader.TrustedCatalogReceiptLocation(
+        Path(Path.cwd().anchor) / "synthetic-operator-control",
+        _VOLUME, "1" * 32,
+    )
+    root = Path(Path.cwd().anchor) / "synthetic-persistent-data"
+    file = tmp_path / "fixture-only"
+    fields = {
+        "kind": "netconsole-v2-catalog-enrollment", "schema": 1, "state": "READY",
+        "root": str(root), "root_volume_id": _VOLUME, "root_file_id": "2" * 32,
+        "site_id": str(_SITE), "site_schema": 3,
+        "static_snapshot_sha256": "a" * 64, "ready_marker_sha256": "b" * 64,
+    }
+    held = {"active": False, "profile_volume": _VOLUME, "profile_file": loc.file_id, "receipt_volume": 7}
+
+    @contextmanager
+    def lease(directory):
+        assert directory == loc.directory
+        held["active"] = True
+        try:
+            yield SimpleNamespace(volume_id=held["profile_volume"], file_id=held["profile_file"])
+        finally:
+            held["active"] = False
+
+    class Native:
+        def open_checked(self, path, stack, *, directory, read_control, snapshot_reader):
+            assert held["active"] and path == loc.directory / "catalog-enrollment.json"
+            assert not directory and read_control and snapshot_reader
+            if file.is_symlink():
+                raise ValueError("synthetic alias rejected")
+            return stack.enter_context(file.open("rb")), SimpleNamespace(volume=held["receipt_volume"])
+
+        def snapshot_length(self, handle, limit):
+            assert handle.readable() and not handle.writable()
+            length = file.stat().st_size
+            if length > limit:
+                raise ValueError("synthetic oversized receipt")
+            return length
+
+        def read_snapshot(self, handle, length):
+            return handle.read(length)
+
+    class Acl:
+        def check(self, handle, *, protected):
+            assert held["active"] and not protected and not handle.writable()
+
+    monkeypatch.setattr(reader, "_protected_profile", lease)
+    monkeypatch.setattr(reader, "_Win32", Native)
+    monkeypatch.setattr(reader, "_PrivateCaptureAcl", Acl)
+    return loc, file, fields, held
+
+
+def _bytes(fields):
+    return json.dumps(fields, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+
+
+def _read(loc, site=_SITE):
+    return reader.read_approved_catalog_receipt(loc, expected_site_id=site, expected_site_schema=3)
+
+
+def test_read_exact_receipt_preserves_approved_independent_digest_and_source(profile):
+    loc, file, fields, held = profile
+    original = _bytes(fields)
+    file.write_bytes(original)
+    before = hashlib.sha256(file.read_bytes()).digest()
+    loaded = _read(loc)
+    assert loaded.root == Path(fields["root"]) and loaded.root_file_id == "2" * 32
+    assert loaded.site_id == _SITE and loaded.site_schema == 3
+    assert loaded.ready_marker_sha256 == "b" * 64 and loaded.static_snapshot_sha256 == "a" * 64
+    assert not held["active"] and hashlib.sha256(file.read_bytes()).digest() == before
+
+
+@pytest.mark.parametrize("change", [
+    {"state": "INCOMPLETE"}, {"site_id": "7001"}, {"site_schema": 4}, {"schema": True},
+    {"token": "not joined"}, {"endpoint": "not joined"}, {"ready_marker_sha256": "x"},
+    {"root_file_id": "1" * 32},
+])
+def test_reject_scope_or_shape_mismatch(profile, change):
+    loc, file, fields, _ = profile
+    file.write_bytes(_bytes({**fields, **change}))
+    with pytest.raises(ValueError):
+        _read(loc)
+
+
+def test_reject_missing_noncanonical_invalid_utf8_duplicate_and_oversize(profile):
+    loc, file, fields, _ = profile
+    with pytest.raises(FileNotFoundError):
+        _read(loc)
+    for raw in [
+        _bytes(fields) + b"\n", b"\xff", b'{"schema":1,' + _bytes(fields)[1:], b"x" * 4097,
+        _bytes({**fields, "root": str(loc.directory / "overlap")}),
+    ]:
+        file.write_bytes(raw)
+        with pytest.raises(ValueError):
+            _read(loc)
+
+
+def test_profile_identity_precheck_and_child_volume_and_symlink(profile):
+    loc, file, fields, held = profile
+    file.write_bytes(_bytes(fields))
+    held["profile_file"] = "3" * 32
+    with pytest.raises(ValueError, match="different native identity"):
+        _read(loc)
+    held["profile_file"] = loc.file_id
+    held["receipt_volume"] = 8
+    with pytest.raises(ValueError, match="approved volume"):
+        _read(loc)
+    held["receipt_volume"] = 7
+    target = file.with_name("fixture-target")
+    file.rename(target)
+    try:
+        file.symlink_to(target)
+    except OSError:
+        pytest.skip("TEST filesystem does not grant symlink creation")
+    with pytest.raises(ValueError, match="alias"):
+        _read(loc)
+
+
+def test_production_fails_closed_when_shared_profile_helper_missing(monkeypatch):
+    import sys
+
+    monkeypatch.setitem(sys.modules, "netconsole.storage.v2_persistent_bootstrap", None)
+    root = Path(Path.cwd().anchor) / "synthetic-profile-unavailable"
+    with pytest.raises(RuntimeError, match="not available"):
+        _read(reader.TrustedCatalogReceiptLocation(root, _VOLUME, "1" * 32))

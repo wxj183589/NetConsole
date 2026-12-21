@@ -23,9 +23,10 @@ export function dispatchCatalogDesktopEntry(argv, packaged, { legacy, catalog, b
 }
 
 function validateApproval(approval) {
-  if (!approval || ![approval.root, approval.pythonExecutable, approval.backendSourceRoot]
+  if (!approval || ![approval.controlDirectory, approval.pythonExecutable, approval.backendSourceRoot]
     .every(value => typeof value === 'string' && isAbsolute(value) && !value.includes('\0'))
-    || typeof approval.markerSha256 !== 'string' || !/^[0-9a-f]{64}$/u.test(approval.markerSha256)
+    || typeof approval.controlVolumeId !== 'string' || !/^[0-9a-f]{16}$/u.test(approval.controlVolumeId)
+    || typeof approval.controlFileId !== 'string' || !/^[0-9a-f]{32}$/u.test(approval.controlFileId)
     || typeof approval.siteId !== 'string' || !/^[1-9][0-9]{0,18}$/u.test(approval.siteId)
     || BigInt(approval.siteId) > maxWireId) throw new Error('Catalog activation unavailable')
   return approval
@@ -69,7 +70,7 @@ export async function confirmCatalogReadiness({ port, token, launchId, siteId, s
 }
 
 export async function launchApprovedCatalog(approved, { timeoutMs = 6000 } = {}) {
-  const { pythonExecutable, backendSourceRoot, root, markerSha256, siteId } = validateApproval(approved)
+  const { pythonExecutable, backendSourceRoot, controlDirectory, controlVolumeId, controlFileId, siteId } = validateApproval(approved)
   const launchId = randomBytes(16).toString('hex')
   const token = randomBytes(32).toString('base64url')
   const siteWireId = BigInt(siteId) <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(siteId) : siteId
@@ -118,7 +119,8 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000 } = {})
   })
   child.once('exit', () => { stderrlessFailure = true })
   child.stdin.write(JSON.stringify({
-    schema: 1, profile, root, site_id: siteWireId, marker_sha256: markerSha256, session_token: token, launch_id: launchId,
+    schema: 1, profile, control_directory: controlDirectory, control_volume_id: controlVolumeId,
+    control_file_id: controlFileId, site_id: siteWireId, session_token: token, launch_id: launchId,
   }) + '\n')
   try {
     const deadline = AbortSignal.timeout(timeoutMs)

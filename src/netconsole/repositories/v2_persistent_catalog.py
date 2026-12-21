@@ -38,6 +38,9 @@ class TrustedV2CatalogEnrollment:
     root: Path
     site_id: int
     approved_ready_marker_sha256: str
+    approved_root_volume_id: str | None = None
+    approved_root_file_id: str | None = None
+    approved_snapshot_sha256: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.root, Path) or not self.root.is_absolute() or ".." in self.root.parts:
@@ -45,6 +48,12 @@ class TrustedV2CatalogEnrollment:
         require_id(self.site_id)
         if not _hex(self.approved_ready_marker_sha256, 64):
             raise ValueError("independent persistent V2 enrollment pin is required")
+
+        values = (self.approved_root_volume_id, self.approved_root_file_id, self.approved_snapshot_sha256)
+        if any(value is not None for value in values) and not all(
+            _hex(value, width) for value, width in zip(values, (16, 32, 64), strict=True)
+        ):
+            raise ValueError("incomplete approved Catalog receipt identity")
 
 
 def _ready_marker(enrollment: TrustedV2CatalogEnrollment, raw: bytes, volume: str, root_id: str) -> None:
@@ -71,6 +80,12 @@ def _ready_marker(enrollment: TrustedV2CatalogEnrollment, raw: bytes, volume: st
         or not _hex(marker["root_volume_id"], 16) or marker["root_volume_id"] != volume
         or not _hex(marker["root_file_id"], 32) or marker["root_file_id"] != root_id
         or not _hex(marker["static_snapshot_sha256"], 64)
+        or (enrollment.approved_snapshot_sha256 is not None and (
+            (volume, root_id, marker["static_snapshot_sha256"]) != (
+                enrollment.approved_root_volume_id, enrollment.approved_root_file_id,
+                enrollment.approved_snapshot_sha256,
+            )
+        ))
     ):
         raise ValueError("persistent V2 enrollment is not the approved READY site")
 
@@ -128,6 +143,10 @@ def open_pinned_catalog_scope(enrollment: TrustedV2CatalogEnrollment) -> Iterato
         raise RuntimeError("native persistent V2 enrollment authority is not available") from exc
 
     with pin_persistent_windows_root(enrollment.root) as root, ExitStack() as held:
+        if enrollment.approved_root_volume_id is not None and (root.volume_id, root.file_id) != (
+            enrollment.approved_root_volume_id, enrollment.approved_root_file_id,
+        ):
+            raise ValueError("persistent V2 root differs from operator receipt")
         api = _Win32()
         acl = _PrivateCaptureAcl()
 
