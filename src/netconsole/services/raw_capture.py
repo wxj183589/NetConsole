@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import os
 import re
@@ -467,8 +468,11 @@ class RawCaptureStore:
             "model": _safe_text(_result_value(device, "model", "") or _result_value(device, "device_model", "")),
             "system_version": _safe_text(_result_value(device, "system_version", "")),
         }
-        content_lines = [json.dumps(record, ensure_ascii=False, separators=(",", ":")) for record in records]
-        content = ("\n".join(content_lines) + ("\n" if content_lines else "")).encode("utf-8")
+        with io.BytesIO() as encoded:
+            for record in records:
+                encoded.write(json.dumps(record, ensure_ascii=False, separators=(",", ":")).encode("utf-8"))
+                encoded.write(b"\n")
+            content = encoded.getvalue()
         manifest: dict[str, object] = {
             "schema_version": RAW_CAPTURE_SCHEMA_VERSION,
             "capture_id": capture_id,

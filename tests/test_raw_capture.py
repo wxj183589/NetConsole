@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import json
 import subprocess
 import sys
@@ -639,7 +640,7 @@ def test_raw_capture_scopes_retries_and_ac_enable_without_changing_archive(tmp_p
     commands = [
         {"command": "same", "success": True, "output": "ac", "execution_id": "run:ac", "scope": "ac"},
         {"command": "same", "success": False, "output": "initial failure", "execution_id": "ap-a"},
-        {"command": "same", "success": True, "output": "retry result", "execution_id": "ap-a", "retry": True},
+        {"command": "same", "success": True, "output": "重试结果\n第二行", "execution_id": "ap-a", "retry": True},
         {"command": "empty", "success": True, "output": "", "execution_id": "ap-a"},
         {"command": "same", "success": False, "output": "other failure", "execution_id": "ap-b"},
         {"command": "missing", "success": True, "output": "unassigned"},
@@ -678,7 +679,13 @@ def test_raw_capture_scopes_retries_and_ac_enable_without_changing_archive(tmp_p
     ]
     with zipfile.ZipFile(str(result["archive_path"])) as archive:
         manifest = json.loads(archive.read("manifest.json"))
-        records = [json.loads(line) for line in archive.read("commands.jsonl").splitlines()]
+        raw_lines = archive.read("commands.jsonl")
+        records = [json.loads(line) for line in raw_lines.splitlines()]
+    assert raw_lines == b"".join(
+        (json.dumps(record, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+        for record in records
+    )
+    assert hashlib.sha256(raw_lines).hexdigest() == manifest["content_sha256"]
     assert manifest["per_ap_integrity"] == result["per_ap_integrity"]
     assert [record["raw_output"] for record in records] == [command["output"] for command in commands]
     assert [record["sequence"] for record in records] == list(range(1, len(commands) + 1))
