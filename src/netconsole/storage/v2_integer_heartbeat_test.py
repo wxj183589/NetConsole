@@ -120,16 +120,17 @@ class IntegerHeartbeatTestWriter:
             or self._end + len(data) > _MAX_BYTES or _check_regular(self._raw) != self._end
         ):
             raise ValueError("Heartbeat Raw receipt bounds or extent mismatch")
-        sequence = _probe_sequence(data)
-        if sequence is not None and sequence in self._probes:
-            raise ValueError("duplicate native Heartbeat probe within one run")
         append_durable_raw(self._raw, confirmed_end=self._end, payload=data)
         self._index.execute("INSERT INTO receipt VALUES (?,?,?,?,?,?)", (
             self._count + 1, self._end, len(data), sha256(data).hexdigest(), stamp, timeout_ms,
         ))
         self._count += 1
         self._end += len(data)
+        # Report invalid/wrong native proof only after the exact output is retained.
+        sequence = _probe_sequence(data)
         if sequence is not None:
+            if sequence in self._probes:
+                raise ValueError("duplicate native Heartbeat probe within one run")
             self._probes.add(sequence)
 
     def seal(self) -> None:

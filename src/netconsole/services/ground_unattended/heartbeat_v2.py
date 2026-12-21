@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import os
+from sqlite3 import Error as SQLiteError
 import subprocess
 import time
 from collections.abc import Callable, Iterator
@@ -32,6 +33,14 @@ from netconsole.core.v2_heartbeat_shard_contract import (
     HeartbeatRoster, heartbeat_shard_descriptor, heartbeat_shard_source,
 )
 from netconsole.core.v2_identity_contract import CaptureFormat, ObservationKey, StreamKey, TargetRole
+from netconsole.repositories.v2_integer_foundation import IntegerSite
+from netconsole.repositories.v2_integer_heartbeat_test import (
+    HeartbeatClaim, IntegerHeartbeatTestScope, finish_heartbeat_test_claim,
+    require_heartbeat_test_claim, reserve_heartbeat_test_claim,
+)
+from netconsole.storage.v2_integer_heartbeat_test import (
+    IntegerHeartbeatReplay, open_integer_heartbeat_test_raw, verify_heartbeat_test_running_raw,
+)
 from netconsole.storage.v2_collection_file_raw import FileReceiptSink
 from netconsole.storage.v2_heartbeat_timing_witness import TIMED_HEARTBEAT_SELECTOR, commit_witness
 from netconsole.storage.v2_syslog_test_segment import _require_test
@@ -215,6 +224,45 @@ def capture_windows_test_heartbeat_loopback(
             raise HeartbeatRawDrainIncomplete()
         segment.seal(count)
         return count
+
+
+def capture_windows_test_integer_heartbeat(
+    site: IntegerSite,
+    scope: IntegerHeartbeatTestScope,
+    *,
+    stop_event: Event | None = None,
+    process_observer: Callable[[subprocess.Popen], None] | None = None,
+) -> IntegerHeartbeatReplay:
+    """One explicitly admitted integer TEST task; no old UUID artifacts or History writes."""
+    _require_windows_loopback_runner()
+
+    def check_stop() -> None:
+        if stop_event is not None and stop_event.is_set():
+            raise HeartbeatLoopbackCancelled()
+
+    check_stop()
+    reserve_heartbeat_test_claim(site, scope)
+    try:
+        check_stop()
+        with open_integer_heartbeat_test_raw(site, scope) as writer:
+            require_heartbeat_test_claim(site, scope, HeartbeatClaim.RUNNING, current_target=True)
+            check_stop()
+            run_windows_test_heartbeat_loopback(
+                writer.persist, stop_event=stop_event, process_observer=process_observer,
+            )
+            check_stop()
+            writer.seal()
+        replay = verify_heartbeat_test_running_raw(site, scope)
+        check_stop()
+        finish_heartbeat_test_claim(site, scope, HeartbeatClaim.COMPLETED)
+        return replay
+    except BaseException as error:
+        state = HeartbeatClaim.CANCELLED if isinstance(error, HeartbeatLoopbackCancelled) else HeartbeatClaim.FAILED
+        try:
+            finish_heartbeat_test_claim(site, scope, state)
+        except (OSError, RuntimeError, ValueError, SQLiteError) as failure:
+            error.add_note(f"Heartbeat TEST terminal write unconfirmed: {type(failure).__name__}")
+        raise
 
 
 class HeartbeatRawDrainIncomplete(RuntimeError):

@@ -32,7 +32,7 @@ class IntegerHeartbeatTestScope:
     def __post_init__(self):
         for value in astuple(self)[:-1]:
             require_id(value)
-        if self.role not in ("PRIMARY", "BACKUP"):
+        if type(self.role) is not str or self.role not in ("PRIMARY", "BACKUP"):
             raise ValueError("Heartbeat requires a registered address role")
 
 
