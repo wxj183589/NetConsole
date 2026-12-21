@@ -1,0 +1,143 @@
+import { spawn } from 'node:child_process'
+import { randomBytes } from 'node:crypto'
+import { isAbsolute } from 'node:path'
+import { setTimeout as pause } from 'node:timers/promises'
+
+const flag = '--v2-persistent-catalog'
+const profile = 'persistent-readonly'
+const maxWireId = (1n << 63n) - 1n
+const maxLine = 8192
+
+export function selectCatalogDesktopEntry(argv, packaged) {
+  const flags = argv.filter(value => value === flag || value.startsWith(flag + '='))
+  if (!flags.length) return 'legacy'
+  return !packaged && flags.length === 1 && flags[0] === flag && argv.at(-1) === flag
+    && !argv.includes('--v2-integer-runtime') ? 'catalog' : 'blocked'
+}
+
+export function dispatchCatalogDesktopEntry(argv, packaged, { legacy, catalog, blocked }) {
+  const mode = selectCatalogDesktopEntry(argv, packaged)
+  if (mode === 'legacy') return legacy()
+  if (mode === 'blocked') return blocked()
+  return catalog()
+}
+
+function validateApproval(approval) {
+  if (!approval || ![approval.root, approval.pythonExecutable, approval.backendSourceRoot]
+    .every(value => typeof value === 'string' && isAbsolute(value) && !value.includes('\0'))
+    || typeof approval.markerSha256 !== 'string' || !/^[0-9a-f]{64}$/u.test(approval.markerSha256)
+    || typeof approval.siteId !== 'string' || !/^[1-9][0-9]{0,18}$/u.test(approval.siteId)
+    || BigInt(approval.siteId) > maxWireId) throw new Error('Catalog activation unavailable')
+  return approval
+}
+
+async function readBoundBody(response) {
+  const reader = response.body?.getReader()
+  if (!reader) throw new Error('Catalog readiness missing')
+  const parts = []
+  let size = 0
+  try {
+    for (;;) {
+      const { value, done } = await reader.read()
+      if (done) break
+      size += value.byteLength
+      if (size > maxLine) throw new Error('Catalog readiness too large')
+      parts.push(value)
+    }
+    return JSON.parse(Buffer.concat(parts).toString('utf8'))
+  } finally { await reader.cancel().catch(() => undefined) }
+}
+
+export async function confirmCatalogReadiness({ port, token, launchId, siteId, signal }) {
+  if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid Catalog listener')
+  const baseUrl = `http://127.0.0.1:${port}`
+  const response = await fetch(baseUrl + '/api/v2/integer/ready', {
+    redirect: 'error', signal,
+    headers: { 'X-NetConsole-Session': token },
+  })
+  if (!response.ok || response.headers.get('cache-control') !== 'no-store') {
+    throw new Error('Catalog readiness was not authenticated')
+  }
+  const ready = await readBoundBody(response)
+  if (
+    ready?.model !== 'netconsole-v2-integer' || ready?.schema_version !== 1
+    || ready?.profile !== profile || ready?.status !== 'ready' || ready?.launch_id !== launchId
+    || String(ready?.site_id) !== siteId
+    || (BigInt(siteId) > BigInt(Number.MAX_SAFE_INTEGER) && typeof ready?.site_id !== 'string')
+  ) throw new Error('Catalog readiness scope mismatch')
+  return baseUrl
+}
+
+export async function launchApprovedCatalog(approved, { timeoutMs = 6000 } = {}) {
+  const { pythonExecutable, backendSourceRoot, root, markerSha256, siteId } = validateApproval(approved)
+  const launchId = randomBytes(16).toString('hex')
+  const token = randomBytes(32).toString('base64url')
+  const siteWireId = BigInt(siteId) <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(siteId) : siteId
+  // Only the installed native Python receives approved paths, via inherited
+  // stdin. No repository/data selector, user profile or credential env reaches it.
+  const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^SYSTEMROOT$|^WINDIR$/iu.test(key)))
+  const child = spawn(pythonExecutable, ['-B', '-m', 'netconsole.backend.v2_persistent_catalog_child'], {
+    cwd: backendSourceRoot, env, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
+  })
+  let closedEvent = false
+  let stderrlessFailure = false
+  let announced
+  let buffered = ''
+  const finished = new Promise(resolve => child.once('close', (code, signal) => resolve({ code, signal })))
+  let closePromise
+  const close = () => closePromise ??= (async () => {
+    child.stdin.end('{"command":"shutdown"}\n')
+    const settled = await Promise.race([finished, pause(6500, null, { ref: false })])
+    if (!settled) {
+      child.kill()
+      const exited = await Promise.race([finished, pause(2000, null, { ref: false })])
+      if (!exited) throw new Error('Catalog child close unconfirmed')
+    }
+    if (!settled || settled.code !== 0 || settled.signal !== null || !closedEvent) {
+      throw new Error('Catalog child close unconfirmed')
+    }
+  })()
+  child.once('error', () => { stderrlessFailure = true })
+  child.stdin.on('error', () => { stderrlessFailure = true })
+  child.stdout.setEncoding('utf8')
+  child.stdout.on('data', chunk => {
+    if (stderrlessFailure) return
+    buffered += chunk
+    if (buffered.length > maxLine) { stderrlessFailure = true; return }
+    let newline
+    while ((newline = buffered.indexOf('\n')) >= 0) {
+      const line = buffered.slice(0, newline)
+      buffered = buffered.slice(newline + 1)
+      try {
+        const msg = JSON.parse(line)
+        if (msg?.event === 'listening' && Number.isInteger(msg.port) && announced === undefined) announced = msg.port
+        else if (msg?.event === 'closed' && !closedEvent) closedEvent = true
+        else stderrlessFailure = true
+      } catch { stderrlessFailure = true }
+    }
+  })
+  child.once('exit', () => { stderrlessFailure = true })
+  child.stdin.write(JSON.stringify({
+    schema: 1, profile, root, site_id: siteWireId, marker_sha256: markerSha256, session_token: token, launch_id: launchId,
+  }) + '\n')
+  try {
+    const deadline = AbortSignal.timeout(timeoutMs)
+    while (!deadline.aborted && !stderrlessFailure) {
+      if (announced !== undefined) {
+        try {
+          const baseUrl = await confirmCatalogReadiness({ port: announced, token, launchId, siteId, signal: deadline })
+          if (!stderrlessFailure) return Object.freeze({ baseUrl, launchId, siteId, token, close })
+        } catch (error) {
+          // Connection refusal may just be a not-yet-listening owned child.
+          // Any actual unauthenticated/wrong-scope response is a failure.
+          if (!(error instanceof TypeError) || error.cause?.code !== 'ECONNREFUSED') throw error
+        }
+      }
+      await pause(35)
+    }
+    throw new Error('Catalog child did not become ready')
+  } catch {
+    try { await close() } catch { /* Never claim a successful start with unknown owned shutdown. */ }
+    throw new Error('Persistent V2 Catalog start unconfirmed')
+  }
+}

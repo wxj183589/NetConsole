@@ -1,0 +1,46 @@
+import assert from 'node:assert/strict'
+import { createServer } from 'node:http'
+import { test } from 'node:test'
+import { confirmCatalogReadiness, dispatchCatalogDesktopEntry, selectCatalogDesktopEntry } from './persistent-catalog-launch.mjs'
+
+const flag = '--v2-persistent-catalog'
+
+test('only an exact development opt-in dispatches Catalog before legacy initialization', async () => {
+  const calls = []
+  const entries = {
+    legacy: () => calls.push('legacy'),
+    catalog: () => { calls.push('catalog'); throw new Error('unavailable') },
+    blocked: () => calls.push('blocked'),
+  }
+  assert.throws(() => dispatchCatalogDesktopEntry(['application', flag], false, entries), /unavailable/)
+  assert.deepEqual(calls, ['catalog'])
+  assert.equal(selectCatalogDesktopEntry(['application', '--v2-integer-runtime'], false), 'legacy')
+  assert.equal(selectCatalogDesktopEntry(['application', flag], true), 'blocked')
+  for (const args of [[flag, flag], [flag, '--data-root', 'invalid'], [flag + '=fixture'], ['--v2-integer-runtime', flag]]) {
+    assert.equal(selectCatalogDesktopEntry(['application', ...args], false), 'blocked')
+  }
+  dispatchCatalogDesktopEntry(['app','--some-existing-legacy-control'], false, entries)
+  assert.deepEqual(calls, ['catalog', 'legacy'])
+})
+
+test('readiness requires existing session header, no-store, exact persistent scope and precise IDs', async () => {
+  const config = { token: 'synthetic-header', launchId: 'a'.repeat(32), siteId: '9007199254740993' }
+  let extra = {}
+  const server = createServer((req, res) => {
+    assert.equal(req.url, '/api/v2/integer/ready')
+    if (req.headers['x-netconsole-session'] !== config.token) { res.writeHead(401).end(); return }
+    res.setHeader('Cache-Control', 'no-store')
+    res.end(JSON.stringify({model: 'netconsole-v2-integer', schema_version: 1, status: 'ready',
+      profile: 'persistent-readonly', site_id: config.siteId, launch_id: config.launchId, ...extra }))
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const port = server.address().port
+    assert.equal(await confirmCatalogReadiness({ ...config, port }), `http://127.0.0.1:${port}`)
+    for (extra of [{ profile: 'test' }, { launch_id: 'b'.repeat(32) },
+      { site_id: 9007199254740993 }, { site_id: '7001' }]) {
+      await assert.rejects(confirmCatalogReadiness({ ...config, port }), /scope mismatch/)
+    }
+    await assert.rejects(confirmCatalogReadiness({ ...config, token: 'wrong', port }), /not authenticated/)
+  } finally { await new Promise(resolve => server.close(resolve)) }
+})

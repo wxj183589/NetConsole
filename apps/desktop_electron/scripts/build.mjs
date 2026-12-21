@@ -38,7 +38,7 @@ async function buildMain(outputRoot) {
   const results = await Promise.allSettled([
     build({
       ...common,
-      entryPoints: [resolve(appRoot, 'src/main/index.ts')],
+      entryPoints: [resolve(appRoot, 'src/main/entry.ts')],
       outfile: resolve(outputRoot, 'main/index.cjs'),
     }),
     build({

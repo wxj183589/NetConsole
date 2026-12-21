@@ -230,3 +230,85 @@ def test_readonly_organizations_fit_ap_controller_and_address_pages(enrolled):
         assert client.get(f"{_PATH}/{_SITE}", params=query, headers=_HEADERS).json()["device"]["device_id"] == str(_SITE)
         assert client.post(org_url, headers=_HEADERS).status_code == 405
     assert _snapshot(enrollment.root) == before
+
+
+def test_managed_catalog_child_real_loopback_admission_and_clean_pipe_shutdown(enrolled):
+    from http.client import HTTPConnection
+    from io import StringIO
+    import os
+    from threading import Thread
+    from time import monotonic, sleep
+
+    from netconsole.backend.v2_persistent_catalog_child import serve_from_parent
+
+    site, issue = enrolled
+    enrollment = issue()
+    original = _snapshot(site.root)
+    payload = {
+        "root": str(enrollment.root), "site_id": str(enrollment.site_id),
+        "profile": "persistent-readonly", "schema": 1,
+        "marker_sha256": enrollment.approved_ready_marker_sha256,
+        "session_token": _TOKEN, "launch_id": _LAUNCH,
+    }
+    output = StringIO()
+    codes = []
+    read_fd, write_fd = os.pipe()
+    with os.fdopen(read_fd) as incoming, os.fdopen(write_fd, "w") as parent:
+        thread = Thread(target=lambda: codes.append(serve_from_parent(incoming, output)), daemon=True)
+        thread.start()
+        try:
+            parent.write(json.dumps(payload) + "\n")
+            parent.flush()
+            deadline = monotonic() + 10
+            while "\n" not in output.getvalue() and monotonic() < deadline:
+                sleep(0.02)
+            event = json.loads(output.getvalue().splitlines()[0])
+            assert event.keys() == {"event", "port"} and event["event"] == "listening"
+
+            def request(path, headers):
+                while monotonic() < deadline:
+                    connection = HTTPConnection("127.0.0.1", event["port"], timeout=1)
+                    try:
+                        connection.request("GET", path, headers=headers)
+                        response = connection.getresponse()
+                        return response.status, json.loads(response.read())
+                    except ConnectionRefusedError:
+                        sleep(0.03)
+                    finally:
+                        connection.close()
+                pytest.fail("owned Catalog listener did not become ready")
+
+            assert request("/api/v2/integer/ready", {})[0] == 401
+            status, body = request("/api/v2/integer/ready", _HEADERS)
+            assert status == 200 and body["site_id"] == str(_SITE)
+            assert body["profile"] == "persistent-readonly" and body["launch_id"] == _LAUNCH
+            status, body = request(f"{_PATH}?site_id={_SITE}", _HEADERS)
+            assert status == 200 and body["items"][0]["name"] == "SYNTHETIC ENROLLED CATALOG"
+        finally:
+            parent.close()  # Parent loss also releases the held scope.
+            thread.join(10)
+    assert not thread.is_alive() and codes == [0]
+    assert output.getvalue().splitlines()[-1] == '{"event":"closed"}'
+    assert all(secret not in output.getvalue() for secret in [str(site.root), _TOKEN, _LAUNCH])
+    assert _snapshot(site.root) == original
+    connection = HTTPConnection("127.0.0.1", event["port"], timeout=1)
+    with pytest.raises(ConnectionRefusedError):
+        connection.request("GET", "/api/v2/integer/ready")
+    connection.close()
+
+
+def test_managed_catalog_bad_or_unapproved_input_never_announces_listener(enrolled):
+    from io import StringIO
+
+    from netconsole.backend.v2_persistent_catalog_child import serve_from_parent
+
+    site, issue = enrolled
+    original = issue()
+    payload = {
+        "root": str(original.root), "site_id": str(original.site_id), "profile": "persistent-readonly",
+        "schema": 1, "marker_sha256": "0" * 64, "session_token": _TOKEN, "launch_id": _LAUNCH,
+    }
+    for message in [json.dumps(payload), '{"profile":"legacy"}', '{"schema":1,"schema":2}', "x" * 9000]:
+        output = StringIO()
+        assert serve_from_parent(StringIO(message + "\n"), output) == 1
+        assert output.getvalue() == '{"event":"startup-blocked"}\n'
