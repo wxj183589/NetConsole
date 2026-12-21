@@ -13,7 +13,7 @@ export interface IntegerRuntimeSite {
 
 export interface IntegerRuntimeArguments {
   siteRoot: string
-  siteId: string
+  siteId: IntegerRuntimeSiteId
   launchId: string
   loggerRoot: string
   pythonExecutable?: string

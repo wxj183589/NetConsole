@@ -10,6 +10,7 @@ import {
   type IntegerRuntimeBrowserWindowConstructor,
   type IntegerRuntimeBrowserWindowOptions,
   type IntegerRuntimeBrowserWindowSession,
+  type IntegerRuntimeSiteId,
 } from '../../scripts/integer-runtime-window.mjs'
 
 export { INTEGER_RUNTIME_FLAG }
@@ -18,7 +19,7 @@ export type IntegerRuntimeTestSession = IntegerRuntimeBrowserWindowSession
 
 interface IntegerRuntimeStartupOptions {
   siteRoot: string
-  siteId: string
+  siteId: IntegerRuntimeSiteId
   launchId: string
   loggerRoot: string
   dataRoot: string
@@ -45,7 +46,7 @@ export function readIntegerRuntimeTestStartupArguments(
 
   return Object.freeze({
     siteRoot: requireString(parsed.siteRoot, '--integer-site-root'),
-    siteId: requireString(parsed.siteId, '--integer-site-id'),
+    siteId: parsed.siteId,
     launchId: requireString(parsed.launchId, '--integer-launch-id'),
     loggerRoot: requireString(parsed.loggerRoot, '--integer-logger-root'),
     dataRoot,

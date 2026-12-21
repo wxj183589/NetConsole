@@ -94,4 +94,34 @@ describe('actual Electron V2 integer TEST startup consumer', () => {
     expect(calls[0].loggerRoot).toBe(`${WINDOWS_TEST_DATA_ROOT}\\_runs\\g6\\logger`)
     expect(calls[0].sessionToken).toMatch(/^[A-Za-z0-9_-]{43}$/)
   })
+
+  it('hands an ordinary canonical site ID to the wire as a Number', async () => {
+    const ordinaryArgs = [...args]
+    ordinaryArgs[ordinaryArgs.indexOf('--integer-site-id') + 1] = '7001'
+    const calls: IntegerRuntimeBrowserWindowOptions[] = []
+    const browserWindow = class {
+      async loadURL(): Promise<void> {}
+      isDestroyed(): boolean { return false }
+      destroy(): void {}
+    }
+
+    await startIntegerRuntimeTestWindow({
+      BrowserWindow: browserWindow,
+      pythonExecutable: 'D:\\NetConsole-Workspace\\NetConsole\\.venv\\Scripts\\python.exe',
+      cwd: 'D:\\study\\NetConsole-Workspace\\NetConsole\\src',
+      argv: ordinaryArgs,
+      environment: testEnvironment(),
+      runWindow: async (options) => {
+        calls.push(options)
+        return {
+          runtime: { baseUrl: 'http://127.0.0.1:43127', port: 43127, stop: async () => undefined },
+          snapshot: { kind: 'netconsole-v2-static-snapshot', schema: 1, site_id: 7001, records: {} },
+          window: new browserWindow(),
+          stop: async () => undefined,
+        }
+      },
+    })
+
+    expect(calls[0].integerSite?.site_id).toBe(7001)
+  })
 })

@@ -10,6 +10,8 @@ import {
 } from './integer-runtime-contract.mjs'
 
 const INTEGER_RUNTIME_FLAG = '--v2-integer-runtime'
+const INTEGER_RUNTIME_JSON_SAFE_ID = BigInt(Number.MAX_SAFE_INTEGER)
+const INTEGER_RUNTIME_SQLITE_MAX_ID = (1n << 63n) - 1n
 const REQUIRED_ARGUMENTS = [
   '--integer-site-root',
   '--integer-site-id',
@@ -44,11 +46,22 @@ export function parseIntegerRuntimeArguments(argv = []) {
   }
   return Object.freeze({
     siteRoot: values.get('--integer-site-root'),
-    siteId: values.get('--integer-site-id'),
+    siteId: parseIntegerRuntimeSiteId(values.get('--integer-site-id')),
     launchId: values.get('--integer-launch-id'),
     loggerRoot: values.get('--integer-logger-root'),
     ...(values.has('--python') ? { pythonExecutable: values.get('--python') } : {}),
   })
+}
+
+function parseIntegerRuntimeSiteId(value) {
+  if (typeof value !== 'string' || !/^[1-9][0-9]*$/u.test(value)) {
+    throw new Error('Integer runtime --integer-site-id must be a canonical positive decimal')
+  }
+  const parsed = BigInt(value)
+  if (parsed > INTEGER_RUNTIME_SQLITE_MAX_ID) {
+    throw new Error('Integer runtime --integer-site-id must be within SQLite int64')
+  }
+  return parsed <= INTEGER_RUNTIME_JSON_SAFE_ID ? Number(parsed) : value
 }
 
 export function buildIntegerRuntimeSnapshotDocument(snapshot) {

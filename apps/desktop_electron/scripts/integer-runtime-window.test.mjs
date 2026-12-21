@@ -46,6 +46,25 @@ test('requires the explicit integer runtime switch and all isolated roots', () =
   })
 })
 
+test('normalizes canonical CLI site IDs at the typed ingress', () => {
+  const parse = (siteId) => parseIntegerRuntimeArguments([
+    INTEGER_RUNTIME_FLAG,
+    '--integer-site-root', integerSite.root,
+    '--integer-site-id', siteId,
+    '--integer-launch-id', integerSite.launch_id,
+    '--integer-logger-root', `${integerSite.root}-logger`,
+  ]).siteId
+
+  assert.equal(parse('7001'), 7001)
+  assert.equal(parse(String(Number.MAX_SAFE_INTEGER)), Number.MAX_SAFE_INTEGER)
+  assert.equal(parse('9007199254740992'), '9007199254740992')
+  assert.equal(parse('9223372036854775807'), '9223372036854775807')
+
+  for (const siteId of ['0', '01', '+7001', '-7001', '7001x', '7001.0', '9223372036854775808']) {
+    assert.throws(() => parse(siteId), /integer-site-id/)
+  }
+})
+
 test('renders the authenticated snapshot in a hidden BrowserWindow without leaking the token', async () => {
   const calls = []
   const runtime = { baseUrl: 'http://127.0.0.1:43127', stop: async () => calls.push('runtime.stop') }
