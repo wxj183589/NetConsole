@@ -36,6 +36,10 @@ const detail = ref<IntegerCatalogDeviceDetail>()
 const selectedDevice = ref('')
 const detailError = ref('')
 const detailLoading = ref(false)
+const searchField = ref<'name' | 'device_id'>('name')
+const searchInput = ref('')
+const activeSearch = ref<{ field: 'name' | 'device_id'; value: string }>()
+const searchError = ref('')
 let detailRequest: AbortController | undefined
 let requestGeneration = 0
 let requestController: AbortController | undefined
@@ -48,7 +52,7 @@ const columns: NcTableColumn<IntegerDeviceRow>[] = [
   { key: 'state', label: '状态', valueType: 'status', width: 120, stretch: 'none' },
 ]
 
-const emptyText = computed(() => loaded.value ? '当前局点暂无设备' : '')
+const emptyText = computed(() => loaded.value ? (activeSearch.value ? '没有匹配的设备' : '当前局点暂无设备') : '')
 
 function asWireId(value: IntegerWireId | null): string {
   return value == null ? '' : String(value)
@@ -79,6 +83,7 @@ async function load(afterId?: IntegerWireId): Promise<void> {
     const page = await listIntegerCatalogDevices(requestedSiteId, {
       limit: pageSize,
       ...(afterId === undefined ? {} : { afterId }),
+      ...(activeSearch.value ? { search: { ...activeSearch.value } } : {}),
       signal: controller.signal,
     })
     if (
@@ -178,10 +183,35 @@ function loadNextOrganization(): void {
   if (nextOrganization.value !== null) void loadOrganizations(nextOrganization.value)
 }
 
+function submitSearch(): void {
+  if (!props.persistentReadOnly) return
+  const value = searchInput.value.trim()
+  searchError.value = ''
+  if (value && searchField.value === 'device_id'
+      && (!/^[1-9][0-9]{0,18}$/.test(value) || BigInt(value) > 9223372036854775807n)) {
+    searchError.value = '请输入有效的正整数设备 ID'
+    return
+  }
+  activeSearch.value = value ? { field: searchField.value, value } : undefined
+  rows.value = []
+  loaded.value = false
+  nextCursor.value = null
+  void load()
+}
+
+function clearSearch(): void {
+  searchInput.value = ''
+  submitSearch()
+}
+
 function reset(): void {
   rows.value = []
   loaded.value = false
   nextCursor.value = null
+  searchField.value = 'name'
+  searchInput.value = ''
+  searchError.value = ''
+  activeSearch.value = undefined
   siteId.value = ''
   siteName.value = ''
   organizationRequest?.abort()
@@ -226,6 +256,17 @@ onBeforeUnmount(() => {
       </ul>
       <el-button v-if="nextOrganization !== null" :loading="organizationLoading" @click="loadNextOrganization">下一页</el-button>
     </details>
+    <form v-if="persistentReadOnly" class="catalog-search" @submit.prevent="submitSearch">
+      <label>查询字段 <select v-model="searchField" aria-label="查询字段">
+        <option value="name">设备名称</option>
+        <option value="device_id">设备 ID（精确）</option>
+      </select></label>
+      <label>关键词 <input v-model="searchInput" aria-label="设备查询关键词" type="search" maxlength="100" /></label>
+      <button type="submit">查询</button>
+      <button type="button" @click="clearSearch">清除查询</button>
+      <span v-if="activeSearch">当前查询：{{ activeSearch.value }}</span>
+      <span v-if="searchError" role="alert">{{ searchError }}</span>
+    </form>
     <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon />
     <div v-else v-loading="loading && loaded" class="table-host">
       <el-skeleton v-if="loading && !loaded" :rows="6" animated />
@@ -275,7 +316,7 @@ onBeforeUnmount(() => {
       </template>
     </section>
     <div v-if="loaded" class="catalog-pagination">
-      <button type="button" :disabled="loading" @click="reset">返回首页</button>
+      <button type="button" :disabled="loading" @click="load()">返回首页</button>
       <button v-if="nextCursor !== null" type="button" :disabled="loading" @click="loadNext">下一页</button>
     </div>
   </section>
@@ -286,7 +327,7 @@ onBeforeUnmount(() => {
 .heading { display: flex; align-items: center; justify-content: space-between; min-height: 44px; }
 .heading h1 { margin: 0; }
 .site { color: var(--nc-text-muted); font-size: 13px; }
-.catalog-pagination { display: flex; gap: 8px; }
+.catalog-pagination, .catalog-search { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .table-host { display: flex; flex: 1; min-height: 0; flex-direction: column; }
 .table-host :deep(.nc-data-table) { flex: 1; min-height: 0; }
 .detail-link { color: var(--el-color-primary); text-decoration: underline; background: none; border: 0; cursor: pointer; text-align: left; }

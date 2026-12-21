@@ -89,10 +89,21 @@ def open_v2_persistent_catalog(
 
         @app.get("/api/v2/integer/catalog/devices")
         def devices(response: Response, site_id: str, after_id: str | None = None,
+                    name: str | None = Query(None, max_length=100), device_id: str | None = None,
                     limit: int = Query(100, ge=1, le=500)) -> dict:
             catalog = scope(site_id, response)
             cursor = _optional_id(after_id)
-            page = _read_catalog(lambda: catalog.list_devices(after_id=cursor, limit=limit))
+            if name is None and device_id is None:
+                page = _read_catalog(lambda: catalog.list_devices(after_id=cursor, limit=limit))
+            else:
+                identity = _optional_id(device_id)
+                if name is not None and (
+                    identity is not None or not name or name != name.strip() or any(ord(c) < 32 for c in name)
+                ):
+                    raise HTTPException(400, "invalid persistent V2 Catalog search", headers=_NO_STORE)
+                page = _read_catalog(lambda: catalog.find_devices(
+                    name_contains=name, exact_device_id=identity, after_id=cursor, limit=limit,
+                ))
             return {**binding, **_wire_page(page)}
 
         @app.get("/api/v2/integer/catalog/organizations")

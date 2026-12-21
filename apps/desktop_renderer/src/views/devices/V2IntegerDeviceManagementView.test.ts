@@ -208,3 +208,30 @@ it('aborts a late wrong-site detail for the same device and rejects mismatched i
   expect(wrapper.text()).not.toContain('192.0.2.1')
   wrapper.unmount()
 })
+
+it('submits and clears scoped backend search, aborting a stale prior query', async () => {
+  const wrapper = mountPersistent()
+  await flushPromises()
+  const slow = pendingRequest()
+  mocks.listIntegerCatalogDevices.mockImplementationOnce(() => slow.promise)
+  const field = wrapper.get('select[aria-label="查询字段"]')
+  const input = wrapper.get('input[aria-label="设备查询关键词"]')
+  await field.setValue('device_id')
+  await input.setValue(exactDevice.device_id)
+  await wrapper.get('form').trigger('submit')
+  expect(mocks.listIntegerCatalogDevices).toHaveBeenLastCalledWith(scopeA.site_id, {
+    limit: 100, signal: expect.any(AbortSignal), search: { field: 'device_id', value: exactDevice.device_id },
+  })
+  const oldSignal = mocks.listIntegerCatalogDevices.mock.lastCall?.[1].signal as AbortSignal
+  await wrapper.findAll('button').find(button => button.text() === '清除查询')!.trigger('click')
+  await flushPromises()
+  expect(oldSignal.aborted).toBe(true)
+  expect(mocks.listIntegerCatalogDevices).toHaveBeenLastCalledWith(scopeA.site_id, {
+    limit: 100, signal: expect.any(AbortSignal),
+  })
+  slow.resolve({ ...scopeA, ...relatedPage([{ ...exactDevice, name: 'stale result' }]) })
+  await flushPromises()
+  expect(wrapper.text()).toContain(exactDevice.name)
+  expect(wrapper.text()).not.toContain('stale result')
+  wrapper.unmount()
+})
