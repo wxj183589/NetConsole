@@ -684,3 +684,35 @@ def test_raw_capture_scopes_retries_and_ac_enable_without_changing_archive(tmp_p
     assert [record["sequence"] for record in records] == list(range(1, len(commands) + 1))
     assert records[0]["scope"] == "ac"
     assert records[2]["retry"] is True
+
+
+def test_raw_capture_does_not_scan_history_before_cleanup_that_will_measure_it(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    paths = PathResolver(data_root=tmp_path)
+    _settings(paths)
+    store = RawCaptureStore(paths)
+    store.usage("demo")
+    original = store._usage_signature
+    calls = 0
+
+    def count_signature() -> dict[str, str]:
+        nonlocal calls
+        calls += 1
+        return original()
+
+    monkeypatch.setattr(store, "_usage_signature", count_signature)
+    result = store.record_batch(
+        site_name="demo",
+        task_id="task",
+        session_id="session",
+        device={},
+        protocol="telnet",
+        task_type="trackside_ap_optical",
+        command_results=[{"command": "display version", "success": True, "output": "fixture"}],
+        status="SUCCESS",
+    )
+    assert result["stored"] is True
+    # One quota check during cleanup, one before writing, one refreshed index after publishing.
+    assert calls == 3
+    assert store.usage("demo")["global_bytes"] >= Path(str(result["archive_path"])).stat().st_size

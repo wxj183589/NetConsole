@@ -768,7 +768,6 @@ class RawCaptureStore:
         config = dict(config or self.settings())
         if not config.get("auto_cleanup"):
             return {"deleted": 0, "bytes_deleted": 0}
-        self._global_bytes()
         orphan_bytes = 0
         if not dry_run:
             for name in self._site_names(site_name):
