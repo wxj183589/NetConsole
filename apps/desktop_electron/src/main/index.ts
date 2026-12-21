@@ -38,6 +38,7 @@ import { StartupTimeline } from './startup-timeline'
 import { StartupProgressPage } from './startup-progress-page'
 import { ShutdownProgressPage } from './shutdown-progress-page'
 import { getManagedWindowTitle, setManagedWindowTitle } from './window-title'
+import { startIntegerRuntimeTestWindow, type IntegerRuntimeTestSession } from './integer-runtime-test-window'
 import {
   installRendererDiagnostics,
   safeDiagnosticUrl,
@@ -158,6 +159,7 @@ let closeToTrayEnabled = true
 let explicitQuitRequested = false
 let desktopSiteSwitching = false
 let backend: PythonBackendManager | undefined
+let integerRuntimeSession: IntegerRuntimeTestSession | undefined
 let createManagedBackend: ((dataRoot: string, activeSiteId: string, warmReplacement?: boolean) => PythonBackendManager) | undefined
 let backendStatusUnsubscribe: (() => void) | undefined
 const retiringBackends = new Set<PythonBackendManager>()
@@ -404,6 +406,21 @@ async function startDesktop(): Promise<void> {
       )
     },
   })
+  try {
+    integerRuntimeSession = await startIntegerRuntimeTestWindow({
+      BrowserWindow,
+      pythonExecutable: config.backendExecutable,
+      cwd: resolve(config.projectRoot, 'src'),
+    })
+    if (integerRuntimeSession) {
+      logger('ELECTRON_V2_INTEGER_TEST_WINDOW_READY')
+      return
+    }
+  } catch (cause) {
+    logger('ELECTRON_V2_INTEGER_TEST_WINDOW_FAILED', `type=${cause instanceof Error ? cause.name : 'unknown'}`)
+    requestExit(1)
+    return
+  }
   backend = createManagedBackend(config.dataRoot, startupSiteId)
   const developmentMenu = isDevelopmentMenuEnabled(config.devServerUrl)
   if (!developmentMenu) Menu.setApplicationMenu(null)
@@ -1982,6 +1999,11 @@ async function shutdown(restart?: BackendRestartShutdown): Promise<boolean> {
       ...(backend ? [backend] : []),
       ...retiringBackends,
     ])
+    if (integerRuntimeSession) {
+      await integerRuntimeSession.stop()
+      integerRuntimeSession = undefined
+      logger('ELECTRON_V2_INTEGER_TEST_WINDOW_STOPPED')
+    }
     const restartShutdown = restart ? { ticket: restart.ticket, reason: restart.reason } : undefined
     const managers = [...managedBackends]
     const stops = managers.map((value) => value.stop(value === backend ? restartShutdown : undefined))
