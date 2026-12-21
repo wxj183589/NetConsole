@@ -14,6 +14,7 @@ const appRoot = resolve(import.meta.dirname, '..')
 const projectRoot = resolve(appRoot, '..', '..')
 const unpackedRoot = resolve(projectRoot, 'dist', 'electron', 'win-unpacked')
 const buildEdition = String(process.env.NETCONSOLE_BUILD_EDITION || 'full').trim().toLowerCase()
+const portablePackageSmoke = process.env.NETCONSOLE_PORTABLE_PACKAGE_SMOKE === '1'
 if (buildEdition !== 'full') {
   throw new Error(`NETCONSOLE_BUILD_EDITION 当前仅允许 full，当前为：${buildEdition}`)
 }
@@ -344,6 +345,7 @@ const residue = walk(unpackedRoot).filter((path) => {
 })
 if (residue.length) throw new Error(`Electron 包检测到 Qt 残留：${residue.slice(0, 20).join(', ')}`)
 
+if (portablePackageSmoke) validatePortablePackageMarker()
 validateDeviceCommandProfiles()
 validateDeviceCompatibilityProfiles()
 validateFrozenLogPolicy()
@@ -1361,6 +1363,14 @@ function validatePackagedRuntimeIdentityLogs(dataRoot) {
   }
   console.log(`ELECTRON_LOG_COMMIT=${metadata.backend_commit}`)
   console.log(`BACKEND_LOG_COMMIT=${metadata.backend_commit}`)
+}
+
+function validatePortablePackageMarker() {
+  const marker = resolve(unpackedRoot, 'portable.mode')
+  if (!existsSync(marker) || readFileSync(marker, 'utf8') !== 'NetConsole portable mode\n') {
+    throw new Error('便携版制品缺少有效 portable.mode 标识。')
+  }
+  console.log('PORTABLE_PACKAGE_MARKER=PASS')
 }
 
 function validateElevatedLauncher() {
