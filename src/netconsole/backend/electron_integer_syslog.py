@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import ExitStack, asynccontextmanager
+from contextlib import ExitStack, asynccontextmanager, closing
 import os
 from pathlib import Path
 import re
@@ -16,7 +16,7 @@ from fastapi import FastAPI, HTTPException, Request, Response
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.test_storage import safe_path
-from netconsole.core.v2_integer_identity import decode_id
+from netconsole.core.v2_integer_identity import decode_id, encode_id
 from netconsole.services.ground_unattended.integer_syslog_runtime import IntegerSyslogRuntimeSession
 from netconsole.storage.v2_integer_syslog_test_receipt import IntegerSyslogTestReceiptStore
 
@@ -51,6 +51,7 @@ class IntegerSyslogTestApplication:
         self._session_owner: IntegerSyslogRuntimeSession | None = None
         self._resources: ExitStack | None = None
         self._terminal_count = 0
+        self._has_committed_run = False
         self._state = "READY"
         self._terminal_loss: dict[str, int | str] = {}
 
@@ -132,6 +133,7 @@ class IntegerSyslogTestApplication:
                 self._terminal_loss = self._session_owner.loss_snapshot()
                 self._terminal_count = len(self._session_owner.readback())
                 self._state = "UNAVAILABLE" if self._terminal_loss.get("failure_code") else "STOPPED"
+                self._has_committed_run = self._state == "STOPPED"
             except (OSError, RuntimeError, ValueError, sqlite3.Error):
                 self._terminal_loss.setdefault("failure_code", "EVIDENCE_READ_FAILED")
                 self._state = "UNAVAILABLE"
@@ -140,6 +142,29 @@ class IntegerSyslogTestApplication:
                 self._resources.close()
                 self._resources = None
                 self._session_owner = None
+
+    def _read_history(self, *, after_sequence: int, start_ns: int, end_ns: int, limit: int) -> dict:
+        directory = safe_path(self._directory / "integer-syslog" / str(self._run))
+        raw_path = safe_path(directory / "integer-syslog.raw")
+        index_path = safe_path(directory / "integer-syslog.sqlite3")
+        with raw_path.open("rb", buffering=0) as raw, closing(
+            sqlite3.connect(index_path.as_uri() + "?mode=ro", uri=True)
+        ) as db:
+            db.execute("PRAGMA query_only=ON")
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("BEGIN")
+            store = IntegerSyslogTestReceiptStore(
+                raw, db, site_id=self._site_id, run_id=self._run, session_id=self._session,
+                raw_stream_id=self._stream, read_only=True,
+            )
+            result = store.read_verified_history(
+                after_sequence=after_sequence, start_ns=start_ns, end_ns=end_ns, limit=limit,
+            )
+            for row in result["items"]:
+                for key in ("site_id", "run_id", "session_id", "raw_stream_id"):
+                    row[key] = encode_id(row[key])
+                row["received_ns"] = str(row["received_ns"])
+            return result
 
     def register(self, app: FastAPI) -> None:
         @app.post(f"{_API}/start")
@@ -174,6 +199,35 @@ class IntegerSyslogTestApplication:
             response.headers.update(_NO_STORE)
             with self._lock:
                 return self._state_payload()
+
+        @app.get(f"{_API}/history")
+        def history(
+            response: Response, site_id: str, launch_id: str, run_id: str, session_id: str,
+            start_ns: int, end_ns: int, after_sequence: int = 0, limit: int = 50,
+        ) -> dict:
+            # Registered only for the opt-in Syslog owner behind the existing desktop session middleware.
+            self._check_scope(site_id, launch_id)
+            if run_id != str(self._run) or session_id != str(self._session):
+                raise HTTPException(409, "integer Syslog History run scope changed", headers=_NO_STORE)
+            if (
+                not 0 <= after_sequence <= 2**63 - 1
+                or not 0 <= start_ns < end_ns <= 2**63 - 1
+                or not 1 <= limit <= 100
+            ):
+                raise HTTPException(400, "invalid Syslog History cursor, interval or page size", headers=_NO_STORE)
+            with self._lock:
+                if self._state == "UNAVAILABLE":
+                    raise HTTPException(503, "Syslog History evidence unavailable", headers=_NO_STORE)
+                if self._state != "STOPPED" or not self._has_committed_run:
+                    raise HTTPException(409, "Syslog History requires an explicitly stopped run", headers=_NO_STORE)
+                try:
+                    result = self._read_history(
+                        after_sequence=after_sequence, start_ns=start_ns, end_ns=end_ns, limit=limit,
+                    )
+                except (OSError, RuntimeError, ValueError, sqlite3.Error):
+                    raise HTTPException(503, "Syslog History evidence unavailable", headers=_NO_STORE) from None
+            response.headers.update(_NO_STORE)
+            return result
 
         @app.post(f"{_API}/stop")
         def stop(response: Response, site_id: str, launch_id: str) -> dict:

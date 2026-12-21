@@ -266,7 +266,7 @@ def test_integer_syslog_real_child_one_use_and_no_cross_launch_writes(integer_sc
         if capability is not None:
             headers["x-netconsole-syslog-start"] = capability
         with closing(HTTPConnection("127.0.0.1", port, timeout=4)) as connection:
-            connection.request("GET" if action == "status" else "POST", f"{prefix}/{action}{query}", headers=headers)
+            connection.request("GET" if action in {"status", "history"} else "POST", f"{prefix}/{action}{query}", headers=headers)
             response = connection.getresponse()
             return response.status, response.getheader("Cache-Control"), json.loads(response.read())
 
@@ -280,6 +280,7 @@ def test_integer_syslog_real_child_one_use_and_no_cross_launch_writes(integer_sc
             assert monotonic() < deadline
             sleep(0.025)
 
+    history_args = "&run_id=19&session_id=20&start_ns=0&end_ns=9223372036854775807&limit=1"
     udp = b"<189>integer app UDP synthetic sample"
     tcp = b"<188>integer app TCP synthetic sample"
     with running_syslog_child(scope) as (port, query):
@@ -290,6 +291,8 @@ def test_integer_syslog_real_child_one_use_and_no_cross_launch_writes(integer_sc
         assert call(port, "start", query, capability=capability_b)[0] == 403
         assert call(port, "start", query.replace(f"site_id={scope['site_id']}", "site_id=1"), capability=capability_a)[0] == 409
         assert call(port, "start", query.replace(LAUNCH_ID, "b" * 32), capability=capability_a)[0] == 409
+        assert call(port, "history", query + history_args, token=token_b)[0] == 401
+        assert call(port, "history", query + history_args)[0] == 409
         assert not root.exists()
 
         code, cache, state = call(port, "start", query, capability=capability_a)
@@ -304,6 +307,7 @@ def test_integer_syslog_real_child_one_use_and_no_cross_launch_writes(integer_sc
         with socket.create_connection(address, timeout=4) as sender:
             sender.sendall(str(len(tcp)).encode() + b" " + tcp)
         wait_facts(port, query, 2)
+        assert call(port, "history", query + history_args)[0] == 409
         raw = root / "19" / "integer-syslog.raw"
         assert raw.read_bytes() == udp + tcp
         with running_syslog_child(scope_b, token=token_b, capability=capability_b) as (other_port, other_query):
@@ -318,6 +322,34 @@ def test_integer_syslog_real_child_one_use_and_no_cross_launch_writes(integer_sc
                 "state": "STOPPED", "port": None, "confirmed_facts": 2,
             })
             assert call(port, "start", query, capability=capability_a)[0] == 409
+            assert call(port, "history", query + history_args.replace("session_id=20", "session_id=21"))[0] == 409
+            assert call(port, "history", query + history_args.replace("limit=1", "limit=101"))[0] == 400
+            code, cache, page = call(port, "history", query + history_args)
+            assert (code, cache, page["next_after_sequence"]) == (200, "no-store", 1)
+            first = page["items"][0]
+            assert first["sequence"] == 1 and first["transport"] == "UDP"
+            assert first["site_id"] == encode_id(site.site_id)
+            assert type(first["received_ns"]) is str
+            code, cache, page = call(port, "history", query + history_args + "&after_sequence=1")
+            assert (code, cache, page["next_after_sequence"]) == (200, "no-store", None)
+            second = page["items"][0]
+            assert second["sequence"] == 2 and second["transport"] == "TCP"
+            by_time = history_args.replace("start_ns=0", f"start_ns={second['received_ns']}")
+            assert [row["sequence"] for row in call(port, "history", query + by_time)[2]["items"]] == [2]
+            assert call(port, "history", query + by_time + "&after_sequence=2")[2] == {
+                "items": [], "next_after_sequence": None,
+            }
+
+            # A damaged committed Raw must fail, even if filters would produce an empty page.
+            try:
+                raw.write_bytes(b"!" + udp[1:] + tcp)
+                assert call(port, "history", query + by_time + "&after_sequence=2")[0] == 503
+            finally:
+                raw.write_bytes(udp + tcp)
+            with closing(sqlite3.connect(raw.with_suffix(".sqlite3"))) as db:
+                db.execute("UPDATE integer_syslog_fact SET fact_json = '{}' WHERE sequence = 1")
+                db.commit()
+            assert call(port, "history", query + by_time + "&after_sequence=2")[0] == 503
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         probe.bind(address)
     assert raw.read_bytes() == udp + tcp
