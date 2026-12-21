@@ -192,6 +192,9 @@ class IntegerSyslogRawHandoff(Protocol):
     def persist(self, envelope: IntegerSyslogEnvelope) -> IntegerSyslogDurableReceipt:
         ...
 
+    # TEST receipt owners may expose this optional high-water mark so a new
+    # ingress can continue the admitted Raw sequence after a process restart.
+
 
 class IntegerSyslogIngress:
     """Receive UDP and accept complete TCP frames through one durable handoff.
@@ -491,6 +494,17 @@ class IntegerSyslogIngress:
             )
             self._fail_closed(reason)
             raise IntegerSyslogIngressUnavailable(reason)
+        try:
+            resume = getattr(self._durable, "next_sequence", None)
+            if callable(resume):
+                next_sequence = resume(admission)
+                if type(next_sequence) is not int or next_sequence < 1:
+                    raise ValueError("durable Raw next sequence must be a positive integer")
+                self._sequence = next_sequence - 1
+        except Exception as exc:
+            reason = f"integer Syslog Raw restart admission failed: {exc.__class__.__name__}: {exc}"
+            self._fail_closed(reason)
+            raise IntegerSyslogIngressUnavailable(reason) from exc
         return admission
 
     def _receive(self, sock: socket.socket | None = None) -> None:

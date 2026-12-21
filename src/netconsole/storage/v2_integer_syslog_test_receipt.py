@@ -1,0 +1,186 @@
+"""Isolated TEST Raw receipts for the integer Syslog ingress."""
+
+from __future__ import annotations
+
+from contextlib import contextmanager
+import hashlib
+import os
+import sqlite3
+import stat
+from threading import RLock
+from typing import BinaryIO, Iterator
+
+from netconsole.services.ground_unattended.integer_syslog_ingress import (
+    IntegerSyslogDurableReceipt,
+    IntegerSyslogEnvelope,
+    IntegerSyslogRawAdmission,
+)
+from netconsole.storage.v2_syslog_test_segment import (
+    _MAX_PAYLOAD,
+    _MAX_SEGMENT,
+    _require_test,
+    append_durable_raw,
+)
+
+_SEGMENT_SQL = (
+    "CREATE TABLE IF NOT EXISTS integer_syslog_segment ("
+    "id INTEGER PRIMARY KEY CHECK(id=1), site_id INTEGER NOT NULL, run_id INTEGER NOT NULL, "
+    "session_id INTEGER NOT NULL, raw_stream_id INTEGER NOT NULL) STRICT"
+)
+_RECEIPT_SQL = (
+    "CREATE TABLE IF NOT EXISTS integer_syslog_receipt ("
+    "sequence INTEGER PRIMARY KEY, offset INTEGER NOT NULL, size INTEGER NOT NULL, digest TEXT NOT NULL, "
+    "site_id INTEGER NOT NULL, run_id INTEGER NOT NULL, session_id INTEGER NOT NULL, "
+    "raw_stream_id INTEGER NOT NULL, source_ip TEXT NOT NULL, source_port INTEGER NOT NULL, "
+    "transport TEXT NOT NULL CHECK(transport IN ('UDP','TCP')), received_ns INTEGER NOT NULL) STRICT"
+)
+
+
+class IntegerSyslogTestReceiptStore:
+    """Caller-owned Raw/index pair implementing the integer TEST handoff only."""
+
+    __test__ = False
+
+    def __init__(
+        self,
+        raw: BinaryIO,
+        index: sqlite3.Connection,
+        *,
+        site_id: int,
+        run_id: int,
+        session_id: int,
+        raw_stream_id: int,
+    ) -> None:
+        _require_test()
+        self._raw, self._index = raw, index
+        self._identity = (site_id, run_id, session_id, raw_stream_id)
+        if any(type(value) is not int or value <= 0 for value in self._identity):
+            raise ValueError("integer Syslog TEST scope must use positive integers")
+        self._lock = RLock()
+        self._size()
+        with self._transaction():
+            index.execute(_SEGMENT_SQL)
+            index.execute(_RECEIPT_SQL)
+            row = index.execute(
+                "SELECT site_id, run_id, session_id, raw_stream_id FROM integer_syslog_segment WHERE id=1"
+            ).fetchone()
+            if row is None:
+                if self._size() != 0 or index.execute("SELECT 1 FROM integer_syslog_receipt LIMIT 1").fetchone():
+                    raise ValueError("unowned integer Syslog TEST bytes or receipts")
+                index.execute("INSERT INTO integer_syslog_segment VALUES (1, ?, ?, ?, ?)", self._identity)
+            elif tuple(row) != self._identity:
+                raise ValueError("integer Syslog TEST receipt index belongs to another scope")
+
+    @contextmanager
+    def _transaction(self) -> Iterator[None]:
+        _require_test()
+        with self._lock:
+            if self._index.in_transaction:
+                raise ValueError("integer Syslog TEST receipt store cannot borrow a transaction")
+            if (
+                str(self._index.execute("PRAGMA journal_mode").fetchone()[0]).lower() != "wal"
+                or int(self._index.execute("PRAGMA synchronous").fetchone()[0]) != 2
+            ):
+                raise ValueError("WAL with synchronous=FULL is required")
+            self._index.execute("BEGIN IMMEDIATE")
+            try:
+                yield
+                self._index.commit()
+            except BaseException:
+                self._index.rollback()
+                raise
+
+    def _size(self) -> int:
+        opened = os.fstat(self._raw.fileno())
+        if not stat.S_ISREG(opened.st_mode) or opened.st_nlink != 1:
+            raise ValueError("integer Syslog TEST Raw must be a private regular file with one link")
+        if not 0 <= opened.st_size <= _MAX_SEGMENT:
+            raise ValueError("integer Syslog TEST Raw exceeds the segment budget")
+        return opened.st_size
+
+    def admit(self, *, site_id: int, run_id: int) -> IntegerSyslogRawAdmission | None:
+        if (site_id, run_id) != self._identity[:2]:
+            return None
+        return IntegerSyslogRawAdmission(*self._identity)
+
+    def next_sequence(self, admission: IntegerSyslogRawAdmission) -> int:
+        if type(admission) is not IntegerSyslogRawAdmission or (
+            admission.site_id,
+            admission.run_id,
+            admission.session_id,
+            admission.raw_stream_id,
+        ) != self._identity:
+            raise ValueError("integer Syslog TEST admission does not match the receipt scope")
+        with self._transaction():
+            row = self._index.execute(
+                "SELECT sequence, offset + size FROM integer_syslog_receipt ORDER BY sequence DESC LIMIT 1"
+            ).fetchone()
+            next_sequence, confirmed_end = (1, 0) if row is None else (row[0] + 1, row[1])
+            if self._size() != confirmed_end:
+                raise ValueError("unconfirmed integer Syslog Raw tail; preserve the TEST evidence")
+            return next_sequence
+
+    def persist(self, envelope: IntegerSyslogEnvelope) -> IntegerSyslogDurableReceipt:
+        if type(envelope) is not IntegerSyslogEnvelope or (
+            envelope.site_id,
+            envelope.run_id,
+            envelope.session_id,
+            envelope.raw_stream_id,
+        ) != self._identity:
+            raise ValueError("integer Syslog envelope does not belong to the TEST receipt scope")
+        digest = hashlib.sha256(envelope.payload).hexdigest()
+        with self._transaction():
+            prior = self._index.execute(
+                "SELECT sequence, offset, size, digest, site_id, run_id, session_id, raw_stream_id, "
+                "source_ip, source_port, transport, received_ns "
+                "FROM integer_syslog_receipt WHERE sequence=?",
+                (envelope.sequence,),
+            ).fetchone()
+            if prior is not None:
+                if not self._matches(prior, envelope, digest):
+                    raise ValueError("immutable integer Syslog Raw receipt conflict")
+                return self._receipt(envelope, digest)
+            last = self._index.execute(
+                "SELECT sequence, offset + size FROM integer_syslog_receipt ORDER BY sequence DESC LIMIT 1"
+            ).fetchone()
+            expected, confirmed_end = (1, 0) if last is None else (last[0] + 1, last[1])
+            if envelope.sequence != expected:
+                raise ValueError("non-contiguous integer Syslog TEST receipt sequence")
+            if self._size() != confirmed_end:
+                raise ValueError("unconfirmed integer Syslog Raw tail; preserve the TEST evidence")
+            if confirmed_end + len(envelope.payload) > _MAX_SEGMENT or len(envelope.payload) > _MAX_PAYLOAD:
+                raise ValueError("integer Syslog TEST Raw exceeds the segment budget")
+            append_durable_raw(self._raw, confirmed_end=confirmed_end, payload=envelope.payload)
+            self._index.execute(
+                "INSERT INTO integer_syslog_receipt VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                (
+                    envelope.sequence, confirmed_end, len(envelope.payload), digest,
+                    envelope.site_id, envelope.run_id, envelope.session_id, envelope.raw_stream_id,
+                    envelope.source_ip, envelope.source_port, envelope.transport.value, envelope.received_ns,
+                ),
+            )
+        return self._receipt(envelope, digest)
+
+    def _matches(self, row: tuple, envelope: IntegerSyslogEnvelope, digest: str) -> bool:
+        sequence, offset, size, stored_digest, *scope = row
+        if (
+            sequence != envelope.sequence
+            or size != len(envelope.payload)
+            or stored_digest != digest
+            or tuple(scope) != (
+                envelope.site_id, envelope.run_id, envelope.session_id, envelope.raw_stream_id,
+                envelope.source_ip, envelope.source_port, envelope.transport.value, envelope.received_ns,
+            )
+        ):
+            return False
+        if offset < 0 or offset + size > self._size():
+            raise ValueError("integer Syslog TEST receipt range is outside Raw")
+        self._raw.seek(offset)
+        return self._raw.read(size) == envelope.payload
+
+    @staticmethod
+    def _receipt(envelope: IntegerSyslogEnvelope, digest: str) -> IntegerSyslogDurableReceipt:
+        return IntegerSyslogDurableReceipt(
+            envelope.site_id, envelope.run_id, envelope.session_id, envelope.raw_stream_id,
+            envelope.sequence, digest, len(envelope.payload),
+        )

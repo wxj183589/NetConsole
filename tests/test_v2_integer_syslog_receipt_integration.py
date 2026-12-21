@@ -1,0 +1,294 @@
+from __future__ import annotations
+
+from contextlib import closing, contextmanager
+import base64
+import hashlib
+from pathlib import Path
+import socket
+import sqlite3
+import subprocess
+import sys
+from time import monotonic, sleep
+
+import pytest
+
+from netconsole.services.ground_unattended.integer_syslog_ingress import (
+    IntegerSyslogIngress,
+    IntegerSyslogIngressState,
+    IntegerSyslogIngressUnavailable,
+    IntegerSyslogTransport,
+)
+from netconsole.storage import v2_integer_syslog_test_receipt as receipt_storage
+from netconsole.storage.v2_integer_syslog_test_receipt import IntegerSyslogTestReceiptStore
+
+SITE_ID = 17
+RUN_ID = 23
+SESSION_ID = 101
+RAW_STREAM_ID = 202
+
+
+@pytest.fixture(autouse=True)
+def isolated_environment(monkeypatch):
+    for key, value in {
+        "NETCONSOLE_RUNTIME_MODE": "test",
+        "NETCONSOLE_STORAGE_MODE": "isolated_test",
+        "NETCONSOLE_COLLECTION_MODE": "disabled",
+        "NETCONSOLE_ALLOW_PRODUCTION_WRITE": "0",
+    }.items():
+        monkeypatch.setenv(key, value)
+
+
+@pytest.fixture
+def paths(tmp_path: Path):
+    raw = tmp_path / "integer-syslog.raw"
+    raw.touch()
+    index = tmp_path / "integer-syslog.sqlite3"
+    with closing(sqlite3.connect(index, check_same_thread=False)) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+    return raw, index
+
+
+@contextmanager
+def _open_store(paths):
+    raw_path, index_path = paths
+    with raw_path.open("r+b", buffering=0) as raw, closing(
+        sqlite3.connect(index_path, check_same_thread=False)
+    ) as db:
+        db.execute("PRAGMA synchronous=FULL")
+        yield IntegerSyslogTestReceiptStore(
+            raw,
+            db,
+            site_id=SITE_ID,
+            run_id=RUN_ID,
+            session_id=SESSION_ID,
+            raw_stream_id=RAW_STREAM_ID,
+        ), db
+
+
+def _wait_for(predicate, timeout: float = 3.0) -> None:
+    deadline = monotonic() + timeout
+    while monotonic() < deadline:
+        if predicate():
+            return
+        sleep(0.01)
+    assert predicate()
+
+
+def _new_ingress(store, published, events=None):
+    def publish(envelope, receipt):
+        published.append((envelope, receipt))
+        if events is not None:
+            events.append("publish")
+
+    return IntegerSyslogIngress(
+        site_id=SITE_ID,
+        run_id=RUN_ID,
+        durable=store,
+        publish=publish,
+    )
+
+
+def _send_udp(address, payload: bytes) -> None:
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+        sender.bind(("127.0.0.1", 0))
+        assert sender.sendto(payload, address) == len(payload)
+
+
+def _send_tcp(address, payload: bytes, *, octet_counted: bool) -> None:
+    with socket.create_connection(address, timeout=2) as client:
+        if octet_counted:
+            client.sendall(str(len(payload)).encode() + b" " + payload)
+        else:
+            client.sendall(payload + b"\r\n")
+
+
+def _free_high_port() -> int:
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = int(probe.getsockname()[1])
+    assert port >= 1024
+    return port
+
+
+def test_dual_listener_uses_actual_integer_raw_receipts_after_fsync(paths, monkeypatch):
+    published = []
+    events: list[str] = []
+    actual_append = receipt_storage.append_durable_raw
+
+    def append_and_mark(*args, **kwargs):
+        actual_append(*args, **kwargs)
+        events.append("Raw fsync")
+
+    monkeypatch.setattr(receipt_storage, "append_durable_raw", append_and_mark)
+    with _open_store(paths) as (store, db):
+        db.set_trace_callback(
+            lambda statement: events.append("receipt insert")
+            if statement.startswith("INSERT INTO integer_syslog_receipt")
+            else events.append("WAL commit")
+            if statement == "COMMIT"
+            else None
+        )
+        ingress = _new_ingress(store, published, events)
+        first = b"\x00<189>integer UDP raw\xff"
+        second = b"<190>integer TCP octet\r\n"
+        third = b"<191>integer TCP line\x80"
+        address = ingress.start()
+        assert ingress.state is IntegerSyslogIngressState.RUNNING
+        assert ingress.udp_address == address == ingress.tcp_address
+        events.clear()
+        _send_udp(address, first)
+        _wait_for(lambda: len(published) == 1)
+        assert events == ["Raw fsync", "receipt insert", "WAL commit", "publish"]
+        events.clear()
+        _send_tcp(address, second, octet_counted=True)
+        _wait_for(lambda: len(published) == 2)
+        assert events == ["Raw fsync", "receipt insert", "WAL commit", "publish"]
+        events.clear()
+        _send_tcp(address, third, octet_counted=False)
+        _wait_for(lambda: len(published) == 3)
+        assert events == ["Raw fsync", "receipt insert", "WAL commit", "publish"]
+        assert ingress.stop()
+
+        rows = db.execute(
+            "SELECT sequence, offset, size, digest, site_id, run_id, session_id, raw_stream_id, "
+            "source_ip, source_port, transport, received_ns "
+            "FROM integer_syslog_receipt ORDER BY sequence"
+        ).fetchall()
+        assert [row[0] for row in rows] == [1, 2, 3]
+        assert [row[1] for row in rows] == [0, len(first), len(first) + len(second)]
+        assert [row[2] for row in rows] == [len(first), len(second), len(third)]
+        assert [row[3] for row in rows] == [hashlib.sha256(item).hexdigest() for item in (first, second, third)]
+        assert all(row[4:8] == (SITE_ID, RUN_ID, SESSION_ID, RAW_STREAM_ID) for row in rows)
+        assert all(row[8] == "127.0.0.1" and row[9] > 0 for row in rows)
+        assert [row[10] for row in rows] == ["UDP", "TCP", "TCP"]
+        assert all(type(row[11]) is int and row[11] > 0 for row in rows)
+        assert db.execute(
+            "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
+        ).fetchall() == [("integer_syslog_receipt",), ("integer_syslog_segment",)]
+    assert paths[0].read_bytes() == first + second + third
+    assert [item[0].payload for item in published] == [first, second, third]
+    assert [item[0].transport for item in published] == [
+        IntegerSyslogTransport.UDP,
+        IntegerSyslogTransport.TCP,
+        IntegerSyslogTransport.TCP,
+    ]
+
+
+def test_fsync_failure_never_publishes_or_confirms_integer_syslog_raw(paths, monkeypatch):
+    published = []
+    with _open_store(paths) as (store, _):
+        ingress = _new_ingress(store, published)
+        first = b"<189>confirmed before failure"
+        second = b"<190>tail must remain unconfirmed"
+        address = ingress.start()
+        _send_udp(address, first)
+        _wait_for(lambda: len(published) == 1)
+
+        def fail_sync(_fd):
+            raise OSError("TEST fsync failure")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(receipt_storage.os, "fsync", fail_sync)
+            _send_udp(address, second)
+            _wait_for(lambda: ingress.state is IntegerSyslogIngressState.UNAVAILABLE)
+        assert ingress.stop()
+        assert len(published) == 1
+        assert store._index.execute("SELECT sequence FROM integer_syslog_receipt").fetchall() == [(1,)]
+        assert paths[0].read_bytes() == first + second
+
+    with _open_store(paths) as (store, _):
+        restarted = _new_ingress(store, [])
+        with pytest.raises(IntegerSyslogIngressUnavailable, match="unconfirmed integer Syslog Raw tail"):
+            restarted.start()
+
+
+_CHILD = r'''
+import base64
+import os
+import sqlite3
+import sys
+from pathlib import Path
+from threading import Event
+
+sys.path.insert(0, str(Path.cwd() / "src"))
+from netconsole.services.ground_unattended.integer_syslog_ingress import IntegerSyslogIngress
+from netconsole.storage.v2_integer_syslog_test_receipt import IntegerSyslogTestReceiptStore
+
+raw_path, index_path, port, *encoded = sys.argv[1:]
+payloads = [base64.b64decode(item) for item in encoded]
+with Path(raw_path).open("r+b", buffering=0) as raw, sqlite3.connect(index_path, check_same_thread=False) as db:
+    db.execute("PRAGMA synchronous=FULL")
+    store = IntegerSyslogTestReceiptStore(
+        raw, db, site_id=17, run_id=23, session_id=101, raw_stream_id=202,
+    )
+    done = Event()
+    ingress = IntegerSyslogIngress(
+        site_id=17, run_id=23, durable=store,
+        publish=lambda *_: done.set(),
+    )
+    ingress.start(port=int(port))
+    print("READY", flush=True)
+    if not done.wait(5):
+        os._exit(2)
+    ingress.stop()
+os._exit(0)
+'''
+
+
+def _run_process_phase(paths, port: int, payload: bytes, transport: str) -> None:
+    process = subprocess.Popen(
+        [
+            sys.executable,
+            "-c",
+            _CHILD,
+            str(paths[0]),
+            str(paths[1]),
+            str(port),
+            base64.b64encode(payload).decode("ascii"),
+        ],
+        cwd=Path(__file__).resolve().parents[1],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        text=True,
+    )
+    try:
+        assert process.stdout is not None
+        ready = process.stdout.readline().strip()
+        assert ready == "READY", process.stderr.read()
+        if transport == "UDP":
+            _send_udp(("127.0.0.1", port), payload)
+        else:
+            _send_tcp(("127.0.0.1", port), payload, octet_counted=True)
+        assert process.wait(timeout=8) == 0, process.stderr.read()
+    finally:
+        if process.poll() is None:
+            process.kill()
+            process.wait(timeout=3)
+
+
+def test_integer_raw_receipts_continue_across_real_process_restart(paths):
+    first = b"<189>before process restart\x00"
+    second = b"<190>before restart over TCP\xff"
+    third = b"<191>after process restart"
+    fourth = b"<192>after restart over TCP\r\n"
+    port = _free_high_port()
+    _run_process_phase(paths, port, first, "UDP")
+    _run_process_phase(paths, port, second, "TCP")
+    _run_process_phase(paths, port, third, "UDP")
+    _run_process_phase(paths, port, fourth, "TCP")
+
+    with _open_store(paths) as (store, db):
+        admission = store.admit(site_id=SITE_ID, run_id=RUN_ID)
+        assert admission is not None
+        assert store.next_sequence(admission) == 5
+        rows = db.execute(
+            "SELECT sequence, offset, size, digest, site_id, run_id, session_id, raw_stream_id, transport "
+            "FROM integer_syslog_receipt ORDER BY sequence"
+        ).fetchall()
+        assert [row[0] for row in rows] == [1, 2, 3, 4]
+        assert [row[1] for row in rows] == [0, len(first), len(first) + len(second), len(first) + len(second) + len(third)]
+        assert [row[2] for row in rows] == [len(item) for item in (first, second, third, fourth)]
+        assert [row[3] for row in rows] == [hashlib.sha256(item).hexdigest() for item in (first, second, third, fourth)]
+        assert all(row[4:8] == (SITE_ID, RUN_ID, SESSION_ID, RAW_STREAM_ID) for row in rows)
+        assert [row[8] for row in rows] == ["UDP", "TCP", "UDP", "TCP"]
+    assert paths[0].read_bytes() == first + second + third + fourth
