@@ -31,9 +31,11 @@ type RuntimeWindowRunner = (
 export function readIntegerRuntimeTestStartupArguments(
   argv: readonly string[] = process.argv.slice(1),
   environment: NodeJS.ProcessEnv = process.env,
+  isPackaged = false,
 ): IntegerRuntimeStartupOptions | undefined {
   const flagIndex = argv.indexOf(INTEGER_RUNTIME_FLAG)
   if (flagIndex < 0) return undefined
+  if (isPackaged) throw new Error('Integer runtime TEST is development-only')
 
   const parsed = parseIntegerRuntimeArguments([...argv.slice(flagIndex)])
   if (parsed.pythonExecutable !== undefined) {

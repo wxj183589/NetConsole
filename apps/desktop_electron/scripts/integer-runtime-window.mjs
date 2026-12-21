@@ -1,8 +1,7 @@
 import { execFileSync } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
 import { existsSync } from 'node:fs'
-import { dirname, isAbsolute, resolve } from 'node:path'
-import { fileURLToPath, pathToFileURL } from 'node:url'
+import { basename, dirname, isAbsolute, resolve } from 'node:path'
 
 import { discoverProjectPython } from './dev-runtime.mjs'
 import {
@@ -133,7 +132,7 @@ export async function runIntegerRuntimeBrowserWindow({
 }
 
 function projectRootFromScript() {
-  return resolve(dirname(fileURLToPath(import.meta.url)), '..', '..')
+  return resolve(dirname(resolve(process.argv[1])), '..', '..')
 }
 
 function commonCheckoutRoot(projectRoot) {
@@ -203,6 +202,6 @@ async function runExplicitIntegerRuntimeWindow() {
   }
 }
 
-if (process.argv[1] && pathToFileURL(resolve(process.argv[1])).href === import.meta.url) {
+if (process.argv[1] && basename(resolve(process.argv[1])) === 'integer-runtime-window.mjs') {
   void runExplicitIntegerRuntimeWindow()
 }

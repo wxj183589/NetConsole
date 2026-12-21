@@ -45,6 +45,11 @@ describe('actual Electron V2 integer TEST startup consumer', () => {
     })).toThrow(/one authorized TEST run/)
   })
 
+  it('fails closed when the integer TEST flag is requested by a packaged app', () => {
+    expect(() => readIntegerRuntimeTestStartupArguments(args, testEnvironment(), true))
+      .toThrow(/TEST is development-only/)
+  })
+
   it('hands the explicit scope to the authenticated hidden-window caller without defaults', async () => {
     expect(readIntegerRuntimeTestStartupArguments(args, testEnvironment())?.dataRoot)
       .toBe(testEnvironment().NETCONSOLE_DATA_ROOT)

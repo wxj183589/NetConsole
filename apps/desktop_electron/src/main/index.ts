@@ -92,7 +92,7 @@ let integerRuntimeStartup: ReturnType<typeof readIntegerRuntimeTestStartupArgume
 let integerRuntimeDesktopConfig: Pick<DesktopConfig, 'backendExecutable' | 'projectRoot'> | undefined
 let integerRuntimeStartupError: unknown
 try {
-  integerRuntimeStartup = readIntegerRuntimeTestStartupArguments()
+  integerRuntimeStartup = readIntegerRuntimeTestStartupArguments(undefined, undefined, app.isPackaged)
 } catch (cause) {
   integerRuntimeStartupError = cause
 }

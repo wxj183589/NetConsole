@@ -3,7 +3,7 @@ import { execFileSync } from 'node:child_process'
 import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, realpathSync, rmdirSync, unlinkSync, writeFileSync } from 'node:fs'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 
-const repositoryRoot = resolve(import.meta.dirname, '..', '..', '..')
+const repositoryRoot = resolveRepositoryRoot()
 const repositoryParent = resolve(repositoryRoot, '..')
 const worktreesParent = ['development', 'verification', 'build'].includes(basename(repositoryParent).toLowerCase())
   ? resolve(repositoryParent, '..')
@@ -20,6 +20,17 @@ const FORBIDDEN_PERSISTENT_ROOTS = [
   'D:\\NetConsoleData-dev',
   'G:\\NetConsoleData',
 ]
+
+function resolveRepositoryRoot() {
+  const configuredProjectRoot = process.env.NETCONSOLE_PROJECT_ROOT?.trim()
+  if (configuredProjectRoot) return resolve(configuredProjectRoot)
+
+  const entryPath = process.argv[1]
+  if (entryPath && basename(dirname(resolve(entryPath))).toLowerCase() === 'scripts') {
+    return resolve(dirname(resolve(entryPath)), '..', '..', '..')
+  }
+  return resolve(process.cwd(), '..', '..')
+}
 
 export function resolveDevelopmentIsolation({
   codex = false,
