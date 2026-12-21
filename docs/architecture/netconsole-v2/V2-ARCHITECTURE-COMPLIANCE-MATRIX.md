@@ -132,6 +132,12 @@
 
 - 冷开只回显同局点最新运行 24 小时内的自动日终原文缺口或投影延期，明确是当时的回执。仅同一运行确认归档 READY 或当前会话已关闭时抑制，不把其他局点、运行或普通告警当成该证据。保留现有后端协议与生产默认路径；不代表 Windows Electron GUI 或现场验收。
 
+## G11 隔离整数站点接入现有 Vue readiness（2026-12-21）
+
+- 显式 `--v2-integer-runtime` 且仅在授权 TEST 运行中，Electron 主进程复用一个隐藏、安全的现有 BrowserWindow，加载既有 Vue 根路由；整数后端补齐 Renderer 固定使用的健康与运行时局点上下文只读契约。主进程通过既有 Preload IPC 提供内存中的临时令牌，并以 httpOnly 会话 Cookie 保持同一认证范围；令牌不进入 Renderer URL、日志或持久化数据。
+- Renderer readiness 必须同时报告健康通过和精确整数 `site_id`；缺少可信 Vite origin、健康失败、局点不一致或超时均失败关闭。整数服务只接受 loopback Renderer origin 的 CORS，未改变动态端口、TEST 数据根、默认启动模式或旧 UUID 入口，也没有引入回退路径。
+- 定向 Node 契约测试 19 项通过，Python 源码无写入语法检查通过；本切片未启动 Electron/native GUI、真实设备、正式或真实开发数据，未作 Windows GUI/现场验收结论。
+
 ## G08 滚动更新（2026-12-18）
 
 - 公共表格文本测量缓存已完成一个有界治理切片：保留 `NcDataTable` 的重复测量复用，改为 512 项 LRU，命中项提升为最近使用，超限淘汰最旧派生测量值。产品提交 `2b46bb5c`。

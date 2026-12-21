@@ -13,7 +13,7 @@ import type { DailyRestartSettings } from '../shared/bridge'
 import { prepareWarmBackendHandoff } from './backend-handoff'
 import { waitForExpectedSiteContext } from './site-context-readiness'
 import { DesktopBootstrapStore } from './bootstrap'
-import { DESKTOP_SAFE_BACKGROUND_COLOR, isDevelopmentMenuEnabled, loadDesktopConfig, resolveDesktopBackgroundColor } from './config'
+import { DESKTOP_SAFE_BACKGROUND_COLOR, isDevelopmentMenuEnabled, loadDesktopConfig, resolveDesktopBackgroundColor, type DesktopConfig } from './config'
 import { registerDesktopIpc, type DesktopIpcRegistration } from './ipc'
 import { createFileLogger, type DesktopLogger, type ManagedDesktopLogger } from './logger'
 import { formatTraySyncDiagnostic } from './tray-sync-diagnostic'
@@ -38,6 +38,7 @@ import { StartupTimeline } from './startup-timeline'
 import { StartupProgressPage } from './startup-progress-page'
 import { ShutdownProgressPage } from './shutdown-progress-page'
 import { getManagedWindowTitle, setManagedWindowTitle } from './window-title'
+import { readIntegerRuntimeTestStartupArguments, startIntegerRuntimeTestWindow, type IntegerRuntimeTestSession } from './integer-runtime-test-window'
 import {
   installRendererDiagnostics,
   safeDiagnosticUrl,
@@ -87,7 +88,16 @@ if (app.isPackaged) {
 let desktopDataRootResolution!: ReturnType<typeof resolveDesktopDataRootConfiguration>
 let desktopStorageContext!: ReturnType<typeof resolveDesktopStorageContext>
 let desktopStartupConfigurationError: unknown
-const portableAppRoot = app.isPackaged ? resolve(dirname(process.execPath)) : undefined
+let integerRuntimeStartup: ReturnType<typeof readIntegerRuntimeTestStartupArguments> | undefined
+let integerRuntimeDesktopConfig: Pick<DesktopConfig, 'backendExecutable' | 'projectRoot' | 'devServerUrl'> | undefined
+let integerRuntimeStartupError: unknown
+try {
+  integerRuntimeStartup = readIntegerRuntimeTestStartupArguments(undefined, undefined, app.isPackaged)
+} catch (cause) {
+  integerRuntimeStartupError = cause
+}
+const integerRuntimeRequested = Boolean(integerRuntimeStartup || integerRuntimeStartupError)
+const portableAppRoot = !integerRuntimeRequested && app.isPackaged ? resolve(dirname(process.execPath)) : undefined
 const portableMode = portableAppRoot
   ? detectPortableMode({ portableAppRoot, environment: process.env })
   : false
@@ -98,20 +108,45 @@ const portableDataRootStore = portableAppRoot && portableMode
   ? new PortableDataRootStore(portableAppRoot, undefined, portableDataRootFallbackPath)
   : undefined
 
-try {
-  initializeDesktopStorage()
-} catch (cause) {
-  // DataRoot failures happen before app.whenReady(). Keep the process alive
-  // long enough to show a useful recovery dialog instead of an opaque JS
-  // exception, without selecting any fallback path.
-  desktopStartupConfigurationError = cause
+if (integerRuntimeStartupError) {
+  desktopStartupConfigurationError = integerRuntimeStartupError
+} else {
+  try {
+    if (integerRuntimeStartup) {
+      // Verify the pinned backend path before TEST storage creation or any
+      // Electron legacy/bootstrap access.
+      const config = loadDesktopConfig({
+        isPackaged: app.isPackaged,
+        appPath: app.getAppPath(),
+        resourcesPath: process.resourcesPath,
+        resolvedDataRoot: integerRuntimeStartup.dataRoot,
+        storageMode: 'isolated_test',
+        portableMode: false,
+      })
+      integerRuntimeDesktopConfig = {
+        backendExecutable: config.backendExecutable,
+        projectRoot: config.projectRoot,
+        devServerUrl: config.devServerUrl,
+      }
+    }
+    if (integerRuntimeStartup) initializeDesktopStorage(integerRuntimeStartup.dataRoot, 'environment')
+    else initializeDesktopStorage()
+  } catch (cause) {
+    // DataRoot failures happen before app.whenReady(). Keep the process alive
+    // long enough to show a useful recovery dialog instead of an opaque JS
+    // exception, without selecting any fallback path.
+    desktopStartupConfigurationError = cause
+  }
 }
 
-function initializeDesktopStorage(rootOverride?: string): void {
+function initializeDesktopStorage(
+  rootOverride?: string,
+  rootSource: 'environment' | 'portable_configuration' = 'portable_configuration',
+): void {
   const resolution = rootOverride
     ? {
       dataRoot: resolve(rootOverride),
-      source: 'portable_configuration' as const,
+      source: rootSource,
     }
     : resolveDesktopDataRootConfiguration({
       portableAppRoot,
@@ -158,6 +193,7 @@ let closeToTrayEnabled = true
 let explicitQuitRequested = false
 let desktopSiteSwitching = false
 let backend: PythonBackendManager | undefined
+let integerRuntimeSession: IntegerRuntimeTestSession | undefined
 let createManagedBackend: ((dataRoot: string, activeSiteId: string, warmReplacement?: boolean) => PythonBackendManager) | undefined
 let backendStatusUnsubscribe: (() => void) | undefined
 const retiringBackends = new Set<PythonBackendManager>()
@@ -217,10 +253,14 @@ let recentGpuProcessFailureAt = 0
 const RENDERER_THEME_READY_TIMEOUT_MS = 10_000
 const RECENT_GPU_FAILURE_WINDOW_MS = 15_000
 
-const hasSingleInstanceLock = process.env.NETCONSOLE_ISOLATED_SMOKE === '1'
-  ? true
-  : app.requestSingleInstanceLock()
-if (!hasSingleInstanceLock) app.quit()
+const integerRuntimeMustFailClosed = integerRuntimeRequested && Boolean(desktopStartupConfigurationError)
+const hasSingleInstanceLock = integerRuntimeMustFailClosed
+  ? false
+  : process.env.NETCONSOLE_ISOLATED_SMOKE === '1'
+    ? true
+    : app.requestSingleInstanceLock()
+if (!hasSingleInstanceLock && !integerRuntimeMustFailClosed) app.quit()
+if (integerRuntimeMustFailClosed) app.exit(1)
 
 app.on('second-instance', () => {
   if (shuttingDown) {
@@ -304,6 +344,114 @@ async function showDesktopStartupConfigurationError(cause: unknown): Promise<voi
 }
 
 async function startDesktop(): Promise<void> {
+  if (integerRuntimeStartup) {
+    const runtimeConfig = integerRuntimeDesktopConfig
+    if (!runtimeConfig?.devServerUrl) throw new Error('Integer runtime TEST requires the trusted Vite Renderer URL')
+    rendererDevelopment = true
+    rendererUrl = runtimeConfig.devServerUrl
+    const rendererOrigin = new URL(rendererUrl).origin
+    rendererOrigins.add(rendererOrigin)
+    const integerWindow = createMainWindow(
+      true,
+      isDevelopmentMenuEnabled(rendererUrl),
+      NETCONSOLE_WINDOW_TITLE,
+      undefined,
+      false,
+      false,
+    )
+    mainWindow = integerWindow
+    integerWindow.on('closed', () => {
+      if (mainWindow === integerWindow) mainWindow = undefined
+    })
+    const rendererTarget = buildWorkspaceRendererTarget('/', 'integer-test', 'main')
+    rememberManagedRendererTarget(integerWindow, rendererTarget)
+    const expectedSiteId = String(integerRuntimeStartup.siteId)
+    let resolveRendererReady!: () => void
+    let rejectRendererReady!: (cause: unknown) => void
+    const rendererReady = new Promise<void>((resolve, reject) => {
+      resolveRendererReady = resolve
+      rejectRendererReady = reject
+    })
+    let rendererReadySettled = false
+    const onRendererReady = (report: RendererHostReport, sourceWindow: unknown): void => {
+      if (sourceWindow !== integerWindow || 'resolvedTheme' in report || rendererReadySettled) return
+      if (report.phase === 'failed') {
+        rendererReadySettled = true
+        rejectRendererReady(new Error('Integer runtime Vue Renderer readiness failed'))
+        return
+      }
+      if (report.phase !== 'interactive') return
+      if (!report.healthOk || report.siteId !== expectedSiteId) {
+        rendererReadySettled = true
+        rejectRendererReady(new Error('Integer runtime Vue Renderer reported an unexpected site scope'))
+        return
+      }
+      rendererReadySettled = true
+      resolveRendererReady()
+    }
+    try {
+      integerRuntimeSession = await startIntegerRuntimeTestWindow({
+        BrowserWindow,
+        pythonExecutable: runtimeConfig.backendExecutable,
+        cwd: resolve(runtimeConfig.projectRoot, 'src'),
+        rendererOrigin,
+        existingWindow: integerWindow,
+        rendererTarget,
+        beforeLoad: async (runtime, _window, sessionToken) => {
+          connectionOrigins.add(new URL(runtime.baseUrl).origin)
+          const runtimeInfo: BackendRuntimeInfo = {
+            baseUrl: runtime.baseUrl,
+            apiToken: sessionToken,
+          }
+          await integerWindow.webContents.session.cookies.set({
+            url: new URL(desktopSessionCookiePath(true), `${runtime.baseUrl}/`).toString(),
+            name: DESKTOP_SESSION_COOKIE,
+            value: runtimeInfo.apiToken,
+            httpOnly: true,
+            sameSite: 'strict',
+            secure: false,
+            path: desktopSessionCookiePath(true),
+          })
+          desktopIpc = registerDesktopIpc({
+            ipcMain,
+            dialog,
+            shell,
+            window: integerWindow,
+            windowForEvent: (event) => BrowserWindow.fromWebContents(event.sender as Electron.WebContents)
+              ?? integerWindow,
+            appInfo: {
+              version: app.getVersion(),
+              platform: process.platform,
+              isPackaged: app.isPackaged,
+            },
+            backend: {
+              getStatus: () => ({ state: 'ready' as const, baseUrl: runtimeInfo.baseUrl }),
+              getRuntimeInfo: () => runtimeInfo,
+            },
+            isTrustedSender: (event) => isTrustedRendererSender(event, integerWindow, [...rendererOrigins]),
+            onRendererReady,
+            logger,
+          })
+        },
+        waitForRendererReady: () => new Promise<void>((resolve, reject) => {
+          const timeout = setTimeout(() => reject(new Error('Integer runtime Vue Renderer readiness timed out')), 30_000)
+          rendererReady.then(() => {
+            clearTimeout(timeout)
+            resolve()
+          }, (cause) => {
+            clearTimeout(timeout)
+            reject(cause)
+          })
+        }),
+      })
+      if (!integerRuntimeSession) throw new Error('Integer runtime TEST startup was not admitted')
+      return
+    } catch (cause) {
+      requestExit(1)
+      return
+    }
+  }
+
   bootstrapStore = new DesktopBootstrapStore(app.getPath('userData'))
   const bootstrapResult = bootstrapStore.loadForRuntime({ storageMode: desktopStorageContext.mode })
   const bootstrap = bootstrapResult.value
@@ -841,6 +989,7 @@ function createMainWindow(
   title = NETCONSOLE_WINDOW_TITLE,
   bounds?: WorkspaceWindowBounds,
   useTitleBarOverlay = false,
+  installStartup = true,
 ): BrowserWindow {
   const window = new BrowserWindow({
     title,
@@ -879,7 +1028,7 @@ function createMainWindow(
     setManagedWindowTitle(window, getManagedWindowTitle(window, title))
   })
   setManagedWindowTitle(window, title)
-  if (!bounds) {
+  if (!bounds && installStartup) {
     installMainWindowStartup(
       window,
       () => ({ ...screen.getPrimaryDisplay().workArea }),
@@ -1895,7 +2044,7 @@ function beginShutdownAndExit(): void {
   for (const window of getAllDesktopWindows()) {
     if (window !== mainWindow && !window.isDestroyed()) window.close()
   }
-  if (mainWindow && !mainWindow.isDestroyed()) {
+  if (!integerRuntimeStartup && mainWindow && !mainWindow.isDestroyed()) {
     shutdownProgressPage = new ShutdownProgressPage({
       window: mainWindow,
       isDark: () => desktopTheme === 'dark',
@@ -1982,6 +2131,11 @@ async function shutdown(restart?: BackendRestartShutdown): Promise<boolean> {
       ...(backend ? [backend] : []),
       ...retiringBackends,
     ])
+    if (integerRuntimeSession) {
+      await integerRuntimeSession.stop()
+      integerRuntimeSession = undefined
+      logger('ELECTRON_V2_INTEGER_TEST_WINDOW_STOPPED')
+    }
     const restartShutdown = restart ? { ticket: restart.ticket, reason: restart.reason } : undefined
     const managers = [...managedBackends]
     const stops = managers.map((value) => value.stop(value === backend ? restartShutdown : undefined))
