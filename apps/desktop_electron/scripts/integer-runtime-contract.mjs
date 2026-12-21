@@ -857,6 +857,9 @@ function deferred() {
     resolvePromise = (value) => { state.settled = true; resolve(value) }
     rejectPromise = (error) => { state.settled = true; reject(error) }
   })
+  // A child can fail before its next lifecycle event has a waiter (e.g. shutdown during startup).
+  // Observe the rejection immediately, but expose the original promise to preserve awaited failures.
+  void promise.catch(() => undefined)
   return {
     promise,
     resolve: resolvePromise,

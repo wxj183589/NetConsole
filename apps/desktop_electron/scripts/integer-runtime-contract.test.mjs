@@ -197,6 +197,8 @@ test('listener deadline fails closed without authenticating and releases the own
     stderr: new PassThrough(),
     exitCode: null,
   })
+  const stdinChunks = []
+  child.stdin.on('data', (chunk) => stdinChunks.push(chunk.toString('utf8')))
   let kills = 0
   child.kill = () => {
     kills += 1
@@ -218,6 +220,7 @@ test('listener deadline fails closed without authenticating and releases the own
   assert.equal(kills, 1)
   assert.equal(child.exitCode, 1)
   assert.ok(child.stdin.destroyed)
+  assert.equal(stdinChunks.length, 1, 'only the startup handshake, never a successful drain or exit control')
 })
 
 test('accepts a synthetic real contract with authenticated headers and exact integer pairing', async () => {
