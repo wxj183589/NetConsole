@@ -452,3 +452,42 @@ def test_rail_snapshot_round_trip_preserves_station_and_ap_links(isolated):
     with pytest.raises(ValueError, match="station endpoints"):
         foundation.initialize_integer_site_from_snapshot(rejected, 12, corrupt)
     assert not (rejected / "12").exists()
+
+
+def test_site_profile_snapshot_preserves_site_and_vehicle_identity(isolated):
+    import json
+
+    sender = foundation.initialize_integer_site(isolated, 17)
+    line = sender.register_organization("Line", "line")
+    depot = sender.register_organization("Home depot", "depot", line)
+    yard = sender.register_organization("Parking", "parking_yard", line)
+    with pytest.raises(ValueError, match="not been initialized"):
+        sender.export_static_snapshot(include_site_profile=True)
+    sender.register_site_profile("Demo site", line)
+    first = sender.register_vehicle("001", home_org_id=depot)
+    second = sender.register_vehicle("002", home_org_id=yard)
+    with pytest.raises(ValueError, match="depot or a parking yard"):
+        sender.register_vehicle("Not an assignment", home_org_id=line)
+    with pytest.raises(ValueError, match="already exists"):
+        sender.register_site_profile("Do not overwrite", line)
+    pack = sender.export_static_snapshot(include_site_profile=True)
+    body = json.loads(pack)
+    assert body["schema"] == 3
+    assert body["records"]["site_profile"] == [{"site_id": 17, "display_name": "Demo site", "line_org_id": line}]
+    assert body["records"]["vehicles"] == [
+        {"vehicle_id": first, "fleet_code": "001", "home_org_id": depot},
+        {"vehicle_id": second, "fleet_code": "002", "home_org_id": yard},
+    ]
+    other = isolated.parent / "profile-receiver"
+    other.mkdir()
+    receiver = foundation.initialize_integer_site_from_snapshot(other, 17, pack)
+    assert receiver.export_static_snapshot(include_site_profile=True) == pack
+    assert receiver.register_vehicle("003") > second
+
+    rejected = isolated.parent / "profile-reject"
+    rejected.mkdir()
+    body["records"]["site_profile"][0]["site_id"] = 18
+    corrupt = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+    with pytest.raises(ValueError, match="own site identity"):
+        foundation.initialize_integer_site_from_snapshot(rejected, 17, corrupt)
+    assert not (rejected / "17").exists()

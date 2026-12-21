@@ -17,6 +17,7 @@ MAX_SNAPSHOT_BYTES = 16 * 1024 * 1024
 _KIND = "netconsole-v2-static-snapshot"
 _SCHEMA = 1
 _RAIL_SCHEMA = 2
+_SITE_PROFILE_SCHEMA = 3
 _TABLE_FIELDS = {
     "organizations": ("org_id", "parent_org_id", "kind", "name"),
     "devices": ("device_id", "name", "kind", "org_id", "retired"),
@@ -28,6 +29,10 @@ _RAIL_TABLE_FIELDS = {
     "rail_segments": ("segment_id", "from_org_id", "to_org_id", "direction"),
     "fit_ap_segments": ("fit_ap_id", "segment_id"),
 }
+_SITE_PROFILE_TABLE_FIELDS = {
+    "site_profile": ("site_id", "display_name", "line_org_id"),
+    "vehicles": ("vehicle_id", "fleet_code", "home_org_id"),
+}
 _TABLE_ID_FIELD = {
     "organizations": "org_id",
     "devices": "device_id",
@@ -35,6 +40,8 @@ _TABLE_ID_FIELD = {
     "ports": "port_id",
     "fit_ap_ac": "fit_ap_id",
     "rail_segments": "segment_id",
+    "site_profile": "site_id",
+    "vehicles": "vehicle_id",
 }
 _DEVICE_KINDS = {"switch", "ac", "fit_ap", "mr", "other"}
 _ORGANIZATION_KINDS = {"line", "station", "depot", "parking_yard", "other"}
@@ -136,6 +143,18 @@ def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
             "device_id": _id(row["device_id"], "ports.device_id"),
             "name": _text(row["name"], "ports.name", 255),
         }
+    if table == "site_profile":
+        return {
+            "site_id": _id(row["site_id"], "site_profile.site_id"),
+            "display_name": _text(row["display_name"], "site_profile.display_name", 255),
+            "line_org_id": _id(row["line_org_id"], "site_profile.line_org_id"),
+        }
+    if table == "vehicles":
+        return {
+            "vehicle_id": _id(row["vehicle_id"], "vehicles.vehicle_id"),
+            "fleet_code": _text(row["fleet_code"], "vehicles.fleet_code", 80),
+            "home_org_id": _nullable_id(row["home_org_id"], "vehicles.home_org_id"),
+        }
     if table == "rail_segments":
         return {
             "segment_id": _id(row["segment_id"], "rail_segments.segment_id"),
@@ -155,7 +174,11 @@ def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
 
 
 def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[dict[str, object], ...]]:
-    tables = _TABLE_FIELDS if schema == _SCHEMA else _TABLE_FIELDS | _RAIL_TABLE_FIELDS
+    tables = dict(_TABLE_FIELDS)
+    if schema >= _RAIL_SCHEMA:
+        tables.update(_RAIL_TABLE_FIELDS)
+    if schema >= _SITE_PROFILE_SCHEMA:
+        tables.update(_SITE_PROFILE_TABLE_FIELDS)
     if set(records) != set(tables):
         raise ValueError("Static snapshot must contain exactly the tables approved for its version")
     parsed: dict[str, tuple[dict[str, object], ...]] = {}
@@ -182,7 +205,7 @@ def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[d
     return parsed
 
 
-def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]]) -> None:
+def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]], site_id: int) -> None:
     organizations = {row["org_id"]: row for row in records["organizations"]}
     parents: dict[int, int | None] = {}
     for row in records["organizations"]:
@@ -240,7 +263,6 @@ def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]]) -
         if devices[fit_ap_id]["kind"] != "fit_ap" or devices[ac_id]["kind"] != "ac":
             raise ValueError("FIT-AP relationship has incompatible device kinds")
 
-
     segment_ids = set()
     segment_keys = set()
     for row in records.get("rail_segments", ()):
@@ -263,6 +285,29 @@ def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]]) -
             raise ValueError("FIT-AP segment relationship requires a FIT-AP and a known segment")
 
 
+    if "site_profile" in records:
+        profiles = records["site_profile"]
+        if len(profiles) != 1 or profiles[0]["site_id"] != site_id:
+            raise ValueError("site profile must contain exactly its own site identity")
+        profile = profiles[0]
+        line = organizations.get(profile["line_org_id"])
+        if line is None or line["kind"] != "line":
+            raise ValueError("site profile must identify a line organization")
+        display_name = profile["display_name"]
+        if not display_name.strip() or display_name != display_name.strip() or "\0" in display_name:
+            raise ValueError("site profile display name is invalid")
+        fleet_codes = set()
+        for row in records["vehicles"]:
+            code, home_id = row["fleet_code"], row["home_org_id"]
+            if not code.strip() or code != code.strip() or "\0" in code or code in fleet_codes:
+                raise ValueError("vehicle fleet code is invalid or duplicated")
+            fleet_codes.add(code)
+            if home_id is not None:
+                home = organizations.get(home_id)
+                if home is None or home["kind"] not in ("depot", "parking_yard"):
+                    raise ValueError("vehicle home must be a depot or a parking yard")
+
+
 def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSnapshotPreflight:
     """Parse and validate one canonical producer payload without side effects."""
     expected_site_id = require_id(expected_site_id)
@@ -281,7 +326,10 @@ def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSna
         raise ValueError("invalid Static snapshot bytes") from exc
 
     root = _keys(body, {"kind", "schema", "site_id", "records"}, "Static snapshot")
-    if root["kind"] != _KIND or type(root["schema"]) is not int or root["schema"] not in (_SCHEMA, _RAIL_SCHEMA):
+    if (
+        root["kind"] != _KIND or type(root["schema"]) is not int
+        or root["schema"] not in (_SCHEMA, _RAIL_SCHEMA, _SITE_PROFILE_SCHEMA)
+    ):
         raise ValueError("unrecognized Static snapshot contract")
     site_id = _id(root["site_id"], "site_id")
     if site_id != expected_site_id:
@@ -289,7 +337,7 @@ def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSna
     if type(root["records"]) is not dict:
         raise ValueError("Static snapshot records must be an object")
     records = _parse_records(root["records"], root["schema"])
-    _validate_relationships(records)
+    _validate_relationships(records, site_id)
     return StaticSnapshotPreflight(site_id=site_id, records=records)
 
 

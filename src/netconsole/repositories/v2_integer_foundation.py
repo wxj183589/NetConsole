@@ -62,6 +62,16 @@ _STORES = {
             segment_id INTEGER NOT NULL REFERENCES rail_segments(segment_id),
             PRIMARY KEY(fit_ap_id, segment_id)
         ) STRICT, WITHOUT ROWID;
+        CREATE TABLE site_profile (
+            site_id INTEGER PRIMARY KEY CHECK(site_id > 0),
+            display_name TEXT NOT NULL CHECK(length(display_name) BETWEEN 1 AND 255),
+            line_org_id INTEGER NOT NULL REFERENCES organizations(org_id)
+        ) STRICT;
+        CREATE TABLE vehicles (
+            vehicle_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(vehicle_id > 0),
+            fleet_code TEXT NOT NULL UNIQUE CHECK(length(fleet_code) BETWEEN 1 AND 80),
+            home_org_id INTEGER REFERENCES organizations(org_id)
+        ) STRICT;
         CREATE TABLE sources (
             source_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(source_id > 0),
             name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 255)
@@ -146,6 +156,11 @@ _STATIC_RAIL_PROJECTIONS = (
     ("fit_ap_segments", ("fit_ap_id", "segment_id"), (0, 1)),
 )
 
+_STATIC_SITE_PROJECTIONS = (
+    ("site_profile", ("site_id", "display_name", "line_org_id"), (0, 2)),
+    ("vehicles", ("vehicle_id", "fleet_code", "home_org_id"), (0, 2)),
+)
+
 
 def _scoped(root: Path) -> Path:
     approved = safe_path(test_data_root_base() / "_runs")
@@ -196,16 +211,20 @@ class IntegerSite:
             connection.close()
             raise
 
-    def export_static_snapshot(self, *, include_rail: bool = False) -> bytes:
+    def export_static_snapshot(self, *, include_rail: bool = False, include_site_profile: bool = False) -> bytes:
         """Export a single Static transaction; include_rail selects the versioned rail extension.
 
         Source bindings/receipts and all other domains are deliberately excluded.
         The original five-table endpoint remains unchanged. The rail extension
         preserves explicit station and FIT-AP associations without inference.
         """
-        if type(include_rail) is not bool:
-            raise ValueError("include_rail must be a boolean")
+        if type(include_rail) is not bool or type(include_site_profile) is not bool:
+            raise ValueError("snapshot feature flags must be booleans")
+        include_rail = include_rail or include_site_profile
+        schema = 3 if include_site_profile else (2 if include_rail else 1)
         projections = _STATIC_EXPORT_PROJECTIONS + (_STATIC_RAIL_PROJECTIONS if include_rail else ())
+        if include_site_profile:
+            projections += _STATIC_SITE_PROJECTIONS
         records = {}
         remaining = _STATIC_EXPORT_LIMIT
         with closing(self._open("static")) as db, db:
@@ -218,6 +237,10 @@ class IntegerSite:
                 "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('rail_segments','fit_ap_segments')"
             ).fetchone() != (2,):
                 raise ValueError("site does not have the rail snapshot schema")
+            if include_site_profile and db.execute(
+                "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('site_profile','vehicles')"
+            ).fetchone() != (2,):
+                raise ValueError("site does not have the profile snapshot schema")
             for table, columns, integer_ids in projections:
                 order_by = ",".join(columns) if table == "fit_ap_segments" else columns[0]
                 rows = db.execute(
@@ -236,12 +259,38 @@ class IntegerSite:
                         payload["retired"] = bool(payload["retired"])
                     items.append(payload)
                 records[table] = items
-        snapshot = {"kind": "netconsole-v2-static-snapshot", "schema": 2 if include_rail else 1,
+        if include_site_profile and [row["site_id"] for row in records["site_profile"]] != [encode_id(self.site_id)]:
+            raise ValueError("site profile has not been initialized")
+        snapshot = {"kind": "netconsole-v2-static-snapshot", "schema": schema,
                     "site_id": encode_id(self.site_id), "records": records}
         encoded = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
         if len(encoded) > _STATIC_EXPORT_BYTES:
             raise ValueError("Static snapshot exceeds its byte limit")
         return encoded
+
+    def register_site_profile(self, display_name: str, line_org_id: int) -> None:
+        line_org_id = require_id(line_org_id)
+        with closing(self._open("static", writable=True)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if db.execute("SELECT kind FROM organizations WHERE org_id=?", (line_org_id,)).fetchone() != ("line",):
+                raise ValueError("site profile must identify a line organization")
+            if db.execute("SELECT 1 FROM site_profile LIMIT 1").fetchone() is not None:
+                raise ValueError("site profile already exists")
+            db.execute("INSERT INTO site_profile VALUES (?, ?, ?)", (self.site_id, _name(display_name), line_org_id))
+
+    def register_vehicle(self, fleet_code: str, *, home_org_id: int | None = None) -> int:
+        code = _name(fleet_code)
+        if len(code) > 80:
+            raise ValueError("vehicle fleet code is too long")
+        with closing(self._open("static", writable=True)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if home_org_id is not None and db.execute(
+                "SELECT kind FROM organizations WHERE org_id=?", (require_id(home_org_id),),
+            ).fetchone() not in (("depot",), ("parking_yard",)):
+                raise ValueError("vehicle home must be a depot or a parking yard")
+            return require_id(db.execute(
+                "INSERT INTO vehicles(fleet_code,home_org_id) VALUES (?, ?)", (code, home_org_id),
+            ).lastrowid)
 
     def register_rail_segment(self, start_org_id: int, end_org_id: int, direction: str) -> int:
         start, end = require_id(start_org_id), require_id(end_org_id)
@@ -484,7 +533,8 @@ def _create_new_site(site: IntegerSite, *, snapshot: StaticSnapshotPreflight | N
             connection.execute("INSERT INTO site_meta VALUES (?, ?, ?)", (site.site_id, domain, _SCHEMA_VERSION))
             if snapshot is not None and domain == "static":
                 connection.execute("PRAGMA defer_foreign_keys=ON")
-                for table, columns, _integer_ids in _STATIC_EXPORT_PROJECTIONS + _STATIC_RAIL_PROJECTIONS:
+                projections = _STATIC_EXPORT_PROJECTIONS + _STATIC_RAIL_PROJECTIONS + _STATIC_SITE_PROJECTIONS
+                for table, columns, _integer_ids in projections:
                     if table not in snapshot.records:
                         continue
                     placeholders = ",".join("?" for _ in columns)
