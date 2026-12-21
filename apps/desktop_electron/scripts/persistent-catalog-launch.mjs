@@ -79,16 +79,24 @@ export async function confirmCatalogReadiness({ port, token, launchId, siteId, s
   return baseUrl
 }
 
-export async function launchApprovedCatalog(approved, { timeoutMs = 6000 } = {}) {
+export async function launchApprovedCatalog(approved, { timeoutMs = 6000, requestedSiteId } = {}) {
   const { pythonExecutable, backendSourceRoot } = validateApproval(approved)
   const fixedSelection = 'operatorDirectory' in approved
+  if (requestedSiteId !== undefined && (!fixedSelection || !canonicalSite(requestedSiteId))) {
+    throw new Error('Unapproved Catalog selection key')
+  }
+  let siteChoices = []
   let siteId = fixedSelection ? undefined : approved.siteId
   const launchId = randomBytes(16).toString('hex')
   const token = randomBytes(32).toString('base64url')
-  const selectionWire = fixedSelection ? { operator_directory: approved.operatorDirectory } : {
+  const wireId = id => BigInt(id) <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(id) : id
+  const selectionWire = fixedSelection ? {
+    operator_directory: approved.operatorDirectory,
+    ...(requestedSiteId === undefined ? {} : { requested_site_id: wireId(requestedSiteId) }),
+  } : {
     control_directory: approved.controlDirectory, control_volume_id: approved.controlVolumeId,
     control_file_id: approved.controlFileId,
-    site_id: BigInt(approved.siteId) <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(approved.siteId) : approved.siteId,
+    site_id: wireId(approved.siteId),
   }
   // Only the installed native Python receives approved paths, via inherited
   // stdin. No repository/data selector, user profile or credential env reaches it.
@@ -100,7 +108,11 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000 } = {})
   let stderrlessFailure = false
   let announced
   let buffered = ''
-  const finished = new Promise(resolve => child.once('close', (code, signal) => resolve({ code, signal })))
+  let childClosed = false
+  const finished = new Promise(resolve => child.once('close', (code, signal) => {
+    childClosed = true
+    resolve({ code, signal })
+  }))
   let closePromise
   const close = () => closePromise ??= (async () => {
     child.stdin.end('{"command":"shutdown"}\n')
@@ -130,7 +142,15 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000 } = {})
         if (msg?.event === 'listening' && Number.isInteger(msg.port) && announced === undefined
           && (fixedSelection ? canonicalSite(msg.site_id) : msg.site_id === undefined)) {
           announced = msg.port
-          if (fixedSelection) siteId = msg.site_id
+          if (fixedSelection) {
+            siteId = msg.site_id
+            const choices = msg.site_choices ?? [siteId]
+            if (requestedSiteId !== undefined && siteId !== requestedSiteId
+                || !Array.isArray(choices) || choices.length < 1 || choices.length > 9
+                || !choices.every(canonicalSite) || !choices.includes(siteId)
+                || new Set(choices).size !== choices.length) throw new Error('Invalid owned Catalog roster')
+            siteChoices = choices
+          }
         } else if (msg?.event === 'closed' && !closedEvent) closedEvent = true
         else stderrlessFailure = true
       } catch { stderrlessFailure = true }
@@ -146,7 +166,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000 } = {})
       if (announced !== undefined && siteId !== undefined) {
         try {
           const baseUrl = await confirmCatalogReadiness({ port: announced, token, launchId, siteId, signal: deadline })
-          if (!stderrlessFailure) return Object.freeze({ baseUrl, launchId, siteId, token, close })
+          if (!stderrlessFailure) return Object.freeze({ baseUrl, launchId, siteId, token, siteChoices: Object.freeze([...siteChoices]), close })
         } catch (error) {
           // Connection refusal may just be a not-yet-listening owned child.
           // Any actual unauthenticated/wrong-scope response is a failure.
@@ -158,6 +178,6 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000 } = {})
     throw new Error('Catalog child did not become ready')
   } catch {
     try { await close() } catch { /* Never claim a successful start with unknown owned shutdown. */ }
-    throw new Error('Persistent V2 Catalog start unconfirmed')
+    throw Object.assign(new Error('Persistent V2 Catalog start unconfirmed'), { childClosed })
   }
 }

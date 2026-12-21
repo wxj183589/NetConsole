@@ -422,3 +422,106 @@ def test_additive_catalog_rejects_unproven_receipt_before_any_catalog(enrolled, 
     with pytest.raises((ValueError, FileNotFoundError)):
         with _open(selected):
             pytest.fail("unapproved site reached Catalog")
+
+
+def test_fixed_roster_opens_separate_authenticated_native_style_listeners(enrolled, monkeypatch):
+    from http.client import HTTPConnection
+    from io import StringIO
+    import os
+    from threading import Thread
+    from time import monotonic, sleep
+
+    from netconsole.backend import v2_persistent_catalog_child as child
+    from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt
+
+    first, second, _ = _issue_additive(enrolled)
+    before = _snapshot(first.root)
+    operator = Path(Path.cwd().anchor) / "synthetic-appdata" / "NetConsole-V2-Operator"
+    monkeypatch.setattr(child, "read_fixed_catalog_selection", lambda _: SimpleNamespace(
+        location=first.site_id, site_id=first.site_id, additive=False,
+    ))
+    monkeypatch.setattr(child, "read_fixed_catalog_roster", lambda *_: {second.site_id: second.site_id})
+    monkeypatch.setattr(child, "_mount_fixed_renderer", lambda _: None)
+
+    def enrollment(location, *, expected_site_id, expected_site_schema, additive=False):
+        assert location == expected_site_id and expected_site_schema == 3
+        value = second if additive else first
+        return ApprovedCatalogReceipt(
+            value.root, f"{_VOLUME:016x}", _ROOT_ID, value.site_id, 3,
+            value.approved_snapshot_sha256 or "a" * 64, value.approved_ready_marker_sha256,
+            value.primary_site_id, value.approved_primary_marker_sha256,
+        )
+
+    monkeypatch.setattr(child, "read_approved_catalog_receipt", enrollment)
+
+    @contextmanager
+    def runtime(directory):
+        assert directory == operator / "catalog-runtime"
+        yield
+
+    monkeypatch.setattr(sys.modules["netconsole.storage.v2_persistent_bootstrap"],
+                        "pin_operator_private_windows_profile", runtime, raising=False)
+
+    args = {"operator_directory": str(operator), "profile": "persistent-readonly", "schema": 1}
+    denied = StringIO()
+    result = child.serve_from_parent(StringIO(json.dumps({
+        **args, "requested_site_id": 1, "session_token": _TOKEN, "launch_id": _LAUNCH,
+    }) + "\n"), denied)
+    assert result != 0 and "listening" not in denied.getvalue()
+
+    prior_token = None
+    for index, (selected, label) in enumerate([
+        (first, "SYNTHETIC ENROLLED CATALOG"),
+        (second, "SYNTHETIC SECOND SITE"),
+        (first, "SYNTHETIC ENROLLED CATALOG"),
+    ], start=1):
+        token = f"{_TOKEN}-{index}"
+        launch = str(index) * 32
+        payload = {**args, "session_token": token, "launch_id": launch}
+        if index > 1:
+            payload["requested_site_id"] = str(selected.site_id)
+        output, codes = StringIO(), []
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd) as incoming, os.fdopen(write_fd, "w") as parent:
+            thread = Thread(target=lambda: codes.append(child.serve_from_parent(incoming, output)), daemon=True)
+            thread.start()
+            try:
+                parent.write(json.dumps(payload) + "\n")
+                parent.flush()
+                deadline = monotonic() + 8
+                while "\n" not in output.getvalue() and monotonic() < deadline:
+                    sleep(0.02)
+                event = json.loads(output.getvalue().splitlines()[0])
+                assert event["event"] == "listening" and event["site_id"] == str(selected.site_id)
+                assert event["site_choices"] == [str(first.site_id), str(second.site_id)]
+                port = event["port"]
+
+                def get(path, key):
+                    while monotonic() < deadline:
+                        connection = HTTPConnection("127.0.0.1", port, timeout=1)
+                        try:
+                            connection.request("GET", path, headers={"x-netconsole-session": key})
+                            response = connection.getresponse()
+                            return response.status, json.loads(response.read())
+                        except ConnectionRefusedError:
+                            sleep(0.02)
+                        finally:
+                            connection.close()
+                    pytest.fail("owned selected Catalog did not become ready")
+
+                path = "/api/v2/integer/ready"
+                assert get(path, token)[1]["launch_id"] == launch
+                if prior_token:
+                    assert get(path, prior_token)[0] == 401
+                code, body = get(f"{_PATH}/1?site_id={selected.site_id}", token)
+                assert code == 200 and body["device"]["device_id"] == 1 and body["device"]["name"] == label
+                other = second.site_id if selected.site_id == first.site_id else first.site_id
+                assert get(f"{_PATH}/1?site_id={other}", token)[0] == 409
+            finally:
+                parent.close()
+                thread.join(10)
+        assert not thread.is_alive() and codes == [0]
+        with closing(HTTPConnection("127.0.0.1", port, timeout=1)) as connection, pytest.raises(ConnectionRefusedError):
+            connection.request("GET", "/api/v2/integer/ready")
+        prior_token = token
+    assert _snapshot(first.root) == before

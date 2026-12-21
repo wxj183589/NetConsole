@@ -190,3 +190,45 @@ def read_fixed_catalog_selection(operator_directory: Path) -> ApprovedCatalogSel
             site_id,
             additive,
         )
+
+
+def read_fixed_catalog_roster(operator_directory: Path, primary_site_id: int) -> dict[int, TrustedCatalogReceiptLocation]:
+    """Read operator-authorized opaque choices. No DATA path or discovery."""
+    require_id(primary_site_id)
+    if operator_directory.name != "NetConsole-V2-Operator":
+        raise ValueError("unexpected Catalog operator profile name")
+    with _protected_profile(operator_directory) as authority, ExitStack() as held:
+        api = _Win32()
+        handle, identity = api.open_checked(
+            operator_directory / "catalog-site-roster.json", held,
+            directory=False, read_control=True, snapshot_reader=True,
+        )
+        _PrivateCaptureAcl().check(handle, protected=False)
+        if f"{int(identity.volume):016x}" != authority.volume_id:
+            raise ValueError("Catalog roster crossed authority volume")
+        raw = api.read_snapshot(handle, api.snapshot_length(handle, _MAX_BYTES))
+        value = json.loads(raw.decode("utf-8"))
+        if (
+            type(value) is not dict or value.keys() != {"kind", "schema", "primary_site_id", "sites"}
+            or json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8") != raw
+            or value["kind"] != "netconsole-v2-catalog-site-roster"
+            or type(value["schema"]) is not int or value["schema"] != 1
+            or decode_id(value["primary_site_id"]) != primary_site_id
+            or type(value["sites"]) is not list or not 1 <= len(value["sites"]) <= 8
+        ):
+            raise ValueError("invalid protected Catalog roster")
+        roster = {}
+        pins = {(authority.volume_id, authority.file_id)}
+        for item in value["sites"]:
+            if type(item) is not dict or item.keys() != {"site_id", "volume_id", "file_id"}:
+                raise ValueError("invalid protected Catalog choice")
+            site_id = decode_id(item["site_id"])
+            location = TrustedCatalogReceiptLocation(
+                operator_directory / f"catalog-control-{site_id}", item["volume_id"], item["file_id"],
+            )
+            pin = location.volume_id, location.file_id
+            if site_id == primary_site_id or site_id in roster or pin in pins:
+                raise ValueError("duplicate protected Catalog choice")
+            roster[site_id] = location
+            pins.add(pin)
+        return roster
