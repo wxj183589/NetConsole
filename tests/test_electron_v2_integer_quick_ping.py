@@ -540,3 +540,93 @@ def test_actual_heartbeat_child_shutdown_preserves_prefix_without_facts(prepared
     assert raw.read_bytes()
     with pytest.raises(PermissionError):
         read_verified_integer_heartbeat_test_facts(site, scope)
+
+
+def test_actual_heartbeat_child_cold_history_reopens_only_selected_terminal_session(prepared):
+    from netconsole.repositories.v2_integer_heartbeat_test import HeartbeatClaim
+
+    site, first, live_primary = _heartbeat_fixture(prepared)
+    backup = site.register_management_address(first.device_id, "BACKUP", "127.0.0.1")
+    with closing(site._open("tasks", writable=True)) as db, db:
+        next_task = db.execute("INSERT INTO tasks(state) VALUES (?)", (HeartbeatClaim.ADMITTED,)).lastrowid
+        next_session = db.execute(
+            "INSERT INTO sessions(task_id,source_id,generation_id) VALUES (?,?,?)",
+            (next_task, first.source_id, first.generation_id),
+        ).lastrowid
+    live_backup = {**live_primary, "integer_heartbeat": {
+        **live_primary["integer_heartbeat"], "task_id": next_task, "session_id": next_session,
+        "address_id": backup, "role": "BACKUP",
+    }}
+    live_route = _heartbeat_route(site, "history")
+    capture_mode = "native" if os.name == "nt" else "heartbeat-complete"
+    closed_batches = []
+    for live in (live_primary, live_backup):
+        with _child(live, mode=capture_mode) as port:
+            assert _heartbeat_start(port, site)[0] == 202
+            status_url = _heartbeat_route(site, "status")
+            _wait_for(lambda: _call(port, status_url)[2]["state"] == "COMPLETED")
+            code, _, result = _call(port, live_route)
+            assert code == 200
+            closed_batches.append(result)
+    primary, backup_batch = closed_batches
+    assert primary["scope"]["role"] == "PRIMARY" and backup_batch["scope"]["role"] == "BACKUP"
+    assert primary["scope"]["session_id"] != backup_batch["scope"]["session_id"]
+    assert primary["scope"]["address_id"] != backup_batch["scope"]["address_id"]
+    assert primary["terminal_witness"]["ordered_evidence_sha256"] != backup_batch["terminal_witness"]["ordered_evidence_sha256"]
+
+    def closed_handshake(live, launch):
+        return {
+            **live, "integer_site": {**live["integer_site"], "launch_id": launch},
+            "integer_heartbeat": {
+                **live["integer_heartbeat"], "launch_id": launch, "mode": "closed_history",
+            },
+        }
+
+    def assert_refused(handshake):
+        child = subprocess.run(
+            _program("native"), input=json.dumps(handshake) + chr(10), text=True,
+            capture_output=True, check=False, timeout=55,
+        )
+        assert child.returncode == 3
+        assert "netconsole.electron_backend.startup_failed" in child.stdout
+        assert "netconsole.electron_backend.listening" not in child.stdout
+        assert _CAPABILITY not in child.stdout + child.stderr
+
+    pending = closed_handshake(live_primary, "e" * 32)
+    # Simulate a stopped writer whose Raw/History are complete but whose
+    # terminal marker is not yet committed. The reader must never repair it.
+    with closing(site._open("tasks", writable=True)) as db, db:
+        db.execute("UPDATE tasks SET state=? WHERE task_id=?", (HeartbeatClaim.RUNNING, first.task_id))
+    try:
+        assert_refused(pending)
+        assert _state(site, first.task_id) == HeartbeatClaim.RUNNING
+    finally:
+        with closing(site._open("tasks", writable=True)) as db, db:
+            db.execute("UPDATE tasks SET state=? WHERE task_id=?", (HeartbeatClaim.COMPLETED, first.task_id))
+    assert_refused({
+        **pending, "integer_heartbeat": {
+            **pending["integer_heartbeat"], "role": "BACKUP", "address_id": backup,
+        },
+    })
+
+    def bytes_on_disk():
+        files = [*site.directory.glob("*.sqlite3*"), *((site.directory / "raw").rglob("*"))]
+        return {file.relative_to(site.directory): file.read_bytes() for file in files if file.is_file()}
+
+    before = bytes_on_disk()
+    for launch, live, result, other in (
+        ("e" * 32, live_primary, primary, backup_batch),
+        ("f" * 32, live_backup, backup_batch, primary),
+    ):
+        program = closed_handshake(live, launch)
+        with _child(program, mode="native") as port:
+            route = live_route.replace(_LAUNCH, launch)
+            assert _call(port, route, token="")[0] == 401
+            assert _call(port, live_route)[0] == 409
+            assert _call(port, route) == (200, "no-store", result)
+            wrong_witness = other["terminal_witness"]["ordered_evidence_sha256"]
+            assert _call(port, route + "&expected_witness=" + wrong_witness)[0] == 409
+            assert _call(port, route.replace("/history?", "/start?"), method="POST",
+                         capability=_CAPABILITY, start_header="x-netconsole-heartbeat-start")[0] == 404
+            assert _call(port, route.replace("/history?", "/stop?"), method="POST")[0] == 404
+    assert bytes_on_disk() == before
