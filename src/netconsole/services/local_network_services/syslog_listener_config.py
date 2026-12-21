@@ -1,13 +1,15 @@
 """One V2 Syslog configuration and independently bound TCP / UDP sockets."""
+import socket
 from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field
 from errno import EADDRINUSE
 from ipaddress import IPv4Address
-import socket
 from threading import Event
 
 from netconsole.services.local_network_services.protocols import TcpServer
-from netconsole.services.local_network_services.syslog_tcp_transport import open_integer_syslog_tcp
+from netconsole.services.local_network_services.syslog_tcp_transport import (
+    open_integer_syslog_tcp,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,6 +146,8 @@ def bind_integer_test_ephemeral_syslog_listeners(
                     raise IntegerTestSyslogBindError("UDP", error_number, attempt) from exc
                 bound.close()
                 continue
+            if stop_requested.is_set():
+                raise IntegerTestSyslogBindError("paired", None, attempt)
             return bound
         except BaseException:
             bound.close()

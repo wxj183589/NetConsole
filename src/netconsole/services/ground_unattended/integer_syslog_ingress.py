@@ -15,20 +15,20 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from enum import Enum
 from threading import Event, Lock, Thread
-from time import monotonic
+from time import monotonic, time_ns
 from typing import Protocol
 
 from netconsole.core.v2_integer_identity import require_id
+from netconsole.services.ground_unattended.syslog_udp_transport import (
+    UDP_MAX_PAYLOAD,
+    run_udp_receive_loop,
+)
 from netconsole.services.local_network_services.protocols import TcpServer
 from netconsole.services.local_network_services.syslog_listener_config import (
     BoundSyslogListeners,
     SyslogListenerConfig,
     bind_integer_test_ephemeral_syslog_listeners,
     bind_syslog_listeners,
-)
-from netconsole.services.ground_unattended.syslog_udp_transport import (
-    UDP_MAX_PAYLOAD,
-    run_udp_receive_loop,
 )
 
 _LOOPBACK_HOST = "127.0.0.1"
@@ -347,7 +347,7 @@ class IntegerSyslogIngress:
                 if listeners is not None:
                     self._close_listeners(listeners)
                 raise
-            except Exception as exc:  # noqa: BLE001 - listener startup fails closed
+            except Exception as exc:  # Listener startup fails closed.
                 if listeners is not None:
                     self._close_listeners(listeners)
                 reason = f"INTEGER_SYSLOG_LISTENER_START_FAILED: {exc.__class__.__name__}: {exc}"

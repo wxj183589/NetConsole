@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import hashlib
 import socket
+from errno import EACCES
 from threading import Event, Thread
 from time import monotonic, sleep
 
@@ -16,6 +17,9 @@ from netconsole.services.ground_unattended.integer_syslog_ingress import (
     IntegerSyslogIngressUnavailable,
     IntegerSyslogRawAdmission,
     IntegerSyslogTransport,
+)
+from netconsole.services.local_network_services import (
+    syslog_listener_config as listener_binding,
 )
 
 SITE_ID = 17
@@ -202,10 +206,10 @@ def test_partial_bind_keeps_udp_running_and_reports_supervisor_error() -> None:
         durable=durable,
         publish=lambda envelope, receipt: published.append((envelope, receipt)),
     )
-    port = _dynamic_high_port()
     with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as owner:
-        owner.bind(("127.0.0.1", port))
+        owner.bind(("127.0.0.1", 0))
         owner.listen()
+        port = owner.getsockname()[1]
         address = ingress.start(port=port)
         try:
             assert address == ("127.0.0.1", port)
@@ -406,3 +410,76 @@ def test_uuid_only_or_invalid_integer_scope_is_not_accepted() -> None:
 
     with pytest.raises(ValueError, match="127.0.0.1"):
         ingress.start(host="0.0.0.0", port=514)
+
+@pytest.mark.parametrize("exhaust", (False, True))
+def test_managed_ephemeral_pair_retries_actual_collision_and_closes_rejected_tcp(monkeypatch, exhaust):
+    from contextlib import ExitStack
+
+    tcp_open = listener_binding.open_integer_syslog_tcp
+    seen = []
+    with ExitStack() as holders:
+        def contend(address, **callbacks):
+            assert address == ("127.0.0.1", 0)
+            server = tcp_open(address, **callbacks)
+            seen.append(server)
+            if exhaust or len(seen) == 1:
+                occupied = holders.enter_context(socket.socket(socket.AF_INET, socket.SOCK_DGRAM))
+                try:
+                    occupied.bind(server.server_address)
+                except BaseException:
+                    server.server_close()
+                    raise
+            return server
+
+        monkeypatch.setattr(listener_binding, "open_integer_syslog_tcp", contend)
+        durable = MemoryIntegerRaw()
+        accepted = []
+        ingress = IntegerSyslogIngress(
+            site_id=SITE_ID, run_id=RUN_ID, durable=durable,
+            publish=lambda envelope, receipt: accepted.append((envelope, receipt)),
+        )
+        if exhaust:
+            with pytest.raises(IntegerSyslogIngressUnavailable, match=r"UDP bind errno=.*after 5 attempt"):
+                ingress.start()
+            assert len(seen) == 5
+            assert ingress.state is IntegerSyslogIngressState.UNAVAILABLE
+            assert ingress.address is None
+            assert not accepted and not durable.admissions
+        else:
+            address = ingress.start()
+            try:
+                assert ingress.state is IntegerSyslogIngressState.RUNNING
+                assert ingress.availability == "ready"
+                assert ingress.tcp_address == ingress.udp_address == address
+                assert seen[-1].socket.fileno() >= 0 and seen[-1].server_address == address
+                assert len(seen) == 2 and seen[0].socket.fileno() == -1
+                assert durable.admissions == [(SITE_ID, RUN_ID)]
+                with socket.create_connection(address, timeout=2) as tcp, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
+                    tcp.sendall(b"<13>D14 tcp\n")
+                    udp.sendto(b"D14 udp", address)
+                    _wait_for(lambda: len(accepted) == 2)
+                assert {item[0].transport for item in accepted} == {"TCP", "UDP"}
+            finally:
+                assert ingress.stop()
+        assert all(server.socket.fileno() == -1 for server in seen)
+
+
+def test_ephemeral_pair_does_not_retry_non_conflict_and_closes_tcp(monkeypatch):
+    original = listener_binding.open_integer_syslog_tcp
+    seen = []
+
+    def record(*args, **kwargs):
+        owner = original(*args, **kwargs)
+        seen.append(owner)
+        return owner
+
+    def denied(_address):
+        raise OSError(EACCES, "synthetic permission failure; must not retry")
+
+    monkeypatch.setattr(listener_binding, "open_integer_syslog_tcp", record)
+    monkeypatch.setattr(listener_binding, "_open_udp", denied)
+    with pytest.raises(listener_binding.IntegerTestSyslogBindError, match="after 1 attempt"):
+        listener_binding.bind_integer_test_ephemeral_syslog_listeners(
+            stop_requested=Event(), submit=lambda *_: True, report_rejection=lambda *_: None,
+        )
+    assert len(seen) == 1 and seen[0].socket.fileno() == -1
