@@ -10,7 +10,7 @@ from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import 
     IntegerPersistentBootstrapPin,
 )
 from netconsole.application.rail_transit.v2_static_catalog_import import import_approved_static_snapshot
-from netconsole.core.v2_integer_identity import decode_id
+from netconsole.core.v2_integer_identity import decode_id, encode_id
 from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt, _canonical_absolute, _hex
 from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
 
@@ -70,7 +70,7 @@ def read_static_catalog_import_approval(
     ):
         raise ValueError("Static import inbox must be separate from operator control and DATA")
     source = IntegerPersistentBootstrapPin(
-        primary.root_volume_id, primary.root_file_id, primary.site_id, primary.static_snapshot_sha256,
+        primary.root_volume_id, primary.root_file_id, encode_id(primary.site_id), primary.static_snapshot_sha256,
     )
     candidate = IntegerPersistentBootstrapPin(
         primary.root_volume_id, primary.root_file_id, record["candidate_site_id"], record["static_snapshot_sha256"],
