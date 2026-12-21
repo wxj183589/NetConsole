@@ -1,7 +1,7 @@
 """Read-only verification of four pinned detached SQLite domains in Windows TEST.
 
 This returns evidence only. It does not mount a data root, authenticate a migration
-report, publish a generation, or keep a reader usable after the locks release.
+report independently, publish a generation, or keep a reader usable after the locks release.
 """
 
 from contextlib import ExitStack
@@ -10,7 +10,10 @@ from hashlib import sha256
 from pathlib import Path
 
 from netconsole.core.v2_identity_contract import _hash, _uuid
-from netconsole.repositories.v2_shadow import Shadow
+from netconsole.repositories.v2_shadow import Domain, Shadow
+from netconsole.storage.v2_shadow_switch import (
+    MIGRATION_REPORT_LIMIT, GenerationPin, validate_pinned_migration_report,
+)
 from netconsole.storage.v2_windows_capture_probe import (
     _PrivateCaptureAcl, _Win32, probe_private_windows_capture, require_windows_test_capture_scope,
 )
@@ -51,14 +54,46 @@ class WindowsDetachedShadowEvidence:
 def verify_windows_test_detached_shadow(root: Path, pin: WindowsDetachedShadowPin) -> WindowsDetachedShadowEvidence:
     if not isinstance(root, Path) or type(pin) is not WindowsDetachedShadowPin:
         raise ValueError("explicit private TEST root and detached shadow pin required")
+    sizes, _ = _verify_detached_shadow(root, pin, None)
+    return WindowsDetachedShadowEvidence(pin, sizes)
+
+
+@dataclass(frozen=True, slots=True)
+class WindowsDetachedMigrationEvidence:
+    pin: GenerationPin
+    domain_bytes: tuple[int, ...]
+    legacy_bytes: int
+
+
+def verify_windows_test_detached_migration(root: Path, pin: GenerationPin) -> WindowsDetachedMigrationEvidence:
+    """Bind sealed TEST evidence to external pins; never publish or enable a reader."""
+    if not isinstance(root, Path) or type(pin) is not GenerationPin:
+        raise ValueError("explicit private TEST root and migration pin required")
+    shadow_pin = WindowsDetachedShadowPin(
+        pin.site, pin.generation, pin.content_sha256,
+        foundation=Domain.STATIC in pin.upgraded_domains,
+        legacy_history=Domain.HISTORY in pin.upgraded_domains,
+    )
+    sizes, legacy_bytes = _verify_detached_shadow(root, shadow_pin, pin)
+    return WindowsDetachedMigrationEvidence(pin, sizes, legacy_bytes)
+
+
+def _verify_detached_shadow(
+    root: Path, pin: WindowsDetachedShadowPin, migration: GenerationPin | None,
+) -> tuple[tuple[int, ...], int]:
     slot = pin.slot
     require_windows_test_capture_scope(root, slot)
-    directory = root / slot / "v2-shadow"
+    parent = root / slot
+    directory = parent / "v2-shadow"
     shadow = Shadow(directory, pin.site, foundation=pin.foundation, legacy_history=pin.legacy_history)
     names = shadow.registered_files()
     expected_entries = {*names, "ready"}
 
     def require_inventory() -> None:
+        if migration is not None and {entry.name for entry in parent.iterdir()} != {
+            "legacy.sqlite", "parity.json", "v2-shadow",
+        }:
+            raise ValueError("detached migration inventory has missing files, sidecars or unexpected entries")
         if {entry.name for entry in directory.iterdir()} != expected_entries:
             raise ValueError("detached shadow inventory has missing files, sidecars or unexpected entries")
 
@@ -70,15 +105,31 @@ def verify_windows_test_detached_shadow(root: Path, pin: WindowsDetachedShadowPi
             raise ValueError("detached shadow directory crossed its pinned volume")
         acl.check(dir_handle, protected=False)
         require_inventory()
-        handles = {}
-        for name in (*names, "ready"):
-            fd, identity = api.open_checked(
-                directory / name, held, directory=False, read_control=True, snapshot_reader=True,
-            )
+        def open_snapshot(path: Path) -> int:
+            fd, identity = api.open_checked(path, held, directory=False, read_control=True, snapshot_reader=True)
             if identity.volume != owner.volume:
                 raise ValueError("detached shadow file crossed its pinned volume")
             acl.check(fd, protected=False)
-            handles[name] = fd
+            return fd
+
+        handles = {name: open_snapshot(directory / name) for name in (*names, "ready")}
+        legacy_bytes = 0
+        if migration is not None:
+            legacy_fd = open_snapshot(parent / "legacy.sqlite")
+            report_fd = open_snapshot(parent / "parity.json")
+            require_inventory()
+            legacy_bytes = api.snapshot_length(legacy_fd, _MAX_DOMAIN_BYTES)
+            checksum = sha256()
+            if legacy_bytes < 100:
+                raise ValueError("detached migration legacy source is not a SQLite snapshot")
+            for index, piece in enumerate(api.snapshot_chunks(legacy_fd, legacy_bytes)):
+                if index == 0 and (piece[:16] != b"SQLite format 3\x00" or piece[18:20] != b"\x01\x01"):
+                    raise ValueError("detached migration legacy source must be a closed DELETE-mode SQLite snapshot")
+                checksum.update(piece)
+            if checksum.hexdigest() != migration.legacy_sha256:
+                raise ValueError("detached migration legacy content pin mismatch")
+            report = api.read_snapshot(report_fd, api.snapshot_length(report_fd, MIGRATION_REPORT_LIMIT))
+            validate_pinned_migration_report(report, migration)
         require_inventory()
         api.snapshot_length(handles["ready"], 0)
         sizes = []
@@ -93,4 +144,4 @@ def verify_windows_test_detached_shadow(root: Path, pin: WindowsDetachedShadowPi
             sizes.append(size)
         shadow._validated_files(immutable_snapshot=True)
         require_inventory()
-        return WindowsDetachedShadowEvidence(pin, tuple(sizes))
+        return tuple(sizes), legacy_bytes

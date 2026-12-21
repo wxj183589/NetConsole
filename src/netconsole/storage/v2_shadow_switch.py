@@ -24,7 +24,8 @@ from netconsole.storage.v2_batch_journal import (
     _subdir,
 )
 
-_LIMIT = 8192
+MIGRATION_REPORT_LIMIT = 8192
+_LIMIT = MIGRATION_REPORT_LIMIT
 _DB_LIMIT = 2 * 1024**3
 _POINTER = "reader.json"
 _LEGACY = "legacy.sqlite"
@@ -128,6 +129,56 @@ class GenerationPin:
         else:
             version = 2
         return _encoded({"manifest_version": version, **fields})
+
+
+def validate_pinned_migration_report(parity: bytes | None, pin: GenerationPin) -> None:
+    """Verify bound report bytes, not the provenance of the comparison claims."""
+    if parity is None or len(parity) > _LIMIT or _digest(parity) != pin.parity_sha256:
+        raise ValueError("comparison report pin mismatch")
+    try:
+        report = _decode_unique(parity)
+        comparisons = report["comparisons"]
+        opt_in = pin.profile is not None
+        if opt_in and (
+            type(report["schema"]) is not int
+            or report["schema"] != pin.schema
+            or report["profile"] != pin.profile
+        ):
+            raise ValueError("comparison schema profile mismatch")
+        if (
+            type(report["version"]) is not int
+            or report["version"] != (2 if opt_in else 1)
+            or report["site"] != pin.site
+            or report["legacy_sha256"] != pin.legacy_sha256
+            or tuple(report["content_sha256"]) != pin.content_sha256
+            or report["generation"] != pin.generation
+            or type(comparisons) is not dict
+            or not comparisons
+            or set(report)
+            != (
+                _REPORT_FIELDS | {"schema", "profile"}
+                if opt_in
+                else _REPORT_FIELDS
+            )
+            or _encoded(report) != parity
+        ):
+            raise ValueError("invalid comparison report")
+        for comparison in comparisons.values():
+            if type(comparison) is not list or len(comparison) != 3:
+                raise ValueError("invalid comparison evidence")
+            count, source, target = comparison
+            _num(count, 0)
+            _hash(source)
+            if source != target:
+                raise ValueError("source/target business-field mismatch")
+    except (
+        ValueError,
+        KeyError,
+        TypeError,
+        UnicodeError,
+        AttributeError,
+    ) as exc:
+        raise ValueError("invalid or failing comparison report") from exc
 
 
 @dataclass(frozen=True, slots=True)
@@ -296,52 +347,7 @@ class ShadowSwitch:
         try:
             _private(parent_fd)
             parity = _read_file(parent_fd, "parity.json", _LIMIT)
-            if parity is None or _digest(parity) != pin.parity_sha256:
-                raise ValueError("comparison report pin mismatch")
-            try:
-                report = _decode_unique(parity)
-                comparisons = report["comparisons"]
-                opt_in = pin.profile is not None
-                if opt_in and (
-                    type(report["schema"]) is not int
-                    or report["schema"] != pin.schema
-                    or report["profile"] != pin.profile
-                ):
-                    raise ValueError("comparison schema profile mismatch")
-                if (
-                    type(report["version"]) is not int
-                    or report["version"] != (2 if opt_in else 1)
-                    or report["site"] != self.site
-                    or report["legacy_sha256"] != pin.legacy_sha256
-                    or tuple(report["content_sha256"]) != pin.content_sha256
-                    or report["generation"] != pin.generation
-                    or type(comparisons) is not dict
-                    or not comparisons
-                    or set(report)
-                    != (
-                        _REPORT_FIELDS | {"schema", "profile"}
-                        if opt_in
-                        else _REPORT_FIELDS
-                    )
-                    or _encoded(report) != parity
-                ):
-                    raise ValueError("invalid comparison report")
-                for comparison in comparisons.values():
-                    if type(comparison) is not list or len(comparison) != 3:
-                        raise ValueError("invalid comparison evidence")
-                    count, source, target = comparison
-                    _num(count, 0)
-                    _hash(source)
-                    if source != target:
-                        raise ValueError("source/target business-field mismatch")
-            except (
-                ValueError,
-                KeyError,
-                TypeError,
-                UnicodeError,
-                AttributeError,
-            ) as exc:
-                raise ValueError("invalid or failing comparison report") from exc
+            validate_pinned_migration_report(parity, pin)
             data_fd = _subdir(parent_fd, "v2-shadow", create=False)
             try:
                 _private(data_fd)

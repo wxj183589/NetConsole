@@ -824,6 +824,64 @@ def _assert_native_detached_shadow(root, set_fixture_acl, monkeypatch):
         finally:
             late_sidecar.unlink(missing_ok=True)
     assert {p.name: p.read_bytes() for p in directory.iterdir()} == original_bytes
+    _assert_native_detached_migration(root, pin, slot, set_fixture_acl, monkeypatch)
     after_release = slot / "post-verification"
     (directory / names[0]).rename(after_release)
     assert after_release.read_bytes() == original_bytes[names[0]]
+
+def _assert_native_detached_migration(root, shadow_pin, slot, set_fixture_acl, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    from dataclasses import replace
+    from hashlib import sha256
+
+    from netconsole.repositories.v2_shadow import Shadow
+    from netconsole.storage.v2_shadow_switch import GenerationPin, _encoded
+    from netconsole.storage.v2_windows_detached_shadow import verify_windows_test_detached_migration
+
+    legacy = slot / "legacy.sqlite"
+    report_path = slot / "parity.json"
+    with closing(sqlite3.connect(legacy)) as connection, connection:
+        connection.execute("CREATE TABLE fixture (value INTEGER NOT NULL)")
+        connection.execute("INSERT INTO fixture VALUES (42)")
+    legacy_digest = sha256(legacy.read_bytes()).hexdigest()
+    report = _encoded({
+        "version": 1, "site": shadow_pin.site, "generation": shadow_pin.generation,
+        "legacy_sha256": legacy_digest, "content_sha256": shadow_pin.content_sha256,
+        "comparisons": {"fixture": [1, "a" * 64, "a" * 64]},
+    })
+    report_path.write_bytes(report)
+    for path in (legacy, report_path):
+        set_fixture_acl(path)
+    pin = GenerationPin(
+        shadow_pin.site, shadow_pin.generation, 1, legacy_digest, sha256(report).hexdigest(),
+        shadow_pin.content_sha256,
+    )
+    with pytest.raises(ValueError, match="legacy content pin mismatch"):
+        verify_windows_test_detached_migration(root, replace(pin, legacy_sha256="f" * 64))
+    with pytest.raises(ValueError, match="report pin mismatch"):
+        verify_windows_test_detached_migration(root, replace(pin, parity_sha256="f" * 64))
+    sidecar = slot / "legacy.sqlite-wal"
+    sidecar.touch()
+    try:
+        with pytest.raises(ValueError, match="migration inventory"):
+            verify_windows_test_detached_migration(root, pin)
+    finally:
+        sidecar.unlink()
+
+    original_validate = Shadow._validated_files
+
+    def verify_locked(repository, *, immutable_snapshot):
+        for path in (legacy, report_path):
+            with pytest.raises(OSError) as locked:
+                path.rename(path.with_suffix(".renamed"))
+            assert locked.value.winerror == 32
+        return original_validate(repository, immutable_snapshot=immutable_snapshot)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Shadow, "_validated_files", verify_locked)
+        evidence = verify_windows_test_detached_migration(root, pin)
+    assert evidence.pin == pin and evidence.legacy_bytes == legacy.stat().st_size
+    assert len(evidence.domain_bytes) == 4
+    assert sha256(legacy.read_bytes()).hexdigest() == legacy_digest
+    assert report_path.read_bytes() == report

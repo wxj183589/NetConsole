@@ -33,3 +33,29 @@ def test_immutable_mode_cannot_be_used_for_write_or_normal_reads(tmp_path, write
     with pytest.raises(ValueError, match="pinned closed read"):
         with shadow._db(Domain.STATIC, write=write, closed_snapshot=closed, immutable_snapshot=True):
             pytest.fail("opened a non-detached immutable connection")
+
+
+def test_migration_report_is_bound_to_external_source_generation_and_four_ordered_domains():
+    from hashlib import sha256
+
+    from netconsole.storage.v2_shadow_switch import GenerationPin, _encoded, validate_pinned_migration_report
+
+    site, generation = str(UUID(int=1)), str(UUID(int=2))
+    domains = tuple(char * 64 for char in "abcd")
+    body = {
+        "version": 1, "site": site, "generation": generation, "legacy_sha256": "e" * 64,
+        "content_sha256": domains, "comparisons": {"data": [1, "a" * 64, "a" * 64]},
+    }
+    raw = _encoded(body)
+    pin = GenerationPin(site, generation, 1, "e" * 64, sha256(raw).hexdigest(), domains)
+    validate_pinned_migration_report(raw, pin)
+    for changed in (
+        replace(pin, site=str(UUID(int=3))), replace(pin, generation=str(UUID(int=3))),
+        replace(pin, legacy_sha256="f" * 64), replace(pin, content_sha256=domains[::-1]),
+        replace(pin, schema=2, profile="foundation-static-v2"),
+    ):
+        with pytest.raises(ValueError, match="invalid or failing"):
+            validate_pinned_migration_report(raw, changed)
+    duplicate = raw.replace(b'"version":1', b'"version":1,"version":1')
+    with pytest.raises(ValueError, match="invalid or failing"):
+        validate_pinned_migration_report(duplicate, replace(pin, parity_sha256=sha256(duplicate).hexdigest()))
