@@ -13,7 +13,8 @@ from netconsole.application.rail_transit.v2_integer_quick_ping import (
     IntegerQuickPingOwner, read_verified_integer_quick_ping_facts,
 )
 from netconsole.application.rail_transit.v2_integer_managed_owner import (
-    IntegerManagedOwner, IntegerManagedProfile, IntegerManagedTask, IntegerManagedTestManifest,
+    IntegerManagedOwner, IntegerManagedOwnerStopping, IntegerManagedProfile, IntegerManagedStartUsed,
+    IntegerManagedTask, IntegerManagedTestManifest, IntegerManagedWorkerNotStarted,
 )
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
@@ -38,6 +39,7 @@ class IntegerQuickPingTestApplication:
             session_token=session_token,
             expected_task=IntegerManagedTask.QUICK_PING,
             expected_profile=IntegerManagedProfile.QUICK_PING,
+            allow_existing_quick_ping_manifest=True,
         )
         request = IntegerQuickPingRequest(
             manifest.site_id, manifest.task_id, manifest.session_id, manifest.source_id,
@@ -66,7 +68,7 @@ class IntegerQuickPingTestApplication:
         try:
             yield
         finally:
-            if not await asyncio.to_thread(self._owner.stop_and_join):
+            if not await asyncio.to_thread(self._stop_and_join):
                 raise RuntimeError("integer Quick Ping TEST drain not confirmed")
 
     def _verify_scope(self, site_id: str, launch_id: str) -> None:
@@ -120,9 +122,11 @@ class IntegerQuickPingTestApplication:
                     self._owner.start(supplied)
                 except PermissionError:
                     raise HTTPException(403, "integer Quick Ping start authority required", headers=_NO_STORE)
-                except RuntimeError as error:
-                    if "worker did not start" in str(error):
-                        raise HTTPException(503, "integer Quick Ping worker did not start", headers=_NO_STORE) from None
+                except IntegerManagedOwnerStopping:
+                    raise HTTPException(503, "integer Quick Ping runtime is stopping", headers=_NO_STORE) from None
+                except IntegerManagedWorkerNotStarted:
+                    raise HTTPException(503, "integer Quick Ping worker did not start", headers=_NO_STORE) from None
+                except IntegerManagedStartUsed:
                     raise HTTPException(409, "integer Quick Ping start authority used", headers=_NO_STORE) from None
                 result = self._payload()
             response.headers.update(_NO_STORE)

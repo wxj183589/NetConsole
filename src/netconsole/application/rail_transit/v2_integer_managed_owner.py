@@ -57,6 +57,7 @@ class IntegerManagedTestManifest:
         session_token: str,
         expected_task: IntegerManagedTask,
         expected_profile: IntegerManagedProfile,
+        allow_existing_quick_ping_manifest: bool = False,
     ) -> "IntegerManagedTestManifest":
         if (
             runtime_mode() is not RuntimeMode.TEST
@@ -65,14 +66,22 @@ class IntegerManagedTestManifest:
             or os.environ.get("NETCONSOLE_COLLECTION_MODE") != "disabled"
         ):
             raise ValueError("integer managed TEST owner requires isolated TEST storage")
-        expected_keys = {*_IDS, "task", "profile", "role", "launch_id", "start_capability"}
-        if type(raw) is not dict or raw.keys() != expected_keys:
+        base_keys = {*_IDS, "role", "launch_id", "start_capability"}
+        if type(raw) is not dict:
+            raise ValueError("invalid isolated integer TEST manifest")
+        existing_quick_ping = (
+            allow_existing_quick_ping_manifest
+            and expected_task is IntegerManagedTask.QUICK_PING
+            and expected_profile is IntegerManagedProfile.QUICK_PING
+            and raw.keys() == base_keys
+        )
+        if not existing_quick_ping and raw.keys() != base_keys | {"task", "profile"}:
             raise ValueError("invalid isolated integer TEST manifest")
         if raw["launch_id"] != launch_id:
             raise ValueError("integer TEST launch scope changed")
         try:
-            task = IntegerManagedTask(raw["task"])
-            profile = IntegerManagedProfile(raw["profile"])
+            task = IntegerManagedTask.QUICK_PING if existing_quick_ping else IntegerManagedTask(raw["task"])
+            profile = IntegerManagedProfile.QUICK_PING if existing_quick_ping else IntegerManagedProfile(raw["profile"])
             values = {key: decode_id(raw[key]) for key in _IDS}
         except (TypeError, ValueError):
             raise ValueError("invalid isolated integer TEST manifest resource IDs") from None
@@ -103,6 +112,18 @@ class IntegerManagedTestManifest:
 class IntegerManagedOwnerSnapshot:
     state: str
     drain_unconfirmed: bool
+
+
+class IntegerManagedOwnerStopping(RuntimeError):
+    """A shutdown raced the admission check; no start was admitted."""
+
+
+class IntegerManagedStartUsed(RuntimeError):
+    """This owner no longer has unused start authority."""
+
+
+class IntegerManagedWorkerNotStarted(RuntimeError):
+    """Start authority was consumed, but worker creation failed."""
 
 
 class IntegerManagedOwner:
@@ -145,9 +166,9 @@ class IntegerManagedOwner:
     def start(self, supplied: Sequence[str]) -> IntegerManagedOwnerSnapshot:
         with self._lock:
             if self._shutting_down.is_set():
-                raise RuntimeError("integer managed TEST owner is stopping")
+                raise IntegerManagedOwnerStopping("integer managed TEST owner is stopping")
             if self._authority is None:
-                raise RuntimeError("integer managed TEST start authority used")
+                raise IntegerManagedStartUsed("integer managed TEST start authority used")
             if (
                 len(supplied) != 1
                 or type(supplied[0]) is not str
@@ -155,6 +176,8 @@ class IntegerManagedOwner:
                 or not compare_digest(supplied[0], self._authority)
             ):
                 raise PermissionError("integer managed TEST start authority required")
+            if self._shutting_down.is_set():
+                raise IntegerManagedOwnerStopping("integer managed TEST owner is stopping")
             self._authority = None
             self._worker = Thread(target=self._execute, name=self._thread_name, daemon=False)
             self._state = "RUNNING"
@@ -163,7 +186,7 @@ class IntegerManagedOwner:
             except RuntimeError:
                 self._worker = None
                 self._state = "FAILED_UNCONFIRMED"
-                raise RuntimeError("integer managed TEST worker did not start") from None
+                raise IntegerManagedWorkerNotStarted("integer managed TEST worker did not start") from None
             return IntegerManagedOwnerSnapshot(self._state, self._drain_unconfirmed)
 
     def request_shutdown(self) -> None:
