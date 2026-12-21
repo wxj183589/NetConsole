@@ -14,6 +14,22 @@ class SwitchLldpCurrent:
     neighbors: tuple[dict[str, object | None], ...]
 
 
+
+@dataclass(frozen=True, slots=True)
+class SwitchLldpAttempt:
+    run_id: int
+    status: str
+    failure_code: str | None
+    raw_session: str
+    # STARTED may also survive an interrupted publication with replayable Raw.
+    raw_persisted: bool | None
+
+
+@dataclass(frozen=True, slots=True)
+class SwitchLldpRead:
+    latest_attempt: SwitchLldpAttempt | None
+    current: SwitchLldpCurrent | None
+
 def begin_switch_lldp_run(
     site: IntegerSite, *, device_id: int, address_id: int, source_id: int,
     generation_id: int, local_device_id: int, raw_session: str,
@@ -88,18 +104,43 @@ def finish_switch_lldp_run(
         return status
 
 
-def read_switch_lldp_current(
+def read_switch_lldp_result(
     site: IntegerSite, device_id: int, address_id: int,
-) -> SwitchLldpCurrent | None:
-    with closing(site._open("dynamic")) as db:
+) -> SwitchLldpRead:
+    """Read the latest attempt and last published result from one TEST snapshot."""
+    scope = require_id(device_id), require_id(address_id)
+    with closing(site._open("dynamic")) as db, db:
+        db.execute("BEGIN")
         if db.execute("""
             SELECT 1 FROM sqlite_master
             WHERE type = 'table' AND name = 'switch_lldp_test_runs_v1'
         """).fetchone() is None:
-            return None
+            return SwitchLldpRead(None, None)
         row = db.execute("""
-            SELECT run_id, neighbors FROM switch_lldp_test_runs_v1
-            WHERE device_id = ? AND address_id = ? AND status = 'PUBLISHED'
-            ORDER BY run_id DESC LIMIT 1
-        """, (require_id(device_id), require_id(address_id))).fetchone()
-    return None if row is None else SwitchLldpCurrent(int(row[0]), tuple(json.loads(row[1])))
+            SELECT a.run_id, a.status, a.failure_code, a.raw_session, a.raw_persisted,
+                   p.run_id, p.neighbors
+            FROM switch_lldp_test_runs_v1 a
+            LEFT JOIN switch_lldp_test_runs_v1 p ON p.run_id = (
+                SELECT run_id FROM switch_lldp_test_runs_v1
+                WHERE device_id = a.device_id AND address_id = a.address_id AND status = 'PUBLISHED'
+                ORDER BY run_id DESC LIMIT 1
+            )
+            WHERE a.run_id = (
+                SELECT run_id FROM switch_lldp_test_runs_v1
+                WHERE device_id = ? AND address_id = ?
+                ORDER BY run_id DESC LIMIT 1
+            )
+        """, scope).fetchone()
+    if row is None:
+        return SwitchLldpRead(None, None)
+    run_id, status, failure, raw_session, persisted, current_id, neighbors = row
+    return SwitchLldpRead(
+        SwitchLldpAttempt(run_id, status, failure, raw_session, None if status == "STARTED" else bool(persisted)),
+        None if current_id is None else SwitchLldpCurrent(current_id, tuple(json.loads(neighbors))),
+    )
+
+
+def read_switch_lldp_current(
+    site: IntegerSite, device_id: int, address_id: int,
+) -> SwitchLldpCurrent | None:
+    return read_switch_lldp_result(site, device_id, address_id).current

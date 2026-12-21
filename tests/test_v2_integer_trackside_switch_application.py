@@ -24,7 +24,10 @@ from netconsole.core.runtime_environment import repository_workspace_root
 from netconsole.core.v2_identity_contract import ObservationKey
 from netconsole.core.v2_integer_identity import SourceDeviceKey
 from netconsole.repositories import v2_integer_foundation as foundation
-from netconsole.repositories.v2_integer_switch_lldp_test import read_switch_lldp_current
+from netconsole.repositories.v2_integer_switch_lldp_test import (
+    read_switch_lldp_current,
+    read_switch_lldp_result,
+)
 from netconsole.storage import v2_windows_capture_probe as windows_probe
 from netconsole.storage.v2_collection_file_raw import FileReceiptSink
 
@@ -366,3 +369,40 @@ def test_aborted_publication_keeps_current_and_raw_then_allows_a_new_run(managed
     assert raw.received.capture.payload == _EMPTY.encode()
     retry = collect(_EMPTY)
     assert retry.run_id > run_id and retry.current_published and retry.neighbors == ()
+
+
+def test_scoped_read_distinguishes_no_record_pending_failure_and_proven_empty(managed_switch):
+    site, request, capture_root = managed_switch
+
+    def snapshot():
+        cold = foundation.IntegerSite(site.root, site.site_id)
+        return read_switch_lldp_result(cold, request.device_id, request.address_id)
+
+    def collect(transport):
+        return IntegerTracksideSwitchOwner(site, request, capture_root, transport).collect()
+
+    initial = snapshot()
+    assert initial.latest_attempt is None and initial.current is None
+    first = collect(lambda *_: _LIST)
+
+    def malformed(*_):
+        during = snapshot()
+        assert during.latest_attempt.status == "STARTED"
+        assert during.latest_attempt.raw_persisted is None
+        assert during.current.run_id == first.run_id
+        return "malformed"
+
+    failed = collect(malformed)
+    failure = snapshot()
+    assert failure.latest_attempt.run_id == failed.run_id
+    assert failure.latest_attempt.status == "FAILED"
+    assert failure.latest_attempt.failure_code == "PARSE_FAILED"
+    assert failure.latest_attempt.raw_persisted is True
+    assert failure.latest_attempt.raw_session == failed.stream.session_id
+    assert failure.current.run_id == first.run_id and failure.current.neighbors == first.neighbors
+
+    emptied = collect(lambda *_: _EMPTY)
+    success = snapshot()
+    assert success.latest_attempt.status == "PUBLISHED"
+    assert success.current.run_id == success.latest_attempt.run_id == emptied.run_id
+    assert success.current.neighbors == ()
