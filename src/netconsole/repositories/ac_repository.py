@@ -6,7 +6,7 @@ from netconsole.core.settings import site_database_optical_rx_threshold
 import json
 import re
 import sqlite3
-from contextlib import nullcontext
+from contextlib import closing, contextmanager
 from collections import Counter
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -718,8 +718,17 @@ class AcRepository:
         self.database = database
         self._transaction = transaction
 
+    @contextmanager
+    def _owned_or_borrowed_connection(self, transaction: sqlite3.Connection | None):
+        if transaction is not None:
+            # The caller decides commit, rollback and close for a borrowed connection.
+            yield transaction
+        else:
+            with closing(self.database.connect()) as conn, conn:
+                yield conn
+
     def _publication_connection(self):
-        return self.database.connect() if self._transaction is None else nullcontext(self._transaction)
+        return self._owned_or_borrowed_connection(self._transaction)
 
     @property
     def site_id(self) -> str:
@@ -1008,7 +1017,7 @@ class AcRepository:
         return self._enrich_resources_with_unauthenticated_status(rows, ac_device_uuid)
 
     def list_all_fit_ap_resources_with_metadata(self) -> list[dict[str, object | None]]:
-        with self.database.connect() as conn:
+        with closing(self.database.connect()) as conn, conn:
             rows = conn.execute(
                 f"""
                 SELECT r.*,
@@ -1174,7 +1183,7 @@ class AcRepository:
         return result
 
     def list_all_fit_ap_unauthenticated(self) -> list[dict[str, object | None]]:
-        with self.database.connect() as conn:
+        with closing(self.database.connect()) as conn, conn:
             rows = conn.execute("SELECT * FROM ac_fit_ap_unauthenticated ORDER BY ac_device_uuid, ap_name, id").fetchall()
         result = [dict(row) for row in rows]
         for row in result:
@@ -1183,7 +1192,7 @@ class AcRepository:
         return result
 
     def list_fit_ap_unauthenticated_history(self, ac_device_uuid: str | None = None, limit: int = 100000) -> list[dict[str, object | None]]:
-        with self.database.connect_readonly() as conn:
+        with closing(self.database.connect_readonly()) as conn, conn:
             result = list_fit_ap_unauthenticated_recent(
                 conn, ac_device_uuid, limit=min(max(int(limit), 1), 100_000)
             )
@@ -1200,7 +1209,7 @@ class AcRepository:
         return dict(row) if row is not None else None
 
     def list_fit_ap_unauthenticated_summaries(self) -> dict[str, dict[str, object | None]]:
-        with self.database.connect() as conn:
+        with closing(self.database.connect()) as conn, conn:
             rows = conn.execute("SELECT * FROM ac_fit_ap_unauthenticated_summary").fetchall()
         return {str(row["ac_device_uuid"]): dict(row) for row in rows}
 
@@ -1321,7 +1330,7 @@ class AcRepository:
                 clauses.append(f"{field} = ?")
                 params.append(value)
         where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-        with self.database.connect() as conn:
+        with closing(self.database.connect()) as conn, conn:
             rows = conn.execute(
                 f"""
                 SELECT *
@@ -1624,7 +1633,7 @@ class AcRepository:
     def trackside_online_status_revision(
         self,
     ) -> dict[str, object]:
-        with self.database.connect_readonly() as conn:
+        with closing(self.database.connect_readonly()) as conn, conn:
             plan = conn.execute(
                 """
                 SELECT COUNT(*) AS row_count, COALESCE(MAX(updated_at), '') AS updated_at
@@ -1840,7 +1849,7 @@ class AcRepository:
         now = self._now()
         import_batch_id = str(uuid4())
         stats = {"total_rows": len(rows), "success_rows": 0, "updated_rows": 0, "skipped_rows": 0, "error_rows": 0}
-        with self.database.connect() as conn:
+        with closing(self.database.connect()) as conn, conn:
             for row in rows:
                 payload = self._payload(AP_EXTENSION_POINT_FIELDS, {**row, "import_batch_id": import_batch_id})
                 payload["station_id"] = str(payload.get("station_id") or "").strip()
@@ -1922,8 +1931,7 @@ class AcRepository:
     ) -> None:
         threshold_dbm = site_database_optical_rx_threshold(self.database.path)
         now = self._now()
-        connection = self.database.connect() if transaction is None else nullcontext(transaction)
-        with connection as conn:
+        with self._owned_or_borrowed_connection(transaction) as conn:
             current_rows = [
                 dict(row)
                 for row in conn.execute(
@@ -3193,7 +3201,7 @@ class AcRepository:
             if mode == TRACKSIDE_AP_PLAN_MODE
             else rows
         )
-        with self.database.connect() as conn:
+        with closing(self.database.connect()) as conn, conn:
             conn.execute("DELETE FROM ac_trackside_ap_plan WHERE mode = ?", (mode,))
             for index, row in enumerate(rows_to_save):
                 payload = self._trackside_plan_payload(mode, row, index, now)
@@ -4780,7 +4788,7 @@ class AcRepository:
         )
 
     def _trackside_ap_plan_station_rows(self) -> list[dict[str, object | None]]:
-        with self.database.connect_readonly() as conn:
+        with closing(self.database.connect_readonly()) as conn, conn:
             rows = conn.execute(
                 """
                 SELECT station_id, station_name, raw_payload_json

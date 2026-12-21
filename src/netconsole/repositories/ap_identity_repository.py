@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import closing
 from dataclasses import asdict
 from datetime import datetime, timezone
 import json
@@ -44,7 +45,7 @@ class ApIdentityRepository:
     ) -> ApIdentityBuildResult:
         started = monotonic()
         built_at = _now()
-        with self.database.connect_readonly() as connection:
+        with closing(self.database.connect_readonly()) as connection, connection:
             connection.execute("BEGIN")
             source_revision = self._source_revision(connection, site_id=site_id)
             base_rows = self._load_base_rows(connection)
@@ -53,7 +54,7 @@ class ApIdentityRepository:
         build = builder(base_rows, ac_rows, site_id=site_id)
         diagnostics = _build_diagnostics(build)
         build_duration_ms = round((monotonic() - started) * 1000, 3)
-        with self.database.connect() as connection:
+        with closing(self.database.connect()) as connection, connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
                 current_source_revision = self._source_revision(
@@ -118,7 +119,7 @@ class ApIdentityRepository:
         return _index_state_with_projection_version(row)
 
     def source_revision(self, *, site_id: str = "current") -> int:
-        with self.database.connect_readonly() as connection:
+        with closing(self.database.connect_readonly()) as connection, connection:
             return self._source_revision(connection, site_id=site_id)
 
     def index_health(
@@ -126,7 +127,7 @@ class ApIdentityRepository:
         *,
         site_id: str = "current",
     ) -> tuple[dict[str, object] | None, int]:
-        with self.database.connect_readonly() as connection:
+        with closing(self.database.connect_readonly()) as connection, connection:
             state = connection.execute(
                 "SELECT * FROM ap_identity_index_state WHERE site_id = ?",
                 (site_id,),
@@ -147,7 +148,7 @@ class ApIdentityRepository:
         return int(row["revision"] or 0) if row is not None else 0
 
     def has_source_rows(self) -> bool:
-        with self.database.connect_readonly() as connection:
+        with closing(self.database.connect_readonly()) as connection, connection:
             row = connection.execute(
                 """
                 SELECT EXISTS(

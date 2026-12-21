@@ -1,11 +1,14 @@
 """Synthetic actual ASGI requests for a restored, opt-in request-age candidate."""
 from __future__ import annotations
 
+import gc
 import hashlib
 import json
 import os
+import sqlite3
 import tempfile
 from collections import Counter
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from math import ceil
 from pathlib import Path
@@ -41,10 +44,20 @@ def isolated(tmp_path, monkeypatch):
     monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
     monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
     monkeypatch.delenv("NETCONSOLE_DEV_REAL_DATA", raising=False)
-    with tempfile.TemporaryDirectory(prefix="request-age-", dir=tmp_path) as temporary:
-        root = Path(temporary)
-        monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(root))
-        yield PathResolver(app_root=root, data_root=root)
+    # Windows must be able to remove both site DBs as soon as the app exits,
+    # without depending on the timing of the cyclic collector.
+    isolate_handles = os.name == "nt" and not os.environ.get(PROBE)
+    restore_gc = isolate_handles and gc.isenabled()
+    if isolate_handles:
+        gc.disable()
+    try:
+        with tempfile.TemporaryDirectory(prefix="request-age-", dir=tmp_path) as temporary:
+            root = Path(temporary)
+            monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(root))
+            yield PathResolver(app_root=root, data_root=root)
+    finally:
+        if restore_gc:
+            gc.enable()
 
 
 @pytest.mark.parametrize(("mode", "override"), [
@@ -270,3 +283,30 @@ def test_actual_api_age_and_work_count(isolated, monkeypatch, enabled):
                       "revision_and_source_digest_unchanged": True},
             "measurements": evidence,
         }, sort_keys=True))
+
+def test_publication_connection_closes_owned_transactions_but_never_borrowed(tmp_path):
+    db = Database(tmp_path / "owned-publication.db")
+    db.initialize()
+    owned = AcRepository(db)
+    with owned._publication_connection() as connection:
+        connection.execute("CREATE TABLE closure_probe (value INTEGER)")
+        connection.execute("INSERT INTO closure_probe VALUES (1)")
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        connection.execute("SELECT 1")
+
+    with pytest.raises(RuntimeError, match="rollback probe"):
+        with owned._publication_connection() as failed:
+            failed.execute("INSERT INTO closure_probe VALUES (2)")
+            raise RuntimeError("rollback probe")
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        failed.execute("SELECT 1")
+
+    with closing(db.connect()) as borrowed:
+        borrowed.execute("BEGIN")
+        repository = AcRepository(db, transaction=borrowed)
+        with repository._publication_connection() as connection:
+            assert connection is borrowed
+            connection.execute("INSERT INTO closure_probe VALUES (3)")
+        assert borrowed.in_transaction
+        borrowed.rollback()
+        assert [row[0] for row in borrowed.execute("SELECT value FROM closure_probe")] == [1]

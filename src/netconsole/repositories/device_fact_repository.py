@@ -1348,7 +1348,7 @@ class DeviceFactRepository:
             raise ValueError("stale_before is required")
         ended_at = self._now()
         recovered: list[dict[str, object | None]] = []
-        with self.database.connect() as conn:
+        with closing(self.database.connect()) as conn, conn:
             rows = conn.execute(
                 """
                 SELECT *

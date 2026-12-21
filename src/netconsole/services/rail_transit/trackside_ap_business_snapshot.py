@@ -8,6 +8,7 @@ import os
 import re
 import sqlite3
 from collections.abc import Mapping, Sequence
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 
@@ -100,7 +101,7 @@ def read_trackside_ap_source_revisions(
     include_export_history: bool = False,
 ) -> dict[str, str]:
     identity_state = ApIdentityQueryService(database).revision_state()
-    with database.connect_readonly() as connection:
+    with closing(database.connect_readonly()) as connection, connection:
         connection.execute("BEGIN")
         base_revision = _metadata_value(connection, "base_data_revision")
         revisions = {
