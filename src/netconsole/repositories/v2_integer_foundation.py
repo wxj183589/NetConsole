@@ -49,6 +49,19 @@ _STORES = {
             ac_id INTEGER NOT NULL REFERENCES devices(device_id),
             CHECK(fit_ap_id <> ac_id)
         ) STRICT;
+        CREATE TABLE rail_segments (
+            segment_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(segment_id > 0),
+            from_org_id INTEGER NOT NULL REFERENCES organizations(org_id),
+            to_org_id INTEGER NOT NULL REFERENCES organizations(org_id),
+            direction TEXT NOT NULL CHECK(length(direction) BETWEEN 1 AND 32),
+            CHECK(from_org_id <> to_org_id),
+            UNIQUE(from_org_id, to_org_id, direction)
+        ) STRICT;
+        CREATE TABLE fit_ap_segments (
+            fit_ap_id INTEGER NOT NULL REFERENCES devices(device_id),
+            segment_id INTEGER NOT NULL REFERENCES rail_segments(segment_id),
+            PRIMARY KEY(fit_ap_id, segment_id)
+        ) STRICT, WITHOUT ROWID;
         CREATE TABLE sources (
             source_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(source_id > 0),
             name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 255)
@@ -128,6 +141,11 @@ _STATIC_EXPORT_PROJECTIONS = (
     ("fit_ap_ac", ("fit_ap_id", "ac_id"), (0, 1)),
 )
 
+_STATIC_RAIL_PROJECTIONS = (
+    ("rail_segments", ("segment_id", "from_org_id", "to_org_id", "direction"), (0, 1, 2)),
+    ("fit_ap_segments", ("fit_ap_id", "segment_id"), (0, 1)),
+)
+
 
 def _scoped(root: Path) -> Path:
     approved = safe_path(test_data_root_base() / "_runs")
@@ -178,12 +196,16 @@ class IntegerSite:
             connection.close()
             raise
 
-    def export_static_snapshot(self) -> bytes:
-        """Export one read-only Static snapshot for a future V2 full-pack importer.
+    def export_static_snapshot(self, *, include_rail: bool = False) -> bytes:
+        """Export a single Static transaction; include_rail selects the versioned rail extension.
 
         Source bindings/receipts and all other domains are deliberately excluded.
-        The exported IDs describe the source site, not local IDs at the receiver.
+        The original five-table endpoint remains unchanged. The rail extension
+        preserves explicit station and FIT-AP associations without inference.
         """
+        if type(include_rail) is not bool:
+            raise ValueError("include_rail must be a boolean")
+        projections = _STATIC_EXPORT_PROJECTIONS + (_STATIC_RAIL_PROJECTIONS if include_rail else ())
         records = {}
         remaining = _STATIC_EXPORT_LIMIT
         with closing(self._open("static")) as db, db:
@@ -192,9 +214,14 @@ class IntegerSite:
                 (self.site_id, "static", _SCHEMA_VERSION)
             ]:
                 raise ValueError("Static snapshot site or schema mismatch")
-            for table, columns, integer_ids in _STATIC_EXPORT_PROJECTIONS:
+            if include_rail and db.execute(
+                "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('rail_segments','fit_ap_segments')"
+            ).fetchone() != (2,):
+                raise ValueError("site does not have the rail snapshot schema")
+            for table, columns, integer_ids in projections:
+                order_by = ",".join(columns) if table == "fit_ap_segments" else columns[0]
                 rows = db.execute(
-                    f"SELECT {','.join(columns)} FROM {table} ORDER BY {columns[0]} LIMIT ?", (remaining + 1,),
+                    f"SELECT {','.join(columns)} FROM {table} ORDER BY {order_by} LIMIT ?", (remaining + 1,),
                 ).fetchall()
                 if len(rows) > remaining:
                     raise ValueError("Static snapshot exceeds its total record limit")
@@ -209,12 +236,37 @@ class IntegerSite:
                         payload["retired"] = bool(payload["retired"])
                     items.append(payload)
                 records[table] = items
-        snapshot = {"kind": "netconsole-v2-static-snapshot", "schema": 1,
+        snapshot = {"kind": "netconsole-v2-static-snapshot", "schema": 2 if include_rail else 1,
                     "site_id": encode_id(self.site_id), "records": records}
         encoded = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
         if len(encoded) > _STATIC_EXPORT_BYTES:
             raise ValueError("Static snapshot exceeds its byte limit")
         return encoded
+
+    def register_rail_segment(self, start_org_id: int, end_org_id: int, direction: str) -> int:
+        start, end = require_id(start_org_id), require_id(end_org_id)
+        direction = _name(direction)
+        if start == end or len(direction) > 32:
+            raise ValueError("rail segment requires distinct stations and an explicit direction")
+        with closing(self._open("static", writable=True)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            stations = db.execute(
+                "SELECT count(*) FROM organizations WHERE org_id IN (?, ?) AND kind='station'", (start, end),
+            ).fetchone()
+            if stations != (2,):
+                raise ValueError("rail segment requires two distinct station endpoints")
+            return require_id(db.execute(
+                "INSERT INTO rail_segments(from_org_id,to_org_id,direction) VALUES (?,?,?)",
+                (start, end, direction),
+            ).lastrowid)
+
+    def assign_fit_ap_segment(self, fit_ap_id: int, segment_id: int) -> None:
+        segment_id = require_id(segment_id)
+        with closing(self._open("static", writable=True)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            if self._require_current_device(db, fit_ap_id) != "fit_ap":
+                raise ValueError("only FIT-AP devices can be assigned to a rail segment")
+            db.execute("INSERT INTO fit_ap_segments VALUES (?, ?)", (fit_ap_id, segment_id))
 
     def register_organization(self, name: str, kind: str, parent_id: int | None = None) -> int:
         if parent_id is not None:
@@ -432,7 +484,9 @@ def _create_new_site(site: IntegerSite, *, snapshot: StaticSnapshotPreflight | N
             connection.execute("INSERT INTO site_meta VALUES (?, ?, ?)", (site.site_id, domain, _SCHEMA_VERSION))
             if snapshot is not None and domain == "static":
                 connection.execute("PRAGMA defer_foreign_keys=ON")
-                for table, columns, _integer_ids in _STATIC_EXPORT_PROJECTIONS:
+                for table, columns, _integer_ids in _STATIC_EXPORT_PROJECTIONS + _STATIC_RAIL_PROJECTIONS:
+                    if table not in snapshot.records:
+                        continue
                     placeholders = ",".join("?" for _ in columns)
                     connection.executemany(
                         f"INSERT INTO {table}({','.join(columns)}) VALUES ({placeholders})",

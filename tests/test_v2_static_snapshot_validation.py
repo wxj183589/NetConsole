@@ -49,9 +49,9 @@ def test_accepts_producer_shape_and_keeps_large_id_exact() -> None:
 @pytest.mark.parametrize(
     ("change", "message"),
     [
-        (lambda p: p.update(schema=2), "contract"),
+        (lambda p: p.update(schema=3), "contract"),
         (lambda p: p.update(site_id=8), "different site"),
-        (lambda p: p["records"].update(sources=[]), "five approved tables"),
+        (lambda p: p["records"].update(sources=[]), "tables approved"),
         (lambda p: p["records"]["devices"][0].update(source_id=1), "unknown or missing fields"),
     ],
 )

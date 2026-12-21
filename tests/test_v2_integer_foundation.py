@@ -413,3 +413,42 @@ def test_failed_static_insert_rolls_back_without_ready_marker(isolated, monkeypa
         assert conn.execute("SELECT count(*) FROM devices").fetchone() == (0,)
     with pytest.raises(ValueError, match="not initialized"):
         foundation.IntegerSite(target, 10).device(1)
+
+
+def test_rail_snapshot_round_trip_preserves_station_and_ap_links(isolated):
+    import json
+
+    sender = foundation.initialize_integer_site(isolated, 12)
+    line = sender.register_organization("Line", "line")
+    a = sender.register_organization("One", "station", line)
+    b = sender.register_organization("Two", "station", line)
+    down = sender.register_rail_segment(b, a, "DOWN")
+    up = sender.register_rail_segment(a, b, "UP")
+    device = sender.register_device("Trackside AP", kind="fit_ap", org_id=a)
+    sender.assign_fit_ap_segment(device, up)
+    sender.assign_fit_ap_segment(device, down)
+    with pytest.raises(ValueError, match="station endpoints"):
+        sender.register_rail_segment(line, b, "UP")
+    with pytest.raises(ValueError, match="only FIT-AP"):
+        sender.assign_fit_ap_segment(sender.register_device("AC", kind="ac"), up)
+
+    raw = sender.export_static_snapshot(include_rail=True)
+    assert json.loads(sender.export_static_snapshot())["schema"] == 1
+    package = json.loads(raw)
+    assert package["schema"] == 2
+    assert package["records"]["fit_ap_segments"] == [
+        {"fit_ap_id": device, "segment_id": down}, {"fit_ap_id": device, "segment_id": up},
+    ]
+    other = isolated.parent / "receiver"
+    other.mkdir()
+    result = foundation.initialize_integer_site_from_snapshot(other, 12, raw)
+    assert result.export_static_snapshot(include_rail=True) == raw
+    assert result.register_rail_segment(a, b, "OTHER") > max(down, up)
+
+    rejected = isolated.parent / "rejected"
+    rejected.mkdir()
+    package["records"]["rail_segments"][0]["from_org_id"] = line
+    corrupt = json.dumps(package, sort_keys=True, separators=(",", ":")).encode()
+    with pytest.raises(ValueError, match="station endpoints"):
+        foundation.initialize_integer_site_from_snapshot(rejected, 12, corrupt)
+    assert not (rejected / "12").exists()
