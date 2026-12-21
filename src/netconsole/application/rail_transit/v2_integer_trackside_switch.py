@@ -29,6 +29,9 @@ from netconsole.core.v2_integer_identity import require_id
 from netconsole.parsers.h3c.lldp_parser import _is_interface, parse_lldp_neighbors
 from netconsole.repositories.v2_integer_foundation import IntegerSite
 from netconsole.repositories.v2_integer_switch_lldp_test import (
+    SwitchLldpPortCursor,
+    SwitchLldpPortPage,
+    _read_switch_lldp_port_page,
     begin_switch_lldp_run,
     finish_switch_lldp_run,
 )
@@ -234,6 +237,29 @@ def _link_local_port_facts(
     return facts
 
 
+def query_integer_trackside_switch_port_page(
+    site: IntegerSite, request: IntegerTracksideSwitchRequest, port_id: int, *,
+    limit: int = 50, cursor: SwitchLldpPortCursor | None = None,
+) -> SwitchLldpPortPage:
+    """Trusted TEST service query; validate managed device and port ownership."""
+    if type(site) is not IntegerSite or type(request) is not IntegerTracksideSwitchRequest:
+        raise ValueError("an integer TEST site and trackside switch request are required")
+    if request.site_id != site.site_id:
+        raise PermissionError("trackside switch request is bound to another integer site")
+    owned_port = require_id(port_id)
+    with closing(site._open("static")) as connection, connection:
+        connection.execute("BEGIN")
+        if _read_current_switch_address(connection, request) is None:
+            raise PermissionError("trackside switch read requires the current source binding and managed address")
+        if connection.execute(
+            "SELECT 1 FROM ports WHERE device_id = ? AND port_id = ?", (request.device_id, owned_port)
+        ).fetchone() is None:
+            raise PermissionError("trackside switch port is not registered to this managed device")
+    return _read_switch_lldp_port_page(
+        site, request.device_id, request.address_id, owned_port, limit=limit, cursor=cursor,
+    )
+
+
 def _stream(target: IntegerTracksideSwitchTarget) -> StreamKey:
     # StreamKey is the existing Raw key; integer IDs remain the authority in the descriptor.
     site = uuid5(_INTEGER_RAW_NAMESPACE, f"site:{target.site_id}")
@@ -386,5 +412,6 @@ __all__ = [
     "IntegerTracksideSwitchRequest",
     "IntegerTracksideSwitchRun",
     "IntegerTracksideSwitchTarget",
+    "query_integer_trackside_switch_port_page",
     "resolve_integer_trackside_switch_target",
 ]

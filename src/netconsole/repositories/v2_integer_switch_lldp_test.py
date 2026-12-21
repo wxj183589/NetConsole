@@ -31,6 +31,25 @@ class SwitchLldpRead:
     latest_attempt: SwitchLldpAttempt | None
     current: SwitchLldpCurrent | None
 
+@dataclass(frozen=True, slots=True)
+class SwitchLldpPortCursor:
+    site_id: int
+    device_id: int
+    address_id: int
+    port_id: int
+    run_id: int
+    offset: int
+
+
+@dataclass(frozen=True, slots=True)
+class SwitchLldpPortPage:
+    latest_attempt: SwitchLldpAttempt | None
+    current_run_id: int | None
+    current_raw_session: str | None
+    neighbors: tuple[dict[str, object | None], ...]
+    next_cursor: SwitchLldpPortCursor | None
+
+
 def begin_switch_lldp_run(
     site: IntegerSite, *, device_id: int, address_id: int, source_id: int,
     generation_id: int, local_device_id: int, raw_session: str,
@@ -145,3 +164,39 @@ def read_switch_lldp_current(
     site: IntegerSite, device_id: int, address_id: int,
 ) -> SwitchLldpCurrent | None:
     return read_switch_lldp_result(site, device_id, address_id).current
+
+
+def _read_switch_lldp_port_page(
+    site: IntegerSite, device_id: int, address_id: int, port_id: int, *,
+    limit: int = 50, cursor: SwitchLldpPortCursor | None = None,
+) -> SwitchLldpPortPage:
+    """Serve one bounded TEST page, pinned to the exact published LLDP result."""
+    scope = site.site_id, require_id(device_id), require_id(address_id), require_id(port_id)
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("LLDP interface page limit must be in [1, 100]")
+    start = 0
+    if cursor is not None:
+        if (
+            type(cursor) is not SwitchLldpPortCursor
+            or (cursor.site_id, cursor.device_id, cursor.address_id, cursor.port_id) != scope
+        ):
+            raise ValueError("LLDP interface cursor is bound to another scope")
+        start = require_id(cursor.offset)
+    snapshot = read_switch_lldp_result(site, device_id, address_id)
+    current = snapshot.current
+    if cursor is not None and (current is None or require_id(cursor.run_id) != current.run_id):
+        raise ValueError("LLDP interface cursor is stale; restart at the first page")
+    if current is None:
+        return SwitchLldpPortPage(snapshot.latest_attempt, None, None, (), None)
+    # The existing TEST owner bounds the incoming reply. Filter only authoritative
+    # local bindings; unregistered/ambiguous and historical unmapped rows stay out.
+    matching = tuple(
+        row for row in current.neighbors
+        if row.get("local_port_binding") == "BOUND"
+        and type(row.get("local_port_id")) is int and row.get("local_port_id") == port_id
+    )
+    end = start + limit
+    continuation = SwitchLldpPortCursor(*scope, current.run_id, end) if end < len(matching) else None
+    return SwitchLldpPortPage(
+        snapshot.latest_attempt, current.run_id, current.raw_session, matching[start:end], continuation,
+    )

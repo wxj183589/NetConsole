@@ -455,3 +455,47 @@ def test_source_rotation_before_port_projection_preserves_current_and_raw(manage
     assert runtime._raw_sink(capture_root, failed.stream).replay(
         ObservationKey(failed.stream, 1),
     ).received.capture.payload == _EMPTY.encode()
+
+
+def test_integer_port_read_pagination_keeps_scope_and_exact_publication(managed_switch):
+    site, request, capture_root = managed_switch
+    port = site.register_port(request.device_id, "GE1/0/1")
+    elsewhere = site.register_device("other TEST switch", kind="switch")
+    unrelated_port = site.register_port(elsewhere, "GE1/0/1")
+    unobserved_owned_port = site.register_port(request.device_id, "GE1/0/7")
+    elsewhere_addr = site.register_management_address(elsewhere, "PRIMARY", "192.0.2.17")
+    second_row = "GE1/0/1            SECOND              GE1/0/3               192.0.2.21\r\n"
+    unknown_row = "GE1/0/2            UNREGISTERED        GE1/0/4               192.0.2.22\r\n"
+    multiple = _LIST.replace(_CLOSE, second_row + unknown_row + _CLOSE)
+
+    def owner(reply):
+        return IntegerTracksideSwitchOwner(site, request, capture_root, lambda *_: reply).collect()
+
+    def page(port_id=port, **options):
+        return runtime.query_integer_trackside_switch_port_page(site, request, port_id, **options)
+
+    assert page().current_run_id is None
+    published = owner(multiple)
+    first = page(limit=1)
+    assert first.current_run_id == published.run_id and first.current_raw_session == published.stream.session_id
+    assert first.neighbors[0]["neighbor_ip"] == "192.0.2.20" and first.next_cursor is not None
+    with pytest.raises(ValueError, match="another scope"):
+        page(unobserved_owned_port, cursor=first.next_cursor)
+    assert not page(unobserved_owned_port).neighbors
+    with pytest.raises(PermissionError, match="not registered"):
+        page(unrelated_port)
+    with pytest.raises(PermissionError, match="current source binding"):
+        runtime.query_integer_trackside_switch_port_page(
+            site, replace(request, device_id=elsewhere, address_id=elsewhere_addr), unrelated_port,
+        )
+    with pytest.raises(ValueError, match="page limit"):
+        page(limit=101)
+    failed = owner("invalid reply")
+    second = page(limit=1, cursor=first.next_cursor)
+    assert second.latest_attempt.run_id == failed.run_id and second.latest_attempt.status == "FAILED"
+    assert second.current_run_id == first.current_run_id
+    assert second.neighbors[0]["neighbor_ip"] == "192.0.2.21" and second.next_cursor is None
+    cleared = owner(_EMPTY)
+    with pytest.raises(ValueError, match="cursor is stale"):
+        page(cursor=first.next_cursor)
+    assert page().current_run_id == cleared.run_id and not page().neighbors
