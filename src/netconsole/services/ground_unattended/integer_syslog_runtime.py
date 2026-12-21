@@ -95,12 +95,20 @@ class IntegerSyslogRuntimeSession:
     def udp_address(self) -> tuple[str, int] | None:
         return self._ingress.udp_address
 
-    def start(self, *, port: int = 0) -> tuple[str, int]:
-        """Recover missing Facts, then bind the explicit loopback listeners."""
+    def start(
+        self, *, port: int = 0, config: SyslogListenerConfig | None = None,
+    ) -> tuple[str, int]:
+        """Recover missing Facts, then bind the approved loopback settings."""
+        if config is not None:
+            validate_integer_syslog_test_config(config)
+            if port != 0:
+                raise ValueError("integer Syslog start accepts one listener configuration")
         with self._lock:
             if self.state in {IntegerSyslogIngressState.RUNNING, IntegerSyslogIngressState.PARTIAL}:
                 raise RuntimeError("integer Syslog runtime session is already running")
             self._durable.replay_facts()
+            if config is not None:
+                return self._ingress.start_configured(config)
             return self._ingress.start(host="127.0.0.1", port=port)
 
     def reconfigure(self, config: SyslogListenerConfig, *, timeout: float = 2.0) -> tuple[str, int]:

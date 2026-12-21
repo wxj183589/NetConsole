@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import ExitStack, asynccontextmanager, closing
+import hashlib
+import json
 import os
 from pathlib import Path
 import re
@@ -17,11 +19,15 @@ from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.test_storage import safe_path
 from netconsole.core.v2_integer_identity import decode_id, encode_id
+from netconsole.repositories.v2_integer_foundation import IntegerSite
+from netconsole.services.ground_unattended.integer_syslog_ingress import validate_integer_syslog_test_config
 from netconsole.services.ground_unattended.integer_syslog_runtime import IntegerSyslogRuntimeSession
+from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
 from netconsole.storage.v2_integer_syslog_test_receipt import IntegerSyslogTestReceiptStore
 
 _API = "/api/v2/integer/syslog"
 _CAPABILITY = "x-netconsole-syslog-start"
+_CONFIG_REVISION = "x-netconsole-syslog-config-revision"
 _NO_STORE = {"Cache-Control": "no-store"}
 
 
@@ -83,7 +89,43 @@ class IntegerSyslogTestApplication:
         if self._shutting_down.is_set() or getattr(app.state, "accepting_work", True) is False:
             raise HTTPException(503, "integer Syslog runtime is stopping", headers=_NO_STORE)
 
-    def _open_and_start(self) -> None:
+    def _listener_intent(self) -> tuple[SyslogListenerConfig, str | None]:
+        site = IntegerSite(self._directory.parent, self._site_id)
+        if site.directory != self._directory:
+            raise ValueError("integer Syslog settings site mismatch")
+        row = site.read_syslog_settings()
+        if row is None:
+            return SyslogListenerConfig(), None
+        config = SyslogListenerConfig(
+            address=row["bind_address"], port=row["port"],
+            tcp_enabled=row["tcp_enabled"], udp_enabled=row["udp_enabled"],
+        )
+        # Same settings for the same exact site yield the same revision across
+        # runs/restarts; the launch and start capability still authorize execution.
+        version = hashlib.sha256(
+            json.dumps([str(self._site_id), config.as_settings()], sort_keys=True, separators=(",", ":")).encode()
+        ).hexdigest()
+        return config, version
+
+    def _approved_listener_config(self, request: Request) -> SyslogListenerConfig | None:
+        values = request.headers.getlist(_CONFIG_REVISION)
+        if not values:
+            return None  # Existing explicitly armed synthetic ephemeral mode.
+        if len(values) != 1 or re.fullmatch(r"[0-9a-f]{64}", values[0]) is None:
+            raise HTTPException(400, "invalid Syslog settings revision", headers=_NO_STORE)
+        try:
+            config, revision = self._listener_intent()
+        except (OSError, RuntimeError, ValueError, sqlite3.Error):
+            raise HTTPException(503, "Syslog settings unavailable", headers=_NO_STORE) from None
+        if revision is None or not compare_digest(values[0], revision):
+            raise HTTPException(409, "Syslog settings changed or are not saved", headers=_NO_STORE)
+        try:
+            validate_integer_syslog_test_config(config)
+        except (TypeError, ValueError):
+            raise HTTPException(400, "saved settings cannot bind outside isolated loopback", headers=_NO_STORE) from None
+        return config
+
+    def _open_and_start(self, config: SyslogListenerConfig | None) -> None:
         # Only a fresh, exclusively created managed run is eligible for write.
         # Prior receipts are never deleted, replaced, or re-opened by this endpoint.
         root = safe_path(self._directory / "integer-syslog")
@@ -108,7 +150,7 @@ class IntegerSyslogTestApplication:
             self._resources = pending.pop_all()
             if self._shutting_down.is_set():
                 owner.request_shutdown()
-            owner.start(port=0)
+            owner.start(config=config)
         finally:
             pending.close()
 
@@ -182,9 +224,10 @@ class IntegerSyslogTestApplication:
                     or not compare_digest(supplied[0], self._capability)
                 ):
                     raise HTTPException(403, "integer Syslog start authority required", headers=_NO_STORE)
+                config = self._approved_listener_config(request)
                 self._capability = None
                 try:
-                    self._open_and_start()
+                    self._open_and_start(config)
                     self._state = "RUNNING"
                     result = self._state_payload()
                 except (OSError, RuntimeError, ValueError, sqlite3.Error):
@@ -192,6 +235,19 @@ class IntegerSyslogTestApplication:
                     raise HTTPException(503, "integer Syslog runtime unavailable", headers=_NO_STORE) from None
             response.headers.update(_NO_STORE)
             return result
+
+        @app.get(f"{_API}/listener-settings")
+        def listener_settings(response: Response, site_id: str, launch_id: str) -> dict:
+            self._check_scope(site_id, launch_id)
+            try:
+                config, revision = self._listener_intent()
+            except (OSError, RuntimeError, ValueError, sqlite3.Error):
+                raise HTTPException(503, "Syslog settings unavailable", headers=_NO_STORE) from None
+            response.headers.update(_NO_STORE)
+            return {
+                **config.as_settings(), "revision": revision,
+                "saved": revision is not None, "auto_start": False,
+            }
 
         @app.get(f"{_API}/status")
         def status(response: Response, site_id: str, launch_id: str) -> dict:
