@@ -18,7 +18,7 @@ from typing import Callable, TextIO
 from urllib.parse import urlsplit
 
 import uvicorn
-from fastapi import FastAPI, Response
+from fastapi import FastAPI, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from uvicorn._types import ASGISendEvent
 from uvicorn.protocols.utils import ClientDisconnected
@@ -360,7 +360,8 @@ def _build_integer_runtime(
     renderer_origin: str | None = None,
 ) -> FastAPI:
     """Open an already initialized isolated integer site without bootstrapping legacy storage."""
-    from netconsole.core.v2_integer_identity import decode_id, encode_id
+    from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
+    from netconsole.repositories.v2_integer_catalog import IntegerCatalog
     from netconsole.repositories.v2_integer_foundation import IntegerSite
 
     if (
@@ -433,6 +434,46 @@ def _build_integer_runtime(
         except (ValueError, OSError, DatabaseError):
             return Response(status_code=503, headers={"Cache-Control": "no-store"})
         return Response(payload, media_type="application/json", headers={"Cache-Control": "no-store"})
+
+    def require_catalog_site(site_id: str | None) -> None:
+        if site_id is not None and site_id != binding["site_id"]:
+            raise HTTPException(status_code=409, detail="integer catalog site scope changed")
+
+    def wire_page(page) -> dict:
+        def wire_item(item) -> dict:
+            values = item.__dict__ if hasattr(item, "__dict__") else {
+                field: getattr(item, field) for field in item.__slots__
+            }
+            return {
+                key: encode_id(value) if key.endswith("_id") and value is not None else value
+                for key, value in values.items()
+            }
+
+        return {
+            "items": [wire_item(item) for item in page.items],
+            "next_cursor": None if page.next_cursor is None else encode_id(page.next_cursor),
+            "has_more": page.has_more,
+        }
+
+    @app.get("/api/v2/integer/catalog/devices")
+    def list_integer_devices(
+        response: Response,
+        site_id: str | None = None,
+        after_id: str | None = None,
+        limit: int = Query(100, ge=1, le=500),
+    ) -> dict:
+        response.headers["Cache-Control"] = "no-store"
+        require_catalog_site(site_id)
+        cursor = None
+        if after_id is not None:
+            if not re.fullmatch(r"[1-9][0-9]*", after_id) or str(int(after_id)) != after_id:
+                raise HTTPException(status_code=400, detail="after_id must be a canonical positive integer")
+            try:
+                cursor = require_id(int(after_id))
+            except ValueError as exc:
+                raise HTTPException(status_code=400, detail="after_id is outside SQLite integer range") from exc
+        page = IntegerCatalog(site).list_devices(after_id=cursor, limit=limit)
+        return {"site_id": binding["site_id"], **wire_page(page)}
 
     return app
 

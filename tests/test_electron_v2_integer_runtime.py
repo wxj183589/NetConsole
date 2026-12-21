@@ -133,6 +133,25 @@ def test_real_integer_child_admission_reads_static_and_shuts_down(integer_scope)
                     "active": True,
                 }],
             }
+            catalog = request(
+                port,
+                f"{prefix}/catalog/devices?site_id={scope['site_id']}&limit=1",
+            )
+            assert catalog[:2] == (200, "no-store")
+            assert json.loads(catalog[2]) == {
+                "site_id": scope["site_id"],
+                "items": [{
+                    "device_id": 1,
+                    "name": "source-only device",
+                    "kind": "other",
+                    "org_id": None,
+                    "retired": False,
+                }],
+                "next_cursor": None,
+                "has_more": False,
+            }
+            assert request(port, f"{prefix}/catalog/devices?site_id=1")[0] == 409
+            assert request(port, f"{prefix}/catalog/devices?site_id={scope['site_id']}", "")[0] == 401
             assert request(port, f"{prefix}/static-snapshot", method="POST")[0] == 405
             assert request(port, f"{prefix}/static-snapshot") == (
                 200, "no-store", site.export_static_snapshot(),
