@@ -1,9 +1,11 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Iterator, Mapping
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext
 from dataclasses import dataclass
 import re
+from sqlite3 import Connection
 import unicodedata
 
 from netconsole.repositories.rail_device_engineering_repository import device_engineering_read_source
@@ -346,18 +348,45 @@ def is_generic_neighbor_name(value: object) -> bool:
     return str(value or "").strip().casefold() in GENERIC_NEIGHBOR_NAMES
 
 
+@contextmanager
+def neighbor_read_session(
+    site_name: str, paths: PathResolver | None = None,
+) -> Iterator[Callable[[], Connection]]:
+    """Lazily share one read connection within a single device's analysis."""
+    with ExitStack() as resources:
+        connection = None
+
+        def connect() -> Connection:
+            nonlocal connection
+            if connection is None:
+                database = Database((paths or PathResolver()).site_db_path(site_name))
+                connection = resources.enter_context(closing(database.connect_readonly()))
+            return connection
+
+        yield connect
+
+
+def _neighbor_connection(
+    site_name: str, paths: PathResolver | None, connect: Callable[[], Connection] | None,
+) -> AbstractContextManager[Connection]:
+    if connect is not None:
+        return nullcontext(connect())
+    return closing(Database((paths or PathResolver()).site_db_path(site_name)).connect())
+
+
 def match_neighbor_device(
     site_name: str,
     neighbor_mac: str | None = None,
     neighbor_sysname: str | None = None,
     neighbor_interface: str | None = None,
     paths: PathResolver | None = None,
+    *,
+    _connect: Callable[[], Connection] | None = None,
 ) -> NeighborMatchResult:
-    database = Database((paths or PathResolver()).site_db_path(site_name))
     mac = normalize_mac(neighbor_mac)
     if mac:
         compact_mac = mac.replace(":", "")
-        with database.connect() as conn:
+        with _neighbor_connection(site_name, paths, _connect) as conn:
             rows = conn.execute(
                 f"""
                 SELECT DISTINCT d.device_uuid, d.name, d.station,
@@ -390,7 +419,7 @@ def match_neighbor_device(
 
     sysname = (neighbor_sysname or "").strip()
     if sysname and not is_generic_neighbor_name(sysname):
-        with database.connect() as conn:
+        with _neighbor_connection(site_name, paths, _connect) as conn:
             rows = conn.execute(
                 f"""
                 SELECT DISTINCT d.device_uuid, d.name, d.station
@@ -424,13 +453,14 @@ def match_ap_from_device_lldp(
     ap_mac: str | None = None,
     ap_name: str | None = None,
     paths: PathResolver | None = None,
+    *,
+    _connect: Callable[[], Connection] | None = None,
 ) -> NeighborMatchResult:
     normalized_ap_mac = normalize_mac(ap_mac)
     if not normalized_ap_mac:
         return NeighborMatchResult()
-    database = Database((paths or PathResolver()).site_db_path(site_name))
     compact_mac = normalized_ap_mac.replace(":", "")
-    with database.connect() as conn:
+    with _neighbor_connection(site_name, paths, _connect) as conn:
         rows = conn.execute(
             f"""
             SELECT l.local_interface, l.neighbor_interface,
@@ -469,11 +499,13 @@ def find_neighbor_rx_power(site_name: str, device_uuid: str | None, interface_na
     return str(value) if value else None
 
 
-def find_neighbor_optical_module(site_name: str, device_uuid: str | None, interface_name: str | None, paths: PathResolver | None = None) -> dict[str, object | None] | None:
+def find_neighbor_optical_module(
+    site_name: str, device_uuid: str | None, interface_name: str | None,
+    paths: PathResolver | None = None, *, _connect: Callable[[], Connection] | None = None,
+) -> dict[str, object | None] | None:
     if not device_uuid or not interface_name:
         return None
-    database = Database((paths or PathResolver()).site_db_path(site_name))
-    with database.connect() as conn:
+    with _neighbor_connection(site_name, paths, _connect) as conn:
         row = conn.execute(
             """
             SELECT *

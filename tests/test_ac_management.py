@@ -1,4 +1,5 @@
 import json
+import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -104,6 +105,7 @@ from netconsole.services.neighbor_matcher import (
     find_neighbor_rx_power,
     match_ap_from_device_lldp,
     match_neighbor_device,
+    neighbor_read_session,
     normalize_interface_name,
 )
 from netconsole.services.trackside_ap_business import (
@@ -7694,6 +7696,50 @@ def test_neighbor_matcher_matches_sysname_mac_and_rx_power(tmp_path):
         )
         == "-6.66 dBm"
     )
+
+
+def test_ap_neighbor_read_session_reuses_and_closes_one_readonly_connection(tmp_path, monkeypatch):
+    paths = PathResolver(tmp_path)
+    database = make_database(paths.site_db_path("demo").parent)
+    device = DeviceRepository(database).create(
+        Device(name="Switch", sysname="fixture_switch", ip_address="10.0.0.2"),
+    )
+    facts = DeviceFactRepository(database)
+    port = {"interface_name": "GigabitEthernet2/0/22", "collected_at": "2026-01-01T00:00:00",
+            "updated_at": "2026-01-01T00:00:00"}
+    facts.replace_lldp_neighbors(device.device_uuid, [{
+        **port, "local_interface": port["interface_name"], "neighbor_mac": "bc5a-3457-cbe0",
+    }])
+    facts.replace_optical_modules(device.device_uuid, [{**port, "rx_power": "-4.44 dBm"}])
+    expected = (
+        match_neighbor_device("demo", neighbor_sysname="fixture_switch", paths=paths),
+        match_ap_from_device_lldp("demo", ap_mac="bc5a-3457-cbe0", paths=paths),
+        find_neighbor_optical_module("demo", device.device_uuid, "GE2/0/22", paths=paths),
+    )
+    assert expected[0].device_uuid == expected[1].device_uuid == device.device_uuid
+    assert expected[2]["rx_power"] == "-4.44 dBm"
+    original = Database.connect_readonly
+    connections = []
+
+    def record_connection(db):
+        opened = original(db)
+        connections.append(opened)
+        return opened
+
+    monkeypatch.setattr(Database, "connect_readonly", record_connection)
+    with neighbor_read_session("demo", paths) as connect:
+        assert match_neighbor_device("demo", paths=paths, _connect=connect).device_uuid is None
+        assert not connections
+        observed = (
+            match_neighbor_device("demo", neighbor_sysname="fixture_switch", paths=paths, _connect=connect),
+            match_ap_from_device_lldp("demo", ap_mac="bc5a-3457-cbe0", paths=paths, _connect=connect),
+            find_neighbor_optical_module("demo", device.device_uuid, "GE2/0/22", paths=paths, _connect=connect),
+        )
+        assert len(connections) == 1
+        assert connect().execute("PRAGMA query_only").fetchone()[0] == 1
+        assert observed == expected
+    with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        connections[0].execute("SELECT 1")
 
 
 def test_neighbor_matcher_ignores_generic_h3c_neighbor_name(tmp_path):

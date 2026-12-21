@@ -83,6 +83,7 @@ from netconsole.services.neighbor_matcher import (
     find_neighbor_optical_module,
     match_ap_from_device_lldp,
     match_neighbor_device,
+    neighbor_read_session,
 )
 from netconsole.services.netmiko_connection import build_netmiko_params, choose_connection_target, sanitize_sensitive_text
 from netconsole.services.offline_ap_ledger import is_fit_ap_offline
@@ -2840,24 +2841,32 @@ def _collect_single_fit_ap_optical(
         if _is_invalid_lldp_neighbor(parsed.get("lldp_neighbor")):
             parsed["lldp_neighbor"] = None
             parsed["neighbor_device_name"] = None
-        direct_match = match_neighbor_device(
-            site_name,
-            neighbor_mac=str(parsed.get("neighbor_mac") or ""),
-            neighbor_sysname=str(parsed.get("lldp_neighbor") or ""),
-            neighbor_interface=str(parsed.get("neighbor_interface") or ""),
-            paths=paths,
-        )
-        reverse_match = match_ap_from_device_lldp(
-            site_name,
-            ap_mac=str(ap_row.get("ap_mac") or ""),
-            ap_name=ap_name,
-            paths=paths,
-        )
-        match, evidence_conflict = _select_fit_ap_neighbor_match(
-            direct_match,
-            reverse_match,
-            str(parsed.get("neighbor_interface") or ""),
-        )
+        neighbor_interface = str(parsed.get("neighbor_interface") or "")
+        with neighbor_read_session(site_name, paths) as connect:
+            direct_match = match_neighbor_device(
+                site_name,
+                neighbor_mac=str(parsed.get("neighbor_mac") or ""),
+                neighbor_sysname=str(parsed.get("lldp_neighbor") or ""),
+                neighbor_interface=neighbor_interface,
+                paths=paths,
+                _connect=connect,
+            )
+            reverse_match = match_ap_from_device_lldp(
+                site_name,
+                ap_mac=str(ap_row.get("ap_mac") or ""),
+                ap_name=ap_name,
+                paths=paths,
+                _connect=connect,
+            )
+            match, evidence_conflict = _select_fit_ap_neighbor_match(
+                direct_match, reverse_match, neighbor_interface,
+            )
+            optical_interface = (
+                str(match.local_interface or "") if match.matched_by == "device_lldp" else neighbor_interface
+            )
+            neighbor_optical = find_neighbor_optical_module(
+                site_name, match.device_uuid, optical_interface, paths=paths, _connect=connect,
+            )
         if match.device_uuid:
             _safe_log_info("FIT_AP_OPTICAL_NEIGHBOR_MATCHED", _detail(ac_device, collect_run_uuid, ap=ap_name, error=f"matched_by={match.matched_by}"))
         else:
@@ -2878,7 +2887,6 @@ def _collect_single_fit_ap_optical(
             parsed["lldp_match_status"] = "unknown"
         if _is_invalid_lldp_neighbor(parsed.get("neighbor_device_name")):
             parsed["neighbor_device_name"] = None
-        neighbor_optical = find_neighbor_optical_module(site_name, match.device_uuid, str(parsed.get("neighbor_interface") or ""), paths=paths)
         if neighbor_optical and neighbor_optical.get("rx_power") not in (None, ""):
             parsed["neighbor_rx_power"] = str(neighbor_optical["rx_power"])
             parsed["switch_collected_at"] = neighbor_optical.get("collected_at")
