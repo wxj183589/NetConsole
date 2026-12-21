@@ -13,7 +13,6 @@ import uuid
 from contextlib import asynccontextmanager, closing
 from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta
-from http.cookies import SimpleCookie
 from pathlib import Path
 from threading import Lock
 from time import perf_counter
@@ -26,6 +25,11 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import FileResponse, HTMLResponse, JSONResponse, RedirectResponse
 from fastapi.staticfiles import StaticFiles
 
+from netconsole.backend.desktop_session import (
+    DESKTOP_SESSION_COOKIE as DESKTOP_SESSION_COOKIE,
+    DESKTOP_SESSION_HEADER as DESKTOP_SESSION_HEADER,
+    DesktopSessionMiddleware as DesktopSessionMiddleware,
+)
 from netconsole.application.rail_transit.v2_windows_local_heartbeat_history import WindowsLocalHeartbeatOwner
 from netconsole.application.rail_transit.v2_windows_local_quick_ping import WindowsLocalQuickPingOwner
 from netconsole.application.rail_transit.v2_windows_local_syslog_crash import WindowsLocalSyslogCrashOwner
@@ -180,8 +184,6 @@ from netconsole.services.terminal_workspace import TerminalSessionManager
 
 _ABSOLUTE_PATH_RE = re.compile(r"(?i)(?:file://[^\s\"']+|[a-z]:[\\/][^\s\"']+|\\\\[^\\/\s]+[\\/][^\s\"']+)")
 _SECRET_RE = re.compile(r"(?i)(token\s*[:=]\s*)[^\s,;]+")
-DESKTOP_SESSION_COOKIE = "netconsole_desktop_session"
-DESKTOP_SESSION_HEADER = "x-netconsole-session"
 _DESKTOP_DEFERRED_RUNTIME_DELAY_SECONDS = 1.0
 _COLLECT_RUN_RECOVERY_GRACE_SECONDS = 5 * 60 + 1
 _COLLECT_RUN_RECOVERY_RETRY_SECONDS = 60.0
@@ -192,51 +194,6 @@ def _unattended_run_active(repository: GroundUnattendedRepository | None) -> boo
     """Maintenance pauses only for a persisted active unattended run."""
 
     return bool(repository is not None and repository.get_active_run())
-
-
-class DesktopSessionMiddleware:
-    def __init__(self, app, *, token: str) -> None:
-        self.app = app
-        self.token = token
-
-    async def __call__(self, scope, receive, send) -> None:
-        if scope["type"] not in {"http", "websocket"} or scope.get("path") == "/__desktop_session":
-            await self.app(scope, receive, send)
-            return
-        headers = {key.lower(): value for key, value in scope.get("headers", [])}
-        supplied_header = headers.get(DESKTOP_SESSION_HEADER.encode("ascii"), b"").decode(
-            "ascii", errors="ignore"
-        )
-        cookie = SimpleCookie()
-        cookie.load(headers.get(b"cookie", b"").decode("latin-1"))
-        supplied = cookie.get(DESKTOP_SESSION_COOKIE)
-        header_authenticated = bool(supplied_header) and secrets.compare_digest(
-            supplied_header, self.token
-        )
-        cookie_authenticated = supplied is not None and secrets.compare_digest(
-            supplied.value, self.token
-        )
-        if header_authenticated or cookie_authenticated:
-            scope.setdefault("state", {})["desktop_session_authenticated"] = True
-            await self.app(scope, receive, send)
-            return
-        if scope["type"] == "websocket":
-            await send({"type": "websocket.close", "code": 4401, "reason": "desktop session required"})
-            return
-        content = (
-            {
-                "ok": False,
-                "error": {
-                    "code": "ONLINE_MR_WEB_AUTH_REQUIRED",
-                    "message": "当前请求缺少主程序短期 WebHost 会话",
-                    "details": {},
-                },
-            }
-            if str(scope.get("path") or "").startswith("/api/rail-transit/online-mr-control")
-            else {"detail": "desktop session required"}
-        )
-        response = JSONResponse(status_code=401, content=content)
-        await response(scope, receive, send)
 
 
 class DesktopShutdownAdmissionMiddleware:

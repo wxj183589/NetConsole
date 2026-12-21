@@ -7,10 +7,12 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 const mocks = vi.hoisted(() => ({
   activeSiteContext: { value: { siteId: '1', displayName: 'Site A', revision: 'a' } as null | { siteId: string; displayName: string; revision: string } },
   listIntegerCatalogDevices: vi.fn(),
+  listIntegerCatalogOrganizations: vi.fn(),
 }))
 
 vi.mock('../../api/v2IntegerCatalog', () => ({
   listIntegerCatalogDevices: mocks.listIntegerCatalogDevices,
+  listIntegerCatalogOrganizations: mocks.listIntegerCatalogOrganizations,
 }))
 vi.mock('../../stores/siteContext', () => ({
   activeSiteContext: mocks.activeSiteContext,
@@ -35,6 +37,7 @@ function pendingRequest(): { promise: Promise<unknown>; resolve: (value: unknown
 afterEach(() => {
   mocks.activeSiteContext.value = { siteId: '1', displayName: 'Site A', revision: 'a' }
   mocks.listIntegerCatalogDevices.mockReset()
+  mocks.listIntegerCatalogOrganizations.mockReset()
 })
 
 describe('V2 integer device management route', () => {
@@ -115,4 +118,25 @@ describe('V2 integer device management route', () => {
     expect(wrapper.get('[data-testid="catalog-rows"]').text()).not.toContain('device-first')
     wrapper.unmount()
   })
+})
+
+it('shows organizations only through the existing persistent view and keeps exact scope IDs', async () => {
+  const siteId = '9007199254740993'
+  const launchId = 'f'.repeat(32)
+  mocks.listIntegerCatalogDevices.mockResolvedValue({
+    site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false,
+  })
+  mocks.listIntegerCatalogOrganizations.mockResolvedValue({
+    site_id: siteId, launch_id: launchId, next_cursor: null, has_more: false,
+    items: [{ org_id: '9007199254740994', parent_org_id: null, name: 'Synthetic organization', kind: 'station' }],
+  })
+  const wrapper = mount(V2IntegerDeviceManagementView, {
+    props: { expectedSiteId: siteId, expectedLaunchId: launchId, persistentReadOnly: true },
+    global: { stubs: { NcDataTable: tableStub, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
+  })
+  await flushPromises()
+  expect(wrapper.get('details').text()).toContain('Synthetic organization')
+  expect(wrapper.get('details').text()).toContain('9007199254740994')
+  expect(mocks.listIntegerCatalogOrganizations).toHaveBeenCalledWith(siteId, { signal: expect.any(AbortSignal) })
+  wrapper.unmount()
 })

@@ -38,13 +38,18 @@ async function buildMain(outputRoot) {
   const results = await Promise.allSettled([
     build({
       ...common,
-      entryPoints: [resolve(appRoot, 'src/main/index.ts')],
+      entryPoints: [resolve(appRoot, 'src/main/entry.ts')],
       outfile: resolve(outputRoot, 'main/index.cjs'),
     }),
     build({
       ...common,
       entryPoints: [resolve(appRoot, 'src/preload/index.ts')],
       outfile: resolve(outputRoot, 'preload/index.cjs'),
+    }),
+    build({
+      ...common,
+      entryPoints: [resolve(appRoot, 'src/preload/persistent-catalog.ts')],
+      outfile: resolve(outputRoot, 'preload/persistent-catalog.cjs'),
     }),
     execFileAsync('go', [
       'build',

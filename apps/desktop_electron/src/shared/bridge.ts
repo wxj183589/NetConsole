@@ -13,6 +13,7 @@ export interface BackendStatus {
 }
 
 export interface DesktopRuntimeConfig {
+  readonly integerPersistentReadOnly?: { readonly siteId: string; readonly launchId: string }
   apiBaseUrl: string
   apiToken: string
   integerTest?: { siteId: string; launchId: string }

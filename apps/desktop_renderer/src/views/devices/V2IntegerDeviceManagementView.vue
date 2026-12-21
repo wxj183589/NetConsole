@@ -2,7 +2,10 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import { apiErrorDetail } from '../../api/client'
-import { listIntegerCatalogDevices, type IntegerCatalogDevice, type IntegerWireId } from '../../api/v2IntegerCatalog'
+import {
+  listIntegerCatalogDevices, listIntegerCatalogOrganizations,
+  type IntegerCatalogDevice, type IntegerCatalogOrganization, type IntegerWireId,
+} from '../../api/v2IntegerCatalog'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
 import { activeSiteContext } from '../../stores/siteContext'
@@ -15,7 +18,7 @@ interface IntegerDeviceRow {
   state: string
 }
 
-const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string }>()
+const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; persistentReadOnly?: boolean }>()
 const rows = ref<IntegerDeviceRow[]>([])
 const nextCursor = ref<IntegerWireId | null>(null)
 const pageSize = 100
@@ -24,6 +27,11 @@ const loaded = ref(false)
 const error = ref('')
 const siteName = ref('')
 const siteId = ref('')
+const organizations = ref<IntegerCatalogOrganization[]>([])
+const nextOrganization = ref<IntegerWireId | null>(null)
+const organizationError = ref('')
+const organizationLoading = ref(false)
+let organizationRequest: AbortController | undefined
 let requestGeneration = 0
 let requestController: AbortController | undefined
 
@@ -89,13 +97,48 @@ async function load(afterId?: IntegerWireId): Promise<void> {
   }
 }
 
+async function loadOrganizations(afterId?: IntegerWireId): Promise<void> {
+  if (!props.persistentReadOnly) return
+  organizationRequest?.abort()
+  const request = new AbortController()
+  organizationRequest = request
+  organizationLoading.value = true
+  organizationError.value = ''
+  const selectedSite = props.expectedSiteId
+  const selectedLaunch = props.expectedLaunchId
+  try {
+    const result = await listIntegerCatalogOrganizations(selectedSite, {
+      ...(afterId === undefined ? {} : { afterId }), signal: request.signal,
+    })
+    if (request.signal.aborted || props.expectedSiteId !== selectedSite || props.expectedLaunchId !== selectedLaunch) return
+    if (String(result.site_id) !== selectedSite || result.launch_id !== selectedLaunch) {
+      throw new Error('组织目录绑定与当前局点不匹配')
+    }
+    organizations.value = result.items
+    nextOrganization.value = result.has_more ? result.next_cursor : null
+  } catch (cause) {
+    if (!request.signal.aborted) organizationError.value = apiErrorDetail(cause).message
+  } finally {
+    if (organizationRequest === request) organizationLoading.value = false
+  }
+}
+
+function loadNextOrganization(): void {
+  if (nextOrganization.value !== null) void loadOrganizations(nextOrganization.value)
+}
+
 function reset(): void {
   rows.value = []
   loaded.value = false
   nextCursor.value = null
   siteId.value = ''
   siteName.value = ''
+  organizationRequest?.abort()
+  organizations.value = []
+  nextOrganization.value = null
+  organizationError.value = ''
   void load()
+  void loadOrganizations()
 }
 
 function loadNext(): void {
@@ -103,10 +146,11 @@ function loadNext(): void {
 }
 
 onMounted(reset)
-watch(() => [props.expectedSiteId, props.expectedLaunchId], reset)
+watch(() => [props.expectedSiteId, props.expectedLaunchId, props.persistentReadOnly], reset)
 onBeforeUnmount(() => {
   requestGeneration += 1
   requestController?.abort()
+  organizationRequest?.abort()
 })
 </script>
 
@@ -115,9 +159,21 @@ onBeforeUnmount(() => {
     <header class="heading">
       <div>
         <h1>设备管理</h1>
+        <span v-if="persistentReadOnly" class="site">NetConsole V2 · 只读</span>
         <span v-if="siteName" class="site">{{ siteName }} · {{ siteId }}</span>
       </div>
     </header>
+    <details v-if="persistentReadOnly" class="catalog-organizations">
+      <summary>组织结构（只读）</summary>
+      <el-alert v-if="organizationError" :title="organizationError" type="error" :closable="false" />
+      <ul v-else>
+        <li v-for="organization in organizations" :key="String(organization.org_id)">
+          {{ organization.name }} · {{ organization.kind }} · {{ organization.org_id }}
+          <span v-if="organization.parent_org_id !== null">（上级 {{ organization.parent_org_id }}）</span>
+        </li>
+      </ul>
+      <el-button v-if="nextOrganization !== null" :loading="organizationLoading" @click="loadNextOrganization">下一页</el-button>
+    </details>
     <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon />
     <div v-else v-loading="loading && loaded" class="table-host">
       <el-skeleton v-if="loading && !loaded" :rows="6" animated />

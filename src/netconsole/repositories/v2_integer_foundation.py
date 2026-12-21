@@ -605,6 +605,17 @@ def initialize_integer_site_from_snapshot(root: Path, site_id: int, data: bytes)
 def _create_new_site(site: IntegerSite, *, snapshot: StaticSnapshotPreflight | None = None) -> IntegerSite:
     folder = site.directory
     folder.mkdir()
+    _build_integer_site(folder, site.site_id, snapshot=snapshot)
+    return site
+
+
+def _build_integer_site(
+    folder: Path, site_id: int, *, snapshot: StaticSnapshotPreflight | None = None,
+) -> None:
+    """Build one already-admitted directory with the canonical V2 foundation."""
+    site_id = require_id(site_id)
+    if not isinstance(folder, Path) or not folder.is_dir():
+        raise ValueError("integer site build directory must already exist")
     for domain, schema in _STORES.items():
         location = folder / f"{domain}.sqlite3"
         with closing(sqlite3.connect(location)) as connection, connection:
@@ -613,7 +624,7 @@ def _create_new_site(site: IntegerSite, *, snapshot: StaticSnapshotPreflight | N
                 "CREATE TABLE site_meta(site_id INTEGER NOT NULL CHECK(site_id > 0), "
                 "domain TEXT NOT NULL, version INTEGER NOT NULL) STRICT;" + schema,
             )
-            connection.execute("INSERT INTO site_meta VALUES (?, ?, ?)", (site.site_id, domain, _SCHEMA_VERSION))
+            connection.execute("INSERT INTO site_meta VALUES (?, ?, ?)", (site_id, domain, _SCHEMA_VERSION))
             if snapshot is not None and domain == "static":
                 connection.execute("PRAGMA defer_foreign_keys=ON")
                 projections = (
@@ -635,4 +646,3 @@ def _create_new_site(site: IntegerSite, *, snapshot: StaticSnapshotPreflight | N
     for layer in _DATA_LAYERS:
         (folder / layer).mkdir()
     (folder / "ready").touch(exist_ok=False)
-    return site

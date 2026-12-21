@@ -1,0 +1,182 @@
+"""Pinned catalog reader for one trusted persistent integer V2 enrollment."""
+from __future__ import annotations
+
+from collections.abc import Iterator
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import dataclass
+import hashlib
+from hmac import compare_digest
+import json
+from pathlib import Path
+import re
+import sqlite3
+from threading import Event
+
+from netconsole.core.v2_integer_identity import decode_id, require_id
+from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
+from netconsole.storage.v2_windows_capture_acl import _PrivateCaptureAcl
+from netconsole.storage.v2_windows_capture_probe import _Win32
+
+_MARKER = ".netconsole-v2-persistent"
+_MARKER_KEYS = {
+    "kind", "schema", "profile", "state", "root_volume_id", "root_file_id",
+    "site_id", "site_schema", "static_snapshot_sha256",
+}
+_DOMAINS = ("static", "dynamic", "tasks", "history")
+_SQLITE = b"SQLite format 3\x00"
+_MAX_MARKER = 4096
+
+
+def _hex(value: object, width: int) -> bool:
+    return isinstance(value, str) and len(value) == width and re.fullmatch("[0-9a-f]+", value) is not None
+
+
+@dataclass(frozen=True, slots=True)
+class TrustedV2CatalogEnrollment:
+    """Out-of-band operator enrollment, not a request DTO or auto-discovery."""
+
+    root: Path
+    site_id: int
+    approved_ready_marker_sha256: str
+    approved_root_volume_id: str | None = None
+    approved_root_file_id: str | None = None
+    approved_snapshot_sha256: str | None = None
+
+    def __post_init__(self) -> None:
+        if not isinstance(self.root, Path) or not self.root.is_absolute() or ".." in self.root.parts:
+            raise ValueError("persistent V2 Catalog requires an absolute enrolled root")
+        require_id(self.site_id)
+        if not _hex(self.approved_ready_marker_sha256, 64):
+            raise ValueError("independent persistent V2 enrollment pin is required")
+
+        values = (self.approved_root_volume_id, self.approved_root_file_id, self.approved_snapshot_sha256)
+        if any(value is not None for value in values) and not all(
+            _hex(value, width) for value, width in zip(values, (16, 32, 64), strict=True)
+        ):
+            raise ValueError("incomplete approved Catalog receipt identity")
+
+
+def _ready_marker(enrollment: TrustedV2CatalogEnrollment, raw: bytes, volume: str, root_id: str) -> None:
+    if len(raw) > _MAX_MARKER or not compare_digest(
+        hashlib.sha256(raw).hexdigest(), enrollment.approved_ready_marker_sha256,
+    ):
+        raise ValueError("persistent V2 enrollment pin mismatch")
+
+    def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
+        fields: dict[str, object] = {}
+        for key, value in pairs:
+            if key in fields:
+                raise ValueError("persistent V2 enrollment has duplicate fields")
+            fields[key] = value
+        return fields
+
+    marker = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    if (
+        type(marker) is not dict or marker.keys() != _MARKER_KEYS
+        or marker["kind"] != "netconsole-v2-persistent" or marker["profile"] != "integer-v2"
+        or type(marker["schema"]) is not int or marker["schema"] != 1 or marker["state"] != "READY"
+        or type(marker["site_schema"]) is not int or marker["site_schema"] != _SCHEMA_VERSION
+        or decode_id(marker["site_id"]) != enrollment.site_id
+        or not _hex(marker["root_volume_id"], 16) or marker["root_volume_id"] != volume
+        or not _hex(marker["root_file_id"], 32) or marker["root_file_id"] != root_id
+        or not _hex(marker["static_snapshot_sha256"], 64)
+        or (enrollment.approved_snapshot_sha256 is not None and (
+            (volume, root_id, marker["static_snapshot_sha256"]) != (
+                enrollment.approved_root_volume_id, enrollment.approved_root_file_id,
+                enrollment.approved_snapshot_sha256,
+            )
+        ))
+    ):
+        raise ValueError("persistent V2 enrollment is not the approved READY site")
+
+
+def _no_live_journals(database: Path) -> None:
+    for suffix in ("-wal", "-shm", "-journal"):
+        try:
+            database.with_name(database.name + suffix).lstat()
+        except FileNotFoundError:
+            continue
+        raise ValueError("persistent V2 Catalog requires closed, checkpointed databases")
+
+
+def _rollback_header(prefix: bytes) -> None:
+    # WAL-format SQLite can create sidecars even when opened mode=ro. First
+    # profile admits only closed rollback-format DBs, not WAL DBs lacking files.
+    if len(prefix) < 100 or prefix[:16] != _SQLITE or prefix[18:20] != b"\x01\x01":
+        raise ValueError("persistent V2 Catalog requires rollback-format SQLite")
+
+
+@dataclass(frozen=True, slots=True)
+class _ReadOnlySite:
+    directory: Path
+    site_id: int
+    closed: Event
+
+    def active(self) -> bool:
+        return not self.closed.is_set()
+
+    def _open(self, store: str) -> sqlite3.Connection:
+        if not self.active() or store not in _DOMAINS:
+            raise ValueError("persistent V2 Catalog lease or domain is not active")
+        database = self.directory / (store + ".sqlite3")
+        _no_live_journals(database)
+        db = sqlite3.connect(database.as_uri() + "?mode=ro", uri=True)
+        try:
+            db.execute("PRAGMA query_only=ON")
+            if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
+                (self.site_id, store, _SCHEMA_VERSION),
+            ]:
+                raise ValueError("persistent V2 database identity mismatch")
+            return db
+        except BaseException:
+            db.close()
+            raise
+
+
+@contextmanager
+def open_pinned_catalog_scope(enrollment: TrustedV2CatalogEnrollment) -> Iterator[_ReadOnlySite]:
+    # The bootstrap owner supplies the real local NTFS root-pin implementation;
+    # this import intentionally grants no fallback when that owner is missing.
+    try:
+        from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
+    except ImportError as exc:
+        raise RuntimeError("native persistent V2 enrollment authority is not available") from exc
+
+    with pin_persistent_windows_root(enrollment.root) as root, ExitStack() as held:
+        if enrollment.approved_root_volume_id is not None and (root.volume_id, root.file_id) != (
+            enrollment.approved_root_volume_id, enrollment.approved_root_file_id,
+        ):
+            raise ValueError("persistent V2 root differs from operator receipt")
+        api = _Win32()
+        acl = _PrivateCaptureAcl()
+
+        def pin(path: Path, *, directory: bool = False) -> int:
+            handle, identity = api.open_checked(
+                path, held, directory=directory, read_control=True, snapshot_reader=not directory,
+            )
+            acl.check(handle, protected=False)
+            if f"{int(identity.volume):016x}" != root.volume_id:
+                raise ValueError("persistent V2 child crossed its approved volume")
+            return handle
+
+        manifest = pin(enrollment.root / _MARKER)
+        raw = api.read_snapshot(manifest, api.snapshot_length(manifest, _MAX_MARKER))
+        _ready_marker(enrollment, raw, root.volume_id, root.file_id)
+        directory = enrollment.root / str(enrollment.site_id)
+        pin(directory, directory=True)
+        ready = pin(directory / "ready")
+        if api.snapshot_length(ready, 1) != 0:
+            raise ValueError("invalid persistent V2 site readiness file")
+        for domain in _DOMAINS:
+            path = directory / (domain + ".sqlite3")
+            handle = pin(path)
+            _no_live_journals(path)
+            length = api.snapshot_length(handle, 1 << 50)
+            _rollback_header(next(api.snapshot_chunks(handle, length), b""))
+        closed = Event()
+        held.callback(closed.set)
+        site = _ReadOnlySite(directory, enrollment.site_id, closed)
+        for domain in _DOMAINS:
+            with closing(site._open(domain)):
+                pass
+        yield site
