@@ -391,6 +391,49 @@ def test_invalid_first_import_never_claims_site_or_overwrites_existing(isolated)
     assert not list(target.iterdir())
 
 
+@pytest.mark.parametrize("address", ["not-an-ip", "fe80::1%3", "2001:0DB8:0:0:0:0:0:1"])
+def test_first_import_rejects_address_outside_registrars_canonical_form(isolated, address):
+    import json
+
+    origin = foundation.initialize_integer_site(isolated, 10)
+    device = origin.register_device("device")
+    origin.register_management_address(device, "PRIMARY", "2001:db8::1")
+    packet = json.loads(origin.export_static_snapshot())
+    packet["records"]["management_addresses"].append(
+        {"address_id": 2, "device_id": device, "role": "PRIMARY", "address": address},
+    )
+    packet_bytes = json.dumps(packet, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+    target = isolated.parent / "address-receiver"
+    target.mkdir()
+
+    with pytest.raises(ValueError, match="canonical unscoped IP address"):
+        foundation.initialize_integer_site_from_snapshot(target, 10, packet_bytes)
+    assert not list(target.iterdir())
+
+
+def test_canonical_shared_address_survives_cold_import_for_distinct_devices_and_roles(isolated):
+    import json
+
+    origin = foundation.initialize_integer_site(isolated, 10)
+    first = origin.register_device("first")
+    second = origin.register_device("second")
+    for device, role in ((first, "PRIMARY"), (first, "BACKUP"), (second, "PRIMARY")):
+        origin.register_management_address(device, role, "2001:0DB8:0:0:0:0:0:1")
+    origin.register_management_address(second, "BACKUP", "192.0.2.1")
+    data = origin.export_static_snapshot()
+    target = isolated.parent / "address-receiver"
+    target.mkdir()
+
+    foundation.initialize_integer_site_from_snapshot(target, 10, data)
+    reopened = foundation.IntegerSite(target, 10)
+    assert reopened.export_static_snapshot() == data
+    records = json.loads(reopened.export_static_snapshot())["records"]["management_addresses"]
+    assert [(row["device_id"], row["role"], row["address"]) for row in records] == [
+        (first, "PRIMARY", "2001:db8::1"), (first, "BACKUP", "2001:db8::1"),
+        (second, "PRIMARY", "2001:db8::1"), (second, "BACKUP", "192.0.2.1"),
+    ]
+
+
 def test_failed_static_insert_rolls_back_without_ready_marker(isolated, monkeypatch):
     origin = foundation.initialize_integer_site(isolated, 10)
     origin.register_device("source")

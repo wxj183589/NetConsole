@@ -7,7 +7,7 @@ reads a path, or applies any of the validated relationships.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from ipaddress import IPv4Address
+from ipaddress import IPv4Address, ip_address
 import json
 
 from netconsole.core.v2_integer_identity import decode_id, require_id
@@ -154,11 +154,19 @@ def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
             "retired": row["retired"],
         }
     if table == "management_addresses":
+        address = _text(row["address"], "management_addresses.address", 45)
+        # Match the registrar's storage form without rewriting an incoming canonical snapshot.
+        try:
+            canonical = str(ip_address(address))
+        except ValueError as exc:
+            raise ValueError("management address must be a canonical unscoped IP address") from exc
+        if "%" in address or address != canonical:
+            raise ValueError("management address must be a canonical unscoped IP address")
         return {
             "address_id": _id(row["address_id"], "management_addresses.address_id"),
             "device_id": _id(row["device_id"], "management_addresses.device_id"),
             "role": _enum(row["role"], _ADDRESS_ROLES, "management_addresses.role"),
-            "address": _text(row["address"], "management_addresses.address", 45),
+            "address": address,
         }
     if table == "ports":
         return {
