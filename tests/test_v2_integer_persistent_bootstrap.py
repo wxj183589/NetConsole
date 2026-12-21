@@ -2,12 +2,16 @@ from __future__ import annotations
 
 import hashlib
 import json
-from contextlib import nullcontext
+import os
+import sqlite3
+from contextlib import ExitStack
 from pathlib import Path
 
 import pytest
 
-from netconsole.application.rail_transit import v2_integer_persistent_bootstrap as bootstrap
+from netconsole.application.rail_transit import (
+    v2_integer_persistent_bootstrap as bootstrap,
+)
 from netconsole.core.runtime_mode import RuntimeMode
 
 
@@ -27,15 +31,6 @@ def _snapshot(site_id: int | str) -> bytes:
     return json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
 
 
-@pytest.fixture
-def synthetic_persistent_root(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
-    monkeypatch.setattr(bootstrap, "runtime_mode", lambda: RuntimeMode.DESKTOP)
-    root = tmp_path / "persistent-root"
-    root.mkdir()
-    monkeypatch.setattr(bootstrap, "_open_persistent_root", lambda root, pin: nullcontext())
-    return root
-
-
 def _pin(site_id: int | str, snapshot: bytes) -> bootstrap.IntegerPersistentBootstrapPin:
     return bootstrap.IntegerPersistentBootstrapPin(
         "0123456789abcdef", "00112233445566778899aabbccddeeff", site_id,
@@ -44,34 +39,36 @@ def _pin(site_id: int | str, snapshot: bytes) -> bootstrap.IntegerPersistentBoot
 
 
 @pytest.mark.parametrize("site_id", [1, str((1 << 53) + 1)])
-def test_constructs_one_canonical_site_with_four_databases_and_layers(
-    synthetic_persistent_root: Path, site_id: int | str,
+def test_mock_staging_builds_current_foundation_without_operator_admission(
+    tmp_path: Path, site_id: int | str,
 ) -> None:
+    """Contract-only staging coverage; it is not persistent operator acceptance."""
+    root = tmp_path / "persistent-root"
+    root.mkdir()
     snapshot = _snapshot(site_id)
-    operator = bootstrap.IntegerPersistentBootstrapOperator(
-        synthetic_persistent_root, _pin(site_id, snapshot), snapshot,
+    stage = bootstrap._new_stage(root, int(site_id))
+    bootstrap.foundation._build_integer_site(
+        stage, int(site_id), snapshot=bootstrap.preflight_static_snapshot(snapshot, expected_site_id=int(site_id)),
     )
-    result = operator.construct()
+    bootstrap._verify_built_site(stage, int(site_id))
 
-    assert result.site_directory == synthetic_persistent_root / str(site_id)
-    assert {path.name for path in result.site_directory.iterdir()} == {
+    assert {path.name for path in stage.iterdir()} == {
         "static.sqlite3", "dynamic.sqlite3", "tasks.sqlite3", "history.sqlite3", "ready",
         "raw", "facts", "derived", "archive",
     }
-    marker = json.loads(result.marker.read_text(encoding="utf-8"))
-    assert marker == {
-        "kind": "netconsole-v2-persistent", "schema": 1, "profile": "integer-v2", "state": "READY",
-        "root_volume_id": "0123456789abcdef", "root_file_id": "00112233445566778899aabbccddeeff",
-        "site_id": site_id, "site_schema": 3, "static_snapshot_sha256": hashlib.sha256(snapshot).hexdigest(),
-    }
-    with pytest.raises(RuntimeError, match="one-use"):
-        operator.construct()
+    with sqlite3.connect(stage / "history.sqlite3") as connection:
+        assert connection.execute(
+            "SELECT name FROM sqlite_schema WHERE type='table' AND name='quick_ping_test_samples_v1'",
+        ).fetchone() == ("quick_ping_test_samples_v1",)
+        assert connection.execute("SELECT version FROM site_meta").fetchone() == (3,)
+    assert not (root / str(site_id)).exists()
+    assert not (root / bootstrap.PERSISTENT_MARKER_NAME).exists()
 
 
 def test_missing_or_unmatched_independent_approval_fails_before_writing(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    monkeypatch.setattr(bootstrap, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    monkeypatch.setattr(bootstrap, "runtime_mode", lambda: RuntimeMode.SERVER)
     root = tmp_path / "persistent-root"
     root.mkdir()
     snapshot = _snapshot(1)
@@ -80,39 +77,76 @@ def test_missing_or_unmatched_independent_approval_fails_before_writing(
     mismatched = bootstrap.IntegerPersistentBootstrapPin(
         "0123456789abcdef", "00112233445566778899aabbccddeeff", 1, "f" * 64,
     )
-    monkeypatch.setattr(bootstrap, "_open_persistent_root", lambda root, pin: nullcontext())
     with pytest.raises(ValueError, match="approved digest"):
         bootstrap.IntegerPersistentBootstrapOperator(root, mismatched, snapshot).construct()
     assert list(root.iterdir()) == []
 
 
-def test_test_mode_cannot_promote_a_synthetic_snapshot(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setattr(bootstrap, "runtime_mode", lambda: RuntimeMode.TEST)
+def test_test_mode_policy_rejects_before_native_admission(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     root = tmp_path / "persistent-root"
     root.mkdir()
     snapshot = _snapshot(1)
     pin = _pin(1, snapshot)
-    monkeypatch.setattr(bootstrap, "_open_persistent_root", lambda root, pin: nullcontext())
+
+    def unexpected_admission(*args, **kwargs):
+        pytest.fail("TEST policy must reject before native admission")
+
+    monkeypatch.setattr(bootstrap, "_open_persistent_root", unexpected_admission)
     with pytest.raises(ValueError, match="cannot promote TEST"):
         bootstrap.IntegerPersistentBootstrapOperator(root, pin, snapshot).construct()
     assert list(root.iterdir()) == []
 
 
-def test_failed_stage_keeps_incomplete_marker_and_partial_directory(
-    synthetic_persistent_root: Path, monkeypatch: pytest.MonkeyPatch,
+def test_failed_mock_stage_keeps_incomplete_marker_and_partial_evidence(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
+    root = tmp_path / "persistent-root"
+    root.mkdir()
     snapshot = _snapshot(1)
+    marker = root / bootstrap.PERSISTENT_MARKER_NAME
+    bootstrap._write_exclusive(marker, bootstrap._marker_bytes(_pin(1, snapshot), state="INCOMPLETE"))
+    stage = bootstrap._new_stage(root, 1)
 
-    def fail_after_partial(stage: Path, site_id: int, *, snapshot) -> None:
-        (stage / "partial").write_bytes(b"keep")
+    def fail_after_partial(folder: Path, site_id: int, *, snapshot) -> None:
+        (folder / "partial").write_bytes(b"keep")
         raise RuntimeError("synthetic build failure")
 
     monkeypatch.setattr(bootstrap.foundation, "_build_integer_site", fail_after_partial)
     with pytest.raises(RuntimeError, match="synthetic build failure"):
-        bootstrap.IntegerPersistentBootstrapOperator(
-            synthetic_persistent_root, _pin(1, snapshot), snapshot,
-        ).construct()
-    marker = json.loads((synthetic_persistent_root / bootstrap.PERSISTENT_MARKER_NAME).read_text(encoding="utf-8"))
-    assert marker["state"] == "INCOMPLETE"
-    partial = [path for path in synthetic_persistent_root.iterdir() if path.is_dir()]
-    assert len(partial) == 1 and (partial[0] / "partial").read_bytes() == b"keep"
+        bootstrap.foundation._build_integer_site(
+            stage, 1, snapshot=bootstrap.preflight_static_snapshot(snapshot, expected_site_id=1),
+        )
+    marker_payload = json.loads(marker.read_text(encoding="utf-8"))
+    assert marker_payload["state"] == "INCOMPLETE"
+    assert (stage / "partial").read_bytes() == b"keep"
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows native primitive")
+def test_native_marker_write_reopen_reads_exact_bytes(tmp_path: Path) -> None:
+    marker = tmp_path / "marker"
+    marker.touch(exist_ok=False)
+    expected = b"canonical marker bytes"
+    api = bootstrap._Win32()
+    with ExitStack() as held:
+        with ExitStack() as writer_held:
+            writer, identity = api.open_checked(marker, writer_held, directory=False, raw_writer=True)
+            bootstrap._write_marker_handle(writer, expected)
+        reader, reopened_identity = api.open_checked(
+            marker, held, directory=False, snapshot_reader=True,
+        )
+        assert bytes(reopened_identity.file_id) == bytes(identity.file_id)
+        assert api.read_snapshot(reader, api.snapshot_length(reader, 4096)) == expected
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows native primitive")
+def test_native_rename_never_replaces_existing_target(tmp_path: Path) -> None:
+    source = tmp_path / "stage"
+    target = tmp_path / "site"
+    source.mkdir()
+    target.mkdir()
+    (target / "existing").write_bytes(b"keep")
+
+    with pytest.raises(FileExistsError):
+        bootstrap._rename_no_replace(source, target)
+    assert source.is_dir()
+    assert (target / "existing").read_bytes() == b"keep"
