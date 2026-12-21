@@ -68,8 +68,27 @@ async function buildMain(outputRoot) {
   if (failure) throw failure.reason
 }
 
+async function buildStaticProduct() {
+  // Separate app path and package metadata; this artifact does not contain
+  // the old desktop or the isolated TEST main bundle.
+  const staticApp = resolve(appRoot, '..', '..', 'dist', 'v2-static-app')
+  const { version } = JSON.parse(await readFile(resolve(appRoot, 'package.json'), 'utf8'))
+  await Promise.all([
+    build({ ...common, entryPoints: [resolve(appRoot, 'src/main/static-product-entry.ts')],
+      outfile: resolve(staticApp, 'dist/main/index.cjs') }),
+    build({ ...common, entryPoints: [resolve(appRoot, 'src/preload/persistent-catalog.ts')],
+      outfile: resolve(staticApp, 'dist/preload/persistent-catalog.cjs') }),
+  ])
+  await writeFile(resolve(staticApp, 'package.json'),
+    JSON.stringify({ name: 'netconsole-v2-static', version, main: 'dist/main/index.cjs' }))
+}
+
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
-  const outputRoot = resolve(appRoot, 'dist')
-  await rm(outputRoot, { recursive: true, force: true })
-  await buildMain(outputRoot)
+  const args = process.argv.slice(2)
+  if (args.length === 1 && args[0] === '--v2-static') await buildStaticProduct()
+  else if (!args.length) {
+    const outputRoot = resolve(appRoot, 'dist')
+    await rm(outputRoot, { recursive: true, force: true })
+    await buildMain(outputRoot)
+  } else throw new Error('Unknown Electron build profile')
 }
