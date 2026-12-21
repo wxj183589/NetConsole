@@ -77,10 +77,45 @@ def _pinned_windows_loopback_exe() -> Iterator[Path]:
         yield directory / "fping.exe"
 
 
-def _capture_finite_windows_loopback(persist: Callable[[bytes, str, int], None]) -> None:
+def _require_windows_loopback_runner() -> None:
     _require_test()
+    if os.name != "nt" or runtime_mode() is not RuntimeMode.TEST or is_packaged_runtime():
+        raise PermissionError("Windows source TEST only; no product capture authority")
+
+
+@dataclass(frozen=True, slots=True)
+class _HeartbeatStopSignals:
+    requested: Event
+    expired: Event
+
+    def is_set(self) -> bool:
+        return self.requested.is_set() or self.expired.is_set()
+
+    def check(self) -> None:
+        if self.requested.is_set():
+            raise HeartbeatLoopbackCancelled()
+        if self.expired.is_set():
+            raise HeartbeatRawDrainIncomplete()
+
+
+def run_windows_test_heartbeat_loopback(
+    persist: Callable[[bytes, str, int], None],
+    *,
+    stop_event: Event | None = None,
+    process_observer: Callable[[subprocess.Popen], None] | None = None,
+) -> None:
+    """Run only the pinned native TEST loopback and yield exact bytes to an admitted sink.
+
+    The caller owns scope admission, clocks/receipts, and sealing after success.
+    Cancellation or unconfirmed exit cannot be mistaken for a drained capture.
+    """
+    requested = stop_event if stop_event is not None else Event()
+    signals = _HeartbeatStopSignals(requested, Event())
+    signals.check()
+    _require_windows_loopback_runner()
     timeout_ms = 1000
     with _pinned_windows_loopback_exe() as executable:
+        signals.check()
         process = subprocess.Popen(
             [str(executable), "-J", "-D", "-b", "64", "-c", "3", "-p", "150", "-t", str(timeout_ms), "127.0.0.1"],
             cwd=executable.parent,
@@ -88,22 +123,36 @@ def _capture_finite_windows_loopback(persist: Callable[[bytes, str, int], None])
             stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             creationflags=subprocess.CREATE_NO_WINDOW,
         )
-        stop, done = Event(), Event()
-        watchdog = Timer(12, stop.set)
-        watcher = Thread(target=_watch_stop_event, args=(process, stop, done), daemon=True)
+        done = Event()
+        watchdog = Timer(12, signals.expired.set)
+        watcher = Thread(target=_watch_stop_event, args=(process, signals, done), daemon=True)
+        registered = None
         try:
-            shutdown_manager.register_process(process, "fping-test-loopback", kind="internal_tool",
-                                              shutdown_policy="terminate")
+            registered = shutdown_manager.register_process(process, "fping-test-loopback", kind="internal_tool",
+                                                           shutdown_policy="terminate")
+            if registered is None:
+                raise HeartbeatLoopbackCancelled()
+            if process_observer is not None:
+                process_observer(process)
+            signals.check()
             watcher.start()
             watchdog.start()
             if process.stdout is None:
                 raise HeartbeatRawDrainIncomplete()
             while line := process.stdout.readline(FPING_OUTPUT_LIMIT + 1):
+                signals.check()
                 if len(line) > FPING_OUTPUT_LIMIT:
                     raise HeartbeatRawDrainIncomplete()
                 stamp = datetime.now().astimezone().isoformat(timespec="milliseconds")
                 persist(line, stamp, timeout_ms)
-            if process.wait(timeout=1) != 0:
+                signals.check()
+            signals.check()
+            try:
+                return_code = process.wait(timeout=1)
+            except subprocess.TimeoutExpired as exc:
+                raise HeartbeatRawDrainIncomplete() from exc
+            signals.check()
+            if return_code != 0:
                 raise HeartbeatRawDrainIncomplete()
         finally:
             done.set()
@@ -122,20 +171,23 @@ def _capture_finite_windows_loopback(persist: Callable[[bytes, str, int], None])
                         raise FpingProcessExitUnconfirmed("isolated Heartbeat exit was not confirmed") from exc
                 if process.poll() is None:
                     raise FpingProcessExitUnconfirmed("isolated Heartbeat exit was not confirmed")
-                shutdown_manager.unregister_process(process)
+                if registered is not None:
+                    shutdown_manager.unregister_process(process)
             finally:
                 if process.stdout is not None:
                     process.stdout.close()
-        if stop.is_set():
-            raise HeartbeatRawDrainIncomplete()
+        signals.check()
 
 
 def capture_windows_test_heartbeat_loopback(
     root: Path, stream: StreamKey, *, site_alias: str, roster: HeartbeatRoster,
+    stop_event: Event | None = None,
+    process_observer: Callable[[subprocess.Popen], None] | None = None,
 ) -> int:
     """Capture a finite real TEST subprocess, not resident/default Heartbeat."""
-    if os.name != "nt" or runtime_mode() is not RuntimeMode.TEST or is_packaged_runtime():
-        raise PermissionError("Windows source TEST only; no product capture authority")
+    _require_windows_loopback_runner()
+    if stop_event is not None and stop_event.is_set():
+        raise HeartbeatLoopbackCancelled()
     if roster != _WINDOWS_LOOPBACK_ROSTER:
         raise ValueError("isolated Windows Heartbeat permits only its fixed synthetic loopback roster")
     # This pins the private NTFS handles and verifies the isolated data/root
@@ -156,7 +208,9 @@ def capture_windows_test_heartbeat_loopback(
             count += 1
             size += len(line)
 
-        _capture_finite_windows_loopback(persist)
+        run_windows_test_heartbeat_loopback(persist, stop_event=stop_event, process_observer=process_observer)
+        if stop_event is not None and stop_event.is_set():
+            raise HeartbeatLoopbackCancelled()
         if not count:
             raise HeartbeatRawDrainIncomplete()
         segment.seal(count)
@@ -168,6 +222,10 @@ class HeartbeatRawDrainIncomplete(RuntimeError):
 
     def __init__(self) -> None:
         super().__init__(HEARTBEAT_RAW_INCOMPLETE)
+
+
+class HeartbeatLoopbackCancelled(HeartbeatRawDrainIncomplete):
+    """The explicit TEST owner stopped before the bounded capture was confirmed."""
 
 
 @dataclass(slots=True)
