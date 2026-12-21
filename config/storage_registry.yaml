@@ -3774,6 +3774,26 @@
       "source_locations": ["src/netconsole/storage/v2_windows_heartbeat_test_storage.py"]
     },
     {
+      "id": "test.syslog.integer_receipt_index",
+      "relative_path": "test-data/NetConsole/_runs/{task_id}/{run_id}/**/integer-syslog.sqlite3",
+      "database_name_patterns": ["integer-syslog.sqlite3", "integer-syslog.sqlite3-wal", "integer-syslog.sqlite3-shm"],
+      "owner": "IntegerSyslogTestReceiptStore",
+      "code_owners": ["storage", "ground-unattended"],
+      "data_type": "STAGING_TEMPORARY",
+      "authority": "One site/run/session/stream-bound synthetic TEST Raw receipt and Facts index only",
+      "producer": ["tests/test_v2_integer_syslog_receipt_integration.py", "src/netconsole/storage/v2_integer_syslog_test_receipt.py"],
+      "consumers": ["tests/test_v2_integer_syslog_receipt_integration.py"],
+      "retention_owner": "owning isolated TEST run; preserve interrupted Raw and receipts for explicit review",
+      "rebuildable": false,
+      "site_package_policy": "exclude",
+      "backup_policy": "no production backup or deployment; preserve the Raw and closed index, or the verified index and its matching WAL, together for TEST recovery evidence",
+      "migration_policy": "do not promote to a product DataRoot; cleanup only by the owning TEST run",
+      "schema_version": "isolated integer Syslog segment/receipt/Fact v1",
+      "allowed_data_classes": ["STAGING_TEMPORARY"],
+      "forbidden_data_classes": ["OPERATIONAL_CURRENT", "HISTORICAL_RAW_FACT", "BACKUP_ROLLBACK"],
+      "source_locations": ["src/netconsole/storage/v2_integer_syslog_test_receipt.py"]
+    },
+    {
       "id": "test.syslog.segment_receipt_index",
       "relative_path": "test-data/NetConsole/_runs/{task_id}/{run_id}/**/index.db",
       "database_name_patterns": ["index.db", "index.db-wal", "index.db-shm"],
