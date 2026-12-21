@@ -7,6 +7,7 @@ from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
+import re
 from threading import Event, Lock
 from uuid import UUID, uuid4, uuid5
 
@@ -23,7 +24,7 @@ from netconsole.core.v2_collection_engine import (
 )
 from netconsole.core.v2_identity_contract import CaptureFormat, StreamKey, TargetRole
 from netconsole.core.v2_integer_identity import require_id
-from netconsole.parsers.h3c.lldp_parser import parse_lldp_neighbors
+from netconsole.parsers.h3c.lldp_parser import _is_interface, parse_lldp_neighbors
 from netconsole.repositories.v2_integer_foundation import IntegerSite
 from netconsole.services.switch_lldp_v2 import LLDP_CAPTURE_BYTES, LLDP_SELECTORS
 from netconsole.storage.v2_collection_file_raw import FileReceiptSink
@@ -32,6 +33,39 @@ _ROLES = frozenset({"PRIMARY", "BACKUP"})
 _INTEGER_RAW_NAMESPACE = UUID("b6e7a0d1-5a5d-4b2f-8e26-6f6a7cc7e21a")
 _LLDP_SELECTOR = LLDP_SELECTORS[0]
 _LLDP_COMMAND = H3C_TRACKSIDE_COMMAND_PROFILE.lldp_global_candidates[0]
+
+_REPLY_OPEN = re.compile(r"(<[^<>\s]{1,80}>)\s*" + re.escape(_LLDP_COMMAND))
+_REPLY_HEADER = re.compile(
+    r"(?:Local Interface\s{2,}Neighbor Sysname\s{2,}Neighbor Interface\s{2,}Management Address"
+    r"|Local Interface\s+Chassis ID\s+Port ID(?:\s+System Name)?"
+    r"|System Name\s+Local Interface\s+Chassis ID\s+Port ID)",
+)
+_REPLY_SEPARATOR = re.compile(r"-{2,}(?:[ \t]+-{2,})*")
+_REPLY_CONTROL = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f\x85\u2028\u2029]|--\s*more\s*--", re.IGNORECASE)
+
+
+def _verified_lldp_list_reply(output: str) -> tuple[dict[str, object | None], ...]:
+    """Qualify only a completely framed known table before replacing any current value."""
+    if _REPLY_CONTROL.search(output):
+        raise ValueError("LLDP reply has terminal control or incomplete paging")
+    lines = [line.strip() for line in output.splitlines() if line.strip()]
+    opening = _REPLY_OPEN.fullmatch(lines[0]) if len(lines) >= 3 else None
+    if opening is None or lines[-1] != opening[1] or not _REPLY_HEADER.fullmatch(lines[1]):
+        raise ValueError("LLDP reply lacks its complete known table and matching prompt")
+    rows = [line for line in lines[2:-1] if not _REPLY_SEPARATOR.fullmatch(line)]
+    if any(not _is_interface(line.split(maxsplit=1)[0]) for line in rows):
+        raise ValueError("LLDP reply contains an unexpected row")
+    neighbors = tuple(parse_lldp_neighbors(output))
+    legacy_table = "Neighbor Sysname" in lines[1]
+    # The general historical parser drops malformed rows and returns [] for
+    # unknown/error replies. A managed update must not turn either into zero.
+    if len(neighbors) != len(rows) or any(
+        not _is_interface(row.get("local_interface"))
+        or (legacy_table and not _is_interface(row.get("neighbor_interface")))
+        for row in neighbors
+    ):
+        raise ValueError("LLDP reply could not account for every table row")
+    return neighbors
 
 
 @dataclass(frozen=True, slots=True)
@@ -243,7 +277,7 @@ class IntegerTracksideSwitchOwner:
             )
 
         def parse(received) -> tuple[dict[str, object | None], ...]:
-            return tuple(parse_lldp_neighbors(received.capture.payload.decode("utf-8")))
+            return _verified_lldp_list_reply(received.capture.payload.decode("utf-8"))
 
         def publish(_key, normalized: tuple[dict[str, object | None], ...]) -> None:
             nonlocal current

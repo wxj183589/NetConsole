@@ -203,3 +203,53 @@ def test_collection_failure_is_distinct_and_never_publishes_current(
     assert run.failure_code == expected
     assert run.neighbors is None and not run.current_published
     assert run.raw_persisted == (1 if mode == "parser" else 0)
+
+
+_CLOSE = "<TEST-SW>\r\n"
+
+
+@pytest.mark.parametrize("output", (
+    "",
+    "headerless garbage\n",
+    "% Unrecognized command found at ^ position.\r\n",
+    _EMPTY.replace(_CLOSE, "% Permission denied\r\n" + _CLOSE),
+    _EMPTY.replace(_CLOSE, "% Authorization failed\r\n" + _CLOSE),
+    _EMPTY.removesuffix(_CLOSE),
+    _EMPTY.replace(_CLOSE, "<OTHER-SW>\r\n"),
+    _LIST.replace(_CLOSE, "GE1/0/5\r\n" + _CLOSE),
+    _LIST.replace(_CLOSE, "bad row after known neighbor\r\n" + _CLOSE),
+    _LIST.replace(_CLOSE, "---- More ----\r\n" + _CLOSE),
+))
+def test_unproven_reply_keeps_raw_but_cannot_replace_current(managed_switch, output):
+    site, request, capture_root = managed_switch
+    first = IntegerTracksideSwitchOwner(site, request, capture_root, lambda *_: _LIST).collect()
+    assert first.current_published and first.neighbors
+
+    failed = IntegerTracksideSwitchOwner(site, request, capture_root, lambda *_: output).collect()
+    assert failed.status == "FAILED" and failed.failure_code == "PARSE_FAILED"
+    assert not failed.current_published and failed.neighbors is None and failed.raw_persisted == 1
+    stored = runtime._raw_sink(capture_root, failed.stream).replay(ObservationKey(failed.stream, 1))
+    assert stored.received.capture.payload == output.encode()
+
+    # The caller checks the verdict; this test does not simulate a durable current store.
+    latest = failed.neighbors if failed.current_published else first.neighbors
+    assert latest == first.neighbors and latest
+    retry = IntegerTracksideSwitchOwner(site, request, capture_root, lambda *_: _EMPTY).collect()
+    assert retry.current_published and retry.neighbors == ()
+    assert retry.stream != failed.stream
+
+
+
+def test_complete_h3c_chassis_header_accepts_proven_empty_and_good_row(managed_switch):
+    site, request, capture_root = managed_switch
+    echo = "<TEST-SW>display lldp neighbor-information list\r\n"
+    header = "Local Interface Chassis ID      Port ID                         System Name\r\n"
+    row = "GE1/0/1         0011-2233-4455  GE1/0/2                         NEIGHBOR\r\n"
+    good = IntegerTracksideSwitchOwner(
+        site, request, capture_root, lambda *_: echo + header + row + _CLOSE
+    ).collect()
+    assert good.current_published and good.neighbors[0]["neighbor_mac"] == "0011-2233-4455"
+    empty = IntegerTracksideSwitchOwner(
+        site, request, capture_root, lambda *_: echo + header + _CLOSE
+    ).collect()
+    assert empty.current_published and empty.neighbors == ()
