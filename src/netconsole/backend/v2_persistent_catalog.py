@@ -1,5 +1,5 @@
 """Authenticated, optional persistent V2 Catalog capability; no legacy fallback."""
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict
 import re
@@ -15,6 +15,39 @@ from netconsole.repositories.v2_persistent_catalog import (
 )
 
 _NO_STORE = {"Cache-Control": "no-store"}
+
+
+def _optional_id(value: str | None) -> int | None:
+    if value is None:
+        return None
+    try:
+        if re.fullmatch("[1-9][0-9]{0,18}", value) is None:
+            raise ValueError
+        return require_id(int(value))
+    except ValueError as exc:
+        raise HTTPException(400, "invalid persistent V2 identity", headers=_NO_STORE) from exc
+
+
+def _wire_item(row) -> dict:
+    return {
+        key: encode_id(value) if value is not None and key.endswith("_id") else value
+        for key, value in asdict(row).items()
+    }
+
+
+def _wire_page(page) -> dict:
+    return {
+        "has_more": page.has_more,
+        "next_cursor": None if page.next_cursor is None else encode_id(page.next_cursor),
+        "items": [_wire_item(row) for row in page.items],
+    }
+
+
+def _read_catalog[T](operation: Callable[[], T]) -> T:
+    try:
+        return operation()
+    except (OSError, sqlite3.DatabaseError, ValueError) as exc:
+        raise HTTPException(503, "persistent V2 Catalog unavailable", headers=_NO_STORE) from exc
 
 
 @contextmanager
@@ -48,29 +81,46 @@ def open_v2_persistent_catalog(
             response.headers.update(_NO_STORE)
             return {**binding, "status": "ready", "profile": "persistent-readonly"}
 
+        def scope(site_id: str, response: Response) -> IntegerCatalog:
+            if site_id != str(binding["site_id"]):
+                raise HTTPException(409, "persistent V2 site scope changed", headers=_NO_STORE)
+            response.headers.update(_NO_STORE)
+            return IntegerCatalog(site)
+
         @app.get("/api/v2/integer/catalog/devices")
         def devices(response: Response, site_id: str, after_id: str | None = None,
                     limit: int = Query(100, ge=1, le=500)) -> dict:
-            if site_id != str(binding["site_id"]):
-                raise HTTPException(409, "persistent V2 site scope changed", headers=_NO_STORE)
-            try:
-                if after_id is not None and re.fullmatch("[1-9][0-9]{0,18}", after_id) is None:
-                    raise ValueError
-                offset = None if after_id is None else require_id(int(after_id))
-            except ValueError as exc:
-                raise HTTPException(400, "invalid persistent V2 cursor", headers=_NO_STORE) from exc
-            try:
-                page = IntegerCatalog(site).list_devices(after_id=offset, limit=limit)
-            except (OSError, sqlite3.DatabaseError, ValueError) as exc:
-                raise HTTPException(503, "persistent V2 Catalog unavailable", headers=_NO_STORE) from exc
-            response.headers.update(_NO_STORE)
+            catalog = scope(site_id, response)
+            cursor = _optional_id(after_id)
+            page = _read_catalog(lambda: catalog.list_devices(after_id=cursor, limit=limit))
+            return {**binding, **_wire_page(page)}
+
+        @app.get("/api/v2/integer/catalog/organizations")
+        def organizations(response: Response, site_id: str, after_id: str | None = None,
+                          limit: int = Query(100, ge=1, le=500)) -> dict:
+            catalog = scope(site_id, response)
+            cursor = _optional_id(after_id)
+            page = _read_catalog(lambda: catalog.list_organizations(after_id=cursor, limit=limit))
+            return {**binding, **_wire_page(page)}
+
+        @app.get("/api/v2/integer/catalog/devices/{device_id}")
+        def device(response: Response, site_id: str, device_id: str,
+                   after_address_id: str | None = None, after_port_id: str | None = None,
+                   limit: int = Query(100, ge=1, le=500)) -> dict:
+            catalog = scope(site_id, response)
+            identity = _optional_id(device_id)
+            if identity is None:
+                raise HTTPException(400, "persistent V2 device identity is required", headers=_NO_STORE)
+            address_cursor, port_cursor = _optional_id(after_address_id), _optional_id(after_port_id)
+            record = _read_catalog(lambda: catalog.get_device(
+                identity, after_address_id=address_cursor, after_port_id=port_cursor, limit=limit,
+            ))
+            if record is None:
+                raise HTTPException(404, "persistent V2 device not found", headers=_NO_STORE)
             return {
-                **binding, "has_more": page.has_more,
-                "next_cursor": None if page.next_cursor is None else encode_id(page.next_cursor),
-                "items": [{
-                    key: encode_id(value) if value is not None and key.endswith("_id") else value
-                    for key, value in asdict(row).items()
-                } for row in page.items],
+                **binding, "device": _wire_item(record.device),
+                "controller_id": None if record.controller_id is None else encode_id(record.controller_id),
+                "addresses": _wire_page(record.addresses), "ports": _wire_page(record.ports),
             }
 
         yield app

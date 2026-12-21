@@ -189,3 +189,44 @@ def test_rejects_wal_header_in_absence_of_sidecars(enrolled):
     assert not path.with_name("history.sqlite3-wal").exists()
     with pytest.raises(ValueError, match="rollback-format"), _open(enrollment):
         pytest.fail("WAL-format DB not writable even when fully checkpointed")
+
+
+def test_readonly_organizations_fit_ap_controller_and_address_pages(enrolled):
+    site, issue = enrolled
+    line = site.register_organization("SYNTHETIC LINE", "line")
+    station = site.register_organization("SYNTHETIC STATION", "station", parent_id=line)
+    ac = site.register_device("SYNTHETIC AC", kind="ac", org_id=station)
+    ap = site.register_device("SYNTHETIC FIT-AP", kind="fit_ap", org_id=station)
+    site.enroll_fit_ap(ap, ac)
+    primary = site.register_management_address(ap, "PRIMARY", "192.0.2.11")
+    backup = site.register_management_address(ap, "BACKUP", "192.0.2.12")
+    port = site.register_port(ap, "synthetic-link")
+    enrollment = issue()
+    before = _snapshot(enrollment.root)
+    query = {"site_id": str(_SITE), "limit": 1}
+    org_url = "/api/v2/integer/catalog/organizations"
+    device_url = f"{_PATH}/{ap}"
+    with _open(enrollment) as app, TestClient(app) as client:
+        assert client.get(org_url, params=query).status_code == 401
+        first_org = client.get(org_url, params=query, headers=_HEADERS).json()
+        assert first_org["next_cursor"] == line and first_org["items"][0]["kind"] == "line"
+        next_org = client.get(org_url, params={**query, "after_id": str(line)}, headers=_HEADERS).json()
+        assert next_org["items"][0]["parent_org_id"] == line
+        assert next_org["items"][0]["org_id"] == station
+        assert client.get(device_url, params={**query, "site_id": "7001"}, headers=_HEADERS).status_code == 409
+        detail = client.get(device_url, params=query, headers=_HEADERS)
+        assert detail.headers["cache-control"] == "no-store"
+        data = detail.json()
+        assert data["device"]["kind"] == "fit_ap" and data["device"]["org_id"] == station
+        assert data["controller_id"] == str(ac) and data["device"]["device_id"] == str(ap)
+        assert data["ports"]["items"][0]["port_id"] == port
+        assert data["addresses"]["next_cursor"] == primary
+        assert data["addresses"]["items"][0]["role"] == "PRIMARY"
+        second = client.get(device_url, params={**query, "after_address_id": str(primary)}, headers=_HEADERS).json()
+        assert second["addresses"]["items"] == [{"address_id": backup, "address": "192.0.2.12", "role": "BACKUP"}]
+        assert client.get(device_url, params={**query, "after_port_id": "00"}, headers=_HEADERS).status_code == 400
+        assert client.get(f"{_PATH}/099", params=query, headers=_HEADERS).status_code == 400
+        assert client.get(f"{_PATH}/99", params=query, headers=_HEADERS).status_code == 404
+        assert client.get(f"{_PATH}/{_SITE}", params=query, headers=_HEADERS).json()["device"]["device_id"] == str(_SITE)
+        assert client.post(org_url, headers=_HEADERS).status_code == 405
+    assert _snapshot(enrollment.root) == before
