@@ -28,3 +28,5 @@ TEST 首层门禁：实际建四个 SQLite 库，检查每个主键和外键整�
 Static 快照 schema 2 在原五表上追加 `rail_segments` 与 `fit_ap_segments`。每个有向区间显式保存起止车站整数 ID 和工程方向。FIT-AP 可显式关联多个区间，不凭名称或地址推断。单次 Static 读事务导出；首次导入保留原整数键，旧五表接口不变。此扩展未包含车辆、采集配置、已有局点升级和 Electron 导入导出，不能当作完整轻量包。
 
 Static 快照 schema 3 继续加入一份与局点整数 ID 及线路组织绑定的显示资料，以及有独立稳定整数 ID 的车辆基础资料。车辆可不声明归属；声明时仅接受显式车辆段或停车场。仍不包含采集配置、凭据、原始日志或历史；旧五表和区间版本的导出保持原样，不自动升级已存在的局点。
+
+源代码开发运行可显式启动整数后端：`python -m netconsole.backend.electron_runtime --dev-mode --v2-integer-runtime --host 127.0.0.1 --port 0`。仅接受已初始化隔离 TEST 局点、禁采集、不创建数据根、不加载旧库。父进程经 stdin 交付短期会话和局点／启动标识，使用进程公告的回环端口访问鉴权 ready、health 及只读 Static 快照接口。Linux/Windows 后端协议验证和真实 Electron 桌面验收分别记录；本入口不改变默认启动模式。

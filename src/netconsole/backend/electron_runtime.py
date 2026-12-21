@@ -6,6 +6,7 @@ import json
 import os
 import re
 import socket
+from sqlite3 import DatabaseError
 import stat
 import sys
 import threading
@@ -17,7 +18,7 @@ from typing import Callable, TextIO
 from urllib.parse import urlsplit
 
 import uvicorn
-from fastapi import FastAPI
+from fastapi import FastAPI, Response
 from fastapi.middleware.cors import CORSMiddleware
 from uvicorn._types import ASGISendEvent
 from uvicorn.protocols.utils import ClientDisconnected
@@ -39,6 +40,7 @@ from netconsole.core.runtime_environment import (
     prepare_startup_environment,
     reject_legacy_desktop_on_v2_root,
     repository_workspace_root,
+    validate_data_root,
 )
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.storage_manifest import (
@@ -143,6 +145,7 @@ class ElectronRuntimeOptions:
     allow_production_write: bool = False
     v2_repository_replay: bool = False
     v2_synthetic_syslog: bool = False
+    v2_integer_runtime: bool = False
 
 
 @dataclass(frozen=True)
@@ -151,6 +154,7 @@ class ElectronRuntimeHandshake:
     warm_handoff_owner_id: str = ""
     ground_terminal_pin: object = None
     synthetic_syslog_alias: object = None
+    integer_site: object = None
 
 
 def parse_options(argv: list[str] | None = None) -> ElectronRuntimeOptions:
@@ -163,6 +167,7 @@ def parse_options(argv: list[str] | None = None) -> ElectronRuntimeOptions:
     isolated = parser.add_mutually_exclusive_group()
     isolated.add_argument("--v2-repository-replay", action="store_true")
     isolated.add_argument("--v2-synthetic-syslog", action="store_true")
+    isolated.add_argument("--v2-integer-runtime", action="store_true")
     values = parser.parse_args(argv)
     if values.dev_mode and is_packaged_runtime():
         parser.error("development mode is unavailable in packaged runtime")
@@ -172,6 +177,10 @@ def parse_options(argv: list[str] | None = None) -> ElectronRuntimeOptions:
         parser.error("V2 repository replay requires standalone development with no renderer or production writes")
     if values.v2_synthetic_syslog and values.port != 0:
         parser.error("Synthetic Syslog requires an ephemeral local HTTP listener")
+    if values.v2_integer_runtime and (
+        not values.dev_mode or values.allow_production_write or values.renderer_origin or values.port != 0
+    ):
+        parser.error("integer runtime requires standalone development and an ephemeral loopback port")
     if values.allow_production_write:
         import os
 
@@ -184,6 +193,7 @@ def parse_options(argv: list[str] | None = None) -> ElectronRuntimeOptions:
         values.allow_production_write,
         values.v2_repository_replay,
         values.v2_synthetic_syslog,
+        values.v2_integer_runtime,
     )
 
 
@@ -205,7 +215,7 @@ def read_runtime_handshake(stream: TextIO) -> ElectronRuntimeHandshake:
     alias = payload.get("synthetic_syslog_alias")
     if "synthetic_syslog_alias" in payload and not isinstance(alias, str):
         alias = ""  # Explicit malformed input is not the default demo.
-    return ElectronRuntimeHandshake(token, owner_id, payload.get("ground_terminal_pin"), alias)
+    return ElectronRuntimeHandshake(token, owner_id, payload.get("ground_terminal_pin"), alias, payload.get("integer_site"))
 
 
 def read_session_token(stream: TextIO) -> str:
@@ -344,6 +354,55 @@ def _build_v2_repository_replay(
     return app
 
 
+def _build_integer_runtime(session_token: str, raw_scope: object) -> FastAPI:
+    """Open an already initialized isolated integer site without bootstrapping legacy storage."""
+    from netconsole.core.v2_integer_identity import decode_id, encode_id
+    from netconsole.repositories.v2_integer_foundation import IntegerSite
+
+    if (
+        type(raw_scope) is not dict or raw_scope.keys() != {"root", "site_id", "launch_id"}
+        or type(raw_scope["root"]) is not str or len(raw_scope["root"]) > 3000
+        or "\0" in raw_scope["root"]
+        or type(raw_scope["launch_id"]) is not str
+        or re.fullmatch(r"[a-f0-9]{32}", raw_scope["launch_id"]) is None
+        or os.environ.get("NETCONSOLE_COLLECTION_MODE") != "disabled"
+        or product_repository_is_requested()
+    ):
+        raise ValueError("invalid isolated integer site admission")
+    requested_root = Path(raw_scope["root"])
+    if validate_data_root(requested_root, mode=RuntimeMode.TEST) != requested_root:
+        raise ValueError("integer runtime requires a canonical TEST directory")
+    reject_legacy_desktop_on_v2_root(requested_root)
+    site = IntegerSite(requested_root, decode_id(raw_scope["site_id"]))
+    site.verify_ready()
+    binding = {
+        "model": "netconsole-v2-integer", "schema_version": 1,
+        "site_id": encode_id(site.site_id), "launch_id": raw_scope["launch_id"],
+    }
+    app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
+    app.add_middleware(DesktopSessionMiddleware, token=session_token)
+
+    @app.get("/api/v2/integer/ready")
+    def ready(response: Response) -> dict:
+        response.headers["Cache-Control"] = "no-store"
+        return {**binding, "status": "ready"}
+
+    @app.get("/api/v2/integer/health")
+    def health(response: Response) -> dict:
+        response.headers["Cache-Control"] = "no-store"
+        return {**binding, "status": "ok"}
+
+    @app.get("/api/v2/integer/static-snapshot")
+    def read_static_snapshot() -> Response:
+        try:
+            payload = site.export_static_snapshot()
+        except (ValueError, OSError, DatabaseError):
+            return Response(status_code=503, headers={"Cache-Control": "no-store"})
+        return Response(payload, media_type="application/json", headers={"Cache-Control": "no-store"})
+
+    return app
+
+
 def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
     options = parse_options(argv)
     control_stream = stdin or sys.stdin
@@ -351,12 +410,14 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
     session_token = handshake.session_token
     started_at = monotonic()
     startup_profile().mark("backend.process_started")
-    isolated = options.v2_repository_replay or options.v2_synthetic_syslog
+    isolated = options.v2_repository_replay or options.v2_synthetic_syslog or options.v2_integer_runtime
     try:
         # DESKTOP does not assemble the isolated V2 repository. Reject its settings
         # before path resolution, storage recovery, the instance lock, or binding.
         if not isolated and product_repository_is_requested():
             raise ValueError("V2 repository settings require the isolated TEST backend, not Electron Desktop")
+        if not options.v2_integer_runtime and handshake.integer_site is not None:
+            raise ValueError("integer site requires isolated integer runtime")
         if not options.v2_repository_replay and handshake.ground_terminal_pin is not None:
             raise ValueError("Ground terminal receipts require isolated V2 repository replay")
         if not options.v2_synthetic_syslog and handshake.synthetic_syslog_alias is not None:
@@ -365,10 +426,13 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
         if isolated:
             if handshake.warm_handoff_owner_id:
                 raise ValueError("V2 repository replay cannot replace a Desktop runtime")
-            app = _build_v2_repository_replay(
-                session_token, handshake.ground_terminal_pin, synthetic_syslog=options.v2_synthetic_syslog,
-                synthetic_syslog_alias=handshake.synthetic_syslog_alias,
-            )
+            if options.v2_integer_runtime:
+                app = _build_integer_runtime(session_token, handshake.integer_site)
+            else:
+                app = _build_v2_repository_replay(
+                    session_token, handshake.ground_terminal_pin, synthetic_syslog=options.v2_synthetic_syslog,
+                    synthetic_syslog_alias=handshake.synthetic_syslog_alias,
+                )
             lock = nullcontext()
         else:
             collection_profile = os.environ.get("NETCONSOLE_COLLECTION_MODE", "").strip().casefold()
@@ -519,6 +583,7 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
                     "event": "netconsole.electron_backend.startup_failed",
                     "message": (
                         "Synthetic Syslog development startup refused or failed" if options.v2_synthetic_syslog
+                        else "V2 integer development startup refused or failed" if options.v2_integer_runtime
                         else "V2 repository replay startup refused or failed" if isolated else str(exc)
                     ),
                     **(
