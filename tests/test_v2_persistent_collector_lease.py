@@ -403,9 +403,9 @@ def _raw_fixture(pending_dispatch, *, native, claim_task=True, slot_count=1):
     identities = {p: bytes([i + 1]) * 16 for i, p in enumerate(paths)}
 
     class FixtureDriver:
-        def open_checked(self, path, stack, *, directory, read_control, raw_writer, snapshot_reader):
+        def open_checked(self, path, stack, *, directory, read_control, raw_writer=False, snapshot_reader=False, pinned_index=False):
             assert read_control and path.exists() and path.is_dir() is directory and not path.is_symlink()
-            assert snapshot_reader is (not directory and not raw_writer)
+            assert snapshot_reader is (not directory and not raw_writer and not pinned_index)
             return path, SimpleNamespace(volume=volume, file_id=identities.get(path, b"p" * 16))
 
         @staticmethod
@@ -418,6 +418,10 @@ def _raw_fixture(pending_dispatch, *, native, claim_task=True, slot_count=1):
         @staticmethod
         def read_snapshot(handle, size):
             return handle.read_bytes()[:size]
+
+        @staticmethod
+        def snapshot_chunks(handle, size):
+            yield handle.read_bytes()[:size]
 
     api = _Win32() if native else FixtureDriver()
     if native:
@@ -591,3 +595,134 @@ def test_bounded_runner_keeps_confirmed_records_on_failure(bounded_owner, failur
         assert owner.release_after_confirmed_exit() and not exclusive
     assert paths[1].read_bytes() == paths[3].read_bytes() == _RAW_BYTES
     assert paths[2].read_bytes() and paths[4].read_bytes()
+
+
+@pytest.fixture
+def facts_trial(quick_ping, monkeypatch):
+    from netconsole.application.rail_transit import v2_persistent_quick_ping_facts as facts
+    from netconsole.application.rail_transit import v2_persistent_quick_ping_runner as runner
+    from netconsole.repositories.v2_persistent_quick_ping_facts import _SAMPLE_DDL
+
+    approval, tasks, guard, opened, exclusive = quick_ping
+    with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
+        db.execute("UPDATE management_addresses SET address='127.0.0.1' WHERE address_id=22")
+    db.close()
+    admitted = collector.admit_persistent_quick_ping(approval, approval.approved_request)
+    start = collector.TrustedQuickPingDispatchApproval(approval, admitted, "127.0.0.1")
+    raw, slots, _claim, root, paths = _raw_fixture(
+        (start, tasks, guard, opened, exclusive), native=False, claim_task=False, slot_count=5,
+    )
+    history = tasks.parent / "history.sqlite3"
+    with sqlite3.connect(history) as db:
+        db.execute(_SAMPLE_DDL)
+    db.close()
+
+    @contextmanager
+    def pin(_path):
+        yield root
+
+    def write(handle, payload):
+        assert exclusive
+        with handle.open("r+b") as output:
+            assert not output.read()
+            output.write(payload)
+            output.flush()
+            os.fsync(output.fileno())
+
+    monkeypatch.setattr(facts, "pin_persistent_windows_root", pin)
+    monkeypatch.setattr(runner, "pin_persistent_windows_root", pin)
+    monkeypatch.setattr(raw, "_write_marker_handle", write)
+    authority = facts.TrustedQuickPingFactsApproval(start, "a" * 32, (b"p" * 16).hex(), slots)
+    lines = [
+        (json.dumps({"resp": {"host": "127.0.0.1", "seq": i, "size": 72, "rtt": 0.1 + i / 10}}) + "\n").encode()
+        for i in range(3)
+    ]
+    lines += [b'{"summary":{"host":"127.0.0.1","xmt":3,"rcv":3,"loss":0}}\n']
+
+    class Child:
+        def records(self):
+            for line in lines:
+                yield line, _RAW_TIME, 100
+
+        def finish(self):
+            return 0
+
+    def render_proof(*, summary=None):
+        if summary is not None:
+            lines[-1] = summary
+        return runner._BoundedQuickPingOwner(start, slots).run(lambda *_: Child())
+
+    return facts, authority, tasks, history, paths, render_proof
+
+
+def _head_task(tasks):
+    with sqlite3.connect(tasks.as_uri() + "?mode=ro", uri=True) as db:
+        state = db.execute("SELECT state FROM tasks").fetchone()
+    db.close()
+    return state
+
+
+def test_formal_quick_ping_facts_written_and_read_back_before_terminal(facts_trial):
+    facts, authority, tasks, history, _paths, proof = facts_trial
+    run = proof()
+    root = authority.start.scope.reservation.enrollment.root
+    before = _snapshot(root)
+    assert facts.publish_completed_quick_ping_facts(authority, run, current_launch_id=authority.launch_id) == 3
+    assert _head_task(tasks) == ("COMPLETED",)
+    with sqlite3.connect(history.as_uri() + "?mode=ro", uri=True) as db:
+        rows = db.execute(
+            "SELECT session_id,probe_sequence,site_id,task_id,source_id,generation_id,device_id,address_id,role,launch_id "
+            "FROM quick_ping_facts ORDER BY probe_sequence",
+        ).fetchall()
+    db.close()
+    assert rows == [(1, index, 8, 1, 7, 2, 11, 22, "BACKUP", "a" * 32) for index in range(3)]
+    after = _snapshot(root)
+    assert {path for path, value in after.items() if before.get(path) != value} == {
+        tasks.relative_to(root), history.relative_to(root),
+    }
+    with pytest.raises(ValueError, match="claimed task"):
+        facts.publish_completed_quick_ping_facts(authority, run, current_launch_id=authority.launch_id)
+    assert _snapshot(root) == after
+
+
+def test_formal_facts_exact_retry_only_if_terminal_failed(facts_trial, monkeypatch):
+    facts, authority, tasks, history, _paths, proof = facts_trial
+    run = proof()
+    original = facts._mark_quick_ping_complete
+    with monkeypatch.context() as patch:
+        def fail_terminal(*_args):
+            raise sqlite3.OperationalError("synthetic Tasks terminal failure")
+        patch.setattr(facts, "_mark_quick_ping_complete", fail_terminal)
+        with pytest.raises(sqlite3.OperationalError, match="terminal failure"):
+            facts.publish_completed_quick_ping_facts(authority, run, current_launch_id=authority.launch_id)
+    assert _head_task(tasks) == ("DISPATCH_CLAIMED",)
+    cold_history = history.read_bytes()
+    assert facts._mark_quick_ping_complete is original
+    assert facts.publish_completed_quick_ping_facts(authority, run, current_launch_id=authority.launch_id) == 3
+    assert _head_task(tasks) == ("COMPLETED",)
+    assert history.read_bytes() == cold_history
+
+
+@pytest.mark.parametrize("failure", ["summary", "raw", "launch", "tail", "schema", "forged"])
+def test_incomplete_or_unapproved_facts_do_not_mark_terminal(facts_trial, failure):
+    facts, authority, tasks, history, paths, proof = facts_trial
+    run = proof(summary=b'{"summary":{"host":"127.0.0.1","xmt":3,"rcv":2}}\n' if failure == "summary" else None)
+    launch = authority.launch_id
+    if failure == "raw":
+        paths[1].write_bytes(b"corrupt raw proof")
+    if failure == "tail":
+        paths[-2].write_bytes(b"unconfirmed tail")
+    if failure == "launch":
+        launch = "b" * 32
+    if failure == "forged":
+        run = replace(run)
+    if failure == "schema":
+        with sqlite3.connect(history) as db:
+            db.execute("DROP TABLE quick_ping_facts")
+        db.close()
+    root = authority.start.scope.reservation.enrollment.root
+    before = _snapshot(root)
+    with pytest.raises(ValueError):
+        facts.publish_completed_quick_ping_facts(authority, run, current_launch_id=launch)
+    assert _snapshot(root) == before
+    assert _head_task(tasks) == ("DISPATCH_CLAIMED",)
