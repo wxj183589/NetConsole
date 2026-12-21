@@ -165,6 +165,33 @@ class IntegerCatalog:
             convert=_device,
         )
 
+    def find_devices(
+        self, *, name_contains: str | None = None, exact_device_id: int | None = None,
+        after_id: int | None = None, limit: int = 100,
+    ) -> IntegerCatalogPage[DeviceCatalogEntry]:
+        """Find rows in the selected Static store before applying the page limit."""
+        after_id, limit = _cursor(after_id), _limit(limit)
+        if exact_device_id is not None and name_contains is None:
+            predicate, value = "device_id = ?", require_id(exact_device_id)
+        elif exact_device_id is None and (
+            isinstance(name_contains, str) and name_contains == name_contains.strip()
+            and 1 <= len(name_contains) <= 100 and not any(ord(c) < 32 for c in name_contains)
+        ):
+            # Literal search, not a LIKE pattern. SQLite lower() folds ASCII
+            # device-name prefixes while retaining exact non-ASCII text.
+            predicate, value = "instr(lower(name), lower(?)) > 0", name_contains
+        else:
+            raise ValueError("use one valid Catalog device search field")
+        with closing(self.site._open("static")) as connection:
+            connection.execute("PRAGMA query_only = ON").close()
+            with closing(connection.execute(
+                "SELECT device_id, name, kind, org_id, retired FROM devices "
+                f"WHERE {predicate} AND device_id > ? ORDER BY device_id LIMIT ?",
+                (value, after_id or 0, limit + 1),
+            )) as cursor:
+                rows = cursor.fetchall()
+        return _page(rows, limit, _device)
+
     def get_device(
         self,
         device_id: int,

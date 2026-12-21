@@ -525,3 +525,30 @@ def test_fixed_roster_opens_separate_authenticated_native_style_listeners(enroll
             connection.request("GET", "/api/v2/integer/ready")
         prior_token = token
     assert _snapshot(first.root) == before
+
+
+def test_persistent_catalog_search_filters_before_keyset_and_does_not_change_static(enrolled):
+    site, issue = enrolled
+    first = site.register_device("Switch % exact")
+    second = site.register_device("switch % 后续")
+    site.register_device("switch ordinary")
+    enrollment = issue()
+    before = _snapshot(site.root)
+    with _open(enrollment) as app, TestClient(app) as client:
+        query = {"site_id": str(_SITE), "limit": 1, "name": "SWITCH %"}
+        assert client.get(_PATH, params=query).status_code == 401
+        response = client.get(_PATH, headers=_HEADERS, params=query)
+        page = response.json()
+        assert response.headers["cache-control"] == "no-store"
+        assert page["items"][0]["device_id"] == str(first) and page["next_cursor"] == str(first)
+        page = client.get(_PATH, headers=_HEADERS, params={**query, "after_id": str(first)}).json()
+        assert [row["device_id"] for row in page["items"]] == [str(second)] and not page["has_more"]
+        high = client.get(_PATH, headers=_HEADERS, params={"site_id": str(_SITE), "device_id": str(_SITE)}).json()
+        assert [r["device_id"] for r in high["items"]] == [str(_SITE)]
+        empty = client.get(_PATH, headers=_HEADERS, params={**query, "name": "%'"}).json()
+        assert empty["items"] == []
+        for invalid in [{"device_id": "01"}, {"device_id": "9223372036854775808"},
+                        {"device_id": str(first), "name": "switch"}, {"name": ""}]:
+            assert client.get(_PATH, params={"site_id": str(_SITE), **invalid}, headers=_HEADERS).status_code == 400
+        assert client.get(_PATH, params={**query, "site_id": "2"}, headers=_HEADERS).status_code == 409
+    assert _snapshot(site.root) == before
