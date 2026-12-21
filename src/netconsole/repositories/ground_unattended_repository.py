@@ -1002,6 +1002,10 @@ _HISTORY_QUERY_INDEXES = (
     "ON ground_unattended_deep_operations(site_id, julianday(started_at) DESC, operation_id ASC)",
     "CREATE INDEX IF NOT EXISTS idx_ground_history_events_time_desc "
     "ON ground_unattended_events(site_id, julianday(ts) DESC, CAST(id AS TEXT) ASC)",
+    "CREATE INDEX IF NOT EXISTS idx_ground_history_events_run_time_desc "
+    "ON ground_unattended_events(site_id, run_id, julianday(ts) DESC, id DESC)",
+    "CREATE INDEX IF NOT EXISTS idx_ground_history_quick_ping_runs_legacy_time_desc "
+    "ON ground_unattended_quick_ping_runs(site_id, julianday(started_at) DESC, run_id DESC)",
 )
 
 _PING_LOSS_MIGRATION_COLUMNS = {

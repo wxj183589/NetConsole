@@ -102,6 +102,29 @@ def test_mixed_history_timeline_page_uses_global_timestamp_index(indexed):
     assert first["items"][0]["record_id"] != second["items"][0]["record_id"]
 
 
+def test_legacy_history_orderings_use_matching_expression_indexes(indexed):
+    path, _ = indexed
+    with sqlite3.connect(path) as conn:
+        event_plan = conn.execute(
+            "EXPLAIN QUERY PLAN SELECT id FROM ground_unattended_events "
+            "WHERE site_id=? AND run_id=? "
+            "ORDER BY julianday(ts) DESC, id DESC LIMIT 3",
+            ("demo", "run-1"),
+        ).fetchall()
+        run_plan = conn.execute(
+            "EXPLAIN QUERY PLAN SELECT run_id FROM ground_unattended_quick_ping_runs "
+            "WHERE site_id=? "
+            "ORDER BY julianday(started_at) DESC, run_id DESC LIMIT 3",
+            ("demo",),
+        ).fetchall()
+
+    event_details = [str(row[3]) for row in event_plan]
+    run_details = [str(row[3]) for row in run_plan]
+    assert any("idx_ground_history_events_run_time_desc" in detail for detail in event_details)
+    assert any("idx_ground_history_quick_ping_runs_legacy_time_desc" in detail for detail in run_details)
+    assert not any("TEMP B-TREE" in detail for detail in (*event_details, *run_details))
+
+
 def test_cursor_pages_can_skip_exact_total(indexed):
     _, service = indexed
     expected = service.query(page_size=1)
