@@ -209,3 +209,53 @@ def test_schema_two_selection_uses_opaque_site_only_and_requires_both_receipt_pi
         file.write_bytes(_bytes({**approved, **change}))
         with pytest.raises(ValueError):
             read_additive()
+
+
+def test_fixed_roster_preserves_opaque_ids_and_rejects_paths_duplicates_or_foreign_primary(tmp_path, monkeypatch):
+    operator = Path(Path.cwd().anchor) / "synthetic-appdata" / "NetConsole-V2-Operator"
+    marker = tmp_path / "roster"
+    first = {"site_id": str(_SITE + 1), "volume_id": _VOLUME, "file_id": "2" * 32}
+    second = {"site_id": str(_SITE + 2), "volume_id": _VOLUME, "file_id": "3" * 32}
+    expected = {
+        "kind": "netconsole-v2-catalog-site-roster", "schema": 1, "primary_site_id": str(_SITE),
+        "sites": [first, second],
+    }
+
+    @contextmanager
+    def lease(path):
+        assert path == operator
+        yield SimpleNamespace(volume_id=_VOLUME, file_id="1" * 32)
+
+    class Native:
+        def open_checked(self, path, held, *, directory, read_control, snapshot_reader):
+            assert path == operator / "catalog-site-roster.json"
+            assert not directory and read_control and snapshot_reader
+            return held.enter_context(marker.open("rb")), SimpleNamespace(volume=7)
+
+        def snapshot_length(self, handle, limit):
+            length = marker.stat().st_size
+            if length > limit:
+                raise ValueError
+            return length
+
+        def read_snapshot(self, handle, length):
+            return handle.read(length)
+
+    monkeypatch.setattr(reader, "_protected_profile", lease)
+    monkeypatch.setattr(reader, "_Win32", Native)
+    monkeypatch.setattr(reader, "_PrivateCaptureAcl", lambda: SimpleNamespace(check=lambda *a, **k: None))
+    marker.write_bytes(_bytes(expected))
+    options = reader.read_fixed_catalog_roster(operator, _SITE)
+    assert list(options) == [_SITE + 1, _SITE + 2]
+    assert options[_SITE + 1].directory == operator / f"catalog-control-{_SITE + 1}"
+    for change in [
+        {"sites": [first, first]},
+        {"sites": [first, {**second, "file_id": first["file_id"]}]},
+        {"sites": [{**first, "root": "nope"}]},
+        {"sites": [{**first, "site_id": str(_SITE)}]},
+        {"sites": [first] * 9},
+        {"primary_site_id": str(_SITE + 1)},
+    ]:
+        marker.write_bytes(_bytes({**expected, **change}))
+        with pytest.raises(ValueError):
+            reader.read_fixed_catalog_roster(operator, _SITE)

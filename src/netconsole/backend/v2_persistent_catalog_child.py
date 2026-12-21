@@ -19,7 +19,7 @@ from netconsole.core.v2_integer_identity import decode_id
 from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
 from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
 from netconsole.storage.v2_catalog_operator_receipt import (
-    TrustedCatalogReceiptLocation, read_approved_catalog_receipt, read_fixed_catalog_selection,
+    TrustedCatalogReceiptLocation, read_approved_catalog_receipt, read_fixed_catalog_roster, read_fixed_catalog_selection,
 )
 
 _MAX_LINE = 8192
@@ -79,23 +79,55 @@ def serve_from_parent(control: TextIO, output: TextIO, *, app_owner=open_v2_pers
     try:
         request = _read_control(control)
         if (
-            type(request) is not dict or request.keys() not in (_DIRECT_FIELDS, _FIXED_FIELDS)
+            type(request) is not dict or request.keys() not in (_DIRECT_FIELDS, _FIXED_FIELDS, _FIXED_FIELDS | {"requested_site_id"})
             or type(request["schema"]) is not int or request["schema"] != 1
             or request["profile"] != _PROFILE
         ):
             raise ValueError("invalid approved Catalog handoff")
-        additive = False
-        if request.keys() == _FIXED_FIELDS:
-            selection = read_fixed_catalog_selection(_path(request["operator_directory"]))
-            location, site_id, additive = selection.location, selection.site_id, selection.additive
+        is_fixed = "operator_directory" in request
+        site_choices: list[str] = []
+        if is_fixed:
+            operator = _path(request["operator_directory"])
+            selection = read_fixed_catalog_selection(operator)
+            site_id = selection.site_id
+            receipt = read_approved_catalog_receipt(
+                selection.location, expected_site_id=site_id, expected_site_schema=_SCHEMA_VERSION,
+                additive=selection.additive,
+            )
+            roster = {}
+            if not selection.additive:
+                try:
+                    roster = read_fixed_catalog_roster(operator, site_id)
+                except (OSError, ValueError):
+                    # Unavailable roster cannot admit another site. Default
+                    # independently approved Catalog remains unchanged.
+                    pass
+            site_choices = [str(site_id), *[str(item) for item in roster]]
+            if "requested_site_id" in request:
+                selected_id = decode_id(request["requested_site_id"])
+                if selected_id != site_id:
+                    alternative = roster.get(selected_id)
+                    if alternative is None:
+                        raise ValueError("Catalog site is not in the protected roster")
+                    candidate = read_approved_catalog_receipt(
+                        alternative, expected_site_id=selected_id, expected_site_schema=_SCHEMA_VERSION, additive=True,
+                    )
+                    if (
+                        candidate.primary_site_id != site_id
+                        or candidate.primary_ready_marker_sha256 != receipt.ready_marker_sha256
+                        or (candidate.root, candidate.root_volume_id, candidate.root_file_id)
+                        != (receipt.root, receipt.root_volume_id, receipt.root_file_id)
+                    ):
+                        raise ValueError("Catalog choice is not anchored to the approved primary DATA root")
+                    receipt, site_id = candidate, selected_id
         else:
             location = TrustedCatalogReceiptLocation(
                 _path(request["control_directory"]), request["control_volume_id"], request["control_file_id"],
             )
             site_id = decode_id(request["site_id"])
-        receipt = read_approved_catalog_receipt(
-            location, expected_site_id=site_id, expected_site_schema=_SCHEMA_VERSION, additive=additive,
-        )
+            receipt = read_approved_catalog_receipt(
+                location, expected_site_id=site_id, expected_site_schema=_SCHEMA_VERSION,
+            )
         enrollment = TrustedV2CatalogEnrollment(
             receipt.root, receipt.site_id, receipt.ready_marker_sha256,
             receipt.root_volume_id, receipt.root_file_id, receipt.static_snapshot_sha256,
@@ -105,7 +137,7 @@ def serve_from_parent(control: TextIO, output: TextIO, *, app_owner=open_v2_pers
             app = held.enter_context(app_owner(
                 enrollment, session_token=request["session_token"], launch_id=request["launch_id"],
             ))
-            if request.keys() == _FIXED_FIELDS:
+            if is_fixed:
                 from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
 
                 held.enter_context(pin_operator_private_windows_profile(_path(request["operator_directory"]) / "catalog-runtime"))
@@ -128,7 +160,7 @@ def serve_from_parent(control: TextIO, output: TextIO, *, app_owner=open_v2_pers
 
             Thread(target=stop, name="v2-catalog-owned-control", daemon=True).start()
             _event(output, "listening", port=listener.getsockname()[1], **(
-                {"site_id": str(site_id)} if request.keys() == _FIXED_FIELDS else {}
+                {"site_id": str(site_id), "site_choices": site_choices} if is_fixed else {}
             ))
             failed = "shutdown-unconfirmed"
             server.run(sockets=[listener])
