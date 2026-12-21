@@ -2580,6 +2580,8 @@ class RailTransitWebApplicationService:
             scope_key,
         ]
         params["reuse_equivalent_task"] = True
+        # Let admitted workers drain results and persist evidence before the force fallback.
+        params["_cancel_grace_ms"] = 3_000
         existing = self._active_equivalent_trackside_task(
             site_id,
             params["resource_keys"],

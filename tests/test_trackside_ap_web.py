@@ -1867,6 +1867,7 @@ def test_trackside_application_starts_scoped_update(tmp_path: Path) -> None:
     assert update_job.recovery_source == ""
     assert update_job.params["station"] == "站点A"
     assert "concurrency" not in update_job.params
+    assert update_job.params["_cancel_grace_ms"] == 3_000
 
     process.complete(update.task_id, {"success_count": 1})
     explicit = service.start_trackside_ap_update("demo", station="站点B", concurrency=500)
