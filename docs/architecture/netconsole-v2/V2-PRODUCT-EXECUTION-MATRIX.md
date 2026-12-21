@@ -1,5 +1,7 @@
 # NetConsole V2 全项目研发与验收台账
 
+> 2026-12-21 现行 P0：[全新整数身份底座](V2-INTEGER-FOUNDATION.md)。以下旧库、旧历史、UUID 及旧轻量包兼容条目保留为阶段证据，不再要求实现或验收，不代表正式接管。杭9/10仅独立重建已核实的基础资料。车辆通信质量模型待现场积累新 V2 数据后恢复。
+
 本表长期滚动维护产品阶段 R0–R3，不是发布证书，也不是[原始架构矩阵](V2-ARCHITECTURE-COMPLIANCE-MATRIX.md)的原 R0–R9 路线编号。唯一交付分支为 GitHub nc-v2；main 保留、不合并、不改。既有 [C15 34 项模块清单](C15-module-migration.md#34-项台账)覆盖 M01–M34（KEEP 6、REUSE 13、REFACTOR 13、REPLACE 0、DEPRECATE 2），是旧路径、长期处置及逐模块原验收条件的权威。本表按 ID 连接，不重做 G03 全量审计，只补最新证据、缺口和依赖，迁移决策不是切换授权。
 
 状态：NOT_STARTED 未开始，IN_PROGRESS 进行中，ISOLATED 仅隔离入口，PARTIAL 局部接入，PASS_WITH_EVIDENCE_CAVEATS 指定证据边界下通过，PASS 指定验收通过，BLOCKED 有先决阻塞，ACCEPTED 完整产品/现场验收已签，LEGACY_RETIRED 旧入口确已退役。默认、Windows、现场、退役各自取证；无证据不推断通过，不以提交数估算进度。

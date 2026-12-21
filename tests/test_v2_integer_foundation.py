@@ -1,0 +1,111 @@
+from contextlib import closing
+from pathlib import Path
+import sqlite3
+
+import pytest
+
+from netconsole.core.v2_integer_identity import (
+    JSON_MAX_SAFE_ID,
+    SQLITE_MAX_ID,
+    SourceDeviceKey,
+    decode_id,
+    encode_id,
+)
+from netconsole.repositories import v2_integer_foundation as foundation
+
+
+@pytest.fixture
+def isolated(tmp_path, monkeypatch):
+    run = tmp_path / "_runs" / "integer" / "fixture"
+    run.mkdir(parents=True)
+    monkeypatch.setattr(foundation, "test_data_root_base", lambda: tmp_path)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    monkeypatch.delenv("NETCONSOLE_DEV_REAL_DATA", raising=False)
+    return run
+
+
+def test_fresh_site_four_distinct_databases_and_persistent_integer_binding(isolated):
+    a = foundation.initialize_integer_site(isolated, 1)
+    b = foundation.initialize_integer_site(isolated, 2)
+    first = a.register_device("same label")
+    second = a.register_device("same label")
+    assert (first, second, b.register_device("same label")) == (1, 2, 1)
+    source_a, source_b = a.register_source("A"), a.register_source("B")
+    epoch = a.enroll_source_generation(source_a)
+    assert epoch == a.enroll_source_generation(source_b) == 1
+    key_a, key_b = SourceDeviceKey(source_a, epoch, 101), SourceDeviceKey(source_b, epoch, 101)
+    a.bind_source_device(key_a, first)
+    a.bind_source_device(key_b, second)
+    a.bind_source_device(key_a, first)
+    with pytest.raises(ValueError, match="different device"):
+        a.bind_source_device(key_a, second)
+    assert a.retire_device(first)
+    assert not a.retire_device(first)
+    reopened = foundation.IntegerSite(isolated, 1)
+    assert reopened.device(first) == (first, "same label", True)
+    assert reopened.resolve_source_device(key_a) == first
+    assert reopened.resolve_source_device(key_b) == second
+    assert reopened.resolve_source_device(SourceDeviceKey(source_a, a.enroll_source_generation(source_a), 101)) is None
+    assert b.resolve_source_device(key_a) is None
+    assert reopened.register_device("new device") == 3
+    assert {file.name for file in a.directory.iterdir()} == {
+        "static.sqlite3", "dynamic.sqlite3", "tasks.sqlite3", "history.sqlite3", "ready",
+        "raw", "facts", "derived", "archive",
+    }
+    for domain in ("static", "dynamic", "tasks", "history"):
+        with closing(sqlite3.connect(a.directory / f"{domain}.sqlite3")) as conn:
+            assert conn.execute("PRAGMA integrity_check").fetchone() == ("ok",)
+            assert conn.execute("PRAGMA foreign_key_check").fetchone() is None
+            assert conn.execute("SELECT typeof(site_id),domain FROM site_meta").fetchone() == ("integer", domain)
+            for (table,) in conn.execute("SELECT name FROM sqlite_schema WHERE type='table'"):
+                if table.startswith("sqlite_"):
+                    continue
+                columns = conn.execute(f"PRAGMA table_info({table})").fetchall()
+                types = {column[1]: column[2] for column in columns}
+                assert all(types[column[1]] == "INTEGER" for column in columns if column[5])
+                for foreign_key in conn.execute(f"PRAGMA foreign_key_list({table})"):
+                    assert types[foreign_key[3]] == "INTEGER"
+    with closing(sqlite3.connect(a.directory / "static.sqlite3")) as conn:
+        assert conn.execute(
+            "SELECT typeof(source_id),typeof(generation_id),typeof(local_device_id),typeof(device_id) "
+            "FROM source_device_bindings ORDER BY source_id",
+        ).fetchall() == [("integer",) * 4] * 2
+    with pytest.raises(FileExistsError):
+        foundation.initialize_integer_site(isolated, 1)
+
+
+def test_existing_not_ready_root_is_never_rebuilt(isolated):
+    partial = isolated / "1"
+    partial.mkdir()
+    (partial / "preserve").write_bytes(b"own backup")
+    with pytest.raises(FileExistsError):
+        foundation.initialize_integer_site(isolated, 1)
+    with pytest.raises(ValueError, match="not initialized"):
+        foundation.IntegerSite(isolated, 1).register_device("do not create DB")
+    assert (partial / "preserve").read_bytes() == b"own backup"
+
+
+def test_foundation_does_not_initialize_other_root(isolated, monkeypatch):
+    outside = isolated.parents[2]
+    assert isinstance(outside, Path)
+    with pytest.raises(ValueError, match="isolated TEST"):
+        foundation.initialize_integer_site(outside, 1)
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "1")
+    with pytest.raises(ValueError, match="isolated TEST"):
+        foundation.initialize_integer_site(isolated, 1)
+    assert list(isolated.iterdir()) == []
+
+
+@pytest.mark.parametrize("value", [1, 2, JSON_MAX_SAFE_ID, JSON_MAX_SAFE_ID + 1, SQLITE_MAX_ID])
+def test_id_wire_round_trips_without_precision_loss(value):
+    wire = encode_id(value)
+    assert (type(wire) is str) == (value > JSON_MAX_SAFE_ID)
+    assert decode_id(wire) == value
+
+
+@pytest.mark.parametrize("invalid", [True, 0, -1, "1", "09007199254740992", "１２３４５６７８９０１２３４５６",
+                                      JSON_MAX_SAFE_ID + 1, str(SQLITE_MAX_ID + 1), 1.0])
+def test_id_wire_denies_ambiguous_representations(invalid):
+    with pytest.raises(ValueError):
+        decode_id(invalid)
