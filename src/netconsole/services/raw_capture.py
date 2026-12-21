@@ -224,6 +224,26 @@ def _command_record(result: object, sequence: int) -> dict[str, object]:
     return record
 
 
+def _command_integrity_index(
+    records: list[dict[str, object]],
+) -> dict[str, tuple[set[str], set[str], int]]:
+    index: dict[str, tuple[set[str], set[str], int]] = {}
+    for record in records:
+        execution_id = _safe_text(record.get("execution_id"))
+        if not execution_id:
+            continue
+        command = str(record.get("command") or "")
+        if execution_id in index:
+            captured, successful, count = index[execution_id]
+        else:
+            captured, successful, count = set(), set(), 0
+        captured.add(command)
+        if bool(record.get("success")) and str(record.get("cleaned_output") or ""):
+            successful.add(command)
+        index[execution_id] = captured, successful, count + 1
+    return index
+
+
 def _positive_int(value: object, default: int) -> int:
     try:
         number = int(value)
@@ -395,21 +415,16 @@ class RawCaptureStore:
         expected_commands = [str(item) for item in raw_context.get("expected_commands", []) if str(item)]
         actual_commands = {str(item.get("command") or "") for item in records}
         per_ap_integrity: list[dict[str, object]] = []
+        integrity_index = None
         for expected in raw_context.get("expected_ap_commands", []) or []:
             if not isinstance(expected, Mapping):
                 continue
             execution_id = _safe_text(expected.get("execution_id"))
             expected_ap_commands = [str(item) for item in expected.get("expected_commands", []) if str(item)]
-            scoped_records = [
-                item for item in records
-                if execution_id and _safe_text(item.get("execution_id")) == execution_id
-            ]
-            scoped_commands = {str(item.get("command") or "") for item in scoped_records}
-            successful_commands = {
-                str(item.get("command") or "")
-                for item in scoped_records
-                if bool(item.get("success")) and str(item.get("cleaned_output") or "")
-            }
+            if execution_id and integrity_index is None:
+                integrity_index = _command_integrity_index(records)
+            scoped = integrity_index.get(execution_id) if integrity_index is not None else None
+            scoped_commands, successful_commands, record_count = scoped if scoped is not None else (set(), set(), 0)
             missing_commands = [item for item in expected_ap_commands if item not in scoped_commands]
             failed_commands = [item for item in expected_ap_commands if item in scoped_commands and item not in successful_commands]
             identity = expected.get("ap_identity")
@@ -421,7 +436,7 @@ class RawCaptureStore:
                 "captured_commands": sorted(scoped_commands),
                 "missing_commands": missing_commands,
                 "failed_commands": failed_commands,
-                "record_count": len(scoped_records),
+                "record_count": record_count,
                 "integrity_status": "COMPLETE" if not missing_commands and not failed_commands else "PARTIAL",
             })
         integrity_reason = ""

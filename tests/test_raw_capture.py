@@ -631,3 +631,56 @@ def test_raw_capture_redacts_nested_manifest_context_and_summary(tmp_path: Path)
     assert manifest["context"]["nested"]["password"] == "<REDACTED>"
     assert manifest["parsed_result_summary"][0]["nested"]["token"] == "<REDACTED>"
     assert "secret-pass" not in json.dumps(manifest, ensure_ascii=False)
+
+
+def test_raw_capture_scopes_retries_and_ac_enable_without_changing_archive(tmp_path: Path) -> None:
+    paths = PathResolver(data_root=tmp_path)
+    _settings(paths)
+    commands = [
+        {"command": "same", "success": True, "output": "ac", "execution_id": "run:ac", "scope": "ac"},
+        {"command": "same", "success": False, "output": "initial failure", "execution_id": "ap-a"},
+        {"command": "same", "success": True, "output": "retry result", "execution_id": "ap-a", "retry": True},
+        {"command": "empty", "success": True, "output": "", "execution_id": "ap-a"},
+        {"command": "same", "success": False, "output": "other failure", "execution_id": "ap-b"},
+        {"command": "missing", "success": True, "output": "unassigned"},
+        {"command": "literal", "success": True, "output": "space ID", "execution_id": " "},
+    ]
+    result = RawCaptureStore(paths).record_batch(
+        site_name="demo",
+        task_id="same-task",
+        session_id="same-session",
+        device={"device_uuid": "ac-1"},
+        protocol="telnet",
+        task_type="trackside_ap_optical",
+        command_results=commands,
+        status="SUCCESS",
+        context={"expected_ap_commands": [
+            {"execution_id": "ap-a", "expected_commands": ["same", "missing", "empty", "missing"]},
+            {"execution_id": "ap-a", "expected_commands": ["same"]},
+            {"execution_id": "ap-b", "expected_commands": ["same"]},
+            {"execution_id": "", "expected_commands": ["missing"]},
+            {"execution_id": " ", "expected_commands": ["literal"]},
+            "ignored entry",
+        ]},
+    )
+
+    assert result["integrity_reason"] == "ap_command_capture_incomplete"
+    assert [
+        (item["execution_id"], item["record_count"], item["captured_commands"],
+         item["missing_commands"], item["failed_commands"], item["integrity_status"])
+        for item in result["per_ap_integrity"]
+    ] == [
+        ("ap-a", 3, ["empty", "same"], ["missing", "missing"], ["empty"], "PARTIAL"),
+        ("ap-a", 3, ["empty", "same"], [], [], "COMPLETE"),
+        ("ap-b", 1, ["same"], [], ["same"], "PARTIAL"),
+        ("", 0, [], ["missing"], [], "PARTIAL"),
+        (" ", 1, ["literal"], [], [], "COMPLETE"),
+    ]
+    with zipfile.ZipFile(str(result["archive_path"])) as archive:
+        manifest = json.loads(archive.read("manifest.json"))
+        records = [json.loads(line) for line in archive.read("commands.jsonl").splitlines()]
+    assert manifest["per_ap_integrity"] == result["per_ap_integrity"]
+    assert [record["raw_output"] for record in records] == [command["output"] for command in commands]
+    assert [record["sequence"] for record in records] == list(range(1, len(commands) + 1))
+    assert records[0]["scope"] == "ac"
+    assert records[2]["retry"] is True
