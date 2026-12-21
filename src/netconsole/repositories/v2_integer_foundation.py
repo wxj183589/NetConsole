@@ -13,6 +13,7 @@ from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.test_storage import safe_path
 from netconsole.core.v2_integer_identity import SourceDeviceKey, encode_id, require_id
 from netconsole.core.v2_integer_light_pack import decode_device_light_pack, device_light_pack_digest
+from netconsole.core.v2_static_snapshot_validation import StaticSnapshotPreflight, preflight_static_snapshot
 
 _SCHEMA_VERSION = 3
 _STORES = {
@@ -407,7 +408,17 @@ class IntegerSite:
 
 def initialize_integer_site(root: Path, site_id: int) -> IntegerSite:
     """Initialize once. A failed partial folder is not opened or overwritten."""
-    site = IntegerSite(root, require_id(site_id))
+    return _create_new_site(IntegerSite(root, require_id(site_id)))
+
+
+def initialize_integer_site_from_snapshot(root: Path, site_id: int, data: bytes) -> IntegerSite:
+    """First import into an absent TEST site. Existing sites are never overwritten."""
+    requested_id = require_id(site_id)
+    snapshot = preflight_static_snapshot(data, expected_site_id=requested_id)
+    return _create_new_site(IntegerSite(root, requested_id), snapshot=snapshot)
+
+
+def _create_new_site(site: IntegerSite, *, snapshot: StaticSnapshotPreflight | None = None) -> IntegerSite:
     folder = site.directory
     folder.mkdir()
     for domain, schema in _STORES.items():
@@ -418,7 +429,17 @@ def initialize_integer_site(root: Path, site_id: int) -> IntegerSite:
                 "CREATE TABLE site_meta(site_id INTEGER NOT NULL CHECK(site_id > 0), "
                 "domain TEXT NOT NULL, version INTEGER NOT NULL) STRICT;" + schema,
             )
-            connection.execute("INSERT INTO site_meta VALUES (?, ?, ?)", (site_id, domain, _SCHEMA_VERSION))
+            connection.execute("INSERT INTO site_meta VALUES (?, ?, ?)", (site.site_id, domain, _SCHEMA_VERSION))
+            if snapshot is not None and domain == "static":
+                connection.execute("PRAGMA defer_foreign_keys=ON")
+                for table, columns, _integer_ids in _STATIC_EXPORT_PROJECTIONS:
+                    placeholders = ",".join("?" for _ in columns)
+                    connection.executemany(
+                        f"INSERT INTO {table}({','.join(columns)}) VALUES ({placeholders})",
+                        (tuple(row[column] for column in columns) for row in snapshot.records[table]),
+                    )
+                if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                    raise ValueError("imported V2 Static references are inconsistent")
             if connection.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
                 raise ValueError("fresh V2 site failed its integrity check")
     for layer in _DATA_LAYERS:

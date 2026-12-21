@@ -194,6 +194,32 @@ def test_fsync_error_keeps_unconfirmed_tail_and_cannot_seal(paths, monkeypatch):
             segment.seal(0)
 
 
+def test_short_write_does_not_confirm_or_overwrite_unconfirmed_tail(paths, monkeypatch):
+    class ShortWriter:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __getattr__(self, name):
+            return getattr(self.handle, name)
+
+        def write(self, payload):
+            return self.handle.write(payload[:3])
+
+    first, second = _received(1), _received(2, b"<31>other message")
+    with _open(paths) as (segment, db):
+        segment.persist(first)
+        with monkeypatch.context() as patch:
+            patch.setattr(segment, "_raw", ShortWriter(segment._raw))
+            with pytest.raises(OSError, match="short Raw segment write"):
+                segment.persist(second)
+        assert db.execute("SELECT sequence FROM test_syslog_receipt").fetchall() == [(1,)]
+    assert paths[0].read_bytes() == first.capture.payload + second.capture.payload[:3]
+    with _open(paths) as (segment, _):
+        assert segment.persist(first).replayed
+        with pytest.raises(ValueError, match="unconfirmed Raw tail"):
+            segment.persist(second)
+
+
 @pytest.mark.parametrize("boundary", ["before_flush", "after_flush", "after_confirm", "before_seal", "after_seal"])
 def test_cold_open_after_real_process_exit(paths, boundary):
     child = r"""

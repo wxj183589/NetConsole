@@ -340,3 +340,76 @@ def test_static_snapshot_does_not_mix_concurrent_commits(isolated, monkeypatch):
     second = json.loads(site.export_static_snapshot())["records"]
     assert second["devices"][0]["name"] == "after"
     assert second["management_addresses"][0]["address"] == "192.0.2.2"
+
+
+def test_first_static_import_reopens_same_ids_without_history_or_trust(isolated):
+    origin = foundation.initialize_integer_site(isolated, 9)
+    line = origin.register_organization("Line", "line")
+    yard = origin.register_organization("Yard", "parking_yard", parent_id=line)
+    ac = origin.register_device("Controller", kind="ac", org_id=yard)
+    ap = origin.register_device("AP", kind="fit_ap", org_id=yard)
+    origin.enroll_fit_ap(ap, ac)
+    for role in ("PRIMARY", "BACKUP"):
+        origin.register_management_address(ac, role, "192.0.2.10")
+    origin.register_port(ac, "Uplink")
+    assert origin.retire_device(ap)
+    source = origin.register_source("not exported")
+    key = SourceDeviceKey(source, origin.enroll_source_generation(source), 1)
+    origin.bind_source_device(key, ac)
+    with closing(sqlite3.connect(origin.directory / "history.sqlite3")) as conn, conn:
+        conn.execute(
+            "INSERT INTO device_events(device_id,session_id,observed_at_ns,event_kind) VALUES (?,1,123,'not exported')",
+            (ac,),
+        )
+    data = origin.export_static_snapshot()
+    receiver = isolated.parent / "independent"
+    receiver.mkdir()
+    imported = foundation.initialize_integer_site_from_snapshot(receiver, 9, data)
+    assert imported.directory != origin.directory
+    assert foundation.IntegerSite(receiver, 9).export_static_snapshot() == data
+    assert imported.device(ap) == (ap, "AP", True)
+    assert imported.resolve_source_device(key) is None
+    with closing(sqlite3.connect(imported.directory / "history.sqlite3")) as conn:
+        assert conn.execute("SELECT count(*) FROM device_events").fetchone() == (0,)
+    before = {p: p.read_bytes() for p in imported.directory.glob("*.sqlite3")}
+    with pytest.raises(FileExistsError):
+        foundation.initialize_integer_site_from_snapshot(receiver, 9, data)
+    assert {p: p.read_bytes() for p in before} == before
+    assert imported.register_device("new device") > max(ac, ap)
+
+
+def test_invalid_first_import_never_claims_site_or_overwrites_existing(isolated):
+    origin = foundation.initialize_integer_site(isolated, 10)
+    origin.register_device("source")
+    data = origin.export_static_snapshot()
+    target = isolated.parent / "target"
+    target.mkdir()
+    with pytest.raises(ValueError):
+        foundation.initialize_integer_site_from_snapshot(target, 9, data)
+    with pytest.raises(ValueError):
+        foundation.initialize_integer_site_from_snapshot(target, 10, b'{"legacy":true}')
+    assert not list(target.iterdir())
+
+
+def test_failed_static_insert_rolls_back_without_ready_marker(isolated, monkeypatch):
+    origin = foundation.initialize_integer_site(isolated, 10)
+    origin.register_device("source")
+    data = origin.export_static_snapshot()
+    target = isolated.parent / "target"
+    target.mkdir()
+    original = foundation.preflight_static_snapshot
+
+    def invalid_write(*args, **kwargs):
+        snapshot = original(*args, **kwargs)
+        snapshot.records["devices"][0]["org_id"] = 999
+        return snapshot
+
+    monkeypatch.setattr(foundation, "preflight_static_snapshot", invalid_write)
+    with pytest.raises(ValueError, match="references are inconsistent"):
+        foundation.initialize_integer_site_from_snapshot(target, 10, data)
+    partial = target / "10"
+    assert not (partial / "ready").exists()
+    with closing(sqlite3.connect(partial / "static.sqlite3")) as conn:
+        assert conn.execute("SELECT count(*) FROM devices").fetchone() == (0,)
+    with pytest.raises(ValueError, match="not initialized"):
+        foundation.IntegerSite(target, 10).device(1)
