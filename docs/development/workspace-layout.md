@@ -145,4 +145,6 @@ python -m scripts.check_workspace_layout
 
 Local Quality Gate 的 FAST/FULL 路径和 `engineering-hardening` CI 会执行仓库内检查。CI checkout 没有本机 D 盘 Workspace 时只执行仓库范围检查；本机在标准路径运行时执行 Workspace + 仓库检查。该机制不能从操作系统层面阻止未接入的程序创建目录，也不引入后台常驻监控服务或 Windows ACL。
 
+已登记并不等于位置合规：从目标 Worktree 自身触发检查时，仍核验该 Worktree 的容器位置；固定主仓库不受工作树容器位置规则约束。正式构建脚本与全部 Workspace 治理是不同检查对象，制品构建成功或 `--repo-only` 的诊断结果不能替代本机 FAST/FULL 所要求的全量布局审计，发现仍须独立记录并按归属处理。
+
 任何开发代理在创建目录、工作树、测试副本或构建输出之前，必须检查本文件。发现规则冲突时停止操作并请求确认，不得自行绕过。

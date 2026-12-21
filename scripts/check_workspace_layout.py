@@ -509,11 +509,14 @@ def check_worktree_locations(
     worktree_root = workspace_root / "worktrees"
     result: list[Violation] = []
     for path in worktree_paths:
-        # A linked worktree check sees the canonical main checkout as well as
-        # the requested worktree. The main checkout is an approved fixed
-        # Workspace boundary, not an unmanaged task worktree.
-        if _same_path(path, repo_root) or _same_path(path, workspace_root / "NetConsole"):
-            continue
+        # Git reports both the requested checkout and its siblings. Being
+        # the requested checkout never exempts a misplaced linked worktree.
+        # Only fixed repository roots are exempt from the location rule,
+        # and they must still pass protected-path and reparse checks.
+        fixed_repository = _same_path(path, workspace_root / "NetConsole") or (
+            _same_path(path, repo_root)
+            and any(_same_path(path, workspace_root / name) for name in WORKSPACE_REPOSITORIES)
+        )
         if _is_protected_data_path(path):
             result.append(
                 Violation(
@@ -534,7 +537,7 @@ def check_worktree_locations(
                     "跳过并人工确认，不移动或删除。",
                 )
             )
-        elif enforce_workspace_container and (
+        elif enforce_workspace_container and not fixed_repository and (
             not _inside(path, worktree_root)
             or not (
                 _same_path(_absolute(path).parent, worktree_root)
