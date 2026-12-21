@@ -306,9 +306,14 @@ describe('Electron-only packaging', () => {
 
   it('packages a portable marker alongside the Windows unpacked app', () => {
     const script = readFileSync(resolve(appRoot, 'scripts', 'package-portable.mjs'), 'utf8')
+    const smoke = readFileSync(resolve(appRoot, 'scripts', 'package-smoke.mjs'), 'utf8')
 
     expect(script).toContain("portable.mode")
     expect(script).toContain("NetConsole portable mode")
+    expect(script).toContain('NETCONSOLE_PORTABLE_PACKAGE_SMOKE')
+    expect(script).toContain('scripts/package-smoke.mjs')
+    expect(smoke).toContain('validatePortablePackageMarker()')
+    expect(smoke).toContain('PORTABLE_PACKAGE_MARKER=PASS')
     expect(script).toContain("Compress-Archive")
     expect(script).toContain("win-unpacked")
     expect(script).toContain("NetConsole-${version}-portable.zip")

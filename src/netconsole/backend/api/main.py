@@ -2959,7 +2959,7 @@ def _collect_run_recovery_busy(task_service: object) -> bool:
             return True
         return any(
             int(snapshot.get(field, 0) or 0) > 0
-            for field in ("active_tasks", "active_workers")
+            for field in ("active_tasks", "active_workers", "process_budget_active")
         )
     except Exception as exc:
         app_logger.log_warning(

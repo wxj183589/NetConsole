@@ -42,6 +42,11 @@ if (!existsSync(executable)) {
 }
 
 writeFileSync(marker, 'NetConsole portable mode\n', { encoding: 'utf8', flag: 'w' })
+execFileSync(process.execPath, ['scripts/package-smoke.mjs'], {
+  cwd: appRoot,
+  env: { ...process.env, NETCONSOLE_PORTABLE_PACKAGE_SMOKE: '1' },
+  stdio: 'inherit',
+})
 const quotePowerShell = (value) => `'${value.replaceAll("'", "''")}'`
 const command = [
   '$ErrorActionPreference = "Stop"',
