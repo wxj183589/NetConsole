@@ -156,7 +156,17 @@ def _require_facts_schema(db):
     schema = db.execute(
         "SELECT ncol,strict FROM pragma_table_list WHERE schema='main' AND name='quick_ping_test_samples_v1'"
     ).fetchone()
-    if schema != (13, 1):
+    names = (
+        "session_id", "receipt_sequence", "task_id", "source_id", "generation_id", "device_id", "address_id",
+        "role", "receipt_digest", "received_at", "probe_sequence", "reply", "rtt_ms",
+    )
+    types = ("INTEGER",) * 7 + ("TEXT",) * 3 + ("INTEGER", "INTEGER", "REAL")
+    definition = db.execute(
+        "SELECT name,type,[notnull],pk,hidden FROM pragma_table_xinfo('quick_ping_test_samples_v1') ORDER BY cid"
+    ).fetchall()
+    expected = [(name, kind, int(i < 12), (i + 1) if i < 2 else 0, 0)
+                for i, (name, kind) in enumerate(zip(names, types, strict=True))]
+    if schema != (13, 1) or definition != expected:
         raise ValueError("integer Quick Ping History feature is not initialized")
 
 
@@ -171,7 +181,7 @@ def _scope_values(target):
 
 def publish_integer_quick_ping_facts(site, target, facts):
     require_integer_quick_ping_task(site, target, TEST_RUNNING)
-    if not 1 <= len(facts) <= 3:
+    if len(facts) != 3:
         raise ValueError("integer Quick Ping fact batch exceeds its bounds")
     with closing(site._open("history", writable=True)) as db, db:
         _require_facts_schema(db)

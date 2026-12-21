@@ -178,7 +178,7 @@ def test_post_claim_generation_change_refuses_before_spawn_and_consumes_task(adm
 
 def test_completed_claim_requires_closed_receipt_proof(admitted, monkeypatch):
     site, request = admitted
-    rows = (b"first", b"second", b"third")
+    rows = _sample_rows()
 
     def runner(**options):
         assert _state(site, request) == TEST_RUNNING
@@ -193,3 +193,50 @@ def test_completed_claim_requires_closed_receipt_proof(admitted, monkeypatch):
     assert IntegerQuickPingRawStore.read_sealed(site, outcome.target) == outcome.replay
     with pytest.raises(PermissionError, match="required TEST state"):
         IntegerQuickPingOwner(site, request).capture()
+
+
+def _sample_rows():
+    return tuple(
+        ('{"resp":{"host":"127.0.0.1","seq":%d,"rtt":0.125}}\n' % seq).encode()
+        for seq in range(3)
+    )
+
+
+def test_history_commit_without_task_completion_hides_facts_and_preserves_raw(admitted, monkeypatch):
+    site, request = admitted
+    target = resolve_integer_quick_ping_target(site, request)
+    finish = runtime.finish_integer_quick_ping_target
+
+    def runner(**options):
+        for row in _sample_rows():
+            options["persist_timed_output"](row, "2026-01-01T00:00:00.000+00:00", 100)
+            yield SimpleNamespace(target=target.address)
+
+    def fail_completion(site, request, state):
+        if state == TEST_COMPLETED:
+            raise RuntimeError("injected final Tasks commit failure")
+        finish(site, request, state)
+
+    monkeypatch.setattr(runtime, "run_fping_v5_json", runner)
+    monkeypatch.setattr(runtime, "finish_integer_quick_ping_target", fail_completion)
+    with pytest.raises(RuntimeError, match="final Tasks commit"):
+        IntegerQuickPingOwner(site, request).capture()
+    assert _state(site, request) == TEST_FAILED
+    with closing(site._open("history")) as db:
+        assert db.execute("SELECT COUNT(*) FROM quick_ping_test_samples_v1").fetchone() == (3,)
+    with pytest.raises(PermissionError):
+        runtime.read_verified_integer_quick_ping_facts(site, target)
+    with pytest.raises(PermissionError):
+        IntegerQuickPingOwner(site, request).capture()
+    assert next((site.directory / "raw" / "quick_ping").glob("*/capture.raw")).read_bytes() == b"".join(_sample_rows())
+
+
+def test_missing_history_feature_refuses_before_claim_or_raw(admitted, monkeypatch):
+    site, request = admitted
+    with closing(site._open("history", writable=True)) as db:
+        db.execute("DROP TABLE quick_ping_test_samples_v1")
+    monkeypatch.setattr(runtime, "run_fping_v5_json", lambda **_kw: pytest.fail("unsupported History started a runner"))
+    with pytest.raises(ValueError, match="History feature"):
+        IntegerQuickPingOwner(site, request).capture()
+    assert _state(site, request) == "ADMITTED"
+    assert not (site.directory / "raw" / "quick_ping").exists()
