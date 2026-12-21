@@ -10,6 +10,8 @@ from types import SimpleNamespace
 
 import pytest
 
+from netconsole.services.job_center.local_process_adapter import ProcessBudgetExceeded, ProcessBudgetSnapshot
+
 from netconsole.application.rail_transit import v2_integer_persistent_collector_lease as collector
 from netconsole.repositories.v2_integer_foundation import _build_integer_site
 from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
@@ -564,6 +566,20 @@ def test_bounded_runner_preflights_all_slots_before_claim_or_spawn(bounded_owner
         assert db.execute("SELECT state FROM tasks").fetchall() == [("ADMITTED",)]
     db.close()
     assert not writes and not exclusive and paths[-1].read_bytes() == b"prior unconfirmed"
+
+
+def test_bounded_runner_releases_admission_when_process_budget_rejects(bounded_owner):
+    owner, tasks, _paths, _writes, exclusive = bounded_owner
+
+    def spawn(*_args):
+        raise ProcessBudgetExceeded(ProcessBudgetSnapshot(limit=1, active=1, rejected=1))
+
+    with pytest.raises(ProcessBudgetExceeded):
+        owner.run(spawn)
+    assert not exclusive and owner.release_after_confirmed_exit()
+    with sqlite3.connect(tasks.as_uri() + "?mode=ro", uri=True) as db:
+        assert db.execute("SELECT state FROM tasks").fetchall() == [("DISPATCH_CLAIMED",)]
+    db.close()
 
 
 @pytest.mark.parametrize("failure", ["overflow", "indeterminate-exit"])

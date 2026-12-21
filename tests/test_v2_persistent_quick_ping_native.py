@@ -8,6 +8,7 @@ from time import monotonic
 import pytest
 
 from netconsole.application.rail_transit import v2_persistent_quick_ping_native as native
+from netconsole.services.job_center.local_process_adapter import ProcessBudget, ProcessBudgetExceeded
 
 
 class _Child:
@@ -49,6 +50,8 @@ def test_pinned_one_shot_uses_count_and_preserves_every_combined_record(monkeypa
     exe = Path("/isolated/package/fping.exe")
     child = _Child(b"".join(lines))
     released = []
+    budget = ProcessBudget(limit=1)
+    monkeypatch.setattr(native, "default_process_budget", lambda: budget)
     monkeypatch.setenv("NETCONSOLE_FPING_HEARTBEAT", "1")
 
     def pin_tools(stack):
@@ -69,6 +72,20 @@ def test_pinned_one_shot_uses_count_and_preserves_every_combined_record(monkeypa
     assert registry == {child} and not released and child.poll() is None
     assert owner.finish() == 0 and not child.stopped and child.waits
     assert not registry and released == [True] and child.stdout.closed
+    assert budget.snapshot().active == 0
+
+
+def test_native_child_rejects_when_global_process_budget_is_full(monkeypatch):
+    budget = ProcessBudget(limit=1)
+    lease = budget.reserve()
+    monkeypatch.setattr(native, "default_process_budget", lambda: budget)
+    monkeypatch.setattr(native, "_pin_tools", lambda *_: pytest.fail("budget admission must precede tool pinning"))
+    try:
+        with pytest.raises(ProcessBudgetExceeded, match="全局 Worker 进程预算已满"):
+            native._spawn_loopback("127.0.0.1", 4, 5.0)
+    finally:
+        lease.release()
+    assert budget.snapshot().rejected == 1 and budget.snapshot().active == 0
 
 
 @pytest.mark.parametrize("target,slots", [("192.0.2.1", 4), ("127.0.0.1", 3)])
@@ -84,7 +101,7 @@ def test_abnormal_finite_child_never_reports_wait0(monkeypatch, registry, reason
     child = _Child(raw, 1 if reason == "nonzero" else 0)
     deadline = monotonic() + (0 if reason == "timeout" else 2)
     tools = ExitStack()
-    adapter = native._FiniteNativeChild(child, tools, deadline)
+    adapter = native._FiniteNativeChild(child, tools, deadline, ProcessBudget(limit=1).reserve())
     if reason == "nonzero":
         assert [item[0] for item in adapter.records()] == [b"line\n"]
         assert adapter.finish() == 1 and not child.stopped

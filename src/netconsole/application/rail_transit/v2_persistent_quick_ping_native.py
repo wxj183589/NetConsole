@@ -19,6 +19,7 @@ from netconsole.core.ping.fping_v5_runner import FPING_OUTPUT_LIMIT, _stop_proce
 from netconsole.core.shutdown_manager import shutdown_manager
 from netconsole.core.test_storage import safe_path
 from netconsole.storage.v2_windows_capture_probe import _Win32
+from netconsole.services.job_center.local_process_adapter import default_process_budget
 
 _LOOPBACK = "127.0.0.1"
 _TIMEOUT_MS = 100
@@ -53,8 +54,9 @@ def _pin_tools(stack: ExitStack) -> Path:
 
 
 class _FiniteNativeChild:
-    def __init__(self, process, tools: ExitStack, deadline: float):
+    def __init__(self, process, tools: ExitStack, deadline: float, budget_lease):
         self._process, self._tools, self._deadline = process, tools, deadline
+        self._budget_lease = budget_lease
         self._pending: Queue = Queue(maxsize=1)
         self._stop = Event()
         self._eof = self._registered = False
@@ -140,12 +142,15 @@ class _FiniteNativeChild:
             shutdown_manager.unregister_process(self._process)
         self._tools.close()
         self._status = status if natural else -1
+        self._budget_lease.release()
+        self._budget_lease = None
         return self._status
 
 
 def _spawn_loopback(target: str, count: int, elapsed: float) -> _FiniteNativeChild:
     if target != _LOOPBACK or not 4 <= count <= 8 or not 0 < elapsed <= 5:
         raise ValueError("finite native trial requires explicit Raw capacity for data and summary")
+    budget_lease = default_process_budget().reserve()
     tools = ExitStack()
     try:
         exe = _pin_tools(tools)
@@ -158,8 +163,9 @@ def _spawn_loopback(target: str, count: int, elapsed: float) -> _FiniteNativeChi
         )
     except BaseException:
         tools.close()
+        budget_lease.release()
         raise
-    return _FiniteNativeChild(process, tools, deadline)
+    return _FiniteNativeChild(process, tools, deadline, budget_lease)
 
 
 class WindowsDetachedQuickPingTrial:
