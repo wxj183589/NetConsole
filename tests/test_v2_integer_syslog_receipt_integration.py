@@ -3,6 +3,7 @@ from __future__ import annotations
 from contextlib import closing, contextmanager
 import base64
 import hashlib
+import json
 from pathlib import Path
 import socket
 import sqlite3
@@ -73,8 +74,10 @@ def _wait_for(predicate, timeout: float = 3.0) -> None:
     assert predicate()
 
 
-def _new_ingress(store, published, events=None):
+def _new_ingress(store, published, events=None, projector=None):
     def publish(envelope, receipt):
+        if projector is not None:
+            projector(envelope, receipt)
         published.append((envelope, receipt))
         if events is not None:
             events.append("publish")
@@ -163,7 +166,7 @@ def test_dual_listener_uses_actual_integer_raw_receipts_after_fsync(paths, monke
         assert all(type(row[11]) is int and row[11] > 0 for row in rows)
         assert db.execute(
             "SELECT name FROM sqlite_schema WHERE type='table' AND name NOT LIKE 'sqlite_%' ORDER BY name"
-        ).fetchall() == [("integer_syslog_receipt",), ("integer_syslog_segment",)]
+        ).fetchall() == [("integer_syslog_fact",), ("integer_syslog_receipt",), ("integer_syslog_segment",)]
     assert paths[0].read_bytes() == first + second + third
     assert [item[0].payload for item in published] == [first, second, third]
     assert [item[0].transport for item in published] == [
@@ -171,6 +174,97 @@ def test_dual_listener_uses_actual_integer_raw_receipts_after_fsync(paths, monke
         IntegerSyslogTransport.TCP,
         IntegerSyslogTransport.TCP,
     ]
+
+
+def test_native_raw_receipt_precedes_sanctioned_parser_and_facts_projection(paths, monkeypatch):
+    published = []
+    events: list[str] = []
+    actual_payload_fields = receipt_storage._payload_fields
+
+    def observe_parser(payload):
+        events.append("parse")
+        return actual_payload_fields(payload)
+
+    monkeypatch.setattr(receipt_storage, "_payload_fields", observe_parser)
+    with _open_store(paths) as (store, db):
+        actual_append = receipt_storage.append_durable_raw
+
+        def append_and_mark(*args, **kwargs):
+            actual_append(*args, **kwargs)
+            events.append("Raw fsync")
+
+        monkeypatch.setattr(receipt_storage, "append_durable_raw", append_and_mark)
+        db.set_trace_callback(
+            lambda statement: events.append("receipt insert")
+            if statement.startswith("INSERT INTO integer_syslog_receipt")
+            else events.append("fact insert")
+            if statement.startswith("INSERT INTO integer_syslog_fact")
+            else events.append("WAL commit")
+            if statement == "COMMIT"
+            else None
+        )
+        ingress = _new_ingress(store, published, events, store.project)
+        payload = b"<34>1 2026-02-11T05:42:31.125-03:00 fixture-host daemon 111 ID47 - native fact\r\n\x00"
+        address = ingress.start()
+        events.clear()
+        _send_udp(address, payload)
+        _wait_for(lambda: len(published) == 1)
+        assert ingress.stop()
+
+        assert events == [
+            "Raw fsync", "receipt insert", "WAL commit", "parse", "fact insert", "WAL commit", "publish",
+        ], events
+        row = db.execute(
+            "SELECT raw_sha256, parser, version, fact_json FROM integer_syslog_fact WHERE sequence=1"
+        ).fetchone()
+        assert row[:3] == (hashlib.sha256(payload).hexdigest(), "ground.syslog.event.v1", "v1")
+        fact = json.loads(row[3])
+        assert fact["message"] == "native fact"
+        assert fact["reported_hostname"] == "fixture-host"
+        assert fact["reported_app_name"] == "daemon"
+        assert fact["transport"] == "UDP"
+        assert fact["sequence"] == 1
+    assert paths[0].read_bytes() == payload
+
+
+def test_facts_replay_reads_committed_raw_and_is_idempotent_after_reopen(paths):
+    payload = b"<35>1 2026-02-11T05:42:31.125-03:00 replay-host daemon 111 ID47 - replay fact"
+    with _open_store(paths) as (store, _):
+        published = []
+        ingress = _new_ingress(store, published)
+        address = ingress.start()
+        _send_tcp(address, payload, octet_counted=True)
+        _wait_for(lambda: len(published) == 1)
+        assert ingress.stop()
+        assert store._index.execute("SELECT COUNT(*) FROM integer_syslog_fact").fetchone() == (0,)
+
+    raw_before = paths[0].read_bytes()
+    with _open_store(paths) as (store, db):
+        assert store.replay_facts() == 1
+        first = db.execute(
+            "SELECT raw_sha256, parser, version, fact_json FROM integer_syslog_fact WHERE sequence=1"
+        ).fetchone()
+        assert json.loads(first[3])["message"] == "replay fact"
+        assert store.replay_facts() == 0
+        assert db.execute(
+            "SELECT raw_sha256, parser, version, fact_json FROM integer_syslog_fact WHERE sequence=1"
+        ).fetchone() == first
+    assert paths[0].read_bytes() == raw_before
+
+
+def test_parser_rejection_keeps_confirmed_raw_without_fact(paths):
+    published = []
+    payload = b"\xff\x00\r\n"
+    with _open_store(paths) as (store, db):
+        ingress = _new_ingress(store, published, projector=store.project)
+        address = ingress.start()
+        _send_udp(address, payload)
+        _wait_for(lambda: ingress.state is IntegerSyslogIngressState.UNAVAILABLE)
+        assert ingress.stop()
+        assert published == []
+        assert db.execute("SELECT COUNT(*) FROM integer_syslog_receipt").fetchone() == (1,)
+        assert db.execute("SELECT COUNT(*) FROM integer_syslog_fact").fetchone() == (0,)
+    assert paths[0].read_bytes() == payload
 
 
 def test_fsync_failure_never_publishes_or_confirms_integer_syslog_raw(paths, monkeypatch):

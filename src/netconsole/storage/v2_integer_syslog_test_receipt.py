@@ -5,6 +5,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 import hashlib
 import ipaddress
+import json
 import os
 import sqlite3
 import stat
@@ -15,7 +16,9 @@ from netconsole.services.ground_unattended.integer_syslog_ingress import (
     IntegerSyslogDurableReceipt,
     IntegerSyslogEnvelope,
     IntegerSyslogRawAdmission,
+    IntegerSyslogTransport,
 )
+from netconsole.services.v2_syslog_history_replay import PARSER as SYSLOG_PARSER, _payload_fields
 from netconsole.storage.v2_syslog_test_segment import (
     _MAX_COUNT,
     _MAX_PAYLOAD,
@@ -36,6 +39,13 @@ _RECEIPT_SQL = (
     "raw_stream_id INTEGER NOT NULL, source_ip TEXT NOT NULL, source_port INTEGER NOT NULL, "
     "transport TEXT NOT NULL CHECK(transport IN ('UDP','TCP')), received_ns INTEGER NOT NULL) STRICT"
 )
+_FACT_SQL = (
+    "CREATE TABLE IF NOT EXISTS integer_syslog_fact ("
+    "sequence INTEGER PRIMARY KEY, raw_sha256 TEXT NOT NULL, parser TEXT NOT NULL, "
+    "version TEXT NOT NULL, fact_json TEXT NOT NULL, "
+    "FOREIGN KEY(sequence) REFERENCES integer_syslog_receipt(sequence)) STRICT"
+)
+_FACT_VERSION = "v1"
 
 
 class IntegerSyslogTestReceiptStore:
@@ -66,6 +76,7 @@ class IntegerSyslogTestReceiptStore:
         with self._transaction():
             index.execute(_SEGMENT_SQL)
             index.execute(_RECEIPT_SQL)
+            index.execute(_FACT_SQL)
             row = index.execute(
                 "SELECT site_id, run_id, session_id, raw_stream_id FROM integer_syslog_segment WHERE id=1"
             ).fetchone()
@@ -244,6 +255,81 @@ class IntegerSyslogTestReceiptStore:
             self._confirmed_sequence = envelope.sequence
             self._confirmed_end = confirmed_end + len(envelope.payload)
             return self._receipt(envelope, digest)
+
+    def project(self, envelope: IntegerSyslogEnvelope, receipt: IntegerSyslogDurableReceipt) -> bool:
+        """Project one already-confirmed Raw record into the isolated TEST Facts table."""
+        if type(envelope) is not IntegerSyslogEnvelope or type(receipt) is not IntegerSyslogDurableReceipt:
+            raise ValueError("integer Syslog Facts require typed envelope and durable receipt")
+        digest = hashlib.sha256(envelope.payload).hexdigest()
+        expected_receipt = self._receipt(envelope, digest)
+        if receipt != expected_receipt:
+            raise ValueError("integer Syslog Facts receipt does not match the admitted bytes")
+
+        with self._lock:
+            with self._transaction():
+                row = self._index.execute(
+                    "SELECT sequence, offset, size, digest, site_id, run_id, session_id, raw_stream_id, "
+                    "source_ip, source_port, transport, received_ns "
+                    "FROM integer_syslog_receipt WHERE sequence=?",
+                    (envelope.sequence,),
+                ).fetchone()
+                if row is None or not self._matches(row, envelope, digest):
+                    raise ValueError("integer Syslog Facts require a matching durable Raw receipt")
+                prior = self._index.execute(
+                    "SELECT raw_sha256, parser, version, fact_json FROM integer_syslog_fact WHERE sequence=?",
+                    (envelope.sequence,),
+                ).fetchone()
+                if prior is not None:
+                    if prior[:3] != (receipt.raw_sha256, SYSLOG_PARSER, _FACT_VERSION):
+                        raise ValueError("immutable integer Syslog Facts projection conflict")
+                    return False
+                fields = _payload_fields(envelope.payload)
+                fact = {
+                    **fields,
+                    "site_id": envelope.site_id,
+                    "run_id": envelope.run_id,
+                    "session_id": envelope.session_id,
+                    "raw_stream_id": envelope.raw_stream_id,
+                    "sequence": envelope.sequence,
+                    "raw_sha256": receipt.raw_sha256,
+                    "raw_byte_length": receipt.raw_byte_length,
+                    "source_ip": envelope.source_ip,
+                    "source_port": envelope.source_port,
+                    "transport": envelope.transport.value,
+                    "received_ns": envelope.received_ns,
+                }
+                encoded = json.dumps(fact, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                self._index.execute(
+                    "INSERT INTO integer_syslog_fact VALUES (?, ?, ?, ?, ?)",
+                    (envelope.sequence, receipt.raw_sha256, SYSLOG_PARSER, _FACT_VERSION, encoded),
+                )
+                return True
+
+    def replay_facts(self) -> int:
+        """Rebuild only missing Facts from the committed Raw receipt chain."""
+        with self._lock:
+            rows = self._index.execute(
+                "SELECT sequence, offset, size, digest, site_id, run_id, session_id, raw_stream_id, "
+                "source_ip, source_port, transport, received_ns "
+                "FROM integer_syslog_receipt ORDER BY sequence"
+            ).fetchall()
+            projected = 0
+            for row in rows:
+                (
+                    sequence, offset, size, digest, site_id, run_id, session_id,
+                    raw_stream_id, source_ip, source_port, transport, received_ns,
+                ) = row
+                self._raw.seek(offset)
+                payload = self._raw.read(size)
+                if len(payload) != size or hashlib.sha256(payload).hexdigest() != digest:
+                    raise ValueError("integer Syslog Facts replay Raw digest admission failed")
+                envelope = IntegerSyslogEnvelope(
+                    site_id, run_id, session_id, raw_stream_id, sequence, payload,
+                    source_ip, source_port, IntegerSyslogTransport(transport), received_ns,
+                )
+                receipt = self._receipt(envelope, digest)
+                projected += int(self.project(envelope, receipt))
+            return projected
 
     def _matches(self, row: tuple, envelope: IntegerSyslogEnvelope, digest: str) -> bool:
         sequence, offset, size, stored_digest, *scope = row
