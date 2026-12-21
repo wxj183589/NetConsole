@@ -99,8 +99,8 @@ def enrolled(monkeypatch, tmp_path):
     return site, issue
 
 
-def _open(enrollment):
-    return open_v2_persistent_catalog(enrollment, session_token=_TOKEN, launch_id=_LAUNCH)
+def _open(enrollment, **kwargs):
+    return open_v2_persistent_catalog(enrollment, session_token=_TOKEN, launch_id=_LAUNCH, **kwargs)
 
 
 def test_product_catalog_real_authenticated_query_no_writes_or_fallback(enrolled):
@@ -132,6 +132,50 @@ def test_product_catalog_real_authenticated_query_no_writes_or_fallback(enrolled
     assert site.device(1) == (1, "SYNTHETIC ENROLLED CATALOG", False)
     with TestClient(app) as client:
         assert client.get(_PATH, params=q, headers=_HEADERS).status_code == 503
+
+
+def test_quick_ping_product_control_requires_host_approval_and_uses_no_renderer_target(enrolled):
+    _, issue = enrolled
+    enrollment = issue()
+    params = {"site_id": str(_SITE), "launch_id": _LAUNCH}
+    with _open(enrollment) as app, TestClient(app) as client:
+        denied = client.post("/api/v2/integer/quick-ping/start", params=params, headers=_HEADERS)
+        assert denied.status_code == 403 and "approval" in denied.json()["detail"]
+
+    calls = []
+
+    class ApprovedApplication:
+        def run(self):
+            calls.append("run")
+            return 3
+
+        def release_after_confirmed_exit(self):
+            calls.append("release")
+            return True
+
+    def factory(*args):
+        assert not args
+        calls.append("factory")
+        return ApprovedApplication()
+
+    with _open(enrollment, quick_ping_application_factory=factory) as app, TestClient(app) as client:
+        wrong_launch = client.post(
+            "/api/v2/integer/quick-ping/start", params={**params, "launch_id": "b" * 32}, headers=_HEADERS,
+        )
+        assert wrong_launch.status_code == 409 and calls == []
+        response = client.post(
+            "/api/v2/integer/quick-ping/start", params={**params, "target": "192.0.2.10"}, headers=_HEADERS,
+        )
+        assert response.status_code == 200
+        assert response.json()["status"] == "completed" and response.json()["facts"] == 3
+        assert calls == ["factory", "run", "release"]
+
+
+def test_quick_ping_host_factory_rejects_unapproved_input():
+    from netconsole.backend.v2_persistent_quick_ping_control import TrustedQuickPingApplicationFactory
+
+    with pytest.raises(PermissionError, match="approval"):
+        TrustedQuickPingApplicationFactory(object())
 
 
 @pytest.mark.parametrize("changes", [
@@ -389,6 +433,21 @@ def test_managed_catalog_child_real_loopback_admission_and_clean_pipe_shutdown(e
         )
 
     monkeypatch.setattr(child, "read_approved_catalog_receipt", read_enrollment)
+    calls = []
+
+    class ApprovedApplication:
+        def run(self):
+            calls.append("run")
+            return 3
+
+        def release_after_confirmed_exit(self):
+            calls.append("release")
+            return True
+
+    def quick_ping_factory():
+        calls.append("factory")
+        return ApprovedApplication()
+
     payload = {
         "control_directory": str(profile), "control_volume_id": f"{_VOLUME:016x}", "control_file_id": "1" * 32,
         "site_id": str(enrollment.site_id), "profile": "persistent-readonly", "schema": 1,
@@ -398,7 +457,9 @@ def test_managed_catalog_child_real_loopback_admission_and_clean_pipe_shutdown(e
     codes = []
     read_fd, write_fd = os.pipe()
     with os.fdopen(read_fd) as incoming, os.fdopen(write_fd, "w") as parent:
-        thread = Thread(target=lambda: codes.append(child.serve_from_parent(incoming, output)), daemon=True)
+        thread = Thread(target=lambda: codes.append(child.serve_from_parent(
+            incoming, output, quick_ping_application_factory=quick_ping_factory,
+        )), daemon=True)
         thread.start()
         try:
             parent.write(json.dumps(payload) + "\n")
@@ -409,11 +470,11 @@ def test_managed_catalog_child_real_loopback_admission_and_clean_pipe_shutdown(e
             event = json.loads(output.getvalue().splitlines()[0])
             assert event.keys() == {"event", "port"} and event["event"] == "listening"
 
-            def request(path, headers):
+            def request(path, headers, method="GET"):
                 while monotonic() < deadline:
                     connection = HTTPConnection("127.0.0.1", event["port"], timeout=1)
                     try:
-                        connection.request("GET", path, headers=headers)
+                        connection.request(method, path, headers=headers)
                         response = connection.getresponse()
                         return response.status, json.loads(response.read())
                     except ConnectionRefusedError:
@@ -428,6 +489,10 @@ def test_managed_catalog_child_real_loopback_admission_and_clean_pipe_shutdown(e
             assert body["profile"] == "persistent-readonly" and body["launch_id"] == _LAUNCH
             status, body = request(f"{_PATH}?site_id={_SITE}", _HEADERS)
             assert status == 200 and body["items"][0]["name"] == "SYNTHETIC ENROLLED CATALOG"
+            status, body = request(
+                f"/api/v2/integer/quick-ping/start?site_id={_SITE}&launch_id={_LAUNCH}", _HEADERS, "POST",
+            )
+            assert status == 200 and body["facts"] == 3 and calls == ["factory", "run", "release"]
         finally:
             parent.close()  # Parent loss also releases the held scope.
             thread.join(10)

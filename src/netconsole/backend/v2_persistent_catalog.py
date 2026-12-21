@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 import re
 import sqlite3
+from threading import Lock
 
 from fastapi import FastAPI, HTTPException, Query, Response
 
@@ -54,6 +55,7 @@ def _read_catalog[T](operation: Callable[[], T]) -> T:
 @contextmanager
 def open_v2_persistent_catalog(
     enrollment: TrustedV2CatalogEnrollment, *, session_token: str, launch_id: str,
+    quick_ping_application_factory=None,
 ) -> Iterator[FastAPI]:
     """The authenticated backend capability, scoped to the parent-owned lease.
 
@@ -70,6 +72,7 @@ def open_v2_persistent_catalog(
     with open_pinned_catalog_scope(enrollment) as site:
         app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
         app.add_middleware(DesktopSessionMiddleware, token=session_token)
+        quick_ping_lock = Lock()
         binding = {
             "model": "netconsole-v2-integer", "site_id": encode_id(site.site_id),
             "schema_version": 1, "launch_id": launch_id,
@@ -91,6 +94,40 @@ def open_v2_persistent_catalog(
         # Shared with the private owned Desktop save action, never bound to a
         # renderer-supplied path or separate storage scope.
         app.state.capture_static_snapshot = lambda: export_static_catalog(site, site_id=site.site_id)
+
+        @app.post("/api/v2/integer/quick-ping/start")
+        def start_quick_ping(response: Response, site_id: str, launch_id: str) -> dict:
+            """Run only a host-installed, already-approved one-shot application."""
+            scope(site_id, response)
+            if launch_id != binding["launch_id"]:
+                raise HTTPException(409, "persistent V2 launch scope changed", headers=_NO_STORE)
+            if quick_ping_application_factory is None:
+                raise HTTPException(403, "operator Quick Ping approval required", headers=_NO_STORE)
+            with quick_ping_lock:
+                application = None
+                try:
+                    application = quick_ping_application_factory()
+                    run = getattr(application, "run", None)
+                    release = getattr(application, "release_after_confirmed_exit", None)
+                    if not callable(run) or not callable(release):
+                        raise ValueError("invalid trusted Quick Ping host application")
+                    facts = run()
+                    if type(facts) is not int or facts < 1 or not release():
+                        raise RuntimeError("Quick Ping completion was not confirmed")
+                except PermissionError:
+                    raise HTTPException(403, "operator Quick Ping approval required", headers=_NO_STORE) from None
+                except (OSError, RuntimeError, ValueError, sqlite3.DatabaseError):
+                    if application is not None:
+                        try:
+                            if not application.release_after_confirmed_exit():
+                                raise HTTPException(503, "Quick Ping drain is not confirmed", headers=_NO_STORE)
+                        except HTTPException:
+                            raise
+                        except Exception:
+                            raise HTTPException(503, "Quick Ping drain is not confirmed", headers=_NO_STORE) from None
+                    raise HTTPException(503, "Quick Ping execution failed", headers=_NO_STORE) from None
+            response.headers.update(_NO_STORE)
+            return {**binding, "status": "completed", "facts": facts}
 
         @app.get("/api/v2/integer/static-snapshot")
         def static_snapshot(response: Response, site_id: str) -> Response:
