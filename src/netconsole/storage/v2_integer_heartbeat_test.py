@@ -11,6 +11,7 @@ import sqlite3
 import stat
 
 from netconsole.core.ping.fping_v5_models import validate_timed_parser_inputs
+from netconsole.core.ping.fping_v5_parser import parse_fping_v5_json_line
 from netconsole.core.test_storage import safe_path
 from netconsole.repositories.v2_integer_heartbeat_test import (
     HEARTBEAT_TEST_LOOPBACK, HeartbeatClaim, IntegerHeartbeatTestScope, require_heartbeat_test_claim,
@@ -33,7 +34,8 @@ _RECORDS = """CREATE TABLE receipt (
     digest TEXT NOT NULL CHECK(length(digest)=64), host_read_time TEXT NOT NULL,
     timeout_ms INTEGER NOT NULL CHECK(timeout_ms=1000)
 ) STRICT;"""
-_TIMING = {"planned_ns", "send_started_ns", "send_returned_ns", "deadline_ns", "event_ns", "skipped_slots"}
+_TIMING_FIELDS = ("planned_ns", "send_started_ns", "send_returned_ns", "deadline_ns", "event_ns", "skipped_slots")
+_TIMING = frozenset(_TIMING_FIELDS)
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,7 +81,7 @@ def _unique(pairs):
     return values
 
 
-def _probe_sequence(payload: bytes) -> int | None:
+def _probe_record(payload: bytes) -> tuple | None:
     try:
         body = json.loads(payload.decode("utf-8"), object_pairs_hook=_unique)
     except (ValueError, RecursionError):
@@ -102,7 +104,38 @@ def _probe_sequence(payload: bytes) -> int | None:
         rtt = probe.get("rtt")
         if type(rtt) not in (int, float) or not 0 <= rtt <= _TIMEOUT or not isfinite(rtt):
             raise ValueError("native Heartbeat reply RTT is invalid")
-    return probe["seq"]
+    return (probe["seq"], kind, tuple(probe["probe_timing"][key] for key in _TIMING_FIELDS))
+
+
+def _probe_sequence(payload: bytes) -> int | None:
+    record = _probe_record(payload)
+    return record[0] if record else None
+
+
+def project_integer_heartbeat_test_facts(replay: IntegerHeartbeatReplay) -> tuple[tuple, ...]:
+    if type(replay) is not IntegerHeartbeatReplay:
+        raise ValueError("Heartbeat projection requires a closed integer replay")
+    facts = []
+    for receipt in replay.receipts:
+        payload = replay.raw[receipt.offset:receipt.offset + receipt.size]
+        record = _probe_record(payload)
+        if record is None:
+            continue
+        sequence, kind, timing = record
+        sample = parse_fping_v5_json_line(payload.decode("utf-8"), receipt.host_read_time, receipt.timeout_ms)
+        reply = kind == "resp"
+        if (
+            sample is None or sample.target != HEARTBEAT_TEST_LOOPBACK or sample.seq != sequence
+            or sample.ok is not reply or sample.ts != receipt.host_read_time or sample.timeout_ms != receipt.timeout_ms
+        ):
+            raise ValueError("Heartbeat production parser disagrees with the verified native record")
+        facts.append((
+            receipt.sequence, receipt.sha256, receipt.host_read_time, sequence,
+            "REPLY" if reply else "TIMEOUT", sample.rtt_ms, receipt.timeout_ms, *timing,
+        ))
+    if sorted(row[3] for row in facts) != [0, 1, 2]:
+        raise ValueError("Heartbeat History projection requires complete native evidence")
+    return tuple(facts)
 
 
 class IntegerHeartbeatTestWriter:

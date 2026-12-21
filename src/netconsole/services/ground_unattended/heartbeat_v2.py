@@ -35,11 +35,12 @@ from netconsole.core.v2_heartbeat_shard_contract import (
 from netconsole.core.v2_identity_contract import CaptureFormat, ObservationKey, StreamKey, TargetRole
 from netconsole.repositories.v2_integer_foundation import IntegerSite
 from netconsole.repositories.v2_integer_heartbeat_test import (
-    HeartbeatClaim, IntegerHeartbeatTestScope, finish_heartbeat_test_claim,
-    require_heartbeat_test_claim, reserve_heartbeat_test_claim,
+    HeartbeatClaim, IntegerHeartbeatTestScope, finish_heartbeat_test_claim, publish_heartbeat_test_history,
+    read_heartbeat_test_history, require_heartbeat_test_claim, require_heartbeat_test_history, reserve_heartbeat_test_claim,
 )
 from netconsole.storage.v2_integer_heartbeat_test import (
-    IntegerHeartbeatReplay, open_integer_heartbeat_test_raw, verify_heartbeat_test_running_raw,
+    IntegerHeartbeatReplay, open_integer_heartbeat_test_raw, project_integer_heartbeat_test_facts,
+    read_integer_heartbeat_test_raw, verify_heartbeat_test_running_raw,
 )
 from netconsole.storage.v2_collection_file_raw import FileReceiptSink
 from netconsole.storage.v2_heartbeat_timing_witness import TIMED_HEARTBEAT_SELECTOR, commit_witness
@@ -233,7 +234,7 @@ def capture_windows_test_integer_heartbeat(
     stop_event: Event | None = None,
     process_observer: Callable[[subprocess.Popen], None] | None = None,
 ) -> IntegerHeartbeatReplay:
-    """One explicitly admitted integer TEST task; no old UUID artifacts or History writes."""
+    """One explicitly admitted integer TEST task; Raw and History before completion."""
     _require_windows_loopback_runner()
 
     def check_stop() -> None:
@@ -241,6 +242,7 @@ def capture_windows_test_integer_heartbeat(
             raise HeartbeatLoopbackCancelled()
 
     check_stop()
+    require_heartbeat_test_history(site)
     reserve_heartbeat_test_claim(site, scope)
     try:
         check_stop()
@@ -253,6 +255,9 @@ def capture_windows_test_integer_heartbeat(
             check_stop()
             writer.seal()
         replay = verify_heartbeat_test_running_raw(site, scope)
+        facts = project_integer_heartbeat_test_facts(replay)
+        check_stop()
+        publish_heartbeat_test_history(site, scope, facts)
         check_stop()
         finish_heartbeat_test_claim(site, scope, HeartbeatClaim.COMPLETED)
         return replay
@@ -263,6 +268,15 @@ def capture_windows_test_integer_heartbeat(
         except (OSError, RuntimeError, ValueError, SQLiteError) as failure:
             error.add_note(f"Heartbeat TEST terminal write unconfirmed: {type(failure).__name__}")
         raise
+
+
+def read_verified_integer_heartbeat_test_facts(site, scope) -> tuple[tuple, ...]:
+    """Read only completed scope-matching History that still proves its closed Raw."""
+    replay = read_integer_heartbeat_test_raw(site, scope)
+    facts = read_heartbeat_test_history(site, scope)
+    if facts != project_integer_heartbeat_test_facts(replay):
+        raise ValueError("Heartbeat History Facts do not match verified Raw receipts")
+    return facts
 
 
 class HeartbeatRawDrainIncomplete(RuntimeError):
