@@ -36,10 +36,19 @@ const pingArgs = [
   '--integer-quick-ping-role', 'PRIMARY',
 ]
 
+const syslogArgs = [
+  '--integer-syslog-run-id', '23',
+  '--integer-syslog-session-id', '24',
+  '--integer-syslog-stream-id', '25',
+]
+
 describe('actual Electron V2 integer TEST startup consumer', () => {
   it('does nothing without the explicit switch and rejects an unscoped environment', () => {
     expect(readIntegerRuntimeTestStartupArguments([], {})).toBeUndefined()
     expect(readIntegerRuntimeTestStartupArguments(pingArgs, {})).toBeUndefined()
+    expect(readIntegerRuntimeTestStartupArguments(syslogArgs, {})).toBeUndefined()
+    expect(() => readIntegerRuntimeTestStartupArguments([...args, ...syslogArgs.slice(0, -2)], testEnvironment()))
+      .toThrow(/all explicit TEST run/)
     expect(() => readIntegerRuntimeTestStartupArguments([...args, ...pingArgs.slice(0, -2)], testEnvironment()))
       .toThrow(/all explicit TEST/)
     expect(() => readIntegerRuntimeTestStartupArguments([...args, ...pingArgs], testEnvironment(), true))
@@ -91,7 +100,7 @@ describe('actual Electron V2 integer TEST startup consumer', () => {
       pythonExecutable: 'D:\\NetConsole-Workspace\\.venv\\Scripts\\python.exe',
       cwd: 'D:\\NetConsole-Workspace\\NetConsole\\src',
       rendererOrigin: 'http://127.0.0.1:5173',
-      argv: [...args, ...pingArgs],
+      argv: [...args, ...pingArgs, ...syslogArgs],
       environment: testEnvironment(),
       runWindow: async (options) => {
         calls.push(options)
@@ -112,6 +121,8 @@ describe('actual Electron V2 integer TEST startup consumer', () => {
       task_id: 11, session_id: 12, source_id: 13, generation_id: 14, device_id: 15, address_id: 16, role: 'PRIMARY',
     })
     expect(readIntegerRuntimeTestStartupArguments(args, testEnvironment())?.quickPingScope).toBeUndefined()
+    expect(calls[0].syslogScope).toEqual({ run_id: 23, session_id: 24, stream_id: 25 })
+    expect(readIntegerRuntimeTestStartupArguments(args, testEnvironment())?.syslogScope).toBeUndefined()
     expect(calls[0].loggerRoot).toBe(join(WINDOWS_TEST_DATA_ROOT, '_runs', 'g6', 'logger'))
     expect(calls[0].rendererOrigin).toBe('http://127.0.0.1:5173')
     expect(calls[0].sessionToken).toMatch(/^[A-Za-z0-9_-]{43}$/)
