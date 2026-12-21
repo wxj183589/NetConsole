@@ -37,6 +37,7 @@ from netconsole.repositories.v2_integer_foundation import IntegerSite
 from netconsole.repositories.v2_integer_heartbeat_test import (
     HeartbeatClaim, IntegerHeartbeatTestScope, finish_heartbeat_test_claim, publish_heartbeat_test_history,
     read_heartbeat_test_history, require_heartbeat_test_claim, require_heartbeat_test_history, reserve_heartbeat_test_claim,
+    verify_heartbeat_test_running_history,
 )
 from netconsole.storage.v2_integer_heartbeat_test import (
     IntegerHeartbeatReplay, open_integer_heartbeat_test_raw, project_integer_heartbeat_test_facts,
@@ -259,6 +260,12 @@ def capture_windows_test_integer_heartbeat(
         facts = project_integer_heartbeat_test_facts(replay)
         check_stop()
         publish_heartbeat_test_history(site, scope, facts)
+        check_stop()
+        # Reopen both closed stores before committing the terminal Tasks marker.
+        # The stores are separate; public reads must still independently verify both.
+        if verify_heartbeat_test_running_raw(site, scope) != replay:
+            raise ValueError("Closed Heartbeat Raw changed before completion")
+        verify_heartbeat_test_running_history(site, scope, facts)
         check_stop()
         finish_heartbeat_test_claim(site, scope, HeartbeatClaim.COMPLETED)
         return replay

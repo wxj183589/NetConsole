@@ -140,8 +140,18 @@ def publish_heartbeat_test_history(site, scope, records) -> None:
         )
 
 
+def verify_heartbeat_test_running_history(site, scope, expected) -> None:
+    """Internal check of committed History, never a RUNNING data publication."""
+    if _read_heartbeat_test_history(site, scope, HeartbeatClaim.RUNNING) != expected:
+        raise ValueError("Committed Heartbeat History does not match closed Raw")
+
+
 def read_heartbeat_test_history(site, scope) -> tuple[tuple, ...]:
-    require_heartbeat_test_claim(site, scope, HeartbeatClaim.COMPLETED)
+    return _read_heartbeat_test_history(site, scope, HeartbeatClaim.COMPLETED)
+
+
+def _read_heartbeat_test_history(site, scope, state: HeartbeatClaim) -> tuple[tuple, ...]:
+    require_heartbeat_test_claim(site, scope, state)
     with closing(site._open("history")) as db:
         _require_history_feature(db)
         rows = db.execute(
@@ -150,5 +160,5 @@ def read_heartbeat_test_history(site, scope) -> tuple[tuple, ...]:
             (scope.session_id,),
         ).fetchall()
     if len(rows) != 3 or any(row[:6] != _history_scope(scope) for row in rows):
-        raise ValueError("Heartbeat History scope or batch does not match the completed TEST task")
+        raise ValueError("Heartbeat History scope or batch does not match its TEST task")
     return tuple(row[6:] for row in rows)
