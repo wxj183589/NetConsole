@@ -1,12 +1,11 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import { apiErrorDetail } from '../../api/client'
 import { listIntegerCatalogDevices, type IntegerCatalogDevice, type IntegerWireId } from '../../api/v2IntegerCatalog'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
-import { activeSiteContext, refreshSiteContext } from '../../stores/siteContext'
-import { SITE_CONTEXT_CHANGED_EVENT } from '../../workspace/site-switch'
+import { activeSiteContext } from '../../stores/siteContext'
 
 interface IntegerDeviceRow {
   device_id: string
@@ -16,7 +15,10 @@ interface IntegerDeviceRow {
   state: string
 }
 
+const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string }>()
 const rows = ref<IntegerDeviceRow[]>([])
+const nextCursor = ref<IntegerWireId | null>(null)
+const pageSize = 100
 const loading = ref(true)
 const loaded = ref(false)
 const error = ref('')
@@ -49,7 +51,7 @@ function toRow(item: IntegerCatalogDevice): IntegerDeviceRow {
   }
 }
 
-async function load(): Promise<void> {
+async function load(afterId?: IntegerWireId): Promise<void> {
   const generation = ++requestGeneration
   requestController?.abort()
   const controller = new AbortController()
@@ -58,19 +60,25 @@ async function load(): Promise<void> {
   error.value = ''
 
   try {
-    const context = activeSiteContext.value || await refreshSiteContext()
-    const requestedSiteId = String(context?.siteId || '').trim()
-    if (!requestedSiteId) throw new Error('V2 整数运行时未提供局点')
-    const page = await listIntegerCatalogDevices(requestedSiteId, { signal: controller.signal })
+    const requestedSiteId = props.expectedSiteId
+    const requestedLaunchId = props.expectedLaunchId
+    const page = await listIntegerCatalogDevices(requestedSiteId, {
+      limit: pageSize,
+      ...(afterId === undefined ? {} : { afterId }),
+      signal: controller.signal,
+    })
     if (
-      generation !== requestGeneration
-      || controller.signal.aborted
-      || String(activeSiteContext.value?.siteId || requestedSiteId) !== requestedSiteId
-      || String(page.site_id) !== requestedSiteId
+      generation !== requestGeneration || controller.signal.aborted
+      || props.expectedSiteId !== requestedSiteId || props.expectedLaunchId !== requestedLaunchId
     ) return
+    if (String(page.site_id) !== requestedSiteId || page.launch_id !== requestedLaunchId) {
+      throw new Error('设备目录绑定与当前局点不匹配')
+    }
     siteId.value = requestedSiteId
-    siteName.value = context?.displayName || requestedSiteId
+    const context = activeSiteContext.value
+    siteName.value = context?.siteId === requestedSiteId ? context.displayName || requestedSiteId : requestedSiteId
     rows.value = page.items.map(toRow)
+    nextCursor.value = page.has_more ? page.next_cursor : null
     loaded.value = true
   } catch (cause) {
     if (generation !== requestGeneration || controller.signal.aborted) return
@@ -81,23 +89,24 @@ async function load(): Promise<void> {
   }
 }
 
-function handleSiteContextChanged(): void {
+function reset(): void {
   rows.value = []
   loaded.value = false
+  nextCursor.value = null
   siteId.value = ''
   siteName.value = ''
   void load()
 }
 
-onMounted(() => {
-  window.addEventListener(SITE_CONTEXT_CHANGED_EVENT, handleSiteContextChanged)
-  void load()
-})
+function loadNext(): void {
+  if (nextCursor.value !== null) void load(nextCursor.value)
+}
 
+onMounted(reset)
+watch(() => [props.expectedSiteId, props.expectedLaunchId], reset)
 onBeforeUnmount(() => {
   requestGeneration += 1
   requestController?.abort()
-  window.removeEventListener(SITE_CONTEXT_CHANGED_EVENT, handleSiteContextChanged)
 })
 </script>
 
@@ -124,6 +133,10 @@ onBeforeUnmount(() => {
         :show-column-settings="false"
       />
     </div>
+    <div v-if="loaded" class="catalog-pagination">
+      <button type="button" :disabled="loading" @click="reset">返回首页</button>
+      <button v-if="nextCursor !== null" type="button" :disabled="loading" @click="loadNext">下一页</button>
+    </div>
   </section>
 </template>
 
@@ -132,6 +145,7 @@ onBeforeUnmount(() => {
 .heading { display: flex; align-items: center; justify-content: space-between; min-height: 44px; }
 .heading h1 { margin: 0; }
 .site { color: var(--nc-text-muted); font-size: 13px; }
+.catalog-pagination { display: flex; gap: 8px; }
 .table-host { display: flex; flex: 1; min-height: 0; flex-direction: column; }
 .table-host :deep(.nc-data-table) { flex: 1; min-height: 0; }
 </style>

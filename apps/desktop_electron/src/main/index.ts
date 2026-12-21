@@ -366,6 +366,7 @@ async function startDesktop(): Promise<void> {
     const rendererTarget = buildWorkspaceRendererTarget('/', 'integer-test', 'main')
     rememberManagedRendererTarget(integerWindow, rendererTarget)
     const expectedSiteId = String(integerRuntimeStartup.siteId)
+    const expectedLaunchId = integerRuntimeStartup.launchId
     let resolveRendererReady!: () => void
     let rejectRendererReady!: (cause: unknown) => void
     const rendererReady = new Promise<void>((resolve, reject) => {
@@ -429,6 +430,7 @@ async function startDesktop(): Promise<void> {
               getRuntimeInfo: () => runtimeInfo,
             },
             isTrustedSender: (event) => isTrustedRendererSender(event, integerWindow, [...rendererOrigins]),
+            integerTest: { siteId: expectedSiteId, launchId: expectedLaunchId },
             onRendererReady,
             logger,
           })

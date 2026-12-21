@@ -83,6 +83,15 @@ export function validateRuntimeConfig(value: DesktopRuntimeConfig): DesktopRunti
     throw new Error('Electron 本地 API 必须使用动态 127.0.0.1 回环端口')
   }
   if (!TOKEN_RE.test(value.apiToken)) throw new Error('Electron 返回了无效的临时 API 令牌')
+  const scope = value.integerTest
+  if (scope !== undefined) {
+    if (
+      !scope || typeof scope.siteId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(scope.siteId)
+      || BigInt(scope.siteId) > 9_223_372_036_854_775_807n
+      || typeof scope.launchId !== 'string' || !/^[a-f0-9]{32}$/.test(scope.launchId)
+    ) throw new Error('Electron 返回了无效的整数测试局点范围')
+    return { apiBaseUrl: url.origin, apiToken: value.apiToken, integerTest: { siteId: scope.siteId, launchId: scope.launchId } }
+  }
   return { apiBaseUrl: url.origin, apiToken: value.apiToken }
 }
 

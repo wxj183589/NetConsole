@@ -7,7 +7,6 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 const mocks = vi.hoisted(() => ({
   activeSiteContext: { value: { siteId: '1', displayName: 'Site A', revision: 'a' } as null | { siteId: string; displayName: string; revision: string } },
   listIntegerCatalogDevices: vi.fn(),
-  refreshSiteContext: vi.fn(),
 }))
 
 vi.mock('../../api/v2IntegerCatalog', () => ({
@@ -15,7 +14,6 @@ vi.mock('../../api/v2IntegerCatalog', () => ({
 }))
 vi.mock('../../stores/siteContext', () => ({
   activeSiteContext: mocks.activeSiteContext,
-  refreshSiteContext: mocks.refreshSiteContext,
 }))
 
 import V2IntegerDeviceManagementView from './V2IntegerDeviceManagementView.vue'
@@ -37,7 +35,6 @@ function pendingRequest(): { promise: Promise<unknown>; resolve: (value: unknown
 afterEach(() => {
   mocks.activeSiteContext.value = { siteId: '1', displayName: 'Site A', revision: 'a' }
   mocks.listIntegerCatalogDevices.mockReset()
-  mocks.refreshSiteContext.mockReset()
 })
 
 describe('V2 integer device management route', () => {
@@ -47,9 +44,9 @@ describe('V2 integer device management route', () => {
     mocks.listIntegerCatalogDevices
       .mockImplementationOnce(() => first.promise)
       .mockImplementationOnce(() => second.promise)
-    mocks.refreshSiteContext.mockImplementation(async () => mocks.activeSiteContext.value)
 
     const wrapper = mount(V2IntegerDeviceManagementView, {
+      props: { expectedSiteId: '1', expectedLaunchId: 'a'.repeat(32) },
       global: {
         stubs: {
           NcDataTable: tableStub,
@@ -62,11 +59,11 @@ describe('V2 integer device management route', () => {
     await flushPromises()
 
     mocks.activeSiteContext.value = { siteId: '2', displayName: 'Site B', revision: 'b' }
-    window.dispatchEvent(new Event('netconsole:current-site-changed'))
+    await wrapper.setProps({ expectedSiteId: '2', expectedLaunchId: 'b'.repeat(32) })
     await flushPromises()
 
     second.resolve({
-      site_id: 2,
+      site_id: 2, launch_id: 'b'.repeat(32),
       items: [{ device_id: 1, name: 'device-B', kind: 'switch', org_id: null, retired: false }],
       next_cursor: null,
       has_more: false,
@@ -75,7 +72,7 @@ describe('V2 integer device management route', () => {
     expect(wrapper.get('[data-testid="catalog-rows"]').text()).toContain('device-B')
 
     first.resolve({
-      site_id: 1,
+      site_id: 1, launch_id: 'a'.repeat(32),
       items: [{ device_id: 1, name: 'device-A', kind: 'switch', org_id: null, retired: false }],
       next_cursor: null,
       has_more: false,
@@ -83,7 +80,39 @@ describe('V2 integer device management route', () => {
     await flushPromises()
     expect(wrapper.get('[data-testid="catalog-rows"]').text()).toContain('device-B')
     expect(wrapper.get('[data-testid="catalog-rows"]').text()).not.toContain('device-A')
-    expect(mocks.listIntegerCatalogDevices).toHaveBeenNthCalledWith(1, '1', { signal: expect.any(AbortSignal) })
-    expect(mocks.listIntegerCatalogDevices).toHaveBeenNthCalledWith(2, '2', { signal: expect.any(AbortSignal) })
+    expect(mocks.listIntegerCatalogDevices).toHaveBeenNthCalledWith(1, '1', { limit: 100, signal: expect.any(AbortSignal) })
+    expect(mocks.listIntegerCatalogDevices).toHaveBeenNthCalledWith(2, '2', { limit: 100, signal: expect.any(AbortSignal) })
+    wrapper.unmount()
+  })
+
+  it('preserves adjacent unsafe integer IDs and forwards the exact pagination cursor', async () => {
+    const launch_id = 'a'.repeat(32)
+    const site_id = 1
+    const entry = (device_id: string, name: string) => ({ device_id, name, kind: 'switch', org_id: null, retired: false })
+    mocks.listIntegerCatalogDevices
+      .mockResolvedValueOnce({
+        site_id, launch_id, items: [entry('9007199254740992', 'device-first')],
+        next_cursor: '9007199254740992', has_more: true,
+      })
+      .mockResolvedValueOnce({
+        site_id, launch_id, items: [entry('9007199254740993', 'device-second')],
+        next_cursor: null, has_more: false,
+      })
+    const wrapper = mount(V2IntegerDeviceManagementView, {
+      props: { expectedSiteId: '1', expectedLaunchId: launch_id },
+      global: { stubs: { NcDataTable: tableStub, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
+    })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="catalog-rows"]').text()).toContain('device-first')
+    const next = wrapper.findAll('button').find((button) => button.text() === '下一页')
+    expect(next).toBeDefined()
+    await next!.trigger('click')
+    await flushPromises()
+    expect(mocks.listIntegerCatalogDevices).toHaveBeenNthCalledWith(2, '1', {
+      afterId: '9007199254740992', limit: 100, signal: expect.any(AbortSignal),
+    })
+    expect(wrapper.get('[data-testid="catalog-rows"]').text()).toContain('device-second')
+    expect(wrapper.get('[data-testid="catalog-rows"]').text()).not.toContain('device-first')
+    wrapper.unmount()
   })
 })

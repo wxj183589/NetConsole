@@ -4,6 +4,7 @@ import queue
 import subprocess
 import sys
 import threading
+from contextlib import closing
 from http.client import HTTPConnection
 from time import monotonic, sleep
 
@@ -20,8 +21,8 @@ PROGRAM = [sys.executable, "-m", "netconsole.backend.electron_runtime",
            "--dev-mode", "--v2-integer-runtime", "--host", "127.0.0.1", "--port", "0"]
 
 
-@pytest.fixture
-def integer_scope(monkeypatch, tmp_path):
+@pytest.fixture(params=(7001, JSON_MAX_SAFE_ID + 1))
+def integer_scope(monkeypatch, tmp_path, request):
     monkeypatch.setenv("NETCONSOLE_PROJECT_ROOT", str(tmp_path / "checkout"))
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
     monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
@@ -37,8 +38,13 @@ def integer_scope(monkeypatch, tmp_path):
     log_root = isolated_base() / "_runs" / "electron-integer" / "logger"
     log_root.mkdir()
     monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(log_root))
-    site = initialize_integer_site(run, JSON_MAX_SAFE_ID + 1)
+    site = initialize_integer_site(run, request.param)
     site.register_device("source-only device")
+    with closing(site._open("static", writable=True)) as db, db:
+        db.executemany(
+            "INSERT INTO devices(device_id,name,kind) VALUES (?,?,'other')",
+            ((JSON_MAX_SAFE_ID + 1, "adjacent A"), (JSON_MAX_SAFE_ID + 2, "adjacent B")),
+        )
     return site, {"root": str(run), "site_id": encode_id(site.site_id), "launch_id": LAUNCH_ID}
 
 
@@ -139,7 +145,7 @@ def test_real_integer_child_admission_reads_static_and_shuts_down(integer_scope)
             )
             assert catalog[:2] == (200, "no-store")
             assert json.loads(catalog[2]) == {
-                "site_id": scope["site_id"],
+                **binding,
                 "items": [{
                     "device_id": 1,
                     "name": "source-only device",
@@ -147,10 +153,20 @@ def test_real_integer_child_admission_reads_static_and_shuts_down(integer_scope)
                     "org_id": None,
                     "retired": False,
                 }],
-                "next_cursor": None,
-                "has_more": False,
+                "next_cursor": 1,
+                "has_more": True,
             }
+            catalog_route = f"{prefix}/catalog/devices?site_id={scope['site_id']}&limit=1&after_id="
+            next_page = json.loads(request(port, f"{catalog_route}1")[2])
+            assert next_page["items"][0]["device_id"] == "9007199254740992"
+            assert next_page["next_cursor"] == "9007199254740992"
+            last_page = json.loads(request(port, f"{catalog_route}{next_page['next_cursor']}")[2])
+            assert last_page["items"][0]["device_id"] == "9007199254740993"
+            assert last_page["next_cursor"] is None and not last_page["has_more"]
+            assert request(port, f"{prefix}/catalog/devices")[0] == 422
             assert request(port, f"{prefix}/catalog/devices?site_id=1")[0] == 409
+            for invalid in ("01", "9223372036854775808", "9" * 5000):
+                assert request(port, f"{prefix}/catalog/devices?site_id={scope['site_id']}&after_id={invalid}")[0] == 400
             assert request(port, f"{prefix}/catalog/devices?site_id={scope['site_id']}", "")[0] == 401
             assert request(port, f"{prefix}/static-snapshot", method="POST")[0] == 405
             assert request(port, f"{prefix}/static-snapshot") == (

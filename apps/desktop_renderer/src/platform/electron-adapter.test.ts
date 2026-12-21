@@ -1,9 +1,9 @@
 import { describe, expect, it, vi } from 'vitest'
 
-import type { NetConsoleDesktopBridge } from '../../../desktop_electron/src/shared/bridge'
+import type { DesktopRuntimeConfig, NetConsoleDesktopBridge } from '../../../desktop_electron/src/shared/bridge'
 import { createElectronAdapter } from './electron-adapter'
 
-function bridge(runtime = {
+function bridge(runtime: DesktopRuntimeConfig = {
   apiBaseUrl: 'http://127.0.0.1:43123',
   apiToken: 'electron-test-token-abcdefghijklmnopqrstuvwxyz',
 }): NetConsoleDesktopBridge {
@@ -97,6 +97,23 @@ describe('Electron platform adapter', () => {
     { apiBaseUrl: 'http://127.0.0.1:43123/path', apiToken: 'electron-test-token-abcdefghijklmnopqrstuvwxyz' },
     { apiBaseUrl: 'http://127.0.0.1:43123', apiToken: 'short' },
   ])('rejects unsafe runtime config %#', async (runtime) => {
+    await expect(createElectronAdapter(bridge(runtime)).getRuntimeConfig()).rejects.toThrow()
+  })
+})
+
+describe('Electron integer TEST scope', () => {
+  const config = {
+    apiBaseUrl: 'http://127.0.0.1:43123',
+    apiToken: 'electron-test-token-abcdefghijklmnopqrstuvwxyz',
+  }
+
+  it('preserves both canonical site and launch IDs from the native bridge', async () => {
+    const runtime = { ...config, integerTest: { siteId: '9007199254740993', launchId: 'a'.repeat(32) } }
+    await expect(createElectronAdapter(bridge(runtime)).getRuntimeConfig()).resolves.toEqual(runtime)
+  })
+
+  it.each(['01', '9223372036854775808', '９'])('rejects an invalid integer site ID %s', async (siteId) => {
+    const runtime = { ...config, integerTest: { siteId, launchId: 'a'.repeat(32) } }
     await expect(createElectronAdapter(bridge(runtime)).getRuntimeConfig()).rejects.toThrow()
   })
 })

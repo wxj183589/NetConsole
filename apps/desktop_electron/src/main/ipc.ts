@@ -143,6 +143,7 @@ export interface DesktopIpcDependencies {
   backend: BackendLike
   pathRegistry?: GrantedPathRegistry
   isTrustedSender: (event: IpcEventLike) => boolean
+  integerTest?: DesktopRuntimeConfig['integerTest']
   onRendererReady?: (report: RendererHostReport, window: unknown) => void
   onRendererWorkload?: (report: RendererWorkloadReport, window: unknown) => void
   getRendererRecoveryState?: (window: unknown) => RendererRecoveryState | null
@@ -283,7 +284,10 @@ export function registerDesktopIpc(
     DESKTOP_IPC.getRuntimeConfig,
     trusted((): DesktopRuntimeConfig => {
       const runtime = dependencies.backend.getRuntimeInfo()
-      return { apiBaseUrl: runtime.baseUrl, apiToken: runtime.apiToken }
+      return {
+        apiBaseUrl: runtime.baseUrl, apiToken: runtime.apiToken,
+        ...(dependencies.integerTest ? { integerTest: { ...dependencies.integerTest } } : {}),
+      }
     }),
   )
   dependencies.ipcMain.handle(

@@ -15,6 +15,7 @@ export interface BackendStatus {
 export interface DesktopRuntimeConfig {
   apiBaseUrl: string
   apiToken: string
+  integerTest?: { siteId: string; launchId: string }
 }
 
 export interface FileFilter {

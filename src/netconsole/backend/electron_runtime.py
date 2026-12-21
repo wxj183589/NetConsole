@@ -435,9 +435,17 @@ def _build_integer_runtime(
             return Response(status_code=503, headers={"Cache-Control": "no-store"})
         return Response(payload, media_type="application/json", headers={"Cache-Control": "no-store"})
 
-    def require_catalog_site(site_id: str | None) -> None:
-        if site_id is not None and site_id != binding["site_id"]:
+    def require_catalog_site(site_id: str) -> None:
+        if site_id != str(binding["site_id"]):
             raise HTTPException(status_code=409, detail="integer catalog site scope changed")
+
+    def require_catalog_id(value: str) -> int:
+        if re.fullmatch(r"[1-9][0-9]{0,18}", value) is None:
+            raise HTTPException(status_code=400, detail="expected a canonical positive integer")
+        try:
+            return require_id(int(value))
+        except ValueError as exc:
+            raise HTTPException(status_code=400, detail="ID is outside SQLite integer range") from exc
 
     def wire_page(page) -> dict:
         def wire_item(item) -> dict:
@@ -458,22 +466,15 @@ def _build_integer_runtime(
     @app.get("/api/v2/integer/catalog/devices")
     def list_integer_devices(
         response: Response,
-        site_id: str | None = None,
+        site_id: str,
         after_id: str | None = None,
         limit: int = Query(100, ge=1, le=500),
     ) -> dict:
         response.headers["Cache-Control"] = "no-store"
         require_catalog_site(site_id)
-        cursor = None
-        if after_id is not None:
-            if not re.fullmatch(r"[1-9][0-9]*", after_id) or str(int(after_id)) != after_id:
-                raise HTTPException(status_code=400, detail="after_id must be a canonical positive integer")
-            try:
-                cursor = require_id(int(after_id))
-            except ValueError as exc:
-                raise HTTPException(status_code=400, detail="after_id is outside SQLite integer range") from exc
+        cursor = None if after_id is None else require_catalog_id(after_id)
         page = IntegerCatalog(site).list_devices(after_id=cursor, limit=limit)
-        return {"site_id": binding["site_id"], **wire_page(page)}
+        return {**binding, **wire_page(page)}
 
     return app
 

@@ -19,6 +19,7 @@ export interface IntegerCatalogDevice {
 }
 
 export interface IntegerCatalogDevicePage {
+  launch_id: string
   site_id: IntegerWireId
   items: IntegerCatalogDevice[]
   next_cursor: IntegerWireId | null
