@@ -50,7 +50,7 @@ class PersistentQuickPingRawReceipt:
     receipt_sha256: str
 
 
-def _publish_pair(root, slot: TrustedQuickPingRawSlot, directory, payload: bytes, receipt: bytes) -> None:
+def _publish_pair(root, slot: TrustedQuickPingRawSlot, directory, payload: bytes | None, receipt: bytes | None) -> None:
     with ExitStack() as held:
         def pin(path, stack, *, directory=False, write=False) -> tuple[int, str]:
             handle, identity = root.api.open_checked(
@@ -82,6 +82,10 @@ def _publish_pair(root, slot: TrustedQuickPingRawSlot, directory, payload: bytes
                     raise ValueError("Quick Ping Raw files differ from approved identities")
                 if root.api.snapshot_length(raw_handle, 1) != 0 or root.api.snapshot_length(receipt_handle, 1) != 0:
                     raise ValueError("Quick Ping Raw slot is occupied or incomplete; preserve evidence")
+                if payload is None:
+                    return
+                if receipt is None:
+                    raise ValueError("Quick Ping Raw payload requires a receipt body")
                 _write_marker_handle(raw_handle, payload)
 
             # Reopen the exact flushed raw file before publishing the receipt.
@@ -109,6 +113,22 @@ def persist_quick_ping_raw(
     repaired or overwritten. Receipt success qualifies this slot only; it is
     not a capture-seal, process, drain, power-loss or Facts guarantee.
     """
+    receipt, result = _timed_receipt(slot, claim, payload, received_at, timeout_ms)
+    scope = slot.start.scope
+    enrollment = scope.reservation.enrollment
+    with _reserve_persistent_v2_collector(scope.reservation, approved_tasks_file_id=scope.tasks_file_id) as site:
+        _require_claimed_raw_scope(site, claim)
+        with pin_persistent_windows_root(enrollment.root) as root:
+            if (root.volume_id, root.file_id) != (enrollment.approved_root_volume_id, enrollment.approved_root_file_id):
+                raise ValueError("Quick Ping Raw root differs from approved enrollment")
+            _publish_pair(root, slot, site.directory, payload, receipt)
+    return result
+
+
+def _timed_receipt(
+    slot: TrustedQuickPingRawSlot, claim: ClaimedQuickPingDispatch,
+    payload: bytes, received_at: str, timeout_ms: int,
+) -> tuple[bytes, PersistentQuickPingRawReceipt]:
     if (
         type(slot) is not TrustedQuickPingRawSlot or type(claim) is not ClaimedQuickPingDispatch
         or claim.admitted != slot.start.approved_admission or claim.approved_target != slot.start.scope.approved_request
@@ -124,12 +144,6 @@ def persist_quick_ping_raw(
         "address": claim.address, "size": len(payload), "raw_sha256": raw_digest,
         "received_at": received_at, "timeout_ms": timeout_ms,
     }, sort_keys=True, separators=(",", ":")).encode("ascii")
-    scope = slot.start.scope
-    enrollment = scope.reservation.enrollment
-    with _reserve_persistent_v2_collector(scope.reservation, approved_tasks_file_id=scope.tasks_file_id) as site:
-        _require_claimed_raw_scope(site, claim)
-        with pin_persistent_windows_root(enrollment.root) as root:
-            if (root.volume_id, root.file_id) != (enrollment.approved_root_volume_id, enrollment.approved_root_file_id):
-                raise ValueError("Quick Ping Raw root differs from approved enrollment")
-            _publish_pair(root, slot, site.directory, payload, receipt)
-    return PersistentQuickPingRawReceipt(slot.sequence, len(payload), raw_digest, sha256(receipt).hexdigest())
+    return receipt, PersistentQuickPingRawReceipt(
+        slot.sequence, len(payload), raw_digest, sha256(receipt).hexdigest(),
+    )

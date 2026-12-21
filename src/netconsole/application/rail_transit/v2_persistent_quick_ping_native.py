@@ -1,0 +1,188 @@
+"""Optional detached Windows loopback qualification; no product caller."""
+
+from contextlib import ExitStack
+from datetime import datetime
+from hashlib import sha256
+import os
+from pathlib import Path
+from queue import Empty, Full, Queue
+import subprocess
+from threading import Event, Thread
+from time import monotonic
+
+from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import TrustedQuickPingDispatchApproval
+from netconsole.application.rail_transit.v2_persistent_quick_ping_raw import TrustedQuickPingRawSlot
+from netconsole.application.rail_transit.v2_persistent_quick_ping_runner import (
+    BoundedQuickPingRawRun, _BoundedQuickPingOwner,
+)
+from netconsole.core.ping.fping_v5_runner import FPING_OUTPUT_LIMIT, _stop_process, resolve_fping_v5_paths
+from netconsole.core.shutdown_manager import shutdown_manager
+from netconsole.core.test_storage import safe_path
+from netconsole.storage.v2_windows_capture_probe import _Win32
+
+_LOOPBACK = "127.0.0.1"
+_TIMEOUT_MS = 100
+_PINNED_FILES = {
+    "fping.exe": "1d9758eb14e99123f5217020cbc19d8ecfd18a5a8afcd727e9b310c6edd53c1e",
+    "cygwin1.dll": "d5562774ec1475bd1dab84c5249b273e60cc53e6aa968981414a4d6a3f8e2bfd",
+}
+_TOOL_DIR = Path(__file__).resolve().parents[4] / "resources" / "tools" / "windows-x64" / "fping"
+_EOF = object()
+
+
+def _loopback_command(exe: Path, target: str) -> list[str]:
+    if target != _LOOPBACK or exe.name != "fping.exe":
+        raise ValueError("finite trial is restricted to bundled fping and IPv4 loopback")
+    return [str(exe), "-J", "-b", "64", "-c", "3", "-p", "100", "-t", str(_TIMEOUT_MS), _LOOPBACK]
+
+
+def _pin_tools(stack: ExitStack) -> Path:
+    paths = resolve_fping_v5_paths(fping_path=_TOOL_DIR / "fping.exe")
+    api = _Win32()
+    for path in (paths.fping_path, paths.cygwin_dll_path):
+        expected = _TOOL_DIR / path.name
+        if path != expected or safe_path(expected) != expected:
+            raise ValueError("bundled fping escaped the pinned distribution")
+        handle, _ = api.open_checked(path, stack, directory=False, snapshot_reader=True)
+        digest = sha256()
+        for part in api.snapshot_chunks(handle, api.snapshot_length(handle, 32 * 1024 * 1024)):
+            digest.update(part)
+        if digest.hexdigest() != _PINNED_FILES[path.name]:
+            raise ValueError("bundled fping resource digest mismatch")
+    return paths.fping_path
+
+
+class _FiniteNativeChild:
+    def __init__(self, process, tools: ExitStack, deadline: float):
+        self._process, self._tools, self._deadline = process, tools, deadline
+        self._pending: Queue = Queue(maxsize=1)
+        self._stop = Event()
+        self._eof = self._registered = False
+        self._reader: Thread | None = None
+        self._status: int | None = None
+
+    def _send(self, value):
+        while not self._stop.is_set():
+            try:
+                self._pending.put(value, timeout=0.05)
+                return
+            except Full:
+                continue
+
+    def _pump(self):
+        try:
+            stream = self._process.stdout
+            if stream is None:
+                raise RuntimeError("fping combined output unavailable")
+            while not self._stop.is_set():
+                data = stream.readline(FPING_OUTPUT_LIMIT + 1)
+                if not data:
+                    self._send(_EOF)
+                    return
+                if type(data) is not bytes or len(data) > FPING_OUTPUT_LIMIT:
+                    raise ValueError("fping Raw line exceeds approved limit")
+                self._send((data, datetime.now().astimezone().isoformat(timespec="milliseconds"), _TIMEOUT_MS))
+        except Exception as error:
+            self._send(error)
+
+    def records(self):
+        shutdown_manager.register_process(self._process, "fping", kind="internal_tool", shutdown_policy="terminate")
+        self._registered = True
+        self._reader = Thread(target=self._pump, name="fping-finite-raw-reader", daemon=True)
+        self._reader.start()
+        while True:
+            left = self._deadline - monotonic()
+            if left <= 0:
+                raise TimeoutError("finite fping did not reach EOF by deadline")
+            try:
+                item = self._pending.get(timeout=left)
+            except Empty:
+                raise TimeoutError("finite fping did not reach EOF by deadline") from None
+            if item is _EOF:
+                self._eof = True
+                return
+            if isinstance(item, Exception):
+                raise item
+            yield item
+
+    def finish(self) -> int | None:
+        if self._status is not None:
+            return self._status
+        natural = self._eof
+        try:
+            if natural and self._process.poll() is None:
+                left = self._deadline - monotonic()
+                if left <= 0:
+                    natural = False
+                else:
+                    try:
+                        self._process.wait(timeout=left)
+                    except subprocess.TimeoutExpired:
+                        natural = False
+            if not natural:
+                self._stop.set()
+                _stop_process(self._process)
+        except Exception:
+            if self._process.poll() is None:
+                return None
+            natural = False
+        status = self._process.poll()
+        if status is None:
+            return None
+        self._stop.set()
+        if self._reader is not None and self._reader.ident is not None:
+            self._reader.join(timeout=0.5)
+            if self._reader.is_alive():
+                return None
+        if self._process.stdout is not None:
+            self._process.stdout.close()
+        if self._registered:
+            shutdown_manager.unregister_process(self._process)
+        self._tools.close()
+        self._status = status if natural else -1
+        return self._status
+
+
+def _spawn_loopback(target: str, count: int, elapsed: float) -> _FiniteNativeChild:
+    if target != _LOOPBACK or not 4 <= count <= 8 or not 0 < elapsed <= 5:
+        raise ValueError("finite native trial requires explicit Raw capacity for data and summary")
+    tools = ExitStack()
+    try:
+        exe = _pin_tools(tools)
+        deadline = monotonic() + elapsed
+        process = subprocess.Popen(
+            _loopback_command(exe, target), cwd=exe.parent, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=False,
+            env={k: v for k, v in os.environ.items() if k.upper() != "NETCONSOLE_FPING_HEARTBEAT"},
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+        )
+    except BaseException:
+        tools.close()
+        raise
+    return _FiniteNativeChild(process, tools, deadline)
+
+
+class WindowsDetachedQuickPingTrial:
+    """Host-owned qualification only; detached ROG Workspace/temp, never default."""
+
+    def __init__(
+        self, approval: TrustedQuickPingDispatchApproval, slots: tuple[TrustedQuickPingRawSlot, ...],
+    ):
+        if type(approval) is not TrustedQuickPingDispatchApproval or approval.approved_address != _LOOPBACK:
+            raise ValueError("finite native trial requires explicit IPv4 loopback approval")
+        root = approval.scope.reservation.enrollment.root
+        names = tuple(part.casefold() for part in root.parts)
+        if (
+            os.name != "nt" or len(names) < 5 or names[1:4] != ("study", "netconsole-workspace", "temp")
+            or names[0] != "d:\\"
+            or set(names) & {"netconsoledata", "netconsoledata-dev", "netconsoledata-dev-v2"}
+            or type(slots) is not tuple or not 4 <= len(slots) <= 8
+        ):
+            raise ValueError("finite native trial requires detached Workspace/temp and complete slot allocation")
+        self._owner = _BoundedQuickPingOwner(approval, slots)
+
+    def run(self) -> BoundedQuickPingRawRun:
+        return self._owner.run(_spawn_loopback)
+
+    def release_after_confirmed_exit(self) -> bool:
+        return self._owner.release_after_confirmed_exit()
