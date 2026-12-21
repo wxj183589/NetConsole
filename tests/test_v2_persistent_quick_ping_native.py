@@ -1,0 +1,95 @@
+"""Finite opt-in fping adapter tests use an injected binary child, never a network."""
+
+from contextlib import ExitStack
+from io import BytesIO
+from pathlib import Path
+from time import monotonic
+
+import pytest
+
+from netconsole.application.rail_transit import v2_persistent_quick_ping_native as native
+
+
+class _Child:
+    def __init__(self, raw: bytes, natural_status: int = 0):
+        self.stdout = BytesIO(raw)
+        self.status = None
+        self.natural_status = natural_status
+        self.stopped = False
+        self.waits = []
+
+    def poll(self):
+        return self.status
+
+    def wait(self, timeout):
+        assert timeout > 0
+        self.waits.append(timeout)
+        self.status = self.natural_status
+        return self.status
+
+    def terminate(self):
+        self.stopped = True
+        self.natural_status = -1
+
+
+@pytest.fixture
+def registry(monkeypatch):
+    active = set()
+    monkeypatch.setattr(native.shutdown_manager, "register_process", lambda process, *_a, **_k: active.add(process))
+    monkeypatch.setattr(native.shutdown_manager, "unregister_process", active.remove)
+    return active
+
+
+def test_pinned_one_shot_uses_count_and_preserves_every_combined_record(monkeypatch, registry):
+    lines = (
+        b'{"type":"resp","seq":0}\n', b'{"type":"resp","seq":1}\n',
+        b'diagnostic opaque \xff\r\n',
+        b'{"type":"resp","seq":2}\n', b'{"type":"summary","xmt":3,"rcv":3}\n',
+    )
+    exe = Path("/isolated/package/fping.exe")
+    child = _Child(b"".join(lines))
+    released = []
+    monkeypatch.setenv("NETCONSOLE_FPING_HEARTBEAT", "1")
+
+    def pin_tools(stack):
+        stack.callback(released.append, True)
+        return exe
+
+    def popen(command, **kwargs):
+        assert command == [str(exe), "-J", "-b", "64", "-c", "3", "-p", "100", "-t", "100", "127.0.0.1"]
+        assert kwargs["stderr"] == native.subprocess.STDOUT
+        assert kwargs["stdout"] == native.subprocess.PIPE and not kwargs["text"]
+        assert "NETCONSOLE_FPING_HEARTBEAT" not in kwargs["env"]
+        return child
+
+    monkeypatch.setattr(native, "_pin_tools", pin_tools)
+    monkeypatch.setattr(native.subprocess, "Popen", popen)
+    owner = native._spawn_loopback("127.0.0.1", 5, 5.0)
+    assert tuple(raw for raw, _stamp, timeout in owner.records() if timeout == 100) == lines
+    assert registry == {child} and not released and child.poll() is None
+    assert owner.finish() == 0 and not child.stopped and child.waits
+    assert not registry and released == [True] and child.stdout.closed
+
+
+@pytest.mark.parametrize("target,slots", [("192.0.2.1", 4), ("127.0.0.1", 3)])
+def test_unapproved_target_or_capacity_never_reaches_process(monkeypatch, target, slots):
+    monkeypatch.setattr(native, "_pin_tools", lambda *_: pytest.fail("path/preflight called before rejection"))
+    with pytest.raises(ValueError, match="requires explicit"):
+        native._spawn_loopback(target, slots, 5.0)
+
+
+@pytest.mark.parametrize("reason", ["too-large", "timeout", "nonzero"])
+def test_abnormal_finite_child_never_reports_wait0(monkeypatch, registry, reason):
+    raw = b"x" * (native.FPING_OUTPUT_LIMIT + 2) if reason == "too-large" else b"line\n"
+    child = _Child(raw, 1 if reason == "nonzero" else 0)
+    deadline = monotonic() + (0 if reason == "timeout" else 2)
+    tools = ExitStack()
+    adapter = native._FiniteNativeChild(child, tools, deadline)
+    if reason == "nonzero":
+        assert [item[0] for item in adapter.records()] == [b"line\n"]
+        assert adapter.finish() == 1 and not child.stopped
+    else:
+        with pytest.raises(ValueError if reason == "too-large" else TimeoutError):
+            list(adapter.records())
+        assert adapter.finish() == -1 and child.stopped
+    assert not registry and child.stdout.closed
