@@ -648,3 +648,89 @@ def test_windows_seal_rejects_corrupt_existing_receipt_without_marker(managed_sw
     assert not (raw.stream_root / "generation.seal").exists()
     assert (raw.stream_root / "1.raw").read_bytes() == _LIST.encode()
     assert read_switch_lldp_current(site, request.device_id, request.address_id) is None
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows native no-create closed reader")
+def test_windows_headless_switch_reads_independent_closed_pin_without_changes(managed_switch):
+    from netconsole.backend.electron_integer_switch_lldp_read import (
+        IntegerSwitchLldpReadPin,
+        register_integer_switch_lldp_test_read,
+    )
+    from netconsole.storage.v2_windows_capture_probe import open_private_windows_test_raw
+
+    site, request, capture_root = managed_switch
+    port = site.register_port(request.device_id, "GE1/0/1")
+    owner = IntegerTracksideSwitchOwner(site, request, capture_root, lambda *_: _LIST).collect()
+    proof = owner.windows_terminal_proof
+    assert owner.current_published and proof is not None
+    raw = runtime._raw_sink(capture_root, owner.stream)
+    pin = IntegerSwitchLldpReadPin(
+        "7" * 32, request, port, owner.run_id, capture_root, proof.generation, proof,
+    )
+
+    def register(enrolled=pin):
+        cold = foundation.IntegerSite(site.root, site.site_id)
+        return register_integer_switch_lldp_test_read(cold, launch_id=pin.launch_id, pin=enrolled)
+
+    def snapshot():
+        return {f.name: (f.read_bytes(), f.stat().st_mtime_ns) for f in raw.stream_root.iterdir()}
+
+    before = snapshot()
+    dynamic_before = (site.directory / "dynamic.sqlite3").read_bytes()
+    read = register().read()
+    assert read.page.neighbors[0]["local_port_id"] == port and read.page.current_run_id == owner.run_id
+    assert read.raw_sha256 == sha256(_LIST.encode()).hexdigest()
+    assert read.raw_byte_count == len(_LIST.encode())
+    with pytest.raises(ValueError, match="marker pin required"):
+        register(replace(pin, windows_proof=None))
+    with pytest.raises(ValueError, match="evidence mismatch"):
+        register(replace(pin, windows_proof=replace(proof, marker_sha256="f" * 64)))
+    with open_private_windows_test_raw(capture_root, raw.scope):
+        # Simulate a still-open native writer handle without writing a byte.
+        with pytest.raises(OSError):
+            register()
+    assert snapshot() == before
+    assert (site.directory / "dynamic.sqlite3").read_bytes() == dynamic_before
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows native no-create closed reader")
+def test_windows_headless_switch_never_recovers_missing_or_unclean_evidence(managed_switch):
+    from netconsole.backend.electron_integer_switch_lldp_read import (
+        IntegerSwitchLldpReadPin,
+        register_integer_switch_lldp_test_read,
+    )
+
+    site, request, capture_root = managed_switch
+    port = site.register_port(request.device_id, "GE1/0/1")
+    owner = IntegerTracksideSwitchOwner(site, request, capture_root, lambda *_: _LIST).collect()
+    proof = owner.windows_terminal_proof
+    assert proof is not None
+    native = runtime._raw_sink(capture_root, owner.stream)
+    pin = IntegerSwitchLldpReadPin(
+        "8" * 32, request, port, owner.run_id, capture_root, proof.generation, proof,
+    )
+
+    def register(enrolled=pin):
+        return register_integer_switch_lldp_test_read(site, launch_id=pin.launch_id, pin=enrolled)
+
+    missing = capture_root.parent / "missing" / "v2-capture"
+    with pytest.raises((OSError, ValueError)):
+        register(replace(pin, capture_root=missing))
+    assert not missing.exists()
+    journal = site.directory / "dynamic.sqlite3-wal"
+    journal.write_bytes(b"unverified synthetic sidecar")
+    with pytest.raises(PermissionError, match="SQLite sidecars"):
+        register()
+    assert journal.read_bytes() == b"unverified synthetic sidecar"
+    journal.unlink()
+    marker = native.stream_root / "generation.seal"
+    marker_bytes = marker.read_bytes()
+    marker.unlink()
+    with pytest.raises(ValueError, match="inventory mismatch"):
+        register()
+    assert not marker.exists()
+    marker.write_bytes(marker_bytes + b"corrupt")
+    with pytest.raises(ValueError, match="evidence mismatch"):
+        register()
+    assert marker.read_bytes() == marker_bytes + b"corrupt"
+    assert (native.stream_root / "1.raw").read_bytes() == _LIST.encode()

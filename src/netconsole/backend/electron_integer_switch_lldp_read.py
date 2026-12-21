@@ -23,6 +23,10 @@ from netconsole.services.switch_lldp_v2 import LLDP_CAPTURE_BYTES
 from netconsole.storage.v2_batch_transfer_adoption import inspect_published_batch
 from netconsole.storage.v2_collection_file_raw import FileReceiptSink, _wire
 from netconsole.storage.v2_generation_seal import GenerationSeal
+from netconsole.storage.v2_windows_integer_trackside_switch_raw import (
+    WindowsSwitchTerminalProof,
+    read_closed_windows_test_switch,
+)
 
 
 @dataclass(frozen=True, slots=True)
@@ -35,6 +39,7 @@ class IntegerSwitchLldpReadPin:
     published_run_id: int
     capture_root: Path
     seal: GenerationSeal
+    windows_proof: WindowsSwitchTerminalProof | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -52,8 +57,10 @@ class _IntegerSwitchLldpTestRead:
     def read(
         self, *, limit: int = 50, cursor: SwitchLldpPortCursor | None = None,
     ) -> IntegerSwitchLldpReadResult:
-        _require_isolated_posix()
+        _require_isolated_test()
         pin = self._pin
+        if os.name == "nt":
+            _require_no_windows_query_sidecars(self._site)
         target = resolve_integer_trackside_switch_target(self._site, pin.request)
         seal = pin.seal
         stream = _stream(target, session_id=seal.stream.session_id)
@@ -64,9 +71,19 @@ class _IntegerSwitchLldpTestRead:
         )
         if page.current_run_id != pin.published_run_id or page.current_raw_session != stream.session_id:
             raise PermissionError("closed LLDP registration does not match the current publication")
-        sink = FileReceiptSink(pin.capture_root, stream, create=False)
         descriptor = _wire({"stream": asdict(stream), "metadata": _source_descriptor(target)})
-        (observation,) = inspect_published_batch(sink, seal, descriptor=descriptor)
+        if os.name == "nt":
+            proof = pin.windows_proof
+            if proof is None:
+                raise PermissionError("independent Windows LLDP marker pin required")
+            observation = read_closed_windows_test_switch(
+                pin.capture_root, stream, proof=proof, descriptor=descriptor,
+                max_response_bytes=LLDP_CAPTURE_BYTES,
+            )
+            _require_no_windows_query_sidecars(self._site)
+        else:
+            sink = FileReceiptSink(pin.capture_root, stream, create=False)
+            (observation,) = inspect_published_batch(sink, seal, descriptor=descriptor)
         if (
             observation.received.selector != _LLDP_SELECTOR
             or observation.received.capture.format is not CaptureFormat.CLI_RESPONSE_TEXT
@@ -76,22 +93,32 @@ class _IntegerSwitchLldpTestRead:
         return IntegerSwitchLldpReadResult(page, raw.sha256, raw.byte_length)
 
 
-def _require_isolated_posix() -> None:
+def _require_no_windows_query_sidecars(site: IntegerSite) -> None:
+    # E has no authority to recover a Static or Dynamic crash journal. This
+    # checks the isolated query scope, not a formal native database lease.
+    for domain in ("static", "dynamic"):
+        for suffix in ("-wal", "-shm", "-journal"):
+            path = site.directory / (domain + ".sqlite3" + suffix)
+            if os.path.lexists(path):
+                raise PermissionError("closed LLDP query rejects SQLite sidecars")
+
+
+def _require_isolated_test() -> None:
     if (
-        os.name != "posix" or runtime_mode() is not RuntimeMode.TEST
+        os.name not in {"posix", "nt"} or runtime_mode() is not RuntimeMode.TEST
         or os.environ.get("NETCONSOLE_STORAGE_MODE") != "isolated_test"
         or os.environ.get("NETCONSOLE_COLLECTION_MODE") != "disabled"
         or os.environ.get("NETCONSOLE_ALLOW_PRODUCTION_WRITE") != "0"
         or os.environ.get("NETCONSOLE_DEV_REAL_DATA") == "1"
     ):
-        raise PermissionError("closed LLDP reading requires isolated POSIX TEST authority")
+        raise PermissionError("closed LLDP reading requires isolated TEST authority")
 
 
 def register_integer_switch_lldp_test_read(
     site: IntegerSite, *, launch_id: str, pin: IntegerSwitchLldpReadPin,
 ) -> _IntegerSwitchLldpTestRead:
     """Register one closed read service, without an HTTP route or collection authority."""
-    _require_isolated_posix()
+    _require_isolated_test()
     if (
         type(pin) is not IntegerSwitchLldpReadPin or type(pin.seal) is not GenerationSeal
         or type(launch_id) is not str or re.fullmatch(r"[a-f0-9]{32}", launch_id) is None
@@ -101,6 +128,15 @@ def register_integer_switch_lldp_test_read(
         or type(pin.seal.raw_byte_count) is not int or not 0 <= pin.seal.raw_byte_count <= LLDP_CAPTURE_BYTES
     ):
         raise ValueError("invalid closed LLDP registration")
+    if os.name == "nt":
+        proof = pin.windows_proof
+        if (
+            type(proof) is not WindowsSwitchTerminalProof or proof.generation != pin.seal
+            or type(proof.marker_sha256) is not str or re.fullmatch(r"[a-f0-9]{64}", proof.marker_sha256) is None
+        ):
+            raise ValueError("exact independent Windows LLDP marker pin required")
+    elif pin.windows_proof is not None:
+        raise ValueError("Windows LLDP marker cannot authorize POSIX access")
     require_id(pin.port_id)
     require_id(pin.published_run_id)
     reader = _IntegerSwitchLldpTestRead(site, pin)
