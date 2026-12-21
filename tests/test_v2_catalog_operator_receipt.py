@@ -176,7 +176,36 @@ def test_fixed_selector_pins_a_distinct_control_child_without_accepting_a_path(t
     assert selection.location.directory == logical_parent / "catalog-control"
     assert selection.location.file_id == "2" * 32 and selection.site_id == _SITE
     assert fixture.read_bytes() == original
+    fixture.write_bytes(_bytes({**payload, "schema": 2}))
+    second = reader.read_fixed_catalog_selection(logical_parent)
+    assert second.additive and second.site_id == _SITE
+    assert second.location.directory == logical_parent / f"catalog-control-{_SITE}"
     for change in [{"root": "elsewhere"}, {"file_id": "1" * 32}]:
         fixture.write_bytes(_bytes({**payload, **change}))
         with pytest.raises(ValueError):
             reader.read_fixed_catalog_selection(logical_parent)
+
+
+def test_schema_two_selection_uses_opaque_site_only_and_requires_both_receipt_pins(profile):
+    loc, file, fields, _ = profile
+    approved = {
+        **fields, "schema": 2, "primary_site_id": "9007199254740994",
+        "primary_ready_marker_sha256": "c" * 64,
+    }
+
+    def read_additive():
+        return reader.read_approved_catalog_receipt(loc, expected_site_id=_SITE, expected_site_schema=3, additive=True)
+
+    file.write_bytes(_bytes(approved))
+    with pytest.raises(ValueError):
+        _read(loc)
+    result = read_additive()
+    assert result.primary_site_id == 9007199254740994
+    assert result.primary_ready_marker_sha256 == "c" * 64
+    for change in [
+        {"primary_site_id": str(_SITE)}, {"primary_ready_marker_sha256": "b" * 64},
+        {"primary_ready_marker_sha256": None}, {"schema": 1},
+    ]:
+        file.write_bytes(_bytes({**approved, **change}))
+        with pytest.raises(ValueError):
+            read_additive()

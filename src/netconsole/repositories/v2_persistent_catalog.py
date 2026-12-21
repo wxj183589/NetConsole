@@ -18,6 +18,7 @@ from netconsole.storage.v2_windows_capture_acl import _PrivateCaptureAcl
 from netconsole.storage.v2_windows_capture_probe import _Win32
 
 _MARKER = ".netconsole-v2-persistent"
+_ADDITIVE_MARKER = ".netconsole-v2-site-ready"
 _MARKER_KEYS = {
     "kind", "schema", "profile", "state", "root_volume_id", "root_file_id",
     "site_id", "site_schema", "static_snapshot_sha256",
@@ -41,6 +42,8 @@ class TrustedV2CatalogEnrollment:
     approved_root_volume_id: str | None = None
     approved_root_file_id: str | None = None
     approved_snapshot_sha256: str | None = None
+    primary_site_id: int | None = None
+    approved_primary_marker_sha256: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.root, Path) or not self.root.is_absolute() or ".." in self.root.parts:
@@ -54,12 +57,23 @@ class TrustedV2CatalogEnrollment:
             _hex(value, width) for value, width in zip(values, (16, 32, 64), strict=True)
         ):
             raise ValueError("incomplete approved Catalog receipt identity")
+        if self.primary_site_id is not None or self.approved_primary_marker_sha256 is not None:
+            if (
+                require_id(self.primary_site_id) == self.site_id
+                or not _hex(self.approved_primary_marker_sha256, 64)
+                or self.approved_primary_marker_sha256 == self.approved_ready_marker_sha256
+                or not all(values)
+            ):
+                raise ValueError("additive Catalog enrollment requires an independently pinned primary scope")
 
 
-def _ready_marker(enrollment: TrustedV2CatalogEnrollment, raw: bytes, volume: str, root_id: str) -> None:
-    if len(raw) > _MAX_MARKER or not compare_digest(
-        hashlib.sha256(raw).hexdigest(), enrollment.approved_ready_marker_sha256,
-    ):
+def _ready_marker(
+    enrollment: TrustedV2CatalogEnrollment, raw: bytes, volume: str, root_id: str, *, primary: bool = False,
+) -> None:
+    additive = enrollment.primary_site_id is not None and not primary
+    digest = enrollment.approved_primary_marker_sha256 if primary else enrollment.approved_ready_marker_sha256
+    site_id = enrollment.primary_site_id if primary else enrollment.site_id
+    if digest is None or len(raw) > _MAX_MARKER or not compare_digest(hashlib.sha256(raw).hexdigest(), digest):
         raise ValueError("persistent V2 enrollment pin mismatch")
 
     def unique(pairs: list[tuple[str, object]]) -> dict[str, object]:
@@ -71,16 +85,21 @@ def _ready_marker(enrollment: TrustedV2CatalogEnrollment, raw: bytes, volume: st
         return fields
 
     marker = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
+    extra_fields = {"primary_ready_marker_sha256"} if additive else set()
     if (
-        type(marker) is not dict or marker.keys() != _MARKER_KEYS
-        or marker["kind"] != "netconsole-v2-persistent" or marker["profile"] != "integer-v2"
+        type(marker) is not dict or marker.keys() != _MARKER_KEYS | extra_fields
+        or marker["kind"] != ("netconsole-v2-site-ready" if additive else "netconsole-v2-persistent")
+        or marker["profile"] != "integer-v2"
+        or (additive and marker["primary_ready_marker_sha256"] != enrollment.approved_primary_marker_sha256)
+        or ((primary or additive) and
+            json.dumps(marker, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8") != raw)
         or type(marker["schema"]) is not int or marker["schema"] != 1 or marker["state"] != "READY"
         or type(marker["site_schema"]) is not int or marker["site_schema"] != _SCHEMA_VERSION
-        or decode_id(marker["site_id"]) != enrollment.site_id
+        or decode_id(marker["site_id"]) != site_id
         or not _hex(marker["root_volume_id"], 16) or marker["root_volume_id"] != volume
         or not _hex(marker["root_file_id"], 32) or marker["root_file_id"] != root_id
         or not _hex(marker["static_snapshot_sha256"], 64)
-        or (enrollment.approved_snapshot_sha256 is not None and (
+        or (not primary and enrollment.approved_snapshot_sha256 is not None and (
             (volume, root_id, marker["static_snapshot_sha256"]) != (
                 enrollment.approved_root_volume_id, enrollment.approved_root_file_id,
                 enrollment.approved_snapshot_sha256,
@@ -161,12 +180,25 @@ def open_pinned_catalog_scope(enrollment: TrustedV2CatalogEnrollment) -> Iterato
 
         manifest = pin(enrollment.root / _MARKER)
         raw = api.read_snapshot(manifest, api.snapshot_length(manifest, _MAX_MARKER))
-        _ready_marker(enrollment, raw, root.volume_id, root.file_id)
-        directory = enrollment.root / str(enrollment.site_id)
-        pin(directory, directory=True)
-        ready = pin(directory / "ready")
-        if api.snapshot_length(ready, 1) != 0:
-            raise ValueError("invalid persistent V2 site readiness file")
+        primary_id = enrollment.primary_site_id
+        _ready_marker(enrollment, raw, root.volume_id, root.file_id, primary=primary_id is not None)
+
+        def pin_ready(site_id: int) -> Path:
+            directory = enrollment.root / str(site_id)
+            pin(directory, directory=True)
+            ready = pin(directory / "ready")
+            if api.snapshot_length(ready, 1) != 0:
+                raise ValueError("invalid persistent V2 site readiness file")
+            return directory
+
+        if primary_id is not None:
+            # Hold both receipts and directory anchors, but open only selected site stores.
+            pin_ready(primary_id)
+        directory = pin_ready(enrollment.site_id)
+        if primary_id is not None:
+            candidate = pin(directory / _ADDITIVE_MARKER)
+            candidate_raw = api.read_snapshot(candidate, api.snapshot_length(candidate, _MAX_MARKER))
+            _ready_marker(enrollment, candidate_raw, root.volume_id, root.file_id)
         for domain in _DOMAINS:
             path = directory / (domain + ".sqlite3")
             handle = pin(path)

@@ -84,20 +84,22 @@ def serve_from_parent(control: TextIO, output: TextIO, *, app_owner=open_v2_pers
             or request["profile"] != _PROFILE
         ):
             raise ValueError("invalid approved Catalog handoff")
+        additive = False
         if request.keys() == _FIXED_FIELDS:
             selection = read_fixed_catalog_selection(_path(request["operator_directory"]))
-            location, site_id = selection.location, selection.site_id
+            location, site_id, additive = selection.location, selection.site_id, selection.additive
         else:
             location = TrustedCatalogReceiptLocation(
                 _path(request["control_directory"]), request["control_volume_id"], request["control_file_id"],
             )
             site_id = decode_id(request["site_id"])
         receipt = read_approved_catalog_receipt(
-            location, expected_site_id=site_id, expected_site_schema=_SCHEMA_VERSION,
+            location, expected_site_id=site_id, expected_site_schema=_SCHEMA_VERSION, additive=additive,
         )
         enrollment = TrustedV2CatalogEnrollment(
             receipt.root, receipt.site_id, receipt.ready_marker_sha256,
             receipt.root_volume_id, receipt.root_file_id, receipt.static_snapshot_sha256,
+            receipt.primary_site_id, receipt.primary_ready_marker_sha256,
         )
         with ExitStack() as held:
             app = held.enter_context(app_owner(

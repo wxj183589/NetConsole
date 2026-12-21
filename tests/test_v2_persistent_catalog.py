@@ -247,10 +247,10 @@ def test_managed_catalog_child_real_loopback_admission_and_clean_pipe_shutdown(e
     original = _snapshot(site.root)
     profile = Path(Path.cwd().anchor) / "synthetic-operator-control"
 
-    def read_enrollment(location, *, expected_site_id, expected_site_schema):
+    def read_enrollment(location, *, expected_site_id, expected_site_schema, additive=False):
         assert location.directory == profile
         assert location.volume_id == f"{_VOLUME:016x}" and location.file_id == "1" * 32
-        assert expected_site_id == _SITE and expected_site_schema == 3
+        assert expected_site_id == _SITE and expected_site_schema == 3 and not additive
         return ApprovedCatalogReceipt(
             enrollment.root, f"{_VOLUME:016x}", _ROOT_ID, _SITE, 3, "a" * 64,
             enrollment.approved_ready_marker_sha256,
@@ -358,3 +358,67 @@ def test_existing_renderer_assets_are_served_same_origin_only_to_authorized_cata
             assert client.get("/assets/device.js").text == 'syntheticExistingBundle()'
             assert client.get("/dashboard").status_code == 404
             assert client.get("/api/device-management/devices").status_code == 404
+
+
+def _issue_additive(enrolled):
+    _, issue = enrolled
+    primary = issue()
+    site_id = _SITE + 1
+    second = initialize_integer_site(primary.root, site_id)
+    assert second.register_device("SYNTHETIC SECOND SITE") == 1
+    marker = primary.root / str(site_id) / catalog._ADDITIVE_MARKER
+    anchor_hash = primary.approved_ready_marker_sha256
+    fields = {
+        "kind": "netconsole-v2-site-ready", "schema": 1, "profile": "integer-v2", "state": "READY",
+        "root_volume_id": f"{_VOLUME:016x}", "root_file_id": _ROOT_ID, "site_id": str(site_id),
+        "site_schema": 3, "static_snapshot_sha256": "b" * 64, "primary_ready_marker_sha256": anchor_hash,
+    }
+    body = json.dumps(fields, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    marker.write_bytes(body)
+    second_enrollment = catalog.TrustedV2CatalogEnrollment(
+        primary.root, site_id, hashlib.sha256(body).hexdigest(), f"{_VOLUME:016x}", _ROOT_ID,
+        "b" * 64, _SITE, anchor_hash,
+    )
+    return primary, second_enrollment, marker
+
+
+def test_additive_catalog_reopens_independent_site_without_mutating_either(enrolled):
+    primary, second, _ = _issue_additive(enrolled)
+    before = _snapshot(primary.root)
+    for selected, rejected, label in (
+        (primary, second, "SYNTHETIC ENROLLED CATALOG"),
+        (second, primary, "SYNTHETIC SECOND SITE"),
+        (primary, second, "SYNTHETIC ENROLLED CATALOG"),
+    ):
+        with _open(selected) as app, TestClient(app) as client:
+            assert client.get(_PATH, params={"site_id": str(rejected.site_id)}, headers=_HEADERS).status_code == 409
+            result = client.get(_PATH + "/1", params={"site_id": str(selected.site_id)}, headers=_HEADERS).json()
+            assert result["site_id"] == str(selected.site_id)
+            assert result["device"]["device_id"] == 1 and result["device"]["name"] == label
+    assert _snapshot(primary.root) == before
+
+
+@pytest.mark.parametrize("what", ["missing", "foreign-anchor", "foreign-site", "incomplete", "changed-primary"])
+def test_additive_catalog_rejects_unproven_receipt_before_any_catalog(enrolled, what):
+    from dataclasses import replace
+
+    primary, selected, marker = _issue_additive(enrolled)
+    if what == "missing":
+        marker.unlink()
+    elif what == "changed-primary":
+        raw = primary.root / catalog._MARKER
+        raw.write_bytes(raw.read_bytes() + b" ")
+    else:
+        bad = json.loads(marker.read_bytes())
+        if what == "foreign-anchor":
+            bad["primary_ready_marker_sha256"] = "c" * 64
+        if what == "foreign-site":
+            bad["site_id"] = str(primary.site_id)
+        if what == "incomplete":
+            bad["state"] = "INCOMPLETE"
+        raw = json.dumps(bad, sort_keys=True, separators=(",", ":")).encode()
+        marker.write_bytes(raw)
+        selected = replace(selected, approved_ready_marker_sha256=hashlib.sha256(raw).hexdigest())
+    with pytest.raises((ValueError, FileNotFoundError)):
+        with _open(selected):
+            pytest.fail("unapproved site reached Catalog")
