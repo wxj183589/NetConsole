@@ -1,7 +1,9 @@
 """Admit one expressly approved Quick Ping task; never execute a probe."""
 
-from contextlib import closing
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
+from ipaddress import ip_address
 import re
 import sqlite3
 
@@ -42,11 +44,24 @@ class AdmittedQuickPing:
     task_id: int
     session_id: int
 
+    def __post_init__(self) -> None:
+        for item in (self.site_id, self.admission_id, self.task_id, self.session_id):
+            require_id(item)
 
-def _target_is_current(site: _ReadOnlySite, request: QuickPingAdmission) -> bool:
+
+@dataclass(frozen=True, slots=True)
+class ClaimedQuickPingDispatch:
+    """A consumed start approval, not a process handle or proof of startup."""
+
+    admitted: AdmittedQuickPing
+    approved_target: QuickPingAdmission
+    address: str
+
+
+def _current_target_address(site: _ReadOnlySite, request: QuickPingAdmission) -> str | None:
     with closing(site._open("static")) as db:
-        return db.execute(
-            """SELECT 1 FROM management_addresses AS a JOIN devices AS d USING(device_id)
+        row = db.execute(
+            """SELECT a.address FROM management_addresses AS a JOIN devices AS d USING(device_id)
                WHERE a.address_id=? AND d.device_id=? AND a.role=? AND d.retired=0
                  AND ?=(SELECT max(generation_id) FROM source_generations JOIN sources USING(source_id) WHERE source_id=?)
                  AND EXISTS (SELECT 1 FROM source_device_bindings
@@ -54,13 +69,15 @@ def _target_is_current(site: _ReadOnlySite, request: QuickPingAdmission) -> bool
                LIMIT 1""",
             (request.address_id, request.device_id, request.role,
              request.generation_id, request.source_id, request.source_id, request.generation_id),
-        ).fetchone() is not None
+        ).fetchone()
+        return row[0] if row else None
 
 
-def _admit_under_held_pins(site: _ReadOnlySite, request: QuickPingAdmission) -> AdmittedQuickPing:
+@contextmanager
+def _admission_transaction(site: _ReadOnlySite) -> Iterator[sqlite3.Connection]:
     """Private SQL boundary. The caller owns native root/Static/Tasks/guard pins."""
-    if not site.active() or request.site_id != site.site_id or not _target_is_current(site, request):
-        raise ValueError("approved Quick Ping target is not current in this site")
+    if not site.active():
+        raise ValueError("Quick Ping storage lease is not active")
     tasks = site.directory / "tasks.sqlite3"
     _no_live_journals(tasks)
     with closing(sqlite3.connect(tasks.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
@@ -86,20 +103,83 @@ def _admit_under_held_pins(site: _ReadOnlySite, request: QuickPingAdmission) -> 
                 "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name IN ('tasks','sessions','quick_ping_admissions')",
             ).fetchone():
                 raise ValueError("Quick Ping admission cannot execute Tasks triggers")
-            if db.execute("SELECT 1 FROM quick_ping_admissions WHERE admission_id=?", (request.admission_id,)).fetchone():
-                raise ValueError("Quick Ping approval was already consumed")
-            task_id = require_id(db.execute("INSERT INTO tasks(state) VALUES ('ADMITTED')").lastrowid)
-            session_id = require_id(db.execute(
-                "INSERT INTO sessions(task_id,source_id,generation_id) VALUES (?,?,?)",
-                (task_id, request.source_id, request.generation_id),
-            ).lastrowid)
-            db.execute(
-                "INSERT INTO quick_ping_admissions VALUES (?,?,?,?,?)",
-                (request.admission_id, session_id, request.device_id, request.address_id, request.role),
-            )
+            yield db
             db.execute("COMMIT")
         except BaseException:
             if db.in_transaction:
                 db.execute("ROLLBACK")
             raise
+
+def _admit_under_held_pins(site: _ReadOnlySite, request: QuickPingAdmission) -> AdmittedQuickPing:
+    if not site.active() or request.site_id != site.site_id or _current_target_address(site, request) is None:
+        raise ValueError("approved Quick Ping target is not current in this site")
+    with _admission_transaction(site) as db:
+        if db.execute("SELECT 1 FROM quick_ping_admissions WHERE admission_id=?", (request.admission_id,)).fetchone():
+            raise ValueError("Quick Ping approval was already consumed")
+        task_id = require_id(db.execute("INSERT INTO tasks(state) VALUES ('ADMITTED')").lastrowid)
+        session_id = require_id(db.execute(
+            "INSERT INTO sessions(task_id,source_id,generation_id) VALUES (?,?,?)",
+            (task_id, request.source_id, request.generation_id),
+        ).lastrowid)
+        db.execute(
+            "INSERT INTO quick_ping_admissions VALUES (?,?,?,?,?)",
+            (request.admission_id, session_id, request.device_id, request.address_id, request.role),
+        )
     return AdmittedQuickPing(site.site_id, request.admission_id, task_id, session_id)
+
+
+def _claim_dispatch_under_held_pins(
+    site: _ReadOnlySite, request: QuickPingAdmission, admitted: AdmittedQuickPing, approved_address: str,
+) -> ClaimedQuickPingDispatch:
+    if (
+        not site.active() or request.site_id != site.site_id
+        or (admitted.site_id, admitted.admission_id) != (request.site_id, request.admission_id)
+    ):
+        raise ValueError("Quick Ping dispatch does not belong to this site")
+    address = _current_target_address(site, request)
+    if address is None or str(ip_address(address)) != approved_address:
+        raise ValueError("approved Quick Ping dispatch address is not current")
+    with _admission_transaction(site) as db:
+        row = db.execute(
+            """SELECT t.state, t.task_id, s.session_id, s.source_id, s.generation_id,
+                      a.device_id, a.address_id, a.role
+               FROM quick_ping_admissions AS a JOIN sessions AS s USING(session_id)
+               JOIN tasks AS t USING(task_id) WHERE a.admission_id=?""",
+            (request.admission_id,),
+        ).fetchone()
+        if row != (
+            "ADMITTED", admitted.task_id, admitted.session_id, request.source_id, request.generation_id,
+            request.device_id, request.address_id, request.role,
+        ):
+            raise ValueError("Quick Ping dispatch already consumed or admitted scope differs")
+        updated = db.execute(
+            "UPDATE tasks SET state='DISPATCH_CLAIMED' WHERE task_id=? AND state='ADMITTED'",
+            (admitted.task_id,),
+        ).rowcount
+        if updated != 1:
+            raise ValueError("Quick Ping dispatch state is no longer current")
+    return ClaimedQuickPingDispatch(admitted, request, approved_address)
+
+
+def _require_claimed_raw_scope(site: _ReadOnlySite, claim: ClaimedQuickPingDispatch) -> None:
+    """Read-only check under the same reservation, never changes task state."""
+    a, request = claim.admitted, claim.approved_target
+    address = _current_target_address(site, request)
+    if (
+        site.site_id != request.site_id or (a.site_id, a.admission_id) != (request.site_id, request.admission_id)
+        or address is None or str(ip_address(address)) != claim.address
+    ):
+        raise ValueError("Quick Ping Raw target is not current")
+    with closing(site._open("tasks")) as db:
+        row = db.execute(
+            """SELECT t.state, t.task_id, s.session_id, s.source_id, s.generation_id,
+                      a.device_id, a.address_id, a.role
+               FROM quick_ping_admissions AS a JOIN sessions AS s USING(session_id)
+               JOIN tasks AS t USING(task_id) WHERE a.admission_id=?""",
+            (a.admission_id,),
+        ).fetchone()
+    if row != (
+        "DISPATCH_CLAIMED", a.task_id, a.session_id, request.source_id, request.generation_id,
+        request.device_id, request.address_id, request.role,
+    ):
+        raise ValueError("Quick Ping Raw requires the exact durably claimed task")

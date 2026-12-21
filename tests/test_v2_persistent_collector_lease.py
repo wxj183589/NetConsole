@@ -308,3 +308,188 @@ def test_no_mutation_without_provisioning_or_after_failed_partial_admission(quic
         collector.admit_persistent_quick_ping(approval, approval.approved_request)
     assert not exclusive
     assert _snapshot(approval.reservation.enrollment.root) == before
+
+
+@pytest.fixture
+def pending_dispatch(quick_ping):
+    scope, tasks, guard, opened, exclusive = quick_ping
+    admitted = collector.admit_persistent_quick_ping(scope, scope.approved_request)
+    approval = collector.TrustedQuickPingDispatchApproval(scope, admitted, "192.0.2.2")
+    return approval, tasks, guard, opened, exclusive
+
+
+def test_dispatch_claim_once_even_after_reopen_without_starting_process(pending_dispatch):
+    approval, tasks, _guard, _opened, exclusive = pending_dispatch
+    root = approval.scope.reservation.enrollment.root
+    before = _snapshot(root)
+    result = collector.claim_persistent_quick_ping_dispatch(approval, approval.approved_admission)
+    assert result == collector.ClaimedQuickPingDispatch(
+        approval.approved_admission, approval.scope.approved_request, "192.0.2.2",
+    )
+    after = _snapshot(root)
+    assert {p for p, data in after.items() if before.get(p) != data} == {tasks.relative_to(root)}
+    with sqlite3.connect(tasks.as_uri() + "?mode=ro", uri=True) as db:
+        assert db.execute("SELECT task_id,state FROM tasks").fetchall() == [(1, "DISPATCH_CLAIMED")]
+        assert db.execute("SELECT * FROM sessions").fetchall() == [(1, 1, 7, 2)]
+        assert db.execute("SELECT * FROM quick_ping_admissions").fetchall() == [(47, 1, 11, 22, "BACKUP")]
+    db.close()
+    reopened_approval = replace(approval, scope=replace(approval.scope))
+    with pytest.raises(ValueError, match="already consumed"):
+        collector.claim_persistent_quick_ping_dispatch(reopened_approval, reopened_approval.approved_admission)
+    assert not exclusive
+    assert _snapshot(root) == after
+
+
+@pytest.mark.parametrize("failure", ["receipt", "role", "generation", "changed-ip", "stale-source", "rollback"])
+def test_dispatch_fails_without_mutation(pending_dispatch, monkeypatch, failure):
+    approval, tasks, _guard, opened, exclusive = pending_dispatch
+    admitted = approval.approved_admission
+    root = approval.scope.reservation.enrollment.root
+    before_open_count = len(opened)
+    request = approval.scope.approved_request
+    expected_error = ValueError
+    if failure == "receipt":
+        admitted = replace(admitted, session_id=2)
+    elif failure == "role":
+        approval = replace(approval, scope=replace(approval.scope, approved_request=replace(request, role="PRIMARY")))
+    elif failure in {"generation", "changed-ip", "stale-source"}:
+        with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
+            if failure == "generation":
+                db.execute("INSERT INTO source_generations VALUES (7,3)")
+            elif failure == "changed-ip":
+                db.execute("UPDATE management_addresses SET address='192.0.2.99' WHERE address_id=22")
+            else:
+                db.execute("DELETE FROM source_device_bindings WHERE source_id=7")
+        db.close()
+    else:
+        connect = sqlite3.connect
+
+        class InjectedCommitError(sqlite3.Connection):
+            def execute(self, sql, params=()):
+                if sql == "COMMIT":
+                    assert self.execute("SELECT state FROM tasks").fetchone() == ("DISPATCH_CLAIMED",)
+                    raise sqlite3.OperationalError("failed dispatch COMMIT")
+                return super().execute(sql, params)
+
+        def connect_with_fault(database_uri, *args, **kwargs):
+            if database_uri.endswith("?mode=rw"):
+                kwargs["factory"] = InjectedCommitError
+            return connect(database_uri, *args, **kwargs)
+
+        monkeypatch.setattr(sqlite3, "connect", connect_with_fault)
+        expected_error = sqlite3.OperationalError
+    before = _snapshot(root)
+    with pytest.raises(expected_error):
+        collector.claim_persistent_quick_ping_dispatch(approval, admitted)
+    if failure == "receipt":
+        assert len(opened) == before_open_count
+    assert not exclusive
+    assert _snapshot(root) == before
+
+
+def _raw_fixture(pending_dispatch, *, native):
+    from netconsole.application.rail_transit import v2_persistent_quick_ping_raw as raw
+    from netconsole.storage.v2_windows_capture_probe import _Win32
+
+    start, tasks, _guard, _opened, _exclusive = pending_dispatch
+    claim = collector.claim_persistent_quick_ping_dispatch(start, start.approved_admission)
+    capture = tasks.parent / "raw" / "quick_ping" / "task-1-session-1"
+    capture.mkdir(parents=True)
+    paths = [capture, capture / "1.raw", capture / "1.receipt"]
+    for path in paths[1:]:
+        path.touch()
+    enrollment = start.scope.reservation.enrollment
+    volume = int(enrollment.approved_root_volume_id, 16)
+    identities = {p: bytes([i + 1]) * 16 for i, p in enumerate(paths)}
+
+    class FixtureDriver:
+        def open_checked(self, path, stack, *, directory, read_control, raw_writer, snapshot_reader):
+            assert read_control and path.exists() and path.is_dir() is directory and not path.is_symlink()
+            assert snapshot_reader is (not directory and not raw_writer)
+            return path, SimpleNamespace(volume=volume, file_id=identities.get(path, b"p" * 16))
+
+        @staticmethod
+        def snapshot_length(handle, limit):
+            size = handle.stat().st_size
+            if size > limit:
+                raise ValueError("occupied synthetic slot")
+            return size
+
+        @staticmethod
+        def read_snapshot(handle, size):
+            return handle.read_bytes()[:size]
+
+    api = _Win32() if native else FixtureDriver()
+    if native:
+        with ExitStack() as held:
+            for path in paths:
+                _, identity = api.open_checked(path, held, directory=path.is_dir())
+                identities[path] = bytes(identity.file_id)
+                volume = int(identity.volume)
+    scope = SimpleNamespace(
+        volume_id=f"{volume:016x}", file_id=enrollment.approved_root_file_id,
+        api=api, acl=SimpleNamespace(check=lambda handle, protected: None),
+    )
+    slot = raw.TrustedQuickPingRawSlot(start, 1, *(identities[path].hex() for path in paths))
+    return raw, slot, claim, scope, paths
+
+
+_RAW_BYTES = b"opaque output already received\r\n"
+_RAW_TIME = "2026-12-21T00:01:00.123+08:00"
+
+
+@pytest.mark.parametrize("failure", [None, "receipt", "wrong-file", "wrong-claim"])
+def test_formal_raw_slot_only_receipts_after_verified_bytes(pending_dispatch, monkeypatch, failure):
+    raw, slot, claim, root, paths = _raw_fixture(pending_dispatch, native=False)
+    _directory, data, index = paths
+    writes = []
+
+    @contextmanager
+    def pin(_path):
+        yield root
+
+    def write(handle, payload):
+        if handle == index and failure == "receipt":
+            raise OSError("simulated receipt flush failure")
+        with handle.open("r+b") as output:
+            assert not output.read()
+            writes.append(handle)
+            output.write(payload)
+            output.flush()
+            os.fsync(output.fileno())
+
+    monkeypatch.setattr(raw, "pin_persistent_windows_root", pin)
+    monkeypatch.setattr(raw, "_write_marker_handle", write)
+    if failure in {"wrong-file", "wrong-claim"}:
+        if failure == "wrong-file":
+            slot = replace(slot, receipt_file_id="a" * 32)
+        else:
+            claim = replace(claim, address="192.0.2.99")
+        with pytest.raises(ValueError):
+            raw.persist_quick_ping_raw(slot, claim, _RAW_BYTES, _RAW_TIME, 100)
+        assert not writes and not data.read_bytes() and not index.read_bytes()
+        return
+    if failure == "receipt":
+        with pytest.raises(OSError, match="receipt flush"):
+            raw.persist_quick_ping_raw(slot, claim, _RAW_BYTES, _RAW_TIME, 100)
+        assert data.read_bytes() == _RAW_BYTES and not index.read_bytes() and writes == [data]
+    else:
+        receipt = raw.persist_quick_ping_raw(slot, claim, _RAW_BYTES, _RAW_TIME, 100)
+        saved = json.loads(index.read_bytes())
+        assert writes == [data, index] and data.read_bytes() == _RAW_BYTES
+        assert hashlib.sha256(data.read_bytes()).hexdigest() == saved["raw_sha256"] == receipt.raw_sha256
+        assert hashlib.sha256(index.read_bytes()).hexdigest() == receipt.receipt_sha256
+        assert saved["received_at"] == _RAW_TIME and saved["target"]["role"] == "BACKUP"
+    before = (data.read_bytes(), index.read_bytes())
+    with pytest.raises(ValueError, match="occupied"):
+        raw.persist_quick_ping_raw(slot, claim, b"cannot overwrite", _RAW_TIME, 100)
+    assert (data.read_bytes(), index.read_bytes()) == before
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows WriteFile and FlushFileBuffers")
+def test_native_formal_raw_pair_write_flush_reopen(pending_dispatch):
+    raw, slot, _claim, native, paths = _raw_fixture(pending_dispatch, native=True)
+    directory, data, index = paths
+    expected = hashlib.sha256(_RAW_BYTES).hexdigest().encode("ascii")
+    raw._publish_pair(native, slot, directory.parents[2], _RAW_BYTES, expected)
+    assert data.read_bytes() == _RAW_BYTES and index.read_bytes() == expected
