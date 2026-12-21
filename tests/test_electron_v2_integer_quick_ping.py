@@ -1,6 +1,7 @@
 """Actual Electron backend child HTTP verification; Linux substitutes only fping."""
 
 from contextlib import closing, contextmanager
+from dataclasses import asdict, replace
 from http.client import HTTPConnection
 import json
 import os
@@ -10,6 +11,7 @@ import subprocess
 import sys
 from threading import Thread
 from time import monotonic, sleep
+from urllib.parse import urlencode
 
 import pytest
 
@@ -430,10 +432,20 @@ def test_actual_heartbeat_child_denies_cross_profile_before_bind(prepared):
     assert not (site.directory / "raw" / "heartbeat").exists()
 
 
-def test_actual_heartbeat_child_manual_start_verified_facts_and_stop(prepared):
-    from netconsole.services.ground_unattended.heartbeat_v2 import read_verified_integer_heartbeat_test_facts
+@pytest.mark.parametrize("role", ("PRIMARY", "BACKUP"))
+def test_actual_heartbeat_child_manual_start_verified_facts_and_stop(prepared, role):
+    from netconsole.services.ground_unattended.heartbeat_v2 import (
+        read_verified_integer_heartbeat_test_facts, read_verified_integer_heartbeat_test_history,
+    )
 
     site, scope, handshake = _heartbeat_fixture(prepared)
+    backup = site.register_management_address(scope.device_id, "BACKUP", "127.0.0.1")
+    assert backup != scope.address_id
+    other = replace(scope, role="BACKUP", address_id=backup)
+    if role == "BACKUP":
+        scope, other = other, scope
+        handshake["integer_heartbeat"].update({"role": scope.role, "address_id": scope.address_id})
+    route = _heartbeat_route(site, "history")
     mode = "native" if os.name == "nt" else "heartbeat-complete"
     with _child(handshake, mode=mode) as port:
         assert _call(port, _heartbeat_route(site, "status")) == (200, "no-store", {
@@ -441,6 +453,7 @@ def test_actual_heartbeat_child_manual_start_verified_facts_and_stop(prepared):
         })
         assert _call(port, _route(site.site_id, "status"))[0] == 404
         assert _call(port, _heartbeat_route(site, "facts"))[0] == 409
+        assert _call(port, route)[0] == 409
         assert _heartbeat_start(port, site, "c" * 48)[0] == 403
         assert not (site.directory / "raw" / "heartbeat").exists()
         assert _heartbeat_start(port, site)[0] == 202
@@ -458,10 +471,60 @@ def test_actual_heartbeat_child_manual_start_verified_facts_and_stop(prepared):
         assert (code, cache) == (200, "no-store")
         assert sorted(fact["probe_sequence"] for fact in view["facts"]) == [0, 1, 2]
         assert all(fact["event_ns"].isdecimal() for fact in view["facts"])
+        assert _call(port, route, token="")[0] == 401
+        assert _call(port, route.replace(f"site_id={site.site_id}", "site_id=1234"))[0] == 409
+        assert _call(port, route + "&page_size=33")[0] == 422
+        assert _call(port, route + "&starts_at=2026-01-01T01:00:00")[0] == 422
+        code, cache, result = _call(port, route + "&page=2&page_size=1&order=desc")
+        assert (code, cache) == (200, "no-store")
+        witness = result["terminal_witness"]
+        assert witness["sealed_receipts"] == status["sealed_receipts"]
+        assert witness["published_facts"] == 3
+        assert witness["published_through_receipt"] == view["facts"][-1]["receipt_sequence"]
+        assert len(witness["closed_raw_sha256"]) == len(witness["ordered_evidence_sha256"]) == 64
+        bound_page = "&expected_witness=" + witness["ordered_evidence_sha256"]
+        assert _call(port, route + "&page=2&page_size=1&order=desc" + bound_page)[2] == result
+        assert _call(port, route + "&expected_witness=" + "0" * 64)[0] == 409
+        assert _call(port, route + "&expected_witness=bad")[0] == 422
+        item = result["items"][0]
+        timing = item["native_timing"]
+        assert timing["clock"] == "probe_monotonic" and timing["timeout_ms"] == 1000
+        assert timing["event_ns"] == item["event_ns"]
+        assert all(value.isdecimal() for name, value in timing.items() if name.endswith("_ns"))
+        def without_timing(row):
+            return {key: value for key, value in row.items() if key != "native_timing"}
+        assert {**result, "items": [without_timing(item)]} == {
+            "terminal_witness": witness,
+            "scope": {
+                "site_id": scope.site_id, "task_id": scope.task_id, "session_id": scope.session_id,
+                "source_id": scope.source_id, "generation_id": scope.generation_id,
+                "device_id": scope.device_id, "address_id": scope.address_id, "role": role,
+            },
+            "items": view["facts"][1:2], "page": 2, "page_size": 1, "total": 3, "has_more": True,
+        }
+        observed = view["facts"][1]["host_read_time"]
+        bounds = urlencode({"starts_at": observed, "ends_at": observed})
+        assert [without_timing(item) for item in _call(port, route + "&" + bounds)[2]["items"]] == [
+            item for item in view["facts"] if item["host_read_time"] == observed
+        ]
+        empty_route = route + "&starts_at=9998-01-01T00:00:00Z"
+        assert _call(port, empty_route)[2]["items"] == []
+        raw_dir = site.directory / "raw" / "heartbeat" / f"task-{scope.task_id}-session-{scope.session_id}"
+        raw = raw_dir / "capture.raw"
+        before = raw.read_bytes()
+        raw.write_bytes(before + b"unconfirmed tail")
+        try:
+            assert _call(port, empty_route)[0] == 503
+        finally:
+            raw.write_bytes(before)
         assert _call(port, _heartbeat_route(site, "stop"), method="POST")[2] == status
     assert [fact[1] for fact in read_verified_integer_heartbeat_test_facts(site, scope)] == [
         fact["receipt_digest"] for fact in view["facts"]
     ]
+    cold = read_verified_integer_heartbeat_test_history(site, scope)
+    assert asdict(cold.witness) == witness
+    with pytest.raises(ValueError, match="integer scope mismatch"):
+        read_verified_integer_heartbeat_test_history(site, other)
 
 
 def test_actual_heartbeat_child_shutdown_preserves_prefix_without_facts(prepared):
@@ -477,3 +540,93 @@ def test_actual_heartbeat_child_shutdown_preserves_prefix_without_facts(prepared
     assert raw.read_bytes()
     with pytest.raises(PermissionError):
         read_verified_integer_heartbeat_test_facts(site, scope)
+
+
+def test_actual_heartbeat_child_cold_history_reopens_only_selected_terminal_session(prepared):
+    from netconsole.repositories.v2_integer_heartbeat_test import HeartbeatClaim
+
+    site, first, live_primary = _heartbeat_fixture(prepared)
+    backup = site.register_management_address(first.device_id, "BACKUP", "127.0.0.1")
+    with closing(site._open("tasks", writable=True)) as db, db:
+        next_task = db.execute("INSERT INTO tasks(state) VALUES (?)", (HeartbeatClaim.ADMITTED,)).lastrowid
+        next_session = db.execute(
+            "INSERT INTO sessions(task_id,source_id,generation_id) VALUES (?,?,?)",
+            (next_task, first.source_id, first.generation_id),
+        ).lastrowid
+    live_backup = {**live_primary, "integer_heartbeat": {
+        **live_primary["integer_heartbeat"], "task_id": next_task, "session_id": next_session,
+        "address_id": backup, "role": "BACKUP",
+    }}
+    live_route = _heartbeat_route(site, "history")
+    capture_mode = "native" if os.name == "nt" else "heartbeat-complete"
+    closed_batches = []
+    for live in (live_primary, live_backup):
+        with _child(live, mode=capture_mode) as port:
+            assert _heartbeat_start(port, site)[0] == 202
+            status_url = _heartbeat_route(site, "status")
+            _wait_for(lambda: _call(port, status_url)[2]["state"] == "COMPLETED")
+            code, _, result = _call(port, live_route)
+            assert code == 200
+            closed_batches.append(result)
+    primary, backup_batch = closed_batches
+    assert primary["scope"]["role"] == "PRIMARY" and backup_batch["scope"]["role"] == "BACKUP"
+    assert primary["scope"]["session_id"] != backup_batch["scope"]["session_id"]
+    assert primary["scope"]["address_id"] != backup_batch["scope"]["address_id"]
+    assert primary["terminal_witness"]["ordered_evidence_sha256"] != backup_batch["terminal_witness"]["ordered_evidence_sha256"]
+
+    def closed_handshake(live, launch):
+        return {
+            **live, "integer_site": {**live["integer_site"], "launch_id": launch},
+            "integer_heartbeat": {
+                **live["integer_heartbeat"], "launch_id": launch, "mode": "closed_history",
+            },
+        }
+
+    def assert_refused(handshake):
+        child = subprocess.run(
+            _program("native"), input=json.dumps(handshake) + chr(10), text=True,
+            capture_output=True, check=False, timeout=55,
+        )
+        assert child.returncode == 3
+        assert "netconsole.electron_backend.startup_failed" in child.stdout
+        assert "netconsole.electron_backend.listening" not in child.stdout
+        assert _CAPABILITY not in child.stdout + child.stderr
+
+    pending = closed_handshake(live_primary, "e" * 32)
+    # Simulate a stopped writer whose Raw/History are complete but whose
+    # terminal marker is not yet committed. The reader must never repair it.
+    with closing(site._open("tasks", writable=True)) as db, db:
+        db.execute("UPDATE tasks SET state=? WHERE task_id=?", (HeartbeatClaim.RUNNING, first.task_id))
+    try:
+        assert_refused(pending)
+        assert _state(site, first.task_id) == HeartbeatClaim.RUNNING
+    finally:
+        with closing(site._open("tasks", writable=True)) as db, db:
+            db.execute("UPDATE tasks SET state=? WHERE task_id=?", (HeartbeatClaim.COMPLETED, first.task_id))
+    assert_refused({
+        **pending, "integer_heartbeat": {
+            **pending["integer_heartbeat"], "role": "BACKUP", "address_id": backup,
+        },
+    })
+
+    def bytes_on_disk():
+        files = [*site.directory.glob("*.sqlite3*"), *((site.directory / "raw").rglob("*"))]
+        return {file.relative_to(site.directory): file.read_bytes() for file in files if file.is_file()}
+
+    before = bytes_on_disk()
+    for launch, live, result, other in (
+        ("e" * 32, live_primary, primary, backup_batch),
+        ("f" * 32, live_backup, backup_batch, primary),
+    ):
+        program = closed_handshake(live, launch)
+        with _child(program, mode="native") as port:
+            route = live_route.replace(_LAUNCH, launch)
+            assert _call(port, route, token="")[0] == 401
+            assert _call(port, live_route)[0] == 409
+            assert _call(port, route) == (200, "no-store", result)
+            wrong_witness = other["terminal_witness"]["ordered_evidence_sha256"]
+            assert _call(port, route + "&expected_witness=" + wrong_witness)[0] == 409
+            assert _call(port, route.replace("/history?", "/start?"), method="POST",
+                         capability=_CAPABILITY, start_header="x-netconsole-heartbeat-start")[0] == 404
+            assert _call(port, route.replace("/history?", "/stop?"), method="POST")[0] == 404
+    assert bytes_on_disk() == before
