@@ -18,6 +18,8 @@
     "start": "pnpm run build:main && electron .",
     "build": "pnpm run build:main && pnpm run build:renderer",
     "build:main": "pnpm run typecheck && node scripts/build.mjs",
+    "build:v2-static": "pnpm run typecheck && pnpm run build:renderer && node scripts/build.mjs --v2-static",
+    "start:v2-static": "pnpm run build:v2-static && electron ../../dist/v2-static-app",
     "build:renderer": "pnpm --dir ../desktop_renderer build",
     "package:prepare": "pnpm run build:main && node scripts/package.mjs",
     "package:dir": "pnpm run package:prepare && electron-builder --dir --win --x64",
