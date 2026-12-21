@@ -406,3 +406,52 @@ def test_scoped_read_distinguishes_no_record_pending_failure_and_proven_empty(ma
     assert success.latest_attempt.status == "PUBLISHED"
     assert success.current.run_id == success.latest_attempt.run_id == emptied.run_id
     assert success.current.neighbors == ()
+
+
+@pytest.mark.parametrize("expected", ("BOUND", "UNREGISTERED", "AMBIGUOUS"))
+def test_owner_publishes_only_authoritative_local_integer_port_facts(managed_switch, expected):
+    site, request, capture_root = managed_switch
+    other = site.register_device("unrelated fixture switch", kind="switch")
+    other_id = site.register_port(other, "GE1/0/1")
+
+    expected_id = None
+    if expected != "UNREGISTERED":
+        expected_id = site.register_port(request.device_id, "GigabitEthernet1/0/1")
+        assert expected_id != other_id
+    if expected == "AMBIGUOUS":
+        site.register_port(request.device_id, "GE1/0/1")
+        expected_id = None
+
+    result = IntegerTracksideSwitchOwner(
+        site, request, capture_root, lambda *_: _LIST,
+    ).collect()
+    cold = foundation.IntegerSite(site.root, site.site_id)
+    published = read_switch_lldp_current(cold, request.device_id, request.address_id)
+    assert result.current_published and published.run_id == result.run_id
+    assert published.raw_session == result.stream.session_id
+    assert published.neighbors[0]["local_port_id"] == expected_id
+    assert published.neighbors[0]["local_port_binding"] == expected
+    assert published.neighbors[0]["neighbor_interface"] == "GigabitEthernet1/0/2"
+    raw = runtime._raw_sink(capture_root, result.stream).replay(ObservationKey(result.stream, 1))
+    assert raw.received.capture.payload == _LIST.encode()
+
+
+def test_source_rotation_before_port_projection_preserves_current_and_raw(managed_switch):
+    site, request, capture_root = managed_switch
+    port_id = site.register_port(request.device_id, "GE1/0/1")
+    first = IntegerTracksideSwitchOwner(site, request, capture_root, lambda *_: _LIST).collect()
+
+    def receive_then_rotate(*_):
+        assert site.enroll_source_generation(request.source_id) > request.generation_id
+        return _EMPTY
+
+    failed = IntegerTracksideSwitchOwner(site, request, capture_root, receive_then_rotate).collect()
+    assert failed.status == "FAILED" and failed.failure_code == "PROJECT_FAILED"
+    readback = read_switch_lldp_result(site, request.device_id, request.address_id)
+    assert readback.latest_attempt.raw_session == failed.stream.session_id
+    assert readback.latest_attempt.raw_persisted is True
+    assert readback.current.raw_session == first.stream.session_id
+    assert readback.current.neighbors[0]["local_port_id"] == port_id
+    assert runtime._raw_sink(capture_root, failed.stream).replay(
+        ObservationKey(failed.stream, 1),
+    ).received.capture.payload == _EMPTY.encode()

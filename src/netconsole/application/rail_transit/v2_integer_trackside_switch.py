@@ -8,9 +8,11 @@ from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
 import re
+from sqlite3 import Connection
 from threading import Event, Lock
 from uuid import UUID, uuid4, uuid5
 
+from netconsole.adapters.h3c.h3c_interface_parser import normalize_interface
 from netconsole.adapters.trackside_switch import H3C_TRACKSIDE_COMMAND_PROFILE
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
@@ -152,32 +154,7 @@ def resolve_integer_trackside_switch_target(
     if request.site_id != site.site_id:
         raise PermissionError("trackside switch request is bound to another integer site")
     with closing(site._open("static")) as connection:
-        row = connection.execute(
-            """SELECT a.address
-               FROM devices d
-               JOIN management_addresses a ON a.device_id=d.device_id
-               WHERE d.device_id=? AND d.kind='switch' AND d.retired=0
-                 AND a.address_id=? AND a.role=?
-                 AND EXISTS (
-                   SELECT 1
-                   FROM source_device_bindings b
-                   WHERE b.source_id=? AND b.generation_id=?
-                     AND b.local_device_id=? AND b.device_id=d.device_id
-                     AND b.generation_id=(
-                       SELECT MAX(g.generation_id)
-                       FROM source_generations g
-                       WHERE g.source_id=b.source_id
-                     )
-                 )""",
-            (
-                request.device_id,
-                request.address_id,
-                request.role,
-                request.source_id,
-                request.generation_id,
-                request.local_device_id,
-            ),
-        ).fetchone()
+        row = _read_current_switch_address(connection, request)
     if row is None:
         raise PermissionError(
             "trackside switch requires the current source binding and managed address"
@@ -192,6 +169,69 @@ def resolve_integer_trackside_switch_target(
         request.role,
         str(row[0]),
     )
+
+
+def _read_current_switch_address(
+    connection: Connection, request: IntegerTracksideSwitchRequest,
+) -> tuple[str] | None:
+    return connection.execute(
+        """SELECT a.address
+           FROM devices d
+           JOIN management_addresses a ON a.device_id=d.device_id
+           WHERE d.device_id=? AND d.kind='switch' AND d.retired=0
+             AND a.address_id=? AND a.role=?
+             AND EXISTS (
+               SELECT 1
+               FROM source_device_bindings b
+               WHERE b.source_id=? AND b.generation_id=?
+                 AND b.local_device_id=? AND b.device_id=d.device_id
+                 AND b.generation_id=(
+                   SELECT MAX(g.generation_id)
+                   FROM source_generations g
+                   WHERE g.source_id=b.source_id
+                 )
+             )""",
+        (
+            request.device_id,
+            request.address_id,
+            request.role,
+            request.source_id,
+            request.generation_id,
+            request.local_device_id,
+        ),
+    ).fetchone()
+
+
+def _link_local_port_facts(
+    site: IntegerSite,
+    request: IntegerTracksideSwitchRequest,
+    target: IntegerTracksideSwitchTarget,
+    normalized: tuple[dict[str, object | None], ...],
+) -> list[dict[str, object | None]]:
+    """Bind local names to unique authorized Static port identities, never remote IDs."""
+    candidates: dict[str, int | None] = {}
+    local_names = {str(row["local_interface"]).casefold() for row in normalized}
+    with closing(site._open("static")) as connection, connection:
+        connection.execute("BEGIN")
+        row = _read_current_switch_address(connection, request)
+        if row is None or row[0] != target.address:
+            raise PermissionError("switch binding changed before LLDP projection")
+        if local_names:
+            for port_id, name in connection.execute(
+                "SELECT port_id, name FROM ports WHERE device_id = ?", (target.device_id,)
+            ):
+                if not _is_interface(name):
+                    continue
+                canonical = normalize_interface(name).casefold()
+                if canonical in local_names:
+                    candidates[canonical] = None if canonical in candidates else require_id(port_id)
+    facts: list[dict[str, object | None]] = []
+    for observation in normalized:
+        name = str(observation["local_interface"]).casefold()
+        port_id = candidates.get(name)
+        status = "BOUND" if port_id is not None else "AMBIGUOUS" if name in candidates else "UNREGISTERED"
+        facts.append({**observation, "local_port_id": port_id, "local_port_binding": status})
+    return facts
 
 
 def _stream(target: IntegerTracksideSwitchTarget) -> StreamKey:
@@ -292,7 +332,7 @@ class IntegerTracksideSwitchOwner:
 
         def publish(_key, normalized: tuple[dict[str, object | None], ...]) -> None:
             nonlocal current
-            current = [dict(row) for row in normalized]
+            current = _link_local_port_facts(self._site, self._request, target, normalized)
 
         progress = CollectionEngine(
             Limits(concurrent=1, max_response_bytes=LLDP_CAPTURE_BYTES, max_steps=1)

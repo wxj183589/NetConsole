@@ -12,6 +12,7 @@ from netconsole.repositories.v2_integer_foundation import IntegerSite
 class SwitchLldpCurrent:
     run_id: int
     neighbors: tuple[dict[str, object | None], ...]
+    raw_session: str
 
 
 
@@ -118,7 +119,7 @@ def read_switch_lldp_result(
             return SwitchLldpRead(None, None)
         row = db.execute("""
             SELECT a.run_id, a.status, a.failure_code, a.raw_session, a.raw_persisted,
-                   p.run_id, p.neighbors
+                   p.run_id, p.neighbors, p.raw_session
             FROM switch_lldp_test_runs_v1 a
             LEFT JOIN switch_lldp_test_runs_v1 p ON p.run_id = (
                 SELECT run_id FROM switch_lldp_test_runs_v1
@@ -133,10 +134,10 @@ def read_switch_lldp_result(
         """, scope).fetchone()
     if row is None:
         return SwitchLldpRead(None, None)
-    run_id, status, failure, raw_session, persisted, current_id, neighbors = row
+    run_id, status, failure, raw_session, persisted, current_id, neighbors, current_raw_session = row
     return SwitchLldpRead(
         SwitchLldpAttempt(run_id, status, failure, raw_session, None if status == "STARTED" else bool(persisted)),
-        None if current_id is None else SwitchLldpCurrent(current_id, tuple(json.loads(neighbors))),
+        None if current_id is None else SwitchLldpCurrent(current_id, tuple(json.loads(neighbors)), current_raw_session),
     )
 
 
