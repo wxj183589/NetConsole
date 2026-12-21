@@ -164,6 +164,7 @@ def test_private_windows_capture_checks_same_handle_owner_dacl(tmp_path, monkeyp
     _assert_native_quick_ping_receipt(root)
     _assert_native_finite_quick_ping(root, active)
     _assert_native_factory_quick_ping(root, set_fixture_acl, monkeypatch)
+    _assert_native_detached_shadow(root, monkeypatch)
     _assert_native_product_receiver(root, active)
     _assert_native_receiver_process_interruption(tmp_path, root, active)
     _assert_crash_snapshot_guard(tmp_path, root, set_fixture_acl)
@@ -750,3 +751,74 @@ def _assert_native_factory_quick_ping(root, set_fixture_acl, monkeypatch):
                 owner.capture()
         with pytest.raises(ValueError, match="not active"):
             owner.capture()
+
+def _assert_native_detached_shadow(root, monkeypatch):
+    from dataclasses import replace
+    from hashlib import sha256
+    from uuid import UUID
+
+    from netconsole.repositories.v2_shadow import Shadow
+    from netconsole.storage.v2_windows_detached_shadow import (
+        WindowsDetachedShadowPin, verify_windows_test_detached_shadow,
+    )
+
+    pin = WindowsDetachedShadowPin(str(UUID(int=150)), str(UUID(int=151)), ("0" * 64,) * 4)
+    slot = root / pin.slot
+    slot.mkdir()
+    directory = slot / "v2-shadow"
+    shadow = Shadow(directory, pin.site)
+    shadow.create()
+    names = shadow.registered_files()
+    original_bytes = {name: (directory / name).read_bytes() for name in (*names, "ready")}
+    pin = replace(pin, content_sha256=tuple(sha256(original_bytes[name]).hexdigest() for name in names))
+    original_validate = Shadow._validated_files
+    validated = []
+
+    def watch_validation(repository, *, immutable_snapshot):
+        assert immutable_snapshot is True
+        validated.append(repository.site)
+        for name in (*names, "ready"):
+            with pytest.raises(OSError) as locked:
+                (directory / name).rename(slot / name)
+            assert locked.value.winerror == 32
+        return original_validate(repository, immutable_snapshot=immutable_snapshot)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Shadow, "_validated_files", watch_validation)
+        wrong = replace(pin, content_sha256=("f" * 64, *pin.content_sha256[1:]))
+        with pytest.raises(ValueError, match="content pin mismatch"):
+            verify_windows_test_detached_shadow(root, wrong)
+        for suffix in ("-wal", "-shm", "-journal"):
+            sidecar = directory / (names[0] + suffix)
+            sidecar.touch(exist_ok=False)
+            try:
+                with pytest.raises(ValueError, match="sidecars"):
+                    verify_windows_test_detached_shadow(root, pin)
+            finally:
+                sidecar.unlink()
+        assert validated == []
+        evidence = verify_windows_test_detached_shadow(root, pin)
+        assert validated == [pin.site]
+        assert evidence.pin == pin
+        assert evidence.domain_bytes == tuple(len(original_bytes[name]) for name in names)
+        wrong_site = replace(pin, site=str(UUID(int=152)))
+        with pytest.raises(ValueError, match="domain/site/schema mismatch"):
+            verify_windows_test_detached_shadow(root, wrong_site)
+    late_sidecar = directory / (names[0] + "-wal")
+
+    def insert_sidecar_after_validation(repository, *, immutable_snapshot):
+        result = original_validate(repository, immutable_snapshot=immutable_snapshot)
+        late_sidecar.touch(exist_ok=False)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Shadow, "_validated_files", insert_sidecar_after_validation)
+        try:
+            with pytest.raises(ValueError, match="sidecars"):
+                verify_windows_test_detached_shadow(root, pin)
+        finally:
+            late_sidecar.unlink(missing_ok=True)
+    assert {p.name: p.read_bytes() for p in directory.iterdir()} == original_bytes
+    after_release = slot / "post-verification"
+    (directory / names[0]).rename(after_release)
+    assert after_release.read_bytes() == original_bytes[names[0]]

@@ -234,7 +234,10 @@ class Shadow:
     @contextmanager
     def _db(
         self, domain: Domain, *, write=False, closed_snapshot=False, verify_journal_header=False,
+        immutable_snapshot=False,
     ) -> Iterator[sqlite3.Connection]:
+        if immutable_snapshot and (write or not closed_snapshot):
+            raise ValueError("immutable SQLite requires a pinned closed read snapshot")
         root = self._root()
         path = safe_path(root / _FILES[domain])
         for item in [
@@ -260,11 +263,10 @@ class Shadow:
                 header = snapshot.read(20)
             if not header.startswith(b"SQLite format 3\x00") or header[18:20] != b"\x01\x01":
                 raise ValueError("V2 shadow requires a DELETE journal header")
-        with closing(
-            sqlite3.connect(
-                path.as_uri() + ("?mode=rw" if write else "?mode=ro"), uri=True
-            )
-        ) as db:
+        uri = path.as_uri() + ("?mode=rw" if write else "?mode=ro")
+        if immutable_snapshot:
+            uri += "&immutable=1"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
             db.execute("PRAGMA trusted_schema=OFF")
             db.execute("PRAGMA foreign_keys=ON")
             if not write:
@@ -306,9 +308,16 @@ class Shadow:
 
     def validated_files(self) -> tuple[str, ...]:
         """Check all four registered closed SQLite files without mutating them."""
+        return self._validated_files(immutable_snapshot=False)
+
+    def _validated_files(self, *, immutable_snapshot: bool) -> tuple[str, ...]:
+        # Only a verifier already holding all native snapshot locks may set
+        # immutable_snapshot. Ordinary path reads retain SQLite locking.
         with ExitStack() as snapshots:
             domains = {
-                domain: snapshots.enter_context(self._db(domain, closed_snapshot=True))
+                domain: snapshots.enter_context(self._db(
+                    domain, closed_snapshot=True, immutable_snapshot=immutable_snapshot,
+                ))
                 for domain in _FILES
             }
             for domain, connection in domains.items():

@@ -192,20 +192,24 @@ class _Win32:
         return opened.end_of_file
 
     def read_snapshot(self, handle: int, length: int) -> bytes:
+        data = bytearray()
+        for chunk in self.snapshot_chunks(handle, length):
+            data.extend(chunk)
+        return bytes(data)
+
+    def snapshot_chunks(self, handle: int, length: int) -> Iterator[bytes]:
         remaining = length
         buffer = ctypes.create_string_buffer(min(max(1, remaining), 64 * 1024))
-        data = bytearray()
         while remaining:
             received = wintypes.DWORD()
             if not self.read_file(handle, buffer, min(remaining, len(buffer)), ctypes.byref(received), None):
                 raise ctypes.WinError(ctypes.get_last_error())
             if not 0 < received.value <= remaining:
                 raise ValueError("Windows TEST crash evidence ended before its fixed length")
-            data.extend(buffer.raw[:received.value])
             remaining -= received.value
+            yield buffer.raw[:received.value]
         if self.snapshot_length(handle, length) != length:
             raise ValueError("Windows TEST crash evidence changed while reading")
-        return bytes(data)
 
     def _require_local_ntfs(self, drive: str, handle: int) -> None:
         filesystem = ctypes.create_unicode_buffer(32)
