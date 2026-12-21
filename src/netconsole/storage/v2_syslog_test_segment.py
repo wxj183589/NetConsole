@@ -42,6 +42,20 @@ def _canonical(value: object) -> str:
     return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
 
 
+def append_durable_raw(raw: BinaryIO, *, confirmed_end: int, payload: bytes) -> None:
+    """Sync one append on an owned file; the caller commits the receipt separately.
+
+    The caller must hold exclusive write authority and confirm that the file
+    extent matches confirmed_end. On error, leave any unconfirmed bytes intact
+    for the caller's recovery path. A successful return is not a receipt.
+    """
+    raw.seek(confirmed_end)
+    if raw.write(payload) != len(payload):
+        raise OSError("short Raw segment write")
+    raw.flush()
+    os.fsync(raw.fileno())
+
+
 class _TestReceiptSegment:
     """One pre-existing segment and a dedicated WAL/FULL SQLite confirmation index."""
 
@@ -201,11 +215,7 @@ class _TestReceiptSegment:
             if confirmed_end + len(payload) > _MAX_SEGMENT:
                 raise ValueError("TEST segment byte limit exceeded")
             raw = syslog_raw or RawObject.from_bytes(self._stream.site_id, payload)
-            self._raw.seek(confirmed_end)
-            if self._raw.write(payload) != len(payload):
-                raise OSError("short Raw segment write")
-            self._raw.flush()
-            os.fsync(self._raw.fileno())
+            append_durable_raw(self._raw, confirmed_end=confirmed_end, payload=payload)
             self._index.execute(
                 "INSERT INTO test_syslog_receipt VALUES (?, ?, ?, ?, ?)",
                 (sequence, confirmed_end, raw.byte_length, raw.sha256, witness),
