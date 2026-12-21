@@ -13,7 +13,9 @@ from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.test_storage import safe_path
 from netconsole.core.v2_integer_identity import SourceDeviceKey, encode_id, require_id
 from netconsole.core.v2_integer_light_pack import decode_device_light_pack, device_light_pack_digest
-from netconsole.core.v2_static_snapshot_validation import StaticSnapshotPreflight, preflight_static_snapshot
+from netconsole.core.v2_static_snapshot_validation import (
+    StaticSnapshotPreflight, preflight_static_snapshot, validate_syslog_snapshot_settings,
+)
 
 _SCHEMA_VERSION = 3
 _STORES = {
@@ -71,6 +73,14 @@ _STORES = {
             vehicle_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(vehicle_id > 0),
             fleet_code TEXT NOT NULL UNIQUE CHECK(length(fleet_code) BETWEEN 1 AND 80),
             home_org_id INTEGER REFERENCES organizations(org_id)
+        ) STRICT;
+        CREATE TABLE syslog_settings (
+            site_id INTEGER PRIMARY KEY CHECK(site_id > 0),
+            bind_address TEXT NOT NULL CHECK(length(bind_address) BETWEEN 1 AND 15),
+            port INTEGER NOT NULL CHECK(port BETWEEN 1 AND 65535),
+            tcp_enabled INTEGER NOT NULL CHECK(tcp_enabled IN (0, 1)),
+            udp_enabled INTEGER NOT NULL CHECK(udp_enabled IN (0, 1)),
+            CHECK(tcp_enabled = 1 OR udp_enabled = 1)
         ) STRICT;
         CREATE TABLE sources (
             source_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(source_id > 0),
@@ -161,6 +171,10 @@ _STATIC_SITE_PROJECTIONS = (
     ("vehicles", ("vehicle_id", "fleet_code", "home_org_id"), (0, 2)),
 )
 
+_STATIC_COLLECTION_PROJECTIONS = (
+    ("syslog_settings", ("site_id", "bind_address", "port", "tcp_enabled", "udp_enabled"), (0,)),
+)
+
 
 def _scoped(root: Path) -> Path:
     approved = safe_path(test_data_root_base() / "_runs")
@@ -211,20 +225,25 @@ class IntegerSite:
             connection.close()
             raise
 
-    def export_static_snapshot(self, *, include_rail: bool = False, include_site_profile: bool = False) -> bytes:
+    def export_static_snapshot(
+        self, *, include_rail: bool = False, include_site_profile: bool = False, include_collection_config: bool = False,
+    ) -> bytes:
         """Export a single Static transaction; include_rail selects the versioned rail extension.
 
         Source bindings/receipts and all other domains are deliberately excluded.
         The original five-table endpoint remains unchanged. The rail extension
         preserves explicit station and FIT-AP associations without inference.
         """
-        if type(include_rail) is not bool or type(include_site_profile) is not bool:
+        if any(type(flag) is not bool for flag in (include_rail, include_site_profile, include_collection_config)):
             raise ValueError("snapshot feature flags must be booleans")
+        include_site_profile = include_site_profile or include_collection_config
         include_rail = include_rail or include_site_profile
-        schema = 3 if include_site_profile else (2 if include_rail else 1)
+        schema = 4 if include_collection_config else (3 if include_site_profile else (2 if include_rail else 1))
         projections = _STATIC_EXPORT_PROJECTIONS + (_STATIC_RAIL_PROJECTIONS if include_rail else ())
         if include_site_profile:
             projections += _STATIC_SITE_PROJECTIONS
+        if include_collection_config:
+            projections += _STATIC_COLLECTION_PROJECTIONS
         records = {}
         remaining = _STATIC_EXPORT_LIMIT
         with closing(self._open("static")) as db, db:
@@ -241,6 +260,10 @@ class IntegerSite:
                 "SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('site_profile','vehicles')"
             ).fetchone() != (2,):
                 raise ValueError("site does not have the profile snapshot schema")
+            if include_collection_config and db.execute(
+                "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='syslog_settings'"
+            ).fetchone() != (1,):
+                raise ValueError("site does not have the collection settings snapshot schema")
             for table, columns, integer_ids in projections:
                 order_by = ",".join(columns) if table == "fit_ap_segments" else columns[0]
                 rows = db.execute(
@@ -257,16 +280,53 @@ class IntegerSite:
                             payload[columns[index]] = encode_id(row[index])
                     if table == "devices":
                         payload["retired"] = bool(payload["retired"])
+                    if table == "syslog_settings":
+                        for key in ("tcp_enabled", "udp_enabled"):
+                            payload[key] = bool(payload[key])
                     items.append(payload)
                 records[table] = items
         if include_site_profile and [row["site_id"] for row in records["site_profile"]] != [encode_id(self.site_id)]:
             raise ValueError("site profile has not been initialized")
+        if include_collection_config and [row["site_id"] for row in records["syslog_settings"]] != [
+            encode_id(self.site_id),
+        ]:
+            raise ValueError("Syslog settings have not been initialized")
         snapshot = {"kind": "netconsole-v2-static-snapshot", "schema": schema,
                     "site_id": encode_id(self.site_id), "records": records}
         encoded = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
         if len(encoded) > _STATIC_EXPORT_BYTES:
             raise ValueError("Static snapshot exceeds its byte limit")
         return encoded
+
+    def set_syslog_settings(
+        self, *, bind_address: str = "0.0.0.0", port: int = 514,
+        tcp_enabled: bool = True, udp_enabled: bool = True,
+    ) -> None:
+        """Save startup configuration only; never starts or rebinds a listener."""
+        settings = validate_syslog_snapshot_settings({
+            "site_id": encode_id(self.site_id), "bind_address": bind_address, "port": port,
+            "tcp_enabled": tcp_enabled, "udp_enabled": udp_enabled,
+        })
+        with closing(self._open("static", writable=True)) as db, db:
+            db.execute(
+                """INSERT INTO syslog_settings VALUES (:site_id,:bind_address,:port,:tcp_enabled,:udp_enabled)
+                   ON CONFLICT(site_id) DO UPDATE SET bind_address=excluded.bind_address, port=excluded.port,
+                   tcp_enabled=excluded.tcp_enabled, udp_enabled=excluded.udp_enabled""", settings,
+            )
+
+    def read_syslog_settings(self) -> dict[str, object] | None:
+        """Read the saved site setting. Runtime admission remains separate."""
+        with closing(self._open("static")) as db:
+            row = db.execute(
+                "SELECT bind_address,port,tcp_enabled,udp_enabled FROM syslog_settings WHERE site_id=?",
+                (self.site_id,),
+            ).fetchone()
+        if row is None:
+            return None
+        return validate_syslog_snapshot_settings({
+            "site_id": encode_id(self.site_id), "bind_address": row[0], "port": row[1],
+            "tcp_enabled": bool(row[2]), "udp_enabled": bool(row[3]),
+        })
 
     def register_site_profile(self, display_name: str, line_org_id: int) -> None:
         line_org_id = require_id(line_org_id)
@@ -533,7 +593,10 @@ def _create_new_site(site: IntegerSite, *, snapshot: StaticSnapshotPreflight | N
             connection.execute("INSERT INTO site_meta VALUES (?, ?, ?)", (site.site_id, domain, _SCHEMA_VERSION))
             if snapshot is not None and domain == "static":
                 connection.execute("PRAGMA defer_foreign_keys=ON")
-                projections = _STATIC_EXPORT_PROJECTIONS + _STATIC_RAIL_PROJECTIONS + _STATIC_SITE_PROJECTIONS
+                projections = (
+                    _STATIC_EXPORT_PROJECTIONS + _STATIC_RAIL_PROJECTIONS
+                    + _STATIC_SITE_PROJECTIONS + _STATIC_COLLECTION_PROJECTIONS
+                )
                 for table, columns, _integer_ids in projections:
                     if table not in snapshot.records:
                         continue

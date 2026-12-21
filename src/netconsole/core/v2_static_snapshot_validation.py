@@ -7,6 +7,7 @@ reads a path, or applies any of the validated relationships.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from ipaddress import IPv4Address
 import json
 
 from netconsole.core.v2_integer_identity import decode_id, require_id
@@ -18,6 +19,7 @@ _KIND = "netconsole-v2-static-snapshot"
 _SCHEMA = 1
 _RAIL_SCHEMA = 2
 _SITE_PROFILE_SCHEMA = 3
+_COLLECTION_SCHEMA = 4
 _TABLE_FIELDS = {
     "organizations": ("org_id", "parent_org_id", "kind", "name"),
     "devices": ("device_id", "name", "kind", "org_id", "retired"),
@@ -33,6 +35,9 @@ _SITE_PROFILE_TABLE_FIELDS = {
     "site_profile": ("site_id", "display_name", "line_org_id"),
     "vehicles": ("vehicle_id", "fleet_code", "home_org_id"),
 }
+_COLLECTION_TABLE_FIELDS = {
+    "syslog_settings": ("site_id", "bind_address", "port", "tcp_enabled", "udp_enabled"),
+}
 _TABLE_ID_FIELD = {
     "organizations": "org_id",
     "devices": "device_id",
@@ -42,6 +47,7 @@ _TABLE_ID_FIELD = {
     "rail_segments": "segment_id",
     "site_profile": "site_id",
     "vehicles": "vehicle_id",
+    "syslog_settings": "site_id",
 }
 _DEVICE_KINDS = {"switch", "ac", "fit_ap", "mr", "other"}
 _ORGANIZATION_KINDS = {"line", "station", "depot", "parking_yard", "other"}
@@ -112,6 +118,23 @@ def _enum(value: object, allowed: set[str], where: str) -> str:
     return value
 
 
+def validate_syslog_snapshot_settings(settings: object) -> dict[str, object]:
+    """Validate portable listener settings only. This is never capture authority."""
+    row = _keys(settings, set(_COLLECTION_TABLE_FIELDS["syslog_settings"]), "Syslog settings")
+    address = _text(row["bind_address"], "syslog_settings.bind_address", 15)
+    try:
+        canonical = str(IPv4Address(address))
+    except ValueError as exc:
+        raise ValueError("Syslog requires an IPv4 bind address") from exc
+    port, tcp, udp = row["port"], row["tcp_enabled"], row["udp_enabled"]
+    if type(port) is not int or not 1 <= port <= 65_535:
+        raise ValueError("Syslog shared port is out of range")
+    if type(tcp) is not bool or type(udp) is not bool or not (tcp or udp):
+        raise ValueError("Syslog requires at least one enabled transport")
+    return {"site_id": _id(row["site_id"], "syslog_settings.site_id"),
+            "bind_address": canonical, "port": port, "tcp_enabled": tcp, "udp_enabled": udp}
+
+
 def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
     if table == "organizations":
         return {
@@ -143,6 +166,8 @@ def _parse_row(table: str, row: dict[str, object]) -> dict[str, object]:
             "device_id": _id(row["device_id"], "ports.device_id"),
             "name": _text(row["name"], "ports.name", 255),
         }
+    if table == "syslog_settings":
+        return validate_syslog_snapshot_settings(row)
     if table == "site_profile":
         return {
             "site_id": _id(row["site_id"], "site_profile.site_id"),
@@ -179,6 +204,8 @@ def _parse_records(records: dict[str, object], schema: int) -> dict[str, tuple[d
         tables.update(_RAIL_TABLE_FIELDS)
     if schema >= _SITE_PROFILE_SCHEMA:
         tables.update(_SITE_PROFILE_TABLE_FIELDS)
+    if schema >= _COLLECTION_SCHEMA:
+        tables.update(_COLLECTION_TABLE_FIELDS)
     if set(records) != set(tables):
         raise ValueError("Static snapshot must contain exactly the tables approved for its version")
     parsed: dict[str, tuple[dict[str, object], ...]] = {}
@@ -308,6 +335,12 @@ def _validate_relationships(records: dict[str, tuple[dict[str, object], ...]], s
                     raise ValueError("vehicle home must be a depot or a parking yard")
 
 
+    if "syslog_settings" in records:
+        settings = records["syslog_settings"]
+        if len(settings) != 1 or settings[0]["site_id"] != site_id:
+            raise ValueError("Syslog settings must contain exactly their own site identity")
+
+
 def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSnapshotPreflight:
     """Parse and validate one canonical producer payload without side effects."""
     expected_site_id = require_id(expected_site_id)
@@ -328,7 +361,7 @@ def preflight_static_snapshot(raw: bytes, *, expected_site_id: int) -> StaticSna
     root = _keys(body, {"kind", "schema", "site_id", "records"}, "Static snapshot")
     if (
         root["kind"] != _KIND or type(root["schema"]) is not int
-        or root["schema"] not in (_SCHEMA, _RAIL_SCHEMA, _SITE_PROFILE_SCHEMA)
+        or root["schema"] not in (_SCHEMA, _RAIL_SCHEMA, _SITE_PROFILE_SCHEMA, _COLLECTION_SCHEMA)
     ):
         raise ValueError("unrecognized Static snapshot contract")
     site_id = _id(root["site_id"], "site_id")
@@ -349,4 +382,5 @@ __all__ = [
     "StaticSnapshotPreflight",
     "preflight_static_snapshot",
     "validate_static_snapshot",
+    "validate_syslog_snapshot_settings",
 ]

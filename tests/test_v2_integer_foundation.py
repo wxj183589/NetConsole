@@ -491,3 +491,42 @@ def test_site_profile_snapshot_preserves_site_and_vehicle_identity(isolated):
     with pytest.raises(ValueError, match="own site identity"):
         foundation.initialize_integer_site_from_snapshot(rejected, 17, corrupt)
     assert not (rejected / "17").exists()
+
+
+def test_prepared_syslog_settings_portably_persist_without_runtime_activation(isolated):
+    import json
+
+    sender = foundation.initialize_integer_site(isolated, 29)
+    line = sender.register_organization("Line", "line")
+    sender.register_site_profile("Preview site", line)
+    with pytest.raises(ValueError, match="not been initialized"):
+        sender.export_static_snapshot(include_collection_config=True)
+    sender.set_syslog_settings()
+    assert sender.read_syslog_settings() == {
+        "site_id": 29, "bind_address": "0.0.0.0", "port": 514, "tcp_enabled": True, "udp_enabled": True,
+    }
+    sender.set_syslog_settings(bind_address="127.0.0.1", port=6514, udp_enabled=False)
+    with pytest.raises(ValueError, match="enabled transport"):
+        sender.set_syslog_settings(tcp_enabled=False, udp_enabled=False)
+    with pytest.raises(ValueError, match="shared port"):
+        sender.set_syslog_settings(port=True)
+    pack = sender.export_static_snapshot(include_collection_config=True)
+    assert json.loads(pack)["schema"] == 4
+    receiver_root = isolated.parent / "config-receiver"
+    receiver_root.mkdir()
+    receiver = foundation.initialize_integer_site_from_snapshot(receiver_root, 29, pack)
+    assert receiver.read_syslog_settings() == sender.read_syslog_settings()
+    assert receiver.export_static_snapshot(include_collection_config=True) == pack
+    assert json.loads(receiver.export_static_snapshot(include_site_profile=True))["schema"] == 3
+    assert not list((receiver.directory / "raw").iterdir())
+    with closing(receiver._open("tasks")) as db:
+        assert db.execute("SELECT count(*) FROM sessions").fetchone() == (0,)
+
+    wrong = isolated.parent / "config-reject"
+    wrong.mkdir()
+    body = json.loads(pack)
+    body["records"]["syslog_settings"][0]["site_id"] = 28
+    corrupt = json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+    with pytest.raises(ValueError, match="own site identity"):
+        foundation.initialize_integer_site_from_snapshot(wrong, 29, corrupt)
+    assert not (wrong / "29").exists()
