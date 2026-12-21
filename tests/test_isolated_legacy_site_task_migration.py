@@ -264,3 +264,76 @@ def test_rehearse_refuses_event_refs_without_result_tables(tmp_path):
     with pytest.raises(MigrationBlocked, match="缺失的正式结果表"):
         rehearse_site(tmp_path, "rail-test", _sha256(source))
     assert not (tmp_path / "candidate").exists()
+
+
+def _legacy_add_tombstones(source: Path, rows: list[tuple]) -> None:
+    with closing(sqlite3.connect(source)) as conn, conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS task_retention_tombstones"
+            "(task_id TEXT PRIMARY KEY, retired_at TEXT NOT NULL, reason TEXT NOT NULL)"
+        )
+        conn.executemany("INSERT INTO task_retention_tombstones VALUES (?, ?, ?)", rows)
+
+
+def test_rehearse_restores_retention_protection_after_resume(tmp_path):
+    from netconsole.models.task_snapshot import TaskEvent, TaskSnapshot
+    from netconsole.models.task_state import TaskState
+
+    source = _legacy_ref_source(tmp_path)
+    start = "2026-02-01T01:00:00Z"
+    end = "2026-02-02T01:00:00Z"
+    rows = [("retired-a", start, "terminal_history_retention"), ("retired-b", end, "operator cleanup")]
+    _legacy_add_tombstones(source, rows)
+    digest = _sha256(source)
+    # Tombstones are checkpointed before any live task or dependent result.
+    partial = rehearse_site(tmp_path, "rail-test", digest, batch_size=1, batch_limit=1)
+    assert partial["status"] == "IN_PROGRESS"
+    with closing(sqlite3.connect(partial["candidate"])) as candidate:
+        assert candidate.execute("SELECT * FROM task_retention_tombstones").fetchall() == rows[:1]
+        assert candidate.execute("SELECT count(*) FROM task_snapshots").fetchone() == (0,)
+
+    report = rehearse_site(tmp_path, "rail-test", digest, batch_size=1)
+    assert report["status"] == "PASS"
+    assert report["mapped_columns"]["task_retention_tombstones"] == ("task_id", "retired_at", "reason")
+    assert report["tables"]["task_retention_tombstones"] == {
+        "count": 2, "key_count": 2, "start": start, "end": end,
+    }
+    assert rehearse_site(tmp_path, "rail-test", digest, batch_size=1) == report
+    target = TaskRepository(report["candidate"])
+    for task_id, _, _ in rows:
+        assert target.has_retention_tombstone(task_id)
+        assert target.record(
+            TaskSnapshot(
+                task_id=task_id, task_type="fixture", task_name="fixture",
+                site_name="rail-test", status=TaskState.COMPLETED,
+                created_time=start, finished_time=start, updated_time=start, progress=100,
+            ),
+            TaskEvent(
+                event_id=f"event-{task_id}", task_id=task_id, type="finished",
+                time=start, source="test", payload={},
+            ),
+        ) is False
+        assert target.get(task_id) is None
+        assert target.list_events(task_id) == []
+    with closing(sqlite3.connect(report["candidate"])) as candidate:
+        assert candidate.execute("SELECT * FROM task_retention_tombstones ORDER BY task_id").fetchall() == rows
+    assert _sha256(source) == digest
+
+
+@pytest.mark.parametrize("task_id", ["child", "", " padded ", "\tretired", "retired\u3000", "retired\0id"])
+def test_rehearse_rejects_bad_tombstone_before_candidate(tmp_path, task_id):
+    source = _legacy_source(tmp_path)
+    _legacy_add_tombstones(source, [(task_id, "2026-02-01T01:00:00Z", "terminal_history_retention")])
+    with pytest.raises(MigrationBlocked, match="任务退役证据无效"):
+        rehearse_site(tmp_path, "rail-test", _sha256(source))
+    assert not (tmp_path / "candidate").exists()
+
+
+def test_rehearse_refuses_extra_candidate_tombstone_when_snapshot_had_no_retirement_table(tmp_path):
+    source = _legacy_source(tmp_path)
+    digest = _sha256(source)
+    report = rehearse_site(tmp_path, "rail-test", digest)
+    _legacy_add_tombstones(Path(report["candidate"]), [("unexpected", "2026-02-01", "unrelated")])
+    with pytest.raises(MigrationBlocked, match="来源快照没有的任务退役记录"):
+        rehearse_site(tmp_path, "rail-test", digest)
+    assert _sha256(source) == digest

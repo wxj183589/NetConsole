@@ -57,6 +57,8 @@ RESULT_COLUMNS = {
         "byte_size", "schema_version", "created_time", "content_sha256", "blob_codec", "blob_ready",
     },
 }
+RETENTION_TABLE = ("task_retention_tombstones", "task_id", "retired_at")
+RETENTION_COLUMNS = {"task_retention_tombstones": {"task_id", "retired_at", "reason"}}
 MR_MARKER = "online_mr_task_session_schema"
 MAX_RESULT_BYTES = 8 * 1024 * 1024
 MAX_RESULT_BLOB_BATCH = 4
@@ -198,6 +200,32 @@ def _check_result_links(connection: sqlite3.Connection, *, with_results: bool) -
             raise MigrationBlocked("旧任务结果内容、身份摘要或压缩完整性校验失败") from exc
 
 
+def _ordered_task_tables(*, with_results: bool, with_retention: bool) -> tuple:
+    tasks = (*TABLES[:1], *RESULT_TABLES, *TABLES[1:]) if with_results else TABLES
+    # Even a paused migration carries retirement evidence from its first table.
+    return (RETENTION_TABLE, *tasks) if with_retention else tasks
+
+
+def _check_retention(connection: sqlite3.Connection) -> None:
+    if connection.execute("""
+        SELECT 1 FROM task_retention_tombstones AS retired
+        LEFT JOIN task_snapshots AS live ON retired.task_id = live.task_id
+        WHERE typeof(retired.task_id) <> 'text' OR trim(retired.task_id) = ''
+           OR instr(retired.task_id, char(0))
+           OR typeof(retired.retired_at) <> 'text' OR trim(retired.retired_at) = ''
+           OR typeof(retired.reason) <> 'text' OR trim(retired.reason) = ''
+           OR live.task_id IS NOT NULL
+        LIMIT 1
+    """).fetchone():
+        raise MigrationBlocked("旧任务退役证据无效或同一任务仍为有效记录")
+    # The real repository normalizes caller IDs with str.strip(), including
+    # Unicode whitespace; never import records it cannot address consistently.
+    if any(not task_id or task_id.strip() != task_id for (task_id,) in connection.execute(
+        "SELECT task_id FROM task_retention_tombstones"
+    )):
+        raise MigrationBlocked("旧任务退役证据无效或同一任务仍为有效记录")
+
+
 def _inspect_source(
     connection: sqlite3.Connection, site_id: str
 ) -> dict[str, tuple[str, ...]]:
@@ -218,13 +246,17 @@ def _inspect_source(
     ))
     if with_results and not result_tables <= tables:
         raise MigrationBlocked("旧任务结果表或结果块表缺失")
-    specs = (*TABLES[:1], *RESULT_TABLES, *TABLES[1:]) if with_results else TABLES
+    retention_table = RETENTION_TABLE[0]
+    with_retention = retention_table in tables
+    specs = _ordered_task_tables(with_results=with_results, with_retention=with_retention)
+    required = REQUIRED_COLUMNS | RESULT_COLUMNS | RETENTION_COLUMNS
     for table, key, _ in specs:
         columns = connection.execute(f"PRAGMA table_xinfo({_quoted(table)})").fetchall()
         selected[table] = tuple(row[1] for row in columns)
         if (
             any(row[6] for row in columns)
-            or not (REQUIRED_COLUMNS | RESULT_COLUMNS)[table].issubset(selected[table])
+            or not required[table].issubset(selected[table])
+            or (table == retention_table and set(selected[table]) != required[table])
             or [row[1] for row in columns if row[5]] != [key]
         ):
             raise MigrationBlocked(f"未识别的旧 Task Center 表结构：{table}")
@@ -260,6 +292,8 @@ def _inspect_source(
     """).fetchone():
         raise MigrationBlocked("旧任务或事件存在无法由正式业务读取的标识")
     _check_task_links(connection, selected["task_snapshots"])
+    if with_retention:
+        _check_retention(connection)
     if with_results and (not {"result_id", "result_hash"} <= set(selected["task_snapshots"])
                          or "payload_json" not in selected["task_events"]):
         raise MigrationBlocked("旧任务快照或事件无法保留正式结果引用")
@@ -538,7 +572,8 @@ def rehearse_site(
             # not by manufacturing a session or changing target schema authority.
             report["source_online_mr_marker_version"] = mr_version
         with_results = "task_results" in selected
-        specs = (*TABLES[:1], *RESULT_TABLES, *TABLES[1:]) if with_results else TABLES
+        with_retention = RETENTION_TABLE[0] in selected
+        specs = _ordered_task_tables(with_results=with_results, with_retention=with_retention)
         with _open_owned_candidate(
             target, source, expected_sha256, TaskRepository
         ) as new:
@@ -553,6 +588,10 @@ def rehearse_site(
                 new.execute("BEGIN")
                 _check_integrity(new)
                 _check_task_links(new, selected["task_snapshots"])
+                if with_retention:
+                    _check_retention(new)
+                elif new.execute("SELECT 1 FROM task_retention_tombstones LIMIT 1").fetchone():
+                    raise MigrationBlocked("候选库包含来源快照没有的任务退役记录")
                 _check_result_links(new, with_results=with_results)
                 report["tables"] = _verify_rows(old, new, selected, batch_size, specs)
             report["target_schema_version"] = new.execute(
