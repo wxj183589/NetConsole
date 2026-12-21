@@ -1,11 +1,12 @@
 """Isolated integer Heartbeat admission, owned Raw, and native TEST proof."""
 
 from contextlib import closing
-from dataclasses import replace
+from dataclasses import asdict, replace
 from hashlib import sha256
 import json
 import os
 from threading import Event
+from weakref import ref
 
 import pytest
 
@@ -259,3 +260,45 @@ def test_actual_native_integer_heartbeat_reopens_exact_timed_receipts(scope):
     assert [fact[4] for fact in facts] == ["REPLY"] * 3
     assert [fact[3] for fact in facts] == [0, 1, 2]
     assert all(fact[1] == replay.receipts[fact[0] - 1].sha256 for fact in facts)
+
+
+
+def test_heartbeat_child_reference_released_only_after_confirmed_exit(scope, monkeypatch):
+    from netconsole.backend.electron_integer_heartbeat import IntegerHeartbeatTestApplication
+
+    site, identity = scope
+    launch = "a" * 32
+    manifest = {**asdict(identity), "task": "heartbeat", "profile": "heartbeat",
+                "launch_id": launch, "start_capability": "c" * 48}
+    monkeypatch.setattr(heartbeat, "_require_windows_loopback_runner", lambda: None)
+    owner = IntegerHeartbeatTestApplication(
+        manifest, site=site, launch_id=launch, session_token="different synthetic desktop session",
+    )
+
+    class Child:
+        returncode = None
+        missing_probe = False
+
+        def poll(self):
+            if self.missing_probe:
+                raise OSError("terminal observation unavailable")
+            return self.returncode
+
+    assert owner._exit_confirmed() is True
+    child = Child()
+    owner._observe_child(child)
+    observed = ref(child)
+    del child
+    assert owner._exit_confirmed() is False
+    assert observed() is not None
+
+    observed().missing_probe = True
+    with pytest.raises(OSError, match="terminal observation"):
+        owner._exit_confirmed()
+    assert observed() is not None
+
+    observed().missing_probe = False
+    observed().returncode = -1
+    assert owner._exit_confirmed() is True
+    assert observed() is None
+    assert owner._exit_confirmed() is True

@@ -84,7 +84,14 @@ class IntegerHeartbeatTestApplication:
 
     def _exit_confirmed(self) -> bool:
         with self._child_lock:
-            return self._child is None or self._child.poll() is not None
+            child = self._child
+            if child is not None:
+                if child.poll() is None:
+                    return False
+                # The native runner still owns its cleanup. Drop only our
+                # reference after positive exit proof so Popen can reap its handle.
+                self._child = None
+        return True
 
     def _capture(self):
         return native_heartbeat.capture_windows_test_integer_heartbeat(
