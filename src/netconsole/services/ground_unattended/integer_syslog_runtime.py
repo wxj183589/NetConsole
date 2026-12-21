@@ -19,7 +19,9 @@ from netconsole.services.ground_unattended.integer_syslog_ingress import (
     IntegerSyslogIngress,
     IntegerSyslogIngressState,
     IntegerSyslogRawHandoff,
+    validate_integer_syslog_test_config,
 )
+from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
 
 
 class IntegerSyslogFactsRawApi(IntegerSyslogRawHandoff, Protocol):
@@ -100,6 +102,15 @@ class IntegerSyslogRuntimeSession:
                 raise RuntimeError("integer Syslog runtime session is already running")
             self._durable.replay_facts()
             return self._ingress.start(host="127.0.0.1", port=port)
+
+    def reconfigure(self, config: SyslogListenerConfig, *, timeout: float = 2.0) -> tuple[str, int]:
+        """Validate before disturbing a live session; rebind only after confirmed drain."""
+        validate_integer_syslog_test_config(config)
+        with self._lock:
+            if not self._ingress.stop(timeout=timeout):
+                raise RuntimeError("integer Syslog runtime session drain is unconfirmed")
+            self._durable.replay_facts()
+            return self._ingress.start_configured(config)
 
     def request_shutdown(self) -> None:
         self._ingress.request_shutdown()

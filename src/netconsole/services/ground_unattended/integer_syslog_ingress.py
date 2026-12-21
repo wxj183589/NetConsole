@@ -35,6 +35,14 @@ _LOOPBACK_HOST = "127.0.0.1"
 _RECEIVE_TIMEOUT_SECONDS = 0.1
 
 
+def validate_integer_syslog_test_config(config: SyslogListenerConfig) -> None:
+    """Configured tests still cannot bind a field address or privileged port."""
+    if type(config) is not SyslogListenerConfig:
+        raise TypeError("integer Syslog requires a validated listener configuration")
+    if config.address != _LOOPBACK_HOST or config.port < 1024:
+        raise ValueError("integer TEST Syslog requires 127.0.0.1 and a high port")
+
+
 class IntegerSyslogIngressUnavailable(RuntimeError):
     """The integer site/run Raw handoff is not admitted or not usable."""
 
@@ -314,6 +322,15 @@ class IntegerSyslogIngress:
 
     def start(self, *, host: str = _LOOPBACK_HOST, port: int = 0) -> tuple[str, int]:
         self._validate_listener(host, port)
+        config = SyslogListenerConfig(address=host, port=port) if port else None
+        return self._start_listeners(config)
+
+    def start_configured(self, config: SyslogListenerConfig) -> tuple[str, int]:
+        """Use the product configuration shape without granting field capture authority."""
+        validate_integer_syslog_test_config(config)
+        return self._start_listeners(config)
+
+    def _start_listeners(self, config: SyslogListenerConfig | None) -> tuple[str, int]:
         with self._lifecycle_lock:
             with self._lock:
                 if any(worker.is_alive() for worker in self._workers):
@@ -329,10 +346,10 @@ class IntegerSyslogIngress:
                     "submit": self._submit_frame,
                     "report_rejection": self._report_rejection,
                 }
-                if port == 0:
+                if config is None:
                     listeners = bind_integer_test_ephemeral_syslog_listeners(**callbacks)
                 else:
-                    listeners = bind_syslog_listeners(SyslogListenerConfig(address=host, port=port), **callbacks)
+                    listeners = bind_syslog_listeners(config, **callbacks)
                 if listeners.tcp is not None:
                     # Keep this isolated owner bounded without changing shared framing.
                     listeners.tcp.request_timeout = _RECEIVE_TIMEOUT_SECONDS
