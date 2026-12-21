@@ -22,6 +22,9 @@ import type {
 import { activeTaskStatuses } from '../utils/taskStatus'
 import { activeSiteContext, siteContextState } from './siteContext'
 
+const TRACKSIDE_PROGRESS_REFRESH_MS = 1_000
+const TERMINAL_TASK_STATES = ['COMPLETED', 'FAILED', 'CANCELLED', 'ABORTED', 'STOPPED']
+
 export const useTaskStore = defineStore('tasks', () => {
   const tasks = ref<TaskItem[]>([])
   const selectedDetail = ref<TaskItem | null>(null)
@@ -40,6 +43,8 @@ export const useTaskStore = defineStore('tasks', () => {
   let detailSite = ''
   let deviceDetailOnly = false
   let listRefreshInFlight: Promise<void> | null = null
+  let listContextGeneration = 0
+  let listRefreshAbort: AbortController | null = null
   let detailBusy = false
   let detailContextGeneration = 0
   let logContextGeneration = 0
@@ -52,6 +57,9 @@ export const useTaskStore = defineStore('tasks', () => {
   let socket: WebSocket | null = null
   let socketReconnectTimer: number | null = null
   let socketRefreshTimer: number | null = null
+  let socketRefreshUrgent = false
+  let socketFollowup: Promise<void> | null = null
+  let nextTracksideProgressRefreshAt = 0
   let eventLogTimer: number | null = null
   let socketReconnectEnabled = false
   type TaskTerminalWaiter = {
@@ -74,28 +82,35 @@ export const useTaskStore = defineStore('tasks', () => {
   ))
 
   async function refresh(): Promise<void> {
+    if (siteContextState.value === 'switching') return
     if (listRefreshInFlight) return listRefreshInFlight
-    const request = refreshTaskList()
+    const controller = new AbortController()
+    listRefreshAbort = controller
+    const request = refreshTaskList(listContextGeneration, activeSiteContext.value?.siteId || '', controller.signal)
     listRefreshInFlight = request
     try {
       await request
     } finally {
       if (listRefreshInFlight === request) listRefreshInFlight = null
+      if (listRefreshAbort === controller) listRefreshAbort = null
     }
   }
 
-  async function refreshTaskList(): Promise<void> {
+  async function refreshTaskList(generation: number, site: string, signal: AbortSignal): Promise<void> {
     loading.value = !tasks.value.length
     try {
-      tasks.value = await listTasks()
+      const next = await listTasks(site, signal)
+      if (generation !== listContextGeneration) return
+      tasks.value = next
       settleTerminalWaiters()
       failures.value = 0
       error.value = ''
     } catch (_cause) {
+      if (generation !== listContextGeneration) return
       failures.value += 1
       if (failures.value >= 3) error.value = '任务中心刷新失败，请检查主程序服务。已降低刷新频率。'
     } finally {
-      loading.value = false
+      if (generation === listContextGeneration) loading.value = false
     }
   }
 
@@ -337,8 +352,22 @@ export const useTaskStore = defineStore('tasks', () => {
 
   watch(
     [() => activeSiteContext.value?.siteId, siteContextState],
-    ([site, state], [previousSite]) => {
-      if (state === 'switching' || site !== previousSite) setDetailVisible(false)
+    ([site, state], [previousSite, previousState]) => {
+      if (state === 'switching' || site !== previousSite) {
+        listContextGeneration += 1
+        listRefreshAbort?.abort()
+        listRefreshInFlight = null
+        clearSocketRefresh()
+        nextTracksideProgressRefreshAt = 0
+        tasks.value = []
+        loading.value = false
+        failures.value = 0
+        error.value = ''
+        setDetailVisible(false)
+      }
+      if (state === 'ready' && pollingConsumers.size && (site !== previousSite || previousState === 'switching')) {
+        scheduleSocketRefresh(true)
+      }
     },
     { flush: 'sync' },
   )
@@ -395,13 +424,16 @@ export const useTaskStore = defineStore('tasks', () => {
       void refreshLogs()
     }
     socket.onmessage = (message) => {
-      if (socket !== connected) return
+      if (socket !== connected || siteContextState.value === 'switching') return
       try {
         const event = JSON.parse(String(message.data)) as {
           type?: string
           task_id?: string
           payload?: {
             tasks?: TaskItem[]
+            state?: string
+            stage?: string
+            site_name?: string
             task_ids?: string[]
             acknowledged_at?: string
           }
@@ -421,10 +453,34 @@ export const useTaskStore = defineStore('tasks', () => {
           )
           return
         }
-        if (event.type !== 'heartbeat') {
-          scheduleSocketRefresh()
-          if (event.task_id && event.task_id === selected.value?.id) scheduleEventLogRefresh()
+        if (event.type === 'heartbeat') return
+        const task = event.task_id ? tasks.value.find((item) => item.id === event.task_id) : undefined
+        const activeSite = activeSiteContext.value?.siteId
+        const eventSite = event.payload?.site_name || task?.site_name
+        if (activeSite && eventSite && activeSite !== eventSite) return
+
+        const stage = event.payload?.stage || ''
+        const tracksideProgress = event.type === 'progress' && (
+          task?.type === 'trackside_ap_optical_update'
+          || stage === 'trackside_ap_optical_update'
+          || stage.startsWith('trackside_ap.')
+        )
+        if (tracksideProgress) {
+          // Limit only the noisy optical progress. REST remains authoritative;
+          // later events and regular polling still bring the current progress.
+          const now = Date.now()
+          if (!isTerminalSnapshot(task || null) && now >= nextTracksideProgressRefreshAt) {
+            nextTracksideProgressRefreshAt = now + TRACKSIDE_PROGRESS_REFRESH_MS
+            scheduleSocketRefresh()
+          }
+        } else {
+          const urgent = ['finished', 'error', 'cancelled'].includes(event.type || '')
+            || (event.type === 'state' && (
+              event.payload?.state === 'STOPPING' || TERMINAL_TASK_STATES.includes(event.payload?.state || '')
+            ))
+          scheduleSocketRefresh(urgent, urgent)
         }
+        if (event.task_id && event.task_id === selected.value?.id) scheduleEventLogRefresh()
       } catch {
         // REST 仍是事实来源；损坏事件由下一个正常事件或轮询恢复。
       }
@@ -443,8 +499,8 @@ export const useTaskStore = defineStore('tasks', () => {
     socketReconnectEnabled = false
     if (socketReconnectTimer !== null) window.clearTimeout(socketReconnectTimer)
     socketReconnectTimer = null
-    if (socketRefreshTimer !== null) window.clearTimeout(socketRefreshTimer)
-    socketRefreshTimer = null
+    clearSocketRefresh()
+    nextTracksideProgressRefreshAt = 0
     if (eventLogTimer !== null) window.clearTimeout(eventLogTimer)
     eventLogTimer = null
     const disconnected = socket
@@ -461,11 +517,38 @@ export const useTaskStore = defineStore('tasks', () => {
     }, 250)
   }
 
-  function scheduleSocketRefresh(immediate = false): void {
-    if (socketRefreshTimer !== null) return
+  function clearSocketRefresh(): void {
+    if (socketRefreshTimer !== null) window.clearTimeout(socketRefreshTimer)
+    socketRefreshTimer = null
+    socketRefreshUrgent = false
+    socketFollowup = null
+  }
+
+  function scheduleSocketRefresh(immediate = false, urgent = false): void {
+    if (socketRefreshTimer !== null) {
+      if (!urgent || socketRefreshUrgent) return
+      window.clearTimeout(socketRefreshTimer)
+    }
+    const generation = listContextGeneration
+    socketRefreshUrgent = urgent
     socketRefreshTimer = window.setTimeout(() => {
       socketRefreshTimer = null
-      void refresh()
+      socketRefreshUrgent = false
+      if (generation !== listContextGeneration) return
+      const inFlight = listRefreshInFlight
+      if (urgent && inFlight) {
+        // A completion may have arrived after the server started the current
+        // response. Keep one follow-up rather than losing the invalidation.
+        if (socketFollowup === inFlight) return
+        socketFollowup = inFlight
+        void inFlight.then(() => {
+          if (socketFollowup !== inFlight) return
+          socketFollowup = null
+          if (generation === listContextGeneration) void refresh()
+        })
+      } else {
+        void refresh()
+      }
     }, immediate ? 0 : 300)
   }
 
@@ -518,7 +601,7 @@ export const useTaskStore = defineStore('tasks', () => {
   }
 
   function isTerminalSnapshot(task: TaskItem | null): boolean {
-    return Boolean(task && ['COMPLETED', 'FAILED', 'CANCELLED', 'ABORTED', 'STOPPED'].includes(task.status))
+    return Boolean(task && TERMINAL_TASK_STATES.includes(task.status))
   }
 
   function hasTerminalLog(lines: TaskLogLine[]): boolean {
