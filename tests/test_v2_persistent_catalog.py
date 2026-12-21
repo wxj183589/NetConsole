@@ -1,0 +1,191 @@
+"""Real SQLite + existing auth/API on synthetic protected-roster fixtures.
+
+Only the Windows file/ACL API is emulated on Linux. No native ACL claim and no
+production path, Electron window, new default, or live network listener.
+"""
+from contextlib import closing, contextmanager
+import hashlib
+import json
+from pathlib import Path
+import sqlite3
+import stat
+import sys
+from types import ModuleType, SimpleNamespace
+
+import pytest
+from fastapi.testclient import TestClient
+
+from netconsole.backend.v2_persistent_catalog import open_v2_persistent_catalog
+from netconsole.repositories import v2_persistent_catalog as catalog
+from netconsole.core.runtime_environment import test_data_root_base as isolated_base
+from netconsole.repositories.v2_integer_foundation import initialize_integer_site
+
+_SITE = 9007199254740993
+_VOLUME = 7
+_ROOT_ID = "ab" * 16
+_TOKEN = "a-synthetic-desktop-session-value-for-v2"
+_LAUNCH = "a" * 32
+_PATH = "/api/v2/integer/catalog/devices"
+_HEADERS = {"x-netconsole-session": _TOKEN}
+
+
+def _snapshot(root):
+    return {p.relative_to(root).as_posix(): p.read_bytes() for p in root.rglob("*") if p.is_file()}
+
+
+@pytest.fixture
+def enrolled(monkeypatch, tmp_path):
+    monkeypatch.setenv("NETCONSOLE_PROJECT_ROOT", str(tmp_path / "checkout"))
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    monkeypatch.delenv("NETCONSOLE_DEV_REAL_DATA", raising=False)
+    root = isolated_base() / "_runs" / "catalogs" / "one"
+    root.mkdir(parents=True)
+    site = initialize_integer_site(root, _SITE)
+    site.register_device("SYNTHETIC ENROLLED CATALOG")
+    with closing(site._open("static", writable=True)) as db, db:
+        db.execute("INSERT INTO devices(device_id,name,kind) VALUES(?,?,'other')", (_SITE, "large device"))
+    fields = {
+        "kind": "netconsole-v2-persistent", "schema": 1, "profile": "integer-v2", "state": "READY",
+        "root_volume_id": f"{_VOLUME:016x}", "root_file_id": _ROOT_ID,
+        "site_id": str(_SITE), "site_schema": 3, "static_snapshot_sha256": "a" * 64,
+    }
+
+    @contextmanager
+    def root_pin(path):
+        assert path == root
+        if path.is_symlink():
+            raise ValueError("test emulation rejected linked root")
+        yield SimpleNamespace(volume_id=f"{_VOLUME:016x}", file_id=_ROOT_ID)
+
+    class WindowsFiles:
+        def open_checked(self, path, stack, *, directory, read_control, snapshot_reader):
+            assert read_control
+            assert snapshot_reader is not directory
+            info = path.lstat()
+            if directory and not stat.S_ISDIR(info.st_mode) or not directory and (
+                not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+            ):
+                raise ValueError("test emulation rejected alias or wrong file")
+            return path, SimpleNamespace(volume=_VOLUME)
+
+        def snapshot_length(self, path, limit):
+            size = path.stat().st_size
+            if size > limit:
+                raise ValueError("fixture metadata exceeds its limit")
+            return size
+
+        def read_snapshot(self, path, length):
+            with path.open("rb") as f:
+                return f.read(length)
+
+        def snapshot_chunks(self, path, length):
+            yield self.read_snapshot(path, min(length, 65536))
+
+    class WindowsAcl:
+        def check(self, handle, *, protected):
+            assert isinstance(handle, Path) and not protected
+
+    bootstrap = ModuleType("netconsole.storage.v2_persistent_bootstrap")
+    bootstrap.pin_persistent_windows_root = root_pin
+    monkeypatch.setitem(sys.modules, bootstrap.__name__, bootstrap)
+    monkeypatch.setattr(catalog, "_Win32", WindowsFiles)
+    monkeypatch.setattr(catalog, "_PrivateCaptureAcl", WindowsAcl)
+
+    def issue(**changes):
+        body = json.dumps({**fields, **changes}, sort_keys=True, separators=(",", ":")).encode()
+        (root / catalog._MARKER).write_bytes(body)
+        return catalog.TrustedV2CatalogEnrollment(root, _SITE, hashlib.sha256(body).hexdigest())
+
+    return site, issue
+
+
+def _open(enrollment):
+    return open_v2_persistent_catalog(enrollment, session_token=_TOKEN, launch_id=_LAUNCH)
+
+
+def test_product_catalog_real_authenticated_query_no_writes_or_fallback(enrolled):
+    site, issue = enrolled
+    enrollment = issue()
+    before = _snapshot(enrollment.root)
+    q = {"site_id": str(_SITE), "limit": 1}
+    with _open(enrollment) as app, TestClient(app) as client:
+        assert client.get(_PATH, params=q).status_code == 401
+        ready = client.get("/api/v2/integer/ready", headers=_HEADERS)
+        assert ready.json()["profile"] == "persistent-readonly"
+        assert ready.headers["cache-control"] == "no-store"
+        assert client.get(_PATH, params={**q, "site_id": "7001"}, headers=_HEADERS).status_code == 409
+        assert client.get(_PATH, params={**q, "after_id": "01"}, headers=_HEADERS).status_code == 400
+        first = client.get(_PATH, params=q, headers=_HEADERS)
+        assert first.json()["items"][0]["name"] == "SYNTHETIC ENROLLED CATALOG"
+        assert first.json()["next_cursor"] == 1
+        second = client.get(_PATH, params={**q, "after_id": "1"}, headers=_HEADERS)
+        assert second.json()["items"][0]["device_id"] == str(_SITE)
+        assert client.post(_PATH, headers=_HEADERS).status_code == 405
+        assert client.get("/api/device-management/devices", headers=_HEADERS).status_code == 404
+        assert client.get("/api/v2/integer/quick-ping/status", headers=_HEADERS).status_code == 404
+        assert client.post("/api/v2/integer/syslog/start", headers=_HEADERS).status_code == 404
+        with catalog.open_pinned_catalog_scope(enrollment) as scoped, closing(scoped._open("static")) as db:
+            assert db.execute("PRAGMA query_only").fetchone() == (1,)
+            with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                db.execute("DELETE FROM devices")
+    assert _snapshot(enrollment.root) == before
+    assert site.device(1) == (1, "SYNTHETIC ENROLLED CATALOG", False)
+    with TestClient(app) as client:
+        assert client.get(_PATH, params=q, headers=_HEADERS).status_code == 503
+
+
+@pytest.mark.parametrize("changes", [
+    {"state": "INCOMPLETE"}, {"site_id": "7001"}, {"site_schema": 99},
+    {"root_volume_id": "a" * 16}, {"root_file_id": "a" * 32}, {"extra": True},
+])
+def test_rejects_even_hash_pinned_wrong_marker_or_native_identity(enrolled, changes):
+    _, issue = enrolled
+    with pytest.raises(ValueError), _open(issue(**changes)):
+        pytest.fail("not enrolled")
+
+
+def test_rejects_missing_marker_and_unpinned_replacement(enrolled):
+    _, issue = enrolled
+    original = issue()
+    issue(profile="replacement")
+    with pytest.raises(ValueError, match="pin mismatch"), _open(original):
+        pytest.fail("must not self-pin current bytes")
+    (original.root / catalog._MARKER).unlink()
+    with pytest.raises(FileNotFoundError), _open(original):
+        pytest.fail("missing marker")
+
+
+def test_rejects_same_schema_wrong_domain_and_any_live_sidecar(enrolled):
+    site, issue = enrolled
+    enrollment = issue()
+    path = site.directory / "history.sqlite3"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("UPDATE site_meta SET domain='tasks'")
+    with pytest.raises(ValueError, match="database identity mismatch"), _open(enrollment):
+        pytest.fail("mixed domain")
+    (site.directory / "history.sqlite3-wal").write_bytes(b"unconfirmed TEST sidecar")
+    with pytest.raises(ValueError, match="closed, checkpointed"), _open(enrollment):
+        pytest.fail("live sidecar")
+
+
+def test_rejects_aliased_marker_even_when_bytes_match(enrolled):
+    _, issue = enrolled
+    enrollment = issue()
+    original = enrollment.root / catalog._MARKER
+    displaced = enrollment.root / "copied-fixture"
+    original.rename(displaced)
+    original.hardlink_to(displaced)
+    with pytest.raises(ValueError, match="rejected alias"), _open(enrollment):
+        pytest.fail("aliased marker")
+
+
+def test_rejects_wal_header_in_absence_of_sidecars(enrolled):
+    site, issue = enrolled
+    enrollment = issue()
+    path = site.directory / "history.sqlite3"
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    assert not path.with_name("history.sqlite3-wal").exists()
+    with pytest.raises(ValueError, match="rollback-format"), _open(enrollment):
+        pytest.fail("WAL-format DB not writable even when fully checkpointed")

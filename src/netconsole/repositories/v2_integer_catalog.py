@@ -6,11 +6,13 @@ from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
 from sqlite3 import Connection
-from typing import Generic, TypeVar
+from typing import Generic, Protocol, TypeVar
 
 from netconsole.core.v2_integer_identity import require_id
 
-from .v2_integer_foundation import IntegerSite
+class CatalogReadScope(Protocol):
+    def _open(self, store: str) -> Connection: ...
+
 
 MAX_PAGE_SIZE = 500
 
@@ -74,7 +76,7 @@ def _limit(value: int) -> int:
 
 
 def _read_page(
-    site: IntegerSite,
+    site: CatalogReadScope,
     *,
     table: str,
     key_column: str,
@@ -148,7 +150,7 @@ def _child_rows(
 class IntegerCatalog:
     """Read-only access to the static catalog of one ``IntegerSite``."""
 
-    site: IntegerSite
+    site: CatalogReadScope
 
     def list_devices(
         self, *, after_id: int | None = None, limit: int = 100
