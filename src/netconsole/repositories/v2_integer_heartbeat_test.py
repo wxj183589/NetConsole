@@ -97,3 +97,58 @@ def finish_heartbeat_test_claim(site, scope, state) -> None:
 def _transition(db, scope, before, after):
     if db.execute("UPDATE tasks SET state=? WHERE task_id=? AND state=?", (after, scope.task_id, before)).rowcount != 1:
         raise PermissionError("Heartbeat TEST claim was lost")
+
+
+def _require_history_feature(db) -> None:
+    from netconsole.repositories.v2_integer_foundation import _HEARTBEAT_TEST_HISTORY_DDL
+
+    row = db.execute(
+        "SELECT sql FROM sqlite_schema WHERE type='table' AND name='heartbeat_test_facts_v1'",
+    ).fetchone()
+    if row is None or " ".join(row[0].split()) != " ".join(_HEARTBEAT_TEST_HISTORY_DDL.split()):
+        raise ValueError("integer Heartbeat TEST History feature is not initialized")
+
+
+def require_heartbeat_test_history(site) -> None:
+    with closing(site._open("history")) as db:
+        _require_history_feature(db)
+
+
+_HISTORY_FIELDS = (
+    "receipt_sequence,receipt_digest,host_read_time,probe_sequence,outcome,rtt_ms,timeout_ms,"
+    "planned_ns,send_started_ns,send_returned_ns,deadline_ns,event_ns,skipped_slots"
+)
+
+
+def _history_scope(scope):
+    return (scope.task_id, scope.source_id, scope.generation_id, scope.device_id, scope.address_id, scope.role)
+
+
+def publish_heartbeat_test_history(site, scope, records) -> None:
+    require_heartbeat_test_claim(site, scope, HeartbeatClaim.RUNNING)
+    if type(records) is not tuple or len(records) != 3:
+        raise ValueError("Heartbeat History requires exactly three verified native probe records")
+    with closing(site._open("history", writable=True)) as db, db:
+        _require_history_feature(db)
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute("BEGIN IMMEDIATE")
+        db.executemany(
+            "INSERT INTO heartbeat_test_facts_v1 "
+            "(session_id,task_id,source_id,generation_id,device_id,address_id,role," + _HISTORY_FIELDS
+            + ") VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ((scope.session_id, *_history_scope(scope), *record) for record in records),
+        )
+
+
+def read_heartbeat_test_history(site, scope) -> tuple[tuple, ...]:
+    require_heartbeat_test_claim(site, scope, HeartbeatClaim.COMPLETED)
+    with closing(site._open("history")) as db:
+        _require_history_feature(db)
+        rows = db.execute(
+            "SELECT task_id,source_id,generation_id,device_id,address_id,role," + _HISTORY_FIELDS
+            + " FROM heartbeat_test_facts_v1 WHERE session_id=? ORDER BY receipt_sequence LIMIT 4",
+            (scope.session_id,),
+        ).fetchall()
+    if len(rows) != 3 or any(row[:6] != _history_scope(scope) for row in rows):
+        raise ValueError("Heartbeat History scope or batch does not match the completed TEST task")
+    return tuple(row[6:] for row in rows)

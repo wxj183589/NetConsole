@@ -168,6 +168,36 @@ _STORES = {
         ) STRICT;
     """,
 }
+# Provisioned by the isolated TEST initializer only, never the persistent
+# operator's unchanged canonical default build.
+_HEARTBEAT_TEST_HISTORY_DDL = """
+CREATE TABLE heartbeat_test_facts_v1 (
+    session_id INTEGER NOT NULL CHECK(session_id > 0),
+    receipt_sequence INTEGER NOT NULL CHECK(receipt_sequence BETWEEN 1 AND 128),
+    task_id INTEGER NOT NULL CHECK(task_id > 0),
+    source_id INTEGER NOT NULL CHECK(source_id > 0),
+    generation_id INTEGER NOT NULL CHECK(generation_id > 0),
+    device_id INTEGER NOT NULL CHECK(device_id > 0),
+    address_id INTEGER NOT NULL CHECK(address_id > 0),
+    role TEXT NOT NULL CHECK(role IN ('PRIMARY', 'BACKUP')),
+    receipt_digest TEXT NOT NULL CHECK(length(receipt_digest) = 64),
+    host_read_time TEXT NOT NULL,
+    probe_sequence INTEGER NOT NULL CHECK(probe_sequence BETWEEN 0 AND 2),
+    outcome TEXT NOT NULL CHECK(outcome IN ('REPLY', 'TIMEOUT')),
+    rtt_ms REAL,
+    timeout_ms INTEGER NOT NULL CHECK(timeout_ms = 1000),
+    planned_ns INTEGER NOT NULL CHECK(planned_ns > 0),
+    send_started_ns INTEGER NOT NULL CHECK(send_started_ns > 0),
+    send_returned_ns INTEGER NOT NULL CHECK(send_returned_ns > 0),
+    deadline_ns INTEGER NOT NULL CHECK(deadline_ns - send_started_ns = 1000000000),
+    event_ns INTEGER NOT NULL CHECK(event_ns > 0),
+    skipped_slots INTEGER NOT NULL CHECK(skipped_slots >= 0),
+    CHECK((outcome = 'TIMEOUT' AND rtt_ms IS NULL)
+       OR (outcome = 'REPLY' AND rtt_ms IS NOT NULL AND rtt_ms BETWEEN 0 AND 1000)),
+    PRIMARY KEY(session_id, receipt_sequence),
+    UNIQUE(session_id, probe_sequence)
+) STRICT
+"""
 _DATA_LAYERS = ("raw", "facts", "derived", "archive")
 _STATIC_EXPORT_LIMIT = 50_000
 _STATIC_EXPORT_BYTES = 16 * 1024 * 1024
@@ -605,17 +635,22 @@ def initialize_integer_site_from_snapshot(root: Path, site_id: int, data: bytes)
 def _create_new_site(site: IntegerSite, *, snapshot: StaticSnapshotPreflight | None = None) -> IntegerSite:
     folder = site.directory
     folder.mkdir()
-    _build_integer_site(folder, site.site_id, snapshot=snapshot)
+    _build_integer_site(folder, site.site_id, snapshot=snapshot, include_heartbeat_test_history=True)
     return site
 
 
 def _build_integer_site(
     folder: Path, site_id: int, *, snapshot: StaticSnapshotPreflight | None = None,
+    include_heartbeat_test_history: bool = False,
 ) -> None:
     """Build one already-admitted directory with the canonical V2 foundation."""
     site_id = require_id(site_id)
     if not isinstance(folder, Path) or not folder.is_dir():
         raise ValueError("integer site build directory must already exist")
+    if include_heartbeat_test_history:
+        _scoped(folder.parent)
+        if folder.name != str(site_id) or safe_path(folder) != folder:
+            raise ValueError("Heartbeat TEST History requires the canonical isolated integer site")
     for domain, schema in _STORES.items():
         location = folder / f"{domain}.sqlite3"
         with closing(sqlite3.connect(location)) as connection, connection:
@@ -625,6 +660,8 @@ def _build_integer_site(
                 "domain TEXT NOT NULL, version INTEGER NOT NULL) STRICT;" + schema,
             )
             connection.execute("INSERT INTO site_meta VALUES (?, ?, ?)", (site_id, domain, _SCHEMA_VERSION))
+            if include_heartbeat_test_history and domain == "history":
+                connection.execute(_HEARTBEAT_TEST_HISTORY_DDL)
             if snapshot is not None and domain == "static":
                 connection.execute("PRAGMA defer_foreign_keys=ON")
                 projections = (
