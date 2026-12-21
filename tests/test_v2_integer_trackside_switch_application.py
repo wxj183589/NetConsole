@@ -581,3 +581,70 @@ def test_registered_headless_switch_reader_rejects_unpinned_raw_and_new_publicat
     assert next_run.current_published
     with pytest.raises(PermissionError, match="does not match the current publication"):
         reader.read()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows native closed-writer test")
+def test_windows_finite_switch_issues_read_back_terminal_and_rejects_writer_reentry(managed_switch):
+    site, request, capture_root = managed_switch
+    result = IntegerTracksideSwitchOwner(site, request, capture_root, lambda *_: _LIST).collect()
+    proof = result.windows_terminal_proof
+    assert result.current_published and proof is not None
+    raw = runtime._raw_sink(capture_root, result.stream)
+    assert {f.name for f in raw.stream_root.iterdir()} == {"source.json", "1.raw", "1.json", "generation.seal"}
+    snapshot = {f.name: f.read_bytes() for f in raw.stream_root.iterdir()}
+    assert proof.marker_sha256 == sha256(snapshot["generation.seal"]).hexdigest()
+    assert proof.generation.raw_byte_count == len(_LIST.encode()) and proof.generation.confirmed_count == 1
+    assert proof.generation.source_descriptor_sha256 == sha256(snapshot["source.json"]).hexdigest()
+    retained = raw.replay(ObservationKey(result.stream, 1))
+    with pytest.raises(ValueError, match="cannot accept writes"):
+        raw.commit(retained.received)
+    with pytest.raises(ValueError, match="cannot accept writes"):
+        raw.register_source_descriptor(runtime._source_descriptor(result.target))
+    assert {f.name: f.read_bytes() for f in raw.stream_root.iterdir()} == snapshot
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows native closed-writer test")
+def test_windows_seal_failure_preserves_raw_and_prior_current(managed_switch, monkeypatch):
+    from netconsole.storage.v2_windows_integer_trackside_switch_raw import WindowsIntegerTracksideSwitchRaw
+
+    site, request, capture_root = managed_switch
+
+    def collect(reply):
+        return IntegerTracksideSwitchOwner(site, request, capture_root, lambda *_: reply).collect()
+
+    first = collect(_LIST)
+
+    def insert_unsettled_artifact(sink, *args, **kwargs):
+        outsider = sink.stream_root / "unexpected.sidecar"
+        outsider.write_bytes(b"unsettled synthetic evidence")
+        return original(sink, *args, **kwargs)
+
+    original = WindowsIntegerTracksideSwitchRaw.seal
+    monkeypatch.setattr(WindowsIntegerTracksideSwitchRaw, "seal", insert_unsettled_artifact)
+    failed = collect(_EMPTY)
+    assert failed.status == "FAILED" and failed.failure_code == "RAW_CLOSE_UNCONFIRMED"
+    assert failed.windows_terminal_proof is None and failed.raw_persisted == 1
+    assert read_switch_lldp_current(site, request.device_id, request.address_id).run_id == first.run_id
+    raw = runtime._raw_sink(capture_root, failed.stream)
+    assert not (raw.stream_root / "generation.seal").exists()
+    assert raw.replay(ObservationKey(failed.stream, 1)).received.capture.payload == _EMPTY.encode()
+
+
+@pytest.mark.skipif(os.name != "nt", reason="Windows native closed-writer test")
+def test_windows_seal_rejects_corrupt_existing_receipt_without_marker(managed_switch, monkeypatch):
+    from netconsole.storage.v2_windows_integer_trackside_switch_raw import WindowsIntegerTracksideSwitchRaw
+
+    site, request, capture_root = managed_switch
+    original = WindowsIntegerTracksideSwitchRaw.seal
+
+    def damage_receipt(sink, *args, **kwargs):
+        (sink.stream_root / "1.json").write_bytes(b"{}")
+        return original(sink, *args, **kwargs)
+
+    monkeypatch.setattr(WindowsIntegerTracksideSwitchRaw, "seal", damage_receipt)
+    result = IntegerTracksideSwitchOwner(site, request, capture_root, lambda *_: _LIST).collect()
+    assert result.failure_code == "RAW_CLOSE_UNCONFIRMED" and result.windows_terminal_proof is None
+    raw = runtime._raw_sink(capture_root, result.stream)
+    assert not (raw.stream_root / "generation.seal").exists()
+    assert (raw.stream_root / "1.raw").read_bytes() == _LIST.encode()
+    assert read_switch_lldp_current(site, request.device_id, request.address_id) is None

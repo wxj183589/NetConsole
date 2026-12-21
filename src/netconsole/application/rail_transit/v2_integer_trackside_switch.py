@@ -10,6 +10,7 @@ from pathlib import Path
 import re
 from sqlite3 import Connection
 from threading import Event, Lock
+from typing import TYPE_CHECKING
 from uuid import UUID, uuid4, uuid5
 
 from netconsole.adapters.h3c.h3c_interface_parser import normalize_interface
@@ -37,6 +38,10 @@ from netconsole.repositories.v2_integer_switch_lldp_test import (
 )
 from netconsole.services.switch_lldp_v2 import LLDP_CAPTURE_BYTES, LLDP_SELECTORS
 from netconsole.storage.v2_collection_file_raw import FileReceiptSink
+
+
+if TYPE_CHECKING:
+    from netconsole.storage.v2_windows_integer_trackside_switch_raw import WindowsSwitchTerminalProof
 
 _ROLES = frozenset({"PRIMARY", "BACKUP"})
 _INTEGER_RAW_NAMESPACE = UUID("b6e7a0d1-5a5d-4b2f-8e26-6f6a7cc7e21a")
@@ -137,6 +142,7 @@ class IntegerTracksideSwitchRun:
     status: str
     failure_code: str | None
     run_id: int
+    windows_terminal_proof: WindowsSwitchTerminalProof | None = None
 
     @property
     def raw_persisted(self) -> int:
@@ -339,7 +345,8 @@ class IntegerTracksideSwitchOwner:
             local_device_id=target.local_device_id, raw_session=stream.session_id,
         )
         sink = _raw_sink(self._capture_root, stream)
-        sink.register_source_descriptor(_source_descriptor(target))
+        descriptor = _source_descriptor(target)
+        sink.register_source_descriptor(descriptor)
 
         current: list[dict[str, object | None]] | None = None
 
@@ -386,6 +393,13 @@ class IntegerTracksideSwitchOwner:
             if isinstance(progress.last_issue, CollectionIssue)
             else "PROJECT_FAILED"
         )
+        terminal_proof = None
+        if os.name == "nt" and progress.persisted == 1:
+            try:
+                terminal_proof = sink.seal(descriptor, max_response_bytes=LLDP_CAPTURE_BYTES)
+            except (OSError, ValueError):
+                if failure is None:
+                    failure = "RAW_CLOSE_UNCONFIRMED"
         # Serialize stop vs. publication for this one owner. Other owners and
         # processes are ordered by the Dynamic SQLite transaction, not this lock.
         with self._lock:
@@ -406,6 +420,7 @@ class IntegerTracksideSwitchOwner:
             status="SUCCESS" if completion == "PUBLISHED" else completion,
             failure_code=failure,
             run_id=run_id,
+            windows_terminal_proof=terminal_proof,
         )
 
 
