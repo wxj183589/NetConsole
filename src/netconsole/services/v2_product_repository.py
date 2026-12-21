@@ -24,6 +24,11 @@ from netconsole.core.v2_identity_contract import (
 from netconsole.repositories.v2_shadow import FactKind, Shadow
 from netconsole.services.h3c_command_journal import IsolatedH3CJournal
 from netconsole.services.v2_raw_response_store import require_isolated_raw_workspace
+from netconsole.storage.v2_shadow_switch import GenerationPin
+from netconsole.storage.v2_windows_detached_shadow import (
+    resolve_windows_test_detached_binding,
+    verify_windows_test_detached_migration,
+)
 
 
 class RepositoryUnavailable(RuntimeError):
@@ -64,16 +69,7 @@ class ProductRepositoryReader:
             )
         except (ValueError, OSError, sqlite3.Error) as exc:
             raise RepositoryUnavailable("V2 Static unavailable") from exc
-        if device is None:
-            return None
-        return {
-            "site_id": self.site,
-            "authority": authority,
-            "incarnation": incarnation,
-            "domain": domain,
-            "local_id": local_id,
-            "device_id": device,
-        }
+        return _binding_result(self.site, authority, incarnation, domain, local_id, device)
 
     def receipts(self, batch: BatchKey) -> dict | None:
         try:
@@ -181,6 +177,56 @@ class ProductRepositoryReader:
             "source_profile": row[3],
             "target_role": row[4],
         }
+
+
+def _binding_result(
+    site: str, authority: str, incarnation: str, domain: str, local_id: int, device: str | None,
+) -> dict | None:
+    if device is None:
+        return None
+    return {
+        "site_id": site, "authority": authority, "incarnation": incarnation,
+        "domain": domain, "local_id": local_id, "device_id": device,
+    }
+
+
+@dataclass(frozen=True, slots=True)
+class WindowsDetachedBindingReader:
+    """Explicit TEST authority for the existing device-binding response only."""
+
+    capture_root: Path
+    pin: GenerationPin
+
+    @property
+    def site(self) -> str:
+        return self.pin.site
+
+    def require_app_scope(self, paths: PathResolver) -> None:
+        if (
+            not isinstance(self.capture_root, Path)
+            or type(self.pin) is not GenerationPin
+            or paths.data_root != self.capture_root.parent / "active"
+            or paths.data_environment.mode is not DataEnvironmentMode.TEST
+            or os.environ.get("NETCONSOLE_DEV_REAL_DATA") == "1"
+            or product_repository_is_requested()
+        ):
+            raise ValueError("detached binding requires the sole isolated TEST authority")
+        verify_windows_test_detached_migration(self.capture_root, self.pin)
+
+    def device_binding(self, authority: str, incarnation: str, domain: str, local_id: int) -> dict | None:
+        _uuid(authority)
+        _uuid(incarnation)
+        _token(domain)
+        _num(local_id)
+        try:
+            if os.environ.get("NETCONSOLE_DEV_REAL_DATA") == "1" or product_repository_is_requested():
+                raise ValueError("isolated TEST authority changed")
+            device = resolve_windows_test_detached_binding(
+                self.capture_root, self.pin, authority, incarnation, domain, local_id,
+            )
+        except (ValueError, OSError, sqlite3.Error) as exc:
+            raise RepositoryUnavailable("V2 Static unavailable") from exc
+        return _binding_result(self.site, authority, incarnation, domain, local_id, device)
 
 
 _PRODUCT_REPOSITORY_SETTINGS = (

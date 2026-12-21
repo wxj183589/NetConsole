@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from fastapi import APIRouter, HTTPException, Request
+from fastapi import APIRouter, HTTPException, Request, Response
 
 from netconsole.core.v2_identity_contract import BatchKey, ObservationKey, StreamKey
 from netconsole.services.v2_product_repository import (
@@ -11,6 +11,7 @@ from netconsole.services.v2_product_repository import (
 )
 
 site_router = APIRouter(prefix="/v2/sites/{site_uuid}", tags=["v2-repository"])
+binding_router = APIRouter(prefix="/v2/sites/{site_uuid}", tags=["v2-repository"])
 
 
 def _reader(request: Request, site_uuid: str) -> ProductRepositoryReader:
@@ -76,16 +77,23 @@ def _lookup(read, *args):
     return result
 
 
-@site_router.get("/bindings/{authority}/{incarnation}/{domain}/{local_id}")
+@binding_router.get("/bindings/{authority}/{incarnation}/{domain}/{local_id}")
 def binding(
     request: Request,
+    response: Response,
     site_uuid: str,
     authority: str,
     incarnation: str,
     domain: str,
     local_id: int,
 ) -> dict:
-    reader = _reader(request, site_uuid)
+    reader = getattr(request.app.state, "v2_detached_binding_reader", None)
+    if reader is None:
+        reader = _reader(request, site_uuid)
+    else:
+        if site_uuid != reader.site:
+            raise HTTPException(status_code=404, detail="Unknown V2 site")
+        response.headers["Cache-Control"] = "no-store"
     return _lookup(reader.device_binding, authority, incarnation, domain, local_id)
 
 
@@ -136,6 +144,7 @@ def current(
 
 router = APIRouter()
 router.include_router(site_router)
+router.include_router(binding_router)
 
 
 @router.get(

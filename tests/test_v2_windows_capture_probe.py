@@ -916,7 +916,68 @@ def _assert_native_detached_migration(root, shadow_pin, slot, set_fixture_acl, m
         assert resolve_windows_test_detached_binding(root, pin, authority, incarnation, "static", 7) == device
         assert resolve_windows_test_detached_binding(root, pin, authority, incarnation, "static", 8) is None
         assert len(looked_up) == 2
+        _assert_native_detached_binding_http(root, pin, binding, report_path, monkeypatch)
+        assert len(looked_up) == 3
     moved = legacy.with_suffix(".renamed")
     legacy.rename(moved)
     moved.rename(legacy)
     assert sha256(legacy.read_bytes()).hexdigest() == legacy_digest
+
+def _assert_native_detached_binding_http(root, pin, binding, report_path, monkeypatch):
+    from uuid import UUID
+
+    from fastapi.testclient import TestClient
+
+    from netconsole.backend.api import main
+    from netconsole.core.paths import PathResolver
+    from netconsole.core.runtime_mode import RuntimeMode
+    from netconsole.services.v2_product_repository import WindowsDetachedBindingReader
+
+    token = "I" * 48
+    auth = {"x-netconsole-session": token}
+    authority, incarnation, device = binding
+    url = f"/api/v2/sites/{pin.site}/bindings/{authority}/{incarnation}/static/7"
+    reader = WindowsDetachedBindingReader(root, pin)
+    active = root.parent / "active"
+    scope = PathResolver(root.parent / "app", active)
+    original_names = sorted(p.name for p in active.iterdir())
+
+    def unexpected_bootstrap(*args, **kwargs):
+        pytest.fail("detached binding TEST app ran mutable product bootstrap")
+
+    with monkeypatch.context() as scoped:
+        scoped.setattr(main, "recover_incomplete_upgrades", unexpected_bootstrap)
+        with pytest.raises(ValueError, match="session-protected"):
+            main.create_app(RuntimeMode.TEST, paths=scope, local_test_detached_binding=reader)
+        scoped.setenv("NETCONSOLE_DEV_REAL_DATA", "1")
+        with pytest.raises(ValueError, match="sole isolated"):
+            main.create_app(
+                RuntimeMode.TEST, paths=scope, desktop_session_token=token, local_test_detached_binding=reader,
+            )
+        scoped.delenv("NETCONSOLE_DEV_REAL_DATA")
+        app = main.create_app(
+            RuntimeMode.TEST, paths=scope, desktop_session_token=token, local_test_detached_binding=reader,
+        )
+        with TestClient(app) as client:
+            assert client.get(url).status_code == 401
+            response = client.get(url, headers=auth)
+            assert response.status_code == 200
+            assert response.headers["cache-control"] == "no-store"
+            assert response.json() == {
+                "site_id": pin.site, "authority": authority, "incarnation": incarnation,
+                "domain": "static", "local_id": 7, "device_id": device,
+            }
+            assert client.get(url.replace(pin.site, str(UUID(int=999))), headers=auth).status_code == 404
+            assert client.get(url.replace(authority, "invalid"), headers=auth).status_code == 422
+            assert client.post(url, headers=auth).status_code == 405
+            assert client.get(f"/api/v2/sites/{pin.site}/repository", headers=auth).status_code == 404
+            assert client.get("/api/health", headers=auth).status_code == 404
+            assert client.get("/openapi.json", headers=auth).status_code == 404
+            exact = report_path.read_bytes()
+            report_path.write_bytes(exact + b" ")
+            try:
+                failed = client.get(url, headers=auth)
+                assert failed.status_code == 503 and failed.json() == {"detail": "V2 repository unavailable"}
+            finally:
+                report_path.write_bytes(exact)
+    assert sorted(p.name for p in active.iterdir()) == original_names

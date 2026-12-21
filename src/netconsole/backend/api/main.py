@@ -116,6 +116,7 @@ from netconsole.services.online_mr.query_service import OnlineMrQueryService
 from netconsole.services.online_mr.web_control_service import OnlineMrWebControlService
 from netconsole.repositories.ground_unattended_repository import GroundUnattendedRepository
 from netconsole.application.rail_transit.v2_ground_wiring import GroundV2Wiring
+from netconsole.services.v2_product_repository import WindowsDetachedBindingReader
 from netconsole.services.v2_ground_run_registry import GroundTerminalRunReader
 from netconsole.services.ground_unattended.application_service import (
     GroundUnattendedApplicationService,
@@ -436,11 +437,33 @@ def create_app(
     local_test_heartbeat_owner: WindowsLocalHeartbeatOwner | None = None,
     local_test_syslog_crash_owner: WindowsLocalSyslogCrashOwner | None = None,
     local_test_quick_ping_owner: WindowsLocalQuickPingOwner | None = None,
+    local_test_detached_binding: WindowsDetachedBindingReader | None = None,
     ac_history_single_ap_reader: bool = False,
     trackside_online_age_clock: Callable[[], datetime] | None = None,
 ) -> FastAPI:
     # Guard injected roots before TEST owners can claim them.
     reject_legacy_desktop_on_v2_root(getattr(paths, "data_root", None))
+    if local_test_detached_binding is not None:
+        if (
+            type(local_test_detached_binding) is not WindowsDetachedBindingReader
+            or runtime_mode is not RuntimeMode.TEST or type(paths) is not PathResolver
+            or type(desktop_session_token) is not str
+            or re.fullmatch(r"[A-Za-z0-9_-]{32,256}", desktop_session_token) is None
+            or ground_v2_wiring is not None or ground_v2_terminal_reader is not None
+            or local_test_quick_ping_owner is not None or local_test_heartbeat_owner is not None
+            or local_test_syslog_crash_owner is not None or development_api_enabled
+        ):
+            raise ValueError("detached binding requires a session-protected TEST app")
+        local_test_detached_binding.require_app_scope(paths)
+        from netconsole.backend.api.v2_product_repository_router import binding_router
+
+        # Do not start legacy bootstrap, migration, background services, or
+        # expose unrelated product routes in the single-authority TEST app.
+        binding_app = FastAPI(openapi_url=None, docs_url=None, redoc_url=None)
+        binding_app.state.v2_detached_binding_reader = local_test_detached_binding
+        binding_app.add_middleware(DesktopSessionMiddleware, token=desktop_session_token)
+        binding_app.include_router(binding_router, prefix="/api")
+        return binding_app
     if type(ac_history_single_ap_reader) is not bool:
         raise ValueError("explicit boolean FIT-AP history reader policy required")
     if ac_history_single_ap_reader and runtime_mode is not RuntimeMode.TEST:
