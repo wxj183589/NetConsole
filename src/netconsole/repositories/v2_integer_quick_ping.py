@@ -54,60 +54,97 @@ class IntegerQuickPingTarget:
             raise ValueError("Quick Ping target is outside the TEST loopback scope")
 
 
-def resolve_integer_quick_ping_target(
-    site: IntegerSite, request: IntegerQuickPingRequest,
-) -> IntegerQuickPingTarget:
-    """Resolve only persisted IDs; the caller never supplies an endpoint."""
+TEST_ADMITTED = "ADMITTED"
+TEST_RUNNING = "QUICK_PING_TEST_RUNNING"
+TEST_COMPLETED = "QUICK_PING_TEST_COMPLETED"
+TEST_CANCELLED = "QUICK_PING_TEST_CANCELLED"
+TEST_FAILED = "QUICK_PING_TEST_FAILED"
 
-    if type(site) is not IntegerSite or type(request) is not IntegerQuickPingRequest:
-        raise ValueError("an admitted integer TEST site and request are required")
-    if request.site_id != site.site_id:
-        raise PermissionError("Quick Ping site identity does not match the admitted site")
 
-    with closing(site._open("tasks")) as tasks:
-        session = tasks.execute(
-            """
-            SELECT task.state, session.source_id, session.generation_id
-            FROM tasks AS task
-            JOIN sessions AS session ON session.task_id = task.task_id
-            WHERE task.task_id = ? AND session.session_id = ?
-            """,
-            (request.task_id, request.session_id),
+def _require_scope(site, request):
+    if type(site) is not IntegerSite or type(request) is not IntegerQuickPingRequest or request.site_id != site.site_id:
+        raise PermissionError("Quick Ping requires the same admitted integer TEST site")
+
+
+def _task_session(tasks, request, state):
+    row = tasks.execute(
+        """SELECT 1 FROM tasks t JOIN sessions s ON s.task_id=t.task_id
+           WHERE t.task_id=? AND s.session_id=? AND t.state=? AND s.source_id=? AND s.generation_id=?
+             AND NOT EXISTS (SELECT 1 FROM sessions o WHERE o.task_id=t.task_id AND o.session_id<>s.session_id)""",
+        (request.task_id, request.session_id, state, request.source_id, request.generation_id),
+    ).fetchone()
+    if row != (1,):
+        raise PermissionError("Quick Ping requires the matching single-session task in the required TEST state")
+
+
+def _static_target(site, request):
+    # One Static read snapshot; a historical generation is not capture authority.
+    with closing(site._open("static")) as db:
+        row = db.execute(
+            """SELECT a.address FROM devices d JOIN management_addresses a ON a.device_id=d.device_id
+               WHERE d.device_id=? AND d.retired=0 AND a.address_id=? AND a.role=? AND a.address=?
+                 AND EXISTS (SELECT 1 FROM source_device_bindings b
+                    WHERE b.source_id=? AND b.generation_id=? AND b.device_id=d.device_id
+                      AND b.generation_id=(SELECT MAX(g.generation_id) FROM source_generations g WHERE g.source_id=b.source_id))""",
+            (request.device_id, request.address_id, request.role, LOOPBACK, request.source_id, request.generation_id),
         ).fetchone()
-    if session is None or type(session[0]) is not str or not session[0].strip():
-        raise PermissionError("Quick Ping task/session is not persisted in the admitted site")
-    if (session[1], session[2]) != (request.source_id, request.generation_id):
-        raise PermissionError("Quick Ping session source generation does not match the request")
-
-    with closing(site._open("static")) as static:
-        if static.execute(
-            "SELECT 1 FROM source_generations WHERE source_id=? AND generation_id=?",
-            (request.source_id, request.generation_id),
-        ).fetchone() is None:
-            raise PermissionError("Quick Ping source generation is not enrolled")
-        if static.execute(
-            """
-            SELECT 1 FROM source_device_bindings
-            WHERE source_id=? AND generation_id=? AND device_id=?
-            """,
-            (request.source_id, request.generation_id, request.device_id),
-        ).fetchone() is None:
-            raise PermissionError("Quick Ping device is not bound to the session source generation")
-        address = static.execute(
-            """
-            SELECT device.device_id, device.retired, management.address
-            FROM devices AS device
-            JOIN management_addresses AS management
-              ON management.device_id = device.device_id
-            WHERE device.device_id=? AND management.address_id=?
-              AND management.role=?
-            """,
-            (request.device_id, request.address_id, request.role),
-        ).fetchone()
-    if address is None or address[1] or address[2] != LOOPBACK:
-        raise PermissionError("Quick Ping target is not the authorized TEST loopback address")
+    if row != (LOOPBACK,):
+        raise PermissionError("Quick Ping target is not the authorized TEST loopback address of the current source generation")
     return IntegerQuickPingTarget(
         request.site_id, request.task_id, request.session_id, request.source_id,
-        request.generation_id, request.device_id, request.address_id,
-        request.role, address[2],
+        request.generation_id, request.device_id, request.address_id, request.role, row[0],
     )
+
+
+def resolve_integer_quick_ping_target(site, request):
+    """Read-only preview, not a reservation or permission to spawn."""
+    _require_scope(site, request)
+    with closing(site._open("tasks")) as db:
+        _task_session(db, request, TEST_ADMITTED)
+    return _static_target(site, request)
+
+
+def reserve_integer_quick_ping_target(site, request):
+    """Consume the one eligible task/session before any Raw creation or spawn."""
+    _require_scope(site, request)
+    with closing(site._open("tasks", writable=True)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        _task_session(db, request, TEST_ADMITTED)
+        target = _static_target(site, request)
+        _transition(db, request, TEST_ADMITTED, TEST_RUNNING)
+    return target
+
+
+def _transition(db, request, before, after):
+    if db.execute("UPDATE tasks SET state=? WHERE task_id=? AND state=?", (after, request.task_id, before)).rowcount != 1:
+        raise PermissionError("Quick Ping TEST task claim was lost")
+
+
+def require_running_integer_quick_ping_target(site, request, target):
+    _require_scope(site, request)
+    with closing(site._open("tasks")) as db:
+        _task_session(db, request, TEST_RUNNING)
+    if _static_target(site, request) != target:
+        raise PermissionError("Quick Ping target changed after its persisted claim")
+
+
+def finish_integer_quick_ping_target(site, request, state):
+    if state not in {TEST_COMPLETED, TEST_CANCELLED, TEST_FAILED}:
+        raise ValueError("unsupported Quick Ping TEST terminal state")
+    _require_scope(site, request)
+    with closing(site._open("tasks", writable=True)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        _task_session(db, request, TEST_RUNNING)
+        _transition(db, request, TEST_RUNNING, state)
+
+
+def require_integer_quick_ping_task(site, target, state):
+    if type(target) is not IntegerQuickPingTarget:
+        raise ValueError("Quick Ping requires an integer TEST target")
+    request = IntegerQuickPingRequest(
+        target.site_id, target.task_id, target.session_id, target.source_id,
+        target.generation_id, target.device_id, target.address_id, target.role,
+    )
+    _require_scope(site, request)
+    with closing(site._open("tasks")) as db:
+        _task_session(db, request, state)

@@ -15,7 +15,9 @@ from netconsole.core.runtime_environment import production_write_allowed, runtim
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.test_storage import safe_path
 from netconsole.repositories.v2_integer_foundation import IntegerSite
-from netconsole.repositories.v2_integer_quick_ping import IntegerQuickPingTarget
+from netconsole.repositories.v2_integer_quick_ping import (
+    TEST_COMPLETED, TEST_RUNNING, IntegerQuickPingTarget, require_integer_quick_ping_task,
+)
 
 
 MAX_RECORDS = 8
@@ -43,11 +45,7 @@ def _capture_directory(site: IntegerSite, target: IntegerQuickPingTarget) -> Pat
     if target.site_id != site.site_id:
         raise PermissionError("Quick Ping Raw target belongs to another integer site")
     parent = safe_path(site.directory / "raw" / "quick_ping")
-    name = (
-        f"task-{target.task_id}-session-{target.session_id}-source-{target.source_id}-"
-        f"generation-{target.generation_id}-device-{target.device_id}-address-{target.address_id}-"
-        f"{target.role.lower()}"
-    )
+    name = f"task-{target.task_id}-session-{target.session_id}"
     path = safe_path(parent / name)
     if not path.is_relative_to(parent):
         raise ValueError("Quick Ping Raw path escaped the integer site")
@@ -68,6 +66,7 @@ def _require_test_site(site: IntegerSite, target: IntegerQuickPingTarget) -> Non
 
 def _guard(site: IntegerSite, target: IntegerQuickPingTarget) -> Path:
     _require_test_site(site, target)
+    require_integer_quick_ping_task(site, target, TEST_RUNNING)
     parent = safe_path(site.directory / "raw")
     parent.mkdir(exist_ok=True)
     directory = _capture_directory(site, target)
@@ -100,8 +99,11 @@ class IntegerQuickPingRawStore:
         raw = raw_path.open("xb")
         try:
             index = sqlite3.connect(receipt_path, isolation_level=None)
-            index.execute("PRAGMA journal_mode=WAL")
+            if index.execute("PRAGMA journal_mode=WAL").fetchone() != ("wal",):
+                raise RuntimeError("Quick Ping TEST receipt WAL unavailable")
             index.execute("PRAGMA synchronous=FULL")
+            if index.execute("PRAGMA synchronous").fetchone() != (2,):
+                raise RuntimeError("Quick Ping TEST receipt FULL sync unavailable")
             index.executescript(
                 """
                 CREATE TABLE capture_meta (
@@ -162,7 +164,8 @@ class IntegerQuickPingRawStore:
         sequence = int(count[0]) + 1
         digest = sha256(payload).hexdigest()
         self._raw.seek(current)
-        self._raw.write(payload)
+        if self._raw.write(payload) != len(payload):
+            raise OSError("Quick Ping Raw write was incomplete")
         self._raw.flush()
         os.fsync(self._raw.fileno())
         self._index.execute("BEGIN IMMEDIATE")
@@ -207,7 +210,8 @@ class IntegerQuickPingRawStore:
             return
         self._closed = True
         try:
-            self._index.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            if self._index.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone() != (0, 0, 0):
+                raise RuntimeError("Quick Ping TEST receipt WAL truncation unconfirmed")
         finally:
             try:
                 self._raw.close()
@@ -222,17 +226,31 @@ class IntegerQuickPingRawStore:
 
     @classmethod
     def read_sealed(cls, site: IntegerSite, target: IntegerQuickPingTarget) -> IntegerQuickPingReplay:
-        if type(site) is not IntegerSite or type(target) is not IntegerQuickPingTarget:
-            raise ValueError("an integer Quick Ping site and target are required")
+        return cls._read_sealed(site, target, TEST_COMPLETED)
+
+    @classmethod
+    def _verify_sealed_claim(cls, site: IntegerSite, target: IntegerQuickPingTarget) -> IntegerQuickPingReplay:
+        return cls._read_sealed(site, target, TEST_RUNNING)
+
+    @classmethod
+    def _read_sealed(cls, site: IntegerSite, target: IntegerQuickPingTarget, state: str) -> IntegerQuickPingReplay:
         _require_test_site(site, target)
+        require_integer_quick_ping_task(site, target, state)
         directory = _capture_directory(site, target)
         raw_path = safe_path(directory / "capture.raw")
         receipt_path = safe_path(directory / "receipts.sqlite3")
         if not raw_path.is_file() or not receipt_path.is_file():
             raise ValueError("Quick Ping Raw capture is incomplete")
+        for suffix in ("-wal", "-shm", "-journal"):
+            try:
+                receipt_path.with_name(receipt_path.name + suffix).lstat()
+            except FileNotFoundError:
+                continue
+            raise ValueError("Quick Ping TEST receipt index is not a closed checkpoint")
         with raw_path.open("rb") as raw, closing(
-            sqlite3.connect(f"{receipt_path.absolute().as_uri()}?mode=ro", uri=True),
+            sqlite3.connect(f"{receipt_path.as_uri()}?mode=ro&immutable=1", uri=True),
         ) as index:
+            index.execute("PRAGMA query_only=ON")
             meta = index.execute(
                 "SELECT site_id,task_id,session_id,source_id,generation_id,device_id,address_id,role,address,sealed,record_count "
                 "FROM capture_meta WHERE id=1",
@@ -249,7 +267,8 @@ class IntegerQuickPingRawStore:
                 raise ValueError("Quick Ping Raw capture exceeds its bound")
             rows = index.execute(
                 "SELECT sequence,offset,size,sha256,received_at,timeout_ms "
-                "FROM quick_ping_receipts ORDER BY sequence",
+                "FROM quick_ping_receipts ORDER BY sequence LIMIT ?",
+                (MAX_RECORDS + 1,),
             ).fetchall()
             if len(rows) != meta[10] or not 1 <= len(rows) <= MAX_RECORDS:
                 raise ValueError("Quick Ping Raw receipt count is not sealed")

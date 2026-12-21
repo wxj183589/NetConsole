@@ -4,13 +4,16 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from pathlib import Path
+from sqlite3 import Error as SQLiteError
 from threading import Event, Lock, Timer
 
 from netconsole.core.ping.fping_v5_models import FpingV5Sample
 from netconsole.core.ping.fping_v5_runner import run_fping_v5_json
 from netconsole.repositories.v2_integer_foundation import IntegerSite
 from netconsole.repositories.v2_integer_quick_ping import (
-    IntegerQuickPingRequest, IntegerQuickPingTarget, resolve_integer_quick_ping_target,
+    TEST_CANCELLED, TEST_COMPLETED, TEST_FAILED,
+    IntegerQuickPingRequest, IntegerQuickPingTarget,
+    finish_integer_quick_ping_target, require_running_integer_quick_ping_target, reserve_integer_quick_ping_target,
 )
 from netconsole.storage.v2_integer_quick_ping import (
     IntegerQuickPingRawStore, IntegerQuickPingReplay,
@@ -29,6 +32,10 @@ class IntegerQuickPingRun:
     replay: IntegerQuickPingReplay
 
 
+class _CaptureStopped(TimeoutError):
+    """Cancellation won before sealing."""
+
+
 class IntegerQuickPingOwner:
     """No HTTP registration: the caller must inject an already admitted TEST site."""
 
@@ -39,50 +46,60 @@ class IntegerQuickPingOwner:
         self._request = request
         self._lock = Lock()
         self._stop = Event()
-        self._running = False
         self._used = False
+        self._finishing = False
 
     def stop(self) -> None:
-        self._stop.set()
+        with self._lock:
+            if not self._finishing:
+                self._stop.set()
+
+    def _raise_if_stopped(self) -> None:
+        if self._stop.is_set():
+            raise _CaptureStopped("integer Quick Ping stopped before confirming its bounded capture")
 
     def capture(self) -> IntegerQuickPingRun:
         with self._lock:
-            if self._used or self._running:
-                raise RuntimeError("integer Quick Ping owner is one-use or already running")
-            if self._stop.is_set():
-                raise RuntimeError("integer Quick Ping owner has been stopped")
-            target = resolve_integer_quick_ping_target(self._site, self._request)
-            if resolve_integer_quick_ping_target(self._site, self._request) != target:
-                raise PermissionError("integer Quick Ping authorization changed before launch")
+            if self._used:
+                raise RuntimeError("integer Quick Ping owner is one-use")
+            self._raise_if_stopped()
             self._used = True
-            self._running = True
-
-        timer = Timer(_RUN_SECONDS, self._stop.set)
+        target = None
+        timer = Timer(_RUN_SECONDS, self.stop)
         timer.daemon = True
-        timer.start()
         try:
+            target = reserve_integer_quick_ping_target(self._site, self._request)
+            self._raise_if_stopped()
+            timer.start()
             with IntegerQuickPingRawStore.open_for_capture(self._site, target) as writer:
-                samples = tuple(
-                    run_fping_v5_json(
-                        target=target.address,
-                        period_ms=100,
-                        timeout_ms=100,
-                        packet_size=64,
-                        count_json=_SAMPLE_COUNT,
-                        stop_event=self._stop,
-                        fping_path=_BUNDLED_FPING,
-                        persist_timed_output=writer.persist,
-                    ),
-                )
-                if self._stop.is_set() or len(samples) != _SAMPLE_COUNT:
-                    raise TimeoutError("integer Quick Ping did not complete its bounded loopback capture")
-                if any(sample.target != target.address for sample in samples):
-                    raise ValueError("fping returned a sample outside the authorized target")
+                # Tasks claims are atomic on their own DB. Re-check the separate
+                # Static snapshot before the runner; no cross-DB atomicity claim.
+                require_running_integer_quick_ping_target(self._site, self._request, target)
+                self._raise_if_stopped()
+                samples = tuple(run_fping_v5_json(
+                    target=target.address, period_ms=100, timeout_ms=100, packet_size=64,
+                    count_json=_SAMPLE_COUNT, stop_event=self._stop, fping_path=_BUNDLED_FPING,
+                    persist_timed_output=writer.persist,
+                ))
+                with self._lock:
+                    self._raise_if_stopped()
+                    if len(samples) != _SAMPLE_COUNT:
+                        raise RuntimeError("integer Quick Ping did not complete its bounded loopback capture")
+                    if any(sample.target != target.address for sample in samples):
+                        raise ValueError("fping returned a sample outside the authorized target")
+                    self._finishing = True
                 writer.seal()
-            replay = IntegerQuickPingRawStore.read_sealed(self._site, target)
+            replay = IntegerQuickPingRawStore._verify_sealed_claim(self._site, target)
+            finish_integer_quick_ping_target(self._site, self._request, TEST_COMPLETED)
             return IntegerQuickPingRun(target, samples, replay)
+        except BaseException as error:
+            if target is not None:
+                try:
+                    state = TEST_CANCELLED if isinstance(error, _CaptureStopped) else TEST_FAILED
+                    finish_integer_quick_ping_target(self._site, self._request, state)
+                except (OSError, RuntimeError, ValueError, SQLiteError) as failure:
+                    error.add_note(f"Quick Ping TEST terminal write unconfirmed: {type(failure).__name__}")
+            raise
         finally:
             timer.cancel()
             self._stop.set()
-            with self._lock:
-                self._running = False
