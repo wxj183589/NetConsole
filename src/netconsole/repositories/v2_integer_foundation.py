@@ -2,6 +2,7 @@
 
 from contextlib import closing
 from dataclasses import dataclass
+from ipaddress import ip_address
 from pathlib import Path
 import os
 import sqlite3
@@ -11,13 +12,39 @@ from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.test_storage import safe_path
 from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id
 
-_SCHEMA_VERSION = 1
+_SCHEMA_VERSION = 2
 _STORES = {
     "static": """
+        CREATE TABLE organizations (
+            org_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(org_id > 0),
+            parent_org_id INTEGER REFERENCES organizations(org_id),
+            kind TEXT NOT NULL CHECK(kind IN ('line','station','depot','parking_yard','other')),
+            name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 255)
+        ) STRICT;
         CREATE TABLE devices (
             device_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(device_id > 0),
             name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 255),
+            kind TEXT NOT NULL CHECK(kind IN ('switch','ac','fit_ap','mr','other')),
+            org_id INTEGER REFERENCES organizations(org_id),
             retired INTEGER NOT NULL DEFAULT 0 CHECK(retired IN (0, 1))
+        ) STRICT;
+        CREATE TABLE management_addresses (
+            address_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(address_id > 0),
+            device_id INTEGER NOT NULL REFERENCES devices(device_id),
+            role TEXT NOT NULL CHECK(role IN ('PRIMARY','BACKUP')),
+            address TEXT NOT NULL CHECK(length(address) BETWEEN 1 AND 45),
+            UNIQUE(device_id, role, address)
+        ) STRICT;
+        CREATE TABLE ports (
+            port_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(port_id > 0),
+            device_id INTEGER NOT NULL REFERENCES devices(device_id),
+            name TEXT NOT NULL CHECK(length(name) BETWEEN 1 AND 255),
+            UNIQUE(device_id, name)
+        ) STRICT;
+        CREATE TABLE fit_ap_ac (
+            fit_ap_id INTEGER PRIMARY KEY REFERENCES devices(device_id),
+            ac_id INTEGER NOT NULL REFERENCES devices(device_id),
+            CHECK(fit_ap_id <> ac_id)
         ) STRICT;
         CREATE TABLE sources (
             source_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(source_id > 0),
@@ -120,11 +147,60 @@ class IntegerSite:
             connection.close()
             raise
 
-    def register_device(self, name: str) -> int:
+    def register_organization(self, name: str, kind: str, parent_id: int | None = None) -> int:
+        if parent_id is not None:
+            require_id(parent_id)
         with closing(self._open("static", writable=True)) as connection, connection:
             return require_id(connection.execute(
-                "INSERT INTO devices(name) VALUES (?)", (_name(name),),
+                "INSERT INTO organizations(name,kind,parent_org_id) VALUES (?, ?, ?)", (_name(name), kind, parent_id),
             ).lastrowid)
+
+    def register_device(self, name: str, *, kind: str = "other", org_id: int | None = None) -> int:
+        if org_id is not None:
+            require_id(org_id)
+        with closing(self._open("static", writable=True)) as connection, connection:
+            return require_id(connection.execute(
+                "INSERT INTO devices(name,kind,org_id) VALUES (?, ?, ?)", (_name(name), kind, org_id),
+            ).lastrowid)
+
+    def register_port(self, device_id: int, name: str) -> int:
+        with closing(self._open("static", writable=True)) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            self._require_current_device(connection, device_id)
+            return require_id(connection.execute(
+                "INSERT INTO ports(device_id,name) VALUES (?, ?)", (device_id, _name(name)),
+            ).lastrowid)
+
+    def register_management_address(self, device_id: int, role: str, address: str) -> int:
+        if type(address) is not str or "%" in address:
+            raise ValueError("expected a concrete IP address")
+        canonical = str(ip_address(address))
+        with closing(self._open("static", writable=True)) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            self._require_current_device(connection, device_id)
+            return require_id(connection.execute(
+                "INSERT INTO management_addresses(device_id,role,address) VALUES (?, ?, ?)", (device_id, role, canonical),
+            ).lastrowid)
+
+    def enroll_fit_ap(self, fit_ap_id: int, ac_id: int) -> None:
+        """Record an explicit engineering association, not inferred AP identity."""
+        with closing(self._open("static", writable=True)) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if (
+                self._require_current_device(connection, fit_ap_id) != "fit_ap"
+                or self._require_current_device(connection, ac_id) != "ac"
+            ):
+                raise ValueError("FIT-AP association needs a FIT-AP and an AC")
+            connection.execute("INSERT INTO fit_ap_ac(fit_ap_id,ac_id) VALUES (?, ?)", (fit_ap_id, ac_id))
+
+    @staticmethod
+    def _require_current_device(connection: sqlite3.Connection, device_id: int) -> str:
+        row = connection.execute(
+            "SELECT kind FROM devices WHERE device_id=? AND retired=0", (require_id(device_id),),
+        ).fetchone()
+        if row is None:
+            raise ValueError("expected a current V2 device")
+        return row[0]
 
     def retire_device(self, device_id: int) -> bool:
         with closing(self._open("static", writable=True)) as connection, connection:

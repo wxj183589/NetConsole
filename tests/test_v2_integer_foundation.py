@@ -109,3 +109,35 @@ def test_id_wire_round_trips_without_precision_loss(value):
 def test_id_wire_denies_ambiguous_representations(invalid):
     with pytest.raises(ValueError):
         decode_id(invalid)
+
+
+def test_static_engineering_resources_use_site_local_integer_references(isolated):
+    site = foundation.initialize_integer_site(isolated, 9)
+    line = site.register_organization("fixture line", "line")
+    station = site.register_organization("fixture station", "station", line)
+    ac = site.register_device("same name", kind="ac", org_id=station)
+    ap = site.register_device("same name", kind="fit_ap", org_id=station)
+    with pytest.raises(ValueError, match="FIT-AP and an AC"):
+        site.enroll_fit_ap(ac, ap)
+    site.enroll_fit_ap(ap, ac)
+    port = site.register_port(ac, "GigabitEthernet1/0/1")
+    primary = site.register_management_address(ac, "PRIMARY", "192.0.2.10")
+    backup = site.register_management_address(ac, "BACKUP", "192.0.2.11")
+    assert port == 1 and (primary, backup) == (1, 2)
+    with pytest.raises(sqlite3.IntegrityError):
+        site.register_device("unresolved location", org_id=999)
+    assert site.retire_device(ac)
+    with pytest.raises(ValueError, match="current V2 device"):
+        site.register_port(ac, "GigabitEthernet1/0/2")
+
+    other = foundation.initialize_integer_site(isolated, 10)
+    assert other.register_organization("fixture line", "line") == line
+    assert other.register_device("same name", kind="fit_ap") == ac
+    with closing(sqlite3.connect(site.directory / "static.sqlite3")) as conn:
+        assert conn.execute(
+            "SELECT fit_ap_id,ac_id,typeof(fit_ap_id),typeof(ac_id) FROM fit_ap_ac",
+        ).fetchall() == [(ap, ac, "integer", "integer")]
+        assert conn.execute(
+            "SELECT address_id,role,address FROM management_addresses ORDER BY address_id",
+        ).fetchall() == [(primary, "PRIMARY", "192.0.2.10"), (backup, "BACKUP", "192.0.2.11")]
+        assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
