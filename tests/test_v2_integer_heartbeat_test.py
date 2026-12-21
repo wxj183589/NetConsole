@@ -10,7 +10,7 @@ from threading import Event
 import pytest
 
 from netconsole.core.v2_integer_identity import SourceDeviceKey
-from netconsole.repositories.v2_integer_foundation import initialize_integer_site
+from netconsole.repositories.v2_integer_foundation import IntegerSite, _build_integer_site, initialize_integer_site
 from netconsole.repositories.v2_integer_heartbeat_test import (
     HeartbeatClaim, IntegerHeartbeatTestScope, require_heartbeat_test_claim,
 )
@@ -74,6 +74,10 @@ def test_typed_integer_owner_proves_complete_receipts_before_cold_readback(scope
     assert result.raw == b"".join(_payload(i) for i in range(3))
     assert [row.sha256 for row in result.receipts] == [sha256(_payload(i)).hexdigest() for i in range(3)]
     assert read_integer_heartbeat_test_raw(site, request) == result
+    facts = heartbeat.read_verified_integer_heartbeat_test_facts(site, request)
+    assert [row[1] for row in facts] == [receipt.sha256 for receipt in result.receipts]
+    assert [row[4] for row in facts] == ["REPLY"] * 3
+    assert all(row[2] == _STAMP and row[7:12] == (1000, 1010, 1020, 1_000_001_010, 1100) for row in facts)
     with pytest.raises(PermissionError):
         read_integer_heartbeat_test_raw(site, replace(request, site_id=802))
     with pytest.raises(PermissionError):
@@ -145,7 +149,58 @@ def test_incomplete_or_failed_claim_preserves_raw_but_never_reads_as_complete(sc
     with pytest.raises(PermissionError):
         read_integer_heartbeat_test_raw(site, request)
     with pytest.raises(PermissionError):
+        heartbeat.read_verified_integer_heartbeat_test_facts(site, request)
+    with closing(site._open("history")) as db:
+        expected_staged = 3 if fault == "failed-complete" else 0
+        assert db.execute("SELECT COUNT(*) FROM heartbeat_test_facts_v1").fetchone() == (expected_staged,)
+    with pytest.raises(PermissionError):
         heartbeat.capture_windows_test_integer_heartbeat(site, request)
+
+
+def test_missing_test_history_feature_fails_before_claim_or_raw(scope, monkeypatch):
+    site, request = scope
+    with closing(site._open("history", writable=True)) as db, db:
+        db.execute("DROP TABLE heartbeat_test_facts_v1")
+    _use_synthetic(monkeypatch, lambda *_a, **_kw: pytest.fail("unsupported History ran the capture"))
+    with pytest.raises(ValueError, match="History feature"):
+        heartbeat.capture_windows_test_integer_heartbeat(site, request)
+    require_heartbeat_test_claim(site, request, HeartbeatClaim.ADMITTED)
+    assert not _raw_path(site, request).exists()
+
+
+def test_normal_default_four_store_builder_does_not_provision_test_heartbeat_facts(scope):
+    site, _ = scope
+    staged = site.root / "802"
+    staged.mkdir()
+    _build_integer_site(staged, 802)  # Same default arguments as the persistent stage operator.
+    neighboring = IntegerSite(site.root, 802)
+    with closing(neighboring._open("history")) as db:
+        names = {name for (name,) in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+    assert "device_events" in names
+    assert "heartbeat_test_facts_v1" not in names
+
+
+def test_heartbeat_history_distinguishes_timeout_and_rechecks_native_digest(scope, monkeypatch):
+    site, request = scope
+    first, last = _payload(0), _payload(2)
+    data = json.loads(_payload(1))["resp"]
+    del data["rtt"], data["size"]
+    timeout = (json.dumps({"timeout": data}) + "\n").encode()
+
+    def capture(persist, **_options):
+        for raw in (first, timeout, last):
+            persist(raw, _STAMP, 1000)
+
+    _use_synthetic(monkeypatch, capture)
+    replay = heartbeat.capture_windows_test_integer_heartbeat(site, request)
+    facts = heartbeat.read_verified_integer_heartbeat_test_facts(site, request)
+    assert [row[4] for row in facts] == ["REPLY", "TIMEOUT", "REPLY"]
+    assert facts[1][5] is None and facts[1][1] == sha256(timeout).hexdigest()
+    with closing(site._open("history", writable=True)) as db, db:
+        db.execute("UPDATE heartbeat_test_facts_v1 SET event_ns=event_ns+1 WHERE probe_sequence=1")
+    assert read_integer_heartbeat_test_raw(site, request) == replay
+    with pytest.raises(ValueError, match="do not match verified Raw"):
+        heartbeat.read_verified_integer_heartbeat_test_facts(site, request)
 
 
 @pytest.mark.skipif(
@@ -161,3 +216,7 @@ def test_actual_native_integer_heartbeat_reopens_exact_timed_receipts(scope):
     assert len(replay.receipts) >= 3
     assert all(receipt.timeout_ms == 1000 for receipt in replay.receipts)
     assert b'"probe_timing"' in replay.raw
+    facts = heartbeat.read_verified_integer_heartbeat_test_facts(site, request)
+    assert [fact[4] for fact in facts] == ["REPLY"] * 3
+    assert [fact[3] for fact in facts] == [0, 1, 2]
+    assert all(fact[1] == replay.receipts[fact[0] - 1].sha256 for fact in facts)

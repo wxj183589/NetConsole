@@ -242,6 +242,7 @@ def capture_windows_test_integer_heartbeat(
             raise HeartbeatLoopbackCancelled()
 
     check_stop()
+    require_heartbeat_test_claim(site, scope, HeartbeatClaim.ADMITTED, current_target=True)
     require_heartbeat_test_history(site)
     reserve_heartbeat_test_claim(site, scope)
     try:
