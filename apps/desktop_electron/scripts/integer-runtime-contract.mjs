@@ -1,5 +1,8 @@
 import { spawn as spawnChild } from 'node:child_process'
-import { statSync } from 'node:fs'
+import { lstatSync, realpathSync } from 'node:fs'
+import { dirname, parse, relative, resolve, sep } from 'node:path'
+
+import { resolveTestArtifactPath } from './dev-runtime.mjs'
 
 const INTEGER_RUNTIME_MODEL = 'netconsole-v2-integer'
 const INTEGER_RUNTIME_SCHEMA_VERSION = 1
@@ -15,6 +18,9 @@ const INTEGER_RUNTIME_MAX_ROOT_LENGTH = 3_000
 const INTEGER_RUNTIME_MAX_JSON_LINE_LENGTH = 8_192
 const INTEGER_RUNTIME_JSON_SAFE_ID = BigInt(Number.MAX_SAFE_INTEGER)
 const INTEGER_RUNTIME_SQLITE_MAX_ID = (1n << 63n) - 1n
+const INTEGER_RUNTIME_WORKSPACE_TEST_RUNS_ROOT = dirname(
+  dirname(resolveTestArtifactPath('_runs', 'integer-runtime-contract')),
+)
 
 export {
   INTEGER_RUNTIME_DEFAULT_TIMEOUT_MS,
@@ -122,10 +128,11 @@ export async function launchIntegerRuntime({
   validateSessionToken(sessionToken)
   const scope = validateIntegerSite(integerSite)
   validateTimeout(timeoutMs)
-  assertExistingDirectory(scope.root, 'Integer runtime site root')
+  const roots = authorizeIntegerRuntimeRoots(scope.root, loggerRoot)
+  const authorizedScope = Object.freeze({ ...scope, root: roots.site.path })
   const environment = buildIntegerRuntimeEnvironment({
-    integerSiteRoot: scope.root,
-    loggerRoot,
+    integerSiteRoot: roots.site.path,
+    loggerRoot: roots.logger.path,
   })
   if (typeof spawnImpl !== 'function') throw new TypeError('Integer runtime spawn implementation is required')
 
@@ -142,7 +149,7 @@ export async function launchIntegerRuntime({
   )
   const transport = attachChildTransport(child)
   try {
-    child.stdin.write(`${JSON.stringify(buildIntegerRuntimeHandshake({ sessionToken, integerSite: scope }))}\n`, 'utf8')
+    child.stdin.write(`${JSON.stringify(buildIntegerRuntimeHandshake({ sessionToken, integerSite: authorizedScope }))}\n`, 'utf8')
     const listening = await waitWithTimeout(transport.listening, timeoutMs, 'listening')
     if (listening.host !== '127.0.0.1' || !isValidPort(listening.port)) {
       throw new Error('Integer runtime listener must be owned on 127.0.0.1 with an exact port')
@@ -152,7 +159,7 @@ export async function launchIntegerRuntime({
     await checkIntegerRuntime({
       baseUrl,
       sessionToken,
-      integerSite: scope,
+      integerSite: authorizedScope,
       fetchImpl,
       timeoutMs,
     })
@@ -315,26 +322,99 @@ function validateWorkspaceTestRoot(value, label) {
   if (typeof value !== 'string' || !value || value.length > INTEGER_RUNTIME_MAX_ROOT_LENGTH || value.includes('\0')) {
     throw new TypeError(`${label} must be an absolute isolated Workspace test root`)
   }
-  const normalized = value.replaceAll('\\', '/').replace(/\/+$/u, '')
-  const segments = normalized.split('/').filter(Boolean)
-  const workspace = segments.findIndex((segment) => segment.toLowerCase() === 'netconsole-workspace')
-  const testData = segments.findIndex((segment, index) => index > workspace && segment.toLowerCase() === 'test-data')
-  const netconsole = testData >= 0 && segments[testData + 1]?.toLowerCase() === 'netconsole'
-  const runs = netconsole && segments[testData + 2]?.toLowerCase() === '_runs'
-  const absolute = normalized.startsWith('/') || /^[a-z]:\//iu.test(normalized)
-  const leaf = segments.at(-1)
-  if (!absolute || workspace < 0 || testData !== workspace + 1 || !runs || segments.length <= testData + 3 || /^\d+$/u.test(leaf)) {
-    throw new TypeError(`${label} must be an absolute isolated Workspace test-data/NetConsole/_runs root without a site number suffix`)
+  const normalized = value.replaceAll('/', '\\').replace(/\\+$/u, '')
+  if (
+    normalized.startsWith('\\\\')
+    || !/^[a-z]:\\/iu.test(normalized)
+    || normalized.slice(3).split('\\').some((segment) => !segment || segment === '.' || segment === '..' || segment.includes(':'))
+  ) {
+    throw new TypeError(`${label} must be a canonical local Windows TEST path without UNC, device, dotdot, or ADS syntax`)
   }
+  const target = resolve(value)
+  const trustedRuns = resolve(INTEGER_RUNTIME_WORKSPACE_TEST_RUNS_ROOT)
+  const leaf = target.split(sep).at(-1)
+  if (!isPathWithin(target, trustedRuns) || /^\d+$/u.test(leaf)) {
+    throw new TypeError(`${label} must be an existing descendant of the Workspace TEST _runs root`)
+  }
+  return target
 }
 
 function assertExistingDirectory(value, label) {
-  validateWorkspaceTestRoot(value, label)
-  try {
-    if (!statSync(value).isDirectory()) throw new Error()
-  } catch {
-    throw new Error(`${label} must already exist as a directory`)
+  const target = validateWorkspaceTestRoot(value, label)
+  const authority = inspectExistingDirectory(INTEGER_RUNTIME_WORKSPACE_TEST_RUNS_ROOT, 'Workspace TEST _runs root')
+  const candidate = inspectExistingDirectory(target, label)
+  if (!sameCanonicalPath(candidate.path, target) || !isPathWithin(candidate.path, authority.path)) {
+    throw new Error(`${label} must resolve to its canonical Workspace TEST location`)
   }
+  return candidate
+}
+
+function authorizeIntegerRuntimeRoots(siteRoot, loggerRoot) {
+  const site = assertExistingDirectory(siteRoot, 'Integer runtime site root')
+  const logger = assertExistingDirectory(loggerRoot, 'Integer runtime logger root')
+  if (sameCanonicalPath(site.path, logger.path) || sameIdentity(site.identity, logger.identity)) {
+    throw new Error('Integer runtime site and logger roots must have separate filesystem identities')
+  }
+  if (isPathWithin(site.path, logger.path) || isPathWithin(logger.path, site.path)) {
+    throw new Error('Integer runtime site and logger roots must not be nested')
+  }
+  return { site, logger }
+}
+
+function inspectExistingDirectory(value, label) {
+  // shortcut: Node cannot prove arbitrary Windows reparse tags or TOCTOU; require native lstat/realpath evidence and keep that residual explicit.
+  let finalInfo
+  for (const component of pathComponents(value)) {
+    let info
+    try {
+      info = lstatSync(component, { bigint: true })
+    } catch {
+      throw new Error(`${label} must already exist and be inspectable`)
+    }
+    if (
+      typeof info.isDirectory !== 'function'
+      || typeof info.isSymbolicLink !== 'function'
+      || typeof info.dev !== 'bigint'
+      || typeof info.ino !== 'bigint'
+    ) {
+      throw new Error(`${label} lacks the required native filesystem identity proof`)
+    }
+    if (info.isSymbolicLink()) {
+      throw new Error(`${label} must not contain a symlink, junction, or reparse-point link`)
+    }
+    if (!info.isDirectory()) {
+      throw new Error(`${label} path components must be directories`)
+    }
+    finalInfo = info
+  }
+  if (typeof realpathSync.native !== 'function') {
+    throw new Error(`${label} requires native realpath support`)
+  }
+  let realPath
+  try {
+    realPath = realpathSync.native(value)
+  } catch {
+    throw new Error(`${label} must have a readable native realpath`)
+  }
+  if (!sameCanonicalPath(realPath, value)) {
+    throw new Error(`${label} must use the native canonical path spelling`)
+  }
+  return {
+    path: realPath,
+    identity: { dev: finalInfo.dev, ino: finalInfo.ino },
+  }
+}
+
+function pathComponents(value) {
+  const target = resolve(value)
+  const root = parse(target).root
+  const components = [root]
+  let cursor = root
+  for (const segment of target.slice(root.length).split(sep).filter(Boolean)) {
+    cursor = resolve(cursor, segment)
+    components.push(cursor)
+  }
+  return components
 }
 
 function samePath(left, right) {
@@ -342,10 +422,17 @@ function samePath(left, right) {
     === right.replaceAll('\\', '/').replace(/\/+$/u, '').toLowerCase()
 }
 
+function sameCanonicalPath(left, right) {
+  return resolve(left).replace(/[\\/]+$/u, '') === resolve(right).replace(/[\\/]+$/u, '')
+}
+
+function sameIdentity(left, right) {
+  return left.dev === right.dev && left.ino === right.ino
+}
+
 function isInheritedRuntimeSelector(key) {
-  return key === 'NETCONSOLE_SESSION_TOKEN'
-    || key === 'NETCONSOLE_RUNTIME_SESSION'
-    || /^NETCONSOLE_(?:.*(?:DATA_ROOT|DEV_REAL_DATA|PRODUCTION|DEFAULT|PROFILE|REPOSITORY|SITE_UUID|STORAGE_MODE|ACTIVE_SITE|RENDERER_ORIGIN).*|RUNTIME_MODE|ALLOW_PRODUCTION_WRITE|COLLECTION_MODE)$/u.test(key)
+  return /^NETCONSOLE_/iu.test(key)
+    || /^(?:APPDATA|LOCALAPPDATA|USERPROFILE|HOMEDRIVE|HOMEPATH|TEMP|TMP|TMPDIR|LOG_DIR|LOG_ROOT|PROJECT_ROOT|REPOSITORY_ROOT|PROFILE_ROOT|PORTABLE_ROOT|PORTABLE_MODE|PYTHONHOME|PYTHONPATH|PYTHONUSERBASE|VIRTUAL_ENV|NODE_OPTIONS|NODE_PATH)$/iu.test(key)
 }
 
 function readHeader(response, name) {
@@ -516,4 +603,9 @@ function deferred() {
     reject: rejectPromise,
     get settled() { return state.settled },
   }
+}
+
+function isPathWithin(candidate, parent) {
+  const child = relative(parent, candidate)
+  return child !== '' && child !== '..' && !child.startsWith(`..${sep}`) && !child.startsWith(`${sep}`)
 }

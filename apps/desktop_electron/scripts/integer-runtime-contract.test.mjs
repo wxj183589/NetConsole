@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
+import { dirname, join } from 'node:path'
 
 import {
   buildIntegerRuntimeEnvironment,
   buildIntegerRuntimeHandshake,
   buildIntegerRuntimeLauncherArguments,
   checkIntegerRuntime,
+  launchIntegerRuntime,
   INTEGER_RUNTIME_DEFAULT_TIMEOUT_MS,
   INTEGER_RUNTIME_HEALTH_PATH,
   INTEGER_RUNTIME_LAUNCH_ARGUMENT,
@@ -14,15 +16,21 @@ import {
   INTEGER_RUNTIME_READY_PATH,
   INTEGER_RUNTIME_SCHEMA_VERSION,
 } from './integer-runtime-contract.mjs'
+import { resolveTestArtifactPath } from './dev-runtime.mjs'
 
 const baseUrl = 'http://127.0.0.1:43127'
 const sessionToken = 'S'.repeat(32)
+const workspaceTestRunsRoot = dirname(dirname(resolveTestArtifactPath('_runs', 'integer-runtime-contract')))
+const syntheticSiteRoot = join(workspaceTestRunsRoot, 'electron-unit')
+const syntheticLoggerRoot = join(workspaceTestRunsRoot, 'electron-vitest')
+const nestedSiteRoot = join(workspaceTestRunsRoot, 'dot-gui-9dcfb61f8c', 'active')
+const nestedLoggerRoot = join(nestedSiteRoot, 'runtime')
 const integerSite = {
-  root: 'D:\\study\\NetConsole-Workspace\\test-data\\NetConsole\\_runs\\g3\\synthetic-run',
+  root: syntheticSiteRoot,
   site_id: '9223372036854775807',
   launch_id: 'a'.repeat(32),
 }
-const loggerRoot = 'D:\\study\\NetConsole-Workspace\\test-data\\NetConsole\\_runs\\g3\\runtime-logger'
+const loggerRoot = syntheticLoggerRoot
 
 function response(payload, { ok = true, status = 200, headers = { 'cache-control': 'no-store' }, ...metadata } = {}) {
   return { ok, status, headers, ...metadata, json: async () => payload }
@@ -79,8 +87,16 @@ test('isolates the child environment from inherited production and profile selec
       NETCONSOLE_V2_REPOSITORY_ROOT: 'default-root',
       NETCONSOLE_V2_SITE_UUID: 'default-site',
       NETCONSOLE_PROFILE: 'default-profile',
+      NETCONSOLE_PROJECT_ROOT: 'old-project-root',
+      NETCONSOLE_LOG_ROOT: 'old-log-root',
+      NETCONSOLE_TEMP_ROOT: 'old-temp-root',
+      NETCONSOLE_PORTABLE_BUILD: '1',
       NETCONSOLE_SESSION_TOKEN: 'inherited-token',
       NETCONSOLE_RUNTIME_SESSION: 'inherited-session',
+      PYTHONPATH: 'untrusted-python-path',
+      NODE_OPTIONS: 'untrusted-node-options',
+      TEMP: 'untrusted-temp',
+      TMP: 'untrusted-tmp',
     },
   })
   assert.equal(environment.PATH, 'kept')
@@ -93,8 +109,67 @@ test('isolates the child environment from inherited production and profile selec
   assert.equal(environment.NETCONSOLE_V2_REPOSITORY_ROOT, undefined)
   assert.equal(environment.NETCONSOLE_V2_SITE_UUID, undefined)
   assert.equal(environment.NETCONSOLE_PROFILE, undefined)
+  assert.equal(environment.NETCONSOLE_PROJECT_ROOT, undefined)
+  assert.equal(environment.NETCONSOLE_LOG_ROOT, undefined)
+  assert.equal(environment.NETCONSOLE_TEMP_ROOT, undefined)
+  assert.equal(environment.NETCONSOLE_PORTABLE_BUILD, undefined)
   assert.equal(environment.NETCONSOLE_SESSION_TOKEN, undefined)
   assert.equal(environment.NETCONSOLE_RUNTIME_SESSION, undefined)
+  assert.equal(environment.PYTHONPATH, undefined)
+  assert.equal(environment.NODE_OPTIONS, undefined)
+  assert.equal(environment.TEMP, undefined)
+  assert.equal(environment.TMP, undefined)
+})
+
+test('does not spawn for untrusted, nested, or same-identity TEST roots', async () => {
+  let spawnCalls = 0
+  const spawnImpl = () => {
+    spawnCalls += 1
+    throw new Error('spawn must not be reached')
+  }
+  const launchOptions = {
+    pythonExecutable: 'python',
+    sessionToken,
+    integerSite,
+    loggerRoot,
+    spawnImpl,
+  }
+
+  await assert.rejects(
+    launchIntegerRuntime({
+      ...launchOptions,
+      integerSite: { ...integerSite, root: `${integerSite.root}\\..\\untrusted` },
+    }),
+    /dotdot/,
+  )
+  for (const [root, expected] of [
+    [`\\\\server\\share\\NetConsole-Workspace\\test-data\\NetConsole\\_runs\\electron-unit`, /UNC/],
+    [`\\\\?\\D:\\study\\NetConsole-Workspace\\test-data\\NetConsole\\_runs\\electron-unit`, /UNC/],
+    [`${integerSite.root}:stream`, /ADS/],
+    [integerSite.root.replace('electron-unit', 'ELECTRON-UNIT'), /canonical/],
+  ]) {
+    await assert.rejects(
+      launchIntegerRuntime({
+        ...launchOptions,
+        integerSite: { ...integerSite, root },
+      }),
+      expected,
+    )
+  }
+  await assert.rejects(
+    launchIntegerRuntime({ ...launchOptions, loggerRoot: integerSite.root }),
+    /separate filesystem identities/,
+  )
+
+  await assert.rejects(
+    launchIntegerRuntime({
+      ...launchOptions,
+      integerSite: { ...integerSite, root: nestedSiteRoot },
+      loggerRoot: nestedLoggerRoot,
+    }),
+    /must not be nested/,
+  )
+  assert.equal(spawnCalls, 0)
 })
 
 test('accepts a synthetic real contract with authenticated headers and exact integer pairing', async () => {
