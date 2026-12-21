@@ -337,3 +337,24 @@ def test_pinned_ready_digest_cannot_override_conflicting_operator_source_identit
         )
         with pytest.raises(ValueError), _open(mismatched):
             pytest.fail("matching READY bytes do not override a mismatched control receipt")
+
+
+def test_existing_renderer_assets_are_served_same_origin_only_to_authorized_catalog(enrolled, tmp_path, monkeypatch):
+    from netconsole.backend import v2_persistent_catalog_child as child
+
+    monkeypatch.setattr(child, "__file__", str(tmp_path / "src/netconsole/backend/v2_persistent_catalog_child.py"))
+    dist = tmp_path / "apps/desktop_renderer/dist"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text('<div id="app"></div>', encoding="utf-8")
+    (dist / "assets/device.js").write_text('syntheticExistingBundle()', encoding="utf-8")
+    _, issue = enrolled
+    with _open(issue()) as app:
+        child._mount_fixed_renderer(app)
+        with TestClient(app) as client:
+            assert client.get("/network/devices").status_code == 401
+            assert client.get("/assets/device.js").status_code == 401
+            client.cookies.set("netconsole_desktop_session", _TOKEN)
+            assert client.get("/network/devices").text == '<div id="app"></div>'
+            assert client.get("/assets/device.js").text == 'syntheticExistingBundle()'
+            assert client.get("/dashboard").status_code == 404
+            assert client.get("/api/device-management/devices").status_code == 404

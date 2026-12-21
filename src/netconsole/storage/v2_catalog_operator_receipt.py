@@ -131,3 +131,44 @@ def read_approved_catalog_receipt(
             raise ValueError("operator Catalog receipt crossed its approved volume")
         raw = api.read_snapshot(handle, api.snapshot_length(handle, _MAX_BYTES))
         return _parse(raw, location, expected_site_id, expected_site_schema)
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovedCatalogSelection:
+    location: TrustedCatalogReceiptLocation
+    site_id: int
+
+
+def read_fixed_catalog_selection(operator_directory: Path) -> ApprovedCatalogSelection:
+    """Read the fixed desktop-host selection from a protected authority folder.
+
+    This record pins the distinct receipt directory; it cannot specify any
+    path (including the DATA root) or bootstrap an identity from the receipt.
+    Only the first-party main process supplies the OS-resolved operator folder.
+    """
+    if operator_directory.name != "NetConsole-V2-Operator":
+        raise ValueError("unexpected Catalog operator profile name")
+    with _protected_profile(operator_directory) as authority, ExitStack() as held:
+        api = _Win32()
+        handle, identity = api.open_checked(
+            operator_directory / "catalog-selection.json", held,
+            directory=False, read_control=True, snapshot_reader=True,
+        )
+        _PrivateCaptureAcl().check(handle, protected=False)
+        if f"{int(identity.volume):016x}" != authority.volume_id:
+            raise ValueError("Catalog selection crossed authority volume")
+        raw = api.read_snapshot(handle, api.snapshot_length(handle, _MAX_BYTES))
+        value = json.loads(raw.decode("utf-8"))
+        if (
+            type(value) is not dict or value.keys() != {"kind", "schema", "site_id", "volume_id", "file_id"}
+            or json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8") != raw
+            or value["kind"] != "netconsole-v2-catalog-selection" or type(value["schema"]) is not int
+            or value["schema"] != 1 or (value["volume_id"], value["file_id"]) == (
+                authority.volume_id, authority.file_id,
+            )
+        ):
+            raise ValueError("Catalog selection does not independently pin the control directory")
+        return ApprovedCatalogSelection(
+            TrustedCatalogReceiptLocation(operator_directory / "catalog-control", value["volume_id"], value["file_id"]),
+            decode_id(value["site_id"]),
+        )

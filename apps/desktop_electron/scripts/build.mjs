@@ -46,6 +46,11 @@ async function buildMain(outputRoot) {
       entryPoints: [resolve(appRoot, 'src/preload/index.ts')],
       outfile: resolve(outputRoot, 'preload/index.cjs'),
     }),
+    build({
+      ...common,
+      entryPoints: [resolve(appRoot, 'src/preload/persistent-catalog.ts')],
+      outfile: resolve(outputRoot, 'preload/persistent-catalog.cjs'),
+    }),
     execFileAsync('go', [
       'build',
       '-trimpath',

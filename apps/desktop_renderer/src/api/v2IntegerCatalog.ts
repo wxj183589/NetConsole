@@ -8,6 +8,7 @@ export interface IntegerRuntimeReady {
   site_id: IntegerWireId
   launch_id: string
   status: 'ready'
+  profile?: 'persistent-readonly'
 }
 
 export interface IntegerCatalogDevice {
@@ -41,6 +42,33 @@ export function listIntegerCatalogDevices(
   if (options.afterId !== undefined) params.set('after_id', String(options.afterId))
   return apiRequest<IntegerCatalogDevicePage>(
     `/api/v2/integer/catalog/devices?${params}`,
+    options.signal ? { signal: options.signal, coalesce: false } : { coalesce: false },
+  )
+}
+
+export interface IntegerCatalogOrganization {
+  org_id: IntegerWireId
+  parent_org_id: IntegerWireId | null
+  name: string
+  kind: string
+}
+
+export interface IntegerCatalogOrganizationPage {
+  launch_id: string
+  site_id: IntegerWireId
+  items: IntegerCatalogOrganization[]
+  next_cursor: IntegerWireId | null
+  has_more: boolean
+}
+
+export function listIntegerCatalogOrganizations(
+  siteId: string,
+  options: { afterId?: IntegerWireId; signal?: AbortSignal } = {},
+): Promise<IntegerCatalogOrganizationPage> {
+  const params = new URLSearchParams({ site_id: siteId, limit: '100' })
+  if (options.afterId !== undefined) params.set('after_id', String(options.afterId))
+  return apiRequest<IntegerCatalogOrganizationPage>(
+    `/api/v2/integer/catalog/organizations?${params}`,
     options.signal ? { signal: options.signal, coalesce: false } : { coalesce: false },
   )
 }

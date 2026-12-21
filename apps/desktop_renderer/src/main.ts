@@ -5,10 +5,12 @@ import App from './App.vue'
 import router from './router'
 import { useWorkspaceStore } from './stores/workspace'
 import { getHealth } from './api/client'
+import { getIntegerRuntimeReady } from './api/v2IntegerCatalog'
 import { refreshSiteContext } from './stores/siteContext'
 import { observeDesktopSiteCommits } from './workspace/site-switch'
 import {
   getPlatformAdapter,
+  getRuntimeConfig,
   initializePlatformRuntime,
 } from './platform/runtime'
 import 'element-plus/theme-chalk/dark/css-vars.css'
@@ -57,6 +59,14 @@ async function measureStartupStage<T>(
 }
 
 async function bootstrap(): Promise<void> {
+  // The URL can only require a trusted binding, never grant one.
+  const requiresPersistentCatalog = new URL(window.location.href).searchParams.get('persistent_catalog') === '1'
+  if (requiresPersistentCatalog && !window.netconsoleDesktop) {
+    const root = document.querySelector('#app')
+    if (root) root.textContent = 'V2 只读目录未获得可信运行时，未启动旧版。'
+    return
+  }
+
   // Electron 使用安全深色启动页，业务界面挂载前再应用已保存的主题。
   if (!window.netconsoleDesktop) applySafeSystemAppearance()
   try {
@@ -67,6 +77,32 @@ async function bootstrap(): Promise<void> {
     getPlatformAdapter().reportRendererReady(false, 'failed')
     const root = document.querySelector('#app')
     if (root) root.textContent = cause instanceof Error ? cause.message : '桌面运行时初始化失败'
+    return
+  }
+  const persistent = getRuntimeConfig().integerPersistentReadOnly
+  if (requiresPersistentCatalog !== Boolean(persistent)) {
+    const root = document.querySelector('#app')
+    if (root) root.textContent = 'V2 只读目录未获得可信运行时，未启动旧版。'
+    return
+  }
+  if (persistent) {
+    // Same device view, without mounting any legacy shell, feature loader,
+    // workspace history, site switch, or write-capable route.
+    try {
+      const ready = await getIntegerRuntimeReady()
+      if (ready.profile !== 'persistent-readonly' || ready.status !== 'ready'
+        || ready.model !== 'netconsole-v2-integer' || ready.schema_version !== 1
+        || String(ready.site_id) !== persistent.siteId || ready.launch_id !== persistent.launchId) {
+        throw new Error('V2 Catalog scope mismatch')
+      }
+      const { default: Catalog } = await import('./views/devices/V2IntegerDeviceManagementView.vue')
+      createApp(Catalog, {
+        expectedSiteId: persistent.siteId, expectedLaunchId: persistent.launchId, persistentReadOnly: true,
+      }).use(createPinia()).mount('#app')
+    } catch {
+      const root = document.querySelector('#app')
+      if (root) root.textContent = 'V2 设备目录当前不可用，未启动旧版。'
+    }
     return
   }
   await measureStartupStage('renderer.system_appearance', 'IPC:read persisted appearance', initializeSystemAppearance)

@@ -1,4 +1,4 @@
-export interface ApprovedCatalogActivation {
+interface DirectApprovedCatalogActivation {
   readonly controlDirectory: string
   readonly controlVolumeId: string
   readonly controlFileId: string
@@ -6,6 +6,14 @@ export interface ApprovedCatalogActivation {
   readonly pythonExecutable: string
   readonly backendSourceRoot: string
 }
+
+interface FixedOperatorCatalogActivation {
+  readonly operatorDirectory: string
+  readonly pythonExecutable: string
+  readonly backendSourceRoot: string
+}
+
+export type ApprovedCatalogActivation = DirectApprovedCatalogActivation | FixedOperatorCatalogActivation
 
 export interface OwnedPersistentCatalog {
   readonly baseUrl: string

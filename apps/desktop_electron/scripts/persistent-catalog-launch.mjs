@@ -23,13 +23,23 @@ export function dispatchCatalogDesktopEntry(argv, packaged, { legacy, catalog, b
 }
 
 function validateApproval(approval) {
-  if (!approval || ![approval.controlDirectory, approval.pythonExecutable, approval.backendSourceRoot]
-    .every(value => typeof value === 'string' && isAbsolute(value) && !value.includes('\0'))
+  const absolute = value => typeof value === 'string' && isAbsolute(value) && !value.includes('\0')
+  if (!approval || !absolute(approval.pythonExecutable) || !absolute(approval.backendSourceRoot)) {
+    throw new Error('Catalog activation unavailable')
+  }
+  if ('operatorDirectory' in approval) {
+    if (!absolute(approval.operatorDirectory) || 'controlDirectory' in approval || 'siteId' in approval) {
+      throw new Error('Catalog operator selection unavailable')
+    }
+  } else if (!absolute(approval.controlDirectory)
     || typeof approval.controlVolumeId !== 'string' || !/^[0-9a-f]{16}$/u.test(approval.controlVolumeId)
     || typeof approval.controlFileId !== 'string' || !/^[0-9a-f]{32}$/u.test(approval.controlFileId)
-    || typeof approval.siteId !== 'string' || !/^[1-9][0-9]{0,18}$/u.test(approval.siteId)
-    || BigInt(approval.siteId) > maxWireId) throw new Error('Catalog activation unavailable')
+    || !canonicalSite(approval.siteId)) throw new Error('Catalog control location unavailable')
   return approval
+}
+
+function canonicalSite(siteId) {
+  return typeof siteId === 'string' && /^[1-9][0-9]{0,18}$/u.test(siteId) && BigInt(siteId) <= maxWireId
 }
 
 async function readBoundBody(response) {
@@ -70,10 +80,16 @@ export async function confirmCatalogReadiness({ port, token, launchId, siteId, s
 }
 
 export async function launchApprovedCatalog(approved, { timeoutMs = 6000 } = {}) {
-  const { pythonExecutable, backendSourceRoot, controlDirectory, controlVolumeId, controlFileId, siteId } = validateApproval(approved)
+  const { pythonExecutable, backendSourceRoot } = validateApproval(approved)
+  const fixedSelection = 'operatorDirectory' in approved
+  let siteId = fixedSelection ? undefined : approved.siteId
   const launchId = randomBytes(16).toString('hex')
   const token = randomBytes(32).toString('base64url')
-  const siteWireId = BigInt(siteId) <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(siteId) : siteId
+  const selectionWire = fixedSelection ? { operator_directory: approved.operatorDirectory } : {
+    control_directory: approved.controlDirectory, control_volume_id: approved.controlVolumeId,
+    control_file_id: approved.controlFileId,
+    site_id: BigInt(approved.siteId) <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(approved.siteId) : approved.siteId,
+  }
   // Only the installed native Python receives approved paths, via inherited
   // stdin. No repository/data selector, user profile or credential env reaches it.
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^SYSTEMROOT$|^WINDIR$/iu.test(key)))
@@ -111,21 +127,23 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000 } = {})
       buffered = buffered.slice(newline + 1)
       try {
         const msg = JSON.parse(line)
-        if (msg?.event === 'listening' && Number.isInteger(msg.port) && announced === undefined) announced = msg.port
-        else if (msg?.event === 'closed' && !closedEvent) closedEvent = true
+        if (msg?.event === 'listening' && Number.isInteger(msg.port) && announced === undefined
+          && (fixedSelection ? canonicalSite(msg.site_id) : msg.site_id === undefined)) {
+          announced = msg.port
+          if (fixedSelection) siteId = msg.site_id
+        } else if (msg?.event === 'closed' && !closedEvent) closedEvent = true
         else stderrlessFailure = true
       } catch { stderrlessFailure = true }
     }
   })
   child.once('exit', () => { stderrlessFailure = true })
   child.stdin.write(JSON.stringify({
-    schema: 1, profile, control_directory: controlDirectory, control_volume_id: controlVolumeId,
-    control_file_id: controlFileId, site_id: siteWireId, session_token: token, launch_id: launchId,
+    schema: 1, profile, ...selectionWire, session_token: token, launch_id: launchId,
   }) + '\n')
   try {
     const deadline = AbortSignal.timeout(timeoutMs)
     while (!deadline.aborted && !stderrlessFailure) {
-      if (announced !== undefined) {
+      if (announced !== undefined && siteId !== undefined) {
         try {
           const baseUrl = await confirmCatalogReadiness({ port: announced, token, launchId, siteId, signal: deadline })
           if (!stderrlessFailure) return Object.freeze({ baseUrl, launchId, siteId, token, close })

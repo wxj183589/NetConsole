@@ -141,3 +141,42 @@ def test_production_fails_closed_when_shared_profile_helper_missing(monkeypatch)
     root = Path(Path.cwd().anchor) / "synthetic-profile-unavailable"
     with pytest.raises(RuntimeError, match="not available"):
         _read(reader.TrustedCatalogReceiptLocation(root, _VOLUME, "1" * 32))
+
+
+def test_fixed_selector_pins_a_distinct_control_child_without_accepting_a_path(tmp_path, monkeypatch):
+    logical_parent = Path(Path.cwd().anchor) / "synthetic-appdata" / "NetConsole-V2-Operator"
+    payload = {"kind": "netconsole-v2-catalog-selection", "schema": 1, "site_id": str(_SITE),
+               "volume_id": _VOLUME, "file_id": "2" * 32}
+    fixture = tmp_path / "selection-only"
+
+    @contextmanager
+    def lease(directory):
+        assert directory == logical_parent
+        yield SimpleNamespace(volume_id=_VOLUME, file_id="1" * 32)
+
+    class Native:
+        def open_checked(self, path, held, *, directory, read_control, snapshot_reader):
+            assert path == logical_parent / "catalog-selection.json"
+            assert not directory and read_control and snapshot_reader
+            stream = held.enter_context(fixture.open("rb"))
+            return stream, SimpleNamespace(volume=7)
+
+        def snapshot_length(self, handle, limit):
+            return min(fixture.stat().st_size, limit)
+
+        def read_snapshot(self, handle, length):
+            return handle.read(length)
+
+    monkeypatch.setattr(reader, "_protected_profile", lease)
+    monkeypatch.setattr(reader, "_Win32", Native)
+    monkeypatch.setattr(reader, "_PrivateCaptureAcl", lambda: SimpleNamespace(check=lambda *a, **k: None))
+    fixture.write_bytes(_bytes(payload))
+    original = fixture.read_bytes()
+    selection = reader.read_fixed_catalog_selection(logical_parent)
+    assert selection.location.directory == logical_parent / "catalog-control"
+    assert selection.location.file_id == "2" * 32 and selection.site_id == _SITE
+    assert fixture.read_bytes() == original
+    for change in [{"root": "elsewhere"}, {"file_id": "1" * 32}]:
+        fixture.write_bytes(_bytes({**payload, **change}))
+        with pytest.raises(ValueError):
+            reader.read_fixed_catalog_selection(logical_parent)

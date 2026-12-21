@@ -117,3 +117,14 @@ describe('Electron integer TEST scope', () => {
     await expect(createElectronAdapter(bridge(runtime)).getRuntimeConfig()).rejects.toThrow()
   })
 })
+
+it('keeps the trusted persistent scope distinct and rejects a mixed TEST binding', async () => {
+  const runtime = {
+    apiBaseUrl: 'http://127.0.0.1:43123',
+    apiToken: 'electron-test-token-abcdefghijklmnopqrstuvwxyz',
+    integerPersistentReadOnly: { siteId: '9007199254740993', launchId: '9'.repeat(32) },
+  }
+  await expect(createElectronAdapter(bridge(runtime)).getRuntimeConfig()).resolves.toEqual(runtime)
+  await expect(createElectronAdapter(bridge({ ...runtime, integerTest: runtime.integerPersistentReadOnly }))
+    .getRuntimeConfig()).rejects.toThrow()
+})
