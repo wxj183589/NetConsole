@@ -148,3 +148,53 @@ def require_integer_quick_ping_task(site, target, state):
     _require_scope(site, request)
     with closing(site._open("tasks")) as db:
         _task_session(db, request, state)
+
+
+def _require_facts_schema(db):
+    # Named version belongs to History only. Never auto-create, migrate or
+    # rebuild another site's History from an acquisition/read path.
+    schema = db.execute(
+        "SELECT ncol,strict FROM pragma_table_list WHERE schema='main' AND name='quick_ping_test_samples_v1'"
+    ).fetchone()
+    if schema != (13, 1):
+        raise ValueError("integer Quick Ping History feature is not initialized")
+
+
+def require_integer_quick_ping_facts_schema(site):
+    with closing(site._open("history")) as db:
+        _require_facts_schema(db)
+
+
+def _scope_values(target):
+    return (target.task_id, target.source_id, target.generation_id, target.device_id, target.address_id, target.role)
+
+
+def publish_integer_quick_ping_facts(site, target, facts):
+    require_integer_quick_ping_task(site, target, TEST_RUNNING)
+    if not 1 <= len(facts) <= 3:
+        raise ValueError("integer Quick Ping fact batch exceeds its bounds")
+    with closing(site._open("history", writable=True)) as db, db:
+        _require_facts_schema(db)
+        db.execute("PRAGMA synchronous=FULL")
+        db.execute("BEGIN IMMEDIATE")
+        db.executemany(
+            "INSERT INTO quick_ping_test_samples_v1 "
+            "(session_id,receipt_sequence,task_id,source_id,generation_id,device_id,address_id,role,"
+            "receipt_digest,received_at,probe_sequence,reply,rtt_ms) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            ((target.session_id, row[0], *_scope_values(target), *row[1:]) for row in facts),
+        )
+
+
+def read_integer_quick_ping_facts(site, target):
+    require_integer_quick_ping_task(site, target, TEST_COMPLETED)
+    with closing(site._open("history")) as db:
+        _require_facts_schema(db)
+        rows = db.execute(
+            "SELECT task_id,source_id,generation_id,device_id,address_id,role,"
+            "receipt_sequence,receipt_digest,received_at,probe_sequence,reply,rtt_ms "
+            "FROM quick_ping_test_samples_v1 WHERE session_id=? ORDER BY receipt_sequence LIMIT 4",
+            (target.session_id,),
+        ).fetchall()
+    if len(rows) != 3 or any(row[:6] != _scope_values(target) for row in rows):
+        raise ValueError("integer Quick Ping durable Facts scope or batch is incomplete")
+    return tuple(row[6:] for row in rows)

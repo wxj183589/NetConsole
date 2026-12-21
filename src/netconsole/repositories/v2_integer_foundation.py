@@ -148,6 +148,24 @@ _STORES = {
             event_kind TEXT NOT NULL
         ) STRICT;
         CREATE INDEX device_events_device_time ON device_events(device_id, observed_at_ns);
+        CREATE TABLE quick_ping_test_samples_v1 (
+            session_id INTEGER NOT NULL CHECK(session_id > 0),
+            receipt_sequence INTEGER NOT NULL CHECK(receipt_sequence BETWEEN 1 AND 8),
+            task_id INTEGER NOT NULL CHECK(task_id > 0),
+            source_id INTEGER NOT NULL CHECK(source_id > 0),
+            generation_id INTEGER NOT NULL CHECK(generation_id > 0),
+            device_id INTEGER NOT NULL CHECK(device_id > 0),
+            address_id INTEGER NOT NULL CHECK(address_id > 0),
+            role TEXT NOT NULL CHECK(role IN ('PRIMARY', 'BACKUP')),
+            receipt_digest TEXT NOT NULL CHECK(length(receipt_digest) = 64),
+            received_at TEXT NOT NULL,
+            probe_sequence INTEGER NOT NULL CHECK(probe_sequence >= 0),
+            reply INTEGER NOT NULL CHECK(reply IN (0, 1)),
+            rtt_ms REAL,
+            CHECK((reply = 0 AND rtt_ms IS NULL) OR (reply = 1 AND rtt_ms IS NOT NULL AND rtt_ms >= 0)),
+            PRIMARY KEY(session_id, receipt_sequence),
+            UNIQUE(session_id, probe_sequence)
+        ) STRICT;
     """,
 }
 _DATA_LAYERS = ("raw", "facts", "derived", "archive")
