@@ -13,7 +13,7 @@ import sqlite3
 from threading import Event
 
 from netconsole.core.v2_integer_identity import decode_id, require_id
-from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
+from netconsole.repositories.v2_integer_foundation import _DATA_LAYERS, _SCHEMA_VERSION
 from netconsole.storage.v2_windows_capture_acl import _PrivateCaptureAcl
 from netconsole.storage.v2_windows_capture_probe import _Win32
 
@@ -200,6 +200,8 @@ def _open_pinned_catalog_scope(
             # Hold both receipts and directory anchors, but open only selected site stores.
             pin_ready(primary_id)
         directory = pin_ready(enrollment.site_id)
+        for layer in _DATA_LAYERS:
+            pin(directory / layer, directory=True)
         if primary_id is not None:
             candidate = pin(directory / _ADDITIVE_MARKER)
             candidate_raw = api.read_snapshot(candidate, api.snapshot_length(candidate, _MAX_MARKER))

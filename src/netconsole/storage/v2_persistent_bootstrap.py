@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 
 from netconsole.core.test_storage import safe_path
+from netconsole.core.runtime_environment import validate_v2_persistent_root_path
 from netconsole.storage.v2_windows_capture_acl import _PrivateCaptureAcl
 from netconsole.storage.v2_windows_capture_probe import _Win32
 
@@ -62,6 +63,8 @@ def _pin_private_windows_directory(
     directory: Path, *, operator_profile: bool,
 ) -> Iterator[HeldPrivateWindowsDirectory]:
     _require_role(directory, operator_profile=operator_profile)
+    if not operator_profile:
+        validate_v2_persistent_root_path(directory)
     if not _windows_available():
         raise ValueError("persistent V2 storage requires Windows native admission")
     canonical = _canonical_existing_directory(directory)

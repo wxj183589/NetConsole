@@ -168,6 +168,14 @@ def test_rejects_same_schema_wrong_domain_and_any_live_sidecar(enrolled):
         pytest.fail("live sidecar")
 
 
+@pytest.mark.parametrize("layer", ("raw", "facts", "derived", "archive"))
+def test_rejects_persistent_site_missing_a_required_data_layer(enrolled, layer):
+    site, issue = enrolled
+    (site.directory / layer).rmdir()
+    with pytest.raises(FileNotFoundError), _open(issue()):
+        pytest.fail("persistent site must expose every Raw/Facts/Derived/Archive layer")
+
+
 def test_rejects_aliased_marker_even_when_bytes_match(enrolled):
     _, issue = enrolled
     enrollment = issue()
