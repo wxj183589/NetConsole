@@ -157,6 +157,43 @@ def test_incomplete_or_failed_claim_preserves_raw_but_never_reads_as_complete(sc
         heartbeat.capture_windows_test_integer_heartbeat(site, request)
 
 
+@pytest.mark.parametrize("fault", ("missing-history", "bad-history", "changed-raw", "cancel-after-commit"))
+def test_terminal_completion_requires_closed_readback_and_final_stop_check(scope, monkeypatch, fault):
+    site, request = scope
+    stop = Event()
+    _use_synthetic(monkeypatch)
+    publish = heartbeat.publish_heartbeat_test_history
+    before = b"".join(_payload(n) for n in range(3))
+
+    def publish_then_fault(site, request, facts):
+        with pytest.raises(PermissionError):
+            heartbeat.read_verified_integer_heartbeat_test_facts(site, request)
+        if fault == "missing-history":
+            return
+        publish(site, request, facts)
+        if fault == "bad-history":
+            with closing(site._open("history", writable=True)) as db, db:
+                db.execute("UPDATE heartbeat_test_facts_v1 SET rtt_ms=0.25 WHERE probe_sequence=0")
+        elif fault == "changed-raw":
+            with _raw_path(site, request).open("ab") as raw:
+                raw.write(b"unconfirmed tail")
+        elif fault == "cancel-after-commit":
+            stop.set()
+
+    monkeypatch.setattr(heartbeat, "publish_heartbeat_test_history", publish_then_fault)
+    cancelled = fault == "cancel-after-commit"
+    with pytest.raises(heartbeat.HeartbeatLoopbackCancelled if cancelled else ValueError):
+        heartbeat.capture_windows_test_integer_heartbeat(site, request, stop_event=stop)
+    require_heartbeat_test_claim(
+        site, request, HeartbeatClaim.CANCELLED if cancelled else HeartbeatClaim.FAILED,
+    )
+    assert _raw_path(site, request).read_bytes() == (
+        before + b"unconfirmed tail" if fault == "changed-raw" else before
+    )
+    with pytest.raises(PermissionError):
+        heartbeat.read_verified_integer_heartbeat_test_facts(site, request)
+
+
 def test_missing_test_history_feature_fails_before_claim_or_raw(scope, monkeypatch):
     site, request = scope
     with closing(site._open("history", writable=True)) as db, db:
