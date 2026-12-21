@@ -1,5 +1,6 @@
 """Exercise registered trackside optical publication with overlapping AP collectors."""
 from concurrent.futures import ThreadPoolExecutor
+from datetime import UTC, datetime, timedelta
 from functools import wraps
 from pathlib import Path
 from threading import Event, local
@@ -22,6 +23,9 @@ def test_older_registered_fit_ap_batch_cannot_replace_later_task_result(tmp_path
     original_one = h3c._collect_single_fit_ap_optical
     original_send = _SimulatedCli.send_command
     original_now = h3c._now
+    # Both samples must be fresh at readback even when this test runs months
+    # later. The superseded task still supplies the later sample timestamp.
+    sample_epoch = datetime.now(UTC).replace(microsecond=0) - timedelta(seconds=10)
     raw_paths = {}
 
     @wraps(original_collect)
@@ -51,9 +55,9 @@ def test_older_registered_fit_ap_batch_cannot_replace_later_task_result(tmp_path
     def sample_clock():
         task = getattr(role, "task", None)
         if task == "e16-ap-old":
-            return "2026-12-19T21:10:02+00:00"
+            return (sample_epoch + timedelta(seconds=2)).isoformat()
         if task == "e16-ap-new":
-            return "2026-12-19T21:10:01+00:00"
+            return (sample_epoch + timedelta(seconds=1)).isoformat()
         return original_now()
 
     def send(self, command, **kwargs):
