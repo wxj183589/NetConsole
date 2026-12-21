@@ -11,8 +11,9 @@ from netconsole.core.runtime_environment import runtime_mode, test_data_root_bas
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.test_storage import safe_path
 from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id
+from netconsole.core.v2_integer_light_pack import decode_device_light_pack, device_light_pack_digest
 
-_SCHEMA_VERSION = 2
+_SCHEMA_VERSION = 3
 _STORES = {
     "static": """
         CREATE TABLE organizations (
@@ -62,6 +63,25 @@ _STORES = {
             device_id INTEGER NOT NULL REFERENCES devices(device_id),
             PRIMARY KEY(source_id, generation_id, local_device_id),
             FOREIGN KEY(source_id,generation_id) REFERENCES source_generations(source_id,generation_id)
+        ) STRICT, WITHOUT ROWID;
+        CREATE INDEX source_device_bindings_by_device ON source_device_bindings(device_id);
+        CREATE TABLE light_pack_receipts (
+            source_id INTEGER NOT NULL,
+            generation_id INTEGER NOT NULL,
+            revision INTEGER NOT NULL CHECK(revision > 0),
+            digest TEXT NOT NULL CHECK(length(digest) = 64),
+            PRIMARY KEY(source_id, generation_id, revision),
+            FOREIGN KEY(source_id,generation_id) REFERENCES source_generations(source_id,generation_id)
+        ) STRICT, WITHOUT ROWID;
+        CREATE TABLE light_pack_devices (
+            source_id INTEGER NOT NULL,
+            generation_id INTEGER NOT NULL,
+            local_device_id INTEGER NOT NULL,
+            revision INTEGER NOT NULL CHECK(revision > 0),
+            name TEXT,
+            PRIMARY KEY(source_id,generation_id,local_device_id),
+            FOREIGN KEY(source_id,generation_id,local_device_id)
+                REFERENCES source_device_bindings(source_id,generation_id,local_device_id)
         ) STRICT, WITHOUT ROWID;
     """,
     "dynamic": """
@@ -254,6 +274,77 @@ class IntegerSite:
             if live is None:
                 raise ValueError("only a current registered device can receive a new source binding")
             connection.execute("INSERT INTO source_device_bindings VALUES (?, ?, ?, ?)", (*scope, device_id))
+
+    def apply_device_light_pack(self, data: bytes, *, source_id: int, generation_id: int) -> bool:
+        """Apply one device revision from the caller's independently authorized source context.
+
+        Returns False for an exact replay, True only after a newly committed change.
+        This repository method does not authenticate remote senders or attach other domains.
+        """
+        pack = decode_device_light_pack(data)
+        scope = (require_id(source_id), require_id(generation_id))
+        if (pack.site_id, pack.source_id, pack.generation_id) != (self.site_id, *scope):
+            raise ValueError("device pack outside the selected site or source generation")
+        digest = device_light_pack_digest(pack)
+        with closing(self._open("static", writable=True)) as db, db:
+            db.execute("BEGIN IMMEDIATE")
+            latest = db.execute(
+                "SELECT max(generation_id) FROM source_generations WHERE source_id=?", (source_id,),
+            ).fetchone()[0]
+            if latest != generation_id:
+                raise ValueError("device pack from an unenrolled or inactive generation")
+            prior = db.execute(
+                "SELECT digest FROM light_pack_receipts WHERE source_id=? AND generation_id=? AND revision=?",
+                (*scope, pack.revision),
+            ).fetchone()
+            if prior is not None:
+                if prior != (digest,):
+                    raise ValueError("device pack revision was reused for different data")
+                return False
+            current = db.execute(
+                "SELECT COALESCE(max(revision),0) FROM light_pack_receipts WHERE source_id=? AND generation_id=?",
+                scope,
+            ).fetchone()[0]
+            if current != pack.base_revision:
+                raise ValueError("device pack base does not match the accepted revision")
+            for change in pack.changes:
+                key = (*scope, change.local_device_id)
+                row = db.execute(
+                    """SELECT b.device_id,p.revision,p.name,d.name,d.retired
+                       FROM source_device_bindings b
+                       JOIN devices d USING(device_id)
+                       LEFT JOIN light_pack_devices p USING(source_id,generation_id,local_device_id)
+                       WHERE b.source_id=? AND b.generation_id=? AND b.local_device_id=?""", key,
+                ).fetchone()
+                if row is None:
+                    if change.expected_revision != 0 or change.name is None:
+                        raise ValueError("device pack references a missing object")
+                    device_id = require_id(db.execute(
+                        "INSERT INTO devices(name,kind) VALUES (?, 'other')", (change.name,),
+                    ).lastrowid)
+                    db.execute("INSERT INTO source_device_bindings VALUES (?, ?, ?, ?)", (*key, device_id))
+                    db.execute("INSERT INTO light_pack_devices VALUES (?, ?, ?, ?, ?)",
+                               (*key, pack.revision, change.name))
+                    continue
+                device_id, version, expected_name, current_name, retired = row
+                if version != change.expected_revision or retired or expected_name != current_name:
+                    raise ValueError("device pack conflicts with a local or earlier change")
+                shared = db.execute(
+                    """SELECT 1 FROM source_device_bindings WHERE device_id=?
+                       AND (source_id,generation_id,local_device_id) <> (?, ?, ?) LIMIT 1""", (device_id, *key),
+                ).fetchone()
+                if shared is not None:
+                    raise ValueError("device pack cannot change a shared device")
+                if change.name is None:
+                    db.execute("UPDATE devices SET retired=1 WHERE device_id=?", (device_id,))
+                else:
+                    db.execute("UPDATE devices SET name=? WHERE device_id=?", (change.name, device_id))
+                db.execute(
+                    "UPDATE light_pack_devices SET revision=?,name=? "
+                    "WHERE source_id=? AND generation_id=? AND local_device_id=?", (pack.revision, change.name, *key),
+                )
+            db.execute("INSERT INTO light_pack_receipts VALUES (?, ?, ?, ?)", (*scope, pack.revision, digest))
+        return True
 
     def resolve_source_device(self, key: SourceDeviceKey) -> int | None:
         if type(key) is not SourceDeviceKey:

@@ -141,3 +141,100 @@ def test_static_engineering_resources_use_site_local_integer_references(isolated
             "SELECT address_id,role,address FROM management_addresses ORDER BY address_id",
         ).fetchall() == [(primary, "PRIMARY", "192.0.2.10"), (backup, "BACKUP", "192.0.2.11")]
         assert conn.execute("PRAGMA foreign_key_check").fetchall() == []
+
+
+def test_apply_pack_reopen_replay_and_retirement(isolated):
+    from netconsole.core.v2_integer_light_pack import DeviceChange, DeviceLightPack, encode_device_light_pack
+
+    site = foundation.initialize_integer_site(isolated, 1)
+    source = site.register_source("origin")
+    epoch = site.enroll_source_generation(source)
+    key = SourceDeviceKey(source, epoch, 20)
+
+    def apply(base, *changes):
+        pack = DeviceLightPack(1, source, epoch, base, base + 1, changes)
+        return foundation.IntegerSite(isolated, 1).apply_device_light_pack(
+            encode_device_light_pack(pack), source_id=source, generation_id=epoch,
+        )
+
+    assert apply(0, DeviceChange(20, 0, "first"))
+    assert not apply(0, DeviceChange(20, 0, "first"))
+    with pytest.raises(ValueError, match="reused"):
+        apply(0, DeviceChange(20, 0, "altered"))
+    device = site.resolve_source_device(key)
+    assert site.device(device) == (device, "first", False)
+    assert apply(1, DeviceChange(20, 1, "renamed"))
+    assert apply(2, DeviceChange(20, 2, None))
+    assert not apply(0, DeviceChange(20, 0, "first"))
+    assert site.device(device) == (device, "renamed", True)
+    with pytest.raises(ValueError, match="conflicts"):
+        apply(3, DeviceChange(20, 3, "revived"))
+    assert site.resolve_source_device(key) == device
+
+
+def test_device_pack_conflict_rolls_back_and_retry_matches_last_revision(isolated):
+    from netconsole.core.v2_integer_light_pack import DeviceChange, DeviceLightPack, encode_device_light_pack
+
+    site = foundation.initialize_integer_site(isolated, 1)
+    a, b = site.register_source("A"), site.register_source("B")
+    for source in (a, b):
+        assert site.enroll_source_generation(source) == 1
+
+    def apply(source, base, *changes):
+        return site.apply_device_light_pack(
+            encode_device_light_pack(DeviceLightPack(1, source, 1, base, base + 1, changes)),
+            source_id=source, generation_id=1,
+        )
+
+    historical = site.register_device("same")
+    history = site.directory / "history.sqlite3"
+    with closing(sqlite3.connect(history)) as conn, conn:
+        conn.execute(
+            "INSERT INTO device_events(device_id,session_id,observed_at_ns,event_kind) VALUES (?,1,123,'kept')",
+            (historical,),
+        )
+    before = history.read_bytes()
+    site.bind_source_device(SourceDeviceKey(a, 1, 2), historical)
+    with pytest.raises(ValueError, match="conflicts"):
+        apply(a, 0, DeviceChange(1, 0, "same"), DeviceChange(2, 0, "same"))
+    assert site.resolve_source_device(SourceDeviceKey(a, 1, 1)) is None
+    assert apply(a, 0, DeviceChange(1, 0, "same"))
+    assert apply(b, 0, DeviceChange(1, 0, "same"))
+    da = site.resolve_source_device(SourceDeviceKey(a, 1, 1))
+    db = site.resolve_source_device(SourceDeviceKey(b, 1, 1))
+    assert len({historical, da, db}) == 3
+    site.bind_source_device(SourceDeviceKey(b, 1, 9), da)
+    with pytest.raises(ValueError, match="shared"):
+        apply(a, 1, DeviceChange(1, 1, None))
+    assert site.device(da) == (da, "same", False)
+    assert site.device(historical) == (historical, "same", False)
+    assert site.retire_device(db)
+    with pytest.raises(ValueError, match="conflicts"):
+        apply(b, 1, DeviceChange(1, 1, "can't resurrect"))
+    assert history.read_bytes() == before
+
+
+def test_pack_rejects_other_site_unregistered_or_stale_sources_and_gaps(isolated):
+    from netconsole.core.v2_integer_light_pack import DeviceChange, DeviceLightPack, encode_device_light_pack
+
+    site = foundation.initialize_integer_site(isolated, 1)
+    source = site.register_source("s")
+
+    def body(sid=1, epoch=1, base=0):
+        return encode_device_light_pack(DeviceLightPack(
+            sid, source, epoch, base, base + 1, (DeviceChange(5, 0, "x"),),
+        ))
+
+    with pytest.raises(ValueError, match="unenrolled"):
+        site.apply_device_light_pack(body(), source_id=source, generation_id=1)
+    site.enroll_source_generation(source)
+    with pytest.raises(ValueError, match="site or source"):
+        site.apply_device_light_pack(body(sid=2), source_id=source, generation_id=1)
+    with pytest.raises(ValueError, match="site or source"):
+        site.apply_device_light_pack(body(), source_id=source + 1, generation_id=1)
+    with pytest.raises(ValueError, match="accepted revision"):
+        site.apply_device_light_pack(body(base=1), source_id=source, generation_id=1)
+    site.enroll_source_generation(source)
+    with pytest.raises(ValueError, match="inactive"):
+        site.apply_device_light_pack(body(), source_id=source, generation_id=1)
+    assert site.apply_device_light_pack(body(epoch=2), source_id=source, generation_id=2)
