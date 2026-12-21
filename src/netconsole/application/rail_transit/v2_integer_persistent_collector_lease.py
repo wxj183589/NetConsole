@@ -3,6 +3,7 @@
 from collections.abc import Iterator
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
+from ipaddress import ip_address
 import re
 from pathlib import Path
 from threading import Event
@@ -17,7 +18,8 @@ from netconsole.repositories.v2_persistent_catalog import (
     TrustedV2CatalogEnrollment,
 )
 from netconsole.repositories.v2_persistent_quick_ping_admission import (
-    AdmittedQuickPing, QuickPingAdmission, _admit_under_held_pins,
+    AdmittedQuickPing, ClaimedQuickPingDispatch, QuickPingAdmission,
+    _admit_under_held_pins, _claim_dispatch_under_held_pins,
 )
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 
@@ -179,3 +181,45 @@ def admit_persistent_quick_ping(
         authority.reservation, approved_tasks_file_id=authority.tasks_file_id,
     ) as site:
         return _admit_under_held_pins(site, request)
+
+
+@dataclass(frozen=True, slots=True)
+class TrustedQuickPingDispatchApproval:
+    """Fresh, independent trusted-host execution approval; admission is not start consent."""
+
+    scope: TrustedQuickPingApproval
+    approved_admission: AdmittedQuickPing
+    approved_address: str
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.scope) is not TrustedQuickPingApproval
+            or type(self.approved_admission) is not AdmittedQuickPing
+            or self.scope.approved_request.site_id != self.approved_admission.site_id
+            or self.scope.approved_request.admission_id != self.approved_admission.admission_id
+            or type(self.approved_address) is not str
+            or str(ip_address(self.approved_address)) != self.approved_address
+        ):
+            raise ValueError("explicit trusted approval of this admission and canonical IP is required")
+
+
+def claim_persistent_quick_ping_dispatch(
+    authority: TrustedQuickPingDispatchApproval, admitted: AdmittedQuickPing,
+) -> ClaimedQuickPingDispatch:
+    """Consume an authorization once. A crash never auto-retries this claim.
+
+    No launch occurs here. The formal execution owner must have a durable Raw
+    sink before it may use the result with the native process controller.
+    """
+    if (
+        type(authority) is not TrustedQuickPingDispatchApproval
+        or type(admitted) is not AdmittedQuickPing
+        or admitted != authority.approved_admission
+    ):
+        raise ValueError("Quick Ping dispatch approval differs from admitted receipt")
+    with _reserve_persistent_v2_collector(
+        authority.scope.reservation, approved_tasks_file_id=authority.scope.tasks_file_id,
+    ) as site:
+        return _claim_dispatch_under_held_pins(
+            site, authority.scope.approved_request, admitted, authority.approved_address,
+        )

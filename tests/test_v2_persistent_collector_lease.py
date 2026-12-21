@@ -308,3 +308,80 @@ def test_no_mutation_without_provisioning_or_after_failed_partial_admission(quic
         collector.admit_persistent_quick_ping(approval, approval.approved_request)
     assert not exclusive
     assert _snapshot(approval.reservation.enrollment.root) == before
+
+
+@pytest.fixture
+def pending_dispatch(quick_ping):
+    scope, tasks, guard, opened, exclusive = quick_ping
+    admitted = collector.admit_persistent_quick_ping(scope, scope.approved_request)
+    approval = collector.TrustedQuickPingDispatchApproval(scope, admitted, "192.0.2.2")
+    return approval, tasks, guard, opened, exclusive
+
+
+def test_dispatch_claim_once_even_after_reopen_without_starting_process(pending_dispatch):
+    approval, tasks, _guard, _opened, exclusive = pending_dispatch
+    root = approval.scope.reservation.enrollment.root
+    before = _snapshot(root)
+    result = collector.claim_persistent_quick_ping_dispatch(approval, approval.approved_admission)
+    assert result == collector.ClaimedQuickPingDispatch(
+        approval.approved_admission, approval.scope.approved_request, "192.0.2.2",
+    )
+    after = _snapshot(root)
+    assert {p for p, data in after.items() if before.get(p) != data} == {tasks.relative_to(root)}
+    with sqlite3.connect(tasks.as_uri() + "?mode=ro", uri=True) as db:
+        assert db.execute("SELECT task_id,state FROM tasks").fetchall() == [(1, "DISPATCH_CLAIMED")]
+        assert db.execute("SELECT * FROM sessions").fetchall() == [(1, 1, 7, 2)]
+        assert db.execute("SELECT * FROM quick_ping_admissions").fetchall() == [(47, 1, 11, 22, "BACKUP")]
+    db.close()
+    reopened_approval = replace(approval, scope=replace(approval.scope))
+    with pytest.raises(ValueError, match="already consumed"):
+        collector.claim_persistent_quick_ping_dispatch(reopened_approval, reopened_approval.approved_admission)
+    assert not exclusive
+    assert _snapshot(root) == after
+
+
+@pytest.mark.parametrize("failure", ["receipt", "role", "generation", "changed-ip", "stale-source", "rollback"])
+def test_dispatch_fails_without_mutation(pending_dispatch, monkeypatch, failure):
+    approval, tasks, _guard, opened, exclusive = pending_dispatch
+    admitted = approval.approved_admission
+    root = approval.scope.reservation.enrollment.root
+    before_open_count = len(opened)
+    request = approval.scope.approved_request
+    expected_error = ValueError
+    if failure == "receipt":
+        admitted = replace(admitted, session_id=2)
+    elif failure == "role":
+        approval = replace(approval, scope=replace(approval.scope, approved_request=replace(request, role="PRIMARY")))
+    elif failure in {"generation", "changed-ip", "stale-source"}:
+        with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
+            if failure == "generation":
+                db.execute("INSERT INTO source_generations VALUES (7,3)")
+            elif failure == "changed-ip":
+                db.execute("UPDATE management_addresses SET address='192.0.2.99' WHERE address_id=22")
+            else:
+                db.execute("DELETE FROM source_device_bindings WHERE source_id=7")
+        db.close()
+    else:
+        connect = sqlite3.connect
+
+        class InjectedCommitError(sqlite3.Connection):
+            def execute(self, sql, params=()):
+                if sql == "COMMIT":
+                    assert self.execute("SELECT state FROM tasks").fetchone() == ("DISPATCH_CLAIMED",)
+                    raise sqlite3.OperationalError("failed dispatch COMMIT")
+                return super().execute(sql, params)
+
+        def connect_with_fault(database_uri, *args, **kwargs):
+            if database_uri.endswith("?mode=rw"):
+                kwargs["factory"] = InjectedCommitError
+            return connect(database_uri, *args, **kwargs)
+
+        monkeypatch.setattr(sqlite3, "connect", connect_with_fault)
+        expected_error = sqlite3.OperationalError
+    before = _snapshot(root)
+    with pytest.raises(expected_error):
+        collector.claim_persistent_quick_ping_dispatch(approval, admitted)
+    if failure == "receipt":
+        assert len(opened) == before_open_count
+    assert not exclusive
+    assert _snapshot(root) == before
