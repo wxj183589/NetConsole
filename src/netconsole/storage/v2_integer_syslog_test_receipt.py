@@ -63,6 +63,7 @@ class IntegerSyslogTestReceiptStore:
         run_id: int,
         session_id: int,
         raw_stream_id: int,
+        read_only: bool = False,
     ) -> None:
         _require_test()
         self._raw, self._index = raw, index
@@ -74,6 +75,16 @@ class IntegerSyslogTestReceiptStore:
         self._confirmed_sequence = 0
         self._confirmed_end = 0
         self._size()
+        if read_only:
+            if index.execute("PRAGMA query_only").fetchone() != (1,):
+                raise ValueError("integer Syslog History requires query-only index")
+            row = index.execute(
+                "SELECT site_id, run_id, session_id, raw_stream_id FROM integer_syslog_segment WHERE id=1"
+            ).fetchone()
+            if row is None or tuple(row) != self._identity:
+                raise ValueError("integer Syslog History index belongs to another scope")
+            self._confirmed_sequence, self._confirmed_end = self._review_receipt_chain()
+            return
         with self._transaction():
             index.execute(_SEGMENT_SQL)
             index.execute(_RECEIPT_SQL)
@@ -288,27 +299,31 @@ class IntegerSyslogTestReceiptStore:
                     if prior[:3] != (receipt.raw_sha256, SYSLOG_PARSER, _FACT_VERSION):
                         raise ValueError("immutable integer Syslog Facts projection conflict")
                     return False
-                fields = _payload_fields(envelope.payload)
-                fact = {
-                    **fields,
-                    "site_id": envelope.site_id,
-                    "run_id": envelope.run_id,
-                    "session_id": envelope.session_id,
-                    "raw_stream_id": envelope.raw_stream_id,
-                    "sequence": envelope.sequence,
-                    "raw_sha256": receipt.raw_sha256,
-                    "raw_byte_length": receipt.raw_byte_length,
-                    "source_ip": envelope.source_ip,
-                    "source_port": envelope.source_port,
-                    "transport": envelope.transport.value,
-                    "received_ns": envelope.received_ns,
-                }
-                encoded = json.dumps(fact, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+                encoded = self._encode_fact(envelope, receipt)
                 self._index.execute(
                     "INSERT INTO integer_syslog_fact VALUES (?, ?, ?, ?, ?)",
                     (envelope.sequence, receipt.raw_sha256, SYSLOG_PARSER, _FACT_VERSION, encoded),
                 )
                 return True
+
+    @staticmethod
+    def _encode_fact(envelope: IntegerSyslogEnvelope, receipt: IntegerSyslogDurableReceipt) -> str:
+        fields = _payload_fields(envelope.payload)
+        fact = {
+            **fields,
+            "site_id": envelope.site_id,
+            "run_id": envelope.run_id,
+            "session_id": envelope.session_id,
+            "raw_stream_id": envelope.raw_stream_id,
+            "sequence": envelope.sequence,
+            "raw_sha256": receipt.raw_sha256,
+            "raw_byte_length": receipt.raw_byte_length,
+            "source_ip": envelope.source_ip,
+            "source_port": envelope.source_port,
+            "transport": envelope.transport.value,
+            "received_ns": envelope.received_ns,
+        }
+        return json.dumps(fact, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
     def replay_facts(self) -> int:
         """Rebuild only missing Facts from the committed Raw receipt chain."""
@@ -355,6 +370,50 @@ class IntegerSyslogTestReceiptStore:
                     raise ValueError("integer Syslog Facts row is not an object")
                 facts.append(value)
             return tuple(facts)
+
+    def read_verified_history(
+        self, *, after_sequence: int, start_ns: int, end_ns: int, limit: int,
+    ) -> dict[str, object]:
+        """Page committed Facts by receipt cursor, independently of receive time."""
+        if not 0 <= after_sequence <= 2**63 - 1 or not 0 <= start_ns < end_ns <= 2**63 - 1:
+            raise ValueError("invalid Syslog History cursor or receive time interval")
+        if not 1 <= limit <= 100:
+            raise ValueError("invalid Syslog History page size")
+        with self._lock:
+            count = self._index.execute("SELECT COUNT(*) FROM integer_syslog_fact").fetchone()[0]
+            if count != self._confirmed_sequence or self._index.execute(
+                "SELECT 1 FROM integer_syslog_receipt r LEFT JOIN integer_syslog_fact f USING(sequence) "
+                "WHERE f.sequence IS NULL OR f.raw_sha256 != r.digest OR f.parser != ? OR f.version != ? LIMIT 1",
+                (SYSLOG_PARSER, _FACT_VERSION),
+            ).fetchone():
+                raise ValueError("incomplete or inconsistent committed Syslog Facts")
+            rows = self._index.execute(
+                "SELECT r.sequence, r.offset, r.size, r.digest, r.source_ip, r.source_port, "
+                "r.transport, r.received_ns, f.fact_json FROM integer_syslog_receipt r "
+                "JOIN integer_syslog_fact f USING(sequence) "
+                "ORDER BY r.sequence LIMIT ?",
+                (_MAX_COUNT + 1,),
+            ).fetchall()
+            if len(rows) != count or len(rows) > _MAX_COUNT:
+                raise ValueError("Syslog History exceeds the committed receipt count")
+            items: list[dict[str, object]] = []
+            next_cursor = None
+            for sequence, offset, size, digest, ip, port, transport, received_ns, fact in rows:
+                self._raw.seek(offset)
+                payload = self._raw.read(size)
+                if len(payload) != size or hashlib.sha256(payload).hexdigest() != digest:
+                    raise ValueError("Syslog History payload changed during read")
+                envelope = IntegerSyslogEnvelope(
+                    *self._identity, sequence, payload, ip, port, IntegerSyslogTransport(transport), received_ns,
+                )
+                if fact != self._encode_fact(envelope, self._receipt(envelope, digest)):
+                    raise ValueError("Syslog History Facts differ from committed Raw")
+                if sequence > after_sequence and start_ns <= received_ns < end_ns:
+                    if len(items) < limit:
+                        items.append(json.loads(fact))
+                    elif next_cursor is None:
+                        next_cursor = items[-1]["sequence"]
+            return {"items": items, "next_after_sequence": next_cursor}
 
     def _matches(self, row: tuple, envelope: IntegerSyslogEnvelope, digest: str) -> bool:
         sequence, offset, size, stored_digest, *scope = row

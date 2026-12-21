@@ -21,6 +21,7 @@ from netconsole.services.ground_unattended.integer_syslog_ingress import (
     IntegerSyslogTransport,
 )
 from netconsole.services.ground_unattended.integer_syslog_runtime import IntegerSyslogRuntimeSession
+from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
 from netconsole.storage import v2_integer_syslog_test_receipt as receipt_storage
 from netconsole.storage.v2_integer_syslog_test_receipt import IntegerSyslogTestReceiptStore
 
@@ -746,3 +747,36 @@ def test_publication_failure_survives_physical_drain_and_retains_receipted_raw(p
     with _open_store(paths) as (recovered, _db):
         assert recovered.replay_facts() == 1
         assert recovered.read_facts()[0]["raw_sha256"] == hashlib.sha256(payload).hexdigest()
+
+
+def test_configured_syslog_rebind_preserves_one_raw_and_facts_stream(paths):
+    first, second = b"<189>fixture TCP", b"<190>fixture UDP"
+    with _open_store(paths) as (store, db):
+        session = IntegerSyslogRuntimeSession(site_id=SITE_ID, run_id=RUN_ID, durable=store)
+        first_port = _free_high_port()
+        tcp_only = SyslogListenerConfig("127.0.0.1", first_port, tcp_enabled=True, udp_enabled=False)
+        address = session.reconfigure(tcp_only)
+        try:
+            assert session.tcp_address == address == ("127.0.0.1", first_port)
+            assert session.udp_address is None
+            with pytest.raises(ValueError, match="127.0.0.1 and a high port"):
+                session.reconfigure(SyslogListenerConfig())
+            assert session.address == address
+            _send_tcp(address, first, octet_counted=True)
+            _wait_for(lambda: len(session.readback()) == 1)
+            second_port = _free_high_port()
+            udp_only = SyslogListenerConfig("127.0.0.1", second_port, tcp_enabled=False, udp_enabled=True)
+            address = session.reconfigure(udp_only)
+            assert session.udp_address == address == ("127.0.0.1", second_port)
+            assert session.tcp_address is None
+            _send_udp(address, second)
+            _wait_for(lambda: len(session.readback()) == 2)
+            assert db.execute(
+                "SELECT sequence FROM integer_syslog_receipt ORDER BY sequence"
+            ).fetchall() == [(1,), (2,)]
+        finally:
+            assert session.stop(timeout=4)
+    assert paths[0].read_bytes().endswith(second)
+    with _open_store(paths) as (store, _):
+        assert store.replay_facts() == 0
+        assert len(store.read_facts()) == 2

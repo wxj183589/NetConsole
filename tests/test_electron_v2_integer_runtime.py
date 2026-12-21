@@ -202,10 +202,10 @@ def test_incorrect_integer_site_exits_before_binding(integer_scope):
     assert TOKEN not in completed.stdout + completed.stderr
 
 @contextmanager
-def running_syslog_child(scope, *, token=TOKEN, capability="c" * 48):
+def running_syslog_child(scope, *, token=TOKEN, capability="c" * 48, run_id=19):
     authorization = {
         "site_id": scope["site_id"], "launch_id": scope["launch_id"],
-        "run_id": 19, "session_id": 20, "stream_id": 21, "start_capability": capability,
+        "run_id": run_id, "session_id": 20, "stream_id": 21, "start_capability": capability,
     }
     with subprocess.Popen(PROGRAM, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True) as child:
         events = queue.Queue()
@@ -266,7 +266,7 @@ def test_integer_syslog_real_child_one_use_and_no_cross_launch_writes(integer_sc
         if capability is not None:
             headers["x-netconsole-syslog-start"] = capability
         with closing(HTTPConnection("127.0.0.1", port, timeout=4)) as connection:
-            connection.request("GET" if action == "status" else "POST", f"{prefix}/{action}{query}", headers=headers)
+            connection.request("GET" if action in {"status", "history"} else "POST", f"{prefix}/{action}{query}", headers=headers)
             response = connection.getresponse()
             return response.status, response.getheader("Cache-Control"), json.loads(response.read())
 
@@ -280,6 +280,7 @@ def test_integer_syslog_real_child_one_use_and_no_cross_launch_writes(integer_sc
             assert monotonic() < deadline
             sleep(0.025)
 
+    history_args = "&run_id=19&session_id=20&start_ns=0&end_ns=9223372036854775807&limit=1"
     udp = b"<189>integer app UDP synthetic sample"
     tcp = b"<188>integer app TCP synthetic sample"
     with running_syslog_child(scope) as (port, query):
@@ -290,6 +291,8 @@ def test_integer_syslog_real_child_one_use_and_no_cross_launch_writes(integer_sc
         assert call(port, "start", query, capability=capability_b)[0] == 403
         assert call(port, "start", query.replace(f"site_id={scope['site_id']}", "site_id=1"), capability=capability_a)[0] == 409
         assert call(port, "start", query.replace(LAUNCH_ID, "b" * 32), capability=capability_a)[0] == 409
+        assert call(port, "history", query + history_args, token=token_b)[0] == 401
+        assert call(port, "history", query + history_args)[0] == 409
         assert not root.exists()
 
         code, cache, state = call(port, "start", query, capability=capability_a)
@@ -304,6 +307,7 @@ def test_integer_syslog_real_child_one_use_and_no_cross_launch_writes(integer_sc
         with socket.create_connection(address, timeout=4) as sender:
             sender.sendall(str(len(tcp)).encode() + b" " + tcp)
         wait_facts(port, query, 2)
+        assert call(port, "history", query + history_args)[0] == 409
         raw = root / "19" / "integer-syslog.raw"
         assert raw.read_bytes() == udp + tcp
         with running_syslog_child(scope_b, token=token_b, capability=capability_b) as (other_port, other_query):
@@ -318,9 +322,105 @@ def test_integer_syslog_real_child_one_use_and_no_cross_launch_writes(integer_sc
                 "state": "STOPPED", "port": None, "confirmed_facts": 2,
             })
             assert call(port, "start", query, capability=capability_a)[0] == 409
+            assert call(port, "history", query + history_args.replace("session_id=20", "session_id=21"))[0] == 409
+            assert call(port, "history", query + history_args.replace("limit=1", "limit=101"))[0] == 400
+            code, cache, page = call(port, "history", query + history_args)
+            assert (code, cache, page["next_after_sequence"]) == (200, "no-store", 1)
+            first = page["items"][0]
+            assert first["sequence"] == 1 and first["transport"] == "UDP"
+            assert first["site_id"] == encode_id(site.site_id)
+            assert type(first["received_ns"]) is str
+            code, cache, page = call(port, "history", query + history_args + "&after_sequence=1")
+            assert (code, cache, page["next_after_sequence"]) == (200, "no-store", None)
+            second = page["items"][0]
+            assert second["sequence"] == 2 and second["transport"] == "TCP"
+            by_time = history_args.replace("start_ns=0", f"start_ns={second['received_ns']}")
+            assert [row["sequence"] for row in call(port, "history", query + by_time)[2]["items"]] == [2]
+            assert call(port, "history", query + by_time + "&after_sequence=2")[2] == {
+                "items": [], "next_after_sequence": None,
+            }
+
+            # A damaged committed Raw must fail, even if filters would produce an empty page.
+            try:
+                raw.write_bytes(b"!" + udp[1:] + tcp)
+                assert call(port, "history", query + by_time + "&after_sequence=2")[0] == 503
+            finally:
+                raw.write_bytes(udp + tcp)
+            with closing(sqlite3.connect(raw.with_suffix(".sqlite3"))) as db:
+                db.execute("UPDATE integer_syslog_fact SET fact_json = '{}' WHERE sequence = 1")
+                db.commit()
+            assert call(port, "history", query + by_time + "&after_sequence=2")[0] == 503
     with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
         probe.bind(address)
     assert raw.read_bytes() == udp + tcp
+
+
+def test_saved_syslog_settings_are_approved_per_run_and_never_auto_apply(integer_scope, monkeypatch):
+    monkeypatch.setenv("NETCONSOLE_STORAGE_MODE", "isolated_test")
+    site, scope = integer_scope
+    prefix = "/api/v2/integer/syslog"
+
+    def call(port, query, endpoint, *, revision=None, token=TOKEN):
+        headers = {"x-netconsole-session": token, "x-netconsole-syslog-start": "c" * 48}
+        if revision is not None:
+            headers["x-netconsole-syslog-config-revision"] = revision
+        with closing(HTTPConnection("127.0.0.1", port, timeout=6)) as connection:
+            method = "GET" if endpoint in {"listener-settings", "status"} else "POST"
+            connection.request(method, f"{prefix}/{endpoint}{query}", headers=headers)
+            response = connection.getresponse()
+            return response.status, response.getheader("Cache-Control"), json.loads(response.read())
+
+    with (
+        socket.socket(socket.AF_INET, socket.SOCK_STREAM) as first_port,
+        socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as second_port,
+    ):
+        first_port.bind(("127.0.0.1", 0))
+        second_port.bind(("127.0.0.1", 0))
+        first, second = first_port.getsockname()[1], second_port.getsockname()[1]
+        while first == second:
+            first_port.close()
+            with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as retry:
+                retry.bind(("127.0.0.1", 0))
+                first = retry.getsockname()[1]
+
+    with running_syslog_child(scope) as (port, query):
+        assert call(port, query, "listener-settings", token="wrong")[0] == 401
+        assert call(port, query, "listener-settings") == (200, "no-store", {
+            "address": "0.0.0.0", "port": 514, "tcp_enabled": True, "udp_enabled": True,
+            "revision": None, "saved": False, "auto_start": False,
+        })
+        site.set_syslog_settings()
+        default_revision = call(port, query, "listener-settings")[2]["revision"]
+        assert call(port, query, "start", revision=default_revision)[0] == 400  # Never binds 514.
+        assert not (site.directory / "integer-syslog").exists()
+        site.set_syslog_settings(bind_address="127.0.0.1", port=first, udp_enabled=False)
+        read = call(port, query, "listener-settings")[2]
+        assert read["saved"] and not read["auto_start"] and read["port"] == first
+        assert read["revision"] != default_revision
+        assert call(port, query, "start", revision=default_revision)[0] == 409
+        assert call(port, query, "status")[2]["state"] == "READY"
+        assert call(port, query, "start", revision=read["revision"])[2]["port"] == first
+
+        # Repository save races with active collection; it changes only the next start intent.
+        site.set_syslog_settings(bind_address="127.0.0.1", port=second, tcp_enabled=False)
+        next_intent = call(port, query, "listener-settings")[2]
+        assert next_intent["revision"] != read["revision"] and next_intent["port"] == second
+        assert call(port, query, "status")[2]["port"] == first
+        with socket.create_connection(("127.0.0.1", first), timeout=3) as sender:
+            sender.sendall(b"<189>configured TCP only\n")
+        assert call(port, query, "stop")[2]["state"] == "STOPPED"
+
+    with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as probe:
+        probe.bind(("127.0.0.1", first))
+    next_launch = {**scope, "launch_id": "b" * 32}
+    with running_syslog_child(next_launch, run_id=22) as (port, query):
+        assert call(port, query, "listener-settings")[2] == next_intent
+        assert call(port, query, "status")[2]["state"] == "READY"
+        assert call(port, query, "start", revision=read["revision"])[0] == 409
+        assert call(port, query, "start", revision=next_intent["revision"])[2]["port"] == second
+        assert call(port, query, "stop")[2]["state"] == "STOPPED"
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("127.0.0.1", second))
 
 
 def test_untrusted_integer_syslog_handshake_exits_before_listener(integer_scope, monkeypatch):
