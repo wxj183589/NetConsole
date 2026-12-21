@@ -1,0 +1,29 @@
+task_id,title,study,depends_on,parallelizable,file_conflicts,owner_module,phase,acceptance,phase1_ref,evidence_level,analysis_sha
+TASK-01,产品形态决策：同 Electron 双入口 vs 独立V2包，并接 packaged,AR-02,无,与 TASK-11 同批设计,entry.ts/persistent-catalog*,Electron Main,立即（R0）,干净 Win 安装包全流程留证,NC-AUD-001,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TASK-02,全局预算权威设计落码（三维发牌）,AR-03,TASK-05,池清单后可与 03 并行,18 服务文件池化点,JobCenter 宿主,立即（R0）,三业务压力夹具峰值≤预算,NC-AUD-010,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TASK-03,任务生命周期统一状态机（两套运行时合一）,AR-03,TASK-02,否，单 owner,task_runtime/managed_owner,Ground 运行时,近期,五场景矩阵两套行为一致,NC-AUD-019,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TASK-04,Raw 台账化（用量增量+锁外压缩）,AR-05,无,与 TASK-06/07 并行,raw_capture.py,Raw 层,立即（R0）,1万文件夹具扫描次数 O(1) 断言,NC-AUD-020,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TASK-05,统一引擎首批正式接线：Syslog+QuickPing 双通道,AR-02,TASK-01;TASK-02,双通道各一负责人,wiring/main.py 门禁,Ground wiring,立即（R0）,正式链五段证据+双链差异零,NC-AUD-011,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TASK-06,事件批量落盘（里程碑合并器）,AR-05,TASK-07 契约先行,与 07 分文件并行,task_application_service.py,JobCenter 服务层,立即（R0）,每AP事件 DB 操作次数探针,NC-AUD-021,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TASK-07,任务列表单实现收敛并退役旧路,AR-05/AR-06,无,与 06 共享状态列契约,task_repository.py（单 owner）,Task 仓储,立即（R0）,list(200) 解压次数断言,NC-AUD-022,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TASK-08,QuickPing 锁外预留+索引化（首闭环加固）,AR-02,TASK-05,—,quick_ping.py,Ground,近期,500IP 夹具吞吐+锁探针,NC-AUD-017,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TASK-09,整数四元组键切换 StreamKey 全构造点,AR-02,TASK-10,与 10 同批,v2_identity_contract+构造点多文件,采集键层,立即（R0）,零 uuid4 静态审计,NC-AUD-002,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TASK-10,四库正式 schema 落库（含移除 TEST 上限，v4）,AR-04,TASK-09,—,v2_integer_foundation.py,Static/History,近期,生产 schema 无 _test 名/8·128·1000,NC-AUD-004;005,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TASK-11,版本/appId/根分叉 + 双装矩阵,AR-02,TASK-01,与 01 同批,version.py/package.json/installer,发布,RC1 前,双装升降级互不污染,NC-AUD-060;006,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TASK-12,Catalog 读写共存方案落地,AR-02,TASK-01;TASK-05,方案论证与 05 交错,v2_persistent_catalog.py,持久目录,立即（R0）,事务中只读上一提交版本,NC-AUD-012,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TASK-13,正式 h3c/device_task 逐条 persist,AR-02,TASK-05,—,h3c_collect/device_task_service,设备任务,近期,杀进程故障注入前序可读,NC-AUD-013,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TASK-14,取消传播至连接阶段+收敛看门狗,AR-03,TASK-02,—,netmiko_connection/executors,连接层,近期,黑洞设备停止时延上界,NC-AUD-016,E2,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TASK-15,julianday 出 ORDER BY + keyset 分页,AR-04/05,无,与 16 同文件串行,ground_unattended_repository.py,Ground 仓储,RC 前,EXPLAIN 无全排序（S1）,NC-AUD-029;030,E2,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TASK-16,JobCenter 搜索 SQL 下推,AR-05,TASK-07,—,query_service.py,JobCenter 查询,近期,3万任务夹具搜索与条数脱钩,NC-AUD-024,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TASK-17,History 一代合并与旧代冻结,AR-04,TASK-10,—,history_store.py,History,RC 前,三代对账后旧代只读,NC-AUD-041,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TASK-18,轻量包 v2 语义冻结+往返对账,AR-02,TASK-10,—,v2_integer_light_pack,交换层,RC1 G6 门,往返对账+幂等+冲突暂停,NC-AUD-050,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TASK-19,Syslog partial 健康状态化,AR-02,TASK-05,—,syslog_listener_config/UI,Syslog,近期,四占位场景可见状态,NC-AUD-014,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TASK-20,S1 立即退役批：PR-01/PR-03 + TR-01/TR-02,AR-06/AR-15,无,可立即,对应文件+测试,多模块,立即,引用图复核+定向套件绿,PR-01;PR-03,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TASK-21,生产树 TEST 所有者与入口迁移（PR-10/17/18）,AR-15,对应正式接线,分域,backend/electron_integer_* 等,测试夹具层,接管后,生产树无 TEST-only 入口,PR-10;17;18,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TASK-22,测试有效性重写批：Mock-only 与字符串断言（TR-09/15）,AR-15,无,可并行分人,分散测试文件,测试体系,近期,重写为真实调用契约,TR-09;TR-15,E3,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TASK-23,规模探针测试新增（F01/F03/F10/F05/F13 计数断言）,AR-15,TASK-04;06;07,随各修复批,tests 新文件,测试体系,近期,探针在旧实现上失败、新实现通过（红绿证据）,TR-17,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TASK-24,基准 harness 入仓 + CI S1 快档,AR-05,TASK-15,—,scripts/bench*（新建，实验区隔离）,性能,RC 前,S1 报告绑定 SHA,NC-AUD-040,E2,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TASK-25,退役批 S2：LLDP/日志/适合 MEF 的签名与契约核,AR-06,TASK-13,之后,对应模块,多模块,接管后,每域 L4 后同批退役,PR-21;07;08,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TASK-26,nc-v2 轻量 CI 门 + 73 基线台账（owner/到期）,AR-15,无,—,.github/workflows（正式分支配置，需研发侧执行）,CI,RC 前,近10提交均有 CI 记录,NC-AUD-061,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TASK-27,基线表入仓可复算（双口径）,AR-06,无,—,scripts 统计脚本,治理,立即,脚本输出双口径表,NC-AUD-070,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TASK-28,Windows 验收包：安装态/长稳/设备互通（PC-30/31）,AR-02,TASK-01;11,并行环境准备,—,制品,RC2/RC3,固定 SHA 制品留证,PC-30;PC-31,E4,f0287d829b6588a60ef04892c9faabcdf6bbb6b5

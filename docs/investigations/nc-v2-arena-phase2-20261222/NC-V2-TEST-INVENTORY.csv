@@ -1,0 +1,16 @@
+test_asset_id,path,kind,files,lines,test_functions,parameterized_decorators,expanded_cases,default_regression,in_ci,env,verifies_formal_chain,runtime,evidence_level,analysis_sha
+TA-01,tests/（Python 单元+集成主体）,pytest,671,251200,6578,579,待测（collect-only）,是（本地默认）,部分（main 触发，nc-v2 直推不触发）,Linux,混合：多数不经正式装配,待测（job 75min 上限）,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TA-02,tests/test_v2*.py,V2 组件/TEST 模式测试,124,36353,待逐文件统计,含,待测,是,部分,Linux/Windows 分散,否（多为 TEST 接线）,待测,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TA-03,tests/test_v2_windows*.py + test_windows_*.py,Windows 专项,11,待逐文件统计,待逐文件统计,含,待测,专项,否（CI Linux 跳过部分）,Windows,部分（回环链）,待测,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TA-04,apps/desktop_renderer/**/*.spec.ts|test.ts,Renderer 单元,295,60631,框架统计待取,含,待测,是（前端门）,是,ci,部分,待测,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TA-05,apps/desktop_renderer/tests/visual/*Fixture.vue,视觉夹具,5+,待逐文件统计,—,—,—,视觉门,是,ci,否（夹具页）,待测,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TA-06,apps/desktop_electron/scripts/*.test.mjs,Electron 契约测试,66 文件群含 fixtures,待逐文件统计,待逐文件统计,—,待测,是,是,Linux/Win,部分（identity 契约）,待测,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TA-07,apps/desktop_electron/tests/fixtures/,Electron fixtures,含 README+脚本,—,—,—,—,随 TA-06,随 TA-06,—,否,—,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TA-08,tests/conftest.py（单文件）,pytest 配置,1,待逐文件统计,—,—,—,全局,是,—,间接,—,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TA-09,fixture 命名文件 82 个（含原型/脚本）,夹具与原型,82,分散,—,—,—,部分,部分,—,否,—,E2,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TA-10,scripts/quality/* 与 check_*.py,质量门脚本,192 scripts 文件群内子集,待逐文件统计,—,—,—,门禁,是（7 jobs 部分）,Linux,是（架构门）,待测,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TA-11,docs/architecture/netconsole-v2/E*.md（24 份量级）,合成测量记录,24 份量级,文档行,—,—,—,否（非回归）,否,Linux 记录,否,—,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TA-12,tests/ 中 _test 后缀生产模块的镜像测试,TEST 专用组件测试,TA-02 子集,待逐文件统计,待逐文件统计,含,待测,是,部分,Linux,否,待测,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TA-13,apps/desktop_electron/native/elevated-launcher/main_windows_test.go,Go 原生测试,1,待逐文件统计,待逐文件统计,—,待测,专项,CI 工具链门,Windows,部分,待测,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TA-14,tests/ 性能/压力相关（bench 命名）,性能测试,仓内无 bench harness,0,0,0,0,否,否,—,—,—,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+TA-15,golden/XLSX 对照手工验收记录（docs/release）,人工验收文档,HZ9/HZ10 等,文档行,—,—,—,否,否,现场（历史）,否（历史参考）,—,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5

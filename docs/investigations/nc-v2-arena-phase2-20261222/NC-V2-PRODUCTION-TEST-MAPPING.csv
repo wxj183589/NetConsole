@@ -1,0 +1,17 @@
+map_id,production_module,production_symbol,test_files,test_level,asserted_contract,formal_chain,in_default_suite,retirement_unit,evidence_level,analysis_sha
+MAP-01,core/v2_identity_mapping.py,整模块,test_v2_identity_mapping*,L1,UUID 映射换算,否,是,RU-IDMAP（PR-01+TR-01）,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+MAP-02,core/v2_migration_preview.py,整模块,test_v2_migration_preview*,L1,旧迁移预览,否,是,RU-IDMAP（PR-03+TR-02）,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+MAP-03,repositories/task_repository.py,list_filtered/_snapshot_from_connection_row,task_repository 列表测试组,L1/L2,逐行水合+验哈希（旧行为）,是（/tasks 旧路）,是,RU-TASKLIST（PR-06+TR-08）,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+MAP-04,services/job_center/query_service.py,list_tasks（新批量路）,query_service 测试组,L1/L2,批量水合契约,是（JobCenter）,是,RU-TASKLIST（PR-07+TR-10 合并）,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+MAP-05,services/ground_unattended/supervisor.py,无人值守生命周期,supervisor/ground 测试族,L2,启停/切站/归档旧契约,是,是,RU-GROUND（PR-11+TR-13）,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+MAP-06,services/raw_capture.py,store/_global_bytes 签名,raw_capture 测试组（22 项逻辑沙箱通过）,L1,落盘与签名行为,是（正式 AC 链）,是,RU-RAW（台账化+规模探针 TR-17）,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+MAP-07,repositories/history_store.py,三代读写,history 测试三组,L2,三代历史契约,部分,是,RU-HIST（PR-13+TR-14）,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+MAP-08,repositories/v2_integer_foundation.py,四域 DDL（含 _test 上限）,integer_foundation 测试组（34 项沙箱通过）,L1,TEST 形态四域契约,否,是,RU-SCHEMA（NC-AUD-004/005+TR-16）,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+MAP-09,core/v2_collection_engine.py,execute/Limits,collection_engine 测试组（25 项沙箱通过）,L1,逐条确认落盘契约,否（TEST 接线）,是,RU-ENGINE（NC-AUD-011 后转正式）,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+MAP-10,core/v2_integer_light_pack.py,decode_device_light_pack,light_pack 测试组（11 项沙箱通过）,L1,name-only 包契约,否,是,RU-PACK（PR-14+NC-AUD-050）,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+MAP-11,services/ground_unattended/quick_ping.py,_reserve_ips/_record_sample,quick_ping 测试组 + windows owner 组,L2,预留/采样/回执,是,是,RU-GROUND（BIZ-03 首闭环）,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+MAP-12,services/local_network_services/protocols.py,SyslogTcpHandler._read_frame,syslog framing 测试组,L1,分帧契约,是,是,RU-SYSLOG（BIZ-04）,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+MAP-13,backend/electron_integer_*.py,TEST 窗口后端装配,integer-runtime .mjs 契约组,L1,TEST 窗身份契约,否,是,RU-TESTENTRY（PR-17+TR-18）,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+MAP-14,repositories/v2_shadow.py,shadow 四域,shadow 测试组,L1,回滚格式隔离,否,是,RU-SHADOW（PR-15 调查）,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+MAP-15,services/ground_unattended/archive_service.py,_build_manifest/_write_zip,archive 测试组,L2,双遍归档行为,是,是,RU-RAW（同台账批）,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
+MAP-16,core/database.py,devices 主键域,database 测试族,L2,UUID 设备契约,是,是,RU-IDKEY（PR-20 域级）,E1,f0287d829b6588a60ef04892c9faabcdf6bbb6b5
