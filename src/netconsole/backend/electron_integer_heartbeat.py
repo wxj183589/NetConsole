@@ -4,7 +4,9 @@ from __future__ import annotations
 
 import asyncio
 from contextlib import asynccontextmanager
+from dataclasses import asdict
 from datetime import UTC, datetime
+from secrets import compare_digest
 from sqlite3 import Error as SQLiteError
 from threading import Event, Lock
 from typing import Literal
@@ -117,12 +119,12 @@ class IntegerHeartbeatTestApplication:
             "sealed_receipts": self._receipts if complete else 0, "drain_unconfirmed": snapshot.drain_unconfirmed,
         }
 
-    def _verified_facts(self) -> tuple[tuple, ...]:
+    def _verified_history(self) -> native_heartbeat.VerifiedIntegerHeartbeatHistory:
         with self._lock:
             if self._owner.snapshot().state != "COMPLETED":
                 raise HTTPException(409, "integer Heartbeat Facts are not confirmed", headers=_NO_STORE)
         try:
-            return native_heartbeat.read_verified_integer_heartbeat_test_facts(self._site, self._scope)
+            return native_heartbeat.read_verified_integer_heartbeat_test_history(self._site, self._scope)
         except (OSError, RuntimeError, ValueError, SQLiteError):
             raise HTTPException(503, "integer Heartbeat Facts verification failed", headers=_NO_STORE) from None
 
@@ -160,7 +162,7 @@ class IntegerHeartbeatTestApplication:
         def facts(response: Response, site_id: str, launch_id: str) -> dict:
             self._verify_scope(site_id, launch_id)
             response.headers.update(_NO_STORE)
-            return {"facts": [_heartbeat_fact(row) for row in self._verified_facts()]}
+            return {"facts": [_heartbeat_fact(row) for row in self._verified_history().facts]}
 
         @app.get(f"{_API}/history")
         def history(
@@ -170,6 +172,7 @@ class IntegerHeartbeatTestApplication:
             page: int = Query(default=1, ge=1, le=32),
             page_size: int = Query(default=16, ge=1, le=32),
             order: Literal["asc", "desc"] = "asc",
+            expected_witness: str | None = Query(default=None, min_length=64, max_length=64, pattern=r"^[0-9a-f]{64}$"),
         ) -> dict:
             self._verify_scope(site_id, launch_id)
             response.headers.update(_NO_STORE)
@@ -182,9 +185,13 @@ class IntegerHeartbeatTestApplication:
                 raise HTTPException(422, "invalid integer Heartbeat receive-time range", headers=_NO_STORE) from None
 
             # Reopen and verify the whole closed batch before limiting it.
-            verified = self._verified_facts()
+            verified = self._verified_history()
+            if expected_witness is not None and not compare_digest(
+                expected_witness, verified.witness.ordered_evidence_sha256,
+            ):
+                raise HTTPException(409, "integer Heartbeat History witness changed", headers=_NO_STORE)
             matches = []
-            for row in verified:
+            for row in verified.facts:
                 try:
                     received = _read_time(row[2])
                 except (ValueError, OverflowError):
@@ -201,7 +208,17 @@ class IntegerHeartbeatTestApplication:
                     "generation_id": encode_id(self._scope.generation_id), "device_id": encode_id(self._scope.device_id),
                     "address_id": encode_id(self._scope.address_id), "role": self._scope.role,
                 },
-                "items": [_heartbeat_fact(row) for row in matches[offset:offset + page_size]],
+                "terminal_witness": asdict(verified.witness),
+                "items": [{
+                    **_heartbeat_fact(row),
+                    "native_timing": {
+                        # These process-local monotonic values are never compared across sessions.
+                        "clock": "probe_monotonic",
+                        "timeout_ms": row[6], "planned_ns": str(row[7]),
+                        "send_started_ns": str(row[8]), "send_returned_ns": str(row[9]),
+                        "deadline_ns": str(row[10]), "event_ns": str(row[11]), "skipped_slots": row[12],
+                    },
+                } for row in matches[offset:offset + page_size]],
                 "page": page, "page_size": page_size, "total": len(matches),
                 "has_more": offset + page_size < len(matches),
             }

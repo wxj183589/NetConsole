@@ -1,7 +1,7 @@
 """Actual Electron backend child HTTP verification; Linux substitutes only fping."""
 
 from contextlib import closing, contextmanager
-from dataclasses import replace
+from dataclasses import asdict, replace
 from http.client import HTTPConnection
 import json
 import os
@@ -434,7 +434,9 @@ def test_actual_heartbeat_child_denies_cross_profile_before_bind(prepared):
 
 @pytest.mark.parametrize("role", ("PRIMARY", "BACKUP"))
 def test_actual_heartbeat_child_manual_start_verified_facts_and_stop(prepared, role):
-    from netconsole.services.ground_unattended.heartbeat_v2 import read_verified_integer_heartbeat_test_facts
+    from netconsole.services.ground_unattended.heartbeat_v2 import (
+        read_verified_integer_heartbeat_test_facts, read_verified_integer_heartbeat_test_history,
+    )
 
     site, scope, handshake = _heartbeat_fixture(prepared)
     backup = site.register_management_address(scope.device_id, "BACKUP", "127.0.0.1")
@@ -475,7 +477,24 @@ def test_actual_heartbeat_child_manual_start_verified_facts_and_stop(prepared, r
         assert _call(port, route + "&starts_at=2026-01-01T01:00:00")[0] == 422
         code, cache, result = _call(port, route + "&page=2&page_size=1&order=desc")
         assert (code, cache) == (200, "no-store")
-        assert result == {
+        witness = result["terminal_witness"]
+        assert witness["sealed_receipts"] == status["sealed_receipts"]
+        assert witness["published_facts"] == 3
+        assert witness["published_through_receipt"] == view["facts"][-1]["receipt_sequence"]
+        assert len(witness["closed_raw_sha256"]) == len(witness["ordered_evidence_sha256"]) == 64
+        bound_page = "&expected_witness=" + witness["ordered_evidence_sha256"]
+        assert _call(port, route + "&page=2&page_size=1&order=desc" + bound_page)[2] == result
+        assert _call(port, route + "&expected_witness=" + "0" * 64)[0] == 409
+        assert _call(port, route + "&expected_witness=bad")[0] == 422
+        item = result["items"][0]
+        timing = item["native_timing"]
+        assert timing["clock"] == "probe_monotonic" and timing["timeout_ms"] == 1000
+        assert timing["event_ns"] == item["event_ns"]
+        assert all(value.isdecimal() for name, value in timing.items() if name.endswith("_ns"))
+        def without_timing(row):
+            return {key: value for key, value in row.items() if key != "native_timing"}
+        assert {**result, "items": [without_timing(item)]} == {
+            "terminal_witness": witness,
             "scope": {
                 "site_id": scope.site_id, "task_id": scope.task_id, "session_id": scope.session_id,
                 "source_id": scope.source_id, "generation_id": scope.generation_id,
@@ -485,7 +504,7 @@ def test_actual_heartbeat_child_manual_start_verified_facts_and_stop(prepared, r
         }
         observed = view["facts"][1]["host_read_time"]
         bounds = urlencode({"starts_at": observed, "ends_at": observed})
-        assert _call(port, route + "&" + bounds)[2]["items"] == [
+        assert [without_timing(item) for item in _call(port, route + "&" + bounds)[2]["items"]] == [
             item for item in view["facts"] if item["host_read_time"] == observed
         ]
         empty_route = route + "&starts_at=9998-01-01T00:00:00Z"
@@ -502,8 +521,10 @@ def test_actual_heartbeat_child_manual_start_verified_facts_and_stop(prepared, r
     assert [fact[1] for fact in read_verified_integer_heartbeat_test_facts(site, scope)] == [
         fact["receipt_digest"] for fact in view["facts"]
     ]
+    cold = read_verified_integer_heartbeat_test_history(site, scope)
+    assert asdict(cold.witness) == witness
     with pytest.raises(ValueError, match="integer scope mismatch"):
-        read_verified_integer_heartbeat_test_facts(site, other)
+        read_verified_integer_heartbeat_test_history(site, other)
 
 
 def test_actual_heartbeat_child_shutdown_preserves_prefix_without_facts(prepared):

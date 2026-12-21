@@ -150,6 +150,8 @@ def test_incomplete_or_failed_claim_preserves_raw_but_never_reads_as_complete(sc
         read_integer_heartbeat_test_raw(site, request)
     with pytest.raises(PermissionError):
         heartbeat.read_verified_integer_heartbeat_test_facts(site, request)
+    with pytest.raises(PermissionError):
+        heartbeat.read_verified_integer_heartbeat_test_history(site, request)
     with closing(site._open("history")) as db:
         expected_staged = 3 if fault == "failed-complete" else 0
         assert db.execute("SELECT COUNT(*) FROM heartbeat_test_facts_v1").fetchone() == (expected_staged,)

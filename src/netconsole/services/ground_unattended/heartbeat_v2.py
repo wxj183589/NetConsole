@@ -2,13 +2,14 @@
 
 from __future__ import annotations
 
+import json
 import os
 from sqlite3 import Error as SQLiteError
 import subprocess
 import time
 from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass, field
+from dataclasses import astuple, dataclass, field
 from datetime import datetime
 from hashlib import sha256
 from pathlib import Path
@@ -278,13 +279,58 @@ def capture_windows_test_integer_heartbeat(
         raise
 
 
-def read_verified_integer_heartbeat_test_facts(site, scope) -> tuple[tuple, ...]:
-    """Read only completed scope-matching History that still proves its closed Raw."""
+@dataclass(frozen=True, slots=True)
+class IntegerHeartbeatTerminalWitness:
+    """Derived evidence of one verified closed run, never start authority."""
+
+    closed_raw_sha256: str
+    ordered_evidence_sha256: str
+    sealed_receipts: int
+    published_facts: int
+    published_through_receipt: int
+
+
+@dataclass(frozen=True, slots=True)
+class VerifiedIntegerHeartbeatHistory:
+    witness: IntegerHeartbeatTerminalWitness
+    facts: tuple[tuple, ...]
+
+
+def _verified_closed_integer_heartbeat(site, scope) -> tuple[IntegerHeartbeatReplay, tuple[tuple, ...]]:
     replay = read_integer_heartbeat_test_raw(site, scope)
     facts = read_heartbeat_test_history(site, scope)
     if facts != project_integer_heartbeat_test_facts(replay):
         raise ValueError("Heartbeat History Facts do not match verified Raw receipts")
-    return facts
+    return replay, facts
+
+
+def read_verified_integer_heartbeat_test_facts(site, scope) -> tuple[tuple, ...]:
+    """Read only completed scope-matching History that still proves its closed Raw."""
+    return _verified_closed_integer_heartbeat(site, scope)[1]
+
+
+def read_verified_integer_heartbeat_test_history(site, scope) -> VerifiedIntegerHeartbeatHistory:
+    """Reconstruct stable, scope-bound watermarks from closed durable evidence."""
+    replay, facts = _verified_closed_integer_heartbeat(site, scope)
+    raw_sha = sha256(replay.raw).hexdigest()
+    envelope = (
+        "netconsole.heartbeat.closed_history.v1",
+        astuple(replay.scope),
+        raw_sha,
+        tuple(astuple(receipt) for receipt in replay.receipts),
+        facts,
+    )
+    encoded = json.dumps(envelope, ensure_ascii=True, allow_nan=False, separators=(",", ":")).encode("ascii")
+    return VerifiedIntegerHeartbeatHistory(
+        witness=IntegerHeartbeatTerminalWitness(
+            closed_raw_sha256=raw_sha,
+            ordered_evidence_sha256=sha256(encoded).hexdigest(),
+            sealed_receipts=len(replay.receipts),
+            published_facts=len(facts),
+            published_through_receipt=facts[-1][0],
+        ),
+        facts=facts,
+    )
 
 
 class HeartbeatRawDrainIncomplete(RuntimeError):
