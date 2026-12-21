@@ -109,3 +109,144 @@ def test_static_destination_uses_only_explicit_protected_receipt_and_independent
     with pytest.raises(ValueError, match="identity changed"):
         with publisher.open_static_export_destination(control, data):
             pytest.fail("wrong native identity was accepted")
+
+
+def test_private_catalog_command_requires_current_owned_site_and_launch(tmp_path, monkeypatch, fixture_snapshot):
+    from io import StringIO
+
+    from netconsole.backend import v2_persistent_catalog_child as child
+
+    root = tmp_path / "exports"
+    root.mkdir()
+
+    def no_clobber(source, target):
+        os.link(source, target)
+        source.unlink()
+
+    monkeypatch.setattr(publisher, "_rename_no_replace", no_clobber)
+    output = StringIO()
+    message = {
+        "command": "export-static", "request_id": "a" * 32,
+        "site_id": 12, "launch_id": "b" * 32, "filename": "Static.json",
+    }
+
+    def command(value, capture=lambda: fixture_snapshot, destination=_synthetic_held(root)):
+        return child._export_command(
+            value, destination=destination, site_id=12, launch_id="b" * 32, capture=capture, output=output,
+        )
+
+    def deny_capture():
+        pytest.fail("wrong or missing owner scope attempted Static read")
+
+    for changed in ({"site_id": 13}, {"launch_id": "c" * 32}, {"path": str(root)}):
+        assert command({**message, **changed}, capture=deny_capture)
+    assert command(message, capture=deny_capture, destination=None)
+    assert not command({"command": "shutdown"})
+    assert not list(root.iterdir())
+
+    def closed_scope():
+        raise ValueError("closed")
+
+    assert command(message, capture=closed_scope)
+    assert not list(root.iterdir())
+    assert command(message)
+    assert (root / "Static.json").read_bytes() == fixture_snapshot
+    assert command(message)
+    results = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert [row["status"] for row in results] == ["failed"] * 5 + ["saved", "exists"]
+    assert all(row.keys() == {"event", "request_id", "status"} for row in results)
+
+
+def test_owned_export_uses_ready_child_pipe_not_a_public_save_api(tmp_path, monkeypatch, fixture_snapshot):
+    from io import StringIO
+    from threading import Thread
+    from time import monotonic, sleep
+
+    import uvicorn
+    from fastapi import FastAPI
+
+    from netconsole.backend import v2_persistent_catalog_child as child
+    from netconsole.storage import v2_persistent_bootstrap as native
+
+    control = tmp_path / "control"
+    data = tmp_path / "data"
+    exports = tmp_path / "exports"
+    exports.mkdir()
+    scope = SimpleNamespace(
+        root=data, site_id=12, ready_marker_sha256="a" * 64, root_volume_id="0" * 16, root_file_id="0" * 32,
+        static_snapshot_sha256="b" * 64, primary_site_id=None, primary_ready_marker_sha256=None,
+    )
+    monkeypatch.setattr(child, "read_fixed_catalog_selection", lambda _: SimpleNamespace(
+        location=control, site_id=12, additive=False,
+    ))
+    monkeypatch.setattr(child, "read_fixed_catalog_roster", lambda *_: {})
+    monkeypatch.setattr(child, "read_approved_catalog_receipt", lambda *a, **k: scope)
+    monkeypatch.setattr(child, "_mount_fixed_renderer", lambda app: None)
+
+    @contextmanager
+    def windows_runtime(_):
+        yield
+
+    @contextmanager
+    def destination(operator, enrolled):
+        assert operator == control and enrolled == data
+        yield _synthetic_held(exports)
+
+    @contextmanager
+    def app_owner(enrolled, *, session_token, launch_id):
+        assert enrolled.site_id == 12 and launch_id == "b" * 32 and session_token == "synthetic-session"
+        app = FastAPI()
+        app.state.capture_static_snapshot = lambda: fixture_snapshot
+        yield app
+
+    def no_clobber(source, target):
+        os.link(source, target)
+        source.unlink()
+
+    monkeypatch.setattr(native, "pin_operator_private_windows_profile", windows_runtime)
+    monkeypatch.setattr(child, "open_static_export_destination", destination)
+    monkeypatch.setattr(publisher, "_rename_no_replace", no_clobber)
+    # Observe Uvicorn's true ready point without issuing an unrelated HTTP
+    # request or sending a private command before the listener is active.
+    live = []
+    start = uvicorn.Server.startup
+
+    async def observed_start(server, *args, **kwargs):
+        await start(server, *args, **kwargs)
+        live.append(server.started)
+
+    monkeypatch.setattr(uvicorn.Server, "startup", observed_start)
+    read_fd, write_fd = os.pipe()
+    output, result = StringIO(), []
+    with os.fdopen(read_fd) as incoming, os.fdopen(write_fd, "w") as sender:
+        receiver = Thread(target=lambda: result.append(child.serve_from_parent(
+            incoming, output, app_owner=app_owner,
+        )), daemon=True)
+        receiver.start()
+        try:
+            startup = {
+                "operator_directory": str(control), "profile": "persistent-readonly", "schema": 1,
+                "session_token": "synthetic-session", "launch_id": "b" * 32,
+            }
+            sender.write(json.dumps(startup) + "\n")
+            sender.flush()
+            deadline = monotonic() + 5
+            while not live and receiver.is_alive() and monotonic() < deadline:
+                sleep(0.01)
+            assert live == [True] and not list(exports.iterdir())
+            request = {
+                "command": "export-static", "site_id": 12, "launch_id": "b" * 32,
+                "request_id": "c" * 32, "filename": "Static.json",
+            }
+            sender.write(json.dumps(request) + "\n{\"command\":\"shutdown\"}\n")
+            sender.flush()
+            receiver.join(8)
+        finally:
+            sender.close()
+            receiver.join(8)
+    assert not receiver.is_alive() and result == [0]
+    events = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert events[0]["event"] == "listening" and events[0]["export_directory"] == str(exports)
+    assert events[1] == {"event": "static-export", "request_id": "c" * 32, "status": "saved"}
+    assert events[2] == {"event": "closed"}
+    assert (exports / "Static.json").read_bytes() == fixture_snapshot

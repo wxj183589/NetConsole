@@ -15,12 +15,16 @@ interface FixedOperatorCatalogActivation {
 
 export type ApprovedCatalogActivation = DirectApprovedCatalogActivation | FixedOperatorCatalogActivation
 
+export type StaticExportResult = 'saved' | 'exists' | 'failed' | 'unconfirmed'
+
 export interface OwnedPersistentCatalog {
   readonly baseUrl: string
   readonly launchId: string
   readonly siteId: string
   readonly token: string
   readonly siteChoices: readonly string[]
+  readonly exportDirectory?: string
+  readonly exportStaticSnapshot?: (filename: string) => Promise<StaticExportResult>
   close(): Promise<void>
 }
 

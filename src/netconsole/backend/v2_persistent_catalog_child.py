@@ -3,6 +3,8 @@ from __future__ import annotations
 
 from contextlib import ExitStack, closing
 import json
+import re
+import sqlite3
 from pathlib import Path
 import socket
 import sys
@@ -13,6 +15,9 @@ import uvicorn
 from fastapi.responses import FileResponse
 from starlette.staticfiles import StaticFiles
 
+from netconsole.application.rail_transit.v2_static_catalog_publish import (
+    open_static_export_destination, publish_static_catalog_export,
+)
 from netconsole.backend.v2_persistent_catalog import open_v2_persistent_catalog
 from netconsole.core.test_storage import safe_path
 from netconsole.core.v2_integer_identity import decode_id
@@ -71,6 +76,30 @@ def _mount_fixed_renderer(app) -> None:
         "/network/devices", lambda: FileResponse(index, headers={"Cache-Control": "no-store"}), methods=["GET"],
     )
     app.mount("/assets", StaticFiles(directory=assets, follow_symlink=False), name="persistent-catalog-assets")
+
+
+def _export_command(message, *, destination, site_id, launch_id, capture, output):
+    """Handle one native owner request; no credentials or paths are echoed."""
+    if type(message) is not dict or message.get("command") != "export-static":
+        return False
+    request_id = message.get("request_id")
+    if type(request_id) is not str or not re.fullmatch("[0-9a-f]{32}", request_id):
+        return False
+    try:
+        if (
+            message.keys() != {"command", "request_id", "site_id", "launch_id", "filename"}
+            or destination is None or decode_id(message["site_id"]) != site_id
+            or message["launch_id"] != launch_id
+        ):
+            raise ValueError("Static export owner scope declined")
+        publish_static_catalog_export(destination, message["filename"], capture(), site_id=site_id)
+        result = "saved"
+    except FileExistsError:
+        result = "exists"
+    except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
+        result = "failed"
+    _event(output, "static-export", request_id=request_id, status=result)
+    return True
 
 
 def serve_from_parent(control: TextIO, output: TextIO, *, app_owner=open_v2_persistent_catalog) -> int:
@@ -137,11 +166,18 @@ def serve_from_parent(control: TextIO, output: TextIO, *, app_owner=open_v2_pers
             app = held.enter_context(app_owner(
                 enrollment, session_token=request["session_token"], launch_id=request["launch_id"],
             ))
+            export_destination = None
             if is_fixed:
                 from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
 
                 held.enter_context(pin_operator_private_windows_profile(_path(request["operator_directory"]) / "catalog-runtime"))
                 _mount_fixed_renderer(app)
+                try:
+                    export_destination = held.enter_context(open_static_export_destination(operator, enrollment.root))
+                except (OSError, ValueError):
+                    # Missing/invalid export-only authority cannot weaken or
+                    # prevent the already approved read-only Catalog.
+                    pass
             listener = held.enter_context(closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)))
             listener.bind(("127.0.0.1", 0))
             server = uvicorn.Server(uvicorn.Config(
@@ -149,19 +185,29 @@ def serve_from_parent(control: TextIO, output: TextIO, *, app_owner=open_v2_pers
                 timeout_keep_alive=3, timeout_graceful_shutdown=5, limit_concurrency=16,
             ))
 
+            def capture():
+                if not server.started or server.should_exit:
+                    raise ValueError("Static export owner is not ready")
+                return app.state.capture_static_snapshot()
+
             def stop() -> None:
-                # This child recognizes only a stop. EOF, malformed input or
-                # unexpected messages also stop it; nothing opens a new scope.
                 try:
-                    _read_control(control)
+                    while _export_command(
+                        _read_control(control), destination=export_destination, site_id=site_id,
+                        launch_id=request["launch_id"], capture=capture, output=output,
+                    ):
+                        pass
                 except (OSError, ValueError):
                     pass
-                server.should_exit = True
+                finally:
+                    server.should_exit = True
 
-            Thread(target=stop, name="v2-catalog-owned-control", daemon=True).start()
             _event(output, "listening", port=listener.getsockname()[1], **(
                 {"site_id": str(site_id), "site_choices": site_choices} if is_fixed else {}
+            ), **(
+                {"export_directory": str(export_destination.canonical_root)} if export_destination is not None else {}
             ))
+            Thread(target=stop, name="v2-catalog-owned-control", daemon=True).start()
             failed = "shutdown-unconfirmed"
             server.run(sockets=[listener])
             if not server.started:
