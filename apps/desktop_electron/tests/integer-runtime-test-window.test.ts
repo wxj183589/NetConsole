@@ -74,6 +74,7 @@ describe('actual Electron V2 integer TEST startup consumer', () => {
       BrowserWindow: browserWindow,
       pythonExecutable: 'D:\\NetConsole-Workspace\\.venv\\Scripts\\python.exe',
       cwd: 'D:\\NetConsole-Workspace\\NetConsole\\src',
+      rendererOrigin: 'http://127.0.0.1:5173',
       argv: args,
       environment: testEnvironment(),
       runWindow: async (options) => {
@@ -92,6 +93,7 @@ describe('actual Electron V2 integer TEST startup consumer', () => {
       launch_id: 'a'.repeat(32),
     })
     expect(calls[0].loggerRoot).toBe(`${WINDOWS_TEST_DATA_ROOT}\\_runs\\g6\\logger`)
+    expect(calls[0].rendererOrigin).toBe('http://127.0.0.1:5173')
     expect(calls[0].sessionToken).toMatch(/^[A-Za-z0-9_-]{43}$/)
   })
 

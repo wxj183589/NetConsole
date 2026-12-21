@@ -112,6 +112,46 @@ test('renders the authenticated snapshot in a hidden BrowserWindow without leaki
   assert.deepEqual(calls.slice(-2), ['window.destroy', 'runtime.stop'])
 })
 
+test('loads a trusted Vue target in the caller-owned hidden BrowserWindow', async () => {
+  const calls = []
+  const runtime = { baseUrl: 'http://127.0.0.1:43127', stop: async () => calls.push('runtime.stop') }
+  const existingWindow = {
+    async loadURL(url) {
+      this.url = url
+      calls.push('window.loadURL')
+    },
+    isDestroyed: () => false,
+    destroy: () => calls.push('window.destroy'),
+  }
+  const target = 'http://127.0.0.1:5173/?netconsole_host=electron&workspace_window_id=integer-test'
+  const session = await runIntegerRuntimeBrowserWindow({
+    BrowserWindow: class {},
+    sessionToken: 'S'.repeat(32),
+    integerSite,
+    loggerRoot: `${integerSite.root}-logger`,
+    pythonExecutable: 'python.exe',
+    existingWindow,
+    rendererTarget: target,
+    launchRuntime: async () => runtime,
+    readStaticSnapshot: async () => { throw new Error('static snapshot must not be read') },
+    beforeLoad: async (receivedRuntime, receivedWindow, receivedToken) => {
+      calls.push({ beforeLoad: receivedRuntime, receivedWindow, receivedToken })
+    },
+    waitForRendererReady: async () => calls.push('renderer.ready'),
+  })
+
+  assert.equal(session.window, existingWindow)
+  assert.equal(existingWindow.url, target)
+  assert.equal(target.includes('S'.repeat(32)), false)
+  assert.equal(calls[0].beforeLoad, runtime)
+  assert.equal(calls[0].receivedWindow, existingWindow)
+  assert.equal(calls[0].receivedToken, 'S'.repeat(32))
+  assert.deepEqual(calls.slice(1), ['window.loadURL', 'renderer.ready'])
+
+  await session.stop()
+  assert.deepEqual(calls.slice(-2), ['window.destroy', 'runtime.stop'])
+})
+
 test('stops the isolated backend and never creates a window when Static fails', async () => {
   let browserWindowCalls = 0
   let stopCalls = 0

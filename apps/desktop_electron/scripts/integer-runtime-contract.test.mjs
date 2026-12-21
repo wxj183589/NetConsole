@@ -71,6 +71,14 @@ test('builds the exact Python integer runtime argv and stdin handshake', () => {
     '0',
   ])
   assert.throws(() => buildIntegerRuntimeLauncherArguments({ port: 43127 }), /ephemeral port 0/)
+  assert.deepEqual(buildIntegerRuntimeLauncherArguments({ rendererOrigin: 'http://127.0.0.1:5173' }).slice(-2), [
+    '--renderer-origin',
+    'http://127.0.0.1:5173',
+  ])
+  assert.throws(
+    () => buildIntegerRuntimeLauncherArguments({ rendererOrigin: 'http://localhost:5173' }),
+    /renderer origin/,
+  )
   assert.deepEqual(buildIntegerRuntimeHandshake({ sessionToken, integerSite }), {
     session_token: sessionToken,
     integer_site: integerSite,

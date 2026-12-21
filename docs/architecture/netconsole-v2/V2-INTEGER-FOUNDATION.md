@@ -29,4 +29,4 @@ Static 快照 schema 2 在原五表上追加 `rail_segments` 与 `fit_ap_segment
 
 Static 快照 schema 3 继续加入一份与局点整数 ID 及线路组织绑定的显示资料，以及有独立稳定整数 ID 的车辆基础资料。车辆可不声明归属；声明时仅接受显式车辆段或停车场。仍不包含采集配置、凭据、原始日志或历史；旧五表和区间版本的导出保持原样，不自动升级已存在的局点。
 
-源代码开发运行可显式启动整数后端：`python -m netconsole.backend.electron_runtime --dev-mode --v2-integer-runtime --host 127.0.0.1 --port 0`。仅接受已初始化隔离 TEST 局点、禁采集、不创建数据根、不加载旧库。父进程经 stdin 交付短期会话和局点／启动标识，使用进程公告的回环端口访问鉴权 ready、health 及只读 Static 快照接口。Linux/Windows 后端协议验证和真实 Electron 桌面验收分别记录；本入口不改变默认启动模式。
+源代码开发运行可显式启动整数后端：`python -m netconsole.backend.electron_runtime --dev-mode --v2-integer-runtime --host 127.0.0.1 --port 0`。仅接受已初始化隔离 TEST 局点、禁采集、不创建数据根、不加载旧库。父进程经 stdin 交付短期会话和局点／启动标识，使用进程公告的回环端口访问鉴权 ready、health、只读 Static 快照及现有 Vue readiness 所需的健康/局点上下文接口。Electron 主进程在显式 TEST 参数和可信 Vite origin 下复用一个隐藏 BrowserWindow，通过既有 Preload IPC 传递内存令牌并加载现有 Vue 根路由；不改变默认启动模式、数据根或旧 UUID 入口。当前切片仅完成代码与定向契约验证，真实 Electron/native GUI、真实数据和 Windows 现场验收仍待后续授权。

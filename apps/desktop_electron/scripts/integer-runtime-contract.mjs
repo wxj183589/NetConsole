@@ -33,9 +33,9 @@ export {
   INTEGER_RUNTIME_STATIC_SNAPSHOT_PATH,
 }
 
-export function buildIntegerRuntimeLauncherArguments({ port = 0 } = {}) {
+export function buildIntegerRuntimeLauncherArguments({ port = 0, rendererOrigin } = {}) {
   if (port !== 0) throw new TypeError('Integer runtime requires an ephemeral port 0')
-  return [
+  const arguments_ = [
     '-m',
     INTEGER_RUNTIME_PYTHON_MODULE,
     '--dev-mode',
@@ -45,6 +45,11 @@ export function buildIntegerRuntimeLauncherArguments({ port = 0 } = {}) {
     '--port',
     '0',
   ]
+  if (rendererOrigin !== undefined) {
+    validateRendererOrigin(rendererOrigin)
+    arguments_.push('--renderer-origin', rendererOrigin)
+  }
+  return arguments_
 }
 
 export function buildIntegerRuntimeHandshake({ sessionToken, integerSite } = {}) {
@@ -160,6 +165,7 @@ export async function launchIntegerRuntime({
   integerSite,
   loggerRoot,
   cwd,
+  rendererOrigin,
   spawnImpl = spawnChild,
   fetchImpl = globalThis.fetch,
   timeoutMs = INTEGER_RUNTIME_DEFAULT_TIMEOUT_MS,
@@ -180,7 +186,7 @@ export async function launchIntegerRuntime({
 
   const child = spawnImpl(
     pythonExecutable,
-    buildIntegerRuntimeLauncherArguments(),
+    buildIntegerRuntimeLauncherArguments({ rendererOrigin }),
     {
       cwd,
       env: environment,
@@ -321,6 +327,28 @@ function validateSessionToken(value) {
     || !/^[A-Za-z0-9_-]+$/u.test(value)
   ) {
     throw new TypeError('Integer runtime session token must be a 32..256 character URL-safe string')
+  }
+}
+
+function validateRendererOrigin(value) {
+  let url
+  try {
+    url = new URL(value)
+  } catch {
+    throw new TypeError('Integer runtime renderer origin must be a valid URL')
+  }
+  if (
+    url.protocol !== 'http:'
+    || url.hostname !== '127.0.0.1'
+    || !url.port
+    || url.username
+    || url.password
+    || url.pathname !== '/'
+    || url.search
+    || url.hash
+    || url.origin !== value
+  ) {
+    throw new TypeError('Integer runtime renderer origin must be an http://127.0.0.1:<port> origin')
   }
 }
 

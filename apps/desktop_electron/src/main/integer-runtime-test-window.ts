@@ -67,6 +67,11 @@ export async function startIntegerRuntimeTestWindow({
   argv?: readonly string[]
   environment?: NodeJS.ProcessEnv
   runWindow?: RuntimeWindowRunner
+  existingWindow?: IntegerRuntimeBrowserWindowOptions['existingWindow']
+  rendererTarget?: string
+  rendererOrigin?: string
+  beforeLoad?: IntegerRuntimeBrowserWindowOptions['beforeLoad']
+  waitForRendererReady?: IntegerRuntimeBrowserWindowOptions['waitForRendererReady']
 }): Promise<IntegerRuntimeTestSession | undefined> {
   const options = readIntegerRuntimeTestStartupArguments(argv, environment)
   if (!options) return undefined
@@ -82,6 +87,11 @@ export async function startIntegerRuntimeTestWindow({
     loggerRoot: options.loggerRoot,
     pythonExecutable,
     cwd,
+    ...(existingWindow ? { existingWindow } : {}),
+    ...(rendererTarget ? { rendererTarget } : {}),
+    ...(rendererOrigin ? { rendererOrigin } : {}),
+    ...(beforeLoad ? { beforeLoad } : {}),
+    ...(waitForRendererReady ? { waitForRendererReady } : {}),
   })
 }
 

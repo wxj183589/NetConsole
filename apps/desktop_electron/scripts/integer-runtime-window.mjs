@@ -90,47 +90,71 @@ export async function runIntegerRuntimeBrowserWindow({
   loggerRoot,
   pythonExecutable,
   cwd,
+  rendererOrigin,
   fetchImpl,
   spawnImpl,
   timeoutMs,
   launchRuntime = launchIntegerRuntime,
   readStaticSnapshot = readIntegerRuntimeStaticSnapshot,
+  existingWindow,
+  rendererTarget,
+  beforeLoad,
+  waitForRendererReady,
 } = {}) {
   if (typeof BrowserWindow !== 'function') throw new TypeError('Integer runtime BrowserWindow is required')
+  if (existingWindow && !rendererTarget) {
+    throw new TypeError('Integer runtime existing BrowserWindow requires a renderer target')
+  }
+  if (rendererTarget && !existingWindow) {
+    throw new TypeError('Integer runtime renderer target requires an existing BrowserWindow')
+  }
   const runtime = await launchRuntime({
     pythonExecutable,
     sessionToken,
     integerSite,
     loggerRoot,
     cwd,
+    rendererOrigin,
     fetchImpl,
     spawnImpl,
     timeoutMs,
   })
   let window
   try {
-    const snapshot = await readStaticSnapshot({
-      baseUrl: runtime.baseUrl,
-      sessionToken,
-      integerSite,
-      fetchImpl,
-      timeoutMs,
-    })
-    window = new BrowserWindow({
-      show: false,
-      width: 1200,
-      height: 800,
-      backgroundColor: '#0f141c',
-      webPreferences: {
-        contextIsolation: true,
-        nodeIntegration: false,
-        sandbox: true,
-      },
-    })
-    await window.loadURL(buildIntegerRuntimeSnapshotUrl(snapshot))
+    window = existingWindow
+    let snapshot
+    if (rendererTarget) {
+      if (rendererTarget.includes(sessionToken)) {
+        throw new Error('Integer runtime renderer target must not contain the session token')
+      }
+      window = existingWindow
+      await beforeLoad?.(runtime, window, sessionToken)
+      await window.loadURL(rendererTarget)
+      await waitForRendererReady?.()
+    } else {
+      snapshot = await readStaticSnapshot({
+        baseUrl: runtime.baseUrl,
+        sessionToken,
+        integerSite,
+        fetchImpl,
+        timeoutMs,
+      })
+      window = new BrowserWindow({
+        show: false,
+        width: 1200,
+        height: 800,
+        backgroundColor: '#0f141c',
+        webPreferences: {
+          contextIsolation: true,
+          nodeIntegration: false,
+          sandbox: true,
+        },
+      })
+      await window.loadURL(buildIntegerRuntimeSnapshotUrl(snapshot))
+    }
     return Object.freeze({
       runtime,
-      snapshot,
+      ...(snapshot ? { snapshot } : {}),
       window,
       stop: async () => {
         if (!window.isDestroyed?.()) window.destroy()

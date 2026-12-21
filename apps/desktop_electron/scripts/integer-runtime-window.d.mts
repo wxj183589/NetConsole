@@ -52,6 +52,7 @@ export interface IntegerRuntimeLaunchOptions {
   integerSite?: IntegerRuntimeSite
   loggerRoot?: string
   cwd?: string
+  rendererOrigin?: string
   spawnImpl?: IntegerRuntimeSpawn
   fetchImpl?: IntegerRuntimeFetch
   timeoutMs?: number
@@ -80,16 +81,21 @@ export interface IntegerRuntimeBrowserWindowOptions {
   loggerRoot: string
   pythonExecutable: string
   cwd: string
+  rendererOrigin?: string
   fetchImpl?: IntegerRuntimeFetch
   spawnImpl?: IntegerRuntimeSpawn
   timeoutMs?: number
   launchRuntime?: IntegerRuntimeLauncher
   readStaticSnapshot?: IntegerRuntimeSnapshotReader
+  existingWindow?: IntegerRuntimeBrowserWindow
+  rendererTarget?: string
+  beforeLoad?: (runtime: IntegerRuntimeRuntime, window: IntegerRuntimeBrowserWindow, sessionToken: string) => void | Promise<void>
+  waitForRendererReady?: () => void | Promise<void>
 }
 
 export interface IntegerRuntimeBrowserWindowSession {
   runtime: IntegerRuntimeRuntime
-  snapshot: IntegerRuntimeStaticSnapshot
+  snapshot?: IntegerRuntimeStaticSnapshot
   window: IntegerRuntimeBrowserWindow
   stop(): Promise<void>
 }

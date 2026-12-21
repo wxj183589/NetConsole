@@ -89,7 +89,7 @@ let desktopDataRootResolution!: ReturnType<typeof resolveDesktopDataRootConfigur
 let desktopStorageContext!: ReturnType<typeof resolveDesktopStorageContext>
 let desktopStartupConfigurationError: unknown
 let integerRuntimeStartup: ReturnType<typeof readIntegerRuntimeTestStartupArguments> | undefined
-let integerRuntimeDesktopConfig: Pick<DesktopConfig, 'backendExecutable' | 'projectRoot'> | undefined
+let integerRuntimeDesktopConfig: Pick<DesktopConfig, 'backendExecutable' | 'projectRoot' | 'devServerUrl'> | undefined
 let integerRuntimeStartupError: unknown
 try {
   integerRuntimeStartup = readIntegerRuntimeTestStartupArguments(undefined, undefined, app.isPackaged)
@@ -126,6 +126,7 @@ if (integerRuntimeStartupError) {
       integerRuntimeDesktopConfig = {
         backendExecutable: config.backendExecutable,
         projectRoot: config.projectRoot,
+        devServerUrl: config.devServerUrl,
       }
     }
     if (integerRuntimeStartup) initializeDesktopStorage(integerRuntimeStartup.dataRoot, 'environment')
@@ -345,12 +346,103 @@ async function showDesktopStartupConfigurationError(cause: unknown): Promise<voi
 async function startDesktop(): Promise<void> {
   if (integerRuntimeStartup) {
     const runtimeConfig = integerRuntimeDesktopConfig
-    if (!runtimeConfig) throw new Error('Integer runtime executable was not verified')
+    if (!runtimeConfig?.devServerUrl) throw new Error('Integer runtime TEST requires the trusted Vite Renderer URL')
+    rendererDevelopment = true
+    rendererUrl = runtimeConfig.devServerUrl
+    const rendererOrigin = new URL(rendererUrl).origin
+    rendererOrigins.add(rendererOrigin)
+    const integerWindow = createMainWindow(
+      true,
+      isDevelopmentMenuEnabled(rendererUrl),
+      NETCONSOLE_WINDOW_TITLE,
+      undefined,
+      false,
+      false,
+    )
+    mainWindow = integerWindow
+    integerWindow.on('closed', () => {
+      if (mainWindow === integerWindow) mainWindow = undefined
+    })
+    const rendererTarget = buildWorkspaceRendererTarget('/', 'integer-test', 'main')
+    rememberManagedRendererTarget(integerWindow, rendererTarget)
+    const expectedSiteId = String(integerRuntimeStartup.siteId)
+    let resolveRendererReady!: () => void
+    let rejectRendererReady!: (cause: unknown) => void
+    const rendererReady = new Promise<void>((resolve, reject) => {
+      resolveRendererReady = resolve
+      rejectRendererReady = reject
+    })
+    let rendererReadySettled = false
+    const onRendererReady = (report: RendererHostReport, sourceWindow: unknown): void => {
+      if (sourceWindow !== integerWindow || 'resolvedTheme' in report || rendererReadySettled) return
+      if (report.phase === 'failed') {
+        rendererReadySettled = true
+        rejectRendererReady(new Error('Integer runtime Vue Renderer readiness failed'))
+        return
+      }
+      if (report.phase !== 'interactive') return
+      if (!report.healthOk || report.siteId !== expectedSiteId) {
+        rendererReadySettled = true
+        rejectRendererReady(new Error('Integer runtime Vue Renderer reported an unexpected site scope'))
+        return
+      }
+      rendererReadySettled = true
+      resolveRendererReady()
+    }
     try {
       integerRuntimeSession = await startIntegerRuntimeTestWindow({
         BrowserWindow,
         pythonExecutable: runtimeConfig.backendExecutable,
         cwd: resolve(runtimeConfig.projectRoot, 'src'),
+        rendererOrigin,
+        existingWindow: integerWindow,
+        rendererTarget,
+        beforeLoad: async (runtime, _window, sessionToken) => {
+          connectionOrigins.add(new URL(runtime.baseUrl).origin)
+          const runtimeInfo: BackendRuntimeInfo = {
+            baseUrl: runtime.baseUrl,
+            apiToken: sessionToken,
+          }
+          await integerWindow.webContents.session.cookies.set({
+            url: new URL(desktopSessionCookiePath(true), `${runtime.baseUrl}/`).toString(),
+            name: DESKTOP_SESSION_COOKIE,
+            value: runtimeInfo.apiToken,
+            httpOnly: true,
+            sameSite: 'strict',
+            secure: false,
+            path: desktopSessionCookiePath(true),
+          })
+          desktopIpc = registerDesktopIpc({
+            ipcMain,
+            dialog,
+            shell,
+            window: integerWindow,
+            windowForEvent: (event) => BrowserWindow.fromWebContents(event.sender as Electron.WebContents)
+              ?? integerWindow,
+            appInfo: {
+              version: app.getVersion(),
+              platform: process.platform,
+              isPackaged: app.isPackaged,
+            },
+            backend: {
+              getStatus: () => ({ state: 'ready' as const, baseUrl: runtimeInfo.baseUrl }),
+              getRuntimeInfo: () => runtimeInfo,
+            },
+            isTrustedSender: (event) => isTrustedRendererSender(event, integerWindow, [...rendererOrigins]),
+            onRendererReady,
+            logger,
+          })
+        },
+        waitForRendererReady: () => new Promise<void>((resolve, reject) => {
+          const timeout = setTimeout(() => reject(new Error('Integer runtime Vue Renderer readiness timed out')), 30_000)
+          rendererReady.then(() => {
+            clearTimeout(timeout)
+            resolve()
+          }, (cause) => {
+            clearTimeout(timeout)
+            reject(cause)
+          })
+        }),
       })
       if (!integerRuntimeSession) throw new Error('Integer runtime TEST startup was not admitted')
       return
@@ -897,6 +989,7 @@ function createMainWindow(
   title = NETCONSOLE_WINDOW_TITLE,
   bounds?: WorkspaceWindowBounds,
   useTitleBarOverlay = false,
+  installStartup = true,
 ): BrowserWindow {
   const window = new BrowserWindow({
     title,
@@ -935,7 +1028,7 @@ function createMainWindow(
     setManagedWindowTitle(window, getManagedWindowTitle(window, title))
   })
   setManagedWindowTitle(window, title)
-  if (!bounds) {
+  if (!bounds && installStartup) {
     installMainWindowStartup(
       window,
       () => ({ ...screen.getPrimaryDisplay().workArea }),
@@ -1951,7 +2044,7 @@ function beginShutdownAndExit(): void {
   for (const window of getAllDesktopWindows()) {
     if (window !== mainWindow && !window.isDestroyed()) window.close()
   }
-  if (mainWindow && !mainWindow.isDestroyed()) {
+  if (!integerRuntimeStartup && mainWindow && !mainWindow.isDestroyed()) {
     shutdownProgressPage = new ShutdownProgressPage({
       window: mainWindow,
       isDark: () => desktopTheme === 'dark',

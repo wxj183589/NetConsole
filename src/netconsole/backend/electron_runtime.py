@@ -178,7 +178,7 @@ def parse_options(argv: list[str] | None = None) -> ElectronRuntimeOptions:
     if values.v2_synthetic_syslog and values.port != 0:
         parser.error("Synthetic Syslog requires an ephemeral local HTTP listener")
     if values.v2_integer_runtime and (
-        not values.dev_mode or values.allow_production_write or values.renderer_origin or values.port != 0
+        not values.dev_mode or values.allow_production_write or values.port != 0
     ):
         parser.error("integer runtime requires standalone development and an ephemeral loopback port")
     if values.allow_production_write:
@@ -354,7 +354,11 @@ def _build_v2_repository_replay(
     return app
 
 
-def _build_integer_runtime(session_token: str, raw_scope: object) -> FastAPI:
+def _build_integer_runtime(
+    session_token: str,
+    raw_scope: object,
+    renderer_origin: str | None = None,
+) -> FastAPI:
     """Open an already initialized isolated integer site without bootstrapping legacy storage."""
     from netconsole.core.v2_integer_identity import decode_id, encode_id
     from netconsole.repositories.v2_integer_foundation import IntegerSite
@@ -381,6 +385,14 @@ def _build_integer_runtime(session_token: str, raw_scope: object) -> FastAPI:
     }
     app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
     app.add_middleware(DesktopSessionMiddleware, token=session_token)
+    if renderer_origin:
+        app.add_middleware(
+            CORSMiddleware,
+            allow_origins=[renderer_origin],
+            allow_credentials=True,
+            allow_methods=["GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS"],
+            allow_headers=["Content-Type", DESKTOP_SESSION_HEADER],
+        )
 
     @app.get("/api/v2/integer/ready")
     def ready(response: Response) -> dict:
@@ -391,6 +403,28 @@ def _build_integer_runtime(session_token: str, raw_scope: object) -> FastAPI:
     def health(response: Response) -> dict:
         response.headers["Cache-Control"] = "no-store"
         return {**binding, "status": "ok"}
+
+    @app.get("/api/health")
+    def renderer_health(response: Response) -> dict:
+        response.headers["Cache-Control"] = "no-store"
+        return {
+            "status": "ok",
+            "version": "v2-integer-test",
+            "build_id": "netconsole-v2-integer-1",
+        }
+
+    @app.get("/api/v1/sites/runtime-context")
+    def renderer_site_context(response: Response) -> dict:
+        response.headers["Cache-Control"] = "no-store"
+        return {
+            "active_site_id": binding["site_id"],
+            "registry_revision": binding["launch_id"],
+            "sites": [{
+                "site_id": binding["site_id"],
+                "display_name": "V2 Integer TEST",
+                "active": True,
+            }],
+        }
 
     @app.get("/api/v2/integer/static-snapshot")
     def read_static_snapshot() -> Response:
@@ -427,7 +461,11 @@ def main(argv: list[str] | None = None, *, stdin: TextIO | None = None) -> int:
             if handshake.warm_handoff_owner_id:
                 raise ValueError("V2 repository replay cannot replace a Desktop runtime")
             if options.v2_integer_runtime:
-                app = _build_integer_runtime(session_token, handshake.integer_site)
+                app = _build_integer_runtime(
+                    session_token,
+                    handshake.integer_site,
+                    options.renderer_origin,
+                )
             else:
                 app = _build_v2_repository_replay(
                     session_token, handshake.ground_terminal_pin, synthetic_syslog=options.v2_synthetic_syslog,

@@ -62,6 +62,19 @@ def test_integer_mode_rejects_nonprivate_options(args):
         parse_options(args)
 
 
+def test_integer_mode_accepts_only_a_trusted_loopback_renderer_origin():
+    options = parse_options([
+        "--dev-mode", "--v2-integer-runtime", "--host", "127.0.0.1", "--port", "0",
+        "--renderer-origin", "http://127.0.0.1:5173",
+    ])
+    assert options.renderer_origin == "http://127.0.0.1:5173"
+    with pytest.raises(SystemExit):
+        parse_options([
+            "--dev-mode", "--v2-integer-runtime", "--host", "127.0.0.1", "--port", "0",
+            "--renderer-origin", "http://localhost:5173",
+        ])
+
+
 def test_real_integer_child_admission_reads_static_and_shuts_down(integer_scope):
     site, scope = integer_scope
     before = {p: p.read_bytes() for p in site.directory.glob("*.sqlite3")}
@@ -102,7 +115,24 @@ def test_real_integer_child_admission_reads_static_and_shuts_down(integer_scope)
             assert json.loads(request(port, f"{prefix}/health")[2]) == {**binding, "status": "ok"}
             assert request(port, f"{prefix}/ready", "")[0] == 401
             assert request(port, f"{prefix}/ready/")[0] == 404
-            assert request(port, "/api/health")[0] == 404
+            health = request(port, "/api/health")
+            assert health[:2] == (200, "no-store")
+            assert json.loads(health[2]) == {
+                "status": "ok",
+                "version": "v2-integer-test",
+                "build_id": "netconsole-v2-integer-1",
+            }
+            context = request(port, "/api/v1/sites/runtime-context")
+            assert context[:2] == (200, "no-store")
+            assert json.loads(context[2]) == {
+                "active_site_id": scope["site_id"],
+                "registry_revision": LAUNCH_ID,
+                "sites": [{
+                    "site_id": scope["site_id"],
+                    "display_name": "V2 Integer TEST",
+                    "active": True,
+                }],
+            }
             assert request(port, f"{prefix}/static-snapshot", method="POST")[0] == 405
             assert request(port, f"{prefix}/static-snapshot") == (
                 200, "no-store", site.export_static_snapshot(),
