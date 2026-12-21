@@ -5,6 +5,7 @@ from __future__ import annotations
 from collections.abc import Callable
 from contextlib import closing
 from dataclasses import dataclass
+from sqlite3 import Connection
 from typing import Generic, TypeVar
 
 from netconsole.core.v2_integer_identity import require_id
@@ -31,6 +32,19 @@ class OrganizationCatalogEntry:
     name: str
 
 
+@dataclass(frozen=True, slots=True)
+class ManagementAddressCatalogEntry:
+    address_id: int
+    role: str
+    address: str
+
+
+@dataclass(frozen=True, slots=True)
+class PortCatalogEntry:
+    port_id: int
+    name: str
+
+
 _CatalogEntry = TypeVar("_CatalogEntry")
 
 
@@ -39,6 +53,14 @@ class IntegerCatalogPage(Generic[_CatalogEntry]):
     items: list[_CatalogEntry]
     next_cursor: int | None
     has_more: bool
+
+
+@dataclass(frozen=True, slots=True)
+class DeviceCatalogDetail:
+    device: DeviceCatalogEntry
+    controller_id: int | None
+    addresses: IntegerCatalogPage[ManagementAddressCatalogEntry]
+    ports: IntegerCatalogPage[PortCatalogEntry]
 
 
 def _cursor(value: int | None) -> int | None:
@@ -76,6 +98,14 @@ def _read_page(
             )
         ) as cursor:
             rows = cursor.fetchall()
+    return _page(rows, limit, convert)
+
+
+def _page(
+    rows: list[tuple[object, ...]],
+    limit: int,
+    convert: Callable[[tuple[object, ...]], _CatalogEntry],
+) -> IntegerCatalogPage[_CatalogEntry]:
     has_more = len(rows) > limit
     rows = rows[:limit]
     return IntegerCatalogPage(
@@ -83,6 +113,35 @@ def _read_page(
         next_cursor=require_id(rows[-1][0]) if has_more else None,
         has_more=has_more,
     )
+
+
+def _device(row: tuple[object, ...]) -> DeviceCatalogEntry:
+    return DeviceCatalogEntry(
+        device_id=require_id(row[0]),
+        name=str(row[1]),
+        kind=str(row[2]),
+        org_id=None if row[3] is None else require_id(row[3]),
+        retired=bool(row[4]),
+    )
+
+
+def _child_rows(
+    connection: Connection,
+    *,
+    table: str,
+    key: str,
+    columns: str,
+    device_id: int,
+    after_id: int | None,
+    limit: int,
+) -> list[tuple[object, ...]]:
+    predicate = "" if after_id is None else f" AND {key} > ?"
+    params = () if after_id is None else (after_id,)
+    with closing(connection.execute(
+        f"SELECT {columns} FROM {table} WHERE device_id = ?{predicate} ORDER BY {key} LIMIT ?",
+        (device_id, *params, limit + 1),
+    )) as cursor:
+        return cursor.fetchall()
 
 
 @dataclass(frozen=True, slots=True)
@@ -101,13 +160,48 @@ class IntegerCatalog:
             columns="device_id, name, kind, org_id, retired",
             after_id=after_id,
             limit=limit,
-            convert=lambda row: DeviceCatalogEntry(
-                device_id=require_id(row[0]),
-                name=str(row[1]),
-                kind=str(row[2]),
-                org_id=None if row[3] is None else require_id(row[3]),
-                retired=bool(row[4]),
-            ),
+            convert=_device,
+        )
+
+    def get_device(
+        self,
+        device_id: int,
+        *,
+        after_address_id: int | None = None,
+        after_port_id: int | None = None,
+        limit: int = 100,
+    ) -> DeviceCatalogDetail | None:
+        """Read a single local device and bounded child pages from one Static snapshot."""
+        device_id = require_id(device_id)
+        after_address_id, after_port_id = _cursor(after_address_id), _cursor(after_port_id)
+        limit = _limit(limit)
+        with closing(self.site._open("static")) as connection, connection:
+            connection.execute("PRAGMA query_only = ON").close()
+            connection.execute("BEGIN").close()
+            with closing(connection.execute(
+                "SELECT d.device_id, d.name, d.kind, d.org_id, d.retired, r.ac_id "
+                "FROM devices d LEFT JOIN fit_ap_ac r ON r.fit_ap_id = d.device_id "
+                "WHERE d.device_id = ?",
+                (device_id,),
+            )) as cursor:
+                row = cursor.fetchone()
+            if row is None:
+                return None
+            addresses = _child_rows(
+                connection, table="management_addresses", key="address_id", columns="address_id, role, address",
+                device_id=device_id, after_id=after_address_id, limit=limit,
+            )
+            ports = _child_rows(
+                connection, table="ports", key="port_id", columns="port_id, name",
+                device_id=device_id, after_id=after_port_id, limit=limit,
+            )
+        return DeviceCatalogDetail(
+            device=_device(row),
+            controller_id=None if row[5] is None else require_id(row[5]),
+            addresses=_page(addresses, limit, lambda a: ManagementAddressCatalogEntry(
+                require_id(a[0]), str(a[1]), str(a[2]),
+            )),
+            ports=_page(ports, limit, lambda p: PortCatalogEntry(require_id(p[0]), str(p[1]))),
         )
 
     def list_organizations(
@@ -130,9 +224,12 @@ class IntegerCatalog:
 
 
 __all__ = [
+    "DeviceCatalogDetail",
     "DeviceCatalogEntry",
     "IntegerCatalog",
     "IntegerCatalogPage",
     "MAX_PAGE_SIZE",
+    "ManagementAddressCatalogEntry",
     "OrganizationCatalogEntry",
+    "PortCatalogEntry",
 ]

@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -76,3 +77,96 @@ def test_catalog_is_read_only_and_rejects_unbounded_or_nonpositive_cursors(isola
         reader.list_devices(limit=catalog.MAX_PAGE_SIZE + 1)
     with pytest.raises(ValueError, match="page size"):
         reader.list_organizations(limit=True)
+
+
+def test_device_detail_scopes_relations_and_pages_to_selected_integer_site(isolated):
+    site_a = foundation.initialize_integer_site(isolated, 41)
+    site_b = foundation.initialize_integer_site(isolated, 42)
+    for site, suffix, ip in ((site_a, "A", "192.0.2.12"), (site_b, "B", "192.0.2.22")):
+        org = site.register_organization(f"station-{suffix}", "station")
+        ap = site.register_device(f"ap-{suffix}", kind="fit_ap", org_id=org)
+        ac = site.register_device(f"ac-{suffix}", kind="ac")
+        assert (ap, ac) == (1, 2)
+        site.enroll_fit_ap(ap, ac)
+        site.register_management_address(ap, "PRIMARY", ip)
+        site.register_management_address(ac, "PRIMARY", "192.0.2.30")
+        site.register_management_address(ap, "BACKUP", "2001:db8::5")
+        site.register_port(ap, f"port-1-{suffix}")
+        site.register_port(ac, "ac-port")
+        site.register_port(ap, f"port-2-{suffix}")
+    site_a.retire_device(1)
+    reader = catalog.IntegerCatalog(site_a)
+    first = reader.get_device(1, limit=1)
+    assert first is not None
+    assert first.device == catalog.DeviceCatalogEntry(1, "ap-A", "fit_ap", 1, True)
+    assert first.controller_id == 2
+    assert first.addresses == catalog.IntegerCatalogPage(
+        [catalog.ManagementAddressCatalogEntry(1, "PRIMARY", "192.0.2.12")], 1, True,
+    )
+    assert first.ports == catalog.IntegerCatalogPage([catalog.PortCatalogEntry(1, "port-1-A")], 1, True)
+
+    next_page = reader.get_device(
+        1, after_address_id=first.addresses.next_cursor, after_port_id=first.ports.next_cursor, limit=1,
+    )
+    assert next_page is not None
+    assert next_page.addresses == catalog.IntegerCatalogPage(
+        [catalog.ManagementAddressCatalogEntry(3, "BACKUP", "2001:db8::5")], None, False,
+    )
+    assert next_page.ports == catalog.IntegerCatalogPage([catalog.PortCatalogEntry(3, "port-2-A")], None, False)
+    controller = reader.get_device(2)
+    assert controller is not None and controller.controller_id is None
+    assert reader.get_device(3) is None
+
+    other = catalog.IntegerCatalog(site_b).get_device(1)
+    assert other is not None and other.device.name == "ap-B" and not other.device.retired
+    assert other.addresses.items[0].address == "192.0.2.22"
+    assert other.ports.items[0].name == "port-1-B"
+
+
+@pytest.mark.parametrize(
+    "device_id,kwargs",
+    [(False, {}), (1, {"limit": 501}), (1, {"after_address_id": 0}), (1, {"after_port_id": "1"})],
+)
+def test_device_detail_rejects_invalid_ids_and_unbounded_pages(isolated, device_id, kwargs):
+    site = foundation.initialize_integer_site(isolated, 41)
+    with pytest.raises(ValueError):
+        catalog.IntegerCatalog(site).get_device(device_id, **kwargs)
+
+
+def test_device_detail_reads_one_snapshot_during_concurrent_static_change(isolated, monkeypatch):
+    site = foundation.initialize_integer_site(isolated, 41)
+    device_id = site.register_device("before", kind="switch")
+    site.register_port(device_id, "before-port")
+    with closing(site._open("static", writable=True)) as db:
+        with closing(db.execute("PRAGMA journal_mode=WAL")) as cursor:
+            assert cursor.fetchone() == ("wal",)
+
+    native_child_rows = catalog._child_rows
+    writes = 0
+
+    def insert_between_queries(connection, **kwargs):
+        nonlocal writes
+        if writes == 0:
+            assert connection.in_transaction
+            writes += 1
+            with closing(site._open("static", writable=True)) as db, db:
+                db.execute("UPDATE devices SET name = ? WHERE device_id = ?", ("after", device_id))
+                db.execute("INSERT INTO ports (device_id, name) VALUES (?, ?)", (device_id, "after-port"))
+                db.execute(
+                    "INSERT INTO management_addresses (device_id, role, address) VALUES (?, ?, ?)",
+                    (device_id, "PRIMARY", "192.0.2.12"),
+                )
+        return native_child_rows(connection, **kwargs)
+
+    monkeypatch.setattr(catalog, "_child_rows", insert_between_queries)
+    reader = catalog.IntegerCatalog(site)
+    result = reader.get_device(device_id)
+    assert result is not None and writes == 1
+    assert result.device.name == "before"
+    assert [port.name for port in result.ports.items] == ["before-port"]
+    assert not result.addresses.items
+
+    subsequent = reader.get_device(device_id)
+    assert subsequent is not None and subsequent.device.name == "after"
+    assert [port.name for port in subsequent.ports.items] == ["before-port", "after-port"]
+    assert [entry.address for entry in subsequent.addresses.items] == ["192.0.2.12"]
