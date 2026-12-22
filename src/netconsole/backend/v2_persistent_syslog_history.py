@@ -2,7 +2,7 @@
 
 import re
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from sqlite3 import DatabaseError
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
@@ -145,6 +145,7 @@ def _wire_fact(row: PublishedSyslogFact) -> dict:
         "mapping_state": row.mapping_state, "parse_state": row.parse_state, "format": row.format,
         "priority": row.priority, "message": row.message, "reported_time_text": row.reported_time_text,
         "device_time_with_offset": row.device_time_with_offset,
+        "radio_event": asdict(row.radio_event),
     }
 
 
