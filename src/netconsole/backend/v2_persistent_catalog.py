@@ -433,6 +433,14 @@ def open_v2_persistent_catalog(
             page = _read_catalog(lambda: catalog.list_organizations(after_id=cursor, limit=limit))
             return {**binding, **_wire_page(page)}
 
+        @app.get("/api/v2/integer/catalog/site-profile")
+        def site_profile(response: Response, site_id: str) -> dict:
+            catalog = scope(site_id, response)
+            profile = _read_catalog(catalog.get_site_profile)
+            if profile is None:
+                raise HTTPException(404, "persistent V2 site profile not found", headers=_NO_STORE)
+            return {**binding, "site_profile": _wire_item(profile)}
+
         @app.get("/api/v2/integer/catalog/devices/{device_id}")
         def device(response: Response, site_id: str, device_id: str,
                    after_address_id: str | None = None, after_port_id: str | None = None,

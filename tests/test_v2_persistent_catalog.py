@@ -147,6 +147,42 @@ def test_product_catalog_real_authenticated_query_no_writes_or_fallback(enrolled
         assert client.get(_PATH, params=q, headers=_HEADERS).status_code == 503
 
 
+def test_site_profile_is_authenticated_scoped_read_and_missing_is_explicit(enrolled):
+    site, issue = enrolled
+    line = site.register_organization("SYNTHETIC LINE", "line")
+    site.register_site_profile("SYNTHETIC SITE", line)
+    enrollment = issue()
+    before = _snapshot(enrollment.root)
+    path = "/api/v2/integer/catalog/site-profile"
+    query = {"site_id": str(_SITE)}
+
+    with _open(enrollment) as app, TestClient(app) as client:
+        assert client.get(path, params=query).status_code == 401
+        wrong_site = client.get(path, params={**query, "site_id": "7001"}, headers=_HEADERS)
+        assert wrong_site.status_code == 409
+        response = client.get(path, params=query, headers=_HEADERS)
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json()["site_profile"] == {
+            "site_id": str(_SITE), "display_name": "SYNTHETIC SITE", "line_org_id": line,
+        }
+        assert client.post(path, params=query, headers=_HEADERS).status_code == 405
+    assert _snapshot(enrollment.root) == before
+
+
+def test_site_profile_missing_is_not_synthesized(enrolled):
+    _, issue = enrolled
+    enrollment = issue()
+
+    with _open(enrollment) as app, TestClient(app) as client:
+        response = client.get(
+            "/api/v2/integer/catalog/site-profile", params={"site_id": str(_SITE)}, headers=_HEADERS,
+        )
+
+    assert response.status_code == 404
+    assert response.json()["detail"] == "persistent V2 site profile not found"
+
+
 def test_quick_ping_product_control_requires_host_approval_and_uses_no_renderer_target(enrolled):
     _, issue = enrolled
     enrollment = issue()

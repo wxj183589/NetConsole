@@ -79,6 +79,25 @@ def test_catalog_is_read_only_and_rejects_unbounded_or_nonpositive_cursors(isola
         reader.list_organizations(limit=True)
 
 
+def test_site_profile_reads_authoritative_display_name_and_line_id_without_writes(isolated):
+    site = foundation.initialize_integer_site(isolated, 17)
+    line = site.register_organization("line", "line")
+    site.register_site_profile("Authoritative site", line)
+    path = Path(site.directory) / "static.sqlite3"
+    before = path.read_bytes()
+
+    profile = catalog.IntegerCatalog(site).get_site_profile()
+
+    assert profile == catalog.SiteProfileCatalogEntry(17, "Authoritative site", line)
+    assert path.read_bytes() == before
+
+
+def test_site_profile_is_explicitly_missing(isolated):
+    site = foundation.initialize_integer_site(isolated, 18)
+
+    assert catalog.IntegerCatalog(site).get_site_profile() is None
+
+
 def test_device_search_uses_literal_keyset_pages_and_skips_exact_tail_read(isolated):
     site = foundation.initialize_integer_site(isolated, 9)
     first = site.register_device("Switch % exact")
