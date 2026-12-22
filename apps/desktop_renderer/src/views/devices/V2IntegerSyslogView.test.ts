@@ -29,6 +29,7 @@ const siteId = '41'
 const launchId = 'a'.repeat(32)
 const running = {
   model: 'netconsole-v2-integer' as const, schema_version: 1 as const, site_id: siteId, launch_id: launchId,
+  saved_listener: { address: '0.0.0.0', port: 514, tcp_enabled: true, udp_enabled: true, revision: 'c'.repeat(64) },
   state: 'RUNNING', address: { host: '0.0.0.0', port: 514 },
   tcp_address: { host: '0.0.0.0', port: 514 }, udp_address: null, loss: { capacity_rejections: 0 },
 }
@@ -54,6 +55,9 @@ describe('standalone V2 integer Syslog view', () => {
     expect(wrapper.get('[data-testid="integer-syslog-protocols"]').text()).toContain('UDP')
     expect(wrapper.get('[data-testid="integer-syslog-protocols"]').text()).toContain('未监听')
     expect(wrapper.get('[data-testid="integer-syslog-protocol-summary"]').text()).toContain('部分协议监听：TCP')
+    expect(wrapper.get('[data-testid="integer-syslog-saved-listener"]').text()).toContain('0.0.0.0:514')
+    expect(wrapper.get('[data-testid="integer-syslog-saved-listener"]').text()).toContain('TCP 已启用 · UDP 已启用')
+    expect(wrapper.get('[data-testid="integer-syslog-saved-listener"]').text()).toContain('c'.repeat(64))
     expect(wrapper.get('[data-testid="integer-syslog-reopen"]').text()).toContain('启动 / 重开')
     expect(wrapper.findAll('[data-testid="integer-syslog-stop"]')).toHaveLength(1)
 

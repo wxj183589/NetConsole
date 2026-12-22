@@ -58,6 +58,14 @@ class IntegerSyslogDesktopApplication:
         return self._runtime.udp_address
 
     @property
+    def saved_listener(self) -> SyslogListenerConfig:
+        return self._runtime.saved_listener
+
+    @property
+    def saved_revision(self) -> str:
+        return self._runtime.saved_revision
+
+    @property
     def loss_snapshot(self) -> dict[str, int | str]:
         return self._runtime.loss_snapshot
 

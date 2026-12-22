@@ -16,8 +16,10 @@ import pytest
 from fastapi.testclient import TestClient
 
 from netconsole.backend.v2_persistent_catalog import open_v2_persistent_catalog
+from netconsole.application.rail_transit.v2_integer_syslog_desktop import syslog_listener_revision
 from netconsole.repositories import v2_persistent_catalog as catalog
 from netconsole.core.runtime_environment import test_data_root_base as isolated_base
+from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
 from netconsole.repositories.v2_integer_foundation import initialize_integer_site
 from netconsole.storage import v2_persistent_bootstrap as bootstrap
 
@@ -333,6 +335,8 @@ def test_syslog_product_readback_requires_host_factory_and_keeps_lifecycle_host_
     class ApprovedSyslog:
         state = SimpleNamespace(value="READY")
         address = tcp_address = udp_address = None
+        saved_listener = SyslogListenerConfig()
+        saved_revision = syslog_listener_revision(_SITE, saved_listener)
 
         def loss_snapshot(self):
             return {"capacity_rejections": 0}
@@ -360,10 +364,15 @@ def test_syslog_product_readback_requires_host_factory_and_keeps_lifecycle_host_
         return application
 
     with _open(enrollment, syslog_application_factory=factory) as app, TestClient(app) as client:
-        assert client.get(
+        status = client.get(
             "/api/v2/integer/syslog/status", params={**params, "bind": "renderer", "path": "bad"},
             headers=_HEADERS,
-        ).json()["state"] == "READY"
+        ).json()
+        assert status["state"] == "READY"
+        assert status["saved_listener"] == {
+            "address": "0.0.0.0", "port": 514, "tcp_enabled": True, "udp_enabled": True,
+            "revision": syslog_listener_revision(_SITE, SyslogListenerConfig()),
+        }
         assert client.get("/api/v2/integer/syslog/facts", params=params, headers=_HEADERS).json()["facts"] == [
             {"sequence": 1, "transport": "UDP"},
         ]
@@ -394,6 +403,8 @@ def test_catalog_close_requires_positive_syslog_drain(enrolled, raise_on_stop):
 
     application = SimpleNamespace(
         state="RUNNING", address=None, tcp_address=None, udp_address=None,
+        saved_listener=SyslogListenerConfig(),
+        saved_revision=syslog_listener_revision(_SITE, SyslogListenerConfig()),
         loss_snapshot=lambda: {}, readback=lambda: (), stop=stop, reopen=lambda: ("127.0.0.1", 514),
     )
     with pytest.raises(RuntimeError, match="Syslog owner drain remains unconfirmed"):
@@ -701,6 +712,8 @@ def test_managed_catalog_child_real_loopback_admission_and_clean_pipe_shutdown(e
     class ApprovedSyslog:
         state = SimpleNamespace(value="READY")
         address = tcp_address = udp_address = None
+        saved_listener = SyslogListenerConfig()
+        saved_revision = syslog_listener_revision(_SITE, saved_listener)
         loss_snapshot = {"capacity_rejections": 0}
 
         def readback(self):

@@ -224,6 +224,15 @@ class IntegerSyslogDesktopRuntime:
         return self._ingress.udp_address
 
     @property
+    def saved_listener(self) -> SyslogListenerConfig:
+        """The immutable listener configuration supplied by the Host grant."""
+        return self._approval.saved_listener
+
+    @property
+    def saved_revision(self) -> str:
+        return self._approval.saved_revision
+
+    @property
     def loss_snapshot(self) -> dict[str, int | str]:
         loss = self._ingress.loss_snapshot()
         if self._native is not None and self._native.stop_failed:

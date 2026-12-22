@@ -11,6 +11,7 @@ describe('V2 integer Syslog API', () => {
   it('uses the authenticated site and launch scope for status, readback, reopen, and stop', async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, _options?: RequestInit) => new Response(JSON.stringify({
       model: 'netconsole-v2-integer', schema_version: 1, site_id: '41', launch_id: 'a'.repeat(32),
+      saved_listener: { address: '0.0.0.0', port: 514, tcp_enabled: true, udp_enabled: true, revision: 'c'.repeat(64) },
       state: 'RUNNING', address: { host: '0.0.0.0', port: 514 },
       tcp_address: { host: '0.0.0.0', port: 514 }, udp_address: null, loss: {}, reopened: true,
       readback: [], count: 0,

@@ -44,8 +44,8 @@ const historyAvailable = computed(() => Boolean(historyScope.value))
 const historyActionLabel = computed(() => history.value.length ? '刷新已批准 History' : '读取已批准 History')
 
 const protocols = computed(() => [
-  { key: 'tcp', label: 'TCP', address: status.value?.tcp_address ?? null },
-  { key: 'udp', label: 'UDP', address: status.value?.udp_address ?? null },
+  { key: 'tcp', label: 'TCP', enabled: status.value?.saved_listener.tcp_enabled ?? false, address: status.value?.tcp_address ?? null },
+  { key: 'udp', label: 'UDP', enabled: status.value?.saved_listener.udp_enabled ?? false, address: status.value?.udp_address ?? null },
 ])
 const protocolSummary = computed(() => {
   const active = protocols.value.filter((protocol) => protocol.address !== null).map((protocol) => protocol.label)
@@ -78,6 +78,10 @@ function addressLabel(address: { host: string; port: number } | null): string {
 
 function protocolState(address: { host: string; port: number } | null): string {
   return address ? '正在监听' : '未监听'
+}
+
+function savedAddressLabel(listener: IntegerSyslogStatus['saved_listener']): string {
+  return listener.address.includes(':') ? `[${listener.address}]:${listener.port}` : `${listener.address}:${listener.port}`
 }
 
 function lossLabel(loss: Record<string, number | string>): string {
@@ -291,12 +295,19 @@ onBeforeUnmount(() => {
         <div class="status-line"><span>总体状态</span><strong data-testid="integer-syslog-state">{{ statusLabel }}</strong></div>
         <div class="status-line"><span>协议状态</span><strong data-testid="integer-syslog-protocol-summary">{{ protocolSummary }}</strong></div>
         <div class="status-line"><span>丢失/容量证据</span><span>{{ lossLabel(status.loss) }}</span></div>
+        <section class="saved-listener" aria-label="已保存 Static 监听配置" data-testid="integer-syslog-saved-listener">
+          <h2>已保存 Static 监听配置</h2>
+          <div class="status-line"><span>地址 / 单端口</span><strong>{{ savedAddressLabel(status.saved_listener) }}</strong></div>
+          <div class="status-line"><span>协议开关</span><strong>TCP {{ status.saved_listener.tcp_enabled ? '已启用' : '已禁用' }} · UDP {{ status.saved_listener.udp_enabled ? '已启用' : '已禁用' }}</strong></div>
+          <div class="status-line revision"><span>配置 revision</span><code>{{ status.saved_listener.revision }}</code></div>
+        </section>
         <table class="protocols" data-testid="integer-syslog-protocols">
           <caption>监听协议实际状态</caption>
-          <thead><tr><th>协议</th><th>实际状态</th><th>实际地址</th></tr></thead>
+          <thead><tr><th>协议</th><th>已保存</th><th>实际状态</th><th>实际地址</th></tr></thead>
           <tbody>
             <tr v-for="protocol in protocols" :key="protocol.key">
               <th scope="row">{{ protocol.label }}</th>
+              <td>{{ protocol.enabled ? '已启用' : '已禁用' }}</td>
               <td>{{ protocolState(protocol.address) }}</td>
               <td>{{ addressLabel(protocol.address) }}</td>
             </tr>
@@ -347,6 +358,9 @@ onBeforeUnmount(() => {
 .scope, .muted { margin: 4px 0 0; color: var(--nc-text-muted); font-size: 12px; overflow-wrap: anywhere; }
 .error { margin: 0; color: var(--nc-danger); }
 .status-card, .readback, .history { display: flex; flex-direction: column; gap: 12px; padding: 16px; border: 1px solid var(--nc-border-light); border-radius: var(--nc-radius-base); background: var(--nc-bg-card); }
+.saved-listener { display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 1px solid var(--nc-border-light); border-radius: var(--nc-radius-sm); }
+.saved-listener h2 { font-size: 14px; }
+.revision code { overflow-wrap: anywhere; }
 .status-line { min-height: 28px; }
 .protocols { width: 100%; border-collapse: collapse; }
 .protocols th, .protocols td { padding: 8px; border-top: 1px solid var(--nc-border-light); text-align: left; }
