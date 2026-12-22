@@ -116,3 +116,16 @@ def test_desktop_mode_and_typed_durable_dependency_are_required(monkeypatch):
         IntegerHeartbeatDesktopRuntime(_approval())
     with pytest.raises(TypeError, match="Raw/Facts"):
         TrustedIntegerHeartbeatDesktopApproval(801, 17, "192.0.2.7", 1000, 800, object())
+
+
+def test_budget_rejection_happens_before_durable_admission(monkeypatch):
+    _desktop(monkeypatch)
+    durable = _Durable()
+    budget = ProcessBudget(limit=1)
+    held = budget.reserve()
+    try:
+        with pytest.raises(RuntimeError, match="预算已满"):
+            IntegerHeartbeatDesktopRuntime(_approval(durable), process_budget=budget).start()
+        assert durable.admissions == []
+    finally:
+        held.release()

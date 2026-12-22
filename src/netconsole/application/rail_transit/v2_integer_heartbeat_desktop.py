@@ -120,10 +120,15 @@ class IntegerHeartbeatDesktopRuntime:
         with self._lock:
             if self._state != "READY":
                 raise RuntimeError("integer Heartbeat Desktop owner is one-use")
-            self._approval.durable.admit(
-                self._approval.site_id, self._approval.run_id, self._approval.target,
-            )
-            self._lease = self._budget.reserve()
+            lease = self._budget.reserve()
+            try:
+                self._approval.durable.admit(
+                    self._approval.site_id, self._approval.run_id, self._approval.target,
+                )
+            except BaseException:
+                lease.release()
+                raise
+            self._lease = lease
             self._state = "RUNNING"
             self._thread = Thread(target=self._run, name="integer-desktop-heartbeat", daemon=True)
             try:

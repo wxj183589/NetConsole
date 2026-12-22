@@ -129,7 +129,7 @@ def _import_command(message, *, approval, site_id, launch_id, apply, output):
 
 def serve_from_parent(
     control: TextIO, output: TextIO, *, app_owner=open_v2_persistent_catalog,
-    quick_ping_application_factory=None,
+    quick_ping_application_factory=None, syslog_application_factory=None,
 ) -> int:
     """Read private parent input; never select an enrollment through argv or env."""
     failed = "startup-blocked"
@@ -194,6 +194,8 @@ def serve_from_parent(
             owner_kwargs = {"session_token": request["session_token"], "launch_id": request["launch_id"]}
             if quick_ping_application_factory is not None:
                 owner_kwargs["quick_ping_application_factory"] = quick_ping_application_factory
+            if syslog_application_factory is not None:
+                owner_kwargs["syslog_application_factory"] = syslog_application_factory
             app = held.enter_context(app_owner(enrollment, **owner_kwargs))
             export_destination = import_approval = None
             if is_fixed:

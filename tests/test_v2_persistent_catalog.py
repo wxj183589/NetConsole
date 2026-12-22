@@ -515,6 +515,24 @@ def test_managed_catalog_child_real_loopback_admission_and_clean_pipe_shutdown(e
         calls.append("factory")
         return ApprovedApplication()
 
+    class ApprovedSyslog:
+        state = SimpleNamespace(value="READY")
+        address = tcp_address = udp_address = None
+        loss_snapshot = {"capacity_rejections": 0}
+
+        def readback(self):
+            return ()
+
+        def stop(self):
+            return True
+
+        def reopen(self):
+            return ("0.0.0.0", 514)
+
+    def syslog_factory():
+        calls.append("syslog_factory")
+        return ApprovedSyslog()
+
     payload = {
         "control_directory": str(profile), "control_volume_id": f"{_VOLUME:016x}", "control_file_id": "1" * 32,
         "site_id": str(enrollment.site_id), "profile": "persistent-readonly", "schema": 1,
@@ -526,6 +544,7 @@ def test_managed_catalog_child_real_loopback_admission_and_clean_pipe_shutdown(e
     with os.fdopen(read_fd) as incoming, os.fdopen(write_fd, "w") as parent:
         thread = Thread(target=lambda: codes.append(child.serve_from_parent(
             incoming, output, quick_ping_application_factory=quick_ping_factory,
+            syslog_application_factory=syslog_factory,
         )), daemon=True)
         thread.start()
         try:
@@ -560,6 +579,11 @@ def test_managed_catalog_child_real_loopback_admission_and_clean_pipe_shutdown(e
                 f"/api/v2/integer/quick-ping/start?site_id={_SITE}&launch_id={_LAUNCH}", _HEADERS, "POST",
             )
             assert status == 200 and body["facts"] == 3 and calls == ["factory", "run", "release"]
+            status, body = request(
+                f"/api/v2/integer/syslog/status?site_id={_SITE}&launch_id={_LAUNCH}", _HEADERS,
+            )
+            assert status == 200 and body["state"] == "READY"
+            assert calls == ["factory", "run", "release", "syslog_factory"]
         finally:
             parent.close()  # Parent loss also releases the held scope.
             thread.join(10)
