@@ -47,7 +47,7 @@ function open() {
       'el-dialog': { props: ['modelValue'], template: '<section v-if="modelValue"><slot/><slot name="footer"/></section>' },
       'el-form': { template: '<form><slot/></form>' }, 'el-form-item': { template: '<div><slot/></div>' },
       'el-tree-select': true,
-      'el-empty': true, 'el-alert': true, 'el-skeleton': true,
+      'el-empty': true, 'el-alert': { props: ['title'], template: '<p>{{title}}</p>' }, 'el-skeleton': true,
     },
   } })
 }
@@ -282,6 +282,45 @@ describe('mature inventory write authorization', () => {
     expect(m.create).toHaveBeenCalledWith('8',{name:'New device',kind:'other',org_id:2,primary_address:null,backup_address:null})
     expect(m.detail.mock.lastCall?.[1]).toBe(highId)
     expect(m.success).toHaveBeenCalledWith('设备已创建')
+    wrapper.unmount()
+  })
+
+  it('shows the exact persisted new device outside the current search without changing the filter or duplicating detail GET', async () => {
+    const wrapper = open(); await flushPromises()
+    await wrapper.get('[data-testid="station"]').trigger('click'); await flushPromises()
+    await wrapper.get('input').setValue('Old search')
+    m.list.mockResolvedValue(page([], null))
+    await clickText(wrapper, '搜索'); await flushPromises()
+    await wrapper.get('[data-testid="inventory-create"]').trigger('click')
+    await wrapper.get('[data-testid="inventory-device-name"]').setValue('New device outside search')
+    m.create.mockResolvedValueOnce({ site_id: 8, launch_id: launch, device_id: highId })
+    m.detail.mockResolvedValueOnce({ site_id: 8, launch_id: launch,
+      device: { ...device, name: 'New device outside search', kind: 'other' },
+      controller_id: null, controller_name: null,
+      addresses: { items: [], has_more: false, next_cursor: null },
+      ports: { items: [], has_more: false, next_cursor: null }, fit_aps: { items: [], has_more: false, next_cursor: null } })
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
+    expect(m.detail).toHaveBeenCalledTimes(1)
+    expect(m.list.mock.lastCall?.[1]).toEqual({ search: 'Old search', organization: '2', kind: '' })
+    expect(wrapper.text()).toContain('New device outside search')
+    expect(wrapper.text()).toContain('不在当前筛选结果或本页中')
+    await clickText(wrapper, '查看所属组织')
+    expect(m.routePush.mock.lastCall?.[0].query.org_id).toBe('2')
+    expect(wrapper.text()).not.toContain(highId)
+    wrapper.unmount()
+  })
+
+  it('does not present an unconfirmed save as a verified device detail', async () => {
+    const wrapper = open(); await flushPromises()
+    await wrapper.get('[data-testid="inventory-create"]').trigger('click')
+    await wrapper.get('[data-testid="inventory-device-name"]').setValue('Unconfirmed synthetic device')
+    m.create.mockResolvedValueOnce({ site_id: 8, launch_id: launch, device_id: highId })
+    // Existing mocked detail returns a different name/address, so the write
+    // result is explicitly unconfirmed and must not open a detail drawer.
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
+    expect(m.warning).toHaveBeenCalled()
+    expect(wrapper.find('.device-detail-summary').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('设备已保存并核对实际资料')
     wrapper.unmount()
   })
 

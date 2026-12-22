@@ -22,7 +22,7 @@ const router = inject(routerKey, undefined)
 const {
   rows, tree, names, searchInput, group, kind, size, page, next, loading, loaded, error, organizationError,
   selected, detail, detailLoading, detailError, load, loadOrganizations, searchDevices, selectGroup,
-  previousPage, nextPage, showDetail, closeDetail,
+  previousPage, nextPage, showDetail, closeDetail, presentVerifiedDetail,
 } = inventory
 const labels: Record<string, string> = { switch: '交换机', ac: '无线控制器 AC', fit_ap: 'FIT-AP', mr: 'MR', other: '其他' }
 const organizationName = (row: InventoryDevice) => row.org_id === null ? '未分组' : names.value.get(String(row.org_id)) ?? '组织待核实'
@@ -147,6 +147,22 @@ onMounted(async () => {
 })
 onBeforeUnmount(() => { mounted = false })
 const currentRow = computed(() => rows.value.find(row => String(row.device_id) === selected.value))
+const savedDetailId = ref('')
+async function saveAndPresent() {
+  const site = props.expectedSiteId, launch = props.expectedLaunchId
+  const actual = await save()
+  if (!actual || props.expectedSiteId !== site || props.expectedLaunchId !== launch) return
+  const runtime = getRuntimeConfig()
+  if (runtime.hostType !== 'electron' || runtime.integerPersistentReadOnly?.siteId !== site
+    || runtime.integerPersistentReadOnly?.launchId !== launch) return
+  try {
+    if (presentVerifiedDetail(actual)) {
+      detailTrail.value = []
+      savedDetailId.value = identity(actual.device.device_id)
+    }
+  } catch { /* Never present malformed or stale readback. */ }
+}
+watch(selected, id => { if (id !== savedDetailId.value) savedDetailId.value = '' })
 const detailTrail = ref<string[]>([])
 function openDetail(row: InventoryDevice) {
   detailTrail.value = []
@@ -316,6 +332,8 @@ function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
             <el-alert v-if="detailError" :title="detailError" type="error" :closable="false" />
             <template v-if="detail">
               <div class="device-detail-summary"><h2>{{ detail.device.name }}</h2><span class="device-status-pill">{{ detail.device.retired ? '已退役' : '在库' }}</span></div>
+              <el-alert v-if="savedDetailId === selected && !currentRow" title="设备已保存并核对实际资料；不在当前筛选结果或本页中。"
+                type="success" :closable="false" />
               <section class="device-detail-section"><h3>基础资料</h3><dl>
                 <dt>组织</dt><dd>{{ detail.device.org_id === null ? '未分组' : names.get(String(detail.device.org_id)) ?? '组织待核实' }}
                   <el-button v-if="detailOrganization" link type="primary" @click="openOrganization">查看所属组织</el-button><p v-if="organizationNavigationError" role="status">{{ organizationNavigationError }}</p></dd>
@@ -382,7 +400,7 @@ function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
       </el-form>
       <template #footer><div class="write-footer"><span>只保存当前局点已授权的基础资料。</span><div>
         <el-button :disabled="busy" @click="visible = false">取消</el-button>
-        <el-button data-testid="inventory-save" type="primary" :loading="busy" :disabled="editorLoading || !permitted" @click="save">保存</el-button>
+        <el-button data-testid="inventory-save" type="primary" :loading="busy" :disabled="editorLoading || !permitted" @click="saveAndPresent">保存</el-button>
       </div></div></template>
     </el-dialog>
   </section>

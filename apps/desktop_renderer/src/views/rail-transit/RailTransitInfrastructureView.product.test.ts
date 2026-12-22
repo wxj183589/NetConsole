@@ -6,11 +6,12 @@ import View from './RailTransitInfrastructureView.vue'
 
 const m = vi.hoisted(() => ({
   runtime: vi.fn(), ready: vi.fn(), profile: vi.fn(), organizations: vi.fn(), list: vi.fn(), detail: vi.fn(),
-  legacyRefresh: vi.fn(), legacyObserver: vi.fn(), observe: vi.fn(), create: vi.fn(),
+  legacyRefresh: vi.fn(), legacyObserver: vi.fn(), observe: vi.fn(), create: vi.fn(), update: vi.fn(),
 }))
 vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: m.runtime, onPlatformRuntimeStatusChanged: m.observe }))
 vi.mock('../../api/v2IntegerCatalog', () => ({
   getIntegerRuntimeReady: m.ready, getIntegerCatalogSiteProfile: m.profile, listIntegerCatalogOrganizations: m.organizations,
+  updateIntegerCatalogDevice: m.update,
 }))
 vi.mock('../../api/v2OrganizationInventory', () => ({ createIntegerCatalogOrganization: m.create }))
 vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail }))
@@ -61,7 +62,8 @@ async function open(query = "") {
     'el-button': { props: ['disabled'], emits: ['click'], template: '<button :disabled="disabled" @click="$emit(\'click\')"><slot/></button>' },
     'el-select': true, 'el-option': true, 'el-alert': { props: ['title'], template: '<div>{{title}}</div>' }, 'el-empty': true, 'el-skeleton': true, 'el-tag': true,
     'el-dialog': { props: ['modelValue'], template: '<section v-if="modelValue"><slot/><slot name="footer"/></section>' },
-    'el-form': { template: '<form><slot/></form>' }, 'el-form-item': { template: '<div><slot/></div>' }, 'el-tree-select': true,
+    'el-form': { template: '<form><slot/></form>' }, 'el-form-item': { template: '<div><slot/></div>' },
+    'el-tree-select': { props: ['modelValue','data'], emits:['update:modelValue'], template: '<select :value="modelValue" @change="$emit(\'update:modelValue\',$event.target.value)"><option value="">未分组</option><template v-for="root in data"><option :value="root.id">{{root.label}}</option><option v-for="child in root.children" :value="child.id">{{child.label}}</option></template></select>' },
     'el-input': { props: ['modelValue'], emits: ['update:modelValue'], template: '<input :value="modelValue" @input="$emit(\'update:modelValue\',$event.target.value)"/>' },
   } } })
 }
@@ -131,6 +133,51 @@ describe('mature native organization workspace', () => {
     expect(wrapper.text()).toContain('没有组织写入授权')
     wrapper.unmount()
   })
+  it('moves only a real device organization using the shared native writer, preserving identity and address readback', async () => {
+    m.ready.mockResolvedValue({ ...ready, write_enabled: true })
+    const wrapper = await open(); await flushPromises()
+    await wrapper.get('[data-testid="station"]').trigger('click'); await flushPromises()
+    await button(wrapper, '调整归属').trigger('click'); await flushPromises()
+    expect(wrapper.text()).toContain('Demo Line / Demo Station')
+    const oldDetail = await m.detail.mock.results[0].value
+    m.update.mockImplementationOnce(async () => {
+      m.detail.mockResolvedValue({ ...oldDetail, device: { ...row, org_id: 1 } })
+      m.list.mockResolvedValue(pages([]))
+      return { ...scope, device_id: row.device_id }
+    })
+    await wrapper.get('select[aria-label="目标组织"]').setValue('1')
+    await button(wrapper, '保存归属').trigger('click'); await flushPromises()
+    expect(m.update).toHaveBeenCalledTimes(1)
+    expect(m.update).toHaveBeenCalledWith(site, row.device_id, { name: row.name, kind: row.kind, org_id: 1 })
+    expect(m.detail.mock.calls.length).toBeGreaterThanOrEqual(3)
+    expect(m.list.mock.lastCall?.[1].organization).toBe(highId)
+    expect(wrapper.find('select[aria-label="目标组织"]').exists()).toBe(false)
+    expect(wrapper.text()).not.toContain(row.device_id)
+    wrapper.unmount()
+  })
+  it('does not move a stale device or write with revoked native readiness', async () => {
+    m.ready.mockResolvedValue({ ...ready, write_enabled: true })
+    const wrapper = await open(); await flushPromises()
+    await button(wrapper, '调整归属').trigger('click'); await flushPromises()
+    await wrapper.get('select[aria-label="目标组织"]').setValue('1')
+    const oldDetail = await m.detail.mock.results[0].value
+    m.detail.mockResolvedValueOnce({ ...oldDetail, device: { ...row, name: 'Concurrently changed' } })
+    await button(wrapper, '保存归属').trigger('click'); await flushPromises()
+    expect(m.update).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('设备或组织资料已变化')
+    m.ready.mockResolvedValue({ ...ready, write_enabled: false })
+    await button(wrapper, '保存归属').trigger('click'); await flushPromises()
+    expect(m.update).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('当前运行范围未授权写入')
+    wrapper.unmount()
+  })
+  it('keeps move unavailable when the current persistent owner is read-only', async () => {
+    const wrapper = await open(); await flushPromises()
+    expect(button(wrapper, '调整归属').attributes('disabled')).toBeDefined()
+    expect(m.update).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('never repeats an unconfirmed write or reports creation without matching fresh organization data', async () => {
     m.ready.mockResolvedValue({ ...ready, write_enabled: true })
     m.create.mockResolvedValue({ ...scope, org_id: '9007199254740996' })
