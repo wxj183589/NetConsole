@@ -169,8 +169,15 @@ export function catalogStaticImportPreparationMenu(showNotice, packaged = false)
   }
 }
 
+/** The native file menu can request return only from the current owned copy. */
+export async function requestReturnFromStoppedCopy({ owned, canReturnToSource, isCurrent, confirm }) {
+  if (owned.copyReadonly !== true || canReturnToSource !== true || !isCurrent()) return undefined
+  if (await confirm() !== true || !isCurrent()) return undefined
+  return 'return-to-source'
+}
+
 /** A new window never opens before the previous child has proved clean closure. */
-export async function runCatalogSiteWindows({ launch, present, isStopping, onCloseUnconfirmed }) {
+export async function runCatalogSiteWindows({ launch, present, isStopping, onCloseUnconfirmed, onReturnUnavailable }) {
   async function proveClose(close, copyReadonly = false) {
     if (!onCloseUnconfirmed) return close()
     for (;;) {
@@ -199,34 +206,63 @@ export async function runCatalogSiteWindows({ launch, present, isStopping, onClo
   }
   let request
   let previous
+  // A return is tied to the original actually owned local session from
+  // which the copy menu was invoked, never the copied site's integer ID.
+  let copyOrigin
+  let returnOriginBinding
   for (;;) {
     if (isStopping()) return
     let owned
     try {
-      owned = await launch(request)
+      owned = await launch(request, returnOriginBinding === undefined ? undefined : { returnOriginBinding })
     } catch (error) {
-      if (!await proveFailedLaunch(error) || previous === undefined || isStopping()) throw error
+      const retired = await proveFailedLaunch(error)
+      if (returnOriginBinding !== undefined) {
+        // Do not reinterpret a copy's own integer ID as a local site or
+        // silently reopen the copy after a failed return.
+        if (retired && !isStopping()) await onReturnUnavailable?.()
+        throw error
+      }
+      if (!retired || previous === undefined || isStopping()) throw error
       // Recovery uses a new independently approved prior site; never reuse a
       // stale process, endpoint, renderer or token.
-      try { owned = await launch(previous) } catch (recoveryError) {
-        await proveFailedLaunch(recoveryError)
+      const origin = copyOrigin
+      copyOrigin = undefined
+      try {
+        owned = await launch(previous, origin === undefined ? undefined : { returnOriginBinding: origin.binding })
+      } catch (recoveryError) {
+        const retiredRecovery = await proveFailedLaunch(recoveryError)
+        if (origin !== undefined && retiredRecovery && !isStopping()) await onReturnUnavailable?.()
         throw recoveryError
       }
     }
+    returnOriginBinding = undefined
+    const canReturnToSource = owned.copyReadonly === true && copyOrigin !== undefined
     let choice
     try {
-      if (!isStopping()) choice = await present(owned)
+      if (!isStopping()) choice = await present(owned, canReturnToSource ? { canReturnToSource: true } : undefined)
     } finally {
       await proveClose(owned.close, owned.copyReadonly === true)
     }
     if (isStopping() || choice === undefined) return
+    if (choice === 'return-to-source') {
+      if (!canReturnToSource) throw new Error('Unapproved Catalog switch')
+      previous = undefined
+      request = copyOrigin.siteId
+      returnOriginBinding = copyOrigin.binding
+      copyOrigin = undefined
+      continue
+    }
     const isApprovedCopy = owned.copyReadonly === false
       && typeof owned.copyReaderScope?.digest === 'string'
       && /^[0-9a-f]{64}$/u.test(owned.copyReaderScope.digest)
+      && typeof owned.copyReaderScope.originBinding === 'string'
+      && /^[0-9a-f]{64}$/u.test(owned.copyReaderScope.originBinding)
       && choice === 'copy:' + owned.copyReaderScope.digest
     if (!isApprovedCopy && (typeof choice !== 'string' || choice.startsWith('copy:') || choice === owned.siteId || !owned.siteChoices.includes(choice))) {
       throw new Error('Unapproved Catalog switch')
     }
+    copyOrigin = isApprovedCopy ? { siteId: owned.siteId, binding: owned.copyReaderScope.originBinding } : undefined
     previous = owned.siteId
     request = choice
   }

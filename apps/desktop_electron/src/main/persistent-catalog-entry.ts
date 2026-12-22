@@ -9,7 +9,7 @@ import { launchApprovedCatalog, type ApprovedCatalogActivation, type OwnedPersis
 import { runStaticCatalogImport } from '../../scripts/persistent-catalog-import-action.mjs'
 import { runStaticCatalogExport } from '../../scripts/persistent-catalog-export-action.mjs'
 import { runTracksideApExcelExport } from '../../scripts/persistent-trackside-ap-export-action.mjs'
-import { bindCatalogWindowTitle, catalogCollectorSourcePreparationMenu, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, catalogSyslogPreparationMenu, catalogStaticImportPreparationMenu, runCatalogSiteWindows } from '../../scripts/persistent-catalog-switch.mjs'
+import { bindCatalogWindowTitle, catalogCollectorSourcePreparationMenu, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, catalogSyslogPreparationMenu, catalogStaticImportPreparationMenu, requestReturnFromStoppedCopy, runCatalogSiteWindows } from '../../scripts/persistent-catalog-switch.mjs'
 import { promptFitApCredential } from './fit-ap-credential-dialog'
 import { installWindowSecurity, isTrustedRendererSender, secureWebPreferences } from './security'
 
@@ -55,7 +55,7 @@ export async function startSelectedPersistentCatalog(
     const approved = await loadApproved()
     if (!approved || !('operatorDirectory' in approved)) throw new Error('Catalog activation unavailable')
     await runCatalogSiteWindows({
-      launch: async (requestedSiteId) => {
+      launch: async (requestedSiteId, context) => {
         if (requestedSiteId?.startsWith('copy:')) {
           try {
             return await launchApprovedCatalog(approved, {
@@ -70,10 +70,20 @@ export async function startSelectedPersistentCatalog(
             throw error
           }
         }
-        return launchApprovedCatalog(approved, { requestedSiteId, surface })
+        return launchApprovedCatalog(approved, { requestedSiteId, surface, returnOriginBinding: context?.returnOriginBinding })
       },
-      present: (owned) => presentPersistentCatalog(owned, window => { currentWindow = window }, () => stopping, surface),
+      present: (owned, context) => presentPersistentCatalog(
+        owned, window => { currentWindow = window }, () => stopping, surface, context?.canReturnToSource === true,
+      ),
       isStopping: () => stopping,
+      onReturnUnavailable: async () => {
+        await app.whenReady()
+        await dialog.showMessageBox({
+          type: 'warning', title: 'NetConsole V2 · 原局点未能重新打开',
+          message: '只读副本已关闭，原局点重新核验或启动失败。',
+          detail: '不会自动打开其他局点或重新打开副本。请核实原局点已有的授权及数据目录后再打开软件。',
+        })
+      },
       onCloseUnconfirmed: async context => {
         process.stderr.write('NETCONSOLE_V2_OWNED_SHUTDOWN_UNCONFIRMED\n')
         await app.whenReady()
@@ -116,6 +126,7 @@ async function presentPersistentCatalog(
   setWindow: (window: BrowserWindow | undefined) => void,
   isStopping: () => boolean,
   surface: PersistentCatalogSurface,
+  canReturnToSource = false,
 ): Promise<string | undefined> {
   // The child holds the independently protected runtime directory. Per-site
   // sessions have separate ephemeral partitions, origins, tokens and windows.
@@ -265,6 +276,28 @@ async function presentPersistentCatalog(
           })
           if (result.response !== 1 || !isCurrent()) return
           nextSite = 'copy:' + copyReader.digest
+          window.close()
+        })().catch(() => undefined).finally(() => { fileActionPending = undefined })
+      },
+    })
+  }
+  if (surface === 'product' && owned.copyReadonly && canReturnToSource) {
+    fileMenu.push({
+      label: '关闭只读副本并返回原局点…',
+      click: () => {
+        if (fileActionPending || !isCurrent()) return
+        fileActionPending = (async () => {
+          const result = await requestReturnFromStoppedCopy({
+            owned, canReturnToSource, isCurrent,
+            confirm: async () => (await dialog.showMessageBox(window, {
+              type: 'question', title: '返回原局点',
+              message: '关闭当前只读副本后，重新打开此前使用的原局点？',
+              detail: '先停止历史查询并确认副本后端正常关闭，再独立核验原局点授权。不会写入副本或自动启动采集。',
+              buttons: ['取消', '返回原局点'], defaultId: 0, cancelId: 0, noLink: true,
+            })).response === 1,
+          })
+          if (result === undefined || !isCurrent()) return
+          nextSite = result
           window.close()
         })().catch(() => undefined).finally(() => { fileActionPending = undefined })
       },

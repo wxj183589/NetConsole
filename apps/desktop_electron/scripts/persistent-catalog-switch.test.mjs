@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { bindCatalogWindowTitle, catalogCollectorSourcePreparationMenu, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, catalogSyslogPreparationMenu, catalogStaticImportPreparationMenu, runCatalogSiteWindows } from './persistent-catalog-switch.mjs'
+import { bindCatalogWindowTitle, catalogCollectorSourcePreparationMenu, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, catalogSyslogPreparationMenu, catalogStaticImportPreparationMenu, requestReturnFromStoppedCopy, runCatalogSiteWindows } from './persistent-catalog-switch.mjs'
 
 const a = '9007199254740993'
 const b = '9007199254740994'
@@ -267,7 +267,7 @@ test('native copy menu token opens only independently approved digest after prio
       if (request === choice) return {siteId: a, siteChoices: [a], copyReadonly: true,
         close: async () => events.push(['close-copy'])}
       assert.equal(request, undefined)
-      return {siteId: a, siteChoices: [a], copyReadonly: false, copyReaderScope: {digest},
+      return {siteId: a, siteChoices: [a], copyReadonly: false, copyReaderScope: {digest, originBinding: "0".repeat(64)},
         close: async () => events.push(['close-source'])}
     },
     present: async owned => {
@@ -282,9 +282,9 @@ test('native copy menu token opens only independently approved digest after prio
 test('forged, missing or copy-origin copy selection never launches a second child', async () => {
   const digest = 'a'.repeat(64)
   for (const [owned, choice] of [
-    [{copyReadonly: false, copyReaderScope: {digest}}, 'copy:' + 'b'.repeat(64)],
+    [{copyReadonly: false, copyReaderScope: {digest, originBinding: "0".repeat(64)}}, 'copy:' + 'b'.repeat(64)],
     [{copyReadonly: false}, 'copy:' + digest],
-    [{copyReadonly: true, copyReaderScope: {digest}}, 'copy:' + digest],
+    [{copyReadonly: true, copyReaderScope: {digest, originBinding: "0".repeat(64)}}, 'copy:' + digest],
     [{copyReadonly: false, copyReaderScope: {digest: 'bad'}}, 'copy:bad'],
   ]) {
     let launches = 0
@@ -310,7 +310,7 @@ test('failed independently approved copy launch can restore source only after ex
       events.push(['launch', request])
       if (++count === 2) throw Object.assign(new Error('copy failed'), {childClosed: false,
         retryClose: async () => events.push(['observed candidate exit'])})
-      return {siteId: a, siteChoices: [a], copyReadonly: false, copyReaderScope: {digest},
+      return {siteId: a, siteChoices: [a], copyReadonly: false, copyReaderScope: {digest, originBinding: "0".repeat(64)},
         close: async () => events.push(['closed source'])}
     },
     present: async () => count === 1 ? 'copy:' + digest : undefined,
@@ -344,4 +344,112 @@ test('read-only copy timeout allows observation, terminal abnormal exit does not
     assert.equal(attempts, terminal ? 1 : 2)
     assert.deepEqual(notices, [{copyReadonly: true, terminal}])
   }
+})
+
+test('native return menu action requires an owned copy, prior source context, current window and explicit confirmation', async () => {
+  let current = true, confirmed = 0
+  const options = { owned: {copyReadonly: true}, canReturnToSource: true,
+    isCurrent: () => current, confirm: async () => { confirmed++; return true } }
+  assert.equal(await requestReturnFromStoppedCopy({...options, owned: {copyReadonly: false}}), undefined)
+  assert.equal(await requestReturnFromStoppedCopy({...options, canReturnToSource: false}), undefined)
+  current = false
+  assert.equal(await requestReturnFromStoppedCopy(options), undefined)
+  assert.equal(confirmed, 0)
+  current = true
+  assert.equal(await requestReturnFromStoppedCopy({...options, confirm: async () => false}), undefined)
+  assert.equal(await requestReturnFromStoppedCopy({...options, confirm: async () => { current = false; return true }}), undefined)
+  current = true
+  assert.equal(await requestReturnFromStoppedCopy(options), 'return-to-source')
+  assert.equal(confirmed, 1)
+})
+
+test('return from a copy uses only its actually preceding local site, never the copied site ID', async () => {
+  const digest = 'c'.repeat(64)
+  const copy = 'copy:' + digest
+  const events = []
+  let launches = 0
+  await runCatalogSiteWindows({
+    isStopping: () => false,
+    launch: async (request, context) => {
+      events.push(['launch', request])
+      launches++
+      if (request === a) assert.deepEqual(context, {returnOriginBinding: '0'.repeat(64)})
+      else assert.equal(context, undefined)
+      if (request === copy) return {siteId: b, siteChoices: [b], copyReadonly: true,
+        close: async () => events.push(['close-copy', b])}
+      assert.ok(request === undefined || request === a)
+      return {siteId: a, siteChoices: [a], copyReadonly: false, copyReaderScope: {digest, originBinding: "0".repeat(64)},
+        close: async () => events.push(['close-source', a])}
+    },
+    present: async (owned, context) => {
+      events.push(['window', owned.siteId, context?.canReturnToSource === true])
+      if (owned.copyReadonly) return 'return-to-source'
+      return launches === 1 ? copy : undefined
+    },
+  })
+  assert.deepEqual(events, [['launch', undefined], ['window', a, false], ['close-source', a],
+    ['launch', copy], ['window', b, true], ['close-copy', b],
+    ['launch', a], ['window', a, false], ['close-source', a]])
+})
+
+test('direct copy or ordinary window cannot fabricate return authority without preceding local copy selection', async () => {
+  for (const copyReadonly of [true, false]) {
+    let launches = 0
+    await assert.rejects(runCatalogSiteWindows({
+      isStopping: () => false,
+      launch: async () => { launches++; return {siteId: a, siteChoices: [a], copyReadonly, close: async () => {}} },
+      present: async (_owned, context) => {
+        assert.equal(context, undefined)
+        return 'return-to-source'
+      },
+    }), /Unapproved/)
+    assert.equal(launches, 1)
+  }
+})
+
+test('copy return never launches source after terminal abnormal close; plain copy window exit also does not reopen', async () => {
+  for (const abnormal of [false, true]) {
+    let launches = 0
+    const notices = []
+    const digest = 'e'.repeat(64)
+    const run = runCatalogSiteWindows({
+      isStopping: () => false,
+      launch: async () => {
+        launches++
+        return launches === 1 ? {siteId: a, siteChoices: [a], copyReadonly: false,
+          copyReaderScope: {digest, originBinding: "0".repeat(64)}, close: async () => {}}
+          : {siteId: b, siteChoices: [b], copyReadonly: true, close: async () => {
+            if (abnormal) throw Object.assign(new Error('close unconfirmed'), {childExited: true})
+          }}
+      },
+      present: async owned => owned.copyReadonly ? (abnormal ? 'return-to-source' : undefined) : 'copy:' + digest,
+      onCloseUnconfirmed: async context => notices.push(context),
+    })
+    if (abnormal) await assert.rejects(run, /close unconfirmed/)
+    else await run
+    assert.equal(launches, 2)
+    assert.deepEqual(notices, abnormal ? [{copyReadonly: true, terminal: true}] : [])
+  }
+})
+
+test('failed source reopening after clean return retires candidate but never silently reopens copied site', async () => {
+  const digest = 'f'.repeat(64)
+  const events = []
+  let launches = 0
+  await assert.rejects(runCatalogSiteWindows({
+    isStopping: () => false,
+    launch: async request => {
+      events.push(['launch', request])
+      if (++launches === 3) throw Object.assign(new Error('source approval unavailable'), {childClosed: false,
+        retryClose: async () => events.push(['retired failed source candidate'])})
+      return launches === 1 ? {siteId: a, siteChoices: [a], copyReadonly: false,
+        copyReaderScope: {digest, originBinding: "0".repeat(64)}, close: async () => events.push(['closed source'])}
+        : {siteId: b, siteChoices: [b], copyReadonly: true, close: async () => events.push(['closed copy'])}
+    },
+    present: async owned => owned.copyReadonly ? 'return-to-source' : 'copy:' + digest,
+    onCloseUnconfirmed: async () => assert.fail('candidate exact exit observed'),
+    onReturnUnavailable: async () => events.push(['return failed notice']),
+  }), /source approval unavailable/)
+  assert.deepEqual(events, [['launch', undefined], ['closed source'], ['launch', 'copy:' + digest],
+    ['closed copy'], ['launch', a], ['retired failed source candidate'], ['return failed notice']])
 })

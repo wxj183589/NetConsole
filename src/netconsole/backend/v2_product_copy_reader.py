@@ -11,6 +11,7 @@ from netconsole.repositories.v2_integer_site_copy_read import (
     TrustedStoppedSiteCopyEnrollment, _MAX_MANIFEST_BYTES, _manifest,
 )
 from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
+from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt
 
 _RECEIPT = "catalog-copy-reader.json"
 _MANIFEST = "catalog-copy-reader-manifest.json"
@@ -70,4 +71,23 @@ def copy_reader_binding(enrollment: TrustedStoppedSiteCopyEnrollment) -> str:
     }, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
 
 
-__all__ = ["hold_approved_product_copy_reader", "copy_reader_binding"]
+def copy_origin_binding(receipt: ApprovedCatalogReceipt) -> str:
+    """Opaque comparison of the already approved original local READY scope.
+
+    This is not a grant, only the expectation a later independently read
+    receipt must match. No path or data identity is inferred from the copy.
+    """
+    if type(receipt) is not ApprovedCatalogReceipt:
+        raise ValueError("copy return requires its actual approved local receipt")
+    return sha256(json.dumps({
+        "kind": "v2-copy-origin", "root": str(receipt.root),
+        "root_volume_id": receipt.root_volume_id, "root_file_id": receipt.root_file_id,
+        "site_id": str(receipt.site_id), "site_schema": receipt.site_schema,
+        "static_snapshot_sha256": receipt.static_snapshot_sha256,
+        "ready_marker_sha256": receipt.ready_marker_sha256,
+        "primary_site_id": receipt.primary_site_id,
+        "primary_ready_marker_sha256": receipt.primary_ready_marker_sha256,
+    }, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+
+
+__all__ = ["hold_approved_product_copy_reader", "copy_reader_binding", "copy_origin_binding"]

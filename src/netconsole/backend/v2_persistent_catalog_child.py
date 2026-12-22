@@ -25,7 +25,7 @@ from netconsole.application.rail_transit.v2_trackside_ap_export import publish_t
 from netconsole.backend.v2_persistent_catalog import open_v2_persistent_catalog
 from netconsole.backend.v2_product_closed_site_copy import copy_closed_product_site, preview_stopped_product_copy
 from netconsole.backend.v2_persistent_copy_catalog import serve_stopped_copy_from_parent
-from netconsole.backend.v2_product_copy_reader import copy_reader_binding, hold_approved_product_copy_reader
+from netconsole.backend.v2_product_copy_reader import copy_origin_binding, copy_reader_binding, hold_approved_product_copy_reader
 from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider
 from netconsole.backend.v2_product_fit_ap_credentials import PendingFitApCredential, PendingSwitchLldpCredential, PrivateFitApCredential
 from netconsole.backend.v2_product_fit_ap_optical_approval import _hold_native_grant
@@ -230,7 +230,9 @@ def serve_from_parent(
                     wire.clear()
                 del wire
         if (
-            type(request) is not dict or request.keys() not in (_DIRECT_FIELDS, _FIXED_FIELDS, _FIXED_FIELDS | {"requested_site_id"}, _FIXED_FIELDS | {"copy_reader_digest"})
+            type(request) is not dict or request.keys() not in (_DIRECT_FIELDS, _FIXED_FIELDS, _FIXED_FIELDS | {"requested_site_id"},
+                                                     _FIXED_FIELDS | {"copy_reader_digest"},
+                                                     _FIXED_FIELDS | {"requested_site_id", "return_origin_binding"})
             or type(request["schema"]) is not int or request["schema"] != 1
             or request["profile"] != _PROFILE
         ):
@@ -306,6 +308,15 @@ def serve_from_parent(
             receipt = read_approved_catalog_receipt(
                 location, expected_site_id=site_id, expected_site_schema=_SCHEMA_VERSION,
             )
+        if "return_origin_binding" in request:
+            # Fresh normal receipt selection is mandatory; the opaque prior
+            # comparison is not an authorization and cannot select any root.
+            if (
+                product_approval_provider is None or not is_fixed or private_credential is not None
+                or not _hex(request["return_origin_binding"], 64)
+                or request["return_origin_binding"] != copy_origin_binding(receipt)
+            ):
+                raise PermissionError("original local READY scope changed during copy return")
         enrollment = TrustedV2CatalogEnrollment(
             receipt.root, receipt.site_id, receipt.ready_marker_sha256,
             receipt.root_volume_id, receipt.root_file_id, receipt.static_snapshot_sha256,
@@ -444,6 +455,7 @@ def serve_from_parent(
                                 copy_reader_scope = {
                                     "digest": copy_reader_binding(copy_enrollment),
                                     "site_id": str(copy_enrollment.site_id), "directory": str(directory),
+                                    "origin_binding": copy_origin_binding(receipt),
                                 }
                     except (OSError, ValueError, RuntimeError, TypeError):
                         pass

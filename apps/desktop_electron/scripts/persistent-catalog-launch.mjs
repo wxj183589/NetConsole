@@ -266,7 +266,7 @@ export function createCatalogChildShutdown(child, { confirmedClosed, timeoutMs =
   }
 }
 
-export async function launchApprovedCatalog(approved, { timeoutMs = 6000, requestedSiteId, copyReaderDigest, surface = 'catalog' } = {}) {
+export async function launchApprovedCatalog(approved, { timeoutMs = 6000, requestedSiteId, copyReaderDigest, returnOriginBinding, surface = 'catalog' } = {}) {
   const validated = validateCatalogApproval(approved)
   const fixedSelection = Object.prototype.hasOwnProperty.call(validated, 'operatorDirectory')
   const packagedSelection = Object.prototype.hasOwnProperty.call(validated, 'backendExecutable')
@@ -280,6 +280,10 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     surface !== 'product' || !fixedSelection || requestedSiteId !== undefined
     || typeof copyReaderDigest !== 'string' || !/^[0-9a-f]{64}$/.test(copyReaderDigest)
   )) throw new Error('Unapproved stopped-copy reader selection')
+  if (returnOriginBinding !== undefined && (
+    surface !== 'product' || !fixedSelection || requestedSiteId === undefined || copyReaderDigest !== undefined
+    || typeof returnOriginBinding !== 'string' || !/^[0-9a-f]{64}$/.test(returnOriginBinding)
+  )) throw new Error('Unapproved copy return selection')
   const copyReadonly = copyReaderDigest !== undefined
   let copyReaderScope
   let siteChoices = []
@@ -298,6 +302,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     operator_directory: validated.operatorDirectory,
     ...(requestedSiteId === undefined ? {} : { requested_site_id: wireId(requestedSiteId) }),
     ...(copyReadonly ? { copy_reader_digest: copyReaderDigest } : {}),
+    ...(returnOriginBinding === undefined ? {} : { return_origin_binding: returnOriginBinding }),
   } : {
     control_directory: validated.controlDirectory, control_volume_id: validated.controlVolumeId,
     control_file_id: validated.controlFileId,
@@ -472,12 +477,14 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             siteChoices = choices
             if (msg.copy_reader_scope !== undefined) {
               const candidate = msg.copy_reader_scope
-              if (surface !== 'product' || !candidate || Object.keys(candidate).sort().join(',') !== 'digest,directory,site_id'
+              if (surface !== 'product' || !candidate || Object.keys(candidate).sort().join(',') !== 'digest,directory,origin_binding,site_id'
                   || typeof candidate.digest !== 'string' || !/^[0-9a-f]{64}$/.test(candidate.digest)
+                  || typeof candidate.origin_binding !== 'string' || !/^[0-9a-f]{64}$/.test(candidate.origin_binding)
                   || !canonicalSite(candidate.site_id) || typeof candidate.directory !== 'string'
                   || !isAbsolute(candidate.directory) || candidate.directory.includes('\0')
                   || candidate.directory.length > 2048) throw new Error('Invalid independently approved copy reader')
-              copyReaderScope = Object.freeze({ digest: candidate.digest, siteId: candidate.site_id, directory: candidate.directory })
+              copyReaderScope = Object.freeze({ digest: candidate.digest, siteId: candidate.site_id, directory: candidate.directory,
+                originBinding: candidate.origin_binding })
             }
             if (msg.export_directory !== undefined) {
               if (typeof msg.export_directory !== 'string' || !isAbsolute(msg.export_directory)
