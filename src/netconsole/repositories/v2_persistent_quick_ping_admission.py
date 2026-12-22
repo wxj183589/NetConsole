@@ -64,6 +64,18 @@ def _current_target_address(site: _ReadOnlySite, request: QuickPingAdmission) ->
         return row[0] if row else None
 
 
+def _unused_quick_ping_admission(site: _ReadOnlySite, request: QuickPingAdmission) -> bool:
+    """Preview an explicit ID under held read pins; only admission consumes it."""
+    if not site.active() or site.site_id != request.site_id:
+        raise ValueError("Quick Ping admission preview is not scoped to this site")
+    with closing(site._open("tasks")) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        _verify_formal_quick_ping_schema(db, "tasks")
+        return db.execute(
+            "SELECT 1 FROM quick_ping_admissions WHERE admission_id=?", (request.admission_id,),
+        ).fetchone() is None
+
+
 @contextmanager
 def _admission_transaction(site: _ReadOnlySite) -> Iterator[sqlite3.Connection]:
     """Private SQL boundary. The caller owns native root/Static/Tasks/guard pins."""
