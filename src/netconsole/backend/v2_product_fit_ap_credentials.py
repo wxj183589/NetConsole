@@ -7,6 +7,8 @@ protected optical grant and exact current Static lease remain mandatory.
 from dataclasses import dataclass, field
 
 from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCredential
+from netconsole.application.rail_transit.v2_ac_resource_host_session import HostAcResourceSshCredential
+from netconsole.application.rail_transit.v2_persistent_ac_resources import ApprovedAcResourceSlot
 from netconsole.application.rail_transit.v2_persistent_fit_ap import TrustedFitApTargetApproval
 from netconsole.application.rail_transit.v2_persistent_switch_lldp import ApprovedSwitchLldpSlot
 from netconsole.application.rail_transit.v2_switch_host_session import HostSwitchSshCredential
@@ -139,3 +141,13 @@ class PendingSwitchLldpCredential(_PendingCollectorCredential):
             "source_id": str(r.source_id), "generation_id": str(r.generation_id),
             "local_device_id": str(r.local_device_id),
         }, HostSwitchSshCredential)
+
+
+class PendingAcResourceCredential(_PendingCollectorCredential):
+    def __init__(self, launch_id: str, slot: ApprovedAcResourceSlot):
+        capture = slot.capture
+        super().__init__(slot, {
+            "launch_id": launch_id, "site_id": str(capture.site_id), "ac_id": str(capture.ac_id),
+            "address_id": str(capture.address_id), "role": capture.role, "address": capture.approved_address,
+            "source_id": str(capture.source_id), "generation_id": str(capture.generation_id),
+        }, HostAcResourceSshCredential)
