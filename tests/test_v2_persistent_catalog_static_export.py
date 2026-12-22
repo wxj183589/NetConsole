@@ -99,3 +99,23 @@ def test_static_http_bytes_import_into_a_separate_fresh_v2_site(synthetic_catalo
     with pytest.raises(FileExistsError):
         initialize_integer_site_from_snapshot(destination, _SITE, response.content)
     assert copy.export_static_snapshot(include_site_profile=True) == response.content
+
+
+def test_static_http_export_roundtrips_collection_config_into_a_fresh_v2_site(synthetic_catalog_scope):
+    source = synthetic_catalog_scope
+    source.set_syslog_settings(bind_address="127.0.0.1", port=6514, udp_enabled=False)
+
+    with service.open_v2_persistent_catalog(
+        object(), session_token=_TOKEN, launch_id=_LAUNCH,
+    ) as app, TestClient(app) as client:
+        response = client.get(
+            "/api/v2/integer/static-snapshot", params={"site_id": str(_SITE)}, headers=_HEADERS,
+        )
+        assert response.status_code == 200
+        assert response.json()["schema"] == 4
+
+    destination = source.root.with_name("round-trip-collection-config")
+    destination.mkdir()
+    copy = initialize_integer_site_from_snapshot(destination, _SITE, response.content)
+    assert copy.read_syslog_settings() == source.read_syslog_settings()
+    assert copy.export_static_snapshot(include_collection_config=True) == response.content

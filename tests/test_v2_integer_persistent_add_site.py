@@ -332,6 +332,77 @@ def test_operator_static_import_protects_input_and_primary(prepared, tmp_path, m
     assert calls == ["open", "acl"] * 4
 
 
+def test_operator_static_import_accepts_schema4_collection_config(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    snapshot = json.dumps({
+        "kind": "netconsole-v2-static-snapshot", "schema": 4, "site_id": 2,
+        "records": {
+            "organizations": [{"org_id": 1, "parent_org_id": None, "kind": "line", "name": "TEST line"}],
+            "devices": [], "management_addresses": [], "ports": [], "fit_ap_ac": [],
+            "rail_segments": [], "fit_ap_segments": [], "vehicles": [],
+            "site_profile": [{"site_id": 2, "display_name": "TEST site", "line_org_id": 1}],
+            "syslog_settings": [{
+                "site_id": 2, "bind_address": "127.0.0.1", "port": 6514,
+                "tcp_enabled": True, "udp_enabled": False,
+            }],
+        },
+    }, sort_keys=True, separators=(",", ":")).encode()
+    inbox = tmp_path / "inbox"
+    inbox.mkdir()
+    (inbox / "Static.json").write_bytes(snapshot)
+    data_root = tmp_path / "data"
+    data_root.mkdir()
+    volume, file_id = "1234567890abcdef", "00112233445566778899aabbccddeeff"
+    primary = bootstrap.IntegerPersistentBootstrapPin("0123456789abcdef", file_id, 1, "a" * 64)
+    candidate = bootstrap.IntegerPersistentBootstrapPin(
+        primary.root_volume_id, primary.root_file_id, 2, hashlib.sha256(snapshot).hexdigest(),
+    )
+    approval = bootstrap.IntegerPersistentAddSitePin(primary, candidate, "b" * 64)
+
+    class InboxFile:
+        @staticmethod
+        def open_checked(path, _held, **permissions):
+            assert permissions == {"directory": False, "read_control": True, "snapshot_reader": True}
+            return path, SimpleNamespace(volume=int(volume, 16))
+
+        @staticmethod
+        def snapshot_length(path, limit):
+            return min(path.stat().st_size, limit)
+
+        @staticmethod
+        def read_snapshot(path, length):
+            data = path.read_bytes()
+            assert len(data) == length
+            return data
+
+    @contextmanager
+    def hold_inbox(path):
+        yield SimpleNamespace(
+            canonical_root=path, volume_id=volume, file_id=file_id, api=InboxFile(),
+            acl=SimpleNamespace(check=lambda *_a, **_k: None),
+        )
+
+    captured = []
+
+    class FakeAddSiteOperator:
+        def __init__(self, root, pin, raw):
+            captured.append((root, pin, raw))
+
+        def construct(self):
+            return "imported"
+
+    monkeypatch.setattr(static_import, "pin_operator_private_windows_profile", hold_inbox)
+    monkeypatch.setattr(static_import.IntegerPersistentBootstrapOperator, "_reject_test_promotion", staticmethod(lambda: None))
+    monkeypatch.setattr(static_import, "IntegerPersistentAddSiteOperator", FakeAddSiteOperator)
+
+    assert static_import.import_approved_static_snapshot(
+        data_root, approval, inbox=inbox, inbox_volume_id=volume, inbox_file_id=file_id, filename="Static.json",
+    ) == "imported"
+    assert captured == [(data_root, approval, snapshot)]
+
+
 def test_owner_pipe_imports_only_after_explicit_request(prepared, tmp_path, monkeypatch):
     from io import StringIO
     from threading import Event, Thread

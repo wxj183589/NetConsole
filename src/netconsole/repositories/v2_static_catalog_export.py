@@ -1,4 +1,4 @@
-"""Read-only schema-3 Static export from an already authorized Catalog scope."""
+"""Read-only schema-3/4 Static export from an already authorized Catalog scope."""
 
 from __future__ import annotations
 
@@ -11,6 +11,7 @@ from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
 from netconsole.repositories.v2_integer_catalog import CatalogReadScope
 from netconsole.repositories.v2_integer_foundation import (
+    _STATIC_COLLECTION_PROJECTIONS,
     _STATIC_EXPORT_BYTES,
     _STATIC_EXPORT_LIMIT,
     _STATIC_EXPORT_PROJECTIONS,
@@ -20,13 +21,13 @@ from netconsole.repositories.v2_integer_foundation import (
 )
 
 
-# The schema-3 projections contain at most one 255-character text field
+# The schema-3/4 projections contain at most one 255-character text field
 # plus small enums and IDs per row. Leave room for UTF-8 and SQLite overhead.
 _MAX_STATIC_ROW_BYTES = 8 * 1024
 
 
 def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
-    """Produce the complete schema-3 Static payload without writing to scope.
+    """Produce the complete schema-3/4 Static payload without writing to scope.
 
     The caller must supply an active result of ``open_pinned_catalog_scope``;
     this seam does not discover, enroll, or select a site. Raw, Facts, Tasks,
@@ -70,7 +71,13 @@ def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
                 "SELECT site_id,domain,version FROM site_meta LIMIT 2"
             ).fetchall() != [(requested_site_id, "static", _SCHEMA_VERSION)]:
                 raise ValueError("Static export scope has an unexpected site identity")
-            projections = _STATIC_EXPORT_PROJECTIONS + _STATIC_RAIL_PROJECTIONS + _STATIC_SITE_PROJECTIONS
+            include_collection_config = connection.execute(
+                "SELECT 1 FROM syslog_settings WHERE site_id=? LIMIT 1", (requested_site_id,)
+            ).fetchone() is not None
+            projections = (
+                _STATIC_EXPORT_PROJECTIONS + _STATIC_RAIL_PROJECTIONS + _STATIC_SITE_PROJECTIONS
+                + (_STATIC_COLLECTION_PROJECTIONS if include_collection_config else ())
+            )
             for table_index, (table, columns, integer_ids) in enumerate(sorted(projections)):
                 if table_index:
                     append(b",")
@@ -91,6 +98,9 @@ def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
                             item[columns[index]] = encode_id(row[index])
                     if table == "devices":
                         item["retired"] = bool(item["retired"])
+                    if table == "syslog_settings":
+                        for key in ("tcp_enabled", "udp_enabled"):
+                            item[key] = bool(item[key])
                     if row_index:
                         append(b",")
                     append(canonical(item))
@@ -99,7 +109,9 @@ def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
         if exc.sqlite_errorcode == sqlite3.SQLITE_TOOBIG:
             raise ValueError("Static snapshot exceeds its byte limit") from exc
         raise
-    append(b'},"schema":3,"site_id":')
+    append(b'},"schema":')
+    append(str(4 if include_collection_config else 3).encode("ascii"))
+    append(b',"site_id":')
     append(canonical(encode_id(requested_site_id)))
     append(b"}")
     raw = output.getvalue()
