@@ -12,6 +12,7 @@ import { applySystemAppearance, publishSystemAppearanceChange } from '../../sett
 import { useConfirm } from '../../components/feedback/useConfirm'
 import { OPTICAL_ALARM_THRESHOLD_CHANGED } from '../../types/systemSettings'
 import type { RawCaptureSnapshot, SystemSettingsSnapshot, SystemSettingsValues } from '../../types/systemSettings'
+import { isV2ProductMode } from '../../router/v2ProductGuard'
 import SiteSSHRelayPanel from './SiteSSHRelayPanel.vue'
 import DailyRestartPanel from './DailyRestartPanel.vue'
 
@@ -25,6 +26,7 @@ const emptyValues: SystemSettingsValues = {
 const { confirm } = useConfirm()
 const route = useRoute()
 const router = useRouter()
+const v2Product = isV2ProductMode()
 const snapshot = ref<SystemSettingsSnapshot | null>(null)
 const baseline = ref<SystemSettingsValues | null>(null)
 const form = reactive<SystemSettingsValues>(cloneValues(emptyValues))
@@ -73,9 +75,11 @@ watch(() => anyDirty.value || saving.value || restartSettingsDirty.value,
   value => window.netconsoleDesktop?.reportUnsavedSystemSettings?.(value), { flush: 'sync' })
 onMounted(() => {
   window.addEventListener('beforeunload', beforeUnload)
-  void load()
+  if (!v2Product) {
+    void load()
+    void loadRawCapture()
+  }
   void loadCloseToTrayState()
-  void loadRawCapture()
   removeCloseToTrayListener = window.netconsoleDesktop?.onCloseToTrayChanged?.((state) => {
     closeToTrayEnabled.value = state.enabled
     closeToTrayAvailable.value = state.available
@@ -97,6 +101,7 @@ onBeforeRouteLeave(async () => {
 })
 
 async function load(): Promise<void> {
+  if (v2Product) return
   loading.value = true; error.value = ''
   try {
     try { acceptSnapshot(await getSystemSettings()) }
@@ -158,6 +163,7 @@ async function updateCloseToTray(value: boolean): Promise<void> {
 }
 
 async function save(): Promise<void> {
+  if (v2Product) return
   if (!snapshot.value || !anyDirty.value || opticalError.value) return
   saving.value = true; error.value = ''
   try {
@@ -179,6 +185,7 @@ async function save(): Promise<void> {
 }
 
 async function reload(): Promise<void> {
+  if (v2Product) return
   loading.value = true; error.value = ''
   try {
     try { acceptSnapshot(await reloadSystemSettings()); ElMessage.success('系统设置已重载') }
@@ -231,7 +238,7 @@ function message(cause: unknown, fallback: string): string { return cause instan
   <section class="settings-page" v-loading="loading">
     <header class="settings-toolbar">
       <div><h1>{{ t('settings.title', '系统设置') }}</h1></div>
-      <div class="settings-actions">
+      <div v-if="!v2Product" class="settings-actions">
         <el-tag v-if="anyDirty" type="warning">{{ t('settings.unsaved', '未保存修改') }}</el-tag>
         <el-button data-testid="cancel" :disabled="!anyDirty" @click="cancelChanges">{{ t('settings.cancel', '取消修改') }}</el-button>
         <el-dropdown trigger="click">
@@ -247,6 +254,7 @@ function message(cause: unknown, fallback: string): string { return cause instan
     </header>
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
 
+    <template v-if="!v2Product">
     <section class="settings-band"><h2>{{ t('settings.appearance', '外观') }}</h2>
       <el-form class="settings-grid" label-position="top">
         <el-form-item label="主题"><el-select v-model="form.theme" data-testid="theme" @change="previewAppearance"><el-option label="浅色" value="light"/><el-option label="深色" value="dark"/><el-option label="跟随系统" value="auto"/></el-select></el-form-item>
@@ -254,6 +262,7 @@ function message(cause: unknown, fallback: string): string { return cause instan
         <el-form-item label="主题色"><div class="color-control"><span class="color-swatch" :style="{ background: form.theme_color }"></span><code>{{ form.theme_color }}</code><el-button data-testid="select-color" @click="selectColor">原生选择</el-button></div></el-form-item>
       </el-form>
     </section>
+    </template>
 
     <section class="settings-band"><h2>桌面外壳</h2>
       <div class="desktop-shell-setting">
@@ -282,6 +291,12 @@ function message(cause: unknown, fallback: string): string { return cause instan
       />
     </section>
 
+    <section v-if="v2Product" class="settings-band" data-testid="v2-settings-unavailable">
+      <h2>其他设置</h2>
+      <p class="settings-help">当前版本仅开放已接通的桌面行为设置；其他设置项暂不可用，未调用旧设置接口。</p>
+    </section>
+
+    <template v-if="!v2Product">
     <section class="settings-band">
       <h2>{{ t('settings.optical.title', '光衰告警') }}</h2>
       <el-form class="settings-grid" label-position="top">
@@ -352,6 +367,7 @@ function message(cause: unknown, fallback: string): string { return cause instan
     </section>
 
     <SiteSSHRelayPanel />
+    </template>
 
 
   </section>

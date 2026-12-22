@@ -1,0 +1,99 @@
+// @vitest-environment happy-dom
+
+import { defineComponent } from 'vue'
+import { flushPromises, mount } from '@vue/test-utils'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+
+const scope = { siteId: '41', launchId: 'a'.repeat(32) }
+const mocks = vi.hoisted(() => ({
+  getRuntimeConfig: vi.fn(),
+  getIntegerUnattendedTasks: vi.fn(),
+  stopIntegerUnattended: vi.fn(),
+  apiRequest: vi.fn(),
+  confirm: vi.fn(),
+}))
+
+vi.mock('../../router/v2ProductGuard', () => ({ isV2ProductMode: () => true }))
+vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: mocks.getRuntimeConfig }))
+vi.mock('../../api/v2IntegerUnattended', () => ({
+  getIntegerUnattendedTasks: mocks.getIntegerUnattendedTasks,
+  stopIntegerUnattended: mocks.stopIntegerUnattended,
+}))
+vi.mock('../../api/client', () => ({
+  apiRequest: mocks.apiRequest,
+  apiErrorDetail: () => ({ message: '' }),
+}))
+vi.mock('../../components/feedback/useConfirm', () => ({ useConfirm: () => ({ confirm: mocks.confirm }) }))
+vi.mock('../../components/NcStatusTag.vue', () => ({ default: { props: ['status', 'label'], template: '<span>{{ label }}</span>' } }))
+vi.mock('../../features', () => ({ isFeatureEnabled: () => true }))
+vi.mock('../../task-center/components/TaskDetailDrawer.vue', () => ({ default: { template: '<div />' } }))
+vi.mock('vue-router', () => ({ useRoute: () => ({ query: {} }) }))
+
+import { clearSiteContext, setActiveSiteContext, setSiteContextMode } from '../../stores/siteContext'
+import JobCenterView from './JobCenterView.vue'
+
+const ButtonStub = defineComponent({
+  props: { disabled: Boolean, loading: Boolean },
+  emits: ['click'],
+  template: '<button :disabled="disabled" @click="$emit(\'click\')"><slot /></button>',
+})
+
+function snapshot() {
+  return {
+    model: 'netconsole-v2-integer', schema_version: 1, site_id: scope.siteId, launch_id: scope.launchId,
+    state: 'OPEN', availability: 'PARTIAL', terminal_for_launch: false, aggregate_start_available: false,
+    owners: {
+      quick_ping: { configured: true, state: 'COMPLETED', drain: 'NOT_PROBED' },
+      heartbeat: { configured: true, state: 'RUNNING', drain: 'UNCONFIRMED' },
+      syslog: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
+      fit_ap_optical: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
+      switch_lldp: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
+    },
+    coverage: 'CURRENT_HOST_BOUND_ONLY',
+    quick_ping_task: {
+      status: 'READ',
+      task: { task_id: '9', session_id: '10', persisted_state: 'COMPLETED', fact_evidence: 'VERIFIED', verified_facts: 3 },
+    },
+    other_runs: [{ owner: 'heartbeat', identity_origin: 'HOST_BOUND_RUN', run_id: '11', session_id: null, tasks_binding: 'NOT_LINKED' }],
+  }
+}
+
+describe('JobCenterView V2 product integration', () => {
+  beforeEach(() => {
+    vi.clearAllMocks()
+    mocks.getRuntimeConfig.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: scope })
+    mocks.getIntegerUnattendedTasks.mockResolvedValue(snapshot())
+    mocks.stopIntegerUnattended.mockResolvedValue({ ...snapshot(), state: 'DRAIN_PENDING', terminal_for_launch: true })
+    mocks.confirm.mockResolvedValue(true)
+    setSiteContextMode('v2-product')
+    setActiveSiteContext({ site_id: scope.siteId, display_name: 'V2 局点', revision: scope.launchId })
+  })
+
+  afterEach(() => clearSiteContext())
+
+  it('uses the mature layout with real host-bound task evidence and no legacy task API', async () => {
+    const wrapper = mount(JobCenterView, { global: { stubs: { 'el-button': ButtonStub, 'el-alert': true, 'el-skeleton': true } } })
+    await flushPromises()
+
+    expect(mocks.getIntegerUnattendedTasks).toHaveBeenCalledWith(scope)
+    expect(mocks.apiRequest).not.toHaveBeenCalled()
+    expect(wrapper.find('[data-testid="v2-job-metrics"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('Quick Ping')
+    expect(wrapper.text()).toContain('结果已验证')
+    expect(wrapper.text()).toContain('Heartbeat')
+    expect(wrapper.text()).not.toContain(scope.launchId)
+    wrapper.unmount()
+  })
+
+  it('stops through the trusted V2 drain contract without falling back to legacy tasks', async () => {
+    const wrapper = mount(JobCenterView, { global: { stubs: { 'el-button': ButtonStub, 'el-alert': true, 'el-skeleton': true } } })
+    await flushPromises()
+
+    await wrapper.get('[data-testid="v2-task-stop"]').trigger('click')
+    await flushPromises()
+
+    expect(mocks.stopIntegerUnattended).toHaveBeenCalledWith(scope)
+    expect(mocks.apiRequest).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+})

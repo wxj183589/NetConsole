@@ -10,20 +10,27 @@ import NcMultiValueFilter from '../../components/table/NcMultiValueFilter.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
 import TaskDetailDrawer from '../../task-center/components/TaskDetailDrawer.vue'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
-import { apiRequest } from '../../api/client'
+import { apiErrorDetail, apiRequest } from '../../api/client'
 import { usePageQuery } from '../../composables/usePageQuery'
 import type { TaskItem, TaskSummary } from '../../types/task'
 import { taskStatusLabel } from '../../utils/taskStatus'
 import { formatTaskDateTime } from '../../utils/dateTime'
 import { cancelDeviceTaskSchedule, deviceMaintenanceTask, listDeviceTaskSchedules, deviceTaskLabels, type DeviceTaskKind, type DeviceTaskSchedule } from '../../api/deviceOperations'
+import { getIntegerUnattendedTasks, stopIntegerUnattended, type IntegerUnattendedTasks, type UnattendedOwner } from '../../api/v2IntegerUnattended'
 import { isFeatureEnabled } from '../../features'
 import { t } from '../../i18n/runtime'
+import { isV2ProductMode } from '../../router/v2ProductGuard'
+import { getRuntimeConfig } from '../../platform/runtime'
+import { useConfirm } from '../../components/feedback/useConfirm'
 
 const DeviceTaskCreateDialog = defineAsyncComponent(() => import('./DeviceTaskCreateDialog.vue'))
 const DeviceTaskResultDialog = defineAsyncComponent(() => import('./DeviceTaskResultDialog.vue'))
 
 const route = useRoute()
 const props = defineProps<{ initialKind?: DeviceTaskKind }>()
+const v2Product = isV2ProductMode()
+const v2Scope = getRuntimeConfig().integerPersistentReadOnly
+const { confirm } = useConfirm()
 const selectedStatuses = ref<string[]>([])
 const selectedModules = ref<string[]>([])
 const taskStatusOptions = ['running', 'queued', 'success', 'partial', 'active', 'completed', 'failed', 'stopped', 'aborted', 'warning', 'attention']
@@ -84,6 +91,57 @@ let pollingTimer: ReturnType<typeof setInterval> | undefined
 let searchTimer: ReturnType<typeof setTimeout> | undefined
 let pageActive = false
 let pendingTaskId = ''
+const v2Snapshot = ref<IntegerUnattendedTasks>()
+const v2Loading = ref(false)
+const v2Stopping = ref(false)
+const v2Error = ref('')
+let v2PollingTimer: ReturnType<typeof setInterval> | undefined
+let v2RequestVersion = 0
+
+const v2StateLabels: Record<IntegerUnattendedTasks['state'], string> = {
+  EMPTY: '无活动采集', OPEN: '有活动采集', DRAIN_PENDING: '正在停止', DRAINED: '已停止', DRAIN_FAILED: '停止未确认',
+}
+const v2OwnerLabels: Record<UnattendedOwner, string> = {
+  quick_ping: 'Quick Ping', heartbeat: 'Heartbeat', syslog: 'Syslog', fit_ap_optical: '光衰', switch_lldp: '交换机邻居',
+}
+const v2OwnerStateLabels: Record<string, string> = {
+  NOT_CONFIGURED: '未配置', NOT_STARTED: '未启动', ATTEMPTED: '已请求', OWNED: '已接管', BUSY: '运行中', UNKNOWN: '未知',
+  READY: '就绪', RUNNING: '运行中', PARTIAL: '部分可用', STOPPED: '已停止', UNAVAILABLE: '不可用', COMPLETED: '已完成', FAILED: '失败',
+  DRAIN_UNCONFIRMED: '停止未确认',
+}
+const v2AggregateStatus = computed(() => {
+  const state = v2Snapshot.value?.state
+  return state ? ({ EMPTY: 'UNKNOWN', OPEN: 'RUNNING', DRAIN_PENDING: 'STOPPING', DRAINED: 'STOPPED', DRAIN_FAILED: 'FAILED' } as const)[state] : 'UNKNOWN'
+})
+const v2Task = computed(() => v2Snapshot.value?.quick_ping_task.task ?? null)
+const v2TaskStatus = computed(() => {
+  const task = v2Task.value
+  if (!task) return 'UNKNOWN'
+  if (task.persisted_state === 'ADMITTED') return 'QUEUED'
+  if (task.persisted_state === 'DISPATCH_CLAIMED') return 'RUNNING'
+  if (task.persisted_state === 'PREPARATION_ABANDONED') return 'FAILED'
+  return task.fact_evidence === 'VERIFIED' ? 'COMPLETED' : 'WARNING'
+})
+const v2TaskStatusLabel = computed(() => ({
+  QUEUED: '排队中', RUNNING: '运行中', COMPLETED: '已完成', FAILED: '失败', WARNING: '未确认', UNKNOWN: '无可展示任务',
+} as const)[v2TaskStatus.value] || '未知')
+const v2TaskEvidenceLabel = computed(() => {
+  if (!v2Task.value) return ''
+  if (v2Task.value.fact_evidence === 'VERIFIED') return '结果已验证'
+  if (v2Task.value.fact_evidence === 'UNCONFIRMED') return '结果未确认'
+  return '尚未完成'
+})
+const v2CanStop = computed(() => Boolean(v2Snapshot.value && v2Snapshot.value.state !== 'EMPTY' && v2Snapshot.value.state !== 'DRAINED' && !v2Stopping.value))
+const v2OwnerRows = computed(() => {
+  if (!v2Snapshot.value) return []
+  return (Object.keys(v2OwnerLabels) as UnattendedOwner[]).map(owner => ({
+    owner,
+    label: v2OwnerLabels[owner],
+    state: v2Snapshot.value!.owners[owner].state,
+    text: v2OwnerStateLabels[v2Snapshot.value!.owners[owner].state] || '未知',
+    drain: v2Snapshot.value!.owners[owner].drain,
+  }))
+})
 
 const columns: NcTableColumn<TaskItem>[] = [
   { key: 'selection', label: '', type: 'selection', fixed: 'left', hideable: false },
@@ -152,6 +210,11 @@ function activatePage(): void {
 
 function startPolling(): void {
   if (!pageActive || pollingTimer !== undefined || document.hidden) return
+  if (v2Product) {
+    void refreshV2Tasks()
+    v2PollingTimer = setInterval(() => { void refreshV2Tasks() }, 5000)
+    return
+  }
   void refreshTasks()
   pollingTimer = setInterval(() => {
     if (!loading.value && !searchTimer) void refreshTasks()
@@ -161,12 +224,69 @@ function startPolling(): void {
 function stopPolling(): void {
   clearInterval(pollingTimer)
   pollingTimer = undefined
+  clearInterval(v2PollingTimer)
+  v2PollingTimer = undefined
+  v2RequestVersion += 1
   clearTimeout(searchTimer)
   searchTimer = undefined
   taskQuery.cancel()
 }
 
+function v2ScopeReady(): boolean {
+  if (!v2Scope) {
+    v2Error.value = '当前版本未提供可用的任务范围，任务中心暂不可用。'
+    return false
+  }
+  if (siteContextState.value !== 'ready' || String(activeSiteContext.value?.siteId || '') !== String(v2Scope.siteId)) {
+    v2Error.value = '当前局点与桌面授权范围不一致，任务中心暂不可用。'
+    return false
+  }
+  return true
+}
+
+async function refreshV2Tasks(): Promise<void> {
+  if (!v2Product || v2Loading.value || !v2ScopeReady()) return
+  const version = ++v2RequestVersion
+  v2Loading.value = true
+  v2Error.value = ''
+  try {
+    const next = await getIntegerUnattendedTasks(v2Scope!)
+    if (version === v2RequestVersion) v2Snapshot.value = next
+  } catch (cause) {
+    if (version === v2RequestVersion) {
+      v2Snapshot.value = undefined
+      v2Error.value = apiErrorDetail(cause).message || (cause instanceof Error ? cause.message : '任务状态读取失败。')
+    }
+  } finally {
+    if (version === v2RequestVersion) v2Loading.value = false
+  }
+}
+
+async function stopV2Tasks(): Promise<void> {
+  if (!v2Product || !v2CanStop.value || !v2ScopeReady()) return
+  if (!await confirm({
+    type: 'WARNING',
+    title: '停止当前采集',
+    message: '将停止当前已登记的采集，并等待正在运行的资源排空。是否继续？',
+    confirmText: '停止并排空',
+  })) return
+  v2Stopping.value = true
+  v2Error.value = ''
+  try {
+    const result = await stopIntegerUnattended(v2Scope!)
+    if (result.state === 'DRAIN_PENDING') ElMessage.info('停止请求已提交，正在排空。')
+    else if (result.state === 'DRAIN_FAILED') ElMessage.warning('停止请求未确认完成。')
+    else ElMessage.success('采集已停止。')
+    await refreshV2Tasks()
+  } catch (cause) {
+    v2Error.value = apiErrorDetail(cause).message || (cause instanceof Error ? cause.message : '停止采集失败。')
+  } finally {
+    v2Stopping.value = false
+  }
+}
+
 async function refreshTasks(): Promise<void> {
+  if (v2Product) return
   const site = activeSiteContext.value?.siteId
   if (!pageActive || !site || siteContextState.value !== 'ready' || invalidDates.value) return
   clearTimeout(searchTimer)
@@ -187,6 +307,12 @@ async function refreshTasks(): Promise<void> {
 }
 
 watch([() => activeSiteContext.value?.siteId, siteContextState], ([site, state], [previousSite, previousState]) => {
+  if (v2Product) {
+    v2Snapshot.value = undefined
+    v2Error.value = ''
+    if (v2PollingTimer !== undefined) void refreshV2Tasks()
+    return
+  }
   if (site && site === previousSite && (state === 'loading' || (state === 'ready' && previousState === 'loading'))) {
     if (state === 'ready') {
       if (pollingTimer !== undefined) void refreshTasks()
@@ -327,6 +453,53 @@ function residentProgressLabel(task: TaskItem): string {
   <section class="job-center">
     <el-alert v-if="taskContextError" :title="taskContextError" type="warning" :closable="false" show-icon class="context-alert" />
 
+    <template v-if="v2Product">
+      <div class="job-metrics" data-testid="v2-job-metrics">
+        <article><span>总体状态</span><strong>{{ v2Snapshot ? v2StateLabels[v2Snapshot.state] : '未读取' }}</strong></article>
+        <article class="active"><span>可用采集</span><strong>{{ v2Snapshot?.availability === 'ALL_CONFIGURED' ? '全部可用' : v2Snapshot?.availability === 'PARTIAL' ? '部分可用' : v2Snapshot?.availability === 'EMPTY' ? '暂无配置' : '未读取' }}</strong></article>
+        <article><span>任务证据</span><strong>{{ v2Task ? '已读取' : '暂无可展示任务' }}</strong></article>
+      </div>
+
+      <div class="job-workspace">
+        <aside class="job-filters" aria-label="任务范围">
+          <strong>当前授权范围</strong>
+          <p>仅显示当前桌面已授权局点的真实采集状态。</p>
+          <p>历史任务筛选、定时计划和创建设备任务尚未接通。</p>
+        </aside>
+        <div class="content-card job-table-card">
+          <div class="job-toolbar">
+            <div><h2>当前任务</h2></div>
+            <div class="job-toolbar-actions">
+              <el-button :icon="Refresh" :loading="v2Loading" data-testid="v2-task-refresh" @click="refreshV2Tasks">刷新</el-button>
+              <el-button type="danger" :loading="v2Stopping" :disabled="!v2CanStop" data-testid="v2-task-stop" @click="stopV2Tasks">停止并排空</el-button>
+            </div>
+          </div>
+          <el-alert v-if="v2Error" :title="v2Error" type="warning" :closable="false" show-icon />
+          <el-skeleton v-if="v2Loading && !v2Snapshot" class="job-error" :rows="4" aria-label="正在加载任务" />
+          <template v-else>
+            <table v-if="v2Task" class="v2-task-table">
+              <thead><tr><th>任务</th><th>状态</th><th>结果</th></tr></thead>
+              <tbody><tr>
+                <td>Quick Ping</td>
+                <td><NcStatusTag :status="v2TaskStatus" :label="v2TaskStatusLabel" /></td>
+                <td>{{ v2TaskEvidenceLabel }}</td>
+              </tr></tbody>
+            </table>
+            <p v-else class="empty-state">当前范围没有可展示的持久任务证据。</p>
+
+            <h3 class="v2-task-section-title">后台采集状态</h3>
+            <table class="v2-task-table">
+              <thead><tr><th>采集</th><th>状态</th><th>停止状态</th></tr></thead>
+              <tbody><tr v-for="row in v2OwnerRows" :key="row.owner">
+                <td>{{ row.label }}</td><td>{{ row.text }}</td><td>{{ row.drain === 'NOT_CONFIGURED' ? '—' : row.drain === 'DRAINED' ? '已排空' : '待确认' }}</td>
+              </tr></tbody>
+            </table>
+          </template>
+        </div>
+      </div>
+    </template>
+
+    <template v-else>
     <div class="job-metrics">
       <article><span>任务总数</span><strong>{{ summary?.total ?? '—' }}</strong></article>
       <article class="active"><span>运行中</span><strong>{{ summary?.running ?? '—' }}</strong></article>
@@ -423,11 +596,16 @@ function residentProgressLabel(task: TaskItem): string {
       <el-empty v-else description="暂无定时计划" />
     </el-dialog>
     <DeviceTaskResultDialog v-if="resultVisible" v-model="resultVisible" :task-id="resultTaskId" @submitted="trackSubmittedTask" />
+    </template>
   </section>
 </template>
 
 <style scoped>
 .job-center { width: 100%; min-width: 0; }
+.job-center h3.v2-task-section-title { margin: 18px 0 8px; font-size: 14px; }
+.v2-task-table { width: 100%; border-collapse: collapse; }
+.v2-task-table th, .v2-task-table td { padding: 10px 8px; border-bottom: 1px solid var(--nc-border-light); text-align: left; }
+.job-filters p { margin: 4px 0; color: var(--nc-text-secondary); font-size: 12px; }
 .job-center { position: relative; }
 .job-center :deep(.el-progress__text) { font-variant-numeric: tabular-nums; }
 .job-toolbar :is(a, button):focus-visible { outline: 2px solid var(--nc-text-active); outline-offset: 2px; }
