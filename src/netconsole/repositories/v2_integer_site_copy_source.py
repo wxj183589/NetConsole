@@ -8,7 +8,7 @@ trusted task/collector owner and is held for the whole copy operation.
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import closing, contextmanager
+from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from hashlib import sha256
 from hmac import compare_digest
@@ -106,16 +106,20 @@ class StoppedSiteCopyLifecycle:
         drain: Callable[[], bool],
         close: Callable[[], bool],
         release: Callable[[], bool],
+        writer: Callable[[str], AbstractContextManager[None]] | None = None,
     ) -> None:
         if type(source) is not TrustedStoppedSiteCopySource:
             raise ValueError("stopped site copy lifecycle requires an approved source")
         if any(not callable(callback) for callback in (stop, drain, close, release)):
             raise ValueError("stopped site copy lifecycle requires stop, drain, close and release hooks")
+        if writer is not None and not callable(writer):
+            raise ValueError("stopped site copy lifecycle requires a callable writer hook")
         self._source = source
         self._stop = stop
         self._drain = drain
         self._close = close
         self._release = release
+        self._writer = writer
         self._lock = Lock()
         self._state = "OPEN"
         self._active_writers = 0
@@ -130,7 +134,9 @@ class StoppedSiteCopyLifecycle:
                 raise RuntimeError("stopped site copy lifecycle is not accepting writers")
             self._active_writers += 1
         try:
-            yield
+            scope = nullcontext() if self._writer is None else self._writer(kind)
+            with scope:
+                yield
         finally:
             with self._lock:
                 self._active_writers -= 1
