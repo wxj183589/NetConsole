@@ -20,7 +20,8 @@ from netconsole.application.rail_transit.v2_persistent_quick_ping_runner import 
 from netconsole.repositories.v2_integer_foundation import _verify_formal_quick_ping_schema
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
 from netconsole.repositories.v2_persistent_quick_ping_admission import (
-    AdmittedQuickPing, _admit_under_held_pins, _require_claimed_raw_scope, _require_completed_facts_scope,
+    AdmittedQuickPing, _abandon_preparation_under_held_pins, _admit_under_held_pins,
+    _require_claimed_raw_scope, _require_completed_facts_scope,
 )
 from netconsole.repositories.v2_persistent_quick_ping_facts import (
     PublishedQuickPingFact, _mark_quick_ping_complete, _publish_verified_facts, _read_published_facts,
@@ -220,6 +221,27 @@ def prepare_persistent_quick_ping(approval: TrustedQuickPingPreparationApproval)
     ) as (site, _, _held, _history):
         _require_history_schema(site)
         return _admit_under_held_pins(site, scope.approved_request, approved_address=approval.approved_address)
+
+
+def abandon_persistent_quick_ping_preparation(
+    approval: TrustedQuickPingPreparationApproval, admitted: AdmittedQuickPing,
+) -> bool:
+    """Host only: abandon an exact pre-grant preparation without reusing IDs.
+
+    Call only when the host knows no execution grant was published. An unknown
+    publication outcome must remain untouched for independent reconciliation.
+    Partial Raw and all prior History are preserved, never inspected here.
+    """
+    if type(approval) is not TrustedQuickPingPreparationApproval or type(admitted) is not AdmittedQuickPing:
+        raise ValueError("explicit trusted Quick Ping preparation and admitted receipt required")
+    scope = approval.scope
+    # Abandonment depends on the original independently approved Tasks file,
+    # guard and Static identity. Do not make the failure record depend on the
+    # continued availability of History or the mutable device/address binding.
+    with _reserve_persistent_v2_collector(
+        scope.reservation, approved_tasks_file_id=scope.tasks_file_id, approved_static_file_id=approval.static_file_id,
+    ) as site:
+        return _abandon_preparation_under_held_pins(site, scope.approved_request, admitted)
 
 
 def require_ready_quick_ping_facts(approval: TrustedQuickPingFactsApproval) -> None:
