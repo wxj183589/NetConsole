@@ -537,6 +537,7 @@ test('native copy return performs three separate authenticated child launches wi
   const root = await mkdtemp(join(tmpdir(), 'netconsole-v2-copy-return-'))
   const executable = join(root, 'synthetic-copy-return.mjs')
   const digest = 'd'.repeat(64)
+  const originBinding = '0'.repeat(64)
   const localSite = '9007199254740993'
   const copiedSite = '9007199254740994'
   await writeFile(executable, `#!${process.execPath}
@@ -549,9 +550,11 @@ input.on('line', line => {
   const command = JSON.parse(line)
   if (!server) {
     const copy = command.copy_reader_digest === '${digest}'
-    if (copy ? command.requested_site_id !== undefined :
+    if (copy ? (command.requested_site_id !== undefined || command.return_origin_binding !== undefined) :
         command.copy_reader_digest !== undefined ||
-        (command.requested_site_id !== undefined && command.requested_site_id !== '${localSite}')) {
+        (command.requested_site_id !== undefined && (command.requested_site_id !== '${localSite}'
+          || command.return_origin_binding !== '${originBinding}')) ||
+        (command.requested_site_id === undefined && command.return_origin_binding !== undefined)) {
       process.exitCode = 2; input.close(); return
     }
     const siteId = copy ? '${copiedSite}' : '${localSite}'
@@ -567,7 +570,7 @@ input.on('line', line => {
     server.listen(0,'127.0.0.1', () => emit({event:'listening',port:server.address().port,
       site_id:siteId,site_choices:[siteId],requested_launch_id:command.launch_id,launch_id:command.launch_id,
       ...(copy ? {stopped_copy_readonly:true} : {
-        copy_reader_scope:{digest:'${digest}',site_id:'${copiedSite}',directory:process.cwd()}
+        copy_reader_scope:{digest:'${digest}',site_id:'${copiedSite}',directory:process.cwd(),origin_binding:'${originBinding}'}
       })}))
   } else if (command.command === 'shutdown') {
     input.close(); server.close(() => emit({event:'closed'})); server.closeAllConnections()
@@ -579,11 +582,11 @@ input.on('line', line => {
   try {
     await runCatalogSiteWindows({
       isStopping: () => false,
-      launch: async requestedSiteId => {
+      launch: async (requestedSiteId, context) => {
         if (owners.length) assert.equal((await owners.at(-1).getBackendStatus()).state, 'stopped')
         const owner = await launchApprovedCatalog(approval, requestedSiteId?.startsWith('copy:')
           ? {surface: 'product', copyReaderDigest: requestedSiteId.slice(5), timeoutMs: 3000}
-          : {surface: 'product', requestedSiteId, timeoutMs: 3000})
+          : {surface: 'product', requestedSiteId, timeoutMs: 3000, returnOriginBinding: context?.returnOriginBinding})
         owners.push(owner)
         return owner
       },

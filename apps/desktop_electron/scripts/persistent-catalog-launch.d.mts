@@ -63,7 +63,7 @@ export interface OwnedPersistentCatalog {
   readonly token: string
   readonly siteChoices: readonly string[]
   readonly copyReadonly: boolean
-  readonly copyReaderScope?: Readonly<{ digest: string; siteId: string; directory: string }>
+  readonly copyReaderScope?: Readonly<{ digest: string; siteId: string; directory: string; originBinding: string }>
   getBackendStatus(): Promise<BackendStatus>
   onBackendStatusChanged(listener: (status: BackendStatus) => void): () => void
   readonly importSiteId?: string
@@ -86,6 +86,6 @@ export function dispatchCatalogDesktopEntry<T>(argv: readonly string[], packaged
   legacy: () => T; catalog: () => T; product: () => T; blocked: () => T
 }): T
 
-export function launchApprovedCatalog(approved: ApprovedCatalogActivation, options?: { requestedSiteId?: string; copyReaderDigest?: string; timeoutMs?: number; surface?: 'catalog' | 'product' }): Promise<OwnedPersistentCatalog>
+export function launchApprovedCatalog(approved: ApprovedCatalogActivation, options?: { requestedSiteId?: string; copyReaderDigest?: string; returnOriginBinding?: string; timeoutMs?: number; surface?: 'catalog' | 'product' }): Promise<OwnedPersistentCatalog>
 
 export function catalogChildInvocation(surface: 'catalog' | 'product', parentEnv: Record<string, string | undefined>, packaged?: boolean): { args: string[]; env: Record<string, string | undefined> }

@@ -267,7 +267,7 @@ test('native copy menu token opens only independently approved digest after prio
       if (request === choice) return {siteId: a, siteChoices: [a], copyReadonly: true,
         close: async () => events.push(['close-copy'])}
       assert.equal(request, undefined)
-      return {siteId: a, siteChoices: [a], copyReadonly: false, copyReaderScope: {digest},
+      return {siteId: a, siteChoices: [a], copyReadonly: false, copyReaderScope: {digest, originBinding: "0".repeat(64)},
         close: async () => events.push(['close-source'])}
     },
     present: async owned => {
@@ -282,9 +282,9 @@ test('native copy menu token opens only independently approved digest after prio
 test('forged, missing or copy-origin copy selection never launches a second child', async () => {
   const digest = 'a'.repeat(64)
   for (const [owned, choice] of [
-    [{copyReadonly: false, copyReaderScope: {digest}}, 'copy:' + 'b'.repeat(64)],
+    [{copyReadonly: false, copyReaderScope: {digest, originBinding: "0".repeat(64)}}, 'copy:' + 'b'.repeat(64)],
     [{copyReadonly: false}, 'copy:' + digest],
-    [{copyReadonly: true, copyReaderScope: {digest}}, 'copy:' + digest],
+    [{copyReadonly: true, copyReaderScope: {digest, originBinding: "0".repeat(64)}}, 'copy:' + digest],
     [{copyReadonly: false, copyReaderScope: {digest: 'bad'}}, 'copy:bad'],
   ]) {
     let launches = 0
@@ -310,7 +310,7 @@ test('failed independently approved copy launch can restore source only after ex
       events.push(['launch', request])
       if (++count === 2) throw Object.assign(new Error('copy failed'), {childClosed: false,
         retryClose: async () => events.push(['observed candidate exit'])})
-      return {siteId: a, siteChoices: [a], copyReadonly: false, copyReaderScope: {digest},
+      return {siteId: a, siteChoices: [a], copyReadonly: false, copyReaderScope: {digest, originBinding: "0".repeat(64)},
         close: async () => events.push(['closed source'])}
     },
     present: async () => count === 1 ? 'copy:' + digest : undefined,
@@ -370,13 +370,15 @@ test('return from a copy uses only its actually preceding local site, never the 
   let launches = 0
   await runCatalogSiteWindows({
     isStopping: () => false,
-    launch: async request => {
+    launch: async (request, context) => {
       events.push(['launch', request])
       launches++
+      if (request === a) assert.deepEqual(context, {returnOriginBinding: '0'.repeat(64)})
+      else assert.equal(context, undefined)
       if (request === copy) return {siteId: b, siteChoices: [b], copyReadonly: true,
         close: async () => events.push(['close-copy', b])}
       assert.ok(request === undefined || request === a)
-      return {siteId: a, siteChoices: [a], copyReadonly: false, copyReaderScope: {digest},
+      return {siteId: a, siteChoices: [a], copyReadonly: false, copyReaderScope: {digest, originBinding: "0".repeat(64)},
         close: async () => events.push(['close-source', a])}
     },
     present: async (owned, context) => {
@@ -415,7 +417,7 @@ test('copy return never launches source after terminal abnormal close; plain cop
       launch: async () => {
         launches++
         return launches === 1 ? {siteId: a, siteChoices: [a], copyReadonly: false,
-          copyReaderScope: {digest}, close: async () => {}}
+          copyReaderScope: {digest, originBinding: "0".repeat(64)}, close: async () => {}}
           : {siteId: b, siteChoices: [b], copyReadonly: true, close: async () => {
             if (abnormal) throw Object.assign(new Error('close unconfirmed'), {childExited: true})
           }}
@@ -441,7 +443,7 @@ test('failed source reopening after clean return retires candidate but never sil
       if (++launches === 3) throw Object.assign(new Error('source approval unavailable'), {childClosed: false,
         retryClose: async () => events.push(['retired failed source candidate'])})
       return launches === 1 ? {siteId: a, siteChoices: [a], copyReadonly: false,
-        copyReaderScope: {digest}, close: async () => events.push(['closed source'])}
+        copyReaderScope: {digest, originBinding: "0".repeat(64)}, close: async () => events.push(['closed source'])}
         : {siteId: b, siteChoices: [b], copyReadonly: true, close: async () => events.push(['closed copy'])}
     },
     present: async owned => owned.copyReadonly ? 'return-to-source' : 'copy:' + digest,

@@ -209,15 +209,15 @@ export async function runCatalogSiteWindows({ launch, present, isStopping, onClo
   // A return is tied to the original actually owned local session from
   // which the copy menu was invoked, never the copied site's integer ID.
   let copyOrigin
-  let returningFromCopy = false
+  let returnOriginBinding
   for (;;) {
     if (isStopping()) return
     let owned
     try {
-      owned = await launch(request)
+      owned = await launch(request, returnOriginBinding === undefined ? undefined : { returnOriginBinding })
     } catch (error) {
       const retired = await proveFailedLaunch(error)
-      if (returningFromCopy) {
+      if (returnOriginBinding !== undefined) {
         // Do not reinterpret a copy's own integer ID as a local site or
         // silently reopen the copy after a failed return.
         if (retired && !isStopping()) await onReturnUnavailable?.()
@@ -226,13 +226,17 @@ export async function runCatalogSiteWindows({ launch, present, isStopping, onClo
       if (!retired || previous === undefined || isStopping()) throw error
       // Recovery uses a new independently approved prior site; never reuse a
       // stale process, endpoint, renderer or token.
+      const origin = copyOrigin
       copyOrigin = undefined
-      try { owned = await launch(previous) } catch (recoveryError) {
-        await proveFailedLaunch(recoveryError)
+      try {
+        owned = await launch(previous, origin === undefined ? undefined : { returnOriginBinding: origin.binding })
+      } catch (recoveryError) {
+        const retiredRecovery = await proveFailedLaunch(recoveryError)
+        if (origin !== undefined && retiredRecovery && !isStopping()) await onReturnUnavailable?.()
         throw recoveryError
       }
     }
-    returningFromCopy = false
+    returnOriginBinding = undefined
     const canReturnToSource = owned.copyReadonly === true && copyOrigin !== undefined
     let choice
     try {
@@ -244,19 +248,21 @@ export async function runCatalogSiteWindows({ launch, present, isStopping, onClo
     if (choice === 'return-to-source') {
       if (!canReturnToSource) throw new Error('Unapproved Catalog switch')
       previous = undefined
-      request = copyOrigin
+      request = copyOrigin.siteId
+      returnOriginBinding = copyOrigin.binding
       copyOrigin = undefined
-      returningFromCopy = true
       continue
     }
     const isApprovedCopy = owned.copyReadonly === false
       && typeof owned.copyReaderScope?.digest === 'string'
       && /^[0-9a-f]{64}$/u.test(owned.copyReaderScope.digest)
+      && typeof owned.copyReaderScope.originBinding === 'string'
+      && /^[0-9a-f]{64}$/u.test(owned.copyReaderScope.originBinding)
       && choice === 'copy:' + owned.copyReaderScope.digest
     if (!isApprovedCopy && (typeof choice !== 'string' || choice.startsWith('copy:') || choice === owned.siteId || !owned.siteChoices.includes(choice))) {
       throw new Error('Unapproved Catalog switch')
     }
-    copyOrigin = isApprovedCopy ? owned.siteId : undefined
+    copyOrigin = isApprovedCopy ? { siteId: owned.siteId, binding: owned.copyReaderScope.originBinding } : undefined
     previous = owned.siteId
     request = choice
   }

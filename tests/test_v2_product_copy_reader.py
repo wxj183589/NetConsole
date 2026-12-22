@@ -15,6 +15,7 @@ from test_v2_integer_site_copy_read import (
     copied_site, copy_destination, stopped_source,  # noqa: F401
 )
 from test_v2_product_closed_site_copy import approved_closed_copy  # noqa: F401
+from test_v2_persistent_catalog import enrolled  # noqa: F401
 
 _TOKEN = "s"*32
 _LAUNCH = "f"*32
@@ -403,3 +404,124 @@ def test_copy_shutdown_cancels_actual_sqlite_history_worker_and_drains(reader_co
                 assert client.get(_PREFIX + "/history-index", params=query, headers=_HEADERS).status_code == 200
     assert _directory_rows(result.directory) == copy_before
     assert _directory_rows(f.source.directory) == source_before
+
+
+@pytest.mark.parametrize("fault", [None, "different-root", "different-root-file", "changed-ready", "revoked"])
+def test_native_copy_return_revalidates_original_ready_scope_before_any_host_action(
+    enrolled, monkeypatch, fault,
+):
+    """Actual private product handoff; opaque old binding never authorizes changed DATA."""
+    import os
+    from contextlib import nullcontext
+    from dataclasses import replace
+    from io import StringIO
+    from pathlib import Path
+    from threading import Thread
+    from time import monotonic, sleep
+    from types import SimpleNamespace
+    import httpx
+    from netconsole.backend import v2_persistent_catalog_child as child
+    from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider
+    from netconsole.storage import v2_persistent_bootstrap as storage
+    from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt
+    from test_v2_persistent_catalog import _ROOT_ID, _VOLUME, _snapshot
+
+    site, issue = enrolled
+    enrollment = issue()
+    receipt = ApprovedCatalogReceipt(enrollment.root, f"{_VOLUME:016x}", _ROOT_ID, enrollment.site_id, 3,
+                                     "a"*64, enrollment.approved_ready_marker_sha256)
+    digest = reader.copy_origin_binding(receipt)
+    before = _snapshot(enrollment.root)
+    operator = Path(Path.cwd().anchor) / "synthetic-appdata" / "NetConsole-V2-Operator"
+    selection = SimpleNamespace(location=object(), site_id=receipt.site_id, additive=False)
+    monkeypatch.setattr(child, "read_fixed_catalog_selection", lambda _: selection)
+    monkeypatch.setattr(child, "read_fixed_catalog_roster", lambda *_: {})
+    calls = []
+    def current_receipt(*args, **kwargs):
+        calls.append("read-current-receipt")
+        if fault == "revoked":
+            raise FileNotFoundError("operator receipt revoked")
+        if fault == "different-root":
+            return replace(receipt, root=receipt.root.with_name("other-root"))
+        if fault == "different-root-file":
+            return replace(receipt, root_file_id="f"*32)
+        if fault == "changed-ready":
+            return replace(receipt, ready_marker_sha256="e"*64)
+        return receipt
+    monkeypatch.setattr(child, "read_approved_catalog_receipt", current_receipt)
+
+    def consume(*_args):
+        assert fault is None, "wrong return reached native launch grant"
+        calls.append("ordinary-launch")
+        return None
+    def bind(*_args, **_kwargs):
+        assert fault is None, "wrong return reached Host binding"
+        calls.append("ordinary-host")
+        return None, None
+    def absent(*_args):
+        raise FileNotFoundError("fixture has no unrelated action grant")
+    monkeypatch.setattr(child, "consume_product_native_launch", consume)
+    monkeypatch.setattr(child, "rotate_stopped_product_native_launch", absent)
+    monkeypatch.setattr(ProductCollectorApprovalProvider, "bind", bind)
+    monkeypatch.setattr(child, "_mount_fixed_renderer", lambda *_a, **_kw: None)
+    monkeypatch.setattr(child, "open_static_export_destination", absent)
+    monkeypatch.setattr(child, "read_static_catalog_import_approval", absent)
+    from netconsole.repositories.v2_integer_site_copy_read import TrustedStoppedSiteCopyEnrollment
+    independent_copy = TrustedStoppedSiteCopyEnrollment(
+        enrollment.root.with_name("independent-copy"), receipt.site_id + 1,
+        "0"*16, "f"*32, "c"*64,
+    )
+    @contextmanager
+    def copy_preview(_operator):
+        # Independently approved preview metadata, no copy open or grant issue.
+        yield independent_copy, b"fixture"
+    monkeypatch.setattr(child, "hold_approved_product_copy_reader", copy_preview)
+    monkeypatch.setattr(storage, "pin_operator_private_windows_profile", lambda *_: nullcontext())
+    payload = {"schema": 1, "profile": "persistent-readonly", "session_token": _TOKEN,
+               "operator_directory": str(operator), "launch_id": _LAUNCH,
+               "requested_site_id": str(receipt.site_id), "return_origin_binding": digest}
+    output = StringIO()
+    provider = ProductCollectorApprovalProvider()
+    if fault:
+        assert child.serve_from_parent(StringIO(json.dumps(payload) + "\n"), output,
+                                       product_approval_provider=provider) == 1
+        assert json.loads(output.getvalue()) == {"event": "startup-blocked"}
+        assert calls == ["read-current-receipt"]
+    else:
+        codes = []
+        read_fd, write_fd = os.pipe()
+        with os.fdopen(read_fd) as incoming, os.fdopen(write_fd, "w") as sender:
+            thread = Thread(target=lambda: codes.append(child.serve_from_parent(
+                incoming, output, product_approval_provider=provider)), daemon=True)
+            thread.start()
+            try:
+                sender.write(json.dumps(payload) + "\n")
+                sender.flush()
+                deadline = monotonic() + 5
+                while not output.getvalue() and monotonic() < deadline:
+                    sleep(0.01)
+                announcement = json.loads(output.getvalue().splitlines()[0])
+                assert announcement["event"] == "listening"
+                assert announcement["copy_reader_scope"] == {
+                    "digest": reader.copy_reader_binding(independent_copy), "origin_binding": digest,
+                    "site_id": str(independent_copy.site_id), "directory": str(independent_copy.directory),
+                }
+                base = f"http://127.0.0.1:{announcement['port']}"
+                while monotonic() < deadline:
+                    try:
+                        response = httpx.get(base + _PREFIX + "/catalog/devices", headers=_HEADERS,
+                                             params={"site_id": str(receipt.site_id)}, timeout=1, trust_env=False)
+                        break
+                    except httpx.ConnectError:
+                        sleep(0.01)
+                assert response.status_code == 200
+                assert response.json()["items"][0]["name"] == "SYNTHETIC ENROLLED CATALOG"
+                sender.write('{"command":"shutdown"}\n')
+                sender.flush()
+            finally:
+                sender.close()
+                thread.join(10)
+        assert not thread.is_alive() and codes == [0]
+        assert json.loads(output.getvalue().splitlines()[-1]) == {"event": "closed"}
+        assert calls == ["read-current-receipt", "ordinary-launch", "ordinary-host"]
+    assert _snapshot(enrollment.root) == before
