@@ -1,14 +1,26 @@
 import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { existsSync, mkdirSync, readFileSync, readdirSync, realpathSync, statSync } from 'node:fs'
+import {
+  existsSync,
+  mkdirSync,
+  readFileSync,
+  readdirSync,
+  realpathSync,
+  statSync,
+  writeFileSync,
+} from 'node:fs'
 import { dirname, isAbsolute, join, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 
-import { buildV2Product } from './build.mjs'
+import { buildV2Product, V2_PRODUCT_VERSION } from './build.mjs'
 
 export const V2_PACKAGER_ROOT_ENV = 'NETCONSOLE_V2_PACKAGER_ROOT'
+export const V2_PNPM_PATH_ENV = 'NETCONSOLE_PNPM_PATH'
+export const V2_PNPM_VERSION = '11.16.0'
 export const WINDOWS_MAX_PATH = 260
 export const V2_PRODUCT_TARGETS = Object.freeze(['portable', 'nsis'])
+export const V2_PRODUCT_BUILD_METADATA_SCHEMA = 'netconsole.v2-product-build-metadata.v1'
+export const V2_PRODUCT_BUILD_METADATA_NAME = 'v2-product-build-metadata.json'
 
 const appRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const projectRoot = resolve(appRoot, '..', '..')
@@ -31,6 +43,99 @@ function readJson(path) {
 
 function sha256(path) {
   return createHash('sha256').update(readFileSync(path)).digest('hex')
+}
+
+function commandOutput(command, args, cwd) {
+  return execFileSync(command, args, {
+    cwd,
+    env: process.env,
+    encoding: 'utf8',
+    stdio: ['ignore', 'pipe', 'pipe'],
+    windowsHide: true,
+  }).trim()
+}
+
+export function createNodeScriptInvocation(scriptPath, args = []) {
+  return { command: process.execPath, args: [scriptPath, ...args] }
+}
+
+export function createPnpmInvocation(
+  args = [],
+  {
+    env = process.env,
+    platform = process.platform,
+    nodePath = process.execPath,
+  } = {},
+) {
+  const configured = env[V2_PNPM_PATH_ENV]?.trim()
+  const lifecycleScript = env.npm_execpath?.trim()
+  const candidate = configured || lifecycleScript
+  if (candidate) {
+    if (!isAbsolute(candidate) || !existsSync(candidate)) {
+      throw new Error(`${configured ? V2_PNPM_PATH_ENV : 'npm_execpath'} must point to an existing absolute pnpm CLI`)
+    }
+    if (platform !== 'win32' || /\.(?:c?js)$/iu.test(candidate)) {
+      return {
+        command: platform === 'win32' && /\.(?:c?js)$/iu.test(candidate) ? nodePath : candidate,
+        args: platform === 'win32' && /\.(?:c?js)$/iu.test(candidate) ? [candidate, ...args] : args,
+      }
+    }
+    const comspec = env.ComSpec || env.COMSPEC || 'cmd.exe'
+    return {
+      command: comspec,
+      args: [
+        '/d',
+        '/s',
+        '/c',
+        'call',
+        candidate,
+        ...args,
+      ],
+    }
+  }
+
+  if (platform === 'win32') {
+    const corepackPath = resolve(dirname(nodePath), 'corepack.cmd')
+    if (existsSync(corepackPath)) {
+      const comspec = env.ComSpec || env.COMSPEC || 'cmd.exe'
+      return {
+        command: comspec,
+        args: [
+          '/d',
+          '/s',
+          '/c',
+          'call',
+          corepackPath,
+          `pnpm@${V2_PNPM_VERSION}`,
+          ...args,
+        ],
+      }
+    }
+  }
+
+  throw new Error(
+    `V2 Product requires the trusted process-only pnpm resolver (${V2_PNPM_PATH_ENV}) or the Node.js Corepack shim`,
+  )
+}
+
+function runPnpm(args, cwd, { capture = false } = {}) {
+  const invocation = createPnpmInvocation(args)
+  const output = execFileSync(invocation.command, invocation.args, {
+    cwd,
+    env: process.env,
+    encoding: capture ? 'utf8' : undefined,
+    stdio: capture ? ['ignore', 'pipe', 'pipe'] : 'inherit',
+    windowsHide: true,
+  })
+  return capture ? output.trim() : undefined
+}
+
+function verifyPinnedPnpm(cwd) {
+  const version = runPnpm(['--version'], cwd, { capture: true })
+  if (version !== V2_PNPM_VERSION) {
+    throw new Error(`V2 Product requires pnpm ${V2_PNPM_VERSION}; resolved ${version || '<empty>'}`)
+  }
+  return version
 }
 
 function packagePath(root, packageName) {
@@ -149,16 +254,135 @@ function resolvePackager() {
   return verifyShortPackagerRoot(configured, canonical, pinnedBuilderVersion)
 }
 
-export function verifyPreparedBundle(unpackedRoot) {
+function backendBuildMetadataPath(backendRoot) {
+  const candidates = [
+    join(backendRoot, '_internal', 'netconsole', 'assets', 'runtime', 'build-metadata.json'),
+    join(backendRoot, 'netconsole', 'assets', 'runtime', 'build-metadata.json'),
+  ]
+  return candidates.find((path) => existsSync(path))
+}
+
+export function createPreparedBundleMetadata(
+  productApp,
+  backendRoot,
+  sourceCommit = commandOutput('git', ['rev-parse', 'HEAD'], projectRoot),
+) {
+  const productPackagePath = join(productApp, 'package.json')
+  const productPackage = readJson(productPackagePath)
+  const productFiles = {
+    main: join(productApp, 'dist', 'main', 'index.cjs'),
+    preload: join(productApp, 'dist', 'preload', 'persistent-catalog.cjs'),
+  }
+  const backendExecutable = join(backendRoot, 'NetConsoleBackend.exe')
+  const backendMetadata = backendBuildMetadataPath(backendRoot)
+  if (
+    productPackage.name !== 'netconsole-v2-product'
+    || productPackage.version !== V2_PRODUCT_VERSION
+    || productPackage.main !== 'dist/main/index.cjs'
+    || productPackage.build?.appId !== 'com.loveok.netconsole.v2'
+    || Object.values(productFiles).some((path) => !existsSync(path))
+    || !existsSync(backendExecutable)
+    || !backendMetadata
+  ) {
+    throw new Error('V2 prepared source evidence is missing or not generated for the current product')
+  }
+
+  const backendBuild = readJson(backendMetadata)
+  if (
+    backendBuild.git_commit_full !== sourceCommit
+    || backendBuild.frontend_commit !== sourceCommit
+    || backendBuild.backend_commit !== sourceCommit
+  ) {
+    throw new Error(
+      `V2 prepared Backend metadata commit mismatch: expected ${sourceCommit}, got ${backendBuild.git_commit_full || '<missing>'}`,
+    )
+  }
+
+  return {
+    schema: V2_PRODUCT_BUILD_METADATA_SCHEMA,
+    source_git_commit: sourceCommit,
+    product_app: {
+      name: productPackage.name,
+      version: productPackage.version,
+      app_id: productPackage.build.appId,
+      main_sha256: sha256(productFiles.main),
+      preload_sha256: sha256(productFiles.preload),
+    },
+    backend: {
+      executable_sha256: sha256(backendExecutable),
+      build_metadata_sha256: sha256(backendMetadata),
+      build_git_commit_full: backendBuild.git_commit_full,
+    },
+  }
+}
+
+export function stagePreparedBundleMetadata(productApp, metadata) {
+  const metadataPath = join(productApp, V2_PRODUCT_BUILD_METADATA_NAME)
+  writeFileSync(metadataPath, `${JSON.stringify(metadata, null, 2)}\n`, 'utf8')
+  const packagePath = join(productApp, 'package.json')
+  const productPackage = readJson(packagePath)
+  const extraResources = Array.isArray(productPackage.build?.extraResources)
+    ? productPackage.build.extraResources.filter((resource) => resource?.to !== V2_PRODUCT_BUILD_METADATA_NAME)
+    : []
+  productPackage.build.extraResources = [
+    ...extraResources,
+    { from: V2_PRODUCT_BUILD_METADATA_NAME, to: V2_PRODUCT_BUILD_METADATA_NAME },
+  ]
+  writeFileSync(packagePath, `${JSON.stringify(productPackage, null, 2)}\n`, 'utf8')
+  return metadataPath
+}
+
+function assertPreparedMetadata(actual, expected) {
+  const { prepared_app_asar_sha256: _preparedAppAsarSha256, ...actualEvidence } = actual
+  if (JSON.stringify(actualEvidence) !== JSON.stringify(expected)) {
+    throw new Error('V2 prepared dir build metadata does not match the current product source evidence')
+  }
+}
+
+export function finalizePreparedBundleMetadata(unpackedRoot) {
   const root = resolve(unpackedRoot)
+  const metadataPath = join(root, 'resources', V2_PRODUCT_BUILD_METADATA_NAME)
+  const metadata = readJson(metadataPath)
+  metadata.prepared_app_asar_sha256 = sha256(join(root, 'resources', 'app.asar'))
+  writeFileSync(metadataPath, `${JSON.stringify(metadata, null, 2)}\n`, 'utf8')
+}
+
+export function verifyPreparedBundle(unpackedRoot, expectedMetadata, { requireAppAsarHash = true } = {}) {
+  const root = resolve(unpackedRoot)
+  const preparedBackendRoot = join(root, 'resources', 'backend')
+  const preparedBackendMetadata = backendBuildMetadataPath(preparedBackendRoot)
   const requiredFiles = [
     join(root, 'NetConsoleV2.exe'),
     join(root, 'resources', 'app.asar'),
-    join(root, 'resources', 'backend', 'NetConsoleBackend.exe'),
+    join(preparedBackendRoot, 'NetConsoleBackend.exe'),
+    join(root, 'resources', V2_PRODUCT_BUILD_METADATA_NAME),
   ]
   const missing = requiredFiles.filter((path) => !existsSync(path) || !statSync(path).isFile())
+  if (!preparedBackendMetadata) missing.push(join(preparedBackendRoot, '_internal', 'netconsole', 'assets', 'runtime', 'build-metadata.json'))
   if (missing.length) {
     throw new Error(`V2 prepared dir bundle is incomplete: ${missing.join(', ')}`)
+  }
+  const metadata = readJson(join(root, 'resources', V2_PRODUCT_BUILD_METADATA_NAME))
+  if (metadata.schema !== V2_PRODUCT_BUILD_METADATA_SCHEMA) {
+    throw new Error(`V2 prepared dir build metadata schema mismatch: ${metadata.schema || '<missing>'}`)
+  }
+  if (expectedMetadata) assertPreparedMetadata(metadata, expectedMetadata)
+  const preparedBackend = join(preparedBackendRoot, 'NetConsoleBackend.exe')
+  if (metadata.backend?.executable_sha256 !== sha256(preparedBackend)) {
+    throw new Error('V2 prepared dir Backend EXE hash does not match its build metadata')
+  }
+  if (metadata.backend?.build_metadata_sha256 !== sha256(preparedBackendMetadata)) {
+    throw new Error('V2 prepared dir Backend build metadata hash does not match its source evidence')
+  }
+  const preparedAppAsarSha256 = sha256(join(root, 'resources', 'app.asar'))
+  if (
+    metadata.prepared_app_asar_sha256
+    && metadata.prepared_app_asar_sha256 !== preparedAppAsarSha256
+  ) {
+    throw new Error('V2 prepared dir app.asar hash does not match its build metadata')
+  }
+  if (requireAppAsarHash && !metadata.prepared_app_asar_sha256) {
+    throw new Error('V2 prepared dir build metadata has no app.asar hash')
   }
   return root
 }
@@ -180,8 +404,9 @@ export function createPrepackagedBuildArgs(target, productApp, unpackedRoot) {
   ]
 }
 
-function run(command, args, cwd) {
-  execFileSync(command, args, {
+function runNodeScript(scriptPath, args, cwd) {
+  const invocation = createNodeScriptInvocation(scriptPath, args)
+  execFileSync(invocation.command, invocation.args, {
     cwd,
     env: process.env,
     stdio: 'inherit',
@@ -225,9 +450,11 @@ export async function packageV2Product(args = process.argv.slice(2)) {
   }
 
   const productApp = defaultProductApp
+  const backendRoot = resolve(projectRoot, 'dist', 'package-resources', 'backend')
   let unpackedRoot
   if (options.preparedDir) {
-    unpackedRoot = verifyPreparedBundle(options.preparedDir)
+    const expectedMetadata = createPreparedBundleMetadata(productApp, backendRoot)
+    unpackedRoot = verifyPreparedBundle(options.preparedDir, expectedMetadata)
   } else {
     const candidate = join(defaultOutputRoot, 'win-unpacked')
     if (existsSync(candidate)) {
@@ -235,12 +462,16 @@ export async function packageV2Product(args = process.argv.slice(2)) {
         `V2 prepared dir already exists; use --prepared-dir to reuse it instead of rebuilding: ${candidate}`,
       )
     }
-    const pnpm = process.platform === 'win32' ? 'pnpm.cmd' : 'pnpm'
-    run(pnpm, ['run', 'package:prepare'], appRoot)
+    verifyPinnedPnpm(appRoot)
+    runPnpm(['run', 'package:prepare'], appRoot)
     // Keep the shared NSIS policy in the project config; --dir still creates the single prepared bundle.
     await buildV2Product(productApp, 'nsis')
-    run(packager.builderCliPath, ['--projectDir', productApp, '--dir', '--win', '--x64'], appRoot)
-    unpackedRoot = verifyPreparedBundle(candidate)
+    const expectedMetadata = createPreparedBundleMetadata(productApp, backendRoot)
+    stagePreparedBundleMetadata(productApp, expectedMetadata)
+    runNodeScript(packager.builderCliPath, ['--projectDir', productApp, '--dir', '--win', '--x64'], appRoot)
+    verifyPreparedBundle(candidate, expectedMetadata, { requireAppAsarHash: false })
+    finalizePreparedBundleMetadata(candidate)
+    unpackedRoot = verifyPreparedBundle(candidate, expectedMetadata)
   }
 
   if (!existsSync(join(productApp, 'package.json'))) {
@@ -249,7 +480,7 @@ export async function packageV2Product(args = process.argv.slice(2)) {
   mkdirSync(defaultOutputRoot, { recursive: true })
   for (const target of targets) {
     const argsForTarget = createPrepackagedBuildArgs(target, productApp, unpackedRoot)
-    run(packager.builderCliPath, argsForTarget, appRoot)
+    runNodeScript(packager.builderCliPath, argsForTarget, appRoot)
   }
   return { preparedDir: unpackedRoot, targets }
 }

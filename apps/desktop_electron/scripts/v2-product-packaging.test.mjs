@@ -1,14 +1,22 @@
 import assert from 'node:assert/strict'
+import { execFileSync } from 'node:child_process'
 import { createHash } from 'node:crypto'
-import { cp, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises'
+import { cp, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
 
 import {
+  createPreparedBundleMetadata,
+  createNodeScriptInvocation,
   createPrepackagedBuildArgs,
+  createPnpmInvocation,
   inspectPackagerRoot,
   nsisTemplatePathDiagnostic,
+  stagePreparedBundleMetadata,
+  V2_PNPM_VERSION,
+  V2_PRODUCT_BUILD_METADATA_NAME,
+  V2_PRODUCT_BUILD_METADATA_SCHEMA,
   verifyPreparedBundle,
   verifyShortPackagerRoot,
   WINDOWS_MAX_PATH,
@@ -24,6 +32,84 @@ async function createPackager(root, lock = 'lock') {
   await writeFile(join(root, 'node_modules', 'app-builder-lib', 'package.json'), JSON.stringify({ name: 'app-builder-lib', version: '26.15.3' }))
   await writeFile(join(root, 'node_modules', 'app-builder-lib', 'templates', 'nsis', 'include', 'allowOnlyOneInstallerInstance.nsh'), 'template')
 }
+
+function sha256(value) {
+  return createHash('sha256').update(value).digest('hex')
+}
+
+async function createPreparedBundle(root, expected, { sourceCommit = expected.source_git_commit } = {}) {
+  const resources = join(root, 'resources')
+  const backend = join(resources, 'backend')
+  await mkdir(backend, { recursive: true })
+  await writeFile(join(root, 'NetConsoleV2.exe'), 'electron')
+  await writeFile(join(resources, 'app.asar'), 'asar')
+  await writeFile(join(backend, 'NetConsoleBackend.exe'), 'backend')
+  await mkdir(join(backend, '_internal', 'netconsole', 'assets', 'runtime'), { recursive: true })
+  await writeFile(join(backend, '_internal', 'netconsole', 'assets', 'runtime', 'build-metadata.json'), 'metadata')
+  await writeFile(
+    join(resources, V2_PRODUCT_BUILD_METADATA_NAME),
+    JSON.stringify({
+      ...expected,
+      source_git_commit: sourceCommit,
+      prepared_app_asar_sha256: sha256('asar'),
+    }),
+  )
+}
+
+function preparedEvidence() {
+  const commit = 'a'.repeat(40)
+  return {
+    schema: V2_PRODUCT_BUILD_METADATA_SCHEMA,
+    source_git_commit: commit,
+    product_app: {
+      name: 'netconsole-v2-product',
+      version: '1.6.0-dev.0',
+      app_id: 'com.loveok.netconsole.v2',
+      main_sha256: 'b'.repeat(64),
+      preload_sha256: 'c'.repeat(64),
+    },
+    backend: {
+      executable_sha256: sha256('backend'),
+      build_metadata_sha256: sha256('metadata'),
+      build_git_commit_full: commit,
+    },
+  }
+}
+
+test('runs JavaScript CLIs through the current Node executable', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'netconsole-v2-cli-invocation-'))
+  try {
+    const cli = join(root, 'builder-cli.js')
+    await writeFile(cli, 'console.log(process.argv[2])')
+    const invocation = createNodeScriptInvocation(cli, ['--version'])
+    assert.equal(invocation.command, process.execPath)
+    assert.deepEqual(invocation.args, [cli, '--version'])
+    assert.equal(execFileSync(invocation.command, invocation.args, { encoding: 'utf8' }).trim(), '--version')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('does not pass pnpm.cmd as a direct Windows executable', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'netconsole-v2-pnpm-invocation-'))
+  try {
+    const pnpm = join(root, 'pnpm.cmd')
+    await writeFile(pnpm, '@echo off')
+    const invocation = createPnpmInvocation(['--version'], {
+      env: { NETCONSOLE_PNPM_PATH: pnpm, ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
+      platform: 'win32',
+    })
+    assert.equal(invocation.command, 'C:\\Windows\\System32\\cmd.exe')
+    assert.deepEqual(invocation.args.slice(0, 4), ['/d', '/s', '/c', 'call'])
+    assert.equal(invocation.args[4], pnpm)
+    assert.equal(invocation.args[5], '--version')
+    await writeFile(pnpm, '@echo off\r\necho 11.16.0\r\n')
+    assert.equal(execFileSync(invocation.command, invocation.args, { encoding: 'utf8' }).trim(), '11.16.0')
+    assert.equal(V2_PNPM_VERSION, '11.16.0')
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
 
 test('diagnoses the exact NSIS template path limit before invoking the builder', () => {
   const longPath = `C:\\${'x'.repeat(WINDOWS_MAX_PATH)}`
@@ -74,5 +160,65 @@ test('rejects an incomplete prepared V2 bundle', async () => {
     assert.throws(() => verifyPreparedBundle(root), /prepared dir bundle is incomplete/u)
   } finally {
     await rm(resolve(root), { recursive: true, force: true })
+  }
+})
+
+test('accepts only a prepared bundle linked to the current source evidence', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'netconsole-v2-bundle-metadata-test-'))
+  try {
+    const expected = preparedEvidence()
+    await createPreparedBundle(root, expected)
+    assert.equal(verifyPreparedBundle(root, expected), resolve(root))
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('refuses stale prepared metadata without modifying the supplied bundle', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'netconsole-v2-stale-bundle-test-'))
+  try {
+    const expected = preparedEvidence()
+    await createPreparedBundle(root, expected, { sourceCommit: 'c'.repeat(40) })
+    const metadataPath = join(root, 'resources', V2_PRODUCT_BUILD_METADATA_NAME)
+    const before = await readFile(metadataPath, 'utf8')
+    assert.throws(
+      () => verifyPreparedBundle(root, expected),
+      /does not match the current product source evidence/u,
+    )
+    assert.equal(await readFile(metadataPath, 'utf8'), before)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('stages source and native build evidence as a prepared resource', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'netconsole-v2-source-evidence-test-'))
+  try {
+    const productApp = join(root, 'product-app')
+    const backend = join(root, 'backend')
+    const commit = 'e'.repeat(40)
+    await mkdir(join(productApp, 'dist', 'main'), { recursive: true })
+    await mkdir(join(productApp, 'dist', 'preload'), { recursive: true })
+    await mkdir(join(backend, '_internal', 'netconsole', 'assets', 'runtime'), { recursive: true })
+    await writeFile(join(productApp, 'dist', 'main', 'index.cjs'), 'main')
+    await writeFile(join(productApp, 'dist', 'preload', 'persistent-catalog.cjs'), 'preload')
+    await writeFile(join(backend, 'NetConsoleBackend.exe'), 'backend')
+    await writeFile(
+      join(backend, '_internal', 'netconsole', 'assets', 'runtime', 'build-metadata.json'),
+      JSON.stringify({ git_commit_full: commit, frontend_commit: commit, backend_commit: commit }),
+    )
+    await writeFile(join(productApp, 'package.json'), JSON.stringify({
+      name: 'netconsole-v2-product',
+      version: '1.6.0-dev.0',
+      main: 'dist/main/index.cjs',
+      build: { appId: 'com.loveok.netconsole.v2', extraResources: [] },
+    }))
+    const metadata = createPreparedBundleMetadata(productApp, backend, commit)
+    stagePreparedBundleMetadata(productApp, metadata)
+    const staged = JSON.parse(await readFile(join(productApp, 'package.json'), 'utf8'))
+    assert.equal(staged.build.extraResources.at(-1).to, V2_PRODUCT_BUILD_METADATA_NAME)
+    assert.deepEqual(JSON.parse(await readFile(join(productApp, V2_PRODUCT_BUILD_METADATA_NAME), 'utf8')), metadata)
+  } finally {
+    await rm(root, { recursive: true, force: true })
   }
 })
