@@ -26,7 +26,7 @@ const {
 const labels: Record<string, string> = { switch: '交换机', ac: '无线控制器 AC', fit_ap: 'FIT-AP', mr: 'MR', other: '其他' }
 const organizationName = (row: InventoryDevice) => row.org_id === null ? '未分组' : names.value.get(String(row.org_id)) ?? '组织待核实'
 const writer = useDeviceInventoryWrite(props, () => load(true))
-const { capability, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire } = writer
+const { capability, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary } = writer
 const selection = ref<InventoryDevice[]>([])
 watch(rows, () => { selection.value = [] })
 const canWrite = computed(() => capability.value.create || capability.value.update || capability.value.retire)
@@ -135,11 +135,12 @@ function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
             </el-dropdown>
           </div>
         </div>
+        <p v-if="batchRetireSummary" class="content-card device-batch-bar" role="status">{{ batchRetireSummary }}</p>
         <div v-if="selection.length" class="content-card device-batch-bar" role="group" aria-label="已选设备操作">
           <span>已选 {{ selection.length }} 台</span>
           <el-button :icon="Edit" :disabled="selection.length !== 1 || selection[0].retired || !capability.update || busy" @click="openEdit(selection[0])">编辑</el-button>
-          <el-button type="danger" plain :disabled="selection.length !== 1 || selection[0].retired || !capability.retire || busy" @click="retire(selection[0])">退役</el-button>
-          <small v-if="selection.length > 1">批量写入尚未接管；请选择单台设备。</small>
+          <el-button type="danger" plain :disabled="selection.length > 100 || selection.some(row => row.retired) || !capability.retire || busy" @click="selection.length === 1 ? retire(selection[0]) : retireBatch(selection)">{{ selection.length === 1 ? '退役' : '逐项退役' }}</el-button>
+          <small v-if="selection.length > 1">逐项核验退役，非原子批处理；其他批量写入尚未接管。</small>
         </div>
         <div class="content-card filters filters--compact">
           <div class="filter-core-row inventory-filter-row">

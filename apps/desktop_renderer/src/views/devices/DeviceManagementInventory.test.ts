@@ -38,7 +38,7 @@ function open() {
       DeviceGroupPanel: { props: ['organizationTree'], emits: ['select'], template: '<aside><button data-testid="station" @click="$emit(\'select\',[\'2\'])">{{ organizationTree[0]?.children[0]?.label }}</button><slot/></aside>' },
       DevicePaneDivider: true,
       ContextPanel: { template: '<section><slot/></section>' },
-      NcDataTable: { props: ['data', 'columns'], template: '<div><div v-for="row in data" :key="row.device_id"><span>{{row.name}}</span><span>{{row.primary_address}}</span><span>{{row.backup_address}}</span><slot name="cell-actions" :row="row"/></div></div>' },
+      NcDataTable: { props: ['data', 'columns'], emits: ['selection-change'], template: '<div><button data-testid="select-current-page" @click="$emit(\'selection-change\',data)">选择当前页</button><div v-for="row in data" :key="row.device_id"><span>{{row.name}}</span><span>{{row.primary_address}}</span><span>{{row.backup_address}}</span><slot name="cell-actions" :row="row"/></div></div>' },
       'el-button': { props: ['disabled'], emits: ['click'], template: '<button :disabled="disabled" @click="$emit(\'click\')"><slot/></button>' },
       'el-input': { props: ['modelValue'], emits: ['update:modelValue'], template: '<input :value="modelValue" @input="$emit(\'update:modelValue\',$event.target.value)"/>' },
       'el-select': true, 'el-option': true, 'el-dropdown': true, 'el-dropdown-menu': true, 'el-dropdown-item': true,
@@ -206,6 +206,81 @@ describe('mature inventory write authorization', () => {
     expect(m.retire).toHaveBeenCalledWith('8',highId)
     expect(m.detail.mock.lastCall?.[1]).toBe(highId)
     expect(m.success).toHaveBeenCalledWith('设备已退役，历史身份保留')
+    wrapper.unmount()
+  })
+
+
+  const second = { ...device, device_id: '9007199254740994', name: 'Second switch' }
+  function batchFixture() {
+    m.list.mockResolvedValue(page([device, second], null))
+    const retired = new Set<string>()
+    m.detail.mockImplementation(async (_site: string, id: string) => ({
+      site_id: 8, launch_id: launch,
+      device: { ...(id === device.device_id ? device : second), retired: retired.has(id) },
+      controller_id: null, controller_name: null,
+      addresses: { items: [{ address_id: 3, role: 'PRIMARY', address: device.primary_address },
+        { address_id: 4, role: 'BACKUP', address: device.backup_address }], has_more: false, next_cursor: null },
+      ports: { items: [], has_more: false, next_cursor: null }, fit_aps: { items: [], has_more: false, next_cursor: null },
+    }))
+    m.retire.mockImplementation(async (_site: string, id: string) => {
+      retired.add(id); return { site_id: 8, launch_id: launch, device_id: id, retired: true }
+    })
+  }
+  async function chooseBatch(wrapper: ReturnType<typeof open>) {
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click')
+    await clickText(wrapper, '逐项退役'); await flushPromises()
+  }
+  it('confirms selected names, then retires each with independent truthful readback', async () => {
+    batchFixture()
+    const wrapper = open(); await flushPromises()
+    await chooseBatch(wrapper)
+    expect(m.confirm.mock.lastCall?.[0].detail).toContain('Station switch')
+    expect(m.confirm.mock.lastCall?.[0].detail).toContain('Second switch')
+    expect(m.retire.mock.calls).toEqual([['8', highId], ['8', second.device_id]])
+    expect(m.detail.mock.calls.map(call => call[1])).toEqual([highId, highId, second.device_id, second.device_id])
+    expect(m.detail.mock.invocationCallOrder[1]).toBeLessThan(m.retire.mock.invocationCallOrder[1])
+    expect(wrapper.text()).toContain('已核验退役 2/2 台')
+    wrapper.unmount()
+  })
+  it('stops after unconfirmed retirement; never retries or proceeds to next device', async () => {
+    batchFixture()
+    m.retire.mockResolvedValueOnce({ site_id: 8, launch_id: launch, device_id: highId, retired: false })
+    const wrapper = open(); await flushPromises()
+    await chooseBatch(wrapper)
+    expect(m.retire.mock.calls).toEqual([['8', highId]])
+    expect(wrapper.text()).toContain('已核验退役 0 台')
+    expect(wrapper.text()).toContain('结果未确认')
+    expect(wrapper.text()).toContain('未执行后续 1 台')
+    wrapper.unmount()
+  })
+  it('reports partial result and refuses further writes when permission is revoked', async () => {
+    batchFixture()
+    m.ready.mockResolvedValueOnce(ready).mockResolvedValueOnce(ready).mockResolvedValue({ ...ready, write_enabled: false })
+    const wrapper = open(); await flushPromises()
+    await chooseBatch(wrapper)
+    expect(m.retire.mock.calls).toEqual([['8', highId]])
+    expect(wrapper.text()).toContain('已核验退役 1 台')
+    expect(wrapper.text()).toContain('未执行写入')
+    wrapper.unmount()
+  })
+  it('fails before writing when the selected device readback has a different identity', async () => {
+    batchFixture()
+    const actualDetail = await m.detail('8', highId)
+    m.detail.mockClear()
+    m.detail.mockResolvedValueOnce({ ...actualDetail, device: { ...actualDetail.device, device_id: second.device_id } })
+    const wrapper = open(); await flushPromises()
+    await chooseBatch(wrapper)
+    expect(m.retire).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('校验失败（未执行写入）')
+    wrapper.unmount()
+  })
+
+  it('does not dispatch any batch retirement when confirmation is cancelled', async () => {
+    batchFixture()
+    m.confirm.mockResolvedValueOnce(false)
+    const wrapper = open(); await flushPromises()
+    await chooseBatch(wrapper)
+    expect(m.retire).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 
