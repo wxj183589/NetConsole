@@ -7,10 +7,10 @@ import RailHistoryV2View from './RailHistoryV2View.vue'
 import GroundArchiveWmeshSwitches from './GroundArchiveWmeshSwitches.vue'
 
 const binding = { siteId: '41', launchId: 'a'.repeat(32) }
-const runtime = vi.hoisted(() => ({ binding: undefined as { siteId: string; launchId: string } | undefined }))
+const runtime = vi.hoisted(() => ({ binding: undefined as { siteId: string; launchId: string } | undefined, clipboard: vi.fn(async (_text: string) => ({ success: true })) }))
 vi.mock('../../platform/runtime', async original => ({
   ...await original<typeof import('../../platform/runtime')>(), getRuntimeConfig: () => ({ integerPersistentReadOnly: runtime.binding, hostType: runtime.binding ? 'electron' : 'browser' }),
-  getPlatformRuntimeStatus: () => ({ state: 'ready' }), onPlatformRuntimeStatusChanged: () => () => undefined,
+  getPlatformRuntimeStatus: () => ({ state: 'ready' }), getPlatformAdapter: () => ({ writeClipboardText: runtime.clipboard }), onPlatformRuntimeStatusChanged: () => () => undefined,
 }))
 vi.mock('../../api/client', async original => ({ ...await original<typeof import('../../api/client')>(), apiRequest: vi.fn(), getHealth: vi.fn() }))
 const api = vi.mocked(apiRequest)
@@ -59,7 +59,7 @@ it('uses the selected backup management address and reads an approved native Sys
   const wrapper = shallowMount(GroundArchiveWmeshSwitches, { props: { nativeMode: true, nativeScope: binding, siteId: '41', mrId: '', startTime: '2026-12-22T00:00:00Z', endTime: '2026-12-22T00:01:00Z' } })
   try {
     await flushPromises()
-    const vm = wrapper.vm as unknown as { nativeDevice: string; nativeAddress: string; readNativeSwitches: () => Promise<void> }
+    const vm = wrapper.vm as unknown as { nativeDevice: string; nativeAddress: string; readNativeSwitches: () => Promise<void>; copyNativeEvidence: () => Promise<void> }
     vm.nativeDevice = '21'; await flushPromises(); vm.nativeAddress = '23'; await flushPromises()
     await vm.readNativeSwitches(); await flushPromises()
     expect(wrapper.findAll('details')).toHaveLength(1)
@@ -67,7 +67,13 @@ it('uses the selected backup management address and reads an approved native Sys
     expect(wrapper.get('details').text()).toContain('Dec 21 22:30:01')
     expect(wrapper.get('details').text()).toContain('original switch')
     expect(wrapper.get('details').text()).not.toContain('192.0.2.1')
+    await vm.copyNativeEvidence()
+    expect(runtime.clipboard).toHaveBeenCalledWith(expect.stringContaining('"MR-A","备用","192.0.2.2","2026-12-22T00:00:10.000000000Z"'))
+    expect(runtime.clipboard.mock.calls[0]?.[0]).not.toContain('192.0.2.1')
+    expect(wrapper.text()).toContain('已复制当前匹配记录')
     await wrapper.setProps({ nativeScope: undefined }); await flushPromises()
+    await vm.copyNativeEvidence()
+    expect(runtime.clipboard).toHaveBeenCalledTimes(1)
     expect(wrapper.find('details').exists()).toBe(false)
   } finally { wrapper.unmount() }
 })

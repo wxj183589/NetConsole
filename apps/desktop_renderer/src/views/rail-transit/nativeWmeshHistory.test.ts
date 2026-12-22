@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { approvedWmeshScope, selectNativeWmeshHistory, type NativeWmeshSelection } from './nativeWmeshHistory'
+import { approvedWmeshScope, nativeWmeshEvidenceCsv, selectNativeWmeshHistory, type NativeWmeshSelection } from './nativeWmeshHistory'
 import type { IntegerSyslogHistoryFact, IntegerSyslogHistoryPage } from '../../api/v2IntegerSyslog'
 
 const binding = { siteId: '41', launchId: 'a'.repeat(32) }
@@ -49,4 +49,14 @@ it('keeps link establishment, link disconnection and active-link switch distinct
   expect(selectNativeWmeshHistory(binding, scope, { ...selection, eventType: 'MESH_ACTIVELINK_SWITCH' }, evidence)).toEqual([row])
   expect(selectNativeWmeshHistory(binding, scope, { ...selection, eventType: 'MESH_LINKUP' }, evidence)).toEqual([up])
   expect(selectNativeWmeshHistory(binding, scope, { ...selection, eventType: 'MESH_LINKDOWN' }, evidence)).toEqual([down])
+})
+
+it('copies only approved evidence with nanosecond UTC receive time, original device clock and safe spreadsheet quoting', () => {
+  const fact = { ...row, received_ns: String(lower + 123456789n), message: '=HYPERLINK("https://example.invalid", "log")\nnext' }
+  const csv = nativeWmeshEvidenceCsv([fact], selection, 'MR, A')
+  expect(csv).toContain('"MR, A","备用","192.0.2.2","2026-12-22T00:00:00.123456789Z","Dec 21 21:12:01",""')
+  expect(csv).toContain('"0"')
+  expect(csv).toContain(`"'=HYPERLINK(""https://example.invalid"", ""log"")\nnext"`)
+  expect(csv).not.toContain(selection.deviceId)
+  expect(csv).not.toContain('undefined')
 })

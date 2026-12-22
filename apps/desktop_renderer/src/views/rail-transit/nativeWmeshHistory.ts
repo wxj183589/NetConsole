@@ -68,3 +68,30 @@ export function wmeshReceivedTime(value: string): string {
   return new Intl.DateTimeFormat('zh-CN', { year: 'numeric', month: '2-digit', day: '2-digit',
     hour: '2-digit', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3, hour12: false }).format(date)
 }
+
+/** A bounded extract of the already displayed records, not a full history export.
+ * Spreadsheet-safe text cells retain commas, quotes and multi-line log messages.
+ */
+export function nativeWmeshEvidenceCsv(rows: readonly IntegerSyslogHistoryFact[], selection: NativeWmeshSelection, deviceName: string): string {
+  const cell = (value: string | number | boolean | null | undefined): string => {
+    let text = String(value ?? '')
+    if (typeof value === 'string' && /^[\s\uFEFF]*[=+@-]|^[\t\r\n]/.test(text)) text = "'" + text
+    return '"' + text.replace(/"/g, '""') + '"'
+  }
+  const utc = (receivedNs: string): string => {
+    const ns = BigInt(receivedNs)
+    const wholeSeconds = ns / 1_000_000_000n
+    return new Date(Number(wholeSeconds * 1000n)).toISOString().replace(/\.000Z$/, `.${String(ns % 1_000_000_000n).padStart(9, '0')}Z`)
+  }
+  const header = ['MR 设备', '管理地址角色', '来源 IP', '接收时间 UTC', '设备钟原文', '设备时间（带偏移）', '传输协议',
+    '事件类型', '解析状态', '切出 Peer', 'Peer', '报告 RSSI', '切出报告 RSSI', '接口', '物理状态', '原因代码',
+    '主链路切换原因代码', '切出链路缺失', '日志内容']
+  const lines = rows.map(row => {
+    const radio = row.radio_event
+    return [deviceName, selection.role === 'PRIMARY' ? '主用' : '备用', row.source_ip, utc(row.received_ns), row.reported_time_text,
+      row.device_time_with_offset, row.transport, radio?.event_type, radio?.state, radio?.previous_peer_mac, radio?.peer_mac,
+      radio?.reported_rssi, radio?.previous_reported_rssi, radio?.interface_name, radio?.physical_state, radio?.reason_code,
+      radio?.switch_reason_code, radio?.old_active_link_missing, row.message].map(cell).join(',')
+  })
+  return [header.map(cell).join(','), ...lines].join('\r\n') + '\r\n'
+}

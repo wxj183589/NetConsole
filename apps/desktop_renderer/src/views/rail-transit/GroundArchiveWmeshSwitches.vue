@@ -1,11 +1,11 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { apiRequest } from '../../api/client'
-import { getRuntimeConfig, getPlatformRuntimeStatus } from '../../platform/runtime'
+import { getRuntimeConfig, getPlatformRuntimeStatus, getPlatformAdapter } from '../../platform/runtime'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getIntegerCatalogDevice, listIntegerCatalogDevices, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerWireId } from '../../api/v2IntegerCatalog'
 import { getIntegerSyslogHistory, getIntegerSyslogHistoryScope, type IntegerSyslogHistoryFact } from '../../api/v2IntegerSyslog'
-import { approvedWmeshScope, isWireId, selectNativeWmeshHistory, validWmeshWindow, wmeshReceivedTime, type NativeWmeshBinding, type NativeWmeshEventType } from './nativeWmeshHistory'
+import { approvedWmeshScope, isWireId, nativeWmeshEvidenceCsv, selectNativeWmeshHistory, validWmeshWindow, wmeshReceivedTime, type NativeWmeshBinding, type NativeWmeshEventType } from './nativeWmeshHistory'
 import V2SyslogRadioEventCell from '../devices/V2SyslogRadioEventCell.vue'
 
 interface WmeshSwitch {
@@ -49,6 +49,7 @@ const eventLabels: Record<NativeWmeshEventType, string> = {
 }
 const nativeCatalogLoading = ref(false)
 const nativeError = ref('')
+const copyStatus = ref('')
 let catalogRequest: AbortController | null = null
 let nativeHistoryRequest: AbortController | null = null
 const currentAddress = computed(() => nativeAddresses.value.find(row => String(row.address_id) === nativeAddress.value))
@@ -61,7 +62,7 @@ const nativeSelection = computed(() => {
     } : null
 })
 function resetNativeHistory() {
-  nativeHistoryRequest?.abort(); nativeRows.value = null; nativeError.value = ''; loading.value = false
+  nativeHistoryRequest?.abort(); nativeRows.value = null; nativeError.value = ''; copyStatus.value = ''; loading.value = false
 }
 function currentBinding(key: NativeWmeshBinding) {
   const runtime = getRuntimeConfig().integerPersistentReadOnly
@@ -127,6 +128,19 @@ async function readNativeSwitches() {
   } catch (cause) {
     if (!signal.aborted && currentBinding(key)) nativeError.value = cause instanceof Error ? cause.message : 'WMESH 历史不可读。'
   } finally { if (!signal.aborted && currentBinding(key)) loading.value = false }
+}
+async function copyNativeEvidence() {
+  const key = props.nativeScope; const selection = nativeSelection.value; const rows = nativeRows.value
+  if (!key || !selection || !rows?.length || !currentBinding(key)) return
+  const name = nativeDevices.value.find(device => String(device.device_id) === selection.deviceId)?.name
+  if (!name) return
+  try {
+    const result = await getPlatformAdapter().writeClipboardText(nativeWmeshEvidenceCsv(rows, selection, name))
+    if (!currentBinding(key) || nativeRows.value !== rows || nativeSelection.value !== selection) return
+    copyStatus.value = result.success ? '已复制当前匹配记录（CSV），仅包含当前已读取片段。' : '复制失败，请重试。'
+  } catch {
+    if (currentBinding(key) && nativeRows.value === rows && nativeSelection.value === selection) copyStatus.value = '复制失败，请重试。'
+  }
 }
 watch(() => [props.nativeMode, props.nativeScope?.siteId, props.nativeScope?.launchId], () => {
   catalogRequest?.abort(); resetNativeHistory(); nativeDevices.value = []; nativeCursor.value = null
@@ -205,6 +219,8 @@ async function readSwitches() {
       <p v-if="loading || nativeCatalogLoading" role="status">正在读取切换证据或设备目录…</p>
       <p v-if="nativeError" role="alert">{{ nativeError }}</p>
       <template v-if="nativeRows && nativeSelection">
+        <el-button v-if="nativeRows.length" :disabled="loading" @click="copyNativeEvidence">复制当前 {{ nativeRows.length }} 条记录（CSV）</el-button>
+        <p v-if="copyStatus" role="status">{{ copyStatus }}</p>
         <p v-if="!nativeRows.length">已验证片段内没有与所选地址及接收窗口匹配的{{ eventLabels[eventType] }}记录，不代表没有事件。</p>
         <details v-for="row in nativeRows" :key="String(row.sequence)">
           <summary>接收 {{ wmeshReceivedTime(row.received_ns) }} · {{ nativeDevices.find(device => String(device.device_id) === nativeSelection?.deviceId)?.name || 'MR' }} · {{ nativeSelection.role === 'PRIMARY' ? '主用' : '备用' }}管理地址 {{ row.source_ip }}</summary>
