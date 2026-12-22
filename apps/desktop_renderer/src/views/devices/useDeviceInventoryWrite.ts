@@ -29,6 +29,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
   const capability = ref<Capability>(disabled())
   const busy = ref(false)
   const state = ref('')
+  const batchRetireSummary = ref('')
   const visible = ref(false)
   const mode = ref<'create' | 'edit'>('create')
   const editing = ref('')
@@ -193,12 +194,84 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
     }
   }
 
+
+  // Native API supports individually confirmed retirement, not an atomic batch.
+  // Freeze selection before confirmation; never retry an uncertain write.
+  async function retireBatch(rows: InventoryDevice[]) {
+    if (!capability.value.retire || busy.value || rows.length < 2 || rows.length > 100 || rows.some(row => row.retired)) return
+    const site = scope.expectedSiteId, launch = scope.expectedLaunchId, stamp = generation
+    if (!active(site, launch, stamp)) return
+    const selection = rows.map(row => ({ ...row, id: identity(row.device_id) }))
+    if (new Set(selection.map(row => row.id)).size !== selection.length) return
+    busy.value = true
+    batchRetireSummary.value = ''
+    let completed = 0
+    let stopped = false
+    let dispatched = false
+    try {
+      if (!await confirm({ type: 'WARNING', title: '批量退役设备',
+        message: `确定逐项退役所选 ${selection.length} 台设备？`,
+        detail: selection.map(row => `${row.name}（${row.primary_address ?? row.backup_address ?? '无管理地址'}）`).join('、')
+          + '。逐项确认，不是原子批处理；遇到未确认或失败即停止，已退役项保留原整数身份及历史引用。',
+        confirmText: '确认逐项退役', width: 'min(960px, calc(100vw - 32px))' })) return
+      if (!active(site, launch, stamp)) return
+      for (const row of selection) {
+        dispatched = false
+        if (!active(site, launch, stamp)) return
+        const beforeRequest = readbackRequest = new AbortController()
+        const before = await getIntegerInventoryDetail(site, row.id, { signal: beforeRequest.signal })
+        if (!active(site, launch, stamp) || beforeRequest.signal.aborted) return
+        verifyBinding(before, site, launch)
+        if (identity(before.device.device_id) !== row.id || before.device.retired || before.device.name !== row.name
+          || before.device.kind !== row.kind || identity(before.device.org_id) !== identity(row.org_id)
+          || comparableAddress(before.addresses.items.find(item => item.role === 'PRIMARY')?.address ?? null) !== comparableAddress(row.primary_address)
+          || comparableAddress(before.addresses.items.find(item => item.role === 'BACKUP')?.address ?? null) !== comparableAddress(row.backup_address)) {
+          throw new Error('所选设备已变更，请核对当前资料')
+        }
+        if (!await refreshCapability() || !active(site, launch, stamp) || !capability.value.retire) {
+          throw new Error('当前运行范围未授权退役')
+        }
+        dispatched = true
+        const result = await retireIntegerCatalogDevice(site, row.id)
+        if (!active(site, launch, stamp)) return
+        verifyBinding(result, site, launch)
+        if (identity(result.device_id) !== row.id || result.retired !== true) throw new Error('退役回执未确认')
+        const afterRequest = readbackRequest = new AbortController()
+        const after = await getIntegerInventoryDetail(site, row.id, { signal: afterRequest.signal })
+        if (!active(site, launch, stamp) || afterRequest.signal.aborted) return
+        verifyBinding(after, site, launch)
+        if (identity(after.device.device_id) !== row.id || !after.device.retired) throw new Error('退役读回未确认')
+        completed++
+        dispatched = false
+        batchRetireSummary.value = `已核验退役 ${completed}/${selection.length} 台`
+      }
+    } catch {
+      stopped = true
+      if (!active(site, launch, stamp)) return
+      const name = selection[completed]?.name
+      batchRetireSummary.value = `已核验退役 ${completed} 台；${name ? `「${name}」` : '下一台设备'}${dispatched ? '结果未确认' : '校验失败（未执行写入）'}；未执行后续 ${selection.length - completed - (name ? 1 : 0)} 台。请刷新核对，不要重复提交。`
+      ElMessage.warning(batchRetireSummary.value)
+    } finally {
+      if (active(site, launch, stamp)) {
+        if (completed || stopped) await reload().catch(() => undefined)
+        if (active(site, launch, stamp)) {
+          if (!stopped && completed === selection.length) ElMessage.success(batchRetireSummary.value + '，历史身份保留')
+          busy.value = false
+          void refreshCapability()
+        }
+      } else if (stamp === generation) {
+        busy.value = false
+        batchRetireSummary.value = ''
+      }
+    }
+  }
+
   function reset() {
     generation++; statusRequest?.abort(); readbackRequest?.abort()
-    capability.value = disabled(); visible.value = false; editing.value = ''; busy.value = false; editorLoading.value = false; baselineAddresses.value = ''; state.value = ''
+    capability.value = disabled(); visible.value = false; editing.value = ''; busy.value = false; editorLoading.value = false; baselineAddresses.value = ''; state.value = ''; batchRetireSummary.value = ''
   }
   watch(() => [scope.expectedSiteId, scope.expectedLaunchId], () => { reset(); void refreshCapability() }, { immediate: true })
   onBeforeUnmount(() => { mounted = false; reset() })
 
-  return { capability, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire }
+  return { capability, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary }
 }
