@@ -260,7 +260,7 @@ def test_windows_native_static_export_and_additive_import(control_temp, tmp_path
     candidate_seed.mkdir()
     a, b = _snapshot(primary_seed, primary_id), _snapshot(candidate_seed, candidate_id)
 
-    root, operator, exports, inbox = [control_temp / name for name in ("synthetic-data", "operator", "exports", "inbox")]
+    root, operator, exports, inbox = [control_temp / name for name in ("synthetic-data", "NetConsole-V2-Operator", "exports", "inbox")]
     for item in (root, operator, exports, inbox):
         item.mkdir()
         _acl(item)
@@ -279,7 +279,29 @@ def test_windows_native_static_export_and_additive_import(control_temp, tmp_path
         with pytest.raises((FileExistsError, ValueError, OSError)):
             publisher.publish_static_catalog_export(held, filename, b, site_id=candidate_id)
     assert (exports / filename).read_bytes() == b
-    shutil.copyfile(exports / filename, inbox / filename)
+    control = operator / "catalog-control"
+    control.mkdir()
+    _acl(control)
+
+    def record_file(path, record):
+        path.write_bytes(json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode())
+
+    with pin_operator_private_windows_profile(control) as selected:
+        record_file(operator / "catalog-selection.json", {
+            "kind": "netconsole-v2-catalog-selection", "schema": 1, "site_id": encode_id(primary_id),
+            "volume_id": selected.volume_id, "file_id": selected.file_id,
+        })
+    record_file(control / "catalog-enrollment.json", {
+        "kind": "netconsole-v2-catalog-enrollment", "schema": 1, "site_id": encode_id(primary_id),
+        "state": "READY", "root": str(root), "site_schema": 3, "root_volume_id": primary.root_volume_id,
+        "root_file_id": primary.root_file_id, "static_snapshot_sha256": primary.static_snapshot_sha256,
+        "ready_marker_sha256": result.ready_marker_sha256,
+    })
+    with pin_operator_private_windows_profile(exports) as source:
+        record_file(operator / "catalog-export-target.json", {
+            "kind": "netconsole-v2-static-export-target", "schema": 1, "directory": str(exports),
+            "volume_id": source.volume_id, "file_id": source.file_id,
+        })
     with pin_operator_private_windows_profile(inbox) as source:
         record = {
             "candidate_site_id": encode_id(candidate_id), "filename": filename,
@@ -290,6 +312,19 @@ def test_windows_native_static_export_and_additive_import(control_temp, tmp_path
     (operator / "catalog-static-import.json").write_bytes(
         json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(),
     )
+    with pytest.raises(PermissionError):
+        import_prepare.prepare_static_catalog_import(operator, filename, review=lambda *_: None, confirm=lambda: False)
+    assert not (inbox / filename).exists()
+    reviewed = []
+    prepared = import_prepare.prepare_static_catalog_import(
+        operator, filename, review=lambda approved, digest: reviewed.append((approved.target_site_id, digest)),
+        confirm=lambda: True,
+    )
+    assert prepared == (candidate_id, filename, hashlib.sha256(b).hexdigest())
+    assert reviewed == [(candidate_id, prepared[2])]
+    with pytest.raises(FileExistsError):
+        import_prepare.prepare_static_catalog_import(operator, filename, review=lambda *_: None, confirm=lambda: True)
+    assert _tree_bytes(root / str(primary_id)) == before
     receipt = ApprovedCatalogReceipt(root, primary.root_volume_id, primary.root_file_id, primary_id, 3,
                                      primary.static_snapshot_sha256, result.ready_marker_sha256)
     approved = import_approval.read_static_catalog_import_approval(operator, receipt)
