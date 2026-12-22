@@ -25,6 +25,8 @@ _ORDER = {
     "quick_ping_facts": "session_id,probe_sequence",
     "heartbeat_facts": "run_id,sequence",
     "syslog_facts": "session_id,raw_stream_id,sequence",
+    "fit_ap_resource_facts": "task_id,session_id,observation_id",
+    "switch_port_facts": "task_id,session_id,fact_id",
     "collection_history_index": "operation,device_id,address_id,observed_at_ns,task_id",
     "ac_mesh_link_observations": "session_id,sequence,ordinal",
     "mr_mesh_link_observations": "session_id,sequence,ordinal",

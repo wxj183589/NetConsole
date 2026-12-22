@@ -137,7 +137,8 @@ describe('Electron shell product contract', () => {
     expect(statusPage).toContain('const statusTheme = desktopTheme')
     expect(statusPage).toContain('window.setBackgroundColor(statusBackground)')
     expect(source).toContain("isDark: () => desktopTheme === 'dark'")
-    const themeReport = source.slice(source.indexOf("if ('resolvedTheme' in report)"), source.indexOf("if (report.phase === 'failed'"))
+    const themeReportStart = source.lastIndexOf("if ('resolvedTheme' in report)")
+    const themeReport = source.slice(themeReportStart, source.indexOf("if (report.phase === 'failed'", themeReportStart))
     expect(themeReport).toContain('desktopTheme = report.resolvedTheme')
     expect(themeReport.indexOf('desktopTheme = report.resolvedTheme')).toBeLessThan(
       themeReport.indexOf('windowDisplayGates.get(window)?.acceptResolvedTheme()'),
