@@ -1,6 +1,6 @@
 """Read a fixed operator-side authorization for one initial Static import."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import json
 from pathlib import Path
@@ -22,6 +22,10 @@ _V1_FIELDS = {
     "static_snapshot_sha256", "inbox", "inbox_volume_id", "inbox_file_id",
 }
 _V2_FIELDS = _V1_FIELDS | {"filename"}
+_FIRST_FIELDS = {
+    "kind", "schema", "root", "root_volume_id", "root_file_id", "candidate_site_id",
+    "static_snapshot_sha256", "inbox", "inbox_volume_id", "inbox_file_id", "filename",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -91,3 +95,80 @@ def read_static_catalog_import_approval(
     return ApprovedStaticCatalogImport(
         plan, inbox, record["inbox_volume_id"], record["inbox_file_id"], filename,
     )
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovedFirstStaticCatalogImport:
+    """Existing BootstrapPin in the protected import receipt; not an enrollment."""
+
+    root: Path
+    plan: IntegerPersistentBootstrapPin
+    inbox: Path
+    volume_id: str
+    file_id: str
+    filename: str
+
+    @property
+    def target_site_id(self) -> int:
+        return self.plan.site_id_int
+
+    def apply(self):
+        return import_approved_static_snapshot(
+            self.root, self.plan, inbox=self.inbox, inbox_volume_id=self.volume_id,
+            inbox_file_id=self.file_id, filename=self.filename,
+        )
+
+
+@contextmanager
+def hold_first_static_catalog_import_approval(operator: Path):
+    """Read the explicit first-site case of the existing fixed import receipt.
+
+    Hold it across review and application. Never infer root, identity or
+    digest from the nominated package, and never create an approval file.
+    """
+    with pin_operator_private_windows_profile(operator) as control, ExitStack() as held:
+        handle, identity = control.api.open_checked(
+            control.canonical_root / _RECEIPT, held, directory=False, read_control=True, snapshot_reader=True,
+        )
+        control.acl.check(handle, protected=False)
+        if f"{int(identity.volume):016x}" != control.volume_id:
+            raise ValueError("Static import receipt crossed authority volume")
+
+        def read():
+            return control.api.read_snapshot(handle, control.api.snapshot_length(handle, 4096))
+
+        raw = read()
+        record = json.loads(raw.decode("utf-8"))
+        if (
+            type(record) is not dict or record.keys() != _FIRST_FIELDS
+            or record["kind"] != "netconsole-v2-static-import-approval"
+            or type(record["schema"]) is not int or record["schema"] != 3
+            or json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8") != raw
+            or type(record["root"]) is not str or type(record["inbox"]) is not str
+            or not _hex(record["inbox_volume_id"], 16) or not _hex(record["inbox_file_id"], 32)
+        ):
+            raise ValueError("invalid protected first Static import receipt")
+        root, inbox = Path(record["root"]), Path(record["inbox"])
+        if (
+            str(root) != record["root"] or str(inbox) != record["inbox"]
+            or not _canonical_absolute(root) or not _canonical_absolute(inbox)
+            or any(root.is_relative_to(path) or path.is_relative_to(root) for path in (control.canonical_root, inbox))
+            or inbox.is_relative_to(control.canonical_root) or control.canonical_root.is_relative_to(inbox)
+        ):
+            raise ValueError("first Static import DATA, inbox and control must be separate")
+        plan = IntegerPersistentBootstrapPin(
+            record["root_volume_id"], record["root_file_id"], record["candidate_site_id"], record["static_snapshot_sha256"],
+        )
+        if len({(plan.root_volume_id, plan.root_file_id), (record["inbox_volume_id"], record["inbox_file_id"]),
+                (control.volume_id, control.file_id)}) != 3:
+            raise ValueError("first Static import requires distinct native DATA, inbox and control identities")
+        approval = ApprovedFirstStaticCatalogImport(
+            root, plan, inbox, record["inbox_volume_id"], record["inbox_file_id"],
+            validate_static_snapshot_filename(record["filename"]),
+        )
+
+        def revalidate():
+            if read() != raw:
+                raise PermissionError("first Static import approval changed during review")
+
+        yield approval, revalidate

@@ -412,14 +412,22 @@ def _assert_first_import_readback(root, result, snapshot, ac, ap):
     return before
 
 
-def test_first_site_import_complete_schema4_with_synthetic_native_seam(tmp_path, monkeypatch):
+
+def _first_import_receipt(root, pin, kw):
+    return {"kind": "netconsole-v2-static-import-approval", "schema": 3,
+            "root": str(root), "root_volume_id": pin.root_volume_id, "root_file_id": pin.root_file_id,
+            "candidate_site_id": pin.site_id, "static_snapshot_sha256": pin.static_snapshot_sha256,
+            **kw, "inbox": str(kw["inbox"])}
+
+def test_first_site_import_complete_schema4_with_synthetic_native_seam(tmp_path, monkeypatch, capsys):
     """Actual bootstrap/SQLite/HTTP; only NTFS primitives are synthetic."""
     from netconsole.repositories import v2_persistent_catalog as catalog
 
     source, before_source, snapshot, ac, ap = _full_schema4_http_export(tmp_path, monkeypatch)
-    root, inbox = tmp_path / "fresh-data", tmp_path / "inbox"
+    root, inbox, operator = tmp_path / "fresh-data", tmp_path / "inbox", tmp_path / "NetConsole-V2-Operator"
     root.mkdir()
     inbox.mkdir()
+    operator.mkdir()
     filename = f"NetConsole-V2-Static-{source.site_id}.json"
     (inbox / filename).write_bytes(snapshot)
     volume = "12"*8
@@ -462,12 +470,14 @@ def test_first_site_import_complete_schema4_with_synthetic_native_seam(tmp_path,
 
     @contextmanager
     def hold(path):
-        assert path in (root, inbox)
+        assert path in (root, inbox, operator)
         with ExitStack() as held:
             yield SimpleNamespace(canonical_root=path, volume_id=volume, file_id=native.identity(path).file_id.hex(),
                                   api=native, acl=acl, held=held)
 
     monkeypatch.setattr(static_import, "pin_operator_private_windows_profile", hold)
+    monkeypatch.setattr(import_approval, "pin_operator_private_windows_profile", hold)
+    monkeypatch.setattr(import_prepare, "pin_operator_private_windows_profile", hold)
     monkeypatch.setattr(bootstrap, "pin_persistent_windows_root", hold)
     monkeypatch.setattr(storage_bootstrap, "pin_persistent_windows_root", hold)
     monkeypatch.setattr(catalog, "_Win32", lambda: native)
@@ -498,7 +508,50 @@ def test_first_site_import_complete_schema4_with_synthetic_native_seam(tmp_path,
     with pytest.raises(ValueError, match="site"):
         static_import.import_approved_static_snapshot(root, wrong_site, **kw)
     assert list(root.iterdir()) == []
-    result = static_import.import_approved_static_snapshot(root, approval, **kw)
+    receipt = operator / "catalog-static-import.json"
+    record = _first_import_receipt(root, approval, kw)
+    def write_receipt(value):
+        receipt.write_bytes(json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode())
+    for changes in ({"schema": 2}, {"root": str(inbox)}, {"filename": "../Static.json"},
+                    {"inbox_file_id": "a"*32}, {"static_snapshot_sha256": "d"*64}):
+        write_receipt(record | changes)
+        with pytest.raises((ValueError, PermissionError)):
+            import_prepare.import_first_approved_static_catalog(
+                operator, review=lambda *_: pytest.fail("bad receipt reached review"), confirm=lambda: True,
+            )
+        assert list(root.iterdir()) == []
+    write_receipt(record)
+    reviewed = []
+    with pytest.raises(PermissionError, match="confirmation"):
+        import_prepare.import_first_approved_static_catalog(
+            operator, review=lambda *fields: reviewed.append(fields), confirm=lambda: False,
+        )
+    assert reviewed == [(filename, "Independent site")] and list(root.iterdir()) == []
+    def change_receipt():
+        write_receipt(record | {"filename": "Other.json"})
+        return True
+    with pytest.raises(PermissionError, match="changed"):
+        import_prepare.import_first_approved_static_catalog(operator, review=lambda *_: None, confirm=change_receipt)
+    assert list(root.iterdir()) == []
+    write_receipt(record)
+    control_before = _tree_bytes(operator)
+    imported = []
+    first_import = import_prepare.import_first_approved_static_catalog
+    def observed_import(*args, **kwargs):
+        result = first_import(*args, **kwargs)
+        imported.append(result)
+        return result
+    prompts = []
+    monkeypatch.setattr(import_prepare, "_local_console", lambda **_: True)
+    monkeypatch.setattr(import_prepare, "_windows_operator_directory", lambda: operator)
+    monkeypatch.setattr(import_prepare, "import_first_approved_static_catalog", observed_import)
+    monkeypatch.setattr("builtins.input", lambda prompt: prompts.append(prompt) or "IMPORT")
+    assert import_prepare.main(["--confirm-first-import"]) == 0
+    result, = imported
+    assert prompts == ["Import this approved package? Type IMPORT: "]
+    output = capsys.readouterr().out
+    assert filename in output and "Independent site" in output and "separate READY enrollment" in output
+    assert _tree_bytes(operator) == control_before  # no enrollment or launch grant produced
     before = _assert_first_import_readback(root, result, snapshot, ac, ap)
     with pytest.raises(FileExistsError):
         static_import.import_approved_static_snapshot(root, approval, **kw)
@@ -533,8 +586,8 @@ def test_windows_native_first_site_import_complete_schema4(control_temp, tmp_pat
     from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile, pin_persistent_windows_root
 
     source, before_source, snapshot, ac, ap = _full_schema4_http_export(tmp_path, monkeypatch)
-    root, inbox = control_temp / "fresh-data", control_temp / "first-import-inbox"
-    for path in (root, inbox):
+    root, inbox, operator = control_temp / "fresh-data", control_temp / "first-import-inbox", control_temp / "NetConsole-V2-Operator"
+    for path in (root, inbox, operator):
         path.mkdir()
         _acl(path)
     filename = f"NetConsole-V2-Static-{source.site_id}.json"
@@ -548,7 +601,14 @@ def test_windows_native_first_site_import_complete_schema4(control_temp, tmp_pat
         pin = bootstrap.IntegerPersistentBootstrapPin(
             held.volume_id, held.file_id, str(source.site_id), hashlib.sha256(snapshot).hexdigest(),
         )
-    result = static_import.import_approved_static_snapshot(root, pin, **kw)
+    (operator / "catalog-static-import.json").write_bytes(json.dumps(
+        _first_import_receipt(root, pin, kw), sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+    ).encode())
+    control_before = _tree_bytes(operator)
+    result = import_prepare.import_first_approved_static_catalog(
+        operator, review=lambda name, site: (name == filename and site == "Independent site"), confirm=lambda: True,
+    )
+    assert _tree_bytes(operator) == control_before
     before = _assert_first_import_readback(root, result, snapshot, ac, ap)
     with pytest.raises(FileExistsError):
         static_import.import_approved_static_snapshot(root, pin, **kw)

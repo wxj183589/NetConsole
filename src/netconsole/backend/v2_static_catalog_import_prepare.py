@@ -8,6 +8,7 @@ from pathlib import Path
 
 from netconsole.application.rail_transit.v2_static_catalog_import_approval import (
     ApprovedStaticCatalogImport,
+    hold_first_static_catalog_import_approval,
     read_static_catalog_import_approval,
 )
 from netconsole.application.rail_transit.v2_static_catalog_publish import (
@@ -26,6 +27,7 @@ from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_wind
 
 _COMMAND = "--v2-static-import-prepare"
 _MODE = "--confirm-prepare"
+_FIRST_MODE = "--confirm-first-import"
 
 
 def _read_approved_import(operator: Path) -> tuple[object, object, ApprovedStaticCatalogImport]:
@@ -121,6 +123,30 @@ def prepare_static_catalog_import(
             return approval.target_site_id, filename, digest
 
 
+
+def import_first_approved_static_catalog(
+    operator: Path, *, review: Callable[[str, str], None], confirm: Callable[[], bool],
+):
+    """Local explicit first-site import with the same independent inbox grant."""
+    if not isinstance(operator, Path) or operator.name != "NetConsole-V2-Operator":
+        raise PermissionError("fixed native operator directory required")
+    with hold_first_static_catalog_import_approval(operator) as (approval, revalidate):
+        with pin_operator_private_windows_profile(approval.inbox) as inbox:
+            if (inbox.volume_id, inbox.file_id) != (approval.volume_id, approval.file_id):
+                raise ValueError("Static import inbox identity changed")
+            raw = _read_exported_snapshot(inbox, approval.filename, approval.target_site_id)
+            if sha256(raw).hexdigest() != approval.plan.static_snapshot_sha256:
+                raise ValueError("first Static snapshot does not match the approved digest")
+            snapshot = preflight_static_snapshot(raw, expected_site_id=approval.target_site_id)
+            review(approval.filename, snapshot.records["site_profile"][0]["display_name"])
+            if confirm() is not True:
+                raise PermissionError("explicit first Static import confirmation required")
+            revalidate()
+            # The existing importer independently repeats identity, digest and
+            # empty-root verification. No Catalog enrollment is produced here.
+            return approval.apply()
+
+
 def _operator_required() -> int:
     print("NETCONSOLE_V2_STATIC_IMPORT_PREPARE_REQUIRES_LOCAL_OPERATOR", file=sys.stderr)
     return 1
@@ -128,8 +154,23 @@ def _operator_required() -> int:
 
 def main(argv: list[str] | None = None) -> int:
     args = sys.argv[1:] if argv is None else argv
-    if args != [_MODE] or not _local_console(packaged=False):
+    if args not in ([_MODE], [_FIRST_MODE]) or not _local_console(packaged=False):
         return _operator_required()
+    if args == [_FIRST_MODE]:
+        try:
+            def review_first(filename: str, display_name: str) -> None:
+                print(f"Approved first-site package: {filename}; site: {display_name!r}.")
+                print("This imports only into the independently approved empty DATA root; no collection or launch is granted.")
+
+            import_first_approved_static_catalog(
+                _windows_operator_directory(), review=review_first,
+                confirm=lambda: input("Import this approved package? Type IMPORT: ") == "IMPORT",
+            )
+        except (OSError, PermissionError, RuntimeError, TypeError, ValueError, EOFError):
+            print("NETCONSOLE_V2_FIRST_STATIC_IMPORT_UNCONFIRMED; retain partial or existing DATA.", file=sys.stderr)
+            return 1
+        print("NETCONSOLE_V2_FIRST_STATIC_IMPORTED; separate READY enrollment is required before launch.")
+        return 0
     try:
         filename = input("Enter the exact approved exported filename: ")
 
@@ -155,7 +196,7 @@ def main(argv: list[str] | None = None) -> int:
 
 
 def packaged_main() -> int:
-    if sys.argv[1:] != [_COMMAND, _MODE] or not _local_console(packaged=True):
+    if sys.argv[1:] not in ([_COMMAND, _MODE], [_COMMAND, _FIRST_MODE]) or not _local_console(packaged=True):
         return _operator_required()
     from netconsole.backend.v2_persistent_product_child import _packaged_renderer_root
 
@@ -163,7 +204,7 @@ def packaged_main() -> int:
         _packaged_renderer_root()
     except (OSError, RuntimeError, ValueError):
         return _operator_required()
-    return main([_MODE])
+    return main(sys.argv[2:])
 
 
 if __name__ == "__main__":
