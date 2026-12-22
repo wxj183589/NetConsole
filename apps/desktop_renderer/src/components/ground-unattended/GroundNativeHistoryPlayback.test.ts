@@ -6,11 +6,12 @@ import GroundNativeHistoryPlayback from './GroundNativeHistoryPlayback.vue'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 
 const binding = { siteId: '19', launchId: 'a'.repeat(32) }
-const mocks = vi.hoisted(() => ({ ready: vi.fn(), devices: vi.fn(), detail: vi.fn(), index: vi.fn(), scope: vi.fn(), facts: vi.fn(), heartbeat: vi.fn(), syslog: vi.fn(), unassociated: vi.fn(), liveSyslog: vi.fn(), runtime: vi.fn(), status: vi.fn(), clipboard: vi.fn() }))
+const mocks = vi.hoisted(() => ({ ready: vi.fn(), devices: vi.fn(), detail: vi.fn(), index: vi.fn(), scope: vi.fn(), facts: vi.fn(), heartbeat: vi.fn(), nativeHeartbeatFacts: vi.fn(), syslog: vi.fn(), unassociated: vi.fn(), liveSyslog: vi.fn(), runtime: vi.fn(), status: vi.fn(), clipboard: vi.fn() }))
 vi.mock('../../api/v2IntegerCatalog', async original => ({ ...await original<typeof import('../../api/v2IntegerCatalog')>(),
   getIntegerRuntimeReady: mocks.ready, listIntegerCatalogDevices: mocks.devices, getIntegerCatalogDevice: mocks.detail, getIntegerQuickPingHistory: mocks.facts,
 }))
 vi.mock('../../api/v2IntegerHistoryIndex', async original => ({ ...await original<typeof import('../../api/v2IntegerHistoryIndex')>(), getIntegerHistoryIndex: mocks.index, getIntegerHistoryIndexScope: mocks.scope, getCopyHeartbeatFact: mocks.heartbeat }))
+vi.mock('../../api/v2IntegerHeartbeat', async original => ({ ...await original<typeof import('../../api/v2IntegerHeartbeat')>(), getIntegerHeartbeatFacts: mocks.nativeHeartbeatFacts }))
 vi.mock('./QuickPingChart.vue', async () => {
   const { defineComponent, h } = await import('vue')
   return { default: defineComponent({ name: 'QuickPingChart', props: { rows: Array, discreteSamples: Boolean, active: Boolean, intervalMs: Number, start: String, end: String },
@@ -196,6 +197,40 @@ it('plots one copied Heartbeat probe with actual persisted target and explicit t
   expect(chart.exists()).toBe(true)
   expect(chart.props('rows')).toEqual([{ received_at: row.received_at, target_ip: '备用管理地址 · 10.0.0.4', status: 'PACKET_LOSS', rtt_display_ms: null, loss_percent: 100 }])
   expect(wrapper.text()).toContain('一个 Heartbeat 探测')
+  wrapper.unmount()
+})
+it('reads a current-run Heartbeat fact only when its persisted identity and timestamp match the selected History row', async () => {
+  const hbRow = { ...row, session_id: null, run_id: 9, sequence: 1, task_id: null, capture_launch_id: null }
+  mocks.index.mockResolvedValue({ items: [hbRow], has_more: false, next_cursor: null })
+  mocks.nativeHeartbeatFacts.mockResolvedValue({ ...wire, model: 'netconsole-v2-integer', schema_version: 1, run_id: 9, facts: [
+    { run_id: 9, sequence: 1, site_id: 19, source_id: 4, generation_id: 5, device_id: 17, address_id: 13, role: 'BACKUP', received_at: hbRow.received_at, probe_sequence: 1, outcome: 'NO_REPLY', rtt_ms: null, timeout_ms: 120 },
+  ], count: 1 })
+  const wrapper = open(); await flushPromises()
+  wrapper.findAllComponents({ name: 'ElSelect' })[0]!.vm.$emit('update:modelValue', 'HEARTBEAT')
+  wrapper.findAllComponents({ name: 'ElSelect' })[1]!.vm.$emit('update:modelValue', '17'); await flushPromises()
+  wrapper.findAllComponents({ name: 'ElSelect' })[2]!.vm.$emit('update:modelValue', '13')
+  wrapper.findComponent({ name: 'ElDatePicker' }).vm.$emit('update:modelValue', [new Date('2026-12-21T00:00:00Z'), new Date('2026-12-22T00:00:00Z')]); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '查询回放')!.trigger('click'); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '查看采样')!.trigger('click'); await flushPromises()
+  expect(mocks.nativeHeartbeatFacts).toHaveBeenCalledWith({ siteId: '19', launchId: binding.launchId }, expect.anything())
+  expect(wrapper.find('[data-testid="actual-probe-chart"]').exists()).toBe(true)
+  expect(wrapper.text()).toContain('Current Facts 未记录')
+  expect(wrapper.text()).not.toContain('副本 Heartbeat 采样事实暂不可读')
+  wrapper.unmount()
+})
+it('does not display a current Heartbeat fact when the selected History identity differs', async () => {
+  const hbRow = { ...row, session_id: null, run_id: 9, sequence: 1, task_id: null, capture_launch_id: null }
+  mocks.index.mockResolvedValue({ items: [hbRow], has_more: false, next_cursor: null })
+  mocks.nativeHeartbeatFacts.mockResolvedValue({ ...wire, model: 'netconsole-v2-integer', schema_version: 1, run_id: 10, facts: [], count: 0 })
+  const wrapper = open(); await flushPromises()
+  wrapper.findAllComponents({ name: 'ElSelect' })[0]!.vm.$emit('update:modelValue', 'HEARTBEAT')
+  wrapper.findAllComponents({ name: 'ElSelect' })[1]!.vm.$emit('update:modelValue', '17'); await flushPromises()
+  wrapper.findAllComponents({ name: 'ElSelect' })[2]!.vm.$emit('update:modelValue', '13')
+  wrapper.findComponent({ name: 'ElDatePicker' }).vm.$emit('update:modelValue', [new Date('2026-12-21T00:00:00Z'), new Date('2026-12-22T00:00:00Z')]); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '查询回放')!.trigger('click'); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '查看采样')!.trigger('click'); await flushPromises()
+  expect(wrapper.find('[data-testid="actual-probe-chart"]').exists()).toBe(false)
+  expect(wrapper.text()).toContain('当前 Heartbeat 事实与所选历史记录不匹配')
   wrapper.unmount()
 })
 

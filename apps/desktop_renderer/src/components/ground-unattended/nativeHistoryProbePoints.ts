@@ -7,6 +7,9 @@ export interface NativeProbeChart {
   end: string
 }
 type ProbeFact = Pick<IntegerQuickPingFact, 'received_at' | 'outcome' | 'rtt_ms'>
+export type HeartbeatProbeFact = Pick<CopyHeartbeatFact, 'received_at' | 'probe_sequence' | 'outcome' | 'rtt_ms' | 'timeout_ms'> & {
+  observed_target: string | null
+}
 
 /** Plot persisted outcomes only. No inferred cadence, loss samples, or current-IP identity. */
 function actualProbeChart(facts: ProbeFact[], targetLabel: string): NativeProbeChart | undefined {
@@ -30,7 +33,7 @@ export function completeQuickPingProbeChart(facts: IntegerQuickPingFact[], roleL
   return actualProbeChart(facts, historicalAddress ? `${roleLabel} · ${historicalAddress}` : roleLabel)
 }
 
-export function singleHeartbeatProbeChart(fact: CopyHeartbeatFact, roleLabel: string): NativeProbeChart | undefined {
+export function singleHeartbeatProbeChart(fact: HeartbeatProbeFact, roleLabel: string): NativeProbeChart | undefined {
   // A single verified persisted Heartbeat fact is one probe, not the complete run or a continuous trend.
-  return actualProbeChart([fact], `${roleLabel} · ${fact.observed_target}`)
+  return actualProbeChart([fact], `${roleLabel} · ${fact.observed_target || '实际探测地址未记录'}`)
 }

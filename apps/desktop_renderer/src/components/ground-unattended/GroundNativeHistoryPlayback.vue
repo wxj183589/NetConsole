@@ -9,12 +9,13 @@ import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getIntegerCatalogDevice, getIntegerRuntimeReady, listIntegerCatalogDevices, getIntegerQuickPingHistory,
   integerQuickPingIdText, quickPingHistoryTarget, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerQuickPingFact, type IntegerWireId } from '../../api/v2IntegerCatalog'
 import { getIntegerHistoryIndex, getIntegerHistoryIndexScope, getCopyHeartbeatFact, historyScopeMatches as scopeMatches, type CopyHeartbeatFact, type HistoryCursor, type HistoryIndexItem, type HistoryIndexPage, type HistoryKind, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
+import { getIntegerHeartbeatFacts, integerHeartbeatIdText, type IntegerHeartbeatFact } from '../../api/v2IntegerHeartbeat'
 import { getCopySyslogHistory, type SyslogReplaySelection, type CopySyslogPage, type CopySyslogCursor, type MappedSyslogFact } from '../../api/v2CopySyslogHistory'
 import { getLiveSyslogReplay, type LiveSyslogReplayPage } from '../../api/v2LiveSyslogReplay'
 import { historyPageClipboard } from './nativeHistoryPageClipboard'
 import QuickPingChart from './QuickPingChart.vue'
 import GroundCopyUnassociatedSyslog from './GroundCopyUnassociatedSyslog.vue'
-import { completeQuickPingProbeChart, singleHeartbeatProbeChart } from './nativeHistoryProbePoints'
+import { completeQuickPingProbeChart, singleHeartbeatProbeChart, type HeartbeatProbeFact } from './nativeHistoryProbePoints'
 import { MAX_HISTORY_REVIEW_ROWS, reviewHistoryRange, type HistoryReviewResult } from './nativeHistoryRangeReview'
 import HistoryV2TimeNavigator from '../charts/HistoryV2TimeNavigator.vue'
 import { historyObservationKey, syslogObservationKey, observationPageMarkers, observationMarkerDomain, observedPageWindow, aroundObservedTime, sameReplayTarget, type ReplayTimeWindow } from './nativeHistoryPageNavigation'
@@ -76,7 +77,8 @@ const historicalAddress = ref<string | null>(null)
 const factEvidence = ref<'independent' | 'copy'>('independent')
 const stoppedCopy = ref(false)
 const unassociatedMode = ref(false)
-const heartbeatFact = ref<CopyHeartbeatFact>()
+type HeartbeatReplayFact = HeartbeatProbeFact & { evidence: 'independent' | 'copy' }
+const heartbeatFact = ref<HeartbeatReplayFact>()
 let catalogRequest: AbortController | undefined
 let historyRequest: AbortController | undefined
 let factRequest: AbortController | undefined
@@ -387,15 +389,35 @@ async function readFacts(row: HistoryIndexItem) {
 async function readHistoryFact(row: HistoryIndexItem) {
   const requested = queryScope.value
   if (requested?.kind === 'QUICK_PING') return readFacts(row)
-  if (!requested || requested.kind !== 'HEARTBEAT' || !stoppedCopy.value) return
+  if (!requested || requested.kind !== 'HEARTBEAT') return
   clearFacts(); factLoading.value = true
   const controller = factRequest = new AbortController()
   try {
-    const fact = await getCopyHeartbeatFact(requested, row, controller.signal)
+    let fact: HeartbeatReplayFact
+    if (stoppedCopy.value) {
+      const copy = await getCopyHeartbeatFact(requested, row, controller.signal)
+      fact = { ...copy, evidence: 'copy' }
+    } else {
+      const result = await getIntegerHeartbeatFacts({ siteId: requested.siteId, launchId: requested.launchId }, controller.signal)
+      const selected = result.facts.find(item => integerHeartbeatIdText(item.sequence) === integerHeartbeatIdText(row.sequence))
+      if (integerHeartbeatIdText(row.run_id) !== integerHeartbeatIdText(result.run_id) || !selected
+        || integerHeartbeatIdText(selected.site_id) !== requested.siteId
+        || integerHeartbeatIdText(selected.source_id) !== integerHeartbeatIdText(row.source_id)
+        || integerHeartbeatIdText(selected.generation_id) !== integerHeartbeatIdText(row.generation_id)
+        || integerHeartbeatIdText(selected.device_id) !== requested.deviceId
+        || integerHeartbeatIdText(selected.address_id) !== requested.addressId
+        || selected.role !== requested.role
+        || typeof selected.received_at !== 'string' || !Number.isFinite(Date.parse(selected.received_at))
+        || new Date(selected.received_at).toISOString() !== row.received_utc) throw new Error('当前 Heartbeat Facts 与所选历史身份不匹配')
+      fact = { ...heartbeatDisplayFact(selected), evidence: 'independent' }
+    }
     if (factRequest !== controller || !current(requested, controller)) return
     heartbeatFact.value = fact
-  } catch { if (factRequest === controller && current(requested, controller)) factError.value = '副本 Heartbeat 采样事实暂不可读。' }
+  } catch { if (factRequest === controller && current(requested, controller)) factError.value = stoppedCopy.value ? '副本 Heartbeat 采样事实暂不可读。' : '当前 Heartbeat 事实与所选历史记录不匹配，未显示采样。' }
   finally { if (factRequest === controller) factLoading.value = false }
+}
+function heartbeatDisplayFact(fact: IntegerHeartbeatFact): HeartbeatProbeFact {
+  return { received_at: fact.received_at, probe_sequence: fact.probe_sequence, outcome: fact.outcome, rtt_ms: fact.rtt_ms, timeout_ms: fact.timeout_ms, observed_target: null }
 }
 function rowKey(row: HistoryIndexItem) { return historyObservationKey(row, queryScope.value?.kind === 'HEARTBEAT' ? 'HEARTBEAT' : 'QUICK_PING') }
 const columns: NcTableColumn<HistoryIndexItem>[] = [
@@ -537,7 +559,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
     <section v-if="page" aria-label="历史时间轴" class="playback-results">
       <p class="playback-boundary">{{ selectedDevice?.name }} · 当前目录 {{ selectedAddress?.address }}；历史身份以持久记录为准。</p>
       <NcDataTable table-id="ground-native-history-timeline" route-key="rail.ground-history-playback" :data="visibleHistoryItems" :columns="columns" :row-key="rowKey" max-height="360" empty-text="当前条件没有已提交事实" auto-height>
-        <template #cell-actions="{ row }"><el-button link type="primary" @click.stop="focusObservation(rowKey(row))">定位时间</el-button><el-button v-if="kind === 'QUICK_PING' || stoppedCopy" link type="primary" :loading="factLoading" @click="readHistoryFact(row)">查看采样</el-button><span v-else>事实明细暂未接管</span><el-button link type="primary" @click="showNeighbors(row)">前后采样</el-button><el-button link type="primary" @click="showNearbyLogs(row)">附近日志</el-button></template>
+        <template #cell-actions="{ row }"><el-button link type="primary" @click.stop="focusObservation(rowKey(row))">定位时间</el-button><el-button v-if="kind === 'QUICK_PING' || kind === 'HEARTBEAT'" link type="primary" :loading="factLoading" @click="readHistoryFact(row)">查看采样</el-button><span v-else>事实明细暂未接管</span><el-button link type="primary" @click="showNeighbors(row)">前后采样</el-button><el-button link type="primary" @click="showNearbyLogs(row)">附近日志</el-button></template>
       </NcDataTable>
       <div class="timeline-controls"><el-button :disabled="loading || copying || !page.items.length" @click="copyCurrentPage">{{ focusedObservationKey ? '复制当前可见记录' : '复制当前页' }}</el-button><el-button :disabled="loading || pageNumber === 0" @click="readPage(pageNumber - 1, cursors[pageNumber - 1])">上一页</el-button><span>第 {{ pageNumber + 1 }} 页</span><el-button :disabled="loading || !page.has_more || page.next_cursor === null" @click="readPage(pageNumber + 1, page.next_cursor ?? undefined)">下一页</el-button></div>
     </section>
@@ -591,8 +613,8 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
     </section>
     <p v-else-if="facts.length" class="playback-boundary">当前选定范围内采样事实不完整或接收时间无法区分；仅显示已核验明细，不绘制推测曲线。</p>
     <section v-if="heartbeatFact" class="track" aria-label="Heartbeat 采样明细">
-      <h3>Heartbeat 采样明细</h3><p class="playback-boundary">整站副本已验证清单内的已提交事实，未重新验证源站 Raw。</p>
-      <el-descriptions :column="2" border><el-descriptions-item label="接收时间">{{ format(heartbeatFact.received_at) }}</el-descriptions-item><el-descriptions-item label="实际探测地址">{{ heartbeatFact.observed_target }}</el-descriptions-item><el-descriptions-item label="探测结果">{{ heartbeatFact.outcome === 'REPLY' ? '收到回复' : '未收到回复' }}</el-descriptions-item><el-descriptions-item label="RTT (ms)">{{ heartbeatFact.rtt_ms ?? '未知' }}</el-descriptions-item><el-descriptions-item label="超时设置 (ms)">{{ heartbeatFact.timeout_ms }}</el-descriptions-item></el-descriptions>
+      <h3>Heartbeat 采样明细</h3><p class="playback-boundary">{{ heartbeatFact.evidence === 'copy' ? '整站副本已验证清单内的已提交事实，未重新验证源站 Raw。' : '当前运行已提交事实；Current Facts 未保存实际探测地址。' }}</p>
+      <el-descriptions :column="2" border><el-descriptions-item label="接收时间">{{ format(heartbeatFact.received_at) }}</el-descriptions-item><el-descriptions-item label="实际探测地址">{{ heartbeatFact.observed_target || 'Current Facts 未记录' }}</el-descriptions-item><el-descriptions-item label="探测结果">{{ heartbeatFact.outcome === 'REPLY' ? '收到回复' : '未收到回复' }}</el-descriptions-item><el-descriptions-item label="RTT (ms)">{{ heartbeatFact.rtt_ms ?? '未知' }}</el-descriptions-item><el-descriptions-item label="超时设置 (ms)">{{ heartbeatFact.timeout_ms }}</el-descriptions-item></el-descriptions>
     </section>
     <section v-if="facts.length" class="track" aria-label="快速 Ping 采样明细">
       <h3>快速 Ping 采样明细</h3><p class="playback-boundary">历史地址：{{ historicalAddress ?? '未保留字面 IP' }}；{{ factEvidence === 'copy' ? '整站副本已验证清单内的已提交事实，未重新验证源站 Raw。' : '仅显示独立核验的样本。' }}</p>
