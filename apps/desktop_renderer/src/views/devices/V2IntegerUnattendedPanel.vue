@@ -144,5 +144,5 @@ onBeforeUnmount(reset)
 .controls, .confirmation { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
 .confirmation { padding: 8px; border: 1px solid currentColor; }
 table { width: 100%; border-collapse: collapse; margin: 8px 0; }
-th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--el-border-color, #d1d5db); }
+th, td { text-align: left; padding: 8px; border-bottom: 1px solid var(--el-border-color); }
 </style>
