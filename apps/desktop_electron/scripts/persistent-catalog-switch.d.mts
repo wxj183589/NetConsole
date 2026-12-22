@@ -3,7 +3,7 @@ export function runCatalogSiteWindows(options: {
   launch: (siteId?: string) => Promise<OwnedPersistentCatalog>
   present: (owned: OwnedPersistentCatalog) => Promise<string | undefined>
   isStopping: () => boolean
-  onCloseUnconfirmed?: () => Promise<void>
+  onCloseUnconfirmed?: (context?: { copyReadonly: true; terminal: boolean }) => Promise<void>
 }): Promise<void>
 
 export function bindCatalogWindowTitle(window: Electron.BrowserWindow, owned: OwnedPersistentCatalog, surface: 'catalog' | 'product'): void

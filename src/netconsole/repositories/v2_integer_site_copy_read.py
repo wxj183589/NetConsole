@@ -15,7 +15,7 @@ from hmac import compare_digest
 import json
 import os
 from pathlib import Path
-from threading import Event
+from threading import Condition, Event
 
 from netconsole.core.v2_integer_identity import decode_id, require_id
 from netconsole.repositories.v2_integer_foundation import _DATA_LAYERS, _SCHEMA_VERSION
@@ -252,10 +252,81 @@ def _verify_copied_payload(
     return site
 
 
+
+class _TrackedCopyConnection:
+    """Preserve the native read-only connection and track its actual close."""
+
+    def __init__(self, connection, released):
+        self._connection = connection
+        self._released = released
+
+    def __getattr__(self, name):
+        return getattr(self._connection, name)
+
+    def __enter__(self):
+        self._connection.__enter__()
+        return self
+
+    def __exit__(self, *args):
+        return self._connection.__exit__(*args)
+
+    def close(self):
+        self._connection.close()
+        if self._released is not None:
+            released, self._released = self._released, None
+            released()
+
+
+class _StoppedCopyReadLease:
+    """No new queries after stop; cancel SQLite work and count real connections."""
+
+    def __init__(self, site: _ReadOnlySite):
+        self._site = site
+        self.directory = site.directory
+        self.site_id = site.site_id
+        self._stopping = Event()
+        self._condition = Condition()
+        self._connections = 0
+
+    def active(self):
+        return self._site.active() and not self._stopping.is_set()
+
+    def begin_shutdown(self):
+        with self._condition:
+            self._stopping.set()
+
+    def wait_drained(self, timeout=5):
+        with self._condition:
+            return self._condition.wait_for(lambda: self._connections == 0, timeout)
+
+    def _released(self):
+        with self._condition:
+            self._connections -= 1
+            self._condition.notify_all()
+
+    def _open(self, store):
+        with self._condition:
+            if not self.active():
+                raise ValueError("stopped-copy lease is not active")
+            self._connections += 1
+        db = None
+        try:
+            db = self._site._open(store)
+            # Runs in the SQLite worker thread; no cross-thread cursor access
+            # and no source mutation. A long scan stops promptly on shutdown.
+            db.set_progress_handler(lambda: int(self._stopping.is_set()), 1000)
+            return _TrackedCopyConnection(db, self._released)
+        except BaseException:
+            if db is not None:
+                db.close()
+            self._released()
+            raise
+
+
 @contextmanager
 def open_verified_stopped_site_copy(
     enrollment: TrustedStoppedSiteCopyEnrollment, manifest: bytes,
-) -> Iterator[_ReadOnlySite]:
+) -> Iterator[_StoppedCopyReadLease]:
     """Hold and verify exact copied bytes, then expose only closed read-only stores."""
     if type(enrollment) is not TrustedStoppedSiteCopyEnrollment:
         raise ValueError("trusted stopped-site copy enrollment is required")
@@ -281,7 +352,13 @@ def open_verified_stopped_site_copy(
             enrollment.directory, enrollment.destination_volume_id, enrollment.destination_file_id,
         ):
             raise ValueError("copied site differs from the approved native directory")
-        yield _verify_copied_payload(root, entries, enrollment.site_id)
+        lease = _StoppedCopyReadLease(_verify_copied_payload(root, entries, enrollment.site_id))
+        try:
+            yield lease
+        finally:
+            lease.begin_shutdown()
+            if not lease.wait_drained():
+                raise RuntimeError("stopped-copy SQLite connections did not drain")
 
 
 __all__ = ["TrustedStoppedSiteCopyEnrollment", "open_verified_stopped_site_copy"]

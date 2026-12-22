@@ -255,3 +255,93 @@ test('Static import menu gives only the exact native preparation command', () =>
     assert.match(notices[0].detail, /键入 PREPARE/)
   }
 })
+
+test('native copy menu token opens only independently approved digest after prior clean close', async () => {
+  const digest = 'a'.repeat(64)
+  const choice = 'copy:' + digest
+  const events = []
+  await runCatalogSiteWindows({
+    isStopping: () => false,
+    launch: async request => {
+      events.push(['launch', request])
+      if (request === choice) return {siteId: a, siteChoices: [a], copyReadonly: true,
+        close: async () => events.push(['close-copy'])}
+      assert.equal(request, undefined)
+      return {siteId: a, siteChoices: [a], copyReadonly: false, copyReaderScope: {digest},
+        close: async () => events.push(['close-source'])}
+    },
+    present: async owned => {
+      events.push(['window', owned.copyReadonly])
+      return owned.copyReadonly ? undefined : choice
+    },
+  })
+  assert.deepEqual(events, [['launch', undefined], ['window', false], ['close-source'],
+    ['launch', choice], ['window', true], ['close-copy']])
+})
+
+test('forged, missing or copy-origin copy selection never launches a second child', async () => {
+  const digest = 'a'.repeat(64)
+  for (const [owned, choice] of [
+    [{copyReadonly: false, copyReaderScope: {digest}}, 'copy:' + 'b'.repeat(64)],
+    [{copyReadonly: false}, 'copy:' + digest],
+    [{copyReadonly: true, copyReaderScope: {digest}}, 'copy:' + digest],
+    [{copyReadonly: false, copyReaderScope: {digest: 'bad'}}, 'copy:bad'],
+  ]) {
+    let launches = 0
+    await assert.rejects(runCatalogSiteWindows({
+      isStopping: () => false,
+      launch: async () => {
+        launches++
+        return {siteId: a, siteChoices: [a, choice], ...owned, close: async () => {}}
+      },
+      present: async () => choice,
+    }), /Unapproved/)
+    assert.equal(launches, 1)
+  }
+})
+
+test('failed independently approved copy launch can restore source only after exact candidate exit', async () => {
+  const digest = 'a'.repeat(64)
+  const events = []
+  let count = 0
+  await runCatalogSiteWindows({
+    isStopping: () => false,
+    launch: async request => {
+      events.push(['launch', request])
+      if (++count === 2) throw Object.assign(new Error('copy failed'), {childClosed: false,
+        retryClose: async () => events.push(['observed candidate exit'])})
+      return {siteId: a, siteChoices: [a], copyReadonly: false, copyReaderScope: {digest},
+        close: async () => events.push(['closed source'])}
+    },
+    present: async () => count === 1 ? 'copy:' + digest : undefined,
+    onCloseUnconfirmed: async () => assert.fail('candidate exact exit observed'),
+  })
+  assert.deepEqual(events, [['launch', undefined], ['closed source'], ['launch', 'copy:' + digest],
+    ['observed candidate exit'], ['launch', a], ['closed source']])
+})
+
+test('read-only copy timeout allows observation, terminal abnormal exit does not reopen source', async () => {
+  for (const terminal of [false, true]) {
+    const notices = []
+    let attempts = 0, launches = 0
+    const run = runCatalogSiteWindows({
+      isStopping: () => false,
+      launch: async () => {
+        launches++
+        return {siteId: a, siteChoices: [a], copyReadonly: true, close: async () => {
+          attempts++
+          if (attempts === 1 || terminal) throw Object.assign(new Error('close unconfirmed'), {
+            childExited: terminal,
+          })
+        }}
+      },
+      present: async () => undefined,
+      onCloseUnconfirmed: async context => notices.push(context),
+    })
+    if (terminal) await assert.rejects(run, /close unconfirmed/)
+    else await run
+    assert.equal(launches, 1)
+    assert.equal(attempts, terminal ? 1 : 2)
+    assert.deepEqual(notices, [{copyReadonly: true, terminal}])
+  }
+})
