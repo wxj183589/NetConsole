@@ -14,13 +14,33 @@ NSIS；既有 `package:v2-product` 仍用于不安装的 unpacked 目录验证�
 
 ```powershell
 cd apps/desktop_electron
-pnpm package:v2-product
-pnpm package:v2-product:portable
-pnpm package:v2-product:nsis
+pnpm package:v2-product:dual
 ```
 
-Portable 与 NSIS 命令都从同一个 V2 product bundle 生成，并分别传入
-`--win portable` 或 `--win nsis`。V2 NSIS 使用 per-user 配置，不引用旧 V1 的
+推荐使用双制品编排：它只执行一次 `package:prepare`、一次 V2 product 生成和一次
+`--dir`，然后对同一个已校验的 `win-unpacked` 目录分别使用
+`--prepackaged` 生成 Portable 与 NSIS，避免重复 PyInstaller、Renderer 和 Electron
+提取。也可以单独运行 `package:v2-product:portable` 或
+`package:v2-product:nsis`；如果已有已校验目录，追加
+`-- --prepared-dir <绝对 win-unpacked 路径>`，不会重新准备源码或 Backend。
+
+NSIS 在实际构建前会检查 `allowOnlyOneInstallerInstance.nsh` 的完整路径；达到
+Win32 `MAX_PATH` 时直接失败并给出 `V2_NSIS_TEMPLATE_PATH_TOO_LONG`，不执行构建。
+如需短路径，只能显式设置已预装且已验证的 packager 根：
+
+```powershell
+$env:NETCONSOLE_V2_PACKAGER_ROOT = 'D:\<approved-short-packager-root>'
+pnpm --dir apps/desktop_electron run package:v2-product:dual
+
+# 只重试已有 win-unpacked，不重复 PyInstaller/Renderer/Electron 生成
+pnpm --dir apps/desktop_electron run package:v2-product:nsis -- `
+  --prepared-dir 'D:\<workspace>\dist\electron-v2-product\win-unpacked'
+```
+
+该根目录必须同时携带与项目完全相同的 `pnpm-lock.yaml`、锁定的
+`electron-builder` 版本、CLI、`app-builder-lib` 清单和 NSIS 模板；脚本逐项校验
+版本、锁文件及关键文件 SHA-256。不匹配即停止，不自动安装依赖，不修改系统长路径、
+安全策略或全局 PATH，也不写入生产数据。V2 NSIS 使用 per-user 配置，不引用旧 V1 的
 `build/installer-data-root.nsh`，不会发布旧的 HKLM `DataRoot` 配置；产品仍使用自身
 固定的 V2 operator authority，启动失败时不回退到旧运行时。当前 R1 允许未签名构建，
 不要求证书；这些命令只定义官方构建目标，不替代 Windows 安装、卸载和真实设备验收。
