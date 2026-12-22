@@ -1,0 +1,55 @@
+"""Read-only V2 Catalog route for the integer switch-port current snapshot."""
+
+import re
+import sqlite3
+
+from fastapi import FastAPI, HTTPException, Request, Response
+
+from netconsole.core.v2_integer_identity import encode_id, require_id
+from netconsole.repositories.v2_persistent_switch_ports import read_switch_port_current
+
+_NO_STORE = {"Cache-Control": "no-store"}
+
+
+def _id(value: str) -> int:
+    try:
+        if re.fullmatch(r"[1-9][0-9]{0,18}", value) is None:
+            raise ValueError
+        return require_id(int(value))
+    except ValueError:
+        raise HTTPException(400, "invalid integer switch port identity", headers=_NO_STORE) from None
+
+
+def install_persistent_switch_ports_route(app: FastAPI, site, launch_id: str) -> None:
+    """Install only the read path; collection admission remains a shared integration point."""
+
+    @app.get("/api/v2/integer/catalog/switch-port-inventory")
+    def switch_port_inventory(
+        request: Request, response: Response, site_id: str, requested_launch_id: str,
+        device_id: str, address_id: str,
+    ) -> dict:
+        response.headers.update(_NO_STORE)
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+        if sorted(key for key, _ in request.query_params.multi_items()) != [
+            "address_id", "device_id", "requested_launch_id", "site_id",
+        ]:
+            raise HTTPException(400, "switch port accepts only exact scope", headers=_NO_STORE)
+        if site_id != str(site.site_id) or requested_launch_id != launch_id:
+            raise HTTPException(409, "persistent V2 switch port scope changed", headers=_NO_STORE)
+        device, address = _id(device_id), _id(address_id)
+        if not site.active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        try:
+            current = read_switch_port_current(site, device_id=device, address_id=address)
+        except LookupError:
+            raise HTTPException(404, "switch port target is not enrolled", headers=_NO_STORE) from None
+        except (OSError, sqlite3.DatabaseError, ValueError, RuntimeError):
+            raise HTTPException(503, "switch port current data unavailable", headers=_NO_STORE) from None
+        return {
+            "site_id": encode_id(site.site_id), "launch_id": launch_id,
+            "device_id": encode_id(device), "address_id": encode_id(address), **current,
+        }
+
+
+__all__ = ["install_persistent_switch_ports_route"]
