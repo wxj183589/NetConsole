@@ -41,7 +41,8 @@ def frozen(tmp_path, monkeypatch):
 def test_exact_frozen_entry_uses_bundle_and_known_folder(frozen, monkeypatch):
     runtime, operator, renderer = frozen
 
-    def serve(control, output, *, fixed_operator_directory, bundled_renderer_root, product_approval_provider):
+    def serve(control, output, *, fixed_operator_directory, bundled_renderer_root, product_approval_provider, allow_private_fit_ap_credential):
+        assert allow_private_fit_ap_credential is True
         assert control is runtime.stdin and output is runtime.stdout
         assert fixed_operator_directory == operator and bundled_renderer_root == renderer
         assert type(product_approval_provider) is product.ProductCollectorApprovalProvider
