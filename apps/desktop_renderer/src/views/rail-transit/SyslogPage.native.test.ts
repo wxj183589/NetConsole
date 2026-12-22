@@ -1,0 +1,124 @@
+// @vitest-environment happy-dom
+import { flushPromises, shallowMount } from '@vue/test-utils'
+import { ref, nextTick } from 'vue'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { clearSiteContext, setActiveSiteContext } from '../../stores/siteContext'
+import SyslogPage from './SyslogPage.vue'
+
+const nativeApi = vi.hoisted(() => ({
+  config: vi.fn(), status: vi.fn(), historyScope: vi.fn(), history: vi.fn(), reopen: vi.fn(), stop: vi.fn(),
+}))
+const runtime = vi.hoisted(() => ({
+  config: {} as { integerPersistentReadOnly?: { siteId: string; launchId: string } },
+  listener: undefined as (() => void) | undefined,
+}))
+const context = vi.hoisted(() => ({ current: {} as Record<string, unknown> }))
+
+vi.mock('./useGroundUnattended', () => ({ useGroundContext: () => context.current }))
+vi.mock('../../api/v2IntegerSyslog', () => ({
+  getIntegerSyslogConfig: nativeApi.config,
+  getIntegerSyslogStatus: nativeApi.status,
+  getIntegerSyslogHistoryScope: nativeApi.historyScope,
+  getIntegerSyslogHistory: nativeApi.history,
+  reopenIntegerSyslog: nativeApi.reopen,
+  stopIntegerSyslog: nativeApi.stop,
+}))
+vi.mock('../../platform/runtime', () => ({
+  getRuntimeConfig: () => runtime.config,
+  onPlatformRuntimeStatusChanged: (listener: () => void) => {
+    runtime.listener = listener
+    return () => { if (runtime.listener === listener) runtime.listener = undefined }
+  },
+}))
+
+const workspace = { template: '<div><slot name="header" /><slot name="summary" /><slot name="actions" /><slot /><slot name="pagination" /></div>' }
+const filter = { props: ['labels', 'placeholder'], template: '<div />' }
+const scope = { siteId: '41', launchId: 'a'.repeat(32) }
+const savedListener = { address: '0.0.0.0', port: 5514, tcp_enabled: true, udp_enabled: true, revision: 'r'.repeat(64) }
+const binding = { model: 'netconsole-v2-integer' as const, schema_version: 1 as const, site_id: scope.siteId, launch_id: scope.launchId }
+const historyScope = {
+  site_id: scope.siteId, launch_id: scope.launchId, capture_launch_id: 'b'.repeat(32),
+  run_id: '7', session_id: '8', raw_stream_id: '9', segment_id: '10',
+}
+const readyStatus = { ...binding, state: 'READY', saved_listener: savedListener, address: null, tcp_address: null, udp_address: null, loss: {} }
+const config = { ...binding, saved_listener: savedListener }
+const facts = [
+  { sequence: '1', transport: 'TCP', source_ip: '192.0.2.41', source_port: 5514, received_ns: '1766383200000000000', device_id: '4', address_id: '5', mapping_state: 'VERIFIED', parse_state: 'PARSED', format: 'RFC3164', priority: 6, message: 'native tcp fact', reported_time_text: 'Dec 22 12:00:00', device_time_with_offset: null },
+  { sequence: '2', transport: 'UDP', source_ip: '192.0.2.42', source_port: 5514, received_ns: '1766383260000000000', device_id: '5', address_id: '6', mapping_state: 'VERIFIED', parse_state: 'PARSED', format: 'RFC3164', priority: 6, message: 'native udp fact', reported_time_text: 'Dec 22 12:01:00', device_time_with_offset: null },
+]
+
+function makeContext(): Record<string, unknown> {
+  return {
+    NcLogWorkspace: workspace, NcMultiValueFilter: filter, NcDataTable: { template: '<div />' },
+    syslogFilter: ref({ trainId: '', mrName: '', mrRole: [], sourceIp: '', eventType: [], peerName: '', systemName: '', facility: '', severity: [], identityStatus: [], eventFamily: [], commandSource: [], physicalState: [], correlationStatus: [], correlationConfidence: [], dataSource: [], keyword: '', page: 1, pageSize: 50 }),
+    syslogCategoryPages: { 'active-link-switch': { items: [], total: 0, totalExact: true, page: 1, pageSize: 50 }, 'link-down': { items: [], total: 0, totalExact: true, page: 1, pageSize: 50 }, 'link-up': { items: [], total: 0, totalExact: true, page: 1, pageSize: 50 }, other: { items: [], total: 0, totalExact: true, page: 1, pageSize: 50 } },
+    syslogCategoryRevision: ref(0), resetSyslogCategoryPages: vi.fn(), syslogRecords: ref([]), syslogColumns: [],
+    syslogAdvancedFiltersOpen: ref(false), syslogAdvancedFilterCount: ref(0), selectedSyslogRecords: ref([]),
+    syslogDiagnostics: ref(null), syslogStatistics: ref({}), syslogLoading: ref(false), syslogAutoRefresh: ref(false),
+    syslogTotal: ref(0), syslogTotalExact: ref(true), syslogBackendState: 'UNKNOWN', syslogRequestId: '',
+    syslogLastAttemptAt: '', syslogFailureCount: 0, syslogErrorCode: '', syslogIssue: null, historicalRun: false,
+    syslogDeleteBlocked: false, syslogHasActiveFilters: false, syslogDeleteDerived: ref(false), syslogDeleteLoading: ref(false),
+    syslogTimeRange: ref([]), health: ref(null), groundEventLabel: String, groundSourceLabel: String, groundStatusLabel: String,
+    loadSyslog: vi.fn(), openBackendLogs: vi.fn(), showSyslogRecord: vi.fn(), syslogRowKey: (row: { record_id?: string }) => row.record_id,
+    deleteSyslog: vi.fn(), Delete: undefined, Refresh: undefined,
+  }
+}
+
+beforeEach(() => {
+  context.current = makeContext()
+  runtime.config = { integerPersistentReadOnly: scope }
+  setActiveSiteContext({ site_id: scope.siteId, display_name: 'Synthetic site', revision: 'r1' })
+  nativeApi.config.mockResolvedValue(config)
+  nativeApi.status.mockResolvedValue(readyStatus)
+  nativeApi.historyScope.mockResolvedValue(historyScope)
+  nativeApi.reopen.mockResolvedValue({ ...readyStatus, state: 'RUNNING', tcp_address: { host: '0.0.0.0', port: 5514 }, udp_address: { host: '0.0.0.0', port: 5514 } })
+  nativeApi.stop.mockResolvedValue({ ...readyStatus, state: 'STOPPED' })
+  nativeApi.history.mockResolvedValue({ ...historyScope, items: facts, has_more: false, next_cursor: null })
+})
+
+afterEach(() => { runtime.config = {}; runtime.listener = undefined; clearSiteContext(); vi.clearAllMocks() })
+
+describe('mature Syslog native page', () => {
+  it('uses trusted native TCP/UDP status, start/stop and authorized History with device filtering', async () => {
+    const wrapper = shallowMount(SyslogPage)
+    await flushPromises()
+    const vm = wrapper.vm as unknown as {
+      nativeCanStart: boolean; nativeCanStop: boolean; nativeDeviceId: string; nativeVisibleHistory: unknown[]
+      performNative: (operation: 'start' | 'stop') => Promise<void>; loadNativeHistory: () => Promise<void>
+    }
+    expect(nativeApi.status).toHaveBeenCalledWith(scope.siteId, scope.launchId, expect.any(AbortSignal))
+    expect(nativeApi.config).toHaveBeenCalledWith(scope.siteId, scope.launchId, expect.any(AbortSignal))
+    expect(vm.nativeCanStart).toBe(true)
+    expect(wrapper.text()).toContain('TCP')
+    expect(wrapper.text()).toContain('UDP')
+
+    await vm.performNative('start')
+    expect(vm.nativeCanStop).toBe(true)
+    await vm.performNative('stop')
+    expect(nativeApi.reopen).toHaveBeenCalledWith(scope.siteId, scope.launchId, expect.any(AbortSignal))
+    expect(nativeApi.stop).toHaveBeenCalledWith(scope.siteId, scope.launchId, expect.any(AbortSignal))
+
+    await vm.loadNativeHistory()
+    expect(nativeApi.history).toHaveBeenCalledWith(scope.siteId, scope.launchId, {
+      captureLaunchId: historyScope.capture_launch_id, runId: historyScope.run_id, sessionId: historyScope.session_id,
+      rawStreamId: historyScope.raw_stream_id, segmentId: historyScope.segment_id,
+    }, expect.objectContaining({ limit: 32, signal: expect.any(AbortSignal) }))
+    expect(wrapper.find('[data-testid="mature-syslog-history"]').exists()).toBe(true)
+    expect(wrapper.text()).toContain('native tcp fact')
+    vm.nativeDeviceId = '4'
+    await nextTick()
+    expect(vm.nativeVisibleHistory).toHaveLength(1)
+    expect(wrapper.text()).toContain('设备 4')
+    wrapper.unmount()
+  })
+
+  it('does not call native APIs when Host scope and active site disagree', async () => {
+    setActiveSiteContext({ site_id: '99', display_name: 'Wrong site', revision: 'r1' })
+    const wrapper = shallowMount(SyslogPage)
+    await flushPromises()
+    expect(nativeApi.status).not.toHaveBeenCalled()
+    expect(nativeApi.config).not.toHaveBeenCalled()
+    expect((wrapper.vm as unknown as { nativeError: string }).nativeError).toContain('当前局点暂时无法进行 Syslog')
+    wrapper.unmount()
+  })
+})
