@@ -184,7 +184,7 @@ class ProductCollectorApprovalProvider:
             prior_history = TrustedQuickPingPriorRunReader(
                 enrollment, launch_id, lambda prior, task, session: read_product_prior_quick_ping_history(
                     selection, receipt, enrollment, current_launch_id=launch_id, prior_launch_id=prior,
-                    task_id=task, session_id=session,
+                    task_id=task, session_id=session, include_target=True,
                 ),
             )
         try:

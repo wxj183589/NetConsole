@@ -195,6 +195,11 @@ def _exercise_history_reopen(facts_trial, tmp_path, monkeypatch, *, native_contr
         control.parent, confirm=lambda selected: selected == exact,
     ) == exact
     assert _snapshot(enrollment.root) == before
+    # Deliberately change only the disposable synthetic current Static IP.
+    # Prior History still exposes the original address ID/role, never the new IP.
+    with closing(sqlite3.connect(history.parent / "static.sqlite3")) as db, db:
+        db.execute("UPDATE management_addresses SET address='192.0.2.99' WHERE address_id=?", (req.address_id,))
+    before = _snapshot(enrollment.root)
     # Simulated restart: new provider, session-bound Catalog, and storage pins.
     restarted = "c" * 32
     bound, live = owner.ProductCollectorApprovalProvider().bind(selection, receipt, restarted)
@@ -213,6 +218,11 @@ def _exercise_history_reopen(facts_trial, tmp_path, monkeypatch, *, native_contr
             assert page.headers["cache-control"] == "no-store"
             result = page.json()
             assert result["prior_launch_id"] == prior and result["launch_id"] == restarted
+            assert result["target"] == {
+                "device_id": encode_id(req.device_id), "address_id": encode_id(req.address_id),
+                "role": "BACKUP", "approved_address": None,
+            }
+            assert "192.0.2.99" not in page.text
             assert result["has_more"] is (seq < 2)
             assert result["next_cursor"] == (seq if seq < 2 else None)
             [item] = result["facts"]
@@ -240,6 +250,7 @@ def _exercise_history_reopen(facts_trial, tmp_path, monkeypatch, *, native_contr
         empty = client.get(url, headers=headers, params=params(restarted) | empty_window)
         assert empty.status_code == 200
         assert empty.json()["facts"] == []
+        assert empty.json()["target"]["role"] == "BACKUP" and empty.json()["target"]["approved_address"] is None
         assert empty.json()["has_more"] is False and empty.json()["next_cursor"] is None
         unpaged = params(restarted)
         del unpaged["limit"]

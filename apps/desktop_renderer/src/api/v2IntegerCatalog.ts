@@ -130,6 +130,13 @@ export interface IntegerQuickPingFact {
   rtt_ms: number | null
 }
 
+export interface IntegerQuickPingHistoryTarget {
+  device_id: IntegerWireId
+  address_id: IntegerWireId
+  role: 'PRIMARY' | 'BACKUP'
+  approved_address: string | null
+}
+
 export interface IntegerQuickPingHistory {
   model: 'netconsole-v2-integer'
   schema_version: 1
@@ -140,6 +147,7 @@ export interface IntegerQuickPingHistory {
   prior_launch_id?: string
   has_more?: boolean
   next_cursor?: number | null
+  target?: IntegerQuickPingHistoryTarget
   facts: IntegerQuickPingFact[]
 }
 
@@ -149,6 +157,23 @@ export function integerQuickPingIdText(value: unknown): string | null {
   if (typeof value !== 'string' || !/^[1-9][0-9]{15,18}$/.test(value)) return null
   const id = BigInt(value)
   return id > BigInt(Number.MAX_SAFE_INTEGER) && id <= 9223372036854775807n ? value : null
+}
+
+/** Parse only authoritative returned identity; missing metadata cannot be inferred from current Catalog. */
+export function quickPingHistoryTarget(value: unknown): {
+  deviceId: string; addressId: string; role: 'PRIMARY' | 'BACKUP'; approvedAddress: string | null
+} | undefined {
+  if (value === undefined) return undefined
+  if (!value || typeof value !== 'object') throw new Error('Host 返回的 Quick Ping 地址身份无效')
+  const target = value as Partial<IntegerQuickPingHistoryTarget>
+  const deviceId = integerQuickPingIdText(target.device_id)
+  const addressId = integerQuickPingIdText(target.address_id)
+  if (!deviceId || !addressId || target.role !== 'PRIMARY' && target.role !== 'BACKUP'
+      || !(target.approved_address === null || typeof target.approved_address === 'string'
+        && target.approved_address.length > 0 && target.approved_address.length <= 64)) {
+    throw new Error('Host 返回的 Quick Ping 地址身份无效')
+  }
+  return { deviceId, addressId, role: target.role, approvedAddress: target.approved_address }
 }
 
 export function quickPingScopeMatches(

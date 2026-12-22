@@ -11,6 +11,7 @@ from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (
 )
 from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
 from netconsole.repositories.v2_persistent_quick_ping_facts import PublishedQuickPingFact
+from netconsole.repositories.v2_persistent_quick_ping_admission import QuickPingAdmission
 
 
 @dataclass(frozen=True, slots=True)
@@ -56,6 +57,14 @@ class TrustedQuickPingPriorRunApproval:
             raise ValueError("Quick Ping prior-run evidence requires distinct prior and audience launches")
 
 
+
+@dataclass(frozen=True, slots=True)
+class VerifiedQuickPingPriorHistory:
+    """The exact historical target and Facts returned under the same verified Host approval."""
+
+    target: QuickPingAdmission
+    probes: tuple[PublishedQuickPingFact, ...]
+
 def read_prior_quick_ping_history(
     enrollment: TrustedV2CatalogEnrollment,
     *,
@@ -64,7 +73,8 @@ def read_prior_quick_ping_history(
     task_id: int,
     session_id: int,
     read_host_approval: Callable[[], TrustedQuickPingPriorRunApproval | None],
-) -> tuple[PublishedQuickPingFact, ...]:
+    include_target: bool = False,
+) -> tuple[PublishedQuickPingFact, ...] | VerifiedQuickPingPriorHistory:
     """Consume independently reloaded Host evidence; request fields never issue approval.
 
     The caller supplies the authenticated current enrollment and launch; only the
@@ -91,7 +101,8 @@ def read_prior_quick_ping_history(
         or (admitted.task_id, admitted.session_id) != (task_id, session_id)
     ):
         raise PermissionError("Quick Ping prior-run scope changed")
-    return read_completed_quick_ping_history(run)
+    probes = read_completed_quick_ping_history(run)
+    return VerifiedQuickPingPriorHistory(run.request, probes) if include_target else probes
 
 
 @dataclass(frozen=True, slots=True)
@@ -100,7 +111,7 @@ class TrustedQuickPingPriorRunReader:
 
     enrollment: TrustedV2CatalogEnrollment
     current_launch_id: str
-    read_proof: Callable[[str, int, int], tuple[PublishedQuickPingFact, ...]] = field(repr=False)
+    read_proof: Callable[[str, int, int], VerifiedQuickPingPriorHistory] = field(repr=False)
 
     def __post_init__(self) -> None:
         if type(self.enrollment) is not TrustedV2CatalogEnrollment or not callable(self.read_proof):
