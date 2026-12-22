@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
+import { mkdtemp, writeFile, unlink, rmdir } from 'node:fs/promises'
 import { createServer } from 'node:http'
 import { spawn } from 'node:child_process'
 import { EventEmitter, once } from 'node:events'
-import { resolve } from 'node:path'
+import { join, resolve } from 'node:path'
+import { tmpdir } from 'node:os'
 import { test } from 'node:test'
 import {
   catalogChildInvocation,
@@ -11,6 +13,7 @@ import {
   createCatalogChildShutdown,
   dispatchCatalogDesktopEntry,
   launchApprovedCatalog,
+  resolveCatalogListeningLaunchId,
   selectCatalogDesktopEntry,
   validateCatalogApproval,
 } from './persistent-catalog-launch.mjs'
@@ -209,4 +212,115 @@ test('native child remains alive through bounded shutdown timeout, then naturall
   assert.deepEqual(await exit, [0, null])
   await shutdown.close()
   assert.equal(child.killed, false)
+})
+
+test('owned product announcement binds the effective ID to the fresh private parent challenge', () => {
+  const parentChallenge = 'a'.repeat(32)
+  const ticketLaunch = 'b'.repeat(32)
+  assert.equal(resolveCatalogListeningLaunchId('product', parentChallenge, {
+    event: 'listening', requested_launch_id: parentChallenge, launch_id: ticketLaunch,
+  }), ticketLaunch)
+  assert.equal(resolveCatalogListeningLaunchId('product', parentChallenge, {
+    event: 'listening', requested_launch_id: parentChallenge, launch_id: parentChallenge,
+  }), parentChallenge)
+  for (const bad of [
+    {}, { launch_id: ticketLaunch }, { requested_launch_id: parentChallenge },
+    { requested_launch_id: 'c'.repeat(32), launch_id: ticketLaunch },
+    { requested_launch_id: parentChallenge, launch_id: ticketLaunch.toUpperCase() },
+    { requested_launch_id: parentChallenge, launch_id: 'b'.repeat(31) },
+    { requested_launch_id: parentChallenge, launch_id: 123 },
+    { requested_launch_id: parentChallenge, launch_id: ticketLaunch + '\n' },
+  ]) assert.throws(() => resolveCatalogListeningLaunchId('product', parentChallenge, bad), /launch handoff/)
+})
+
+test('ordinary Catalog never replaces its random launch identity', () => {
+  const parentChallenge = 'a'.repeat(32)
+  assert.equal(resolveCatalogListeningLaunchId('catalog', parentChallenge, { event: 'listening' }), parentChallenge)
+  for (const unexpected of [{ launch_id: 'b'.repeat(32) }, { requested_launch_id: parentChallenge }]) {
+    assert.throws(() => resolveCatalogListeningLaunchId('catalog', parentChallenge, unexpected), /launch handoff/)
+  }
+  assert.throws(() => resolveCatalogListeningLaunchId('catalog', 'arbitrary-string', {}), /requested launch identity/)
+})
+
+test('authenticated ready response must match the effective child launch, never the parent challenge', async () => {
+  const parentChallenge = 'a'.repeat(32)
+  const effective = resolveCatalogListeningLaunchId('product', parentChallenge, {
+    requested_launch_id: parentChallenge, launch_id: 'e'.repeat(32),
+  })
+  const config = { token: 'synthetic-ticket-session', siteId: '9007199254740993' }
+  let reported = effective
+  const server = createServer((req, res) => {
+    assert.equal(req.url, '/api/v2/integer/ready')
+    if (req.headers['x-netconsole-session'] !== config.token) return res.writeHead(401).end()
+    res.setHeader('Cache-Control', 'no-store')
+    res.end(JSON.stringify({ model: 'netconsole-v2-integer', schema_version: 1, status: 'ready',
+      profile: 'persistent-readonly', site_id: config.siteId, launch_id: reported }))
+  })
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve))
+  try {
+    const port = server.address().port
+    assert.equal(await confirmCatalogReadiness({ ...config, port, launchId: effective }), `http://127.0.0.1:${port}`)
+    reported = parentChallenge
+    await assert.rejects(confirmCatalogReadiness({ ...config, port, launchId: effective }), /scope mismatch/)
+  } finally { await new Promise(resolve => server.close(resolve)) }
+})
+
+// Exercise the real parent process/pipe/HTTP and action code using an owned
+// synthetic executable on POSIX. No field data, Python approval or grant is
+// synthesized by this fixture; Windows unit tests cover the same wire cases.
+test('owned product launch and Static action carry only the authenticated effective child ID', {
+  skip: process.platform === 'win32' || /\s/u.test(process.execPath),
+}, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'netconsole-v2-launch-binding-'))
+  const executable = join(root, 'synthetic-backend.mjs')
+  const effective = 'e'.repeat(32)
+  const callerChoice = 'c'.repeat(32)
+  const siteId = '9007199254740993'
+  await writeFile(executable, `#!${process.execPath}
+import {createServer} from 'node:http'
+import {createInterface} from 'node:readline'
+const effective = '${effective}'
+const siteId = '${siteId}'
+const emit = event => process.stdout.write(JSON.stringify(event) + '\\n')
+const input = createInterface({input: process.stdin})
+let first
+let server
+const watchdog = setTimeout(() => { process.exitCode = 2; input.close(); server?.closeAllConnections(); server?.close() }, 5000)
+input.on('line', line => {
+  const value = JSON.parse(line)
+  if (!first) {
+    first = value
+    if (first.launch_id === '${callerChoice}' || !/^[0-9a-f]{32}$/.test(first.launch_id)) return process.exitCode = 2
+    server = createServer((req, res) => {
+      if (req.url !== '/api/v2/integer/ready' || req.headers['x-netconsole-session'] !== first.session_token) {
+        res.writeHead(401).end(); return
+      }
+      res.setHeader('Cache-Control', 'no-store')
+      res.end(JSON.stringify({model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',site_id:siteId,launch_id:effective}))
+    })
+    server.listen(0, '127.0.0.1', () => emit({event:'listening',port:server.address().port,site_id:siteId,
+      site_choices:[siteId],requested_launch_id:first.launch_id,launch_id:effective,export_directory:process.cwd()}))
+  } else if (value.command === 'export-static') {
+    emit({event:'static-export',request_id:value.request_id,status:value.launch_id === effective && value.site_id === siteId ? 'saved' : 'failed'})
+  } else if (value.command === 'shutdown') {
+    clearTimeout(watchdog)
+    input.close()
+    server.close(() => emit({event:'closed'}))
+    server.closeAllConnections()
+  }
+})
+`, { mode: 0o700 })
+  let owned
+  try {
+    owned = await launchApprovedCatalog({
+      operatorDirectory: join(root, 'NetConsole-V2-Operator'), pythonExecutable: executable, backendSourceRoot: root,
+    }, { surface: 'product', timeoutMs: 3000, launchId: callerChoice })
+    assert.equal(owned.launchId, effective)
+    assert.equal(owned.siteId, siteId)
+    assert.equal(await owned.exportStaticSnapshot('synthetic.json'), 'saved')
+  } finally {
+    await owned?.close()
+    await unlink(executable)
+    await rmdir(root)
+  }
 })
