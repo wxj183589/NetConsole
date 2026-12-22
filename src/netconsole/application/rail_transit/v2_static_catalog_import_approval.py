@@ -10,7 +10,8 @@ from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import 
     IntegerPersistentBootstrapPin,
 )
 from netconsole.application.rail_transit.v2_static_catalog_import import (
-    import_approved_static_snapshot, validate_static_snapshot_filename,
+    StaticCatalogImportPreview, import_approved_static_snapshot, preview_approved_static_snapshot,
+    validate_static_snapshot_filename,
 )
 from netconsole.core.v2_integer_identity import decode_id, encode_id
 from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt, _canonical_absolute, _hex
@@ -39,6 +40,12 @@ class ApprovedStaticCatalogImport:
     @property
     def target_site_id(self) -> int:
         return self.plan.candidate.site_id_int
+
+    def preview(self, data_root: Path) -> StaticCatalogImportPreview:
+        return preview_approved_static_snapshot(
+            data_root, self.plan, inbox=self.inbox, inbox_volume_id=self.volume_id,
+            inbox_file_id=self.file_id, filename=self.filename,
+        )
 
     def apply(self, data_root: Path) -> None:
         import_approved_static_snapshot(

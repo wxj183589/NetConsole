@@ -540,6 +540,19 @@ def test_operator_static_import_protects_input_and_primary(prepared, tmp_path, m
         run()
     assert _tree_bytes(root) == original
     snapshot_path.write_bytes(_snapshot(2))
+    preview = static_import.preview_approved_static_snapshot(
+        root, approval, inbox=inbox, inbox_volume_id=volume, inbox_file_id=inode, filename="Static.json",
+    )
+    assert preview == static_import.StaticCatalogImportPreview(
+        2, "TEST line 2", "Static.json", 3, 1, 1, 0, 0, 0, 0, 0, 0, False,
+        approval.candidate.static_snapshot_sha256,
+    )
+    assert _tree_bytes(root) == original and snapshot_path.read_bytes() == _snapshot(2)
+    snapshot_path.write_bytes(tampered)
+    with pytest.raises(ValueError, match="approved digest"):
+        run()  # Preview does not authorize altered bytes.
+    assert _tree_bytes(root) == original
+    snapshot_path.write_bytes(_snapshot(2))
     result = run()
     assert result.site_id == 2 and result.static_snapshot_sha256 == approval.candidate.static_snapshot_sha256
     assert _read_static(root, 2)[1] == (1, "TEST switch 2", 1)
@@ -549,7 +562,7 @@ def test_operator_static_import_protects_input_and_primary(prepared, tmp_path, m
     with pytest.raises(FileExistsError):
         run()
     assert _tree_bytes(root) == after
-    assert calls == ["open", "acl"] * 4
+    assert calls == ["open", "acl"] * 6
 
 
 def test_fresh_formal_site_preserves_explicit_imported_listener_settings(tmp_path):
@@ -638,13 +651,24 @@ def test_operator_static_import_accepts_schema4_collection_config(tmp_path, monk
     monkeypatch.setattr(static_import.IntegerPersistentBootstrapOperator, "_reject_test_promotion", staticmethod(lambda: None))
     monkeypatch.setattr(static_import, "IntegerPersistentAddSiteOperator", FakeAddSiteOperator)
 
+    preview = static_import.preview_approved_static_snapshot(
+        data_root, approval, inbox=inbox, inbox_volume_id=volume, inbox_file_id=file_id, filename="Static.json",
+    )
+    assert preview.snapshot_schema == 4 and preview.has_syslog_settings
+    assert preview.display_name == "TEST site" and preview.organizations == 1 and preview.devices == 0
+    assert captured == [] and not list(data_root.iterdir())
+    with pytest.raises(ValueError, match="identity changed"):
+        static_import.preview_approved_static_snapshot(
+            data_root, approval, inbox=inbox, inbox_volume_id=volume, inbox_file_id="0"*32, filename="Static.json",
+        )
     assert static_import.import_approved_static_snapshot(
         data_root, approval, inbox=inbox, inbox_volume_id=volume, inbox_file_id=file_id, filename="Static.json",
     ) == "imported"
     assert captured == [(data_root, approval, snapshot)]
 
 
-def test_owner_pipe_imports_only_after_explicit_request(prepared, tmp_path, monkeypatch):
+@pytest.mark.parametrize("inbox_state", ["valid", "missing", "tampered", "changed_after_preview"])
+def test_owner_pipe_imports_only_after_explicit_request(prepared, tmp_path, monkeypatch, inbox_state):
     from io import StringIO
     from threading import Event, Thread
 
@@ -660,7 +684,9 @@ def test_owner_pipe_imports_only_after_explicit_request(prepared, tmp_path, monk
     operator, inbox = tmp_path / "operator", tmp_path / "inbox"
     snapshot = _snapshot(2)
     inbox.mkdir()
-    (inbox / "Static.json").write_bytes(snapshot)
+    tampered = snapshot.replace(b"TEST switch", b"TEST tamper", 1)
+    if inbox_state != "missing":
+        (inbox / "Static.json").write_bytes(tampered if inbox_state == "tampered" else snapshot)
     primary = ApprovedCatalogReceipt(
         root, pin.primary.root_volume_id, pin.primary.root_file_id, 1, 3,
         pin.primary.static_snapshot_sha256, pin.primary_ready_marker_sha256,
@@ -737,6 +763,8 @@ def test_owner_pipe_imports_only_after_explicit_request(prepared, tmp_path, monk
             }) + "\n")
             sender.flush()
             assert ready.wait(5) and _tree_bytes(root) == before
+            if inbox_state == "changed_after_preview":
+                (inbox / "Static.json").write_bytes(tampered)
             message = {"command": "import-static", "request_id": "d" * 32, "site_id": 1, "launch_id": launch_id}
             for request in (message | {"site_id": 2}, message, message, {"command": "shutdown"}):
                 sender.write(json.dumps(request) + "\n")
@@ -747,9 +775,26 @@ def test_owner_pipe_imports_only_after_explicit_request(prepared, tmp_path, monk
             worker.join(10)
     assert not worker.is_alive() and codes == [0]
     events = [json.loads(line) for line in output.getvalue().splitlines()]
-    assert events[0]["import_site_id"] == "2" and events[0]["site_choices"] == ["1"]
-    assert [event.get("status") for event in events[1:-1]] == ["failed", "imported", "exists"]
+    assert events[0]["site_choices"] == ["1"]
+    if inbox_state in ("valid", "changed_after_preview"):
+        assert events[0]["import_site_id"] == "2"
+        assert events[0]["import_preview"] == {
+            "site_id": "2", "display_name": "TEST line 2", "filename": "Static.json", "snapshot_schema": 3,
+            "organizations": 1, "devices": 1, "management_addresses": 0, "ports": 0,
+            "fit_ap_ac": 0, "rail_segments": 0, "fit_ap_segments": 0, "vehicles": 0,
+            "has_syslog_settings": False, "snapshot_sha256": approval.plan.candidate.static_snapshot_sha256,
+        }
+    else:
+        assert "import_preview" not in events[0] and "import_site_id" not in events[0]
+    statuses = [event.get("status") for event in events[1:-1]]
+    assert statuses == (["failed", "imported", "exists"] if inbox_state == "valid" else ["failed"] * 3)
     assert events[-1] == {"event": "closed"}
     assert {key: (root / key).read_bytes() for key in before} == before
-    assert _read_static(root, 2)[1] == (1, "TEST switch 2", 1)
-    assert (inbox / "Static.json").read_bytes() == snapshot and not operator.exists()
+    if inbox_state == "valid":
+        assert _read_static(root, 2)[1] == (1, "TEST switch 2", 1)
+        assert (inbox / "Static.json").read_bytes() == snapshot
+    else:
+        assert _tree_bytes(root) == before
+        if inbox_state != "missing":
+            assert (inbox / "Static.json").read_bytes() == tampered
+    assert not operator.exists()

@@ -1,8 +1,34 @@
+const counts = ['organizations', 'devices', 'management_addresses', 'ports', 'fit_ap_ac', 'rail_segments', 'fit_ap_segments', 'vehicles']
+const keys = ['site_id', 'display_name', 'filename', 'snapshot_schema', 'snapshot_sha256', 'has_syslog_settings', ...counts].sort().join(',')
+
+/** Private child-to-Main summary only. It never provides authority or an input path. */
+export function validateStaticImportPreview(value, siteId) {
+  if (!value || typeof value !== 'object' || Array.isArray(value)
+      || Object.keys(value).sort().join(',') !== keys || value.site_id !== siteId
+      || typeof siteId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(siteId) || BigInt(siteId) > 9223372036854775807n
+      || typeof value.display_name !== 'string' || [...value.display_name].length < 1
+      || [...value.display_name].length > 255 || /\p{C}/u.test(value.display_name)
+      || typeof value.filename !== 'string' || !/^[A-Za-z0-9_-][A-Za-z0-9_ -]{0,95}\.json$/.test(value.filename)
+      || /^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])\.json$/i.test(value.filename)
+      || ![3, 4].includes(value.snapshot_schema) || typeof value.snapshot_sha256 !== 'string'
+      || !/^[0-9a-f]{64}$/.test(value.snapshot_sha256)
+      || typeof value.has_syslog_settings !== 'boolean' || (value.snapshot_schema === 3 && value.has_syslog_settings)
+      || !counts.every(key => Number.isSafeInteger(value[key]) && value[key] >= 0 && value[key] <= 50000)
+      || counts.reduce((sum, key) => sum + value[key], 0) > 50000) {
+    throw new Error('Invalid approved Static import preview')
+  }
+  return Object.freeze({ ...value })
+}
+
 /** Only the main-owned native confirmation can invoke the preapproved action. */
 export async function runStaticCatalogImport({ owned, isCurrent, confirm }) {
-  const { importSiteId, importStaticSnapshot } = owned
-  if (!importSiteId || !importStaticSnapshot || !isCurrent()) return 'unavailable'
-  if (!await confirm(importSiteId)) return 'cancelled'
+  const { importSiteId, importPreview, importStaticSnapshot } = owned
+  if (!importSiteId || !importPreview || !importStaticSnapshot || !isCurrent()) return 'unavailable'
+  let preview
+  try { preview = validateStaticImportPreview(importPreview, importSiteId) }
+  catch { return 'unavailable' }
+  if (!await confirm(preview)) return 'cancelled'
   if (!isCurrent()) return 'unavailable'
-  return importStaticSnapshot()
+  try { return await importStaticSnapshot() }
+  catch { return 'unconfirmed' }
 }

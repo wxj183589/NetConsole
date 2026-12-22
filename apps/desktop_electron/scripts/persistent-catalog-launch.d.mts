@@ -1,5 +1,5 @@
 import type { BackendStatus } from '../src/shared/bridge'
-import type { StaticCatalogImportStatus } from './persistent-catalog-import-action.mjs'
+import type { StaticCatalogImportPreview, StaticCatalogImportStatus } from './persistent-catalog-import-action.mjs'
 
 interface DirectApprovedCatalogActivation {
   readonly controlDirectory: string
@@ -67,6 +67,7 @@ export interface OwnedPersistentCatalog {
   getBackendStatus(): Promise<BackendStatus>
   onBackendStatusChanged(listener: (status: BackendStatus) => void): () => void
   readonly importSiteId?: string
+  readonly importPreview?: StaticCatalogImportPreview
   readonly importStaticSnapshot?: () => Promise<StaticCatalogImportStatus>
   readonly exportDirectory?: string
   readonly exportStaticSnapshot?: (filename: string) => Promise<StaticExportResult>

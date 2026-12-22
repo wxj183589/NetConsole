@@ -1,10 +1,27 @@
 export type StaticCatalogImportStatus = 'imported' | 'exists' | 'failed' | 'unconfirmed'
-
+export interface StaticCatalogImportPreview {
+  readonly site_id: string
+  readonly display_name: string
+  readonly filename: string
+  readonly snapshot_schema: 3 | 4
+  readonly snapshot_sha256: string
+  readonly has_syslog_settings: boolean
+  readonly organizations: number
+  readonly devices: number
+  readonly management_addresses: number
+  readonly ports: number
+  readonly fit_ap_ac: number
+  readonly rail_segments: number
+  readonly fit_ap_segments: number
+  readonly vehicles: number
+}
+export function validateStaticImportPreview(value: unknown, siteId: string): StaticCatalogImportPreview
 export function runStaticCatalogImport(options: {
   owned: {
     importSiteId?: string
+    importPreview?: StaticCatalogImportPreview
     importStaticSnapshot?: () => Promise<StaticCatalogImportStatus>
   }
   isCurrent(): boolean
-  confirm(siteId: string): Promise<boolean>
+  confirm(preview: StaticCatalogImportPreview): Promise<boolean>
 }): Promise<StaticCatalogImportStatus | 'unavailable' | 'cancelled'>
