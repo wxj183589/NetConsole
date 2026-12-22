@@ -123,6 +123,9 @@ class _UnstoppableProcess(_FakeProcess):
 
 
 class _FakeProcessTree:
+    # Explicitly proves this test double does not own child processes.
+    owns_process_tree = False
+
     def __init__(self) -> None:
         self.close_calls = 0
 
@@ -137,12 +140,14 @@ class _FakeKernel32:
         assign_result: bool = True,
         close_results: tuple[bool, ...] = (True,),
         active_processes: int = 0,
+        active_processes_sequence: tuple[int, ...] | None = None,
         query_result: bool = True,
         terminate_result: bool = True,
     ) -> None:
         self.assign_result = assign_result
         self.close_results = list(close_results)
         self.active_processes = active_processes
+        self.active_processes_sequence = list(active_processes_sequence or ())
         self.query_result = query_result
         self.terminate_result = terminate_result
         self.set_calls: list[tuple[object, int, object, int]] = []
@@ -170,6 +175,8 @@ class _FakeKernel32:
         self.query_calls.append(handle)
         if not self.query_result:
             return False
+        if self.active_processes_sequence:
+            self.active_processes = self.active_processes_sequence.pop(0)
         information._obj.ActiveProcesses = self.active_processes
         return True
 
@@ -219,6 +226,28 @@ class _BlockingPopenFactory(_PopenFactory):
 
 
 _REAL_CHILD_PROCESS_CODE = """
+import os
+import pathlib
+import subprocess
+import sys
+import time
+
+stop_path = pathlib.Path(sys.argv[1])
+mode = sys.argv[2]
+ready_path = pathlib.Path(sys.argv[3])
+grandchild = subprocess.Popen(
+    [sys.executable, "-c", sys.argv[4], str(stop_path), mode],
+)
+ready_path.write_text(f"{os.getpid()} {grandchild.pid}", encoding="ascii")
+if mode == "natural":
+    grandchild.wait()
+else:
+    while not stop_path.exists():
+        time.sleep(0.02)
+    grandchild.wait()
+"""
+
+_REAL_GRANDCHILD_PROCESS_CODE = """
 import pathlib
 import sys
 import time
@@ -240,14 +269,15 @@ import subprocess
 import sys
 import time
 
-ready_path = pathlib.Path(sys.argv[1])
-stop_path = pathlib.Path(sys.argv[2])
-mode = sys.argv[3]
-job_id = sys.argv[4]
+parent_ready_path = pathlib.Path(sys.argv[1])
+child_ready_path = pathlib.Path(sys.argv[2])
+stop_path = pathlib.Path(sys.argv[3])
+mode = sys.argv[4]
+job_id = sys.argv[5]
 child = subprocess.Popen(
-    [sys.executable, "-c", sys.argv[5], str(stop_path), mode],
+    [sys.executable, "-c", sys.argv[6], str(stop_path), mode, str(child_ready_path), sys.argv[7]],
 )
-ready_path.write_text(f"{os.getpid()} {child.pid}", encoding="ascii")
+parent_ready_path.write_text(str(os.getpid()), encoding="ascii")
 if mode == "natural":
     child.wait()
     print(json.dumps({"type": "finished", "job_id": job_id, "result": {"real": True}}), flush=True)
@@ -513,7 +543,8 @@ def test_real_worker_bad_bytes_then_sleep_is_stopped_without_manual_complete(
 def test_real_windows_job_object_confirms_child_tree_and_releases_budget(tmp_path: Path) -> None:
     paths, service = _service(tmp_path)
     job_id = "real-job-object-confirm-release"
-    ready_path = tmp_path / "real-job-object-ready.txt"
+    parent_ready_path = tmp_path / "real-job-object-parent-ready.txt"
+    child_ready_path = tmp_path / "real-job-object-child-ready.txt"
     stop_path = tmp_path / "real-job-object-stop.txt"
     processes: list[subprocess.Popen[bytes]] = []
     process_trees = []
@@ -526,11 +557,13 @@ def test_real_windows_job_object_confirms_child_tree_and_releases_budget(tmp_pat
                 sys.executable,
                 "-c",
                 _REAL_PARENT_PROCESS_CODE,
-                str(ready_path),
+                str(parent_ready_path),
+                str(child_ready_path),
                 str(stop_path),
                 "natural",
                 job_id,
                 _REAL_CHILD_PROCESS_CODE,
+                _REAL_GRANDCHILD_PROCESS_CODE,
             ],
             **kwargs,
         )
@@ -550,8 +583,11 @@ def test_real_windows_job_object_confirms_child_tree_and_releases_budget(tmp_pat
     )
     try:
         adapter.start_job(_job(paths, job_id))
-        _wait_until(ready_path.exists, timeout=3)
-        owned_pids = tuple(int(value) for value in ready_path.read_text(encoding="ascii").split())
+        _wait_until(lambda: parent_ready_path.exists() and child_ready_path.exists(), timeout=3)
+        owned_pids = (
+            int(parent_ready_path.read_text(encoding="ascii")),
+            *(int(value) for value in child_ready_path.read_text(encoding="ascii").split()),
+        )
         assert all(_windows_process_alive(pid) for pid in owned_pids)
         assert process_trees and process_trees[0].is_empty() is False
 
@@ -571,7 +607,8 @@ def test_real_windows_job_object_timeout_stops_owned_tree_and_preserves_unrelate
 ) -> None:
     paths, service = _service(tmp_path)
     job_id = "real-job-object-timeout-stop"
-    ready_path = tmp_path / "real-job-object-timeout-ready.txt"
+    parent_ready_path = tmp_path / "real-job-object-timeout-parent-ready.txt"
+    child_ready_path = tmp_path / "real-job-object-timeout-child-ready.txt"
     stop_path = tmp_path / "real-job-object-timeout-stop.txt"
     processes: list[subprocess.Popen[bytes]] = []
     process_trees = []
@@ -591,11 +628,13 @@ def test_real_windows_job_object_timeout_stops_owned_tree_and_preserves_unrelate
                 sys.executable,
                 "-c",
                 _REAL_PARENT_PROCESS_CODE,
-                str(ready_path),
+                str(parent_ready_path),
+                str(child_ready_path),
                 str(stop_path),
                 "stopped",
                 job_id,
                 _REAL_CHILD_PROCESS_CODE,
+                _REAL_GRANDCHILD_PROCESS_CODE,
             ],
             **kwargs,
         )
@@ -616,8 +655,11 @@ def test_real_windows_job_object_timeout_stops_owned_tree_and_preserves_unrelate
     )
     try:
         adapter.start_job(_job(paths, job_id))
-        _wait_until(ready_path.exists, timeout=3)
-        owned_pids = tuple(int(value) for value in ready_path.read_text(encoding="ascii").split())
+        _wait_until(lambda: parent_ready_path.exists() and child_ready_path.exists(), timeout=3)
+        owned_pids = (
+            int(parent_ready_path.read_text(encoding="ascii")),
+            *(int(value) for value in child_ready_path.read_text(encoding="ascii").split()),
+        )
         assert all(_windows_process_alive(pid) for pid in owned_pids)
         assert process_trees and process_trees[0].is_empty() is False
         assert _windows_process_alive(sentinel.pid)
@@ -691,6 +733,19 @@ def test_windows_job_object_enables_kill_on_close_and_closes_idempotently() -> N
     assert kernel32.assign_calls == [(101, 202)]
     process_tree.close()
     process_tree.close()
+    assert kernel32.terminate_calls == [101]
+    assert kernel32.query_calls == [101]
+    assert kernel32.close_calls == [101]
+
+
+def test_windows_job_object_waits_for_delayed_zero_before_close() -> None:
+    kernel32 = _FakeKernel32(active_processes_sequence=(1, 1, 0))
+    process_tree = _WindowsJobObject.bind(202, kernel32)
+
+    process_tree.close()
+
+    assert kernel32.terminate_calls == [101]
+    assert kernel32.query_calls == [101, 101, 101]
     assert kernel32.close_calls == [101]
 
 
@@ -711,30 +766,27 @@ def test_local_process_adapter_retries_windows_job_close_after_release_failure(t
     _wait_until(lambda: not adapter.is_running(job_id))
 
     assert kernel32.close_calls == [101, 101]
+    assert kernel32.terminate_calls == [101, 101]
+    assert kernel32.query_calls == [101, 101]
     assert service.get_task(job_id).status is TaskState.COMPLETED
 
 
-def test_local_process_adapter_close_failure_terminates_owned_tree_before_releasing_budget(
+def test_local_process_adapter_close_failure_preserves_owned_tree_and_budget(
     tmp_path: Path,
 ) -> None:
     paths, service = _service(tmp_path)
     first_job_id = "local-process-tree-close-failed"
-    second_job_id = "local-process-tree-close-after-failed"
     first = _FakeProcess(
         stdout=io.BytesIO(encode_event(finished_event(first_job_id, {"ok": True})).encode("utf-8"))
     )
-    second = _FakeProcess(
-        stdout=io.BytesIO(encode_event(finished_event(second_job_id, {"ok": True})).encode("utf-8"))
-    )
-    kernel32 = _FakeKernel32(close_results=(False, False, False, False), active_processes=1)
+    kernel32 = _FakeKernel32(close_results=(False, False, False, False))
     process_tree = _WindowsJobObject.bind(202, kernel32)
-    process_trees = iter((process_tree, None))
     completions: list[LocalProcessCompletion] = []
     budget = ProcessBudget(limit=1)
     adapter = LocalProcessAdapter(
         service,
-        popen_factory=_PopenFactory(first, second),
-        process_tree_factory=lambda _process: next(process_trees),
+        popen_factory=_PopenFactory(first),
+        process_tree_factory=lambda _process: process_tree,
         process_budget=budget,
     )
 
@@ -747,17 +799,14 @@ def test_local_process_adapter_close_failure_terminates_owned_tree_before_releas
     assert "Worker 进程树关闭未确认" in failed.error_message
     _wait_until(lambda: len(kernel32.close_calls) == 4)
     assert len(kernel32.close_calls) == 4
-    _wait_until(lambda: kernel32.terminate_calls == [101])
-    assert kernel32.terminate_calls == [101]
+    assert len(kernel32.terminate_calls) >= 4
     assert len(completions) == 1
     assert completions[0].payload is not None
     assert completions[0].payload["type"] == "error"
 
-    _wait_until(lambda: budget.snapshot().active == 0)
-    adapter.start_job(_job(paths, second_job_id))
-    _wait_until(lambda: not adapter.is_running(second_job_id))
-    assert service.get_task(second_job_id).status is TaskState.COMPLETED
-    assert budget.snapshot().active == 0
+    assert budget.snapshot().active == 1
+    with pytest.raises(ProcessBudgetExceeded):
+        adapter.start_job(_job(paths, "local-process-tree-close-blocked"))
 
 
 def test_local_process_adapter_unconfirmed_tree_holds_budget_and_blocks_new_worker(
@@ -783,14 +832,13 @@ def test_local_process_adapter_unconfirmed_tree_holds_budget_and_blocks_new_work
 
     adapter.start_job(_job(paths, job_id))
     _wait_until(lambda: not adapter.is_running(job_id))
-    _wait_until(lambda: len(kernel32.terminate_calls) == 1)
+    _wait_until(lambda: len(kernel32.terminate_calls) >= 4)
 
     failed = service.get_task(job_id)
     assert failed is not None
     assert failed.status is TaskState.FAILED
     assert "Worker 进程树关闭未确认" in failed.error_message
-    _wait_until(lambda: len(kernel32.close_calls) == 4)
-    assert len(kernel32.close_calls) == 4
+    assert kernel32.close_calls == []
     assert budget.snapshot().active == 1
     assert adapter._unresolved_states[job_id].budget_lease_released is False
 
@@ -975,10 +1023,12 @@ def test_local_process_adapter_abandon_calls_completion_once(tmp_path: Path) -> 
     job_id = "local-abandon"
     process = _UnstoppableProcess(auto_finish=False, terminate_exits=False)
     completions: list[LocalProcessCompletion] = []
+    budget = ProcessBudget(limit=1)
     adapter = LocalProcessAdapter(
         service,
         popen_factory=_PopenFactory(process),
         process_tree_factory=lambda _process: _FakeProcessTree(),
+        process_budget=budget,
         terminate_timeout_seconds=0.01,
     )
     adapter.start_job(_job(paths, job_id, cancel_grace_ms=60000), on_complete=completions.append)
@@ -991,7 +1041,9 @@ def test_local_process_adapter_abandon_calls_completion_once(tmp_path: Path) -> 
     assert completions[0].forced is True
     assert completions[0].exit_code is None
     assert service.get_task(job_id).status is TaskState.CANCELLED
+    assert budget.snapshot().active == 1
     process.finish(-9)
+    _wait_until(lambda: budget.snapshot().active == 0)
 
 
 def test_local_process_adapter_shutdown_uses_one_total_deadline(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:

@@ -72,6 +72,10 @@ class _JobObjectBasicAccountingInformation(ctypes.Structure):
 class _WindowsJobObject:
     """持有启用 KILL_ON_JOB_CLOSE 的 Windows Job Object。"""
 
+    # A close-only test double must explicitly set this to False. Real Job
+    # Objects own a process tree and require terminate/query/close ordering.
+    owns_process_tree = True
+
     _EXTENDED_LIMIT_INFORMATION = 9
     _BASIC_ACCOUNTING_INFORMATION = 1
     _LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
@@ -79,7 +83,7 @@ class _WindowsJobObject:
     def __init__(self, handle: int, kernel32: object) -> None:
         self._handle = handle
         self._kernel32 = kernel32
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
     @classmethod
     def bind(cls, process_handle: int, kernel32: object) -> _WindowsJobObject:
@@ -108,25 +112,38 @@ class _WindowsJobObject:
             handle = self._handle
             if not handle:
                 return
+            if not self._kernel32.TerminateJobObject(handle, 1):
+                raise OSError(ctypes.get_last_error(), "终止 Windows Job Object 进程树失败")
+            deadline = time.monotonic() + _PROCESS_TREE_CLOSE_QUERY_TIMEOUT_SECONDS
+            while True:
+                if self._is_empty_locked():
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Windows Job Object 进程树收口超时")
+                time.sleep(min(_PROCESS_TREE_QUERY_INTERVAL_SECONDS, remaining))
             if not self._kernel32.CloseHandle(handle):
                 raise OSError(ctypes.get_last_error(), "关闭 Windows Job Object 失败")
             self._handle = 0
 
     def is_empty(self) -> bool:
         with self._lock:
-            if not self._handle:
-                return True
-            information = _JobObjectBasicAccountingInformation()
-            returned = wintypes.DWORD()
-            if not self._kernel32.QueryInformationJobObject(
-                self._handle,
-                self._BASIC_ACCOUNTING_INFORMATION,
-                ctypes.byref(information),
-                ctypes.sizeof(information),
-                ctypes.byref(returned),
-            ):
-                raise OSError(ctypes.get_last_error(), "查询 Windows Job Object 进程树失败")
-            return information.ActiveProcesses == 0
+            return self._is_empty_locked()
+
+    def _is_empty_locked(self) -> bool:
+        if not self._handle:
+            return True
+        information = _JobObjectBasicAccountingInformation()
+        returned = wintypes.DWORD()
+        if not self._kernel32.QueryInformationJobObject(
+            self._handle,
+            self._BASIC_ACCOUNTING_INFORMATION,
+            ctypes.byref(information),
+            ctypes.sizeof(information),
+            ctypes.byref(returned),
+        ):
+            raise OSError(ctypes.get_last_error(), "查询 Windows Job Object 进程树失败")
+        return information.ActiveProcesses == 0
 
     def terminate(self) -> None:
         with self._lock:
@@ -142,6 +159,8 @@ ProcessTreeFactory = Callable[[subprocess.Popen[bytes]], ProcessTreeGuard | None
 # shortcut: bounded retries keep an OS handle failure from becoming an unbounded worker loop.
 _MAX_PROCESS_TREE_CLOSE_ATTEMPTS = 4
 _PROCESS_TREE_RECOVERY_DELAYS = (0.01, 0.05, 0.1, 0.2)
+_PROCESS_TREE_CLOSE_QUERY_TIMEOUT_SECONDS = 0.5
+_PROCESS_TREE_QUERY_INTERVAL_SECONDS = 0.01
 
 
 @dataclass(frozen=True)
@@ -877,8 +896,11 @@ class LocalProcessAdapter:
     @staticmethod
     def _process_tree_safe_to_release(state: _RunningLocalProcess) -> bool:
         with state.process_tree_lock:
-            if state.process_tree is None or state.process_tree_closed or state.process_tree_exit_confirmed:
+            if state.process_tree is None or state.process_tree_closed:
                 return True
+            owns_process_tree = bool(getattr(state.process_tree, "owns_process_tree", True))
+            if not owns_process_tree:
+                return False
             checker = getattr(state.process_tree, "is_empty", None)
             if not callable(checker):
                 return False
@@ -892,7 +914,9 @@ class LocalProcessAdapter:
                 return False
             if empty:
                 state.process_tree_exit_confirmed = True
-            return empty
+            # A zero ActiveProcesses query is necessary but not sufficient:
+            # the owned handle must also close successfully before release.
+            return state.process_tree_closed
 
     @staticmethod
     def _terminate_process_tree(state: _RunningLocalProcess) -> bool:
@@ -956,6 +980,15 @@ class LocalProcessAdapter:
             if state.process_tree_close_attempts >= _MAX_PROCESS_TREE_CLOSE_ATTEMPTS:
                 return False
             state.process_tree_close_attempts += 1
+            if bool(getattr(process_tree, "owns_process_tree", True)) and (
+                not callable(getattr(process_tree, "terminate", None))
+                or not callable(getattr(process_tree, "is_empty", None))
+            ):
+                app_logger.log_error(
+                    "LOCAL_WORKER_PROCESS_TREE_CONTRACT_INVALID",
+                    f"job_id={state.job_id} owned process tree lacks termination/query contract",
+                )
+                return False
             try:
                 process_tree.close()
             except Exception as exc:
