@@ -9,6 +9,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import * as api from '../api/siteStorage'
 import { clearSiteContext, setActiveSiteContext, setSiteContextMode } from '../stores/siteContext'
 import { useWorkspaceStore } from '../stores/workspace'
+import { SITE_CONTEXT_CHANGED_EVENT } from '../workspace/site-switch'
 import CurrentSiteIndicator from './CurrentSiteIndicator.vue'
 
 vi.mock('../api/siteStorage')
@@ -204,6 +205,11 @@ describe('CurrentSiteIndicator', () => {
     await flushPromises()
     expect(wrapper.text()).toBe('V2 测试局点-A')
     expect(api.getActiveSiteRuntimeContext).not.toHaveBeenCalled()
+
+    scope = { siteId: '42', launchId: 'b'.repeat(32) }
+    window.dispatchEvent(new CustomEvent(SITE_CONTEXT_CHANGED_EVENT, { detail: { site_id: '42' } }))
+    await flushPromises()
+    expect(wrapper.text()).toBe('V2 测试局点-B')
 
     runtime.listener?.({ state: 'starting' })
     await nextTick()

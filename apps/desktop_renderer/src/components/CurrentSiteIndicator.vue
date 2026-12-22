@@ -31,7 +31,7 @@ let focusSequence = 0
 let unsubscribe: (() => void) | undefined
 const handleSiteContextChanged = (event: Event) => {
   const detail = (event as CustomEvent<unknown>).detail
-  if (detail && typeof detail === 'object') return
+  if (detail && typeof detail === 'object' && siteContextMode.value !== 'v2-product') return
   void loadCurrentSite()
 }
 const handleSiteSwitchMetadata = (event: Event) => {

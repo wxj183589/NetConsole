@@ -8,6 +8,7 @@ import GlobalTaskStatusBar from './GlobalTaskStatusBar.vue'
 import { ElMessage } from 'element-plus'
 
 import { getHealth, getRendererBuildMeta } from '../api/client'
+import { getIntegerRuntimeReady } from '../api/v2IntegerCatalog'
 import { isFeatureVisible, loadRendererFeatures } from '../features'
 import {
   findNavigation,
@@ -37,7 +38,8 @@ const BUILD_MISMATCH_MESSAGE = '当前 Desktop Renderer 资源与后端版本不
 
 const route = useRoute()
 const workspace = useWorkspaceStore()
-const v2Product = Boolean(getRuntimeConfig().integerPersistentReadOnly)
+const initialRuntime = getRuntimeConfig()
+const v2Product = initialRuntime.hostType === 'electron' && Boolean(initialRuntime.integerPersistentReadOnly)
 const version = ref('')
 const overlay = (navigator as Navigator & { windowControlsOverlay?: EventTarget & { visible: boolean } }).windowControlsOverlay
 const showNativeOverlay = ref(Boolean(overlay?.visible))
@@ -55,6 +57,7 @@ let moduleTrigger: HTMLElement | undefined
 let removeTraySiteSwitchListener: (() => void) | undefined
 let removeRuntimeStatusListener: (() => void) | undefined
 let backendHealthGeneration = 0
+let backendHealthController: AbortController | undefined
 
 const navigationItems = computed(() => visibleNavigation(v2Product ? () => true : isFeatureVisible))
 const activeNavigation = computed(() => findNavigation(String(route.meta.navigationId || 'dashboard')))
@@ -117,10 +120,24 @@ function updateViewport(): void {
 
 async function refreshBackendHealth(): Promise<void> {
   const generation = ++backendHealthGeneration
+  backendHealthController?.abort()
+  const controller = backendHealthController = new AbortController()
   if (v2Product) {
     try {
+      const runtime = getRuntimeConfig()
+      const scope = runtime.hostType === 'electron' ? runtime.integerPersistentReadOnly : undefined
+      if (!scope) throw new Error('V2 运行时绑定范围未加载')
+      const ready = await getIntegerRuntimeReady(controller.signal)
+      if (
+        ready.profile !== 'persistent-readonly'
+        || ready.model !== 'netconsole-v2-integer'
+        || ready.schema_version !== 1
+        || ready.status !== 'ready'
+        || String(ready.site_id) !== scope.siteId
+        || ready.launch_id !== scope.launchId
+      ) throw new Error('V2 运行时就绪范围不匹配')
       await refreshSiteContext()
-      if (generation !== backendHealthGeneration) return
+      if (generation !== backendHealthGeneration || controller.signal.aborted) return
       backendOnline.value = true
       dataRoot.value = ''
       dataEnvironmentLabel.value = 'V2'
@@ -130,12 +147,14 @@ async function refreshBackendHealth(): Promise<void> {
         try { version.value = (await getPlatformAdapter().getAppInfo()).version } catch { /* keep the shell usable */ }
       }
     } catch {
-      if (generation !== backendHealthGeneration) return
+      if (generation !== backendHealthGeneration || controller.signal.aborted) return
       backendOnline.value = false
       dataRoot.value = ''
       dataEnvironmentLabel.value = 'V2 · 未连接'
-      unattendedStatus.value = ''
+      unattendedStatus.value = '不可用'
       setWorkspaceWindowTitleContext('', dataEnvironmentLabel.value)
+    } finally {
+      if (backendHealthController === controller) backendHealthController = undefined
     }
     return
   }
@@ -153,6 +172,8 @@ async function refreshBackendHealth(): Promise<void> {
     setWorkspaceWindowTitleContext(dataRoot.value, dataEnvironmentLabel.value)
   } catch {
     if (generation === backendHealthGeneration) backendOnline.value = false
+  } finally {
+    if (backendHealthController === controller) backendHealthController = undefined
   }
 }
 
@@ -181,9 +202,10 @@ onMounted(async () => {
       return
     }
     backendHealthGeneration += 1
+    backendHealthController?.abort()
     backendOnline.value = false
     dataEnvironmentLabel.value = status.state === 'failed' ? 'V2 · 未连接' : 'V2 · 连接中'
-    unattendedStatus.value = status.state === 'failed' ? '不可用' : ''
+    unattendedStatus.value = status.state === 'failed' ? '不可用' : '连接中'
     if (v2Product) clearSiteContext(status.state === 'failed' ? 'error' : 'loading')
   })
   if (!v2Product) {
@@ -216,6 +238,7 @@ onBeforeUnmount(() => {
   stopExportSaveCoordinator()
   removeTraySiteSwitchListener?.()
   removeRuntimeStatusListener?.()
+  backendHealthController?.abort()
 })
 </script>
 
