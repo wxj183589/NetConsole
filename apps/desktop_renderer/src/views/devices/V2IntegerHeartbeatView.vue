@@ -4,9 +4,11 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { apiErrorDetail } from '../../api/client'
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
 import {
-  getIntegerHeartbeatReadback, getIntegerHeartbeatStatus, integerHeartbeatIdText,
+  getIntegerHeartbeatHistory, getIntegerHeartbeatHistoryScope, getIntegerHeartbeatReadback, getIntegerHeartbeatStatus,
+  integerHeartbeatIdText,
   startIntegerHeartbeat, stopIntegerHeartbeat,
-  type IntegerHeartbeatFact, type IntegerHeartbeatScope, type IntegerHeartbeatStatus,
+  type IntegerHeartbeatFact, type IntegerHeartbeatHistoryItem, type IntegerHeartbeatHistoryScope,
+  type IntegerHeartbeatHistoryScopeDiscovery, type IntegerHeartbeatScope, type IntegerHeartbeatStatus,
 } from '../../api/v2IntegerHeartbeat'
 
 const props = defineProps<{ siteId: IntegerWireId; launchId: string }>()
@@ -20,7 +22,14 @@ const busy = ref<Operation>()
 const error = ref('')
 const facts = ref<IntegerHeartbeatFact[]>([])
 const hasReadback = ref(false)
+const history = ref<IntegerHeartbeatHistoryItem[]>([])
+const historyScope = ref<IntegerHeartbeatHistoryScope>()
+const historyState = ref<'idle' | 'loading' | 'ready' | 'unavailable' | 'failed'>('idle')
+const historyError = ref('')
+const historyHasMore = ref(false)
+const historyCursor = ref<IntegerWireId | null>(null)
 let request: AbortController | undefined
+let historyRequest: AbortController | undefined
 
 const canStart = computed(() => !busy.value && statusCurrent.value
   && status.value?.state === 'READY' && status.value.drained)
@@ -30,7 +39,9 @@ const missed = computed(() => facts.value.filter(fact => fact.outcome === 'NO_RE
 
 function reset(): void {
   request?.abort()
+  historyRequest?.abort()
   request = undefined
+  historyRequest = undefined
   status.value = undefined
   statusCurrent.value = false
   runId.value = ''
@@ -39,6 +50,12 @@ function reset(): void {
   error.value = ''
   facts.value = []
   hasReadback.value = false
+  history.value = []
+  historyScope.value = undefined
+  historyState.value = 'idle'
+  historyError.value = ''
+  historyHasMore.value = false
+  historyCursor.value = null
 }
 
 function pinRun(value: IntegerWireId): void {
@@ -70,6 +87,88 @@ function formatUserDateTime(value: string): string {
 
 function roleLabel(role: IntegerHeartbeatFact['role']): string { return role === 'PRIMARY' ? '主用' : '备用' }
 function outcomeLabel(outcome: IntegerHeartbeatFact['outcome']): string { return outcome === 'REPLY' ? '成功' : '未收到回复' }
+
+function discoverHistoryScope(result: IntegerHeartbeatHistoryScopeDiscovery): IntegerHeartbeatHistoryScope | undefined {
+  if (result.site_id === undefined || result.launch_id === undefined) return undefined
+  if (String(result.site_id) !== String(props.siteId) || result.launch_id !== props.launchId) {
+    throw new Error('Heartbeat 历史范围与当前工作区不匹配')
+  }
+  if (result.prior_launch_id === undefined && result.run_id === undefined) return undefined
+  if (result.prior_launch_id === undefined || result.run_id === undefined
+    || result.prior_launch_id === props.launchId || integerHeartbeatIdText(result.run_id) === null) {
+    throw new Error('Heartbeat 历史授权范围不完整')
+  }
+  return { priorLaunchId: result.prior_launch_id, runId: result.run_id }
+}
+
+async function loadHistoryScope(): Promise<void> {
+  const current = new AbortController()
+  historyRequest?.abort()
+  historyRequest = current
+  try {
+    const result = discoverHistoryScope(await getIntegerHeartbeatHistoryScope(
+      { siteId: props.siteId, launchId: props.launchId }, current.signal,
+    ))
+    if (current.signal.aborted) return
+    historyScope.value = result
+    historyState.value = result ? 'idle' : 'unavailable'
+  } catch (cause) {
+    if (current.signal.aborted) return
+    historyScope.value = undefined
+    historyState.value = 'failed'
+    historyError.value = cause instanceof Error ? cause.message : '历史记录暂时不可用，请稍后重试。'
+  } finally {
+    if (historyRequest === current) historyRequest = undefined
+  }
+}
+
+function validateHistory(
+  result: Awaited<ReturnType<typeof getIntegerHeartbeatHistory>>,
+  scope: IntegerHeartbeatHistoryScope,
+  limit: number,
+): typeof result {
+  if (
+    String(result.site_id) !== String(props.siteId) || result.launch_id !== props.launchId
+    || result.prior_launch_id !== scope.priorLaunchId || String(result.run_id) !== String(scope.runId)
+    || !Array.isArray(result.items) || result.items.length > limit || result.count !== result.items.length
+    || result.has_more !== (result.next_cursor !== null)
+  ) throw new Error('Heartbeat 历史范围或分页信息不匹配')
+  return result
+}
+
+async function loadHistory(afterSequence?: IntegerWireId): Promise<void> {
+  const scope = historyScope.value
+  if (!scope) {
+    historyState.value = 'unavailable'
+    return
+  }
+  historyRequest?.abort()
+  const current = new AbortController()
+  historyRequest = current
+  historyState.value = 'loading'
+  historyError.value = ''
+  const limit = 16
+  try {
+    const result = validateHistory(await getIntegerHeartbeatHistory(
+      { siteId: props.siteId, launchId: props.launchId }, scope.priorLaunchId, String(scope.runId),
+      { afterSequence, limit, signal: current.signal },
+    ), scope, limit)
+    if (current.signal.aborted) return
+    history.value = afterSequence === undefined ? result.items : [...history.value, ...result.items]
+    historyHasMore.value = result.has_more
+    historyCursor.value = result.next_cursor
+    historyState.value = 'ready'
+  } catch (cause) {
+    if (current.signal.aborted) return
+    history.value = []
+    historyHasMore.value = false
+    historyCursor.value = null
+    historyState.value = 'failed'
+    historyError.value = cause instanceof Error ? cause.message : '历史记录暂时不可用，请稍后重试。'
+  } finally {
+    if (historyRequest === current) historyRequest = undefined
+  }
+}
 
 async function perform(operation: Operation): Promise<void> {
   if (operation === 'start' && !canStart.value) return
@@ -133,6 +232,7 @@ async function perform(operation: Operation): Promise<void> {
 watch(() => [props.siteId, props.launchId], () => {
   reset()
   void perform('status')
+  void loadHistoryScope()
 }, { immediate: true })
 onBeforeUnmount(reset)
 </script>
@@ -177,6 +277,28 @@ onBeforeUnmount(reset)
       </table>
       <p v-else>没有已验证的持久样本。</p>
     </template>
+    <section class="heartbeat-history" aria-label="Heartbeat 历史记录">
+      <header><h2>历史记录</h2><span>只读</span></header>
+      <p v-if="!historyScope" class="muted">当前没有可读取的历史记录。</p>
+      <template v-else>
+        <div class="heartbeat-controls">
+          <button type="button" data-testid="heartbeat-history-load" :disabled="historyState === 'loading'" @click="loadHistory()">读取历史记录</button>
+          <button v-if="historyHasMore && historyCursor !== null" type="button" data-testid="heartbeat-history-next" :disabled="historyState === 'loading'" @click="loadHistory(historyCursor)">下一页</button>
+        </div>
+        <p v-if="historyError" role="alert">{{ historyError }}</p>
+        <table v-if="history.length" data-testid="heartbeat-history">
+          <thead><tr><th>记录</th><th>管理角色</th><th>接收时间</th><th>结果</th><th>RTT (ms)</th><th>超时 (ms)</th></tr></thead>
+          <tbody><tr v-for="item in history" :key="String(item.sequence)">
+            <template v-if="item.fact">
+              <td>已验证样本</td><td>{{ roleLabel(item.fact.role) }}</td><td>{{ formatUserDateTime(item.fact.received_at) }}</td>
+              <td>{{ outcomeLabel(item.fact.outcome) }}</td><td>{{ item.fact.rtt_ms ?? '—' }}</td><td>{{ item.fact.timeout_ms }}</td>
+            </template>
+            <template v-else><td colspan="6">已保留原始证据，暂无可显示事实</td></template>
+          </tr></tbody>
+        </table>
+        <p v-else-if="historyState === 'ready'">没有历史记录。</p>
+      </template>
+    </section>
   </section>
 </template>
 
@@ -187,4 +309,9 @@ onBeforeUnmount(reset)
 .heartbeat-controls { display: flex; gap: 8px; flex-wrap: wrap; }
 .integer-heartbeat table { width: 100%; border-collapse: collapse; }
 .integer-heartbeat th, .integer-heartbeat td { padding: 6px 8px; border-bottom: 1px solid var(--el-border-color-lighter); text-align: left; }
+.heartbeat-history { display: flex; flex-direction: column; gap: 8px; }
+.heartbeat-history header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.heartbeat-history h2 { margin: 0; font-size: 15px; }
+.heartbeat-history p { margin: 0; }
+.muted { color: var(--nc-text-muted); }
 </style>

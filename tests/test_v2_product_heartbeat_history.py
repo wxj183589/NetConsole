@@ -131,6 +131,11 @@ def test_prior_heartbeat_history_verifies_all_approved_slots_and_pages_without_r
     monkeypatch.setattr(history, "read_heartbeat_native_slot", verify)
     with TestClient(_app(enrollment, reader, lambda: active)) as client:
         assert client.get(_PATH, params=params).status_code == 401
+        scope_response = client.get(f"{_PATH}/scope", params={"site_id": "12", "launch_id": _CURRENT}, headers=_HEADERS)
+        assert scope_response.status_code == 200 and scope_response.headers["cache-control"] == "no-store"
+        assert scope_response.json() == {
+            "site_id": 12, "launch_id": _CURRENT, "prior_launch_id": _LAUNCH, "run_id": 21,
+        }
         assert client.get(_PATH, params=params | {"site_id": "13"}, headers=_HEADERS).status_code == 409
         assert client.get(_PATH, params=params | {"launch_id": _LAUNCH}, headers=_HEADERS).status_code == 409
         assert client.get(_PATH, params=params | {"prior_launch_id": "c" * 32}, headers=_HEADERS).status_code == 403

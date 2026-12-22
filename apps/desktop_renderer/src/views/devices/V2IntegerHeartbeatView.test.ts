@@ -7,6 +7,7 @@ import { ApiRequestError } from '../../api/client'
 import type { IntegerHeartbeatFact, IntegerHeartbeatStatus } from '../../api/v2IntegerHeartbeat'
 const mocks = vi.hoisted(() => ({
   getIntegerHeartbeatStatus: vi.fn(), getIntegerHeartbeatReadback: vi.fn(), getIntegerHeartbeatHistory: vi.fn(),
+  getIntegerHeartbeatHistoryScope: vi.fn(),
   startIntegerHeartbeat: vi.fn(), stopIntegerHeartbeat: vi.fn(),
 }))
 vi.mock('../../api/v2IntegerHeartbeat', async (importOriginal) => ({
@@ -155,5 +156,30 @@ it('does not expose internal history inputs or raw identity/timestamp fields', a
   expect(wrapper.find('input').exists()).toBe(false)
   expect(wrapper.text()).not.toContain('Launch')
   expect(wrapper.text()).not.toContain(binding.run_id)
+  wrapper.unmount()
+})
+
+it('discovers approved history and renders only user-facing facts', async () => {
+  mocks.getIntegerHeartbeatStatus.mockResolvedValue(stopped)
+  mocks.getIntegerHeartbeatHistoryScope.mockResolvedValue({
+    site_id: props.siteId, launch_id: props.launchId, prior_launch_id: 'b'.repeat(32), run_id: binding.run_id,
+  })
+  mocks.getIntegerHeartbeatHistory.mockResolvedValue({
+    ...binding, prior_launch_id: 'b'.repeat(32), items: [
+      { sequence: 1, projection: 'FACT', fact: reply },
+      { sequence: 2, projection: 'RAW_ONLY', fact: null },
+    ], count: 2, has_more: false, next_cursor: null,
+  })
+  const wrapper = mount(View, { props })
+  await flushPromises()
+  expect(wrapper.get('[data-testid="heartbeat-history-load"]').exists()).toBe(true)
+  await wrapper.get('[data-testid="heartbeat-history-load"]').trigger('click')
+  await flushPromises()
+  expect(mocks.getIntegerHeartbeatHistory).toHaveBeenCalledWith(
+    props, 'b'.repeat(32), binding.run_id, expect.objectContaining({ limit: 16, signal: expect.any(AbortSignal) }),
+  )
+  expect(wrapper.get('[data-testid="heartbeat-history"]').text()).toContain('已保留原始证据')
+  expect(wrapper.get('[data-testid="heartbeat-history"]').text()).not.toContain(binding.run_id)
+  expect(wrapper.get('[data-testid="heartbeat-history"]').text()).not.toContain(String(reply.device_id))
   wrapper.unmount()
 })

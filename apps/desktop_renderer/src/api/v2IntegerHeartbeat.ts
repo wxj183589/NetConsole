@@ -62,6 +62,18 @@ export interface IntegerHeartbeatHistoryPage extends IntegerHeartbeatBinding {
   next_cursor: IntegerWireId | null
 }
 
+export interface IntegerHeartbeatHistoryScope {
+  priorLaunchId: string
+  runId: IntegerWireId
+}
+
+export interface IntegerHeartbeatHistoryScopeDiscovery {
+  site_id?: IntegerWireId
+  launch_id?: string
+  prior_launch_id?: string
+  run_id?: IntegerWireId
+}
+
 const STATES: ReadonlyArray<IntegerHeartbeatState> = [
   'READY', 'RUNNING', 'STOPPED', 'COMPLETED', 'FAILED', 'DRAIN_UNCONFIRMED',
 ]
@@ -75,14 +87,18 @@ export function integerHeartbeatIdText(value: unknown): string | null {
   return text !== null && text === text.trim() ? text : null
 }
 
-function heartbeatPath(scope: IntegerHeartbeatScope, endpoint: 'status' | 'start' | 'stop' | 'readback' | 'facts' | 'history'): string {
+function heartbeatPath(
+  scope: IntegerHeartbeatScope,
+  endpoint: 'status' | 'start' | 'stop' | 'readback' | 'facts' | 'history' | 'history-scope',
+): string {
   const siteId = String(scope.siteId)
   if (
     (typeof scope.siteId === 'number' && !Number.isSafeInteger(scope.siteId))
     || !validIntegerId(siteId) || siteId !== siteId.trim()
     || scope.launchId.length !== 32 || !/^[0-9a-f]{32}$/.test(scope.launchId)
   ) throw new Error('Heartbeat 当前局点或 Launch ID 无效')
-  return `/api/v2/integer/heartbeat/${endpoint}?${new URLSearchParams({ site_id: siteId, launch_id: scope.launchId })}`
+  const path = endpoint === 'history-scope' ? 'history/scope' : endpoint
+  return `/api/v2/integer/heartbeat/${path}?${new URLSearchParams({ site_id: siteId, launch_id: scope.launchId })}`
 }
 
 function assertBinding(scope: IntegerHeartbeatScope, response: IntegerHeartbeatBinding): void {
@@ -155,6 +171,14 @@ export async function getIntegerHeartbeatFacts(
   assertBinding(scope, response)
   assertFactRows(response, response.facts, response.count)
   return response
+}
+
+export function getIntegerHeartbeatHistoryScope(
+  scope: IntegerHeartbeatScope, signal?: AbortSignal,
+): Promise<IntegerHeartbeatHistoryScopeDiscovery> {
+  return apiRequest<IntegerHeartbeatHistoryScopeDiscovery>(heartbeatPath(scope, 'history-scope'), {
+    signal, coalesce: false,
+  })
 }
 
 export async function getIntegerHeartbeatHistory(
