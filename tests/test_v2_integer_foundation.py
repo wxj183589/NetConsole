@@ -250,6 +250,24 @@ def test_pack_rejects_other_site_unregistered_or_stale_sources_and_gaps(isolated
     assert site.apply_device_light_pack(body(epoch=2), source_id=source, generation_id=2)
 
 
+def test_pack_cannot_enroll_its_own_source_or_create_devices(isolated):
+    from netconsole.core.v2_integer_light_pack import DeviceChange, DeviceLightPack, encode_device_light_pack
+
+    site = foundation.initialize_integer_site(isolated, 1)
+    source_id = 41
+    data = encode_device_light_pack(DeviceLightPack(
+        1, source_id, 1, 0, 1, (DeviceChange(7, 0, "untrusted"),),
+    ))
+
+    with pytest.raises(ValueError, match="unenrolled"):
+        site.apply_device_light_pack(data, source_id=source_id, generation_id=1)
+
+    with closing(sqlite3.connect(site.directory / "static.sqlite3")) as db:
+        assert db.execute("SELECT count(*) FROM sources").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM source_generations").fetchone() == (0,)
+        assert db.execute("SELECT count(*) FROM devices").fetchone() == (0,)
+
+
 def test_static_snapshot_preserves_structure_and_leaves_other_domains_alone(isolated):
     import json
 
