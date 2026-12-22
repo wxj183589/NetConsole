@@ -463,7 +463,8 @@ def test_protected_history_intent_is_not_dispatch_authority_and_is_reread(enroll
 
 
 @pytest.mark.parametrize("fault", [
-    None, "deny", "expired", "wrong-destination", "existing", "witness-mismatch", "expired-after-proof", "flush",
+    None, "deny", "expired", "wrong-destination", "existing", "missing-witness", "wrong-witness-scope",
+    "witness-mismatch", "expired-after-proof", "flush",
 ])
 def test_local_operator_issues_only_independently_confirmed_verified_history(enrolled, monkeypatch, fault):
     f = enrolled
@@ -475,14 +476,19 @@ def test_local_operator_issues_only_independently_confirmed_verified_history(enr
     intent.update(kind=issuer._INTENT_KIND, prior_launch_id=_LAUNCH,
                   static_snapshot_sha256=f.receipt.static_snapshot_sha256, expected_facts_sha256="a" * 64,
                   destination_file_id="6" * 32, issued_at_unix=clock - 1, expires_at_unix=clock + 100)
+    witness = {key: intent[key] for key in issuer._HISTORY_FIELDS}
+    witness["kind"] = issuer._WITNESS_KIND
+    if fault == "wrong-witness-scope":
+        witness["generation_id"] = 57
     events = []
     grant = b"older grant" if fault == "existing" else b""
     if fault == "expired":
         clock += 101
 
     def snapshot(handle):
-        if handle == "intent":
-            return json.dumps(intent, sort_keys=True, separators=(",", ":")).encode()
+        if handle in {"intent", "witness"}:
+            source = intent if handle == "intent" else witness
+            return json.dumps(source, sort_keys=True, separators=(",", ":")).encode()
         return grant
 
     def rewind(handle):
@@ -505,6 +511,13 @@ def test_local_operator_issues_only_independently_confirmed_verified_history(enr
                 events.append("intent")
                 held.callback(lambda: events.append("release-intent"))
                 return "intent", SimpleNamespace(volume=1)
+            if path.name == issuer._WITNESS:
+                if fault == "missing-witness":
+                    raise FileNotFoundError(path)
+                assert kwargs == dict(directory=False, read_control=True, snapshot_reader=True)
+                events.append("witness")
+                held.callback(lambda: events.append("release-witness"))
+                return "witness", SimpleNamespace(volume=1)
             assert path.name == issuer._HISTORY_FILENAME
             if kwargs.get("raw_writer"):
                 assert kwargs == dict(directory=False, read_control=True, raw_writer=True)
@@ -533,7 +546,7 @@ def test_local_operator_issues_only_independently_confirmed_verified_history(enr
     def verify(approval):
         nonlocal clock
         assert approval.reservation.enrollment == live.catalog
-        assert "release-writer" not in events and "release-intent" not in events
+        assert not {"release-writer", "release-intent", "release-witness"}.intersection(events)
         events.append("verify")
         if fault == "witness-mismatch":
             raise ValueError("committed Facts digest mismatch")
@@ -543,7 +556,7 @@ def test_local_operator_issues_only_independently_confirmed_verified_history(enr
     def write(handle, payload):
         nonlocal grant
         assert handle == "grant" and not grant
-        assert "release-writer" not in events and "release-intent" not in events
+        assert not {"release-writer", "release-intent", "release-witness"}.intersection(events)
         events.append("publish")
         if fault == "flush":
             grant = payload[:5]

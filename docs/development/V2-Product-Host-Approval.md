@@ -56,21 +56,29 @@ authenticated product launch. That request can read only the exact prior run
 selected by a separate `product-quick-ping-history-approval.json` in the
 native protected operator control directory. Its distinct purpose, enrollment,
 original launch, task/session and committed Facts digest are checked; it
-does not grant collection. Removing the intent revokes subsequent reads.
+does not grant collection. Removing the issued read approval revokes subsequent reads. Prior-run requests
+can optionally supply `limit` (1–3) or `after_probe_sequence` (0–2, exclusive);
+the response then includes `has_more` and the numeric `next_cursor` (or null).
+Each page verifies all committed Facts for the exact run before slicing, so
+paging never hides tampering in a row outside the requested page.
 A local Windows operator can run
 `python -m netconsole.backend.v2_product_quick_ping_history_approve --confirm-history`
 from the trusted source distribution. It requires a separately staged
-`product-quick-ping-history-issuance.json` in the protected operator directory
-and a pre-created, identified empty output slot. The issuance record carries
+`product-quick-ping-history-issuance.json` and a distinct
+`product-quick-ping-completion-witness.json` in the protected operator
+directory, plus a pre-created, identified empty output slot. The issuance record carries
 the original owner-produced completion digest and the exact source, task,
 session, launch, and storage identity, plus the destination and a short
-authorization window. The command shows the scope, requires explicit local
-confirmation, verifies the completed Tasks/History against the persisted
-witness, then flushes and reads back only the read-only approval. It never
+authorization window. The product Host can separately persist its verified
+completion witness after drain into a slot independently authorized by
+`product-quick-ping-completion-intent.json`; the witness by itself grants no
+read access. The issuance command matches both records, shows the scope,
+requires explicit local confirmation, verifies the completed Tasks/History,
+then flushes and reads back only the read-only approval. It never
 reconstructs a witness from mutable database rows, creates a collection grant
-or overwrites a nonempty slot. There is no automatic durable witness staging
-from the product completion callback. The command and conditional route have
-synthetic authority coverage, not end-to-end Windows restart acceptance.
+or overwrites a nonempty slot. Tests exercise product-level close/reopen
+with persistent synthetic SQLite data, the actual witness writer and issuer,
+and emulated native authority. This is not Windows restart acceptance.
 
 ## Explicit operator preparation (Windows source distribution)
 
