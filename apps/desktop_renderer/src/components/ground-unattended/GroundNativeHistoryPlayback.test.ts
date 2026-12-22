@@ -1,0 +1,87 @@
+// @vitest-environment happy-dom
+import { defineComponent, h } from 'vue'
+import { flushPromises, mount } from '@vue/test-utils'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import GroundNativeHistoryPlayback from './GroundNativeHistoryPlayback.vue'
+import { activeSiteContext, siteContextState } from '../../stores/siteContext'
+
+const binding = { siteId: '19', launchId: 'a'.repeat(32) }
+const mocks = vi.hoisted(() => ({ ready: vi.fn(), devices: vi.fn(), detail: vi.fn(), index: vi.fn(), facts: vi.fn(), syslog: vi.fn(), runtime: vi.fn(), status: vi.fn() }))
+vi.mock('../../api/v2IntegerCatalog', async original => ({ ...await original<typeof import('../../api/v2IntegerCatalog')>(),
+  getIntegerRuntimeReady: mocks.ready, listIntegerCatalogDevices: mocks.devices, getIntegerCatalogDevice: mocks.detail, getIntegerQuickPingHistory: mocks.facts,
+}))
+vi.mock('../../api/v2IntegerHistoryIndex', async original => ({ ...await original<typeof import('../../api/v2IntegerHistoryIndex')>(), getIntegerHistoryIndex: mocks.index }))
+vi.mock('../../api/v2CopySyslogHistory', () => ({ getCopySyslogHistory: mocks.syslog }))
+vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: mocks.runtime, onPlatformRuntimeStatusChanged: mocks.status }))
+vi.mock('../table/NcDataTable.vue', async () => {
+  const { defineComponent, h } = await import('vue')
+  return { default: defineComponent({ props: { data: Array }, setup(props, { slots }) {
+    return () => h('section', props.data?.map(row => h('div', slots['cell-actions']?.({ row }))))
+  } }) }
+})
+const wire = { site_id: 19, launch_id: binding.launchId }
+const device = { device_id: 17, name: '站控设备', kind: 'switch', org_id: null, retired: false }
+const row = { session_id: 8, run_id: null, sequence: 0, task_id: 6, capture_launch_id: 'b'.repeat(32), source_id: 4, generation_id: 5,
+  device_id: 17, address_id: 13, role: 'BACKUP', received_at: '2026-12-21T08:00:00.123+08:00', received_utc: '2026-12-21T00:00:00.123Z' }
+const select = defineComponent({ name: 'ElSelect', props: ['modelValue'], emits: ['update:modelValue'], setup(_, { slots }) { return () => h('div', slots.default?.()) } })
+const input = defineComponent({ name: 'ElInput', props: ['modelValue'], emits: ['update:modelValue'], setup() { return () => h('div') } })
+const picker = defineComponent({ name: 'ElDatePicker', props: ['modelValue'], emits: ['update:modelValue'], setup() { return () => h('div') } })
+const button = defineComponent({ props: { disabled: Boolean }, emits: ['click'], setup(props, { emit, slots }) { return () => h('button', { disabled: props.disabled, onClick: () => emit('click') }, slots.default?.()) } })
+function open() {
+  return mount(GroundNativeHistoryPlayback, { global: { stubs: { ElSelect: select, ElOption: true, ElDatePicker: picker, ElInput: input, ElButton: button, ElAlert: true, ElTable: true, ElTableColumn: true } } })
+}
+beforeEach(() => {
+  activeSiteContext.value = { siteId: binding.siteId, displayName: '站点', revision: binding.launchId }
+  siteContextState.value = 'ready'
+  mocks.status.mockReturnValue(() => undefined)
+  mocks.runtime.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: binding })
+  mocks.ready.mockResolvedValue({ ...wire, status: 'ready', profile: 'persistent-readonly', model: 'netconsole-v2-integer', schema_version: 1 })
+  mocks.devices.mockResolvedValue({ ...wire, items: [device], has_more: false, next_cursor: null })
+  mocks.detail.mockResolvedValue({ ...wire, device, addresses: { items: [{ address_id: 13, address: '10.0.0.3', role: 'BACKUP' }], has_more: false, next_cursor: null } })
+  mocks.index.mockResolvedValue({ items: [row], has_more: true, next_cursor: { received_utc: row.received_utc, collection_id: 8, sequence: 0 } })
+  mocks.facts.mockResolvedValue({ ...wire, model: 'netconsole-v2-integer', schema_version: 1, task_id: 6, session_id: 8, prior_launch_id: row.capture_launch_id, has_more: false, next_cursor: null,
+    evidence: 'MANIFEST_BOUND_COMMITTED_FACTS', target: { device_id: 17, address_id: 13, role: 'BACKUP', approved_address: null },
+    facts: [{ probe_sequence: 0, received_at: row.received_at, outcome: 'REPLY', rtt_ms: 3 }] })
+})
+afterEach(() => { vi.resetAllMocks(); activeSiteContext.value = null; siteContextState.value = 'loading' })
+
+it('uses visible device, role and date selection, keyset page and selected fact without manual IDs', async () => {
+  const wrapper = open(); await flushPromises()
+  wrapper.findAllComponents({ name: 'ElSelect' })[1]!.vm.$emit('update:modelValue', '17'); await flushPromises()
+  wrapper.findAllComponents({ name: 'ElSelect' })[2]!.vm.$emit('update:modelValue', '13')
+  wrapper.findComponent({ name: 'ElDatePicker' }).vm.$emit('update:modelValue', [new Date('2026-12-21T00:00:00Z'), new Date('2026-12-22T00:00:00Z')]); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '查询回放')!.trigger('click'); await flushPromises()
+  expect(mocks.index).toHaveBeenCalledWith({ ...binding, deviceId: '17', addressId: '13', kind: 'QUICK_PING', role: 'BACKUP', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }, expect.objectContaining({ signal: expect.anything() }))
+  await wrapper.findAll('button').find(item => item.text() === '查看采样')!.trigger('click'); await flushPromises()
+  expect(mocks.facts).toHaveBeenCalledWith('19', binding.launchId, '6', '8', expect.objectContaining({ priorLaunchId: row.capture_launch_id }))
+  expect(wrapper.text()).toContain('未重新验证源站 Raw')
+  await wrapper.findAll('button').find(item => item.text() === '下一页')!.trigger('click'); await flushPromises()
+  expect(mocks.index.mock.calls.at(-1)?.[1].after).toEqual({ received_utc: row.received_utc, collection_id: 8, sequence: 0 })
+  siteContextState.value = 'switching'; await flushPromises()
+  expect(wrapper.text()).not.toContain('第 2 页')
+  expect(wrapper.text()).not.toContain('未重新验证源站 Raw')
+  wrapper.unmount()
+})
+
+it('searches formal device catalog by name rather than loading the entire station', async () => {
+  const wrapper = open(); await flushPromises()
+  wrapper.findComponent({ name: 'ElInput' }).vm.$emit('update:modelValue', '站控'); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '搜索设备')!.trigger('click'); await flushPromises()
+  expect(mocks.devices).toHaveBeenLastCalledWith('19', expect.objectContaining({ limit: 100, search: { field: 'name', value: '站控' } }))
+  wrapper.unmount()
+})
+
+it('offers copied Syslog only for independently verified stopped-copy readiness and uses the saved mapping', async () => {
+  mocks.ready.mockResolvedValue({ ...wire, status: 'ready', profile: 'persistent-readonly', model: 'netconsole-v2-integer', schema_version: 1, stopped_copy_readonly: true })
+  mocks.syslog.mockResolvedValue({ items: [], has_more: false, next_cursor: null })
+  const wrapper = open(); await flushPromises()
+  wrapper.findAllComponents({ name: 'ElSelect' })[0]!.vm.$emit('update:modelValue', 'SYSLOG')
+  wrapper.findAllComponents({ name: 'ElSelect' })[1]!.vm.$emit('update:modelValue', '17'); await flushPromises()
+  wrapper.findAllComponents({ name: 'ElSelect' })[2]!.vm.$emit('update:modelValue', '13')
+  wrapper.findComponent({ name: 'ElDatePicker' }).vm.$emit('update:modelValue', [new Date('2026-12-21T00:00:00Z'), new Date('2026-12-22T00:00:00Z')]); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '查询回放')!.trigger('click'); await flushPromises()
+  expect(mocks.syslog).toHaveBeenCalledWith({ ...binding, kind: 'SYSLOG', deviceId: '17', addressId: '13', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }, expect.objectContaining({ signal: expect.anything() }))
+  expect(mocks.index).not.toHaveBeenCalled()
+  expect(wrapper.text()).toContain('不推断历史地址角色或无线事件')
+  wrapper.unmount()
+})

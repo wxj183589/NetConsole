@@ -1,0 +1,68 @@
+import { afterEach, expect, it, vi } from 'vitest'
+import { getIntegerHistoryIndex, getCopyHeartbeatFact, type HistoryIndexItem, type HistoryIndexPage, type HistorySelection } from './v2IntegerHistoryIndex'
+
+const selection: HistorySelection = { siteId: '9007199254740993', launchId: 'a'.repeat(32), kind: 'QUICK_PING',
+  deviceId: '9007199254740995', addressId: '13', role: 'BACKUP', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
+const sample: HistoryIndexItem = { session_id: '9223372036854775807', run_id: null, sequence: 0, task_id: 6, capture_launch_id: 'b'.repeat(32), source_id: 4, generation_id: 5,
+  device_id: selection.deviceId, address_id: 13, role: 'BACKUP', received_at: '2026-12-21T08:00:00.123+08:00', received_utc: '2026-12-21T00:00:00.123Z' }
+const cursor = { received_utc: sample.received_utc, collection_id: sample.session_id!, sequence: 0 }
+const page: HistoryIndexPage = { site_id: selection.siteId, launch_id: selection.launchId, kind: selection.kind, device_id: selection.deviceId, address_id: 13, role: 'BACKUP',
+  received_from: selection.from, received_before: selection.before, evidence: 'COMMITTED_FACT_METADATA_ONLY', coverage: 'RAW_ONLY_OR_MISSING_NOT_ENUMERATED', items: [sample], has_more: true, next_cursor: cursor }
+const json = (value: unknown) => new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json' } })
+afterEach(() => vi.unstubAllGlobals())
+
+it('uses the authenticated native range and exact 64-bit cursor without reducing IDs through JS number', async () => {
+  const nextSample = { ...sample, sequence: 1 }
+  const fetchMock = vi.fn().mockResolvedValueOnce(json(page)).mockResolvedValueOnce(json({ ...page, items: [nextSample], has_more: false, next_cursor: null }))
+  vi.stubGlobal('fetch', fetchMock)
+  expect((await getIntegerHistoryIndex(selection, { limit: 1 })).items).toEqual([sample])
+  expect((await getIntegerHistoryIndex(selection, { after: cursor, limit: 1 })).items).toEqual([nextSample])
+  const url = new URL(String(fetchMock.mock.calls[1]?.[0]), 'http://localhost')
+  expect(url.pathname).toBe('/api/v2/integer/history-index')
+  expect(Object.fromEntries(url.searchParams)).toMatchObject({ site_id: selection.siteId, device_id: selection.deviceId,
+    after_collection_id: sample.session_id, after_sequence: '0', requested_launch_id: selection.launchId, received_before: selection.before })
+  expect(fetchMock.mock.calls[1]?.[1]?.method).toBeUndefined()
+})
+
+it('allows real heartbeat index entries without inventing capture launch or task identity', async () => {
+  const heartbeat = { ...sample, run_id: 5, session_id: null, task_id: null, capture_launch_id: null, sequence: 1 }
+  vi.stubGlobal('fetch', vi.fn(async () => json({ ...page, kind: 'HEARTBEAT', items: [heartbeat], has_more: false, next_cursor: null })))
+  expect((await getIntegerHistoryIndex({ ...selection, kind: 'HEARTBEAT' })).items[0]?.capture_launch_id).toBeNull()
+})
+
+it.each([
+  { ...page, launch_id: 'c'.repeat(32) },
+  { ...page, role: 'PRIMARY' },
+  { ...page, items: [{ ...sample, received_utc: selection.before }] },
+  { ...page, items: [{ ...sample, device_id: 101 }] },
+  { ...page, next_cursor: { ...cursor, collection_id: 8 } },
+  { ...page, coverage: 'COMPLETE' },
+])('rejects mismatched history metadata rather than fabricating missing facts', async bad => {
+  vi.stubGlobal('fetch', vi.fn(async () => json(bad)))
+  await expect(getIntegerHistoryIndex(selection, { limit: 1 })).rejects.toThrow('历史')
+})
+
+it('rejects stale duplicate cursor and invalid date windows before displaying data', async () => {
+  const fetchMock = vi.fn(async () => json(page))
+  vi.stubGlobal('fetch', fetchMock)
+  await expect(getIntegerHistoryIndex({ ...selection, before: selection.from })).rejects.toThrow('历史')
+  expect(fetchMock).not.toHaveBeenCalled()
+  await expect(getIntegerHistoryIndex(selection, { after: cursor, limit: 1 })).rejects.toThrow('顺序')
+})
+
+const heartbeatSelection: HistorySelection = { ...selection, kind: 'HEARTBEAT' }
+const hbRow: HistoryIndexItem = { ...sample, session_id: null, task_id: null, capture_launch_id: null, run_id: 3, sequence: 12 }
+const heartbeatFactResponse = { model: 'netconsole-v2-integer', schema_version: 1, site_id: selection.siteId, launch_id: selection.launchId,
+  run_id: hbRow.run_id, sequence: hbRow.sequence, source_id: hbRow.source_id, generation_id: hbRow.generation_id,
+  device_id: hbRow.device_id, address_id: hbRow.address_id, role: hbRow.role, received_utc: hbRow.received_utc, evidence: 'MANIFEST_BOUND_COMMITTED_FACTS',
+  fact: { received_at: hbRow.received_at, probe_sequence: 0, outcome: 'REPLY', rtt_ms: 2.5, timeout_ms: 100, observed_target: '10.0.0.3' } }
+it('uses only exact indexed Heartbeat identity to read manifest-bound copy fact', async () => {
+  const fetchMock = vi.fn(async () => json(heartbeatFactResponse)); vi.stubGlobal('fetch', fetchMock)
+  expect(await getCopyHeartbeatFact(heartbeatSelection, hbRow)).toEqual(heartbeatFactResponse.fact)
+  const [url] = fetchMock.mock.calls[0] as unknown as [RequestInfo | URL]
+  expect(new URL(String(url), 'http://localhost').pathname).toBe('/api/v2/integer/history-index/heartbeat-fact')
+  expect(String(url)).not.toContain('capture_launch_id')
+})
+it.each([{ ...heartbeatFactResponse, sequence: 13 }, { ...heartbeatFactResponse, evidence: 'RAW_VERIFIED' }, { ...heartbeatFactResponse, fact: { ...heartbeatFactResponse.fact, rtt_ms: null } }])('rejects unbound or false copy heartbeat detail', async response => {
+  vi.stubGlobal('fetch', vi.fn(async () => json(response))); await expect(getCopyHeartbeatFact(heartbeatSelection, hbRow)).rejects.toThrow('Heartbeat')
+})

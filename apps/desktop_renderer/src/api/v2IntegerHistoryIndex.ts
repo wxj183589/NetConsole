@@ -1,0 +1,159 @@
+import { apiRequest } from './client'
+import { integerQuickPingIdText, validIntegerId, type IntegerWireId } from './v2IntegerCatalog'
+
+export type HistoryKind = 'QUICK_PING' | 'HEARTBEAT'
+export type HistoryRole = 'PRIMARY' | 'BACKUP'
+export interface HistorySelection {
+  siteId: string
+  launchId: string
+  kind: HistoryKind
+  deviceId: string
+  addressId: string
+  role: HistoryRole
+  from: string
+  before: string
+}
+export interface HistoryCursor {
+  received_utc: string
+  collection_id: IntegerWireId
+  sequence: IntegerWireId
+}
+export interface HistoryIndexItem {
+  session_id: IntegerWireId | null
+  run_id: IntegerWireId | null
+  sequence: IntegerWireId
+  task_id: IntegerWireId | null
+  capture_launch_id: string | null
+  source_id: IntegerWireId
+  generation_id: IntegerWireId
+  device_id: IntegerWireId
+  address_id: IntegerWireId
+  role: HistoryRole
+  received_at: string
+  received_utc: string
+}
+export interface HistoryIndexPage {
+  site_id: IntegerWireId
+  launch_id: string
+  kind: HistoryKind
+  device_id: IntegerWireId
+  address_id: IntegerWireId
+  role: HistoryRole
+  received_from: string
+  received_before: string
+  evidence: 'COMMITTED_FACT_METADATA_ONLY'
+  coverage: 'RAW_ONLY_OR_MISSING_NOT_ENUMERATED'
+  items: HistoryIndexItem[]
+  has_more: boolean
+  next_cursor: HistoryCursor | null
+}
+const launchPattern = /^[0-9a-f]{32}$/
+function canonicalUtc(value: unknown): value is string {
+  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)
+    && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value
+}
+function sequenceText(value: unknown, kind: HistoryKind): string | null {
+  return kind === 'QUICK_PING' ? (value === 0 || value === 1 || value === 2 ? String(value) : null) : integerQuickPingIdText(value)
+}
+function checkedCursor(cursor: HistoryCursor, selection: HistorySelection): [string, bigint, bigint] {
+  const id = integerQuickPingIdText(cursor?.collection_id)
+  const sequence = sequenceText(cursor?.sequence, selection.kind)
+  if (!canonicalUtc(cursor?.received_utc) || cursor.received_utc < selection.from || cursor.received_utc >= selection.before || !id || sequence === null) {
+    throw new Error('历史查询游标或范围无效')
+  }
+  return [cursor.received_utc, BigInt(id), BigInt(sequence)]
+}
+function compare(a: [string, bigint, bigint], b: [string, bigint, bigint]): number {
+  return a[0] < b[0] ? -1 : a[0] > b[0] ? 1 : a[1] < b[1] ? -1 : a[1] > b[1] ? 1 : a[2] < b[2] ? -1 : a[2] > b[2] ? 1 : 0
+}
+export function historyItemCursor(item: HistoryIndexItem, kind: HistoryKind): HistoryCursor {
+  const collection = kind === 'QUICK_PING' ? item.session_id : item.run_id
+  if (collection === null) throw new Error('历史记录缺少所属采集')
+  return { received_utc: item.received_utc, collection_id: collection, sequence: item.sequence }
+}
+
+export async function getIntegerHistoryIndex(selection: HistorySelection, options: { after?: HistoryCursor; limit?: number; signal?: AbortSignal } = {}): Promise<HistoryIndexPage> {
+  const { after, limit = 32, signal } = options
+  if (![selection.siteId, selection.deviceId, selection.addressId].every(validIntegerId) || !launchPattern.test(selection.launchId)
+    || (selection.kind !== 'QUICK_PING' && selection.kind !== 'HEARTBEAT') || (selection.role !== 'PRIMARY' && selection.role !== 'BACKUP')
+    || !canonicalUtc(selection.from) || !canonicalUtc(selection.before) || Date.parse(selection.before) <= Date.parse(selection.from)
+    || Date.parse(selection.before) - Date.parse(selection.from) > 31 * 86_400_000 || !Number.isInteger(limit) || limit < 1 || limit > 100) {
+    throw new Error('历史查询范围无效')
+  }
+  const params = new URLSearchParams({ site_id: selection.siteId, requested_launch_id: selection.launchId, kind: selection.kind,
+    device_id: selection.deviceId, address_id: selection.addressId, role: selection.role, received_from: selection.from, received_before: selection.before, limit: String(limit) })
+  let previous = after ? checkedCursor(after, selection) : undefined
+  if (after) {
+    params.set('after_received_utc', after.received_utc)
+    params.set('after_collection_id', String(after.collection_id))
+    params.set('after_sequence', String(after.sequence))
+  }
+  const page = await apiRequest<HistoryIndexPage>(`/api/v2/integer/history-index?${params}`, { signal, coalesce: false })
+  if (!page || integerQuickPingIdText(page.site_id) !== selection.siteId || page.launch_id !== selection.launchId
+    || page.kind !== selection.kind || integerQuickPingIdText(page.device_id) !== selection.deviceId || integerQuickPingIdText(page.address_id) !== selection.addressId
+    || page.role !== selection.role || page.received_from !== selection.from || page.received_before !== selection.before
+    || page.evidence !== 'COMMITTED_FACT_METADATA_ONLY' || page.coverage !== 'RAW_ONLY_OR_MISSING_NOT_ENUMERATED'
+    || !Array.isArray(page.items) || page.items.length > limit || typeof page.has_more !== 'boolean') throw new Error('历史响应与所选范围不匹配')
+  for (const item of page.items) {
+    if (!item || integerQuickPingIdText(item.device_id) !== selection.deviceId || integerQuickPingIdText(item.address_id) !== selection.addressId
+      || item.role !== selection.role || !integerQuickPingIdText(item.source_id) || !integerQuickPingIdText(item.generation_id)
+      || (selection.kind === 'QUICK_PING' ? item.run_id !== null || !integerQuickPingIdText(item.task_id) || typeof item.capture_launch_id !== 'string' || !launchPattern.test(item.capture_launch_id) : item.session_id !== null || item.task_id !== null || item.capture_launch_id !== null)
+      || typeof item.received_at !== 'string' || !/(?:Z|[+-]\d{2}:\d{2})$/.test(item.received_at) || item.received_at.endsWith('-00:00') || !Number.isFinite(Date.parse(item.received_at)) || new Date(item.received_at).toISOString() !== item.received_utc) throw new Error('历史记录身份或时间无效')
+    const current = checkedCursor(historyItemCursor(item, selection.kind), selection)
+    if (previous && compare(previous, current) >= 0) throw new Error('历史记录顺序无效')
+    previous = current
+  }
+  if (page.has_more ? page.items.length !== limit || !page.next_cursor || !previous || compare(previous, checkedCursor(page.next_cursor, selection)) !== 0 : page.next_cursor !== null) {
+    throw new Error('历史响应分页无效')
+  }
+  return page
+}
+
+export interface CopyHeartbeatFact {
+  received_at: string
+  probe_sequence: IntegerWireId
+  outcome: 'REPLY' | 'NO_REPLY'
+  rtt_ms: number | null
+  timeout_ms: number
+  observed_target: string
+}
+interface CopyHeartbeatFactResponse {
+  model: 'netconsole-v2-integer'
+  schema_version: 1
+  site_id: IntegerWireId
+  launch_id: string
+  run_id: IntegerWireId
+  sequence: IntegerWireId
+  source_id: IntegerWireId
+  generation_id: IntegerWireId
+  device_id: IntegerWireId
+  address_id: IntegerWireId
+  role: HistoryRole
+  received_utc: string
+  evidence: 'MANIFEST_BOUND_COMMITTED_FACTS'
+  fact: CopyHeartbeatFact
+}
+
+/** This reader is only for a separately opened immutable, verified stopped-copy scope. */
+export async function getCopyHeartbeatFact(selection: HistorySelection, row: HistoryIndexItem, signal?: AbortSignal): Promise<CopyHeartbeatFact> {
+  const ids = { run_id: integerQuickPingIdText(row.run_id), sequence: integerQuickPingIdText(row.sequence),
+    source_id: integerQuickPingIdText(row.source_id), generation_id: integerQuickPingIdText(row.generation_id),
+    device_id: integerQuickPingIdText(row.device_id), address_id: integerQuickPingIdText(row.address_id) }
+  if (selection.kind !== 'HEARTBEAT' || !validIntegerId(selection.siteId) || !launchPattern.test(selection.launchId) || Object.values(ids).some(id => id === null)
+    || ids.device_id !== selection.deviceId || ids.address_id !== selection.addressId || row.role !== selection.role || row.capture_launch_id !== null
+    || row.session_id !== null || row.task_id !== null || !canonicalUtc(row.received_utc) || row.received_utc < selection.from || row.received_utc >= selection.before) throw new Error('副本 Heartbeat 历史范围无效')
+  const params = new URLSearchParams({ site_id: selection.siteId, requested_launch_id: selection.launchId,
+    ...(ids as Record<string, string>), role: row.role, received_utc: row.received_utc })
+  const result = await apiRequest<CopyHeartbeatFactResponse>(`/api/v2/integer/history-index/heartbeat-fact?${params}`, { signal, coalesce: false })
+  const fact = result?.fact
+  if (!result || result.model !== 'netconsole-v2-integer' || result.schema_version !== 1 || result.evidence !== 'MANIFEST_BOUND_COMMITTED_FACTS'
+    || integerQuickPingIdText(result.site_id) !== selection.siteId || result.launch_id !== selection.launchId
+    || Object.entries(ids).some(([key, value]) => integerQuickPingIdText(result[key as keyof typeof ids]) !== value)
+    || result.role !== row.role || result.received_utc !== row.received_utc || !fact || typeof fact.received_at !== 'string'
+    || !/(?:Z|[+-]\d{2}:\d{2})$/.test(fact.received_at) || fact.received_at.endsWith('-00:00') || !Number.isFinite(Date.parse(fact.received_at))
+    || new Date(fact.received_at).toISOString() !== row.received_utc || (fact.probe_sequence !== 0 && !integerQuickPingIdText(fact.probe_sequence))
+    || !Number.isInteger(fact.timeout_ms) || fact.timeout_ms < 1 || fact.timeout_ms > 60_000
+    || typeof fact.observed_target !== 'string' || !fact.observed_target.length || fact.observed_target.length > 64 || /\s|[\x00-\x1f]/.test(fact.observed_target)
+    || (fact.outcome === 'REPLY' ? typeof fact.rtt_ms !== 'number' || !Number.isFinite(fact.rtt_ms) || fact.rtt_ms < 0 || fact.rtt_ms > 60_000 : fact.outcome !== 'NO_REPLY' || fact.rtt_ms !== null)) throw new Error('副本 Heartbeat 事实身份或证据无效')
+  return fact
+}
