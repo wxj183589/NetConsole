@@ -82,7 +82,12 @@ def test_product_syslog_history_cold_pages_only_one_separately_approved_segment(
     history_id = _native_id(native, site / "history.sqlite3", native=False)
     with rolling.open_persistent_syslog_raw_run(raw) as writer:
         writer.admit(site_id=12, run_id=21)
-        producer.retain(writer.persist_batch((_env(1), _env(2))))
+        # The H3C marker is omitted from the generic RFC3164 message but
+        # survives in independently verified Raw, required for radio events.
+        radio = (b"<189>Jul 26 05:25:35 2026 TEST-MR %%10WMESH/5/MESH_LINKUP: "
+                 b"Mesh Link on the interface WLAN-MeshLink1 is up: peer MAC = 0200-0000-0001, "
+                 b"peer radio mode = 3, RSSI = 25")
+        producer.retain(writer.persist_batch((_env(1, radio), _env(2))))
         producer.retain(writer.persist_batch((_env(3),)))
         producer.retain_close(writer.close(), static_id, history_id)
     del producer
@@ -226,8 +231,18 @@ def test_product_syslog_history_cold_pages_only_one_separately_approved_segment(
         [item] = page["items"]
         assert item["sequence"] == 1 and item["source_ip"] == "192.0.2.9" and item["device_id"] == 1
         assert "raw_sha256" not in item and "receipt_sha256" not in item
+        assert "WMESH/" not in item["message"]
+        assert item["device_time_with_offset"] is None  # never infer the source timezone
+        assert item["received_ns"] == "1000000001" and item["address_id"] == 1
+        assert item["radio_event"]["state"] == "PARSED"
+        assert item["radio_event"]["event_type"] == "MESH_LINKUP"
+        assert item["radio_event"]["reported_rssi"] == 25
+        assert item["radio_event"]["peer_mac"] == "0200-0000-0001"
         second = client.get(_PATH, headers=_HEADERS, params={**params, "after_sequence": "1"}).json()
         assert not second["has_more"] and second["next_cursor"] is None and second["items"][0]["sequence"] == 2
+        assert second["items"][0]["parse_state"] == "UNINTERPRETED"
+        assert second["items"][0]["radio_event"]["state"] == "RAW_ONLY"
+        assert second["items"][0]["radio_event"]["family"] is None
         opened = {name for action, name in native.operations if action == "open-read"}
         assert {"1.raw", "1.receipt", "run.closed"} <= opened
         assert {"2.raw", "2.receipt", f"syslog-{_CAPTURE}-2.proof"}.isdisjoint(opened)

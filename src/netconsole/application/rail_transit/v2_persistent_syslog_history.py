@@ -20,6 +20,9 @@ from netconsole.repositories.v2_persistent_syslog_facts import (
     _publish_verified_syslog_facts, _read_verified_syslog_facts,
 )
 from netconsole.services.local_network_services.syslog_facts_parser import PARSER, _payload_fields
+from netconsole.services.local_network_services.v2_syslog_radio_event import (
+    SyslogRadioEvent, classify_verified_syslog_radio_event,
+)
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 
 _AWARE_DEVICE_TIME = re.compile(
@@ -86,6 +89,7 @@ class PublishedSyslogFact:
     device_id: int | None
     address_id: int | None
     mapping_state: str
+    radio_event: SyslogRadioEvent
 
 
 def _device_time(text: str | None) -> str | None:
@@ -119,11 +123,12 @@ def _base_rows(slot, seal, records) -> tuple[tuple, ...]:
     return tuple(result)
 
 
-def _published(rows) -> tuple[PublishedSyslogFact, ...]:
+def _published(rows, verified) -> tuple[PublishedSyslogFact, ...]:
     return tuple(PublishedSyslogFact(
         row[2], row[5], row[6], row[7], row[8], row[10], row[9], row[11],
         row[13], row[14], row[15], row[16], row[17], row[18], row[19], row[20], row[21],
-    ) for row in rows)
+        classify_verified_syslog_radio_event(envelope.payload, parsed=row[13] == "PARSED"),
+    ) for row, (envelope, _proof) in zip(rows, verified, strict=True))
 
 
 @contextmanager
@@ -161,7 +166,7 @@ def _held_projection(approval: TrustedPersistentSyslogHistory, *, writer: bool):
         if not site.active():
             raise ValueError("Syslog History collector lease closed")
         verified = _read_held_segment(root, run, held, slot, seal)
-        yield site, history, _base_rows(slot, seal, verified)
+        yield site, history, _base_rows(slot, seal, verified), verified
 
 
 def publish_closed_syslog_history(approval: TrustedPersistentSyslogHistory) -> tuple[PublishedSyslogFact, ...]:
@@ -171,11 +176,11 @@ def publish_closed_syslog_history(approval: TrustedPersistentSyslogHistory) -> t
     approved Static file at projection, never an inference from the message
     hostname. Exact retries keep the first committed source mapping.
     """
-    with _held_projection(approval, writer=True) as (site, history, rows):
-        return _published(_publish_verified_syslog_facts(site, history, rows))
+    with _held_projection(approval, writer=True) as (site, history, rows, verified):
+        return _published(_publish_verified_syslog_facts(site, history, rows), verified)
 
 
 def read_closed_syslog_history(approval: TrustedPersistentSyslogHistory) -> tuple[PublishedSyslogFact, ...]:
     """Cold-read an exact segment under the same independent Raw and run pins."""
-    with _held_projection(approval, writer=False) as (site, _history, rows):
-        return _published(_read_verified_syslog_facts(site, rows))
+    with _held_projection(approval, writer=False) as (site, _history, rows, verified):
+        return _published(_read_verified_syslog_facts(site, rows), verified)
