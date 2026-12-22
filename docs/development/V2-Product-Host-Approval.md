@@ -95,3 +95,24 @@ marks that exact pending admission `PREPARATION_ABANDONED`. Partial Raw files
 and allocated identities remain for reconciliation. If publication may have
 been attempted, or the grant or abandonment cannot be verified, preserve
 the pending evidence; never automatically reuse the grant or identifiers.
+
+### Independent authorization dependency
+
+Catalog enrollment and selection prove where the approved site is, not who
+may ping which address. No first-party product control currently issues a new
+independent preparation intent. Deploying this path requires a separately
+approved root and exact Quick Ping target (site, source/generation, device,
+management-address ID and role, literal address), and approval of the actual
+Static, Tasks, History, collector guard, Raw layer and empty grant object
+identities. The owner must install the protected intent and output slot before
+the console command can act; selecting a site or clicking Start does not
+substitute for that approval. Do not synthesize it from renderer input or
+existing Catalog selection.
+
+The Windows native CONTROL fixture in
+`tests/test_v2_product_quick_ping_native_control.py` requires a task-owned
+pytest `--basetemp` under the workspace `temp` directory. It uses isolated
+owner-only control files, the real native reader/writer, and synthetic DATA
+callbacks. The named TEST-role rejection also runs without this opt-in path.
+This is control-boundary validation only, not evidence of a real issuer,
+collector, operational data root, or product acceptance.

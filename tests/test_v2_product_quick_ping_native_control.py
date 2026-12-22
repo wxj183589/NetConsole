@@ -1,0 +1,152 @@
+"""Windows-native CONTROL only: a disposable owner fixture, never DATA or a device."""
+
+from contextlib import ExitStack
+import ctypes
+from ctypes import wintypes
+import json
+import os
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+import pytest
+
+from netconsole.application.rail_transit.v2_persistent_quick_ping_raw import TrustedQuickPingRawSlot
+from netconsole.backend import v2_product_quick_ping_prepare as host
+from netconsole.core.runtime_environment import repository_workspace_root
+from netconsole.repositories.v2_persistent_quick_ping_admission import AdmittedQuickPing
+from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
+from netconsole.storage.v2_windows_capture_acl import _PrivateCaptureAcl
+
+pytestmark = pytest.mark.skipif(os.name != "nt", reason="requires real Windows NTFS CONTROL handles")
+
+
+def _acl(path, *, shared=False):
+    adv = ctypes.WinDLL("advapi32", use_last_error=True)
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    convert = adv.ConvertStringSecurityDescriptorToSecurityDescriptorW
+    convert.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
+    convert.restype = wintypes.BOOL
+    set_security = adv.SetFileSecurityW
+    set_security.argtypes = [wintypes.LPCWSTR, wintypes.DWORD, ctypes.c_void_p]
+    set_security.restype = wintypes.BOOL
+    kernel.LocalFree.argtypes = [ctypes.c_void_p]
+    kernel.LocalFree.restype = ctypes.c_void_p
+    propagation = "OICI" if path.is_dir() else ""
+    everyone = "(A;;FR;;;WD)" if shared else ""
+    sddl = f"D:P(A;{propagation};FA;;;{_PrivateCaptureAcl()._owner}){everyone}"
+    sd = ctypes.c_void_p()
+    if not convert(sddl, 1, ctypes.byref(sd), None):
+        raise ctypes.WinError(ctypes.get_last_error())
+    try:
+        if not set_security(str(path), 4 | 0x80000000, sd):
+            raise ctypes.WinError(ctypes.get_last_error())
+    finally:
+        kernel.LocalFree(sd)
+
+
+def _record(path, **fields):
+    path.write_bytes(json.dumps(fields, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode())
+
+
+@pytest.fixture()
+def control_temp(tmp_path):
+    # Never activate or alter the current user's fixed AppData profile; never
+    # weaken TEST-role guards to make this fixture pass.
+    workspace_temp = repository_workspace_root() / "temp"
+    if not tmp_path.is_relative_to(workspace_temp) or any(
+        p.casefold() in {"test-data", "_runs", "netconsoledata", "netconsoledata-dev", "netconsoledata-dev-v2"}
+        for p in tmp_path.parts
+    ):
+        pytest.skip("set --basetemp to a task-owned directory within workspace/temp")
+    with TemporaryDirectory(prefix="synthetic-control-", dir=tmp_path) as path:
+        yield Path(path)
+
+
+@pytest.fixture()
+def control(control_temp, monkeypatch):
+    tmp_path = control_temp
+    operator = tmp_path / "NetConsole-V2-Operator"
+    operator.mkdir()
+    _acl(operator)
+    profile = operator / "catalog-control"
+    profile.mkdir()
+    _acl(profile)
+    grant = profile / host._GRANT
+    grant.touch(exist_ok=False)
+    with pin_operator_private_windows_profile(profile) as pinned, ExitStack() as held:
+        _, grant_identity = pinned.api.open_checked(grant, held, directory=False, read_control=True, snapshot_reader=True)
+        volume, profile_id, grant_id = pinned.volume_id, pinned.file_id, bytes(grant_identity.file_id).hex()
+    _record(operator / "catalog-selection.json", kind="netconsole-v2-catalog-selection", schema=1,
+            site_id="51", volume_id=volume, file_id=profile_id)
+    root_pin = dict(site_id="51", root_volume_id=volume, root_file_id="d" * 32, ready_marker_sha256="f" * 64)
+    _record(
+        profile / "catalog-enrollment.json", kind="netconsole-v2-catalog-enrollment", schema=1,
+        state="READY", root=str(tmp_path / "never-created-data"), site_schema=3,
+        static_snapshot_sha256="e" * 64, **root_pin,
+    )
+    intent = dict(
+        kind="netconsole-v2-product-quick-ping-preparation", schema=1, **root_pin,
+        static_file_id="1" * 32, guard_file_id="2" * 32, tasks_file_id="3" * 32, history_file_id="4" * 32,
+        raw_layer_id="5" * 32, grant_file_id=grant_id, slot_count=4,
+        admission_id=10, source_id=11, generation_id=12, device_id=13, address_id=14,
+        role="PRIMARY", approved_address="192.0.2.1", issued_at_unix=1000, expires_at_unix=1200,
+    )
+    calls = []
+    admitted = AdmittedQuickPing(51, 10, 15, 16)
+
+    def admit(approval):
+        assert approval.approved_address == "192.0.2.1"
+        calls.append("admission")
+        return admitted
+
+    def allocate(start, *, approved_raw_layer_id, slot_count):
+        assert approved_raw_layer_id == "5" * 32 and slot_count == 4
+        calls.append("allocation")
+        return tuple(TrustedQuickPingRawSlot(start, i, "7" * 32, f"{2*i:032x}", f"{2*i+1:032x}")
+                     for i in range(1, slot_count + 1))
+
+    monkeypatch.setattr(host, "time", lambda: 1100)
+    monkeypatch.setattr(host, "prepare_persistent_quick_ping", admit)
+    monkeypatch.setattr(host, "provision_persistent_quick_ping_raw", allocate)
+    return operator, profile / host._INTENT, intent, grant, calls
+
+
+def test_native_control_needs_protected_exact_intent_and_local_confirmation(control):
+    operator, path, intent, grant, calls = control
+
+    def never_confirm(_):
+        pytest.fail("invalid approval reached confirmation")
+
+    with pytest.raises(FileNotFoundError):
+        host.prepare_fixed_product_quick_ping(operator, confirm=never_confirm)
+    _record(path, **{**intent, "root_file_id": "c" * 32})
+    with pytest.raises(ValueError, match="invalid product grant"):
+        host.prepare_fixed_product_quick_ping(operator, confirm=never_confirm)
+    _record(path, **{**intent, "grant_file_id": "6" * 32})
+    with pytest.raises(PermissionError, match="grant slot"):
+        host.prepare_fixed_product_quick_ping(operator, confirm=never_confirm)
+    _record(path, **intent)
+    _acl(path, shared=True)
+    with pytest.raises(ValueError, match="unrelated identity"):
+        host.prepare_fixed_product_quick_ping(operator, confirm=never_confirm)
+    _acl(path)
+    with pytest.raises(PermissionError, match="explicit operator confirmation"):
+        host.prepare_fixed_product_quick_ping(operator, confirm=lambda _: False)
+    assert grant.read_bytes() == b"" and calls == []
+
+    result = host.prepare_fixed_product_quick_ping(operator, confirm=lambda _: True)
+    published = json.loads(grant.read_bytes())
+    assert (published["kind"], published["approved_address"], published["task_id"], published["session_id"]) == (
+        host._KIND, "192.0.2.1", result.task_id, result.session_id,
+    )
+    assert calls == ["admission", "allocation"]
+    with pytest.raises((ValueError, PermissionError), match="read limit|already occupied"):
+        host.prepare_fixed_product_quick_ping(operator, confirm=never_confirm)
+    assert calls == ["admission", "allocation"]
+
+
+def test_native_control_never_admits_reserved_test_data_path(tmp_path):
+    reserved = tmp_path / "test-data" / "NetConsole-V2-Operator"
+    with pytest.raises(ValueError, match="cannot overlap TEST"):
+        with pin_operator_private_windows_profile(reserved):
+            pytest.fail("TEST admitted as production CONTROL")
