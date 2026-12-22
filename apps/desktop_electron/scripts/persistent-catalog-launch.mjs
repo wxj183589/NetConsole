@@ -99,9 +99,11 @@ const opticalScopeIds = ['site_id', 'ac_id', 'fit_ap_id', 'address_id', 'source_
   'controller_local_id', 'target_local_id']
 
 const switchScopeIds = ['site_id', 'device_id', 'address_id', 'source_id', 'generation_id', 'local_device_id']
+const switchPortScopeIds = switchScopeIds
 const acResourceScopeIds = ['site_id', 'ac_id', 'address_id', 'source_id', 'generation_id']
 const credentialScopeIds = operation => operation === 'fit-ap' ? opticalScopeIds
   : operation === 'switch-lldp' ? switchScopeIds
+    : operation === 'switch-port-inventory' ? switchPortScopeIds
     : operation === 'ac-fit-ap-resources' ? acResourceScopeIds
       : (() => { throw new Error('Invalid collector operation') })()
 
@@ -169,7 +171,8 @@ async function confirmCollectionPersistence(baseUrl, token, scope, result, opera
   }
   const task = await readBoundBody(taskResponse)
   const operationName = operation === 'switch-lldp' ? 'SWITCH_LLDP'
-    : operation === 'ac-fit-ap-resources' ? 'AC_FIT_AP_RESOURCES' : 'FIT_AP_OPTICAL'
+    : operation === 'switch-port-inventory' ? 'SWITCH_PORT_INVENTORY'
+      : operation === 'ac-fit-ap-resources' ? 'AC_FIT_AP_RESOURCES' : 'FIT_AP_OPTICAL'
   const expectedState = result.status === 'observed' ? 'COMPLETED' : 'RAW_ONLY'
   if (String(task.site_id) !== scope.site_id || task.launch_id !== scope.launch_id
       || String(task.task_id) !== taskId || task.operation !== operationName
@@ -181,7 +184,8 @@ async function confirmCollectionPersistence(baseUrl, token, scope, result, opera
   }
   const history = new URLSearchParams({
     site_id: scope.site_id, requested_launch_id: scope.launch_id, operation: operationName,
-    device_id: operation === 'switch-lldp' ? scope.device_id : operation === 'ac-fit-ap-resources' ? scope.ac_id : scope.fit_ap_id,
+    device_id: operation === 'switch-lldp' || operation === 'switch-port-inventory'
+      ? scope.device_id : operation === 'ac-fit-ap-resources' ? scope.ac_id : scope.fit_ap_id,
     address_id: scope.address_id,
   })
   const historyResponse = await fetchImpl(baseUrl + '/api/v2/integer/collection-history?' + history, {
@@ -213,13 +217,16 @@ export async function collectApprovedFitApOptical(baseUrl, token, scope, dispatc
   if (!canonicalLaunchId(dispatchId) || !/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/u.test(baseUrl)) throw new Error('Invalid owned collection origin')
   const checked = validateFitApCredentialScope(scope, scope.site_id, scope.launch_id, operation)
   const isSwitch = operation === 'switch-lldp'
+  const isSwitchPortInventory = operation === 'switch-port-inventory'
   const isAcResource = operation === 'ac-fit-ap-resources'
-  const endpoint = isSwitch ? 'switch-lldp' : isAcResource ? 'ac-fit-ap-resources' : 'fit-ap-optical'
-  const requestHeader = isSwitch ? 'X-NetConsole-Switch-Request'
+  const endpoint = isSwitch ? 'switch-lldp' : isSwitchPortInventory ? 'switch-port-inventory'
+    : isAcResource ? 'ac-fit-ap-resources' : 'fit-ap-optical'
+  const requestHeader = isSwitch || isSwitchPortInventory ? 'X-NetConsole-Switch-Request'
     : isAcResource ? 'X-NetConsole-AC-Resource-Request' : 'X-NetConsole-Optical-Request'
   const query = new URLSearchParams({
     site_id: checked.site_id, requested_launch_id: checked.launch_id,
-    ...(isSwitch ? { device_id: checked.device_id } : isAcResource ? { ac_id: checked.ac_id } : { fit_ap_id: checked.fit_ap_id }),
+    ...(isSwitch || isSwitchPortInventory ? { device_id: checked.device_id }
+      : isAcResource ? { ac_id: checked.ac_id } : { fit_ap_id: checked.fit_ap_id }),
     address_id: checked.address_id,
   })
   const response = await fetchImpl(baseUrl + `/api/v2/integer/catalog/${endpoint}/collect?` + query, {
@@ -229,8 +236,9 @@ export async function collectApprovedFitApOptical(baseUrl, token, scope, dispatc
   if (!response.ok || response.headers.get('cache-control') !== 'no-store') return 'failed'
   const result = await readBoundBody(response)
   if (String(result?.site_id) !== scope.site_id || result?.launch_id !== scope.launch_id
-      || ((isSwitch || isAcResource) && (
-        String(result?.[isSwitch ? 'device_id' : 'ac_id']) !== (isSwitch ? scope.device_id : scope.ac_id)
+      || ((isSwitch || isSwitchPortInventory || isAcResource) && (
+        String(result?.[isSwitch || isSwitchPortInventory ? 'device_id' : 'ac_id'])
+          !== (isSwitch || isSwitchPortInventory ? scope.device_id : scope.ac_id)
         || String(result?.address_id) !== scope.address_id))
       || !['observed', 'raw_only'].includes(result?.status)
       || (result.status === 'observed' ? !Number.isSafeInteger(result.count) || result.count < 0 : result.count !== null)) {
@@ -360,6 +368,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   let importPreview
   let fitApCredentialScope
   let switchCredentialScope
+  let switchPortInventoryCredentialScope
   let acResourceCredentialScope
   let siteId = fixedSelection ? undefined : validated.siteId
   const requestedLaunchId = randomBytes(16).toString('hex')
@@ -505,6 +514,9 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   }
   const fitApActions = credentialActions('fit-ap', () => fitApCredentialScope)
   const switchActions = credentialActions('switch-lldp', () => switchCredentialScope)
+  const switchPortInventoryActions = credentialActions(
+    'switch-port-inventory', () => switchPortInventoryCredentialScope,
+  )
   const acResourceActions = credentialActions('ac-fit-ap-resources', () => acResourceCredentialScope)
   child.once('error', () => { protocolFailure = true })
   child.stdin.on('error', () => { protocolFailure = true })
@@ -528,7 +540,9 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
                 || msg.copy_reader_scope !== undefined || msg.export_directory !== undefined
                 || msg.trackside_ap_export !== undefined || msg.stopped_site_copy_target !== undefined
                  || msg.import_site_id !== undefined || msg.import_preview !== undefined || msg.fit_ap_credential_scope !== undefined
-                 || msg.switch_lldp_credential_scope !== undefined || msg.ac_fit_ap_resources_credential_scope !== undefined) throw new Error('Invalid isolated copy reader surface')
+                 || msg.switch_lldp_credential_scope !== undefined
+                 || msg.switch_port_inventory_credential_scope !== undefined
+                 || msg.ac_fit_ap_resources_credential_scope !== undefined) throw new Error('Invalid isolated copy reader surface')
           } else if (msg.stopped_copy_readonly !== undefined) {
             throw new Error('Unexpected stopped-copy selection')
           }
@@ -580,6 +594,12 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               if (surface !== 'product') throw new Error('Unexpected switch credential scope')
               switchCredentialScope = validateFitApCredentialScope(msg.switch_lldp_credential_scope, siteId, launchId, 'switch-lldp')
             }
+            if (msg.switch_port_inventory_credential_scope !== undefined) {
+              if (surface !== 'product') throw new Error('Unexpected switch port credential scope')
+              switchPortInventoryCredentialScope = validateFitApCredentialScope(
+                msg.switch_port_inventory_credential_scope, siteId, launchId, 'switch-port-inventory',
+              )
+            }
             if (msg.ac_fit_ap_resources_credential_scope !== undefined) {
               if (surface !== 'product') throw new Error('Unexpected AC resource credential scope')
               acResourceCredentialScope = validateFitApCredentialScope(
@@ -594,7 +614,8 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               importSiteId = msg.import_site_id
             }
           }
-        } else if (['static-export', 'trackside-ap-export', 'static-import', 'fit-ap-credential', 'switch-lldp-credential', 'ac-fit-ap-resources-credential'].includes(msg?.event)) {
+        } else if (['static-export', 'trackside-ap-export', 'static-import', 'fit-ap-credential', 'switch-lldp-credential',
+          'switch-port-inventory-credential', 'ac-fit-ap-resources-credential'].includes(msg?.event)) {
           const success = ['static-export', 'trackside-ap-export'].includes(msg.event) ? 'saved' : msg.event === 'static-import' ? 'imported' : 'accepted'
           if (actionPending && msg.event === actionPending.event && msg.request_id === actionPending.requestId
               && (msg.event.endsWith('-credential') ? [success, 'failed'] : [success, 'exists', 'failed']).includes(msg.status)) settleAction(msg.status)
@@ -659,6 +680,11 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               collectFitApOptical: fitApActions.collect } : {}),
             ...(switchCredentialScope ? { switchCredentialScope, provideSwitchCredential: switchActions.provide,
               collectSwitchLldp: switchActions.collect } : {}),
+            ...(switchPortInventoryCredentialScope ? {
+              switchPortInventoryCredentialScope,
+              provideSwitchPortInventoryCredential: switchPortInventoryActions.provide,
+              collectSwitchPortInventory: switchPortInventoryActions.collect,
+            } : {}),
             ...(acResourceCredentialScope ? { acResourceCredentialScope, provideAcResourceCredential: acResourceActions.provide,
               collectAcResource: acResourceActions.collect } : {}), close: shutdown.close,
           })

@@ -2,9 +2,13 @@ import { contextBridge, ipcRenderer } from 'electron'
 import type { IpcRendererEvent } from 'electron'
 import { DESKTOP_IPC, type BackendStatus, type V2NativeCollectionRequest } from '../shared/bridge'
 
+type ProductNativeCollectionRequest = Omit<V2NativeCollectionRequest, 'operation'> & {
+  readonly operation: V2NativeCollectionRequest['operation'] | 'switch-port-inventory'
+}
+
 contextBridge.exposeInMainWorld('netconsoleDesktop', Object.freeze({
   getRuntimeConfig: () => ipcRenderer.invoke('netconsole:v2-catalog:runtime'),
-  requestV2NativeCollection: (request: V2NativeCollectionRequest) =>
+  requestV2NativeCollection: (request: ProductNativeCollectionRequest) =>
     ipcRenderer.invoke('netconsole:v2-catalog:native-collection', request),
   getAppInfo: () => ipcRenderer.invoke(DESKTOP_IPC.getAppInfo),
   getBackendStatus: () => ipcRenderer.invoke(DESKTOP_IPC.getBackendStatus),

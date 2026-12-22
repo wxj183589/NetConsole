@@ -296,9 +296,13 @@ const scope = {site_id:siteId, launch_id:effective, ac_id:'1', fit_ap_id:'3', ad
   address:'127.0.0.1', source_id:'1', generation_id:'2', controller_local_id:'8', target_local_id:'9'}
 const switchScope = {site_id:siteId, launch_id:effective, device_id:'7', address_id:'6', role:'PRIMARY',
   address:'127.0.0.1', source_id:'1', generation_id:'2', local_device_id:'10'}
+const switchPortScope = {...switchScope}
 let switchAccepted = false
 let switchDispatch
 let switchCollected = false
+let switchPortAccepted = false
+let switchPortDispatch
+let switchPortCollected = false
 let credentialAccepted = false
 let dispatchId
 let collected = false
@@ -318,6 +322,19 @@ input.on('line', line => {
     first = value
     if (first.launch_id === '${callerChoice}' || !/^[0-9a-f]{32}$/.test(first.launch_id)) return process.exitCode = 2
     server = createServer((req, res) => {
+      if (req.url.startsWith('/api/v2/integer/catalog/switch-port-inventory/collect?')) {
+        const query = new URL(req.url, 'http://127.0.0.1').searchParams
+        if (!switchPortAccepted || switchPortCollected || req.method !== 'POST' || req.headers['x-netconsole-session'] !== first.session_token
+            || req.headers['x-netconsole-switch-request'] !== switchPortDispatch
+            || query.get('site_id') !== siteId || query.get('requested_launch_id') !== effective
+            || query.get('device_id') !== '7' || query.get('address_id') !== '6' || query.size !== 4) {
+          res.writeHead(403).end(); return
+        }
+        switchPortCollected = true
+        res.setHeader('Cache-Control', 'no-store')
+        res.end(JSON.stringify({site_id:siteId,launch_id:effective,device_id:'7',address_id:'6',status:'observed',count:2,task_id:'103',session_id:'203'}))
+        return
+      }
       if (req.url.startsWith('/api/v2/integer/catalog/switch-lldp/collect?')) {
         const query = new URL(req.url, 'http://127.0.0.1').searchParams
         if (!switchAccepted || switchCollected || req.method !== 'POST' || req.headers['x-netconsole-session'] !== first.session_token
@@ -348,19 +365,20 @@ input.on('line', line => {
         const parsed = new URL(req.url, 'http://127.0.0.1')
         const taskId = parsed.pathname.split('/').pop()
         if (parsed.searchParams.get('site_id') !== siteId || parsed.searchParams.get('requested_launch_id') !== effective
-            || !['101', '102'].includes(taskId)) {
+            || !['101', '102', '103'].includes(taskId)) {
           res.writeHead(403).end(); return
         }
         res.setHeader('Cache-Control', 'no-store')
-        res.end(JSON.stringify({site_id:siteId,launch_id:effective,task_id:taskId,session_id:taskId === '101' ? '201' : '202',
-          operation:taskId === '101' ? 'SWITCH_LLDP' : 'FIT_AP_OPTICAL',state:'COMPLETED',outcome:'OBSERVED',fact_count:1,completed_at_ns:'1'}))
+        res.end(JSON.stringify({site_id:siteId,launch_id:effective,task_id:taskId,session_id:taskId === '101' ? '201' : taskId === '103' ? '203' : '202',
+          operation:taskId === '101' ? 'SWITCH_LLDP' : taskId === '103' ? 'SWITCH_PORT_INVENTORY' : 'FIT_AP_OPTICAL',
+          state:'COMPLETED',outcome:'OBSERVED',fact_count:taskId === '103' ? 2 : 1,completed_at_ns:'1'}))
         return
       }
       if (req.url.startsWith('/api/v2/integer/collection-history/')) {
         const parsed = new URL(req.url, 'http://127.0.0.1')
         const taskId = parsed.pathname.split('/')[5]
         if (parsed.searchParams.get('site_id') !== siteId || parsed.searchParams.get('requested_launch_id') !== effective
-            || !['101', '102'].includes(taskId)) {
+            || !['101', '102', '103'].includes(taskId)) {
           res.writeHead(403).end(); return
         }
         res.setHeader('Cache-Control', 'no-store')
@@ -369,15 +387,17 @@ input.on('line', line => {
       }
       if (req.url.startsWith('/api/v2/integer/collection-history?')) {
         const parsed = new URL(req.url, 'http://127.0.0.1')
-        const taskId = parsed.searchParams.get('operation') === 'SWITCH_LLDP' ? '101' : '102'
+        const taskId = parsed.searchParams.get('operation') === 'SWITCH_LLDP' ? '101'
+          : parsed.searchParams.get('operation') === 'SWITCH_PORT_INVENTORY' ? '103' : '102'
         if (parsed.searchParams.get('site_id') !== siteId || parsed.searchParams.get('requested_launch_id') !== effective
-            || parsed.searchParams.get('device_id') !== (taskId === '101' ? '7' : '3')
-            || parsed.searchParams.get('address_id') !== (taskId === '101' ? '6' : '4')) {
+            || parsed.searchParams.get('device_id') !== (taskId === '101' || taskId === '103' ? '7' : '3')
+            || parsed.searchParams.get('address_id') !== (taskId === '101' || taskId === '103' ? '6' : '4')) {
           res.writeHead(403).end(); return
         }
         res.setHeader('Cache-Control', 'no-store')
         res.end(JSON.stringify({site_id:siteId,launch_id:effective,evidence:'COMMITTED_RAW_AND_CURRENT_INDEX',items:[{
-          task_id:taskId,session_id:taskId === '101' ? '201' : '202',outcome:'OBSERVED',fact_count:1,
+          task_id:taskId,session_id:taskId === '101' ? '201' : taskId === '103' ? '203' : '202',
+          outcome:'OBSERVED',fact_count:taskId === '103' ? 2 : 1,
         }]}))
         return
       }
@@ -388,7 +408,7 @@ input.on('line', line => {
       res.end(JSON.stringify({model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',site_id:siteId,launch_id:effective}))
     })
     server.listen(0, '127.0.0.1', () => emit({event:'listening',port:server.address().port,site_id:siteId,
-      site_choices:[siteId],requested_launch_id:first.launch_id,launch_id:effective,export_directory:process.cwd(),trackside_ap_export:true,stopped_site_copy_target:process.cwd(),fit_ap_credential_scope:scope,switch_lldp_credential_scope:switchScope,
+       site_choices:[siteId],requested_launch_id:first.launch_id,launch_id:effective,export_directory:process.cwd(),trackside_ap_export:true,stopped_site_copy_target:process.cwd(),fit_ap_credential_scope:scope,switch_lldp_credential_scope:switchScope,switch_port_inventory_credential_scope:switchPortScope,
       import_site_id:importPreview.site_id,import_preview:importPreview}))
   } else if (value.command === 'export-static') {
     emit({event:'static-export',request_id:value.request_id,status:value.launch_id === effective && value.site_id === siteId ? 'saved' : 'failed'})
@@ -414,6 +434,11 @@ input.on('line', line => {
       && value.username === 'switch-fixture' && value.password === 'synthetic-switch-secret' && value.port === 22
     if (switchAccepted) switchDispatch = value.request_id
     emit({event:'switch-lldp-credential',request_id:value.request_id,status:switchAccepted ? 'accepted' : 'failed'})
+  } else if (value.command === 'provide-switch-port-inventory-credential') {
+    switchPortAccepted = !switchPortAccepted && JSON.stringify(value.scope) === JSON.stringify(switchPortScope)
+      && value.username === 'switch-port-fixture' && value.password === 'synthetic-switch-port-secret' && value.port === 22
+    if (switchPortAccepted) switchPortDispatch = value.request_id
+    emit({event:'switch-port-inventory-credential',request_id:value.request_id,status:switchPortAccepted ? 'accepted' : 'failed'})
   } else if (value.command === 'stop-and-copy-site') {
     const valid = value.launch_id === effective && value.site_id === siteId
       && /^[0-9a-f]{32}$/.test(value.request_id)
@@ -465,6 +490,11 @@ input.on('line', line => {
     assert.equal(await owned.provideSwitchCredential({ username:'switch-fixture', password:'synthetic-switch-secret', port:22 }), 'failed')
     assert.equal(await owned.collectSwitchLldp(), 'observed')
     assert.equal(await owned.collectSwitchLldp(), 'failed')
+    assert.equal(owned.switchPortInventoryCredentialScope.device_id, '7')
+    assert.equal(await owned.provideSwitchPortInventoryCredential({ username:'switch-port-fixture', password:'synthetic-switch-port-secret', port:22 }), 'accepted')
+    assert.equal(await owned.provideSwitchPortInventoryCredential({ username:'switch-port-fixture', password:'synthetic-switch-port-secret', port:22 }), 'failed')
+    assert.equal(await owned.collectSwitchPortInventory(), 'observed')
+    assert.equal(await owned.collectSwitchPortInventory(), 'failed')
     assert.equal(await owned.collectFitApOptical(), 'observed')
     assert.equal(await owned.collectFitApOptical(), 'failed')
     assert.equal(owned.stoppedSiteCopyTarget, root)
@@ -537,6 +567,47 @@ test('AC resource wire uses its own scope, endpoint, header and Tasks/History op
   const indexed = new URL(calls[2].url)
   assert.equal(indexed.searchParams.get('operation'), 'AC_FIT_AP_RESOURCES')
   assert.equal(indexed.searchParams.get('device_id'), '1')
+})
+
+test('switch port inventory wire uses its independent endpoint, header and Tasks/History operation', async () => {
+  const scope = { site_id:'8', launch_id:'a'.repeat(32), device_id:'7', address_id:'6',
+    source_id:'1', generation_id:'2', local_device_id:'10', role:'PRIMARY', address:'127.0.0.1' }
+  assert.deepEqual(validateFitApCredentialScope(scope, '8', scope.launch_id, 'switch-port-inventory'), scope)
+  const credential = JSON.parse(buildFitApCredentialCommand(scope, 'b'.repeat(32), {
+    username:'fixture', password:'secret', port:22,
+  }, 'switch-port-inventory'))
+  assert.equal(credential.command, 'provide-switch-port-inventory-credential')
+
+  const response = value => {
+    const bytes = Buffer.from(JSON.stringify(value))
+    let sent = false
+    return {
+      ok: true,
+      headers: { get: name => name.toLowerCase() === 'cache-control' ? 'no-store' : null },
+      body: { getReader: () => ({
+        read: async () => sent ? { done: true } : (sent = true, { done: false, value: new Uint8Array(bytes) }),
+        cancel: async () => undefined,
+      }) },
+    }
+  }
+  const calls = []
+  const result = await collectApprovedFitApOptical('http://127.0.0.1:43123', 'token', scope, 'c'.repeat(32), async (url, init) => {
+    calls.push({ url: String(url), init })
+    if (calls.length === 1) return response({ site_id:'8', launch_id:scope.launch_id, device_id:'7', address_id:'6', task_id:'42', status:'observed', count:3 })
+    if (calls.length === 2) return response({ site_id:'8', launch_id:scope.launch_id, task_id:'42', operation:'SWITCH_PORT_INVENTORY', state:'COMPLETED', outcome:'OBSERVED', fact_count:3 })
+    if (calls.length === 3) return response({ evidence:'COMMITTED_RAW_AND_CURRENT_INDEX', items:[{ task_id:'42', outcome:'OBSERVED', fact_count:3 }] })
+    return { ok:true, headers:{ get: name => name.toLowerCase() === 'cache-control' ? 'no-store' : null }, arrayBuffer:async () => new ArrayBuffer(1) }
+  }, 'switch-port-inventory')
+  assert.equal(result, 'observed')
+  const collect = new URL(calls[0].url)
+  assert.equal(collect.pathname, '/api/v2/integer/catalog/switch-port-inventory/collect')
+  assert.deepEqual(Object.fromEntries(collect.searchParams), {
+    site_id:'8', requested_launch_id:scope.launch_id, device_id:'7', address_id:'6',
+  })
+  assert.equal(calls[0].init.headers['X-NetConsole-Switch-Request'], 'c'.repeat(32))
+  const indexed = new URL(calls[2].url)
+  assert.equal(indexed.searchParams.get('operation'), 'SWITCH_PORT_INVENTORY')
+  assert.equal(indexed.searchParams.get('device_id'), '7')
 })
 
 test('credential IPC sender must be the exact live isolated modal main frame and fixed document', () => {

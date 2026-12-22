@@ -8,17 +8,20 @@ import {
 import { secureWebPreferences } from './security'
 
 const channel = 'netconsole:v2-fit-ap:credential'
+type NativeCredentialOperation = 'fit-ap' | 'switch-lldp' | 'switch-port-inventory' | 'ac-fit-ap-resources'
 
 export async function promptFitApCredential(
   parent: BrowserWindow, scope: FitApCredentialScope | SwitchCredentialScope | AcResourceCredentialScope, isCurrent: () => boolean,
   provide: (credentials: FitApCredentials) => Promise<'accepted' | 'failed' | 'unconfirmed'>,
+  operation?: NativeCredentialOperation,
 ): Promise<'accepted' | 'failed' | 'unconfirmed' | 'cancelled'> {
   if (!isCurrent()) return 'cancelled'
   // Values are fixed child-announced decimal IDs, ASCII IP and role. Do not
   // embed any credential in HTML, URL, argv, files or a product page.
+  const isSwitchPortInventory = operation === 'switch-port-inventory'
   const isSwitch = 'device_id' in scope
   const isAcResource = !isSwitch && !('fit_ap_id' in scope)
-  const name = isSwitch ? '交换机 LLDP' : isAcResource ? 'AC/FIT-AP 资源' : 'FIT-AP 光衰'
+  const name = isSwitchPortInventory ? '交换机端口' : isSwitch ? '交换机 LLDP' : isAcResource ? 'AC/FIT-AP 资源' : 'FIT-AP 光衰'
   const identity = isSwitch ? `交换机 ${scope.device_id}`
     : isAcResource ? `AC ${scope.ac_id}`
       : `AC ${scope.ac_id} · AP ${'fit_ap_id' in scope ? scope.fit_ap_id : '未知'}`
