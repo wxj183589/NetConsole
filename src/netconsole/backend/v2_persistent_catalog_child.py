@@ -5,6 +5,7 @@ from contextlib import ExitStack, closing
 import json
 import re
 import sqlite3
+from shutil import disk_usage
 from pathlib import Path
 import socket
 import sys
@@ -22,6 +23,9 @@ from netconsole.application.rail_transit.v2_static_catalog_publish import (
 )
 from netconsole.backend.v2_persistent_catalog import open_v2_persistent_catalog
 from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider
+from netconsole.backend.v2_product_fit_ap_credentials import PrivateFitApCredential
+from netconsole.backend.v2_product_fit_ap_optical_approval import _hold_native_grant
+from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.backend.v2_product_native_launch import consume_product_native_launch
 from netconsole.core.test_storage import safe_path
 from netconsole.core.v2_integer_identity import decode_id
@@ -141,11 +145,23 @@ def serve_from_parent(
     product_approval_provider: ProductCollectorApprovalProvider | None = None,
     fixed_operator_directory: Path | None = None,
     bundled_renderer_root: Path | None = None,
+    allow_private_fit_ap_credential: bool = False,
 ) -> int:
     """Read private parent input; never select an enrollment through argv or env."""
     failed = "startup-blocked"
+    private_credential = None
     try:
         request = _read_control(control)
+        if type(request) is dict and "fit_ap_credential" in request:
+            if not allow_private_fit_ap_credential or product_approval_provider is None:
+                raise ValueError("private FIT-AP credential requires first-party product handoff")
+            wire = request.pop("fit_ap_credential")
+            try:
+                private_credential = PrivateFitApCredential.from_control(wire)
+            finally:
+                if type(wire) is dict:
+                    wire.clear()
+                del wire
         if (
             type(request) is not dict or request.keys() not in (_DIRECT_FIELDS, _FIXED_FIELDS, _FIXED_FIELDS | {"requested_site_id"})
             or type(request["schema"]) is not int or request["schema"] != 1
@@ -232,9 +248,25 @@ def serve_from_parent(
             )
             if approved_launch is not None:
                 request["launch_id"] = approved_launch
+            if private_credential is not None:
+                try:
+                    if approved_launch is None or approved_launch != private_credential.launch_id:
+                        raise PermissionError("private FIT-AP credential has no exact native launch")
+                    with _hold_native_grant(selection, receipt, approved_launch) as grant:
+                        if not private_credential.matches(grant.slot.target):
+                            raise PermissionError("private FIT-AP credential scope differs from approval")
+                    product_approval_provider = ProductCollectorApprovalProvider(
+                        fit_ap_optical_credential_provider=private_credential,
+                        fit_ap_optical_budget=ResourceBudget(),
+                        fit_ap_optical_sample=lambda: ResourceSample(disk_usage(receipt.root).free),
+                    )
+                except (OSError, ValueError, TypeError, RuntimeError):
+                    private_credential.discard()
             host_approval, live_catalog = product_approval_provider.bind(
                 selection, receipt, request["launch_id"], allow_launch_bound=approved_launch is not None,
             )
+        if private_credential is not None and (host_approval is None or host_approval.fit_ap_optical_owner is None):
+            private_credential.discard()
         with ExitStack() as held:
             owner_kwargs = {"session_token": request["session_token"], "launch_id": request["launch_id"]}
             if live_catalog is not None:
@@ -356,6 +388,9 @@ def serve_from_parent(
         # Only fixed stages leave this process, no root/path/token strings.
         _event(output, failed)
         return 1
+    finally:
+        if private_credential is not None:
+            private_credential.discard()
 
 
 def main() -> int:
