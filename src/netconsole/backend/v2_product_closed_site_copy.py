@@ -1,10 +1,14 @@
 """Private post-close product caller; no renderer or CLI authorization surface."""
 
 from contextlib import ExitStack
+from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import ApprovedV2CollectorReservation
+from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _require_absent
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+from netconsole.repositories.v2_integer_site_copy_read import _MAX_MANIFEST_BYTES
 from netconsole.application.rail_transit.v2_stopped_site_copy import (
     StoppedSiteCopyResult, TrustedNewSiteCopyDestination, _copy_site_from_held_plan,
 )
@@ -24,8 +28,74 @@ _FIELDS = {
 }
 
 
+@dataclass(frozen=True, slots=True)
+class ApprovedStoppedCopyAction:
+    target: str
+    approval_sha256: str
+
+
+def _destination(approval, selection, receipt, launch_id):
+    if (
+        approval["launch_id"] != launch_id
+        or approval["static_snapshot_sha256"] != receipt.static_snapshot_sha256
+        or not _hex(approval["source_file_id"], 32) or not _hex(approval["guard_file_id"], 32)
+        or type(approval["destination_parent"]) is not str
+    ):
+        raise PermissionError("closed product copy approval does not match the current launch")
+    parent = Path(approval["destination_parent"])
+    if str(parent) != approval["destination_parent"] or any(
+        parent.is_relative_to(path) or path.is_relative_to(parent)
+        for path in (receipt.root, selection.location.directory.parent)
+    ):
+        raise PermissionError("closed product copy destination overlaps source or control")
+    return TrustedNewSiteCopyDestination(
+        parent, approval["destination_name"], approval["destination_volume_id"],
+        approval["destination_parent_file_id"],
+    )
+
+
+def preview_stopped_product_copy(selection, receipt, launch_id):
+    """A native menu can offer only a matching independent grant; never create one."""
+    if not _hex(launch_id, 32) or launch_id == "0"*32:
+        raise PermissionError("copy preview requires a native launch")
+    with _hold_product_grant(selection, receipt, filename=_FILENAME, kind=_KIND, fields=_FIELDS) as (approval, _):
+        destination = _destination(approval, selection, receipt, launch_id)
+        target = str(destination.parent / destination.name)
+        if len(target) > 2048:
+            raise ValueError("copy destination exceeds native control limit")
+        return ApprovedStoppedCopyAction(target, sha256(native_launch._canonical(approval)).hexdigest())
+
+
+def _persist_copy_result(control, launch_id, result, destination, forbidden):
+    """Retain source manifest and exact destination evidence in protected CONTROL."""
+    if not 1 <= len(result.manifest) <= _MAX_MANIFEST_BYTES or sha256(result.manifest).hexdigest() != result.manifest_sha256:
+        raise ValueError("copy manifest evidence differs from the source")
+    manifest_path = control.canonical_root / f"product-stopped-site-copy-{launch_id}.manifest.json"
+    result_path = control.canonical_root / f"product-stopped-site-copy-{launch_id}-result.proof"
+    payload = native_launch._canonical({
+        "kind": "netconsole-v2-product-stopped-site-copy-result", "schema": 1,
+        "site_id": str(result.site_id), "launch_id": launch_id,
+        "destination": str(result.directory), "destination_volume_id": result.destination_volume_id,
+        "destination_file_id": result.destination_file_id,
+        "destination_parent_file_id": destination.approved_parent_file_id,
+        "manifest_sha256": result.manifest_sha256,
+    })
+    with ExitStack() as readers:
+        for path, raw in ((manifest_path, result.manifest), (result_path, payload)):
+            with ExitStack() as writer:
+                handle, identity = native_launch._create_file(control, path, writer, forbidden)
+                native_launch._write_marker_handle(handle, raw)
+            reopened, reopened_id = _pin_raw_object(control, path, readers)
+            if reopened_id != identity or control.api.read_snapshot(
+                reopened, control.api.snapshot_length(reopened, _MAX_MANIFEST_BYTES),
+            ) != raw:
+                raise PermissionError("copy result proof readback unconfirmed")
+            forbidden.add(identity)
+
+
 def copy_closed_product_site(
     selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, launch_id: str,
+    *, action: ApprovedStoppedCopyAction | None = None,
 ) -> StoppedSiteCopyResult:
     """Copy only from an independently approved consumed-and-cleanly-closed product launch.
 
@@ -52,13 +122,19 @@ def copy_closed_product_site(
         ExitStack() as readers,
     ):
         if (
-            approval["launch_id"] != launch_id or intent["launch_id"] != launch_id
-            or approval["static_snapshot_sha256"] != receipt.static_snapshot_sha256
+            intent["launch_id"] != launch_id
             or intent["static_snapshot_sha256"] != receipt.static_snapshot_sha256
-            or not _hex(approval["source_file_id"], 32) or not _hex(approval["guard_file_id"], 32)
-            or type(approval["destination_parent"]) is not str
         ):
             raise PermissionError("closed product copy approval does not match the current launch")
+        destination = _destination(approval, selection, receipt, launch_id)
+        if action is not None:
+            if type(action) is not ApprovedStoppedCopyAction or action != ApprovedStoppedCopyAction(
+                str(destination.parent / destination.name), sha256(native_launch._canonical(approval)).hexdigest(),
+            ):
+                raise PermissionError("copy grant changed after the native user confirmation")
+            for name in (f"product-stopped-site-copy-{launch_id}.manifest.json",
+                         f"product-stopped-site-copy-{launch_id}-result.proof"):
+                _require_absent(control.canonical_root / name)
         consumed_path = selection.location.directory / f"product-native-launch-{launch_id}-consumed.proof"
         closed_path = selection.location.directory / f"product-native-launch-{launch_id}-closed.proof"
         consumed_handle, consumed_id = _pin_raw_object(control, consumed_path, readers)
@@ -72,18 +148,6 @@ def copy_closed_product_site(
         ):
             raise PermissionError("current product launch clean-close proof is unconfirmed")
 
-        # A copy destination must be independent of all source DATA and
-        # protected operator control, not merely outside the selected site.
-        parent = Path(approval["destination_parent"])
-        if str(parent) != approval["destination_parent"] or any(
-            parent.is_relative_to(path) or path.is_relative_to(parent)
-            for path in (receipt.root, selection.location.directory.parent)
-        ):
-            raise PermissionError("closed product copy destination overlaps source or control")
-        destination = TrustedNewSiteCopyDestination(
-            parent, approval["destination_name"], approval["destination_volume_id"],
-            approval["destination_parent_file_id"],
-        )
         enrollment = TrustedV2CatalogEnrollment(
             receipt.root, receipt.site_id, receipt.ready_marker_sha256,
             receipt.root_volume_id, receipt.root_file_id, receipt.static_snapshot_sha256,
@@ -98,9 +162,18 @@ def copy_closed_product_site(
         # source plan pins the guard against all real collector writers,
         # rejects live journals and verifies four databases and every file.
         evidence = HeldStoppedOwnerEvidence(source.site_id, source.source_volume_id, source.source_file_id)
-        return _copy_site_from_held_plan(
+        result = _copy_site_from_held_plan(
             source, destination, lambda: _prepare_stopped_copy_plan(source, evidence),
         )
+        if action is not None:
+            try:
+                _persist_copy_result(control, launch_id, result, destination, {
+                    control.file_id, receipt.root_file_id, source.source_file_id,
+                    source.approved_guard_file_id, consumed_id, closed_id,
+                })
+            except Exception as exc:
+                raise RuntimeError("copy published but result evidence is unconfirmed") from exc
+        return result
 
 
-__all__ = ["copy_closed_product_site"]
+__all__ = ["ApprovedStoppedCopyAction", "preview_stopped_product_copy", "copy_closed_product_site"]
