@@ -174,3 +174,128 @@ def test_catalog_switch_lldp_distinguishes_absent_zero_failed_and_changed_page(n
         assert get().json()["status"] == "absent"
         pinned.closed.set()
         assert get().status_code == 503
+
+
+@pytest.mark.parametrize("reply,published", [
+    (_HEADER + _ROW + _END, 1),
+    (_HEADER + _END, 0),
+    (_HEADER + _ROW, None),
+])
+def test_native_switch_capture_then_current_projection(native_switch, monkeypatch, reply, published):
+    from threading import Event
+
+    from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.repositories.v2_persistent_switch_lldp import read_switch_lldp_current
+
+    site, prepare, raw = native_switch
+    old = prepare(100)
+    slot = switch.ApprovedSwitchLldpSlot(
+        old.reservation, old.request, old.approved_address, old.session_id, old.dynamic_file_id,
+        old.raw_directory_id, old.raw_file_id, old.receipt_file_id,
+    )
+    raw.write_bytes(b"")
+    receipt = raw.with_suffix(".receipt")
+    receipt.write_bytes(b"")
+    original = switch._publish_approved_empty_pair
+    monkeypatch.setattr(switch, "_publish_approved_empty_pair", lambda *args, **kw: original(
+        *args, **kw, write_and_flush=lambda path, data: path.write_bytes(data),
+    ))
+    monkeypatch.setattr(switch, "time_ns", lambda: 101)
+    calls = []
+
+    class Session:
+        host = slot.approved_address
+
+        def send_command_timing(self, command, **options):
+            assert command == "display lldp neighbor-information list"
+            assert options == dict(read_timeout=12, last_read=2, strip_prompt=False, strip_command=False)
+            calls.append(command)
+            return reply.decode("utf-8")
+
+    budget = ResourceBudget()
+    stop = Event()
+
+    def capture():
+        return switch.capture_native_switch_lldp(
+            slot, session=Session(), budget=budget,
+            sample=lambda: ResourceSample(budget.disk_soft_bytes + 1), stop=stop,
+        )
+
+    witness = capture()
+    assert raw.read_bytes() == reply
+    assert witness.receipt_sha256 == sha256(receipt.read_bytes()).hexdigest()
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    query = dict(device_id=slot.request.device_id, address_id=slot.request.address_id, limit=10, cursor=None)
+    assert read_switch_lldp_current(view, **query)["status"] == "absent"
+    if published is None:
+        with pytest.raises(ValueError, match="matching prompt"):
+            switch.publish_native_switch_lldp(witness)
+        assert read_switch_lldp_current(view, **query)["status"] == "absent"
+    else:
+        assert switch.publish_native_switch_lldp(witness) == published
+        observed = read_switch_lldp_current(view, **query)
+        assert observed["status"] == "observed" and observed["observed_at_ns"] == "101"
+        assert len(observed["items"]) == published
+    with pytest.raises(ValueError):
+        capture()
+    assert len(calls) == 1 and raw.read_bytes() == reply
+
+
+@pytest.mark.parametrize("case", ["cancel", "pressure", "wrong_session", "stale", "cancel_drain", "stale_after_capture"])
+def test_native_switch_capture_respects_admission_and_drains_received_raw(native_switch, monkeypatch, case):
+    from threading import Event
+
+    from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+
+    site, prepare, raw = native_switch
+    old = prepare(100)
+    slot = switch.ApprovedSwitchLldpSlot(
+        old.reservation, old.request, old.approved_address, old.session_id, old.dynamic_file_id,
+        old.raw_directory_id, old.raw_file_id, old.receipt_file_id,
+    )
+    raw.write_bytes(b"")
+    raw.with_suffix(".receipt").write_bytes(b"")
+    original = switch._publish_approved_empty_pair
+    monkeypatch.setattr(switch, "_publish_approved_empty_pair", lambda *args, **kw: original(
+        *args, **kw, write_and_flush=lambda path, data: path.write_bytes(data),
+    ))
+    stop, budget = Event(), ResourceBudget()
+    calls = []
+    if case == "cancel":
+        stop.set()
+    if case == "stale":
+        site.enroll_source_generation(slot.request.source_id)
+
+    class Session:
+        host = "192.0.2.99" if case == "wrong_session" else slot.approved_address
+
+        def send_command_timing(self, *_args, **_options):
+            calls.append("capture")
+            if case == "cancel_drain":
+                stop.set()
+            return (_HEADER + _END).decode("utf-8")
+
+    def capture():
+        return switch.capture_native_switch_lldp(
+            slot, session=Session(), budget=budget, stop=stop,
+            sample=lambda: ResourceSample(
+                budget.disk_reserve_bytes if case == "pressure" else budget.disk_soft_bytes + 1,
+            ),
+        )
+
+    if case in {"cancel_drain", "stale_after_capture"}:
+        witness = capture()
+        assert calls == ["capture"] and stop.is_set() == (case == "cancel_drain")
+        assert raw.read_bytes() == _HEADER + _END
+        assert witness.receipt_sha256 == sha256(raw.with_suffix(".receipt").read_bytes()).hexdigest()
+        if case == "stale_after_capture":
+            site.enroll_source_generation(slot.request.source_id)
+            with pytest.raises(PermissionError, match="current target"):
+                switch.publish_native_switch_lldp(witness)
+    else:
+        with pytest.raises((PermissionError, InterruptedError, RuntimeError)):
+            capture()
+        assert not calls and raw.read_bytes() == b""
+    with closing(site._open("dynamic")) as db:
+        assert db.execute("SELECT count(*) FROM switch_lldp_current").fetchone() == (0,)
