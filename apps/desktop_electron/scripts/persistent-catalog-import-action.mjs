@@ -1,5 +1,11 @@
 const counts = ['organizations', 'devices', 'management_addresses', 'ports', 'fit_ap_ac', 'rail_segments', 'fit_ap_segments', 'vehicles']
 const keys = ['site_id', 'display_name', 'filename', 'snapshot_schema', 'snapshot_sha256', 'has_syslog_settings', ...counts].sort().join(',')
+const importResults = new Set(['imported', 'exists', 'failed', 'unconfirmed'])
+
+/** Main must not treat an untyped child response as a successful import. */
+export function normalizeStaticImportResult(value) {
+  return typeof value === 'string' && importResults.has(value) ? value : 'unconfirmed'
+}
 
 /** Private child-to-Main summary only. It never provides authority or an input path. */
 export function validateStaticImportPreview(value, siteId) {
@@ -29,6 +35,6 @@ export async function runStaticCatalogImport({ owned, isCurrent, confirm }) {
   catch { return 'unavailable' }
   if (!await confirm(preview)) return 'cancelled'
   if (!isCurrent()) return 'unavailable'
-  try { return await importStaticSnapshot() }
+  try { return normalizeStaticImportResult(await importStaticSnapshot()) }
   catch { return 'unconfirmed' }
 }

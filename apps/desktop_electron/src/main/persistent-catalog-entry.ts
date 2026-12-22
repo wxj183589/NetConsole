@@ -239,28 +239,28 @@ async function presentPersistentCatalog(
   }
   if (owned.importSiteId && owned.importPreview && owned.importStaticSnapshot) {
     fileMenu.push({
-      label: '首次导入基础资料快照',
+      label: '导入 V2 轻量包（Static）',
       click: () => {
         if (fileActionPending || !isCurrent()) return
         fileActionPending = (async () => {
           const result = await runStaticCatalogImport({
             owned, isCurrent,
             confirm: async preview => (await dialog.showMessageBox(window, {
-              type: 'question', title: '首次导入基础资料快照',
-              message: `将已核验快照导入新局点 ${preview.display_name}？`,
+              type: 'question', title: '导入 V2 轻量包（Static）',
+              message: `将已核验的 V2 轻量 Static 快照导入新局点 ${preview.display_name}？`,
               detail: `文件：${preview.filename}（V2 格式 ${preview.snapshot_schema}）\n`
                 + `组织 ${preview.organizations} · 设备 ${preview.devices} · 管理地址 ${preview.management_addresses} · 端口 ${preview.ports}\n`
                 + `AC/FIT-AP 关联 ${preview.fit_ap_ac} · 区间 ${preview.rail_segments} · AP 区间关联 ${preview.fit_ap_segments} · 车辆 ${preview.vehicles}\n`
                 + `Syslog 配置：${preview.has_syslog_settings ? '包含' : '不包含'}\nSHA-256：${preview.snapshot_sha256}\n`
-                + '不会覆盖任何现有局点，不会自动启用或切换到新局点。',
+                + '使用授权的整数局点/资源身份；目标重复或冲突时拒绝，不覆盖现有局点。该切片不携带 Raw、Tasks 或 History，不会自动启用或切换到新局点。',
               buttons: ['取消', '导入'], defaultId: 0, cancelId: 0, noLink: true,
             })).response === 1,
           }).catch(() => 'failed' as const)
           if (!isCurrent() || result === 'cancelled' || result === 'unavailable') return
           const messages = {
-            imported: '新局点基础资料已导入，仍需单独登记后才能打开。',
-            exists: '目标局点已存在或有未完成记录。没有覆盖，请先检查。',
-            failed: '未能导入基础资料快照。',
+            imported: 'V2 轻量 Static 包已导入新局点，仍需单独登记后才能打开。',
+            exists: '目标局点已存在或有重复/冲突记录。没有覆盖，请先检查。',
+            failed: '未能导入 V2 轻量 Static 包。',
             unconfirmed: '没有收到导入确认，请先检查目标局点，不要直接重试。',
           }
           await dialog.showMessageBox(window, { message: messages[result],
@@ -269,7 +269,7 @@ async function presentPersistentCatalog(
       },
     })
   } else if (surface === 'product' && !owned.copyReadonly) {
-    fileMenu.push({ label: '首次导入基础资料快照（尚未核验）', enabled: false })
+    fileMenu.push({ label: '导入 V2 轻量包（Static）（尚未核验）', enabled: false })
   }
   if (surface === 'product' && owned.stoppedSiteCopyTarget && owned.copyStoppedSite) {
     const copyStoppedSite = owned.copyStoppedSite

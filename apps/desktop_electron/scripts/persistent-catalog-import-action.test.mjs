@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { runStaticCatalogImport, validateStaticImportPreview } from './persistent-catalog-import-action.mjs'
+import { normalizeStaticImportResult, runStaticCatalogImport, validateStaticImportPreview } from './persistent-catalog-import-action.mjs'
 
 const summary = {
   site_id: '9007199254740993', display_name: '合成新线路', filename: 'NetConsole V2.json', snapshot_schema: 4,
@@ -48,6 +48,16 @@ test('absent, mismatched, injected or altered summaries never offer an import op
 test('transport failure after an approved action is unconfirmed, not an invitation to retry', async () => {
   assert.equal(await runStaticCatalogImport({
     owned: {importSiteId:summary.site_id, importPreview:summary, importStaticSnapshot:async () => {throw new Error('lost response')}},
+    isCurrent: () => true, confirm: async () => true,
+  }), 'unconfirmed')
+})
+
+test('does not promote an untyped child result into a successful import', async () => {
+  assert.equal(normalizeStaticImportResult('imported'), 'imported')
+  assert.equal(normalizeStaticImportResult('exists'), 'exists')
+  assert.equal(normalizeStaticImportResult({status: 'imported'}), 'unconfirmed')
+  assert.equal(await runStaticCatalogImport({
+    owned: {importSiteId:summary.site_id, importPreview:summary, importStaticSnapshot:async () => ({status:'imported'})},
     isCurrent: () => true, confirm: async () => true,
   }), 'unconfirmed')
 })
