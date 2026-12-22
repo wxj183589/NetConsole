@@ -72,6 +72,13 @@ export function wmeshReceivedTime(value: string): string {
     hour: '2-digit', minute: '2-digit', second: '2-digit', fractionalSecondDigits: 3, hour12: false }).format(date)
 }
 
+/** Exact received timestamp, independent of the optional device-reported clock. */
+export function wmeshReceivedUtc(receivedNs: string): string {
+  const ns = BigInt(receivedNs)
+  const wholeSeconds = ns / 1_000_000_000n
+  return new Date(Number(wholeSeconds * 1000n)).toISOString().replace(/\.000Z$/, `.${String(ns % 1_000_000_000n).padStart(9, '0')}Z`)
+}
+
 /** A bounded extract of the already displayed records, not a full history export.
  * Spreadsheet-safe text cells retain commas, quotes and multi-line log messages.
  */
@@ -81,18 +88,13 @@ export function nativeWmeshEvidenceCsv(rows: readonly IntegerSyslogHistoryFact[]
     if (typeof value === 'string' && /^[\s\uFEFF]*[=+@-]|^[\t\r\n]/.test(text)) text = "'" + text
     return '"' + text.replace(/"/g, '""') + '"'
   }
-  const utc = (receivedNs: string): string => {
-    const ns = BigInt(receivedNs)
-    const wholeSeconds = ns / 1_000_000_000n
-    return new Date(Number(wholeSeconds * 1000n)).toISOString().replace(/\.000Z$/, `.${String(ns % 1_000_000_000n).padStart(9, '0')}Z`)
-  }
-  const header = ['MR 设备', '管理地址角色', '来源 IP', '接收时间 UTC', '设备钟原文', '设备时间（带偏移）', '传输协议',
+  const header = ['MR 设备', '管理地址角色', '来源 IP', '接收时间 UTC', '设备钟原文', '设备时间（带偏移）', '传输协议', '来源端口',
     '事件类型', '无线事件解析状态', 'Syslog 格式', 'Syslog 解析状态', '切出 Peer', 'Peer', '报告 RSSI', '切出报告 RSSI', '接口', '物理状态', '原因代码',
     '主链路切换原因代码', '切出链路缺失', '日志内容']
   const lines = rows.map(row => {
     const radio = row.radio_event
-    return [deviceName, selection.role === 'PRIMARY' ? '主用' : '备用', row.source_ip, utc(row.received_ns), row.reported_time_text,
-      row.device_time_with_offset, row.transport, radio?.event_type, radio?.state, row.format, row.parse_state, radio?.previous_peer_mac, radio?.peer_mac,
+    return [deviceName, selection.role === 'PRIMARY' ? '主用' : '备用', row.source_ip, wmeshReceivedUtc(row.received_ns), row.reported_time_text,
+      row.device_time_with_offset, row.transport, row.source_port, radio?.event_type, radio?.state, row.format, row.parse_state, radio?.previous_peer_mac, radio?.peer_mac,
       radio?.reported_rssi, radio?.previous_reported_rssi, radio?.interface_name, radio?.physical_state, radio?.reason_code,
       radio?.switch_reason_code, radio?.old_active_link_missing, row.message].map(cell).join(',')
   })
