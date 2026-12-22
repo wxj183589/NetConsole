@@ -4,7 +4,7 @@ from contextlib import contextmanager
 from dataclasses import asdict
 import re
 import sqlite3
-from threading import Lock
+from threading import Event, Lock
 
 from fastapi import FastAPI, HTTPException, Query, Response
 
@@ -98,6 +98,10 @@ def open_v2_persistent_catalog(
         app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
         app.add_middleware(DesktopSessionMiddleware, token=session_token)
         quick_ping_lock = Lock()
+        quick_ping_stopping = Event()
+        quick_ping_application = None
+        quick_ping_used = False
+        app.state.request_quick_ping_shutdown = quick_ping_stopping.set
         syslog_lock = Lock()
         syslog_application = None
         binding = {
@@ -228,37 +232,56 @@ def open_v2_persistent_catalog(
             response.headers.update(_NO_STORE)
             return {**payload, "reopened": True}
 
+        def release_quick_ping() -> bool:
+            """Run only under the lifecycle lock; retain an unconfirmed owner."""
+            nonlocal quick_ping_application
+            application = quick_ping_application
+            if application is None:
+                return True
+            try:
+                confirmed = application.release_after_confirmed_exit() is True
+            except Exception:
+                return False
+            if confirmed:
+                quick_ping_application = None
+            return confirmed
+
         @app.post("/api/v2/integer/quick-ping/start")
         def start_quick_ping(response: Response, site_id: str, launch_id: str) -> dict:
             """Run only a host-installed, already-approved one-shot application."""
+            nonlocal quick_ping_application, quick_ping_used
             scope(site_id, response)
             if launch_id != binding["launch_id"]:
                 raise HTTPException(409, "persistent V2 launch scope changed", headers=_NO_STORE)
             if quick_ping_application_factory is None:
                 raise HTTPException(403, "operator Quick Ping approval required", headers=_NO_STORE)
             with quick_ping_lock:
-                application = None
+                if quick_ping_stopping.is_set():
+                    raise HTTPException(503, "Quick Ping product host is stopping", headers=_NO_STORE)
+                if quick_ping_application is not None:
+                    raise HTTPException(503, "Quick Ping drain is not confirmed", headers=_NO_STORE)
+                if quick_ping_used:
+                    raise HTTPException(409, "operator Quick Ping approval already used", headers=_NO_STORE)
+                error = None
                 try:
                     application = quick_ping_application_factory()
                     run = getattr(application, "run", None)
                     release = getattr(application, "release_after_confirmed_exit", None)
                     if not callable(run) or not callable(release):
                         raise ValueError("invalid trusted Quick Ping host application")
+                    quick_ping_application = application
+                    quick_ping_used = True
                     facts = run()
-                    if type(facts) is not int or facts < 1 or not release():
+                    if type(facts) is not int or facts < 1:
                         raise RuntimeError("Quick Ping completion was not confirmed")
                 except PermissionError:
-                    raise HTTPException(403, "operator Quick Ping approval required", headers=_NO_STORE) from None
-                except (OSError, RuntimeError, ValueError, sqlite3.DatabaseError):
-                    if application is not None:
-                        try:
-                            if not application.release_after_confirmed_exit():
-                                raise HTTPException(503, "Quick Ping drain is not confirmed", headers=_NO_STORE)
-                        except HTTPException:
-                            raise
-                        except Exception:
-                            raise HTTPException(503, "Quick Ping drain is not confirmed", headers=_NO_STORE) from None
-                    raise HTTPException(503, "Quick Ping execution failed", headers=_NO_STORE) from None
+                    error = HTTPException(403, "operator Quick Ping approval required", headers=_NO_STORE)
+                except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
+                    error = HTTPException(503, "Quick Ping execution failed", headers=_NO_STORE)
+                if not release_quick_ping():
+                    raise HTTPException(503, "Quick Ping drain is not confirmed", headers=_NO_STORE)
+                if error is not None:
+                    raise error from None
             response.headers.update(_NO_STORE)
             return {**binding, "status": "completed", "facts": facts}
 
@@ -315,4 +338,17 @@ def open_v2_persistent_catalog(
                 "addresses": _wire_page(record.addresses), "ports": _wire_page(record.ports),
             }
 
-        yield app
+        try:
+            yield app
+        finally:
+            quick_ping_stopping.set()
+            # Uvicorn has already given active handlers a bounded drain. A
+            # still-running blocking call must not be released or treated
+            # as a clean close: the native parent refuses the site switch.
+            if not quick_ping_lock.acquire(blocking=False):
+                raise RuntimeError("Quick Ping handler did not stop")
+            try:
+                if not release_quick_ping():
+                    raise RuntimeError("Quick Ping owner exit remains unconfirmed")
+            finally:
+                quick_ping_lock.release()

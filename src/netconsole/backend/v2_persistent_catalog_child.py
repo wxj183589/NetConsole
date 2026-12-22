@@ -277,6 +277,9 @@ def serve_from_parent(
                 except (OSError, ValueError):
                     pass
                 finally:
+                    request_shutdown = getattr(app.state, "request_quick_ping_shutdown", None)
+                    if callable(request_shutdown):
+                        request_shutdown()
                     server.should_exit = True
 
             _event(output, "listening", port=listener.getsockname()[1], **(

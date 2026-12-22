@@ -171,6 +171,67 @@ def test_quick_ping_product_control_requires_host_approval_and_uses_no_renderer_
         assert calls == ["factory", "run", "release"]
 
 
+@pytest.mark.parametrize("confirmed_on_close", [True, False])
+def test_quick_ping_unconfirmed_owner_is_retained_through_product_close(enrolled, confirmed_on_close):
+    _, issue = enrolled
+    params = {"site_id": str(_SITE), "launch_id": _LAUNCH}
+    calls = []
+    released_on_close = False
+
+    class ApprovedApplication:
+        def run(self):
+            calls.append("run")
+            raise RuntimeError("synthetic incomplete native owner")
+
+        def release_after_confirmed_exit(self):
+            calls.append("release")
+            return released_on_close and confirmed_on_close
+
+    def factory():
+        calls.append("factory")
+        return ApprovedApplication()
+
+    def operate():
+        nonlocal released_on_close
+        with _open(issue(), quick_ping_application_factory=factory) as app, TestClient(app) as client:
+            path = "/api/v2/integer/quick-ping/start"
+            first = client.post(path, params=params, headers=_HEADERS)
+            assert first.status_code == 503 and first.json()["detail"] == "Quick Ping drain is not confirmed"
+            repeat = client.post(path, params=params, headers=_HEADERS)
+            assert repeat.status_code == 503 and repeat.json()["detail"] == "Quick Ping drain is not confirmed"
+            assert calls == ["factory", "run", "release"]
+            app.state.request_quick_ping_shutdown()
+            stopped = client.post(path, params=params, headers=_HEADERS)
+            assert stopped.status_code == 503 and stopped.json()["detail"] == "Quick Ping product host is stopping"
+            released_on_close = True
+
+    if confirmed_on_close:
+        operate()
+    else:
+        with pytest.raises(RuntimeError, match="owner exit remains unconfirmed"):
+            operate()
+    assert calls == ["factory", "run", "release", "release"]
+
+
+def test_quick_ping_product_rejects_new_start_after_one_shot_or_shutdown(enrolled):
+    _, issue = enrolled
+    params = {"site_id": str(_SITE), "launch_id": _LAUNCH}
+    calls = []
+    application = SimpleNamespace(run=lambda: 3, release_after_confirmed_exit=lambda: True)
+
+    def factory():
+        calls.append("factory")
+        return application
+
+    path = "/api/v2/integer/quick-ping/start"
+    with _open(issue(), quick_ping_application_factory=factory) as app, TestClient(app) as client:
+        assert client.post(path, params=params, headers=_HEADERS).status_code == 200
+        assert client.post(path, params=params, headers=_HEADERS).status_code == 409
+        app.state.request_quick_ping_shutdown()
+        assert client.post(path, params=params, headers=_HEADERS).status_code == 503
+    assert calls == ["factory"]
+
+
 def test_quick_ping_host_factory_rejects_unapproved_input():
     from netconsole.backend.v2_persistent_quick_ping_control import TrustedQuickPingApplicationFactory
 
@@ -631,6 +692,64 @@ def test_managed_catalog_bad_or_unapproved_input_never_announces_listener(enroll
         output = StringIO()
         assert serve_from_parent(StringIO(message + "\n"), output) == 1
         assert output.getvalue() == '{"event":"startup-blocked"}\n'
+
+
+def test_managed_child_never_emits_closed_when_product_owner_cannot_drain(enrolled, monkeypatch):
+    import json
+    from io import StringIO
+
+    from netconsole.backend import v2_persistent_catalog_child as child
+    from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt
+
+    _, issue = enrolled
+    enrollment = issue()
+    notices = []
+
+    @contextmanager
+    def incomplete_owner(*_args, **_kwargs):
+        yield SimpleNamespace(state=SimpleNamespace(request_quick_ping_shutdown=lambda: notices.append("stop")))
+        raise RuntimeError("synthetic unconfirmed owner")
+
+    class FakeSocket:
+        def bind(self, address):
+            assert address == ("127.0.0.1", 0)
+
+        def getsockname(self):
+            return "127.0.0.1", 12345
+
+        def close(self):
+            notices.append("listener closed")
+
+    class FakeServer:
+        started = should_exit = False
+
+        def run(self, *, sockets):
+            assert len(sockets) == 1 and self.should_exit
+            self.started = True
+
+    monkeypatch.setattr(child, "socket", SimpleNamespace(
+        AF_INET=2, SOCK_STREAM=1, socket=lambda *_: FakeSocket(),
+    ))
+    monkeypatch.setattr(child, "uvicorn", SimpleNamespace(
+        Config=lambda *_a, **_k: None, Server=lambda *_: FakeServer(),
+    ))
+    monkeypatch.setattr(child, "Thread", lambda *, target, **_kwargs: SimpleNamespace(start=target))
+    monkeypatch.setattr(child, "read_approved_catalog_receipt", lambda *_a, **_kwargs: ApprovedCatalogReceipt(
+        enrollment.root, f"{_VOLUME:016x}", _ROOT_ID, _SITE, 3, "a" * 64,
+        enrollment.approved_ready_marker_sha256,
+    ))
+    wire = {
+        "schema": 1, "profile": "persistent-readonly",
+        "control_directory": str(Path.cwd() / "synthetic-control"),
+        "control_volume_id": f"{_VOLUME:016x}", "control_file_id": "1" * 32,
+        "site_id": str(_SITE), "session_token": _TOKEN, "launch_id": _LAUNCH,
+    }
+    output = StringIO()
+    assert child.serve_from_parent(StringIO(json.dumps(wire) + "\n"), output, app_owner=incomplete_owner) == 1
+    assert notices == ["stop", "listener closed"]
+    assert [json.loads(line)["event"] for line in output.getvalue().splitlines()] == [
+        "listening", "shutdown-unconfirmed",
+    ]
 
 
 def test_pinned_ready_digest_cannot_override_conflicting_operator_source_identity(enrolled):
