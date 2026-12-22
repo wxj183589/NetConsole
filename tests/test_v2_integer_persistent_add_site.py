@@ -127,6 +127,11 @@ def test_additive_site_reuses_four_stores_without_touching_primary(prepared):
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
             bootstrap.foundation._verify_formal_quick_ping_schema(db, domain)
             assert db.execute(f"SELECT COUNT(*) FROM {table}").fetchone() == (0,)
+    with closing(sqlite3.connect((root / "2" / "history.sqlite3").as_uri() + "?mode=ro", uri=True)) as db:
+        bootstrap.foundation._verify_formal_syslog_schema(db, "history")
+        bootstrap.foundation._verify_formal_heartbeat_schema(db)
+        assert db.execute("SELECT COUNT(*) FROM syslog_facts").fetchone() == (0,)
+        assert db.execute("SELECT COUNT(*) FROM heartbeat_facts").fetchone() == (0,)
     ready_bytes = receipt.marker.read_bytes()
     assert hashlib.sha256(ready_bytes).hexdigest() == receipt.ready_marker_sha256
     assert json.loads(ready_bytes) == {
@@ -211,9 +216,11 @@ def test_inconsistent_staged_database_cannot_get_receipt(prepared, monkeypatch):
     root, pin, before = prepared
     real_build = bootstrap.foundation._build_integer_site
 
-    def build_then_corrupt(stage, site_id, *, snapshot, include_formal_quick_ping):
-        assert include_formal_quick_ping
-        real_build(stage, site_id, snapshot=snapshot, include_formal_quick_ping=include_formal_quick_ping)
+    def build_then_corrupt(stage, site_id, *, snapshot, include_formal_quick_ping,
+                           include_formal_syslog, include_formal_heartbeat):
+        assert include_formal_quick_ping and include_formal_syslog and include_formal_heartbeat
+        real_build(stage, site_id, snapshot=snapshot, include_formal_quick_ping=include_formal_quick_ping,
+                   include_formal_syslog=include_formal_syslog, include_formal_heartbeat=include_formal_heartbeat)
         with closing(sqlite3.connect(stage / "history.sqlite3")) as db, db:
             db.execute("UPDATE site_meta SET site_id = ?", (site_id + 1,))
 

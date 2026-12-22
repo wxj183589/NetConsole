@@ -213,10 +213,16 @@ class IntegerPersistentAddSiteOperator:
                 raise FileExistsError("unfinished additive site staging evidence requires independent review")
             stage = _new_stage(root, site_id)
             _verify_staging_directory(admission, stage)
-            foundation._build_integer_site(stage, site_id, snapshot=snapshot, include_formal_quick_ping=True)
-            # The verified folder has the exact four stores and layers. Only
-            # this complete private stage ever receives a site admission receipt.
-            _verify_built_site(stage, site_id, require_formal_quick_ping=True)
+            foundation._build_integer_site(
+                stage, site_id, snapshot=snapshot, include_formal_quick_ping=True,
+                include_formal_syslog=True, include_formal_heartbeat=True,
+            )
+            # Fresh additive sites have the same storage capabilities as a
+            # fresh primary site; no runtime collector approval is conferred.
+            _verify_built_site(
+                stage, site_id, require_formal_quick_ping=True,
+                require_formal_syslog=True, require_formal_heartbeat=True,
+            )
             ready_bytes = _additive_ready_bytes(self._pin)
             marker = stage / PERSISTENT_ADD_SITE_MARKER_NAME
             _write_exclusive(marker, ready_bytes)
