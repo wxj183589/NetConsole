@@ -2,6 +2,7 @@
 
 from contextlib import closing
 from dataclasses import dataclass
+from io import BytesIO
 from ipaddress import ip_address
 import json
 from pathlib import Path
@@ -514,8 +515,23 @@ class IntegerSite:
             projections += _STATIC_SITE_PROJECTIONS
         if include_collection_config:
             projections += _STATIC_COLLECTION_PROJECTIONS
-        records = {}
+        # Writer approval digests bind canonical bytes, not an in-memory
+        # record graph.  Emit exact sorted-key JSON in bounded row chunks,
+        # retaining the one Static read transaction and all size/ID checks.
+        output = BytesIO()
         remaining = _STATIC_EXPORT_LIMIT
+        profile_ids = []
+        settings_ids = []
+
+        def append(data: bytes) -> None:
+            if output.tell() + len(data) > _STATIC_EXPORT_BYTES:
+                raise ValueError("Static snapshot exceeds its byte limit")
+            output.write(data)
+
+        def canonical(value: object) -> bytes:
+            return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+
+        append(b'{"kind":"netconsole-v2-static-snapshot","records":{')
         with closing(self._open("static")) as db, db:
             db.execute("BEGIN")
             if db.execute("SELECT site_id,domain,version FROM site_meta").fetchall() != [
@@ -534,39 +550,52 @@ class IntegerSite:
                 "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='syslog_settings'"
             ).fetchone() != (1,):
                 raise ValueError("site does not have the collection settings snapshot schema")
-            for table, columns, integer_ids in projections:
+            for table_index, (table, columns, integer_ids) in enumerate(sorted(projections)):
+                if table_index:
+                    append(b",")
+                append(canonical(table))
+                append(b":[")
                 order_by = ",".join(columns) if table == "fit_ap_segments" else columns[0]
-                rows = db.execute(
+                with closing(db.execute(
                     f"SELECT {','.join(columns)} FROM {table} ORDER BY {order_by} LIMIT ?", (remaining + 1,),
-                ).fetchall()
-                if len(rows) > remaining:
-                    raise ValueError("Static snapshot exceeds its total record limit")
-                remaining -= len(rows)
-                items = []
-                for row in rows:
-                    payload = dict(zip(columns, row, strict=True))
-                    for index in integer_ids:
-                        if row[index] is not None:
-                            payload[columns[index]] = encode_id(row[index])
-                    if table == "devices":
-                        payload["retired"] = bool(payload["retired"])
-                    if table == "syslog_settings":
-                        for key in ("tcp_enabled", "udp_enabled"):
-                            payload[key] = bool(payload[key])
-                    items.append(payload)
-                records[table] = items
-        if include_site_profile and [row["site_id"] for row in records["site_profile"]] != [encode_id(self.site_id)]:
+                )) as cursor:
+                    emitted = False
+                    while rows := cursor.fetchmany(256):
+                        if len(rows) > remaining:
+                            raise ValueError("Static snapshot exceeds its total record limit")
+                        remaining -= len(rows)
+                        items = []
+                        for row in rows:
+                            payload = dict(zip(columns, row, strict=True))
+                            for index in integer_ids:
+                                if row[index] is not None:
+                                    payload[columns[index]] = encode_id(row[index])
+                            if table == "devices":
+                                payload["retired"] = bool(payload["retired"])
+                            if table == "syslog_settings":
+                                for key in ("tcp_enabled", "udp_enabled"):
+                                    payload[key] = bool(payload[key])
+                                settings_ids.append(payload["site_id"])
+                            if table == "site_profile":
+                                profile_ids.append(payload["site_id"])
+                            items.append(payload)
+                        if emitted:
+                            append(b",")
+                        # JSON list framing is fixed; concatenate only the
+                        # independently canonicalized row payloads.
+                        append(canonical(items)[1:-1])
+                        emitted = True
+                append(b"]")
+        if include_site_profile and profile_ids != [encode_id(self.site_id)]:
             raise ValueError("site profile has not been initialized")
-        if include_collection_config and [row["site_id"] for row in records["syslog_settings"]] != [
-            encode_id(self.site_id),
-        ]:
+        if include_collection_config and settings_ids != [encode_id(self.site_id)]:
             raise ValueError("Syslog settings have not been initialized")
-        snapshot = {"kind": "netconsole-v2-static-snapshot", "schema": schema,
-                    "site_id": encode_id(self.site_id), "records": records}
-        encoded = json.dumps(snapshot, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
-        if len(encoded) > _STATIC_EXPORT_BYTES:
-            raise ValueError("Static snapshot exceeds its byte limit")
-        return encoded
+        append(b'},"schema":')
+        append(canonical(schema))
+        append(b',"site_id":')
+        append(canonical(encode_id(self.site_id)))
+        append(b"}")
+        return output.getvalue()
 
     def set_syslog_settings(
         self, *, bind_address: str = "0.0.0.0", port: int = 514,

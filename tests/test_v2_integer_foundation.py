@@ -583,3 +583,83 @@ def test_prepared_syslog_settings_portably_persist_without_runtime_activation(is
     with pytest.raises(ValueError, match="own site identity"):
         foundation.initialize_integer_site_from_snapshot(wrong, 29, corrupt)
     assert not (wrong / "29").exists()
+
+
+def test_persistent_snapshot_chunk_boundary_exact_canonical_bytes_and_budgets(isolated, monkeypatch):
+    """The writer's independently compared SHA must not depend on chunk framing."""
+    import json
+
+    site = foundation.PersistentIntegerSite(isolated, 29)
+    site.directory.mkdir()
+    foundation._build_integer_site(site.directory, 29)
+    big_id = JSON_MAX_SAFE_ID + 1
+    ids = [*range(1, 513), big_id]
+    orgs = [(1, None, "line", "线路 9"), (2, 1, "station", '站点 "A"'), (3, 1, "depot", "车辆段")]
+    devices = [(i, f'设备 "{i}"', "ac" if i == 1 else "fit_ap", 2, int(i == 512)) for i in ids]
+    addresses = [(i, i, "PRIMARY" if i % 2 else "BACKUP", f"10.9.{n//254}.{n%254+1}") for n, i in enumerate(ids)]
+    ports = [(i, i, "GE1/0/1") for i in ids]
+    ac_links = [(i, 1) for i in ids[1:]]
+    segments = [(1, 2, 3, "UP")]
+    ap_segments = [(big_id, 1)]
+    profile = [(29, "杭州开发测试", 1)]
+    vehicles = [(big_id, "T-001", 3)]
+    settings = [(29, "0.0.0.0", 514, 1, 1)]
+    tables = {
+        "organizations": orgs, "devices": devices, "management_addresses": addresses,
+        "ports": ports, "fit_ap_ac": ac_links, "rail_segments": segments,
+        "fit_ap_segments": ap_segments, "site_profile": profile, "vehicles": vehicles,
+        "syslog_settings": settings,
+    }
+    projections = (
+        foundation._STATIC_EXPORT_PROJECTIONS + foundation._STATIC_RAIL_PROJECTIONS
+        + foundation._STATIC_SITE_PROJECTIONS + foundation._STATIC_COLLECTION_PROJECTIONS
+    )
+    with closing(site._open("static", writable=True)) as db, db:
+        for table, columns, _ in projections:
+            db.executemany(
+                f"INSERT INTO {table}({','.join(columns)}) VALUES ({','.join('?' for _ in columns)})",
+                tables[table],
+            )
+    before = (site.directory / "static.sqlite3").read_bytes()
+
+    def expected(schema, selected):
+        records = {}
+        for table, columns, integer_ids in selected:
+            records[table] = []
+            for row in tables[table]:
+                item = dict(zip(columns, row, strict=True))
+                for index in integer_ids:
+                    if row[index] is not None:
+                        item[columns[index]] = encode_id(row[index])
+                if table == "devices":
+                    item["retired"] = bool(item["retired"])
+                if table == "syslog_settings":
+                    item["tcp_enabled"] = bool(item["tcp_enabled"])
+                    item["udp_enabled"] = bool(item["udp_enabled"])
+                records[table].append(item)
+        return json.dumps(
+            dict(kind="netconsole-v2-static-snapshot", schema=schema, site_id=29, records=records),
+            ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        ).encode()
+
+    for schema, flags, tables_selected in (
+        (1, {}, foundation._STATIC_EXPORT_PROJECTIONS),
+        (2, dict(include_rail=True), foundation._STATIC_EXPORT_PROJECTIONS + foundation._STATIC_RAIL_PROJECTIONS),
+        (3, dict(include_site_profile=True), projections[:-1]),
+        (4, dict(include_collection_config=True), projections),
+    ):
+        assert site.export_static_snapshot(**flags) == expected(schema, tables_selected)
+
+    exact = expected(4, projections)
+    records = sum(len(rows) for rows in tables.values())
+    monkeypatch.setattr(foundation, "_STATIC_EXPORT_LIMIT", records)
+    monkeypatch.setattr(foundation, "_STATIC_EXPORT_BYTES", len(exact))
+    assert site.export_static_snapshot(include_collection_config=True) == exact
+    monkeypatch.setattr(foundation, "_STATIC_EXPORT_LIMIT", records - 1)
+    with pytest.raises(ValueError, match="record limit"):
+        site.export_static_snapshot(include_collection_config=True)
+    monkeypatch.setattr(foundation, "_STATIC_EXPORT_LIMIT", records)
+    monkeypatch.setattr(foundation, "_STATIC_EXPORT_BYTES", len(exact) - 1)
+    with pytest.raises(ValueError, match="byte limit"):
+        site.export_static_snapshot(include_collection_config=True)
+    assert (site.directory / "static.sqlite3").read_bytes() == before
