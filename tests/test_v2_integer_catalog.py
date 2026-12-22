@@ -123,6 +123,54 @@ def test_device_detail_scopes_relations_and_pages_to_selected_integer_site(isola
     assert other.ports.items[0].name == "port-1-B"
 
 
+def test_organization_detail_reads_relations_from_one_site_snapshot(isolated):
+    site_a = foundation.initialize_integer_site(isolated, 51)
+    site_b = foundation.initialize_integer_site(isolated, 52)
+    line_a = site_a.register_organization("line-A", "line")
+    station_a = site_a.register_organization("station-A", "station", line_a)
+    depot_a = site_a.register_organization("depot-A", "depot", station_a)
+    yard_a = site_a.register_organization("yard-A", "parking_yard", station_a)
+    first_device = site_a.register_device("switch-A-1", org_id=station_a)
+    second_device = site_a.register_device("switch-A-2", org_id=station_a)
+    site_a.retire_device(second_device)
+    line_b = site_b.register_organization("line-B", "line")
+    station_b = site_b.register_organization("station-B", "station", line_b)
+    site_b.register_organization("depot-B", "depot", station_b)
+    before = Path(site_a.directory / "static.sqlite3").read_bytes()
+
+    reader = catalog.IntegerCatalog(site_a)
+    first = reader.get_organization(station_a, limit=1)
+    assert first == catalog.OrganizationCatalogDetail(
+        organization=catalog.OrganizationCatalogEntry(station_a, line_a, "station", "station-A"),
+        parent=catalog.OrganizationCatalogEntry(line_a, None, "line", "line-A"),
+        children=catalog.IntegerCatalogPage(
+            [catalog.OrganizationCatalogEntry(depot_a, station_a, "depot", "depot-A")], depot_a, True,
+        ),
+        devices=catalog.IntegerCatalogPage(
+            [catalog.DeviceCatalogEntry(first_device, "switch-A-1", "other", station_a, False)], first_device, True,
+        ),
+    )
+
+    second = reader.get_organization(
+        station_a,
+        after_child_id=first.children.next_cursor,
+        after_device_id=first.devices.next_cursor,
+        limit=1,
+    )
+    assert second is not None
+    assert second.children == catalog.IntegerCatalogPage(
+        [catalog.OrganizationCatalogEntry(yard_a, station_a, "parking_yard", "yard-A")], None, False,
+    )
+    assert second.devices == catalog.IntegerCatalogPage(
+        [catalog.DeviceCatalogEntry(second_device, "switch-A-2", "other", station_a, True)], None, False,
+    )
+    assert reader.get_organization(999) is None
+    other = catalog.IntegerCatalog(site_b).get_organization(station_b)
+    assert other is not None and other.organization.name == "station-B"
+    assert other.parent is not None and other.parent.name == "line-B"
+    assert Path(site_a.directory / "static.sqlite3").read_bytes() == before
+
+
 @pytest.mark.parametrize(
     "device_id,kwargs",
     [(False, {}), (1, {"limit": 501}), (1, {"after_address_id": 0}), (1, {"after_port_id": "1"})],
