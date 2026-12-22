@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { getCopySyslogHistory, type SyslogReplaySelection, type CopySyslogPage } from './v2CopySyslogHistory'
+import { getCopySyslogHistory, getCopyUnassociatedSyslogHistory, type UnassociatedSyslogSelection, type SyslogReplaySelection, type CopySyslogPage } from './v2CopySyslogHistory'
 
 const selection: SyslogReplaySelection = { siteId: '9007199254740993', launchId: 'e'.repeat(32), kind: 'SYSLOG', deviceId: '9007199254740994', addressId: '17', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
 const from = String(BigInt(Date.parse(selection.from)) * 1_000_000n)
@@ -21,4 +21,29 @@ it('retains native nanosecond time and exact integer seek cursor, and no role is
 it.each([{ ...page, coverage: 'COMPLETE' }, { ...page, items: [{ ...row, mapping_state: 'UNMAPPED' }] }, { ...page, items: [{ ...row, address_id: 19 }] }, { ...page, items: [{ ...row, received_ns: before }] }, { ...page, next_cursor: { ...cursor, received_ns: String(BigInt(cursor.received_ns) + 1n) } }])('rejects wrong mapping or malformed metadata without a legacy fallback', async response => {
   vi.stubGlobal('fetch', vi.fn(async () => json(response)))
   await expect(getCopySyslogHistory(selection, { limit: 1 })).rejects.toThrow('Syslog')
+})
+
+const unassociatedSelection: UnassociatedSyslogSelection = {siteId:selection.siteId,launchId:selection.launchId,
+  sourceIp:'192.0.2.5',mappingState:'UNMAPPED',from:selection.from,before:selection.before}
+const unassociatedRow = {...row,device_id:null,address_id:null,mapping_state:'UNMAPPED'}
+const {device_id: _d,address_id: _a,...copyMeta} = page
+const unassociatedPage = {...copyMeta,source_ip:unassociatedSelection.sourceIp,mapping_state:'UNMAPPED',
+  coverage:'UNASSOCIATED_COMMITTED_FACTS_ONLY',items:[unassociatedRow]}
+it('reads an exact unassociated source and state, preserves null identities and checked nanosecond cursor',async()=>{
+  const fetchMock = vi.fn().mockResolvedValueOnce(json(unassociatedPage)).mockResolvedValueOnce(json({...unassociatedPage,
+    items:[{...unassociatedRow,sequence:4}],has_more:false,next_cursor:null}))
+  vi.stubGlobal('fetch',fetchMock)
+  expect((await getCopyUnassociatedSyslogHistory(unassociatedSelection,{limit:1})).items[0]).toEqual(unassociatedRow)
+  await getCopyUnassociatedSyslogHistory(unassociatedSelection,{limit:1,after:cursor})
+  const url = new URL(String(fetchMock.mock.calls[1]?.[0]),'http://localhost')
+  expect(url.pathname).toContain('syslog-unassociated-facts')
+  expect(Object.fromEntries(url.searchParams)).toMatchObject({source_ip:'192.0.2.5',mapping_state:'UNMAPPED',after_received_ns:cursor.received_ns,after_sequence:'3'})
+  expect(url.searchParams.has('device_id')).toBe(false)
+  expect(url.searchParams.has('address_id')).toBe(false)
+})
+it.each([{...unassociatedPage,coverage:'COMPLETE'}, {...unassociatedPage,items:[{...unassociatedRow,device_id:17}]},
+  {...unassociatedPage,items:[{...unassociatedRow,source_ip:'192.0.2.6'}]}, {...unassociatedPage,mapping_state:'AMBIGUOUS'},
+  {...unassociatedPage,next_cursor:{...cursor,sequence:4}}])('rejects copied unassociated page with changed source, identity, state or cursor',async response=>{
+  vi.stubGlobal('fetch',vi.fn(async()=>json(response)))
+  await expect(getCopyUnassociatedSyslogHistory(unassociatedSelection,{limit:1})).rejects.toThrow('Syslog')
 })

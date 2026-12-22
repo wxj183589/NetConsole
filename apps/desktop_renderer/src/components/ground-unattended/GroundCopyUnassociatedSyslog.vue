@@ -1,0 +1,110 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import NcDataTable from '../table/NcDataTable.vue'
+import type { NcTableColumn } from '../table/NcTableColumn'
+import { formatBusinessDateTime } from '../../utils/dateTime'
+import { getPlatformAdapter } from '../../platform/runtime'
+import { historyPageClipboard } from './nativeHistoryPageClipboard'
+import { getCopyUnassociatedSyslogHistory, type CopySyslogCursor, type UnassociatedSyslogFact,
+  type UnassociatedSyslogPage, type UnassociatedSyslogSelection, type UnassociatedSyslogState } from '../../api/v2CopySyslogHistory'
+
+const props = defineProps<{ scope: {siteId: string; launchId: string}; range: Date[] }>()
+const sourceIp = ref('')
+const mappingState = ref<UnassociatedSyslogState>('UNMAPPED')
+const page = ref<UnassociatedSyslogPage>()
+const cursors = ref<(CopySyslogCursor | undefined)[]>([undefined])
+const pageNumber = ref(0)
+const loading = ref(false)
+const error = ref('')
+const copying = ref(false)
+const copyNotice = ref('')
+let pending: AbortController | undefined
+const selection = computed<UnassociatedSyslogSelection | undefined>(() => {
+  const [start,end] = props.range
+  const source = sourceIp.value.trim()
+  if (!/^[0-9a-f:.]{1,45}$/.test(source) || !['UNMAPPED','AMBIGUOUS'].includes(mappingState.value)
+      || !(start instanceof Date) || !(end instanceof Date) || !Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime())
+      || end <= start || end.getTime() - start.getTime() > 31 * 86_400_000) return undefined
+  return {...props.scope,sourceIp:source,mappingState:mappingState.value,from:start.toISOString(),before:end.toISOString()}
+})
+function clear() {
+  pending?.abort(); pending = undefined; page.value = undefined; cursors.value = [undefined]; pageNumber.value = 0
+  loading.value = false; error.value = ''; copyNotice.value = ''
+}
+watch(selection,clear,{flush:'sync'})
+onBeforeUnmount(clear)
+async function readPage(index: number, after?: CopySyslogCursor) {
+  const requested = selection.value
+  if (!requested || loading.value) return
+  const owner = pending = new AbortController()
+  loading.value = true; page.value = undefined; error.value = ''; copyNotice.value = ''
+  try {
+    const result = await getCopyUnassociatedSyslogHistory(requested,{after,limit:32,signal:owner.signal})
+    if (owner.signal.aborted || pending !== owner || selection.value !== requested) return
+    page.value = result; pageNumber.value = index; cursors.value[index] = after; cursors.value.splice(index+1)
+  } catch { if (pending === owner && !owner.signal.aborted) error.value = '副本未关联日志读取失败；请核实实际来源 IP、保存状态和时间范围。' }
+  finally { if (pending === owner) {loading.value = false; pending = undefined} }
+}
+function query() { clear(); void readPage(0) }
+function format(value: string) {
+  const ns = BigInt(value), date = new Date(Number(ns/1_000_000n))
+  return `${formatBusinessDateTime(date.toISOString())}.${String(date.getUTCMilliseconds()).padStart(3,'0')}${String(ns%1_000_000n).padStart(6,'0')}`
+}
+async function copyCurrentPage() {
+  const requested = selection.value, currentPage = page.value
+  if (!requested || !currentPage?.items.length || loading.value || copying.value) return
+  let text: string
+  try {
+    text = historyPageClipboard(
+      ['证据', '接收时间 (UTC+8)', '实际来源 IP', '来源端口', '协议', '保存关联状态', '设备时间（原偏移）', '解析状态', '消息'],
+      currentPage.items.map(row => [
+        '整站副本已提交未关联事实', format(row.received_ns), row.source_ip, row.source_port, row.transport,
+        row.mapping_state === 'UNMAPPED' ? '未关联' : '多重匹配未关联',
+        row.device_time_with_offset ?? '未确认', row.parse_state === 'PARSED' ? '已解析' : '未解释',
+        row.message ?? '未解析消息',
+      ]),
+    )
+  } catch {
+    copyNotice.value = '当前页无法完整复制，未改变剪贴板。'; return
+  }
+  copying.value = true; copyNotice.value = ''
+  const isCurrent = () => selection.value === requested && page.value === currentPage
+  try {
+    const result = await getPlatformAdapter().writeClipboardText(text)
+    if (isCurrent()) copyNotice.value = result.success ? '已复制当前页（仅当前可见结果，控制字符已转义）' : '复制当前页失败。'
+  } catch {
+    if (isCurrent()) copyNotice.value = '复制当前页失败。'
+  } finally { copying.value = false }
+}
+const columns: NcTableColumn<UnassociatedSyslogFact>[] = [
+  {key:'received_ns',label:'接收时间 (UTC+8)',valueType:'datetime',displayValue:row=>format(row.received_ns)},
+  {key:'source_ip',label:'实际来源 IP',valueType:'ip'},
+  {key:'source_port',label:'来源端口'},
+  {key:'transport',label:'协议'},
+  {key:'mapping_state',label:'保存关联状态',displayValue:row=>row.mapping_state === 'UNMAPPED' ? '未关联' : '多重匹配未关联'},
+  {key:'device_time_with_offset',label:'设备时间（原偏移）',displayValue:row=>row.device_time_with_offset ?? '未确认'},
+  {key:'parse_state',label:'解析状态',displayValue:row=>row.parse_state === 'PARSED' ? '已解析' : '未解释'},
+  {key:'message',label:'消息',valueType:'description',showOverflowTooltip:true,displayValue:row=>row.message ?? '未解析消息'},
+]
+const rowKey = (row:UnassociatedSyslogFact) => `${row.received_ns}:${row.session_id}:${row.raw_stream_id}:${row.sequence}`
+</script>
+
+<template>
+  <section aria-label="整站副本未关联 Syslog" class="copy-unassociated">
+    <p>只读已核验整站副本中的已提交日志，按实际来源 IP 和原保存关联状态查询；不补配设备或地址 ID，不推断角色，不重新核验源站 Raw。</p>
+    <div class="copy-controls">
+      <el-input v-model="sourceIp" aria-label="实际来源 IP" maxlength="45" placeholder="实际来源 IP（精确匹配）" />
+      <el-select v-model="mappingState" aria-label="保存关联状态"><el-option label="未关联" value="UNMAPPED" /><el-option label="多重匹配未关联" value="AMBIGUOUS" /></el-select>
+      <el-button type="primary" :disabled="!selection || loading" :loading="loading" @click="query">查询未关联日志</el-button>
+      <el-button v-if="loading" @click="clear">停止查询</el-button>
+    </div>
+    <el-alert v-if="error" :title="error" type="warning" :closable="false" />
+    <template v-if="page">
+      <NcDataTable table-id="ground-native-copy-unassociated-syslog" route-key="rail.ground-history-playback" :data="page.items" :columns="columns" :row-key="rowKey" max-height="360" empty-text="该明确来源和保存状态在所选范围内无已提交事实" auto-height />
+      <div class="copy-controls"><el-button :disabled="loading || copying || !page.items.length" @click="copyCurrentPage">复制当前页</el-button><span v-if="copyNotice" role="status">{{ copyNotice }}</span><el-button :disabled="loading || pageNumber === 0" @click="readPage(pageNumber-1,cursors[pageNumber-1])">未关联上一页</el-button><span>第 {{pageNumber+1}} 页</span><el-button :disabled="loading || !page.has_more || page.next_cursor === null" @click="readPage(pageNumber+1,page.next_cursor ?? undefined)">未关联下一页</el-button></div>
+    </template>
+  </section>
+</template>
+<style scoped>
+.copy-unassociated{display:flex;flex-direction:column;gap:10px;border:1px solid var(--el-border-color-light);border-radius:8px;padding:12px;min-width:0}.copy-unassociated p{margin:0;color:var(--el-text-color-secondary);font-size:13px}.copy-controls{display:flex;align-items:center;flex-wrap:wrap;gap:10px}.copy-controls :deep(.el-input),.copy-controls :deep(.el-select){width:220px}
+</style>

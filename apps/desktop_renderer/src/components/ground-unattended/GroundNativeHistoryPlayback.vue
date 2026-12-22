@@ -13,6 +13,7 @@ import { getCopySyslogHistory, type SyslogReplaySelection, type CopySyslogPage, 
 import { getLiveSyslogReplay, type LiveSyslogReplayPage } from '../../api/v2LiveSyslogReplay'
 import { historyPageClipboard } from './nativeHistoryPageClipboard'
 import QuickPingChart from './QuickPingChart.vue'
+import GroundCopyUnassociatedSyslog from './GroundCopyUnassociatedSyslog.vue'
 import { completeQuickPingProbeChart, singleHeartbeatProbeChart } from './nativeHistoryProbePoints'
 import { MAX_HISTORY_REVIEW_ROWS, reviewHistoryRange, type HistoryReviewResult } from './nativeHistoryRangeReview'
 import HistoryV2TimeNavigator from '../charts/HistoryV2TimeNavigator.vue'
@@ -74,6 +75,7 @@ const facts = ref<IntegerQuickPingFact[]>([])
 const historicalAddress = ref<string | null>(null)
 const factEvidence = ref<'independent' | 'copy'>('independent')
 const stoppedCopy = ref(false)
+const unassociatedMode = ref(false)
 const heartbeatFact = ref<CopyHeartbeatFact>()
 let catalogRequest: AbortController | undefined
 let historyRequest: AbortController | undefined
@@ -156,7 +158,7 @@ function clearHistory() {
 }
 function reset() {
   priorQueriedRange.value = undefined
-  catalogRequest?.abort(); catalogRequest = undefined; scope.value = undefined; stoppedCopy.value = false; approvedPrefilled.value = false; range.value = []; if (kind.value === 'SYSLOG') kind.value = 'QUICK_PING'; devices.value = []; deviceNext.value = null
+  catalogRequest?.abort(); catalogRequest = undefined; scope.value = undefined; stoppedCopy.value = false; unassociatedMode.value = false; approvedPrefilled.value = false; range.value = []; if (kind.value === 'SYSLOG') kind.value = 'QUICK_PING'; devices.value = []; deviceNext.value = null
   deviceSearch.value = ''; activeDeviceSearch.value = ''; devicePage.value = 0; deviceCursors.value = [undefined]
   deviceId.value = ''; addressId.value = ''; addresses.value = []; addressNext.value = null; catalogLoading.value = false; clearHistory()
 }
@@ -482,6 +484,11 @@ async function copyCurrentPage() {
   } catch { if (current(requested, controller) && queryScope.value === requested) copyNotice.value = '复制当前页失败。' }
   finally { copying.value = false }
 }
+watch(kind, value => { if (value !== 'SYSLOG') unassociatedMode.value = false }, {flush:'sync'})
+function toggleUnassociatedMode() {
+  if (!stoppedCopy.value || !scope.value || kind.value !== 'SYSLOG') return
+  clearHistory(); unassociatedMode.value = !unassociatedMode.value
+}
 watch(deviceId, value => { if (!prefilling) { approvedPrefilled.value = false; void loadDevice(value) } }, { flush: 'sync' })
 watch(selection, () => { if (!prefilling) approvedPrefilled.value = false; if (!changingDrillRange) priorQueriedRange.value = undefined; clearHistory() }, { flush: 'sync' })
 watch(() => [activeSiteContext.value?.siteId, activeSiteContext.value?.revision, siteContextState.value], () => { if (visible) void refresh() }, { flush: 'sync' })
@@ -497,6 +504,8 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
     <div class="playback-toolbar">
       <span>{{ siteName }}</span>
       <el-select v-model="kind" aria-label="采集来源"><el-option label="快速 Ping" value="QUICK_PING" /><el-option label="Heartbeat" value="HEARTBEAT" /><el-option label="Syslog" value="SYSLOG" /></el-select>
+      <el-button v-if="stoppedCopy && kind === 'SYSLOG'" @click="toggleUnassociatedMode">{{ unassociatedMode ? '返回已关联设备' : '查询未关联来源' }}</el-button>
+      <template v-if="!unassociatedMode">
       <el-input v-model="deviceSearch" maxlength="100" clearable placeholder="设备名称" aria-label="搜索设备" @keyup.enter="searchDevices" @clear="searchDevices" />
       <el-button :disabled="catalogLoading || !scope" @click="searchDevices">搜索设备</el-button>
       <el-select v-model="deviceId" filterable :disabled="catalogLoading || !scope" placeholder="选择设备" aria-label="设备"><el-option v-for="device in devices" :key="String(device.device_id)" :value="String(device.device_id)" :label="device.name + (device.retired ? '（已退役）' : '')" /></el-select>
@@ -504,10 +513,12 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <el-button v-if="deviceNext !== null" :disabled="catalogLoading" @click="browseDevices(devicePage + 1, deviceNext ?? undefined)">更多设备</el-button>
       <el-select v-model="addressId" :disabled="!addresses.length || catalogLoading" placeholder="选择管理地址" aria-label="管理地址"><el-option v-for="address in addresses" :key="String(address.address_id)" :value="String(address.address_id)" :label="`${addressLabel(address.role)} · ${address.address}`" /></el-select>
       <el-button v-if="addressNext !== null" :disabled="catalogLoading" @click="loadDevice(deviceId, addressNext ?? undefined)">更多管理地址</el-button>
+      </template>
       <el-date-picker v-model="range" type="datetimerange" start-placeholder="开始时间" end-placeholder="结束时间" />
-      <el-button type="primary" :disabled="!selection || catalogLoading" :loading="loading" @click="query">查询回放</el-button>
+      <el-button v-if="!unassociatedMode" type="primary" :disabled="!selection || catalogLoading" :loading="loading" @click="query">查询回放</el-button>
       <el-button v-if="canRestoreQueriedRange" :disabled="loading" @click="restoreQueriedRange">返回上次查询区间</el-button>
     </div>
+    <GroundCopyUnassociatedSyslog v-if="unassociatedMode && stoppedCopy && scope" :scope="scope" :range="range" />
     <p v-if="approvedPrefilled" class="playback-boundary">已选定当前局点独立登记的历史范围，可直接查询或搜索其他设备；实际查询仍按已批准范围核验。</p>
     <p class="playback-boundary">历史回放只读已落盘数据；时间选择器按本机时区，列表以北京时间显示，时间范围最长 31 天，结束时间不含在查询内。索引仅列出已提交事实，不枚举仅原始输出或缺失记录，不能据此推断丢包、在线状态或历史 IP。</p>
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
