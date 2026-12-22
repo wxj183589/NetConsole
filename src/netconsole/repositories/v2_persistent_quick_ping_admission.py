@@ -111,24 +111,40 @@ def _admission_transaction(site: _ReadOnlySite) -> Iterator[sqlite3.Connection]:
 def _admit_under_held_pins(
     site: _ReadOnlySite, request: QuickPingAdmission, *, approved_address: str | None = None,
 ) -> AdmittedQuickPing:
-    if not site.active() or request.site_id != site.site_id:
-        raise ValueError("approved Quick Ping target is not current in this site")
-    current = _current_target_address(site, request)
-    if current is None or (approved_address is not None and str(ip_address(current)) != approved_address):
-        raise ValueError("approved Quick Ping target or address is not current in this site")
+    return _admit_many_under_held_pins(site, ((request, approved_address),))[0]
+
+
+def _admit_many_under_held_pins(
+    site: _ReadOnlySite, requests: tuple[tuple[QuickPingAdmission, str | None], ...],
+) -> tuple[AdmittedQuickPing, ...]:
+    if not site.active() or not requests:
+        raise ValueError("Quick Ping batch admission requires an active site and at least one target")
+    admission_ids = tuple(request.admission_id for request, _ in requests)
+    if len(set(admission_ids)) != len(admission_ids):
+        raise ValueError("Quick Ping batch admission IDs must be unique")
+    for request, approved_address in requests:
+        if request.site_id != site.site_id:
+            raise ValueError("approved Quick Ping target is not current in this site")
+        current = _current_target_address(site, request)
+        if current is None or (approved_address is not None and str(ip_address(current)) != approved_address):
+            raise ValueError("approved Quick Ping target or address is not current in this site")
     with _admission_transaction(site) as db:
-        if db.execute("SELECT 1 FROM quick_ping_admissions WHERE admission_id=?", (request.admission_id,)).fetchone():
-            raise ValueError("Quick Ping approval was already consumed")
-        task_id = require_id(db.execute("INSERT INTO tasks(state) VALUES ('ADMITTED')").lastrowid)
-        session_id = require_id(db.execute(
-            "INSERT INTO sessions(task_id,source_id,generation_id) VALUES (?,?,?)",
-            (task_id, request.source_id, request.generation_id),
-        ).lastrowid)
-        db.execute(
-            "INSERT INTO quick_ping_admissions VALUES (?,?,?,?,?)",
-            (request.admission_id, session_id, request.device_id, request.address_id, request.role),
-        )
-    return AdmittedQuickPing(site.site_id, request.admission_id, task_id, session_id)
+        for admission_id in admission_ids:
+            if db.execute("SELECT 1 FROM quick_ping_admissions WHERE admission_id=?", (admission_id,)).fetchone():
+                raise ValueError("Quick Ping approval was already consumed")
+        admitted = []
+        for request, _ in requests:
+            task_id = require_id(db.execute("INSERT INTO tasks(state) VALUES ('ADMITTED')").lastrowid)
+            session_id = require_id(db.execute(
+                "INSERT INTO sessions(task_id,source_id,generation_id) VALUES (?,?,?)",
+                (task_id, request.source_id, request.generation_id),
+            ).lastrowid)
+            db.execute(
+                "INSERT INTO quick_ping_admissions VALUES (?,?,?,?,?)",
+                (request.admission_id, session_id, request.device_id, request.address_id, request.role),
+            )
+            admitted.append(AdmittedQuickPing(site.site_id, request.admission_id, task_id, session_id))
+    return tuple(admitted)
 
 
 def _claim_dispatch_under_held_pins(

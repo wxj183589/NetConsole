@@ -21,7 +21,7 @@ from netconsole.application.rail_transit.v2_persistent_quick_ping_runner import 
 from netconsole.repositories.v2_integer_foundation import _verify_formal_quick_ping_schema
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
 from netconsole.repositories.v2_persistent_quick_ping_admission import (
-    AdmittedQuickPing, QuickPingAdmission, _abandon_preparation_under_held_pins, _admit_under_held_pins,
+    AdmittedQuickPing, QuickPingAdmission, _abandon_preparation_under_held_pins, _admit_many_under_held_pins,
     _require_claimed_raw_scope, _require_completed_facts_scope, read_exact_quick_ping_task_state,
 )
 from netconsole.repositories.v2_persistent_quick_ping_facts import (
@@ -268,15 +268,36 @@ def _require_history_schema(site) -> None:
 
 def prepare_persistent_quick_ping(approval: TrustedQuickPingPreparationApproval) -> AdmittedQuickPing:
     """Consume one approved admission ID, never claim, create Raw, or launch."""
-    if type(approval) is not TrustedQuickPingPreparationApproval:
-        raise ValueError("explicit trusted Quick Ping preparation approval is required")
-    scope = approval.scope
+    return prepare_persistent_quick_ping_batch((approval,))[0]
+
+
+def prepare_persistent_quick_ping_batch(
+    approvals: tuple[TrustedQuickPingPreparationApproval, ...],
+) -> tuple[AdmittedQuickPing, ...]:
+    """Atomically consume independently approved Quick Ping admissions without launching probes."""
+    if type(approvals) is not tuple or not approvals or any(
+        type(approval) is not TrustedQuickPingPreparationApproval for approval in approvals
+    ):
+        raise ValueError("explicit trusted Quick Ping preparation approvals are required")
+    first = approvals[0]
+    authority = (first.scope.reservation, first.scope.tasks_file_id, first.static_file_id, first.history_file_id)
+    if any(
+        (approval.scope.reservation, approval.scope.tasks_file_id,
+         approval.static_file_id, approval.history_file_id) != authority
+        for approval in approvals[1:]
+    ):
+        raise ValueError("Quick Ping batch approvals must share the same pinned site files")
+    requests = tuple(approval.scope.approved_request for approval in approvals)
+    if len({request.admission_id for request in requests}) != len(requests):
+        raise ValueError("Quick Ping batch approval IDs must be unique")
     with _held_quick_ping_history(
-        scope.reservation, scope.tasks_file_id, approval.history_file_id, writer=False,
-        static_file_id=approval.static_file_id,
+        first.scope.reservation, first.scope.tasks_file_id, first.history_file_id, writer=False,
+        static_file_id=first.static_file_id,
     ) as (site, _, _held, _history):
         _require_history_schema(site)
-        return _admit_under_held_pins(site, scope.approved_request, approved_address=approval.approved_address)
+        return _admit_many_under_held_pins(
+            site, tuple((request, approval.approved_address) for request, approval in zip(requests, approvals)),
+        )
 
 
 def abandon_persistent_quick_ping_preparation(

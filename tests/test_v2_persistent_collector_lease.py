@@ -265,6 +265,51 @@ def test_prepares_exact_existing_site_without_raw_or_launch_and_never_duplicates
     assert not exclusive
 
 
+def test_quick_ping_batch_admission_is_atomic_and_keeps_each_approved_target(prepared_admission):
+    facts, first, tasks, _opened, exclusive = prepared_admission
+    scope = first.scope
+    requests = (
+        collector.QuickPingAdmission(8, 48, 7, 2, 11, 21, "PRIMARY"),
+        collector.QuickPingAdmission(8, 49, 7, 2, 11, 22, "BACKUP"),
+    )
+    approvals = tuple(
+        facts.TrustedQuickPingPreparationApproval(
+            replace(scope, approved_request=request), first.static_file_id, first.history_file_id, address,
+        )
+        for request, address in zip(requests, ("192.0.2.1", "192.0.2.2"))
+    )
+
+    admitted = facts.prepare_persistent_quick_ping_batch(approvals)
+
+    assert tuple(item.admission_id for item in admitted) == (48, 49)
+    assert tuple(item.task_id for item in admitted) == (1, 2)
+    with sqlite3.connect(tasks) as db:
+        assert db.execute("SELECT state FROM tasks ORDER BY task_id").fetchall() == [("ADMITTED",), ("ADMITTED",)]
+        assert db.execute("SELECT admission_id, device_id, address_id, role FROM quick_ping_admissions ORDER BY admission_id").fetchall() == [
+            (48, 11, 21, "PRIMARY"), (49, 11, 22, "BACKUP"),
+        ]
+    db.close()
+    assert not exclusive
+
+
+def test_quick_ping_batch_admission_rejects_consumed_member_without_partial_write(prepared_admission):
+    facts, first, tasks, _opened, exclusive = prepared_admission
+    facts.prepare_persistent_quick_ping(first)
+    request = collector.QuickPingAdmission(8, 48, 7, 2, 11, 21, "PRIMARY")
+    unconsumed = facts.TrustedQuickPingPreparationApproval(
+        replace(first.scope, approved_request=request), first.static_file_id, first.history_file_id, "192.0.2.1",
+    )
+
+    with pytest.raises(ValueError, match="already consumed"):
+        facts.prepare_persistent_quick_ping_batch((first, unconsumed))
+
+    with sqlite3.connect(tasks) as db:
+        assert db.execute("SELECT state FROM tasks ORDER BY task_id").fetchall() == [("ADMITTED",)]
+        assert db.execute("SELECT admission_id FROM quick_ping_admissions").fetchall() == [(47,)]
+    db.close()
+    assert not exclusive
+
+
 @pytest.mark.parametrize("drift", ["static-file", "history-file", "history-schema", "address", "new-generation"])
 def test_preparation_denies_replaced_or_changed_authority_before_any_write(prepared_admission, drift):
     facts, approval, tasks, _opened, exclusive = prepared_admission
