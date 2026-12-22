@@ -1,11 +1,12 @@
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
 import type { IntegerSyslogHistoryFact, IntegerSyslogHistoryPage, IntegerSyslogHistoryScope, IntegerSyslogHistoryScopeDiscovery } from '../../api/v2IntegerSyslog'
 
-export type NativeWmeshEventType = 'MESH_ACTIVELINK_SWITCH' | 'MESH_LINKUP' | 'MESH_LINKDOWN' | 'IFNET_PHY_UPDOWN' | 'MR_LOG'
+export type NativeWmeshEventType = 'WMESH_ALL' | 'MESH_ACTIVELINK_SWITCH' | 'MESH_LINKUP' | 'MESH_LINKDOWN' | 'IFNET_PHY_UPDOWN' | 'MR_LOG'
+export type NativeWmeshMacField = 'PEER' | 'RADIO'
 export interface NativeWmeshBinding { siteId: string; launchId: string }
 export interface NativeWmeshSelection {
   deviceId: string; addressId: string; address: string; role: 'PRIMARY' | 'BACKUP'
-  startTime: string; endTime: string; eventType?: NativeWmeshEventType; keyword?: string
+  startTime: string; endTime: string; eventType?: NativeWmeshEventType; keyword?: string; mac?: string; macField?: NativeWmeshMacField
 }
 
 export function isWireId(value: unknown): value is IntegerWireId {
@@ -16,6 +17,20 @@ export function isWireId(value: unknown): value is IntegerWireId {
 export function validWmeshWindow(startTime: string, endTime: string): boolean {
   const span = Date.parse(endTime) - Date.parse(startTime)
   return Number.isFinite(span) && span > 0 && span <= 86_400_000
+}
+
+const WMESH_TYPES = ['MESH_ACTIVELINK_SWITCH', 'MESH_LINKUP', 'MESH_LINKDOWN'] as const
+
+export function isWmeshLinkQuery(eventType: string): boolean {
+  return eventType === 'WMESH_ALL' || (WMESH_TYPES as readonly string[]).includes(eventType)
+}
+
+/** Only complete explicit MACs can be compared; no prefix or AP/vehicle inference. */
+export function nativeWmeshMac(value: unknown): string | null {
+  if (typeof value !== 'string') return null
+  const mac = value.trim()
+  if (!/^(?:[0-9a-f]{12}|(?:[0-9a-f]{2}:){5}[0-9a-f]{2}|(?:[0-9a-f]{2}-){5}[0-9a-f]{2}|(?:[0-9a-f]{4}-){2}[0-9a-f]{4}|(?:[0-9a-f]{4}\.){2}[0-9a-f]{4})$/i.test(mac)) return null
+  return mac.replace(/[-:.]/g, '').toLowerCase()
 }
 
 export function approvedWmeshScope(binding: NativeWmeshBinding, value: IntegerSyslogHistoryScopeDiscovery): IntegerSyslogHistoryScope {
@@ -41,9 +56,15 @@ export function selectNativeWmeshHistory(binding: NativeWmeshBinding, expected: 
     throw new Error('Syslog 历史来源、范围或分页证据不一致，未显示结果。')
   }
   const eventType = selection.eventType ?? 'MESH_ACTIVELINK_SWITCH'
-  if (!['MESH_ACTIVELINK_SWITCH', 'MESH_LINKUP', 'MESH_LINKDOWN', 'IFNET_PHY_UPDOWN', 'MR_LOG'].includes(eventType)) throw new Error('不支持的 MR 日志或 WMESH 事件类型。')
+  if (!['WMESH_ALL', ...WMESH_TYPES, 'IFNET_PHY_UPDOWN', 'MR_LOG'].includes(eventType)) throw new Error('不支持的 MR 日志或 WMESH 事件类型。')
   const keyword = selection.keyword?.trim().toLowerCase() ?? ''
   if (keyword.length > 256) throw new Error('日志搜索词不能超过 256 个字符。')
+  const macText = selection.mac?.trim() ?? ''
+  const mac = macText ? nativeWmeshMac(macText) : null
+  const macField = selection.macField ?? 'PEER'
+  if (macText && (!mac || !isWmeshLinkQuery(eventType) || !['PEER', 'RADIO'].includes(macField))) {
+    throw new Error('请选择 WMESH 链路事件，并输入完整 Peer 或 radio MAC。')
+  }
   const from = BigInt(Date.parse(selection.startTime)) * 1_000_000n
   const until = BigInt(Date.parse(selection.endTime)) * 1_000_000n
   let previous = 0n
@@ -54,15 +75,25 @@ export function selectNativeWmeshHistory(binding: NativeWmeshBinding, expected: 
     }
     previous = BigInt(row.sequence)
     const received = BigInt(row.received_ns)
+    const radio = row.radio_event
+    const matchesType = eventType === 'MR_LOG' || (eventType === 'WMESH_ALL'
+      ? radio?.family === 'WMESH' && (WMESH_TYPES as readonly string[]).includes(radio.event_type ?? '')
+      : radio?.family === (eventType === 'IFNET_PHY_UPDOWN' ? 'IFNET' : 'WMESH') && radio.event_type === eventType)
+    const knownMacs = radio && (radio.state === 'PARSED' || radio.state === 'PARTIAL')
+      ? (macField === 'RADIO' ? [radio.previous_peer_radio_mac, radio.peer_radio_mac] : [radio.previous_peer_mac, radio.peer_mac]) : []
+    const matchesMac = !mac || knownMacs.some(value => nativeWmeshMac(value) === mac)
     // Role comes only from the selected Catalog address. Do not assign a role
     // to an unmapped/ambiguous or different-address fact from its IP alone.
     if (received >= from && received < until && row.mapping_state === 'MAPPED'
         && isWireId(row.device_id) && String(row.device_id) === selection.deviceId
         && isWireId(row.address_id) && String(row.address_id) === selection.addressId && row.source_ip === selection.address
-        && (eventType === 'MR_LOG' || (row.radio_event?.family === (eventType === 'IFNET_PHY_UPDOWN' ? 'IFNET' : 'WMESH') && row.radio_event.event_type === eventType))
+        && matchesType && matchesMac
         && (!keyword || (typeof row.message === 'string' && row.message.toLowerCase().includes(keyword)))) selected.push(row)
   }
-  return selected
+  // Sequence validates the approved capture order; display in actual receive
+  // clock order. Equal timestamps retain capture order, not a causal claim.
+  return selected.sort((a, b) => BigInt(a.received_ns) < BigInt(b.received_ns) ? -1
+    : BigInt(a.received_ns) > BigInt(b.received_ns) ? 1 : 0)
 }
 
 export function wmeshReceivedTime(value: string): string {
