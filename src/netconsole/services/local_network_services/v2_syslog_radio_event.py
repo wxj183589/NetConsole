@@ -21,6 +21,13 @@ class SyslogRadioEvent:
     reason_code: str | None = None
     switch_reason_code: int | None = None
     old_active_link_missing: bool | None = None
+    peer_radio_mac: str | None = None
+    previous_peer_radio_mac: str | None = None
+    reported_peer_quantity: int | None = None
+    reported_link_quantity: int | None = None
+    reported_peer_radio_mode: int | None = None
+    reason_raw: str | None = None
+    interface_type: str | None = None
 
 
 def classify_verified_syslog_radio_event(payload: bytes, *, parsed: bool) -> SyslogRadioEvent:
@@ -51,6 +58,10 @@ def classify_verified_syslog_radio_event(payload: bytes, *, parsed: bool) -> Sys
         number = details.get(key)
         if number is not None and (type(number) is not int or not -(1 << 31) <= number < (1 << 31)):
             return SyslogRadioEvent("MALFORMED", family, event_type)
+    for key in ("peer_quantity", "link_quantity", "peer_radio_mode"):
+        number = details.get(key)
+        if number is not None and (type(number) is not int or not 0 <= number < (1 << 31)):
+            return SyslogRadioEvent("MALFORMED", family, event_type)
     state = "PARSED"
     if (
         details.get("legacy_compact_format")
@@ -66,4 +77,13 @@ def classify_verified_syslog_radio_event(payload: bytes, *, parsed: bool) -> Sys
         details.get("mesh_interface", details.get("interface_name")),
         details.get("physical_state"), details.get("reason_code"), details.get("switch_reason_code"),
         details.get("old_active_link_missing"),
+        # The source reports two different MACs in each switch endpoint;
+        # preserve both instead of substituting one for an AP identity.
+        peer_radio_mac=details.get("new_peer_radio_mac") or None,
+        previous_peer_radio_mac=details.get("old_peer_radio_mac") or None,
+        reported_peer_quantity=details.get("peer_quantity"),
+        reported_link_quantity=details.get("link_quantity"),
+        reported_peer_radio_mode=details.get("peer_radio_mode"),
+        reason_raw=details.get("reason_raw") or None,
+        interface_type=details.get("interface_type"),
     )

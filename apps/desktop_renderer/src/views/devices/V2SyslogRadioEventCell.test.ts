@@ -85,3 +85,20 @@ it('marks missing classification separately rather than claiming an unsupported 
   expect(wrapper.text()).not.toContain('已解析')
   wrapper.unmount()
 })
+
+
+it('shows exact reported radio MACs and quantities without treating them as live statistics', () => {
+  const wrapper = mount(Cell, { props: { event: {
+    ...blank, state: 'PARSED', family: 'WMESH', event_type: 'MESH_ACTIVELINK_SWITCH',
+    peer_mac: '0200-0000-0002', previous_peer_mac: '0200-0000-0001',
+    peer_radio_mac: '0200-0000-00b1', previous_peer_radio_mac: '0200-0000-00a1',
+    reported_peer_quantity: 13, reported_link_quantity: 0,
+  } } })
+  expect(wrapper.text()).toContain('切出端 radio MAC（报告）')
+  expect(wrapper.text()).toContain('0200-0000-00a1')
+  expect(wrapper.text()).toContain('0200-0000-00b1')
+  expect(wrapper.text()).toContain('Peer 数量（日志报告）')
+  expect(wrapper.findAll('dd').map(item => item.text())).toEqual(['0200-0000-0001', '0200-0000-0002', '0200-0000-00a1', '0200-0000-00b1', '13', '0'])
+  expect(wrapper.text()).not.toContain('当前在线')
+  wrapper.unmount()
+})

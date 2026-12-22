@@ -46,7 +46,7 @@ const nativeRows = ref<IntegerSyslogHistoryFact[] | null>(null)
 const eventType = ref<NativeWmeshEventType>('MESH_ACTIVELINK_SWITCH')
 const nativeKeyword = ref('')
 const eventLabels: Record<NativeWmeshEventType, string> = {
-  MESH_ACTIVELINK_SWITCH: '主链路切换', MESH_LINKUP: '链路建立', MESH_LINKDOWN: '链路断开', MR_LOG: 'MR 日志内容',
+  MESH_ACTIVELINK_SWITCH: '主链路切换', MESH_LINKUP: '链路建立', MESH_LINKDOWN: '链路断开', MR_LOG: 'MR 日志内容', IFNET_PHY_UPDOWN: '接口物理状态变化',
 }
 const nativeCatalogLoading = ref(false)
 const nativeError = ref('')
@@ -197,7 +197,7 @@ async function readSwitches() {
 
 <template>
   <section aria-label="归档 WMESH 切换证据">
-    <h3>{{ nativeMode && eventType === 'MR_LOG' ? 'MR 日志证据' : 'WMESH ' + (nativeMode ? eventLabels[eventType] : '主链路切换') + '证据' }}</h3>
+    <h3>{{ nativeMode && eventType === 'MR_LOG' ? 'MR 日志证据' : nativeMode && eventType === 'IFNET_PHY_UPDOWN' ? 'MR 接口物理状态证据' : 'WMESH ' + (nativeMode ? eventLabels[eventType] : '主链路切换') + '证据' }}</h3>
     <template v-if="nativeMode">
       <p>按已验证的原生 Syslog 历史片段、接收时间及 MR 管理地址读取日志内容与 WMESH 链路事件。日志内容源于已验证 Raw 的历史事实，不代表完整原始报文字节；无线事件未解析时仍可查阅日志内容，不推断方向、连接时长或丢包因果。</p>
       <el-radio-group v-if="nativeScope" v-model="eventType" aria-label="WMESH 事件类型">
@@ -214,7 +214,7 @@ async function readSwitches() {
           <el-option v-for="row in nativeAddresses" :key="String(row.address_id)" :value="String(row.address_id)" :label="`${row.role === 'PRIMARY' ? '主用' : '备用'} · ${row.address}`" />
         </el-select>
         <el-input v-model="nativeKeyword" clearable :maxlength="256" aria-label="日志内容搜索" placeholder="日志关键字（可选）" @keydown.enter.prevent="readNativeSwitches" />
-        <button type="button" :disabled="!nativeSelection || loading || nativeCatalogLoading" @click="readNativeSwitches">读取可视窗口的 {{ eventType === 'MR_LOG' ? 'MR 日志内容' : 'WMESH ' + eventLabels[eventType] }}</button>
+        <button type="button" :disabled="!nativeSelection || loading || nativeCatalogLoading" @click="readNativeSwitches">读取可视窗口的 {{ eventType === 'MR_LOG' || eventType === 'IFNET_PHY_UPDOWN' ? eventLabels[eventType] : 'WMESH ' + eventLabels[eventType] }}</button>
       </div>
       <p v-else>当前局点尚未就绪，未读取数据。</p>
       <p v-if="nativeScope && !validWmeshWindow(startTime, endTime)">请选择 24 小时以内的有效接收时间窗口。</p>
