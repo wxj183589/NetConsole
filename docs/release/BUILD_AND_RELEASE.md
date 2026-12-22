@@ -6,6 +6,25 @@ NetConsole v1.5.22 的正式桌面产品只有 Electron + Vue + Python Backend�
 
 当前正式输出仅为 Full Installer 与 Full Portable。旧 Customer 构建、客户版密码、运行时解锁和功能矩阵编辑不再属于当前发布入口；历史配置、脚本和报告只在确认依赖后保留兼容/事实记录。正式包只接受 `full/full` Feature Profile，开发中、隐藏和 internal-only 能力仍由 Feature Registry/Feature Gate 保护。
 
+## NetConsole V2 R1 Windows 产品包
+
+V2 产品包使用独立的 `com.loveok.netconsole.v2` App ID、锁定的 Electron 版本和
+`NetConsoleV2` 可执行文件名。当前正式 Windows target 只提供 x64 Portable 与 x64
+NSIS；既有 `package:v2-product` 仍用于不安装的 unpacked 目录验证：
+
+```powershell
+cd apps/desktop_electron
+pnpm package:v2-product
+pnpm package:v2-product:portable
+pnpm package:v2-product:nsis
+```
+
+Portable 与 NSIS 命令都从同一个 V2 product bundle 生成，并分别传入
+`--win portable` 或 `--win nsis`。V2 NSIS 使用 per-user 配置，不引用旧 V1 的
+`build/installer-data-root.nsh`，不会发布旧的 HKLM `DataRoot` 配置；产品仍使用自身
+固定的 V2 operator authority，启动失败时不回退到旧运行时。当前 R1 允许未签名构建，
+不要求证书；这些命令只定义官方构建目标，不替代 Windows 安装、卸载和真实设备验收。
+
 安装包升级和卸载不得删除 Electron `userData/bootstrap.json` 或用户选择的数据根。electron-builder 的既有 NSIS 安装器必须分别显示程序安装目录与数据存放目录；数据根在完成路径、磁盘、可写/重命名、SQLite 锁与空间校验后，由打包 Backend 在空根或含无冲突普通文件的目录中原子初始化标准结构与 `storage-manifest.json`，或验证已有 manifest 兼容性，最后才写入 `HKLM\Software\NetConsole\DataRoot`。初始化/兼容性校验失败不得发布指针，也不得覆盖已有 manifest 或普通文件。发布 smoke 在唯一 `<repository-parent>\test-data\NetConsole\<run-id>` 中以 `RuntimeMode.TEST` 运行并自动清理，绝不读取机器级指针或真实数据根；同时确认仓库根没有生成 `data/` 或新的 `.local/` 运行数据。
 
 安装器的数据流程固定为三态：`REUSE_EXISTING_DATA` 沿用并严格验证已有根，不生成空局点；`FRESH_CLEAN_INSTALL` 忽略旧 DataRoot、旧 `application.json/app.json`、Electron bootstrap 和旧局点，只在新目标不存在已知 NetConsole 结构时初始化新的 manifest、installation_id、空 demo 局点、SiteRegistry、application.json 和 devices.db；`MIGRATE_EXISTING_DATA` 只有在用户明确选择时才调用受控 DataRoot Migration。用户仅改变路径不会隐式触发迁移；有效旧根不能被清洁安装覆盖，未知 NetConsole 结构 fail-closed，普通非 NetConsole 文件保留。
