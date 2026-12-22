@@ -128,3 +128,16 @@ it('keeps the trusted persistent scope distinct and rejects a mixed TEST binding
   await expect(createElectronAdapter(bridge({ ...runtime, integerTest: runtime.integerPersistentReadOnly }))
     .getRuntimeConfig()).rejects.toThrow()
 })
+
+it('preserves only exact approved V2 native collection scopes', async () => {
+  const runtime = {
+    apiBaseUrl: 'http://127.0.0.1:43123',
+    apiToken: 'electron-test-token-abcdefghijklmnopqrstuvwxyz',
+    integerPersistentReadOnly: { siteId: '9007199254740993', launchId: '9'.repeat(32) },
+    v2NativeCollectionScopes: [{ operation: 'fit-ap' as const, deviceId: '41', addressId: '43' }],
+  }
+  await expect(createElectronAdapter(bridge(runtime)).getRuntimeConfig()).resolves.toEqual(runtime)
+  await expect(createElectronAdapter(bridge({ ...runtime, v2NativeCollectionScopes: [{
+    operation: 'fit-ap' as const, deviceId: '0', addressId: '43',
+  }] })).getRuntimeConfig()).rejects.toThrow()
+})

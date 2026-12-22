@@ -12,6 +12,8 @@ const mocks = vi.hoisted(() => ({
   openExternalUrl: vi.fn(),
   hostType: 'electron',
   nativeBinding: undefined as undefined | { siteId: string; launchId: string },
+  nativeCollectionScopes: [] as Array<{ operation: 'fit-ap' | 'switch-lldp'; deviceId: string; addressId: string }>,
+  requestNativeCollection: vi.fn(),
   listInventory: vi.fn(),
   getInventoryDetail: vi.fn(),
   getNativeOptical: vi.fn(),
@@ -35,9 +37,13 @@ vi.mock('vue-router', () => ({
   useRouter: () => ({ push: mocks.routerPush }),
 }))
 vi.mock('../../platform/runtime', () => ({
-  getRuntimeConfig: () => ({ hostType: mocks.hostType, integerPersistentReadOnly: mocks.nativeBinding }),
+  getRuntimeConfig: () => ({ hostType: mocks.hostType, integerPersistentReadOnly: mocks.nativeBinding, v2NativeCollectionScopes: mocks.nativeCollectionScopes }),
   onPlatformRuntimeStatusChanged: () => () => undefined,
   getPlatformAdapter: () => ({ openExternalUrl: mocks.openExternalUrl, writeClipboardText: mocks.nativeClipboard }),
+}))
+vi.mock('../../platform/v2NativeCollection', () => ({
+  canRequestV2NativeCollection: (operation: string, deviceId: string, addressId: string) => mocks.nativeCollectionScopes.some(scope => scope.operation === operation && scope.deviceId === deviceId && scope.addressId === addressId),
+  requestV2NativeCollection: mocks.requestNativeCollection,
 }))
 vi.mock('../../api/v2IntegerCatalog', async (importOriginal) => ({ ...await importOriginal<typeof import('../../api/v2IntegerCatalog')>(), listIntegerCatalogOrganizations: mocks.listNativeOrgs }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: mocks.getNativeOptical }))
@@ -427,6 +433,8 @@ describe('AC Management optical detail behavior', () => {
     mocks.openExternalUrl.mockReset()
     mocks.hostType = 'electron'
     mocks.nativeBinding = undefined
+    mocks.nativeCollectionScopes = []
+    mocks.requestNativeCollection.mockReset()
     setSiteContextMode('legacy')
     clearSiteContext()
     mocks.createActionPlan.mockReset()
@@ -604,6 +612,8 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
   const empty = { items: [], next_cursor: null, has_more: false }
   const wired = { site_id: scope.siteId, launch_id: scope.launchId }
   mocks.nativeBinding = scope
+  mocks.nativeCollectionScopes = [{ operation: 'fit-ap', deviceId: ap.device_id, addressId: '2' }]
+  mocks.requestNativeCollection.mockReset().mockResolvedValue({ status: 'observed' })
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId, display_name: 'TEST 局点' })
   mocks.listInventory.mockReset().mockResolvedValue({ ...wired, items: [ac], next_cursor: null, has_more: false })
@@ -649,6 +659,14 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     expect(wrapper.text()).toContain('所属 AC：TEST AC')
     expect(wrapper.text()).toContain('备用 · 192.0.2.3')
     expect(wrapper.text()).toContain('在线状态：未知')
+    await findButton('采集当前光衰').trigger('click')
+    await flushPromises()
+    expect(mocks.requestNativeCollection).toHaveBeenCalledWith({ operation: 'fit-ap', deviceId: ap.device_id, addressId: '2' })
+    expect(mocks.getNativeOptical).toHaveBeenCalledWith(
+      expect.objectContaining({ ...scope, fitApId: ap.device_id, addressId: 2 }),
+      expect.objectContaining({ signal: expect.anything() }),
+    )
+    mocks.getNativeOptical.mockReset().mockResolvedValue({ ...wired, fit_ap_id: ap.device_id, address_id: 2, next_cursor: null, items: [observed] })
     // Read only the selected AP's existing trackside fact through its exact
     // keyset predecessor; same-name neighbors cannot become this AP.
     const association = {

@@ -1,9 +1,11 @@
 import { contextBridge, ipcRenderer } from 'electron'
 import type { IpcRendererEvent } from 'electron'
-import { DESKTOP_IPC, type BackendStatus } from '../shared/bridge'
+import { DESKTOP_IPC, type BackendStatus, type V2NativeCollectionRequest } from '../shared/bridge'
 
 contextBridge.exposeInMainWorld('netconsoleDesktop', Object.freeze({
   getRuntimeConfig: () => ipcRenderer.invoke('netconsole:v2-catalog:runtime'),
+  requestV2NativeCollection: (request: V2NativeCollectionRequest) =>
+    ipcRenderer.invoke('netconsole:v2-catalog:native-collection', request),
   getAppInfo: () => ipcRenderer.invoke(DESKTOP_IPC.getAppInfo),
   getBackendStatus: () => ipcRenderer.invoke(DESKTOP_IPC.getBackendStatus),
   getWorkspaceWindowState: () => ipcRenderer.invoke(DESKTOP_IPC.getWorkspaceWindowState),

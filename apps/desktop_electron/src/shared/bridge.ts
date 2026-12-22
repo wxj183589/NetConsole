@@ -14,9 +14,28 @@ export interface BackendStatus {
 
 export interface DesktopRuntimeConfig {
   readonly integerPersistentReadOnly?: { readonly siteId: string; readonly launchId: string }
+  readonly v2NativeCollectionScopes?: readonly V2NativeCollectionScope[]
   apiBaseUrl: string
   apiToken: string
   integerTest?: { siteId: string; launchId: string }
+}
+
+export type V2NativeCollectionOperation = 'fit-ap' | 'switch-lldp'
+
+export interface V2NativeCollectionScope {
+  readonly operation: V2NativeCollectionOperation
+  readonly deviceId: string
+  readonly addressId: string
+}
+
+export interface V2NativeCollectionRequest {
+  readonly operation: V2NativeCollectionOperation
+  readonly deviceId: string
+  readonly addressId: string
+}
+
+export interface V2NativeCollectionResult {
+  readonly status: 'observed' | 'raw_only' | 'failed' | 'unconfirmed'
 }
 
 export interface FileFilter {
@@ -473,6 +492,7 @@ export interface NetConsoleDesktopBridge {
   getAppInfo(): Promise<AppInfo>
   getBackendStatus(): Promise<BackendStatus>
   getRuntimeConfig(): Promise<DesktopRuntimeConfig>
+  requestV2NativeCollection?(request: V2NativeCollectionRequest): Promise<V2NativeCollectionResult>
   getUiPreference?(key: UiPreferenceKey): Promise<unknown | null>
   setUiPreference?(key: UiPreferenceKey, value: unknown | null): Promise<void>
   openTaskWindow(context?: TaskWindowContext): Promise<NativeActionResult>

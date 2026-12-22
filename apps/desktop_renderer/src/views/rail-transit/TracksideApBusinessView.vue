@@ -34,6 +34,7 @@ import { useUserSelectedExport } from '../../composables/useUserSelectedExport'
 import { useExternalTerminalLauncher } from '../../composables/useExternalTerminalLauncher'
 import { useDeviceConsoleTab } from '../../composables/useDeviceConsoleTab'
 import { getPlatformAdapter, getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
+import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 import { activeSiteContext, siteContextMode, siteContextState } from '../../stores/siteContext'
 import { getIntegerCatalogDevice, listIntegerCatalogOrganizations } from '../../api/v2IntegerCatalog'
 import type { IntegerCatalogDeviceDetail, IntegerCatalogOrganization } from '../../api/v2IntegerCatalog'
@@ -273,6 +274,8 @@ const nativeOpticalError = ref('')
 const nativeLldpPage = ref<SwitchLldpPage>()
 const nativeLldpLoading = ref(false)
 const nativeLldpError = ref('')
+const nativeCollectionBusy = ref(false)
+const nativeCollectionError = ref('')
 const nativeLldpOpened = ref(false)
 const nativeNeighborDetail = ref<{ name: string; address: string; role: 'PRIMARY' | 'BACKUP' }>()
 const nativeNeighborBusy = ref(false)
@@ -490,6 +493,52 @@ async function loadNativeOptical(after?: string): Promise<void> {
       nativeOpticalController = undefined
       nativeOpticalLoading.value = false
     }
+  }
+}
+async function collectNativeFitApOptical(): Promise<void> {
+  const row = nativeDetailRow.value
+  const addressId = nativeOpticalAddress.value
+  if (!row || !addressId) return
+  const deviceId = String(row.fit_ap_id)
+  if (!canRequestV2NativeCollection('fit-ap', deviceId, addressId)) {
+    nativeCollectionError.value = '当前 AP/地址不在已批准的一次采集范围内。'
+    return
+  }
+  nativeCollectionBusy.value = true
+  nativeCollectionError.value = ''
+  try {
+    const result = await requestV2NativeCollection({ operation: 'fit-ap', deviceId, addressId })
+    if (result.status === 'observed') ElMessage.success('AP 光衰已采集并发布到 V2 当前事实；原始数据已保存。')
+    else if (result.status === 'raw_only') ElMessage.warning('AP 光衰原始数据已保存，但当前事实尚未发布。')
+    else throw new Error(result.status === 'unconfirmed' ? '采集结果尚未确认，请勿重复操作。' : 'AP 光衰采集失败，未发布当前事实。')
+    await loadNativeOptical()
+  } catch (cause) {
+    nativeCollectionError.value = cause instanceof Error ? cause.message : 'AP 光衰采集失败。'
+  } finally {
+    nativeCollectionBusy.value = false
+  }
+}
+async function collectNativeSwitchLldp(): Promise<void> {
+  const row = nativeDetailRow.value
+  if (!row || row.switch_device_id == null || row.switch_address_id == null) return
+  const deviceId = String(row.switch_device_id)
+  const addressId = String(row.switch_address_id)
+  if (!canRequestV2NativeCollection('switch-lldp', deviceId, addressId)) {
+    nativeCollectionError.value = '当前交换机/地址不在已批准的一次采集范围内。'
+    return
+  }
+  nativeCollectionBusy.value = true
+  nativeCollectionError.value = ''
+  try {
+    const result = await requestV2NativeCollection({ operation: 'switch-lldp', deviceId, addressId })
+    if (result.status === 'observed') ElMessage.success('交换机 LLDP 已采集并发布到 V2 当前事实；原始数据已保存。')
+    else if (result.status === 'raw_only') ElMessage.warning('交换机 LLDP 原始数据已保存，但当前事实尚未发布。')
+    else throw new Error(result.status === 'unconfirmed' ? '采集结果尚未确认，请勿重复操作。' : '交换机 LLDP 采集失败，未发布当前事实。')
+    await loadNativeLldp()
+  } catch (cause) {
+    nativeCollectionError.value = cause instanceof Error ? cause.message : '交换机 LLDP 采集失败。'
+  } finally {
+    nativeCollectionBusy.value = false
   }
 }
 async function readNativeDetail(preferredAddress = ''): Promise<void> {
@@ -1982,7 +2031,7 @@ onBeforeUnmount(() => {
     </header>
     <section class="scope-summary">
       <span>包含已登记 FIT-AP 及已验证事实，不要求区间规划。</span>
-      <span>使用应用菜单「轨旁 AP」「交换机」进行已批准的单任务采集，Excel 导出使用「文件」菜单。返回后读取实际发布的数据；全站批量更新、工程编辑、在线统计和 WPS 同步仍不可用。</span>
+      <span>在 AP 详情页对已批准目标执行单任务采集，Excel 导出使用「文件」菜单。返回后读取实际发布的数据；全站批量更新、工程编辑、在线统计和 WPS 同步仍不可用。</span>
     </section>
     <section class="kpi-strip" data-testid="native-trackside-inventory-summary">
       <div class="kpi-primary">
@@ -2043,6 +2092,7 @@ onBeforeUnmount(() => {
         <p v-if="nativeDetailRow.association_state === 'reported_ip_match'">已验证 LLDP 关联：{{ nativeDetailRow.device_name }} / {{ nativeDetailRow.interface_name }} · MAC {{ nativeDetailRow.ap_mac || '未知' }}</p>
         <p v-else>没有可确认的当前 LLDP 关联，不推断设备离线。</p>
         <el-button v-if="nativeDetailRow.switch_address_id != null" :disabled="nativeLldpLoading" @click="loadNativeLldp()">查看交换机 LLDP</el-button>
+        <el-button v-if="nativeDetailRow.switch_device_id != null && nativeDetailRow.switch_address_id != null && canRequestV2NativeCollection('switch-lldp', String(nativeDetailRow.switch_device_id), String(nativeDetailRow.switch_address_id))" type="primary" :loading="nativeCollectionBusy" :disabled="nativeCollectionBusy" @click="collectNativeSwitchLldp">采集当前 LLDP</el-button>
         <p v-else-if="nativeDetailRow.association_state === 'reported_ip_match'">有已验证关联，但未确认唯一观测地址，不能打开交换机邻居。</p>
         <el-alert v-if="nativeLldpError" :title="nativeLldpError" type="warning" :closable="false" />
         <template v-if="nativeLldpPage">
@@ -2079,10 +2129,12 @@ onBeforeUnmount(() => {
               <el-option v-for="address in nativeOpticalAddresses" :key="String(address.address_id)" :value="String(address.address_id)" :label="`${address.role === 'PRIMARY' ? '主管理' : '备用'} · ${address.address}`" />
             </el-select>
             <el-button :disabled="!nativeOpticalAddress || nativeOpticalLoading || nativeDetail.controller_id === null" @click="loadNativeOptical()">刷新光衰</el-button>
+            <el-button v-if="nativeOpticalAddress && canRequestV2NativeCollection('fit-ap', String(nativeDetailRow.fit_ap_id), nativeOpticalAddress)" type="primary" :loading="nativeCollectionBusy" :disabled="nativeCollectionBusy" @click="collectNativeFitApOptical">采集当前光衰</el-button>
             <span v-if="nativeDetail.addresses.has_more">当前仅显示首批管理地址。</span>
           </div>
           <p v-if="!nativeOpticalAddresses.length">没有可用管理地址。</p>
           <el-alert v-if="nativeOpticalError" :title="nativeOpticalError" type="warning" :closable="false" />
+          <el-alert v-if="nativeCollectionError" :title="nativeCollectionError" type="warning" :closable="false" />
           <p v-if="nativeOpticalLoading">正在读取已保存的当前光衰…</p>
           <NcDataTable v-if="nativeOpticalPage" table-id="trackside-native-ap-optical" route-key="/rail-transit/trackside-ap-business" :data="nativeOpticalPage.items" :columns="nativeOpticalColumns" :row-key="nativeOpticalRowKey" :show-column-settings="false" :height="240" empty-text="本页无已验证的当前光衰记录" />
           <div v-if="nativeOpticalPage" class="actions">

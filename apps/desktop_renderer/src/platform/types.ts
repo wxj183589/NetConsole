@@ -8,6 +8,8 @@ import type {
   ClipboardReadResult,
   DesktopRuntimeConfig,
   NativeActionResult,
+  V2NativeCollectionRequest,
+  V2NativeCollectionResult,
   SelectDirectoryResult,
   SelectFileOptions,
   SelectFileResult,
@@ -28,6 +30,7 @@ export interface PlatformAdapter {
   getAppInfo(): Promise<AppInfo>
   getBackendStatus(): Promise<BackendStatus>
   getRuntimeConfig(): Promise<DesktopRuntimeConfig>
+  requestV2NativeCollection?(request: V2NativeCollectionRequest): Promise<V2NativeCollectionResult>
   selectFile(options?: SelectFileOptions): Promise<SelectFileResult>
   selectDirectory(): Promise<SelectDirectoryResult>
   selectSettingsTool(toolId: SettingsToolId): Promise<SettingsPathResult>

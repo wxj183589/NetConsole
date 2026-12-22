@@ -19,6 +19,7 @@ import {
 import type { AcFitApResourceExportScope } from '../../api/acWebParity'
 import { isFeatureEnabled } from '../../features'
 import { downloadBackendResource, getPlatformAdapter, getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
+import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 import { activeSiteContext, siteContextMode, siteContextState } from '../../stores/siteContext'
 import { getFitApOpticalPage } from '../../api/v2FitApOptical'
 import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
@@ -190,6 +191,8 @@ const nativeOpticalPage = ref<FitApOpticalPage>()
 const nativeOpticalAddress = ref<IntegerWireId>()
 const nativeOpticalBusy = ref(false)
 const nativeOpticalError = ref('')
+const nativeCollectionBusy = ref(false)
+const nativeCollectionError = ref('')
 let nativeOpticalRequest: AbortController | undefined
 const nativeSwitchAssociation = ref<TracksideApBusinessRow>()
 const nativeSwitchAssociationBusy = ref(false)
@@ -273,6 +276,29 @@ function nativeId(value: IntegerWireId): string {
   const id = String(value)
   if ((typeof value === 'number' && !Number.isSafeInteger(value)) || !validIntegerId(id)) throw new Error('资源身份无效')
   return id
+}
+async function collectNativeFitApOptical(addressId: IntegerWireId): Promise<void> {
+  const detail = nativeApDetail.value
+  if (!detail) return
+  const deviceId = nativeId(detail.device.device_id)
+  const targetAddressId = nativeId(addressId)
+  if (!canRequestV2NativeCollection('fit-ap', deviceId, targetAddressId)) {
+    nativeCollectionError.value = '当前 AP/地址不在已批准的一次采集范围内。'
+    return
+  }
+  nativeCollectionBusy.value = true
+  nativeCollectionError.value = ''
+  try {
+    const result = await requestV2NativeCollection({ operation: 'fit-ap', deviceId, addressId: targetAddressId })
+    if (result.status === 'observed') ElMessage.success('AP 光衰已采集并发布到 V2 当前事实；原始数据已保存。')
+    else if (result.status === 'raw_only') ElMessage.warning('AP 光衰原始数据已保存，但当前事实尚未发布。')
+    else throw new Error(result.status === 'unconfirmed' ? '采集结果尚未确认，请勿重复操作。' : 'AP 光衰采集失败，未发布当前事实。')
+    await readNativeOptical(addressId)
+  } catch (cause) {
+    nativeCollectionError.value = cause instanceof Error ? cause.message : 'AP 光衰采集失败。'
+  } finally {
+    nativeCollectionBusy.value = false
+  }
 }
 function nativePageValid(page: { items: IntegerCatalogDevice[]; has_more: boolean; next_cursor: IntegerWireId | null }, kind: string, after?: IntegerWireId): boolean {
   let previous = BigInt(after === undefined ? '0' : nativeId(after))
@@ -1327,7 +1353,7 @@ function formatBytes(value: number): string {
           </el-select>
           <el-button :disabled="!nativeController || nativeApBusy" @click="queryNativeAps">应用筛选</el-button>
           <small v-if="nativeOrgIncomplete">部分组织可能尚未加载。</small>
-          <span>FIT-AP 资源 · 仅登记关联，不代表在线率。分组、Radio、在线统计及现场采集暂不可用。</span>
+          <span>FIT-AP 资源 · 仅登记关联，不代表在线率。分组、Radio、在线统计仍不可用；已批准目标可执行一次现场采集。</span>
         </div>
         <NcDataTable v-loading="nativeApBusy" table-id="ac-fit-ap-resources" route-key="/ac-management"
           :data="nativeApRows" :columns="nativeApColumns" :row-key="nativeRowKey" height="calc(100vh - 365px)"
@@ -1350,6 +1376,7 @@ function formatBytes(value: number): string {
           <p v-for="address in nativeApDetail.addresses.items" :key="String(address.address_id)">
             {{ address.role === 'PRIMARY' ? '主管理' : '备用' }} · {{ address.address }}
             <el-button v-if="!nativeApDetail.device.retired && !nativeController?.retired" link type="primary" :disabled="nativeOpticalBusy" @click="readNativeOptical(address.address_id)">查看已保存光衰</el-button>
+            <el-button v-if="canRequestV2NativeCollection('fit-ap', nativeId(nativeApDetail.device.device_id), nativeId(address.address_id))" link type="primary" :loading="nativeCollectionBusy" :disabled="nativeCollectionBusy" @click="collectNativeFitApOptical(address.address_id)">采集当前光衰</el-button>
           </p>
           <p v-if="!nativeApDetail.addresses.items.length">无已登记管理地址</p>
           <p v-if="nativeApDetail.addresses.has_more">首批地址已显示，更多地址尚未读取。</p>
@@ -1392,6 +1419,7 @@ function formatBytes(value: number): string {
             <p v-else>AP 光衰事实不可用。</p>
           </div>
           <el-alert v-if="nativeOpticalError" :title="nativeOpticalError" type="warning" :closable="false" />
+          <el-alert v-if="nativeCollectionError" :title="nativeCollectionError" type="warning" :closable="false" />
           <p v-if="nativeOpticalBusy">正在读取已保存的当前光衰…</p>
           <template v-if="nativeOpticalPage">
             <h4>当前 AP 光衰 · {{ nativeApDetail.addresses.items.find(address => String(address.address_id) === String(nativeOpticalAddress))?.address || '未知地址' }}</h4>

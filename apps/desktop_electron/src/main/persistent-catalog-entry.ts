@@ -1,5 +1,11 @@
 import { app, BrowserWindow, dialog, ipcMain, Menu, type IpcMainInvokeEvent } from 'electron'
-import { DESKTOP_IPC, type WorkspaceWindowSnapshot } from '../shared/bridge'
+import {
+  DESKTOP_IPC,
+  type V2NativeCollectionOperation,
+  type V2NativeCollectionRequest,
+  type V2NativeCollectionResult,
+  type WorkspaceWindowSnapshot,
+} from '../shared/bridge'
 import { validateRendererReadyReport, validateWorkspaceWindowSnapshot } from '../shared/validation'
 import { createPersistentShellScope } from '../../scripts/persistent-shell-scope.mjs'
 import { resolveDesktopBackgroundColor } from './config'
@@ -20,6 +26,22 @@ export type PersistentCatalogSurface = 'catalog' | 'product'
 
 const operatorDirectory = (): string => join(app.getPath('appData'), 'NetConsole-V2-Operator')
 const channel = 'netconsole:v2-catalog:runtime'
+const nativeCollectionChannel = 'netconsole:v2-catalog:native-collection'
+
+function validateNativeCollectionRequest(value: unknown): V2NativeCollectionRequest {
+  if (!value || typeof value !== 'object') throw new Error('Invalid V2 native collection request')
+  const request = value as Record<string, unknown>
+  if (!['fit-ap', 'switch-lldp'].includes(request.operation as string)
+    || typeof request.deviceId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(request.deviceId)
+    || typeof request.addressId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(request.addressId)) {
+    throw new Error('Invalid V2 native collection scope')
+  }
+  return {
+    operation: request.operation as V2NativeCollectionOperation,
+    deviceId: request.deviceId,
+    addressId: request.addressId,
+  }
+}
 
 const fixedOperatorApproval: ApprovedCatalogSource = async () => {
   if (process.platform !== 'win32') return undefined
@@ -145,7 +167,7 @@ async function presentPersistentCatalog(
   const closing = new Promise<void>(resolveClose => window.once('closed', resolveClose))
   const partition = window.webContents.session
   let nextSite: string | undefined
-  let fileActionPending: Promise<void> | undefined
+  let fileActionPending: Promise<unknown> | undefined
   const menu: Electron.MenuItemConstructorOptions[] = []
   const isCurrent = () => !window.isDestroyed() && !isStopping() && nextSite === undefined
   const fileMenu: Electron.MenuItemConstructorOptions[] = []
@@ -333,9 +355,9 @@ async function presentPersistentCatalog(
   }
   const nativeCollectors = surface === 'product' ? [
     { scope: owned.fitApCredentialScope, provide: owned.provideFitApCredential, collect: owned.collectFitApOptical,
-      operation: 'fit-ap', label: '轨旁 AP', task: 'AP 光衰', device: owned.fitApCredentialScope?.fit_ap_id },
+      operation: 'fit-ap' as const, label: '轨旁 AP', task: 'AP 光衰', device: owned.fitApCredentialScope?.fit_ap_id },
     { scope: owned.switchCredentialScope, provide: owned.provideSwitchCredential, collect: owned.collectSwitchLldp,
-      operation: 'switch-lldp', label: '交换机', task: '交换机 LLDP', device: owned.switchCredentialScope?.device_id },
+      operation: 'switch-lldp' as const, label: '交换机', task: '交换机 LLDP', device: owned.switchCredentialScope?.device_id },
   ] : []
   for (const collector of nativeCollectors) {
     const { scope, provide, collect, label, task, device } = collector
@@ -403,6 +425,20 @@ async function presentPersistentCatalog(
     return {
       apiBaseUrl: owned.baseUrl, apiToken: owned.token,
       integerPersistentReadOnly: { siteId: owned.siteId, launchId: owned.launchId },
+      ...(surface === 'product' ? {
+        v2NativeCollectionScopes: [
+          ...(owned.fitApCredentialScope ? [{
+            operation: 'fit-ap' as const,
+            deviceId: String(owned.fitApCredentialScope.fit_ap_id),
+            addressId: String(owned.fitApCredentialScope.address_id),
+          }] : []),
+          ...(owned.switchCredentialScope ? [{
+            operation: 'switch-lldp' as const,
+            deviceId: String(owned.switchCredentialScope.device_id),
+            addressId: String(owned.switchCredentialScope.address_id),
+          }] : []),
+        ],
+      } : {}),
     }
   })
   let workspaceSnapshot: WorkspaceWindowSnapshot | null = null
@@ -414,6 +450,35 @@ async function presentPersistentCatalog(
   const requireShell = (event: IpcMainInvokeEvent) => {
     if (!shellScope.allowed(event) || !isCurrent()) throw new Error('Untrusted V2 product shell')
   }
+  const requestNativeCollection = async (request: V2NativeCollectionRequest): Promise<V2NativeCollectionResult> => {
+    const collector = nativeCollectors.find(item => item.operation === request.operation)
+    if (!collector?.scope || !collector.provide || !collector.collect) throw new Error('V2 原生采集未获批准')
+    const deviceId = String('fit_ap_id' in collector.scope ? collector.scope.fit_ap_id : collector.scope.device_id)
+    if (deviceId !== request.deviceId || String(collector.scope.address_id) !== request.addressId) {
+      throw new Error('V2 原生采集目标不在当前批准范围')
+    }
+    const credentialResult = await promptFitApCredential(window, collector.scope, isCurrent, credentials => (
+      collector.provide!(credentials)
+    ))
+    if (!isCurrent()) return { status: 'unconfirmed' }
+    if (credentialResult !== 'accepted') {
+      return { status: credentialResult === 'unconfirmed' ? 'unconfirmed' : 'failed' }
+    }
+    return { status: await collector.collect() }
+  }
+  ipcMain.handle(nativeCollectionChannel, async (event, value: unknown): Promise<V2NativeCollectionResult> => {
+    requireShell(event)
+    if (surface !== 'product' || owned.copyReadonly) throw new Error('V2 原生采集只允许正式产品入口')
+    if (fileActionPending) throw new Error('已有 V2 原生采集或文件操作正在执行')
+    const request = validateNativeCollectionRequest(value)
+    const pending = requestNativeCollection(request)
+    fileActionPending = pending
+    try {
+      return await pending
+    } finally {
+      if (fileActionPending === pending) fileActionPending = undefined
+    }
+  })
   ipcMain.handle(DESKTOP_IPC.getAppInfo, event => {
     requireShell(event)
     return { version: app.getVersion(), platform: process.platform, isPackaged: app.isPackaged }
@@ -462,6 +527,7 @@ async function presentPersistentCatalog(
     return nextSite
   } finally {
     ipcMain.removeHandler(channel)
+    ipcMain.removeHandler(nativeCollectionChannel)
     for (const shellChannel of shellChannels) ipcMain.removeHandler(shellChannel)
     removeStatus()
     workspaceSnapshot = null

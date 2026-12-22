@@ -2,6 +2,7 @@ import type {
   BackendStatus,
   DesktopRuntimeConfig,
   NetConsoleDesktopBridge,
+  V2NativeCollectionScope,
 } from '../../../desktop_electron/src/shared/bridge'
 
 import type { PlatformAdapter } from './types'
@@ -17,6 +18,10 @@ export function createElectronAdapter(bridge: NetConsoleDesktopBridge): Platform
     getAppInfo: () => bridge.getAppInfo(),
     getBackendStatus: async () => validateBackendStatus(await bridge.getBackendStatus()),
     getRuntimeConfig: async () => validateRuntimeConfig(await bridge.getRuntimeConfig()),
+    requestV2NativeCollection: async request => {
+      if (!bridge.requestV2NativeCollection) throw new Error('V2 原生采集入口未加载，请完全退出 NetConsole 后重启')
+      return bridge.requestV2NativeCollection(request)
+    },
     selectFile: (options) => bridge.selectFile(options),
     selectDirectory: () => bridge.selectDirectory(),
     selectSettingsTool: (toolId) => bridge.selectSettingsTool(toolId),
@@ -85,6 +90,7 @@ export function validateRuntimeConfig(value: DesktopRuntimeConfig): DesktopRunti
   if (!TOKEN_RE.test(value.apiToken)) throw new Error('Electron 返回了无效的临时 API 令牌')
   const persistent = value.integerPersistentReadOnly
   if (persistent !== undefined) {
+    const nativeScopes = validateNativeCollectionScopes(value.v2NativeCollectionScopes)
     if (value.integerTest !== undefined || !persistent || typeof persistent.siteId !== 'string'
       || !/^[1-9][0-9]{0,18}$/.test(persistent.siteId) || BigInt(persistent.siteId) > 9_223_372_036_854_775_807n
       || typeof persistent.launchId !== 'string' || !/^[a-f0-9]{32}$/.test(persistent.launchId)) {
@@ -92,8 +98,9 @@ export function validateRuntimeConfig(value: DesktopRuntimeConfig): DesktopRunti
     }
     return { apiBaseUrl: url.origin, apiToken: value.apiToken, integerPersistentReadOnly: {
       siteId: persistent.siteId, launchId: persistent.launchId,
-    } }
+    }, ...(nativeScopes ? { v2NativeCollectionScopes: nativeScopes } : {}) }
   }
+  if (value.v2NativeCollectionScopes !== undefined) throw new Error('Electron 返回了无效的 V2 原生采集范围')
   const scope = value.integerTest
   if (scope !== undefined) {
     if (
@@ -104,6 +111,22 @@ export function validateRuntimeConfig(value: DesktopRuntimeConfig): DesktopRunti
     return { apiBaseUrl: url.origin, apiToken: value.apiToken, integerTest: { siteId: scope.siteId, launchId: scope.launchId } }
   }
   return { apiBaseUrl: url.origin, apiToken: value.apiToken }
+}
+
+function validateNativeCollectionScopes(
+  value: DesktopRuntimeConfig['v2NativeCollectionScopes'],
+): readonly V2NativeCollectionScope[] | undefined {
+  if (value === undefined) return undefined
+  if (!Array.isArray(value) || value.length > 2 || new Set(value.map(item => item?.operation)).size !== value.length) {
+    throw new Error('Electron 返回了无效的 V2 原生采集范围')
+  }
+  return value.map(item => {
+    if (!item || !['fit-ap', 'switch-lldp'].includes(item.operation)
+      || !/^[1-9][0-9]{0,18}$/.test(item.deviceId) || !/^[1-9][0-9]{0,18}$/.test(item.addressId)) {
+      throw new Error('Electron 返回了无效的 V2 原生采集范围')
+    }
+    return { operation: item.operation, deviceId: item.deviceId, addressId: item.addressId }
+  })
 }
 
 function validateBackendStatus(value: BackendStatus): BackendStatus {
