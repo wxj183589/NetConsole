@@ -1,0 +1,253 @@
+"""Independent product owner for one switch-port inventory capture."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from hashlib import sha256
+import json
+from threading import Event, Lock
+from time import time_ns
+
+from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
+    ApprovedV2CollectorReservation, _reserve_persistent_v2_collector,
+)
+from netconsole.application.rail_transit.v2_integer_trackside_switch import IntegerTracksideSwitchRequest
+from netconsole.application.rail_transit.v2_persistent_switch_port_capture import (
+    ApprovedSwitchPortSlot, capture_approved_switch_ports, publish_approved_switch_ports,
+)
+from netconsole.application.rail_transit.v2_persistent_switch_ports import IntegerSwitchPortCapture
+from netconsole.application.rail_transit.v2_persistent_switch_lldp import ApprovedSwitchLldpSlot
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import _create_file
+from netconsole.application.rail_transit.v2_switch_host_session import (
+    H3cSwitchSession, HostSwitchCredentialProvider, open_native_switch_ssh_session,
+)
+from netconsole.backend.v2_product_fit_ap_credentials import PendingSwitchPortCredential
+from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+from netconsole.core.v2_integer_identity import decode_id, encode_id
+from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatalogEnrollment, TrustedV2CatalogEnrollment
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    admit_collection_task, finish_collection_task, transition_collection_task,
+)
+from netconsole.storage.v2_catalog_operator_receipt import (
+    ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation, _hex, _protected_profile,
+)
+from netconsole.storage.v2_host_operator_approval import _hold_product_grant
+from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
+
+_FILENAME = "product-switch-port-inventory-approval.json"
+_KIND = "netconsole-v2-product-switch-port-inventory-approval"
+_FIELDS = {
+    "kind", "schema", "site_id", "root_volume_id", "root_file_id", "ready_marker_sha256",
+    "static_snapshot_sha256", "launch_id", "source_id", "generation_id", "local_device_id",
+    "device_id", "address_id", "role", "address", "session_id", "guard_file_id", "static_file_id",
+    "dynamic_file_id", "raw_directory_id", "raw_file_id", "receipt_file_id", "evidence_volume_id",
+    "evidence_file_id",
+}
+
+
+def _wire(body: dict) -> bytes:
+    return json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+
+
+@dataclass(frozen=True, slots=True)
+class _Grant:
+    slot: ApprovedSwitchPortSlot
+    host_slot: ApprovedSwitchLldpSlot
+    location: TrustedCatalogReceiptLocation
+    launch: str
+    digest: str
+
+    @property
+    def data_ids(self):
+        return {
+            self.slot.reservation.enrollment.approved_root_file_id, self.slot.reservation.guard_file_id,
+            self.slot.static_file_id, self.slot.dynamic_file_id, self.slot.raw_directory_id,
+            self.slot.raw_file_id, self.slot.receipt_file_id,
+        }
+
+
+@contextmanager
+def _hold_native_grant(selection, receipt, launch):
+    with _hold_product_grant(selection, receipt, filename=_FILENAME, kind=_KIND, fields=_FIELDS) as (record, _):
+        if not _hex(launch, 32) or record["launch_id"] != launch or record["static_snapshot_sha256"] != receipt.static_snapshot_sha256:
+            raise PermissionError("switch port approval differs from launch or enrolled snapshot")
+        enrollment = TrustedV2CatalogEnrollment(
+            receipt.root, receipt.site_id, receipt.ready_marker_sha256,
+            receipt.root_volume_id, receipt.root_file_id, receipt.static_snapshot_sha256,
+        )
+        request = IntegerTracksideSwitchRequest(
+            receipt.site_id, *(decode_id(record[key]) for key in (
+                "source_id", "generation_id", "local_device_id", "device_id", "address_id",
+            )), record["role"],
+        )
+        target = IntegerSwitchPortCapture(
+            request.site_id, request.source_id, request.generation_id, request.device_id,
+            request.address_id, record["address"],
+        )
+        reservation = ApprovedV2CollectorReservation(enrollment, record["guard_file_id"])
+        slot = ApprovedSwitchPortSlot(
+            reservation, target, decode_id(record["session_id"]),
+            *(record[key] for key in ("dynamic_file_id", "raw_directory_id", "raw_file_id", "receipt_file_id", "static_file_id")),
+        )
+        host_slot = ApprovedSwitchLldpSlot(
+            reservation, request, record["address"], slot.session_id,
+            slot.dynamic_file_id, slot.raw_directory_id, slot.raw_file_id, slot.receipt_file_id,
+            static_file_id=slot.static_file_id,
+        )
+        location = TrustedCatalogReceiptLocation(
+            selection.location.directory / "switch-port-inventory-evidence",
+            record["evidence_volume_id"], record["evidence_file_id"],
+        )
+        grant = _Grant(slot, host_slot, location, launch, sha256(_wire(record)).hexdigest())
+        if (
+            len(grant.data_ids) != 7
+            or (location.volume_id, location.file_id) in {
+                (selection.location.volume_id, selection.location.file_id),
+                *((receipt.root_volume_id, identity) for identity in grant.data_ids),
+            }
+            or receipt.root.is_relative_to(selection.location.directory)
+            or location.directory.is_relative_to(receipt.root)
+        ):
+            raise PermissionError("switch port approval requires independent DATA and evidence identities")
+        yield grant
+
+
+class ProductSwitchPortOwner:
+    def __init__(
+        self, selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, launch_id: str, *,
+        session: H3cSwitchSession | None = None, credential_provider: HostSwitchCredentialProvider | None = None,
+        budget: ResourceBudget, sample: Callable[[], ResourceSample],
+    ) -> None:
+        if (session is None) == (credential_provider is None) or (
+            session is not None and not callable(getattr(session, "send_command_timing", None))
+        ) or (credential_provider is not None and not callable(credential_provider)):
+            raise ValueError("switch port owner requires exactly one Host session source")
+        if type(budget) is not ResourceBudget or not callable(sample):
+            raise ValueError("switch port owner requires typed Host resource evidence")
+        with _hold_native_grant(selection, receipt, launch_id) as grant:
+            if session is not None and getattr(session, "host", None) != grant.slot.target.approved_address:
+                raise PermissionError("switch port Host session differs from approved endpoint")
+            self._grant = grant
+        self._selection, self._receipt = selection, receipt
+        self._session, self._credential_provider = session, credential_provider
+        self._budget, self._sample = budget, sample
+        self._stop, self._lock, self._used = Event(), Lock(), False
+        self._close_unconfirmed = False
+        self._last_task_id: int | None = None
+
+    @property
+    def live_static_enrollment(self):
+        return TrustedLiveStaticCatalogEnrollment(self._grant.slot.reservation.enrollment, self._grant.slot.static_file_id)
+
+    @property
+    def request(self):
+        return self._grant.slot.target
+
+    def matches(self, enrollment, launch):
+        return (enrollment, launch) == (self.live_static_enrollment.catalog, self._grant.launch)
+
+    def accepts_pending_credential(self, grant, pending: PendingSwitchPortCredential):
+        return grant == self._grant and pending is self._credential_provider and not self._stop.is_set() and not self._used
+
+    def request_shutdown(self):
+        self._stop.set()
+        if isinstance(self._credential_provider, PendingSwitchPortCredential):
+            self._credential_provider.discard()
+
+    @property
+    def last_task_id(self):
+        return self._last_task_id
+
+    @property
+    def unattended_state(self):
+        if not self._lock.acquire(blocking=False):
+            return "BUSY"
+        try:
+            if self._close_unconfirmed:
+                return "DRAIN_UNCONFIRMED"
+            return "ATTEMPTED" if self._used else "NOT_STARTED"
+        finally:
+            self._lock.release()
+
+    @property
+    def shutdown_drained(self):
+        if not self._stop.is_set() or not self._lock.acquire(blocking=False):
+            return False
+        try:
+            return not self._close_unconfirmed
+        finally:
+            self._lock.release()
+
+    def _claim(self, grant, profile):
+        path = grant.location.directory / f"switch-port-inventory-{grant.slot.session_id}-consumed.proof"
+        body = _wire({"kind": "netconsole-v2-product-switch-port-inventory-consumed-proof", "schema": 1,
+                      "site_id": str(grant.slot.target.site_id), "launch_id": grant.launch,
+                      "session_id": str(grant.slot.session_id), "grant_sha256": grant.digest})
+        with ExitStack() as held:
+            handle, identity = _create_file(profile, path, held, grant.data_ids | {grant.location.file_id, self._selection.location.file_id})
+            _write_marker_handle(handle, body)
+        with ExitStack() as held:
+            handle, reopened = _pin_raw_object(profile, path, held)
+            if reopened != identity or profile.api.read_snapshot(handle, profile.api.snapshot_length(handle, len(body))) != body:
+                raise ValueError("switch port consumption proof unconfirmed")
+
+    def run(self, *, dispatch_id: str | None = None):
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("switch port owner already running")
+        try:
+            if self._used or self._stop.is_set() or (
+                isinstance(self._credential_provider, PendingSwitchPortCredential)
+                and not self._credential_provider.authorized(dispatch_id)
+            ):
+                raise PermissionError("switch port owner already used or stopping")
+            with _hold_native_grant(self._selection, self._receipt, self._grant.launch) as grant, _protected_profile(grant.location.directory) as evidence:
+                if grant.slot != self._grant.slot or (evidence.volume_id, evidence.file_id) != (grant.location.volume_id, grant.location.file_id):
+                    raise PermissionError("switch port independent approval changed")
+                target = grant.slot.target
+                with _reserve_persistent_v2_collector(grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id) as task_site:
+                    admission = admit_collection_task(
+                        task_site, operation="SWITCH_PORT_INVENTORY", session_id=grant.slot.session_id,
+                        source_id=target.source_id, generation_id=target.generation_id,
+                        device_id=target.device_id, address_id=target.address_id, role="PRIMARY",
+                    )
+                    self._last_task_id = admission.task_id
+                    transition_collection_task(task_site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
+                    transition_collection_task(task_site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+                self._used = True
+                try:
+                    self._claim(grant, evidence)
+                    if self._session is not None:
+                        projection = capture_approved_switch_ports(grant.slot, session=self._session, budget=self._budget, sample=self._sample, stop=self._stop)
+                    else:
+                        with open_native_switch_ssh_session(
+                            grant.host_slot, credential_provider=self._credential_provider,
+                            budget=self._budget, sample=self._sample, stop=self._stop,
+                        ) as session:
+                            projection = capture_approved_switch_ports(grant.slot, session=session, budget=self._budget, sample=self._sample, stop=self._stop)
+                    count = publish_approved_switch_ports(projection, task_id=admission.task_id)
+                    with _reserve_persistent_v2_collector(grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id) as task_site:
+                        finish_collection_task(
+                            task_site, admission, outcome="OBSERVED", fact_count=count,
+                            raw_receipt_sha256=projection.receipt_sha256, raw_file_id=grant.slot.raw_file_id,
+                            receipt_file_id=grant.slot.receipt_file_id,
+                            raw_locator=f"switch_port_inventory/session-{grant.slot.session_id}/1.raw",
+                            observed_at_ns=time_ns(),
+                        )
+                    return {"status": "observed", "task_id": encode_id(admission.task_id),
+                            "session_id": encode_id(grant.slot.session_id), "count": count,
+                            "raw_receipt_sha256": projection.receipt_sha256}
+                except BaseException as exc:
+                    with _reserve_persistent_v2_collector(grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id) as task_site:
+                        finish_collection_task(
+                            task_site, admission, outcome="CANCELLED" if self._stop.is_set() else "FAILED",
+                            error_code="cancelled" if self._stop.is_set() else type(exc).__name__, observed_at_ns=time_ns(),
+                        )
+                    raise
+        finally:
+            self._lock.release()
+
+
+__all__ = ["ProductSwitchPortOwner", "_hold_native_grant"]

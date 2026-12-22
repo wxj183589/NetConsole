@@ -1,7 +1,7 @@
 """Isolated V2 switch-port adapter and persistence contract tests."""
 
-from contextlib import closing
 from threading import Event
+from contextlib import closing
 import json
 import sqlite3
 
@@ -14,8 +14,7 @@ from netconsole.core.v2_integer_identity import SourceDeviceKey
 from netconsole.repositories import v2_integer_foundation as foundation
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_switch_ports import (
-    _SWITCH_PORT_CURRENT_DDL, _SWITCH_PORT_FACTS_DDL, publish_switch_port_snapshot,
-    read_switch_port_current, read_switch_port_facts,
+    publish_switch_port_snapshot, read_switch_port_current, read_switch_port_facts,
 )
 
 
@@ -45,10 +44,6 @@ def switch_site(tmp_path, monkeypatch):
     source = site.register_source("switch port source")
     generation = site.enroll_source_generation(source)
     site.bind_source_device(SourceDeviceKey(source, generation, 180), switch)
-    for domain, ddl in (("dynamic", _SWITCH_PORT_CURRENT_DDL), ("history", _SWITCH_PORT_FACTS_DDL)):
-        with closing(sqlite3.connect(site.directory / f"{domain}.sqlite3")) as db:
-            db.executescript(ddl)
-            db.commit()
     return _ReadOnlySite(site.directory, site.site_id, Event()), switch, address, source, generation
 
 

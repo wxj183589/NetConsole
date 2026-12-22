@@ -28,10 +28,14 @@ from netconsole.backend.v2_product_closed_site_copy import copy_closed_product_s
 from netconsole.backend.v2_persistent_copy_catalog import serve_stopped_copy_from_parent
 from netconsole.backend.v2_product_copy_reader import copy_origin_binding, copy_reader_binding, hold_approved_product_copy_reader
 from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider
-from netconsole.backend.v2_product_fit_ap_credentials import PendingFitApCredential, PendingSwitchLldpCredential, PendingAcResourceCredential, PrivateFitApCredential
+from netconsole.backend.v2_product_fit_ap_credentials import (
+    PendingFitApCredential, PendingSwitchLldpCredential, PendingSwitchPortCredential,
+    PendingAcResourceCredential, PrivateFitApCredential,
+)
 from netconsole.backend.v2_product_fit_ap_optical_approval import _hold_native_grant
 from netconsole.backend.v2_product_switch_lldp_approval import _hold_native_grant as _hold_switch_grant
 from netconsole.backend.v2_product_ac_resources_approval import _hold_native_grant as _hold_ac_resource_grant
+from netconsole.backend.v2_product_switch_ports_approval import _hold_native_grant as _hold_switch_port_grant
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.backend.v2_product_native_launch import consume_product_native_launch, persist_product_native_launch_closed
 from netconsole.backend.v2_product_launch_rotation import rotate_stopped_product_native_launch
@@ -190,7 +194,8 @@ def _fit_ap_credential_command(message, *, pending, owner, selection, receipt, l
             raise PermissionError("private credential handoff unavailable")
         holder = (
             _hold_native_grant if operation == "fit-ap" else
-            _hold_switch_grant if operation == "switch-lldp" else _hold_ac_resource_grant
+            _hold_switch_grant if operation == "switch-lldp" else
+            _hold_switch_port_grant if operation == "switch-port-inventory" else _hold_ac_resource_grant
         )
         with holder(selection, receipt, launch_id) as grant:
             if not owner.accepts_pending_credential(grant, pending):
@@ -218,6 +223,7 @@ def serve_from_parent(
     private_credential = None
     prompt_credential = None
     switch_prompt = None
+    switch_port_prompt = None
     ac_resource_prompt = None
     approved_launch = None
     shutdown_confirmed = False
@@ -399,6 +405,17 @@ def serve_from_parent(
                     switch_prompt = None
             if allow_private_fit_ap_credential and approved_launch is not None and not renewed_identity:
                 try:
+                    with _hold_switch_port_grant(selection, receipt, approved_launch) as grant:
+                        switch_port_prompt = PendingSwitchPortCredential(approved_launch, grant.host_slot)
+                    native_providers.update(
+                        switch_port_credential_provider=switch_port_prompt,
+                        switch_port_budget=ResourceBudget(),
+                        switch_port_sample=lambda: ResourceSample(disk_usage(receipt.root).free),
+                    )
+                except (OSError, ValueError, TypeError, RuntimeError):
+                    switch_port_prompt = None
+            if allow_private_fit_ap_credential and approved_launch is not None and not renewed_identity:
+                try:
                     with _hold_ac_resource_grant(selection, receipt, approved_launch) as grant:
                         ac_resource_prompt = PendingAcResourceCredential(approved_launch, grant.slot)
                     native_providers.update(
@@ -422,6 +439,9 @@ def serve_from_parent(
         if switch_prompt is not None and (host_approval is None or host_approval.switch_lldp_owner is None):
             switch_prompt.discard()
             switch_prompt = None
+        if switch_port_prompt is not None and (host_approval is None or host_approval.switch_port_owner is None):
+            switch_port_prompt.discard()
+            switch_port_prompt = None
         if ac_resource_prompt is not None and (host_approval is None or host_approval.ac_resource_owner is None):
             ac_resource_prompt.discard()
             ac_resource_prompt = None
@@ -450,6 +470,8 @@ def serve_from_parent(
                     owner_kwargs["fit_ap_optical_owner"] = host_approval.fit_ap_optical_owner
                 if host_approval.switch_lldp_owner is not None:
                     owner_kwargs["switch_lldp_owner"] = host_approval.switch_lldp_owner
+                if host_approval.switch_port_owner is not None:
+                    owner_kwargs["switch_port_owner"] = host_approval.switch_port_owner
                 if host_approval.ac_resource_owner is not None:
                     owner_kwargs["ac_resource_owner"] = host_approval.ac_resource_owner
                 if host_approval.catalog_write_owner is not None:
@@ -570,6 +592,13 @@ def serve_from_parent(
                                 output=output, operation="switch-lldp",
                             )
                             or _fit_ap_credential_command(
+                                command, pending=switch_port_prompt,
+                                owner=host_approval.switch_port_owner if host_approval else None,
+                                selection=selection if is_fixed else None, receipt=receipt,
+                                launch_id=request["launch_id"], running=lambda: server.started and not server.should_exit,
+                                output=output, operation="switch-port-inventory",
+                            )
+                            or _fit_ap_credential_command(
                                 command, pending=ac_resource_prompt,
                                 owner=host_approval.ac_resource_owner if host_approval else None,
                                 selection=selection if is_fixed else None, receipt=receipt,
@@ -606,6 +635,7 @@ def serve_from_parent(
                 **({"stopped_site_copy_target": copy_action.target} if copy_action is not None else {}),
                 **({"fit_ap_credential_scope": prompt_credential.scope} if prompt_credential is not None else {}),
                 **({"switch_lldp_credential_scope": switch_prompt.scope} if switch_prompt is not None else {}),
+                **({"switch_port_inventory_credential_scope": switch_port_prompt.scope} if switch_port_prompt is not None else {}),
                 **({"ac_fit_ap_resources_credential_scope": ac_resource_prompt.scope} if ac_resource_prompt is not None else {}))
             Thread(target=stop, name="v2-catalog-owned-control", daemon=True).start()
             failed = "shutdown-unconfirmed"

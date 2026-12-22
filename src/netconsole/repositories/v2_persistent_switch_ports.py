@@ -9,35 +9,12 @@ import re
 import sqlite3
 
 from netconsole.core.v2_integer_identity import require_id
-from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
+from netconsole.repositories.v2_integer_foundation import (
+    _SCHEMA_VERSION, _SWITCH_PORT_CURRENT_DDL, _SWITCH_PORT_FACTS_DDL,
+)
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 
 _HEX64 = re.compile(r"[0-9a-f]{64}")
-_SWITCH_PORT_CURRENT_DDL = """CREATE TABLE switch_port_current (
-    observation_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(observation_id > 0),
-    device_id INTEGER NOT NULL CHECK(device_id > 0),
-    address_id INTEGER NOT NULL CHECK(address_id > 0),
-    source_id INTEGER NOT NULL CHECK(source_id > 0),
-    generation_id INTEGER NOT NULL CHECK(generation_id > 0),
-    observed_at_ns INTEGER NOT NULL CHECK(observed_at_ns > 0),
-    evidence TEXT NOT NULL CHECK(length(evidence) = 64),
-    ports_json TEXT NOT NULL CHECK(length(ports_json) BETWEEN 2 AND 1048576),
-    UNIQUE(device_id, address_id)
-) STRICT;"""
-_SWITCH_PORT_FACTS_DDL = """CREATE TABLE switch_port_facts (
-    fact_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(fact_id > 0),
-    task_id INTEGER NOT NULL CHECK(task_id > 0),
-    session_id INTEGER NOT NULL CHECK(session_id > 0),
-    site_id INTEGER NOT NULL CHECK(site_id > 0),
-    device_id INTEGER NOT NULL CHECK(device_id > 0),
-    address_id INTEGER NOT NULL CHECK(address_id > 0),
-    source_id INTEGER NOT NULL CHECK(source_id > 0),
-    generation_id INTEGER NOT NULL CHECK(generation_id > 0),
-    observed_at_ns INTEGER NOT NULL CHECK(observed_at_ns > 0),
-    evidence TEXT NOT NULL CHECK(length(evidence) = 64),
-    ports_json TEXT NOT NULL CHECK(length(ports_json) BETWEEN 2 AND 1048576),
-    UNIQUE(task_id), UNIQUE(session_id)
-) STRICT;"""
 _CURRENT_COLUMNS = frozenset({
     "device_id", "address_id", "source_id", "generation_id", "observed_at_ns", "evidence", "ports_json",
 })

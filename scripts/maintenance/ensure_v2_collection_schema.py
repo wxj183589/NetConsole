@@ -182,7 +182,8 @@ def migrate(root: Path, site_ids: tuple[int, ...], backup_root: Path) -> list[tu
             site / "dynamic.sqlite3", site_id, "dynamic",
             (("fit_ap_optical_current", foundation._FIT_AP_OPTICAL_DDL),
              ("fit_ap_resource_current", foundation._FIT_AP_RESOURCE_CURRENT_DDL),
-             ("switch_lldp_current", foundation._SWITCH_LLDP_CURRENT_DDL)),
+             ("switch_lldp_current", foundation._SWITCH_LLDP_CURRENT_DDL),
+             ("switch_port_current", foundation._SWITCH_PORT_CURRENT_DDL)),
         ))
         created.extend(_mutate(
             site / "tasks.sqlite3", site_id, "tasks",
@@ -193,6 +194,7 @@ def migrate(root: Path, site_ids: tuple[int, ...], backup_root: Path) -> list[tu
             site / "history.sqlite3", site_id, "history",
             (("collection_history_index", foundation._COLLECTION_HISTORY_INDEX_DDL),
              ("fit_ap_resource_facts", foundation._FIT_AP_RESOURCE_FACTS_DDL),
+             ("switch_port_facts", foundation._SWITCH_PORT_FACTS_DDL),
              ("ac_mesh_link_observations", foundation._AC_MESH_LINK_DDL),
              ("mr_mesh_link_observations", foundation._MR_MESH_LINK_DDL)),
             (("collection_history_target_time", "collection_history_index", foundation._COLLECTION_HISTORY_LOOKUP_DDL),),

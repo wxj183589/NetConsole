@@ -28,6 +28,7 @@ from netconsole.backend.v2_persistent_quick_ping_history import (
     page_verified_quick_ping_history, parse_quick_ping_history_range,
 )
 from netconsole.backend.v2_persistent_switch_lldp import install_persistent_switch_lldp_route
+from netconsole.backend.v2_persistent_switch_ports import install_persistent_switch_ports_route
 from netconsole.backend.v2_persistent_trackside_ap import install_persistent_trackside_ap_route
 from netconsole.core.v2_history_index_scope import HistoryIndexCursor, HistoryIndexSelection, history_utc_millis
 from netconsole.core.v2_integer_identity import encode_id
@@ -114,6 +115,7 @@ def open_v2_stopped_copy_catalog(
         install_persistent_fit_ap_optical_route(app, site, launch_id)
         install_persistent_fit_ap_resources_route(app, site, launch_id)
         install_persistent_switch_lldp_route(app, site, launch_id)
+        install_persistent_switch_ports_route(app, site, launch_id)
         install_persistent_trackside_ap_route(app, site, launch_id)
         # The copied site is for read/analysis only. Do not expose the
         # private export callback installed by the shared AP table.

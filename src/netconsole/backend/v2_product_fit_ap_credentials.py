@@ -143,6 +143,17 @@ class PendingSwitchLldpCredential(_PendingCollectorCredential):
         }, HostSwitchSshCredential)
 
 
+class PendingSwitchPortCredential(_PendingCollectorCredential):
+    def __init__(self, launch_id: str, slot: ApprovedSwitchLldpSlot):
+        r = slot.request
+        super().__init__(slot, {
+            "launch_id": launch_id, "site_id": str(r.site_id), "device_id": str(r.device_id),
+            "address_id": str(r.address_id), "role": r.role, "address": slot.approved_address,
+            "source_id": str(r.source_id), "generation_id": str(r.generation_id),
+            "local_device_id": str(r.local_device_id),
+        }, HostSwitchSshCredential)
+
+
 class PendingAcResourceCredential(_PendingCollectorCredential):
     def __init__(self, launch_id: str, slot: ApprovedAcResourceSlot):
         capture = slot.capture

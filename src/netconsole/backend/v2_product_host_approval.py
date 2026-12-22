@@ -17,6 +17,7 @@ from netconsole.backend.v2_product_quick_ping_completion import persist_product_
 from netconsole.backend.v2_product_fit_ap_optical_approval import ProductFitApOpticalOwner
 from netconsole.backend.v2_product_ac_resources_approval import ProductAcResourceOwner
 from netconsole.backend.v2_product_switch_lldp_approval import ProductSwitchLldpOwner
+from netconsole.backend.v2_product_switch_ports_approval import ProductSwitchPortOwner
 from netconsole.backend.v2_product_heartbeat_approval import bind_product_heartbeat_factory
 from netconsole.backend.v2_product_heartbeat_history_approval import bind_product_heartbeat_history
 from netconsole.backend.v2_product_history_index_approval import bind_product_history_index
@@ -139,6 +140,10 @@ class ProductCollectorApprovalProvider:
         switch_lldp_credential_provider: HostSwitchCredentialProvider | None = None,
         switch_lldp_budget: ResourceBudget | None = None,
         switch_lldp_sample: Callable[[], ResourceSample] | None = None,
+        switch_port_session: H3cSwitchSession | None = None,
+        switch_port_credential_provider: HostSwitchCredentialProvider | None = None,
+        switch_port_budget: ResourceBudget | None = None,
+        switch_port_sample: Callable[[], ResourceSample] | None = None,
         ac_resource_session: H3cAcResourceSession | None = None,
         ac_resource_credential_provider: HostAcResourceCredentialProvider | None = None,
         ac_resource_budget: ResourceBudget | None = None,
@@ -179,6 +184,20 @@ class ProductCollectorApprovalProvider:
             raise TypeError("product switch LLDP resource evidence alone confers no session")
         self._switch = (
             switch_lldp_session, switch_lldp_credential_provider, switch_lldp_budget, switch_lldp_sample,
+        )
+        if switch_port_session is not None and switch_port_credential_provider is not None:
+            raise TypeError("product switch ports requires one independent Host session source")
+        if switch_port_session is not None and not callable(getattr(switch_port_session, "send_command_timing", None)):
+            raise TypeError("product switch ports requires a Host session")
+        if switch_port_credential_provider is not None and not callable(switch_port_credential_provider):
+            raise TypeError("product switch ports requires a scoped Host credential provider")
+        supplied = switch_port_session is not None or switch_port_credential_provider is not None
+        if supplied and (type(switch_port_budget) is not ResourceBudget or not callable(switch_port_sample)):
+            raise TypeError("product switch ports requires Host resource evidence")
+        if not supplied and (switch_port_budget is not None or switch_port_sample is not None):
+            raise TypeError("product switch port resource evidence alone confers no session")
+        self._switch_ports = (
+            switch_port_session, switch_port_credential_provider, switch_port_budget, switch_port_sample,
         )
         if ac_resource_session is not None and ac_resource_credential_provider is not None:
             raise TypeError("product AC resources requires one independent Host session source")
@@ -241,6 +260,16 @@ class ProductCollectorApprovalProvider:
             except (OSError, ValueError, TypeError, RuntimeError):
                 # Missing/revoked switch grant leaves Catalog read-only.
                 pass
+        switch_ports = None
+        session, credential_provider, budget, sample = self._switch_ports
+        if allow_launch_bound and (session is not None or credential_provider is not None):
+            try:
+                switch_ports = ProductSwitchPortOwner(
+                    selection, receipt, launch_id, session=session, credential_provider=credential_provider,
+                    budget=budget, sample=sample,
+                )
+            except (OSError, ValueError, TypeError, RuntimeError):
+                pass
         ac_resources = None
         session, credential_provider, budget, sample = self._ac_resources
         if allow_launch_bound and (session is not None or credential_provider is not None):
@@ -281,6 +310,10 @@ class ProductCollectorApprovalProvider:
                 live_catalog = switch.live_static_enrollment
             if switch is not None and switch.live_static_enrollment != live_catalog:
                 switch = None
+            if live_catalog is None and switch_ports is not None:
+                live_catalog = switch_ports.live_static_enrollment
+            if switch_ports is not None and switch_ports.live_static_enrollment != live_catalog:
+                switch_ports = None
             if live_catalog is None and ac_resources is not None:
                 live_catalog = ac_resources.live_static_enrollment
             if ac_resources is not None and ac_resources.live_static_enrollment != live_catalog:
@@ -290,7 +323,7 @@ class ProductCollectorApprovalProvider:
                 syslog_factory = None
             if (
                 prior_history is None and syslog_history is None and heartbeat is None and heartbeat_history is None
-                and optical is None and switch is None and ac_resources is None and history_index is None
+                and optical is None and switch is None and switch_ports is None and ac_resources is None and history_index is None
             ):
                 return (CatalogHostApproval(catalog_write_owner=write_owner) if write_owner is not None else syslog), live_catalog
             return CatalogHostApproval(
@@ -302,6 +335,7 @@ class ProductCollectorApprovalProvider:
                 history_index_reader=history_index,
                 fit_ap_optical_owner=optical,
                 switch_lldp_owner=switch,
+                switch_port_owner=switch_ports,
                 ac_resource_owner=ac_resources,
                 catalog_write_owner=write_owner,
             ), live_catalog
@@ -334,6 +368,8 @@ class ProductCollectorApprovalProvider:
             optical = None
         if switch is not None and switch.live_static_enrollment != live_catalog:
             switch = None
+        if switch_ports is not None and switch_ports.live_static_enrollment != live_catalog:
+            switch_ports = None
         if ac_resources is not None and ac_resources.live_static_enrollment != live_catalog:
             ac_resources = None
         return CatalogHostApproval(
@@ -347,6 +383,7 @@ class ProductCollectorApprovalProvider:
             history_index_reader=history_index,
             fit_ap_optical_owner=optical,
             switch_lldp_owner=switch,
+            switch_port_owner=switch_ports,
             ac_resource_owner=ac_resources,
             catalog_write_owner=write_owner,
         ), live_catalog

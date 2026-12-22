@@ -6,6 +6,7 @@ import sqlite3
 from fastapi import FastAPI, HTTPException, Request, Response
 
 from netconsole.core.v2_integer_identity import encode_id, require_id
+from netconsole.backend.v2_product_switch_ports_approval import ProductSwitchPortOwner
 from netconsole.repositories.v2_persistent_switch_ports import read_switch_port_current
 
 _NO_STORE = {"Cache-Control": "no-store"}
@@ -20,7 +21,15 @@ def _id(value: str) -> int:
         raise HTTPException(400, "invalid integer switch port identity", headers=_NO_STORE) from None
 
 
-def install_persistent_switch_ports_route(app: FastAPI, site, launch_id: str) -> None:
+def install_persistent_switch_ports_route(
+    app: FastAPI, site, launch_id: str, *, owner: ProductSwitchPortOwner | None = None,
+) -> None:
+    if owner is not None and (
+        type(owner) is not ProductSwitchPortOwner or owner.request.site_id != site.site_id
+        or not owner.matches(owner.live_static_enrollment.catalog, launch_id)
+        or owner.live_static_enrollment.catalog.root / str(site.site_id) != site.directory
+    ):
+        raise ValueError("switch port owner differs from authenticated Catalog scope")
     """Install only the read path; collection admission remains a shared integration point."""
 
     @app.get("/api/v2/integer/catalog/switch-port-inventory")
@@ -50,6 +59,36 @@ def install_persistent_switch_ports_route(app: FastAPI, site, launch_id: str) ->
             "site_id": encode_id(site.site_id), "launch_id": launch_id,
             "device_id": encode_id(device), "address_id": encode_id(address), **current,
         }
+
+    @app.post("/api/v2/integer/catalog/switch-port-inventory/collect")
+    def collect_switch_port_inventory(
+        request: Request, response: Response, site_id: str, requested_launch_id: str,
+        device_id: str, address_id: str,
+    ) -> dict:
+        response.headers.update(_NO_STORE)
+        if owner is None:
+            raise HTTPException(403, "operator switch port approval unavailable", headers=_NO_STORE)
+        if sorted(key for key, _ in request.query_params.multi_items()) != [
+            "address_id", "device_id", "requested_launch_id", "site_id",
+        ]:
+            raise HTTPException(400, "switch port accepts only exact scope", headers=_NO_STORE)
+        if site_id != str(site.site_id) or requested_launch_id != launch_id:
+            raise HTTPException(409, "persistent V2 switch port scope changed", headers=_NO_STORE)
+        device, address = _id(device_id), _id(address_id)
+        if (device, address) != (owner.request.device_id, owner.request.address_id):
+            raise HTTPException(403, "switch port target differs from approved scope", headers=_NO_STORE)
+        if not site.active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        try:
+            return {
+                "site_id": encode_id(site.site_id), "launch_id": launch_id,
+                "device_id": encode_id(device), "address_id": encode_id(address),
+                **owner.run(dispatch_id=request.headers.get("x-netconsole-switch-port-request")),
+            }
+        except PermissionError:
+            raise HTTPException(403, "operator switch port approval unavailable", headers=_NO_STORE) from None
+        except (OSError, sqlite3.DatabaseError, ValueError, RuntimeError):
+            raise HTTPException(503, "switch port collection did not publish current", headers=_NO_STORE) from None
 
 
 __all__ = ["install_persistent_switch_ports_route"]
