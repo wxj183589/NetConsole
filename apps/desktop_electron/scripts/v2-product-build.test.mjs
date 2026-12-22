@@ -3,7 +3,7 @@ import { mkdtemp, readFile, rm, stat } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join, resolve } from 'node:path'
 import { test } from 'node:test'
-import { buildV2Product } from './build.mjs'
+import { buildV2Product, V2_PRODUCT_VERSION } from './build.mjs'
 
 test('builds the isolated V2 product bundle with its startup identity', async () => {
   const root = await mkdtemp(join(tmpdir(), 'netconsole-v2-product-build-'))
@@ -14,8 +14,12 @@ test('builds the isolated V2 product bundle with its startup identity', async ()
 
     assert.equal(packageJson.name, 'netconsole-v2-product')
     assert.equal(packageJson.main, 'dist/main/index.cjs')
+    assert.equal(packageJson.version, V2_PRODUCT_VERSION)
     assert.equal(packageJson.build.appId, 'com.loveok.netconsole.v2')
     const locked = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+    assert.notEqual(packageJson.version, locked.version)
+    assert.match(packageJson.version, /^1\.6\.\d+-dev\.\d+$/u)
+    assert.doesNotMatch(packageJson.version, /rc\d*$/iu)
     assert.equal(packageJson.build.electronVersion, locked.devDependencies.electron)
     assert.equal(packageJson.build.forceCodeSigning, false)
     assert.equal(packageJson.build?.extraResources?.[0]?.to, 'backend')
@@ -40,6 +44,7 @@ test('emits official isolated V2 portable and NSIS target contracts', async () =
     try {
       const productApp = await buildV2Product(root, target)
       const generated = JSON.parse(await readFile(resolve(productApp, 'package.json'), 'utf8'))
+      assert.equal(generated.version, V2_PRODUCT_VERSION)
       assert.deepEqual(generated.build.win.target, [{ target, arch: ['x64'] }])
       assert.equal(generated.build.appId, 'com.loveok.netconsole.v2')
       assert.equal(generated.build.forceCodeSigning, false)
