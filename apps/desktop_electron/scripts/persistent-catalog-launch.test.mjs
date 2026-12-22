@@ -66,6 +66,13 @@ test('readiness requires existing session header, no-store, exact persistent sco
       await assert.rejects(confirmCatalogReadiness({ ...config, port }), /scope mismatch/)
     }
     await assert.rejects(confirmCatalogReadiness({ ...config, token: 'wrong', port }), /not authenticated/)
+    extra = {}
+    await assert.rejects(confirmCatalogReadiness({ ...config, port, copyReadonly: true }), /scope mismatch/)
+    extra = { stopped_copy_readonly: false }
+    await assert.rejects(confirmCatalogReadiness({ ...config, port, copyReadonly: true }), /scope mismatch/)
+    extra = { stopped_copy_readonly: true }
+    assert.equal(await confirmCatalogReadiness({ ...config, port, copyReadonly: true }), `http://127.0.0.1:${port}`)
+    await assert.rejects(confirmCatalogReadiness({ ...config, port }), /scope mismatch/)
   } finally { await new Promise(resolve => server.close(resolve)) }
 })
 
@@ -162,7 +169,7 @@ function syntheticShutdown(confirmedClosed = () => false) {
 test('unconfirmed shutdown retains owned child and retries only observation', async () => {
   let closedEvent = false
   const { child, commands, shutdown } = syntheticShutdown(() => closedEvent)
-  await assert.rejects(shutdown.close(), /close unconfirmed/)
+  await assert.rejects(shutdown.close(), error => error.childExited === false && /close unconfirmed/.test(error.message))
   closedEvent = true
   // An acknowledgement is not process-exit evidence.
   await assert.rejects(shutdown.close(), /close unconfirmed/)
@@ -177,8 +184,8 @@ test('a presented child needs both exact clean process exit and closed event', a
     const { child, commands, shutdown } = syntheticShutdown(() => ack)
     const close = shutdown.close()
     child.emit('close', code, signal)
-    await assert.rejects(close, /close unconfirmed/)
-    await assert.rejects(shutdown.close(), /close unconfirmed/)
+    await assert.rejects(close, error => error.childExited === true && /close unconfirmed/.test(error.message))
+    await assert.rejects(shutdown.close(), error => error.childExited === true)
     assert.deepEqual(commands, ['{"command":"shutdown"}\n'])
   }
 })
@@ -444,7 +451,7 @@ test('credential IPC sender must be the exact live isolated modal main frame and
   assert.equal(isTrustedFitApPromptSender({sender:webContents,senderFrame:frame}, modal, url), false)
 })
 
-test('actual product child opens only exact independently selected copy digest and no writer surface', {
+for (const mode of ['clean', 'nonzero', 'partial', 'missing-ready-copy-flag']) test('actual product copy child lifecycle: ' + mode, {
   skip: process.platform === 'win32' || /\s/u.test(process.execPath),
 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'netconsole-v2-copy-read-'))
@@ -470,14 +477,19 @@ input.on('line', line => {
       }
       res.setHeader('Cache-Control', 'no-store')
       res.end(JSON.stringify({model:'netconsole-v2-integer',schema_version:1,status:'ready',
-        profile:'persistent-readonly',site_id:'${siteId}',launch_id:command.launch_id}))
+        profile:'persistent-readonly',site_id:'${siteId}',launch_id:command.launch_id,
+        ...('${mode}' === 'missing-ready-copy-flag' ? {} : {stopped_copy_readonly:true})}))
     })
     server.listen(0,'127.0.0.1', () => emit({event:'listening',port:server.address().port,
       site_id:'${siteId}',site_choices:['${siteId}'],requested_launch_id:command.launch_id,
       launch_id:command.launch_id,stopped_copy_readonly:true}))
   } else if (command.command === 'shutdown') {
     input.close()
-    server.close(() => emit({event:'closed'}))
+    server.close(() => {
+      emit({event:'closed'})
+      if ('${mode}' === 'nonzero') process.exitCode = 1
+      if ('${mode}' === 'partial') process.stdout.write('partial')
+    })
     server.closeAllConnections()
   }
 })
@@ -487,6 +499,11 @@ input.on('line', line => {
   try {
     await assert.rejects(launchApprovedCatalog(approved, { surface:'product', copyReaderDigest:digest, requestedSiteId:'1' }), /selection/)
     await assert.rejects(launchApprovedCatalog(approved, { surface:'catalog', copyReaderDigest:digest }), /selection/)
+    if (mode === 'missing-ready-copy-flag') {
+      await assert.rejects(launchApprovedCatalog(approved, { surface:'product', copyReaderDigest:digest, timeoutMs:3000 }),
+        error => error.childClosed === true)
+      return
+    }
     owned = await launchApprovedCatalog(approved, { surface:'product', copyReaderDigest:digest, timeoutMs:3000 })
     assert.equal(owned.copyReadonly, true)
     assert.equal(owned.siteId, siteId)
@@ -495,9 +512,19 @@ input.on('line', line => {
     assert.equal(owned.exportStaticSnapshot, undefined)
     assert.equal(owned.provideFitApCredential, undefined)
     assert.equal(owned.copyReaderScope, undefined)
-    await owned.close()
+    const statuses = []
+    owned.onBackendStatusChanged(status => statuses.push(status.state))
+    if (mode === 'clean') {
+      await owned.close()
+      assert.deepEqual(statuses, ['stopped'])
+      assert.equal((await owned.getBackendStatus()).state, 'stopped')
+    } else {
+      await assert.rejects(owned.close(), error => error.childExited === true)
+      assert.deepEqual(statuses, ['failed'])
+      assert.equal((await owned.getBackendStatus()).state, 'failed')
+    }
   } finally {
-    await owned?.close()
+    await owned?.close().catch(() => undefined)
     await unlink(executable)
     await rmdir(root)
   }

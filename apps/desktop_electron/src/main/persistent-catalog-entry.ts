@@ -74,9 +74,23 @@ export async function startSelectedPersistentCatalog(
       },
       present: (owned) => presentPersistentCatalog(owned, window => { currentWindow = window }, () => stopping, surface),
       isStopping: () => stopping,
-      onCloseUnconfirmed: async () => {
+      onCloseUnconfirmed: async context => {
         process.stderr.write('NETCONSOLE_V2_OWNED_SHUTDOWN_UNCONFIRMED\n')
         await app.whenReady()
+        if (context?.copyReadonly) {
+          await dialog.showMessageBox(context.terminal ? {
+            type: 'warning', title: 'NetConsole V2 · 副本异常退出',
+            message: '已确认只读副本后端进程退出，但没有正常关闭证明。',
+            detail: '本次操作未确认正常结束。不会自动切站、重新打开副本或启动采集。请核查后重新打开软件。',
+            buttons: ['关闭软件'], defaultId: 0, cancelId: 0, noLink: true,
+          } : {
+            type: 'warning', title: 'NetConsole V2 · 副本关闭尚未确认',
+            message: '只读副本历史查询尚未确认停止，禁止切站和退出。',
+            detail: '等待已发出的关闭命令完成。再次核验只观察原后端，不重复发送命令或强制结束进程。',
+            buttons: ['再次核验'], defaultId: 0, cancelId: 0, noLink: true,
+          })
+          return
+        }
         await dialog.showMessageBox({
           type: 'warning', title: 'NetConsole V2 · 停止尚未确认',
           message: '旧局点后端关闭或采集排空尚未确认，禁止切站和退出。',

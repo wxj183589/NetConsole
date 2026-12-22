@@ -174,7 +174,7 @@ export async function collectApprovedFitApOptical(baseUrl, token, scope, dispatc
   return result.status
 }
 
-export async function confirmCatalogReadiness({ port, token, launchId, siteId, signal }) {
+export async function confirmCatalogReadiness({ port, token, launchId, siteId, signal, copyReadonly = false }) {
   if (!Number.isInteger(port) || port < 1 || port > 65535) throw new Error('Invalid Catalog listener')
   const baseUrl = `http://127.0.0.1:${port}`
   const response = await fetch(baseUrl + '/api/v2/integer/ready', {
@@ -189,6 +189,7 @@ export async function confirmCatalogReadiness({ port, token, launchId, siteId, s
     ready?.model !== 'netconsole-v2-integer' || ready?.schema_version !== 1
     || ready?.profile !== profile || ready?.status !== 'ready' || ready?.launch_id !== launchId
     || String(ready?.site_id) !== siteId
+    || (copyReadonly ? ready?.stopped_copy_readonly !== true : ready?.stopped_copy_readonly === true)
     || (BigInt(siteId) > BigInt(Number.MAX_SAFE_INTEGER) && typeof ready?.site_id !== 'string')
   ) throw new Error('Catalog readiness scope mismatch')
   return baseUrl
@@ -252,7 +253,7 @@ export function createCatalogChildShutdown(child, { confirmedClosed, timeoutMs =
     const settled = await waitForExit()
     if (!settled || (requireClosedEvent && (
       settled.code !== 0 || settled.signal !== null || !confirmedClosed()
-    ))) throw new Error('Catalog child close unconfirmed')
+    ))) throw Object.assign(new Error('Catalog child close unconfirmed'), { childExited: settled !== undefined })
   }
 
   return {
@@ -528,13 +529,13 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   })
   const statusListeners = new Set()
   const getBackendStatus = async () => {
-    if (childExited && childExitClean && closedEvent && !protocolFailure) return { state: 'stopped' }
+    if (childExited && childExitClean && closedEvent && !protocolFailure && (!copyReadonly || buffered.length === 0)) return { state: 'stopped' }
     if (childExited || protocolFailure || shutdown.requested() || announced === undefined || launchId === undefined) {
       return { state: 'failed' }
     }
     try {
       const baseUrl = await confirmCatalogReadiness({
-        port: announced, token, launchId, siteId, signal: AbortSignal.timeout(2000),
+        port: announced, token, launchId, siteId, signal: AbortSignal.timeout(2000), copyReadonly,
       })
       return childExited || protocolFailure || shutdown.requested()
         ? { state: 'failed' } : { state: 'ready', baseUrl }
@@ -544,11 +545,11 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     statusListeners.add(listener)
     return () => statusListeners.delete(listener)
   }
-  child.once('exit', (code, signal) => {
+  child.once(copyReadonly ? 'close' : 'exit', (code, signal) => {
     childExited = true
     childExitClean = code === 0 && signal === null
     for (const listener of statusListeners) {
-      try { listener({ state: childExitClean && closedEvent && !protocolFailure ? 'stopped' : 'failed' }) } catch { /* owner closed */ }
+      try { listener({ state: childExitClean && closedEvent && !protocolFailure && (!copyReadonly || buffered.length === 0) ? 'stopped' : 'failed' }) } catch { /* owner closed */ }
     }
     statusListeners.clear()
     if (actionPending) actionUncertain = true
@@ -562,7 +563,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     while (!deadline.aborted && !protocolFailure && !childExited) {
       if (announced !== undefined && siteId !== undefined && launchId !== undefined) {
         try {
-          const baseUrl = await confirmCatalogReadiness({ port: announced, token, launchId, siteId, signal: deadline })
+          const baseUrl = await confirmCatalogReadiness({ port: announced, token, launchId, siteId, signal: deadline, copyReadonly })
           if (!protocolFailure && !childExited) return Object.freeze({
             baseUrl, launchId, siteId, token, siteChoices: Object.freeze([...siteChoices]),
             getBackendStatus, onBackendStatusChanged, copyReadonly,
