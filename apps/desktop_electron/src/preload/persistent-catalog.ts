@@ -13,5 +13,7 @@ contextBridge.exposeInMainWorld('netconsoleDesktop', Object.freeze({
     ipcRenderer.on(DESKTOP_IPC.backendStatusChanged, receive)
     return () => ipcRenderer.removeListener(DESKTOP_IPC.backendStatusChanged, receive)
   },
-  reportRendererReady: (report: unknown) => ipcRenderer.send(DESKTOP_IPC.rendererReady, report),
+  reportRendererReady: (report: unknown) => {
+    void ipcRenderer.invoke(DESKTOP_IPC.rendererReady, report).catch(() => undefined)
+  },
 }))
