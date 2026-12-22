@@ -1,0 +1,468 @@
+{
+  "100k": {
+    "hb_exact_read": {
+      "cpu_ms": 253.244,
+      "fact_rows_per_s": 3966.6,
+      "ops_per_s": 3966.6,
+      "p50_ms": 0.23309,
+      "p95_ms": 0.30245,
+      "p99_ms": 0.40795,
+      "process_io_bytes": {
+        "cancelled_write_bytes": 0,
+        "read_bytes": 0,
+        "write_bytes": 0
+      },
+      "samples": 1000
+    },
+    "hb_publish_1": {
+      "cpu_ms": 103.288,
+      "fact_rows_per_s": 311.7,
+      "ops_per_s": 311.7,
+      "p50_ms": 3.09596,
+      "p95_ms": 3.90281,
+      "p99_ms": 5.52872,
+      "process_io_bytes": {
+        "cancelled_write_bytes": 0,
+        "read_bytes": 0,
+        "write_bytes": 2867200
+      },
+      "samples": 100
+    },
+    "hb_read_profile": {
+      "profiled_total_s": 0.070224,
+      "samples": 200,
+      "top_exclusive": [
+        {
+          "calls": 1200,
+          "cumulative_s": 0.032356,
+          "function": "~:0 <method 'execute' of 'sqlite3.Connection' objects>",
+          "self_s": 0.032356
+        },
+        {
+          "calls": 200,
+          "cumulative_s": 0.009531,
+          "function": "~:0 <built-in method _sqlite3.connect>",
+          "self_s": 0.007687
+        },
+        {
+          "calls": 200,
+          "cumulative_s": 0.003317,
+          "function": "~:0 <method 'close' of 'sqlite3.Connection' objects>",
+          "self_s": 0.003317
+        },
+        {
+          "calls": 600,
+          "cumulative_s": 0.002326,
+          "function": "~:0 <built-in method posix.stat>",
+          "self_s": 0.001914
+        },
+        {
+          "calls": 600,
+          "cumulative_s": 0.001865,
+          "function": "~:0 <method 'split' of 'str' objects>",
+          "self_s": 0.001865
+        },
+        {
+          "calls": 200,
+          "cumulative_s": 0.008485,
+          "function": "v2_integer_foundation.py:144 _verify_formal_heartbeat_schema",
+          "self_s": 0.001065
+        },
+        {
+          "calls": 400,
+          "cumulative_s": 0.001027,
+          "function": "~:0 <method 'fetchall' of 'sqlite3.Cursor' objects>",
+          "self_s": 0.001027
+        },
+        {
+          "calls": 200,
+          "cumulative_s": 0.00188,
+          "function": "pathlib.py:387 _parse_path",
+          "self_s": 0.001022
+        },
+        {
+          "calls": 600,
+          "cumulative_s": 0.004698,
+          "function": "pathlib.py:628 with_name",
+          "self_s": 0.001018
+        },
+        {
+          "calls": 200,
+          "cumulative_s": 0.051355,
+          "function": "v2_persistent_catalog.py:138 _open",
+          "self_s": 0.000998
+        }
+      ]
+    },
+    "heartbeat_rows": 50000,
+    "history_bytes_after_writes": 21704704,
+    "history_bytes_before_writes": 21614592,
+    "integrity": "PASS",
+    "process_max_rss_kib": 23256,
+    "qp_exact_read_ab": {
+      "baseline": {
+        "cpu_ms": 415.611,
+        "fact_rows_per_s": 7246.9,
+        "ops_per_s": 2415.6,
+        "p50_ms": 0.39071,
+        "p95_ms": 0.57028,
+        "p99_ms": 0.80901,
+        "samples": 1000
+      },
+      "candidate": {
+        "cpu_ms": 432.248,
+        "fact_rows_per_s": 6992.1,
+        "ops_per_s": 2330.7,
+        "p50_ms": 0.36354,
+        "p95_ms": 0.5187,
+        "p99_ms": 0.77474,
+        "samples": 1000
+      },
+      "combined_process_io_bytes": {
+        "cancelled_write_bytes": 0,
+        "read_bytes": 0,
+        "write_bytes": 0
+      },
+      "identical_digest": "576eeee0068ce0767ddacb6389b5223ee42daf44e3ce60428ff26b8c1f65b2a9"
+    },
+    "qp_publish_3": {
+      "cpu_ms": 104.525,
+      "fact_rows_per_s": 783.4,
+      "ops_per_s": 261.1,
+      "p50_ms": 3.35167,
+      "p95_ms": 5.02448,
+      "p99_ms": 11.36134,
+      "process_io_bytes": {
+        "cancelled_write_bytes": 0,
+        "read_bytes": 0,
+        "write_bytes": 3833856
+      },
+      "samples": 100
+    },
+    "qp_read_profile": {
+      "profiled_total_s": 0.103085,
+      "samples": 200,
+      "top_exclusive": [
+        {
+          "calls": 1200,
+          "cumulative_s": 0.036277,
+          "function": "~:0 <method 'execute' of 'sqlite3.Connection' objects>",
+          "self_s": 0.036277
+        },
+        {
+          "calls": 400,
+          "cumulative_s": 0.011953,
+          "function": "~:0 <method 'sub' of 're.Pattern' objects>",
+          "self_s": 0.011953
+        },
+        {
+          "calls": 200,
+          "cumulative_s": 0.008932,
+          "function": "~:0 <built-in method _sqlite3.connect>",
+          "self_s": 0.007036
+        },
+        {
+          "calls": 200,
+          "cumulative_s": 0.102346,
+          "function": "v2_persistent_quick_ping_facts.py:70 _read_published_facts",
+          "self_s": 0.005583
+        },
+        {
+          "calls": 200,
+          "cumulative_s": 0.00364,
+          "function": "~:0 <method 'close' of 'sqlite3.Connection' objects>",
+          "self_s": 0.00364
+        },
+        {
+          "calls": 200,
+          "cumulative_s": 0.00239,
+          "function": "encoder.py:205 iterencode",
+          "self_s": 0.00239
+        },
+        {
+          "calls": 400,
+          "cumulative_s": 0.002041,
+          "function": "~:0 <method 'fetchall' of 'sqlite3.Cursor' objects>",
+          "self_s": 0.002041
+        },
+        {
+          "calls": 600,
+          "cumulative_s": 0.002351,
+          "function": "~:0 <built-in method posix.stat>",
+          "self_s": 0.001992
+        },
+        {
+          "calls": 1200,
+          "cumulative_s": 0.001979,
+          "function": "~:0 <method 'fullmatch' of 're.Pattern' objects>",
+          "self_s": 0.001979
+        },
+        {
+          "calls": 600,
+          "cumulative_s": 0.001711,
+          "function": "~:0 <method 'isoformat' of 'datetime.datetime' objects>",
+          "self_s": 0.001711
+        }
+      ]
+    },
+    "query_plans": {
+      "heartbeat_exact": [
+        [
+          3,
+          0,
+          39,
+          "SEARCH heartbeat_facts USING PRIMARY KEY (run_id=? AND sequence=?)"
+        ]
+      ],
+      "quick_ping_exact": [
+        [
+          3,
+          0,
+          56,
+          "SEARCH quick_ping_facts USING PRIMARY KEY (session_id=?)"
+        ]
+      ]
+    },
+    "quick_ping_rows": 50001,
+    "seed_ms_excluded_from_latency": 806.552
+  },
+  "1m": {
+    "hb_exact_read": {
+      "cpu_ms": 261.513,
+      "fact_rows_per_s": 3841.6,
+      "ops_per_s": 3841.6,
+      "p50_ms": 0.23878,
+      "p95_ms": 0.37031,
+      "p99_ms": 0.58267,
+      "process_io_bytes": {
+        "cancelled_write_bytes": 0,
+        "read_bytes": 0,
+        "write_bytes": 0
+      },
+      "samples": 1000
+    },
+    "hb_publish_1": {
+      "cpu_ms": 135.323,
+      "fact_rows_per_s": 199.9,
+      "ops_per_s": 199.9,
+      "p50_ms": 4.16051,
+      "p95_ms": 9.27371,
+      "p99_ms": 13.51633,
+      "process_io_bytes": {
+        "cancelled_write_bytes": 0,
+        "read_bytes": 0,
+        "write_bytes": 2842624
+      },
+      "samples": 100
+    },
+    "hb_read_profile": {
+      "profiled_total_s": 0.085908,
+      "samples": 200,
+      "top_exclusive": [
+        {
+          "calls": 1200,
+          "cumulative_s": 0.040015,
+          "function": "~:0 <method 'execute' of 'sqlite3.Connection' objects>",
+          "self_s": 0.040015
+        },
+        {
+          "calls": 200,
+          "cumulative_s": 0.011489,
+          "function": "~:0 <built-in method _sqlite3.connect>",
+          "self_s": 0.008991
+        },
+        {
+          "calls": 200,
+          "cumulative_s": 0.004279,
+          "function": "~:0 <method 'close' of 'sqlite3.Connection' objects>",
+          "self_s": 0.004279
+        },
+        {
+          "calls": 600,
+          "cumulative_s": 0.002297,
+          "function": "~:0 <method 'split' of 'str' objects>",
+          "self_s": 0.002297
+        },
+        {
+          "calls": 600,
+          "cumulative_s": 0.002731,
+          "function": "~:0 <built-in method posix.stat>",
+          "self_s": 0.002242
+        },
+        {
+          "calls": 200,
+          "cumulative_s": 0.060959,
+          "function": "v2_persistent_catalog.py:138 _open",
+          "self_s": 0.001335
+        },
+        {
+          "calls": 400,
+          "cumulative_s": 0.001324,
+          "function": "~:0 <method 'fetchall' of 'sqlite3.Cursor' objects>",
+          "self_s": 0.001324
+        },
+        {
+          "calls": 1200,
+          "cumulative_s": 0.001305,
+          "function": "~:0 <method 'join' of 'str' objects>",
+          "self_s": 0.001305
+        },
+        {
+          "calls": 600,
+          "cumulative_s": 0.005552,
+          "function": "pathlib.py:628 with_name",
+          "self_s": 0.001255
+        },
+        {
+          "calls": 200,
+          "cumulative_s": 0.010804,
+          "function": "v2_integer_foundation.py:144 _verify_formal_heartbeat_schema",
+          "self_s": 0.001228
+        }
+      ]
+    },
+    "heartbeat_rows": 500000,
+    "history_bytes_after_writes": 220762112,
+    "history_bytes_before_writes": 220663808,
+    "integrity": "PASS",
+    "process_max_rss_kib": 23340,
+    "qp_exact_read_ab": {
+      "baseline": {
+        "cpu_ms": 479.786,
+        "fact_rows_per_s": 6262.9,
+        "ops_per_s": 2087.6,
+        "p50_ms": 0.41685,
+        "p95_ms": 0.67938,
+        "p99_ms": 1.0676,
+        "samples": 1000
+      },
+      "candidate": {
+        "cpu_ms": 441.822,
+        "fact_rows_per_s": 6783.0,
+        "ops_per_s": 2261.0,
+        "p50_ms": 0.38992,
+        "p95_ms": 0.62404,
+        "p99_ms": 1.43802,
+        "samples": 1000
+      },
+      "combined_process_io_bytes": {
+        "cancelled_write_bytes": 0,
+        "read_bytes": 0,
+        "write_bytes": 0
+      },
+      "identical_digest": "1d33fb4085fd078ce5a36bb69774d02ec7e9d00fa8fd7753fad142e9bb53287e"
+    },
+    "qp_publish_3": {
+      "cpu_ms": 149.608,
+      "fact_rows_per_s": 553.6,
+      "ops_per_s": 184.5,
+      "p50_ms": 4.68922,
+      "p95_ms": 8.30364,
+      "p99_ms": 15.2369,
+      "process_io_bytes": {
+        "cancelled_write_bytes": 0,
+        "read_bytes": 0,
+        "write_bytes": 3866624
+      },
+      "samples": 100
+    },
+    "qp_read_profile": {
+      "profiled_total_s": 0.151879,
+      "samples": 200,
+      "top_exclusive": [
+        {
+          "calls": 1200,
+          "cumulative_s": 0.053115,
+          "function": "~:0 <method 'execute' of 'sqlite3.Connection' objects>",
+          "self_s": 0.053115
+        },
+        {
+          "calls": 400,
+          "cumulative_s": 0.017716,
+          "function": "~:0 <method 'sub' of 're.Pattern' objects>",
+          "self_s": 0.017716
+        },
+        {
+          "calls": 200,
+          "cumulative_s": 0.013916,
+          "function": "~:0 <built-in method _sqlite3.connect>",
+          "self_s": 0.011009
+        },
+        {
+          "calls": 200,
+          "cumulative_s": 0.150782,
+          "function": "v2_persistent_quick_ping_facts.py:70 _read_published_facts",
+          "self_s": 0.007679
+        },
+        {
+          "calls": 200,
+          "cumulative_s": 0.005497,
+          "function": "~:0 <method 'close' of 'sqlite3.Connection' objects>",
+          "self_s": 0.005497
+        },
+        {
+          "calls": 200,
+          "cumulative_s": 0.003754,
+          "function": "encoder.py:205 iterencode",
+          "self_s": 0.003754
+        },
+        {
+          "calls": 600,
+          "cumulative_s": 0.003741,
+          "function": "~:0 <built-in method posix.stat>",
+          "self_s": 0.003189
+        },
+        {
+          "calls": 400,
+          "cumulative_s": 0.002981,
+          "function": "~:0 <method 'fetchall' of 'sqlite3.Cursor' objects>",
+          "self_s": 0.002981
+        },
+        {
+          "calls": 1200,
+          "cumulative_s": 0.002697,
+          "function": "~:0 <method 'fullmatch' of 're.Pattern' objects>",
+          "self_s": 0.002697
+        },
+        {
+          "calls": 600,
+          "cumulative_s": 0.002272,
+          "function": "~:0 <method 'isoformat' of 'datetime.datetime' objects>",
+          "self_s": 0.002272
+        }
+      ]
+    },
+    "query_plans": {
+      "heartbeat_exact": [
+        [
+          3,
+          0,
+          39,
+          "SEARCH heartbeat_facts USING PRIMARY KEY (run_id=? AND sequence=?)"
+        ]
+      ],
+      "quick_ping_exact": [
+        [
+          3,
+          0,
+          56,
+          "SEARCH quick_ping_facts USING PRIMARY KEY (session_id=?)"
+        ]
+      ]
+    },
+    "quick_ping_rows": 500001,
+    "seed_ms_excluded_from_latency": 9218.654
+  },
+  "commit": "c53586e96c8a772a6f5390ba351533ae69eb21e0",
+  "cpu_count": 9,
+  "interpretation": {
+    "decision": "BASELINE_ONLY; do not adopt the narrow immutable expected-DDL pre-normalization experiment. Same output digest, but at 1M p95 is only about 8% faster and p99 is worse. At 100k candidate CPU is worse; the benefit is small and inconsistent.",
+    "next_bottleneck": "Actual database reads already use exact primary-key lookups. Profile shows per-call SQLite execute/connect/close, not unrelated-row scan. Rollback-format FULL commit and mandatory cold read-back dominate publication latency; examine bounded same-run batching only after native authority, Raw receipt, transaction and crash semantics can be maintained.",
+    "not_measured": "No broad multi-run device/time index product route exists in this tested implementation; prior Quick Ping remains exactly three authorized probes, Heartbeat exact one slot. No device/SSH/Windows NTFS/Electron, physical cold disk, true Raw or endurance claim. No extrapolation to 100x and no production change.",
+    "safety": "Temporary generated fixture deleted on normal completion; only reproducible source and aggregate evidence retained."
+  },
+  "kernel": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "python": "3.12.16",
+  "scope": "Repository calls with new SQLite connection each read and FULL/DELETE commit, OS filesystem cache uncontrolled; not Windows native Raw or real devices / end-to-end. Deterministic synthetic receipt strings, exact Fact content validated; same database for read A/B. Timed calls exclude synthetic argument construction and output digest/outer equality checks. Linux /proc/self/io bytes are process-attributed filesystem I/O, not physical device telemetry.",
+  "sqlite": "3.55.0"
+}
