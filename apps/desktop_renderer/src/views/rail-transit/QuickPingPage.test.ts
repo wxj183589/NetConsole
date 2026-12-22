@@ -9,7 +9,7 @@ import pageSource from './QuickPingPage.vue?raw'
 
 const api = vi.hoisted(() => ({ list: vi.fn(), get: vi.fn(), start: vi.fn(), stop: vi.fn(), stopTarget: vi.fn(), samples: vi.fn() }))
 const nativeApi = vi.hoisted(() => ({
-  ready: vi.fn(), target: vi.fn(), devices: vi.fn(), device: vi.fn(), start: vi.fn(), stop: vi.fn(), history: vi.fn(),
+  ready: vi.fn(), target: vi.fn(), devices: vi.fn(), device: vi.fn(), status: vi.fn(), start: vi.fn(), stop: vi.fn(), history: vi.fn(),
 }))
 const runtime = vi.hoisted(() => ({
   config: {} as { integerPersistentReadOnly?: { siteId: string; launchId: string } },
@@ -25,6 +25,7 @@ vi.mock('../../api/v2IntegerCatalog', () => ({
   getIntegerQuickPingApprovedTarget: nativeApi.target,
   listIntegerCatalogDevices: nativeApi.devices,
   getIntegerCatalogDevice: nativeApi.device,
+  getIntegerQuickPingStatus: nativeApi.status,
   startIntegerQuickPing: nativeApi.start,
   stopIntegerQuickPing: nativeApi.stop,
   getIntegerQuickPingHistory: nativeApi.history,
@@ -76,6 +77,7 @@ describe('QuickPingPage', () => {
     nativeApi.target.mockResolvedValue(nativeTarget)
     nativeApi.devices.mockResolvedValue({ site_id: nativeScope.siteId, launch_id: nativeScope.launchId, items: [{ device_id: 11, name: 'AC-1', kind: 'ac', org_id: null, retired: false }], next_cursor: null, has_more: false })
     nativeApi.device.mockResolvedValue(nativeDetail(11, 'AC-1'))
+    nativeApi.status.mockResolvedValue({ site_id: nativeScope.siteId, launch_id: nativeScope.launchId, status: 'ready' })
   }
 
   it('uses the mature selection and finite-result workflow without legacy task APIs', async () => {
@@ -113,6 +115,48 @@ describe('QuickPingPage', () => {
     )
     expect(api.start).not.toHaveBeenCalled()
     expect(api.list).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('restores a running native task from the V2 status caller after page re-entry', async () => {
+    enableNative()
+    nativeApi.status.mockResolvedValue({
+      site_id: nativeScope.siteId, launch_id: nativeScope.launchId, status: 'running', task_id: 101, session_id: 202,
+    })
+    const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: true } })
+    await flushPromises()
+    const vm = wrapper.vm as unknown as {
+      nativeState: string; nativeTaskId: string; nativeSessionId: string; nativeCanStart: boolean; nativeCanStop: boolean; nativeFacts: unknown[]
+    }
+    expect(nativeApi.status).toHaveBeenCalledWith(nativeScope.siteId, nativeScope.launchId, expect.any(AbortSignal))
+    expect(vm.nativeState).toBe('检测中')
+    expect(vm.nativeTaskId).toBe('101')
+    expect(vm.nativeSessionId).toBe('202')
+    expect(vm.nativeCanStart).toBe(false)
+    expect(vm.nativeCanStop).toBe(true)
+    expect(vm.nativeFacts).toEqual([])
+    expect(nativeApi.history).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('restores completed native facts through the same V2 History mapping', async () => {
+    enableNative()
+    nativeApi.status.mockResolvedValue({
+      site_id: nativeScope.siteId, launch_id: nativeScope.launchId, status: 'completed', task_id: 101, session_id: 202,
+      completion_witness: 'PERSISTED',
+    })
+    nativeApi.history.mockResolvedValue({
+      site_id: nativeScope.siteId, launch_id: nativeScope.launchId, task_id: 101, session_id: 202,
+      facts: [{ probe_sequence: 0, received_at: '2026-12-22T05:00:00Z', outcome: 'REPLY', rtt_ms: 4 }],
+    })
+    const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: true } })
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { nativeState: string; nativeFacts: unknown[] }
+    expect(vm.nativeState).toBe('已完成')
+    expect(vm.nativeFacts).toHaveLength(1)
+    expect(nativeApi.history).toHaveBeenCalledWith(
+      nativeScope.siteId, nativeScope.launchId, '101', '202', expect.objectContaining({ limit: 3 }),
+    )
     wrapper.unmount()
   })
 

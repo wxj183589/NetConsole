@@ -8,9 +8,9 @@ import QuickPingChart from '../../components/ground-unattended/QuickPingChart.vu
 import { isFeatureEnabled, isFeatureVisible } from '../../features'
 import { t } from '../../i18n/runtime'
 import {
-  getIntegerCatalogDevice, getIntegerQuickPingApprovedTarget, getIntegerQuickPingHistory, getIntegerRuntimeReady,
+  getIntegerCatalogDevice, getIntegerQuickPingApprovedTarget, getIntegerQuickPingHistory, getIntegerQuickPingStatus, getIntegerRuntimeReady,
   listIntegerCatalogDevices, startIntegerQuickPing, stopIntegerQuickPing, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail,
-  type IntegerQuickPingApprovedTarget, type IntegerQuickPingFact,
+  type IntegerQuickPingApprovedTarget, type IntegerQuickPingFact, type IntegerQuickPingStatus,
 } from '../../api/v2IntegerCatalog'
 import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
@@ -48,7 +48,7 @@ const nativeSelectedAddress = computed(() => nativeAddresses.value.find((item) =
 const nativeCanStart = computed(() => {
   const approved = nativeApprovedTarget.value
   const address = nativeSelectedAddress.value
-  return Boolean(nativeScope.value && approved && nativeDeviceId.value === String(approved.device_id)
+  return Boolean(nativeState.value === '未开始' && nativeScope.value && approved && nativeDeviceId.value === String(approved.device_id)
     && address && nativeAddressId.value === String(approved.address_id)
     && address.role === approved.role && address.address === approved.address)
 })
@@ -104,6 +104,15 @@ function currentNativeScope(): { siteId: string; launchId: string } | undefined 
 function exactNativeScope(scope: { siteId: string; launchId: string }): boolean {
   const current = currentNativeScope()
   return current?.siteId === scope.siteId && current.launchId === scope.launchId
+}
+
+function nativeStatusLabel(status: IntegerQuickPingStatus): string {
+  if (status.status === 'running') return '检测中'
+  if (status.status === 'completed') return status.completion_witness === 'PERSISTED' ? '已完成' : '已完成，结果待确认'
+  if (status.status === 'cancelled') return '已取消'
+  if (status.status === 'failed') return '失败'
+  if (status.status === 'drain_unconfirmed') return '停止未确认'
+  return '未开始'
 }
 
 async function loadNativeDevice(deviceId: string): Promise<void> {
@@ -185,6 +194,19 @@ async function initializeNative(): Promise<void> {
     }
     if (!nativeDevice.value) throw new Error('当前设备信息暂时不可用')
     nativeAddressId.value = String(approved.address_id)
+    const status = await getIntegerQuickPingStatus(scope.siteId, scope.launchId, controller.signal)
+    if (generation !== nativeGeneration || controller.signal.aborted) return
+    if (String(status.site_id) !== scope.siteId || status.launch_id !== scope.launchId) {
+      throw new Error('Quick Ping 状态与当前局点不匹配')
+    }
+    nativeState.value = nativeStatusLabel(status)
+    if (status.task_id !== undefined) nativeTaskId.value = String(status.task_id)
+    if (status.session_id !== undefined) nativeSessionId.value = String(status.session_id)
+    if (status.status === 'completed' && nativeTaskId.value && nativeSessionId.value) {
+      if (!await readNativeHistory(nativeTaskId.value, nativeSessionId.value, controller.signal)) {
+        throw new Error('已完成 Quick Ping 的历史结果暂时不可用')
+      }
+    }
   } catch (cause) {
     if (generation === nativeGeneration && !controller.signal.aborted) {
       nativeState.value = '暂不可用'
