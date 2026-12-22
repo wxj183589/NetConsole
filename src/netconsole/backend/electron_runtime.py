@@ -18,7 +18,7 @@ from typing import Callable, TextIO
 from urllib.parse import urlsplit
 
 import uvicorn
-from fastapi import FastAPI, HTTPException, Query, Response
+from fastapi import Body, FastAPI, HTTPException, Query, Response
 from fastapi.middleware.cors import CORSMiddleware
 from uvicorn._types import ASGISendEvent
 from uvicorn.protocols.utils import ClientDisconnected
@@ -502,15 +502,16 @@ def _build_integer_runtime(
         except ValueError as exc:
             raise HTTPException(status_code=400, detail="ID is outside SQLite integer range") from exc
 
+    def wire_item(item) -> dict:
+        values = item.__dict__ if hasattr(item, "__dict__") else {
+            field: getattr(item, field) for field in item.__slots__
+        }
+        return {
+            key: encode_id(value) if key.endswith("_id") and value is not None else value
+            for key, value in values.items()
+        }
+
     def wire_page(page) -> dict:
-        def wire_item(item) -> dict:
-            values = item.__dict__ if hasattr(item, "__dict__") else {
-                field: getattr(item, field) for field in item.__slots__
-            }
-            return {
-                key: encode_id(value) if key.endswith("_id") and value is not None else value
-                for key, value in values.items()
-            }
 
         return {
             "items": [wire_item(item) for item in page.items],
@@ -523,13 +524,106 @@ def _build_integer_runtime(
         response: Response,
         site_id: str,
         after_id: str | None = None,
+        name: str | None = Query(None, max_length=100),
+        device_id: str | None = None,
         limit: int = Query(100, ge=1, le=500),
     ) -> dict:
         response.headers["Cache-Control"] = "no-store"
         require_catalog_site(site_id)
         cursor = None if after_id is None else require_catalog_id(after_id)
-        page = IntegerCatalog(site).list_devices(after_id=cursor, limit=limit)
+        if name is None and device_id is None:
+            page = IntegerCatalog(site).list_devices(after_id=cursor, limit=limit)
+        else:
+            identity = None if device_id is None else require_catalog_id(device_id)
+            if name is not None and (identity is not None or not name or name != name.strip() or any(ord(c) < 32 for c in name)):
+                raise HTTPException(status_code=400, detail="invalid integer device search")
+            page = IntegerCatalog(site).find_devices(
+                name_contains=name, exact_device_id=identity, after_id=cursor, limit=limit,
+            )
         return {**binding, **wire_page(page)}
+
+    @app.get("/api/v2/integer/catalog/devices/{device_id}")
+    def get_integer_device(
+        response: Response,
+        site_id: str,
+        device_id: str,
+        after_address_id: str | None = None,
+        after_port_id: str | None = None,
+        limit: int = Query(100, ge=1, le=500),
+    ) -> dict:
+        response.headers["Cache-Control"] = "no-store"
+        require_catalog_site(site_id)
+        identity = require_catalog_id(device_id)
+        address_cursor = None if after_address_id is None else require_catalog_id(after_address_id)
+        port_cursor = None if after_port_id is None else require_catalog_id(after_port_id)
+        record = IntegerCatalog(site).get_device(
+            identity, after_address_id=address_cursor, after_port_id=port_cursor, limit=limit,
+        )
+        if record is None:
+            raise HTTPException(status_code=404, detail="integer device not found")
+        return {
+            **binding,
+            "device": wire_item(record.device),
+            "controller_id": None if record.controller_id is None else encode_id(record.controller_id),
+            "addresses": wire_page(record.addresses),
+            "ports": wire_page(record.ports),
+        }
+
+    def write_device_payload(payload: object, *, allow_address_omission: bool = False) -> dict[str, object | None]:
+        metadata_fields = {"name", "kind", "org_id"}
+        address_fields = {"primary_address", "backup_address"}
+        if type(payload) is not dict or set(payload) not in (
+            {"name", "kind", "org_id", "primary_address", "backup_address"},
+            metadata_fields if allow_address_omission else set(),
+        ):
+            raise HTTPException(status_code=422, detail="device payload must contain the native V2 fields")
+        if type(payload["name"]) is not str or type(payload["kind"]) is not str:
+            raise HTTPException(status_code=422, detail="device name and kind are required")
+        values: dict[str, object | None] = {"name": payload["name"], "kind": payload["kind"]}
+        for key in ("org_id",):
+            value = payload[key]
+            values[key] = None if value is None else require_catalog_id(str(value))
+        for key in address_fields:
+            if key not in payload:
+                continue
+            value = payload[key]
+            if value is not None and type(value) is not str:
+                raise HTTPException(status_code=422, detail=f"{key} must be a string or null")
+            values[key] = value
+        return values
+
+    @app.post("/api/v2/integer/catalog/devices")
+    def create_integer_device(response: Response, site_id: str, payload: object = Body(...)) -> dict:
+        response.headers["Cache-Control"] = "no-store"
+        require_catalog_site(site_id)
+        values = write_device_payload(payload)
+        try:
+            device_id = site.save_device(**values)
+        except (DatabaseError, ValueError) as exc:
+            raise HTTPException(status_code=409 if isinstance(exc, DatabaseError) else 400, detail=str(exc)) from exc
+        return {**binding, "device_id": encode_id(device_id)}
+
+    @app.put("/api/v2/integer/catalog/devices/{device_id}")
+    def update_integer_device(response: Response, site_id: str, device_id: str, payload: object = Body(...)) -> dict:
+        response.headers["Cache-Control"] = "no-store"
+        require_catalog_site(site_id)
+        values = write_device_payload(payload, allow_address_omission=True)
+        try:
+            saved_id = site.save_device(**values, device_id=require_catalog_id(device_id))
+        except (DatabaseError, ValueError) as exc:
+            raise HTTPException(status_code=409 if isinstance(exc, DatabaseError) else 400, detail=str(exc)) from exc
+        return {**binding, "device_id": encode_id(saved_id)}
+
+    @app.delete("/api/v2/integer/catalog/devices/{device_id}")
+    def retire_integer_device(response: Response, site_id: str, device_id: str) -> dict:
+        response.headers["Cache-Control"] = "no-store"
+        require_catalog_site(site_id)
+        try:
+            if not site.retire_device(require_catalog_id(device_id)):
+                raise HTTPException(status_code=404, detail="integer device not found or already retired")
+        except DatabaseError as exc:
+            raise HTTPException(status_code=409, detail="integer device could not be retired") from exc
+        return {**binding, "device_id": encode_id(require_catalog_id(device_id)), "retired": True}
 
     return app
 
