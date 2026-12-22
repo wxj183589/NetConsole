@@ -604,7 +604,9 @@ def test_readonly_organizations_fit_ap_controller_and_address_pages(enrolled):
         assert client.get(f"{_PATH}/99", params=query, headers=_HEADERS).status_code == 404
         assert client.get(f"{_PATH}/{_SITE}", params=query, headers=_HEADERS).json()["device"]["device_id"] == str(_SITE)
         assert client.post(org_url, headers=_HEADERS).status_code == 405
-        assert client.put(f"{org_url}/1", headers=_HEADERS, json={"name": "blocked", "parent_id": None}).status_code == 405
+        # There is no GET endpoint at the organization-item URL; in a read-only
+        # Catalog the mutation route is absent, not an unauthorized mutation.
+        assert client.put(f"{org_url}/1", headers=_HEADERS, json={"name": "blocked", "parent_id": None}).status_code == 404
     assert _snapshot(enrollment.root) == before
 
 
@@ -681,9 +683,14 @@ def test_approved_persistent_writer_uses_native_site_and_preserves_address_histo
             headers=_HEADERS, json={"name": "Synthetic parent", "parent_id": line_id},
         )
         assert cycle.status_code == 400 and "cycle" in cycle.json()["detail"]
+        sibling = client.post(
+            "/api/v2/integer/catalog/organizations", params={"site_id": str(_SITE)},
+            headers=_HEADERS, json={"name": "Synthetic sibling", "kind": "line", "parent_id": parent_id},
+        )
+        assert sibling.status_code == 200
         duplicate = client.put(
-            f"/api/v2/integer/catalog/organizations/{parent_id}", params={"site_id": str(_SITE)},
-            headers=_HEADERS, json={"name": "Synthetic line renamed", "parent_id": None},
+            f"/api/v2/integer/catalog/organizations/{line_id}", params={"site_id": str(_SITE)},
+            headers=_HEADERS, json={"name": "Synthetic sibling", "parent_id": parent_id},
         )
         assert duplicate.status_code == 400 and "duplicate" in duplicate.json()["detail"]
         organizations = client.get(
