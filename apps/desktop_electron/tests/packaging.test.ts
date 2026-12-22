@@ -4,6 +4,8 @@ import { join, resolve } from 'node:path'
 import { spawnSync } from 'node:child_process'
 
 import { describe, expect, it } from 'vitest'
+// @ts-expect-error The packaging entry is an executable .mjs script without a declaration file.
+import { parseV2ProductArgs } from '../scripts/package-v2-product.mjs'
 
 const appRoot = resolve(import.meta.dirname, '..')
 const versionSource = readFileSync(
@@ -13,6 +15,13 @@ const versionSource = readFileSync(
 const appVersion = versionSource.match(/^APP_VERSION\s*=\s*["']v?([^"']+)["']/m)?.[1]
 
 describe('Electron-only packaging', () => {
+  it('accepts the pnpm argument separator for the V2 prepared-dir entry', () => {
+    expect(parseV2ProductArgs(['--', '--target', 'portable', '--prepared-dir', 'D:/prepared'])).toEqual({
+      target: 'portable',
+      preparedDir: 'D:/prepared',
+    })
+  })
+
   it('packages the managed backend and preserves user data on uninstall', () => {
     const packageJson = JSON.parse(readFileSync(resolve(appRoot, 'package.json'), 'utf8'))
 

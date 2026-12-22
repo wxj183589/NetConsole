@@ -505,14 +505,15 @@ function runPackagePrepare() {
   runNodeScript(join(appRoot, 'scripts', 'package.mjs'), ['--v2-product'], appRoot)
 }
 
-function parseArgs(args) {
+export function parseV2ProductArgs(args) {
+  const normalizedArgs = args[0] === '--' ? args.slice(1) : args
   let target = 'both'
   let preparedDir
-  for (let index = 0; index < args.length; index += 1) {
-    const arg = args[index]
-    if (arg === '--target') target = args[++index]
+  for (let index = 0; index < normalizedArgs.length; index += 1) {
+    const arg = normalizedArgs[index]
+    if (arg === '--target') target = normalizedArgs[++index]
     else if (arg.startsWith('--target=')) target = arg.slice('--target='.length)
-    else if (arg === '--prepared-dir') preparedDir = args[++index]
+    else if (arg === '--prepared-dir') preparedDir = normalizedArgs[++index]
     else if (arg.startsWith('--prepared-dir=')) preparedDir = arg.slice('--prepared-dir='.length)
     else throw new Error(`Unknown V2 product packaging argument: ${arg}`)
   }
@@ -526,7 +527,7 @@ function parseArgs(args) {
 }
 
 export async function packageV2Product(args = process.argv.slice(2)) {
-  const options = parseArgs(args)
+  const options = parseV2ProductArgs(args)
   const packager = resolvePackager()
   const targets = options.target === 'both' ? [...V2_PRODUCT_TARGETS] : [options.target]
   if (targets.includes('nsis')) {
