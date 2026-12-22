@@ -1,8 +1,7 @@
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import closing, contextmanager
 import hashlib
 import json
 import os
-import shutil
 import sqlite3
 from types import SimpleNamespace
 
@@ -12,11 +11,13 @@ from test_v2_product_quick_ping_native_control import _acl, control_temp  # noqa
 from netconsole.application.rail_transit import v2_integer_persistent_bootstrap as bootstrap
 from netconsole.application.rail_transit import v2_static_catalog_import as static_import
 from netconsole.application.rail_transit import v2_static_catalog_import_approval as import_approval
+from netconsole.backend import v2_static_catalog_import_prepare as import_prepare
 from netconsole.application.rail_transit import v2_static_catalog_publish as publisher
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.repositories.v2_integer_foundation import initialize_integer_site
 from netconsole.repositories.v2_static_catalog_export import export_static_catalog
 from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt
+from netconsole.storage import v2_persistent_bootstrap as storage_bootstrap
 
 
 def _snapshot(root, site_id):
@@ -54,10 +55,13 @@ def test_static_export_to_independently_approved_import_round_trip_with_native_s
 
     export_dir = tmp_path / "approved-exports"
     export_dir.mkdir()
+    export_volume_id, export_file_id = "90" * 8, "ab" * 16
     held = SimpleNamespace(
         canonical_root=export_dir,
-        volume_id="0" * 15 + "1",
-        api=SimpleNamespace(open_checked=lambda *_a, **_k: (object(), SimpleNamespace(volume=1))),
+        volume_id=export_volume_id,
+        api=SimpleNamespace(
+            open_checked=lambda *_a, **_k: (object(), SimpleNamespace(volume=int(export_volume_id, 16))),
+        ),
         acl=SimpleNamespace(check=lambda *_a, **_k: None),
     )
 
@@ -92,12 +96,18 @@ def test_static_export_to_independently_approved_import_round_trip_with_native_s
     )
     before_primary = _tree_bytes(target_root / str(primary_site_id))
 
-    operator = tmp_path / "operator"
+    operator = tmp_path / "NetConsole-V2-Operator"
     inbox = tmp_path / "approved-inbox"
     operator.mkdir()
     inbox.mkdir()
-    shutil.copyfile(exported, inbox / filename)
     inbox_volume_id, inbox_file_id = "56" * 8, "78" * 16
+    export_record = {
+        "directory": str(export_dir), "file_id": export_file_id, "kind": "netconsole-v2-static-export-target",
+        "schema": 1, "volume_id": export_volume_id,
+    }
+    (operator / "catalog-export-target.json").write_bytes(
+        json.dumps(export_record, sort_keys=True, separators=(",", ":")).encode(),
+    )
     record = {
         "candidate_site_id": str(source_site_id),
         "filename": filename,
@@ -119,15 +129,21 @@ def test_static_export_to_independently_approved_import_round_trip_with_native_s
         def open_checked(path, _held, **permissions):
             if permissions.get("directory"):
                 assert permissions == {"directory": True, "read_control": True}
-                return path, SimpleNamespace(volume=int(volume_id, 16), file_id=path.stat().st_ino.to_bytes(16, "big"))
+                volume = export_volume_id if path == export_dir or path.is_relative_to(export_dir) else (
+                    inbox_volume_id if path == inbox or path.is_relative_to(inbox) else volume_id
+                )
+                return path, SimpleNamespace(volume=int(volume, 16), file_id=b"d" * 16)
             assert permissions == {"directory": False, "read_control": True, "snapshot_reader": True}
-            volume = inbox_volume_id if path == inbox / filename else volume_id
-            return path, SimpleNamespace(volume=int(volume, 16), file_id=path.stat().st_ino.to_bytes(16, "big"))
+            volume = export_volume_id if path == export_dir / filename else (
+                inbox_volume_id if path == inbox / filename else volume_id
+            )
+            file_id = b"g" * 16 if path.name == bootstrap.PERSISTENT_COLLECTOR_GUARD_NAME else b"f" * 16
+            return path, SimpleNamespace(volume=int(volume, 16), file_id=file_id)
 
         @staticmethod
         def create_empty_raw_slot(path, _held):
             path.touch(exist_ok=False)
-            return path, SimpleNamespace(volume=int(volume_id, 16), file_id=path.stat().st_ino.to_bytes(16, "big"))
+            return path, SimpleNamespace(volume=int(volume_id, 16), file_id=b"g" * 16)
 
         @staticmethod
         def snapshot_length(path, limit):
@@ -153,11 +169,19 @@ def test_static_export_to_independently_approved_import_round_trip_with_native_s
                 canonical_root=inbox, volume_id=inbox_volume_id, file_id=inbox_file_id,
                 api=NativeFiles(), acl=SimpleNamespace(check=lambda *_a, **_k: None),
             )
+        elif path == export_dir:
+            yield SimpleNamespace(
+                canonical_root=export_dir, volume_id=export_volume_id, file_id=export_file_id,
+                api=NativeFiles(), acl=SimpleNamespace(check=lambda *_a, **_k: None),
+            )
         else:
             raise AssertionError(f"unexpected private profile: {path}")
 
     monkeypatch.setattr(import_approval, "pin_operator_private_windows_profile", hold_private)
     monkeypatch.setattr(static_import, "pin_operator_private_windows_profile", hold_private)
+    monkeypatch.setattr(import_prepare, "pin_operator_private_windows_profile", hold_private)
+    monkeypatch.setattr(publisher, "pin_operator_private_windows_profile", hold_private)
+    monkeypatch.setattr(storage_bootstrap, "pin_operator_private_windows_profile", hold_private)
     monkeypatch.setattr(bootstrap, "runtime_mode", lambda: RuntimeMode.SERVER)
 
     candidate = bootstrap.IntegerPersistentBootstrapPin(
@@ -167,19 +191,47 @@ def test_static_export_to_independently_approved_import_round_trip_with_native_s
     @contextmanager
     def admit_root(path, expected):
         assert path == target_root and expected == candidate
-        with ExitStack() as held:
-            yield SimpleNamespace(
-                canonical_root=target_root, volume_id=volume_id, file_id=root_file_id, held=held,
-                api=NativeFiles(), acl=SimpleNamespace(check=lambda *_a, **_k: None),
-            )
+        yield SimpleNamespace(
+            canonical_root=target_root, volume_id=volume_id, file_id=root_file_id,
+            api=NativeFiles(), acl=SimpleNamespace(check=lambda *_a, **_k: None),
+        )
 
     monkeypatch.setattr(bootstrap, "_open_persistent_root", admit_root)
     monkeypatch.setattr(bootstrap, "_rename_no_replace", no_clobber)
-    monkeypatch.setattr(bootstrap, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    monkeypatch.setattr(bootstrap, "_write_marker_handle", lambda *_args: None)
     primary_receipt = ApprovedCatalogReceipt(
         target_root, volume_id, root_file_id, primary_site_id, 3,
         hashlib.sha256(primary_snapshot).hexdigest(), hashlib.sha256(ready).hexdigest(),
     )
+    approved_static = import_approval.ApprovedStaticCatalogImport(
+        bootstrap.IntegerPersistentAddSitePin(
+            primary, candidate, hashlib.sha256(ready).hexdigest(),
+        ), inbox, inbox_volume_id, inbox_file_id, filename,
+    )
+    selection = SimpleNamespace(additive=False, location=SimpleNamespace(directory=operator))
+    monkeypatch.setattr(
+        import_prepare, "_read_approved_import",
+        lambda _operator: (selection, primary_receipt, approved_static),
+    )
+
+    with pytest.raises(PermissionError, match="confirmation"):
+        import_prepare.prepare_static_catalog_import(
+            operator, filename, review=lambda *_: None, confirm=lambda: False,
+        )
+    assert not (inbox / filename).exists()
+    reviewed = []
+    prepared = import_prepare.prepare_static_catalog_import(
+        operator, filename, review=lambda approved, digest: reviewed.append((approved.target_site_id, digest)),
+        confirm=lambda: True,
+    )
+    assert prepared == (source_site_id, filename, hashlib.sha256(snapshot).hexdigest())
+    assert reviewed == [(source_site_id, prepared[2])]
+    assert (inbox / filename).read_bytes() == snapshot
+    with pytest.raises(FileExistsError):
+        import_prepare.prepare_static_catalog_import(
+            operator, filename, review=lambda *_: pytest.fail("occupied inbox must not reach confirmation"),
+            confirm=lambda: pytest.fail("occupied inbox must not confirm"),
+        )
 
     approved = import_approval.read_static_catalog_import_approval(operator, primary_receipt)
     assert approved.target_site_id == source_site_id and approved.filename == filename
