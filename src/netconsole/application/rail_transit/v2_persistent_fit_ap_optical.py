@@ -37,9 +37,10 @@ class ApprovedFitApOpticalSlot:
     raw_directory_id: str
     raw_file_id: str
     receipt_file_id: str
+    static_file_id: str
 
     def __post_init__(self) -> None:
-        ids = (self.dynamic_file_id, self.raw_directory_id, self.raw_file_id, self.receipt_file_id)
+        ids = (self.dynamic_file_id, self.raw_directory_id, self.raw_file_id, self.receipt_file_id, self.static_file_id)
         if (
             type(self.target) is not TrustedFitApTargetApproval
             or type(self.capture) is not FitApOpticalCapture or self.capture.target != self.target.request
@@ -98,7 +99,9 @@ def capture_native_fit_ap_optical(
         raise InterruptedError("FIT-AP optical cancelled before capture")
     enrollment = approval.target.reservation.enrollment
     with (
-        _reserve_persistent_v2_collector(approval.target.reservation) as site,
+        _reserve_persistent_v2_collector(
+            approval.target.reservation, approved_static_file_id=approval.static_file_id,
+        ) as site,
         pin_persistent_windows_root(enrollment.root) as root,
         ExitStack() as held,
     ):
@@ -128,7 +131,7 @@ def capture_native_fit_ap_optical(
         publish(payload, receipt)
         return ApprovedFitApOpticalProjection(
             approval.target, approval.capture, approval.dynamic_file_id, approval.raw_directory_id,
-            approval.raw_file_id, approval.receipt_file_id, sha256(receipt).hexdigest(),
+            approval.raw_file_id, approval.receipt_file_id, approval.static_file_id, sha256(receipt).hexdigest(),
         )
 
 
@@ -170,7 +173,9 @@ def publish_native_fit_ap_optical(
     request = capture.target
     enrollment = approval.target.reservation.enrollment
     with (
-        _reserve_persistent_v2_collector(approval.target.reservation) as site,
+        _reserve_persistent_v2_collector(
+            approval.target.reservation, approved_static_file_id=approval.static_file_id,
+        ) as site,
         pin_persistent_windows_root(enrollment.root) as root,
         ExitStack() as held,
     ):
