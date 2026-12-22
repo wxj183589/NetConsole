@@ -9,6 +9,8 @@ import { build } from 'esbuild'
 const appRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const execFileAsync = promisify(execFile)
 const v2ProductWindowsTargets = new Set(['dir', 'portable', 'nsis'])
+// V2 internal artifact version stays independent from the legacy V1 package.
+export const V2_PRODUCT_VERSION = '1.6.0-dev.0'
 
 const common = {
   bundle: true,
@@ -73,7 +75,6 @@ async function buildStaticProduct() {
   // Separate app path and package metadata; this artifact does not contain
   // the old desktop or the isolated TEST main bundle.
   const staticApp = resolve(appRoot, '..', '..', 'dist', 'v2-static-app')
-  const { version } = JSON.parse(await readFile(resolve(appRoot, 'package.json'), 'utf8'))
   await Promise.all([
     build({ ...common, entryPoints: [resolve(appRoot, 'src/main/static-product-entry.ts')],
       outfile: resolve(staticApp, 'dist/main/index.cjs') }),
@@ -81,7 +82,7 @@ async function buildStaticProduct() {
       outfile: resolve(staticApp, 'dist/preload/persistent-catalog.cjs') }),
   ])
   await writeFile(resolve(staticApp, 'package.json'),
-    JSON.stringify({ name: 'netconsole-v2-static', version, main: 'dist/main/index.cjs' }))
+    JSON.stringify({ name: 'netconsole-v2-static', version: V2_PRODUCT_VERSION, main: 'dist/main/index.cjs' }))
 }
 
 export async function buildV2Product(
@@ -92,7 +93,7 @@ export async function buildV2Product(
     throw new Error(`Unsupported V2 Product Windows target: ${target}`)
   }
   const productApp = resolve(outputRoot)
-  const { version, devDependencies } = JSON.parse(await readFile(resolve(appRoot, 'package.json'), 'utf8'))
+  const { devDependencies } = JSON.parse(await readFile(resolve(appRoot, 'package.json'), 'utf8'))
   const electronVersion = devDependencies?.electron
   if (typeof electronVersion !== 'string' || !/^\d+\.\d+\.\d+$/.test(electronVersion)) {
     throw new Error('V2 Product requires an exact pinned Electron version')
@@ -113,7 +114,7 @@ export async function buildV2Product(
   ])
   await writeFile(resolve(productApp, 'package.json'),
     JSON.stringify({
-      name: 'netconsole-v2-product', version, main: 'dist/main/index.cjs',
+      name: 'netconsole-v2-product', version: V2_PRODUCT_VERSION, main: 'dist/main/index.cjs',
       build: {
         appId: 'com.loveok.netconsole.v2', productName: 'NetConsole V2', asar: true,
         electronVersion, forceCodeSigning: false,
