@@ -6,7 +6,9 @@ import { organizationTree } from './useDeviceInventory'
 import { routerKey } from 'vue-router'
 
 const m = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn(), organizations: vi.fn(),
-  ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
+  lldp: vi.fn(), optical: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
+vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: m.lldp }))
+vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: m.optical }))
 vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail }))
 vi.mock('../../api/v2IntegerCatalog', () => ({
   listIntegerCatalogOrganizations: m.organizations, getIntegerRuntimeReady: m.ready,
@@ -132,6 +134,56 @@ describe('mature persistent inventory', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('Current A')
     expect(wrapper.text()).not.toContain('Stale A')
+    wrapper.unmount()
+  })
+
+  it('reads current LLDP by explicit primary/backup address, distinguishes empty observation from missing, and ignores stale response', async () => {
+    m.lldp.mockReset()
+    const primary = { site_id: 8, launch_id: launch, device_id: highId, address_id: 3,
+      status: 'observed', observed_at_ns: '1797916500000000000', next_cursor: null, items: [] }
+    let resolvePrimary!: (value: typeof primary) => void
+    m.lldp.mockImplementationOnce(() => new Promise(resolve => { resolvePrimary = resolve }))
+    m.lldp.mockResolvedValueOnce({ ...primary, address_id: 4, status: 'absent', observed_at_ns: null })
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '详情'); await flushPromises()
+    expect(m.lldp).not.toHaveBeenCalled()
+    await clickText(wrapper, '主 · 192.0.2.1')
+    const stale = m.lldp.mock.lastCall?.[1].signal as AbortSignal
+    await clickText(wrapper, '备 · 198.51.100.8'); await flushPromises()
+    expect(stale.aborted).toBe(true)
+    expect(m.lldp.mock.lastCall?.[0]).toEqual({ siteId: '8', launchId: launch, deviceId: highId, addressId: '4' })
+    expect(wrapper.text()).toContain('没有当前 LLDP 观测记录')
+    resolvePrimary(primary); await flushPromises()
+    expect(wrapper.text()).not.toContain('已验证：0 个邻居')
+    m.lldp.mockResolvedValueOnce(primary)
+    await clickText(wrapper, '主 · 192.0.2.1'); await flushPromises()
+    expect(wrapper.text()).toContain('已验证：0 个邻居')
+    expect(wrapper.text()).not.toContain(primary.observed_at_ns)
+    m.runtime.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: { siteId: '9', launchId: 'b'.repeat(32) } })
+    await clickText(wrapper, '备 · 198.51.100.8'); await flushPromises()
+    expect(m.lldp).toHaveBeenCalledTimes(3)
+    expect(wrapper.text()).not.toContain('已验证：0 个邻居')
+    wrapper.unmount()
+  })
+
+  it('reads true AP optical values in mature detail (including zero versus unrecorded) without starting collection', async () => {
+    m.optical.mockReset().mockResolvedValue({ site_id: '8', launch_id: launch, fit_ap_id: highId, address_id: '3', next_cursor: null,
+      items: [{ interface: 'GE1', ac_id: 1, source_id: 2, generation_id: 3, observed_at_ns: '1797916500000000000',
+        rx_dbm: null, tx_dbm: 0 }] })
+    const fixture = await m.detail('8', highId, {})
+    m.detail.mockClear().mockResolvedValue({ ...fixture, device: { ...device, kind: 'fit_ap' }, controller_name: 'Verified AC' })
+    m.list.mockResolvedValue(page([{ ...device, kind: 'fit_ap' }], null))
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '详情'); await flushPromises()
+    expect(m.optical).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('Verified AC')
+    await clickText(wrapper, '主 · 192.0.2.1'); await flushPromises()
+    expect(m.optical.mock.lastCall?.[0]).toEqual({ siteId:'8', launchId:launch, fitApId:highId, addressId:'3' })
+    const facts = wrapper.get('[aria-label="当前 AP 光功率"]')
+    expect(facts.text()).toContain('GE1')
+    expect(facts.text()).toContain('接收 (dBm)未记录')
+    expect(facts.text()).toContain('发送 (dBm)0')
+    expect(facts.text()).not.toContain(highId)
     wrapper.unmount()
   })
 

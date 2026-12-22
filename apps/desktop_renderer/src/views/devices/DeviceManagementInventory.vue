@@ -7,6 +7,7 @@ import NcDataTable from '../../components/table/NcDataTable.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
 import DeviceGroupPanel from './DeviceGroupPanel.vue'
 import DevicePaneDivider from './DevicePaneDivider.vue'
+import DeviceInventoryFacts from './DeviceInventoryFacts.vue'
 import { deviceDensityOptions, deviceLayoutKey, devicePaneLimits, readDeviceLayout } from './deviceLayout'
 import { loadUiPreference, readUiPreference, saveUiPreference } from '../../platform/uiPreferences'
 import type { InventoryDevice } from '../../api/v2DeviceInventory'
@@ -214,6 +215,8 @@ function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
                 <ul class="inventory-related-list"><li v-for="ap in detail.fit_aps.items" :key="String(ap.device_id)">{{ ap.name }}<span v-if="ap.retired"> · 已退役</span></li></ul>
                 <el-button v-if="detail.fit_aps.has_more" link :disabled="detailLoading" @click="moreDetail('fit_aps')">加载更多 FIT-AP</el-button>
               </section>
+              <DeviceInventoryFacts v-if="detail.device.kind === 'switch' || detail.device.kind === 'fit_ap'"
+                :site-id="expectedSiteId" :launch-id="expectedLaunchId" :detail="detail" />
               <div class="device-detail-actions">
                 <el-button :disabled="!capability.update || detail.device.retired || busy || !currentRow"
                   @click="currentRow && openEdit(currentRow)">编辑</el-button>
