@@ -13,12 +13,14 @@ import pytest
 from netconsole.application.rail_transit import v2_stopped_site_copy as copy_product
 from netconsole.application.rail_transit import v2_integer_persistent_collector_lease as collector
 from netconsole.application.rail_transit import v2_stopped_site_copy_adapter as copy_adapter
+from netconsole.backend import v2_product_stopped_site_copy as product_copy
 from netconsole.core.v2_integer_identity import encode_id
 from netconsole.repositories import v2_integer_foundation as foundation
 from netconsole.repositories import v2_integer_site_copy_read as copy_read
 from netconsole.repositories import v2_integer_site_copy_source as copy_source
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
 from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
+from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt
 from netconsole.storage.v2_persistent_bootstrap import HeldPrivateWindowsDirectory
 
 _SITE_ID = (1 << 53) + 100
@@ -648,14 +650,15 @@ def protected_windows_copy(tmp_path_factory, monkeypatch):
         )
         acl.check(guard, protected=False)
         assert api.snapshot_length(guard, 0) == 0
-        source = copy_source.TrustedStoppedSiteCopySource(
-            site.directory, _SITE_ID, original.volume_id, original.file_id, bytes(guard_id.file_id).hex(),
-        )
         enrollment = TrustedV2CatalogEnrollment(
             catalog_root, _SITE_ID, sha256(marker_bytes).hexdigest(), catalog.volume_id, catalog.file_id,
             marker["static_snapshot_sha256"],
         )
-        reservation = collector.ApprovedV2CollectorReservation(enrollment, source.approved_guard_file_id)
+        receipt = ApprovedCatalogReceipt(
+            catalog_root, catalog.volume_id, catalog.file_id, _SITE_ID, foundation._SCHEMA_VERSION,
+            marker["static_snapshot_sha256"], sha256(marker_bytes).hexdigest(),
+        )
+        reservation = collector.ApprovedV2CollectorReservation(enrollment, bytes(guard_id.file_id).hex())
         approval = copy_product.TrustedNewSiteCopyDestination(
             destination_parent, target.name, parent.volume_id, parent.file_id,
         )
@@ -681,11 +684,10 @@ def protected_windows_copy(tmp_path_factory, monkeypatch):
             return True
 
     owner = RegisteredOwner()
-    lifecycle = copy_adapter.bind_stopped_site_copy_lifecycle(source, reservation, owner)
 
     @contextmanager
     def source_pin(path):
-        assert path == site.directory and calls and calls[-1] == "held"
+        assert path == catalog_root and calls and calls[-1] == "held"
         with pin_fixture_directory(path) as held:
             yield held
 
@@ -709,8 +711,11 @@ def protected_windows_copy(tmp_path_factory, monkeypatch):
 
     monkeypatch.setattr(copy_source, "pin_persistent_windows_root", source_pin)
     monkeypatch.setattr(collector, "pin_persistent_windows_root", catalog_pin)
+    monkeypatch.setattr(product_copy, "pin_persistent_windows_root", catalog_pin)
     monkeypatch.setattr(copy_product, "pin_operator_private_windows_profile", destination_pin)
     monkeypatch.setattr(copy_read, "pin_persistent_windows_root", copied_pin)
+    source = product_copy.build_stopped_site_copy_source(receipt, reservation)
+    lifecycle = copy_adapter.bind_stopped_site_copy_lifecycle(source, reservation, owner)
     return SimpleNamespace(
         source=source, original=site.directory, destination=approval, target=target, lifecycle=lifecycle,
         calls=calls, api=api, pin_copied=copied_pin, device_id=device_id,

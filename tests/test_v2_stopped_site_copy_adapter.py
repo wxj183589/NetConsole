@@ -1,6 +1,7 @@
 """The stopped-site-copy hook binds one registered owner to an approved guard."""
 
 from contextlib import contextmanager, nullcontext
+from dataclasses import replace
 import pytest
 
 from netconsole.application.rail_transit import v2_stopped_site_copy_adapter as adapter
@@ -16,7 +17,9 @@ def binding(tmp_path):
     root = tmp_path / "catalog"
     directory = root / "8"
     directory.mkdir(parents=True)
-    source = TrustedStoppedSiteCopySource(directory, 8, "a" * 16, "b" * 32, "c" * 32)
+    source = TrustedStoppedSiteCopySource(
+        directory, 8, "a" * 16, "b" * 32, "c" * 32, approved_data_root_file_id="e" * 32,
+    )
     enrollment = TrustedV2CatalogEnrollment(
         root, 8, "d" * 64, "a" * 16, "e" * 32, "f" * 64,
     )
@@ -104,6 +107,14 @@ def test_binding_rejects_source_not_bound_to_existing_reservation(binding):
     )
     with pytest.raises(ValueError, match="does not bind"):
         adapter.bind_stopped_site_copy_lifecycle(other, _reservation(binding), _owner(binding))
+
+
+@pytest.mark.parametrize("root_file_id", [None, "f" * 32])
+def test_binding_requires_exact_approved_data_root_identity(binding, root_file_id):
+    source, _lifecycle, _events, _active = binding
+    unbound = replace(source, approved_data_root_file_id=root_file_id)
+    with pytest.raises(ValueError, match="does not bind"):
+        adapter.bind_stopped_site_copy_lifecycle(unbound, _reservation(binding), _owner(binding))
 
 
 def _reservation(binding):

@@ -50,6 +50,7 @@ def bind_stopped_site_copy_lifecycle(
         or source.directory != enrollment.root / str(source.site_id)
         or source.source_volume_id != enrollment.approved_root_volume_id
         or source.approved_guard_file_id != reservation.guard_file_id
+        or source.approved_data_root_file_id != enrollment.approved_root_file_id
     ):
         raise ValueError("stopped site copy source does not bind the collector reservation")
     required = ("writer", "stop", "drain", "close", "release")
