@@ -1,0 +1,102 @@
+// @vitest-environment happy-dom
+import { flushPromises, mount } from '@vue/test-utils'
+import { afterEach, expect, it, vi } from 'vitest'
+import { ApiRequestError } from '../../api/client'
+import type { IntegerUnattendedStatus } from '../../api/v2IntegerUnattended'
+
+const mocks = vi.hoisted(() => ({ getIntegerUnattendedStatus: vi.fn(), stopIntegerUnattended: vi.fn() }))
+vi.mock('../../api/v2IntegerUnattended', async importOriginal => ({
+  ...await importOriginal<typeof import('../../api/v2IntegerUnattended')>(), ...mocks,
+}))
+import Panel from './V2IntegerUnattendedPanel.vue'
+
+const props = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
+const absent = { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' } as const
+const open: IntegerUnattendedStatus = {
+  model: 'netconsole-v2-integer', schema_version: 1, site_id: props.siteId, launch_id: props.launchId,
+  state: 'OPEN', availability: 'PARTIAL', terminal_for_launch: false, aggregate_start_available: false,
+  owners: {
+    syslog: { configured: true, state: 'RUNNING', drain: 'NOT_PROBED' },
+    quick_ping: absent, heartbeat: absent, fit_ap_optical: absent, switch_lldp: absent,
+  },
+}
+const pending: IntegerUnattendedStatus = {
+  ...open, state: 'DRAIN_PENDING', terminal_for_launch: true,
+  owners: { ...open.owners, syslog: { configured: true, state: 'RUNNING', drain: 'UNCONFIRMED' } },
+}
+const drained: IntegerUnattendedStatus = {
+  ...pending, state: 'DRAINED',
+  owners: { ...open.owners, syslog: { configured: true, state: 'STOPPED', drain: 'DRAINED' } },
+}
+const failed: IntegerUnattendedStatus = {
+  ...pending, state: 'DRAIN_FAILED',
+  owners: { ...open.owners, syslog: { configured: true, state: 'UNAVAILABLE', drain: 'FINALIZATION_FAILED' } },
+}
+afterEach(() => Object.values(mocks).forEach(mock => mock.mockReset()))
+
+it('observes without auto-start, requires confirmation and distinguishes pending from a confirmed drain', async () => {
+  mocks.getIntegerUnattendedStatus.mockResolvedValue(open)
+  mocks.stopIntegerUnattended.mockResolvedValueOnce(pending).mockResolvedValueOnce(drained)
+  const wrapper = mount(Panel, { props })
+  await flushPromises()
+  expect(mocks.getIntegerUnattendedStatus).toHaveBeenCalledExactlyOnceWith(props, expect.any(AbortSignal))
+  expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+  expect(wrapper.get('[data-testid="unattended-state"]').text()).toContain('仅部分所有者已绑定')
+  expect(wrapper.get('[data-testid="unattended-owner-heartbeat"]').text()).toContain('未绑定')
+  expect(wrapper.get('[data-testid="unattended-owner-syslog"]').text()).toContain('运行中')
+  await wrapper.get('[data-testid="unattended-stop"]').trigger('click')
+  expect(wrapper.get('[role="group"]').text()).toContain('不能在本会话重新启动')
+  await wrapper.get('[data-testid="unattended-cancel"]').trigger('click')
+  expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+  await wrapper.get('[data-testid="unattended-stop"]').trigger('click')
+  await wrapper.get('[data-testid="unattended-confirm"]').trigger('click')
+  await flushPromises()
+  expect(mocks.stopIntegerUnattended).toHaveBeenCalledExactlyOnceWith(props, expect.any(AbortSignal))
+  expect(wrapper.get('[data-testid="unattended-state"]').text()).toContain('排空尚未确认')
+  expect(wrapper.get('[data-testid="unattended-owner-syslog"]').text()).toContain('未确认排空')
+  expect(mocks.getIntegerUnattendedStatus).toHaveBeenCalledTimes(1)
+  await wrapper.get('[data-testid="unattended-stop"]').trigger('click')
+  await wrapper.get('[data-testid="unattended-confirm"]').trigger('click')
+  await flushPromises()
+  expect(wrapper.get('[data-testid="unattended-state"]').text()).toContain('已确认所有已绑定的所有者排空')
+  expect(wrapper.get('[data-testid="unattended-stop"]').element).toHaveProperty('disabled', true)
+  wrapper.unmount()
+})
+
+it('reads status exactly once after terminal HTTP 503, never reissues the mutating POST or reports success', async () => {
+  mocks.getIntegerUnattendedStatus.mockResolvedValueOnce(open).mockResolvedValueOnce(failed)
+  mocks.stopIntegerUnattended.mockRejectedValueOnce(new ApiRequestError('finalization failed', 503))
+  const wrapper = mount(Panel, { props })
+  await flushPromises()
+  await wrapper.get('[data-testid="unattended-stop"]').trigger('click')
+  await wrapper.get('[data-testid="unattended-confirm"]').trigger('click')
+  await flushPromises()
+  expect(mocks.stopIntegerUnattended).toHaveBeenCalledTimes(1)
+  expect(mocks.getIntegerUnattendedStatus).toHaveBeenCalledTimes(2)
+  expect(wrapper.get('[role="alert"]').text()).toContain('不得认定为成功归档')
+  expect(wrapper.get('[data-testid="unattended-owner-syslog"]').text()).toContain('持久化收尾失败')
+  expect(wrapper.get('[data-testid="unattended-stop"]').element).toHaveProperty('disabled', true)
+  wrapper.unmount()
+})
+
+it('clears stale scope and aborts a pending stop without letting its late response update the new site', async () => {
+  let resolveStop!: (value: IntegerUnattendedStatus) => void
+  mocks.getIntegerUnattendedStatus.mockResolvedValueOnce(open).mockResolvedValueOnce({
+    ...open, site_id: '9007199254740994', launch_id: 'b'.repeat(32),
+    state: 'EMPTY', availability: 'EMPTY', owners: { ...open.owners, syslog: absent },
+  })
+  mocks.stopIntegerUnattended.mockImplementationOnce(() => new Promise(resolve => { resolveStop = resolve }))
+  const wrapper = mount(Panel, { props })
+  await flushPromises()
+  await wrapper.get('[data-testid="unattended-stop"]').trigger('click')
+  await wrapper.get('[data-testid="unattended-confirm"]').trigger('click')
+  const signal = mocks.stopIntegerUnattended.mock.calls[0]![1] as AbortSignal
+  await wrapper.setProps({ siteId: '9007199254740994', launchId: 'b'.repeat(32) })
+  await flushPromises()
+  expect(signal.aborted).toBe(true)
+  resolveStop(drained)
+  await flushPromises()
+  expect(wrapper.get('[data-testid="unattended-state"]').text()).toContain('没有已绑定')
+  expect(wrapper.get('[data-testid="unattended-stop"]').element).toHaveProperty('disabled', true)
+  wrapper.unmount()
+})
