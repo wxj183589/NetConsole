@@ -43,11 +43,11 @@ def _create_native_directory(path, owner: str):
         free(descriptor)
 
 
-def create_syslog_evidence_profile(control, *, forbidden: set[str]) -> tuple[str, str]:
+def _create_evidence_profile(control, *, name: str, forbidden: set[str]) -> tuple[str, str]:
     """Exact child of a caller-held independent protected Catalog CONTROL."""
-    if control.canonical_root.name != "catalog-control":
+    if control.canonical_root.name != "catalog-control" or name not in {"syslog-evidence", "heartbeat-evidence"}:
         raise PermissionError("fixed Catalog CONTROL directory required")
-    path = control.canonical_root / "syslog-evidence"
+    path = control.canonical_root / name
     # CREATE_NEW equivalent for directories. A pre-existing or partial path
     # fails, never changes permissions and is never automatically adopted.
     _create_native_directory(path, control.acl._owner)
@@ -56,7 +56,15 @@ def create_syslog_evidence_profile(control, *, forbidden: set[str]) -> tuple[str
             child.canonical_root != path or child.volume_id != control.volume_id
             or child.file_id in forbidden | {control.file_id}
         ):
-            raise PermissionError("new Syslog evidence directory identity unconfirmed")
+            raise PermissionError("new native evidence directory identity unconfirmed")
         if next(path.iterdir(), None) is not None:
-            raise PermissionError("new Syslog evidence directory is not empty")
+            raise PermissionError("new native evidence directory is not empty")
         return child.volume_id, child.file_id
+
+
+def create_syslog_evidence_profile(control, *, forbidden: set[str]) -> tuple[str, str]:
+    return _create_evidence_profile(control, name="syslog-evidence", forbidden=forbidden)
+
+
+def create_heartbeat_evidence_profile(control, *, forbidden: set[str]) -> tuple[str, str]:
+    return _create_evidence_profile(control, name="heartbeat-evidence", forbidden=forbidden)
