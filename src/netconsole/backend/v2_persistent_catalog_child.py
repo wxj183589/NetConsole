@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import ExitStack, closing
 from dataclasses import asdict
 import json
+import os
 import re
 import sqlite3
 from shutil import disk_usage
@@ -19,6 +20,7 @@ from fastapi.responses import FileResponse
 from starlette.staticfiles import StaticFiles
 
 from netconsole.application.rail_transit.v2_static_catalog_import_approval import read_static_catalog_import_approval
+from netconsole.application.rail_transit.v2_machine_transfer import export_machine_return, import_machine_return
 from netconsole.application.rail_transit.v2_static_catalog_publish import (
     open_static_export_destination, publish_static_catalog_export,
 )
@@ -42,6 +44,7 @@ from netconsole.backend.v2_product_launch_rotation import rotate_stopped_product
 from netconsole.core.test_storage import safe_path
 from netconsole.core.v2_integer_identity import decode_id
 from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
+from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
 from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
 from netconsole.storage.v2_catalog_operator_receipt import (
     TrustedCatalogReceiptLocation, _hex, read_approved_catalog_receipt, read_fixed_catalog_roster, read_fixed_catalog_selection,
@@ -174,6 +177,154 @@ def _import_command(message, *, approval, site_id, launch_id, apply, output):
     except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
         result = "failed"
     _event(output, "static-import", request_id=request_id, status=result)
+    return True
+
+
+def _machine_filename(value: object) -> str:
+    if type(value) is not str or not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_ -]{0,95}\.zip", value):
+        raise ValueError("invalid V2 machine transfer filename")
+    if re.fullmatch(r"(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])\.zip", value, re.IGNORECASE):
+        raise ValueError("reserved V2 machine transfer filename")
+    return value
+
+
+def _machine_resources(site: PersistentIntegerSite) -> list[dict[str, object]]:
+    with closing(site._open("static")) as db:
+        devices = db.execute(
+            "SELECT device_id,name,kind,org_id,retired FROM devices WHERE retired=0 ORDER BY device_id",
+        ).fetchall()
+        addresses = dict(db.execute(
+            "SELECT device_id,address FROM management_addresses WHERE role='PRIMARY' ORDER BY address_id",
+        ).fetchall())
+        controllers = dict(db.execute("SELECT fit_ap_id,ac_id FROM fit_ap_ac").fetchall())
+        ports = {}
+        for device_id, name in db.execute("SELECT device_id,name FROM ports ORDER BY port_id"):
+            ports.setdefault(device_id, []).append(name)
+    resources = []
+    for device_id, name, kind, org_id, _retired in devices:
+        resources.append({
+            "op": "upsert", "local_id": device_id, "expected_revision": 0,
+            "name": name, "kind": kind, "org_id": org_id,
+            "primary_address": addresses.get(device_id), "backup_address": None,
+            "controller_local_id": controllers.get(device_id), "ports": ports.get(device_id, []),
+        })
+    return resources
+
+
+def _machine_export_delta(destination, source_id: int, generation_id: int, current: list[dict[str, object]]):
+    state_path = destination.canonical_root / "machine-transfer-export-state.json"
+    previous_revision = 0
+    previous: dict[int, dict[str, object]] = {}
+    if state_path.exists():
+        raw = state_path.read_bytes()
+        try:
+            state = json.loads(raw)
+        except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
+            raise ValueError("machine transfer export state is invalid") from exc
+        if (
+            type(state) is not dict or set(state) != {"schema", "source_id", "generation_id", "revision", "resources"}
+            or state["schema"] != 1 or state["source_id"] != source_id
+            or state["generation_id"] != generation_id or type(state["revision"]) is not int
+            or state["revision"] < 0 or type(state["resources"]) is not list
+            or json.dumps(state, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode() != raw
+        ):
+            raise ValueError("machine transfer export state scope is invalid")
+        previous_revision = state["revision"]
+        previous = {item["local_id"]: item for item in state["resources"] if type(item) is dict and "local_id" in item}
+    current_by_id = {item["local_id"]: {**item, "expected_revision": 0} for item in current}
+    changes = []
+    for local_id in sorted(set(previous) | set(current_by_id)):
+        old, new = previous.get(local_id), current_by_id.get(local_id)
+        if old == new:
+            continue
+        if new is None:
+            changes.append({
+                "op": "retire", "local_id": local_id, "expected_revision": previous_revision,
+                "name": None, "kind": None, "org_id": None, "primary_address": None,
+                "backup_address": None, "controller_local_id": None, "ports": [],
+            })
+        else:
+            changes.append({**new, "expected_revision": 0 if old is None else previous_revision})
+    if not changes:
+        return None, previous_revision
+    return changes, previous_revision
+
+
+def _write_machine_export_state(destination, source_id: int, generation_id: int, revision: int, resources):
+    path = destination.canonical_root / "machine-transfer-export-state.json"
+    staging = path.with_name(path.name + f".{os.getpid()}.tmp")
+    body = {"schema": 1, "source_id": source_id, "generation_id": generation_id,
+            "revision": revision, "resources": [{**item, "expected_revision": 0} for item in resources]}
+    try:
+        staging.write_bytes(json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode())
+        os.replace(staging, path)
+    finally:
+        staging.unlink(missing_ok=True)
+
+
+def _machine_export_command(message, *, destination, site, site_id, launch_id, source_id, generation_id, output):
+    if type(message) is not dict or message.get("command") != "export-machine-transfer":
+        return False
+    request_id = message.get("request_id")
+    result = "failed"
+    try:
+        filename = _machine_filename(message.get("filename"))
+        if (
+            message.keys() != {"command", "request_id", "site_id", "launch_id", "filename"}
+            or not _hex(request_id, 32) or destination is None or site is None
+            or source_id is None or generation_id is None
+            or decode_id(message["site_id"]) != site_id or message["launch_id"] != launch_id
+        ):
+            raise ValueError("machine transfer export owner scope declined")
+        path = destination.canonical_root / filename
+        resources = _machine_resources(site)
+        changes, base_revision = _machine_export_delta(destination, source_id, generation_id, resources)
+        if changes is None:
+            result = "unchanged"
+        elif path.exists():
+            result = "exists"
+        else:
+            export_machine_return(
+                path, site_id=site_id, source_id=source_id, generation_id=generation_id,
+                base_revision=base_revision, revision=base_revision + 1, resources=changes, facts=[], raw={},
+            )
+            _write_machine_export_state(destination, source_id, generation_id, base_revision + 1, resources)
+            result = "saved"
+    except FileExistsError:
+        result = "exists"
+    except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
+        result = "failed"
+    _event(output, "machine-transfer-export", request_id=request_id, status=result)
+    return True
+
+
+def _machine_import_command(
+    message, *, destination, write_owner, site_id, launch_id, source_id, generation_id, output,
+):
+    if type(message) is not dict or message.get("command") != "import-machine-transfer":
+        return False
+    request_id = message.get("request_id")
+    result = "failed"
+    try:
+        filename = _machine_filename(message.get("filename"))
+        if (
+            message.keys() != {"command", "request_id", "site_id", "launch_id", "filename"}
+            or not _hex(request_id, 32) or destination is None or write_owner is None
+            or source_id is None or generation_id is None
+            or decode_id(message["site_id"]) != site_id or message["launch_id"] != launch_id
+        ):
+            raise ValueError("machine transfer import owner scope declined")
+        path = destination.canonical_root / filename
+        with write_owner.open() as session:
+            session.mutate(lambda site: import_machine_return(
+                site, path, source_id=source_id, generation_id=generation_id,
+            ))
+        result = "imported"
+    except FileNotFoundError:
+        result = "failed"
+    except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
+        result = "failed"
+    _event(output, "machine-transfer-import", request_id=request_id, status=result)
     return True
 
 
@@ -543,6 +694,25 @@ def serve_from_parent(
                     raise ValueError("Static import approval changed")
                 current.apply(receipt.root)
 
+            machine_site = None
+            machine_source_id = machine_generation_id = None
+            machine_write_owner = host_approval.catalog_write_owner if host_approval is not None else None
+            if export_destination is not None:
+                try:
+                    candidate = PersistentIntegerSite(enrollment.root, site_id)
+                    candidate.verify_ready()
+                    with closing(candidate._open("static")) as db:
+                        scope = db.execute(
+                            "SELECT source_id,generation_id FROM source_generations "
+                            "ORDER BY source_id,generation_id LIMIT 2",
+                        ).fetchall()
+                    if len(scope) == 1:
+                        machine_site = candidate
+                        machine_source_id, machine_generation_id = scope[0]
+                except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
+                    machine_site = None
+                    machine_source_id = machine_generation_id = None
+
             if approved_launch is not None and product_approval_provider is not None:
                 try:
                     copy_action = preview_stopped_product_copy(selection, receipt, approved_launch)
@@ -609,6 +779,16 @@ def serve_from_parent(
                                 command, approval=import_approval, site_id=site_id,
                                 launch_id=request["launch_id"], apply=apply_import, output=output,
                             )
+                            or _machine_export_command(
+                                command, destination=export_destination, site=machine_site,
+                                site_id=site_id, launch_id=request["launch_id"],
+                                source_id=machine_source_id, generation_id=machine_generation_id, output=output,
+                            )
+                            or _machine_import_command(
+                                command, destination=export_destination, write_owner=machine_write_owner,
+                                site_id=site_id, launch_id=request["launch_id"],
+                                source_id=machine_source_id, generation_id=machine_generation_id, output=output,
+                            )
                         ):
                             break
                 except (OSError, ValueError):
@@ -632,6 +812,10 @@ def serve_from_parent(
                 {"import_site_id": str(import_approval.target_site_id), "import_preview": import_preview}
                 if import_approval is not None and import_preview is not None else {}
             ), **({"copy_reader_scope": copy_reader_scope} if copy_reader_scope is not None else {}),
+                **({"machine_transfer_source_id": str(machine_source_id),
+                   "machine_transfer_generation_id": str(machine_generation_id)}
+                   if machine_source_id is not None and machine_generation_id is not None
+                   and machine_write_owner is not None else {}),
                 **({"stopped_site_copy_target": copy_action.target} if copy_action is not None else {}),
                 **({"fit_ap_credential_scope": prompt_credential.scope} if prompt_credential is not None else {}),
                 **({"switch_lldp_credential_scope": switch_prompt.scope} if switch_prompt is not None else {}),

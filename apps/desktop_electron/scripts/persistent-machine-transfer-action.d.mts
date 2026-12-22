@@ -1,0 +1,14 @@
+import type { OwnedPersistentCatalog, MachineTransferExportResult, MachineTransferImportResult } from './persistent-catalog-launch.mjs'
+
+export function runMachineTransferExport(options: {
+  owned: OwnedPersistentCatalog
+  isCurrent: () => boolean
+  choose: (suggested: string) => Promise<{ canceled: boolean; filePath?: string }>
+}): Promise<MachineTransferExportResult | 'unavailable' | 'cancelled' | 'outside'>
+
+export function runMachineTransferImport(options: {
+  owned: OwnedPersistentCatalog
+  isCurrent: () => boolean
+  choose: (options: { defaultPath: string; filters: Array<{ name: string; extensions: string[] }> }) => Promise<{ canceled: boolean; filePaths?: string[] }>
+  confirm?: (filename: string) => Promise<boolean>
+}): Promise<MachineTransferImportResult | 'unavailable' | 'cancelled' | 'outside'>

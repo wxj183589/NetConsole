@@ -366,6 +366,8 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   let stoppedSiteCopyTarget
   let importSiteId
   let importPreview
+  let machineTransferSourceId
+  let machineTransferGenerationId
   let fitApCredentialScope
   let switchCredentialScope
   let switchPortInventoryCredentialScope
@@ -462,6 +464,12 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   const exportStaticSnapshot = filename => exportDirectory && typeof filename === 'string' && filename.length <= 101
     ? runAction('export-static', 'static-export', { filename }, 10000) : Promise.resolve('failed')
   const importStaticSnapshot = () => importSiteId && importPreview ? runAction('import-static', 'static-import', {}, 30000) : Promise.resolve('failed')
+  const exportMachineTransfer = filename => machineTransferSourceId && machineTransferGenerationId
+    && exportDirectory && typeof filename === 'string' && filename.length <= 101
+    ? runAction('export-machine-transfer', 'machine-transfer-export', { filename }, 30000) : Promise.resolve('failed')
+  const importMachineTransfer = filename => machineTransferSourceId && machineTransferGenerationId
+    && exportDirectory && typeof filename === 'string' && filename.length <= 101
+    ? runAction('import-machine-transfer', 'machine-transfer-import', { filename }, 60000) : Promise.resolve('failed')
   const exportTracksideApWorkbook = filename => tracksideApExport && exportDirectory && typeof filename === 'string'
     && /^[A-Za-z0-9_-][A-Za-z0-9_ -]{0,95}\.xlsx$/.test(filename)
     && !/^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])\.xlsx$/i.test(filename)
@@ -542,7 +550,9 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
                  || msg.import_site_id !== undefined || msg.import_preview !== undefined || msg.fit_ap_credential_scope !== undefined
                  || msg.switch_lldp_credential_scope !== undefined
                  || msg.switch_port_inventory_credential_scope !== undefined
-                 || msg.ac_fit_ap_resources_credential_scope !== undefined) throw new Error('Invalid isolated copy reader surface')
+                 || msg.ac_fit_ap_resources_credential_scope !== undefined
+                 || msg.machine_transfer_source_id !== undefined
+                 || msg.machine_transfer_generation_id !== undefined) throw new Error('Invalid isolated copy reader surface')
           } else if (msg.stopped_copy_readonly !== undefined) {
             throw new Error('Unexpected stopped-copy selection')
           }
@@ -613,12 +623,23 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               importPreview = validateStaticImportPreview(msg.import_preview, msg.import_site_id)
               importSiteId = msg.import_site_id
             }
+            if (msg.machine_transfer_source_id !== undefined || msg.machine_transfer_generation_id !== undefined) {
+              if (!canonicalSite(msg.machine_transfer_source_id)
+                  || !canonicalSite(msg.machine_transfer_generation_id)) {
+                throw new Error('Invalid approved machine transfer scope')
+              }
+              machineTransferSourceId = msg.machine_transfer_source_id
+              machineTransferGenerationId = msg.machine_transfer_generation_id
+            }
           }
-        } else if (['static-export', 'trackside-ap-export', 'static-import', 'fit-ap-credential', 'switch-lldp-credential',
+        } else if (['static-export', 'trackside-ap-export', 'static-import', 'machine-transfer-export',
+          'machine-transfer-import', 'fit-ap-credential', 'switch-lldp-credential',
           'switch-port-inventory-credential', 'ac-fit-ap-resources-credential'].includes(msg?.event)) {
-          const success = ['static-export', 'trackside-ap-export'].includes(msg.event) ? 'saved' : msg.event === 'static-import' ? 'imported' : 'accepted'
+          const success = ['static-export', 'trackside-ap-export', 'machine-transfer-export'].includes(msg.event)
+            ? 'saved' : ['static-import', 'machine-transfer-import'].includes(msg.event) ? 'imported' : 'accepted'
           if (actionPending && msg.event === actionPending.event && msg.request_id === actionPending.requestId
-              && (msg.event.endsWith('-credential') ? [success, 'failed'] : [success, 'exists', 'failed']).includes(msg.status)) settleAction(msg.status)
+              && (msg.event.endsWith('-credential') ? [success, 'failed']
+                : [success, 'exists', ...(msg.event === 'machine-transfer-export' ? ['unchanged'] : []), 'failed']).includes(msg.status)) settleAction(msg.status)
           else if (!actionUncertain) protocolFailure = true
         } else if (msg?.event === 'stopped-site-copy') {
           if (!copyRequest || copyRequest.status !== undefined || msg.request_id !== copyRequest.requestId
@@ -673,6 +694,10 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             getBackendStatus, onBackendStatusChanged, copyReadonly,
             ...(copyReaderScope ? { copyReaderScope } : {}),
             ...(exportDirectory ? { exportDirectory, exportStaticSnapshot } : {}),
+            ...(machineTransferSourceId && machineTransferGenerationId && exportDirectory ? {
+              machineTransferDirectory: exportDirectory, machineTransferSourceId, machineTransferGenerationId,
+              exportMachineTransfer, importMachineTransfer,
+            } : {}),
             ...(tracksideApExport ? { exportTracksideApWorkbook } : {}),
             ...(stoppedSiteCopyTarget ? { stoppedSiteCopyTarget, copyStoppedSite } : {}),
             ...(importSiteId && importPreview ? { importSiteId, importPreview, importStaticSnapshot } : {}),

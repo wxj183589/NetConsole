@@ -29,6 +29,8 @@ export type ApprovedCatalogActivation =
 export function validateCatalogApproval(approval: unknown): ApprovedCatalogActivation
 
 export type StaticExportResult = 'saved' | 'exists' | 'failed' | 'unconfirmed'
+export type MachineTransferExportResult = StaticExportResult | 'unchanged'
+export type MachineTransferImportResult = 'imported' | 'failed' | 'unconfirmed'
 
 export interface FitApCredentialScope {
   readonly launch_id: string
@@ -81,6 +83,11 @@ export interface OwnedPersistentCatalog {
   readonly importStaticSnapshot?: () => Promise<StaticCatalogImportStatus>
   readonly exportDirectory?: string
   readonly exportStaticSnapshot?: (filename: string) => Promise<StaticExportResult>
+  readonly machineTransferDirectory?: string
+  readonly machineTransferSourceId?: string
+  readonly machineTransferGenerationId?: string
+  readonly exportMachineTransfer?: (filename: string) => Promise<MachineTransferExportResult>
+  readonly importMachineTransfer?: (filename: string) => Promise<MachineTransferImportResult>
   readonly exportTracksideApWorkbook?: (filename: string) => Promise<StaticExportResult>
   readonly stoppedSiteCopyTarget?: string
   readonly copyStoppedSite?: () => Promise<StaticExportResult>

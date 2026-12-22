@@ -14,6 +14,7 @@ import { join, resolve } from 'node:path'
 import { launchApprovedCatalog, type ApprovedCatalogActivation, type OwnedPersistentCatalog } from '../../scripts/persistent-catalog-launch.mjs'
 import { runStaticCatalogImport } from '../../scripts/persistent-catalog-import-action.mjs'
 import { runStaticCatalogExport } from '../../scripts/persistent-catalog-export-action.mjs'
+import { runMachineTransferExport, runMachineTransferImport } from '../../scripts/persistent-machine-transfer-action.mjs'
 import { runTracksideApExcelExport } from '../../scripts/persistent-trackside-ap-export-action.mjs'
 import { bindCatalogWindowTitle, catalogCollectorSourcePreparationMenu, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, catalogSyslogPreparationMenu, catalogStaticImportPreparationMenu, requestReturnFromStoppedCopy, runCatalogSiteWindows } from '../../scripts/persistent-catalog-switch.mjs'
 import { promptFitApCredential } from './fit-ap-credential-dialog'
@@ -270,6 +271,61 @@ async function presentPersistentCatalog(
     })
   } else if (surface === 'product' && !owned.copyReadonly) {
     fileMenu.push({ label: '导入 V2 轻量包（Static）（尚未核验）', enabled: false })
+  }
+  if (surface === 'product' && owned.machineTransferDirectory
+      && owned.exportMachineTransfer && owned.importMachineTransfer) {
+    fileMenu.push({
+      label: '导出 V2 主机资源交换包',
+      click: () => {
+        if (fileActionPending || !isCurrent()) return
+        fileActionPending = (async () => {
+          const result = await runMachineTransferExport({
+            owned, isCurrent,
+            choose: defaultPath => dialog.showSaveDialog(window, {
+              title: '导出 V2 主机资源交换包', defaultPath,
+              filters: [{ name: 'NetConsole V2 Machine Transfer', extensions: ['zip'] }],
+              properties: ['dontAddToRecent'],
+            }),
+          }).catch(() => 'failed' as const)
+          if (!isCurrent() || result === 'cancelled' || result === 'unavailable') return
+          const messages = {
+            saved: '已导出主机资源交换包。该包只包含整数 Static 资源，接收端会建立本地 ID 映射。',
+            exists: '目标文件已存在，没有覆盖。请另选文件名。',
+            unchanged: '当前 Static 资源没有变化，没有生成新的增量交换包。',
+            outside: '只能保存到管理员预先批准的交换目录。',
+            failed: '未能导出主机资源交换包。',
+            unconfirmed: '没有收到导出确认，请先检查交换目录，不要直接重试。',
+          }
+          await dialog.showMessageBox(window, { message: messages[result], type: result === 'saved' ? 'info' : 'warning' })
+        })().catch(() => undefined).finally(() => { fileActionPending = undefined })
+      },
+    })
+    fileMenu.push({
+      label: '导入从机 V2 回传包',
+      click: () => {
+        if (fileActionPending || !isCurrent()) return
+        fileActionPending = (async () => {
+          const result = await runMachineTransferImport({
+            owned, isCurrent,
+            choose: options => dialog.showOpenDialog(window, { ...options, properties: ['openFile', 'dontAddToRecent'] }),
+            confirm: async filename => (await dialog.showMessageBox(window, {
+              type: 'question', title: '导入从机 V2 回传包',
+              message: `导入交换目录中的从机回传包 ${filename}？`,
+              detail: '将按来源代次建立本地主机整数 ID 映射，并把 Raw、Facts、Tasks 和 History 写入当前 V2 局点；重复包不会重复写入，版本冲突会拒绝。',
+              buttons: ['取消', '导入'], defaultId: 0, cancelId: 0, noLink: true,
+            })).response === 1,
+          }).catch(() => 'failed' as const)
+          if (!isCurrent() || result === 'cancelled' || result === 'unavailable') return
+          const messages = {
+            imported: '从机回传包已导入，资源映射、Raw、Facts、Tasks 和 History 已提交。',
+            outside: '只能从管理员预先批准的交换目录读取回传包。',
+            failed: '未能导入从机回传包；可能是版本冲突、整数关联冲突或写入授权不可用。',
+            unconfirmed: '没有收到导入确认，请先检查当前局点和 History，不要直接重试。',
+          }
+          await dialog.showMessageBox(window, { message: messages[result], type: result === 'imported' ? 'info' : 'warning' })
+        })().catch(() => undefined).finally(() => { fileActionPending = undefined })
+      },
+    })
   }
   if (surface === 'product' && owned.stoppedSiteCopyTarget && owned.copyStoppedSite) {
     const copyStoppedSite = owned.copyStoppedSite
