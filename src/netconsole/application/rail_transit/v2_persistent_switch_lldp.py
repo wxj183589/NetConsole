@@ -1,8 +1,8 @@
 """Verify a host-approved native switch LLDP Raw receipt and publish current facts."""
 
 from collections.abc import Callable
-from contextlib import ExitStack, closing
-from dataclasses import asdict, dataclass
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import asdict, dataclass, field
 from hashlib import sha256
 import json
 from ipaddress import ip_address
@@ -41,10 +41,13 @@ class ApprovedSwitchLldpSlot:
     raw_directory_id: str
     raw_file_id: str
     receipt_file_id: str
+    static_file_id: str | None = field(default=None, kw_only=True)
 
     def __post_init__(self) -> None:
         require_id(self.session_id)
         ids = (self.dynamic_file_id, self.raw_directory_id, self.raw_file_id, self.receipt_file_id)
+        if self.static_file_id is not None:
+            ids += (self.static_file_id,)
         if (
             type(self.request) is not IntegerTracksideSwitchRequest
             or type(self.reservation) is not ApprovedV2CollectorReservation
@@ -87,6 +90,47 @@ def _pin_switch_lldp_folder(root, site, approval, held):
     return folder
 
 
+@contextmanager
+def _held_switch_capture_scope(approval: ApprovedSwitchLldpSlot):
+    enrollment = approval.reservation.enrollment
+    kwargs = {} if approval.static_file_id is None else {"approved_static_file_id": approval.static_file_id}
+    with (
+        _reserve_persistent_v2_collector(approval.reservation, **kwargs) as site,
+        pin_persistent_windows_root(enrollment.root) as root,
+        ExitStack() as held,
+    ):
+        with closing(site._open("static")) as static:
+            binding = _read_current_switch_address(static, approval.request)
+        if binding != (approval.approved_address,) or (
+            root.volume_id, root.file_id
+        ) != (enrollment.approved_root_volume_id, enrollment.approved_root_file_id):
+            raise PermissionError("Switch LLDP native root or current target differs from approval")
+        folder = _pin_switch_lldp_folder(root, site, approval, held)
+        if approval.static_file_id is not None:
+            _pin_switch_dynamic(root, site, approval, held)
+
+        def persist(payload, receipt):
+            _publish_approved_empty_pair(
+                root, folder, sequence=1, raw_file_id=approval.raw_file_id,
+                receipt_file_id=approval.receipt_file_id, payload=payload, receipt=receipt,
+                payload_limit=_RAW_LIMIT, receipt_limit=_RECEIPT_LIMIT,
+            )
+
+        persist(None, None)
+        yield persist
+
+
+def _pin_switch_dynamic(root, site, approval, held):
+    dynamic = site.directory / "dynamic.sqlite3"
+    handle, identity = root.api.open_checked(dynamic, held, directory=False, read_control=True, pinned_index=True)
+    root.acl.check(handle, protected=False)
+    if f"{int(identity.volume):016x}" != root.volume_id or bytes(identity.file_id).hex() != approval.dynamic_file_id:
+        raise ValueError("Switch LLDP native Dynamic differs from approval")
+    _no_live_journals(dynamic)
+    length = root.api.snapshot_length(handle, 1 << 50)
+    _rollback_header(next(root.api.snapshot_chunks(handle, length), b""))
+
+
 def capture_native_switch_lldp(
     approval: ApprovedSwitchLldpSlot, *, session, budget: ResourceBudget,
     sample: Callable[[], ResourceSample], stop: Event,
@@ -106,28 +150,7 @@ def capture_native_switch_lldp(
         raise ValueError("Switch LLDP capture requires typed resource evidence and stop signal")
     if stop.is_set():
         raise InterruptedError("Switch LLDP cancelled before capture")
-    enrollment = approval.reservation.enrollment
-    with (
-        _reserve_persistent_v2_collector(approval.reservation) as site,
-        pin_persistent_windows_root(enrollment.root) as root,
-        ExitStack() as held,
-    ):
-        with closing(site._open("static")) as static:
-            binding = _read_current_switch_address(static, approval.request)
-        if binding != (approval.approved_address,) or (
-            root.volume_id, root.file_id
-        ) != (enrollment.approved_root_volume_id, enrollment.approved_root_file_id):
-            raise PermissionError("Switch LLDP native root or current target differs from approval")
-        folder = _pin_switch_lldp_folder(root, site, approval, held)
-
-        def persist(payload, receipt):
-            _publish_approved_empty_pair(
-                root, folder, sequence=1, raw_file_id=approval.raw_file_id,
-                receipt_file_id=approval.receipt_file_id, payload=payload, receipt=receipt,
-                payload_limit=_RAW_LIMIT, receipt_limit=_RECEIPT_LIMIT,
-            )
-
-        persist(None, None)
+    with _held_switch_capture_scope(approval) as persist:
         if stop.is_set():
             raise InterruptedError("Switch LLDP cancelled before capture")
         if not decide_pressure(sample(), budget).may_start_capture:
@@ -151,7 +174,7 @@ def capture_native_switch_lldp(
         return ApprovedSwitchLldpProjection(
             approval.reservation, approval.request, approval.approved_address, approval.session_id,
             approval.dynamic_file_id, approval.raw_directory_id, approval.raw_file_id,
-            approval.receipt_file_id, sha256(receipt).hexdigest(),
+            approval.receipt_file_id, sha256(receipt).hexdigest(), static_file_id=approval.static_file_id,
         )
 
 
@@ -165,14 +188,19 @@ def _switch_lldp_receipt(
     }, sort_keys=True, separators=(",", ":")).encode("ascii")
 
 
+class NativeSwitchLldpParseFailure(ValueError):
+    """Verified durable Raw cannot be interpreted as a complete known LLDP table."""
+
+
 def publish_native_switch_lldp(approval: ApprovedSwitchLldpProjection) -> int:
     """Project only complete framed reported neighbors, including an explicit zero."""
     if runtime_mode() is not RuntimeMode.DESKTOP or type(approval) is not ApprovedSwitchLldpProjection:
         raise PermissionError("Switch LLDP requires trusted Desktop projection approval")
     request = approval.request
     enrollment = approval.reservation.enrollment
+    kwargs = {} if approval.static_file_id is None else {"approved_static_file_id": approval.static_file_id}
     with (
-        _reserve_persistent_v2_collector(approval.reservation) as site,
+        _reserve_persistent_v2_collector(approval.reservation, **kwargs) as site,
         pin_persistent_windows_root(enrollment.root) as root,
         ExitStack() as held,
     ):
@@ -196,21 +224,17 @@ def publish_native_switch_lldp(approval: ApprovedSwitchLldpProjection) -> int:
         stamp = require_id(metadata.get("observed_at_ns") if type(metadata) is dict else None)
         if receipt != _switch_lldp_receipt(request, approval.approved_address, approval.session_id, payload, stamp):
             raise ValueError("Switch LLDP Raw bytes, timestamp or integer scope do not match receipt")
-        rows = _verified_lldp_list_reply(payload.decode("utf-8"))
-        if len(rows) > 1000:
-            raise ValueError("Switch LLDP exceeds bounded verified observations")
-        neighbors = json.dumps(rows, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
-        if len(neighbors) > 1024 * 1024:
-            raise ValueError("Switch LLDP exceeds current fact byte limit")
+        try:
+            rows = _verified_lldp_list_reply(payload.decode("utf-8"))
+            if len(rows) > 1000:
+                raise ValueError("Switch LLDP exceeds bounded verified observations")
+            neighbors = json.dumps(rows, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+            if len(neighbors) > 1024 * 1024:
+                raise ValueError("Switch LLDP exceeds current fact byte limit")
+        except ValueError as exc:
+            raise NativeSwitchLldpParseFailure(str(exc)) from exc
 
-        dynamic = site.directory / "dynamic.sqlite3"
-        handle, identity = root.api.open_checked(dynamic, held, directory=False, read_control=True, pinned_index=True)
-        root.acl.check(handle, protected=False)
-        if f"{int(identity.volume):016x}" != root.volume_id or bytes(identity.file_id).hex() != approval.dynamic_file_id:
-            raise ValueError("Switch LLDP native Dynamic differs from approval")
-        _no_live_journals(dynamic)
-        length = root.api.snapshot_length(handle, 1 << 50)
-        _rollback_header(next(root.api.snapshot_chunks(handle, length), b""))
+        _pin_switch_dynamic(root, site, approval, held)
         _publish_verified_switch_lldp(site, (
             request.device_id, request.address_id, request.source_id, request.generation_id,
             stamp, approval.receipt_sha256, neighbors,

@@ -102,11 +102,11 @@ def _close_owned(session, owned: socket.socket) -> None:
         raise HostFitApSshCloseUnconfirmed("FIT-AP SSH resource close unconfirmed") from None
 
 
-def _open_direct(approval, credential, stop, *, connector):
+def _open_direct(address, credential, stop, *, connector):
     # Reuse NetConsole's H3C type/encoding and bounded connection parameters,
     # but do not invoke the legacy Site Registry/Device/SSH relay resolver.
     params = build_netmiko_params(ConnectionTarget(
-        "SSH", H3C_NETMIKO_DEVICE_TYPE, approval.target.approved_address, credential.port,
+        "SSH", H3C_NETMIKO_DEVICE_TYPE, address, credential.port,
         credential.username, credential.password,
     ))
     params.pop("_netconsole_protocol")
@@ -114,7 +114,7 @@ def _open_direct(approval, credential, stop, *, connector):
     done, interrupted = Event(), Event()
     watcher = None
     try:
-        owned = socket.create_connection((approval.target.approved_address, credential.port), timeout=params["conn_timeout"])
+        owned = socket.create_connection((address, credential.port), timeout=params["conn_timeout"])
         deadline = monotonic() + _SETUP_SECONDS
 
         def watch_setup():
@@ -143,7 +143,7 @@ def _open_direct(approval, credential, stop, *, connector):
         session.session_preparation()
         if (
             stop.is_set() or interrupted.is_set() or monotonic() >= deadline
-            or session.host != approval.target.approved_address or session.protocol != "ssh"
+            or session.host != address or session.protocol != "ssh"
         ):
             if stop.is_set():
                 raise InterruptedError("FIT-AP SSH setup cancelled")
@@ -217,7 +217,7 @@ def open_native_fit_ap_ssh_session(
                 raise PermissionError("FIT-AP SSH credential scope differs from approved target")
             _check_start(stop, budget, sample)
             try:
-                session, owned = _open_direct(approval, credential, stop, connector=connector)
+                session, owned = _open_direct(approval.target.approved_address, credential, stop, connector=connector)
             finally:
                 del credential
         # The capture runner independently re-acquires the same Static guard.
