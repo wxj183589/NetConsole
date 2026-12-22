@@ -65,9 +65,15 @@ can optionally supply `limit` (1–3) or `after_probe_sequence` (0–2, exclusiv
 the response then includes `has_more` and the numeric `next_cursor` (or null).
 Each page verifies all committed Facts for the exact run before slicing, so
 paging never hides tampering in a row outside the requested page.
-A local Windows operator can run
-`python -m netconsole.backend.v2_product_quick_ping_history_approve --confirm-history`
-from the trusted source distribution. It requires a separately staged
+A local Windows operator can preview the exact completed scope with
+`python -m netconsole.backend.v2_product_quick_ping_history_approve --preview-history`,
+then run `--stage-history` and type `STAGE HISTORY`. This cold-verifies the
+independent owner completion witness and all three committed Facts (including
+their original receipt/run digest provenance), shows the original source and
+address role/ID, and creates only a new 15-minute issuance intent and empty
+output slot. It does not infer the original target from current Static or
+reopen Raw. Then run `--confirm-history` and type `APPROVE HISTORY`.
+The confirm command requires a separately staged
 `product-quick-ping-history-issuance.json` and a distinct
 `product-quick-ping-completion-witness.json` in the protected operator
 directory, plus a pre-created, identified empty output slot. The issuance record carries
