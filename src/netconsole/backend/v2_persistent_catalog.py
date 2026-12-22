@@ -8,6 +8,7 @@ from threading import Event, Lock
 
 from fastapi import FastAPI, HTTPException, Query, Response
 
+from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import PublishedQuickPingCompletion
 from netconsole.backend.desktop_session import DesktopSessionMiddleware
 from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingDesktopApplication
 from netconsole.backend.v2_persistent_quick_ping_history import (
@@ -117,7 +118,13 @@ def open_v2_persistent_catalog(
         quick_ping_stopping = Event()
         quick_ping_application = None
         quick_ping_used = False
-        app.state.request_quick_ping_shutdown = quick_ping_stopping.set
+        syslog_stopping = Event()
+
+        def request_shutdown() -> None:
+            quick_ping_stopping.set()
+            syslog_stopping.set()
+
+        app.state.request_quick_ping_shutdown = request_shutdown
         syslog_lock = Lock()
         syslog_application = None
         binding = {
@@ -142,6 +149,7 @@ def open_v2_persistent_catalog(
         # renderer-supplied path or separate storage scope.
         app.state.capture_static_snapshot = lambda: export_static_catalog(site, site_id=site.site_id)
 
+        @contextmanager
         def syslog_application_for(response: Response, site_id: str, requested_launch_id: str):
             nonlocal syslog_application
             scope(site_id, response)
@@ -150,6 +158,8 @@ def open_v2_persistent_catalog(
             if syslog_application_factory is None:
                 raise HTTPException(403, "operator Syslog approval required", headers=_NO_STORE)
             with syslog_lock:
+                if syslog_stopping.is_set():
+                    raise HTTPException(503, "integer Syslog owner is stopping", headers=_NO_STORE)
                 if syslog_application is None:
                     try:
                         syslog_application = syslog_application_factory()
@@ -162,7 +172,7 @@ def open_v2_persistent_catalog(
                     for name in ("readback", "stop", "reopen")
                 ):
                     raise HTTPException(503, "invalid trusted Syslog host application", headers=_NO_STORE)
-                return syslog_application
+                yield syslog_application
 
         def syslog_status(application) -> dict[str, object]:
             state = getattr(application, "state", None)
@@ -189,8 +199,7 @@ def open_v2_persistent_catalog(
 
         @app.get("/api/v2/integer/syslog/status")
         def syslog_status_read(response: Response, site_id: str, launch_id: str) -> dict:
-            application = syslog_application_for(response, site_id, launch_id)
-            with syslog_lock:
+            with syslog_application_for(response, site_id, launch_id) as application:
                 try:
                     payload = syslog_status(application)
                 except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
@@ -200,8 +209,7 @@ def open_v2_persistent_catalog(
 
         @app.get("/api/v2/integer/syslog/facts")
         def syslog_facts(response: Response, site_id: str, launch_id: str) -> dict:
-            application = syslog_application_for(response, site_id, launch_id)
-            with syslog_lock:
+            with syslog_application_for(response, site_id, launch_id) as application:
                 try:
                     facts = syslog_readback(application)
                 except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
@@ -211,8 +219,7 @@ def open_v2_persistent_catalog(
 
         @app.get("/api/v2/integer/syslog/readback")
         def syslog_readback_route(response: Response, site_id: str, launch_id: str) -> dict:
-            application = syslog_application_for(response, site_id, launch_id)
-            with syslog_lock:
+            with syslog_application_for(response, site_id, launch_id) as application:
                 try:
                     readback = syslog_readback(application)
                 except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
@@ -222,8 +229,7 @@ def open_v2_persistent_catalog(
 
         @app.post("/api/v2/integer/syslog/stop")
         def syslog_stop(response: Response, site_id: str, launch_id: str) -> dict:
-            application = syslog_application_for(response, site_id, launch_id)
-            with syslog_lock:
+            with syslog_application_for(response, site_id, launch_id) as application:
                 try:
                     if application.stop() is not True:
                         raise RuntimeError("Syslog drain is not confirmed")
@@ -237,8 +243,7 @@ def open_v2_persistent_catalog(
 
         @app.post("/api/v2/integer/syslog/reopen")
         def syslog_reopen(response: Response, site_id: str, launch_id: str) -> dict:
-            application = syslog_application_for(response, site_id, launch_id)
-            with syslog_lock:
+            with syslog_application_for(response, site_id, launch_id) as application:
                 try:
                     address = application.reopen()
                     _syslog_address(address)
@@ -279,6 +284,7 @@ def open_v2_persistent_catalog(
                 if quick_ping_used:
                     raise HTTPException(409, "operator Quick Ping approval already used", headers=_NO_STORE)
                 error = None
+                completion = None
                 try:
                     application = quick_ping_application_factory()
                     run = getattr(application, "run", None)
@@ -292,7 +298,18 @@ def open_v2_persistent_catalog(
                         raise PermissionError("Quick Ping owner differs from the approved History scope")
                     quick_ping_application = application
                     quick_ping_used = True
-                    facts = run()
+                    if type(application) is IntegerQuickPingDesktopApplication:
+                        completion = application.run_verified()
+                        if (
+                            type(completion) is not PublishedQuickPingCompletion
+                            or completion.admitted != application.approval.start.approved_admission
+                            or completion.launch_id != binding["launch_id"]
+                            or completion.probes != 3
+                        ):
+                            raise RuntimeError("Quick Ping completion scope changed")
+                        facts = completion.probes
+                    else:
+                        facts = run()
                     if type(facts) is not int or facts < 1:
                         raise RuntimeError("Quick Ping completion was not confirmed")
                 except PermissionError:
@@ -303,6 +320,8 @@ def open_v2_persistent_catalog(
                     raise HTTPException(503, "Quick Ping drain is not confirmed", headers=_NO_STORE)
                 if error is not None:
                     raise error from None
+                if completion is not None:
+                    app.state.quick_ping_completion = completion
             response.headers.update(_NO_STORE)
             completed = {**binding, "status": "completed", "facts": facts}
             if quick_ping_history is not None:
@@ -404,14 +423,29 @@ def open_v2_persistent_catalog(
         try:
             yield app
         finally:
-            quick_ping_stopping.set()
-            # Uvicorn has already given active handlers a bounded drain. A
-            # still-running blocking call must not be released or treated
-            # as a clean close: the native parent refuses the site switch.
-            if not quick_ping_lock.acquire(blocking=False):
-                raise RuntimeError("Quick Ping handler did not stop")
-            try:
-                if not release_quick_ping():
-                    raise RuntimeError("Quick Ping owner exit remains unconfirmed")
-            finally:
-                quick_ping_lock.release()
+            request_shutdown()
+            # A blocking handler that outlives bounded HTTP shutdown is not a
+            # confirmed close. Stop both trusted owners when their locks permit.
+            ping_closed = False
+            if quick_ping_lock.acquire(blocking=False):
+                try:
+                    ping_closed = release_quick_ping()
+                finally:
+                    quick_ping_lock.release()
+
+            syslog_closed = False
+            if syslog_lock.acquire(blocking=False):
+                try:
+                    if syslog_application is None:
+                        syslog_closed = True
+                    else:
+                        try:
+                            syslog_closed = syslog_application.stop() is True
+                        except Exception:
+                            syslog_closed = False
+                finally:
+                    syslog_lock.release()
+            if not ping_closed:
+                raise RuntimeError("Quick Ping owner exit remains unconfirmed")
+            if not syslog_closed:
+                raise RuntimeError("Syslog owner drain remains unconfirmed")

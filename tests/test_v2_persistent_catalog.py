@@ -299,6 +299,34 @@ def test_syslog_product_readback_requires_host_factory_and_keeps_lifecycle_host_
         )
         assert reopened.json()["reopened"] is True and reopened.json()["state"] == "RUNNING"
         assert calls == ["factory", "readback", "readback", "stop", "reopen"]
+        app.state.request_quick_ping_shutdown()
+        refused = client.post("/api/v2/integer/syslog/reopen", params=params, headers=_HEADERS)
+        assert refused.status_code == 503
+    assert calls == ["factory", "readback", "readback", "stop", "reopen", "stop"]
+
+
+@pytest.mark.parametrize("raise_on_stop", [False, True])
+def test_catalog_close_requires_positive_syslog_drain(enrolled, raise_on_stop):
+    _, issue = enrolled
+    calls = []
+
+    def stop():
+        calls.append("stop")
+        if raise_on_stop:
+            raise OSError("synthetic unconfirmed stop")
+        return False
+
+    application = SimpleNamespace(
+        state="RUNNING", address=None, tcp_address=None, udp_address=None,
+        loss_snapshot=lambda: {}, readback=lambda: (), stop=stop, reopen=lambda: ("127.0.0.1", 514),
+    )
+    with pytest.raises(RuntimeError, match="Syslog owner drain remains unconfirmed"):
+        with _open(issue(), syslog_application_factory=lambda: application) as app, TestClient(app) as client:
+            params = {"site_id": str(_SITE), "launch_id": _LAUNCH}
+            response = client.get("/api/v2/integer/syslog/status", params=params, headers=_HEADERS)
+            assert response.status_code == 200
+    assert calls == ["stop"]
+
 
 
 def test_syslog_host_factory_rejects_unapproved_input():

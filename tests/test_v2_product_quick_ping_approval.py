@@ -10,10 +10,12 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
+from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import PublishedQuickPingCompletion
 from netconsole.backend import v2_persistent_catalog as catalog
 from netconsole.backend import v2_persistent_catalog_child as child
 from netconsole.backend import v2_persistent_product_child as product
 from netconsole.backend import v2_persistent_quick_ping_history as history
+from netconsole.backend import v2_product_quick_ping_history_approve as issuer
 from netconsole.backend import v2_product_host_approval as owner
 from netconsole.backend.v2_product_quick_ping_approval import (
     read_product_prior_quick_ping_history, read_product_quick_ping_approval,
@@ -306,8 +308,8 @@ def test_prior_run_reader_requires_independent_exact_evidence_after_restart(enro
         read()
 
 
-@pytest.mark.parametrize("matching", [True, False])
-def test_successful_product_start_discloses_only_exact_approved_history_task_ids(enrolled, monkeypatch, matching):
+@pytest.mark.parametrize("matching,drained", [(True, True), (True, False), (False, True)])
+def test_successful_product_start_discloses_only_exact_approved_history_task_ids(enrolled, monkeypatch, matching, drained):
     f = enrolled
     host, live = owner.ProductCollectorApprovalProvider().bind(f.selection, f.receipt, _LAUNCH)
     assert host is not None and live is not None and host.quick_ping_history is not None
@@ -323,8 +325,10 @@ def test_successful_product_start_discloses_only_exact_approved_history_task_ids
         yield SimpleNamespace(site_id=_SITE, active=lambda: True)
 
     monkeypatch.setattr(cls, "__init__", fake_native_init)
-    monkeypatch.setattr(cls, "run", lambda self: calls.append(self.approval) or 3)
-    monkeypatch.setattr(cls, "release_after_confirmed_exit", lambda self: True)
+    completion = PublishedQuickPingCompletion(expected.start.approved_admission, _LAUNCH, "a" * 64, 3)
+    monkeypatch.setattr(cls, "run_verified", lambda self: calls.append(self.approval) or completion)
+    confirmations = iter([drained, True])
+    monkeypatch.setattr(cls, "release_after_confirmed_exit", lambda self: next(confirmations))
     monkeypatch.setattr(catalog, "open_pinned_live_static_catalog_scope", static_only)
     token = "s" * 32
     with catalog.open_v2_persistent_catalog(
@@ -336,11 +340,16 @@ def test_successful_product_start_discloses_only_exact_approved_history_task_ids
             params={"site_id": str(_SITE), "launch_id": _LAUNCH, "task_id": 1, "session_id": 2},
             headers={"x-netconsole-session": token},
         )
-    if matching:
+    if matching and drained:
         assert result.status_code == 200 and calls == [expected]
         assert result.json()["task_id"] == 15 and result.json()["session_id"] == 16
+        assert app.state.quick_ping_completion is completion
+        assert completion.facts_sha256 not in result.text
     else:
-        assert result.status_code == 403 and not calls and "task_id" not in result.json()
+        assert result.status_code == (503 if matching else 403)
+        assert calls == ([expected] if matching else [])
+        assert "task_id" not in result.json()
+        assert not hasattr(app.state, "quick_ping_completion")
 
 
 def test_protected_history_intent_is_not_dispatch_authority_and_is_reread(enrolled, monkeypatch):
@@ -446,3 +455,108 @@ def test_protected_history_intent_is_not_dispatch_authority_and_is_reread(enroll
         revoked = True
         assert client.get(url, params=params, headers=headers).status_code == 403
         assert events.count("verified") == 2
+
+
+@pytest.mark.parametrize("fault", [
+    None, "deny", "expired", "wrong-destination", "existing", "witness-mismatch", "expired-after-proof", "flush",
+])
+def test_local_operator_issues_only_independently_confirmed_verified_history(enrolled, monkeypatch, fault):
+    f = enrolled
+    _, live = read_product_quick_ping_approval(f.selection, f.receipt, _LAUNCH)
+    clock = 1_234_567
+    intent = {key: value for key, value in f.fields.items() if key not in {
+        "slots", "approved_address", "raw_directory_id",
+    }}
+    intent.update(kind=issuer._INTENT_KIND, prior_launch_id=_LAUNCH,
+                  static_snapshot_sha256=f.receipt.static_snapshot_sha256, expected_facts_sha256="a" * 64,
+                  destination_file_id="6" * 32, issued_at_unix=clock - 1, expires_at_unix=clock + 100)
+    events = []
+    grant = b"older grant" if fault == "existing" else b""
+    if fault == "expired":
+        clock += 101
+
+    def snapshot(handle):
+        if handle == "intent":
+            return json.dumps(intent, sort_keys=True, separators=(",", ":")).encode()
+        return grant
+
+    @contextmanager
+    def pinned(directory):
+        assert directory == f.selection.location.directory
+
+        def opened(path, held, **kwargs):
+            if path.name == issuer._INTENT:
+                assert kwargs == dict(directory=False, read_control=True, snapshot_reader=True)
+                events.append("intent")
+                held.callback(lambda: events.append("release-intent"))
+                return "intent", SimpleNamespace(volume=1)
+            assert path.name == issuer._HISTORY_FILENAME
+            if kwargs.get("raw_writer"):
+                assert kwargs == dict(directory=False, read_control=True, raw_writer=True)
+                events.append("writer")
+                held.callback(lambda: events.append("release-writer"))
+            else:
+                assert kwargs == dict(directory=False, read_control=True, snapshot_reader=True)
+            return "grant", SimpleNamespace(volume=1, file_id=bytes.fromhex(
+                "7" * 32 if fault == "wrong-destination" else intent["destination_file_id"],
+            ))
+
+        yield SimpleNamespace(
+            volume_id=_VOLUME, file_id=f.selection.location.file_id,
+            api=SimpleNamespace(open_checked=opened, snapshot_length=lambda h, _limit: len(snapshot(h)),
+                                read_snapshot=lambda h, count: snapshot(h)[:count]),
+            acl=SimpleNamespace(check=lambda handle, protected: events.append(("acl", handle, protected))),
+        )
+
+    def confirm(approval):
+        assert approval.admitted.task_id == 15 and approval.admitted.session_id == 16
+        assert approval.prior_launch_id == _LAUNCH
+        assert approval.expected_facts_sha256 == "a" * 64
+        events.append("confirm")
+        return fault != "deny"
+
+    def verify(approval):
+        nonlocal clock
+        assert approval.reservation.enrollment == live.catalog
+        assert "release-writer" not in events and "release-intent" not in events
+        events.append("verify")
+        if fault == "witness-mismatch":
+            raise ValueError("committed Facts digest mismatch")
+        if fault == "expired-after-proof":
+            clock += 101
+
+    def write(handle, payload):
+        nonlocal grant
+        assert handle == "grant" and not grant
+        assert "release-writer" not in events and "release-intent" not in events
+        events.append("publish")
+        if fault == "flush":
+            grant = payload[:5]
+            raise OSError("flush failed")
+        grant = payload
+
+    monkeypatch.setattr(storage, "_protected_profile", pinned)
+    monkeypatch.setattr(issuer, "time", lambda: clock)
+    monkeypatch.setattr(issuer, "read_fixed_catalog_selection", lambda _path: f.selection)
+    monkeypatch.setattr(issuer, "read_approved_catalog_receipt", lambda *_args, **_kwargs: f.receipt)
+    monkeypatch.setattr(issuer, "read_completed_quick_ping_history", verify)
+    monkeypatch.setattr(issuer, "_write_marker_handle", write)
+    if fault is not None:
+        with pytest.raises((PermissionError, ValueError, OSError)):
+            issuer.approve_fixed_product_quick_ping_history(f.operator, confirm=confirm)
+        if fault == "flush":
+            assert events.count("publish") == 1 and len(grant) == 5
+            with pytest.raises(PermissionError):
+                issuer.approve_fixed_product_quick_ping_history(f.operator, confirm=confirm)
+            assert events.count("publish") == 1 and len(grant) == 5
+        else:
+            assert "publish" not in events and grant == (b"older grant" if fault == "existing" else b"")
+        return
+    approved = issuer.approve_fixed_product_quick_ping_history(f.operator, confirm=confirm)
+    assert events.index("confirm") < events.index("verify") < events.index("publish") < events.index("release-writer")
+    assert json.loads(grant).keys() == issuer._HISTORY_FIELDS
+    assert b"destination_file_id" not in grant and b"expires_at_unix" not in grant
+    from netconsole.backend.v2_product_quick_ping_approval import _hold_product_quick_ping_history_approval
+
+    with _hold_product_quick_ping_history_approval(f.selection, f.receipt, "4" * 32) as read_approval:
+        assert read_approval.completed == approved

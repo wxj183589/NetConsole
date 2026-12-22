@@ -57,9 +57,20 @@ selected by a separate `product-quick-ping-history-approval.json` in the
 native protected operator control directory. Its distinct purpose, enrollment,
 original launch, task/session and committed Facts digest are checked; it
 does not grant collection. Removing the intent revokes subsequent reads.
-No native product command currently issues this independent history intent.
-The conditional route is tested with synthetic owner evidence, not an
-end-to-end Windows restart acceptance.
+A local Windows operator can run
+`python -m netconsole.backend.v2_product_quick_ping_history_approve --confirm-history`
+from the trusted source distribution. It requires a separately staged
+`product-quick-ping-history-issuance.json` in the protected operator directory
+and a pre-created, identified empty output slot. The issuance record carries
+the original owner-produced completion digest and the exact source, task,
+session, launch, and storage identity, plus the destination and a short
+authorization window. The command shows the scope, requires explicit local
+confirmation, verifies the completed Tasks/History against the persisted
+witness, then flushes and reads back only the read-only approval. It never
+reconstructs a witness from mutable database rows, creates a collection grant
+or overwrites a nonempty slot. There is no automatic durable witness staging
+from the product completion callback. The command and conditional route have
+synthetic authority coverage, not end-to-end Windows restart acceptance.
 
 ## Explicit operator preparation (Windows source distribution)
 
@@ -95,3 +106,24 @@ marks that exact pending admission `PREPARATION_ABANDONED`. Partial Raw files
 and allocated identities remain for reconciliation. If publication may have
 been attempted, or the grant or abandonment cannot be verified, preserve
 the pending evidence; never automatically reuse the grant or identifiers.
+
+### Independent authorization dependency
+
+Catalog enrollment and selection prove where the approved site is, not who
+may ping which address. No first-party product control currently issues a new
+independent preparation intent. Deploying this path requires a separately
+approved root and exact Quick Ping target (site, source/generation, device,
+management-address ID and role, literal address), and approval of the actual
+Static, Tasks, History, collector guard, Raw layer and empty grant object
+identities. The owner must install the protected intent and output slot before
+the console command can act; selecting a site or clicking Start does not
+substitute for that approval. Do not synthesize it from renderer input or
+existing Catalog selection.
+
+The Windows native CONTROL fixture in
+`tests/test_v2_product_quick_ping_native_control.py` requires a task-owned
+pytest `--basetemp` under the workspace `temp` directory. It uses isolated
+owner-only control files, the real native reader/writer, and synthetic DATA
+callbacks. The named TEST-role rejection also runs without this opt-in path.
+This is control-boundary validation only, not evidence of a real issuer,
+collector, operational data root, or product acceptance.
