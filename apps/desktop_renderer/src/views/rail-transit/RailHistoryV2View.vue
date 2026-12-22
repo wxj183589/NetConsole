@@ -209,8 +209,8 @@ onMounted(() => {
   void loadSessions()
   void initializeQueryContext()
 })
+onBeforeUnmount(() => removeNativeStatusListener?.())
 onBeforeUnmount(() => {
-  removeNativeStatusListener?.()
   pageDisposed = true
   queryRequest.cancel()
   mrSessionRequest?.abort()
