@@ -89,6 +89,29 @@ export function catalogCollectorSourcePreparationMenu(showNotice, packaged = fal
   }
 }
 
+/** Static import preparation is a native operator action, never a renderer action. */
+export function catalogStaticImportPreparationMenu(showNotice, packaged = false) {
+  const command = packaged
+    ? '.\\resources\\backend\\NetConsoleBackend.exe --v2-static-import-prepare --confirm-prepare'
+    : 'python -m netconsole.backend.v2_static_catalog_import_prepare --confirm-prepare'
+  const consoleLocation = packaged ? '安装目录中的 Windows 本地交互控制台' : '受信任的 Windows 源码发行版的本地交互控制台'
+  return {
+    label: 'Static 导入',
+    submenu: [{
+      label: '准备已导出的基础资料快照…',
+      click: () => showNotice({
+        type: 'info',
+        title: 'Static 基础资料导入准备',
+        message: '当前菜单不读取文件、不创建授权，也不修改 DATA；准备必须由本地操作员执行。',
+        detail: `正常关闭 V2 产品并确认后端排空后，在${consoleLocation}运行：\n`
+          + `${command}\n`
+          + '只输入已批准导出的完整文件名。命令会复核固定主局点、现有 catalog-static-import approval、目标新局点、approved export 目录、inbox 原生身份和快照 SHA-256；随后明确键入 PREPARE。\n'
+          + '准备只把精确导出文件以 CREATE_NEW 方式放入已批准 inbox，不覆盖文件、不改真实 DATA、不启用或切换新局点。准备完成后重新打开产品，再使用“首次导入基础资料快照”。',
+      }),
+    }],
+  }
+}
+
 /** A new window never opens before the previous child has proved clean closure. */
 export async function runCatalogSiteWindows({ launch, present, isStopping, onCloseUnconfirmed }) {
   async function proveClose(close) {

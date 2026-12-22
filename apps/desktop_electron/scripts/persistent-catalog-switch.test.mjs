@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { bindCatalogWindowTitle, catalogCollectorSourcePreparationMenu, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, runCatalogSiteWindows } from './persistent-catalog-switch.mjs'
+import { bindCatalogWindowTitle, catalogCollectorSourcePreparationMenu, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, catalogStaticImportPreparationMenu, runCatalogSiteWindows } from './persistent-catalog-switch.mjs'
 
 const a = '9007199254740993'
 const b = '9007199254740994'
@@ -208,5 +208,23 @@ test('first collector source menu gives only exact explicit registration instruc
     assert.match(detail, /大写占位符.*独立批准/)
     assert.match(detail, /明确键入 REGISTER.*不授予采集权限/)
     assert.doesNotMatch(detail, /--allow-production-write|--data-root|--operator-directory|--start/)
+  }
+})
+
+test('Static import menu gives only the exact native preparation command', () => {
+  for (const [packaged, command] of [
+    [false, 'python -m netconsole.backend.v2_static_catalog_import_prepare --confirm-prepare'],
+    [true, '.\\resources\\backend\\NetConsoleBackend.exe --v2-static-import-prepare --confirm-prepare'],
+  ]) {
+    const notices = []
+    const menu = catalogStaticImportPreparationMenu(notice => notices.push(notice), packaged)
+    assert.equal(menu.label, 'Static 导入')
+    menu.submenu[0].click()
+    assert.equal(notices.length, 1)
+    assert.match(notices[0].message, /不读取文件.*不创建授权.*不修改 DATA/)
+    assert.ok(notices[0].detail.includes(command))
+    assert.match(notices[0].detail, /完整文件名.*catalog-static-import approval.*SHA-256/s)
+    assert.match(notices[0].detail, /CREATE_NEW.*不覆盖.*不改真实 DATA/s)
+    assert.match(notices[0].detail, /键入 PREPARE/)
   }
 })
