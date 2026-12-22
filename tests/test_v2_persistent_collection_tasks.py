@@ -1,0 +1,64 @@
+from contextlib import closing
+import hashlib
+import json
+import sqlite3
+from threading import Event
+
+import pytest
+
+from netconsole.repositories import v2_integer_foundation as foundation
+from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    admit_collection_task, finish_collection_task, read_collection_history, transition_collection_task,
+)
+
+
+@pytest.fixture
+def collection_site(tmp_path, monkeypatch):
+    run = tmp_path / "_runs" / "integer" / "collection"
+    run.mkdir(parents=True)
+    monkeypatch.setattr(foundation, "test_data_root_base", lambda: tmp_path)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    return foundation.initialize_integer_site(run, 1)
+
+
+def test_one_shared_admission_lifecycle_and_history_raw_binding(collection_site):
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    admission = admit_collection_task(
+        view, operation="FIT_AP_OPTICAL", session_id=9001, source_id=2, generation_id=3,
+        device_id=4, address_id=5, role="PRIMARY", admitted_at_ns=10,
+    )
+    transition_collection_task(view, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
+    transition_collection_task(view, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+    raw_dir = collection_site.directory / "raw" / "fit_ap_optical" / "session-9001"
+    raw_dir.mkdir(parents=True)
+    payload = b"display transceiver diagnosis interface\r\n"
+    (raw_dir / "1.raw").write_bytes(payload)
+    (raw_dir / "1.receipt").write_bytes(json.dumps({
+        "kind": "fit-ap-optical", "raw_sha256": hashlib.sha256(payload).hexdigest(),
+    }, separators=(",", ":")).encode())
+    finish_collection_task(
+        view, admission, outcome="OBSERVED", fact_count=2, raw_receipt_sha256="a" * 64,
+        raw_file_id="b" * 32, receipt_file_id="c" * 32,
+        raw_locator="fit_ap_optical/session-9001/1.raw", observed_at_ns=11,
+    )
+
+    page = read_collection_history(view, operation="FIT_AP_OPTICAL", device_id=4, address_id=5)
+    assert page[0].task_id == admission.task_id and page[0].raw_locator.endswith("1.raw")
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw
+    assert read_collection_raw(view, admission.task_id)[1] == payload
+    restarted = _ReadOnlySite(collection_site.directory, 1, Event())
+    assert read_collection_history(restarted, operation="FIT_AP_OPTICAL", device_id=4, address_id=5)[0].session_id == 9001
+    with closing(sqlite3.connect(collection_site.directory / "tasks.sqlite3")) as db:
+        assert db.execute("SELECT state FROM tasks WHERE task_id=?", (admission.task_id,)).fetchone() == ("COMPLETED",)
+        assert db.execute("SELECT session_id FROM collection_admissions").fetchone() == (9001,)
+
+
+def test_collection_session_cannot_be_reused(collection_site):
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    kwargs = dict(operation="SWITCH_LLDP", session_id=9001, source_id=2, generation_id=3,
+                  device_id=4, address_id=5, role="BACKUP")
+    admit_collection_task(view, **kwargs)
+    with pytest.raises(ValueError, match="already bound"):
+        admit_collection_task(view, **kwargs)

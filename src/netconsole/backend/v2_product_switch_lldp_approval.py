@@ -7,6 +7,7 @@ from hashlib import sha256
 import json
 from sqlite3 import DatabaseError
 from threading import Event, Lock
+from time import time_ns
 
 from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
 from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
@@ -24,6 +25,9 @@ from netconsole.backend.v2_product_fit_ap_credentials import PendingSwitchLldpCr
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.core.v2_integer_identity import decode_id, encode_id
 from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatalogEnrollment, TrustedV2CatalogEnrollment
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    admit_collection_task, finish_collection_task, transition_collection_task,
+)
 from netconsole.repositories.v2_persistent_switch_lldp import read_switch_lldp_current
 from netconsole.storage.v2_catalog_operator_receipt import (
     ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation, _hex, _protected_profile,
@@ -122,6 +126,7 @@ class ProductSwitchLldpOwner:
         self._budget, self._sample = budget, sample
         self._stop, self._lock, self._used = Event(), Lock(), False
         self._close_unconfirmed = False
+        self._last_task_id: int | None = None
 
     @property
     def live_static_enrollment(self):
@@ -144,6 +149,10 @@ class ProductSwitchLldpOwner:
         self._stop.set()
         if type(self._credential_provider) is PendingSwitchLldpCredential:
             self._credential_provider.discard()
+
+    @property
+    def last_task_id(self):
+        return self._last_task_id
 
     @property
     def unattended_state(self) -> str:
@@ -231,32 +240,84 @@ class ProductSwitchLldpOwner:
             ):
                 if grant != self._grant or (evidence.volume_id, evidence.file_id) != (grant.location.volume_id, grant.location.file_id):
                     raise PermissionError("switch LLDP independent approval changed")
+                request = grant.slot.request
+                with _reserve_persistent_v2_collector(
+                    grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id,
+                ) as task_site:
+                    admission = admit_collection_task(
+                        task_site, operation="SWITCH_LLDP", session_id=grant.slot.session_id,
+                        source_id=request.source_id, generation_id=request.generation_id,
+                        device_id=request.device_id, address_id=request.address_id, role=request.role,
+                    )
+                    self._last_task_id = admission.task_id
+                    transition_collection_task(task_site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
+                    transition_collection_task(task_site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
                 self._used = True
-                self._claim(grant, evidence)
-                if self._session is not None:
-                    witness = self._capture(self._session)
-                else:
-                    try:
-                        with open_native_switch_ssh_session(
-                            grant.slot, credential_provider=self._credential_provider,
-                            budget=self._budget, sample=self._sample, stop=self._stop,
-                        ) as session:
-                            witness = self._capture(session)
-                    except HostFitApSshCloseUnconfirmed:
-                        self._close_unconfirmed = True
-                        raise
-                # A cancelled or invalid response can have durable Raw, but
-                # never masquerades as the legitimate zero-neighbor result.
-                result = {"session_id": encode_id(witness.session_id), "status": "raw_only", "count": None}
-                if self._stop.is_set():
-                    return {**result, "reason": "cancelled"}
                 try:
-                    count = publish_native_switch_lldp(witness)
-                except NativeSwitchLldpParseFailure:
-                    return {**result, "reason": "parse_failed"}
-                except (OSError, ValueError, RuntimeError, DatabaseError):
-                    return {**result, "reason": "not_published"}
-                return {"session_id": encode_id(witness.session_id), "status": "observed", "count": count}
+                    self._claim(grant, evidence)
+                    if self._session is not None:
+                        witness = self._capture(self._session)
+                    else:
+                        try:
+                            with open_native_switch_ssh_session(
+                                grant.slot, credential_provider=self._credential_provider,
+                                budget=self._budget, sample=self._sample, stop=self._stop,
+                            ) as session:
+                                witness = self._capture(session)
+                        except HostFitApSshCloseUnconfirmed:
+                            self._close_unconfirmed = True
+                            raise
+                    # A cancelled or invalid response can have durable Raw, but
+                    # never masquerades as the legitimate zero-neighbor result.
+                    result = {
+                        "task_id": encode_id(admission.task_id), "session_id": encode_id(witness.session_id),
+                        "status": "raw_only", "count": None,
+                        "raw_receipt_sha256": witness.receipt_sha256,
+                        "raw_file_id": grant.slot.raw_file_id, "receipt_file_id": grant.slot.receipt_file_id,
+                    }
+                    outcome = "RAW_ONLY"
+                    reason = None
+                    if self._stop.is_set():
+                        outcome, reason = "CANCELLED", "cancelled"
+                    else:
+                        try:
+                            count = publish_native_switch_lldp(witness)
+                        except NativeSwitchLldpParseFailure:
+                            reason = "parse_failed"
+                        except (OSError, ValueError, RuntimeError, DatabaseError):
+                            reason = "not_published"
+                        else:
+                            result = {**result, "status": "observed", "count": count}
+                            outcome = "OBSERVED"
+                    with _reserve_persistent_v2_collector(
+                        grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id,
+                    ) as task_site:
+                        finish_collection_task(
+                            task_site, admission, outcome=outcome, fact_count=result["count"],
+                            raw_receipt_sha256=witness.receipt_sha256, raw_file_id=grant.slot.raw_file_id,
+                            receipt_file_id=grant.slot.receipt_file_id,
+                            raw_locator=f"switch_lldp/session-{grant.slot.session_id}/1.raw",
+                            observed_at_ns=time_ns(),
+                        )
+                    return {**result, **({"reason": reason} if reason else {})}
+                except HostFitApSshCloseUnconfirmed:
+                    with _reserve_persistent_v2_collector(
+                        grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id,
+                    ) as task_site:
+                        finish_collection_task(
+                            task_site, admission, outcome="DRAIN_UNCONFIRMED", error_code="HOST_CLOSE_UNCONFIRMED",
+                            observed_at_ns=time_ns(),
+                        )
+                    raise
+                except BaseException as exc:
+                    with _reserve_persistent_v2_collector(
+                        grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id,
+                    ) as task_site:
+                        finish_collection_task(
+                            task_site, admission, outcome="FAILED", error_code=type(exc).__name__,
+                            observed_at_ns=time_ns(),
+                        )
+                    raise
         finally:
             self._lock.release()
 

@@ -70,6 +70,74 @@ _FORMAL_QUICK_PING_SCHEMA = {
     "history": ("quick_ping_facts", _QUICK_PING_FACTS_DDL),
 }
 
+# One shared admission/index for product collectors. Business operations bind
+# to the same Tasks and History rows; they do not get separate task engines.
+_COLLECTION_ADMISSION_DDL = """CREATE TABLE collection_admissions (
+    task_id INTEGER PRIMARY KEY REFERENCES tasks(task_id),
+    session_id INTEGER NOT NULL UNIQUE REFERENCES sessions(session_id),
+    operation TEXT NOT NULL CHECK(operation IN ('FIT_AP_OPTICAL','SWITCH_LLDP')),
+    source_id INTEGER NOT NULL CHECK(source_id > 0),
+    generation_id INTEGER NOT NULL CHECK(generation_id > 0),
+    device_id INTEGER NOT NULL CHECK(device_id > 0),
+    address_id INTEGER NOT NULL CHECK(address_id > 0),
+    role TEXT NOT NULL CHECK(role IN ('PRIMARY','BACKUP')),
+    admitted_at_ns INTEGER NOT NULL CHECK(admitted_at_ns > 0),
+    started_at_ns INTEGER CHECK(started_at_ns IS NULL OR started_at_ns > 0),
+    completed_at_ns INTEGER CHECK(completed_at_ns IS NULL OR completed_at_ns > 0),
+    outcome TEXT CHECK(outcome IS NULL OR outcome IN ('OBSERVED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED')),
+    fact_count INTEGER CHECK(fact_count IS NULL OR fact_count >= 0),
+    raw_receipt_sha256 TEXT CHECK(raw_receipt_sha256 IS NULL OR length(raw_receipt_sha256) = 64),
+    raw_file_id TEXT CHECK(raw_file_id IS NULL OR length(raw_file_id) = 32),
+    receipt_file_id TEXT CHECK(receipt_file_id IS NULL OR length(receipt_file_id) = 32),
+    raw_locator TEXT CHECK(raw_locator IS NULL OR length(raw_locator) BETWEEN 1 AND 255),
+    error_code TEXT
+) STRICT"""
+
+_COLLECTION_HISTORY_INDEX_DDL = """CREATE TABLE collection_history_index (
+    task_id INTEGER PRIMARY KEY CHECK(task_id > 0),
+    session_id INTEGER NOT NULL UNIQUE CHECK(session_id > 0),
+    site_id INTEGER NOT NULL CHECK(site_id > 0),
+    operation TEXT NOT NULL CHECK(operation IN ('FIT_AP_OPTICAL','SWITCH_LLDP')),
+    source_id INTEGER NOT NULL CHECK(source_id > 0),
+    generation_id INTEGER NOT NULL CHECK(generation_id > 0),
+    device_id INTEGER NOT NULL CHECK(device_id > 0),
+    address_id INTEGER NOT NULL CHECK(address_id > 0),
+    role TEXT NOT NULL CHECK(role IN ('PRIMARY','BACKUP')),
+    observed_at_ns INTEGER NOT NULL CHECK(observed_at_ns > 0),
+    outcome TEXT NOT NULL CHECK(outcome IN ('OBSERVED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED')),
+    fact_count INTEGER CHECK(fact_count IS NULL OR fact_count >= 0),
+    raw_receipt_sha256 TEXT CHECK(raw_receipt_sha256 IS NULL OR length(raw_receipt_sha256) = 64),
+    raw_file_id TEXT CHECK(raw_file_id IS NULL OR length(raw_file_id) = 32),
+    receipt_file_id TEXT CHECK(receipt_file_id IS NULL OR length(receipt_file_id) = 32),
+    raw_locator TEXT CHECK(raw_locator IS NULL OR length(raw_locator) BETWEEN 1 AND 255)
+) STRICT"""
+_COLLECTION_HISTORY_LOOKUP_DDL = (
+    "CREATE INDEX collection_history_target_time ON collection_history_index("
+    "operation,device_id,address_id,observed_at_ns,task_id)"
+)
+
+
+def _verify_exact_table(connection: sqlite3.Connection, table: str, ddl: str, label: str) -> None:
+    row = connection.execute(
+        "SELECT sql FROM sqlite_schema WHERE type='table' AND name=?", (table,),
+    ).fetchone()
+    if row is None or " ".join(row[0].split()) != " ".join(ddl.split()):
+        raise ValueError(f"{label} schema is missing or differs from the V2 contract")
+    if connection.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name=?", (table,),
+    ).fetchone():
+        raise ValueError(f"{label} schema cannot contain triggers")
+
+
+def _verify_collection_schema(connection: sqlite3.Connection, domain: str) -> None:
+    if domain == "tasks":
+        _verify_exact_table(connection, "collection_admissions", _COLLECTION_ADMISSION_DDL, "Tasks collection admission")
+    elif domain == "history":
+        _verify_exact_table(connection, "collection_history_index", _COLLECTION_HISTORY_INDEX_DDL, "History collection index")
+        row = connection.execute("SELECT type,tbl_name,sql FROM sqlite_schema WHERE name=?", ("collection_history_target_time",)).fetchone()
+        if row is None or row[:2] != ("index", "collection_history_index") or " ".join(row[2].split()) != " ".join(_COLLECTION_HISTORY_LOOKUP_DDL.split()):
+            raise ValueError("History collection index lookup differs from the V2 contract")
+
 
 def _verify_formal_quick_ping_schema(connection: sqlite3.Connection, domain: str) -> None:
     table, ddl = _FORMAL_QUICK_PING_SCHEMA[domain]
@@ -365,6 +433,7 @@ _STORES = {
             source_id INTEGER NOT NULL CHECK(source_id > 0),
             generation_id INTEGER NOT NULL CHECK(generation_id > 0)
         ) STRICT;
+        """ + _COLLECTION_ADMISSION_DDL + """
     """,
     "history": """
         CREATE TABLE device_events (
@@ -393,6 +462,7 @@ _STORES = {
             PRIMARY KEY(session_id, receipt_sequence),
             UNIQUE(session_id, probe_sequence)
         ) STRICT;
+        """ + _COLLECTION_HISTORY_INDEX_DDL + ";" + _COLLECTION_HISTORY_LOOKUP_DDL + """
     """,
 }
 # Provisioned by the isolated TEST initializer only, never the persistent

@@ -6,6 +6,7 @@ from dataclasses import dataclass
 from hashlib import sha256
 import json
 from threading import Event, Lock
+from time import time_ns
 
 from netconsole.application.rail_transit.v2_fit_ap_host_session import (
     HostFitApCredentialProvider, HostFitApSshCloseUnconfirmed, open_native_fit_ap_ssh_session,
@@ -18,7 +19,7 @@ from netconsole.application.rail_transit.v2_persistent_fit_ap import (
     ApprovedH3cFitApOpticalCollector, FitApOpticalCapture, TrustedFitApTargetApproval,
 )
 from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import (
-    ApprovedFitApOpticalSlot, run_native_fit_ap_optical,
+    ApprovedFitApOpticalSlot, NativeFitApOpticalDeferred, run_native_fit_ap_optical,
 )
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import _create_file
@@ -28,6 +29,9 @@ from netconsole.core.v2_integer_identity import SourceDeviceKey, decode_id, enco
 from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatalogEnrollment, TrustedV2CatalogEnrollment
 from netconsole.repositories.v2_persistent_fit_ap_optical import read_fit_ap_optical_current
 from netconsole.repositories.v2_persistent_fit_ap_target import IntegerFitApRequest
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    admit_collection_task, finish_collection_task, transition_collection_task,
+)
 from netconsole.storage.v2_catalog_operator_receipt import (
     ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation, _hex, _protected_profile,
 )
@@ -139,6 +143,7 @@ class ProductFitApOpticalOwner:
         self._budget, self._sample = budget, sample
         self._stop, self._lock, self._used = Event(), Lock(), False
         self._close_unconfirmed = False
+        self._last_task_id: int | None = None
 
     @property
     def live_static_enrollment(self) -> TrustedLiveStaticCatalogEnrollment:
@@ -162,6 +167,10 @@ class ProductFitApOpticalOwner:
         self._stop.set()
         if type(self._credential_provider) is PendingFitApCredential:
             self._credential_provider.discard()
+
+    @property
+    def last_task_id(self) -> int | None:
+        return self._last_task_id
 
     @property
     def unattended_state(self) -> str:
@@ -222,29 +231,92 @@ class ProductFitApOpticalOwner:
                     grant.location.volume_id, grant.location.file_id,
                 ):
                     raise PermissionError("FIT-AP optical independent approval changed")
-                self._used = True
-                self._claim(grant, evidence)
-                if self._collector is not None:
-                    witness, count = run_native_fit_ap_optical(
-                        grant.slot, collect=self._collector, budget=self._budget, sample=self._sample, stop=self._stop,
+                request = grant.slot.capture.target
+                with _reserve_persistent_v2_collector(
+                    grant.slot.target.reservation, approved_static_file_id=grant.slot.static_file_id,
+                ) as task_site:
+                    admission = admit_collection_task(
+                        task_site, operation="FIT_AP_OPTICAL", session_id=grant.slot.capture.session_id,
+                        source_id=request.target.source_id, generation_id=request.target.generation_id,
+                        device_id=request.fit_ap_id, address_id=request.address_id, role=request.role,
                     )
-                else:
-                    try:
-                        with open_native_fit_ap_ssh_session(
-                            grant.slot, credential_provider=self._credential_provider,
-                            budget=self._budget, sample=self._sample, stop=self._stop,
-                        ) as session:
-                            witness, count = run_native_fit_ap_optical(
-                                grant.slot, collect=ApprovedH3cFitApOpticalCollector(grant.slot.target, session),
+                    self._last_task_id = admission.task_id
+                    transition_collection_task(task_site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
+                    transition_collection_task(task_site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+                self._used = True
+                try:
+                    self._claim(grant, evidence)
+                    if self._collector is not None:
+                        witness, count = run_native_fit_ap_optical(
+                            grant.slot, collect=self._collector, budget=self._budget, sample=self._sample, stop=self._stop,
+                        )
+                    else:
+                        try:
+                            with open_native_fit_ap_ssh_session(
+                                grant.slot, credential_provider=self._credential_provider,
                                 budget=self._budget, sample=self._sample, stop=self._stop,
-                            )
-                    except HostFitApSshCloseUnconfirmed:
-                        self._close_unconfirmed = True
-                        raise
-                return {
-                    "status": "observed", "session_id": encode_id(witness.capture.session_id),
+                            ) as session:
+                                witness, count = run_native_fit_ap_optical(
+                                    grant.slot, collect=ApprovedH3cFitApOpticalCollector(grant.slot.target, session),
+                                    budget=self._budget, sample=self._sample, stop=self._stop,
+                                )
+                        except HostFitApSshCloseUnconfirmed:
+                            self._close_unconfirmed = True
+                            raise
+                except NativeFitApOpticalDeferred as deferred:
+                    result = {
+                        "status": "raw_only", "task_id": encode_id(admission.task_id),
+                        "session_id": encode_id(deferred.projection.capture.session_id),
+                        "sequence": encode_id(deferred.projection.capture.sequence), "count": None,
+                        "raw_receipt_sha256": deferred.projection.receipt_sha256,
+                        "raw_file_id": grant.slot.raw_file_id, "receipt_file_id": grant.slot.receipt_file_id,
+                    }
+                    with _reserve_persistent_v2_collector(
+                        grant.slot.target.reservation, approved_static_file_id=grant.slot.static_file_id,
+                    ) as task_site:
+                        finish_collection_task(
+                            task_site, admission, outcome="RAW_ONLY", raw_receipt_sha256=deferred.projection.receipt_sha256,
+                            raw_file_id=grant.slot.raw_file_id, receipt_file_id=grant.slot.receipt_file_id,
+                            raw_locator=f"fit_ap_optical/session-{grant.slot.capture.session_id}/{grant.slot.capture.sequence}.raw",
+                            observed_at_ns=time_ns(),
+                        )
+                    raise
+                except HostFitApSshCloseUnconfirmed:
+                    with _reserve_persistent_v2_collector(
+                        grant.slot.target.reservation, approved_static_file_id=grant.slot.static_file_id,
+                    ) as task_site:
+                        finish_collection_task(
+                            task_site, admission, outcome="DRAIN_UNCONFIRMED", error_code="HOST_CLOSE_UNCONFIRMED",
+                            observed_at_ns=time_ns(),
+                        )
+                    raise
+                except BaseException as exc:
+                    with _reserve_persistent_v2_collector(
+                        grant.slot.target.reservation, approved_static_file_id=grant.slot.static_file_id,
+                    ) as task_site:
+                        finish_collection_task(
+                            task_site, admission, outcome="FAILED", error_code=type(exc).__name__,
+                            observed_at_ns=time_ns(),
+                        )
+                    raise
+                result = {
+                    "status": "observed", "task_id": encode_id(admission.task_id),
+                    "session_id": encode_id(witness.capture.session_id),
                     "sequence": encode_id(witness.capture.sequence), "count": count,
+                    "raw_receipt_sha256": witness.receipt_sha256,
+                    "raw_file_id": grant.slot.raw_file_id, "receipt_file_id": grant.slot.receipt_file_id,
                 }
+                with _reserve_persistent_v2_collector(
+                    grant.slot.target.reservation, approved_static_file_id=grant.slot.static_file_id,
+                ) as task_site:
+                    finish_collection_task(
+                        task_site, admission, outcome="OBSERVED", fact_count=count,
+                        raw_receipt_sha256=witness.receipt_sha256, raw_file_id=grant.slot.raw_file_id,
+                        receipt_file_id=grant.slot.receipt_file_id,
+                        raw_locator=f"fit_ap_optical/session-{grant.slot.capture.session_id}/{grant.slot.capture.sequence}.raw",
+                        observed_at_ns=time_ns(),
+                    )
+                return result
         finally:
             self._lock.release()
 

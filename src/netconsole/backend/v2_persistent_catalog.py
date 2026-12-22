@@ -45,6 +45,7 @@ from netconsole.repositories.v2_persistent_catalog import (
     TrustedLiveStaticCatalogEnrollment, TrustedV2CatalogEnrollment, open_pinned_catalog_scope,
     open_pinned_live_static_catalog_scope,
 )
+from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history, read_collection_raw, read_collection_task
 from netconsole.backend.v2_persistent_catalog_writer import (
     PersistentCatalogWriteBlocked, PersistentCatalogWriteOwner, PersistentCatalogWriteSession,
 )
@@ -78,6 +79,14 @@ def _wire_page(page) -> dict:
         "next_cursor": None if page.next_cursor is None else encode_id(page.next_cursor),
         "items": [_wire_item(row) for row in page.items],
     }
+
+
+def _wire_collection_history_item(item) -> dict:
+    payload = asdict(item)
+    for key in ("task_id", "session_id", "site_id", "source_id", "generation_id", "device_id", "address_id"):
+        payload[key] = encode_id(payload[key])
+    payload["observed_at_ns"] = str(payload["observed_at_ns"])
+    return payload
 
 
 def _read_catalog[T](operation: Callable[[], T]) -> T:
@@ -308,6 +317,96 @@ def open_v2_persistent_catalog(
         install_persistent_history_index_route(
             app, enrollment, launch_id, lease_active=site.active, reader=history_index_reader,
         )
+
+        @app.get("/api/v2/integer/collection-history")
+        def collection_history(
+            request, response: Response, site_id: str, requested_launch_id: str, operation: str,
+            device_id: str, address_id: str, after_observed_at_ns: str = "0",
+            before_observed_at_ns: str | None = None, limit: int = Query(default=100, ge=1, le=100),
+        ) -> dict:
+            response.headers.update(_NO_STORE)
+            if getattr(request.state, "desktop_session_authenticated", False) is not True:
+                raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+            if (site_id, requested_launch_id) != (str(site.site_id), launch_id):
+                raise HTTPException(409, "persistent V2 collection History scope changed", headers=_NO_STORE)
+            keys = [key for key, _ in request.query_params.multi_items()]
+            allowed = {
+                "site_id", "requested_launch_id", "operation", "device_id", "address_id",
+                "after_observed_at_ns", "before_observed_at_ns", "limit",
+            }
+            if len(keys) != len(set(keys)) or set(keys) - allowed:
+                raise HTTPException(400, "invalid collection History query", headers=_NO_STORE)
+            try:
+                if not re.fullmatch(r"(?:0|[1-9][0-9]{0,18})", after_observed_at_ns):
+                    raise ValueError
+                after = int(after_observed_at_ns)
+                before = None
+                if before_observed_at_ns is not None:
+                    if not re.fullmatch(r"[1-9][0-9]{0,18}", before_observed_at_ns):
+                        raise ValueError
+                    before = int(before_observed_at_ns)
+                device, address = _optional_id(device_id), _optional_id(address_id)
+                if device is None or address is None:
+                    raise ValueError
+                items = read_collection_history(
+                    site, operation=operation, device_id=device, address_id=address,
+                    after_observed_at_ns=after, before_observed_at_ns=before, limit=limit,
+                )
+            except (TypeError, ValueError, sqlite3.DatabaseError):
+                raise HTTPException(400, "invalid collection History scope", headers=_NO_STORE) from None
+            if not site.active():
+                raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+            return {
+                "site_id": encode_id(site.site_id), "launch_id": launch_id, "operation": operation,
+                "device_id": encode_id(device), "address_id": encode_id(address),
+                "evidence": "COMMITTED_RAW_AND_CURRENT_INDEX", "items": [_wire_collection_history_item(item) for item in items],
+            }
+
+        @app.get("/api/v2/integer/collection-tasks/{task_id}")
+        def collection_task_status(request, response: Response, task_id: str, site_id: str, requested_launch_id: str) -> dict:
+            response.headers.update(_NO_STORE)
+            if getattr(request.state, "desktop_session_authenticated", False) is not True:
+                raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+            if (site_id, requested_launch_id) != (str(site.site_id), launch_id):
+                raise HTTPException(409, "persistent V2 collection Tasks scope changed", headers=_NO_STORE)
+            keys = [key for key, _ in request.query_params.multi_items()]
+            if len(keys) != len(set(keys)) or set(keys) != {"site_id", "requested_launch_id"}:
+                raise HTTPException(400, "invalid collection task query", headers=_NO_STORE)
+            task = _optional_id(task_id)
+            if task is None:
+                raise HTTPException(400, "invalid collection task identity", headers=_NO_STORE)
+            try:
+                status = read_collection_task(site, task)
+            except (OSError, sqlite3.DatabaseError, TypeError, ValueError):
+                raise HTTPException(503, "collection task state unavailable", headers=_NO_STORE) from None
+            if status is None:
+                raise HTTPException(404, "collection task not found", headers=_NO_STORE)
+            payload = asdict(status)
+            for key in ("task_id", "session_id"):
+                payload[key] = encode_id(payload[key])
+            if payload["completed_at_ns"] is not None:
+                payload["completed_at_ns"] = str(payload["completed_at_ns"])
+            return {"site_id": encode_id(site.site_id), "launch_id": launch_id, **payload}
+
+        @app.get("/api/v2/integer/collection-history/{task_id}/raw")
+        def collection_history_raw(request, task_id: str, site_id: str, requested_launch_id: str) -> Response:
+            if getattr(request.state, "desktop_session_authenticated", False) is not True:
+                raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+            if (site_id, requested_launch_id) != (str(site.site_id), launch_id):
+                raise HTTPException(409, "persistent V2 collection Raw scope changed", headers=_NO_STORE)
+            keys = [key for key, _ in request.query_params.multi_items()]
+            if len(keys) != len(set(keys)) or set(keys) != {"site_id", "requested_launch_id"}:
+                raise HTTPException(400, "invalid collection Raw query", headers=_NO_STORE)
+            task = _optional_id(task_id)
+            if task is None:
+                raise HTTPException(400, "invalid collection Raw task identity", headers=_NO_STORE)
+            try:
+                _item, payload = read_collection_raw(site, task)
+            except LookupError:
+                raise HTTPException(404, "collection Raw evidence not found", headers=_NO_STORE) from None
+            except (OSError, sqlite3.DatabaseError, TypeError, ValueError):
+                raise HTTPException(503, "collection Raw evidence unavailable", headers=_NO_STORE) from None
+            return Response(content=payload, media_type="text/plain", headers=_NO_STORE)
 
         def request_shutdown() -> None:
             owner = quick_ping_application

@@ -1,0 +1,132 @@
+"""Add the shared V2 collector schema to an already-built V2 development root.
+
+This is deliberately additive: it refuses missing/invalid site identity, never
+drops or rewrites a table, and creates a SQLite backup before each mutation.
+"""
+
+from __future__ import annotations
+
+import argparse
+from datetime import datetime, timezone
+import json
+from pathlib import Path
+import sqlite3
+
+from netconsole.repositories import v2_integer_foundation as foundation
+
+
+def _norm(sql: str) -> str:
+    return " ".join(sql.split())
+
+
+def _verify_table(db: sqlite3.Connection, name: str, ddl: str) -> bool:
+    row = db.execute(
+        "SELECT sql FROM sqlite_schema WHERE type='table' AND name=?", (name,),
+    ).fetchone()
+    if row is None:
+        return False
+    if _norm(row[0]) != _norm(ddl):
+        raise ValueError(f"existing table {name} differs from the V2 contract")
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name=?", (name,)).fetchone():
+        raise ValueError(f"existing table {name} has an unsupported trigger")
+    return True
+
+
+def _backup(source: Path, destination: Path) -> None:
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    if destination.exists():
+        raise FileExistsError(f"backup target already exists: {destination}")
+    with sqlite3.connect(f"file:{source.as_posix()}?mode=ro", uri=True) as src, sqlite3.connect(destination) as dst:
+        src.backup(dst)
+        if dst.execute("PRAGMA quick_check").fetchone() != ("ok",):
+            raise ValueError(f"backup verification failed: {destination}")
+
+
+def _mutate(path: Path, site_id: int, domain: str, statements: tuple[tuple[str, str], ...], indexes=()) -> list[str]:
+    if any(path.with_name(path.name + suffix).exists() for suffix in ("-wal", "-shm", "-journal")):
+        raise ValueError(f"database has live journal sidecars: {path}")
+    created: list[str] = []
+    with sqlite3.connect(path, isolation_level=None, timeout=0) as db:
+        db.execute("PRAGMA foreign_keys=ON")
+        if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+            raise ValueError(f"database is not in DELETE journal mode: {path}")
+        if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
+            (site_id, domain, foundation._SCHEMA_VERSION),
+        ]:
+            raise ValueError(f"database identity mismatch: {path}")
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            for name, ddl in statements:
+                if not _verify_table(db, name, ddl):
+                    db.execute(ddl)
+                    created.append(name)
+            for name, table, ddl in indexes:
+                row = db.execute("SELECT type,tbl_name,sql FROM sqlite_schema WHERE name=?", (name,)).fetchone()
+                if row is None:
+                    db.execute(ddl)
+                    created.append(name)
+                elif row[:2] != ("index", table) or _norm(row[2] or "") != _norm(ddl):
+                    raise ValueError(f"existing index {name} differs from the V2 contract")
+            db.execute("COMMIT")
+        except BaseException:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
+        if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
+            raise ValueError(f"quick_check failed after mutation: {path}")
+    return created
+
+
+def migrate(root: Path, site_ids: tuple[int, ...], backup_root: Path) -> list[tuple[int, tuple[str, ...]]]:
+    root = root.resolve()
+    if root != Path(r"D:/NetConsoleData-dev-v2").resolve():
+        raise ValueError("this migration is restricted to D:/NetConsoleData-dev-v2")
+    marker = root / ".netconsole-v2-persistent"
+    if not marker.is_file():
+        raise ValueError("V2 persistent root marker is missing")
+    marker_body = json.loads(marker.read_text(encoding="utf-8"))
+    if marker_body.get("kind") != "netconsole-v2-persistent" or marker_body.get("profile") != "integer-v2" or marker_body.get("state") != "READY":
+        raise ValueError("V2 persistent root marker is not READY integer-v2")
+    results: list[tuple[int, tuple[str, ...]]] = []
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    for site_id in site_ids:
+        site = root / str(site_id)
+        if not site.is_dir() or not (site / "ready").is_file():
+            raise ValueError(f"V2 site is not READY: {site}")
+        created: list[str] = []
+        for domain in ("dynamic", "tasks", "history"):
+            source = site / f"{domain}.sqlite3"
+            backup = backup_root / f"v2-collection-schema-{stamp}" / str(site_id) / source.name
+            _backup(source, backup)
+        created.extend(_mutate(
+            site / "dynamic.sqlite3", site_id, "dynamic",
+            (("fit_ap_optical_current", foundation._FIT_AP_OPTICAL_DDL),
+             ("switch_lldp_current", foundation._SWITCH_LLDP_CURRENT_DDL)),
+        ))
+        created.extend(_mutate(
+            site / "tasks.sqlite3", site_id, "tasks",
+            (("collection_admissions", foundation._COLLECTION_ADMISSION_DDL),),
+        ))
+        created.extend(_mutate(
+            site / "history.sqlite3", site_id, "history",
+            (("collection_history_index", foundation._COLLECTION_HISTORY_INDEX_DDL),),
+            (("collection_history_target_time", "collection_history_index", foundation._COLLECTION_HISTORY_LOOKUP_DDL),),
+        ))
+        results.append((site_id, tuple(created)))
+    return results
+
+
+def main() -> int:
+    parser = argparse.ArgumentParser()
+    parser.add_argument("--root", type=Path, default=Path(r"D:/NetConsoleData-dev-v2"))
+    parser.add_argument("--site", type=int, action="append", required=True)
+    parser.add_argument("--backup-root", type=Path, default=Path(r"D:/study/NetConsole-Workspace/diagnostic"))
+    args = parser.parse_args()
+    results = migrate(args.root, tuple(dict.fromkeys(args.site)), args.backup_root)
+    for site_id, created in results:
+        print(f"site={site_id} created={','.join(created) if created else 'already-ready'}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

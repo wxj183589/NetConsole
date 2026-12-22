@@ -96,6 +96,7 @@ def install_persistent_fit_ap_optical_route(
             capture = deferred.projection.capture
             return {
                 "site_id": encode_id(site.site_id), "launch_id": launch_id, "status": "raw_only",
+                "task_id": None if owner.last_task_id is None else encode_id(owner.last_task_id),
                 "session_id": encode_id(capture.session_id), "sequence": encode_id(capture.sequence), "count": None,
             }
         except PermissionError:

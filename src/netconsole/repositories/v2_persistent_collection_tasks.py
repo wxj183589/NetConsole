@@ -1,0 +1,357 @@
+"""Shared Tasks admission and History index for product collectors."""
+
+from __future__ import annotations
+
+from collections.abc import Iterator
+from contextlib import closing, contextmanager
+from dataclasses import dataclass
+from hashlib import sha256
+import json
+from pathlib import Path
+import re
+import sqlite3
+from time import time_ns
+
+from netconsole.core.v2_integer_identity import require_id
+from netconsole.repositories.v2_integer_foundation import (
+    _COLLECTION_ADMISSION_DDL, _COLLECTION_HISTORY_INDEX_DDL, _COLLECTION_HISTORY_LOOKUP_DDL,
+    _SCHEMA_VERSION, _verify_collection_schema,
+)
+from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_live_journals
+
+_OPERATIONS = frozenset({"FIT_AP_OPTICAL", "SWITCH_LLDP"})
+_ROLES = frozenset({"PRIMARY", "BACKUP"})
+_HEX32 = re.compile(r"[0-9a-f]{32}")
+_HEX64 = re.compile(r"[0-9a-f]{64}")
+
+
+@dataclass(frozen=True, slots=True)
+class CollectionAdmission:
+    site_id: int
+    task_id: int
+    session_id: int
+    operation: str
+    source_id: int
+    generation_id: int
+    device_id: int
+    address_id: int
+    role: str
+
+
+@dataclass(frozen=True, slots=True)
+class CollectionHistoryItem:
+    task_id: int
+    session_id: int
+    site_id: int
+    operation: str
+    source_id: int
+    generation_id: int
+    device_id: int
+    address_id: int
+    role: str
+    observed_at_ns: int
+    outcome: str
+    fact_count: int | None
+    raw_receipt_sha256: str | None
+    raw_file_id: str | None
+    receipt_file_id: str | None
+    raw_locator: str | None
+
+
+@dataclass(frozen=True, slots=True)
+class CollectionTaskStatus:
+    task_id: int
+    session_id: int
+    operation: str
+    state: str
+    outcome: str | None
+    fact_count: int | None
+    completed_at_ns: int | None
+
+
+def _positive(value: int, label: str) -> int:
+    try:
+        return require_id(value)
+    except ValueError:
+        raise ValueError(f"{label} must be a positive integer") from None
+
+
+def _validate_scope(
+    site: _ReadOnlySite, operation: str, session_id: int, source_id: int, generation_id: int,
+    device_id: int, address_id: int, role: str,
+) -> tuple[int, ...]:
+    if not isinstance(site, _ReadOnlySite) or not site.active():
+        raise ValueError("persistent collection Tasks lease is not active")
+    if operation not in _OPERATIONS:
+        raise ValueError("unsupported V2 collection operation")
+    if role not in _ROLES:
+        raise ValueError("collection admission requires an explicit address role")
+    values = tuple(_positive(value, name) for value, name in (
+        (site.site_id, "site_id"), (session_id, "session_id"), (source_id, "source_id"),
+        (generation_id, "generation_id"), (device_id, "device_id"), (address_id, "address_id"),
+    ))
+    return values
+
+
+@contextmanager
+def _tasks_transaction(site: _ReadOnlySite) -> Iterator[sqlite3.Connection]:
+    if not site.active():
+        raise ValueError("persistent collection Tasks lease is not active")
+    path = site.directory / "tasks.sqlite3"
+    _no_live_journals(path)
+    with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA foreign_keys=ON")
+        db.execute("PRAGMA synchronous=FULL")
+        if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+            raise ValueError("persistent collection Tasks requires DELETE rollback journal mode")
+        if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
+            (site.site_id, "tasks", _SCHEMA_VERSION),
+        ]:
+            raise ValueError("persistent collection Tasks identity mismatch")
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            _verify_collection_schema(db, "tasks")
+            yield db
+            db.execute("COMMIT")
+        except BaseException:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
+
+
+@contextmanager
+def _history_transaction(site: _ReadOnlySite) -> Iterator[sqlite3.Connection]:
+    if not site.active():
+        raise ValueError("persistent collection History lease is not active")
+    path = site.directory / "history.sqlite3"
+    _no_live_journals(path)
+    with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA synchronous=FULL")
+        if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+            raise ValueError("persistent collection History requires DELETE rollback journal mode")
+        if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
+            (site.site_id, "history", _SCHEMA_VERSION),
+        ]:
+            raise ValueError("persistent collection History identity mismatch")
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            _verify_collection_schema(db, "history")
+            yield db
+            db.execute("COMMIT")
+        except BaseException:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
+
+
+def admit_collection_task(
+    site: _ReadOnlySite, *, operation: str, session_id: int, source_id: int, generation_id: int,
+    device_id: int, address_id: int, role: str, admitted_at_ns: int | None = None,
+) -> CollectionAdmission:
+    values = _validate_scope(site, operation, session_id, source_id, generation_id, device_id, address_id, role)
+    stamp = _positive(time_ns() if admitted_at_ns is None else admitted_at_ns, "admitted_at_ns")
+    with _tasks_transaction(site) as db:
+        if db.execute("SELECT 1 FROM sessions WHERE session_id=?", (values[1],)).fetchone() is not None:
+            raise ValueError("collection session_id is already bound")
+        task_id = _positive(db.execute("INSERT INTO tasks(state) VALUES ('ADMITTED')").lastrowid, "task_id")
+        db.execute(
+            "INSERT INTO sessions(session_id,task_id,source_id,generation_id) VALUES (?,?,?,?)",
+            (values[1], task_id, values[2], values[3]),
+        )
+        db.execute(
+            """INSERT INTO collection_admissions(
+                task_id,session_id,operation,source_id,generation_id,device_id,address_id,role,admitted_at_ns
+            ) VALUES (?,?,?,?,?,?,?,?,?)""",
+            (task_id, values[1], operation, values[2], values[3], values[4], values[5], role, stamp),
+        )
+    return CollectionAdmission(values[0], task_id, values[1], operation, values[2], values[3], values[4], values[5], role)
+
+
+def transition_collection_task(site: _ReadOnlySite, admission: CollectionAdmission, *, expected: str, state: str) -> None:
+    if type(admission) is not CollectionAdmission or admission.site_id != site.site_id:
+        raise ValueError("collection task is outside the active site")
+    if expected not in {"ADMITTED", "DISPATCH_CLAIMED", "RUNNING"} or state not in {
+        "DISPATCH_CLAIMED", "RUNNING", "COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED",
+    }:
+        raise ValueError("invalid collection task transition")
+    with _tasks_transaction(site) as db:
+        row = db.execute(
+            "SELECT task_id,session_id,operation,source_id,generation_id,device_id,address_id,role "
+            "FROM collection_admissions WHERE task_id=?", (admission.task_id,),
+        ).fetchone()
+        if row != (
+            admission.task_id, admission.session_id, admission.operation, admission.source_id,
+            admission.generation_id, admission.device_id, admission.address_id, admission.role,
+        ):
+            raise ValueError("collection task scope changed")
+        if db.execute("UPDATE tasks SET state=? WHERE task_id=? AND state=?", (state, admission.task_id, expected)).rowcount != 1:
+            raise ValueError("collection task state changed")
+        if state == "RUNNING":
+            db.execute(
+                "UPDATE collection_admissions SET started_at_ns=? WHERE task_id=? AND started_at_ns IS NULL",
+                (time_ns(), admission.task_id),
+            )
+
+
+def finish_collection_task(
+    site: _ReadOnlySite, admission: CollectionAdmission, *, outcome: str, fact_count: int | None = None,
+    raw_receipt_sha256: str | None = None, raw_file_id: str | None = None,
+    receipt_file_id: str | None = None, raw_locator: str | None = None, error_code: str | None = None,
+    observed_at_ns: int | None = None,
+) -> None:
+    if outcome not in {"OBSERVED", "RAW_ONLY", "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED"}:
+        raise ValueError("invalid collection task outcome")
+    if fact_count is not None and (type(fact_count) is not int or fact_count < 0):
+        raise ValueError("invalid collection fact count")
+    for value, pattern, label in (
+        (raw_receipt_sha256, _HEX64, "raw receipt digest"),
+        (raw_file_id, _HEX32, "raw file identity"), (receipt_file_id, _HEX32, "receipt file identity"),
+    ):
+        if value is not None and (type(value) is not str or pattern.fullmatch(value) is None):
+            raise ValueError(f"invalid {label}")
+    if raw_locator is not None and (
+        type(raw_locator) is not str or not raw_locator or len(raw_locator) > 255
+        or Path(raw_locator).is_absolute() or ".." in Path(raw_locator).parts
+    ):
+        raise ValueError("invalid Raw locator")
+    completed = _positive(time_ns() if observed_at_ns is None else observed_at_ns, "observed_at_ns")
+    state = {"OBSERVED": "COMPLETED", "RAW_ONLY": "RAW_ONLY", "FAILED": "FAILED",
+             "CANCELLED": "CANCELLED", "DRAIN_UNCONFIRMED": "DRAIN_UNCONFIRMED"}[outcome]
+    with _history_transaction(site) as history:
+        existing = history.execute(
+            """SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,
+               observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator
+               FROM collection_history_index WHERE task_id=?""", (admission.task_id,),
+        ).fetchone()
+        expected = (
+            admission.task_id, admission.session_id, site.site_id, admission.operation,
+            admission.source_id, admission.generation_id, admission.device_id, admission.address_id,
+            admission.role, completed, outcome, fact_count, raw_receipt_sha256, raw_file_id,
+            receipt_file_id, raw_locator,
+        )
+        if existing is None:
+            history.execute(
+                """INSERT INTO collection_history_index(
+                    task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,
+                    observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", expected,
+            )
+        elif existing[0:9] + existing[10:] != expected[0:9] + expected[10:]:
+            raise ValueError("collection History evidence differs from the existing committed row")
+        else:
+            completed = existing[9]
+    with _tasks_transaction(site) as db:
+        if db.execute(
+            """UPDATE collection_admissions SET completed_at_ns=?,outcome=?,fact_count=?,raw_receipt_sha256=?,
+               raw_file_id=?,receipt_file_id=?,raw_locator=?,error_code=? WHERE task_id=?""",
+            (completed, outcome, fact_count, raw_receipt_sha256, raw_file_id, receipt_file_id, raw_locator, error_code, admission.task_id),
+        ).rowcount != 1:
+            raise ValueError("collection admission disappeared before completion")
+        current = db.execute("SELECT state FROM tasks WHERE task_id=?", (admission.task_id,)).fetchone()
+        if current == (state,):
+            return
+        if current != ("RUNNING",) or db.execute(
+            "UPDATE tasks SET state=? WHERE task_id=? AND state='RUNNING'", (state, admission.task_id),
+        ).rowcount != 1:
+            raise ValueError("collection task is not running")
+
+
+def read_collection_task(site: _ReadOnlySite, task_id: int) -> CollectionTaskStatus | None:
+    if not isinstance(site, _ReadOnlySite) or not site.active():
+        raise ValueError("persistent collection Tasks lease is not active")
+    task_id = _positive(task_id, "task_id")
+    path = site.directory / "tasks.sqlite3"
+    _no_live_journals(path)
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("PRAGMA query_only=ON")
+        if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
+            (site.site_id, "tasks", _SCHEMA_VERSION),
+        ]:
+            raise ValueError("persistent collection Tasks identity mismatch")
+        _verify_collection_schema(db, "tasks")
+        row = db.execute(
+            "SELECT ca.task_id,ca.session_id,ca.operation,t.state,ca.outcome,ca.fact_count,ca.completed_at_ns "
+            "FROM collection_admissions AS ca JOIN tasks AS t USING(task_id) WHERE ca.task_id=?",
+            (task_id,),
+        ).fetchone()
+    return None if row is None else CollectionTaskStatus(*row)
+
+
+def read_collection_history(
+    site: _ReadOnlySite, *, operation: str, device_id: int, address_id: int,
+    after_observed_at_ns: int = 0, before_observed_at_ns: int | None = None, limit: int = 100,
+) -> tuple[CollectionHistoryItem, ...]:
+    if not isinstance(site, _ReadOnlySite) or not site.active() or operation not in _OPERATIONS:
+        raise ValueError("invalid collection History scope")
+    device_id, address_id = _positive(device_id, "device_id"), _positive(address_id, "address_id")
+    after_observed_at_ns = _positive(after_observed_at_ns, "after_observed_at_ns") if after_observed_at_ns else 0
+    before = None if before_observed_at_ns is None else _positive(before_observed_at_ns, "before_observed_at_ns")
+    if before is not None and before <= after_observed_at_ns:
+        raise ValueError("invalid collection History time window")
+    if type(limit) is not int or not 1 <= limit <= 100:
+        raise ValueError("bounded collection History page required")
+    path = site.directory / "history.sqlite3"
+    _no_live_journals(path)
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("PRAGMA query_only=ON")
+        if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
+            (site.site_id, "history", _SCHEMA_VERSION),
+        ]:
+            raise ValueError("persistent collection History identity mismatch")
+        _verify_collection_schema(db, "history")
+        clauses = ["operation=?", "device_id=?", "address_id=?", "observed_at_ns>=?"]
+        args: list[object] = [operation, device_id, address_id, after_observed_at_ns]
+        if before is not None:
+            clauses.append("observed_at_ns<?")
+            args.append(before)
+        rows = db.execute(
+            "SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,"
+            "observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator "
+            "FROM collection_history_index WHERE " + " AND ".join(clauses)
+            + " ORDER BY observed_at_ns,task_id LIMIT ?", (*args, limit),
+        ).fetchall()
+    return tuple(CollectionHistoryItem(*row) for row in rows)
+
+
+def read_collection_raw(site: _ReadOnlySite, task_id: int) -> tuple[CollectionHistoryItem, bytes]:
+    """Read one indexed Raw payload after validating its committed receipt."""
+    if not isinstance(site, _ReadOnlySite) or not site.active():
+        raise ValueError("persistent collection History lease is not active")
+    task_id = _positive(task_id, "task_id")
+    path = site.directory / "history.sqlite3"
+    _no_live_journals(path)
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        db.execute("PRAGMA query_only=ON")
+        if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
+            (site.site_id, "history", _SCHEMA_VERSION),
+        ]:
+            raise ValueError("persistent collection History identity mismatch")
+        _verify_collection_schema(db, "history")
+        row = db.execute(
+            "SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,"
+            "observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator "
+            "FROM collection_history_index WHERE task_id=?", (task_id,),
+        ).fetchone()
+    if row is None:
+        raise LookupError("collection History task was not indexed")
+    item = CollectionHistoryItem(*row)
+    if item.raw_locator is None or item.raw_receipt_sha256 is None:
+        raise LookupError("collection History has no committed Raw evidence")
+    raw_root = (site.directory / "raw").resolve()
+    raw_path = (site.directory / "raw" / item.raw_locator).resolve()
+    if not raw_path.is_relative_to(raw_root) or not raw_path.is_file():
+        raise ValueError("collection History Raw locator is outside the site Raw layer")
+    receipt_path = raw_path.with_suffix(".receipt")
+    if not receipt_path.is_relative_to(raw_root) or not receipt_path.is_file():
+        raise ValueError("collection History Raw receipt is missing")
+    payload = raw_path.read_bytes()
+    receipt = receipt_path.read_bytes()
+    if len(payload) > 4 * 1024 * 1024 or len(receipt) > 4096 or sha256(receipt).hexdigest() != item.raw_receipt_sha256:
+        raise ValueError("collection History Raw receipt digest differs")
+    metadata = json.loads(receipt)
+    expected_kind = {"FIT_AP_OPTICAL": "fit-ap-optical", "SWITCH_LLDP": "switch-lldp"}[item.operation]
+    if not isinstance(metadata, dict) or metadata.get("kind") != expected_kind or metadata.get("raw_sha256") != sha256(payload).hexdigest():
+        raise ValueError("collection History Raw payload differs from its receipt")
+    return item, payload
