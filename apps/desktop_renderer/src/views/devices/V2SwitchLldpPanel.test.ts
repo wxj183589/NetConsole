@@ -181,6 +181,45 @@ it('reads the formal SWITCH_PORT_INVENTORY Current snapshot and exposes its unif
   wrapper.unmount()
 })
 
+it('shows link and LLDP neighbor changes between distinct Current snapshots', async () => {
+  mocks.getSwitchLldpPage.mockResolvedValue(absent)
+  mocks.getSwitchPortInventory
+    .mockResolvedValueOnce({
+      site_id: props.siteId, launch_id: props.launchId, device_id: 9, address_id: 12,
+      status: 'observed', observed_at_ns: '100', evidence: 'd'.repeat(64),
+      items: [
+        {
+          interface_name: 'GigabitEthernet1/0/1', link_status: 'UP',
+          neighbor_sysname: 'Access-A', neighbor_interface: 'GigabitEthernet1/0/7',
+        },
+        { interface_name: 'GigabitEthernet1/0/2', link_status: 'DOWN' },
+      ],
+    })
+    .mockResolvedValueOnce({
+      site_id: props.siteId, launch_id: props.launchId, device_id: 9, address_id: 12,
+      status: 'observed', observed_at_ns: '200', evidence: 'e'.repeat(64),
+      items: [
+        {
+          interface_name: 'GigabitEthernet1/0/1', link_status: 'DOWN',
+          neighbor_sysname: 'Access-B', neighbor_interface: 'GigabitEthernet1/0/8',
+        },
+        { interface_name: 'GigabitEthernet1/0/3', link_status: 'UP' },
+      ],
+    })
+  const wrapper = mount(Panel, { props })
+  await wrapper.get('select').setValue('12')
+  await flushPromises()
+  expect(wrapper.find('[aria-label="端口与 LLDP 变化"]').exists()).toBe(false)
+  await wrapper.findAll('button').find(button => button.text() === '读取 SWITCH_PORT_INVENTORY')!.trigger('click')
+  await flushPromises()
+  const changes = wrapper.get('[aria-label="端口与 LLDP 变化"]').text()
+  expect(changes).toContain('链路状态 UP → DOWN')
+  expect(changes).toContain('LLDP 邻居 Access-A · GigabitEthernet1/0/7 → Access-B · GigabitEthernet1/0/8')
+  expect(changes).toContain('GigabitEthernet1/0/2 · 端口记录 DOWN → 未出现在当前快照')
+  expect(changes).toContain('GigabitEthernet1/0/3 · 端口记录 上次快照未记录 → UP')
+  wrapper.unmount()
+})
+
 it('shows the Current route error without inventing a V1 inventory result', async () => {
   mocks.getSwitchLldpPage.mockResolvedValue(absent)
   mocks.getSwitchPortInventory.mockRejectedValue(new Error('交换机端口当前数据不可用'))
