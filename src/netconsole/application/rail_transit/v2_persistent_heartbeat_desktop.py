@@ -6,7 +6,7 @@ subprocess output or authorize a subsequent capture.
 """
 
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import AbstractContextManager, ExitStack
 from dataclasses import dataclass
 from threading import Lock, Timer
 
@@ -44,6 +44,8 @@ class TrustedHeartbeatNativeRun:
     timeout_ms: int
     window_ms: int
     retain_seal: Callable[[native.TrustedHeartbeatNativeSlot, native.HeartbeatNativeSeal], bool]
+    hold_operator_approval: Callable[[], AbstractContextManager] | None = None
+    claim_operator_run: Callable[[], None] | None = None
 
     def __post_init__(self):
         if (
@@ -53,6 +55,9 @@ class TrustedHeartbeatNativeRun:
             or any(type(n) is not int or not 1 <= n <= _MAX_WINDOW_MS
                    for n in (self.period_ms, self.timeout_ms, self.window_ms))
             or not callable(self.retain_seal)
+            or (self.hold_operator_approval is None) != (self.claim_operator_run is None)
+            or (self.hold_operator_approval is not None and
+                (not callable(self.hold_operator_approval) or not callable(self.claim_operator_run)))
         ):
             raise ValueError("Heartbeat requires an exact bounded ordered native run allocation and seal retainer")
         first = self.slots[0]
@@ -99,6 +104,8 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
                 raise RuntimeError("native Heartbeat run is one-use")
             self._used = True
             with ExitStack() as opening:
+                if self.approval.hold_operator_approval is not None:
+                    opening.enter_context(self.approval.hold_operator_approval())
                 site, root, folder, history, _ = opening.enter_context(native._held(first, writer=True))
                 require_current_heartbeat_target(site, first)
                 for slot in self.approval.slots:
@@ -109,6 +116,8 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
                     )
                     # A prior Fact for an allegedly fresh Raw slot is not reusable.
                     read_native_heartbeat_fact(site, slot.scope()[:2], None)
+                if self.approval.claim_operator_run is not None:
+                    self.approval.claim_operator_run()
                 self._scope = (site, root, folder, history)
                 self._owned = opening.pop_all()
 
