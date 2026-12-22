@@ -39,7 +39,9 @@ from netconsole.repositories.v2_persistent_catalog import (
     TrustedLiveStaticCatalogEnrollment, TrustedV2CatalogEnrollment, open_pinned_catalog_scope,
     open_pinned_live_static_catalog_scope,
 )
-from netconsole.backend.v2_persistent_catalog_writer import PersistentCatalogWriteOwner
+from netconsole.backend.v2_persistent_catalog_writer import (
+    PersistentCatalogWriteBlocked, PersistentCatalogWriteOwner,
+)
 from netconsole.repositories.v2_persistent_syslog_facts import read_native_syslog_listener_settings
 from netconsole.repositories.v2_static_catalog_export import export_static_catalog
 
@@ -176,8 +178,9 @@ def open_v2_persistent_catalog(
         or not catalog_write_owner.matches(enrollment, launch_id)
     ):
         raise ValueError("Catalog write owner does not match the authenticated launch")
+    hold_catalog_files = catalog_write_owner is None
     if live_static_enrollment is None:
-        lease = open_pinned_catalog_scope(enrollment)
+        lease = open_pinned_catalog_scope(enrollment, hold_files=hold_catalog_files)
     else:
         if (
             type(live_static_enrollment) is not TrustedLiveStaticCatalogEnrollment
@@ -191,7 +194,7 @@ def open_v2_persistent_catalog(
             raise ValueError("live Static scope requires an exact independently approved collector owner")
         # Do not hold read-only Windows handles on the peer writer's
         # independently pinned Tasks and History objects.
-        lease = open_pinned_live_static_catalog_scope(live_static_enrollment)
+        lease = open_pinned_live_static_catalog_scope(live_static_enrollment, hold_files=hold_catalog_files)
     with lease as site, (
         catalog_write_owner.open() if catalog_write_owner is not None else nullcontext()
     ) as write_session:
@@ -258,6 +261,15 @@ def open_v2_persistent_catalog(
             if not site.active():
                 raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
             return write_session
+
+        def mutate(write_session, operation):
+            try:
+                return write_session.mutate(operation)
+            except (PersistentCatalogWriteBlocked, OSError, sqlite3.DatabaseError) as exc:
+                raise HTTPException(
+                    409, "persistent V2 Catalog write stopped; approval or generation requires recovery",
+                    headers=_NO_STORE,
+                ) from exc
 
         # Shared with the private owned Desktop save action, never bound to a
         # renderer-supplied path or separate storage scope.
@@ -569,8 +581,7 @@ def open_v2_persistent_catalog(
                 raise HTTPException(422, "device payload must contain the native V2 fields", headers=_NO_STORE)
             try:
                 values = _device_write_values(payload)
-                device_id = writer.site.save_device(**values)
-                writer.refresh_generation()
+                device_id = mutate(writer, lambda site: site.save_device(**values))
             except (OSError, sqlite3.DatabaseError) as exc:
                 raise HTTPException(409, "persistent V2 Catalog write could not be committed", headers=_NO_STORE) from exc
             except ValueError as exc:
@@ -589,11 +600,10 @@ def open_v2_persistent_catalog(
                 values["org_id"] = None if values["org_id"] is None else _optional_id(str(values["org_id"]))
                 if values["org_id"] is None and payload["org_id"] is not None:
                     raise ValueError("invalid device organization")
-                saved_id = writer.site.save_device(
+                saved_id = mutate(writer, lambda site: site.save_device(
                     values["name"], kind=values["kind"], org_id=values["org_id"],
                     device_id=_optional_id(device_id),
-                )
-                writer.refresh_generation()
+                ))
             except (OSError, sqlite3.DatabaseError) as exc:
                 raise HTTPException(409, "persistent V2 Catalog write could not be committed", headers=_NO_STORE) from exc
             except ValueError as exc:
@@ -605,9 +615,8 @@ def open_v2_persistent_catalog(
             writer = write_scope(site_id, response)
             try:
                 identity = _optional_id(device_id)
-                if identity is None or not writer.site.retire_device(identity):
+                if identity is None or not mutate(writer, lambda site: site.retire_device(identity)):
                     raise HTTPException(404, "persistent V2 device not found or already retired", headers=_NO_STORE)
-                writer.refresh_generation()
             except HTTPException:
                 raise
             except (OSError, sqlite3.DatabaseError) as exc:
@@ -625,8 +634,7 @@ def open_v2_persistent_catalog(
                 parent = None if payload["parent_id"] is None else _optional_id(str(payload["parent_id"]))
                 if payload["parent_id"] is not None and parent is None:
                     raise ValueError("invalid organization parent")
-                org_id = writer.site.register_organization(payload["name"], payload["kind"], parent)
-                writer.refresh_generation()
+                org_id = mutate(writer, lambda site: site.register_organization(payload["name"], payload["kind"], parent))
             except (OSError, sqlite3.DatabaseError) as exc:
                 raise HTTPException(409, "persistent V2 Catalog write could not be committed", headers=_NO_STORE) from exc
             except ValueError as exc:

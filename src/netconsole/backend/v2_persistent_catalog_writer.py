@@ -4,18 +4,19 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import ExitStack, closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import hashlib
 import json
 from pathlib import Path
 import re
+from threading import RLock
 
 from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
 from netconsole.core.v2_integer_identity import decode_id
 from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite, _SCHEMA_VERSION
 from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment, _no_live_journals, _rollback_header
 from netconsole.storage.v2_catalog_operator_receipt import (
-    ApprovedCatalogReceipt, ApprovedCatalogSelection, _protected_profile, read_approved_catalog_receipt,
+    ApprovedCatalogReceipt, ApprovedCatalogSelection, _parse, _protected_profile,
 )
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 from netconsole.storage.v2_windows_capture_acl import _PrivateCaptureAcl
@@ -24,6 +25,12 @@ from netconsole.storage.v2_windows_capture_probe import _Win32
 _MARKER = ".netconsole-v2-persistent"
 _MAX_MARKER = 4096
 _HEX32 = re.compile(r"[0-9a-f]{32}")
+_RECEIPT = "catalog-enrollment.json"
+_GRANT = "product-catalog-write-approval.json"
+
+
+class PersistentCatalogWriteBlocked(RuntimeError):
+    """The native writer entered a stopped state after an uncertain commit."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -70,14 +77,25 @@ class PersistentCatalogWriteOwner:
                     self.selection.location.volume_id, self.selection.location.file_id,
                 ):
                     raise PermissionError("persistent Catalog writer control identity changed")
-                current = read_approved_catalog_receipt(
-                    self.selection.location, expected_site_id=self.selection.site_id,
-                    expected_site_schema=_SCHEMA_VERSION,
-                )
-                if current != self.receipt:
-                    raise PermissionError("persistent Catalog writer approval is stale")
                 api = _Win32()
                 acl = _PrivateCaptureAcl()
+                receipt_path = control.canonical_root / _RECEIPT
+                grant_path = control.canonical_root / _GRANT
+                with ExitStack() as checked:
+                    receipt_handle, receipt_identity = _open_control_file(
+                        control, api, acl, receipt_path, checked, raw_writer=False,
+                    )
+                    receipt_raw = api.read_snapshot(receipt_handle, api.snapshot_length(receipt_handle, _MAX_MARKER))
+                    current = _parse(
+                        receipt_raw, self.selection.location, self.selection.site_id, _SCHEMA_VERSION,
+                    )
+                    grant_handle, grant_identity = _open_control_file(
+                        control, api, acl, grant_path, checked, raw_writer=False,
+                    )
+                    grant_raw = api.read_snapshot(grant_handle, api.snapshot_length(grant_handle, _MAX_MARKER))
+                    _parse_grant(grant_raw, current)
+                if current != self.receipt:
+                    raise PermissionError("persistent Catalog writer approval is stale")
                 marker = root.canonical_root / _MARKER
                 with ExitStack() as checked:
                     marker_handle, marker_id = api.open_checked(
@@ -104,16 +122,22 @@ class PersistentCatalogWriteOwner:
                 _rollback_header(static_bytes)
                 site = PersistentIntegerSite(root.canonical_root, self.receipt.site_id)
                 site.verify_ready()
+                if hashlib.sha256(_static_snapshot(site)).hexdigest() != marker_value["static_snapshot_sha256"]:
+                    raise PermissionError("persistent Catalog database is not the approved generation")
                 yield PersistentCatalogWriteSession(
-                    site=site, root=root, control=control, api=api, acl=acl,
+                    enrollment=self.enrollment, selection=self.selection, site=site, root=root,
+                    control=control, api=api, acl=acl,
                     held=held, marker=marker, marker_id=marker_id,
                     directory_id=directory_id, static_id=static_id,
                     marker_value=marker_value, receipt=self.receipt,
+                    receipt_id=receipt_identity.file_id, grant_id=grant_identity.file_id,
                 )
 
 
 @dataclass(slots=True)
 class PersistentCatalogWriteSession:
+    enrollment: TrustedV2CatalogEnrollment
+    selection: ApprovedCatalogSelection
     site: PersistentIntegerSite
     root: object
     control: object
@@ -126,9 +150,84 @@ class PersistentCatalogWriteSession:
     static_id: object
     marker_value: dict[str, object]
     receipt: ApprovedCatalogReceipt
+    receipt_id: object
+    grant_id: object
+    _lock: RLock = field(default_factory=RLock, repr=False)
+    _failed: bool = field(default=False, init=False, repr=False)
+
+    def mutate(self, operation):
+        """Run one DB transaction and publish its generation under one native gate."""
+        if not callable(operation):
+            raise TypeError("persistent Catalog mutation requires a callable")
+        with self._lock:
+            self._ensure_open()
+            with ExitStack() as writing:
+                marker_handle, marker_identity = self.api.open_checked(
+                    self.marker, writing, directory=False, read_control=True, raw_writer=True,
+                )
+                self.acl.check(marker_handle, protected=False)
+                if bytes(marker_identity.file_id) != bytes(self.marker_id.file_id):
+                    raise PermissionError("persistent Catalog marker identity changed")
+                receipt_handle, receipt_identity = _open_control_file(
+                    self.control, self.api, self.acl, self.control.canonical_root / _RECEIPT,
+                    writing, expected_id=self.receipt_id, raw_writer=True,
+                )
+                grant_handle, grant_identity = _open_control_file(
+                    self.control, self.api, self.acl, self.control.canonical_root / _GRANT,
+                    writing, expected_id=self.grant_id, raw_writer=True,
+                )
+                marker_raw = self._read_handle(marker_handle)
+                receipt_raw = self._read_handle(receipt_handle)
+                grant_raw = self._read_handle(grant_handle)
+                self._validate_live_state(marker_raw, receipt_raw, grant_raw)
+                if hashlib.sha256(_static_snapshot(self.site)).hexdigest() != self.receipt.static_snapshot_sha256:
+                    raise PermissionError("persistent Catalog database changed outside the approved writer")
+                committed = False
+                try:
+                    result = operation(self.site)
+                    committed = True
+                    self._publish_generation(marker_handle, receipt_handle, grant_handle)
+                    return result
+                except BaseException as exc:
+                    if committed:
+                        self._stop_after_uncertain_commit(marker_handle)
+                        raise PersistentCatalogWriteBlocked(
+                            "persistent Catalog write stopped after an uncertain publication"
+                        ) from exc
+                    raise
 
     def refresh_generation(self) -> str:
-        """Refresh the root and operator receipts after one committed Static transaction."""
+        """Publish a pre-committed generation through the same stopped-on-failure gate."""
+        with self._lock:
+            self._ensure_open()
+            with ExitStack() as writing:
+                marker_handle, marker_identity = self.api.open_checked(
+                    self.marker, writing, directory=False, read_control=True, raw_writer=True,
+                )
+                self.acl.check(marker_handle, protected=False)
+                if bytes(marker_identity.file_id) != bytes(self.marker_id.file_id):
+                    raise PermissionError("persistent Catalog marker identity changed")
+                receipt_handle, _ = _open_control_file(
+                    self.control, self.api, self.acl, self.control.canonical_root / _RECEIPT,
+                    writing, expected_id=self.receipt_id, raw_writer=True,
+                )
+                grant_handle, _ = _open_control_file(
+                    self.control, self.api, self.acl, self.control.canonical_root / _GRANT,
+                    writing, expected_id=self.grant_id, raw_writer=True,
+                )
+                self._validate_live_state(
+                    self._read_handle(marker_handle), self._read_handle(receipt_handle), self._read_handle(grant_handle),
+                )
+                try:
+                    return self._publish_generation(marker_handle, receipt_handle, grant_handle)
+                except BaseException as exc:
+                    self._stop_after_uncertain_commit(marker_handle)
+                    raise PersistentCatalogWriteBlocked(
+                        "persistent Catalog generation stopped after an uncertain publication"
+                    ) from exc
+
+    def _publish_generation(self, marker_handle, receipt_handle, grant_handle) -> str:
+        """Write all durable approvals while their exact native handles are held."""
         directory = self.site.directory
         static = directory / "static.sqlite3"
         _no_live_journals(static)
@@ -146,10 +245,9 @@ class PersistentCatalogWriteSession:
         marker_raw = json.dumps(marker_value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
         if len(marker_raw) > _MAX_MARKER:
             raise ValueError("persistent Catalog generation marker is too large")
-        self._write_existing(self.marker, self.marker_id, marker_raw)
+        _write_marker_handle(marker_handle, marker_raw)
         ready_digest = hashlib.sha256(marker_raw).hexdigest()
-        receipt_path = self.control.canonical_root / "catalog-enrollment.json"
-        receipt_raw = self._read_existing(receipt_path)
+        receipt_raw = self._read_handle(receipt_handle)
         value = json.loads(receipt_raw.decode("utf-8"))
         if (
             type(value) is not dict or value.get("site_id") != str(self.receipt.site_id)
@@ -160,59 +258,58 @@ class PersistentCatalogWriteSession:
         value["static_snapshot_sha256"] = digest
         value["ready_marker_sha256"] = ready_digest
         updated_receipt = json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
-        self._write_existing(receipt_path, None, updated_receipt)
-        grant_path = self.control.canonical_root / "product-catalog-write-approval.json"
-        try:
-            grant_raw = self._read_existing(grant_path)
-        except FileNotFoundError:
-            grant_raw = None
-        if grant_raw is not None:
-            grant = json.loads(grant_raw.decode("utf-8"))
-            if (
-                type(grant) is not dict
-                or grant.keys() != {"kind", "schema", "site_id", "root_volume_id", "root_file_id", "ready_marker_sha256"}
-                or grant["kind"] != "netconsole-v2-product-catalog-write-approval"
-                or grant["schema"] != 1
-                or grant["site_id"] != str(self.receipt.site_id)
-                or grant["root_volume_id"] != self.receipt.root_volume_id
-                or grant["root_file_id"] != self.receipt.root_file_id
-                or grant["ready_marker_sha256"] != self.receipt.ready_marker_sha256
-            ):
-                raise PermissionError("persistent Catalog writer grant changed during update")
-            grant["ready_marker_sha256"] = ready_digest
-            updated_grant = json.dumps(grant, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
-            self._write_existing(grant_path, None, updated_grant)
-        self.marker_value = marker_value
-        self.receipt = ApprovedCatalogReceipt(
+        _write_marker_handle(receipt_handle, updated_receipt)
+        grant_raw = self._read_handle(grant_handle)
+        grant = _parse_grant(grant_raw, self.receipt)
+        grant["ready_marker_sha256"] = ready_digest
+        updated_grant = json.dumps(grant, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+        _write_marker_handle(grant_handle, updated_grant)
+        if self._read_handle(marker_handle) != marker_raw or self._read_handle(receipt_handle) != updated_receipt:
+            raise OSError("persistent Catalog approval publication could not be verified")
+        updated_receipt = ApprovedCatalogReceipt(
             self.receipt.root, self.receipt.root_volume_id, self.receipt.root_file_id,
             self.receipt.site_id, self.receipt.site_schema, digest, ready_digest,
         )
+        if _parse_grant(self._read_handle(grant_handle), updated_receipt)["ready_marker_sha256"] != ready_digest:
+            raise OSError("persistent Catalog write grant publication could not be verified")
+        self.marker_value = marker_value
+        self.receipt = updated_receipt
         return digest
 
-    def _read_existing(self, path: Path) -> bytes:
-        with ExitStack() as checked:
-            handle, identity = self.api.open_checked(
-                path, checked, directory=False, read_control=True, snapshot_reader=True,
-            )
-            self.acl.check(handle, protected=False)
-            if _volume_id(identity.volume) != self.root.volume_id:
-                raise PermissionError("persistent Catalog receipt crossed its approved volume")
-            return self.api.read_snapshot(handle, self.api.snapshot_length(handle, _MAX_MARKER))
+    def _read_handle(self, handle) -> bytes:
+        self.api.rewind(handle)
+        return self.api.read_snapshot(handle, self.api.snapshot_length(handle, _MAX_MARKER))
 
-    def _write_existing(self, path: Path, expected_id: object | None, data: bytes) -> None:
-        with ExitStack() as writer:
-            handle, identity = self.api.open_checked(
-                path, writer, directory=False, read_control=True, raw_writer=True,
-            )
-            self.acl.check(handle, protected=False)
-            if _volume_id(identity.volume) != self.root.volume_id or (
-                expected_id is not None and bytes(identity.file_id) != bytes(expected_id.file_id)
-            ):
-                raise PermissionError("persistent Catalog receipt identity changed")
-            _write_marker_handle(handle, data)
+    def _validate_live_state(self, marker_raw: bytes, receipt_raw: bytes, grant_raw: bytes) -> None:
+        if hashlib.sha256(marker_raw).hexdigest() != self.receipt.ready_marker_sha256:
+            raise PermissionError("persistent Catalog marker changed during writer lease")
+        _parse_marker(
+            marker_raw, self.enrollment, self.root.volume_id, self.root.file_id,
+            expected_snapshot=self.receipt.static_snapshot_sha256,
+        )
+        current = _parse(receipt_raw, self.selection.location, self.selection.site_id, _SCHEMA_VERSION)
+        if current != self.receipt:
+            raise PermissionError("persistent Catalog writer receipt changed during update")
+        _parse_grant(grant_raw, self.receipt)
+
+    def _ensure_open(self) -> None:
+        if self._failed:
+            raise PersistentCatalogWriteBlocked("persistent Catalog writer is stopped")
+
+    def _stop_after_uncertain_commit(self, marker_handle) -> None:
+        self._failed = True
+        try:
+            blocked = {**self.marker_value, "state": "INCOMPLETE"}
+            raw = json.dumps(blocked, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+            _write_marker_handle(marker_handle, raw)
+        except BaseException:
+            pass
 
 
-def _parse_marker(raw: bytes, enrollment: TrustedV2CatalogEnrollment, volume: str, root_id: str) -> dict[str, object]:
+def _parse_marker(
+    raw: bytes, enrollment: TrustedV2CatalogEnrollment, volume: str, root_id: str, *,
+    expected_snapshot: str | None = None,
+) -> dict[str, object]:
     try:
         value = json.loads(raw.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError) as exc:
@@ -223,7 +320,9 @@ def _parse_marker(raw: bytes, enrollment: TrustedV2CatalogEnrollment, volume: st
         or value.get("state") != "READY" or value.get("site_schema") != _SCHEMA_VERSION
         or decode_id(value.get("site_id")) != enrollment.site_id
         or value.get("root_volume_id") != volume or value.get("root_file_id") != root_id
-        or value.get("static_snapshot_sha256") != enrollment.approved_snapshot_sha256
+        or value.get("static_snapshot_sha256") != (
+            enrollment.approved_snapshot_sha256 if expected_snapshot is None else expected_snapshot
+        )
         or json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode() != raw
     ):
         raise PermissionError("persistent Catalog marker does not match the approved scope")
@@ -234,4 +333,52 @@ def _volume_id(value: object) -> str:
     return f"{int(value):016x}"
 
 
-__all__ = ["PersistentCatalogWriteOwner", "PersistentCatalogWriteSession"]
+def _open_control_file(
+    control, api: _Win32, acl: _PrivateCaptureAcl, path: Path, stack: ExitStack, *,
+    expected_id: object | None = None, raw_writer: bool,
+):
+    if path.parent != control.canonical_root:
+        raise PermissionError("persistent Catalog control path escaped its pinned profile")
+    handle, identity = api.open_checked(
+        path, stack, directory=False, read_control=True,
+        raw_writer=raw_writer, snapshot_reader=not raw_writer,
+    )
+    acl.check(handle, protected=False)
+    if _volume_id(identity.volume) != control.volume_id or (
+        expected_id is not None and bytes(identity.file_id) != bytes(expected_id.file_id if hasattr(expected_id, "file_id") else expected_id)
+    ):
+        raise PermissionError("persistent Catalog control identity changed")
+    return handle, identity
+
+
+def _parse_grant(raw: bytes, receipt: ApprovedCatalogReceipt) -> dict[str, object]:
+    try:
+        value = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise PermissionError("persistent Catalog writer grant is invalid") from exc
+    if (
+        type(value) is not dict
+        or value.keys() != {"kind", "schema", "site_id", "root_volume_id", "root_file_id", "ready_marker_sha256"}
+        or value["kind"] != "netconsole-v2-product-catalog-write-approval"
+        or value["schema"] != 1
+        or value["site_id"] != str(receipt.site_id)
+        or value["root_volume_id"] != receipt.root_volume_id
+        or value["root_file_id"] != receipt.root_file_id
+        or value["ready_marker_sha256"] != receipt.ready_marker_sha256
+        or json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode() != raw
+    ):
+        raise PermissionError("persistent Catalog writer grant changed during update")
+    return value
+
+
+def _static_snapshot(site: PersistentIntegerSite) -> bytes:
+    with closing(site._open("static")) as db:
+        names = {row[0] for row in db.execute("SELECT name FROM sqlite_schema WHERE type='table'")}
+    return site.export_static_snapshot(
+        include_rail={"rail_segments", "fit_ap_segments"} <= names,
+        include_site_profile={"site_profile", "vehicles"} <= names,
+        include_collection_config="syslog_settings" in names,
+    )
+
+
+__all__ = ["PersistentCatalogWriteBlocked", "PersistentCatalogWriteOwner", "PersistentCatalogWriteSession"]

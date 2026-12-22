@@ -156,6 +156,7 @@ class _ReadOnlySite:
 @contextmanager
 def _open_pinned_catalog_scope(
     enrollment: TrustedV2CatalogEnrollment, *, approved_static_file_id: str | None,
+    hold_files: bool = True,
 ) -> Iterator[_ReadOnlySite]:
     # The bootstrap owner supplies the real local NTFS root-pin implementation;
     # this import intentionally grants no fallback when that owner is missing.
@@ -172,27 +173,37 @@ def _open_pinned_catalog_scope(
         api = _Win32()
         acl = _PrivateCaptureAcl()
 
-        def pin(path: Path, *, directory: bool = False, expected_file_id: str | None = None) -> int:
-            handle, identity = api.open_checked(
-                path, held, directory=directory, read_control=True, snapshot_reader=not directory,
-            )
-            acl.check(handle, protected=False)
-            if f"{int(identity.volume):016x}" != root.volume_id:
-                raise ValueError("persistent V2 child crossed its approved volume")
-            if expected_file_id is not None and bytes(identity.file_id).hex() != expected_file_id:
-                raise ValueError("live Static Catalog file differs from operator receipt")
-            return handle
+        def pin(
+            path: Path, *, directory: bool = False, expected_file_id: str | None = None,
+            read_full: bool = False,
+        ) -> bytes:
+            def checked(stack: ExitStack) -> bytes:
+                handle, identity = api.open_checked(
+                    path, stack, directory=directory, read_control=True, snapshot_reader=not directory,
+                )
+                acl.check(handle, protected=False)
+                if f"{int(identity.volume):016x}" != root.volume_id:
+                    raise ValueError("persistent V2 child crossed its approved volume")
+                if expected_file_id is not None and bytes(identity.file_id).hex() != expected_file_id:
+                    raise ValueError("live Static Catalog file differs from operator receipt")
+                if directory:
+                    return b""
+                length = api.snapshot_length(handle, _MAX_MARKER if read_full else 1 << 50)
+                return api.read_snapshot(handle, length) if read_full else next(api.snapshot_chunks(handle, length), b"")
+            if hold_files:
+                return checked(held)
+            with ExitStack() as probe:
+                return checked(probe)
 
-        manifest = pin(enrollment.root / _MARKER)
-        raw = api.read_snapshot(manifest, api.snapshot_length(manifest, _MAX_MARKER))
+        raw = pin(enrollment.root / _MARKER, read_full=True)
         primary_id = enrollment.primary_site_id
         _ready_marker(enrollment, raw, root.volume_id, root.file_id, primary=primary_id is not None)
 
         def pin_ready(site_id: int) -> Path:
             directory = enrollment.root / str(site_id)
             pin(directory, directory=True)
-            ready = pin(directory / "ready")
-            if api.snapshot_length(ready, 1) != 0:
+            ready = pin(directory / "ready", read_full=True)
+            if ready != b"":
                 raise ValueError("invalid persistent V2 site readiness file")
             return directory
 
@@ -203,16 +214,14 @@ def _open_pinned_catalog_scope(
         for layer in _DATA_LAYERS:
             pin(directory / layer, directory=True)
         if primary_id is not None:
-            candidate = pin(directory / _ADDITIVE_MARKER)
-            candidate_raw = api.read_snapshot(candidate, api.snapshot_length(candidate, _MAX_MARKER))
+            candidate_raw = pin(directory / _ADDITIVE_MARKER, read_full=True)
             _ready_marker(enrollment, candidate_raw, root.volume_id, root.file_id)
         domains = ("static",) if approved_static_file_id is not None else _DOMAINS
         for domain in domains:
             path = directory / (domain + ".sqlite3")
-            handle = pin(path, expected_file_id=approved_static_file_id)
+            static_prefix = pin(path, expected_file_id=approved_static_file_id)
             _no_live_journals(path)
-            length = api.snapshot_length(handle, 1 << 50)
-            _rollback_header(next(api.snapshot_chunks(handle, length), b""))
+            _rollback_header(static_prefix)
         closed = Event()
         held.callback(closed.set)
         site = _ReadOnlySite(directory, enrollment.site_id, closed, domains)
@@ -223,9 +232,11 @@ def _open_pinned_catalog_scope(
 
 
 @contextmanager
-def open_pinned_catalog_scope(enrollment: TrustedV2CatalogEnrollment) -> Iterator[_ReadOnlySite]:
+def open_pinned_catalog_scope(
+    enrollment: TrustedV2CatalogEnrollment, *, hold_files: bool = True,
+) -> Iterator[_ReadOnlySite]:
     """Existing four-domain closed reader; product callers are unchanged."""
-    with _open_pinned_catalog_scope(enrollment, approved_static_file_id=None) as site:
+    with _open_pinned_catalog_scope(enrollment, approved_static_file_id=None, hold_files=hold_files) as site:
         yield site
 
 
@@ -250,7 +261,7 @@ class TrustedLiveStaticCatalogEnrollment:
 
 @contextmanager
 def open_pinned_live_static_catalog_scope(
-    enrollment: TrustedLiveStaticCatalogEnrollment,
+    enrollment: TrustedLiveStaticCatalogEnrollment, *, hold_files: bool = True,
 ) -> Iterator[_ReadOnlySite]:
     """Hold only the authenticated Static domain, not a peer writer grant.
 
@@ -261,6 +272,6 @@ def open_pinned_live_static_catalog_scope(
     if type(enrollment) is not TrustedLiveStaticCatalogEnrollment:
         raise ValueError("explicit live Static enrollment is required")
     with _open_pinned_catalog_scope(
-        enrollment.catalog, approved_static_file_id=enrollment.approved_static_file_id,
+        enrollment.catalog, approved_static_file_id=enrollment.approved_static_file_id, hold_files=hold_files,
     ) as site:
         yield site
