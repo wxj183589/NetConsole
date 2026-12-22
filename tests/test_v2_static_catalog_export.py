@@ -6,6 +6,7 @@ from pathlib import Path
 import pytest
 
 from netconsole.repositories import v2_integer_foundation as foundation
+from netconsole.repositories import v2_static_catalog_export as exporter
 from netconsole.repositories.v2_static_catalog_export import export_static_catalog
 from netconsole.core.v2_integer_identity import JSON_MAX_SAFE_ID
 
@@ -124,3 +125,55 @@ def test_schema3_export_rejects_cross_site_scope_before_opening(isolated):
     with pytest.raises(ValueError, match="different site"):
         export_static_catalog(scope, site_id=1)
     assert scope.calls == []
+
+
+def test_export_rejects_aggregate_byte_overflow_without_materializing_later_rows(isolated, monkeypatch):
+    site = foundation.initialize_integer_site(isolated, 1)
+    with closing(site._open("static", writable=True)) as connection, connection:
+        connection.executemany(
+            "INSERT INTO devices(device_id,name,kind,org_id,retired) VALUES (?,?,?,?,?)",
+            [(i, "测" * 220, "switch", None, 0) for i in range(1, 65)],
+        )
+
+    visited = []
+
+    class CountedScope(_AuthorizedSyntheticScope):
+        def _open(self, store):
+            connection = super()._open(store)
+
+            def count_device_rows(cursor, row):
+                if cursor.description[0][0] == "device_id":
+                    visited.append(row[0])
+                return row
+
+            connection.row_factory = count_device_rows
+            return connection
+
+    monkeypatch.setattr(exporter, "_STATIC_EXPORT_BYTES", 4096)
+    with pytest.raises(ValueError, match="exceeds its byte limit"):
+        export_static_catalog(CountedScope(site, 1), site_id=1)
+    assert 0 < len(visited) < 10
+
+
+def test_export_rejects_an_oversized_sqlite_value_without_materializing_it(isolated):
+    site = foundation.initialize_integer_site(isolated, 1)
+    with closing(site._open("static", writable=True)) as connection, connection:
+        connection.execute("PRAGMA ignore_check_constraints=ON")  # corrupt synthetic input only
+        connection.execute(
+            "INSERT INTO devices(device_id,name,kind,org_id,retired) VALUES (1,?,'switch',NULL,0)",
+            ("x" * 16384,),
+        )
+
+    class OversizeGuardScope(_AuthorizedSyntheticScope):
+        def _open(self, store):
+            connection = super()._open(store)
+
+            def reject_materialized_device(cursor, row):
+                assert cursor.description[0][0] != "device_id", "oversized data reached Python"
+                return row
+
+            connection.row_factory = reject_materialized_device
+            return connection
+
+    with pytest.raises(ValueError, match="exceeds its byte limit"):
+        export_static_catalog(OversizeGuardScope(site, 1), site_id=1)
