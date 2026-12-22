@@ -296,3 +296,50 @@ def test_native_prior_operator_cold_verifies_original_slots_without_fping(contro
     reader = approval.bind_product_heartbeat_history(selection, receipt, current)
     assert [item["projection"] for item in reader.read()] == ["FACT", "RAW_ONLY", "FACT"]
     assert _bytes(root) == before and len(invoked) == 1
+
+
+def test_prepare_keeps_all_proofs_held_during_one_bounded_snapshot_per_check(scene, monkeypatch):
+    f = scene.f
+    reads = []
+    original = prepare.read_native_heartbeat_facts
+
+    def batch(site, selection):
+        assert tuple(key for key, _expected in selection) == ((21, 1), (21, 2), (21, 3))
+        for seq in (1, 2, 3):
+            assert f.driver.handles[f.folder / f"{seq}.raw"] is False
+            assert f.driver.handles[f.folder / f"{seq}.receipt"] is False
+        rows = original(site, selection)
+        assert [bool(row) for row in rows] == [True, False, True]
+        reads.append(selection)
+        return rows
+
+    monkeypatch.setattr(prepare, "read_native_heartbeat_facts", batch)
+    before = _bytes(scene.root)
+    preview = prepare.preview_fixed_product_heartbeat_history(scene.operator, _REQUEST)
+    assert "2 Fact slots and 1 Raw-only" in preview
+    assert len(reads) == 2  # opening snapshot and pre-review recheck
+    reads.clear()
+    prepare.confirm_fixed_product_heartbeat_history(
+        scene.operator, _REQUEST, review=lambda _: None, confirm=lambda: True,
+    )
+    assert len(reads) == 3  # opening snapshot, both fresh checks around review
+    assert all(selection == reads[0] for selection in reads)
+    assert _bytes(scene.root) == before
+
+
+def test_batched_prepare_rejects_fact_change_during_operator_review(scene):
+    # The synthetic handle driver permits an injected corruption; the actual
+    # native guard/pins must already prevent competing writes. Rechecking the
+    # whole approved snapshot is still mandatory before creating the grant.
+    def review(_):
+        with sqlite3.connect(scene.f.directory / "history.sqlite3") as db:
+            db.execute("UPDATE heartbeat_facts SET rtt_ms=99 WHERE sequence=1")
+        db.close()
+
+    before = _bytes(scene.f.control)
+    with pytest.raises(ValueError, match="History differs"):
+        prepare.confirm_fixed_product_heartbeat_history(
+            scene.operator, _REQUEST, review=review, confirm=lambda: True,
+        )
+    assert _bytes(scene.f.control) == before and not scene.grant.exists()
+    assert len(scene.f.invoked) == 1 and not scene.f.active_profiles

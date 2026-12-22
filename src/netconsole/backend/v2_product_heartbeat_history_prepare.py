@@ -22,7 +22,7 @@ from netconsole.backend.v2_product_quick_ping_intent import _console_id
 from netconsole.backend.v2_product_quick_ping_prepare import _windows_operator_directory
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment, open_pinned_catalog_scope
-from netconsole.repositories.v2_persistent_heartbeat_facts import read_native_heartbeat_fact
+from netconsole.repositories.v2_persistent_heartbeat_facts import read_native_heartbeat_facts
 from netconsole.storage.v2_catalog_operator_receipt import _hex, _protected_profile, TrustedCatalogReceiptLocation
 from netconsole.storage.v2_host_operator_approval import _hold_product_grant, _MAX_PRODUCT_GRANT
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
@@ -169,10 +169,8 @@ def _scope(operator, requested):
                 TrustedCatalogReceiptLocation(location.directory / "heartbeat-evidence", evidence.volume_id, evidence.file_id),
                 location,
             )
-            observations = tuple(
-                read_native_heartbeat_fact(site, slot.scope()[:2], expected)
-                for slot, expected in selections
-            )
+            history_selection = tuple((slot.scope()[:2], expected) for slot, expected in selections)
+            observations = read_native_heartbeat_facts(site, history_selection)
             grant_path = location.directory / approval._FILENAME
             audience_claim = location.directory / f"product-native-launch-{audience}-consumed.proof"
 
@@ -183,10 +181,7 @@ def _scope(operator, requested):
                 _absent(control, grant_path)
                 # Raw and proofs are held read-share-only until the new grant
                 # is published. Recheck immutable projected rows, no writes.
-                if tuple(
-                    read_native_heartbeat_fact(site, slot.scope()[:2], expected)
-                    for slot, expected in selections
-                ) != observations:
+                if read_native_heartbeat_facts(site, history_selection) != observations:
                     raise ValueError("Heartbeat prior Facts changed while reviewing read scope")
 
             recheck()

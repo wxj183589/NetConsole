@@ -4,7 +4,7 @@ from contextlib import closing
 from dataclasses import dataclass
 
 from netconsole.core.v2_history_index_scope import (
-    HistoryIndexCursor, HistoryIndexSelection, history_epoch_millis, history_utc_millis,
+    HistoryIndexCursor, HistoryIndexSelection, _history_timestamp_parts, history_epoch_millis,
 )
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_foundation import (
@@ -64,10 +64,12 @@ def _verify_index(db, selection):
 
 
 def _item_from_row(row):
-    original = row[8]
-    if type(row[9]) is not int or history_epoch_millis(original) != row[9]:
+    if type(row[9]) is not int:
         raise ValueError("committed History UTC index differs from original timestamp")
-    return HistoryIndexItem(*row[:9], history_utc_millis(original), *row[10:])
+    epoch, utc = _history_timestamp_parts(row[8])
+    if epoch != row[9]:
+        raise ValueError("committed History UTC index differs from original timestamp")
+    return HistoryIndexItem(*row[:9], utc, *row[10:])
 
 
 def _read_page(db, site_id, selection, after, limit):

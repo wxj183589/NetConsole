@@ -205,3 +205,30 @@ def test_compact_sqlite_integer_time_key_matches_exact_python_absolute_millis(st
         actual = db.execute(f"WITH sample(received_at) AS (VALUES (?)) SELECT {_HISTORY_RECEIVED_MS} FROM sample",
                             (stamp,)).fetchone()
     assert actual == (history_epoch_millis(stamp),)
+
+
+@pytest.mark.parametrize(("value", "utc", "epoch"), [
+    ("1970-01-01T08:00:00.001+08:00", "1970-01-01T00:00:00.001Z", 1),
+    ("1969-12-31T18:59:59.999-05:00", "1969-12-31T23:59:59.999Z", -1),
+    ("1970-01-01T00:00:00.1Z", "1970-01-01T00:00:00.100Z", 100),
+    ("1970-01-01T00:00:00.01+00:00", "1970-01-01T00:00:00.010Z", 10),
+    ("1970-01-01T00:00:00Z", "1970-01-01T00:00:00.000Z", 0),
+])
+def test_exact_history_timestamp_parts_preserve_offsets_and_signed_epoch(value, utc, epoch):
+    from netconsole.core.v2_history_index_scope import _history_timestamp_parts, history_utc_millis
+
+    assert _history_timestamp_parts(value) == (epoch, utc)
+    assert history_epoch_millis(value) == epoch
+    assert history_utc_millis(value) == utc
+
+
+@pytest.mark.parametrize("value", [
+    "1970-01-01T00:00:00-00:00", "1970-01-01T00:00:00", "1970-01-01T00:00:00.0001Z",
+    "1970-01-01T00:00:60Z", "0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00",
+])
+def test_history_timestamp_parts_refuse_ambiguous_or_invalid_time(value):
+    from netconsole.core.v2_history_index_scope import _history_timestamp_parts, history_utc_millis
+
+    for derive in (_history_timestamp_parts, history_epoch_millis, history_utc_millis):
+        with pytest.raises(ValueError):
+            derive(value)
