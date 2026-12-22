@@ -42,3 +42,19 @@ it('queries the formal History index and replays the linked Raw evidence', async
   expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('optical raw')
   wrapper.unmount()
 })
+
+it('accepts AC Mesh-Link as the formal History and Raw replay operation', async () => {
+  const meshProps = { ...props, operation: 'AC_MESH_LINK' as const }
+  mocks.getV2CollectionHistory.mockResolvedValueOnce({
+    site_id: meshProps.siteId, launch_id: meshProps.launchId, operation: meshProps.operation,
+    device_id: meshProps.deviceId, address_id: meshProps.addressId, evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [],
+  })
+  const wrapper = mount(Panel, { props: meshProps })
+  await wrapper.get('button').trigger('click')
+  await flushPromises()
+  expect(mocks.getV2CollectionHistory).toHaveBeenCalledWith({
+    siteId: meshProps.siteId, launchId: meshProps.launchId, operation: 'AC_MESH_LINK',
+    deviceId: meshProps.deviceId, addressId: meshProps.addressId,
+  }, { limit: 20 })
+  wrapper.unmount()
+})

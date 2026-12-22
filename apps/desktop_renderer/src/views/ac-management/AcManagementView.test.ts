@@ -195,6 +195,7 @@ describe('AC Management resource view', () => {
 
   it('uses the shared table component instead of private column sizing and visibility state', () => {
     expect(source).toContain('table-id="ac-fit-ap-resources"')
+    expect(source).toContain('operation="AC_MESH_LINK"')
     expect(source).toContain('table-id="ac-config-snapshots"')
     expect(source).toContain('table-id="ac-fit-ap-radios"')
     expect(source).toContain('table-id="ac-fit-ap-recent-changes"')

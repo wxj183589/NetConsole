@@ -1418,6 +1418,10 @@ function formatBytes(value: number): string {
               v-if="nativeHistorySiteId && nativeAcResourceAddress"
               :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="AC_FIT_AP_RESOURCES"
               :device-id="nativeControllerDetail.device.device_id" :address-id="nativeAcResourceAddress.address_id" />
+            <V2CollectionHistoryPanel
+              v-if="nativeHistorySiteId && nativeAcResourceAddress"
+              :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="AC_MESH_LINK"
+              :device-id="nativeControllerDetail.device.device_id" :address-id="nativeAcResourceAddress.address_id" />
           </div>
         </NcFloatingWindow>
       </div>
