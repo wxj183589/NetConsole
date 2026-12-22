@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { getIntegerHistoryIndex, getCopyHeartbeatFact, type HistoryIndexItem, type HistoryIndexPage, type HistorySelection } from './v2IntegerHistoryIndex'
+import { getIntegerHistoryIndex, getIntegerHistoryIndexScope, getCopyHeartbeatFact, type HistoryIndexItem, type HistoryIndexPage, type HistorySelection } from './v2IntegerHistoryIndex'
 
 const selection: HistorySelection = { siteId: '9007199254740993', launchId: 'a'.repeat(32), kind: 'QUICK_PING',
   deviceId: '9007199254740995', addressId: '13', role: 'BACKUP', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
@@ -65,4 +65,20 @@ it('uses only exact indexed Heartbeat identity to read manifest-bound copy fact'
 })
 it.each([{ ...heartbeatFactResponse, sequence: 13 }, { ...heartbeatFactResponse, evidence: 'RAW_VERIFIED' }, { ...heartbeatFactResponse, fact: { ...heartbeatFactResponse.fact, rtt_ms: null } }])('rejects unbound or false copy heartbeat detail', async response => {
   vi.stubGlobal('fetch', vi.fn(async () => json(response))); await expect(getCopyHeartbeatFact(heartbeatSelection, hbRow)).rejects.toThrow('Heartbeat')
+})
+
+it('discovers only the bound existing approval, and gracefully allows an empty grant', async () => {
+  const {site_id, launch_id, kind, device_id, address_id, role, received_from, received_before} = page
+  const fetchMock = vi.fn().mockResolvedValueOnce(json({site_id, launch_id, kind, device_id, address_id, role, received_from, received_before})).mockResolvedValueOnce(json({}))
+  vi.stubGlobal('fetch', fetchMock)
+  const binding = {siteId: selection.siteId, launchId: selection.launchId}
+  expect(await getIntegerHistoryIndexScope(binding)).toEqual(selection)
+  expect(await getIntegerHistoryIndexScope(binding)).toBeUndefined()
+  const url = new URL(String(fetchMock.mock.calls[0]?.[0]), 'http://localhost')
+  expect(url.pathname).toBe('/api/v2/integer/history-index/scope')
+  expect(Object.fromEntries(url.searchParams)).toEqual({site_id, requested_launch_id: launch_id})
+})
+it('rejects scope discovery from another launch', async () => {
+  vi.stubGlobal('fetch', vi.fn(async () => json({...page, launch_id: 'c'.repeat(32)})))
+  await expect(getIntegerHistoryIndexScope(selection)).rejects.toThrow('已登记历史范围无效')
 })

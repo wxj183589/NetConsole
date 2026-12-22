@@ -8,7 +8,7 @@ import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getIntegerCatalogDevice, getIntegerRuntimeReady, listIntegerCatalogDevices, getIntegerQuickPingHistory,
   integerQuickPingIdText, quickPingHistoryTarget, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerQuickPingFact, type IntegerWireId } from '../../api/v2IntegerCatalog'
-import { getIntegerHistoryIndex, getCopyHeartbeatFact, historyItemCursor, type CopyHeartbeatFact, type HistoryCursor, type HistoryIndexItem, type HistoryIndexPage, type HistoryKind, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
+import { getIntegerHistoryIndex, getIntegerHistoryIndexScope, getCopyHeartbeatFact, historyItemCursor, type CopyHeartbeatFact, type HistoryCursor, type HistoryIndexItem, type HistoryIndexPage, type HistoryKind, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
 import { getCopySyslogHistory, type SyslogReplaySelection, type CopySyslogPage, type CopySyslogCursor, type MappedSyslogFact } from '../../api/v2CopySyslogHistory'
 import { getLiveSyslogReplay, type LiveSyslogReplayPage } from '../../api/v2LiveSyslogReplay'
 
@@ -46,6 +46,8 @@ let historyRequest: AbortController | undefined
 let factRequest: AbortController | undefined
 let removeListener: (() => void) | undefined
 let visible = false
+let prefilling = false
+const approvedPrefilled = ref(false)
 const selectedAddress = computed(() => addresses.value.find(item => String(item.address_id) === addressId.value))
 const selectedDevice = computed(() => devices.value.find(item => String(item.device_id) === deviceId.value))
 const siteName = computed(() => activeSiteContext.value?.displayName || '当前局点')
@@ -79,7 +81,7 @@ function clearHistory() {
   cursors.value = [undefined]; pageNumber.value = 0; loading.value = false; error.value = ''; clearFacts()
 }
 function reset() {
-  catalogRequest?.abort(); catalogRequest = undefined; scope.value = undefined; stoppedCopy.value = false; if (kind.value === 'SYSLOG') kind.value = 'QUICK_PING'; devices.value = []; deviceNext.value = null
+  catalogRequest?.abort(); catalogRequest = undefined; scope.value = undefined; stoppedCopy.value = false; approvedPrefilled.value = false; range.value = []; if (kind.value === 'SYSLOG') kind.value = 'QUICK_PING'; devices.value = []; deviceNext.value = null
   deviceSearch.value = ''; activeDeviceSearch.value = ''; devicePage.value = 0; deviceCursors.value = [undefined]
   deviceId.value = ''; addressId.value = ''; addresses.value = []; addressNext.value = null; catalogLoading.value = false; clearHistory()
 }
@@ -101,6 +103,31 @@ async function loadDevices(expected: Scope, after?: IntegerWireId, index = 0) {
   } catch { if (catalogRequest === controller && current(expected, controller)) error.value = '设备目录读取失败。' }
   finally { if (catalogRequest === controller) catalogLoading.value = false }
 }
+async function prefillApproved(binding: Scope, controller: AbortController): Promise<boolean> {
+  try {
+    const approved = await getIntegerHistoryIndexScope(binding, controller.signal)
+    if (!approved || catalogRequest !== controller || !current(binding, controller)) return false
+    const targets = await listIntegerCatalogDevices(binding.siteId, { limit: 1, search: { field: 'device_id', value: approved.deviceId }, signal: controller.signal })
+    if (!scopeMatches(targets, binding) || targets.has_more !== false || targets.next_cursor !== null || targets.items.length !== 1
+      || integerQuickPingIdText(targets.items[0]?.device_id) !== approved.deviceId || typeof targets.items[0]?.name !== 'string'
+      || catalogRequest !== controller || !current(binding, controller)) return false
+    const detail = await getIntegerCatalogDevice(binding.siteId, approved.deviceId, { signal: controller.signal })
+    if (!scopeMatches(detail, binding) || integerQuickPingIdText(detail.device.device_id) !== approved.deviceId
+      || !Array.isArray(detail.addresses.items) || detail.addresses.items.length > 100 || typeof detail.addresses.has_more !== 'boolean'
+      || (detail.addresses.has_more ? detail.addresses.items.length !== 100 || integerQuickPingIdText(detail.addresses.next_cursor) !== integerQuickPingIdText(detail.addresses.items.at(-1)?.address_id) : detail.addresses.next_cursor !== null)
+      || catalogRequest !== controller || !current(binding, controller)) return false
+    const valid = detail.addresses.items.filter(item => integerQuickPingIdText(item.address_id) !== null && (item.role === 'PRIMARY' || item.role === 'BACKUP') && typeof item.address === 'string' && item.address.length > 0)
+    if (!valid.some(item => integerQuickPingIdText(item.address_id) === approved.addressId && item.role === approved.role)) return false
+    prefilling = true
+    try {
+      devices.value = targets.items; deviceId.value = approved.deviceId
+      addresses.value = valid; addressNext.value = detail.addresses.next_cursor; addressId.value = approved.addressId
+      kind.value = approved.kind; range.value = [new Date(approved.from), new Date(approved.before)]
+      approvedPrefilled.value = true
+    } finally { prefilling = false }
+    return true
+  } catch { return false }
+}
 async function refresh() {
   reset()
   const binding = trustedScope()
@@ -112,7 +139,8 @@ async function refresh() {
     if (catalogRequest !== controller || !current(binding, controller)) return
     if (!scopeMatches(ready, binding) || ready.model !== 'netconsole-v2-integer' || ready.status !== 'ready' || ready.schema_version !== 1 || ready.profile !== 'persistent-readonly') throw new Error('局点不匹配')
     scope.value = binding; stoppedCopy.value = (ready as typeof ready & { stopped_copy_readonly?: unknown }).stopped_copy_readonly === true
-    await loadDevices(binding)
+    if (!stoppedCopy.value && await prefillApproved(binding, controller)) return
+    if (catalogRequest === controller && current(binding, controller)) await loadDevices(binding)
   } catch { if (catalogRequest === controller && current(binding, controller)) error.value = '当前局点历史目录尚不可用。' }
   finally { if (catalogRequest === controller) catalogLoading.value = false }
 }
@@ -235,7 +263,7 @@ const syslogColumns: NcTableColumn<MappedSyslogFact>[] = [
   { key: 'parse_state', label: '解析状态', displayValue: row => row.parse_state === 'PARSED' ? '已解析' : '未解释' },
   { key: 'message', label: '消息', valueType: 'description', showOverflowTooltip: true, displayValue: row => row.message ?? '未解析消息' },
 ]
-watch(deviceId, value => void loadDevice(value), { flush: 'sync' })
+watch(deviceId, value => { if (!prefilling) { approvedPrefilled.value = false; void loadDevice(value) } }, { flush: 'sync' })
 watch(selection, clearHistory, { flush: 'sync' })
 watch(() => [activeSiteContext.value?.siteId, activeSiteContext.value?.revision, siteContextState.value], () => { if (visible) void refresh() }, { flush: 'sync' })
 onMounted(() => { visible = true; removeListener = onPlatformRuntimeStatusChanged(status => { if (status.state === 'ready' && visible) void refresh(); else reset() }); void refresh() })
@@ -260,6 +288,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <el-date-picker v-model="range" type="datetimerange" start-placeholder="开始时间" end-placeholder="结束时间" />
       <el-button type="primary" :disabled="!selection || catalogLoading" :loading="loading" @click="query">查询回放</el-button>
     </div>
+    <p v-if="approvedPrefilled" class="playback-boundary">已选定当前局点独立登记的历史范围，可直接查询或搜索其他设备；实际查询仍按已批准范围核验。</p>
     <p class="playback-boundary">历史回放只读已落盘数据；时间选择器按本机时区，列表以北京时间显示，时间范围最长 31 天，结束时间不含在查询内。索引仅列出已提交事实，不枚举仅原始输出或缺失记录，不能据此推断丢包、在线状态或历史 IP。</p>
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
     <section v-if="page" aria-label="历史时间轴" class="playback-results">

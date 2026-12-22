@@ -52,6 +52,21 @@ function canonicalUtc(value: unknown): value is string {
   return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)
     && Number.isFinite(Date.parse(value)) && new Date(value).toISOString() === value
 }
+/** Existing independently approved scope only; never creates approval. */
+export async function getIntegerHistoryIndexScope(binding: Pick<HistorySelection, 'siteId' | 'launchId'>, signal?: AbortSignal): Promise<HistorySelection | undefined> {
+  if (!validIntegerId(binding.siteId) || !launchPattern.test(binding.launchId)) throw new Error('历史查询局点无效')
+  const query = new URLSearchParams({ site_id: binding.siteId, requested_launch_id: binding.launchId })
+  const result = await apiRequest<Record<string, unknown>>(`/api/v2/integer/history-index/scope?${query}`, { signal, coalesce: false })
+  if (result && !Array.isArray(result) && typeof result === 'object' && Object.keys(result).length === 0) return undefined
+  const deviceId = integerQuickPingIdText(result?.device_id), addressId = integerQuickPingIdText(result?.address_id)
+  const { kind, role, received_from: from, received_before: before } = result || {}
+  if (!result || integerQuickPingIdText(result.site_id) !== binding.siteId || result.launch_id !== binding.launchId
+    || !deviceId || !addressId || (kind !== 'QUICK_PING' && kind !== 'HEARTBEAT') || (role !== 'PRIMARY' && role !== 'BACKUP')
+    || !canonicalUtc(from) || !canonicalUtc(before) || Date.parse(before) <= Date.parse(from)
+    || Date.parse(before) - Date.parse(from) > 31 * 86_400_000) throw new Error('已登记历史范围无效')
+  return { ...binding, kind, deviceId, addressId, role, from, before }
+}
+
 function sequenceText(value: unknown, kind: HistoryKind): string | null {
   return kind === 'QUICK_PING' ? (value === 0 || value === 1 || value === 2 ? String(value) : null) : integerQuickPingIdText(value)
 }

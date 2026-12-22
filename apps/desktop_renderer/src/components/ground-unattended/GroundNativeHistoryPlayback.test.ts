@@ -6,11 +6,11 @@ import GroundNativeHistoryPlayback from './GroundNativeHistoryPlayback.vue'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 
 const binding = { siteId: '19', launchId: 'a'.repeat(32) }
-const mocks = vi.hoisted(() => ({ ready: vi.fn(), devices: vi.fn(), detail: vi.fn(), index: vi.fn(), facts: vi.fn(), syslog: vi.fn(), liveSyslog: vi.fn(), runtime: vi.fn(), status: vi.fn() }))
+const mocks = vi.hoisted(() => ({ ready: vi.fn(), devices: vi.fn(), detail: vi.fn(), index: vi.fn(), scope: vi.fn(), facts: vi.fn(), syslog: vi.fn(), liveSyslog: vi.fn(), runtime: vi.fn(), status: vi.fn() }))
 vi.mock('../../api/v2IntegerCatalog', async original => ({ ...await original<typeof import('../../api/v2IntegerCatalog')>(),
   getIntegerRuntimeReady: mocks.ready, listIntegerCatalogDevices: mocks.devices, getIntegerCatalogDevice: mocks.detail, getIntegerQuickPingHistory: mocks.facts,
 }))
-vi.mock('../../api/v2IntegerHistoryIndex', async original => ({ ...await original<typeof import('../../api/v2IntegerHistoryIndex')>(), getIntegerHistoryIndex: mocks.index }))
+vi.mock('../../api/v2IntegerHistoryIndex', async original => ({ ...await original<typeof import('../../api/v2IntegerHistoryIndex')>(), getIntegerHistoryIndex: mocks.index, getIntegerHistoryIndexScope: mocks.scope }))
 vi.mock('../../api/v2CopySyslogHistory', () => ({ getCopySyslogHistory: mocks.syslog }))
 vi.mock('../../api/v2LiveSyslogReplay', () => ({ getLiveSyslogReplay: mocks.liveSyslog }))
 vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: mocks.runtime, onPlatformRuntimeStatusChanged: mocks.status }))
@@ -37,6 +37,7 @@ beforeEach(() => {
   mocks.status.mockReturnValue(() => undefined)
   mocks.runtime.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: binding })
   mocks.ready.mockResolvedValue({ ...wire, status: 'ready', profile: 'persistent-readonly', model: 'netconsole-v2-integer', schema_version: 1 })
+  mocks.scope.mockResolvedValue(undefined)
   mocks.devices.mockResolvedValue({ ...wire, items: [device], has_more: false, next_cursor: null })
   mocks.detail.mockResolvedValue({ ...wire, device, addresses: { items: [{ address_id: 13, address: '10.0.0.3', role: 'BACKUP' }], has_more: false, next_cursor: null } })
   mocks.index.mockResolvedValue({ items: [row], has_more: true, next_cursor: { received_utc: row.received_utc, collection_id: 8, sequence: 0 } })
@@ -97,5 +98,25 @@ it('reads only the independently approved native Syslog segment for a live produ
   await wrapper.findAll('button').find(item => item.text() === '查询回放')!.trigger('click'); await flushPromises()
   expect(mocks.liveSyslog).toHaveBeenCalledWith({ ...binding, kind: 'SYSLOG', deviceId: '17', addressId: '13', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }, expect.anything())
   expect(mocks.syslog).not.toHaveBeenCalled(); expect(wrapper.text()).toContain('不代表整站历史')
+  wrapper.unmount()
+})
+
+it('prefills only a real catalog-matched approved native target and time range', async () => {
+  const approved = { ...binding, kind: 'QUICK_PING', deviceId: '17', addressId: '13', role: 'BACKUP', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
+  mocks.scope.mockResolvedValue(approved)
+  const wrapper = open(); await flushPromises()
+  expect(wrapper.text()).toContain('已选定当前局点')
+  expect(mocks.devices).toHaveBeenCalledWith('19', expect.objectContaining({ search: { field: 'device_id', value: '17' } }))
+  await wrapper.findAll('button').find(item => item.text() === '查询回放')!.trigger('click'); await flushPromises()
+  expect(mocks.index).toHaveBeenCalledWith(approved, expect.objectContaining({ signal: expect.anything() }))
+  wrapper.unmount()
+})
+
+it('does not prefill when the current address role differs from saved approval', async () => {
+  mocks.scope.mockResolvedValue({ ...binding, kind: 'QUICK_PING', deviceId: '17', addressId: '13', role: 'PRIMARY', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' })
+  const wrapper = open(); await flushPromises()
+  expect(wrapper.text()).not.toContain('已选定当前局点')
+  expect(wrapper.findAll('button').find(item => item.text() === '查询回放')!.attributes('disabled')).toBeDefined()
+  expect(mocks.devices).toHaveBeenLastCalledWith('19', expect.objectContaining({ limit: 100 }))
   wrapper.unmount()
 })
