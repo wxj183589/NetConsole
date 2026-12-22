@@ -86,6 +86,12 @@ class FitApOpticalRawReceipt:
 
 
 _MAX_OPTICAL_BYTES = 4 * 1024 * 1024
+# A transport read can complete despite a Comware command rejection. Only
+# diagnostic lines count; words in transceiver names and labels do not.
+_OPTICAL_COMMAND_REJECTION = re.compile(
+    r"(?im)^[ \t]*(?:%[ \t]*(?:unrecognized command|incomplete command|ambiguous command|"
+    r"wrong parameter|too many parameters|permission denied|invalid input)\b|error:[ \t]+)"
+)
 
 
 class H3cOpticalSession(Protocol):
@@ -214,6 +220,8 @@ def _fit_ap_optical_rows(readback: bytes) -> tuple[dict[str, object | None], ...
     output = readback.decode("utf-8", errors="strict")
     if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|--\s*more\s*--", output, re.IGNORECASE):
         raise ValueError("FIT-AP optical response contains controls or incomplete paging")
+    if _OPTICAL_COMMAND_REJECTION.search(output):
+        raise ValueError("FIT-AP optical response contains a command rejection")
     rows = tuple(parse_fit_ap_transceiver_diagnosis_snapshots(output))
     interfaces = [row.get("optical_interface_normalized") for row in rows]
     if (
