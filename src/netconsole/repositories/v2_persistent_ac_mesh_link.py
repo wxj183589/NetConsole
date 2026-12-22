@@ -5,31 +5,11 @@ from dataclasses import dataclass
 import sqlite3
 
 from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id
-from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
+from netconsole.repositories.v2_integer_foundation import _AC_MESH_LINK_DDL, _SCHEMA_VERSION
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_live_journals
 
 # Exact schema must be pre-provisioned; neither reading nor publishing creates it.
-AC_MESH_LINK_DDL = """CREATE TABLE ac_mesh_link_observations (
-    session_id INTEGER NOT NULL CHECK(session_id > 0),
-    sequence INTEGER NOT NULL CHECK(sequence > 0),
-    ordinal INTEGER NOT NULL CHECK(ordinal > 0),
-    ac_id INTEGER NOT NULL CHECK(ac_id > 0),
-    address_id INTEGER NOT NULL CHECK(address_id > 0),
-    source_id INTEGER NOT NULL CHECK(source_id > 0),
-    generation_id INTEGER NOT NULL CHECK(generation_id > 0),
-    received_ns INTEGER NOT NULL CHECK(received_ns > 0),
-    device_clock TEXT,
-    local_ap_name TEXT NOT NULL CHECK(length(local_ap_name) BETWEEN 1 AND 256),
-    peer_name TEXT NOT NULL CHECK(length(peer_name) <= 256),
-    peer_mac TEXT NOT NULL CHECK(length(peer_mac) = 17),
-    local_mac TEXT NOT NULL CHECK(length(local_mac) = 17),
-    reported_state TEXT NOT NULL CHECK(length(reported_state) BETWEEN 1 AND 40),
-    rssi INTEGER,
-    rx_packets INTEGER NOT NULL CHECK(rx_packets >= 0),
-    tx_packets INTEGER NOT NULL CHECK(tx_packets >= 0),
-    evidence TEXT NOT NULL CHECK(length(evidence) = 64),
-    PRIMARY KEY(session_id,sequence,ordinal)
-) STRICT, WITHOUT ROWID"""
+
 
 _COLUMNS = ("session_id,sequence,ordinal,ac_id,address_id,source_id,generation_id,received_ns,"
             "device_clock,local_ap_name,peer_name,peer_mac,local_mac,reported_state,rssi,rx_packets,tx_packets,evidence")
@@ -71,7 +51,7 @@ def current_ac_mesh_address(site: _ReadOnlySite, request: IntegerAcMeshTarget) -
 def _qualify(db, site_id):
     if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [(site_id, "history", _SCHEMA_VERSION)]:
         raise ValueError("AC Mesh-Link History identity mismatch")
-    if db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name='ac_mesh_link_observations'").fetchone() != (AC_MESH_LINK_DDL,) or db.execute(
+    if db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name='ac_mesh_link_observations'").fetchone() != (_AC_MESH_LINK_DDL,) or db.execute(
         "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name='ac_mesh_link_observations'",
     ).fetchone() is not None:
         raise ValueError("AC Mesh-Link History was not independently provisioned")

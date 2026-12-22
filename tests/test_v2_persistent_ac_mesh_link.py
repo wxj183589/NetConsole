@@ -17,7 +17,6 @@ from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.core.v2_integer_identity import SourceDeviceKey
 from netconsole.repositories import v2_integer_foundation as foundation
-from netconsole.repositories.v2_persistent_ac_mesh_link import AC_MESH_LINK_DDL
 from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment, _ReadOnlySite
 
 _RESPONSE = """<AC>display wlan mesh-link ap
@@ -37,7 +36,9 @@ def native_ac(tmp_path, monkeypatch):
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
     monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
     monkeypatch.delenv("NETCONSOLE_DEV_REAL_DATA", raising=False)
-    site = foundation.initialize_integer_site(run, 8)
+    site = foundation.IntegerSite(run, 8)
+    site.directory.mkdir()
+    foundation._build_integer_site(site.directory, 8, include_formal_ac_mesh=True)
     ac = site.register_device("AC", kind="ac")
     address = site.register_management_address(ac, "BACKUP", "192.0.2.12")
     source = site.register_source("collector")
@@ -53,8 +54,6 @@ def native_ac(tmp_path, monkeypatch):
     raw.touch()
     receipt.touch()
     history = site.directory / "history.sqlite3"
-    with closing(site._open("history", writable=True)) as db, db:
-        db.execute(AC_MESH_LINK_DDL)
     identities = {folder: b"s"*16, raw: b"r"*16, receipt: b"i"*16, history: b"h"*16}
 
     class Api:
@@ -233,3 +232,46 @@ def test_exact_authenticated_get_only_returns_independently_approved_history(nat
     assert "evidence" not in row and "raw_sha256" not in row
     active[0] = None
     assert client.get(path, params=params, headers=headers).status_code == 403
+
+
+def test_ac_mesh_schema_is_opt_in_for_fresh_site_only(tmp_path):
+    existing = tmp_path / "10"
+    existing.mkdir()
+    foundation._build_integer_site(existing, 10)
+    history = existing / "history.sqlite3"
+    original = history.read_bytes()
+    with pytest.raises(ValueError, match="fresh non-TEST stage"):
+        foundation._build_integer_site(existing, 10, include_formal_ac_mesh=True)
+    assert history.read_bytes() == original
+    import sqlite3
+    with closing(sqlite3.connect(history)) as db:
+        assert db.execute("SELECT 1 FROM sqlite_schema WHERE name='ac_mesh_link_observations'").fetchone() is None
+    fresh = tmp_path / "11"
+    fresh.mkdir()
+    foundation._build_integer_site(fresh, 11, include_formal_ac_mesh=True)
+    with closing(sqlite3.connect(fresh / "history.sqlite3")) as db:
+        assert db.execute("SELECT sql FROM sqlite_schema WHERE name='ac_mesh_link_observations'").fetchone() == (
+            foundation._AC_MESH_LINK_DDL,)
+        assert db.execute("PRAGMA quick_check").fetchone() == ("ok",)
+
+
+def test_stop_racing_response_drains_raw_and_defers_without_reacquiring(native_ac):
+    site, slot, raw, _, events, host = native_ac
+    stop = Event()
+    send = host.send_command_timing
+
+    def receive(*args, **kwargs):
+        response = send(*args, **kwargs)
+        stop.set()
+        return response
+
+    host.send_command_timing = receive
+    budget = ResourceBudget()
+    with pytest.raises(mesh.AcMeshAnalysisDeferred) as caught:
+        mesh.run_ac_mesh(slot, session=host, budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1), stop=stop)
+    assert raw.read_bytes() == _RESPONSE.encode() and events == ["1.raw", "1.receipt"]
+    with closing(site._open("history")) as db:
+        assert db.execute("SELECT count(*) FROM ac_mesh_link_observations").fetchone() == (0,)
+    stop.clear()
+    assert mesh.publish_ac_mesh(caught.value.projection, stop=stop) == 1
+    assert len(host.calls) == 1

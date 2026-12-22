@@ -72,6 +72,14 @@ class AcMeshProjection:
             raise ValueError("AC Mesh-Link requires independently retained exact Raw receipt")
 
 
+class AcMeshAnalysisDeferred(RuntimeError):
+    """Captured Raw is durable; positive observation publication remains pending."""
+
+    def __init__(self, projection: AcMeshProjection):
+        super().__init__("AC Mesh-Link analysis deferred; preserve verified Raw")
+        self.projection = projection
+
+
 class AcMeshHostSession(Protocol):
     @property
     def host(self) -> str: ...
@@ -214,8 +222,17 @@ def publish_ac_mesh(projection: AcMeshProjection, *, stop: Event) -> int:
         raise ValueError("AC Mesh-Link requires typed stop signal")
     with _verified_history(projection, write=True) as (site, rows):
         if stop.is_set():
-            raise InterruptedError("AC Mesh-Link analysis deferred; Raw remains verified")
+            raise AcMeshAnalysisDeferred(projection)
         return publish_ac_mesh_observations(site, rows)
+
+
+def run_ac_mesh(slot: AcMeshSlot, *, session: AcMeshHostSession, budget: ResourceBudget,
+                sample: Callable[[], ResourceSample], stop: Event) -> tuple[AcMeshProjection, int]:
+    """Capture once, prioritizing confirmed Raw over optional analysis under pressure."""
+    projection = capture_ac_mesh(slot, session=session, budget=budget, sample=sample, stop=stop)
+    if stop.is_set() or not decide_pressure(sample(), budget).may_start_analysis:
+        raise AcMeshAnalysisDeferred(projection)
+    return projection, publish_ac_mesh(projection, stop=stop)
 
 
 def read_ac_mesh(projection: AcMeshProjection):
