@@ -156,7 +156,9 @@ class _FiniteNativeChild:
         if self._registered:
             shutdown_manager.unregister_process(self._process)
         self._tools.close()
-        self._status = status if natural else -1
+        # Windows termination can itself report exit 1. Do not turn an
+        # application shutdown into a successful unreachable-host result.
+        self._status = status if natural and not shutdown_manager.is_shutting_down() else -1
         self._budget_lease.release()
         self._budget_lease = None
         return self._status
@@ -204,7 +206,7 @@ class WindowsDesktopQuickPingAdapter:
         self._owner = _BoundedQuickPingOwner(approval, slots)
 
     def run(self) -> BoundedQuickPingRawRun:
-        return self._owner.run(_spawn_desktop)
+        return self._owner.run(_spawn_desktop, allow_unreachable=True)
 
     def release_after_confirmed_exit(self) -> bool:
         return self._owner.release_after_confirmed_exit()

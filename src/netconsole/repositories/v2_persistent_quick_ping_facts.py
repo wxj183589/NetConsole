@@ -18,14 +18,17 @@ _SAMPLE_DDL = """CREATE TABLE quick_ping_facts (
     address_id INTEGER NOT NULL CHECK(address_id > 0),
     role TEXT NOT NULL CHECK(role IN ('PRIMARY','BACKUP')),
     received_at TEXT NOT NULL,
-    rtt_ms REAL NOT NULL CHECK(rtt_ms >= 0),
+    outcome TEXT NOT NULL CHECK(outcome IN ('REPLY','NO_REPLY')),
+    rtt_ms REAL,
     receipt_sha256 TEXT NOT NULL CHECK(length(receipt_sha256) = 64),
     run_sha256 TEXT NOT NULL CHECK(length(run_sha256) = 64),
     launch_id TEXT NOT NULL CHECK(length(launch_id) = 32),
+    CHECK((outcome='REPLY' AND rtt_ms IS NOT NULL AND rtt_ms BETWEEN 0 AND 60000)
+       OR (outcome='NO_REPLY' AND rtt_ms IS NULL)),
     PRIMARY KEY(session_id, probe_sequence)
 ) STRICT, WITHOUT ROWID"""
 _SELECT = "SELECT * FROM quick_ping_facts WHERE session_id=? ORDER BY probe_sequence"
-_SQL_FIELDS = "INSERT INTO quick_ping_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+_SQL_FIELDS = "INSERT INTO quick_ping_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
 
 
 def _publish_verified_facts(site, history, session_id: int, rows: tuple[tuple, ...]) -> None:

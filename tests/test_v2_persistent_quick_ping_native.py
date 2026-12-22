@@ -138,3 +138,14 @@ def test_abnormal_finite_child_never_reports_wait0(monkeypatch, registry, reason
             list(adapter.records())
         assert adapter.finish() == -1 and child.stopped
     assert not registry and child.stdout.closed
+
+
+def test_shutdown_exit_one_is_not_natural_fping_loss(monkeypatch, registry):
+    child = _Child(b"captured line\n", natural_status=1)
+    budget = ProcessBudget(limit=1)
+    adapter = native._FiniteNativeChild(child, ExitStack(), monotonic() + 2, budget.reserve())
+    assert [record[0] for record in adapter.records()] == [b"captured line\n"]
+    child.status = 1
+    monkeypatch.setattr(native.shutdown_manager, "is_shutting_down", lambda: True)
+    assert adapter.finish() == -1
+    assert not registry and child.stdout.closed and budget.snapshot().active == 0
