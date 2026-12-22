@@ -37,3 +37,10 @@ does not admit collection. Later durable publication must keep the approved
 integer pair and generation scope and recheck it if the lease was released.
 The boundary does not grant network or write authority, start a product
 collector, or replace the still-required Raw and Facts persistence proof.
+
+A host optical caller can pass separately approved collection, Raw writer,
+verified Raw reader and scoped fact writer capabilities. It persists bounded
+response bytes before re-reading and parsing them, then emits only positive,
+interface-scoped optical observations. Readback, scope or parse failures
+remain visible and never clear previous facts. This does not provision these
+capabilities or establish a production network or storage caller.

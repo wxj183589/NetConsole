@@ -1,15 +1,19 @@
 """Host-only FIT-AP target admission over the existing protected V2 Static lease."""
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
+from hashlib import sha256
 from ipaddress import ip_address
+import re
 
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
     ApprovedV2CollectorReservation, _reserve_persistent_v2_collector,
 )
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
+from netconsole.core.v2_integer_identity import require_id
+from netconsole.parsers.h3c.ac.fit_ap_optical_parser import parse_fit_ap_transceiver_diagnosis_snapshots
 from netconsole.repositories.v2_persistent_fit_ap_target import IntegerFitApRequest, _read_current_fit_ap_address
 
 
@@ -54,3 +58,89 @@ def hold_persistent_fit_ap_target(
         if _read_current_fit_ap_address(site, approval.request) != approval.approved_address:
             raise PermissionError("approved FIT-AP target is not current in its scoped AC and source generation")
         yield approval.request
+
+@dataclass(frozen=True, slots=True)
+class FitApOpticalCapture:
+    """Exact product identity for one optical response, not a UUID stream."""
+
+    target: IntegerFitApRequest
+    session_id: int
+    sequence: int
+
+    def __post_init__(self) -> None:
+        if type(self.target) is not IntegerFitApRequest:
+            raise ValueError("FIT-AP optical capture requires an integer target")
+        require_id(self.session_id)
+        require_id(self.sequence)
+
+
+@dataclass(frozen=True, slots=True)
+class FitApOpticalRawReceipt:
+    capture: FitApOpticalCapture
+    raw_sha256: str
+    size: int
+
+
+@dataclass(frozen=True, slots=True)
+class TrustedFitApOpticalPort:
+    """Independently provisioned host collection and storage capabilities."""
+
+    approval: TrustedFitApTargetApproval
+    session_id: int
+    collect: Callable[[str], bytes]
+    persist: Callable[[FitApOpticalCapture, bytes], FitApOpticalRawReceipt]
+    read_verified: Callable[[FitApOpticalRawReceipt], bytes]
+    # Positive observations only; never treat these rows as a full replacement.
+    publish: Callable[[FitApOpticalRawReceipt, tuple[dict[str, object | None], ...]], None]
+
+    def __post_init__(self) -> None:
+        require_id(self.session_id)
+        if type(self.approval) is not TrustedFitApTargetApproval or not all(
+            callable(port) for port in (self.collect, self.persist, self.read_verified, self.publish)
+        ):
+            raise ValueError("FIT-AP optical requires explicitly approved capture and storage ports")
+
+
+def run_persistent_fit_ap_optical(port: TrustedFitApOpticalPort, *, sequence: int) -> int:
+    """Collect and publish positive optical evidence while the Static guard is held.
+
+    The host must own the collector and native durable port independently; this
+    adapter never opens a network connection, provisions storage or clears
+    previous results on an empty or failed parse.
+    """
+    if type(port) is not TrustedFitApOpticalPort:
+        raise PermissionError("FIT-AP optical requires trusted host ports")
+    require_id(sequence)
+    with hold_persistent_fit_ap_target(port.approval) as target:
+        capture = FitApOpticalCapture(target, port.session_id, sequence)
+        payload = port.collect(port.approval.approved_address)
+        if type(payload) is not bytes or not 1 <= len(payload) <= 4 * 1024 * 1024:
+            raise ValueError("FIT-AP optical response is not bounded immutable bytes")
+        receipt = port.persist(capture, payload)
+        if (
+            type(receipt) is not FitApOpticalRawReceipt or receipt.capture != capture
+            or type(receipt.size) is not int or receipt.size != len(payload)
+            or type(receipt.raw_sha256) is not str
+            or receipt.raw_sha256 != sha256(payload).hexdigest()
+        ):
+            raise ValueError("FIT-AP optical Raw receipt differs from scoped capture")
+        readback = port.read_verified(receipt)
+        if type(readback) is not bytes or readback != payload:
+            raise ValueError("FIT-AP optical Raw readback differs from scoped capture")
+        output = readback.decode("utf-8", errors="strict")
+        if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|--\s*more\s*--", output, re.IGNORECASE):
+            raise ValueError("FIT-AP optical response contains controls or incomplete paging")
+        rows = tuple(parse_fit_ap_transceiver_diagnosis_snapshots(output))
+        interfaces = [row.get("optical_interface_normalized") for row in rows]
+        if (
+            not rows or any(type(name) is not str or not name for name in interfaces)
+            or len(set(interfaces)) != len(interfaces)
+            or any(
+                not any(re.fullmatch(r"[-+]?\d+(?:\.\d+)?", str(row.get(field)))
+                        for field in ("rx_power", "tx_power"))
+                for row in rows
+            )
+        ):
+            raise ValueError("FIT-AP optical response contains no positive evidence")
+        port.publish(receipt, rows)
+        return len(rows)
