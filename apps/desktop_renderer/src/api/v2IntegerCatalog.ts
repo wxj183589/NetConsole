@@ -139,6 +139,24 @@ export function validIntegerId(value: string): boolean {
   return /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n
 }
 
+export interface QuickPingCorrelation {
+  priorLaunchId: string
+  taskId: string
+  sessionId: string
+}
+
+/** Decode display-only correlation IDs, never an authorization credential. */
+export function parseQuickPingCorrelation(value: string): QuickPingCorrelation | null {
+  const decoded = /^nc-v2-quick-ping:v1:([0-9a-f]{32}):([1-9][0-9]{0,18}):([1-9][0-9]{0,18})$/.exec(value)
+  if (!decoded || decoded[0] !== value || !validIntegerId(decoded[2]!) || !validIntegerId(decoded[3]!)) return null
+  return { priorLaunchId: decoded[1]!, taskId: decoded[2]!, sessionId: decoded[3]! }
+}
+
+export function formatQuickPingCorrelation(priorLaunchId: string, taskId: string, sessionId: string): string | null {
+  const value = `nc-v2-quick-ping:v1:${priorLaunchId}:${taskId}:${sessionId}`
+  return parseQuickPingCorrelation(value) ? value : null
+}
+
 export interface IntegerQuickPingHistoryOptions {
   priorLaunchId?: string
   afterProbeSequence?: number
