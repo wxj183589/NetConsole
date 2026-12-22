@@ -21,9 +21,9 @@ from netconsole.repositories.v2_persistent_quick_ping_admission import (
     AdmittedQuickPing, ClaimedQuickPingDispatch, QuickPingAdmission,
     _admit_under_held_pins, _claim_dispatch_under_held_pins,
 )
-from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
+from netconsole.storage.v2_persistent_bootstrap import PERSISTENT_COLLECTOR_GUARD_NAME, pin_persistent_windows_root
 
-_GUARD = ".netconsole-v2-collector.guard"
+_GUARD = PERSISTENT_COLLECTOR_GUARD_NAME
 _ROOT_MARKER = ".netconsole-v2-persistent"
 
 

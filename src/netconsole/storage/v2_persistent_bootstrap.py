@@ -16,6 +16,7 @@ from netconsole.storage.v2_windows_capture_probe import _Win32
 _TEST_OR_OLD_ROOT = {"_runs", "test-data", "netconsoledata", "netconsoledata-dev"}
 _V2_ROOT_NAME = "netconsoledata-dev-v2"
 _V2_MARKER = ".netconsole-v2-persistent"
+PERSISTENT_COLLECTOR_GUARD_NAME = ".netconsole-v2-collector.guard"
 
 
 @dataclass(frozen=True, slots=True)

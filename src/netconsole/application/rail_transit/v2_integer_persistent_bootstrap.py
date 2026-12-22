@@ -20,7 +20,9 @@ from netconsole.core.test_storage import safe_path
 from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
 from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
 from netconsole.repositories import v2_integer_foundation as foundation
-from netconsole.storage.v2_persistent_bootstrap import HeldPrivateWindowsDirectory, pin_persistent_windows_root
+from netconsole.storage.v2_persistent_bootstrap import (
+    HeldPrivateWindowsDirectory, PERSISTENT_COLLECTOR_GUARD_NAME, pin_persistent_windows_root,
+)
 
 PERSISTENT_MARKER_NAME = ".netconsole-v2-persistent"
 PERSISTENT_MARKER_KIND = "netconsole-v2-persistent"
@@ -67,6 +69,7 @@ class IntegerPersistentBootstrapResult:
     site_schema: int
     static_snapshot_sha256: str
     ready_marker_sha256: str
+    collector_guard_file_id: str | None = None
 
 
 class IntegerPersistentBootstrapOperator:
@@ -112,13 +115,14 @@ class IntegerPersistentBootstrapOperator:
                         stage, site_id, snapshot=snapshot, include_formal_quick_ping=True, include_formal_syslog=True,
                         include_formal_heartbeat=True,
                     )
+                    stage_id, guard_id = _provision_fresh_collector_guard(admission, stage)
                     _verify_built_site(
                         stage, site_id, require_formal_quick_ping=True, require_formal_syslog=True,
-                        require_formal_heartbeat=True,
+                        require_formal_heartbeat=True, require_collector_guard=True,
                     )
                     _verify_staging_directory(admission, stage)
                     _rename_no_replace(stage, target)
-                    _verify_published_site(admission, target, site_id)
+                    _verify_published_site(admission, target, site_id, stage_id=stage_id, guard_id=guard_id)
                     ready_bytes = _marker_bytes(self._pin, state="READY")
                     _write_marker_handle(marker_handle, ready_bytes)
                     # Windows sharing is symmetric: close the exclusive writer before reopening read-only.
@@ -135,6 +139,7 @@ class IntegerPersistentBootstrapOperator:
                         site_schema=foundation._SCHEMA_VERSION,
                         static_snapshot_sha256=self._pin.static_snapshot_sha256,
                         ready_marker_sha256=ready_marker_sha256,
+                        collector_guard_file_id=guard_id,
                     )
                 except BaseException:
                     if marker_reserved:
@@ -383,16 +388,65 @@ def _rename_no_replace(source: Path, target: Path) -> None:
         raise ctypes.WinError(ctypes.get_last_error())
 
 
-def _verify_published_site(admission: HeldPrivateWindowsDirectory, folder: Path, site_id: int) -> None:
+def _provision_fresh_collector_guard(admission: HeldPrivateWindowsDirectory, folder: Path) -> tuple[str, str]:
+    """Create the empty local exclusion object, never a collector approval."""
+    with ExitStack() as held:
+        handle, identity = admission.api.open_checked(folder, held, directory=True, read_control=True)
+        admission.acl.check(handle, protected=False)
+        stage_id = bytes(identity.file_id).hex()
+        if f"{int(identity.volume):016x}" != admission.volume_id or stage_id == admission.file_id:
+            raise ValueError("collector guard site is not the approved private stage")
+        return stage_id, _create_empty_collector_guard(admission, folder, stage_id)
+
+
+def _create_empty_collector_guard(admission: HeldPrivateWindowsDirectory, folder: Path, site_file_id: str) -> str:
+    """Caller holds an independently approved site directory; CREATE_NEW only."""
+    path = folder / PERSISTENT_COLLECTOR_GUARD_NAME
+    with ExitStack() as held:
+        with ExitStack() as writer:
+            handle, identity = admission.api.create_empty_raw_slot(path, writer)
+            admission.acl.check(handle, protected=False)
+            file_id = bytes(identity.file_id).hex()
+            if (
+                f"{int(identity.volume):016x}" != admission.volume_id
+                or file_id in {admission.file_id, site_file_id}
+                or admission.api.snapshot_length(handle, 0) != 0
+            ):
+                raise ValueError("collector guard creation identity unconfirmed")
+            _write_marker_handle(handle, b"")
+        handle, reopened = admission.api.open_checked(path, held, directory=False, read_control=True, snapshot_reader=True)
+        admission.acl.check(handle, protected=False)
+        if (
+            reopened.volume != identity.volume or bytes(reopened.file_id) != bytes(identity.file_id)
+            or admission.api.snapshot_length(handle, 0) != 0
+        ):
+            raise ValueError("collector guard creation readback unconfirmed")
+        return file_id
+
+
+def _verify_published_site(
+    admission: HeldPrivateWindowsDirectory, folder: Path, site_id: int, *, stage_id: str, guard_id: str,
+) -> None:
     safe_path(folder)
     handle, identity = admission.api.open_checked(
         folder, admission.held, directory=True, read_control=True,
     )
     admission.acl.check(handle, protected=False)
-    if int(identity.volume) != int(admission.volume_id, 16):
-        raise ValueError("published V2 site crossed the pinned root volume")
+    if int(identity.volume) != int(admission.volume_id, 16) or bytes(identity.file_id).hex() != stage_id:
+        raise ValueError("published V2 site identity differs from approved stage")
+    guard, identity = admission.api.open_checked(
+        folder / PERSISTENT_COLLECTOR_GUARD_NAME, admission.held, directory=False,
+        read_control=True, snapshot_reader=True,
+    )
+    admission.acl.check(guard, protected=False)
+    if (
+        f"{int(identity.volume):016x}" != admission.volume_id or bytes(identity.file_id).hex() != guard_id
+        or admission.api.snapshot_length(guard, 0) != 0
+    ):
+        raise ValueError("published V2 collector guard differs from approved stage")
     _verify_built_site(
-        folder, site_id, require_formal_quick_ping=True, require_formal_syslog=True, require_formal_heartbeat=True,
+        folder, site_id, require_formal_quick_ping=True, require_formal_syslog=True,
+        require_formal_heartbeat=True, require_collector_guard=True,
     )
 
 
@@ -479,10 +533,12 @@ def _restore_incomplete_marker(
 
 def _verify_built_site(
     folder: Path, site_id: int, *, require_formal_quick_ping: bool = False, require_formal_syslog: bool = False,
-    require_formal_heartbeat: bool = False,
+    require_formal_heartbeat: bool = False, require_collector_guard: bool = False,
 ) -> None:
     safe_path(folder)
     expected = {*(f"{domain}.sqlite3" for domain in foundation._STORES), *foundation._DATA_LAYERS, "ready"}
+    if require_collector_guard:
+        expected.add(PERSISTENT_COLLECTOR_GUARD_NAME)
     entries = tuple(folder.iterdir())
     if {entry.name for entry in entries} != expected:
         raise ValueError("persistent V2 stage has an unexpected foundation inventory")
