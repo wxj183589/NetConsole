@@ -204,6 +204,23 @@ def test_copy_refuses_case_insensitive_duplicate_paths(copied_site):
     assert native.opened == []
 
 
+def _seed_copy_reader_http_fixture(source):
+    """Prepare management address and indexed History in the stopped-source fixture."""
+    from test_v2_persistent_history_index import _hb
+
+    with closing(sqlite3.connect(source.directory / "static.sqlite3")) as db, db:
+        device = db.execute("SELECT device_id FROM devices").fetchone()[0]
+        db.execute("INSERT INTO management_addresses(address_id,device_id,role,address) VALUES (?,?,?,?)",
+                   (2, device, "PRIMARY", "192.0.2.9"))
+    with closing(sqlite3.connect(source.directory / "history.sqlite3")) as db, db:
+        db.execute(foundation._HEARTBEAT_FACTS_DDL)
+        db.execute(foundation._HEARTBEAT_HISTORY_RANGE_DDL)
+        db.executemany("INSERT INTO heartbeat_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [
+            _hb(10, 1, "2026-12-22T08:00:00.000+08:00", site=source.site_id),
+            _hb(10, 2, "2026-12-22T00:10:00.000+00:00", site=source.site_id),
+        ])
+    return device
+
 def test_copy_refuses_wrong_sqlite_site_even_with_verified_bytes(copied_site):
     enrolled, body, _, _, _ = copied_site
     with closing(sqlite3.connect(enrolled.directory / "history.sqlite3")) as db, db:

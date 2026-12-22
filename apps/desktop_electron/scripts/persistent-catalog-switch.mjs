@@ -1,6 +1,6 @@
 /** Render only the exact protected selection and roster supplied by the owned child. */
 export function bindCatalogWindowTitle(window, owned, surface) {
-  const title = `NetConsole V2 · ${surface === 'product' ? '基础资料' : '只读目录'} · 局点 ${owned.siteId}`
+  const title = `NetConsole V2 · ${owned.copyReadonly ? '整站副本 · 只读' : surface === 'product' ? '基础资料' : '只读目录'} · 局点 ${owned.siteId}`
   window.setTitle(title)
   window.on('page-title-updated', event => {
     event.preventDefault()
