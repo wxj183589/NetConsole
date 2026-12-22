@@ -100,3 +100,12 @@ stale or conflicting evidence. A verified zero replaces the current list;
 failed or malformed responses do not replace current facts. Reported
 neighbor attributes are not joined to guessed device identities. Only fresh
 site construction provisions the table; projection never migrates it.
+
+The authenticated integer Catalog can add the current switch LLDP reader on
+its closed Dynamic lease. The route binds site, launch, switch and address
+IDs, checks the currently enrolled source generation, and pages at most 100
+reported observations. Continuations belong to that exact receipt; a newer
+observation invalidates the old continuation. Verified zero is an observed
+empty result with its own timestamp; absent has no observation timestamp.
+An unavailable store fails explicitly. A parse failure remains a producer
+error and cannot overwrite or masquerade as verified zero.
