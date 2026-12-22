@@ -1,13 +1,14 @@
 """Product HTTP guard over one close-proven Syslog segment; no listener or real DATA."""
 
+import json
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
-import json
 from types import SimpleNamespace
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
+from test_v2_persistent_syslog_raw_run import _VOLUME, _env, _fixture, _native_id
 
 from netconsole.application.rail_transit import v2_persistent_syslog_raw_run as rolling
 from netconsole.backend import v2_persistent_syslog_history as product
@@ -16,13 +17,13 @@ from netconsole.backend import v2_product_syslog_history_approval as host
 from netconsole.backend.desktop_session import DesktopSessionMiddleware
 from netconsole.storage import v2_catalog_operator_receipt as controls
 from netconsole.storage import v2_host_operator_approval as grants
-from test_v2_persistent_syslog_raw_run import _VOLUME, _env, _fixture, _native_id
 
 _TOKEN = "s" * 32
 _CURRENT = "a" * 32
 _CAPTURE = "b" * 32
 _HEADERS = {"x-netconsole-session": _TOKEN}
 _PATH = "/api/v2/integer/syslog/history"
+_SCOPE_PATH = f"{_PATH}/scope"
 
 
 def _app(enrollment, active, reader, *, middleware=True):
@@ -85,15 +86,15 @@ def test_product_syslog_history_cold_pages_only_one_separately_approved_segment(
     del producer
     cold = evidence.ProtectedSyslogSegmentEvidence(raw, location, _CAPTURE)
     assert host.bind_product_syslog_history(selection, receipt, _CURRENT) is None
-    payload = dict(
-        kind=host._KIND, schema=1, site_id=str(receipt.site_id), root_volume_id=volume,
-        root_file_id=receipt.root_file_id, ready_marker_sha256=receipt.ready_marker_sha256,
-        static_snapshot_sha256=receipt.static_snapshot_sha256, capture_launch_id=_CAPTURE,
-        settings_revision=raw.settings_revision, run_id=21, session_id=31, raw_stream_id=41, segment_id=1,
-        first_sequence=1, count=2, guard_file_id=raw.reservation.guard_file_id, raw_layer_id=raw.raw_layer_id,
-        static_file_id=static_id, history_file_id=history_id, evidence_volume_id=volume,
-        evidence_file_id=profile_id.hex(),
-    )
+    payload = {
+        "kind": host._KIND, "schema": 1, "site_id": str(receipt.site_id), "root_volume_id": volume,
+        "root_file_id": receipt.root_file_id, "ready_marker_sha256": receipt.ready_marker_sha256,
+        "static_snapshot_sha256": receipt.static_snapshot_sha256, "capture_launch_id": _CAPTURE,
+        "settings_revision": raw.settings_revision, "run_id": 21, "session_id": 31, "raw_stream_id": 41,
+        "segment_id": 1, "first_sequence": 1, "count": 2, "guard_file_id": raw.reservation.guard_file_id,
+        "raw_layer_id": raw.raw_layer_id, "static_file_id": static_id, "history_file_id": history_id,
+        "evidence_volume_id": volume, "evidence_file_id": profile_id.hex(),
+    }
     grant_path = control / host._FILENAME
 
     def stage(record):
@@ -112,19 +113,37 @@ def test_product_syslog_history_cold_pages_only_one_separately_approved_segment(
     reader = host.bind_product_syslog_history(selection, receipt, _CURRENT)
     assert reader.raw == raw and reader.approval.capture_launch_id == _CAPTURE
     active = True
-    params = dict(site_id="12", requested_launch_id=_CURRENT, capture_launch_id=_CAPTURE,
-                  run_id="21", session_id="31", raw_stream_id="41", segment_id="1", limit=1)
+    params = {
+        "site_id": "12", "requested_launch_id": _CURRENT, "capture_launch_id": _CAPTURE,
+        "run_id": "21", "session_id": "31", "raw_stream_id": "41", "segment_id": "1", "limit": 1,
+    }
     monkeypatch.setattr(rolling, "open_persistent_syslog_raw_run",
                         lambda *_a, **_kw: pytest.fail("History restarted the native capture"))
     # Retained evidence alone grants neither a query nor an implicit Data write.
     with TestClient(_app(enrollment, lambda: active, None)) as client:
         assert client.get(_PATH, headers=_HEADERS, params=params).status_code == 403
+        discovered = client.get(
+            _SCOPE_PATH, headers=_HEADERS,
+            params={"site_id": "12", "requested_launch_id": _CURRENT},
+        )
+        assert discovered.status_code == 200
+        assert discovered.json() == {}
     with TestClient(_app(enrollment, lambda: active, reader, middleware=False)) as client:
         assert client.get(_PATH, headers=_HEADERS, params=params).status_code == 401
     with pytest.raises(ValueError, match="does not match"):
         _app(replace(enrollment, site_id=23), lambda: active, reader)
     with TestClient(_app(enrollment, lambda: active, reader)) as client:
         prior = (site / "history.sqlite3").read_bytes()
+        discovered = client.get(
+            _SCOPE_PATH, headers=_HEADERS,
+            params={"site_id": "12", "requested_launch_id": _CURRENT},
+        )
+        assert discovered.status_code == 200 and discovered.headers["cache-control"] == "no-store"
+        assert discovered.json() == {
+            "site_id": 12, "launch_id": _CURRENT, "capture_launch_id": _CAPTURE,
+            "run_id": 21, "session_id": 31, "raw_stream_id": 41, "segment_id": 1,
+        }
+        assert "static_file_id" not in discovered.json() and "history_file_id" not in discovered.json()
         assert client.get(_PATH, headers=_HEADERS, params=params).status_code == 503
         assert (site / "history.sqlite3").read_bytes() == prior
         # Only the Host's explicit projection action commits, outside this GET.
@@ -156,6 +175,13 @@ def test_product_syslog_history_cold_pages_only_one_separately_approved_segment(
         active = True
         for update in ({"segment_id": 2}, {"settings_revision": "0" * 64}, {"evidence_file_id": "8" * 32}):
             stage({**payload, **update})
+            native.operations.clear()
+            discovered = client.get(
+                _SCOPE_PATH, headers=_HEADERS,
+                params={"site_id": "12", "requested_launch_id": _CURRENT},
+            )
+            assert discovered.status_code == 200
+            assert discovered.json() == {}
             native.operations.clear()
             assert client.get(_PATH, headers=_HEADERS, params=params).status_code == 403
             assert {name for op, name in native.operations if op == "open-read"} == {host._FILENAME}

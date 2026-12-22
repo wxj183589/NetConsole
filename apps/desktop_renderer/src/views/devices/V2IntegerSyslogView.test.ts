@@ -7,6 +7,7 @@ import { ApiRequestError } from '../../api/client'
 
 const mocks = vi.hoisted(() => ({
   getIntegerSyslogHistory: vi.fn(),
+  getIntegerSyslogHistoryScope: vi.fn(),
   getIntegerSyslogReadback: vi.fn(),
   getIntegerSyslogStatus: vi.fn(),
   reopenIntegerSyslog: vi.fn(),
@@ -15,6 +16,7 @@ const mocks = vi.hoisted(() => ({
 
 vi.mock('../../api/v2IntegerSyslog', () => ({
   getIntegerSyslogHistory: mocks.getIntegerSyslogHistory,
+  getIntegerSyslogHistoryScope: mocks.getIntegerSyslogHistoryScope,
   getIntegerSyslogReadback: mocks.getIntegerSyslogReadback,
   getIntegerSyslogStatus: mocks.getIntegerSyslogStatus,
   reopenIntegerSyslog: mocks.reopenIntegerSyslog,
@@ -33,6 +35,7 @@ const running = {
 
 afterEach(() => {
   mocks.getIntegerSyslogHistory.mockReset()
+  mocks.getIntegerSyslogHistoryScope.mockReset()
   mocks.getIntegerSyslogReadback.mockReset()
   mocks.getIntegerSyslogStatus.mockReset()
   mocks.reopenIntegerSyslog.mockReset()
@@ -109,9 +112,50 @@ describe('standalone V2 integer Syslog view', () => {
     await wrapper.get('section.history button').trigger('click')
     await flushPromises()
 
-    expect(mocks.getIntegerSyslogHistory).toHaveBeenCalledWith(siteId, launchId, expect.objectContaining({ captureLaunchId: 'b'.repeat(32) }), { limit: 32 })
+    expect(mocks.getIntegerSyslogHistory).toHaveBeenCalledWith(siteId, launchId, expect.objectContaining({ captureLaunchId: 'b'.repeat(32) }), {
+      limit: 32, signal: expect.any(AbortSignal),
+    })
     expect(wrapper.get('[data-testid="integer-syslog-history"]').text()).toContain('bounded')
     expect(wrapper.findAll('[data-testid="integer-syslog-readback"]')).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('discovers History scope after the status read and keeps collection approval separate', async () => {
+    mocks.getIntegerSyslogStatus.mockRejectedValue(new ApiRequestError('operator Syslog approval required', 403))
+    mocks.getIntegerSyslogHistoryScope.mockResolvedValue({
+      site_id: siteId, launch_id: launchId, capture_launch_id: 'b'.repeat(32),
+      run_id: '1', session_id: '2', raw_stream_id: '3', segment_id: '4',
+    })
+    mocks.getIntegerSyslogHistory.mockResolvedValue({
+      ...running, capture_launch_id: 'b'.repeat(32), run_id: '1', session_id: '2', raw_stream_id: '3', segment_id: '4',
+      items: [], has_more: false, next_cursor: null,
+    })
+    const wrapper = mount(V2IntegerSyslogView, { props: { expectedSiteId: siteId, expectedLaunchId: launchId } })
+    await flushPromises()
+
+    expect(mocks.getIntegerSyslogHistoryScope).toHaveBeenCalledWith(siteId, launchId, expect.any(AbortSignal))
+    await wrapper.get('section.history button').trigger('click')
+    await flushPromises()
+    expect(mocks.getIntegerSyslogHistory).toHaveBeenCalledWith(siteId, launchId, expect.objectContaining({
+      captureLaunchId: 'b'.repeat(32), runId: '1', sessionId: '2', rawStreamId: '3', segmentId: '4',
+    }), { limit: 32, signal: expect.any(AbortSignal) })
+    wrapper.unmount()
+  })
+
+  it('cancels a stale scope discovery when the site or launch changes', async () => {
+    mocks.getIntegerSyslogStatus.mockResolvedValue(running)
+    mocks.getIntegerSyslogReadback.mockResolvedValue({ ...running, readback: [], count: 0 })
+    let resolveScope!: (value: unknown) => void
+    const pendingScope = new Promise((resolve) => { resolveScope = resolve })
+    mocks.getIntegerSyslogHistoryScope.mockReturnValue(pendingScope)
+    const wrapper = mount(V2IntegerSyslogView, { props: { expectedSiteId: siteId, expectedLaunchId: launchId } })
+    await flushPromises()
+    const signal = mocks.getIntegerSyslogHistoryScope.mock.calls[0][2] as AbortSignal
+    await wrapper.setProps({ expectedSiteId: '42', expectedLaunchId: 'b'.repeat(32) })
+    expect(signal.aborted).toBe(true)
+    resolveScope({ site_id: siteId, launch_id: launchId, capture_launch_id: 'b'.repeat(32), run_id: '1', session_id: '2', raw_stream_id: '3', segment_id: '4' })
+    await flushPromises()
+    expect(wrapper.find('section.history button').exists()).toBe(false)
     wrapper.unmount()
   })
 })

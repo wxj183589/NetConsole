@@ -3,9 +3,9 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import { ApiRequestError, apiErrorDetail } from '../../api/client'
 import {
-  getIntegerSyslogHistory, getIntegerSyslogReadback, getIntegerSyslogStatus,
+  getIntegerSyslogHistory, getIntegerSyslogHistoryScope, getIntegerSyslogReadback, getIntegerSyslogStatus,
   reopenIntegerSyslog, stopIntegerSyslog,
-  type IntegerSyslogHistoryFact, type IntegerSyslogHistoryScope, type IntegerSyslogHistoryPage,
+  type IntegerSyslogHistoryFact, type IntegerSyslogHistoryScope, type IntegerSyslogHistoryScopeDiscovery, type IntegerSyslogHistoryPage,
   type IntegerSyslogReadback, type IntegerSyslogStatus,
 } from '../../api/v2IntegerSyslog'
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
@@ -27,6 +27,7 @@ const readback = ref<IntegerSyslogReadback>()
 const readbackState = ref<LoadState>('idle')
 const readbackError = ref('')
 const history = ref<IntegerSyslogHistoryFact[]>([])
+const historyScope = ref<IntegerSyslogHistoryScope>()
 const historyState = ref<LoadState>('idle')
 const historyError = ref('')
 const historyHasMore = ref(false)
@@ -34,11 +35,12 @@ const historyCursor = ref<IntegerWireId | null>(null)
 const action = ref<Action>('')
 let requestGeneration = 0
 let requestController: AbortController | undefined
+let historyRequestController: AbortController | undefined
 
 const authUnavailable = computed(() => statusState.value === 'unauthorized')
 const busy = computed(() => statusState.value === 'loading' || action.value !== '')
 const statusLabel = computed(() => status.value?.state || (authUnavailable.value ? '未授权' : '未读取'))
-const historyAvailable = computed(() => Boolean(props.approvedHistoryScope))
+const historyAvailable = computed(() => Boolean(historyScope.value))
 const historyActionLabel = computed(() => history.value.length ? '刷新已批准 History' : '读取已批准 History')
 
 const protocols = computed(() => [
@@ -106,6 +108,40 @@ function validateHistory(result: IntegerSyslogHistoryPage, scope: IntegerSyslogH
   return result
 }
 
+function discoverScope(result: IntegerSyslogHistoryScopeDiscovery): IntegerSyslogHistoryScope | undefined {
+  if (result.site_id === undefined || result.launch_id === undefined) return undefined
+  if (String(result.site_id) !== props.expectedSiteId || result.launch_id !== props.expectedLaunchId) {
+    throw new Error('Syslog History scope 与当前局点或 launch 不匹配，未启用历史')
+  }
+  const values = [result.capture_launch_id, result.run_id, result.session_id, result.raw_stream_id, result.segment_id]
+  if (values.every((value) => value === undefined)) return undefined
+  if (values.some((value) => value === undefined || (typeof value !== 'string' && typeof value !== 'number'))) {
+    throw new Error('Syslog History scope 不完整，未启用历史')
+  }
+  return {
+    captureLaunchId: result.capture_launch_id!,
+    runId: result.run_id!,
+    sessionId: result.session_id!,
+    rawStreamId: result.raw_stream_id!,
+    segmentId: result.segment_id!,
+  }
+}
+
+async function discoverHistoryScope(controller: AbortController, generation: number, siteId: string, launchId: string): Promise<void> {
+  if (props.approvedHistoryScope) {
+    historyScope.value = props.approvedHistoryScope
+    return
+  }
+  try {
+    const result = discoverScope(await getIntegerSyslogHistoryScope(siteId, launchId, controller.signal))
+    if (controller.signal.aborted || generation !== requestGeneration) return
+    historyScope.value = result
+  } catch {
+    if (controller.signal.aborted || generation !== requestGeneration) return
+    historyScope.value = undefined
+  }
+}
+
 async function loadReadback(controller: AbortController, generation: number, siteId: string, launchId: string): Promise<void> {
   readbackState.value = 'loading'
   readbackError.value = ''
@@ -138,16 +174,20 @@ async function load(): Promise<void> {
   readbackError.value = ''
   readbackState.value = 'idle'
   history.value = []
+  historyRequestController?.abort()
+  historyRequestController = undefined
+  historyScope.value = props.approvedHistoryScope
   historyError.value = ''
   historyState.value = historyAvailable.value ? 'idle' : 'unauthorized'
   historyHasMore.value = false
   historyCursor.value = null
+  let statusReady = false
   try {
     const result = requireScope(await getIntegerSyslogStatus(siteId, launchId, controller.signal))
     if (controller.signal.aborted || generation !== requestGeneration) return
     status.value = result
     statusState.value = 'ready'
-    await loadReadback(controller, generation, siteId, launchId)
+    statusReady = true
   } catch (cause) {
     if (controller.signal.aborted || generation !== requestGeneration) return
     status.value = undefined
@@ -158,6 +198,9 @@ async function load(): Promise<void> {
     readbackState.value = isUnauthorized(cause) ? 'unauthorized' : 'idle'
     readbackError.value = isUnauthorized(cause) ? 'Host 未批准 Syslog Readback，未显示日志数据。' : ''
   }
+  await discoverHistoryScope(controller, generation, siteId, launchId)
+  if (controller.signal.aborted || generation !== requestGeneration || !statusReady) return
+  await loadReadback(controller, generation, siteId, launchId)
 }
 
 async function control(nextAction: Exclude<Action, ''>): Promise<void> {
@@ -185,24 +228,30 @@ async function control(nextAction: Exclude<Action, ''>): Promise<void> {
 }
 
 async function loadHistory(afterSequence?: IntegerWireId): Promise<void> {
-  const scope = props.approvedHistoryScope
+  const scope = historyScope.value
   if (!scope) {
     historyState.value = 'unauthorized'
     historyError.value = '未提供 Host 单独签发的 Syslog History 范围，未读取历史。'
     return
   }
   const limit = 32
+  historyRequestController?.abort()
+  const controller = new AbortController()
+  historyRequestController = controller
+  const generation = requestGeneration
   historyState.value = 'loading'
   historyError.value = ''
   try {
     const page = validateHistory(await getIntegerSyslogHistory(props.expectedSiteId, props.expectedLaunchId, scope, {
-      afterSequence, limit,
+      afterSequence, limit, signal: controller.signal,
     }), scope, limit)
+    if (controller.signal.aborted || generation !== requestGeneration) return
     history.value = afterSequence === undefined ? page.items : [...history.value, ...page.items]
     historyHasMore.value = page.has_more
     historyCursor.value = page.next_cursor
     historyState.value = 'ready'
   } catch (cause) {
+    if (controller.signal.aborted || generation !== requestGeneration) return
     history.value = []
     historyHasMore.value = false
     historyCursor.value = null
@@ -210,6 +259,8 @@ async function loadHistory(afterSequence?: IntegerWireId): Promise<void> {
     historyError.value = isUnauthorized(cause)
       ? 'Host 未批准或已撤销 Syslog History，未显示历史数据。'
       : errorMessage(cause)
+  } finally {
+    if (historyRequestController === controller) historyRequestController = undefined
   }
 }
 
@@ -218,6 +269,7 @@ watch(() => [props.expectedSiteId, props.expectedLaunchId, props.approvedHistory
 onBeforeUnmount(() => {
   requestGeneration += 1
   requestController?.abort()
+  historyRequestController?.abort()
 })
 </script>
 

@@ -35,6 +35,16 @@ export interface IntegerSyslogHistoryScope {
   segmentId: IntegerWireId
 }
 
+export interface IntegerSyslogHistoryScopeDiscovery {
+  site_id?: IntegerWireId
+  launch_id?: string
+  capture_launch_id?: string
+  run_id?: IntegerWireId
+  session_id?: IntegerWireId
+  raw_stream_id?: IntegerWireId
+  segment_id?: IntegerWireId
+}
+
 export interface IntegerSyslogHistoryFact {
   sequence: IntegerWireId
   transport: string
@@ -98,6 +108,16 @@ export function stopIntegerSyslog(siteId: string, launchId: string, signal?: Abo
   return apiRequest<IntegerSyslogStatus>(
     `/api/v2/integer/syslog/stop?${scopedParams(siteId, launchId)}`,
     { method: 'POST', ...(signal ? { signal } : {}), coalesce: false },
+  )
+}
+
+export function getIntegerSyslogHistoryScope(
+  siteId: string, launchId: string, signal?: AbortSignal,
+): Promise<IntegerSyslogHistoryScopeDiscovery> {
+  const params = new URLSearchParams({ site_id: siteId, requested_launch_id: launchId })
+  return apiRequest<IntegerSyslogHistoryScopeDiscovery>(
+    `/api/v2/integer/syslog/history/scope?${params}`,
+    readOptions(signal),
   )
 }
 
