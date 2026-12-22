@@ -6,6 +6,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from netconsole.backend import v2_persistent_catalog as service
+from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
 from netconsole.repositories.v2_integer_foundation import initialize_integer_site, initialize_integer_site_from_snapshot
 
 
@@ -54,7 +55,7 @@ def test_persistent_service_static_export_is_read_only_and_no_clobber(synthetic_
         for path in site.root.rglob("*")
         if path.is_file()
     }
-    enrollment = object()
+    enrollment = TrustedV2CatalogEnrollment(site.root.parent, _SITE, "a" * 64)
 
     with service.open_v2_persistent_catalog(
         enrollment, session_token=_TOKEN, launch_id=_LAUNCH,
@@ -87,7 +88,7 @@ def test_static_http_bytes_import_into_a_separate_fresh_v2_site(synthetic_catalo
     source = synthetic_catalog_scope
     destination = source.root.with_name("round-trip")
     destination.mkdir()
-    with service.open_v2_persistent_catalog(object(), session_token=_TOKEN, launch_id=_LAUNCH) as app:
+    with service.open_v2_persistent_catalog(TrustedV2CatalogEnrollment(source.root.parent, _SITE, "a" * 64), session_token=_TOKEN, launch_id=_LAUNCH) as app:
         with TestClient(app) as client:
             response = client.get(
                 "/api/v2/integer/static-snapshot", params={"site_id": str(_SITE)}, headers=_HEADERS,
@@ -106,7 +107,7 @@ def test_static_http_export_roundtrips_collection_config_into_a_fresh_v2_site(sy
     source.set_syslog_settings(bind_address="127.0.0.1", port=6514, udp_enabled=False)
 
     with service.open_v2_persistent_catalog(
-        object(), session_token=_TOKEN, launch_id=_LAUNCH,
+        TrustedV2CatalogEnrollment(source.root.parent, _SITE, "a" * 64), session_token=_TOKEN, launch_id=_LAUNCH,
     ) as app, TestClient(app) as client:
         response = client.get(
             "/api/v2/integer/static-snapshot", params={"site_id": str(_SITE)}, headers=_HEADERS,
