@@ -75,3 +75,11 @@ flushes and verifies the received bytes and internally computed timed
 receipt under the held collector guard. A stop during capture leaves a
 verified receipt for separate projection and never writes Facts implicitly.
 A retry cannot overwrite an occupied or partially written pair.
+
+The authenticated integer Catalog can install a bounded current FIT-AP
+optical endpoint on its closed four-domain lease. The endpoint is scoped to
+the site and launch, requires explicit FIT-AP and address IDs, and pages by
+interface with at most 100 rows. It hides outdated AC/source-generation
+observations and preserves null optical readings as null. Static-only
+selection cannot read Dynamic; switch readings and the established
+twelve-column export are not supplied or altered by this route.

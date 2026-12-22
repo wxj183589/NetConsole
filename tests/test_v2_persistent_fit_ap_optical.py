@@ -155,3 +155,45 @@ def test_native_capture_returns_internal_witness_and_refuses_occupied_slot(nativ
         capture()
     assert calls == ["capture"]
     assert optical.publish_native_fit_ap_optical(result) == 1
+
+
+def test_authenticated_catalog_optics_filters_scope_and_stale_generation(native_optics):
+    from threading import Event
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
+    from netconsole.backend.v2_persistent_fit_ap_optical import install_persistent_fit_ap_optical_route
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+
+    site, prepare, _ = native_optics
+    approved = prepare(101)
+    assert optical.publish_native_fit_ap_optical(approved) == 1
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token="a"*32)
+    preferred = _ReadOnlySite(site.directory, site.site_id, Event())
+    launch_id = "b"*32
+    install_persistent_fit_ap_optical_route(app, preferred, launch_id)
+    path = "/api/v2/integer/catalog/fit-ap-optical"
+    request = approved.target.request
+    params = dict(
+        site_id=str(site.site_id), requested_launch_id=launch_id,
+        fit_ap_id=str(request.fit_ap_id), address_id=str(request.address_id), limit=1,
+    )
+    headers = {DESKTOP_SESSION_HEADER: "a"*32}
+    with TestClient(app) as client:
+        assert client.get(path, params=params).status_code == 401
+        assert client.get(path, params=params | {"site_id": "99"}, headers=headers).status_code == 409
+        assert client.get(path, params=params | {"requested_launch_id": "wrong"}, headers=headers).status_code == 409
+        response = client.get(path, params=params, headers=headers)
+        assert response.status_code == 200 and response.headers["Cache-Control"] == "no-store"
+        [item] = response.json()["items"]
+        assert (item["ac_id"], item["observed_at_ns"], item["rx_dbm"], item["tx_dbm"]) == (
+            request.ac_id, "101", -7.55, -6.09,
+        )
+        assert client.get(path, params=params | {"address_id": "999"}, headers=headers).status_code == 404
+        site.enroll_source_generation(request.target.source_id)
+        assert client.get(path, params=params, headers=headers).json()["items"] == []
+        preferred.closed.set()
+        assert client.get(path, params=params, headers=headers).status_code == 503

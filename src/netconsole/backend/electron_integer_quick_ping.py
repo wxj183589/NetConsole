@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Callable
 from contextlib import asynccontextmanager
 from sqlite3 import Error as SQLiteError
 from threading import Lock
@@ -40,12 +41,16 @@ _NO_STORE = {"Cache-Control": "no-store"}
 class IntegerQuickPingDesktopApplication:
     """Callable Desktop service over the formally approved Raw/Facts chain."""
 
-    def __init__(self, approval: TrustedQuickPingFactsApproval):
+    def __init__(
+        self, approval: TrustedQuickPingFactsApproval, *,
+        completion_writer: Callable[[PublishedQuickPingCompletion], bool] | None = None,
+    ):
         if runtime_mode() is not RuntimeMode.DESKTOP:
             raise ValueError("formal integer Quick Ping requires RuntimeMode.DESKTOP")
         if type(approval) is not TrustedQuickPingFactsApproval:
             raise ValueError("formal integer Quick Ping approval is required")
         self._approval = approval
+        self._completion_writer = completion_writer
         self._adapter = WindowsDesktopQuickPingAdapter(approval.start, approval.slots)
         self._run = None
 
@@ -64,6 +69,10 @@ class IntegerQuickPingDesktopApplication:
         return publish_verified_quick_ping_completion(
             self._approval, self._run, current_launch_id=self._approval.launch_id,
         )
+
+    def persist_completion(self, completion: PublishedQuickPingCompletion) -> bool:
+        """Publish only via the optional protected Host writer."""
+        return self._completion_writer(completion) if self._completion_writer is not None else False
 
     def readback(self):
         return read_published_quick_ping_facts(self._approval)

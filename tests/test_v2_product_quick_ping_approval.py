@@ -17,6 +17,7 @@ from netconsole.backend import v2_persistent_product_child as product
 from netconsole.backend import v2_persistent_quick_ping_history as history
 from netconsole.backend import v2_product_quick_ping_history_approve as issuer
 from netconsole.backend import v2_product_host_approval as owner
+from netconsole.backend import v2_product_quick_ping_completion as witness
 from netconsole.backend.v2_product_quick_ping_approval import (
     read_product_prior_quick_ping_history, read_product_quick_ping_approval,
 )
@@ -140,7 +141,7 @@ def test_actual_product_child_passes_only_protected_grant_to_catalog_owner(enrol
     [(catalog_enrollment, kwargs)] = created
     if available:
         assert kwargs["live_static_enrollment"].catalog == catalog_enrollment
-        monkeypatch.setattr(owner, "IntegerQuickPingDesktopApplication", lambda approval: approval)
+        monkeypatch.setattr(owner, "IntegerQuickPingDesktopApplication", lambda approval, **_: approval)
         factory = kwargs["quick_ping_application_factory"]
         assert factory().launch_id == _LAUNCH
         assert kwargs["quick_ping_history"].approval.launch_id == _LAUNCH
@@ -317,7 +318,8 @@ def test_successful_product_start_discloses_only_exact_approved_history_task_ids
     cls = owner.IntegerQuickPingDesktopApplication
     calls = []
 
-    def fake_native_init(self, approval):
+    def fake_native_init(self, approval, *, completion_writer):
+        self._completion_writer = completion_writer
         self._approval = approval if matching else replace(approval, launch_id="d" * 32)
 
     @contextmanager
@@ -327,6 +329,8 @@ def test_successful_product_start_discloses_only_exact_approved_history_task_ids
     monkeypatch.setattr(cls, "__init__", fake_native_init)
     completion = PublishedQuickPingCompletion(expected.start.approved_admission, _LAUNCH, "a" * 64, 3)
     monkeypatch.setattr(cls, "run_verified", lambda self: calls.append(self.approval) or completion)
+    persisted = []
+    monkeypatch.setattr(owner, "persist_product_quick_ping_completion", lambda *a, **_k: persisted.append(a[-1]) or True)
     confirmations = iter([drained, True])
     monkeypatch.setattr(cls, "release_after_confirmed_exit", lambda self: next(confirmations))
     monkeypatch.setattr(catalog, "open_pinned_live_static_catalog_scope", static_only)
@@ -344,12 +348,13 @@ def test_successful_product_start_discloses_only_exact_approved_history_task_ids
         assert result.status_code == 200 and calls == [expected]
         assert result.json()["task_id"] == 15 and result.json()["session_id"] == 16
         assert app.state.quick_ping_completion is completion
+        assert app.state.quick_ping_completion_witness == "PERSISTED" and persisted == [completion]
         assert completion.facts_sha256 not in result.text
     else:
         assert result.status_code == (503 if matching else 403)
         assert calls == ([expected] if matching else [])
         assert "task_id" not in result.json()
-        assert not hasattr(app.state, "quick_ping_completion")
+        assert not hasattr(app.state, "quick_ping_completion") and not persisted
 
 
 def test_protected_history_intent_is_not_dispatch_authority_and_is_reread(enrolled, monkeypatch):
@@ -570,3 +575,80 @@ def test_local_operator_issues_only_independently_confirmed_verified_history(enr
 
     with _hold_product_quick_ping_history_approval(f.selection, f.receipt, "4" * 32) as read_approval:
         assert read_approval.completed == approved
+
+
+
+@pytest.mark.parametrize("change", ["none", "absent", "occupied", "static", "launch", "slot", "readback"])
+def test_protected_completion_witness_never_overwrites_or_issues_read_grant(enrolled, monkeypatch, change):
+    f = enrolled
+    execution, live = read_product_quick_ping_approval(f.selection, f.receipt, _LAUNCH)
+    destination = "e" * 32
+    completion = PublishedQuickPingCompletion(execution.start.approved_admission, _LAUNCH, "a" * 64, 3)
+    intent = {key: value for key, value in f.fields.items() if key in witness._INTENT_FIELDS}
+    intent.update(kind=witness._INTENT_KIND, destination_file_id=destination, prior_launch_id=_LAUNCH,
+                  static_snapshot_sha256=f.receipt.static_snapshot_sha256)
+    if change == "static":
+        intent["static_file_id"] = "8" * 32
+    if change == "launch":
+        intent["prior_launch_id"] = "6" * 32
+    payloads = []
+    native_handle = SimpleNamespace(offset=0)
+
+    def open_checked(path, _stack, **kwargs):
+        assert path == f.selection.location.directory / witness._WITNESS_FILENAME
+        assert kwargs == dict(directory=False, read_control=True, raw_writer=True)
+        pinned_id = "9" * 32 if change == "slot" else destination
+        return native_handle, SimpleNamespace(volume=1, file_id=bytes.fromhex(pinned_id))
+
+    @contextmanager
+    def hold(_selection, _receipt, **keywords):
+        assert keywords == dict(filename=witness._INTENT_FILENAME, kind=witness._INTENT_KIND,
+                                fields=witness._INTENT_FIELDS)
+        if change == "absent":
+            raise FileNotFoundError
+        yield intent, SimpleNamespace(volume_id=_VOLUME, acl=SimpleNamespace(check=lambda *a, **k: None),
+                                      api=SimpleNamespace(
+                                          open_checked=open_checked,
+                                          snapshot_length=lambda _, limit: (len(payloads[0]) if payloads else
+                                                                             int(change == "occupied")),
+                                          rewind=lambda handle: setattr(handle, "offset", 0),
+                                          read_snapshot=lambda handle, length: (
+                                              b"partial" if change == "readback" else
+                                              payloads[0][handle.offset:handle.offset + length]
+                                          ),
+                                      ))
+
+    monkeypatch.setattr(witness, "_hold_product_grant", hold)
+    def write(handle, data):
+        assert handle is native_handle
+        payloads.append(data)
+        handle.offset = len(data)
+
+    monkeypatch.setattr(witness, "_write_marker_handle", write)
+
+    def persist():
+        return witness.persist_product_quick_ping_completion(
+            f.selection, f.receipt, execution, completion, static_file_id=live.approved_static_file_id,
+        )
+
+    if change == "absent":
+        assert not persist() and not payloads
+    elif change in {"occupied", "slot", "static", "launch"}:
+        with pytest.raises(PermissionError):
+            persist()
+        assert not payloads
+    elif change == "readback":
+        with pytest.raises(RuntimeError, match="unconfirmed"):
+            persist()
+        with pytest.raises(PermissionError):
+            persist()
+        assert len(payloads) == 1
+    else:
+        assert persist() is True
+        row = json.loads(payloads[0])
+        assert row.keys() == witness._HISTORY_FIELDS
+        assert row["kind"] == witness._WITNESS_KIND
+        assert row["prior_launch_id"] == _LAUNCH and row["expected_facts_sha256"] == "a" * 64
+        with pytest.raises(PermissionError):
+            persist()
+        assert len(payloads) == 1
