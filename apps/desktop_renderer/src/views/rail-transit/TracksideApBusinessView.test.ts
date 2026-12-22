@@ -3,7 +3,7 @@
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
-import { defineComponent, ref } from 'vue'
+import { defineComponent, onMounted, ref } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 import { ApiRequestError } from '../../api/client'
@@ -62,6 +62,8 @@ const platformMocks = vi.hoisted(() => ({
   writeClipboardText: vi.fn(),
   hostType: 'browser' as 'browser' | 'electron',
   runtimeBinding: undefined as { siteId: string; launchId: string } | undefined,
+  v2NativeCollectionScopes: [] as { operation: 'fit-ap' | 'switch-lldp' | 'switch-port-inventory' | 'ac-fit-ap-resources'; deviceId: string; addressId: string }[],
+  requestV2NativeCollection: vi.fn(),
 }))
 const confirmMocks = vi.hoisted(() => ({
   confirm: vi.fn(async () => true),
@@ -96,13 +98,18 @@ vi.mock('../../api/tasks', () => taskApi)
 vi.mock('../../api/siteStorage', () => siteApi)
 vi.mock('../../platform/runtime', () => ({
   downloadBackendResource: platformMocks.downloadBackendResource,
-  getRuntimeConfig: () => ({ hostType: platformMocks.hostType, integerPersistentReadOnly: platformMocks.runtimeBinding }),
+  getRuntimeConfig: () => ({
+    hostType: platformMocks.hostType,
+    integerPersistentReadOnly: platformMocks.runtimeBinding,
+    v2NativeCollectionScopes: platformMocks.v2NativeCollectionScopes,
+  }),
   onPlatformRuntimeStatusChanged: () => () => undefined,
   getPlatformAdapter: () => ({
     hostType: platformMocks.hostType,
     chooseSavePath: platformMocks.chooseSavePath,
     openExternalUrl: platformMocks.openExternalUrl,
     writeClipboardText: platformMocks.writeClipboardText,
+    requestV2NativeCollection: platformMocks.requestV2NativeCollection,
   }),
 }))
 vi.mock('../../components/feedback/useConfirm', () => ({
@@ -607,6 +614,8 @@ describe('TracksideApBusinessView mounted behavior', () => {
     })
     platformMocks.hostType = 'browser'
     platformMocks.runtimeBinding = undefined
+    platformMocks.v2NativeCollectionScopes = []
+    platformMocks.requestV2NativeCollection.mockReset()
     nativeApi.getTracksideApBusinessPage.mockReset()
     nativeApi.getTracksideApInventorySummary.mockReset()
     nativeApi.getTracksideApInventorySummary.mockImplementation(async (scope: { siteId: string; launchId: string }) => ({
@@ -822,12 +831,21 @@ describe('TracksideApBusinessView mounted behavior', () => {
       next_cursor: null, items: [{ interface: 'GE1/0/1', ac_id: 3, source_id: 4, generation_id: 1, observed_at_ns: '101', rx_dbm: 0, tx_dbm: null }] }
     nativeApi.getFitApOpticalPage.mockResolvedValueOnce(optical).mockResolvedValue({ ...optical, items: [{ ...optical.items[0], rx_dbm: -2.5 }] })
     nativeApi.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId, items: [], has_more: false })
+    platformMocks.v2NativeCollectionScopes = [{ operation: 'switch-lldp', deviceId: String(row.switch_device_id), addressId: String(row.switch_address_id) }]
+    platformMocks.requestV2NativeCollection.mockResolvedValue({ status: 'observed' })
+    const historyMounts: string[] = []
+    const HistoryStub = defineComponent({
+      props: { operation: String },
+      setup(props) { onMounted(() => historyMounts.push(props.operation || '')) },
+      template: '<section data-testid="trackside-history-stub">统一采集历史 / Raw · {{ operation }}</section>',
+    })
     platformMocks.hostType = 'electron'
     platformMocks.runtimeBinding = scope
     setSiteContextMode('v2-product')
     setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId })
     const wrapper = mount(TracksideApBusinessView, { global: { directives: { loading: () => undefined }, stubs: {
       ...ElementStubs, NcDataTable: NcDataTableStub, NcMultiValueFilter: NcMultiValueFilterStub,
+      V2CollectionHistoryPanel: HistoryStub,
       NcFloatingWindow: defineComponent({ props: { modelValue: Boolean, title: String }, template: '<div v-if="modelValue"><h2>{{ title }}</h2><slot /></div>' }),
     } } })
     await flushPromises()
@@ -868,6 +886,15 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(wrapper.text()).toContain('已验证本次观测为零邻居')
     expect(wrapper.text()).toContain('当前邻居观测已变化')
     expect(wrapper.text()).not.toContain(String(row.switch_device_id))
+    expect(historyMounts.filter((operation) => operation === 'SWITCH_LLDP')).toHaveLength(1)
+    await buttons(wrapper, '采集当前 LLDP')[0].trigger('click')
+    await flushPromises()
+    expect(platformMocks.requestV2NativeCollection).toHaveBeenCalledWith({
+      operation: 'switch-lldp', deviceId: String(row.switch_device_id), addressId: String(row.switch_address_id),
+    })
+    expect(nativeApi.getSwitchLldpPage).toHaveBeenCalledTimes(2)
+    expect(historyMounts.filter((operation) => operation === 'SWITCH_LLDP')).toHaveLength(2)
+    expect(wrapper.get('[data-testid="trackside-history-stub"]').text()).toContain('SWITCH_LLDP')
     const neighborDeviceId = '9007199254741010'
     const neighborAddressId = '9007199254741011'
     const rawNeighbors = [

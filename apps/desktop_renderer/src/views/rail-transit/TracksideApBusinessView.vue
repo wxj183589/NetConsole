@@ -277,6 +277,7 @@ const nativeLldpLoading = ref(false)
 const nativeLldpError = ref('')
 const nativeCollectionBusy = ref(false)
 const nativeCollectionError = ref('')
+const nativeLldpHistoryRevision = ref(0)
 const nativeHistorySiteId = computed(() => nativeScope.value?.siteId || '')
 const nativeHistoryLaunchId = computed(() => nativeScope.value?.launchId || '')
 const nativeLldpOpened = ref(false)
@@ -537,6 +538,7 @@ async function collectNativeSwitchLldp(): Promise<void> {
     if (result.status === 'observed') ElMessage.success('交换机 LLDP 已采集并发布到 V2 当前事实；原始数据已保存。')
     else if (result.status === 'raw_only') ElMessage.warning('交换机 LLDP 原始数据已保存，但当前事实尚未发布。')
     else throw new Error(result.status === 'unconfirmed' ? '采集结果尚未确认，请勿重复操作。' : '交换机 LLDP 采集失败，未发布当前事实。')
+    nativeLldpHistoryRevision.value += 1
     await loadNativeLldp()
   } catch (cause) {
     nativeCollectionError.value = cause instanceof Error ? cause.message : '交换机 LLDP 采集失败。'
@@ -2117,6 +2119,7 @@ onBeforeUnmount(() => {
         </template>
         <V2CollectionHistoryPanel
           v-if="nativeHistorySiteId && nativeDetailRow.switch_device_id != null && nativeDetailRow.switch_address_id != null"
+          :key="`trackside-switch-lldp-${nativeDetailRow.switch_device_id}-${nativeDetailRow.switch_address_id}-${nativeLldpHistoryRevision}`"
           :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="SWITCH_LLDP"
           :device-id="nativeDetailRow.switch_device_id" :address-id="nativeDetailRow.switch_address_id" />
         <el-alert v-if="nativeDetailError" :title="nativeDetailError" type="warning" :closable="false" />
