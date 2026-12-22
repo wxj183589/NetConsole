@@ -57,9 +57,20 @@ selected by a separate `product-quick-ping-history-approval.json` in the
 native protected operator control directory. Its distinct purpose, enrollment,
 original launch, task/session and committed Facts digest are checked; it
 does not grant collection. Removing the intent revokes subsequent reads.
-No native product command currently issues this independent history intent.
-The conditional route is tested with synthetic owner evidence, not an
-end-to-end Windows restart acceptance.
+A local Windows operator can run
+`python -m netconsole.backend.v2_product_quick_ping_history_approve --confirm-history`
+from the trusted source distribution. It requires a separately staged
+`product-quick-ping-history-issuance.json` in the protected operator directory
+and a pre-created, identified empty output slot. The issuance record carries
+the original owner-produced completion digest and the exact source, task,
+session, launch, and storage identity, plus the destination and a short
+authorization window. The command shows the scope, requires explicit local
+confirmation, verifies the completed Tasks/History against the persisted
+witness, then flushes and reads back only the read-only approval. It never
+reconstructs a witness from mutable database rows, creates a collection grant
+or overwrites a nonempty slot. There is no automatic durable witness staging
+from the product completion callback. The command and conditional route have
+synthetic authority coverage, not end-to-end Windows restart acceptance.
 
 ## Explicit operator preparation (Windows source distribution)
 
