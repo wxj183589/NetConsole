@@ -62,6 +62,32 @@ def install_persistent_switch_lldp_route(
             "address_id": encode_id(address), **page,
         }
 
+    @app.get("/api/v2/integer/catalog/switch-lldp/collect/status")
+    def collect_status(
+        request: Request, response: Response, site_id: str, requested_launch_id: str,
+        device_id: str, address_id: str,
+    ) -> dict:
+        response.headers.update(_NO_STORE)
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+        if site_id != str(site.site_id) or requested_launch_id != launch_id:
+            raise HTTPException(409, "persistent V2 switch LLDP scope changed", headers=_NO_STORE)
+        if sorted(key for key, _ in request.query_params.multi_items()) != [
+            "address_id", "device_id", "requested_launch_id", "site_id",
+        ]:
+            raise HTTPException(400, "switch LLDP accepts only exact scope", headers=_NO_STORE)
+        switch, address = _id(device_id), _id(address_id)
+        if not site.active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        available = (
+            owner is not None and (switch, address) == (owner.request.device_id, owner.request.address_id)
+            and owner.collection_available()
+        )
+        return {
+            "site_id": encode_id(site.site_id), "launch_id": launch_id, "device_id": encode_id(switch),
+            "address_id": encode_id(address), "collection_available": available,
+        }
+
     @app.post("/api/v2/integer/catalog/switch-lldp/collect")
     def collect_switch(
         request: Request, response: Response, site_id: str, requested_launch_id: str,
@@ -85,7 +111,10 @@ def install_persistent_switch_lldp_route(
         if not site.active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
         try:
-            return {"site_id": encode_id(site.site_id), "launch_id": launch_id, **owner.run()}
+            return {
+                "site_id": encode_id(site.site_id), "launch_id": launch_id, "device_id": encode_id(switch),
+                "address_id": encode_id(address), **owner.run(),
+            }
         except PermissionError:
             raise HTTPException(403, "operator switch LLDP approval unavailable", headers=_NO_STORE) from None
         except (OSError, sqlite3.DatabaseError, ValueError, RuntimeError):

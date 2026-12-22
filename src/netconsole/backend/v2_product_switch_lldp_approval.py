@@ -145,8 +145,38 @@ class ProductSwitchLldpOwner:
         finally:
             self._lock.release()
 
+    @staticmethod
+    def _proof_name(grant):
+        return f"switch-lldp-{grant.slot.request.site_id}-{grant.slot.session_id}-consumed.proof"
+
+    def collection_available(self) -> bool:
+        """Read-only hint for the already bound owner, never an authorization."""
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            if self._used or self._stop.is_set():
+                return False
+            with (
+                _hold_native_grant(self._selection, self._receipt, self._grant.launch) as grant,
+                _protected_profile(self._grant.location.directory) as evidence,
+                ExitStack() as held,
+            ):
+                if grant != self._grant or (evidence.volume_id, evidence.file_id) != (
+                    grant.location.volume_id, grant.location.file_id,
+                ):
+                    return False
+                try:
+                    _pin_raw_object(evidence, grant.location.directory / self._proof_name(grant), held)
+                except FileNotFoundError:
+                    return not self._stop.is_set()
+                return False
+        except (OSError, ValueError, RuntimeError, TypeError):
+            return False
+        finally:
+            self._lock.release()
+
     def _claim(self, grant, profile):
-        name = f"switch-lldp-{grant.slot.request.site_id}-{grant.slot.session_id}-consumed.proof"
+        name = self._proof_name(grant)
         body = _wire({
             "kind": "netconsole-v2-product-switch-lldp-consumed-proof", "schema": 1,
             "site_id": str(grant.slot.request.site_id), "launch_id": grant.launch,
