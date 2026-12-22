@@ -55,8 +55,8 @@ def import_approved_static_snapshot(
             raise ValueError("Static import file crossed the approved volume")
         raw = source.api.read_snapshot(handle, source.api.snapshot_length(handle, MAX_SNAPSHOT_BYTES))
     snapshot = preflight_static_snapshot(raw, expected_site_id=approval.candidate.site_id_int)
-    if not snapshot.records.get("site_profile") or "syslog_settings" in snapshot.records:
-        raise ValueError("initial import requires a schema 3 Static Snapshot")
+    if not snapshot.records.get("site_profile"):
+        raise ValueError("initial import requires a schema 3 or 4 Static Snapshot")
     # A2 checks the independent digest, the actual DATA identity, both site
     # IDs and the primary READY receipt, then publishes only to an absent site.
     return IntegerPersistentAddSiteOperator(data_root, approval, raw).construct()
