@@ -13,7 +13,13 @@ def test_windows_package_script_reuses_the_formal_release_entry() -> None:
     assert script_path.read_bytes().startswith(b"\xef\xbb\xbf")
     assert 'Resolve-NativeCommand "git.exe"' in script
     assert 'Resolve-NativeCommand "node.exe"' in script
-    assert 'Resolve-NativeCommand "pnpm.cmd"' in script
+    assert "function Resolve-PnpmCommand {" in script
+    assert 'Get-Command "pnpm.cmd" -CommandType Application' in script
+    assert '$env:PATH = "$shimRoot$([System.IO.Path]::PathSeparator)$env:PATH"' in script
+    assert 'Join-Path $nodeDirectory "corepack.cmd"' in script
+    assert 'Get-Command "corepack.cmd" -CommandType Application' in script
+    assert 'pnpm@$script:CorepackPnpmVersion %*' in script
+    assert '未找到 pnpm.cmd，且当前 Node.js 未提供 corepack.cmd。' in script
     assert '".venv\\Scripts\\python.exe"' in script
     assert '@("status", "--porcelain", "--untracked-files=all")' in script
     assert '@("rev-parse", "@{upstream}")' in script
