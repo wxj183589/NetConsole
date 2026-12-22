@@ -122,7 +122,7 @@ describe('QuickPingPage', () => {
       .mockResolvedValue(nativeDetail(12, 'AC-2'))
     const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: false } })
     await flushPromises()
-    const vm = wrapper.vm as unknown as { loadNativeDevice: (id: string) => Promise<void>; nativeDevice: { device: { device_id: number } } }
+    const vm = wrapper.vm as unknown as { loadNativeDevice: (id: string) => Promise<void>; nativeDevice: { device: { device_id: number; name: string } } }
     await vm.loadNativeDevice('12')
     resolveFirst(nativeDetail(11, 'late AC-1'))
     await flushPromises()
