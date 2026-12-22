@@ -480,6 +480,16 @@ def test_local_operator_issues_only_independently_confirmed_verified_history(enr
             return json.dumps(intent, sort_keys=True, separators=(",", ":")).encode()
         return grant
 
+    def rewind(handle):
+        assert handle == "grant" and events[-1] == "publish"
+        assert "release-writer" not in events and "release-intent" not in events
+        events.append("rewind")
+
+    def read(handle, count):
+        if handle == "grant" and "writer" in events and "release-writer" not in events:
+            assert events[-1] == "rewind"
+        return snapshot(handle)[:count]
+
     @contextmanager
     def pinned(directory):
         assert directory == f.selection.location.directory
@@ -504,7 +514,7 @@ def test_local_operator_issues_only_independently_confirmed_verified_history(enr
         yield SimpleNamespace(
             volume_id=_VOLUME, file_id=f.selection.location.file_id,
             api=SimpleNamespace(open_checked=opened, snapshot_length=lambda h, _limit: len(snapshot(h)),
-                                read_snapshot=lambda h, count: snapshot(h)[:count]),
+                                read_snapshot=read, rewind=rewind),
             acl=SimpleNamespace(check=lambda handle, protected: events.append(("acl", handle, protected))),
         )
 
@@ -548,12 +558,12 @@ def test_local_operator_issues_only_independently_confirmed_verified_history(enr
             assert events.count("publish") == 1 and len(grant) == 5
             with pytest.raises(PermissionError):
                 issuer.approve_fixed_product_quick_ping_history(f.operator, confirm=confirm)
-            assert events.count("publish") == 1 and len(grant) == 5
+            assert events.count("publish") == 1 and len(grant) == 5 and "rewind" not in events
         else:
             assert "publish" not in events and grant == (b"older grant" if fault == "existing" else b"")
         return
     approved = issuer.approve_fixed_product_quick_ping_history(f.operator, confirm=confirm)
-    assert events.index("confirm") < events.index("verify") < events.index("publish") < events.index("release-writer")
+    assert events.index("confirm") < events.index("verify") < events.index("publish") < events.index("rewind") < events.index("release-writer")
     assert json.loads(grant).keys() == issuer._HISTORY_FIELDS
     assert b"destination_file_id" not in grant and b"expires_at_unix" not in grant
     from netconsole.backend.v2_product_quick_ping_approval import _hold_product_quick_ping_history_approval

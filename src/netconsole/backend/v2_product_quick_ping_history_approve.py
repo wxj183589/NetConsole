@@ -83,6 +83,7 @@ def approve_fixed_product_quick_ping_history(
         # The native read handle excludes this exclusive writer. Preserve any
         # ambiguous/partial value on error and never retry or overwrite it.
         _write_marker_handle(handle, data)
+        control.api.rewind(handle)
         if control.api.read_snapshot(handle, control.api.snapshot_length(handle, len(data))) != data:
             raise RuntimeError("Quick Ping History grant readback is unconfirmed")
         return approval
