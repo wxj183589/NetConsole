@@ -109,3 +109,9 @@ observation invalidates the old continuation. Verified zero is an observed
 empty result with its own timestamp; absent has no observation timestamp.
 An unavailable store fails explicitly. A parse failure remains a producer
 error and cannot overwrite or masquerade as verified zero.
+
+A device detail can embed the standalone `V2SwitchLldpPanel` for an active
+switch. Only the selected management address is queried. The panel cancels
+stale site/launch/device/address requests, preserves receipt-bound paging
+and displays verified zero with exact time separately from absent and
+unavailable. Only reported neighbor attributes are displayed.

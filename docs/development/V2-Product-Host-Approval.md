@@ -149,3 +149,26 @@ owner-only control files, the real native reader/writer, and synthetic DATA
 callbacks. The named TEST-role rejection also runs without this opt-in path.
 This is control-boundary validation only, not evidence of a real issuer,
 collector, operational data root, or product acceptance.
+
+## Prior-run Syslog History read authority
+
+Only trusted local Host provisioning may stage the fixed
+`catalog-control/product-syslog-history-approval.json` under the protected
+primary Catalog selection. Its kind is
+`netconsole-v2-product-syslog-history-approval`, schema 1. The record must be
+authorized independently of collection and of the existence of Raw/Facts.
+It names the original capture launch, run/session/Raw-stream/segment, exact
+first sequence and count (1–64), settings revision, enrolled site root and
+Static snapshot, independent guard/Raw/Static/History file identities, and
+the volume/file identity of the fixed `catalog-control/syslog-evidence`
+profile. It cannot supply a path. Scope IDs use the canonical integer wire
+encoding; the base grant site ID follows the protected Catalog grant format.
+
+`bind_product_syslog_history(selection, receipt, current_launch_id)` returns
+a typed read-only reader or no authority. It does not read the active
+collection grant. Removing or changing the read record refuses subsequent
+queries on a bound listener. The authenticated product route requires the
+current Catalog launch and exact original scope; each page verifies one
+bounded closed Raw segment and its existing History Facts. It does not
+publish Facts, scan the run or start a listener. This reader is not an
+operator command for creating a production grant.
