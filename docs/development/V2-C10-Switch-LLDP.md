@@ -44,3 +44,10 @@ response bytes before re-reading and parsing them, then emits only positive,
 interface-scoped optical observations. Readback, scope or parse failures
 remain visible and never clear previous facts. This does not provision these
 capabilities or establish a production network or storage caller.
+
+The optical caller requires a host resource sample and an explicit stop signal.
+If stopped before capture, it opens no transport. Once response bytes arrive,
+it completes Raw persistence and verification even after a stop. If stopped
+or analysis is under resource pressure, it returns the verified Raw receipt
+in the deferred outcome and publishes no new facts. The existing exclusive
+site lease does not authorize parallel same-site captures.

@@ -6,12 +6,14 @@ from dataclasses import dataclass
 from hashlib import sha256
 from ipaddress import ip_address
 import re
+from threading import Event
 
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
     ApprovedV2CollectorReservation, _reserve_persistent_v2_collector,
 )
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
+from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample, decide_pressure
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.parsers.h3c.ac.fit_ap_optical_parser import parse_fit_ap_transceiver_diagnosis_snapshots
 from netconsole.repositories.v2_persistent_fit_ap_target import IntegerFitApRequest, _read_current_fit_ap_address
@@ -101,7 +103,18 @@ class TrustedFitApOpticalPort:
             raise ValueError("FIT-AP optical requires explicitly approved capture and storage ports")
 
 
-def run_persistent_fit_ap_optical(port: TrustedFitApOpticalPort, *, sequence: int) -> int:
+class FitApOpticalDeferred(RuntimeError):
+    """Capture drained to verified Raw but no new Facts were started."""
+
+    def __init__(self, receipt: FitApOpticalRawReceipt) -> None:
+        super().__init__("FIT-AP optical analysis deferred after verified Raw")
+        self.receipt = receipt
+
+
+def run_persistent_fit_ap_optical(
+    port: TrustedFitApOpticalPort, *, sequence: int,
+    budget: ResourceBudget, sample: Callable[[], ResourceSample], stop: Event,
+) -> int:
     """Collect and publish positive optical evidence while the Static guard is held.
 
     The host must own the collector and native durable port independently; this
@@ -111,7 +124,17 @@ def run_persistent_fit_ap_optical(port: TrustedFitApOpticalPort, *, sequence: in
     if type(port) is not TrustedFitApOpticalPort:
         raise PermissionError("FIT-AP optical requires trusted host ports")
     require_id(sequence)
+    if type(budget) is not ResourceBudget or type(stop) is not Event or not callable(sample):
+        raise ValueError("FIT-AP optical requires host resource evidence and stop signal")
+    if stop.is_set():
+        raise InterruptedError("FIT-AP optical cancelled before capture")
     with hold_persistent_fit_ap_target(port.approval) as target:
+        if stop.is_set():
+            raise InterruptedError("FIT-AP optical cancelled before capture")
+        if not decide_pressure(sample(), budget).may_start_capture:
+            raise RuntimeError("FIT-AP optical capture held by resource budget")
+        if stop.is_set():
+            raise InterruptedError("FIT-AP optical cancelled before capture")
         capture = FitApOpticalCapture(target, port.session_id, sequence)
         payload = port.collect(port.approval.approved_address)
         if type(payload) is not bytes or not 1 <= len(payload) <= 4 * 1024 * 1024:
@@ -127,6 +150,8 @@ def run_persistent_fit_ap_optical(port: TrustedFitApOpticalPort, *, sequence: in
         readback = port.read_verified(receipt)
         if type(readback) is not bytes or readback != payload:
             raise ValueError("FIT-AP optical Raw readback differs from scoped capture")
+        if stop.is_set() or not decide_pressure(sample(), budget).may_start_analysis:
+            raise FitApOpticalDeferred(receipt)
         output = readback.decode("utf-8", errors="strict")
         if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|--\s*more\s*--", output, re.IGNORECASE):
             raise ValueError("FIT-AP optical response contains controls or incomplete paging")
@@ -142,5 +167,7 @@ def run_persistent_fit_ap_optical(port: TrustedFitApOpticalPort, *, sequence: in
             )
         ):
             raise ValueError("FIT-AP optical response contains no positive evidence")
+        if stop.is_set():
+            raise FitApOpticalDeferred(receipt)
         port.publish(receipt, rows)
         return len(rows)
