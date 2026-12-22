@@ -10,6 +10,7 @@ import {
   markSiteContextRollback,
   markSiteContextSwitching,
   refreshSiteContext,
+  siteContextMode,
   siteContextState,
 } from '../stores/siteContext'
 import { useWorkspaceStore } from '../stores/workspace'
@@ -49,10 +50,15 @@ const siteName = computed(() => {
   return loadState.value === 'switching' ? `${name}（切换中…）` : name
 })
 async function loadCurrentSite(): Promise<void> {
+  if (siteContextMode.value === 'v2-product') return
   await refreshSiteContext().catch(() => undefined)
 }
 
 async function openSiteStorage(): Promise<void> {
+  if (siteContextMode.value === 'v2-product') {
+    ElMessage.info('V2 局点由窗口菜单管理，请从“局点”菜单切换。')
+    return
+  }
   try {
     const settingsRoute = router.getRoutes().find((record) => record.meta.navigationId === 'site-storage')
     if (!settingsRoute?.name) throw new Error('system settings route is unavailable')
@@ -97,7 +103,7 @@ onBeforeUnmount(() => {
     :class="{ 'is-error': loadState === 'error', 'is-switching': loadState === 'switching' }"
     type="button"
     :title="siteName"
-    :aria-label="`${siteName}，进入局点与数据管理`"
+    :aria-label="siteContextMode === 'v2-product' ? `${siteName}，使用窗口菜单切换局点` : `${siteName}，进入局点与数据管理`"
     data-testid="current-site-indicator"
     @click="openSiteStorage"
   >

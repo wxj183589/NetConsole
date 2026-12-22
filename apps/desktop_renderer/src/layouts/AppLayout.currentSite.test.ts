@@ -18,7 +18,7 @@ describe('App layout current site entry', () => {
   })
 
   it('checks the active database automatically when the backend and site are ready', () => {
-    expect(status).toContain('if (props.backendOnline) void checkDatabaseStatus()')
+    expect(status).toContain('if (props.backendOnline && !props.v2Product) void checkDatabaseStatus()')
     expect(status).toContain('{ immediate: true }')
   })
 
