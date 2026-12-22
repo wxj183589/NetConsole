@@ -1,10 +1,12 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { resolve } from 'node:path'
 import { test } from 'node:test'
 import {
   confirmCatalogReadiness,
   dispatchCatalogDesktopEntry,
+  launchApprovedCatalog,
   selectCatalogDesktopEntry,
   validateCatalogApproval,
 } from './persistent-catalog-launch.mjs'
@@ -83,4 +85,19 @@ test('persistent renderer preload has no approval-minting channel', () => {
   assert.match(preload, /getRuntimeConfig/)
   assert.doesNotMatch(preload, /approval|quick.?ping|syslog/i)
   assert.doesNotMatch(preload, /ipcRenderer\.(send|sendSync)/)
+})
+
+
+test('product child cannot be launched with a direct receipt or a caller-named module', async () => {
+  const direct = {
+    controlDirectory: resolve('synthetic-catalog-control'), controlVolumeId: '0123456789abcdef',
+    controlFileId: 'a'.repeat(32), siteId: '1',
+    pythonExecutable: resolve('synthetic-python.exe'), backendSourceRoot: resolve('synthetic-src'),
+  }
+  await assert.rejects(launchApprovedCatalog(direct, { surface: 'product' }), /launch surface/)
+  const fixed = {
+    operatorDirectory: resolve('NetConsole-V2-Operator'),
+    pythonExecutable: direct.pythonExecutable, backendSourceRoot: direct.backendSourceRoot,
+  }
+  await assert.rejects(launchApprovedCatalog(fixed, { surface: 'arbitrary.module' }), /launch surface/)
 })

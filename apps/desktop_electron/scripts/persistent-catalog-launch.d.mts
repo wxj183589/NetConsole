@@ -38,4 +38,4 @@ export function dispatchCatalogDesktopEntry<T>(argv: readonly string[], packaged
   legacy: () => T; catalog: () => T; product: () => T; blocked: () => T
 }): T
 
-export function launchApprovedCatalog(approved: ApprovedCatalogActivation, options?: { requestedSiteId?: string; timeoutMs?: number }): Promise<OwnedPersistentCatalog>
+export function launchApprovedCatalog(approved: ApprovedCatalogActivation, options?: { requestedSiteId?: string; timeoutMs?: number; surface?: 'catalog' | 'product' }): Promise<OwnedPersistentCatalog>

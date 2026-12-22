@@ -100,10 +100,13 @@ export async function confirmCatalogReadiness({ port, token, launchId, siteId, s
   return baseUrl
 }
 
-export async function launchApprovedCatalog(approved, { timeoutMs = 6000, requestedSiteId } = {}) {
+export async function launchApprovedCatalog(approved, { timeoutMs = 6000, requestedSiteId, surface = 'catalog' } = {}) {
   const validated = validateCatalogApproval(approved)
   const { pythonExecutable, backendSourceRoot } = validated
   const fixedSelection = Object.prototype.hasOwnProperty.call(validated, 'operatorDirectory')
+  if ((surface !== 'catalog' && surface !== 'product') || (surface === 'product' && !fixedSelection)) {
+    throw new Error('Unapproved Catalog launch surface')
+  }
   if (requestedSiteId !== undefined && (!fixedSelection || !canonicalSite(requestedSiteId))) {
     throw new Error('Unapproved Catalog selection key')
   }
@@ -125,7 +128,10 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   // Only the installed native Python receives approved paths, via inherited
   // stdin. No repository/data selector, user profile or credential env reaches it.
   const env = Object.fromEntries(Object.entries(process.env).filter(([key]) => /^SYSTEMROOT$|^WINDIR$/iu.test(key)))
-  const child = spawn(pythonExecutable, ['-B', '-m', 'netconsole.backend.v2_persistent_catalog_child'], {
+  const module = surface === 'product'
+    ? 'netconsole.backend.v2_persistent_product_child'
+    : 'netconsole.backend.v2_persistent_catalog_child'
+  const child = spawn(pythonExecutable, ['-B', '-m', module], {
     cwd: backendSourceRoot, env, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
   })
   let closedEvent = false

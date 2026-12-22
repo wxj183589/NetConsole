@@ -20,6 +20,7 @@ from netconsole.application.rail_transit.v2_static_catalog_publish import (
     open_static_export_destination, publish_static_catalog_export,
 )
 from netconsole.backend.v2_persistent_catalog import open_v2_persistent_catalog
+from netconsole.backend.v2_product_host_approval import ProductSyslogApprovalProvider
 from netconsole.core.test_storage import safe_path
 from netconsole.core.v2_integer_identity import decode_id
 from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
@@ -133,6 +134,7 @@ def _import_command(message, *, approval, site_id, launch_id, apply, output):
 def serve_from_parent(
     control: TextIO, output: TextIO, *, app_owner=open_v2_persistent_catalog,
     host_approval_supplier: TrustedCatalogHostApprovalSupplier | None = None,
+    product_approval_provider: ProductSyslogApprovalProvider | None = None,
 ) -> int:
     """Read private parent input; never select an enrollment through argv or env."""
     failed = "startup-blocked"
@@ -149,6 +151,11 @@ def serve_from_parent(
             raise TypeError("invalid Host approval supplier")
         if host_approval_supplier is not None and not is_fixed:
             raise ValueError("Host approval requires the protected operator selection handoff")
+        if product_approval_provider is not None and (
+            not is_fixed or host_approval_supplier is not None
+            or type(product_approval_provider) is not ProductSyslogApprovalProvider
+        ):
+            raise ValueError("Product approval requires a distinct fixed operator handoff")
         site_choices: list[str] = []
         if is_fixed:
             operator = _path(request["operator_directory"])
@@ -200,6 +207,8 @@ def serve_from_parent(
         host_approval: CatalogHostApproval | None = None
         if host_approval_supplier is not None and site_id == selection.site_id:
             host_approval = host_approval_supplier.supply(selection)
+        if product_approval_provider is not None and site_id == selection.site_id:
+            host_approval = product_approval_provider.bind(selection, receipt, request["launch_id"])
         with ExitStack() as held:
             owner_kwargs = {"session_token": request["session_token"], "launch_id": request["launch_id"]}
             if host_approval is not None:

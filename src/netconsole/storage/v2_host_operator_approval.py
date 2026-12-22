@@ -4,16 +4,21 @@ The Catalog selection proves which protected operator control profile is active;
 it does not contain enough information to reconstruct a collector approval. A
 trusted Desktop host must therefore construct the typed application factories
 first and bind them to the exact selection it read. This module accepts no path,
-environment value, renderer payload, or serialized collector settings.
+environment value, renderer payload, or serialized collector settings. The
+product-only grant reader below accepts a revision witness, never settings.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import ExitStack
 from dataclasses import dataclass
+import json
 from typing import Any
 
-from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogSelection
+from netconsole.storage.v2_catalog_operator_receipt import (
+    ApprovedCatalogReceipt, ApprovedCatalogSelection, _hex, _protected_profile,
+)
 
 
 ApplicationFactory = Callable[[], Any]
@@ -64,6 +69,51 @@ class TrustedCatalogHostApprovalSupplier:
         if type(selection) is not ApprovedCatalogSelection or selection != self._selection:
             raise PermissionError("Host approval is bound to a different Catalog selection")
         return self._approval
+
+
+
+_SYSLOG_GRANT_FIELDS = {
+    "kind", "schema", "site_id", "root_volume_id", "root_file_id", "ready_marker_sha256",
+    "settings_revision",
+}
+_MAX_SYSLOG_GRANT = 4096
+
+
+def _read_product_syslog_revision(
+    selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt,
+) -> str:
+    if (
+        type(selection) is not ApprovedCatalogSelection or type(receipt) is not ApprovedCatalogReceipt
+        or selection.additive or receipt.primary_site_id is not None or selection.site_id != receipt.site_id
+    ):
+        raise PermissionError("product Syslog grant requires the fixed primary selection")
+    location = selection.location
+    with _protected_profile(location.directory) as control, ExitStack() as held:
+        if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
+            raise PermissionError("product Syslog grant authority identity changed")
+        handle, identity = control.api.open_checked(
+            location.directory / "product-syslog-approval.json", held,
+            directory=False, read_control=True, snapshot_reader=True,
+        )
+        control.acl.check(handle, protected=False)
+        if f"{int(identity.volume):016x}" != control.volume_id:
+            raise PermissionError("product Syslog grant crossed its approved volume")
+        raw = control.api.read_snapshot(handle, control.api.snapshot_length(handle, _MAX_SYSLOG_GRANT))
+    if not 1 <= len(raw) <= _MAX_SYSLOG_GRANT:
+        raise ValueError("invalid product Syslog grant length")
+    record = json.loads(raw.decode("utf-8"))
+    if (
+        type(record) is not dict or record.keys() != _SYSLOG_GRANT_FIELDS
+        or json.dumps(record, sort_keys=True, separators=(",", ":")).encode("utf-8") != raw
+        or record["kind"] != "netconsole-v2-product-syslog-approval"
+        or type(record["schema"]) is not int or record["schema"] != 1
+        or record["site_id"] != str(receipt.site_id)
+        or record["root_volume_id"] != receipt.root_volume_id or record["root_file_id"] != receipt.root_file_id
+        or record["ready_marker_sha256"] != receipt.ready_marker_sha256
+        or not _hex(record["settings_revision"], 64)
+    ):
+        raise ValueError("invalid product Syslog grant")
+    return record["settings_revision"]
 
 
 __all__ = ["CatalogHostApproval", "TrustedCatalogHostApprovalSupplier"]

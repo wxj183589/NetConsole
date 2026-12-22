@@ -1,0 +1,221 @@
+"""Product-only Syslog owner binding; fake native handles, no listening sockets."""
+
+from contextlib import contextmanager
+from dataclasses import replace
+from io import StringIO
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from netconsole.application.rail_transit.v2_integer_syslog_desktop import (
+    TrustedIntegerSyslogDesktopApproval, syslog_listener_revision,
+)
+from netconsole.backend import v2_persistent_catalog_child as child
+from netconsole.backend import v2_product_host_approval as provider
+from netconsole.backend.v2_persistent_product_child import serve_product_from_parent
+from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
+from netconsole.storage import v2_host_operator_approval as storage
+from netconsole.storage.v2_catalog_operator_receipt import (
+    ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation,
+)
+
+_SITE = 9007199254740993
+_VOLUME = "0" * 15 + "1"
+_LAUNCH = "b" * 32
+_CONFIG = SyslogListenerConfig()
+_REVISION = syslog_listener_revision(_SITE, _CONFIG)
+
+
+@pytest.fixture()
+def approval_fixture(monkeypatch):
+    root = Path.cwd()
+    operator = root / "NetConsole-V2-Operator"
+    location = TrustedCatalogReceiptLocation(operator / "catalog-control", _VOLUME, "c" * 32)
+    selection = ApprovedCatalogSelection(location, _SITE)
+    receipt = ApprovedCatalogReceipt(root / "synthetic-data", _VOLUME, "d" * 32, _SITE, 3, "e" * 64, "f" * 64)
+    fields = {
+        "kind": "netconsole-v2-product-syslog-approval", "schema": 1, "site_id": str(_SITE),
+        "root_volume_id": _VOLUME, "root_file_id": receipt.root_file_id,
+        "ready_marker_sha256": receipt.ready_marker_sha256, "settings_revision": _REVISION,
+    }
+    native = SimpleNamespace(file_id=location.file_id, volume=1, unavailable=False, suffix=b"", prefix=b"", calls=[])
+    handle = object()
+
+    def open_checked(path, _held, **kwargs):
+        native.calls.append("open")
+        assert path == location.directory / "product-syslog-approval.json"
+        assert kwargs == {"directory": False, "read_control": True, "snapshot_reader": True}
+        if native.unavailable:
+            raise FileNotFoundError
+        return handle, SimpleNamespace(volume=native.volume)
+
+    def check(candidate, **kwargs):
+        native.calls.append("acl")
+        assert candidate is handle and kwargs == {"protected": False}
+
+    def snapshot(candidate, limit):
+        native.calls.append("length")
+        assert candidate is handle and limit == 4096
+        return len(raw())
+
+    def raw():
+        canonical = json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()
+        return (native.prefix + canonical[1:] if native.prefix else canonical) + native.suffix
+
+    def read(candidate, length):
+        native.calls.append("read")
+        assert candidate is handle and length == len(raw())
+        return raw()
+
+    @contextmanager
+    def protected(path):
+        assert path == location.directory
+        yield SimpleNamespace(
+            volume_id=location.volume_id, file_id=native.file_id,
+            api=SimpleNamespace(open_checked=open_checked, snapshot_length=snapshot, read_snapshot=read),
+            acl=SimpleNamespace(check=check),
+        )
+
+    monkeypatch.setattr(storage, "_protected_profile", protected)
+    monkeypatch.setattr(child, "read_fixed_catalog_selection", lambda _path: selection)
+    monkeypatch.setattr(child, "read_approved_catalog_receipt", lambda *_a, **_k: receipt)
+    monkeypatch.setattr(child, "read_fixed_catalog_roster", lambda *_a: {})
+    return SimpleNamespace(selection=selection, receipt=receipt, operator=operator, fields=fields, native=native)
+
+
+def test_protected_product_grant_is_bounded_and_identity_checked(approval_fixture):
+    f = approval_fixture
+    assert storage._read_product_syslog_revision(f.selection, f.receipt) == _REVISION
+    assert f.native.calls == ["open", "acl", "length", "read"]
+    f.native.file_id = "0" * 32
+    with pytest.raises(PermissionError):
+        storage._read_product_syslog_revision(f.selection, f.receipt)
+    assert f.native.calls == ["open", "acl", "length", "read"]
+
+
+@pytest.mark.parametrize("field,value", [
+    ("site_id", "7"), ("site_id", _SITE), ("schema", True), ("ready_marker_sha256", "0" * 64),
+    ("root_volume_id", "2" * 16), ("root_file_id", "3" * 32), ("settings_revision", "G" * 64),
+    ("listener", {"address": "0.0.0.0"}), ("path", "arbitrary"),
+])
+def test_product_grant_rejects_changed_scope_or_arbitrary_runtime_arguments(approval_fixture, field, value):
+    f = approval_fixture
+    f.fields[field] = value
+    with pytest.raises(ValueError, match="product Syslog grant"):
+        storage._read_product_syslog_revision(f.selection, f.receipt)
+
+
+def test_product_grant_rejects_noncanonical_duplicate_keys_and_volume(approval_fixture):
+    f = approval_fixture
+    f.native.suffix = b"\n"
+    with pytest.raises(ValueError):
+        storage._read_product_syslog_revision(f.selection, f.receipt)
+    f.native.suffix = b""
+    f.native.prefix = b'{"schema":1,'
+    with pytest.raises(ValueError):
+        storage._read_product_syslog_revision(f.selection, f.receipt)
+    f.native.prefix = b""
+    f.native.volume = 2
+    with pytest.raises(PermissionError):
+        storage._read_product_syslog_revision(f.selection, f.receipt)
+
+
+def test_product_owner_rechecks_grant_before_binding_typed_owner(approval_fixture, monkeypatch):
+    f = approval_fixture
+    calls = []
+    sink = SimpleNamespace(
+        **dict.fromkeys(("admit", "persist", "project", "replay_facts", "read_facts"), lambda: None),
+    )
+    typed = TrustedIntegerSyslogDesktopApproval(_SITE, 12, _CONFIG, _REVISION, sink)
+
+    def build(receipt, launch_id, revision):
+        calls.append((receipt, launch_id, revision))
+        return typed
+
+    monkeypatch.setattr(provider, "IntegerSyslogDesktopRuntime", lambda approval: approval)
+    approval = provider.ProductSyslogApprovalProvider(build).bind(f.selection, f.receipt, _LAUNCH)
+    assert approval is not None and approval.quick_ping_application_factory is None
+    assert calls == []
+    assert approval.syslog_application_factory() is typed
+    assert calls == [(f.receipt, _LAUNCH, _REVISION)]
+    f.native.unavailable = True
+    with pytest.raises(PermissionError):
+        approval.syslog_application_factory()
+    assert calls == [(f.receipt, _LAUNCH, _REVISION)]
+
+
+@pytest.mark.parametrize("failure", ["untyped", "different-site", "different-revision"])
+def test_product_builder_cannot_return_unbound_application(approval_fixture, failure):
+    f = approval_fixture
+    target_site = _SITE + 1 if failure == "different-site" else _SITE
+    config = SyslogListenerConfig(port=1514) if failure == "different-revision" else _CONFIG
+    sink = SimpleNamespace(
+        **dict.fromkeys(("admit", "persist", "project", "replay_facts", "read_facts"), lambda: None),
+    )
+    candidate = (
+        object() if failure == "untyped" else
+        TrustedIntegerSyslogDesktopApproval(target_site, 12, config, syslog_listener_revision(target_site, config), sink)
+    )
+    approval = provider.ProductSyslogApprovalProvider(lambda *_: candidate).bind(f.selection, f.receipt, _LAUNCH)
+    assert approval is not None
+    with pytest.raises(PermissionError, match="unbound owner"):
+        approval.syslog_application_factory()
+
+
+@pytest.mark.parametrize("surface,mode,available", [
+    ("catalog", "fixed", True), ("product", "fixed", True), ("product", "fixed", False),
+    ("product", "direct", True), ("product", "alternate", True), ("product", "additive", True),
+])
+def test_child_forwards_only_verified_fixed_primary_product_grant(
+    approval_fixture, monkeypatch, surface, mode, available,
+):
+    from netconsole.backend import v2_persistent_product_child as product
+
+    f = approval_fixture
+    f.native.unavailable = not available
+    owned = []
+
+    @contextmanager
+    def stop_before_socket(_enrollment, **kwargs):
+        owned.append(kwargs)
+        raise RuntimeError("synthetic owner stops before mounting routes or binding")
+        yield  # pragma: no cover
+
+    wire = {"schema": 1, "profile": "persistent-readonly",
+            "session_token": "synthetic-only", "launch_id": _LAUNCH}
+    if mode == "direct":
+        wire.update(control_directory=str(f.selection.location.directory),
+                    control_volume_id=_VOLUME, control_file_id="c" * 32, site_id=str(_SITE))
+    else:
+        wire["operator_directory"] = str(f.operator)
+        if mode == "alternate":
+            wire["requested_site_id"] = 12
+            alternate = replace(
+                f.receipt, site_id=12, ready_marker_sha256="1" * 64,
+                primary_site_id=_SITE, primary_ready_marker_sha256=f.receipt.ready_marker_sha256,
+            )
+            monkeypatch.setattr(child, "read_fixed_catalog_roster", lambda *_: {12: f.selection.location})
+            monkeypatch.setattr(child, "read_approved_catalog_receipt", lambda *_a, **kw:
+                                f.receipt if kw["expected_site_id"] == _SITE else alternate)
+        if mode == "additive":
+            monkeypatch.setattr(child, "read_fixed_catalog_selection", lambda _path:
+                                replace(f.selection, additive=True))
+
+    text = StringIO(json.dumps(wire) + "\n")
+    output = StringIO()
+    if surface == "product":
+        monkeypatch.setattr(product, "serve_from_parent", lambda control, output, **kwargs:
+                            child.serve_from_parent(control, output, app_owner=stop_before_socket, **kwargs))
+        assert serve_product_from_parent(text, output, build_syslog_approval=lambda *_: pytest.fail("started")) == 1
+    else:
+        assert child.serve_from_parent(text, output, app_owner=stop_before_socket) == 1
+
+    assert output.getvalue() == '{"event":"startup-blocked"}\n'
+    if mode == "direct":
+        assert not owned and not f.native.calls
+    else:
+        assert len(owned) == 1
+        assert ("syslog_application_factory" in owned[0]) == (surface == "product" and mode == "fixed" and available)
+        assert ("open" in f.native.calls) == (surface == "product" and mode == "fixed")

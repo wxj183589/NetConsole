@@ -135,6 +135,8 @@ def open_v2_persistent_catalog(
             state = getattr(application, "state", None)
             state = getattr(state, "value", state)
             loss = getattr(application, "loss_snapshot", None)
+            if callable(loss):
+                loss = loss()
             if not isinstance(state, str) or not isinstance(loss, dict):
                 raise ValueError("invalid trusted Syslog status")
             return {
