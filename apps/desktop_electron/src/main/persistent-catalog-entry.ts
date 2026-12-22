@@ -31,7 +31,7 @@ const nativeCollectionChannel = 'netconsole:v2-catalog:native-collection'
 function validateNativeCollectionRequest(value: unknown): V2NativeCollectionRequest {
   if (!value || typeof value !== 'object') throw new Error('Invalid V2 native collection request')
   const request = value as Record<string, unknown>
-  if (!['fit-ap', 'switch-lldp'].includes(request.operation as string)
+  if (!['fit-ap', 'switch-lldp', 'ac-fit-ap-resources'].includes(request.operation as string)
     || typeof request.deviceId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(request.deviceId)
     || typeof request.addressId !== 'string' || !/^[1-9][0-9]{0,18}$/.test(request.addressId)) {
     throw new Error('Invalid V2 native collection scope')
@@ -358,6 +358,8 @@ async function presentPersistentCatalog(
       operation: 'fit-ap' as const, label: '轨旁 AP', task: 'AP 光衰', device: owned.fitApCredentialScope?.fit_ap_id },
     { scope: owned.switchCredentialScope, provide: owned.provideSwitchCredential, collect: owned.collectSwitchLldp,
       operation: 'switch-lldp' as const, label: '交换机', task: '交换机 LLDP', device: owned.switchCredentialScope?.device_id },
+    { scope: owned.acResourceCredentialScope, provide: owned.provideAcResourceCredential, collect: owned.collectAcResource,
+      operation: 'ac-fit-ap-resources' as const, label: 'AC/FIT-AP', task: 'AC/FIT-AP 资源', device: owned.acResourceCredentialScope?.ac_id },
   ] : []
   for (const collector of nativeCollectors) {
     const { scope, provide, collect, label, task, device } = collector
@@ -437,6 +439,11 @@ async function presentPersistentCatalog(
             deviceId: String(owned.switchCredentialScope.device_id),
             addressId: String(owned.switchCredentialScope.address_id),
           }] : []),
+          ...(owned.acResourceCredentialScope ? [{
+            operation: 'ac-fit-ap-resources' as const,
+            deviceId: String(owned.acResourceCredentialScope.ac_id),
+            addressId: String(owned.acResourceCredentialScope.address_id),
+          }] : []),
         ],
       } : {}),
     }
@@ -453,7 +460,8 @@ async function presentPersistentCatalog(
   const requestNativeCollection = async (request: V2NativeCollectionRequest): Promise<V2NativeCollectionResult> => {
     const collector = nativeCollectors.find(item => item.operation === request.operation)
     if (!collector?.scope || !collector.provide || !collector.collect) throw new Error('V2 原生采集未获批准')
-    const deviceId = String('fit_ap_id' in collector.scope ? collector.scope.fit_ap_id : collector.scope.device_id)
+    const deviceId = String('fit_ap_id' in collector.scope
+      ? collector.scope.fit_ap_id : 'device_id' in collector.scope ? collector.scope.device_id : collector.scope.ac_id)
     if (deviceId !== request.deviceId || String(collector.scope.address_id) !== request.addressId) {
       throw new Error('V2 原生采集目标不在当前批准范围')
     }

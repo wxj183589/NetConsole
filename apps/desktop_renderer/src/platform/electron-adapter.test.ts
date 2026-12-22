@@ -134,7 +134,10 @@ it('preserves only exact approved V2 native collection scopes', async () => {
     apiBaseUrl: 'http://127.0.0.1:43123',
     apiToken: 'electron-test-token-abcdefghijklmnopqrstuvwxyz',
     integerPersistentReadOnly: { siteId: '9007199254740993', launchId: '9'.repeat(32) },
-    v2NativeCollectionScopes: [{ operation: 'fit-ap' as const, deviceId: '41', addressId: '43' }],
+    v2NativeCollectionScopes: [
+      { operation: 'fit-ap' as const, deviceId: '41', addressId: '43' },
+      { operation: 'ac-fit-ap-resources' as const, deviceId: '61', addressId: '63' },
+    ],
   }
   await expect(createElectronAdapter(bridge(runtime)).getRuntimeConfig()).resolves.toEqual(runtime)
   await expect(createElectronAdapter(bridge({ ...runtime, v2NativeCollectionScopes: [{

@@ -195,6 +195,8 @@ const nativeAcResourceAddress = computed(() => nativeControllerDetail.value?.add
 const nativeAcResourceCurrent = ref<FitApResourceCurrent>()
 const nativeAcResourceBusy = ref(false)
 const nativeAcResourceError = ref('')
+const nativeAcResourceCollectionBusy = ref(false)
+const nativeAcResourceCollectionError = ref('')
 let nativeAcResourceRequest: AbortController | undefined
 const nativeApDetail = ref<InventoryDetail>()
 const nativeOpticalPage = ref<FitApOpticalPage>()
@@ -613,6 +615,8 @@ function resetNativeAp(): void {
   nativeAcResourceCurrent.value = undefined
   nativeAcResourceBusy.value = false
   nativeAcResourceError.value = ''
+  nativeAcResourceCollectionBusy.value = false
+  nativeAcResourceCollectionError.value = ''
   nativeApRequest?.abort()
   nativeApRequest = undefined
   nativeController.value = undefined
@@ -646,6 +650,30 @@ async function readNativeAcResource(detail: InventoryDetail): Promise<void> {
     }
   } finally {
     if (request === nativeAcResourceRequest) { nativeAcResourceRequest = undefined; nativeAcResourceBusy.value = false }
+  }
+}
+async function collectNativeAcFitApResources(addressId: IntegerWireId): Promise<void> {
+  const scope = nativeScope.value
+  const detail = nativeControllerDetail.value
+  if (!scope || !detail || detail.device.retired || !nativeController.value || nativeController.value.retired) return
+  const deviceId = nativeId(detail.device.device_id)
+  const targetAddressId = nativeId(addressId)
+  if (!canRequestV2NativeCollection('ac-fit-ap-resources', deviceId, targetAddressId)) {
+    nativeAcResourceCollectionError.value = '当前 AC/地址不在已批准的一次资源采集范围内。'
+    return
+  }
+  nativeAcResourceCollectionBusy.value = true
+  nativeAcResourceCollectionError.value = ''
+  try {
+    const result = await requestV2NativeCollection({ operation: 'ac-fit-ap-resources', deviceId, addressId: targetAddressId })
+    if (result.status === 'observed') ElMessage.success('AC/FIT-AP 资源已采集并发布到 V2 当前事实；原始数据已保存。')
+    else if (result.status === 'raw_only') ElMessage.warning('AC/FIT-AP 资源原始数据已保存，但当前事实尚未发布。')
+    else throw new Error(result.status === 'unconfirmed' ? '采集结果尚未确认，请勿重复操作。' : 'AC/FIT-AP 资源采集失败，未发布当前事实。')
+    await readNativeAcResource(detail)
+  } catch (cause) {
+    nativeAcResourceCollectionError.value = cause instanceof Error ? cause.message : 'AC/FIT-AP 资源采集失败。'
+  } finally {
+    nativeAcResourceCollectionBusy.value = false
   }
 }
 function invalidateNativeAc(): void {
@@ -1370,7 +1398,13 @@ function formatBytes(value: number): string {
         <NcFloatingWindow v-if="nativeControllerDetail" v-model="nativeAcVisible" title="AC 详情" initial-position="right" window-id="ac-detail" route-key="/ac-management">
           <div class="ac-info-details"><p>{{ nativeControllerDetail.device.name }}</p>
             <p v-for="address in nativeControllerDetail.addresses.items" :key="String(address.address_id)">{{ address.role === 'PRIMARY' ? '主管理' : '备用' }} · {{ address.address }}</p>
+            <el-button
+              v-if="nativeAcResourceAddress && canRequestV2NativeCollection('ac-fit-ap-resources', nativeId(nativeControllerDetail.device.device_id), nativeId(nativeAcResourceAddress.address_id))"
+              link type="primary" :loading="nativeAcResourceCollectionBusy" :disabled="nativeAcResourceCollectionBusy"
+              @click="collectNativeAcFitApResources(nativeAcResourceAddress.address_id)"
+            >采集 AC/FIT-AP 资源</el-button>
             <p v-if="nativeControllerDetail.addresses.has_more">首批地址已显示，更多地址尚未读取。</p>
+            <el-alert v-if="nativeAcResourceCollectionError" :title="nativeAcResourceCollectionError" type="warning" :closable="false" />
             <V2CollectionHistoryPanel
               v-if="nativeHistorySiteId && nativeAcResourceAddress"
               :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="AC_FIT_AP_RESOURCES"

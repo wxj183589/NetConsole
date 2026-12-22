@@ -55,6 +55,16 @@ export interface SwitchCredentialScope {
   readonly generation_id: string
   readonly local_device_id: string
 }
+export interface AcResourceCredentialScope {
+  readonly launch_id: string
+  readonly site_id: string
+  readonly ac_id: string
+  readonly address_id: string
+  readonly role: 'PRIMARY' | 'BACKUP'
+  readonly address: string
+  readonly source_id: string
+  readonly generation_id: string
+}
 export interface FitApCredentials { port: number; username: string; password: string }
 export interface OwnedPersistentCatalog {
   readonly baseUrl: string
@@ -80,6 +90,9 @@ export interface OwnedPersistentCatalog {
   readonly switchCredentialScope?: SwitchCredentialScope
   readonly provideSwitchCredential?: (credentials: FitApCredentials) => Promise<'accepted' | 'failed' | 'unconfirmed'>
   readonly collectSwitchLldp?: () => Promise<'observed' | 'raw_only' | 'failed' | 'unconfirmed'>
+  readonly acResourceCredentialScope?: AcResourceCredentialScope
+  readonly provideAcResourceCredential?: (credentials: FitApCredentials) => Promise<'accepted' | 'failed' | 'unconfirmed'>
+  readonly collectAcResource?: () => Promise<'observed' | 'raw_only' | 'failed' | 'unconfirmed'>
   close(): Promise<void>
 }
 

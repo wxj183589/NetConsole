@@ -12,11 +12,12 @@ const mocks = vi.hoisted(() => ({
   openExternalUrl: vi.fn(),
   hostType: 'electron',
   nativeBinding: undefined as undefined | { siteId: string; launchId: string },
-  nativeCollectionScopes: [] as Array<{ operation: 'fit-ap' | 'switch-lldp'; deviceId: string; addressId: string }>,
+  nativeCollectionScopes: [] as Array<{ operation: 'fit-ap' | 'switch-lldp' | 'ac-fit-ap-resources'; deviceId: string; addressId: string }>,
   requestNativeCollection: vi.fn(),
   listInventory: vi.fn(),
   getInventoryDetail: vi.fn(),
   getNativeOptical: vi.fn(),
+  getNativeAcResourceCurrent: vi.fn(),
   getNativeSwitchAssociation: vi.fn(),
   getNativeLldpPage: vi.fn(),
   listNativeOrgs: vi.fn(),
@@ -47,6 +48,7 @@ vi.mock('../../platform/v2NativeCollection', () => ({
 }))
 vi.mock('../../api/v2IntegerCatalog', async (importOriginal) => ({ ...await importOriginal<typeof import('../../api/v2IntegerCatalog')>(), listIntegerCatalogOrganizations: mocks.listNativeOrgs }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: mocks.getNativeOptical }))
+vi.mock('../../api/v2FitApResources', () => ({ getFitApResourceCurrent: mocks.getNativeAcResourceCurrent }))
 vi.mock('../../api/v2TracksideAp', () => ({ getTracksideApBusinessPage: mocks.getNativeSwitchAssociation }))
 vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: mocks.getNativeLldpPage }))
 vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: mocks.listInventory, getIntegerInventoryDetail: mocks.getInventoryDetail }))
@@ -435,6 +437,10 @@ describe('AC Management optical detail behavior', () => {
     mocks.nativeBinding = undefined
     mocks.nativeCollectionScopes = []
     mocks.requestNativeCollection.mockReset()
+    mocks.getNativeAcResourceCurrent.mockReset().mockResolvedValue({
+      site_id: '9007199254740993', launch_id: 'a'.repeat(32), ac_id: '9007199254740994', address_id: '1',
+      status: 'absent', source_id: null, generation_id: null, observed_at_ns: null, evidence: null, items: [],
+    })
     setSiteContextMode('legacy')
     clearSiteContext()
     mocks.createActionPlan.mockReset()
@@ -612,7 +618,10 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
   const empty = { items: [], next_cursor: null, has_more: false }
   const wired = { site_id: scope.siteId, launch_id: scope.launchId }
   mocks.nativeBinding = scope
-  mocks.nativeCollectionScopes = [{ operation: 'fit-ap', deviceId: ap.device_id, addressId: '2' }]
+  mocks.nativeCollectionScopes = [
+    { operation: 'fit-ap', deviceId: ap.device_id, addressId: '2' },
+    { operation: 'ac-fit-ap-resources', deviceId: ac.device_id, addressId: '1' },
+  ]
   mocks.requestNativeCollection.mockReset().mockResolvedValue({ status: 'observed' })
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId, display_name: 'TEST 局点' })
@@ -625,7 +634,8 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     has_more: !options.afterId, next_cursor: options.afterId ? null : 2,
   }))
   mocks.getInventoryDetail.mockReset().mockImplementation(async (_site: string, id: string, options: { afterFitApId?: string; fitApOrganization?: string; fitApSearch?: string }) => id === ac.device_id
-    ? { ...wired, device: ac, controller_id: null, controller_name: null, addresses: empty, ports: empty,
+    ? { ...wired, device: ac, controller_id: null, controller_name: null,
+        addresses: { ...empty, items: [{ address_id: 1, role: 'PRIMARY', address: '192.0.2.1' }] }, ports: empty,
         fit_ap_summary: options.fitApOrganization === '4' ? { total: 0, retired: 0, unassigned: 0, segment_unrecorded: 0 } : { total: 2, retired: 1, unassigned: 0, segment_unrecorded: 1 },
         fit_aps: options.fitApOrganization === '4' ? empty : options.afterFitApId ? { items: [nextAp], next_cursor: null, has_more: false } : { items: [ap], next_cursor: ap.device_id, has_more: true } }
     : { ...wired, device: ap, controller_id: ac.device_id, controller_name: ac.name, ports: empty, fit_aps: empty,
@@ -654,6 +664,12 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     await flushPromises()
     expect(mocks.nativeClipboard).toHaveBeenCalledWith(expect.stringContaining('TEST AC\tTEST AP\t192.0.2.2\t192.0.2.3\tSame station · 车站 / Line A\t已登记\t未知'))
     expect(mocks.nativeClipboard.mock.calls[0][0]).not.toContain(ap.device_id)
+    await findButton('AC 详情').trigger('click')
+    await findButton('采集 AC/FIT-AP 资源').trigger('click')
+    await flushPromises()
+    expect(mocks.requestNativeCollection).toHaveBeenCalledWith({
+      operation: 'ac-fit-ap-resources', deviceId: ac.device_id, addressId: '1',
+    })
     await findButton('详情').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('所属 AC：TEST AC')

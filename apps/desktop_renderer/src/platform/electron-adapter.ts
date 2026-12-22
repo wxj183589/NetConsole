@@ -117,11 +117,11 @@ function validateNativeCollectionScopes(
   value: DesktopRuntimeConfig['v2NativeCollectionScopes'],
 ): readonly V2NativeCollectionScope[] | undefined {
   if (value === undefined) return undefined
-  if (!Array.isArray(value) || value.length > 2 || new Set(value.map(item => item?.operation)).size !== value.length) {
+  if (!Array.isArray(value) || value.length > 3 || new Set(value.map(item => item?.operation)).size !== value.length) {
     throw new Error('Electron 返回了无效的 V2 原生采集范围')
   }
   return value.map(item => {
-    if (!item || !['fit-ap', 'switch-lldp'].includes(item.operation)
+    if (!item || !['fit-ap', 'switch-lldp', 'ac-fit-ap-resources'].includes(item.operation)
       || !/^[1-9][0-9]{0,18}$/.test(item.deviceId) || !/^[1-9][0-9]{0,18}$/.test(item.addressId)) {
       throw new Error('Electron 返回了无效的 V2 原生采集范围')
     }

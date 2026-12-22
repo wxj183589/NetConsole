@@ -1,21 +1,27 @@
 import { BrowserWindow, ipcMain } from 'electron'
 import { randomBytes } from 'node:crypto'
 import { join } from 'node:path'
-import { isTrustedFitApPromptSender, type FitApCredentials, type FitApCredentialScope, type SwitchCredentialScope } from '../../scripts/persistent-catalog-launch.mjs'
+import {
+  isTrustedFitApPromptSender, type AcResourceCredentialScope, type FitApCredentials,
+  type FitApCredentialScope, type SwitchCredentialScope,
+} from '../../scripts/persistent-catalog-launch.mjs'
 import { secureWebPreferences } from './security'
 
 const channel = 'netconsole:v2-fit-ap:credential'
 
 export async function promptFitApCredential(
-  parent: BrowserWindow, scope: FitApCredentialScope | SwitchCredentialScope, isCurrent: () => boolean,
+  parent: BrowserWindow, scope: FitApCredentialScope | SwitchCredentialScope | AcResourceCredentialScope, isCurrent: () => boolean,
   provide: (credentials: FitApCredentials) => Promise<'accepted' | 'failed' | 'unconfirmed'>,
 ): Promise<'accepted' | 'failed' | 'unconfirmed' | 'cancelled'> {
   if (!isCurrent()) return 'cancelled'
   // Values are fixed child-announced decimal IDs, ASCII IP and role. Do not
   // embed any credential in HTML, URL, argv, files or a product page.
   const isSwitch = 'device_id' in scope
-  const name = isSwitch ? '交换机 LLDP' : 'FIT-AP 光衰'
-  const identity = isSwitch ? `交换机 ${scope.device_id}` : `AC ${scope.ac_id} · AP ${scope.fit_ap_id}`
+  const isAcResource = !isSwitch && !('fit_ap_id' in scope)
+  const name = isSwitch ? '交换机 LLDP' : isAcResource ? 'AC/FIT-AP 资源' : 'FIT-AP 光衰'
+  const identity = isSwitch ? `交换机 ${scope.device_id}`
+    : isAcResource ? `AC ${scope.ac_id}`
+      : `AC ${scope.ac_id} · AP ${'fit_ap_id' in scope ? scope.fit_ap_id : '未知'}`
   const html = `<!doctype html><html lang="zh"><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; form-action 'none'; base-uri 'none'">
 <title>${name} SSH 凭据</title>

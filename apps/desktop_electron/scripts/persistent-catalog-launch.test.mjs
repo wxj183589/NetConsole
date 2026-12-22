@@ -18,6 +18,7 @@ import {
   validateCatalogApproval,
   validateFitApCredentialScope,
   buildFitApCredentialCommand,
+  collectApprovedFitApOptical,
   isTrustedFitApPromptSender,
 } from './persistent-catalog-launch.mjs'
 
@@ -490,6 +491,52 @@ test('exact optical credential scope and command reject widening or hidden field
   const request = JSON.parse(buildFitApCredentialCommand(scope, 'b'.repeat(32), { username:'fixture', password:'secret', port:22 }))
   assert.equal(request.scope.site_id, '8')
   assert.throws(() => buildFitApCredentialCommand(scope, 'b'.repeat(32), { username:'fixture', password:'secret', port:22, command:'arbitrary' }), /Invalid/)
+})
+
+test('AC resource wire uses its own scope, endpoint, header and Tasks/History operation', async () => {
+  const scope = { site_id:'8', launch_id:'a'.repeat(32), ac_id:'1', address_id:'4',
+    source_id:'1', generation_id:'2', role:'PRIMARY', address:'127.0.0.1' }
+  assert.deepEqual(validateFitApCredentialScope(scope, '8', scope.launch_id, 'ac-fit-ap-resources'), scope)
+  const credential = JSON.parse(buildFitApCredentialCommand(scope, 'b'.repeat(32), {
+    username:'fixture', password:'secret', port:22,
+  }, 'ac-fit-ap-resources'))
+  assert.equal(credential.command, 'provide-ac-fit-ap-resources-credential')
+  assert.equal(credential.scope.ac_id, '1')
+  assert.throws(() => validateFitApCredentialScope({ ...scope, fit_ap_id:'3' }, '8', scope.launch_id, 'ac-fit-ap-resources'), /Invalid/)
+
+  const response = (value) => {
+    const bytes = Buffer.from(JSON.stringify(value))
+    let sent = false
+    return {
+      ok: true,
+      headers: { get: name => name.toLowerCase() === 'cache-control' ? 'no-store' : null },
+      body: { getReader: () => ({
+        read: async () => sent ? { done: true } : (sent = true, { done: false, value: new Uint8Array(bytes) }),
+        cancel: async () => undefined,
+      }) },
+    }
+  }
+  const task = { site_id:'8', launch_id:scope.launch_id, task_id:'42', operation:'AC_FIT_AP_RESOURCES',
+    state:'COMPLETED', outcome:'OBSERVED', fact_count:3 }
+  const history = { evidence:'COMMITTED_RAW_AND_CURRENT_INDEX', items:[{ task_id:'42', outcome:'OBSERVED', fact_count:3 }] }
+  const calls = []
+  const result = await collectApprovedFitApOptical('http://127.0.0.1:43123', 'token', scope, 'c'.repeat(32), async (url, init) => {
+    calls.push({ url: String(url), init })
+    if (calls.length === 1) return response({ site_id:'8', launch_id:scope.launch_id, ac_id:'1', address_id:'4', task_id:'42', status:'observed', count:3 })
+    if (calls.length === 2) return response(task)
+    if (calls.length === 3) return response(history)
+    return { ok:true, headers:{ get: name => name.toLowerCase() === 'cache-control' ? 'no-store' : null }, arrayBuffer:async () => new ArrayBuffer(1) }
+  }, 'ac-fit-ap-resources')
+  assert.equal(result, 'observed')
+  const collect = new URL(calls[0].url)
+  assert.equal(collect.pathname, '/api/v2/integer/catalog/ac-fit-ap-resources/collect')
+  assert.deepEqual(Object.fromEntries(collect.searchParams), {
+    site_id:'8', requested_launch_id:scope.launch_id, ac_id:'1', address_id:'4',
+  })
+  assert.equal(calls[0].init.headers['X-NetConsole-AC-Resource-Request'], 'c'.repeat(32))
+  const indexed = new URL(calls[2].url)
+  assert.equal(indexed.searchParams.get('operation'), 'AC_FIT_AP_RESOURCES')
+  assert.equal(indexed.searchParams.get('device_id'), '1')
 })
 
 test('credential IPC sender must be the exact live isolated modal main frame and fixed document', () => {
