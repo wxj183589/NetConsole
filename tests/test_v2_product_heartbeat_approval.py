@@ -78,11 +78,15 @@ def _product_fixture(monkeypatch, tmp_path, *, native=False):
             return
         with ExitStack() as held:
             driver.open_checked(path, held, directory=True, read_control=True)
+            already_active = path in active_profiles
             active_profiles.add(path)
             try:
                 yield profile
             finally:
-                active_profiles.discard(path)
+                # The real native variant may hold nested handles to the
+                # same profile; closing the inner one cannot clear the outer.
+                if not already_active:
+                    active_profiles.discard(path)
 
     monkeypatch.setattr(product, "_protected_profile", protected)
     monkeypatch.setattr(grants, "_protected_profile", protected)
