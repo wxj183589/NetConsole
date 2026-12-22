@@ -2,7 +2,9 @@
 import { onUnmounted, ref, watch } from 'vue'
 
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
-import { getSwitchPortInventory } from '../../api/v2SwitchPortInventory'
+import {
+  canRequestSwitchPortInventory, getSwitchPortInventory, requestSwitchPortInventoryCollection,
+} from '../../api/v2SwitchPortInventory'
 import type { SwitchPortInventoryPage } from '../../api/v2SwitchPortInventoryScope'
 import { collectSwitchLldp, getSwitchLldpCollectionStatus, getSwitchLldpPage } from '../../api/v2SwitchLldp'
 import type { SwitchLldpCollectionResult, SwitchLldpPage, SwitchLldpScope } from '../../api/v2SwitchLldpScope'
@@ -26,9 +28,16 @@ const collectionUnconfirmed = ref(false)
 const portPage = ref<SwitchPortInventoryPage>()
 const portState = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
 const portError = ref('')
+const portCollectionAvailable = ref(false)
+const portCollectionAvailabilityState = ref<'idle' | 'ready'>('idle')
+const portCollecting = ref(false)
+const portCollectionResult = ref<{ status: 'observed' | 'raw_only' | 'failed' | 'unconfirmed' }>()
+const portCollectionUnconfirmed = ref(false)
+const portHistoryRevision = ref(0)
 let request: AbortController | undefined
 let collectionRequest: AbortController | undefined
 let portRequest: AbortController | undefined
+let portCollectionGeneration = 0
 
 function currentScope(): SwitchLldpScope {
   return { siteId: props.siteId, launchId: props.launchId, deviceId: props.deviceId, addressId: addressId.value }
@@ -53,6 +62,12 @@ function reset() {
   portPage.value = undefined
   portState.value = 'idle'
   portError.value = ''
+  portCollectionGeneration += 1
+  portCollectionAvailable.value = false
+  portCollectionAvailabilityState.value = 'idle'
+  portCollecting.value = false
+  portCollectionResult.value = undefined
+  portCollectionUnconfirmed.value = false
   page.value = undefined
   state.value = 'idle'
 }
@@ -78,6 +93,41 @@ async function readPortInventory() {
     portError.value = cause instanceof Error ? cause.message : '交换机端口 Current 读取失败'
   } finally {
     if (portRequest === current) portRequest = undefined
+  }
+}
+
+function updatePortCollectionAvailability() {
+  portCollectionAvailabilityState.value = 'ready'
+  try {
+    portCollectionAvailable.value = hasAddress()
+      && canRequestSwitchPortInventory(String(props.deviceId), addressId.value)
+  } catch {
+    portCollectionAvailable.value = false
+  }
+}
+
+async function collectPortInventory() {
+  if (!hasAddress() || !portCollectionAvailable.value || portCollecting.value) return
+  const generation = ++portCollectionGeneration
+  portCollecting.value = true
+  portCollectionAvailable.value = false
+  portCollectionResult.value = undefined
+  portCollectionUnconfirmed.value = false
+  try {
+    const result = await requestSwitchPortInventoryCollection(String(props.deviceId), addressId.value)
+    if (generation !== portCollectionGeneration) return
+    portCollectionResult.value = result
+    portHistoryRevision.value += 1
+    await readPortInventory()
+  } catch (cause) {
+    if (generation !== portCollectionGeneration) return
+    portCollectionUnconfirmed.value = true
+    portError.value = cause instanceof Error ? cause.message : '交换机端口采集结果未确认'
+  } finally {
+    if (generation === portCollectionGeneration) {
+      portCollecting.value = false
+      updatePortCollectionAvailability()
+    }
   }
 }
 
@@ -160,7 +210,10 @@ async function collect() {
 
 watch(addressId, () => {
   reset()
-  if (addressId.value) void load()
+  if (addressId.value) {
+    updatePortCollectionAvailability()
+    void load()
+  }
 }, { flush: 'sync' })
 onUnmounted(reset)
 </script>
@@ -221,6 +274,25 @@ onUnmounted(reset)
     </template>
     <section v-if="addressId" aria-label="SWITCH_PORT_INVENTORY 当前端口">
       <h4>交换机端口 Current</h4>
+      <button v-if="portCollectionAvailable && !portCollecting" type="button" @click="collectPortInventory">
+        采集一次交换机端口
+      </button>
+      <p v-if="portCollecting" role="status">正在执行已批准的交换机端口采集并保存原始数据…</p>
+      <p v-else-if="portCollectionResult?.status === 'observed'" role="status">
+        本次交换机端口采集已发布到 V2 Current；原始数据已保存。
+      </p>
+      <p v-else-if="portCollectionResult?.status === 'raw_only'" role="alert">
+        交换机端口原始数据已保存，但未更新 Current；下方记录不代表本次采集结果。
+      </p>
+      <p v-else-if="portCollectionResult?.status === 'failed'" role="alert">
+        交换机端口采集失败，未发布 Current。
+      </p>
+      <p v-else-if="portCollectionResult?.status === 'unconfirmed' || portCollectionUnconfirmed" role="alert">
+        交换机端口采集结果未确认，不会自动重试。{{ portError }}
+      </p>
+      <p v-else-if="portCollectionAvailabilityState === 'ready' && !portCollectionAvailable" role="status">
+        当前交换机端口地址不在已批准的 V2 原生采集范围内。
+      </p>
       <button type="button" :disabled="portState === 'loading'" @click="readPortInventory">
         {{ portState === 'loading' ? '读取中…' : '读取 SWITCH_PORT_INVENTORY' }}
       </button>
@@ -245,6 +317,7 @@ onUnmounted(reset)
       :device-id="props.deviceId" :address-id="addressId" />
     <V2CollectionHistoryPanel
       v-if="addressId"
+      :key="`switch-port-inventory-${addressId}-${portHistoryRevision}`"
       :site-id="props.siteId" :launch-id="props.launchId" operation="SWITCH_PORT_INVENTORY"
       :device-id="props.deviceId" :address-id="addressId" />
   </section>

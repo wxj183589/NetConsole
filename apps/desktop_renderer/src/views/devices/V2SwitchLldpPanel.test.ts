@@ -4,9 +4,16 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { SwitchLldpPage } from '../../api/v2SwitchLldpScope'
 
-const mocks = vi.hoisted(() => ({ getSwitchLldpPage: vi.fn(), getSwitchLldpCollectionStatus: vi.fn(), collectSwitchLldp: vi.fn(), getSwitchPortInventory: vi.fn() }))
+const mocks = vi.hoisted(() => ({
+  getSwitchLldpPage: vi.fn(), getSwitchLldpCollectionStatus: vi.fn(), collectSwitchLldp: vi.fn(),
+  getSwitchPortInventory: vi.fn(), canRequestSwitchPortInventory: vi.fn(), requestSwitchPortInventoryCollection: vi.fn(),
+}))
 vi.mock('../../api/v2SwitchLldp', () => mocks)
-vi.mock('../../api/v2SwitchPortInventory', () => ({ getSwitchPortInventory: mocks.getSwitchPortInventory }))
+vi.mock('../../api/v2SwitchPortInventory', () => ({
+  getSwitchPortInventory: mocks.getSwitchPortInventory,
+  canRequestSwitchPortInventory: mocks.canRequestSwitchPortInventory,
+  requestSwitchPortInventoryCollection: mocks.requestSwitchPortInventoryCollection,
+}))
 import Panel from './V2SwitchLldpPanel.vue'
 
 const props = {
@@ -28,6 +35,8 @@ afterEach(() => {
   mocks.getSwitchLldpCollectionStatus.mockReset()
   mocks.collectSwitchLldp.mockReset()
   mocks.getSwitchPortInventory.mockReset()
+  mocks.canRequestSwitchPortInventory.mockReset().mockReturnValue(false)
+  mocks.requestSwitchPortInventoryCollection.mockReset()
 })
 
 it('distinguishes absent, observed zero with exact time, and unavailable', async () => {
@@ -184,5 +193,40 @@ it('shows the Current route error without inventing a V1 inventory result', asyn
   await flushPromises()
   expect(wrapper.get('[aria-label="SWITCH_PORT_INVENTORY 当前端口"] [role="alert"]').text()).toContain('当前数据不可用')
   expect(wrapper.text()).not.toContain('V1')
+  wrapper.unmount()
+})
+
+it('uses only the approved switch-port native scope, then refreshes Current and the History surface', async () => {
+  mocks.getSwitchLldpPage.mockResolvedValue(absent)
+  mocks.canRequestSwitchPortInventory.mockReturnValue(true)
+  mocks.requestSwitchPortInventoryCollection.mockResolvedValue({ status: 'observed' })
+  mocks.getSwitchPortInventory.mockResolvedValue({
+    site_id: props.siteId, launch_id: props.launchId, device_id: 9, address_id: 12,
+    status: 'observed', observed_at_ns: '9007199254740998', evidence: 'c'.repeat(64), items: [],
+  })
+  const wrapper = mount(Panel, { props })
+  await wrapper.get('select').setValue('12')
+  await flushPromises()
+  await wrapper.findAll('button').find(button => button.text() === '采集一次交换机端口')!.trigger('click')
+  await flushPromises()
+  expect(mocks.canRequestSwitchPortInventory).toHaveBeenCalledWith('9', '12')
+  expect(mocks.requestSwitchPortInventoryCollection).toHaveBeenCalledWith('9', '12')
+  expect(mocks.getSwitchPortInventory).toHaveBeenCalledWith({
+    siteId: props.siteId, launchId: props.launchId, deviceId: 9, addressId: '12',
+  }, expect.any(AbortSignal))
+  expect(wrapper.text()).toContain('本次交换机端口采集已发布')
+  expect(wrapper.text()).toContain('已验证：0 个端口')
+  wrapper.unmount()
+})
+
+it('does not expose a switch-port collection action outside the approved scope', async () => {
+  mocks.getSwitchLldpPage.mockResolvedValue(absent)
+  mocks.canRequestSwitchPortInventory.mockReturnValue(false)
+  const wrapper = mount(Panel, { props })
+  await wrapper.get('select').setValue('12')
+  await flushPromises()
+  expect(wrapper.findAll('button').some(button => button.text() === '采集一次交换机端口')).toBe(false)
+  expect(wrapper.text()).toContain('不在已批准的 V2 原生采集范围内')
+  expect(mocks.requestSwitchPortInventoryCollection).not.toHaveBeenCalled()
   wrapper.unmount()
 })
