@@ -2,10 +2,11 @@
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 
 import { apiErrorDetail } from '../../api/client'
-import type { IntegerWireId } from '../../api/v2IntegerCatalog'
+import { validIntegerId, type IntegerWireId } from '../../api/v2IntegerCatalog'
 import {
-  getIntegerHeartbeatReadback, getIntegerHeartbeatStatus, integerHeartbeatIdText, startIntegerHeartbeat, stopIntegerHeartbeat,
-  type IntegerHeartbeatFact, type IntegerHeartbeatScope, type IntegerHeartbeatStatus,
+  getIntegerHeartbeatHistory, getIntegerHeartbeatReadback, getIntegerHeartbeatStatus, integerHeartbeatIdText,
+  startIntegerHeartbeat, stopIntegerHeartbeat,
+  type IntegerHeartbeatFact, type IntegerHeartbeatHistoryPage, type IntegerHeartbeatScope, type IntegerHeartbeatStatus,
 } from '../../api/v2IntegerHeartbeat'
 
 const props = defineProps<{ siteId: IntegerWireId; launchId: string }>()
@@ -20,6 +21,13 @@ const error = ref('')
 const facts = ref<IntegerHeartbeatFact[]>([])
 const hasReadback = ref(false)
 let request: AbortController | undefined
+const priorLaunchInput = ref('')
+const priorRunInput = ref('')
+const historySelection = ref<{ priorLaunchId: string; runId: string }>()
+const historyPage = ref<IntegerHeartbeatHistoryPage>()
+const historyLoading = ref(false)
+const historyError = ref('')
+let historyRequest: AbortController | undefined
 
 const canStart = computed(() => !busy.value && statusCurrent.value
   && status.value?.state === 'READY' && status.value.drained)
@@ -38,6 +46,14 @@ function reset(): void {
   error.value = ''
   facts.value = []
   hasReadback.value = false
+  historyRequest?.abort()
+  historyRequest = undefined
+  priorLaunchInput.value = ''
+  priorRunInput.value = ''
+  historySelection.value = undefined
+  historyPage.value = undefined
+  historyLoading.value = false
+  historyError.value = ''
 }
 
 function pinRun(value: IntegerWireId): void {
@@ -119,6 +135,50 @@ async function perform(operation: Operation): Promise<void> {
   }
 }
 
+async function readPriorHistory(next = false): Promise<void> {
+  if (historyLoading.value) return
+  const selected = next ? historySelection.value : {
+    priorLaunchId: priorLaunchInput.value.trim(), runId: priorRunInput.value.trim(),
+  }
+  const afterSequence = next ? historyPage.value?.next_cursor : undefined
+  if (!selected || (next && (afterSequence == null || !historyPage.value?.has_more))) return
+  if (
+    selected.priorLaunchId.length !== 32 || !/^[0-9a-f]{32}$/.test(selected.priorLaunchId)
+    || selected.priorLaunchId === props.launchId || !validIntegerId(selected.runId)
+  ) {
+    historyError.value = '请输入原始 Launch ID（不同于当前 Launch）及正整数 Run ID。'
+    return
+  }
+  historyRequest?.abort()
+  const current = new AbortController()
+  historyRequest = current
+  const scope = { siteId: props.siteId, launchId: props.launchId }
+  const active = () => historyRequest === current && !current.signal.aborted
+    && String(props.siteId) === String(scope.siteId) && props.launchId === scope.launchId
+  historySelection.value = selected
+  historyPage.value = undefined
+  historyLoading.value = true
+  historyError.value = ''
+  try {
+    const page = await getIntegerHeartbeatHistory(scope, selected.priorLaunchId, selected.runId, {
+      ...(afterSequence == null ? {} : { afterSequence }), limit: 16, signal: current.signal,
+    })
+    if (!active()) return
+    historyPage.value = page
+  } catch (cause) {
+    if (!active()) return
+    const detail = apiErrorDetail(cause)
+    historyError.value = detail.status === 403 ? 'Host 未批准或已撤销本次历史读取授权。'
+      : detail.status === 503 ? 'Heartbeat 历史验证失败或数据暂不可用；未展示未验证样本。'
+        : detail.status === 409 ? 'Heartbeat 历史局点或 Launch 范围已变化。' : detail.message
+  } finally {
+    if (historyRequest === current) {
+      historyRequest = undefined
+      historyLoading.value = false
+    }
+  }
+}
+
 watch(() => [props.siteId, props.launchId], () => {
   reset()
   void perform('status')
@@ -142,7 +202,7 @@ onBeforeUnmount(reset)
     <p v-if="error" role="alert">{{ error }}</p>
     <template v-if="status">
       <p data-testid="heartbeat-host-state">最近 Host 状态{{ statusCurrent ? '' : '（待重新确认）' }}：
-        {{ { READY: '就绪', RUNNING: '运行中', STOPPED: '已停止', COMPLETED: '已完成', FAILED: '失败', DRAIN_UNCONFIRMED: '排空未确认' }[status.state] }} · Run {{ runId }}</p>
+        {{ { READY: '就绪', RUNNING: '运行中', STOPPED: '已停止', COMPLETED: '已完成', FAILED: '失败', DRAIN_UNCONFIRMED: '排空未确认' }[status.state] }} · Launch {{ launchId }} · Run {{ runId }}</p>
       <p data-testid="heartbeat-drain">
         Host 排空标记：{{ status.drained ? '已确认' : '未排空' }}；
         排空异常未确认：{{ status.drain_unconfirmed ? '是' : '否' }}。
@@ -167,6 +227,34 @@ onBeforeUnmount(reset)
       </table>
       <p v-else>没有已验证的持久样本。</p>
     </template>
+    <section class="heartbeat-prior-history" aria-label="Heartbeat 已批准历史">
+      <h3>已批准的 prior-run History</h3>
+      <p>填写原始采集的 Launch 和 Run ID，只查询 Host 独立批准的历史槽位，不重新启动采集。</p>
+      <form class="heartbeat-controls" @submit.prevent="readPriorHistory()">
+        <label>Prior Launch ID <input v-model="priorLaunchInput" aria-label="Heartbeat prior launch ID" type="text" maxlength="32" /></label>
+        <label>Run ID <input v-model="priorRunInput" aria-label="Heartbeat prior run ID" type="text" inputmode="numeric" maxlength="19" /></label>
+        <button type="submit" data-testid="heartbeat-history-query" :disabled="historyLoading">查询历史</button>
+      </form>
+      <p v-if="historyLoading" role="status">正在验证已批准的历史槽位…</p>
+      <p v-if="historyError" data-testid="heartbeat-history-error" role="alert">{{ historyError }}</p>
+      <template v-if="historyPage && historySelection">
+        <p data-testid="heartbeat-history-scope">本次查询：Launch {{ historySelection.priorLaunchId }} · Run {{ historySelection.runId }}</p>
+        <p>本页已验证槽位：{{ historyPage.items.length }}；RAW_ONLY 表示仅有已验证原始记录，不是未回包。</p>
+        <table v-if="historyPage.items.length" data-testid="heartbeat-history-table">
+          <thead><tr><th>槽位</th><th>投影</th><th>设备 / 地址 ID</th><th>接收时间</th><th>结果</th><th>RTT (ms)</th></tr></thead>
+          <tbody>
+            <tr v-for="item in historyPage.items" :key="String(item.sequence)">
+              <td>{{ item.sequence }}</td><td>{{ item.projection }}</td>
+              <td v-if="item.fact">{{ item.fact.device_id }} / {{ item.fact.address_id }} · {{ item.fact.role }}</td><td v-else>—</td>
+              <td>{{ item.fact?.received_at ?? '—' }}</td><td>{{ item.fact?.outcome ?? '—' }}</td>
+              <td>{{ item.fact?.rtt_ms ?? '—' }}</td>
+            </tr>
+          </tbody>
+        </table>
+        <p v-else>本页没有已批准的历史槽位。</p>
+        <button v-if="historyPage.has_more" type="button" data-testid="heartbeat-history-next" @click="readPriorHistory(true)">下一页已批准槽位</button>
+      </template>
+    </section>
   </section>
 </template>
 
@@ -175,6 +263,9 @@ onBeforeUnmount(reset)
 .integer-heartbeat h2 { margin: 0; font-size: 16px; }
 .integer-heartbeat p { margin: 0; }
 .heartbeat-controls { display: flex; gap: 8px; flex-wrap: wrap; }
+.heartbeat-prior-history { display: flex; flex-direction: column; gap: 8px; border-top: 1px solid var(--el-border-color); padding-top: 12px; }
+.heartbeat-prior-history h3 { margin: 0; font-size: 14px; }
+.heartbeat-prior-history label { display: flex; flex-direction: column; gap: 3px; min-width: 180px; }
 .integer-heartbeat table { width: 100%; border-collapse: collapse; }
 .integer-heartbeat th, .integer-heartbeat td { padding: 6px 8px; border-bottom: 1px solid var(--el-border-color-lighter); text-align: left; }
 </style>
