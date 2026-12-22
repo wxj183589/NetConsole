@@ -103,6 +103,7 @@ const v2StateLabels: Record<IntegerUnattendedTasks['state'], string> = {
 }
 const v2OwnerLabels: Record<UnattendedOwner, string> = {
   quick_ping: 'Quick Ping', heartbeat: 'Heartbeat', syslog: 'Syslog', fit_ap_optical: '光衰', switch_lldp: '交换机邻居',
+  switch_port_inventory: '交换机端口', ac_fit_ap_resources: 'AC/FIT-AP 资源',
 }
 const v2OwnerStateLabels: Record<string, string> = {
   NOT_CONFIGURED: '未配置', NOT_STARTED: '未启动', ATTEMPTED: '已请求', OWNED: '已接管', BUSY: '运行中', UNKNOWN: '未知',

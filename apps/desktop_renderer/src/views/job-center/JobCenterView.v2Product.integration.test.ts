@@ -48,6 +48,8 @@ function snapshot() {
       syslog: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
       fit_ap_optical: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
       switch_lldp: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
+      switch_port_inventory: { configured: true, state: 'READY', drain: 'UNCONFIRMED' },
+      ac_fit_ap_resources: { configured: true, state: 'READY', drain: 'UNCONFIRMED' },
     },
     coverage: 'CURRENT_HOST_BOUND_ONLY',
     quick_ping_task: {
@@ -83,6 +85,8 @@ describe('JobCenterView V2 product integration', () => {
     expect(wrapper.text()).toContain('Quick Ping')
     expect(wrapper.text()).toContain('结果已验证')
     expect(wrapper.text()).toContain('Heartbeat')
+    expect(wrapper.text()).toContain('交换机端口')
+    expect(wrapper.text()).toContain('AC/FIT-AP 资源')
     expect(wrapper.text()).not.toContain(scope.launchId)
     wrapper.unmount()
   })
