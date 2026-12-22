@@ -909,7 +909,7 @@ it('refuses mixing historical address roles across pages and clears stale chart 
   wrapper.unmount()
 })
 
-it('opens trackside AP and unattended only through explicit product tabs with exact scope', async () => {
+it('leaves trackside AP and unattended to their mature routes, not the temporary Catalog tabs', async () => {
   const siteId = '9007199254740993'
   const launchId = 'a'.repeat(32)
   mocks.listIntegerCatalogDevices.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
@@ -923,10 +923,11 @@ it('opens trackside AP and unattended only through explicit product tabs with ex
   })
   await flushPromises()
   expect(wrapper.find('[data-testid="scoped-trackside"]').exists()).toBe(false)
-  await wrapper.get('[data-testid="integer-product-trackside-ap-tab"]').trigger('click')
-  expect(wrapper.get('[data-testid="scoped-trackside"]').text()).toBe(`${siteId}/${launchId}`)
-  await wrapper.get('[data-testid="integer-product-unattended-tab"]').trigger('click')
-  expect(wrapper.get('[data-testid="scoped-unattended"]').text()).toBe(`${siteId}/${launchId}`)
-  expect(wrapper.find('[data-testid="scoped-trackside"]').exists()).toBe(false)
+  expect(wrapper.find('[data-testid="integer-product-trackside-ap-tab"]').exists()).toBe(false)
+  expect(wrapper.find('[data-testid="integer-product-unattended-tab"]').exists()).toBe(false)
+  expect(wrapper.find('[data-testid="scoped-unattended"]').exists()).toBe(false)
+  expect(wrapper.get('[data-testid="integer-product-catalog-tab"]').attributes('aria-selected')).toBe('true')
+  expect(mocks.listIntegerCatalogDevices).toHaveBeenCalled()
+  expect(mocks.listIntegerCatalogOrganizations).toHaveBeenCalled()
   wrapper.unmount()
 })
