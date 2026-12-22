@@ -1,8 +1,11 @@
 """Operator-only initial import of an approved Static Snapshot; no enrollment."""
 
 from contextlib import ExitStack
+from dataclasses import dataclass
+from hashlib import sha256
 from pathlib import Path
 import re
+import unicodedata
 
 from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import (
     IntegerPersistentAddSiteOperator,
@@ -11,7 +14,9 @@ from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import 
     IntegerPersistentBootstrapPin,
     IntegerPersistentBootstrapResult,
 )
-from netconsole.core.v2_static_snapshot_validation import MAX_SNAPSHOT_BYTES, preflight_static_snapshot
+from netconsole.core.v2_static_snapshot_validation import (
+    MAX_SNAPSHOT_BYTES, StaticSnapshotPreflight, preflight_static_snapshot,
+)
 from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
 
 _FILENAME = re.compile(r"[\w-][\w -]{0,95}\.json", re.ASCII)
@@ -24,7 +29,26 @@ def validate_static_snapshot_filename(filename: object) -> str:
     return filename
 
 
-def import_approved_static_snapshot(
+@dataclass(frozen=True, slots=True)
+class StaticCatalogImportPreview:
+    """Display-only summary of exact approved bytes; never an import grant."""
+
+    site_id: int
+    display_name: str
+    filename: str
+    snapshot_schema: int
+    organizations: int
+    devices: int
+    management_addresses: int
+    ports: int
+    fit_ap_ac: int
+    rail_segments: int
+    fit_ap_segments: int
+    vehicles: int
+    has_syslog_settings: bool
+
+
+def _read_approved_snapshot(
     data_root: Path,
     approval: IntegerPersistentAddSitePin | IntegerPersistentBootstrapPin,
     *,
@@ -32,14 +56,8 @@ def import_approved_static_snapshot(
     inbox_volume_id: str,
     inbox_file_id: str,
     filename: str,
-) -> IntegerPersistentBootstrapResult:
-    """Explicit operator boundary; never derive approval from the incoming file.
-
-    The caller must supply separately approved DATA/site/digest and inbox identity
-    pins. A BootstrapPin is for the first site in a new empty DATA root only;
-    an AddSitePin requires an existing separately approved primary READY site.
-    This service neither selects a site for launch nor creates an enrollment.
-    """
+) -> tuple[bytes, StaticSnapshotPreflight]:
+    """Verify the same native inbox, approval digest, and schema for preview and apply."""
     if type(approval) not in {IntegerPersistentAddSitePin, IntegerPersistentBootstrapPin} or not isinstance(data_root, Path):
         raise ValueError("independently approved DATA and candidate site are required")
     first_site = type(approval) is IntegerPersistentBootstrapPin
@@ -67,9 +85,60 @@ def import_approved_static_snapshot(
     snapshot = preflight_static_snapshot(raw, expected_site_id=candidate.site_id_int)
     if not snapshot.records.get("site_profile"):
         raise ValueError("initial import requires a schema 3 or 4 Static Snapshot")
+    if sha256(raw).hexdigest() != candidate.static_snapshot_sha256:
+        raise ValueError("Static snapshot differs from the independently approved digest")
+    return raw, snapshot
+
+
+def preview_approved_static_snapshot(
+    data_root: Path,
+    approval: IntegerPersistentAddSitePin | IntegerPersistentBootstrapPin,
+    *,
+    inbox: Path,
+    inbox_volume_id: str,
+    inbox_file_id: str,
+    filename: str,
+) -> StaticCatalogImportPreview:
+    """Read only approved inbox; no DATA access, enrollment, or import side effects."""
+    _, snapshot = _read_approved_snapshot(
+        data_root, approval, inbox=inbox, inbox_volume_id=inbox_volume_id,
+        inbox_file_id=inbox_file_id, filename=filename,
+    )
+    records = snapshot.records
+    # Snapshot labels are operator data, not UI markup or instructions. Strip
+    # control/format characters (including bidi controls) in display only.
+    name = str(records["site_profile"][0]["display_name"])
+    safe_name = "".join("�" if unicodedata.category(char).startswith("C") else char for char in name)
+    return StaticCatalogImportPreview(
+        snapshot.site_id, safe_name, filename, 4 if "syslog_settings" in records else 3,
+        *(len(records[key]) for key in ("organizations", "devices", "management_addresses", "ports",
+                                       "fit_ap_ac", "rail_segments", "fit_ap_segments", "vehicles")),
+        bool(records.get("syslog_settings")),
+    )
+
+
+def import_approved_static_snapshot(
+    data_root: Path,
+    approval: IntegerPersistentAddSitePin | IntegerPersistentBootstrapPin,
+    *,
+    inbox: Path,
+    inbox_volume_id: str,
+    inbox_file_id: str,
+    filename: str,
+) -> IntegerPersistentBootstrapResult:
+    """Explicit operator boundary; never derive approval from the incoming file.
+
+    First import requires a new empty approved DATA root; additive import
+    requires the independently approved primary READY site. No enrollment is
+    issued here. Apply always reopens and validates the precise approved bytes.
+    """
+    raw, _ = _read_approved_snapshot(
+        data_root, approval, inbox=inbox, inbox_volume_id=inbox_volume_id,
+        inbox_file_id=inbox_file_id, filename=filename,
+    )
     # The selected existing operator independently checks the digest and actual
     # DATA identity. First import insists on a completely empty root; additive
     # import checks both site IDs and the primary READY receipt.
-    if first_site:
+    if type(approval) is IntegerPersistentBootstrapPin:
         return IntegerPersistentBootstrapOperator(data_root, approval, raw).construct()
     return IntegerPersistentAddSiteOperator(data_root, approval, raw).construct()
