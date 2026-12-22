@@ -559,6 +559,7 @@ def test_readonly_organizations_fit_ap_controller_and_address_pages(enrolled):
         assert client.get(f"{_PATH}/99", params=query, headers=_HEADERS).status_code == 404
         assert client.get(f"{_PATH}/{_SITE}", params=query, headers=_HEADERS).json()["device"]["device_id"] == str(_SITE)
         assert client.post(org_url, headers=_HEADERS).status_code == 405
+        assert client.put(f"{org_url}/1", headers=_HEADERS, json={"name": "blocked", "parent_id": None}).status_code == 405
     assert _snapshot(enrollment.root) == before
 
 
@@ -604,15 +605,47 @@ def test_approved_persistent_writer_uses_native_site_and_preserves_address_histo
             headers=_HEADERS, json={"name": "Synthetic line", "kind": "line", "parent_id": None},
         )
         assert line.status_code == 200
+        parent = client.post(
+            "/api/v2/integer/catalog/organizations", params={"site_id": str(_SITE)},
+            headers=_HEADERS, json={"name": "Synthetic parent", "kind": "line", "parent_id": None},
+        )
+        assert parent.status_code == 200
+        line_id = line.json()["org_id"]
+        parent_id = parent.json()["org_id"]
         device = client.post(
             "/api/v2/integer/catalog/devices", params={"site_id": str(_SITE)}, headers=_HEADERS,
-            json={"name": "Synthetic switch", "kind": "switch", "org_id": line.json()["org_id"],
+            json={"name": "Synthetic switch", "kind": "switch", "org_id": line_id,
                   "primary_address": "192.0.2.40", "backup_address": "2001:db8::40"},
         )
         assert device.status_code == 200
         device_id = device.json()["device_id"]
         detail = client.get(f"{_PATH}/{device_id}", params={"site_id": str(_SITE)}, headers=_HEADERS).json()
         addresses = [(item["address_id"], item["role"], item["address"]) for item in detail["addresses"]["items"]]
+        moved = client.put(
+            f"/api/v2/integer/catalog/organizations/{line_id}", params={"site_id": str(_SITE)},
+            headers=_HEADERS, json={"name": "Synthetic line renamed", "parent_id": parent_id},
+        )
+        assert moved.status_code == 200 and moved.json()["org_id"] == line_id
+        moved_device = client.get(
+            f"{_PATH}/{device_id}", params={"site_id": str(_SITE)}, headers=_HEADERS,
+        ).json()
+        assert moved_device["device"]["org_id"] == line_id
+        assert [(item["address_id"], item["role"], item["address"]) for item in moved_device["addresses"]["items"]] == addresses
+        cycle = client.put(
+            f"/api/v2/integer/catalog/organizations/{parent_id}", params={"site_id": str(_SITE)},
+            headers=_HEADERS, json={"name": "Synthetic parent", "parent_id": line_id},
+        )
+        assert cycle.status_code == 400 and "cycle" in cycle.json()["detail"]
+        duplicate = client.put(
+            f"/api/v2/integer/catalog/organizations/{parent_id}", params={"site_id": str(_SITE)},
+            headers=_HEADERS, json={"name": "Synthetic line renamed", "parent_id": None},
+        )
+        assert duplicate.status_code == 400 and "duplicate" in duplicate.json()["detail"]
+        organizations = client.get(
+            "/api/v2/integer/catalog/organizations", params={"site_id": str(_SITE)}, headers=_HEADERS,
+        ).json()["items"]
+        line_row = next(item for item in organizations if item["org_id"] == line_id)
+        assert line_row["name"] == "Synthetic line renamed" and line_row["parent_org_id"] == parent_id
         edited = client.put(
             f"{_PATH}/{device_id}", params={"site_id": str(_SITE)}, headers=_HEADERS,
             json={"name": "Synthetic switch renamed", "kind": "switch", "org_id": None},

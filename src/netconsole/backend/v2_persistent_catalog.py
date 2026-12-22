@@ -641,6 +641,25 @@ def open_v2_persistent_catalog(
                 raise HTTPException(400, str(exc), headers=_NO_STORE) from exc
             return {**binding, "org_id": encode_id(org_id)}
 
+        @app.put("/api/v2/integer/catalog/organizations/{org_id}")
+        def update_organization(response: Response, site_id: str, org_id: str, payload: object = Body(...)) -> dict:
+            writer = write_scope(site_id, response)
+            if type(payload) is not dict or set(payload) != {"name", "parent_id"}:
+                raise HTTPException(422, "organization edits require name and parent_id", headers=_NO_STORE)
+            identity = _optional_id(org_id)
+            if identity is None:
+                raise HTTPException(400, "persistent V2 organization identity is required", headers=_NO_STORE)
+            try:
+                parent = None if payload["parent_id"] is None else _optional_id(str(payload["parent_id"]))
+                if payload["parent_id"] is not None and parent is None:
+                    raise ValueError("invalid organization parent")
+                saved_id = mutate(writer, lambda site: site.update_organization(identity, payload["name"], parent))
+            except (OSError, sqlite3.DatabaseError) as exc:
+                raise HTTPException(409, "persistent V2 Catalog write could not be committed", headers=_NO_STORE) from exc
+            except ValueError as exc:
+                raise HTTPException(400, str(exc), headers=_NO_STORE) from exc
+            return {**binding, "org_id": encode_id(saved_id)}
+
         if write_session is None:
             # Keep an unapproved persistent Catalog genuinely read-only: do not
             # expose mutation routes that can be mistaken for an authorization failure.
@@ -648,6 +667,7 @@ def open_v2_persistent_catalog(
                 "/api/v2/integer/catalog/devices",
                 "/api/v2/integer/catalog/devices/{device_id}",
                 "/api/v2/integer/catalog/organizations",
+                "/api/v2/integer/catalog/organizations/{org_id}",
             }
             app.router.routes = [route for route in app.router.routes if route.path not in write_paths]
 
