@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { getCopySyslogHistory, type CopySyslogSelection, type CopySyslogPage } from './v2CopySyslogHistory'
+import { getCopySyslogHistory, type SyslogReplaySelection, type CopySyslogPage } from './v2CopySyslogHistory'
 
-const selection: CopySyslogSelection = { siteId: '9007199254740993', launchId: 'e'.repeat(32), kind: 'SYSLOG', deviceId: '9007199254740994', addressId: '17', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
+const selection: SyslogReplaySelection = { siteId: '9007199254740993', launchId: 'e'.repeat(32), kind: 'SYSLOG', deviceId: '9007199254740994', addressId: '17', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
 const from = String(BigInt(Date.parse(selection.from)) * 1_000_000n)
 const before = String(BigInt(Date.parse(selection.before)) * 1_000_000n)
 const cursor = { received_ns: String(BigInt(from) + 123456789n), session_id: 7, raw_stream_id: '9007199254740995', sequence: 3 }

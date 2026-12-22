@@ -9,7 +9,8 @@ import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getIntegerCatalogDevice, getIntegerRuntimeReady, listIntegerCatalogDevices, getIntegerQuickPingHistory,
   integerQuickPingIdText, quickPingHistoryTarget, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerQuickPingFact, type IntegerWireId } from '../../api/v2IntegerCatalog'
 import { getIntegerHistoryIndex, getCopyHeartbeatFact, historyItemCursor, type CopyHeartbeatFact, type HistoryCursor, type HistoryIndexItem, type HistoryIndexPage, type HistoryKind, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
-import { getCopySyslogHistory, type CopySyslogSelection, type CopySyslogPage, type CopySyslogCursor, type CopySyslogFact } from '../../api/v2CopySyslogHistory'
+import { getCopySyslogHistory, type SyslogReplaySelection, type CopySyslogPage, type CopySyslogCursor, type MappedSyslogFact } from '../../api/v2CopySyslogHistory'
+import { getLiveSyslogReplay, type LiveSyslogReplayPage } from '../../api/v2LiveSyslogReplay'
 
 type Scope = { siteId: string; launchId: string }
 const scope = ref<Scope>()
@@ -26,8 +27,8 @@ const addressId = ref('')
 const kind = ref<HistoryKind | 'SYSLOG'>('QUICK_PING')
 const range = ref<Date[]>([])
 const page = ref<HistoryIndexPage>()
-const syslogPage = ref<CopySyslogPage>()
-const queryScope = ref<HistorySelection | CopySyslogSelection>()
+const syslogPage = ref<CopySyslogPage | LiveSyslogReplayPage>()
+const queryScope = ref<HistorySelection | SyslogReplaySelection>()
 const cursors = ref<(HistoryCursor | CopySyslogCursor | undefined)[]>([undefined])
 const pageNumber = ref(0)
 const loading = ref(false)
@@ -50,13 +51,13 @@ const selectedDevice = computed(() => devices.value.find(item => String(item.dev
 const siteName = computed(() => activeSiteContext.value?.displayName || '当前局点')
 const addressLabel = (role: string) => role === 'PRIMARY' ? '主管理地址' : '备用管理地址'
 const format = (value: string) => `${formatBusinessDateTime(value)}.${String(new Date(value).getUTCMilliseconds()).padStart(3, '0')}`
-const selection = computed<HistorySelection | CopySyslogSelection | undefined>(() => {
+const selection = computed<HistorySelection | SyslogReplaySelection | undefined>(() => {
   const current = scope.value, address = selectedAddress.value, [start, end] = range.value || []
   if (!current || !deviceId.value || !address || (address.role !== 'PRIMARY' && address.role !== 'BACKUP')
     || !(start instanceof Date) || !(end instanceof Date) || !Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime())
     || end <= start || end.getTime() - start.getTime() > 31 * 86_400_000) return undefined
   const base = { ...current, deviceId: deviceId.value, addressId: addressId.value, from: start.toISOString(), before: end.toISOString() }
-  if (kind.value === 'SYSLOG') return stoppedCopy.value ? { ...base, kind: 'SYSLOG' } : undefined
+  if (kind.value === 'SYSLOG') return { ...base, kind: 'SYSLOG' }
   return { ...base, kind: kind.value, role: address.role }
 })
 function trustedScope() {
@@ -150,8 +151,9 @@ async function readPage(index: number, after?: HistoryCursor | CopySyslogCursor)
   const controller = historyRequest = new AbortController()
   try {
     if (requested.kind === 'SYSLOG') {
-      if (!stoppedCopy.value || after && !('received_ns' in after)) throw new Error('副本 Syslog 查询范围不匹配')
-      const result = await getCopySyslogHistory(requested, { after: after as CopySyslogCursor | undefined, signal: controller.signal })
+      if (after && (!stoppedCopy.value || !('received_ns' in after))) throw new Error('Syslog 查询范围不匹配')
+      const result = stoppedCopy.value ? await getCopySyslogHistory(requested, { after: after as CopySyslogCursor | undefined, signal: controller.signal })
+        : await getLiveSyslogReplay(requested, controller.signal)
       if (historyRequest !== controller || !current(requested, controller)) return
       syslogPage.value = result
     } else {
@@ -224,8 +226,8 @@ function formatNs(value: string) {
   const ns = BigInt(value), milliseconds = ns / 1_000_000n
   return `${format(new Date(Number(milliseconds)).toISOString())}${String(ns % 1_000_000n).padStart(6, '0')}`
 }
-function syslogRowKey(row: CopySyslogFact) { return `${row.received_ns}:${row.session_id}:${row.raw_stream_id}:${row.sequence}` }
-const syslogColumns: NcTableColumn<CopySyslogFact>[] = [
+function syslogRowKey(row: MappedSyslogFact) { return `${row.received_ns}:${row.session_id}:${row.raw_stream_id}:${row.sequence}` }
+const syslogColumns: NcTableColumn<MappedSyslogFact>[] = [
   { key: 'received_ns', label: '接收时间 (UTC+8)', valueType: 'datetime', displayValue: row => formatNs(row.received_ns) },
   { key: 'source_ip', label: '实际来源 IP', valueType: 'ip' },
   { key: 'transport', label: '协议' },
@@ -247,7 +249,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
     <header class="playback-heading"><h2>运行回放</h2><el-button :icon="Refresh" :loading="catalogLoading" @click="refresh">刷新</el-button></header>
     <div class="playback-toolbar">
       <span>{{ siteName }}</span>
-      <el-select v-model="kind" aria-label="采集来源"><el-option label="快速 Ping" value="QUICK_PING" /><el-option label="Heartbeat" value="HEARTBEAT" /><el-option v-if="stoppedCopy" label="Syslog" value="SYSLOG" /></el-select>
+      <el-select v-model="kind" aria-label="采集来源"><el-option label="快速 Ping" value="QUICK_PING" /><el-option label="Heartbeat" value="HEARTBEAT" /><el-option label="Syslog" value="SYSLOG" /></el-select>
       <el-input v-model="deviceSearch" maxlength="100" clearable placeholder="设备名称" aria-label="搜索设备" @keyup.enter="searchDevices" @clear="searchDevices" />
       <el-button :disabled="catalogLoading || !scope" @click="searchDevices">搜索设备</el-button>
       <el-select v-model="deviceId" filterable :disabled="catalogLoading || !scope" placeholder="选择设备" aria-label="设备"><el-option v-for="device in devices" :key="String(device.device_id)" :value="String(device.device_id)" :label="device.name + (device.retired ? '（已退役）' : '')" /></el-select>
@@ -268,8 +270,9 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <div class="timeline-controls"><el-button :disabled="loading || pageNumber === 0" @click="readPage(pageNumber - 1, cursors[pageNumber - 1])">上一页</el-button><span>第 {{ pageNumber + 1 }} 页</span><el-button :disabled="loading || !page.has_more || page.next_cursor === null" @click="readPage(pageNumber + 1, page.next_cursor ?? undefined)">下一页</el-button></div>
     </section>
     <section v-if="syslogPage" aria-label="Syslog 历史时间轴" class="playback-results">
-      <p class="playback-boundary">整站副本已验证清单内的已提交 Syslog 事实，仅枚举选定设备与地址的已保存映射；不包含未知映射，不推断历史地址角色或无线事件，未重新验证源站 Raw。</p>
-      <NcDataTable table-id="ground-native-copy-syslog" route-key="rail.ground-history-playback" :data="syslogPage.items" :columns="syslogColumns" :row-key="syslogRowKey" max-height="360" empty-text="当前条件没有匹配的已提交事实" auto-height />
+      <p v-if="syslogPage.evidence === 'MANIFEST_BOUND_COMMITTED_FACTS'" class="playback-boundary">整站副本已验证清单内的已提交 Syslog 事实，仅枚举选定设备与地址的已保存映射；不包含未知映射，不推断历史地址角色或无线事件，未重新验证源站 Raw。</p>
+      <p v-else class="playback-boundary">仅读取当前独立批准的一个已关段 Syslog 段（最多 64 条），并按保存的设备/地址身份、接收时间筛选；不代表整站历史，无匹配不代表没有其他事件。</p>
+      <NcDataTable table-id="ground-native-syslog" route-key="rail.ground-history-playback" :data="syslogPage.items" :columns="syslogColumns" :row-key="syslogRowKey" max-height="360" empty-text="当前条件没有匹配的已提交事实" auto-height />
       <div class="timeline-controls"><el-button :disabled="loading || pageNumber === 0" @click="readPage(pageNumber - 1, cursors[pageNumber - 1])">上一页</el-button><span>第 {{ pageNumber + 1 }} 页</span><el-button :disabled="loading || !syslogPage.has_more || syslogPage.next_cursor === null" @click="readPage(pageNumber + 1, syslogPage.next_cursor ?? undefined)">下一页</el-button></div>
     </section>
     <el-alert v-if="factError" :title="factError" type="warning" :closable="false" />

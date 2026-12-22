@@ -6,12 +6,13 @@ import GroundNativeHistoryPlayback from './GroundNativeHistoryPlayback.vue'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 
 const binding = { siteId: '19', launchId: 'a'.repeat(32) }
-const mocks = vi.hoisted(() => ({ ready: vi.fn(), devices: vi.fn(), detail: vi.fn(), index: vi.fn(), facts: vi.fn(), syslog: vi.fn(), runtime: vi.fn(), status: vi.fn() }))
+const mocks = vi.hoisted(() => ({ ready: vi.fn(), devices: vi.fn(), detail: vi.fn(), index: vi.fn(), facts: vi.fn(), syslog: vi.fn(), liveSyslog: vi.fn(), runtime: vi.fn(), status: vi.fn() }))
 vi.mock('../../api/v2IntegerCatalog', async original => ({ ...await original<typeof import('../../api/v2IntegerCatalog')>(),
   getIntegerRuntimeReady: mocks.ready, listIntegerCatalogDevices: mocks.devices, getIntegerCatalogDevice: mocks.detail, getIntegerQuickPingHistory: mocks.facts,
 }))
 vi.mock('../../api/v2IntegerHistoryIndex', async original => ({ ...await original<typeof import('../../api/v2IntegerHistoryIndex')>(), getIntegerHistoryIndex: mocks.index }))
 vi.mock('../../api/v2CopySyslogHistory', () => ({ getCopySyslogHistory: mocks.syslog }))
+vi.mock('../../api/v2LiveSyslogReplay', () => ({ getLiveSyslogReplay: mocks.liveSyslog }))
 vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: mocks.runtime, onPlatformRuntimeStatusChanged: mocks.status }))
 vi.mock('../table/NcDataTable.vue', async () => {
   const { defineComponent, h } = await import('vue')
@@ -73,7 +74,7 @@ it('searches formal device catalog by name rather than loading the entire statio
 
 it('offers copied Syslog only for independently verified stopped-copy readiness and uses the saved mapping', async () => {
   mocks.ready.mockResolvedValue({ ...wire, status: 'ready', profile: 'persistent-readonly', model: 'netconsole-v2-integer', schema_version: 1, stopped_copy_readonly: true })
-  mocks.syslog.mockResolvedValue({ items: [], has_more: false, next_cursor: null })
+  mocks.syslog.mockResolvedValue({ items: [], has_more: false, next_cursor: null, evidence: 'MANIFEST_BOUND_COMMITTED_FACTS' })
   const wrapper = open(); await flushPromises()
   wrapper.findAllComponents({ name: 'ElSelect' })[0]!.vm.$emit('update:modelValue', 'SYSLOG')
   wrapper.findAllComponents({ name: 'ElSelect' })[1]!.vm.$emit('update:modelValue', '17'); await flushPromises()
@@ -83,5 +84,18 @@ it('offers copied Syslog only for independently verified stopped-copy readiness 
   expect(mocks.syslog).toHaveBeenCalledWith({ ...binding, kind: 'SYSLOG', deviceId: '17', addressId: '13', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }, expect.objectContaining({ signal: expect.anything() }))
   expect(mocks.index).not.toHaveBeenCalled()
   expect(wrapper.text()).toContain('不推断历史地址角色或无线事件')
+  wrapper.unmount()
+})
+
+it('reads only the independently approved native Syslog segment for a live product window', async () => {
+  mocks.liveSyslog.mockResolvedValue({ items: [], has_more: false, next_cursor: null, evidence: 'INDEPENDENTLY_VERIFIED_CLOSED_SEGMENT' })
+  const wrapper = open(); await flushPromises()
+  wrapper.findAllComponents({ name: 'ElSelect' })[0]!.vm.$emit('update:modelValue', 'SYSLOG')
+  wrapper.findAllComponents({ name: 'ElSelect' })[1]!.vm.$emit('update:modelValue', '17'); await flushPromises()
+  wrapper.findAllComponents({ name: 'ElSelect' })[2]!.vm.$emit('update:modelValue', '13')
+  wrapper.findComponent({ name: 'ElDatePicker' }).vm.$emit('update:modelValue', [new Date('2026-12-21T00:00:00Z'), new Date('2026-12-22T00:00:00Z')]); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '查询回放')!.trigger('click'); await flushPromises()
+  expect(mocks.liveSyslog).toHaveBeenCalledWith({ ...binding, kind: 'SYSLOG', deviceId: '17', addressId: '13', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }, expect.anything())
+  expect(mocks.syslog).not.toHaveBeenCalled(); expect(wrapper.text()).toContain('不代表整站历史')
   wrapper.unmount()
 })
