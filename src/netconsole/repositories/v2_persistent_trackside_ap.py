@@ -154,7 +154,12 @@ def _read_current(static, dynamic, site_id, page):
         key = row[0], peer["local_interface"], peer.get("neighbor_mac")
         old = candidates[ap].get(key)
         if old is None or row[4] > old[0]:
-            candidates[ap][key] = row[4], peer
+            candidates[ap][key] = row[4], peer, row[1]
+        elif row[4] == old[0] and old[2] != row[1]:
+            # The same port/MAC remains an unambiguous association; equally
+            # recent evidence from different management addresses does not
+            # identify one exact LLDP snapshot to drill down into.
+            candidates[ap][key] = old[0], old[1], None
 
     reported_optical = defaultdict(list)
     for ap, address, interface, ac, source, generation, stamp, rx, tx, proof in optical:
@@ -265,10 +270,10 @@ def read_trackside_ap_business(
                 "ambiguous" if len(optics) > 1 else "not_observed" if not optics else
                 "rx_unavailable" if optics[0][1] is None else "observed"
             )
-            switch_name = interface = mac = rx = lldp_time = optical_time = None
+            switch_name = interface = mac = rx = lldp_time = optical_time = switch_id = switch_address_id = None
             if association == "reported_ip_match":
-                (switch, interface, reported_mac), (lldp_time, _peer) = next(iter(ll.items()))
-                switch_name = devices[switch][0]
+                (switch_id, interface, reported_mac), (lldp_time, _peer, switch_address_id) = next(iter(ll.items()))
+                switch_name = devices[switch_id][0]
                 mac = reported_mac if reported_mac is not None and _MAC.fullmatch(reported_mac) else None
             if optical_state in {"observed", "rx_unavailable"}:
                 optical_time, rx = optics[0]
@@ -278,6 +283,8 @@ def read_trackside_ap_business(
             # either optical threshold verdict; those fields are explicitly null.
             items.append({
                 "fit_ap_id": encode_id(ap), "ac_id": None if ac is None else encode_id(ac),
+                "switch_device_id": None if switch_id is None else encode_id(switch_id),
+                "switch_address_id": None if switch_address_id is None else encode_id(switch_address_id),
                 "planning_state": "segment_recorded" if planned else "not_recorded",
                 "association_state": association, "ap_optical_state": optical_state,
                 "lldp_observed_at_ns": None if lldp_time is None else str(lldp_time),

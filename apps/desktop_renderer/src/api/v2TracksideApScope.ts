@@ -13,6 +13,8 @@ export interface TracksideApFilters { apName?: string; station?: string; station
 export interface TracksideApBusinessRow {
   fit_ap_id: IntegerWireId
   ac_id: IntegerWireId | null
+  switch_device_id?: IntegerWireId | null
+  switch_address_id?: IntegerWireId | null
   planning_state: 'segment_recorded' | 'not_recorded'
   association_state: 'reported_ip_match' | 'ambiguous' | 'not_observed' | 'unavailable'
   ap_optical_state: 'observed' | 'rx_unavailable' | 'ambiguous' | 'not_observed' | 'unavailable'
@@ -105,6 +107,12 @@ export function assertTracksideApPage(
     if (!row) throw new Error('轨旁 AP 记录无效')
     const current = BigInt(tracksideApId(row.fit_ap_id))
     if (row.ac_id !== null) tracksideApId(row.ac_id)
+    if (row.switch_device_id != null) tracksideApId(row.switch_device_id)
+    if (row.switch_address_id != null) tracksideApId(row.switch_address_id)
+    if ((row.switch_address_id != null && row.switch_device_id == null)
+      || (row.switch_device_id != null && row.association_state !== 'reported_ip_match')) {
+      throw new Error('轨旁 AP 交换机关联身份无效')
+    }
     if (
       current <= last || typeof row.ap_name !== 'string' || !row.ap_name
       || !['segment_recorded', 'not_recorded'].includes(row.planning_state)
@@ -142,4 +150,21 @@ export function tracksideApDisplayValue(row: TracksideApBusinessRow, key: Tracks
   // presentation of the same timestamp, not a current collection claim.
   const instant = new Date(Number(BigInt(value) / 1000000n))
   return Number.isNaN(instant.getTime()) ? String(value) : `${instant.toLocaleString()} · ${value} ns`
+}
+
+// Copy the exact visible page, not a station-wide export. Neutralize spreadsheet
+// formula prefixes in device-supplied text and keep verified numeric powers numeric.
+function spreadsheetText(value: string): string {
+  const plain = value.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ')
+  return /^\s*[=+\-@"]/u.test(plain) ? `'${plain}` : plain
+}
+export function tracksideApPageTsv(rows: TracksideApBusinessRow[]): string {
+  return [
+    TRACKSIDE_AP_COLUMNS.map(([, label]) => label).join('\t'),
+    ...rows.map((row) => TRACKSIDE_AP_COLUMNS.map(([key]) => {
+      const value = row[key]
+      if (typeof value === 'number' && Number.isFinite(value)) return String(value)
+      return spreadsheetText(tracksideApDisplayValue(row, key))
+    }).join('\t')),
+  ].join('\r\n')
 }
