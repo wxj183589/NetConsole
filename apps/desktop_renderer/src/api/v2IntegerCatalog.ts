@@ -143,6 +143,8 @@ export interface IntegerQuickPingHistoryOptions {
   priorLaunchId?: string
   afterProbeSequence?: number
   limit?: number
+  receivedFrom?: string
+  receivedBefore?: string
   signal?: AbortSignal
 }
 
@@ -166,6 +168,8 @@ export function getIntegerQuickPingHistory(
   if (options.priorLaunchId !== undefined) params.set('prior_launch_id', options.priorLaunchId)
   if (options.afterProbeSequence !== undefined) params.set('after_probe_sequence', String(options.afterProbeSequence))
   if (options.limit !== undefined) params.set('limit', String(options.limit))
+  if (options.receivedFrom !== undefined) params.set('received_from', options.receivedFrom)
+  if (options.receivedBefore !== undefined) params.set('received_before', options.receivedBefore)
   return apiRequest<IntegerQuickPingHistory>(
     `/api/v2/integer/quick-ping/history?${params}`,
     options.signal ? { signal: options.signal, coalesce: false } : { coalesce: false },
