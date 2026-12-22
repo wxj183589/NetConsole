@@ -1,11 +1,18 @@
 """Synthetic V2 AC resource Current/History projection tests."""
 
-from contextlib import closing
+from contextlib import closing, contextmanager
 from hashlib import sha256
 from threading import Event
+from types import SimpleNamespace
 
 import pytest
 
+from netconsole.application.rail_transit import v2_persistent_ac_resources as ac_resources
+from netconsole.application.rail_transit import v2_persistent_fit_ap_resources as capture
+from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import ApprovedV2CollectorReservation
+from netconsole.application.rail_transit.v2_persistent_ac_resources import ApprovedAcResourceSlot
+from netconsole.core.runtime_mode import RuntimeMode
+from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_collection_tasks import (
     admit_collection_task, finish_collection_task, transition_collection_task,
@@ -80,3 +87,115 @@ def test_resource_snapshot_rejects_stale_and_conflicting_task(enrolled_fit_ap):
             generation_id=approval.request.target.generation_id, observed_at_ns=201,
             evidence=sha256(b"second").hexdigest(), resources=[{"ap_name": "AP-02"}],
         )
+
+
+def test_ac_resource_capture_persists_raw_before_facts_and_reopens(enrolled_fit_ap, monkeypatch):
+    site, approval, *_ = enrolled_fit_ap
+    ac_address = site.register_management_address(approval.request.ac_id, "PRIMARY", "192.0.2.13")
+    enrollment = approval.reservation.enrollment
+    request = capture.IntegerAcResourceCapture(
+        site.site_id, approval.request.target.source_id, approval.request.target.generation_id,
+        approval.request.ac_id, ac_address, "PRIMARY", "192.0.2.13",
+    )
+    raw_folder = site.directory / "raw" / "ac_fit_ap_resources" / "session-12"
+    raw_folder.mkdir(parents=True)
+    raw_path, receipt_path = raw_folder / "1.raw", raw_folder / "1.receipt"
+    raw_path.write_bytes(b"")
+    receipt_path.write_bytes(b"")
+    dynamic_path = site.directory / "dynamic.sqlite3"
+    identities = {
+        raw_folder: bytes.fromhex("2" * 32), raw_path: bytes.fromhex("3" * 32),
+        receipt_path: bytes.fromhex("4" * 32), dynamic_path: bytes.fromhex("1" * 32),
+    }
+
+    class Driver:
+        def open_checked(self, path, _stack, **_options):
+            return path, SimpleNamespace(
+                volume=int(enrollment.approved_root_volume_id, 16),
+                file_id=identities.get(path, bytes.fromhex("5" * 32)),
+            )
+
+        def snapshot_length(self, path, limit):
+            length = path.stat().st_size
+            if length > limit:
+                raise ValueError("synthetic snapshot exceeds bound")
+            return length
+
+        def read_snapshot(self, path, size):
+            return path.read_bytes()[:size]
+
+    @contextmanager
+    def pin(root):
+        assert root == enrollment.root
+        yield SimpleNamespace(
+            api=Driver(), acl=SimpleNamespace(check=lambda *_args, **_kwargs: None),
+            file_id=enrollment.approved_root_file_id, volume_id=enrollment.approved_root_volume_id,
+        )
+
+    @contextmanager
+    def reserve(_reservation, *, approved_static_file_id=None):
+        assert approved_static_file_id in (None, "5" * 32)
+        view = _ReadOnlySite(site.directory, site.site_id, Event())
+        try:
+            yield view
+        finally:
+            view.closed.set()
+
+    monkeypatch.setattr(ac_resources, "pin_persistent_windows_root", pin)
+    monkeypatch.setattr(ac_resources, "_reserve_persistent_v2_collector", reserve)
+    monkeypatch.setattr(ac_resources, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    monkeypatch.setattr(capture, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    monkeypatch.setattr(capture, "time_ns", lambda: 101)
+    original_publish_pair = ac_resources._publish_approved_empty_pair
+    monkeypatch.setattr(
+        ac_resources, "_publish_approved_empty_pair",
+        lambda *args, **kwargs: original_publish_pair(
+            *args, **kwargs, write_and_flush=lambda path, data: path.write_bytes(data),
+        ),
+    )
+    reservation = ApprovedV2CollectorReservation(enrollment, "d" * 32)
+    slot = ApprovedAcResourceSlot(
+        reservation, request, 12, "1" * 32, "2" * 32, "3" * 32, "4" * 32, "5" * 32,
+    )
+    outputs = {
+        "display wlan ap all": "AP name APID State Model Serial ID Group name Online time\nAP-01 1 R/M WA6624X SN-01 default 1:00:00\n",
+        "display wlan ap all address": "AP name IP address MAC address\nAP-01 192.0.2.41 0011-2233-4455\n",
+        "display wlan ap all radio": "AP name RID State Channel BW Usage TxPower Clients\nAP-01 1 Up 149 40 27 17 0\n",
+    }
+
+    class Session:
+        host = "192.0.2.13"
+
+        def send_command_timing(self, command, **_kwargs):
+            return outputs[command]
+
+    projection = ac_resources.capture_approved_ac_resources(
+        slot, session=Session(), budget=ResourceBudget(),
+        sample=lambda: ResourceSample(ResourceBudget().disk_soft_bytes + 1), stop=Event(),
+    )
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    admission = admit_collection_task(
+        view, operation="AC_FIT_AP_RESOURCES", session_id=12,
+        source_id=request.source_id, generation_id=request.generation_id,
+        device_id=request.ac_id, address_id=request.address_id, role=request.role,
+        admitted_at_ns=100,
+    )
+    transition_collection_task(view, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
+    transition_collection_task(view, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+    assert ac_resources.publish_approved_ac_resources(projection, task_id=admission.task_id) == 1
+    finish_collection_task(
+        view, admission, outcome="OBSERVED", fact_count=1,
+        raw_receipt_sha256=projection.receipt_sha256, raw_file_id="3" * 32,
+        receipt_file_id="4" * 32, raw_locator="ac_fit_ap_resources/session-12/1.raw",
+        observed_at_ns=projection.observed_at_ns,
+    )
+    assert raw_path.read_bytes() == projection.raw_payload
+    assert receipt_path.stat().st_size > 0
+    current = read_fit_ap_resource_current(view, ac_id=request.ac_id, address_id=request.address_id)
+    assert current["status"] == "observed" and current["items"][0]["ap_name"] == "AP-01"
+    with closing(site._open("history")) as db:
+        assert db.execute("SELECT task_id,raw_receipt_sha256 FROM collection_history_index").fetchone() == (
+            admission.task_id, projection.receipt_sha256,
+        )
+    restarted = _ReadOnlySite(site.directory, site.site_id, Event())
+    assert read_fit_ap_resource_current(restarted, ac_id=request.ac_id, address_id=request.address_id)["status"] == "observed"
