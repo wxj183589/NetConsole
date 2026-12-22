@@ -17,6 +17,8 @@ interface FixedOperatorCatalogActivation {
 
 export type ApprovedCatalogActivation = DirectApprovedCatalogActivation | FixedOperatorCatalogActivation
 
+export function validateCatalogApproval(approval: unknown): ApprovedCatalogActivation
+
 export type StaticExportResult = 'saved' | 'exists' | 'failed' | 'unconfirmed'
 
 export interface OwnedPersistentCatalog {

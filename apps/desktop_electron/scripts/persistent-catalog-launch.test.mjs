@@ -1,7 +1,13 @@
 import assert from 'node:assert/strict'
+import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
 import { test } from 'node:test'
-import { confirmCatalogReadiness, dispatchCatalogDesktopEntry, selectCatalogDesktopEntry } from './persistent-catalog-launch.mjs'
+import {
+  confirmCatalogReadiness,
+  dispatchCatalogDesktopEntry,
+  selectCatalogDesktopEntry,
+  validateCatalogApproval,
+} from './persistent-catalog-launch.mjs'
 
 const flag = '--v2-persistent-catalog'
 
@@ -49,4 +55,32 @@ test('readiness requires existing session header, no-store, exact persistent sco
     }
     await assert.rejects(confirmCatalogReadiness({ ...config, token: 'wrong', port }), /not authenticated/)
   } finally { await new Promise(resolve => server.close(resolve)) }
+})
+
+test('Catalog host handoff rejects uncontracted collection capabilities without echoing paths or credentials', () => {
+  const operatorDirectory = 'C:\\private\\NetConsole-V2-Operator'
+  const pythonExecutable = 'C:\\private\\python.exe'
+  const backendSourceRoot = 'C:\\private\\src'
+  const secret = 'operator-approval-secret-never-echo'
+  for (const capability of ['quickPingApproval', 'syslogApproval', 'capabilities']) {
+    assert.throws(() => validateCatalogApproval({
+      operatorDirectory, pythonExecutable, backendSourceRoot, [capability]: secret,
+    }), error => {
+      assert.match(error.message, /unsupported capability/)
+      assert.doesNotMatch(error.message, new RegExp(operatorDirectory.replaceAll('\\', '\\\\')))
+      assert.doesNotMatch(error.message, new RegExp(secret))
+      return true
+    })
+  }
+  assert.throws(() => validateCatalogApproval({
+    controlDirectory: operatorDirectory, controlVolumeId: '0123456789abcdef', controlFileId: 'a'.repeat(32),
+    siteId: '1', pythonExecutable, backendSourceRoot, quickPingApproval: secret,
+  }), /unsupported capability/)
+})
+
+test('persistent renderer preload has no approval-minting channel', () => {
+  const preload = readFileSync(new URL('../src/preload/persistent-catalog.ts', import.meta.url), 'utf8')
+  assert.match(preload, /getRuntimeConfig/)
+  assert.doesNotMatch(preload, /approval|quick.?ping|syslog/i)
+  assert.doesNotMatch(preload, /ipcRenderer\.(send|sendSync)/)
 })

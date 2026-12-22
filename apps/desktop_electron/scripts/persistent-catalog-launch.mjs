@@ -30,12 +30,25 @@ export function dispatchCatalogDesktopEntry(argv, packaged, { legacy, catalog, p
   return catalog()
 }
 
-function validateApproval(approval) {
+const fixedApprovalKeys = new Set(['operatorDirectory', 'pythonExecutable', 'backendSourceRoot'])
+const directApprovalKeys = new Set([
+  'controlDirectory', 'controlVolumeId', 'controlFileId', 'siteId', 'pythonExecutable', 'backendSourceRoot',
+])
+
+export function validateCatalogApproval(approval) {
   const absolute = value => typeof value === 'string' && isAbsolute(value) && !value.includes('\0')
-  if (!approval || !absolute(approval.pythonExecutable) || !absolute(approval.backendSourceRoot)) {
+  if (!approval || typeof approval !== 'object' || Array.isArray(approval)) {
     throw new Error('Catalog activation unavailable')
   }
-  if ('operatorDirectory' in approval) {
+  const fixedSelection = Object.prototype.hasOwnProperty.call(approval, 'operatorDirectory')
+  const allowedKeys = fixedSelection ? fixedApprovalKeys : directApprovalKeys
+  if (Reflect.ownKeys(approval).some(key => typeof key !== 'string' || !allowedKeys.has(key))) {
+    throw new Error('Catalog approval contains unsupported capability')
+  }
+  if (!absolute(approval.pythonExecutable) || !absolute(approval.backendSourceRoot)) {
+    throw new Error('Catalog activation unavailable')
+  }
+  if (fixedSelection) {
     if (!absolute(approval.operatorDirectory) || 'controlDirectory' in approval || 'siteId' in approval) {
       throw new Error('Catalog operator selection unavailable')
     }
@@ -88,25 +101,26 @@ export async function confirmCatalogReadiness({ port, token, launchId, siteId, s
 }
 
 export async function launchApprovedCatalog(approved, { timeoutMs = 6000, requestedSiteId } = {}) {
-  const { pythonExecutable, backendSourceRoot } = validateApproval(approved)
-  const fixedSelection = 'operatorDirectory' in approved
+  const validated = validateCatalogApproval(approved)
+  const { pythonExecutable, backendSourceRoot } = validated
+  const fixedSelection = Object.prototype.hasOwnProperty.call(validated, 'operatorDirectory')
   if (requestedSiteId !== undefined && (!fixedSelection || !canonicalSite(requestedSiteId))) {
     throw new Error('Unapproved Catalog selection key')
   }
   let siteChoices = []
   let exportDirectory
   let importSiteId
-  let siteId = fixedSelection ? undefined : approved.siteId
+  let siteId = fixedSelection ? undefined : validated.siteId
   const launchId = randomBytes(16).toString('hex')
   const token = randomBytes(32).toString('base64url')
   const wireId = id => BigInt(id) <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(id) : id
   const selectionWire = fixedSelection ? {
-    operator_directory: approved.operatorDirectory,
+    operator_directory: validated.operatorDirectory,
     ...(requestedSiteId === undefined ? {} : { requested_site_id: wireId(requestedSiteId) }),
   } : {
-    control_directory: approved.controlDirectory, control_volume_id: approved.controlVolumeId,
-    control_file_id: approved.controlFileId,
-    site_id: wireId(approved.siteId),
+    control_directory: validated.controlDirectory, control_volume_id: validated.controlVolumeId,
+    control_file_id: validated.controlFileId,
+    site_id: wireId(validated.siteId),
   }
   // Only the installed native Python receives approved paths, via inherited
   // stdin. No repository/data selector, user profile or credential env reaches it.
