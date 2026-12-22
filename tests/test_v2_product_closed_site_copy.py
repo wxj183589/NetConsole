@@ -130,8 +130,8 @@ def approved_closed_copy(copy_destination, tmp_path, monkeypatch):  # noqa: F811
         approval_path.write_bytes(_wire(value))
 
     stage(approval)
-    assert launch.consume_product_native_launch(selection, receipt) == _LAUNCH
     return SimpleNamespace(
+        consume=lambda: launch.consume_product_native_launch(selection, receipt),
         source=source, destination=destination, receipt=receipt, selection=selection,
         control=control, driver=driver, intent=intent, approval=approval, stage=stage,
         active=active, held_profiles=held_profiles,
@@ -145,6 +145,7 @@ def test_real_copy_pipeline_only_after_current_clean_close_and_cold_reads_comple
     f = approved_closed_copy
     target = f.destination.parent / f.destination.name
     original = _directory_rows(f.source.directory)
+    assert f.consume() == _LAUNCH
     with pytest.raises(FileNotFoundError):
         f.copy()
     assert not target.exists()
@@ -173,6 +174,7 @@ def test_real_copy_pipeline_only_after_current_clean_close_and_cold_reads_comple
                                     "active-writer", "overlapping-data", "overlapping-control"])
 def test_refuses_unapproved_stale_or_active_copy_before_destination_creation(approved_closed_copy, fault):
     f = approved_closed_copy
+    assert f.consume() == _LAUNCH
     f.close()
     if fault == "missing-approval":
         f.approval_path.unlink()
@@ -197,3 +199,122 @@ def test_refuses_unapproved_stale_or_active_copy_before_destination_creation(app
         f.copy()
     assert not list(f.destination.parent.iterdir())
     assert not f.held_profiles
+
+
+
+@pytest.mark.parametrize("mode", ["copy", "ordinary-close", "wrong-launch", "failed-drain", "proof-failure", "grant-changed"])
+def test_real_child_pipe_copies_only_after_lease_exit_and_proof(approved_closed_copy, monkeypatch, mode):
+    import json
+    from io import StringIO
+    import os
+    from threading import Event, Thread
+    import uvicorn
+    from fastapi import FastAPI
+    from netconsole.backend import v2_persistent_catalog_child as child
+    from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider
+    from netconsole.storage import v2_persistent_bootstrap as native
+
+    f = approved_closed_copy
+    ready, stopped, lease_closed = Event(), Event(), Event()
+    calls = []
+
+    @contextmanager
+    def owner(_enrollment, **kwargs):
+        assert kwargs["launch_id"] == _LAUNCH
+        app = FastAPI()
+        app.state.request_quick_ping_shutdown = stopped.set
+        app.state.probe_owned_shutdown = lambda: "closed" if stopped.is_set() and mode != "failed-drain" else "failed"
+        try:
+            yield app
+        finally:
+            lease_closed.set()
+
+    @contextmanager
+    def runtime(_path):
+        yield
+
+    def missing(*_args):
+        raise FileNotFoundError
+
+    real_copy = child.copy_closed_product_site
+    def copy_after_close(*args, **kwargs):
+        assert stopped.is_set() and lease_closed.is_set()
+        assert (f.control / f"product-native-launch-{_LAUNCH}-closed.proof").exists()
+        calls.append("copy")
+        return real_copy(*args, **kwargs)
+
+    monkeypatch.setattr(child, "read_fixed_catalog_selection", lambda _: f.selection)
+    monkeypatch.setattr(child, "read_fixed_catalog_roster", lambda *_: {})
+    monkeypatch.setattr(child, "read_approved_catalog_receipt", lambda *_a, **_k: f.receipt)
+    monkeypatch.setattr(child, "_mount_fixed_renderer", lambda *_: None)
+    monkeypatch.setattr(child, "open_static_export_destination", missing)
+    monkeypatch.setattr(child, "read_static_catalog_import_approval", missing)
+    monkeypatch.setattr(child, "rotate_stopped_product_native_launch", missing)
+    monkeypatch.setattr(native, "pin_operator_private_windows_profile", runtime)
+    monkeypatch.setattr(child, "copy_closed_product_site", copy_after_close)
+    if mode == "proof-failure":
+        monkeypatch.setattr(child, "persist_product_native_launch_closed", missing)
+    real_startup = uvicorn.Server.startup
+
+    async def startup(server, *args, **kwargs):
+        await real_startup(server, *args, **kwargs)
+        if server.started:
+            ready.set()
+    monkeypatch.setattr(uvicorn.Server, "startup", startup)
+
+    input_read, input_write = os.pipe()
+    output, result = StringIO(), []
+    with os.fdopen(input_read) as incoming, os.fdopen(input_write, "w") as sender:
+        receiver = Thread(target=lambda: result.append(child.serve_from_parent(
+            incoming, output, app_owner=owner, product_approval_provider=ProductCollectorApprovalProvider(),
+        )), daemon=True)
+        receiver.start()
+        try:
+            sender.write(json.dumps({
+                "schema": 1, "profile": "persistent-readonly", "session_token": "synthetic-copy-session-token-32chars",
+                "operator_directory": str(f.control.parent), "launch_id": "b"*32,
+            }) + "\n")
+            sender.flush()
+            assert ready.wait(5), output.getvalue()
+            assert not calls and not (f.destination.parent / f.destination.name).exists()
+            if mode == "grant-changed":
+                f.stage({**f.approval, "destination_name": "different-target"})
+            request = {"command": "shutdown"} if mode == "ordinary-close" else {
+                "command": "stop-and-copy-site", "request_id": "c"*32, "site_id": str(f.source.site_id),
+                "launch_id": "b"*32 if mode == "wrong-launch" else _LAUNCH,
+            }
+            sender.write(json.dumps(request) + "\n")
+            sender.flush()
+            receiver.join(10)
+        finally:
+            sender.close()
+            receiver.join(10)
+    assert not receiver.is_alive() and result == [0]
+    events = [json.loads(line) for line in output.getvalue().splitlines()]
+    target = f.destination.parent / f.destination.name
+    assert events[0]["stopped_site_copy_target"] == str(target)
+    assert events[-1] == {"event": "closed"}
+    if mode == "ordinary-close":
+        assert len(events) == 2 and not calls
+    else:
+        assert events[1] == {
+            "event": "stopped-site-copy", "request_id": "c"*32,
+            "status": "saved" if mode == "copy" else "unconfirmed" if mode == "grant-changed" else "failed",
+        }
+        assert calls == (["copy"] if mode in {"copy", "grant-changed"} else [])
+    assert target.exists() is (mode == "copy")
+    assert not (target.parent / "different-target").exists()
+    manifest = f.control / f"product-stopped-site-copy-{_LAUNCH}.manifest.json"
+    result_proof = f.control / f"product-stopped-site-copy-{_LAUNCH}-result.proof"
+    if mode == "copy":
+        proof = json.loads(result_proof.read_bytes())
+        assert proof["manifest_sha256"] == sha256(manifest.read_bytes()).hexdigest()
+        assert proof["destination"] == str(target)
+        enrollment = copy_read.TrustedStoppedSiteCopyEnrollment(
+            target, f.source.site_id, proof["destination_volume_id"], proof["destination_file_id"],
+            proof["manifest_sha256"], approved_destination_parent_file_id=proof["destination_parent_file_id"],
+        )
+        with copy_read.open_verified_stopped_site_copy(enrollment, manifest.read_bytes()) as site:
+            assert IntegerCatalog(site).list_devices().items[0].name == "Copied switch"
+    else:
+        assert not manifest.exists() and not result_proof.exists()

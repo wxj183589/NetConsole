@@ -23,6 +23,7 @@ from netconsole.application.rail_transit.v2_static_catalog_publish import (
 )
 from netconsole.application.rail_transit.v2_trackside_ap_export import publish_trackside_ap_workbook
 from netconsole.backend.v2_persistent_catalog import open_v2_persistent_catalog
+from netconsole.backend.v2_product_closed_site_copy import copy_closed_product_site, preview_stopped_product_copy
 from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider
 from netconsole.backend.v2_product_fit_ap_credentials import PendingFitApCredential, PendingSwitchLldpCredential, PrivateFitApCredential
 from netconsole.backend.v2_product_fit_ap_optical_approval import _hold_native_grant
@@ -211,6 +212,8 @@ def serve_from_parent(
     switch_prompt = None
     approved_launch = None
     shutdown_confirmed = False
+    copy_action = None
+    copy_request_id = None
     try:
         request = _read_control(control)
         if type(request) is dict and "fit_ap_credential" in request:
@@ -450,10 +453,31 @@ def serve_from_parent(
                     raise ValueError("Static import approval changed")
                 current.apply(receipt.root)
 
+            if approved_launch is not None and product_approval_provider is not None:
+                try:
+                    copy_action = preview_stopped_product_copy(selection, receipt, approved_launch)
+                except (OSError, RuntimeError, ValueError, TypeError):
+                    pass
+
             def stop() -> None:
+                nonlocal copy_request_id, copy_action
                 try:
                     while True:
                         command = _read_control(control)
+                        if type(command) is dict and command.get("command") == "stop-and-copy-site":
+                            if _hex(command.get("request_id"), 32):
+                                copy_request_id = command["request_id"]
+                            try:
+                                if (
+                                    copy_action is None or copy_request_id is None
+                                    or command.keys() != {"command", "request_id", "site_id", "launch_id"}
+                                    or decode_id(command["site_id"]) != site_id
+                                    or command["launch_id"] != approved_launch
+                                ):
+                                    copy_action = None
+                            except ValueError:
+                                copy_action = None
+                            break
                         if not (
                             _export_command(
                                 command, destination=export_destination, site_id=site_id,
@@ -502,7 +526,8 @@ def serve_from_parent(
                 {"trackside_ap_export": True} if can_export_trackside_ap else {}
             ), **(
                 {"import_site_id": str(import_approval.target_site_id)} if import_approval is not None else {}
-            ), **({"fit_ap_credential_scope": prompt_credential.scope} if prompt_credential is not None else {}),
+            ), **({"stopped_site_copy_target": copy_action.target} if copy_action is not None else {}),
+                **({"fit_ap_credential_scope": prompt_credential.scope} if prompt_credential is not None else {}),
                 **({"switch_lldp_credential_scope": switch_prompt.scope} if switch_prompt is not None else {}))
             Thread(target=stop, name="v2-catalog-owned-control", daemon=True).start()
             failed = "shutdown-unconfirmed"
@@ -529,11 +554,24 @@ def serve_from_parent(
         # can publish durable close evidence for the exact consumed launch.
         # If persistence fails the original closure event still describes
         # the closed child; future rotation rejects the missing/partial proof.
+        close_proof_saved = False
         if approved_launch is not None and shutdown_confirmed:
             try:
                 persist_product_native_launch_closed(selection, receipt, approved_launch)
+                close_proof_saved = True
             except (OSError, RuntimeError, ValueError, TypeError):
                 pass
+        if copy_request_id is not None:
+            status = "failed"
+            if copy_action is not None and close_proof_saved:
+                try:
+                    copy_closed_product_site(selection, receipt, approved_launch, action=copy_action)
+                    status = "saved"
+                except FileExistsError:
+                    status = "exists"
+                except (OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
+                    status = "unconfirmed"
+            _event(output, "stopped-site-copy", request_id=copy_request_id, status=status)
         _event(output, "closed")
         return 0
     except Exception:
