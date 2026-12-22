@@ -641,15 +641,6 @@ def open_v2_persistent_catalog(
                     quick_ping_state = "COMPLETED"
                     quick_ping_facts = facts
                     quick_ping_raw_records = int(getattr(application, "raw_records", 0))
-                    if completion is not None:
-                        app.state.quick_ping_completion = completion
-                        try:
-                            saved = application.persist_completion(completion)
-                        except (OSError, RuntimeError, TypeError, ValueError):
-                            quick_ping_completion_witness = "UNCONFIRMED"
-                        else:
-                            quick_ping_completion_witness = "PERSISTED" if saved else "NOT_REQUESTED"
-                        app.state.quick_ping_completion_witness = quick_ping_completion_witness
             except QuickPingStopped:
                 with quick_ping_lock:
                     quick_ping_state = "CANCELLED"
@@ -672,6 +663,16 @@ def open_v2_persistent_catalog(
                 raise HTTPException(503, "Quick Ping drain is not confirmed", headers=_NO_STORE)
             if error is not None:
                 raise error from None
+            if completion is not None:
+                with quick_ping_lock:
+                    app.state.quick_ping_completion = completion
+                    try:
+                        saved = application.persist_completion(completion)
+                    except (OSError, RuntimeError, TypeError, ValueError):
+                        quick_ping_completion_witness = "UNCONFIRMED"
+                    else:
+                        quick_ping_completion_witness = "PERSISTED" if saved else "NOT_REQUESTED"
+                    app.state.quick_ping_completion_witness = quick_ping_completion_witness
             response.headers.update(_NO_STORE)
             if quick_ping_state == "COMPLETED":
                 completed = {**binding, "status": "completed", "facts": quick_ping_facts}

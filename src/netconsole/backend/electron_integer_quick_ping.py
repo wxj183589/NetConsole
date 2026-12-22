@@ -82,10 +82,12 @@ class IntegerQuickPingDesktopApplication:
         return self._adapter.raw_records
 
     def request_stop(self) -> bool:
-        return self._adapter.request_stop()
+        adapter = getattr(self, "_adapter", None)
+        return True if adapter is None else adapter.request_stop()
 
     def release_after_confirmed_exit(self) -> bool:
-        return self._adapter.release_after_confirmed_exit()
+        adapter = getattr(self, "_adapter", None)
+        return True if adapter is None else adapter.release_after_confirmed_exit()
 
 
 class IntegerQuickPingTestApplication:
