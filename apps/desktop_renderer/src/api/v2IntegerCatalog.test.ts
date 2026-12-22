@@ -62,4 +62,23 @@ describe('V2 integer catalog API', () => {
     )
     expect(calls[1]?.[1]).not.toHaveProperty('method')
   })
+
+  it('passes only the approved prior-run scope and bounded page cursor', async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      model: 'netconsole-v2-integer', schema_version: 1, site_id: '41', launch_id: 'b'.repeat(32),
+      prior_launch_id: 'a'.repeat(32), task_id: '9007199254740993', session_id: '9007199254740994',
+      has_more: true, next_cursor: 0, facts: [],
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await getIntegerQuickPingHistory('41', 'b'.repeat(32), '9007199254740993', '9007199254740994', {
+      priorLaunchId: 'a'.repeat(32), afterProbeSequence: 0, limit: 1,
+      signal: new AbortController().signal,
+    })
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      `/api/v2/integer/quick-ping/history?site_id=41&launch_id=${'b'.repeat(32)}&task_id=9007199254740993&session_id=9007199254740994&prior_launch_id=${'a'.repeat(32)}&after_probe_sequence=0&limit=1`,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    )
+  })
 })
