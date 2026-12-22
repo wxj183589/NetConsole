@@ -219,6 +219,22 @@ def _seed_copy_reader_http_fixture(source, *, quick_ping_fault=None):
             _hb(10, 1, "2026-12-22T08:00:00.000+08:00", site=source.site_id),
             _hb(10, 2, "2026-12-22T00:10:00.000+00:00", site=source.site_id),
         ])
+    with closing(sqlite3.connect(source.directory / "history.sqlite3")) as db, db:
+        db.execute(foundation._SYSLOG_FACTS_DDL)
+        db.execute(foundation._SYSLOG_BY_SEGMENT_DDL)
+        timestamp = 1797897600000000000
+        db.executemany("INSERT INTO syslog_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [
+            (11, 12, seq, 13, 1, transport, "192.0.2.9", 514, timestamp + offset,
+             24, "a"*64, "c"*64, "fixture", "PARSED", "RFC5424", 14, message,
+             "2026-12-22T08:00:00+08:00", "2026-12-22T08:00:00+08:00", mapped_device, address, state)
+            for seq, offset, transport, message, mapped_device, address, state in [
+                (1, 0, "TCP", "ordinary log", device, 2, "MAPPED"),
+                (2, 0, "UDP", "unclassified radio text", device, 2, "MAPPED"),
+                (3, 1, "UDP", "other address", device, 3, "MAPPED"),
+                (4, 2, "UDP", "unmapped", None, None, "UNMAPPED"),
+                (5, 100, "TCP", "outside window", device, 2, "MAPPED"),
+            ]
+        ])
     # The manifest independently binds this synthetic completed Tasks/History pair.
     with closing(sqlite3.connect(source.directory / "tasks.sqlite3")) as db, db:
         db.execute(foundation._QUICK_PING_ADMISSION_DDL)

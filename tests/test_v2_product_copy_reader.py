@@ -290,3 +290,48 @@ def test_copy_heartbeat_fact_is_exact_selected_committed_observation(reader_copy
             assert client.get(path, params=query, headers=_HEADERS).status_code == 503
     assert _directory_rows(f.source.directory) == source_before
     assert _directory_rows(result.directory) == copy_before
+
+
+def test_copy_syslog_manifest_bound_saved_identity_and_bounded_cursor(reader_copy):
+    f, result, device, _, record, stage, source_before, copy_before = reader_copy
+    stage(record)
+    path = _PREFIX + "/history-index/syslog-facts"
+    start = 1797897600000000000
+    query = dict(site_id=str(result.site_id), requested_launch_id=_LAUNCH, device_id=str(device),
+                 address_id="2", received_from_ns=str(start), received_before_ns=str(start+10), limit=1)
+    with reader.hold_approved_product_copy_reader(f.control.parent) as (enrollment, manifest):
+        with open_v2_stopped_copy_catalog(enrollment, manifest, session_token=_TOKEN, launch_id=_LAUNCH) as app:
+            with TestClient(app) as client:
+                assert client.get(path, params=query).status_code == 401
+                response = client.get(path, params=query, headers=_HEADERS)
+                assert response.status_code == 200, response.text
+                page = response.json()
+                assert page["evidence"] == "MANIFEST_BOUND_COMMITTED_FACTS"
+                assert page["coverage"] == "MAPPED_COMMITTED_FACTS_ONLY"
+                assert page["has_more"]
+                item = page["items"][0]
+                assert item["message"] == "ordinary log" and item["transport"] == "TCP"
+                assert item["received_ns"] == str(start)
+                assert item["device_time_with_offset"] == "2026-12-22T08:00:00+08:00"
+                assert item["reported_time_text"] == item["device_time_with_offset"]
+                assert not ({"role", "radio_event", "capture_launch_id", "source_id", "generation_id"} & item.keys())
+                cursor = {"after_" + k: v for k, v in page["next_cursor"].items()}
+                tail = client.get(path, params={**query, **cursor}, headers=_HEADERS).json()
+                assert not tail["has_more"] and tail["next_cursor"] is None
+                assert tail["items"][0]["transport"] == "UDP"
+                assert tail["items"][0]["message"] == "unclassified radio text"
+                for changes, code in [
+                    ({"site_id": "1"}, 409), ({"requested_launch_id": "0"*32}, 409),
+                    ({"role": "PRIMARY"}, 400), ({"capture_launch_id": "a"*32}, 400),
+                    ({"received_before_ns": str(start)}, 400),
+                    ({"received_before_ns": str(start+32*86400*10**9)}, 400),
+                    ({"after_sequence": "1"}, 400),
+                    ({**cursor, "after_sequence": "3"}, 403),
+                    ({**cursor, "address_id": "3"}, 403),
+                ]:
+                    assert client.get(path, params={**query, **changes}, headers=_HEADERS).status_code == code
+                assert client.post(path, params=query, headers=_HEADERS).status_code == 405
+        with TestClient(app) as client:
+            assert client.get(path, params=query, headers=_HEADERS).status_code == 503
+    assert _directory_rows(f.source.directory) == source_before
+    assert _directory_rows(result.directory) == copy_before

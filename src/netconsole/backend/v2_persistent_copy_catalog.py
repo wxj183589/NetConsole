@@ -34,6 +34,7 @@ from netconsole.repositories.v2_integer_site_copy_read import TrustedStoppedSite
 from netconsole.repositories.v2_persistent_history_index import HistoryIndexCursorInvalid, HistoryIndexUnavailable, read_history_index
 from netconsole.repositories.v2_persistent_quick_ping_facts import read_stopped_copy_quick_ping_facts
 from netconsole.repositories.v2_persistent_heartbeat_facts import read_stopped_copy_heartbeat_fact
+from netconsole.repositories.v2_persistent_syslog_facts import read_stopped_copy_syslog_facts
 
 _NO_STORE = {"Cache-Control": "no-store"}
 
@@ -232,6 +233,62 @@ def open_v2_stopped_copy_catalog(
                          "probe_sequence": encode_id(row[10]) if row[10] else 0,
                          "outcome": row[11], "rtt_ms": row[12], "timeout_ms": row[13]},
             }
+
+        @app.get("/api/v2/integer/history-index/syslog-facts")
+        def syslog_facts(
+            request: Request, response: Response, site_id: str, requested_launch_id: str,
+            device_id: str, address_id: str, received_from_ns: str, received_before_ns: str,
+            after_received_ns: str | None = None, after_session_id: str | None = None,
+            after_raw_stream_id: str | None = None, after_sequence: str | None = None,
+            limit: int = Query(32, ge=1, le=64),
+        ):
+            scope(site_id, response)
+            if requested_launch_id != launch_id:
+                raise HTTPException(409, "stopped-copy Syslog scope changed", headers=_NO_STORE)
+            keys = [key for key, _ in request.query_params.multi_items()]
+            if len(keys) != len(set(keys)) or set(keys) - {
+                "site_id", "requested_launch_id", "device_id", "address_id", "received_from_ns",
+                "received_before_ns", "after_received_ns", "after_session_id", "after_raw_stream_id",
+                "after_sequence", "limit",
+            }:
+                raise HTTPException(400, "invalid copied Syslog Facts query", headers=_NO_STORE)
+            try:
+                device, address = _id(device_id), _id(address_id)
+                start, end = (_id(value, zero=True) for value in (received_from_ns, received_before_ns))
+                if not 0 <= start < end or end - start > 31 * 86_400 * 10**9:
+                    raise ValueError("invalid copied Syslog range")
+                after = None
+                cursor = (after_received_ns, after_session_id, after_raw_stream_id, after_sequence)
+                if any(value is not None for value in cursor):
+                    if any(value is None for value in cursor):
+                        raise ValueError("all copied Syslog cursor fields required")
+                    after = (_id(cursor[0], zero=True), *(_id(value) for value in cursor[1:]))
+            except (TypeError, ValueError):
+                raise HTTPException(400, "invalid copied Syslog Facts scope", headers=_NO_STORE) from None
+            try:
+                rows, more = read_stopped_copy_syslog_facts(
+                    site, device_id=device, address_id=address, received_from_ns=start,
+                    received_before_ns=end, after=after, limit=limit,
+                )
+            except PermissionError:
+                raise HTTPException(403, "exact copied Syslog cursor required", headers=_NO_STORE) from None
+            except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
+                raise HTTPException(503, "copied Syslog Facts unavailable", headers=_NO_STORE) from None
+
+            def cursor_for(row):
+                return dict(zip(("received_ns", "session_id", "raw_stream_id", "sequence"),
+                                (str(row[8]), *(encode_id(value) for value in row[:3])), strict=True))
+
+            return {**binding, "device_id": encode_id(device), "address_id": encode_id(address),
+                    "received_from_ns": str(start), "received_before_ns": str(end),
+                    "evidence": "MANIFEST_BOUND_COMMITTED_FACTS", "coverage": "MAPPED_COMMITTED_FACTS_ONLY",
+                    "items": [{**cursor_for(row), "run_id": encode_id(row[3]), "segment_id": encode_id(row[4]),
+                               "transport": row[5], "source_ip": row[6], "source_port": row[7],
+                               "parse_state": row[12], "format": row[13], "priority": row[14], "message": row[15],
+                               "reported_time_text": row[16], "device_time_with_offset": row[17],
+                               "device_id": encode_id(row[18]), "address_id": encode_id(row[19]),
+                               "mapping_state": row[20]} for row in rows],
+                    "has_more": more, "next_cursor": cursor_for(rows[-1]) if more else None}
 
         @app.get("/api/v2/integer/quick-ping/history")
         def quick_ping_history(
