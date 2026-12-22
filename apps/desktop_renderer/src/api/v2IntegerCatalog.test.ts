@@ -99,7 +99,7 @@ describe('V2 integer catalog API', () => {
   })
 
   it('uses dedicated Quick Ping status and stop endpoints', async () => {
-    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _init?: RequestInit) => new Response(JSON.stringify({
       model: 'netconsole-v2-integer', schema_version: 1, site_id: '41', launch_id: 'a'.repeat(32),
       status: 'cancelled', facts: 0, raw_records: 2,
     }), { status: 200, headers: { 'Content-Type': 'application/json' } }))

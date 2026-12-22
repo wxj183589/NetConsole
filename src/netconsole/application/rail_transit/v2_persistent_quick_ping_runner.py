@@ -162,9 +162,8 @@ class _BoundedQuickPingOwner:
         receipts = []
         try:
             for payload, stamp, timeout in self._child.records():
-                with self._lock:
-                    if self._stop_requested:
-                        raise QuickPingStopped("Quick Ping stopped before Raw capture completed")
+                # Cancellation stops new process output; it must not discard
+                # already accepted bytes during the bounded pipe drain.
                 if len(receipts) >= len(self._slots):
                     raise ValueError("Quick Ping output exceeded reserved slots; capture incomplete")
                 slot = self._slots[len(receipts)]

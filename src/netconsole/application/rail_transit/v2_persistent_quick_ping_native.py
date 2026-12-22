@@ -153,8 +153,6 @@ class _FiniteNativeChild:
         self._reader = Thread(target=self._pump, name="fping-finite-raw-reader", daemon=True)
         self._reader.start()
         while True:
-            if self._stop.is_set():
-                raise RuntimeError("finite fping stopped before EOF")
             left = self._deadline - monotonic()
             if left <= 0:
                 raise TimeoutError("finite fping did not reach EOF by deadline")
@@ -162,8 +160,6 @@ class _FiniteNativeChild:
                 item = self._pending.get(timeout=left)
             except Empty:
                 raise TimeoutError("finite fping did not reach EOF by deadline") from None
-            if self._stop.is_set():
-                raise RuntimeError("finite fping stopped before EOF")
             if item is _EOF:
                 self._eof = True
                 return
@@ -172,7 +168,8 @@ class _FiniteNativeChild:
             yield item
 
     def request_stop(self) -> None:
-        self._stop.set()
+        # Stop the owned process, not the output pump. Bytes already accepted
+        # by the pipe or bounded queue still need to reach durable Raw.
         _stop_process(self._process)
 
     def finish(self) -> int | None:
