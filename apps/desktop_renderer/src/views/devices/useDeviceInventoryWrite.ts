@@ -145,7 +145,12 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
       )) throw new Error('新增设备管理地址读回不一致')
       visible.value = false
       await reload()
-      if (active(site, launch, stamp)) ElMessage.success(action === 'create' ? '设备已创建' : '设备已保存')
+      if (active(site, launch, stamp)) {
+        ElMessage.success(action === 'create' ? '设备已创建' : '设备已保存')
+        // Caller may present this exact, already verified product readback.
+        // Never return a submission receipt or an unconfirmed/stale response.
+        return actual
+      }
     } catch (cause) {
       if (!active(site, launch, stamp)) return
       const uncertain = wrote || (dispatched && ![400, 401, 403, 404, 409, 422].includes(apiErrorDetail(cause).status ?? 0))

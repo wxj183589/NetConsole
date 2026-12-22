@@ -147,6 +147,17 @@ export function useDeviceInventory(scope: InventoryScope) {
     }
   }
 
+  function presentVerifiedDetail(result: InventoryDetail): boolean {
+    // The writer's GET has already validated persistence. Reuse that real
+    // response for the normal detail view; scope must still match.
+    if (!sameScope(result, scope.expectedSiteId, scope.expectedLaunchId)) return false
+    const id = identity(result.device.device_id)
+    if (!id || result.device.retired || selected.value) return false
+    closeDetail()
+    selected.value = id
+    detail.value = result
+    return true
+  }
   function stop() { rowRequest?.abort(); orgRequest?.abort(); closeDetail() }
   watch(() => [scope.expectedSiteId, scope.expectedLaunchId], () => {
     stop(); group.value = ''; search.value = ''; searchInput.value = ''; kind.value = ''; loaded.value = false
@@ -158,6 +169,6 @@ export function useDeviceInventory(scope: InventoryScope) {
   return {
     rows, organizations, organizationsLoaded, tree, names, searchInput, group, kind, size, page, next, loading, loaded, error, organizationError,
     selected, detail, detailLoading, detailError, load, loadOrganizations, searchDevices, selectGroup,
-    previousPage, nextPage, showDetail, closeDetail,
+    previousPage, nextPage, showDetail, closeDetail, presentVerifiedDetail,
   }
 }
