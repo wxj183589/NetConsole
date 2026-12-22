@@ -41,7 +41,9 @@ def synthetic_catalog_scope(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
     )
 
     @contextmanager
-    def authorized_scope(_enrollment):
+    def authorized_scope(_enrollment, *, hold_files: bool = True):
+        # The read-only service must preserve its held-file lease contract.
+        assert hold_files is True
         yield scope
 
     monkeypatch.setattr(service, "open_pinned_catalog_scope", authorized_scope)
