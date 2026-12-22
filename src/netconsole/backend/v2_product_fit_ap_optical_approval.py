@@ -7,6 +7,9 @@ from hashlib import sha256
 import json
 from threading import Event, Lock
 
+from netconsole.application.rail_transit.v2_fit_ap_host_session import (
+    HostFitApCredentialProvider, HostFitApSshCloseUnconfirmed, open_native_fit_ap_ssh_session,
+)
 from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
     ApprovedV2CollectorReservation, _reserve_persistent_v2_collector,
@@ -114,18 +117,27 @@ class ProductFitApOpticalOwner:
 
     def __init__(
         self, selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, launch_id: str,
-        *, session, budget: ResourceBudget, sample: Callable[[], ResourceSample],
+        *, session=None, credential_provider: HostFitApCredentialProvider | None = None,
+        budget: ResourceBudget, sample: Callable[[], ResourceSample],
     ) -> None:
+        if (session is None) == (credential_provider is None) or (
+            credential_provider is not None and not callable(credential_provider)
+        ):
+            raise ValueError("FIT-AP optical needs exactly one independently authorized Host session or credential provider")
         if type(budget) is not ResourceBudget or not callable(sample):
             raise ValueError("FIT-AP optical requires typed Host resource evidence")
         with _hold_native_grant(selection, receipt, launch_id) as grant:
             self._grant = grant
         self._selection, self._receipt = selection, receipt
-        self._collector = ApprovedH3cFitApOpticalCollector(grant.slot.target, session)
-        if session.host != grant.slot.target.approved_address:
-            raise PermissionError("FIT-AP optical Host session differs from grant endpoint")
+        self._collector = None
+        if session is not None:
+            self._collector = ApprovedH3cFitApOpticalCollector(grant.slot.target, session)
+            if session.host != grant.slot.target.approved_address:
+                raise PermissionError("FIT-AP optical Host session differs from grant endpoint")
+        self._credential_provider = credential_provider
         self._budget, self._sample = budget, sample
         self._stop, self._lock, self._used = Event(), Lock(), False
+        self._close_unconfirmed = False
 
     @property
     def live_static_enrollment(self) -> TrustedLiveStaticCatalogEnrollment:
@@ -147,8 +159,10 @@ class ProductFitApOpticalOwner:
         """No in-flight native run or live read; the session remains Host-owned."""
         if not self._stop.is_set() or not self._lock.acquire(blocking=False):
             return False
-        self._lock.release()
-        return True
+        try:
+            return not self._close_unconfirmed
+        finally:
+            self._lock.release()
 
     def _claim(self, grant, profile) -> None:
         slot = grant.slot
@@ -187,9 +201,23 @@ class ProductFitApOpticalOwner:
                     raise PermissionError("FIT-AP optical independent approval changed")
                 self._used = True
                 self._claim(grant, evidence)
-                witness, count = run_native_fit_ap_optical(
-                    grant.slot, collect=self._collector, budget=self._budget, sample=self._sample, stop=self._stop,
-                )
+                if self._collector is not None:
+                    witness, count = run_native_fit_ap_optical(
+                        grant.slot, collect=self._collector, budget=self._budget, sample=self._sample, stop=self._stop,
+                    )
+                else:
+                    try:
+                        with open_native_fit_ap_ssh_session(
+                            grant.slot, credential_provider=self._credential_provider,
+                            budget=self._budget, sample=self._sample, stop=self._stop,
+                        ) as session:
+                            witness, count = run_native_fit_ap_optical(
+                                grant.slot, collect=ApprovedH3cFitApOpticalCollector(grant.slot.target, session),
+                                budget=self._budget, sample=self._sample, stop=self._stop,
+                            )
+                    except HostFitApSshCloseUnconfirmed:
+                        self._close_unconfirmed = True
+                        raise
                 return {
                     "status": "observed", "session_id": encode_id(witness.capture.session_id),
                     "sequence": encode_id(witness.capture.sequence), "count": count,
