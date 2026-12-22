@@ -151,3 +151,20 @@ export function tracksideApDisplayValue(row: TracksideApBusinessRow, key: Tracks
   const instant = new Date(Number(BigInt(value) / 1000000n))
   return Number.isNaN(instant.getTime()) ? String(value) : `${instant.toLocaleString()} · ${value} ns`
 }
+
+// Copy the exact visible page, not a station-wide export. Neutralize spreadsheet
+// formula prefixes in device-supplied text and keep verified numeric powers numeric.
+function spreadsheetText(value: string): string {
+  const plain = value.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ')
+  return /^\s*[=+\-@"]/u.test(plain) ? `'${plain}` : plain
+}
+export function tracksideApPageTsv(rows: TracksideApBusinessRow[]): string {
+  return [
+    TRACKSIDE_AP_COLUMNS.map(([, label]) => label).join('\t'),
+    ...rows.map((row) => TRACKSIDE_AP_COLUMNS.map(([key]) => {
+      const value = row[key]
+      if (typeof value === 'number' && Number.isFinite(value)) return String(value)
+      return spreadsheetText(tracksideApDisplayValue(row, key))
+    }).join('\t')),
+  ].join('\r\n')
+}

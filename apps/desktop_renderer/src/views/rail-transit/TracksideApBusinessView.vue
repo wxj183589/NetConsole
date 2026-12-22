@@ -42,7 +42,7 @@ import type { SwitchLldpPage } from '../../api/v2SwitchLldpScope'
 import { getFitApOpticalPage } from '../../api/v2FitApOptical'
 import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
 import { getTracksideApBusinessPage, getTracksideApInventorySummary } from '../../api/v2TracksideAp'
-import { TRACKSIDE_AP_COLUMNS, tracksideApDisplayValue, tracksideApId } from '../../api/v2TracksideApScope'
+import { TRACKSIDE_AP_COLUMNS, tracksideApDisplayValue, tracksideApId, tracksideApPageTsv } from '../../api/v2TracksideApScope'
 import type { TracksideApBusinessPage as NativeTracksidePage, TracksideApBusinessRow as NativeTracksideRow, TracksideApFilters, TracksideApInventorySummary } from '../../api/v2TracksideApScope'
 import { getActiveSite } from '../../api/siteStorage'
 import type { NcDataTableContextMenuItem } from '../../components/table/NcDataTableContextMenu'
@@ -489,6 +489,7 @@ async function loadNativeRows(cursors: (number | string | undefined)[] = [undefi
   } catch {
     if (!current.signal.aborted && nativeRowsController === current && key === nativeScopeKey.value) {
       nativeError.value = '轨旁 AP 资料暂不可用，请刷新。'
+      closeNativeDetail()
     }
   } finally {
     if (nativeRowsController === current) {
@@ -1176,6 +1177,14 @@ async function copyText(value: string): Promise<void> {
     return
   }
   ElMessage.success(t('common.copied', '已复制'))
+}
+
+async function copyNativePage(): Promise<void> {
+  const page = nativePage.value
+  const scope = nativeScope.value
+  if (!scope || nativeLoading.value || !page?.items.length
+    || String(page.site_id) !== scope.siteId || page.launch_id !== scope.launchId) return
+  await copyText(tracksideApPageTsv(page.items))
 }
 
 async function copyBusinessRow(row: TracksideApBusinessRow): Promise<void> {
@@ -1866,6 +1875,7 @@ onBeforeUnmount(() => {
       <div class="pagination">
         <span>第 {{ nativeCursors.length }} 页 · 当前 {{ nativePage?.items.length ?? '—' }} 条</span>
         <div class="actions">
+          <el-button :disabled="nativeLoading || !nativeScope || !nativePage?.items.length" @click="copyNativePage">复制本页表格</el-button>
           <el-button :disabled="nativeLoading || !nativeScope || nativeCursors.length <= 1" @click="loadNativeRows(nativeCursors.slice(0, -1))">上一页</el-button>
           <el-button :disabled="nativeLoading || !nativeScope || nativePage?.next_cursor == null" @click="nativePage?.next_cursor != null && loadNativeRows([...nativeCursors, nativePage.next_cursor])">下一页</el-button>
         </div>

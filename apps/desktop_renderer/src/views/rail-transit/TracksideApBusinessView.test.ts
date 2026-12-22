@@ -760,6 +760,13 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(wrapper.text()).toContain('主管理 · 192.0.2.11')
     expect(wrapper.text()).toContain('已验证 LLDP 关联：TEST switch / GE1/0/1')
     expect(wrapper.text()).toContain('单任务采集')
+    await buttons(wrapper, '复制本页表格')[0].trigger('click')
+    await flushPromises()
+    expect(platformMocks.writeClipboardText).toHaveBeenCalledTimes(1)
+    const copied = platformMocks.writeClipboardText.mock.calls[0][0] as string
+    expect(copied.split('\r\n').map((line) => line.split('\t').length)).toEqual([12, 12])
+    expect(copied).toContain('TEST AP')
+    expect(copied).not.toContain(row.fit_ap_id)
     nativeApi.getSwitchLldpPage.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId,
       device_id: row.switch_device_id, address_id: row.switch_address_id, status: 'observed', observed_at_ns: '102',
       next_cursor: null, items: [] })
@@ -779,6 +786,13 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(wrapper.text()).toContain('没有可确认的当前 LLDP 关联')
     expect(wrapper.text()).not.toContain('已验证本次观测为零邻居')
     expect(wrapper.text()).not.toContain(String(row.fit_ap_id))
+    nativeApi.getTracksideApBusinessPage.mockRejectedValueOnce(new Error('read failed'))
+    window.dispatchEvent(new Event('focus'))
+    await flushPromises()
+    expect(wrapper.text()).toContain('轨旁 AP 资料暂不可用')
+    expect(wrapper.text()).not.toContain('AP 业务详情')
+    await buttons(wrapper, '复制本页表格')[0].trigger('click')
+    expect(platformMocks.writeClipboardText).toHaveBeenCalledTimes(1)
     expect(api.startTracksideApUpdate).not.toHaveBeenCalled()
     expect(api.startTracksideApBusinessExport).not.toHaveBeenCalled()
     wrapper.unmount()
