@@ -575,6 +575,7 @@ _ADDRESS_CORRECTION_TABLES = {
     "tasks": {
         "tasks": "SELECT 1 FROM tasks LIMIT 1",
         "sessions": "SELECT 1 FROM sessions LIMIT 1",
+        "collection_admissions": "SELECT 1 FROM collection_admissions LIMIT 1",
         "quick_ping_admissions": "SELECT 1 FROM quick_ping_admissions LIMIT 1",
         "sqlite_sequence": "SELECT 1 FROM sqlite_sequence LIMIT 1",
     },
@@ -584,6 +585,7 @@ _ADDRESS_CORRECTION_TABLES = {
         "heartbeat_test_facts_v1": "SELECT 1 FROM heartbeat_test_facts_v1 LIMIT 1",
         "quick_ping_facts": "SELECT 1 FROM quick_ping_facts LIMIT 1",
         "heartbeat_facts": "SELECT 1 FROM heartbeat_facts LIMIT 1",
+        "collection_history_index": "SELECT 1 FROM collection_history_index LIMIT 1",
         "syslog_facts": "SELECT 1 FROM syslog_facts LIMIT 1",
         "fit_ap_resource_facts": "SELECT 1 FROM fit_ap_resource_facts LIMIT 1",
         "switch_port_facts": "SELECT 1 FROM switch_port_facts LIMIT 1",
