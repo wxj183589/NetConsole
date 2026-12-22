@@ -38,3 +38,21 @@ describe('HistoryV2TimeNavigator live lifecycle controls', () => {
     wrapper.unmount()
   })
 })
+
+it('marker-only mode emits the exact selected observation identity, never live/zoom/replay actions', async () => {
+  const common = {timestamp:'2026-12-13T00:00:01.123Z',event_type:'COMMITTED_OBSERVATION_INDEX',label:'已提交事实索引',severity:'info' as const,source_id:'4',time_semantic:'receive_time' as const}
+  const wrapper = mount(HistoryV2TimeNavigator,{props:{
+    fullStart:'2026-12-13T00:00:00.000Z',fullEnd:'2026-12-13T00:00:02.000Z',viewport:null,
+    events:[{...common,event_id:'exact-1'},{...common,event_id:'exact-2'}],markersOnly:true,
+  }})
+  expect(wrapper.text()).toContain('本页接收时间导航')
+  expect(wrapper.text()).not.toContain('Live')
+  expect(wrapper.text()).not.toContain('播放回放')
+  expect(wrapper.findAll('button.navigator-event')).toHaveLength(2)
+  await wrapper.get('[aria-label="定位第 2 条已提交记录"]').trigger('click')
+  expect(wrapper.emitted('select-event')).toEqual([['exact-2']])
+  expect(wrapper.emitted('select-time')).toBeUndefined()
+  await wrapper.get('.navigator-overview').trigger('dblclick')
+  expect(wrapper.emitted('update:viewport')).toBeUndefined()
+  wrapper.unmount()
+})
