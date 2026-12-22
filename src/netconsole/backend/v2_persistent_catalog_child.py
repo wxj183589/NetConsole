@@ -375,6 +375,8 @@ def serve_from_parent(
                     owner_kwargs["heartbeat_application_factory"] = host_approval.heartbeat_application_factory
                 if host_approval.heartbeat_history_reader is not None:
                     owner_kwargs["heartbeat_history_reader"] = host_approval.heartbeat_history_reader
+                if host_approval.history_index_reader is not None:
+                    owner_kwargs["history_index_reader"] = host_approval.history_index_reader
                 if host_approval.fit_ap_optical_owner is not None:
                     owner_kwargs["fit_ap_optical_owner"] = host_approval.fit_ap_optical_owner
                 if host_approval.switch_lldp_owner is not None:

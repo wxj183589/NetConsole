@@ -38,6 +38,7 @@ class CatalogHostApproval:
     heartbeat_history_reader: object | None = None
     fit_ap_optical_owner: object | None = None
     switch_lldp_owner: object | None = None
+    history_index_reader: object | None = None
 
     def __post_init__(self) -> None:
         for factory in (

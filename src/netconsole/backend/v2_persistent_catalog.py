@@ -23,6 +23,9 @@ from netconsole.backend.v2_persistent_heartbeat_history import (
     TrustedProductHeartbeatHistoryReader, install_persistent_heartbeat_history_route,
 )
 from netconsole.backend.v2_product_heartbeat_approval import ProductHeartbeatFactory
+from netconsole.backend.v2_persistent_history_index import (
+    TrustedProductHistoryIndexReader, install_persistent_history_index_route,
+)
 from netconsole.backend.v2_product_syslog_approval import ProductSyslogFactory
 from netconsole.backend.v2_persistent_quick_ping_history import (
     TrustedQuickPingHistoryReader, TrustedQuickPingPriorRunReader, VerifiedQuickPingPriorHistory, page_verified_quick_ping_history,
@@ -101,6 +104,7 @@ def open_v2_persistent_catalog(
     syslog_history_reader: TrustedProductSyslogHistoryReader | None = None,
     heartbeat_application_factory: ProductHeartbeatFactory | None = None,
     heartbeat_history_reader: TrustedProductHeartbeatHistoryReader | None = None,
+    history_index_reader: TrustedProductHistoryIndexReader | None = None,
     fit_ap_optical_owner: ProductFitApOpticalOwner | None = None,
     switch_lldp_owner: ProductSwitchLldpOwner | None = None,
 ) -> Iterator[FastAPI]:
@@ -155,6 +159,12 @@ def open_v2_persistent_catalog(
         != (enrollment, launch_id)
     ):
         raise ValueError("Heartbeat History reader does not match the authenticated Catalog lease")
+    if history_index_reader is not None and (
+        type(history_index_reader) is not TrustedProductHistoryIndexReader
+        or (history_index_reader.approval.reservation.enrollment, history_index_reader.approval.audience_launch_id)
+        != (enrollment, launch_id)
+    ):
+        raise ValueError("History metadata index reader does not match the authenticated Catalog lease")
     if live_static_enrollment is None:
         lease = open_pinned_catalog_scope(enrollment)
     else:
@@ -185,6 +195,9 @@ def open_v2_persistent_catalog(
         )
         install_persistent_heartbeat_history_route(
             app, enrollment, launch_id, lease_active=site.active, reader=heartbeat_history_reader,
+        )
+        install_persistent_history_index_route(
+            app, enrollment, launch_id, lease_active=site.active, reader=history_index_reader,
         )
 
         def request_shutdown() -> None:

@@ -18,6 +18,7 @@ from netconsole.backend.v2_product_fit_ap_optical_approval import ProductFitApOp
 from netconsole.backend.v2_product_switch_lldp_approval import ProductSwitchLldpOwner
 from netconsole.backend.v2_product_heartbeat_approval import bind_product_heartbeat_factory
 from netconsole.backend.v2_product_heartbeat_history_approval import bind_product_heartbeat_history
+from netconsole.backend.v2_product_history_index_approval import bind_product_history_index
 from netconsole.backend.v2_product_syslog_approval import ProductSyslogFactory, bind_product_syslog_factory
 from netconsole.backend.v2_product_syslog_history_approval import bind_product_syslog_history
 from netconsole.backend.v2_product_syslog_evidence import (
@@ -151,6 +152,7 @@ class ProductCollectorApprovalProvider:
         syslog_history = bind_product_syslog_history(selection, receipt, launch_id)
         heartbeat = bind_product_heartbeat_factory(selection, receipt, launch_id) if allow_launch_bound else None
         heartbeat_history = bind_product_heartbeat_history(selection, receipt, launch_id)
+        history_index = bind_product_history_index(selection, receipt, launch_id)
         optical = None
         session, credential_provider, budget, sample = self._optical
         if allow_launch_bound and (session is not None or credential_provider is not None):
@@ -206,7 +208,7 @@ class ProductCollectorApprovalProvider:
                 syslog_factory = None
             if (
                 prior_history is None and syslog_history is None and heartbeat is None and heartbeat_history is None
-                and optical is None and switch is None
+                and optical is None and switch is None and history_index is None
             ):
                 return syslog, live_catalog
             return CatalogHostApproval(
@@ -215,6 +217,7 @@ class ProductCollectorApprovalProvider:
                 syslog_history_reader=syslog_history,
                 heartbeat_application_factory=heartbeat,
                 heartbeat_history_reader=heartbeat_history,
+                history_index_reader=history_index,
                 fit_ap_optical_owner=optical,
                 switch_lldp_owner=switch,
             ), live_catalog
@@ -255,6 +258,7 @@ class ProductCollectorApprovalProvider:
             syslog_history_reader=syslog_history,
             heartbeat_application_factory=heartbeat,
             heartbeat_history_reader=heartbeat_history,
+            history_index_reader=history_index,
             fit_ap_optical_owner=optical,
             switch_lldp_owner=switch,
         ), live_catalog
