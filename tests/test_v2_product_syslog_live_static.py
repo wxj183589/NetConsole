@@ -92,6 +92,10 @@ def _exercise(selection, receipt, config, ids, proof_volume, proof_id):
         live.catalog, session_token=_TOKEN, launch_id=_LAUNCH, syslog_application_factory=factory,
         live_static_enrollment=live,
     ) as app, TestClient(app) as client:
+        aggregate = "/api/v2/integer/unattended"
+        initial = client.get(f"{aggregate}/status", params=params, headers=_HEADERS).json()
+        assert initial["state"] == "OPEN" and initial["owners"]["syslog"]["state"] == "NOT_STARTED"
+        assert not run.exists() and not list(proof.iterdir())
         assert client.get("/api/v2/integer/syslog/status", params=params).status_code == 401
         status = client.get("/api/v2/integer/syslog/status", params=params, headers=_HEADERS).json()
         assert status["state"] == "READY" and status["tcp_address"] is None and status["udp_address"] is None
@@ -107,9 +111,12 @@ def _exercise(selection, receipt, config, ids, proof_volume, proof_id):
             msg = b"<34>Dec 22 12:00:01 host TCP-message"
             tcp.sendall(str(len(msg)).encode() + b" " + msg)
         _wait_file(proof / f"syslog-{_LAUNCH}-2.proof")
-        stopped = client.post("/api/v2/integer/syslog/stop", params=params, headers=_HEADERS)
+        assert client.get(f"{aggregate}/status", params=params, headers=_HEADERS).json()["owners"]["syslog"]["state"] == "RUNNING"
+        stopped = client.post(f"{aggregate}/stop", params=params, headers=_HEADERS)
         assert stopped.status_code == 200, stopped.text
-        assert stopped.json()["state"] == "STOPPED"
+        assert stopped.json()["state"] == "DRAINED"
+        assert stopped.json()["owners"]["syslog"]["drain"] == "DRAINED"
+        assert client.post("/api/v2/integer/syslog/reopen", params=params, headers=_HEADERS).status_code == 503
         assert (run / "run.closed").is_file()
         retainer = evidence.ProtectedSyslogSegmentEvidence(factory.grant.raw, factory.grant.proof, _LAUNCH)
         witness = retainer.read_close(static_file_id=ids[2], history_file_id=ids[3])

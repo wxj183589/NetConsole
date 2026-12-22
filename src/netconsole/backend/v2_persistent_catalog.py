@@ -29,6 +29,7 @@ from netconsole.backend.v2_persistent_quick_ping_history import (
     parse_quick_ping_history_range,
 )
 from netconsole.backend.v2_persistent_switch_lldp import install_persistent_switch_lldp_route
+from netconsole.backend.v2_persistent_unattended import install_persistent_unattended_routes
 from netconsole.backend.v2_persistent_syslog_history import (
     TrustedProductSyslogHistoryReader, install_persistent_syslog_history_route,
 )
@@ -546,11 +547,13 @@ def open_v2_persistent_catalog(
                 "addresses": _wire_page(record.addresses), "ports": _wire_page(record.ports),
             }
 
+        shutdown_lock = Lock()
         shutdown_result: str | None = None
+        drain_observations: dict[str, str] = {}
         shutdown_error = "Collector owner exit remains unconfirmed"
 
-        def probe_shutdown() -> str:
-            """Only the managed parent may poll cleanup; never restart an owner."""
+        def _probe_shutdown_locked() -> str:
+            """Shared terminal drain; never restart or release an unconfirmed owner."""
             nonlocal shutdown_result, shutdown_error
             if shutdown_result is not None:
                 return shutdown_result
@@ -583,6 +586,13 @@ def open_v2_persistent_catalog(
             heartbeat_closed = heartbeat_owner.close()
             optical_closed = fit_ap_optical_owner is None or fit_ap_optical_owner.shutdown_drained
             switch_closed = switch_lldp_owner is None or switch_lldp_owner.shutdown_drained
+            drain_observations.update(
+                quick_ping="DRAINED" if ping_closed else "UNCONFIRMED",
+                syslog="DRAINED" if syslog_closed else ("FINALIZATION_FAILED" if syslog_released else "UNCONFIRMED"),
+                heartbeat="DRAINED" if heartbeat_closed else "UNCONFIRMED",
+                fit_ap_optical="DRAINED" if optical_closed else "UNCONFIRMED",
+                switch_lldp="DRAINED" if switch_closed else "UNCONFIRMED",
+            )
             if not ping_closed:
                 shutdown_error = "Quick Ping owner exit remains unconfirmed"
             elif not syslog_closed:
@@ -598,6 +608,85 @@ def open_v2_persistent_catalog(
             shutdown_result = "closed" if syslog_closed else "failed"
             return shutdown_result
 
+        def probe_shutdown() -> str:
+            request_shutdown()
+            if not shutdown_lock.acquire(blocking=False):
+                return "pending"
+            try:
+                return _probe_shutdown_locked()
+            finally:
+                shutdown_lock.release()
+
+        configured = {
+            "quick_ping": quick_ping_application_factory is not None,
+            "syslog": syslog_application_factory is not None,
+            "heartbeat": heartbeat_application_factory is not None,
+            "fit_ap_optical": fit_ap_optical_owner is not None,
+            "switch_lldp": switch_lldp_owner is not None,
+        }
+
+        def unattended_snapshot() -> dict:
+            # Status does not construct any lazy applications, read grant files,
+            # or perform a stop/probe. Busy means operation in flight, which
+            # may be a readback, not necessarily active acquisition.
+            if quick_ping_lock.acquire(blocking=False):
+                try:
+                    ping = "OWNED" if quick_ping_application is not None else (
+                        "ATTEMPTED" if quick_ping_used else "NOT_STARTED"
+                    )
+                finally:
+                    quick_ping_lock.release()
+            else:
+                ping = "BUSY"
+            if syslog_lock.acquire(blocking=False):
+                try:
+                    if syslog_application is None:
+                        syslog = "NOT_STARTED"
+                    else:
+                        state = getattr(syslog_application, "state", None)
+                        syslog = getattr(state, "value", state)
+                        if not isinstance(syslog, str):
+                            syslog = "UNKNOWN"
+                finally:
+                    syslog_lock.release()
+            else:
+                syslog = "BUSY"
+            states = {
+                "quick_ping": ping, "syslog": syslog,
+                "heartbeat": heartbeat_owner.status()["state"] if configured["heartbeat"] else "NOT_STARTED",
+                "fit_ap_optical": fit_ap_optical_owner.unattended_state if configured["fit_ap_optical"] else "NOT_STARTED",
+                "switch_lldp": switch_lldp_owner.unattended_state if configured["switch_lldp"] else "NOT_STARTED",
+            }
+            stopping = quick_ping_stopping.is_set()
+            result = shutdown_result
+            observations = dict(drain_observations)
+            configured_count = sum(configured.values())
+            state = (
+                "EMPTY" if configured_count == 0 else
+                "DRAINED" if result == "closed" else
+                "DRAIN_FAILED" if result == "failed" else
+                "DRAIN_PENDING" if stopping else "OPEN"
+            )
+            return {
+                "state": state, "terminal_for_launch": stopping,
+                "aggregate_start_available": False,
+                "availability": (
+                    "EMPTY" if configured_count == 0 else
+                    "PARTIAL" if configured_count < len(configured) else "ALL_CONFIGURED"
+                ),
+                "owners": {
+                    name: {
+                        "configured": available,
+                        "state": states[name] if available else "NOT_CONFIGURED",
+                        "drain": observations.get(name, "NOT_PROBED") if available else "NOT_CONFIGURED",
+                    }
+                    for name, available in configured.items()
+                },
+            }
+
+        install_persistent_unattended_routes(
+            app, binding, lease_active=site.active, snapshot=unattended_snapshot, drain=probe_shutdown,
+        )
         app.state.probe_owned_shutdown = probe_shutdown
         try:
             yield app

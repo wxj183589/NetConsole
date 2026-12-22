@@ -1133,3 +1133,61 @@ def test_persistent_catalog_search_filters_before_keyset_and_does_not_change_sta
             assert client.get(_PATH, params={"site_id": str(_SITE), **invalid}, headers=_HEADERS).status_code == 400
         assert client.get(_PATH, params={**query, "site_id": "2"}, headers=_HEADERS).status_code == 409
     assert _snapshot(site.root) == before
+
+
+def test_unattended_product_empty_scope_and_no_lazy_owner_construction(enrolled):
+    _, issue = enrolled
+    q = {"site_id": str(_SITE), "launch_id": _LAUNCH}
+    path = "/api/v2/integer/unattended"
+    calls = []
+    def factory():
+        calls.append("factory")
+        raise AssertionError("aggregate must never create a collector")
+    with _open(issue()) as app, TestClient(app) as client:
+        assert client.get(f"{path}/status", params=q, headers=_HEADERS).json()["state"] == "EMPTY"
+    with _open(issue(), quick_ping_application_factory=factory, syslog_application_factory=factory) as app, TestClient(app) as client:
+        assert client.get(f"{path}/status", params=q).status_code == 401
+        assert client.post(f"{path}/stop", params={**q, "launch_id": "0" * 32}, headers=_HEADERS).status_code == 409
+        assert client.post(f"{path}/stop", params={**q, "target": "192.0.2.1"}, headers=_HEADERS).status_code == 400
+        assert client.post(f"{path}/stop", params=q, headers=_HEADERS, json={}).status_code == 400
+        status = client.get(f"{path}/status", params=q, headers=_HEADERS).json()
+        assert status["state"] == "OPEN" and status["aggregate_start_available"] is False
+        assert status["owners"]["quick_ping"]["state"] == "NOT_STARTED"
+        assert status["owners"]["heartbeat"]["state"] == "NOT_CONFIGURED"
+        assert client.post(f"{path}/start", params=q, headers=_HEADERS).status_code == 404
+        stopped = client.post(f"{path}/stop", params=q, headers=_HEADERS)
+        assert stopped.status_code == 200
+        assert stopped.json()["state"] == "DRAINED" and stopped.json()["terminal_for_launch"] is True
+        assert client.post("/api/v2/integer/quick-ping/start", params=q, headers=_HEADERS).status_code == 503
+        assert app.state.probe_owned_shutdown() == "closed"
+    assert calls == []
+
+
+def test_unattended_product_retains_pending_quick_ping_and_drains_actual_owner(enrolled):
+    _, issue = enrolled
+    q = {"site_id": str(_SITE), "launch_id": _LAUNCH}
+    path = "/api/v2/integer/unattended"
+    confirmed = False
+    attempts = []
+    class Owner:
+        def run(self):
+            raise RuntimeError("synthetic run failure")
+        def release_after_confirmed_exit(self):
+            attempts.append(confirmed)
+            return confirmed
+    with _open(issue(), quick_ping_application_factory=Owner) as app, TestClient(app) as client:
+        assert client.post("/api/v2/integer/quick-ping/start", params=q, headers=_HEADERS).status_code == 503
+        assert client.get(f"{path}/status", params=q, headers=_HEADERS).json()["owners"]["quick_ping"]["state"] == "OWNED"
+        pending = client.post(f"{path}/stop", params=q, headers=_HEADERS)
+        assert pending.status_code == 202
+        assert pending.json()["state"] == "DRAIN_PENDING"
+        assert pending.json()["owners"]["quick_ping"]["drain"] == "UNCONFIRMED"
+        assert attempts == [False, False]
+        assert client.get(f"{path}/status", params=q, headers=_HEADERS).json()["state"] == "DRAIN_PENDING"
+        assert attempts == [False, False]  # GET never polls native resources
+        confirmed = True
+        drained = client.post(f"{path}/stop", params=q, headers=_HEADERS)
+        assert drained.status_code == 200 and drained.json()["state"] == "DRAINED"
+        assert drained.json()["owners"]["quick_ping"]["drain"] == "DRAINED"
+        assert app.state.probe_owned_shutdown() == "closed"
+    assert attempts == [False, False, True]
