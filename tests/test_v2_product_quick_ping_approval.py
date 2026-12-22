@@ -10,6 +10,7 @@ from types import SimpleNamespace
 import pytest
 from fastapi.testclient import TestClient
 
+from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import PublishedQuickPingCompletion
 from netconsole.backend import v2_persistent_catalog as catalog
 from netconsole.backend import v2_persistent_catalog_child as child
 from netconsole.backend import v2_persistent_product_child as product
@@ -306,8 +307,8 @@ def test_prior_run_reader_requires_independent_exact_evidence_after_restart(enro
         read()
 
 
-@pytest.mark.parametrize("matching", [True, False])
-def test_successful_product_start_discloses_only_exact_approved_history_task_ids(enrolled, monkeypatch, matching):
+@pytest.mark.parametrize("matching,drained", [(True, True), (True, False), (False, True)])
+def test_successful_product_start_discloses_only_exact_approved_history_task_ids(enrolled, monkeypatch, matching, drained):
     f = enrolled
     host, live = owner.ProductCollectorApprovalProvider().bind(f.selection, f.receipt, _LAUNCH)
     assert host is not None and live is not None and host.quick_ping_history is not None
@@ -323,8 +324,10 @@ def test_successful_product_start_discloses_only_exact_approved_history_task_ids
         yield SimpleNamespace(site_id=_SITE, active=lambda: True)
 
     monkeypatch.setattr(cls, "__init__", fake_native_init)
-    monkeypatch.setattr(cls, "run", lambda self: calls.append(self.approval) or 3)
-    monkeypatch.setattr(cls, "release_after_confirmed_exit", lambda self: True)
+    completion = PublishedQuickPingCompletion(expected.start.approved_admission, _LAUNCH, "a" * 64, 3)
+    monkeypatch.setattr(cls, "run_verified", lambda self: calls.append(self.approval) or completion)
+    confirmations = iter([drained, True])
+    monkeypatch.setattr(cls, "release_after_confirmed_exit", lambda self: next(confirmations))
     monkeypatch.setattr(catalog, "open_pinned_live_static_catalog_scope", static_only)
     token = "s" * 32
     with catalog.open_v2_persistent_catalog(
@@ -336,11 +339,16 @@ def test_successful_product_start_discloses_only_exact_approved_history_task_ids
             params={"site_id": str(_SITE), "launch_id": _LAUNCH, "task_id": 1, "session_id": 2},
             headers={"x-netconsole-session": token},
         )
-    if matching:
+    if matching and drained:
         assert result.status_code == 200 and calls == [expected]
         assert result.json()["task_id"] == 15 and result.json()["session_id"] == 16
+        assert app.state.quick_ping_completion is completion
+        assert completion.facts_sha256 not in result.text
     else:
-        assert result.status_code == 403 and not calls and "task_id" not in result.json()
+        assert result.status_code == (503 if matching else 403)
+        assert calls == ([expected] if matching else [])
+        assert "task_id" not in result.json()
+        assert not hasattr(app.state, "quick_ping_completion")
 
 
 def test_protected_history_intent_is_not_dispatch_authority_and_is_reread(enrolled, monkeypatch):

@@ -8,6 +8,7 @@ from threading import Event, Lock
 
 from fastapi import FastAPI, HTTPException, Query, Response
 
+from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import PublishedQuickPingCompletion
 from netconsole.backend.desktop_session import DesktopSessionMiddleware
 from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingDesktopApplication
 from netconsole.backend.v2_persistent_quick_ping_history import (
@@ -279,6 +280,7 @@ def open_v2_persistent_catalog(
                 if quick_ping_used:
                     raise HTTPException(409, "operator Quick Ping approval already used", headers=_NO_STORE)
                 error = None
+                completion = None
                 try:
                     application = quick_ping_application_factory()
                     run = getattr(application, "run", None)
@@ -292,7 +294,18 @@ def open_v2_persistent_catalog(
                         raise PermissionError("Quick Ping owner differs from the approved History scope")
                     quick_ping_application = application
                     quick_ping_used = True
-                    facts = run()
+                    if type(application) is IntegerQuickPingDesktopApplication:
+                        completion = application.run_verified()
+                        if (
+                            type(completion) is not PublishedQuickPingCompletion
+                            or completion.admitted != application.approval.start.approved_admission
+                            or completion.launch_id != binding["launch_id"]
+                            or completion.probes != 3
+                        ):
+                            raise RuntimeError("Quick Ping completion scope changed")
+                        facts = completion.probes
+                    else:
+                        facts = run()
                     if type(facts) is not int or facts < 1:
                         raise RuntimeError("Quick Ping completion was not confirmed")
                 except PermissionError:
@@ -303,6 +316,8 @@ def open_v2_persistent_catalog(
                     raise HTTPException(503, "Quick Ping drain is not confirmed", headers=_NO_STORE)
                 if error is not None:
                     raise error from None
+                if completion is not None:
+                    app.state.quick_ping_completion = completion
             response.headers.update(_NO_STORE)
             completed = {**binding, "status": "completed", "facts": facts}
             if quick_ping_history is not None:

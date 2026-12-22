@@ -1011,6 +1011,28 @@ def _completed_history_approval(facts, execution, completion):
     )
 
 
+def test_formal_desktop_run_returns_exact_completion_after_commit(facts_trial, monkeypatch):
+    from netconsole.backend import electron_integer_quick_ping as desktop
+
+    facts, execution, tasks, _history, _paths, proof = facts_trial
+    monkeypatch.setattr(desktop, "runtime_mode", lambda: desktop.RuntimeMode.DESKTOP)
+    calls = []
+
+    def run():
+        calls.append("native-owner")
+        return proof(losses=(1,))
+
+    monkeypatch.setattr(desktop, "WindowsDesktopQuickPingAdapter", lambda *_: SimpleNamespace(run=run))
+    result = desktop.IntegerQuickPingDesktopApplication(execution).run_verified()
+    assert calls == ["native-owner"] and _head_task(tasks) == ("COMPLETED",)
+    assert result.admitted == execution.start.approved_admission
+    assert result.launch_id == execution.launch_id and result.probes == 3
+    approved = _completed_history_approval(facts, execution, result)
+    assert facts.read_completed_quick_ping_history(approved)[1].outcome == "NO_REPLY"
+    with pytest.raises(ValueError, match="approved Facts digest"):
+        facts.read_completed_quick_ping_history(replace(approved, expected_facts_sha256="f" * 64))
+
+
 def test_prior_read_consumes_independent_evidence_without_execution_or_raw(facts_trial, monkeypatch):
     facts, execution, tasks, _history, _paths, proof = facts_trial
     completion = facts.publish_verified_quick_ping_completion(
