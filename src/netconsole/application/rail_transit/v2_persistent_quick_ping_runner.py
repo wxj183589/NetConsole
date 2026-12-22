@@ -21,6 +21,10 @@ _RUN_SECONDS = 5.0
 _COMPLETE_OWNED_RUN = object()
 
 
+class _ProvenQuickPingPrelaunchRejection(ValueError):
+    """Trusted native adapter confirms the process launch was never attempted."""
+
+
 class _FiniteOwnedChild(Protocol):
     """Trusted adapter owns one child, finite combined stdout/stderr and deadline.
 
@@ -119,9 +123,10 @@ class _BoundedQuickPingOwner:
         self._held = held
         try:
             self._child = spawn(claim.address, len(self._slots), _RUN_SECONDS)
-        except ProcessBudgetExceeded:
-            # Admission failed before a child existed; no process can still
-            # depend on the native reservation.
+        except (ProcessBudgetExceeded, _ProvenQuickPingPrelaunchRejection):
+            # The process budget or native prelaunch rejected before Popen.
+            # The one-shot claim remains consumed, but no process depends on
+            # the native reservation. All unproven launch errors stay fenced.
             held.close()
             self._held = None
             raise
