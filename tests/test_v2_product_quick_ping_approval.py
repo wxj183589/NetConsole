@@ -1,6 +1,7 @@
 """Protected pre-admitted product Quick Ping; fake native handles, no probes."""
 
 from contextlib import contextmanager
+from dataclasses import replace
 from io import StringIO
 import json
 from pathlib import Path
@@ -249,3 +250,39 @@ def test_no_history_approval_is_fail_closed(enrolled, monkeypatch):
         }, headers={"x-netconsole-session": "s" * 32})
         assert result.status_code == 403
         assert result.headers["cache-control"] == "no-store"
+
+@pytest.mark.parametrize("matching", [True, False])
+def test_successful_product_start_discloses_only_exact_approved_history_task_ids(enrolled, monkeypatch, matching):
+    f = enrolled
+    host, live = owner.ProductCollectorApprovalProvider().bind(f.selection, f.receipt, _LAUNCH)
+    assert host is not None and live is not None and host.quick_ping_history is not None
+    expected = host.quick_ping_history.approval
+    cls = owner.IntegerQuickPingDesktopApplication
+    calls = []
+
+    def fake_native_init(self, approval):
+        self._approval = approval if matching else replace(approval, launch_id="d" * 32)
+
+    @contextmanager
+    def static_only(_approved):
+        yield SimpleNamespace(site_id=_SITE, active=lambda: True)
+
+    monkeypatch.setattr(cls, "__init__", fake_native_init)
+    monkeypatch.setattr(cls, "run", lambda self: calls.append(self.approval) or 3)
+    monkeypatch.setattr(cls, "release_after_confirmed_exit", lambda self: True)
+    monkeypatch.setattr(catalog, "open_pinned_live_static_catalog_scope", static_only)
+    token = "s" * 32
+    with catalog.open_v2_persistent_catalog(
+        live.catalog, session_token=token, launch_id=_LAUNCH, live_static_enrollment=live,
+        quick_ping_application_factory=host.quick_ping_application_factory, quick_ping_history=host.quick_ping_history,
+    ) as app, TestClient(app) as client:
+        result = client.post(
+            "/api/v2/integer/quick-ping/start",
+            params={"site_id": str(_SITE), "launch_id": _LAUNCH, "task_id": 1, "session_id": 2},
+            headers={"x-netconsole-session": token},
+        )
+    if matching:
+        assert result.status_code == 200 and calls == [expected]
+        assert result.json()["task_id"] == 15 and result.json()["session_id"] == 16
+    else:
+        assert result.status_code == 403 and not calls and "task_id" not in result.json()

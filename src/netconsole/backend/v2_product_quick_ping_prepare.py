@@ -1,0 +1,189 @@
+"""Explicit Windows operator preparation for one pre-approved product Quick Ping."""
+
+from collections.abc import Callable
+from contextlib import ExitStack
+import ctypes
+from ctypes import wintypes
+import json
+from pathlib import Path
+from sqlite3 import DatabaseError
+import sys
+from time import time
+from uuid import UUID
+
+from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
+from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
+    ApprovedV2CollectorReservation, TrustedQuickPingApproval, TrustedQuickPingDispatchApproval,
+)
+from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (
+    TrustedQuickPingPreparationApproval, prepare_persistent_quick_ping,
+)
+from netconsole.application.rail_transit.v2_persistent_quick_ping_raw import TrustedQuickPingRawSlot
+from netconsole.application.rail_transit.v2_persistent_quick_ping_raw_provision import (
+    provision_persistent_quick_ping_raw,
+)
+from netconsole.backend.v2_product_quick_ping_approval import _FIELDS, _FILE_FIELDS, _REQUEST_FIELDS
+from netconsole.core.v2_integer_identity import decode_id, encode_id
+from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
+from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
+from netconsole.repositories.v2_persistent_quick_ping_admission import AdmittedQuickPing, QuickPingAdmission
+from netconsole.storage.v2_catalog_operator_receipt import _hex, read_approved_catalog_receipt, read_fixed_catalog_selection
+from netconsole.storage.v2_host_operator_approval import _MAX_PRODUCT_GRANT, _hold_product_grant
+
+_INTENT = "product-quick-ping-preparation.json"
+_GRANT = "product-quick-ping-approval.json"
+_KIND = "netconsole-v2-product-quick-ping-approval"
+_INTENT_FIELDS = (_FIELDS - {"task_id", "session_id", "raw_directory_id", "slots"}) | {
+    "raw_layer_id", "grant_file_id", "slot_count", "issued_at_unix", "expires_at_unix",
+}
+
+
+def _require_current_intent(intent: dict) -> None:
+    issued, expiry = intent["issued_at_unix"], intent["expires_at_unix"]
+    if (
+        type(issued) is not int or type(expiry) is not int
+        or not 0 < expiry - issued <= 3600 or not issued <= time() < expiry
+    ):
+        raise PermissionError("product Quick Ping preparation intent expired or is not current")
+
+
+def prepare_fixed_product_quick_ping(
+    operator: Path, *, confirm: Callable[[TrustedQuickPingPreparationApproval], bool],
+) -> AdmittedQuickPing:
+    """Consume only an independent operator intent. Never launch or take UI input.
+
+    The protected intent and pre-created zero-byte grant destination remain
+    pinned throughout. Older or partially published grants are never changed.
+    An interrupted preparation may leave an admitted task or empty Raw
+    objects; leave such evidence for operator reconciliation, not auto-retry.
+    """
+    selection = read_fixed_catalog_selection(operator)
+    if selection.additive:
+        raise PermissionError("product Quick Ping preparation requires the fixed primary site")
+    receipt = read_approved_catalog_receipt(
+        selection.location, expected_site_id=selection.site_id, expected_site_schema=_SCHEMA_VERSION,
+    )
+    with _hold_product_grant(
+        selection, receipt, filename=_INTENT,
+        kind="netconsole-v2-product-quick-ping-preparation", fields=_INTENT_FIELDS,
+    ) as (intent, control), ExitStack() as writer:
+        _require_current_intent(intent)
+        native_ids = (*_FILE_FIELDS[:-1], "raw_layer_id", "grant_file_id")
+        if (
+            not all(_hex(intent[key], 32) for key in native_ids)
+            or len({intent[key] for key in native_ids}) != len(native_ids)
+            or type(intent["slot_count"]) is not int or not 4 <= intent["slot_count"] <= 8
+        ):
+            raise ValueError("invalid independently approved Quick Ping file allocation")
+        enrollment = TrustedV2CatalogEnrollment(
+            receipt.root, receipt.site_id, receipt.ready_marker_sha256,
+            receipt.root_volume_id, receipt.root_file_id, receipt.static_snapshot_sha256,
+        )
+        request = QuickPingAdmission(
+            receipt.site_id, *(decode_id(intent[key]) for key in _REQUEST_FIELDS), intent["role"],
+        )
+        reservation = ApprovedV2CollectorReservation(enrollment, intent["guard_file_id"])
+        approval = TrustedQuickPingPreparationApproval(
+            TrustedQuickPingApproval(reservation, intent["tasks_file_id"], request),
+            intent["static_file_id"], intent["history_file_id"], intent["approved_address"],
+        )
+        destination = selection.location.directory / _GRANT
+        handle, identity = control.api.open_checked(
+            destination, writer, directory=False, read_control=True, raw_writer=True,
+        )
+        control.acl.check(handle, protected=False)
+        if (
+            f"{int(identity.volume):016x}" != control.volume_id
+            or bytes(identity.file_id).hex() != intent["grant_file_id"]
+            or control.api.snapshot_length(handle, 0) != 0
+        ):
+            raise PermissionError("product Quick Ping grant slot differs or is already occupied")
+        if confirm(approval) is not True:
+            raise PermissionError("product Quick Ping preparation requires explicit operator confirmation")
+
+        _require_current_intent(intent)
+        admitted = prepare_persistent_quick_ping(approval)
+        start = TrustedQuickPingDispatchApproval(approval.scope, admitted, approval.approved_address)
+        slots = provision_persistent_quick_ping_raw(
+            start, approved_raw_layer_id=intent["raw_layer_id"], slot_count=intent["slot_count"],
+        )
+        if (
+            type(slots) is not tuple or len(slots) != intent["slot_count"]
+            or any(type(slot) is not TrustedQuickPingRawSlot or slot.start != start for slot in slots)
+            or tuple(slot.sequence for slot in slots) != tuple(range(1, len(slots) + 1))
+            or len({slot.directory_id for slot in slots}) != 1
+        ):
+            raise ValueError("native Quick Ping preparation returned unexpected Raw scope")
+        identities = (
+            *(intent[key] for key in native_ids),
+            slots[0].directory_id,
+            *(identity for slot in slots for identity in (slot.raw_file_id, slot.receipt_file_id)),
+        )
+        if len(set(identities)) != len(identities):
+            raise ValueError("native Quick Ping preparation returned aliased Raw scope")
+        grant = {key: intent[key] for key in _FIELDS & _INTENT_FIELDS}
+        grant.update(
+            kind=_KIND, task_id=encode_id(admitted.task_id), session_id=encode_id(admitted.session_id),
+            raw_directory_id=slots[0].directory_id, slots=[[slot.raw_file_id, slot.receipt_file_id] for slot in slots],
+        )
+        data = json.dumps(grant, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        if len(data) > _MAX_PRODUCT_GRANT or control.api.snapshot_length(handle, 0) != 0:
+            raise ValueError("product Quick Ping grant destination cannot be published")
+        # The native reader's FILE_SHARE_READ-only policy cannot open while
+        # this write handle is active. Flush and verify the same checked file.
+        _require_current_intent(intent)
+        _write_marker_handle(handle, data)
+        if control.api.read_snapshot(handle, control.api.snapshot_length(handle, len(data))) != data:
+            raise RuntimeError("product Quick Ping grant readback is unconfirmed")
+        return admitted
+
+
+def _windows_operator_directory() -> Path:
+    """Get current user's RoamingAppData from Windows, not ambient APPDATA."""
+    # Windows known-folder GUID is OS metadata, not a NetConsole identity.
+    folder_id = (ctypes.c_ubyte * 16).from_buffer_copy(UUID("3eb685db-65f9-4cf6-a03a-e3ef65729f3d").bytes_le)
+    ole = ctypes.WinDLL("ole32")
+    initialize = ole.CoInitializeEx
+    initialize.argtypes = (ctypes.c_void_p, wintypes.DWORD)
+    initialize.restype = ctypes.c_long
+    if initialize(None, 2) not in (0, 1):  # COINIT_APARTMENTTHREADED
+        raise OSError("Windows operator profile initialization unavailable")
+    resolved = ctypes.c_void_p()
+    try:
+        get_path = ctypes.WinDLL("shell32").SHGetKnownFolderPath
+        get_path.argtypes = (ctypes.c_void_p, wintypes.DWORD, wintypes.HANDLE, ctypes.POINTER(ctypes.c_void_p))
+        get_path.restype = ctypes.c_long
+        if get_path(ctypes.byref(folder_id), 0, None, ctypes.byref(resolved)) != 0 or not resolved.value:
+            raise OSError("Windows operator profile path unavailable")
+        return Path(ctypes.wstring_at(resolved.value)) / "NetConsole-V2-Operator"
+    finally:
+        if resolved.value:
+            ole.CoTaskMemFree.argtypes = (ctypes.c_void_p,)
+            ole.CoTaskMemFree.restype = None
+            ole.CoTaskMemFree(resolved)
+        ole.CoUninitialize()
+
+
+def main() -> int:
+    if sys.platform != "win32" or sys.argv[1:] != ["--confirm-prepare"] or not sys.stdin.isatty():
+        print("NETCONSOLE_V2_QUICK_PING_PREPARATION_REQUIRES_LOCAL_OPERATOR", file=sys.stderr)
+        return 1
+
+    def confirm(approved: TrustedQuickPingPreparationApproval) -> bool:
+        request = approved.scope.approved_request
+        print(f"Site {request.site_id}, device {request.device_id}, {request.role} {approved.approved_address}")
+        return input("Prepare the independently approved one-shot Quick Ping (no collection now)? Type PREPARE: ") == (
+            "PREPARE"
+        )
+
+    try:
+        result = prepare_fixed_product_quick_ping(_windows_operator_directory(), confirm=confirm)
+    except (OSError, ValueError, RuntimeError, TypeError, EOFError, DatabaseError):
+        print("NETCONSOLE_V2_QUICK_PING_PREPARATION_UNCONFIRMED", file=sys.stderr)
+        return 1
+    print(f"NETCONSOLE_V2_QUICK_PING_PREPARED task={result.task_id} session={result.session_id}")
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

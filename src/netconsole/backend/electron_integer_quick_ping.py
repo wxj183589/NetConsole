@@ -48,6 +48,10 @@ class IntegerQuickPingDesktopApplication:
         self._adapter = WindowsDesktopQuickPingAdapter(approval.start, approval.slots)
         self._run = None
 
+    @property
+    def approval(self) -> TrustedQuickPingFactsApproval:
+        return self._approval
+
     def run(self) -> int:
         if self._run is None:
             require_ready_quick_ping_facts(self._approval)

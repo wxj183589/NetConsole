@@ -9,6 +9,7 @@ from threading import Event, Lock
 from fastapi import FastAPI, HTTPException, Query, Response
 
 from netconsole.backend.desktop_session import DesktopSessionMiddleware
+from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingDesktopApplication
 from netconsole.backend.v2_persistent_quick_ping_history import TrustedQuickPingHistoryReader
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
@@ -276,6 +277,11 @@ def open_v2_persistent_catalog(
                     release = getattr(application, "release_after_confirmed_exit", None)
                     if not callable(run) or not callable(release):
                         raise ValueError("invalid trusted Quick Ping host application")
+                    if quick_ping_history is not None and (
+                        type(application) is not IntegerQuickPingDesktopApplication
+                        or application.approval != quick_ping_history.approval
+                    ):
+                        raise PermissionError("Quick Ping owner differs from the approved History scope")
                     quick_ping_application = application
                     quick_ping_used = True
                     facts = run()
@@ -290,7 +296,11 @@ def open_v2_persistent_catalog(
                 if error is not None:
                     raise error from None
             response.headers.update(_NO_STORE)
-            return {**binding, "status": "completed", "facts": facts}
+            completed = {**binding, "status": "completed", "facts": facts}
+            if quick_ping_history is not None:
+                admitted = quick_ping_history.approval.start.approved_admission
+                completed.update(task_id=encode_id(admitted.task_id), session_id=encode_id(admitted.session_id))
+            return completed
 
         @app.get("/api/v2/integer/quick-ping/history")
         def quick_ping_history_read(

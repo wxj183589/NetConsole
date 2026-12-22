@@ -1,0 +1,214 @@
+"""Product Quick Ping operator preparation, using fake native handles only."""
+
+from contextlib import contextmanager
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from netconsole.application.rail_transit.v2_persistent_quick_ping_raw import TrustedQuickPingRawSlot
+from netconsole.backend import v2_product_quick_ping_prepare as host
+from netconsole.backend.v2_product_quick_ping_approval import read_product_quick_ping_approval
+from netconsole.repositories.v2_persistent_quick_ping_admission import AdmittedQuickPing
+from netconsole.storage import v2_host_operator_approval as storage
+from netconsole.storage.v2_catalog_operator_receipt import (
+    ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation,
+)
+
+_CLOCK = 1234567890
+_SITE = 9007199254740993
+_VOLUME = f"{1:016x}"
+
+
+@pytest.fixture()
+def scenario(monkeypatch):
+    operator = Path.cwd() / "NetConsole-V2-Operator"
+    location = TrustedCatalogReceiptLocation(operator / "catalog-control", _VOLUME, "c" * 32)
+    selection = ApprovedCatalogSelection(location, _SITE)
+    receipt = ApprovedCatalogReceipt(
+        Path.cwd() / "synthetic-data", _VOLUME, "d" * 32, _SITE, 3, "e" * 64, "f" * 64,
+    )
+    intent = dict(
+        kind="netconsole-v2-product-quick-ping-preparation", schema=1, site_id=str(_SITE),
+        root_volume_id=_VOLUME, root_file_id=receipt.root_file_id, ready_marker_sha256=receipt.ready_marker_sha256,
+        static_file_id="1" * 32, guard_file_id="2" * 32, tasks_file_id="3" * 32, history_file_id="4" * 32,
+        raw_layer_id="5" * 32, grant_file_id="6" * 32, slot_count=4,
+        admission_id=10, source_id=11, generation_id=12, device_id=13,
+        address_id=14, role="PRIMARY", approved_address="192.0.2.1",
+        issued_at_unix=_CLOCK - 10, expires_at_unix=_CLOCK + 100,
+    )
+    fake = SimpleNamespace(
+        grant=b"", calls=[], grant_id="6" * 32, missing=False, open_writers=0, open_intents=0,
+        provisioning_fails=False, writing_fails=False, clock=_CLOCK,
+    )
+    admitted = AdmittedQuickPing(_SITE, 10, 15, 16)
+
+    def raw(handle):
+        if handle == "intent":
+            return json.dumps(intent, sort_keys=True, separators=(",", ":")).encode()
+        return fake.grant
+
+    def length(handle, limit):
+        size = len(raw(handle))
+        if size > limit:
+            raise ValueError("native size exceeds limit")
+        return size
+
+    def open_checked(path, held, **flags):
+        assert path.parent == location.directory
+        assert flags["directory"] is False and flags["read_control"] is True
+        if path.name == host._INTENT:
+            if fake.missing:
+                raise FileNotFoundError
+            fake.open_intents += 1
+            held.callback(lambda: setattr(fake, "open_intents", fake.open_intents - 1))
+            return "intent", SimpleNamespace(volume=1)
+        assert path.name == host._GRANT
+        if flags.get("raw_writer"):
+            assert not fake.open_writers
+            fake.open_writers += 1
+            held.callback(lambda: setattr(fake, "open_writers", fake.open_writers - 1))
+        else:
+            assert not fake.open_writers
+        return "grant", SimpleNamespace(volume=1, file_id=bytes.fromhex(fake.grant_id))
+
+    @contextmanager
+    def protected(path):
+        assert path == location.directory
+        yield SimpleNamespace(
+            volume_id=_VOLUME, file_id=location.file_id,
+            api=SimpleNamespace(
+                open_checked=open_checked, snapshot_length=length,
+                read_snapshot=lambda handle, count: raw(handle)[:count],
+            ),
+            acl=SimpleNamespace(check=lambda handle, protected: None),
+        )
+
+    def prepare(approval):
+        assert fake.open_writers == fake.open_intents == 1
+        assert approval.scope.approved_request.admission_id == admitted.admission_id
+        assert approval.scope.reservation.enrollment.site_id == _SITE
+        assert approval.approved_address == "192.0.2.1"
+        fake.calls.append("admit")
+        return admitted
+
+    def provision(start, *, approved_raw_layer_id, slot_count):
+        assert fake.open_writers == fake.open_intents == 1
+        assert approved_raw_layer_id == intent["raw_layer_id"] and start.approved_admission is admitted
+        fake.calls.append("provision")
+        if fake.provisioning_fails:
+            raise OSError("synthetic allocation interrupted")
+        return tuple(
+            TrustedQuickPingRawSlot(start, i, "7" * 32, f"{i * 2:032x}", f"{i * 2 + 1:032x}") for i in range(1, slot_count + 1)
+        )
+
+    def write(handle, data):
+        assert fake.open_writers == fake.open_intents == 1 and handle == "grant" and fake.grant == b""
+        fake.calls.append("publish")
+        fake.grant = data
+        if fake.writing_fails:
+            raise OSError("synthetic flush status unknown")
+
+    monkeypatch.setattr(host, "time", lambda: fake.clock)
+    monkeypatch.setattr(storage, "_protected_profile", protected)
+    monkeypatch.setattr(host, "read_fixed_catalog_selection", lambda path: selection)
+    monkeypatch.setattr(host, "read_approved_catalog_receipt", lambda *_a, **_kw: receipt)
+    monkeypatch.setattr(host, "prepare_persistent_quick_ping", prepare)
+    monkeypatch.setattr(host, "provision_persistent_quick_ping_raw", provision)
+    monkeypatch.setattr(host, "_write_marker_handle", write)
+    return SimpleNamespace(operator=operator, selection=selection, receipt=receipt, intent=intent,
+                           fake=fake, admitted=admitted)
+
+
+def test_exact_independent_preparation_publishes_only_after_confirmed_native_allocation(scenario):
+    f = scenario
+
+    def confirm(approval):
+        assert approval.approved_address == "192.0.2.1"
+        assert f.fake.calls == []
+        return True
+
+    assert host.prepare_fixed_product_quick_ping(f.operator, confirm=confirm) is f.admitted
+    assert f.fake.calls == ["admit", "provision", "publish"]
+    grant, live_catalog = read_product_quick_ping_approval(f.selection, f.receipt, "b" * 32)
+    assert grant.start.approved_admission == f.admitted
+    assert live_catalog.approved_static_file_id == f.intent["static_file_id"]
+    assert grant.start.approved_address == f.intent["approved_address"]
+    assert all(key not in json.loads(f.fake.grant) for key in ("grant_file_id", "slot_count", "expires_at_unix"))
+    previous = f.fake.grant
+    with pytest.raises(ValueError):
+        host.prepare_fixed_product_quick_ping(f.operator, confirm=lambda _: pytest.fail("occupied grant reused"))
+    assert f.fake.grant == previous and f.fake.calls == ["admit", "provision", "publish"]
+
+
+@pytest.mark.parametrize("field,value", [
+    ("site_id", "4"), ("root_file_id", "0" * 32), ("ready_marker_sha256", "0" * 64),
+    ("grant_file_id", "b" * 32), ("issued_at_unix", _CLOCK + 1), ("expires_at_unix", _CLOCK),
+    ("approved_address", "239.1.0.1"), ("slot_count", 9), ("target_path", "caller"),
+])
+def test_bad_intent_cannot_reach_confirmation_or_data_writer(scenario, field, value):
+    f = scenario
+    f.intent[field] = value
+    with pytest.raises((ValueError, PermissionError)):
+        host.prepare_fixed_product_quick_ping(f.operator, confirm=lambda _: pytest.fail("untrusted intent"))
+    assert not f.fake.calls and f.fake.grant == b""
+
+
+def test_missing_or_denied_intent_never_creates_tasks_or_raw(scenario):
+    f = scenario
+    f.fake.missing = True
+    with pytest.raises(FileNotFoundError):
+        host.prepare_fixed_product_quick_ping(f.operator, confirm=lambda _: pytest.fail("absent intent"))
+    f.fake.missing = False
+    with pytest.raises(PermissionError):
+        host.prepare_fixed_product_quick_ping(f.operator, confirm=lambda _: False)
+    assert not f.fake.calls and f.fake.grant == b""
+
+
+def test_intent_that_expires_during_local_confirmation_does_not_write(scenario):
+    f = scenario
+
+    def confirm(_):
+        f.fake.clock = f.intent["expires_at_unix"]
+        return True
+
+    with pytest.raises(PermissionError):
+        host.prepare_fixed_product_quick_ping(f.operator, confirm=confirm)
+    assert not f.fake.calls and f.fake.grant == b""
+
+
+def test_failed_provision_leaves_grant_empty_and_uncertain_publication_is_never_retried(scenario):
+    f = scenario
+    f.fake.provisioning_fails = True
+    with pytest.raises(OSError, match="allocation interrupted"):
+        host.prepare_fixed_product_quick_ping(f.operator, confirm=lambda _: True)
+    assert f.fake.calls == ["admit", "provision"] and f.fake.grant == b""
+
+    f.fake.provisioning_fails = False
+    f.fake.writing_fails = True
+    with pytest.raises(OSError, match="flush status unknown"):
+        host.prepare_fixed_product_quick_ping(f.operator, confirm=lambda _: True)
+    saved = f.fake.grant
+    with pytest.raises(ValueError):
+        host.prepare_fixed_product_quick_ping(f.operator, confirm=lambda _: pytest.fail("retried occupied grant"))
+    assert f.fake.grant == saved
+
+
+@pytest.mark.parametrize("platform,args,tty", [
+    ("linux", ["--confirm-prepare"], True),
+    ("win32", ["--confirm-prepare", "C:/untrusted-operator"], True),
+    ("win32", ["--confirm-prepare"], False),
+    ("win32", [], True),
+])
+def test_command_rejects_noninteractive_unapproved_arguments_before_profile_lookup(
+    monkeypatch, capsys, platform, args, tty,
+):
+    monkeypatch.setattr(host, "sys", SimpleNamespace(
+        platform=platform, argv=["prepare", *args], stdin=SimpleNamespace(isatty=lambda: tty),
+        stderr=sys.stderr,
+    ))
+    monkeypatch.setattr(host, "_windows_operator_directory", lambda: pytest.fail("searched Windows profiles"))
+    assert host.main() == 1
+    assert capsys.readouterr().err.strip() == "NETCONSOLE_V2_QUICK_PING_PREPARATION_REQUIRES_LOCAL_OPERATOR"

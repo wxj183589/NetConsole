@@ -11,7 +11,7 @@ product-only readers accept fixed owner records, never caller-selected paths.
 from __future__ import annotations
 
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import json
 from typing import Any
@@ -81,10 +81,11 @@ _SYSLOG_GRANT_FIELDS = {
 _MAX_PRODUCT_GRANT = 4096
 
 
-def _read_product_grant(
+@contextmanager
+def _hold_product_grant(
     selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, *,
     filename: str, kind: str, fields: set[str],
-) -> dict:
+):
     if (
         type(selection) is not ApprovedCatalogSelection or type(receipt) is not ApprovedCatalogReceipt
         or selection.additive or receipt.primary_site_id is not None or selection.site_id != receipt.site_id
@@ -102,21 +103,28 @@ def _read_product_grant(
         if f"{int(identity.volume):016x}" != control.volume_id:
             raise PermissionError("product grant crossed its approved volume")
         raw = control.api.read_snapshot(handle, control.api.snapshot_length(handle, _MAX_PRODUCT_GRANT))
-    if not 1 <= len(raw) <= _MAX_PRODUCT_GRANT:
-        raise ValueError("invalid product grant length")
-    record = json.loads(raw.decode("utf-8"))
-    if (
-        type(record) is not dict or record.keys() != fields
-        or json.dumps(record, sort_keys=True, separators=(",", ":")).encode("utf-8") != raw
-        or record["kind"] != kind
-        or type(record["schema"]) is not int or record["schema"] != 1
-        or record["site_id"] != str(receipt.site_id)
-        or record["root_volume_id"] != receipt.root_volume_id or record["root_file_id"] != receipt.root_file_id
-        or record["ready_marker_sha256"] != receipt.ready_marker_sha256
-    ):
-        raise ValueError("invalid product grant")
-    return record
+        if not 1 <= len(raw) <= _MAX_PRODUCT_GRANT:
+            raise ValueError("invalid product grant length")
+        record = json.loads(raw.decode("utf-8"))
+        if (
+            type(record) is not dict or record.keys() != fields
+            or json.dumps(record, sort_keys=True, separators=(",", ":")).encode("utf-8") != raw
+            or record["kind"] != kind
+            or type(record["schema"]) is not int or record["schema"] != 1
+            or record["site_id"] != str(receipt.site_id)
+            or record["root_volume_id"] != receipt.root_volume_id or record["root_file_id"] != receipt.root_file_id
+            or record["ready_marker_sha256"] != receipt.ready_marker_sha256
+        ):
+            raise ValueError("invalid product grant")
+        yield record, control
 
+
+def _read_product_grant(
+    selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, *,
+    filename: str, kind: str, fields: set[str],
+) -> dict:
+    with _hold_product_grant(selection, receipt, filename=filename, kind=kind, fields=fields) as (record, _):
+        return record
 
 def _read_product_syslog_revision(
     selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt,
