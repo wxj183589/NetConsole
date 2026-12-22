@@ -393,6 +393,8 @@ def read_collection_history(
         if operation != "SYSLOG":
             clauses[1:1] = ["device_id=?", "address_id=?"]
             args[1:1] = [device_id, address_id]
+        else:
+            clauses[1:1] = ["device_id IS NULL", "address_id IS NULL"]
         if before is not None:
             clauses.append("observed_at_ns<?")
             args.append(before)
