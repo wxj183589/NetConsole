@@ -396,3 +396,38 @@ evidence. The existing bounded Host-only segment projection and the
 separately approved prior History reader can project/read exact Facts;
 product capture stop does not yet automatically schedule that projection.
 A GET remains read-only and cannot be repurposed to publish Facts.
+
+### Heartbeat local operator bounded-run preparation
+
+Close the product and independently stage the primary site's unconsumed
+native launch ticket. The site must already have the collector guard, current
+source generation and explicit device binding; the confirmed operator
+does not infer a device from its integer number or discover the network.
+The local console command is
+`python -m netconsole.backend.v2_product_heartbeat_prepare --prepare-evidence|--preview-run|--confirm-run`
+(use exactly one mode). The installed backend's corresponding command is
+`NetConsoleBackend.exe --v2-heartbeat-prepare <mode>` when its fixed
+entrypoint dispatch is included.
+
+- `--prepare-evidence`: after typing `CREATE EVIDENCE`, create only the
+  fixed new owner-protected `heartbeat-evidence` CONTROL child. Refuse
+  existing/partial directories and never change their ACL.
+- `--preview-run`: explicitly enter unused run ID, current source and
+  generation, device and management-address IDs, PRIMARY/BACKUP role,
+  exact literal IP, 1–32 Raw slots, period, timeout and observation window
+  (at most 60 seconds). Verify protected enrollment, unconsumed launch,
+  target and data identity, unused History/Raw/CONTROL scope and bundled
+  tool bytes. No grant or DATA file is written.
+- `--confirm-run`: recheck the same exact scope, display it and require
+  typed `APPROVE HEARTBEAT`. Hold the exclusive existing collector guard
+  throughout. Exclusively create the run directory and each empty Raw/
+  receipt pair, native flush/readback and keep identities pinned through
+  exact CONTROL grant publication. No listener or fping process is started.
+  Any failure preserves allocated or partial evidence; never overwrite,
+  adopt or rerun the same occupied identity.
+
+This authorizes one finite observation window only. It does not authorize
+continuous unattended capture, another run, prior History access or automatic
+collection at startup. Actual execution independently verifies and consumes
+the exact prepared ticket and run, then requires the existing explicit
+authenticated product Start action.

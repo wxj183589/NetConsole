@@ -3,6 +3,7 @@
 from contextlib import closing
 import sqlite3
 
+from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_foundation import _verify_formal_heartbeat_schema
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 
@@ -66,3 +67,12 @@ def publish_native_heartbeat_fact(site, history, key, expected):
                 db.execute("ROLLBACK")
             raise
     return read_native_heartbeat_fact(site, key, expected)
+
+
+def require_unused_native_heartbeat_run(site, run_id: int) -> None:
+    """Reject any previously published fact for this integer run, even out of slot range."""
+    with closing(site._open("history")) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        _verify_formal_heartbeat_schema(db)
+        if db.execute("SELECT 1 FROM heartbeat_facts WHERE run_id=? LIMIT 1", (require_id(run_id),)).fetchone():
+            raise PermissionError("Heartbeat History run identity is already occupied")
