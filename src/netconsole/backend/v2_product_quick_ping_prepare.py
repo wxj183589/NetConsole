@@ -5,6 +5,7 @@ from contextlib import ExitStack, contextmanager
 import ctypes
 from ctypes import wintypes
 import json
+from ipaddress import ip_address
 from pathlib import Path
 from sqlite3 import DatabaseError
 import sys
@@ -16,17 +17,21 @@ from netconsole.application.rail_transit.v2_integer_persistent_collector_lease i
     ApprovedV2CollectorReservation, TrustedQuickPingApproval, TrustedQuickPingDispatchApproval,
 )
 from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (
-    TrustedQuickPingPreparationApproval, abandon_persistent_quick_ping_preparation, prepare_persistent_quick_ping,
+    TrustedQuickPingPreparationApproval, _held_quick_ping_history, _require_history_schema,
+    abandon_persistent_quick_ping_preparation, prepare_persistent_quick_ping,
 )
 from netconsole.application.rail_transit.v2_persistent_quick_ping_raw import TrustedQuickPingRawSlot
 from netconsole.application.rail_transit.v2_persistent_quick_ping_raw_provision import (
     provision_persistent_quick_ping_raw,
 )
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.backend.v2_product_quick_ping_approval import _FIELDS, _FILE_FIELDS, _REQUEST_FIELDS
 from netconsole.core.v2_integer_identity import decode_id, encode_id
 from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
 from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
-from netconsole.repositories.v2_persistent_quick_ping_admission import AdmittedQuickPing, QuickPingAdmission
+from netconsole.repositories.v2_persistent_quick_ping_admission import (
+    AdmittedQuickPing, QuickPingAdmission, _current_target_address,
+)
 from netconsole.storage.v2_catalog_operator_receipt import _hex, read_approved_catalog_receipt, read_fixed_catalog_selection
 from netconsole.storage.v2_host_operator_approval import _MAX_PRODUCT_GRANT, _hold_product_grant
 
@@ -112,6 +117,30 @@ def inspect_fixed_product_quick_ping(operator: Path) -> str:
         return _describe_preparation(approval, intent)
 
 
+def _verify_preparation_data(approval: TrustedQuickPingPreparationApproval, raw_layer_id: str) -> None:
+    """Check only the enrolled quiescent DATA set and exact independent Static target."""
+    scope = approval.scope
+    with _held_quick_ping_history(
+        scope.reservation, scope.tasks_file_id, approval.history_file_id, writer=False,
+        static_file_id=approval.static_file_id,
+    ) as (site, root, held, _history):
+        _require_history_schema(site)
+        current = _current_target_address(site, scope.approved_request)
+        if current is None or str(ip_address(current)) != approval.approved_address:
+            raise PermissionError("approved Quick Ping management target no longer matches Static")
+        _, actual_raw = _pin_raw_object(root, site.directory / "raw", held, directory=True)
+        if actual_raw != raw_layer_id:
+            raise PermissionError("approved Quick Ping Raw layer identity changed")
+
+
+def verify_fixed_product_quick_ping(operator: Path) -> str:
+    """Prove the exact intent matches actual native DATA without changing it."""
+    with _hold_preparation(operator, write_grant=False) as (intent, _, _, _, approval):
+        _verify_preparation_data(approval, intent["raw_layer_id"])
+        _require_current_intent(intent)
+        return _describe_preparation(approval, intent)
+
+
 def prepare_fixed_product_quick_ping(
     operator: Path, *, confirm: Callable[[TrustedQuickPingPreparationApproval], bool],
     review: Callable[[str], None] | None = None,
@@ -124,6 +153,8 @@ def prepare_fixed_product_quick_ping(
     Unconfirmed publication or abandonment retains evidence; never auto-retry.
     """
     with _hold_preparation(operator, write_grant=True) as (intent, control, handle, native_ids, approval):
+        _verify_preparation_data(approval, intent["raw_layer_id"])
+        _require_current_intent(intent)
         if review is not None:
             review(_describe_preparation(approval, intent))
         if confirm(approval) is not True:
@@ -209,7 +240,7 @@ def _windows_operator_directory() -> Path:
 
 def main() -> int:
     if (
-        sys.platform != "win32" or sys.argv[1:] not in (["--confirm-prepare"], ["--inspect-intent"])
+        sys.platform != "win32" or sys.argv[1:] not in (["--confirm-prepare"], ["--inspect-intent"], ["--verify-intent"])
         or not sys.stdin.isatty()
     ):
         print("NETCONSOLE_V2_QUICK_PING_PREPARATION_REQUIRES_LOCAL_OPERATOR", file=sys.stderr)
@@ -225,6 +256,10 @@ def main() -> int:
         if sys.argv[1:] == ["--inspect-intent"]:
             print(inspect_fixed_product_quick_ping(operator))
             print("Protected preparation intent inspected; no data changed and no collection started.")
+            return 0
+        if sys.argv[1:] == ["--verify-intent"]:
+            print(verify_fixed_product_quick_ping(operator))
+            print("Protected intent matches current Static and native data pins; no data changed or collection started.")
             return 0
         result = prepare_fixed_product_quick_ping(operator, confirm=confirm, review=print)
     except (OSError, ValueError, RuntimeError, TypeError, EOFError, DatabaseError):
