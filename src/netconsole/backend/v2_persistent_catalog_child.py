@@ -252,6 +252,8 @@ def serve_from_parent(
                     owner_kwargs["syslog_history_reader"] = host_approval.syslog_history_reader
                 if host_approval.heartbeat_application_factory is not None:
                     owner_kwargs["heartbeat_application_factory"] = host_approval.heartbeat_application_factory
+                if host_approval.heartbeat_history_reader is not None:
+                    owner_kwargs["heartbeat_history_reader"] = host_approval.heartbeat_history_reader
             app = held.enter_context(app_owner(enrollment, **owner_kwargs))
             export_destination = import_approval = None
             if is_fixed:
