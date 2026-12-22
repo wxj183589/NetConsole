@@ -11,6 +11,7 @@ import pytest
 
 from netconsole.repositories import v2_integer_foundation as foundation
 from netconsole.repositories import v2_integer_site_copy_read as copy_read
+from netconsole.repositories import v2_integer_site_copy_source as copy_source
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
 
 _SITE_ID = (1 << 53) + 100
@@ -31,7 +32,7 @@ class _SyntheticNative:
             raise ValueError("synthetic reparse point rejected")
         self.opened.append(path)
         handle = path if directory else held.enter_context(path.open("rb"))
-        return handle, SimpleNamespace(volume=int(_DESTINATION_VOLUME, 16))
+        return handle, SimpleNamespace(volume=int(_DESTINATION_VOLUME, 16), file_id=b"\x11" * 16)
 
     @staticmethod
     def snapshot_length(handle, limit):
@@ -218,3 +219,113 @@ def test_copy_no_wal_header_even_without_sidecars(copied_site):
         with copy_read.open_verified_stopped_site_copy(enrolled, raw):
             pytest.fail("uncheckpointed copy opened")
     assert not list(enrolled.directory.glob("history.sqlite3-*"))
+
+
+@pytest.fixture
+def stopped_source(copied_site, monkeypatch):
+    enrolled, _, _, _, _ = copied_site
+    directory = enrolled.directory
+    (directory / copy_source._GUARD).touch()
+    source = copy_source.TrustedStoppedSiteCopySource(
+        directory, _SITE_ID, _DESTINATION_VOLUME, "cd" * 16, "11" * 16,
+    )
+    events = []
+    native = _SyntheticNative()
+
+    @contextmanager
+    def pin(path):
+        assert path == directory
+        assert events == ["stop-held"]
+        with ExitStack() as held:
+            events.append("native-held")
+            yield SimpleNamespace(
+                canonical_root=path, volume_id=_DESTINATION_VOLUME, file_id=source.source_file_id,
+                api=native, acl=SimpleNamespace(check=lambda handle, protected: None), held=held,
+            )
+        events.append("native-released")
+
+    @contextmanager
+    def hold_stopped():
+        events.append("stop-held")
+        try:
+            yield copy_source.HeldStoppedOwnerEvidence(_SITE_ID, source.source_volume_id, source.source_file_id)
+        finally:
+            events.append("stop-released")
+
+    monkeypatch.setattr(copy_source, "pin_persistent_windows_root", pin)
+    return source, hold_stopped, events, native
+
+
+def test_held_source_plan_round_trips_to_the_formal_read_only_copy_reader(stopped_source, monkeypatch):
+    source, hold_stopped, events, native = stopped_source
+    before = _directory_rows(source.directory)
+    destination = source.directory.with_name("roundtrip-copy")
+    with copy_source.prepare_stopped_site_copy(source, hold_stopped) as plan:
+        assert events == ["stop-held", "native-held"]
+        assert native.opened[0] == source.directory / copy_source._GUARD
+        assert plan.manifest_sha256 == sha256(plan.manifest).hexdigest()
+        assert plan.total_payload_bytes == sum(row.get("bytes", 0) for row in before)
+        shutil.copytree(plan.directory, destination)
+    assert events == ["stop-held", "native-held", "native-released", "stop-released"]
+    assert _directory_rows(source.directory) == before
+
+    @contextmanager
+    def pin(path):
+        assert path == destination
+        with ExitStack() as held:
+            yield SimpleNamespace(
+                canonical_root=path, volume_id=_DESTINATION_VOLUME, file_id=_DESTINATION_FILE,
+                api=_SyntheticNative(), acl=SimpleNamespace(check=lambda handle, protected: None), held=held,
+            )
+
+    monkeypatch.setattr(copy_read, "pin_persistent_windows_root", pin)
+    approved_destination = copy_read.TrustedStoppedSiteCopyEnrollment(
+        destination, _SITE_ID, _DESTINATION_VOLUME, _DESTINATION_FILE, plan.manifest_sha256,
+    )
+    with copy_read.open_verified_stopped_site_copy(approved_destination, plan.manifest) as scope:
+        assert IntegerCatalog(scope).list_devices().items[0].name == "Copied switch"
+        with closing(scope._open("history")) as db:
+            assert db.execute("SELECT event_kind FROM device_events").fetchone() == ("link-event",)
+    assert _directory_rows(destination) == before
+
+
+@pytest.mark.parametrize("bad_proof", [False, None, copy_source.HeldStoppedOwnerEvidence(2, "ab" * 8, "cd" * 16)])
+def test_source_without_positive_bound_stop_does_not_open_native_root(stopped_source, bad_proof):
+    source, _, events, native = stopped_source
+
+    @contextmanager
+    def no_confirmed_stop():
+        yield bad_proof
+
+    with pytest.raises(ValueError, match="does not bind"):
+        with copy_source.prepare_stopped_site_copy(source, no_confirmed_stop):
+            pytest.fail("copy plan produced without source stop")
+    assert events == [] and native.opened == []
+
+
+def test_wrong_source_guard_denies_the_plan(stopped_source):
+    source, hold_stopped, _, native = stopped_source
+    source = replace(source, approved_guard_file_id="ef" * 16)
+    with pytest.raises(ValueError, match="guard differs"):
+        with copy_source.prepare_stopped_site_copy(source, hold_stopped):
+            pytest.fail("copy plan produced without approved guard")
+    assert native.opened == [source.directory / copy_source._GUARD]
+
+
+def test_stopped_source_with_foreign_key_violation_is_not_certified(stopped_source):
+    source, hold_stopped, _, _ = stopped_source
+    with closing(sqlite3.connect(source.directory / "tasks.sqlite3")) as db, db:
+        db.execute(
+            "INSERT INTO sessions (session_id,task_id,source_id,generation_id) VALUES (1,123,1,1)"
+        )
+    with pytest.raises(ValueError, match="foreign-key violation"):
+        with copy_source.prepare_stopped_site_copy(source, hold_stopped):
+            pytest.fail("copy plan produced for inconsistent source")
+
+
+def test_source_refuses_unexpected_wal_sidecar_before_yield(stopped_source):
+    source, hold_stopped, _, _ = stopped_source
+    (source.directory / "tasks.sqlite3-wal").write_bytes(b"test WAL marker")
+    with pytest.raises(ValueError, match="unexpected child"):
+        with copy_source.prepare_stopped_site_copy(source, hold_stopped):
+            pytest.fail("copy plan produced with unresolved WAL")

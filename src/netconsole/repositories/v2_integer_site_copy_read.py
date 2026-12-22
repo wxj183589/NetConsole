@@ -25,7 +25,7 @@ from netconsole.repositories.v2_persistent_catalog import (
     _hex,
     _rollback_header,
 )
-from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
+from netconsole.storage.v2_persistent_bootstrap import HeldPrivateWindowsDirectory, pin_persistent_windows_root
 
 _MAX_MANIFEST_BYTES = 2 * 1024 * 1024
 _MAX_ENTRIES = 8192
@@ -104,6 +104,10 @@ def _entry_parts(value: object) -> tuple[str, ...]:
     return parts
 
 
+def _canonical_wire(value: object) -> bytes:
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
 def _manifest(enrollment: TrustedStoppedSiteCopyEnrollment, raw: bytes) -> tuple[_Entry, ...]:
     if type(raw) is not bytes or not 0 < len(raw) <= _MAX_MANIFEST_BYTES or not compare_digest(
         sha256(raw).hexdigest(), enrollment.approved_manifest_sha256,
@@ -111,7 +115,7 @@ def _manifest(enrollment: TrustedStoppedSiteCopyEnrollment, raw: bytes) -> tuple
         raise ValueError("stopped-source site copy manifest pin mismatch")
     try:
         body = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields)
-        canonical = json.dumps(body, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        canonical = _canonical_wire(body)
     except (ValueError, RecursionError) as exc:
         raise ValueError("invalid stopped-source site copy manifest") from exc
     if (
@@ -121,7 +125,6 @@ def _manifest(enrollment: TrustedStoppedSiteCopyEnrollment, raw: bytes) -> tuple
         or type(body["site_schema"]) is not int or body["site_schema"] != _SCHEMA_VERSION
         or decode_id(body["site_id"]) != enrollment.site_id
         or not _hex(body["source_volume_id"], 16) or not _hex(body["source_file_id"], 32)
-        or type(body["entries"]) is not list or not 0 < len(body["entries"]) <= _MAX_ENTRIES
     ):
         raise ValueError("invalid stopped-source site copy identity or layout contract")
     if (body["source_volume_id"], body["source_file_id"]) == (
@@ -129,10 +132,16 @@ def _manifest(enrollment: TrustedStoppedSiteCopyEnrollment, raw: bytes) -> tuple
     ):
         raise ValueError("site copy cannot open the original stopped-source directory")
 
+    return _manifest_entries(body["entries"])
+
+
+def _manifest_entries(items: object) -> tuple[_Entry, ...]:
+    if type(items) is not list or not 0 < len(items) <= _MAX_ENTRIES:
+        raise ValueError("site copy manifest requires a bounded inventory")
     entries: dict[tuple[str, ...], _Entry] = {}
     aliases = set()
     total_length = 0
-    for item in body["entries"]:
+    for item in items:
         if type(item) is not dict or "path" not in item:
             raise ValueError("invalid site copy manifest entry")
         parts = _entry_parts(item["path"])
@@ -164,6 +173,41 @@ def _manifest(enrollment: TrustedStoppedSiteCopyEnrollment, raw: bytes) -> tuple
     return tuple(entries[parts] for parts in sorted(entries))
 
 
+def _check_children(directory: Path, parts: tuple[str, ...], expected: set[str]) -> None:
+    remaining = expected.copy()
+    with os.scandir(directory.joinpath(*parts)) as scan:
+        for child in scan:
+            if child.name not in remaining:
+                raise ValueError("site copy contains an unexpected child")
+            remaining.remove(child.name)
+    if remaining:
+        raise ValueError("site copy lacks an expected child")
+
+
+def _pin_entry(
+    root: HeldPrivateWindowsDirectory, parts: tuple[str, ...], *, directory: bool,
+) -> tuple[int, bytes]:
+    handle, identity = root.api.open_checked(
+        root.canonical_root.joinpath(*parts), root.held, directory=directory, read_control=True,
+        snapshot_reader=not directory,
+    )
+    root.acl.check(handle, protected=False)
+    if f"{int(identity.volume):016x}" != root.volume_id:
+        raise ValueError("site copy child crossed its approved volume")
+    return handle, bytes(identity.file_id)
+
+
+def _file_fingerprint(root: HeldPrivateWindowsDirectory, handle: int, limit: int) -> tuple[int, str, bytes]:
+    length = root.api.snapshot_length(handle, limit)
+    digest = sha256()
+    header = b""
+    for chunk in root.api.snapshot_chunks(handle, length):
+        if len(header) < 100:
+            header += chunk[:100 - len(header)]
+        digest.update(chunk)
+    return length, digest.hexdigest(), header
+
+
 @contextmanager
 def open_verified_stopped_site_copy(
     enrollment: TrustedStoppedSiteCopyEnrollment, manifest: bytes,
@@ -183,41 +227,18 @@ def open_verified_stopped_site_copy(
             raise ValueError("copied site differs from the approved native directory")
         directory = root.canonical_root
 
-        def check_children(parts: tuple[str, ...]) -> None:
-            remaining = children[parts].copy()
-            with os.scandir(directory.joinpath(*parts)) as scan:
-                for child in scan:
-                    if child.name not in remaining:
-                        raise ValueError("copied site contains an unexpected child")
-                    remaining.remove(child.name)
-            if remaining:
-                raise ValueError("copied site lacks an expected child")
-
-        check_children(())
+        _check_children(directory, (), children[()])
         for entry in entries:
-            path = directory.joinpath(*entry.parts)
-            handle, identity = root.api.open_checked(
-                path, root.held, directory=entry.is_directory, read_control=True,
-                snapshot_reader=not entry.is_directory,
-            )
-            root.acl.check(handle, protected=False)
-            if f"{int(identity.volume):016x}" != root.volume_id:
-                raise ValueError("copied site child crossed its approved volume")
+            handle, _ = _pin_entry(root, entry.parts, directory=entry.is_directory)
             if entry.is_directory:
-                check_children(entry.parts)
+                _check_children(directory, entry.parts, children[entry.parts])
                 continue
 
             assert entry.length is not None and entry.digest is not None
-            length = root.api.snapshot_length(handle, entry.length)
+            length, digest, header = _file_fingerprint(root, handle, entry.length)
             if length != entry.length:
                 raise ValueError("copied site file size differs from the stopped-source manifest")
-            digest = sha256()
-            header = b""
-            for chunk in root.api.snapshot_chunks(handle, length):
-                if len(header) < 100:
-                    header += chunk[:100 - len(header)]
-                digest.update(chunk)
-            if not compare_digest(digest.hexdigest(), entry.digest):
+            if not compare_digest(digest, entry.digest):
                 raise ValueError("copied site file digest differs from the stopped-source manifest")
             if len(entry.parts) == 1 and entry.parts[0] in _STORES:
                 _rollback_header(header)
@@ -229,7 +250,7 @@ def open_verified_stopped_site_copy(
             with closing(site._open(domain)):
                 pass
         for parts in children:
-            check_children(parts)
+            _check_children(directory, parts, children[parts])
         yield site
 
 
