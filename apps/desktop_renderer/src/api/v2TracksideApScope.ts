@@ -1,0 +1,116 @@
+type IntegerWireId = number | string
+
+export const TRACKSIDE_AP_COLUMNS = [
+  ['site', '站点'], ['device_name', '车站交换机'], ['switch_vendor', '交换机厂商'],
+  ['interface_name', '接口'], ['link_status', '链路'], ['ap_mac', 'AP MAC'], ['ap_name', 'AP名称'],
+  ['switch_rx_power', '交换机侧收光光衰'], ['switch_optical_status', '交换机侧光衰状态'],
+  ['ap_rx_power', 'AP侧收光光衰'], ['ap_optical_status', 'AP侧光衰状态'], ['updated_at', '业务更新时间'],
+] as const
+export type TracksideApColumn = typeof TRACKSIDE_AP_COLUMNS[number][0]
+
+export interface TracksideApBusinessScope { siteId: IntegerWireId; launchId: string }
+export interface TracksideApBusinessRow {
+  fit_ap_id: IntegerWireId
+  ac_id: IntegerWireId | null
+  planning_state: 'segment_recorded' | 'not_recorded'
+  association_state: 'reported_ip_match' | 'ambiguous' | 'not_observed' | 'unavailable'
+  ap_optical_state: 'observed' | 'rx_unavailable' | 'ambiguous' | 'not_observed' | 'unavailable'
+  lldp_observed_at_ns: string | null
+  ap_optical_observed_at_ns: string | null
+  site: string | null
+  device_name: string | null
+  switch_vendor: string | null
+  interface_name: string | null
+  link_status: string | null
+  ap_mac: string | null
+  ap_name: string
+  switch_rx_power: number | null
+  switch_optical_status: string | null
+  ap_rx_power: number | null
+  ap_optical_status: string | null
+  updated_at: string | null
+}
+export interface TracksideApBusinessPage {
+  site_id: IntegerWireId
+  launch_id: string
+  items: TracksideApBusinessRow[]
+  next_cursor: IntegerWireId | null
+  facts_status: 'available' | 'unavailable'
+  verified_zero_switch_observations: number | null
+}
+
+const PAGE_LIMIT = 40
+export function tracksideApId(value: unknown): string {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return String(value)
+  if (typeof value === 'string' && /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n) return value
+  throw new Error('轨旁 AP 整数身份无效')
+}
+export function tracksideApPath(scope: TracksideApBusinessScope, after?: IntegerWireId): string {
+  if (!/^[a-f0-9]{32}$/.test(scope.launchId)) throw new Error('轨旁 AP 启动范围无效')
+  const params = new URLSearchParams({
+    site_id: tracksideApId(scope.siteId), requested_launch_id: scope.launchId, limit: String(PAGE_LIMIT),
+  })
+  if (after !== undefined) params.set('after_id', tracksideApId(after))
+  return `/api/v2/integer/catalog/trackside-ap?${params}`
+}
+
+const timestamp = (value: unknown): boolean => value === null || (
+  typeof value === 'string' && /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n
+)
+const nullableText = (value: unknown): boolean => value === null || typeof value === 'string'
+const nullablePower = (value: unknown): boolean => value === null || (typeof value === 'number' && Number.isFinite(value))
+
+export function assertTracksideApPage(
+  scope: TracksideApBusinessScope, page: TracksideApBusinessPage, after?: IntegerWireId,
+): void {
+  const available = page?.facts_status === 'available'
+  if (
+    !page || tracksideApId(page.site_id) !== tracksideApId(scope.siteId) || page.launch_id !== scope.launchId
+    || !Array.isArray(page.items) || page.items.length > PAGE_LIMIT
+    || (available ? !Number.isSafeInteger(page.verified_zero_switch_observations)
+      || (page.verified_zero_switch_observations as number) < 0
+      : page.facts_status !== 'unavailable' || page.verified_zero_switch_observations !== null)
+  ) throw new Error('轨旁 AP 页面范围或事实状态无效')
+  let last = after === undefined ? 0n : BigInt(tracksideApId(after))
+  for (const row of page.items) {
+    if (!row) throw new Error('轨旁 AP 记录无效')
+    const current = BigInt(tracksideApId(row.fit_ap_id))
+    if (row.ac_id !== null) tracksideApId(row.ac_id)
+    if (
+      current <= last || typeof row.ap_name !== 'string' || !row.ap_name
+      || !['segment_recorded', 'not_recorded'].includes(row.planning_state)
+      || !['reported_ip_match', 'ambiguous', 'not_observed', 'unavailable'].includes(row.association_state)
+      || !['observed', 'rx_unavailable', 'ambiguous', 'not_observed', 'unavailable'].includes(row.ap_optical_state)
+      || ![row.site, row.device_name, row.switch_vendor, row.interface_name, row.link_status, row.ap_mac,
+        row.switch_optical_status, row.ap_optical_status].every(nullableText)
+      || ![row.switch_rx_power, row.ap_rx_power].every(nullablePower)
+      || row.switch_vendor !== null || row.link_status !== null || row.switch_rx_power !== null
+      || row.switch_optical_status !== null || row.ap_optical_status !== null
+      || ![row.updated_at, row.lldp_observed_at_ns, row.ap_optical_observed_at_ns].every(timestamp)
+      || (row.association_state === 'reported_ip_match'
+        ? !row.device_name || !row.interface_name || !row.lldp_observed_at_ns
+        : row.device_name !== null || row.interface_name !== null || row.ap_mac !== null || row.lldp_observed_at_ns !== null)
+      || (row.ap_optical_state === 'observed'
+        ? row.ap_rx_power === null || row.ap_optical_observed_at_ns === null
+        : row.ap_rx_power !== null || (
+          row.ap_optical_state === 'rx_unavailable' ? row.ap_optical_observed_at_ns === null : row.ap_optical_observed_at_ns !== null
+        ))
+      || (!available && (row.association_state !== 'unavailable' || row.ap_optical_state !== 'unavailable'
+        || row.updated_at !== null || row.ap_optical_observed_at_ns !== null))
+    ) throw new Error('轨旁 AP 记录的身份或事实状态无效')
+    last = current
+  }
+  if (page.next_cursor !== null && (!page.items.length || BigInt(tracksideApId(page.next_cursor)) !== last)) {
+    throw new Error('轨旁 AP 分页游标无效')
+  }
+}
+
+export function tracksideApDisplayValue(row: TracksideApBusinessRow, key: TracksideApColumn): string {
+  const value = row[key]
+  if (value === null) return '未知'
+  if (key !== 'updated_at') return String(value)
+  // Keep the exact witnessed ns timestamp; readable local time is only a
+  // presentation of the same timestamp, not a current collection claim.
+  const instant = new Date(Number(BigInt(value) / 1000000n))
+  return Number.isNaN(instant.getTime()) ? String(value) : `${instant.toLocaleString()} · ${value} ns`
+}

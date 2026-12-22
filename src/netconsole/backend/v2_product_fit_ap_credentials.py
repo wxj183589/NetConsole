@@ -8,6 +8,8 @@ from dataclasses import dataclass, field
 
 from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCredential
 from netconsole.application.rail_transit.v2_persistent_fit_ap import TrustedFitApTargetApproval
+from netconsole.application.rail_transit.v2_persistent_switch_lldp import ApprovedSwitchLldpSlot
+from netconsole.application.rail_transit.v2_switch_host_session import HostSwitchSshCredential
 from netconsole.core.v2_integer_identity import decode_id
 from netconsole.storage.v2_catalog_operator_receipt import _hex
 
@@ -64,21 +66,15 @@ class PrivateFitApCredential:
         return HostFitApSshCredential(target, self.port, *secret)
 
 
-class PendingFitApCredential:
-    """One prompt per approved current Host, empty until private parent input."""
+class _PendingCollectorCredential:
+    """One prompt per exact approved Host, empty until private parent input."""
 
-    def __init__(self, launch_id: str, target: TrustedFitApTargetApproval):
+    def __init__(self, target, scope, factory):
         from threading import Lock
 
         self._lock = Lock()
-        r = target.request
-        self._scope = {
-            "launch_id": launch_id, "site_id": str(r.site_id), "ac_id": str(r.ac_id),
-            "fit_ap_id": str(r.fit_ap_id), "address_id": str(r.address_id), "role": r.role,
-            "address": target.approved_address, "source_id": str(r.target.source_id),
-            "generation_id": str(r.target.generation_id), "controller_local_id": str(r.controller.local_device_id),
-            "target_local_id": str(r.target.local_device_id),
-        }
+        self._scope = scope
+        self._factory = factory
         self._target = target
         self._credential = None
         self._closed = False
@@ -103,8 +99,8 @@ class PendingFitApCredential:
     def supply(self, scope, port, username, password, dispatch_id):
         with self._lock:
             if self._closed or self._credential is not None or scope != self._scope or not _hex(dispatch_id, 32):
-                raise PermissionError("FIT-AP credential prompt is unavailable")
-            self._credential = HostFitApSshCredential(self._target, port, username, password)
+                raise PermissionError("collector credential prompt is unavailable")
+            self._credential = self._factory(self._target, port, username, password)
             self._dispatch = dispatch_id
 
     def discard(self):
@@ -113,11 +109,33 @@ class PendingFitApCredential:
             self._credential = None
             self._dispatch = None
 
-    def __call__(self, target: TrustedFitApTargetApproval):
+    def __call__(self, target):
         with self._lock:
             credential, self._credential = self._credential, None
             self._closed = True
             self._dispatch = None
-            if credential is None or credential.target != target:
-                raise PermissionError("private FIT-AP credential unavailable for current target")
+            if credential is None or self._target != target:
+                raise PermissionError("private collector credential unavailable for current target")
             return credential
+
+class PendingFitApCredential(_PendingCollectorCredential):
+    def __init__(self, launch_id: str, target: TrustedFitApTargetApproval):
+        r = target.request
+        super().__init__(target, {
+            "launch_id": launch_id, "site_id": str(r.site_id), "ac_id": str(r.ac_id),
+            "fit_ap_id": str(r.fit_ap_id), "address_id": str(r.address_id), "role": r.role,
+            "address": target.approved_address, "source_id": str(r.target.source_id),
+            "generation_id": str(r.target.generation_id), "controller_local_id": str(r.controller.local_device_id),
+            "target_local_id": str(r.target.local_device_id),
+        }, HostFitApSshCredential)
+
+
+class PendingSwitchLldpCredential(_PendingCollectorCredential):
+    def __init__(self, launch_id: str, slot: ApprovedSwitchLldpSlot):
+        r = slot.request
+        super().__init__(slot, {
+            "launch_id": launch_id, "site_id": str(r.site_id), "device_id": str(r.device_id),
+            "address_id": str(r.address_id), "role": r.role, "address": slot.approved_address,
+            "source_id": str(r.source_id), "generation_id": str(r.generation_id),
+            "local_device_id": str(r.local_device_id),
+        }, HostSwitchSshCredential)

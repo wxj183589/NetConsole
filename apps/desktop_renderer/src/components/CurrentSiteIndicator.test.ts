@@ -7,7 +7,7 @@ import { createMemoryHistory, createRouter } from 'vue-router'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 import * as api from '../api/siteStorage'
-import { clearSiteContext } from '../stores/siteContext'
+import { clearSiteContext, setActiveSiteContext, setSiteContextMode } from '../stores/siteContext'
 import { useWorkspaceStore } from '../stores/workspace'
 import CurrentSiteIndicator from './CurrentSiteIndicator.vue'
 
@@ -173,6 +173,28 @@ describe('CurrentSiteIndicator', () => {
     expect(wrapper.text()).toBe('已重命名局点')
     expect(api.getActiveSiteRuntimeContext).toHaveBeenCalledTimes(2)
     wrapper.unmount()
+  })
+
+  it('keeps V2 site mode across backend restart without calling the legacy site API', async () => {
+    setSiteContextMode('v2-product')
+    setActiveSiteContext({ site_id: '41', display_name: 'V2 测试局点', revision: 'launch-a' })
+    const { wrapper } = await mounted()
+    await flushPromises()
+    expect(wrapper.text()).toBe('V2 测试局点')
+    expect(api.getActiveSiteRuntimeContext).not.toHaveBeenCalled()
+
+    runtime.listener?.({ state: 'starting' })
+    await nextTick()
+    expect(wrapper.text()).toBe('加载中…')
+    runtime.listener?.({ state: 'ready' })
+    await flushPromises()
+
+    expect(wrapper.text()).toBe('加载中…')
+    expect(wrapper.get('[data-testid="current-site-indicator"]').attributes('aria-label')).toContain('使用窗口菜单切换局点')
+    expect(api.getActiveSiteRuntimeContext).not.toHaveBeenCalled()
+    wrapper.unmount()
+    setSiteContextMode('legacy')
+    clearSiteContext()
   })
 
   it('keeps long names in one truncatable span with the complete label in the tooltip', async () => {

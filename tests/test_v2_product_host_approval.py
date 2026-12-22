@@ -48,7 +48,7 @@ def approval_fixture(monkeypatch):
         if path.name in {
             "product-quick-ping-history-approval.json", "product-syslog-history-approval.json",
             "product-heartbeat-native-run-approval.json", "product-native-launch-intent.json",
-            "product-heartbeat-history-approval.json",
+            "product-heartbeat-history-approval.json", "product-history-index-approval.json",
         }:
             raise FileNotFoundError(path)
         if path == location.directory / "product-quick-ping-approval.json":

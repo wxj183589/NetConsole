@@ -21,10 +21,12 @@ from netconsole.application.rail_transit.v2_static_catalog_import_approval impor
 from netconsole.application.rail_transit.v2_static_catalog_publish import (
     open_static_export_destination, publish_static_catalog_export,
 )
+from netconsole.application.rail_transit.v2_trackside_ap_export import publish_trackside_ap_workbook
 from netconsole.backend.v2_persistent_catalog import open_v2_persistent_catalog
 from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider
-from netconsole.backend.v2_product_fit_ap_credentials import PendingFitApCredential, PrivateFitApCredential
+from netconsole.backend.v2_product_fit_ap_credentials import PendingFitApCredential, PendingSwitchLldpCredential, PrivateFitApCredential
 from netconsole.backend.v2_product_fit_ap_optical_approval import _hold_native_grant
+from netconsole.backend.v2_product_switch_lldp_approval import _hold_native_grant as _hold_switch_grant
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.backend.v2_product_native_launch import consume_product_native_launch
 from netconsole.core.test_storage import safe_path
@@ -115,6 +117,32 @@ def _export_command(message, *, destination, site_id, launch_id, capture, output
     return True
 
 
+def _trackside_ap_export_command(message, *, destination, site_id, launch_id, capture, output):
+    """Handle one bounded workbook request from the native owner only."""
+    if type(message) is not dict or message.get("command") != "export-trackside-ap":
+        return False
+    request_id = message.get("request_id")
+    if not _hex(request_id, 32):
+        return False
+    try:
+        if (
+            message.keys() != {"command", "request_id", "site_id", "launch_id", "filename"}
+            or destination is None or not callable(capture) or decode_id(message["site_id"]) != site_id
+            or message["launch_id"] != launch_id
+        ):
+            raise ValueError("trackside AP export owner scope declined")
+        publish_trackside_ap_workbook(
+            destination, message["filename"], capture(), site_id=site_id, launch_id=launch_id,
+        )
+        result = "saved"
+    except FileExistsError:
+        result = "exists"
+    except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
+        result = "failed"
+    _event(output, "trackside-ap-export", request_id=request_id, status=result)
+    return True
+
+
 def _import_command(message, *, approval, site_id, launch_id, apply, output):
     """Accept only explicit owned import commands with no caller-selected file or target."""
     if type(message) is not dict or message.get("command") != "import-static":
@@ -139,9 +167,9 @@ def _import_command(message, *, approval, site_id, launch_id, apply, output):
     return True
 
 
-def _fit_ap_credential_command(message, *, pending, owner, selection, receipt, launch_id, running, output):
+def _fit_ap_credential_command(message, *, pending, owner, selection, receipt, launch_id, running, output, operation="fit-ap"):
     """One private native-owner action; never start collection or echo credentials."""
-    if type(message) is not dict or message.get("command") != "provide-fit-ap-credential":
+    if type(message) is not dict or message.get("command") != f"provide-{operation}-credential":
         return False
     request_id = message.get("request_id")
     if not _hex(request_id, 32):
@@ -154,7 +182,7 @@ def _fit_ap_credential_command(message, *, pending, owner, selection, receipt, l
             or pending is None or owner is None or not running()
         ):
             raise PermissionError("private credential handoff unavailable")
-        with _hold_native_grant(selection, receipt, launch_id) as grant:
+        with (_hold_native_grant if operation == "fit-ap" else _hold_switch_grant)(selection, receipt, launch_id) as grant:
             if not owner.accepts_pending_credential(grant, pending):
                 raise PermissionError("private credential scope changed")
             pending.supply(message["scope"], message["port"], message["username"], message["password"], request_id)
@@ -163,7 +191,7 @@ def _fit_ap_credential_command(message, *, pending, owner, selection, receipt, l
         pass
     finally:
         message.clear()
-    _event(output, "fit-ap-credential", request_id=request_id, status=result)
+    _event(output, f"{operation}-credential", request_id=request_id, status=result)
     return True
 
 
@@ -179,6 +207,7 @@ def serve_from_parent(
     failed = "startup-blocked"
     private_credential = None
     prompt_credential = None
+    switch_prompt = None
     try:
         request = _read_control(control)
         if type(request) is dict and "fit_ap_credential" in request:
@@ -277,6 +306,7 @@ def serve_from_parent(
             )
             if approved_launch is not None:
                 request["launch_id"] = approved_launch
+            native_providers = {}
             if private_credential is not None:
                 try:
                     if approved_launch is None or approved_launch != private_credential.launch_id:
@@ -284,7 +314,7 @@ def serve_from_parent(
                     with _hold_native_grant(selection, receipt, approved_launch) as grant:
                         if not private_credential.matches(grant.slot.target):
                             raise PermissionError("private FIT-AP credential scope differs from approval")
-                    product_approval_provider = ProductCollectorApprovalProvider(
+                    native_providers.update(
                         fit_ap_optical_credential_provider=private_credential,
                         fit_ap_optical_budget=ResourceBudget(),
                         fit_ap_optical_sample=lambda: ResourceSample(disk_usage(receipt.root).free),
@@ -295,13 +325,26 @@ def serve_from_parent(
                 try:
                     with _hold_native_grant(selection, receipt, approved_launch) as grant:
                         prompt_credential = PendingFitApCredential(approved_launch, grant.slot.target)
-                    product_approval_provider = ProductCollectorApprovalProvider(
+                    native_providers.update(
                         fit_ap_optical_credential_provider=prompt_credential,
                         fit_ap_optical_budget=ResourceBudget(),
                         fit_ap_optical_sample=lambda: ResourceSample(disk_usage(receipt.root).free),
                     )
                 except (OSError, ValueError, TypeError, RuntimeError):
                     prompt_credential = None
+            if allow_private_fit_ap_credential and approved_launch is not None:
+                try:
+                    with _hold_switch_grant(selection, receipt, approved_launch) as grant:
+                        switch_prompt = PendingSwitchLldpCredential(approved_launch, grant.slot)
+                    native_providers.update(
+                        switch_lldp_credential_provider=switch_prompt,
+                        switch_lldp_budget=ResourceBudget(),
+                        switch_lldp_sample=lambda: ResourceSample(disk_usage(receipt.root).free),
+                    )
+                except (OSError, ValueError, TypeError, RuntimeError):
+                    switch_prompt = None
+            if native_providers:
+                product_approval_provider = ProductCollectorApprovalProvider(**native_providers)
             host_approval, live_catalog = product_approval_provider.bind(
                 selection, receipt, request["launch_id"], allow_launch_bound=approved_launch is not None,
             )
@@ -310,6 +353,9 @@ def serve_from_parent(
         if prompt_credential is not None and (host_approval is None or host_approval.fit_ap_optical_owner is None):
             prompt_credential.discard()
             prompt_credential = None
+        if switch_prompt is not None and (host_approval is None or host_approval.switch_lldp_owner is None):
+            switch_prompt.discard()
+            switch_prompt = None
         with ExitStack() as held:
             owner_kwargs = {"session_token": request["session_token"], "launch_id": request["launch_id"]}
             if live_catalog is not None:
@@ -329,6 +375,8 @@ def serve_from_parent(
                     owner_kwargs["heartbeat_application_factory"] = host_approval.heartbeat_application_factory
                 if host_approval.heartbeat_history_reader is not None:
                     owner_kwargs["heartbeat_history_reader"] = host_approval.heartbeat_history_reader
+                if host_approval.history_index_reader is not None:
+                    owner_kwargs["history_index_reader"] = host_approval.history_index_reader
                 if host_approval.fit_ap_optical_owner is not None:
                     owner_kwargs["fit_ap_optical_owner"] = host_approval.fit_ap_optical_owner
                 if host_approval.switch_lldp_owner is not None:
@@ -368,6 +416,14 @@ def serve_from_parent(
                     raise ValueError("Static export owner is not ready")
                 return app.state.capture_static_snapshot()
 
+            capture_trackside_ap = getattr(app.state, "capture_trackside_ap_workbook", None)
+            can_export_trackside_ap = export_destination is not None and callable(capture_trackside_ap)
+
+            def capture_ap():
+                if not server.started or server.should_exit or not can_export_trackside_ap:
+                    raise ValueError("trackside AP export owner is not ready")
+                return capture_trackside_ap()
+
             def apply_import():
                 if not server.started or server.should_exit:
                     raise ValueError("Static import owner is not ready")
@@ -385,12 +441,23 @@ def serve_from_parent(
                                 command, destination=export_destination, site_id=site_id,
                                 launch_id=request["launch_id"], capture=capture, output=output,
                             )
+                            or _trackside_ap_export_command(
+                                command, destination=export_destination if can_export_trackside_ap else None,
+                                site_id=site_id, launch_id=request["launch_id"], capture=capture_ap, output=output,
+                            )
                             or _fit_ap_credential_command(
                                 command, pending=prompt_credential,
                                 owner=host_approval.fit_ap_optical_owner if host_approval else None,
                                 selection=selection if is_fixed else None, receipt=receipt,
                                 launch_id=request["launch_id"], running=lambda: server.started and not server.should_exit,
                                 output=output,
+                            )
+                            or _fit_ap_credential_command(
+                                command, pending=switch_prompt,
+                                owner=host_approval.switch_lldp_owner if host_approval else None,
+                                selection=selection if is_fixed else None, receipt=receipt,
+                                launch_id=request["launch_id"], running=lambda: server.started and not server.should_exit,
+                                output=output, operation="switch-lldp",
                             )
                             or _import_command(
                                 command, approval=import_approval, site_id=site_id,
@@ -414,8 +481,11 @@ def serve_from_parent(
             ), **(
                 {"export_directory": str(export_destination.canonical_root)} if export_destination is not None else {}
             ), **(
+                {"trackside_ap_export": True} if can_export_trackside_ap else {}
+            ), **(
                 {"import_site_id": str(import_approval.target_site_id)} if import_approval is not None else {}
-            ), **({"fit_ap_credential_scope": prompt_credential.scope} if prompt_credential is not None else {}))
+            ), **({"fit_ap_credential_scope": prompt_credential.scope} if prompt_credential is not None else {}),
+                **({"switch_lldp_credential_scope": switch_prompt.scope} if switch_prompt is not None else {}))
             Thread(target=stop, name="v2-catalog-owned-control", daemon=True).start()
             failed = "shutdown-unconfirmed"
             try:
@@ -445,6 +515,8 @@ def serve_from_parent(
             private_credential.discard()
         if prompt_credential is not None:
             prompt_credential.discard()
+        if switch_prompt is not None:
+            switch_prompt.discard()
 
 
 def main() -> int:

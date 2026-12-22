@@ -111,6 +111,50 @@ export interface IntegerCatalogDeviceDetail {
   ports: IntegerCatalogRelatedPage<{ port_id: IntegerWireId; name: string }>
 }
 
+export interface IntegerDeviceWritePayload {
+  name: string
+  kind: string
+  org_id: IntegerWireId | null
+  primary_address: string | null
+  backup_address: string | null
+}
+
+export type IntegerDeviceUpdatePayload = Pick<IntegerDeviceWritePayload, 'name' | 'kind' | 'org_id'>
+
+export interface IntegerDeviceWriteResult {
+  launch_id: string
+  site_id: IntegerWireId
+  device_id: IntegerWireId
+  retired?: boolean
+}
+
+export function createIntegerCatalogDevice(
+  siteId: string, payload: IntegerDeviceWritePayload,
+): Promise<IntegerDeviceWriteResult> {
+  return apiRequest<IntegerDeviceWriteResult>(
+    `/api/v2/integer/catalog/devices?site_id=${encodeURIComponent(siteId)}`,
+    { method: 'POST', body: JSON.stringify(payload), coalesce: false },
+  )
+}
+
+export function updateIntegerCatalogDevice(
+  siteId: string, deviceId: string, payload: IntegerDeviceUpdatePayload,
+): Promise<IntegerDeviceWriteResult> {
+  return apiRequest<IntegerDeviceWriteResult>(
+    `/api/v2/integer/catalog/devices/${encodeURIComponent(deviceId)}?site_id=${encodeURIComponent(siteId)}`,
+    { method: 'PUT', body: JSON.stringify(payload), coalesce: false },
+  )
+}
+
+export function retireIntegerCatalogDevice(
+  siteId: string, deviceId: string,
+): Promise<IntegerDeviceWriteResult> {
+  return apiRequest<IntegerDeviceWriteResult>(
+    `/api/v2/integer/catalog/devices/${encodeURIComponent(deviceId)}?site_id=${encodeURIComponent(siteId)}`,
+    { method: 'DELETE', coalesce: false },
+  )
+}
+
 export interface IntegerQuickPingStart {
   model: 'netconsole-v2-integer'
   schema_version: 1
@@ -121,6 +165,17 @@ export interface IntegerQuickPingStart {
   session_id?: IntegerWireId
   facts?: number
   completion_witness?: 'PERSISTED' | 'UNCONFIRMED' | 'NOT_REQUESTED'
+}
+
+export interface IntegerQuickPingApprovedTarget {
+  model: 'netconsole-v2-integer'
+  schema_version: 1
+  site_id: IntegerWireId
+  launch_id: string
+  device_id: IntegerWireId
+  address_id: IntegerWireId
+  role: 'PRIMARY' | 'BACKUP'
+  address: string
 }
 
 export interface IntegerQuickPingFact {
@@ -220,6 +275,16 @@ export function startIntegerQuickPing(
   return apiRequest<IntegerQuickPingStart>(
     `/api/v2/integer/quick-ping/start?${params}`,
     { method: 'POST', ...(signal ? { signal } : {}), coalesce: false },
+  )
+}
+
+export function getIntegerQuickPingApprovedTarget(
+  siteId: string, launchId: string, signal?: AbortSignal,
+): Promise<IntegerQuickPingApprovedTarget> {
+  const params = new URLSearchParams({ site_id: siteId, launch_id: launchId })
+  return apiRequest<IntegerQuickPingApprovedTarget>(
+    `/api/v2/integer/quick-ping/target?${params}`,
+    signal ? { signal, coalesce: false } : { coalesce: false },
   )
 }
 

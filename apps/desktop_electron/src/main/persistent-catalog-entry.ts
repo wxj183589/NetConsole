@@ -1,9 +1,14 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, type IpcMainInvokeEvent } from 'electron'
+import { DESKTOP_IPC, type WorkspaceWindowSnapshot } from '../shared/bridge'
+import { validateRendererReadyReport, validateWorkspaceWindowSnapshot } from '../shared/validation'
+import { createPersistentShellScope } from '../../scripts/persistent-shell-scope.mjs'
+import { resolveDesktopBackgroundColor } from './config'
 import { existsSync, realpathSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { launchApprovedCatalog, type ApprovedCatalogActivation, type OwnedPersistentCatalog } from '../../scripts/persistent-catalog-launch.mjs'
 import { runStaticCatalogImport } from '../../scripts/persistent-catalog-import-action.mjs'
 import { runStaticCatalogExport } from '../../scripts/persistent-catalog-export-action.mjs'
+import { runTracksideApExcelExport } from '../../scripts/persistent-trackside-ap-export-action.mjs'
 import { bindCatalogWindowTitle, catalogCollectorSourcePreparationMenu, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, catalogSyslogPreparationMenu, catalogStaticImportPreparationMenu, runCatalogSiteWindows } from '../../scripts/persistent-catalog-switch.mjs'
 import { promptFitApCredential } from './fit-ap-credential-dialog'
 import { installWindowSecurity, isTrustedRendererSender, secureWebPreferences } from './security'
@@ -131,6 +136,34 @@ async function presentPersistentCatalog(
       },
     })
   }
+  if (surface === 'product' && owned.exportDirectory && owned.exportTracksideApWorkbook) {
+    fileMenu.push({
+      label: '导出轨旁 AP 业务 Excel',
+      click: () => {
+        if (fileActionPending || !isCurrent()) return
+        fileActionPending = (async () => {
+          const result = await runTracksideApExcelExport({
+            owned, isCurrent,
+            choose: defaultPath => dialog.showSaveDialog(window, {
+              title: '导出轨旁 AP 业务 Excel',
+              defaultPath,
+              filters: [{ name: 'Excel 工作簿', extensions: ['xlsx'] }],
+              properties: ['dontAddToRecent'],
+            }),
+          }).catch(() => 'failed' as const)
+          if (!isCurrent() || result === 'cancelled' || result === 'unavailable') return
+          const messages = {
+            saved: '已保存当前局点的轨旁 AP 业务 Excel。',
+            exists: '目标文件已存在，没有覆盖。请另选文件名。',
+            outside: '只能保存到管理员预先批准的独立导出目录。',
+            failed: '未能导出完整轨旁 AP 业务 Excel；请检查当前局点的数据及文件名。',
+            unconfirmed: '没有收到保存确认，请先检查已批准的导出目录，不要直接重试。',
+          }
+          await dialog.showMessageBox(window, { message: messages[result], type: result === 'saved' ? 'info' : 'warning' })
+        })().catch(() => undefined).finally(() => { fileActionPending = undefined })
+      },
+    })
+  }
   if (owned.importSiteId && owned.importStaticSnapshot) {
     fileMenu.push({
       label: '首次导入基础资料快照',
@@ -183,15 +216,21 @@ async function presentPersistentCatalog(
       menu.push(catalogStaticImportPreparationMenu(showPreparationNotice, app.isPackaged))
     }
   }
-  if (surface === 'product' && owned.fitApCredentialScope && owned.provideFitApCredential && owned.collectFitApOptical) {
-    const scope = owned.fitApCredentialScope
-    const provide = owned.provideFitApCredential
-    const collect = owned.collectFitApOptical
+  const nativeCollectors = surface === 'product' ? [
+    { scope: owned.fitApCredentialScope, provide: owned.provideFitApCredential, collect: owned.collectFitApOptical,
+      operation: 'fit-ap', label: '轨旁 AP', task: 'AP 光衰', device: owned.fitApCredentialScope?.fit_ap_id },
+    { scope: owned.switchCredentialScope, provide: owned.provideSwitchCredential, collect: owned.collectSwitchLldp,
+      operation: 'switch-lldp', label: '交换机', task: '交换机 LLDP', device: owned.switchCredentialScope?.device_id },
+  ] : []
+  for (const collector of nativeCollectors) {
+    const { scope, provide, collect, label, task, device } = collector
+    if (!scope || !provide || !collect) continue
+    const actionId = 'v2-' + collector.operation + '-collect'
     let submitted = false
     let accepted = false
     let collectionRequested = false
-    menu.push({ label: '轨旁 AP', submenu: [{
-      label: '为批准的光衰任务提供 SSH 凭据',
+    menu.push({ label, submenu: [{
+      label: `为批准的 ${task} 任务提供 SSH 凭据`,
       click: () => {
         if (fileActionPending || submitted || !isCurrent()) return
         fileActionPending = (async () => {
@@ -201,7 +240,7 @@ async function presentPersistentCatalog(
           })
           if (!isCurrent() || result === 'cancelled') return
           accepted = result === 'accepted'
-          const action = windowMenu.getMenuItemById('v2-fit-ap-collect')
+          const action = windowMenu.getMenuItemById(actionId)
           if (action) action.enabled = accepted
           await dialog.showMessageBox(window, {
             type: result === 'accepted' ? 'info' : 'warning',
@@ -210,24 +249,24 @@ async function presentPersistentCatalog(
         })().catch(() => undefined).finally(() => { fileActionPending = undefined })
       },
     }, {
-      id: 'v2-fit-ap-collect', label: '执行已批准的 AP 光衰采集', enabled: false,
+      id: actionId, label: `执行已批准的 ${task} 采集`, enabled: false,
       click: () => {
         if (!accepted || collectionRequested || fileActionPending || !isCurrent()) return
         fileActionPending = (async () => {
           const confirm = await dialog.showMessageBox(window, {
-            type: 'question', message: `采集局点 ${scope.site_id} · AP ${scope.fit_ap_id} (${scope.address}) 光衰？`,
+            type: 'question', message: `采集局点 ${scope.site_id} · 设备 ${device} (${scope.address}) ${task}？`,
             detail: '这将执行一次已批准的实际采集，并先保存原始日志。',
             buttons: ['取消', '采集'], cancelId: 0, defaultId: 0, noLink: true,
           })
           if (confirm.response !== 1 || !isCurrent()) return
           collectionRequested = true
-          const action = windowMenu.getMenuItemById('v2-fit-ap-collect')
+          const action = windowMenu.getMenuItemById(actionId)
           if (action) action.enabled = false
           const result = await collect()
           if (!isCurrent()) return
           await dialog.showMessageBox(window, {
             type: result === 'observed' ? 'info' : 'warning',
-            message: { observed: '本次光衰结果已持久化并发布。', raw_only: '已保留原始数据，但未发布当前光衰结果。',
+            message: { observed: `本次 ${task} 结果已持久化并发布。`, raw_only: '已保留原始数据，但未发布当前结果。',
               failed: '采集失败，未发布有效当前结果。', unconfirmed: '采集结果尚未确认，请勿自动重试。' }[result],
           })
         })().catch(() => undefined).finally(() => { fileActionPending = undefined })
@@ -239,14 +278,63 @@ async function presentPersistentCatalog(
   installWindowSecurity(window, () => [owned.baseUrl], () => [], false)
   window.webContents.on('will-navigate', (event, url) => { if (url !== target) event.preventDefault() })
   window.webContents.on('will-redirect', (event, url) => { if (url !== target) event.preventDefault() })
+  const shellScope = createPersistentShellScope<IpcMainInvokeEvent>(
+    window, target, event => isTrustedRendererSender(event, window, [owned.baseUrl]),
+  )
   ipcMain.handle(channel, event => {
-    if (!isTrustedRendererSender(event, window, [owned.baseUrl]) || event.senderFrame?.url !== target) {
+    if (!shellScope.bindRuntime(event)) {
       throw new Error('Untrusted V2 Catalog renderer')
     }
     return {
       apiBaseUrl: owned.baseUrl, apiToken: owned.token,
       integerPersistentReadOnly: { siteId: owned.siteId, launchId: owned.launchId },
     }
+  })
+  let workspaceSnapshot: WorkspaceWindowSnapshot | null = null
+  const shellChannels = [
+    DESKTOP_IPC.getAppInfo, DESKTOP_IPC.getBackendStatus,
+    DESKTOP_IPC.getWorkspaceWindowState, DESKTOP_IPC.saveWorkspaceWindowState,
+    DESKTOP_IPC.rendererReady,
+  ]
+  const requireShell = (event: IpcMainInvokeEvent) => {
+    if (!shellScope.allowed(event) || !isCurrent()) throw new Error('Untrusted V2 product shell')
+  }
+  ipcMain.handle(DESKTOP_IPC.getAppInfo, event => {
+    requireShell(event)
+    return { version: app.getVersion(), platform: process.platform, isPackaged: app.isPackaged }
+  })
+  ipcMain.handle(DESKTOP_IPC.getBackendStatus, async event => {
+    requireShell(event)
+    const result = await owned.getBackendStatus()
+    requireShell(event)
+    return result
+  })
+  ipcMain.handle(DESKTOP_IPC.getWorkspaceWindowState, event => {
+    requireShell(event)
+    return { windowId: 'main', snapshot: workspaceSnapshot }
+  })
+  ipcMain.handle(DESKTOP_IPC.saveWorkspaceWindowState, (event, value: unknown) => {
+    requireShell(event)
+    const snapshot = validateWorkspaceWindowSnapshot(value)
+    if (snapshot.windowId !== 'main') throw new Error('Foreign workspace window')
+    workspaceSnapshot = snapshot
+  })
+  ipcMain.handle(DESKTOP_IPC.rendererReady, (event, value: unknown) => {
+    if (!shellScope.allowed(event) || !isCurrent()) return
+    try {
+      const report = validateRendererReadyReport(value)
+      if ('resolvedTheme' in report) {
+        window.setBackgroundColor(resolveDesktopBackgroundColor(report.resolvedTheme))
+      } else if ((!report.surface || report.surface === 'main')
+        && (report.siteId === undefined || report.siteId === owned.siteId)
+        && (report.phase !== 'interactive' || report.siteId === owned.siteId)) {
+        // The renderer's report is diagnostic only, not independent backend health or admission proof.
+        console.info('NETCONSOLE_V2_RENDERER_PHASE', report.phase)
+      }
+    } catch { /* Reject malformed reports without logging caller payload. */ }
+  })
+  const removeStatus = owned.onBackendStatusChanged(status => {
+    if (!window.isDestroyed()) window.webContents.send(DESKTOP_IPC.backendStatusChanged, status)
   })
   try {
     await partition.cookies.set({
@@ -259,6 +347,9 @@ async function presentPersistentCatalog(
     return nextSite
   } finally {
     ipcMain.removeHandler(channel)
+    for (const shellChannel of shellChannels) ipcMain.removeHandler(shellChannel)
+    removeStatus()
+    workspaceSnapshot = null
     if (!window.isDestroyed()) window.destroy()
     setWindow(undefined)
     await fileActionPending

@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
-  getIntegerCatalogDevice, getIntegerCatalogSiteProfile, getIntegerQuickPingHistory, getIntegerRuntimeReady, listIntegerCatalogDevices,
+  createIntegerCatalogDevice, getIntegerCatalogDevice, getIntegerCatalogSiteProfile, getIntegerQuickPingApprovedTarget, getIntegerQuickPingHistory, getIntegerRuntimeReady, listIntegerCatalogDevices,
+  retireIntegerCatalogDevice, updateIntegerCatalogDevice,
   formatQuickPingCorrelation, integerQuickPingIdText, parseQuickPingCorrelation, startIntegerQuickPing,
 } from './v2IntegerCatalog'
 
@@ -77,6 +78,26 @@ describe('V2 integer catalog API', () => {
     )
   })
 
+  it('writes only the native integer device fields and keeps site scope in the URL', async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      site_id: '41', launch_id: 'a'.repeat(32), device_id: '9007199254740993',
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    vi.stubGlobal('fetch', fetchMock)
+    const payload = { name: 'switch', kind: 'switch', org_id: '7', primary_address: '192.0.2.1', backup_address: null }
+    const updatePayload = { name: 'switch', kind: 'switch', org_id: '7' }
+
+    await createIntegerCatalogDevice('41', payload)
+    await updateIntegerCatalogDevice('41', '9007199254740993', updatePayload)
+    await retireIntegerCatalogDevice('41', '9007199254740993')
+
+    const calls = fetchMock.mock.calls as unknown as Array<[RequestInfo | URL, RequestInit?]>
+    expect(calls.map(([url, init]) => [String(url), init?.method, init?.body])).toEqual([
+      ['/api/v2/integer/catalog/devices?site_id=41', 'POST', JSON.stringify(payload)],
+      ['/api/v2/integer/catalog/devices/9007199254740993?site_id=41', 'PUT', JSON.stringify(updatePayload)],
+      ['/api/v2/integer/catalog/devices/9007199254740993?site_id=41', 'DELETE', undefined],
+    ])
+  })
+
   it('starts only through the approved product endpoint and reads history with returned IDs', async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => new Response(JSON.stringify(
       String(input).includes('/start')
@@ -98,6 +119,21 @@ describe('V2 integer catalog API', () => {
       `/api/v2/integer/quick-ping/history?site_id=41&launch_id=${'a'.repeat(32)}&task_id=9007199254740993&session_id=9007199254740994`,
     )
     expect(calls[1]?.[1]).not.toHaveProperty('method')
+  })
+
+  it('reads the Host-approved Quick Ping target without accepting renderer IDs', async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      model: 'netconsole-v2-integer', schema_version: 1, site_id: '41', launch_id: 'a'.repeat(32),
+      device_id: 11, address_id: 22, role: 'PRIMARY', address: '192.0.2.10',
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await getIntegerQuickPingApprovedTarget('41', 'a'.repeat(32), new AbortController().signal)
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      `/api/v2/integer/quick-ping/target?site_id=41&launch_id=${'a'.repeat(32)}`,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    )
   })
 
   it('passes only the approved prior-run scope and bounded page cursor', async () => {

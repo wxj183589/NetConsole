@@ -1,0 +1,172 @@
+"""Read-only 12-column business projection from synthetic current integer facts."""
+from contextlib import closing
+import json
+from threading import Event
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
+from netconsole.backend.v2_persistent_trackside_ap import install_persistent_trackside_ap_route
+from netconsole.core.v2_integer_identity import SourceDeviceKey
+from netconsole.repositories import v2_integer_foundation as foundation
+from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.repositories.v2_persistent_fit_ap_optical import _publish_verified_fit_ap_optical
+from netconsole.repositories.v2_persistent_switch_lldp import _publish_verified_switch_lldp
+from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap_business
+from test_v2_integer_foundation import isolated  # noqa: F401
+
+_TOKEN, _LAUNCH = "b"*32, "a"*32
+_PATH = "/api/v2/integer/catalog/trackside-ap"
+_COLUMNS = {
+    "site", "device_name", "switch_vendor", "interface_name", "link_status", "ap_mac", "ap_name", "switch_rx_power",
+    "switch_optical_status", "ap_rx_power", "ap_optical_status", "updated_at",
+}
+
+
+@pytest.fixture
+def inventory(isolated):  # noqa: F811
+    site = foundation.initialize_integer_site(isolated, 9007199254740993)
+    station = site.register_organization("TEST station", "station")
+    other_station = site.register_organization("TEST other", "station")
+    segment = site.register_rail_segment(station, other_station, "up")
+    switch = site.register_device("TEST switch", kind="switch", org_id=station)
+    switch_zero = site.register_device("TEST zero switch", kind="switch", org_id=station)
+    ac = site.register_device("TEST AC", kind="ac")
+    ap = site.register_device("TEST unplanned AP", kind="fit_ap", org_id=station)
+    missing = site.register_device("TEST planned missing AP", kind="fit_ap")
+    retired = site.register_device("TEST retired AP", kind="fit_ap")
+    site.retire_device(retired)
+    site.enroll_fit_ap(ap, ac)
+    site.assign_fit_ap_segment(missing, segment)
+    sw_addr = site.register_management_address(switch, "PRIMARY", "192.0.2.10")
+    zero_addr = site.register_management_address(switch_zero, "PRIMARY", "192.0.2.11")
+    ap_addr = site.register_management_address(ap, "PRIMARY", "192.0.2.21")
+    missing_addr = site.register_management_address(missing, "PRIMARY", "192.0.2.22")
+    source = site.register_source("TEST collector")
+    generation = site.enroll_source_generation(source)
+    for i, dev in enumerate([switch, switch_zero, ac, ap], 1):
+        site.bind_source_device(SourceDeviceKey(source, generation, i), dev)
+    scope = _ReadOnlySite(site.directory, site.site_id, Event())
+
+    def lldp(neighbor, *, stamp=100):
+        data = json.dumps(neighbor, sort_keys=True, separators=(",", ":"))
+        _publish_verified_switch_lldp(scope, (switch, sw_addr, source, generation, stamp, "a"*64, data))
+
+    def optics(*, interface="GE1/0/2", stamp=101, rx=-7.5):
+        assert _publish_verified_fit_ap_optical(scope, ((
+            ap, ap_addr, interface, ac, source, generation, stamp, rx, -4.0, "b"*64,
+        ),))
+
+    peer = {"neighbor_ip": "192.0.2.21", "neighbor_mac": "aa:bb:cc:dd:ee:ff", "local_interface": "GE1/0/1"}
+    lldp([peer])
+    _publish_verified_switch_lldp(scope, (switch_zero, zero_addr, source, generation, 100, "c"*64, "[]"))
+    optics()
+    return site, scope, ap, missing, missing_addr, ac, source, peer, lldp, optics
+
+
+def test_exact_business_columns_and_unplanned_first_discovery_from_current_facts(inventory):
+    site, scope, ap, missing, *_ = inventory
+    before = {p.name: p.read_bytes() for p in site.directory.glob("*.sqlite3")}
+    page = read_trackside_ap_business(scope)
+    assert page["facts_status"] == "available" and page["verified_zero_switch_observations"] == 1
+    assert [row["fit_ap_id"] for row in page["items"]] == [ap, missing]
+    row, absent = page["items"]
+    assert {k: row[k] for k in _COLUMNS} == {
+        "site": "TEST station", "device_name": "TEST switch", "switch_vendor": None,
+        "interface_name": "GE1/0/1", "link_status": None, "ap_mac": "aa:bb:cc:dd:ee:ff",
+        "ap_name": "TEST unplanned AP", "switch_rx_power": None, "switch_optical_status": None,
+        "ap_rx_power": -7.5, "ap_optical_status": None, "updated_at": "101",
+    }
+    assert row["planning_state"] == "not_recorded" and row["association_state"] == "reported_ip_match"
+    assert row["lldp_observed_at_ns"] == "100" and row["ap_optical_observed_at_ns"] == "101"
+    assert row["ap_optical_state"] == "observed"
+    assert absent["planning_state"] == "segment_recorded"
+    assert absent["association_state"] == absent["ap_optical_state"] == "not_observed"
+    assert absent["device_name"] is absent["link_status"] is absent["ap_rx_power"] is absent["updated_at"] is None
+    assert before == {p.name: p.read_bytes() for p in site.directory.glob("*.sqlite3")}
+
+
+def test_zero_replaces_old_neighbors_and_stale_generation_never_reappears(inventory):
+    site, scope, ap, _, _, _, source, _, lldp, _ = inventory
+    lldp([], stamp=102)
+    page = read_trackside_ap_business(scope)
+    row = next(row for row in page["items"] if row["fit_ap_id"] == ap)
+    assert row["association_state"] == "not_observed" and row["device_name"] is None and row["link_status"] is None
+    assert row["ap_rx_power"] == -7.5 and page["verified_zero_switch_observations"] == 2
+    site.enroll_source_generation(source)
+    row = read_trackside_ap_business(scope)["items"][0]
+    assert row["association_state"] == row["ap_optical_state"] == "not_observed"
+    assert row["ap_rx_power"] is None
+
+
+def test_duplicate_ip_multiple_ports_and_optical_interfaces_are_not_guessed(inventory):
+    site, scope, ap, missing, _, _, _, peer, lldp, optics = inventory
+    site.register_management_address(missing, "BACKUP", "192.0.2.21")
+    data = read_trackside_ap_business(scope)["items"]
+    assert [row["association_state"] for row in data] == ["ambiguous", "ambiguous"]
+    assert all(row["device_name"] is None and row["ap_mac"] is None for row in data)
+
+    # Another exact AP address can be reported by multiple switch ports.
+    addr = site.register_management_address(ap, "BACKUP", "192.0.2.23")
+    assert addr > 0
+    lldp([
+        peer | {"neighbor_ip": "192.0.2.23"},
+        peer | {"neighbor_ip": "192.0.2.23", "local_interface": "GE1/0/3"},
+    ], stamp=105)
+    optics(interface="GE1/0/8", stamp=106)
+    row = read_trackside_ap_business(scope)["items"][0]
+    assert row["association_state"] == row["ap_optical_state"] == "ambiguous"
+    assert row["device_name"] is row["interface_name"] is row["ap_rx_power"] is row["updated_at"] is None
+
+
+def test_live_static_only_remains_useful_and_invalid_dynamic_is_not_zero(inventory):
+    site, scope, *_ = inventory
+    live = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
+    for source in (live, scope):
+        if source is scope:
+            with closing(site._open("dynamic", writable=True)) as db, db:
+                db.execute("UPDATE switch_lldp_current SET neighbors_json='BAD JSON' WHERE neighbors_json != '[]'")
+        page = read_trackside_ap_business(source)
+        assert page["facts_status"] == "unavailable" and page["verified_zero_switch_observations"] is None
+        assert len(page["items"]) == 2
+        assert all(row["association_state"] == row["ap_optical_state"] == "unavailable" for row in page["items"])
+
+
+def test_actual_authenticated_route_exact_site_cursor_and_no_planning_gate(inventory):
+    site, scope, ap, missing, *_ = inventory
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token=_TOKEN)
+    install_persistent_trackside_ap_route(app, scope, _LAUNCH)
+    params = {"site_id": str(site.site_id), "requested_launch_id": _LAUNCH, "limit": "1"}
+    headers = {DESKTOP_SESSION_HEADER: _TOKEN}
+    with TestClient(app) as client:
+        assert client.get(_PATH, params=params).status_code == 401
+        assert client.get(_PATH, params=params | {"site_id": "1"}, headers=headers).status_code == 409
+        assert client.get(_PATH, params=params | {"after_id": "01"}, headers=headers).status_code == 400
+        assert client.get(_PATH, params=params | {"arbitrary_path": "other"}, headers=headers).status_code == 400
+        first = client.get(_PATH, params=params, headers=headers)
+        assert first.status_code == 200, first.text
+        p = first.json()
+        assert p["site_id"] == str(site.site_id) and p["next_cursor"] == ap and p["items"][0]["planning_state"] == "not_recorded"
+        second = client.get(_PATH, params=params | {"after_id": str(p["next_cursor"])}, headers=headers).json()
+        assert second["next_cursor"] is None and second["items"][0]["fit_ap_id"] == missing
+
+
+def test_name_only_neighbor_cannot_become_an_identity_and_zero_power_is_valid(inventory):
+    _, scope, ap, _, _, _, _, peer, lldp, optics = inventory
+    lldp([peer | {"neighbor_ip": None, "neighbor_sysname": "TEST unplanned AP"}], stamp=103)
+    optics(stamp=104, rx=0)
+    row = next(item for item in read_trackside_ap_business(scope)["items"] if item["fit_ap_id"] == ap)
+    assert row["association_state"] == "not_observed" and row["device_name"] is row["ap_mac"] is None
+    assert row["ap_optical_state"] == "observed" and row["ap_rx_power"] == 0
+
+
+def test_empty_inventory_is_not_a_claim_that_all_switches_are_unobserved(inventory):
+    site, scope, ap, missing, *_ = inventory
+    site.retire_device(ap)
+    site.retire_device(missing)
+    page = read_trackside_ap_business(scope)
+    assert page["items"] == [] and page["facts_status"] == "available"
+    assert page["verified_zero_switch_observations"] == 1

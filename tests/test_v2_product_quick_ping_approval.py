@@ -60,7 +60,7 @@ def enrolled(monkeypatch):
         captured.paths.append(path)
         if path.name in {"product-quick-ping-history-approval.json", "product-syslog-approval.json",
                          "product-syslog-history-approval.json", "product-native-launch-intent.json",
-                         "product-heartbeat-native-run-approval.json", "product-heartbeat-history-approval.json"}:
+                         "product-heartbeat-native-run-approval.json", "product-heartbeat-history-approval.json", "product-history-index-approval.json"}:
             raise FileNotFoundError(path)
         assert path == location.directory / "product-quick-ping-approval.json"
         assert kwargs == dict(directory=False, read_control=True, snapshot_reader=True)
@@ -393,7 +393,7 @@ def test_protected_history_intent_is_not_dispatch_authority_and_is_reread(enroll
         def open_checked(candidate, _held, **kwargs):
             if candidate.name in {"product-quick-ping-approval.json", "product-syslog-approval.json",
                                   "product-syslog-history-approval.json", "product-heartbeat-native-run-approval.json",
-                                  "product-heartbeat-history-approval.json",
+                                  "product-heartbeat-history-approval.json", "product-history-index-approval.json",
                               "product-native-launch-intent.json"}:
                 raise FileNotFoundError(candidate)
             assert candidate == path

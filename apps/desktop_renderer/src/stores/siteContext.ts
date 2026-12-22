@@ -3,6 +3,7 @@ import { ref } from 'vue'
 import { getActiveSiteRuntimeContext } from '../api/siteStorage'
 
 export type SiteContextState = 'loading' | 'switching' | 'ready' | 'error'
+export type SiteContextMode = 'legacy' | 'v2-product'
 
 export interface SiteContext {
   siteId: string
@@ -12,6 +13,7 @@ export interface SiteContext {
 
 export const activeSiteContext = ref<SiteContext | null>(null)
 export const siteContextState = ref<SiteContextState>('loading')
+export const siteContextMode = ref<SiteContextMode>('legacy')
 
 let refreshGeneration = 0
 let refreshPromise: Promise<SiteContext | null> | null = null
@@ -59,6 +61,12 @@ export function clearSiteContext(state: SiteContextState = 'loading'): void {
   refreshPromise = null
   activeSiteContext.value = null
   siteContextState.value = state
+  // V2 mode is a trusted window binding; a backend restart must not reopen legacy site APIs.
+  if (siteContextMode.value !== 'v2-product') siteContextMode.value = 'legacy'
+}
+
+export function setSiteContextMode(mode: SiteContextMode): void {
+  siteContextMode.value = mode
 }
 
 export function getSiteContextSnapshot(): SiteContext | null {

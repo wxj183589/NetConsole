@@ -5,9 +5,11 @@ import { isFeatureEnabled } from '../features'
 import { navigationTitle, t } from '../i18n/runtime'
 import type { NavigationItem } from '../navigation/registry'
 
-const props = defineProps<{ module: NavigationItem; active: string }>()
+const props = withDefaults(defineProps<{ module: NavigationItem; active: string; v2Product?: boolean }>(), { v2Product: false })
 const emit = defineEmits<{ select: [path: string]; hide: [] }>()
-const allowed = (entry: NavigationItem) => Boolean(entry.route_path && (!entry.feature_id || isFeatureEnabled(entry.feature_id)))
+const allowed = (entry: NavigationItem) => Boolean(entry.route_path && (
+  props.v2Product || !entry.feature_id || isFeatureEnabled(entry.feature_id)
+))
 const menu = computed(() => (props.module.children.length ? props.module.children : [props.module]).filter(allowed))
 </script>
 

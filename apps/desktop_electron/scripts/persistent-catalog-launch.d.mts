@@ -1,3 +1,4 @@
+import type { BackendStatus } from '../src/shared/bridge'
 import type { StaticCatalogImportStatus } from './persistent-catalog-import-action.mjs'
 
 interface DirectApprovedCatalogActivation {
@@ -43,6 +44,17 @@ export interface FitApCredentialScope {
   readonly target_local_id: string
 }
 export function isTrustedFitApPromptSender(event: { sender: unknown; senderFrame?: { url: string } | null }, modal: { isDestroyed(): boolean; webContents: { mainFrame: unknown } }, expectedUrl: string): boolean
+export interface SwitchCredentialScope {
+  readonly launch_id: string
+  readonly site_id: string
+  readonly device_id: string
+  readonly address_id: string
+  readonly role: 'PRIMARY' | 'BACKUP'
+  readonly address: string
+  readonly source_id: string
+  readonly generation_id: string
+  readonly local_device_id: string
+}
 export interface FitApCredentials { port: number; username: string; password: string }
 export interface OwnedPersistentCatalog {
   readonly baseUrl: string
@@ -50,13 +62,19 @@ export interface OwnedPersistentCatalog {
   readonly siteId: string
   readonly token: string
   readonly siteChoices: readonly string[]
+  getBackendStatus(): Promise<BackendStatus>
+  onBackendStatusChanged(listener: (status: BackendStatus) => void): () => void
   readonly importSiteId?: string
   readonly importStaticSnapshot?: () => Promise<StaticCatalogImportStatus>
   readonly exportDirectory?: string
   readonly exportStaticSnapshot?: (filename: string) => Promise<StaticExportResult>
+  readonly exportTracksideApWorkbook?: (filename: string) => Promise<StaticExportResult>
   readonly fitApCredentialScope?: FitApCredentialScope
   readonly provideFitApCredential?: (credentials: FitApCredentials) => Promise<'accepted' | 'failed' | 'unconfirmed'>
   readonly collectFitApOptical?: () => Promise<'observed' | 'raw_only' | 'failed' | 'unconfirmed'>
+  readonly switchCredentialScope?: SwitchCredentialScope
+  readonly provideSwitchCredential?: (credentials: FitApCredentials) => Promise<'accepted' | 'failed' | 'unconfirmed'>
+  readonly collectSwitchLldp?: () => Promise<'observed' | 'raw_only' | 'failed' | 'unconfirmed'>
   close(): Promise<void>
 }
 

@@ -25,8 +25,7 @@ def require_current_heartbeat_target(site, slot):
         raise PermissionError("Heartbeat requires its current independently approved integer target")
 
 
-def _read_exact(db, key, expected, *, required):
-    _verify_formal_heartbeat_schema(db)
+def _read_rows(db, key, expected, *, required):
     rows = db.execute(
         "SELECT * FROM heartbeat_facts WHERE run_id=? AND sequence=? LIMIT 2", key,
     ).fetchall()
@@ -34,6 +33,45 @@ def _read_exact(db, key, expected, *, required):
         if rows != ([] if expected is None else [expected]):
             raise ValueError("Heartbeat History differs from exact approved immutable Raw projection")
     return rows
+
+
+def _read_exact(db, key, expected, *, required):
+    _verify_formal_heartbeat_schema(db)
+    return _read_rows(db, key, expected, required=required)
+
+
+def read_native_heartbeat_facts(site, selection):
+    """One read-only snapshot of an exact, bounded, same-run closed selection.
+
+    Each input is (run/sequence key, independently verified Raw-derived row
+    or None for RAW_ONLY). No unselected rows or broad run query. Missing or
+    unexpected Facts reject the whole selection before it can be published.
+    """
+    if type(selection) is not tuple or not 1 <= len(selection) <= 32:
+        raise ValueError("Heartbeat History requires a bounded exact selection")
+    run_id = None
+    previous = 0
+    for item in selection:
+        if type(item) is not tuple or len(item) != 2:
+            raise ValueError("invalid Heartbeat History selection entry")
+        key, expected = item
+        if type(key) is not tuple or len(key) != 2:
+            raise ValueError("invalid Heartbeat History selection key")
+        run, sequence = map(require_id, key)
+        if run_id is None:
+            run_id = run
+        if run != run_id or sequence <= previous:
+            raise ValueError("Heartbeat History selection must be ordered within one run")
+        if expected is not None and (
+            type(expected) is not tuple or len(expected) != 15 or expected[:2] != key or expected[2] != site.site_id
+        ):
+            raise ValueError("Heartbeat selected Fact differs from its exact site or key")
+        previous = sequence
+    with closing(site._open("history")) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("BEGIN")
+        _verify_formal_heartbeat_schema(db)
+        return tuple(tuple(_read_rows(db, key, expected, required=True)) for key, expected in selection)
 
 
 def read_native_heartbeat_fact(site, key, expected):

@@ -1,0 +1,207 @@
+"""Exact committed metadata range, independent protected grant and native read scope."""
+
+from contextlib import closing
+from hashlib import sha256
+import json
+import os
+import sqlite3
+from threading import Event
+
+import pytest
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+
+from netconsole.application.rail_transit import v2_persistent_heartbeat as native
+from netconsole.application.rail_transit import v2_persistent_history_index as app
+from netconsole.backend import v2_persistent_history_index as backend
+from netconsole.backend import v2_product_history_index_approval as host
+from netconsole.backend.desktop_session import DesktopSessionMiddleware
+from netconsole.core.v2_history_index_scope import HistoryIndexSelection, history_epoch_millis
+from netconsole.repositories.v2_integer_foundation import _HISTORY_RECEIVED_MS, _build_integer_site
+from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.repositories.v2_persistent_history_index import HistoryIndexUnavailable, read_history_index
+from test_v2_product_heartbeat_approval import _product_fixture
+
+_START = "2026-12-22T00:00:00.000Z"
+_END = "2026-12-22T01:00:00.000Z"
+_LAUNCH = "a" * 32
+_TOKEN = "s" * 32
+_HEADERS = {"x-netconsole-session": _TOKEN}
+_PATH = "/api/v2/integer/history-index"
+
+
+def _selection(kind="HEARTBEAT"):
+    return HistoryIndexSelection(kind, 1, 2, "PRIMARY", _START, _END)
+
+
+def _hb(run, seq, stamp, *, address=2, role="PRIMARY", site=12):
+    return (run, seq, site, 3, 4, 1, address, role, "192.0.2.9", stamp,
+            seq - 1, "REPLY", 0.0, 500, sha256(f"synthetic:{run}:{seq}".encode()).hexdigest())
+
+
+def _qp(session, seq, stamp, *, address=2, role="PRIMARY"):
+    return (session, seq, 12, session + 100, 3, 4, 1, address, role, stamp,
+            "REPLY", 0.0, "b" * 64, "c" * 64, "d" * 32)
+
+
+def _seed(path, *, both=True):
+    # Exact same instant with different offsets and stable integer tie-break,
+    # clock regression within a run, range endpoint exclusions, wrong address.
+    observations = (
+        (10, 1, "2026-12-22T08:00:00.000+08:00"),
+        (9, 1, "2026-12-21T19:00:00.000-05:00"),
+        (10, 2, "2026-12-22T00:10:00.000+00:00"),
+        (10, 3, "2026-12-22T00:05:00.000+00:00"),
+        (11, 1, "2026-12-22T01:00:00.000+00:00"),
+        (12, 1, "2026-12-21T23:59:59.999+00:00"),
+    )
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executemany("INSERT INTO heartbeat_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       (_hb(*row) for row in observations))
+        db.execute("INSERT INTO heartbeat_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   _hb(13, 1, "2026-12-22T00:00:00.001+00:00", address=3, role="BACKUP"))
+        if both:
+            db.executemany("INSERT INTO quick_ping_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                           (_qp(run, seq-1, stamp) for run, seq, stamp in observations))
+            db.execute("INSERT INTO quick_ping_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                       _qp(13, 0, "2026-12-22T00:00:00.001+00:00", address=3, role="BACKUP"))
+
+
+@pytest.mark.parametrize("kind", ["HEARTBEAT", "QUICK_PING"])
+def test_exact_offset_range_sorted_cursor_and_committed_scope(monkeypatch, tmp_path, kind):
+    folder = tmp_path / "12"
+    folder.mkdir()
+    _build_integer_site(folder, 12, include_formal_quick_ping=True, include_formal_heartbeat=True)
+    path = folder / "history.sqlite3"
+    _seed(path)
+    site = _ReadOnlySite(folder, 12, Event())
+    selection = _selection(kind)
+    before = path.read_bytes()
+    first, more = read_history_index(site, selection, limit=2)
+    assert more and [item.collection_id for item in first] == [9, 10]
+    assert [item.received_utc for item in first] == [_START, _START]
+    assert first[0].received_at.endswith("-05:00") and first[1].received_at.endswith("+08:00")
+    tail, more = read_history_index(site, selection, after=first[-1].cursor(), limit=2)
+    assert not more and [item.collection_id for item in tail] == [10, 10]
+    assert [item.sequence for item in tail] == ([3, 2] if kind == "HEARTBEAT" else [2, 1])
+    assert read_history_index(site, selection, after=tail[-1].cursor()) == ((), False)
+    assert path.read_bytes() == before
+    if kind == "QUICK_PING":
+        assert first[0].task_id == 109 and first[0].capture_launch_id == "d" * 32
+    else:
+        assert first[0].task_id is None and first[0].capture_launch_id is None
+
+
+def test_unindexable_timestamp_or_missing_index_does_not_silent_scan(tmp_path):
+    folder = tmp_path / "12"
+    folder.mkdir()
+    _build_integer_site(folder, 12, include_formal_heartbeat=True)
+    path = folder / "history.sqlite3"
+    _seed(path, both=False)
+    site = _ReadOnlySite(folder, 12, Event())
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("INSERT INTO heartbeat_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                   _hb(14, 1, "2026-12-22T08:05:00.000+08:00:30"))
+    with pytest.raises(HistoryIndexUnavailable, match="unindexable"):
+        read_history_index(site, _selection())
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("DELETE FROM heartbeat_facts WHERE run_id=14")
+        db.execute("DROP INDEX heartbeat_history_range")
+    before = path.read_bytes()
+    with pytest.raises(HistoryIndexUnavailable, match="not provisioned"):
+        read_history_index(site, _selection())
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("real_native", [False, pytest.param(True, marks=pytest.mark.skipif(
+    os.name != "nt", reason="requires Windows native immutable History handles"))])
+def test_metadata_operator_grant_and_native_read_route(monkeypatch, tmp_path, real_native):
+    f = _product_fixture(monkeypatch, tmp_path, native=real_native)
+    enrollment = f.slot.reservation.enrollment
+    history = f.directory / "history.sqlite3"
+    _seed(history, both=False)
+    monkeypatch.setattr(app, "_reserve_persistent_v2_collector", native._reserve_persistent_v2_collector)
+    monkeypatch.setattr(app, "pin_persistent_windows_root", native.pin_persistent_windows_root)
+    grant = f.control / host._FILENAME
+    record = {
+        "kind": host._KIND, "schema": 1, "site_id": "12", "root_volume_id": enrollment.approved_root_volume_id,
+        "root_file_id": enrollment.approved_root_file_id, "ready_marker_sha256": enrollment.approved_ready_marker_sha256,
+        "static_snapshot_sha256": enrollment.approved_snapshot_sha256, "audience_launch_id": _LAUNCH,
+        "guard_file_id": f.slot.reservation.guard_file_id, "static_file_id": f.slot.static_file_id,
+        "history_file_id": f.slot.history_file_id, "history_kind": "HEARTBEAT",
+        "device_id": 1, "address_id": 2, "role": "PRIMARY", "received_from": _START, "received_before": _END,
+    }
+
+    def stage(value):
+        grant.write_bytes(json.dumps(value, sort_keys=True, separators=(",", ":")).encode())
+
+    def client_for(reader, active=lambda: True):
+        server = FastAPI()
+        server.add_middleware(DesktopSessionMiddleware, token=_TOKEN)
+        backend.install_persistent_history_index_route(server, enrollment, _LAUNCH, lease_active=active, reader=reader)
+        return TestClient(server)
+
+    params = dict(site_id="12", requested_launch_id=_LAUNCH, kind="HEARTBEAT", device_id="1",
+                  address_id="2", role="PRIMARY", received_from="2026-12-22T08:00:00+08:00",
+                  received_before=_END, limit=2)
+    assert host.bind_product_history_index(f.selection, f.receipt, _LAUNCH) is None
+    with client_for(None) as client:
+        assert client.get(_PATH, params=params, headers=_HEADERS).status_code == 403
+    for wrong in ({"history_file_id": f.selection.location.file_id}, {"audience_launch_id": "e"*32},
+                  {"received_before": "2027-01-30T00:00:00.000Z"}, {"device_id": "1"}, {"raw_path": str(tmp_path)}):
+        stage({**record, **wrong})
+        assert host.bind_product_history_index(f.selection, f.receipt, _LAUNCH) is None
+    stage(record)
+    reader = host.bind_product_history_index(f.selection, f.receipt, _LAUNCH)
+    assert reader is not None
+    query = app.read_history_index
+
+    def pinned(site, *args, **kwargs):
+        if not real_native:
+            assert f.driver.handles[grant] is False
+            assert f.driver.handles[history] is False
+            assert not any(path.suffix in {".raw", ".receipt"} for path in f.driver.handles)
+        return query(site, *args, **kwargs)
+
+    monkeypatch.setattr(app, "read_history_index", pinned)
+    before = history.read_bytes()
+    with client_for(reader) as client:
+        assert client.get(_PATH, params=params).status_code == 401
+        assert client.get(_PATH, params={**params, "site_id": "13"}, headers=_HEADERS).status_code == 409
+        for override in ({"kind": "QUICK_PING"}, {"device_id": "2"}, {"address_id": "3"}, {"role": "BACKUP"},
+                         {"received_before": "2026-12-22T01:00:00.001Z"}):
+            assert client.get(_PATH, params={**params, **override}, headers=_HEADERS).status_code == 403
+        assert client.get(_PATH, params=params | {"raw": "yes"}, headers=_HEADERS).status_code == 400
+        assert client.get(_PATH, params=params | {"after_sequence": "1"}, headers=_HEADERS).status_code == 400
+        response = client.get(_PATH, params=params, headers=_HEADERS)
+        assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
+        page = response.json()
+        assert page["evidence"] == "COMMITTED_FACT_METADATA_ONLY"
+        assert page["coverage"] == "RAW_ONLY_OR_MISSING_NOT_ENUMERATED"
+        assert [item["run_id"] for item in page["items"]] == [9, 10]
+        assert not {"rtt_ms", "outcome", "target", "receipt_sha256"} & page["items"][0].keys()
+        cursor = page["next_cursor"]
+        query_params = {f"after_{key}": str(value) for key, value in cursor.items()}
+        tail = client.get(_PATH, params=params | query_params, headers=_HEADERS).json()
+        assert [item["sequence"] for item in tail["items"]] == [3, 2] and not tail["has_more"]
+        assert client.get(_PATH, params=params | query_params | {"after_collection_id": "99"}, headers=_HEADERS).status_code == 400
+        stage({**record, "device_id": 2})
+        assert client.get(_PATH, params=params, headers=_HEADERS).status_code == 403
+        stage(record)
+        grant.unlink()
+        assert client.get(_PATH, params=params, headers=_HEADERS).status_code == 403
+    assert history.read_bytes() == before
+    assert not f.invoked
+
+
+@pytest.mark.parametrize("stamp", [
+    "1969-12-31T23:59:59.999+00:00", "1970-01-01T08:00:00.001+08:00",
+    "2026-12-22T08:00:00.999+08:00", "2026-12-21T19:00:00.999-05:00",
+    "0001-01-01T00:00:00.000+00:00", "9999-12-31T23:59:59.999+00:00",
+    "2026-01-01T00:00:00.000+14:00", "2026-12-31T23:59:59.999-12:00",
+])
+def test_compact_sqlite_integer_time_key_matches_exact_python_absolute_millis(stamp):
+    with closing(sqlite3.connect(":memory:")) as db:
+        actual = db.execute(f"WITH sample(received_at) AS (VALUES (?)) SELECT {_HISTORY_RECEIVED_MS} FROM sample",
+                            (stamp,)).fetchone()
+    assert actual == (history_epoch_millis(stamp),)

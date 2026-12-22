@@ -23,18 +23,22 @@ import random
 import re
 import resource
 import sqlite3
+import shutil
 import subprocess
 import tempfile
 from threading import Event
 from time import perf_counter_ns, process_time_ns
 
 from netconsole.core.runtime_environment import test_data_root_base
+from netconsole.core.v2_history_index_scope import HistoryIndexSelection, history_epoch_millis, history_utc_millis
 from netconsole.core.test_storage import safe_path
 from netconsole.repositories.v2_integer_foundation import (
     _FORMAL_QUICK_PING_SCHEMA,
     _build_integer_site,
 )
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.repositories import v2_persistent_history_index as history_index
+from netconsole.repositories import v2_persistent_history_index_upgrade as history_upgrade
 from netconsole.repositories.v2_persistent_quick_ping_admission import AdmittedQuickPing, QuickPingAdmission
 from netconsole.repositories import v2_persistent_quick_ping_facts as qp
 from netconsole.repositories import v2_persistent_heartbeat_facts as hb
@@ -250,10 +254,222 @@ def run(folder, qp_sessions, hb_rows_count, reads, writes):
     return result
 
 
+
+def run_heartbeat_selection(folder, reads):
+    """Compare actual exact per-slot repository read vs one bounded snapshot."""
+    folder.mkdir()
+    _build_integer_site(folder, SITE, include_formal_heartbeat=True)
+    path = folder / "history.sqlite3"
+    site = _ReadOnlySite(folder, SITE, Event())
+    # Generate roughly 500k unrelated observations; two RAW_ONLY slots in
+    # every selected 32-slot run deliberately have no committed Fact.
+    count = 500000
+    runs = count // 32
+    rng = random.Random(44912)
+    requested_runs = [rng.randint(1, runs) for _ in range(reads)]
+    selected_runs = set(requested_runs)
+
+    def raw_only(row):
+        return row[0] in selected_runs and row[1] in (7, 23)
+
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA synchronous=FULL")
+        for begin in range(1, count + 1, 3072):
+            with db:
+                db.executemany(HB_INSERT, (row for row in (
+                    hb_row(i) for i in range(begin, min(count + 1, begin + 3072))
+                ) if not raw_only(row)))
+        rows = db.execute("SELECT COUNT(*) FROM heartbeat_facts").fetchone()[0]
+        assert rows == count - 2 * len(selected_runs)
+    times, cpu = [[], []], [0, 0]
+    digests = [sha256(), sha256()]
+    io_before = io_counts()
+    for i, run_id in enumerate(requested_runs):
+        selected = tuple((row[:2], None if raw_only(row) else row) for row in (
+            hb_row(j) for j in range((run_id - 1) * 32 + 1, run_id * 32 + 1)
+        ))
+        expected = tuple(() if row is None else (row,) for _key, row in selected)
+        for variant in ((0, 1) if i % 2 == 0 else (1, 0)):
+            start, cp = perf_counter_ns(), process_time_ns()
+            if variant == 0:
+                actual = tuple(hb.read_native_heartbeat_fact(site, key, row) for key, row in selected)
+            else:
+                actual = hb.read_native_heartbeat_facts(site, selected)
+            times[variant].append(milliseconds(start))
+            cpu[variant] += process_time_ns() - cp
+            assert actual == expected
+            digests[variant].update(repr(actual).encode("utf-8"))
+    a, b = [item.hexdigest() for item in digests]
+    assert a == b
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT COUNT(*) FROM heartbeat_facts").fetchone() == (rows,)
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+    return {
+        "history_rows": rows, "history_bytes": path.stat().st_size, "selection_slots": 32,
+        "fact_rows_per_selection": 30, "raw_only_slots_per_selection": 2,
+        "baseline": metrics(times[0], cpu[0], 30), "candidate": metrics(times[1], cpu[1], 30),
+        "identical_digest": a, "combined_process_io_bytes": io_delta(io_before),
+        "process_max_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+        "integrity": "PASS", "scope": "Same 32-slot exact selection; repository read only. Baseline 32 separate read-only connections, candidate one read-only transaction. No cache, real Raw bytes or native Windows authority benchmark."
+    }
+
+
+def run_history_range(folder, volume, reads):
+    """Indexed real metadata page vs a same-data hypothetical scan, not old product."""
+    folder.mkdir()
+    _build_integer_site(folder, SITE, include_formal_quick_ping=True, include_formal_heartbeat=True)
+    path = folder / "history.sqlite3"
+    site = _ReadOnlySite(folder, SITE, Event())
+    offsets = (timezone.utc, timezone(timedelta(hours=8)), timezone(timedelta(hours=-5)))
+
+    def with_offset(row, n):
+        stamp = datetime.fromisoformat(row[9]).astimezone(offsets[n % 3]).isoformat(timespec="milliseconds")
+        return (*row[:9], stamp, *row[10:])
+
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA synchronous=FULL")
+        started = perf_counter_ns()
+        sessions = (volume + 2) // 3
+        for begin in range(1, sessions + 1, 1024):
+            with db:
+                db.executemany(QP_INSERT, (with_offset(row, session + row[1])
+                    for session in range(begin, min(sessions + 1, begin + 1024)) for row in qp_rows(session)))
+        for begin in range(1, volume + 1, 3072):
+            with db:
+                db.executemany(HB_INSERT, (with_offset(hb_row(i), i) for i in range(begin, min(volume + 1, begin + 3072))))
+        seed_ms = milliseconds(started)
+    size = path.stat().st_size
+    device, address, role = target(17)
+    result = {"history_bytes_with_indexes": size, "heartbeat_rows": volume, "quick_ping_rows": sessions * 3,
+              "seed_ms_with_indexes": round(seed_ms, 3)}
+    for kind in ("QUICK_PING", "HEARTBEAT"):
+        table, index, _ddl, key, seq, task, launch = history_index._KINDS[kind]
+        expr = history_index._HISTORY_RECEIVED_MS
+        window = HistoryIndexSelection(kind, device, address, role,
+                                       history_utc_millis(START.isoformat()),
+                                       history_utc_millis((START + timedelta(days=14)).isoformat()))
+        fields = f"{key},{seq},site_id,source_id,generation_id,device_id,address_id,role,received_at,{expr},{task},{launch}"
+        predicate = f"WHERE device_id=? AND address_id=? AND role=? AND {expr}>=? AND {expr}<?"
+        args = (device, address, role, history_epoch_millis(window.received_from), history_epoch_millis(window.received_before))
+        scan = f"SELECT {fields} FROM {table} NOT INDEXED {predicate}"
+        order = f" ORDER BY {expr},{key},{seq}"
+        indexed = scan.replace("NOT INDEXED", f"INDEXED BY {index}")
+        with closing(site._open("history")) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            expected = tuple(history_index._item_from_row(row) for row in db.execute(scan + order, args))
+            plans = {"scan": db.execute("EXPLAIN QUERY PLAN " + scan + order + " LIMIT 33", args).fetchall(),
+                     "indexed": db.execute("EXPLAIN QUERY PLAN " + indexed + order + " LIMIT 33", args).fetchall()}
+            assert len(expected) > 32
+        times, cpu = [[], []], [0, 0]
+        hashes = [sha256(), sha256()]
+        positions = [0, len(expected) // 2, max(0, len(expected) - 20)]
+        for i in range(reads):
+            position = positions[i % len(positions)]
+            cursor = expected[position - 1].cursor() if position else None
+            params = args
+            where = ""
+            if cursor is not None:
+                where = f" AND ({expr},{key},{seq})>(?,?,?)"
+                ms = history_epoch_millis(cursor.received_utc)
+                params = (*args[:3], ms, args[4], ms, cursor.collection_id, cursor.sequence)
+            for variant in ((0, 1) if i % 2 == 0 else (1, 0)):
+                cp, start = process_time_ns(), perf_counter_ns()
+                if variant == 0:
+                    with closing(site._open("history")) as db:
+                        db.execute("PRAGMA trusted_schema=OFF")
+                        data = db.execute(scan + where + order + " LIMIT 33", params).fetchall()
+                    actual = tuple(history_index._item_from_row(row) for row in data[:32]), len(data) > 32
+                else:
+                    actual = history_index.read_history_index(site, window, after=cursor, limit=32)
+                times[variant].append(milliseconds(start))
+                cpu[variant] += process_time_ns() - cp
+                assert actual == (expected[position:position + 32], position + 32 < len(expected))
+                hashes[variant].update(repr(actual).encode("utf-8"))
+        assert hashes[0].hexdigest() == hashes[1].hexdigest()
+        page_sizes = [len(expected[p:p + 32]) for p in positions]
+        averages = sum(page_sizes[i % 3] for i in range(reads)) / reads
+        result[kind] = {"matched_rows": len(expected), "page_sizes": page_sizes,
+                        "scan": metrics(times[0], cpu[0], averages),
+                        "indexed": metrics(times[1], cpu[1], averages), "identical_digest": hashes[0].hexdigest(),
+                        "query_plans": plans}
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        db.execute("DROP INDEX quick_ping_history_range")
+        db.execute("DROP INDEX heartbeat_history_range")
+        db.commit()
+        db.execute("VACUUM")
+    result["history_bytes_after_drop_and_vacuum"] = path.stat().st_size
+    result["index_and_layout_delta_bytes"] = size - path.stat().st_size
+    result["integrity"] = "PASS"
+    result["process_max_rss_kib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return result
+
+
+def run_history_upgrade(folder):
+    """Actual index-only transaction expense on 100k synthetic formal rows."""
+    folder.mkdir()
+    _build_integer_site(folder, SITE, include_formal_quick_ping=True, include_formal_heartbeat=True)
+    path = folder / "history.sqlite3"
+    site = _ReadOnlySite(folder, SITE, Event())
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("DROP INDEX heartbeat_history_range")
+        db.execute("DROP INDEX quick_ping_history_range")
+        db.commit()
+        for begin in range(1, 16668, 1024):
+            with db:
+                db.executemany(QP_INSERT, (row for session in range(begin, min(16668, begin+1024))
+                                          for row in qp_rows(session)))
+        for begin in range(1, 50001, 3072):
+            with db:
+                db.executemany(HB_INSERT, (hb_row(i) for i in range(begin, min(50001, begin+3072))))
+    backup_folder = folder.parent / "history-backup"
+    backup_folder.mkdir()
+    backup_path = backup_folder / path.name
+    shutil.copyfile(path, backup_path)
+
+    def fingerprint(file):
+        digest = sha256()
+        with file.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(65536), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    size_before = path.stat().st_size
+    backup_bytes = fingerprint(backup_path)
+    kinds = ("HEARTBEAT", "QUICK_PING")
+    started = perf_counter_ns()
+    backup = history_upgrade.read_history_logical_snapshot(_ReadOnlySite(backup_folder, SITE, Event()), kinds)
+    backup_ms = milliseconds(started)
+    io_before, started, cpu = io_counts(), perf_counter_ns(), process_time_ns()
+    result = history_upgrade._upgrade_history_indexes(site, path, kinds, backup=backup,
+                                      require_original_backup_bytes=lambda: fingerprint(path) == backup_bytes)
+    elapsed, cpu_ms, io = milliseconds(started), (process_time_ns()-cpu)/1e6, io_delta(io_before)
+    after_bytes = fingerprint(path)
+    started = perf_counter_ns()
+    repeated = history_upgrade._upgrade_history_indexes(site, path, kinds, backup=backup,
+                                      require_original_backup_bytes=lambda: False)
+    repeat_ms = milliseconds(started)
+    assert result.logical == backup == repeated.logical and not repeated.created
+    assert fingerprint(path) == after_bytes and fingerprint(backup_path) == backup_bytes
+    return {"backup_snapshot_ms": round(backup_ms,3), "upgrade_ms": round(elapsed,3),
+            "upgrade_cpu_ms": round(cpu_ms,3), "repeated_no_op_ms": round(repeat_ms,3),
+            "process_io_bytes": io, "process_max_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+            "history_bytes_before": size_before, "history_bytes_after": path.stat().st_size,
+            "logical_sha256": result.logical.digest, "rows": dict(result.logical.row_counts),
+            "created": result.created, "schema_cookie_before": result.schema_version_before,
+            "schema_cookie_after": result.schema_version_after, "backup_and_repeat_byte_equality": True,
+            "integrity": "PASS", "scope": "Linux actual repository transaction; synthetic History copy, separate native stopped/backup and failure behavior verified by portable native fixture. Not ROG DATA or power-loss evidence."}
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--reads", type=int, default=1000)
     parser.add_argument("--writes", type=int, default=100)
+    parser.add_argument("--history-upgrade-only", action="store_true",
+                        help="Measure actual stopped index-only repository transaction on synthetic History")
+    parser.add_argument("--history-range-only", action="store_true",
+                        help="Measure actual indexed metadata range vs equivalent hypothetical scan")
+    parser.add_argument("--heartbeat-selections-only", action="store_true",
+                        help="Compare the real bounded 32-slot exact History read on a fresh synthetic store")
     args = parser.parse_args()
     if (platform.system() != "Linux" or os.environ.get("NETCONSOLE_RUNTIME_MODE") != "test"
             or os.environ.get("NETCONSOLE_ALLOW_PRODUCTION_WRITE") != "0"
@@ -267,8 +483,21 @@ def main():
               "sqlite": sqlite3.sqlite_version, "cpu_count": os.cpu_count(),
               "scope": "Repository calls with new SQLite connection each read and FULL/DELETE commit, OS filesystem cache uncontrolled; not Windows native Raw or real devices / end-to-end. Deterministic synthetic receipt strings, exact Fact content validated; same database for read A/B. Timed calls exclude synthetic argument construction and output digest/outer equality checks. Linux /proc/self/io bytes are process-attributed filesystem I/O, not physical device telemetry."}
     with tempfile.TemporaryDirectory(prefix="history-", dir=root) as temp:
-        report["100k"] = run(Path(temp) / "100k", 16667, 50000, args.reads, args.writes)
-        report["1m"] = run(Path(temp) / "1m", 166667, 500000, args.reads, args.writes)
+        if args.history_upgrade_only:
+            report["scope"] = "Actual index-only repository transaction and exact logical/byte repeat verification on generated History; no native Windows or actual DATA."
+            report["history_upgrade"] = run_history_upgrade(Path(temp) / "upgrade")
+        elif args.history_range_only:
+            report["scope"] = ("Same generated History and exact absolute offset-aware target/range/cursor metadata. "
+                               "Baseline is an equivalent hypothetical SQL scan, not a pre-existing product route. "
+                               "Candidate actual repository includes scope/index verification; no native Windows/Raw/device timing. "
+                               "OS filesystem cache uncontrolled; storage delta includes VACUUM layout.")
+            report["100k_per_kind"] = run_history_range(Path(temp) / "range100k", 100000, args.reads)
+            report["500k_per_kind"] = run_history_range(Path(temp) / "range500k", 500000, args.reads)
+        elif args.heartbeat_selections_only:
+            report["heartbeat_selection"] = run_heartbeat_selection(Path(temp) / "hb-selection", args.reads)
+        else:
+            report["100k"] = run(Path(temp) / "100k", 16667, 50000, args.reads, args.writes)
+            report["1m"] = run(Path(temp) / "1m", 166667, 500000, args.reads, args.writes)
     print(json.dumps(report, indent=2, sort_keys=True))
 
 

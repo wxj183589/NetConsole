@@ -5,8 +5,8 @@ import App from './App.vue'
 import router from './router'
 import { useWorkspaceStore } from './stores/workspace'
 import { getHealth } from './api/client'
-import { getIntegerRuntimeReady } from './api/v2IntegerCatalog'
-import { refreshSiteContext } from './stores/siteContext'
+import { getIntegerCatalogSiteProfile, getIntegerRuntimeReady } from './api/v2IntegerCatalog'
+import { refreshSiteContext, setActiveSiteContext, setSiteContextMode } from './stores/siteContext'
 import { observeDesktopSiteCommits } from './workspace/site-switch'
 import {
   getPlatformAdapter,
@@ -88,8 +88,6 @@ async function bootstrap(): Promise<void> {
     return
   }
   if (persistent) {
-    // Same device view, without mounting any legacy shell, feature loader,
-    // workspace history, site switch, or write-capable route.
     try {
       const ready = await getIntegerRuntimeReady()
       if (ready.profile !== 'persistent-readonly' || ready.status !== 'ready'
@@ -97,16 +95,35 @@ async function bootstrap(): Promise<void> {
         || String(ready.site_id) !== persistent.siteId || ready.launch_id !== persistent.launchId) {
         throw new Error('V2 Catalog scope mismatch')
       }
-      const { default: Catalog } = await import('./views/devices/V2IntegerDeviceManagementView.vue')
-      createApp(Catalog, {
-        expectedSiteId: persistent.siteId, expectedLaunchId: persistent.launchId, persistentReadOnly: true,
-        productSurface: requiresV2Product,
-      }).use(createPinia()).mount('#app')
+      if (!requiresV2Product) {
+        const { default: Catalog } = await import('./views/devices/V2IntegerDeviceManagementView.vue')
+        createApp(Catalog, {
+          expectedSiteId: persistent.siteId, expectedLaunchId: persistent.launchId, persistentReadOnly: true,
+          productSurface: false,
+        }).use(createPinia()).mount('#app')
+        return
+      }
+      let displayName = ''
+      try {
+        const profile = await getIntegerCatalogSiteProfile(persistent.siteId)
+        if (String(profile.site_id) === persistent.siteId && profile.launch_id === ready.launch_id
+          && String(profile.site_profile?.site_id) === persistent.siteId) {
+          displayName = profile.site_profile.display_name.trim()
+        }
+      } catch {
+        // The integer site ID remains authoritative; the shell can show it when profile text is unavailable.
+      }
+      setSiteContextMode('v2-product')
+      setActiveSiteContext({
+        site_id: persistent.siteId,
+        display_name: displayName,
+        revision: ready.launch_id,
+      })
     } catch {
       const root = document.querySelector('#app')
       if (root) root.textContent = 'V2 设备目录当前不可用，未启动旧版。'
+      return
     }
-    return
   }
   await measureStartupStage('renderer.system_appearance', 'IPC:read persisted appearance', initializeSystemAppearance)
   observeSystemAppearanceChanges()
@@ -133,6 +150,10 @@ async function bootstrap(): Promise<void> {
   traceStartupStage('renderer.first_view', 'end', undefined, firstViewStartedAt)
   const runtime = getPlatformAdapter()
   if (runtime.hostType === 'electron') {
+    if (persistent && requiresV2Product) {
+      runtime.reportRendererReady(true, 'interactive', surface, persistent.siteId)
+      return
+    }
     runtime.reportRendererReady(true, 'mounted', surface)
     try {
       const health = await measureStartupStage('renderer.health_check', 'GET /api/health', getHealth)

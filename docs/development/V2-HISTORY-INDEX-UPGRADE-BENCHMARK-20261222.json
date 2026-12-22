@@ -1,0 +1,40 @@
+{
+  "commit": "4ebeb7331361163ab872cd0d30f6da8c46ad2839",
+  "cpu_count": 9,
+  "history_upgrade": {
+    "backup_and_repeat_byte_equality": true,
+    "backup_snapshot_ms": 1334.8,
+    "created": [
+      "heartbeat_history_range",
+      "quick_ping_history_range"
+    ],
+    "history_bytes_after": 24567808,
+    "history_bytes_before": 21614592,
+    "integrity": "PASS",
+    "logical_sha256": "797136903ab1da8ccbee1c424b5bfbd96f3514888091c9482845bbfbbc312a7c",
+    "process_io_bytes": {
+      "cancelled_write_bytes": 0,
+      "read_bytes": 0,
+      "write_bytes": 2985984
+    },
+    "process_max_rss_kib": 23756,
+    "repeated_no_op_ms": 3093.129,
+    "rows": {
+      "device_events": 0,
+      "heartbeat_facts": 50000,
+      "quick_ping_facts": 50001,
+      "quick_ping_test_samples_v1": 0,
+      "site_meta": 1,
+      "sqlite_sequence": 0
+    },
+    "schema_cookie_after": 12,
+    "schema_cookie_before": 10,
+    "scope": "Linux actual repository transaction; synthetic History copy, separate native stopped/backup and failure behavior verified by portable native fixture. Not ROG DATA or power-loss evidence.",
+    "upgrade_cpu_ms": 4055.658,
+    "upgrade_ms": 4067.404
+  },
+  "kernel": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "python": "3.12.16",
+  "scope": "Actual index-only repository transaction and exact logical/byte repeat verification on generated History; no native Windows or actual DATA.",
+  "sqlite": "3.55.0"
+}

@@ -1,0 +1,155 @@
+"""Export a bounded, closed-scope V2 trackside AP workbook without legacy derivation."""
+from dataclasses import dataclass
+from io import BytesIO
+import re
+
+from openpyxl import Workbook
+from openpyxl.styles import Font
+
+from netconsole.application.rail_transit.v2_static_catalog_publish import _publish_approved_export_bytes
+from netconsole.core.v2_integer_identity import decode_id, require_id
+from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap_business
+from netconsole.services.excel_autosize import apply_worksheet_autofit
+from netconsole.storage.v2_persistent_bootstrap import HeldPrivateWindowsDirectory
+
+# Exact mature visible/export columns (TracksideApBusinessView and
+# TRACKSIDE_AP_BUSINESS_EXPORT_COLUMNS Chinese labels); no inferred fields.
+_COLUMNS = (
+    ("site", "站点"), ("device_name", "车站交换机"), ("switch_vendor", "交换机厂商"),
+    ("interface_name", "接口"), ("link_status", "链路"), ("ap_mac", "AP MAC"),
+    ("ap_name", "AP名称"), ("switch_rx_power", "交换机侧收光光衰"),
+    ("switch_optical_status", "交换机侧光衰状态"), ("ap_rx_power", "AP侧收光光衰"),
+    ("ap_optical_status", "AP侧光衰状态"), ("updated_at", "业务更新时间"),
+)
+_MAX_ROWS = 10_000
+_MAX_BYTES = 16 * 1024 * 1024
+_FILE = re.compile(r"[\w-][\w -]{0,95}\.xlsx", re.ASCII)
+_RESERVED = re.compile(r"(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])\.xlsx", re.IGNORECASE)
+
+
+@dataclass(frozen=True, slots=True)
+class TracksideApWorkbook:
+    site_id: int
+    launch_id: str
+    row_count: int
+    data: bytes
+
+
+def _append_literal(sheet, values):
+    # Preserve user/device-controlled names exactly but as text, never as an
+    # executable Excel formula. Unknown numeric power stays a blank cell.
+    sheet.append(values)
+    for cell in sheet[sheet.max_row]:
+        if isinstance(cell.value, str):
+            cell.data_type = "s"
+
+
+def _append_business(sheet, row):
+    fields = []
+    for field, _ in _COLUMNS:
+        value = row[field]
+        # Numeric unknown is blank; all other missing evidence is explicitly
+        # marked unknown. Timestamp stays exact Unix ns text.
+        if value is None and field not in {"switch_rx_power", "ap_rx_power"}:
+            value = "未知"
+        fields.append(value)
+    _append_literal(sheet, fields)
+
+
+def build_trackside_ap_workbook(site, *, launch_id: str) -> TracksideApWorkbook:
+    """Read all bounded pages only with a closed full native Catalog lease.
+
+    The caller's read-only native share pins must remain held across all
+    pages. A live Static-only collector lease cannot authorize a site-wide
+    Dynamic export. Refuse unavailable/truncated data instead of writing a
+    workbook claiming completeness.
+    """
+    site_id = require_id(site.site_id)
+    if (
+        not site.active() or "static" not in site.domains or "dynamic" not in site.domains
+        or type(launch_id) is not str or re.fullmatch(r"[0-9a-f]{32}", launch_id) is None
+    ):
+        raise PermissionError("trackside AP workbook requires a closed exact site Catalog")
+    workbook = Workbook()
+    business = workbook.active
+    business.title = "轨旁AP业务"
+    notes = workbook.create_sheet("证据范围")
+    detail = workbook.create_sheet("观测证据")
+    _append_literal(business, [label for _, label in _COLUMNS])
+    _append_literal(detail, [
+        "业务表行号", "FIT-AP整数ID", "AC整数ID", "区间资料状态", "LLDP关联状态", "AP收光观测状态",
+        "LLDP观测时间（Unix ns）", "AP光衰观测时间（Unix ns）",
+    ])
+    try:
+        total, cursor, zero_count = 0, None, None
+        while True:
+            if not site.active():
+                raise PermissionError("trackside AP Catalog closed during export")
+            page = read_trackside_ap_business(site, after_id=cursor)
+            if page["facts_status"] != "available" or page["verified_zero_switch_observations"] is None:
+                raise ValueError("trackside AP Dynamic facts unavailable; workbook not exported")
+            if zero_count is None:
+                zero_count = page["verified_zero_switch_observations"]
+            elif zero_count != page["verified_zero_switch_observations"]:
+                raise ValueError("trackside AP evidence changed between export pages")
+            for row in page["items"]:
+                ap_id = decode_id(row["fit_ap_id"])
+                if cursor is not None and ap_id <= cursor:
+                    raise ValueError("trackside AP workbook page order changed")
+                cursor = ap_id
+                total += 1
+                if total > _MAX_ROWS:
+                    raise ValueError("trackside AP full export exceeds bounded row limit")
+                _append_business(business, row)
+                _append_literal(detail, [
+                    total + 1, str(ap_id), None if row["ac_id"] is None else str(decode_id(row["ac_id"])),
+                    row["planning_state"], row["association_state"], row["ap_optical_state"],
+                    row["lldp_observed_at_ns"], row["ap_optical_observed_at_ns"],
+                ])
+            next_cursor = page["next_cursor"]
+            if next_cursor is None:
+                break
+            if not page["items"] or decode_id(next_cursor) != cursor:
+                raise ValueError("trackside AP workbook page continuation changed")
+        _append_literal(notes, ["项目", "说明"])
+        for key, value in (
+            ("局点整数ID", str(site_id)), ("启动ID", launch_id), ("业务记录数", total),
+            ("已验证零邻居交换机管理地址观测数", zero_count),
+            ("导出范围", "当前局点有效 FIT-AP 资源及可核实当前事实；包括未登记区间资料的候选 AP。"),
+            ("未登记区间", "不代表已经确认轨旁归属，查阅观测证据表。"),
+            ("未知", "未知文本标注为未知；未核实的光功率留空，不等于零、正常或离线。"),
+            ("业务更新时间", "所显示已核实事实的 Unix ns 时间（精确文本），不是本次采集成功证明。"),
+            ("关联证据", "仅接受唯一 LLDP 报告管理 IP；重复或未核实关系不推断。MAC 为报告值。"),
+            ("完整范围限制", "不含尚未实现的交换机侧收光、链路、阈值判定或 AP 在线率；未知不等于失败。"),
+        ):
+            _append_literal(notes, [key, value])
+        for sheet in workbook.worksheets:
+            sheet.freeze_panes = "A2"
+            for cell in sheet[1]:
+                cell.font = Font(bold=True)
+            apply_worksheet_autofit(sheet, maximum=60)
+        business.auto_filter.ref = business.dimensions
+        detail.auto_filter.ref = detail.dimensions
+        buffer = BytesIO()
+        workbook.save(buffer)
+        data = buffer.getvalue()
+        if not site.active() or not 1 <= len(data) <= _MAX_BYTES:
+            raise ValueError("trackside AP workbook exceeds bounded verified export")
+        return TracksideApWorkbook(site_id, launch_id, total, data)
+    finally:
+        workbook.close()
+
+
+def publish_trackside_ap_workbook(
+    held: HeldPrivateWindowsDirectory, filename: str, workbook: TracksideApWorkbook, *, site_id: int, launch_id: str,
+) -> None:
+    """Native operator-only publication in an independently approved output folder."""
+    if (
+        type(filename) is not str or not _FILE.fullmatch(filename) or _RESERVED.fullmatch(filename)
+        or type(workbook) is not TracksideApWorkbook or (workbook.site_id, workbook.launch_id) != (site_id, launch_id)
+        or type(workbook.row_count) is not int or not 0 <= workbook.row_count <= _MAX_ROWS
+        or type(workbook.data) is not bytes or not 1 <= len(workbook.data) <= _MAX_BYTES
+        or not workbook.data.startswith(b"PK\x03\x04")
+    ):
+        raise ValueError("invalid trackside AP native export filename or scope")
+    _publish_approved_export_bytes(held, filename, workbook.data, site_id=require_id(site_id))
