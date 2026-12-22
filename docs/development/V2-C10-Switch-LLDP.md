@@ -90,3 +90,12 @@ ID and visible management address entries. The panel requests only the
 explicitly selected address, replaces each bounded page, cancels on scope
 change, and distinguishes unavailable data from an empty page. It displays
 measurement nulls without converting them to zero.
+
+The formal Desktop switch LLDP projection requires already-present paired Raw
+and receipt files with independent NTFS identities. It checks the exact
+site/switch/source generation/address scope, receipt digest and observation
+timestamp before parsing a completely framed positive response. Dynamic
+updates are atomic, read back, and reject stale or conflicting evidence.
+Empty or malformed responses do not replace current facts, and reported
+neighbor attributes are not joined to guessed device identities. Only fresh
+site construction provisions the table; projection never migrates it.
