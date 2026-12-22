@@ -1,5 +1,5 @@
 import { randomBytes } from 'node:crypto'
-import { createWriteStream, lstatSync, mkdirSync } from 'node:fs'
+import { createWriteStream, existsSync, lstatSync, mkdirSync } from 'node:fs'
 import { spawn, execFile } from 'node:child_process'
 import { promisify } from 'node:util'
 import { createServer } from 'node:net'
@@ -11,7 +11,7 @@ import { chromium } from '@playwright/test'
 const execFileAsync = promisify(execFile)
 const rendererRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const repoRoot = resolve(rendererRoot, '..', '..')
-const workspaceRoot = resolve(repoRoot, '..')
+const workspaceRoot = /[\\/]worktrees[\\/]/.test(repoRoot) ? resolve(repoRoot, '..', '..') : resolve(repoRoot, '..')
 const testRoot = resolve(workspaceRoot, 'test-data', 'NetConsole')
 const reportRoot = resolve(workspaceRoot, 'reports', 'tests', 'd217-electron')
 const runId = new Date().toISOString().replaceAll(':', '').replaceAll('.', '-') + '-' + randomBytes(4).toString('hex')
@@ -392,14 +392,14 @@ async function runAcceptance() {
   await page.waitForFunction(() => !document.querySelector('.history-v2-page')?.__vueParentComponent?.setupState.loading)
   await page.evaluate(async () => {
     const component = document.querySelector('.history-v2-page').__vueParentComponent
-    await component.setupState.pollLiveMetrics()
+    await component.setupState.pollLiveMetrics(new AbortController().signal)
   })
   await waitUntil(() => liveMetricRequests >= 2)
   const pausedRequestCount = liveMetricRequests
   await page.getByRole('button', { name: '暂停' }).click()
   await page.evaluate(async () => {
     const component = document.querySelector('.history-v2-page').__vueParentComponent
-    await component.setupState.pollLiveMetrics()
+    await component.setupState.pollLiveMetrics(new AbortController().signal)
   })
   if (liveMetricRequests !== pausedRequestCount) throw new Error('Live polling continued while paused')
   record({ operation: 'live-pause', status: 'PASS', sample_requests_before_pause: pausedRequestCount, requests_while_paused: liveMetricRequests })
