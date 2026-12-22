@@ -1,4 +1,6 @@
 [
+  {"path": "src/netconsole/repositories/v2_persistent_collector_source.py", "classification": "REPOSITORY_REQUIRED", "owner": "storage", "reason": "Only independent first-source registration on the caller's exact pinned unused primary site; FULL atomic Static transaction, read-only peer validation and cold readback."},
+  {"path": "tests/test_v2_product_collector_source_prepare.py", "classification": "TEST_ONLY", "owner": "test", "reason": "Own synthetic disposable four-store source fixtures and opt-in native test root only; no real data, device, or operator profile."},
   {"path": "tests/test_v2_product_heartbeat_history.py", "classification": "TEST_ONLY", "owner": "test", "reason": "Corrupts only a disposable synthetic Heartbeat History Fact to verify that out-of-page corruption fails the whole approved read."},
   {"path": "tests/test_v2_persistent_heartbeat_desktop.py", "classification": "TEST_ONLY", "owner": "test", "reason": "Only synthetic Heartbeat run control fixtures with approved Native Raw/Facts and synthetic child; verifies independent retention order."},
   {"path": "src/netconsole/repositories/v2_persistent_heartbeat_facts.py", "classification": "REPOSITORY_REQUIRED", "owner": "storage", "reason": "Exact approved native Heartbeat Raw projection in pinned History, current Static target verification and immutable readback."},

@@ -316,3 +316,38 @@ retain consumption proofs. No data-root override, piped input, TEST mode,
 renderer approval or additional command-line fields are accepted. This
 command does not issue a Heartbeat/Syslog/Quick Ping grant or start the
 product; the independent collector-specific approval is still required.
+
+### First local collector source
+
+A fresh primary V2 bootstrap now creates and verifies the empty native
+`.netconsole-v2-collector.guard` before READY, and confirms that its
+physical identity and the site directory survive the no-replace publish.
+The empty file is a local exclusion object, not a collector grant; the
+existing stopped-site-copy path excludes it.
+
+For a separately enrolled original primary site, the native Windows
+operator can register the *first* source and one explicitly chosen device
+mapping from an interactive source checkout (or the installed console backend):
+
+```powershell
+python -m netconsole.backend.v2_product_collector_source_prepare --confirm-register --source-name "Local collector" --device-id 11 --local-device-id 4
+NetConsoleBackend.exe --v2-collector-source-prepare --confirm-register --source-name "Local collector" --device-id 11 --local-device-id 4
+```
+
+Close NetConsole first. Replace the example IDs with the exact operator
+chosen local source number and current V2 device ID; neither is inferred.
+Review the native root, site, Static and existing guard identity (or its
+absence), device name/type and actual management address roles/IDs, then
+type `REGISTER` to commit. The tool only admits an unused site (empty
+collector identity tables, no previously allocated source ID, empty peer
+Dynamic/Tasks/History stores and empty Raw/Facts/Derived/Archive).
+An existing site missing the guard may create it exactly once with exclusive
+native creation and explicit confirmation under the same verified scope.
+An existing empty guard is exclusively pinned, never replaced. Static
+source, generation 1 and the exact device mapping are committed together
+with SQLite FULL and cold readback; no grant or device operation occurs.
+No existing source set, history, nonempty guard or unknown site is repaired
+or overwritten. The result reports the allocated integer source/generation
+and native guard/Static/site identities for later independent approval.
+This is a minimum first-binding path, not general multi-device source
+administration or multi-computer merge.
