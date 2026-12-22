@@ -20,7 +20,7 @@ export interface DesktopRuntimeConfig {
   integerTest?: { siteId: string; launchId: string }
 }
 
-export type V2NativeCollectionOperation = 'fit-ap' | 'switch-lldp'
+export type V2NativeCollectionOperation = 'fit-ap' | 'switch-lldp' | 'ac-fit-ap-resources'
 
 export interface V2NativeCollectionScope {
   readonly operation: V2NativeCollectionOperation
