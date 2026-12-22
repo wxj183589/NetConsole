@@ -483,3 +483,42 @@ def test_product_provider_refuses_conflicting_switch_live_static(protected_switc
     approved, scope = host_provider.bind(f.selection, f.receipt, _LAUNCH)
     assert scope == live and approved.switch_lldp_owner is None
     assert not f.proof.exists() and f.raw.read_bytes() == b""
+
+
+def test_current_scope_only_status_never_mints_grant_or_starts_capture(protected_switch):
+    f = protected_switch
+    calls = []
+
+    class Session:
+        host = f.slot.approved_address
+
+        def send_command_timing(self, *_a, **_kw):
+            calls.append("capture")
+            return (_HEADER + _END).decode()
+
+    owner = f.owner(session=Session())
+    path = _PATH + "/collect/status"
+    with TestClient(f.app(None)) as client:
+        assert client.get(path, params=f.params, headers=_HEADERS).json()["collection_available"] is False
+    with TestClient(f.app(owner)) as client:
+        assert client.get(path, params=f.params).status_code == 401
+        assert client.get(path, params=f.params | {"requested_launch_id": "c"*32}, headers=_HEADERS).status_code == 409
+        assert client.get(path, params=f.params | {"address": "127.0.0.1"}, headers=_HEADERS).status_code == 400
+        assert client.get(path, params=f.params | {"device_id": "99"}, headers=_HEADERS).json()["collection_available"] is False
+        status = client.get(path, params=f.params, headers=_HEADERS).json()
+        assert status == {
+            "site_id": f.site.site_id, "launch_id": _LAUNCH, "device_id": f.slot.request.device_id,
+            "address_id": f.slot.request.address_id, "collection_available": True,
+        }
+        assert not calls and not f.proof.exists() and f.raw.read_bytes() == b""
+        # Revocation is reflected without initiating any collection.
+        f.grant_path.write_bytes(product._wire(f.record | {"session_id": 99}))
+        assert client.get(path, params=f.params, headers=_HEADERS).json()["collection_available"] is False
+        f.grant_path.write_bytes(product._wire(f.record))
+        result = client.post(_PATH + "/collect", params=f.params, headers=_HEADERS)
+        assert result.status_code == 200 and result.json()["device_id"] == f.slot.request.device_id
+        assert result.json()["address_id"] == f.slot.request.address_id
+        assert client.get(path, params=f.params, headers=_HEADERS).json()["collection_available"] is False
+    with TestClient(f.app(f.owner(session=Session()))) as client:
+        assert client.get(path, params=f.params, headers=_HEADERS).json()["collection_available"] is False
+    assert calls == ["capture"]

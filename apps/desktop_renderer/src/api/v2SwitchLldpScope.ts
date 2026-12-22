@@ -24,26 +24,79 @@ export interface SwitchLldpPage {
   }[]
 }
 
+export interface SwitchLldpCollectionStatus {
+  site_id: IntegerWireId
+  launch_id: string
+  device_id: IntegerWireId
+  address_id: IntegerWireId
+  collection_available: boolean
+}
+
+type SwitchCollectionIdentity = Omit<SwitchLldpCollectionStatus, 'collection_available'> & {
+  session_id: IntegerWireId
+}
+export type SwitchLldpCollectionResult = SwitchCollectionIdentity & (
+  { status: 'observed'; count: number }
+  | { status: 'raw_only'; count: null; reason: 'cancelled' | 'parse_failed' | 'not_published' }
+)
+
+function exactId(value: unknown): string {
+  if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return String(value)
+  if (typeof value === 'string' && /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n) {
+    return value
+  }
+  throw new Error('交换机 LLDP 整数身份无效')
+}
+
+function scopeParams(scope: SwitchLldpScope): URLSearchParams {
+  if (!/^[a-f0-9]{32}$/.test(scope.launchId)) throw new Error('交换机 LLDP 启动范围无效')
+  return new URLSearchParams({
+    site_id: exactId(scope.siteId), requested_launch_id: scope.launchId,
+    device_id: exactId(scope.deviceId), address_id: exactId(scope.addressId),
+  })
+}
+
+function assertScope(scope: SwitchLldpScope, response: Omit<SwitchLldpCollectionStatus, 'collection_available'>): void {
+  if (!response || exactId(response.site_id) !== exactId(scope.siteId) || response.launch_id !== scope.launchId
+    || exactId(response.device_id) !== exactId(scope.deviceId) || exactId(response.address_id) !== exactId(scope.addressId)) {
+    throw new Error('交换机 LLDP 范围已变化或响应无效')
+  }
+}
+
+export function switchLldpCollectionPath(scope: SwitchLldpScope, status = false): string {
+  return `/api/v2/integer/catalog/switch-lldp/collect${status ? '/status' : ''}?${scopeParams(scope)}`
+}
+
+export function assertSwitchLldpCollectionStatus(scope: SwitchLldpScope, value: SwitchLldpCollectionStatus): void {
+  assertScope(scope, value)
+  if (typeof value.collection_available !== 'boolean') throw new Error('交换机 LLDP 采集授权状态无效')
+}
+
+export function assertSwitchLldpCollectionResult(scope: SwitchLldpScope, value: SwitchLldpCollectionResult): void {
+  assertScope(scope, value)
+  exactId(value.session_id)
+  if (
+    value.status === 'observed'
+      ? !Number.isSafeInteger(value.count) || value.count < 0 || value.count > 1000
+      : value.status !== 'raw_only' || value.count !== null
+        || !['cancelled', 'parse_failed', 'not_published'].includes(value.reason)
+  ) throw new Error('交换机 LLDP 采集结果无效')
+}
+
 const LIMIT = 40
 const CURSOR = /^[a-f0-9]{64}:[1-9][0-9]{0,2}$/
 
 export function switchLldpPath(scope: SwitchLldpScope, cursor?: string): string {
-  const params = new URLSearchParams({
-    site_id: String(scope.siteId),
-    requested_launch_id: scope.launchId,
-    device_id: String(scope.deviceId),
-    address_id: String(scope.addressId),
-    limit: String(LIMIT),
-  })
+  const params = scopeParams(scope)
+  params.set('limit', String(LIMIT))
   if (cursor !== undefined) params.set('cursor', cursor)
   return `/api/v2/integer/catalog/switch-lldp?${params}`
 }
 
 export function assertSwitchLldpPage(scope: SwitchLldpScope, page: SwitchLldpPage, cursor?: string): void {
+  assertScope(scope, page)
   if (
-    String(page.site_id) !== String(scope.siteId) || page.launch_id !== scope.launchId
-    || String(page.device_id) !== String(scope.deviceId) || String(page.address_id) !== String(scope.addressId)
-    || !Array.isArray(page.items) || page.items.length > LIMIT
+    !Array.isArray(page.items) || page.items.length > LIMIT
     || page.items.some(item => !item || typeof item.local_interface !== 'string' || !item.local_interface)
     || (page.next_cursor !== null && (
       typeof page.next_cursor !== 'string' || !CURSOR.test(page.next_cursor) || page.next_cursor === cursor

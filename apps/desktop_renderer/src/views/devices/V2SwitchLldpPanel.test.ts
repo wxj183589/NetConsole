@@ -1,10 +1,10 @@
 // @vitest-environment happy-dom
 
 import { flushPromises, mount } from '@vue/test-utils'
-import { afterEach, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { SwitchLldpPage } from '../../api/v2SwitchLldpScope'
 
-const mocks = vi.hoisted(() => ({ getSwitchLldpPage: vi.fn() }))
+const mocks = vi.hoisted(() => ({ getSwitchLldpPage: vi.fn(), getSwitchLldpCollectionStatus: vi.fn(), collectSwitchLldp: vi.fn() }))
 vi.mock('../../api/v2SwitchLldp', () => mocks)
 import Panel from './V2SwitchLldpPanel.vue'
 
@@ -18,7 +18,15 @@ const absent: SwitchLldpPage = {
 }
 const observed: SwitchLldpPage = { ...absent, status: 'observed', observed_at_ns: '900719925474099301' }
 
-afterEach(() => mocks.getSwitchLldpPage.mockReset())
+const availability = (collection_available: boolean) => ({
+  site_id: props.siteId, launch_id: props.launchId, device_id: 9, address_id: 12, collection_available,
+})
+beforeEach(() => mocks.getSwitchLldpCollectionStatus.mockResolvedValue(availability(false)))
+afterEach(() => {
+  mocks.getSwitchLldpPage.mockReset()
+  mocks.getSwitchLldpCollectionStatus.mockReset()
+  mocks.collectSwitchLldp.mockReset()
+})
 
 it('distinguishes absent, observed zero with exact time, and unavailable', async () => {
   mocks.getSwitchLldpPage.mockResolvedValueOnce(absent)
@@ -59,5 +67,86 @@ it('uses the exact cursor and aborts on device scope change', async () => {
   resolve(observed)
   await flushPromises()
   expect(wrapper.text()).not.toContain('0 个邻居')
+  wrapper.unmount()
+})
+
+it('offers one explicit POST only for exact available scope, then refreshes true zero observation', async () => {
+  mocks.getSwitchLldpCollectionStatus.mockResolvedValueOnce(availability(true))
+  mocks.getSwitchLldpPage.mockResolvedValueOnce(absent).mockResolvedValueOnce(observed)
+  mocks.collectSwitchLldp.mockResolvedValueOnce({
+    site_id: props.siteId, launch_id: props.launchId, device_id: 9, address_id: 12,
+    session_id: '9007199254740994', status: 'observed', count: 0,
+  })
+  const wrapper = mount(Panel, { props })
+  await wrapper.get('select').setValue('12')
+  await flushPromises()
+  expect(mocks.collectSwitchLldp).not.toHaveBeenCalled()
+  await wrapper.findAll('button').find(button => button.text() === '采集一次 LLDP')!.trigger('click')
+  await flushPromises()
+  expect(mocks.collectSwitchLldp).toHaveBeenCalledTimes(1)
+  expect(mocks.collectSwitchLldp.mock.calls[0][0]).toEqual({
+    siteId: props.siteId, launchId: props.launchId, deviceId: 9, addressId: '12',
+  })
+  expect(wrapper.text()).toContain('本次采集已发布：0 个邻居')
+  expect(wrapper.text()).toContain('已验证：0 个邻居')
+  expect(wrapper.findAll('button').some(button => button.text() === '采集一次 LLDP')).toBe(false)
+  wrapper.unmount()
+})
+
+it('distinguishes Raw retained parse failure from a previous valid observation', async () => {
+  mocks.getSwitchLldpCollectionStatus.mockResolvedValueOnce(availability(true))
+  mocks.getSwitchLldpPage.mockResolvedValue(observed)
+  mocks.collectSwitchLldp.mockResolvedValueOnce({
+    site_id: props.siteId, launch_id: props.launchId, device_id: 9, address_id: 12,
+    session_id: 20, status: 'raw_only', count: null, reason: 'parse_failed',
+  })
+  const wrapper = mount(Panel, { props })
+  await wrapper.get('select').setValue('12')
+  await flushPromises()
+  await wrapper.findAll('button').find(button => button.text() === '采集一次 LLDP')!.trigger('click')
+  await flushPromises()
+  expect(wrapper.get('[role=alert]').text()).toContain('原始数据已保存')
+  expect(wrapper.get('[role=alert]').text()).toContain('解析失败')
+  expect(wrapper.get('[role=alert]').text()).toContain('不代表本次采集结果')
+  expect(wrapper.text()).not.toContain('本次采集已发布')
+  expect(wrapper.text()).toContain('已验证：0 个邻居')
+  wrapper.unmount()
+})
+
+it('does not turn an unavailable result into approval or retry a failed POST', async () => {
+  mocks.getSwitchLldpCollectionStatus.mockRejectedValueOnce(new Error('unavailable'))
+    .mockResolvedValueOnce(availability(true))
+  mocks.getSwitchLldpPage.mockResolvedValue(absent)
+  mocks.collectSwitchLldp.mockRejectedValueOnce(new Error('unconfirmed'))
+  const wrapper = mount(Panel, { props })
+  await wrapper.get('select').setValue('12')
+  await flushPromises()
+  expect(wrapper.findAll('button').some(button => button.text() === '采集一次 LLDP')).toBe(false)
+  await wrapper.findAll('button').find(button => button.text() === '刷新')!.trigger('click')
+  await flushPromises()
+  await wrapper.findAll('button').find(button => button.text() === '采集一次 LLDP')!.trigger('click')
+  await flushPromises()
+  expect(wrapper.get('[role=alert]').text()).toContain('结果未确认')
+  expect(mocks.collectSwitchLldp).toHaveBeenCalledTimes(1)
+  expect(wrapper.findAll('button').some(button => button.text() === '采集一次 LLDP')).toBe(false)
+  wrapper.unmount()
+})
+
+it('detaches an in-flight collection from a later site/launch and ignores late result', async () => {
+  mocks.getSwitchLldpCollectionStatus.mockResolvedValueOnce(availability(true))
+  mocks.getSwitchLldpPage.mockResolvedValue(absent)
+  let resolve!: (value: unknown) => void
+  mocks.collectSwitchLldp.mockReturnValueOnce(new Promise(done => { resolve = done }))
+  const wrapper = mount(Panel, { props })
+  await wrapper.get('select').setValue('12')
+  await flushPromises()
+  await wrapper.findAll('button').find(button => button.text() === '采集一次 LLDP')!.trigger('click')
+  const signal = mocks.collectSwitchLldp.mock.calls[0][1]
+  await wrapper.setProps({ launchId: 'b'.repeat(32), siteId: '9007199254740995' })
+  expect(signal.aborted).toBe(true)
+  resolve({ status: 'observed', count: 1 })
+  await flushPromises()
+  expect(wrapper.text()).not.toContain('本次采集已发布')
+  expect(mocks.getSwitchLldpPage).toHaveBeenCalledTimes(1)
   wrapper.unmount()
 })
