@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 from contextlib import ExitStack, closing
+from dataclasses import asdict
 import json
 import re
 import sqlite3
@@ -432,7 +433,7 @@ def serve_from_parent(
                 if host_approval.catalog_write_owner is not None:
                     owner_kwargs["catalog_write_owner"] = host_approval.catalog_write_owner
             app = held.enter_context(app_owner(enrollment, **owner_kwargs))
-            export_destination = import_approval = None
+            export_destination = import_approval = import_preview = None
             if is_fixed:
                 from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
 
@@ -464,8 +465,10 @@ def serve_from_parent(
                 try:
                     approved_import = read_static_catalog_import_approval(operator, receipt)
                     if str(approved_import.target_site_id) not in site_choices:
+                        verified = approved_import.preview(receipt.root)
+                        import_preview = asdict(verified) | {"site_id": str(verified.site_id)}
                         import_approval = approved_import
-                except (OSError, ValueError):
+                except (OSError, ValueError, RuntimeError, TypeError):
                     # No independent approval does not affect read-only operation.
                     pass
             listener = held.enter_context(closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)))
@@ -568,7 +571,8 @@ def serve_from_parent(
             ), **(
                 {"trackside_ap_export": True} if can_export_trackside_ap else {}
             ), **(
-                {"import_site_id": str(import_approval.target_site_id)} if import_approval is not None else {}
+                {"import_site_id": str(import_approval.target_site_id), "import_preview": import_preview}
+                if import_approval is not None and import_preview is not None else {}
             ), **({"copy_reader_scope": copy_reader_scope} if copy_reader_scope is not None else {}),
                 **({"stopped_site_copy_target": copy_action.target} if copy_action is not None else {}),
                 **({"fit_ap_credential_scope": prompt_credential.scope} if prompt_credential is not None else {}),

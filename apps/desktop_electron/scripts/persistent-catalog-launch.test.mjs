@@ -302,6 +302,10 @@ let credentialAccepted = false
 let dispatchId
 let collected = false
 let apExported = false
+let imported = false
+const importPreview = {site_id:'2',display_name:'Synthetic new site',filename:'Static.json',snapshot_schema:4,
+  snapshot_sha256:'a'.repeat(64),has_syslog_settings:true,organizations:1,devices:3,management_addresses:3,
+  ports:1,fit_ap_ac:1,rail_segments:1,fit_ap_segments:1,vehicles:0}
 const emit = event => process.stdout.write(JSON.stringify(event) + '\\n')
 const input = createInterface({input: process.stdin})
 let first
@@ -346,7 +350,8 @@ input.on('line', line => {
       res.end(JSON.stringify({model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',site_id:siteId,launch_id:effective}))
     })
     server.listen(0, '127.0.0.1', () => emit({event:'listening',port:server.address().port,site_id:siteId,
-      site_choices:[siteId],requested_launch_id:first.launch_id,launch_id:effective,export_directory:process.cwd(),trackside_ap_export:true,stopped_site_copy_target:process.cwd(),fit_ap_credential_scope:scope,switch_lldp_credential_scope:switchScope}))
+      site_choices:[siteId],requested_launch_id:first.launch_id,launch_id:effective,export_directory:process.cwd(),trackside_ap_export:true,stopped_site_copy_target:process.cwd(),fit_ap_credential_scope:scope,switch_lldp_credential_scope:switchScope,
+      import_site_id:importPreview.site_id,import_preview:importPreview}))
   } else if (value.command === 'export-static') {
     emit({event:'static-export',request_id:value.request_id,status:value.launch_id === effective && value.site_id === siteId ? 'saved' : 'failed'})
   } else if (value.command === 'export-trackside-ap') {
@@ -355,6 +360,12 @@ input.on('line', line => {
       && Object.keys(value).sort().join(',') === 'command,filename,launch_id,request_id,site_id'
     emit({event:'trackside-ap-export', request_id:value.request_id, status:valid ? (apExported ? 'exists' : 'saved') : 'failed'})
     if (valid) apExported = true
+  } else if (value.command === 'import-static') {
+    const valid = value.launch_id === effective && value.site_id === siteId
+      && /^[0-9a-f]{32}$/.test(value.request_id)
+      && Object.keys(value).sort().join(',') === 'command,launch_id,request_id,site_id'
+    emit({event:'static-import',request_id:value.request_id,status:valid ? (imported ? 'exists' : 'imported') : 'failed'})
+    if (valid) imported = true
   } else if (value.command === 'provide-fit-ap-credential') {
     credentialAccepted = !credentialAccepted && JSON.stringify(value.scope) === JSON.stringify(scope)
       && value.username === 'fixture' && value.password === 'synthetic-secret' && value.port === 22
@@ -395,6 +406,13 @@ input.on('line', line => {
     const statuses = []
     const unsubscribe = owned.onBackendStatusChanged(value => statuses.push(value))
     assert.equal(await owned.exportStaticSnapshot('synthetic.json'), 'saved')
+    assert.equal(owned.importSiteId, '2')
+    assert.equal(owned.importPreview.display_name, 'Synthetic new site')
+    assert.equal(owned.importPreview.devices, 3)
+    assert.equal(owned.importPreview.snapshot_sha256, 'a'.repeat(64))
+    assert.ok(Object.isFrozen(owned.importPreview))
+    assert.equal(await owned.importStaticSnapshot(), 'imported')
+    assert.equal(await owned.importStaticSnapshot(), 'exists')
     assert.equal(await owned.exportTracksideApWorkbook('../outside.xlsx'), 'failed')
     assert.equal(await owned.exportTracksideApWorkbook('CON.xlsx'), 'failed')
     assert.equal(await owned.exportTracksideApWorkbook('Trackside.xlsx'), 'saved')

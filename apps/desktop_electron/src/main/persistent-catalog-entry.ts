@@ -205,7 +205,7 @@ async function presentPersistentCatalog(
       },
     })
   }
-  if (owned.importSiteId && owned.importStaticSnapshot) {
+  if (owned.importSiteId && owned.importPreview && owned.importStaticSnapshot) {
     fileMenu.push({
       label: '首次导入基础资料快照',
       click: () => {
@@ -213,10 +213,14 @@ async function presentPersistentCatalog(
         fileActionPending = (async () => {
           const result = await runStaticCatalogImport({
             owned, isCurrent,
-            confirm: async siteId => (await dialog.showMessageBox(window, {
+            confirm: async preview => (await dialog.showMessageBox(window, {
               type: 'question', title: '首次导入基础资料快照',
-              message: `将已批准的基础资料快照导入新局点 ${siteId}？`,
-              detail: '不会覆盖任何现有局点，不会自动启用或切换到新局点。',
+              message: `将已核验快照导入新局点 ${preview.display_name}？`,
+              detail: `文件：${preview.filename}（V2 格式 ${preview.snapshot_schema}）\n`
+                + `组织 ${preview.organizations} · 设备 ${preview.devices} · 管理地址 ${preview.management_addresses} · 端口 ${preview.ports}\n`
+                + `AC/FIT-AP 关联 ${preview.fit_ap_ac} · 区间 ${preview.rail_segments} · AP 区间关联 ${preview.fit_ap_segments} · 车辆 ${preview.vehicles}\n`
+                + `Syslog 配置：${preview.has_syslog_settings ? '包含' : '不包含'}\nSHA-256：${preview.snapshot_sha256}\n`
+                + '不会覆盖任何现有局点，不会自动启用或切换到新局点。',
               buttons: ['取消', '导入'], defaultId: 0, cancelId: 0, noLink: true,
             })).response === 1,
           }).catch(() => 'failed' as const)
@@ -232,6 +236,8 @@ async function presentPersistentCatalog(
         })().catch(() => undefined).finally(() => { fileActionPending = undefined })
       },
     })
+  } else if (surface === 'product' && !owned.copyReadonly) {
+    fileMenu.push({ label: '首次导入基础资料快照（尚未核验）', enabled: false })
   }
   if (surface === 'product' && owned.stoppedSiteCopyTarget && owned.copyStoppedSite) {
     const copyStoppedSite = owned.copyStoppedSite
@@ -323,9 +329,7 @@ async function presentPersistentCatalog(
       catalogCollectorSourcePreparationMenu(showPreparationNotice, app.isPackaged),
       catalogSyslogPreparationMenu(showPreparationNotice, app.isPackaged),
     )
-    if (owned.importSiteId && owned.importStaticSnapshot) {
-      menu.push(catalogStaticImportPreparationMenu(showPreparationNotice, app.isPackaged))
-    }
+    menu.push(catalogStaticImportPreparationMenu(showPreparationNotice, app.isPackaged))
   }
   const nativeCollectors = surface === 'product' ? [
     { scope: owned.fitApCredentialScope, provide: owned.provideFitApCredential, collect: owned.collectFitApOptical,

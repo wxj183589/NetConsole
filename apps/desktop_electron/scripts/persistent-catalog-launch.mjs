@@ -3,6 +3,7 @@ import { randomBytes } from 'node:crypto'
 import { dirname, isAbsolute } from 'node:path'
 import { isIP } from 'node:net'
 import { setTimeout as pause } from 'node:timers/promises'
+import { validateStaticImportPreview } from './persistent-catalog-import-action.mjs'
 
 const flag = '--v2-persistent-catalog'
 const productFlag = '--v2-product'
@@ -291,6 +292,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   let tracksideApExport = false
   let stoppedSiteCopyTarget
   let importSiteId
+  let importPreview
   let fitApCredentialScope
   let switchCredentialScope
   let siteId = fixedSelection ? undefined : validated.siteId
@@ -384,7 +386,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   }
   const exportStaticSnapshot = filename => exportDirectory && typeof filename === 'string' && filename.length <= 101
     ? runAction('export-static', 'static-export', { filename }, 10000) : Promise.resolve('failed')
-  const importStaticSnapshot = () => importSiteId ? runAction('import-static', 'static-import', {}, 30000) : Promise.resolve('failed')
+  const importStaticSnapshot = () => importSiteId && importPreview ? runAction('import-static', 'static-import', {}, 30000) : Promise.resolve('failed')
   const exportTracksideApWorkbook = filename => tracksideApExport && exportDirectory && typeof filename === 'string'
     && /^[A-Za-z0-9_-][A-Za-z0-9_ -]{0,95}\.xlsx$/.test(filename)
     && !/^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])\.xlsx$/i.test(filename)
@@ -458,7 +460,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             if (msg.stopped_copy_readonly !== true || msg.launch_id !== requestedLaunchId
                 || msg.copy_reader_scope !== undefined || msg.export_directory !== undefined
                 || msg.trackside_ap_export !== undefined || msg.stopped_site_copy_target !== undefined
-                || msg.import_site_id !== undefined || msg.fit_ap_credential_scope !== undefined
+                || msg.import_site_id !== undefined || msg.import_preview !== undefined || msg.fit_ap_credential_scope !== undefined
                 || msg.switch_lldp_credential_scope !== undefined) throw new Error('Invalid isolated copy reader surface')
           } else if (msg.stopped_copy_readonly !== undefined) {
             throw new Error('Unexpected stopped-copy selection')
@@ -511,10 +513,11 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               if (surface !== 'product') throw new Error('Unexpected switch credential scope')
               switchCredentialScope = validateFitApCredentialScope(msg.switch_lldp_credential_scope, siteId, launchId, 'switch-lldp')
             }
-            if (msg.import_site_id !== undefined) {
+            if (msg.import_site_id !== undefined || msg.import_preview !== undefined) {
               if (!canonicalSite(msg.import_site_id) || choices.includes(msg.import_site_id)) {
                 throw new Error('Invalid approved Static import target')
               }
+              importPreview = validateStaticImportPreview(msg.import_preview, msg.import_site_id)
               importSiteId = msg.import_site_id
             }
           }
@@ -578,7 +581,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             ...(exportDirectory ? { exportDirectory, exportStaticSnapshot } : {}),
             ...(tracksideApExport ? { exportTracksideApWorkbook } : {}),
             ...(stoppedSiteCopyTarget ? { stoppedSiteCopyTarget, copyStoppedSite } : {}),
-            ...(importSiteId ? { importSiteId, importStaticSnapshot } : {}),
+            ...(importSiteId && importPreview ? { importSiteId, importPreview, importStaticSnapshot } : {}),
             ...(fitApCredentialScope ? { fitApCredentialScope, provideFitApCredential: fitApActions.provide,
               collectFitApOptical: fitApActions.collect } : {}),
             ...(switchCredentialScope ? { switchCredentialScope, provideSwitchCredential: switchActions.provide,

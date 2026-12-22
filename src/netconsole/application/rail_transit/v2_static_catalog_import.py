@@ -46,6 +46,7 @@ class StaticCatalogImportPreview:
     fit_ap_segments: int
     vehicles: int
     has_syslog_settings: bool
+    snapshot_sha256: str
 
 
 def _read_approved_snapshot(
@@ -100,7 +101,7 @@ def preview_approved_static_snapshot(
     filename: str,
 ) -> StaticCatalogImportPreview:
     """Read only approved inbox; no DATA access, enrollment, or import side effects."""
-    _, snapshot = _read_approved_snapshot(
+    raw, snapshot = _read_approved_snapshot(
         data_root, approval, inbox=inbox, inbox_volume_id=inbox_volume_id,
         inbox_file_id=inbox_file_id, filename=filename,
     )
@@ -113,7 +114,7 @@ def preview_approved_static_snapshot(
         snapshot.site_id, safe_name, filename, 4 if "syslog_settings" in records else 3,
         *(len(records[key]) for key in ("organizations", "devices", "management_addresses", "ports",
                                        "fit_ap_ac", "rail_segments", "fit_ap_segments", "vehicles")),
-        bool(records.get("syslog_settings")),
+        bool(records.get("syslog_settings")), sha256(raw).hexdigest(),
     )
 
 
