@@ -1,6 +1,6 @@
 """Product History authorization and paging over persisted synthetic Tasks/Facts after restart."""
 
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import json
 import os
 from pathlib import Path
@@ -14,21 +14,24 @@ from netconsole.backend import v2_persistent_catalog as catalog
 from netconsole.backend import v2_product_host_approval as owner
 from netconsole.backend import v2_product_quick_ping_completion as witness_owner
 from netconsole.backend import v2_product_quick_ping_history_approve as issuer
+from netconsole.core.v2_integer_identity import encode_id
 from netconsole.storage import v2_host_operator_approval as storage
 from netconsole.storage.v2_catalog_operator_receipt import (
-    ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation,
+    ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation, read_fixed_catalog_selection,
 )
+from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
 from test_v2_persistent_collector_lease import (
     _completed_history_approval, _snapshot,
     enrolled as enrolled, facts_trial as facts_trial, quick_ping as quick_ping,
 )
+from test_v2_product_quick_ping_native_control import _acl, _record, control_temp as control_temp
 
 
 def _payload(record):
     return json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
 
 
-def test_product_reopen_pages_only_approved_unchanged_committed_history(facts_trial, tmp_path, monkeypatch):
+def _exercise_history_reopen(facts_trial, tmp_path, monkeypatch, *, native_control=None):
     facts, execution, _tasks, history, _paths, proof = facts_trial
     prior = execution.launch_id
     completion = facts.publish_verified_quick_ping_completion(
@@ -41,13 +44,43 @@ def test_product_reopen_pages_only_approved_unchanged_committed_history(facts_tr
         enrollment.root, volume, enrollment.approved_root_file_id, enrollment.site_id, 3,
         enrollment.approved_snapshot_sha256, enrollment.approved_ready_marker_sha256,
     )
-    # The emulated ACL driver maps logical operator authority to synthetic
-    # backing bytes. All physical test writes remain within pytest DATA.
-    control = Path.cwd() / "NetConsole-V2-Operator" / "catalog-control"
-    backing = tmp_path / "synthetic-control-bytes"
-    backing.mkdir()
-    location = TrustedCatalogReceiptLocation(control, volume, "8" * 32)
-    selection = ApprovedCatalogSelection(location, enrollment.site_id)
+    if native_control is None:
+        # The emulated ACL driver maps logical authority to backing bytes.
+        control = Path.cwd() / "NetConsole-V2-Operator" / "catalog-control"
+        backing = tmp_path / "synthetic-control-bytes"
+        backing.mkdir()
+        location = TrustedCatalogReceiptLocation(control, volume, "8" * 32)
+        selection = ApprovedCatalogSelection(location, enrollment.site_id)
+    else:
+        operator = native_control / "NetConsole-V2-Operator"
+        operator.mkdir()
+        _acl(operator)
+        control = backing = operator / "catalog-control"
+        control.mkdir()
+        _acl(control)
+        with pin_operator_private_windows_profile(control) as pinned_profile:
+            location = TrustedCatalogReceiptLocation(control, pinned_profile.volume_id, pinned_profile.file_id)
+        _record(
+            operator / "catalog-selection.json", kind="netconsole-v2-catalog-selection", schema=1,
+            site_id=encode_id(enrollment.site_id), volume_id=location.volume_id, file_id=location.file_id,
+        )
+        selection = read_fixed_catalog_selection(operator)
+        assert selection.location == location and selection.site_id == enrollment.site_id
+
+    witness_path = backing / issuer._WITNESS
+    grant_path = backing / issuer._HISTORY_FILENAME
+    witness_path.touch(exist_ok=False)
+    grant_path.touch(exist_ok=False)
+    if native_control is None:
+        witness_id, destination_id = "9" * 32, "7" * 32
+    else:
+        with pin_operator_private_windows_profile(control) as pinned_profile, ExitStack() as held:
+            witness_id, destination_id = (
+                bytes(pinned_profile.api.open_checked(
+                    path, held, directory=False, read_control=True, snapshot_reader=True,
+                )[1].file_id).hex()
+                for path in (witness_path, grant_path)
+            )
     witness = dict(
         kind=issuer._WITNESS_KIND, schema=1, site_id=str(enrollment.site_id),
         root_volume_id=volume, root_file_id=receipt.root_file_id, ready_marker_sha256=receipt.ready_marker_sha256,
@@ -58,7 +91,6 @@ def test_product_reopen_pages_only_approved_unchanged_committed_history(facts_tr
         session_id=admitted.session_id, prior_launch_id=completion.launch_id, expected_facts_sha256=completion.facts_sha256,
     )
     assert issuer._decode_completed_quick_ping_approval(receipt, witness) == exact
-    destination_id = "7" * 32
     clock = 1_234_567
     intent = {**witness, "kind": issuer._INTENT_KIND, "destination_file_id": destination_id,
               "issued_at_unix": clock - 10, "expires_at_unix": clock + 100}
@@ -66,15 +98,9 @@ def test_product_reopen_pages_only_approved_unchanged_committed_history(facts_tr
     # The real Host witness writer takes the committed completion, and the
     # separate actual issuer validates it before producing the read grant.
     (backing / issuer._INTENT).write_bytes(_payload(intent))
-    witness_id = "9" * 32
     capture = {key: value for key, value in witness.items() if key != "expected_facts_sha256"}
     capture.update(kind=witness_owner._INTENT_KIND, destination_file_id=witness_id)
     (backing / witness_owner._INTENT_FILENAME).write_bytes(_payload(capture))
-    witness_path = backing / issuer._WITNESS
-    grant_path = backing / issuer._HISTORY_FILENAME
-    witness_path.touch()
-    grant_path.touch()
-
     positions = {}
 
     def read_snapshot(handle, length):
@@ -119,12 +145,17 @@ def test_product_reopen_pages_only_approved_unchanged_committed_history(facts_tr
             os.fsync(output.fileno())
             positions[handle] = output.tell()
 
-    monkeypatch.setattr(storage, "_protected_profile", protected)
+    if native_control is None:
+        monkeypatch.setattr(storage, "_protected_profile", protected)
+        monkeypatch.setattr(issuer, "read_fixed_catalog_selection", lambda _profile: selection)
+        monkeypatch.setattr(issuer, "_write_marker_handle", flush)
+        monkeypatch.setattr(witness_owner, "_write_marker_handle", flush)
+
+    # Test DATA remains under pytest, never admitted as product operational
+    # DATA. Only that enrollment receipt/lease and DATA handles are adapted.
+    # CONTROL ACLs, writer, rewind, readback, and grant reads stay native.
     monkeypatch.setattr(catalog, "open_pinned_catalog_scope", pinned)
-    monkeypatch.setattr(issuer, "read_fixed_catalog_selection", lambda _profile: selection)
     monkeypatch.setattr(issuer, "read_approved_catalog_receipt", lambda *_args, **_kwargs: receipt)
-    monkeypatch.setattr(issuer, "_write_marker_handle", flush)
-    monkeypatch.setattr(witness_owner, "_write_marker_handle", flush)
     assert witness_owner.persist_product_quick_ping_completion(
         selection, receipt, execution, completion, static_file_id=exact.static_file_id,
     )
@@ -150,7 +181,17 @@ def test_product_reopen_pages_only_approved_unchanged_committed_history(facts_tr
         with TestClient(app) as client:
             assert client.get(url, headers=headers, params=params(launch_before_grant)).status_code == 403
 
-    assert issuer.approve_fixed_product_quick_ping_history(control.parent, confirm=lambda selected: selected == exact) == exact
+    if native_control is not None:
+        _acl(witness_path, shared=True)
+        with pytest.raises(ValueError, match="unrelated identity"):
+            issuer.approve_fixed_product_quick_ping_history(control.parent, confirm=lambda _selected: pytest.fail(
+                "untrusted CONTROL witness reached operator confirmation",
+            ))
+        assert grant_path.read_bytes() == b""
+        _acl(witness_path)
+    assert issuer.approve_fixed_product_quick_ping_history(
+        control.parent, confirm=lambda selected: selected == exact,
+    ) == exact
     assert _snapshot(enrollment.root) == before
     # Simulated restart: new provider, session-bound Catalog, and storage pins.
     restarted = "c" * 32
@@ -184,3 +225,14 @@ def test_product_reopen_pages_only_approved_unchanged_committed_history(facts_tr
         with closing(sqlite3.connect(history)) as db, db:
             db.execute("UPDATE quick_ping_facts SET rtt_ms=55 WHERE probe_sequence=2")
         assert client.get(url, headers=headers, params=params(restarted)).status_code == 503
+        grant_path.unlink()
+        assert client.get(url, headers=headers, params=params(restarted)).status_code == 403
+
+
+def test_product_reopen_pages_only_approved_unchanged_committed_history(facts_trial, tmp_path, monkeypatch):
+    _exercise_history_reopen(facts_trial, tmp_path, monkeypatch)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires native Windows NTFS CONTROL")
+def test_native_control_witness_grant_and_product_history_reopen(facts_trial, tmp_path, monkeypatch, control_temp):
+    _exercise_history_reopen(facts_trial, tmp_path, monkeypatch, native_control=control_temp)
