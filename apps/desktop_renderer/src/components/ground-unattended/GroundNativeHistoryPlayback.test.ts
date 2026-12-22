@@ -33,8 +33,9 @@ const select = defineComponent({ name: 'ElSelect', props: ['modelValue'], emits:
 const input = defineComponent({ name: 'ElInput', props: ['modelValue'], emits: ['update:modelValue'], setup() { return () => h('div') } })
 const picker = defineComponent({ name: 'ElDatePicker', props: ['modelValue'], emits: ['update:modelValue'], setup() { return () => h('div') } })
 const button = defineComponent({ props: { disabled: Boolean }, emits: ['click'], setup(props, { emit, slots }) { return () => h('button', { disabled: props.disabled, onClick: () => emit('click') }, slots.default?.()) } })
+const alert = defineComponent({ name:'ElAlert', props:['title'], setup(props) { return () => h('div', {role:'alert'}, props.title) } })
 function open() {
-  return mount(GroundNativeHistoryPlayback, { global: { stubs: { ElSelect: select, ElOption: true, ElDatePicker: picker, ElInput: input, ElButton: button, ElAlert: true, ElTable: true, ElTableColumn: true } } })
+  return mount(GroundNativeHistoryPlayback, { global: { stubs: { ElSelect: select, ElOption: true, ElDatePicker: picker, ElInput: input, ElButton: button, ElAlert: alert, ElTable: true, ElTableColumn: true } } })
 }
 beforeEach(() => {
   activeSiteContext.value = { siteId: binding.siteId, displayName: '站点', revision: binding.launchId }
@@ -268,5 +269,59 @@ it('never displays late neighboring records after selected site changes', async 
   expect(signal.aborted).toBe(true)
   resolve({items:[row],has_more:false,next_cursor:null}); await flushPromises()
   expect(wrapper.text()).not.toContain('同地址相邻采样')
+  wrapper.unmount()
+})
+
+it('uses separately approved Syslog only for same saved address and bounded actual neighboring receive time', async () => {
+  const approved = { ...binding, kind: 'QUICK_PING', deviceId: '17', addressId: '13', role: 'BACKUP', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
+  mocks.scope.mockResolvedValue(approved)
+  mocks.liveSyslog.mockResolvedValueOnce({items:[],has_more:false,next_cursor:null,evidence:'INDEPENDENTLY_VERIFIED_CLOSED_SEGMENT'})
+  const wrapper = open(); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '查询回放')!.trigger('click'); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '附近日志')!.trigger('click'); await flushPromises()
+  expect(mocks.liveSyslog).toHaveBeenCalledWith({...binding,kind:'SYSLOG',deviceId:'17',addressId:'13',from:approved.from,before:'2026-12-21T00:00:05.123Z'}, expect.anything())
+  expect(mocks.syslog).not.toHaveBeenCalled()
+  expect(wrapper.text()).toContain('一个已关段')
+  expect(wrapper.text()).toContain('不包含历史地址角色')
+  expect(wrapper.text()).toContain('无匹配不代表其他时间或段没有事件')
+  await wrapper.findAll('button').find(item => item.text() === '关闭附近日志')!.trigger('click'); await flushPromises()
+  expect(wrapper.text()).not.toContain('同地址附近 Syslog')
+  wrapper.unmount()
+})
+
+it('displays a missing independent Syslog approval as unavailable, then rejects late results after switch', async () => {
+  const approved = { ...binding, kind: 'QUICK_PING', deviceId: '17', addressId: '13', role: 'BACKUP', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
+  mocks.scope.mockResolvedValue(approved)
+  let resolve!: (result: unknown) => void
+  mocks.liveSyslog.mockRejectedValueOnce(new Error('no independent approval')).mockImplementationOnce(() => new Promise(done => {resolve=done}))
+  const wrapper = open(); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '查询回放')!.trigger('click'); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '附近日志')!.trigger('click'); await flushPromises()
+  expect(wrapper.text()).toContain('不能据此判断有无日志')
+  await wrapper.findAll('button').find(item => item.text() === '附近日志')!.trigger('click'); await flushPromises()
+  const signal = mocks.liveSyslog.mock.calls[1]?.[1] as AbortSignal
+  siteContextState.value = 'switching'; await flushPromises()
+  expect(signal.aborted).toBe(true)
+  resolve({items:[],has_more:false,next_cursor:null,evidence:'INDEPENDENTLY_VERIFIED_CLOSED_SEGMENT'}); await flushPromises()
+  expect(wrapper.text()).not.toContain('同地址附近 Syslog')
+  wrapper.unmount()
+})
+
+it('paginates nearby copied Syslog using the exact saved cursor without falling back to the live endpoint', async () => {
+  mocks.ready.mockResolvedValue({ ...wire, status:'ready',profile:'persistent-readonly',model:'netconsole-v2-integer',schema_version:1,stopped_copy_readonly:true })
+  const cursor = {received_ns:'1797811200123000000',session_id:8,raw_stream_id:1,sequence:2}
+  mocks.syslog.mockResolvedValueOnce({items:[],has_more:true,next_cursor:cursor,evidence:'MANIFEST_BOUND_COMMITTED_FACTS'})
+    .mockResolvedValueOnce({items:[],has_more:false,next_cursor:null,evidence:'MANIFEST_BOUND_COMMITTED_FACTS'})
+  const wrapper = open(); await flushPromises()
+  wrapper.findAllComponents({ name:'ElSelect' })[1]!.vm.$emit('update:modelValue','17'); await flushPromises()
+  wrapper.findAllComponents({ name:'ElSelect' })[2]!.vm.$emit('update:modelValue','13')
+  wrapper.findComponent({ name:'ElDatePicker' }).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '查询回放')!.trigger('click'); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '附近日志')!.trigger('click'); await flushPromises()
+  expect(wrapper.text()).toContain('整站副本已验证清单内已提交')
+  await wrapper.findAll('button').find(item => item.text() === '附近日志下一页')!.trigger('click'); await flushPromises()
+  expect(mocks.syslog.mock.calls[1]?.[1]).toMatchObject({after:cursor,limit:32})
+  expect(mocks.liveSyslog).not.toHaveBeenCalled()
+  expect(wrapper.text()).toContain('附近日志第 2 页')
   wrapper.unmount()
 })

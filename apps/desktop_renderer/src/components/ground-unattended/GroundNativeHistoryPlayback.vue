@@ -15,7 +15,7 @@ import { historyPageClipboard } from './nativeHistoryPageClipboard'
 import QuickPingChart from './QuickPingChart.vue'
 import { completeQuickPingProbeChart, singleHeartbeatProbeChart } from './nativeHistoryProbePoints'
 import { MAX_HISTORY_REVIEW_ROWS, reviewHistoryRange, type HistoryReviewResult } from './nativeHistoryRangeReview'
-import { nearbyHistoryDisplay, nearbyHistorySelection } from './nativeHistoryNeighbors'
+import { nearbyHistoryDisplay, nearbyHistorySelection, nearbySyslogSelection, nearbySyslogDelta } from './nativeHistoryNeighbors'
 
 type Scope = { siteId: string; launchId: string }
 const scope = ref<Scope>()
@@ -55,6 +55,15 @@ const neighborError = ref('')
 const neighborCursors = ref<(HistoryCursor | undefined)[]>([undefined])
 const neighborPageNumber = ref(0)
 let neighborRequest: AbortController | undefined
+const nearbyLogAnchor = ref<HistoryIndexItem>()
+const nearbyLogScope = ref<SyslogReplaySelection>()
+const nearbyLogPage = ref<CopySyslogPage | LiveSyslogReplayPage>()
+const nearbyLogLoading = ref(false)
+const nearbyLogError = ref('')
+const nearbyLogCursors = ref<(CopySyslogCursor | undefined)[]>([undefined])
+const nearbyLogPageNumber = ref(0)
+let nearbyLogRequest: AbortController | undefined
+
 
 const facts = ref<IntegerQuickPingFact[]>([])
 const historicalAddress = ref<string | null>(null)
@@ -102,13 +111,18 @@ function clearFacts() {
   factRequest?.abort(); factRequest = undefined; facts.value = []; heartbeatFact.value = undefined; historicalAddress.value = null; factEvidence.value = 'independent'
   factError.value = ''; factLoading.value = false
 }
+function clearNearbyLogs() {
+  nearbyLogRequest?.abort(); nearbyLogRequest = undefined
+  nearbyLogAnchor.value = undefined; nearbyLogScope.value = undefined; nearbyLogPage.value = undefined; nearbyLogLoading.value = false; nearbyLogError.value = ''
+  nearbyLogCursors.value = [undefined]; nearbyLogPageNumber.value = 0
+}
 function clearNeighbors() {
   neighborRequest?.abort(); neighborRequest = undefined
   neighborAnchor.value = undefined; neighborScope.value = undefined; neighborPage.value = undefined; neighborLoading.value = false; neighborError.value = ''
   neighborCursors.value = [undefined]; neighborPageNumber.value = 0
 }
 function clearHistory() {
-  clearNeighbors()
+  clearNearbyLogs(); clearNeighbors()
   reviewRequest?.abort(); reviewRequest = undefined; rangeReview.value = undefined; rangeReviewKind.value = undefined
   historyRequest?.abort(); historyRequest = undefined; page.value = undefined; syslogPage.value = undefined; queryScope.value = undefined
   cursors.value = [undefined]; pageNumber.value = 0; loading.value = false; error.value = ''; copyNotice.value = ''; clearFacts()
@@ -208,7 +222,7 @@ async function loadDevice(value: string, after?: IntegerWireId) {
 async function readPage(index: number, after?: HistoryCursor | CopySyslogCursor) {
   const requested = queryScope.value
   if (!requested) return
-  historyRequest?.abort(); clearFacts(); clearNeighbors(); page.value = undefined; syslogPage.value = undefined; error.value = ''; copyNotice.value = ''; loading.value = true
+  historyRequest?.abort(); clearFacts(); clearNearbyLogs(); clearNeighbors(); page.value = undefined; syslogPage.value = undefined; error.value = ''; copyNotice.value = ''; loading.value = true
   const controller = historyRequest = new AbortController()
   try {
     if (requested.kind === 'SYSLOG') {
@@ -234,6 +248,31 @@ function query() {
   clearHistory()
   if (!selected) return
   queryScope.value = selected; void readPage(0)
+}
+async function readNearbyLogPage(index: number, after?: CopySyslogCursor) {
+  const requested = nearbyLogScope.value
+  if (!requested || !nearbyLogAnchor.value || (after && !stoppedCopy.value)) return
+  nearbyLogRequest?.abort()
+  const controller = nearbyLogRequest = new AbortController()
+  nearbyLogPage.value = undefined; nearbyLogError.value = ''; nearbyLogLoading.value = true
+  try {
+    const result = stoppedCopy.value ? await getCopySyslogHistory(requested, { after, limit: 32, signal: controller.signal })
+      : await getLiveSyslogReplay(requested, controller.signal)
+    if (nearbyLogRequest !== controller || !current(requested, controller)) return
+    nearbyLogPage.value = result; nearbyLogPageNumber.value = index
+    nearbyLogCursors.value[index] = after; nearbyLogCursors.value.splice(index + 1)
+  } catch { if (nearbyLogRequest === controller && current(requested, controller)) nearbyLogError.value = '附近 Syslog 日志没有独立读取批准或当前不可读；不能据此判断有无日志。' }
+  finally { if (nearbyLogRequest === controller) nearbyLogLoading.value = false }
+}
+function showNearbyLogs(row: HistoryIndexItem) {
+  const requested = queryScope.value
+  if (!requested || requested.kind === 'SYSLOG') return
+  clearNearbyLogs()
+  try {
+    nearbyLogScope.value = nearbySyslogSelection(requested, row)
+    nearbyLogAnchor.value = row
+    void readNearbyLogPage(0)
+  } catch { nearbyLogError.value = '所选索引已不在当前历史范围内。' }
 }
 async function readNeighborPage(index: number, after?: HistoryCursor) {
   const requested = neighborScope.value
@@ -316,7 +355,7 @@ const columns: NcTableColumn<HistoryIndexItem>[] = [
   { key: 'kind', label: '来源', displayValue: () => kind.value === 'QUICK_PING' ? '快速 Ping' : 'Heartbeat' },
   { key: 'role', label: '地址角色', displayValue: row => addressLabel(row.role) },
   { key: 'evidence', label: '证据', displayValue: () => '已提交事实索引' },
-  { key: 'actions', label: '操作', valueType: 'actions', cellKind: 'actions', actionLabels: ['查看采样', '前后采样'] },
+  { key: 'actions', label: '操作', valueType: 'actions', cellKind: 'actions', actionLabels: ['查看采样', '前后采样', '附近日志'] },
 ]
 function formatNs(value: string) {
   const ns = BigInt(value), milliseconds = ns / 1_000_000n
@@ -330,6 +369,10 @@ const syslogColumns: NcTableColumn<MappedSyslogFact>[] = [
   { key: 'device_time_with_offset', label: '设备时间（原偏移）', displayValue: row => row.device_time_with_offset ?? '未确认' },
   { key: 'parse_state', label: '解析状态', displayValue: row => row.parse_state === 'PARSED' ? '已解析' : '未解释' },
   { key: 'message', label: '消息', valueType: 'description', showOverflowTooltip: true, displayValue: row => row.message ?? '未解析消息' },
+]
+const nearbyLogColumns: NcTableColumn<MappedSyslogFact>[] = [
+  ...syslogColumns,
+  { key: 'relative', label: '相对所选采样接收时刻', displayValue: row => nearbyLogAnchor.value ? nearbySyslogDelta(nearbyLogAnchor.value, row.received_ns) : '未知' },
 ]
 async function reviewSelectedRange() {
   const requested = queryScope.value
@@ -421,9 +464,22 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
     <section v-if="page" aria-label="历史时间轴" class="playback-results">
       <p class="playback-boundary">{{ selectedDevice?.name }} · 当前目录 {{ selectedAddress?.address }}；历史身份以持久记录为准。</p>
       <NcDataTable table-id="ground-native-history-timeline" route-key="rail.ground-history-playback" :data="page.items" :columns="columns" :row-key="rowKey" max-height="360" empty-text="当前条件没有已提交事实" auto-height>
-        <template #cell-actions="{ row }"><el-button v-if="kind === 'QUICK_PING' || stoppedCopy" link type="primary" :loading="factLoading" @click="readHistoryFact(row)">查看采样</el-button><span v-else>事实明细暂未接管</span><el-button link type="primary" @click="showNeighbors(row)">前后采样</el-button></template>
+        <template #cell-actions="{ row }"><el-button v-if="kind === 'QUICK_PING' || stoppedCopy" link type="primary" :loading="factLoading" @click="readHistoryFact(row)">查看采样</el-button><span v-else>事实明细暂未接管</span><el-button link type="primary" @click="showNeighbors(row)">前后采样</el-button><el-button link type="primary" @click="showNearbyLogs(row)">附近日志</el-button></template>
       </NcDataTable>
       <div class="timeline-controls"><el-button :disabled="loading || copying || !page.items.length" @click="copyCurrentPage">复制当前页</el-button><el-button :disabled="loading || pageNumber === 0" @click="readPage(pageNumber - 1, cursors[pageNumber - 1])">上一页</el-button><span>第 {{ pageNumber + 1 }} 页</span><el-button :disabled="loading || !page.has_more || page.next_cursor === null" @click="readPage(pageNumber + 1, page.next_cursor ?? undefined)">下一页</el-button></div>
+    </section>
+    <section v-if="nearbyLogAnchor || nearbyLogError" class="track" aria-label="同地址附近 Syslog">
+      <h3>同地址附近 Syslog</h3>
+      <p v-if="nearbyLogAnchor" class="playback-boundary">所选采样接收时间：{{ format(nearbyLogAnchor.received_at) }}（UTC+8）。仅按保存的同设备、同地址及前后 5 秒的实际接收时间筛选（结束不含），裁剪至原查询范围；Syslog 不包含历史地址角色，不推断无线事件、因果或持续丢包。</p>
+      <el-button @click="clearNearbyLogs">关闭附近日志</el-button>
+      <p v-if="nearbyLogLoading" class="playback-boundary" role="status">正在读取独立批准的 Syslog 日志</p>
+      <el-alert v-if="nearbyLogError" :title="nearbyLogError" type="warning" :closable="false" />
+      <template v-if="nearbyLogPage">
+        <p v-if="nearbyLogPage.evidence === 'MANIFEST_BOUND_COMMITTED_FACTS'" class="playback-boundary">整站副本已验证清单内已提交且有保存映射的日志；未重新核验源站 Raw，不覆盖未知映射。</p>
+        <p v-else class="playback-boundary">源站仅当前独立批准的一个已关段，最多 64 条；无匹配不代表其他时间或段没有事件。</p>
+        <NcDataTable table-id="ground-native-history-nearby-syslog" route-key="rail.ground-history-playback" :data="nearbyLogPage.items" :columns="nearbyLogColumns" :row-key="syslogRowKey" max-height="260" empty-text="当前批准范围内没有匹配映射事实" auto-height />
+        <div v-if="stoppedCopy" class="timeline-controls"><el-button :disabled="nearbyLogLoading || nearbyLogPageNumber === 0" @click="readNearbyLogPage(nearbyLogPageNumber - 1, nearbyLogCursors[nearbyLogPageNumber - 1])">附近日志上一页</el-button><span>附近日志第 {{ nearbyLogPageNumber + 1 }} 页</span><el-button :disabled="nearbyLogLoading || !nearbyLogPage.has_more || nearbyLogPage.next_cursor === null" @click="readNearbyLogPage(nearbyLogPageNumber + 1, nearbyLogPage.next_cursor ?? undefined)">附近日志下一页</el-button></div>
+      </template>
     </section>
     <section v-if="neighborAnchor || neighborError" class="track" aria-label="同地址相邻采样">
       <h3>同地址相邻采样</h3>

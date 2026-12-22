@@ -1,4 +1,5 @@
 import { historyItemCursor, type HistoryIndexItem, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
+import { syslogHistoryNs, type SyslogReplaySelection } from '../../api/v2CopySyslogHistory'
 
 /** Narrow, never widen, the already selected and independently approved interval. */
 export function nearbyHistorySelection(selection: HistorySelection, anchor: HistoryIndexItem): HistorySelection {
@@ -13,4 +14,19 @@ export function nearbyHistoryDisplay(selection: HistorySelection, anchor: Histor
   const selected = chosen.received_utc === other.received_utc && String(chosen.collection_id) === String(other.collection_id) && String(chosen.sequence) === String(other.sequence)
   const deltaMs = Date.parse(row.received_utc) - Date.parse(anchor.received_utc)
   return { selected, deltaMs }
+}
+
+/** Only a shared persisted device/address key and real receive-time proximity, not a role or event determination. */
+export function nearbySyslogSelection(selection: HistorySelection, anchor: HistoryIndexItem): SyslogReplaySelection {
+  const near = nearbyHistorySelection(selection, anchor)
+  return {siteId:near.siteId,launchId:near.launchId,kind:'SYSLOG',deviceId:near.deviceId,addressId:near.addressId,from:near.from,
+    before:new Date(Math.min(Date.parse(selection.before), Date.parse(anchor.received_utc)+5000)).toISOString()}
+}
+export function nearbySyslogDelta(anchor: HistoryIndexItem, receivedNs: string): string {
+  const received = syslogHistoryNs(receivedNs), anchorMs = Date.parse(anchor.received_utc)
+  if (received === null || !Number.isFinite(anchorMs)) return '未知'
+  const delta = received - BigInt(anchorMs) * 1_000_000n
+  const absolute = delta < 0n ? -delta : delta
+  const fraction = String(absolute % 1_000_000n).padStart(6,'0').replace(/0+$/, '')
+  return `${delta < 0n ? '-' : delta > 0n ? '+' : ''}${absolute / 1_000_000n}${fraction ? '.' + fraction : ''} ms`
 }

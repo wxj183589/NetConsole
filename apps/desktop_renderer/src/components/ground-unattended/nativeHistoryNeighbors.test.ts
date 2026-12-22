@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { nearbyHistoryDisplay, nearbyHistorySelection } from './nativeHistoryNeighbors'
+import { nearbyHistoryDisplay, nearbyHistorySelection, nearbySyslogSelection, nearbySyslogDelta } from './nativeHistoryNeighbors'
 import type { HistoryIndexItem, HistorySelection } from '../../api/v2IntegerHistoryIndex'
 
 const selection: HistorySelection = {siteId:'19', launchId:'a'.repeat(32), kind:'QUICK_PING', deviceId:'17', addressId:'13', role:'BACKUP', from:'2026-12-21T00:00:00.000Z', before:'2026-12-21T00:00:10.000Z'}
@@ -13,4 +13,12 @@ it('distinguishes same-timestamp distinct 64-bit event identities and displays a
   expect(nearbyHistoryDisplay(selection, anchor, anchor)).toEqual({selected:true,deltaMs:0})
   expect(nearbyHistoryDisplay(selection,anchor,{...anchor,session_id:'9007199254740994'})).toEqual({selected:false,deltaMs:0})
   expect(nearbyHistoryDisplay(selection,anchor,{...anchor,received_utc:'2026-12-21T00:00:00.123Z'})).toEqual({selected:false,deltaMs:-1000})
+})
+
+it('joins Syslog only by identical saved device/address and time, without manufacturing its role', () => {
+  expect(nearbySyslogSelection(selection,anchor)).toEqual({siteId:selection.siteId,launchId:selection.launchId,kind:'SYSLOG',deviceId:selection.deviceId,addressId:selection.addressId,from:selection.from,before:'2026-12-21T00:00:06.123Z'})
+  const ns = BigInt(Date.parse(anchor.received_utc))*1_000_000n
+  expect(nearbySyslogDelta(anchor,String(ns-1n))).toBe('-0.000001 ms')
+  expect(nearbySyslogDelta(anchor,String(ns+1_500_001n))).toBe('+1.500001 ms')
+  expect(nearbySyslogDelta(anchor,String(ns))).toBe('0 ms')
 })
