@@ -1,4 +1,4 @@
-"""Controlled completed-probe projection. No production caller or schema initialization."""
+"""Controlled Quick Ping admission, completed-probe projection and readback."""
 
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass
@@ -9,7 +9,8 @@ from math import isfinite
 import re
 
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
-    TrustedQuickPingApproval, TrustedQuickPingDispatchApproval, _reserve_persistent_v2_collector,
+    ApprovedV2CollectorReservation, TrustedQuickPingApproval, TrustedQuickPingDispatchApproval,
+    _reserve_persistent_v2_collector,
 )
 from netconsole.application.rail_transit.v2_persistent_quick_ping_raw import (
     PersistentQuickPingRawReceipt, TrustedQuickPingRawSlot, _cold_verified_slot,
@@ -20,11 +21,12 @@ from netconsole.application.rail_transit.v2_persistent_quick_ping_runner import 
 from netconsole.repositories.v2_integer_foundation import _verify_formal_quick_ping_schema
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
 from netconsole.repositories.v2_persistent_quick_ping_admission import (
-    AdmittedQuickPing, _abandon_preparation_under_held_pins, _admit_under_held_pins,
+    AdmittedQuickPing, QuickPingAdmission, _abandon_preparation_under_held_pins, _admit_under_held_pins,
     _require_claimed_raw_scope, _require_completed_facts_scope,
 )
 from netconsole.repositories.v2_persistent_quick_ping_facts import (
-    PublishedQuickPingFact, _mark_quick_ping_complete, _publish_verified_facts, _read_published_facts,
+    PublishedQuickPingFact, _facts_content_sha256, _mark_quick_ping_complete, _publish_verified_facts,
+    _read_published_facts,
 )
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 
@@ -80,6 +82,47 @@ class TrustedQuickPingFactsApproval:
         address = ip_address(self.start.approved_address)
         if address.is_unspecified or address.is_multicast:
             raise ValueError("Quick Ping Facts requires a usable approved IP target")
+
+
+@dataclass(frozen=True, slots=True)
+class TrustedQuickPingCompletedReadApproval:
+    """Independent Host selection of one historical run; no execution or Raw grant."""
+
+    reservation: ApprovedV2CollectorReservation
+    static_file_id: str
+    tasks_file_id: str
+    history_file_id: str
+    request: QuickPingAdmission
+    admitted: AdmittedQuickPing
+    prior_launch_id: str
+    expected_facts_sha256: str
+
+    def __post_init__(self) -> None:
+        file_ids = (self.static_file_id, self.tasks_file_id, self.history_file_id)
+        if (
+            type(self.reservation) is not ApprovedV2CollectorReservation
+            or type(self.request) is not QuickPingAdmission
+            or type(self.admitted) is not AdmittedQuickPing
+            or self.reservation.enrollment.primary_site_id is not None
+            or self.reservation.enrollment.site_id != self.request.site_id
+            or (self.admitted.site_id, self.admitted.admission_id) != (self.request.site_id, self.request.admission_id)
+            or any(type(value) is not str or re.fullmatch("[0-9a-f]{32}", value) is None
+                   for value in (*file_ids, self.prior_launch_id))
+            or len({*file_ids, self.reservation.guard_file_id}) != 4
+            or type(self.expected_facts_sha256) is not str
+            or re.fullmatch("[0-9a-f]{64}", self.expected_facts_sha256) is None
+        ):
+            raise ValueError("Quick Ping completed read requires exact independently approved prior-run evidence")
+
+
+@dataclass(frozen=True, slots=True)
+class PublishedQuickPingCompletion:
+    """Owner-produced completion result, not itself a history access grant."""
+
+    admitted: AdmittedQuickPing
+    launch_id: str
+    facts_sha256: str
+    probes: int
 
 
 def _unique(pairs):
@@ -146,7 +189,14 @@ def _facts_rows(approval, run, records, exit_status: int) -> tuple[tuple, ...]:
 def publish_completed_quick_ping_facts(
     approval: TrustedQuickPingFactsApproval, run: BoundedQuickPingRawRun, *, current_launch_id: str,
 ) -> int:
-    """Verify complete native run proof, project History, then publish Tasks last."""
+    """Publish one proven run and return the verified probe count."""
+    return publish_verified_quick_ping_completion(approval, run, current_launch_id=current_launch_id).probes
+
+
+def publish_verified_quick_ping_completion(
+    approval: TrustedQuickPingFactsApproval, run: BoundedQuickPingRawRun, *, current_launch_id: str,
+) -> PublishedQuickPingCompletion:
+    """Return evidence computed from the verified Raw projection after both durable commits."""
     exit_status = _owner_confirmed_exit_status(run)
     if (
         type(approval) is not TrustedQuickPingFactsApproval or exit_status not in {0, 1}
@@ -159,7 +209,8 @@ def publish_completed_quick_ping_facts(
         or tuple(item.sequence for item in run.receipts) != tuple(range(1, len(run.receipts) + 1))
     ):
         raise ValueError("Quick Ping complete run proof differs from current trusted launch")
-    with _held_quick_ping_history(approval.start.scope, approval.history_file_id, writer=True) as (site, root, held, history):
+    scope = approval.start.scope
+    with _held_quick_ping_history(scope.reservation, scope.tasks_file_id, approval.history_file_id, writer=True) as (site, root, held, history):
         _require_claimed_raw_scope(site, run.claim)
         records = []
         for index, slot in enumerate(approval.slots):
@@ -169,19 +220,23 @@ def publish_completed_quick_ping_facts(
                 records.append(record)
         rows = _facts_rows(approval, run, records, exit_status)
         _publish_verified_facts(site, history, run.claim.admitted.session_id, rows)
-        _mark_quick_ping_complete(site, run.claim.admitted.task_id)
-        return len(rows)
+        _mark_quick_ping_complete(site, run.claim)
+        admitted, target = run.claim.admitted, run.claim.approved_target
+        facts_digest = _facts_content_sha256(rows)
+        _require_completed_facts_scope(site, target, admitted)
+        _read_published_facts(site, admitted, target, approval.launch_id, expected_facts_sha256=facts_digest)
+        return PublishedQuickPingCompletion(admitted, approval.launch_id, facts_digest, len(rows))
 
 
 @contextmanager
 def _held_quick_ping_history(
-    scope: TrustedQuickPingApproval, history_file_id: str, *, writer: bool,
+    reservation: ApprovedV2CollectorReservation, tasks_file_id: str, history_file_id: str, *, writer: bool,
     static_file_id: str | None = None,
 ):
-    enrollment = scope.reservation.enrollment
+    enrollment = reservation.enrollment
     with (
         _reserve_persistent_v2_collector(
-            scope.reservation, approved_tasks_file_id=scope.tasks_file_id, approved_static_file_id=static_file_id,
+            reservation, approved_tasks_file_id=tasks_file_id, approved_static_file_id=static_file_id,
         ) as site,
         pin_persistent_windows_root(enrollment.root) as root,
         ExitStack() as held,
@@ -196,7 +251,7 @@ def _held_quick_ping_history(
         if (
             f"{int(identity.volume):016x}" != root.volume_id
             or bytes(identity.file_id).hex() != history_file_id
-            or history_file_id in {scope.tasks_file_id, scope.reservation.guard_file_id}
+            or history_file_id in {tasks_file_id, reservation.guard_file_id}
         ):
             raise ValueError("Quick Ping History differs from independently approved identity")
         _no_live_journals(history)
@@ -217,7 +272,8 @@ def prepare_persistent_quick_ping(approval: TrustedQuickPingPreparationApproval)
         raise ValueError("explicit trusted Quick Ping preparation approval is required")
     scope = approval.scope
     with _held_quick_ping_history(
-        scope, approval.history_file_id, writer=False, static_file_id=approval.static_file_id,
+        scope.reservation, scope.tasks_file_id, approval.history_file_id, writer=False,
+        static_file_id=approval.static_file_id,
     ) as (site, _, _held, _history):
         _require_history_schema(site)
         return _admit_under_held_pins(site, scope.approved_request, approved_address=approval.approved_address)
@@ -248,7 +304,8 @@ def require_ready_quick_ping_facts(approval: TrustedQuickPingFactsApproval) -> N
     """Check the approved published schema before starting a Desktop collector."""
     if type(approval) is not TrustedQuickPingFactsApproval:
         raise ValueError("independent Quick Ping History approval is required")
-    with _held_quick_ping_history(approval.start.scope, approval.history_file_id, writer=False) as (site, _, _held, _history):
+    scope = approval.start.scope
+    with _held_quick_ping_history(scope.reservation, scope.tasks_file_id, approval.history_file_id, writer=False) as (site, _, _held, _history):
         _require_history_schema(site)
 
 
@@ -257,8 +314,29 @@ def read_published_quick_ping_facts(approval: TrustedQuickPingFactsApproval) -> 
     if type(approval) is not TrustedQuickPingFactsApproval:
         raise ValueError("independent Quick Ping History approval is required")
     admitted, request = approval.start.approved_admission, approval.start.scope.approved_request
-    with _held_quick_ping_history(approval.start.scope, approval.history_file_id, writer=False) as (site, _, _held, _history):
+    scope = approval.start.scope
+    with _held_quick_ping_history(scope.reservation, scope.tasks_file_id, approval.history_file_id, writer=False) as (site, _, _held, _history):
         _require_completed_facts_scope(site, request, admitted)
         result = _read_published_facts(site, admitted, request, approval.launch_id)
         _require_completed_facts_scope(site, request, admitted)
+        return result
+
+
+
+def read_completed_quick_ping_history(
+    approval: TrustedQuickPingCompletedReadApproval,
+) -> tuple[PublishedQuickPingFact, ...]:
+    """Open one independently approved prior run without an execution or Raw grant."""
+    if type(approval) is not TrustedQuickPingCompletedReadApproval:
+        raise PermissionError("independent completed Quick Ping History read approval is required")
+    with _held_quick_ping_history(
+        approval.reservation, approval.tasks_file_id, approval.history_file_id, writer=False,
+        static_file_id=approval.static_file_id,
+    ) as (site, _, _held, _history):
+        _require_completed_facts_scope(site, approval.request, approval.admitted)
+        result = _read_published_facts(
+            site, approval.admitted, approval.request, approval.prior_launch_id,
+            expected_facts_sha256=approval.expected_facts_sha256,
+        )
+        _require_completed_facts_scope(site, approval.request, approval.admitted)
         return result

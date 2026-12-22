@@ -2,16 +2,29 @@
 
 from contextlib import closing
 from dataclasses import dataclass
+from datetime import datetime
+from hashlib import sha256
+import json
 import re
 import sqlite3
 
 from netconsole.repositories.v2_integer_foundation import _verify_formal_quick_ping_schema
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
-from netconsole.repositories.v2_persistent_quick_ping_admission import _admission_transaction
+from netconsole.repositories.v2_persistent_quick_ping_admission import (
+    ClaimedQuickPingDispatch, _admission_transaction, _exact_task_state, _require_task_site,
+)
 
 
 _SELECT = "SELECT * FROM quick_ping_facts WHERE session_id=? ORDER BY probe_sequence"
 _SQL_FIELDS = "INSERT INTO quick_ping_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
+
+
+def _facts_content_sha256(rows: tuple[tuple, ...]) -> str:
+    # Row/schema order is fixed. Normalize the SQLite-equivalent signed zero
+    # so an RTT of -0.0 and SQLite's readback 0.0 have one representation.
+    canonical = tuple((*row[:11], 0.0 if row[11] == 0.0 else row[11], *row[12:]) for row in rows)
+    data = json.dumps(canonical, ensure_ascii=True, separators=(",", ":"), allow_nan=False).encode("ascii")
+    return sha256(data).hexdigest()
 
 
 def _publish_verified_facts(site, history, session_id: int, rows: tuple[tuple, ...]) -> None:
@@ -54,11 +67,13 @@ class PublishedQuickPingFact:
     receipt_sha256: str
 
 
-def _read_published_facts(site, admitted, target, launch_id: str) -> tuple[PublishedQuickPingFact, ...]:
+def _read_published_facts(
+    site, admitted, target, launch_id: str, *, expected_facts_sha256: str | None = None,
+) -> tuple[PublishedQuickPingFact, ...]:
     with closing(site._open("history")) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         _verify_formal_quick_ping_schema(db, "history")
-        rows = db.execute(_SELECT, (admitted.session_id,)).fetchall()
+        rows = tuple(db.execute(_SELECT, (admitted.session_id,)).fetchall())
     if len(rows) != 3:
         raise ValueError("completed Quick Ping History has incomplete probe facts")
     scope = (admitted.site_id, admitted.task_id, target.source_id, target.generation_id,
@@ -68,6 +83,11 @@ def _read_published_facts(site, admitted, target, launch_id: str) -> tuple[Publi
     runs = set()
     for i, row in enumerate(rows):
         stamp, outcome, rtt, digest, run_digest, launch = row[9:]
+        if type(stamp) is not str or len(stamp) > 40:
+            raise ValueError("published Quick Ping History has invalid receive time")
+        received = datetime.fromisoformat(stamp)
+        if received.utcoffset() is None or received.isoformat(timespec="milliseconds") != stamp:
+            raise ValueError("published Quick Ping History has invalid receive time")
         if (
             row[:2] != (admitted.session_id, i) or row[2:9] != scope or launch != launch_id
             or re.fullmatch("[a-f0-9]{64}", digest) is None or re.fullmatch("[a-f0-9]{64}", run_digest) is None
@@ -80,14 +100,18 @@ def _read_published_facts(site, admitted, target, launch_id: str) -> tuple[Publi
         results.append(PublishedQuickPingFact(i, stamp, outcome, rtt, digest))
     if len(receipts) != 3 or len(runs) != 1:
         raise ValueError("published Quick Ping History receipt provenance is inconsistent")
+    if expected_facts_sha256 is not None and _facts_content_sha256(rows) != expected_facts_sha256:
+        raise ValueError("published Quick Ping History differs from independently approved Facts digest")
     return tuple(results)
 
 
-def _mark_quick_ping_complete(site, task_id: int) -> None:
-    # Last commit only. Once History has committed, interrupted terminal
-    # publication is retried only after exact persisted Facts equality.
+def _mark_quick_ping_complete(site, claim: ClaimedQuickPingDispatch) -> None:
+    # Last commit only. Recheck the complete durable scope in the same write
+    # transaction; the earlier Raw check cannot authorize a changed task.
+    admitted, request = claim.admitted, claim.approved_target
+    _require_task_site(site, request, admitted)
     with _admission_transaction(site) as db:
-        if db.execute(
-            "UPDATE tasks SET state='COMPLETED' WHERE task_id=? AND state='DISPATCH_CLAIMED'", (task_id,),
+        if _exact_task_state(db, request, admitted) != "DISPATCH_CLAIMED" or db.execute(
+            "UPDATE tasks SET state='COMPLETED' WHERE task_id=? AND state='DISPATCH_CLAIMED'", (admitted.task_id,),
         ).rowcount != 1:
-            raise ValueError("Quick Ping terminal state changed")
+            raise ValueError("Quick Ping terminal state or scope changed")
