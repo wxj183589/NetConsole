@@ -190,4 +190,11 @@ def test_managed_product_child_emits_verified_launch_correlation(monkeypatch, tm
     ]
     assert seen[0]["launch_id"] == expected
     assert ("heartbeat_application_factory" in seen[0]) == (case == "approved")
+    close_path = f.control / f"product-native-launch-{_LAUNCH}-closed.proof"
+    assert close_path.exists() is (case == "approved")
+    if case == "approved":
+        consumed = (f.control / f"product-native-launch-{_LAUNCH}-consumed.proof").read_bytes()
+        assert close_path.read_bytes() == launch._closed_bytes(
+            f.receipt, _LAUNCH, json.loads((f.control / launch._FILENAME).read_bytes()), consumed,
+        )
     assert not f.invoked

@@ -28,7 +28,7 @@ from netconsole.backend.v2_product_fit_ap_credentials import PendingFitApCredent
 from netconsole.backend.v2_product_fit_ap_optical_approval import _hold_native_grant
 from netconsole.backend.v2_product_switch_lldp_approval import _hold_native_grant as _hold_switch_grant
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
-from netconsole.backend.v2_product_native_launch import consume_product_native_launch
+from netconsole.backend.v2_product_native_launch import consume_product_native_launch, persist_product_native_launch_closed
 from netconsole.core.test_storage import safe_path
 from netconsole.core.v2_integer_identity import decode_id
 from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
@@ -208,6 +208,8 @@ def serve_from_parent(
     private_credential = None
     prompt_credential = None
     switch_prompt = None
+    approved_launch = None
+    shutdown_confirmed = False
     try:
         request = _read_control(control)
         if type(request) is dict and "fit_ap_credential" in request:
@@ -499,11 +501,23 @@ def serve_from_parent(
                     # permission to release native reservations prematurely.
                     # A pending protocol event would invalidate the parent's
                     # eventual exact closed proof, so pending is silent.
-                    while probe() == "pending":
+                    result = probe()
+                    while result == "pending":
                         sleep(0.25)
+                        result = probe()
+                    shutdown_confirmed = result == "closed"
             if not server.started:
                 _event(output, failed)
                 return 1
+        # Only a successful positive owned drain AND successful lease exit
+        # can publish durable close evidence for the exact consumed launch.
+        # If persistence fails the original closure event still describes
+        # the closed child; future rotation rejects the missing/partial proof.
+        if approved_launch is not None and shutdown_confirmed:
+            try:
+                persist_product_native_launch_closed(selection, receipt, approved_launch)
+            except (OSError, RuntimeError, ValueError, TypeError):
+                pass
         _event(output, "closed")
         return 0
     except Exception:
