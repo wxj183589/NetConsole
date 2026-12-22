@@ -17,6 +17,7 @@ from netconsole.backend.desktop_session import DesktopSessionMiddleware
 from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingDesktopApplication
 from netconsole.backend.v2_persistent_fit_ap_optical import install_persistent_fit_ap_optical_route
 from netconsole.backend.v2_product_fit_ap_optical_approval import ProductFitApOpticalOwner
+from netconsole.backend.v2_product_switch_lldp_approval import ProductSwitchLldpOwner
 from netconsole.backend.v2_persistent_heartbeat import install_persistent_heartbeat_routes
 from netconsole.backend.v2_persistent_heartbeat_history import (
     TrustedProductHeartbeatHistoryReader, install_persistent_heartbeat_history_route,
@@ -98,6 +99,7 @@ def open_v2_persistent_catalog(
     heartbeat_application_factory: ProductHeartbeatFactory | None = None,
     heartbeat_history_reader: TrustedProductHeartbeatHistoryReader | None = None,
     fit_ap_optical_owner: ProductFitApOpticalOwner | None = None,
+    switch_lldp_owner: ProductSwitchLldpOwner | None = None,
 ) -> Iterator[FastAPI]:
     """The authenticated backend capability, scoped to the parent-owned lease.
 
@@ -138,6 +140,12 @@ def open_v2_persistent_catalog(
         or fit_ap_optical_owner.live_static_enrollment != live_static_enrollment
     ):
         raise ValueError("FIT-AP optical owner requires its exact independently approved live Static Catalog")
+    if switch_lldp_owner is not None and (
+        type(switch_lldp_owner) is not ProductSwitchLldpOwner
+        or not switch_lldp_owner.matches(enrollment, launch_id)
+        or switch_lldp_owner.live_static_enrollment != live_static_enrollment
+    ):
+        raise ValueError("switch LLDP owner requires its exact independently approved live Static Catalog")
     if heartbeat_history_reader is not None and (
         type(heartbeat_history_reader) is not TrustedProductHeartbeatHistoryReader
         or (heartbeat_history_reader.approval.enrollment, heartbeat_history_reader.approval.audience_launch_id)
@@ -153,7 +161,7 @@ def open_v2_persistent_catalog(
             or not (
                 callable(quick_ping_application_factory) or heartbeat_application_factory is not None
                 or type(syslog_application_factory) is ProductSyslogFactory
-                or fit_ap_optical_owner is not None
+                or fit_ap_optical_owner is not None or switch_lldp_owner is not None
             )
         ):
             raise ValueError("live Static scope requires an exact independently approved collector owner")
@@ -182,6 +190,8 @@ def open_v2_persistent_catalog(
             heartbeat_owner.request_shutdown()
             if fit_ap_optical_owner is not None:
                 fit_ap_optical_owner.request_shutdown()
+            if switch_lldp_owner is not None:
+                switch_lldp_owner.request_shutdown()
             owner = syslog_application
             if type(owner) is IntegerSyslogDesktopRuntime:
                 owner.request_shutdown()
@@ -194,7 +204,7 @@ def open_v2_persistent_catalog(
             "schema_version": 1, "launch_id": launch_id,
         }
         install_persistent_fit_ap_optical_route(app, site, launch_id, owner=fit_ap_optical_owner)
-        install_persistent_switch_lldp_route(app, site, launch_id)
+        install_persistent_switch_lldp_route(app, site, launch_id, owner=switch_lldp_owner)
         install_persistent_syslog_history_route(
             app, enrollment, launch_id, lease_active=site.active, reader=syslog_history_reader,
         )
@@ -572,6 +582,7 @@ def open_v2_persistent_catalog(
                     syslog_lock.release()
             heartbeat_closed = heartbeat_owner.close()
             optical_closed = fit_ap_optical_owner is None or fit_ap_optical_owner.shutdown_drained
+            switch_closed = switch_lldp_owner is None or switch_lldp_owner.shutdown_drained
             if not ping_closed:
                 shutdown_error = "Quick Ping owner exit remains unconfirmed"
             elif not syslog_closed:
@@ -580,7 +591,9 @@ def open_v2_persistent_catalog(
                 shutdown_error = "Heartbeat owner drain remains unconfirmed"
             elif not optical_closed:
                 shutdown_error = "FIT-AP optical owner drain remains unconfirmed"
-            if not ping_closed or not (syslog_closed or syslog_released) or not heartbeat_closed or not optical_closed:
+            elif not switch_closed:
+                shutdown_error = "switch LLDP owner drain remains unconfirmed"
+            if not ping_closed or not (syslog_closed or syslog_released) or not heartbeat_closed or not optical_closed or not switch_closed:
                 return "pending"
             shutdown_result = "closed" if syslog_closed else "failed"
             return shutdown_result

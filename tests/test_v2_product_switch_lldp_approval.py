@@ -143,7 +143,8 @@ def protected_switch(native_switch, monkeypatch, tmp_path):  # noqa: F811
     params = dict(site_id=str(site.site_id), requested_launch_id=_LAUNCH,
                   device_id=str(request.device_id), address_id=str(request.address_id))
     return SimpleNamespace(site=site, slot=slot, owner=owner, app=app, params=params, proof=proof, raw=raw,
-                           record=record, grant_path=grant_path, payload=payload, pinned=pinned)
+                           record=record, grant_path=grant_path, payload=payload, pinned=pinned,
+                           selection=selection, receipt=receipt, budget=budget)
 
 
 @pytest.mark.parametrize("output,count", [(_HEADER + _ROW + _END, 1), (_HEADER + _END, 0), (_HEADER, None)])
@@ -305,3 +306,180 @@ def test_product_host_real_loopback_comware_raw_dynamic_and_resource_release(pro
     assert sha256(f.raw.read_bytes()).hexdigest().encode() in raw_receipt
     owner.request_shutdown()
     assert owner.shutdown_drained
+
+
+@pytest.fixture
+def switch_product_child(protected_switch, monkeypatch, tmp_path):
+    """Actual product factory, fixed child handoff and real Catalog FastAPI without HTTP listener."""
+    from io import StringIO
+
+    from netconsole.backend import v2_persistent_catalog as catalog
+    from netconsole.backend import v2_persistent_catalog_child as child
+    from netconsole.backend import v2_persistent_product_child as product_child
+    from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider
+
+    f = protected_switch
+    enrollment = f.slot.reservation.enrollment
+    launch = [_LAUNCH]
+
+    @contextmanager
+    def scope(actual, *, live=False):
+        assert actual == enrollment
+        view = _ReadOnlySite(f.site.directory, f.site.site_id, Event(), domains=("static",)) if live else (
+            _ReadOnlySite(f.site.directory, f.site.site_id, Event())
+        )
+        try:
+            yield view
+        finally:
+            view.closed.set()
+
+    @contextmanager
+    def live_scope(actual):
+        assert actual.approved_static_file_id == f.slot.static_file_id
+        with scope(actual.catalog, live=True) as view:
+            yield view
+
+    monkeypatch.setattr(catalog, "open_pinned_live_static_catalog_scope", live_scope)
+    monkeypatch.setattr(catalog, "open_pinned_catalog_scope", scope)
+    monkeypatch.setattr(child, "read_fixed_catalog_selection", lambda *_: f.selection)
+    monkeypatch.setattr(child, "read_approved_catalog_receipt", lambda *_a, **_k: f.receipt)
+    monkeypatch.setattr(child, "read_fixed_catalog_roster", lambda *_: {})
+    monkeypatch.setattr(child, "consume_product_native_launch", lambda *_: launch[0])
+    wire = {"schema": 1, "profile": "persistent-readonly", "session_token": _TOKEN,
+            "launch_id": _LAUNCH, "operator_directory": str(tmp_path / "NetConsole-V2-Operator")}
+
+    def exercise(callback, *, native_launch=True, session=None, credential_provider=None):
+        launch[0] = _LAUNCH if native_launch else None
+        provider = ProductCollectorApprovalProvider(**(
+            dict(switch_lldp_session=session, switch_lldp_credential_provider=credential_provider,
+                 switch_lldp_budget=f.budget, switch_lldp_sample=lambda: ResourceSample(f.budget.disk_soft_bytes + 1))
+            if session is not None or credential_provider is not None else {}
+        ))
+        entered = []
+
+        @contextmanager
+        def owner_before_socket(actual, **kwargs):
+            entered.append(kwargs)
+            with catalog.open_v2_persistent_catalog(actual, **kwargs) as app:
+                callback(app, kwargs)
+            raise RuntimeError("TEST stops before real product HTTP listener")
+            yield  # pragma: no cover
+
+        monkeypatch.setattr(product_child, "serve_from_parent", lambda control, output, **kwargs:
+                            child.serve_from_parent(control, output, app_owner=owner_before_socket, **kwargs))
+        out = StringIO()
+        assert product_child.serve_product_from_parent(
+            StringIO(product._wire(wire).decode() + "\n"), out, product_approval_provider=provider,
+        ) == 1  # controlled fixture abort before binding the HTTP listener
+        assert len(entered) == 1 and out.getvalue() == '{"event":"startup-blocked"}\n'
+
+    return f, exercise
+
+
+def test_actual_product_child_switch_loopback_finite_post_get_and_shutdown(switch_product_child, simulated_switch):
+    f, exercise = switch_product_child
+    port, commands, done = simulated_switch
+    asked = []
+
+    def credentials(slot):
+        assert slot == f.slot and f.proof.is_file()
+        asked.append(slot)
+        return host.HostSwitchSshCredential(slot, port, _USER, _PASSWORD)
+
+    def callback(app, kwargs):
+        owner = kwargs["switch_lldp_owner"]
+        assert type(owner) is product.ProductSwitchLldpOwner
+        assert kwargs["live_static_enrollment"] == owner.live_static_enrollment
+        assert not asked
+        with TestClient(app) as client:
+            response = client.post(_PATH + "/collect", params=f.params, headers=_HEADERS)
+            assert response.status_code == 200 and response.json()["status"] == "observed"
+            assert response.json()["count"] == 1
+            result = client.get(_PATH, params=f.params, headers=_HEADERS)
+            assert result.status_code == 200 and len(result.json()["items"]) == 1
+        app.state.request_quick_ping_shutdown()
+        assert app.state.probe_owned_shutdown() == "closed"
+
+    exercise(callback, credential_provider=credentials)
+    assert done.wait(3) and asked == [f.slot]
+    assert commands.count(b"display lldp neighbor-information list") == 1
+    assert b"NEIGHBOR" in f.raw.read_bytes()
+
+
+@pytest.mark.parametrize("with_session,native_launch", [(False, True), (True, False)])
+def test_actual_product_child_needs_both_independent_launch_and_host_session(switch_product_child, with_session, native_launch):
+    f, exercise = switch_product_child
+
+    class Session:
+        host = f.slot.approved_address
+
+        def send_command_timing(self, *_a, **_k):
+            pytest.fail("unapproved switch command")
+
+    def callback(app, kwargs):
+        assert "switch_lldp_owner" not in kwargs and "live_static_enrollment" not in kwargs
+        with TestClient(app) as client:
+            assert client.post(_PATH + "/collect", params=f.params, headers=_HEADERS).status_code == 403
+
+    exercise(callback, native_launch=native_launch, session=Session() if with_session else None)
+    assert not f.proof.exists() and f.raw.read_bytes() == b""
+
+
+def test_owned_shutdown_waits_until_received_switch_raw_drained(switch_product_child):
+    from concurrent.futures import ThreadPoolExecutor
+
+    f, exercise = switch_product_child
+    entered, release = Event(), Event()
+
+    class Session:
+        host = f.slot.approved_address
+
+        def send_command_timing(self, *_a, **_k):
+            entered.set()
+            assert release.wait(3)
+            return (_HEADER + _END).decode()
+
+    def callback(app, kwargs):
+        owner = kwargs["switch_lldp_owner"]
+        with TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as background:
+            future = background.submit(client.post, _PATH + "/collect", params=f.params, headers=_HEADERS)
+            try:
+                assert entered.wait(3)
+                app.state.request_quick_ping_shutdown()
+                assert not owner.shutdown_drained and app.state.probe_owned_shutdown() == "pending"
+            finally:
+                release.set()
+            result = future.result(timeout=3)
+            assert result.status_code == 200 and result.json()["reason"] == "cancelled"
+            assert result.json()["count"] is None
+            assert owner.shutdown_drained and app.state.probe_owned_shutdown() == "closed"
+
+    exercise(callback, session=Session())
+    assert f.raw.read_bytes() == _HEADER + _END
+
+
+def test_product_provider_refuses_conflicting_switch_live_static(protected_switch, monkeypatch):
+    from netconsole.backend import v2_product_host_approval as provider
+    from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatalogEnrollment
+
+    f = protected_switch
+    class Session:
+        host = f.slot.approved_address
+
+        def send_command_timing(self, *_a, **_k):
+            pytest.fail("conflicting Static switch command")
+
+    # Existing heartbeat exact pin wins; switch never broadens the shared one.
+    live = TrustedLiveStaticCatalogEnrollment(f.slot.reservation.enrollment, "8"*32)
+    def heartbeat():
+        pytest.fail("heartbeat factory must not start")
+
+    heartbeat.live_static_enrollment = live
+    monkeypatch.setattr(provider, "bind_product_heartbeat_factory", lambda *_: heartbeat)
+    host_provider = provider.ProductCollectorApprovalProvider(
+        switch_lldp_session=Session(), switch_lldp_budget=f.budget,
+        switch_lldp_sample=lambda: ResourceSample(f.budget.disk_soft_bytes + 1),
+    )
+    approved, scope = host_provider.bind(f.selection, f.receipt, _LAUNCH)
+    assert scope == live and approved.switch_lldp_owner is None
+    assert not f.proof.exists() and f.raw.read_bytes() == b""

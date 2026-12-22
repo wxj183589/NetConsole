@@ -288,6 +288,8 @@ def serve_from_parent(
                     owner_kwargs["heartbeat_history_reader"] = host_approval.heartbeat_history_reader
                 if host_approval.fit_ap_optical_owner is not None:
                     owner_kwargs["fit_ap_optical_owner"] = host_approval.fit_ap_optical_owner
+                if host_approval.switch_lldp_owner is not None:
+                    owner_kwargs["switch_lldp_owner"] = host_approval.switch_lldp_owner
             app = held.enter_context(app_owner(enrollment, **owner_kwargs))
             export_destination = import_approval = None
             if is_fixed:

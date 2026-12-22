@@ -15,6 +15,7 @@ from netconsole.backend.v2_product_quick_ping_approval import (
 )
 from netconsole.backend.v2_product_quick_ping_completion import persist_product_quick_ping_completion
 from netconsole.backend.v2_product_fit_ap_optical_approval import ProductFitApOpticalOwner
+from netconsole.backend.v2_product_switch_lldp_approval import ProductSwitchLldpOwner
 from netconsole.backend.v2_product_heartbeat_approval import bind_product_heartbeat_factory
 from netconsole.backend.v2_product_heartbeat_history_approval import bind_product_heartbeat_history
 from netconsole.backend.v2_product_syslog_approval import ProductSyslogFactory, bind_product_syslog_factory
@@ -25,6 +26,7 @@ from netconsole.backend.v2_product_syslog_evidence import (
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApCredentialProvider
 from netconsole.application.rail_transit.v2_persistent_fit_ap import H3cOpticalSession
+from netconsole.application.rail_transit.v2_switch_host_session import H3cSwitchSession, HostSwitchCredentialProvider
 from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatalogEnrollment
 from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt, ApprovedCatalogSelection, _hex
 from netconsole.storage.v2_host_operator_approval import CatalogHostApproval, _read_product_syslog_revision
@@ -99,6 +101,10 @@ class ProductCollectorApprovalProvider:
         fit_ap_optical_credential_provider: HostFitApCredentialProvider | None = None,
         fit_ap_optical_budget: ResourceBudget | None = None,
         fit_ap_optical_sample: Callable[[], ResourceSample] | None = None,
+        switch_lldp_session: H3cSwitchSession | None = None,
+        switch_lldp_credential_provider: HostSwitchCredentialProvider | None = None,
+        switch_lldp_budget: ResourceBudget | None = None,
+        switch_lldp_sample: Callable[[], ResourceSample] | None = None,
     ) -> None:
         self._syslog = ProductSyslogApprovalProvider(syslog_builder)
         # An independently authorized Host may inject its already-open
@@ -117,6 +123,20 @@ class ProductCollectorApprovalProvider:
             raise TypeError("product FIT-AP optical resource evidence alone confers no session")
         self._optical = (
             fit_ap_optical_session, fit_ap_optical_credential_provider, fit_ap_optical_budget, fit_ap_optical_sample,
+        )
+        if switch_lldp_session is not None and switch_lldp_credential_provider is not None:
+            raise TypeError("product switch LLDP requires one independent Host session source")
+        if switch_lldp_session is not None and not callable(getattr(switch_lldp_session, "send_command_timing", None)):
+            raise TypeError("product switch LLDP requires a Host session")
+        if switch_lldp_credential_provider is not None and not callable(switch_lldp_credential_provider):
+            raise TypeError("product switch LLDP requires a scoped Host credential provider")
+        supplied = switch_lldp_session is not None or switch_lldp_credential_provider is not None
+        if supplied and (type(switch_lldp_budget) is not ResourceBudget or not callable(switch_lldp_sample)):
+            raise TypeError("product switch LLDP requires Host resource evidence")
+        if not supplied and (switch_lldp_budget is not None or switch_lldp_sample is not None):
+            raise TypeError("product switch LLDP resource evidence alone confers no session")
+        self._switch = (
+            switch_lldp_session, switch_lldp_credential_provider, switch_lldp_budget, switch_lldp_sample,
         )
 
     def bind(
@@ -142,6 +162,17 @@ class ProductCollectorApprovalProvider:
             except (OSError, ValueError, TypeError, RuntimeError):
                 # A missing or revoked optical grant must not block Catalog.
                 pass
+        switch = None
+        session, credential_provider, budget, sample = self._switch
+        if allow_launch_bound and (session is not None or credential_provider is not None):
+            try:
+                switch = ProductSwitchLldpOwner(
+                    selection, receipt, launch_id, session=session, credential_provider=credential_provider,
+                    budget=budget, sample=sample,
+                )
+            except (OSError, ValueError, TypeError, RuntimeError):
+                # Missing/revoked switch grant leaves Catalog read-only.
+                pass
         prior_history = None
         try:
             with _hold_product_quick_ping_history_approval(selection, receipt, launch_id) as approved_history:
@@ -166,12 +197,16 @@ class ProductCollectorApprovalProvider:
                 live_catalog = optical.live_static_enrollment
             if optical is not None and optical.live_static_enrollment != live_catalog:
                 optical = None
+            if live_catalog is None and switch is not None:
+                live_catalog = switch.live_static_enrollment
+            if switch is not None and switch.live_static_enrollment != live_catalog:
+                switch = None
             if syslog_live is not None and syslog_live != live_catalog:
                 syslog = None
                 syslog_factory = None
             if (
                 prior_history is None and syslog_history is None and heartbeat is None and heartbeat_history is None
-                and optical is None
+                and optical is None and switch is None
             ):
                 return syslog, live_catalog
             return CatalogHostApproval(
@@ -181,6 +216,7 @@ class ProductCollectorApprovalProvider:
                 heartbeat_application_factory=heartbeat,
                 heartbeat_history_reader=heartbeat_history,
                 fit_ap_optical_owner=optical,
+                switch_lldp_owner=switch,
             ), live_catalog
 
         def revalidate_quick_ping():
@@ -209,6 +245,8 @@ class ProductCollectorApprovalProvider:
             syslog_factory = None
         if optical is not None and optical.live_static_enrollment != live_catalog:
             optical = None
+        if switch is not None and switch.live_static_enrollment != live_catalog:
+            switch = None
         return CatalogHostApproval(
             quick_ping_application_factory=quick_ping_factory,
             syslog_application_factory=syslog_factory,
@@ -218,4 +256,5 @@ class ProductCollectorApprovalProvider:
             heartbeat_application_factory=heartbeat,
             heartbeat_history_reader=heartbeat_history,
             fit_ap_optical_owner=optical,
+            switch_lldp_owner=switch,
         ), live_catalog
