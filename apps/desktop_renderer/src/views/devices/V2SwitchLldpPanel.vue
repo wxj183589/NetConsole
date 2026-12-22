@@ -5,7 +5,7 @@ import type { IntegerWireId } from '../../api/v2IntegerCatalog'
 import {
   canRequestSwitchPortInventory, getSwitchPortInventory, requestSwitchPortInventoryCollection,
 } from '../../api/v2SwitchPortInventory'
-import type { SwitchPortInventoryPage } from '../../api/v2SwitchPortInventoryScope'
+import type { SwitchPortInventoryItem, SwitchPortInventoryPage } from '../../api/v2SwitchPortInventoryScope'
 import { collectSwitchLldp, getSwitchLldpCollectionStatus, getSwitchLldpPage } from '../../api/v2SwitchLldp'
 import type { SwitchLldpCollectionResult, SwitchLldpPage, SwitchLldpScope } from '../../api/v2SwitchLldpScope'
 import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
@@ -26,6 +26,14 @@ const collecting = ref(false)
 const collectionResult = ref<SwitchLldpCollectionResult>()
 const collectionUnconfirmed = ref(false)
 const portPage = ref<SwitchPortInventoryPage>()
+const lastPortPage = ref<SwitchPortInventoryPage>()
+const portCompared = ref(false)
+const portChanges = ref<{
+  interfaceName: string
+  field: '端口记录' | '链路状态' | 'LLDP 邻居'
+  previous: string
+  current: string
+}[]>([])
 const portState = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
 const portError = ref('')
 const portCollectionAvailable = ref(false)
@@ -68,8 +76,50 @@ function reset() {
   portCollecting.value = false
   portCollectionResult.value = undefined
   portCollectionUnconfirmed.value = false
+  lastPortPage.value = undefined
+  portCompared.value = false
+  portChanges.value = []
   page.value = undefined
   state.value = 'idle'
+}
+
+function portStatus(item: SwitchPortInventoryItem): string {
+  return item.link_status || item.status || '未记录'
+}
+
+function portNeighbor(item: SwitchPortInventoryItem): string {
+  const values = [item.neighbor_sysname, item.neighbor_interface, item.neighbor_mac, item.neighbor_ip]
+  const reported = values.filter(value => value != null && value !== '')
+  return reported.length ? reported.join(' · ') : '未记录'
+}
+
+function comparePortSnapshots(previous: SwitchPortInventoryPage, current: SwitchPortInventoryPage) {
+  const previousByInterface = new Map(previous.items.map(item => [item.interface_name, item]))
+  const currentByInterface = new Map(current.items.map(item => [item.interface_name, item]))
+  const changes: typeof portChanges.value = []
+  for (const before of previous.items) {
+    const item = currentByInterface.get(before.interface_name)
+    if (!item) {
+      changes.push({ interfaceName: before.interface_name, field: '端口记录', previous: portStatus(before), current: '未出现在当前快照' })
+      continue
+    }
+    const previousStatus = portStatus(before)
+    const currentStatus = portStatus(item)
+    if (previousStatus !== currentStatus) {
+      changes.push({ interfaceName: item.interface_name, field: '链路状态', previous: previousStatus, current: currentStatus })
+    }
+    const previousNeighbor = portNeighbor(before)
+    const currentNeighbor = portNeighbor(item)
+    if (previousNeighbor !== currentNeighbor) {
+      changes.push({ interfaceName: item.interface_name, field: 'LLDP 邻居', previous: previousNeighbor, current: currentNeighbor })
+    }
+  }
+  for (const item of current.items) {
+    if (!previousByInterface.has(item.interface_name)) {
+      changes.push({ interfaceName: item.interface_name, field: '端口记录', previous: '上次快照未记录', current: portStatus(item) })
+    }
+  }
+  return changes
 }
 
 async function readPortInventory() {
@@ -85,6 +135,12 @@ async function readPortInventory() {
       siteId: props.siteId, launchId: props.launchId, deviceId: props.deviceId, addressId: addressId.value,
     }, current.signal)
     if (portRequest !== current || current.signal.aborted) return
+    const previous = lastPortPage.value
+    portCompared.value = previous?.status === 'observed' && result.status === 'observed'
+      && previous.evidence !== result.evidence
+    // shortcut: compares reads in this mounted panel only, upgrade when a durable prior-snapshot API exists.
+    portChanges.value = portCompared.value && previous ? comparePortSnapshots(previous, result) : []
+    lastPortPage.value = result.status === 'observed' ? result : undefined
     portPage.value = result
     portState.value = 'ready'
   } catch (cause) {
@@ -300,6 +356,15 @@ onUnmounted(reset)
       <p v-else-if="portState === 'ready' && portPage?.status === 'absent'" role="status">暂无已验证的交换机端口 Current 快照。</p>
       <template v-else-if="portState === 'ready' && portPage?.status === 'observed'">
         <p role="status">已读取 {{ portPage.items.length }} 个端口；观测时间 {{ portPage.observed_at_ns }}。</p>
+        <section v-if="portCompared" aria-label="端口与 LLDP 变化" role="status">
+          <p v-if="portChanges.length">与上次 Current 相比</p>
+          <p v-else>端口记录、链路状态和 LLDP 邻居未变化。</p>
+          <ul v-if="portChanges.length">
+            <li v-for="change in portChanges" :key="`${change.interfaceName}:${change.field}`">
+              {{ change.interfaceName }} · {{ change.field }} {{ change.previous }} → {{ change.current }}
+            </li>
+          </ul>
+        </section>
         <ul v-if="portPage.items.length">
           <li v-for="row in portPage.items" :key="row.interface_name">
             {{ row.interface_name }} · {{ row.link_status ?? row.status ?? '状态未记录' }}
