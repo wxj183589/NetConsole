@@ -122,6 +122,25 @@ class _UnstoppableProcess(_FakeProcess):
         self.kill_called = True
 
 
+class _WaitRaisesOnceProcess(_FakeProcess):
+    def __init__(self, stdout: object) -> None:
+        super().__init__(stdout=stdout)
+        self.wait_calls = 0
+        self.poll_calls = 0
+
+    def wait(self, timeout: float | None = None) -> int:
+        self.wait_calls += 1
+        if self.wait_calls == 2:
+            raise OSError("transient wait failure")
+        return super().wait(timeout)
+
+    def poll(self) -> int | None:
+        self.poll_calls += 1
+        if self.poll_calls == 1:
+            return None
+        return super().poll()
+
+
 class _FakeProcessTree:
     # Explicitly proves this test double does not own child processes.
     owns_process_tree = False
@@ -412,6 +431,33 @@ def test_local_process_adapters_share_process_budget_and_release_on_exit(tmp_pat
     _wait_until(lambda: budget.snapshot().active == 0)
     adapter_b.start_job(_job(paths, "budget-after-release"))
     _wait_until(lambda: not adapter_b.is_running("budget-after-release"))
+    assert budget.snapshot().active == 0
+
+
+def test_local_process_adapter_retries_budget_release_after_wait_exception(tmp_path: Path) -> None:
+    paths, service = _service(tmp_path)
+    job_id = "budget-wait-retry"
+    next_job_id = "budget-wait-retry-next"
+    process = _WaitRaisesOnceProcess(
+        io.BytesIO(encode_event(finished_event(job_id, {"ok": True})).encode("utf-8"))
+    )
+    next_process = _FakeProcess(
+        stdout=io.BytesIO(encode_event(finished_event(next_job_id, {"ok": True})).encode("utf-8"))
+    )
+    budget = ProcessBudget(limit=1)
+    adapter = LocalProcessAdapter(
+        service,
+        popen_factory=_PopenFactory(process, next_process),
+        process_tree_factory=lambda _process: None,
+        process_budget=budget,
+    )
+
+    adapter.start_job(_job(paths, job_id))
+    _wait_until(lambda: service.get_task(job_id).status is TaskState.COMPLETED)
+    _wait_until(lambda: process.wait_calls >= 2)
+    _wait_until(lambda: budget.snapshot().active == 0)
+    adapter.start_job(_job(paths, next_job_id))
+    _wait_until(lambda: service.get_task(next_job_id).status is TaskState.COMPLETED)
     assert budget.snapshot().active == 0
 
 
