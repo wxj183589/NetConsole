@@ -23,6 +23,7 @@ import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../p
 import { activeSiteContext, siteContextMode, siteContextState } from '../../stores/siteContext'
 import { getFitApOpticalPage } from '../../api/v2FitApOptical'
 import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
+import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
 import { getTracksideApBusinessPage } from '../../api/v2TracksideAp'
 import type { TracksideApBusinessRow } from '../../api/v2TracksideApScope'
 import { getSwitchLldpPage } from '../../api/v2SwitchLldp'
@@ -183,6 +184,8 @@ const nativeScope = computed(() => {
     && context?.siteId === binding.siteId && context.revision === binding.launchId ? binding : undefined
 })
 const nativeKey = computed(() => nativeScope.value ? `${nativeScope.value.siteId}:${nativeScope.value.launchId}:${nativeRevision.value}` : '')
+const nativeHistorySiteId = computed(() => nativeScope.value?.siteId || '')
+const nativeHistoryLaunchId = computed(() => nativeScope.value?.launchId || '')
 const nativeControllers = ref<InventoryPage>()
 const nativeController = ref<InventoryDevice>()
 const nativeControllerDetail = ref<InventoryDetail>()
@@ -1427,6 +1430,14 @@ function formatBytes(value: number): string {
             <el-button :disabled="nativeOpticalAddress == null" @click="nativeOpticalAddress != null && readNativeOptical(nativeOpticalAddress)">返回光衰首页</el-button>
             <el-button :disabled="nativeOpticalPage.next_cursor === null" @click="nativeOpticalAddress != null && nativeOpticalPage.next_cursor !== null && readNativeOptical(nativeOpticalAddress,nativeOpticalPage.next_cursor)">下一页光衰</el-button>
           </template>
+          <V2CollectionHistoryPanel
+            v-if="nativeHistorySiteId && nativeOpticalAddress != null"
+            :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="FIT_AP_OPTICAL"
+            :device-id="nativeApDetail.device.device_id" :address-id="nativeOpticalAddress" />
+          <V2CollectionHistoryPanel
+            v-if="nativeHistorySiteId && nativeSwitchAssociation?.switch_device_id != null && nativeSwitchAssociation.switch_address_id != null"
+            :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="SWITCH_LLDP"
+            :device-id="nativeSwitchAssociation.switch_device_id" :address-id="nativeSwitchAssociation.switch_address_id" />
         </template>
       </NcFloatingWindow>
     </div>

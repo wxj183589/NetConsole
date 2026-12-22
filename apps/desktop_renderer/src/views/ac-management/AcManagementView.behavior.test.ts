@@ -821,6 +821,7 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     await flushPromises()
     expect(mocks.getNativeOptical).toHaveBeenCalledWith({ ...scope, fitApId: ap.device_id, addressId: 2 }, expect.objectContaining({ signal: expect.anything() }))
     expect(wrapper.text()).toContain('当前 AP 光衰 · 192.0.2.3')
+    expect(wrapper.text()).toContain('统一采集历史')
     const opticalTable = wrapper.findAllComponents(dataTableStub).find(table => table.props('tableId') === 'ac-fit-ap-native-optical')!
     expect(opticalTable.props('data')).toEqual([observed])
     const opticalColumns = opticalTable.props('columns') as { key: string; displayValue?: (row: typeof observed) => unknown }[]
