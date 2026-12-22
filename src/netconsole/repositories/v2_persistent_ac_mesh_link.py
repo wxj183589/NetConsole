@@ -48,6 +48,24 @@ def current_ac_mesh_address(site: _ReadOnlySite, request: IntegerAcMeshTarget) -
     return row[0] if row else None
 
 
+def exact_ac_mesh_task_state(site: _ReadOnlySite, request: IntegerAcMeshTarget, task_id: int, session_id: int) -> str:
+    # Tasks relation is necessary, but only the Host approves the profile,
+    # exact device/address and Raw slots.
+    require_id(task_id)
+    require_id(session_id)
+    if type(site) is not _ReadOnlySite or not site.active() or site.site_id != request.site_id:
+        raise PermissionError("AC Mesh-Link task scope is not active")
+    with closing(site._open("tasks")) as db:
+        row = db.execute(
+            """SELECT t.state FROM tasks AS t JOIN sessions AS s ON s.task_id=t.task_id
+               WHERE t.task_id=? AND s.session_id=? AND s.source_id=? AND s.generation_id=?""",
+            (task_id, session_id, request.source.source_id, request.source.generation_id),
+        ).fetchone()
+    if row is None or type(row[0]) is not str:
+        raise PermissionError("AC Mesh-Link approved task and session identity changed")
+    return row[0]
+
+
 def _qualify(db, site_id):
     if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [(site_id, "history", _SCHEMA_VERSION)]:
         raise ValueError("AC Mesh-Link History identity mismatch")

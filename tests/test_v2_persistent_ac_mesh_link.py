@@ -5,6 +5,7 @@ No network, Windows platform behaviour or formal user data is asserted by this f
 
 from contextlib import closing, contextmanager
 import os
+from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
 
@@ -45,6 +46,9 @@ def native_ac(tmp_path, monkeypatch):
     generation = site.enroll_source_generation(source)
     key = SourceDeviceKey(source, generation, 10)
     site.bind_source_device(key, ac)
+    with closing(site._open("tasks", writable=True)) as db, db:
+        db.execute("INSERT INTO tasks(task_id,state) VALUES (11,'DISPATCH_CLAIMED')")
+        db.execute("INSERT INTO sessions(session_id,task_id,source_id,generation_id) VALUES (12,11,?,?)", (source, generation))
     enrollment = TrustedV2CatalogEnrollment(run, 8, "a"*64, "a"*16, "b"*32, "c"*64)
     reservation = ApprovedV2CollectorReservation(enrollment, "d"*32)
     target = mesh.IntegerAcMeshTarget(8, key, ac, address, "BACKUP")
@@ -80,8 +84,8 @@ def native_ac(tmp_path, monkeypatch):
                               volume_id=enrollment.approved_root_volume_id, file_id=enrollment.approved_root_file_id)
 
     @contextmanager
-    def reserve(approved, *, approved_static_file_id):
-        assert approved is reservation and approved_static_file_id == "e"*32
+    def reserve(approved, *, approved_static_file_id, approved_tasks_file_id):
+        assert approved is reservation and approved_static_file_id == "e"*32 and approved_tasks_file_id == "7"*32
         view = _ReadOnlySite(site.directory, site.site_id, Event())
         try:
             yield view
@@ -104,7 +108,7 @@ def native_ac(tmp_path, monkeypatch):
     monkeypatch.setattr(mesh, "_reserve_persistent_v2_collector", reserve)
     monkeypatch.setattr(mesh, "_publish_approved_empty_pair", pair)
     monkeypatch.setattr(mesh, "runtime_mode", lambda: RuntimeMode.DESKTOP)
-    slot = mesh.AcMeshSlot(reservation, target, "192.0.2.12", 12, 1, "e"*32, identities[history].hex(),
+    slot = mesh.AcMeshSlot(reservation, target, "192.0.2.12", 11, 12, 1, "e"*32, "7"*32, identities[history].hex(),
                           identities[folder].hex(), identities[raw].hex(), identities[receipt].hex())
 
     class Host:
@@ -275,3 +279,63 @@ def test_stop_racing_response_drains_raw_and_defers_without_reacquiring(native_a
     stop.clear()
     assert mesh.publish_ac_mesh(caught.value.projection, stop=stop) == 1
     assert len(host.calls) == 1
+
+
+def test_wrong_task_session_or_preclaim_state_prevents_acquisition(native_ac):
+    site, slot, raw, _, events, host = native_ac
+    with pytest.raises(PermissionError, match="task and session"):
+        _capture(replace(slot, task_id=99), host)
+    with pytest.raises(PermissionError, match="task and session"):
+        _capture(replace(slot, session_id=99), host)
+    with closing(site._open("tasks", writable=True)) as db, db:
+        db.execute("UPDATE tasks SET state='ADMITTED' WHERE task_id=11")
+    with pytest.raises(PermissionError, match="lifecycle"):
+        _capture(slot, host)
+    assert not host.calls and not events and raw.stat().st_size == 0
+
+
+def test_completed_owner_allows_exact_read_but_never_backfills_missing_facts(native_ac):
+    site, slot, _, _, _, host = native_ac
+    projection = _capture(slot, host)
+    with closing(site._open("tasks", writable=True)) as db, db:
+        db.execute("UPDATE tasks SET state='COMPLETED' WHERE task_id=11")
+    with pytest.raises(ValueError, match="committed observations differ"):
+        mesh.publish_ac_mesh(projection, stop=Event())
+    with closing(site._open("tasks", writable=True)) as db, db:
+        db.execute("UPDATE tasks SET state='DISPATCH_CLAIMED' WHERE task_id=11")
+    assert mesh.publish_ac_mesh(projection, stop=Event()) == 1
+    with closing(site._open("tasks", writable=True)) as db, db:
+        db.execute("UPDATE tasks SET state='COMPLETED' WHERE task_id=11")
+    assert len(mesh.read_ac_mesh(projection)) == 1
+    assert mesh.publish_ac_mesh(projection, stop=Event()) == 1
+    with pytest.raises(PermissionError, match="lifecycle"):
+        _capture(slot, host)
+    assert len(host.calls) == 1
+
+
+def test_session_source_generation_mismatch_rejected_without_raw(native_ac):
+    site, slot, raw, _, events, host = native_ac
+    with closing(site._open("tasks", writable=True)) as db, db:
+        db.execute("UPDATE sessions SET generation_id=? WHERE session_id=12", (slot.target.source.generation_id + 1,))
+    with pytest.raises(PermissionError, match="task and session"):
+        _capture(slot, host)
+    assert not host.calls and not events and raw.stat().st_size == 0
+
+
+def test_task_lifecycle_changes_after_response_preserve_raw_without_new_history(native_ac):
+    site, slot, raw, _, events, host = native_ac
+    send = host.send_command_timing
+
+    def receive(*args, **kwargs):
+        response = send(*args, **kwargs)
+        with closing(site._open("tasks", writable=True)) as db, db:
+            db.execute("UPDATE tasks SET state='PREPARATION_ABANDONED' WHERE task_id=11")
+        return response
+
+    host.send_command_timing = receive
+    projection = _capture(slot, host)
+    assert raw.read_bytes() == _RESPONSE.encode() and events == ["1.raw", "1.receipt"]
+    with pytest.raises(PermissionError, match="lifecycle"):
+        mesh.publish_ac_mesh(projection, stop=Event())
+    with closing(site._open("history")) as db:
+        assert db.execute("SELECT count(*) FROM ac_mesh_link_observations").fetchone() == (0,)

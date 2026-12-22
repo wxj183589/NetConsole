@@ -20,7 +20,7 @@ from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample, decide_pressure
 from netconsole.core.v2_integer_identity import SQLITE_MAX_ID, require_id
 from netconsole.repositories.v2_persistent_ac_mesh_link import (
-    IntegerAcMeshTarget, current_ac_mesh_address, publish_ac_mesh_observations, read_ac_mesh_observations,
+    IntegerAcMeshTarget, current_ac_mesh_address, exact_ac_mesh_task_state, publish_ac_mesh_observations, read_ac_mesh_observations,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
 from netconsole.services.ac.mesh_link_v2 import C08_MESH_V9, needs_mesh_v5_fallback
@@ -39,16 +39,18 @@ class AcMeshSlot:
     reservation: ApprovedV2CollectorReservation
     target: IntegerAcMeshTarget
     address: str
+    task_id: int
     session_id: int
     sequence: int
     static_file_id: str
+    tasks_file_id: str
     history_file_id: str
     directory_id: str
     raw_file_id: str
     receipt_file_id: str
 
     def __post_init__(self):
-        identities = (self.static_file_id, self.history_file_id, self.directory_id, self.raw_file_id, self.receipt_file_id)
+        identities = (self.static_file_id, self.tasks_file_id, self.history_file_id, self.directory_id, self.raw_file_id, self.receipt_file_id)
         if (type(self.reservation) is not ApprovedV2CollectorReservation or type(self.target) is not IntegerAcMeshTarget
             or self.target.site_id != self.reservation.enrollment.site_id or type(self.address) is not str
             or "%" in self.address or len(set(identities)) != len(identities)
@@ -58,6 +60,7 @@ class AcMeshSlot:
         ip = ip_address(self.address)
         if str(ip) != self.address or ip.is_unspecified or ip.is_multicast or self.address == "255.255.255.255":
             raise ValueError("AC Mesh-Link requires a usable canonical management IP")
+        require_id(self.task_id)
         require_id(self.session_id)
         require_id(self.sequence)
 
@@ -93,14 +96,19 @@ def _require_scope(slot):
 
 
 @contextmanager
-def _held_scope(slot):
+def _held_scope(slot, *, capture=False):
     _require_scope(slot)
     enrollment = slot.reservation.enrollment
-    with (_reserve_persistent_v2_collector(slot.reservation, approved_static_file_id=slot.static_file_id) as site,
+    with (_reserve_persistent_v2_collector(
+            slot.reservation, approved_static_file_id=slot.static_file_id, approved_tasks_file_id=slot.tasks_file_id,
+          ) as site,
           pin_persistent_windows_root(enrollment.root) as root, ExitStack() as held):
         if current_ac_mesh_address(site, slot.target) != slot.address or (
             root.volume_id, root.file_id) != (enrollment.approved_root_volume_id, enrollment.approved_root_file_id):
             raise PermissionError("AC Mesh-Link approved target or current source generation changed")
+        state = exact_ac_mesh_task_state(site, slot.target, slot.task_id, slot.session_id)
+        if state not in {"DISPATCH_CLAIMED", "COMPLETED"} or (capture and state != "DISPATCH_CLAIMED"):
+            raise PermissionError("AC Mesh-Link task lifecycle does not permit this operation")
         layer = site.directory / "raw"
         domain = layer / "ac_mesh_link"
         folder = domain / f"session-{slot.session_id}"
@@ -109,13 +117,13 @@ def _held_scope(slot):
         _, identity = _pin_raw_object(root, folder, held, directory=True)
         if identity != slot.directory_id:
             raise PermissionError("AC Mesh-Link Raw directory differs from approval")
-        yield site, root, folder, held
+        yield site, root, folder, held, state
 
 
 def _receipt(slot, payload, received_ns):
     return json.dumps({
         "kind": "ac-mesh-link-v9", "schema": 1, "target": asdict(slot.target),
-        "address": slot.address, "session_id": slot.session_id, "sequence": slot.sequence,
+        "address": slot.address, "task_id": slot.task_id, "session_id": slot.session_id, "sequence": slot.sequence,
         "command": C08_MESH_V9, "received_ns": require_id(received_ns),
         "size": len(payload), "raw_sha256": sha256(payload).hexdigest(),
     }, sort_keys=True, separators=(",", ":")).encode("ascii")
@@ -126,7 +134,7 @@ def capture_ac_mesh(slot: AcMeshSlot, *, session: AcMeshHostSession, budget: Res
     """Existing host-owned session only; no credentials, arbitrary command or connection creation."""
     if type(budget) is not ResourceBudget or type(stop) is not Event or not callable(sample):
         raise ValueError("AC Mesh-Link requires typed resource and cancellation evidence")
-    with _held_scope(slot) as (_site, root, folder, _held):
+    with _held_scope(slot, capture=True) as (_site, root, folder, _held, _state):
         if getattr(session, "host", None) != slot.address:
             raise PermissionError("AC Mesh-Link host session differs from approved endpoint")
 
@@ -193,7 +201,7 @@ def _verified_history(projection, *, write):
     if type(projection) is not AcMeshProjection:
         raise PermissionError("AC Mesh-Link approved closed response required")
     slot = projection.slot
-    with _held_scope(slot) as (site, root, folder, held):
+    with _held_scope(slot) as (site, root, folder, held, state):
         raw, raw_id = _pin_raw_object(root, folder / f"{slot.sequence}.raw", held)
         receipt_handle, receipt_id = _pin_raw_object(root, folder / f"{slot.sequence}.receipt", held)
         if (raw_id, receipt_id) != (slot.raw_file_id, slot.receipt_file_id):
@@ -208,21 +216,25 @@ def _verified_history(projection, *, write):
             raise ValueError("AC Mesh-Link Raw bytes or exact scope changed")
         history = site.directory / "history.sqlite3"
         handle, identity = root.api.open_checked(history, held, directory=False, read_control=True,
-                                                 pinned_index=write, snapshot_reader=not write)
+                                                 pinned_index=write and state == 'DISPATCH_CLAIMED',
+                                                 snapshot_reader=not write or state == 'COMPLETED')
         root.acl.check(handle, protected=False)
         if f"{int(identity.volume):016x}" != root.volume_id or bytes(identity.file_id).hex() != slot.history_file_id:
             raise PermissionError("AC Mesh-Link native History differs from approval")
         _no_live_journals(history)
         _rollback_header(next(root.api.snapshot_chunks(handle, root.api.snapshot_length(handle, 1 << 50)), b""))
-        yield site, _rows(projection, payload, stamp)
+        yield site, _rows(projection, payload, stamp), state
 
 
 def publish_ac_mesh(projection: AcMeshProjection, *, stop: Event) -> int:
     if type(stop) is not Event:
         raise ValueError("AC Mesh-Link requires typed stop signal")
-    with _verified_history(projection, write=True) as (site, rows):
+    with _verified_history(projection, write=True) as (site, rows, state):
         if stop.is_set():
             raise AcMeshAnalysisDeferred(projection)
+        # A completed task is immutable: verify previously committed facts on retry.
+        if state == "COMPLETED":
+            return len(read_ac_mesh_observations(site, rows))
         return publish_ac_mesh_observations(site, rows)
 
 
@@ -237,5 +249,5 @@ def run_ac_mesh(slot: AcMeshSlot, *, session: AcMeshHostSession, budget: Resourc
 
 def read_ac_mesh(projection: AcMeshProjection):
     """Read only the exact verified and committed response, never rescan a site."""
-    with _verified_history(projection, write=False) as (site, rows):
+    with _verified_history(projection, write=False) as (site, rows, _state):
         return read_ac_mesh_observations(site, rows)
