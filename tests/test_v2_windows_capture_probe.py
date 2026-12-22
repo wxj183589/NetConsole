@@ -408,6 +408,7 @@ def _assert_native_ground_syslog_completion(sink, site_uuid, run_id):
 def _assert_native_receiver_process_interruption(workspace, root, active):
     import hashlib
     import json
+    import os
     import sys
     from contextlib import closing
 
@@ -425,6 +426,9 @@ def _assert_native_receiver_process_interruption(workspace, root, active):
         (stream / "1.raw").touch(exist_ok=False)
         with closing(Database(stream / index_name).connect()) as index:
             assert index.execute("PRAGMA journal_mode=WAL").fetchone()[0] == "wal"
+        child_env = os.environ.copy()
+        src = str(Path(__file__).resolve().parents[1] / "src")
+        child_env["PYTHONPATH"] = src + os.pathsep + child_env.get("PYTHONPATH", "")
         result = subprocess.run(
             [
                 sys.executable, "-c",
@@ -432,7 +436,7 @@ def _assert_native_receiver_process_interruption(workspace, root, active):
                 " _run_native_receiver_crash(*sys.argv[1:])",
                 str(workspace), str(root), str(active), slot, phase,
             ],
-            cwd=Path(__file__).resolve().parents[1], capture_output=True, timeout=15,
+            cwd=Path(__file__).resolve().parents[1], env=child_env, capture_output=True, timeout=15,
         )
         assert result.returncode == 17, result.stderr.decode(errors="replace")
         markers = [

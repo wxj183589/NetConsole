@@ -1,4 +1,3 @@
-import os
 import tempfile
 from dataclasses import replace
 from pathlib import Path
@@ -26,8 +25,6 @@ def item(seq=1):
 def sink(monkeypatch):
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
     monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
-    if os.name != "posix":
-        pytest.skip("POSIX TEST raw store")
     task = repository_workspace_root() / "test-data" / "NetConsole" / "_runs" / "c01-raw"
     task.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=task) as work:

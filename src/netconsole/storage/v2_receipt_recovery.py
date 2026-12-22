@@ -8,7 +8,7 @@ from dataclasses import dataclass
 
 from netconsole.core.v2_collection_engine import DispatchAdmission, DurableReceipt, Received
 from netconsole.core.v2_identity_contract import MAX_SAFE_INTEGER, ObservationKey
-from netconsole.storage.v2_collection_file_raw import _GENERATION_SEAL, _SOURCE_DESCRIPTOR, FileReceiptSink
+from netconsole.storage.v2_collection_file_raw import _GENERATION_SEAL, _SOURCE_DESCRIPTOR, FileReceiptSink, _directory
 
 _NAME = re.compile(r"([1-9][0-9]{0,15})\.(raw|json)\Z")
 _STAGE = re.compile(r"\.[1-9][0-9]{0,15}\.(?:raw|json)\.[a-zA-Z0-9_-]{8}\.tmp\Z")
@@ -50,13 +50,21 @@ class ReceiptRecoveryScan:
         if self._entries is not None or self._exhausted:
             raise RuntimeError("recovery scan is single use")
         with self.sink._validated():
-            fd = os.open(self.sink.stream_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
-            try:
-                self._entries = os.scandir(fd)
-            except BaseException:
-                os.close(fd)
-                raise
-            self._fd = fd
+            if os.name == "nt":
+                # Windows CRT has no O_DIRECTORY and cannot safely expose a
+                # directory handle to scandir. The sink's reparse check is
+                # repeated before every page below.
+                self.sink._guard()
+                self._entries = os.scandir(self.sink.stream_root)
+                self._fd = None
+            else:
+                fd = os.open(self.sink.stream_root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+                try:
+                    self._entries = os.scandir(fd)
+                except BaseException:
+                    os.close(fd)
+                    raise
+                self._fd = fd
         return self
 
     def __exit__(self, *args):
@@ -72,13 +80,16 @@ class ReceiptRecoveryScan:
 
     def page(self, submit: Callable[[Received, DurableReceipt], DispatchAdmission], *, limit: int = 8) -> RecoveryPage:
         """Up to limit units (including pending notification retry), <=4 MiB raw each."""
-        if self._entries is None or self._fd is None:
+        if self._entries is None:
             raise RuntimeError("use a recovery scan context")
         if type(limit) is not int or not 1 <= limit <= 32 or not callable(submit):
             raise ValueError("invalid recovery page")
         # Guard against mode/root changes even on pages containing no receipt.
         with self.sink._validated():
-            if not os.path.samestat(os.fstat(self._fd), self.sink.stream_root.stat()):
+            if self._fd is None:
+                self.sink._guard()
+                _directory(self.sink.stream_root)
+            elif not os.path.samestat(os.fstat(self._fd), self.sink.stream_root.stat()):
                 raise ValueError("stream authority changed during scan")
         issues = []
         entries = sent = 0
@@ -111,7 +122,10 @@ class ReceiptRecoveryScan:
                     # Cooperating publisher holds the same lock through raw+receipt publication.
                     with self.sink._validated():
                         try:
-                            os.stat(f"{n}.json", dir_fd=self._fd, follow_symlinks=False)
+                            if self._fd is None:
+                                os.stat(self.sink.stream_root / f"{n}.json", follow_symlinks=False)
+                            else:
+                                os.stat(f"{n}.json", dir_fd=self._fd, follow_symlinks=False)
                         except FileNotFoundError:
                             issues.append(RecoveryIssue(n, "RAW_WITHOUT_RECEIPT"))
                     continue
