@@ -1,0 +1,245 @@
+"""Native MR projection: real Raw pair/SQLite with emulated Windows handle pins."""
+
+from contextlib import closing, contextmanager
+from dataclasses import replace
+from hashlib import sha256
+import os
+from threading import Event
+from types import SimpleNamespace
+
+import pytest
+
+from netconsole.application.rail_transit import v2_persistent_mr_mesh_link as mesh
+from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import ApprovedV2CollectorReservation
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _publish_approved_empty_pair
+from netconsole.core.runtime_mode import RuntimeMode
+from netconsole.core.v2_integer_identity import SourceDeviceKey
+from netconsole.repositories import v2_integer_foundation as foundation
+from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment, _ReadOnlySite
+from netconsole.services.online_mr.v2_native_mesh_projection import MR_MESH_COMMAND, parse_native_mr_mesh_rows
+
+# Exact real H3C table field form from the existing mature online MR parser tests.
+_RESPONSE = (f"<MR>{MR_MESH_COMMAND}\n"
+             " Peer Name              Peer MAC       RSSI BSSID          Interface         Link state       Online time\n"
+             " bc5a-3457-7540         bc5a-3457-755f 51   74ad-cb9d-3321 WLAN-MeshLink694  Active(ax)       00h 36m 52s\n"
+             "                        4ce9-e4ef-aae0 30   5cf7-9605-960f WLAN-MeshLink24   Standby(a)       00h 43m 07s\n"
+             "<MR>\n").encode()
+
+
+@pytest.fixture
+def native_mr(tmp_path, monkeypatch):
+    run = tmp_path / "_runs" / "mr-mesh" / "isolated"
+    run.mkdir(parents=True)
+    monkeypatch.setattr(foundation, "test_data_root_base", lambda: tmp_path)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    monkeypatch.delenv("NETCONSOLE_DEV_REAL_DATA", raising=False)
+    site = foundation.IntegerSite(run, 8)
+    site.directory.mkdir()
+    foundation._build_integer_site(site.directory, 8, include_formal_mr_mesh=True)
+    mr = site.register_device("MR", kind="mr")
+    address = site.register_management_address(mr, "BACKUP", "192.0.2.12")
+    source = site.register_source("collector")
+    generation = site.enroll_source_generation(source)
+    key = SourceDeviceKey(source, generation, 10)
+    site.bind_source_device(key, mr)
+    with closing(site._open("tasks", writable=True)) as db, db:
+        db.execute("INSERT INTO tasks(task_id,state) VALUES (11,'DISPATCH_CLAIMED')")
+        db.execute("INSERT INTO sessions(session_id,task_id,source_id,generation_id) VALUES (12,11,?,?)", (source,generation))
+
+    enrollment = TrustedV2CatalogEnrollment(run, 8, "a"*64, "a"*16, "b"*32, "c"*64)
+    reservation = ApprovedV2CollectorReservation(enrollment, "d"*32)
+    target = mesh.IntegerMrMeshTarget(8, key, mr, address, "BACKUP")
+    folder = site.directory / "raw" / "mr_mesh_link" / "session-12"
+    folder.mkdir(parents=True)
+    raw, receipt = folder / "1.raw", folder / "1.receipt"
+    raw.touch()
+    receipt.touch()
+    history = site.directory / "history.sqlite3"
+    identities = {folder: b"s"*16, raw: b"r"*16, receipt: b"i"*16, history: b"h"*16}
+
+    class Api:
+        def open_checked(self, path, _stack, **options):
+            assert options["read_control"]
+            return path, SimpleNamespace(volume=int(enrollment.approved_root_volume_id, 16), file_id=identities.get(path,b"f"*16))
+
+        def snapshot_length(self, path, limit):
+            n = path.stat().st_size
+            if n > limit:
+                raise ValueError("native snapshot exceeds bound")
+            return n
+
+        def read_snapshot(self, path, size):
+            return path.read_bytes()[:size]
+
+        def snapshot_chunks(self, path, size):
+            yield self.read_snapshot(path, min(size, 512))
+
+    root = SimpleNamespace(api=Api(), acl=SimpleNamespace(check=lambda *_args, **_kwargs: None),
+                           volume_id=enrollment.approved_root_volume_id, file_id=enrollment.approved_root_file_id)
+
+    @contextmanager
+    def pin(actual):
+        assert actual == enrollment.root
+        yield root
+
+    @contextmanager
+    def reserve(approved, *, approved_static_file_id, approved_tasks_file_id):
+        assert approved is reservation and approved_static_file_id == "e"*32 and approved_tasks_file_id == "7"*32
+        view = _ReadOnlySite(site.directory, site.site_id, Event())
+        try:
+            yield view
+        finally:
+            view.closed.set()
+
+    events = []
+
+    def flush(path, payload):
+        events.append(path.name)
+        with path.open("rb+") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+
+    monkeypatch.setattr(mesh, "pin_persistent_windows_root", pin)
+    monkeypatch.setattr(mesh, "_reserve_persistent_v2_collector", reserve)
+    monkeypatch.setattr(mesh, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    slot = mesh.ApprovedMrMeshRawSlot(reservation,target,"192.0.2.12",11,12,1,"e"*32,"7"*32,
+                                      identities[history].hex(),identities[folder].hex(),identities[raw].hex(),identities[receipt].hex())
+
+    def confirmed_response(payload=_RESPONSE):
+        # TEST stand-in for the missing independently authorized production MR
+        # producer. Use real shared Raw-first primitive, not fabricated DB facts.
+        body = mesh.canonical_mr_mesh_receipt(slot,payload,1797897600123456789)
+        _publish_approved_empty_pair(root,folder,sequence=1,raw_file_id=slot.raw_file_id,
+            receipt_file_id=slot.receipt_file_id,payload=payload,receipt=body,
+            payload_limit=mesh.MAX_MR_MESH_RAW,receipt_limit=4096,write_and_flush=flush)
+        return mesh.ApprovedMrMeshProjection(slot,sha256(body).hexdigest())
+
+    return site, slot, raw, receipt, events, confirmed_response
+
+
+def test_original_parser_exact_complete_table_no_inferred_radio_or_clock():
+    rows = parse_native_mr_mesh_rows(_RESPONSE)
+    assert rows == (("bc5a-3457-7540","bc5a-3457-755f","74ad-cb9d-3321","WLAN-MeshLink694","Active(ax)",51,"ax","00h 36m 52s"),
+                    ("","4ce9-e4ef-aae0","5cf7-9605-960f","WLAN-MeshLink24","Standby(a)",30,"a","00h 43m 07s"))
+    with pytest.raises(ValueError, match="complete"):
+        parse_native_mr_mesh_rows(_RESPONSE.removesuffix(b"<MR>\n"))
+    with pytest.raises(ValueError, match="unrecognized"):
+        parse_native_mr_mesh_rows(_RESPONSE.replace(b"<MR>\n",b"unparsed response row\n<MR>\n",1))
+
+
+def test_verified_raw_first_history_idempotence_and_exact_read(native_mr):
+    site,slot,raw,receipt,events,confirm = native_mr
+    approval = confirm()
+    assert events == ["1.raw","1.receipt"] and raw.read_bytes() == _RESPONSE
+    with pytest.raises(ValueError, match="committed observations differ"):
+        mesh.read_mr_mesh(approval)
+    assert mesh.project_mr_mesh(approval) == 2
+    assert mesh.project_mr_mesh(approval) == 2
+    rows = mesh.read_mr_mesh(approval)
+    assert len(rows) == 2 and rows[0][3:8] == (slot.target.device_id,slot.target.address_id,
+        slot.target.source.source_id,slot.target.source.generation_id,1797897600123456789)
+    assert tuple(row[8:16] for row in rows) == parse_native_mr_mesh_rows(_RESPONSE)
+    assert raw.read_bytes() == _RESPONSE and sha256(receipt.read_bytes()).hexdigest() == approval.receipt_sha256
+
+
+def test_wrong_scope_and_raw_tampering_do_not_publish(native_mr):
+    site,slot,raw,_,_,confirm=native_mr
+    approval=confirm()
+    with pytest.raises(PermissionError,match="scope changed"):
+        mesh.project_mr_mesh(replace(approval,slot=replace(slot,task_id=99)))
+    with pytest.raises(PermissionError,match="scope changed"):
+        mesh.project_mr_mesh(replace(approval,slot=replace(slot,target=replace(slot.target,role="PRIMARY"))))
+    raw.write_bytes(_RESPONSE+b"tampered")
+    with pytest.raises(ValueError,match="receipt changed"):
+        mesh.project_mr_mesh(approval)
+    with closing(site._open("history")) as db:
+        assert db.execute("SELECT count(*) FROM mr_mesh_link_observations").fetchone() == (0,)
+
+
+def test_failed_or_zero_command_preserves_raw_and_does_not_invent_observation(native_mr):
+    site,_,raw,_,_,confirm=native_mr
+    payload=f"<MR>{MR_MESH_COMMAND}\n% Unrecognized command\n<MR>\n".encode()
+    approval=confirm(payload)
+    with pytest.raises(ValueError,match="complete"):
+        mesh.project_mr_mesh(approval)
+    assert raw.read_bytes()==payload
+    header=_RESPONSE.splitlines()[1]
+    with pytest.raises(ValueError,match="no positive observations"):
+        parse_native_mr_mesh_rows(f"<MR>{MR_MESH_COMMAND}\n".encode()+header+b"\n<MR>\n")
+    with closing(site._open("history")) as db:
+        assert db.execute("SELECT count(*) FROM mr_mesh_link_observations").fetchone()==(0,)
+
+
+def test_stale_generation_and_completed_task_never_backfill(native_mr):
+    site,slot,raw,_,_,confirm=native_mr
+    approval=confirm()
+    with closing(site._open("tasks",writable=True)) as db,db:
+        db.execute("UPDATE tasks SET state='COMPLETED' WHERE task_id=11")
+    with pytest.raises(ValueError,match="committed observations differ"):
+        mesh.project_mr_mesh(approval)
+    with closing(site._open("tasks",writable=True)) as db,db:
+        db.execute("UPDATE tasks SET state='DISPATCH_CLAIMED' WHERE task_id=11")
+    site.enroll_source_generation(slot.target.source.source_id)
+    with pytest.raises(PermissionError,match="scope changed"):
+        mesh.project_mr_mesh(approval)
+    assert raw.read_bytes()==_RESPONSE
+
+
+def test_independently_approved_get_is_exact_and_has_no_inferred_device_clock(native_mr):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from netconsole.backend.v2_persistent_mr_mesh_link import (
+        ApprovedMrMeshHistory,MrMeshHistoryReader,install_mr_mesh_history_route,
+    )
+    site,slot,raw,receipt,_,confirm=native_mr
+    projection=confirm()
+    mesh.project_mr_mesh(projection)
+    with closing(site._open("tasks",writable=True)) as db,db:
+        db.execute("UPDATE tasks SET state='COMPLETED' WHERE task_id=11")
+    before=(raw.read_bytes(),receipt.read_bytes(),(site.directory/"history.sqlite3").read_bytes())
+    launch="a"*32
+    approved=ApprovedMrMeshHistory(projection,launch)
+    authority=[approved]
+    app=FastAPI()
+
+    @app.middleware("http")
+    async def authenticated(request,call_next):
+        request.state.desktop_session_authenticated=request.headers.get("x-test-session")=="approved"
+        return await call_next(request)
+
+    install_mr_mesh_history_route(app,slot.reservation.enrollment,launch,lease_active=lambda:True,
+                                  reader=MrMeshHistoryReader(approved,lambda:authority[0]))
+    client=TestClient(app)
+    path="/api/v2/integer/mr/mesh-link/history"
+    params={"site_id":"8","requested_launch_id":launch}
+    headers={"x-test-session":"approved"}
+    assert client.get(path,params=params).status_code==401
+    assert client.get(path,params={**params,"site_id":"9"},headers=headers).status_code==409
+    response=client.get(path,params=params,headers=headers)
+    assert response.status_code==200 and response.headers["cache-control"]=="no-store"
+    body=response.json()
+    assert body["management_role"]=="BACKUP" and body["management_address"]=="192.0.2.12"
+    assert len(body["items"])==2
+    row=body["items"][0]
+    assert row["received_ns"]=="1797897600123456789" and row["device_clock"] is None
+    assert row["reported_rssi"]==51 and row["reported_link_state"]=="Active(ax)" and row["reported_online_time"]=="00h 36m 52s"
+    assert "radio" not in row and "receipt_sha256" not in row
+    assert (raw.read_bytes(),receipt.read_bytes(),(site.directory/"history.sqlite3").read_bytes())==before
+    authority[0]=None
+    assert client.get(path,params=params,headers=headers).status_code==403
+
+
+def test_optional_history_capability_does_not_rebuild_existing_sites(tmp_path):
+    import sqlite3
+    existing=tmp_path/"10"
+    existing.mkdir()
+    foundation._build_integer_site(existing,10)
+    history=existing/"history.sqlite3"
+    original=history.read_bytes()
+    with pytest.raises(ValueError,match="fresh non-TEST stage"):
+        foundation._build_integer_site(existing,10,include_formal_mr_mesh=True)
+    assert history.read_bytes()==original
+    with closing(sqlite3.connect(history)) as db:
+        assert db.execute("SELECT 1 FROM sqlite_schema WHERE name='mr_mesh_link_observations'").fetchone() is None

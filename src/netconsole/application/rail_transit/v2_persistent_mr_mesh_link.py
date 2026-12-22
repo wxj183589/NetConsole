@@ -1,0 +1,151 @@
+"""Projection of independently witnessed native MR command Raw into History.
+
+No command dispatch or grant issuance is provided here: the existing trusted
+Host must independently pin the exact endpoint, task and completed Raw pair.
+"""
+
+from contextlib import ExitStack, contextmanager
+from dataclasses import asdict, dataclass
+from hashlib import sha256
+from ipaddress import ip_address
+import json
+import re
+
+from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
+    ApprovedV2CollectorReservation, _reserve_persistent_v2_collector,
+)
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+from netconsole.core.runtime_environment import runtime_mode
+from netconsole.core.runtime_mode import RuntimeMode
+from netconsole.core.v2_integer_identity import require_id
+from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
+from netconsole.repositories.v2_persistent_mr_mesh_link import (
+    IntegerMrMeshTarget, current_mr_mesh_scope, publish_mr_mesh_observations, read_mr_mesh_observations,
+)
+from netconsole.services.online_mr.v2_native_mesh_projection import MR_MESH_COMMAND, MAX_MR_MESH_RAW, parse_native_mr_mesh_rows
+from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
+
+_RECEIPT_LIMIT = 4096
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovedMrMeshRawSlot:
+    reservation: ApprovedV2CollectorReservation
+    target: IntegerMrMeshTarget
+    address: str
+    task_id: int
+    session_id: int
+    sequence: int
+    static_file_id: str
+    tasks_file_id: str
+    history_file_id: str
+    directory_id: str
+    raw_file_id: str
+    receipt_file_id: str
+
+    def __post_init__(self):
+        identities = (self.static_file_id, self.tasks_file_id, self.history_file_id, self.directory_id,
+                      self.raw_file_id, self.receipt_file_id)
+        if (type(self.reservation) is not ApprovedV2CollectorReservation or type(self.target) is not IntegerMrMeshTarget
+            or self.target.site_id != self.reservation.enrollment.site_id or type(self.address) is not str
+            or "%" in self.address or len(set(identities)) != len(identities)
+            or any(type(value) is not str or not re.fullmatch("[0-9a-f]{32}", value) for value in identities)
+            or self.reservation.guard_file_id in identities):
+            raise ValueError("MR Mesh-Link requires exact independent native scope and file identities")
+        endpoint = ip_address(self.address)
+        if str(endpoint) != self.address or endpoint.is_unspecified or endpoint.is_multicast or self.address == "255.255.255.255":
+            raise ValueError("MR Mesh-Link requires an approved usable canonical address")
+        for value in (self.task_id, self.session_id, self.sequence):
+            require_id(value)
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovedMrMeshProjection:
+    slot: ApprovedMrMeshRawSlot
+    receipt_sha256: str
+
+    def __post_init__(self):
+        if (type(self.slot) is not ApprovedMrMeshRawSlot or type(self.receipt_sha256) is not str
+            or not re.fullmatch("[0-9a-f]{64}", self.receipt_sha256)):
+            raise ValueError("MR Mesh-Link independently retained receipt witness required")
+
+
+def canonical_mr_mesh_receipt(slot: ApprovedMrMeshRawSlot, payload: bytes, received_ns: int) -> bytes:
+    """Exact wire contract for a future approved producer, not a receipt issuer."""
+    if type(slot) is not ApprovedMrMeshRawSlot or type(payload) is not bytes or not 1 <= len(payload) <= MAX_MR_MESH_RAW:
+        raise ValueError("MR Mesh-Link bounded command output required")
+    return json.dumps({
+        "kind": "mr-mesh-link-command", "schema": 1, "target": asdict(slot.target),
+        "address": slot.address, "task_id": slot.task_id, "session_id": slot.session_id, "sequence": slot.sequence,
+        "command": MR_MESH_COMMAND, "received_ns": require_id(received_ns),
+        "size": len(payload), "raw_sha256": sha256(payload).hexdigest(),
+    }, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+
+@contextmanager
+def _held_verified_mr_observations(approval, *, publish):
+    if runtime_mode() is not RuntimeMode.DESKTOP or type(approval) is not ApprovedMrMeshProjection:
+        raise PermissionError("MR Mesh-Link requires an independently approved exact Desktop Raw receipt")
+    slot = approval.slot
+    enrollment = slot.reservation.enrollment
+    with (
+        _reserve_persistent_v2_collector(slot.reservation, approved_static_file_id=slot.static_file_id,
+                                         approved_tasks_file_id=slot.tasks_file_id) as site,
+        pin_persistent_windows_root(enrollment.root) as root,
+        ExitStack() as held,
+    ):
+        address, task_state = current_mr_mesh_scope(site, slot.target, slot.task_id, slot.session_id)
+        if address != slot.address or (root.volume_id, root.file_id) != (
+            enrollment.approved_root_volume_id, enrollment.approved_root_file_id,
+        ):
+            raise PermissionError("MR Mesh-Link approved root or management address changed")
+        raw_layer = site.directory / "raw"
+        domain = raw_layer / "mr_mesh_link"
+        folder = domain / f"session-{slot.session_id}"
+        _pin_raw_object(root, raw_layer, held, directory=True)
+        _pin_raw_object(root, domain, held, directory=True)
+        _, directory_id = _pin_raw_object(root, folder, held, directory=True)
+        raw, raw_id = _pin_raw_object(root, folder / f"{slot.sequence}.raw", held)
+        receipt_handle, receipt_id = _pin_raw_object(root, folder / f"{slot.sequence}.receipt", held)
+        if (directory_id, raw_id, receipt_id) != (slot.directory_id, slot.raw_file_id, slot.receipt_file_id):
+            raise PermissionError("MR Mesh-Link Raw directory or files differ from approved identities")
+        payload = root.api.read_snapshot(raw, root.api.snapshot_length(raw, MAX_MR_MESH_RAW))
+        receipt = root.api.read_snapshot(receipt_handle, root.api.snapshot_length(receipt_handle, _RECEIPT_LIMIT))
+        if not payload or sha256(receipt).hexdigest() != approval.receipt_sha256:
+            raise ValueError("MR Mesh-Link Raw receipt empty or changed")
+        fields = json.loads(receipt)
+        received = require_id(fields.get("received_ns") if type(fields) is dict else None)
+        if receipt != canonical_mr_mesh_receipt(slot, payload, received):
+            raise ValueError("MR Mesh-Link Raw bytes or exact task/session/command receipt changed")
+        history = site.directory / "history.sqlite3"
+        write = publish and task_state == "DISPATCH_CLAIMED"
+        handle, identity = root.api.open_checked(history, held, directory=False, read_control=True,
+                                                 pinned_index=write, snapshot_reader=not write)
+        root.acl.check(handle, protected=False)
+        if f"{int(identity.volume):016x}" != root.volume_id or bytes(identity.file_id).hex() != slot.history_file_id:
+            raise PermissionError("MR Mesh-Link native History differs from approval")
+        _no_live_journals(history)
+        _rollback_header(next(root.api.snapshot_chunks(handle, root.api.snapshot_length(handle, 1 << 50)), b""))
+        # Only complete one-command table observations are accepted. The
+        # captured command has no device clock field; no calendar or time zone
+        # is inferred from received_ns and the parser never produces radio=1.
+        rows = tuple((
+            slot.session_id, slot.sequence, ordinal, slot.target.device_id, slot.target.address_id,
+            slot.target.source.source_id, slot.target.source.generation_id, received,
+            *record, approval.receipt_sha256,
+        ) for ordinal, record in enumerate(parse_native_mr_mesh_rows(payload), 1))
+        yield site, rows, task_state
+
+
+def project_mr_mesh(approval: ApprovedMrMeshProjection) -> int:
+    """Publish exact positive observations, or verify immutable completed-task retry."""
+    with _held_verified_mr_observations(approval, publish=True) as (site, rows, state):
+        if state == "COMPLETED":
+            return len(read_mr_mesh_observations(site, rows))
+        return publish_mr_mesh_observations(site, rows)
+
+
+def read_mr_mesh(approval: ApprovedMrMeshProjection):
+    """Read exact verified, committed command observations without scanning other runs."""
+    with _held_verified_mr_observations(approval, publish=False) as (site, rows, _state):
+        return read_mr_mesh_observations(site, rows)

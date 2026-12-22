@@ -223,6 +223,28 @@ _AC_MESH_LINK_DDL = """CREATE TABLE ac_mesh_link_observations (
 ) STRICT, WITHOUT ROWID"""
 
 
+_MR_MESH_LINK_DDL = """CREATE TABLE mr_mesh_link_observations (
+    session_id INTEGER NOT NULL CHECK(session_id > 0),
+    sequence INTEGER NOT NULL CHECK(sequence > 0),
+    ordinal INTEGER NOT NULL CHECK(ordinal > 0),
+    device_id INTEGER NOT NULL CHECK(device_id > 0),
+    address_id INTEGER NOT NULL CHECK(address_id > 0),
+    source_id INTEGER NOT NULL CHECK(source_id > 0),
+    generation_id INTEGER NOT NULL CHECK(generation_id > 0),
+    received_ns INTEGER NOT NULL CHECK(received_ns > 0),
+    peer_name TEXT NOT NULL CHECK(length(peer_name) <= 256),
+    peer_mac TEXT NOT NULL CHECK(length(peer_mac) <= 17),
+    bssid TEXT NOT NULL CHECK(length(bssid) <= 17),
+    interface TEXT NOT NULL CHECK(length(interface) BETWEEN 1 AND 80),
+    reported_link_state TEXT NOT NULL CHECK(length(reported_link_state) BETWEEN 1 AND 80),
+    reported_rssi INTEGER NOT NULL,
+    radio_mode TEXT NOT NULL CHECK(length(radio_mode) <= 32),
+    reported_online_time TEXT NOT NULL CHECK(length(reported_online_time) <= 80),
+    receipt_sha256 TEXT NOT NULL CHECK(length(receipt_sha256) = 64),
+    PRIMARY KEY(session_id,sequence,ordinal)
+) STRICT, WITHOUT ROWID"""
+
+
 _STORES = {
     "static": """
         CREATE TABLE organizations (
@@ -1012,17 +1034,17 @@ def _build_integer_site(
     folder: Path, site_id: int, *, snapshot: StaticSnapshotPreflight | None = None,
     include_heartbeat_test_history: bool = False, include_formal_quick_ping: bool = False,
     include_formal_syslog: bool = False, include_formal_heartbeat: bool = False,
-    include_formal_ac_mesh: bool = False,
+    include_formal_ac_mesh: bool = False, include_formal_mr_mesh: bool = False,
 ) -> None:
     """Build one already-admitted directory with the canonical V2 foundation."""
     site_id = require_id(site_id)
     if not isinstance(folder, Path) or not folder.is_dir():
         raise ValueError("integer site build directory must already exist")
-    if (include_formal_quick_ping or include_formal_syslog or include_formal_heartbeat or include_formal_ac_mesh) and (
+    if (include_formal_quick_ping or include_formal_syslog or include_formal_heartbeat or include_formal_ac_mesh or include_formal_mr_mesh) and (
         include_heartbeat_test_history or any(folder.iterdir())
     ):
         capability = ("Quick Ping" if include_formal_quick_ping else "Syslog" if include_formal_syslog
-                      else "Heartbeat" if include_formal_heartbeat else "AC Mesh-Link")
+                      else "Heartbeat" if include_formal_heartbeat else "AC Mesh-Link" if include_formal_ac_mesh else "MR Mesh-Link")
         raise ValueError(f"formal {capability} provisioning requires a fresh non-TEST stage")
     if include_heartbeat_test_history:
         _scoped(folder.parent)
@@ -1047,6 +1069,8 @@ def _build_integer_site(
             if include_formal_syslog and domain in _FORMAL_SYSLOG_SCHEMA:
                 for _kind, _name, _table, ddl in _FORMAL_SYSLOG_SCHEMA[domain]:
                     connection.execute(ddl)
+            if include_formal_mr_mesh and domain == "history":
+                connection.execute(_MR_MESH_LINK_DDL)
             if include_formal_ac_mesh and domain == "history":
                 connection.execute(_AC_MESH_LINK_DDL)
             if include_formal_heartbeat and domain == "history":
