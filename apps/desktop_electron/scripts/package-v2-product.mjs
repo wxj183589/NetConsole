@@ -86,10 +86,22 @@ export function createPnpmInvocation(
     if (!isAbsolute(candidate) || !existsSync(candidate)) {
       throw new Error(`${configured ? V2_PNPM_PATH_ENV : 'npm_execpath'} must point to an existing absolute pnpm CLI`)
     }
-    if (platform !== 'win32' || /\.(?:c?js|mjs)$/iu.test(candidate)) {
+    const isNodeScript = /\.(?:c?js|mjs)$/iu.test(candidate)
+    const isPnpmScript = /(?:^|[\\/])pnpm\.(?:c?js|mjs)$/iu.test(candidate)
+    if (platform === 'win32' && isPnpmScript) {
+      const corepackPath = resolve(dirname(nodePath), 'corepack.cmd')
+      if (existsSync(corepackPath)) {
+        const comspec = env.ComSpec || env.COMSPEC || 'cmd.exe'
+        return {
+          command: comspec,
+          args: ['/d', '/s', '/c', 'call', corepackPath, `pnpm@${V2_PNPM_VERSION}`, ...args],
+        }
+      }
+    }
+    if (platform !== 'win32' || isNodeScript) {
       return {
-        command: platform === 'win32' && /\.(?:c?js|mjs)$/iu.test(candidate) ? nodePath : candidate,
-        args: platform === 'win32' && /\.(?:c?js|mjs)$/iu.test(candidate) ? [candidate, ...args] : args,
+        command: platform === 'win32' && isNodeScript ? nodePath : candidate,
+        args: platform === 'win32' && isNodeScript ? [candidate, ...args] : args,
       }
     }
     const comspec = env.ComSpec || env.COMSPEC || 'cmd.exe'

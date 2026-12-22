@@ -140,19 +140,26 @@ test('does not pass pnpm.cmd as a direct Windows executable', async () => {
   }
 })
 
-test('runs pnpm.mjs through Node when pnpm provides npm_execpath', async () => {
+test('uses the pinned Corepack pnpm when pnpm provides npm_execpath', async () => {
   const root = await mkdtemp(join(tmpdir(), 'netconsole-v2-pnpm-mjs-invocation-'))
   try {
     const pnpm = join(root, 'pnpm.mjs')
     await writeFile(pnpm, 'console.log(process.argv[2])')
-    const nodePath = 'C:\\Program Files\\nodejs\\node.exe'
+    const nodePath = process.execPath
     const invocation = createPnpmInvocation(['--version'], {
-      env: { npm_execpath: pnpm },
+      env: { npm_execpath: pnpm, ComSpec: 'C:\\Windows\\System32\\cmd.exe' },
       platform: 'win32',
       nodePath,
     })
-    assert.equal(invocation.command, nodePath)
-    assert.deepEqual(invocation.args, [pnpm, '--version'])
+    assert.equal(invocation.command, 'C:\\Windows\\System32\\cmd.exe')
+    assert.deepEqual(invocation.args.slice(0, 5), [
+      '/d',
+      '/s',
+      '/c',
+      'call',
+      join(resolve(process.execPath, '..'), 'corepack.cmd'),
+    ])
+    assert.deepEqual(invocation.args.slice(5), ['pnpm@11.16.0', '--version'])
   } finally {
     await rm(root, { recursive: true, force: true })
   }
