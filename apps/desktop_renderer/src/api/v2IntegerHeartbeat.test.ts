@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 
 import {
-  getIntegerHeartbeatFacts, getIntegerHeartbeatReadback, getIntegerHeartbeatStatus,
+  getIntegerHeartbeatFacts, getIntegerHeartbeatHistory, getIntegerHeartbeatReadback, getIntegerHeartbeatStatus,
   startIntegerHeartbeat, stopIntegerHeartbeat, type IntegerHeartbeatFact,
 } from './v2IntegerHeartbeat'
 
@@ -74,5 +74,48 @@ it('rejects invalid request scope before any HTTP call', async () => {
   vi.stubGlobal('fetch', fetchMock)
   await expect(startIntegerHeartbeat({ ...scope, siteId: 9007199254740992 })).rejects.toThrow('Heartbeat')
   await expect(startIntegerHeartbeat({ ...scope, launchId: 'a'.repeat(32) + '\n' })).rejects.toThrow('Heartbeat')
+  expect(fetchMock).not.toHaveBeenCalled()
+})
+
+const priorLaunchId = 'b'.repeat(32)
+const priorPage = {
+  ...binding, prior_launch_id: priorLaunchId, items: [{ sequence: 1, projection: 'FACT', fact }],
+  count: 1, has_more: true, next_cursor: 1,
+}
+
+it('reads an independently scoped prior-run page with an exact slot cursor and no body', async () => {
+  const fetchMock = vi.fn(async () => json({
+    ...priorPage, items: [{ sequence: 2, projection: 'RAW_ONLY', fact: null }], has_more: false, next_cursor: null,
+  }))
+  vi.stubGlobal('fetch', fetchMock)
+  const history = await getIntegerHeartbeatHistory(scope, priorLaunchId, binding.run_id, {
+    afterSequence: 1, limit: 1, signal: new AbortController().signal,
+  })
+  expect(history.items).toEqual([{ sequence: 2, projection: 'RAW_ONLY', fact: null }])
+  const calls = fetchMock.mock.calls as unknown as Array<[RequestInfo | URL, RequestInit?]>
+  const [url, init] = calls[0]!
+  expect(String(url)).toBe(`/api/v2/integer/heartbeat/history?site_id=${scope.siteId}&launch_id=${scope.launchId}&prior_launch_id=${priorLaunchId}&run_id=${binding.run_id}&limit=1&after_sequence=1`)
+  expect(init?.body).toBeUndefined()
+  expect(init?.method).toBeUndefined()
+})
+
+it.each([
+  { ...priorPage, prior_launch_id: 'c'.repeat(32) },
+  { ...priorPage, run_id: 22 },
+  { ...priorPage, next_cursor: 2 },
+  { ...priorPage, items: [{ sequence: 1, projection: 'RAW_ONLY', fact }] },
+  { ...priorPage, items: [{ sequence: 2, projection: 'FACT', fact }] },
+  { ...priorPage, items: [{ sequence: 1, projection: 'FACT', fact: { ...fact, run_id: 7 } }] },
+  { ...priorPage, items: [{ sequence: 1, projection: 'FACT', fact: { ...fact, target: 'unexpected' } }] },
+])('rejects malformed prior provenance, projection or pagination', async payload => {
+  vi.stubGlobal('fetch', vi.fn(async () => json(payload)))
+  await expect(getIntegerHeartbeatHistory(scope, priorLaunchId, binding.run_id, { limit: 1 })).rejects.toThrow('Heartbeat')
+})
+
+it('rejects noncanonical or current-run history input without querying', async () => {
+  const fetchMock = vi.fn()
+  vi.stubGlobal('fetch', fetchMock)
+  await expect(getIntegerHeartbeatHistory(scope, scope.launchId, binding.run_id)).rejects.toThrow('Heartbeat')
+  await expect(getIntegerHeartbeatHistory(scope, priorLaunchId, '01')).rejects.toThrow('Heartbeat')
   expect(fetchMock).not.toHaveBeenCalled()
 })

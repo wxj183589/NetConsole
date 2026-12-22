@@ -48,6 +48,20 @@ export interface IntegerHeartbeatFacts extends IntegerHeartbeatBinding {
   count: number
 }
 
+export type IntegerHeartbeatHistoryItem = {
+  sequence: IntegerWireId
+  projection: 'FACT' | 'RAW_ONLY'
+  fact: IntegerHeartbeatFact | null
+}
+
+export interface IntegerHeartbeatHistoryPage extends IntegerHeartbeatBinding {
+  prior_launch_id: string
+  items: IntegerHeartbeatHistoryItem[]
+  count: number
+  has_more: boolean
+  next_cursor: IntegerWireId | null
+}
+
 const STATES: ReadonlyArray<IntegerHeartbeatState> = [
   'READY', 'RUNNING', 'STOPPED', 'COMPLETED', 'FAILED', 'DRAIN_UNCONFIRMED',
 ]
@@ -61,7 +75,7 @@ export function integerHeartbeatIdText(value: unknown): string | null {
   return text !== null && text === text.trim() ? text : null
 }
 
-function heartbeatPath(scope: IntegerHeartbeatScope, endpoint: 'status' | 'start' | 'stop' | 'readback' | 'facts'): string {
+function heartbeatPath(scope: IntegerHeartbeatScope, endpoint: 'status' | 'start' | 'stop' | 'readback' | 'facts' | 'history'): string {
   const siteId = String(scope.siteId)
   if (
     (typeof scope.siteId === 'number' && !Number.isSafeInteger(scope.siteId))
@@ -140,5 +154,48 @@ export async function getIntegerHeartbeatFacts(
   const response = await apiRequest<IntegerHeartbeatFacts>(heartbeatPath(scope, 'facts'), { signal, coalesce: false })
   assertBinding(scope, response)
   assertFactRows(response, response.facts, response.count)
+  return response
+}
+
+export async function getIntegerHeartbeatHistory(
+  scope: IntegerHeartbeatScope, priorLaunchId: string, runId: string,
+  options: { afterSequence?: IntegerWireId; limit?: number; signal?: AbortSignal } = {},
+): Promise<IntegerHeartbeatHistoryPage> {
+  const { afterSequence, limit = 16, signal } = options
+  const after = afterSequence === undefined ? null : integerHeartbeatIdText(afterSequence)
+  if (
+    priorLaunchId.length !== 32 || !/^[0-9a-f]{32}$/.test(priorLaunchId) || priorLaunchId === scope.launchId
+    || !validIntegerId(runId) || runId !== runId.trim() || (afterSequence !== undefined && after === null)
+    || !Number.isInteger(limit) || limit < 1 || limit > 32
+  ) throw new Error('Heartbeat 历史范围或游标无效')
+  const params = new URLSearchParams({ prior_launch_id: priorLaunchId, run_id: runId, limit: String(limit) })
+  if (after !== null) params.set('after_sequence', after)
+  const response = await apiRequest<IntegerHeartbeatHistoryPage>(`${heartbeatPath(scope, 'history')}&${params}`, {
+    signal, coalesce: false,
+  })
+  assertBinding(scope, response)
+  if (
+    response.prior_launch_id !== priorLaunchId || integerHeartbeatIdText(response.run_id) !== runId
+    || !Array.isArray(response.items) || response.items.length > limit || response.count !== response.items.length
+    || typeof response.has_more !== 'boolean'
+  ) throw new Error('Host 返回的 Heartbeat 历史范围不匹配')
+  let last = BigInt(after ?? '0')
+  const facts: IntegerHeartbeatFact[] = []
+  for (const item of response.items) {
+    const sequence = integerHeartbeatIdText(item?.sequence)
+    if (
+      !item || Object.keys(item).length !== 3 || sequence === null || BigInt(sequence) <= last
+      || (item.projection === 'RAW_ONLY' ? item.fact !== null : (
+        item.projection !== 'FACT' || !item.fact || integerHeartbeatIdText(item.fact.sequence) !== sequence
+      ))
+    ) throw new Error('Host 返回的 Heartbeat 历史槽位无效')
+    last = BigInt(sequence)
+    if (item.fact !== null) facts.push(item.fact)
+  }
+  if (response.has_more
+    ? response.items.length !== limit || integerHeartbeatIdText(response.next_cursor) !== String(last)
+    : response.next_cursor !== null
+  ) throw new Error('Host 返回的 Heartbeat 历史游标不匹配')
+  assertFactRows(response, facts, facts.length)
   return response
 }
