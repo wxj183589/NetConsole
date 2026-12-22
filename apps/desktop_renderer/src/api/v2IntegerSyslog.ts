@@ -1,5 +1,6 @@
 import { apiRequest } from './client'
 import type { IntegerWireId } from './v2IntegerCatalog'
+import type { IntegerSyslogRadioEvent } from './v2SyslogRadioEvent'
 
 export interface IntegerSyslogAddress {
   host: string
@@ -69,6 +70,7 @@ export interface IntegerSyslogHistoryFact {
   message: string
   reported_time_text: string | null
   device_time_with_offset: string | null
+  radio_event?: IntegerSyslogRadioEvent | null
 }
 
 export interface IntegerSyslogHistoryPage {

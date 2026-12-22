@@ -9,6 +9,7 @@ import {
   type IntegerSyslogReadback, type IntegerSyslogStatus,
 } from '../../api/v2IntegerSyslog'
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
+import V2SyslogRadioEventCell from './V2SyslogRadioEventCell.vue'
 
 const props = defineProps<{
   expectedSiteId: string
@@ -340,9 +341,11 @@ onBeforeUnmount(() => {
         <button v-if="historyHasMore && historyCursor !== null" type="button" :disabled="historyState === 'loading'" @click="loadHistory(historyCursor)">下一页</button>
         <p v-if="historyError" class="error" role="alert">{{ historyError }}</p>
         <table v-if="history.length" data-testid="integer-syslog-history">
-          <thead><tr><th>序号</th><th>协议</th><th>来源</th><th>消息</th></tr></thead>
+          <thead><tr><th>序号</th><th>协议</th><th>来源</th><th>设备 / 地址 ID</th><th>接收时间 (ns)</th><th>设备报告时间</th><th>无线事件</th><th>消息</th></tr></thead>
           <tbody><tr v-for="fact in history" :key="String(fact.sequence)">
-            <td>{{ fact.sequence }}</td><td>{{ fact.transport }}</td><td>{{ fact.source_ip }}:{{ fact.source_port }}</td><td>{{ fact.message }}</td>
+            <td>{{ fact.sequence }}</td><td>{{ fact.transport }}</td><td>{{ fact.source_ip }}:{{ fact.source_port }}</td>
+            <td>{{ fact.device_id ?? '未关联' }} / {{ fact.address_id ?? '未关联' }}</td><td>{{ fact.received_ns }}</td><td>{{ fact.reported_time_text ?? '未提供' }}</td>
+            <td><V2SyslogRadioEventCell :event="fact.radio_event" /></td><td>{{ fact.message }}</td>
           </tr></tbody>
         </table>
         <p v-else-if="historyState === 'ready'">没有已批准的 History 数据。</p>

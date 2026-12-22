@@ -103,7 +103,7 @@ describe('standalone V2 integer Syslog view', () => {
     mocks.getIntegerSyslogReadback.mockResolvedValue({ ...running, readback: [], count: 0 })
     mocks.getIntegerSyslogHistory.mockResolvedValue({
       ...running, capture_launch_id: 'b'.repeat(32), run_id: '1', session_id: '2', raw_stream_id: '3', segment_id: '4',
-      items: [{ sequence: '5', transport: 'UDP', source_ip: '192.0.2.1', source_port: 514, received_ns: '6', device_id: null, address_id: null, mapping_state: 'UNMAPPED', parse_state: 'OK', format: 'RFC3164', priority: 13, message: 'bounded', reported_time_text: null, device_time_with_offset: null }],
+      items: [{ sequence: '5', transport: 'UDP', source_ip: '192.0.2.1', source_port: 514, received_ns: '6', device_id: null, address_id: null, mapping_state: 'UNMAPPED', parse_state: 'OK', format: 'RFC3164', priority: 13, message: 'bounded', reported_time_text: 'Dec 22 12:00:00', device_time_with_offset: null, radio_event: { state: 'PARSED', family: 'WMESH', event_type: 'MESH_ACTIVELINK_SWITCH', peer_mac: '02:00:00:00:00:01', previous_peer_mac: null, reported_rssi: 0, previous_reported_rssi: null, interface_name: null, physical_state: null, reason_code: null, switch_reason_code: 0, old_active_link_missing: true } }],
       has_more: false, next_cursor: null,
     })
     const wrapper = mount(V2IntegerSyslogView, {
@@ -120,6 +120,8 @@ describe('standalone V2 integer Syslog view', () => {
       limit: 32, signal: expect.any(AbortSignal),
     })
     expect(wrapper.get('[data-testid="integer-syslog-history"]').text()).toContain('bounded')
+    expect(wrapper.get('[data-testid="syslog-radio-event"]').text()).toContain('原链路')
+    expect(wrapper.get('[data-testid="integer-syslog-history"]').text()).toContain('Dec 22 12:00:00')
     expect(wrapper.findAll('[data-testid="integer-syslog-readback"]')).toHaveLength(0)
     wrapper.unmount()
   })
