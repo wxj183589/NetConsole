@@ -128,24 +128,39 @@ _COLLECTION_SESSIONS_DDL = """CREATE TABLE sessions (
 ) STRICT"""
 
 
-def _verify_exact_table(connection: sqlite3.Connection, table: str, ddl: str, label: str) -> None:
+def _verify_exact_table(
+    connection: sqlite3.Connection, table: str, ddl: str, label: str, *, schema: str = "main",
+) -> None:
+    if schema not in {"main", "history_db"}:
+        raise ValueError("unsupported SQLite schema name")
     row = connection.execute(
-        "SELECT sql FROM sqlite_schema WHERE type='table' AND name=?", (table,),
+        f"SELECT sql FROM {schema}.sqlite_schema WHERE type='table' AND name=?", (table,),
     ).fetchone()
     if row is None or " ".join(row[0].split()) != " ".join(ddl.split()):
         raise ValueError(f"{label} schema is missing or differs from the V2 contract")
     if connection.execute(
-        "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name=?", (table,),
+        f"SELECT 1 FROM {schema}.sqlite_schema WHERE type='trigger' AND tbl_name=?", (table,),
     ).fetchone():
         raise ValueError(f"{label} schema cannot contain triggers")
 
 
-def _verify_collection_schema(connection: sqlite3.Connection, domain: str) -> None:
+def _verify_collection_schema(connection: sqlite3.Connection, domain: str, *, schema: str = "main") -> None:
+    if schema not in {"main", "history_db"}:
+        raise ValueError("unsupported SQLite schema name")
     if domain == "tasks":
-        _verify_exact_table(connection, "collection_admissions", _COLLECTION_ADMISSION_DDL, "Tasks collection admission")
+        _verify_exact_table(
+            connection, "collection_admissions", _COLLECTION_ADMISSION_DDL,
+            "Tasks collection admission", schema=schema,
+        )
     elif domain == "history":
-        _verify_exact_table(connection, "collection_history_index", _COLLECTION_HISTORY_INDEX_DDL, "History collection index")
-        row = connection.execute("SELECT type,tbl_name,sql FROM sqlite_schema WHERE name=?", ("collection_history_target_time",)).fetchone()
+        _verify_exact_table(
+            connection, "collection_history_index", _COLLECTION_HISTORY_INDEX_DDL,
+            "History collection index", schema=schema,
+        )
+        row = connection.execute(
+            f"SELECT type,tbl_name,sql FROM {schema}.sqlite_schema WHERE name=?",
+            ("collection_history_target_time",),
+        ).fetchone()
         if row is None or row[:2] != ("index", "collection_history_index") or " ".join(row[2].split()) != " ".join(_COLLECTION_HISTORY_LOOKUP_DDL.split()):
             raise ValueError("History collection index lookup differs from the V2 contract")
 

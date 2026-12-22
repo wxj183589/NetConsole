@@ -149,21 +149,15 @@ def _tasks_history_transaction(site: _ReadOnlySite) -> Iterator[sqlite3.Connecti
             (site.site_id, "tasks", _SCHEMA_VERSION),
         ]:
             raise ValueError("persistent collection Tasks identity mismatch")
-        with closing(sqlite3.connect(history_path.as_uri() + "?mode=rw", uri=True)) as history:
-            history.execute("PRAGMA query_only=ON")
-            if history.execute("PRAGMA journal_mode").fetchone() != ("delete",):
-                raise ValueError("persistent collection History requires DELETE rollback journal mode")
-            if history.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
-                (site.site_id, "history", _SCHEMA_VERSION),
-            ]:
-                raise ValueError("persistent collection History identity mismatch")
-            _verify_collection_schema(history, "history")
         db.execute("ATTACH DATABASE ? AS history_db", (history_path.as_uri() + "?mode=rw",))
         try:
+            if db.execute("PRAGMA history_db.journal_mode").fetchone() != ("delete",):
+                raise ValueError("persistent collection History requires DELETE rollback journal mode")
             if db.execute("SELECT site_id,domain,version FROM history_db.site_meta LIMIT 2").fetchall() != [
                 (site.site_id, "history", _SCHEMA_VERSION),
             ]:
                 raise ValueError("persistent collection History identity changed before commit")
+            _verify_collection_schema(db, "history", schema="history_db")
             db.execute("BEGIN IMMEDIATE")
             try:
                 _verify_collection_schema(db, "tasks")

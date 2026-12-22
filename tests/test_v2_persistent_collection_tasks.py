@@ -91,6 +91,29 @@ def test_terminal_commit_is_atomic_when_tasks_database_is_locked(collection_site
         assert db.execute("SELECT state FROM tasks WHERE task_id=?", (admission.task_id,)).fetchone() == ("RUNNING",)
 
 
+def test_terminal_commit_uses_attached_history_and_keeps_both_domains_consistent(collection_site):
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    admission = admit_collection_task(
+        view, operation="SYSLOG", session_id=None, source_id=None, generation_id=None,
+        device_id=None, address_id=None, role=None, admitted_at_ns=30,
+    )
+    transition_collection_task(view, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
+    transition_collection_task(view, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+
+    finish_collection_task(view, admission, outcome="RAW_ONLY", fact_count=4, observed_at_ns=31)
+
+    with closing(sqlite3.connect(collection_site.directory / "tasks.sqlite3")) as tasks:
+        assert tasks.execute(
+            "SELECT state,outcome,fact_count FROM tasks JOIN collection_admissions USING(task_id) WHERE task_id=?",
+            (admission.task_id,),
+        ).fetchone() == ("RAW_ONLY", "RAW_ONLY", 4)
+    with closing(sqlite3.connect(collection_site.directory / "history.sqlite3")) as history:
+        assert history.execute(
+            "SELECT task_id,outcome,fact_count FROM collection_history_index WHERE task_id=?",
+            (admission.task_id,),
+        ).fetchone() == (admission.task_id, "RAW_ONLY", 4)
+
+
 def test_site_level_syslog_admission_keeps_device_scope_empty_and_replays_raw(collection_site):
     view = _ReadOnlySite(collection_site.directory, 1, Event())
     admission = admit_collection_task(
