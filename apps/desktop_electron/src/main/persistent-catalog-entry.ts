@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path'
 import { launchApprovedCatalog, type ApprovedCatalogActivation, type OwnedPersistentCatalog } from '../../scripts/persistent-catalog-launch.mjs'
 import { runStaticCatalogImport } from '../../scripts/persistent-catalog-import-action.mjs'
 import { runStaticCatalogExport } from '../../scripts/persistent-catalog-export-action.mjs'
-import { runCatalogSiteWindows } from '../../scripts/persistent-catalog-switch.mjs'
+import { bindCatalogWindowTitle, catalogSiteMenu, runCatalogSiteWindows } from '../../scripts/persistent-catalog-switch.mjs'
 import { installWindowSecurity, isTrustedRendererSender, secureWebPreferences } from './security'
 
 /** Both source and packaged launchers use the fixed per-user operator authority.
@@ -83,6 +83,7 @@ async function presentPersistentCatalog(
     show: false, width: 1120, height: 760,
     webPreferences: { ...webPreferences, partition: 'v2-catalog-' + owned.launchId },
   })
+  bindCatalogWindowTitle(window, owned, surface)
   setWindow(window)
   const closing = new Promise<void>(resolveClose => window.once('closed', resolveClose))
   const partition = window.webContents.session
@@ -148,22 +149,13 @@ async function presentPersistentCatalog(
     })
   }
   if (fileMenu.length) menu.push({ label: '文件', submenu: fileMenu })
-  if (owned.siteChoices.length > 1) {
-    menu.push({
-      label: '局点',
-      submenu: owned.siteChoices.map(siteId => ({
-        label: `局点 ${siteId}`,
-        enabled: siteId !== owned.siteId,
-        click: () => {
-          if (!fileActionPending && isCurrent()) {
-            nextSite = siteId
-            window.close()
-          }
-        },
-      })),
-    })
-  }
-  if (menu.length) window.setMenu(Menu.buildFromTemplate(menu))
+  menu.push(catalogSiteMenu(owned, siteId => {
+    if (!fileActionPending && isCurrent()) {
+      nextSite = siteId
+      window.close()
+    }
+  }))
+  window.setMenu(Menu.buildFromTemplate(menu))
   installWindowSecurity(window, () => [owned.baseUrl], () => [], false)
   window.webContents.on('will-navigate', (event, url) => { if (url !== target) event.preventDefault() })
   window.webContents.on('will-redirect', (event, url) => { if (url !== target) event.preventDefault() })

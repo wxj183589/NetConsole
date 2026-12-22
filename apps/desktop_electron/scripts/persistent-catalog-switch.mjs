@@ -1,3 +1,22 @@
+/** Render only the exact protected selection and roster supplied by the owned child. */
+export function bindCatalogWindowTitle(window, owned, surface) {
+  const title = `NetConsole V2 · ${surface === 'product' ? '基础资料' : '只读目录'} · 局点 ${owned.siteId}`
+  window.setTitle(title)
+  window.on('page-title-updated', event => {
+    event.preventDefault()
+    window.setTitle(title)
+  })
+}
+
+export function catalogSiteMenu(owned, selectSite) {
+  return {
+    label: '局点',
+    submenu: owned.siteChoices.map(siteId => siteId === owned.siteId
+      ? { label: `当前局点 ${siteId}`, enabled: false }
+      : { label: `切换至局点 ${siteId}`, click: () => selectSite(siteId) }),
+  }
+}
+
 /** A new window never opens before the previous child has proved clean closure. */
 export async function runCatalogSiteWindows({ launch, present, isStopping }) {
   let request
