@@ -3,7 +3,7 @@
 import re
 import sqlite3
 
-from fastapi import FastAPI, HTTPException, Query, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_fit_ap_resources import read_fit_ap_resource_current
@@ -23,10 +23,12 @@ def _id(value: str) -> int:
 def install_persistent_fit_ap_resources_route(app: FastAPI, site, launch_id: str) -> None:
     @app.get("/api/v2/integer/catalog/ac-fit-ap-resources")
     def ac_fit_ap_resources(
-        response: Response, site_id: str, requested_launch_id: str,
+        request: Request, response: Response, site_id: str, requested_launch_id: str,
         ac_id: str, address_id: str, limit: int = Query(100, ge=1, le=1000),
     ) -> dict:
         response.headers.update(_NO_STORE)
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=_NO_STORE)
         if (site_id, requested_launch_id) != (str(site.site_id), launch_id):
             raise HTTPException(409, "persistent V2 AC resource scope changed", headers=_NO_STORE)
         # FastAPI has already validated the bounded limit; identity and site
