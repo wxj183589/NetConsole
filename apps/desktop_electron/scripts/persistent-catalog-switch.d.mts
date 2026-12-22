@@ -7,3 +7,4 @@ export function runCatalogSiteWindows(options: {
 
 export function bindCatalogWindowTitle(window: Electron.BrowserWindow, owned: OwnedPersistentCatalog, surface: 'catalog' | 'product'): void
 export function catalogSiteMenu(owned: OwnedPersistentCatalog, selectSite: (siteId: string) => void): Electron.MenuItemConstructorOptions
+export function catalogQuickPingPreparationMenu(showNotice: (notice: Electron.MessageBoxOptions) => void): Electron.MenuItemConstructorOptions

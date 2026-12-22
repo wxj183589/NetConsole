@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { bindCatalogWindowTitle, catalogSiteMenu, runCatalogSiteWindows } from './persistent-catalog-switch.mjs'
+import { bindCatalogWindowTitle, catalogQuickPingPreparationMenu, catalogSiteMenu, runCatalogSiteWindows } from './persistent-catalog-switch.mjs'
 
 const a = '9007199254740993'
 const b = '9007199254740994'
@@ -83,4 +83,18 @@ test('site menu always presents current exact ID, only roster alternatives selec
   menu.submenu[0].click()
   assert.deepEqual(menu.submenu[1], { label: `当前局点 ${b}`, enabled: false })
   assert.deepEqual(choices, [a])
+})
+
+test('Quick Ping native menu explains the independent operator path without authorizing', () => {
+  const notices = []
+  const menu = catalogQuickPingPreparationMenu(notice => notices.push(notice))
+  assert.equal(menu.label, 'Quick Ping')
+  assert.equal(notices.length, 0)
+  menu.submenu[0].click()
+  assert.equal(notices.length, 1)
+  assert.match(notices[0].message, /独立批准.*不验证或授予权限/)
+  assert.match(notices[0].detail, /关闭 V2 产品后/)
+  assert.match(notices[0].detail, /--inspect-intent/)
+  assert.match(notices[0].detail, /--verify-intent/)
+  assert.match(notices[0].detail, /READY_FOR_EXPLICIT_PREPARE.*--confirm-prepare/)
 })
