@@ -21,6 +21,7 @@ from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (
     TrustedQuickPingPreparationApproval, _held_quick_ping_history, _require_history_schema,
     abandon_persistent_quick_ping_preparation, prepare_persistent_quick_ping,
 )
+from netconsole.application.rail_transit.v2_persistent_quick_ping_native import verify_bundled_quick_ping_tools
 from netconsole.application.rail_transit.v2_persistent_quick_ping_raw import TrustedQuickPingRawSlot
 from netconsole.application.rail_transit.v2_persistent_quick_ping_raw_provision import (
     provision_persistent_quick_ping_raw,
@@ -152,7 +153,7 @@ def _verify_preparation_data(approval: TrustedQuickPingPreparationApproval, raw_
 
 
 def verify_fixed_product_quick_ping(operator: Path) -> str:
-    """Prove the exact intent matches actual native DATA without changing it."""
+    """Verify exact native DATA and pinned bundled tools without changing either."""
     return _read_preparation(operator, verify_data=True)
 
 
@@ -164,6 +165,8 @@ def _read_preparation(
         if verify_data:
             stage("data")
             _verify_preparation_data(approval, intent["raw_layer_id"])
+            stage("tools")
+            verify_bundled_quick_ping_tools()
         stage("intent-time")
         _require_current_intent(intent)
         scope = _describe_preparation(approval, intent)
@@ -199,6 +202,7 @@ def _read_only_preparation_status(operator: Path, *, verify_data: bool) -> tuple
             "intent-fields": "INTENT_UNCONFIRMED",
             "grant": "GRANT_UNCONFIRMED_OR_OCCUPIED",
             "data": "DATA_UNCONFIRMED",
+            "tools": "TOOLS_UNCONFIRMED",
             "close": "READBACK_UNCONFIRMED",
         }[phase], None
     return ("READY_FOR_EXPLICIT_PREPARE" if verify_data else "INTENT_INSPECTED_DATA_NOT_VERIFIED"), scope
@@ -331,9 +335,10 @@ def main(argv: list[str] | None = None) -> int:
             print(scope)
             print(f"NETCONSOLE_V2_QUICK_PING_{status}")
             if verify_data:
+                print("Verified bundled fping files; they will be checked again at execution.")
                 print("Recheck with --confirm-prepare and explicitly type PREPARE; verification is not authorization.")
             else:
-                print("Use --verify-intent after closing the product; inspection alone does not preflight DATA.")
+                print("Use --verify-intent after closing the product; inspection alone does not preflight DATA or tools.")
             print("No data changed and no collection started.")
             return 0
         result = prepare_fixed_product_quick_ping(operator, confirm=confirm, review=print)

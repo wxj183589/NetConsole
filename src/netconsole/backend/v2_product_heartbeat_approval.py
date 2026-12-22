@@ -18,7 +18,7 @@ from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_
 from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import _create_file
 from netconsole.backend.electron_integer_heartbeat import IntegerHeartbeatDesktopApplication
 from netconsole.core.v2_integer_identity import decode_id
-from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
+from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatalogEnrollment, TrustedV2CatalogEnrollment
 from netconsole.storage.v2_catalog_operator_receipt import (
     ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation, _hex, _protected_profile,
 )
@@ -225,18 +225,62 @@ def build_product_native_heartbeat_approval(
     return _make_approval(selection, receipt, launch, _read_native_grant(selection, receipt, launch))
 
 
+@dataclass(frozen=True, slots=True)
+class ProductHeartbeatFactory:
+    """Opaque bound first-party owner factory, never a renderer DTO."""
+
+    selection: ApprovedCatalogSelection
+    receipt: ApprovedCatalogReceipt
+    launch_id: str
+    _grant: _Grant
+
+    def __post_init__(self):
+        if (
+            type(self.selection) is not ApprovedCatalogSelection or self.selection.additive
+            or type(self.receipt) is not ApprovedCatalogReceipt or self.receipt.primary_site_id is not None
+            or type(self._grant) is not _Grant or self.launch_id != self._grant.launch_id
+            or self.selection.location != self._grant.catalog_location
+            or self.selection.site_id != self.receipt.site_id
+            or self._grant.slots[0].reservation.enrollment != TrustedV2CatalogEnrollment(
+                self.receipt.root, self.receipt.site_id, self.receipt.ready_marker_sha256,
+                self.receipt.root_volume_id, self.receipt.root_file_id, self.receipt.static_snapshot_sha256,
+            )
+        ):
+            raise ValueError("Heartbeat factory requires its exact protected primary grant")
+
+    @property
+    def live_static_enrollment(self) -> TrustedLiveStaticCatalogEnrollment:
+        first = self._grant.slots[0]
+        return TrustedLiveStaticCatalogEnrollment(first.reservation.enrollment, first.static_file_id)
+
+    @property
+    def run_id(self) -> int:
+        return self._grant.slots[0].run_id
+
+    def matches(self, enrollment: TrustedV2CatalogEnrollment, launch_id: str) -> bool:
+        return self.live_static_enrollment.catalog == enrollment and self.launch_id == launch_id
+
+    def require_current(self) -> None:
+        """Current-run readback is not a permanent History read grant."""
+        try:
+            current = _read_native_grant(self.selection, self.receipt, self.launch_id)
+            if current != self._grant:
+                raise PermissionError("native Heartbeat approval changed since binding")
+        except (OSError, RuntimeError, TypeError, ValueError):
+            raise PermissionError("native Heartbeat approval no longer available") from None
+
+    def __call__(self) -> IntegerHeartbeatDesktopApplication:
+        return IntegerHeartbeatDesktopApplication.from_native_run(
+            _make_approval(self.selection, self.receipt, self.launch_id, self._grant),
+        )
+
+
 def bind_product_heartbeat_factory(
     selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, launch: str,
-):
+) -> ProductHeartbeatFactory | None:
     """Bind a lazy product factory; unavailable approval does not block Catalog."""
     try:
         grant = _read_native_grant(selection, receipt, launch)
     except (OSError, ValueError, TypeError, RuntimeError):
         return None
-
-    def factory() -> IntegerHeartbeatDesktopApplication:
-        return IntegerHeartbeatDesktopApplication.from_native_run(
-            _make_approval(selection, receipt, launch, grant),
-        )
-
-    return factory
+    return ProductHeartbeatFactory(selection, receipt, launch, grant)

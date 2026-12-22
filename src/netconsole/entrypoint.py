@@ -458,6 +458,10 @@ def _validate_data_root_from_installer(arguments: list[str]) -> int:
 
 
 def main() -> int:
+    if len(sys.argv) >= 2 and sys.argv[1] == "--v2-native-launch-prepare":
+        from netconsole.backend.v2_product_native_launch_prepare import packaged_main
+
+        return packaged_main()
     if len(sys.argv) >= 2 and sys.argv[1] == "--v2-quick-ping-prepare":
         from netconsole.backend.v2_product_quick_ping_prepare import packaged_main
 

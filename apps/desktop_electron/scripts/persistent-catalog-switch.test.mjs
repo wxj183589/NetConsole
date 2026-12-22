@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { bindCatalogWindowTitle, catalogQuickPingPreparationMenu, catalogSiteMenu, runCatalogSiteWindows } from './persistent-catalog-switch.mjs'
+import { bindCatalogWindowTitle, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, runCatalogSiteWindows } from './persistent-catalog-switch.mjs'
 
 const a = '9007199254740993'
 const b = '9007199254740994'
@@ -111,4 +111,78 @@ test('packaged preparation notice prints the exact frozen interactive command, n
   }
   assert.match(detail, /键入 PREPARE/)
   assert.doesNotMatch(detail, /python -m|--operator-directory|--allow-production-write/)
+})
+
+test('operator recheck holds presented owner and refuses switching before closure proof', async () => {
+  const events = []
+  let noticeReady
+  const notice = new Promise(resolve => { noticeReady = resolve })
+  let recheck
+  const operator = new Promise(resolve => { recheck = resolve })
+  let attempts = 0
+  const run = runCatalogSiteWindows({
+    isStopping: () => false,
+    launch: async (site = a) => ({ siteId: site, siteChoices: [a, b], close: async () => {
+      events.push(['close', site])
+      if (site === a && ++attempts === 1) throw new Error('unconfirmed')
+    } }),
+    present: async owned => {
+      events.push(['window', owned.siteId])
+      return owned.siteId === a ? b : undefined
+    },
+    onCloseUnconfirmed: async () => { events.push(['notice']); noticeReady(); await operator },
+  })
+  await notice
+  assert.deepEqual(events, [['window', a], ['close', a], ['notice']])
+  recheck()
+  await run
+  assert.deepEqual(events, [['window', a], ['close', a], ['notice'], ['close', a], ['window', b], ['close', b]])
+})
+
+test('unpresented recovery candidate is held until process-exit proof, even on recovery failure', async () => {
+  const events = []
+  let count = 0
+  const fail = () => {
+    let attempts = 0
+    return Object.assign(new Error('startup timeout'), { childClosed: false, retryClose: async () => {
+      events.push(['check', count])
+      if (++attempts === 1) throw new Error('not closed')
+    } })
+  }
+  await assert.rejects(runCatalogSiteWindows({
+    isStopping: () => false,
+    launch: async (site = a) => {
+      events.push(['launch', site])
+      if (++count > 1) throw fail()
+      return { siteId: site, siteChoices: [a, b], close: async () => { events.push(['close', site]) } }
+    },
+    present: async () => b,
+    onCloseUnconfirmed: async () => { events.push(['notice', count]) },
+  }), /startup timeout/)
+  assert.deepEqual(events, [
+    ['launch', a], ['close', a], ['launch', b], ['check', 2], ['notice', 2], ['check', 2],
+    ['launch', a], ['check', 3], ['notice', 3], ['check', 3],
+  ])
+})
+
+test('native-launch menu only instructs exact interactive identity preparation separately from grant', () => {
+  for (const [packaged, command] of [
+    [false, 'python -m netconsole.backend.v2_product_native_launch_prepare --confirm-prepare'],
+    [true, '.\\resources\\backend\\NetConsoleBackend.exe --v2-native-launch-prepare --confirm-prepare'],
+  ]) {
+    const notices = []
+    const menu = catalogNativeLaunchPreparationMenu(notice => notices.push(notice), packaged)
+    assert.equal(menu.label, '原生启动')
+    assert.equal(notices.length, 0)
+    menu.submenu[0].click()
+    assert.equal(notices.length, 1)
+    assert.match(notices[0].message, /不签发任何采集授权.*不会执行命令或启动采集/)
+    const detail = notices[0].detail
+    assert.match(detail, /正常关闭 V2 产品并确认后端排空后/)
+    assert.ok(detail.includes(command))
+    assert.match(detail, /15 分钟.*键入 PREPARE/)
+    assert.match(detail, /独立操作员提供与该启动 ID 匹配的业务采集授权/)
+    assert.match(detail, /不会覆盖或自动删除/)
+    assert.doesNotMatch(detail, /--allow-production-write|--operator-directory|--start/)
+  }
 })

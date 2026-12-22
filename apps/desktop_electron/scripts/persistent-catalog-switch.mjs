@@ -41,8 +41,50 @@ export function catalogQuickPingPreparationMenu(showNotice, packaged = false) {
   }
 }
 
+/** Preparing an identity is not a collector grant, and this menu only displays instructions. */
+export function catalogNativeLaunchPreparationMenu(showNotice, packaged = false) {
+  const command = packaged
+    ? '.\\resources\\backend\\NetConsoleBackend.exe --v2-native-launch-prepare --confirm-prepare'
+    : 'python -m netconsole.backend.v2_product_native_launch_prepare --confirm-prepare'
+  const consoleLocation = packaged ? '安装目录中的 Windows 本地交互控制台' : '受信任的 Windows 源码发行版的本地交互控制台'
+  return {
+    label: '原生启动',
+    submenu: [{
+      label: '一次性启动身份准备说明…',
+      click: () => showNotice({
+        type: 'info',
+        title: 'Heartbeat / Syslog 原生启动身份准备',
+        message: '仅准备一次性启动身份，不签发任何采集授权；当前菜单不会执行命令或启动采集。',
+        detail: `正常关闭 V2 产品并确认后端排空后，在${consoleLocation}运行：\n`
+          + `${command}\n`
+          + '核对控制台显示的已登记局点、新启动 ID 和 15 分钟有效期，并明确键入 PREPARE。\n'
+          + '随后仍须独立操作员提供与该启动 ID 匹配的业务采集授权。重新打开产品不会自动采集。\n'
+          + '已有启动票据不会覆盖或自动删除；如已过期、已消费或状态不明，请按批准的人工恢复流程核查。',
+      }),
+    }],
+  }
+}
+
 /** A new window never opens before the previous child has proved clean closure. */
-export async function runCatalogSiteWindows({ launch, present, isStopping }) {
+export async function runCatalogSiteWindows({ launch, present, isStopping, onCloseUnconfirmed }) {
+  async function proveClose(close) {
+    if (!onCloseUnconfirmed) return close()
+    for (;;) {
+      try { await close(); return } catch {
+        // The operator can request another bounded observation. A failed
+        // notice must not cause teardown or a new owner either.
+        try { await onCloseUnconfirmed() } catch { await new Promise(() => {}) }
+      }
+    }
+  }
+  async function proveFailedLaunch(error) {
+    if (error?.childClosed === true) return true
+    if (typeof error?.retryClose !== 'function' || !onCloseUnconfirmed) return false
+    // A failed, unpresented candidate may only be retired after observed
+    // process exit. No renderer token was given out during its launch.
+    await proveClose(error.retryClose)
+    return true
+  }
   let request
   let previous
   for (;;) {
@@ -51,16 +93,19 @@ export async function runCatalogSiteWindows({ launch, present, isStopping }) {
     try {
       owned = await launch(request)
     } catch (error) {
-      if (error?.childClosed !== true || previous === undefined || isStopping()) throw error
+      if (!await proveFailedLaunch(error) || previous === undefined || isStopping()) throw error
       // Recovery uses a new independently approved prior site; never reuse a
       // stale process, endpoint, renderer or token.
-      owned = await launch(previous)
+      try { owned = await launch(previous) } catch (recoveryError) {
+        await proveFailedLaunch(recoveryError)
+        throw recoveryError
+      }
     }
     let choice
     try {
       if (!isStopping()) choice = await present(owned)
     } finally {
-      await owned.close()
+      await proveClose(owned.close)
     }
     if (isStopping() || choice === undefined) return
     if (choice === owned.siteId || !owned.siteChoices.includes(choice)) {

@@ -86,6 +86,7 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
         self._used = False
         self._cursor = 0
         self._rows = []
+        self._rows_lock = Lock()
         self._lock = Lock()
 
     @property
@@ -137,12 +138,13 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
             except BaseException:
                 self._cursor = len(self.approval.slots)
                 raise
-            self._rows.extend(rows)
+            with self._rows_lock:
+                self._rows.extend(rows)
 
     def read_facts(self):
         # Current-run observations already verified synchronously with Raw and
         # History. Reopening prior slots still needs the independent read type.
-        with self._lock:
+        with self._rows_lock:
             return tuple(dict(zip(_FACT_FIELDS, row, strict=True)) for row in self._rows)
 
     def close_after_confirmed_exit(self):

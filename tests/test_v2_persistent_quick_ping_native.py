@@ -147,6 +147,24 @@ def test_frozen_product_pins_exact_installed_tool_pair_through_child_exit(frozen
     assert not opened and not registry and budget.snapshot().active == 0
 
 
+@pytest.mark.parametrize("failure", [None, "missing-dll", "changed-exe", "changed-dll"])
+def test_read_only_tool_verifier_pins_exact_frozen_bytes_without_collection(frozen_tools, monkeypatch, failure):
+    _, _, tools, opened = frozen_tools
+    monkeypatch.setattr(native.subprocess, "Popen", lambda *_a, **_kw: pytest.fail("preflight launched a process"))
+    monkeypatch.setattr(native, "default_process_budget", lambda: pytest.fail("preflight reserved a process"))
+    if failure == "missing-dll":
+        (tools / "cygwin1.dll").unlink()
+        with pytest.raises(FileNotFoundError):
+            native.verify_bundled_quick_ping_tools()
+    elif failure:
+        (tools / ("fping.exe" if failure == "changed-exe" else "cygwin1.dll")).write_bytes(b"wrong bundle")
+        with pytest.raises(ValueError, match="digest mismatch"):
+            native.verify_bundled_quick_ping_tools()
+    else:
+        native.verify_bundled_quick_ping_tools()
+    assert not opened
+
+
 @pytest.mark.parametrize("failure", ["wrong-meipass", "wrong-executable", "wrong-layout", "missing-dll",
                                      "changed-exe", "changed-dll"])
 def test_frozen_tool_failure_is_prelaunch_and_never_falls_back(frozen_tools, monkeypatch, failure):

@@ -229,5 +229,90 @@ independent historical read grant.
 The bounded owner stops at its finite observation capacity or elapsed
 window. This does not certify unseen subprocess output or a complete
 continuous Heartbeat task. No renderer input issues approval, changes the
-scope or grants a subsequent run. The product Host route and an independent
-operator provisioning mechanism remain separate integration tasks.
+scope or grants a subsequent run. The managed product child forwards only the verified primary Host
+factory with its exact live-Static enrollment, so the Catalog does not
+pin the peer writer's History as a read-only snapshot. Conflicting
+collector Static pins do not widen Heartbeat authority. The authenticated
+`/api/v2/integer/heartbeat` routes accept only current `site_id` and
+`launch_id`: GET `status`, `readback` and `facts`, POST `start` (202)
+and `stop`. No POST payload is accepted; GET never constructs or starts
+a native owner. Current-run readback exposes only synchronously verified
+business facts, not Raw, proof digests or authority, and rechecks the
+fixed grant after drain. Revocation does not suppress stop/cleanup.
+Closing or switching the owned Catalog signals stop and never announces
+a confirmed close when Heartbeat ownership is unconfirmed. The separate
+independent operator provisioning mechanism and prior-history read
+authorization remain prerequisites rather than self-issued grants.
+
+### Managed child shutdown ownership
+
+After private parent shutdown/EOF the managed Catalog child cancels admission
+and stops the HTTP server. A bounded drain probe observes the same owned
+Quick Ping, Heartbeat and Syslog owners under their lifecycle locks. While
+any owner's native exit/drain remains unknown, the child keeps its actual
+Catalog context, process budget and held native reservations; it retries
+only cleanup, never dispatches another run. Pending is silent on stdout:
+the parent can time out observationally and retry its wait without resending
+shutdown or introducing an invalid protocol event. Only positively confirmed
+clean drain and successful context cleanup permit the exact `closed` event
+and exit code 0. When native Syslog positively releases ingress and file
+ownership but fails durable finalization, it remains a failed shutdown
+(exit 1 without `closed`), not an indefinitely retained idle process or a
+successful seal. Unknown child ownership is not converted into an exit
+witness. External force-termination or power loss are not solved by this
+in-process retention mechanism.
+
+### Independently staged native launch (Heartbeat and Syslog)
+
+A protected primary Catalog operator may independently stage
+`catalog-control/product-native-launch-intent.json` before opening the
+product. The canonical v1 JSON has exactly the fields `kind` (value
+`netconsole-v2-product-native-launch-intent`), `schema` (integer 1),
+`site_id` (decimal string), `root_volume_id`, `root_file_id`,
+`ready_marker_sha256`, `static_snapshot_sha256`, `launch_id` (fresh
+nonzero lowercase 32-hex), `issued_at_unix` and `expires_at_unix`
+(integer UTC seconds, at most 900 seconds apart). The same independent
+operator must separately provision the precise collector grant naming this
+launch and its approved DATA/native run identities. This module does not
+issue or provision either grant.
+
+Only the product child consumes the intent by creating
+`product-native-launch-<launch_id>-consumed.proof` in that exact protected
+CONTROL profile, with native CREATE_NEW, flush and exact readback before
+selecting the effective launch. An occupied, incomplete, non-current,
+wrong-site or invalid intent cannot select a launch. Missing or rejected
+intent retains the ordinary parent-created random launch and disables
+launch-bound Heartbeat/Syslog; independently staged Quick Ping and prior
+History approvals retain their existing distinct semantics. Additive
+sites cannot claim the primary launch. The private product listening event
+contains both the original `requested_launch_id` correlation and verified
+effective `launch_id`; the parent checks the correlation before using the
+effective launch for authenticated readiness, scope and actions.
+No renderer input selects the effective launch or proves authorization.
+No listener or device acquisition is started by ticket consumption.
+Restart requires a freshly independently approved intent; retain consumed
+proofs even for failed startup. Expiry limits selection, not the later
+lifetime of separate collector grants; their independent rechecks still
+apply.
+
+To create this **launch identity only** without hand-writing a file, the
+enrolled Windows operator can use the native console command:
+
+- Source: `python -m netconsole.backend.v2_product_native_launch_prepare --confirm-prepare`
+- Installed backend, from an interactive console:
+  `NetConsoleBackend.exe --v2-native-launch-prepare --confirm-prepare`
+
+The tool resolves the current Windows Known Folder, checks the independently
+protected Catalog selection and exact READY receipt, holds their original
+native files throughout review, generates a fresh random 128-bit launch ID
+and displays the site, ID and 900-second validity. Type `PREPARE` only if
+that is the intended site and ID. The 900-second window begins at staging.
+Only then does the tool CREATE_NEW, flush and verify the exact fixed ticket.
+It will refuse any existing ticket, including expired, consumed or partial
+tickets, and any occupied proof for the generated ID. It never removes,
+overwrites or silently renews a ticket. An independent operator must archive
+or resolve prior ticket evidence separately before another staging attempt;
+retain consumption proofs. No data-root override, piped input, TEST mode,
+renderer approval or additional command-line fields are accepted. This
+command does not issue a Heartbeat/Syslog/Quick Ping grant or start the
+product; the independent collector-specific approval is still required.

@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path'
 import { launchApprovedCatalog, type ApprovedCatalogActivation, type OwnedPersistentCatalog } from '../../scripts/persistent-catalog-launch.mjs'
 import { runStaticCatalogImport } from '../../scripts/persistent-catalog-import-action.mjs'
 import { runStaticCatalogExport } from '../../scripts/persistent-catalog-export-action.mjs'
-import { bindCatalogWindowTitle, catalogQuickPingPreparationMenu, catalogSiteMenu, runCatalogSiteWindows } from '../../scripts/persistent-catalog-switch.mjs'
+import { bindCatalogWindowTitle, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, runCatalogSiteWindows } from '../../scripts/persistent-catalog-switch.mjs'
 import { installWindowSecurity, isTrustedRendererSender, secureWebPreferences } from './security'
 
 /** Both source and packaged launchers use the fixed per-user operator authority.
@@ -52,6 +52,16 @@ export async function startSelectedPersistentCatalog(
       launch: (requestedSiteId) => launchApprovedCatalog(approved, { requestedSiteId, surface }),
       present: (owned) => presentPersistentCatalog(owned, window => { currentWindow = window }, () => stopping, surface),
       isStopping: () => stopping,
+      onCloseUnconfirmed: async () => {
+        process.stderr.write('NETCONSOLE_V2_OWNED_SHUTDOWN_UNCONFIRMED\n')
+        await app.whenReady()
+        await dialog.showMessageBox({
+          type: 'warning', title: 'NetConsole V2 · 停止尚未确认',
+          message: '旧局点后端关闭或采集排空尚未确认，禁止切站和退出。',
+          detail: '保留原后端所有权与退出证据，不会因超时强制结束进程。请等待正常停止，必要时按已批准的人工恢复流程核查。再次核验只检查原后端的关闭证明，不重复发送停止命令。',
+          buttons: ['再次核验'], defaultId: 0, cancelId: 0, noLink: true,
+        })
+      },
     })
     app.exit(0)
   } catch {
@@ -156,12 +166,16 @@ async function presentPersistentCatalog(
     }
   }))
   if (surface === 'product') {
-    menu.push(catalogQuickPingPreparationMenu(notice => {
+    const showPreparationNotice = (notice: Electron.MessageBoxOptions) => {
       if (!fileActionPending && isCurrent()) {
         fileActionPending = dialog.showMessageBox(window, notice).then(() => undefined)
           .catch(() => undefined).finally(() => { fileActionPending = undefined })
       }
-    }, app.isPackaged))
+    }
+    menu.push(
+      catalogQuickPingPreparationMenu(showPreparationNotice, app.isPackaged),
+      catalogNativeLaunchPreparationMenu(showPreparationNotice, app.isPackaged),
+    )
   }
   window.setMenu(Menu.buildFromTemplate(menu))
   installWindowSecurity(window, () => [owned.baseUrl], () => [], false)

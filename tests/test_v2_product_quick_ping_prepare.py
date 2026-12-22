@@ -46,6 +46,7 @@ def scenario(monkeypatch):
         provisioning_fails=False, writing_fails=False, writing_fails_empty=False,
         prepublish_nonempty=False, prepublish_unreadable=False, abandon_fails=False, clock=_CLOCK,
         grants_opened=[], grant_position=0, rewind_fails=False, preflight=[], preflight_failure=False,
+        tools_verified=[], tools_failure=None,
     )
     admitted = AdmittedQuickPing(_SITE, 10, 15, 16)
 
@@ -112,6 +113,13 @@ def scenario(monkeypatch):
         if fake.preflight_failure:
             raise PermissionError("native DATA does not match the independently approved scope")
 
+    def verify_tools():
+        assert fake.open_intents == 1 and not fake.open_writers
+        assert fake.preflight and fake.grants_opened == [False]
+        fake.tools_verified.append(True)
+        if fake.tools_failure is not None:
+            raise fake.tools_failure
+
     def prepare(approval):
         assert fake.open_writers == fake.open_intents == 1
         assert approval.scope.approved_request.admission_id == admitted.admission_id
@@ -155,6 +163,7 @@ def scenario(monkeypatch):
     monkeypatch.setattr(host, "read_fixed_catalog_selection", lambda path: selection)
     monkeypatch.setattr(host, "read_approved_catalog_receipt", lambda *_a, **_kw: receipt)
     monkeypatch.setattr(host, "_verify_preparation_data", preflight)
+    monkeypatch.setattr(host, "verify_bundled_quick_ping_tools", verify_tools)
     monkeypatch.setattr(host, "prepare_persistent_quick_ping", prepare)
     monkeypatch.setattr(host, "provision_persistent_quick_ping_raw", provision)
     monkeypatch.setattr(host, "_write_marker_handle", write)
@@ -314,6 +323,7 @@ def test_local_cli_displays_exact_protected_scope_and_requires_prepare(scenario,
     monkeypatch.setattr("builtins.input", operator_input)
     assert host.main() == expected
     assert "address 14 (PRIMARY 192.0.2.1)" in capsys.readouterr().out
+    assert f.fake.tools_verified == ([True] if mode == "--verify-intent" else [])
     if answer == "PREPARE":
         assert f.fake.calls == ["admit", "provision", "publish"]
         assert f.fake.grant
@@ -333,6 +343,8 @@ def test_local_cli_displays_exact_protected_scope_and_requires_prepare(scenario,
     ("grant-replaced", "GRANT_UNCONFIRMED_OR_OCCUPIED"),
     ("data-unconfirmed", "DATA_UNCONFIRMED"),
     ("data-mismatched", "DATA_MISMATCHED"),
+    ("tools-absent", "TOOLS_UNCONFIRMED"),
+    ("tools-tampered", "TOOLS_UNCONFIRMED"),
     ("selection-unconfirmed", "SELECTION_UNCONFIRMED"),
 ])
 def test_verify_cli_reports_proved_status_without_writer_or_error_detail(
@@ -363,6 +375,10 @@ def test_verify_cli_reports_proved_status_without_writer_or_error_detail(
         def mismatch(*_):
             raise host._PreparationDataMismatch("untrusted-private-content")
         monkeypatch.setattr(host, "_verify_preparation_data", mismatch)
+    elif case == "tools-absent":
+        f.fake.tools_failure = FileNotFoundError("untrusted-private-tool-path")
+    elif case == "tools-tampered":
+        f.fake.tools_failure = ValueError("untrusted-private-tool-digest")
     elif case == "selection-unconfirmed":
         def no_selection(*_):
             raise FileNotFoundError("untrusted-private-content")
@@ -373,6 +389,7 @@ def test_verify_cli_reports_proved_status_without_writer_or_error_detail(
     marker = f"NETCONSOLE_V2_QUICK_PING_{expected}"
     if case == "valid":
         assert marker in captured.out and "verification is not authorization" in captured.out
+        assert "Verified bundled fping files" in captured.out
         assert "address 14 (PRIMARY 192.0.2.1)" in captured.out
     else:
         assert captured.err.strip() == marker
@@ -380,15 +397,29 @@ def test_verify_cli_reports_proved_status_without_writer_or_error_detail(
     assert f.fake.grant == before and not f.fake.calls and not f.fake.open_writers
     assert not any(f.fake.grants_opened)
     assert f.fake.open_intents == 0
+    assert f.fake.tools_verified == ([True] if case in {"valid", "tools-absent", "tools-tampered"} else [])
 
 
 def test_status_rechecks_expiry_after_data_preflight(scenario, monkeypatch):
     f = scenario
-    def expire(*_):
+    original = host._verify_preparation_data
+    def expire(*args):
+        original(*args)
         f.fake.clock = f.intent["expires_at_unix"]
     monkeypatch.setattr(host, "_verify_preparation_data", expire)
     assert host._read_only_preparation_status(f.operator, verify_data=True) == ("INTENT_EXPIRED", None)
     assert f.fake.calls == [] and f.fake.grants_opened == [False]
+
+
+def test_status_rechecks_expiry_after_bundled_tool_preflight(scenario, monkeypatch):
+    f = scenario
+    original = host.verify_bundled_quick_ping_tools
+    def expire():
+        original()
+        f.fake.clock = f.intent["expires_at_unix"]
+    monkeypatch.setattr(host, "verify_bundled_quick_ping_tools", expire)
+    assert host._read_only_preparation_status(f.operator, verify_data=True) == ("INTENT_EXPIRED", None)
+    assert f.fake.calls == [] and f.fake.grants_opened == [False] and f.fake.tools_verified == [True]
 
 
 def test_inspection_status_never_implies_ready_for_prepare(scenario):
@@ -396,7 +427,7 @@ def test_inspection_status_never_implies_ready_for_prepare(scenario):
     status, scope = host._read_only_preparation_status(f.operator, verify_data=False)
     assert status == "INTENT_INSPECTED_DATA_NOT_VERIFIED"
     assert "address 14 (PRIMARY 192.0.2.1)" in scope
-    assert f.fake.preflight == [] and f.fake.calls == [] and f.fake.grants_opened == [False]
+    assert f.fake.preflight == [] and f.fake.tools_verified == [] and f.fake.calls == [] and f.fake.grants_opened == [False]
 
 
 def test_rewind_failure_retains_published_evidence_without_abandon_or_retry(scenario):

@@ -391,14 +391,17 @@ def test_native_desktop_stop_hands_exact_segment_to_history(monkeypatch, tmp_pat
         runtime.closed_history_segment(batches[0], publish=True)
     monkeypatch.setattr(runtime._ingress, "stop", lambda **_: False)
     assert not runtime.stop() and leased and not (run / "run.closed").exists()
+    assert not runtime.shutdown_resources_released
     monkeypatch.setattr(runtime._ingress, "stop", lambda **_: True)
     if close_proof_fails:
         with pytest.raises(OSError, match="proof flush failed"):
             runtime.stop()
         assert not leased and runtime.closed_raw_witness() is None
         assert not runtime.stop() and runtime.state == "UNAVAILABLE"
+        assert runtime.shutdown_resources_released
         return
     assert runtime.stop() and not leased and (run / "run.closed").exists()
+    assert runtime.shutdown_resources_released
     assert stopped == [runtime.closed_raw_witness()]
     assert runtime.stop()
     facts = runtime.closed_history_segment(batches[0], publish=True)

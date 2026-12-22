@@ -120,10 +120,17 @@ class IntegerHeartbeatDesktopRuntime:
         with self._lock:
             return self._state
 
+    @property
+    def drained(self) -> bool:
+        with self._lock:
+            return self._lease is None
+
     def start(self) -> None:
         with self._lock:
             if self._state != "READY":
                 raise RuntimeError("integer Heartbeat Desktop owner is one-use")
+            if self._stop.is_set():
+                raise RuntimeError("integer Heartbeat Desktop owner is stopping")
             lease = self._budget.reserve()
             try:
                 self._approval.durable.admit(

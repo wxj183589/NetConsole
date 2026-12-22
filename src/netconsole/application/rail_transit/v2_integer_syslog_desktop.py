@@ -84,6 +84,7 @@ class _NativeRunHandoff:
         self.closed: ClosedSyslogRawRun | None = None
         self.used = False
         self.stop_failed = False
+        self.release_uncertain = False
 
     def begin(self):
         if self.used:
@@ -95,7 +96,9 @@ class _NativeRunHandoff:
             self.writer = self.resources.enter_context(open_persistent_syslog_raw_run(self.approval.raw))
         except BaseException:
             self.stop_failed = True
+            self.release_uncertain = True
             self.resources.close()
+            self.release_uncertain = False
             raise
 
     def admit(self, *, site_id, run_id):
@@ -122,7 +125,9 @@ class _NativeRunHandoff:
             raise
         finally:
             self.writer = None
+            self.release_uncertain = True
             self.resources.close()
+            self.release_uncertain = False
 
     def history(self, batch: PersistedSyslogBatch | RetainedSyslogSegment, *, publish: bool):
         raw = self.approval.raw
@@ -189,6 +194,7 @@ class IntegerSyslogDesktopRuntime:
             raise ValueError("formal integer Syslog host approval is required")
         self._approval = approval
         self._lock = RLock()
+        self._shutdown_resources_released = False
         self._native = (
             _NativeRunHandoff(approval.durable) if type(approval.durable) is NativeSyslogDesktopHandoff else None
         )
@@ -226,6 +232,7 @@ class IntegerSyslogDesktopRuntime:
 
     def start(self) -> tuple[str, int]:
         with self._lock:
+            self._shutdown_resources_released = False
             if self._native is None:
                 self._approval.durable.replay_facts()
             else:
@@ -245,12 +252,29 @@ class IntegerSyslogDesktopRuntime:
     def stop(self, *, timeout: float = 2.0) -> bool:
         with self._lock:
             drained = self._ingress.stop(timeout=timeout)
-            if self._native is None or not drained:
-                return drained
+            if not drained:
+                return False
+            if self._native is None:
+                self._shutdown_resources_released = True
+                return True
             clean = not self._native.stop_failed and not self._ingress.loss_snapshot().get("failure_code")
             active = self._native.writer is not None
-            self._native.finish(clean=clean)
-            return clean if active else self._native.closed is not None or not self._native.used
+            try:
+                self._native.finish(clean=clean)
+            finally:
+                # Failure to publish a clean end witness is not proof of
+                # active ingress; release still requires confirmed handle close.
+                self._shutdown_resources_released = (
+                    self._native.writer is None and not self._native.release_uncertain
+                )
+            return self._shutdown_resources_released and (
+                clean if active else self._native.closed is not None or not self._native.used
+            )
+
+    @property
+    def shutdown_resources_released(self) -> bool:
+        """Positive resource-release evidence, distinct from a clean Raw seal."""
+        return self._shutdown_resources_released
 
     def request_shutdown(self) -> None:
         self._ingress.request_shutdown()

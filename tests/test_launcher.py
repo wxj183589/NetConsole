@@ -405,6 +405,31 @@ def test_entrypoint_dispatches_packaged_electron_backend(monkeypatch) -> None:
     assert calls == [["--host", "127.0.0.1", "--port", "0"]]
 
 
+@pytest.mark.parametrize("tail", [["--confirm-prepare"], ["--confirm-prepare", "--allow-production-write"], []])
+def test_entrypoint_native_launch_prepare_dispatches_before_legacy_flags(monkeypatch, tail) -> None:
+    from netconsole import entrypoint
+
+    # The operator CLI owns its strict frozen/interactive validation. Dispatch
+    # every use of the exact command to it unchanged, before legacy flag handling.
+    expected = ["NetConsoleBackend.exe", "--v2-native-launch-prepare", *tail]
+    calls = []
+    monkeypatch.setattr(sys, "argv", expected)
+    monkeypatch.delenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", raising=False)
+    monkeypatch.setenv("NETCONSOLE_SMOKE_TEST", "1")
+
+    def packaged_main():
+        assert sys.argv == expected
+        assert "NETCONSOLE_ALLOW_PRODUCTION_WRITE" not in os.environ
+        calls.append(tail)
+        return 9
+
+    monkeypatch.setitem(sys.modules, "netconsole.backend.v2_product_native_launch_prepare", SimpleNamespace(
+        packaged_main=packaged_main,
+    ))
+    assert entrypoint.main() == 9
+    assert calls == [tail]
+
+
 def test_entrypoint_dispatches_only_packaged_v2_product_child(monkeypatch) -> None:
     from netconsole import entrypoint
     from netconsole.backend import v2_persistent_product_child

@@ -9,6 +9,7 @@ from pathlib import Path
 import socket
 import sys
 from threading import Thread
+from time import sleep
 from typing import TextIO
 
 import uvicorn
@@ -21,12 +22,13 @@ from netconsole.application.rail_transit.v2_static_catalog_publish import (
 )
 from netconsole.backend.v2_persistent_catalog import open_v2_persistent_catalog
 from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider
+from netconsole.backend.v2_product_native_launch import consume_product_native_launch
 from netconsole.core.test_storage import safe_path
 from netconsole.core.v2_integer_identity import decode_id
 from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
 from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
 from netconsole.storage.v2_catalog_operator_receipt import (
-    TrustedCatalogReceiptLocation, read_approved_catalog_receipt, read_fixed_catalog_roster, read_fixed_catalog_selection,
+    TrustedCatalogReceiptLocation, _hex, read_approved_catalog_receipt, read_fixed_catalog_roster, read_fixed_catalog_selection,
 )
 from netconsole.storage.v2_host_operator_approval import (
     CatalogHostApproval, TrustedCatalogHostApprovalSupplier,
@@ -150,6 +152,9 @@ def serve_from_parent(
             or request["profile"] != _PROFILE
         ):
             raise ValueError("invalid approved Catalog handoff")
+        requested_launch = request["launch_id"]
+        if not _hex(requested_launch, 32):
+            raise ValueError("invalid managed Catalog launch correlation")
         is_fixed = "operator_directory" in request
         if host_approval_supplier is not None and type(host_approval_supplier) is not TrustedCatalogHostApprovalSupplier:
             raise TypeError("invalid Host approval supplier")
@@ -217,7 +222,19 @@ def serve_from_parent(
             host_approval = host_approval_supplier.supply(selection)
         live_catalog = None
         if product_approval_provider is not None and site_id == selection.site_id:
-            host_approval, live_catalog = product_approval_provider.bind(selection, receipt, request["launch_id"])
+            # Do not spend one-use launch authority on a malformed parent
+            # session. The ordinary owner still enforces its session contract.
+            token = request["session_token"]
+            approved_launch = (
+                consume_product_native_launch(selection, receipt)
+                if type(token) is str and 32 <= len(token) <= 256
+                and re.fullmatch("[A-Za-z0-9_-]+", token) else None
+            )
+            if approved_launch is not None:
+                request["launch_id"] = approved_launch
+            host_approval, live_catalog = product_approval_provider.bind(
+                selection, receipt, request["launch_id"], allow_launch_bound=approved_launch is not None,
+            )
         with ExitStack() as held:
             owner_kwargs = {"session_token": request["session_token"], "launch_id": request["launch_id"]}
             if live_catalog is not None:
@@ -233,6 +250,10 @@ def serve_from_parent(
                     owner_kwargs["syslog_application_factory"] = host_approval.syslog_application_factory
                 if host_approval.syslog_history_reader is not None:
                     owner_kwargs["syslog_history_reader"] = host_approval.syslog_history_reader
+                if host_approval.heartbeat_application_factory is not None:
+                    owner_kwargs["heartbeat_application_factory"] = host_approval.heartbeat_application_factory
+                if host_approval.heartbeat_history_reader is not None:
+                    owner_kwargs["heartbeat_history_reader"] = host_approval.heartbeat_history_reader
             app = held.enter_context(app_owner(enrollment, **owner_kwargs))
             export_destination = import_approval = None
             if is_fixed:
@@ -302,13 +323,28 @@ def serve_from_parent(
             _event(output, "listening", port=listener.getsockname()[1], **(
                 {"site_id": str(site_id), "site_choices": site_choices} if is_fixed else {}
             ), **(
+                {"launch_id": request["launch_id"], "requested_launch_id": requested_launch}
+                if product_approval_provider is not None else {}
+            ), **(
                 {"export_directory": str(export_destination.canonical_root)} if export_destination is not None else {}
             ), **(
                 {"import_site_id": str(import_approval.target_site_id)} if import_approval is not None else {}
             ))
             Thread(target=stop, name="v2-catalog-owned-control", daemon=True).start()
             failed = "shutdown-unconfirmed"
-            server.run(sockets=[listener])
+            try:
+                server.run(sockets=[listener])
+            finally:
+                probe = getattr(app.state, "probe_owned_shutdown", None)
+                if callable(probe):
+                    # HTTP is no longer serving new work. Keep this exact
+                    # ExitStack alive through any unresolved owned operation;
+                    # EOF from the parent is an instruction to drain, not
+                    # permission to release native reservations prematurely.
+                    # A pending protocol event would invalidate the parent's
+                    # eventual exact closed proof, so pending is silent.
+                    while probe() == "pending":
+                        sleep(0.25)
             if not server.started:
                 _event(output, failed)
                 return 1
