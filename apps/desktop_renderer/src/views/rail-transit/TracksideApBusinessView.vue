@@ -38,7 +38,7 @@ import { activeSiteContext, siteContextMode, siteContextState } from '../../stor
 import { getIntegerCatalogDevice, listIntegerCatalogOrganizations } from '../../api/v2IntegerCatalog'
 import type { IntegerCatalogDeviceDetail, IntegerCatalogOrganization } from '../../api/v2IntegerCatalog'
 import { getSwitchLldpPage } from '../../api/v2SwitchLldp'
-import type { SwitchLldpPage } from '../../api/v2SwitchLldpScope'
+import type { SwitchLldpAssociation, SwitchLldpPage } from '../../api/v2SwitchLldpScope'
 import { getFitApOpticalPage } from '../../api/v2FitApOptical'
 import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
 import { getTracksideApBusinessPage, getTracksideApInventorySummary } from '../../api/v2TracksideAp'
@@ -264,6 +264,17 @@ const nativeLldpPage = ref<SwitchLldpPage>()
 const nativeLldpLoading = ref(false)
 const nativeLldpError = ref('')
 const nativeLldpOpened = ref(false)
+const nativeNeighborDetail = ref<{ name: string; address: string; role: 'PRIMARY' | 'BACKUP' }>()
+const nativeNeighborBusy = ref(false)
+const nativeNeighborError = ref('')
+let nativeNeighborController: AbortController | undefined
+type NativeLldpDisplayRow = SwitchLldpPage['items'][number] & { rowIndex: number; association?: SwitchLldpAssociation }
+const nativeLldpRows = computed<NativeLldpDisplayRow[]>(() =>
+  (nativeLldpPage.value?.items || []).map((item, rowIndex) => ({
+    ...item, rowIndex,
+    association: nativeLldpPage.value?.association_basis === 'CURRENT_STATIC_MANAGEMENT_ADDRESS'
+      ? nativeLldpPage.value.neighbor_associations?.[rowIndex] : undefined,
+  })))
 let nativeLldpController: AbortController | undefined
 let nativeDetailController: AbortController | undefined
 let nativeOpticalController: AbortController | undefined
@@ -290,7 +301,64 @@ function invalidateNativeOptical(): void {
   nativeOpticalLoading.value = false
   nativeOpticalError.value = ''
 }
+function invalidateNativeNeighbor(): void {
+  nativeNeighborController?.abort()
+  nativeNeighborController = undefined
+  nativeNeighborDetail.value = undefined
+  nativeNeighborBusy.value = false
+  nativeNeighborError.value = ''
+}
+function nativeAssociationLabel(association?: SwitchLldpAssociation): string {
+  switch (association?.state) {
+    case 'MAPPED': return association.role === 'PRIMARY' ? '已关联 · 主管理' : '已关联 · 备用'
+    case 'UNMAPPED': return '未匹配当前登记地址'
+    case 'AMBIGUOUS': return '地址冲突，不能唯一关联'
+    case 'MISSING_IP': return '未报告邻居 IP'
+    case 'INVALID_IP': return '报告 IP 无效'
+    default: return '当前登记关联不可用'
+  }
+}
+function sameReportedAddress(reported: string, current: string): boolean {
+  if (reported === current) return true
+  // Python's native IP parser may canonicalize IPv6 literals. The standard
+  // URL parser normalizes bracketed IPv6; never use DNS or infer an address.
+  if (!reported.includes(':') || !current.includes(':') || reported.includes('%') || current.includes('%')) return false
+  try { return new URL(`http://[${reported}]/`).hostname === new URL(`http://[${current}]/`).hostname } catch { return false }
+}
+async function openNativeNeighbor(row: NativeLldpDisplayRow): Promise<void> {
+  const scope = nativeScope.value
+  const page = nativeLldpPage.value
+  const association = row.association
+  if (!scope || !page || association?.state !== 'MAPPED' || !row.neighbor_ip
+    || page.neighbor_associations?.[row.rowIndex] !== association) return
+  invalidateNativeNeighbor()
+  const request = nativeNeighborController = new AbortController()
+  const key = nativeScopeKey.value
+  nativeNeighborBusy.value = true
+  try {
+    const deviceId = tracksideApId(association.device_id)
+    const addressId = tracksideApId(association.address_id)
+    // Read the exact management address using its stable keyset boundary;
+    // don't enumerate every address or perform N+1 detail reads for the page.
+    const after = BigInt(addressId) - 1n
+    const result = await getIntegerCatalogDevice(scope.siteId, deviceId, {
+      afterAddressId: after > 0n ? String(after) : undefined, signal: request.signal,
+    })
+    if (request !== nativeNeighborController || request.signal.aborted || key !== nativeScopeKey.value) return
+    const address = result.addresses.items.find(item => tracksideApId(item.address_id) === addressId)
+    if (String(result.site_id) !== scope.siteId || result.launch_id !== scope.launchId || tracksideApId(result.device.device_id) !== deviceId
+      || result.device.retired || !address || address.role !== association.role || !sameReportedAddress(row.neighbor_ip, address.address)) {
+      throw new Error('当前登记关联已变化')
+    }
+    nativeNeighborDetail.value = { name: result.device.name, address: address.address, role: association.role }
+  } catch {
+    if (request === nativeNeighborController && !request.signal.aborted && key === nativeScopeKey.value) {
+      nativeNeighborError.value = '当前登记关联已变化或不可读取，请重新读取 LLDP。'
+    }
+  } finally { if (request === nativeNeighborController) { nativeNeighborController = undefined; nativeNeighborBusy.value = false } }
+}
 function invalidateNativeLldp(): void {
+  invalidateNativeNeighbor()
   nativeLldpController?.abort()
   nativeLldpController = undefined
   nativeLldpPage.value = undefined
@@ -321,15 +389,16 @@ async function loadNativeLldp(cursor?: string): Promise<void> {
     }
   }
 }
-const nativeLldpColumns: NcTableColumn<SwitchLldpPage['items'][number]>[] = [
+const nativeLldpColumns: NcTableColumn<NativeLldpDisplayRow>[] = [
   { key: 'local_interface', label: '本地接口' },
   { key: 'neighbor_interface', label: '邻居接口' },
   { key: 'neighbor_mac', label: '邻居 MAC' },
   { key: 'neighbor_ip', label: '邻居 IP' },
   { key: 'neighbor_sysname', label: '邻居名称' },
+  { key: 'association', label: '当前登记地址关联', displayValue: row => nativeAssociationLabel(row.association) },
 ]
-function nativeLldpRowKey(row: SwitchLldpPage['items'][number]): string {
-  return [row.local_interface, row.neighbor_interface, row.neighbor_mac, row.neighbor_ip, row.neighbor_sysname].join('|')
+function nativeLldpRowKey(row: NativeLldpDisplayRow): string {
+  return String(row.rowIndex)
 }
 function closeNativeDetail(): void {
   nativeLldpOpened.value = false
@@ -1893,7 +1962,16 @@ onBeforeUnmount(() => {
           <p>交换机 LLDP · {{ nativeLldpPage.status === 'absent' ? '没有当前已验证记录' : nativeTime(nativeLldpPage.observed_at_ns) }}</p>
           <p v-if="nativeLldpPage.observed_at_ns !== nativeDetailRow.lldp_observed_at_ns">当前邻居观测已变化，请刷新 AP 关联；不推断设备离线。</p>
           <p v-if="nativeLldpPage.status === 'observed' && !nativeLldpPage.items.length">已验证本次观测为零邻居。</p>
-          <NcDataTable v-if="nativeLldpPage.status === 'observed'" table-id="trackside-native-switch-lldp" route-key="/rail-transit/trackside-ap-business" :data="nativeLldpPage.items" :columns="nativeLldpColumns" :row-key="nativeLldpRowKey" :show-column-settings="false" :height="240" empty-text="本页无邻居" />
+          <p v-if="nativeLldpPage.status === 'observed'">当前 Static 地址关联是当前登记信息，不代表采集时身份或设备在线。</p>
+          <NcDataTable v-if="nativeLldpPage.status === 'observed'" table-id="trackside-native-switch-lldp" route-key="/rail-transit/trackside-ap-business" :data="nativeLldpRows" :columns="nativeLldpColumns" :row-key="nativeLldpRowKey" :show-column-settings="false" :height="240" empty-text="本页无邻居">
+            <template #cell-association="{ row }">
+              <el-button v-if="row.association?.state === 'MAPPED'" link type="primary" :disabled="nativeNeighborBusy" @click="openNativeNeighbor(row)">{{ nativeAssociationLabel(row.association) }}</el-button>
+              <span v-else>{{ nativeAssociationLabel(row.association) }}</span>
+            </template>
+          </NcDataTable>
+          <el-alert v-if="nativeNeighborError" :title="nativeNeighborError" type="warning" :closable="false" />
+          <p v-if="nativeNeighborBusy">正在核对当前登记设备…</p>
+          <p v-if="nativeNeighborDetail">当前登记设备：{{ nativeNeighborDetail.name }} · {{ nativeNeighborDetail.role === 'PRIMARY' ? '主管理' : '备用' }} {{ nativeNeighborDetail.address }}</p>
           <el-button @click="loadNativeLldp()">返回首页</el-button>
           <el-button :disabled="nativeLldpPage.next_cursor === null" @click="nativeLldpPage.next_cursor !== null && loadNativeLldp(nativeLldpPage.next_cursor)">下一页</el-button>
         </template>
