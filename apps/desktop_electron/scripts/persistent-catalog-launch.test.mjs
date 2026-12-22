@@ -327,7 +327,7 @@ input.on('line', line => {
         }
         switchCollected = true
         res.setHeader('Cache-Control', 'no-store')
-        res.end(JSON.stringify({site_id:siteId,launch_id:effective,device_id:'7',address_id:'6',status:'observed',count:1}))
+        res.end(JSON.stringify({site_id:siteId,launch_id:effective,device_id:'7',address_id:'6',status:'observed',count:1,task_id:'101',session_id:'201'}))
         return
       }
       if (req.url.startsWith('/api/v2/integer/catalog/fit-ap-optical/collect?')) {
@@ -340,7 +340,44 @@ input.on('line', line => {
         }
         collected = true
         res.setHeader('Cache-Control', 'no-store')
-        res.end(JSON.stringify({site_id:siteId,launch_id:effective,status:'observed',count:1}))
+        res.end(JSON.stringify({site_id:siteId,launch_id:effective,status:'observed',count:1,task_id:'102',session_id:'202'}))
+        return
+      }
+      if (req.url.startsWith('/api/v2/integer/collection-tasks/')) {
+        const parsed = new URL(req.url, 'http://127.0.0.1')
+        const taskId = parsed.pathname.split('/').pop()
+        if (parsed.searchParams.get('site_id') !== siteId || parsed.searchParams.get('requested_launch_id') !== effective
+            || !['101', '102'].includes(taskId)) {
+          res.writeHead(403).end(); return
+        }
+        res.setHeader('Cache-Control', 'no-store')
+        res.end(JSON.stringify({site_id:siteId,launch_id:effective,task_id:taskId,session_id:taskId === '101' ? '201' : '202',
+          operation:taskId === '101' ? 'SWITCH_LLDP' : 'FIT_AP_OPTICAL',state:'COMPLETED',outcome:'OBSERVED',fact_count:1,completed_at_ns:'1'}))
+        return
+      }
+      if (req.url.startsWith('/api/v2/integer/collection-history/')) {
+        const parsed = new URL(req.url, 'http://127.0.0.1')
+        const taskId = parsed.pathname.split('/')[5]
+        if (parsed.searchParams.get('site_id') !== siteId || parsed.searchParams.get('requested_launch_id') !== effective
+            || !['101', '102'].includes(taskId)) {
+          res.writeHead(403).end(); return
+        }
+        res.setHeader('Cache-Control', 'no-store')
+        res.end('raw-evidence')
+        return
+      }
+      if (req.url.startsWith('/api/v2/integer/collection-history?')) {
+        const parsed = new URL(req.url, 'http://127.0.0.1')
+        const taskId = parsed.searchParams.get('operation') === 'SWITCH_LLDP' ? '101' : '102'
+        if (parsed.searchParams.get('site_id') !== siteId || parsed.searchParams.get('requested_launch_id') !== effective
+            || parsed.searchParams.get('device_id') !== (taskId === '101' ? '7' : '3')
+            || parsed.searchParams.get('address_id') !== (taskId === '101' ? '6' : '4')) {
+          res.writeHead(403).end(); return
+        }
+        res.setHeader('Cache-Control', 'no-store')
+        res.end(JSON.stringify({site_id:siteId,launch_id:effective,evidence:'COMMITTED_RAW_AND_CURRENT_INDEX',items:[{
+          task_id:taskId,session_id:taskId === '101' ? '201' : '202',outcome:'OBSERVED',fact_count:1,
+        }]}))
         return
       }
       if (req.url !== '/api/v2/integer/ready' || req.headers['x-netconsole-session'] !== first.session_token) {

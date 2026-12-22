@@ -152,6 +152,58 @@ async function readBoundBody(response) {
   } finally { await reader.cancel().catch(() => undefined) }
 }
 
+async function confirmCollectionPersistence(baseUrl, token, scope, result, isSwitch, fetchImpl) {
+  const taskId = typeof result?.task_id === 'string' && /^[1-9][0-9]{0,18}$/u.test(result.task_id)
+    ? result.task_id : undefined
+  if (!taskId) throw new Error('Collection response omitted its integer task identity')
+  const scoped = new URLSearchParams({ site_id: scope.site_id, requested_launch_id: scope.launch_id })
+  const headers = { 'X-NetConsole-Session': token }
+  const taskResponse = await fetchImpl(baseUrl + `/api/v2/integer/collection-tasks/${taskId}?` + scoped, {
+    method: 'GET', redirect: 'error', headers,
+  })
+  if (!taskResponse.ok || taskResponse.headers.get('cache-control') !== 'no-store') {
+    throw new Error('Collection Tasks persistence was not authenticated')
+  }
+  const task = await readBoundBody(taskResponse)
+  const operationName = isSwitch ? 'SWITCH_LLDP' : 'FIT_AP_OPTICAL'
+  const expectedState = result.status === 'observed' ? 'COMPLETED' : 'RAW_ONLY'
+  if (String(task.site_id) !== scope.site_id || task.launch_id !== scope.launch_id
+      || String(task.task_id) !== taskId || task.operation !== operationName
+      || task.state !== expectedState || task.outcome !== result.status.toUpperCase()
+      || (result.status === 'observed'
+        ? (!Number.isSafeInteger(task.fact_count) || task.fact_count !== result.count)
+        : task.fact_count !== null)) {
+    throw new Error('Collection Tasks persistence differs from the completed caller result')
+  }
+  const history = new URLSearchParams({
+    site_id: scope.site_id, requested_launch_id: scope.launch_id, operation: operationName,
+    device_id: isSwitch ? scope.device_id : scope.fit_ap_id, address_id: scope.address_id,
+  })
+  const historyResponse = await fetchImpl(baseUrl + '/api/v2/integer/collection-history?' + history, {
+    method: 'GET', redirect: 'error', headers,
+  })
+  if (!historyResponse.ok || historyResponse.headers.get('cache-control') !== 'no-store') {
+    throw new Error('Collection History persistence was not authenticated')
+  }
+  const index = await readBoundBody(historyResponse)
+  const item = Array.isArray(index?.items)
+    ? index.items.find(candidate => String(candidate?.task_id) === taskId) : undefined
+  if (!item || index.evidence !== 'COMMITTED_RAW_AND_CURRENT_INDEX'
+      || item.outcome !== result.status.toUpperCase()
+      || (result.status === 'observed'
+        ? (!Number.isSafeInteger(item.fact_count) || item.fact_count !== result.count)
+        : item.fact_count !== null)) {
+    throw new Error('Collection History index differs from the completed caller result')
+  }
+  const rawResponse = await fetchImpl(baseUrl + `/api/v2/integer/collection-history/${taskId}/raw?` + scoped, {
+    method: 'GET', redirect: 'error', headers,
+  })
+  if (!rawResponse.ok || rawResponse.headers.get('cache-control') !== 'no-store'
+      || (await rawResponse.arrayBuffer()).byteLength < 1) {
+    throw new Error('Collection Raw replay was not authenticated')
+  }
+}
+
 export async function collectApprovedFitApOptical(baseUrl, token, scope, dispatchId, fetchImpl = fetch, operation = 'fit-ap') {
   if (!canonicalLaunchId(dispatchId) || !/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/u.test(baseUrl)) throw new Error('Invalid owned optical origin')
   const checked = validateFitApCredentialScope(scope, scope.site_id, scope.launch_id, operation)
@@ -172,6 +224,7 @@ export async function collectApprovedFitApOptical(baseUrl, token, scope, dispatc
       || (result.status === 'observed' ? !Number.isSafeInteger(result.count) || result.count < 0 : result.count !== null)) {
     throw new Error('Unconfirmed owned optical collection')
   }
+  await confirmCollectionPersistence(baseUrl, token, checked, result, isSwitch, fetchImpl)
   return result.status
 }
 
