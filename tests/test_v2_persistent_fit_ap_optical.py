@@ -14,7 +14,7 @@ from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
 
 
 @pytest.fixture
-def native_optics(enrolled_fit_ap, monkeypatch):
+def native_optics(enrolled_fit_ap, monkeypatch):  # noqa: F811 - pytest resolves the imported fixture by name
     site, target, *_ = enrolled_fit_ap
     scope = site.directory / "raw" / "fit_ap_optical" / "session-12"
     scope.mkdir(parents=True)
