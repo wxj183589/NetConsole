@@ -10,9 +10,6 @@ from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_foundation import _verify_formal_quick_ping_schema
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_live_journals
 
-# Opt-in schema contract, never created by the execution path.
-
-
 
 @dataclass(frozen=True, slots=True)
 class QuickPingAdmission:
@@ -98,9 +95,15 @@ def _admission_transaction(site: _ReadOnlySite) -> Iterator[sqlite3.Connection]:
                 db.execute("ROLLBACK")
             raise
 
-def _admit_under_held_pins(site: _ReadOnlySite, request: QuickPingAdmission) -> AdmittedQuickPing:
-    if not site.active() or request.site_id != site.site_id or _current_target_address(site, request) is None:
+
+def _admit_under_held_pins(
+    site: _ReadOnlySite, request: QuickPingAdmission, *, approved_address: str | None = None,
+) -> AdmittedQuickPing:
+    if not site.active() or request.site_id != site.site_id:
         raise ValueError("approved Quick Ping target is not current in this site")
+    current = _current_target_address(site, request)
+    if current is None or (approved_address is not None and str(ip_address(current)) != approved_address):
+        raise ValueError("approved Quick Ping target or address is not current in this site")
     with _admission_transaction(site) as db:
         if db.execute("SELECT 1 FROM quick_ping_admissions WHERE admission_id=?", (request.admission_id,)).fetchone():
             raise ValueError("Quick Ping approval was already consumed")
@@ -149,34 +152,13 @@ def _claim_dispatch_under_held_pins(
     return ClaimedQuickPingDispatch(admitted, request, approved_address)
 
 
-def _require_claimed_raw_scope(site: _ReadOnlySite, claim: ClaimedQuickPingDispatch) -> None:
-    """Read-only check under the same reservation, never changes task state."""
-    a, request = claim.admitted, claim.approved_target
-    address = _current_target_address(site, request)
-    if (
-        site.site_id != request.site_id or (a.site_id, a.admission_id) != (request.site_id, request.admission_id)
-        or address is None or str(ip_address(address)) != claim.address
+def _require_task_scope(
+    site: _ReadOnlySite, request: QuickPingAdmission, admitted: AdmittedQuickPing, state: str,
+) -> None:
+    if (site.site_id, request.site_id, request.admission_id) != (
+        admitted.site_id, admitted.site_id, admitted.admission_id,
     ):
-        raise ValueError("Quick Ping Raw target is not current")
-    with closing(site._open("tasks")) as db:
-        row = db.execute(
-            """SELECT t.state, t.task_id, s.session_id, s.source_id, s.generation_id,
-                      a.device_id, a.address_id, a.role
-               FROM quick_ping_admissions AS a JOIN sessions AS s USING(session_id)
-               JOIN tasks AS t USING(task_id) WHERE a.admission_id=?""",
-            (a.admission_id,),
-        ).fetchone()
-    if row != (
-        "DISPATCH_CLAIMED", a.task_id, a.session_id, request.source_id, request.generation_id,
-        request.device_id, request.address_id, request.role,
-    ):
-        raise ValueError("Quick Ping Raw requires the exact durably claimed task")
-
-
-def _require_completed_facts_scope(site: _ReadOnlySite, request: QuickPingAdmission, admitted: AdmittedQuickPing) -> None:
-    """Read one prior completed admission without consulting current mutable Static."""
-    if (site.site_id, request.site_id, request.admission_id) != (admitted.site_id, admitted.site_id, admitted.admission_id):
-        raise ValueError("Quick Ping History admission belongs to another site")
+        raise ValueError("Quick Ping admission belongs to another site")
     with closing(site._open("tasks")) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         _verify_formal_quick_ping_schema(db, "tasks")
@@ -188,7 +170,31 @@ def _require_completed_facts_scope(site: _ReadOnlySite, request: QuickPingAdmiss
             (admitted.admission_id,),
         ).fetchone()
     if row != (
-        "COMPLETED", admitted.task_id, admitted.session_id, request.source_id, request.generation_id,
+        state, admitted.task_id, admitted.session_id, request.source_id, request.generation_id,
         request.device_id, request.address_id, request.role,
     ):
-        raise ValueError("Quick Ping History requires the exact completed task")
+        label = {"ADMITTED": "pending", "DISPATCH_CLAIMED": "durably claimed", "COMPLETED": "completed"}[state]
+        raise ValueError(f"Quick Ping requires the exact {label} task")
+
+
+def _require_pending_raw_scope(
+    site: _ReadOnlySite, admitted: AdmittedQuickPing, request: QuickPingAdmission, approved_address: str,
+) -> None:
+    """Check the exact pending consent before creating any native Raw slots."""
+    _require_task_scope(site, request, admitted, "ADMITTED")
+    address = _current_target_address(site, request)
+    if address is None or str(ip_address(address)) != approved_address:
+        raise ValueError("Quick Ping Raw target or address is not current")
+
+
+def _require_claimed_raw_scope(site: _ReadOnlySite, claim: ClaimedQuickPingDispatch) -> None:
+    """Read-only check under the same reservation, never changes task state."""
+    address = _current_target_address(site, claim.approved_target)
+    if address is None or str(ip_address(address)) != claim.address:
+        raise ValueError("Quick Ping Raw target is not current")
+    _require_task_scope(site, claim.approved_target, claim.admitted, "DISPATCH_CLAIMED")
+
+
+def _require_completed_facts_scope(site: _ReadOnlySite, request: QuickPingAdmission, admitted: AdmittedQuickPing) -> None:
+    """Read one prior completed admission without consulting current mutable Static."""
+    _require_task_scope(site, request, admitted, "COMPLETED")
