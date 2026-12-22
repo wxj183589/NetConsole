@@ -47,4 +47,39 @@ describe('Device Management TEST routing', () => {
     expect(wrapper.find('[data-testid="legacy-devices"]').exists()).toBe(false)
     wrapper.unmount()
   })
+
+  it('binds the real V2 Product to the persistent read-only scope', async () => {
+    window.history.pushState({}, '', '/network/devices?v2_product=1')
+    mocks.getRuntimeConfig.mockReturnValue({
+      hostType: 'electron', apiBaseUrl: 'http://127.0.0.1:8001',
+      integerPersistentReadOnly: { siteId: '41', launchId: 'b'.repeat(32) },
+    })
+    mocks.getIntegerRuntimeReady.mockResolvedValue({
+      model: 'netconsole-v2-integer', schema_version: 1, status: 'ready', site_id: '41', launch_id: 'b'.repeat(32),
+    })
+    const wrapper = mount(RouteView, { global: { stubs: { 'el-alert': true, 'el-skeleton': true } } })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="integer-devices"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="legacy-devices"]').exists()).toBe(false)
+    wrapper.unmount()
+    window.history.replaceState({}, '', '/network/devices')
+  })
+
+  it('does not fall back to legacy devices when the V2 Product scope is absent', async () => {
+    window.history.pushState({}, '', '/network/devices?v2_product=1')
+    mocks.getRuntimeConfig.mockReturnValue({ hostType: 'electron', apiBaseUrl: 'http://127.0.0.1:8001' })
+    const wrapper = mount(RouteView, {
+      global: {
+        stubs: {
+          'el-alert': { props: ['title'], template: '<div>{{ title }}</div>' },
+          'el-skeleton': true,
+        },
+      },
+    })
+    await flushPromises()
+    expect(wrapper.find('.device-management-runtime-error').text()).toContain('拒绝回退旧设备页面')
+    expect(wrapper.find('[data-testid="legacy-devices"]').exists()).toBe(false)
+    wrapper.unmount()
+    window.history.replaceState({}, '', '/network/devices')
+  })
 })

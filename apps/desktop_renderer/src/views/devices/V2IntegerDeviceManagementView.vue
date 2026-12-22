@@ -3,8 +3,9 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import { apiErrorDetail } from '../../api/client'
 import {
-  getIntegerCatalogDevice, listIntegerCatalogDevices, listIntegerCatalogOrganizations,
-  type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerCatalogOrganization, type IntegerWireId,
+  getIntegerCatalogDevice, getIntegerQuickPingHistory, listIntegerCatalogDevices, listIntegerCatalogOrganizations,
+  startIntegerQuickPing, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerCatalogOrganization,
+  type IntegerQuickPingFact, type IntegerWireId,
 } from '../../api/v2IntegerCatalog'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
@@ -46,8 +47,16 @@ const searchInput = ref('')
 const activeSearch = ref<{ field: 'name' | 'device_id'; value: string }>()
 const searchError = ref('')
 let detailRequest: AbortController | undefined
+let quickPingRequest: AbortController | undefined
 let requestGeneration = 0
 let requestController: AbortController | undefined
+type QuickPingState = 'idle' | 'starting' | 'loading-history' | 'completed' | 'unauthorized' | 'failed' | 'unfinished'
+const quickPingState = ref<QuickPingState>('idle')
+const quickPingError = ref('')
+const quickPingTaskId = ref('')
+const quickPingSessionId = ref('')
+const quickPingFacts = ref<IntegerQuickPingFact[]>([])
+const quickPingStarted = ref(false)
 
 const columns: NcTableColumn<IntegerDeviceRow>[] = [
   { key: 'device_id', label: '设备 ID', valueType: 'text', minWidth: 180, stretch: 'none' },
@@ -209,7 +218,86 @@ function clearSearch(): void {
   submitSearch()
 }
 
+function resetQuickPing(): void {
+  quickPingRequest?.abort()
+  quickPingRequest = undefined
+  quickPingState.value = 'idle'
+  quickPingError.value = ''
+  quickPingTaskId.value = ''
+  quickPingSessionId.value = ''
+  quickPingFacts.value = []
+  quickPingStarted.value = false
+}
+
+const quickPingStateLabel = computed(() => ({
+  idle: '未开始', starting: '启动中', 'loading-history': '读取历史', completed: '已完成',
+  unauthorized: '未授权', failed: '失败', unfinished: '未完成',
+}[quickPingState.value]))
+const quickPingCanStart = computed(() => props.productSurface && props.persistentReadOnly
+  && !quickPingStarted.value && quickPingState.value === 'idle')
+
+function quickPingRtt(fact: IntegerQuickPingFact): string {
+  return fact.outcome === 'NO_REPLY' || fact.rtt_ms == null ? 'NO_REPLY' : `${fact.rtt_ms} ms`
+}
+
+function quickPingScopeMatches(result: { site_id: IntegerWireId; launch_id: string }): boolean {
+  return String(result.site_id) === props.expectedSiteId && result.launch_id === props.expectedLaunchId
+}
+
+async function startQuickPing(): Promise<void> {
+  if (!quickPingCanStart.value) return
+  quickPingStarted.value = true
+  quickPingState.value = 'starting'
+  quickPingError.value = ''
+  quickPingFacts.value = []
+  quickPingTaskId.value = ''
+  quickPingSessionId.value = ''
+  quickPingRequest?.abort()
+  const request = new AbortController()
+  quickPingRequest = request
+  let startAccepted = false
+  try {
+    const started = await startIntegerQuickPing(props.expectedSiteId, props.expectedLaunchId, request.signal)
+    if (request.signal.aborted) return
+    if (!quickPingScopeMatches(started) || started.status !== 'completed') {
+      quickPingState.value = 'unfinished'
+      quickPingError.value = 'Host 未返回已完成的 Quick Ping 结果'
+      return
+    }
+    if (typeof started.task_id !== 'string' || !started.task_id || typeof started.session_id !== 'string' || !started.session_id) {
+      quickPingState.value = 'unfinished'
+      quickPingError.value = 'Host 未返回受信 task_id/session_id，未读取历史'
+      return
+    }
+    quickPingTaskId.value = started.task_id
+    quickPingSessionId.value = started.session_id
+    startAccepted = true
+    quickPingState.value = 'loading-history'
+    const history = await getIntegerQuickPingHistory(
+      props.expectedSiteId, props.expectedLaunchId, started.task_id, started.session_id, request.signal,
+    )
+    if (request.signal.aborted) return
+    if (!quickPingScopeMatches(history) || history.task_id !== started.task_id || history.session_id !== started.session_id) {
+      quickPingState.value = 'unfinished'
+      quickPingError.value = 'Quick Ping History 与本次受信任务不匹配'
+      return
+    }
+    quickPingFacts.value = history.facts
+    quickPingState.value = 'completed'
+  } catch (cause) {
+    if (request.signal.aborted) return
+    const detail = apiErrorDetail(cause)
+    quickPingState.value = detail.status === 403 ? 'unauthorized' : detail.status === 409 ? 'unfinished' : 'failed'
+    quickPingError.value = detail.status === 403
+      ? startAccepted ? 'Quick Ping History 未授权，结果未完成' : 'Host 未批准 Quick Ping capability，未发送数据包'
+      : detail.message
+  } finally {
+    if (quickPingRequest === request) quickPingRequest = undefined
+  }
+}
+
 function reset(): void {
+  resetQuickPing()
   rows.value = []
   loaded.value = false
   nextCursor.value = null
@@ -237,6 +325,7 @@ onBeforeUnmount(() => {
   requestGeneration += 1
   requestController?.abort()
   organizationRequest?.abort()
+  quickPingRequest?.abort()
   closeDetail()
 })
 </script>
@@ -252,6 +341,30 @@ onBeforeUnmount(() => {
         <span v-if="siteName" class="site">{{ siteName }} · {{ siteId }}</span>
       </div>
     </header>
+    <section v-if="productSurface && persistentReadOnly" class="integer-quick-ping" aria-label="V2 Quick Ping">
+      <header class="quick-ping-header">
+        <div>
+          <h2>Quick Ping</h2>
+          <span>仅使用 Host 已批准的一次性能力</span>
+        </div>
+        <button type="button" data-testid="integer-quick-ping-start" :disabled="!quickPingCanStart" @click="startQuickPing">
+          {{ quickPingState === 'idle' ? '开始' : '已锁定' }}
+        </button>
+      </header>
+      <p data-testid="integer-quick-ping-state" role="status">状态：{{ quickPingStateLabel }}</p>
+      <p v-if="quickPingTaskId" class="quick-ping-identifiers">Task {{ quickPingTaskId }} · Session {{ quickPingSessionId }}</p>
+      <p v-if="quickPingError" data-testid="integer-quick-ping-error" role="alert">{{ quickPingError }}</p>
+      <table v-if="quickPingFacts.length" data-testid="integer-quick-ping-history">
+        <thead><tr><th>序号</th><th>接收时间</th><th>结果</th><th>RTT</th></tr></thead>
+        <tbody>
+          <tr v-for="fact in quickPingFacts" :key="String(fact.probe_sequence)">
+            <td>{{ fact.probe_sequence }}</td><td>{{ fact.received_at }}</td>
+            <td>{{ fact.outcome === 'NO_REPLY' ? 'NO_REPLY' : 'REPLY' }}</td><td>{{ quickPingRtt(fact) }}</td>
+          </tr>
+        </tbody>
+      </table>
+      <p v-else-if="quickPingState === 'completed'">没有历史样本</p>
+    </section>
     <details v-if="persistentReadOnly" class="catalog-organizations">
       <summary>组织结构（只读）</summary>
       <el-alert v-if="organizationError" :title="organizationError" type="error" :closable="false" />
@@ -341,4 +454,11 @@ onBeforeUnmount(() => {
 .device-detail { max-height: 38%; overflow: auto; padding: 12px; border: 1px solid var(--el-border-color); }
 .detail-header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
 .detail-header h2 { margin: 0; font-size: 16px; }
+.integer-quick-ping { display: flex; flex-direction: column; gap: 8px; padding: 12px; border: 1px solid var(--el-border-color); }
+.quick-ping-header { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+.quick-ping-header h2 { margin: 0; font-size: 16px; }
+.quick-ping-header span, .quick-ping-identifiers { color: var(--nc-text-muted); font-size: 13px; }
+.integer-quick-ping p { margin: 0; }
+.integer-quick-ping table { width: 100%; border-collapse: collapse; }
+.integer-quick-ping th, .integer-quick-ping td { padding: 6px 8px; border-bottom: 1px solid var(--el-border-color-lighter); text-align: left; }
 </style>

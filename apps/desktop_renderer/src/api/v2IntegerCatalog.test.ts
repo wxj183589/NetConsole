@@ -1,6 +1,9 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
-import { getIntegerCatalogDevice, getIntegerRuntimeReady, listIntegerCatalogDevices } from './v2IntegerCatalog'
+import {
+  getIntegerCatalogDevice, getIntegerQuickPingHistory, getIntegerRuntimeReady, listIntegerCatalogDevices,
+  startIntegerQuickPing,
+} from './v2IntegerCatalog'
 
 describe('V2 integer catalog API', () => {
   afterEach(() => vi.unstubAllGlobals())
@@ -25,5 +28,28 @@ describe('V2 integer catalog API', () => {
       '/api/v2/integer/catalog/devices?site_id=41&limit=500&after_id=7',
       '/api/v2/integer/catalog/devices/9007199254740994?site_id=9007199254740993&limit=100&after_address_id=9007199254740995',
     ])
+  })
+
+  it('starts only through the approved product endpoint and reads history with returned IDs', async () => {
+    const fetchMock = vi.fn(async (input: RequestInfo | URL) => new Response(JSON.stringify(
+      String(input).includes('/start')
+        ? { model: 'netconsole-v2-integer', schema_version: 1, site_id: '41', launch_id: 'a'.repeat(32), status: 'completed', task_id: '9007199254740993', session_id: '9007199254740994', facts: 2 }
+        : { model: 'netconsole-v2-integer', schema_version: 1, site_id: '41', launch_id: 'a'.repeat(32), task_id: '9007199254740993', session_id: '9007199254740994', facts: [{ probe_sequence: '1', received_at: '2026-12-22T00:00:00Z', outcome: 'NO_REPLY', rtt_ms: null }] },
+    ), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    const started = await startIntegerQuickPing('41', 'a'.repeat(32))
+    await getIntegerQuickPingHistory('41', 'a'.repeat(32), started.task_id!, started.session_id!)
+
+    expect(fetchMock).toHaveBeenNthCalledWith(1,
+      `/api/v2/integer/quick-ping/start?site_id=41&launch_id=${'a'.repeat(32)}`,
+      expect.objectContaining({ method: 'POST' }),
+    )
+    const calls = fetchMock.mock.calls as unknown as Array<[RequestInfo | URL, RequestInit?]>
+    expect(calls[0]?.[1]).not.toHaveProperty('body')
+    expect(String(calls[1]?.[0])).toBe(
+      `/api/v2/integer/quick-ping/history?site_id=41&launch_id=${'a'.repeat(32)}&task_id=9007199254740993&session_id=9007199254740994`,
+    )
+    expect(calls[1]?.[1]).not.toHaveProperty('method')
   })
 })

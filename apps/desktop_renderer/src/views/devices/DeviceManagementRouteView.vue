@@ -7,7 +7,7 @@ import V2IntegerDeviceManagementView from './V2IntegerDeviceManagementView.vue'
 
 const DeviceManagementView = defineAsyncComponent(() => import('./DeviceManagementView.vue'))
 type RouteMode = 'detecting' | 'legacy' | 'integer' | 'error'
-type Scope = { siteId: string; launchId: string }
+type Scope = { siteId: string; launchId: string; persistentReadOnly: boolean; productSurface: boolean }
 
 const mode = ref<RouteMode>('detecting')
 const scope = shallowRef<Scope>()
@@ -18,14 +18,26 @@ let selectedRuntime = ''
 
 async function selectRuntime(): Promise<void> {
   const config = getRuntimeConfig()
-  const binding = config.hostType === 'electron' ? config.integerTest : undefined
-  const key = binding ? `${config.apiBaseUrl}:${binding.launchId}:${binding.siteId}` : 'legacy'
+  const productSurface = typeof window !== 'undefined'
+    && new URLSearchParams(window.location.search).get('v2_product') === '1'
+  const persistent = config.hostType === 'electron' ? config.integerPersistentReadOnly : undefined
+  const test = config.hostType === 'electron' ? config.integerTest : undefined
+  const binding = persistent ?? test
+  const key = binding ? `${config.apiBaseUrl}:${binding.launchId}:${binding.siteId}:${persistent ? 'product' : 'test'}` : productSurface ? 'product-unbound' : 'legacy'
   if (selectedRuntime === key) return
   selectedRuntime = key
   controller?.abort()
   scope.value = undefined
   if (!binding) {
-    mode.value = 'legacy'
+    if (productSurface) {
+      mode.value = 'error'
+      error.value = 'V2 Product 授权范围未加载，已拒绝回退旧设备页面'
+    } else mode.value = 'legacy'
+    return
+  }
+  if (productSurface && !persistent) {
+    mode.value = 'error'
+    error.value = 'V2 Product 未获得受信只读局点范围，已拒绝回退旧设备页面'
     return
   }
   mode.value = 'detecting'
@@ -37,7 +49,12 @@ async function selectRuntime(): Promise<void> {
       ready.model !== 'netconsole-v2-integer' || ready.schema_version !== 1 || ready.status !== 'ready'
       || String(ready.site_id) !== binding.siteId || ready.launch_id !== binding.launchId
     ) throw new Error('V2 整数运行时就绪信息不匹配')
-    scope.value = binding
+    scope.value = {
+      siteId: binding.siteId,
+      launchId: binding.launchId,
+      persistentReadOnly: Boolean(persistent),
+      productSurface,
+    }
     mode.value = 'integer'
   } catch (cause) {
     if (signal.aborted) return
@@ -72,6 +89,8 @@ onBeforeUnmount(() => {
     :key="`${scope.siteId}:${scope.launchId}`"
     :expected-site-id="scope.siteId"
     :expected-launch-id="scope.launchId"
+    :persistent-read-only="scope.persistentReadOnly"
+    :product-surface="scope.productSurface"
   />
   <section v-else-if="mode === 'error'" class="device-management-runtime-error">
     <el-alert :title="error || '设备管理运行时不可用'" type="error" :closable="false" show-icon />
