@@ -45,6 +45,8 @@ class RunDriver:
     def open_checked(self, path, stack, *, directory, read_control, raw_writer=False, snapshot_reader=False,
                      pinned_index=False):
         assert read_control and snapshot_reader == (not directory and not raw_writer and not pinned_index)
+        if not path.exists():
+            raise FileNotFoundError(path)
         assert (path.is_dir() if directory else path.is_file()) and not path.is_symlink()
         return self._handle(path, stack, raw_writer)
 
@@ -346,7 +348,8 @@ def test_native_closed_raw_to_history_transaction_and_cold_read(monkeypatch, tmp
     assert history.read_closed_syslog_history(permit) == published
 
 
-def test_native_desktop_stop_hands_exact_segment_to_history(monkeypatch, tmp_path):
+@pytest.mark.parametrize("close_proof_fails", [False, True])
+def test_native_desktop_stop_hands_exact_segment_to_history(monkeypatch, tmp_path, close_proof_fails):
     from netconsole.application.rail_transit import v2_integer_syslog_desktop as desktop
     from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
 
@@ -356,10 +359,18 @@ def test_native_desktop_stop_hands_exact_segment_to_history(monkeypatch, tmp_pat
     revision = desktop.syslog_listener_revision(12, config)
     raw = replace(raw, settings_revision=revision)
     batches = []
+    stopped = []
+
+    def retain_close(witness, static_id, history_id):
+        assert leased and (run / "run.closed").exists() and static_id != history_id
+        if close_proof_fails:
+            raise OSError("protected stop proof flush failed")
+        stopped.append(witness)
+
     site = run.parents[2]
     native = desktop.NativeSyslogDesktopHandoff(
         raw, _native_id(api, site / "static.sqlite3", native=False),
-        _native_id(api, site / "history.sqlite3", native=False), batches.append,
+        _native_id(api, site / "history.sqlite3", native=False), batches.append, retain_close,
     )
     runtime = desktop.IntegerSyslogDesktopRuntime(
         desktop.TrustedIntegerSyslogDesktopApproval(12, 21, config, revision, native),
@@ -381,7 +392,14 @@ def test_native_desktop_stop_hands_exact_segment_to_history(monkeypatch, tmp_pat
     monkeypatch.setattr(runtime._ingress, "stop", lambda **_: False)
     assert not runtime.stop() and leased and not (run / "run.closed").exists()
     monkeypatch.setattr(runtime._ingress, "stop", lambda **_: True)
+    if close_proof_fails:
+        with pytest.raises(OSError, match="proof flush failed"):
+            runtime.stop()
+        assert not leased and runtime.closed_raw_witness() is None
+        assert not runtime.stop() and runtime.state == "UNAVAILABLE"
+        return
     assert runtime.stop() and not leased and (run / "run.closed").exists()
+    assert stopped == [runtime.closed_raw_witness()]
     assert runtime.stop()
     facts = runtime.closed_history_segment(batches[0], publish=True)
     assert len(facts) == 1 and facts[0].device_id == 1
@@ -434,7 +452,7 @@ def test_product_persists_and_recovers_one_independent_native_proof(monkeypatch,
     from netconsole.backend import v2_product_syslog_evidence as evidence
     from netconsole.storage import v2_catalog_operator_receipt as controls
 
-    approval, api, _, _ = _fixture(monkeypatch, tmp_path)
+    approval, api, run, _ = _fixture(monkeypatch, tmp_path, with_history=True)
     control = tmp_path / "operator-control"
     control.mkdir()
     identity = bytes.fromhex("42" * 16)
@@ -456,6 +474,14 @@ def test_product_persists_and_recovers_one_independent_native_proof(monkeypatch,
     monkeypatch.setattr(evidence, "_protected_profile", pin)
     monkeypatch.setattr(evidence, "_write_marker_handle", api.flush)
 
+    site = run.parents[2]
+    static_id = _native_id(api, site / "static.sqlite3", native=False)
+    history_id = _native_id(api, site / "history.sqlite3", native=False)
+    enroll = approval.reservation.enrollment
+    receipt = evidence.ApprovedCatalogReceipt(
+        enroll.root, enroll.approved_root_volume_id, enroll.approved_root_file_id, 12, 3,
+        enroll.approved_snapshot_sha256, enroll.approved_ready_marker_sha256,
+    )
     with rolling.open_persistent_syslog_raw_run(approval) as writer:
         writer.admit(site_id=12, run_id=21)
         batch = writer.persist_batch((_env(1),))
@@ -466,6 +492,24 @@ def test_product_persists_and_recovers_one_independent_native_proof(monkeypatch,
         with pytest.raises(FileExistsError):
             retainer.retain(batch)
         assert proof.read_bytes() == before
-        proof.write_bytes(before.replace(b'"segment":1', b'"segment":2'))
-        with pytest.raises(ValueError, match="requested scope"):
-            retainer.read(1)
+        with pytest.raises(FileNotFoundError):
+            retainer.read_close(static_file_id=static_id, history_file_id=history_id)
+        witness = writer.close()
+        retainer.retain_close(witness, static_id, history_id)
+        with pytest.raises(FileExistsError):
+            retainer.retain_close(witness, static_id, history_id)
+
+    cold = evidence.ProtectedSyslogSegmentEvidence(approval, location, "5" * 32)
+    assert cold.read_close(static_file_id=static_id, history_file_id=history_id) == witness
+    with pytest.raises(ValueError, match="approved binding"):
+        cold.read_close(static_file_id=history_id, history_file_id=static_id)
+    facts = cold.closed_history_segment(receipt, 1, static_file_id=static_id, history_file_id=history_id, publish=True)
+    assert len(facts) == 1 and facts[0].device_id == 1
+    assert cold.closed_history_segment(receipt, 1, static_file_id=static_id, history_file_id=history_id) == facts
+    (run / "run.closed").write_bytes(b"tampered")
+    with pytest.raises(ValueError):
+        cold.closed_history_segment(receipt, 1, static_file_id=static_id, history_file_id=history_id)
+    # Segment proof validation is independent of the Raw final marker.
+    proof.write_bytes(before.replace(b'"segment":1', b'"segment":2'))
+    with pytest.raises(ValueError, match="requested scope"):
+        retainer.read(1)

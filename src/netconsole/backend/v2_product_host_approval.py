@@ -63,7 +63,10 @@ class ProductSyslogApprovalProvider:
                 handoff = approval.durable
                 verify_native_syslog_enrollment(handoff.raw, receipt)
                 retainer = getattr(handoff.retain, "__self__", None)
-                if type(retainer) is not ProtectedSyslogSegmentEvidence or handoff.retain != retainer.retain:
+                if (
+                    type(retainer) is not ProtectedSyslogSegmentEvidence
+                    or handoff.retain != retainer.retain or handoff.retain_close != retainer.retain_close
+                ):
                     raise PermissionError("product native Syslog requires protected independent segment evidence")
                 retainer.verify_binding(handoff.raw, launch_id)
             return IntegerSyslogDesktopRuntime(approval)
