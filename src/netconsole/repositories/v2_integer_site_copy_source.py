@@ -354,49 +354,58 @@ def prepare_stopped_site_copy(
     ):
         raise ValueError("stopped site copy lifecycle does not bind the approved source")
     with lifecycle.hold_stopped_owner() as evidence:
-        if type(evidence) is not HeldStoppedOwnerEvidence or (
-            type(evidence.site_id) is not int
-            or (evidence.site_id, evidence.source_volume_id, evidence.source_file_id)
-            != (source.site_id, source.source_volume_id, source.source_file_id)
-        ):
-            raise ValueError("positive stopped-owner evidence does not bind the approved source")
-        with _pin_stopped_copy_source(source) as root:
-            # Existing formal collectors reserve this object with writable
-            # access. Its read-only snapshot handle rejects such overlap in
-            # either order and retains no-write/no-delete while the plan lives.
-            guard, guard_file_id = _pin_entry(root, (_GUARD,), directory=False)
-            if guard_file_id.hex() != source.approved_guard_file_id or root.api.snapshot_length(guard, 0) != 0:
-                raise ValueError("stopped source collector guard differs from the approval")
+        with _prepare_stopped_copy_plan(source, evidence) as plan:
+            yield plan
 
-            rows, total, children, excluded = _scan(root, source)
-            entries = _manifest_entries(rows)
-            closed = Event()
-            root.held.callback(closed.set)
-            site = _ReadOnlySite(root.canonical_root, source.site_id, closed)
-            for domain in _DOMAINS:
-                with closing(site._open(domain)) as db:
-                    with closing(db.execute("PRAGMA quick_check(1)")) as check:
-                        if check.fetchmany(2) != [("ok",)]:
-                            raise ValueError("stopped source database failed SQLite quick_check")
-                    with closing(db.execute("PRAGMA foreign_key_check")) as violations:
-                        if violations.fetchone() is not None:
-                            raise ValueError("stopped source database has a foreign-key violation")
-            for parent, expected in children.items():
-                _check_children(root.canonical_root, parent, expected)
-            raw = _canonical_wire({
-                "kind": "netconsole-v2-stopped-site-copy",
-                "schema": 1,
-                "site_id": encode_id(source.site_id),
-                "site_schema": _SCHEMA_VERSION,
-                "source_volume_id": root.volume_id,
-                "source_file_id": root.file_id,
-                "entries": rows,
-            })
-            if len(raw) > _MAX_MANIFEST_BYTES:
-                raise ValueError("stopped source copy exceeds its manifest byte limit")
-            yield HeldStoppedSiteCopyPlan(
-                root.canonical_root, source.site_id, raw, sha256(raw).hexdigest(), total, len(rows), excluded, entries,
-            )
+
+@contextmanager
+def _prepare_stopped_copy_plan(
+    source: TrustedStoppedSiteCopySource, evidence: HeldStoppedOwnerEvidence,
+) -> Iterator[HeldStoppedSiteCopyPlan]:
+    """Common native plan under the caller's independently held positive stop evidence."""
+    if type(evidence) is not HeldStoppedOwnerEvidence or (
+        type(evidence.site_id) is not int
+        or (evidence.site_id, evidence.source_volume_id, evidence.source_file_id)
+        != (source.site_id, source.source_volume_id, source.source_file_id)
+    ):
+        raise ValueError("positive stopped-owner evidence does not bind the approved source")
+    with _pin_stopped_copy_source(source) as root:
+        # Existing formal collectors reserve this object with writable
+        # access. Its read-only snapshot handle rejects such overlap in
+        # either order and retains no-write/no-delete while the plan lives.
+        guard, guard_file_id = _pin_entry(root, (_GUARD,), directory=False)
+        if guard_file_id.hex() != source.approved_guard_file_id or root.api.snapshot_length(guard, 0) != 0:
+            raise ValueError("stopped source collector guard differs from the approval")
+
+        rows, total, children, excluded = _scan(root, source)
+        entries = _manifest_entries(rows)
+        closed = Event()
+        root.held.callback(closed.set)
+        site = _ReadOnlySite(root.canonical_root, source.site_id, closed)
+        for domain in _DOMAINS:
+            with closing(site._open(domain)) as db:
+                with closing(db.execute("PRAGMA quick_check(1)")) as check:
+                    if check.fetchmany(2) != [("ok",)]:
+                        raise ValueError("stopped source database failed SQLite quick_check")
+                with closing(db.execute("PRAGMA foreign_key_check")) as violations:
+                    if violations.fetchone() is not None:
+                        raise ValueError("stopped source database has a foreign-key violation")
+        for parent, expected in children.items():
+            _check_children(root.canonical_root, parent, expected)
+        raw = _canonical_wire({
+            "kind": "netconsole-v2-stopped-site-copy",
+            "schema": 1,
+            "site_id": encode_id(source.site_id),
+            "site_schema": _SCHEMA_VERSION,
+            "source_volume_id": root.volume_id,
+            "source_file_id": root.file_id,
+            "entries": rows,
+        })
+        if len(raw) > _MAX_MANIFEST_BYTES:
+            raise ValueError("stopped source copy exceeds its manifest byte limit")
+        yield HeldStoppedSiteCopyPlan(
+            root.canonical_root, source.site_id, raw, sha256(raw).hexdigest(), total, len(rows), excluded, entries,
+        )
 
 
 __all__ = [
