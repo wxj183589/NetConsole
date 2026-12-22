@@ -60,6 +60,34 @@ def test_catalog_uses_bounded_keyset_pages_and_keeps_retired_rows(isolated):
     assert not final.has_more and final.next_cursor is None and final.items == []
 
 
+def test_native_device_save_replaces_independent_addresses_and_organization(isolated):
+    site = foundation.initialize_integer_site(isolated, 71)
+    org = site.register_organization("station", "station")
+
+    device_id = site.save_device(
+        "switch-1", kind="switch", org_id=org,
+        primary_address="192.0.2.10", backup_address=None,
+    )
+    detail = catalog.IntegerCatalog(site).get_device(device_id)
+    assert detail is not None
+    assert detail.device.org_id == org
+    assert [(item.role, item.address) for item in detail.addresses.items] == [("PRIMARY", "192.0.2.10")]
+
+    site.save_device(
+        "switch-1-renamed", kind="switch", org_id=None, device_id=device_id,
+        primary_address=None, backup_address="2001:db8::10",
+    )
+    updated = catalog.IntegerCatalog(site).get_device(device_id)
+    assert updated is not None
+    assert updated.device.name == "switch-1-renamed" and updated.device.org_id is None
+    assert [(item.role, item.address) for item in updated.addresses.items] == [("BACKUP", "2001:db8::10")]
+
+    with pytest.raises(ValueError, match="concrete IP"):
+        site.save_device("invalid", primary_address="not-an-ip")
+    with pytest.raises(ValueError, match="organization"):
+        site.save_device("invalid", org_id=999)
+
+
 def test_catalog_is_read_only_and_rejects_unbounded_or_nonpositive_cursors(isolated):
     site = foundation.initialize_integer_site(isolated, 8)
     _seed(site)

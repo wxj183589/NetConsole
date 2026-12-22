@@ -408,6 +408,17 @@ def _name(name: str) -> str:
     return name.strip()
 
 
+def _management_address(value: str | None) -> str | None:
+    if value is None or (type(value) is str and not value.strip()):
+        return None
+    if type(value) is not str or "%" in value:
+        raise ValueError("expected a concrete IP address")
+    try:
+        return str(ip_address(value.strip()))
+    except ValueError as exc:
+        raise ValueError("expected a concrete IP address") from exc
+
+
 @dataclass(frozen=True, slots=True)
 class IntegerSite:
     root: Path
@@ -610,6 +621,60 @@ class IntegerSite:
             return require_id(connection.execute(
                 "INSERT INTO devices(name,kind,org_id) VALUES (?, ?, ?)", (_name(name), kind, org_id),
             ).lastrowid)
+
+    def save_device(
+        self,
+        name: str,
+        *,
+        kind: str = "other",
+        org_id: int | None = None,
+        primary_address: str | None = None,
+        backup_address: str | None = None,
+        device_id: int | None = None,
+    ) -> int:
+        """Create or replace one native Static device record atomically."""
+        name = _name(name)
+        if kind not in {"switch", "ac", "fit_ap", "mr", "other"}:
+            raise ValueError("invalid V2 device kind")
+        if org_id is not None:
+            org_id = require_id(org_id)
+        primary_address = _management_address(primary_address)
+        backup_address = _management_address(backup_address)
+        if device_id is not None:
+            device_id = require_id(device_id)
+        with closing(self._open("static", writable=True)) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if org_id is not None and connection.execute(
+                "SELECT 1 FROM organizations WHERE org_id = ?", (org_id,),
+            ).fetchone() is None:
+                raise ValueError("device organization does not exist in this site")
+            if device_id is None:
+                device_id = require_id(connection.execute(
+                    "INSERT INTO devices(name,kind,org_id) VALUES (?, ?, ?)",
+                    (name, kind, org_id),
+                ).lastrowid)
+            else:
+                row = connection.execute(
+                    "SELECT retired FROM devices WHERE device_id = ?", (device_id,),
+                ).fetchone()
+                if row is None:
+                    raise ValueError("V2 device does not exist")
+                if row[0]:
+                    raise ValueError("retired V2 device cannot be edited")
+                connection.execute(
+                    "UPDATE devices SET name = ?, kind = ?, org_id = ? WHERE device_id = ?",
+                    (name, kind, org_id, device_id),
+                )
+                connection.execute(
+                    "DELETE FROM management_addresses WHERE device_id = ?", (device_id,),
+                )
+            for role, address in (("PRIMARY", primary_address), ("BACKUP", backup_address)):
+                if address is not None:
+                    connection.execute(
+                        "INSERT INTO management_addresses(device_id,role,address) VALUES (?, ?, ?)",
+                        (device_id, role, address),
+                    )
+        return device_id
 
     def register_port(self, device_id: int, name: str) -> int:
         with closing(self._open("static", writable=True)) as connection, connection:

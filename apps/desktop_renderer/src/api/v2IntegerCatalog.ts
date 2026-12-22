@@ -111,6 +111,48 @@ export interface IntegerCatalogDeviceDetail {
   ports: IntegerCatalogRelatedPage<{ port_id: IntegerWireId; name: string }>
 }
 
+export interface IntegerDeviceWritePayload {
+  name: string
+  kind: string
+  org_id: IntegerWireId | null
+  primary_address: string | null
+  backup_address: string | null
+}
+
+export interface IntegerDeviceWriteResult {
+  launch_id: string
+  site_id: IntegerWireId
+  device_id: IntegerWireId
+  retired?: boolean
+}
+
+export function createIntegerCatalogDevice(
+  siteId: string, payload: IntegerDeviceWritePayload,
+): Promise<IntegerDeviceWriteResult> {
+  return apiRequest<IntegerDeviceWriteResult>(
+    `/api/v2/integer/catalog/devices?site_id=${encodeURIComponent(siteId)}`,
+    { method: 'POST', body: JSON.stringify(payload), coalesce: false },
+  )
+}
+
+export function updateIntegerCatalogDevice(
+  siteId: string, deviceId: string, payload: IntegerDeviceWritePayload,
+): Promise<IntegerDeviceWriteResult> {
+  return apiRequest<IntegerDeviceWriteResult>(
+    `/api/v2/integer/catalog/devices/${encodeURIComponent(deviceId)}?site_id=${encodeURIComponent(siteId)}`,
+    { method: 'PUT', body: JSON.stringify(payload), coalesce: false },
+  )
+}
+
+export function retireIntegerCatalogDevice(
+  siteId: string, deviceId: string,
+): Promise<IntegerDeviceWriteResult> {
+  return apiRequest<IntegerDeviceWriteResult>(
+    `/api/v2/integer/catalog/devices/${encodeURIComponent(deviceId)}?site_id=${encodeURIComponent(siteId)}`,
+    { method: 'DELETE', coalesce: false },
+  )
+}
+
 export interface IntegerQuickPingStart {
   model: 'netconsole-v2-integer'
   schema_version: 1

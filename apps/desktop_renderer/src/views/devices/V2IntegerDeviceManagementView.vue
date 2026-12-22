@@ -3,9 +3,10 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import { apiErrorDetail } from '../../api/client'
 import {
-  getIntegerCatalogDevice, getIntegerCatalogSiteProfile, getIntegerQuickPingHistory, listIntegerCatalogDevices, listIntegerCatalogOrganizations,
+  createIntegerCatalogDevice, getIntegerCatalogDevice, getIntegerCatalogSiteProfile, getIntegerQuickPingHistory, listIntegerCatalogDevices, listIntegerCatalogOrganizations,
   integerQuickPingIdText, quickPingScopeMatches, validIntegerId, startIntegerQuickPing, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerCatalogOrganization,
-  formatQuickPingCorrelation, parseQuickPingCorrelation, quickPingHistoryTarget, type IntegerQuickPingFact, type IntegerWireId,
+  formatQuickPingCorrelation, parseQuickPingCorrelation, quickPingHistoryTarget, retireIntegerCatalogDevice, type IntegerDeviceWritePayload,
+  type IntegerQuickPingFact, type IntegerWireId, updateIntegerCatalogDevice,
 } from '../../api/v2IntegerCatalog'
 import V2FitApOpticalPanel from './V2FitApOpticalPanel.vue'
 import V2IntegerSyslogView from './V2IntegerSyslogView.vue'
@@ -63,6 +64,15 @@ const detail = ref<IntegerCatalogDeviceDetail>()
 const selectedDevice = ref('')
 const detailError = ref('')
 const detailLoading = ref(false)
+const editorOpen = ref(false)
+const editorDeviceId = ref('')
+const editorName = ref('')
+const editorKind = ref('other')
+const editorOrganization = ref('')
+const editorPrimaryAddress = ref('')
+const editorBackupAddress = ref('')
+const editorError = ref('')
+const editorSaving = ref(false)
 const searchField = ref<'name' | 'device_id'>('name')
 const searchInput = ref('')
 const activeSearch = ref<{ field: 'name' | 'device_id'; value: string }>()
@@ -207,7 +217,6 @@ async function load(afterId?: IntegerWireId): Promise<void> {
 }
 
 async function loadOrganizations(afterId?: IntegerWireId): Promise<void> {
-  if (!props.persistentReadOnly) return
   organizationRequest?.abort()
   const request = new AbortController()
   organizationRequest = request
@@ -242,7 +251,7 @@ function closeDetail(): void {
 }
 
 async function loadDetail(deviceId: string, page?: 'addresses' | 'ports'): Promise<void> {
-  if (!props.persistentReadOnly || loading.value || !rows.value.some(row => row.device_id === deviceId)) return
+  if (loading.value || !rows.value.some(row => row.device_id === deviceId)) return
   const previous = detail.value
   const cursor = page && previous?.[page].has_more ? previous[page].next_cursor : null
   if (page && cursor == null) return
@@ -274,6 +283,90 @@ async function loadDetail(deviceId: string, page?: 'addresses' | 'ports'): Promi
     if (current()) detailError.value = apiErrorDetail(cause).message
   } finally {
     if (current()) detailLoading.value = false
+  }
+}
+
+function resetEditor(): void {
+  editorOpen.value = false
+  editorDeviceId.value = ''
+  editorName.value = ''
+  editorKind.value = 'other'
+  editorOrganization.value = ''
+  editorPrimaryAddress.value = ''
+  editorBackupAddress.value = ''
+  editorError.value = ''
+}
+
+function openCreateEditor(): void {
+  if (props.persistentReadOnly) return
+  resetEditor()
+  editorOpen.value = true
+}
+
+function openEditEditor(): void {
+  if (props.persistentReadOnly || !detail.value) return
+  editorDeviceId.value = String(detail.value.device.device_id)
+  editorName.value = detail.value.device.name
+  editorKind.value = detail.value.device.kind
+  editorOrganization.value = detail.value.device.org_id == null ? '' : String(detail.value.device.org_id)
+  editorPrimaryAddress.value = detail.value.addresses.items.find(item => item.role === 'PRIMARY')?.address ?? ''
+  editorBackupAddress.value = detail.value.addresses.items.find(item => item.role === 'BACKUP')?.address ?? ''
+  editorError.value = ''
+  editorOpen.value = true
+}
+
+function editorPayload(): IntegerDeviceWritePayload {
+  return {
+    name: editorName.value.trim(),
+    kind: editorKind.value,
+    org_id: editorOrganization.value || null,
+    primary_address: editorPrimaryAddress.value.trim() || null,
+    backup_address: editorBackupAddress.value.trim() || null,
+  }
+}
+
+async function saveEditor(): Promise<void> {
+  if (props.persistentReadOnly) return
+  const payload = editorPayload()
+  if (!payload.name) {
+    editorError.value = '设备名称不能为空'
+    return
+  }
+  editorSaving.value = true
+  editorError.value = ''
+  try {
+    const result = editorDeviceId.value
+      ? await updateIntegerCatalogDevice(props.expectedSiteId, editorDeviceId.value, payload)
+      : await createIntegerCatalogDevice(props.expectedSiteId, payload)
+    if (String(result.site_id) !== props.expectedSiteId || result.launch_id !== props.expectedLaunchId) {
+      throw new Error('设备保存结果与当前局点不匹配')
+    }
+    const savedId = String(result.device_id)
+    resetEditor()
+    await load()
+    await loadDetail(savedId)
+  } catch (cause) {
+    editorError.value = apiErrorDetail(cause).message
+  } finally {
+    editorSaving.value = false
+  }
+}
+
+async function retireSelectedDevice(): Promise<void> {
+  if (props.persistentReadOnly || !selectedDevice.value) return
+  editorSaving.value = true
+  editorError.value = ''
+  try {
+    const result = await retireIntegerCatalogDevice(props.expectedSiteId, selectedDevice.value)
+    if (String(result.site_id) !== props.expectedSiteId || result.launch_id !== props.expectedLaunchId) {
+      throw new Error('设备退休结果与当前局点不匹配')
+    }
+    resetEditor()
+    await load()
+  } catch (cause) {
+    editorError.value = apiErrorDetail(cause).message
+  } finally {
+    editorSaving.value = false
   }
 }
 
@@ -561,6 +654,7 @@ async function startQuickPing(): Promise<void> {
 
 function reset(): void {
   productView.value = 'catalog'
+  resetEditor()
   siteProfileRequest?.abort()
   siteProfileRequest = undefined
   siteProfileGeneration += 1
@@ -690,8 +784,8 @@ onBeforeUnmount(() => {
         :facts="priorHistoryFacts" :target-label="targetLabel(priorHistoryTarget)" :has-more="priorHistoryHasMore" :filtered="Boolean(priorHistoryScope?.receivedFrom)" />
       <p v-else-if="priorHistoryState === 'loaded'">{{ priorHistoryScope?.receivedFrom ? '已批准的持久历史中没有符合时间范围的样本' : '没有已批准的持久历史样本' }}</p>
     </section>
-    <details v-if="persistentReadOnly" class="catalog-organizations">
-      <summary>组织结构（只读）</summary>
+    <details class="catalog-organizations">
+      <summary>组织结构{{ persistentReadOnly ? '（只读）' : '' }}</summary>
       <el-alert v-if="organizationError" :title="organizationError" type="error" :closable="false" />
       <ul v-else>
         <li v-for="organization in organizations" :key="String(organization.org_id)">
@@ -701,7 +795,7 @@ onBeforeUnmount(() => {
       </ul>
       <el-button v-if="nextOrganization !== null" :loading="organizationLoading" @click="loadNextOrganization">下一页</el-button>
     </details>
-    <form v-if="persistentReadOnly" class="catalog-search" @submit.prevent="submitSearch">
+    <form class="catalog-search" @submit.prevent="submitSearch">
       <label>查询字段 <select v-model="searchField" aria-label="查询字段">
         <option value="name">设备名称</option>
         <option value="device_id">设备 ID（精确）</option>
@@ -726,16 +820,18 @@ onBeforeUnmount(() => {
         height="100%"
         :show-column-settings="false"
       >
-        <template v-if="persistentReadOnly" #cell-name="{ row }">
+        <template #cell-name="{ row }">
           <button type="button" class="detail-link" :disabled="loading" :aria-expanded="selectedDevice === row.device_id"
             @click="loadDetail(row.device_id)">{{ row.name }}</button>
         </template>
       </NcDataTable>
     </div>
-    <section v-if="selectedDevice" class="device-detail" aria-label="设备详情（只读）">
+    <section v-if="selectedDevice" class="device-detail" :aria-label="`设备详情${persistentReadOnly ? '（只读）' : ''}`">
       <header class="detail-header">
-        <h2>设备详情（只读）</h2>
+        <h2>设备详情{{ persistentReadOnly ? '（只读）' : '' }}</h2>
         <button type="button" @click="closeDetail">关闭详情</button>
+        <button v-if="!persistentReadOnly && detail && !detail.device.retired" type="button" @click="openEditEditor">编辑设备</button>
+        <button v-if="!persistentReadOnly && detail && !detail.device.retired" type="button" :disabled="editorSaving" @click="retireSelectedDevice">退休设备</button>
       </header>
       <p v-if="detailLoading" role="status">正在读取设备详情…</p>
       <p v-if="detailError" role="alert">{{ detailError }}</p>
@@ -768,6 +864,28 @@ onBeforeUnmount(() => {
           @click="loadDetail(selectedDevice, 'ports')">端口下一页</button>
       </template>
     </section>
+    <section v-if="!persistentReadOnly && editorOpen" class="device-editor" aria-label="V2 设备编辑">
+      <header class="detail-header">
+        <h2>{{ editorDeviceId ? '编辑设备' : '新增设备' }}</h2>
+        <button type="button" @click="resetEditor">取消</button>
+      </header>
+      <form @submit.prevent="saveEditor">
+        <label>设备名称 <input v-model="editorName" required maxlength="255" /></label>
+        <label>设备类型
+          <select v-model="editorKind">
+            <option value="switch">交换机</option><option value="ac">AC</option><option value="fit_ap">FIT-AP</option><option value="mr">MR</option><option value="other">其他</option>
+          </select>
+        </label>
+        <label>组织
+          <select v-model="editorOrganization"><option value="">未关联组织</option><option v-for="organization in organizations" :key="String(organization.org_id)" :value="String(organization.org_id)">{{ organization.name }} · {{ organization.kind }}</option></select>
+        </label>
+        <label>主地址（可选） <input v-model="editorPrimaryAddress" inputmode="url" maxlength="45" placeholder="IPv4 / IPv6" /></label>
+        <label>备用地址（可选） <input v-model="editorBackupAddress" inputmode="url" maxlength="45" placeholder="IPv4 / IPv6" /></label>
+        <p v-if="editorError" role="alert">{{ editorError }}</p>
+        <button type="submit" :disabled="editorSaving">{{ editorSaving ? '保存中…' : '保存设备' }}</button>
+      </form>
+    </section>
+    <button v-if="!persistentReadOnly" type="button" class="device-create" @click="openCreateEditor">新增设备</button>
     <div v-if="loaded" class="catalog-pagination">
       <button type="button" :disabled="loading" @click="load()">返回首页</button>
       <button v-if="nextCursor !== null" type="button" :disabled="loading" @click="loadNext">下一页</button>

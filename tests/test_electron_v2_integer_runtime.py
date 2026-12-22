@@ -12,6 +12,7 @@ from http.client import HTTPConnection
 from time import monotonic, sleep
 
 import pytest
+from fastapi.testclient import TestClient
 
 from netconsole.backend.electron_runtime import parse_options
 from netconsole.core.runtime_environment import test_data_root_base as isolated_base
@@ -187,6 +188,53 @@ def test_real_integer_child_admission_reads_static_and_shuts_down(integer_scope)
                 child.kill()
                 child.wait(timeout=5)
     assert {p: p.read_bytes() for p in before} == before
+
+
+def test_integer_runtime_native_device_crud_is_scoped_and_keeps_addresses_independent(integer_scope):
+    from netconsole.backend.electron_runtime import _build_integer_runtime
+
+    site, scope = integer_scope
+    station = site.register_organization("TEST station", "station")
+    app = _build_integer_runtime(TOKEN, scope)
+    headers = {"x-netconsole-session": TOKEN}
+    with TestClient(app) as client:
+        payload = {
+            "name": "managed switch", "kind": "switch", "org_id": str(station),
+            "primary_address": "192.0.2.41", "backup_address": None,
+        }
+        created = client.post(
+            "/api/v2/integer/catalog/devices", params={"site_id": scope["site_id"]},
+            headers=headers, json=payload,
+        )
+        assert created.status_code == 200
+        device_id = created.json()["device_id"]
+        updated = {
+            **payload, "name": "managed switch renamed", "org_id": None,
+            "primary_address": None, "backup_address": "2001:db8::41",
+        }
+        assert client.put(
+            f"/api/v2/integer/catalog/devices/{device_id}",
+            params={"site_id": scope["site_id"]}, headers=headers, json=updated,
+        ).status_code == 200
+        detail = client.get(
+            f"/api/v2/integer/catalog/devices/{device_id}",
+            params={"site_id": scope["site_id"]}, headers=headers,
+        )
+        assert detail.status_code == 200
+        body = detail.json()
+        assert body["device"]["name"] == "managed switch renamed"
+        assert body["device"]["org_id"] is None
+        assert [(row["role"], row["address"]) for row in body["addresses"]["items"]] == [
+            ("BACKUP", "2001:db8::41"),
+        ]
+        assert client.delete(
+            f"/api/v2/integer/catalog/devices/{device_id}",
+            params={"site_id": scope["site_id"]}, headers=headers,
+        ).json()["retired"] is True
+        assert client.get(
+            "/api/v2/integer/catalog/devices",
+            params={"site_id": scope["site_id"], "device_id": device_id}, headers=headers,
+        ).json()["items"][0]["retired"] is True
 
 
 def test_incorrect_integer_site_exits_before_binding(integer_scope):

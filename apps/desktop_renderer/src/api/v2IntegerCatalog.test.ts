@@ -1,7 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
-  getIntegerCatalogDevice, getIntegerCatalogSiteProfile, getIntegerQuickPingHistory, getIntegerRuntimeReady, listIntegerCatalogDevices,
+  createIntegerCatalogDevice, getIntegerCatalogDevice, getIntegerCatalogSiteProfile, getIntegerQuickPingHistory, getIntegerRuntimeReady, listIntegerCatalogDevices,
+  retireIntegerCatalogDevice, updateIntegerCatalogDevice,
   formatQuickPingCorrelation, integerQuickPingIdText, parseQuickPingCorrelation, startIntegerQuickPing,
 } from './v2IntegerCatalog'
 
@@ -75,6 +76,24 @@ describe('V2 integer catalog API', () => {
       '/api/v2/integer/catalog/site-profile?site_id=41',
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     )
+  })
+
+  it('writes only the native integer device fields and keeps site scope in the URL', async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      site_id: '41', launch_id: 'a'.repeat(32), device_id: '9007199254740993',
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    vi.stubGlobal('fetch', fetchMock)
+    const payload = { name: 'switch', kind: 'switch', org_id: '7', primary_address: '192.0.2.1', backup_address: null }
+
+    await createIntegerCatalogDevice('41', payload)
+    await updateIntegerCatalogDevice('41', '9007199254740993', payload)
+    await retireIntegerCatalogDevice('41', '9007199254740993')
+
+    expect(fetchMock.mock.calls.map(([url, init]) => [String(url), init?.method, init?.body])).toEqual([
+      ['/api/v2/integer/catalog/devices?site_id=41', 'POST', JSON.stringify(payload)],
+      ['/api/v2/integer/catalog/devices/9007199254740993?site_id=41', 'PUT', JSON.stringify(payload)],
+      ['/api/v2/integer/catalog/devices/9007199254740993?site_id=41', 'DELETE', undefined],
+    ])
   })
 
   it('starts only through the approved product endpoint and reads history with returned IDs', async () => {
