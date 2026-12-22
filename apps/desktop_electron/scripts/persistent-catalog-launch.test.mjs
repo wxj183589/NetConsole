@@ -1,11 +1,14 @@
 import assert from 'node:assert/strict'
 import { readFileSync } from 'node:fs'
 import { createServer } from 'node:http'
+import { spawn } from 'node:child_process'
+import { EventEmitter, once } from 'node:events'
 import { resolve } from 'node:path'
 import { test } from 'node:test'
 import {
   catalogChildInvocation,
   confirmCatalogReadiness,
+  createCatalogChildShutdown,
   dispatchCatalogDesktopEntry,
   launchApprovedCatalog,
   selectCatalogDesktopEntry,
@@ -139,4 +142,71 @@ test('packaged product uses the fixed packaged Backend child and rejects Catalog
     backendExecutable: 'C:/approved/resources/backend/NetConsoleBackend.exe',
     pythonExecutable: 'C:/untrusted/python.exe',
   }), /unsupported capability/)
+})
+
+function syntheticShutdown(confirmedClosed = () => false) {
+  const child = new EventEmitter()
+  const commands = []
+  child.stdin = { end: command => commands.push(command) }
+  child.kill = () => assert.fail('must never force-close the owned child')
+  const shutdown = createCatalogChildShutdown(child, { confirmedClosed, timeoutMs: 12 })
+  return { child, commands, shutdown }
+}
+
+test('unconfirmed shutdown retains owned child and retries only observation', async () => {
+  let closedEvent = false
+  const { child, commands, shutdown } = syntheticShutdown(() => closedEvent)
+  await assert.rejects(shutdown.close(), /close unconfirmed/)
+  closedEvent = true
+  // An acknowledgement is not process-exit evidence.
+  await assert.rejects(shutdown.close(), /close unconfirmed/)
+  child.emit('close', 0, null)
+  await shutdown.close()
+  await shutdown.close()
+  assert.deepEqual(commands, ['{"command":"shutdown"}\n'])
+})
+
+test('a presented child needs both exact clean process exit and closed event', async () => {
+  for (const [ack, code, signal] of [[false, 0, null], [true, 1, null], [true, null, 'SIGTERM']]) {
+    const { child, commands, shutdown } = syntheticShutdown(() => ack)
+    const close = shutdown.close()
+    child.emit('close', code, signal)
+    await assert.rejects(close, /close unconfirmed/)
+    await assert.rejects(shutdown.close(), /close unconfirmed/)
+    assert.deepEqual(commands, ['{"command":"shutdown"}\n'])
+  }
+})
+
+test('unpresented failed launch requires observed process exit, not collector acknowledgement', async () => {
+  const { child, commands, shutdown } = syntheticShutdown()
+  await assert.rejects(shutdown.closeUnpresented(), /close unconfirmed/)
+  child.emit('close', 1, null)
+  await shutdown.closeUnpresented()
+  await assert.rejects(shutdown.close(), /close unconfirmed/)
+  assert.deepEqual(commands, ['{"command":"shutdown"}\n'])
+})
+
+test('native child remains alive through bounded shutdown timeout, then naturally closes', async () => {
+  const child = spawn(process.execPath, ['-e', `
+    const chunks = []
+    process.stdin.on('data', chunk => chunks.push(chunk))
+    process.stdin.on('end', () => setTimeout(() => {
+      if (Buffer.concat(chunks).toString() !== '{"command":"shutdown"}\\n') process.exit(2)
+      process.stdout.write('{"event":"closed"}\\n')
+    }, 120))
+    process.stdin.resume()
+  `], {stdio: ['pipe', 'pipe', 'ignore']})
+  let observed = ''
+  child.stdout.setEncoding('utf8')
+  child.stdout.on('data', chunk => { observed += chunk })
+  const exit = once(child, 'close')
+  const shutdown = createCatalogChildShutdown(child, {
+    confirmedClosed: () => observed === '{"event":"closed"}\n', timeoutMs: 12,
+  })
+  await assert.rejects(shutdown.close(), /close unconfirmed/)
+  assert.equal(child.exitCode, null)
+  assert.equal(child.killed, false)
+  assert.deepEqual(await exit, [0, null])
+  await shutdown.close()
+  assert.equal(child.killed, false)
 })

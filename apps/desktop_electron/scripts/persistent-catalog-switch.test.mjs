@@ -112,3 +112,55 @@ test('packaged preparation notice prints the exact frozen interactive command, n
   assert.match(detail, /键入 PREPARE/)
   assert.doesNotMatch(detail, /python -m|--operator-directory|--allow-production-write/)
 })
+
+test('operator recheck holds presented owner and refuses switching before closure proof', async () => {
+  const events = []
+  let noticeReady
+  const notice = new Promise(resolve => { noticeReady = resolve })
+  let recheck
+  const operator = new Promise(resolve => { recheck = resolve })
+  let attempts = 0
+  const run = runCatalogSiteWindows({
+    isStopping: () => false,
+    launch: async (site = a) => ({ siteId: site, siteChoices: [a, b], close: async () => {
+      events.push(['close', site])
+      if (site === a && ++attempts === 1) throw new Error('unconfirmed')
+    } }),
+    present: async owned => {
+      events.push(['window', owned.siteId])
+      return owned.siteId === a ? b : undefined
+    },
+    onCloseUnconfirmed: async () => { events.push(['notice']); noticeReady(); await operator },
+  })
+  await notice
+  assert.deepEqual(events, [['window', a], ['close', a], ['notice']])
+  recheck()
+  await run
+  assert.deepEqual(events, [['window', a], ['close', a], ['notice'], ['close', a], ['window', b], ['close', b]])
+})
+
+test('unpresented recovery candidate is held until process-exit proof, even on recovery failure', async () => {
+  const events = []
+  let count = 0
+  const fail = () => {
+    let attempts = 0
+    return Object.assign(new Error('startup timeout'), { childClosed: false, retryClose: async () => {
+      events.push(['check', count])
+      if (++attempts === 1) throw new Error('not closed')
+    } })
+  }
+  await assert.rejects(runCatalogSiteWindows({
+    isStopping: () => false,
+    launch: async (site = a) => {
+      events.push(['launch', site])
+      if (++count > 1) throw fail()
+      return { siteId: site, siteChoices: [a, b], close: async () => { events.push(['close', site]) } }
+    },
+    present: async () => b,
+    onCloseUnconfirmed: async () => { events.push(['notice', count]) },
+  }), /startup timeout/)
+  assert.deepEqual(events, [
+    ['launch', a], ['close', a], ['launch', b], ['check', 2], ['notice', 2], ['check', 2],
+    ['launch', a], ['check', 3], ['notice', 3], ['check', 3],
+  ])
+})
