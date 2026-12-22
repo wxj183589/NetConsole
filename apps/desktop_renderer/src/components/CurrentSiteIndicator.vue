@@ -50,7 +50,6 @@ const siteName = computed(() => {
   return loadState.value === 'switching' ? `${name}（切换中…）` : name
 })
 async function loadCurrentSite(): Promise<void> {
-  if (siteContextMode.value === 'v2-product') return
   await refreshSiteContext().catch(() => undefined)
 }
 

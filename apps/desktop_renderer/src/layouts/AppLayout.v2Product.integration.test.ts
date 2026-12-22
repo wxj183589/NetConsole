@@ -7,10 +7,11 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 const mocks = vi.hoisted(() => ({
   getHealth: vi.fn(),
   getRendererBuildMeta: vi.fn(),
-  getIntegerRuntimeReady: vi.fn(),
   getRuntimeConfig: vi.fn(),
   getAppInfo: vi.fn(),
   onPlatformRuntimeStatusChanged: vi.fn(),
+  refreshSiteContext: vi.fn(),
+  clearSiteContext: vi.fn(),
   loadRendererFeatures: vi.fn(),
   setWorkspaceWindowTitleContext: vi.fn(),
   startExportSaveCoordinator: vi.fn(),
@@ -23,7 +24,6 @@ vi.mock('../api/client', () => ({
   getHealth: mocks.getHealth,
   getRendererBuildMeta: mocks.getRendererBuildMeta,
 }))
-vi.mock('../api/v2IntegerCatalog', () => ({ getIntegerRuntimeReady: mocks.getIntegerRuntimeReady }))
 vi.mock('../features', () => ({
   isFeatureVisible: () => true,
   loadRendererFeatures: mocks.loadRendererFeatures,
@@ -43,6 +43,10 @@ vi.mock('../platform/runtime', () => ({
     mocks.runtimeListener = listener
     return () => undefined
   },
+}))
+vi.mock('../stores/siteContext', () => ({
+  clearSiteContext: mocks.clearSiteContext,
+  refreshSiteContext: mocks.refreshSiteContext,
 }))
 vi.mock('../workspace/runtime', () => ({ setWorkspaceWindowTitleContext: mocks.setWorkspaceWindowTitleContext }))
 vi.mock('../composables/useUserSelectedExport', () => ({
@@ -68,10 +72,6 @@ const statusBar = defineComponent({
 const Empty = defineComponent({ template: '<div />' })
 
 const scope = { siteId: '41', launchId: 'a'.repeat(32) }
-const ready = {
-  model: 'netconsole-v2-integer', schema_version: 1, status: 'ready', site_id: '41', launch_id: scope.launchId,
-}
-
 function mounted() {
   return mount(AppLayout, {
     global: {
@@ -93,7 +93,7 @@ describe('AppLayout V2 product health integration', () => {
     vi.clearAllMocks()
     mocks.runtimeListener = undefined
     mocks.getRuntimeConfig.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: scope })
-    mocks.getIntegerRuntimeReady.mockResolvedValue(ready)
+    mocks.refreshSiteContext.mockResolvedValue({ siteId: '41', displayName: 'V2 局点', revision: scope.launchId })
     mocks.getAppInfo.mockResolvedValue({ version: '1.6.0-dev.0' })
     mocks.loadRendererFeatures.mockResolvedValue(undefined)
   })
@@ -102,7 +102,7 @@ describe('AppLayout V2 product health integration', () => {
     const wrapper = mounted()
     await flushPromises()
 
-    expect(mocks.getIntegerRuntimeReady).toHaveBeenCalledOnce()
+    expect(mocks.refreshSiteContext).toHaveBeenCalledOnce()
     expect(mocks.getHealth).not.toHaveBeenCalled()
     expect(mocks.loadRendererFeatures).not.toHaveBeenCalled()
     expect(wrapper.get('[data-testid="backend-state"]').text()).toBe('online')
@@ -110,8 +110,8 @@ describe('AppLayout V2 product health integration', () => {
   })
 
   it('keeps a stale success from reviving the shell after a newer readiness failure', async () => {
-    let resolveFirst: ((value: typeof ready) => void) | undefined
-    mocks.getIntegerRuntimeReady
+    let resolveFirst: ((value: { siteId: string; displayName: string; revision: string }) => void) | undefined
+    mocks.refreshSiteContext
       .mockImplementationOnce(() => new Promise(resolve => { resolveFirst = resolve }))
       .mockRejectedValueOnce(new Error('offline'))
     const wrapper = mounted()
@@ -121,7 +121,7 @@ describe('AppLayout V2 product health integration', () => {
     await flushPromises()
     expect(wrapper.get('[data-testid="backend-state"]').text()).toBe('offline')
 
-    resolveFirst?.(ready)
+    resolveFirst?.({ siteId: '41', displayName: 'V2 局点', revision: scope.launchId })
     await flushPromises()
     expect(wrapper.get('[data-testid="backend-state"]').text()).toBe('offline')
     expect(mocks.getHealth).not.toHaveBeenCalled()

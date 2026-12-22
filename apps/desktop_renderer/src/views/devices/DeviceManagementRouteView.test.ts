@@ -14,7 +14,7 @@ vi.mock('../../platform/runtime', () => ({
 }))
 
 vi.mock('../../api/v2IntegerCatalog', () => ({ getIntegerRuntimeReady: mocks.getIntegerRuntimeReady }))
-vi.mock('./DeviceManagementView.vue', () => ({ default: { template: '<div data-testid="legacy-devices" />' } }))
+vi.mock('./DeviceManagementView.vue', () => ({ default: { __isTeleport: false, template: '<div data-testid="legacy-devices" />' } }))
 vi.mock('./V2IntegerDeviceManagementView.vue', () => ({ default: { template: '<div data-testid="integer-devices" />' } }))
 
 import RouteView from './DeviceManagementRouteView.vue'
@@ -48,8 +48,8 @@ describe('Device Management TEST routing', () => {
     wrapper.unmount()
   })
 
-  it('binds the real V2 Product to the persistent read-only scope', async () => {
-    window.history.pushState({}, '', '/network/devices?v2_product=1')
+  it('binds the real V2 Product to the persistent read-only scope without a URL marker', async () => {
+    window.history.pushState({}, '', '/network/devices?tab=details')
     mocks.getRuntimeConfig.mockReturnValue({
       hostType: 'electron', apiBaseUrl: 'http://127.0.0.1:8001',
       integerPersistentReadOnly: { siteId: '41', launchId: 'b'.repeat(32) },
@@ -65,9 +65,12 @@ describe('Device Management TEST routing', () => {
     window.history.replaceState({}, '', '/network/devices')
   })
 
-  it('does not fall back to legacy devices when the V2 Product scope is absent', async () => {
+  it('does not let a URL marker grant V2 Product mode', async () => {
     window.history.pushState({}, '', '/network/devices?v2_product=1')
-    mocks.getRuntimeConfig.mockReturnValue({ hostType: 'electron', apiBaseUrl: 'http://127.0.0.1:8001' })
+    mocks.getRuntimeConfig.mockReturnValue(config)
+    mocks.getIntegerRuntimeReady.mockResolvedValue({
+      model: 'netconsole-v2-integer', schema_version: 1, status: 'ready', site_id: '41', launch_id: 'a'.repeat(32),
+    })
     const wrapper = mount(RouteView, {
       global: {
         stubs: {
@@ -77,8 +80,9 @@ describe('Device Management TEST routing', () => {
       },
     })
     await flushPromises()
-    expect(wrapper.find('.device-management-runtime-error').text()).toContain('拒绝回退旧设备页面')
+    expect(wrapper.find('[data-testid="integer-devices"]').exists()).toBe(true)
     expect(wrapper.find('[data-testid="legacy-devices"]').exists()).toBe(false)
+    expect(wrapper.find('.device-management-runtime-error').exists()).toBe(false)
     wrapper.unmount()
     window.history.replaceState({}, '', '/network/devices')
   })
