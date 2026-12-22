@@ -47,7 +47,7 @@ const nativeRows = ref<IntegerSyslogHistoryFact[] | null>(null)
 const nativeMrMeshHistory = ref<V2CollectionHistoryItem[] | null>(null)
 const nativeMrMeshHistoryError = ref('')
 const nativeMrMeshHistoryLoading = ref(false)
-const nativeMrMeshRaw = ref<{ taskId: string; text: string } | null>(null)
+const nativeMrMeshRaw = ref<{ taskId: string; text: string; integrity: 'VERIFIED' | 'NOT_VERIFIED' } | null>(null)
 const eventType = ref<NativeWmeshEventType>('MESH_ACTIVELINK_SWITCH')
 const nativeKeyword = ref('')
 const nativeMac = ref('')
@@ -158,11 +158,17 @@ function validMrMeshHistory(page: unknown, key: NativeWmeshBinding, selection: N
       || !isWireId(row.device_id) || String(row.device_id) !== selection.deviceId
       || !isWireId(row.address_id) || String(row.address_id) !== selection.addressId
       || typeof row.task_id !== 'string' || typeof row.session_id !== 'string'
-      || typeof row.observed_at_ns !== 'string' || !['OBSERVED', 'RAW_ONLY', 'FAILED', 'CANCELLED', 'DRAIN_UNCONFIRMED'].includes(String(row.outcome))) {
+      || typeof row.observed_at_ns !== 'string'
+      || (row.raw_receipt_sha256 !== null && (typeof row.raw_receipt_sha256 !== 'string' || !/^[0-9a-f]{64}$/i.test(row.raw_receipt_sha256)))
+      || !['OBSERVED', 'RAW_ONLY', 'FAILED', 'CANCELLED', 'DRAIN_UNCONFIRMED'].includes(String(row.outcome))) {
       throw new Error('MR Mesh-Link History 记录作用域或状态无效。')
     }
     return row as unknown as V2CollectionHistoryItem
   })
+}
+async function sha256Hex(bytes: Uint8Array): Promise<string> {
+  const digest = await crypto.subtle.digest('SHA-256', new Uint8Array(bytes).buffer)
+  return Array.from(new Uint8Array(digest), byte => byte.toString(16).padStart(2, '0')).join('')
 }
 async function readNativeMrMeshHistory() {
   const key = props.nativeScope; const selection = nativeSelection.value
@@ -181,11 +187,18 @@ async function readNativeMrMeshHistory() {
 }
 async function readNativeMrMeshRaw(row: V2CollectionHistoryItem) {
   const key = props.nativeScope; const selection = nativeSelection.value
-  if (!key || !selection || !nativeMrMeshHistory.value?.includes(row) || !currentBinding(key)) return
+  const taskId = row.task_id
+  const hasLoadedTask = !!taskId && !!nativeMrMeshHistory.value?.some(item => item.task_id === taskId)
+  if (!key || !selection || !hasLoadedTask || !currentBinding(key)) return
   try {
-    const payload = await getV2CollectionHistoryRaw({ siteId: key.siteId, launchId: key.launchId }, row.task_id)
-    if (!currentBinding(key) || nativeSelection.value !== selection || !nativeMrMeshHistory.value?.includes(row)) return
-    nativeMrMeshRaw.value = { taskId: row.task_id, text: new TextDecoder().decode(payload) }
+    const payload = await getV2CollectionHistoryRaw({ siteId: key.siteId, launchId: key.launchId }, taskId)
+    if (!currentBinding(key) || nativeSelection.value !== selection
+      || !nativeMrMeshHistory.value?.some(item => item.task_id === taskId)) return
+    const expected = row.raw_receipt_sha256?.toLowerCase() ?? null
+    if (expected !== null && await sha256Hex(payload) !== expected) {
+      throw new Error('MR Mesh-Link Raw SHA-256 校验不匹配，未显示证据。')
+    }
+    nativeMrMeshRaw.value = { taskId, text: new TextDecoder().decode(payload), integrity: expected === null ? 'NOT_VERIFIED' : 'VERIFIED' }
   } catch (cause) {
     if (currentBinding(key)) nativeMrMeshHistoryError.value = cause instanceof Error ? cause.message : 'MR Mesh-Link Raw 证据不可读。'
   }
@@ -316,6 +329,7 @@ async function readSwitches() {
             <summary>任务 {{ row.task_id }} · {{ row.outcome }} · {{ row.observed_at_ns }}</summary>
             <p>会话 {{ row.session_id }} · Facts {{ row.fact_count ?? '未生成' }} · Raw SHA-256 {{ row.raw_receipt_sha256 || '未登记' }}</p>
             <button type="button" data-testid="native-mr-mesh-raw" :disabled="nativeMrMeshRaw?.taskId === row.task_id" @click="readNativeMrMeshRaw(row)">读取该任务 Raw</button>
+            <p v-if="nativeMrMeshRaw?.taskId === row.task_id" role="status">Raw 完整性：{{ nativeMrMeshRaw.integrity === 'VERIFIED' ? 'SHA-256 已验证' : '未登记 SHA-256，未做摘要校验' }}</p>
             <pre v-if="nativeMrMeshRaw?.taskId === row.task_id" class="raw-output">{{ nativeMrMeshRaw.text }}</pre>
           </details>
         </template>

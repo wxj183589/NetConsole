@@ -132,7 +132,7 @@ it('maps the mature MR entry to the installed V2 collection History route withou
     task_id: '9007199254740993', session_id: '9007199254740994', site_id: '41', operation: 'MR_MESH_LINK',
     source_id: '9007199254740995', generation_id: '9007199254740996', device_id: '21', address_id: '23', role: 'BACKUP',
     observed_at_ns: '1734825600000000000', outcome: 'OBSERVED', fact_count: 2,
-    raw_receipt_sha256: 'a'.repeat(64), raw_file_id: '9007199254740997', receipt_file_id: '9007199254740998', raw_locator: 'mr_mesh_link/session-2/1.raw',
+    raw_receipt_sha256: '58cbf88e24c2a314a45dd2fe5e730496420c90c33fed00c6d8458c2026817161', raw_file_id: '9007199254740997', receipt_file_id: '9007199254740998', raw_locator: 'mr_mesh_link/session-2/1.raw',
   }
   api.mockImplementation(async path => {
     if (path.startsWith('/api/v2/integer/catalog/devices?')) return { ...token, items: [device], has_more: false, next_cursor: null }
@@ -155,6 +155,37 @@ it('maps the mature MR entry to the installed V2 collection History route withou
     vi.stubGlobal('fetch', rawFetch)
     await wrapper.get('[data-testid="native-mr-mesh-raw"]').trigger('click'); await flushPromises()
     expect(String(rawFetch.mock.calls[0]?.[0])).toContain('/api/v2/integer/collection-history/9007199254740993/raw?')
+    await vi.waitFor(() => expect(wrapper.text()).toContain('SHA-256 已验证'))
     expect(wrapper.text()).toContain('verified mr mesh raw')
+  } finally { wrapper.unmount() }
+})
+
+it('refuses to display MR Mesh-Link Raw when the committed receipt digest does not match', async () => {
+  runtime.binding = binding; setSiteContextMode('v2-product')
+  setActiveSiteContext({ site_id: '41', revision: binding.launchId })
+  const token = { site_id: 41, launch_id: binding.launchId }
+  const device = { device_id: 21, name: 'MR-A', kind: 'mr', org_id: null, retired: false }
+  const address = { address_id: 23, role: 'PRIMARY', address: '192.0.2.1' }
+  api.mockImplementation(async path => {
+    if (path.startsWith('/api/v2/integer/catalog/devices?')) return { ...token, items: [device], has_more: false, next_cursor: null }
+    if (path.startsWith('/api/v2/integer/catalog/devices/21?')) return { ...token, device, controller_id: null, addresses: { items: [address], has_more: false, next_cursor: null }, ports: { items: [], has_more: false, next_cursor: null } }
+    return { ...token, operation: 'MR_MESH_LINK', device_id: '21', address_id: '23', evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [{
+      task_id: '9007199254740993', session_id: '9007199254740994', site_id: '41', operation: 'MR_MESH_LINK',
+      source_id: '9007199254740995', generation_id: '9007199254740996', device_id: '21', address_id: '23', role: 'PRIMARY',
+      observed_at_ns: '1734825600000000000', outcome: 'OBSERVED', fact_count: 1,
+      raw_receipt_sha256: 'a'.repeat(64), raw_file_id: '9007199254740997', receipt_file_id: '9007199254740998', raw_locator: 'mr_mesh_link/session-2/1.raw',
+    }] }
+  })
+  const wrapper = shallowMount(GroundArchiveWmeshSwitches, { props: { nativeMode: true, nativeScope: binding, siteId: '41', mrId: '', startTime: '2026-12-22T00:00:00Z', endTime: '2026-12-22T00:01:00Z' } })
+  try {
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { nativeDevice: string; nativeAddress: string }
+    vm.nativeDevice = '21'; await flushPromises(); vm.nativeAddress = '23'; await flushPromises()
+    await wrapper.get('[data-testid="native-mr-mesh-history"]').trigger('click'); await flushPromises()
+    const rawFetch = vi.fn(async (_input: RequestInfo | URL) => new Response('tampered mr mesh raw', { status: 200 }))
+    vi.stubGlobal('fetch', rawFetch)
+    await wrapper.get('[data-testid="native-mr-mesh-raw"]').trigger('click'); await flushPromises()
+    await vi.waitFor(() => expect(wrapper.text()).toContain('SHA-256 校验不匹配'))
+    expect(wrapper.text()).not.toContain('tampered mr mesh raw')
   } finally { wrapper.unmount() }
 })
