@@ -6,13 +6,15 @@ from ctypes import wintypes
 import json
 import os
 from pathlib import Path
-from tempfile import TemporaryDirectory
+import re
+import shutil
 
 import pytest
 
 from netconsole.application.rail_transit.v2_persistent_quick_ping_raw import TrustedQuickPingRawSlot
 from netconsole.backend import v2_product_quick_ping_prepare as host
 from netconsole.core.runtime_environment import repository_workspace_root
+from netconsole.core.test_storage import safe_path
 from netconsole.repositories.v2_persistent_quick_ping_admission import AdmittedQuickPing
 from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
 from netconsole.storage.v2_windows_capture_acl import _PrivateCaptureAcl
@@ -49,17 +51,30 @@ def _record(path, **fields):
 
 
 @pytest.fixture()
-def control_temp(tmp_path):
-    # Never activate or alter the current user's fixed AppData profile; never
-    # weaken TEST-role guards to make this fixture pass.
-    workspace_temp = repository_workspace_root() / "temp"
-    if not tmp_path.is_relative_to(workspace_temp) or any(
-        p.casefold() in {"test-data", "_runs", "netconsoledata", "netconsoledata-dev", "netconsoledata-dev-v2"}
-        for p in tmp_path.parts
+def control_temp():
+    # Normal pytest basetemp remains in the named TEST tree. Only this
+    # synthetic CONTROL fixture runs in the separately approved workspace temp.
+    if os.environ.get("NETCONSOLE_TEST_WINDOWS_CONTROL") != "1":
+        pytest.skip("requires explicit native CONTROL opt-in and disposable workspace temp")
+    workspace_temp = safe_path(repository_workspace_root() / "temp")
+    configured = Path(os.environ.get("NETCONSOLE_TEST_WINDOWS_CONTROL_DIR", ""))
+    if (
+        not configured.is_absolute()
+        or configured.parent != workspace_temp
+        or re.fullmatch(r"nc-v2-native-control-[a-zA-Z0-9_-]{1,64}", configured.name) is None
+        or not workspace_temp.is_dir()
+        or safe_path(configured).parent != workspace_temp
     ):
-        pytest.skip("set --basetemp to a task-owned directory within workspace/temp")
-    with TemporaryDirectory(prefix="synthetic-control-", dir=tmp_path) as path:
-        yield Path(path)
+        pytest.fail("native CONTROL needs a new nc-v2-native-control-* child of workspace/temp")
+    # Exclusive creation refuses even an existing empty directory. The
+    # fixture never adopts a previous run or its files.
+    configured.mkdir(exist_ok=False)
+    try:
+        yield configured
+    finally:
+        if safe_path(configured) != configured:
+            pytest.fail("native CONTROL fixture path changed; refusing cleanup")
+        shutil.rmtree(configured)
 
 
 @pytest.fixture()

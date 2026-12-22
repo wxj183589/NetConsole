@@ -110,8 +110,11 @@ substitute for that approval. Do not synthesize it from renderer input or
 existing Catalog selection.
 
 The Windows native CONTROL fixture in
-`tests/test_v2_product_quick_ping_native_control.py` requires a task-owned
-pytest `--basetemp` under the workspace `temp` directory. It uses isolated
+`tests/test_v2_product_quick_ping_native_control.py` requires `NETCONSOLE_TEST_WINDOWS_CONTROL=1` and
+`NETCONSOLE_TEST_WINDOWS_CONTROL_DIR` pointing to a new, task-owned absolute
+`nc-v2-native-control-*` child of the workspace `temp` directory. Leave pytest
+`--basetemp` in its normal TEST tree; the fixture creates and removes only
+its separate CONTROL directory. It uses isolated
 owner-only control files, the real native reader/writer, and synthetic DATA
 callbacks. The named TEST-role rejection also runs without this opt-in path.
 This is control-boundary validation only, not evidence of a real issuer,
