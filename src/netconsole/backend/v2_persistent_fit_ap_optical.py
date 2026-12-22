@@ -3,8 +3,10 @@
 import re
 import sqlite3
 
-from fastapi import FastAPI, HTTPException, Query, Response
+from fastapi import FastAPI, HTTPException, Query, Request, Response
 
+from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import NativeFitApOpticalDeferred
+from netconsole.backend.v2_product_fit_ap_optical_approval import ProductFitApOpticalOwner
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_fit_ap_optical import read_fit_ap_optical_current
 
@@ -20,8 +22,16 @@ def _id(value: str) -> int:
         raise HTTPException(400, "invalid integer FIT-AP optical identity", headers=_NO_STORE) from None
 
 
-def install_persistent_fit_ap_optical_route(app: FastAPI, site, launch_id: str) -> None:
+def install_persistent_fit_ap_optical_route(
+    app: FastAPI, site, launch_id: str, *, owner: ProductFitApOpticalOwner | None = None,
+) -> None:
     """Attach to the existing Desktop-session middleware and parent-owned lease."""
+    if owner is not None and (
+        type(owner) is not ProductFitApOpticalOwner or owner.request.site_id != site.site_id
+        or not owner.matches(owner.live_static_enrollment.catalog, launch_id)
+        or owner.live_static_enrollment.catalog.root / str(site.site_id) != site.directory
+    ):
+        raise ValueError("FIT-AP optical owner differs from authenticated Catalog scope")
 
     @app.get("/api/v2/integer/catalog/fit-ap-optical")
     def fit_ap_optical(
@@ -33,11 +43,20 @@ def install_persistent_fit_ap_optical_route(app: FastAPI, site, launch_id: str) 
         ap, address = _id(fit_ap_id), _id(address_id)
         if any(ord(c) < 32 for c in after):
             raise HTTPException(400, "invalid optical cursor", headers=_NO_STORE)
+        if not site.active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
         try:
-            rows, cursor = read_fit_ap_optical_current(site, fit_ap_id=ap, address_id=address, after=after, limit=limit)
+            if owner is not None and "dynamic" not in site.domains:
+                rows, cursor = owner.read_current(fit_ap_id=ap, address_id=address, after=after, limit=limit)
+            else:
+                rows, cursor = read_fit_ap_optical_current(
+                    site, fit_ap_id=ap, address_id=address, after=after, limit=limit,
+                )
+        except PermissionError:
+            raise HTTPException(403, "operator optical read scope required", headers=_NO_STORE) from None
         except LookupError:
             raise HTTPException(404, "FIT-AP optical target is not enrolled", headers=_NO_STORE) from None
-        except (OSError, sqlite3.DatabaseError, ValueError):
+        except (OSError, sqlite3.DatabaseError, ValueError, RuntimeError):
             raise HTTPException(503, "FIT-AP optical data is unavailable", headers=_NO_STORE) from None
         response.headers.update(_NO_STORE)
         return {
@@ -47,3 +66,39 @@ def install_persistent_fit_ap_optical_route(app: FastAPI, site, launch_id: str) 
                 "generation_id": encode_id(generation), "observed_at_ns": str(stamp), "rx_dbm": rx, "tx_dbm": tx,
             } for interface, ac, source, generation, stamp, rx, tx in rows],
         }
+
+
+    @app.post("/api/v2/integer/catalog/fit-ap-optical/collect")
+    def collect_optical(
+        request: Request, response: Response, site_id: str, requested_launch_id: str,
+        fit_ap_id: str, address_id: str,
+    ) -> dict:
+        response.headers.update(_NO_STORE)
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+        if site_id != str(site.site_id) or requested_launch_id != launch_id:
+            raise HTTPException(409, "persistent V2 optical scope changed", headers=_NO_STORE)
+        if (
+            sorted(key for key, _value in request.query_params.multi_items())
+            != ["address_id", "fit_ap_id", "requested_launch_id", "site_id"]
+            or request.headers.get("content-length") not in (None, "0")
+            or "transfer-encoding" in request.headers
+        ):
+            raise HTTPException(400, "FIT-AP optical accepts only exact scope, no payload", headers=_NO_STORE)
+        ap, address = _id(fit_ap_id), _id(address_id)
+        if owner is None or (ap, address) != (owner.request.fit_ap_id, owner.request.address_id):
+            raise HTTPException(403, "operator optical collection approval required", headers=_NO_STORE)
+        if not site.active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        try:
+            return {"site_id": encode_id(site.site_id), "launch_id": launch_id, **owner.run()}
+        except NativeFitApOpticalDeferred as deferred:
+            capture = deferred.projection.capture
+            return {
+                "site_id": encode_id(site.site_id), "launch_id": launch_id, "status": "raw_only",
+                "session_id": encode_id(capture.session_id), "sequence": encode_id(capture.sequence), "count": None,
+            }
+        except PermissionError:
+            raise HTTPException(403, "operator optical collection approval unavailable", headers=_NO_STORE) from None
+        except (OSError, sqlite3.DatabaseError, ValueError, RuntimeError):
+            raise HTTPException(503, "FIT-AP optical collection did not publish current", headers=_NO_STORE) from None
