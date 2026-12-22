@@ -13,12 +13,20 @@ from netconsole.core.test_storage import safe_path
 
 def serve_product_from_parent(
     control: TextIO, output: TextIO, *, build_syslog_approval: SyslogApprovalBuilder | None = None,
+    product_approval_provider: ProductCollectorApprovalProvider | None = None,
 ) -> int:
     # Quick Ping is available only when an independent grant names an
     # existing admission and all pre-provisioned native identities. Syslog
     # uses the default native grant consumer unless a trusted builder is injected.
+    if product_approval_provider is not None and (
+        type(product_approval_provider) is not ProductCollectorApprovalProvider or build_syslog_approval is not None
+    ):
+        raise TypeError("product collector provider requires one independent Host source")
     return serve_from_parent(
-        control, output, product_approval_provider=ProductCollectorApprovalProvider(build_syslog_approval),
+        control, output, product_approval_provider=(
+            product_approval_provider if product_approval_provider is not None
+            else ProductCollectorApprovalProvider(build_syslog_approval)
+        ),
     )
 
 

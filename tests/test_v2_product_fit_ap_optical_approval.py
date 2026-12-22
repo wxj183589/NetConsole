@@ -69,7 +69,8 @@ def protected_optical(native_optics, monkeypatch, tmp_path):  # noqa: F811
 
     class OperatorDriver:
         def open_checked(self, path, _stack, **_options):
-            assert path.is_file()
+            if not path.is_file():
+                raise FileNotFoundError(path)
             return path, SimpleNamespace(
                 volume=int(receipt.root_volume_id, 16),
                 file_id=bytes.fromhex("1"*32 if path == grant_path else "2"*32),
@@ -159,7 +160,7 @@ def protected_optical(native_optics, monkeypatch, tmp_path):  # noqa: F811
     return SimpleNamespace(
         owner=owner, app=app, params=params, record=record, grant_path=grant_path,
         calls=calls, session=session, raw=raw, proof=proof, selection=selection, receipt=receipt,
-        slot=approved, payload=payload,
+        slot=approved, payload=payload, site=site, budget=budget,
     )
 
 
@@ -225,7 +226,11 @@ def test_optical_product_shutdown_during_reply_retains_raw_not_facts(protected_o
         response = client.post(f"{_PATH}/collect", params=f.params, headers=_HEADERS)
         assert response.status_code == 200 and response.json()["status"] == "raw_only"
         assert response.json()["count"] is None and f.raw.read_bytes() == f.payload
-        assert client.get(_PATH, params=f.params, headers=_HEADERS).json()["items"] == []
+        assert client.get(_PATH, params=f.params, headers=_HEADERS).status_code == 503
+    from contextlib import closing
+
+    with closing(f.site._open("dynamic")) as db:
+        assert db.execute("SELECT count(*) FROM fit_ap_optical_current").fetchone() == (0,)
 
 
 def test_optical_static_file_pin_mismatch_prevents_capture(protected_optical):
@@ -245,3 +250,160 @@ def test_optical_product_failed_reply_is_not_zero_collection(protected_optical, 
         assert response.status_code == 503
         assert client.get(_PATH, params=f.params, headers=_HEADERS).json()["items"] == []
     assert f.raw.read_bytes() == payload and f.raw.with_suffix(".receipt").read_bytes()
+
+
+@pytest.fixture
+def optical_product_child(protected_optical, monkeypatch, tmp_path):
+    """Run real Product factory, child handoff, Catalog and HTTP route, without a server socket."""
+    from io import StringIO
+
+    from netconsole.backend import v2_persistent_catalog as catalog
+    from netconsole.backend import v2_persistent_catalog_child as child
+    from netconsole.backend import v2_persistent_product_child as product_child
+    from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider
+
+    f = protected_optical
+    enrollment = f.slot.target.reservation.enrollment
+    approved_launch = [_LAUNCH]
+
+    @contextmanager
+    def live_scope(live):
+        assert live.catalog == enrollment
+        assert live.approved_static_file_id == f.slot.static_file_id
+        view = _ReadOnlySite(f.site.directory, f.site.site_id, Event(), domains=("static",))
+        try:
+            yield view
+        finally:
+            view.closed.set()
+
+    @contextmanager
+    def closed_scope(actual):
+        assert actual == enrollment
+        view = _ReadOnlySite(f.site.directory, f.site.site_id, Event())
+        try:
+            yield view
+        finally:
+            view.closed.set()
+
+    monkeypatch.setattr(catalog, "open_pinned_live_static_catalog_scope", live_scope)
+    monkeypatch.setattr(catalog, "open_pinned_catalog_scope", closed_scope)
+    monkeypatch.setattr(child, "read_fixed_catalog_selection", lambda *_a: f.selection)
+    monkeypatch.setattr(child, "read_approved_catalog_receipt", lambda *_a, **_kw: f.receipt)
+    monkeypatch.setattr(child, "read_fixed_catalog_roster", lambda *_a: {})
+    monkeypatch.setattr(child, "consume_product_native_launch", lambda *_a: approved_launch[0])
+
+    wire = {"schema": 1, "profile": "persistent-readonly", "session_token": _TOKEN,
+            "launch_id": _LAUNCH, "operator_directory": str(tmp_path / "NetConsole-V2-Operator")}
+
+    def exercise(callback, *, with_session=True, native_launch=True):
+        approved_launch[0] = _LAUNCH if native_launch else None
+        host = ProductCollectorApprovalProvider(**(
+            dict(fit_ap_optical_session=f.session, fit_ap_optical_budget=f.budget,
+                 fit_ap_optical_sample=lambda: ResourceSample(f.budget.disk_soft_bytes + 1))
+            if with_session else {}
+        ))
+        entered = []
+
+        @contextmanager
+        def owner_before_socket(actual, **kwargs):
+            entered.append(kwargs)
+            with catalog.open_v2_persistent_catalog(actual, **kwargs) as app:
+                callback(app, kwargs)
+            raise RuntimeError("TEST stops before real socket binding")
+            yield  # pragma: no cover
+
+        monkeypatch.setattr(product_child, "serve_from_parent", lambda control, output, **kwargs:
+                            child.serve_from_parent(control, output, app_owner=owner_before_socket, **kwargs))
+        output = StringIO()
+        assert product_child.serve_product_from_parent(
+            StringIO(product._canonical(wire).decode("utf-8") + "\n"), output, product_approval_provider=host,
+        ) == 1  # test-only interruption before a listening socket
+        assert len(entered) == 1 and output.getvalue() == '{"event":"startup-blocked"}\n'
+
+    return f, exercise
+
+
+def test_actual_product_factory_child_and_catalog_optical_post(optical_product_child):
+    f, exercise = optical_product_child
+
+    def callback(app, kwargs):
+        assert type(kwargs["fit_ap_optical_owner"]) is product.ProductFitApOpticalOwner
+        assert kwargs["fit_ap_optical_owner"].live_static_enrollment == kwargs["live_static_enrollment"]
+        with TestClient(app) as client:
+            response = client.post(f"{_PATH}/collect", params=f.params, headers=_HEADERS)
+            assert response.status_code == 200 and response.json()["status"] == "observed"
+            result = client.get(_PATH, params=f.params, headers=_HEADERS)
+            assert result.status_code == 200 and result.json()["items"][0]["rx_dbm"] == -7.55
+        app.state.request_quick_ping_shutdown()
+        assert app.state.probe_owned_shutdown() == "closed"
+
+    exercise(callback)
+    assert len(f.calls) == 1 and f.raw.read_bytes() == f.payload
+
+
+@pytest.mark.parametrize("with_session,native_launch", [(False, True), (True, False)])
+def test_product_factory_cannot_enable_optical_without_host_session_and_native_launch(
+    optical_product_child, with_session, native_launch,
+):
+    f, exercise = optical_product_child
+
+    def callback(app, kwargs):
+        assert "fit_ap_optical_owner" not in kwargs and "live_static_enrollment" not in kwargs
+        with TestClient(app) as client:
+            assert client.post(f"{_PATH}/collect", params=f.params, headers=_HEADERS).status_code == 403
+
+    exercise(callback, with_session=with_session, native_launch=native_launch)
+    assert not f.calls and not f.proof.exists()
+
+
+def test_real_product_shutdown_waits_for_native_raw_drain(optical_product_child):
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import closing
+
+    f, exercise = optical_product_child
+    entered, release = Event(), Event()
+
+    def await_shutdown():
+        entered.set()
+        assert release.wait(3)
+
+    f.session.on_read = await_shutdown
+
+    def callback(app, kwargs):
+        owner = kwargs["fit_ap_optical_owner"]
+        with TestClient(app) as client, ThreadPoolExecutor(max_workers=1) as future:
+            response = future.submit(client.post, f"{_PATH}/collect", params=f.params, headers=_HEADERS)
+            try:
+                assert entered.wait(3)
+                app.state.request_quick_ping_shutdown()
+                assert not owner.shutdown_drained and app.state.probe_owned_shutdown() == "pending"
+            finally:
+                release.set()
+            result = response.result(timeout=3)
+            assert result.status_code == 200 and result.json()["status"] == "raw_only"
+            assert owner.shutdown_drained and app.state.probe_owned_shutdown() == "closed"
+        with closing(f.site._open("dynamic")) as db:
+            assert db.execute("SELECT count(*) FROM fit_ap_optical_current").fetchone() == (0,)
+
+    exercise(callback)
+    assert len(f.calls) == 1 and f.raw.read_bytes() == f.payload
+
+
+def test_product_factory_drops_conflicting_optical_static_pin(protected_optical, monkeypatch):
+    from netconsole.backend import v2_product_host_approval as provider
+    from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatalogEnrollment
+
+    f = protected_optical
+    host = provider.ProductCollectorApprovalProvider(
+        fit_ap_optical_session=f.session, fit_ap_optical_budget=f.budget,
+        fit_ap_optical_sample=lambda: ResourceSample(f.budget.disk_soft_bytes + 1),
+    )
+    competing = TrustedLiveStaticCatalogEnrollment(f.slot.target.reservation.enrollment, "f"*32)
+    def competing_factory():
+        pytest.fail("binding must not start a collector")
+
+    competing_factory.live_static_enrollment = competing
+    monkeypatch.setattr(provider, "bind_product_heartbeat_factory", lambda *_args: competing_factory)
+    approval, live = host.bind(f.selection, f.receipt, _LAUNCH)
+    assert approval.fit_ap_optical_owner is None and live == competing
+    assert not f.calls and not f.proof.exists()
