@@ -13,6 +13,10 @@ from typing import Literal
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 
+from netconsole.application.rail_transit.v2_integer_heartbeat_desktop import (
+    IntegerHeartbeatDesktopRuntime,
+    TrustedIntegerHeartbeatDesktopApproval,
+)
 from netconsole.application.rail_transit.v2_integer_managed_owner import (
     IntegerManagedCapacityFull, IntegerManagedOwner, IntegerManagedOwnerStopping, IntegerManagedProfile,
     IntegerManagedStartUsed,
@@ -29,6 +33,32 @@ from netconsole.services.ground_unattended import heartbeat_v2 as native_heartbe
 _API = "/api/v2/integer/heartbeat"
 _START = "x-netconsole-heartbeat-start"
 _NO_STORE = {"Cache-Control": "no-store"}
+
+
+class IntegerHeartbeatDesktopApplication:
+    """Formal Desktop facade; host approval owns execution and persistence."""
+
+    def __init__(self, approval: TrustedIntegerHeartbeatDesktopApproval, **kwargs) -> None:
+        self._runtime = IntegerHeartbeatDesktopRuntime(approval, **kwargs)
+
+    @property
+    def state(self) -> str:
+        return self._runtime.state
+
+    def start(self) -> None:
+        self._runtime.start()
+
+    def stop(self, *, timeout: float = 2.0) -> bool:
+        return self._runtime.stop(timeout=timeout)
+
+    def request_shutdown(self) -> None:
+        self._runtime.request_shutdown()
+
+    def release_after_confirmed_exit(self) -> bool:
+        return self._runtime.release_after_confirmed_exit()
+
+    def readback(self) -> tuple[dict[str, object], ...]:
+        return self._runtime.readback()
 
 
 def _read_time(value: str) -> datetime:
