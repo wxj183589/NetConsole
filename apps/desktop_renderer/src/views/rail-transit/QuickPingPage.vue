@@ -15,9 +15,11 @@ import {
 import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 
-const props = defineProps<{ trains: GroundTrain[]; active: boolean; mrId?: string }>()
+const props = defineProps<{ trains: GroundTrain[]; active: boolean; mrId?: string; nativeOnly?: boolean }>()
 const nativeRuntimeRevision = ref(0)
-const nativeMode = computed(() => { nativeRuntimeRevision.value; return Boolean(getRuntimeConfig().integerPersistentReadOnly) })
+const nativeRuntimeAvailable = ref(true)
+const nativeAtEntry = Boolean(getRuntimeConfig().integerPersistentReadOnly)
+const nativeMode = computed(() => { nativeRuntimeRevision.value; return props.nativeOnly === true || nativeAtEntry || Boolean(getRuntimeConfig().integerPersistentReadOnly) })
 const nativeScope = ref<{ siteId: string; launchId: string }>()
 const nativeApprovedTarget = ref<IntegerQuickPingApprovedTarget>()
 const nativeDevices = ref<IntegerCatalogDevice[]>([])
@@ -94,13 +96,19 @@ function resetNative(message = ''): void {
 function currentNativeScope(): { siteId: string; launchId: string } | undefined {
   const scope = getRuntimeConfig().integerPersistentReadOnly
   const site = activeSiteContext.value
-  if (!scope || siteContextState.value === 'switching' || site && site.siteId !== scope.siteId) return undefined
+  if (!nativeRuntimeAvailable.value || !scope || siteContextState.value === 'switching'
+    || (props.nativeOnly && (!site || siteContextState.value !== 'ready')) || site && site.siteId !== scope.siteId) return undefined
   return scope
+}
+
+function exactNativeScope(scope: { siteId: string; launchId: string }): boolean {
+  const current = currentNativeScope()
+  return current?.siteId === scope.siteId && current.launchId === scope.launchId
 }
 
 async function loadNativeDevice(deviceId: string): Promise<void> {
   const scope = nativeScope.value
-  if (!scope || !deviceId) return
+  if (!scope || !exactNativeScope(scope) || !deviceId) return
   const generation = nativeGeneration
   const request = ++nativeDeviceRequest
   nativeDeviceController?.abort()
@@ -132,6 +140,7 @@ async function loadNativeDevice(deviceId: string): Promise<void> {
 
 async function initializeNative(): Promise<void> {
   if (!nativeMode.value) { resetNative(); return }
+  if (props.nativeOnly && !props.active) { resetNative(); return }
   const scope = currentNativeScope()
   if (!scope) {
     resetNative(siteContextState.value === 'switching' ? '正在切换局点，请稍候。' : '当前局点暂时无法进行快速检测。')
@@ -186,7 +195,7 @@ async function initializeNative(): Promise<void> {
 
 async function readNativeHistory(taskId: string, sessionId: string, parentSignal?: AbortSignal): Promise<boolean> {
   const scope = nativeScope.value
-  if (!scope) return false
+  if (!scope || !exactNativeScope(scope)) return false
   const generation = nativeGeneration
   const request = ++nativeHistoryRequest
   nativeHistoryController?.abort()
@@ -220,7 +229,7 @@ async function readNativeHistory(taskId: string, sessionId: string, parentSignal
 }
 
 async function startNative(): Promise<void> {
-  if (!nativeScope.value || !nativeCanStart.value || nativeLoading.value) {
+  if (!nativeScope.value || !exactNativeScope(nativeScope.value) || !nativeCanStart.value || nativeLoading.value) {
     nativeError.value = '请选择可用的设备和管理地址。'
     return
   }
@@ -262,7 +271,7 @@ async function startNative(): Promise<void> {
 
 async function stopNative(): Promise<void> {
   const scope = nativeScope.value
-  if (!scope || !nativeCanStop.value || nativeStopController) return
+  if (!scope || !exactNativeScope(scope) || !nativeCanStop.value || nativeStopController) return
   nativeState.value = '正在停止'
   nativeError.value = ''
   const controller = nativeStopController = new AbortController()
@@ -291,8 +300,10 @@ async function stopNative(): Promise<void> {
 }
 
 onMounted(() => {
-  removeNativeRuntimeListener = onPlatformRuntimeStatusChanged(() => {
+  removeNativeRuntimeListener = onPlatformRuntimeStatusChanged((status) => {
     nativeRuntimeRevision.value += 1
+    nativeRuntimeAvailable.value = !status || status.state === 'ready'
+    if (props.nativeOnly && !nativeRuntimeAvailable.value) { resetNative('当前快速检测运行时暂不可用。'); return }
     void initializeNative()
   })
   void initializeNative()
@@ -462,6 +473,7 @@ async function refresh(showError = false): Promise<void> {
 async function searchHistory(): Promise<void> { historyPage.value = 1; await refresh(true) }
 
 async function loadSamples(next = false): Promise<void> {
+  if (nativeMode.value) return
   const run = selected.value
   if (!run || !sampleTarget.value || (next && (!sampleCursor.value || sampleTarget.value === ALL_SAMPLE_TARGET))) return
   const current = ++sampleGeneration
@@ -598,13 +610,13 @@ async function restartTarget(target: GroundQuickPingTarget): Promise<void> {
   } finally { loading.value = false }
 }
 async function poll(): Promise<void> {
-  if (!props.active) return
+  if (!props.active || nativeMode.value) return
   const current = pollGeneration
   if (!loading.value) await refresh()
   if (props.active && current === pollGeneration) timer = setTimeout(poll, 2000)
 }
-watch(() => props.active, (active) => {
-  if (nativeMode.value) return
+watch(() => props.active, (active, wasActive) => {
+  if (nativeMode.value) { if (props.nativeOnly && wasActive !== undefined) { if (active) void initializeNative(); else resetNative() }; return }
   ++pollGeneration
   if (timer) clearTimeout(timer)
   if (active) { void poll(); if (selected.value && sampleTarget.value) void loadSamples() }

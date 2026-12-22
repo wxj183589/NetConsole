@@ -17,6 +17,7 @@ import type { GroundSyslogTableKey } from './groundSyslogPresentation'
 import V2QueryToolbar from '../../components/workspace/V2QueryToolbar.vue'
 import V2StatusStrip, { type V2StatusStripItem } from '../../components/workspace/V2StatusStrip.vue'
 import V2VirtualDataList from '../../components/workspace/V2VirtualDataList.vue'
+const props = defineProps<{ nativeOnly?: boolean; active?: boolean }>()
 const { Delete, Refresh, NcDataTable, NcMultiValueFilter, NcLogWorkspace, groundEventLabel, groundSourceLabel, groundStatusLabel, health, syslogRecords, syslogCategoryPages, syslogCategoryRevision, syslogTotal, syslogLoading, syslogAutoRefresh, syslogDiagnostics, syslogTotalExact, syslogBackendState, syslogRequestId, syslogLastAttemptAt, syslogFailureCount, syslogErrorCode, selectedSyslogRecords, syslogAdvancedFiltersOpen, syslogDeleteDerived, syslogDeleteLoading, syslogTimeRange, syslogFilter, syslogIssue, historicalRun, syslogDeleteBlocked, syslogAdvancedFilterCount, syslogHasActiveFilters, syslogColumns, loadSyslog, resetSyslogCategoryPages, openBackendLogs, showSyslogRecord, syslogRowKey, deleteSyslog } = useGroundContext()
 const { syslogStatistics, syslogSortOrder } = useGroundContext()
 const syslogViewMode = ref<'table' | 'stream'>('table')
@@ -24,7 +25,9 @@ const selectedByTable = new Map<GroundSyslogTableKey, GroundSyslogRecord[]>()
 
 type NativeSyslogScope = { siteId: string; launchId: string }
 const nativeRuntimeRevision = ref(0)
-const nativeMode = computed(() => { nativeRuntimeRevision.value; return Boolean(getRuntimeConfig().integerPersistentReadOnly) })
+const nativeRuntimeAvailable = ref(true)
+const nativeAtEntry = Boolean(getRuntimeConfig().integerPersistentReadOnly)
+const nativeMode = computed(() => { nativeRuntimeRevision.value; return props.nativeOnly === true || nativeAtEntry || Boolean(getRuntimeConfig().integerPersistentReadOnly) })
 const nativeScope = ref<NativeSyslogScope>()
 const nativeStatus = ref<IntegerSyslogStatus>()
 const nativeConfig = ref<IntegerSyslogConfig>()
@@ -91,12 +94,15 @@ function nativeLossLabel(loss: Record<string, number | string>): string {
 function currentNativeScope(): NativeSyslogScope | undefined {
   const scope = getRuntimeConfig().integerPersistentReadOnly
   const site = activeSiteContext.value
-  if (!scope || siteContextState.value === 'switching' || (site && site.siteId !== scope.siteId)) return undefined
+  if (!nativeRuntimeAvailable.value || !scope || siteContextState.value === 'switching'
+    || (props.nativeOnly && (!site || siteContextState.value !== 'ready')) || (site && site.siteId !== scope.siteId)) return undefined
   return scope
 }
 
 function isCurrentNativeScope(scope: NativeSyslogScope): boolean {
-  return nativeScope.value?.siteId === scope.siteId && nativeScope.value?.launchId === scope.launchId
+  const current = currentNativeScope()
+  return current?.siteId === scope.siteId && current.launchId === scope.launchId
+    && nativeScope.value?.siteId === scope.siteId && nativeScope.value?.launchId === scope.launchId
 }
 
 function requireNativeBinding<T extends { site_id: IntegerWireId; launch_id: string }>(payload: T, scope: NativeSyslogScope): T {
@@ -172,6 +178,7 @@ async function refreshNativeHistoryScope(scope: NativeSyslogScope, signal: Abort
 
 async function initializeNative(): Promise<void> {
   if (!nativeMode.value) { resetNative(); return }
+  if (props.nativeOnly && props.active === false) { resetNative(); return }
   const scope = currentNativeScope()
   if (!scope) { resetNative(siteContextState.value === 'switching' ? '正在切换局点，请稍候。' : '当前局点暂时无法进行 Syslog。'); return }
   const generation = ++nativeGeneration
@@ -208,7 +215,7 @@ async function initializeNative(): Promise<void> {
 
 async function performNative(operation: 'status' | 'start' | 'stop'): Promise<void> {
   const scope = nativeScope.value
-  if (!scope || nativeBusy.value) return
+  if (!scope || !isCurrentNativeScope(scope) || nativeBusy.value) return
   if (operation === 'start' && !nativeCanStart.value) return
   if (operation === 'stop' && !nativeCanStop.value) return
   nativeRequest?.abort()
@@ -233,7 +240,7 @@ async function performNative(operation: 'status' | 'start' | 'stop'): Promise<vo
 
 async function loadNativeHistory(afterSequence?: IntegerWireId): Promise<void> {
   const scope = nativeScope.value, historyScope = nativeHistoryScope.value
-  if (!scope || !historyScope) { nativeHistoryState.value = 'unavailable'; nativeHistoryError.value = '当前没有可读取的已授权 History。'; return }
+  if (!scope || !isCurrentNativeScope(scope) || !historyScope) { nativeHistoryState.value = 'unavailable'; nativeHistoryError.value = '当前没有可读取的已授权 History。'; return }
   nativeHistoryRequest?.abort()
   const request = nativeHistoryRequest = new AbortController()
   const generation = nativeGeneration
@@ -260,9 +267,12 @@ watch([nativeMode, () => activeSiteContext.value?.siteId, () => activeSiteContex
   if (nativeMode.value) void initializeNative()
   else resetNative()
 })
+watch(() => props.active, () => { if (props.nativeOnly) void initializeNative() })
 onMounted(() => {
-  removeNativeRuntimeListener = onPlatformRuntimeStatusChanged(() => {
+  removeNativeRuntimeListener = onPlatformRuntimeStatusChanged((status) => {
     nativeRuntimeRevision.value += 1
+    nativeRuntimeAvailable.value = !status || status.state === 'ready'
+    if (props.nativeOnly && !nativeRuntimeAvailable.value) { resetNative('当前 Syslog 运行时暂不可用。'); return }
     void initializeNative()
   })
   void initializeNative()

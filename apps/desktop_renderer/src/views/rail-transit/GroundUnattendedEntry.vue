@@ -1,19 +1,19 @@
 <script setup lang="ts">
-import { defineAsyncComponent } from 'vue'
+import { defineAsyncComponent, ref, watch } from 'vue'
+import { siteContextMode } from '../../stores/siteContext'
 import { isV2ProductMode } from '../../router/v2ProductGuard'
 
 const props = defineProps<{ initialTab?: string }>()
-const v2Product = isV2ProductMode()
-const QuickPing = defineAsyncComponent(() => import('./QuickPingPage.vue'))
-const Unavailable = defineAsyncComponent(() => import('../V2ProductUnavailableView.vue'))
+// The trusted window/site mode survives temporary runtime loss and remounts.
+const v2Product = ref(isV2ProductMode() || siteContextMode.value === 'v2-product')
+watch(siteContextMode, mode => { if (mode === 'v2-product') v2Product.value = true })
+const Native = defineAsyncComponent(() => import('./GroundNativeEntry.vue'))
 const Modes = defineAsyncComponent(() => import('./GroundExecutionModes.vue'))
 const Standard = defineAsyncComponent(() => import('./GroundUnattendedView.vue'))
 </script>
 
 <template>
-  <!-- Quick Ping reuses the mature page; Heartbeat/Syslog wait for R2's mature pages. -->
-  <QuickPing v-if="v2Product && props.initialTab === 'quick-ping'" :active="true" :trains="[]" />
-  <Unavailable v-else-if="v2Product" />
+  <Native v-if="v2Product" :initial-tab="props.initialTab" />
   <!-- Do not mount the graph/polling workspace in raw capture or offline task controls. -->
   <Modes v-else-if="props.initialTab === 'execution'" />
   <Standard v-else :initial-tab="props.initialTab" />

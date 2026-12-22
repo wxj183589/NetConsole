@@ -22,6 +22,7 @@ import MrMonitoringDrawer from '../../components/ground-unattended/MrMonitoringD
 import NcContextMenu from '../../components/NcContextMenu.vue'
 import { useGroundContext } from './useGroundUnattended'
 const props = defineProps<{
+  nativeOnly?: boolean
   trains: GroundTrain[]; pingTargets: GroundPingTarget[]; trainColumns: NcTableColumn<GroundTrain>[]; pingColumns: NcTableColumn<GroundPingTarget>[]
   trainTableMaxHeight?: string | number; pingTableMaxHeight?: string | number; trainFilter: string
   pingFilter: { query: string; endpoint: string; station: string; section: string; minLoss: number }
@@ -47,7 +48,9 @@ const viewMode = ref<'vehicles' | 'aps'>('vehicles')
 const mounted = ref(false), active = computed(() => mounted.value && pageVisible.value && pageActivated.value && activeTab.value === 'heartbeat')
 const heartbeatMrs = computed(() => heartbeat.value?.mrs || [])
 const nativeRuntimeRevision = ref(0)
-const nativeMode = computed(() => { nativeRuntimeRevision.value; return Boolean(getRuntimeConfig().integerPersistentReadOnly) })
+const nativeRuntimeAvailable = ref(true)
+const nativeAtEntry = Boolean(getRuntimeConfig().integerPersistentReadOnly)
+const nativeMode = computed(() => { nativeRuntimeRevision.value; return props.nativeOnly === true || nativeAtEntry || Boolean(getRuntimeConfig().integerPersistentReadOnly) })
 const nativeScope = ref<IntegerHeartbeatScope>()
 const nativeStatus = ref<IntegerHeartbeatStatus>()
 const nativeStatusCurrent = ref(false)
@@ -132,11 +135,14 @@ function formatUserDateTime(value: string): string {
 function currentNativeScope(): IntegerHeartbeatScope | undefined {
   const scope = getRuntimeConfig().integerPersistentReadOnly
   const site = activeSiteContext.value
-  if (!scope || siteContextState.value === 'switching' || (site && site.siteId !== scope.siteId)) return undefined
+  if (!nativeRuntimeAvailable.value || !scope || siteContextState.value === 'switching'
+    || (props.nativeOnly && (!site || siteContextState.value !== 'ready')) || (site && site.siteId !== scope.siteId)) return undefined
   return scope
 }
 function isCurrentNativeScope(scope: IntegerHeartbeatScope): boolean {
-  return nativeScope.value?.siteId === scope.siteId && nativeScope.value?.launchId === scope.launchId
+  const current = currentNativeScope()
+  return current?.siteId === scope.siteId && current.launchId === scope.launchId
+    && nativeScope.value?.siteId === scope.siteId && nativeScope.value?.launchId === scope.launchId
 }
 function resetNative(message = ''): void {
   nativeGeneration += 1
@@ -159,7 +165,7 @@ function discoverNativeHistoryScope(result: IntegerHeartbeatHistoryScopeDiscover
 }
 async function loadNativeHistory(afterSequence?: IntegerWireId): Promise<void> {
   const scope = nativeScope.value, historyScope = nativeHistoryScope.value
-  if (!scope || !historyScope) { nativeHistoryState.value = 'unavailable'; return }
+  if (!scope || !isCurrentNativeScope(scope) || !historyScope) { nativeHistoryState.value = 'unavailable'; return }
   nativeHistoryRequest?.abort()
   const request = nativeHistoryRequest = new AbortController()
   nativeHistoryState.value = 'loading'; nativeHistoryError.value = ''
@@ -190,7 +196,7 @@ function scheduleNativeStatus(): void {
 }
 async function performNative(operation: 'status' | 'start' | 'stop' | 'readback'): Promise<void> {
   const scope = nativeScope.value
-  if (!scope || nativeBusy.value) return
+  if (!scope || !isCurrentNativeScope(scope) || nativeBusy.value) return
   if (operation === 'start' && !nativeCanStart.value) return
   if (operation === 'stop' && !nativeCanStop.value) return
   if (operation === 'readback' && !nativeCanReadback.value) return
@@ -219,6 +225,7 @@ async function performNative(operation: 'status' | 'start' | 'stop' | 'readback'
 }
 async function initializeNative(): Promise<void> {
   if (!nativeMode.value) { resetNative(); return }
+  if (props.nativeOnly && !active.value) { resetNative(); return }
   const scope = currentNativeScope()
   if (!scope) { resetNative(siteContextState.value === 'switching' ? '正在切换局点，请稍候。' : '当前局点暂时无法进行 Heartbeat。'); return }
   const generation = ++nativeGeneration
@@ -272,7 +279,7 @@ function restart(clear = false): void {
   if (active.value && !nativeMode.value) void loadHeartbeat()
 }
 watch(active, (visible) => {
-  if (!visible) { selectedMr.value = null; closeMenu() }
+  if (!visible) { selectedMr.value = null; closeMenu(); if (props.nativeOnly) resetNative() }
   restart()
   if (visible && nativeMode.value) void initializeNative()
 })
@@ -286,12 +293,14 @@ watch(search, () => { if (debounce) clearTimeout(debounce); debounce = setTimeou
 watch([statusFilter, station, role, abnormalOnly, pageSize], () => { if (page.value !== 1) page.value = 1; else restart() })
 watch(page, () => restart())
 onMounted(() => {
-  mounted.value = true
-  removeNativeRuntimeListener = onPlatformRuntimeStatusChanged(() => {
+  removeNativeRuntimeListener = onPlatformRuntimeStatusChanged((status) => {
     nativeRuntimeRevision.value += 1
+    nativeRuntimeAvailable.value = !status || status.state === 'ready'
+    if (props.nativeOnly && !nativeRuntimeAvailable.value) { resetNative('当前 Heartbeat 运行时暂不可用。'); return }
     void initializeNative()
   })
-  void initializeNative()
+  mounted.value = true
+  if (!props.nativeOnly) void initializeNative()
 })
 onBeforeUnmount(() => { stopPolling(); resetNative(); removeNativeRuntimeListener?.() })
 function refresh(): void { if (nativeMode.value) void initializeNative(); else { restart(); emit('refresh') } }

@@ -117,7 +117,8 @@ function isCurrentScheduledIncident(operation: GroundOperation, status: GroundSt
     && !scheduledNoticeDismissals().includes(scheduledNoticeKey(operation.site_id, operation.operation_id)))
 }
 
-export function createGroundContext(mode: 'live' | 'replay' = 'live') {
+export function createGroundContext(mode: 'live' | 'replay' | 'native' = 'live') {
+const nativeOnly = mode === 'native'
 const replay = mode === 'replay'
 const activeTab = ref(replay ? 'playback' : 'overview')
 
@@ -718,7 +719,7 @@ async function latestRequest<T>(
   fingerprint = '',
   mapError?: (reason: unknown) => Promise<LoadIssue>,
 ): Promise<boolean> {
-  if (disposed || !pageActivated.value || !pageVisible.value) return false
+  if (nativeOnly || disposed || !pageActivated.value || !pageVisible.value) return false
   const current = requestPromises.get(key)
   const currentController = requestControllers.get(key)
   if (
@@ -1030,6 +1031,7 @@ function dismissOperation(): void {
 }
 
 async function loadActiveTab(silent = true): Promise<void> {
+  if (nativeOnly) return
   if (replay) {
     if (activeTab.value === 'archives') await loadArchives(silent)
     else await loadRuns(silent)
@@ -1059,6 +1061,7 @@ function isCurrentPageRead(epoch: number): boolean {
 }
 
 async function loadAll(silent = false): Promise<void> {
+  if (nativeOnly) return
   const epoch = requestEpoch
   if (!isCurrentPageRead(epoch)) return
   if (!silent) loading.value = true
@@ -1104,7 +1107,7 @@ function stopPolling(): void {
 
 function schedulePoll(): void {
   stopPolling()
-  if (replay || disposed || !pageActivated.value || !pageVisible.value) return
+  if (nativeOnly || replay || disposed || !pageActivated.value || !pageVisible.value) return
   pollTimer = window.setTimeout(() => {
     if (!document.hidden && pageActivated.value) {
       pollDue('status', monitoringRunning.value ? 5_000 : 20_000, () => loadStatus())
@@ -1233,6 +1236,7 @@ async function copyReturnTarget(): Promise<void> {
 }
 
 async function runAction(key: string, callback: () => Promise<unknown>): Promise<void> {
+  if (nativeOnly) return
   const revision = quickContextRevision.value
   const currentContext = () => !disposed && quickContextRevision.value === revision
   action.value = key
@@ -1562,7 +1566,7 @@ function currentSyslogDeleteFilters(): GroundSyslogDeleteFilters {
 }
 
 async function loadSyslog(silent = false): Promise<void> {
-  if (getRuntimeConfig().integerPersistentReadOnly) return
+  if (nativeOnly || getRuntimeConfig().integerPersistentReadOnly) return
   if (!syslogRunId.value) return
   if (!silent) syslogLoading.value = true
   const filters = currentSyslogDeleteFilters()
@@ -2326,6 +2330,16 @@ function restoreDeepPingDefault(): void {
   if (preset) applyDeepPingPreset(preset.key)
 }
 
+if (nativeOnly) {
+  // Reuse the mature page context's typed state and props, not its legacy
+  // request lifecycle. Native child pages own their independently approved
+  // API scope. Visibility/KeepAlive only controls native page activation.
+  const updateNativeVisibility = () => { pageVisible.value = !document.hidden }
+  onMounted(() => document.addEventListener('visibilitychange', updateNativeVisibility))
+  onActivated(() => { pageActivated.value = true; updateNativeVisibility() })
+  onDeactivated(() => { pageActivated.value = false })
+  onBeforeUnmount(() => document.removeEventListener('visibilitychange', updateNativeVisibility))
+} else {
 onMounted(() => {
   document.addEventListener('visibilitychange', handleVisibilityChange)
   window.addEventListener(SITE_CONTEXT_CHANGED_EVENT, handleSiteContextChanged)
@@ -2412,6 +2426,7 @@ onBeforeUnmount(() => {
     positionTimingFrame = undefined
   }
 })
+}
 return {
 computed,
 onActivated,
@@ -2781,7 +2796,7 @@ restoreDeepPingDefault
 
 type GroundContext = ReturnType<typeof createGroundContext>
 const groundContextKey: InjectionKey<GroundContext> = Symbol('ground-unattended')
-export function provideGroundContext(mode: 'live' | 'replay' = 'live') {
+export function provideGroundContext(mode: 'live' | 'replay' | 'native' = 'live') {
   const context = createGroundContext(mode)
   provide(groundContextKey, context)
   return context
