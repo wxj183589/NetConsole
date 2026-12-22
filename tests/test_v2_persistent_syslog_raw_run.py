@@ -1,19 +1,23 @@
 """Verify rolling Syslog Raw admission, synchronous receipts and explicit stop."""
 
-from contextlib import ExitStack, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 from hashlib import sha256
 import json
 import os
+import sqlite3
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
 
 from netconsole.application.rail_transit import v2_persistent_raw_pair as pair
+from netconsole.application.rail_transit import v2_persistent_syslog_history as history
 from netconsole.application.rail_transit import v2_persistent_syslog_raw_run as rolling
 from netconsole.application.rail_transit import v2_persistent_syslog_segment as segment
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import ApprovedV2CollectorReservation
-from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
+from netconsole.repositories.v2_integer_foundation import _build_integer_site
+from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, TrustedV2CatalogEnrollment
 from netconsole.services.ground_unattended.integer_syslog_ingress import (
     IntegerSyslogEnvelope, IntegerSyslogRawAdmission, IntegerSyslogTransport,
 )
@@ -38,8 +42,9 @@ class RunDriver:
             volume=_VOLUME, file_id=self.ids.setdefault(path, (len(self.ids) + 123).to_bytes(16, "little")),
         )
 
-    def open_checked(self, path, stack, *, directory, read_control, raw_writer=False, snapshot_reader=False):
-        assert read_control and snapshot_reader == (not directory and not raw_writer)
+    def open_checked(self, path, stack, *, directory, read_control, raw_writer=False, snapshot_reader=False,
+                     pinned_index=False):
+        assert read_control and snapshot_reader == (not directory and not raw_writer and not pinned_index)
         assert (path.is_dir() if directory else path.is_file()) and not path.is_symlink()
         return self._handle(path, stack, raw_writer)
 
@@ -62,6 +67,11 @@ class RunDriver:
         self.operations.append(("open-read", handle.name))
         return handle.read_bytes()[:size]
 
+    def snapshot_chunks(self, handle, length):
+        assert handle in self.handles
+        with handle.open("rb") as file:
+            yield file.read(min(1024, length))
+
     def flush(self, handle, payload):
         assert self.handles[handle] is True and handle.read_bytes() == b""
         if handle.name == self.fail_flush:
@@ -71,11 +81,24 @@ class RunDriver:
         self.operations.append(("flush", handle.name))
 
 
-def _fixture(monkeypatch, tmp_path, *, native=False):
+def _fixture(monkeypatch, tmp_path, *, native=False, with_history=False, formal_schema=True):
     root_path = tmp_path / "rolling"
     directory = root_path / "12"
     raw = directory / "raw"
-    raw.mkdir(parents=True)
+    if with_history:
+        directory.mkdir(parents=True)
+        _build_integer_site(directory, 12, include_formal_syslog=formal_schema)
+        with closing(sqlite3.connect(directory / "static.sqlite3")) as db, db:
+            db.executemany(
+                "INSERT INTO devices(device_id,name,kind,retired) VALUES(?,?,'switch',?)",
+                ((1, "Known", 0), (2, "Ambiguous A", 0), (3, "Ambiguous B", 0), (4, "Retired", 1)),
+            )
+            db.executemany(
+                "INSERT INTO management_addresses(address_id,device_id,role,address) VALUES(?,?,'PRIMARY',?)",
+                ((1, 1, "192.0.2.9"), (2, 2, "192.0.2.10"), (3, 3, "192.0.2.10"), (4, 4, "192.0.2.11")),
+            )
+    else:
+        raw.mkdir(parents=True)
     run = raw / "syslog" / "run-21-session-31-stream-41"
     if native:
         api = _Win32()
@@ -99,14 +122,18 @@ def _fixture(monkeypatch, tmp_path, *, native=False):
     )
 
     @contextmanager
-    def reserve(value):
+    def reserve(value, *, approved_static_file_id=None):
         assert value == reservation
+        if approved_static_file_id is not None:
+            assert approved_static_file_id == _native_id(api, directory / "static.sqlite3", native=native)
         if leased:
             raise PermissionError("occupied fixture collector guard")
         leased.add(1)
         try:
-            yield SimpleNamespace(directory=directory)
+            closed = Event()
+            yield _ReadOnlySite(directory, 12, closed)
         finally:
+            closed.set()
             leased.remove(1)
 
     @contextmanager
@@ -116,6 +143,8 @@ def _fixture(monkeypatch, tmp_path, *, native=False):
 
     monkeypatch.setattr(rolling, "_reserve_persistent_v2_collector", reserve)
     monkeypatch.setattr(rolling, "pin_persistent_windows_root", pin)
+    monkeypatch.setattr(history, "_reserve_persistent_v2_collector", reserve)
+    monkeypatch.setattr(history, "pin_persistent_windows_root", pin)
     if not native:
         monkeypatch.setattr(rolling, "_write_marker_handle", api.flush)
         monkeypatch.setattr(
@@ -228,3 +257,90 @@ def test_native_two_segments_and_explicit_close(monkeypatch, tmp_path):
         witness = writer.close()
     assert (witness.segments, witness.records) == (2, 3)
     assert sha256((run / "run.closed").read_bytes()).hexdigest() == witness.marker_sha256
+
+
+def _native_id(api, path, *, native):
+    if native:
+        with ExitStack() as held:
+            _, identity = api.open_checked(path, held, directory=False, snapshot_reader=True)
+            return bytes(identity.file_id).hex()
+    return api.ids.setdefault(path, (len(api.ids) + 123).to_bytes(16, "little")).hex()
+
+
+def _closed_history(monkeypatch, tmp_path, *, native=False, formal_schema=True):
+    approval, api, run, _leased = _fixture(
+        monkeypatch, tmp_path, native=native, with_history=True, formal_schema=formal_schema,
+    )
+    with rolling.open_persistent_syslog_raw_run(approval) as writer:
+        writer.admit(site_id=12, run_id=21)
+        batch = writer.persist_batch((
+            _env(1, b"<34>1 2026-12-21T10:20:30+08:00 host netconsole 1 X - exact",
+                 transport=IntegerSyslogTransport.TCP),
+            _env(2, b"<34>Dec 21 10:20:30 router changed"),
+            replace(_env(3), source_ip="192.0.2.10"),
+            replace(_env(4), source_ip="192.0.2.11"),
+            replace(_env(5, b""), source_ip="2001:db8::1"),
+        ))
+        closed = writer.close()
+    site = run.parents[2]
+    permit = history.TrustedPersistentSyslogHistory(
+        batch.slot, batch.seal, closed,
+        _native_id(api, site / "static.sqlite3", native=native),
+        _native_id(api, site / "history.sqlite3", native=native),
+    )
+    return permit, site, run
+
+
+def test_history_publishes_and_cold_reads_exact_receipt_with_original_clocks_and_mapping(monkeypatch, tmp_path):
+    permit, site, run = _closed_history(monkeypatch, tmp_path)
+    raw = (run / "1.raw").read_bytes()
+    report = history.publish_closed_syslog_history(permit)
+    assert report == history.read_closed_syslog_history(permit)
+    assert [(row.sequence, row.transport, row.received_ns) for row in report] == [
+        (n, "TCP" if n == 1 else "UDP", 10**9 + n) for n in range(1, 6)
+    ]
+    assert (report[0].reported_time_text, report[0].device_time_with_offset) == (
+        "2026-12-21T10:20:30+08:00", "2026-12-21T10:20:30+08:00",
+    )
+    assert report[1].reported_time_text == "Dec 21 10:20:30"
+    assert report[1].device_time_with_offset is None
+    assert [(row.device_id, row.address_id, row.mapping_state) for row in report] == [
+        (1, 1, "MAPPED"), (1, 1, "MAPPED"), (None, None, "AMBIGUOUS"), (None, None, "UNMAPPED"),
+        (None, None, "UNMAPPED"),
+    ]
+    assert report[4].parse_state == "UNINTERPRETED" and report[4].message is None
+    assert report[4].raw_sha256 == sha256(b"").hexdigest()
+    # A retry cannot assign a previously received event to a newly matching address.
+    with closing(sqlite3.connect(site / "static.sqlite3")) as db, db:
+        db.execute("UPDATE devices SET retired=1 WHERE device_id=1")
+    assert history.publish_closed_syslog_history(permit) == report
+    assert (run / "1.raw").read_bytes() == raw
+    with closing(sqlite3.connect(site / "history.sqlite3")) as db:
+        assert db.execute("SELECT COUNT(*) FROM syslog_facts").fetchone() == (5,)
+
+
+@pytest.mark.parametrize("fault", ["raw", "marker", "conflict", "no-schema"])
+def test_no_unproven_projection_or_history_overwrite(monkeypatch, tmp_path, fault):
+    permit, site, run = _closed_history(monkeypatch, tmp_path, formal_schema=fault != "no-schema")
+    if fault == "raw":
+        (run / "1.raw").write_bytes((run / "1.raw").read_bytes() + b"tail")
+    elif fault == "marker":
+        (run / "run.closed").write_bytes(b"incorrect")
+    elif fault == "conflict":
+        history.publish_closed_syslog_history(permit)
+        with closing(sqlite3.connect(site / "history.sqlite3")) as db, db:
+            db.execute("UPDATE syslog_facts SET receipt_sha256=? WHERE sequence=2", ("f" * 64,))
+    history_before = (site / "history.sqlite3").read_bytes()
+    raw_before = (run / "1.raw").read_bytes()
+    with pytest.raises(ValueError):
+        history.publish_closed_syslog_history(permit)
+    assert (site / "history.sqlite3").read_bytes() == history_before
+    assert (run / "1.raw").read_bytes() == raw_before
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native file IDs, FlushFileBuffers and SQLite History file sharing")
+def test_native_closed_raw_to_history_transaction_and_cold_read(monkeypatch, tmp_path):
+    permit, _site, _run = _closed_history(monkeypatch, tmp_path, native=True)
+    published = history.publish_closed_syslog_history(permit)
+    assert len(published) == 5
+    assert history.read_closed_syslog_history(permit) == published

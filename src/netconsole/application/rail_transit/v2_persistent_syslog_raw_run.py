@@ -74,6 +74,15 @@ class ClosedSyslogRawRun:
     chain_sha256: str
 
 
+def _close_payload(scope, revision, directory, segments, records, chain_sha256) -> bytes:
+    return _canonical({
+        "kind": "netconsole-v2-syslog-raw-close", "schema": 1,
+        "scope": [str(item) for item in _identity(scope)],
+        "revision": revision, "directory": directory, "segments": str(segments),
+        "records": str(records), "chain_sha256": chain_sha256,
+    })
+
+
 def _create_file(root, path, stack: ExitStack, forbidden: set[str]) -> tuple[int, str]:
     handle, identity = root.api.create_empty_raw_slot(path, stack)
     root.acl.check(handle, protected=False)
@@ -173,13 +182,10 @@ class _PersistentSyslogRawRun:
                 return self._closed
             if self._state != "ACTIVE":
                 raise ValueError("cannot close an unadmitted or uncertain Syslog Raw run")
-            payload = _canonical({
-                "kind": "netconsole-v2-syslog-raw-close", "schema": 1,
-                "scope": [str(item) for item in _identity(self._approval.scope)],
-                "revision": self._approval.settings_revision,
-                "directory": self._directory_id, "segments": str(self._segments),
-                "records": str(self._records), "chain_sha256": self._chain,
-            })
+            payload = _close_payload(
+                self._approval.scope, self._approval.settings_revision,
+                self._directory_id, self._segments, self._records, self._chain,
+            )
             marker = self._run / _CLOSE_FILE
             try:
                 with ExitStack() as held:
