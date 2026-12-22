@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
-  getIntegerSyslogHistory, getIntegerSyslogReadback, getIntegerSyslogStatus,
+  getIntegerSyslogHistory, getIntegerSyslogHistoryScope, getIntegerSyslogReadback, getIntegerSyslogStatus,
   reopenIntegerSyslog, stopIntegerSyslog,
 } from './v2IntegerSyslog'
 
@@ -51,6 +51,20 @@ describe('V2 integer Syslog API', () => {
       `/api/v2/integer/syslog/history?site_id=41&requested_launch_id=${'b'.repeat(32)}`
       + `&capture_launch_id=${'c'.repeat(32)}&run_id=9007199254740993&session_id=9007199254740994`
       + '&raw_stream_id=9007199254740995&segment_id=9007199254740996&after_sequence=9007199254740997&limit=32',
+    )
+  })
+
+  it('discovers only the authenticated site, audience launch, and exact History scope IDs', async () => {
+    const fetchMock = vi.fn(async (_input: RequestInfo | URL, _options?: RequestInit) => new Response(JSON.stringify({
+      site_id: '41', launch_id: 'b'.repeat(32), capture_launch_id: 'c'.repeat(32),
+      run_id: '1', session_id: '2', raw_stream_id: '3', segment_id: '4',
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await getIntegerSyslogHistoryScope('41', 'b'.repeat(32), new AbortController().signal)
+
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
+      `/api/v2/integer/syslog/history/scope?site_id=41&requested_launch_id=${'b'.repeat(32)}`,
     )
   })
 })

@@ -1,15 +1,22 @@
 """Read-only product projection of an independently verified Syslog History segment."""
 
+import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
-import re
 from sqlite3 import DatabaseError
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 
-from netconsole.application.rail_transit.v2_persistent_syslog_history import PublishedSyslogFact
-from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import TrustedPersistentSyslogRawRun
-from netconsole.backend.v2_product_syslog_evidence import ProtectedSyslogSegmentEvidence, verify_native_syslog_enrollment
+from netconsole.application.rail_transit.v2_persistent_syslog_history import (
+    PublishedSyslogFact,
+)
+from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import (
+    TrustedPersistentSyslogRawRun,
+)
+from netconsole.backend.v2_product_syslog_evidence import (
+    ProtectedSyslogSegmentEvidence,
+    verify_native_syslog_enrollment,
+)
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
 from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt
@@ -17,6 +24,7 @@ from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceip
 _NO_STORE = {"Cache-Control": "no-store"}
 _MAX_SEGMENT = 64
 _PATH = "/api/v2/integer/syslog/history"
+_SCOPE_PATH = f"{_PATH}/scope"
 
 
 def _hex(value: object, length: int) -> bool:
@@ -88,11 +96,21 @@ class TrustedProductSyslogHistoryReader:
         ):
             raise ValueError("Syslog History grant differs from its exact native run")
 
-    def read(self) -> tuple[PublishedSyslogFact, ...]:
+    def _validated_approval(self) -> TrustedProductSyslogHistoryApproval:
         approval = self.approval
         current = self.revalidate()
         if type(current) is not TrustedProductSyslogHistoryApproval or current != approval:
             raise PermissionError("operator Syslog History approval changed")
+        return approval
+
+    def scope(self) -> tuple[str, int, int, int, int]:
+        """Return only the revalidated audience and exact bounded scope IDs."""
+        approval = self._validated_approval()
+        self.evidence.verify_binding(self.raw, approval.capture_launch_id)
+        return approval.capture_launch_id, *approval.ids()
+
+    def read(self) -> tuple[PublishedSyslogFact, ...]:
+        approval = self._validated_approval()
         self.evidence.verify_binding(self.raw, approval.capture_launch_id)
         rows = self.evidence.closed_history_segment(
             self.receipt, approval.segment_id,
@@ -130,6 +148,17 @@ def _wire_fact(row: PublishedSyslogFact) -> dict:
     }
 
 
+def _wire_scope(reader: TrustedProductSyslogHistoryReader) -> dict[str, str | int]:
+    capture_launch_id, run_id, session_id, raw_stream_id, segment_id = reader.scope()
+    return {
+        "capture_launch_id": capture_launch_id,
+        "run_id": encode_id(run_id),
+        "session_id": encode_id(session_id),
+        "raw_stream_id": encode_id(raw_stream_id),
+        "segment_id": encode_id(segment_id),
+    }
+
+
 def install_persistent_syslog_history_route(
     app: FastAPI, enrollment: TrustedV2CatalogEnrollment, launch_id: str, *,
     lease_active: Callable[[], bool], reader: TrustedProductSyslogHistoryReader | None = None,
@@ -143,6 +172,32 @@ def install_persistent_syslog_history_route(
         ))
     ):
         raise ValueError("Syslog History reader does not match the authenticated Catalog lease")
+
+    @app.get(_SCOPE_PATH)
+    def history_scope(
+        request: Request, response: Response,
+        site_id: str, requested_launch_id: str,
+    ) -> dict:
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+        if site_id != str(enrollment.site_id) or requested_launch_id != launch_id:
+            raise HTTPException(409, "persistent V2 Syslog History scope changed", headers=_NO_STORE)
+        if not lease_active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        payload: dict[str, object] = {}
+        if reader is not None:
+            try:
+                payload.update(_wire_scope(reader))
+            except (OSError, PermissionError, RuntimeError, TypeError, ValueError, DatabaseError):
+                # Missing or revoked read authority is an empty discovery result;
+                # it must not look like collection approval or leak its details.
+                pass
+            else:
+                payload.update({"site_id": encode_id(enrollment.site_id), "launch_id": launch_id})
+        if not lease_active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        response.headers.update(_NO_STORE)
+        return payload
 
     @app.get(_PATH)
     def history(
