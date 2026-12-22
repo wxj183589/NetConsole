@@ -10,6 +10,9 @@ const mocks = vi.hoisted(() => ({
   activeSiteContext: { value: { siteId: '1', displayName: 'Site A', revision: 'a' } as null | { siteId: string; displayName: string; revision: string } },
   getIntegerCatalogDevice: vi.fn(),
   getIntegerQuickPingHistory: vi.fn(),
+  getIntegerSyslogHistory: vi.fn(),
+  getIntegerSyslogReadback: vi.fn(),
+  getIntegerSyslogStatus: vi.fn(),
   listIntegerCatalogDevices: vi.fn(),
   listIntegerCatalogOrganizations: vi.fn(),
   startIntegerQuickPing: vi.fn(),
@@ -25,6 +28,13 @@ vi.mock('../../api/v2IntegerCatalog', async (importOriginal) => ({
 }))
 vi.mock('../../stores/siteContext', () => ({
   activeSiteContext: mocks.activeSiteContext,
+}))
+vi.mock('../../api/v2IntegerSyslog', () => ({
+  getIntegerSyslogHistory: mocks.getIntegerSyslogHistory,
+  getIntegerSyslogReadback: mocks.getIntegerSyslogReadback,
+  getIntegerSyslogStatus: mocks.getIntegerSyslogStatus,
+  reopenIntegerSyslog: vi.fn(),
+  stopIntegerSyslog: vi.fn(),
 }))
 
 import V2IntegerDeviceManagementView from './V2IntegerDeviceManagementView.vue'
@@ -47,6 +57,9 @@ afterEach(() => {
   mocks.activeSiteContext.value = { siteId: '1', displayName: 'Site A', revision: 'a' }
   mocks.getIntegerCatalogDevice.mockReset()
   mocks.getIntegerQuickPingHistory.mockReset()
+  mocks.getIntegerSyslogHistory.mockReset()
+  mocks.getIntegerSyslogReadback.mockReset()
+  mocks.getIntegerSyslogStatus.mockReset()
   mocks.listIntegerCatalogDevices.mockReset()
   mocks.listIntegerCatalogOrganizations.mockReset()
   mocks.startIntegerQuickPing.mockReset()
@@ -408,6 +421,36 @@ it('shows a failed state when the approved Quick Ping start cannot complete', as
   expect(wrapper.get('[data-testid="integer-quick-ping-state"]').text()).toContain('失败')
   expect(wrapper.get('[data-testid="integer-quick-ping-error"]').text()).toContain('Quick Ping execution failed')
   expect(mocks.getIntegerQuickPingHistory).not.toHaveBeenCalled()
+  wrapper.unmount()
+})
+
+it('opens the product Syslog view only through explicit navigation, keeps the active scope, and does not start or invent History', async () => {
+  const siteId = '9007199254740993'
+  const launchId = 'a'.repeat(32)
+  mocks.listIntegerCatalogDevices.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
+  mocks.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
+  mocks.getIntegerSyslogStatus.mockResolvedValue({
+    model: 'netconsole-v2-integer', schema_version: 1, site_id: siteId, launch_id: launchId,
+    state: 'RUNNING', address: null, tcp_address: { host: '0.0.0.0', port: 514 }, udp_address: null, loss: {},
+  })
+  mocks.getIntegerSyslogReadback.mockResolvedValue({
+    model: 'netconsole-v2-integer', schema_version: 1, site_id: siteId, launch_id: launchId, readback: [], count: 0,
+  })
+  const wrapper = mount(V2IntegerDeviceManagementView, {
+    props: { expectedSiteId: siteId, expectedLaunchId: launchId, persistentReadOnly: true, productSurface: true },
+    global: { stubs: { NcDataTable: tableStub, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
+  })
+  await flushPromises()
+  expect(mocks.getIntegerSyslogStatus).not.toHaveBeenCalled()
+  expect(wrapper.get('[data-testid="integer-product-catalog-tab"]').attributes('aria-selected')).toBe('true')
+
+  await wrapper.get('[data-testid="integer-product-syslog-tab"]').trigger('click')
+  await flushPromises()
+  expect(mocks.getIntegerSyslogStatus).toHaveBeenCalledWith(siteId, launchId, expect.any(AbortSignal))
+  expect(mocks.getIntegerSyslogReadback).toHaveBeenCalledWith(siteId, launchId, expect.any(AbortSignal))
+  expect(mocks.getIntegerSyslogHistory).not.toHaveBeenCalled()
+  expect(wrapper.get('[data-testid="v2-integer-syslog"]').text()).toContain(`局点 ${siteId}`)
+  expect(wrapper.get('[data-testid="v2-integer-syslog"]').text()).toContain(`launch ${launchId}`)
   wrapper.unmount()
 })
 

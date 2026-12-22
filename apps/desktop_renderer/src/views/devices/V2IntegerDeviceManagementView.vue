@@ -8,9 +8,11 @@ import {
   type IntegerQuickPingFact, type IntegerWireId,
 } from '../../api/v2IntegerCatalog'
 import V2FitApOpticalPanel from './V2FitApOpticalPanel.vue'
+import V2IntegerSyslogView from './V2IntegerSyslogView.vue'
 import V2SwitchLldpPanel from './V2SwitchLldpPanel.vue'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
+import type { IntegerSyslogHistoryScope } from '../../api/v2IntegerSyslog'
 import { activeSiteContext } from '../../stores/siteContext'
 
 interface IntegerDeviceRow {
@@ -26,7 +28,16 @@ const props = defineProps<{
   expectedLaunchId: string
   persistentReadOnly?: boolean
   productSurface?: boolean
+  approvedSyslogHistoryScope?: IntegerSyslogHistoryScope
 }>()
+type ProductView = 'catalog' | 'syslog'
+const productView = ref<ProductView>('catalog')
+const productSurfaceReady = computed(() => Boolean(props.productSurface && props.persistentReadOnly))
+
+function selectProductView(view: ProductView): void {
+  if (productSurfaceReady.value) productView.value = view
+}
+
 const rows = ref<IntegerDeviceRow[]>([])
 const nextCursor = ref<IntegerWireId | null>(null)
 const pageSize = 100
@@ -425,6 +436,7 @@ async function startQuickPing(): Promise<void> {
 }
 
 function reset(): void {
+  productView.value = 'catalog'
   resetQuickPing()
   resetPriorQuickPingHistory()
   rows.value = []
@@ -471,6 +483,13 @@ onBeforeUnmount(() => {
         <span v-if="siteName" class="site">{{ siteName }} · {{ siteId }}</span>
       </div>
     </header>
+    <nav v-if="productSurfaceReady" class="product-navigation" aria-label="NetConsole V2 产品视图" role="tablist">
+      <button type="button" role="tab" data-testid="integer-product-catalog-tab"
+        :aria-selected="productView === 'catalog'" @click="selectProductView('catalog')">设备目录</button>
+      <button type="button" role="tab" data-testid="integer-product-syslog-tab"
+        :aria-selected="productView === 'syslog'" @click="selectProductView('syslog')">Syslog</button>
+    </nav>
+    <template v-if="!productSurfaceReady || productView === 'catalog'">
     <section v-if="productSurface && persistentReadOnly" class="integer-quick-ping" aria-label="V2 Quick Ping">
       <header class="quick-ping-header">
         <div>
@@ -612,6 +631,13 @@ onBeforeUnmount(() => {
       <button type="button" :disabled="loading" @click="load()">返回首页</button>
       <button v-if="nextCursor !== null" type="button" :disabled="loading" @click="loadNext">下一页</button>
     </div>
+    </template>
+    <V2IntegerSyslogView
+      v-else
+      :expected-site-id="expectedSiteId"
+      :expected-launch-id="expectedLaunchId"
+      :approved-history-scope="approvedSyslogHistoryScope"
+    />
   </section>
 </template>
 
@@ -620,6 +646,9 @@ onBeforeUnmount(() => {
 .heading { display: flex; align-items: center; justify-content: space-between; min-height: 44px; }
 .heading h1 { margin: 0; }
 .site { color: var(--nc-text-muted); font-size: 13px; }
+.product-navigation { display: flex; gap: 4px; border-bottom: 1px solid var(--el-border-color-lighter); }
+.product-navigation button { min-height: 34px; padding: 0 12px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--nc-text-muted); cursor: pointer; }
+.product-navigation button[aria-selected='true'] { border-bottom-color: var(--el-color-primary); color: var(--el-color-primary); }
 .catalog-pagination, .catalog-search { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .table-host { display: flex; flex: 1; min-height: 0; flex-direction: column; }
 .table-host :deep(.nc-data-table) { flex: 1; min-height: 0; }
