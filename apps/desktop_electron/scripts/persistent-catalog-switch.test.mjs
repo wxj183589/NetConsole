@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { bindCatalogWindowTitle, catalogCollectorSourcePreparationMenu, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, runCatalogSiteWindows } from './persistent-catalog-switch.mjs'
+import { bindCatalogWindowTitle, catalogCollectorSourcePreparationMenu, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, catalogSyslogPreparationMenu, runCatalogSiteWindows } from './persistent-catalog-switch.mjs'
 
 const a = '9007199254740993'
 const b = '9007199254740994'
@@ -209,4 +209,22 @@ test('first collector source menu gives only exact explicit registration instruc
     assert.match(detail, /明确键入 REGISTER.*不授予采集权限/)
     assert.doesNotMatch(detail, /--allow-production-write|--data-root|--operator-directory|--start/)
   }
+})
+
+
+test('Syslog menu instructs exact local prepare and closed-segment projection without execution', () => {
+  const notices = []
+  const menu = catalogSyslogPreparationMenu(notice => notices.push(notice), true)
+  assert.equal(menu.label, 'Syslog')
+  assert.equal(notices.length, 0)
+  menu.submenu[0].click()
+  assert.equal(notices.length, 1)
+  assert.match(notices[0].message, /不执行命令、不自动授予权限、不启动采集/)
+  for (const mode of ['--prepare-evidence', '--preview-run', '--confirm-run']) {
+    assert.ok(notices[0].detail.includes(`NetConsoleBackend.exe --v2-syslog-prepare ${mode}`))
+  }
+  for (const mode of ['--preview-projection CAPTURE_LAUNCH SEGMENT', '--prepare-projection CAPTURE_LAUNCH SEGMENT', '--confirm-projection']) {
+    assert.ok(notices[0].detail.includes(`NetConsoleBackend.exe --v2-syslog-projection ${mode}`))
+  }
+  assert.doesNotMatch(notices[0].detail, /--allow-production-write|--operator-directory|--start/)
 })

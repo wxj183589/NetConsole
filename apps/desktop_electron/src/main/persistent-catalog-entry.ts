@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path'
 import { launchApprovedCatalog, type ApprovedCatalogActivation, type OwnedPersistentCatalog } from '../../scripts/persistent-catalog-launch.mjs'
 import { runStaticCatalogImport } from '../../scripts/persistent-catalog-import-action.mjs'
 import { runStaticCatalogExport } from '../../scripts/persistent-catalog-export-action.mjs'
-import { bindCatalogWindowTitle, catalogCollectorSourcePreparationMenu, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, runCatalogSiteWindows } from '../../scripts/persistent-catalog-switch.mjs'
+import { bindCatalogWindowTitle, catalogCollectorSourcePreparationMenu, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, catalogSyslogPreparationMenu, runCatalogSiteWindows } from '../../scripts/persistent-catalog-switch.mjs'
 import { installWindowSecurity, isTrustedRendererSender, secureWebPreferences } from './security'
 
 /** Both source and packaged launchers use the fixed per-user operator authority.
@@ -176,6 +176,7 @@ async function presentPersistentCatalog(
       catalogQuickPingPreparationMenu(showPreparationNotice, app.isPackaged),
       catalogNativeLaunchPreparationMenu(showPreparationNotice, app.isPackaged),
       catalogCollectorSourcePreparationMenu(showPreparationNotice, app.isPackaged),
+      catalogSyslogPreparationMenu(showPreparationNotice, app.isPackaged),
     )
   }
   window.setMenu(Menu.buildFromTemplate(menu))

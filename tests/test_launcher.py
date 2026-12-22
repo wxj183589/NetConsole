@@ -562,3 +562,28 @@ def test_runtime_supervisor_starts_health_endpoint_and_stops(tmp_path: Path) -> 
         runtime.stop()
 
     assert runtime.web_server.thread_alive is False
+
+@pytest.mark.parametrize("command,module,tail", [
+    ("--v2-syslog-prepare", "v2_product_syslog_prepare", ["--prepare-evidence"]),
+    ("--v2-syslog-prepare", "v2_product_syslog_prepare", ["--allow-production-write"]),
+    ("--v2-syslog-projection", "v2_product_syslog_projection", ["--confirm-projection"]),
+    ("--v2-syslog-projection", "v2_product_syslog_projection", []),
+])
+def test_entrypoint_syslog_operator_commands_precede_legacy(monkeypatch, command, module, tail):
+    from netconsole import entrypoint
+
+    expected = ["NetConsoleBackend.exe", command, *tail]
+    calls = []
+    monkeypatch.setattr(sys, "argv", expected)
+    monkeypatch.delenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", raising=False)
+    monkeypatch.setenv("NETCONSOLE_SMOKE_TEST", "1")
+
+    def packaged_main():
+        assert sys.argv == expected
+        assert "NETCONSOLE_ALLOW_PRODUCTION_WRITE" not in os.environ
+        calls.append(command)
+        return 9
+
+    monkeypatch.setitem(sys.modules, f"netconsole.backend.{module}", SimpleNamespace(packaged_main=packaged_main))
+    assert entrypoint.main() == 9
+    assert calls == [command]

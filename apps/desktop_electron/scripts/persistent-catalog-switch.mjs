@@ -89,6 +89,34 @@ export function catalogCollectorSourcePreparationMenu(showNotice, packaged = fal
   }
 }
 
+/** The native menu describes the fixed local operator workflow only. */
+export function catalogSyslogPreparationMenu(showNotice, packaged = false) {
+  const prefix = packaged ? '.\\resources\\backend\\NetConsoleBackend.exe' : 'python -m'
+  const prepare = packaged ? `${prefix} --v2-syslog-prepare` : `${prefix} netconsole.backend.v2_product_syslog_prepare`
+  const projection = packaged ? `${prefix} --v2-syslog-projection` : `${prefix} netconsole.backend.v2_product_syslog_projection`
+  return {
+    label: 'Syslog',
+    submenu: [{
+      label: '采集准备与历史发布说明…',
+      click: () => showNotice({
+        type: 'info',
+        title: 'Syslog 原生采集与历史 Facts',
+        message: '仅提供已授权操作员的本地交互命令，不执行命令、不自动授予权限、不启动采集。',
+        detail: '正常关闭产品并确认后端排空后，在 Windows 本地交互控制台执行。\n'
+          + `首次准备独立证据目录（键入 CREATE EVIDENCE）：\n${prepare} --prepare-evidence\n`
+          + '先使用“原生启动”菜单说明准备一次性启动身份；确认已有保存的监听配置及未使用的整数 ID。\n'
+          + `${prepare} --preview-run\n${prepare} --confirm-run\n`
+          + '核对同一监听地址及端口、TCP/UDP 开关与作用域，明确键入 APPROVE SYSLOG。准备本身不会监听。\n'
+          + '已停止并封段后，使用实际原始启动 ID 与段号，不可猜测：\n'
+          + `${projection} --preview-projection CAPTURE_LAUNCH SEGMENT\n${projection} --prepare-projection CAPTURE_LAUNCH SEGMENT\n`
+          + '核对实际封段与记录范围后键入 PREPARE SYSLOG，随后独立确认发布：\n'
+          + `${projection} --confirm-projection\n`
+          + '键入 PROJECT SYSLOG。既有授权、目录与原始证据不会自动覆盖。',
+      }),
+    }],
+  }
+}
+
 /** A new window never opens before the previous child has proved clean closure. */
 export async function runCatalogSiteWindows({ launch, present, isStopping, onCloseUnconfirmed }) {
   async function proveClose(close) {
