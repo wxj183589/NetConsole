@@ -117,7 +117,12 @@ class PersistentCatalogWriteOwner:
                         static, checked, directory=False, read_control=True, snapshot_reader=True,
                     )
                     acl.check(static_handle, protected=False)
-                    static_bytes = api.read_snapshot(static_handle, api.snapshot_length(static_handle, 1 << 20))
+                    # Like the read-only native Catalog, only inspect the SQLite
+                    # header here. The logical Static snapshot digest below still
+                    # verifies the entire approved generation; large real sites
+                    # must not be rejected or loaded into memory for this prefix.
+                    length = api.snapshot_length(static_handle, 1 << 50)
+                    static_bytes = next(api.snapshot_chunks(static_handle, length), b"")
                 _no_live_journals(static)
                 _rollback_header(static_bytes)
                 site = PersistentIntegerSite(root.canonical_root, self.receipt.site_id)

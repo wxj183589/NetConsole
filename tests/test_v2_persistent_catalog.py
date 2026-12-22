@@ -745,6 +745,16 @@ def test_windows_native_writer_stops_on_publication_failure_and_preserves_commit
     seed_site.register_site_profile("native site", line)
     seed_site.set_syslog_settings()
     seed_site.register_device("native seed", kind="switch")
+    if failure_call == 1:
+        # A realistic large Static store must not be rejected by a fixed
+        # one-MiB full-file header probe. This is synthetic TEST data only.
+        from contextlib import closing
+        with closing(seed_site._open("static", writable=True)) as connection, connection:
+            connection.executemany(
+                "INSERT INTO devices(name,kind) VALUES (?,?)",
+                ((f"synthetic switch {index:04d} " + "x" * 220, "switch") for index in range(5000)),
+            )
+        assert (seed_site.directory / "static.sqlite3").stat().st_size > 1 << 20
     snapshot = seed_site.export_static_snapshot(include_collection_config=True)
     root = control_temp / "synthetic-data"
     operator = control_temp / "NetConsole-V2-Operator"
@@ -762,6 +772,8 @@ def test_windows_native_writer_stops_on_publication_failure_and_preserves_commit
             pinned.volume_id, pinned.file_id, encode_id(site_id), hashlib.sha256(snapshot).hexdigest(),
         )
     result = bootstrap.IntegerPersistentBootstrapOperator(root, pin, snapshot).construct()
+    if failure_call == 1:
+        assert (root / str(site_id) / "static.sqlite3").stat().st_size > 1 << 20
     with pin_operator_private_windows_profile(profile) as pinned:
         selection = ApprovedCatalogSelection(
             TrustedCatalogReceiptLocation(profile, pinned.volume_id, pinned.file_id), site_id,
