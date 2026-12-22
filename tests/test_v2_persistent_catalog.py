@@ -964,11 +964,6 @@ def test_windows_managed_product_child_real_write_api_roundtrip_and_restart(cont
         "root_file_id": result.root_file_id, "static_snapshot_sha256": result.static_snapshot_sha256,
         "ready_marker_sha256": result.ready_marker_sha256,
     }
-    grant = {
-        "kind": "netconsole-v2-product-catalog-write-approval", "schema": 1, "site_id": str(site_id),
-        "root_volume_id": result.root_volume_id, "root_file_id": result.root_file_id,
-        "ready_marker_sha256": result.ready_marker_sha256,
-    }
     (operator / "catalog-selection.json").write_bytes(json.dumps({
         "kind": "netconsole-v2-catalog-selection", "schema": 1, "site_id": encode_id(site_id),
         "volume_id": selection.location.volume_id, "file_id": selection.location.file_id,
@@ -976,9 +971,11 @@ def test_windows_managed_product_child_real_write_api_roundtrip_and_restart(cont
     (profile / "catalog-enrollment.json").write_bytes(
         json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode()
     )
-    (profile / "product-catalog-write-approval.json").write_bytes(
-        json.dumps(grant, sort_keys=True, separators=(",", ":")).encode()
-    )
+    from netconsole.backend.v2_product_catalog_write_prepare import prepare_fixed_product_catalog_write
+    with pytest.raises(PermissionError, match="explicit primary Catalog"):
+        prepare_fixed_product_catalog_write(operator, review=lambda _: None, confirm=lambda: False)
+    assert not (profile / "product-catalog-write-approval.json").exists()
+    assert prepare_fixed_product_catalog_write(operator, review=lambda _: None, confirm=lambda: True) == site_id
 
     def stage_launch(receipt_value, launch_id):
         record = launch_record(SimpleNamespace(
