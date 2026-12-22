@@ -195,6 +195,22 @@ def _abandon_preparation_under_held_pins(
         return True
 
 
+def read_exact_quick_ping_task_state(
+    site: _ReadOnlySite, request: QuickPingAdmission, admitted: AdmittedQuickPing,
+) -> str:
+    """Read the exact persisted Tasks state under independently held native pins."""
+    _require_task_site(site, request, admitted)
+    if not site.active():
+        raise ValueError("Quick Ping task read requires an active lease")
+    with closing(site._open("tasks")) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        _verify_formal_quick_ping_schema(db, "tasks")
+        state = _exact_task_state(db, request, admitted)
+    if state not in {"ADMITTED", "DISPATCH_CLAIMED", "COMPLETED", "PREPARATION_ABANDONED"}:
+        raise ValueError("Quick Ping persisted task state is missing or invalid")
+    return state
+
+
 def _require_task_scope(
     site: _ReadOnlySite, request: QuickPingAdmission, admitted: AdmittedQuickPing, state: str,
 ) -> None:

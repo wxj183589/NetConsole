@@ -95,6 +95,12 @@ def _exercise(selection, receipt, config, ids, proof_volume, proof_id):
         aggregate = "/api/v2/integer/unattended"
         initial = client.get(f"{aggregate}/status", params=params, headers=_HEADERS).json()
         assert initial["state"] == "OPEN" and initial["owners"]["syslog"]["state"] == "NOT_STARTED"
+        tasks = client.get(f"{aggregate}/tasks", params=params, headers=_HEADERS).json()
+        assert tasks["other_runs"] == [{
+            "owner": "syslog", "identity_origin": "HOST_BOUND_RUN",
+            "run_id": 21, "session_id": 31, "tasks_binding": "NOT_LINKED",
+        }]
+        assert tasks["quick_ping_task"] == {"status": "NOT_BOUND", "task": None}
         assert not run.exists() and not list(proof.iterdir())
         assert client.get("/api/v2/integer/syslog/status", params=params).status_code == 401
         status = client.get("/api/v2/integer/syslog/status", params=params, headers=_HEADERS).json()

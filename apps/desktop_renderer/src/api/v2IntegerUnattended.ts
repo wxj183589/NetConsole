@@ -31,7 +31,7 @@ export interface IntegerUnattendedStatus {
   owners: Record<UnattendedOwner, IntegerUnattendedOwnerStatus>
 }
 
-function scopePath(scope: IntegerUnattendedScope, operation: 'status' | 'stop'): string {
+function scopePath(scope: IntegerUnattendedScope, operation: 'status' | 'stop' | 'tasks'): string {
   const siteId = String(scope.siteId)
   if ((typeof scope.siteId === 'number' && !Number.isSafeInteger(scope.siteId))
     || !validIntegerId(siteId) || siteId !== siteId.trim()
@@ -87,4 +87,60 @@ export function getIntegerUnattendedStatus(scope: IntegerUnattendedScope, signal
 
 export function stopIntegerUnattended(scope: IntegerUnattendedScope, signal?: AbortSignal) {
   return requestStatus(scope, 'stop', signal)
+}
+
+export interface IntegerUnattendedTaskEvidence {
+  task_id: IntegerWireId
+  session_id: IntegerWireId
+  persisted_state: 'ADMITTED' | 'DISPATCH_CLAIMED' | 'COMPLETED' | 'PREPARATION_ABANDONED'
+  fact_evidence: 'NOT_COMPLETED' | 'UNCONFIRMED' | 'VERIFIED'
+  verified_facts: 3 | null
+}
+export interface IntegerUnattendedTasks extends IntegerUnattendedStatus {
+  coverage: 'CURRENT_HOST_BOUND_ONLY'
+  quick_ping_task: {
+    status: 'NOT_BOUND' | 'NOT_AUTHORIZED' | 'BUSY' | 'UNAVAILABLE' | 'READ'
+    task: IntegerUnattendedTaskEvidence | null
+  }
+  other_runs: Array<{
+    owner: 'heartbeat' | 'syslog'
+    identity_origin: 'HOST_BOUND_RUN'
+    run_id: IntegerWireId
+    session_id: IntegerWireId | null
+    tasks_binding: 'NOT_LINKED'
+  }>
+}
+
+export async function getIntegerUnattendedTasks(
+  scope: IntegerUnattendedScope, signal?: AbortSignal,
+): Promise<IntegerUnattendedTasks> {
+  const result = await apiRequest<IntegerUnattendedTasks>(scopePath(scope, 'tasks'), { signal, coalesce: false })
+  validate(scope, result)
+  const evidence = result.quick_ping_task
+  if (result.coverage !== 'CURRENT_HOST_BOUND_ONLY' || !evidence
+    || !['NOT_BOUND', 'NOT_AUTHORIZED', 'BUSY', 'UNAVAILABLE', 'READ'].includes(evidence.status)
+    || (evidence.status === 'READ') !== (evidence.task !== null) || !Array.isArray(result.other_runs)
+    || result.other_runs.length > 2) {
+    throw new Error('Host 返回的当前任务证据无效')
+  }
+  const task = evidence.task
+  if (task !== null && (!task || integerQuickPingIdText(task.task_id) === null
+    || integerQuickPingIdText(task.session_id) === null
+    || !['ADMITTED', 'DISPATCH_CLAIMED', 'COMPLETED', 'PREPARATION_ABANDONED'].includes(task.persisted_state)
+    || (task.persisted_state === 'COMPLETED'
+      ? !['VERIFIED', 'UNCONFIRMED'].includes(task.fact_evidence) : task.fact_evidence !== 'NOT_COMPLETED')
+    || task.verified_facts !== (task.fact_evidence === 'VERIFIED' ? 3 : null))) {
+    throw new Error('Host 返回的 Quick Ping 任务或 Facts 证据无效')
+  }
+  const owners = new Set<string>()
+  for (const run of result.other_runs) {
+    if (!run || !['heartbeat', 'syslog'].includes(run.owner) || owners.has(run.owner)
+      || !result.owners[run.owner].configured || run.identity_origin !== 'HOST_BOUND_RUN'
+      || run.tasks_binding !== 'NOT_LINKED' || integerQuickPingIdText(run.run_id) === null
+      || (run.owner === 'heartbeat' ? run.session_id !== null : integerQuickPingIdText(run.session_id) === null)) {
+      throw new Error('Host 返回的运行标识或 Tasks 关联无效')
+    }
+    owners.add(run.owner)
+  }
+  return result
 }

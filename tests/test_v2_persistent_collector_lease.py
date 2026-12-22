@@ -1277,3 +1277,70 @@ def test_live_static_pages_during_exclusive_tasks_transaction(quick_ping, monkey
         with pytest.raises(ValueError, match="operator receipt"):
             with catalog.open_pinned_live_static_catalog_scope(replace(live, approved_static_file_id="b" * 32)):
                 pytest.fail("replaced Static identity reached reader")
+
+
+def test_product_current_tasks_reads_exact_persisted_state_without_mutation(facts_trial, monkeypatch):
+    from types import SimpleNamespace
+    from fastapi.testclient import TestClient
+    from netconsole.backend import v2_persistent_catalog as product_catalog
+    from netconsole.backend.v2_persistent_quick_ping_history import TrustedQuickPingHistoryReader
+
+    facts, approved, tasks, history, _paths, proof = facts_trial
+    enrollment = approved.start.scope.reservation.enrollment
+    revoked = False
+
+    def revalidate():
+        if revoked:
+            raise PermissionError("synthetic revoked approval")
+        return approved
+
+    @contextmanager
+    def scoped(value):
+        assert value == enrollment
+        yield SimpleNamespace(site_id=enrollment.site_id, active=lambda: True)
+
+    monkeypatch.setattr(product_catalog, "open_pinned_catalog_scope", scoped)
+    token = "a" * 32
+    headers = {"x-netconsole-session": token}
+    path = "/api/v2/integer/unattended/tasks"
+    params = {"site_id": str(enrollment.site_id), "launch_id": approved.launch_id}
+    root = enrollment.root
+
+    with product_catalog.open_v2_persistent_catalog(
+        enrollment, session_token=token, launch_id=approved.launch_id,
+        quick_ping_history=TrustedQuickPingHistoryReader(approved, revalidate),
+    ) as app, TestClient(app) as client:
+        assert client.get(path, params=params).status_code == 401
+        assert client.get(path, params=params | {"task_id": "999"}, headers=headers).status_code == 400
+        assert client.get(path, params=params | {"launch_id": "b" * 32}, headers=headers).status_code == 409
+
+        def read():
+            previous = _snapshot(root)
+            result = client.get(path, params=params, headers=headers)
+            assert result.status_code == 200 and result.headers["cache-control"] == "no-store"
+            assert _snapshot(root) == previous
+            return result.json()
+
+        admitted = read()
+        assert admitted["coverage"] == "CURRENT_HOST_BOUND_ONLY"
+        assert admitted["other_runs"] == []
+        assert admitted["quick_ping_task"] == {"status": "READ", "task": {
+            "task_id": 1, "session_id": 1, "persisted_state": "ADMITTED",
+            "fact_evidence": "NOT_COMPLETED", "verified_facts": None,
+        }}
+        run = proof()
+        claimed = read()["quick_ping_task"]["task"]
+        assert claimed["persisted_state"] == "DISPATCH_CLAIMED" and claimed["verified_facts"] is None
+        facts.publish_completed_quick_ping_facts(approved, run, current_launch_id=approved.launch_id)
+        completed = read()["quick_ping_task"]["task"]
+        assert completed["persisted_state"] == "COMPLETED" and completed["verified_facts"] == 3
+        assert completed["fact_evidence"] == "VERIFIED"
+        with sqlite3.connect(history) as db:
+            db.execute("DELETE FROM quick_ping_facts WHERE probe_sequence=0")
+        db.close()
+        damaged = read()["quick_ping_task"]["task"]
+        assert damaged["persisted_state"] == "COMPLETED"  # DB assertion, not verified completion
+        assert damaged["fact_evidence"] == "UNCONFIRMED" and damaged["verified_facts"] is None
+        revoked = True
+        assert read()["quick_ping_task"] == {"status": "NOT_AUTHORIZED", "task": None}
+    assert _head_task(tasks) == ("COMPLETED",)
