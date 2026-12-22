@@ -1,0 +1,160 @@
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { listIntegerInventory, getIntegerInventoryDetail, type InventoryDevice, type InventoryDetail } from '../../api/v2DeviceInventory'
+import { listIntegerCatalogOrganizations, type IntegerCatalogOrganization, type IntegerWireId } from '../../api/v2IntegerCatalog'
+import { identity, organizationTree } from './deviceInventoryIdentity'
+export { organizationTree } from './deviceInventoryIdentity'
+
+export interface InventoryScope { expectedSiteId: string; expectedLaunchId: string }
+export function useDeviceInventory(scope: InventoryScope) {
+  const rows = ref<InventoryDevice[]>([])
+  const organizations = ref<IntegerCatalogOrganization[]>([])
+  const tree = computed(() => organizationTree(organizations.value))
+  const names = computed(() => new Map(organizations.value.map(item => [identity(item.org_id), item.name])))
+  const searchInput = ref('')
+  const search = ref('')
+  const group = ref('')
+  const kind = ref('')
+  const size = ref(50)
+  const page = ref(1)
+  const cursors = ref<(IntegerWireId | undefined)[]>([undefined])
+  const next = ref<IntegerWireId | null>(null)
+  const loading = ref(false)
+  const loaded = ref(false)
+  const error = ref('')
+  const organizationError = ref('')
+  const selected = ref('')
+  const detail = ref<InventoryDetail>()
+  const detailLoading = ref(false)
+  const detailError = ref('')
+  let rowRequest: AbortController | undefined
+  let orgRequest: AbortController | undefined
+  let detailRequest: AbortController | undefined
+
+  const sameScope = (result: { site_id: IntegerWireId; launch_id: string }, site: string, launch: string) =>
+    identity(result.site_id) === site && result.launch_id === launch
+    && scope.expectedSiteId === site && scope.expectedLaunchId === launch
+
+  function closeDetail() {
+    detailRequest?.abort()
+    detailRequest = undefined
+    selected.value = ''
+    detail.value = undefined
+    detailLoading.value = false
+    detailError.value = ''
+  }
+
+  async function loadOrganizations() {
+    orgRequest?.abort()
+    const request = orgRequest = new AbortController()
+    const site = scope.expectedSiteId, launch = scope.expectedLaunchId
+    organizations.value = []
+    organizationError.value = ''
+    const items: IntegerCatalogOrganization[] = []
+    try {
+      let afterId: IntegerWireId | undefined
+      for (let pages = 0; pages < 100; pages++) {
+        const result = await listIntegerCatalogOrganizations(site, { afterId, signal: request.signal })
+        if (request.signal.aborted || orgRequest !== request) return
+        if (!sameScope(result, site, launch)) throw new Error('组织结构局点已变更')
+        items.push(...result.items)
+        if (!result.has_more) {
+          organizationTree(items)
+          organizations.value = items
+          return
+        }
+        if (result.next_cursor === null || (afterId !== undefined && BigInt(result.next_cursor) <= BigInt(afterId))) throw new Error('组织分页状态无效')
+        afterId = result.next_cursor
+      }
+      throw new Error('组织数量超过当前浏览上限')
+    } catch (cause) {
+      if (!request.signal.aborted && orgRequest === request) organizationError.value = cause instanceof Error ? cause.message : '组织结构读取失败'
+    }
+  }
+
+  async function load(reset = false) {
+    rowRequest?.abort()
+    closeDetail()
+    if (reset) { page.value = 1; cursors.value = [undefined]; next.value = null }
+    const request = rowRequest = new AbortController()
+    const site = scope.expectedSiteId, launch = scope.expectedLaunchId
+    loading.value = true
+    rows.value = []
+    error.value = ''
+    next.value = null
+    try {
+      const result = await listIntegerInventory(site, { search: search.value, organization: group.value, kind: kind.value },
+        { limit: size.value, afterId: cursors.value[page.value - 1], signal: request.signal })
+      if (request.signal.aborted || rowRequest !== request) return
+      if (!sameScope(result, site, launch)) throw new Error('设备目录局点已变更')
+      const ids = result.items.map(item => identity(item.device_id))
+      const tail = cursors.value[page.value - 1]
+      if (ids.some((id, index) => (index ? BigInt(id) <= BigInt(ids[index - 1]) : tail !== undefined && BigInt(id) <= BigInt(tail)))
+        || (result.has_more && (result.next_cursor === null || !ids.length || identity(result.next_cursor) !== ids.at(-1)))) {
+        throw new Error('设备目录分页状态无效')
+      }
+      rows.value = result.items
+      next.value = result.has_more ? result.next_cursor : null
+      loaded.value = true
+    } catch (cause) {
+      if (!request.signal.aborted && rowRequest === request) error.value = cause instanceof Error ? cause.message : '设备目录读取失败'
+    } finally {
+      if (rowRequest === request) loading.value = false
+    }
+  }
+  function searchDevices() { search.value = searchInput.value.trim(); void load(true) }
+  function selectGroup(selection: string[]) { group.value = selection[0] ?? ''; void load(true) }
+  function previousPage() { if (!loading.value && page.value > 1) { page.value--; void load() } }
+  function nextPage() {
+    if (!loading.value && next.value !== null) {
+      cursors.value = [...cursors.value.slice(0, page.value), next.value]
+      page.value++
+      void load()
+    }
+  }
+
+  async function showDetail(row: InventoryDevice, part?: 'addresses' | 'ports' | 'fit_aps') {
+    const id = identity(row.device_id)
+    if (part && selected.value !== id) return
+    if (!part) closeDetail()
+    selected.value = id
+    detailRequest?.abort()
+    const request = detailRequest = new AbortController()
+    const site = scope.expectedSiteId, launch = scope.expectedLaunchId
+    const prior = detail.value
+    detailLoading.value = true
+    detailError.value = ''
+    try {
+      const cursor = part ? prior?.[part].next_cursor : undefined
+      if (part && (cursor == null || !prior?.[part].has_more)) return
+      const result = await getIntegerInventoryDetail(site, id, {
+        ...(part === 'addresses' ? { afterAddressId: cursor! } : part === 'ports' ? { afterPortId: cursor! }
+          : part === 'fit_aps' ? { afterFitApId: cursor! } : {}), signal: request.signal,
+      })
+      if (request.signal.aborted || request !== detailRequest || selected.value !== id) return
+      if (!sameScope(result, site, launch) || identity(result.device.device_id) !== id) throw new Error('设备详情身份已变更')
+      if (prior && part) {
+        if (part === 'addresses') detail.value = { ...prior, addresses: { ...result.addresses, items: [...prior.addresses.items, ...result.addresses.items] } }
+        else if (part === 'ports') detail.value = { ...prior, ports: { ...result.ports, items: [...prior.ports.items, ...result.ports.items] } }
+        else detail.value = { ...prior, fit_aps: { ...result.fit_aps, items: [...prior.fit_aps.items, ...result.fit_aps.items] } }
+      } else detail.value = result
+    } catch (cause) {
+      if (!request.signal.aborted && request === detailRequest) detailError.value = cause instanceof Error ? cause.message : '设备详情读取失败'
+    } finally {
+      if (request === detailRequest) detailLoading.value = false
+    }
+  }
+
+  function stop() { rowRequest?.abort(); orgRequest?.abort(); closeDetail() }
+  watch(() => [scope.expectedSiteId, scope.expectedLaunchId], () => {
+    stop(); group.value = ''; search.value = ''; searchInput.value = ''; kind.value = ''; loaded.value = false
+    void loadOrganizations(); void load(true)
+  }, { immediate: true })
+  watch([kind, size], () => void load(true))
+  onBeforeUnmount(stop)
+
+  return {
+    rows, tree, names, searchInput, group, kind, size, page, next, loading, loaded, error, organizationError,
+    selected, detail, detailLoading, detailError, load, loadOrganizations, searchDevices, selectGroup,
+    previousPage, nextPage, showDetail, closeDetail,
+  }
+}

@@ -17,6 +17,8 @@ vi.mock('../../api/v2IntegerCatalog', () => ({ getIntegerRuntimeReady: mocks.get
 vi.mock('./DeviceManagementView.vue', () => ({ default: { __isTeleport: false, template: '<div data-testid="legacy-devices" />' } }))
 vi.mock('./V2IntegerDeviceManagementView.vue', () => ({ default: { template: '<div data-testid="integer-devices" />' } }))
 
+vi.mock('./DeviceManagementInventory.vue', () => ({ default: { template: '<div data-testid="mature-inventory" />' } }))
+
 import RouteView from './DeviceManagementRouteView.vue'
 
 const config = { hostType: 'electron', apiBaseUrl: 'http://127.0.0.1:8001', integerTest: { siteId: '41', launchId: 'a'.repeat(32) } }
@@ -59,7 +61,8 @@ describe('Device Management TEST routing', () => {
     })
     const wrapper = mount(RouteView, { global: { stubs: { 'el-alert': true, 'el-skeleton': true } } })
     await flushPromises()
-    expect(wrapper.find('[data-testid="integer-devices"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="mature-inventory"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="integer-devices"]').exists()).toBe(false)
     expect(wrapper.find('[data-testid="legacy-devices"]').exists()).toBe(false)
     wrapper.unmount()
     window.history.replaceState({}, '', '/network/devices')

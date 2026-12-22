@@ -1,0 +1,52 @@
+import { apiRequest } from './client'
+import type { IntegerCatalogDevice, IntegerCatalogDevicePage, IntegerWireId } from './v2IntegerCatalog'
+
+export interface InventoryDevice extends IntegerCatalogDevice {
+  primary_address: string | null
+  backup_address: string | null
+}
+export interface InventoryPage extends Omit<IntegerCatalogDevicePage, 'items'> {
+  items: InventoryDevice[]
+}
+export interface InventoryFilters {
+  search: string
+  organization: string
+  kind: string
+}
+
+export function listIntegerInventory(siteId: string, filters: InventoryFilters, options: {
+  limit: number
+  afterId?: IntegerWireId
+  signal: AbortSignal
+}): Promise<InventoryPage> {
+  const params = new URLSearchParams({ site_id: siteId, inventory: 'true', limit: String(options.limit) })
+  if (filters.search) params.set('search', filters.search)
+  if (filters.organization === '__ungrouped__') params.set('unassigned', 'true')
+  else if (filters.organization) params.set('org_id', filters.organization)
+  if (filters.kind) params.set('kind', filters.kind)
+  if (options.afterId !== undefined) params.set('after_id', String(options.afterId))
+  return apiRequest<InventoryPage>(`/api/v2/integer/catalog/devices?${params}`, {
+    signal: options.signal, coalesce: false,
+  })
+}
+
+import type { IntegerCatalogDeviceDetail } from './v2IntegerCatalog'
+export interface InventoryDetail extends IntegerCatalogDeviceDetail {
+  controller_name: string | null
+  fit_aps: { items: IntegerCatalogDevice[]; next_cursor: IntegerWireId | null; has_more: boolean }
+}
+
+export function getIntegerInventoryDetail(siteId: string, deviceId: string, options: {
+  afterAddressId?: IntegerWireId
+  afterPortId?: IntegerWireId
+  afterFitApId?: IntegerWireId
+  signal: AbortSignal
+}): Promise<InventoryDetail> {
+  const params = new URLSearchParams({ site_id: siteId, inventory: 'true', limit: '100' })
+  if (options.afterAddressId !== undefined) params.set('after_address_id', String(options.afterAddressId))
+  if (options.afterPortId !== undefined) params.set('after_port_id', String(options.afterPortId))
+  if (options.afterFitApId !== undefined) params.set('after_fit_ap_id', String(options.afterFitApId))
+  return apiRequest<InventoryDetail>(`/api/v2/integer/catalog/devices/${encodeURIComponent(deviceId)}?${params}`, {
+    signal: options.signal, coalesce: false,
+  })
+}

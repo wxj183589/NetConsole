@@ -1267,3 +1267,60 @@ def test_unattended_product_retains_pending_quick_ping_and_drains_actual_owner(e
         assert drained.json()["owners"]["quick_ping"]["drain"] == "DRAINED"
         assert app.state.probe_owned_shutdown() == "closed"
     assert attempts == [False, False, True]
+
+
+def test_mature_inventory_organization_address_and_type_filter_before_paging(enrolled):
+    site, issue = enrolled
+    line = site.register_organization("Inventory line", "line")
+    station = site.register_organization("Station", "station", line)
+    depot = site.register_organization("Depot", "depot")
+    first = site.register_device("Switch A", kind="switch", org_id=station)
+    wrong = site.register_device("Switch outside", kind="switch", org_id=depot)
+    second = site.register_device("Switch B", kind="switch", org_id=line)
+    loose = site.register_device("Loose device")
+    site.register_management_address(first, "PRIMARY", "192.0.2.1")
+    site.register_management_address(first, "BACKUP", "198.51.100.8")
+    site.register_management_address(wrong, "BACKUP", "198.51.100.8")
+    site.register_management_address(second, "PRIMARY", "198.51.100.9")
+    enrollment = issue()
+    before = _snapshot(site.root)
+    with _open(enrollment) as app, TestClient(app) as client:
+        query = {"site_id": str(_SITE), "inventory": "true", "org_id": str(line), "search": "198.51.100", "limit": 1}
+        assert client.get(_PATH, params=query).status_code == 401
+        page = client.get(_PATH, params=query, headers=_HEADERS).json()
+        assert page["items"] == [{"device_id": str(first), "name": "Switch A", "kind": "switch",
+                                  "org_id": station, "retired": False,
+                                  "primary_address": "192.0.2.1", "backup_address": "198.51.100.8"}]
+        assert page["has_more"] and page["next_cursor"] == str(first)
+        page = client.get(_PATH, params=query | {"after_id": str(first)}, headers=_HEADERS).json()
+        assert page["items"][0]["device_id"] == str(second) and not page["has_more"]
+        scope = {"site_id": str(_SITE), "inventory": "true", "search": "Loose", "unassigned": "true"}
+        assert client.get(_PATH, params=scope, headers=_HEADERS).json()["items"][0]["device_id"] == str(loose)
+        assert client.get(_PATH, params=query | {"kind": "ac"}, headers=_HEADERS).json()["items"] == []
+        for invalid in [{"org_id": "01"}, {"kind": "bad"}, {"unassigned": "true"}, {"search": ""}]:
+            assert client.get(_PATH, params=query | invalid, headers=_HEADERS).status_code == 400
+        assert client.get(_PATH, params=query | {"site_id": "2"}, headers=_HEADERS).status_code == 409
+    assert _snapshot(site.root) == before
+
+
+
+def test_mature_inventory_detail_reports_named_ac_fit_ap_and_independent_relation_pages(enrolled):
+    site, issue = enrolled
+    ac = site.register_device("Controller", kind="ac")
+    ap1 = site.register_device("AP A", kind="fit_ap")
+    ap2 = site.register_device("AP B", kind="fit_ap")
+    site.enroll_fit_ap(ap1, ac)
+    site.enroll_fit_ap(ap2, ac)
+    enrollment = issue()
+    before = _snapshot(site.root)
+    query = {"site_id": str(_SITE), "inventory": "true", "limit": 1}
+    with _open(enrollment) as app, TestClient(app) as client:
+        first = client.get(f"{_PATH}/{ac}", params=query, headers=_HEADERS).json()
+        assert first["fit_aps"]["items"][0]["name"] == "AP A" and first["fit_aps"]["has_more"]
+        second = client.get(f"{_PATH}/{ac}", params=query | {"after_fit_ap_id": str(ap1)}, headers=_HEADERS).json()
+        assert second["fit_aps"]["items"][0]["name"] == "AP B" and not second["fit_aps"]["has_more"]
+        detail = client.get(f"{_PATH}/{ap1}", params=query, headers=_HEADERS).json()
+        assert detail["controller_name"] == "Controller" and str(detail["controller_id"]) == str(ac)
+        ordinary = client.get(f"{_PATH}/{ap1}", params={"site_id": str(_SITE)}, headers=_HEADERS).json()
+        assert "fit_aps" not in ordinary and "controller_name" not in ordinary
+    assert _snapshot(site.root) == before

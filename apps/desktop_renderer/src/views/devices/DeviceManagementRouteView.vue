@@ -4,6 +4,7 @@ import { defineAsyncComponent, onBeforeUnmount, onMounted, ref, shallowRef } fro
 import { getIntegerRuntimeReady } from '../../api/v2IntegerCatalog'
 import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import V2IntegerDeviceManagementView from './V2IntegerDeviceManagementView.vue'
+import DeviceManagementInventory from './DeviceManagementInventory.vue'
 
 const DeviceManagementView = defineAsyncComponent(() => import('./DeviceManagementView.vue'))
 type RouteMode = 'detecting' | 'legacy' | 'integer' | 'error'
@@ -83,6 +84,12 @@ onBeforeUnmount(() => {
 
 <template>
   <DeviceManagementView v-if="mode === 'legacy'" />
+  <DeviceManagementInventory
+    v-else-if="mode === 'integer' && scope?.productSurface"
+    :key="`${scope.siteId}:${scope.launchId}`"
+    :expected-site-id="scope.siteId"
+    :expected-launch-id="scope.launchId"
+  />
   <V2IntegerDeviceManagementView
     v-else-if="mode === 'integer' && scope"
     :key="`${scope.siteId}:${scope.launchId}`"

@@ -1,6 +1,8 @@
 import { describe, expect, it } from 'vitest'
 
-import source from './DeviceManagementView.vue?raw'
+import viewSource from './DeviceManagementView.vue?raw'
+import workspaceStyles from './deviceWorkspace.css?raw'
+const source = viewSource + workspaceStyles
 import deviceTypesSource from '../../types/deviceManagement.ts?raw'
 import coordinatorSource from '../../composables/useUserSelectedExport.ts?raw'
 
