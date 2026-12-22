@@ -141,6 +141,34 @@ def test_repository_rejects_cross_scope_and_missing_preprovisioned_schema(switch
         read_switch_port_current(site, device_id=device_id, address_id=address_id)
 
 
+def test_history_failure_rolls_back_current_switch_port_snapshot(switch_site):
+    site, device_id, address_id, source_id, generation_id = switch_site
+    publish_switch_port_snapshot(
+        site, task_id=31, session_id=32, device_id=device_id, address_id=address_id,
+        source_id=source_id, generation_id=generation_id, observed_at_ns=100,
+        evidence="a" * 64, ports=({"interface_name": "GigabitEthernet1/0/1", "link_status": "UP"},),
+    )
+    with closing(sqlite3.connect(site.directory / "history.sqlite3")) as db:
+        db.execute(
+            """CREATE TRIGGER reject_switch_port_fact BEFORE INSERT ON switch_port_facts
+               BEGIN SELECT RAISE(ABORT, 'injected history failure'); END"""
+        )
+        db.commit()
+
+    with pytest.raises(sqlite3.IntegrityError, match="injected history failure"):
+        publish_switch_port_snapshot(
+            site, task_id=33, session_id=34, device_id=device_id, address_id=address_id,
+            source_id=source_id, generation_id=generation_id, observed_at_ns=101,
+            evidence="b" * 64, ports=({"interface_name": "GigabitEthernet1/0/2", "link_status": "DOWN"},),
+        )
+
+    current = read_switch_port_current(site, device_id=device_id, address_id=address_id)
+    assert current["observed_at_ns"] == "100"
+    assert current["items"][0]["interface_name"] == "GigabitEthernet1/0/1"
+    with pytest.raises(LookupError, match="not indexed"):
+        read_switch_port_facts(site, task_id=33)
+
+
 def test_capture_rejects_wrong_host_and_cli_error(switch_site, monkeypatch):
     monkeypatch.setattr(ports, "runtime_mode", lambda: RuntimeMode.DESKTOP)
     target = _target(switch_site)
