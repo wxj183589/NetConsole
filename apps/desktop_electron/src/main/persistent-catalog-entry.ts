@@ -161,7 +161,7 @@ async function presentPersistentCatalog(
         fileActionPending = dialog.showMessageBox(window, notice).then(() => undefined)
           .catch(() => undefined).finally(() => { fileActionPending = undefined })
       }
-    }))
+    }, app.isPackaged))
   }
   window.setMenu(Menu.buildFromTemplate(menu))
   installWindowSecurity(window, () => [owned.baseUrl], () => [], false)

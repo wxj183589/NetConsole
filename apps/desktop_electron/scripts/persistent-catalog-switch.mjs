@@ -18,7 +18,11 @@ export function catalogSiteMenu(owned, selectSite) {
 }
 
 /** Instructions only: neither the native menu nor a renderer may issue an intent. */
-export function catalogQuickPingPreparationMenu(showNotice) {
+export function catalogQuickPingPreparationMenu(showNotice, packaged = false) {
+  const command = packaged
+    ? '.\\resources\\backend\\NetConsoleBackend.exe --v2-quick-ping-prepare'
+    : 'python -m netconsole.backend.v2_product_quick_ping_prepare'
+  const consoleLocation = packaged ? '安装目录中的 Windows 本地交互控制台' : '受信任的 Windows 源码发行版的本地交互控制台'
   return {
     label: 'Quick Ping',
     submenu: [{
@@ -27,10 +31,11 @@ export function catalogQuickPingPreparationMenu(showNotice) {
         type: 'info',
         title: 'Quick Ping 独立批准与准备',
         message: 'Quick Ping 必须先取得独立批准的准备意向。当前菜单不验证或授予权限。',
-        detail: '关闭 V2 产品后，在受信任的 Windows 源码发行版的本地交互控制台运行：\n'
-          + 'python -m netconsole.backend.v2_product_quick_ping_prepare --inspect-intent\n'
-          + 'python -m netconsole.backend.v2_product_quick_ping_prepare --verify-intent\n'
-          + '仅在 READY_FOR_EXPLICIT_PREPARE 后，才可另行明确确认 --confirm-prepare。准备不会启动采集。',
+        detail: `关闭 V2 产品后，在${consoleLocation}运行：\n`
+          + `${command} --inspect-intent\n`
+          + `${command} --verify-intent\n`
+          + `仅在 READY_FOR_EXPLICIT_PREPARE 后，才可另行明确确认：\n${command} --confirm-prepare\n`
+          + '核对当前批准范围并键入 PREPARE。准备不会启动采集。',
       }),
     }],
   }

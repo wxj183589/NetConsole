@@ -11,6 +11,7 @@ import pytest
 from netconsole import entrypoint
 from netconsole.backend import v2_persistent_catalog_child as catalog
 from netconsole.backend import v2_persistent_product_child as product
+from netconsole.backend import v2_product_quick_ping_prepare as prepare
 
 
 @pytest.fixture()
@@ -98,3 +99,135 @@ def test_frozen_renderer_mount_only_serves_existing_bundle_files(frozen):
     index = client.get("/network/devices")
     assert index.text == "bundled-v2-index" and index.headers["cache-control"] == "no-store"
     assert client.get("/assets/example.js").text == "// bundled-v2-js"
+
+
+class _InteractiveConsole(StringIO):
+    def isatty(self):
+        return True
+
+
+@pytest.fixture()
+def frozen_operator(frozen, monkeypatch):
+    runtime, operator, _ = frozen
+    runtime.argv = [runtime.executable, "--v2-quick-ping-prepare", "--verify-intent"]
+    runtime.stdin, runtime.stdout, runtime.stderr = _InteractiveConsole(), _InteractiveConsole(), _InteractiveConsole()
+    monkeypatch.setattr(prepare, "sys", runtime)
+    monkeypatch.setattr(entrypoint.sys, "argv", runtime.argv)
+    for key in (
+        "NETCONSOLE_DATA_ROOT", "NETCONSOLE_RUNTIME_ROOT", "NETCONSOLE_PROJECT_ROOT", "NETCONSOLE_V2_TEST_HOME",
+        "NETCONSOLE_ALLOW_PRODUCTION_WRITE",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setattr(prepare, "_windows_operator_directory", lambda: operator)
+    monkeypatch.setattr(product, "serve_from_parent", lambda *_a, **_kw: pytest.fail("operator command launched product"))
+    return runtime, operator
+
+
+@pytest.mark.parametrize("mode,verify", [("--inspect-intent", False), ("--verify-intent", True)])
+def test_frozen_operator_read_only_dispatch_uses_fixed_known_folder(frozen_operator, monkeypatch, capsys, mode, verify):
+    runtime, operator = frozen_operator
+    runtime.argv[2] = mode
+    seen = []
+
+    def check(path, *, verify_data):
+        assert prepare.os.environ["NETCONSOLE_RUNTIME_MODE"] == "desktop-packaged"
+        seen.append((path, verify_data))
+        return ("READY_FOR_EXPLICIT_PREPARE" if verify else "INTENT_INSPECTED_DATA_NOT_VERIFIED"), "Approved scope"
+
+    monkeypatch.setattr(prepare, "_read_only_preparation_status", check)
+    monkeypatch.setattr(prepare, "prepare_fixed_product_quick_ping", lambda *_a, **_kw: pytest.fail("issued a grant"))
+    monkeypatch.setattr("builtins.input", lambda *_a: pytest.fail("asked for operator confirmation"))
+    assert entrypoint.main() == 0
+    assert seen == [(operator, verify)]
+    assert "No data changed and no collection started" in capsys.readouterr().out
+
+
+def test_frozen_operator_missing_independent_intent_has_no_prepare(frozen_operator, monkeypatch):
+    runtime, operator = frozen_operator
+
+    def missing(path, *, verify_data):
+        assert path == operator and verify_data is True
+        return "INTENT_ABSENT_OR_UNAVAILABLE", None
+
+    monkeypatch.setattr(prepare, "_read_only_preparation_status", missing)
+    monkeypatch.setattr(prepare, "prepare_fixed_product_quick_ping", lambda *_a, **_kw: pytest.fail("missing intent prepared"))
+    assert entrypoint.main() == 1
+    assert runtime.stderr.getvalue().strip() == "NETCONSOLE_V2_QUICK_PING_INTENT_ABSENT_OR_UNAVAILABLE"
+
+
+@pytest.mark.parametrize("answer,expected", [("PREPARE", 0), ("prepare", 1), ("yes", 1)])
+def test_frozen_operator_requires_exact_explicit_confirmation(frozen_operator, monkeypatch, capsys, answer, expected):
+    runtime, operator = frozen_operator
+    runtime.argv[2] = "--confirm-prepare"
+    seen = []
+
+    def do_prepare(path, *, confirm, review):
+        assert path == operator
+        review("Independent scope")
+        if not confirm(object()):
+            raise PermissionError("confirmation denied")
+        seen.append("prepare")
+        return SimpleNamespace(task_id=1, session_id=2)
+
+    monkeypatch.setattr(prepare, "prepare_fixed_product_quick_ping", do_prepare)
+    monkeypatch.setattr("builtins.input", lambda prompt: answer if "Type PREPARE" in prompt else pytest.fail("wrong prompt"))
+    assert entrypoint.main() == expected
+    assert seen == (["prepare"] if expected == 0 else [])
+    assert "Independent scope" in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("bad", [
+    "source", "not-windows", "wrong-command", "missing-mode", "extra-arg", "unknown-mode", "alternate-path",
+    "redirected-bundle", "missing-renderer", "no-input", "pipe-input", "pipe-output", "no-output",
+    "runtime-test", "storage-test", "real-data", "ambient-write", "data-root", "runtime-root", "project-root", "test-home",
+])
+def test_frozen_operator_blocks_before_authority_access(frozen_operator, monkeypatch, bad):
+    runtime, _ = frozen_operator
+    if bad == "source":
+        runtime.frozen = False
+    elif bad == "not-windows":
+        runtime.platform = "linux"
+    elif bad == "wrong-command":
+        runtime.argv[1] = "--v2-product-child"
+    elif bad == "missing-mode":
+        runtime.argv.pop()
+    elif bad == "extra-arg":
+        runtime.argv.append("--allow-production-write")
+    elif bad == "unknown-mode":
+        runtime.argv[2] = "--start"
+    elif bad == "alternate-path":
+        runtime.argv.extend(["--operator-directory", "caller-selected"])
+    elif bad == "redirected-bundle":
+        runtime._MEIPASS = runtime.executable
+    elif bad == "missing-renderer":
+        from pathlib import Path
+        (Path(runtime._MEIPASS) / "netconsole/assets/desktop_renderer/index.html").unlink()
+    elif bad == "no-input":
+        runtime.stdin = None
+    elif bad == "pipe-input":
+        runtime.stdin = StringIO()
+    elif bad == "pipe-output":
+        runtime.stdout = StringIO()
+    elif bad == "no-output":
+        runtime.stdout = None
+    else:
+        key, value = {
+            "runtime-test": ("NETCONSOLE_RUNTIME_MODE", "test"),
+            "storage-test": ("NETCONSOLE_STORAGE_MODE", "isolated_test"),
+            "real-data": ("NETCONSOLE_DEV_REAL_DATA", "1"),
+            "ambient-write": ("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "1"),
+            "data-root": ("NETCONSOLE_DATA_ROOT", "caller-selected"),
+            "runtime-root": ("NETCONSOLE_RUNTIME_ROOT", "caller-selected"),
+            "project-root": ("NETCONSOLE_PROJECT_ROOT", "caller-selected"),
+            "test-home": ("NETCONSOLE_V2_TEST_HOME", "caller-selected"),
+        }[bad]
+        monkeypatch.setenv(key, value)
+    monkeypatch.setattr(prepare, "_windows_operator_directory", lambda: pytest.fail("operator profile was accessed"))
+    monkeypatch.setattr(prepare, "main", lambda *_a: pytest.fail("operator CLI was entered"))
+    # Wrong dispatch names should not be handed to this wrapper. All other
+    # cases exercise the actual executable dispatch, ahead of legacy flags.
+    result = prepare.packaged_main() if bad == "wrong-command" else entrypoint.main()
+    assert result == 1
+    assert runtime.stderr.getvalue().strip() == "NETCONSOLE_V2_QUICK_PING_PREPARATION_REQUIRES_LOCAL_OPERATOR"
+    if bad == "extra-arg":
+        assert "NETCONSOLE_ALLOW_PRODUCTION_WRITE" not in prepare.os.environ
