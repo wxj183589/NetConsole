@@ -107,6 +107,36 @@ def test_unknown_child_exit_keeps_budget_until_explicit_confirmation(monkeypatch
     assert budget.snapshot().active == 0
 
 
+@pytest.mark.parametrize("observe_child", [False, True])
+def test_budget_remains_reserved_until_runner_finishes_persisting(monkeypatch, observe_child):
+    _desktop(monkeypatch)
+    durable = _Durable()
+    entered = Event()
+    finish = Event()
+
+    def runner(approval, _stop, observe, persist):
+        if observe_child:
+            observe(_Child(0))
+        entered.set()
+        assert finish.wait(2)
+        persist(b"late-raw", "2026-01-01T00:00:00+00:00", approval.timeout_ms)
+
+    budget = ProcessBudget(limit=1)
+    runtime = IntegerHeartbeatDesktopRuntime(_approval(durable), runner=runner, process_budget=budget)
+    runtime.start()
+    try:
+        assert entered.wait(2)
+        assert not runtime.release_after_confirmed_exit()
+        assert budget.snapshot().active == 1
+        assert runtime.state == "RUNNING"
+        assert runtime.readback() == ()
+    finally:
+        finish.set()
+        runtime.stop()
+    assert budget.snapshot().active == 0
+    assert runtime.readback()[0]["payload"] == b"late-raw"
+
+
 def test_desktop_mode_and_typed_durable_dependency_are_required(monkeypatch):
     monkeypatch.setattr(
         "netconsole.application.rail_transit.v2_integer_heartbeat_desktop.runtime_mode",
