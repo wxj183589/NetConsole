@@ -847,6 +847,34 @@ describe('PythonBackendManager', () => {
     expect(manager.getStatus().state).toBe('stopped')
   })
 
+  it('does not leak a child when stop wins during spawn', async () => {
+    const child = new FakeChild(false)
+    let manager: PythonBackendManager | undefined
+    const original = createManager({ child, autoAnnounce: false, fetchImpl: vi.fn() as typeof fetch })
+    manager = original.manager
+    const spawnProcess = vi.fn(() => {
+      void manager?.stop()
+      return child
+    })
+    const raced = new PythonBackendManager({
+      executable: 'C:\\Python\\python.exe',
+      argumentsPrefix: ['-m', 'netconsole.backend.electron_runtime'],
+      projectRoot: 'C:\\NetConsole',
+      dataRoot: 'D:\\NetConsoleData',
+      runtimeMode: 'desktop-development',
+      startupTimeoutMs: 50,
+      pollIntervalMs: 1,
+      createToken: () => TOKEN,
+      spawnProcess,
+      fetchImpl: vi.fn() as typeof fetch,
+    })
+    manager = raced
+
+    await expect(raced.start()).rejects.toThrow()
+    expect(child.signals.length).toBeGreaterThan(0)
+    expect(raced.isOwnedProcessAlive()).toBe(false)
+  })
+
   it('cancels a slow application build health wait and terminates its startup child', async () => {
     const child = new FakeChild(false)
     const fetchImpl = vi.fn((_url: string | URL | Request, request?: RequestInit) => new Promise<Response>((_resolve, reject) => {

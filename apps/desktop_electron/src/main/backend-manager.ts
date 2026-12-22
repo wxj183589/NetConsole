@@ -599,7 +599,9 @@ export class PythonBackendManager {
         this.transition('failed')
         this.options.logger('ELECTRON_BACKEND_START_FAILED', message)
       }
-      if (child && !this.stopRequested) {
+      // stop() may win the race before spawnProcess returns. In that case the
+      // stop path had no child to own, so the startup failure must close it.
+      if (child && this.child === child && child.exitCode === null && !this.stopPromise) {
         try {
           await this.terminateOwnedChild(child, false)
         } catch (cleanupCause) {
