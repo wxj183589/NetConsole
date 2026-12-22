@@ -294,3 +294,25 @@ Restart requires a freshly independently approved intent; retain consumed
 proofs even for failed startup. Expiry limits selection, not the later
 lifetime of separate collector grants; their independent rechecks still
 apply.
+
+To create this **launch identity only** without hand-writing a file, the
+enrolled Windows operator can use the native console command:
+
+- Source: `python -m netconsole.backend.v2_product_native_launch_prepare --confirm-prepare`
+- Installed backend, from an interactive console:
+  `NetConsoleBackend.exe --v2-native-launch-prepare --confirm-prepare`
+
+The tool resolves the current Windows Known Folder, checks the independently
+protected Catalog selection and exact READY receipt, holds their original
+native files throughout review, generates a fresh random 128-bit launch ID
+and displays the site, ID and 900-second validity. Type `PREPARE` only if
+that is the intended site and ID. The 900-second window begins at staging.
+Only then does the tool CREATE_NEW, flush and verify the exact fixed ticket.
+It will refuse any existing ticket, including expired, consumed or partial
+tickets, and any occupied proof for the generated ID. It never removes,
+overwrites or silently renews a ticket. An independent operator must archive
+or resolve prior ticket evidence separately before another staging attempt;
+retain consumption proofs. No data-root override, piped input, TEST mode,
+renderer approval or additional command-line fields are accepted. This
+command does not issue a Heartbeat/Syslog/Quick Ping grant or start the
+product; the independent collector-specific approval is still required.
