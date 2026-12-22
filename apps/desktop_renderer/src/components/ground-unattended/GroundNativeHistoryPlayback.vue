@@ -8,7 +8,7 @@ import { getPlatformAdapter, getRuntimeConfig, onPlatformRuntimeStatusChanged } 
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getIntegerCatalogDevice, getIntegerRuntimeReady, listIntegerCatalogDevices, getIntegerQuickPingHistory,
   integerQuickPingIdText, quickPingHistoryTarget, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerQuickPingFact, type IntegerWireId } from '../../api/v2IntegerCatalog'
-import { getIntegerHistoryIndex, getIntegerHistoryIndexScope, getCopyHeartbeatFact, historyItemCursor, type CopyHeartbeatFact, type HistoryCursor, type HistoryIndexItem, type HistoryIndexPage, type HistoryKind, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
+import { getIntegerHistoryIndex, getIntegerHistoryIndexScope, getCopyHeartbeatFact, historyItemCursor, historyScopeMatches as scopeMatches, type CopyHeartbeatFact, type HistoryCursor, type HistoryIndexItem, type HistoryIndexPage, type HistoryKind, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
 import { getCopySyslogHistory, type SyslogReplaySelection, type CopySyslogPage, type CopySyslogCursor, type MappedSyslogFact } from '../../api/v2CopySyslogHistory'
 import { getLiveSyslogReplay, type LiveSyslogReplayPage } from '../../api/v2LiveSyslogReplay'
 import { historyPageClipboard } from './nativeHistoryPageClipboard'
@@ -88,9 +88,7 @@ function reset() {
   deviceSearch.value = ''; activeDeviceSearch.value = ''; devicePage.value = 0; deviceCursors.value = [undefined]
   deviceId.value = ''; addressId.value = ''; addresses.value = []; addressNext.value = null; catalogLoading.value = false; clearHistory()
 }
-function scopeMatches(value: { site_id: IntegerWireId; launch_id: string }, expected: Scope) {
-  return integerQuickPingIdText(value.site_id) === expected.siteId && value.launch_id === expected.launchId
-}
+
 async function loadDevices(expected: Scope, after?: IntegerWireId, index = 0) {
   catalogRequest?.abort(); const controller = catalogRequest = new AbortController()
   catalogLoading.value = true; error.value = ''; devices.value = []; deviceNext.value = null

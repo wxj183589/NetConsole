@@ -47,6 +47,10 @@ export interface HistoryIndexPage {
   has_more: boolean
   next_cursor: HistoryCursor | null
 }
+/** Exact native site and launch wire identity, never infer a replacement scope. */
+export function historyScopeMatches(value: { site_id: IntegerWireId; launch_id: string }, expected: Pick<HistorySelection, 'siteId' | 'launchId'>): boolean {
+  return integerQuickPingIdText(value.site_id) === expected.siteId && value.launch_id === expected.launchId
+}
 const launchPattern = /^[0-9a-f]{32}$/
 function canonicalUtc(value: unknown): value is string {
   return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)
