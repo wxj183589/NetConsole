@@ -18,6 +18,7 @@ from netconsole.backend.v2_persistent_heartbeat_history import (
     TrustedProductHeartbeatHistoryReader, install_persistent_heartbeat_history_route,
 )
 from netconsole.backend.v2_product_heartbeat_approval import ProductHeartbeatFactory
+from netconsole.backend.v2_product_syslog_approval import ProductSyslogFactory
 from netconsole.backend.v2_persistent_quick_ping_history import (
     TrustedQuickPingHistoryReader, TrustedQuickPingPriorRunReader, page_verified_quick_ping_history,
     parse_quick_ping_history_range,
@@ -121,6 +122,11 @@ def open_v2_persistent_catalog(
         or heartbeat_application_factory.live_static_enrollment != live_static_enrollment
     ):
         raise ValueError("Heartbeat owner requires its exact independently approved live Static Catalog")
+    if type(syslog_application_factory) is ProductSyslogFactory and (
+        not syslog_application_factory.matches(enrollment, launch_id)
+        or syslog_application_factory.live_static_enrollment != live_static_enrollment
+    ):
+        raise ValueError("native Syslog owner requires its exact independently approved live Static Catalog")
     if heartbeat_history_reader is not None and (
         type(heartbeat_history_reader) is not TrustedProductHeartbeatHistoryReader
         or (heartbeat_history_reader.approval.enrollment, heartbeat_history_reader.approval.audience_launch_id)
@@ -133,7 +139,10 @@ def open_v2_persistent_catalog(
         if (
             type(live_static_enrollment) is not TrustedLiveStaticCatalogEnrollment
             or live_static_enrollment.catalog != enrollment
-            or not (callable(quick_ping_application_factory) or heartbeat_application_factory is not None)
+            or not (
+                callable(quick_ping_application_factory) or heartbeat_application_factory is not None
+                or type(syslog_application_factory) is ProductSyslogFactory
+            )
         ):
             raise ValueError("live Static scope requires an exact independently approved collector owner")
         # Do not hold read-only Windows handles on the peer writer's

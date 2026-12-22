@@ -373,3 +373,26 @@ or overwritten. The result reports the allocated integer source/generation
 and native guard/Static/site identities for later independent approval.
 This is a minimum first-binding path, not general multi-device source
 administration or multi-computer merge.
+
+### Syslog-only product live Static scope
+
+A consumed native launch ticket plus the independently protected Syslog
+revision and complete native run grant permits the first-party Host to bind
+a typed Syslog factory without opening DATA or starting a listener. The
+grant independently identifies the exact primary site, root, Static,
+History, Raw layer, collector guard, run/session/stream and separate
+evidence profile. Missing or malformed native grant leaves Syslog
+unavailable, even if a revision-only record exists. The Catalog opens only
+the exact read-only Static scope, avoiding a read-share pin that would block
+the native writer's independent History/Raw work. Quick Ping, Heartbeat and
+Syslog may coexist only on precisely matching Static scope; existing Quick
+Ping/Heartbeat priority is retained and conflicting Syslog authority is
+declined. Status can construct a dormant owner, but only the explicit
+authenticated start/reopen action starts listeners. Revalidation checks the
+same protected native grant and saved settings before starting.
+
+Current native product stop emits independently retained closed Raw
+evidence. The existing bounded Host-only segment projection and the
+separately approved prior History reader can project/read exact Facts;
+product capture stop does not yet automatically schedule that projection.
+A GET remains read-only and cannot be repurposed to publish Facts.
