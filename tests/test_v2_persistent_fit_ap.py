@@ -1,0 +1,125 @@
+"""Synthetic Static qualification, not Windows-native or device acceptance."""
+
+from contextlib import contextmanager
+from dataclasses import replace
+from threading import Event
+
+import pytest
+
+from netconsole.application.rail_transit import v2_persistent_fit_ap as fit_ap
+from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import ApprovedV2CollectorReservation
+from netconsole.core.runtime_mode import RuntimeMode
+from netconsole.core.v2_integer_identity import SourceDeviceKey
+from netconsole.repositories import v2_integer_foundation as foundation
+from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment, _ReadOnlySite
+
+
+@pytest.fixture
+def enrolled_fit_ap(tmp_path, monkeypatch):
+    run = tmp_path / "_runs" / "fit-ap-admission" / "isolated"
+    run.mkdir(parents=True)
+    monkeypatch.setattr(foundation, "test_data_root_base", lambda: tmp_path)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    monkeypatch.delenv("NETCONSOLE_DEV_REAL_DATA", raising=False)
+
+    site = foundation.initialize_integer_site(run, 8)
+    ac, other_ac = [site.register_device("same name AC", kind="ac") for _ in range(2)]
+    ap, other_ap = [site.register_device("same name AP", kind="fit_ap") for _ in range(2)]
+    site.enroll_fit_ap(ap, ac)
+    site.enroll_fit_ap(other_ap, other_ac)
+    address = site.register_management_address(ap, "PRIMARY", "192.0.2.12")
+    backup = site.register_management_address(ap, "BACKUP", "192.0.2.12")
+    other_address = site.register_management_address(other_ap, "PRIMARY", "192.0.2.12")
+    source_id = site.register_source("collector")
+    generation = site.enroll_source_generation(source_id)
+    keys = [SourceDeviceKey(source_id, generation, local_id) for local_id in (10, 20, 30, 40)]
+    for key, device in zip(keys, (ac, other_ac, ap, other_ap), strict=True):
+        site.bind_source_device(key, device)
+
+    request = fit_ap.IntegerFitApRequest(8, keys[0], keys[2], ac, ap, address, "PRIMARY")
+    reservation = ApprovedV2CollectorReservation(TrustedV2CatalogEnrollment(
+        run, 8, "a" * 64, "a" * 16, "b" * 32, "c" * 64,
+    ), "d" * 32)
+    approval = fit_ap.TrustedFitApTargetApproval(reservation, request, "192.0.2.12")
+    events = []
+
+    @contextmanager
+    def hold(actual):
+        assert actual is reservation
+        view = _ReadOnlySite(site.directory, site.site_id, Event())
+        events.append("acquired")
+        try:
+            yield view
+        finally:
+            view.closed.set()
+            events.append("released")
+
+    monkeypatch.setattr(fit_ap, "_reserve_persistent_v2_collector", hold)
+    monkeypatch.setattr(fit_ap, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    return site, approval, events, keys, other_ac, backup, other_address
+
+
+def test_protected_target_is_held_and_leaves_static_unchanged(enrolled_fit_ap):
+    site, approval, events, *_ = enrolled_fit_ap
+    path = site.directory / "static.sqlite3"
+    before = path.read_bytes()
+    with fit_ap.hold_persistent_fit_ap_target(approval) as target:
+        assert target is approval.request
+        assert events == ["acquired"]
+    assert events == ["acquired", "released"]
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize("case", [
+    "wrong_parent", "wrong_binding", "wrong_controller_binding", "wrong_role", "wrong_shared_ip", "wrong_address",
+])
+def test_rejects_cross_scope_even_with_matching_names_and_addresses(enrolled_fit_ap, case):
+    _, approval, events, keys, other_ac, backup, other_address = enrolled_fit_ap
+    replacements = {
+        "wrong_parent": dict(ac_id=other_ac, controller=keys[1]),
+        "wrong_binding": dict(target=keys[3]),
+        "wrong_controller_binding": dict(controller=keys[1]),
+        "wrong_role": dict(address_id=backup),
+        "wrong_shared_ip": dict(address_id=other_address),
+    }
+    if case in replacements:
+        invalid = replace(approval, request=replace(approval.request, **replacements[case]))
+    else:
+        invalid = replace(approval, approved_address="192.0.2.13")
+    with pytest.raises(PermissionError, match="not current"), fit_ap.hold_persistent_fit_ap_target(invalid):
+        pytest.fail("not admitted")
+    assert events == ["acquired", "released"]
+
+
+@pytest.mark.parametrize("retired", ["ac", "ap"])
+def test_retired_pair_member_cannot_be_admitted(enrolled_fit_ap, retired):
+    site, approval, *_ = enrolled_fit_ap
+    chosen = approval.request.ac_id if retired == "ac" else approval.request.fit_ap_id
+    site.retire_device(chosen)
+    with pytest.raises(PermissionError, match="not current"), fit_ap.hold_persistent_fit_ap_target(approval):
+        pytest.fail("not admitted")
+
+
+def test_stale_generation_and_cross_site_denied(enrolled_fit_ap):
+    site, approval, *_ = enrolled_fit_ap
+    site.enroll_source_generation(approval.request.target.source_id)
+    with pytest.raises(PermissionError, match="not current"), fit_ap.hold_persistent_fit_ap_target(approval):
+        pytest.fail("not admitted")
+    with pytest.raises(ValueError, match="selected site"):
+        replace(approval, request=replace(approval.request, site_id=9))
+
+
+def test_non_desktop_never_acquires_guard(enrolled_fit_ap, monkeypatch):
+    _, approval, events, *_ = enrolled_fit_ap
+    monkeypatch.setattr(fit_ap, "runtime_mode", lambda: RuntimeMode.TEST)
+    with pytest.raises(PermissionError, match="Desktop"), fit_ap.hold_persistent_fit_ap_target(approval):
+        pytest.fail("not admitted")
+    assert not events
+
+
+def test_caller_failure_releases_guard(enrolled_fit_ap):
+    _, approval, events, *_ = enrolled_fit_ap
+    with pytest.raises(RuntimeError, match="caller failed"), fit_ap.hold_persistent_fit_ap_target(approval):
+        raise RuntimeError("caller failed")
+    assert events == ["acquired", "released"]
