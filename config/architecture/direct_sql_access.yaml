@@ -1,4 +1,5 @@
 [
+  {"path": "tests/test_v2_product_heartbeat_history_prepare.py", "classification": "TEST_ONLY", "owner": "test", "reason": "Disposable retained Heartbeat proof/Raw/History and Static drift fixtures; no real data or fping/device execution."},
   {"path": "tests/test_v2_static_catalog_native_roundtrip.py", "classification": "TEST_ONLY", "owner": "test", "reason": "Only independent disposable synthetic Static snapshot roundtrip fixtures; no live DATA or field operations."},
   {"path": "src/netconsole/repositories/v2_persistent_syslog_settings.py", "classification": "REPOSITORY_REQUIRED", "owner": "storage", "reason": "Explicit stopped-site Static Syslog settings transaction and cold readback under independent native operator pins; no collector ownership granted."},
   {"path": "tests/test_v2_product_syslog_settings_prepare.py", "classification": "TEST_ONLY", "owner": "test", "reason": "Disposable synthetic Static settings, transaction faults and isolated native CONTROL fixture only; no business data."},
