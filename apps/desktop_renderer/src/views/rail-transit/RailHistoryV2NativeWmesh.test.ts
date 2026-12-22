@@ -54,12 +54,12 @@ it('uses the selected backup management address and reads an approved native Sys
     if (path.startsWith('/api/v2/integer/syslog/history/scope?')) return scope
     expect(path).toMatch(/\/api\/v2\/integer\/syslog\/history\?/)
     expect(new URL(path, 'http://localhost').searchParams.get('segment_id')).toBe('8')
-    return { ...scope, items: [fact, { ...fact, sequence: 2, address_id: 24, source_ip: '192.0.2.1' }], has_more: false, next_cursor: null }
+    return { ...scope, items: [fact, { ...fact, sequence: 2, address_id: 24, source_ip: '192.0.2.1' }, { ...fact, sequence: 3, radio_event: null, parse_state: 'UNSUPPORTED', message: 'MR reboot message' }], has_more: false, next_cursor: null }
   })
   const wrapper = shallowMount(GroundArchiveWmeshSwitches, { props: { nativeMode: true, nativeScope: binding, siteId: '41', mrId: '', startTime: '2026-12-22T00:00:00Z', endTime: '2026-12-22T00:01:00Z' } })
   try {
     await flushPromises()
-    const vm = wrapper.vm as unknown as { nativeDevice: string; nativeAddress: string; readNativeSwitches: () => Promise<void>; copyNativeEvidence: () => Promise<void> }
+    const vm = wrapper.vm as unknown as { nativeDevice: string; nativeAddress: string; eventType: string; nativeKeyword: string; readNativeSwitches: () => Promise<void>; copyNativeEvidence: () => Promise<void> }
     vm.nativeDevice = '21'; await flushPromises(); vm.nativeAddress = '23'; await flushPromises()
     await vm.readNativeSwitches(); await flushPromises()
     expect(wrapper.findAll('details')).toHaveLength(1)
@@ -71,6 +71,14 @@ it('uses the selected backup management address and reads an approved native Sys
     expect(runtime.clipboard).toHaveBeenCalledWith(expect.stringContaining('"MR-A","备用","192.0.2.2","2026-12-22T00:00:10.000000000Z"'))
     expect(runtime.clipboard.mock.calls[0]?.[0]).not.toContain('192.0.2.1')
     expect(wrapper.text()).toContain('已复制当前匹配记录')
+    vm.eventType = 'MR_LOG'; vm.nativeKeyword = 'reboot'
+    await flushPromises()
+    expect(wrapper.find('details').exists()).toBe(false)
+    await vm.readNativeSwitches(); await flushPromises()
+    expect(wrapper.findAll('details')).toHaveLength(1)
+    expect(wrapper.get('details').text()).toContain('MR reboot message')
+    expect(wrapper.get('details').text()).toContain('UNSUPPORTED')
+    expect(wrapper.get('details').text()).not.toContain('original switch')
     await wrapper.setProps({ nativeScope: undefined }); await flushPromises()
     await vm.copyNativeEvidence()
     expect(runtime.clipboard).toHaveBeenCalledTimes(1)

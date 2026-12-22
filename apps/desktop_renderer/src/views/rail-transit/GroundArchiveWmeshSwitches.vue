@@ -44,8 +44,9 @@ const nativeAddresses = ref<IntegerCatalogDeviceDetail['addresses']['items']>([]
 const nativeAddress = ref('')
 const nativeRows = ref<IntegerSyslogHistoryFact[] | null>(null)
 const eventType = ref<NativeWmeshEventType>('MESH_ACTIVELINK_SWITCH')
+const nativeKeyword = ref('')
 const eventLabels: Record<NativeWmeshEventType, string> = {
-  MESH_ACTIVELINK_SWITCH: '主链路切换', MESH_LINKUP: '链路建立', MESH_LINKDOWN: '链路断开',
+  MESH_ACTIVELINK_SWITCH: '主链路切换', MESH_LINKUP: '链路建立', MESH_LINKDOWN: '链路断开', MR_LOG: 'MR 日志内容',
 }
 const nativeCatalogLoading = ref(false)
 const nativeError = ref('')
@@ -58,7 +59,7 @@ const nativeSelection = computed(() => {
   return props.nativeScope && nativeDevice.value && target && (target.role === 'PRIMARY' || target.role === 'BACKUP')
     && validWmeshWindow(props.startTime, props.endTime) ? {
       deviceId: nativeDevice.value, addressId: String(target.address_id), address: target.address, role: target.role as 'PRIMARY' | 'BACKUP',
-      startTime: props.startTime, endTime: props.endTime, eventType: eventType.value,
+      startTime: props.startTime, endTime: props.endTime, eventType: eventType.value, keyword: nativeKeyword.value,
     } : null
 })
 function resetNativeHistory() {
@@ -144,10 +145,10 @@ async function copyNativeEvidence() {
 }
 watch(() => [props.nativeMode, props.nativeScope?.siteId, props.nativeScope?.launchId], () => {
   catalogRequest?.abort(); resetNativeHistory(); nativeDevices.value = []; nativeCursor.value = null
-  nativeDevice.value = ''; nativeAddresses.value = []; nativeAddress.value = ''; nativeSearch.value = ''; nativeCatalogLoading.value = false
+  nativeDevice.value = ''; nativeAddresses.value = []; nativeAddress.value = ''; nativeSearch.value = ''; nativeKeyword.value = ''; nativeCatalogLoading.value = false
   if (props.nativeMode && props.nativeScope) void readDevices()
 }, { immediate: true, flush: 'sync' })
-watch(() => [nativeAddress.value, eventType.value, props.startTime, props.endTime], resetNativeHistory, { flush: 'sync' })
+watch(() => [nativeAddress.value, eventType.value, nativeKeyword.value, props.startTime, props.endTime], resetNativeHistory, { flush: 'sync' })
 watch(nativeDevice, (device) => {
   if (device) void readNativeAddresses(device)
   else { catalogRequest?.abort(); resetNativeHistory(); nativeAddresses.value = []; nativeAddress.value = ''; nativeCatalogLoading.value = false }
@@ -196,9 +197,9 @@ async function readSwitches() {
 
 <template>
   <section aria-label="归档 WMESH 切换证据">
-    <h3>WMESH {{ nativeMode ? eventLabels[eventType] : '主链路切换' }}证据</h3>
+    <h3>{{ nativeMode && eventType === 'MR_LOG' ? 'MR 日志证据' : 'WMESH ' + (nativeMode ? eventLabels[eventType] : '主链路切换') + '证据' }}</h3>
     <template v-if="nativeMode">
-      <p>按已验证的原生 Syslog 历史片段和接收时间读取 WMESH 链路事件。仅显示与所选 MR 管理地址精确映射的原记录，不推断方向、连接时长或丢包因果。</p>
+      <p>按已验证的原生 Syslog 历史片段、接收时间及 MR 管理地址读取日志内容与 WMESH 链路事件。日志内容源于已验证 Raw 的历史事实，不代表完整原始报文字节；无线事件未解析时仍可查阅日志内容，不推断方向、连接时长或丢包因果。</p>
       <el-radio-group v-if="nativeScope" v-model="eventType" aria-label="WMESH 事件类型">
         <el-radio-button v-for="(label, type) in eventLabels" :key="type" :value="type">{{ label }}</el-radio-button>
       </el-radio-group>
@@ -212,7 +213,8 @@ async function readSwitches() {
         <el-select v-model="nativeAddress" clearable aria-label="MR 管理地址" placeholder="选择主用或备用管理地址" :disabled="nativeCatalogLoading || !nativeDevice">
           <el-option v-for="row in nativeAddresses" :key="String(row.address_id)" :value="String(row.address_id)" :label="`${row.role === 'PRIMARY' ? '主用' : '备用'} · ${row.address}`" />
         </el-select>
-        <button type="button" :disabled="!nativeSelection || loading || nativeCatalogLoading" @click="readNativeSwitches">读取可视窗口的 WMESH {{ eventLabels[eventType] }}</button>
+        <el-input v-model="nativeKeyword" clearable :maxlength="256" aria-label="日志内容搜索" placeholder="日志关键字（可选）" @keydown.enter.prevent="readNativeSwitches" />
+        <button type="button" :disabled="!nativeSelection || loading || nativeCatalogLoading" @click="readNativeSwitches">读取可视窗口的 {{ eventType === 'MR_LOG' ? 'MR 日志内容' : 'WMESH ' + eventLabels[eventType] }}</button>
       </div>
       <p v-else>当前局点尚未就绪，未读取数据。</p>
       <p v-if="nativeScope && !validWmeshWindow(startTime, endTime)">请选择 24 小时以内的有效接收时间窗口。</p>
@@ -225,7 +227,7 @@ async function readSwitches() {
         <details v-for="row in nativeRows" :key="String(row.sequence)">
           <summary>接收 {{ wmeshReceivedTime(row.received_ns) }} · {{ nativeDevices.find(device => String(device.device_id) === nativeSelection?.deviceId)?.name || 'MR' }} · {{ nativeSelection.role === 'PRIMARY' ? '主用' : '备用' }}管理地址 {{ row.source_ip }}</summary>
           <V2SyslogRadioEventCell :event="row.radio_event" />
-          <p>设备钟（原样）：{{ row.reported_time_text || '未记载' }}<span v-if="row.device_time_with_offset"> · {{ row.device_time_with_offset }}</span> · 传输：{{ row.transport }}</p>
+          <p>设备钟（原样）：{{ row.reported_time_text || '未记载' }}<span v-if="row.device_time_with_offset"> · {{ row.device_time_with_offset }}</span> · 传输：{{ row.transport }} · Syslog：{{ row.format }} / {{ row.parse_state }}</p>
           <p>日志内容：{{ row.message }}</p>
         </details>
       </template>

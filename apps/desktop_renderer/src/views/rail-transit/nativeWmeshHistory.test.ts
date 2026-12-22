@@ -60,3 +60,16 @@ it('copies only approved evidence with nanosecond UTC receive time, original dev
   expect(csv).not.toContain(selection.deviceId)
   expect(csv).not.toContain('undefined')
 })
+
+it('queries actual MR log text even without radio classification while preserving exact address and receive time', () => {
+  const unmatched = { ...row, sequence: 2, source_ip: '192.0.2.1', address_id: 22, radio_event: null, message: 'UNSUPPORTED reboot' }
+  const unknown = { ...row, sequence: 3, mapping_state: 'AMBIGUOUS', address_id: null, radio_event: null, message: 'reboot' }
+  const parsed = { ...row, sequence: 4, radio_event: null, parse_state: 'UNSUPPORTED', message: 'Unexpected REBOOT condition' }
+  const outside = { ...parsed, sequence: 5, received_ns: String(upper) }
+  const selectionForLogs: NativeWmeshSelection = { ...selection, eventType: 'MR_LOG', keyword: ' reboot ' }
+  const result = selectNativeWmeshHistory(binding, scope, selectionForLogs, page([row, unmatched, unknown, parsed, outside]))
+  expect(result).toEqual([parsed])
+  expect(nativeWmeshEvidenceCsv(result, selectionForLogs, 'MR-A')).toContain('"UNSUPPORTED"')
+  expect(selectNativeWmeshHistory(binding, scope, { ...selectionForLogs, keyword: '' }, page([row, parsed]))).toEqual([row, parsed])
+  expect(() => selectNativeWmeshHistory(binding, scope, { ...selectionForLogs, keyword: 'x'.repeat(257) }, page([row]))).toThrow()
+})
