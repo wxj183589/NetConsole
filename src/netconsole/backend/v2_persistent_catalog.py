@@ -12,7 +12,7 @@ from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import P
 from netconsole.backend.desktop_session import DesktopSessionMiddleware
 from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingDesktopApplication
 from netconsole.backend.v2_persistent_quick_ping_history import (
-    TrustedQuickPingHistoryReader, TrustedQuickPingPriorRunReader,
+    TrustedQuickPingHistoryReader, TrustedQuickPingPriorRunReader, page_verified_quick_ping_history,
 )
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
@@ -339,12 +339,17 @@ def open_v2_persistent_catalog(
         def quick_ping_history_read(
             response: Response, site_id: str, launch_id: str, task_id: str, session_id: str,
             prior_launch_id: str | None = None,
+            after_probe_sequence: int | None = Query(default=None, ge=0, le=2),
+            limit: int | None = Query(default=None, ge=1, le=3),
         ) -> dict:
             scope(site_id, response)
             if launch_id != binding["launch_id"]:
                 raise HTTPException(409, "persistent V2 launch scope changed", headers=_NO_STORE)
             if prior_launch_id is None and quick_ping_history is None:
                 raise HTTPException(403, "operator Quick Ping History approval required", headers=_NO_STORE)
+            paged = after_probe_sequence is not None or limit is not None
+            if paged and prior_launch_id is None:
+                raise HTTPException(400, "Quick Ping History paging requires a prior launch", headers=_NO_STORE)
             requested_task, requested_session = _optional_id(task_id), _optional_id(session_id)
             if prior_launch_id is None:
                 admitted = quick_ping_history.approval.start.approved_admission
@@ -354,17 +359,23 @@ def open_v2_persistent_catalog(
                 raise HTTPException(403, "operator Quick Ping History approval required", headers=_NO_STORE)
             if not site.active():
                 raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+            page_meta = {}
             try:
                 if prior_launch_id is None:
                     probes = quick_ping_history.read()
                 else:
                     probes = quick_ping_prior_history.read_proof(prior_launch_id, requested_task, requested_session)
+                    if paged:
+                        probes, cursor = page_verified_quick_ping_history(
+                            probes, after=after_probe_sequence, limit=3 if limit is None else limit,
+                        )
+                        page_meta = {"has_more": cursor is not None, "next_cursor": cursor}
             except PermissionError:
                 raise HTTPException(403, "operator Quick Ping History approval required", headers=_NO_STORE) from None
             except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
                 raise HTTPException(503, "Quick Ping History unavailable", headers=_NO_STORE) from None
             return {
-                **binding, "task_id": encode_id(requested_task), "session_id": encode_id(requested_session),
+                **binding, **page_meta, "task_id": encode_id(requested_task), "session_id": encode_id(requested_session),
                 **({"prior_launch_id": prior_launch_id} if prior_launch_id is not None else {}),
                 "facts": [
                     {"probe_sequence": p.probe_sequence, "received_at": p.received_at,

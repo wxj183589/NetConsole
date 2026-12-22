@@ -106,3 +106,18 @@ class TrustedQuickPingPriorRunReader:
 
     def matches(self, enrollment: TrustedV2CatalogEnrollment, launch_id: str) -> bool:
         return self.enrollment == enrollment and self.current_launch_id == launch_id
+
+
+def page_verified_quick_ping_history(
+    probes: tuple[PublishedQuickPingFact, ...], *, after: int | None, limit: int,
+) -> tuple[tuple[PublishedQuickPingFact, ...], int | None]:
+    """Page only after the entire approved run was cold-verified."""
+    if (
+        type(limit) is not int or not 1 <= limit <= 3
+        or (after is not None and (type(after) is not int or not 0 <= after <= 2))
+        or tuple(probe.probe_sequence for probe in probes) != (0, 1, 2)
+    ):
+        raise ValueError("Quick Ping History page requires a verified ordered three-probe run")
+    eligible = tuple(probe for probe in probes if after is None or probe.probe_sequence > after)
+    page = eligible[:limit]
+    return page, page[-1].probe_sequence if len(eligible) > limit else None
