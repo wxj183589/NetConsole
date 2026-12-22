@@ -4,6 +4,7 @@ import sqlite3
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 
+from netconsole.application.rail_transit.v2_trackside_ap_export import build_trackside_ap_workbook
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_trackside_ap import read_trackside_ap_business
 
@@ -11,6 +12,11 @@ _NO_STORE = {"Cache-Control": "no-store"}
 
 
 def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str) -> None:
+    # Private parent action only: never a renderer file path or download route.
+    app.state.capture_trackside_ap_workbook = (
+        lambda: build_trackside_ap_workbook(site, launch_id=launch_id)
+    ) if "dynamic" in getattr(site, "domains", ()) else None
+
     @app.get("/api/v2/integer/catalog/trackside-ap")
     def trackside_ap(
         request: Request, response: Response, site_id: str, requested_launch_id: str,

@@ -59,6 +59,13 @@ def publish_static_catalog_export(
     if not isinstance(filename, str) or not _FILE.fullmatch(filename) or _RESERVED.fullmatch(filename):
         raise ValueError("invalid Static Snapshot filename")
     preflight_static_snapshot(data, expected_site_id=site_id)
+    _publish_approved_export_bytes(held, filename, data, site_id=site_id)
+
+
+def _publish_approved_export_bytes(
+    held: HeldPrivateWindowsDirectory, filename: str, data: bytes, *, site_id: int,
+) -> None:
+    """Internal native no-clobber publication; callers must validate filename and exact payload scope."""
     # Reuse default mkdir beneath the verified parent on Windows: Python
     # 3.13 treats mkdtemp's 0o700 specially instead of inheriting the DACL.
     work = _new_stage(held.canonical_root, site_id)

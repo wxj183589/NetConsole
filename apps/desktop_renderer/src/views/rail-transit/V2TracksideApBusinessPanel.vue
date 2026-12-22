@@ -72,6 +72,8 @@ const opticalText = {
       未登记区间不代表已经确认轨旁归属。AP MAC 为已匹配 LLDP 报告值，
       业务更新时间为所显示已核实事实的时间，不代表本次采集成功。
       未知字段不推断设备离线、光衰正常或链路状态。
+      Excel 全局点导出使用文件菜单中的“导出轨旁 AP 业务 Excel”，仅保存至独立批准的导出目录；
+      Dynamic 事实不可用时不生成冒充完整业务结果的文件。
     </p>
     <p v-if="state === 'loading'" role="status">正在读取轨旁 AP 资料…</p>
     <p v-else-if="state === 'error'" role="alert">轨旁 AP 资料不可用，请刷新。</p>
