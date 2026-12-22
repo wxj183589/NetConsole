@@ -73,6 +73,13 @@ class DeviceCatalogDetail:
     ports: IntegerCatalogPage[PortCatalogEntry]
 
 
+@dataclass(frozen=True, slots=True)
+class SiteProfileCatalogEntry:
+    site_id: int
+    display_name: str
+    line_org_id: int
+
+
 def _cursor(value: int | None) -> int | None:
     return None if value is None else require_id(value)
 
@@ -191,6 +198,20 @@ class IntegerCatalog:
     """Read-only access to the static catalog of one ``IntegerSite``."""
 
     site: CatalogReadScope
+
+    def get_site_profile(self) -> SiteProfileCatalogEntry | None:
+        with closing(self.site._open("static")) as connection:
+            connection.execute("PRAGMA query_only = ON").close()
+            with closing(connection.execute(
+                "SELECT site_id, display_name, line_org_id FROM site_profile WHERE site_id = ?",
+                (self.site.site_id,),
+            )) as cursor:
+                row = cursor.fetchone()
+        if row is None:
+            return None
+        return SiteProfileCatalogEntry(
+            site_id=require_id(row[0]), display_name=str(row[1]), line_org_id=require_id(row[2]),
+        )
 
     def list_devices(
         self, *, after_id: int | None = None, limit: int = 100
@@ -354,4 +375,5 @@ __all__ = [
     "OrganizationCatalogDetail",
     "OrganizationCatalogEntry",
     "PortCatalogEntry",
+    "SiteProfileCatalogEntry",
 ]
