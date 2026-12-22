@@ -1,7 +1,6 @@
 """Real isolated copy -> separate read approval -> authenticated Catalog and indexed History."""
 
 from contextlib import ExitStack, contextmanager
-from hashlib import sha256
 import json
 
 import pytest

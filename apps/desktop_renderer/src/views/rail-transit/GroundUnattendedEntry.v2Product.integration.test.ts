@@ -6,11 +6,6 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({
   v2Product: false,
-  getRuntimeConfig: vi.fn(),
-  getIntegerRuntimeReady: vi.fn(),
-  getIntegerQuickPingApprovedTarget: vi.fn(),
-  listIntegerCatalogDevices: vi.fn(),
-  getIntegerCatalogDevice: vi.fn(),
   legacyList: vi.fn(),
   legacyGet: vi.fn(),
   legacySamples: vi.fn(),
@@ -21,10 +16,7 @@ const mocks = vi.hoisted(() => ({
 }))
 
 vi.mock('../../router/v2ProductGuard', () => ({ isV2ProductMode: () => mocks.v2Product }))
-vi.mock('../../platform/runtime', () => ({
-  getRuntimeConfig: mocks.getRuntimeConfig,
-  onPlatformRuntimeStatusChanged: mocks.onPlatformRuntimeStatusChanged,
-}))
+vi.mock('../../platform/runtime', () => ({ onPlatformRuntimeStatusChanged: mocks.onPlatformRuntimeStatusChanged }))
 vi.mock('../../features', () => ({ isFeatureEnabled: () => true, isFeatureVisible: () => true }))
 vi.mock('../../api/groundUnattended', () => ({
   listGroundQuickPing: mocks.legacyList,
@@ -33,14 +25,6 @@ vi.mock('../../api/groundUnattended', () => ({
   startGroundQuickPing: mocks.legacyStart,
   stopGroundQuickPing: mocks.legacyStop,
   stopGroundQuickPingTarget: mocks.legacyStopTarget,
-}))
-vi.mock('../../api/v2IntegerCatalog', () => ({
-  getIntegerRuntimeReady: mocks.getIntegerRuntimeReady,
-  getIntegerQuickPingApprovedTarget: mocks.getIntegerQuickPingApprovedTarget,
-  listIntegerCatalogDevices: mocks.listIntegerCatalogDevices,
-  getIntegerCatalogDevice: mocks.getIntegerCatalogDevice,
-  getIntegerQuickPingHistory: vi.fn(),
-  startIntegerQuickPing: vi.fn(),
 }))
 vi.mock('./QuickPingPage.vue', () => ({
   __esModule: true,
@@ -76,37 +60,11 @@ vi.mock('./GroundUnattendedView.vue', () => ({
   default: { __isTeleport: false, __isKeepAlive: false, template: '<div data-testid="legacy-ground" />' },
 }))
 
-import { setActiveSiteContext, setSiteContextMode } from '../../stores/siteContext'
 import GroundUnattendedEntry from './GroundUnattendedEntry.vue'
-
-const scope = { siteId: '41', launchId: 'a'.repeat(32) }
 
 beforeEach(() => {
   vi.clearAllMocks()
   mocks.v2Product = true
-  mocks.getRuntimeConfig.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: scope })
-  mocks.getIntegerRuntimeReady.mockResolvedValue({
-    profile: 'persistent-readonly', model: 'netconsole-v2-integer', schema_version: 1,
-    status: 'ready', site_id: scope.siteId, launch_id: scope.launchId,
-  })
-  mocks.getIntegerQuickPingApprovedTarget.mockResolvedValue({
-    model: 'netconsole-v2-integer', schema_version: 1, site_id: scope.siteId,
-    launch_id: scope.launchId, device_id: '7', address_id: '11', role: 'PRIMARY',
-    address: '127.0.0.1', configuration: { packet_size: 64, probe_count: 3, interval_ms: 200, timeout_ms: 1000 },
-  })
-  mocks.listIntegerCatalogDevices.mockResolvedValue({
-    site_id: scope.siteId, launch_id: scope.launchId, items: [{ device_id: '7', name: 'Loopback', kind: 'other', org_id: null, retired: false }],
-    next_cursor: null, has_more: false,
-  })
-  mocks.getIntegerCatalogDevice.mockResolvedValue({
-    site_id: scope.siteId, launch_id: scope.launchId,
-    device: { device_id: '7', name: 'Loopback', kind: 'other', org_id: null, retired: false },
-    controller_id: null,
-    addresses: { items: [{ address_id: '11', role: 'PRIMARY', address: '127.0.0.1' }], next_cursor: null, has_more: false },
-    ports: { items: [], next_cursor: null, has_more: false },
-  })
-  setSiteContextMode('v2-product')
-  setActiveSiteContext({ site_id: scope.siteId, display_name: 'V2 局点', revision: scope.launchId })
 })
 
 describe('GroundUnattendedEntry V2 product integration', () => {
@@ -131,8 +89,6 @@ describe('GroundUnattendedEntry V2 product integration', () => {
 
   it('keeps the established legacy parent for non-V2 runtime', async () => {
     mocks.v2Product = false
-    mocks.getRuntimeConfig.mockReturnValue({ hostType: 'electron' })
-    setSiteContextMode('legacy')
     const wrapper = mount(GroundUnattendedEntry, { props: { initialTab: '' } })
     await vi.waitFor(() => expect(wrapper.find('[data-testid="legacy-ground"]').exists()).toBe(true))
     await flushPromises()
@@ -143,12 +99,24 @@ describe('GroundUnattendedEntry V2 product integration', () => {
   })
 
   it('does not mount the legacy parent for an unsupported V2 tab', async () => {
-    const wrapper = mount(GroundUnattendedEntry, { props: { initialTab: 'syslog' } })
+    const wrapper = mount(GroundUnattendedEntry, { props: { initialTab: 'history' } })
     await vi.waitFor(() => expect(wrapper.find('[data-testid="v2-unavailable"]').exists()).toBe(true))
 
     expect(wrapper.find('[data-testid="legacy-ground"]').exists()).toBe(false)
     expect(mocks.legacyList).not.toHaveBeenCalled()
     expect(mocks.legacyGet).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it.each(['heartbeat', 'syslog'])('leaves the %s route explicitly unavailable until its mature page is ready', async (tab) => {
+    const wrapper = mount(GroundUnattendedEntry, { props: { initialTab: tab } })
+    await vi.waitFor(() => expect(wrapper.find('[data-testid="v2-unavailable"]').exists()).toBe(true))
+
+    expect(wrapper.findComponent({ name: 'MatureQuickPingPage' }).exists()).toBe(false)
+    expect(wrapper.find('[data-testid="legacy-ground"]').exists()).toBe(false)
+    expect(mocks.legacyList).not.toHaveBeenCalled()
+    expect(mocks.legacyGet).not.toHaveBeenCalled()
+    expect(mocks.legacySamples).not.toHaveBeenCalled()
     wrapper.unmount()
   })
 })

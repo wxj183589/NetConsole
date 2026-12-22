@@ -67,13 +67,13 @@ describe('V2 product route integration', () => {
     }
 
     await router.push('/rail-transit/ground-unattended?tab=syslog')
-    expect(router.currentRoute.value.name).toBe('v2-product-unavailable')
+    expect(router.currentRoute.value.name).toBe('ground-unattended')
 
     await router.push('/ac-management/extensions')
     expect(router.currentRoute.value.name).toBe('v2-product-unavailable')
 
     await router.push('/tasks')
-    expect(router.currentRoute.value.name).toBe('v2-product-unavailable')
+    expect(router.currentRoute.value.name).toBe('tasks')
     expect(mocks.enforceRouteFeature).not.toHaveBeenCalled()
   })
 

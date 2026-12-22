@@ -27,9 +27,17 @@ const settingsBridge = {
   selectSettingsColor: vi.fn(async () => ({ cancelled: false, color: '#2563EB' as const })),
   executeSettingsAction: vi.fn(async () => ({ success: true })),
 }
+const runtimeConfig = {
+  current: {
+    hostType: 'electron' as const,
+    apiBaseUrl: '',
+    apiToken: '',
+    integerPersistentReadOnly: undefined as { siteId: string; launchId: string } | undefined,
+  },
+}
 vi.mock('../../platform/runtime', () => ({
   getPlatformAdapter: () => settingsBridge,
-  getRuntimeConfig: () => ({ hostType: 'electron', apiBaseUrl: '', apiToken: '' }),
+  getRuntimeConfig: () => runtimeConfig.current,
   resolveApiUrl: vi.fn((path: string) => path),
   resolveWebSocketUrl: vi.fn(() => 'ws://127.0.0.1/ws/tasks'),
 }))
@@ -116,6 +124,7 @@ async function change(wrapper: VueWrapper, id: string, value: string): Promise<v
 
 beforeEach(() => {
   vi.clearAllMocks(); vi.stubGlobal('WebSocket', SelfCheckWebSocket); document.documentElement.className = ''; document.documentElement.lang = 'zh-CN'; document.documentElement.style.cssText = ''
+  runtimeConfig.current = { hostType: 'electron', apiBaseUrl: '', apiToken: '', integerPersistentReadOnly: undefined }
   siteStorageReload.mockClear()
   siteStorageFocus.mockClear()
   siteStorageRequestSwitch.mockClear()

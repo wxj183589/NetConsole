@@ -13,6 +13,7 @@ import { isFeatureVisible, loadRendererFeatures } from '../features'
 import {
   findNavigation,
   visibleNavigation,
+  visibleV2ProductNavigation,
   type NavigationItem,
 } from '../navigation/registry'
 import DesktopRuntimeStatus from '../components/DesktopRuntimeStatus.vue'

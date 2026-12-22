@@ -5,7 +5,8 @@ import { getRuntimeConfig } from '../platform/runtime'
 // These original business routes now have concrete integer-native product branches.
 const V2_PRODUCT_ROUTES = new Set([
   'device-management', 'ac-controllers', 'rail-transit-infrastructure', 'rail-trackside-ap-business',
-  'ground-unattended-replay', 'rail-history-v2', 'site-storage', 'v2-product-unavailable',
+  'ground-unattended-replay', 'rail-history-v2', 'site-storage', 'tasks', 'system-settings',
+  'v2-product-unavailable',
 ])
 
 export function isV2ProductMode(): boolean {
@@ -27,7 +28,7 @@ export function enforceV2ProductRoute(
   }
   if (String(to.name) === 'ground-unattended') {
     const tab = typeof to.query.tab === 'string' ? to.query.tab : ''
-    if (tab === 'quick-ping') return undefined
+    if (['quick-ping', 'heartbeat', 'syslog'].includes(tab)) return undefined
     if (!tab) {
       return {
         name: 'ground-unattended',

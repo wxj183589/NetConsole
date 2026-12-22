@@ -11,7 +11,7 @@ const Standard = defineAsyncComponent(() => import('./GroundUnattendedView.vue')
 </script>
 
 <template>
-  <!-- V2 exposes the verified finite task on the mature route; other tabs are guarded unavailable. -->
+  <!-- Quick Ping reuses the mature page; Heartbeat/Syslog wait for R2's mature pages. -->
   <QuickPing v-if="v2Product && props.initialTab === 'quick-ping'" :active="true" :trains="[]" />
   <Unavailable v-else-if="v2Product" />
   <!-- Do not mount the graph/polling workspace in raw capture or offline task controls. -->

@@ -126,7 +126,8 @@ def native_ac(tmp_path, monkeypatch):
 def _capture(slot, host, *, stop=None):
     # Reuse the same typed resource contract used by the native FIT-AP owner.
     budget = ResourceBudget()
-    sample = lambda: ResourceSample(budget.disk_soft_bytes + 1)
+    def sample():
+        return ResourceSample(budget.disk_soft_bytes + 1)
     return mesh.capture_ac_mesh(slot, session=host, budget=budget, sample=sample, stop=stop or Event())
 
 
