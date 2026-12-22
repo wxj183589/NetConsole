@@ -172,6 +172,37 @@ def test_site_profile_is_authenticated_scoped_read_and_missing_is_explicit(enrol
     assert _snapshot(enrollment.root) == before
 
 
+def test_syslog_config_is_read_from_active_static_catalog_without_collector_approval(enrolled):
+    site, issue = enrolled
+    with closing(site._open("static", writable=True)) as db, db:
+        db.execute("CREATE INDEX syslog_management_addr_lookup ON management_addresses(address)")
+    site.set_syslog_settings(bind_address="192.0.2.10", port=6514, tcp_enabled=True, udp_enabled=False)
+    enrollment = issue()
+    before = _snapshot(enrollment.root)
+    path = "/api/v2/integer/syslog/config"
+    query = {"site_id": str(_SITE), "launch_id": _LAUNCH}
+
+    with _open(enrollment) as app, TestClient(app) as client:
+        assert client.get(path, params=query).status_code == 401
+        assert client.get(path, params={**query, "site_id": "7001"}, headers=_HEADERS).status_code == 409
+        assert client.get(path, params={**query, "launch_id": "b" * 32}, headers=_HEADERS).status_code == 409
+        response = client.get(path, params=query, headers=_HEADERS)
+        assert response.status_code == 200
+        assert response.headers["cache-control"] == "no-store"
+        assert response.json() == {
+            "model": "netconsole-v2-integer", "schema_version": 1,
+            "site_id": str(_SITE), "launch_id": _LAUNCH,
+            "saved_listener": {
+                "address": "192.0.2.10", "port": 6514, "tcp_enabled": True, "udp_enabled": False,
+                "revision": syslog_listener_revision(_SITE, SyslogListenerConfig(
+                    address="192.0.2.10", port=6514, tcp_enabled=True, udp_enabled=False,
+                )),
+            },
+        }
+        assert client.post(path, params=query, headers=_HEADERS).status_code == 405
+    assert _snapshot(enrollment.root) == before
+
+
 def test_site_profile_missing_is_not_synthesized(enrolled):
     _, issue = enrolled
     enrollment = issue()

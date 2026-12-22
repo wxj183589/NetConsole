@@ -35,6 +35,7 @@ from netconsole.repositories.v2_persistent_catalog import (
     TrustedLiveStaticCatalogEnrollment, TrustedV2CatalogEnrollment, open_pinned_catalog_scope,
     open_pinned_live_static_catalog_scope,
 )
+from netconsole.repositories.v2_persistent_syslog_facts import read_native_syslog_listener_settings
 from netconsole.repositories.v2_static_catalog_export import export_static_catalog
 
 _NO_STORE = {"Cache-Control": "no-store"}
@@ -196,12 +197,17 @@ def open_v2_persistent_catalog(
         # renderer-supplied path or separate storage scope.
         app.state.capture_static_snapshot = lambda: export_static_catalog(site, site_id=site.site_id)
 
-        @contextmanager
-        def syslog_application_for(response: Response, site_id: str, requested_launch_id: str):
-            nonlocal syslog_application
+        def require_syslog_binding(response: Response, site_id: str, requested_launch_id: str) -> None:
             scope(site_id, response)
             if requested_launch_id != binding["launch_id"]:
                 raise HTTPException(409, "persistent V2 launch scope changed", headers=_NO_STORE)
+            if not site.active():
+                raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+
+        @contextmanager
+        def syslog_application_for(response: Response, site_id: str, requested_launch_id: str):
+            nonlocal syslog_application
+            require_syslog_binding(response, site_id, requested_launch_id)
             if syslog_application_factory is None:
                 raise HTTPException(403, "operator Syslog approval required", headers=_NO_STORE)
             with syslog_lock:
@@ -255,6 +261,22 @@ def open_v2_persistent_catalog(
             if not isinstance(facts, tuple) or any(not isinstance(item, dict) for item in facts):
                 raise ValueError("invalid trusted Syslog readback")
             return [dict(item) for item in facts]
+
+        def static_saved_listener() -> dict[str, object]:
+            address, port, tcp_enabled, udp_enabled = read_native_syslog_listener_settings(site)
+            config = SyslogListenerConfig(
+                address=address, port=port, tcp_enabled=tcp_enabled, udp_enabled=udp_enabled,
+            )
+            return {
+                **config.as_settings(),
+                "revision": syslog_listener_revision(site.site_id, config),
+            }
+
+        @app.get("/api/v2/integer/syslog/config")
+        def syslog_config(response: Response, site_id: str, launch_id: str) -> dict:
+            require_syslog_binding(response, site_id, launch_id)
+            saved_listener = _read_catalog(static_saved_listener)
+            return {**binding, "saved_listener": saved_listener}
 
         @app.get("/api/v2/integer/syslog/status")
         def syslog_status_read(response: Response, site_id: str, launch_id: str) -> dict:

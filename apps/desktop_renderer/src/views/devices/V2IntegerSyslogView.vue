@@ -3,9 +3,9 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import { ApiRequestError, apiErrorDetail } from '../../api/client'
 import {
-  getIntegerSyslogHistory, getIntegerSyslogHistoryScope, getIntegerSyslogReadback, getIntegerSyslogStatus,
+  getIntegerSyslogConfig, getIntegerSyslogHistory, getIntegerSyslogHistoryScope, getIntegerSyslogReadback, getIntegerSyslogStatus,
   reopenIntegerSyslog, stopIntegerSyslog,
-  type IntegerSyslogHistoryFact, type IntegerSyslogHistoryScope, type IntegerSyslogHistoryScopeDiscovery, type IntegerSyslogHistoryPage,
+  type IntegerSyslogConfig, type IntegerSyslogHistoryFact, type IntegerSyslogHistoryScope, type IntegerSyslogHistoryScopeDiscovery, type IntegerSyslogHistoryPage,
   type IntegerSyslogReadback, type IntegerSyslogStatus,
 } from '../../api/v2IntegerSyslog'
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
@@ -23,6 +23,9 @@ type Action = 'reopen' | 'stop' | ''
 const status = ref<IntegerSyslogStatus>()
 const statusState = ref<LoadState>('idle')
 const statusError = ref('')
+const savedConfig = ref<IntegerSyslogConfig>()
+const configState = ref<LoadState>('idle')
+const configError = ref('')
 const readback = ref<IntegerSyslogReadback>()
 const readbackState = ref<LoadState>('idle')
 const readbackError = ref('')
@@ -82,6 +85,10 @@ function protocolState(address: { host: string; port: number } | null): string {
 
 function savedAddressLabel(listener: IntegerSyslogStatus['saved_listener']): string {
   return listener.address.includes(':') ? `[${listener.address}]:${listener.port}` : `${listener.address}:${listener.port}`
+}
+
+function validateConfig(result: IntegerSyslogConfig): IntegerSyslogConfig {
+  return requireScope(result)
 }
 
 function lossLabel(loss: Record<string, number | string>): string {
@@ -164,6 +171,24 @@ async function loadReadback(controller: AbortController, generation: number, sit
   }
 }
 
+async function loadSavedConfig(controller: AbortController, generation: number, siteId: string, launchId: string): Promise<void> {
+  configState.value = 'loading'
+  configError.value = ''
+  try {
+    const result = validateConfig(await getIntegerSyslogConfig(siteId, launchId, controller.signal))
+    if (controller.signal.aborted || generation !== requestGeneration) return
+    savedConfig.value = result
+    configState.value = 'ready'
+  } catch (cause) {
+    if (controller.signal.aborted || generation !== requestGeneration) return
+    savedConfig.value = undefined
+    configState.value = isUnauthorized(cause) ? 'unauthorized' : 'failed'
+    configError.value = isUnauthorized(cause)
+      ? '当前桌面会话未授权 Static Catalog，未显示已保存配置。'
+      : errorMessage(cause)
+  }
+}
+
 async function load(): Promise<void> {
   requestController?.abort()
   const controller = new AbortController()
@@ -174,6 +199,9 @@ async function load(): Promise<void> {
   status.value = undefined
   statusError.value = ''
   statusState.value = 'loading'
+  savedConfig.value = undefined
+  configError.value = ''
+  configState.value = 'idle'
   readback.value = undefined
   readbackError.value = ''
   readbackState.value = 'idle'
@@ -185,6 +213,7 @@ async function load(): Promise<void> {
   historyState.value = historyAvailable.value ? 'idle' : 'unauthorized'
   historyHasMore.value = false
   historyCursor.value = null
+  void loadSavedConfig(controller, generation, siteId, launchId)
   let statusReady = false
   try {
     const result = requireScope(await getIntegerSyslogStatus(siteId, launchId, controller.signal))
@@ -289,18 +318,22 @@ onBeforeUnmount(() => {
 
     <p v-if="statusState === 'loading'" role="status">正在读取 Syslog 状态…</p>
     <p v-if="statusError" class="error" role="alert">{{ statusError }}</p>
+    <p v-if="configState === 'loading'" role="status">正在读取已保存 Static 配置…</p>
+    <p v-if="configError" class="error" role="alert">{{ configError }}</p>
+
+    <section v-if="savedConfig" class="saved-listener" aria-label="已保存 Static 监听配置" data-testid="integer-syslog-saved-listener">
+      <h2>已保存 Static 监听配置</h2>
+      <div class="status-line"><span>地址 / 单端口</span><strong>{{ savedAddressLabel(savedConfig.saved_listener) }}</strong></div>
+      <div class="status-line"><span>协议开关</span><strong>TCP {{ savedConfig.saved_listener.tcp_enabled ? '已启用' : '已禁用' }} · UDP {{ savedConfig.saved_listener.udp_enabled ? '已启用' : '已禁用' }}</strong></div>
+      <div class="status-line revision"><span>配置 revision</span><code>{{ savedConfig.saved_listener.revision }}</code></div>
+      <p class="muted">只读显示 Static Catalog。启动、停止和重开仍需 Host 单独批准的 Syslog 操作能力；本页面不写入监听配置。</p>
+    </section>
 
     <template v-if="status">
       <section class="status-card" aria-label="Syslog 状态">
         <div class="status-line"><span>总体状态</span><strong data-testid="integer-syslog-state">{{ statusLabel }}</strong></div>
         <div class="status-line"><span>协议状态</span><strong data-testid="integer-syslog-protocol-summary">{{ protocolSummary }}</strong></div>
         <div class="status-line"><span>丢失/容量证据</span><span>{{ lossLabel(status.loss) }}</span></div>
-        <section class="saved-listener" aria-label="已保存 Static 监听配置" data-testid="integer-syslog-saved-listener">
-          <h2>已保存 Static 监听配置</h2>
-          <div class="status-line"><span>地址 / 单端口</span><strong>{{ savedAddressLabel(status.saved_listener) }}</strong></div>
-          <div class="status-line"><span>协议开关</span><strong>TCP {{ status.saved_listener.tcp_enabled ? '已启用' : '已禁用' }} · UDP {{ status.saved_listener.udp_enabled ? '已启用' : '已禁用' }}</strong></div>
-          <div class="status-line revision"><span>配置 revision</span><code>{{ status.saved_listener.revision }}</code></div>
-        </section>
         <table class="protocols" data-testid="integer-syslog-protocols">
           <caption>监听协议实际状态</caption>
           <thead><tr><th>协议</th><th>已保存</th><th>实际状态</th><th>实际地址</th></tr></thead>
