@@ -52,16 +52,28 @@ def _read_catalog[T](operation: Callable[[], T]) -> T:
         raise HTTPException(503, "persistent V2 Catalog unavailable", headers=_NO_STORE) from exc
 
 
+def _syslog_address(value: object) -> dict[str, object] | None:
+    if value is None:
+        return None
+    if (
+        not isinstance(value, tuple) or len(value) != 2
+        or not isinstance(value[0], str) or type(value[1]) is not int
+        or not 0 < value[1] <= 65_535
+    ):
+        raise ValueError("invalid trusted Syslog listener address")
+    return {"host": value[0], "port": value[1]}
+
+
 @contextmanager
 def open_v2_persistent_catalog(
     enrollment: TrustedV2CatalogEnrollment, *, session_token: str, launch_id: str,
-    quick_ping_application_factory=None,
+    quick_ping_application_factory=None, syslog_application_factory=None,
 ) -> Iterator[FastAPI]:
     """The authenticated backend capability, scoped to the parent-owned lease.
 
-    Nothing is listened on or started by this factory. A future explicitly
-    enrolled local Electron child must own the lifetime and bind loopback;
-    there is intentionally no direct executable route or default switch here.
+    Nothing is listened on or started while opening this capability. Optional
+    Syslog controls operate only on a Host-injected approved application;
+    renderer requests cannot supply its settings, path, or approval.
     """
     if (
         not isinstance(session_token, str) or not 32 <= len(session_token) <= 256
@@ -73,6 +85,8 @@ def open_v2_persistent_catalog(
         app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
         app.add_middleware(DesktopSessionMiddleware, token=session_token)
         quick_ping_lock = Lock()
+        syslog_lock = Lock()
+        syslog_application = None
         binding = {
             "model": "netconsole-v2-integer", "site_id": encode_id(site.site_id),
             "schema_version": 1, "launch_id": launch_id,
@@ -94,6 +108,110 @@ def open_v2_persistent_catalog(
         # Shared with the private owned Desktop save action, never bound to a
         # renderer-supplied path or separate storage scope.
         app.state.capture_static_snapshot = lambda: export_static_catalog(site, site_id=site.site_id)
+
+        def syslog_application_for(response: Response, site_id: str, requested_launch_id: str):
+            nonlocal syslog_application
+            scope(site_id, response)
+            if requested_launch_id != binding["launch_id"]:
+                raise HTTPException(409, "persistent V2 launch scope changed", headers=_NO_STORE)
+            if syslog_application_factory is None:
+                raise HTTPException(403, "operator Syslog approval required", headers=_NO_STORE)
+            with syslog_lock:
+                if syslog_application is None:
+                    try:
+                        syslog_application = syslog_application_factory()
+                    except PermissionError:
+                        raise HTTPException(403, "operator Syslog approval required", headers=_NO_STORE) from None
+                    except (OSError, RuntimeError, TypeError, ValueError):
+                        raise HTTPException(503, "integer Syslog host application unavailable", headers=_NO_STORE) from None
+                if not all(
+                    callable(getattr(syslog_application, name, None))
+                    for name in ("readback", "stop", "reopen")
+                ):
+                    raise HTTPException(503, "invalid trusted Syslog host application", headers=_NO_STORE)
+                return syslog_application
+
+        def syslog_status(application) -> dict[str, object]:
+            state = getattr(application, "state", None)
+            state = getattr(state, "value", state)
+            loss = getattr(application, "loss_snapshot", None)
+            if not isinstance(state, str) or not isinstance(loss, dict):
+                raise ValueError("invalid trusted Syslog status")
+            return {
+                **binding,
+                "state": state,
+                "address": _syslog_address(getattr(application, "address", None)),
+                "tcp_address": _syslog_address(getattr(application, "tcp_address", None)),
+                "udp_address": _syslog_address(getattr(application, "udp_address", None)),
+                "loss": dict(loss),
+            }
+
+        def syslog_readback(application) -> list[dict[str, object]]:
+            facts = application.readback()
+            if not isinstance(facts, tuple) or any(not isinstance(item, dict) for item in facts):
+                raise ValueError("invalid trusted Syslog readback")
+            return [dict(item) for item in facts]
+
+        @app.get("/api/v2/integer/syslog/status")
+        def syslog_status_read(response: Response, site_id: str, launch_id: str) -> dict:
+            application = syslog_application_for(response, site_id, launch_id)
+            with syslog_lock:
+                try:
+                    payload = syslog_status(application)
+                except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
+                    raise HTTPException(503, "integer Syslog status unavailable", headers=_NO_STORE) from None
+            response.headers.update(_NO_STORE)
+            return payload
+
+        @app.get("/api/v2/integer/syslog/facts")
+        def syslog_facts(response: Response, site_id: str, launch_id: str) -> dict:
+            application = syslog_application_for(response, site_id, launch_id)
+            with syslog_lock:
+                try:
+                    facts = syslog_readback(application)
+                except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
+                    raise HTTPException(503, "integer Syslog Facts unavailable", headers=_NO_STORE) from None
+            response.headers.update(_NO_STORE)
+            return {**binding, "facts": facts, "count": len(facts)}
+
+        @app.get("/api/v2/integer/syslog/readback")
+        def syslog_readback_route(response: Response, site_id: str, launch_id: str) -> dict:
+            application = syslog_application_for(response, site_id, launch_id)
+            with syslog_lock:
+                try:
+                    readback = syslog_readback(application)
+                except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
+                    raise HTTPException(503, "integer Syslog readback unavailable", headers=_NO_STORE) from None
+            response.headers.update(_NO_STORE)
+            return {**binding, "readback": readback, "count": len(readback)}
+
+        @app.post("/api/v2/integer/syslog/stop")
+        def syslog_stop(response: Response, site_id: str, launch_id: str) -> dict:
+            application = syslog_application_for(response, site_id, launch_id)
+            with syslog_lock:
+                try:
+                    if application.stop() is not True:
+                        raise RuntimeError("Syslog drain is not confirmed")
+                    payload = syslog_status(application)
+                except HTTPException:
+                    raise
+                except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
+                    raise HTTPException(503, "integer Syslog drain not confirmed", headers=_NO_STORE) from None
+            response.headers.update(_NO_STORE)
+            return payload
+
+        @app.post("/api/v2/integer/syslog/reopen")
+        def syslog_reopen(response: Response, site_id: str, launch_id: str) -> dict:
+            application = syslog_application_for(response, site_id, launch_id)
+            with syslog_lock:
+                try:
+                    address = application.reopen()
+                    _syslog_address(address)
+                    payload = syslog_status(application)
+                except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
+                    raise HTTPException(503, "integer Syslog reopen failed", headers=_NO_STORE) from None
+            response.headers.update(_NO_STORE)
+            return {**payload, "reopened": True}
 
         @app.post("/api/v2/integer/quick-ping/start")
         def start_quick_ping(response: Response, site_id: str, launch_id: str) -> dict:

@@ -178,6 +178,73 @@ def test_quick_ping_host_factory_rejects_unapproved_input():
         TrustedQuickPingApplicationFactory(object())
 
 
+def test_syslog_product_readback_requires_host_factory_and_keeps_lifecycle_host_owned(enrolled):
+    _, issue = enrolled
+    enrollment = issue()
+    params = {"site_id": str(_SITE), "launch_id": _LAUNCH}
+    paths = ("status", "facts", "readback", "stop", "reopen")
+    with _open(enrollment) as app, TestClient(app) as client:
+        for path in paths:
+            response = client.post(f"/api/v2/integer/syslog/{path}", params=params, headers=_HEADERS) \
+                if path in {"stop", "reopen"} else client.get(
+                    f"/api/v2/integer/syslog/{path}", params=params, headers=_HEADERS,
+                )
+            assert response.status_code == 403
+
+    calls = []
+
+    class ApprovedSyslog:
+        state = SimpleNamespace(value="READY")
+        address = tcp_address = udp_address = None
+        loss_snapshot = {"capacity_rejections": 0}
+
+        def readback(self):
+            calls.append("readback")
+            return ({"sequence": 1, "transport": "UDP"},)
+
+        def stop(self):
+            calls.append("stop")
+            self.state = SimpleNamespace(value="STOPPED")
+            return True
+
+        def reopen(self):
+            calls.append("reopen")
+            self.state = SimpleNamespace(value="RUNNING")
+            self.address = self.tcp_address = self.udp_address = ("0.0.0.0", 514)
+            return self.address
+
+    application = ApprovedSyslog()
+
+    def factory(*args):
+        assert not args
+        calls.append("factory")
+        return application
+
+    with _open(enrollment, syslog_application_factory=factory) as app, TestClient(app) as client:
+        assert client.get(
+            "/api/v2/integer/syslog/status", params={**params, "bind": "renderer", "path": "bad"},
+            headers=_HEADERS,
+        ).json()["state"] == "READY"
+        assert client.get("/api/v2/integer/syslog/facts", params=params, headers=_HEADERS).json()["facts"] == [
+            {"sequence": 1, "transport": "UDP"},
+        ]
+        assert client.get("/api/v2/integer/syslog/readback", params=params, headers=_HEADERS).json()["count"] == 1
+        assert client.post("/api/v2/integer/syslog/stop", params=params, headers=_HEADERS).json()["state"] == "STOPPED"
+        reopened = client.post(
+            "/api/v2/integer/syslog/reopen", params={**params, "config": "renderer", "approval": "bad"},
+            headers=_HEADERS,
+        )
+        assert reopened.json()["reopened"] is True and reopened.json()["state"] == "RUNNING"
+        assert calls == ["factory", "readback", "readback", "stop", "reopen"]
+
+
+def test_syslog_host_factory_rejects_unapproved_input():
+    from netconsole.backend.v2_persistent_syslog_control import TrustedSyslogApplicationFactory
+
+    with pytest.raises(PermissionError, match="approval"):
+        TrustedSyslogApplicationFactory(object())
+
+
 @pytest.mark.parametrize("changes", [
     {"state": "INCOMPLETE"}, {"site_id": "7001"}, {"site_schema": 99},
     {"root_volume_id": "a" * 16}, {"root_file_id": "a" * 32}, {"extra": True},
