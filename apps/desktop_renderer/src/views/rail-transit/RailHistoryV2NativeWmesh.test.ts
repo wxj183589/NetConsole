@@ -1,0 +1,73 @@
+// @vitest-environment happy-dom
+import { flushPromises, shallowMount } from '@vue/test-utils'
+import { afterEach, expect, it, vi } from 'vitest'
+import { apiRequest } from '../../api/client'
+import { clearSiteContext, setActiveSiteContext, setSiteContextMode } from '../../stores/siteContext'
+import RailHistoryV2View from './RailHistoryV2View.vue'
+import GroundArchiveWmeshSwitches from './GroundArchiveWmeshSwitches.vue'
+
+const binding = { siteId: '41', launchId: 'a'.repeat(32) }
+const runtime = vi.hoisted(() => ({ binding: undefined as { siteId: string; launchId: string } | undefined }))
+vi.mock('../../platform/runtime', async original => ({
+  ...await original<typeof import('../../platform/runtime')>(), getRuntimeConfig: () => ({ integerPersistentReadOnly: runtime.binding, hostType: runtime.binding ? 'electron' : 'browser' }),
+  getPlatformRuntimeStatus: () => ({ state: 'ready' }), onPlatformRuntimeStatusChanged: () => () => undefined,
+}))
+vi.mock('../../api/client', async original => ({ ...await original<typeof import('../../api/client')>(), apiRequest: vi.fn(), getHealth: vi.fn() }))
+const api = vi.mocked(apiRequest)
+const slots = { template: '<div><slot/></div>' }
+afterEach(() => { runtime.binding = undefined; setSiteContextMode('legacy'); clearSiteContext(); vi.resetAllMocks() })
+
+it('connects existing mature archive evidence inside the original product workspace with no legacy API calls', async () => {
+  runtime.binding = binding
+  setSiteContextMode('v2-product')
+  setActiveSiteContext({ site_id: '41', revision: binding.launchId, display_name: 'isolated' })
+  api.mockResolvedValue({ site_id: 41, launch_id: binding.launchId, items: [{ device_id: 2, name: 'MR-A', kind: 'mr', retired: false, org_id: null }], next_cursor: null, has_more: false })
+  const wrapper = shallowMount(RailHistoryV2View, { global: { stubs: { ElTabs: slots, ElTabPane: slots, V2QueryToolbar: false, GroundArchiveWmeshSwitches: false } } })
+  try {
+    await flushPromises()
+    expect(wrapper.findComponent(GroundArchiveWmeshSwitches).props('nativeScope')).toEqual(binding)
+    expect(api).toHaveBeenCalledTimes(1)
+    expect(api.mock.calls[0]?.[0]).toMatch(/^\/api\/v2\/integer\/catalog\/devices\?/)
+    setActiveSiteContext({ site_id: '42', revision: 'c'.repeat(32), display_name: 'other' })
+    await flushPromises()
+    expect(wrapper.findComponent(GroundArchiveWmeshSwitches).props('nativeScope')).toBeUndefined()
+    expect(api).toHaveBeenCalledTimes(1)
+  } finally { wrapper.unmount() }
+})
+
+it('uses the selected backup management address and reads an approved native Syslog segment through the original evidence panel', async () => {
+  runtime.binding = binding; setSiteContextMode('v2-product')
+  setActiveSiteContext({ site_id: '41', revision: binding.launchId })
+  const token = { site_id: 41, launch_id: binding.launchId }
+  const scope = { ...token, capture_launch_id: 'b'.repeat(32), run_id: 5, session_id: 6, raw_stream_id: 7, segment_id: 8 }
+  const device = { device_id: 21, name: 'MR-A', kind: 'mr', org_id: null, retired: false }
+  const address = { address_id: 23, role: 'BACKUP', address: '192.0.2.2' }
+  const receiveTime = String(BigInt(Date.parse('2026-12-22T00:00:10Z')) * 1_000_000n)
+  const fact = { sequence: 1, received_ns: receiveTime, transport: 'TCP', source_ip: address.address, source_port: 514,
+    device_id: 21, address_id: 23, mapping_state: 'MAPPED', parse_state: 'OK', format: 'RFC3164', priority: 13,
+    message: 'original switch', reported_time_text: 'Dec 21 22:30:01', device_time_with_offset: null,
+    radio_event: { family: 'WMESH', event_type: 'MESH_ACTIVELINK_SWITCH', state: 'PARTIAL' } }
+  api.mockImplementation(async path => {
+    expect(path).toMatch(/^\/api\/v2\/integer\//)
+    if (path.startsWith('/api/v2/integer/catalog/devices?')) return { ...token, items: [device], has_more: false, next_cursor: null }
+    if (path.startsWith('/api/v2/integer/catalog/devices/21?')) return { ...token, device, controller_id: null, addresses: { items: [address], has_more: false, next_cursor: null }, ports: { items: [], has_more: false, next_cursor: null } }
+    if (path.startsWith('/api/v2/integer/syslog/history/scope?')) return scope
+    expect(path).toMatch(/\/api\/v2\/integer\/syslog\/history\?/)
+    expect(new URL(path, 'http://localhost').searchParams.get('segment_id')).toBe('8')
+    return { ...scope, items: [fact, { ...fact, sequence: 2, address_id: 24, source_ip: '192.0.2.1' }], has_more: false, next_cursor: null }
+  })
+  const wrapper = shallowMount(GroundArchiveWmeshSwitches, { props: { nativeMode: true, nativeScope: binding, siteId: '41', mrId: '', startTime: '2026-12-22T00:00:00Z', endTime: '2026-12-22T00:01:00Z' } })
+  try {
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { nativeDevice: string; nativeAddress: string; readNativeSwitches: () => Promise<void> }
+    vm.nativeDevice = '21'; await flushPromises(); vm.nativeAddress = '23'; await flushPromises()
+    await vm.readNativeSwitches(); await flushPromises()
+    expect(wrapper.findAll('details')).toHaveLength(1)
+    expect(wrapper.get('details').text()).toContain('备用管理地址 192.0.2.2')
+    expect(wrapper.get('details').text()).toContain('Dec 21 22:30:01')
+    expect(wrapper.get('details').text()).toContain('original switch')
+    expect(wrapper.get('details').text()).not.toContain('192.0.2.1')
+    await wrapper.setProps({ nativeScope: undefined }); await flushPromises()
+    expect(wrapper.find('details').exists()).toBe(false)
+  } finally { wrapper.unmount() }
+})
