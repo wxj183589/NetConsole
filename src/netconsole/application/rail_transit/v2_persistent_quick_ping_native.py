@@ -92,6 +92,12 @@ def _pin_tools(stack: ExitStack) -> Path:
     return paths.fping_path
 
 
+def verify_bundled_quick_ping_tools() -> None:
+    """Read-only operator preflight; execution must re-pin independently."""
+    with ExitStack() as tools:
+        _pin_tools(tools)
+
+
 class _FiniteNativeChild:
     def __init__(self, process, tools: ExitStack, deadline: float, budget_lease):
         self._process, self._tools, self._deadline = process, tools, deadline
