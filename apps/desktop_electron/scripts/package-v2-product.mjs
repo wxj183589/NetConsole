@@ -489,7 +489,7 @@ export async function packageV2Product(args = process.argv.slice(2)) {
   }
 
   const productApp = defaultProductApp
-  const backendRoot = resolve(projectRoot, 'dist', 'package-resources', 'backend')
+  const backendRoot = resolve(appRoot, 'dist', 'package-resources', 'backend')
   let unpackedRoot
   if (options.preparedDir) {
     const expectedMetadata = createPreparedBundleMetadata(productApp, backendRoot)
