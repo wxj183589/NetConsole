@@ -3,7 +3,9 @@
 from contextlib import ExitStack
 from io import BytesIO
 from pathlib import Path
+import shutil
 from time import monotonic
+from types import SimpleNamespace
 
 import pytest
 
@@ -74,6 +76,112 @@ def test_pinned_one_shot_uses_count_and_preserves_every_combined_record(monkeypa
     assert owner.finish() == 0 and not child.stopped and child.waits
     assert not registry and released == [True] and child.stdout.closed
     assert budget.snapshot().active == 0
+
+
+@pytest.fixture
+def frozen_tools(tmp_path, monkeypatch):
+    backend = tmp_path / "resources" / "backend"
+    internal = backend / "_internal"
+    internal.mkdir(parents=True)
+    exe = backend / "NetConsoleBackend.exe"
+    exe.touch()
+    tools = backend / "tools" / "windows-x64" / "fping"
+    tools.mkdir(parents=True)
+    for name in native._PINNED_FILES:
+        shutil.copyfile(native._TOOL_DIR / name, tools / name)
+    runtime = SimpleNamespace(platform="win32", frozen=True, executable=str(exe), _MEIPASS=str(internal))
+    monkeypatch.setattr(native, "sys", runtime)
+    monkeypatch.chdir(tmp_path)
+    # A valid source bundle is still accessible and on PATH. Neither this nor
+    # CWD or external settings may become a replacement installed tool.
+    monkeypatch.setenv("PATH", str(native._TOOL_DIR))
+    opened = []
+
+    class Reader:
+        @staticmethod
+        def open_checked(path, stack, *, directory, snapshot_reader):
+            assert path.parent == tools and directory is False and snapshot_reader is True
+            opened.append(path)
+            stack.callback(opened.remove, path)
+            return path, object()
+
+        @staticmethod
+        def snapshot_length(path, limit):
+            size = path.stat().st_size
+            assert size <= limit
+            return size
+
+        @staticmethod
+        def snapshot_chunks(path, length):
+            assert path in opened
+            data = path.read_bytes()
+            assert len(data) == length
+            yield data
+
+    monkeypatch.setattr(native, "_Win32", Reader)
+    return runtime, backend, tools, opened
+
+
+def test_source_runtime_uses_only_source_bundle(monkeypatch):
+    monkeypatch.setattr(native, "sys", SimpleNamespace(platform="win32", executable="python.exe"))
+    assert native._tool_directory() == native._TOOL_DIR
+
+
+def test_frozen_product_pins_exact_installed_tool_pair_through_child_exit(frozen_tools, monkeypatch, registry):
+    _, _, tools, opened = frozen_tools
+    child = _Child(b"opaque synthetic record\n")
+    budget = ProcessBudget(limit=1)
+    monkeypatch.setattr(native, "default_process_budget", lambda: budget)
+
+    def popen(command, **kwargs):
+        assert opened == [tools / "fping.exe", tools / "cygwin1.dll"]
+        assert command == [str(tools / "fping.exe"), "-J", "-b", "64", "-c", "3", "-p", "100", "-t", "100", "127.0.0.1"]
+        assert kwargs["cwd"] == tools and not kwargs.get("shell", False)
+        return child
+
+    monkeypatch.setattr(native.subprocess, "Popen", popen)
+    owner = native._spawn_desktop("127.0.0.1", 4, 5.0)
+    assert [record[0] for record in owner.records()] == [b"opaque synthetic record\n"]
+    assert len(opened) == 2 and child.poll() is None
+    assert owner.finish() == 0
+    assert not opened and not registry and budget.snapshot().active == 0
+
+
+@pytest.mark.parametrize("failure", ["wrong-meipass", "wrong-executable", "wrong-layout", "missing-dll",
+                                     "changed-exe", "changed-dll"])
+def test_frozen_tool_failure_is_prelaunch_and_never_falls_back(frozen_tools, monkeypatch, failure):
+    runtime, backend, tools, opened = frozen_tools
+    if failure == "wrong-meipass":
+        runtime._MEIPASS = str(backend)
+    elif failure == "wrong-executable":
+        other = backend / "other.exe"
+        other.touch()
+        runtime.executable = str(other)
+    elif failure == "wrong-layout":
+        # A source-shaped nested resources directory was the old incorrect
+        # frozen lookup. A fully valid copy there is still not the bundle.
+        nested = backend / "resources" / "tools" / "windows-x64" / "fping"
+        nested.mkdir(parents=True)
+        for name in native._PINNED_FILES:
+            shutil.copyfile(tools / name, nested / name)
+            (tools / name).unlink()
+    elif failure == "missing-dll":
+        (tools / "cygwin1.dll").unlink()
+    else:
+        (tools / ("fping.exe" if failure == "changed-exe" else "cygwin1.dll")).write_bytes(b"wrong bundle")
+
+    budget = ProcessBudget(limit=1)
+    monkeypatch.setattr(native, "default_process_budget", lambda: budget)
+    monkeypatch.setattr(native.subprocess, "Popen", lambda *_a, **_kw: pytest.fail("untrusted tool executed"))
+    with pytest.raises(native._ProvenQuickPingPrelaunchRejection) as rejected:
+        native._spawn_desktop("127.0.0.1", 4, 5.0)
+    if failure.startswith("changed"):
+        assert "resource digest mismatch" in str(rejected.value.__cause__)
+    elif failure in {"wrong-meipass", "wrong-executable"}:
+        assert "frozen backend layout" in str(rejected.value.__cause__)
+    else:
+        assert isinstance(rejected.value.__cause__, FileNotFoundError)
+    assert not opened and budget.snapshot().active == 0
 
 
 def test_native_child_rejects_when_global_process_budget_is_full(monkeypatch):
