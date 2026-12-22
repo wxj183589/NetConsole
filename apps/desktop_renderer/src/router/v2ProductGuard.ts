@@ -2,7 +2,7 @@ import type { RouteLocationNormalized, RouteLocationRaw } from 'vue-router'
 
 import { getRuntimeConfig } from '../platform/runtime'
 
-const V2_PRODUCT_ROUTES = new Set(['device-management', 'v2-product-unavailable'])
+const V2_PRODUCT_ROUTES = new Set(['device-management', 'tasks', 'system-settings', 'v2-product-unavailable'])
 
 export function isV2ProductMode(): boolean {
   const runtime = getRuntimeConfig()
@@ -23,7 +23,7 @@ export function enforceV2ProductRoute(
   }
   if (String(to.name) === 'ground-unattended') {
     const tab = typeof to.query.tab === 'string' ? to.query.tab : ''
-    if (tab === 'quick-ping') return undefined
+    if (['quick-ping', 'heartbeat', 'syslog'].includes(tab)) return undefined
     if (!tab) {
       return {
         name: 'ground-unattended',

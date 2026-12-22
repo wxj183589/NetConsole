@@ -33,6 +33,7 @@ vi.mock('../features', () => ({
 vi.mock('../navigation/registry', () => ({
   findNavigation: () => undefined,
   visibleNavigation: () => [],
+  visibleV2ProductNavigation: () => [],
 }))
 vi.mock('../platform/buildIdentity', () => ({ visibleVersionIdentity: () => '1.6.0-dev.0' }))
 vi.mock('../platform/runtime', () => ({

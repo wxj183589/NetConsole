@@ -67,6 +67,22 @@ vi.mock('../V2ProductUnavailableView.vue', () => ({
 }))
 vi.mock('../../components/ground-unattended/QuickPingChart.vue', () => ({ default: { template: '<div />' } }))
 vi.mock('./GroundExecutionModes.vue', () => ({ default: { template: '<div data-testid="execution" />' } }))
+vi.mock('../devices/V2IntegerHeartbeatView.vue', () => ({
+  __esModule: true,
+  default: defineComponent({
+    name: 'MatureIntegerHeartbeat',
+    props: { siteId: { type: String, required: true }, launchId: { type: String, required: true } },
+    template: '<div data-testid="v2-heartbeat" />',
+  }),
+}))
+vi.mock('../devices/V2IntegerSyslogView.vue', () => ({
+  __esModule: true,
+  default: defineComponent({
+    name: 'MatureIntegerSyslog',
+    props: { expectedSiteId: { type: String, required: true }, expectedLaunchId: { type: String, required: true } },
+    template: '<div data-testid="v2-syslog" />',
+  }),
+}))
 vi.mock('./GroundUnattendedView.vue', () => ({
   __esModule: true,
   __isTeleport: false,
@@ -143,12 +159,26 @@ describe('GroundUnattendedEntry V2 product integration', () => {
   })
 
   it('does not mount the legacy parent for an unsupported V2 tab', async () => {
-    const wrapper = mount(GroundUnattendedEntry, { props: { initialTab: 'syslog' } })
+    const wrapper = mount(GroundUnattendedEntry, { props: { initialTab: 'history' } })
     await vi.waitFor(() => expect(wrapper.find('[data-testid="v2-unavailable"]').exists()).toBe(true))
 
     expect(wrapper.find('[data-testid="legacy-ground"]').exists()).toBe(false)
     expect(mocks.legacyList).not.toHaveBeenCalled()
     expect(mocks.legacyGet).not.toHaveBeenCalled()
     wrapper.unmount()
+  })
+
+  it('mounts R2 Heartbeat and Syslog only with the trusted product scope', async () => {
+    const heartbeat = mount(GroundUnattendedEntry, { props: { initialTab: 'heartbeat' } })
+    await vi.waitFor(() => expect(heartbeat.find('[data-testid="v2-heartbeat"]').exists()).toBe(true))
+    expect(heartbeat.findComponent({ name: 'MatureIntegerHeartbeat' }).props()).toMatchObject(scope)
+    heartbeat.unmount()
+
+    const syslog = mount(GroundUnattendedEntry, { props: { initialTab: 'syslog' } })
+    await vi.waitFor(() => expect(syslog.find('[data-testid="v2-syslog"]').exists()).toBe(true))
+    expect(syslog.findComponent({ name: 'MatureIntegerSyslog' }).props()).toMatchObject({
+      expectedSiteId: scope.siteId, expectedLaunchId: scope.launchId,
+    })
+    syslog.unmount()
   })
 })

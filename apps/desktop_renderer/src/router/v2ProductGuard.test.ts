@@ -7,6 +7,8 @@ const route = (name: string, title = '设备档案') => ({ name, meta: { title }
 describe('V2 product route guard', () => {
   it('keeps the native integer product route and blocks unsupported mature pages', () => {
     expect(enforceV2ProductRoute(route('device-management'), true)).toBeUndefined()
+    expect(enforceV2ProductRoute(route('tasks'), true)).toBeUndefined()
+    expect(enforceV2ProductRoute(route('system-settings'), true)).toBeUndefined()
     expect(enforceV2ProductRoute(route('device-archives'), true)).toEqual({
       name: 'v2-product-unavailable', query: { feature: '设备档案' },
     })
@@ -36,13 +38,19 @@ describe('V2 product route guard', () => {
     expect(enforceV2ProductRoute({
       name: 'ground-unattended', query: { tab: 'quick-ping' }, meta: {}, hash: '',
     } as never, true)).toBeUndefined()
+    expect(enforceV2ProductRoute({
+      name: 'ground-unattended', query: { tab: 'heartbeat' }, meta: {}, hash: '',
+    } as never, true)).toBeUndefined()
+    expect(enforceV2ProductRoute({
+      name: 'ground-unattended', query: { tab: 'syslog' }, meta: {}, hash: '',
+    } as never, true)).toBeUndefined()
   })
 
   it('fails closed for unsupported V2 ground tabs', () => {
     expect(enforceV2ProductRoute({
-      name: 'ground-unattended', query: { tab: 'syslog' }, meta: { title: '地面无人值守' }, hash: '',
+      name: 'ground-unattended', query: { tab: 'history' }, meta: { title: '地面无人值守' }, hash: '',
     } as never, true)).toEqual({
-      name: 'v2-product-unavailable', query: { feature: '地面无人值守 / syslog' }, hash: '',
+      name: 'v2-product-unavailable', query: { feature: '地面无人值守 / history' }, hash: '',
     })
   })
 })

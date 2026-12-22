@@ -13,6 +13,7 @@ import { isFeatureVisible, loadRendererFeatures } from '../features'
 import {
   findNavigation,
   visibleNavigation,
+  visibleV2ProductNavigation,
   type NavigationItem,
 } from '../navigation/registry'
 import DesktopRuntimeStatus from '../components/DesktopRuntimeStatus.vue'
@@ -59,7 +60,7 @@ let removeRuntimeStatusListener: (() => void) | undefined
 let backendHealthGeneration = 0
 let backendHealthController: AbortController | undefined
 
-const navigationItems = computed(() => visibleNavigation(v2Product ? () => true : isFeatureVisible))
+const navigationItems = computed(() => v2Product ? visibleV2ProductNavigation() : visibleNavigation(isFeatureVisible))
 const activeNavigation = computed(() => findNavigation(String(route.meta.navigationId || 'dashboard')))
 const activeMenu = computed(() => activeNavigation.value?.route_path || '/')
 const activeModule = computed(() => navigationItems.value.find(entry =>

@@ -125,3 +125,21 @@ export function visibleNavigation(
     })
     .sort((left, right) => left.order - right.order)
 }
+
+const V2_PRODUCT_NAVIGATION_IDS = new Set([
+  'device-records', 'devices', 'rail', 'rail.ground-unattended',
+  'device-tasks', 'tasks', 'maintenance', 'settings',
+])
+
+function keepV2ProductNavigation(item: NavigationItem): NavigationItem | undefined {
+  if (!V2_PRODUCT_NAVIGATION_IDS.has(item.navigation_id)) return undefined
+  const children = item.children.map(keepV2ProductNavigation).filter((entry): entry is NavigationItem => Boolean(entry))
+  if (!children.length && !item.route_name) return undefined
+  return { ...item, children }
+}
+
+export function visibleV2ProductNavigation(): NavigationItem[] {
+  return visibleNavigation(() => true)
+    .map(keepV2ProductNavigation)
+    .filter((entry): entry is NavigationItem => Boolean(entry))
+}

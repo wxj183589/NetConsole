@@ -54,10 +54,10 @@ describe('V2 product route integration', () => {
     expect(router.currentRoute.value.query).toEqual({ tab: 'quick-ping' })
 
     await router.push('/rail-transit/ground-unattended?tab=syslog')
-    expect(router.currentRoute.value.name).toBe('v2-product-unavailable')
+    expect(router.currentRoute.value.name).toBe('ground-unattended')
 
     await router.push('/tasks')
-    expect(router.currentRoute.value.name).toBe('v2-product-unavailable')
+    expect(router.currentRoute.value.name).toBe('tasks')
     expect(mocks.enforceRouteFeature).not.toHaveBeenCalled()
   })
 

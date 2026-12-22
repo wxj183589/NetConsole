@@ -8,6 +8,7 @@ import {
   normalizeNavigationItem,
   NAVIGATION_SCHEMA_VERSION,
   visibleNavigation,
+  visibleV2ProductNavigation,
   type NavigationItem,
 } from './registry'
 
@@ -123,6 +124,16 @@ describe('Web navigation registry', () => {
     expect(entry).toMatchObject({ route_path: '/console', feature_id: 'module.console' })
     expect(visibleNavigation((id) => id !== 'module.console').some((item) => item.navigation_id === entry?.navigation_id)).toBe(false)
     expect(visibleNavigation(() => true).some((item) => item.navigation_id === entry?.navigation_id)).toBe(true)
+  })
+
+  it('keeps only the delivered V2 product workspaces in the product navigation', () => {
+    const previous = window.netconsoleDesktop
+    Object.defineProperty(window, 'netconsoleDesktop', { configurable: true, value: {} })
+    expect(flattenNavigation(visibleV2ProductNavigation()).map(item => item.navigation_id)).toEqual([
+      'device-records', 'devices', 'rail', 'rail.ground-unattended', 'device-tasks', 'tasks', 'maintenance', 'settings',
+    ])
+    if (previous === undefined) Reflect.deleteProperty(window, 'netconsoleDesktop')
+    else Object.defineProperty(window, 'netconsoleDesktop', { configurable: true, value: previous })
   })
 
   it('hides a group when none of its children are visible', () => {
