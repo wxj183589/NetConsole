@@ -35,7 +35,6 @@ _MANIFEST_KEYS = {
 }
 _STORES = {f"{domain}.sqlite3" for domain in _DOMAINS}
 _REQUIRED_ROOT = _STORES | set(_DATA_LAYERS) | {"ready"}
-_OPTIONAL_ROOT = {".netconsole-v2-site-ready", ".netconsole-v2-collector.guard"}
 _RESERVED = {
     "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$",
     *(f"{prefix}{number}" for prefix in ("COM", "LPT") for number in "123456789¹²³"),
@@ -161,7 +160,7 @@ def _manifest_entries(items: object) -> tuple[_Entry, ...]:
             raise ValueError("invalid site copy manifest file size, digest, or kind")
 
     top = {parts[0] for parts in entries if len(parts) == 1}
-    if not _REQUIRED_ROOT <= top <= _REQUIRED_ROOT | _OPTIONAL_ROOT:
+    if top != _REQUIRED_ROOT:
         raise ValueError("site copy manifest does not contain exactly the expected foundation")
     for parts, entry in entries.items():
         if len(parts) == 1 and entry.is_directory != (parts[0] in _DATA_LAYERS):
@@ -208,6 +207,43 @@ def _file_fingerprint(root: HeldPrivateWindowsDirectory, handle: int, limit: int
     return length, digest.hexdigest(), header
 
 
+def _verify_copied_payload(
+    root: HeldPrivateWindowsDirectory, entries: tuple[_Entry, ...], site_id: int,
+) -> _ReadOnlySite:
+    children: dict[tuple[str, ...], set[str]] = {(): set()}
+    for entry in entries:
+        children.setdefault(entry.parts[:-1], set()).add(entry.parts[-1])
+        if entry.is_directory:
+            children.setdefault(entry.parts, set())
+
+    directory = root.canonical_root
+    _check_children(directory, (), children[()])
+    for entry in entries:
+        handle, _ = _pin_entry(root, entry.parts, directory=entry.is_directory)
+        if entry.is_directory:
+            _check_children(directory, entry.parts, children[entry.parts])
+            continue
+
+        assert entry.length is not None and entry.digest is not None
+        length, digest, header = _file_fingerprint(root, handle, entry.length)
+        if length != entry.length:
+            raise ValueError("copied site file size differs from the stopped-source manifest")
+        if not compare_digest(digest, entry.digest):
+            raise ValueError("copied site file digest differs from the stopped-source manifest")
+        if len(entry.parts) == 1 and entry.parts[0] in _STORES:
+            _rollback_header(header)
+
+    closed = Event()
+    root.held.callback(closed.set)
+    site = _ReadOnlySite(directory, site_id, closed)
+    for domain in _DOMAINS:
+        with closing(site._open(domain)):
+            pass
+    for parts in children:
+        _check_children(directory, parts, children[parts])
+    return site
+
+
 @contextmanager
 def open_verified_stopped_site_copy(
     enrollment: TrustedStoppedSiteCopyEnrollment, manifest: bytes,
@@ -216,42 +252,10 @@ def open_verified_stopped_site_copy(
     if type(enrollment) is not TrustedStoppedSiteCopyEnrollment:
         raise ValueError("trusted stopped-site copy enrollment is required")
     entries = _manifest(enrollment, manifest)
-    children: dict[tuple[str, ...], set[str]] = {(): set()}
-    for entry in entries:
-        children.setdefault(entry.parts[:-1], set()).add(entry.parts[-1])
-        if entry.is_directory:
-            children.setdefault(entry.parts, set())
-
     with pin_persistent_windows_root(enrollment.directory) as root:
         if (root.volume_id, root.file_id) != (enrollment.destination_volume_id, enrollment.destination_file_id):
             raise ValueError("copied site differs from the approved native directory")
-        directory = root.canonical_root
-
-        _check_children(directory, (), children[()])
-        for entry in entries:
-            handle, _ = _pin_entry(root, entry.parts, directory=entry.is_directory)
-            if entry.is_directory:
-                _check_children(directory, entry.parts, children[entry.parts])
-                continue
-
-            assert entry.length is not None and entry.digest is not None
-            length, digest, header = _file_fingerprint(root, handle, entry.length)
-            if length != entry.length:
-                raise ValueError("copied site file size differs from the stopped-source manifest")
-            if not compare_digest(digest, entry.digest):
-                raise ValueError("copied site file digest differs from the stopped-source manifest")
-            if len(entry.parts) == 1 and entry.parts[0] in _STORES:
-                _rollback_header(header)
-
-        closed = Event()
-        root.held.callback(closed.set)
-        site = _ReadOnlySite(directory, enrollment.site_id, closed)
-        for domain in _DOMAINS:
-            with closing(site._open(domain)):
-                pass
-        for parts in children:
-            _check_children(directory, parts, children[parts])
-        yield site
+        yield _verify_copied_payload(root, entries, enrollment.site_id)
 
 
 __all__ = ["TrustedStoppedSiteCopyEnrollment", "open_verified_stopped_site_copy"]

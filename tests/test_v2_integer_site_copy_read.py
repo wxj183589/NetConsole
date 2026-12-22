@@ -9,10 +9,12 @@ from types import SimpleNamespace
 
 import pytest
 
+from netconsole.application.rail_transit import v2_stopped_site_copy as copy_product
 from netconsole.repositories import v2_integer_foundation as foundation
 from netconsole.repositories import v2_integer_site_copy_read as copy_read
 from netconsole.repositories import v2_integer_site_copy_source as copy_source
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
+from netconsole.storage.v2_persistent_bootstrap import HeldPrivateWindowsDirectory
 
 _SITE_ID = (1 << 53) + 100
 _DESTINATION_VOLUME = "00000000000000ab"
@@ -265,7 +267,7 @@ def test_held_source_plan_round_trips_to_the_formal_read_only_copy_reader(stoppe
         assert native.opened[0] == source.directory / copy_source._GUARD
         assert plan.manifest_sha256 == sha256(plan.manifest).hexdigest()
         assert plan.total_payload_bytes == sum(row.get("bytes", 0) for row in before)
-        shutil.copytree(plan.directory, destination)
+        shutil.copytree(plan.directory, destination, ignore=shutil.ignore_patterns(copy_source._GUARD))
     assert events == ["stop-held", "native-held", "native-released", "stop-released"]
     assert _directory_rows(source.directory) == before
 
@@ -286,7 +288,7 @@ def test_held_source_plan_round_trips_to_the_formal_read_only_copy_reader(stoppe
         assert IntegerCatalog(scope).list_devices().items[0].name == "Copied switch"
         with closing(scope._open("history")) as db:
             assert db.execute("SELECT event_kind FROM device_events").fetchone() == ("link-event",)
-    assert _directory_rows(destination) == before
+    assert _directory_rows(destination) == [row for row in before if row["path"] != copy_source._GUARD]
 
 
 @pytest.mark.parametrize("bad_proof", [False, None, copy_source.HeldStoppedOwnerEvidence(2, "ab" * 8, "cd" * 16)])
@@ -329,3 +331,180 @@ def test_source_refuses_unexpected_wal_sidecar_before_yield(stopped_source):
     with pytest.raises(ValueError, match="unexpected child"):
         with copy_source.prepare_stopped_site_copy(source, hold_stopped):
             pytest.fail("copy plan produced with unresolved WAL")
+
+
+@pytest.fixture
+def copy_destination(stopped_source, monkeypatch):
+    source, hold_stopped, events, _ = stopped_source
+    parent = source.directory.with_name("independent-copy-parent")
+    parent.mkdir()
+    approval = copy_product.TrustedNewSiteCopyDestination(parent, "copied", _DESTINATION_VOLUME, "ef" * 16)
+
+    class NativeCopyFake(_SyntheticNative):
+        @staticmethod
+        def identity(path):
+            return SimpleNamespace(
+                volume=int(_DESTINATION_VOLUME, 16), file_id=path.stat().st_ino.to_bytes(16, "little"),
+            )
+
+        def open_checked(self, path, held, **kwargs):
+            handle, _ = super().open_checked(path, held, **kwargs)
+            return handle, self.identity(path)
+
+        def create_empty_raw_slot(self, path, held):
+            handle = held.enter_context(path.open("xb+"))
+            return handle, self.identity(path)
+
+    native = NativeCopyFake()
+    acl = SimpleNamespace(check=lambda handle, protected: None)
+
+    @contextmanager
+    def pin(path):
+        assert path == parent
+        with ExitStack() as held:
+            yield HeldPrivateWindowsDirectory(path, native, acl, held, _DESTINATION_VOLUME, "ef" * 16)
+
+    def rename_no_replace(original, target):
+        copy_product._require_absent(target)
+        original.rename(target)
+
+    def write(handle, chunks):
+        for chunk in chunks:
+            handle.write(chunk)
+        handle.flush()
+
+    monkeypatch.setattr(copy_product, "pin_operator_private_windows_profile", pin)
+    monkeypatch.setattr(copy_product, "_rename_no_replace", rename_no_replace)
+    monkeypatch.setattr(copy_product, "_write_and_flush_new_file", write)
+    return source, hold_stopped, events, approval, native, acl, rename_no_replace
+
+
+def test_actual_site_copy_reopens_complete_integer_business_data(copy_destination, monkeypatch):
+    source, hold_stopped, events, approval, native, acl, _ = copy_destination
+    for layer in ("facts", "derived", "archive"):
+        (source.directory / layer / f"{layer}.sample").write_bytes(layer.encode())
+    old_marker = _wire({
+        "kind": "netconsole-v2-site-ready", "schema": 1, "site_schema": foundation._SCHEMA_VERSION,
+        "profile": "integer-v2", "state": "READY", "site_id": str(_SITE_ID), "root_volume_id": _DESTINATION_VOLUME,
+        "root_file_id": "f0" * 16, "static_snapshot_sha256": "a1" * 32, "primary_ready_marker_sha256": "b2" * 32,
+    })
+    (source.directory / copy_source._ADDITIVE_READY).write_bytes(old_marker)
+    source = replace(source, approved_additive_marker_sha256=sha256(old_marker).hexdigest())
+    before = _directory_rows(source.directory)
+    result = copy_product.copy_stopped_site(source, approval, hold_stopped)
+
+    assert events == ["stop-held", "native-held", "native-released", "stop-released"]
+    assert result.directory == approval.parent / approval.name and result.site_id == _SITE_ID
+    assert result.excluded_source_controls == (copy_source._GUARD, copy_source._ADDITIVE_READY)
+    assert _directory_rows(source.directory) == before
+    assert _directory_rows(result.directory) == [
+        row for row in before if row["path"] not in result.excluded_source_controls
+    ]
+    assert [path.name for path in approval.parent.iterdir()] == [approval.name]
+
+    @contextmanager
+    def pin(path):
+        with ExitStack() as held:
+            yield HeldPrivateWindowsDirectory(
+                path, native, acl, held, result.destination_volume_id, native.identity(path).file_id.hex(),
+            )
+
+    monkeypatch.setattr(copy_read, "pin_persistent_windows_root", pin)
+    enrollment = copy_read.TrustedStoppedSiteCopyEnrollment(
+        result.directory, result.site_id, result.destination_volume_id, result.destination_file_id, result.manifest_sha256,
+    )
+    with copy_read.open_verified_stopped_site_copy(enrollment, result.manifest) as scope:
+        assert IntegerCatalog(scope).list_devices().items[0].name == "Copied switch"
+        with closing(scope._open("history")) as db:
+            assert db.execute("SELECT event_kind FROM device_events").fetchone() == ("link-event",)
+    (result.directory / copy_source._ADDITIVE_READY).write_bytes(old_marker)
+    with pytest.raises(ValueError, match="unexpected child"):
+        with copy_read.open_verified_stopped_site_copy(enrollment, result.manifest):
+            pytest.fail("original READY authority was accepted in copied site")
+
+
+def test_actual_copy_preserves_preexisting_target_before_touching_source(copy_destination):
+    source, hold_stopped, events, approval, _, _, _ = copy_destination
+    existing = approval.parent / approval.name
+    existing.mkdir()
+    (existing / "keep.txt").write_bytes(b"keep")
+    with pytest.raises(FileExistsError):
+        copy_product.copy_stopped_site(source, approval, hold_stopped)
+    assert events == []
+    assert _directory_rows(existing) == [
+        {"path": "keep.txt", "bytes": 4, "sha256": sha256(b"keep").hexdigest()}
+    ]
+    assert list(approval.parent.iterdir()) == [existing]
+
+
+def test_copy_directory_no_replace_rejects_racing_destination(copy_destination, monkeypatch):
+    source, hold_stopped, _, approval, _, _, rename_no_replace = copy_destination
+    target = approval.parent / approval.name
+
+    def race(original, destination):
+        assert destination == target
+        target.mkdir()
+        (target / "keep").write_bytes(b"existing")
+        rename_no_replace(original, destination)
+
+    monkeypatch.setattr(copy_product, "_rename_no_replace", race)
+    with pytest.raises(FileExistsError):
+        copy_product.copy_stopped_site(source, approval, hold_stopped)
+    assert (target / "keep").read_bytes() == b"existing"
+    [stage] = [path for path in approval.parent.iterdir() if path != target]
+    assert not (stage / "ready").exists()
+
+
+def test_copy_never_publishes_ready_if_native_target_content_changed(copy_destination, monkeypatch):
+    source, hold_stopped, _, approval, _, _, rename_no_replace = copy_destination
+    target = approval.parent / approval.name
+
+    def corrupt(original, destination):
+        rename_no_replace(original, destination)
+        assert destination == target
+        (target / "raw" / "capture.sealed").write_bytes(b"test replaced")
+
+    monkeypatch.setattr(copy_product, "_rename_no_replace", corrupt)
+    with pytest.raises(ValueError, match="file digest"):
+        copy_product.copy_stopped_site(source, approval, hold_stopped)
+    assert target.is_dir() and not (target / "ready").exists()
+
+
+def test_copy_ready_failure_keeps_target_and_evidence_unready(copy_destination, monkeypatch):
+    source, hold_stopped, _, approval, _, _, rename_no_replace = copy_destination
+    target = approval.parent / approval.name
+
+    def fail_ready(original, destination):
+        if destination == target / "ready":
+            raise PermissionError("synthetic publication interruption")
+        rename_no_replace(original, destination)
+
+    monkeypatch.setattr(copy_product, "_rename_no_replace", fail_ready)
+    with pytest.raises(PermissionError, match="publication interruption"):
+        copy_product.copy_stopped_site(source, approval, hold_stopped)
+    assert (target / "history.sqlite3").is_file() and not (target / "ready").exists()
+    assert len(list(approval.parent.glob(".*.ready"))) == 1
+
+
+def test_copy_refuses_unapproved_original_additive_marker(copy_destination):
+    source, hold_stopped, _, approval, _, _, _ = copy_destination
+    (source.directory / copy_source._ADDITIVE_READY).write_bytes(b"unexpected source marker")
+    with pytest.raises(ValueError, match="not independently approved"):
+        copy_product.copy_stopped_site(source, approval, hold_stopped)
+    assert list(approval.parent.iterdir()) == []
+
+
+def test_copy_rejects_a_substituted_ready_identity_even_if_empty(copy_destination, monkeypatch):
+    source, hold_stopped, _, approval, _, _, rename_no_replace = copy_destination
+    target = approval.parent / approval.name
+
+    def substitute_ready(original, destination):
+        if destination == target / "ready":
+            original.rename(approval.parent / "stale-ready-evidence")
+            original.touch()
+        rename_no_replace(original, destination)
+
+    monkeypatch.setattr(copy_product, "_rename_no_replace", substitute_ready)
+    with pytest.raises(ValueError, match="READY identity is unconfirmed"):
+        copy_product.copy_stopped_site(source, approval, hold_stopped)
+    assert (approval.parent / "stale-ready-evidence").is_file() and target.is_dir()

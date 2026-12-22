@@ -131,17 +131,7 @@ def _claim_dispatch_under_held_pins(
     if address is None or str(ip_address(address)) != approved_address:
         raise ValueError("approved Quick Ping dispatch address is not current")
     with _admission_transaction(site) as db:
-        row = db.execute(
-            """SELECT t.state, t.task_id, s.session_id, s.source_id, s.generation_id,
-                      a.device_id, a.address_id, a.role
-               FROM quick_ping_admissions AS a JOIN sessions AS s USING(session_id)
-               JOIN tasks AS t USING(task_id) WHERE a.admission_id=?""",
-            (request.admission_id,),
-        ).fetchone()
-        if row != (
-            "ADMITTED", admitted.task_id, admitted.session_id, request.source_id, request.generation_id,
-            request.device_id, request.address_id, request.role,
-        ):
+        if _exact_task_state(db, request, admitted) != "ADMITTED":
             raise ValueError("Quick Ping dispatch already consumed or admitted scope differs")
         updated = db.execute(
             "UPDATE tasks SET state='DISPATCH_CLAIMED' WHERE task_id=? AND state='ADMITTED'",
@@ -152,27 +142,56 @@ def _claim_dispatch_under_held_pins(
     return ClaimedQuickPingDispatch(admitted, request, approved_address)
 
 
-def _require_task_scope(
-    site: _ReadOnlySite, request: QuickPingAdmission, admitted: AdmittedQuickPing, state: str,
-) -> None:
+def _require_task_site(site: _ReadOnlySite, request: QuickPingAdmission, admitted: AdmittedQuickPing) -> None:
     if (site.site_id, request.site_id, request.admission_id) != (
         admitted.site_id, admitted.site_id, admitted.admission_id,
     ):
         raise ValueError("Quick Ping admission belongs to another site")
+
+
+def _exact_task_state(db, request: QuickPingAdmission, admitted: AdmittedQuickPing) -> str | None:
+    row = db.execute(
+        """SELECT t.state, t.task_id, s.session_id, s.source_id, s.generation_id,
+                  a.device_id, a.address_id, a.role
+           FROM quick_ping_admissions AS a JOIN sessions AS s USING(session_id)
+           JOIN tasks AS t USING(task_id) WHERE a.admission_id=?""",
+        (admitted.admission_id,),
+    ).fetchone()
+    if row is None or row[1:] != (
+        admitted.task_id, admitted.session_id, request.source_id, request.generation_id,
+        request.device_id, request.address_id, request.role,
+    ):
+        return None
+    return row[0]
+
+
+def _abandon_preparation_under_held_pins(
+    site: _ReadOnlySite, request: QuickPingAdmission, admitted: AdmittedQuickPing,
+) -> bool:
+    _require_task_site(site, request, admitted)
+    with _admission_transaction(site) as db:
+        state = _exact_task_state(db, request, admitted)
+        if state == "PREPARATION_ABANDONED":
+            return False
+        if state != "ADMITTED":
+            raise ValueError("Quick Ping can only abandon the exact unclaimed preparation")
+        if db.execute(
+            "UPDATE tasks SET state='PREPARATION_ABANDONED' WHERE task_id=? AND state='ADMITTED'",
+            (admitted.task_id,),
+        ).rowcount != 1:
+            raise ValueError("Quick Ping preparation state changed")
+        return True
+
+
+def _require_task_scope(
+    site: _ReadOnlySite, request: QuickPingAdmission, admitted: AdmittedQuickPing, state: str,
+) -> None:
+    _require_task_site(site, request, admitted)
     with closing(site._open("tasks")) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         _verify_formal_quick_ping_schema(db, "tasks")
-        row = db.execute(
-            """SELECT t.state, t.task_id, s.session_id, s.source_id, s.generation_id,
-                      a.device_id, a.address_id, a.role
-               FROM quick_ping_admissions AS a JOIN sessions AS s USING(session_id)
-               JOIN tasks AS t USING(task_id) WHERE a.admission_id=?""",
-            (admitted.admission_id,),
-        ).fetchone()
-    if row != (
-        state, admitted.task_id, admitted.session_id, request.source_id, request.generation_id,
-        request.device_id, request.address_id, request.role,
-    ):
+        actual_state = _exact_task_state(db, request, admitted)
+    if actual_state != state:
         label = {"ADMITTED": "pending", "DISPATCH_CLAIMED": "durably claimed", "COMPLETED": "completed"}[state]
         raise ValueError(f"Quick Ping requires the exact {label} task")
 

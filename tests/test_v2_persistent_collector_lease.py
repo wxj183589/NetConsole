@@ -315,6 +315,90 @@ def test_pending_raw_scope_is_read_only_and_refuses_changed_address_or_consumed_
     assert not exclusive
 
 
+def test_abandon_unissued_preparation_preserves_partial_raw_and_consumed_ids(prepared_admission):
+    from netconsole.repositories.v2_persistent_quick_ping_admission import _require_pending_raw_scope
+
+    facts, approval, tasks, _opened, exclusive = prepared_admission
+    admitted = facts.prepare_persistent_quick_ping(approval)
+    scope = approval.scope
+    root = scope.reservation.enrollment.root
+    partial_path = tasks.parent / "raw" / "quick_ping" / f"task-{admitted.task_id}-session-{admitted.session_id}" / "1.raw"
+    partial_path.parent.mkdir(parents=True)
+    partial_path.write_bytes(b"keep partial pre-dispatch evidence")
+    with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
+        db.execute("UPDATE management_addresses SET address='192.0.2.8' WHERE address_id=22")
+    db.close()
+    before = _snapshot(root)
+    assert facts.abandon_persistent_quick_ping_preparation(approval, admitted) is True
+    after = _snapshot(root)
+    assert set(after) == set(before)
+    assert {p for p in after if before[p] != after[p]} == {tasks.relative_to(root)}
+    assert _head_task(tasks) == ("PREPARATION_ABANDONED",)
+    assert facts.abandon_persistent_quick_ping_preparation(approval, admitted) is False
+    updated = replace(approval, approved_address="192.0.2.8")
+    with pytest.raises(ValueError, match="already consumed"):
+        facts.prepare_persistent_quick_ping(updated)
+    with collector._reserve_persistent_v2_collector(scope.reservation, approved_tasks_file_id=scope.tasks_file_id) as site:
+        with pytest.raises(ValueError, match="pending task"):
+            _require_pending_raw_scope(site, admitted, scope.approved_request, updated.approved_address)
+    dispatch = collector.TrustedQuickPingDispatchApproval(scope, admitted, updated.approved_address)
+    with pytest.raises(ValueError, match="already consumed"):
+        collector.claim_persistent_quick_ping_dispatch(dispatch, admitted)
+    assert _snapshot(root) == after
+    fresh = replace(updated, scope=replace(scope, approved_request=replace(scope.approved_request, admission_id=48)))
+    next_receipt = facts.prepare_persistent_quick_ping(fresh)
+    assert (next_receipt.task_id, next_receipt.session_id) == (admitted.task_id + 1, admitted.session_id + 1)
+    assert not exclusive
+
+
+def test_abandon_refuses_different_receipt_or_already_claimed_task(prepared_admission):
+    facts, approval, _tasks, _opened, exclusive = prepared_admission
+    admitted = facts.prepare_persistent_quick_ping(approval)
+    scope = approval.scope
+    root = scope.reservation.enrollment.root
+    before = _snapshot(root)
+    for mismatched in (replace(admitted, task_id=2), replace(admitted, session_id=2), replace(admitted, site_id=9)):
+        with pytest.raises(ValueError):
+            facts.abandon_persistent_quick_ping_preparation(approval, mismatched)
+    other = replace(approval, scope=replace(scope, approved_request=replace(scope.approved_request, generation_id=1)))
+    with pytest.raises(ValueError, match="exact unclaimed"):
+        facts.abandon_persistent_quick_ping_preparation(other, admitted)
+    assert _snapshot(root) == before
+    dispatch = collector.TrustedQuickPingDispatchApproval(scope, admitted, approval.approved_address)
+    collector.claim_persistent_quick_ping_dispatch(dispatch, admitted)
+    claimed = _snapshot(root)
+    with pytest.raises(ValueError, match="exact unclaimed"):
+        facts.abandon_persistent_quick_ping_preparation(approval, admitted)
+    assert _snapshot(root) == claimed and not exclusive
+
+
+def test_abandon_rolls_back_if_terminal_statement_raises_after_update(prepared_admission, monkeypatch):
+    facts, approval, tasks, _opened, exclusive = prepared_admission
+    admitted = facts.prepare_persistent_quick_ping(approval)
+    root = approval.scope.reservation.enrollment.root
+    before = _snapshot(root)
+    real_connect = sqlite3.connect
+
+    class FailAfterUpdate(sqlite3.Connection):
+        def execute(self, sql, params=()):
+            result = super().execute(sql, params)
+            if sql.startswith("UPDATE tasks SET state='PREPARATION_ABANDONED'"):
+                assert result.rowcount == 1 and self.in_transaction
+                raise sqlite3.OperationalError("synthetic interrupted abandonment")
+            return result
+
+    def connect(database, *args, **kwargs):
+        if isinstance(database, str) and database.endswith("?mode=rw"):
+            kwargs["factory"] = FailAfterUpdate
+        return real_connect(database, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite3, "connect", connect)
+    with pytest.raises(sqlite3.OperationalError, match="interrupted abandonment"):
+        facts.abandon_persistent_quick_ping_preparation(approval, admitted)
+    assert _snapshot(root) == before and _head_task(tasks) == ("ADMITTED",)
+    assert not exclusive
+
+
 def test_positive_durable_typed_admission_and_replay(quick_ping):
     approval, tasks, _guard, _opened, exclusive = quick_ping
     request = approval.approved_request
@@ -902,6 +986,21 @@ def test_published_quick_ping_cold_read_fails_closed_after_history_change(facts_
     with pytest.raises(ValueError):
         facts.read_published_quick_ping_facts(authority)
     assert _snapshot(root) == before
+
+
+def test_abandon_cannot_change_a_committed_history_run(facts_trial):
+    facts, approval, tasks, _history, _paths, proof = facts_trial
+    run = proof()
+    facts.publish_completed_quick_ping_facts(approval, run, current_launch_id=approval.launch_id)
+    scope = approval.start.scope
+    preparation = facts.TrustedQuickPingPreparationApproval(
+        scope, (b"s" * 16).hex(), approval.history_file_id, approval.start.approved_address,
+    )
+    root = scope.reservation.enrollment.root
+    before = _snapshot(root)
+    with pytest.raises(ValueError, match="exact unclaimed"):
+        facts.abandon_persistent_quick_ping_preparation(preparation, run.claim.admitted)
+    assert _snapshot(root) == before and _head_task(tasks) == ("COMPLETED",)
 
 
 def test_formal_quick_ping_facts_approval_accepts_a_real_target(facts_trial):

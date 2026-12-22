@@ -1,6 +1,7 @@
 """Protected pre-admitted product Quick Ping; fake native handles, no probes."""
 
 from contextlib import contextmanager
+from dataclasses import replace
 from io import StringIO
 import json
 from pathlib import Path
@@ -249,3 +250,47 @@ def test_no_history_approval_is_fail_closed(enrolled, monkeypatch):
         }, headers={"x-netconsole-session": "s" * 32})
         assert result.status_code == 403
         assert result.headers["cache-control"] == "no-store"
+
+
+def test_prior_run_reader_requires_independent_exact_evidence_after_restart(enrolled, monkeypatch):
+    f = enrolled
+    approval, live = read_product_quick_ping_approval(f.selection, f.receipt, _LAUNCH)
+    new_launch = "a" * 32
+    evidence = history.TrustedQuickPingPriorRunApproval(new_launch, approval)
+    admitted = approval.start.approved_admission
+    result = (PublishedQuickPingFact(0, "2026-12-22T02:00:00Z", "REPLY", 2.25, "a" * 64),)
+    observed = []
+
+    def read_exact(run):
+        observed.append(run)
+        return result
+
+    def read(site=live.catalog, **overrides):
+        kwargs = dict(current_launch_id=new_launch, prior_launch_id=_LAUNCH, task_id=admitted.task_id,
+                      session_id=admitted.session_id, read_host_approval=lambda: evidence)
+        return history.read_prior_quick_ping_history(site, **(kwargs | overrides))
+
+    monkeypatch.setattr(history, "read_published_quick_ping_facts", read_exact)
+    with pytest.raises(ValueError, match="distinct"):
+        history.TrustedQuickPingPriorRunApproval(_LAUNCH, approval)
+    with pytest.raises(PermissionError):
+        read(replace(live.catalog, site_id=_SITE + 1))
+    with pytest.raises(PermissionError):
+        read(replace(live.catalog, approved_root_file_id="8" * 32))
+    for change in (dict(current_launch_id="8" * 32), dict(prior_launch_id=new_launch),
+                   dict(task_id=admitted.task_id + 1), dict(session_id=admitted.session_id + 1),
+                   dict(session_id=True), dict(read_host_approval=lambda: None),
+                   dict(read_host_approval=lambda: {"approval": evidence}),
+                   dict(read_host_approval=lambda: approval)):
+        with pytest.raises(PermissionError):
+            read(**change)
+    assert observed == []
+    assert read() == result
+    assert observed == [approval]
+
+    def damaged(_run):
+        raise ValueError("published Facts proof changed")
+
+    monkeypatch.setattr(history, "read_published_quick_ping_facts", damaged)
+    with pytest.raises(ValueError, match="Facts proof"):
+        read()

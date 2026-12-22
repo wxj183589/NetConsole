@@ -10,17 +10,19 @@ from collections.abc import Callable, Iterator
 from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
+from hmac import compare_digest
+import json
 import os
 from pathlib import Path
 from threading import Event
 
-from netconsole.core.v2_integer_identity import encode_id, require_id
+from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
 from netconsole.repositories.v2_integer_foundation import _DATA_LAYERS, _SCHEMA_VERSION
 from netconsole.repositories.v2_integer_site_copy_read import (
     _MAX_ENTRIES,
     _MAX_MANIFEST_BYTES,
     _MAX_PAYLOAD_BYTES,
-    _OPTIONAL_ROOT,
+    _Entry,
     _REQUIRED_ROOT,
     _STORES,
     _canonical_wire,
@@ -29,9 +31,11 @@ from netconsole.repositories.v2_integer_site_copy_read import (
     _file_fingerprint,
     _manifest_entries,
     _pin_entry,
+    _unique_fields,
 )
 from netconsole.repositories.v2_persistent_catalog import (
     _DOMAINS,
+    _MARKER_KEYS,
     _ReadOnlySite,
     _hex,
     _rollback_header,
@@ -39,6 +43,8 @@ from netconsole.repositories.v2_persistent_catalog import (
 from netconsole.storage.v2_persistent_bootstrap import HeldPrivateWindowsDirectory, pin_persistent_windows_root
 
 _GUARD = ".netconsole-v2-collector.guard"
+_ADDITIVE_READY = ".netconsole-v2-site-ready"
+_SOURCE_CONTROL = {_GUARD, _ADDITIVE_READY}
 
 
 @dataclass(frozen=True, slots=True)
@@ -50,6 +56,7 @@ class TrustedStoppedSiteCopySource:
     source_volume_id: str
     source_file_id: str
     approved_guard_file_id: str
+    approved_additive_marker_sha256: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.directory, Path) or not self.directory.is_absolute() or ".." in self.directory.parts:
@@ -62,6 +69,8 @@ class TrustedStoppedSiteCopySource:
             and self.approved_guard_file_id != self.source_file_id
         ):
             raise ValueError("source copy requires independent native directory and guard identities")
+        if self.approved_additive_marker_sha256 is not None and not _hex(self.approved_additive_marker_sha256, 64):
+            raise ValueError("source copy additive marker requires an independent SHA-256 pin")
 
 
 @dataclass(frozen=True, slots=True)
@@ -89,16 +98,46 @@ class HeldStoppedSiteCopyPlan:
     manifest_sha256: str
     total_payload_bytes: int
     entry_count: int
+    excluded_source_controls: tuple[str, ...]
+    entries: tuple[_Entry, ...]
+
+
+def _check_source_additive_marker(root: HeldPrivateWindowsDirectory, source: TrustedStoppedSiteCopySource) -> None:
+    approved_digest = source.approved_additive_marker_sha256
+    if approved_digest is None:
+        raise ValueError("source additive READY marker is not independently approved")
+    handle, _ = _pin_entry(root, (_ADDITIVE_READY,), directory=False)
+    length = root.api.snapshot_length(handle, 4096)
+    raw = b"".join(root.api.snapshot_chunks(handle, length))
+    if not compare_digest(sha256(raw).hexdigest(), approved_digest):
+        raise ValueError("source additive READY marker does not match its approved digest")
+    try:
+        body = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_fields)
+        valid = (
+            type(body) is dict and body.keys() == _MARKER_KEYS | {"primary_ready_marker_sha256"}
+            and _canonical_wire(body) == raw and body["kind"] == "netconsole-v2-site-ready"
+            and type(body["schema"]) is int and body["schema"] == 1
+            and type(body["site_schema"]) is int and body["site_schema"] == _SCHEMA_VERSION
+            and body["profile"] == "integer-v2" and body["state"] == "READY"
+            and decode_id(body["site_id"]) == source.site_id
+            and body["root_volume_id"] == root.volume_id and _hex(body["root_file_id"], 32)
+            and _hex(body["static_snapshot_sha256"], 64) and _hex(body["primary_ready_marker_sha256"], 64)
+        )
+    except (ValueError, RecursionError) as exc:
+        raise ValueError("invalid source additive READY marker") from exc
+    if not valid:
+        raise ValueError("source additive READY marker does not match the original site")
 
 
 def _scan(
-    root: HeldPrivateWindowsDirectory, guard: int,
-) -> tuple[list[dict[str, object]], int, dict[tuple[str, ...], set[str]]]:
+    root: HeldPrivateWindowsDirectory, source: TrustedStoppedSiteCopySource,
+) -> tuple[list[dict[str, object]], int, dict[tuple[str, ...], set[str]], tuple[str, ...]]:
     rows: list[dict[str, object]] = []
     children: dict[tuple[str, ...], set[str]] = {}
     aliases: set[tuple[str, ...]] = set()
     pending: list[tuple[str, ...]] = [()]
     total = 0
+    excluded = set()
     # The wrapper adds under 1024 bytes; cap aggregate row encoding up front.
     manifest_remaining = _MAX_MANIFEST_BYTES - 1024
     while pending:
@@ -111,19 +150,26 @@ def _scan(
                 path = "/".join((*parent, entry.name))
                 parts = _entry_parts(path)
                 alias = tuple(part.casefold() for part in parts)
-                if alias in aliases or not parent and entry.name not in _REQUIRED_ROOT | _OPTIONAL_ROOT:
+                if alias in aliases or (not parent and entry.name not in _REQUIRED_ROOT | _SOURCE_CONTROL):
                     raise ValueError("stopped source copy contains an alias or unexpected child")
                 names.add(entry.name)
                 aliases.add(alias)
                 directory = entry.is_dir(follow_symlinks=False)
                 if not parent and directory != (entry.name in _DATA_LAYERS):
                     raise ValueError("stopped source copy foundation child has the wrong kind")
+                if not parent and entry.name in _SOURCE_CONTROL:
+                    # Never propagate source-bound collector authority or
+                    # additive READY receipts into an independent copy.
+                    excluded.add(entry.name)
+                    if entry.name == _ADDITIVE_READY:
+                        _check_source_additive_marker(root, source)
+                    continue
                 item: dict[str, object] = {"path": path}
                 if directory:
                     _pin_entry(root, parts, directory=True)
                     pending.append(parts)
                 else:
-                    handle = guard if parts == (_GUARD,) else _pin_entry(root, parts, directory=False)[0]
+                    handle, _ = _pin_entry(root, parts, directory=False)
                     length, digest, header = _file_fingerprint(root, handle, _MAX_PAYLOAD_BYTES - total)
                     if not parent and entry.name in _STORES:
                         _rollback_header(header)
@@ -135,8 +181,9 @@ def _scan(
                 rows.append(item)
         children[parent] = names
 
-    _manifest_entries(rows)
-    return sorted(rows, key=lambda item: str(item["path"])), total, children
+    if _GUARD not in excluded or (source.approved_additive_marker_sha256 is not None) != (_ADDITIVE_READY in excluded):
+        raise ValueError("source copy control metadata differs from the independent approval")
+    return sorted(rows, key=lambda item: str(item["path"])), total, children, tuple(sorted(excluded))
 
 
 @contextmanager
@@ -165,7 +212,8 @@ def prepare_stopped_site_copy(
             if guard_file_id.hex() != source.approved_guard_file_id or root.api.snapshot_length(guard, 0) != 0:
                 raise ValueError("stopped source collector guard differs from the approval")
 
-            rows, total, children = _scan(root, guard)
+            rows, total, children, excluded = _scan(root, source)
+            entries = _manifest_entries(rows)
             closed = Event()
             root.held.callback(closed.set)
             site = _ReadOnlySite(root.canonical_root, source.site_id, closed)
@@ -191,7 +239,7 @@ def prepare_stopped_site_copy(
             if len(raw) > _MAX_MANIFEST_BYTES:
                 raise ValueError("stopped source copy exceeds its manifest byte limit")
             yield HeldStoppedSiteCopyPlan(
-                root.canonical_root, source.site_id, raw, sha256(raw).hexdigest(), total, len(rows),
+                root.canonical_root, source.site_id, raw, sha256(raw).hexdigest(), total, len(rows), excluded, entries,
             )
 
 

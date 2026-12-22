@@ -7,7 +7,9 @@ from hashlib import sha256
 from ipaddress import ip_address
 import re
 from threading import Event
+from typing import Protocol
 
+from netconsole.adapters.trackside_switch import H3C_TRACKSIDE_COMMAND_PROFILE
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
     ApprovedV2CollectorReservation, _reserve_persistent_v2_collector,
 )
@@ -83,6 +85,53 @@ class FitApOpticalRawReceipt:
     size: int
 
 
+_MAX_OPTICAL_BYTES = 4 * 1024 * 1024
+
+
+class H3cOpticalSession(Protocol):
+    """Already-open, independently authorized Netmiko-compatible session."""
+
+    @property
+    def host(self) -> str: ...
+
+    def send_command_timing(
+        self, command_string: str, *, read_timeout: float, last_read: float,
+        strip_prompt: bool, strip_command: bool,
+    ) -> str: ...
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovedH3cFitApOpticalCollector:
+    """Use a host-owned session; never opens, retries, or closes a connection."""
+
+    approval: TrustedFitApTargetApproval
+    session: H3cOpticalSession
+
+    def __post_init__(self) -> None:
+        if type(self.approval) is not TrustedFitApTargetApproval or not callable(
+            getattr(self.session, "send_command_timing", None)
+        ):
+            raise ValueError("FIT-AP optical requires an authorized H3C session")
+
+    def __call__(self, address: str) -> bytes:
+        if (
+            runtime_mode() is not RuntimeMode.DESKTOP
+            or address != self.approval.approved_address
+            or self.session.host != address
+        ):
+            raise PermissionError("H3C optical session does not match the approved endpoint")
+        output = self.session.send_command_timing(
+            H3C_TRACKSIDE_COMMAND_PROFILE.optical_brief[0],
+            read_timeout=12, last_read=2, strip_prompt=False, strip_command=False,
+        )
+        if type(output) is not str or not 1 <= len(output) <= _MAX_OPTICAL_BYTES:
+            raise ValueError("H3C optical session returned empty or oversized text")
+        payload = output.encode("utf-8")
+        if len(payload) > _MAX_OPTICAL_BYTES:
+            raise ValueError("H3C optical response exceeds the byte limit")
+        return payload
+
+
 @dataclass(frozen=True, slots=True)
 class TrustedFitApOpticalPort:
     """Independently provisioned host collection and storage capabilities."""
@@ -101,6 +150,8 @@ class TrustedFitApOpticalPort:
             callable(port) for port in (self.collect, self.persist, self.read_verified, self.publish)
         ):
             raise ValueError("FIT-AP optical requires explicitly approved capture and storage ports")
+        if type(self.collect) is ApprovedH3cFitApOpticalCollector and self.collect.approval != self.approval:
+            raise ValueError("FIT-AP optical H3C collector authorization differs from the port")
 
 
 class FitApOpticalDeferred(RuntimeError):
@@ -137,7 +188,7 @@ def run_persistent_fit_ap_optical(
             raise InterruptedError("FIT-AP optical cancelled before capture")
         capture = FitApOpticalCapture(target, port.session_id, sequence)
         payload = port.collect(port.approval.approved_address)
-        if type(payload) is not bytes or not 1 <= len(payload) <= 4 * 1024 * 1024:
+        if type(payload) is not bytes or not 1 <= len(payload) <= _MAX_OPTICAL_BYTES:
             raise ValueError("FIT-AP optical response is not bounded immutable bytes")
         receipt = port.persist(capture, payload)
         if (
