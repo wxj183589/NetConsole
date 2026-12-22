@@ -43,6 +43,21 @@ const loading = ref(false)
 const error = ref('')
 const config = reactive({ interval_ms: 200, timeout_ms: 1000, packet_size: 64, max_in_flight: 32 })
 const isRunning = (run: GroundQuickPingRun | null) => !!run && ['RUNNING', 'STOPPING'].includes(run.state)
+const canStop = (run: GroundQuickPingRun | null) => !!run && run.state === 'RUNNING'
+const quickPingStateFallbacks: Record<string, string> = {
+  RUNNING: '运行中', STOPPING: '正在停止', COMPLETED: '已完成', FAILED: '失败',
+  CANCELLED: '已取消', TIME_LIMIT: '已达到时限', INTERRUPTED: '已中断',
+}
+const quickPingStateLabel = (state: string) => {
+  const key = String(state || '').trim()
+  return t(`ground.quick.state_${key}`, quickPingStateFallbacks[key] || key || '未知状态')
+}
+const quickPingStateType = (state: string): 'success' | 'warning' | 'danger' | 'info' => {
+  if (state === 'RUNNING' || state === 'COMPLETED') return 'success'
+  if (state === 'STOPPING' || state === 'TIME_LIMIT') return 'warning'
+  if (state === 'FAILED' || state === 'CANCELLED' || state === 'INTERRUPTED') return 'danger'
+  return 'info'
+}
 const targetKey = (target: GroundQuickPingTarget) => `${target.mr_id}:${target.address_role}:${target.target_ip}`
 const targets = computed(() => props.trains.flatMap((train) => train.endpoints.flatMap((endpoint) => {
   const base = { train_id: train.train_id, train_no: train.train_no, mr_id: endpoint.mr_id, mr_name: endpoint.mr_name, mr_role: endpoint.endpoint }
@@ -242,12 +257,14 @@ async function start(): Promise<void> {
   } catch (reason) { error.value = reason instanceof Error ? reason.message : String(reason); ElMessage.error(error.value) } finally { loading.value = false }
 }
 async function stop(): Promise<void> {
-  if (!selected.value || !isRunning(selected.value)) return
+  if (!canStop(selected.value)) return
+  const runId = selected.value?.run_id
+  if (!runId) return
   loading.value = true
   try {
     ++generation
     controller?.abort()
-    const run = await stopGroundQuickPing(selected.value.run_id)
+    const run = await stopGroundQuickPing(runId)
     if (disposed) return
     selected.value = run
     await refresh(true)
@@ -339,13 +356,13 @@ onBeforeUnmount(() => { disposed = true; ++generation; ++pollGeneration; ++sampl
       <el-select v-model="durationMode" :placeholder="t('ground.quick.unlimited', '无限时长')" class="duration-select"><el-option :label="t('ground.quick.unlimited', '无限时长')" value="unlimited" /><el-option :label="t('ground.quick.seconds30', '30 秒')" :value="30" /><el-option :label="t('ground.quick.minute1', '1 分钟')" :value="60" /><el-option :label="t('ground.quick.minutes5', '5 分钟')" :value="300" /><el-option :label="t('ground.quick.minutes10', '10 分钟')" :value="600" /><el-option :label="t('ground.quick.custom', '自定义')" value="custom" /></el-select>
       <label v-if="durationMode === 'custom'">{{ t('ground.quick.duration_seconds', '时长（秒）') }} <el-input-number v-model="customDuration" :min="1" :max="604800" :controls="false" /></label>
       <el-button v-if="isFeatureVisible('capability.ground_unattended.quick_ping')" type="primary" :loading="loading" :disabled="!isFeatureEnabled('capability.ground_unattended.quick_ping')" @click="start">{{ t('ground.quick.start', '开始') }}</el-button>
-      <el-button type="danger" plain :loading="loading" :disabled="!isRunning(selected)" @click="stop">{{ t('ground.quick.stop', '停止当前任务') }}</el-button>
+      <el-button type="danger" plain :loading="loading" :disabled="!canStop(selected)" @click="stop">{{ t('ground.quick.stop', '停止当前任务') }}</el-button>
       <el-button :icon="Refresh" :title="t('ground.quick.refresh', '刷新')" @click="refresh(true)" />
     </div>
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
     </div>
     <div v-if="selected" class="detail">
-      <div class="status-line"><b>{{ selected.run_id }}</b><el-tag>{{ selected.state }}</el-tag><span>{{ selected.started_at }} - {{ selected.ended_at || t('ground.quick.running', '运行中') }}</span></div>
+      <div class="status-line quick-run-status" data-testid="quick-ping-run-status"><b>{{ selected.run_id }}</b><el-tag :type="quickPingStateType(selected.state)">{{ quickPingStateLabel(selected.state) }}</el-tag><span>{{ selected.started_at }} - {{ selected.ended_at || t('ground.quick.running', '运行中') }}</span></div>
       <el-alert v-if="selected.error" :title="selected.error" type="error" :closable="false" />
       <div class="metrics"><span>{{ t('ground.quick.counts', '发送 / 接收 / 丢包') }} <b>{{ selected.stats.sent }} / {{ selected.stats.received }} / {{ selected.stats.lost }}</b></span><span>{{ t('ground.quick.loss', '丢包率') }} <b>{{ selected.stats.loss_rate_percent.toFixed(2) }}%</b></span><span>{{ t('ground.quick.rtt', '最小 / 平均 / 最大 RTT') }} <b>{{ selected.stats.min_rtt_ms?.toFixed(2) ?? '—' }} / {{ selected.stats.avg_rtt_ms?.toFixed(2) ?? '—' }} / {{ selected.stats.max_rtt_ms?.toFixed(2) ?? '—' }} ms</b></span><span>{{ t('ground.quick.jitter', '抖动') }} <b>{{ selected.stats.jitter_ms?.toFixed(2) ?? '—' }} ms</b></span><span>{{ t('ground.quick.consecutive_loss', '连续丢包 当前 / 最大') }} <b>{{ selected.stats.current_consecutive_loss }} / {{ selected.stats.max_consecutive_loss }}</b></span></div>
       <div class="toolbar">
