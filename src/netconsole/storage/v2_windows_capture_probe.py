@@ -1,7 +1,7 @@
-"""Read-only native probe for a pre-existing isolated TEST Syslog directory.
+"""Native Windows handle operations and a read-only isolated capture probe.
 
-This is not a Raw sink, ACL authorization, or a durability receipt. The
-Windows product capture gate deliberately does not use this probe to open.
+The probe is not a Raw sink, ACL authorization, or a durability receipt.
+Product owners separately authorize their root and storage operations.
 """
 from __future__ import annotations
 
@@ -27,6 +27,7 @@ _DRIVE = re.compile(r"[A-Za-z]:")
 _FILE_LIST_DIRECTORY = 0x0001
 _FILE_READ_ATTRIBUTES = 0x0080
 _SHARE_READ_WRITE = 0x0003
+_CREATE_NEW = 1
 _OPEN_EXISTING = 3
 _BACKUP_SEMANTICS = 0x02000000
 _OPEN_REPARSE_POINT = 0x00200000
@@ -168,6 +169,16 @@ class _Win32:
             str(path), access, _SHARE_READ_WRITE if directory or pinned_index else 1, None, _OPEN_EXISTING,
             _OPEN_REPARSE_POINT | (_BACKUP_SEMANTICS if directory else 0), None,
         )
+        return self._checked_identity(handle, stack, directory=directory)
+
+    def create_empty_raw_slot(self, path: Path, stack: ExitStack) -> tuple[int, _FileId]:
+        """Exclusive file creation under directory pins already held by the caller."""
+        handle = self.create(
+            str(path), 0xC0020000, 1, None, _CREATE_NEW, _OPEN_REPARSE_POINT, None,
+        )  # GENERIC_READ | GENERIC_WRITE | READ_CONTROL; FILE_SHARE_READ.
+        return self._checked_identity(handle, stack, directory=False)
+
+    def _checked_identity(self, handle: int, stack: ExitStack, *, directory: bool) -> tuple[int, _FileId]:
         if handle == ctypes.c_void_p(-1).value:
             raise ctypes.WinError(ctypes.get_last_error())
         stack.callback(self.close, handle)
