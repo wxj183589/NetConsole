@@ -188,3 +188,24 @@ def test_launch_consumed_during_review(scene):
     with pytest.raises(FileExistsError):
         prepare.confirm_fixed_product_syslog_run(f.op, f.request, review=lambda _: None, confirm=confirm)
     assert not f.grant.exists() and not f.revision.exists()
+
+
+def test_evidence_profile_preparation_confirms_only_create_new_control(scene, monkeypatch):
+    f = scene
+    f.evidence.rmdir()
+    before = _snapshot(f.data)
+    seen = []
+    def create(control, *, forbidden):
+        assert control.file_id in forbidden and not f.evidence.exists()
+        f.evidence.mkdir()
+        return (control.volume_id, "e"*32)
+    monkeypatch.setattr(prepare, "create_syslog_evidence_profile", create)
+    with pytest.raises(PermissionError):
+        prepare.prepare_fixed_syslog_evidence(f.op, review=seen.append, confirm=lambda: False)
+    assert not f.evidence.exists()
+    assert prepare.prepare_fixed_syslog_evidence(f.op, review=seen.append, confirm=lambda: True) == (
+        f.receipt.root_volume_id, "e"*32,
+    )
+    assert _snapshot(f.data) == before and not f.revision.exists() and not f.grant.exists()
+    with pytest.raises(FileExistsError):
+        prepare.prepare_fixed_syslog_evidence(f.op, review=seen.append, confirm=lambda: True)

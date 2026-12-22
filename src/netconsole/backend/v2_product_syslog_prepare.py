@@ -29,9 +29,10 @@ from netconsole.storage.v2_catalog_operator_receipt import (
 )
 from netconsole.storage.v2_host_operator_approval import _hold_product_grant, _MAX_PRODUCT_GRANT
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
+from netconsole.storage.v2_operator_evidence_profile import create_syslog_evidence_profile
 
 _COMMAND = "--v2-syslog-prepare"
-_MODES = ("--preview-run", "--confirm-run")
+_MODES = ("--preview-run", "--confirm-run", "--prepare-evidence")
 _REVISION_FILE = "product-syslog-approval.json"
 _RUN_NAME = re.compile(r"run-([1-9][0-9]*)-session-([1-9][0-9]*)-stream-([1-9][0-9]*)")
 
@@ -225,12 +226,59 @@ def confirm_fixed_product_syslog_run(operator, request, *, review, confirm):
         return record["launch_id"]
 
 
+
+def prepare_fixed_syslog_evidence(operator, *, review, confirm):
+    """Provision only a fresh protected CONTROL subdirectory, not a grant."""
+    if operator.name != "NetConsole-V2-Operator":
+        raise PermissionError("fixed local operator required")
+    with _protected_profile(operator) as authority, ExitStack() as held:
+        _, selection_id = _pin_raw_object(authority, operator / "catalog-selection.json", held)
+        selection = read_fixed_catalog_selection(operator)
+        if selection.additive or selection.location.directory != operator / "catalog-control":
+            raise PermissionError("Syslog evidence requires selected primary")
+        with _protected_profile(selection.location.directory) as control, ExitStack() as receipt_hold:
+            if (control.volume_id, control.file_id) != (selection.location.volume_id, selection.location.file_id):
+                raise PermissionError("Syslog evidence CONTROL identity changed")
+            _, receipt_id = _pin_raw_object(control, selection.location.directory / "catalog-enrollment.json", receipt_hold)
+            receipt = read_approved_catalog_receipt(
+                selection.location, expected_site_id=selection.site_id, expected_site_schema=_SCHEMA_VERSION,
+            )
+            if (
+                receipt.primary_site_id is not None or receipt.site_id != selection.site_id
+                or receipt.root.is_relative_to(selection.location.directory)
+                or selection.location.directory.is_relative_to(receipt.root)
+            ):
+                raise PermissionError("Syslog evidence requires independent primary receipt")
+            forbidden = {authority.file_id, control.file_id, selection_id, receipt_id, receipt.root_file_id}
+            if len(forbidden) != 5:
+                raise PermissionError("Syslog evidence CONTROL aliases enrolled DATA")
+            path = selection.location.directory / "syslog-evidence"
+            _absent(control, path, directory=True)
+            review(f"Site {receipt.site_id}; create new protected Syslog evidence directory only: {json.dumps(str(path))}")
+            if confirm() is not True:
+                raise PermissionError("explicit evidence profile creation required")
+            if (
+                read_fixed_catalog_selection(operator) != selection
+                or read_approved_catalog_receipt(selection.location, expected_site_id=selection.site_id,
+                                                expected_site_schema=_SCHEMA_VERSION) != receipt
+            ):
+                raise PermissionError("Syslog evidence enrollment changed during review")
+            _absent(control, path, directory=True)
+            return create_syslog_evidence_profile(control, forbidden=forbidden)
+
 def main(argv=None):
     args = sys.argv[1:] if argv is None else argv
     if len(args) != 1 or args[0] not in _MODES or not _local_console(packaged=False):
         return 1
     try:
         operator = _windows_operator_directory()
+        if args[0] == "--prepare-evidence":
+            volume, identity = prepare_fixed_syslog_evidence(
+                operator, review=print,
+                confirm=lambda: input("Create protected evidence directory? Type CREATE EVIDENCE: ") == "CREATE EVIDENCE",
+            )
+            print(f"NETCONSOLE_V2_SYSLOG_EVIDENCE_READY volume={volume} identity={identity}; no grant or collection.")
+            return 0
         selected = read_fixed_catalog_selection(operator)
         request = IntegerSyslogRawAdmission(selected.site_id, _console_id("Unused run ID: "),
                                             _console_id("Unused session ID: "), _console_id("Unused Raw stream ID: "))
