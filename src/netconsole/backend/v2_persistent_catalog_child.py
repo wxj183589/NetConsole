@@ -219,6 +219,8 @@ def serve_from_parent(
                     owner_kwargs["quick_ping_application_factory"] = host_approval.quick_ping_application_factory
                 if host_approval.quick_ping_history is not None:
                     owner_kwargs["quick_ping_history"] = host_approval.quick_ping_history
+                if host_approval.quick_ping_prior_history is not None:
+                    owner_kwargs["quick_ping_prior_history"] = host_approval.quick_ping_prior_history
                 if host_approval.syslog_application_factory is not None:
                     owner_kwargs["syslog_application_factory"] = host_approval.syslog_application_factory
             app = held.enter_context(app_owner(enrollment, **owner_kwargs))

@@ -81,11 +81,11 @@ def _identity(scope: IntegerSyslogRawAdmission) -> tuple[int, int, int, int]:
     return scope.site_id, scope.run_id, scope.session_id, scope.raw_stream_id
 
 
-def _header(slot: TrustedPersistentSyslogSegment) -> dict:
+def _header(scope: IntegerSyslogRawAdmission, revision: str, segment_id: int, first_sequence: int) -> dict:
     return {
         "kind": _KIND, "schema": 1,
-        "scope": [str(item) for item in _identity(slot.scope)],
-        "revision": slot.settings_revision, "segment": str(slot.segment_id), "first": str(slot.first_sequence),
+        "scope": [str(item) for item in _identity(scope)],
+        "revision": revision, "segment": str(segment_id), "first": str(first_sequence),
     }
 
 
@@ -105,6 +105,15 @@ def _encode(
 ) -> tuple[bytes, bytes]:
     if type(slot) is not TrustedPersistentSyslogSegment:
         raise ValueError("an independently approved Syslog segment is required")
+    return _encode_records(slot.scope, slot.settings_revision, slot.segment_id, slot.first_sequence, envelopes)
+
+
+def _encode_records(
+    scope: IntegerSyslogRawAdmission, revision: str, segment_id: int, first_sequence: int,
+    envelopes: tuple[IntegerSyslogEnvelope, ...],
+) -> tuple[bytes, bytes]:
+    require_id(segment_id)
+    require_id(first_sequence)
     if type(envelopes) is not tuple or not 1 <= len(envelopes) <= _MAX_RECORDS:
         raise ValueError("Syslog segment record count is outside the bound")
     chunks = [_MAGIC]
@@ -113,8 +122,8 @@ def _encode(
     for index, env in enumerate(envelopes):
         if (
             type(env) is not IntegerSyslogEnvelope
-            or (env.site_id, env.run_id, env.session_id, env.raw_stream_id) != _identity(slot.scope)
-            or env.sequence != slot.first_sequence + index or not _valid_metadata(env)
+            or (env.site_id, env.run_id, env.session_id, env.raw_stream_id) != _identity(scope)
+            or env.sequence != first_sequence + index or not _valid_metadata(env)
         ):
             raise ValueError("Syslog segment contains unapproved scope, sequence, or source metadata")
         size += len(env.payload)
@@ -123,7 +132,7 @@ def _encode(
         chunks.append(env.payload)
         rows.append([len(env.payload), env.source_ip, env.source_port, env.transport.value, env.received_ns])
     raw = b"".join(chunks)
-    receipt = _canonical({**_header(slot), "raw_sha256": sha256(raw).hexdigest(), "records": rows})
+    receipt = _canonical({**_header(scope, revision, segment_id, first_sequence), "raw_sha256": sha256(raw).hexdigest(), "records": rows})
     if len(receipt) > _MAX_RECEIPT:
         raise ValueError("Syslog segment exceeds the receipt byte budget")
     return raw, receipt
@@ -165,11 +174,15 @@ def seal_persistent_syslog_segment(
     """
     raw, receipt = _encode(slot, envelopes)
     with _held_segment(slot) as (root, run, _held):
-        _publish_approved_empty_pair(
-            root, run, sequence=slot.segment_id, raw_file_id=slot.raw_file_id, receipt_file_id=slot.receipt_file_id,
-            payload=raw, receipt=receipt, payload_limit=_MAX_RAW, receipt_limit=_MAX_RECEIPT,
-        )
-    return PersistentSyslogSeal(len(envelopes), sha256(raw).hexdigest(), sha256(receipt).hexdigest())
+        return _seal_prepared_segment(root, run, slot, len(envelopes), raw, receipt)
+
+
+def _seal_prepared_segment(root, run, slot, count, raw, receipt) -> PersistentSyslogSeal:
+    _publish_approved_empty_pair(
+        root, run, sequence=slot.segment_id, raw_file_id=slot.raw_file_id, receipt_file_id=slot.receipt_file_id,
+        payload=raw, receipt=receipt, payload_limit=_MAX_RAW, receipt_limit=_MAX_RECEIPT,
+    )
+    return PersistentSyslogSeal(count, sha256(raw).hexdigest(), sha256(receipt).hexdigest())
 
 
 def _decode(
@@ -181,7 +194,7 @@ def _decode(
     ):
         raise ValueError("Syslog closed segment differs from its independent witness")
     body = json.loads(receipt)
-    header = _header(slot)
+    header = _header(slot.scope, slot.settings_revision, slot.segment_id, slot.first_sequence)
     if (
         type(body) is not dict or body.keys() != header.keys() | {"raw_sha256", "records"}
         or _canonical(body) != receipt
@@ -226,12 +239,16 @@ def read_closed_persistent_syslog_segment(
     if type(slot) is not TrustedPersistentSyslogSegment or type(witness) is not PersistentSyslogSeal:
         raise ValueError("independent Syslog segment approval and close witness are required")
     with _held_segment(slot) as (root, run, held):
-        raw, raw_id = _pin_raw_object(root, run / f"{slot.segment_id}.raw", held)
-        receipt, receipt_id = _pin_raw_object(root, run / f"{slot.segment_id}.receipt", held)
-        if (raw_id, receipt_id) != (slot.raw_file_id, slot.receipt_file_id):
-            raise ValueError("Syslog closed segment file identity changed")
-        return _decode(
-            slot, witness,
-            root.api.read_snapshot(raw, root.api.snapshot_length(raw, _MAX_RAW)),
-            root.api.read_snapshot(receipt, root.api.snapshot_length(receipt, _MAX_RECEIPT)),
-        )
+        return _read_held_segment(root, run, held, slot, witness)
+
+
+def _read_held_segment(root, run, held, slot, witness):
+    raw, raw_id = _pin_raw_object(root, run / f"{slot.segment_id}.raw", held)
+    receipt, receipt_id = _pin_raw_object(root, run / f"{slot.segment_id}.receipt", held)
+    if (raw_id, receipt_id) != (slot.raw_file_id, slot.receipt_file_id):
+        raise ValueError("Syslog closed segment file identity changed")
+    return _decode(
+        slot, witness,
+        root.api.read_snapshot(raw, root.api.snapshot_length(raw, _MAX_RAW)),
+        root.api.read_snapshot(receipt, root.api.snapshot_length(receipt, _MAX_RECEIPT)),
+    )

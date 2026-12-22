@@ -57,3 +57,13 @@ session and rejects a different endpoint before issuing the fixed read-only
 diagnosis command. The port retains the decoded command response (including
 echo and prompt where provided) for Raw capture and does not provision
 credentials, open sessions, or grant connection ownership.
+
+Native Dynamic projection revalidates enrolled scope under the existing
+collector guard and holds independently pinned Raw, receipt and Dynamic
+files. Only exact receipt bytes binding the payload, endpoint, integer
+capture and host observation timestamp can publish. Positive per-interface
+facts commit together, then cold-read back; an exact retry is idempotent
+and stale or conflicting observations leave current values unchanged.
+Only a freshly built integer site gets the optical table; a previously
+existing Dynamic store without it is refused, not migrated on collection.
+The host still provisions and authorizes the Raw/receipt pair independently.

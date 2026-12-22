@@ -203,22 +203,27 @@ def run_persistent_fit_ap_optical(
             raise ValueError("FIT-AP optical Raw readback differs from scoped capture")
         if stop.is_set() or not decide_pressure(sample(), budget).may_start_analysis:
             raise FitApOpticalDeferred(receipt)
-        output = readback.decode("utf-8", errors="strict")
-        if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|--\s*more\s*--", output, re.IGNORECASE):
-            raise ValueError("FIT-AP optical response contains controls or incomplete paging")
-        rows = tuple(parse_fit_ap_transceiver_diagnosis_snapshots(output))
-        interfaces = [row.get("optical_interface_normalized") for row in rows]
-        if (
-            not rows or any(type(name) is not str or not name for name in interfaces)
-            or len(set(interfaces)) != len(interfaces)
-            or any(
-                not any(re.fullmatch(r"[-+]?\d+(?:\.\d+)?", str(row.get(field)))
-                        for field in ("rx_power", "tx_power"))
-                for row in rows
-            )
-        ):
-            raise ValueError("FIT-AP optical response contains no positive evidence")
+        rows = _fit_ap_optical_rows(readback)
         if stop.is_set():
             raise FitApOpticalDeferred(receipt)
         port.publish(receipt, rows)
         return len(rows)
+
+
+def _fit_ap_optical_rows(readback: bytes) -> tuple[dict[str, object | None], ...]:
+    output = readback.decode("utf-8", errors="strict")
+    if re.search(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]|--\s*more\s*--", output, re.IGNORECASE):
+        raise ValueError("FIT-AP optical response contains controls or incomplete paging")
+    rows = tuple(parse_fit_ap_transceiver_diagnosis_snapshots(output))
+    interfaces = [row.get("optical_interface_normalized") for row in rows]
+    if (
+        not rows or any(type(name) is not str or not name for name in interfaces)
+        or len(set(interfaces)) != len(interfaces)
+        or any(
+            not any(re.fullmatch(r"[-+]?\d+(?:\.\d+)?", str(row.get(field)))
+                    for field in ("rx_power", "tx_power"))
+            for row in rows
+        )
+    ):
+        raise ValueError("FIT-AP optical response contains no positive evidence")
+    return rows

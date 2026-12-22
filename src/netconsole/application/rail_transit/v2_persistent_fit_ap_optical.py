@@ -1,0 +1,122 @@
+"""Publish verified pre-provisioned FIT-AP Raw into a separately approved Dynamic."""
+
+from contextlib import ExitStack
+from dataclasses import asdict, dataclass
+from hashlib import sha256
+import json
+from math import isfinite
+import re
+
+from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import _reserve_persistent_v2_collector
+from netconsole.application.rail_transit.v2_persistent_fit_ap import (
+    FitApOpticalCapture, TrustedFitApTargetApproval, _MAX_OPTICAL_BYTES, _fit_ap_optical_rows,
+)
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+from netconsole.core.runtime_environment import runtime_mode
+from netconsole.core.runtime_mode import RuntimeMode
+from netconsole.core.v2_integer_identity import require_id
+from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
+from netconsole.repositories.v2_persistent_fit_ap_optical import _publish_verified_fit_ap_optical
+from netconsole.repositories.v2_persistent_fit_ap_target import _read_current_fit_ap_address
+from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
+
+_RECEIPT_LIMIT = 4096
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovedFitApOpticalProjection:
+    """Independent host approval of exact capture and already-existing native files."""
+
+    target: TrustedFitApTargetApproval
+    capture: FitApOpticalCapture
+    dynamic_file_id: str
+    raw_directory_id: str
+    raw_file_id: str
+    receipt_file_id: str
+    receipt_sha256: str
+
+    def __post_init__(self) -> None:
+        ids = (self.dynamic_file_id, self.raw_directory_id, self.raw_file_id, self.receipt_file_id)
+        if (
+            type(self.target) is not TrustedFitApTargetApproval
+            or type(self.capture) is not FitApOpticalCapture or self.capture.target != self.target.request
+            or any(type(i) is not str or re.fullmatch("[0-9a-f]{32}", i) is None for i in ids)
+            or len(set(ids)) != len(ids) or self.target.reservation.guard_file_id in ids
+            or type(self.receipt_sha256) is not str or re.fullmatch("[0-9a-f]{64}", self.receipt_sha256) is None
+        ):
+            raise ValueError("FIT-AP optical projection requires independently approved scope and files")
+
+
+def _fit_ap_optical_receipt(
+    capture: FitApOpticalCapture, address: str, payload: bytes, observed_at_ns: int,
+) -> bytes:
+    return json.dumps({
+        "kind": "fit-ap-optical", "schema": 1, "capture": asdict(capture),
+        "address": address, "observed_at_ns": require_id(observed_at_ns),
+        "size": len(payload), "raw_sha256": sha256(payload).hexdigest(),
+    }, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+
+def publish_native_fit_ap_optical(approval: ApprovedFitApOpticalProjection) -> int:
+    """Recheck scope, exact timestamp and Raw while pinned; write Dynamic only."""
+    if runtime_mode() is not RuntimeMode.DESKTOP or type(approval) is not ApprovedFitApOpticalProjection:
+        raise PermissionError("FIT-AP optical native projection requires trusted Desktop approval")
+    capture = approval.capture
+    request = capture.target
+    enrollment = approval.target.reservation.enrollment
+    with (
+        _reserve_persistent_v2_collector(approval.target.reservation) as site,
+        pin_persistent_windows_root(enrollment.root) as root,
+        ExitStack() as held,
+    ):
+        address = _read_current_fit_ap_address(site, request)
+        if address != approval.target.approved_address or (
+            root.volume_id, root.file_id
+        ) != (enrollment.approved_root_volume_id, enrollment.approved_root_file_id):
+            raise PermissionError("FIT-AP optical native root or current target differs from approval")
+
+        layer = site.directory / "raw"
+        domain = layer / "fit_ap_optical"
+        folder = domain / f"session-{capture.session_id}"
+        _pin_raw_object(root, layer, held, directory=True)
+        _pin_raw_object(root, domain, held, directory=True)
+        _, folder_id = _pin_raw_object(root, folder, held, directory=True)
+        raw, raw_id = _pin_raw_object(root, folder / f"{capture.sequence}.raw", held)
+        index, index_id = _pin_raw_object(root, folder / f"{capture.sequence}.receipt", held)
+        if (folder_id, raw_id, index_id) != (approval.raw_directory_id, approval.raw_file_id, approval.receipt_file_id):
+            raise ValueError("FIT-AP optical native Raw identities differ from approval")
+        payload = root.api.read_snapshot(raw, root.api.snapshot_length(raw, _MAX_OPTICAL_BYTES))
+        receipt = root.api.read_snapshot(index, root.api.snapshot_length(index, _RECEIPT_LIMIT))
+        if not payload or sha256(receipt).hexdigest() != approval.receipt_sha256:
+            raise ValueError("FIT-AP optical native Raw receipt is empty or unapproved")
+        metadata = json.loads(receipt)
+        stamp = require_id(metadata.get("observed_at_ns") if type(metadata) is dict else None)
+        if receipt != _fit_ap_optical_receipt(capture, address, payload, stamp):
+            raise ValueError("FIT-AP optical Raw bytes, timestamp or integer scope do not match receipt")
+        rows = _fit_ap_optical_rows(payload)
+
+        dynamic = site.directory / "dynamic.sqlite3"
+        handle, identity = root.api.open_checked(dynamic, held, directory=False, read_control=True, pinned_index=True)
+        root.acl.check(handle, protected=False)
+        if f"{int(identity.volume):016x}" != root.volume_id or bytes(identity.file_id).hex() != approval.dynamic_file_id:
+            raise ValueError("FIT-AP optical native Dynamic differs from approval")
+        _no_live_journals(dynamic)
+        length = root.api.snapshot_length(handle, 1 << 50)
+        _rollback_header(next(root.api.snapshot_chunks(handle, length), b""))
+        _publish_verified_fit_ap_optical(site, tuple((
+            request.fit_ap_id, request.address_id, row["optical_interface_normalized"], request.ac_id,
+            request.target.source_id, request.target.generation_id, stamp, _power(row["rx_power"]),
+            _power(row["tx_power"]), approval.receipt_sha256,
+        ) for row in rows))
+        return len(rows)
+
+
+def _power(value: object) -> float | None:
+    if value is None or value == "":
+        return None
+    if type(value) not in {str, int, float} or re.fullmatch(r"[-+]?\d+(?:\.\d+)?", str(value)) is None:
+        return None
+    number = float(value)
+    if not isfinite(number):
+        raise ValueError("FIT-AP optical power is not finite")
+    return number

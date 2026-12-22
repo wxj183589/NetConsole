@@ -1003,6 +1003,95 @@ def test_abandon_cannot_change_a_committed_history_run(facts_trial):
     assert _snapshot(root) == before and _head_task(tasks) == ("COMPLETED",)
 
 
+def _completed_history_approval(facts, execution, completion):
+    scope = execution.start.scope
+    return facts.TrustedQuickPingCompletedReadApproval(
+        scope.reservation, (b"s" * 16).hex(), scope.tasks_file_id, execution.history_file_id,
+        scope.approved_request, completion.admitted, completion.launch_id, completion.facts_sha256,
+    )
+
+
+def test_prior_read_consumes_independent_evidence_without_execution_or_raw(facts_trial, monkeypatch):
+    facts, execution, tasks, _history, _paths, proof = facts_trial
+    completion = facts.publish_verified_quick_ping_completion(
+        execution, proof(losses=(1,)), current_launch_id=execution.launch_id,
+    )
+    assert completion.probes == 3
+    approved = _completed_history_approval(facts, execution, completion)
+    root = execution.start.scope.reservation.enrollment.root
+    (tasks.parent / "raw" / "quick_ping").rename(tasks.parent / "archive" / "quick_ping")
+    monkeypatch.setattr(facts, "_cold_verified_slot", lambda *_a, **_k: pytest.fail("prior read reopened Raw"))
+    before = _snapshot(root)
+    rows = facts.read_completed_quick_ping_history(approved)
+    assert len(rows) == 3 and rows[1].outcome == "NO_REPLY" and rows[1].rtt_ms is None
+    assert not hasattr(approved, "start") and not hasattr(approved, "slots")
+    with pytest.raises(PermissionError, match="independent"):
+        facts.read_completed_quick_ping_history(execution)
+    for altered, error in (
+        (replace(approved, prior_launch_id="b" * 32), "approved scope"),
+        (replace(approved, static_file_id="b" * 32), "Static file"),
+        (replace(approved, history_file_id="b" * 32), "History differs"),
+        (replace(approved, admitted=replace(approved.admitted, session_id=2)), "completed task"),
+    ):
+        with pytest.raises(ValueError, match=error):
+            facts.read_completed_quick_ping_history(altered)
+    assert _snapshot(root) == before
+
+
+@pytest.mark.parametrize("change", ["rtt", "receive-time"])
+def test_prior_read_detects_changed_rows_even_with_identical_raw_digests(facts_trial, change):
+    facts, execution, _tasks, history, _paths, proof = facts_trial
+    completion = facts.publish_verified_quick_ping_completion(execution, proof(), current_launch_id=execution.launch_id)
+    approved = _completed_history_approval(facts, execution, completion)
+    with sqlite3.connect(history) as db:
+        before = db.execute("SELECT receipt_sha256,run_sha256 FROM quick_ping_facts ORDER BY probe_sequence").fetchall()
+        if change == "rtt":
+            db.execute("UPDATE quick_ping_facts SET rtt_ms=1.5 WHERE probe_sequence=0")
+        else:
+            db.execute("UPDATE quick_ping_facts SET received_at='2026-12-21T12:34:56.789+00:00' WHERE probe_sequence=0")
+        after = db.execute("SELECT receipt_sha256,run_sha256 FROM quick_ping_facts ORDER BY probe_sequence").fetchall()
+    db.close()
+    assert before == after
+    with pytest.raises(ValueError, match="independently approved Facts digest"):
+        facts.read_completed_quick_ping_history(approved)
+
+
+def test_no_completion_witness_before_verified_terminal_commit(facts_trial, monkeypatch):
+    facts, execution, tasks, history, _paths, proof = facts_trial
+    run = proof()
+    with monkeypatch.context() as patch:
+        def fail_terminal(*_args):
+            raise sqlite3.OperationalError("simulated pre-commit terminal failure")
+        patch.setattr(facts, "_mark_quick_ping_complete", fail_terminal)
+        with pytest.raises(sqlite3.OperationalError, match="terminal failure"):
+            facts.publish_verified_quick_ping_completion(execution, run, current_launch_id=execution.launch_id)
+    assert _head_task(tasks) == ("DISPATCH_CLAIMED",)
+    persisted = history.read_bytes()
+    completion = facts.publish_verified_quick_ping_completion(execution, run, current_launch_id=execution.launch_id)
+    assert history.read_bytes() == persisted and _head_task(tasks) == ("COMPLETED",)
+    assert len(facts.read_completed_quick_ping_history(_completed_history_approval(facts, execution, completion))) == 3
+
+
+def test_scope_drift_between_history_and_tasks_commit_cannot_publish_completion(facts_trial, monkeypatch):
+    facts, execution, tasks, history, _paths, proof = facts_trial
+    run = proof()
+    original = facts._publish_verified_facts
+
+    def change_tasks_after_history(*args):
+        original(*args)
+        with sqlite3.connect(tasks) as db:
+            db.execute("UPDATE sessions SET source_id=99")
+        db.close()
+
+    monkeypatch.setattr(facts, "_publish_verified_facts", change_tasks_after_history)
+    with pytest.raises(ValueError, match="terminal state or scope changed"):
+        facts.publish_verified_quick_ping_completion(execution, run, current_launch_id=execution.launch_id)
+    assert _head_task(tasks) == ("DISPATCH_CLAIMED",)
+    with sqlite3.connect(history) as db:
+        assert db.execute("SELECT count(*) FROM quick_ping_facts").fetchone() == (3,)
+    db.close()
+
+
 def test_formal_quick_ping_facts_approval_accepts_a_real_target(facts_trial):
     facts, authority, _tasks, _history, _paths, _proof = facts_trial
     start = collector.TrustedQuickPingDispatchApproval(

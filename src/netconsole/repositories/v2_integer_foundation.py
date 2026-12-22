@@ -67,6 +67,23 @@ def _verify_formal_quick_ping_schema(connection: sqlite3.Connection, domain: str
         raise ValueError(f"Quick Ping {domain} schema cannot contain triggers")
 
 
+_FIT_AP_OPTICAL_DDL = """CREATE TABLE fit_ap_optical_current (
+    observation_id INTEGER PRIMARY KEY CHECK(observation_id > 0),
+    fit_ap_id INTEGER NOT NULL CHECK(fit_ap_id > 0),
+    address_id INTEGER NOT NULL CHECK(address_id > 0),
+    interface TEXT NOT NULL CHECK(length(interface) BETWEEN 1 AND 80),
+    ac_id INTEGER NOT NULL CHECK(ac_id > 0),
+    source_id INTEGER NOT NULL CHECK(source_id > 0),
+    generation_id INTEGER NOT NULL CHECK(generation_id > 0),
+    observed_at_ns INTEGER NOT NULL CHECK(observed_at_ns > 0),
+    rx_dbm REAL,
+    tx_dbm REAL,
+    evidence TEXT NOT NULL CHECK(length(evidence) = 64),
+    CHECK(rx_dbm IS NOT NULL OR tx_dbm IS NOT NULL),
+    UNIQUE(fit_ap_id,address_id,interface)
+) STRICT"""
+
+
 _STORES = {
     "static": """
         CREATE TABLE organizations (
@@ -711,6 +728,8 @@ def _build_integer_site(
                 "domain TEXT NOT NULL, version INTEGER NOT NULL) STRICT;" + schema,
             )
             connection.execute("INSERT INTO site_meta VALUES (?, ?, ?)", (site_id, domain, _SCHEMA_VERSION))
+            if domain == "dynamic":
+                connection.execute(_FIT_AP_OPTICAL_DDL)
             if include_formal_quick_ping and domain in _FORMAL_QUICK_PING_SCHEMA:
                 connection.execute(_FORMAL_QUICK_PING_SCHEMA[domain][1])
             if include_heartbeat_test_history and domain == "history":

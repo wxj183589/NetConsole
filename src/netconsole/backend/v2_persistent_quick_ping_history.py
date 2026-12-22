@@ -4,7 +4,8 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (
-    TrustedQuickPingFactsApproval, read_published_quick_ping_facts,
+    TrustedQuickPingCompletedReadApproval, TrustedQuickPingFactsApproval,
+    read_completed_quick_ping_history, read_published_quick_ping_facts,
 )
 from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
 from netconsole.repositories.v2_persistent_quick_ping_facts import PublishedQuickPingFact
@@ -40,15 +41,15 @@ class TrustedQuickPingPriorRunApproval:
     """Host evidence of one persisted launch, scoped to the current product launch."""
 
     audience_launch_id: str
-    completed: TrustedQuickPingFactsApproval
+    completed: TrustedQuickPingCompletedReadApproval
 
     def __post_init__(self) -> None:
         if (
-            type(self.completed) is not TrustedQuickPingFactsApproval
+            type(self.completed) is not TrustedQuickPingCompletedReadApproval
             or type(self.audience_launch_id) is not str
             or len(self.audience_launch_id) != 32
             or any(char not in "0123456789abcdef" for char in self.audience_launch_id)
-            or self.audience_launch_id == self.completed.launch_id
+            or self.audience_launch_id == self.completed.prior_launch_id
         ):
             raise ValueError("Quick Ping prior-run evidence requires distinct prior and audience launches")
 
@@ -80,12 +81,28 @@ def read_prior_quick_ping_history(
     if type(approval) is not TrustedQuickPingPriorRunApproval:
         raise PermissionError("independent Quick Ping prior-run approval is required")
     run = approval.completed
-    admitted = run.start.approved_admission
+    admitted = run.admitted
     if (
         approval.audience_launch_id != current_launch_id
-        or run.launch_id != prior_launch_id
-        or run.start.scope.reservation.enrollment != enrollment
+        or run.prior_launch_id != prior_launch_id
+        or run.reservation.enrollment != enrollment
         or (admitted.task_id, admitted.session_id) != (task_id, session_id)
     ):
         raise PermissionError("Quick Ping prior-run scope changed")
-    return read_published_quick_ping_facts(run)
+    return read_completed_quick_ping_history(run)
+
+
+@dataclass(frozen=True, slots=True)
+class TrustedQuickPingPriorRunReader:
+    """Pin the product audience to a first-party read-only Host intent loader."""
+
+    enrollment: TrustedV2CatalogEnrollment
+    current_launch_id: str
+    read_proof: Callable[[str, int, int], tuple[PublishedQuickPingFact, ...]] = field(repr=False)
+
+    def __post_init__(self) -> None:
+        if type(self.enrollment) is not TrustedV2CatalogEnrollment or not callable(self.read_proof):
+            raise TypeError("Quick Ping prior-run reader requires independently bound Host intent")
+
+    def matches(self, enrollment: TrustedV2CatalogEnrollment, launch_id: str) -> bool:
+        return self.enrollment == enrollment and self.current_launch_id == launch_id

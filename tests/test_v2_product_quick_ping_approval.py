@@ -15,7 +15,9 @@ from netconsole.backend import v2_persistent_catalog_child as child
 from netconsole.backend import v2_persistent_product_child as product
 from netconsole.backend import v2_persistent_quick_ping_history as history
 from netconsole.backend import v2_product_host_approval as owner
-from netconsole.backend.v2_product_quick_ping_approval import read_product_quick_ping_approval
+from netconsole.backend.v2_product_quick_ping_approval import (
+    read_product_prior_quick_ping_history, read_product_quick_ping_approval,
+)
 from netconsole.repositories.v2_persistent_quick_ping_facts import PublishedQuickPingFact
 from netconsole.storage import v2_host_operator_approval as storage
 from netconsole.storage.v2_catalog_operator_receipt import (
@@ -53,6 +55,8 @@ def enrolled(monkeypatch):
 
     def open_checked(path, _held, **kwargs):
         captured.paths.append(path)
+        if path == location.directory / "product-quick-ping-history-approval.json":
+            raise FileNotFoundError(path)
         assert path == location.directory / "product-quick-ping-approval.json"
         assert kwargs == dict(directory=False, read_control=True, snapshot_reader=True)
         if captured.disabled:
@@ -256,8 +260,14 @@ def test_prior_run_reader_requires_independent_exact_evidence_after_restart(enro
     f = enrolled
     approval, live = read_product_quick_ping_approval(f.selection, f.receipt, _LAUNCH)
     new_launch = "a" * 32
-    evidence = history.TrustedQuickPingPriorRunApproval(new_launch, approval)
-    admitted = approval.start.approved_admission
+    completed = history.TrustedQuickPingCompletedReadApproval(
+        reservation=approval.start.scope.reservation, static_file_id=live.approved_static_file_id,
+        tasks_file_id=approval.start.scope.tasks_file_id, history_file_id=approval.history_file_id,
+        request=approval.start.scope.approved_request, admitted=approval.start.approved_admission,
+        prior_launch_id=_LAUNCH, expected_facts_sha256="a" * 64,
+    )
+    evidence = history.TrustedQuickPingPriorRunApproval(new_launch, completed)
+    admitted = completed.admitted
     result = (PublishedQuickPingFact(0, "2026-12-22T02:00:00Z", "REPLY", 2.25, "a" * 64),)
     observed = []
 
@@ -270,9 +280,9 @@ def test_prior_run_reader_requires_independent_exact_evidence_after_restart(enro
                       session_id=admitted.session_id, read_host_approval=lambda: evidence)
         return history.read_prior_quick_ping_history(site, **(kwargs | overrides))
 
-    monkeypatch.setattr(history, "read_published_quick_ping_facts", read_exact)
+    monkeypatch.setattr(history, "read_completed_quick_ping_history", read_exact)
     with pytest.raises(ValueError, match="distinct"):
-        history.TrustedQuickPingPriorRunApproval(_LAUNCH, approval)
+        history.TrustedQuickPingPriorRunApproval(_LAUNCH, completed)
     with pytest.raises(PermissionError):
         read(replace(live.catalog, site_id=_SITE + 1))
     with pytest.raises(PermissionError):
@@ -286,12 +296,12 @@ def test_prior_run_reader_requires_independent_exact_evidence_after_restart(enro
             read(**change)
     assert observed == []
     assert read() == result
-    assert observed == [approval]
+    assert observed == [completed]
 
     def damaged(_run):
         raise ValueError("published Facts proof changed")
 
-    monkeypatch.setattr(history, "read_published_quick_ping_facts", damaged)
+    monkeypatch.setattr(history, "read_completed_quick_ping_history", damaged)
     with pytest.raises(ValueError, match="Facts proof"):
         read()
 
@@ -331,3 +341,108 @@ def test_successful_product_start_discloses_only_exact_approved_history_task_ids
         assert result.json()["task_id"] == 15 and result.json()["session_id"] == 16
     else:
         assert result.status_code == 403 and not calls and "task_id" not in result.json()
+
+
+def test_protected_history_intent_is_not_dispatch_authority_and_is_reread(enrolled, monkeypatch):
+    f = enrolled
+    before, live = read_product_quick_ping_approval(f.selection, f.receipt, _LAUNCH)
+    path = f.selection.location.directory / "product-quick-ping-history-approval.json"
+    payload = {key: value for key, value in f.fields.items() if key not in {
+        "slots", "approved_address", "raw_directory_id",
+    }}
+    payload.update(kind="netconsole-v2-product-quick-ping-history-approval", prior_launch_id=_LAUNCH,
+                   static_snapshot_sha256=f.receipt.static_snapshot_sha256, expected_facts_sha256="a" * 64)
+    events = []
+    revoked = False
+
+    @contextmanager
+    def pinned(directory):
+        assert directory == f.selection.location.directory
+
+        def open_checked(candidate, _held, **kwargs):
+            if candidate == f.selection.location.directory / "product-quick-ping-approval.json":
+                raise FileNotFoundError(candidate)
+            assert candidate == path
+            assert kwargs == dict(directory=False, read_control=True, snapshot_reader=True)
+            events.append("open")
+            if revoked:
+                raise FileNotFoundError(path)
+            return object(), SimpleNamespace(volume=1)
+
+        raw = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+        try:
+            yield SimpleNamespace(
+                file_id=f.selection.location.file_id, volume_id=_VOLUME,
+                api=SimpleNamespace(open_checked=open_checked, read_snapshot=lambda _handle, _length: raw,
+                                    snapshot_length=lambda _handle, _limit: len(raw)),
+                acl=SimpleNamespace(check=lambda _handle, protected: events.append("acl")),
+            )
+        finally:
+            events.append("unpin")
+
+    def proof(approval):
+        assert approval.reservation == before.start.scope.reservation
+        assert approval.admitted == before.start.approved_admission
+        assert approval.prior_launch_id == _LAUNCH
+        assert approval.expected_facts_sha256 == "a" * 64
+        events.append("verified")
+        return ()
+
+    def read(**changes):
+        scope = dict(current_launch_id="a" * 32, prior_launch_id=_LAUNCH, task_id=15, session_id=16)
+        return read_product_prior_quick_ping_history(f.selection, f.receipt, live.catalog, **(scope | changes))
+
+    monkeypatch.setattr(storage, "_protected_profile", pinned)
+    monkeypatch.setattr(history, "read_completed_quick_ping_history", proof)
+    assert read() == ()
+    assert events == ["open", "acl", "verified", "unpin"]
+    for scope in (dict(prior_launch_id="1" * 32), dict(task_id=14), dict(session_id=15),
+                  dict(current_launch_id=_LAUNCH)):
+        with pytest.raises(PermissionError):
+            read(**scope)
+    for key, bad in (("kind", f.fields["kind"]), ("static_snapshot_sha256", "0" * 64),
+                     ("prior_launch_id", "not-an-original-launch")):
+        original = payload[key]
+        payload[key] = bad
+        with pytest.raises((PermissionError, ValueError)):
+            read()
+        payload[key] = original
+    revoked = True
+    with pytest.raises(PermissionError, match="absent"):
+        read()
+    assert events.count("verified") == 1
+
+    revoked = False
+    new_launch = "a" * 32
+    bound, live_static = owner.ProductCollectorApprovalProvider().bind(f.selection, f.receipt, new_launch)
+    assert live_static is None and bound.quick_ping_application_factory is None and bound.quick_ping_history is None
+
+    @contextmanager
+    def pinned_catalog(enrollment):
+        assert enrollment == live.catalog
+        yield SimpleNamespace(site_id=_SITE, active=lambda: True)
+
+    monkeypatch.setattr(catalog, "open_pinned_catalog_scope", pinned_catalog)
+    token = "s" * 32
+    params = {"site_id": str(_SITE), "launch_id": new_launch, "prior_launch_id": _LAUNCH,
+              "task_id": "15", "session_id": "16"}
+    headers = {"x-netconsole-session": token}
+    url = "/api/v2/integer/quick-ping/history"
+    opts = dict(session_token=token, launch_id=new_launch, quick_ping_prior_history=bound.quick_ping_prior_history)
+    with catalog.open_v2_persistent_catalog(live.catalog, **opts) as app, TestClient(app) as client:
+        assert client.get(url, params=params).status_code == 401
+        for key in ("prior_launch_id", "session_id", "task_id"):
+            assert client.get(url, params={**params, key: "1"}, headers=headers).status_code == 403
+        for key in ("site_id", "launch_id"):
+            assert client.get(url, params={**params, key: "1"}, headers=headers).status_code == 409
+        assert events.count("verified") == 1
+        response = client.get(url, params=params, headers=headers)
+        assert response.status_code == 200
+        assert response.json() == {
+            **params, "task_id": 15, "session_id": 16, "facts": [],
+            "model": "netconsole-v2-integer", "schema_version": 1,
+        }
+        assert response.headers["cache-control"] == "no-store"
+        revoked = True
+        assert client.get(url, params=params, headers=headers).status_code == 403
+        assert events.count("verified") == 2

@@ -49,8 +49,17 @@ target, or a new grant. The reader rechecks the grant, uses the existing
 read-only pinned Tasks/History reader, and refuses incomplete tasks rather
 than treating them as empty history. The response returns probe sequence,
 receive time, outcome, and nullable RTT, not internal receipt hashes.
-This does not start or retry a collector, reverify Raw, or authorize opening
-a previous launch's History after a restart.
+This does not start or retry a collector or reverify Raw.
+
+When `prior_launch_id` is supplied, the current `launch_id` still binds the
+authenticated product launch. That request can read only the exact prior run
+selected by a separate `product-quick-ping-history-approval.json` in the
+native protected operator control directory. Its distinct purpose, enrollment,
+original launch, task/session and committed Facts digest are checked; it
+does not grant collection. Removing the intent revokes subsequent reads.
+No native product command currently issues this independent history intent.
+The conditional route is tested with synthetic owner evidence, not an
+end-to-end Windows restart acceptance.
 
 ## Explicit operator preparation (Windows source distribution)
 

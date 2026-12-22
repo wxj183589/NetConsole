@@ -10,7 +10,9 @@ from fastapi import FastAPI, HTTPException, Query, Response
 
 from netconsole.backend.desktop_session import DesktopSessionMiddleware
 from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingDesktopApplication
-from netconsole.backend.v2_persistent_quick_ping_history import TrustedQuickPingHistoryReader
+from netconsole.backend.v2_persistent_quick_ping_history import (
+    TrustedQuickPingHistoryReader, TrustedQuickPingPriorRunReader,
+)
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
 from netconsole.repositories.v2_persistent_catalog import (
@@ -73,6 +75,7 @@ def open_v2_persistent_catalog(
     quick_ping_application_factory=None, syslog_application_factory=None,
     live_static_enrollment: TrustedLiveStaticCatalogEnrollment | None = None,
     quick_ping_history: TrustedQuickPingHistoryReader | None = None,
+    quick_ping_prior_history: TrustedQuickPingPriorRunReader | None = None,
 ) -> Iterator[FastAPI]:
     """The authenticated backend capability, scoped to the parent-owned lease.
 
@@ -91,6 +94,11 @@ def open_v2_persistent_catalog(
         or not quick_ping_history.matches(enrollment, launch_id)
     ):
         raise ValueError("Quick Ping History approval does not match the Catalog launch")
+    if quick_ping_prior_history is not None and (
+        type(quick_ping_prior_history) is not TrustedQuickPingPriorRunReader
+        or not quick_ping_prior_history.matches(enrollment, launch_id)
+    ):
+        raise ValueError("Quick Ping prior-run History approval does not match the Catalog launch")
     if live_static_enrollment is None:
         lease = open_pinned_catalog_scope(enrollment)
     else:
@@ -305,25 +313,34 @@ def open_v2_persistent_catalog(
         @app.get("/api/v2/integer/quick-ping/history")
         def quick_ping_history_read(
             response: Response, site_id: str, launch_id: str, task_id: str, session_id: str,
+            prior_launch_id: str | None = None,
         ) -> dict:
             scope(site_id, response)
             if launch_id != binding["launch_id"]:
                 raise HTTPException(409, "persistent V2 launch scope changed", headers=_NO_STORE)
-            if quick_ping_history is None:
+            if prior_launch_id is None and quick_ping_history is None:
                 raise HTTPException(403, "operator Quick Ping History approval required", headers=_NO_STORE)
-            admitted = quick_ping_history.approval.start.approved_admission
-            if (_optional_id(task_id), _optional_id(session_id)) != (admitted.task_id, admitted.session_id):
-                raise HTTPException(409, "Quick Ping History task scope changed", headers=_NO_STORE)
+            requested_task, requested_session = _optional_id(task_id), _optional_id(session_id)
+            if prior_launch_id is None:
+                admitted = quick_ping_history.approval.start.approved_admission
+                if (requested_task, requested_session) != (admitted.task_id, admitted.session_id):
+                    raise HTTPException(409, "Quick Ping History task scope changed", headers=_NO_STORE)
+            elif quick_ping_prior_history is None or requested_task is None or requested_session is None:
+                raise HTTPException(403, "operator Quick Ping History approval required", headers=_NO_STORE)
             if not site.active():
                 raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
             try:
-                probes = quick_ping_history.read()
+                if prior_launch_id is None:
+                    probes = quick_ping_history.read()
+                else:
+                    probes = quick_ping_prior_history.read_proof(prior_launch_id, requested_task, requested_session)
             except PermissionError:
                 raise HTTPException(403, "operator Quick Ping History approval required", headers=_NO_STORE) from None
             except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
                 raise HTTPException(503, "Quick Ping History unavailable", headers=_NO_STORE) from None
             return {
-                **binding, "task_id": encode_id(admitted.task_id), "session_id": encode_id(admitted.session_id),
+                **binding, "task_id": encode_id(requested_task), "session_id": encode_id(requested_session),
+                **({"prior_launch_id": prior_launch_id} if prior_launch_id is not None else {}),
                 "facts": [
                     {"probe_sequence": p.probe_sequence, "received_at": p.received_at,
                      "outcome": p.outcome, "rtt_ms": p.rtt_ms}
