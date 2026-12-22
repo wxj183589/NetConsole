@@ -209,8 +209,7 @@ def test_integer_runtime_native_device_crud_is_scoped_and_keeps_addresses_indepe
         assert created.status_code == 200
         device_id = created.json()["device_id"]
         updated = {
-            **payload, "name": "managed switch renamed", "org_id": None,
-            "primary_address": None, "backup_address": "2001:db8::41",
+            "name": "managed switch renamed", "kind": "switch", "org_id": None,
         }
         assert client.put(
             f"/api/v2/integer/catalog/devices/{device_id}",
@@ -225,8 +224,22 @@ def test_integer_runtime_native_device_crud_is_scoped_and_keeps_addresses_indepe
         assert body["device"]["name"] == "managed switch renamed"
         assert body["device"]["org_id"] is None
         assert [(row["role"], row["address"]) for row in body["addresses"]["items"]] == [
-            ("BACKUP", "2001:db8::41"),
+            ("PRIMARY", "192.0.2.41"),
         ]
+        address_id = body["addresses"]["items"][0]["address_id"]
+        unsafe = {
+            **payload, "name": "managed switch renamed", "org_id": None,
+            "primary_address": None, "backup_address": "2001:db8::41",
+        }
+        refused = client.put(
+            f"/api/v2/integer/catalog/devices/{device_id}",
+            params={"site_id": scope["site_id"]}, headers=headers, json=unsafe,
+        )
+        assert refused.status_code == 400
+        assert client.get(
+            f"/api/v2/integer/catalog/devices/{device_id}",
+            params={"site_id": scope["site_id"]}, headers=headers,
+        ).json()["addresses"]["items"][0]["address_id"] == address_id
         assert client.delete(
             f"/api/v2/integer/catalog/devices/{device_id}",
             params={"site_id": scope["site_id"]}, headers=headers,

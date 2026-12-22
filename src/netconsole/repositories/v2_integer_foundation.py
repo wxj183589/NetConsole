@@ -388,6 +388,8 @@ _STATIC_COLLECTION_PROJECTIONS = (
     ("syslog_settings", ("site_id", "bind_address", "port", "tcp_enabled", "udp_enabled"), (0,)),
 )
 
+_UNCHANGED_ADDRESS = object()
+
 
 def _scoped(root: Path) -> Path:
     approved = safe_path(test_data_root_base() / "_runs")
@@ -628,18 +630,16 @@ class IntegerSite:
         *,
         kind: str = "other",
         org_id: int | None = None,
-        primary_address: str | None = None,
-        backup_address: str | None = None,
+        primary_address: str | None | object = _UNCHANGED_ADDRESS,
+        backup_address: str | None | object = _UNCHANGED_ADDRESS,
         device_id: int | None = None,
     ) -> int:
-        """Create or replace one native Static device record atomically."""
+        """Create a device or safely edit metadata without changing address identity."""
         name = _name(name)
         if kind not in {"switch", "ac", "fit_ap", "mr", "other"}:
             raise ValueError("invalid V2 device kind")
         if org_id is not None:
             org_id = require_id(org_id)
-        primary_address = _management_address(primary_address)
-        backup_address = _management_address(backup_address)
         if device_id is not None:
             device_id = require_id(device_id)
         with closing(self._open("static", writable=True)) as connection, connection:
@@ -649,25 +649,45 @@ class IntegerSite:
             ).fetchone() is None:
                 raise ValueError("device organization does not exist in this site")
             if device_id is None:
+                primary_address = _management_address(None if primary_address is _UNCHANGED_ADDRESS else primary_address)
+                backup_address = _management_address(None if backup_address is _UNCHANGED_ADDRESS else backup_address)
                 device_id = require_id(connection.execute(
                     "INSERT INTO devices(name,kind,org_id) VALUES (?, ?, ?)",
                     (name, kind, org_id),
                 ).lastrowid)
             else:
                 row = connection.execute(
-                    "SELECT retired FROM devices WHERE device_id = ?", (device_id,),
+                    "SELECT retired, kind FROM devices WHERE device_id = ?", (device_id,),
                 ).fetchone()
                 if row is None:
                     raise ValueError("V2 device does not exist")
                 if row[0]:
                     raise ValueError("retired V2 device cannot be edited")
+                if kind != row[1] and connection.execute(
+                    "SELECT 1 FROM fit_ap_ac WHERE fit_ap_id = ? OR ac_id = ? LIMIT 1",
+                    (device_id, device_id),
+                ).fetchone() is not None:
+                    raise ValueError("device kind cannot change while an AC/FIT-AP relationship exists")
+                if (primary_address is _UNCHANGED_ADDRESS) != (backup_address is _UNCHANGED_ADDRESS):
+                    raise ValueError("both management addresses must be supplied together")
+                if primary_address is not _UNCHANGED_ADDRESS:
+                    requested_addresses = {
+                        (role, address) for role, address in (
+                            ("PRIMARY", _management_address(primary_address)),
+                            ("BACKUP", _management_address(backup_address)),
+                        ) if address is not None
+                    }
+                    current_addresses = set(connection.execute(
+                        "SELECT role, address FROM management_addresses WHERE device_id = ?",
+                        (device_id,),
+                    ).fetchall())
+                    if requested_addresses != current_addresses:
+                        raise ValueError("existing management addresses cannot be replaced or removed safely")
                 connection.execute(
                     "UPDATE devices SET name = ?, kind = ?, org_id = ? WHERE device_id = ?",
                     (name, kind, org_id, device_id),
                 )
-                connection.execute(
-                    "DELETE FROM management_addresses WHERE device_id = ?", (device_id,),
-                )
+                return device_id
             for role, address in (("PRIMARY", primary_address), ("BACKUP", backup_address)):
                 if address is not None:
                     connection.execute(

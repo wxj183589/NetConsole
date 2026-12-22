@@ -84,14 +84,16 @@ describe('V2 integer catalog API', () => {
     }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
     vi.stubGlobal('fetch', fetchMock)
     const payload = { name: 'switch', kind: 'switch', org_id: '7', primary_address: '192.0.2.1', backup_address: null }
+    const updatePayload = { name: 'switch', kind: 'switch', org_id: '7' }
 
     await createIntegerCatalogDevice('41', payload)
-    await updateIntegerCatalogDevice('41', '9007199254740993', payload)
+    await updateIntegerCatalogDevice('41', '9007199254740993', updatePayload)
     await retireIntegerCatalogDevice('41', '9007199254740993')
 
-    expect(fetchMock.mock.calls.map(([url, init]) => [String(url), init?.method, init?.body])).toEqual([
+    const calls = fetchMock.mock.calls as unknown as Array<[RequestInfo | URL, RequestInit?]>
+    expect(calls.map(([url, init]) => [String(url), init?.method, init?.body])).toEqual([
       ['/api/v2/integer/catalog/devices?site_id=41', 'POST', JSON.stringify(payload)],
-      ['/api/v2/integer/catalog/devices/9007199254740993?site_id=41', 'PUT', JSON.stringify(payload)],
+      ['/api/v2/integer/catalog/devices/9007199254740993?site_id=41', 'PUT', JSON.stringify(updatePayload)],
       ['/api/v2/integer/catalog/devices/9007199254740993?site_id=41', 'DELETE', undefined],
     ])
   })

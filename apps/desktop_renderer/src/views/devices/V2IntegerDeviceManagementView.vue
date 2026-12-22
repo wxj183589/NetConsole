@@ -6,7 +6,7 @@ import {
   createIntegerCatalogDevice, getIntegerCatalogDevice, getIntegerCatalogSiteProfile, getIntegerQuickPingHistory, listIntegerCatalogDevices, listIntegerCatalogOrganizations,
   integerQuickPingIdText, quickPingScopeMatches, validIntegerId, startIntegerQuickPing, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerCatalogOrganization,
   formatQuickPingCorrelation, parseQuickPingCorrelation, quickPingHistoryTarget, retireIntegerCatalogDevice, type IntegerDeviceWritePayload,
-  type IntegerQuickPingFact, type IntegerWireId, updateIntegerCatalogDevice,
+  type IntegerQuickPingFact, type IntegerWireId, type IntegerDeviceUpdatePayload, updateIntegerCatalogDevice,
 } from '../../api/v2IntegerCatalog'
 import V2FitApOpticalPanel from './V2FitApOpticalPanel.vue'
 import V2IntegerSyslogView from './V2IntegerSyslogView.vue'
@@ -325,6 +325,11 @@ function editorPayload(): IntegerDeviceWritePayload {
   }
 }
 
+function editorMetadataPayload(): IntegerDeviceUpdatePayload {
+  const payload = editorPayload()
+  return { name: payload.name, kind: payload.kind, org_id: payload.org_id }
+}
+
 async function saveEditor(): Promise<void> {
   if (props.persistentReadOnly) return
   const payload = editorPayload()
@@ -336,7 +341,7 @@ async function saveEditor(): Promise<void> {
   editorError.value = ''
   try {
     const result = editorDeviceId.value
-      ? await updateIntegerCatalogDevice(props.expectedSiteId, editorDeviceId.value, payload)
+      ? await updateIntegerCatalogDevice(props.expectedSiteId, editorDeviceId.value, editorMetadataPayload())
       : await createIntegerCatalogDevice(props.expectedSiteId, payload)
     if (String(result.site_id) !== props.expectedSiteId || result.launch_id !== props.expectedLaunchId) {
       throw new Error('设备保存结果与当前局点不匹配')
@@ -879,8 +884,9 @@ onBeforeUnmount(() => {
         <label>组织
           <select v-model="editorOrganization"><option value="">未关联组织</option><option v-for="organization in organizations" :key="String(organization.org_id)" :value="String(organization.org_id)">{{ organization.name }} · {{ organization.kind }}</option></select>
         </label>
-        <label>主地址（可选） <input v-model="editorPrimaryAddress" inputmode="url" maxlength="45" placeholder="IPv4 / IPv6" /></label>
-        <label>备用地址（可选） <input v-model="editorBackupAddress" inputmode="url" maxlength="45" placeholder="IPv4 / IPv6" /></label>
+        <label>主地址（可选） <input v-model="editorPrimaryAddress" :disabled="Boolean(editorDeviceId)" inputmode="url" maxlength="45" placeholder="IPv4 / IPv6" /></label>
+        <label>备用地址（可选） <input v-model="editorBackupAddress" :disabled="Boolean(editorDeviceId)" inputmode="url" maxlength="45" placeholder="IPv4 / IPv6" /></label>
+        <p v-if="editorDeviceId" class="editor-note">已有管理地址保持原身份；地址替换或删除需独立的安全生命周期操作。</p>
         <p v-if="editorError" role="alert">{{ editorError }}</p>
         <button type="submit" :disabled="editorSaving">{{ editorSaving ? '保存中…' : '保存设备' }}</button>
       </form>

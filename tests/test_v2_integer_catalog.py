@@ -60,7 +60,7 @@ def test_catalog_uses_bounded_keyset_pages_and_keeps_retired_rows(isolated):
     assert not final.has_more and final.next_cursor is None and final.items == []
 
 
-def test_native_device_save_replaces_independent_addresses_and_organization(isolated):
+def test_native_device_metadata_edit_preserves_address_ids_and_history(isolated):
     site = foundation.initialize_integer_site(isolated, 71)
     org = site.register_organization("station", "station")
 
@@ -72,20 +72,81 @@ def test_native_device_save_replaces_independent_addresses_and_organization(isol
     assert detail is not None
     assert detail.device.org_id == org
     assert [(item.role, item.address) for item in detail.addresses.items] == [("PRIMARY", "192.0.2.10")]
+    primary_id = detail.addresses.items[0].address_id
+
+    with closing(site._open("history", writable=True)) as connection, connection:
+        connection.execute(
+            "INSERT INTO device_events(device_id,session_id,observed_at_ns,event_kind) VALUES (?,?,?,?)",
+            (device_id, 1, 1, "inventory"),
+        )
+        connection.execute(
+            "INSERT INTO quick_ping_test_samples_v1 VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (1, 1, 1, 1, 1, device_id, primary_id, "PRIMARY", "a" * 64,
+             "2026-12-22T00:00:00Z", 0, 1, 1.0),
+        )
 
     site.save_device(
         "switch-1-renamed", kind="switch", org_id=None, device_id=device_id,
-        primary_address=None, backup_address="2001:db8::10",
     )
     updated = catalog.IntegerCatalog(site).get_device(device_id)
     assert updated is not None
     assert updated.device.name == "switch-1-renamed" and updated.device.org_id is None
-    assert [(item.role, item.address) for item in updated.addresses.items] == [("BACKUP", "2001:db8::10")]
+    assert [(item.address_id, item.role, item.address) for item in updated.addresses.items] == [
+        (primary_id, "PRIMARY", "192.0.2.10"),
+    ]
+    with closing(site._open("history")) as connection:
+        assert connection.execute(
+            "SELECT address_id FROM quick_ping_test_samples_v1 WHERE device_id = ?", (device_id,),
+        ).fetchone() == (primary_id,)
+
+    with pytest.raises(ValueError, match="cannot be replaced or removed safely"):
+        site.save_device(
+            "switch-1-renamed", kind="switch", org_id=None, device_id=device_id,
+            primary_address=None, backup_address="2001:db8::10",
+        )
+    assert catalog.IntegerCatalog(site).get_device(device_id).addresses.items[0].address_id == primary_id
 
     with pytest.raises(ValueError, match="concrete IP"):
         site.save_device("invalid", primary_address="not-an-ip")
     with pytest.raises(ValueError, match="organization"):
         site.save_device("invalid", org_id=999)
+
+
+def test_native_device_metadata_edit_preserves_multiple_addresses_and_retirement(isolated):
+    site = foundation.initialize_integer_site(isolated, 72)
+    org = site.register_organization("station", "station")
+    device_id = site.save_device(
+        "switch", kind="switch", org_id=org,
+        primary_address="192.0.2.20", backup_address="2001:db8::20",
+    )
+    site.register_management_address(device_id, "PRIMARY", "192.0.2.21")
+    site.register_management_address(device_id, "BACKUP", "2001:db8::21")
+    before = catalog.IntegerCatalog(site).get_device(device_id)
+    assert before is not None
+    expected = [(item.address_id, item.role, item.address) for item in before.addresses.items]
+
+    site.save_device("renamed", kind="switch", org_id=None, device_id=device_id)
+    after = catalog.IntegerCatalog(site).get_device(device_id)
+    assert after is not None
+    assert [(item.address_id, item.role, item.address) for item in after.addresses.items] == expected
+
+    site.retire_device(device_id)
+    retired = catalog.IntegerCatalog(site).get_device(device_id)
+    assert retired is not None and retired.device.retired
+    assert [(item.address_id, item.role, item.address) for item in retired.addresses.items] == expected
+
+    with pytest.raises(ValueError, match="retired V2 device"):
+        site.save_device("nope", device_id=device_id)
+
+
+def test_native_device_kind_change_refuses_existing_fit_ap_relation(isolated):
+    site = foundation.initialize_integer_site(isolated, 73)
+    fit_ap = site.save_device("fit-ap", kind="fit_ap")
+    ac = site.save_device("ac", kind="ac")
+    site.enroll_fit_ap(fit_ap, ac)
+
+    with pytest.raises(ValueError, match="AC/FIT-AP relationship"):
+        site.save_device("fit-ap", kind="switch", device_id=fit_ap)
 
 
 def test_catalog_is_read_only_and_rejects_unbounded_or_nonpositive_cursors(isolated):

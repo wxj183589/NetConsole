@@ -569,10 +569,13 @@ def _build_integer_runtime(
             "ports": wire_page(record.ports),
         }
 
-    def write_device_payload(payload: object) -> dict[str, object | None]:
-        if type(payload) is not dict or set(payload) != {
-            "name", "kind", "org_id", "primary_address", "backup_address",
-        }:
+    def write_device_payload(payload: object, *, allow_address_omission: bool = False) -> dict[str, object | None]:
+        metadata_fields = {"name", "kind", "org_id"}
+        address_fields = {"primary_address", "backup_address"}
+        if type(payload) is not dict or set(payload) not in (
+            {"name", "kind", "org_id", "primary_address", "backup_address"},
+            metadata_fields if allow_address_omission else set(),
+        ):
             raise HTTPException(status_code=422, detail="device payload must contain the native V2 fields")
         if type(payload["name"]) is not str or type(payload["kind"]) is not str:
             raise HTTPException(status_code=422, detail="device name and kind are required")
@@ -580,7 +583,9 @@ def _build_integer_runtime(
         for key in ("org_id",):
             value = payload[key]
             values[key] = None if value is None else require_catalog_id(str(value))
-        for key in ("primary_address", "backup_address"):
+        for key in address_fields:
+            if key not in payload:
+                continue
             value = payload[key]
             if value is not None and type(value) is not str:
                 raise HTTPException(status_code=422, detail=f"{key} must be a string or null")
@@ -602,7 +607,7 @@ def _build_integer_runtime(
     def update_integer_device(response: Response, site_id: str, device_id: str, payload: object = Body(...)) -> dict:
         response.headers["Cache-Control"] = "no-store"
         require_catalog_site(site_id)
-        values = write_device_payload(payload)
+        values = write_device_payload(payload, allow_address_omission=True)
         try:
             saved_id = site.save_device(**values, device_id=require_catalog_id(device_id))
         except (DatabaseError, ValueError) as exc:

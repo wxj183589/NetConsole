@@ -119,6 +119,8 @@ export interface IntegerDeviceWritePayload {
   backup_address: string | null
 }
 
+export type IntegerDeviceUpdatePayload = Pick<IntegerDeviceWritePayload, 'name' | 'kind' | 'org_id'>
+
 export interface IntegerDeviceWriteResult {
   launch_id: string
   site_id: IntegerWireId
@@ -136,7 +138,7 @@ export function createIntegerCatalogDevice(
 }
 
 export function updateIntegerCatalogDevice(
-  siteId: string, deviceId: string, payload: IntegerDeviceWritePayload,
+  siteId: string, deviceId: string, payload: IntegerDeviceUpdatePayload,
 ): Promise<IntegerDeviceWriteResult> {
   return apiRequest<IntegerDeviceWriteResult>(
     `/api/v2/integer/catalog/devices/${encodeURIComponent(deviceId)}?site_id=${encodeURIComponent(siteId)}`,
