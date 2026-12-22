@@ -17,6 +17,7 @@ const stats = { sent: 2, received: 1, lost: 1, loss_rate_percent: 50, min_rtt_ms
 const run = { run_id: 'run-1', state: 'RUNNING', targets: [], stats, target_stats: {}, recent_samples: [], started_at: '2026-01-01', ended_at: '', error: '' }
 const completedRun = { ...run, state: 'COMPLETED', ended_at: '2026-01-01T00:10:00Z', targets: [{ target_ip: '192.0.2.1' }] }
 const trains = [{ train_id: 't1', train_no: '001', endpoints: [{ endpoint: 'CT', mr_id: 'm1', mr_name: 'MR1', management_ip: '192.0.2.1', backup_management_ip: '192.0.2.2' }] }]
+const statusRenderOptions = { global: { stubs: { ElTag: { template: '<span class="el-tag"><slot /></span>' } } } }
 
 beforeEach(() => setRendererFeaturesForTest({ 'capability.ground_unattended.quick_ping': { visible: true, enabled: true } }))
 afterEach(() => { vi.clearAllMocks(); vi.useRealTimers(); resetRendererFeaturesForTest(); setAppLocale('zh_CN') })
@@ -245,6 +246,48 @@ describe('QuickPingPage', () => {
     const count = api.list.mock.calls.length
     await vi.advanceTimersByTimeAsync(5000)
     expect(api.list).toHaveBeenCalledTimes(count)
+    wrapper.unmount()
+  })
+
+  it.each([
+    ['RUNNING', '运行中'], ['STOPPING', '正在停止'], ['COMPLETED', '已完成'], ['FAILED', '失败'],
+    ['CANCELLED', '已取消'], ['TIME_LIMIT', '已达到时限'], ['INTERRUPTED', '已中断'],
+  ])('renders the formal Quick Ping state %s with a user-facing label', async (state, label) => {
+    const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: false }, ...statusRenderOptions })
+    ;(wrapper.vm as unknown as { selected: typeof run }).selected = { ...run, state }
+    await flushPromises()
+    expect(wrapper.find('[data-testid="quick-ping-run-status"]').text()).toContain(label)
+    wrapper.unmount()
+  })
+
+  it('keeps a failed result visible and prevents a second stop while stopping', async () => {
+    api.stop.mockResolvedValue({ ...run, state: 'STOPPING' })
+    api.list.mockResolvedValue({ items: [{ ...run, state: 'STOPPING' }], total: 1 })
+    api.get.mockResolvedValue({ ...run, state: 'STOPPING' })
+    const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: false }, ...statusRenderOptions })
+    const vm = wrapper.vm as unknown as { selected: typeof run; stop: () => Promise<void>; canStop: (value: typeof run | null) => boolean }
+    vm.selected = { ...run, state: 'STOPPING', error: '停止请求仍在处理' }
+    await flushPromises()
+    expect(wrapper.find('[data-testid="quick-ping-run-status"]').text()).toContain('正在停止')
+    expect(wrapper.html()).toContain('停止请求仍在处理')
+    expect(vm.canStop(vm.selected)).toBe(false)
+    await vm.stop()
+    expect(api.stop).not.toHaveBeenCalled()
+    vm.selected = { ...run, state: 'RUNNING' }
+    expect(vm.canStop(vm.selected)).toBe(true)
+    await vm.stop()
+    expect(api.stop).toHaveBeenCalledWith('run-1')
+    wrapper.unmount()
+  })
+
+  it('keeps a start error visible for the operator', async () => {
+    api.start.mockRejectedValue(new Error('Quick Ping 后端不可用'))
+    const wrapper = shallowMount(QuickPingPage, { props: { trains: trains as never, active: false } })
+    const vm = wrapper.vm as unknown as { selectedKeys: string[]; start: () => Promise<void>; error: string }
+    vm.selectedKeys = ['m1:PRIMARY:192.0.2.1']
+    await vm.start()
+    expect(vm.error).toBe('Quick Ping 后端不可用')
+    expect(wrapper.html()).toContain('Quick Ping 后端不可用')
     wrapper.unmount()
   })
 

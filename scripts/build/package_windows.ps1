@@ -13,6 +13,7 @@ $utf8 = [System.Text.UTF8Encoding]::new($false)
 [Console]::InputEncoding = $utf8
 [Console]::OutputEncoding = $utf8
 $OutputEncoding = $utf8
+$script:CorepackPnpmVersion = "11.16.0"
 
 function Write-Step {
     param([Parameter(Mandatory = $true)][string]$Message)
@@ -30,6 +31,55 @@ function Resolve-NativeCommand {
         throw "未找到命令：$Name"
     }
     return $command.Source
+}
+
+function Resolve-PnpmCommand {
+    param(
+        [Parameter(Mandatory = $true)][string]$NodePath,
+        [Parameter(Mandatory = $true)][string]$ProjectRoot
+    )
+
+    $command = Get-Command "pnpm.cmd" -CommandType Application -ErrorAction SilentlyContinue |
+        Select-Object -First 1
+    if ($null -ne $command) {
+        return [PSCustomObject]@{
+            Path = $command.Source
+            ShimRoot = $null
+        }
+    }
+
+    $nodeDirectory = Split-Path -Parent $NodePath
+    $corepackPath = Join-Path $nodeDirectory "corepack.cmd"
+    if (-not (Test-Path -LiteralPath $corepackPath -PathType Leaf)) {
+        $corepack = Get-Command "corepack.cmd" -CommandType Application -ErrorAction SilentlyContinue |
+            Select-Object -First 1
+        if ($null -eq $corepack) {
+            throw "未找到 pnpm.cmd，且当前 Node.js 未提供 corepack.cmd。请安装包含 Corepack 的 Node.js。"
+        }
+        $corepackPath = $corepack.Source
+    }
+
+    $shimContainer = Join-Path $ProjectRoot "dist\_package_tool_shims"
+    New-Item -ItemType Directory -Path $shimContainer -Force | Out-Null
+    $shimRoot = Join-Path $shimContainer ("package-tool-shim-" + [guid]::NewGuid().ToString("N"))
+    New-Item -ItemType Directory -Path $shimRoot | Out-Null
+    $shimPath = Join-Path $shimRoot "pnpm.cmd"
+    $shimContent = @(
+        "@echo off",
+        "`"$corepackPath`" pnpm@$script:CorepackPnpmVersion %*",
+        "exit /b %ERRORLEVEL%",
+        ""
+    ) -join "`r`n"
+    [System.IO.File]::WriteAllText(
+        $shimPath,
+        $shimContent,
+        [System.Text.UTF8Encoding]::new($true)
+    )
+    $env:PATH = "$shimRoot$([System.IO.Path]::PathSeparator)$env:PATH"
+    return [PSCustomObject]@{
+        Path = $shimPath
+        ShimRoot = $shimRoot
+    }
 }
 
 function Get-Sha256Hex {
@@ -89,6 +139,11 @@ function Invoke-NativeCapture {
     }
 }
 
+$originalProcessPath = [Environment]::GetEnvironmentVariable("PATH", "Process")
+$hadPnpmPath = Test-Path -LiteralPath "Env:NETCONSOLE_PNPM_PATH"
+$previousPnpmPath = [Environment]::GetEnvironmentVariable("NETCONSOLE_PNPM_PATH", "Process")
+$pnpmShimRoot = $null
+
 try {
     if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
         throw "正式安装包只能在 Windows 上构建。"
@@ -105,7 +160,10 @@ try {
     Write-Step "检查构建环境"
     $gitPath = Resolve-NativeCommand "git.exe"
     $nodePath = Resolve-NativeCommand "node.exe"
-    $pnpmPath = Resolve-NativeCommand "pnpm.cmd"
+    $pnpmResolution = Resolve-PnpmCommand -NodePath $nodePath -ProjectRoot $projectRoot
+    $pnpmPath = $pnpmResolution.Path
+    $pnpmShimRoot = $pnpmResolution.ShimRoot
+    $env:NETCONSOLE_PNPM_PATH = $pnpmPath
 
     foreach ($requiredPath in @(
         $pythonPath,
@@ -304,4 +362,31 @@ catch {
     Write-Host ""
     Write-Error "自动打包失败：$($_.Exception.Message)"
     exit 1
+}
+finally {
+    if ($hadPnpmPath) {
+        [Environment]::SetEnvironmentVariable("NETCONSOLE_PNPM_PATH", $previousPnpmPath, "Process")
+    }
+    else {
+        Remove-Item Env:NETCONSOLE_PNPM_PATH -ErrorAction SilentlyContinue
+    }
+    if ($null -ne $pnpmShimRoot) {
+        [Environment]::SetEnvironmentVariable("PATH", $originalProcessPath, "Process")
+        $resolvedShimContainer = [System.IO.Path]::GetFullPath(
+            (Join-Path $projectRoot "dist\_package_tool_shims")
+        )
+        $resolvedShimRoot = [System.IO.Path]::GetFullPath($pnpmShimRoot)
+        if (
+            [System.IO.Path]::GetDirectoryName($resolvedShimRoot) -eq $resolvedShimContainer -and
+            [System.IO.Path]::GetFileName($resolvedShimRoot).StartsWith("package-tool-shim-", [StringComparison]::Ordinal)
+        ) {
+            Remove-Item -LiteralPath $resolvedShimRoot -Recurse -Force -ErrorAction SilentlyContinue
+            if (
+                (Test-Path -LiteralPath $resolvedShimContainer -PathType Container) -and
+                @(Get-ChildItem -LiteralPath $resolvedShimContainer -Force).Count -eq 0
+            ) {
+                Remove-Item -LiteralPath $resolvedShimContainer -Force -ErrorAction SilentlyContinue
+            }
+        }
+    }
 }

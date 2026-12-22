@@ -74,6 +74,20 @@ describe('Electron-only packaging', () => {
     expect(baseBuilder).toContain('real_windows_install_status')
   })
 
+  it('lets the direct Windows packaging entry use and release the locked Corepack pnpm shim', () => {
+    const script = readFileSync(
+      resolve(appRoot, '..', '..', 'scripts', 'build', 'package_windows.ps1'),
+      'utf8',
+    )
+
+    expect(script).toContain('function Resolve-PnpmCommand')
+    expect(script).toContain('corepack.cmd')
+    expect(script).toContain('pnpm@$script:CorepackPnpmVersion')
+    expect(script).toContain('$env:NETCONSOLE_PNPM_PATH = $pnpmPath')
+    expect(script).toContain('package-tool-shim-')
+    expect(script).toContain('Remove-Item -LiteralPath $resolvedShimRoot -Recurse -Force')
+  })
+
   it('adds a separate, validated business-data-root page to the existing NSIS installer', () => {
     const script = readFileSync(resolve(appRoot, 'build', 'installer-data-root.nsh'), 'utf8')
 
