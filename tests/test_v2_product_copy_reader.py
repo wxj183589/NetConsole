@@ -81,7 +81,7 @@ def test_copy_read_requires_separate_receipt_and_real_http_catalog_and_history(r
                 # native filtering/detail shape from an independently opened copy.
                 inventory = client.get(_PREFIX + "/catalog/devices", params={**query, "inventory": True, "search": "192.0.2.9"}, headers=_HEADERS)
                 assert inventory.status_code == 200
-                assert [str(item["device_id"]) for item in inventory.json()["items"]] == [str(device)]
+                assert [item["device_id"] for item in inventory.json()["items"]] == [device]
                 assert inventory.json()["items"][0]["primary_address"] == "192.0.2.9"
                 assert client.get(_PREFIX + "/catalog/devices", params={**query, "inventory": True, "kind": "invalid"}, headers=_HEADERS).status_code == 400
                 inventory_detail = client.get(f"{_PREFIX}/catalog/devices/{device}", params={**query, "inventory": True}, headers=_HEADERS)
