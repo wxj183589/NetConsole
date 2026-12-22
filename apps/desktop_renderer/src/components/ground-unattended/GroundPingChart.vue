@@ -121,10 +121,18 @@ function render(): void {
   if (!rttChart || !resultChart) return
   const theme = readNetConsoleChartTokens()
   const points = props.series?.points || []
-  const successes = points.filter((point) => point.status === 'SUCCESS' && !point.warmup_ignored)
-  const losses = points.filter((point) => isPingFailureStatus(point.status) && !point.warmup_ignored)
-  const warmup = points.filter((point) => point.warmup_ignored)
-  const uncertain = points.filter((point) => isPingUncertainStatus(point.status) && !point.warmup_ignored)
+  const successes: GroundPingSample[] = []
+  const losses: GroundPingSample[] = []
+  const warmup: GroundPingSample[] = []
+  const uncertain: GroundPingSample[] = []
+  const unknownPosition: GroundPingSample[] = []
+  for (const point of points) {
+    if (point.warmup_ignored) warmup.push(point)
+    else if (point.status === 'SUCCESS') successes.push(point)
+    else if (isPingFailureStatus(point.status)) losses.push(point)
+    else if (isPingUncertainStatus(point.status)) uncertain.push(point)
+    if (point.position_quality === 'UNKNOWN') unknownPosition.push(point)
+  }
   const transitions = props.series?.ap_transitions || []
   const transitionGroups = groupTransitions(transitions)
   const positionSegments = props.series?.position_segments || []
@@ -200,7 +208,7 @@ function render(): void {
       packetSeries('成功', successes, 4, PING_CHART_COLORS.success),
       packetSeries('丢包/超时', losses, 3, PING_CHART_COLORS.failure),
       packetSeries('预热忽略', warmup, 2, theme.textSecondary),
-      packetSeries('位置未知', points.filter((point) => point.position_quality === 'UNKNOWN'), 1, theme.warning),
+      packetSeries('位置未知', unknownPosition, 1, theme.warning),
       packetSeries('状态未知', uncertain, 0, theme.warning),
     ],
   }, { replaceMerge: ['series'], lazyUpdate: true })
@@ -209,7 +217,7 @@ function render(): void {
 }
 
 function rttSeriesData(points: GroundPingSample[]): Array<{ value: [string, number | null]; sample?: GroundPingSample }> {
-  const ordered = [...points].sort((left, right) => Date.parse(left.ts) - Date.parse(right.ts))
+  const ordered = orderedPingPoints(points)
   const data: Array<{ value: [string, number | null]; sample?: GroundPingSample }> = []
   let previousTime: number | null = null
 
@@ -225,6 +233,18 @@ function rttSeriesData(points: GroundPingSample[]): Array<{ value: [string, numb
   }
 
   return data
+}
+
+function orderedPingPoints(points: GroundPingSample[]): GroundPingSample[] {
+  let previous = Number.NEGATIVE_INFINITY
+  for (const point of points) {
+    const timestamp = Date.parse(point.ts)
+    if (!Number.isFinite(timestamp) || timestamp < previous) {
+      return [...points].sort((left, right) => Date.parse(left.ts) - Date.parse(right.ts))
+    }
+    previous = timestamp
+  }
+  return points
 }
 
 function packetSeries(name: string, points: GroundPingSample[], y: number, color: string) {

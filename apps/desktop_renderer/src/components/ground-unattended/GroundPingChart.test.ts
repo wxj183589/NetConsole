@@ -242,6 +242,20 @@ describe('Ground Ping chart lifecycle', () => {
     wrapper.unmount()
   })
 
+  it('keeps out-of-order samples chronologically sorted without mutating the input', async () => {
+    const points = [
+      { ...series.points[0], sample_id: 'late', ts: '2026-07-28T08:00:02+08:00', rtt_ms: 3 },
+      { ...series.points[0], sample_id: 'early', ts: '2026-07-28T08:00:01+08:00', rtt_ms: 1 },
+    ]
+    const wrapper = mount(GroundPingChart, { props: { series: { ...series, points } as GroundPingSeries } })
+    await flushPromises()
+
+    const option = mocks.setOption.mock.calls[0]?.[0]
+    expect(option.series[0].data.map((point: { value: [string, number | null] }) => point.value[1])).toEqual([1, 3])
+    expect(points.map(point => point.sample_id)).toEqual(['late', 'early'])
+    wrapper.unmount()
+  })
+
   it('keeps one packet loss distinct from sustained unreachability markers', async () => {
     const points = [
       { ...series.points[0], sample_id: 'loss', status: 'TIMEOUT', rtt_ms: null, warmup_ignored: false },
