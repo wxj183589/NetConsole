@@ -1,11 +1,12 @@
 """First-party optical operator route, using only isolated native handle fixtures."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 
 import pytest
+import sqlite3
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
@@ -184,6 +185,14 @@ def test_real_product_post_scope_raw_publish_live_read_and_one_use(protected_opt
         response = collect()
         assert response.status_code == 200 and response.json()["status"] == "observed"
         assert response.json()["count"] == 1
+        task_id = int(response.json()["task_id"])
+        with closing(sqlite3.connect(f.site.directory / "tasks.sqlite3")) as db:
+            assert db.execute("SELECT state FROM tasks WHERE task_id=?", (task_id,)).fetchone() == ("COMPLETED",)
+            assert db.execute("SELECT operation FROM collection_admissions WHERE task_id=?", (task_id,)).fetchone() == ("FIT_AP_OPTICAL",)
+        with closing(sqlite3.connect(f.site.directory / "history.sqlite3")) as db:
+            assert db.execute("SELECT outcome,raw_locator FROM collection_history_index WHERE task_id=?", (task_id,)).fetchone() == (
+                "OBSERVED", f"fit_ap_optical/session-{f.slot.capture.session_id}/{f.slot.capture.sequence}.raw",
+            )
         assert f.raw.read_bytes() == f.payload and f.proof.is_file()
         result = client.get(_PATH, params=f.params, headers=_HEADERS)
         assert result.status_code == 200, result.text

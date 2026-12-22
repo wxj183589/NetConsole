@@ -1,9 +1,10 @@
 """Authenticated product switch route and actual isolated loopback Comware SSH."""
 
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from hashlib import sha256
 import socket
+import sqlite3
 from threading import Event, Thread
 from types import SimpleNamespace
 
@@ -175,6 +176,15 @@ def test_owned_exact_route_persists_raw_before_projection_and_never_reuses(prote
         assert result.status_code == 200, result.text
         body = result.json()
         assert body["count"] == count and body["status"] == ("observed" if count is not None else "raw_only")
+        task_id = int(body["task_id"])
+        expected_state = "COMPLETED" if count is not None else "RAW_ONLY"
+        with closing(sqlite3.connect(f.site.directory / "tasks.sqlite3")) as db:
+            assert db.execute("SELECT state FROM tasks WHERE task_id=?", (task_id,)).fetchone() == (expected_state,)
+            assert db.execute("SELECT operation FROM collection_admissions WHERE task_id=?", (task_id,)).fetchone() == ("SWITCH_LLDP",)
+        with closing(sqlite3.connect(f.site.directory / "history.sqlite3")) as db:
+            assert db.execute("SELECT outcome,raw_locator FROM collection_history_index WHERE task_id=?", (task_id,)).fetchone() == (
+                "OBSERVED" if count is not None else "RAW_ONLY", f"switch_lldp/session-{f.slot.session_id}/1.raw",
+            )
         if count is None:
             assert body["reason"] == "parse_failed"
         assert f.raw.read_bytes() == output

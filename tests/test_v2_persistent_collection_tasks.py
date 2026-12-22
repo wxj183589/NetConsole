@@ -35,11 +35,12 @@ def test_one_shared_admission_lifecycle_and_history_raw_binding(collection_site)
     raw_dir.mkdir(parents=True)
     payload = b"display transceiver diagnosis interface\r\n"
     (raw_dir / "1.raw").write_bytes(payload)
-    (raw_dir / "1.receipt").write_bytes(json.dumps({
+    receipt = json.dumps({
         "kind": "fit-ap-optical", "raw_sha256": hashlib.sha256(payload).hexdigest(),
-    }, separators=(",", ":")).encode())
+    }, separators=(",", ":")).encode()
+    (raw_dir / "1.receipt").write_bytes(receipt)
     finish_collection_task(
-        view, admission, outcome="OBSERVED", fact_count=2, raw_receipt_sha256="a" * 64,
+        view, admission, outcome="OBSERVED", fact_count=2, raw_receipt_sha256=hashlib.sha256(receipt).hexdigest(),
         raw_file_id="b" * 32, receipt_file_id="c" * 32,
         raw_locator="fit_ap_optical/session-9001/1.raw", observed_at_ns=11,
     )
