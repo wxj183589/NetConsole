@@ -15,6 +15,7 @@ from netconsole.backend.v2_persistent_fit_ap_optical import install_persistent_f
 from netconsole.backend.v2_persistent_quick_ping_history import (
     TrustedQuickPingHistoryReader, TrustedQuickPingPriorRunReader, page_verified_quick_ping_history,
 )
+from netconsole.backend.v2_persistent_switch_lldp import install_persistent_switch_lldp_route
 from netconsole.backend.v2_persistent_syslog_history import (
     TrustedProductSyslogHistoryReader, install_persistent_syslog_history_route,
 )
@@ -137,6 +138,7 @@ def open_v2_persistent_catalog(
             "schema_version": 1, "launch_id": launch_id,
         }
         install_persistent_fit_ap_optical_route(app, site, launch_id)
+        install_persistent_switch_lldp_route(app, site, launch_id)
         install_persistent_syslog_history_route(
             app, enrollment, launch_id, lease_active=site.active, reader=syslog_history_reader,
         )

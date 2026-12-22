@@ -98,6 +98,7 @@ export interface IntegerQuickPingStart {
   task_id?: IntegerWireId
   session_id?: IntegerWireId
   facts?: number
+  completion_witness?: 'PERSISTED' | 'UNCONFIRMED' | 'NOT_REQUESTED'
 }
 
 export interface IntegerQuickPingFact {
