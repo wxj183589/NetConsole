@@ -1,23 +1,26 @@
 import { BrowserWindow, ipcMain } from 'electron'
 import { randomBytes } from 'node:crypto'
 import { join } from 'node:path'
-import { isTrustedFitApPromptSender, type FitApCredentials, type FitApCredentialScope } from '../../scripts/persistent-catalog-launch.mjs'
+import { isTrustedFitApPromptSender, type FitApCredentials, type FitApCredentialScope, type SwitchCredentialScope } from '../../scripts/persistent-catalog-launch.mjs'
 import { secureWebPreferences } from './security'
 
 const channel = 'netconsole:v2-fit-ap:credential'
 
 export async function promptFitApCredential(
-  parent: BrowserWindow, scope: FitApCredentialScope, isCurrent: () => boolean,
+  parent: BrowserWindow, scope: FitApCredentialScope | SwitchCredentialScope, isCurrent: () => boolean,
   provide: (credentials: FitApCredentials) => Promise<'accepted' | 'failed' | 'unconfirmed'>,
 ): Promise<'accepted' | 'failed' | 'unconfirmed' | 'cancelled'> {
   if (!isCurrent()) return 'cancelled'
   // Values are fixed child-announced decimal IDs, ASCII IP and role. Do not
   // embed any credential in HTML, URL, argv, files or a product page.
+  const isSwitch = 'device_id' in scope
+  const name = isSwitch ? '交换机 LLDP' : 'FIT-AP 光衰'
+  const identity = isSwitch ? `交换机 ${scope.device_id}` : `AC ${scope.ac_id} · AP ${scope.fit_ap_id}`
   const html = `<!doctype html><html lang="zh"><meta charset="utf-8">
 <meta http-equiv="Content-Security-Policy" content="default-src 'none'; form-action 'none'; base-uri 'none'">
-<title>FIT-AP 光衰 SSH 凭据</title>
-<h3>仅为已批准的 FIT-AP 光衰任务提供一次凭据</h3>
-<p>局点 ${scope.site_id} · AC ${scope.ac_id} · AP ${scope.fit_ap_id} · 地址 ${scope.address_id} (${scope.role})</p>
+<title>${name} SSH 凭据</title>
+<h3>仅为已批准的 ${name} 任务提供一次凭据</h3>
+<p>局点 ${scope.site_id} · ${identity} · 地址 ${scope.address_id} (${scope.role})</p>
 <p>目标 ${scope.address} · 来源 ${scope.source_id} · 代次 ${scope.generation_id}</p>
 <p>凭据不保存；此操作不会启动采集。取消请关闭窗口。</p>
 <form id="credential" autocomplete="off">
@@ -28,7 +31,7 @@ export async function promptFitApCredential(
   const url = 'data:text/html;charset=utf-8,' + encodeURIComponent(html)
   const modal = new BrowserWindow({
     parent, modal: true, show: false, width: 560, height: 360, resizable: false,
-    title: 'FIT-AP 光衰 SSH 凭据',
+    title: name + ' SSH 凭据',
     webPreferences: {
       ...secureWebPreferences(join(__dirname, '../preload/fit-ap-credential.cjs'), false),
       partition: 'v2-fit-ap-credential-' + randomBytes(16).toString('hex'),

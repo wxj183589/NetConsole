@@ -97,10 +97,15 @@ export function resolveCatalogListeningLaunchId(surface, requestedLaunchId, anno
 const opticalScopeIds = ['site_id', 'ac_id', 'fit_ap_id', 'address_id', 'source_id', 'generation_id',
   'controller_local_id', 'target_local_id']
 
-export function validateFitApCredentialScope(scope, siteId, launchId) {
-  const keys = [...opticalScopeIds, 'launch_id', 'role', 'address']
+const switchScopeIds = ['site_id', 'device_id', 'address_id', 'source_id', 'generation_id', 'local_device_id']
+const credentialScopeIds = operation => operation === 'fit-ap' ? opticalScopeIds
+  : operation === 'switch-lldp' ? switchScopeIds : (() => { throw new Error('Invalid collector operation') })()
+
+export function validateFitApCredentialScope(scope, siteId, launchId, operation = 'fit-ap') {
+  const ids = credentialScopeIds(operation)
+  const keys = [...ids, 'launch_id', 'role', 'address']
   if (!scope || typeof scope !== 'object' || Object.keys(scope).length !== keys.length
-      || !keys.every(key => Object.hasOwn(scope, key)) || !opticalScopeIds.every(key => canonicalSite(scope[key]))
+      || !keys.every(key => Object.hasOwn(scope, key)) || !ids.every(key => canonicalSite(scope[key]))
       || scope.site_id !== siteId || scope.launch_id !== launchId || !canonicalLaunchId(scope.launch_id)
       || !['PRIMARY', 'BACKUP'].includes(scope.role)
       || typeof scope.address !== 'string' || scope.address.length > 45 || !isIP(scope.address)) {
@@ -114,7 +119,8 @@ export function isTrustedFitApPromptSender(event, modal, expectedUrl) {
     && event.senderFrame === modal.webContents.mainFrame && event.senderFrame?.url === expectedUrl
 }
 
-export function buildFitApCredentialCommand(scope, requestId, credentials) {
+export function buildFitApCredentialCommand(scope, requestId, credentials, operation = 'fit-ap') {
+  validateFitApCredentialScope(scope, scope.site_id, scope.launch_id, operation)
   if (!canonicalLaunchId(requestId) || !credentials || Object.keys(credentials).length !== 3
       || !Number.isInteger(credentials.port) || credentials.port < 1 || credentials.port > 65535
       || typeof credentials.username !== 'string' || !credentials.username.length || credentials.username.length > 255
@@ -122,7 +128,7 @@ export function buildFitApCredentialCommand(scope, requestId, credentials) {
       || credentials.username.includes('\0') || credentials.password.includes('\0')) {
     throw new Error('Invalid private FIT-AP credential')
   }
-  const line = JSON.stringify({ command: 'provide-fit-ap-credential', request_id: requestId, scope,
+  const line = JSON.stringify({ command: `provide-${operation}-credential`, request_id: requestId, scope,
     port: credentials.port, username: credentials.username, password: credentials.password }) + '\n'
   if (Buffer.byteLength(line, 'utf8') > maxLine) throw new Error('Private FIT-AP credential too large')
   return line
@@ -145,20 +151,22 @@ async function readBoundBody(response) {
   } finally { await reader.cancel().catch(() => undefined) }
 }
 
-export async function collectApprovedFitApOptical(baseUrl, token, scope, dispatchId, fetchImpl = fetch) {
+export async function collectApprovedFitApOptical(baseUrl, token, scope, dispatchId, fetchImpl = fetch, operation = 'fit-ap') {
   if (!canonicalLaunchId(dispatchId) || !/^http:\/\/127\.0\.0\.1:[1-9][0-9]{0,4}$/u.test(baseUrl)) throw new Error('Invalid owned optical origin')
-  const checked = validateFitApCredentialScope(scope, scope.site_id, scope.launch_id)
+  const checked = validateFitApCredentialScope(scope, scope.site_id, scope.launch_id, operation)
+  const isSwitch = operation === 'switch-lldp'
   const query = new URLSearchParams({
     site_id: checked.site_id, requested_launch_id: checked.launch_id,
-    fit_ap_id: checked.fit_ap_id, address_id: checked.address_id,
+    ...(isSwitch ? { device_id: checked.device_id } : { fit_ap_id: checked.fit_ap_id }), address_id: checked.address_id,
   })
-  const response = await fetchImpl(baseUrl + '/api/v2/integer/catalog/fit-ap-optical/collect?' + query, {
-    method: 'POST', redirect: 'error', headers: { 'X-NetConsole-Session': token, 'X-NetConsole-Optical-Request': dispatchId },
+  const response = await fetchImpl(baseUrl + `/api/v2/integer/catalog/${isSwitch ? 'switch-lldp' : 'fit-ap-optical'}/collect?` + query, {
+    method: 'POST', redirect: 'error', headers: { 'X-NetConsole-Session': token, [isSwitch ? 'X-NetConsole-Switch-Request' : 'X-NetConsole-Optical-Request']: dispatchId },
     signal: AbortSignal.timeout(75000),
   })
   if (!response.ok || response.headers.get('cache-control') !== 'no-store') return 'failed'
   const result = await readBoundBody(response)
   if (String(result?.site_id) !== scope.site_id || result?.launch_id !== scope.launch_id
+      || (isSwitch && (String(result?.device_id) !== scope.device_id || String(result?.address_id) !== scope.address_id))
       || !['observed', 'raw_only'].includes(result?.status)
       || (result.status === 'observed' ? !Number.isSafeInteger(result.count) || result.count < 0 : result.count !== null)) {
     throw new Error('Unconfirmed owned optical collection')
@@ -266,10 +274,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   let exportDirectory
   let importSiteId
   let fitApCredentialScope
-  let fitApCredentialProvided = false
-  let fitApCredentialAccepted = false
-  let fitApDispatchId
-  let fitApCollectionRequested = false
+  let switchCredentialScope
   let siteId = fixedSelection ? undefined : validated.siteId
   const requestedLaunchId = randomBytes(16).toString('hex')
   let launchId = surface === 'catalog' ? requestedLaunchId : undefined
@@ -335,46 +340,54 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   const exportStaticSnapshot = filename => exportDirectory && typeof filename === 'string' && filename.length <= 101
     ? runAction('export', { filename }, 10000) : Promise.resolve('failed')
   const importStaticSnapshot = () => importSiteId ? runAction('import', {}, 30000) : Promise.resolve('failed')
-  const provideFitApCredential = credentials => {
-    if (!fitApCredentialScope || fitApCredentialProvided || actionPending || actionUncertain
-        || shutdown.requested() || childExited || protocolFailure) return Promise.resolve('failed')
-    const requestId = randomBytes(16).toString('hex')
-    let line
-    try { line = buildFitApCredentialCommand(fitApCredentialScope, requestId, credentials) }
-    catch { return Promise.resolve('failed') }
-    // Only a single private submission per launch; never automatically retry a
-    // write whose outcome is uncertain. No secrets enter stdout or argv.
-    fitApCredentialProvided = true
-    return new Promise(resolve => {
-      const timer = setTimeout(() => {
-        actionUncertain = true
-        settleAction('unconfirmed')
-      }, 5000)
-      timer.unref()
-      actionPending = { requestId, timer, resolve: status => {
-        fitApCredentialAccepted = status === 'accepted'
-        if (fitApCredentialAccepted) fitApDispatchId = requestId
-        resolve(status)
-      }, event: 'fit-ap-credential' }
+  function credentialActions(operation, getScope) {
+    let provided = false, accepted = false, dispatchId, collectionRequested = false
+    const provide = credentials => {
+      const scope = getScope()
+      if (!scope || provided || actionPending || actionUncertain
+          || shutdown.requested() || childExited || protocolFailure) return Promise.resolve('failed')
+      const requestId = randomBytes(16).toString('hex')
+      let line
+      try { line = buildFitApCredentialCommand(scope, requestId, credentials, operation) }
+      catch { return Promise.resolve('failed') }
+      // Only a single private submission per launch; never automatically retry a
+      // write whose outcome is uncertain. No secrets enter stdout or argv.
+      provided = true
+      return new Promise(resolve => {
+        const timer = setTimeout(() => {
+          actionUncertain = true
+          settleAction('unconfirmed')
+        }, 5000)
+        timer.unref()
+        actionPending = { requestId, timer, resolve: status => {
+          accepted = status === 'accepted'
+          if (accepted) dispatchId = requestId
+          resolve(status)
+        }, event: `${operation}-credential` }
+        try {
+          child.stdin.write(line, error => {
+            if (error) { actionUncertain = true; settleAction('unconfirmed') }
+          })
+        } catch { actionUncertain = true; settleAction('unconfirmed') }
+        finally { line = undefined }
+      })
+    }
+    const collect = async () => {
+      const scope = getScope()
+      if (!accepted || collectionRequested || shutdown.requested() || childExited
+          || protocolFailure || actionPending || actionUncertain || !scope) return 'failed'
+      collectionRequested = true
       try {
-        child.stdin.write(line, error => {
-          if (error) { actionUncertain = true; settleAction('unconfirmed') }
-        })
-      } catch { actionUncertain = true; settleAction('unconfirmed') }
-      finally { line = undefined }
-    })
+        return await collectApprovedFitApOptical(
+          `http://127.0.0.1:${announced}`, token, scope, dispatchId, fetch, operation,
+        )
+      } catch { return 'unconfirmed' }
+      finally { dispatchId = undefined }
+    }
+    return { provide, collect }
   }
-  const collectFitApOptical = async () => {
-    if (!fitApCredentialAccepted || fitApCollectionRequested || shutdown.requested() || childExited
-        || protocolFailure || actionPending || actionUncertain || !fitApCredentialScope) return 'failed'
-    fitApCollectionRequested = true
-    try {
-      return await collectApprovedFitApOptical(
-        `http://127.0.0.1:${announced}`, token, fitApCredentialScope, fitApDispatchId,
-      )
-    } catch { return 'unconfirmed' }
-    finally { fitApDispatchId = undefined }
-  }
+  const fitApActions = credentialActions('fit-ap', () => fitApCredentialScope)
+  const switchActions = credentialActions('switch-lldp', () => switchCredentialScope)
   child.once('error', () => { protocolFailure = true })
   child.stdin.on('error', () => { protocolFailure = true })
   child.stdout.on('error', () => { protocolFailure = true })
@@ -412,6 +425,10 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               if (surface !== 'product') throw new Error('Unexpected optical credential scope')
               fitApCredentialScope = validateFitApCredentialScope(msg.fit_ap_credential_scope, siteId, launchId)
             }
+            if (msg.switch_lldp_credential_scope !== undefined) {
+              if (surface !== 'product') throw new Error('Unexpected switch credential scope')
+              switchCredentialScope = validateFitApCredentialScope(msg.switch_lldp_credential_scope, siteId, launchId, 'switch-lldp')
+            }
             if (msg.import_site_id !== undefined) {
               if (!canonicalSite(msg.import_site_id) || choices.includes(msg.import_site_id)) {
                 throw new Error('Invalid approved Static import target')
@@ -419,10 +436,10 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               importSiteId = msg.import_site_id
             }
           }
-        } else if (['static-export', 'static-import', 'fit-ap-credential'].includes(msg?.event)) {
+        } else if (['static-export', 'static-import', 'fit-ap-credential', 'switch-lldp-credential'].includes(msg?.event)) {
           const success = msg.event === 'static-export' ? 'saved' : msg.event === 'static-import' ? 'imported' : 'accepted'
           if (actionPending && msg.event === actionPending.event && msg.request_id === actionPending.requestId
-              && (msg.event === 'fit-ap-credential' ? [success, 'failed'] : [success, 'exists', 'failed']).includes(msg.status)) settleAction(msg.status)
+              && (msg.event.endsWith('-credential') ? [success, 'failed'] : [success, 'exists', 'failed']).includes(msg.status)) settleAction(msg.status)
           else if (!actionUncertain) protocolFailure = true
         } else if (msg?.event === 'closed' && shutdown.requested() && !closedEvent
             && Object.keys(msg).length === 1) closedEvent = true
@@ -448,7 +465,10 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             baseUrl, launchId, siteId, token, siteChoices: Object.freeze([...siteChoices]),
             ...(exportDirectory ? { exportDirectory, exportStaticSnapshot } : {}),
             ...(importSiteId ? { importSiteId, importStaticSnapshot } : {}),
-            ...(fitApCredentialScope ? { fitApCredentialScope, provideFitApCredential, collectFitApOptical } : {}), close: shutdown.close,
+            ...(fitApCredentialScope ? { fitApCredentialScope, provideFitApCredential: fitApActions.provide,
+              collectFitApOptical: fitApActions.collect } : {}),
+            ...(switchCredentialScope ? { switchCredentialScope, provideSwitchCredential: switchActions.provide,
+              collectSwitchLldp: switchActions.collect } : {}), close: shutdown.close,
           })
         } catch (error) {
           // Connection refusal may just be a not-yet-listening owned child.

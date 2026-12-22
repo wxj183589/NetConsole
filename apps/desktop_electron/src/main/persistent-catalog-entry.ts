@@ -183,15 +183,21 @@ async function presentPersistentCatalog(
       menu.push(catalogStaticImportPreparationMenu(showPreparationNotice, app.isPackaged))
     }
   }
-  if (surface === 'product' && owned.fitApCredentialScope && owned.provideFitApCredential && owned.collectFitApOptical) {
-    const scope = owned.fitApCredentialScope
-    const provide = owned.provideFitApCredential
-    const collect = owned.collectFitApOptical
+  const nativeCollectors = surface === 'product' ? [
+    { scope: owned.fitApCredentialScope, provide: owned.provideFitApCredential, collect: owned.collectFitApOptical,
+      operation: 'fit-ap', label: '轨旁 AP', task: 'AP 光衰', device: owned.fitApCredentialScope?.fit_ap_id },
+    { scope: owned.switchCredentialScope, provide: owned.provideSwitchCredential, collect: owned.collectSwitchLldp,
+      operation: 'switch-lldp', label: '交换机', task: '交换机 LLDP', device: owned.switchCredentialScope?.device_id },
+  ] : []
+  for (const collector of nativeCollectors) {
+    const { scope, provide, collect, label, task, device } = collector
+    if (!scope || !provide || !collect) continue
+    const actionId = 'v2-' + collector.operation + '-collect'
     let submitted = false
     let accepted = false
     let collectionRequested = false
-    menu.push({ label: '轨旁 AP', submenu: [{
-      label: '为批准的光衰任务提供 SSH 凭据',
+    menu.push({ label, submenu: [{
+      label: `为批准的 ${task} 任务提供 SSH 凭据`,
       click: () => {
         if (fileActionPending || submitted || !isCurrent()) return
         fileActionPending = (async () => {
@@ -201,7 +207,7 @@ async function presentPersistentCatalog(
           })
           if (!isCurrent() || result === 'cancelled') return
           accepted = result === 'accepted'
-          const action = windowMenu.getMenuItemById('v2-fit-ap-collect')
+          const action = windowMenu.getMenuItemById(actionId)
           if (action) action.enabled = accepted
           await dialog.showMessageBox(window, {
             type: result === 'accepted' ? 'info' : 'warning',
@@ -210,24 +216,24 @@ async function presentPersistentCatalog(
         })().catch(() => undefined).finally(() => { fileActionPending = undefined })
       },
     }, {
-      id: 'v2-fit-ap-collect', label: '执行已批准的 AP 光衰采集', enabled: false,
+      id: actionId, label: `执行已批准的 ${task} 采集`, enabled: false,
       click: () => {
         if (!accepted || collectionRequested || fileActionPending || !isCurrent()) return
         fileActionPending = (async () => {
           const confirm = await dialog.showMessageBox(window, {
-            type: 'question', message: `采集局点 ${scope.site_id} · AP ${scope.fit_ap_id} (${scope.address}) 光衰？`,
+            type: 'question', message: `采集局点 ${scope.site_id} · 设备 ${device} (${scope.address}) ${task}？`,
             detail: '这将执行一次已批准的实际采集，并先保存原始日志。',
             buttons: ['取消', '采集'], cancelId: 0, defaultId: 0, noLink: true,
           })
           if (confirm.response !== 1 || !isCurrent()) return
           collectionRequested = true
-          const action = windowMenu.getMenuItemById('v2-fit-ap-collect')
+          const action = windowMenu.getMenuItemById(actionId)
           if (action) action.enabled = false
           const result = await collect()
           if (!isCurrent()) return
           await dialog.showMessageBox(window, {
             type: result === 'observed' ? 'info' : 'warning',
-            message: { observed: '本次光衰结果已持久化并发布。', raw_only: '已保留原始数据，但未发布当前光衰结果。',
+            message: { observed: `本次 ${task} 结果已持久化并发布。`, raw_only: '已保留原始数据，但未发布当前结果。',
               failed: '采集失败，未发布有效当前结果。', unconfirmed: '采集结果尚未确认，请勿自动重试。' }[result],
           })
         })().catch(() => undefined).finally(() => { fileActionPending = undefined })

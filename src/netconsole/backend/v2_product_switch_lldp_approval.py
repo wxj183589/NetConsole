@@ -20,6 +20,7 @@ from netconsole.application.rail_transit.v2_persistent_switch_lldp import (
 )
 from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import _create_file
 from netconsole.application.rail_transit.v2_switch_host_session import HostSwitchCredentialProvider, open_native_switch_ssh_session
+from netconsole.backend.v2_product_fit_ap_credentials import PendingSwitchLldpCredential
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.core.v2_integer_identity import decode_id, encode_id
 from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatalogEnrollment, TrustedV2CatalogEnrollment
@@ -133,8 +134,16 @@ class ProductSwitchLldpOwner:
     def matches(self, enrollment, launch):
         return (enrollment, launch) == (self.live_static_enrollment.catalog, self._grant.launch)
 
+    def accepts_pending_credential(self, grant, pending: PendingSwitchLldpCredential):
+        return (
+            grant == self._grant and pending is self._credential_provider
+            and not self._stop.is_set() and not self._used
+        )
+
     def request_shutdown(self):
         self._stop.set()
+        if type(self._credential_provider) is PendingSwitchLldpCredential:
+            self._credential_provider.discard()
 
     @property
     def unattended_state(self) -> str:
@@ -166,7 +175,7 @@ class ProductSwitchLldpOwner:
         if not self._lock.acquire(blocking=False):
             return False
         try:
-            if self._used or self._stop.is_set():
+            if self._used or self._stop.is_set() or type(self._credential_provider) is PendingSwitchLldpCredential:
                 return False
             with (
                 _hold_native_grant(self._selection, self._receipt, self._grant.launch) as grant,
@@ -208,11 +217,13 @@ class ProductSwitchLldpOwner:
             self._grant.slot, session=session, budget=self._budget, sample=self._sample, stop=self._stop,
         )
 
-    def run(self):
+    def run(self, *, dispatch_id: str | None = None):
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("switch LLDP owner already active")
         try:
-            if self._used or self._stop.is_set():
+            if (self._used or self._stop.is_set() or (
+                type(self._credential_provider) is PendingSwitchLldpCredential and not self._credential_provider.authorized(dispatch_id)
+            )):
                 raise PermissionError("switch LLDP owner already used or stopping")
             with (
                 _hold_native_grant(self._selection, self._receipt, self._grant.launch) as grant,
