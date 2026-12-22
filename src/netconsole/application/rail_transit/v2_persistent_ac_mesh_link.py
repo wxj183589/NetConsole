@@ -251,3 +251,15 @@ def read_ac_mesh(projection: AcMeshProjection):
     """Read only the exact verified and committed response, never rescan a site."""
     with _verified_history(projection, write=False) as (site, rows, _state):
         return read_ac_mesh_observations(site, rows)
+
+
+def verify_ac_mesh_completion(projection: AcMeshProjection) -> int:
+    """Verify the shared task owner's completion and exact committed observations.
+
+    This read does not change task state and confers no new dispatch or History
+    grant. The separately approved owner must have completed the existing task.
+    """
+    with _verified_history(projection, write=False) as (site, rows, state):
+        if state != "COMPLETED":
+            raise PermissionError("AC Mesh-Link task owner has not completed the exact task")
+        return len(read_ac_mesh_observations(site, rows))
