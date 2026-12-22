@@ -805,6 +805,230 @@ def test_windows_native_writer_stops_on_publication_failure_and_preserves_commit
             pytest.fail("incomplete native publication reopened")
 
 
+def test_windows_managed_product_child_real_write_api_roundtrip_and_restart(control_temp, tmp_path, monkeypatch):
+    """Exercise the real Product child, grant binding, writer lease and HTTP writes."""
+    from http.client import HTTPConnection
+    from io import StringIO
+    import os
+    from threading import Thread
+    from time import monotonic, sleep
+
+    from netconsole.application.rail_transit import v2_integer_persistent_bootstrap as bootstrap
+    from netconsole.backend import v2_persistent_catalog_child as catalog_child
+    from netconsole.backend import v2_persistent_product_child as product_child
+    from netconsole.core.v2_integer_identity import encode_id
+    from netconsole.repositories.v2_integer_foundation import initialize_integer_site
+    from netconsole.storage.v2_catalog_operator_receipt import (
+        ApprovedCatalogSelection, TrustedCatalogReceiptLocation, read_approved_catalog_receipt,
+    )
+    from netconsole.storage.v2_persistent_bootstrap import (
+        pin_operator_private_windows_profile, pin_persistent_windows_root,
+    )
+    from test_v2_product_native_launch import launch_record
+    from test_v2_product_quick_ping_native_control import _acl
+
+    site_id = _SITE
+    launch_ids = ("c" * 32, "d" * 32)
+    root = control_temp / "synthetic-product-data"
+    operator = control_temp / "NetConsole-V2-Operator"
+    profile = operator / "catalog-control"
+    runtime = operator / "catalog-runtime"
+    for directory in (root, operator, profile, runtime):
+        directory.mkdir()
+        _acl(directory)
+
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    monkeypatch.delenv("NETCONSOLE_DEV_REAL_DATA", raising=False)
+    monkeypatch.setattr(catalog_child, "_mount_fixed_renderer", lambda _app: None)
+
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    seed_site = initialize_integer_site(seed, site_id)
+    seed_line = seed_site.register_organization("synthetic seed line", "line")
+    seed_site.register_site_profile("synthetic product site", seed_line)
+    seed_site.set_syslog_settings()
+    seed_site.register_device("synthetic seed device", kind="switch")
+    snapshot = seed_site.export_static_snapshot(include_collection_config=True)
+
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
+    with pin_persistent_windows_root(root) as pinned:
+        bootstrap_pin = bootstrap.IntegerPersistentBootstrapPin(
+            pinned.volume_id, pinned.file_id, encode_id(site_id), hashlib.sha256(snapshot).hexdigest(),
+        )
+    result = bootstrap.IntegerPersistentBootstrapOperator(root, bootstrap_pin, snapshot).construct()
+
+    with pin_operator_private_windows_profile(profile) as pinned:
+        selection = ApprovedCatalogSelection(
+            TrustedCatalogReceiptLocation(profile, pinned.volume_id, pinned.file_id), site_id,
+        )
+    receipt = {
+        "kind": "netconsole-v2-catalog-enrollment", "schema": 1, "site_id": str(site_id), "state": "READY",
+        "root": str(root), "site_schema": 3, "root_volume_id": result.root_volume_id,
+        "root_file_id": result.root_file_id, "static_snapshot_sha256": result.static_snapshot_sha256,
+        "ready_marker_sha256": result.ready_marker_sha256,
+    }
+    grant = {
+        "kind": "netconsole-v2-product-catalog-write-approval", "schema": 1, "site_id": str(site_id),
+        "root_volume_id": result.root_volume_id, "root_file_id": result.root_file_id,
+        "ready_marker_sha256": result.ready_marker_sha256,
+    }
+    (operator / "catalog-selection.json").write_bytes(json.dumps({
+        "kind": "netconsole-v2-catalog-selection", "schema": 1, "site_id": encode_id(site_id),
+        "volume_id": selection.location.volume_id, "file_id": selection.location.file_id,
+    }, sort_keys=True, separators=(",", ":")).encode())
+    (profile / "catalog-enrollment.json").write_bytes(
+        json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode()
+    )
+    (profile / "product-catalog-write-approval.json").write_bytes(
+        json.dumps(grant, sort_keys=True, separators=(",", ":")).encode()
+    )
+
+    def stage_launch(receipt_value, launch_id):
+        record = launch_record(SimpleNamespace(
+            site_id=site_id, root_volume_id=receipt_value.root_volume_id, root_file_id=receipt_value.root_file_id,
+            ready_marker_sha256=receipt_value.ready_marker_sha256,
+            static_snapshot_sha256=receipt_value.static_snapshot_sha256,
+        ))
+        record["launch_id"] = launch_id
+        (profile / "product-native-launch-intent.json").write_bytes(
+            json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
+        )
+
+    current = read_approved_catalog_receipt(
+        selection.location, expected_site_id=site_id, expected_site_schema=3,
+    )
+    stage_launch(current, launch_ids[0])
+
+    def start_child(launch_id):
+        token = "synthetic-managed-product-session-value"
+        output = StringIO()
+        codes = []
+        read_fd, write_fd = os.pipe()
+        incoming = os.fdopen(read_fd, "r")
+        parent = os.fdopen(write_fd, "w")
+        thread = Thread(
+            target=lambda: codes.append(product_child.serve_product_from_parent(incoming, output)), daemon=True,
+        )
+        thread.start()
+        parent.write(json.dumps({
+            "schema": 1, "profile": "persistent-readonly", "session_token": token,
+            "launch_id": launch_id, "operator_directory": str(operator),
+        }) + "\n")
+        parent.flush()
+        deadline = monotonic() + 15
+        while "\n" not in output.getvalue() and monotonic() < deadline:
+            sleep(0.02)
+        lines = output.getvalue().splitlines()
+        assert lines, output.getvalue()
+        event = json.loads(lines[0])
+        assert event["event"] == "listening", output.getvalue()
+        return token, incoming, parent, thread, output, event, deadline, codes
+
+    def request(port, token, path, *, method="GET", payload=None, deadline):
+        body = None if payload is None else json.dumps(payload)
+        headers = {} if token is None else {"x-netconsole-session": token}
+        if body is not None:
+            headers["content-type"] = "application/json"
+        while monotonic() < deadline:
+            connection = HTTPConnection("127.0.0.1", port, timeout=1)
+            try:
+                connection.request(method, path, body=body, headers=headers)
+                response = connection.getresponse()
+                raw = response.read()
+                return response.status, json.loads(raw) if raw else {}
+            except (ConnectionRefusedError, ConnectionResetError):
+                sleep(0.03)
+            finally:
+                connection.close()
+        pytest.fail(f"managed product child did not answer {method} {path}")
+
+    token, incoming, parent, thread, output, event, deadline, codes = start_child(launch_ids[0])
+    try:
+        base = f"/api/v2/integer/catalog/organizations?site_id={site_id}"
+        status, _ = request(event["port"], None, "/api/v2/integer/ready", deadline=deadline)
+        assert status == 401
+        status, _ = request(
+            event["port"], None, base, method="POST",
+            payload={"name": "unauthorized", "kind": "line", "parent_id": None}, deadline=deadline,
+        )
+        assert status == 401
+        status, ready = request(
+            event["port"], token, "/api/v2/integer/ready", deadline=deadline,
+        )
+        assert status == 200 and ready["write_enabled"] is True and ready["launch_id"] == launch_ids[0]
+
+        status, line = request(
+            event["port"], token, base, method="POST", payload={"name": "managed line", "kind": "line", "parent_id": None},
+            deadline=deadline,
+        )
+        assert status == 200 and type(line["org_id"]) is int and line["org_id"] > 0
+        status, station = request(
+            event["port"], token, base, method="POST",
+            payload={"name": "managed station", "kind": "station", "parent_id": line["org_id"]}, deadline=deadline,
+        )
+        assert status == 200 and type(station["org_id"]) is int and station["org_id"] > 0
+
+        devices = f"/api/v2/integer/catalog/devices?site_id={site_id}"
+        status, created = request(
+            event["port"], token, devices, method="POST",
+            payload={"name": "managed switch", "kind": "switch", "org_id": station["org_id"],
+                     "primary_address": "192.0.2.61", "backup_address": "2001:db8::61"},
+            deadline=deadline,
+        )
+        assert status == 200 and type(created["device_id"]) is int and created["device_id"] > 0
+        device_id = created["device_id"]
+        detail_path = f"/api/v2/integer/catalog/devices/{device_id}?site_id={site_id}"
+        status, before = request(event["port"], token, detail_path, deadline=deadline)
+        assert status == 200
+        address_ids = [item["address_id"] for item in before["addresses"]["items"]]
+        status, edited = request(
+            event["port"], token, detail_path, method="PUT",
+            payload={"name": "managed switch renamed", "kind": "switch", "org_id": line["org_id"]},
+            deadline=deadline,
+        )
+        assert status == 200 and edited["device_id"] == device_id
+        status, after = request(event["port"], token, detail_path, deadline=deadline)
+        assert status == 200 and after["device"]["name"] == "managed switch renamed"
+        assert [item["address_id"] for item in after["addresses"]["items"]] == address_ids
+
+        status, retired = request(
+            event["port"], token, detail_path, method="DELETE", deadline=deadline,
+        )
+        assert status == 200 and retired["retired"] is True
+    finally:
+        parent.close()
+        thread.join(15)
+        incoming.close()
+    assert not thread.is_alive() and codes == [0]
+    assert output.getvalue().splitlines()[-1] == '{"event":"closed"}'
+
+    current = read_approved_catalog_receipt(selection.location, expected_site_id=site_id, expected_site_schema=3)
+    stage_launch(current, launch_ids[1])
+    token, incoming, parent, thread, output, event, deadline, codes = start_child(launch_ids[1])
+    try:
+        status, ready = request(event["port"], token, "/api/v2/integer/ready", deadline=deadline)
+        assert status == 200 and ready["write_enabled"] is True and ready["launch_id"] == launch_ids[1]
+        status, persisted = request(
+            event["port"], token, f"/api/v2/integer/catalog/devices/{device_id}?site_id={site_id}", deadline=deadline,
+        )
+        assert status == 200 and persisted["device"]["name"] == "managed switch renamed"
+        assert persisted["device"]["retired"] is True
+        assert [item["address_id"] for item in persisted["addresses"]["items"]] == address_ids
+        status, organizations = request(
+            event["port"], token, f"/api/v2/integer/catalog/organizations?site_id={site_id}", deadline=deadline,
+        )
+        assert status == 200
+        station_row = next(item for item in organizations["items"] if item["org_id"] == station["org_id"])
+        assert station_row["parent_org_id"] == line["org_id"]
+    finally:
+        parent.close()
+        thread.join(15)
+        incoming.close()
+    assert not thread.is_alive() and codes == [0]
+    assert output.getvalue().splitlines()[-1] == '{"event":"closed"}'
+
+
 def _windows_ipv4_table_has_catalog_listener(table: bytes, port: int) -> bool:
     import socket
     import struct
