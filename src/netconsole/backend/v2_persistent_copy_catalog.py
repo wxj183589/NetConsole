@@ -33,6 +33,7 @@ from netconsole.repositories.v2_integer_catalog import IntegerCatalog
 from netconsole.repositories.v2_integer_site_copy_read import TrustedStoppedSiteCopyEnrollment, open_verified_stopped_site_copy
 from netconsole.repositories.v2_persistent_history_index import HistoryIndexCursorInvalid, HistoryIndexUnavailable, read_history_index
 from netconsole.repositories.v2_persistent_quick_ping_facts import read_stopped_copy_quick_ping_facts
+from netconsole.repositories.v2_persistent_heartbeat_facts import read_stopped_copy_heartbeat_fact
 
 _NO_STORE = {"Cache-Control": "no-store"}
 
@@ -84,7 +85,7 @@ def open_v2_stopped_copy_catalog(
         @app.get("/api/v2/integer/ready")
         def ready(response: Response):
             scope(str(site.site_id), response)
-            return {**binding, "status": "ready", "profile": "persistent-readonly"}
+            return {**binding, "status": "ready", "profile": "persistent-readonly", "stopped_copy_readonly": True}
 
         @app.get("/api/v2/integer/catalog/devices")
         def devices(response: Response, site_id: str, after_id: str | None = None,
@@ -191,6 +192,45 @@ def open_v2_stopped_copy_catalog(
                 "evidence": "COMMITTED_FACT_METADATA_ONLY", "coverage": "RAW_ONLY_OR_MISSING_NOT_ENUMERATED",
                 "items": [_wire_history_item(item, kind) for item in items], "has_more": more,
                 "next_cursor": _wire_cursor(items[-1].cursor()) if more else None,
+            }
+
+        @app.get("/api/v2/integer/history-index/heartbeat-fact")
+        def heartbeat_fact(
+            request: Request, response: Response, site_id: str, requested_launch_id: str,
+            run_id: str, sequence: str, source_id: str, generation_id: str, device_id: str,
+            address_id: str, role: str, received_utc: str,
+        ):
+            scope(site_id, response)
+            if requested_launch_id != launch_id:
+                raise HTTPException(409, "stopped-copy Heartbeat scope changed", headers=_NO_STORE)
+            keys = [key for key, _ in request.query_params.multi_items()]
+            if len(keys) != len(set(keys)) or set(keys) - {
+                "site_id", "requested_launch_id", "run_id", "sequence", "source_id", "generation_id",
+                "device_id", "address_id", "role", "received_utc",
+            }:
+                raise HTTPException(400, "invalid copied Heartbeat Fact query", headers=_NO_STORE)
+            try:
+                ids = tuple(_id(value) for value in (run_id, sequence, source_id, generation_id, device_id, address_id))
+                if role not in {"PRIMARY", "BACKUP"} or received_utc != history_utc_millis(received_utc):
+                    raise ValueError("invalid copied Heartbeat selection")
+            except (TypeError, ValueError):
+                raise HTTPException(400, "invalid copied Heartbeat Fact scope", headers=_NO_STORE) from None
+            try:
+                row = read_stopped_copy_heartbeat_fact(
+                    site, **dict(zip(("run_id", "sequence", "source_id", "generation_id", "device_id", "address_id"),
+                                    ids, strict=True)), role=role, received_utc=received_utc,
+                )
+            except PermissionError:
+                raise HTTPException(403, "exact copied Heartbeat observation required", headers=_NO_STORE) from None
+            except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
+                raise HTTPException(503, "copied Heartbeat Fact unavailable", headers=_NO_STORE) from None
+            return {
+                **binding, **{name: encode_id(value) for name, value in zip(("run_id", "sequence", "source_id",
+                    "generation_id", "device_id", "address_id"), ids, strict=True)},
+                "role": role, "received_utc": received_utc, "evidence": "MANIFEST_BOUND_COMMITTED_FACTS",
+                "fact": {"observed_target": row[8], "received_at": row[9],
+                         "probe_sequence": encode_id(row[10]) if row[10] else 0,
+                         "outcome": row[11], "rtt_ms": row[12], "timeout_ms": row[13]},
             }
 
         @app.get("/api/v2/integer/quick-ping/history")
