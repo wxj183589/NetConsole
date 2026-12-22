@@ -526,7 +526,7 @@ def test_native_product_preflight_reads_saved_dual_protocol_config_under_lease(m
     raw, api, run, leased = _fixture(monkeypatch, tmp_path, with_history=True)
     site = run.parents[2]
     with closing(sqlite3.connect(site / "static.sqlite3")) as db, db:
-        db.execute("INSERT INTO syslog_settings VALUES(12,'127.0.0.1',15140,1,1)")
+        db.execute("UPDATE syslog_settings SET bind_address='127.0.0.1',port=15140 WHERE site_id=12")
     expected = SyslogListenerConfig(address="127.0.0.1", port=15140)
     raw = replace(raw, settings_revision=syslog_listener_revision(12, expected))
     grant = product._NativeGrant(
