@@ -6,6 +6,7 @@ import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
 import type { SwitchLldpCollectionResult, SwitchLldpPage, SwitchLldpScope } from '../../api/v2SwitchLldpScope'
 import type { InventoryDetail } from '../../api/v2DeviceInventory'
 import { getRuntimeConfig } from '../../platform/runtime'
+import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 import { formatBusinessDateTime } from '../../utils/dateTime'
 import { identity } from './deviceInventoryIdentity'
 import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
@@ -20,6 +21,8 @@ const collectionState = ref<'idle' | 'checking' | 'ready' | 'unavailable'>('idle
 const collecting = ref(false)
 const collectionResult = ref<SwitchLldpCollectionResult>()
 const collectionUnconfirmed = ref(false)
+const opticalCollecting = ref(false)
+const opticalCollectionResult = ref<'observed' | 'raw_only' | 'failed' | 'unconfirmed'>()
 const addresses = computed(() => props.detail.addresses.items.filter(row => row.role === 'PRIMARY' || row.role === 'BACKUP'))
 const kind = computed(() => props.detail.device.kind)
 const next = computed(() => lldp.value?.next_cursor ?? optical.value?.next_cursor ?? null)
@@ -38,6 +41,8 @@ function resetFacts() {
   collecting.value = false
   collectionResult.value = undefined
   collectionUnconfirmed.value = false
+  opticalCollecting.value = false
+  opticalCollectionResult.value = undefined
   state.value = 'idle'
 }
 function resetScope() { selectedAddress.value = ''; resetFacts() }
@@ -72,6 +77,33 @@ function switchScope(): SwitchLldpScope {
     deviceId: props.detail.device.device_id,
     addressId: selectedAddress.value,
   }
+}
+
+const opticalCollectionApproved = computed(() => {
+  if (kind.value !== 'fit_ap' || !selectedAddress.value) return false
+  try {
+    return canRequestV2NativeCollection('fit-ap', identity(props.detail.device.device_id), selectedAddress.value)
+  } catch { return false }
+})
+
+async function collectOptical(): Promise<void> {
+  if (!opticalCollectionApproved.value || opticalCollecting.value) return
+  const deviceId = identity(props.detail.device.device_id)
+  const addressId = selectedAddress.value
+  opticalCollecting.value = true
+  opticalCollectionResult.value = undefined
+  try {
+    const result = await requestV2NativeCollection({ operation: 'fit-ap', deviceId, addressId })
+    const status = result.status
+    await read()
+    if (selectedAddress.value === addressId && identity(props.detail.device.device_id) === deviceId) {
+      opticalCollectionResult.value = status
+    }
+  } catch {
+    if (selectedAddress.value === addressId && identity(props.detail.device.device_id) === deviceId) {
+      opticalCollectionResult.value = 'unconfirmed'
+    }
+  } finally { opticalCollecting.value = false }
 }
 
 async function readCollectionAvailability(scope: SwitchLldpScope, controller: AbortController): Promise<void> {
@@ -190,6 +222,14 @@ function selectAddress(id: string) {
       </template>
     </template>
     <template v-else-if="optical">
+      <div v-if="opticalCollectionApproved && !opticalCollecting && !opticalCollectionResult" class="fact-actions">
+        <el-button link type="primary" @click="collectOptical">采集一次光衰</el-button>
+      </div>
+      <p v-else-if="opticalCollecting" role="status">正在执行已批准的光衰采集并保存原始数据…</p>
+      <p v-else-if="opticalCollectionResult === 'observed'" role="status">本次光衰已发布。</p>
+      <p v-else-if="opticalCollectionResult === 'raw_only'" role="alert">原始光衰数据已保存，但本次未发布当前事实。</p>
+      <p v-else-if="opticalCollectionResult === 'failed'" role="alert">本次光衰采集失败，未更新当前事实。</p>
+      <p v-else-if="opticalCollectionResult === 'unconfirmed'" role="alert">本次光衰结果未确认，不会自动重试，请刷新核对。</p>
       <p v-if="!optical.items.length" role="status">该地址没有已验证的当前光功率记录。</p>
       <dl v-for="(row, index) in optical.items" :key="index" class="fact-row">
         <dt>接口</dt><dd>{{ row.interface }}</dd>

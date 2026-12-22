@@ -7,7 +7,7 @@ import { routerKey } from 'vue-router'
 import { ApiRequestError } from '../../api/client'
 
 const m = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn(), organizations: vi.fn(),
-  lldp: vi.fn(), lldpStatus: vi.fn(), lldpCollect: vi.fn(), optical: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
+  lldp: vi.fn(), lldpStatus: vi.fn(), lldpCollect: vi.fn(), optical: vi.fn(), nativeCollect: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
 vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: m.lldp, getSwitchLldpCollectionStatus: m.lldpStatus, collectSwitchLldp: m.lldpCollect }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: m.optical }))
 vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail }))
@@ -15,7 +15,7 @@ vi.mock('../../api/v2IntegerCatalog', () => ({
   listIntegerCatalogOrganizations: m.organizations, getIntegerRuntimeReady: m.ready,
   createIntegerCatalogDevice: m.create, updateIntegerCatalogDevice: m.update, retireIntegerCatalogDevice: m.retire,
 }))
-vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: m.runtime }))
+vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: m.runtime, getPlatformAdapter: () => ({ requestV2NativeCollection: m.nativeCollect }) }))
 vi.mock('../../components/feedback/useConfirm', () => ({ useConfirm: () => ({ confirm: m.confirm }) }))
 vi.mock('element-plus', async importOriginal => ({
   ...(await importOriginal<typeof import('element-plus')>()),
@@ -206,6 +206,25 @@ describe('mature persistent inventory', () => {
     expect(facts.text()).toContain('接收 (dBm)未记录')
     expect(facts.text()).toContain('发送 (dBm)0')
     expect(facts.text()).not.toContain(highId)
+    wrapper.unmount()
+  })
+
+  it('offers the approved FIT-AP optical collection from the mature device detail', async () => {
+    m.runtime.mockReturnValue({ hostType:'electron', integerPersistentReadOnly:{ siteId:'8', launchId:launch },
+      v2NativeCollectionScopes: [{ operation: 'fit-ap', deviceId: highId, addressId: '3' }] })
+    const observed = { site_id: '8', launch_id: launch, fit_ap_id: highId, address_id: '3', next_cursor: null,
+      items: [{ interface: 'GE1', ac_id: 1, source_id: 2, generation_id: 3, observed_at_ns: '1797916500000000000', rx_dbm: -3, tx_dbm: -2 }] }
+    m.optical.mockResolvedValue(observed)
+    m.nativeCollect.mockResolvedValue({ status: 'observed' })
+    const fixture = await m.detail('8', highId, {})
+    m.detail.mockClear().mockResolvedValue({ ...fixture, device: { ...device, kind: 'fit_ap' }, controller_id: 7, controller_name: 'Verified AC' })
+    m.list.mockResolvedValue(page([{ ...device, kind: 'fit_ap' }], null))
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '详情'); await flushPromises()
+    await clickText(wrapper, '主 · 192.0.2.1'); await flushPromises()
+    await clickText(wrapper, '采集一次光衰'); await flushPromises()
+    expect(m.nativeCollect).toHaveBeenCalledWith({ operation: 'fit-ap', deviceId: highId, addressId: '3' })
+    expect(wrapper.text()).toContain('本次光衰已发布')
     wrapper.unmount()
   })
 
