@@ -1,32 +1,15 @@
 """Opt-in formal Quick Ping History projection under independently pinned stores."""
 
 from contextlib import closing
+from dataclasses import dataclass
 import re
 import sqlite3
 
+from netconsole.repositories.v2_integer_foundation import _verify_formal_quick_ping_schema
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 from netconsole.repositories.v2_persistent_quick_ping_admission import _admission_transaction
 
-_SAMPLE_DDL = """CREATE TABLE quick_ping_facts (
-    session_id INTEGER NOT NULL CHECK(session_id > 0),
-    probe_sequence INTEGER NOT NULL CHECK(probe_sequence BETWEEN 0 AND 2),
-    site_id INTEGER NOT NULL CHECK(site_id > 0),
-    task_id INTEGER NOT NULL CHECK(task_id > 0),
-    source_id INTEGER NOT NULL CHECK(source_id > 0),
-    generation_id INTEGER NOT NULL CHECK(generation_id > 0),
-    device_id INTEGER NOT NULL CHECK(device_id > 0),
-    address_id INTEGER NOT NULL CHECK(address_id > 0),
-    role TEXT NOT NULL CHECK(role IN ('PRIMARY','BACKUP')),
-    received_at TEXT NOT NULL,
-    outcome TEXT NOT NULL CHECK(outcome IN ('REPLY','NO_REPLY')),
-    rtt_ms REAL,
-    receipt_sha256 TEXT NOT NULL CHECK(length(receipt_sha256) = 64),
-    run_sha256 TEXT NOT NULL CHECK(length(run_sha256) = 64),
-    launch_id TEXT NOT NULL CHECK(length(launch_id) = 32),
-    CHECK((outcome='REPLY' AND rtt_ms IS NOT NULL AND rtt_ms BETWEEN 0 AND 60000)
-       OR (outcome='NO_REPLY' AND rtt_ms IS NULL)),
-    PRIMARY KEY(session_id, probe_sequence)
-) STRICT, WITHOUT ROWID"""
+
 _SELECT = "SELECT * FROM quick_ping_facts WHERE session_id=? ORDER BY probe_sequence"
 _SQL_FIELDS = "INSERT INTO quick_ping_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)"
 
@@ -44,13 +27,7 @@ def _publish_verified_facts(site, history, session_id: int, rows: tuple[tuple, .
                 (site.site_id, "history", 3),
             ]:
                 raise ValueError("Quick Ping Facts History identity mismatch")
-            schema = db.execute("SELECT sql FROM sqlite_schema WHERE type='table' AND name='quick_ping_facts'").fetchone()
-            if schema is None or re.sub(r"\s+", " ", schema[0]) != re.sub(r"\s+", " ", _SAMPLE_DDL):
-                raise ValueError("Quick Ping Facts History not independently provisioned")
-            if db.execute(
-                "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name='quick_ping_facts'",
-            ).fetchone():
-                raise ValueError("Quick Ping Facts cannot execute History triggers")
+            _verify_formal_quick_ping_schema(db, "history")
             saved = tuple(db.execute(_SELECT, (session_id,)).fetchall())
             if saved and saved != rows:
                 raise ValueError("Quick Ping History already has conflicting session facts")
@@ -64,6 +41,46 @@ def _publish_verified_facts(site, history, session_id: int, rows: tuple[tuple, .
     with closing(site._open("history")) as db:
         if tuple(db.execute(_SELECT, (session_id,)).fetchall()) != rows:
             raise ValueError("Quick Ping Facts cold History readback did not verify")
+
+
+@dataclass(frozen=True, slots=True)
+class PublishedQuickPingFact:
+    """One previously published History probe, not a new Raw verification."""
+
+    probe_sequence: int
+    received_at: str
+    outcome: str
+    rtt_ms: float | None
+    receipt_sha256: str
+
+
+def _read_published_facts(site, admitted, target, launch_id: str) -> tuple[PublishedQuickPingFact, ...]:
+    with closing(site._open("history")) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        _verify_formal_quick_ping_schema(db, "history")
+        rows = db.execute(_SELECT, (admitted.session_id,)).fetchall()
+    if len(rows) != 3:
+        raise ValueError("completed Quick Ping History has incomplete probe facts")
+    scope = (admitted.site_id, admitted.task_id, target.source_id, target.generation_id,
+             target.device_id, target.address_id, target.role)
+    results = []
+    receipts = set()
+    runs = set()
+    for i, row in enumerate(rows):
+        stamp, outcome, rtt, digest, run_digest, launch = row[9:]
+        if (
+            row[:2] != (admitted.session_id, i) or row[2:9] != scope or launch != launch_id
+            or re.fullmatch("[a-f0-9]{64}", digest) is None or re.fullmatch("[a-f0-9]{64}", run_digest) is None
+            or (outcome == "REPLY" and (rtt is None or not 0 <= rtt <= 60_000))
+            or (outcome == "NO_REPLY" and rtt is not None) or outcome not in {"REPLY", "NO_REPLY"}
+        ):
+            raise ValueError("published Quick Ping History facts differ from approved scope")
+        runs.add(run_digest)
+        receipts.add(digest)
+        results.append(PublishedQuickPingFact(i, stamp, outcome, rtt, digest))
+    if len(receipts) != 3 or len(runs) != 1:
+        raise ValueError("published Quick Ping History receipt provenance is inconsistent")
+    return tuple(results)
 
 
 def _mark_quick_ping_complete(site, task_id: int) -> None:

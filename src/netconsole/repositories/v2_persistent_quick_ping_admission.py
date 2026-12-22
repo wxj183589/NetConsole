@@ -4,20 +4,14 @@ from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from ipaddress import ip_address
-import re
 import sqlite3
 
 from netconsole.core.v2_integer_identity import require_id
+from netconsole.repositories.v2_integer_foundation import _verify_formal_quick_ping_schema
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_live_journals
 
 # Opt-in schema contract, never created by the execution path.
-_QUICK_PING_ADMISSION_DDL = """CREATE TABLE quick_ping_admissions (
-    admission_id INTEGER PRIMARY KEY CHECK(admission_id > 0),
-    session_id INTEGER NOT NULL UNIQUE REFERENCES sessions(session_id),
-    device_id INTEGER NOT NULL CHECK(device_id > 0),
-    address_id INTEGER NOT NULL CHECK(address_id > 0),
-    role TEXT NOT NULL CHECK(role IN ('PRIMARY','BACKUP'))
-) STRICT"""
+
 
 
 @dataclass(frozen=True, slots=True)
@@ -92,15 +86,9 @@ def _admission_transaction(site: _ReadOnlySite) -> Iterator[sqlite3.Connection]:
                 (site.site_id, "tasks", 3),
             ]:
                 raise ValueError("Quick Ping admission Tasks identity mismatch")
-            schema = db.execute(
-                "SELECT sql FROM sqlite_schema WHERE type='table' AND name='quick_ping_admissions'",
-            ).fetchone()
-            # Exact opt-in schema, ignoring SQL whitespace only. No migration and
-            # no schema side effect, even when an older Tasks file is approved.
-            if schema is None or re.sub(r"\s+", " ", schema[0]) != re.sub(r"\s+", " ", _QUICK_PING_ADMISSION_DDL):
-                raise ValueError("Quick Ping admission schema has not been independently provisioned")
+            _verify_formal_quick_ping_schema(db, "tasks")
             if db.execute(
-                "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name IN ('tasks','sessions','quick_ping_admissions')",
+                "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name IN ('tasks','sessions')",
             ).fetchone():
                 raise ValueError("Quick Ping admission cannot execute Tasks triggers")
             yield db
@@ -183,3 +171,24 @@ def _require_claimed_raw_scope(site: _ReadOnlySite, claim: ClaimedQuickPingDispa
         request.device_id, request.address_id, request.role,
     ):
         raise ValueError("Quick Ping Raw requires the exact durably claimed task")
+
+
+def _require_completed_facts_scope(site: _ReadOnlySite, request: QuickPingAdmission, admitted: AdmittedQuickPing) -> None:
+    """Read one prior completed admission without consulting current mutable Static."""
+    if (site.site_id, request.site_id, request.admission_id) != (admitted.site_id, admitted.site_id, admitted.admission_id):
+        raise ValueError("Quick Ping History admission belongs to another site")
+    with closing(site._open("tasks")) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        _verify_formal_quick_ping_schema(db, "tasks")
+        row = db.execute(
+            """SELECT t.state, t.task_id, s.session_id, s.source_id, s.generation_id,
+                      a.device_id, a.address_id, a.role
+               FROM quick_ping_admissions AS a JOIN sessions AS s USING(session_id)
+               JOIN tasks AS t USING(task_id) WHERE a.admission_id=?""",
+            (admitted.admission_id,),
+        ).fetchone()
+    if row != (
+        "COMPLETED", admitted.task_id, admitted.session_id, request.source_id, request.generation_id,
+        request.device_id, request.address_id, request.role,
+    ):
+        raise ValueError("Quick Ping History requires the exact completed task")

@@ -13,7 +13,8 @@ from netconsole.application.rail_transit.v2_integer_quick_ping import (
     IntegerQuickPingOwner, read_verified_integer_quick_ping_facts,
 )
 from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (
-    TrustedQuickPingFactsApproval, publish_completed_quick_ping_facts,
+    TrustedQuickPingFactsApproval, publish_completed_quick_ping_facts, read_published_quick_ping_facts,
+    require_ready_quick_ping_facts,
 )
 from netconsole.application.rail_transit.v2_persistent_quick_ping_native import WindowsDesktopQuickPingAdapter
 from netconsole.application.rail_transit.v2_integer_managed_owner import (
@@ -49,10 +50,14 @@ class IntegerQuickPingDesktopApplication:
 
     def run(self) -> int:
         if self._run is None:
+            require_ready_quick_ping_facts(self._approval)
             self._run = self._adapter.run()
         return publish_completed_quick_ping_facts(
             self._approval, self._run, current_launch_id=self._approval.launch_id,
         )
+
+    def readback(self):
+        return read_published_quick_ping_facts(self._approval)
 
     def release_after_confirmed_exit(self) -> bool:
         return self._adapter.release_after_confirmed_exit()

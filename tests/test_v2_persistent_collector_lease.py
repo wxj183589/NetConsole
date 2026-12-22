@@ -206,7 +206,7 @@ def test_native_tasks_pin_allows_sqlite_open_but_prevents_replacement(tmp_path):
 
 @pytest.fixture
 def quick_ping(enrolled):
-    from netconsole.repositories.v2_persistent_quick_ping_admission import _QUICK_PING_ADMISSION_DDL
+    from netconsole.repositories.v2_integer_foundation import _QUICK_PING_ADMISSION_DDL
 
     reservation, leaf, guard, opened, exclusive = enrolled
     with sqlite3.connect(leaf / "static.sqlite3") as db:
@@ -617,7 +617,7 @@ def test_bounded_runner_keeps_confirmed_records_on_failure(bounded_owner, failur
 def facts_trial(quick_ping, monkeypatch):
     from netconsole.application.rail_transit import v2_persistent_quick_ping_facts as facts
     from netconsole.application.rail_transit import v2_persistent_quick_ping_runner as runner
-    from netconsole.repositories.v2_persistent_quick_ping_facts import _SAMPLE_DDL
+    from netconsole.repositories.v2_integer_foundation import _QUICK_PING_FACTS_DDL
 
     approval, tasks, guard, opened, exclusive = quick_ping
     with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
@@ -630,7 +630,7 @@ def facts_trial(quick_ping, monkeypatch):
     )
     history = tasks.parent / "history.sqlite3"
     with sqlite3.connect(history) as db:
-        db.execute(_SAMPLE_DDL)
+        db.execute(_QUICK_PING_FACTS_DDL)
     db.close()
 
     @contextmanager
@@ -754,6 +754,73 @@ def test_formal_quick_ping_other_exits_remain_failures_without_history(facts_tri
         proof(losses=(0, 1, 2), status=status)
     assert history.read_bytes() == before
     assert _head_task(tasks) == ("DISPATCH_CLAIMED",)
+
+
+def test_desktop_rejects_prior_v2_history_without_schema_before_spawn(facts_trial, monkeypatch):
+    from netconsole.backend import electron_integer_quick_ping as desktop
+
+    _facts, authority, tasks, history, _paths, _proof = facts_trial
+
+    class Adapter:
+        def __init__(self, *_args):
+            pass
+
+        def run(self):
+            pytest.fail("missing History schema must be rejected before child execution")
+
+    monkeypatch.setattr(desktop, "runtime_mode", lambda: desktop.RuntimeMode.DESKTOP)
+    monkeypatch.setattr(desktop, "WindowsDesktopQuickPingAdapter", Adapter)
+    with sqlite3.connect(history) as db:
+        db.execute("DROP TABLE quick_ping_facts")
+    db.close()
+    root = authority.start.scope.reservation.enrollment.root
+    before = _snapshot(root)
+    with pytest.raises(ValueError, match="existing data was not upgraded"):
+        desktop.IntegerQuickPingDesktopApplication(authority).run()
+    assert _snapshot(root) == before
+    assert _head_task(tasks) == ("ADMITTED",)
+
+
+def test_published_quick_ping_cold_read_never_spawns_or_writes(facts_trial):
+    facts, authority, tasks, _history, _paths, proof = facts_trial
+    run = proof(losses=(1,))
+    with pytest.raises(ValueError, match="exact completed task"):
+        facts.read_published_quick_ping_facts(authority)
+    facts.publish_completed_quick_ping_facts(authority, run, current_launch_id=authority.launch_id)
+    # Current Static may have changed since the durable admission was consumed.
+    with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
+        db.execute("UPDATE devices SET retired=1 WHERE device_id=11")
+    db.close()
+    root = authority.start.scope.reservation.enrollment.root
+    before = _snapshot(root)
+    facts_once = facts.read_published_quick_ping_facts(authority)
+    assert [(fact.probe_sequence, fact.outcome, fact.rtt_ms is None) for fact in facts_once] == [
+        (0, "REPLY", False), (1, "NO_REPLY", True), (2, "REPLY", False),
+    ]
+    assert facts_once == facts.read_published_quick_ping_facts(authority)
+    assert [fact.receipt_sha256 for fact in facts_once] == [receipt.receipt_sha256 for receipt in run.receipts[:3]]
+    with pytest.raises(ValueError, match="approved scope"):
+        facts.read_published_quick_ping_facts(replace(authority, launch_id="b" * 32))
+    assert _snapshot(root) == before
+
+
+@pytest.mark.parametrize("tamper", ["missing", "mixed-run", "wrong-task"])
+def test_published_quick_ping_cold_read_fails_closed_after_history_change(facts_trial, tamper):
+    facts, authority, _tasks, history, _paths, proof = facts_trial
+    facts.publish_completed_quick_ping_facts(authority, proof(), current_launch_id=authority.launch_id)
+    with sqlite3.connect(history) as db:
+        if tamper == "missing":
+            db.execute("DELETE FROM quick_ping_facts WHERE probe_sequence=0")
+        elif tamper == "mixed-run":
+            db.execute("UPDATE quick_ping_facts SET run_sha256=? WHERE probe_sequence=0", ("f" * 64,))
+        else:
+            db.execute("UPDATE quick_ping_facts SET task_id=2 WHERE probe_sequence=0")
+    db.close()
+    root = authority.start.scope.reservation.enrollment.root
+    before = _snapshot(root)
+    with pytest.raises(ValueError):
+        facts.read_published_quick_ping_facts(authority)
+    assert _snapshot(root) == before
 
 
 def test_formal_quick_ping_facts_approval_accepts_a_real_target(facts_trial):
