@@ -1324,3 +1324,57 @@ def test_mature_inventory_detail_reports_named_ac_fit_ap_and_independent_relatio
         ordinary = client.get(f"{_PATH}/{ap1}", params={"site_id": str(_SITE)}, headers=_HEADERS).json()
         assert "fit_aps" not in ordinary and "controller_name" not in ordinary
     assert _snapshot(site.root) == before
+
+
+def test_ac_fit_ap_exact_organization_filter_counts_before_cursor_and_has_no_online_inference(enrolled):
+    site, issue = enrolled
+    line_a = site.register_organization("Line A", "line")
+    line_b = site.register_organization("Line B", "line")
+    org_a = site.register_organization("Same station", "station", parent_id=line_a)
+    org_b = site.register_organization("Same station", "station", parent_id=line_b)
+    ac = site.register_device("AC A", kind="ac")
+    other_ac = site.register_device("AC B", kind="ac")
+    ap_a = site.register_device("AP A1", kind="fit_ap", org_id=org_a)
+    ap_b = site.register_device("AP B1", kind="fit_ap", org_id=org_b)
+    ap_retired = site.register_device("AP A2", kind="fit_ap", org_id=org_a)
+    unassigned = site.register_device("AP Unknown", kind="fit_ap")
+    outside = site.register_device("AP Other AC", kind="fit_ap", org_id=org_a)
+    for ap in (ap_a, ap_b, ap_retired, unassigned):
+        site.enroll_fit_ap(ap, ac)
+    site.enroll_fit_ap(outside, other_ac)
+    segment = site.register_rail_segment(org_a, org_b, "up")
+    site.assign_fit_ap_segment(ap_a, segment)
+    site.register_management_address(ap_a, "PRIMARY", "192.0.2.10")
+    site.register_management_address(ap_a, "BACKUP", "192.0.2.20")
+    site.register_management_address(ap_retired, "BACKUP", "192.0.2.25")
+    site.retire_device(ap_retired)
+    enrollment = issue()
+    before = _snapshot(site.root)
+    query = {"site_id": str(_SITE), "inventory": "true", "limit": 1, "fit_ap_org_id": str(org_a)}
+    path = f"{_PATH}/{ac}"
+    with _open(enrollment) as app, TestClient(app) as client:
+        first = client.get(path, params=query, headers=_HEADERS).json()
+        assert str(first["fit_aps"]["items"][0]["device_id"]) == str(ap_a)
+        assert first["fit_aps"]["has_more"]
+        assert first["fit_aps"]["items"][0]["primary_address"] == "192.0.2.10"
+        assert first["fit_aps"]["items"][0]["backup_address"] == "192.0.2.20"
+        summary = {"total": 2, "retired": 1, "unassigned": 0, "segment_unrecorded": 1}
+        assert first["fit_ap_summary"] == summary
+        second = client.get(path, params=query | {"after_fit_ap_id": str(ap_a)}, headers=_HEADERS).json()
+        assert str(second["fit_aps"]["items"][0]["device_id"]) == str(ap_retired)
+        assert second["fit_aps"]["items"][0]["primary_address"] is None
+        assert second["fit_aps"]["items"][0]["backup_address"] == "192.0.2.25"
+        assert not second["fit_aps"]["has_more"] and second["fit_ap_summary"] == summary
+        narrowed = client.get(path, params=query | {"fit_ap_search": "192.0.2.25"}, headers=_HEADERS).json()
+        assert narrowed["fit_ap_summary"]["total"] == narrowed["fit_ap_summary"]["retired"] == 1
+        same_name = client.get(path, params=query | {"fit_ap_org_id": str(org_b)}, headers=_HEADERS).json()
+        assert str(same_name["fit_aps"]["items"][0]["device_id"]) == str(ap_b) and same_name["fit_ap_summary"]["total"] == 1
+        ungrouped = client.get(path, params={"site_id": str(_SITE), "inventory": "true", "fit_ap_unassigned": "true"}, headers=_HEADERS).json()
+        assert str(ungrouped["fit_aps"]["items"][0]["device_id"]) == str(unassigned)
+        assert ungrouped["fit_ap_summary"] == {"total": 1, "retired": 0, "unassigned": 1, "segment_unrecorded": 1}
+        missing = client.get(path, params=query | {"fit_ap_search": "no match"}, headers=_HEADERS).json()
+        assert missing["fit_aps"]["items"] == [] and missing["fit_ap_summary"]["total"] == 0
+        for invalid in ({"fit_ap_org_id": "01"}, {"fit_ap_unassigned": "true"}, {"fit_ap_search": ""}, {"inventory": "false"}):
+            assert client.get(path, params=query | invalid, headers=_HEADERS).status_code == 400
+        assert client.get(path, params=query | {"site_id": "2"}, headers=_HEADERS).status_code == 409
+    assert _snapshot(site.root) == before
