@@ -170,3 +170,23 @@ def test_empty_inventory_is_not_a_claim_that_all_switches_are_unobserved(invento
     page = read_trackside_ap_business(scope)
     assert page["items"] == [] and page["facts_status"] == "available"
     assert page["verified_zero_switch_observations"] == 1
+
+
+def test_inventory_filter_applied_before_cursor_without_planning_requirement(inventory):
+    site, scope, ap, missing, *_ = inventory
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token=_TOKEN)
+    install_persistent_trackside_ap_route(app, scope, _LAUNCH)
+    params = {"site_id": str(site.site_id), "requested_launch_id": _LAUNCH, "limit": "1"}
+    headers = {DESKTOP_SESSION_HEADER: _TOKEN}
+    with TestClient(app) as client:
+        page = client.get(_PATH, params=params | {"ap_name": "UNPLANNED", "station": "TEST station"}, headers=headers)
+        assert page.status_code == 200, page.text
+        assert [row["fit_ap_id"] for row in page.json()["items"]] == [ap]
+        assert page.json()["items"][0]["planning_state"] == "not_recorded"
+        assert page.json()["next_cursor"] is None
+        later = client.get(_PATH, params=params | {"ap_name": "unplanned", "after_id": str(ap)}, headers=headers)
+        assert later.status_code == 200 and later.json()["items"] == []
+        invalid = client.get(_PATH, params=params | {"station": " TEST station"}, headers=headers)
+        assert invalid.status_code == 400
+        assert client.get(_PATH, params=params | {"station": "other"}, headers=headers).json()["items"] == []

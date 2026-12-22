@@ -173,12 +173,21 @@ def _read_current(static, dynamic, site_id, page):
     return devices, candidates, ambiguous, reported_optical, len([row for row in zero if is_current_switch(row)])
 
 
-def read_trackside_ap_business(site, *, after_id: int | None = None, limit: int = _MAX_PAGE) -> dict:
+def read_trackside_ap_business(
+    site, *, after_id: int | None = None, limit: int = _MAX_PAGE,
+    ap_name: str | None = None, station: str | None = None,
+) -> dict:
     """One exact site page. Static rows remain visible even if Dynamic is unavailable."""
     if after_id is not None:
         require_id(after_id)
     if type(limit) is not int or not 1 <= limit <= _MAX_PAGE or not site.active():
         raise ValueError("invalid active trackside AP page scope")
+    for value in (ap_name, station):
+        if value is not None and (
+            type(value) is not str or not value or len(value) > 200
+            or value != value.strip() or any(ord(char) < 32 for char in value)
+        ):
+            raise ValueError("invalid trackside AP inventory filter")
     with closing(site._open("static")) as static:
         static.execute("PRAGMA trusted_schema=OFF")
         static.execute("PRAGMA query_only=ON")
@@ -191,7 +200,9 @@ def read_trackside_ap_business(site, *, after_id: int | None = None, limit: int 
                LEFT JOIN fit_ap_ac rel ON rel.fit_ap_id=ap.device_id
                LEFT JOIN devices ac ON ac.device_id=rel.ac_id AND ac.kind='ac' AND ac.retired=0
                WHERE ap.kind='fit_ap' AND ap.retired=0 AND ap.device_id>?
-               ORDER BY ap.device_id LIMIT ?""", (after_id or 0, limit + 1),
+                 AND (? IS NULL OR instr(lower(ap.name),lower(?))>0)
+                 AND (? IS NULL OR org.name=?)
+               ORDER BY ap.device_id LIMIT ?""", (after_id or 0, ap_name, ap_name, station, station, limit + 1),
         ).fetchall()
         page = rows[:limit]
         facts_available = "dynamic" in site.domains

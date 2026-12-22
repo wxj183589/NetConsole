@@ -45,12 +45,14 @@ export function tracksideApId(value: unknown): string {
   if (typeof value === 'string' && /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n) return value
   throw new Error('轨旁 AP 整数身份无效')
 }
-export function tracksideApPath(scope: TracksideApBusinessScope, after?: IntegerWireId): string {
+export function tracksideApPath(scope: TracksideApBusinessScope, after?: IntegerWireId, filters: { apName?: string; station?: string } = {}): string {
   if (!/^[a-f0-9]{32}$/.test(scope.launchId)) throw new Error('轨旁 AP 启动范围无效')
   const params = new URLSearchParams({
     site_id: tracksideApId(scope.siteId), requested_launch_id: scope.launchId, limit: String(PAGE_LIMIT),
   })
   if (after !== undefined) params.set('after_id', tracksideApId(after))
+  if (filters.apName) params.set('ap_name', filters.apName)
+  if (filters.station) params.set('station', filters.station)
   return `/api/v2/integer/catalog/trackside-ap?${params}`
 }
 

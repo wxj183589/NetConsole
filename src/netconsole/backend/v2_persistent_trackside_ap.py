@@ -21,6 +21,7 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str) ->
     def trackside_ap(
         request: Request, response: Response, site_id: str, requested_launch_id: str,
         after_id: str | None = None, limit: int = Query(40, ge=1, le=40),
+        ap_name: str | None = Query(None, max_length=200), station: str | None = Query(None, max_length=200),
     ) -> dict:
         response.headers.update(_NO_STORE)
         if getattr(request.state, "desktop_session_authenticated", False) is not True:
@@ -28,16 +29,19 @@ def install_persistent_trackside_ap_route(app: FastAPI, site, launch_id: str) ->
         if site_id != str(site.site_id) or requested_launch_id != launch_id:
             raise HTTPException(409, "persistent V2 trackside AP scope changed", headers=_NO_STORE)
         actual = [key for key, _ in request.query_params.multi_items()]
-        if len(set(actual)) != len(actual) or set(actual) - {"site_id", "requested_launch_id", "after_id", "limit"}:
+        if len(set(actual)) != len(actual) or set(actual) - {"site_id", "requested_launch_id", "after_id", "limit", "ap_name", "station"}:
             raise HTTPException(400, "invalid trackside AP page scope", headers=_NO_STORE)
         try:
             if after_id is not None and re.fullmatch(r"[1-9][0-9]{0,18}", after_id) is None:
                 raise ValueError
             cursor = None if after_id is None else require_id(int(after_id))
+            for value in (ap_name, station):
+                if value is not None and (not value or value != value.strip() or any(ord(char) < 32 for char in value)):
+                    raise ValueError
         except ValueError:
-            raise HTTPException(400, "invalid trackside AP cursor", headers=_NO_STORE) from None
+            raise HTTPException(400, "invalid trackside AP cursor or inventory filter", headers=_NO_STORE) from None
         try:
-            page = read_trackside_ap_business(site, after_id=cursor, limit=limit)
+            page = read_trackside_ap_business(site, after_id=cursor, limit=limit, ap_name=ap_name, station=station)
         except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
             raise HTTPException(503, "persistent V2 trackside AP data unavailable", headers=_NO_STORE) from None
         return {"site_id": encode_id(site.site_id), "launch_id": launch_id, **page}
