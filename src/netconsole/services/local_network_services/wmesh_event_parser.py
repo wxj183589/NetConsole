@@ -310,4 +310,3 @@ def _legacy_link_event(raw_text: str) -> dict[str, Any] | None:
         "previous_peer_mac": "",
         "details": {"legacy_compact_format": True},
     }
-
