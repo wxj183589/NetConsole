@@ -1,6 +1,7 @@
 """Consume one independently staged product launch, never issue collector authority."""
 
 from contextlib import ExitStack
+from dataclasses import replace
 from hashlib import sha256
 import json
 from time import time
@@ -53,7 +54,49 @@ def _closed_bytes(receipt, launch, record, consumed):
     })
 
 
-def persist_product_native_launch_closed(selection, receipt, launch_id):
+def _catalog_successor_closed_bytes(receipt, launch, record, consumed, successor):
+    """Prove the exact prior consumed ticket and the verified final generation."""
+    if (
+        type(successor) is not ApprovedCatalogReceipt
+        or replace(receipt, ready_marker_sha256=successor.ready_marker_sha256,
+                   static_snapshot_sha256=successor.static_snapshot_sha256) != successor
+        or not _hex(successor.ready_marker_sha256, 64) or not _hex(successor.static_snapshot_sha256, 64)
+        or successor.ready_marker_sha256 == receipt.ready_marker_sha256
+        or successor.static_snapshot_sha256 == receipt.static_snapshot_sha256
+    ):
+        raise PermissionError("Catalog successor differs from exact original identity or generation")
+    return _canonical({
+        **json.loads(_closed_bytes(receipt, launch, record, consumed)),
+        "kind": "netconsole-v2-product-native-launch-catalog-successor-closed-proof",
+        "successor_ready_marker_sha256": successor.ready_marker_sha256,
+        "successor_static_snapshot_sha256": successor.static_snapshot_sha256,
+    })
+
+
+def _hold_catalog_successor(control, selection, successor, held):
+    """Pin the independently protected current enrollment and write grant."""
+    from netconsole.backend.v2_persistent_catalog_writer import _GRANT, _MAX_MARKER, _RECEIPT, _parse_grant
+    from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
+    from netconsole.storage.v2_catalog_operator_receipt import _parse
+
+    profile = selection.location.directory
+    receipt_handle, receipt_id = _pin_raw_object(control, profile / _RECEIPT, held)
+    grant_handle, grant_id = _pin_raw_object(control, profile / _GRANT, held)
+    if len({control.file_id, successor.root_file_id, receipt_id, grant_id}) != 4:
+        raise PermissionError("Catalog successor control identities alias")
+    current = _parse(
+        control.api.read_snapshot(receipt_handle, control.api.snapshot_length(receipt_handle, _MAX_MARKER)),
+        selection.location, selection.site_id, _SCHEMA_VERSION,
+    )
+    if current != successor:
+        raise PermissionError("Catalog successor receipt changed after native publication")
+    _parse_grant(control.api.read_snapshot(
+        grant_handle, control.api.snapshot_length(grant_handle, _MAX_MARKER),
+    ), successor)
+    return {receipt_id, grant_id}
+
+
+def persist_product_native_launch_closed(selection, receipt, launch_id, *, catalog_successor=None):
     """Private managed Host callback after positive owned shutdown and lease exit.
 
     No operator command or renderer route issues this proof. A missing,
@@ -75,12 +118,18 @@ def persist_product_native_launch_closed(selection, receipt, launch_id):
         consumed = control.api.read_snapshot(handle, control.api.snapshot_length(handle, _LIMIT))
         if consumed != _consumed_bytes(receipt, launch_id, record):
             raise PermissionError("native launch consumption proof changed")
-        data = _closed_bytes(receipt, launch_id, record, consumed)
+        forbidden = {selection.location.file_id, receipt.root_file_id, consumed_id}
+        if catalog_successor is None:
+            data = _closed_bytes(receipt, launch_id, record, consumed)
+        else:
+            data = _catalog_successor_closed_bytes(receipt, launch_id, record, consumed, catalog_successor)
+            current_ids = _hold_catalog_successor(control, selection, catalog_successor, readers)
+            if forbidden & current_ids:
+                raise PermissionError("Catalog successor identities alias previous launch")
+            forbidden.update(current_ids)
         path = selection.location.directory / f"product-native-launch-{launch_id}-closed.proof"
         with ExitStack() as writers:
-            handle, identity = _create_file(
-                control, path, writers, {selection.location.file_id, receipt.root_file_id, consumed_id},
-            )
+            handle, identity = _create_file(control, path, writers, forbidden)
             _write_marker_handle(handle, data)
         handle, reopened = _pin_raw_object(control, path, readers)
         if reopened != identity or control.api.read_snapshot(

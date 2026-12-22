@@ -214,6 +214,7 @@ def serve_from_parent(
     switch_prompt = None
     approved_launch = None
     shutdown_confirmed = False
+    catalog_successor = None
     copy_action = None
     copy_request_id = None
     copy_reader_scope = None
@@ -393,6 +394,7 @@ def serve_from_parent(
                 product_approval_provider = ProductCollectorApprovalProvider(**native_providers)
             host_approval, live_catalog = product_approval_provider.bind(
                 selection, receipt, request["launch_id"], allow_launch_bound=approved_launch is not None and not renewed_identity,
+                allow_catalog_write=approved_launch is not None,
             )
         if private_credential is not None and (host_approval is None or host_approval.fit_ap_optical_owner is None):
             private_credential.discard()
@@ -589,6 +591,9 @@ def serve_from_parent(
                         sleep(0.25)
                         result = probe()
                     shutdown_confirmed = result == "closed"
+                    capture = getattr(app.state, "capture_catalog_successor", None)
+                    if shutdown_confirmed and approved_launch is not None and callable(capture):
+                        catalog_successor = capture()
             if not server.started:
                 _event(output, failed)
                 return 1
@@ -599,7 +604,12 @@ def serve_from_parent(
         close_proof_saved = False
         if approved_launch is not None and shutdown_confirmed:
             try:
-                persist_product_native_launch_closed(selection, receipt, approved_launch)
+                if catalog_successor is not None:
+                    persist_product_native_launch_closed(
+                        selection, receipt, approved_launch, catalog_successor=catalog_successor,
+                    )
+                else:
+                    persist_product_native_launch_closed(selection, receipt, approved_launch)
                 close_proof_saved = True
             except (OSError, RuntimeError, ValueError, TypeError):
                 pass

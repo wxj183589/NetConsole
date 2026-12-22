@@ -46,7 +46,7 @@ from netconsole.repositories.v2_persistent_catalog import (
     open_pinned_live_static_catalog_scope,
 )
 from netconsole.backend.v2_persistent_catalog_writer import (
-    PersistentCatalogWriteBlocked, PersistentCatalogWriteOwner,
+    PersistentCatalogWriteBlocked, PersistentCatalogWriteOwner, PersistentCatalogWriteSession,
 )
 from netconsole.repositories.v2_persistent_syslog_facts import read_native_syslog_listener_settings
 from netconsole.repositories.v2_static_catalog_export import export_static_catalog
@@ -1126,6 +1126,16 @@ def open_v2_persistent_catalog(
             tasks_snapshot=unattended_tasks_snapshot,
         )
         app.state.probe_owned_shutdown = probe_shutdown
+        if type(write_session) is PersistentCatalogWriteSession:
+            def capture_catalog_successor():
+                # Private Host-only snapshot after the real collector drain.
+                # A writer updates its receipt only after all native generation
+                # publications have independently read back successfully.
+                if shutdown_result != "closed" or not write_session.is_available(site.active):
+                    return None
+                return write_session.receipt if write_session.receipt != catalog_write_owner.receipt else None
+
+            app.state.capture_catalog_successor = capture_catalog_successor
         try:
             yield app
         finally:

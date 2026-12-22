@@ -176,10 +176,14 @@ class ProductCollectorApprovalProvider:
 
     def bind(
         self, selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, launch_id: str, *,
-        allow_launch_bound: bool = True,
+        allow_launch_bound: bool = True, allow_catalog_write: bool | None = None,
     ) -> tuple[CatalogHostApproval | None, TrustedLiveStaticCatalogEnrollment | None]:
         write_owner = None
-        if allow_launch_bound and self._catalog_write_owner_factory is not None:
+        # Persistent independently issued Catalog authority is not a collector
+        # run grant. A renewed native identity may bind it without reusing an
+        # old collector authorization.
+        catalog_write_allowed = allow_launch_bound if allow_catalog_write is None else allow_catalog_write
+        if catalog_write_allowed and self._catalog_write_owner_factory is not None:
             try:
                 candidate = self._catalog_write_owner_factory(selection, receipt, launch_id)
                 if candidate is not None and type(candidate) is PersistentCatalogWriteOwner and candidate.launch_id == launch_id:
@@ -233,6 +237,8 @@ class ProductCollectorApprovalProvider:
                 ),
             )
         try:
+            if not allow_launch_bound and allow_catalog_write is True:
+                raise PermissionError("renewed identity cannot acquire a prior collector grant")
             approved, live_catalog = read_product_quick_ping_approval(selection, receipt, launch_id)
         except (OSError, ValueError, TypeError, RuntimeError):
             # An unavailable or malformed Quick Ping grant never enables a

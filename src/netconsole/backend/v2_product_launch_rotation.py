@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, contextmanager
 import ctypes
+from dataclasses import replace
 from ctypes import wintypes
 from hashlib import sha256
 import json
@@ -123,6 +124,30 @@ def _ticket(raw, receipt):
     return record
 
 
+def _ticket_predecessor(raw, receipt):
+    """Resolve only a candidate predecessor; it confers no rotation authority."""
+    try:
+        return _ticket(raw, receipt), receipt
+    except PermissionError:
+        candidate = json.loads(raw)
+        if (
+            type(candidate) is not dict
+            or not _hex(candidate.get("ready_marker_sha256"), 64)
+            or not _hex(candidate.get("static_snapshot_sha256"), 64)
+        ):
+            raise PermissionError("Catalog predecessor generation is invalid")
+        previous = replace(
+            receipt, ready_marker_sha256=candidate["ready_marker_sha256"],
+            static_snapshot_sha256=candidate["static_snapshot_sha256"],
+        )
+        if (
+            previous.ready_marker_sha256 == receipt.ready_marker_sha256
+            or previous.static_snapshot_sha256 == receipt.static_snapshot_sha256
+        ):
+            raise PermissionError("Catalog predecessor generation is not a verified successor")
+        return _ticket(raw, previous), previous
+
+
 def _spent_grants(selection, receipt, control, held, site, old_launch):
     """No automatic adoption/deletion of pending grants, including old task-bound Quick Ping."""
     from netconsole.backend import (
@@ -207,7 +232,8 @@ def rotate_stopped_product_native_launch(selection, receipt):
         stopped = held.enter_context(ExitStack())
         with _rename_ticket(control, ticket) as (handle, old_id):
             raw = control.api.read_snapshot(handle, control.api.snapshot_length(handle, native._LIMIT))
-            record = _ticket(raw, receipt)
+            record, previous = _ticket_predecessor(raw, receipt)
+            advanced = previous != receipt
             old = record["launch_id"]
             consumed_path = profile / f"product-native-launch-{old}-consumed.proof"
             closed_path = profile / f"product-native-launch-{old}-closed.proof"
@@ -215,17 +241,34 @@ def rotate_stopped_product_native_launch(selection, receipt):
             try:
                 consumed, consumed_id = _read(control, consumed_path, held)
             except FileNotFoundError:
-                if time() < record["expires_at_unix"]:
+                if advanced or time() < record["expires_at_unix"]:
                     raise PermissionError("old unconsumed launch remains current")
                 _absent(control, closed_path)
             else:
                 closed, closed_id = _read(control, closed_path, held)
-                if consumed != native._consumed_bytes(receipt, old, record) or closed != native._closed_bytes(
-                    receipt, old, record, consumed,
-                ) or len(forbidden | {consumed_id, closed_id}) != 5:
+                expected_closed = (
+                    native._catalog_successor_closed_bytes(previous, old, record, consumed, receipt)
+                    if advanced else native._closed_bytes(receipt, old, record, consumed)
+                )
+                if consumed != native._consumed_bytes(previous, old, record) or closed != expected_closed or len(
+                    forbidden | {consumed_id, closed_id}
+                ) != 5:
                     raise PermissionError("old consumed launch closure unconfirmed")
                 forbidden.update((consumed_id, closed_id))
+                if advanced:
+                    current_ids = native._hold_catalog_successor(control, selection, receipt, held)
+                    if forbidden & current_ids:
+                        raise PermissionError("Catalog successor control aliases prior launch")
+                    forbidden.update(current_ids)
             site = stopped.enter_context(_stopped_data(receipt))
+            if advanced:
+                from netconsole.backend.v2_persistent_catalog_writer import _static_snapshot
+                from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
+
+                if sha256(_static_snapshot(PersistentIntegerSite(receipt.root, site.site_id))).hexdigest() != (
+                    receipt.static_snapshot_sha256
+                ):
+                    raise PermissionError("Catalog successor Static differs from verified final generation")
             _spent_grants(selection, receipt, control, held, site, old)
             archive = profile / f"product-native-launch-{old}-retired.json"
             _absent(control, archive)
@@ -240,7 +283,10 @@ def rotate_stopped_product_native_launch(selection, receipt):
             raise PermissionError("retired native launch readback unconfirmed")
         _absent(control, ticket)
         issued = int(time())
-        replacement = native._canonical(dict(record, launch_id=fresh, issued_at_unix=issued, expires_at_unix=issued+900))
+        replacement = native._canonical(dict(
+            record, launch_id=fresh, issued_at_unix=issued, expires_at_unix=issued+900,
+            ready_marker_sha256=receipt.ready_marker_sha256, static_snapshot_sha256=receipt.static_snapshot_sha256,
+        ))
         with ExitStack() as writer:
             handle, new_id = _create_file(control, ticket, writer, forbidden)
             _write_marker_handle(handle, replacement)

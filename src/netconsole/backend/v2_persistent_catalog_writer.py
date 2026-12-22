@@ -291,7 +291,7 @@ class PersistentCatalogWriteSession:
         receipt_raw = self._read_handle(receipt_handle)
         value = json.loads(receipt_raw.decode("utf-8"))
         if (
-            type(value) is not dict or value.get("site_id") != str(self.receipt.site_id)
+            type(value) is not dict or decode_id(value.get("site_id")) != self.receipt.site_id
             or value.get("ready_marker_sha256") != self.receipt.ready_marker_sha256
             or value.get("static_snapshot_sha256") != self.receipt.static_snapshot_sha256
         ):
