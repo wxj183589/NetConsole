@@ -21,6 +21,7 @@ from netconsole.application.rail_transit.v2_static_catalog_import_approval impor
 from netconsole.application.rail_transit.v2_static_catalog_publish import (
     open_static_export_destination, publish_static_catalog_export,
 )
+from netconsole.application.rail_transit.v2_trackside_ap_export import publish_trackside_ap_workbook
 from netconsole.backend.v2_persistent_catalog import open_v2_persistent_catalog
 from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider
 from netconsole.backend.v2_product_fit_ap_credentials import PendingFitApCredential, PendingSwitchLldpCredential, PrivateFitApCredential
@@ -113,6 +114,32 @@ def _export_command(message, *, destination, site_id, launch_id, capture, output
     except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
         result = "failed"
     _event(output, "static-export", request_id=request_id, status=result)
+    return True
+
+
+def _trackside_ap_export_command(message, *, destination, site_id, launch_id, capture, output):
+    """Handle one bounded workbook request from the native owner only."""
+    if type(message) is not dict or message.get("command") != "export-trackside-ap":
+        return False
+    request_id = message.get("request_id")
+    if not _hex(request_id, 32):
+        return False
+    try:
+        if (
+            message.keys() != {"command", "request_id", "site_id", "launch_id", "filename"}
+            or destination is None or not callable(capture) or decode_id(message["site_id"]) != site_id
+            or message["launch_id"] != launch_id
+        ):
+            raise ValueError("trackside AP export owner scope declined")
+        publish_trackside_ap_workbook(
+            destination, message["filename"], capture(), site_id=site_id, launch_id=launch_id,
+        )
+        result = "saved"
+    except FileExistsError:
+        result = "exists"
+    except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
+        result = "failed"
+    _event(output, "trackside-ap-export", request_id=request_id, status=result)
     return True
 
 
@@ -387,6 +414,14 @@ def serve_from_parent(
                     raise ValueError("Static export owner is not ready")
                 return app.state.capture_static_snapshot()
 
+            capture_trackside_ap = getattr(app.state, "capture_trackside_ap_workbook", None)
+            can_export_trackside_ap = export_destination is not None and callable(capture_trackside_ap)
+
+            def capture_ap():
+                if not server.started or server.should_exit or not can_export_trackside_ap:
+                    raise ValueError("trackside AP export owner is not ready")
+                return capture_trackside_ap()
+
             def apply_import():
                 if not server.started or server.should_exit:
                     raise ValueError("Static import owner is not ready")
@@ -403,6 +438,10 @@ def serve_from_parent(
                             _export_command(
                                 command, destination=export_destination, site_id=site_id,
                                 launch_id=request["launch_id"], capture=capture, output=output,
+                            )
+                            or _trackside_ap_export_command(
+                                command, destination=export_destination if can_export_trackside_ap else None,
+                                site_id=site_id, launch_id=request["launch_id"], capture=capture_ap, output=output,
                             )
                             or _fit_ap_credential_command(
                                 command, pending=prompt_credential,
@@ -439,6 +478,8 @@ def serve_from_parent(
                 if product_approval_provider is not None else {}
             ), **(
                 {"export_directory": str(export_destination.canonical_root)} if export_destination is not None else {}
+            ), **(
+                {"trackside_ap_export": True} if can_export_trackside_ap else {}
             ), **(
                 {"import_site_id": str(import_approval.target_site_id)} if import_approval is not None else {}
             ), **({"fit_ap_credential_scope": prompt_credential.scope} if prompt_credential is not None else {}),

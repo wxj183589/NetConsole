@@ -186,13 +186,15 @@ def test_private_catalog_command_requires_current_owned_site_and_launch(tmp_path
 
 
 def test_owned_export_uses_ready_child_pipe_not_a_public_save_api(tmp_path, monkeypatch, fixture_snapshot):
-    from io import StringIO
+    from io import BytesIO, StringIO
     from threading import Thread
     from time import monotonic, sleep
 
     import uvicorn
     from fastapi import FastAPI
+    from openpyxl import Workbook, load_workbook
 
+    from netconsole.application.rail_transit.v2_trackside_ap_export import TracksideApWorkbook
     from netconsole.backend import v2_persistent_catalog_child as child
     from netconsole.storage import v2_persistent_bootstrap as native
 
@@ -220,11 +222,19 @@ def test_owned_export_uses_ready_child_pipe_not_a_public_save_api(tmp_path, monk
         assert operator == control and enrolled == data
         yield _synthetic_held(exports)
 
+    workbook = Workbook()
+    workbook.active.append(["synthetic AP workbook"])
+    workbook_bytes = BytesIO()
+    workbook.save(workbook_bytes)
+    workbook.close()
+    ap_capture = TracksideApWorkbook(12, "b" * 32, 0, workbook_bytes.getvalue())
+
     @contextmanager
     def app_owner(enrolled, *, session_token, launch_id):
         assert enrolled.site_id == 12 and launch_id == "b" * 32 and session_token == "synthetic-session"
         app = FastAPI()
         app.state.capture_static_snapshot = lambda: fixture_snapshot
+        app.state.capture_trackside_ap_workbook = lambda: ap_capture
         yield app
 
     def no_clobber(source, target):
@@ -266,7 +276,11 @@ def test_owned_export_uses_ready_child_pipe_not_a_public_save_api(tmp_path, monk
                 "command": "export-static", "site_id": 12, "launch_id": "b" * 32,
                 "request_id": "c" * 32, "filename": "Static.json",
             }
-            sender.write(json.dumps(request) + "\n{\"command\":\"shutdown\"}\n")
+            ap_request = {**request, "command": "export-trackside-ap", "request_id": "d"*32, "filename": "Trackside.xlsx"}
+            wrong_ap = {**ap_request, "launch_id": "f"*32}
+            sender.write("\n".join(json.dumps(item) for item in (
+                request, wrong_ap, ap_request, ap_request, {"command": "shutdown"},
+            )) + "\n")
             sender.flush()
             receiver.join(8)
         finally:
@@ -276,5 +290,16 @@ def test_owned_export_uses_ready_child_pipe_not_a_public_save_api(tmp_path, monk
     events = [json.loads(line) for line in output.getvalue().splitlines()]
     assert events[0]["event"] == "listening" and events[0]["export_directory"] == str(exports)
     assert events[1] == {"event": "static-export", "request_id": "c" * 32, "status": "saved"}
-    assert events[2] == {"event": "closed"}
+    assert events[0]["trackside_ap_export"] is True
+    assert events[2:5] == [
+        {"event": "trackside-ap-export", "request_id": "d"*32, "status": status}
+        for status in ("failed", "saved", "exists")
+    ]
+    assert events[5] == {"event": "closed"}
     assert (exports / "Static.json").read_bytes() == fixture_snapshot
+    assert (exports / "Trackside.xlsx").read_bytes() == ap_capture.data
+    reloaded = load_workbook(exports / "Trackside.xlsx")
+    try:
+        assert reloaded.active["A1"].value == "synthetic AP workbook"
+    finally:
+        reloaded.close()
