@@ -294,6 +294,7 @@ def open_v2_persistent_catalog(
                     raise HTTPException(409, "operator Quick Ping approval already used", headers=_NO_STORE)
                 error = None
                 completion = None
+                witness_status = None
                 try:
                     application = quick_ping_application_factory()
                     run = getattr(application, "run", None)
@@ -334,14 +335,18 @@ def open_v2_persistent_catalog(
                     try:
                         saved = application.persist_completion(completion)
                     except (OSError, RuntimeError, TypeError, ValueError):
-                        app.state.quick_ping_completion_witness = "UNCONFIRMED"
+                        witness_status = "UNCONFIRMED"
                     else:
-                        app.state.quick_ping_completion_witness = "PERSISTED" if saved else "NOT_REQUESTED"
+                        witness_status = "PERSISTED" if saved else "NOT_REQUESTED"
+                    app.state.quick_ping_completion_witness = witness_status
             response.headers.update(_NO_STORE)
             completed = {**binding, "status": "completed", "facts": facts}
-            if quick_ping_history is not None:
-                admitted = quick_ping_history.approval.start.approved_admission
-                completed.update(task_id=encode_id(admitted.task_id), session_id=encode_id(admitted.session_id))
+            if completion is not None:
+                completed.update(
+                    task_id=encode_id(completion.admitted.task_id),
+                    session_id=encode_id(completion.admitted.session_id),
+                    completion_witness=witness_status,
+                )
             return completed
 
         @app.get("/api/v2/integer/quick-ping/history")

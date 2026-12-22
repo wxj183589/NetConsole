@@ -119,3 +119,58 @@ def test_native_switch_checks_exact_raw_file_and_current_source(native_switch):
     site.enroll_source_generation(approved.request.source_id)
     with pytest.raises(PermissionError, match="current target"):
         switch.publish_native_switch_lldp(approved)
+
+
+def test_catalog_switch_lldp_distinguishes_absent_zero_failed_and_changed_page(native_switch):
+    from threading import Event
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
+    from netconsole.backend.v2_persistent_switch_lldp import install_persistent_switch_lldp_route
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+
+    site, prepare, _ = native_switch
+    two_rows = _HEADER + _ROW + _ROW.replace(b"GE1/0/1", b"GE1/0/3").replace(b"NEIGHBOR", b"NEIGHB02") + _END
+    approved = prepare(100, two_rows)
+    request = approved.request
+    token, launch_id = "a"*32, "c"*32
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token=token)
+    pinned = _ReadOnlySite(site.directory, site.site_id, Event())
+    install_persistent_switch_lldp_route(app, pinned, launch_id)
+    params = dict(
+        site_id=str(site.site_id), requested_launch_id=launch_id,
+        device_id=str(request.device_id), address_id=str(request.address_id), limit=1,
+    )
+    path = "/api/v2/integer/catalog/switch-lldp"
+    with TestClient(app) as client:
+        assert client.get(path, params=params).status_code == 401
+
+        def get(**extra):
+            return client.get(path, params=params | extra, headers={DESKTOP_SESSION_HEADER: token})
+
+        assert get(requested_launch_id="stale").status_code == 409
+        assert get(address_id="999").status_code == 404
+        assert get().json()["status"] == "absent"
+        assert get().json()["observed_at_ns"] is None
+        assert switch.publish_native_switch_lldp(approved) == 2
+        response = get()
+        assert response.headers["Cache-Control"] == "no-store"
+        page = response.json()
+        assert page["observed_at_ns"] == "100" and len(page["items"]) == 1
+        assert "neighbor_device_id" not in page["items"][0]
+        next_page = get(cursor=page["next_cursor"]).json()
+        assert next_page["next_cursor"] is None and len(next_page["items"]) == 1
+        with pytest.raises(ValueError):
+            switch.publish_native_switch_lldp(prepare(101, _HEADER))
+        assert get().json()["observed_at_ns"] == "100"
+        assert switch.publish_native_switch_lldp(prepare(102, _HEADER + _END)) == 0
+        zero = get().json()
+        assert zero["status"] == "observed" and zero["observed_at_ns"] == "102" and zero["items"] == []
+        assert get(cursor=page["next_cursor"]).status_code == 409
+        site.enroll_source_generation(request.source_id)
+        assert get().json()["status"] == "absent"
+        pinned.closed.set()
+        assert get().status_code == 503
