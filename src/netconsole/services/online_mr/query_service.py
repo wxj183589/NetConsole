@@ -2478,7 +2478,13 @@ class OnlineMrQueryService:
                 raise
             except sqlite3.Error as exc:
                 raise self._database_error(exc) from exc
-        rows.sort(key=lambda item: (item.local_time or item.device_time or "", item.event_id))
+        def timeline_order(item: OnlineMrTimelineEventDTO) -> tuple[str, str, int]:
+            # Database prefixes are bounded before the merge. Numeric ties must
+            # have the same order here and in each SQL LIMIT.
+            kind, _, sequence = item.event_id.rpartition("-")
+            return item.local_time or item.device_time or "", kind, int(sequence)
+
+        rows.sort(key=timeline_order)
         return rows[offset : offset + limit]
 
     def _find_session(self, site_id: str, session_id: str) -> Path:
@@ -3126,7 +3132,7 @@ class OnlineMrQueryService:
         if self._table_columns(conn, "analysis_events"):
             for row in conn.execute(
                 "SELECT id, collector_time, event_type, severity, summary_text, details_json "
-                "FROM analysis_events ORDER BY collector_time LIMIT ?",
+                "FROM analysis_events ORDER BY collector_time, id LIMIT ?",
                 (fetch_limit,),
             ):
                 rows.append(
@@ -3144,7 +3150,8 @@ class OnlineMrQueryService:
         if self._table_columns(conn, "switch_history_events"):
             for row in conn.execute(
                 "SELECT id, event_time_local, event_time_device, radio, old_peer_name, new_peer_name, switch_reason_text "
-                "FROM switch_history_events ORDER BY event_time_local, event_time_device LIMIT ?",
+                "FROM switch_history_events "
+                "ORDER BY COALESCE(NULLIF(TRIM(event_time_local), ''), NULLIF(TRIM(event_time_device), ''), ''), id LIMIT ?",
                 (fetch_limit,),
             ):
                 rows.append(
@@ -3166,7 +3173,7 @@ class OnlineMrQueryService:
                 f"SELECT id, device_time, {radio_expr}, old_peer_name, old_peer_mac, old_rssi, "
                 "new_peer_name, new_peer_mac, new_rssi, switch_reason_text "
                 "FROM switch_realtime_events "
-                "ORDER BY device_time LIMIT ?",
+                "ORDER BY device_time, id LIMIT ?",
                 (fetch_limit,),
             ):
                 rows.append(

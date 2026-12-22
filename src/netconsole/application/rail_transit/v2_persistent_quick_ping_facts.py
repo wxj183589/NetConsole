@@ -1,4 +1,4 @@
-"""Controlled completed-success projection. No production caller or schema initialization."""
+"""Controlled completed-probe projection. No production caller or schema initialization."""
 
 from contextlib import ExitStack
 from dataclasses import dataclass
@@ -15,7 +15,7 @@ from netconsole.application.rail_transit.v2_persistent_quick_ping_raw import (
     PersistentQuickPingRawReceipt, TrustedQuickPingRawSlot, _cold_verified_slot,
 )
 from netconsole.application.rail_transit.v2_persistent_quick_ping_runner import (
-    BoundedQuickPingRawRun, _owner_confirmed_zero_exit,
+    BoundedQuickPingRawRun, _owner_confirmed_exit_status,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
 from netconsole.repositories.v2_persistent_quick_ping_admission import _require_claimed_raw_scope
@@ -58,56 +58,65 @@ def _unique(pairs):
     return result
 
 
-def _facts_rows(approval, run, records) -> tuple[tuple, ...]:
+def _facts_rows(approval, run, records, exit_status: int) -> tuple[tuple, ...]:
     claim = run.claim
     a, target = claim.admitted, claim.approved_target
-    # Order and every receipt hash (including diagnostics and summary) are
-    # preserved in provenance, but only actual response frames become Facts.
+    # Raw arrival order, including the summary, participates in the digest.
     run_digest = sha256("".join(item.receipt_sha256 for item in run.receipts).encode("ascii")).hexdigest()
-    frames = []
+    frames = {}
+    replies = 0
     summary = False
+    diagnostics = False
     for (payload, stamp, _timeout), receipt in zip(records, run.receipts, strict=True):
         if not payload.lstrip().startswith(b"{"):
+            diagnostics |= bool(payload.strip())
             continue
         data = json.loads(payload, object_pairs_hook=_unique)
-        if type(data) is not dict:
+        if type(data) is not dict or len(data) != 1:
             raise ValueError("invalid Quick Ping JSON output")
-        if "resp" in data:
-            sample = data["resp"]
-            if (
-                summary or data.keys() != {"resp"} or type(sample) is not dict
-                or sample.get("host") != claim.address or type(sample.get("seq")) is not int
-                or sample["seq"] != len(frames) or type(sample.get("rtt")) not in {float, int}
-                or not 0 <= sample["rtt"] <= 60_000 or not isfinite(sample["rtt"])
-            ):
-                raise ValueError("invalid ordered Quick Ping response")
-            frames.append((
-                a.session_id, sample["seq"], a.site_id, a.task_id, target.source_id, target.generation_id,
-                target.device_id, target.address_id, target.role, stamp, float(sample["rtt"]),
+        kind, sample = next(iter(data.items()))
+        if summary or type(sample) is not dict or sample.get("host") != claim.address:
+            raise ValueError("invalid Quick Ping record or target")
+        if kind in {"resp", "timeout"}:
+            seq = sample.get("seq")
+            if type(seq) is not int or not 0 <= seq < 3 or seq in frames:
+                raise ValueError("invalid or duplicate Quick Ping probe sequence")
+            rtt = sample.get("rtt")
+            if kind == "resp":
+                if type(rtt) not in {float, int} or not 0 <= rtt <= 60_000 or not isfinite(rtt):
+                    raise ValueError("invalid Quick Ping response RTT")
+                replies += 1
+            elif "rtt" in sample:
+                raise ValueError("Quick Ping timeout cannot provide RTT")
+            frames[seq] = (
+                a.session_id, seq, a.site_id, a.task_id, target.source_id, target.generation_id,
+                target.device_id, target.address_id, target.role, stamp,
+                "REPLY" if kind == "resp" else "NO_REPLY", float(rtt) if kind == "resp" else None,
                 receipt.receipt_sha256, run_digest, approval.launch_id,
-            ))
-        elif "summary" in data:
-            claimed = data["summary"]
-            if (
-                summary or data.keys() != {"summary"} or type(claimed) is not dict or len(frames) != 3
-                or claimed.get("host") != claim.address or type(claimed.get("xmt")) is not int
-                or type(claimed.get("rcv")) is not int or (claimed["xmt"], claimed["rcv"]) != (3, 3)
-            ):
-                raise ValueError("Quick Ping summary does not confirm all three responses")
+            )
+        elif kind == "summary":
+            expected = (("xmt", 3), ("rcv", replies), ("loss", 100 * (3 - replies) // 3))
+            if len(frames) != 3 or any(type(sample.get(key)) is not int or sample[key] != value
+                                       for key, value in expected):
+                raise ValueError("Quick Ping summary does not match the three probe outcomes")
             summary = True
-        elif "timeout" in data:
-            raise ValueError("Quick Ping all-success Facts cannot accept timeout evidence")
-    if not summary or len(frames) != 3:
-        raise ValueError("Quick Ping Facts requires complete checked response/summary output")
-    return tuple(frames)
+        else:
+            raise ValueError("unrecognized Quick Ping JSON output")
+    # For this single-target command, fping 5.5 exits 1 only when the host
+    # has no replies. The exit code alone is never used as loss evidence;
+    # a run with diagnostics is also ambiguous when recording any loss.
+    if not summary or exit_status != int(replies == 0) or (replies != 3 and diagnostics):
+        raise ValueError("Quick Ping Facts requires complete matching probe, summary and exit evidence")
+    return tuple(frames[seq] for seq in range(3))
 
 
 def publish_completed_quick_ping_facts(
     approval: TrustedQuickPingFactsApproval, run: BoundedQuickPingRawRun, *, current_launch_id: str,
 ) -> int:
     """Verify complete native run proof, project History, then publish Tasks last."""
+    exit_status = _owner_confirmed_exit_status(run)
     if (
-        type(approval) is not TrustedQuickPingFactsApproval or not _owner_confirmed_zero_exit(run)
+        type(approval) is not TrustedQuickPingFactsApproval or exit_status not in {0, 1}
         or current_launch_id != approval.launch_id
         or run.claim.admitted != approval.start.approved_admission
         or run.claim.approved_target != approval.start.scope.approved_request
@@ -145,7 +154,7 @@ def publish_completed_quick_ping_facts(
             record = _cold_verified_slot(root, slot, site.directory, held, run.claim, expected)
             if record is not None:
                 records.append(record)
-        rows = _facts_rows(approval, run, records)
+        rows = _facts_rows(approval, run, records, exit_status)
         _publish_verified_facts(site, history, run.claim.admitted.session_id, rows)
         _mark_quick_ping_complete(site, run.claim.admitted.task_id)
         return len(rows)

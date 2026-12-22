@@ -107,6 +107,7 @@ class IntegerHeartbeatDesktopRuntime:
         self._stop = Event()
         self._thread: Thread | None = None
         self._child: object | None = None
+        self._runner_finished = False
         self._lease = None
         self._state = "READY"
         self._error: BaseException | None = None
@@ -160,6 +161,9 @@ class IntegerHeartbeatDesktopRuntime:
             child = self._child
             if lease is None:
                 return True
+            # The child can exit before the runner has drained its final Raw/Facts.
+            if not self._runner_finished:
+                return False
             if child is not None:
                 try:
                     status = child.poll()
@@ -189,17 +193,19 @@ class IntegerHeartbeatDesktopRuntime:
         self._approval.durable.persist_raw_fact(payload, received_at, timeout_ms)
 
     def _run(self) -> None:
+        error: BaseException | None = None
         try:
             self._runner(self._approval, self._stop, self._observe_child, self._persist)
-        except BaseException as error:
-            with self._lock:
+        except BaseException as caught:
+            error = caught
+        with self._lock:
+            self._runner_finished = True
+            if error is not None:
                 self._error = error
                 self._state = "FAILED"
-            self.release_after_confirmed_exit()
-            return
         self.release_after_confirmed_exit()
         with self._lock:
-            if self._lease is not None:
+            if error is None and self._lease is not None:
                 self._state = "DRAIN_UNCONFIRMED"
 
 

@@ -25,3 +25,15 @@ generation / device / address 绑定，调用现有分页服务，并通过已�
 
 调用者在当前发布代次发生冲突、Raw seal 缺失或证据不完整时拒绝请求，
 不会按站点名称、地址文本或模糊设备身份继续读取。
+
+### Persistent FIT-AP target boundary
+
+The Desktop host can hold a separate operator-approved FIT-AP target under
+the existing protected collector lease. Admission compares the exact approved
+AP address and role, the enrolled active AC parent, and both source-local
+device bindings in the latest enrolled generation in one read-only Static
+snapshot. A lookup by display name, an address alone, or a retired generation
+does not admit collection. Later durable publication must keep the approved
+integer pair and generation scope and recheck it if the lease was released.
+The boundary does not grant network or write authority, start a product
+collector, or replace the still-required Raw and Facts persistence proof.

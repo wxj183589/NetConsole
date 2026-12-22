@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 from contextlib import closing
+from io import BytesIO
 import json
+import sqlite3
 
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.core.v2_static_snapshot_validation import preflight_static_snapshot
@@ -16,6 +18,11 @@ from netconsole.repositories.v2_integer_foundation import (
     _STATIC_SITE_PROJECTIONS,
     _SCHEMA_VERSION,
 )
+
+
+# The schema-3 projections contain at most one 255-character text field
+# plus small enums and IDs per row. Leave room for UTF-8 and SQLite overhead.
+_MAX_STATIC_ROW_BYTES = 8 * 1024
 
 
 def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
@@ -35,48 +42,67 @@ def export_static_catalog(scope: CatalogReadScope, *, site_id: int) -> bytes:
     if not callable(opener):
         raise ValueError("an authorized read-only Catalog scope is required")
 
-    records: dict[str, list[dict[str, object]]] = {}
+    output = BytesIO()
     remaining = _STATIC_EXPORT_LIMIT
-    with closing(opener("static")) as connection:
-        connection.execute("PRAGMA query_only=ON")
-        if connection.execute("PRAGMA query_only").fetchone() != (1,):
-            raise ValueError("Static export requires a read-only Catalog connection")
-        connection.execute("BEGIN")
-        if connection.execute(
-            "SELECT site_id,domain,version FROM site_meta"
-        ).fetchall() != [(requested_site_id, "static", _SCHEMA_VERSION)]:
-            raise ValueError("Static export scope has an unexpected site identity")
-        for table, columns, integer_ids in (
-            _STATIC_EXPORT_PROJECTIONS + _STATIC_RAIL_PROJECTIONS + _STATIC_SITE_PROJECTIONS
-        ):
-            order_by = ",".join(columns) if table == "fit_ap_segments" else columns[0]
-            rows = connection.execute(
-                f"SELECT {','.join(columns)} FROM {table} ORDER BY {order_by} LIMIT ?",
-                (remaining + 1,),
-            ).fetchall()
-            if len(rows) > remaining:
-                raise ValueError("Static snapshot exceeds its total record limit")
-            remaining -= len(rows)
-            items = []
-            for row in rows:
-                item = dict(zip(columns, row, strict=True))
-                for index in integer_ids:
-                    if row[index] is not None:
-                        item[columns[index]] = encode_id(row[index])
-                if table == "devices":
-                    item["retired"] = bool(item["retired"])
-                items.append(item)
-            records[table] = items
 
-    payload = {
-        "kind": "netconsole-v2-static-snapshot",
-        "schema": 3,
-        "site_id": encode_id(requested_site_id),
-        "records": records,
-    }
-    raw = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
-    if len(raw) > _STATIC_EXPORT_BYTES:
-        raise ValueError("Static snapshot exceeds its byte limit")
+    def append(data: bytes) -> None:
+        if output.tell() + len(data) > _STATIC_EXPORT_BYTES:
+            raise ValueError("Static snapshot exceeds its byte limit")
+        output.write(data)
+
+    def canonical(value: object) -> bytes:
+        return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+    # Emit the same sorted-key JSON as before, without accumulating every row.
+    append(b'{"kind":"netconsole-v2-static-snapshot","records":{')
+    try:
+        with closing(opener("static")) as connection:
+            # Reject giant individual SQLite values before Python copies them.
+            # Do not raise a stricter limit already imposed by the opener.
+            length_limit = sqlite3.SQLITE_LIMIT_LENGTH
+            maximum_row = min(connection.getlimit(length_limit), _MAX_STATIC_ROW_BYTES, _STATIC_EXPORT_BYTES)
+            connection.setlimit(length_limit, maximum_row)
+            connection.execute("PRAGMA query_only=ON")
+            if connection.execute("PRAGMA query_only").fetchone() != (1,):
+                raise ValueError("Static export requires a read-only Catalog connection")
+            connection.execute("BEGIN")
+            if connection.execute(
+                "SELECT site_id,domain,version FROM site_meta LIMIT 2"
+            ).fetchall() != [(requested_site_id, "static", _SCHEMA_VERSION)]:
+                raise ValueError("Static export scope has an unexpected site identity")
+            projections = _STATIC_EXPORT_PROJECTIONS + _STATIC_RAIL_PROJECTIONS + _STATIC_SITE_PROJECTIONS
+            for table_index, (table, columns, integer_ids) in enumerate(sorted(projections)):
+                if table_index:
+                    append(b",")
+                append(canonical(table))
+                append(b":[")
+                order_by = ",".join(columns) if table == "fit_ap_segments" else columns[0]
+                rows = connection.execute(
+                    f"SELECT {','.join(columns)} FROM {table} ORDER BY {order_by} LIMIT ?",
+                    (remaining + 1,),
+                )
+                for row_index, row in enumerate(rows):
+                    if not remaining:
+                        raise ValueError("Static snapshot exceeds its total record limit")
+                    remaining -= 1
+                    item = dict(zip(columns, row, strict=True))
+                    for index in integer_ids:
+                        if row[index] is not None:
+                            item[columns[index]] = encode_id(row[index])
+                    if table == "devices":
+                        item["retired"] = bool(item["retired"])
+                    if row_index:
+                        append(b",")
+                    append(canonical(item))
+                append(b"]")
+    except sqlite3.DataError as exc:
+        if exc.sqlite_errorcode == sqlite3.SQLITE_TOOBIG:
+            raise ValueError("Static snapshot exceeds its byte limit") from exc
+        raise
+    append(b'},"schema":3,"site_id":')
+    append(canonical(encode_id(requested_site_id)))
+    append(b"}")
+    raw = output.getvalue()
     preflight_static_snapshot(raw, expected_site_id=requested_site_id)
     return raw
 

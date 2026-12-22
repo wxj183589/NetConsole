@@ -1012,6 +1012,51 @@ def test_timeline_pagination_bounds_each_database_source(tmp_path: Path) -> None
     ]
 
 
+
+def test_timeline_switch_limit_orders_by_the_same_display_clock_as_the_merge(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    session = _session(service, "timeline-switch-clock")
+    db = session / "parsed" / "online_diagnosis.sqlite"
+    _metric_database(db)
+    with sqlite3.connect(db) as conn:
+        conn.execute("DELETE FROM switch_realtime_events")
+        conn.execute("UPDATE switch_history_events SET event_time_device = '2026-07-13 22:00:00'")
+        conn.execute(
+            "INSERT INTO switch_history_events (id, event_time_local, event_time_device, switch_reason_text) "
+            "VALUES (2, NULL, '2026-07-13 11:00:00', 'device-only')"
+        )
+
+    first = service.query_timeline("site-a", "timeline-switch-clock", limit=1)[0]
+    second = service.query_timeline("site-a", "timeline-switch-clock", limit=1, offset=1)[0]
+
+    assert (first.event_id, first.local_time, first.device_time) == (
+        "switch-1", "2026-07-13 10:01:00", "2026-07-13 22:00:00"
+    )
+    assert (second.event_id, second.local_time, second.device_time) == (
+        "switch-2", None, "2026-07-13 11:00:00"
+    )
+
+
+def test_timeline_equal_clock_uses_stable_integer_order_across_pages(tmp_path: Path) -> None:
+    service = _service(tmp_path)
+    session = _session(service, "timeline-equal-clock")
+    db = session / "parsed" / "online_diagnosis.sqlite"
+    with sqlite3.connect(db) as conn:
+        conn.execute(
+            "CREATE TABLE analysis_events (id INTEGER PRIMARY KEY, collector_time TEXT, event_type TEXT, severity TEXT, "
+            "summary_text TEXT, details_json TEXT)"
+        )
+        conn.executemany(
+            "INSERT INTO analysis_events VALUES (?, '2026-07-13 10:00:00', 'diagnosis', 'info', '', '{}')",
+            [(10,), (3,), (2,)],
+        )
+
+    assert [
+        service.query_timeline("site-a", "timeline-equal-clock", limit=1, offset=offset)[0].event_id
+        for offset in range(3)
+    ] == ["analysis-2", "analysis-3", "analysis-10"]
+
+
 def test_query_service_has_no_qt_dependency() -> None:
     source = Path("src/netconsole/services/online_mr/query_service.py").read_text(encoding="utf-8")
     assert "PySide6" not in source

@@ -649,24 +649,32 @@ def facts_trial(quick_ping, monkeypatch):
     monkeypatch.setattr(runner, "pin_persistent_windows_root", pin)
     monkeypatch.setattr(raw, "_write_marker_handle", write)
     authority = facts.TrustedQuickPingFactsApproval(start, "a" * 32, (b"p" * 16).hex(), slots)
-    lines = [
-        (json.dumps({"resp": {"host": "127.0.0.1", "seq": i, "size": 72, "rtt": 0.1 + i / 10}}) + "\n").encode()
-        for i in range(3)
-    ]
-    lines += [b'{"summary":{"host":"127.0.0.1","xmt":3,"rcv":3,"loss":0}}\n']
+    def render_proof(*, summary=None, losses=(), status=0, sequences=(0, 1, 2), diagnostic=None):
+        lines = [
+            (json.dumps(
+                {"timeout": {"host": "127.0.0.1", "seq": i}} if i in losses else
+                {"resp": {"host": "127.0.0.1", "seq": i, "size": 72, "rtt": 0.1 + i / 10}},
+            ) + "\n").encode()
+            for i in sequences
+        ]
+        if diagnostic is not None:
+            lines.insert(0, diagnostic)
+        replies = 3 - len(losses)
+        if summary is None:
+            summary = (json.dumps({"summary": {
+                "host": "127.0.0.1", "xmt": 3, "rcv": replies, "loss": 100 * (3 - replies) // 3,
+            }}) + "\n").encode()
+        lines.append(summary)
 
-    class Child:
-        def records(self):
-            for line in lines:
-                yield line, _RAW_TIME, 100
+        class Child:
+            def records(self):
+                for line in lines:
+                    yield line, _RAW_TIME, 100
 
-        def finish(self):
-            return 0
+            def finish(self):
+                return status
 
-    def render_proof(*, summary=None):
-        if summary is not None:
-            lines[-1] = summary
-        return runner._BoundedQuickPingOwner(start, slots).run(lambda *_: Child())
+        return runner._BoundedQuickPingOwner(start, slots).run(lambda *_: Child(), allow_unreachable=True)
 
     return facts, authority, tasks, history, paths, render_proof
 
@@ -699,6 +707,53 @@ def test_formal_quick_ping_facts_written_and_read_back_before_terminal(facts_tri
     with pytest.raises(ValueError, match="claimed task"):
         facts.publish_completed_quick_ping_facts(authority, run, current_launch_id=authority.launch_id)
     assert _snapshot(root) == after
+
+
+@pytest.mark.parametrize(("losses", "status"), [((1,), 0), ((0, 1, 2), 1)])
+def test_formal_quick_ping_completed_loss_has_verified_raw_and_no_invented_rtt(facts_trial, losses, status):
+    facts, authority, tasks, history, _paths, proof = facts_trial
+    order = (2, 0, 1)
+    run = proof(losses=losses, status=status, sequences=order)
+    assert facts.publish_completed_quick_ping_facts(authority, run, current_launch_id=authority.launch_id) == 3
+    assert _head_task(tasks) == ("COMPLETED",)
+    with sqlite3.connect(history.as_uri() + "?mode=ro", uri=True) as db:
+        rows = db.execute(
+            "SELECT probe_sequence,outcome,rtt_ms,receipt_sha256 FROM quick_ping_facts ORDER BY probe_sequence",
+        ).fetchall()
+    db.close()
+    assert [(seq, outcome, rtt is None, digest) for seq, outcome, rtt, digest in rows] == [
+        (seq, "NO_REPLY" if seq in losses else "REPLY", seq in losses,
+         run.receipts[order.index(seq)].receipt_sha256)
+        for seq in range(3)
+    ]
+
+
+@pytest.mark.parametrize("arguments", [
+    {"losses": (0, 1, 2), "status": 0},
+    {"losses": (1,), "status": 1},
+    {"status": 1, "sequences": (0, 0, 2)},
+    {"losses": (0, 1, 2), "status": 1, "sequences": (0, 1)},
+    {"losses": (0, 1, 2), "status": 1, "diagnostic": b"sendto: network error\n"},
+    {"losses": (1,), "summary": b'{"summary":{"host":"127.0.0.1","xmt":3,"rcv":2,"loss":0}}\n'},
+])
+def test_formal_quick_ping_rejects_ambiguous_loss_without_writing_facts(facts_trial, arguments):
+    facts, authority, tasks, history, _paths, proof = facts_trial
+    run = proof(**arguments)
+    before = history.read_bytes()
+    with pytest.raises(ValueError):
+        facts.publish_completed_quick_ping_facts(authority, run, current_launch_id=authority.launch_id)
+    assert history.read_bytes() == before
+    assert _head_task(tasks) == ("DISPATCH_CLAIMED",)
+
+
+@pytest.mark.parametrize("status", [-1, 2, 4])
+def test_formal_quick_ping_other_exits_remain_failures_without_history(facts_trial, status):
+    _facts, _authority, tasks, history, _paths, proof = facts_trial
+    before = history.read_bytes()
+    with pytest.raises(RuntimeError, match="natural-exit Raw evidence"):
+        proof(losses=(0, 1, 2), status=status)
+    assert history.read_bytes() == before
+    assert _head_task(tasks) == ("DISPATCH_CLAIMED",)
 
 
 def test_formal_quick_ping_facts_approval_accepts_a_real_target(facts_trial):
