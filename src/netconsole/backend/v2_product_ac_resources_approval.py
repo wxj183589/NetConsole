@@ -11,6 +11,9 @@ from threading import Event, Lock
 from time import time_ns
 
 from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
+from netconsole.application.rail_transit.v2_ac_resource_host_session import (
+    HostAcResourceCredentialProvider, open_native_ac_resource_ssh_session,
+)
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
     ApprovedV2CollectorReservation, _reserve_persistent_v2_collector,
 )
@@ -31,6 +34,7 @@ from netconsole.storage.v2_catalog_operator_receipt import (
     ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation, _hex, _protected_profile,
 )
 from netconsole.storage.v2_host_operator_approval import _hold_product_grant
+from netconsole.backend.v2_product_fit_ap_credentials import PendingAcResourceCredential
 
 _FILENAME = "product-ac-fit-ap-resources-approval.json"
 _KIND = "netconsole-v2-product-ac-fit-ap-resources-approval"
@@ -103,18 +107,26 @@ class ProductAcResourceOwner:
 
     def __init__(
         self, selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, launch_id: str, *,
-        session: H3cAcResourceSession, budget: ResourceBudget, sample: Callable[[], ResourceSample],
+        session: H3cAcResourceSession | None = None,
+        credential_provider: HostAcResourceCredentialProvider | None = None,
+        budget: ResourceBudget, sample: Callable[[], ResourceSample],
     ) -> None:
-        if not callable(getattr(session, "send_command_timing", None)) or not isinstance(getattr(session, "host", None), str):
-            raise ValueError("AC resource owner requires a Host H3C session")
+        if (session is None) == (credential_provider is None) or (
+            session is not None and (
+                not callable(getattr(session, "send_command_timing", None))
+                or not isinstance(getattr(session, "host", None), str)
+            )
+        ) or (credential_provider is not None and not callable(credential_provider)):
+            raise ValueError("AC resource owner requires exactly one Host session source")
         if type(budget) is not ResourceBudget or not callable(sample):
             raise ValueError("AC resource owner requires typed Host resource evidence")
         with _hold_native_grant(selection, receipt, launch_id) as grant:
-            if session.host != grant.slot.capture.approved_address:
+            if session is not None and session.host != grant.slot.capture.approved_address:
                 raise PermissionError("AC resource Host session differs from approved endpoint")
             self._grant = grant
         self._selection, self._receipt = selection, receipt
-        self._session, self._budget, self._sample = session, budget, sample
+        self._session, self._credential_provider = session, credential_provider
+        self._budget, self._sample = budget, sample
         self._stop, self._lock, self._used = Event(), Lock(), False
         self._close_unconfirmed = False
         self._last_task_id: int | None = None
@@ -132,6 +144,14 @@ class ProductAcResourceOwner:
 
     def request_shutdown(self) -> None:
         self._stop.set()
+        if type(self._credential_provider) is PendingAcResourceCredential:
+            self._credential_provider.discard()
+
+    def accepts_pending_credential(self, grant, pending: PendingAcResourceCredential) -> bool:
+        return (
+            grant == self._grant and pending is self._credential_provider
+            and not self._stop.is_set() and not self._used
+        )
 
     @property
     def last_task_id(self) -> int | None:
@@ -202,9 +222,18 @@ class ProductAcResourceOwner:
                 self._used = True
                 try:
                     self._claim(grant, evidence)
-                    projection = capture_approved_ac_resources(
-                        grant.slot, session=self._session, budget=self._budget, sample=self._sample, stop=self._stop,
-                    )
+                    if self._session is not None:
+                        projection = capture_approved_ac_resources(
+                            grant.slot, session=self._session, budget=self._budget, sample=self._sample, stop=self._stop,
+                        )
+                    else:
+                        with open_native_ac_resource_ssh_session(
+                            grant.slot, credential_provider=self._credential_provider,
+                            budget=self._budget, sample=self._sample, stop=self._stop,
+                        ) as session:
+                            projection = capture_approved_ac_resources(
+                                grant.slot, session=session, budget=self._budget, sample=self._sample, stop=self._stop,
+                            )
                     count = publish_approved_ac_resources(projection, task_id=admission.task_id)
                     result = {
                         "status": "observed", "task_id": encode_id(admission.task_id),

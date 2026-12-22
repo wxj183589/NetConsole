@@ -27,6 +27,7 @@ from netconsole.backend.v2_product_syslog_evidence import (
 )
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApCredentialProvider
+from netconsole.application.rail_transit.v2_ac_resource_host_session import HostAcResourceCredentialProvider
 from netconsole.application.rail_transit.v2_persistent_fit_ap import H3cOpticalSession
 from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import H3cAcResourceSession
 from netconsole.application.rail_transit.v2_switch_host_session import H3cSwitchSession, HostSwitchCredentialProvider
@@ -139,6 +140,7 @@ class ProductCollectorApprovalProvider:
         switch_lldp_budget: ResourceBudget | None = None,
         switch_lldp_sample: Callable[[], ResourceSample] | None = None,
         ac_resource_session: H3cAcResourceSession | None = None,
+        ac_resource_credential_provider: HostAcResourceCredentialProvider | None = None,
         ac_resource_budget: ResourceBudget | None = None,
         ac_resource_sample: Callable[[], ResourceSample] | None = None,
         catalog_write_owner_factory: CatalogWriteOwnerFactory | None = None,
@@ -178,14 +180,18 @@ class ProductCollectorApprovalProvider:
         self._switch = (
             switch_lldp_session, switch_lldp_credential_provider, switch_lldp_budget, switch_lldp_sample,
         )
+        if ac_resource_session is not None and ac_resource_credential_provider is not None:
+            raise TypeError("product AC resources requires one independent Host session source")
         if ac_resource_session is not None and not callable(getattr(ac_resource_session, "send_command_timing", None)):
             raise TypeError("product AC resources requires a Host session")
-        supplied = ac_resource_session is not None
+        if ac_resource_credential_provider is not None and not callable(ac_resource_credential_provider):
+            raise TypeError("product AC resources requires a scoped Host credential provider")
+        supplied = ac_resource_session is not None or ac_resource_credential_provider is not None
         if supplied and (type(ac_resource_budget) is not ResourceBudget or not callable(ac_resource_sample)):
             raise TypeError("product AC resources requires Host resource evidence")
         if not supplied and (ac_resource_budget is not None or ac_resource_sample is not None):
             raise TypeError("product AC resource evidence alone confers no session")
-        self._ac_resources = (ac_resource_session, ac_resource_budget, ac_resource_sample)
+        self._ac_resources = (ac_resource_session, ac_resource_credential_provider, ac_resource_budget, ac_resource_sample)
 
     def bind(
         self, selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, launch_id: str, *,
@@ -236,11 +242,12 @@ class ProductCollectorApprovalProvider:
                 # Missing/revoked switch grant leaves Catalog read-only.
                 pass
         ac_resources = None
-        session, budget, sample = self._ac_resources
-        if allow_launch_bound and session is not None:
+        session, credential_provider, budget, sample = self._ac_resources
+        if allow_launch_bound and (session is not None or credential_provider is not None):
             try:
                 ac_resources = ProductAcResourceOwner(
-                    selection, receipt, launch_id, session=session, budget=budget, sample=sample,
+                    selection, receipt, launch_id, session=session, credential_provider=credential_provider,
+                    budget=budget, sample=sample,
                 )
             except (OSError, ValueError, TypeError, RuntimeError):
                 pass
