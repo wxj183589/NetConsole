@@ -17,6 +17,8 @@ const mocks = vi.hoisted(() => ({
   getNativeOptical: vi.fn(),
   listNativeOrgs: vi.fn(),
   nativeClipboard: vi.fn(),
+  legacyControllerList: vi.fn(),
+  legacyDeployments: vi.fn(),
   createActionPlan: vi.fn(),
   confirmActionPlan: vi.fn(),
   executeActionPlan: vi.fn(),
@@ -38,6 +40,7 @@ vi.mock('../../platform/runtime', () => ({
 vi.mock('../../api/v2IntegerCatalog', async (importOriginal) => ({ ...await importOriginal<typeof import('../../api/v2IntegerCatalog')>(), listIntegerCatalogOrganizations: mocks.listNativeOrgs }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: mocks.getNativeOptical }))
 vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: mocks.listInventory, getIntegerInventoryDetail: mocks.getInventoryDetail }))
+vi.mock('../../api/acManagement', async importOriginal => ({ ...await importOriginal<typeof import('../../api/acManagement')>(), listAcControllers: mocks.legacyControllerList, getAcDeployments: mocks.legacyDeployments }))
 vi.mock('../../api/acWebParity', () => ({
   createAcActionPlan: mocks.createActionPlan,
   confirmAcActionPlan: mocks.confirmActionPlan,
@@ -55,6 +58,7 @@ vi.mock('../../stores/acManagement', () => ({ useAcManagementStore: () => mocks.
 vi.mock('../../stores/tasks', () => ({ useTaskStore: () => mocks.taskStore }))
 
 import AcManagementView from './AcManagementView.vue'
+import WirelessWorkbenchView from './WirelessWorkbenchView.vue'
 import { clearSiteContext, setActiveSiteContext, setSiteContextMode, markSiteContextSwitching } from '../../stores/siteContext'
 import { resetRendererFeaturesForTest, setRendererFeaturesForTest } from '../../features'
 
@@ -380,7 +384,7 @@ function makeStore(selectedOptical = optical()) {
   })
 }
 
-function mountView(selectedOptical = optical(), activeAction = ''): VueWrapper {
+function mountView(selectedOptical = optical(), activeAction = '', component: Component = AcManagementView): VueWrapper {
   mocks.store = makeStore(selectedOptical)
   if (activeAction) {
     ;(mocks.store.isRefreshTaskActive as ReturnType<typeof vi.fn>).mockImplementation(
@@ -388,7 +392,7 @@ function mountView(selectedOptical = optical(), activeAction = ''): VueWrapper {
     )
   }
   mocks.taskStore = reactive({ tasks: [], acquirePolling: vi.fn(), releasePolling: vi.fn(), refresh: vi.fn() })
-  return mount(AcManagementView, {
+  return mount(component, {
     global: {
       stubs: mocks.nativeBinding ? { ...stubs, ElSelect: nativeSelectStub } : stubs,
       directives: { loading: () => undefined },
@@ -700,6 +704,45 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
   } finally {
     wrapper.unmount()
     setSiteContextMode('legacy')
+    clearSiteContext()
+    mocks.nativeBinding = undefined
+  }
+})
+
+it('mounts the actual WirelessWorkbench route in V2 without legacy feature loading or controller polling', async () => {
+  resetRendererFeaturesForTest()
+  setSiteContextMode('v2-product')
+  const binding = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
+  mocks.nativeBinding = binding
+  const ac = { device_id: '9007199254740994', name: 'Native AC route', kind: 'ac', org_id: null, retired: false, primary_address: '192.0.2.1', backup_address: null }
+  setActiveSiteContext({ site_id: binding.siteId, revision: binding.launchId, display_name: 'TEST site' })
+  mocks.listInventory.mockReset().mockResolvedValue({ site_id: binding.siteId, launch_id: binding.launchId, items: [ac], next_cursor: null, has_more: false })
+  mocks.listNativeOrgs.mockReset().mockResolvedValue({ site_id: binding.siteId, launch_id: binding.launchId, items: [], next_cursor: null, has_more: false })
+  mocks.legacyControllerList.mockReset()
+  mocks.legacyDeployments.mockReset()
+  const wrapper = mountView(optical(), '', WirelessWorkbenchView)
+  try {
+    await vi.dynamicImportSettled()
+    await flushPromises()
+    expect(wrapper.findComponent(AcManagementView).exists()).toBe(true)
+    expect(wrapper.text()).toContain('Native AC route')
+    expect(wrapper.text()).not.toContain('登记部署关系')
+    expect(mocks.listInventory).toHaveBeenCalledTimes(1)
+    expect(mocks.store?.startPolling).not.toHaveBeenCalled()
+    expect(mocks.taskStore?.acquirePolling).not.toHaveBeenCalled()
+    mocks.nativeBinding = undefined
+    markSiteContextSwitching()
+    // Even a temporary mode reset must never select the legacy route in this window.
+    setSiteContextMode('legacy')
+    await flushPromises()
+    expect(wrapper.findComponent(AcManagementView).exists()).toBe(true)
+    expect(wrapper.text()).toContain('当前局点尚未就绪')
+    expect(wrapper.text()).not.toContain('Native AC route')
+    expect(mocks.legacyControllerList).not.toHaveBeenCalled()
+    expect(mocks.legacyDeployments).not.toHaveBeenCalled()
+    expect(mocks.store?.startPolling).not.toHaveBeenCalled()
+  } finally {
+    wrapper.unmount()
     clearSiteContext()
     mocks.nativeBinding = undefined
   }
