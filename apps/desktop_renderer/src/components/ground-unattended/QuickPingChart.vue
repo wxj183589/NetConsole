@@ -5,7 +5,7 @@ import { createTimeChartInitOptions } from '../charts/multiSeriesTimeChart'
 import { readNetConsoleChartTokens, subscribeNetConsoleChartTheme } from '../../theme/echarts'
 import { quickPingChartOption } from './quickPingChartOptions'
 
-const props = withDefaults(defineProps<{ rows: Array<Record<string, unknown>>; intervalMs: number; active: boolean; start?: string; end?: string; visibleStart?: string; visibleEnd?: string; selectedTime?: string; secondLossBuckets?: Array<Record<string, unknown>> }>(), { start: '', end: '', visibleStart: '', visibleEnd: '', selectedTime: '', secondLossBuckets: () => [] })
+const props = withDefaults(defineProps<{ rows: Array<Record<string, unknown>>; intervalMs: number; active: boolean; start?: string; end?: string; visibleStart?: string; visibleEnd?: string; selectedTime?: string; secondLossBuckets?: Array<Record<string, unknown>>; discreteSamples?: boolean }>(), { start: '', end: '', visibleStart: '', visibleEnd: '', selectedTime: '', secondLossBuckets: () => [], discreteSamples: false })
 const emit = defineEmits<{ (event: 'viewport-change', value: { start: string; end: string }): void; (event: 'cursor-change', value: string): void }>()
 const container = ref<HTMLDivElement | null>(null)
 let chart: EChartsType | undefined
@@ -14,7 +14,7 @@ let unsubscribe: (() => void) | undefined
 let disposed = false
 function render(): void {
   if (!chart || !props.active) return
-  const option = quickPingChartOption(props.rows, props.intervalMs, readNetConsoleChartTokens(), { connectNulls: false }, props.visibleStart && props.visibleEnd ? { start: props.visibleStart, end: props.visibleEnd } : undefined, props.selectedTime, props.start && props.end ? { start: props.start, end: props.end } : undefined, props.secondLossBuckets)
+  const option = quickPingChartOption(props.rows, props.intervalMs, readNetConsoleChartTokens(), { connectNulls: false }, props.visibleStart && props.visibleEnd ? { start: props.visibleStart, end: props.visibleEnd } : undefined, props.selectedTime, props.start && props.end ? { start: props.start, end: props.end } : undefined, props.secondLossBuckets, props.discreteSamples)
   chart.setOption(option, { replaceMerge: ['series', 'xAxis', 'yAxis', 'dataZoom'], lazyUpdate: true, silent: true })
 }
 function resize(): void { if (props.active) chart?.resize() }
@@ -44,7 +44,7 @@ onMounted(async () => {
   unsubscribe = subscribeNetConsoleChartTheme(render)
   render()
 })
-watch(() => [props.rows, props.start, props.end, props.visibleStart, props.visibleEnd, props.selectedTime, props.secondLossBuckets], render)
+watch(() => [props.rows, props.start, props.end, props.visibleStart, props.visibleEnd, props.selectedTime, props.secondLossBuckets, props.discreteSamples], render)
 watch(() => props.active, async (active) => {
   if (active) { await nextTick(); resize(); render() }
   else chart?.dispatchAction({ type: 'hideTip' })
@@ -52,5 +52,5 @@ watch(() => props.active, async (active) => {
 onBeforeUnmount(() => { disposed = true; observer?.disconnect(); unsubscribe?.(); window.removeEventListener('resize', resize); chart?.dispose(); chart = undefined })
 </script>
 
-<template><div ref="container" class="quick-ping-chart" role="img" aria-label="快速 Ping RTT 毫秒与单包丢包百分比时间曲线" /></template>
+<template><div ref="container" class="quick-ping-chart" role="img" :aria-label="discreteSamples ? '已确认探测样本的 RTT 与单包结果时间散点图' : '快速 Ping RTT 毫秒与单包丢包百分比时间曲线'" /></template>
 <style scoped>.quick-ping-chart{height:280px;width:100%;min-width:0}</style>
