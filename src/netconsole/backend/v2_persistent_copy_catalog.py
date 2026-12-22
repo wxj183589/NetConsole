@@ -19,6 +19,8 @@ from starlette.responses import JSONResponse
 
 from netconsole.backend.desktop_session import DesktopSessionMiddleware
 from netconsole.backend.v2_persistent_catalog import _install_catalog_device_reads, _optional_id, _read_catalog, _wire_item, _wire_page
+from netconsole.backend.v2_persistent_catalog import read_collection_history, read_collection_raw, read_collection_task
+from netconsole.backend.v2_unattended_history_export import build_v2_unattended_history_export
 from netconsole.backend.v2_product_copy_reader import copy_reader_binding, hold_approved_product_copy_reader
 from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
 from netconsole.backend.v2_persistent_fit_ap_optical import install_persistent_fit_ap_optical_route
@@ -120,6 +122,43 @@ def open_v2_stopped_copy_catalog(
         # The copied site is for read/analysis only. Do not expose the
         # private export callback installed by the shared AP table.
         app.state.capture_trackside_ap_workbook = None
+
+        @app.get("/api/v2/integer/unattended/history/export")
+        def unattended_history_export(
+            request: Request, response: Response, site_id: str, requested_launch_id: str,
+            operation: str, from_at: str, before_at: str, device_id: str | None = None,
+            address_id: str | None = None, format: str = "json",
+        ) -> Response:
+            scope(site_id, response)
+            if requested_launch_id != launch_id:
+                raise HTTPException(409, "stopped-copy V2 unattended export scope changed", headers=_NO_STORE)
+            keys = [key for key, _ in request.query_params.multi_items()]
+            if len(keys) != len(set(keys)) or set(keys) - {
+                "site_id", "requested_launch_id", "operation", "from_at", "before_at",
+                "device_id", "address_id", "format",
+            }:
+                raise HTTPException(400, "invalid V2 unattended export query", headers=_NO_STORE)
+            if format != "json":
+                raise HTTPException(400, "V2 无人值守导出仅支持 JSON", headers=_NO_STORE)
+            try:
+                payload = build_v2_unattended_history_export(
+                    site, operation=operation, from_at=from_at, before_at=before_at,
+                    device_id=_optional_id(device_id), address_id=_optional_id(address_id),
+                    read_history=read_collection_history, read_task=read_collection_task,
+                    read_raw=read_collection_raw,
+                )
+            except LookupError as exc:
+                raise HTTPException(404, str(exc), headers=_NO_STORE) from None
+            except ValueError as exc:
+                raise HTTPException(409, str(exc), headers=_NO_STORE) from None
+            if not site.active():
+                raise HTTPException(503, "stopped-copy lease ended", headers=_NO_STORE)
+            return Response(
+                content=payload, media_type="application/json", headers={
+                    **_NO_STORE,
+                    "Content-Disposition": f'attachment; filename="netconsole-v2-unattended-{operation.lower()}.json"',
+                },
+            )
 
         @app.get("/api/v2/integer/history-index")
         def history_index(

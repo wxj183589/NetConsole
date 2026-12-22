@@ -4,7 +4,7 @@ import { Refresh } from '@element-plus/icons-vue'
 import NcDataTable from '../table/NcDataTable.vue'
 import type { NcTableColumn } from '../table/NcTableColumn'
 import { formatBusinessDateTime } from '../../utils/dateTime'
-import { getPlatformAdapter, getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
+import { downloadBackendResource, getPlatformAdapter, getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getIntegerCatalogDevice, getIntegerRuntimeReady, listIntegerCatalogDevices, getIntegerQuickPingHistory,
   integerQuickPingIdText, quickPingHistoryTarget, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerQuickPingFact, type IntegerWireId } from '../../api/v2IntegerCatalog'
@@ -20,6 +20,7 @@ import { MAX_HISTORY_REVIEW_ROWS, reviewHistoryRange, type HistoryReviewResult }
 import HistoryV2TimeNavigator from '../charts/HistoryV2TimeNavigator.vue'
 import { historyObservationKey, syslogObservationKey, observationPageMarkers, observationMarkerDomain, observedPageWindow, aroundObservedTime, sameReplayTarget, type ReplayTimeWindow } from './nativeHistoryPageNavigation'
 import { nearbyHistoryDisplay, nearbyHistorySelection, nearbySyslogSelection, nearbySyslogDelta } from './nativeHistoryNeighbors'
+import { v2UnattendedHistoryDownloadRequest } from '../../api/v2UnattendedExport'
 
 type Scope = { siteId: string; launchId: string }
 const scope = ref<Scope>()
@@ -50,6 +51,8 @@ const factLoading = ref(false)
 const factError = ref('')
 const copyNotice = ref('')
 const copying = ref(false)
+const exportNotice = ref('')
+const exporting = ref(false)
 const rangeReview = ref<HistoryReviewResult>()
 const rangeReviewKind = ref<HistoryKind | 'SYSLOG'>()
 const reviewing = computed(() => rangeReview.value?.status === 'RUNNING')
@@ -128,6 +131,13 @@ const selection = computed<HistorySelection | SyslogReplaySelection | undefined>
   if (kind.value === 'SYSLOG') return { ...base, kind: 'SYSLOG' }
   return { ...base, kind: kind.value, role: address.role }
 })
+const exportSelection = computed(() => {
+  const requested = selection.value
+  if (!requested || requested.kind === 'QUICK_PING') return undefined
+  return requested.kind === 'SYSLOG'
+    ? { ...requested, operation: 'SYSLOG' as const, deviceId: undefined, addressId: undefined }
+    : { ...requested, operation: 'HEARTBEAT' as const }
+})
 function trustedScope() {
   const runtime = getRuntimeConfig(), site = activeSiteContext.value
   const current = runtime.integerPersistentReadOnly
@@ -156,7 +166,7 @@ function clearHistory() {
   clearObservationFocus(); clearNearbyLogs(); clearNeighbors()
   reviewRequest?.abort(); reviewRequest = undefined; rangeReview.value = undefined; rangeReviewKind.value = undefined
   historyRequest?.abort(); historyRequest = undefined; page.value = undefined; syslogPage.value = undefined; queryScope.value = undefined
-  cursors.value = [undefined]; pageNumber.value = 0; loading.value = false; error.value = ''; copyNotice.value = ''; clearFacts()
+  cursors.value = [undefined]; pageNumber.value = 0; loading.value = false; error.value = ''; copyNotice.value = ''; exportNotice.value = ''; clearFacts()
 }
 function reset() {
   priorQueriedRange.value = undefined
@@ -220,6 +230,17 @@ async function refresh() {
     if (catalogRequest === controller && current(binding, controller)) await loadDevices(binding)
   } catch { if (catalogRequest === controller && current(binding, controller)) error.value = '当前局点历史目录尚不可用。' }
   finally { if (catalogRequest === controller) catalogLoading.value = false }
+}
+async function exportV2History(): Promise<void> {
+  const requested = exportSelection.value
+  if (!requested || exporting.value) return
+  exporting.value = true; exportNotice.value = ''
+  try {
+    const result = await downloadBackendResource(v2UnattendedHistoryDownloadRequest(requested))
+    exportNotice.value = result.status === 'saved' ? 'V2 Raw/Facts 对账文件已保存。' : result.status === 'cancelled' ? '已取消 V2 导出。' : result.error || 'V2 导出未完成。'
+  } catch (cause) {
+    exportNotice.value = cause instanceof Error ? cause.message : String(cause)
+  } finally { exporting.value = false }
 }
 async function searchDevices() {
   const binding = scope.value
@@ -538,6 +559,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       </template>
       <el-date-picker v-model="range" type="datetimerange" start-placeholder="开始时间" end-placeholder="结束时间" />
       <el-button v-if="!unassociatedMode" type="primary" :disabled="!selection || catalogLoading" :loading="loading" @click="query">查询回放</el-button>
+      <el-button v-if="exportSelection" :disabled="catalogLoading" :loading="exporting" @click="exportV2History">导出 V2 Raw/Facts</el-button>
       <el-button v-if="canRestoreQueriedRange" :disabled="loading" @click="restoreQueriedRange">返回上次查询区间</el-button>
     </div>
     <GroundCopyUnassociatedSyslog v-if="unassociatedMode && stoppedCopy && scope" :scope="scope" :range="range" />
@@ -545,6 +567,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
     <p class="playback-boundary">历史回放只读已落盘数据；时间选择器按本机时区，列表以北京时间显示，时间范围最长 31 天，结束时间不含在查询内。索引仅列出已提交事实，不枚举仅原始输出或缺失记录，不能据此推断丢包、在线状态或历史 IP。</p>
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
     <p v-if="copyNotice" class="playback-boundary" role="status">{{ copyNotice }}</p>
+    <p v-if="exportNotice" class="playback-boundary" role="status">{{ exportNotice }}</p>
     <section v-if="markerDomain" class="track" aria-label="本页事实接收时间定位">
       <p class="playback-boundary">仅当前已核验页的真实接收时间标记（{{ pageMarkers.length }} 条），不代表连续采集、在线状态或完整历史。点击标记聚焦该条；同一接收时刻可能有多条，可从列表精确定位。<template v-if="queryScope?.kind === 'SYSLOG'">图示按毫秒定位，日志列表保留实际纳秒时间。</template></p>
       <HistoryV2TimeNavigator :full-start="markerDomain.start" :full-end="markerDomain.end" :viewport="null" :selected-time="focusedTime" :events="pageMarkers" markers-only @select-event="focusObservation" />
@@ -595,7 +618,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
     </section>
     <section v-if="page || (syslogPage && stoppedCopy) || rangeReview" class="track" aria-label="所选范围核对">
       <h3>所选范围核对</h3>
-      <p class="playback-boundary">按当前设备、地址及时间范围从第一页逐页核对，最多 {{ MAX_HISTORY_REVIEW_ROWS }} 条；仅核对已提交{{ queryScope?.kind === 'SYSLOG' ? '映射事实' : '事实索引' }}，不保留整个结果集，不推断缺失记录或丢包。{{ stoppedCopy ? '整站副本按已验证清单读取。' : '源站逐页独立核验，不是一个固定快照。' }} 当前未提供全范围文件导出。</p>
+      <p class="playback-boundary">按当前设备、地址及时间范围从第一页逐页核对，最多 {{ MAX_HISTORY_REVIEW_ROWS }} 条；仅核对已提交{{ queryScope?.kind === 'SYSLOG' ? '映射事实' : '事实索引' }}，不保留整个结果集，不推断缺失记录或丢包。{{ stoppedCopy ? '整站副本按已验证清单读取。' : '源站逐页独立核验，不是一个固定快照。' }} Heartbeat / Syslog 可另行导出已完成 Tasks 对账的 V2 Raw/Facts 文件；快速 Ping 暂不提供整段文件导出。</p>
       <el-button :disabled="reviewing || loading || !(page || syslogPage)" @click="reviewSelectedRange">核对所选范围</el-button>
       <el-button v-if="reviewing" @click="reviewRequest?.abort()">停止核对</el-button>
       <div v-if="rangeReview" role="status" class="playback-boundary">
@@ -604,7 +627,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
         <div>最近已核对接收时间（UTC+8）：{{ formatReviewTime(rangeReview.last) }}</div>
       </div>
     </section>
-    <p v-else-if="syslogPage" class="playback-boundary">当前源站 Syslog 仅获单个已关段读取批准，不提供全范围核对或文件导出。</p>
+    <p v-else-if="syslogPage" class="playback-boundary">当前源站 Syslog 仅获单个已关段读取批准；V2 文件导出只接受持久 History 中逐条完成 Tasks/Raw/Facts 对账的范围。</p>
     <el-alert v-if="factError" :title="factError" type="warning" :closable="false" />
     <section v-if="probeChart" class="track" aria-label="已确认探测样本图">
       <h3>已确认探测样本图</h3>

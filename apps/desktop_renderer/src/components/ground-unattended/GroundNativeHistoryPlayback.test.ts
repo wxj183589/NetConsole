@@ -6,7 +6,7 @@ import GroundNativeHistoryPlayback from './GroundNativeHistoryPlayback.vue'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 
 const binding = { siteId: '19', launchId: 'a'.repeat(32) }
-const mocks = vi.hoisted(() => ({ ready: vi.fn(), devices: vi.fn(), detail: vi.fn(), index: vi.fn(), scope: vi.fn(), facts: vi.fn(), heartbeat: vi.fn(), nativeHeartbeatFacts: vi.fn(), syslog: vi.fn(), unassociated: vi.fn(), liveSyslog: vi.fn(), runtime: vi.fn(), status: vi.fn(), clipboard: vi.fn() }))
+const mocks = vi.hoisted(() => ({ ready: vi.fn(), devices: vi.fn(), detail: vi.fn(), index: vi.fn(), scope: vi.fn(), facts: vi.fn(), heartbeat: vi.fn(), nativeHeartbeatFacts: vi.fn(), syslog: vi.fn(), unassociated: vi.fn(), liveSyslog: vi.fn(), runtime: vi.fn(), status: vi.fn(), clipboard: vi.fn(), download: vi.fn() }))
 vi.mock('../../api/v2IntegerCatalog', async original => ({ ...await original<typeof import('../../api/v2IntegerCatalog')>(),
   getIntegerRuntimeReady: mocks.ready, listIntegerCatalogDevices: mocks.devices, getIntegerCatalogDevice: mocks.detail, getIntegerQuickPingHistory: mocks.facts,
 }))
@@ -19,7 +19,7 @@ vi.mock('./QuickPingChart.vue', async () => {
 })
 vi.mock('../../api/v2CopySyslogHistory', () => ({ getCopySyslogHistory: mocks.syslog, getCopyUnassociatedSyslogHistory: mocks.unassociated }))
 vi.mock('../../api/v2LiveSyslogReplay', () => ({ getLiveSyslogReplay: mocks.liveSyslog }))
-vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: mocks.runtime, onPlatformRuntimeStatusChanged: mocks.status, getPlatformAdapter: () => ({writeClipboardText: mocks.clipboard}) }))
+vi.mock('../../platform/runtime', () => ({ downloadBackendResource: mocks.download, getRuntimeConfig: mocks.runtime, onPlatformRuntimeStatusChanged: mocks.status, getPlatformAdapter: () => ({writeClipboardText: mocks.clipboard}) }))
 vi.mock('../table/NcDataTable.vue', async () => {
   const { defineComponent, h } = await import('vue')
   return { default: defineComponent({ props: { data: Array }, setup(props, { slots }) {
@@ -43,6 +43,7 @@ beforeEach(() => {
   siteContextState.value = 'ready'
   mocks.status.mockReturnValue(() => undefined)
   mocks.clipboard.mockResolvedValue({ success: true })
+  mocks.download.mockResolvedValue({ status: 'saved' })
   mocks.runtime.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: binding })
   mocks.ready.mockResolvedValue({ ...wire, status: 'ready', profile: 'persistent-readonly', model: 'netconsole-v2-integer', schema_version: 1 })
   mocks.scope.mockResolvedValue(undefined)
@@ -72,6 +73,21 @@ it('uses visible device, role and date selection, keyset page and selected fact 
   siteContextState.value = 'switching'; await flushPromises()
   expect(wrapper.text()).not.toContain('第 2 页')
   expect(wrapper.text()).not.toContain('未重新验证源站 Raw')
+  wrapper.unmount()
+})
+
+it('exports only the supported Heartbeat V2 range through the native download caller', async () => {
+  const wrapper = open(); await flushPromises()
+  wrapper.findAllComponents({ name: 'ElSelect' })[0]!.vm.$emit('update:modelValue', 'HEARTBEAT')
+  wrapper.findAllComponents({ name: 'ElSelect' })[1]!.vm.$emit('update:modelValue', '17'); await flushPromises()
+  wrapper.findAllComponents({ name: 'ElSelect' })[2]!.vm.$emit('update:modelValue', '13')
+  wrapper.findComponent({ name: 'ElDatePicker' }).vm.$emit('update:modelValue', [new Date('2026-12-21T00:00:00Z'), new Date('2026-12-22T00:00:00Z')]); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '导出 V2 Raw/Facts')!.trigger('click'); await flushPromises()
+  expect(mocks.download).toHaveBeenCalledWith(expect.objectContaining({
+    apiPath: expect.stringContaining('operation=HEARTBEAT'),
+    suggestedName: 'netconsole-v2-unattended-heartbeat.json',
+  }))
+  expect(wrapper.text()).toContain('V2 Raw/Facts 对账文件已保存')
   wrapper.unmount()
 })
 
@@ -112,7 +128,7 @@ it('reads only the independently approved native Syslog segment for a live produ
   await wrapper.findAll('button').find(item => item.text() === '查询回放')!.trigger('click'); await flushPromises()
   expect(mocks.liveSyslog).toHaveBeenCalledWith({ ...binding, kind: 'SYSLOG', deviceId: '17', addressId: '13', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }, expect.anything())
   expect(mocks.syslog).not.toHaveBeenCalled(); expect(wrapper.text()).toContain('不代表整站历史')
-  expect(wrapper.text()).toContain('不提供全范围核对或文件导出')
+  expect(wrapper.text()).toContain('V2 文件导出只接受持久 History')
   expect(wrapper.findAll('button').some(item => item.text() === '核对所选范围')).toBe(false)
   wrapper.unmount()
 })
@@ -250,7 +266,7 @@ it('reviews selected native range from first cursor without pretending its pages
   expect(wrapper.text()).toContain('已到达本次分页末尾')
   expect(wrapper.text()).toContain('已核对 2 页 / 101 条')
   expect(wrapper.text()).toContain('不是一个固定快照')
-  expect(wrapper.text()).toContain('当前未提供全范围文件导出')
+  expect(wrapper.text()).toContain('快速 Ping 暂不提供整段文件导出')
   siteContextState.value = 'switching'; await flushPromises()
   expect(wrapper.text()).not.toContain('101 条')
   wrapper.unmount()

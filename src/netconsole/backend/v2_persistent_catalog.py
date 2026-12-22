@@ -51,6 +51,7 @@ from netconsole.repositories.v2_persistent_catalog import (
     open_pinned_live_static_catalog_scope,
 )
 from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history, read_collection_raw, read_collection_task
+from netconsole.backend.v2_unattended_history_export import build_v2_unattended_history_export
 from netconsole.backend.v2_persistent_catalog_writer import (
     PersistentCatalogWriteBlocked, PersistentCatalogWriteOwner, PersistentCatalogWriteSession,
 )
@@ -431,6 +432,45 @@ def open_v2_persistent_catalog(
             except (OSError, sqlite3.DatabaseError, TypeError, ValueError):
                 raise HTTPException(503, "collection Raw evidence unavailable", headers=_NO_STORE) from None
             return Response(content=payload, media_type="text/plain", headers=_NO_STORE)
+
+        @app.get("/api/v2/integer/unattended/history/export")
+        def unattended_history_export(
+            request: Request, response: Response, site_id: str, requested_launch_id: str,
+            operation: str, from_at: str, before_at: str, device_id: str | None = None,
+            address_id: str | None = None, format: str = "json",
+        ) -> Response:
+            response.headers.update(_NO_STORE)
+            if getattr(request.state, "desktop_session_authenticated", False) is not True:
+                raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+            if (site_id, requested_launch_id) != (str(site.site_id), launch_id):
+                raise HTTPException(409, "persistent V2 unattended export scope changed", headers=_NO_STORE)
+            keys = [key for key, _ in request.query_params.multi_items()]
+            if len(keys) != len(set(keys)) or set(keys) - {
+                "site_id", "requested_launch_id", "operation", "from_at", "before_at",
+                "device_id", "address_id", "format",
+            }:
+                raise HTTPException(400, "invalid V2 unattended export query", headers=_NO_STORE)
+            if format != "json":
+                raise HTTPException(400, "V2 无人值守导出仅支持 JSON", headers=_NO_STORE)
+            try:
+                payload = build_v2_unattended_history_export(
+                    site, operation=operation, from_at=from_at, before_at=before_at,
+                    device_id=_optional_id(device_id), address_id=_optional_id(address_id),
+                    read_history=read_collection_history, read_task=read_collection_task,
+                    read_raw=read_collection_raw,
+                )
+            except LookupError as exc:
+                raise HTTPException(404, str(exc), headers=_NO_STORE) from None
+            except ValueError as exc:
+                raise HTTPException(409, str(exc), headers=_NO_STORE) from None
+            if not site.active():
+                raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+            return Response(
+                content=payload, media_type="application/json", headers={
+                    **_NO_STORE,
+                    "Content-Disposition": f'attachment; filename="netconsole-v2-unattended-{operation.lower()}.json"',
+                },
+            )
 
         def request_shutdown() -> None:
             owner = quick_ping_application
