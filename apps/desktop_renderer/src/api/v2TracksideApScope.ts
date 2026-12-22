@@ -168,3 +168,20 @@ export function tracksideApPageTsv(rows: TracksideApBusinessRow[]): string {
     }).join('\t')),
   ].join('\r\n')
 }
+
+export const TRACKSIDE_OPTICAL_EVIDENCE_LABELS: Record<TracksideApBusinessRow['ap_optical_state'], string> = {
+  observed: '已观测收光', rx_unavailable: '观测无收光值', ambiguous: '光衰观测歧义',
+  not_observed: '未观测光衰', unavailable: '光衰事实不可用',
+}
+export const TRACKSIDE_ASSOCIATION_EVIDENCE_LABELS: Record<TracksideApBusinessRow['association_state'], string> = {
+  reported_ip_match: '已验证关联', ambiguous: '关联歧义', not_observed: '未观测关联', unavailable: '关联事实不可用',
+}
+export function countTracksidePageEvidence(rows: TracksideApBusinessRow[]) {
+  const optical = { observed: 0, rx_unavailable: 0, ambiguous: 0, not_observed: 0, unavailable: 0 }
+  const association = { reported_ip_match: 0, ambiguous: 0, not_observed: 0, unavailable: 0 }
+  for (const row of rows) {
+    optical[row.ap_optical_state]++
+    association[row.association_state]++
+  }
+  return { optical, association }
+}

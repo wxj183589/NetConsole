@@ -42,7 +42,7 @@ import type { SwitchLldpAssociation, SwitchLldpPage } from '../../api/v2SwitchLl
 import { getFitApOpticalPage } from '../../api/v2FitApOptical'
 import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
 import { getTracksideApBusinessPage, getTracksideApInventorySummary } from '../../api/v2TracksideAp'
-import { TRACKSIDE_AP_COLUMNS, tracksideApDisplayValue, tracksideApId, tracksideApPageTsv } from '../../api/v2TracksideApScope'
+import { TRACKSIDE_AP_COLUMNS, TRACKSIDE_OPTICAL_EVIDENCE_LABELS, TRACKSIDE_ASSOCIATION_EVIDENCE_LABELS, countTracksidePageEvidence, tracksideApDisplayValue, tracksideApId, tracksideApPageTsv } from '../../api/v2TracksideApScope'
 import type { TracksideApBusinessPage as NativeTracksidePage, TracksideApBusinessRow as NativeTracksideRow, TracksideApFilters, TracksideApInventorySummary } from '../../api/v2TracksideApScope'
 import { getActiveSite } from '../../api/siteStorage'
 import type { NcDataTableContextMenuItem } from '../../components/table/NcDataTableContextMenu'
@@ -222,6 +222,12 @@ const nativeScope = computed(() => {
 })
 const nativeScopeKey = computed(() => nativeScope.value ? `${nativeScope.value.siteId}:${nativeScope.value.launchId}:${nativeRuntimeRevision.value}` : '')
 const nativePage = ref<NativeTracksidePage>()
+const nativeOpticalFilter = ref<NativeTracksideRow['ap_optical_state'] | ''>('')
+const nativeAssociationFilter = ref<NativeTracksideRow['association_state'] | ''>('')
+const nativeEvidenceCounts = computed(() => countTracksidePageEvidence(nativePage.value?.items || []))
+const nativeVisibleRows = computed(() => (nativePage.value?.items || []).filter(row =>
+  (!nativeOpticalFilter.value || row.ap_optical_state === nativeOpticalFilter.value)
+  && (!nativeAssociationFilter.value || row.association_state === nativeAssociationFilter.value)))
 const nativeLoading = ref(false)
 const nativeError = ref('')
 const nativeDraft = reactive({ apName: '', station: '' })
@@ -528,7 +534,7 @@ async function readNativeDetail(preferredAddress = ''): Promise<void> {
   }
 }
 function openNativeDetail(row: NativeTracksideRow): void {
-  if (!nativeScope.value || !nativePage.value?.items.some((item) => String(item.fit_ap_id) === String(row.fit_ap_id))) return
+  if (!nativeScope.value || !nativeVisibleRows.value.some((item) => String(item.fit_ap_id) === String(row.fit_ap_id))) return
   closeNativeDetail()
   nativeDetailRow.value = row
   nativeDetailVisible.value = true
@@ -539,6 +545,11 @@ function selectNativeOpticalAddress(): void {
   if (nativeOpticalAddress.value) void loadNativeOptical()
 }
 watch(nativeDetailVisible, (visible) => { if (!visible) closeNativeDetail() }, { flush: 'sync' })
+watch([nativeOpticalFilter, nativeAssociationFilter], () => {
+  if (nativeDetailRow.value && !nativeVisibleRows.value.some(row => String(row.fit_ap_id) === String(nativeDetailRow.value?.fit_ap_id))) {
+    closeNativeDetail()
+  }
+}, { flush: 'sync' })
 function refreshNativeAfterMenu(): void {
   if (!nativeMode.value || !nativeScope.value || !pageActive.value || nativeLoading.value) return
   // Existing native menus own credentials, collection and export. Returning
@@ -563,6 +574,7 @@ function invalidateNative(clearFilters = false): void {
   nativeCursors.value = [undefined]
   if (clearFilters) {
     nativeDraft.apName = nativeDraft.station = ''
+    nativeOpticalFilter.value = nativeAssociationFilter.value = ''
     nativeApplied.value = { apName: '', station: '' }
     nativeStationOptions.value = []
     nativeStationsIncomplete.value = false
@@ -611,7 +623,7 @@ async function loadNativeRows(cursors: (number | string | undefined)[] = [undefi
     nativePage.value = result
     nativeCursors.value = cursors
     if (nativeDetailRow.value) {
-      const currentRow = result.items.find((item) => String(item.fit_ap_id) === String(nativeDetailRow.value?.fit_ap_id))
+      const currentRow = nativeVisibleRows.value.find((item) => String(item.fit_ap_id) === String(nativeDetailRow.value?.fit_ap_id))
       if (currentRow) {
         nativeDetailRow.value = currentRow
         if (nativeLldpOpened.value) void loadNativeLldp()
@@ -1314,9 +1326,9 @@ async function copyText(value: string): Promise<void> {
 async function copyNativePage(): Promise<void> {
   const page = nativePage.value
   const scope = nativeScope.value
-  if (!scope || nativeLoading.value || !page?.items.length
+  if (!scope || nativeLoading.value || !page || !nativeVisibleRows.value.length
     || String(page.site_id) !== scope.siteId || page.launch_id !== scope.launchId) return
-  await copyText(tracksideApPageTsv(page.items))
+  await copyText(tracksideApPageTsv(nativeVisibleRows.value))
 }
 
 async function copyBusinessRow(row: TracksideApBusinessRow): Promise<void> {
@@ -1988,6 +2000,12 @@ onBeforeUnmount(() => {
       <strong class="diagnostic-title">关联诊断</strong>
       <span>已验证零邻居的交换机地址观测 {{ nativePage.verified_zero_switch_observations }} 条，不是 AP 离线数量。</span>
     </section>
+    <section v-if="nativePage" class="diagnostic-summary" data-testid="native-trackside-page-evidence">
+      <strong class="diagnostic-title">本页事实覆盖（其余页未核查）</strong>
+      <span v-for="(count, state) in nativeEvidenceCounts.optical" :key="`optical-${state}`">{{ TRACKSIDE_OPTICAL_EVIDENCE_LABELS[state] }} {{ count }}</span>
+      <span v-for="(count, state) in nativeEvidenceCounts.association" :key="`association-${state}`">{{ TRACKSIDE_ASSOCIATION_EVIDENCE_LABELS[state] }} {{ count }}</span>
+      <small>仅已返回资源的事实状态，不代表在线或光衰正常率。</small>
+    </section>
     <div class="content-card">
       <div class="toolbar">
         <el-input v-model="nativeDraft.apName" maxlength="200" clearable placeholder="AP 名称（全局）" :disabled="!nativeScope" @keyup.enter="queryNative" />
@@ -1996,18 +2014,24 @@ onBeforeUnmount(() => {
         </el-select>
         <el-button type="primary" :loading="nativeLoading" :disabled="!nativeScope" @click="queryNative">查询</el-button>
         <span v-if="nativeStationsIncomplete" class="work-scope-filter-hint">组织列表可能未完整加载，也可输入站点完整名称（同名将全部匹配）。</span>
-        <span class="work-scope-filter-hint">交换机、接口、MAC 全局检索及异常筛选尚未接管。</span>
+        <span class="work-scope-filter-hint">交换机、接口、MAC 及光衰异常的全局检索尚未接管。</span>
+        <el-select v-model="nativeOpticalFilter" clearable placeholder="本页光衰证据（全部）" :disabled="!nativePage || nativeLoading">
+          <el-option v-for="(label, state) in TRACKSIDE_OPTICAL_EVIDENCE_LABELS" :key="state" :label="label" :value="state" />
+        </el-select>
+        <el-select v-model="nativeAssociationFilter" clearable placeholder="本页 LLDP 关联（全部）" :disabled="!nativePage || nativeLoading">
+          <el-option v-for="(label, state) in TRACKSIDE_ASSOCIATION_EVIDENCE_LABELS" :key="state" :label="label" :value="state" />
+        </el-select>
       </div>
       <div class="business-table-host">
         <NcDataTable v-loading="nativeLoading" :key="nativeScopeKey" table-id="trackside-ap-business" route-key="/rail-transit/trackside-ap-business"
-          :data="nativePage?.items || []" :columns="nativeColumns" :row-key="nativeRowKey" class="business-table" height="100%" :empty-text="nativeLoading ? '正在查询…' : '当前范围暂无 AP 资源'">
+          :data="nativeVisibleRows" :columns="nativeColumns" :row-key="nativeRowKey" class="business-table" height="100%" :empty-text="nativeLoading ? '正在查询…' : nativePage?.items.length ? '本页没有匹配当前事实筛选的 AP' : '当前范围暂无 AP 资源'">
           <template #cell-ap_name="{ row }"><el-button link type="primary" @click="openNativeDetail(row)">{{ row.ap_name }}</el-button></template>
         </NcDataTable>
       </div>
       <div class="pagination">
-        <span>第 {{ nativeCursors.length }} 页 · 当前 {{ nativePage?.items.length ?? '—' }} 条</span>
+        <span>第 {{ nativeCursors.length }} 页 · 本页显示 {{ nativePage ? nativeVisibleRows.length : '—' }} / {{ nativePage?.items.length ?? '—' }} 条</span>
         <div class="actions">
-          <el-button :disabled="nativeLoading || !nativeScope || !nativePage?.items.length" @click="copyNativePage">复制本页表格</el-button>
+          <el-button :disabled="nativeLoading || !nativeScope || !nativeVisibleRows.length" @click="copyNativePage">{{ nativeOpticalFilter || nativeAssociationFilter ? '复制本页筛选结果' : '复制本页表格' }}</el-button>
           <el-button :disabled="nativeLoading || !nativeScope || nativeCursors.length <= 1" @click="loadNativeRows(nativeCursors.slice(0, -1))">上一页</el-button>
           <el-button :disabled="nativeLoading || !nativeScope || nativePage?.next_cursor == null" @click="nativePage?.next_cursor != null && loadNativeRows([...nativeCursors, nativePage.next_cursor])">下一页</el-button>
         </div>
