@@ -6,12 +6,10 @@ discover global tasks, recover another process, or create a second native guard.
 
 from __future__ import annotations
 
-from contextlib import AbstractContextManager, ExitStack
+from contextlib import AbstractContextManager
 from typing import Protocol
 
-from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
-    ApprovedV2CollectorReservation, _reserve_persistent_v2_collector,
-)
+from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import ApprovedV2CollectorReservation
 from netconsole.repositories.v2_integer_site_copy_source import (
     StoppedSiteCopyLifecycle, TrustedStoppedSiteCopySource,
 )
@@ -39,8 +37,8 @@ def bind_stopped_site_copy_lifecycle(
     """Create the copy lifecycle from the current registered writer owner.
 
     ``owner.writer`` is used by every task/collector writer through the returned
-    lifecycle. The existing native collector reservation is acquired only after
-    stop, drain and close have all returned ``True`` and held through the copy.
+    lifecycle. The reservation binds the exact approved source and guard; the
+    copy preparation acquires the guard's single native read pin after close.
     """
     if type(source) is not TrustedStoppedSiteCopySource:
         raise ValueError("stopped site copy requires an approved source")
@@ -58,36 +56,18 @@ def bind_stopped_site_copy_lifecycle(
     if any(not callable(getattr(owner, name, None)) for name in required):
         raise ValueError("stopped site copy requires the registered writer lifecycle")
 
-    native_guard: ExitStack | None = None
+    def close_owner() -> bool:
+        return owner.close() is True
 
-    def close_owner_and_hold_guard() -> bool:
-        nonlocal native_guard
-        if owner.close() is not True:
-            return False
-        held = ExitStack()
-        try:
-            held.enter_context(_reserve_persistent_v2_collector(reservation))
-        except BaseException:
-            held.close()
-            raise
-        native_guard = held
-        return True
-
-    def release_owner_and_guard() -> bool:
-        nonlocal native_guard
-        held = native_guard
-        if held is None:
-            return False
-        native_guard = None
-        held.close()
+    def release_owner() -> bool:
         return owner.release() is True
 
     return StoppedSiteCopyLifecycle(
         source,
         stop=owner.stop,
         drain=owner.drain,
-        close=close_owner_and_hold_guard,
-        release=release_owner_and_guard,
+        close=close_owner,
+        release=release_owner,
         writer=owner.writer,
     )
 

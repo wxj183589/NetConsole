@@ -1,8 +1,6 @@
-"""The stopped-site-copy hook binds one registered owner to the existing guard."""
+"""The stopped-site-copy hook binds one registered owner to an approved guard."""
 
 from contextlib import contextmanager, nullcontext
-from types import SimpleNamespace
-
 import pytest
 
 from netconsole.application.rail_transit import v2_stopped_site_copy_adapter as adapter
@@ -14,7 +12,7 @@ from netconsole.application.rail_transit.v2_integer_persistent_collector_lease i
 
 
 @pytest.fixture
-def binding(tmp_path, monkeypatch):
+def binding(tmp_path):
     root = tmp_path / "catalog"
     directory = root / "8"
     directory.mkdir(parents=True)
@@ -58,19 +56,11 @@ def binding(tmp_path, monkeypatch):
 
     owner = RegisteredOwner()
 
-    @contextmanager
-    def reserve(actual):
-        assert actual is reservation
-        events.append("native-guard:open")
-        yield SimpleNamespace()
-        events.append("native-guard:close")
-
-    monkeypatch.setattr(adapter, "_reserve_persistent_v2_collector", reserve)
     lifecycle = adapter.bind_stopped_site_copy_lifecycle(source, reservation, owner)
     return source, lifecycle, events, active
 
 
-def test_binding_delegates_registered_writers_and_holds_existing_native_guard(binding):
+def test_binding_delegates_registered_writers_and_lifecycle(binding):
     source, lifecycle, events, active = binding
 
     with lifecycle.writer("task"):
@@ -89,7 +79,7 @@ def test_binding_delegates_registered_writers_and_holds_existing_native_guard(bi
     assert events == [
         "writer:task:open", "writer:task:close",
         "writer:collector:open", "writer:collector:close",
-        "stop", "drain", "close", "native-guard:open", "native-guard:close", "release",
+        "stop", "drain", "close", "release",
     ]
 
 
