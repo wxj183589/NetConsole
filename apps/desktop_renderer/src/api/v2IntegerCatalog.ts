@@ -123,6 +123,17 @@ export interface IntegerQuickPingStart {
   completion_witness?: 'PERSISTED' | 'UNCONFIRMED' | 'NOT_REQUESTED'
 }
 
+export interface IntegerQuickPingApprovedTarget {
+  model: 'netconsole-v2-integer'
+  schema_version: 1
+  site_id: IntegerWireId
+  launch_id: string
+  device_id: IntegerWireId
+  address_id: IntegerWireId
+  role: 'PRIMARY' | 'BACKUP'
+  address: string
+}
+
 export interface IntegerQuickPingFact {
   probe_sequence: IntegerWireId
   received_at: string
@@ -220,6 +231,16 @@ export function startIntegerQuickPing(
   return apiRequest<IntegerQuickPingStart>(
     `/api/v2/integer/quick-ping/start?${params}`,
     { method: 'POST', ...(signal ? { signal } : {}), coalesce: false },
+  )
+}
+
+export function getIntegerQuickPingApprovedTarget(
+  siteId: string, launchId: string, signal?: AbortSignal,
+): Promise<IntegerQuickPingApprovedTarget> {
+  const params = new URLSearchParams({ site_id: siteId, launch_id: launchId })
+  return apiRequest<IntegerQuickPingApprovedTarget>(
+    `/api/v2/integer/quick-ping/target?${params}`,
+    signal ? { signal, coalesce: false } : { coalesce: false },
   )
 }
 

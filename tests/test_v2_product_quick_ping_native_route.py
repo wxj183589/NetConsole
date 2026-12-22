@@ -148,6 +148,14 @@ def test_native_fping_product_run_and_independently_approved_history_reopen(
         enrollment, session_token=token, launch_id=prior, live_static_enrollment=live,
         quick_ping_application_factory=initial.quick_ping_application_factory, quick_ping_history=initial.quick_ping_history,
     ) as app, TestClient(app) as client:
+        target = client.get(f"{route}/target", headers=headers, params=params)
+        assert target.status_code == 200, target.text
+        assert target.json() == {
+            "model": "netconsole-v2-integer", "schema_version": 1,
+            "site_id": encode_id(admitted.site_id), "launch_id": prior,
+            "device_id": encode_id(request.device_id), "address_id": encode_id(request.address_id),
+            "role": request.role, "address": "127.0.0.1",
+        }
         started = client.post(f"{route}/start", headers=headers, params=params)
         assert started.status_code == 200, started.text
         assert started.json() == {

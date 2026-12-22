@@ -379,6 +379,25 @@ def open_v2_persistent_catalog(
                 quick_ping_application = None
             return confirmed
 
+        @app.get("/api/v2/integer/quick-ping/target")
+        def quick_ping_target(response: Response, site_id: str, launch_id: str) -> dict:
+            """Expose the already approved target for renderer selection only."""
+            scope(site_id, response)
+            if launch_id != binding["launch_id"]:
+                raise HTTPException(409, "persistent V2 launch scope changed", headers=_NO_STORE)
+            if quick_ping_history is None:
+                raise HTTPException(403, "operator Quick Ping approval required", headers=_NO_STORE)
+            if not site.active():
+                raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+            target = quick_ping_history.approval.start.scope.approved_request
+            return {
+                **binding,
+                "device_id": encode_id(target.device_id),
+                "address_id": encode_id(target.address_id),
+                "role": target.role,
+                "address": quick_ping_history.approval.start.approved_address,
+            }
+
         @app.post("/api/v2/integer/quick-ping/start")
         def start_quick_ping(response: Response, site_id: str, launch_id: str) -> dict:
             """Run only a host-installed, already-approved one-shot application."""

@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
-  getIntegerCatalogDevice, getIntegerCatalogSiteProfile, getIntegerQuickPingHistory, getIntegerRuntimeReady, listIntegerCatalogDevices,
+  getIntegerCatalogDevice, getIntegerCatalogSiteProfile, getIntegerQuickPingApprovedTarget, getIntegerQuickPingHistory, getIntegerRuntimeReady, listIntegerCatalogDevices,
   formatQuickPingCorrelation, integerQuickPingIdText, parseQuickPingCorrelation, startIntegerQuickPing,
 } from './v2IntegerCatalog'
 
@@ -98,6 +98,21 @@ describe('V2 integer catalog API', () => {
       `/api/v2/integer/quick-ping/history?site_id=41&launch_id=${'a'.repeat(32)}&task_id=9007199254740993&session_id=9007199254740994`,
     )
     expect(calls[1]?.[1]).not.toHaveProperty('method')
+  })
+
+  it('reads the Host-approved Quick Ping target without accepting renderer IDs', async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      model: 'netconsole-v2-integer', schema_version: 1, site_id: '41', launch_id: 'a'.repeat(32),
+      device_id: 11, address_id: 22, role: 'PRIMARY', address: '192.0.2.10',
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await getIntegerQuickPingApprovedTarget('41', 'a'.repeat(32), new AbortController().signal)
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      `/api/v2/integer/quick-ping/target?site_id=41&launch_id=${'a'.repeat(32)}`,
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    )
   })
 
   it('passes only the approved prior-run scope and bounded page cursor', async () => {
