@@ -197,3 +197,32 @@ def test_authenticated_catalog_optics_filters_scope_and_stale_generation(native_
         assert client.get(path, params=params, headers=headers).json()["items"] == []
         preferred.closed.set()
         assert client.get(path, params=params, headers=headers).status_code == 503
+
+
+@pytest.mark.parametrize("missing", ["ap", "ac"])
+def test_optical_reader_requires_both_latest_source_bindings(native_optics, missing):
+    from threading import Event
+
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.repositories.v2_persistent_fit_ap_optical import read_fit_ap_optical_current
+
+    site, prepare, _ = native_optics
+    approved = prepare(101)
+    assert optical.publish_native_fit_ap_optical(approved) == 1
+    request = approved.target.request
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    query = dict(fit_ap_id=request.fit_ap_id, address_id=request.address_id, after="", limit=10)
+    device_id = request.fit_ap_id if missing == "ap" else request.ac_id
+    assert len(read_fit_ap_optical_current(view, **query)[0]) == 1
+    with closing(site._open("static", writable=True)) as db, db:
+        db.execute(
+            "DELETE FROM source_device_bindings WHERE source_id=? AND generation_id=? AND device_id=?",
+            (request.target.source_id, request.target.generation_id, device_id),
+        )
+    static_path = site.directory / "static.sqlite3"
+    dynamic_path = site.directory / "dynamic.sqlite3"
+    static_before = static_path.read_bytes()
+    dynamic_before = dynamic_path.read_bytes()
+    assert read_fit_ap_optical_current(view, **query) == ([], None)
+    assert static_path.read_bytes() == static_before
+    assert dynamic_path.read_bytes() == dynamic_before
