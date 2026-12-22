@@ -212,7 +212,10 @@ class IntegerCatalog:
         """Find rows in the selected Static store before applying the page limit."""
         after_id, limit = _cursor(after_id), _limit(limit)
         if exact_device_id is not None and name_contains is None:
-            predicate, value = "device_id = ?", require_id(exact_device_id)
+            value = require_id(exact_device_id)
+            if after_id is not None and after_id >= value:
+                return IntegerCatalogPage(items=[], next_cursor=None, has_more=False)
+            predicate = "device_id = ?"
         elif exact_device_id is None and (
             isinstance(name_contains, str) and name_contains == name_contains.strip()
             and 1 <= len(name_contains) <= 100 and not any(ord(c) < 32 for c in name_contains)

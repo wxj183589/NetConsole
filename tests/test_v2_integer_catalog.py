@@ -79,6 +79,38 @@ def test_catalog_is_read_only_and_rejects_unbounded_or_nonpositive_cursors(isola
         reader.list_organizations(limit=True)
 
 
+def test_device_search_uses_literal_keyset_pages_and_skips_exact_tail_read(isolated):
+    site = foundation.initialize_integer_site(isolated, 9)
+    first = site.register_device("Switch % exact")
+    second = site.register_device("switch % 后续")
+    site.register_device("switch ordinary")
+
+    class CountingScope:
+        def __init__(self, wrapped):
+            self.wrapped = wrapped
+            self.opens = 0
+
+        def _open(self, store):
+            self.opens += 1
+            return self.wrapped._open(store)
+
+    scope = CountingScope(site)
+    reader = catalog.IntegerCatalog(scope)
+    page = reader.find_devices(name_contains="SWITCH %", limit=1)
+    assert [item.device_id for item in page.items] == [first]
+    assert page.next_cursor == first and page.has_more
+    next_page = reader.find_devices(name_contains="SWITCH %", after_id=first, limit=1)
+    assert [item.device_id for item in next_page.items] == [second]
+    assert not next_page.has_more
+
+    exact = reader.find_devices(exact_device_id=second, limit=1)
+    assert [item.device_id for item in exact.items] == [second]
+    opens = scope.opens
+    tail = reader.find_devices(exact_device_id=second, after_id=second, limit=1)
+    assert tail == catalog.IntegerCatalogPage([], None, False)
+    assert scope.opens == opens
+
+
 def test_device_detail_scopes_relations_and_pages_to_selected_integer_site(isolated):
     site_a = foundation.initialize_integer_site(isolated, 41)
     site_b = foundation.initialize_integer_site(isolated, 42)
