@@ -4,6 +4,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from dataclasses import dataclass
 from threading import Event
+from typing import Protocol
 
 from netconsole.application.rail_transit.v2_fit_ap_host_session import (
     _check_start, _close_owned, _open_direct,
@@ -14,6 +15,12 @@ from netconsole.application.rail_transit.v2_persistent_switch_lldp import (
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+
+
+class H3cSwitchSession(Protocol):
+    host: str
+
+    def send_command_timing(self, command: str, **kwargs) -> str: ...
 
 
 @dataclass(frozen=True, slots=True, repr=False)
