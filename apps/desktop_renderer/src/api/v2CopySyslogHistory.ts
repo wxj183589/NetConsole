@@ -1,7 +1,7 @@
 import { apiRequest } from './client'
 import { integerQuickPingIdText, validIntegerId, type IntegerWireId } from './v2IntegerCatalog'
 
-export interface CopySyslogSelection {
+export interface SyslogReplaySelection {
   siteId: string
   launchId: string
   kind: 'SYSLOG'
@@ -16,7 +16,7 @@ export interface CopySyslogCursor {
   raw_stream_id: IntegerWireId
   sequence: IntegerWireId
 }
-export interface CopySyslogFact extends CopySyslogCursor {
+export interface MappedSyslogFact extends CopySyslogCursor {
   run_id: IntegerWireId
   segment_id: IntegerWireId
   transport: 'TCP' | 'UDP'
@@ -43,24 +43,24 @@ export interface CopySyslogPage {
   received_before_ns: string
   evidence: 'MANIFEST_BOUND_COMMITTED_FACTS'
   coverage: 'MAPPED_COMMITTED_FACTS_ONLY'
-  items: CopySyslogFact[]
+  items: MappedSyslogFact[]
   has_more: boolean
   next_cursor: CopySyslogCursor | null
 }
 const MAX_NS = 9223372036854775807n
-function nanoseconds(value: unknown): bigint | null {
+export function syslogHistoryNs(value: unknown): bigint | null {
   if (typeof value !== 'string' || !/^(0|[1-9][0-9]{0,18})$/.test(value)) return null
   const number = BigInt(value)
   return number <= MAX_NS ? number : null
 }
-function dateNs(value: string): bigint {
+export function syslogHistoryDateNs(value: string): bigint {
   if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value) || !Number.isFinite(Date.parse(value)) || new Date(value).toISOString() !== value) throw new Error('副本 Syslog 时间范围无效')
   const ns = BigInt(Date.parse(value)) * 1_000_000n
   if (ns < 0n || ns > MAX_NS) throw new Error('副本 Syslog 时间范围无效')
   return ns
 }
 function cursorKey(cursor: CopySyslogCursor, from: bigint, before: bigint): bigint[] {
-  const ns = nanoseconds(cursor?.received_ns), session = integerQuickPingIdText(cursor?.session_id)
+  const ns = syslogHistoryNs(cursor?.received_ns), session = integerQuickPingIdText(cursor?.session_id)
   const stream = integerQuickPingIdText(cursor?.raw_stream_id), seq = integerQuickPingIdText(cursor?.sequence)
   if (ns === null || ns < from || ns >= before || !session || !stream || !seq) throw new Error('副本 Syslog 游标无效')
   return [ns, BigInt(session), BigInt(stream), BigInt(seq)]
@@ -70,10 +70,20 @@ function compare(a: bigint[], b: bigint[]) {
   return 0
 }
 
+/** Native storage row contract common to approved live and copied mapped Syslog facts. */
+export function assertMappedSyslogFact(row: MappedSyslogFact, selection: SyslogReplaySelection): void {
+  if (!row || integerQuickPingIdText(row.device_id) !== selection.deviceId || integerQuickPingIdText(row.address_id) !== selection.addressId
+      || row.mapping_state !== 'MAPPED' || !integerQuickPingIdText(row.run_id) || !integerQuickPingIdText(row.segment_id) || (row.transport !== 'TCP' && row.transport !== 'UDP')
+      || typeof row.source_ip !== 'string' || !row.source_ip.length || row.source_ip.length > 64 || /\s|[\x00-\x1f]/.test(row.source_ip)
+      || !Number.isInteger(row.source_port) || row.source_port < 1 || row.source_port > 65535 || (row.parse_state !== 'PARSED' && row.parse_state !== 'UNINTERPRETED')
+      || (row.priority !== null && (!Number.isInteger(row.priority) || row.priority < 0 || row.priority > 191))
+      || [row.format, row.message, row.reported_time_text, row.device_time_with_offset].some(value => value !== null && typeof value !== 'string')) throw new Error('Syslog 事实无效或映射不匹配')
+}
+
 /** Only for a separately opened stopped-copy scope. Stored mappings and received nanoseconds, not inferred role/Radio classification. */
-export async function getCopySyslogHistory(selection: CopySyslogSelection, options: { after?: CopySyslogCursor; limit?: number; signal?: AbortSignal } = {}): Promise<CopySyslogPage> {
+export async function getCopySyslogHistory(selection: SyslogReplaySelection, options: { after?: CopySyslogCursor; limit?: number; signal?: AbortSignal } = {}): Promise<CopySyslogPage> {
   const { after, limit = 32, signal } = options
-  const from = dateNs(selection.from), before = dateNs(selection.before)
+  const from = syslogHistoryDateNs(selection.from), before = syslogHistoryDateNs(selection.before)
   if (selection.kind !== 'SYSLOG' || ![selection.siteId, selection.deviceId, selection.addressId].every(validIntegerId)
     || !/^[0-9a-f]{32}$/.test(selection.launchId) || from >= before || before - from > 31n * 86_400_000_000_000n
     || !Number.isInteger(limit) || limit < 1 || limit > 64) throw new Error('副本 Syslog 查询范围无效')
@@ -90,12 +100,7 @@ export async function getCopySyslogHistory(selection: CopySyslogSelection, optio
     || page.received_from_ns !== String(from) || page.received_before_ns !== String(before) || page.evidence !== 'MANIFEST_BOUND_COMMITTED_FACTS' || page.coverage !== 'MAPPED_COMMITTED_FACTS_ONLY'
     || !Array.isArray(page.items) || page.items.length > limit || typeof page.has_more !== 'boolean') throw new Error('副本 Syslog 历史范围或证据不匹配')
   for (const row of page.items) {
-    if (!row || integerQuickPingIdText(row.device_id) !== selection.deviceId || integerQuickPingIdText(row.address_id) !== selection.addressId
-      || row.mapping_state !== 'MAPPED' || !integerQuickPingIdText(row.run_id) || !integerQuickPingIdText(row.segment_id) || (row.transport !== 'TCP' && row.transport !== 'UDP')
-      || typeof row.source_ip !== 'string' || !row.source_ip.length || row.source_ip.length > 64 || /\s|[\x00-\x1f]/.test(row.source_ip)
-      || !Number.isInteger(row.source_port) || row.source_port < 1 || row.source_port > 65535 || (row.parse_state !== 'PARSED' && row.parse_state !== 'UNINTERPRETED')
-      || (row.priority !== null && (!Number.isInteger(row.priority) || row.priority < 0 || row.priority > 191))
-      || [row.format, row.message, row.reported_time_text, row.device_time_with_offset].some(value => value !== null && typeof value !== 'string')) throw new Error('副本 Syslog 事实无效或映射不匹配')
+    assertMappedSyslogFact(row, selection)
     const current = cursorKey(row, from, before)
     if (previous && compare(previous, current) >= 0) throw new Error('副本 Syslog 历史顺序无效')
     previous = current
