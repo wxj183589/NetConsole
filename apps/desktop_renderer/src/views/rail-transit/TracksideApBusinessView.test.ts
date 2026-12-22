@@ -43,7 +43,7 @@ const api = vi.hoisted(() => ({
   updateTracksideWpsTarget: vi.fn(),
   tracksideApBusinessDownloadRequest: vi.fn(),
 }))
-const nativeApi = vi.hoisted(() => ({ getTracksideApBusinessPage: vi.fn(), getTracksideApInventorySummary: vi.fn(), listIntegerCatalogOrganizations: vi.fn(), getIntegerCatalogDevice: vi.fn(), getFitApOpticalPage: vi.fn() }))
+const nativeApi = vi.hoisted(() => ({ getTracksideApBusinessPage: vi.fn(), getTracksideApInventorySummary: vi.fn(), listIntegerCatalogOrganizations: vi.fn(), getIntegerCatalogDevice: vi.fn(), getFitApOpticalPage: vi.fn(), getSwitchLldpPage: vi.fn() }))
 const taskApi = vi.hoisted(() => ({
   acknowledgeAllTaskAlerts: vi.fn(),
   acknowledgeTask: vi.fn(),
@@ -85,6 +85,7 @@ const consoleMocks = vi.hoisted(() => ({
 
 vi.mock('../../api/tracksideApBusiness', () => api)
 vi.mock('../../api/v2TracksideAp', () => ({ getTracksideApBusinessPage: nativeApi.getTracksideApBusinessPage, getTracksideApInventorySummary: nativeApi.getTracksideApInventorySummary }))
+vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: nativeApi.getSwitchLldpPage }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: nativeApi.getFitApOpticalPage }))
 vi.mock('../../api/v2IntegerCatalog', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../api/v2IntegerCatalog')>(),
@@ -613,6 +614,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     nativeApi.listIntegerCatalogOrganizations.mockReset()
     nativeApi.getIntegerCatalogDevice.mockReset()
     nativeApi.getFitApOpticalPage.mockReset()
+    nativeApi.getSwitchLldpPage.mockReset()
     setSiteContextMode('legacy')
     clearSiteContext()
     siteApi.getActiveSite.mockReset()
@@ -721,6 +723,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
     const row: NativeRow = {
       fit_ap_id: '9007199254740995', ac_id: 3, planning_state: 'not_recorded',
+      switch_device_id: '9007199254740997', switch_address_id: '9007199254740998',
       association_state: 'reported_ip_match', ap_optical_state: 'observed',
       lldp_observed_at_ns: '100', ap_optical_observed_at_ns: '101',
       site: 'TEST station', device_name: 'TEST switch', switch_vendor: null, interface_name: 'GE1/0/1',
@@ -730,6 +733,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     const page = { site_id: scope.siteId, launch_id: scope.launchId, items: [row], next_cursor: null,
       facts_status: 'available', verified_zero_switch_observations: 1 } satisfies NativePage
     const afterRow: NativeRow = { ...row, association_state: 'not_observed', device_name: null, interface_name: null,
+      switch_device_id: null, switch_address_id: null,
       ap_mac: null, lldp_observed_at_ns: null, ap_rx_power: -2.5, ap_optical_observed_at_ns: '102', updated_at: '102' }
     const address = { address_id: '9007199254740996', role: 'PRIMARY', address: '192.0.2.11' }
     nativeApi.getTracksideApBusinessPage.mockResolvedValueOnce(page).mockResolvedValue({ ...page, items: [afterRow] })
@@ -756,6 +760,15 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(wrapper.text()).toContain('主管理 · 192.0.2.11')
     expect(wrapper.text()).toContain('已验证 LLDP 关联：TEST switch / GE1/0/1')
     expect(wrapper.text()).toContain('单任务采集')
+    nativeApi.getSwitchLldpPage.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId,
+      device_id: row.switch_device_id, address_id: row.switch_address_id, status: 'observed', observed_at_ns: '102',
+      next_cursor: null, items: [] })
+    await buttons(wrapper, '查看交换机 LLDP')[0].trigger('click')
+    await flushPromises()
+    expect(nativeApi.getSwitchLldpPage.mock.calls[0][0]).toEqual({ ...scope, deviceId: row.switch_device_id, addressId: row.switch_address_id })
+    expect(wrapper.text()).toContain('已验证本次观测为零邻居')
+    expect(wrapper.text()).toContain('当前邻居观测已变化')
+    expect(wrapper.text()).not.toContain(String(row.switch_device_id))
     const detailTable = () => wrapper.findAllComponents(NcDataTableStub).find((item) => item.props('tableId') === 'trackside-native-ap-optical')!
     expect(detailTable().props('data')).toEqual(optical.items)
     window.dispatchEvent(new Event('focus'))
@@ -764,6 +777,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(nativeApi.getFitApOpticalPage).toHaveBeenCalledTimes(2)
     expect(detailTable().props('data')).toEqual([{ ...optical.items[0], rx_dbm: -2.5 }])
     expect(wrapper.text()).toContain('没有可确认的当前 LLDP 关联')
+    expect(wrapper.text()).not.toContain('已验证本次观测为零邻居')
     expect(wrapper.text()).not.toContain(String(row.fit_ap_id))
     expect(api.startTracksideApUpdate).not.toHaveBeenCalled()
     expect(api.startTracksideApBusinessExport).not.toHaveBeenCalled()

@@ -37,6 +37,8 @@ import { getPlatformAdapter, getRuntimeConfig, onPlatformRuntimeStatusChanged } 
 import { activeSiteContext, siteContextMode, siteContextState } from '../../stores/siteContext'
 import { getIntegerCatalogDevice, listIntegerCatalogOrganizations } from '../../api/v2IntegerCatalog'
 import type { IntegerCatalogDeviceDetail, IntegerCatalogOrganization } from '../../api/v2IntegerCatalog'
+import { getSwitchLldpPage } from '../../api/v2SwitchLldp'
+import type { SwitchLldpPage } from '../../api/v2SwitchLldpScope'
 import { getFitApOpticalPage } from '../../api/v2FitApOptical'
 import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
 import { getTracksideApBusinessPage, getTracksideApInventorySummary } from '../../api/v2TracksideAp'
@@ -258,6 +260,11 @@ const nativeOpticalAddress = ref('')
 const nativeOpticalPage = ref<FitApOpticalPage>()
 const nativeOpticalLoading = ref(false)
 const nativeOpticalError = ref('')
+const nativeLldpPage = ref<SwitchLldpPage>()
+const nativeLldpLoading = ref(false)
+const nativeLldpError = ref('')
+const nativeLldpOpened = ref(false)
+let nativeLldpController: AbortController | undefined
 let nativeDetailController: AbortController | undefined
 let nativeOpticalController: AbortController | undefined
 const nativeOpticalAddresses = computed(() => (nativeDetail.value?.addresses.items || []).filter((address) =>
@@ -283,7 +290,50 @@ function invalidateNativeOptical(): void {
   nativeOpticalLoading.value = false
   nativeOpticalError.value = ''
 }
+function invalidateNativeLldp(): void {
+  nativeLldpController?.abort()
+  nativeLldpController = undefined
+  nativeLldpPage.value = undefined
+  nativeLldpLoading.value = false
+  nativeLldpError.value = ''
+}
+async function loadNativeLldp(cursor?: string): Promise<void> {
+  const scope = nativeScope.value
+  const row = nativeDetailRow.value
+  const key = nativeScopeKey.value
+  invalidateNativeLldp()
+  if (!scope || !nativeDetailVisible.value || row?.switch_device_id == null || row.switch_address_id == null) return
+  nativeLldpOpened.value = true
+  const current = nativeLldpController = new AbortController()
+  nativeLldpLoading.value = true
+  try {
+    const result = await getSwitchLldpPage({ ...scope, deviceId: row.switch_device_id, addressId: row.switch_address_id }, { cursor, signal: current.signal })
+    if (current.signal.aborted || nativeLldpController !== current || key !== nativeScopeKey.value) return
+    nativeLldpPage.value = result
+  } catch {
+    if (!current.signal.aborted && nativeLldpController === current && key === nativeScopeKey.value) {
+      nativeLldpError.value = '当前交换机 LLDP 不可读取，请刷新。'
+    }
+  } finally {
+    if (nativeLldpController === current) {
+      nativeLldpController = undefined
+      nativeLldpLoading.value = false
+    }
+  }
+}
+const nativeLldpColumns: NcTableColumn<SwitchLldpPage['items'][number]>[] = [
+  { key: 'local_interface', label: '本地接口' },
+  { key: 'neighbor_interface', label: '邻居接口' },
+  { key: 'neighbor_mac', label: '邻居 MAC' },
+  { key: 'neighbor_ip', label: '邻居 IP' },
+  { key: 'neighbor_sysname', label: '邻居名称' },
+]
+function nativeLldpRowKey(row: SwitchLldpPage['items'][number]): string {
+  return [row.local_interface, row.neighbor_interface, row.neighbor_mac, row.neighbor_ip, row.neighbor_sysname].join('|')
+}
 function closeNativeDetail(): void {
+  nativeLldpOpened.value = false
+  invalidateNativeLldp()
   nativeDetailController?.abort()
   nativeDetailController = undefined
   nativeDetailRow.value = undefined
@@ -431,8 +481,10 @@ async function loadNativeRows(cursors: (number | string | undefined)[] = [undefi
     nativeCursors.value = cursors
     if (nativeDetailRow.value) {
       const currentRow = result.items.find((item) => String(item.fit_ap_id) === String(nativeDetailRow.value?.fit_ap_id))
-      if (currentRow) nativeDetailRow.value = currentRow
-      else closeNativeDetail()
+      if (currentRow) {
+        nativeDetailRow.value = currentRow
+        if (nativeLldpOpened.value) void loadNativeLldp()
+      } else closeNativeDetail()
     }
   } catch {
     if (!current.signal.aborted && nativeRowsController === current && key === nativeScopeKey.value) {
@@ -1824,6 +1876,17 @@ onBeforeUnmount(() => {
         <p>站点：{{ nativeDetailRow.site || '未知' }} · {{ nativeDetailRow.planning_state === 'segment_recorded' ? '已登记区间资料' : '未登记区间资料' }}</p>
         <p v-if="nativeDetailRow.association_state === 'reported_ip_match'">已验证 LLDP 关联：{{ nativeDetailRow.device_name }} / {{ nativeDetailRow.interface_name }} · MAC {{ nativeDetailRow.ap_mac || '未知' }}</p>
         <p v-else>没有可确认的当前 LLDP 关联，不推断设备离线。</p>
+        <el-button v-if="nativeDetailRow.switch_address_id != null" :disabled="nativeLldpLoading" @click="loadNativeLldp()">查看交换机 LLDP</el-button>
+        <p v-else-if="nativeDetailRow.association_state === 'reported_ip_match'">有已验证关联，但未确认唯一观测地址，不能打开交换机邻居。</p>
+        <el-alert v-if="nativeLldpError" :title="nativeLldpError" type="warning" :closable="false" />
+        <template v-if="nativeLldpPage">
+          <p>交换机 LLDP · {{ nativeLldpPage.status === 'absent' ? '没有当前已验证记录' : nativeTime(nativeLldpPage.observed_at_ns) }}</p>
+          <p v-if="nativeLldpPage.observed_at_ns !== nativeDetailRow.lldp_observed_at_ns">当前邻居观测已变化，请刷新 AP 关联；不推断设备离线。</p>
+          <p v-if="nativeLldpPage.status === 'observed' && !nativeLldpPage.items.length">已验证本次观测为零邻居。</p>
+          <NcDataTable v-if="nativeLldpPage.status === 'observed'" table-id="trackside-native-switch-lldp" route-key="/rail-transit/trackside-ap-business" :data="nativeLldpPage.items" :columns="nativeLldpColumns" :row-key="nativeLldpRowKey" :show-column-settings="false" :height="240" empty-text="本页无邻居" />
+          <el-button @click="loadNativeLldp()">返回首页</el-button>
+          <el-button :disabled="nativeLldpPage.next_cursor === null" @click="nativeLldpPage.next_cursor !== null && loadNativeLldp(nativeLldpPage.next_cursor)">下一页</el-button>
+        </template>
         <el-alert v-if="nativeDetailError" :title="nativeDetailError" type="warning" :closable="false" />
         <p v-if="nativeDetailLoading">正在读取 AP 资料…</p>
         <template v-else-if="nativeDetail">

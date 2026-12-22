@@ -236,3 +236,22 @@ def test_station_identity_filters_distinguish_same_name_organizations(inventory)
         assert client.get(_PATH + "/summary", params=named, headers=headers).json()["inventory_count"] == 2
         assert client.get(_PATH, params=named | {"station_id": str(other_org)}, headers=headers).status_code == 400
         assert client.get(_PATH + "/summary", params=params | {"station_id": "01"}, headers=headers).status_code == 400
+
+
+def test_exact_switch_detail_identity_disambiguates_management_address_observation(inventory):
+    site, scope, ap, _, _, _, source, peer, _, _ = inventory
+    initial = read_trackside_ap_business(scope)["items"][0]
+    switch = initial["switch_device_id"]
+    assert initial["fit_ap_id"] == ap and switch is not None
+    original_address = initial["switch_address_id"]
+    assert original_address is not None
+    backup = site.register_management_address(switch, "BACKUP", "192.0.2.19")
+    generation = 1  # inventory enrolls the source once
+    data = json.dumps([peer], sort_keys=True, separators=(",", ":"))
+    _publish_verified_switch_lldp(scope, (switch, backup, source, generation, 100, "b"*64, data))
+    tied = read_trackside_ap_business(scope)["items"][0]
+    assert tied["association_state"] == "reported_ip_match" and tied["switch_device_id"] == switch
+    assert tied["switch_address_id"] is None
+    _publish_verified_switch_lldp(scope, (switch, backup, source, generation, 102, "c"*64, data))
+    newest = read_trackside_ap_business(scope)["items"][0]
+    assert newest["switch_address_id"] == backup and newest["lldp_observed_at_ns"] == "102"

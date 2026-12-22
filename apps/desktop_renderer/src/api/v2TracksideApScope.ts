@@ -13,6 +13,8 @@ export interface TracksideApFilters { apName?: string; station?: string; station
 export interface TracksideApBusinessRow {
   fit_ap_id: IntegerWireId
   ac_id: IntegerWireId | null
+  switch_device_id?: IntegerWireId | null
+  switch_address_id?: IntegerWireId | null
   planning_state: 'segment_recorded' | 'not_recorded'
   association_state: 'reported_ip_match' | 'ambiguous' | 'not_observed' | 'unavailable'
   ap_optical_state: 'observed' | 'rx_unavailable' | 'ambiguous' | 'not_observed' | 'unavailable'
@@ -105,6 +107,12 @@ export function assertTracksideApPage(
     if (!row) throw new Error('轨旁 AP 记录无效')
     const current = BigInt(tracksideApId(row.fit_ap_id))
     if (row.ac_id !== null) tracksideApId(row.ac_id)
+    if (row.switch_device_id != null) tracksideApId(row.switch_device_id)
+    if (row.switch_address_id != null) tracksideApId(row.switch_address_id)
+    if ((row.switch_address_id != null && row.switch_device_id == null)
+      || (row.switch_device_id != null && row.association_state !== 'reported_ip_match')) {
+      throw new Error('轨旁 AP 交换机关联身份无效')
+    }
     if (
       current <= last || typeof row.ap_name !== 'string' || !row.ap_name
       || !['segment_recorded', 'not_recorded'].includes(row.planning_state)
