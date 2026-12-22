@@ -466,6 +466,50 @@ def test_local_process_adapter_retries_windows_job_close_after_release_failure(t
     _wait_until(lambda: not adapter.is_running(job_id))
 
     assert kernel32.close_calls == [101, 101]
+    assert service.get_task(job_id).status is TaskState.COMPLETED
+
+
+def test_local_process_adapter_unconfirmed_windows_job_close_fails_once_and_releases_budget(
+    tmp_path: Path,
+) -> None:
+    paths, service = _service(tmp_path)
+    first_job_id = "local-process-tree-close-failed"
+    second_job_id = "local-process-tree-close-after-failed"
+    first = _FakeProcess(
+        stdout=io.BytesIO(encode_event(finished_event(first_job_id, {"ok": True})).encode("utf-8"))
+    )
+    second = _FakeProcess(
+        stdout=io.BytesIO(encode_event(finished_event(second_job_id, {"ok": True})).encode("utf-8"))
+    )
+    kernel32 = _FakeKernel32(close_results=(False, False))
+    process_tree = _WindowsJobObject.bind(202, kernel32)
+    process_trees = iter((process_tree, None))
+    completions: list[LocalProcessCompletion] = []
+    budget = ProcessBudget(limit=1)
+    adapter = LocalProcessAdapter(
+        service,
+        popen_factory=_PopenFactory(first, second),
+        process_tree_factory=lambda _process: next(process_trees),
+        process_budget=budget,
+    )
+
+    adapter.start_job(_job(paths, first_job_id), on_complete=completions.append)
+    _wait_until(lambda: not adapter.is_running(first_job_id))
+
+    failed = service.get_task(first_job_id)
+    assert failed is not None
+    assert failed.status is TaskState.FAILED
+    assert "Worker 进程树关闭未确认" in failed.error_message
+    assert kernel32.close_calls == [101, 101]
+    assert budget.snapshot().active == 0
+    assert len(completions) == 1
+    assert completions[0].payload is not None
+    assert completions[0].payload["type"] == "error"
+
+    adapter.start_job(_job(paths, second_job_id))
+    _wait_until(lambda: not adapter.is_running(second_job_id))
+    assert service.get_task(second_job_id).status is TaskState.COMPLETED
+    assert budget.snapshot().active == 0
 
 
 def test_windows_job_object_assignment_failure_closes_handle() -> None:

@@ -101,6 +101,8 @@ class _WindowsJobObject:
 
 ProcessTreeGuard = _WindowsJobObject
 ProcessTreeFactory = Callable[[subprocess.Popen[bytes]], ProcessTreeGuard | None]
+# shortcut: two close attempts, replace with an OS-backed recovery policy when handle failures need more retries.
+_MAX_PROCESS_TREE_CLOSE_ATTEMPTS = 2
 
 
 @dataclass(frozen=True)
@@ -221,6 +223,7 @@ class _RunningLocalProcess:
     finalized: bool = False
     terminalizing: bool = False
     process_tree_closed: bool = False
+    process_tree_close_attempts: int = 0
     budget_release_scheduled: bool = False
     budget_release_lock: threading.Lock = field(default_factory=threading.Lock)
     forced: bool = False
@@ -586,16 +589,27 @@ class LocalProcessAdapter:
                 self.task_service.feed_stderr(state.job_id, str(exc).encode("utf-8", errors="strict"))
         # Worker 被终止时，其子进程可能仍持有 stdout/stderr 管道。先关闭 Job
         # Object 回收整棵进程树，避免下面的 pipe join 永久等待。
-        self._close_process_tree(state)
+        process_tree_closed = self._close_process_tree(state)
+        if not process_tree_closed:
+            process_tree_closed = self._close_process_tree(state)
+        if not process_tree_closed:
+            # 管道可能仍被未收口的子进程持有，不能让终态线程无限等待。
+            self._close_process_pipes(state)
         for thread in (state.stdout_thread, state.stderr_thread):
             if thread is not None and thread is not threading.current_thread():
-                thread.join()
+                thread.join(None if process_tree_closed else self._terminate_timeout_seconds)
         if not self._claim_finalization(state):
             return
         payload: dict[str, object] | None = None
         try:
             with self._service_lock:
-                payload = self.task_service.complete(state.job_id, exit_code)
+                if process_tree_closed:
+                    payload = self.task_service.complete(state.job_id, exit_code)
+                else:
+                    payload = self.task_service.fail_start(
+                        state.job_id,
+                        "Worker 进程树关闭未确认",
+                    )
         except Exception as exc:
             app_logger.log_error("LOCAL_WORKER_COMPLETE_FAILED", f"job_id={state.job_id} error={exc}")
         finally:
@@ -721,7 +735,8 @@ class LocalProcessAdapter:
             self._remove_state(state)
 
     def _remove_state(self, state: _RunningLocalProcess) -> None:
-        self._close_process_tree(state)
+        if not self._close_process_tree(state):
+            self._close_process_tree(state)
         with self._state_lock:
             if self._states.get(state.job_id) is state:
                 self._states.pop(state.job_id, None)
@@ -775,20 +790,25 @@ class LocalProcessAdapter:
             return None
 
     @staticmethod
-    def _close_process_tree(state: _RunningLocalProcess) -> None:
+    def _close_process_tree(state: _RunningLocalProcess) -> bool:
         with state.process_tree_lock:
             if state.process_tree_closed:
-                return
+                return True
             process_tree = state.process_tree
             if process_tree is None:
                 state.process_tree_closed = True
-                return
+                return True
+            if state.process_tree_close_attempts >= _MAX_PROCESS_TREE_CLOSE_ATTEMPTS:
+                return False
+            state.process_tree_close_attempts += 1
             try:
                 process_tree.close()
             except Exception as exc:
                 app_logger.log_error("LOCAL_WORKER_PROCESS_TREE_CLOSE_FAILED", f"job_id={state.job_id} error={exc}")
+                return False
             else:
                 state.process_tree_closed = True
+                return True
 
     @staticmethod
     def _notify_completion(
