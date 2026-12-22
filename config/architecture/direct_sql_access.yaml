@@ -1,4 +1,5 @@
 [
+  {"path": "src/netconsole/repositories/v2_persistent_switch_lldp.py", "classification": "REPOSITORY_REQUIRED", "owner": "storage", "reason": "Writes and verifies positive scoped switch LLDP current facts under pinned native Dynamic."},
   {"path": "src/netconsole/repositories/v2_persistent_fit_ap_optical.py", "classification": "REPOSITORY_REQUIRED", "owner": "storage", "reason": "Transaction and readback for bounded positive Raw-verified FIT-AP observations under pinned Dynamic identity."},
   {"path": "src/netconsole/repositories/v2_persistent_syslog_facts.py", "classification": "REPOSITORY_REQUIRED", "owner": "storage", "reason": "One bounded Raw-verified closed Syslog segment in the exact pinned History store and approved Static mapping; no schema creation or listener access."},
   {"path": "tests/test_v2_product_quick_ping_history_reopen.py", "classification": "TEST_ONLY", "owner": "test", "reason": "Mutates only a pytest-owned synthetic committed History row to verify that prior-run pagination rejects tampering outside the requested page."},

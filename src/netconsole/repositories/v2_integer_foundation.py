@@ -136,6 +136,19 @@ _FIT_AP_OPTICAL_DDL = """CREATE TABLE fit_ap_optical_current (
 ) STRICT"""
 
 
+_SWITCH_LLDP_CURRENT_DDL = """CREATE TABLE switch_lldp_current (
+    observation_id INTEGER PRIMARY KEY CHECK(observation_id > 0),
+    device_id INTEGER NOT NULL CHECK(device_id > 0),
+    address_id INTEGER NOT NULL CHECK(address_id > 0),
+    source_id INTEGER NOT NULL CHECK(source_id > 0),
+    generation_id INTEGER NOT NULL CHECK(generation_id > 0),
+    observed_at_ns INTEGER NOT NULL CHECK(observed_at_ns > 0),
+    evidence TEXT NOT NULL CHECK(length(evidence) = 64),
+    neighbors_json TEXT NOT NULL CHECK(length(neighbors_json) BETWEEN 3 AND 1048576),
+    UNIQUE(device_id, address_id)
+) STRICT"""
+
+
 _STORES = {
     "static": """
         CREATE TABLE organizations (
@@ -784,6 +797,7 @@ def _build_integer_site(
             connection.execute("INSERT INTO site_meta VALUES (?, ?, ?)", (site_id, domain, _SCHEMA_VERSION))
             if domain == "dynamic":
                 connection.execute(_FIT_AP_OPTICAL_DDL)
+                connection.execute(_SWITCH_LLDP_CURRENT_DDL)
             if include_formal_quick_ping and domain in _FORMAL_QUICK_PING_SCHEMA:
                 connection.execute(_FORMAL_QUICK_PING_SCHEMA[domain][1])
             if include_formal_syslog and domain in _FORMAL_SYSLOG_SCHEMA:
