@@ -1,19 +1,23 @@
 """Publish verified pre-provisioned FIT-AP Raw into a separately approved Dynamic."""
 
+from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import asdict, dataclass
 from hashlib import sha256
 import json
 from math import isfinite
+from time import time_ns
+from threading import Event
 import re
 
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import _reserve_persistent_v2_collector
 from netconsole.application.rail_transit.v2_persistent_fit_ap import (
-    FitApOpticalCapture, TrustedFitApTargetApproval, _MAX_OPTICAL_BYTES, _fit_ap_optical_rows,
+    ApprovedH3cFitApOpticalCollector, FitApOpticalCapture, TrustedFitApTargetApproval, _MAX_OPTICAL_BYTES, _fit_ap_optical_rows,
 )
-from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object, _publish_approved_empty_pair
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
+from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample, decide_pressure
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
 from netconsole.repositories.v2_persistent_fit_ap_optical import _publish_verified_fit_ap_optical
@@ -24,7 +28,7 @@ _RECEIPT_LIMIT = 4096
 
 
 @dataclass(frozen=True, slots=True)
-class ApprovedFitApOpticalProjection:
+class ApprovedFitApOpticalSlot:
     """Independent host approval of exact capture and already-existing native files."""
 
     target: TrustedFitApTargetApproval
@@ -33,7 +37,6 @@ class ApprovedFitApOpticalProjection:
     raw_directory_id: str
     raw_file_id: str
     receipt_file_id: str
-    receipt_sha256: str
 
     def __post_init__(self) -> None:
         ids = (self.dynamic_file_id, self.raw_directory_id, self.raw_file_id, self.receipt_file_id)
@@ -42,9 +45,82 @@ class ApprovedFitApOpticalProjection:
             or type(self.capture) is not FitApOpticalCapture or self.capture.target != self.target.request
             or any(type(i) is not str or re.fullmatch("[0-9a-f]{32}", i) is None for i in ids)
             or len(set(ids)) != len(ids) or self.target.reservation.guard_file_id in ids
-            or type(self.receipt_sha256) is not str or re.fullmatch("[0-9a-f]{64}", self.receipt_sha256) is None
         ):
-            raise ValueError("FIT-AP optical projection requires independently approved scope and files")
+            raise ValueError("FIT-AP optical slot requires independently approved scope and files")
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovedFitApOpticalProjection(ApprovedFitApOpticalSlot):
+    """The native slot approval plus exact committed receipt digest."""
+
+    receipt_sha256: str
+
+    def __post_init__(self) -> None:
+        ApprovedFitApOpticalSlot.__post_init__(self)
+        if type(self.receipt_sha256) is not str or re.fullmatch("[0-9a-f]{64}", self.receipt_sha256) is None:
+            raise ValueError("FIT-AP optical projection requires an exact receipt digest")
+
+
+def _pin_fit_ap_optical_folder(root, site, approval, held):
+    layer = site.directory / "raw"
+    domain = layer / "fit_ap_optical"
+    folder = domain / f"session-{approval.capture.session_id}"
+    _pin_raw_object(root, layer, held, directory=True)
+    _pin_raw_object(root, domain, held, directory=True)
+    _, folder_id = _pin_raw_object(root, folder, held, directory=True)
+    if folder_id != approval.raw_directory_id:
+        raise ValueError("FIT-AP optical native Raw directory differs from approval")
+    return folder
+
+
+def capture_native_fit_ap_optical(
+    approval: ApprovedFitApOpticalSlot, *, collect: ApprovedH3cFitApOpticalCollector,
+    budget: ResourceBudget, sample: Callable[[], ResourceSample], stop: Event,
+) -> ApprovedFitApOpticalProjection:
+    """Capture to exactly one established NTFS pair; return a projection witness."""
+    if (
+        runtime_mode() is not RuntimeMode.DESKTOP or type(approval) is not ApprovedFitApOpticalSlot
+        or type(collect) is not ApprovedH3cFitApOpticalCollector or collect.approval != approval.target
+    ):
+        raise PermissionError("FIT-AP optical capture requires independently approved Desktop ports")
+    if type(budget) is not ResourceBudget or type(stop) is not Event or not callable(sample):
+        raise ValueError("FIT-AP optical capture requires typed resource evidence and stop signal")
+    if stop.is_set():
+        raise InterruptedError("FIT-AP optical cancelled before capture")
+    enrollment = approval.target.reservation.enrollment
+    with (
+        _reserve_persistent_v2_collector(approval.target.reservation) as site,
+        pin_persistent_windows_root(enrollment.root) as root,
+        ExitStack() as held,
+    ):
+        address = _read_current_fit_ap_address(site, approval.capture.target)
+        if address != approval.target.approved_address or (
+            root.volume_id, root.file_id
+        ) != (enrollment.approved_root_volume_id, enrollment.approved_root_file_id):
+            raise PermissionError("FIT-AP optical native root or current target differs from approval")
+        folder = _pin_fit_ap_optical_folder(root, site, approval, held)
+
+        def publish(payload, receipt):
+            _publish_approved_empty_pair(
+                root, folder, sequence=approval.capture.sequence, raw_file_id=approval.raw_file_id,
+                receipt_file_id=approval.receipt_file_id, payload=payload, receipt=receipt,
+                payload_limit=_MAX_OPTICAL_BYTES, receipt_limit=_RECEIPT_LIMIT,
+            )
+
+        publish(None, None)
+        if stop.is_set():
+            raise InterruptedError("FIT-AP optical cancelled before capture")
+        if not decide_pressure(sample(), budget).may_start_capture:
+            raise RuntimeError("FIT-AP optical capture held by resource budget")
+        if stop.is_set():
+            raise InterruptedError("FIT-AP optical cancelled before capture")
+        payload = collect(address)
+        receipt = _fit_ap_optical_receipt(approval.capture, address, payload, time_ns())
+        publish(payload, receipt)
+        return ApprovedFitApOpticalProjection(
+            approval.target, approval.capture, approval.dynamic_file_id, approval.raw_directory_id,
+            approval.raw_file_id, approval.receipt_file_id, sha256(receipt).hexdigest(),
+        )
 
 
 def _fit_ap_optical_receipt(
@@ -75,15 +151,10 @@ def publish_native_fit_ap_optical(approval: ApprovedFitApOpticalProjection) -> i
         ) != (enrollment.approved_root_volume_id, enrollment.approved_root_file_id):
             raise PermissionError("FIT-AP optical native root or current target differs from approval")
 
-        layer = site.directory / "raw"
-        domain = layer / "fit_ap_optical"
-        folder = domain / f"session-{capture.session_id}"
-        _pin_raw_object(root, layer, held, directory=True)
-        _pin_raw_object(root, domain, held, directory=True)
-        _, folder_id = _pin_raw_object(root, folder, held, directory=True)
+        folder = _pin_fit_ap_optical_folder(root, site, approval, held)
         raw, raw_id = _pin_raw_object(root, folder / f"{capture.sequence}.raw", held)
         index, index_id = _pin_raw_object(root, folder / f"{capture.sequence}.receipt", held)
-        if (folder_id, raw_id, index_id) != (approval.raw_directory_id, approval.raw_file_id, approval.receipt_file_id):
+        if (raw_id, index_id) != (approval.raw_file_id, approval.receipt_file_id):
             raise ValueError("FIT-AP optical native Raw identities differ from approval")
         payload = root.api.read_snapshot(raw, root.api.snapshot_length(raw, _MAX_OPTICAL_BYTES))
         receipt = root.api.read_snapshot(index, root.api.snapshot_length(index, _RECEIPT_LIMIT))

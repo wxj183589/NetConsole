@@ -40,7 +40,8 @@ def native_optics(enrolled_fit_ap, monkeypatch):
 
         def snapshot_length(self, path, limit):
             size = path.stat().st_size
-            assert size <= limit
+            if size > limit:
+                raise ValueError("native snapshot exceeds bound")
             return size
 
         def read_snapshot(self, path, size):
@@ -104,3 +105,53 @@ def test_tampered_raw_wrong_file_and_missing_schema_rejected(native_optics):
         assert not db.execute(
             "SELECT 1 FROM sqlite_schema WHERE name='fit_ap_optical_current'",
         ).fetchone()
+
+
+def test_native_capture_returns_internal_witness_and_refuses_occupied_slot(native_optics, monkeypatch):
+    from threading import Event
+
+    from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+
+    site, prepare, raw = native_optics
+    old = prepare(100)
+    payload = raw.read_bytes()
+    raw.write_bytes(b"")
+    raw.with_suffix(".receipt").write_bytes(b"")
+    slot = optical.ApprovedFitApOpticalSlot(
+        old.target, old.capture, old.dynamic_file_id, old.raw_directory_id, old.raw_file_id, old.receipt_file_id,
+    )
+    original = optical._publish_approved_empty_pair
+    monkeypatch.setattr(optical, "_publish_approved_empty_pair", lambda *args, **kw: original(
+        *args, **kw, write_and_flush=lambda path, data: path.write_bytes(data),
+    ))
+    monkeypatch.setattr(optical, "time_ns", lambda: 101)
+    stop = Event()
+    calls = []
+
+    class Session:
+        host = old.target.approved_address
+
+        def send_command_timing(self, *_args, **_kwargs):
+            calls.append("capture")
+            stop.set()
+            return payload.decode("utf-8")
+
+    collector = fit_ap.ApprovedH3cFitApOpticalCollector(old.target, Session())
+    budget = ResourceBudget()
+
+    def capture():
+        return optical.capture_native_fit_ap_optical(
+            slot, collect=collector, stop=stop, budget=budget,
+            sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
+        )
+
+    result = capture()
+    assert stop.is_set() and raw.read_bytes() == payload
+    assert result.receipt_sha256 == sha256(raw.with_suffix(".receipt").read_bytes()).hexdigest()
+    with closing(site._open("dynamic")) as db:
+        assert db.execute("SELECT count(*) FROM fit_ap_optical_current").fetchone() == (0,)
+    stop.clear()
+    with pytest.raises(ValueError):
+        capture()
+    assert calls == ["capture"]
+    assert optical.publish_native_fit_ap_optical(result) == 1
