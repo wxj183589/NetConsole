@@ -5,6 +5,7 @@ import { getRuntimeConfig, getPlatformRuntimeStatus, getPlatformAdapter } from '
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getIntegerCatalogDevice, listIntegerCatalogDevices, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerWireId } from '../../api/v2IntegerCatalog'
 import { getIntegerSyslogHistory, getIntegerSyslogHistoryScope, type IntegerSyslogHistoryFact } from '../../api/v2IntegerSyslog'
+import { getV2CollectionHistory, getV2CollectionHistoryRaw, type V2CollectionHistoryItem } from '../../api/v2CollectionHistory'
 import { approvedWmeshScope, isWireId, isWmeshLinkQuery, nativeWmeshEvidenceCsv, nativeWmeshMac, selectNativeWmeshHistory, validWmeshWindow, wmeshReceivedTime, wmeshReceivedUtc, type NativeWmeshBinding, type NativeWmeshEventType, type NativeWmeshMacField } from './nativeWmeshHistory'
 import V2SyslogRadioEventCell from '../devices/V2SyslogRadioEventCell.vue'
 
@@ -43,6 +44,10 @@ const nativeDevice = ref('')
 const nativeAddresses = ref<IntegerCatalogDeviceDetail['addresses']['items']>([])
 const nativeAddress = ref('')
 const nativeRows = ref<IntegerSyslogHistoryFact[] | null>(null)
+const nativeMrMeshHistory = ref<V2CollectionHistoryItem[] | null>(null)
+const nativeMrMeshHistoryError = ref('')
+const nativeMrMeshHistoryLoading = ref(false)
+const nativeMrMeshRaw = ref<{ taskId: string; text: string } | null>(null)
 const eventType = ref<NativeWmeshEventType>('MESH_ACTIVELINK_SWITCH')
 const nativeKeyword = ref('')
 const nativeMac = ref('')
@@ -69,6 +74,7 @@ const nativeSelection = computed(() => {
 })
 function resetNativeHistory() {
   nativeHistoryRequest?.abort(); nativeRows.value = null; nativeError.value = ''; copyStatus.value = ''; loading.value = false
+  nativeMrMeshHistory.value = null; nativeMrMeshHistoryError.value = ''; nativeMrMeshHistoryLoading.value = false; nativeMrMeshRaw.value = null
 }
 function currentBinding(key: NativeWmeshBinding) {
   const runtime = getRuntimeConfig().integerPersistentReadOnly
@@ -134,6 +140,55 @@ async function readNativeSwitches() {
   } catch (cause) {
     if (!signal.aborted && currentBinding(key)) nativeError.value = cause instanceof Error ? cause.message : 'WMESH 历史不可读。'
   } finally { if (!signal.aborted && currentBinding(key)) loading.value = false }
+}
+function validMrMeshHistory(page: unknown, key: NativeWmeshBinding, selection: NonNullable<typeof nativeSelection.value>): V2CollectionHistoryItem[] {
+  if (!page || typeof page !== 'object') throw new Error('MR Mesh-Link History 响应无效。')
+  const value = page as Record<string, unknown>
+  const items = value.items
+  if (!isWireId(value.site_id) || String(value.site_id) !== key.siteId || value.launch_id !== key.launchId || value.operation !== 'MR_MESH_LINK'
+    || !isWireId(value.device_id) || String(value.device_id) !== selection.deviceId
+    || !isWireId(value.address_id) || String(value.address_id) !== selection.addressId
+    || value.evidence !== 'COMMITTED_RAW_AND_CURRENT_INDEX' || !Array.isArray(items) || items.length > 100) {
+    throw new Error('MR Mesh-Link History 作用域或证据不一致，未显示结果。')
+  }
+  return items.map((item) => {
+    if (!item || typeof item !== 'object') throw new Error('MR Mesh-Link History 记录无效。')
+    const row = item as Record<string, unknown>
+    if (row.operation !== 'MR_MESH_LINK' || !isWireId(row.site_id) || String(row.site_id) !== key.siteId
+      || !isWireId(row.device_id) || String(row.device_id) !== selection.deviceId
+      || !isWireId(row.address_id) || String(row.address_id) !== selection.addressId
+      || typeof row.task_id !== 'string' || typeof row.session_id !== 'string'
+      || typeof row.observed_at_ns !== 'string' || !['OBSERVED', 'RAW_ONLY', 'FAILED', 'CANCELLED', 'DRAIN_UNCONFIRMED'].includes(String(row.outcome))) {
+      throw new Error('MR Mesh-Link History 记录作用域或状态无效。')
+    }
+    return row as unknown as V2CollectionHistoryItem
+  })
+}
+async function readNativeMrMeshHistory() {
+  const key = props.nativeScope; const selection = nativeSelection.value
+  if (!key || !selection || nativeMrMeshHistoryLoading.value || !currentBinding(key)) return
+  nativeMrMeshHistoryLoading.value = true; nativeMrMeshHistoryError.value = ''; nativeMrMeshRaw.value = null
+  const signal = (nativeHistoryRequest = new AbortController()).signal
+  try {
+    const page = await getV2CollectionHistory({ siteId: key.siteId, launchId: key.launchId, operation: 'MR_MESH_LINK', deviceId: selection.deviceId, addressId: selection.addressId }, { limit: 100, signal })
+    if (signal.aborted || !currentBinding(key) || nativeSelection.value !== selection) return
+    nativeMrMeshHistory.value = validMrMeshHistory(page, key, selection)
+  } catch (cause) {
+    if (!signal.aborted && currentBinding(key)) nativeMrMeshHistoryError.value = cause instanceof Error ? cause.message : 'MR Mesh-Link History 不可读。'
+  } finally {
+    if (!signal.aborted && currentBinding(key)) nativeMrMeshHistoryLoading.value = false
+  }
+}
+async function readNativeMrMeshRaw(row: V2CollectionHistoryItem) {
+  const key = props.nativeScope; const selection = nativeSelection.value
+  if (!key || !selection || !nativeMrMeshHistory.value?.includes(row) || !currentBinding(key)) return
+  try {
+    const payload = await getV2CollectionHistoryRaw({ siteId: key.siteId, launchId: key.launchId }, row.task_id)
+    if (!currentBinding(key) || nativeSelection.value !== selection || !nativeMrMeshHistory.value?.includes(row)) return
+    nativeMrMeshRaw.value = { taskId: row.task_id, text: new TextDecoder().decode(payload) }
+  } catch (cause) {
+    if (currentBinding(key)) nativeMrMeshHistoryError.value = cause instanceof Error ? cause.message : 'MR Mesh-Link Raw 证据不可读。'
+  }
 }
 async function copyNativeEvidence(row?: IntegerSyslogHistoryFact) {
   const key = props.nativeScope; const selection = nativeSelection.value; const rows = nativeRows.value
@@ -226,7 +281,8 @@ async function readSwitches() {
           <el-input v-model="nativeMac" :maxlength="17" clearable aria-label="完整链路 MAC" placeholder="完整 MAC（可选）" @keydown.enter.prevent="readNativeSwitches" />
         </template>
         <el-input v-model="nativeKeyword" clearable :maxlength="256" aria-label="日志内容搜索" placeholder="日志关键字（可选）" @keydown.enter.prevent="readNativeSwitches" />
-        <button type="button" :disabled="!nativeSelection || loading || nativeCatalogLoading" @click="readNativeSwitches">读取可视窗口的 {{ eventType === 'MR_LOG' || eventType === 'IFNET_PHY_UPDOWN' ? eventLabels[eventType] : 'WMESH ' + eventLabels[eventType] }}</button>
+        <button type="button" data-testid="native-wmesh-read" :disabled="!nativeSelection || loading || nativeCatalogLoading" @click="readNativeSwitches">读取可视窗口的 {{ eventType === 'MR_LOG' || eventType === 'IFNET_PHY_UPDOWN' ? eventLabels[eventType] : 'WMESH ' + eventLabels[eventType] }}</button>
+        <button type="button" data-testid="native-mr-mesh-history" :disabled="!nativeSelection || nativeMrMeshHistoryLoading || nativeCatalogLoading" @click="readNativeMrMeshHistory">读取 V2 MR Mesh-Link 历史</button>
       </div>
       <p v-else>当前局点尚未就绪，未读取数据。</p>
       <p v-if="nativeScope && macQueryEnabled && !nativeMacValid" role="alert">请输入完整 MAC，例如 0200-0000-0001 或 02:00:00:00:00:01；不按名称、前缀或工程位置推断。</p>
@@ -249,6 +305,21 @@ async function readSwitches() {
           <el-button data-testid="native-wmesh-copy-row" @click="copyNativeEvidence(row)">复制此条日志（CSV）</el-button>
         </details>
       </template>
+      <section class="mr-mesh-history" aria-label="V2 MR Mesh-Link 历史">
+        <h4>V2 MR Mesh-Link 历史索引</h4>
+        <p>读取当前 MR 管理地址的统一 History 索引；它保留 MR Mesh-Link 事实语义，不转换为 WMESH 事件。</p>
+        <p v-if="nativeMrMeshHistoryLoading" role="status">正在读取 MR Mesh-Link History…</p>
+        <p v-else-if="nativeMrMeshHistoryError" role="alert">{{ nativeMrMeshHistoryError }}</p>
+        <template v-else-if="nativeMrMeshHistory">
+          <p v-if="!nativeMrMeshHistory.length">当前地址没有已登记的 MR Mesh-Link History。</p>
+          <details v-for="row in nativeMrMeshHistory" :key="row.task_id">
+            <summary>任务 {{ row.task_id }} · {{ row.outcome }} · {{ row.observed_at_ns }}</summary>
+            <p>会话 {{ row.session_id }} · Facts {{ row.fact_count ?? '未生成' }} · Raw SHA-256 {{ row.raw_receipt_sha256 || '未登记' }}</p>
+            <button type="button" data-testid="native-mr-mesh-raw" :disabled="nativeMrMeshRaw?.taskId === row.task_id" @click="readNativeMrMeshRaw(row)">读取该任务 Raw</button>
+            <pre v-if="nativeMrMeshRaw?.taskId === row.task_id" class="raw-output">{{ nativeMrMeshRaw.text }}</pre>
+          </details>
+        </template>
+      </section>
     </template>
     <template v-else>
     <p>只读原 WMESH 明确报告的切换记录，按接收时间筛选；缺少明确接收时区的记录不定位。不用快照变化推断切换，不推断行车方向、连接时长或丢包因果。</p>

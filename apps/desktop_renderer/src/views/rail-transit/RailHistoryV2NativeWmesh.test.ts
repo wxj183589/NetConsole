@@ -61,7 +61,7 @@ it('uses the selected backup management address and reads an approved native Sys
     await flushPromises()
     const vm = wrapper.vm as unknown as { nativeDevice: string; nativeAddress: string; eventType: string; nativeKeyword: string; nativeMac: string; nativeMacField: string; readNativeSwitches: () => Promise<void>; copyNativeEvidence: () => Promise<void> }
     vm.nativeDevice = '21'; await flushPromises(); vm.nativeAddress = '23'; await flushPromises()
-    await wrapper.get('button[type="button"]').trigger('click'); await flushPromises()
+    await wrapper.get('[data-testid="native-wmesh-read"]').trigger('click'); await flushPromises()
     expect(wrapper.findAll('details')).toHaveLength(1)
     expect(wrapper.get('details').text()).toContain('备用管理地址 192.0.2.2')
     expect(wrapper.get('details').text()).toContain('Dec 21 22:30:01')
@@ -75,7 +75,7 @@ it('uses the selected backup management address and reads an approved native Sys
     vm.eventType = 'MR_LOG'; vm.nativeKeyword = 'reboot'
     await flushPromises()
     expect(wrapper.find('details').exists()).toBe(false)
-    await wrapper.get('button[type="button"]').trigger('click'); await flushPromises()
+    await wrapper.get('[data-testid="native-wmesh-read"]').trigger('click'); await flushPromises()
     expect(wrapper.findAll('details')).toHaveLength(2)
     expect(wrapper.get('details').text()).toContain('MR reboot message')
     expect(wrapper.get('details').text()).toContain('UNSUPPORTED')
@@ -94,7 +94,7 @@ it('uses the selected backup management address and reads an approved native Sys
     vm.eventType = 'IFNET_PHY_UPDOWN'; vm.nativeKeyword = ''
     await flushPromises()
     expect(wrapper.find('details').exists()).toBe(false)
-    await wrapper.get('button[type="button"]').trigger('click'); await flushPromises()
+    await wrapper.get('[data-testid="native-wmesh-read"]').trigger('click'); await flushPromises()
     expect(wrapper.findAll('details')).toHaveLength(1)
     expect(wrapper.get('details').text()).toContain('Physical state on WLAN-Radio1/0/1 changed to down')
     expect(wrapper.text()).toContain('MR 接口物理状态证据')
@@ -102,14 +102,14 @@ it('uses the selected backup management address and reads an approved native Sys
     vm.eventType = 'WMESH_ALL'; vm.nativeMac = '02:00:00:00:00:01'; vm.nativeMacField = 'PEER'
     await flushPromises()
     expect(wrapper.find('details').exists()).toBe(false)
-    await wrapper.get('button[type="button"]').trigger('click'); await flushPromises()
+    await wrapper.get('[data-testid="native-wmesh-read"]').trigger('click'); await flushPromises()
     const combined = wrapper.findAll('details')
     expect(combined).toHaveLength(3)
     expect(combined[0]?.text()).toContain('link established')
     expect(combined[1]?.text()).toContain('original switch')
     expect(combined[2]?.text()).toContain('link disconnected')
     vm.nativeMac = '0200-0000-00a1'; vm.nativeMacField = 'RADIO'; await flushPromises()
-    await wrapper.get('button[type="button"]').trigger('click'); await flushPromises()
+    await wrapper.get('[data-testid="native-wmesh-read"]').trigger('click'); await flushPromises()
     expect(wrapper.findAll('details')).toHaveLength(1)
     expect(wrapper.get('details').text()).toContain('original switch')
     vm.nativeMac = '0200'; await flushPromises()
@@ -119,5 +119,42 @@ it('uses the selected backup management address and reads an approved native Sys
     await vm.copyNativeEvidence()
     expect(runtime.clipboard).toHaveBeenCalledTimes(2)
     expect(wrapper.find('details').exists()).toBe(false)
+  } finally { wrapper.unmount() }
+})
+
+it('maps the mature MR entry to the installed V2 collection History route without changing WMESH facts', async () => {
+  runtime.binding = binding; setSiteContextMode('v2-product')
+  setActiveSiteContext({ site_id: '41', revision: binding.launchId })
+  const token = { site_id: 41, launch_id: binding.launchId }
+  const device = { device_id: 21, name: 'MR-A', kind: 'mr', org_id: null, retired: false }
+  const address = { address_id: 23, role: 'BACKUP', address: '192.0.2.2' }
+  const historyItem = {
+    task_id: '9007199254740993', session_id: '9007199254740994', site_id: '41', operation: 'MR_MESH_LINK',
+    source_id: '9007199254740995', generation_id: '9007199254740996', device_id: '21', address_id: '23', role: 'BACKUP',
+    observed_at_ns: '1734825600000000000', outcome: 'OBSERVED', fact_count: 2,
+    raw_receipt_sha256: 'a'.repeat(64), raw_file_id: '9007199254740997', receipt_file_id: '9007199254740998', raw_locator: 'mr_mesh_link/session-2/1.raw',
+  }
+  api.mockImplementation(async path => {
+    if (path.startsWith('/api/v2/integer/catalog/devices?')) return { ...token, items: [device], has_more: false, next_cursor: null }
+    if (path.startsWith('/api/v2/integer/catalog/devices/21?')) return { ...token, device, controller_id: null, addresses: { items: [address], has_more: false, next_cursor: null }, ports: { items: [], has_more: false, next_cursor: null } }
+    expect(path).toMatch(/^\/api\/v2\/integer\/collection-history\?/)
+    const query = new URL(path, 'http://localhost').searchParams
+    expect(Object.fromEntries(query)).toMatchObject({ site_id: '41', requested_launch_id: binding.launchId, operation: 'MR_MESH_LINK', device_id: '21', address_id: '23', limit: '100' })
+    return { ...token, operation: 'MR_MESH_LINK', device_id: '21', address_id: '23', evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX', items: [historyItem] }
+  })
+  const wrapper = shallowMount(GroundArchiveWmeshSwitches, { props: { nativeMode: true, nativeScope: binding, siteId: '41', mrId: '', startTime: '2026-12-22T00:00:00Z', endTime: '2026-12-22T00:01:00Z' } })
+  try {
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { nativeDevice: string; nativeAddress: string }
+    vm.nativeDevice = '21'; await flushPromises(); vm.nativeAddress = '23'; await flushPromises()
+    await wrapper.get('[data-testid="native-mr-mesh-history"]').trigger('click'); await flushPromises()
+    expect(wrapper.text()).toContain('任务 9007199254740993')
+    expect(wrapper.text()).toContain('Facts 2')
+    expect(wrapper.text()).toContain('MR Mesh-Link 历史索引')
+    const rawFetch = vi.fn(async () => new Response('verified mr mesh raw', { status: 200 }))
+    vi.stubGlobal('fetch', rawFetch)
+    await wrapper.get('[data-testid="native-mr-mesh-raw"]').trigger('click'); await flushPromises()
+    expect(String(rawFetch.mock.calls[0]?.[0])).toContain('/api/v2/integer/collection-history/9007199254740993/raw?')
+    expect(wrapper.text()).toContain('verified mr mesh raw')
   } finally { wrapper.unmount() }
 })
