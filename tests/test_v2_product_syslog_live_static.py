@@ -148,7 +148,7 @@ def test_actual_product_syslog_only_loopback_and_prior_history_synthetic_pins(mo
     site = run.parents[2]
     with closing(sqlite3.connect(site / "static.sqlite3")) as db, db:
         db.execute("UPDATE management_addresses SET address='127.0.0.1' WHERE address_id=1")
-        db.execute("INSERT INTO syslog_settings VALUES(12,'127.0.0.1',?,1,1)", (config.port,))
+        db.execute("UPDATE syslog_settings SET bind_address='127.0.0.1',port=? WHERE site_id=12", (config.port,))
     control = tmp_path / "synthetic-operator-control"
     control.mkdir()
     proof = control / "syslog-evidence"

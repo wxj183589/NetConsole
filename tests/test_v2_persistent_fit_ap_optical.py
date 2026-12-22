@@ -58,7 +58,11 @@ def native_optics(enrolled_fit_ap, monkeypatch):  # noqa: F811 - pytest resolves
         )
 
     monkeypatch.setattr(optical, "pin_persistent_windows_root", pin)
-    monkeypatch.setattr(optical, "_reserve_persistent_v2_collector", fit_ap._reserve_persistent_v2_collector)
+    def reserve(actual, *, approved_static_file_id):
+        assert approved_static_file_id == "e"*32
+        return fit_ap._reserve_persistent_v2_collector(actual)
+
+    monkeypatch.setattr(optical, "_reserve_persistent_v2_collector", reserve)
     monkeypatch.setattr(optical, "runtime_mode", lambda: RuntimeMode.DESKTOP)
 
     def prepare(stamp, data=payload, *, sequence=1):
@@ -71,7 +75,7 @@ def native_optics(enrolled_fit_ap, monkeypatch):  # noqa: F811 - pytest resolves
         index.write_bytes(body)
         return optical.ApprovedFitApOpticalProjection(
             target, capture, identities[dynamic].hex(), identities[scope].hex(),
-            identities[output].hex(), identities[index].hex(), sha256(body).hexdigest(),
+            identities[output].hex(), identities[index].hex(), "e"*32, sha256(body).hexdigest(),
         )
 
     return site, prepare, raw
@@ -99,7 +103,7 @@ def test_tampered_raw_wrong_file_and_missing_schema_rejected(native_optics):
         optical.publish_native_fit_ap_optical(approval)
     approval = prepare(100)
     with pytest.raises(ValueError, match="Dynamic differs"):
-        optical.publish_native_fit_ap_optical(replace(approval, dynamic_file_id="e"*32))
+        optical.publish_native_fit_ap_optical(replace(approval, dynamic_file_id="f"*32))
     with closing(site._open("dynamic", writable=True)) as db, db:
         db.execute("DROP TABLE fit_ap_optical_current")
     with pytest.raises(ValueError, match="not independently provisioned"):
@@ -122,6 +126,7 @@ def test_native_capture_returns_internal_witness_and_refuses_occupied_slot(nativ
     raw.with_suffix(".receipt").write_bytes(b"")
     slot = optical.ApprovedFitApOpticalSlot(
         old.target, old.capture, old.dynamic_file_id, old.raw_directory_id, old.raw_file_id, old.receipt_file_id,
+        old.static_file_id,
     )
     original = optical._publish_approved_empty_pair
     monkeypatch.setattr(optical, "_publish_approved_empty_pair", lambda *args, **kw: original(
@@ -279,7 +284,7 @@ def test_native_optical_run_raw_first_and_no_late_current(native_optics, monkeyp
     initial = prepare(100)
     slot = optical.ApprovedFitApOpticalSlot(
         initial.target, initial.capture, initial.dynamic_file_id, initial.raw_directory_id,
-        initial.raw_file_id, initial.receipt_file_id,
+        initial.raw_file_id, initial.receipt_file_id, initial.static_file_id,
     )
     reply = raw.read_bytes()
     if case == "rejected":

@@ -11,3 +11,4 @@ export function catalogSiteMenu(owned: OwnedPersistentCatalog, selectSite: (site
 export function catalogQuickPingPreparationMenu(showNotice: (notice: Electron.MessageBoxOptions) => void, packaged?: boolean): Electron.MenuItemConstructorOptions
 export function catalogNativeLaunchPreparationMenu(showNotice: (notice: Electron.MessageBoxOptions) => void, packaged?: boolean): Electron.MenuItemConstructorOptions
 export function catalogCollectorSourcePreparationMenu(showNotice: (notice: Electron.MessageBoxOptions) => void, packaged?: boolean): Electron.MenuItemConstructorOptions
+export function catalogSyslogPreparationMenu(showNotice: (notice: Electron.MessageBoxOptions) => void, packaged?: boolean): Electron.MenuItemConstructorOptions

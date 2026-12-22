@@ -458,6 +458,14 @@ def _validate_data_root_from_installer(arguments: list[str]) -> int:
 
 
 def main() -> int:
+    if len(sys.argv) >= 2 and sys.argv[1] == "--v2-syslog-prepare":
+        from netconsole.backend.v2_product_syslog_prepare import packaged_main
+
+        return packaged_main()
+    if len(sys.argv) >= 2 and sys.argv[1] == "--v2-syslog-projection":
+        from netconsole.backend.v2_product_syslog_projection import packaged_main
+
+        return packaged_main()
     if len(sys.argv) >= 2 and sys.argv[1] == "--v2-collector-source-prepare":
         from netconsole.backend.v2_product_collector_source_prepare import packaged_main
 

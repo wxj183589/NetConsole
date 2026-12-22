@@ -1,0 +1,220 @@
+"""Fixed product optical authorization; the Host must supply its own H3C session."""
+
+from collections.abc import Callable
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from hashlib import sha256
+import json
+from threading import Event, Lock
+
+from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
+from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
+    ApprovedV2CollectorReservation, _reserve_persistent_v2_collector,
+)
+from netconsole.application.rail_transit.v2_persistent_fit_ap import (
+    ApprovedH3cFitApOpticalCollector, FitApOpticalCapture, TrustedFitApTargetApproval,
+)
+from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import (
+    ApprovedFitApOpticalSlot, run_native_fit_ap_optical,
+)
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import _create_file
+from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+from netconsole.core.v2_integer_identity import SourceDeviceKey, decode_id, encode_id
+from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatalogEnrollment, TrustedV2CatalogEnrollment
+from netconsole.repositories.v2_persistent_fit_ap_optical import read_fit_ap_optical_current
+from netconsole.repositories.v2_persistent_fit_ap_target import IntegerFitApRequest
+from netconsole.storage.v2_catalog_operator_receipt import (
+    ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation, _hex, _protected_profile,
+)
+from netconsole.storage.v2_host_operator_approval import _hold_product_grant
+from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
+
+_FILENAME = "product-fit-ap-optical-approval.json"
+_KIND = "netconsole-v2-product-fit-ap-optical-approval"
+_FIELDS = {
+    "kind", "schema", "site_id", "root_volume_id", "root_file_id", "ready_marker_sha256",
+    "static_snapshot_sha256", "launch_id", "source_id", "generation_id", "controller_local_id", "target_local_id",
+    "ac_id", "fit_ap_id", "address_id", "role", "address", "session_id", "sequence",
+    "guard_file_id", "static_file_id", "dynamic_file_id", "raw_directory_id", "raw_file_id", "receipt_file_id",
+    "evidence_volume_id", "evidence_file_id",
+}
+
+
+def _canonical(value: dict) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+@dataclass(frozen=True, slots=True)
+class _Grant:
+    slot: ApprovedFitApOpticalSlot
+    location: TrustedCatalogReceiptLocation
+    launch: str
+    digest: str
+
+    @property
+    def data_ids(self):
+        slot = self.slot
+        return (
+            slot.target.reservation.enrollment.approved_root_file_id,
+            slot.target.reservation.guard_file_id, slot.static_file_id, slot.dynamic_file_id,
+            slot.raw_directory_id, slot.raw_file_id, slot.receipt_file_id,
+        )
+
+
+@contextmanager
+def _hold_native_grant(selection, receipt, launch):
+    with _hold_product_grant(selection, receipt, filename=_FILENAME, kind=_KIND, fields=_FIELDS) as (record, _):
+        if (
+            not _hex(launch, 32) or record["launch_id"] != launch
+            or record["static_snapshot_sha256"] != receipt.static_snapshot_sha256
+        ):
+            raise PermissionError("FIT-AP optical approval differs from current launch or enrolled snapshot")
+        enrollment = TrustedV2CatalogEnrollment(
+            receipt.root, receipt.site_id, receipt.ready_marker_sha256, receipt.root_volume_id,
+            receipt.root_file_id, receipt.static_snapshot_sha256,
+        )
+        source, generation = decode_id(record["source_id"]), decode_id(record["generation_id"])
+        request = IntegerFitApRequest(
+            receipt.site_id, SourceDeviceKey(source, generation, decode_id(record["controller_local_id"])),
+            SourceDeviceKey(source, generation, decode_id(record["target_local_id"])),
+            *(decode_id(record[key]) for key in ("ac_id", "fit_ap_id", "address_id")), record["role"],
+        )
+        target = TrustedFitApTargetApproval(
+            ApprovedV2CollectorReservation(enrollment, record["guard_file_id"]), request, record["address"],
+        )
+        slot = ApprovedFitApOpticalSlot(
+            target, FitApOpticalCapture(request, decode_id(record["session_id"]), decode_id(record["sequence"])),
+            *(record[key] for key in ("dynamic_file_id", "raw_directory_id", "raw_file_id", "receipt_file_id", "static_file_id")),
+        )
+        location = TrustedCatalogReceiptLocation(
+            selection.location.directory / "fit-ap-optical-evidence",
+            record["evidence_volume_id"], record["evidence_file_id"],
+        )
+        grant = _Grant(slot, location, launch, sha256(_canonical(record)).hexdigest())
+        if (
+            len(set(grant.data_ids)) != len(grant.data_ids)
+            or (location.volume_id, location.file_id) in {
+                (selection.location.volume_id, selection.location.file_id),
+                *((receipt.root_volume_id, identity) for identity in grant.data_ids),
+            }
+            or receipt.root.is_relative_to(selection.location.directory)
+            or location.directory.is_relative_to(receipt.root)
+        ):
+            raise PermissionError("FIT-AP optical approval requires independent DATA and operator evidence")
+        yield grant
+
+
+class ProductFitApOpticalOwner:
+    """One fixed protected slot and an already-authorized Host-owned session.
+
+    Binding does not start acquisition, supply credentials or create a grant.
+    No renderer-controlled address, credentials, session, or storage is accepted.
+    """
+
+    def __init__(
+        self, selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, launch_id: str,
+        *, session, budget: ResourceBudget, sample: Callable[[], ResourceSample],
+    ) -> None:
+        if type(budget) is not ResourceBudget or not callable(sample):
+            raise ValueError("FIT-AP optical requires typed Host resource evidence")
+        with _hold_native_grant(selection, receipt, launch_id) as grant:
+            self._grant = grant
+        self._selection, self._receipt = selection, receipt
+        self._collector = ApprovedH3cFitApOpticalCollector(grant.slot.target, session)
+        if session.host != grant.slot.target.approved_address:
+            raise PermissionError("FIT-AP optical Host session differs from grant endpoint")
+        self._budget, self._sample = budget, sample
+        self._stop, self._lock, self._used = Event(), Lock(), False
+
+    @property
+    def live_static_enrollment(self) -> TrustedLiveStaticCatalogEnrollment:
+        slot = self._grant.slot
+        return TrustedLiveStaticCatalogEnrollment(slot.target.reservation.enrollment, slot.static_file_id)
+
+    @property
+    def request(self) -> IntegerFitApRequest:
+        return self._grant.slot.target.request
+
+    def matches(self, enrollment: TrustedV2CatalogEnrollment, launch: str) -> bool:
+        return (enrollment, launch) == (self.live_static_enrollment.catalog, self._grant.launch)
+
+    def request_shutdown(self) -> None:
+        self._stop.set()
+
+    def _claim(self, grant, profile) -> None:
+        slot = grant.slot
+        name = f"fit-ap-optical-{slot.capture.target.site_id}-{slot.capture.session_id}-{slot.capture.sequence}-consumed.proof"
+        body = _canonical({
+            "kind": "netconsole-v2-product-fit-ap-optical-consumed-proof", "schema": 1,
+            "site_id": str(slot.capture.target.site_id), "launch_id": grant.launch,
+            "grant_sha256": grant.digest, "session_id": str(slot.capture.session_id),
+            "sequence": str(slot.capture.sequence),
+        })
+        forbidden = {*grant.data_ids, grant.location.file_id, self._selection.location.file_id}
+        path = grant.location.directory / name
+        with ExitStack() as writers:
+            handle, identity = _create_file(profile, path, writers, forbidden)
+            _write_marker_handle(handle, body)
+        with ExitStack() as readers:
+            handle, reopened = _pin_raw_object(profile, path, readers)
+            if reopened != identity or profile.api.read_snapshot(
+                handle, profile.api.snapshot_length(handle, len(body)),
+            ) != body:
+                raise ValueError("FIT-AP optical consumption proof changed after native flush")
+
+    def run(self) -> dict:
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("FIT-AP optical owner already running")
+        try:
+            if self._used or self._stop.is_set():
+                raise PermissionError("FIT-AP optical owner already used or stopping")
+            with (
+                _hold_native_grant(self._selection, self._receipt, self._grant.launch) as grant,
+                _protected_profile(self._grant.location.directory) as evidence,
+            ):
+                if grant != self._grant or (evidence.volume_id, evidence.file_id) != (
+                    grant.location.volume_id, grant.location.file_id,
+                ):
+                    raise PermissionError("FIT-AP optical independent approval changed")
+                self._used = True
+                self._claim(grant, evidence)
+                witness, count = run_native_fit_ap_optical(
+                    grant.slot, collect=self._collector, budget=self._budget, sample=self._sample, stop=self._stop,
+                )
+                return {
+                    "status": "observed", "session_id": encode_id(witness.capture.session_id),
+                    "sequence": encode_id(witness.capture.sequence), "count": count,
+                }
+        finally:
+            self._lock.release()
+
+
+    def read_current(self, *, fit_ap_id: int, address_id: int, after: str, limit: int):
+        """A live Static Catalog must never hold a peer writer's Dynamic handle."""
+        if (fit_ap_id, address_id) != (self.request.fit_ap_id, self.request.address_id):
+            raise PermissionError("FIT-AP optical live read requires its exact Host scope")
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("FIT-AP optical current read waits for its finite run")
+        try:
+            slot = self._grant.slot
+            enrollment = slot.target.reservation.enrollment
+            with (
+                _reserve_persistent_v2_collector(
+                    slot.target.reservation, approved_static_file_id=slot.static_file_id,
+                ) as site,
+                pin_persistent_windows_root(enrollment.root) as root,
+                ExitStack() as held,
+            ):
+                if (root.volume_id, root.file_id) != (
+                    enrollment.approved_root_volume_id, enrollment.approved_root_file_id,
+                ):
+                    raise PermissionError("FIT-AP optical current read root differs from approval")
+                _, dynamic_id = _pin_raw_object(root, site.directory / "dynamic.sqlite3", held)
+                if dynamic_id != slot.dynamic_file_id:
+                    raise PermissionError("FIT-AP optical current read Dynamic differs from approval")
+                return read_fit_ap_optical_current(
+                    site, fit_ap_id=fit_ap_id, address_id=address_id, after=after, limit=limit,
+                )
+        finally:
+            self._lock.release()

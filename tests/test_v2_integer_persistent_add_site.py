@@ -49,6 +49,12 @@ def _read_static(root: Path, site_id: int) -> tuple:
         )
 
 
+def _saved_syslog(root: Path, site_id: int) -> list[tuple]:
+    path = root / str(site_id) / "static.sqlite3"
+    with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
+        return db.execute("SELECT site_id,bind_address,port,tcp_enabled,udp_enabled FROM syslog_settings").fetchall()
+
+
 @pytest.fixture
 def prepared(tmp_path, monkeypatch):
     root = tmp_path / "persistent-root"
@@ -134,6 +140,8 @@ def test_additive_site_reuses_four_stores_without_touching_primary(prepared):
     assert {key: (root / key).read_bytes() for key in before} == before
     assert _read_static(root, 1) == ((1, "static", bootstrap.foundation._SCHEMA_VERSION), (1, "TEST switch 1", 1))
     assert _read_static(root, 2) == ((2, "static", bootstrap.foundation._SCHEMA_VERSION), (1, "TEST switch 2", 1))
+    assert _saved_syslog(root, 1) == []  # existing site stays byte-identical
+    assert _saved_syslog(root, 2) == [(2, "0.0.0.0", 514, 1, 1)]
     for domain, table in (("tasks", "quick_ping_admissions"), ("history", "quick_ping_facts")):
         path = root / "2" / f"{domain}.sqlite3"
         with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as db:
@@ -350,6 +358,62 @@ def test_native_no_replace_publish_preserves_complete_site_and_receipt_identity(
     assert _read_static(root, 2)[1] == (1, "TEST switch 2", 1)
 
 
+@pytest.mark.parametrize("fault", [None, "parent", "site", "volume", "acl"])
+def test_stopped_copy_pins_approved_data_parent_and_private_integer_child(tmp_path, monkeypatch, fault):
+    from netconsole.repositories import v2_integer_site_copy_source as source_copy
+
+    parent = tmp_path / "formal-data"
+    parent.mkdir()
+    site_path = parent / "2"
+    site_path.mkdir()
+    volume, parent_id, site_id, guard_id = "ab" * 8, "ba" * 16, "cd" * 16, "dc" * 16
+    source = source_copy.TrustedStoppedSiteCopySource(
+        site_path, 2, volume, site_id, guard_id, approved_data_root_file_id=parent_id,
+    )
+    calls = []
+
+    def open_checked(path, held, *, directory, read_control):
+        assert path == site_path and directory and read_control
+        calls.append("child-held")
+        held.callback(calls.append, "child-released")
+        return 7, SimpleNamespace(
+            volume=int("ff" * 8 if fault == "volume" else volume, 16),
+            file_id=bytes.fromhex("ef" * 16 if fault == "site" else site_id),
+        )
+
+    def check(handle, *, protected):
+        calls.append("child-private")
+        assert handle == 7 and protected is False
+        if fault == "acl":
+            raise ValueError("private child ACL invalid")
+
+    @contextmanager
+    def pin(path):
+        assert path == parent  # never fall back to treating an inherited child as a protected root
+        calls.append("parent-held")
+        with ExitStack() as held:
+            held.callback(calls.append, "parent-released")
+            yield SimpleNamespace(
+                canonical_root=parent, volume_id=volume,
+                file_id="ab" * 16 if fault == "parent" else parent_id,
+                api=SimpleNamespace(open_checked=open_checked), acl=SimpleNamespace(check=check), held=held,
+            )
+
+    monkeypatch.setattr(source_copy, "pin_persistent_windows_root", pin)
+    if fault:
+        with pytest.raises(ValueError, match="independently approved|private child ACL"):
+            with source_copy._pin_stopped_copy_source(source):
+                pytest.fail("unapproved parent/child yielded copy authority")
+    else:
+        with source_copy._pin_stopped_copy_source(source) as held:
+            assert (held.canonical_root, held.file_id, held.volume_id) == (site_path, site_id, volume)
+            assert calls == ["parent-held", "child-held", "child-private"]
+    assert calls == (
+        ["parent-held", "parent-released"] if fault == "parent"
+        else ["parent-held", "child-held", "child-private", "child-released", "parent-released"]
+    )
+
+
 @pytest.mark.skipif(os.name != "nt", reason="requires actual Windows native pins in disposable CONTROL fixture")
 def test_native_additive_guard_and_stopped_copy_admission(control_temp, monkeypatch):  # noqa: F811
     from netconsole.core import runtime_environment
@@ -375,9 +439,11 @@ def test_native_additive_guard_and_stopped_copy_admission(control_temp, monkeypa
             pinned.volume_id, pinned.file_id, 2, hashlib.sha256(additive_snapshot).hexdigest(),
         )
     primary_result = bootstrap.IntegerPersistentBootstrapOperator(root, primary, primary_snapshot).construct()
+    assert _saved_syslog(root, 1) == [(1, "0.0.0.0", 514, 1, 1)]
     before = _tree_bytes(root)
     pin = bootstrap.IntegerPersistentAddSitePin(primary, candidate, primary_result.ready_marker_sha256)
     result = bootstrap.IntegerPersistentAddSiteOperator(root, pin, additive_snapshot).construct()
+    assert _saved_syslog(root, 2) == [(2, "0.0.0.0", 514, 1, 1)]
     guard = result.site_directory / bootstrap.PERSISTENT_COLLECTOR_GUARD_NAME
     assert result.collector_guard_file_id and result.collector_guard_file_id != primary_result.collector_guard_file_id
     assert guard.read_bytes() == b""
@@ -392,6 +458,7 @@ def test_native_additive_guard_and_stopped_copy_admission(control_temp, monkeypa
     source = TrustedStoppedSiteCopySource(
         result.site_directory, result.site_id, result.root_volume_id, site_id,
         result.collector_guard_file_id, result.ready_marker_sha256,
+        approved_data_root_file_id=pin.candidate.root_file_id,
     )
     # The fresh fixture has no runtime owner or active writer. These positive
     # hooks apply only to this isolated newly constructed site.
@@ -483,6 +550,27 @@ def test_operator_static_import_protects_input_and_primary(prepared, tmp_path, m
         run()
     assert _tree_bytes(root) == after
     assert calls == ["open", "acl"] * 4
+
+
+def test_fresh_formal_site_preserves_explicit_imported_listener_settings(tmp_path):
+    payload = json.loads(_snapshot(2))
+    payload["schema"] = 4
+    payload["records"]["syslog_settings"] = [{
+        "site_id": 2, "bind_address": "127.0.0.1", "port": 6514,
+        "tcp_enabled": False, "udp_enabled": True,
+    }]
+    data = json.dumps(payload, sort_keys=True, separators=(",", ":")).encode()
+    stage = tmp_path / "2"
+    stage.mkdir()
+    bootstrap.foundation._build_integer_site(
+        stage, 2, snapshot=bootstrap.preflight_static_snapshot(data, expected_site_id=2),
+        include_formal_syslog=True,
+    )
+    assert _saved_syslog(tmp_path, 2) == [(2, "127.0.0.1", 6514, 0, 1)]
+    before = _tree_bytes(tmp_path)
+    with pytest.raises(ValueError, match="fresh non-TEST stage"):
+        bootstrap.foundation._build_integer_site(stage, 2, include_formal_syslog=True)
+    assert _tree_bytes(tmp_path) == before
 
 
 def test_operator_static_import_accepts_schema4_collection_config(tmp_path, monkeypatch):

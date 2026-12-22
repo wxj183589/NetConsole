@@ -1,4 +1,5 @@
 [
+  {"path": "tests/test_v2_product_syslog_prepare.py", "classification": "TEST_ONLY", "owner": "test", "reason": "Disposable synthetic SQLite site fixtures for read-only Syslog operator approval; no product DATA access."},
   {"path": "tests/test_v2_product_syslog_live_static.py", "classification": "TEST_ONLY", "owner": "test", "reason": "Synthetic local-only Syslog TCP/UDP loopback on disposable Static/History, protected proofs, and optional isolated Windows native fixture; never field network or business data."},
   {"path": "src/netconsole/repositories/v2_persistent_collector_source.py", "classification": "REPOSITORY_REQUIRED", "owner": "storage", "reason": "Only independent first-source registration on the caller's exact pinned unused primary site; FULL atomic Static transaction, read-only peer validation and cold readback."},
   {"path": "tests/test_v2_product_collector_source_prepare.py", "classification": "TEST_ONLY", "owner": "test", "reason": "Own synthetic disposable four-store source fixtures and opt-in native test root only; no real data, device, or operator profile."},

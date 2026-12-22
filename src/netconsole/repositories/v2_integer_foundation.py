@@ -859,6 +859,20 @@ def _build_integer_site(
                     )
                 if connection.execute("PRAGMA foreign_key_check").fetchone() is not None:
                     raise ValueError("imported V2 Static references are inconsistent")
+            if include_formal_syslog and domain == "static" and (
+                snapshot is None or "syslog_settings" not in snapshot.records
+            ):
+                # Formal fresh sites have a saved listener configuration, not
+                # runtime capture authority. An explicitly imported setting
+                # remains authoritative; existing sites never enter this builder.
+                settings = validate_syslog_snapshot_settings({
+                    "site_id": encode_id(site_id), "bind_address": "0.0.0.0", "port": 514,
+                    "tcp_enabled": True, "udp_enabled": True,
+                })
+                connection.execute(
+                    """INSERT INTO syslog_settings(site_id,bind_address,port,tcp_enabled,udp_enabled)
+                       VALUES (:site_id,:bind_address,:port,:tcp_enabled,:udp_enabled)""", settings,
+                )
             if connection.execute("PRAGMA quick_check").fetchall() != [("ok",)]:
                 raise ValueError("fresh V2 site failed its integrity check")
     for layer in _DATA_LAYERS:
