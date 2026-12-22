@@ -5,7 +5,7 @@ import { apiErrorDetail } from '../../api/client'
 import {
   createIntegerCatalogDevice, getIntegerCatalogDevice, getIntegerCatalogSiteProfile, getIntegerQuickPingHistory, listIntegerCatalogDevices, listIntegerCatalogOrganizations,
   integerQuickPingIdText, quickPingScopeMatches, validIntegerId, startIntegerQuickPing, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerCatalogOrganization,
-  formatQuickPingCorrelation, parseQuickPingCorrelation, quickPingHistoryTarget, retireIntegerCatalogDevice, type IntegerDeviceWritePayload,
+  parseQuickPingCorrelation, quickPingHistoryTarget, retireIntegerCatalogDevice, type IntegerDeviceWritePayload,
   type IntegerQuickPingFact, type IntegerWireId, type IntegerDeviceUpdatePayload, updateIntegerCatalogDevice,
 } from '../../api/v2IntegerCatalog'
 import V2FitApOpticalPanel from './V2FitApOpticalPanel.vue'
@@ -86,11 +86,6 @@ let requestController: AbortController | undefined
 type QuickPingState = 'idle' | 'starting' | 'loading-history' | 'completed' | 'unauthorized' | 'failed' | 'unfinished'
 const quickPingState = ref<QuickPingState>('idle')
 const quickPingError = ref('')
-const quickPingLaunchId = ref('')
-const quickPingTaskId = ref('')
-const quickPingSessionId = ref('')
-const quickPingCorrelationStatus = ref('')
-const quickPingWitness = ref<'PERSISTED' | 'UNCONFIRMED' | 'NOT_REQUESTED'>()
 const quickPingFacts = ref<IntegerQuickPingFact[]>([])
 const quickPingTarget = ref<ReturnType<typeof quickPingHistoryTarget>>()
 const quickPingStarted = ref(false)
@@ -407,25 +402,17 @@ function resetQuickPing(): void {
   quickPingRequest = undefined
   quickPingState.value = 'idle'
   quickPingError.value = ''
-  quickPingLaunchId.value = ''
-  quickPingTaskId.value = ''
-  quickPingSessionId.value = ''
-  quickPingCorrelationStatus.value = ''
-  quickPingWitness.value = undefined
   quickPingFacts.value = []
   quickPingTarget.value = undefined
   quickPingStarted.value = false
 }
 
 const quickPingStateLabel = computed(() => ({
-  idle: '未开始', starting: '启动中', 'loading-history': '读取历史', completed: '已完成',
+  idle: '未开始', starting: '启动中', 'loading-history': '读取结果', completed: '已完成',
   unauthorized: '未授权', failed: '失败', unfinished: '未完成',
 }[quickPingState.value]))
 const quickPingCanStart = computed(() => props.productSurface && props.persistentReadOnly
   && !quickPingStarted.value && quickPingState.value === 'idle')
-const quickPingCorrelation = computed(() => formatQuickPingCorrelation(
-  quickPingLaunchId.value, quickPingTaskId.value, quickPingSessionId.value,
-))
 const priorHistoryStateLabel = computed(() => ({
   idle: '未查询', loading: '读取中', loaded: '已读取持久历史', unauthorized: '授权不可用', failed: '读取失败',
 }[priorHistoryState.value]))
@@ -439,19 +426,6 @@ const priorHistoryCanNext = computed(() => priorHistoryState.value === 'loaded'
 function targetLabel(target: ReturnType<typeof quickPingHistoryTarget>): string | undefined {
   if (!target) return undefined
   return `${target.role === 'PRIMARY' ? '主管理地址 PRIMARY' : '备用管理地址 BACKUP'} · 设备 ID ${target.deviceId} · 地址 ID ${target.addressId} · ${target.approvedAddress ?? '原始 IP 未保留'}`
-}
-
-async function copyQuickPingCorrelation(): Promise<void> {
-  const correlation = quickPingCorrelation.value
-  if (!correlation) return
-  let status: string
-  try {
-    await navigator.clipboard.writeText(correlation)
-    status = '已复制关联编号（不含授权）'
-  } catch {
-    status = '剪贴板不可用，请手工选择并复制关联编号'
-  }
-  if (quickPingCorrelation.value === correlation) quickPingCorrelationStatus.value = status
 }
 
 function fillPriorQuickPingCorrelation(): void {
@@ -604,11 +578,6 @@ async function startQuickPing(): Promise<void> {
   quickPingError.value = ''
   quickPingFacts.value = []
   quickPingTarget.value = undefined
-  quickPingLaunchId.value = ''
-  quickPingTaskId.value = ''
-  quickPingSessionId.value = ''
-  quickPingCorrelationStatus.value = ''
-  quickPingWitness.value = undefined
   quickPingRequest?.abort()
   const request = new AbortController()
   quickPingRequest = request
@@ -618,21 +587,16 @@ async function startQuickPing(): Promise<void> {
     if (request.signal.aborted) return
     if (!quickPingScopeMatches(started, props.expectedSiteId, props.expectedLaunchId) || started.status !== 'completed') {
       quickPingState.value = 'unfinished'
-      quickPingError.value = 'Host 未返回已完成的 Quick Ping 结果'
+      quickPingError.value = '快速测试未完成，未显示结果'
       return
     }
     const taskId = integerQuickPingIdText(started.task_id)
     const sessionId = integerQuickPingIdText(started.session_id)
     if (taskId == null || sessionId == null) {
       quickPingState.value = 'unfinished'
-      quickPingError.value = 'Host 未返回受信 task_id/session_id，未读取历史'
+      quickPingError.value = '快速测试结果不完整，未显示结果'
       return
     }
-    quickPingLaunchId.value = started.launch_id
-    quickPingTaskId.value = taskId
-    quickPingSessionId.value = sessionId
-    if (started.completion_witness === 'PERSISTED' || started.completion_witness === 'UNCONFIRMED'
-      || started.completion_witness === 'NOT_REQUESTED') quickPingWitness.value = started.completion_witness
     startAccepted = true
     quickPingState.value = 'loading-history'
     const history = await getIntegerQuickPingHistory(
@@ -641,7 +605,7 @@ async function startQuickPing(): Promise<void> {
     if (request.signal.aborted) return
     if (!quickPingScopeMatches(history, props.expectedSiteId, props.expectedLaunchId) || integerQuickPingIdText(history.task_id) !== taskId || integerQuickPingIdText(history.session_id) !== sessionId || !validateQuickPingHistoryFacts(history.facts)) {
       quickPingState.value = 'unfinished'
-      quickPingError.value = 'Quick Ping History 与本次受信任务不匹配'
+      quickPingError.value = '快速测试结果与本次测试不匹配'
       return
     }
     quickPingTarget.value = quickPingHistoryTarget(history.target)
@@ -652,7 +616,7 @@ async function startQuickPing(): Promise<void> {
     const detail = apiErrorDetail(cause)
     quickPingState.value = detail.status === 403 ? 'unauthorized' : detail.status === 409 ? 'unfinished' : 'failed'
     quickPingError.value = detail.status === 403
-      ? startAccepted ? 'Quick Ping History 未授权，结果未完成' : 'Host 未批准 Quick Ping capability，未发送数据包'
+      ? startAccepted ? '快速测试结果未获授权，结果未完成' : '快速测试未获授权，未发送数据包'
       : detail.message
   } finally {
     if (quickPingRequest === request) quickPingRequest = undefined
@@ -739,61 +703,16 @@ onBeforeUnmount(() => {
       <header class="quick-ping-header">
         <div>
           <h2>Quick Ping</h2>
-          <span>仅使用 Host 已批准的一次性能力</span>
         </div>
         <button type="button" data-testid="integer-quick-ping-start" :disabled="!quickPingCanStart" @click="startQuickPing">
           {{ quickPingState === 'idle' ? '开始' : '已锁定' }}
         </button>
       </header>
       <p data-testid="integer-quick-ping-state" role="status">状态：{{ quickPingStateLabel }}</p>
-      <p v-if="quickPingTaskId" class="quick-ping-identifiers">Task {{ quickPingTaskId }} · Session {{ quickPingSessionId }}</p>
-      <p v-if="quickPingTaskId" class="quick-ping-identifiers">Launch {{ quickPingLaunchId }}</p>
-      <div v-if="quickPingCorrelation" class="quick-ping-history-query">
-        <label>本次关联编号（不是授权）<input :value="quickPingCorrelation" aria-label="Quick Ping correlation" type="text" readonly /></label>
-        <button type="button" data-testid="integer-quick-ping-copy-correlation" @click="copyQuickPingCorrelation">复制关联编号</button>
-      </div>
-      <p v-if="quickPingCorrelationStatus" role="status">{{ quickPingCorrelationStatus }}</p>
-      <p v-if="quickPingWitness" data-testid="integer-quick-ping-witness" role="status">
-        完成证据：{{ { PERSISTED: '已保存', UNCONFIRMED: '未确认', NOT_REQUESTED: '未请求' }[quickPingWitness] }}；历史读取仍需独立授权。
-      </p>
       <p v-if="quickPingError" data-testid="integer-quick-ping-error" role="alert">{{ quickPingError }}</p>
       <V2QuickPingHistorySummary v-if="quickPingFacts.length && quickPingState === 'completed'" data-testid="integer-quick-ping-history"
         :facts="quickPingFacts" :target-label="targetLabel(quickPingTarget)" />
-      <p v-else-if="quickPingState === 'completed'">没有历史样本</p>
-    </section>
-    <section v-if="productSurface && persistentReadOnly" class="integer-quick-ping prior-history" aria-label="V2 Quick Ping 已批准历史">
-      <header class="quick-ping-header">
-        <div>
-          <h2>prior-run History</h2>
-          <span>只读取 Host 已签发的持久范围，Renderer 不创建授权</span>
-        </div>
-        <span data-testid="integer-quick-ping-prior-history-state" role="status">状态：{{ priorHistoryStateLabel }}</span>
-      </header>
-      <div class="quick-ping-history-query">
-        <label>粘贴关联编号（只填入 IDs）<input v-model="priorHistoryCorrelationInput" aria-label="prior history correlation" type="text" maxlength="128" /></label>
-        <button type="button" data-testid="integer-quick-ping-fill-correlation" :disabled="!priorHistoryCanQuery" @click="fillPriorQuickPingCorrelation">填入 IDs</button>
-      </div>
-      <p v-if="priorHistoryCorrelationStatus" role="status">{{ priorHistoryCorrelationStatus }}</p>
-      <form class="quick-ping-history-query" @submit.prevent="queryPriorQuickPingHistory()">
-        <label>Prior Launch ID <input v-model="priorHistoryPriorLaunchId" aria-label="prior launch ID" type="text" inputmode="text" maxlength="32" /></label>
-        <label>Task ID <input v-model="priorHistoryTaskId" aria-label="prior task ID" type="text" inputmode="numeric" maxlength="19" /></label>
-        <label>Session ID <input v-model="priorHistorySessionId" aria-label="prior session ID" type="text" inputmode="numeric" maxlength="19" /></label>
-        <label>接收起点（含，可选）<input v-model="priorHistoryReceivedFrom" aria-label="prior history received from" type="text" maxlength="32" placeholder="2026-12-21T00:00:00Z" /></label>
-        <label>接收终点（不含，可选）<input v-model="priorHistoryReceivedBefore" aria-label="prior history received before" type="text" maxlength="32" placeholder="2026-12-21T08:00:01+08:00" /></label>
-        <button type="submit" :disabled="!priorHistoryCanQuery">查询持久历史</button>
-        <button v-if="priorHistoryHasMore" type="button" :disabled="!priorHistoryCanNext" @click="loadNextPriorQuickPingHistory">下一页</button>
-      </form>
-      <p class="quick-ping-identifiers">接收时间可全部留空，或成对填写带 Z / ±HH:MM 偏移的 RFC3339 时间。以实际绝对时间筛选。</p>
-      <p v-if="priorHistoryScope" class="quick-ping-identifiers">
-        Prior Launch {{ priorHistoryScope.priorLaunchId }} · Task {{ priorHistoryScope.taskId }} · Session {{ priorHistoryScope.sessionId }}
-      </p>
-      <p v-if="priorHistoryScope?.receivedFrom" class="quick-ping-identifiers" data-testid="integer-quick-ping-prior-history-range">
-        本次查询接收时间：[{{ priorHistoryScope.receivedFrom }}, {{ priorHistoryScope.receivedBefore }})
-      </p>
-      <p v-if="priorHistoryError" data-testid="integer-quick-ping-prior-history-error" role="alert">{{ priorHistoryError }}</p>
-      <V2QuickPingHistorySummary v-if="priorHistoryFacts.length && priorHistoryState === 'loaded'" data-testid="integer-quick-ping-prior-history-table"
-        :facts="priorHistoryFacts" :target-label="targetLabel(priorHistoryTarget)" :has-more="priorHistoryHasMore" :filtered="Boolean(priorHistoryScope?.receivedFrom)" />
-      <p v-else-if="priorHistoryState === 'loaded'">{{ priorHistoryScope?.receivedFrom ? '已批准的持久历史中没有符合时间范围的样本' : '没有已批准的持久历史样本' }}</p>
+      <p v-else-if="quickPingState === 'completed'">没有可用样本</p>
     </section>
     <details class="catalog-organizations">
       <summary>组织结构{{ persistentReadOnly ? '（只读）' : '' }}</summary>

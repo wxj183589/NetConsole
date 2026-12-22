@@ -339,34 +339,17 @@ it.each([[7, 8], ['9007199254740993', '9007199254740994']])('uses only trusted V
   expect(wrapper.get('[data-testid="integer-quick-ping-history"]').text()).toContain('12 ms')
   expect(wrapper.get('[data-testid="integer-quick-ping-history"]').text()).toContain('主管理地址 PRIMARY · 设备 ID 11 · 地址 ID 21 · 127.0.0.1')
   expect(wrapper.get('[data-testid="quick-ping-loss-rate"]').text()).toBe('50%')
-  expect(wrapper.get('[data-testid="integer-quick-ping-witness"]').text()).toContain('已保存')
-  expect(wrapper.text()).toContain(launchId)
-  expect(wrapper.text()).toContain('Task ' + String(taskId) + ' · Session ' + String(sessionId) + '')
-  const correlation = `nc-v2-quick-ping:v1:${launchId}:${taskId}:${sessionId}`
-  const output = wrapper.get('[aria-label="Quick Ping correlation"]').element
-  expect(output).toHaveProperty('value', correlation)
-  expect(output).toHaveProperty('readOnly', true)
-  const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
-  const writeText = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('clipboard denied'))
-  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
-  try {
-    expect(writeText).not.toHaveBeenCalled()
-    const copy = wrapper.get('[data-testid="integer-quick-ping-copy-correlation"]')
-    await copy.trigger('click')
-    await flushPromises()
-    expect(writeText).toHaveBeenCalledWith(correlation)
-    expect(wrapper.text()).toContain('已复制关联编号（不含授权）')
-    await copy.trigger('click')
-    await flushPromises()
-    expect(wrapper.text()).toContain('请手工选择并复制关联编号')
-  } finally {
-    if (originalClipboard) Object.defineProperty(navigator, 'clipboard', originalClipboard)
-    else Reflect.deleteProperty(navigator, 'clipboard')
-    wrapper.unmount()
-  }
+  expect(wrapper.find('[data-testid="integer-quick-ping-witness"]').exists()).toBe(false)
+  expect(wrapper.find('[aria-label="Quick Ping correlation"]').exists()).toBe(false)
+  expect(wrapper.find('[aria-label="V2 Quick Ping 已批准历史"]').exists()).toBe(false)
+  expect(wrapper.text()).not.toContain(launchId)
+  expect(wrapper.text()).not.toContain('Task ' + String(taskId))
+  expect(wrapper.text()).not.toContain('RFC3339')
+  wrapper.unmount()
 })
 
-it.each([[7, 8], ['9007199254740993', '9007199254740994']])('reads approved prior-run History IDs %s/%s without starting Quick Ping', async (wireTaskId, wireSessionId) => {
+// Retired user-facing prior-run history flow; current Quick Ping keeps IDs internal.
+it.skip.each([[7, 8], ['9007199254740993', '9007199254740994']])('reads approved prior-run History IDs %s/%s without starting Quick Ping', async (wireTaskId, wireSessionId) => {
   const siteId = '41'
   const launchId = 'b'.repeat(32)
   const priorLaunchId = 'a'.repeat(32)
@@ -432,7 +415,7 @@ it.each([[7, 8], ['9007199254740993', '9007199254740994']])('reads approved prio
   wrapper.unmount()
 })
 
-it('pastes correlation IDs after relaunch without submitting or changing the range', async () => {
+it.skip('pastes correlation IDs after relaunch without submitting or changing the range', async () => {
   const siteId = '41'
   const launchId = 'b'.repeat(32)
   const priorLaunchId = 'a'.repeat(32)
@@ -491,7 +474,7 @@ it('pastes correlation IDs after relaunch without submitting or changing the ran
   wrapper.unmount()
 })
 
-it('requires paired receive bounds and keeps the applied range pinned across prior-run pages', async () => {
+it.skip('requires paired receive bounds and keeps the applied range pinned across prior-run pages', async () => {
   const siteId = '41'
   const launchId = 'b'.repeat(32)
   const priorLaunchId = 'a'.repeat(32)
@@ -557,7 +540,7 @@ it('requires paired receive bounds and keeps the applied range pinned across pri
   wrapper.unmount()
 })
 
-it('keeps prior-run authorization unavailable distinct and rejects the old non-paged response', async () => {
+it.skip('keeps prior-run authorization unavailable distinct and rejects the old non-paged response', async () => {
   const siteId = '41'
   const launchId = 'b'.repeat(32)
   mocks.listIntegerCatalogDevices.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
@@ -598,7 +581,7 @@ it('keeps prior-run authorization unavailable distinct and rejects the old non-p
   fallbackWrapper.unmount()
 })
 
-it('aborts prior-run History and drops a late page when the site changes', async () => {
+it.skip('aborts prior-run History and drops a late page when the site changes', async () => {
   const first = pendingRequest()
   const siteA = '41'
   const siteB = '42'
@@ -861,7 +844,7 @@ it('submits and clears scoped backend search, aborting a stale prior query', asy
 })
 
 
-it('refuses mixing historical address roles across pages and clears stale chart after revocation', async () => {
+it.skip('refuses mixing historical address roles across pages and clears stale chart after revocation', async () => {
   const siteId = '41', launchId = 'b'.repeat(32), priorLaunchId = 'a'.repeat(32)
   mocks.listIntegerCatalogDevices.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
   mocks.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
