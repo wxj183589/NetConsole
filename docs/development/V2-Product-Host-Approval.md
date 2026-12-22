@@ -437,3 +437,40 @@ continuous unattended capture, another run, prior History access or automatic
 collection at startup. Actual execution independently verifies and consumes
 the exact prepared ticket and run, then requires the existing explicit
 authenticated product Start action.
+
+### Heartbeat prior-run read approval preparation
+
+After the original run has drained and its retained native proofs are
+available, an independent operator may stage a new unconsumed native
+launch ticket for a distinct read audience. The original collector grant
+is not required and is **not** converted into read authority. From the
+local console, use
+
+```powershell
+python -m netconsole.backend.v2_product_heartbeat_history_prepare --preview-history
+python -m netconsole.backend.v2_product_heartbeat_history_prepare --confirm-history
+```
+
+The corresponding frozen backend command is
+`NetConsoleBackend.exe --v2-heartbeat-history-prepare <mode>` when its
+fixed entrypoint is included. Enter the original capture launch, integer
+run ID and explicitly selected ascending comma-separated retained slot
+numbers (1–32). The operator sees the exact new audience launch and
+original run/source/generation/device/address role and IP, plus the
+number of simultaneously verified Fact and Raw-only slots. These original
+identities come from the retained hash-verified timed Raw receipt, never a
+guess from current Static (a device/address may since have changed or been
+retired). The immutable consumed proof and each selected retained seal
+must match, and current native site/guard/Static/History/Raw identities
+remain pinned while the existing cold projector verifies the entire
+selected scope against History. Expected Facts missing from History do
+not become Raw-only. No History or Raw file is created, rewritten or
+repaired by this command.
+
+At `--confirm-history`, type `APPROVE HISTORY` after review. Only a new
+fixed separately protected read grant is written via CREATE_NEW, native
+flush and exact readback. A consumed/expired audience ticket, occupied
+grant, missing/tampered proof, Raw or History mismatch, or unconfirmed
+verification is a refusal; preserve existing evidence. It authorizes
+only those exact retained slots for that distinct audience launch, not
+any current capture, new device, publication or collection.
