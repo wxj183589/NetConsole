@@ -179,6 +179,39 @@ describe('QuickPingPage', () => {
     wrapper.unmount()
   })
 
+  it('reads completed Facts when stop wins a completion race', async () => {
+    enableNative()
+    let resolveStart!: (value: unknown) => void
+    nativeApi.start.mockReturnValue(new Promise(resolve => { resolveStart = resolve }))
+    nativeApi.stop.mockResolvedValue({
+      site_id: nativeScope.siteId, launch_id: nativeScope.launchId, status: 'completed',
+      task_id: 101, session_id: 202, facts: 3, raw_records: 4, completion_witness: 'PERSISTED',
+    })
+    nativeApi.history.mockResolvedValue({
+      site_id: nativeScope.siteId, launch_id: nativeScope.launchId, task_id: 101, session_id: 202,
+      facts: [{ probe_sequence: 0, received_at: '2026-12-22T05:00:00Z', outcome: 'REPLY', rtt_ms: 4 }],
+    })
+    const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: true } })
+    await flushPromises()
+    const vm = wrapper.vm as unknown as {
+      startNative: () => Promise<void>; stopNative: () => Promise<void>; nativeState: string
+      nativeTaskId: string; nativeSessionId: string; nativeFacts: unknown[]
+    }
+    const start = vm.startNative()
+    await flushPromises()
+    await vm.stopNative()
+    expect(vm.nativeState).toBe('已完成')
+    expect(vm.nativeTaskId).toBe('101')
+    expect(vm.nativeSessionId).toBe('202')
+    expect(nativeApi.history).toHaveBeenCalledWith(
+      nativeScope.siteId, nativeScope.launchId, '101', '202', expect.objectContaining({ limit: 3 }),
+    )
+    expect(vm.nativeFacts).toHaveLength(1)
+    resolveStart({ site_id: nativeScope.siteId, launch_id: nativeScope.launchId, status: 'completed', task_id: 101, session_id: 202, completion_witness: 'PERSISTED' })
+    await start
+    wrapper.unmount()
+  })
+
   it('discards a late device response after an exact device selection changes', async () => {
     enableNative()
     let resolveFirst!: (value: unknown) => void

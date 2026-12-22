@@ -307,6 +307,12 @@ async function stopNative(): Promise<void> {
       nativeError.value = '检测已取消，已保留已经确认的原始证据。'
     } else if (stopped.status === 'completed') {
       nativeState.value = '已完成'
+      if (stopped.task_id !== undefined) nativeTaskId.value = String(stopped.task_id)
+      if (stopped.session_id !== undefined) nativeSessionId.value = String(stopped.session_id)
+      if (nativeTaskId.value && nativeSessionId.value
+        && !await readNativeHistory(nativeTaskId.value, nativeSessionId.value, controller.signal)) {
+        throw new Error('停止后的 Quick Ping 历史结果暂时不可用')
+      }
     } else {
       nativeState.value = '停止未确认'
       nativeError.value = '停止尚未确认完成，请稍后重试。'
