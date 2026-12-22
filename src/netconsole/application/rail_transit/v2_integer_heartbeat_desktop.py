@@ -26,6 +26,9 @@ class HeartbeatDurableRawFacts:
     def read_facts(self) -> tuple[Mapping[str, object], ...]:
         raise NotImplementedError
 
+    def close_after_confirmed_exit(self) -> None:
+        """Release any held durable owner only after runner drain and child exit."""
+
 
 HeartbeatRunner = Callable[..., None]
 
@@ -135,9 +138,12 @@ class IntegerHeartbeatDesktopRuntime:
             try:
                 self._thread.start()
             except BaseException:
-                self._lease.release()
-                self._lease = None
-                self._state = "READY"
+                self._state = "FAILED"
+                if self._thread.ident is None:
+                    self._runner_finished = True
+                    self._close_durable_owner()
+                    self._lease.release()
+                    self._lease = None
                 raise
 
     def request_shutdown(self) -> None:
@@ -171,11 +177,21 @@ class IntegerHeartbeatDesktopRuntime:
                     return False
                 if type(status) is not int:
                     return False
+            try:
+                self._close_durable_owner()
+            except Exception:
+                # Keep the process budget reserved while native ownership is uncertain.
+                return False
             lease.release()
             self._lease = None
             if self._state in {"RUNNING", "DRAIN_UNCONFIRMED"}:
                 self._state = "STOPPED" if self._stop.is_set() else "COMPLETED"
             return True
+
+    def _close_durable_owner(self) -> None:
+        close = getattr(self._approval.durable, "close_after_confirmed_exit", None)
+        if callable(close):
+            close()
 
     def readback(self) -> tuple[dict[str, object], ...]:
         rows = self._approval.durable.read_facts()

@@ -195,21 +195,31 @@ def _cold_project(root, folder, held, slot, seal):
     return _project(slot, payload, stamp, timeout, seal)
 
 
+def _persist_held_heartbeat_slot(site, root, folder, history, slot, payload, received_at, timeout_ms, retain=None):
+    """Persist one pair under an already held run/slot reservation."""
+    receipt, seal = _receipt(slot, payload, received_at, timeout_ms)
+    _publish_approved_empty_pair(
+        root, folder, sequence=slot.sequence, raw_file_id=slot.raw_file_id,
+        receipt_file_id=slot.receipt_file_id, payload=payload, receipt=receipt,
+        payload_limit=FPING_OUTPUT_LIMIT, receipt_limit=_RECEIPT_LIMIT,
+    )
+    with ExitStack() as pair_readers:
+        expected = _cold_project(root, folder, pair_readers, slot, seal)
+        if retain is not None and retain(slot, seal) is not True:
+            raise ValueError("Heartbeat independent seal retention not confirmed; preserve Raw")
+        rows = publish_native_heartbeat_fact(site, history, slot.scope()[:2], expected)
+    return seal, rows
+
+
 def persist_heartbeat_native_slot(slot, payload: bytes, received_at: str, timeout_ms: int):
     """Flush Raw then receipt, verify cold, and commit only exact valid facts."""
     if runtime_mode() is not RuntimeMode.DESKTOP or type(slot) is not TrustedHeartbeatNativeSlot:
         raise PermissionError("Heartbeat requires independently approved Desktop native slot")
-    receipt, seal = _receipt(slot, payload, received_at, timeout_ms)
-    with _held(slot, writer=True) as (site, root, folder, history, held):
+    with _held(slot, writer=True) as (site, root, folder, history, _held_pins):
         require_current_heartbeat_target(site, slot)
-        _publish_approved_empty_pair(
-            root, folder, sequence=slot.sequence, raw_file_id=slot.raw_file_id,
-            receipt_file_id=slot.receipt_file_id, payload=payload, receipt=receipt,
-            payload_limit=FPING_OUTPUT_LIMIT, receipt_limit=_RECEIPT_LIMIT,
+        return _persist_held_heartbeat_slot(
+            site, root, folder, history, slot, payload, received_at, timeout_ms,
         )
-        expected = _cold_project(root, folder, held, slot, seal)
-        rows = publish_native_heartbeat_fact(site, history, slot.scope()[:2], expected)
-    return seal, rows
 
 
 def read_heartbeat_native_slot(approval):
