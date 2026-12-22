@@ -10,6 +10,7 @@ from fastapi import FastAPI, HTTPException, Query, Response
 
 from netconsole.application.rail_transit.v2_integer_syslog_desktop import IntegerSyslogDesktopRuntime
 from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import PublishedQuickPingCompletion
+from netconsole.application.rail_transit.v2_persistent_quick_ping_native import quick_ping_configuration
 from netconsole.application.rail_transit.v2_integer_syslog_desktop import (
     SyslogListenerConfig, syslog_listener_revision,
 )
@@ -381,7 +382,7 @@ def open_v2_persistent_catalog(
 
         @app.get("/api/v2/integer/quick-ping/target")
         def quick_ping_target(response: Response, site_id: str, launch_id: str) -> dict:
-            """Expose the already approved target for renderer selection only."""
+            """Expose the approved target and finite operation preview for renderer selection."""
             scope(site_id, response)
             if launch_id != binding["launch_id"]:
                 raise HTTPException(409, "persistent V2 launch scope changed", headers=_NO_STORE)
@@ -396,6 +397,7 @@ def open_v2_persistent_catalog(
                 "address_id": encode_id(target.address_id),
                 "role": target.role,
                 "address": quick_ping_history.approval.start.approved_address,
+                "configuration": quick_ping_configuration(),
             }
 
         @app.post("/api/v2/integer/quick-ping/start")
@@ -436,7 +438,7 @@ def open_v2_persistent_catalog(
                             type(completion) is not PublishedQuickPingCompletion
                             or completion.admitted != application.approval.start.approved_admission
                             or completion.launch_id != binding["launch_id"]
-                            or completion.probes != 3
+                            or completion.probes != quick_ping_configuration()["probe_count"]
                         ):
                             raise RuntimeError("Quick Ping completion scope changed")
                         facts = completion.probes
@@ -486,8 +488,6 @@ def open_v2_persistent_catalog(
                 raise HTTPException(403, "operator Quick Ping History approval required", headers=_NO_STORE)
             ranged = received_from is not None or received_before is not None
             paged = after_probe_sequence is not None or limit is not None or ranged
-            if paged and prior_launch_id is None:
-                raise HTTPException(400, "Quick Ping History paging requires a prior launch", headers=_NO_STORE)
             requested_task, requested_session = _optional_id(task_id), _optional_id(session_id)
             if prior_launch_id is None:
                 admitted = quick_ping_history.approval.start.approved_admission
@@ -516,12 +516,12 @@ def open_v2_persistent_catalog(
                     # address identity, not the original literal IP. Never infer
                     # a historical address from current mutable Static.
                     approved_address = None
-                    if paged:
-                        probes, cursor = page_verified_quick_ping_history(
-                            probes, after=after_probe_sequence, limit=3 if limit is None else limit,
-                            received_range=received_range,
-                        )
-                        page_meta = {"has_more": cursor is not None, "next_cursor": cursor}
+                if paged:
+                    probes, cursor = page_verified_quick_ping_history(
+                        probes, after=after_probe_sequence, limit=3 if limit is None else limit,
+                        received_range=received_range,
+                    )
+                    page_meta = {"has_more": cursor is not None, "next_cursor": cursor}
             except PermissionError:
                 raise HTTPException(403, "operator Quick Ping History approval required", headers=_NO_STORE) from None
             except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):

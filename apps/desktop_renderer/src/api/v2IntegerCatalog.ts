@@ -123,6 +123,13 @@ export interface IntegerQuickPingStart {
   completion_witness?: 'PERSISTED' | 'UNCONFIRMED' | 'NOT_REQUESTED'
 }
 
+export interface IntegerQuickPingConfiguration {
+  packet_size: number
+  probe_count: number
+  interval_ms: number
+  timeout_ms: number
+}
+
 export interface IntegerQuickPingApprovedTarget {
   model: 'netconsole-v2-integer'
   schema_version: 1
@@ -132,6 +139,7 @@ export interface IntegerQuickPingApprovedTarget {
   address_id: IntegerWireId
   role: 'PRIMARY' | 'BACKUP'
   address: string
+  configuration: IntegerQuickPingConfiguration
 }
 
 export interface IntegerQuickPingFact {

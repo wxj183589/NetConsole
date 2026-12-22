@@ -26,6 +26,9 @@ from netconsole.storage.v2_windows_capture_probe import _Win32
 from netconsole.services.job_center.local_process_adapter import default_process_budget
 
 _LOOPBACK = "127.0.0.1"
+_PACKET_SIZE = 64
+_PROBE_COUNT = 3
+_INTERVAL_MS = 100
 _TIMEOUT_MS = 100
 _PINNED_FILES = {
     "fping.exe": "1d9758eb14e99123f5217020cbc19d8ecfd18a5a8afcd727e9b310c6edd53c1e",
@@ -33,6 +36,15 @@ _PINNED_FILES = {
 }
 _TOOL_DIR = Path(__file__).resolve().parents[4] / "resources" / "tools" / "windows-x64" / "fping"
 _EOF = object()
+
+
+def quick_ping_configuration() -> dict[str, int]:
+    return {
+        "packet_size": _PACKET_SIZE,
+        "probe_count": _PROBE_COUNT,
+        "interval_ms": _INTERVAL_MS,
+        "timeout_ms": _TIMEOUT_MS,
+    }
 
 
 def _loopback_command(exe: Path, target: str) -> list[str]:
@@ -50,7 +62,10 @@ def _fping_command(exe: Path, target: str) -> list[str]:
         raise ValueError("formal Quick Ping requires a canonical IP target") from exc
     if str(address) != target or address.is_unspecified or address.is_multicast:
         raise ValueError("formal Quick Ping target must be a usable canonical IP")
-    return [str(exe), "-J", "-b", "64", "-c", "3", "-p", "100", "-t", str(_TIMEOUT_MS), target]
+    return [
+        str(exe), "-J", "-b", str(_PACKET_SIZE), "-c", str(_PROBE_COUNT),
+        "-p", str(_INTERVAL_MS), "-t", str(_TIMEOUT_MS), target,
+    ]
 
 
 def _tool_directory() -> Path:
