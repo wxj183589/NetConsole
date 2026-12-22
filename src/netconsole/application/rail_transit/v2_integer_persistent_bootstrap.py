@@ -110,8 +110,12 @@ class IntegerPersistentBootstrapOperator:
                     _verify_staging_directory(admission, stage)
                     foundation._build_integer_site(
                         stage, site_id, snapshot=snapshot, include_formal_quick_ping=True, include_formal_syslog=True,
+                        include_formal_heartbeat=True,
                     )
-                    _verify_built_site(stage, site_id, require_formal_quick_ping=True, require_formal_syslog=True)
+                    _verify_built_site(
+                        stage, site_id, require_formal_quick_ping=True, require_formal_syslog=True,
+                        require_formal_heartbeat=True,
+                    )
                     _verify_staging_directory(admission, stage)
                     _rename_no_replace(stage, target)
                     _verify_published_site(admission, target, site_id)
@@ -209,10 +213,16 @@ class IntegerPersistentAddSiteOperator:
                 raise FileExistsError("unfinished additive site staging evidence requires independent review")
             stage = _new_stage(root, site_id)
             _verify_staging_directory(admission, stage)
-            foundation._build_integer_site(stage, site_id, snapshot=snapshot, include_formal_quick_ping=True)
-            # The verified folder has the exact four stores and layers. Only
-            # this complete private stage ever receives a site admission receipt.
-            _verify_built_site(stage, site_id, require_formal_quick_ping=True)
+            foundation._build_integer_site(
+                stage, site_id, snapshot=snapshot, include_formal_quick_ping=True,
+                include_formal_syslog=True, include_formal_heartbeat=True,
+            )
+            # Fresh additive sites have the same storage capabilities as a
+            # fresh primary site; no runtime collector approval is conferred.
+            _verify_built_site(
+                stage, site_id, require_formal_quick_ping=True,
+                require_formal_syslog=True, require_formal_heartbeat=True,
+            )
             ready_bytes = _additive_ready_bytes(self._pin)
             marker = stage / PERSISTENT_ADD_SITE_MARKER_NAME
             _write_exclusive(marker, ready_bytes)
@@ -381,7 +391,9 @@ def _verify_published_site(admission: HeldPrivateWindowsDirectory, folder: Path,
     admission.acl.check(handle, protected=False)
     if int(identity.volume) != int(admission.volume_id, 16):
         raise ValueError("published V2 site crossed the pinned root volume")
-    _verify_built_site(folder, site_id, require_formal_quick_ping=True, require_formal_syslog=True)
+    _verify_built_site(
+        folder, site_id, require_formal_quick_ping=True, require_formal_syslog=True, require_formal_heartbeat=True,
+    )
 
 
 def _marker_bytes(pin: IntegerPersistentBootstrapPin, *, state: str) -> bytes:
@@ -467,6 +479,7 @@ def _restore_incomplete_marker(
 
 def _verify_built_site(
     folder: Path, site_id: int, *, require_formal_quick_ping: bool = False, require_formal_syslog: bool = False,
+    require_formal_heartbeat: bool = False,
 ) -> None:
     safe_path(folder)
     expected = {*(f"{domain}.sqlite3" for domain in foundation._STORES), *foundation._DATA_LAYERS, "ready"}
@@ -492,6 +505,8 @@ def _verify_built_site(
                 foundation._verify_formal_quick_ping_schema(connection, domain)
             if require_formal_syslog and domain in foundation._FORMAL_SYSLOG_SCHEMA:
                 foundation._verify_formal_syslog_schema(connection, domain)
+            if require_formal_heartbeat and domain == "history":
+                foundation._verify_formal_heartbeat_schema(connection)
 
 
 __all__ = [

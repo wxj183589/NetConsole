@@ -119,6 +119,40 @@ def _verify_formal_syslog_schema(connection: sqlite3.Connection, domain: str) ->
         raise ValueError("Syslog History schema cannot contain triggers")
 
 
+_HEARTBEAT_FACTS_DDL = """CREATE TABLE heartbeat_facts (
+    run_id INTEGER NOT NULL CHECK(run_id > 0),
+    sequence INTEGER NOT NULL CHECK(sequence > 0),
+    site_id INTEGER NOT NULL CHECK(site_id > 0),
+    source_id INTEGER NOT NULL CHECK(source_id > 0),
+    generation_id INTEGER NOT NULL CHECK(generation_id > 0),
+    device_id INTEGER NOT NULL CHECK(device_id > 0),
+    address_id INTEGER NOT NULL CHECK(address_id > 0),
+    role TEXT NOT NULL CHECK(role IN ('PRIMARY','BACKUP')),
+    target TEXT NOT NULL,
+    received_at TEXT NOT NULL,
+    probe_sequence INTEGER NOT NULL CHECK(probe_sequence >= 0),
+    outcome TEXT NOT NULL CHECK(outcome IN ('REPLY','NO_REPLY')),
+    rtt_ms REAL,
+    timeout_ms INTEGER NOT NULL CHECK(timeout_ms BETWEEN 1 AND 60000),
+    receipt_sha256 TEXT NOT NULL CHECK(length(receipt_sha256)=64),
+    CHECK((outcome='REPLY' AND rtt_ms IS NOT NULL AND rtt_ms BETWEEN 0 AND 60000)
+       OR (outcome='NO_REPLY' AND rtt_ms IS NULL)),
+    PRIMARY KEY(run_id,sequence)
+) STRICT, WITHOUT ROWID"""
+
+
+def _verify_formal_heartbeat_schema(connection: sqlite3.Connection) -> None:
+    row = connection.execute(
+        "SELECT sql FROM sqlite_schema WHERE type='table' AND name='heartbeat_facts'",
+    ).fetchone()
+    if row is None or " ".join(row[0].split()) != " ".join(_HEARTBEAT_FACTS_DDL.split()):
+        raise ValueError("Heartbeat History schema not independently provisioned; existing data was not upgraded")
+    if connection.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name='heartbeat_facts'",
+    ).fetchone():
+        raise ValueError("Heartbeat History schema cannot contain triggers")
+
+
 _FIT_AP_OPTICAL_DDL = """CREATE TABLE fit_ap_optical_current (
     observation_id INTEGER PRIMARY KEY CHECK(observation_id > 0),
     fit_ap_id INTEGER NOT NULL CHECK(fit_ap_id > 0),
@@ -773,14 +807,16 @@ def _create_new_site(site: IntegerSite, *, snapshot: StaticSnapshotPreflight | N
 def _build_integer_site(
     folder: Path, site_id: int, *, snapshot: StaticSnapshotPreflight | None = None,
     include_heartbeat_test_history: bool = False, include_formal_quick_ping: bool = False,
-    include_formal_syslog: bool = False,
+    include_formal_syslog: bool = False, include_formal_heartbeat: bool = False,
 ) -> None:
     """Build one already-admitted directory with the canonical V2 foundation."""
     site_id = require_id(site_id)
     if not isinstance(folder, Path) or not folder.is_dir():
         raise ValueError("integer site build directory must already exist")
-    if (include_formal_quick_ping or include_formal_syslog) and (include_heartbeat_test_history or any(folder.iterdir())):
-        capability = "Quick Ping" if include_formal_quick_ping else "Syslog"
+    if (include_formal_quick_ping or include_formal_syslog or include_formal_heartbeat) and (
+        include_heartbeat_test_history or any(folder.iterdir())
+    ):
+        capability = "Quick Ping" if include_formal_quick_ping else "Syslog" if include_formal_syslog else "Heartbeat"
         raise ValueError(f"formal {capability} provisioning requires a fresh non-TEST stage")
     if include_heartbeat_test_history:
         _scoped(folder.parent)
@@ -803,6 +839,8 @@ def _build_integer_site(
             if include_formal_syslog and domain in _FORMAL_SYSLOG_SCHEMA:
                 for _kind, _name, _table, ddl in _FORMAL_SYSLOG_SCHEMA[domain]:
                     connection.execute(ddl)
+            if include_formal_heartbeat and domain == "history":
+                connection.execute(_HEARTBEAT_FACTS_DDL)
             if include_heartbeat_test_history and domain == "history":
                 connection.execute(_HEARTBEAT_TEST_HISTORY_DDL)
             if snapshot is not None and domain == "static":

@@ -2,6 +2,8 @@
 
 from collections.abc import Callable
 from dataclasses import dataclass, field
+from datetime import datetime
+import re
 
 from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (
     TrustedQuickPingCompletedReadApproval, TrustedQuickPingFactsApproval,
@@ -108,8 +110,35 @@ class TrustedQuickPingPriorRunReader:
         return self.enrollment == enrollment and self.current_launch_id == launch_id
 
 
+_RECEIVE_TIMESTAMP = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}[Tt][0-9]{2}:[0-9]{2}:[0-9]{2}"
+    r"(?:\.[0-9]{1,6})?(?:[Zz]|[+-](?:[01][0-9]|2[0-3]):[0-5][0-9])"
+)
+
+
+def parse_quick_ping_history_range(
+    received_from: str | None, received_before: str | None,
+) -> tuple[datetime, datetime] | None:
+    """Validate a paired offset-aware receive window before accessing the store."""
+    if received_from is None and received_before is None:
+        return None
+    if any(
+        type(value) is not str or _RECEIVE_TIMESTAMP.fullmatch(value) is None
+        for value in (received_from, received_before)
+    ):
+        raise ValueError("Quick Ping History requires a paired RFC3339 receive range")
+    start, end = (
+        datetime.fromisoformat(value.replace("t", "T").replace("z", "Z"))
+        for value in (received_from, received_before)
+    )
+    if start >= end:
+        raise ValueError("Quick Ping History receive range must be nonempty and increasing")
+    return start, end
+
+
 def page_verified_quick_ping_history(
     probes: tuple[PublishedQuickPingFact, ...], *, after: int | None, limit: int,
+    received_range: tuple[datetime, datetime] | None = None,
 ) -> tuple[tuple[PublishedQuickPingFact, ...], int | None]:
     """Page only after the entire approved run was cold-verified."""
     if (
@@ -118,6 +147,15 @@ def page_verified_quick_ping_history(
         or tuple(probe.probe_sequence for probe in probes) != (0, 1, 2)
     ):
         raise ValueError("Quick Ping History page requires a verified ordered three-probe run")
-    eligible = tuple(probe for probe in probes if after is None or probe.probe_sequence > after)
+    # Sequence remains authoritative for stable pagination even when the
+    # observed UTC clock moves backward during the original capture.
+    eligible = tuple(
+        probe for probe in probes
+        if (after is None or probe.probe_sequence > after)
+        and (
+            received_range is None
+            or received_range[0] <= datetime.fromisoformat(probe.received_at) < received_range[1]
+        )
+    )
     page = eligible[:limit]
     return page, page[-1].probe_sequence if len(eligible) > limit else None

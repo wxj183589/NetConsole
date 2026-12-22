@@ -14,7 +14,7 @@ from time import monotonic
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import TrustedQuickPingDispatchApproval
 from netconsole.application.rail_transit.v2_persistent_quick_ping_raw import TrustedQuickPingRawSlot
 from netconsole.application.rail_transit.v2_persistent_quick_ping_runner import (
-    BoundedQuickPingRawRun, _BoundedQuickPingOwner,
+    BoundedQuickPingRawRun, _BoundedQuickPingOwner, _ProvenQuickPingPrelaunchRejection,
 )
 from netconsole.core.ping.fping_v5_runner import FPING_OUTPUT_LIMIT, _stop_process, resolve_fping_v5_paths
 from netconsole.core.runtime_environment import runtime_mode
@@ -166,16 +166,24 @@ class _FiniteNativeChild:
 
 def _spawn_fping(target: str, count: int, elapsed: float) -> _FiniteNativeChild:
     if not 4 <= count <= 8 or not 0 < elapsed <= 5:
-        raise ValueError("formal Quick Ping requires explicit Raw capacity for data and summary")
+        raise _ProvenQuickPingPrelaunchRejection(
+            "formal Quick Ping requires explicit Raw capacity for data and summary",
+        )
     budget_lease = default_process_budget().reserve()
     tools = ExitStack()
     try:
-        exe = _pin_tools(tools)
-        deadline = monotonic() + elapsed
+        try:
+            exe = _pin_tools(tools)
+            deadline = monotonic() + elapsed
+            command = _fping_command(exe, target)
+            env = {k: v for k, v in os.environ.items() if k.upper() != "NETCONSOLE_FPING_HEARTBEAT"}
+        except Exception as error:
+            # Only this preparation block knows that Popen has not been
+            # invoked. Errors from Popen itself must not imply that proof.
+            raise _ProvenQuickPingPrelaunchRejection("formal Quick Ping prelaunch rejected") from error
         process = subprocess.Popen(
-            _fping_command(exe, target), cwd=exe.parent, stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=False,
-            env={k: v for k, v in os.environ.items() if k.upper() != "NETCONSOLE_FPING_HEARTBEAT"},
+            command, cwd=exe.parent, stdout=subprocess.PIPE,
+            stderr=subprocess.STDOUT, stdin=subprocess.DEVNULL, text=False, env=env,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except BaseException:
@@ -187,7 +195,9 @@ def _spawn_fping(target: str, count: int, elapsed: float) -> _FiniteNativeChild:
 
 def _spawn_loopback(target: str, count: int, elapsed: float) -> _FiniteNativeChild:
     if target != _LOOPBACK or not 4 <= count <= 8 or not 0 < elapsed <= 5:
-        raise ValueError("finite native trial requires explicit Raw capacity for data and summary")
+        raise _ProvenQuickPingPrelaunchRejection(
+            "finite native trial requires explicit Raw capacity for data and summary",
+        )
     return _spawn_fping(target, count, elapsed)
 
 

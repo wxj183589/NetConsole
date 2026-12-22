@@ -75,6 +75,8 @@ def read_fit_ap_optical_current(site, *, fit_ap_id: int, address_id: int, after:
     ):
         raise ValueError("invalid optical cursor or limit")
     with closing(site._open("static")) as static:
+        static.execute("PRAGMA query_only=ON")
+        static.execute("BEGIN")
         parent = static.execute(
             """SELECT relation.ac_id FROM fit_ap_ac AS relation
                JOIN devices AS ap ON ap.device_id=relation.fit_ap_id
@@ -99,8 +101,16 @@ def read_fit_ap_optical_current(site, *, fit_ap_id: int, address_id: int, after:
         if identities:
             placeholders = ",".join("?" for _ in identities)
             generations = dict(static.execute(
-                f"""SELECT source_id,max(generation_id) FROM source_generations JOIN sources USING(source_id)
-                   WHERE source_id IN ({placeholders}) GROUP BY source_id""", tuple(identities),
+                f"""SELECT g.source_id,g.generation_id FROM source_generations AS g JOIN sources USING(source_id)
+                   WHERE g.source_id IN ({placeholders})
+                     AND g.generation_id=(SELECT max(generation_id) FROM source_generations
+                                          WHERE source_id=g.source_id)
+                     AND EXISTS (SELECT 1 FROM source_device_bindings AS b
+                                 WHERE b.source_id=g.source_id AND b.generation_id=g.generation_id
+                                   AND b.device_id=?)
+                     AND EXISTS (SELECT 1 FROM source_device_bindings AS b
+                                 WHERE b.source_id=g.source_id AND b.generation_id=g.generation_id
+                                   AND b.device_id=?)""", (*identities, fit_ap_id, parent[0]),
             ))
         return [
             row for row in page if row[1] == parent[0] and generations.get(row[2]) == row[3]
