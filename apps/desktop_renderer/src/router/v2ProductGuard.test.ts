@@ -25,4 +25,24 @@ describe('V2 product route guard', () => {
   it('does not require a mutable URL marker after a router URL change', () => {
     expect(enforceV2ProductRoute({ name: 'device-management', query: { tab: 'syslog' }, meta: {} } as never, true)).toBeUndefined()
   })
+
+  it('normalizes the mature ground route to the supported Quick Ping tab', () => {
+    expect(enforceV2ProductRoute(route('ground-unattended'), true)).toEqual({
+      name: 'ground-unattended', query: { tab: 'quick-ping' }, hash: '',
+    })
+    expect(enforceV2ProductRoute(route('ground-unattended', '地面无人值守'), true)).toEqual({
+      name: 'ground-unattended', query: { tab: 'quick-ping' }, hash: '',
+    })
+    expect(enforceV2ProductRoute({
+      name: 'ground-unattended', query: { tab: 'quick-ping' }, meta: {}, hash: '',
+    } as never, true)).toBeUndefined()
+  })
+
+  it('fails closed for unsupported V2 ground tabs', () => {
+    expect(enforceV2ProductRoute({
+      name: 'ground-unattended', query: { tab: 'syslog' }, meta: { title: '地面无人值守' }, hash: '',
+    } as never, true)).toEqual({
+      name: 'v2-product-unavailable', query: { feature: '地面无人值守 / syslog' }, hash: '',
+    })
+  })
 })

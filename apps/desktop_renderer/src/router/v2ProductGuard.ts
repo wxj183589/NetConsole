@@ -21,6 +21,22 @@ export function enforceV2ProductRoute(
       hash: to.hash,
     }
   }
+  if (String(to.name) === 'ground-unattended') {
+    const tab = typeof to.query.tab === 'string' ? to.query.tab : ''
+    if (tab === 'quick-ping') return undefined
+    if (!tab) {
+      return {
+        name: 'ground-unattended',
+        query: { ...to.query, tab: 'quick-ping' },
+        hash: to.hash,
+      }
+    }
+    return {
+      name: 'v2-product-unavailable',
+      query: { feature: to.meta.title ? `${String(to.meta.title)} / ${tab}` : tab },
+      hash: to.hash,
+    }
+  }
   if (V2_PRODUCT_ROUTES.has(String(to.name))) return undefined
   return {
     name: 'v2-product-unavailable',
