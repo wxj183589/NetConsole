@@ -1,0 +1,373 @@
+"""Actual managed product child loopback and durable launch closure, synthetic DATA only."""
+
+from contextlib import ExitStack, contextmanager, nullcontext
+from hashlib import sha256
+import http.client
+import json
+import os
+from pathlib import Path
+from queue import Queue
+import subprocess
+import sys
+from threading import Event, Thread
+from types import SimpleNamespace
+from time import monotonic, sleep
+
+import pytest
+
+from netconsole.backend import v2_persistent_catalog as catalog
+from netconsole.backend import v2_persistent_catalog_child as managed
+from netconsole.backend import v2_persistent_product_child as product
+from netconsole.backend import v2_product_native_launch as launch
+from netconsole.backend import v2_product_launch_rotation as rotation
+from netconsole.storage import v2_catalog_operator_receipt as controls, v2_host_operator_approval as approval_storage
+from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
+from test_v2_persistent_syslog_raw_run import RunDriver
+from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.storage import v2_persistent_bootstrap as storage
+from test_v2_product_heartbeat_approval import _product_fixture, _LAUNCH
+from test_v2_product_native_launch import launch_record, stage
+
+_TOKEN = "synthetic-launch-lifecycle-child-token"
+_HEADERS = {"x-netconsole-session": _TOKEN}
+
+
+def _serve_fixture(folder: Path, pending=False, expired=False):
+    assert "test-data" in folder.parts and os.environ["NETCONSOLE_RUNTIME_MODE"] == "test"
+    with pytest.MonkeyPatch.context() as mp:
+        f = _product_fixture(mp, folder, native=False)
+        enrollment = f.slot.reservation.enrollment
+        record = launch_record(f.receipt)
+        if expired:
+            record.update(issued_at_unix=1, expires_at_unix=2)
+        stage(f.control, record)
+        if pending:
+            f.stage(f.record)
+        mp.setattr(launch, "_write_marker_handle", f.driver.flush)
+        mp.setattr(rotation, "_protected_profile", approval_storage._protected_profile)
+        # First synthetic child has no independently confirmed stopped owner.
+        # Emulate its OS identity handle only; the second child exercises the
+        # full rotation with stopped proof, and the native Windows test below
+        # continues to use the actual kernel rename/exclusion implementation.
+        @contextmanager
+        def first_rename_pin(control, path):
+            with ExitStack() as held:
+                yield rotation._pin_raw_object(control, path, held)
+
+        @contextmanager
+        def first_stopped(_receipt):
+            raise PermissionError("first synthetic child has no stopped-owner proof")
+            yield  # pragma: no cover
+
+        mp.setattr(rotation, "_rename_ticket", first_rename_pin)
+        mp.setattr(rotation, "_stopped_data", first_stopped)
+        mp.setattr(managed, "read_fixed_catalog_selection", lambda _: f.selection)
+        mp.setattr(managed, "read_approved_catalog_receipt", lambda *_a, **_k: f.receipt)
+        mp.setattr(managed, "read_fixed_catalog_roster", lambda *_: {})
+        mp.setattr(storage, "pin_operator_private_windows_profile", lambda _: nullcontext())
+        mp.setattr(managed, "_mount_fixed_renderer", lambda _: None)
+
+        def absent(*_args):
+            raise FileNotFoundError("fixture has no other grants")
+        mp.setattr(managed, "open_static_export_destination", absent)
+        mp.setattr(managed, "read_static_catalog_import_approval", absent)
+
+        @contextmanager
+        def lease(value):
+            assert value == enrollment
+            closed = Event()
+            try:
+                yield _ReadOnlySite(f.directory, enrollment.site_id, closed)
+            finally:
+                closed.set()
+        mp.setattr(catalog, "open_pinned_catalog_scope", lease)
+        mp.setattr(catalog, "open_pinned_live_static_catalog_scope", lambda value: lease(value.catalog))
+        return product.serve_product_from_parent(sys.stdin, sys.stdout)
+
+
+def _serve_reopened_fixture(folder: Path, active=False):
+    """A second OS process, same retained synthetic DATA and CONTROL bytes."""
+    assert "test-data" in folder.parts and os.environ["NETCONSOLE_RUNTIME_MODE"] == "test"
+    profile = folder / "synthetic-operator-control"
+    root = folder / "fixture"
+    volume = "000000000000000b"
+    with pytest.MonkeyPatch.context() as mp:
+        mp.setattr(controls, "_BOUNDARY_NAMES", frozenset())
+        selection = controls.ApprovedCatalogSelection(
+            controls.TrustedCatalogReceiptLocation(profile, volume, "43"*16), 12,
+        )
+        receipt = controls.ApprovedCatalogReceipt(root, volume, "2"*32, 12, 3, "3"*64, "1"*64)
+        enrollment = TrustedV2CatalogEnrollment(root, 12, "1"*64, volume, "2"*32, "3"*64)
+        class Driver(RunDriver):
+            def rewind(self, _handle):
+                pass
+            def read_snapshot(self, handle, size):
+                assert handle in self.handles
+                return handle.read_bytes()[:size]
+        driver = Driver(root / "12" / "raw")
+        driver.ids[profile] = bytes.fromhex(selection.location.file_id)
+        driver.ids[profile / "heartbeat-evidence"] = bytes.fromhex("42"*16)
+
+        @contextmanager
+        def protected(path):
+            assert path in (profile, profile / "heartbeat-evidence")
+            native = SimpleNamespace(api=driver, acl=SimpleNamespace(check=lambda *_a, **_k: None),
+                                     volume_id=volume, file_id=driver.ids[path].hex())
+            # Mirror native directory read sharing, preserving per-file
+            # exclusive fake handle checks.
+            if path in driver.handles:
+                yield native
+                return
+            with ExitStack() as held:
+                driver.open_checked(path, held, directory=True, read_control=True)
+                yield native
+
+        @contextmanager
+        def lease(value):
+            assert value == enrollment
+            closed = Event()
+            try:
+                yield _ReadOnlySite(root / "12", 12, closed)
+            finally:
+                closed.set()
+
+        @contextmanager
+        def stopped(candidate):
+            assert candidate == receipt
+            if active:
+                raise PermissionError("synthetic native sharing violation")
+            with lease(enrollment) as site:
+                yield site
+
+        @contextmanager
+        def rename_pin(control, path):
+            with ExitStack() as held:
+                yield rotation._pin_raw_object(control, path, held)
+
+        def move(handle, archive):
+            assert not archive.exists()
+            handle.rename(archive)
+            driver.ids[archive] = driver.ids.pop(handle)
+
+        # Only OS identity and sharing/rename seams are emulated. Actual
+        # product launch routing, proof validation and new ticket writes run.
+        mp.setattr(approval_storage, "_protected_profile", protected)
+        mp.setattr(rotation, "_protected_profile", protected)
+        mp.setattr(rotation, "_stopped_data", stopped)
+        mp.setattr(rotation, "_rename_ticket", rename_pin)
+        mp.setattr(rotation, "_move_ticket", move)
+        mp.setattr(rotation, "_write_marker_handle", driver.flush)
+        mp.setattr(launch, "_write_marker_handle", driver.flush)
+        mp.setattr(managed, "read_fixed_catalog_selection", lambda _: selection)
+        mp.setattr(managed, "read_approved_catalog_receipt", lambda *_a, **_k: receipt)
+        mp.setattr(managed, "read_fixed_catalog_roster", lambda *_: {})
+        mp.setattr(storage, "pin_operator_private_windows_profile", lambda _: nullcontext())
+        mp.setattr(managed, "_mount_fixed_renderer", lambda _: None)
+        def absent(*_args):
+            raise FileNotFoundError
+        mp.setattr(managed, "open_static_export_destination", absent)
+        mp.setattr(managed, "read_static_catalog_import_approval", absent)
+        mp.setattr(catalog, "open_pinned_catalog_scope", lease)
+        return product.serve_product_from_parent(sys.stdin, sys.stdout)
+
+
+@contextmanager
+def _process(folder, source, first, *, pending=False, active=False, expired=False):
+    env = os.environ.copy()
+    env["PYTHONPATH"] = os.pathsep.join((str(source / "src"), str(source / "tests"), env.get("PYTHONPATH", "")))
+    helper = "_serve_fixture" if first else "_serve_reopened_fixture"
+    arguments = f"{pending!r}, {expired!r}" if first else f"{active!r}"
+    command = [sys.executable, "-c", f"from pathlib import Path; from test_v2_native_launch_lifecycle_child import {helper}; "
+               f"import sys; raise SystemExit({helper}(Path(sys.argv[1]), {arguments}))", str(folder)]
+    events = Queue()
+    with (folder / ("first-stderr.log" if first else "second-stderr.log")).open("w", encoding="utf-8") as log:
+        process = subprocess.Popen(command, cwd=source, env=env, stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                   stderr=log, text=True, encoding="utf-8")
+        assert process.stdin is not None and process.stdout is not None
+        def pump():
+            for line in process.stdout:
+                events.put(line)
+        reader = Thread(target=pump, daemon=True)
+        reader.start()
+        try:
+            wire = {"schema": 1, "profile": "persistent-readonly", "session_token": _TOKEN,
+                    "operator_directory": str(folder), "launch_id": "b"*32}
+            process.stdin.write(json.dumps(wire) + "\n")
+            process.stdin.flush()
+            event = json.loads(events.get(timeout=25))
+            assert event["event"] == "listening", event
+            deadline = monotonic() + 15
+            while True:
+                connection = http.client.HTTPConnection("127.0.0.1", event["port"], timeout=2)
+                try:
+                    connection.request("GET", "/api/v2/integer/ready", headers=_HEADERS)
+                    response = connection.getresponse()
+                    if response.status == 200:
+                        assert json.loads(response.read())["launch_id"] == event["launch_id"]
+                        break
+                except (OSError, http.client.HTTPException):
+                    pass
+                finally:
+                    connection.close()
+                assert process.poll() is None and monotonic() < deadline
+                sleep(0.05)
+            yield process, events, event
+        finally:
+            if not process.stdin.closed:
+                process.stdin.close()
+            if process.poll() is None:
+                process.kill()
+                process.wait(timeout=5)
+            process.stdout.close()
+            reader.join(timeout=2)
+
+
+@pytest.mark.parametrize("case", ["normal", "abrupt", "pending", "active", "expired"])
+def test_managed_child_close_evidence_requires_positive_owned_exit(tmp_path, case):
+    folder = tmp_path / "child"
+    folder.mkdir()
+    source = Path(__file__).resolve().parents[1]
+    with _process(folder, source, True, pending=case == "pending", expired=case == "expired") as (process, events, event):
+        assert event["launch_id"] == ("b"*32 if case == "expired" else _LAUNCH)
+        profile = folder / "synthetic-operator-control"
+        intent = (profile / launch._FILENAME).read_bytes()
+        consumed_path = profile / f"product-native-launch-{_LAUNCH}-consumed.proof"
+        consumed = None if case == "expired" else consumed_path.read_bytes()
+        closed = profile / f"product-native-launch-{_LAUNCH}-closed.proof"
+        assert not closed.exists()
+        database = folder / "fixture" / "12" / "history.sqlite3"
+        before = database.read_bytes()
+        if case == "abrupt":
+            process.kill()
+            assert process.wait(timeout=20) != 0
+            assert not closed.exists()
+        else:
+            process.stdin.close()
+            assert process.wait(timeout=20) == 0
+            assert json.loads(events.get(timeout=5)) == {"event": "closed"}
+            if case == "expired":
+                assert not closed.exists() and not consumed_path.exists()
+            else:
+                proof = json.loads(closed.read_bytes())
+                assert proof["launch_id"] == _LAUNCH
+                assert proof["intent_sha256"] == sha256(intent).hexdigest()
+                assert proof["consumed_sha256"] == sha256(consumed).hexdigest()
+        assert database.read_bytes() == before
+        assert (profile / launch._FILENAME).read_bytes() == intent
+        assert (consumed_path.read_bytes() if consumed_path.exists() else None) == consumed
+    with _process(folder, source, False, active=case == "active") as (process, events, event):
+        if case in {"normal", "expired"}:
+            assert event["launch_id"] not in (_LAUNCH, "b"*32)
+            assert (profile / f"product-native-launch-{_LAUNCH}-retired.json").read_bytes() == intent
+            assert json.loads((profile / launch._FILENAME).read_bytes())["launch_id"] == event["launch_id"]
+        else:
+            # Existing read-only Catalog fallback remains usable. No new
+            # approved launch or collector authorization is synthesized.
+            assert event["launch_id"] == "b"*32
+            assert (profile / launch._FILENAME).read_bytes() == intent
+            assert not (profile / f"product-native-launch-{_LAUNCH}-retired.json").exists()
+        assert database.read_bytes() == before
+        assert (consumed_path.read_bytes() if consumed_path.exists() else None) == consumed
+        # New identity or read-only fallback cannot acquire the old Heartbeat grant.
+        connection = http.client.HTTPConnection("127.0.0.1", event["port"], timeout=2)
+        try:
+            connection.request("GET", "/api/v2/integer/heartbeat/status?site_id=12&launch_id=" + event["launch_id"], headers=_HEADERS)
+            assert connection.getresponse().status == 403
+        finally:
+            connection.close()
+        process.stdin.close()
+        assert process.wait(timeout=20) == 0
+        assert json.loads(events.get(timeout=5)) == {"event": "closed"}
+
+
+@pytest.mark.skipif(os.name != "nt", reason="native Windows protected file rename and root marker exclusion")
+def test_native_rotation_same_identity_no_data_writes_after_verified_close(control_temp, monkeypatch):  # noqa: F811
+    from netconsole.application.rail_transit import v2_integer_persistent_bootstrap as bootstrap
+    from netconsole.core.runtime_mode import RuntimeMode
+    from netconsole.repositories.v2_persistent_catalog import open_pinned_catalog_scope
+    from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile, pin_persistent_windows_root
+    from test_v2_product_quick_ping_native_control import _acl
+
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
+    monkeypatch.delenv("NETCONSOLE_DEV_REAL_DATA", raising=False)
+    monkeypatch.setattr(bootstrap, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    root = control_temp / "synthetic-data"
+    root.mkdir()
+    _acl(root)
+    snapshot = launch._canonical({
+        "kind": "netconsole-v2-static-snapshot", "schema": 4, "site_id": 12,
+        "records": {
+            "organizations": [{"org_id": 1, "parent_org_id": None, "kind": "line", "name": "Synthetic line"}],
+            "devices": [{"device_id": 1, "name": "Synthetic device", "kind": "switch", "org_id": 1, "retired": False}],
+            "management_addresses": [{"address_id": 1, "device_id": 1, "role": "PRIMARY", "address": "127.0.0.1"}],
+            "ports": [], "fit_ap_ac": [], "rail_segments": [], "fit_ap_segments": [], "vehicles": [],
+            "site_profile": [{"site_id": 12, "display_name": "Synthetic", "line_org_id": 1}],
+            "syslog_settings": [{"site_id": 12, "bind_address": "127.0.0.1", "port": 1514,
+                                 "tcp_enabled": True, "udp_enabled": True}],
+        },
+    })
+    with pin_persistent_windows_root(root) as pinned:
+        pin = bootstrap.IntegerPersistentBootstrapPin(pinned.volume_id, pinned.file_id, 12, sha256(snapshot).hexdigest())
+    built = bootstrap.IntegerPersistentBootstrapOperator(root, pin, snapshot).construct()
+    receipt = controls.ApprovedCatalogReceipt(root, built.root_volume_id, built.root_file_id, 12, 3,
+                                              built.static_snapshot_sha256, built.ready_marker_sha256)
+    enrollment = TrustedV2CatalogEnrollment(root, 12, receipt.ready_marker_sha256, receipt.root_volume_id,
+                                            receipt.root_file_id, receipt.static_snapshot_sha256)
+    profile = control_temp / "synthetic-control"
+    profile.mkdir()
+    _acl(profile)
+    with pin_operator_private_windows_profile(profile) as native:
+        selection = controls.ApprovedCatalogSelection(controls.TrustedCatalogReceiptLocation(
+            profile, native.volume_id, native.file_id,
+        ), 12)
+    ticket, original = stage(profile, launch_record(receipt))
+    _acl(ticket)
+    with pin_operator_private_windows_profile(profile) as native, ExitStack() as held:
+        _, original_id = rotation._pin_raw_object(native, ticket, held)
+    before = {p.relative_to(root): sha256(p.read_bytes()).hexdigest() for p in root.rglob("*") if p.is_file()}
+    assert launch.consume_product_native_launch(selection, receipt) == _LAUNCH
+    launch.persist_product_native_launch_closed(selection, receipt, _LAUNCH)
+    # Real native share conflict, even with otherwise valid clean close proof.
+    with open_pinned_catalog_scope(enrollment):
+        with pytest.raises(OSError):
+            rotation.rotate_stopped_product_native_launch(selection, receipt)
+    assert ticket.read_bytes() == original
+    fresh = rotation.rotate_stopped_product_native_launch(selection, receipt)
+    archive = profile / f"product-native-launch-{_LAUNCH}-retired.json"
+    with pin_operator_private_windows_profile(profile) as native, ExitStack() as held:
+        _, moved_id = rotation._pin_raw_object(native, archive, held)
+    assert moved_id == original_id and archive.read_bytes() == original
+    assert fresh != _LAUNCH and launch.consume_product_native_launch(selection, receipt) == fresh
+    assert {p.relative_to(root): sha256(p.read_bytes()).hexdigest() for p in root.rglob("*") if p.is_file()} == before
+
+
+from test_v2_product_quick_ping_native_control import control_temp as control_temp  # noqa: E402
+
+
+def test_pending_quick_ping_grant_cannot_be_rebound_even_if_launch_closed(facts_trial, tmp_path, monkeypatch):
+    from test_v2_product_quick_ping_completion_preallocate import _fixture
+    from netconsole.backend import v2_product_quick_ping_completion_stage as completion
+    f = _fixture(facts_trial, tmp_path / "NetConsole-V2-Operator", monkeypatch)
+    with completion._protected_profile(f.profile) as control, ExitStack() as held:
+        closed = Event()
+        site = _ReadOnlySite(f.tasks.parent, f.receipt.site_id, closed)
+        try:
+            with pytest.raises(ValueError, match="completed task"):
+                rotation._spent_grants(f.selection, f.receipt, control, held, site, f.approved.launch_id)
+        finally:
+            closed.set()
+    f.facts.publish_verified_quick_ping_completion(
+        f.approved, f.proof(losses=(1,)), current_launch_id=f.approved.launch_id,
+    )
+    original = f.dispatch_file.read_bytes()
+    with completion._protected_profile(f.profile) as control, ExitStack() as held:
+        ended = Event()
+        try:
+            rotation._spent_grants(f.selection, f.receipt, control, held,
+                                   _ReadOnlySite(f.tasks.parent, f.receipt.site_id, ended), f.approved.launch_id)
+        finally:
+            ended.set()
+    assert f.dispatch_file.read_bytes() == original
+
+
+from test_v2_persistent_collector_lease import enrolled as enrolled, facts_trial as facts_trial, quick_ping as quick_ping  # noqa: E402

@@ -9,6 +9,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import * as api from '../api/siteStorage'
 import { clearSiteContext, setActiveSiteContext, setSiteContextMode } from '../stores/siteContext'
 import { useWorkspaceStore } from '../stores/workspace'
+import { SITE_CONTEXT_CHANGED_EVENT } from '../workspace/site-switch'
 import CurrentSiteIndicator from './CurrentSiteIndicator.vue'
 
 vi.mock('../api/siteStorage')
@@ -20,10 +21,16 @@ const runtime = vi.hoisted(() => ({
     runtime.listener = listener
     return runtime.unsubscribe
   }),
+  getRuntimeConfig: vi.fn(),
 }))
 
 vi.mock('../platform/runtime', () => ({
+  getRuntimeConfig: runtime.getRuntimeConfig,
   onPlatformRuntimeStatusChanged: runtime.onBackendStatusChanged,
+}))
+vi.mock('../api/v2IntegerCatalog', () => ({
+  getIntegerRuntimeReady: vi.fn(),
+  getIntegerCatalogSiteProfile: vi.fn(),
 }))
 
 async function mounted() {
@@ -56,7 +63,9 @@ async function mounted() {
 beforeEach(() => {
   vi.clearAllMocks()
   clearSiteContext()
+  setSiteContextMode('legacy')
   runtime.listener = undefined
+  runtime.getRuntimeConfig.mockReturnValue({ hostType: 'browser', apiBaseUrl: '' })
   vi.mocked(api.getActiveSiteRuntimeContext).mockResolvedValue({
     active_site_id: 'legacy-123456789abc',
     registry_revision: 'revision-1',
@@ -175,21 +184,45 @@ describe('CurrentSiteIndicator', () => {
     wrapper.unmount()
   })
 
-  it('keeps V2 site mode across backend restart without calling the legacy site API', async () => {
+  it('re-reads the native V2 site display across A to B to A without legacy site API calls', async () => {
+    const integerApi = await import('../api/v2IntegerCatalog')
+    let scope = { siteId: '41', launchId: 'a'.repeat(32) }
+    const siteNames: Record<string, string> = { '41': 'V2 测试局点-A', '42': 'V2 测试局点-B' }
+    runtime.getRuntimeConfig.mockImplementation(() => ({
+      hostType: 'electron', apiBaseUrl: 'http://127.0.0.1:8123', integerPersistentReadOnly: scope,
+    }))
+    vi.mocked(integerApi.getIntegerRuntimeReady).mockImplementation(async () => ({
+      model: 'netconsole-v2-integer', schema_version: 1, status: 'ready', profile: 'persistent-readonly',
+      site_id: scope.siteId, launch_id: scope.launchId,
+    }))
+    vi.mocked(integerApi.getIntegerCatalogSiteProfile).mockImplementation(async (siteId) => ({
+      site_id: siteId, launch_id: scope.launchId,
+      site_profile: { site_id: siteId, display_name: siteNames[siteId] || siteId, line_org_id: '1' },
+    }))
     setSiteContextMode('v2-product')
-    setActiveSiteContext({ site_id: '41', display_name: 'V2 测试局点', revision: 'launch-a' })
+    setActiveSiteContext({ site_id: '41', display_name: '启动中的旧名称', revision: scope.launchId })
     const { wrapper } = await mounted()
     await flushPromises()
-    expect(wrapper.text()).toBe('V2 测试局点')
+    expect(wrapper.text()).toBe('V2 测试局点-A')
     expect(api.getActiveSiteRuntimeContext).not.toHaveBeenCalled()
+
+    scope = { siteId: '42', launchId: 'b'.repeat(32) }
+    window.dispatchEvent(new CustomEvent(SITE_CONTEXT_CHANGED_EVENT, { detail: { site_id: '42' } }))
+    await flushPromises()
+    expect(wrapper.text()).toBe('V2 测试局点-B')
 
     runtime.listener?.({ state: 'starting' })
     await nextTick()
     expect(wrapper.text()).toBe('加载中…')
+    scope = { siteId: '42', launchId: 'b'.repeat(32) }
     runtime.listener?.({ state: 'ready' })
     await flushPromises()
+    expect(wrapper.text()).toBe('V2 测试局点-B')
 
-    expect(wrapper.text()).toBe('加载中…')
+    scope = { siteId: '41', launchId: 'a'.repeat(32) }
+    runtime.listener?.({ state: 'ready' })
+    await flushPromises()
+    expect(wrapper.text()).toBe('V2 测试局点-A')
     expect(wrapper.get('[data-testid="current-site-indicator"]').attributes('aria-label')).toContain('使用窗口菜单切换局点')
     expect(api.getActiveSiteRuntimeContext).not.toHaveBeenCalled()
     wrapper.unmount()

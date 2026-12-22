@@ -5,7 +5,8 @@ import { getRuntimeConfig } from '../platform/runtime'
 const V2_PRODUCT_ROUTES = new Set(['device-management', 'v2-product-unavailable'])
 
 export function isV2ProductMode(): boolean {
-  return Boolean(getRuntimeConfig().integerPersistentReadOnly)
+  const runtime = getRuntimeConfig()
+  return runtime.hostType === 'electron' && Boolean(runtime.integerPersistentReadOnly)
 }
 
 export function enforceV2ProductRoute(
@@ -16,15 +17,23 @@ export function enforceV2ProductRoute(
   if (String(to.name) === 'dashboard') {
     return {
       name: 'device-management',
-      query: { ...to.query, v2_product: '1' },
+      query: to.query,
       hash: to.hash,
     }
   }
-  if (String(to.name) === 'device-management') {
-    if (to.query.v2_product === '1') return undefined
+  if (String(to.name) === 'ground-unattended') {
+    const tab = typeof to.query.tab === 'string' ? to.query.tab : ''
+    if (tab === 'quick-ping') return undefined
+    if (!tab) {
+      return {
+        name: 'ground-unattended',
+        query: { ...to.query, tab: 'quick-ping' },
+        hash: to.hash,
+      }
+    }
     return {
-      name: 'device-management',
-      query: { ...to.query, v2_product: '1' },
+      name: 'v2-product-unavailable',
+      query: { feature: to.meta.title ? `${String(to.meta.title)} / ${tab}` : tab },
       hash: to.hash,
     }
   }

@@ -192,6 +192,35 @@ async function presentPersistentCatalog(
       },
     })
   }
+  if (surface === 'product' && owned.stoppedSiteCopyTarget && owned.copyStoppedSite) {
+    const copyStoppedSite = owned.copyStoppedSite
+    fileMenu.push({
+      label: '停止并复制整站 Data…',
+      click: () => {
+        if (fileActionPending || !isCurrent()) return
+        fileActionPending = (async () => {
+          const confirmation = await dialog.showMessageBox(window, {
+            type: 'question', title: '停止并复制整站 Data',
+            message: `停止局点 ${owned.siteId} 的采集、排空写入并关闭后端后复制？`,
+            detail: `独立批准的目标：${owned.stoppedSiteCopyTarget}\n不会覆盖已有目录。确认后本窗口将关闭，不会自动重启。独立打开副本仍需要相应读取授权。`,
+            buttons: ['取消', '停止并复制'], defaultId: 0, cancelId: 0, noLink: true,
+          })
+          if (confirmation.response !== 1 || !isCurrent()) return
+          const result = await copyStoppedSite().catch(() => 'unconfirmed' as const)
+          if (!window.isDestroyed()) {
+            const messages = {
+              saved: '已复制整站 Data，并保存源清单与结果证据。请按独立读取授权打开副本。',
+              exists: '目标或复制证据已存在，没有覆盖。请检查独立批准目录。',
+              failed: '未确认复制条件，未执行整站复制。',
+              unconfirmed: '复制结果尚未确认。可能仍在写入，请勿重复操作。关闭不会强制结束后端。',
+            }
+            await dialog.showMessageBox(window, { message: messages[result], type: result === 'saved' ? 'info' : 'warning' })
+            window.close()
+          }
+        })().catch(() => undefined).finally(() => { fileActionPending = undefined })
+      },
+    })
+  }
   if (fileMenu.length) menu.push({ label: '文件', submenu: fileMenu })
   menu.push(catalogSiteMenu(owned, siteId => {
     if (!fileActionPending && isCurrent()) {

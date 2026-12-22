@@ -11,6 +11,8 @@ const mocks = vi.hoisted(() => ({
   getRuntimeConfig: vi.fn(),
   getAppInfo: vi.fn(),
   onPlatformRuntimeStatusChanged: vi.fn(),
+  refreshSiteContext: vi.fn(),
+  clearSiteContext: vi.fn(),
   loadRendererFeatures: vi.fn(),
   setWorkspaceWindowTitleContext: vi.fn(),
   startExportSaveCoordinator: vi.fn(),
@@ -44,6 +46,10 @@ vi.mock('../platform/runtime', () => ({
     return () => undefined
   },
 }))
+vi.mock('../stores/siteContext', () => ({
+  clearSiteContext: mocks.clearSiteContext,
+  refreshSiteContext: mocks.refreshSiteContext,
+}))
 vi.mock('../workspace/runtime', () => ({ setWorkspaceWindowTitleContext: mocks.setWorkspaceWindowTitleContext }))
 vi.mock('../composables/useUserSelectedExport', () => ({
   startExportSaveCoordinator: mocks.startExportSaveCoordinator,
@@ -68,10 +74,6 @@ const statusBar = defineComponent({
 const Empty = defineComponent({ template: '<div />' })
 
 const scope = { siteId: '41', launchId: 'a'.repeat(32) }
-const ready = {
-  model: 'netconsole-v2-integer', schema_version: 1, status: 'ready', site_id: '41', launch_id: scope.launchId,
-}
-
 function mounted() {
   return mount(AppLayout, {
     global: {
@@ -93,7 +95,11 @@ describe('AppLayout V2 product health integration', () => {
     vi.clearAllMocks()
     mocks.runtimeListener = undefined
     mocks.getRuntimeConfig.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: scope })
-    mocks.getIntegerRuntimeReady.mockResolvedValue(ready)
+    mocks.getIntegerRuntimeReady.mockResolvedValue({
+      profile: 'persistent-readonly', model: 'netconsole-v2-integer', schema_version: 1,
+      status: 'ready', site_id: scope.siteId, launch_id: scope.launchId,
+    })
+    mocks.refreshSiteContext.mockResolvedValue({ siteId: '41', displayName: 'V2 局点', revision: scope.launchId })
     mocks.getAppInfo.mockResolvedValue({ version: '1.6.0-dev.0' })
     mocks.loadRendererFeatures.mockResolvedValue(undefined)
   })
@@ -103,16 +109,32 @@ describe('AppLayout V2 product health integration', () => {
     await flushPromises()
 
     expect(mocks.getIntegerRuntimeReady).toHaveBeenCalledOnce()
+    expect(mocks.getIntegerRuntimeReady).toHaveBeenCalledWith(expect.any(AbortSignal))
+    expect(mocks.refreshSiteContext).toHaveBeenCalledOnce()
     expect(mocks.getHealth).not.toHaveBeenCalled()
     expect(mocks.loadRendererFeatures).not.toHaveBeenCalled()
     expect(wrapper.get('[data-testid="backend-state"]').text()).toBe('online')
     wrapper.unmount()
   })
 
+  it('keeps V2 offline when native readiness does not match the trusted scope', async () => {
+    mocks.getIntegerRuntimeReady.mockResolvedValue({
+      profile: 'persistent-readonly', model: 'wrong-model', schema_version: 1,
+      status: 'ready', site_id: scope.siteId, launch_id: scope.launchId,
+    })
+    const wrapper = mounted()
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="backend-state"]').text()).toBe('offline')
+    expect(mocks.refreshSiteContext).not.toHaveBeenCalled()
+    expect(mocks.getHealth).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('keeps a stale success from reviving the shell after a newer readiness failure', async () => {
-    let resolveFirst: ((value: typeof ready) => void) | undefined
-    mocks.getIntegerRuntimeReady
-      .mockImplementationOnce(() => new Promise(resolve => { resolveFirst = resolve }))
+    let resolveFirstContext: ((value: { siteId: string; displayName: string; revision: string }) => void) | undefined
+    mocks.refreshSiteContext
+      .mockImplementationOnce(() => new Promise(resolve => { resolveFirstContext = resolve }))
       .mockRejectedValueOnce(new Error('offline'))
     const wrapper = mounted()
     await Promise.resolve()
@@ -121,7 +143,7 @@ describe('AppLayout V2 product health integration', () => {
     await flushPromises()
     expect(wrapper.get('[data-testid="backend-state"]').text()).toBe('offline')
 
-    resolveFirst?.(ready)
+    resolveFirstContext?.({ siteId: '41', displayName: 'V2 局点', revision: scope.launchId })
     await flushPromises()
     expect(wrapper.get('[data-testid="backend-state"]').text()).toBe('offline')
     expect(mocks.getHealth).not.toHaveBeenCalled()

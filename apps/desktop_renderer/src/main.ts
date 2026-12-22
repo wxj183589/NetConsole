@@ -125,8 +125,12 @@ async function bootstrap(): Promise<void> {
       return
     }
   }
-  await measureStartupStage('renderer.system_appearance', 'IPC:read persisted appearance', initializeSystemAppearance)
-  observeSystemAppearanceChanges()
+  if (persistent && requiresV2Product) {
+    applySafeSystemAppearance()
+  } else {
+    await measureStartupStage('renderer.system_appearance', 'IPC:read persisted appearance', initializeSystemAppearance)
+    observeSystemAppearanceChanges()
+  }
   if (window.netconsoleDesktop) observeDesktopSiteCommits()
   const pinia = createPinia()
   const application = createApp(App).use(pinia).use(router)

@@ -43,11 +43,18 @@ describe('V2 product route integration', () => {
 
     await router.push('/')
     expect(router.currentRoute.value.name).toBe('device-management')
-    expect(router.currentRoute.value.query.v2_product).toBe('1')
+    expect(router.currentRoute.value.query).toEqual({})
 
     await router.push('/network/devices?tab=syslog')
     expect(router.currentRoute.value.name).toBe('device-management')
-    expect(router.currentRoute.value.query).toEqual({ tab: 'syslog', v2_product: '1' })
+    expect(router.currentRoute.value.query).toEqual({ tab: 'syslog' })
+
+    await router.push('/rail-transit/ground-unattended')
+    expect(router.currentRoute.value.name).toBe('ground-unattended')
+    expect(router.currentRoute.value.query).toEqual({ tab: 'quick-ping' })
+
+    await router.push('/rail-transit/ground-unattended?tab=syslog')
+    expect(router.currentRoute.value.name).toBe('v2-product-unavailable')
 
     await router.push('/tasks')
     expect(router.currentRoute.value.name).toBe('v2-product-unavailable')

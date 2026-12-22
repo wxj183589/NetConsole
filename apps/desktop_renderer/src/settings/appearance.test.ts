@@ -49,6 +49,9 @@ describe('system appearance bootstrap', () => {
     expect(mainSource.indexOf('await initializeSystemAppearance()')).toBeLessThan(
       mainSource.indexOf('createApp(App)'),
     )
+    expect(mainSource).toContain('if (persistent && requiresV2Product)')
+    expect(mainSource).toContain('applySafeSystemAppearance()')
+    expect(mainSource).toContain("'IPC:read persisted appearance', initializeSystemAppearance")
   })
 
   it('applies the shared settings source for Browser and Electron renderers', async () => {

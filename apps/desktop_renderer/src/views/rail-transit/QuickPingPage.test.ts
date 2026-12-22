@@ -3,14 +3,37 @@ import { flushPromises, shallowMount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { setRendererFeaturesForTest, resetRendererFeaturesForTest } from '../../features'
 import { setAppLocale } from '../../i18n/runtime'
+import { clearSiteContext, setActiveSiteContext } from '../../stores/siteContext'
 import QuickPingPage from './QuickPingPage.vue'
 import pageSource from './QuickPingPage.vue?raw'
 
 const api = vi.hoisted(() => ({ list: vi.fn(), get: vi.fn(), start: vi.fn(), stop: vi.fn(), stopTarget: vi.fn(), samples: vi.fn() }))
+const nativeApi = vi.hoisted(() => ({
+  ready: vi.fn(), target: vi.fn(), devices: vi.fn(), device: vi.fn(), start: vi.fn(), history: vi.fn(),
+}))
+const runtime = vi.hoisted(() => ({
+  config: {} as { integerPersistentReadOnly?: { siteId: string; launchId: string } },
+  listener: undefined as ((status: unknown) => void) | undefined,
+}))
 vi.mock('../../api/groundUnattended', () => ({
   listGroundQuickPing: api.list, getGroundQuickPing: api.get,
   startGroundQuickPing: api.start, stopGroundQuickPing: api.stop, stopGroundQuickPingTarget: api.stopTarget,
   getGroundQuickPingSamples: api.samples,
+}))
+vi.mock('../../api/v2IntegerCatalog', () => ({
+  getIntegerRuntimeReady: nativeApi.ready,
+  getIntegerQuickPingApprovedTarget: nativeApi.target,
+  listIntegerCatalogDevices: nativeApi.devices,
+  getIntegerCatalogDevice: nativeApi.device,
+  startIntegerQuickPing: nativeApi.start,
+  getIntegerQuickPingHistory: nativeApi.history,
+}))
+vi.mock('../../platform/runtime', () => ({
+  getRuntimeConfig: () => runtime.config,
+  onPlatformRuntimeStatusChanged: (listener: (status: unknown) => void) => {
+    runtime.listener = listener
+    return () => { if (runtime.listener === listener) runtime.listener = undefined }
+  },
 }))
 
 const stats = { sent: 2, received: 1, lost: 1, loss_rate_percent: 50, min_rtt_ms: 4, avg_rtt_ms: 4, max_rtt_ms: 4, jitter_ms: 0, current_consecutive_loss: 1, max_consecutive_loss: 1 }
@@ -18,11 +41,135 @@ const run = { run_id: 'run-1', state: 'RUNNING', targets: [], stats, target_stat
 const completedRun = { ...run, state: 'COMPLETED', ended_at: '2026-01-01T00:10:00Z', targets: [{ target_ip: '192.0.2.1' }] }
 const trains = [{ train_id: 't1', train_no: '001', endpoints: [{ endpoint: 'CT', mr_id: 'm1', mr_name: 'MR1', management_ip: '192.0.2.1', backup_management_ip: '192.0.2.2' }] }]
 const statusRenderOptions = { global: { stubs: { ElTag: { template: '<span class="el-tag"><slot /></span>' } } } }
+const nativeScope = { siteId: '41', launchId: 'a'.repeat(32) }
+const nativeTarget = {
+  model: 'netconsole-v2-integer', schema_version: 1, site_id: '41', launch_id: nativeScope.launchId,
+  device_id: 11, address_id: 22, role: 'PRIMARY', address: '127.0.0.1',
+  configuration: { packet_size: 64, probe_count: 3, interval_ms: 100, timeout_ms: 100 },
+}
+const nativeDetail = (deviceId: number, name: string) => ({
+  launch_id: nativeScope.launchId, site_id: '41',
+  device: { device_id: deviceId, name, kind: 'ac', org_id: null, retired: false },
+  controller_id: null,
+  addresses: { items: [
+    { address_id: 22, role: 'PRIMARY', address: '127.0.0.1' },
+    { address_id: 33, role: 'BACKUP', address: '127.0.0.2' },
+  ], next_cursor: null, has_more: false },
+  ports: { items: [], next_cursor: null, has_more: false },
+})
+const nativeDetailForScope = (scope: { siteId: string; launchId: string }, deviceId: number, name: string) => ({
+  ...nativeDetail(deviceId, name), site_id: scope.siteId, launch_id: scope.launchId,
+})
 
 beforeEach(() => setRendererFeaturesForTest({ 'capability.ground_unattended.quick_ping': { visible: true, enabled: true } }))
-afterEach(() => { vi.clearAllMocks(); vi.useRealTimers(); resetRendererFeaturesForTest(); setAppLocale('zh_CN') })
+afterEach(() => {
+  vi.clearAllMocks(); vi.useRealTimers(); resetRendererFeaturesForTest(); setAppLocale('zh_CN')
+  runtime.config = {}; runtime.listener = undefined; clearSiteContext()
+})
 
 describe('QuickPingPage', () => {
+  function enableNative(): void {
+    runtime.config = { integerPersistentReadOnly: nativeScope }
+    setActiveSiteContext({ site_id: nativeScope.siteId, display_name: 'Synthetic site', revision: 'r1' })
+    nativeApi.ready.mockResolvedValue({ site_id: nativeScope.siteId, launch_id: nativeScope.launchId, model: 'netconsole-v2-integer', schema_version: 1, status: 'ready' })
+    nativeApi.target.mockResolvedValue(nativeTarget)
+    nativeApi.devices.mockResolvedValue({ site_id: nativeScope.siteId, launch_id: nativeScope.launchId, items: [{ device_id: 11, name: 'AC-1', kind: 'ac', org_id: null, retired: false }], next_cursor: null, has_more: false })
+    nativeApi.device.mockResolvedValue(nativeDetail(11, 'AC-1'))
+  }
+
+  it('uses the mature selection and finite-result workflow without legacy task APIs', async () => {
+    enableNative()
+    nativeApi.start.mockResolvedValue({ site_id: nativeScope.siteId, launch_id: nativeScope.launchId, status: 'completed', task_id: 101, session_id: 202, completion_witness: 'PERSISTED' })
+    nativeApi.history.mockResolvedValue({ site_id: nativeScope.siteId, launch_id: nativeScope.launchId, task_id: 101, session_id: 202, facts: [
+      { probe_sequence: 0, received_at: '2026-12-22T05:00:00Z', outcome: 'REPLY', rtt_ms: 4 },
+      { probe_sequence: 1, received_at: '2026-12-22T05:00:01Z', outcome: 'NO_REPLY', rtt_ms: null },
+    ] })
+    const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: true } })
+    await flushPromises()
+    const vm = wrapper.vm as unknown as {
+      nativeMode: boolean; nativeAddressId: string; nativeCanStart: boolean; startNative: () => Promise<void>; nativeFacts: unknown[]; nativeHistoryRange: Date[]
+    }
+    expect(vm.nativeMode).toBe(true)
+    expect(wrapper.text()).toContain('3 次探测')
+    expect(wrapper.text()).toContain('包大小 64 字节')
+    expect(vm.nativeCanStart).toBe(true)
+    vm.nativeAddressId = '33'
+    await flushPromises()
+    expect(vm.nativeCanStart).toBe(false)
+    vm.nativeAddressId = '22'
+    await vm.startNative()
+    expect(nativeApi.start).toHaveBeenCalledWith(nativeScope.siteId, nativeScope.launchId, expect.any(AbortSignal))
+    expect(nativeApi.history).toHaveBeenCalledWith(
+      nativeScope.siteId, nativeScope.launchId, '101', '202', expect.objectContaining({ limit: 3 }),
+    )
+    expect(vm.nativeFacts).toHaveLength(2)
+    vm.nativeHistoryRange = [new Date('2026-12-22T05:00:00Z'), new Date('2026-12-22T05:30:00Z')]
+    await flushPromises()
+    expect(nativeApi.history).toHaveBeenLastCalledWith(
+      nativeScope.siteId, nativeScope.launchId, '101', '202', expect.objectContaining({
+        receivedFrom: '2026-12-22T05:00:00.000Z', receivedBefore: '2026-12-22T05:30:00.000Z',
+      }),
+    )
+    expect(api.start).not.toHaveBeenCalled()
+    expect(api.list).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('discards a late device response after an exact device selection changes', async () => {
+    enableNative()
+    let resolveFirst!: (value: unknown) => void
+    nativeApi.device.mockImplementationOnce(() => new Promise((resolve) => { resolveFirst = resolve }))
+      .mockResolvedValue(nativeDetail(12, 'AC-2'))
+    const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: false } })
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { loadNativeDevice: (id: string) => Promise<void>; nativeDevice: { device: { device_id: number; name: string } } }
+    await vm.loadNativeDevice('12')
+    resolveFirst(nativeDetail(11, 'late AC-1'))
+    await flushPromises()
+    expect(vm.nativeDevice.device.device_id).toBe(12)
+    expect(vm.nativeDevice.device.name).toBe('AC-2')
+    wrapper.unmount()
+  })
+
+  it('resets device, selection and results across an A to B to A site switch', async () => {
+    enableNative()
+    const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: false } })
+    await flushPromises()
+    const vm = wrapper.vm as unknown as {
+      nativeFacts: unknown[]; nativeDeviceId: string; nativeAddressId: string; nativeDevice: unknown
+    }
+    vm.nativeFacts = [{ probe_sequence: 0 }]
+    const siteB = { siteId: '42', launchId: 'b'.repeat(32) }
+    runtime.config = { integerPersistentReadOnly: siteB }
+    nativeApi.ready.mockResolvedValue({ site_id: siteB.siteId, launch_id: siteB.launchId, model: 'netconsole-v2-integer', schema_version: 1, status: 'ready' })
+    nativeApi.target.mockResolvedValue({ ...nativeTarget, site_id: siteB.siteId, launch_id: siteB.launchId, device_id: 12 })
+    nativeApi.devices.mockResolvedValue({ site_id: siteB.siteId, launch_id: siteB.launchId, items: [{ device_id: 12, name: 'AC-B', kind: 'ac', org_id: null, retired: false }], next_cursor: null, has_more: false })
+    nativeApi.device.mockResolvedValue(nativeDetailForScope(siteB, 12, 'AC-B'))
+    setActiveSiteContext({ site_id: siteB.siteId, display_name: 'Synthetic B', revision: 'r2' })
+    await flushPromises()
+    expect(vm.nativeDeviceId).toBe('12')
+    expect(vm.nativeFacts).toEqual([])
+    expect(vm.nativeAddressId).toBe('22')
+    runtime.config = { integerPersistentReadOnly: nativeScope }
+    nativeApi.ready.mockResolvedValue({ site_id: nativeScope.siteId, launch_id: nativeScope.launchId, model: 'netconsole-v2-integer', schema_version: 1, status: 'ready' })
+    nativeApi.target.mockResolvedValue(nativeTarget)
+    nativeApi.devices.mockResolvedValue({ site_id: nativeScope.siteId, launch_id: nativeScope.launchId, items: [{ device_id: 11, name: 'AC-1', kind: 'ac', org_id: null, retired: false }], next_cursor: null, has_more: false })
+    nativeApi.device.mockResolvedValue(nativeDetail(11, 'AC-1'))
+    setActiveSiteContext({ site_id: nativeScope.siteId, display_name: 'Synthetic A', revision: 'r3' })
+    await flushPromises()
+    expect(vm.nativeDeviceId).toBe('11')
+    expect(vm.nativeFacts).toEqual([])
+    expect(vm.nativeAddressId).toBe('22')
+    wrapper.unmount()
+  })
+
+  it('does not expose internal approval wording or hardcoded operation settings in the page copy', () => {
+    expect(pageSource).not.toContain('Host 已批准有限任务')
+    expect(pageSource).not.toContain('搜索 MR 名称或 UUID')
+    expect(pageSource).not.toContain('3 次探测 · 100 ms 间隔 · 100 ms 超时')
+    expect(pageSource).not.toContain('内部任务身份由 Host 自动绑定')
+  })
+
   it('keeps loss events per target below the chart and removes the packet detail table', async () => {
     const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: false } })
     ;(wrapper.vm as unknown as { selected: unknown }).selected = {

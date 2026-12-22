@@ -31,7 +31,7 @@ let focusSequence = 0
 let unsubscribe: (() => void) | undefined
 const handleSiteContextChanged = (event: Event) => {
   const detail = (event as CustomEvent<unknown>).detail
-  if (detail && typeof detail === 'object') return
+  if (detail && typeof detail === 'object' && siteContextMode.value !== 'v2-product') return
   void loadCurrentSite()
 }
 const handleSiteSwitchMetadata = (event: Event) => {
@@ -50,7 +50,6 @@ const siteName = computed(() => {
   return loadState.value === 'switching' ? `${name}（切换中…）` : name
 })
 async function loadCurrentSite(): Promise<void> {
-  if (siteContextMode.value === 'v2-product') return
   await refreshSiteContext().catch(() => undefined)
 }
 

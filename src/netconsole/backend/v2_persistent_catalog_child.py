@@ -23,12 +23,14 @@ from netconsole.application.rail_transit.v2_static_catalog_publish import (
 )
 from netconsole.application.rail_transit.v2_trackside_ap_export import publish_trackside_ap_workbook
 from netconsole.backend.v2_persistent_catalog import open_v2_persistent_catalog
+from netconsole.backend.v2_product_closed_site_copy import copy_closed_product_site, preview_stopped_product_copy
 from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider
 from netconsole.backend.v2_product_fit_ap_credentials import PendingFitApCredential, PendingSwitchLldpCredential, PrivateFitApCredential
 from netconsole.backend.v2_product_fit_ap_optical_approval import _hold_native_grant
 from netconsole.backend.v2_product_switch_lldp_approval import _hold_native_grant as _hold_switch_grant
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
-from netconsole.backend.v2_product_native_launch import consume_product_native_launch
+from netconsole.backend.v2_product_native_launch import consume_product_native_launch, persist_product_native_launch_closed
+from netconsole.backend.v2_product_launch_rotation import rotate_stopped_product_native_launch
 from netconsole.core.test_storage import safe_path
 from netconsole.core.v2_integer_identity import decode_id
 from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
@@ -208,6 +210,10 @@ def serve_from_parent(
     private_credential = None
     prompt_credential = None
     switch_prompt = None
+    approved_launch = None
+    shutdown_confirmed = False
+    copy_action = None
+    copy_request_id = None
     try:
         request = _read_control(control)
         if type(request) is dict and "fit_ap_credential" in request:
@@ -296,6 +302,7 @@ def serve_from_parent(
             host_approval = host_approval_supplier.supply(selection)
         live_catalog = None
         if product_approval_provider is not None and site_id == selection.site_id:
+            renewed_identity = False
             # Do not spend one-use launch authority on a malformed parent
             # session. The ordinary owner still enforces its session contract.
             token = request["session_token"]
@@ -304,12 +311,26 @@ def serve_from_parent(
                 if type(token) is str and 32 <= len(token) <= 256
                 and re.fullmatch("[A-Za-z0-9_-]+", token) else None
             )
+            if approved_launch is None and is_fixed and type(token) is str and 32 <= len(token) <= 256 and re.fullmatch("[A-Za-z0-9_-]+", token):
+                # Explicit normal Product startup of the already protected
+                # fixed site can renew only session identity. It does not
+                # inherit or create collection authorization. A pending/failed
+                # proof leaves the existing read-only fallback unchanged.
+                try:
+                    renewed = rotate_stopped_product_native_launch(selection, receipt)
+                    approved_launch = consume_product_native_launch(selection, receipt)
+                    if approved_launch != renewed:
+                        approved_launch = None
+                    else:
+                        renewed_identity = True
+                except (OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
+                    pass
             if approved_launch is not None:
                 request["launch_id"] = approved_launch
             native_providers = {}
             if private_credential is not None:
                 try:
-                    if approved_launch is None or approved_launch != private_credential.launch_id:
+                    if approved_launch is None or renewed_identity or approved_launch != private_credential.launch_id:
                         raise PermissionError("private FIT-AP credential has no exact native launch")
                     with _hold_native_grant(selection, receipt, approved_launch) as grant:
                         if not private_credential.matches(grant.slot.target):
@@ -321,7 +342,7 @@ def serve_from_parent(
                     )
                 except (OSError, ValueError, TypeError, RuntimeError):
                     private_credential.discard()
-            elif allow_private_fit_ap_credential and approved_launch is not None:
+            elif allow_private_fit_ap_credential and approved_launch is not None and not renewed_identity:
                 try:
                     with _hold_native_grant(selection, receipt, approved_launch) as grant:
                         prompt_credential = PendingFitApCredential(approved_launch, grant.slot.target)
@@ -332,7 +353,7 @@ def serve_from_parent(
                     )
                 except (OSError, ValueError, TypeError, RuntimeError):
                     prompt_credential = None
-            if allow_private_fit_ap_credential and approved_launch is not None:
+            if allow_private_fit_ap_credential and approved_launch is not None and not renewed_identity:
                 try:
                     with _hold_switch_grant(selection, receipt, approved_launch) as grant:
                         switch_prompt = PendingSwitchLldpCredential(approved_launch, grant.slot)
@@ -346,7 +367,7 @@ def serve_from_parent(
             if native_providers:
                 product_approval_provider = ProductCollectorApprovalProvider(**native_providers)
             host_approval, live_catalog = product_approval_provider.bind(
-                selection, receipt, request["launch_id"], allow_launch_bound=approved_launch is not None,
+                selection, receipt, request["launch_id"], allow_launch_bound=approved_launch is not None and not renewed_identity,
             )
         if private_credential is not None and (host_approval is None or host_approval.fit_ap_optical_owner is None):
             private_credential.discard()
@@ -432,10 +453,31 @@ def serve_from_parent(
                     raise ValueError("Static import approval changed")
                 current.apply(receipt.root)
 
+            if approved_launch is not None and product_approval_provider is not None:
+                try:
+                    copy_action = preview_stopped_product_copy(selection, receipt, approved_launch)
+                except (OSError, RuntimeError, ValueError, TypeError):
+                    pass
+
             def stop() -> None:
+                nonlocal copy_request_id, copy_action
                 try:
                     while True:
                         command = _read_control(control)
+                        if type(command) is dict and command.get("command") == "stop-and-copy-site":
+                            if _hex(command.get("request_id"), 32):
+                                copy_request_id = command["request_id"]
+                            try:
+                                if (
+                                    copy_action is None or copy_request_id is None
+                                    or command.keys() != {"command", "request_id", "site_id", "launch_id"}
+                                    or decode_id(command["site_id"]) != site_id
+                                    or command["launch_id"] != approved_launch
+                                ):
+                                    copy_action = None
+                            except ValueError:
+                                copy_action = None
+                            break
                         if not (
                             _export_command(
                                 command, destination=export_destination, site_id=site_id,
@@ -484,7 +526,8 @@ def serve_from_parent(
                 {"trackside_ap_export": True} if can_export_trackside_ap else {}
             ), **(
                 {"import_site_id": str(import_approval.target_site_id)} if import_approval is not None else {}
-            ), **({"fit_ap_credential_scope": prompt_credential.scope} if prompt_credential is not None else {}),
+            ), **({"stopped_site_copy_target": copy_action.target} if copy_action is not None else {}),
+                **({"fit_ap_credential_scope": prompt_credential.scope} if prompt_credential is not None else {}),
                 **({"switch_lldp_credential_scope": switch_prompt.scope} if switch_prompt is not None else {}))
             Thread(target=stop, name="v2-catalog-owned-control", daemon=True).start()
             failed = "shutdown-unconfirmed"
@@ -499,11 +542,36 @@ def serve_from_parent(
                     # permission to release native reservations prematurely.
                     # A pending protocol event would invalidate the parent's
                     # eventual exact closed proof, so pending is silent.
-                    while probe() == "pending":
+                    result = probe()
+                    while result == "pending":
                         sleep(0.25)
+                        result = probe()
+                    shutdown_confirmed = result == "closed"
             if not server.started:
                 _event(output, failed)
                 return 1
+        # Only a successful positive owned drain AND successful lease exit
+        # can publish durable close evidence for the exact consumed launch.
+        # If persistence fails the original closure event still describes
+        # the closed child; future rotation rejects the missing/partial proof.
+        close_proof_saved = False
+        if approved_launch is not None and shutdown_confirmed:
+            try:
+                persist_product_native_launch_closed(selection, receipt, approved_launch)
+                close_proof_saved = True
+            except (OSError, RuntimeError, ValueError, TypeError):
+                pass
+        if copy_request_id is not None:
+            status = "failed"
+            if copy_action is not None and close_proof_saved:
+                try:
+                    copy_closed_product_site(selection, receipt, approved_launch, action=copy_action)
+                    status = "saved"
+                except FileExistsError:
+                    status = "exists"
+                except (OSError, RuntimeError, ValueError, TypeError, sqlite3.DatabaseError):
+                    status = "unconfirmed"
+            _event(output, "stopped-site-copy", request_id=copy_request_id, status=status)
         _event(output, "closed")
         return 0
     except Exception:

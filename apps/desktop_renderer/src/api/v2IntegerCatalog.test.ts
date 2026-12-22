@@ -125,6 +125,7 @@ describe('V2 integer catalog API', () => {
     const fetchMock = vi.fn(async () => new Response(JSON.stringify({
       model: 'netconsole-v2-integer', schema_version: 1, site_id: '41', launch_id: 'a'.repeat(32),
       device_id: 11, address_id: 22, role: 'PRIMARY', address: '192.0.2.10',
+      configuration: { packet_size: 64, probe_count: 3, interval_ms: 100, timeout_ms: 100 },
     }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
     vi.stubGlobal('fetch', fetchMock)
 

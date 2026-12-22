@@ -18,11 +18,10 @@ let selectedRuntime = ''
 
 async function selectRuntime(): Promise<void> {
   const config = getRuntimeConfig()
-  const productSurface = typeof window !== 'undefined'
-    && new URLSearchParams(window.location.search).get('v2_product') === '1'
   const persistent = config.hostType === 'electron' ? config.integerPersistentReadOnly : undefined
   const test = config.hostType === 'electron' ? config.integerTest : undefined
   const binding = persistent ?? test
+  const productSurface = Boolean(persistent)
   const key = binding ? `${config.apiBaseUrl}:${binding.launchId}:${binding.siteId}:${persistent ? 'product' : 'test'}` : productSurface ? 'product-unbound' : 'legacy'
   if (selectedRuntime === key) return
   selectedRuntime = key

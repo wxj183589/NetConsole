@@ -236,15 +236,19 @@ export function createCatalogChildShutdown(child, { confirmedClosed, timeoutMs =
     return promise
   }
 
-  async function close(requireClosedEvent) {
-    if (!requested) {
-      requested = true
-      // EOF is part of the owned control protocol. Never terminate the child
-      // to manufacture a successful drain; collectors may still own resources.
-      if (!result) {
-        try { child.stdin.end('{"command":"shutdown"}\n') } catch { /* Still wait for the native close proof. */ }
-      }
+  function request(command = { command: 'shutdown' }) {
+    if (requested) return false
+    requested = true
+    // EOF is part of the owned control protocol. Never terminate the child
+    // to manufacture a successful drain; collectors may still own resources.
+    if (!result) {
+      try { child.stdin.end(JSON.stringify(command) + '\n') } catch { /* Still wait for the native close proof. */ }
     }
+    return true
+  }
+
+  async function close(requireClosedEvent) {
+    request()
     const settled = await waitForExit()
     if (!settled || (requireClosedEvent && (
       settled.code !== 0 || settled.signal !== null || !confirmedClosed()
@@ -257,6 +261,7 @@ export function createCatalogChildShutdown(child, { confirmedClosed, timeoutMs =
     // can use a process-exit proof without a collector drain event.
     closeUnpresented: () => close(false),
     requested: () => requested,
+    request,
   }
 }
 
@@ -273,6 +278,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   let siteChoices = []
   let exportDirectory
   let tracksideApExport = false
+  let stoppedSiteCopyTarget
   let importSiteId
   let fitApCredentialScope
   let switchCredentialScope
@@ -309,6 +315,30 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   })
   let actionPending
   let actionUncertain = false
+  let copyRequest
+  const copyStoppedSite = async () => {
+    if (!stoppedSiteCopyTarget || copyRequest || actionPending || actionUncertain
+        || shutdown.requested() || childExited || protocolFailure || launchId === undefined) return 'failed'
+    const requestId = randomBytes(16).toString('hex')
+    copyRequest = { requestId, status: undefined }
+    return new Promise(resolve => {
+      const settle = status => {
+        clearTimeout(timer)
+        child.removeListener('close', onClose)
+        resolve(status)
+      }
+      const onClose = (code, signal) => settle(
+        code === 0 && signal === null && closedEvent && !protocolFailure && buffered.length === 0
+          ? (copyRequest.status ?? 'unconfirmed') : 'unconfirmed',
+      )
+      const timer = setTimeout(() => settle('unconfirmed'), 60_000)
+      timer.unref()
+      child.once('close', onClose)
+      shutdown.request({
+        command: 'stop-and-copy-site', request_id: requestId, site_id: wireId(siteId), launch_id: launchId,
+      })
+    })
+  }
   function settleAction(status) {
     if (!actionPending) return
     const { timer, resolve } = actionPending
@@ -431,6 +461,12 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               if (msg.trackside_ap_export !== true || !exportDirectory) throw new Error('Invalid approved trackside AP export scope')
               tracksideApExport = true
             }
+            if (msg.stopped_site_copy_target !== undefined) {
+              if (surface !== 'product' || typeof msg.stopped_site_copy_target !== 'string'
+                  || !isAbsolute(msg.stopped_site_copy_target) || msg.stopped_site_copy_target.includes('\0')
+                  || msg.stopped_site_copy_target.length > 2048) throw new Error('Invalid approved stopped-site copy target')
+              stoppedSiteCopyTarget = msg.stopped_site_copy_target
+            }
             if (msg.fit_ap_credential_scope !== undefined) {
               if (surface !== 'product') throw new Error('Unexpected optical credential scope')
               fitApCredentialScope = validateFitApCredentialScope(msg.fit_ap_credential_scope, siteId, launchId)
@@ -451,6 +487,11 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
           if (actionPending && msg.event === actionPending.event && msg.request_id === actionPending.requestId
               && (msg.event.endsWith('-credential') ? [success, 'failed'] : [success, 'exists', 'failed']).includes(msg.status)) settleAction(msg.status)
           else if (!actionUncertain) protocolFailure = true
+        } else if (msg?.event === 'stopped-site-copy') {
+          if (!copyRequest || copyRequest.status !== undefined || msg.request_id !== copyRequest.requestId
+              || Object.keys(msg).length !== 3 || !['saved', 'exists', 'failed', 'unconfirmed'].includes(msg.status)) {
+            protocolFailure = true
+          } else copyRequest.status = msg.status
         } else if (msg?.event === 'closed' && shutdown.requested() && !closedEvent
             && Object.keys(msg).length === 1) closedEvent = true
         else protocolFailure = true
@@ -499,6 +540,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             getBackendStatus, onBackendStatusChanged,
             ...(exportDirectory ? { exportDirectory, exportStaticSnapshot } : {}),
             ...(tracksideApExport ? { exportTracksideApWorkbook } : {}),
+            ...(stoppedSiteCopyTarget ? { stoppedSiteCopyTarget, copyStoppedSite } : {}),
             ...(importSiteId ? { importSiteId, importStaticSnapshot } : {}),
             ...(fitApCredentialScope ? { fitApCredentialScope, provideFitApCredential: fitApActions.provide,
               collectFitApOptical: fitApActions.collect } : {}),
