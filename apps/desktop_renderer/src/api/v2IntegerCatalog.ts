@@ -114,7 +114,17 @@ export interface IntegerQuickPingHistory {
   launch_id: string
   task_id: string
   session_id: string
+  prior_launch_id?: string
+  has_more?: boolean
+  next_cursor?: number | null
   facts: IntegerQuickPingFact[]
+}
+
+export interface IntegerQuickPingHistoryOptions {
+  priorLaunchId?: string
+  afterProbeSequence?: number
+  limit?: number
+  signal?: AbortSignal
 }
 
 export function startIntegerQuickPing(
@@ -128,14 +138,18 @@ export function startIntegerQuickPing(
 }
 
 export function getIntegerQuickPingHistory(
-  siteId: string, launchId: string, taskId: string, sessionId: string, signal?: AbortSignal,
+  siteId: string, launchId: string, taskId: string, sessionId: string,
+  options: IntegerQuickPingHistoryOptions = {},
 ): Promise<IntegerQuickPingHistory> {
   const params = new URLSearchParams({
     site_id: siteId, launch_id: launchId, task_id: taskId, session_id: sessionId,
   })
+  if (options.priorLaunchId !== undefined) params.set('prior_launch_id', options.priorLaunchId)
+  if (options.afterProbeSequence !== undefined) params.set('after_probe_sequence', String(options.afterProbeSequence))
+  if (options.limit !== undefined) params.set('limit', String(options.limit))
   return apiRequest<IntegerQuickPingHistory>(
     `/api/v2/integer/quick-ping/history?${params}`,
-    signal ? { signal, coalesce: false } : { coalesce: false },
+    options.signal ? { signal: options.signal, coalesce: false } : { coalesce: false },
   )
 }
 

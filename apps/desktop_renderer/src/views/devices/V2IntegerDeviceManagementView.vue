@@ -57,6 +57,21 @@ const quickPingTaskId = ref('')
 const quickPingSessionId = ref('')
 const quickPingFacts = ref<IntegerQuickPingFact[]>([])
 const quickPingStarted = ref(false)
+type PriorQuickPingHistoryState = 'idle' | 'loading' | 'loaded' | 'unauthorized' | 'failed'
+interface PriorQuickPingHistoryScope { priorLaunchId: string; taskId: string; sessionId: string }
+const priorHistoryPageSize = 1
+const priorHistoryPriorLaunchId = ref('')
+const priorHistoryTaskId = ref('')
+const priorHistorySessionId = ref('')
+const priorHistoryState = ref<PriorQuickPingHistoryState>('idle')
+const priorHistoryError = ref('')
+const priorHistoryFacts = ref<IntegerQuickPingFact[]>([])
+const priorHistoryHasMore = ref(false)
+const priorHistoryNextCursor = ref<number | null>(null)
+const priorHistoryPageCount = ref(0)
+const priorHistoryScope = ref<PriorQuickPingHistoryScope>()
+let priorHistoryRequest: AbortController | undefined
+let priorHistoryGeneration = 0
 
 const columns: NcTableColumn<IntegerDeviceRow>[] = [
   { key: 'device_id', label: '设备 ID', valueType: 'text', minWidth: 180, stretch: 'none' },
@@ -235,6 +250,14 @@ const quickPingStateLabel = computed(() => ({
 }[quickPingState.value]))
 const quickPingCanStart = computed(() => props.productSurface && props.persistentReadOnly
   && !quickPingStarted.value && quickPingState.value === 'idle')
+const priorHistoryStateLabel = computed(() => ({
+  idle: '未查询', loading: '读取中', loaded: '已读取持久历史', unauthorized: '授权不可用', failed: '读取失败',
+}[priorHistoryState.value]))
+const priorHistoryCanQuery = computed(() => props.productSurface && props.persistentReadOnly
+  && priorHistoryState.value !== 'loading')
+const priorHistoryCanNext = computed(() => priorHistoryState.value === 'loaded'
+  && priorHistoryHasMore.value && priorHistoryNextCursor.value !== null
+  && priorHistoryPageCount.value < 3 && Boolean(priorHistoryScope.value))
 
 function quickPingRtt(fact: IntegerQuickPingFact): string {
   return fact.outcome === 'NO_REPLY' || fact.rtt_ms == null ? 'NO_REPLY' : `${fact.rtt_ms} ms`
@@ -242,6 +265,110 @@ function quickPingRtt(fact: IntegerQuickPingFact): string {
 
 function quickPingScopeMatches(result: { site_id: IntegerWireId; launch_id: string }): boolean {
   return String(result.site_id) === props.expectedSiteId && result.launch_id === props.expectedLaunchId
+}
+
+function validIntegerId(value: string): boolean {
+  return /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n
+}
+
+function resetPriorQuickPingHistory(): void {
+  priorHistoryRequest?.abort()
+  priorHistoryRequest = undefined
+  priorHistoryGeneration += 1
+  priorHistoryPriorLaunchId.value = ''
+  priorHistoryTaskId.value = ''
+  priorHistorySessionId.value = ''
+  priorHistoryState.value = 'idle'
+  priorHistoryError.value = ''
+  priorHistoryFacts.value = []
+  priorHistoryHasMore.value = false
+  priorHistoryNextCursor.value = null
+  priorHistoryPageCount.value = 0
+  priorHistoryScope.value = undefined
+}
+
+function readPriorQuickPingHistoryScope(): PriorQuickPingHistoryScope | undefined {
+  const priorLaunchId = priorHistoryPriorLaunchId.value.trim()
+  const taskId = priorHistoryTaskId.value.trim()
+  const sessionId = priorHistorySessionId.value.trim()
+  if (!/^[0-9a-f]{32}$/.test(priorLaunchId)) {
+    priorHistoryError.value = '请输入 Host 已提供的 32 位 prior launch ID'
+    return undefined
+  }
+  if (!validIntegerId(taskId) || !validIntegerId(sessionId)) {
+    priorHistoryError.value = '请输入 Host 已提供的正整数 task ID 和 session ID'
+    return undefined
+  }
+  return { priorLaunchId, taskId, sessionId }
+}
+
+async function queryPriorQuickPingHistory(afterProbeSequence?: number, requestedScope?: PriorQuickPingHistoryScope): Promise<void> {
+  if (!props.productSurface || !props.persistentReadOnly) return
+  const scope = requestedScope ?? readPriorQuickPingHistoryScope()
+  if (!scope || (afterProbeSequence !== undefined && priorHistoryPageCount.value >= 3)) return
+  if (afterProbeSequence === undefined) {
+    priorHistoryScope.value = scope
+    priorHistoryFacts.value = []
+    priorHistoryHasMore.value = false
+    priorHistoryNextCursor.value = null
+    priorHistoryPageCount.value = 0
+  }
+  priorHistoryRequest?.abort()
+  const generation = ++priorHistoryGeneration
+  const request = new AbortController()
+  priorHistoryRequest = request
+  const requestedSiteId = props.expectedSiteId
+  const requestedLaunchId = props.expectedLaunchId
+  priorHistoryState.value = 'loading'
+  priorHistoryError.value = ''
+  try {
+    const history = await getIntegerQuickPingHistory(
+      requestedSiteId, requestedLaunchId, scope.taskId, scope.sessionId, {
+        priorLaunchId: scope.priorLaunchId,
+        afterProbeSequence,
+        limit: priorHistoryPageSize,
+        signal: request.signal,
+      },
+    )
+    if (
+      request.signal.aborted || generation !== priorHistoryGeneration || priorHistoryRequest !== request
+      || props.expectedSiteId !== requestedSiteId || props.expectedLaunchId !== requestedLaunchId
+    ) return
+    const nextCursor = history.next_cursor
+    if (
+      !quickPingScopeMatches(history) || history.prior_launch_id !== scope.priorLaunchId
+      || history.task_id !== scope.taskId || history.session_id !== scope.sessionId
+      || typeof history.has_more !== 'boolean' || (nextCursor !== null && nextCursor !== undefined
+        && (!Number.isInteger(nextCursor) || nextCursor < 0 || nextCursor > 2))
+      || nextCursor === undefined || history.has_more !== (nextCursor !== null)
+      || history.facts.length > priorHistoryPageSize
+      || priorHistoryFacts.value.length + history.facts.length > 3
+    ) {
+      throw new Error('Host 返回的 prior-run History scope 或分页元数据不匹配，未显示结果')
+    }
+    priorHistoryFacts.value = afterProbeSequence === undefined
+      ? history.facts : [...priorHistoryFacts.value, ...history.facts]
+    priorHistoryHasMore.value = history.has_more
+    priorHistoryNextCursor.value = nextCursor
+    priorHistoryPageCount.value += 1
+    priorHistoryState.value = 'loaded'
+  } catch (cause) {
+    if (request.signal.aborted || generation !== priorHistoryGeneration || priorHistoryRequest !== request) return
+    const detail = apiErrorDetail(cause)
+    priorHistoryState.value = detail.status === 403 ? 'unauthorized' : 'failed'
+    priorHistoryError.value = detail.status === 403
+      ? 'Host 未批准或已撤销 prior-run Quick Ping History，未读取持久历史'
+      : detail.message
+  } finally {
+    if (priorHistoryRequest === request) priorHistoryRequest = undefined
+  }
+}
+
+function loadNextPriorQuickPingHistory(): void {
+  const cursor = priorHistoryNextCursor.value
+  const scope = priorHistoryScope.value
+  if (cursor === null || !scope || !priorHistoryCanNext.value) return
+  void queryPriorQuickPingHistory(cursor, scope)
 }
 
 async function startQuickPing(): Promise<void> {
@@ -274,7 +401,7 @@ async function startQuickPing(): Promise<void> {
     startAccepted = true
     quickPingState.value = 'loading-history'
     const history = await getIntegerQuickPingHistory(
-      props.expectedSiteId, props.expectedLaunchId, started.task_id, started.session_id, request.signal,
+      props.expectedSiteId, props.expectedLaunchId, started.task_id, started.session_id, { signal: request.signal },
     )
     if (request.signal.aborted) return
     if (!quickPingScopeMatches(history) || history.task_id !== started.task_id || history.session_id !== started.session_id) {
@@ -298,6 +425,7 @@ async function startQuickPing(): Promise<void> {
 
 function reset(): void {
   resetQuickPing()
+  resetPriorQuickPingHistory()
   rows.value = []
   loaded.value = false
   nextCursor.value = null
@@ -326,6 +454,7 @@ onBeforeUnmount(() => {
   requestController?.abort()
   organizationRequest?.abort()
   quickPingRequest?.abort()
+  resetPriorQuickPingHistory()
   closeDetail()
 })
 </script>
@@ -364,6 +493,37 @@ onBeforeUnmount(() => {
         </tbody>
       </table>
       <p v-else-if="quickPingState === 'completed'">没有历史样本</p>
+    </section>
+    <section v-if="productSurface && persistentReadOnly" class="integer-quick-ping prior-history" aria-label="V2 Quick Ping 已批准历史">
+      <header class="quick-ping-header">
+        <div>
+          <h2>prior-run History</h2>
+          <span>只读取 Host 已签发的持久范围，Renderer 不创建授权</span>
+        </div>
+        <span data-testid="integer-quick-ping-prior-history-state" role="status">状态：{{ priorHistoryStateLabel }}</span>
+      </header>
+      <form class="quick-ping-history-query" @submit.prevent="queryPriorQuickPingHistory()">
+        <label>Prior Launch ID <input v-model="priorHistoryPriorLaunchId" aria-label="prior launch ID" type="text" inputmode="text" maxlength="32" /></label>
+        <label>Task ID <input v-model="priorHistoryTaskId" aria-label="prior task ID" type="text" inputmode="numeric" maxlength="19" /></label>
+        <label>Session ID <input v-model="priorHistorySessionId" aria-label="prior session ID" type="text" inputmode="numeric" maxlength="19" /></label>
+        <button type="submit" :disabled="!priorHistoryCanQuery">查询持久历史</button>
+        <button v-if="priorHistoryHasMore" type="button" :disabled="!priorHistoryCanNext" @click="loadNextPriorQuickPingHistory">下一页</button>
+      </form>
+      <p v-if="priorHistoryScope" class="quick-ping-identifiers">
+        Prior Launch {{ priorHistoryScope.priorLaunchId }} · Task {{ priorHistoryScope.taskId }} · Session {{ priorHistoryScope.sessionId }}
+      </p>
+      <p v-if="priorHistoryError" data-testid="integer-quick-ping-prior-history-error" role="alert">{{ priorHistoryError }}</p>
+      <table v-if="priorHistoryFacts.length" data-testid="integer-quick-ping-prior-history-table">
+        <caption>Host 已批准的持久 History</caption>
+        <thead><tr><th>序号</th><th>接收时间</th><th>结果</th><th>RTT</th></tr></thead>
+        <tbody>
+          <tr v-for="fact in priorHistoryFacts" :key="String(fact.probe_sequence)">
+            <td>{{ fact.probe_sequence }}</td><td>{{ fact.received_at }}</td>
+            <td>{{ fact.outcome === 'NO_REPLY' ? 'NO_REPLY' : 'REPLY' }}</td><td>{{ quickPingRtt(fact) }}</td>
+          </tr>
+        </tbody>
+      </table>
+      <p v-else-if="priorHistoryState === 'loaded'">没有已批准的持久历史样本</p>
     </section>
     <details v-if="persistentReadOnly" class="catalog-organizations">
       <summary>组织结构（只读）</summary>
@@ -461,4 +621,9 @@ onBeforeUnmount(() => {
 .integer-quick-ping p { margin: 0; }
 .integer-quick-ping table { width: 100%; border-collapse: collapse; }
 .integer-quick-ping th, .integer-quick-ping td { padding: 6px 8px; border-bottom: 1px solid var(--el-border-color-lighter); text-align: left; }
+.quick-ping-history-query { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; }
+.quick-ping-history-query label { display: flex; flex-direction: column; gap: 3px; color: var(--nc-text-muted); font-size: 12px; }
+.quick-ping-history-query input { min-width: 160px; padding: 5px 7px; border: 1px solid var(--el-border-color); border-radius: 4px; }
+.quick-ping-history-query label:first-child input { min-width: 260px; }
+.prior-history caption { padding: 4px 8px; color: var(--nc-text-muted); text-align: left; }
 </style>
