@@ -155,6 +155,18 @@ class ProductFitApOpticalOwner:
         self._stop.set()
 
     @property
+    def unattended_state(self) -> str:
+        """Non-mutating owner observation; never claim a successful capture."""
+        if not self._lock.acquire(blocking=False):
+            return "BUSY"
+        try:
+            if self._close_unconfirmed:
+                return "DRAIN_UNCONFIRMED"
+            return "ATTEMPTED" if self._used else "NOT_STARTED"
+        finally:
+            self._lock.release()
+
+    @property
     def shutdown_drained(self) -> bool:
         """No in-flight native run or live read; the session remains Host-owned."""
         if not self._stop.is_set() or not self._lock.acquire(blocking=False):
