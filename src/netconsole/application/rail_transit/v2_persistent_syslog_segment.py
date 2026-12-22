@@ -148,20 +148,24 @@ def _held_segment(slot: TrustedPersistentSyslogSegment):
     ):
         if (root.volume_id, root.file_id) != (enrollment.approved_root_volume_id, enrollment.approved_root_file_id):
             raise ValueError("Syslog Raw root differs from independent enrollment")
-        raw = site.directory / "raw"
-        stream = raw / "syslog"
-        scope = slot.scope
-        run = stream / f"run-{scope.run_id}-session-{scope.session_id}-stream-{scope.raw_stream_id}"
-        _, raw_id = _pin_raw_object(root, raw, held, directory=True)
-        _, stream_id = _pin_raw_object(root, stream, held, directory=True)
-        _, run_id = _pin_raw_object(root, run, held, directory=True)
-        if (
-            (raw_id, run_id) != (slot.raw_layer_id, slot.run_directory_id)
-            or stream_id in {raw_id, run_id, root.file_id, slot.reservation.guard_file_id,
-                             slot.raw_file_id, slot.receipt_file_id}
-        ):
-            raise ValueError("Syslog Raw path differs from independent directory pins")
-        yield root, run, held
+        yield root, _pin_segment_directory(site, root, held, slot), held
+
+
+def _pin_segment_directory(site, root, held, slot):
+    raw = site.directory / "raw"
+    stream = raw / "syslog"
+    scope = slot.scope
+    run = stream / f"run-{scope.run_id}-session-{scope.session_id}-stream-{scope.raw_stream_id}"
+    _, raw_id = _pin_raw_object(root, raw, held, directory=True)
+    _, stream_id = _pin_raw_object(root, stream, held, directory=True)
+    _, run_id = _pin_raw_object(root, run, held, directory=True)
+    if (
+        (raw_id, run_id) != (slot.raw_layer_id, slot.run_directory_id)
+        or stream_id in {raw_id, run_id, root.file_id, slot.reservation.guard_file_id,
+                         slot.raw_file_id, slot.receipt_file_id}
+    ):
+        raise ValueError("Syslog Raw path differs from independent directory pins")
+    return run
 
 
 def seal_persistent_syslog_segment(

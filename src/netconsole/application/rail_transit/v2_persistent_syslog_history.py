@@ -1,0 +1,181 @@
+"""Project one independently witnessed closed Syslog segment into V2 History."""
+
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from datetime import datetime
+from hashlib import sha256
+import re
+
+from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import _reserve_persistent_v2_collector
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import (
+    ClosedSyslogRawRun, _CLOSE_FILE, _CLOSE_LIMIT, _close_payload,
+)
+from netconsole.application.rail_transit.v2_persistent_syslog_segment import (
+    PersistentSyslogSeal, TrustedPersistentSyslogSegment, _pin_segment_directory, _read_held_segment,
+)
+from netconsole.core.v2_integer_identity import SQLITE_MAX_ID
+from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
+from netconsole.repositories.v2_persistent_syslog_facts import (
+    _publish_verified_syslog_facts, _read_verified_syslog_facts,
+)
+from netconsole.services.local_network_services.syslog_facts_parser import PARSER, _payload_fields
+from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
+
+_AWARE_DEVICE_TIME = re.compile(
+    r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(?:\.[0-9]{1,6})?(?:Z|[+-][0-9]{2}:[0-9]{2})"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class TrustedPersistentSyslogHistory:
+    """Independent host approval of exact stores and closed run/segment witnesses.
+
+    Supplying the close marker alone is insufficient. The host must have kept
+    the exact segment seal independently of the Raw files; this API does not
+    scan a run or infer membership from disk.
+    """
+
+    slot: TrustedPersistentSyslogSegment
+    seal: PersistentSyslogSeal
+    close: ClosedSyslogRawRun
+    static_file_id: str
+    history_file_id: str
+
+    def __post_init__(self) -> None:
+        slot, seal, close = self.slot, self.seal, self.close
+        if (
+            type(slot) is not TrustedPersistentSyslogSegment or type(seal) is not PersistentSyslogSeal
+            or type(close) is not ClosedSyslogRawRun or close.run_directory_id != slot.run_directory_id
+            or type(close.records) is not int or type(close.segments) is not int
+            or not 1 <= close.segments <= close.records <= SQLITE_MAX_ID
+            or not 1 <= slot.segment_id <= close.segments
+            or (slot.segment_id == 1 and slot.first_sequence != 1)
+            or slot.first_sequence < slot.segment_id
+            or slot.first_sequence + seal.count - 1 > close.records - (close.segments - slot.segment_id)
+            or (slot.segment_id == close.segments and slot.first_sequence + seal.count - 1 != close.records)
+            or any(type(value) is not str or re.fullmatch("[a-f0-9]{64}", value) is None
+                   for value in (close.chain_sha256, close.marker_sha256))
+        ):
+            raise ValueError("Syslog projection requires exact independent closed run and segment evidence")
+        ids = (self.static_file_id, self.history_file_id, close.marker_file_id)
+        if (
+            any(type(value) is not str or re.fullmatch("[a-f0-9]{32}", value) is None for value in ids)
+            or len({*ids, slot.run_directory_id, slot.raw_layer_id, slot.raw_file_id, slot.receipt_file_id,
+                    slot.reservation.guard_file_id, slot.reservation.enrollment.approved_root_file_id}) != 9
+        ):
+            raise ValueError("Syslog projection requires distinct Static, History and native evidence identities")
+
+
+@dataclass(frozen=True, slots=True)
+class PublishedSyslogFact:
+    sequence: int
+    transport: str
+    source_ip: str
+    source_port: int
+    received_ns: int
+    raw_sha256: str
+    raw_byte_length: int
+    receipt_sha256: str
+    parse_state: str
+    format: str | None
+    priority: int | None
+    message: str | None
+    reported_time_text: str | None
+    device_time_with_offset: str | None
+    device_id: int | None
+    address_id: int | None
+    mapping_state: str
+
+
+def _device_time(text: str | None) -> str | None:
+    if text is None or _AWARE_DEVICE_TIME.fullmatch(text) is None or text.endswith("-00:00"):
+        return None
+    try:
+        value = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    return value.isoformat() if value.utcoffset() is not None else None
+
+
+def _base_rows(slot, seal, records) -> tuple[tuple, ...]:
+    result = []
+    for envelope, proof in records:
+        try:
+            fields = _payload_fields(envelope.payload)
+        except ValueError:
+            # Keep the observation discoverable by its original bytes and
+            # receipt even when parsing declines empty/oversized/invalid data.
+            parsed = ("UNINTERPRETED", None, None, None, None, None)
+        else:
+            stamp = fields["reported_time_text"]
+            parsed = ("PARSED", fields["format"], fields["priority"], fields["message"], stamp, _device_time(stamp))
+        result.append((
+            envelope.session_id, envelope.raw_stream_id, envelope.sequence, envelope.run_id,
+            slot.segment_id, envelope.transport.value, envelope.source_ip, envelope.source_port,
+            envelope.received_ns, proof.raw_byte_length, proof.raw_sha256, seal.receipt_sha256, PARSER,
+            *parsed,
+        ))
+    return tuple(result)
+
+
+def _published(rows) -> tuple[PublishedSyslogFact, ...]:
+    return tuple(PublishedSyslogFact(
+        row[2], row[5], row[6], row[7], row[8], row[10], row[9], row[11],
+        row[13], row[14], row[15], row[16], row[17], row[18], row[19], row[20], row[21],
+    ) for row in rows)
+
+
+@contextmanager
+def _held_projection(approval: TrustedPersistentSyslogHistory, *, writer: bool):
+    if type(approval) is not TrustedPersistentSyslogHistory:
+        raise ValueError("explicit operator Syslog History approval required")
+    slot, seal, closed = approval.slot, approval.seal, approval.close
+    enrollment = slot.reservation.enrollment
+    with (
+        _reserve_persistent_v2_collector(slot.reservation, approved_static_file_id=approval.static_file_id) as site,
+        pin_persistent_windows_root(enrollment.root) as root,
+        ExitStack() as held,
+    ):
+        if (root.volume_id, root.file_id) != (enrollment.approved_root_volume_id, enrollment.approved_root_file_id):
+            raise ValueError("Syslog History root differs from operator receipt")
+        run = _pin_segment_directory(site, root, held, slot)
+        marker, marker_id = _pin_raw_object(root, run / _CLOSE_FILE, held)
+        marker_bytes = root.api.read_snapshot(marker, root.api.snapshot_length(marker, _CLOSE_LIMIT))
+        if (
+            marker_id != closed.marker_file_id or sha256(marker_bytes).hexdigest() != closed.marker_sha256
+            or marker_bytes != _close_payload(slot.scope, slot.settings_revision, slot.run_directory_id,
+                                              closed.segments, closed.records, closed.chain_sha256)
+        ):
+            raise ValueError("Syslog run is not the independently approved closed run")
+
+        history = site.directory / "history.sqlite3"
+        handle, identity = root.api.open_checked(
+            history, held, directory=False, read_control=True, pinned_index=writer, snapshot_reader=not writer,
+        )
+        root.acl.check(handle, protected=False)
+        if f"{int(identity.volume):016x}" != root.volume_id or bytes(identity.file_id).hex() != approval.history_file_id:
+            raise ValueError("Syslog History differs from the independently approved native file")
+        _no_live_journals(history)
+        _rollback_header(next(root.api.snapshot_chunks(handle, root.api.snapshot_length(handle, 1 << 50)), b""))
+        if not site.active():
+            raise ValueError("Syslog History collector lease closed")
+        verified = _read_held_segment(root, run, held, slot, seal)
+        yield site, history, _base_rows(slot, seal, verified)
+
+
+def publish_closed_syslog_history(approval: TrustedPersistentSyslogHistory) -> tuple[PublishedSyslogFact, ...]:
+    """Write one verified closed segment, without opening a listener or changing Tasks.
+
+    Source mapping is a unique active exact-IP match in the independently
+    approved Static file at projection, never an inference from the message
+    hostname. Exact retries keep the first committed source mapping.
+    """
+    with _held_projection(approval, writer=True) as (site, history, rows):
+        return _published(_publish_verified_syslog_facts(site, history, rows))
+
+
+def read_closed_syslog_history(approval: TrustedPersistentSyslogHistory) -> tuple[PublishedSyslogFact, ...]:
+    """Cold-read an exact segment under the same independent Raw and run pins."""
+    with _held_projection(approval, writer=False) as (site, _history, rows):
+        return _published(_read_verified_syslog_facts(site, rows))

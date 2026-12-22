@@ -67,6 +67,58 @@ def _verify_formal_quick_ping_schema(connection: sqlite3.Connection, domain: str
         raise ValueError(f"Quick Ping {domain} schema cannot contain triggers")
 
 
+_SYSLOG_FACTS_DDL = """CREATE TABLE syslog_facts (
+    session_id INTEGER NOT NULL CHECK(session_id > 0),
+    raw_stream_id INTEGER NOT NULL CHECK(raw_stream_id > 0),
+    sequence INTEGER NOT NULL CHECK(sequence > 0),
+    run_id INTEGER NOT NULL CHECK(run_id > 0),
+    segment_id INTEGER NOT NULL CHECK(segment_id > 0),
+    transport TEXT NOT NULL CHECK(transport IN ('TCP','UDP')),
+    source_ip TEXT NOT NULL CHECK(length(source_ip) BETWEEN 1 AND 64),
+    source_port INTEGER NOT NULL CHECK(source_port BETWEEN 1 AND 65535),
+    received_ns INTEGER NOT NULL CHECK(received_ns >= 0),
+    raw_size INTEGER NOT NULL CHECK(raw_size >= 0),
+    raw_sha256 TEXT NOT NULL CHECK(length(raw_sha256)=64),
+    receipt_sha256 TEXT NOT NULL CHECK(length(receipt_sha256)=64),
+    parser TEXT NOT NULL,
+    parse_state TEXT NOT NULL CHECK(parse_state IN ('PARSED','UNINTERPRETED')),
+    format TEXT,
+    priority INTEGER CHECK(priority BETWEEN 0 AND 191),
+    message TEXT,
+    reported_time_text TEXT,
+    device_time_with_offset TEXT,
+    device_id INTEGER,
+    address_id INTEGER,
+    mapping_state TEXT NOT NULL CHECK(mapping_state IN ('MAPPED','UNMAPPED','AMBIGUOUS')),
+    CHECK((mapping_state='MAPPED' AND device_id IS NOT NULL AND address_id IS NOT NULL
+           AND device_id > 0 AND address_id > 0)
+       OR (mapping_state IN ('UNMAPPED','AMBIGUOUS') AND device_id IS NULL AND address_id IS NULL)),
+    PRIMARY KEY(session_id, raw_stream_id, sequence)
+) STRICT, WITHOUT ROWID"""
+_SYSLOG_BY_SEGMENT_DDL = "CREATE INDEX syslog_facts_segment ON syslog_facts(session_id,raw_stream_id,segment_id,sequence)"
+_SYSLOG_ADDRESS_LOOKUP_DDL = "CREATE INDEX syslog_management_addr_lookup ON management_addresses(address)"
+_FORMAL_SYSLOG_SCHEMA = {
+    "static": (("index", "syslog_management_addr_lookup", "management_addresses", _SYSLOG_ADDRESS_LOOKUP_DDL),),
+    "history": (
+        ("table", "syslog_facts", "syslog_facts", _SYSLOG_FACTS_DDL),
+        ("index", "syslog_facts_segment", "syslog_facts", _SYSLOG_BY_SEGMENT_DDL),
+    ),
+}
+
+
+def _verify_formal_syslog_schema(connection: sqlite3.Connection, domain: str) -> None:
+    for kind, name, table, ddl in _FORMAL_SYSLOG_SCHEMA[domain]:
+        row = connection.execute(
+            "SELECT type,tbl_name,sql FROM sqlite_schema WHERE name=?", (name,),
+        ).fetchone()
+        if row is None or row[:2] != (kind, table) or re.sub(r"\s+", " ", row[2] or "") != re.sub(r"\s+", " ", ddl):
+            raise ValueError(f"Syslog {domain} schema not independently provisioned; existing data was not upgraded")
+    if domain == "history" and connection.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name='syslog_facts'",
+    ).fetchone():
+        raise ValueError("Syslog History schema cannot contain triggers")
+
+
 _FIT_AP_OPTICAL_DDL = """CREATE TABLE fit_ap_optical_current (
     observation_id INTEGER PRIMARY KEY CHECK(observation_id > 0),
     fit_ap_id INTEGER NOT NULL CHECK(fit_ap_id > 0),
@@ -708,13 +760,15 @@ def _create_new_site(site: IntegerSite, *, snapshot: StaticSnapshotPreflight | N
 def _build_integer_site(
     folder: Path, site_id: int, *, snapshot: StaticSnapshotPreflight | None = None,
     include_heartbeat_test_history: bool = False, include_formal_quick_ping: bool = False,
+    include_formal_syslog: bool = False,
 ) -> None:
     """Build one already-admitted directory with the canonical V2 foundation."""
     site_id = require_id(site_id)
     if not isinstance(folder, Path) or not folder.is_dir():
         raise ValueError("integer site build directory must already exist")
-    if include_formal_quick_ping and (include_heartbeat_test_history or any(folder.iterdir())):
-        raise ValueError("formal Quick Ping provisioning requires a fresh non-TEST stage")
+    if (include_formal_quick_ping or include_formal_syslog) and (include_heartbeat_test_history or any(folder.iterdir())):
+        capability = "Quick Ping" if include_formal_quick_ping else "Syslog"
+        raise ValueError(f"formal {capability} provisioning requires a fresh non-TEST stage")
     if include_heartbeat_test_history:
         _scoped(folder.parent)
         if folder.name != str(site_id) or safe_path(folder) != folder:
@@ -732,6 +786,9 @@ def _build_integer_site(
                 connection.execute(_FIT_AP_OPTICAL_DDL)
             if include_formal_quick_ping and domain in _FORMAL_QUICK_PING_SCHEMA:
                 connection.execute(_FORMAL_QUICK_PING_SCHEMA[domain][1])
+            if include_formal_syslog and domain in _FORMAL_SYSLOG_SCHEMA:
+                for _kind, _name, _table, ddl in _FORMAL_SYSLOG_SCHEMA[domain]:
+                    connection.execute(ddl)
             if include_heartbeat_test_history and domain == "history":
                 connection.execute(_HEARTBEAT_TEST_HISTORY_DDL)
             if snapshot is not None and domain == "static":
