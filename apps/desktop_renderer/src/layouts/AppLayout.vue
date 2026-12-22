@@ -8,7 +8,6 @@ import GlobalTaskStatusBar from './GlobalTaskStatusBar.vue'
 import { ElMessage } from 'element-plus'
 
 import { getHealth, getRendererBuildMeta } from '../api/client'
-import { getIntegerRuntimeReady } from '../api/v2IntegerCatalog'
 import { isFeatureVisible, loadRendererFeatures } from '../features'
 import {
   findNavigation,
@@ -20,6 +19,7 @@ import CurrentSiteIndicator from '../components/CurrentSiteIndicator.vue'
 import WorkspaceTabBar from '../components/workspace/WorkspaceTabBar.vue'
 import { t } from '../i18n/runtime'
 import { visibleVersionIdentity } from '../platform/buildIdentity'
+import { clearSiteContext, refreshSiteContext } from '../stores/siteContext'
 import {
   getPlatformAdapter,
   getRuntimeConfig,
@@ -119,16 +119,7 @@ async function refreshBackendHealth(): Promise<void> {
   const generation = ++backendHealthGeneration
   if (v2Product) {
     try {
-      const scope = getRuntimeConfig().integerPersistentReadOnly
-      const ready = await getIntegerRuntimeReady()
-      if (
-        !scope
-        || ready.model !== 'netconsole-v2-integer'
-        || ready.schema_version !== 1
-        || ready.status !== 'ready'
-        || String(ready.site_id) !== scope.siteId
-        || ready.launch_id !== scope.launchId
-      ) throw new Error('V2 运行时就绪范围不匹配')
+      await refreshSiteContext()
       if (generation !== backendHealthGeneration) return
       backendOnline.value = true
       dataRoot.value = ''
@@ -191,6 +182,9 @@ onMounted(async () => {
     }
     backendHealthGeneration += 1
     backendOnline.value = false
+    dataEnvironmentLabel.value = status.state === 'failed' ? 'V2 · 未连接' : 'V2 · 连接中'
+    unattendedStatus.value = status.state === 'failed' ? '不可用' : ''
+    if (v2Product) clearSiteContext(status.state === 'failed' ? 'error' : 'loading')
   })
   if (!v2Product) {
     removeTraySiteSwitchListener = getPlatformAdapter().onTraySiteSwitchRequested((siteId) => {
