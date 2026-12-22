@@ -40,7 +40,8 @@ def approval_fixture(monkeypatch):
         "root_volume_id": _VOLUME, "root_file_id": receipt.root_file_id,
         "ready_marker_sha256": receipt.ready_marker_sha256, "settings_revision": _REVISION,
     }
-    native = SimpleNamespace(file_id=location.file_id, volume=1, unavailable=False, suffix=b"", prefix=b"", calls=[])
+    native = SimpleNamespace(file_id=location.file_id, volume=1, unavailable=False, suffix=b"", prefix=b"",
+                             calls=[], run=None, selected=None)
     handle = object()
 
     def open_checked(path, _held, **kwargs):
@@ -49,7 +50,11 @@ def approval_fixture(monkeypatch):
         if path == location.directory / "product-quick-ping-approval.json":
             raise FileNotFoundError
         native.calls.append("open")
-        assert path == location.directory / "product-syslog-approval.json"
+        assert path in {location.directory / "product-syslog-approval.json",
+                        location.directory / "product-syslog-native-run-approval.json"}
+        native.selected = path.name
+        if path.name == "product-syslog-native-run-approval.json" and native.run is None:
+            raise FileNotFoundError(path)
         assert kwargs == {"directory": False, "read_control": True, "snapshot_reader": True}
         if native.unavailable:
             raise FileNotFoundError
@@ -65,7 +70,7 @@ def approval_fixture(monkeypatch):
         return len(raw())
 
     def raw():
-        canonical = json.dumps(fields, sort_keys=True, separators=(",", ":")).encode()
+        canonical = json.dumps(native.run if native.selected == "product-syslog-native-run-approval.json" else fields, sort_keys=True, separators=(",", ":")).encode()
         return (native.prefix + canonical[1:] if native.prefix else canonical) + native.suffix
 
     def read(candidate, length):
@@ -261,3 +266,47 @@ def test_native_product_owner_requires_full_enrollment_and_bound_proof_receiver(
     candidate = replace(candidate, durable=replace(candidate.durable, retain=lambda _: None))
     with pytest.raises(PermissionError, match="protected independent"):
         factory.syslog_application_factory()
+
+
+def test_default_product_builder_reads_fixed_native_grant_and_revalidates_before_io(approval_fixture, monkeypatch):
+    from netconsole.backend import v2_product_syslog_approval as native
+    from netconsole.backend import v2_product_syslog_evidence as evidence
+
+    f = approval_fixture
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
+    configs = []
+    monkeypatch.setattr(native, "_saved_listener", lambda grant: configs.append(grant) or _CONFIG)
+
+    @contextmanager
+    def profile(path):
+        assert path == f.selection.location.directory / "syslog-evidence"
+        yield SimpleNamespace(volume_id=_VOLUME, file_id="a" * 32)
+
+    monkeypatch.setattr(evidence, "_protected_profile", profile)
+    approval = provider.ProductSyslogApprovalProvider().bind(f.selection, f.receipt, _LAUNCH)
+    with pytest.raises(FileNotFoundError):
+        approval.syslog_application_factory()
+    assert not configs
+
+    f.native.run = {
+        **f.fields, "kind": native._KIND, "launch_id": _LAUNCH,
+        "run_id": 11, "session_id": 12, "raw_stream_id": 13,
+        "guard_file_id": "1" * 32, "raw_layer_id": "2" * 32, "static_file_id": "3" * 32, "history_file_id": "4" * 32,
+        "evidence_volume_id": _VOLUME, "evidence_file_id": "a" * 32,
+    }
+    runtime = approval.syslog_application_factory()
+    assert len(configs) == 1 and runtime.address is None
+    grant = configs[0]
+    assert grant.raw.scope.run_id == 11 and grant.proof.file_id == "a" * 32
+
+    f.native.run["raw_layer_id"] = "5" * 32
+    with pytest.raises(PermissionError, match="approval or saved listener changed"):
+        runtime.start()
+    assert runtime.address is None and len(configs) == 1
+    f.native.run["launch_id"] = "0" * 32
+    with pytest.raises(PermissionError, match="current launch"):
+        approval.syslog_application_factory()
+    f.native.run["launch_id"] = _LAUNCH
+    f.native.run["path"] = "arbitrary"
+    with pytest.raises(ValueError, match="invalid product grant"):
+        approval.syslog_application_factory()
