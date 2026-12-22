@@ -295,12 +295,14 @@ def optical_product_child(protected_optical, monkeypatch, tmp_path):
     wire = {"schema": 1, "profile": "persistent-readonly", "session_token": _TOKEN,
             "launch_id": _LAUNCH, "operator_directory": str(tmp_path / "NetConsole-V2-Operator")}
 
-    def exercise(callback, *, with_session=True, native_launch=True):
+    def exercise(callback, *, with_session=True, native_launch=True, credential_provider=None):
         approved_launch[0] = _LAUNCH if native_launch else None
         host = ProductCollectorApprovalProvider(**(
-            dict(fit_ap_optical_session=f.session, fit_ap_optical_budget=f.budget,
+            dict(fit_ap_optical_session=f.session if with_session else None,
+                 fit_ap_optical_credential_provider=credential_provider,
+                 fit_ap_optical_budget=f.budget,
                  fit_ap_optical_sample=lambda: ResourceSample(f.budget.disk_soft_bytes + 1))
-            if with_session else {}
+            if with_session or credential_provider is not None else {}
         ))
         entered = []
 

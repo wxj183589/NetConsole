@@ -6,10 +6,10 @@ import re
 import sqlite3
 
 from netconsole.core.v2_integer_identity import require_id
+from netconsole.core.v2_syslog_listener_config import SyslogListenerConfig
 from netconsole.repositories.v2_integer_foundation import _STORES, _verify_formal_syslog_schema
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 from netconsole.repositories.v2_persistent_collector_source import _validate
-from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
 
 
 def _read(db: sqlite3.Connection, site_id: int) -> SyslogListenerConfig | None:

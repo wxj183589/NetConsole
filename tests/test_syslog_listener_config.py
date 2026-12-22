@@ -24,6 +24,11 @@ def bind(config):
 
 
 class SyslogListenerConfigTests(unittest.TestCase):
+    def test_transport_reexports_exact_core_config_type(self):
+        from netconsole.core.v2_syslog_listener_config import SyslogListenerConfig as CoreConfig
+
+        self.assertIs(SyslogListenerConfig, CoreConfig)
+
     def test_default_and_shared_editable_port_round_trip(self):
         self.assertEqual(SyslogListenerConfig().as_settings(), {
             "address": "0.0.0.0", "port": 514, "tcp_enabled": True, "udp_enabled": True,

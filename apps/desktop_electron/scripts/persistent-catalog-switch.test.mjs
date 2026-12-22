@@ -100,6 +100,7 @@ test('Quick Ping native menu explains the independent operator path without auth
   assert.match(notices[0].detail, /--inspect-intent/)
   assert.match(notices[0].detail, /--verify-intent/)
   assert.match(notices[0].detail, /READY_FOR_EXPLICIT_PREPARE.*--confirm-prepare/s)
+  assert.match(notices[0].detail, /--preview-completion.*--stage-completion.*STAGE COMPLETION/s)
 })
 
 test('packaged preparation notice prints the exact frozen interactive command, never invokes it', () => {
@@ -113,6 +114,9 @@ test('packaged preparation notice prints the exact frozen interactive command, n
     assert.ok(detail.includes(`.\\resources\\backend\\NetConsoleBackend.exe --v2-quick-ping-prepare --${mode}`))
   }
   assert.match(detail, /键入 PREPARE/)
+  for (const mode of ['preview-completion', 'stage-completion']) {
+    assert.ok(detail.includes(`.\\resources\\backend\\NetConsoleBackend.exe --v2-quick-ping-completion-stage --${mode}`))
+  }
   assert.doesNotMatch(detail, /python -m|--operator-directory|--allow-production-write/)
 })
 

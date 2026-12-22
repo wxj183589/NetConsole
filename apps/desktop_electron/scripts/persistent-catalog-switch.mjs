@@ -22,6 +22,9 @@ export function catalogQuickPingPreparationMenu(showNotice, packaged = false) {
   const command = packaged
     ? '.\\resources\\backend\\NetConsoleBackend.exe --v2-quick-ping-prepare'
     : 'python -m netconsole.backend.v2_product_quick_ping_prepare'
+  const completion = packaged
+    ? '.\\resources\\backend\\NetConsoleBackend.exe --v2-quick-ping-completion-stage'
+    : 'python -m netconsole.backend.v2_product_quick_ping_completion_stage'
   const history = packaged
     ? '.\\resources\\backend\\NetConsoleBackend.exe --v2-quick-ping-history-approve'
     : 'python -m netconsole.backend.v2_product_quick_ping_history_approve'
@@ -40,6 +43,8 @@ export function catalogQuickPingPreparationMenu(showNotice, packaged = false) {
           + `已有独立批准意向时不要重复签发；检查并验证：\n${command} --inspect-intent\n${command} --verify-intent\n`
           + `仅在 READY_FOR_EXPLICIT_PREPARE 后，才可另行明确确认：\n${command} --confirm-prepare\n`
           + '核对当前批准范围并键入 PREPARE。准备不会启动采集。\n'
+          + `已有独立一次性启动身份及已批准但未派发的采集任务时，启动产品前准备完成证明槽位：\n${completion} --preview-completion\n${completion} --stage-completion\n`
+          + '核对待执行任务与空 Raw 槽位后键入 STAGE COMPLETION；仅预留空完成证明，不启动采集，不授予历史读取权限。\n'
           + `已有完成证明的历史运行：\n${history} --preview-history\n${history} --stage-history\n`
           + '核对原运行及已保存事实后键入 STAGE HISTORY，仅准备独立读取授权。\n'
           + `${history} --confirm-history\n`
