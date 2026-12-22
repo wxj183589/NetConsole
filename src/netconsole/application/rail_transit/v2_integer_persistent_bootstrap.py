@@ -222,17 +222,27 @@ class IntegerPersistentAddSiteOperator:
                 stage, site_id, snapshot=snapshot, include_formal_quick_ping=True,
                 include_formal_syslog=True, include_formal_heartbeat=True,
             )
-            # Fresh additive sites have the same storage capabilities as a
-            # fresh primary site; no runtime collector approval is conferred.
+            # Fresh additive sites provision the same empty local exclusion
+            # guard as a fresh primary; no collector approval is conferred.
+            stage_id, guard_id = _provision_fresh_collector_guard(admission, stage)
             _verify_built_site(
                 stage, site_id, require_formal_quick_ping=True,
-                require_formal_syslog=True, require_formal_heartbeat=True,
+                require_formal_syslog=True, require_formal_heartbeat=True, require_collector_guard=True,
             )
             ready_bytes = _additive_ready_bytes(self._pin)
             marker = stage / PERSISTENT_ADD_SITE_MARKER_NAME
-            _write_exclusive(marker, ready_bytes)
             with ExitStack() as stage_held:
                 stage_identity = _pin_additive_directory(admission, stage, stage_held)
+                if bytes(stage_identity.file_id).hex() != stage_id:
+                    raise ValueError("additive V2 stage directory identity changed after guard provisioning")
+                guard_identity = _read_additive_receipt(
+                    admission, stage / PERSISTENT_COLLECTOR_GUARD_NAME, stage_held, b"",
+                )
+                if bytes(guard_identity.file_id).hex() != guard_id:
+                    raise ValueError("additive V2 stage collector guard identity changed")
+                # Keep the directory and empty guard pinned until the READY
+                # receipt has been exclusively created and read back.
+                _write_exclusive(marker, ready_bytes)
                 marker_identity = _read_additive_receipt(admission, marker, stage_held, ready_bytes)
             # No-delete stage handles are released for the atomic same-root
             # move, while the DATA root and primary receipts remain pinned.
@@ -240,6 +250,11 @@ class IntegerPersistentAddSiteOperator:
             target_identity = _pin_additive_directory(admission, target, held)
             if bytes(target_identity.file_id) != bytes(stage_identity.file_id):
                 raise ValueError("published additive V2 site directory identity changed")
+            published_guard = _read_additive_receipt(
+                admission, target / PERSISTENT_COLLECTOR_GUARD_NAME, held, b"",
+            )
+            if bytes(published_guard.file_id).hex() != guard_id:
+                raise ValueError("published additive V2 collector guard identity changed")
             marker = target / PERSISTENT_ADD_SITE_MARKER_NAME
             published_identity = _read_additive_receipt(admission, marker, held, ready_bytes)
             if bytes(published_identity.file_id) != bytes(marker_identity.file_id):
@@ -255,6 +270,7 @@ class IntegerPersistentAddSiteOperator:
                 site_schema=foundation._SCHEMA_VERSION,
                 static_snapshot_sha256=candidate.static_snapshot_sha256,
                 ready_marker_sha256=hashlib.sha256(ready_bytes).hexdigest(),
+                collector_guard_file_id=guard_id,
             )
 
 

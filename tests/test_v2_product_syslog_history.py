@@ -4,6 +4,7 @@ import json
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
+from time import time
 
 import pytest
 from fastapi import FastAPI
@@ -14,6 +15,7 @@ from netconsole.application.rail_transit import v2_persistent_syslog_raw_run as 
 from netconsole.backend import v2_persistent_syslog_history as product
 from netconsole.backend import v2_product_syslog_evidence as evidence
 from netconsole.backend import v2_product_syslog_history_approval as host
+from netconsole.backend import v2_product_syslog_projection as projection
 from netconsole.backend.desktop_session import DesktopSessionMiddleware
 from netconsole.storage import v2_catalog_operator_receipt as controls
 from netconsole.storage import v2_host_operator_approval as grants
@@ -64,7 +66,7 @@ def test_product_syslog_history_cold_pages_only_one_separately_approved_segment(
             native.open_checked(path, held, directory=True, read_control=True)
             def check(handle, *, protected):
                 if handle.parent == control and handle.is_file():
-                    assert handle.name == host._FILENAME and not protected
+                    assert handle.name in {host._FILENAME, projection._FILENAME} and not protected
                 if handle == evidence_dir:
                     assert path == evidence_dir
 
@@ -96,6 +98,13 @@ def test_product_syslog_history_cold_pages_only_one_separately_approved_segment(
         "evidence_volume_id": volume, "evidence_file_id": profile_id.hex(),
     }
     grant_path = control / host._FILENAME
+    projection_path = control / projection._FILENAME
+    monkeypatch.setattr(projection, "read_fixed_catalog_selection", lambda _: selection)
+    monkeypatch.setattr(projection, "read_approved_catalog_receipt", lambda *_a, **_kw: receipt)
+
+    def project(record, confirm=True):
+        projection_path.write_bytes(json.dumps(record, separators=(",", ":"), sort_keys=True).encode())
+        return projection.project_fixed_product_syslog_segment(control, confirm=lambda _capture, _approval: confirm)
 
     def stage(record):
         grant_path.write_bytes(json.dumps(record, separators=(",", ":"), sort_keys=True).encode())
@@ -146,8 +155,37 @@ def test_product_syslog_history_cold_pages_only_one_separately_approved_segment(
         assert "static_file_id" not in discovered.json() and "history_file_id" not in discovered.json()
         assert client.get(_PATH, headers=_HEADERS, params=params).status_code == 503
         assert (site / "history.sqlite3").read_bytes() == prior
-        # Only the Host's explicit projection action commits, outside this GET.
-        cold.closed_history_segment(receipt, 1, static_file_id=static_id, history_file_id=history_id, publish=True)
+        # Existing read approval cannot project. A separate, current, explicit bounded
+        # operator command must validate the original protected close and segment.
+        with pytest.raises(OSError):
+            projection.project_fixed_product_syslog_segment(control, confirm=lambda *_: True)
+        now = int(time())
+        intent = {**payload, "kind": projection._KIND, "issued_at_unix": now - 1, "expires_at_unix": now + 600}
+        for invalid in (
+            {"kind": host._KIND}, {"expires_at_unix": now - 1},
+            {"count": 1}, {"first_sequence": 2}, {"segment_id": 2},
+            {"settings_revision": "0" * 64}, {"capture_launch_id": _CURRENT},
+        ):
+            with pytest.raises((OSError, ValueError)):
+                project({**intent, **invalid})
+            assert (site / "history.sqlite3").read_bytes() == prior
+        with pytest.raises(PermissionError, match="explicit operator"):
+            project(intent, confirm=False)
+        assert (site / "history.sqlite3").read_bytes() == prior
+        # A preserved external seal cannot make damaged original bytes publishable.
+        raw_file = run / "1.raw"
+        original_raw = raw_file.read_bytes()
+        raw_file.write_bytes(original_raw + b"damage")
+        with pytest.raises(ValueError):
+            project(intent)
+        assert (site / "history.sqlite3").read_bytes() == prior
+        raw_file.write_bytes(original_raw)
+        native.operations.clear()
+        facts = project(intent)
+        assert len(facts) == 2 and project(intent) == facts
+        assert cold.closed_history_segment(receipt, 1, static_file_id=static_id, history_file_id=history_id) == facts
+        opened = {name for op, name in native.operations if op == "open-read"}
+        assert {"2.raw", "2.receipt", f"syslog-{_CAPTURE}-2.proof"}.isdisjoint(opened)
         captures = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
         native.operations.clear()
         assert client.get(_PATH, params=params).status_code == 401

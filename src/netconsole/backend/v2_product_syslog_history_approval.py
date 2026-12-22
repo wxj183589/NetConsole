@@ -24,13 +24,11 @@ _FIELDS = {
 }
 
 
-def _read_product_syslog_history(
-    selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, current_launch_id: str,
-) -> tuple[TrustedProductSyslogHistoryApproval, TrustedPersistentSyslogRawRun, TrustedCatalogReceiptLocation]:
-    grant = _read_product_grant(selection, receipt, filename=_FILENAME, kind=_KIND, fields=_FIELDS)
-    capture = grant["capture_launch_id"]
-    if capture == current_launch_id or grant["static_snapshot_sha256"] != receipt.static_snapshot_sha256:
-        raise PermissionError("Syslog History grant is not for an independently approved prior run")
+def _decode_syslog_native_binding(
+    selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, grant: dict,
+) -> tuple[TrustedPersistentSyslogRawRun, TrustedCatalogReceiptLocation]:
+    if not _hex(grant["capture_launch_id"], 32) or grant["static_snapshot_sha256"] != receipt.static_snapshot_sha256:
+        raise PermissionError("Syslog grant does not match the independently approved capture and Static snapshot")
     evidence_location = TrustedCatalogReceiptLocation(
         selection.location.directory / "syslog-evidence", grant["evidence_volume_id"], grant["evidence_file_id"],
     )
@@ -45,15 +43,27 @@ def _read_product_syslog_history(
         receipt.root_volume_id, receipt.root_file_id, receipt.static_snapshot_sha256,
     )
     run, session, stream = (decode_id(grant[key]) for key in ("run_id", "session_id", "raw_stream_id"))
-    approved = TrustedProductSyslogHistoryApproval(
-        enrollment, current_launch_id, capture, run, session, stream,
-        decode_id(grant["segment_id"]), decode_id(grant["first_sequence"]), grant["count"],
-        grant["static_file_id"], grant["history_file_id"],
-    )
     raw = TrustedPersistentSyslogRawRun(
         ApprovedV2CollectorReservation(enrollment, grant["guard_file_id"]),
         IntegerSyslogRawAdmission(receipt.site_id, run, session, stream),
         grant["settings_revision"], grant["raw_layer_id"],
+    )
+    return raw, evidence_location
+
+
+def _read_product_syslog_history(
+    selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, current_launch_id: str,
+) -> tuple[TrustedProductSyslogHistoryApproval, TrustedPersistentSyslogRawRun, TrustedCatalogReceiptLocation]:
+    grant = _read_product_grant(selection, receipt, filename=_FILENAME, kind=_KIND, fields=_FIELDS)
+    capture = grant["capture_launch_id"]
+    if capture == current_launch_id:
+        raise PermissionError("Syslog History grant is not for an independently approved prior run")
+    raw, evidence_location = _decode_syslog_native_binding(selection, receipt, grant)
+    approved = TrustedProductSyslogHistoryApproval(
+        raw.reservation.enrollment, current_launch_id, capture,
+        raw.scope.run_id, raw.scope.session_id, raw.scope.raw_stream_id,
+        decode_id(grant["segment_id"]), decode_id(grant["first_sequence"]), grant["count"],
+        grant["static_file_id"], grant["history_file_id"],
     )
     return approved, raw, evidence_location
 

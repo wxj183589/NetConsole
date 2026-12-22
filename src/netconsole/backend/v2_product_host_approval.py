@@ -16,7 +16,7 @@ from netconsole.backend.v2_product_quick_ping_approval import (
 from netconsole.backend.v2_product_quick_ping_completion import persist_product_quick_ping_completion
 from netconsole.backend.v2_product_heartbeat_approval import bind_product_heartbeat_factory
 from netconsole.backend.v2_product_heartbeat_history_approval import bind_product_heartbeat_history
-from netconsole.backend.v2_product_syslog_approval import build_product_native_syslog_approval
+from netconsole.backend.v2_product_syslog_approval import ProductSyslogFactory, bind_product_syslog_factory
 from netconsole.backend.v2_product_syslog_history_approval import bind_product_syslog_history
 from netconsole.backend.v2_product_syslog_evidence import (
     ProtectedSyslogSegmentEvidence, verify_native_syslog_enrollment,
@@ -47,6 +47,9 @@ class ProductSyslogApprovalProvider:
         builder = self._builder
         if not _hex(launch_id, 32):
             return None
+        if builder is None:
+            native = bind_product_syslog_factory(selection, receipt, launch_id)
+            return CatalogHostApproval(syslog_application_factory=native) if native is not None else None
         try:
             revision = _read_product_syslog_revision(selection, receipt)
         except (OSError, ValueError, RuntimeError):
@@ -60,10 +63,7 @@ class ProductSyslogApprovalProvider:
             except (OSError, ValueError, RuntimeError):
                 raise PermissionError("product Syslog grant no longer valid") from None
             try:
-                approval = (
-                    build_product_native_syslog_approval(selection, receipt, launch_id, revision)
-                    if builder is None else builder(receipt, launch_id, revision)
-                )
+                approval = builder(receipt, launch_id, revision)
             except DatabaseError:
                 raise RuntimeError("native Syslog DATA preflight unavailable") from None
             if (
@@ -97,6 +97,10 @@ class ProductCollectorApprovalProvider:
         allow_launch_bound: bool = True,
     ) -> tuple[CatalogHostApproval | None, TrustedLiveStaticCatalogEnrollment | None]:
         syslog = self._syslog.bind(selection, receipt, launch_id) if allow_launch_bound else None
+        syslog_factory = syslog.syslog_application_factory if syslog is not None else None
+        syslog_live = (
+            syslog_factory.live_static_enrollment if type(syslog_factory) is ProductSyslogFactory else None
+        )
         syslog_history = bind_product_syslog_history(selection, receipt, launch_id)
         heartbeat = bind_product_heartbeat_factory(selection, receipt, launch_id) if allow_launch_bound else None
         heartbeat_history = bind_product_heartbeat_history(selection, receipt, launch_id)
@@ -119,15 +123,19 @@ class ProductCollectorApprovalProvider:
         except (OSError, ValueError, TypeError, RuntimeError):
             # An unavailable or malformed Quick Ping grant never enables a
             # writable operation and leaves the existing Catalog lease intact.
+            live_catalog = heartbeat.live_static_enrollment if heartbeat is not None else syslog_live
+            if syslog_live is not None and syslog_live != live_catalog:
+                syslog = None
+                syslog_factory = None
             if prior_history is None and syslog_history is None and heartbeat is None and heartbeat_history is None:
-                return syslog, None
+                return syslog, live_catalog
             return CatalogHostApproval(
-                syslog_application_factory=syslog.syslog_application_factory if syslog else None,
+                syslog_application_factory=syslog_factory,
                 quick_ping_prior_history=prior_history,
                 syslog_history_reader=syslog_history,
                 heartbeat_application_factory=heartbeat,
                 heartbeat_history_reader=heartbeat_history,
-            ), heartbeat.live_static_enrollment if heartbeat is not None else None
+            ), live_catalog
 
         def revalidate_quick_ping():
             try:
@@ -146,13 +154,16 @@ class ProductCollectorApprovalProvider:
                 ),
             )
 
-        # Both actual DATA writers must agree on this exact read-only Static
-        # pin. A conflicting Heartbeat grant is unavailable, never a widening.
+        # All actual DATA writers must agree on the exact read-only Static
+        # pin. Preserve existing Quick Ping priority and decline conflicting
+        # launch-bound collectors, never widen to differently pinned Static.
         if heartbeat is not None and heartbeat.live_static_enrollment != live_catalog:
             heartbeat = None
+        if syslog_live is not None and syslog_live != live_catalog:
+            syslog_factory = None
         return CatalogHostApproval(
             quick_ping_application_factory=quick_ping_factory,
-            syslog_application_factory=syslog.syslog_application_factory if syslog else None,
+            syslog_application_factory=syslog_factory,
             quick_ping_history=TrustedQuickPingHistoryReader(approved, revalidate_quick_ping),
             quick_ping_prior_history=prior_history,
             syslog_history_reader=syslog_history,

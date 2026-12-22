@@ -14,6 +14,7 @@ from netconsole.application.rail_transit import v2_integer_persistent_bootstrap 
 from netconsole.application.rail_transit import v2_static_catalog_import as static_import
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.storage.v2_windows_capture_probe import _Win32
+from test_v2_product_quick_ping_native_control import _acl, control_temp  # noqa: F401
 
 
 def _snapshot(site_id: int) -> bytes:
@@ -77,6 +78,13 @@ def prepared(tmp_path, monkeypatch):
             )
 
         @staticmethod
+        def create_empty_raw_slot(path, _held):
+            path.touch(exist_ok=False)
+            return path, SimpleNamespace(
+                volume=int(primary.root_volume_id, 16), file_id=path.stat().st_ino.to_bytes(16, "big"),
+            )
+
+        @staticmethod
         def snapshot_length(path, limit):
             n = path.stat().st_size
             assert n <= limit
@@ -106,6 +114,7 @@ def prepared(tmp_path, monkeypatch):
     monkeypatch.delenv("NETCONSOLE_DEV_REAL_DATA", raising=False)
     monkeypatch.setattr(bootstrap, "_open_persistent_root", local_admission)
     monkeypatch.setattr(bootstrap, "_rename_no_replace", local_no_replace)
+    monkeypatch.setattr(bootstrap, "_write_marker_handle", lambda path, data: path.write_bytes(data))
     return root, pin, original
 
 
@@ -118,7 +127,10 @@ def test_additive_site_reuses_four_stores_without_touching_primary(prepared):
     assert {p.name for p in (root / "2").iterdir()} == {
         "static.sqlite3", "dynamic.sqlite3", "tasks.sqlite3", "history.sqlite3",
         "raw", "facts", "derived", "archive", "ready", bootstrap.PERSISTENT_ADD_SITE_MARKER_NAME,
+        bootstrap.PERSISTENT_COLLECTOR_GUARD_NAME,
     }
+    guard = root / "2" / bootstrap.PERSISTENT_COLLECTOR_GUARD_NAME
+    assert guard.read_bytes() == b"" and receipt.collector_guard_file_id == guard.stat().st_ino.to_bytes(16, "big").hex()
     assert {key: (root / key).read_bytes() for key in before} == before
     assert _read_static(root, 1) == ((1, "static", bootstrap.foundation._SCHEMA_VERSION), (1, "TEST switch 1", 1))
     assert _read_static(root, 2) == ((2, "static", bootstrap.foundation._SCHEMA_VERSION), (1, "TEST switch 2", 1))
@@ -166,6 +178,79 @@ def test_staging_failure_leaves_no_published_site_or_new_ready_receipt(prepared,
     assert not (stage / bootstrap.PERSISTENT_ADD_SITE_MARKER_NAME).exists()
     with pytest.raises(FileExistsError, match="staging evidence"):
         bootstrap.IntegerPersistentAddSiteOperator(root, pin, _snapshot(2)).construct()
+    assert {key: (root / key).read_bytes() for key in before} == before
+
+
+def test_existing_staged_guard_is_never_replaced(prepared, monkeypatch):
+    root, pin, before = prepared
+    real_build = bootstrap.foundation._build_integer_site
+
+    def build_with_existing_guard(stage, *args, **kwargs):
+        real_build(stage, *args, **kwargs)
+        (stage / bootstrap.PERSISTENT_COLLECTOR_GUARD_NAME).write_bytes(b"keep existing guard")
+
+    monkeypatch.setattr(bootstrap.foundation, "_build_integer_site", build_with_existing_guard)
+    with pytest.raises(FileExistsError):
+        bootstrap.IntegerPersistentAddSiteOperator(root, pin, _snapshot(2)).construct()
+    assert not (root / "2").exists()
+    [stage] = list(root.glob(".2.netconsole-v2-persistent-*"))
+    assert (stage / bootstrap.PERSISTENT_COLLECTOR_GUARD_NAME).read_bytes() == b"keep existing guard"
+    assert not (stage / bootstrap.PERSISTENT_ADD_SITE_MARKER_NAME).exists()
+    assert {key: (root / key).read_bytes() for key in before} == before
+
+
+@pytest.mark.parametrize("changed", ["stage", "guard"])
+def test_additive_stage_identity_must_match_guard_provisioning(prepared, monkeypatch, changed):
+    root, pin, before = prepared
+    real_provision = bootstrap._provision_fresh_collector_guard
+
+    def changed_proof(admission, stage):
+        stage_id, guard_id = real_provision(admission, stage)
+        if changed == "stage":
+            return "f" * 32, guard_id
+        guard = stage / bootstrap.PERSISTENT_COLLECTOR_GUARD_NAME
+        guard.rename(root / "preserve-original-guard")
+        guard.touch(exist_ok=False)
+        return stage_id, guard_id
+
+    monkeypatch.setattr(bootstrap, "_provision_fresh_collector_guard", changed_proof)
+    with pytest.raises(ValueError, match="stage (directory|collector guard) identity changed"):
+        bootstrap.IntegerPersistentAddSiteOperator(root, pin, _snapshot(2)).construct()
+    assert not (root / "2").exists()
+    [stage] = list(root.glob(".2.netconsole-v2-persistent-*"))
+    assert not (stage / bootstrap.PERSISTENT_ADD_SITE_MARKER_NAME).exists()
+    assert {key: (root / key).read_bytes() for key in before} == before
+
+
+@pytest.mark.parametrize("fault", ["replacement", "nonempty"])
+def test_post_move_collector_guard_must_be_same_empty_object(prepared, monkeypatch, fault):
+    root, pin, before = prepared
+    local_rename = bootstrap._rename_no_replace
+
+    def change_after_publish(stage, target):
+        local_rename(stage, target)
+        guard = target / bootstrap.PERSISTENT_COLLECTOR_GUARD_NAME
+        if fault == "replacement":
+            guard.rename(root / "preserve-original-guard")
+            guard.touch(exist_ok=False)
+        else:
+            guard.write_bytes(b"unexpected content")
+
+    monkeypatch.setattr(bootstrap, "_rename_no_replace", change_after_publish)
+    with pytest.raises(ValueError, match="published additive V2 collector guard identity changed|marker bytes differ"):
+        bootstrap.IntegerPersistentAddSiteOperator(root, pin, _snapshot(2)).construct()
+    # Publication became unconfirmed: preserve evidence, never overwrite or
+    # pretend a returned pin authorized this object.
+    target = root / "2"
+    assert target.is_dir()
+    assert (target / bootstrap.PERSISTENT_ADD_SITE_MARKER_NAME).is_file()
+    assert (target / bootstrap.PERSISTENT_COLLECTOR_GUARD_NAME).read_bytes() == (
+        b"unexpected content" if fault == "nonempty" else b""
+    )
+    after = _tree_bytes(root)
+    with pytest.raises(FileExistsError):
+        bootstrap.IntegerPersistentAddSiteOperator(root, pin, _snapshot(2)).construct()
+    assert _tree_bytes(root) == after
     assert {key: (root / key).read_bytes() for key in before} == before
 
 
@@ -263,6 +348,67 @@ def test_native_no_replace_publish_preserves_complete_site_and_receipt_identity(
         assert old_receipt.volume == new_receipt.volume and bytes(old_receipt.file_id) == bytes(new_receipt.file_id)
         assert api.read_snapshot(handle, api.snapshot_length(handle, 4096)) == ready_bytes
     assert _read_static(root, 2)[1] == (1, "TEST switch 2", 1)
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires actual Windows native pins in disposable CONTROL fixture")
+def test_native_additive_guard_and_stopped_copy_admission(control_temp, monkeypatch):  # noqa: F811
+    from netconsole.core import runtime_environment
+    from netconsole.repositories.v2_integer_site_copy_source import (
+        StoppedSiteCopyLifecycle, TrustedStoppedSiteCopySource, prepare_stopped_site_copy,
+    )
+    from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
+
+    root = control_temp / "synthetic-additive-data"
+    root.mkdir()
+    _acl(root)
+    # Explicit isolated CONTROL fixture with actual NTFS identity. Nothing
+    # uses the live DATA root or creates a collector/task authorization.
+    monkeypatch.setattr(runtime_environment, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    monkeypatch.setattr(bootstrap, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    monkeypatch.delenv("NETCONSOLE_DEV_REAL_DATA", raising=False)
+    primary_snapshot, additive_snapshot = _snapshot(1), _snapshot(2)
+    with pin_persistent_windows_root(root) as pinned:
+        primary = bootstrap.IntegerPersistentBootstrapPin(
+            pinned.volume_id, pinned.file_id, 1, hashlib.sha256(primary_snapshot).hexdigest(),
+        )
+        candidate = bootstrap.IntegerPersistentBootstrapPin(
+            pinned.volume_id, pinned.file_id, 2, hashlib.sha256(additive_snapshot).hexdigest(),
+        )
+    primary_result = bootstrap.IntegerPersistentBootstrapOperator(root, primary, primary_snapshot).construct()
+    before = _tree_bytes(root)
+    pin = bootstrap.IntegerPersistentAddSitePin(primary, candidate, primary_result.ready_marker_sha256)
+    result = bootstrap.IntegerPersistentAddSiteOperator(root, pin, additive_snapshot).construct()
+    guard = result.site_directory / bootstrap.PERSISTENT_COLLECTOR_GUARD_NAME
+    assert result.collector_guard_file_id and result.collector_guard_file_id != primary_result.collector_guard_file_id
+    assert guard.read_bytes() == b""
+    with pin_persistent_windows_root(root) as pinned, ExitStack() as held:
+        _, site_identity = pinned.api.open_checked(result.site_directory, held, directory=True, read_control=True)
+        handle, guard_identity = pinned.api.open_checked(guard, held, directory=False, read_control=True, snapshot_reader=True)
+        pinned.acl.check(handle, protected=False)
+        site_id = bytes(site_identity.file_id).hex()
+        assert bytes(guard_identity.file_id).hex() == result.collector_guard_file_id
+        assert f"{int(guard_identity.volume):016x}" == result.root_volume_id
+        assert pinned.api.snapshot_length(handle, 0) == 0
+    source = TrustedStoppedSiteCopySource(
+        result.site_directory, result.site_id, result.root_volume_id, site_id,
+        result.collector_guard_file_id, result.ready_marker_sha256,
+    )
+    # The fresh fixture has no runtime owner or active writer. These positive
+    # hooks apply only to this isolated newly constructed site.
+    lifecycle = StoppedSiteCopyLifecycle(source, stop=lambda: True, drain=lambda: True,
+                                         close=lambda: True, release=lambda: True)
+    with prepare_stopped_site_copy(source, lifecycle) as plan:
+        assert set(plan.excluded_source_controls) == {
+            bootstrap.PERSISTENT_COLLECTOR_GUARD_NAME, bootstrap.PERSISTENT_ADD_SITE_MARKER_NAME,
+        }
+        manifest_paths = {row["path"] for row in json.loads(plan.manifest)["entries"]}
+        assert not manifest_paths.intersection(plan.excluded_source_controls)
+        # A stopped-copy snapshot handle enforces the actual guard exclusion.
+        with ExitStack() as competing:
+            with pytest.raises(OSError):
+                _Win32().open_checked(guard, competing, directory=False, raw_writer=True)
+    assert guard.read_bytes() == b""
+    assert {key: (root / key).read_bytes() for key in before} == before
 
 
 def test_operator_static_import_protects_input_and_primary(prepared, tmp_path, monkeypatch):

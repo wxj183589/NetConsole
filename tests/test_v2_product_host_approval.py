@@ -287,9 +287,7 @@ def test_default_product_builder_reads_fixed_native_grant_and_revalidates_before
         yield SimpleNamespace(volume_id=_VOLUME, file_id="a" * 32)
 
     monkeypatch.setattr(evidence, "_protected_profile", profile)
-    approval = provider.ProductSyslogApprovalProvider().bind(f.selection, f.receipt, _LAUNCH)
-    with pytest.raises(FileNotFoundError):
-        approval.syslog_application_factory()
+    assert provider.ProductSyslogApprovalProvider().bind(f.selection, f.receipt, _LAUNCH) is None
     assert not configs
 
     f.native.run = {
@@ -298,6 +296,9 @@ def test_default_product_builder_reads_fixed_native_grant_and_revalidates_before
         "guard_file_id": "1" * 32, "raw_layer_id": "2" * 32, "static_file_id": "3" * 32, "history_file_id": "4" * 32,
         "evidence_volume_id": _VOLUME, "evidence_file_id": "a" * 32,
     }
+    approval = provider.ProductSyslogApprovalProvider().bind(f.selection, f.receipt, _LAUNCH)
+    assert type(approval.syslog_application_factory) is native.ProductSyslogFactory
+    assert not configs
     runtime = approval.syslog_application_factory()
     assert len(configs) == 1 and runtime.address is None
     grant = configs[0]
@@ -314,3 +315,57 @@ def test_default_product_builder_reads_fixed_native_grant_and_revalidates_before
     f.native.run["path"] = "arbitrary"
     with pytest.raises(ValueError, match="invalid product grant"):
         approval.syslog_application_factory()
+
+
+def test_syslog_only_live_static_scope_and_conflicting_writer_grants(approval_fixture, monkeypatch):
+    from netconsole.backend import v2_product_syslog_approval as native
+    from netconsole.backend import v2_product_syslog_evidence as evidence
+    from netconsole.backend.v2_persistent_catalog import open_v2_persistent_catalog
+
+    f = approval_fixture
+    f.native.run = {
+        **f.fields, "kind": native._KIND, "launch_id": _LAUNCH,
+        "run_id": 11, "session_id": 12, "raw_stream_id": 13,
+        "guard_file_id": "1" * 32, "raw_layer_id": "2" * 32, "static_file_id": "3" * 32, "history_file_id": "4" * 32,
+        "evidence_volume_id": _VOLUME, "evidence_file_id": "a" * 32,
+    }
+
+    @contextmanager
+    def profile(path):
+        assert path == f.selection.location.directory / "syslog-evidence"
+        yield SimpleNamespace(volume_id=_VOLUME, file_id="a" * 32)
+
+    monkeypatch.setattr(evidence, "_protected_profile", profile)
+    monkeypatch.setattr(native, "_saved_listener", lambda *_: pytest.fail("DATA preflight during CONTROL binding"))
+    bound, live = provider.ProductCollectorApprovalProvider().bind(f.selection, f.receipt, _LAUNCH)
+    factory = bound.syslog_application_factory
+    assert type(factory) is native.ProductSyslogFactory
+    assert live == factory.live_static_enrollment
+    assert live.approved_static_file_id == "3" * 32 and factory.matches(live.catalog, _LAUNCH)
+    with pytest.raises(ValueError, match="exact independently approved live Static"):
+        with open_v2_persistent_catalog(
+            live.catalog, session_token="synthetic-product-catalog-session",
+            launch_id=_LAUNCH, syslog_application_factory=factory,
+        ):
+            pytest.fail("native Syslog accepted all-domain read-only Catalog")
+    with pytest.raises(ValueError, match="exact independently approved live Static"):
+        with open_v2_persistent_catalog(
+            live.catalog, session_token="synthetic-product-catalog-session", launch_id="b1"*16,
+            syslog_application_factory=factory, live_static_enrollment=live,
+        ):
+            pytest.fail("native Syslog accepted incorrect launch")
+
+    class CompetingHeartbeat:
+        live_static_enrollment = replace(live, approved_static_file_id="5"*32)
+
+        def __call__(self):
+            pytest.fail("constructed conflicting owner")
+
+    monkeypatch.setattr(provider, "bind_product_heartbeat_factory", lambda *_: CompetingHeartbeat())
+    bound, selected = provider.ProductCollectorApprovalProvider().bind(f.selection, f.receipt, _LAUNCH)
+    assert bound.syslog_application_factory is None and selected == CompetingHeartbeat.live_static_enrollment
+    monkeypatch.setattr(provider, "bind_product_heartbeat_factory", lambda *_: None)
+    monkeypatch.setattr(provider, "read_product_quick_ping_approval", lambda *_: (object(), CompetingHeartbeat.live_static_enrollment))
+    monkeypatch.setattr(provider, "TrustedQuickPingHistoryReader", lambda *_: object())
+    bound, selected = provider.ProductCollectorApprovalProvider().bind(f.selection, f.receipt, _LAUNCH)
+    assert bound.syslog_application_factory is None and selected == CompetingHeartbeat.live_static_enrollment
