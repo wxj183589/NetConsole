@@ -64,7 +64,8 @@ describe('standalone V2 integer Syslog view', () => {
     expect(wrapper.get('[data-testid="integer-syslog-protocol-summary"]').text()).toContain('部分协议监听：TCP')
     expect(wrapper.get('[data-testid="integer-syslog-saved-listener"]').text()).toContain('0.0.0.0:514')
     expect(wrapper.get('[data-testid="integer-syslog-saved-listener"]').text()).toContain('TCP 已启用 · UDP 已启用')
-    expect(wrapper.get('[data-testid="integer-syslog-saved-listener"]').text()).toContain('c'.repeat(64))
+    expect(wrapper.get('[data-testid="integer-syslog-saved-listener"]').text()).not.toContain('c'.repeat(64))
+    expect(wrapper.text()).not.toContain(launchId)
     expect(wrapper.get('[data-testid="integer-syslog-reopen"]').text()).toContain('启动 / 重开')
     expect(wrapper.findAll('[data-testid="integer-syslog-stop"]')).toHaveLength(1)
 
@@ -88,10 +89,10 @@ describe('standalone V2 integer Syslog view', () => {
 
     expect(mocks.getIntegerSyslogConfig).toHaveBeenCalledWith(siteId, launchId, expect.any(AbortSignal))
     expect(wrapper.get('[data-testid="integer-syslog-saved-listener"]').text()).toContain('0.0.0.0:514')
-    expect(wrapper.text()).toContain('Host 未批准 Syslog 操作')
-    expect(wrapper.text()).toContain('未提供 Host 单独签发的 History 范围')
+    expect(wrapper.text()).toContain('当前工作区暂未授权 Syslog 操作')
+    expect(wrapper.text()).toContain('当前没有可读取的历史记录')
     expect(mocks.getIntegerSyslogReadback).not.toHaveBeenCalled()
-    expect(wrapper.findAll('[data-testid="integer-syslog-readback"]')).toHaveLength(0)
+    expect(wrapper.find('[data-testid="integer-syslog-readback"]').exists()).toBe(false)
     expect(wrapper.findAll('[data-testid="integer-syslog-reopen"]')).toHaveLength(0)
     wrapper.unmount()
   })
@@ -103,7 +104,7 @@ describe('standalone V2 integer Syslog view', () => {
     await flushPromises()
 
     expect(wrapper.get('[data-testid="integer-syslog-readback-error"]').text()).toContain('未显示日志数据')
-    expect(wrapper.findAll('[data-testid="integer-syslog-readback"]')).toHaveLength(0)
+    expect(wrapper.find('[data-testid="integer-syslog-readback"]').exists()).toBe(false)
     wrapper.unmount()
   })
 
@@ -131,7 +132,7 @@ describe('standalone V2 integer Syslog view', () => {
     expect(wrapper.get('[data-testid="integer-syslog-history"]').text()).toContain('bounded')
     expect(wrapper.get('[data-testid="syslog-radio-event"]').text()).toContain('原链路')
     expect(wrapper.get('[data-testid="integer-syslog-history"]').text()).toContain('Dec 22 12:00:00')
-    expect(wrapper.findAll('[data-testid="integer-syslog-readback"]')).toHaveLength(0)
+    expect(wrapper.get('[data-testid="integer-syslog-readback"]').text()).toContain('最近读取 0 条日志')
     wrapper.unmount()
   })
 
