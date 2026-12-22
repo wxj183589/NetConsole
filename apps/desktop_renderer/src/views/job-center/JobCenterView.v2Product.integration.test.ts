@@ -9,6 +9,7 @@ const mocks = vi.hoisted(() => ({
   getRuntimeConfig: vi.fn(),
   getIntegerUnattendedTasks: vi.fn(),
   stopIntegerUnattended: vi.fn(),
+  getV2CollectionHistoryRaw: vi.fn(),
   apiRequest: vi.fn(),
   confirm: vi.fn(),
 }))
@@ -18,6 +19,9 @@ vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: mocks.getRuntimeCon
 vi.mock('../../api/v2IntegerUnattended', () => ({
   getIntegerUnattendedTasks: mocks.getIntegerUnattendedTasks,
   stopIntegerUnattended: mocks.stopIntegerUnattended,
+}))
+vi.mock('../../api/v2CollectionHistory', () => ({
+  getV2CollectionHistoryRaw: mocks.getV2CollectionHistoryRaw,
 }))
 vi.mock('../../api/client', () => ({
   apiRequest: mocks.apiRequest,
@@ -87,6 +91,7 @@ describe('JobCenterView V2 product integration', () => {
     expect(wrapper.text()).toContain('Heartbeat')
     expect(wrapper.text()).toContain('交换机端口')
     expect(wrapper.text()).toContain('AC/FIT-AP 资源')
+    expect(wrapper.text()).toContain('回放 Raw')
     expect(wrapper.text()).not.toContain(scope.launchId)
     wrapper.unmount()
   })

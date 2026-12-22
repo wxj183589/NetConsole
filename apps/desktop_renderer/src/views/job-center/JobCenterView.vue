@@ -17,6 +17,7 @@ import { taskStatusLabel } from '../../utils/taskStatus'
 import { formatTaskDateTime } from '../../utils/dateTime'
 import { cancelDeviceTaskSchedule, deviceMaintenanceTask, listDeviceTaskSchedules, deviceTaskLabels, type DeviceTaskKind, type DeviceTaskSchedule } from '../../api/deviceOperations'
 import { getIntegerUnattendedTasks, stopIntegerUnattended, type IntegerUnattendedTasks, type UnattendedOwner } from '../../api/v2IntegerUnattended'
+import { getV2CollectionHistoryRaw } from '../../api/v2CollectionHistory'
 import { isFeatureEnabled } from '../../features'
 import { t } from '../../i18n/runtime'
 import { isV2ProductMode } from '../../router/v2ProductGuard'
@@ -115,6 +116,33 @@ const v2AggregateStatus = computed(() => {
   return state ? ({ EMPTY: 'UNKNOWN', OPEN: 'RUNNING', DRAIN_PENDING: 'STOPPING', DRAINED: 'STOPPED', DRAIN_FAILED: 'FAILED' } as const)[state] : 'UNKNOWN'
 })
 const v2Task = computed(() => v2Snapshot.value?.quick_ping_task.task ?? null)
+type V2TaskRow = {
+  taskId: string
+  label: string
+  state: string
+  result: string
+  replayRaw: boolean
+}
+const v2TaskRows = computed<V2TaskRow[]>(() => {
+  const snapshot = v2Snapshot.value
+  if (!snapshot) return []
+  const rows: V2TaskRow[] = []
+  const quickPing = snapshot.quick_ping_task.task
+  if (quickPing) rows.push({
+    taskId: String(quickPing.task_id), label: 'Quick Ping',
+    state: quickPing.persisted_state,
+    result: quickPing.fact_evidence === 'VERIFIED' ? '结果已验证' : quickPing.fact_evidence === 'UNCONFIRMED' ? '结果未确认' : '尚未完成',
+    replayRaw: false,
+  })
+  for (const run of snapshot.other_runs) {
+    for (const task of run.tasks) rows.push({
+      taskId: String(task.task_id), label: task.operation === 'HEARTBEAT' ? 'Heartbeat' : 'Syslog',
+      state: task.state, result: task.outcome || 'NOT_COMPLETED', replayRaw: true,
+    })
+  }
+  return rows
+})
+const v2RawDownloading = ref('')
 const v2TaskStatus = computed(() => {
   const task = v2Task.value
   if (!task) return 'UNKNOWN'
@@ -283,6 +311,25 @@ async function stopV2Tasks(): Promise<void> {
     v2Error.value = apiErrorDetail(cause).message || (cause instanceof Error ? cause.message : '停止采集失败。')
   } finally {
     v2Stopping.value = false
+  }
+}
+
+async function replayV2Raw(row: V2TaskRow): Promise<void> {
+  if (!row.replayRaw || v2RawDownloading.value || !v2ScopeReady()) return
+  v2RawDownloading.value = row.taskId
+  try {
+    const raw = await getV2CollectionHistoryRaw(v2Scope!, row.taskId)
+    const url = URL.createObjectURL(new Blob([raw]))
+    const anchor = document.createElement('a')
+    anchor.href = url
+    anchor.download = `NetConsole-V2-${row.label}-${row.taskId}.raw`
+    anchor.click()
+    URL.revokeObjectURL(url)
+    ElMessage.success('Raw 历史证据已回放并下载。')
+  } catch (cause) {
+    ElMessage.error(apiErrorDetail(cause).message || (cause instanceof Error ? cause.message : 'Raw 历史证据回放失败。'))
+  } finally {
+    v2RawDownloading.value = ''
   }
 }
 
@@ -478,12 +525,13 @@ function residentProgressLabel(task: TaskItem): string {
           <el-alert v-if="v2Error" :title="v2Error" type="warning" :closable="false" show-icon />
           <el-skeleton v-if="v2Loading && !v2Snapshot" class="job-error" :rows="4" aria-label="正在加载任务" />
           <template v-else>
-            <table v-if="v2Task" class="v2-task-table">
-              <thead><tr><th>任务</th><th>状态</th><th>结果</th></tr></thead>
-              <tbody><tr>
-                <td>Quick Ping</td>
-                <td><NcStatusTag :status="v2TaskStatus" :label="v2TaskStatusLabel" /></td>
-                <td>{{ v2TaskEvidenceLabel }}</td>
+            <table v-if="v2TaskRows.length" class="v2-task-table">
+              <thead><tr><th>任务</th><th>状态</th><th>结果</th><th>历史证据</th></tr></thead>
+              <tbody><tr v-for="row in v2TaskRows" :key="row.taskId">
+                <td>{{ row.label }}</td>
+                <td><NcStatusTag :status="row.state" :label="row.state" /></td>
+                <td>{{ row.result }}</td>
+                <td><el-button v-if="row.replayRaw" link type="primary" :loading="v2RawDownloading === row.taskId" @click="replayV2Raw(row)">回放 Raw</el-button><span v-else>专用 Facts</span></td>
               </tr></tbody>
             </table>
             <p v-else class="empty-state">当前范围没有可展示的持久任务证据。</p>
