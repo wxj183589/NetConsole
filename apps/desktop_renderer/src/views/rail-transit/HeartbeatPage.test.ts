@@ -4,12 +4,28 @@ import { ref } from 'vue'
 import { ElMessageBox } from 'element-plus'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { setRendererFeaturesForTest } from '../../features'
+import { clearSiteContext, setActiveSiteContext } from '../../stores/siteContext'
 import HeartbeatPage from './HeartbeatPage.vue'
 import OverviewPage from './OverviewPage.vue'
 
 const api = vi.hoisted(() => ({ heartbeat: vi.fn(), timeline: vi.fn(), syslog: vi.fn() }))
+const nativeApi = vi.hoisted(() => ({ status: vi.fn(), start: vi.fn(), stop: vi.fn(), readback: vi.fn(), historyScope: vi.fn(), history: vi.fn() }))
+const runtime = vi.hoisted(() => ({ config: {} as { integerPersistentReadOnly?: { siteId: string; launchId: string } }, listener: undefined as (() => void) | undefined }))
 const injected = vi.hoisted(() => ({ current: {} as Record<string, unknown> }))
 vi.mock('../../api/groundUnattended', () => ({ getGroundHeartbeat: api.heartbeat, listGroundTimeline: api.timeline, requestGroundSyslogControl: api.syslog }))
+vi.mock('../../api/v2IntegerHeartbeat', () => ({
+  getIntegerHeartbeatStatus: nativeApi.status,
+  startIntegerHeartbeat: nativeApi.start,
+  stopIntegerHeartbeat: nativeApi.stop,
+  getIntegerHeartbeatReadback: nativeApi.readback,
+  getIntegerHeartbeatHistoryScope: nativeApi.historyScope,
+  getIntegerHeartbeatHistory: nativeApi.history,
+  integerHeartbeatIdText: (value: unknown) => String(value),
+}))
+vi.mock('../../platform/runtime', () => ({
+  getRuntimeConfig: () => runtime.config,
+  onPlatformRuntimeStatusChanged: (listener: () => void) => { runtime.listener = listener; return () => { if (runtime.listener === listener) runtime.listener = undefined } },
+}))
 vi.mock('./useGroundUnattended', () => ({ useGroundContext: () => injected.current }))
 vi.mock('../../composables/useExternalTerminalLauncher', () => ({ useExternalTerminalLauncher: () => ({}) }))
 const internalConsole = vi.hoisted(() => ({ openDeviceConsoleTab: vi.fn() }))
@@ -48,9 +64,46 @@ beforeEach(() => {
   api.heartbeat.mockResolvedValue(snapshot)
   api.timeline.mockResolvedValue({ items: [{ event_id: 1, severity: 'error', event_type: 'deep_scheduler_failed', title: '深采失败', message: 'mock', ts: '2026-01-01' }], total: 1 })
 })
-afterEach(() => { vi.restoreAllMocks(); vi.clearAllMocks(); vi.useRealTimers() })
+afterEach(() => { vi.restoreAllMocks(); vi.clearAllMocks(); vi.useRealTimers(); runtime.config = {}; runtime.listener = undefined; clearSiteContext() })
 
 describe('persisted heartbeat UI', () => {
+  it('uses the mature Heartbeat page for trusted native start, stop, facts and filtered history', async () => {
+    const scope = { siteId: '41', launchId: 'a'.repeat(32) }
+    const binding = { model: 'netconsole-v2-integer', schema_version: 1, site_id: scope.siteId, launch_id: scope.launchId, run_id: '7' }
+    const fact = { ...binding, sequence: '1', source_id: '2', generation_id: '3', device_id: '4', address_id: '5', role: 'PRIMARY', received_at: '2026-12-22T05:00:00Z', probe_sequence: 0, outcome: 'REPLY', rtt_ms: 4, timeout_ms: 100 }
+    runtime.config = { integerPersistentReadOnly: scope }
+    setActiveSiteContext({ site_id: scope.siteId, display_name: 'Synthetic site', revision: 'r1' })
+    nativeApi.status.mockResolvedValue({ ...binding, state: 'READY', drained: true, drain_unconfirmed: false })
+    nativeApi.historyScope.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId, prior_launch_id: 'b'.repeat(32), run_id: '8' })
+    nativeApi.start.mockResolvedValue({ ...binding, state: 'RUNNING', drained: false, drain_unconfirmed: false })
+    nativeApi.stop.mockResolvedValue({ ...binding, state: 'COMPLETED', drained: true, drain_unconfirmed: false })
+    nativeApi.readback.mockResolvedValue({ ...binding, readback: [fact], count: 1 })
+    nativeApi.history.mockResolvedValue({ ...binding, prior_launch_id: 'b'.repeat(32), items: [{ sequence: '1', projection: 'FACT', fact }], count: 1, has_more: false, next_cursor: null })
+    const wrapper = shallowMount(HeartbeatPage, { props: props as never, global })
+    await flushPromises()
+    const vm = wrapper.vm as unknown as {
+      nativeCanStart: boolean; nativeCanStop: boolean; nativeFacts: unknown[]; nativeHistoryRange: Date[]; nativeMode: boolean
+      nativeStatus: unknown; nativeStatusCurrent: boolean; nativeBusy: string; nativeError: string
+      nativeVisibleHistory: unknown[]; performNative: (operation: 'start' | 'stop') => Promise<void>; loadNativeHistory: () => Promise<void>
+    }
+    expect(vm.nativeCanStart).toBe(true)
+    await vm.performNative('start')
+    expect(vm.nativeCanStop).toBe(true)
+    await vm.performNative('stop')
+    expect(nativeApi.start).toHaveBeenCalledWith(scope, expect.any(AbortSignal))
+    expect(nativeApi.stop).toHaveBeenCalledWith(scope, expect.any(AbortSignal))
+    expect(vm.nativeFacts).toHaveLength(1)
+    expect(wrapper.find('[data-testid="mature-heartbeat-facts"]').exists()).toBe(true)
+    await vm.loadNativeHistory()
+    expect(nativeApi.history).toHaveBeenCalledWith(scope, 'b'.repeat(32), '8', expect.objectContaining({ limit: 32 }))
+    expect(vm.nativeVisibleHistory).toHaveLength(1)
+    vm.nativeHistoryRange = [new Date('2026-12-22T06:00:00Z'), new Date('2026-12-22T07:00:00Z')]
+    await flushPromises()
+    expect(vm.nativeVisibleHistory).toHaveLength(0)
+    expect(wrapper.text()).not.toContain('V2IntegerHeartbeatView')
+    wrapper.unmount()
+  })
+
   it('shows loading without an empty total and offers refresh after the first request fails', async () => {
     let reject!: (reason: Error) => void
     api.heartbeat.mockImplementationOnce(() => new Promise((_resolve, fail) => { reject = fail }))
