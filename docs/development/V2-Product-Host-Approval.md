@@ -87,11 +87,13 @@ and emulated native authority. This is not Windows restart acceptance.
 ## Explicit operator preparation (Windows source and installed product)
 
 The first-party executable module `netconsole.backend.v2_product_quick_ping_prepare`
-accepts `--inspect-intent`, `--verify-intent`, or `--confirm-prepare` from an interactive Windows
-console. In the installed/unpacked product directory the same operator logic is
+accepts `--preview-intent`, `--stage-intent`, `--inspect-intent`, `--verify-intent`, or `--confirm-prepare`
+from an interactive Windows console. In the installed/unpacked product directory the same operator logic is
 available without Python, from a native Windows console:
 
 ```powershell
+.\resources\backend\NetConsoleBackend.exe --v2-quick-ping-prepare --preview-intent
+.\resources\backend\NetConsoleBackend.exe --v2-quick-ping-prepare --stage-intent
 .\resources\backend\NetConsoleBackend.exe --v2-quick-ping-prepare --inspect-intent
 .\resources\backend\NetConsoleBackend.exe --v2-quick-ping-prepare --verify-intent
 .\resources\backend\NetConsoleBackend.exe --v2-quick-ping-prepare --confirm-prepare
@@ -100,7 +102,7 @@ available without Python, from a native Windows console:
 The frozen entry validates its exact product bundle and requires interactive input
 and output. It rejects additional arguments, runtime/storage test selectors,
 DATA/runtime/project root overrides and ambient production-write permission.
-It does not start the product child, select a target or create independent intent.
+It does not start the product child or select a target automatically.
 It obtains the current user's Roaming AppData from the Windows Known Folder API,
 not an environment override. Inspection checks the protected
 intent and pinned unused grant slot read-only; it does not open operational
@@ -108,7 +110,9 @@ data, issue an approval, or start collection. Verification additionally opens
 the quiescent enrolled site under the existing native collector guard without
 changing its contents. It checks the actual Static, Tasks, History and Raw
 identities, validates History schema and the current non-retired Static device
-address, role, source and generation. It does not admit a task or allocate Raw.
+address, role, source and generation, and verifies the bundled fping executable
+and DLL under native checked handles. It does not admit a task, allocate Raw or
+execute fping.
 All commands show the exact
 approved site, root, device, management-address ID/role/IP, admission, source,
 generation, Raw slot count and expiry (Unix UTC). Preparation shows the freshly
@@ -116,7 +120,8 @@ validated held scope and requires the operator to type `PREPARE`. It preflights
 the DATA inputs before the prompt; admission then performs its own existing
 exact checks. Preparation does not run Quick Ping. Read-only CLI status `INTENT_INSPECTED_DATA_NOT_VERIFIED`
 is not sufficient for preparation; `READY_FOR_EXPLICIT_PREPARE` means the
-independently approved intent and native DATA checks passed at that instant.
+independently approved intent, native DATA and pinned bundled-tool checks passed
+at that instant. A failed tool check reports `TOOLS_UNCONFIRMED`.
 Preparation still rechecks the current intent and requires explicit confirmation.
 An expired intent, invalid/mismatched scope, unconfirmed/occupied grant slot,
 or unconfirmed/mismatched DATA blocks preparation. A missing intent is reported
@@ -124,7 +129,7 @@ as absent or unavailable only after the protected selection and receipt have
 been validated; failures do not print paths, record contents or exception detail.
 
 Close any open V2 product session first so its read-only leases do not block
-the native preparation transaction. An independent owner must have already installed
+the native preparation transaction. An independent owner must first stage or install
 `product-quick-ping-preparation.json` and the pinned empty
 `product-quick-ping-approval.json` file in the protected primary receipt
 directory. The preparation record uses the fields above except task ID,
@@ -153,15 +158,32 @@ the pending evidence; never automatically reuse the grant or identifiers.
 ### Independent authorization dependency
 
 Catalog enrollment and selection prove where the approved site is, not who
-may ping which address. No first-party product control currently issues a new
-independent preparation intent. Deploying this path requires a separately
-approved root and exact Quick Ping target (site, source/generation, device,
-management-address ID and role, literal address), and approval of the actual
-Static, Tasks, History, collector guard, Raw layer and empty grant object
-identities. The owner must install the protected intent and output slot before
-the console command can act; selecting a site or clicking Start does not
-substitute for that approval. Do not synthesize it from renderer input or
-existing Catalog selection.
+may ping which address. The local console offers `--preview-intent` and
+`--stage-intent` for an operator to explicitly enter an unused admission ID,
+existing source/generation, device and management-address IDs, role, literal
+IP and 4–8 Raw slots. The fixed primary enrollment is selected only by the
+protected OS-known profile. Preview opens existing closed DATA read-only and
+checks the exact current source/device binding, address and unused admission,
+formal History/Tasks schemas, independent root and Static/Tasks/History/Raw
+identities, and an existing empty collector guard. Nothing is created during
+preview. Staging repeats these checks, shows the exact scope, and requires the
+operator to type `CONFIRM INTENT`. It keeps the selection, receipt and DATA
+pins held, rechecks before writing, and only creates a new empty protected
+CONTROL grant slot and a 15-minute preparation intent using exclusive native
+CREATE_NEW, flush and readback. Both must be absent; partial/occupied evidence
+is preserved, never reused. An empty slot is **not** an execution grant.
+`--verify-intent` and the separately confirmed `--confirm-prepare` are still
+required before the product may consume an execution grant.
+
+A fresh/imported Catalog does not imply source/generation/device bindings:
+Static base snapshot projections exclude those collection identities. Sites
+without a separately owner-provisioned empty collector guard or the required
+current source binding fail closed (`COLLECTOR_GUARD_ABSENT` or
+`CURRENT_STATIC_TARGET_OR_SOURCE_BINDING_UNAVAILABLE`). An already consumed
+admission also fails closed. This workflow never creates those DATA objects
+or guesses source/device identities. They require a distinct operator DATA
+provisioning workflow. Selecting a site or clicking Start does not substitute
+for either approval, and renderer input must never synthesize it.
 
 The Windows native CONTROL fixture in
 `tests/test_v2_product_quick_ping_native_control.py` requires `NETCONSOLE_TEST_WINDOWS_CONTROL=1` and

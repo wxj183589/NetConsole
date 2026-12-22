@@ -37,7 +37,8 @@ from netconsole.repositories.v2_persistent_quick_ping_admission import (
 from netconsole.storage.v2_catalog_operator_receipt import _hex, read_approved_catalog_receipt, read_fixed_catalog_selection
 from netconsole.storage.v2_host_operator_approval import _MAX_PRODUCT_GRANT, _hold_product_grant
 
-_MODES = frozenset({"--inspect-intent", "--verify-intent", "--confirm-prepare"})
+_INTENT_MODES = frozenset({"--preview-intent", "--stage-intent"})
+_MODES = frozenset({"--inspect-intent", "--verify-intent", "--confirm-prepare"}) | _INTENT_MODES
 _PACKAGED_COMMAND = "--v2-quick-ping-prepare"
 _INTENT = "product-quick-ping-preparation.json"
 _GRANT = "product-quick-ping-approval.json"
@@ -319,6 +320,19 @@ def main(argv: list[str] | None = None) -> int:
     ):
         return _local_operator_required()
 
+    if args[0] in _INTENT_MODES and (
+        sys.stdout is None or not sys.stdout.isatty()
+        or os.environ.get("NETCONSOLE_RUNTIME_MODE") not in (None, "", "desktop", "desktop-packaged")
+        or os.environ.get("NETCONSOLE_STORAGE_MODE") not in (None, "", "persistent")
+        or any(os.environ.get(key) not in (None, "", "0") for key in (
+            "NETCONSOLE_DEV_REAL_DATA", "NETCONSOLE_ALLOW_PRODUCTION_WRITE",
+        ))
+        or any(os.environ.get(key) for key in (
+            "NETCONSOLE_DATA_ROOT", "NETCONSOLE_RUNTIME_ROOT", "NETCONSOLE_PROJECT_ROOT", "NETCONSOLE_V2_TEST_HOME",
+        ))
+    ):
+        return _local_operator_required()
+
     def confirm(_: TrustedQuickPingPreparationApproval) -> bool:
         return input("Prepare the independently approved one-shot Quick Ping (no collection now)? Type PREPARE: ") == (
             "PREPARE"
@@ -326,6 +340,16 @@ def main(argv: list[str] | None = None) -> int:
 
     try:
         operator = _windows_operator_directory()
+        if args[0] in _INTENT_MODES:
+            from netconsole.backend.v2_product_quick_ping_intent import (
+                _PreparationPrerequisiteUnavailable, run_local_intent_command,
+            )
+            try:
+                run_local_intent_command(operator, args[0])
+            except _PreparationPrerequisiteUnavailable as failure:
+                print(f"NETCONSOLE_V2_QUICK_PING_{failure}", file=sys.stderr)
+                return 1
+            return 0
         if args[0] in {"--inspect-intent", "--verify-intent"}:
             verify_data = args[0] == "--verify-intent"
             status, scope = _read_only_preparation_status(operator, verify_data=verify_data)
