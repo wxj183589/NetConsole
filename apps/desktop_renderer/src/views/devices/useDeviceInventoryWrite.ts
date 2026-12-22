@@ -210,8 +210,9 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
     let dispatched = false
     try {
       if (!await confirm({ type: 'WARNING', title: '批量退役设备',
-        message: `确定逐项退役所选 ${selection.length} 台设备？`,
-        detail: selection.map(row => `${row.name}（${row.primary_address ?? row.backup_address ?? '无管理地址'}）`).join('、')
+        message: `确定逐项退役所选 ${selection.length} 台设备？
+`
+          + selection.map(row => `${row.name}（${row.primary_address ?? row.backup_address ?? '无管理地址'}）`).join('、')
           + '。逐项确认，不是原子批处理；遇到未确认或失败即停止，已退役项保留原整数身份及历史引用。',
         confirmText: '确认逐项退役', width: 'min(960px, calc(100vw - 32px))' })) return
       if (!active(site, launch, stamp)) return
