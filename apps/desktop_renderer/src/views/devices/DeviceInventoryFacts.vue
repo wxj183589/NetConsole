@@ -1,29 +1,43 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { getFitApOpticalPage } from '../../api/v2FitApOptical'
-import { getSwitchLldpPage } from '../../api/v2SwitchLldp'
+import { collectSwitchLldp, getSwitchLldpCollectionStatus, getSwitchLldpPage } from '../../api/v2SwitchLldp'
 import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
-import type { SwitchLldpPage } from '../../api/v2SwitchLldpScope'
+import type { SwitchLldpCollectionResult, SwitchLldpPage, SwitchLldpScope } from '../../api/v2SwitchLldpScope'
 import type { InventoryDetail } from '../../api/v2DeviceInventory'
 import { getRuntimeConfig } from '../../platform/runtime'
 import { formatBusinessDateTime } from '../../utils/dateTime'
 import { identity } from './deviceInventoryIdentity'
+import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
 
 const props = defineProps<{ siteId: string; launchId: string; detail: InventoryDetail }>()
 const selectedAddress = ref('')
 const state = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
 const lldp = ref<SwitchLldpPage>()
 const optical = ref<FitApOpticalPage>()
+const collectionAvailable = ref(false)
+const collectionState = ref<'idle' | 'checking' | 'ready' | 'unavailable'>('idle')
+const collecting = ref(false)
+const collectionResult = ref<SwitchLldpCollectionResult>()
+const collectionUnconfirmed = ref(false)
 const addresses = computed(() => props.detail.addresses.items.filter(row => row.role === 'PRIMARY' || row.role === 'BACKUP'))
 const kind = computed(() => props.detail.device.kind)
 const next = computed(() => lldp.value?.next_cursor ?? optical.value?.next_cursor ?? null)
 let request: AbortController | undefined
+let collectionRequest: AbortController | undefined
 
 function resetFacts() {
   request?.abort()
   request = undefined
+  collectionRequest?.abort()
+  collectionRequest = undefined
   lldp.value = undefined
   optical.value = undefined
+  collectionAvailable.value = false
+  collectionState.value = 'idle'
+  collecting.value = false
+  collectionResult.value = undefined
+  collectionUnconfirmed.value = false
   state.value = 'idle'
 }
 function resetScope() { selectedAddress.value = ''; resetFacts() }
@@ -50,6 +64,55 @@ function current(site: string, launch: string, device: string, address: string) 
     && identity(props.detail.device.device_id) === device && selectedAddress.value === address
     && addresses.value.some(row => identity(row.address_id) === address)
 }
+
+function switchScope(): SwitchLldpScope {
+  return {
+    siteId: props.siteId,
+    launchId: props.launchId,
+    deviceId: props.detail.device.device_id,
+    addressId: selectedAddress.value,
+  }
+}
+
+async function readCollectionAvailability(scope: SwitchLldpScope, controller: AbortController): Promise<void> {
+  try {
+    const result = await getSwitchLldpCollectionStatus(scope, controller.signal)
+    if (request !== controller || controller.signal.aborted || collecting.value) return
+    collectionAvailable.value = result.collection_available === true
+    collectionState.value = 'ready'
+  } catch {
+    if (request === controller && !controller.signal.aborted) {
+      collectionAvailable.value = false
+      collectionState.value = 'unavailable'
+    }
+  }
+}
+
+async function collectSwitch(): Promise<void> {
+  if (kind.value !== 'switch' || !selectedAddress.value || !collectionAvailable.value || collecting.value) return
+  const scope = switchScope()
+  request?.abort()
+  request = undefined
+  const controller = collectionRequest = new AbortController()
+  collecting.value = true
+  collectionAvailable.value = false
+  collectionResult.value = undefined
+  collectionUnconfirmed.value = false
+  try {
+    const result = await collectSwitchLldp(scope, controller.signal)
+    if (collectionRequest !== controller || controller.signal.aborted) return
+    await read()
+    if (collectionRequest === controller || selectedAddress.value === String(scope.addressId)) collectionResult.value = result
+  } catch {
+    if (collectionRequest === controller && !controller.signal.aborted) collectionUnconfirmed.value = true
+  } finally {
+    if (collectionRequest === controller) {
+      collectionRequest = undefined
+      collecting.value = false
+    }
+  }
+}
+
 async function read(cursor?: string) {
   resetFacts()
   const site = props.siteId, launch = props.launchId, device = identity(props.detail.device.device_id)
@@ -60,6 +123,10 @@ async function read(cursor?: string) {
   } catch { state.value = 'error'; return }
   const controller = request = new AbortController()
   state.value = 'loading'
+  if (kind.value === 'switch') {
+    collectionState.value = 'checking'
+    void readCollectionAvailability(switchScope(), controller)
+  }
   try {
     if (kind.value === 'switch') {
       const response = await getSwitchLldpPage({ siteId: site, launchId: launch, deviceId: device, addressId: address },
@@ -96,10 +163,19 @@ function selectAddress(id: string) {
         {{ address.role === 'PRIMARY' ? '主' : '备' }} · {{ address.address }}
       </button>
     </div>
-    <p v-if="state === 'idle' && addresses.length">选择管理地址读取已保存的观测记录，不启动采集。</p>
+    <p v-if="state === 'idle' && addresses.length">选择管理地址读取已保存观测；交换机 LLDP 可在独立批准时从此处采集一次。</p>
     <p v-else-if="state === 'loading'" role="status">正在读取已保存的观测记录…</p>
     <p v-else-if="state === 'error'" role="alert">当前观测资料无法核验，请重新读取。</p>
     <template v-else-if="lldp">
+      <div v-if="collectionAvailable && !collecting && !collectionResult" class="fact-actions">
+        <el-button link type="primary" @click="collectSwitch">采集一次 LLDP</el-button>
+      </div>
+      <p v-else-if="collecting" role="status">正在执行已批准的 LLDP 采集并保存原始数据…</p>
+      <p v-else-if="collectionResult?.status === 'observed'" role="status">本次 LLDP 已发布：{{ collectionResult.count }} 个邻居。</p>
+      <p v-else-if="collectionResult?.status === 'raw_only'" role="alert">原始数据已保存，但本次未发布当前 LLDP。</p>
+      <p v-else-if="collectionUnconfirmed" role="alert">本次 LLDP 结果未确认，不会自动重试，请刷新核对。</p>
+      <p v-else-if="collectionState === 'checking'" role="status">正在核对独立采集批准…</p>
+      <p v-else-if="collectionState === 'unavailable'" role="status">独立采集批准状态不可用。</p>
       <p v-if="lldp.status === 'absent'" role="status">该地址没有当前 LLDP 观测记录。</p>
       <template v-else>
         <p>观测时间：{{ formatTime(lldp.observed_at_ns) }}</p>
@@ -126,6 +202,14 @@ function selectAddress(id: string) {
       <el-button link @click="read()">重新读取</el-button>
       <el-button v-if="next !== null" link @click="read(next)">下一页</el-button>
     </div>
+    <V2CollectionHistoryPanel
+      v-if="selectedAddress && kind === 'switch'"
+      :site-id="props.siteId" :launch-id="props.launchId" operation="SWITCH_LLDP"
+      :device-id="props.detail.device.device_id" :address-id="selectedAddress" />
+    <V2CollectionHistoryPanel
+      v-if="selectedAddress && kind === 'fit_ap'"
+      :site-id="props.siteId" :launch-id="props.launchId" operation="FIT_AP_OPTICAL"
+      :device-id="props.detail.device.device_id" :address-id="selectedAddress" />
   </section>
 </template>
 

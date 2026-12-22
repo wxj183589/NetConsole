@@ -7,8 +7,8 @@ import { routerKey } from 'vue-router'
 import { ApiRequestError } from '../../api/client'
 
 const m = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn(), organizations: vi.fn(),
-  lldp: vi.fn(), optical: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
-vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: m.lldp }))
+  lldp: vi.fn(), lldpStatus: vi.fn(), lldpCollect: vi.fn(), optical: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
+vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: m.lldp, getSwitchLldpCollectionStatus: m.lldpStatus, collectSwitchLldp: m.lldpCollect }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: m.optical }))
 vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail }))
 vi.mock('../../api/v2IntegerCatalog', () => ({
@@ -61,6 +61,8 @@ function clickText(wrapper: ReturnType<typeof open>, text: string) {
 describe('mature persistent inventory', () => {
   beforeEach(() => {
     m.runtime.mockReset().mockReturnValue({ hostType:'electron', integerPersistentReadOnly:{ siteId:'8', launchId:launch } })
+    m.lldpStatus.mockReset().mockResolvedValue({ site_id: 8, launch_id: launch, device_id: highId, address_id: 3, collection_available: false })
+    m.lldpCollect.mockReset()
     m.ready.mockReset().mockResolvedValue({ model:'netconsole-v2-integer', schema_version:1, site_id:8, launch_id:launch,
       status:'ready', profile:'persistent-readonly', write_enabled:false })
     m.create.mockReset(); m.update.mockReset(); m.retire.mockReset(); m.routePush.mockReset().mockResolvedValue(undefined)
@@ -164,6 +166,25 @@ describe('mature persistent inventory', () => {
     await clickText(wrapper, '备 · 198.51.100.8'); await flushPromises()
     expect(m.lldp).toHaveBeenCalledTimes(3)
     expect(wrapper.text()).not.toContain('已验证：0 个邻居')
+    wrapper.unmount()
+  })
+
+  it('offers approved LLDP collection from the mature device detail and refreshes the saved fact', async () => {
+    const observed = { site_id: 8, launch_id: launch, device_id: highId, address_id: 3,
+      status: 'observed', observed_at_ns: '1797916500000000000', next_cursor: null, items: [] }
+    m.lldp.mockResolvedValue(observed)
+    m.lldpStatus.mockResolvedValue({ ...observed, collection_available: true })
+    m.lldpCollect.mockResolvedValue({ ...observed, status: 'observed', count: 0 })
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '详情'); await flushPromises()
+    await clickText(wrapper, '主 · 192.0.2.1'); await flushPromises()
+    await clickText(wrapper, '采集一次 LLDP'); await flushPromises()
+    expect(m.lldpCollect).toHaveBeenCalledWith(
+      { siteId: '8', launchId: launch, deviceId: highId, addressId: '3' },
+      expect.any(AbortSignal),
+    )
+    expect(m.lldp.mock.calls.length).toBeGreaterThanOrEqual(2)
+    expect(wrapper.text()).toContain('本次 LLDP 已发布：0 个邻居')
     wrapper.unmount()
   })
 
