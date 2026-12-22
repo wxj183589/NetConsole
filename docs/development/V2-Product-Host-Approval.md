@@ -51,3 +51,31 @@ than treating them as empty history. The response returns probe sequence,
 receive time, outcome, and nullable RTT, not internal receipt hashes.
 This does not start or retry a collector, reverify Raw, or authorize opening
 a previous launch's History after a restart.
+
+## Explicit operator preparation (Windows source distribution)
+
+The first-party executable module `netconsole.backend.v2_product_quick_ping_prepare`
+accepts only `--confirm-prepare` from an interactive Windows console. It obtains
+the current user's Roaming AppData from the Windows Known Folder API, not an
+environment override. The operator must separately confirm the displayed exact
+site, device, role and management address. This does not run Quick Ping.
+
+Close any open V2 product session first so its read-only leases do not block
+the native preparation transaction. An independent owner must have already installed
+`product-quick-ping-preparation.json` and the pinned empty
+`product-quick-ping-approval.json` file in the protected primary receipt
+directory. The preparation record uses the fields above except task ID,
+session ID, Raw task directory ID and slot pairs; it adds the independently
+pinned Raw layer ID (`raw_layer_id`), empty grant file ID (`grant_file_id`),
+4–8 `slot_count`, and integer UTC Unix seconds `issued_at_unix` and
+`expires_at_unix` (maximum one hour). Its exact kind is
+`netconsole-v2-product-quick-ping-preparation`.
+
+The preparation command holds the protected intent and exact empty output
+file, consumes one approved Tasks admission, then provisions the fixed Raw
+pairs. It publishes a complete canonical grant only after both operations
+succeed and the intent is still current. It never overwrites an occupied
+grant or retries an uncertain publication. A failed step may leave Tasks or
+Raw evidence for operator reconciliation. The separately authenticated V2
+product start is still necessary to run the grant; only its matching typed
+History grant can yield task/session IDs to the renderer.
