@@ -1,12 +1,14 @@
 <script setup lang="ts">
-import { computed, watch, ref } from 'vue'
+import { computed, onBeforeUnmount, watch, ref } from 'vue'
 import ContextPanel from '../../workspace/ContextPanel.vue'
 import NcDataTable from '../../table/NcDataTable.vue'
 import type { NcTableColumn } from '../../table/NcTableColumn'
 import DeviceGroupPanel from '../../../views/devices/DeviceGroupPanel.vue'
 import { useDeviceInventory } from '../../../views/devices/useDeviceInventory'
+import { useDeviceInventoryWrite } from '../../../views/devices/useDeviceInventoryWrite'
+import { getRuntimeConfig } from '../../../platform/runtime'
 import { identity } from '../../../views/devices/deviceInventoryIdentity'
-import type { InventoryDevice } from '../../../api/v2DeviceInventory'
+import { getIntegerInventoryDetail, type InventoryDevice } from '../../../api/v2DeviceInventory'
 import { organizationCreateKinds, useOrganizationInventoryCreate } from './useOrganizationInventoryCreate'
 
 const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; siteName: string; requestedOrgId?: string; requestedSiteId?: string; requestedLaunchId?: string }>()
@@ -40,7 +42,7 @@ const columns: NcTableColumn<InventoryDevice>[] = [
   { key: 'kind', label: '设备类型', valueType: 'text', displayValue: row => label(row.kind) },
   { key: 'organization', label: '组织归属', valueType: 'text', displayValue: organizationName },
   { key: 'retired', label: '资源状态', valueType: 'status', cellKind: 'tag' },
-  { key: 'actions', label: '操作', valueType: 'actions', actionLabels: ['详情'] },
+  { key: 'actions', label: '操作', valueType: 'actions', actionLabels: ['详情', '调整归属'] },
 ]
 const currentRow = computed(() => rows.value.find(row => identity(row.device_id) === selected.value))
 const gapText = computed(() => ({
@@ -83,7 +85,96 @@ const writer = useOrganizationInventoryCreate(props, () => organizations.value, 
 const { canCreate, busy: createBusy, valid: createValid, visible: createVisible,
   form: createForm, error: createError, notice, open: openCreate, close: closeCreate, save: saveCreate,
 } = writer
-function refresh() { void loadOrganizations(); void load(true); void writer.refreshCapability() }
+// The native device writer already protects stable IDs and management
+// addresses. Reuse its real edit/readback path; the organization workspace
+// only exposes the organization field, never a node rename/move operation.
+const moveWriter = useDeviceInventoryWrite(props, () => load(true))
+const { capability: moveCapability, busy: moveBusy, visible: moveVisible, form: moveForm,
+  permitted: movePermitted, state: moveState } = moveWriter
+const moveFrom = ref<{ device: string; name: string; kind: string; organization: string; site: string; launch: string }>()
+const moveTarget = ref('')
+const moveChecking = ref(false)
+const moveError = ref('')
+let moveRequest: AbortController | undefined
+function knownOrganization(value: string) {
+  return value === '' || names.value.has(value)
+}
+function organizationPath(id: string): string {
+  if (!id) return '未分组'
+  const parts: string[] = []
+  const visited = new Set<string>()
+  let cursor = id
+  while (cursor && !visited.has(cursor)) {
+    visited.add(cursor)
+    const item = organizations.value.find(org => identity(org.org_id) === cursor)
+    if (!item) return '组织待核实'
+    parts.unshift(item.name)
+    cursor = identity(item.parent_org_id)
+  }
+  return parts.join(' / ')
+}
+const moveValid = computed(() => Boolean(moveFrom.value && movePermitted.value && organizationsLoaded.value
+  && knownOrganization(moveTarget.value) && moveTarget.value !== moveFrom.value.organization))
+function sameMoveScope(site: string, launch: string): boolean {
+  const runtime = getRuntimeConfig()
+  return runtime.hostType === 'electron' && runtime.integerPersistentReadOnly?.siteId === site
+    && runtime.integerPersistentReadOnly?.launchId === launch && props.expectedSiteId === site && props.expectedLaunchId === launch
+}
+async function openMove(row: InventoryDevice) {
+  if (!moveCapability.value.update || moveBusy.value || moveChecking.value || createVisible.value
+    || createBusy.value || row.retired || !organizationsLoaded.value) return
+  const site = props.expectedSiteId, launch = props.expectedLaunchId
+  if (!sameMoveScope(site, launch)) return
+  moveError.value = ''; moveFrom.value = undefined; moveTarget.value = ''
+  await moveWriter.openEdit(row)
+  if (!sameMoveScope(site, launch) || !moveVisible.value || !movePermitted.value) return
+  const organization = moveForm.organization
+  if (!knownOrganization(organization)) { moveError.value = '设备当前组织无法核验，请刷新资料。'; return }
+  moveFrom.value = { device: identity(row.device_id), name: moveForm.name, kind: moveForm.kind, organization, site, launch }
+  moveTarget.value = organization
+}
+function closeMove() {
+  if (!moveBusy.value && !moveChecking.value) {
+    moveVisible.value = false
+    moveFrom.value = undefined
+    moveTarget.value = ''
+    moveError.value = ''
+  }
+}
+async function saveMove() {
+  const from = moveFrom.value, target = moveTarget.value
+  if (!from || !moveValid.value || moveBusy.value || moveChecking.value || !sameMoveScope(from.site, from.launch)) return
+  moveError.value = ''
+  const request = moveRequest = new AbortController()
+  moveChecking.value = true
+  try {
+    // Re-read the original fields before handing the change to the standard
+    // writer. Do not overwrite a concurrent name/type/organization edit.
+    const actual = await getIntegerInventoryDetail(from.site, from.device, { signal: request.signal })
+    if (request.signal.aborted || request !== moveRequest || !sameMoveScope(from.site, from.launch)) return
+    if (identity(actual.site_id) !== from.site || actual.launch_id !== from.launch
+      || identity(actual.device.device_id) !== from.device || actual.device.retired
+      || actual.device.name !== from.name || actual.device.kind !== from.kind
+      || identity(actual.device.org_id) !== from.organization || !knownOrganization(target)) {
+      throw new Error('设备或组织资料已变化，请关闭后重新读取。')
+    }
+    moveForm.organization = target
+    await moveWriter.save()
+  } catch (cause) {
+    if (!request.signal.aborted && sameMoveScope(from.site, from.launch)) {
+      moveError.value = cause instanceof Error ? cause.message : '设备归属资料无法核验'
+    }
+  } finally {
+    if (request === moveRequest) { moveRequest = undefined; moveChecking.value = false }
+  }
+}
+function resetMove() {
+  moveRequest?.abort(); moveRequest = undefined; moveChecking.value = false
+  moveFrom.value = undefined; moveTarget.value = ''; moveError.value = ''
+}
+watch(() => [props.expectedSiteId, props.expectedLaunchId], resetMove, { flush: 'sync' })
+onBeforeUnmount(resetMove)
+function refresh() { void loadOrganizations(); void load(true); void writer.refreshCapability(); void moveWriter.refreshCapability() }
 function more(part: 'addresses' | 'ports' | 'fit_aps') {
   if (currentRow.value && !detailLoading.value) void showDetail(currentRow.value, part)
 }
@@ -94,8 +185,8 @@ watch(() => [props.expectedSiteId, props.expectedLaunchId], () => { activeTab.va
   <section class="infrastructure-workbench" aria-label="组织结构工作台">
     <header class="workbench-header" :aria-busy="loading">
       <div class="site-title"><strong>{{ siteName || '当前局点' }}</strong><span>组织结构</span></div>
-      <el-button :loading="loading" @click="refresh">刷新</el-button>
-      <el-button type="primary" :disabled="!canCreate || createBusy" @click="openCreate(group)">新增节点</el-button>
+      <el-button :loading="loading" :disabled="moveVisible || moveChecking" @click="refresh">刷新</el-button>
+      <el-button type="primary" :disabled="!canCreate || createBusy || moveVisible || moveChecking" @click="openCreate(group)">新增节点</el-button>
       <el-button disabled title="组织批量操作尚未接入">批量操作</el-button>
     </header>
     <el-alert v-if="notice" :title="notice.text" :type="notice.type" :closable="false" />
@@ -128,7 +219,9 @@ watch(() => [props.expectedSiteId, props.expectedLaunchId], () => { activeTab.va
             <NcDataTable v-else table-id="organization-devices-v2" route-key="/rail-transit/infrastructure"
               :data="rows" :columns="columns" :compact="density === 'compact'" row-key="device_id" height="100%" @row-dblclick="showDetail($event)">
               <template #cell-retired="{ row }"><el-tag :type="row.retired ? 'warning' : 'info'">{{ row.retired ? '已退役' : '在库' }}</el-tag></template>
-              <template #cell-actions="{ row }"><el-button link type="primary" @click="showDetail(row)">详情</el-button></template>
+              <template #cell-actions="{ row }"><el-button link type="primary" @click="showDetail(row)">详情</el-button>
+                <el-button link :disabled="!moveCapability.update || row.retired || moveBusy || moveChecking || createVisible || !organizationsLoaded"
+                  @click="openMove(row)">调整归属</el-button></template>
             </NcDataTable>
           </div>
           <div class="list-toolbar">
@@ -172,6 +265,25 @@ watch(() => [props.expectedSiteId, props.expectedLaunchId], () => { activeTab.va
       <template #footer>
         <el-button :disabled="createBusy" @click="closeCreate">取消</el-button>
         <el-button type="primary" :disabled="!canCreate || !createValid" :loading="createBusy" @click="saveCreate">保存</el-button>
+      </template>
+    </el-dialog>
+    <el-dialog :model-value="moveVisible" title="调整设备组织归属" width="min(550px, 95vw)"
+      :close-on-click-modal="false" :show-close="!moveBusy && !moveChecking" :close-on-press-escape="!moveBusy && !moveChecking" @close="closeMove">
+      <el-alert v-if="moveError || moveState" :title="moveError || moveState" type="warning" :closable="false" />
+      <el-skeleton v-if="moveBusy && !moveFrom" :rows="3" />
+      <el-form v-else-if="moveFrom" label-width="90px" :disabled="moveBusy || moveChecking" @submit.prevent="saveMove">
+        <el-form-item label="设备">{{ moveFrom.name }}</el-form-item>
+        <el-form-item label="当前归属">{{ organizationPath(moveFrom.organization) }}</el-form-item>
+        <el-form-item label="目标组织">
+          <el-tree-select v-model="moveTarget" :data="tree" node-key="id" :props="{ value: 'id', label: 'label', children: 'children' }"
+            check-strictly filterable clearable :value-on-clear="''" placeholder="未分组" aria-label="目标组织" />
+          <small>{{ organizationPath(moveTarget) }}</small>
+        </el-form-item>
+        <p>只调整当前设备的组织归属，不修改设备名称、类型、管理地址或历史身份。</p>
+      </el-form>
+      <template #footer>
+        <el-button :disabled="moveBusy || moveChecking" @click="closeMove">取消</el-button>
+        <el-button type="primary" :disabled="!moveValid || moveBusy || moveChecking" :loading="moveBusy || moveChecking" @click="saveMove">保存归属</el-button>
       </template>
     </el-dialog>
     <ContextPanel v-if="selected" id="organization-device-context" title="设备详情" mode="open" kind="device" @update:mode="mode => { if (mode === 'closed') closeDetail() }">
