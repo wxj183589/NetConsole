@@ -16,7 +16,7 @@ import QuickPingChart from './QuickPingChart.vue'
 import { completeQuickPingProbeChart, singleHeartbeatProbeChart } from './nativeHistoryProbePoints'
 import { MAX_HISTORY_REVIEW_ROWS, reviewHistoryRange, type HistoryReviewResult } from './nativeHistoryRangeReview'
 import HistoryV2TimeNavigator from '../charts/HistoryV2TimeNavigator.vue'
-import { historyObservationKey, syslogObservationKey, observationPageMarkers, observationMarkerDomain } from './nativeHistoryPageNavigation'
+import { historyObservationKey, syslogObservationKey, observationPageMarkers, observationMarkerDomain, observedPageWindow, aroundObservedTime, sameReplayTarget, type ReplayTimeWindow } from './nativeHistoryPageNavigation'
 import { nearbyHistoryDisplay, nearbyHistorySelection, nearbySyslogSelection, nearbySyslogDelta } from './nativeHistoryNeighbors'
 
 type Scope = { siteId: string; launchId: string }
@@ -39,6 +39,8 @@ const queryScope = ref<HistorySelection | SyslogReplaySelection>()
 const cursors = ref<(HistoryCursor | CopySyslogCursor | undefined)[]>([undefined])
 const pageNumber = ref(0)
 const focusedObservationKey = ref<string | null>(null)
+const priorQueriedRange = ref<HistorySelection | SyslogReplaySelection>()
+let changingDrillRange = false
 const loading = ref(false)
 const catalogLoading = ref(false)
 const error = ref('')
@@ -93,6 +95,10 @@ const probeChart = computed(() => {
 const pageMarkers = computed(() => queryScope.value
   ? observationPageMarkers(queryScope.value.kind, page.value?.items ?? [], syslogPage.value?.items ?? []) : [])
 const markerDomain = computed(() => observationMarkerDomain(pageMarkers.value))
+const pageTimeWindow = computed(() => queryScope.value ? observedPageWindow(queryScope.value, pageMarkers.value) : undefined)
+const focus30sWindow = computed(() => queryScope.value && focusedTime.value ? aroundObservedTime(queryScope.value,focusedTime.value,30_000) : undefined)
+const focus5mWindow = computed(() => queryScope.value && focusedTime.value ? aroundObservedTime(queryScope.value,focusedTime.value,300_000) : undefined)
+
 const focusedTime = computed(() => pageMarkers.value.find(event => event.event_id === focusedObservationKey.value)?.timestamp ?? null)
 const visibleHistoryItems = computed(() => focusedObservationKey.value ?
   (page.value?.items ?? []).filter(row => rowKey(row) === focusedObservationKey.value) : page.value?.items ?? [])
@@ -149,6 +155,7 @@ function clearHistory() {
   cursors.value = [undefined]; pageNumber.value = 0; loading.value = false; error.value = ''; copyNotice.value = ''; clearFacts()
 }
 function reset() {
+  priorQueriedRange.value = undefined
   catalogRequest?.abort(); catalogRequest = undefined; scope.value = undefined; stoppedCopy.value = false; approvedPrefilled.value = false; range.value = []; if (kind.value === 'SYSLOG') kind.value = 'QUICK_PING'; devices.value = []; deviceNext.value = null
   deviceSearch.value = ''; activeDeviceSearch.value = ''; devicePage.value = 0; deviceCursors.value = [undefined]
   deviceId.value = ''; addressId.value = ''; addresses.value = []; addressNext.value = null; catalogLoading.value = false; clearHistory()
@@ -261,7 +268,7 @@ async function readPage(index: number, after?: HistoryCursor | CopySyslogCursor)
     pageNumber.value = index
     cursors.value[index] = after
     cursors.value.splice(index + 1)
-  } catch { if (historyRequest === controller && current(requested, controller)) error.value = '当前历史范围未获批准或暂不可读。未改用旧历史。' }
+  } catch { if (historyRequest === controller && current(requested, controller)) { priorQueriedRange.value = undefined; error.value = '当前历史范围未获批准或暂不可读。未改用旧历史。' } }
   finally { if (historyRequest === controller) loading.value = false }
 }
 function query() {
@@ -269,6 +276,26 @@ function query() {
   clearHistory()
   if (!selected) return
   queryScope.value = selected; void readPage(0)
+}
+const canRestoreQueriedRange = computed(() => !!priorQueriedRange.value && !!selection.value && sameReplayTarget(priorQueriedRange.value,selection.value))
+function setReplayWindow(window: ReplayTimeWindow) {
+  changingDrillRange = true
+  try { range.value = [new Date(window.from),new Date(window.before)] }
+  finally { changingDrillRange = false }
+  query()
+}
+function drillToWindow(window: ReplayTimeWindow | undefined) {
+  const requested = queryScope.value, chosen = selection.value
+  if (!window || !requested || !chosen || !sameReplayTarget(requested, chosen) || loading.value || !(page.value || syslogPage.value)
+    || window.from < requested.from || window.before > requested.before || window.from >= window.before) return
+  priorQueriedRange.value = requested
+  setReplayWindow(window)
+}
+function restoreQueriedRange() {
+  const previous = priorQueriedRange.value
+  if (!previous || !canRestoreQueriedRange.value || loading.value) return
+  priorQueriedRange.value = undefined
+  setReplayWindow(previous)
 }
 async function readNearbyLogPage(index: number, after?: CopySyslogCursor) {
   const requested = nearbyLogScope.value
@@ -458,7 +485,7 @@ async function copyCurrentPage() {
   finally { copying.value = false }
 }
 watch(deviceId, value => { if (!prefilling) { approvedPrefilled.value = false; void loadDevice(value) } }, { flush: 'sync' })
-watch(selection, () => { if (!prefilling) approvedPrefilled.value = false; clearHistory() }, { flush: 'sync' })
+watch(selection, () => { if (!prefilling) approvedPrefilled.value = false; if (!changingDrillRange) priorQueriedRange.value = undefined; clearHistory() }, { flush: 'sync' })
 watch(() => [activeSiteContext.value?.siteId, activeSiteContext.value?.revision, siteContextState.value], () => { if (visible) void refresh() }, { flush: 'sync' })
 onMounted(() => { visible = true; removeListener = onPlatformRuntimeStatusChanged(status => { if (status.state === 'ready' && visible) void refresh(); else reset() }); void refresh() })
 onActivated(() => { if (!visible) { visible = true; void refresh() } })
@@ -481,6 +508,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <el-button v-if="addressNext !== null" :disabled="catalogLoading" @click="loadDevice(deviceId, addressNext ?? undefined)">更多管理地址</el-button>
       <el-date-picker v-model="range" type="datetimerange" start-placeholder="开始时间" end-placeholder="结束时间" />
       <el-button type="primary" :disabled="!selection || catalogLoading" :loading="loading" @click="query">查询回放</el-button>
+      <el-button v-if="canRestoreQueriedRange" :disabled="loading" @click="restoreQueriedRange">返回上次查询区间</el-button>
     </div>
     <p v-if="approvedPrefilled" class="playback-boundary">已选定当前局点独立登记的历史范围，可直接查询或搜索其他设备；实际查询仍按已批准范围核验。</p>
     <p class="playback-boundary">历史回放只读已落盘数据；时间选择器按本机时区，列表以北京时间显示，时间范围最长 31 天，结束时间不含在查询内。索引仅列出已提交事实，不枚举仅原始输出或缺失记录，不能据此推断丢包、在线状态或历史 IP。</p>
@@ -489,7 +517,13 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
     <section v-if="markerDomain" class="track" aria-label="本页事实接收时间定位">
       <p class="playback-boundary">仅当前已核验页的真实接收时间标记（{{ pageMarkers.length }} 条），不代表连续采集、在线状态或完整历史。点击标记聚焦该条；同一接收时刻可能有多条，可从列表精确定位。<template v-if="queryScope?.kind === 'SYSLOG'">图示按毫秒定位，日志列表保留实际纳秒时间。</template></p>
       <HistoryV2TimeNavigator :full-start="markerDomain.start" :full-end="markerDomain.end" :viewport="null" :selected-time="focusedTime" :events="pageMarkers" markers-only @select-event="focusObservation" />
-      <div v-if="focusedObservationKey" class="timeline-controls"><span>已聚焦本页一条记录</span><el-button @click="clearObservationFocus">显示本页全部</el-button></div>
+      <div class="timeline-controls">
+        <el-button :disabled="!pageTimeWindow || loading" @click="drillToWindow(pageTimeWindow)">查询本页起止时间</el-button>
+        <template v-if="focusedObservationKey"><span>已聚焦本页一条记录</span><el-button @click="clearObservationFocus">显示本页全部</el-button>
+          <el-button :disabled="!focus30sWindow || loading" @click="drillToWindow(focus30sWindow)">查询记录前后30秒</el-button><el-button :disabled="!focus5mWindow || loading" @click="drillToWindow(focus5mWindow)">查询记录前后5分钟</el-button>
+        </template>
+      </div>
+      <p class="playback-boundary">时间钻取从第一页重新查询所选子区间，不把本页记录当作完整区间。可在同次局点会话返回上次已查询区间；仍重新核验读取批准。</p>
     </section>
     <section v-if="page" aria-label="历史时间轴" class="playback-results">
       <p class="playback-boundary">{{ selectedDevice?.name }} · 当前目录 {{ selectedAddress?.address }}；历史身份以持久记录为准。</p>

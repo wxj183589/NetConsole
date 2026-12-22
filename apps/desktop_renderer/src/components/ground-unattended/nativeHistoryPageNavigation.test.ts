@@ -1,5 +1,5 @@
 import { expect,it } from 'vitest'
-import { historyObservationKey, observationPageMarkers, observationMarkerDomain } from './nativeHistoryPageNavigation'
+import { historyObservationKey, observationPageMarkers, observationMarkerDomain, observedPageWindow, aroundObservedTime, sameReplayTarget } from './nativeHistoryPageNavigation'
 import type { MappedSyslogFact } from '../../api/v2CopySyslogHistory'
 import type { HistoryIndexItem } from '../../api/v2IntegerHistoryIndex'
 
@@ -23,4 +23,17 @@ it('keeps exact Syslog identity even where the visual millisecond marker overlap
   expect(markers.map(marker=>marker.timestamp)).toEqual([row.received_utc,row.received_utc])
   expect(markers[0]!.event_id).not.toBe(markers[1]!.event_id)
   expect(markers.every(marker=>marker.severity==='info' && marker.time_semantic==='receive_time')).toBe(true)
+})
+
+const scope={siteId:'19',launchId:'a'.repeat(32),kind:'QUICK_PING' as const,deviceId:'17',addressId:'13',role:'BACKUP' as const,from:'2026-12-21T00:00:00.000Z',before:'2026-12-21T00:15:00.000Z'}
+it('drills down actual page times and observed anchor only within the prior successful range',()=>{
+  const events=observationPageMarkers('QUICK_PING',[row,{...row,received_utc:'2026-12-21T00:00:10.123Z'}],[])
+  expect(observedPageWindow(scope,events)).toEqual({from:row.received_utc,before:'2026-12-21T00:00:10.124Z'})
+  expect(aroundObservedTime(scope,row.received_utc,30_000)).toEqual({from:scope.from,before:'2026-12-21T00:00:31.123Z'})
+  expect(aroundObservedTime(scope,scope.before,300_000)).toBeUndefined()
+  expect(observedPageWindow({...scope,from:row.received_utc,before:'2026-12-21T00:00:10.124Z'},events)).toBeUndefined()
+  expect(sameReplayTarget(scope,{...scope,from:row.received_utc})).toBe(true)
+  expect(sameReplayTarget(scope,{...scope,role:'PRIMARY'})).toBe(false)
+  expect(sameReplayTarget(scope,{...scope,launchId:'b'.repeat(32)})).toBe(false)
+  expect(sameReplayTarget(scope,{...scope,siteId:'20'})).toBe(false)
 })
