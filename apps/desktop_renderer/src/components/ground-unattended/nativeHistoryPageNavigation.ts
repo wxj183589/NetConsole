@@ -1,6 +1,6 @@
 import type { HistoryV2Event } from '../../types/historyV2'
-import { historyItemCursor, type HistoryKind, type HistoryIndexItem } from '../../api/v2IntegerHistoryIndex'
-import { syslogHistoryNs, type MappedSyslogFact } from '../../api/v2CopySyslogHistory'
+import { historyItemCursor, type HistoryKind, type HistoryIndexItem, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
+import { syslogHistoryNs, type MappedSyslogFact, type SyslogReplaySelection } from '../../api/v2CopySyslogHistory'
 
 /** Pure display adapter: marker keys are the existing cursor identity, never a new business identity. */
 export function historyObservationKey(row: HistoryIndexItem, kind: HistoryKind): string {
@@ -30,4 +30,37 @@ export function observationMarkerDomain(events: readonly HistoryV2Event[]): {sta
   const first = Math.min(...times), last = Math.max(...times)
   // Only axis padding when a single timestamp is visible; never an extra event.
   return {start:new Date(first===last?first-1000:first).toISOString(),end:new Date(first===last?last+1000:last).toISOString()}
+}
+
+type ReplaySelection = HistorySelection | SyslogReplaySelection
+export type ReplayTimeWindow = {from:string;before:string}
+
+/** Only for retaining a prior UI selection in the same held scope; not an authorization. */
+export function sameReplayTarget(left: ReplaySelection, right: ReplaySelection): boolean {
+  return left.siteId === right.siteId && left.launchId === right.launchId && left.kind === right.kind
+    && left.deviceId === right.deviceId && left.addressId === right.addressId
+    && (left.kind === 'SYSLOG' || (right.kind !== 'SYSLOG' && left.role === right.role))
+}
+
+function narrowReplayWindow(selection: ReplaySelection, start: number, end: number): ReplayTimeWindow | undefined {
+  const from = Date.parse(selection.from), before = Date.parse(selection.before)
+  const boundedStart = Math.max(start,from), boundedEnd = Math.min(end,before)
+  if (![from,before,boundedStart,boundedEnd].every(Number.isFinite) || boundedStart >= boundedEnd
+    || (boundedStart === from && boundedEnd === before)) return undefined
+  return {from:new Date(boundedStart).toISOString(),before:new Date(boundedEnd).toISOString()}
+}
+
+/** Use actual first and last displayed receipt times, with an exclusive millisecond end. */
+export function observedPageWindow(selection: ReplaySelection, events: readonly HistoryV2Event[]): ReplayTimeWindow | undefined {
+  if (!events.length) return undefined
+  const times=events.map(event=>Date.parse(event.timestamp))
+  if (times.some(time=>!Number.isFinite(time) || time<Date.parse(selection.from) || time>=Date.parse(selection.before))) return undefined
+  return narrowReplayWindow(selection,Math.min(...times),Math.max(...times)+1)
+}
+
+/** The anchor must be an actual observation in the currently queried range. */
+export function aroundObservedTime(selection: ReplaySelection, timestamp: string, radiusMs: 30_000|300_000): ReplayTimeWindow | undefined {
+  const center=Date.parse(timestamp)
+  if (!Number.isFinite(center) || center<Date.parse(selection.from) || center>=Date.parse(selection.before) || (radiusMs!==30_000 && radiusMs!==300_000)) return undefined
+  return narrowReplayWindow(selection,center-radiusMs,center+radiusMs)
 }

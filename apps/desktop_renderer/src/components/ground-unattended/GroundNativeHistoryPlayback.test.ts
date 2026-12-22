@@ -358,3 +358,41 @@ it('links exact same-time page markers to the chosen list row without new querie
   expect(wrapper.findAll('button.navigator-event')).toHaveLength(0)
   wrapper.unmount()
 })
+
+it('requeries the actual visible page time interval and can restore the previously approved query in this launch', async () => {
+  const approved={...binding,kind:'QUICK_PING',deviceId:'17',addressId:'13',role:'BACKUP',from:'2026-12-21T00:00:00.000Z',before:'2026-12-21T00:15:00.000Z'}
+  const second={...row,session_id:9,received_at:'2026-12-21T08:00:10.123+08:00',received_utc:'2026-12-21T00:00:10.123Z'}
+  mocks.scope.mockResolvedValue(approved)
+  mocks.index.mockResolvedValue({items:[row,second],has_more:false,next_cursor:null})
+  const wrapper=open(); await flushPromises()
+  await wrapper.findAll('button').find(item=>item.text()==='查询回放')!.trigger('click'); await flushPromises()
+  await wrapper.findAll('button').find(item=>item.text()==='查询本页起止时间')!.trigger('click'); await flushPromises()
+  expect(mocks.index.mock.calls[1]?.[0]).toEqual({...approved,from:row.received_utc,before:'2026-12-21T00:00:10.124Z'})
+  expect(mocks.index.mock.calls[1]?.[1]).toMatchObject({after:undefined})
+  expect(wrapper.text()).toContain('时间钻取从第一页重新查询')
+  await wrapper.findAll('button').find(item=>item.text()==='返回上次查询区间')!.trigger('click'); await flushPromises()
+  expect(mocks.index.mock.calls[2]?.[0]).toEqual(approved)
+  expect(wrapper.text()).not.toContain('返回上次查询区间')
+  wrapper.unmount()
+})
+
+it('drills from a real selected receipt time, but never retains previous range after hand edit or site switch', async () => {
+  const approved={...binding,kind:'QUICK_PING',deviceId:'17',addressId:'13',role:'BACKUP',from:'2026-12-21T00:00:00.000Z',before:'2026-12-21T00:15:00.000Z'}
+  mocks.scope.mockResolvedValue(approved)
+  mocks.index.mockResolvedValue({items:[row],has_more:false,next_cursor:null})
+  const wrapper=open(); await flushPromises()
+  await wrapper.findAll('button').find(item=>item.text()==='查询回放')!.trigger('click'); await flushPromises()
+  await wrapper.get('[aria-label="定位第 1 条已提交记录"]').trigger('click'); await flushPromises()
+  await wrapper.findAll('button').find(item=>item.text()==='查询记录前后30秒')!.trigger('click'); await flushPromises()
+  expect(mocks.index.mock.calls[1]?.[0]).toEqual({...approved,before:'2026-12-21T00:00:30.123Z'})
+  expect(wrapper.text()).toContain('返回上次查询区间')
+  wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date(approved.from),new Date('2026-12-21T00:01:00.000Z')]); await flushPromises()
+  expect(wrapper.text()).not.toContain('返回上次查询区间')
+  await wrapper.findAll('button').find(item=>item.text()==='查询回放')!.trigger('click'); await flushPromises()
+  await wrapper.get('[aria-label="定位第 1 条已提交记录"]').trigger('click'); await flushPromises()
+  await wrapper.findAll('button').find(item=>item.text()==='查询记录前后30秒')!.trigger('click'); await flushPromises()
+  expect(wrapper.text()).toContain('返回上次查询区间')
+  siteContextState.value='switching'; await flushPromises()
+  expect(wrapper.text()).not.toContain('返回上次查询区间')
+  wrapper.unmount()
+})
