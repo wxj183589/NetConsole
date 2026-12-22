@@ -1,0 +1,148 @@
+<script setup lang="ts">
+import { computed, watch, ref } from 'vue'
+import ContextPanel from '../../workspace/ContextPanel.vue'
+import NcDataTable from '../../table/NcDataTable.vue'
+import type { NcTableColumn } from '../../table/NcTableColumn'
+import DeviceGroupPanel from '../../../views/devices/DeviceGroupPanel.vue'
+import { useDeviceInventory } from '../../../views/devices/useDeviceInventory'
+import { identity } from '../../../views/devices/deviceInventoryIdentity'
+import type { InventoryDevice } from '../../../api/v2DeviceInventory'
+
+const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; siteName: string }>()
+const inventory = useDeviceInventory(props)
+const {
+  rows, organizations, tree, names, group, searchInput, size, page, next, loading, loaded,
+  error, organizationError, selected, detail, detailLoading, detailError,
+  load, loadOrganizations, searchDevices, selectGroup, previousPage, nextPage, showDetail, closeDetail,
+} = inventory
+const tabs = [
+  { id: 'devices', label: '设备列表' }, { id: 'node-info', label: '节点信息' },
+  { id: 'engineering', label: '工程属性' }, { id: 'relations', label: '关联关系' }, { id: 'history', label: '变更历史' },
+] as const
+const activeTab = ref<(typeof tabs)[number]['id']>('devices')
+const collapsed = ref(false)
+const density = ref<'compact' | 'normal' | 'comfortable'>('normal')
+const node = computed(() => organizations.value.find(item => identity(item.org_id) === group.value))
+const children = computed(() => node.value ? organizations.value.filter(item => identity(item.parent_org_id) === identity(node.value!.org_id)) : [])
+const kinds: Record<string, string> = {
+  line: '线路', cocc: '中心控制室', bocc: '备用控制室', station: '车站', section: '站间区间', depot: '车辆段',
+  parking_yard: '停车场', train: '列车', group: '分组',
+  switch: '交换机', ac: '无线控制器 AC', fit_ap: 'FIT-AP', mr: 'MR', other: '其他',
+}
+function label(kind: string) { return kinds[kind] ?? kind }
+const organizationName = (row: InventoryDevice) => row.org_id === null ? '未分组' : names.value.get(identity(row.org_id)) ?? '组织待核实'
+const locationName = computed(() => node.value?.name ?? (group.value === '__ungrouped__' ? '未关联设备' : '全线设备'))
+const columns: NcTableColumn<InventoryDevice>[] = [
+  { key: 'name', label: '设备名称', valueType: 'name', stretch: 'priority' },
+  { key: 'primary_address', label: '管理 IP', valueType: 'ip', displayValue: row => row.primary_address ?? '—' },
+  { key: 'backup_address', label: '备用管理 IP', valueType: 'ip', displayValue: row => row.backup_address ?? '—' },
+  { key: 'kind', label: '设备类型', valueType: 'text', displayValue: row => label(row.kind) },
+  { key: 'organization', label: '组织归属', valueType: 'text', displayValue: organizationName },
+  { key: 'retired', label: '资源状态', valueType: 'status', cellKind: 'tag' },
+  { key: 'actions', label: '操作', valueType: 'actions', actionLabels: ['详情'] },
+]
+const currentRow = computed(() => rows.value.find(row => identity(row.device_id) === selected.value))
+const gapText = computed(() => ({
+  engineering: '建设阶段、工程属性与完整区间资料尚未接入 V2。',
+  relations: '工程关系的编辑与变更暂未接入 V2。',
+  history: '组织变更历史暂未接入 V2。',
+}[activeTab.value as 'engineering' | 'relations' | 'history'] ?? ''))
+function choose(selection: string[]) { activeTab.value = 'devices'; selectGroup(selection) }
+function refresh() { void loadOrganizations(); void load(true) }
+function more(part: 'addresses' | 'ports' | 'fit_aps') {
+  if (currentRow.value && !detailLoading.value) void showDetail(currentRow.value, part)
+}
+watch(() => [props.expectedSiteId, props.expectedLaunchId], () => { activeTab.value = 'devices' })
+</script>
+
+<template>
+  <section class="infrastructure-workbench" aria-label="组织结构工作台">
+    <header class="workbench-header" :aria-busy="loading">
+      <div class="site-title"><strong>{{ siteName || '当前局点' }}</strong><span>组织结构</span></div>
+      <el-button :loading="loading" @click="refresh">刷新</el-button>
+      <el-button disabled title="组织节点写入尚未接入">新增节点</el-button>
+      <el-button disabled title="组织批量操作尚未接入">批量操作</el-button>
+    </header>
+    <el-alert v-if="organizationError" :title="organizationError" type="error" :closable="false" />
+    <div class="workbench-columns" :class="{ 'navigation-collapsed': collapsed }">
+      <nav class="organization" aria-label="组织结构树">
+        <DeviceGroupPanel :groups="[]" :counts="[]" :selection="group ? [group] : []"
+          :organization-tree="tree" :manage-disabled="true" :expanded="!collapsed" @toggle="collapsed = !collapsed" @select="choose" />
+      </nav>
+      <main class="organization-main" :class="'density-' + density">
+        <div class="node-breadcrumb">
+          <span>{{ siteName || '当前局点' }}</span><b>/</b><span>{{ node ? label(node.kind) : '组织结构' }}</span><b>/</b><strong>{{ locationName }}</strong>
+        </div>
+        <nav class="node-tabs" aria-label="节点工作区页签">
+          <button v-for="tab in tabs" :key="tab.id" type="button" :aria-pressed="activeTab === tab.id" @click="activeTab = tab.id">{{ tab.label }}</button>
+        </nav>
+        <section v-show="activeTab === 'devices'" class="tab-workspace devices-workspace" aria-label="设备列表">
+          <div class="list-toolbar">
+            <label class="device-search"><input v-model="searchInput" type="search" maxlength="100" aria-label="搜索当前节点设备" placeholder="搜索设备名称、管理 IP" @keyup.enter="searchDevices" /></label>
+            <el-button :disabled="loading" @click="searchDevices">搜索</el-button>
+            <el-select v-model="density" class="kind-filter" aria-label="表格密度">
+              <el-option value="compact" label="紧凑" /><el-option value="normal" label="标准" /><el-option value="comfortable" label="舒展" />
+            </el-select>
+          </div>
+          <el-alert v-if="error" :title="error" type="error" :closable="false" />
+          <div v-loading="loading && loaded" class="organization-table" :aria-busy="loading">
+            <el-skeleton v-if="loading && !loaded" :rows="6" />
+            <el-empty v-else-if="!rows.length" :description="error ? '设备资料暂不可用' : '没有符合条件的设备'" />
+            <NcDataTable v-else table-id="organization-devices-v2" route-key="/rail-transit/infrastructure"
+              :data="rows" :columns="columns" :compact="density === 'compact'" row-key="device_id" height="100%" @row-dblclick="showDetail($event)">
+              <template #cell-retired="{ row }"><el-tag :type="row.retired ? 'warning' : 'info'">{{ row.retired ? '已退役' : '在库' }}</el-tag></template>
+              <template #cell-actions="{ row }"><el-button link type="primary" @click="showDetail(row)">详情</el-button></template>
+            </NcDataTable>
+          </div>
+          <div class="list-toolbar">
+            <span>第 {{ page }} 页 · 当前 {{ rows.length }} 台</span>
+            <el-select v-model="size" class="kind-filter" aria-label="每页设备数"><el-option v-for="n in [25, 50, 100]" :key="n" :value="n" :label="n + ' 台/页'" /></el-select>
+            <el-button :disabled="loading || page <= 1" @click="previousPage">上一页</el-button>
+            <el-button :disabled="loading || next === null" @click="nextPage">下一页</el-button>
+          </div>
+        </section>
+        <section v-if="activeTab === 'node-info'" class="tab-workspace detail-workspace" aria-label="节点信息">
+          <header class="tab-heading"><div><h3>{{ locationName }}</h3><p>已持久化的静态组织资料</p></div><el-button disabled>编辑节点</el-button></header>
+          <dl v-if="node" class="node-info-grid">
+            <div><dt>节点名称</dt><dd>{{ node.name }}</dd></div>
+            <div><dt>节点类别</dt><dd>{{ label(node.kind) }}</dd></div>
+            <div><dt>上级组织</dt><dd>{{ node.parent_org_id === null ? '无' : names.get(identity(node.parent_org_id)) ?? '组织待核实' }}</dd></div>
+            <div><dt>直接下级</dt><dd>{{ children.length }}</dd></div>
+          </dl>
+          <el-empty v-else description="请选择一个组织节点查看资料" />
+          <ul v-if="node && children.length"><li v-for="child in children" :key="identity(child.org_id)"><el-button link @click="choose([identity(child.org_id)])">{{ child.name }}</el-button></li></ul>
+        </section>
+        <section v-if="gapText" class="tab-workspace detail-workspace"><el-alert :title="gapText" type="info" :closable="false" /></section>
+      </main>
+    </div>
+    <ContextPanel v-if="selected" id="organization-device-context" title="设备详情" mode="open" kind="device" @update:mode="mode => { if (mode === 'closed') closeDetail() }">
+      <el-alert v-if="detailError" :title="detailError" type="error" :closable="false" />
+      <el-skeleton v-if="detailLoading && !detail" :rows="4" />
+      <template v-if="detail">
+        <header class="tab-heading"><h3>{{ detail.device.name }}</h3><el-tag>{{ detail.device.retired ? '已退役' : '在库' }}</el-tag></header>
+        <dl class="node-info-grid"><div><dt>类型</dt><dd>{{ label(detail.device.kind) }}</dd></div>
+          <div><dt>组织</dt><dd>{{ detail.device.org_id === null ? '未分组' : names.get(identity(detail.device.org_id)) ?? '组织待核实' }}</dd></div>
+          <div v-if="detail.device.kind === 'fit_ap'"><dt>关联 AC</dt><dd>{{ detail.controller_name ?? '未关联' }}</dd></div></dl>
+        <h4>管理地址</h4><ul><li v-for="address in detail.addresses.items" :key="identity(address.address_id)">{{ address.role === 'PRIMARY' ? '主管理地址' : '备用管理地址' }} · {{ address.address }}</li></ul>
+        <el-button v-if="detail.addresses.has_more" link @click="more('addresses')">加载更多地址</el-button>
+        <h4>端口</h4><ul><li v-for="port in detail.ports.items" :key="identity(port.port_id)">{{ port.name }}</li></ul>
+        <el-button v-if="detail.ports.has_more" link @click="more('ports')">加载更多端口</el-button>
+        <template v-if="detail.device.kind === 'ac'">
+          <h4>关联 FIT-AP</h4><ul><li v-for="ap in detail.fit_aps.items" :key="identity(ap.device_id)">{{ ap.name }}</li></ul>
+          <el-button v-if="detail.fit_aps.has_more" link @click="more('fit_aps')">加载更多 FIT-AP</el-button>
+        </template>
+      </template>
+    </ContextPanel>
+  </section>
+</template>
+
+<style scoped src="./infrastructureWorkspace.css"></style>
+<style scoped>
+.organization { min-height: 0; overflow: auto; }
+@container (max-width: 740px) {
+  .workbench-columns { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(100px, .33fr) minmax(0, 1fr); }
+  .workbench-columns.navigation-collapsed { grid-template-rows: auto minmax(0, 1fr); }
+  .node-info-grid { grid-template-columns: 1fr; }
+  .node-tabs { gap: 12px; overflow-x: auto; }
+}
+</style>
