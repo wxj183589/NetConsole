@@ -1,4 +1,4 @@
-"""Only the exact two V2 History metadata indexes; explicit stopped maintenance."""
+"""Only exact opt-in V2 History metadata indexes; explicit stopped maintenance."""
 
 from contextlib import closing
 from dataclasses import dataclass
@@ -9,6 +9,7 @@ import sqlite3
 from netconsole.core.v2_history_index_scope import history_epoch_millis
 from netconsole.repositories.v2_integer_foundation import (
     _HISTORY_RECEIVED_MS, _SCHEMA_VERSION, _verify_formal_heartbeat_schema, _verify_formal_quick_ping_schema,
+    _verify_formal_syslog_schema,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 from netconsole.repositories.v2_persistent_history_index import _KINDS
@@ -25,7 +26,19 @@ _ORDER = {
     "heartbeat_facts": "run_id,sequence",
     "syslog_facts": "session_id,raw_stream_id,sequence",
 }
-_INDEXES = {value[1]: (value[0], value[2]) for value in _KINDS.values()}
+# Syslog copy pages order by an integer nanosecond key, not the generic
+# offset-aware metadata reader's received_at expression.  Keep that reader's
+# allowed kinds separate; this is only a stopped, independently backed-up
+# maintenance capability (never part of default collection provisioning).
+_SYSLOG_HISTORY_RANGE_DDL = (
+    "CREATE INDEX syslog_facts_mapped_history_range ON syslog_facts("
+    "device_id,address_id,received_ns,session_id,raw_stream_id,sequence) WHERE mapping_state='MAPPED'"
+)
+_MAINTENANCE_KINDS = {
+    **{kind: value[:3] for kind, value in _KINDS.items()},
+    "SYSLOG": ("syslog_facts", "syslog_facts_mapped_history_range", _SYSLOG_HISTORY_RANGE_DDL),
+}
+_INDEXES = {value[1]: (value[0], value[2]) for value in _MAINTENANCE_KINDS.values()}
 
 
 @dataclass(frozen=True, slots=True)
@@ -49,10 +62,10 @@ def _encode(value):
 
 def _selected_tables(kinds):
     if (type(kinds) is not tuple or not kinds
-            or any(type(kind) is not str or kind not in _KINDS for kind in kinds)
+            or any(type(kind) is not str or kind not in _MAINTENANCE_KINDS for kind in kinds)
             or kinds != tuple(sorted(set(kinds)))):
         raise ValueError("explicit canonical V2 History index capabilities required")
-    return {_KINDS[kind][0] for kind in kinds}
+    return {_MAINTENANCE_KINDS[kind][0] for kind in kinds}
 
 
 def _index_state(db):
@@ -74,6 +87,8 @@ def _snapshot(db, site_id, kinds):
         _verify_formal_quick_ping_schema(db, "history")
     if "heartbeat_facts" in selected:
         _verify_formal_heartbeat_schema(db)
+    if "syslog_facts" in selected:
+        _verify_formal_syslog_schema(db, "history")
     _index_state(db)
     schema = tuple(row for row in db.execute(
         "SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name,tbl_name",
@@ -81,21 +96,23 @@ def _snapshot(db, site_id, kinds):
     tables = {name for kind, name, _, _ in schema if kind == "table"}
     if not selected <= tables or tables - _ORDER.keys() or any(kind not in {"table", "index"} for kind, *_ in schema):
         raise ValueError("unknown or incomplete formal V2 History schema; maintenance refused")
-    # Exclude only the two precisely verified optional indexes. All other
+    # Exclude only the precisely verified optional indexes. All other
     # schema, user_version, row contents and ID allocation records must match.
     version = db.execute("PRAGMA user_version").fetchone()[0]
     digest = sha256(_encode((version, schema)))
     counts = []
     for table in sorted(tables):
         digest.update(_encode(table))
-        expression = f",{_HISTORY_RECEIVED_MS}" if table in selected else ""
+        expression = f",{_HISTORY_RECEIVED_MS}" if table in selected and table != "syslog_facts" else ""
         count = 0
         with closing(db.execute(f"SELECT *{expression} FROM {table} ORDER BY {_ORDER[table]}")) as rows:
             for row in rows:
-                if table in selected:
+                if expression:
                     if type(row[-1]) is not int or history_epoch_millis(row[9]) != row[-1]:
                         raise ValueError("History timestamp lacks an exact supported metadata index key")
                     row = row[:-1]
+                if table == "syslog_facts" and table in selected and (type(row[8]) is not int or row[8] < 0):
+                    raise ValueError("Syslog timestamp lacks an exact integer receive key")
                 digest.update(_encode(row))
                 count += 1
         counts.append((table, count))
@@ -131,7 +148,7 @@ def _upgrade_history_indexes(site, history, kinds, *, backup, require_original_b
     if not site.active() or history != site.directory / "history.sqlite3":
         raise PermissionError("History index upgrade is outside held site")
     _no_live_journals(history)
-    desired = {_KINDS[kind][1] for kind in kinds}
+    desired = {_MAINTENANCE_KINDS[kind][1] for kind in kinds}
     with closing(sqlite3.connect(history.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("PRAGMA synchronous=FULL")
