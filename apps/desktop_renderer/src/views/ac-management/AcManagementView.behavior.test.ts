@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   listInventory: vi.fn(),
   getInventoryDetail: vi.fn(),
   getNativeOptical: vi.fn(),
+  getNativeSwitchAssociation: vi.fn(),
   listNativeOrgs: vi.fn(),
   nativeClipboard: vi.fn(),
   legacyControllerList: vi.fn(),
@@ -39,6 +40,7 @@ vi.mock('../../platform/runtime', () => ({
 }))
 vi.mock('../../api/v2IntegerCatalog', async (importOriginal) => ({ ...await importOriginal<typeof import('../../api/v2IntegerCatalog')>(), listIntegerCatalogOrganizations: mocks.listNativeOrgs }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: mocks.getNativeOptical }))
+vi.mock('../../api/v2TracksideAp', () => ({ getTracksideApBusinessPage: mocks.getNativeSwitchAssociation }))
 vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: mocks.listInventory, getIntegerInventoryDetail: mocks.getInventoryDetail }))
 vi.mock('../../api/acManagement', async importOriginal => ({ ...await importOriginal<typeof import('../../api/acManagement')>(), listAcControllers: mocks.legacyControllerList, getAcDeployments: mocks.legacyDeployments }))
 vi.mock('../../api/acWebParity', () => ({
@@ -645,6 +647,68 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     expect(wrapper.text()).toContain('所属 AC：TEST AC')
     expect(wrapper.text()).toContain('备用 · 192.0.2.3')
     expect(wrapper.text()).toContain('在线状态：未知')
+    // Read only the selected AP's existing trackside fact through its exact
+    // keyset predecessor; same-name neighbors cannot become this AP.
+    const association = {
+      fit_ap_id: ap.device_id, ac_id: ac.device_id, switch_device_id: 99, switch_address_id: 100,
+      planning_state: 'segment_recorded', association_state: 'reported_ip_match', ap_optical_state: 'not_observed',
+      lldp_observed_at_ns: '1766400000000000000', ap_optical_observed_at_ns: null,
+      site: 'Same station', device_name: 'TEST SWITCH', switch_vendor: null,
+      interface_name: 'GE1/0/23', link_status: null, ap_mac: 'aa:bb:cc:dd:ee:ff', ap_name: ap.name,
+      switch_rx_power: null, switch_optical_status: null, ap_rx_power: null, ap_optical_status: null,
+      updated_at: '1766400000000000000',
+    }
+    const associationPage = { ...wired, items: [association], next_cursor: null, facts_status: 'available', verified_zero_switch_observations: 0 }
+    mocks.getNativeSwitchAssociation.mockReset().mockResolvedValueOnce(associationPage)
+    const associationButton = () => findButton('查看已保存交换机关联')
+    await associationButton().trigger('click')
+    await flushPromises()
+    expect(mocks.getNativeSwitchAssociation).toHaveBeenLastCalledWith(scope, expect.objectContaining({ after: ac.device_id, signal: expect.anything() }))
+    const associationPanel = () => wrapper.find('[data-testid="native-switch-association"]')
+    expect(associationPanel().text()).toContain('TEST SWITCH · 端口：GE1/0/23')
+    expect(associationPanel().text()).toContain('aa:bb:cc:dd:ee:ff')
+    expect(associationPanel().text()).toContain('LLDP 观测时间')
+    expect(associationPanel().text()).toContain('非在线状态')
+
+    // A same-name row for a different AP is not a match.
+    mocks.getNativeSwitchAssociation.mockResolvedValueOnce({ ...associationPage, items: [{ ...association, fit_ap_id: nextAp.device_id }] })
+    await associationButton().trigger('click')
+    await flushPromises()
+    expect(associationPanel().exists()).toBe(false)
+    expect(wrapper.text()).toContain('暂无可核对的轨旁关联记录')
+    // Same AP integer, but from a changed AC relationship, is also rejected.
+    mocks.getNativeSwitchAssociation.mockResolvedValueOnce({ ...associationPage, items: [{ ...association, ac_id: 8 }] })
+    await associationButton().trigger('click')
+    await flushPromises()
+    expect(associationPanel().exists()).toBe(false)
+    expect(wrapper.text()).toContain('已保存交换机关联无法核对')
+
+    const unproven = { ...association, switch_device_id: null, switch_address_id: null, device_name: null,
+      interface_name: null, lldp_observed_at_ns: null, ap_mac: null, updated_at: null }
+    for (const [state, text] of [
+      ['ambiguous', '关联存在歧义'], ['not_observed', '尚无已验证的当前 LLDP 关联'], ['unavailable', 'LLDP 事实不可用'],
+    ]) {
+      mocks.getNativeSwitchAssociation.mockResolvedValueOnce({
+        ...associationPage, items: [{ ...unproven, association_state: state }],
+        facts_status: state === 'unavailable' ? 'unavailable' : 'available',
+        verified_zero_switch_observations: state === 'unavailable' ? null : 0,
+      })
+      await associationButton().trigger('click')
+      await flushPromises()
+      expect(associationPanel().text()).toContain(text)
+      expect(associationPanel().text()).not.toContain('TEST SWITCH')
+    }
+    // Wrong launch can never be presented as the selected AP.
+    mocks.getNativeSwitchAssociation.mockResolvedValueOnce({ ...associationPage, launch_id: 'e'.repeat(32) })
+    await associationButton().trigger('click')
+    await flushPromises()
+    expect(associationPanel().exists()).toBe(false)
+    expect(wrapper.text()).not.toContain('TEST SWITCH')
+    let resolveAssociation!: (response: unknown) => void
+    mocks.getNativeSwitchAssociation.mockImplementationOnce(() => new Promise(resolve => { resolveAssociation = resolve }))
+    await associationButton().trigger('click')
+    await flushPromises()
+    const associationSignal = mocks.getNativeSwitchAssociation.mock.lastCall?.[1].signal as AbortSignal
     expect(wrapper.text()).toContain('筛选关联记录总数')
     expect(wrapper.text()).toContain('Same station · 车站 / Line A')
     expect(wrapper.text()).toContain('Same station · 车站 / Line B')
@@ -663,6 +727,11 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     expect(wrapper.text()).not.toContain(ap.device_id)
     await findButton('下一页 AP').trigger('click')
     await flushPromises()
+    expect(associationSignal.aborted).toBe(true)
+    resolveAssociation(associationPage)
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('TEST SWITCH')
+    expect(associationPanel().exists()).toBe(false)
     expect(mocks.getInventoryDetail).toHaveBeenLastCalledWith(scope.siteId, ac.device_id, expect.objectContaining({ afterFitApId: ap.device_id }))
     expect(wrapper.text()).toContain('TEST AP next')
     await findButton('复制本页 FIT-AP 资源').trigger('click')

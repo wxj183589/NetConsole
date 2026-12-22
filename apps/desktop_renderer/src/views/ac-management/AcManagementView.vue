@@ -22,6 +22,8 @@ import { downloadBackendResource, getPlatformAdapter, getRuntimeConfig, onPlatfo
 import { activeSiteContext, siteContextMode, siteContextState } from '../../stores/siteContext'
 import { getFitApOpticalPage } from '../../api/v2FitApOptical'
 import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
+import { getTracksideApBusinessPage } from '../../api/v2TracksideAp'
+import type { TracksideApBusinessRow } from '../../api/v2TracksideApScope'
 import { listIntegerInventory, getIntegerInventoryDetail } from '../../api/v2DeviceInventory'
 import type { InventoryDevice, InventoryDetail, InventoryPage } from '../../api/v2DeviceInventory'
 import { validIntegerId, listIntegerCatalogOrganizations } from '../../api/v2IntegerCatalog'
@@ -187,6 +189,10 @@ const nativeOpticalAddress = ref<IntegerWireId>()
 const nativeOpticalBusy = ref(false)
 const nativeOpticalError = ref('')
 let nativeOpticalRequest: AbortController | undefined
+const nativeSwitchAssociation = ref<TracksideApBusinessRow>()
+const nativeSwitchAssociationBusy = ref(false)
+const nativeSwitchAssociationError = ref('')
+let nativeSwitchAssociationRequest: AbortController | undefined
 const nativeApVisible = ref(false)
 const nativeAcVisible = ref(false)
 const nativeControllerQuery = ref('')
@@ -381,8 +387,57 @@ const nativeOpticalColumns: NcTableColumn<FitApOpticalPage['items'][number]>[] =
   acColumn('observed_at_ns', '观测时间', 'datetime', { displayValue: row => nativeObservationTime(row.observed_at_ns) }),
 ]
 const nativeOpticalRowKey = (row: FitApOpticalPage['items'][number]) => row.interface
+function resetNativeSwitchAssociation(): void {
+  nativeSwitchAssociationRequest?.abort()
+  nativeSwitchAssociationRequest = undefined
+  nativeSwitchAssociation.value = undefined
+  nativeSwitchAssociationBusy.value = false
+  nativeSwitchAssociationError.value = ''
+}
+
+async function readNativeSwitchAssociation(): Promise<void> {
+  const scope = nativeScope.value
+  const controller = nativeController.value
+  const detail = nativeApDetail.value
+  if (!scope || !controller || controller.retired || !detail || detail.device.retired || !nativeApVisible.value
+    || detail.controller_id === null || nativeId(detail.controller_id) !== nativeId(controller.device_id)) return
+  resetNativeSwitchAssociation()
+  const request = nativeSwitchAssociationRequest = new AbortController()
+  nativeSwitchAssociationBusy.value = true
+  const key = nativeKey.value
+  const apId = nativeId(detail.device.device_id)
+  const acId = nativeId(controller.device_id)
+  // The trackside endpoint is ordered by exact positive integer AP ID. Start
+  // immediately before this AP: never scan other pages or match by name/IP.
+  const predecessor = BigInt(apId) - 1n
+  try {
+    const result = await getTracksideApBusinessPage(scope, {
+      after: predecessor > 0n ? String(predecessor) : undefined, signal: request.signal,
+    })
+    if (request !== nativeSwitchAssociationRequest || request.signal.aborted || key !== nativeKey.value) return
+    if (String(result.site_id) !== scope.siteId || result.launch_id !== scope.launchId) throw new Error('交换机关联范围已变化')
+    const row = result.items[0]
+    if (!row || nativeId(row.fit_ap_id) !== apId) {
+      nativeSwitchAssociationError.value = '此登记 AP 暂无可核对的轨旁关联记录；不代表设备离线。'
+      return
+    }
+    if (row.ac_id === null || nativeId(row.ac_id) !== acId) throw new Error('所属 AC 已变化')
+    nativeSwitchAssociation.value = row
+  } catch {
+    if (request === nativeSwitchAssociationRequest && !request.signal.aborted && key === nativeKey.value) {
+      nativeSwitchAssociationError.value = '已保存交换机关联无法核对；不代表设备离线。'
+    }
+  } finally {
+    if (request === nativeSwitchAssociationRequest) {
+      nativeSwitchAssociationRequest = undefined
+      nativeSwitchAssociationBusy.value = false
+    }
+  }
+}
+
 function resetNativeApDetail(): void {
   resetNativeOptical()
+  resetNativeSwitchAssociation()
   nativeDetailRequest?.abort()
   nativeDetailRequest = undefined
   nativeApDetail.value = undefined
@@ -1173,6 +1228,22 @@ function formatBytes(value: number): string {
           <p v-if="!nativeApDetail.addresses.items.length">无已登记管理地址</p>
           <p v-if="nativeApDetail.addresses.has_more">首批地址已显示，更多地址尚未读取。</p>
           <p>在线状态：未知</p>
+          <el-button v-if="!nativeApDetail.device.retired && !nativeController?.retired" link type="primary"
+            :disabled="nativeSwitchAssociationBusy" @click="readNativeSwitchAssociation">查看已保存交换机关联</el-button>
+          <p v-if="nativeSwitchAssociationBusy">正在读取已保存的 LLDP 关联…</p>
+          <el-alert v-if="nativeSwitchAssociationError" :title="nativeSwitchAssociationError" type="warning" :closable="false" />
+          <div v-if="nativeSwitchAssociation" class="ac-info-details" data-testid="native-switch-association">
+            <h4>已保存的交换机关联</h4>
+            <template v-if="nativeSwitchAssociation.association_state === 'reported_ip_match'">
+              <p>关联依据：已保存 LLDP 邻居 IP 唯一匹配（非在线状态）</p>
+              <p>交换机：{{ nativeSwitchAssociation.device_name }} · 端口：{{ nativeSwitchAssociation.interface_name }}</p>
+              <p>邻居报告 MAC：{{ nativeSwitchAssociation.ap_mac || '未报告' }}</p>
+              <p>LLDP 观测时间：{{ nativeSwitchAssociation.lldp_observed_at_ns ? nativeObservationTime(nativeSwitchAssociation.lldp_observed_at_ns) : '未知' }}</p>
+            </template>
+            <p v-else-if="nativeSwitchAssociation.association_state === 'ambiguous'">关联存在歧义，不显示猜测交换机或端口。</p>
+            <p v-else-if="nativeSwitchAssociation.association_state === 'not_observed'">尚无已验证的当前 LLDP 关联，不代表设备离线。</p>
+            <p v-else>LLDP 事实不可用，不代表无关联或设备离线。</p>
+          </div>
           <el-alert v-if="nativeOpticalError" :title="nativeOpticalError" type="warning" :closable="false" />
           <p v-if="nativeOpticalBusy">正在读取已保存的当前光衰…</p>
           <template v-if="nativeOpticalPage">
