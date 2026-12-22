@@ -238,14 +238,24 @@ def open_v2_persistent_catalog(
             app, enrollment, launch_id, lease_active=site.active, reader=syslog_history_reader,
         )
 
+        # A metadata grant is not permission to change a target already
+        # approved for live collection or independently approved history reads.
+        address_correction_scope = not any(owner is not None for owner in (
+            live_static_enrollment, quick_ping_application_factory, syslog_application_factory,
+            heartbeat_application_factory, fit_ap_optical_owner, switch_lldp_owner,
+            quick_ping_history, quick_ping_prior_history, heartbeat_history_reader, syslog_history_reader,
+        ))
+
         @app.get("/api/v2/integer/ready")
         def ready(response: Response) -> dict:
             if not site.active():
                 raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
             response.headers.update(_NO_STORE)
+            write_enabled = write_session is not None and write_session.is_available(site.active)
             return {
                 **binding, "status": "ready", "profile": "persistent-readonly",
-                "write_enabled": write_session is not None and write_session.is_available(site.active),
+                "write_enabled": write_enabled,
+                "address_correction_enabled": write_enabled and address_correction_scope,
             }
 
         def scope(site_id: str, response: Response) -> IntegerCatalog:
@@ -591,18 +601,27 @@ def open_v2_persistent_catalog(
         @app.put("/api/v2/integer/catalog/devices/{device_id}")
         def update_device(response: Response, site_id: str, device_id: str, payload: object = Body(...)) -> dict:
             writer = write_scope(site_id, response)
-            if type(payload) is not dict or set(payload) != {"name", "kind", "org_id"}:
-                raise HTTPException(422, "metadata-only device edits are required", headers=_NO_STORE)
+            if type(payload) is not dict or set(payload) not in (
+                {"name", "kind", "org_id"},
+                {"name", "kind", "org_id", "primary_address", "backup_address"},
+            ):
+                raise HTTPException(422, "device edits require native V2 metadata and optional address pair", headers=_NO_STORE)
+            correcting_address = "primary_address" in payload
+            if correcting_address and not address_correction_scope:
+                raise HTTPException(403, "management address correction requires a catalog-only owner with no approved collection or history read", headers=_NO_STORE)
             try:
-                values = {"name": payload["name"], "kind": payload["kind"], "org_id": payload["org_id"]}
-                if type(values["name"]) is not str or type(values["kind"]) is not str:
-                    raise ValueError("device name and kind are required")
-                values["org_id"] = None if values["org_id"] is None else _optional_id(str(values["org_id"]))
-                if values["org_id"] is None and payload["org_id"] is not None:
-                    raise ValueError("invalid device organization")
+                identity = _optional_id(device_id)
+                if identity is None:
+                    raise ValueError("persistent V2 device identity required")
+                values = _device_write_values({
+                    **payload, "primary_address": payload.get("primary_address"),
+                    "backup_address": payload.get("backup_address"),
+                })
+                if not correcting_address:
+                    values.pop("primary_address")
+                    values.pop("backup_address")
                 saved_id = mutate(writer, lambda site: site.save_device(
-                    values["name"], kind=values["kind"], org_id=values["org_id"],
-                    device_id=_optional_id(device_id),
+                    **values, device_id=identity,
                 ))
             except (OSError, sqlite3.DatabaseError) as exc:
                 raise HTTPException(409, "persistent V2 Catalog write could not be committed", headers=_NO_STORE) from exc

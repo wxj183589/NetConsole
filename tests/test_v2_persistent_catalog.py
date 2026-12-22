@@ -117,6 +117,7 @@ def test_product_catalog_real_authenticated_query_no_writes_or_fallback(enrolled
         assert client.get(_PATH, params=q).status_code == 401
         ready = client.get("/api/v2/integer/ready", headers=_HEADERS)
         assert ready.json()["profile"] == "persistent-readonly"
+        assert ready.json()["address_correction_enabled"] is False
         assert ready.headers["cache-control"] == "no-store"
         assert client.get(_PATH, params={**q, "site_id": "7001"}, headers=_HEADERS).status_code == 409
         assert client.get(_PATH, params={**q, "after_id": "01"}, headers=_HEADERS).status_code == 400
@@ -559,7 +560,7 @@ def test_readonly_organizations_fit_ap_controller_and_address_pages(enrolled):
         assert client.get(f"{_PATH}/99", params=query, headers=_HEADERS).status_code == 404
         assert client.get(f"{_PATH}/{_SITE}", params=query, headers=_HEADERS).json()["device"]["device_id"] == str(_SITE)
         assert client.post(org_url, headers=_HEADERS).status_code == 405
-        assert client.put(f"{org_url}/1", headers=_HEADERS, json={"name": "blocked", "parent_id": None}).status_code == 405
+        assert client.put(f"{org_url}/1", headers=_HEADERS, json={"name": "blocked", "parent_id": None}).status_code == 404
     assert _snapshot(enrollment.root) == before
 
 
@@ -600,6 +601,7 @@ def test_approved_persistent_writer_uses_native_site_and_preserves_address_histo
     with _open(enrollment, catalog_write_owner=owner) as app, TestClient(app) as client:
         ready = client.get("/api/v2/integer/ready", headers=_HEADERS)
         assert ready.status_code == 200 and ready.json()["write_enabled"] is True
+        assert ready.json()["address_correction_enabled"] is True
         line = client.post(
             "/api/v2/integer/catalog/organizations", params={"site_id": str(_SITE)},
             headers=_HEADERS, json={"name": "Synthetic line", "kind": "line", "parent_id": None},
@@ -631,14 +633,19 @@ def test_approved_persistent_writer_uses_native_site_and_preserves_address_histo
         ).json()
         assert moved_device["device"]["org_id"] == line_id
         assert [(item["address_id"], item["role"], item["address"]) for item in moved_device["addresses"]["items"]] == addresses
+        sibling = client.post(
+            "/api/v2/integer/catalog/organizations", params={"site_id": str(_SITE)},
+            headers=_HEADERS, json={"name": "Synthetic sibling", "kind": "line", "parent_id": parent_id},
+        )
+        assert sibling.status_code == 200
         cycle = client.put(
             f"/api/v2/integer/catalog/organizations/{parent_id}", params={"site_id": str(_SITE)},
             headers=_HEADERS, json={"name": "Synthetic parent", "parent_id": line_id},
         )
         assert cycle.status_code == 400 and "cycle" in cycle.json()["detail"]
         duplicate = client.put(
-            f"/api/v2/integer/catalog/organizations/{parent_id}", params={"site_id": str(_SITE)},
-            headers=_HEADERS, json={"name": "Synthetic line renamed", "parent_id": None},
+            f"/api/v2/integer/catalog/organizations/{sibling.json()['org_id']}", params={"site_id": str(_SITE)},
+            headers=_HEADERS, json={"name": "Synthetic line renamed", "parent_id": parent_id},
         )
         assert duplicate.status_code == 400 and "duplicate" in duplicate.json()["detail"]
         organizations = client.get(
@@ -646,6 +653,25 @@ def test_approved_persistent_writer_uses_native_site_and_preserves_address_histo
         ).json()["items"]
         line_row = next(item for item in organizations if item["org_id"] == line_id)
         assert line_row["name"] == "Synthetic line renamed" and line_row["parent_org_id"] == parent_id
+        corrected = client.put(
+            f"{_PATH}/{device_id}", params={"site_id": str(_SITE)}, headers=_HEADERS,
+            json={"name": "Synthetic switch", "kind": "switch", "org_id": line_id,
+                  "primary_address": "192.0.2.41", "backup_address": "2001:db8::40"},
+        )
+        assert corrected.status_code == 200 and corrected.json()["device_id"] == device_id
+        addresses = [(address_id, role, "192.0.2.41" if role == "PRIMARY" else address)
+                     for address_id, role, address in addresses]
+        with closing(site._open("history", writable=True)) as history, history:
+            history.execute("INSERT INTO device_events(device_id,session_id,observed_at_ns,event_kind) VALUES (?,?,?,?)",
+                            (int(device_id), 1, 1, "inventory"))
+        history_before = (site.directory / "history.sqlite3").read_bytes()
+        denied = client.put(
+            f"{_PATH}/{device_id}", params={"site_id": str(_SITE)}, headers=_HEADERS,
+            json={"name": "incorrect update", "kind": "switch", "org_id": None,
+                  "primary_address": "192.0.2.42", "backup_address": "2001:db8::40"},
+        )
+        assert denied.status_code == 400 and "no collection evidence" in denied.json()["detail"]
+        assert (site.directory / "history.sqlite3").read_bytes() == history_before
         edited = client.put(
             f"{_PATH}/{device_id}", params={"site_id": str(_SITE)}, headers=_HEADERS,
             json={"name": "Synthetic switch renamed", "kind": "switch", "org_id": None},
@@ -657,6 +683,25 @@ def test_approved_persistent_writer_uses_native_site_and_preserves_address_histo
     final = IntegerCatalog(reopened).get_device(int(device_id))
     assert final is not None and final.device.retired and final.device.name == "Synthetic switch renamed"
     assert [(item.address_id, item.role, item.address) for item in final.addresses.items] == addresses
+
+    # Even a writer with a separate collector approval cannot repurpose the
+    # target IP for that owner. The check occurs before calling the mutation.
+    def approved_collector():
+        pytest.fail("address correction must not start the approved collector")
+
+    other = site.save_device("uncollected switch", kind="switch", primary_address="192.0.2.50")
+    with _open(enrollment, catalog_write_owner=owner, quick_ping_application_factory=approved_collector) as app, TestClient(app) as client:
+        ready = client.get("/api/v2/integer/ready", headers=_HEADERS).json()
+        assert ready["write_enabled"] is True and ready["address_correction_enabled"] is False
+        before_writes = list(writes)
+        denied = client.put(
+            f"{_PATH}/{other}", params={"site_id": str(_SITE)}, headers=_HEADERS,
+            json={"name": "uncollected switch", "kind": "switch", "org_id": None,
+                  "primary_address": "192.0.2.51", "backup_address": None},
+        )
+        assert denied.status_code == 403 and "catalog-only owner" in denied.json()["detail"]
+        assert writes == before_writes
+        assert IntegerCatalog(site).get_device(other).addresses.items[0].address == "192.0.2.50"
 
     stale = replace(owner, launch_id="b" * 32)
     with pytest.raises(ValueError, match="authenticated launch"):
@@ -861,7 +906,7 @@ def test_windows_managed_product_child_real_write_api_roundtrip_and_restart(cont
     from test_v2_product_quick_ping_native_control import _acl
 
     site_id = _SITE
-    launch_ids = ("c" * 32, "d" * 32)
+    launch_ids = ("c" * 32, "d" * 32, "e" * 32)
     root = control_temp / "synthetic-product-data"
     operator = control_temp / "NetConsole-V2-Operator"
     profile = operator / "catalog-control"
@@ -990,6 +1035,7 @@ def test_windows_managed_product_child_real_write_api_roundtrip_and_restart(cont
             event["port"], token, "/api/v2/integer/ready", deadline=deadline,
         )
         assert status == 200 and ready["write_enabled"] is True and ready["launch_id"] == launch_ids[0]
+        assert ready["address_correction_enabled"] is True
 
         status, line = request(
             event["port"], token, base, method="POST", payload={"name": "managed line", "kind": "line", "parent_id": None},
@@ -1001,6 +1047,52 @@ def test_windows_managed_product_child_real_write_api_roundtrip_and_restart(cont
             payload={"name": "managed station", "kind": "station", "parent_id": line["org_id"]}, deadline=deadline,
         )
         assert status == 200 and type(station["org_id"]) is int and station["org_id"] > 0
+        org_path = "/api/v2/integer/catalog/organizations"
+        status, moved_line = request(
+            event["port"], token, f"{org_path}/{line['org_id']}?site_id={site_id}", method="PUT",
+            payload={"name": "managed line renamed", "parent_id": station["org_id"]}, deadline=deadline,
+        )
+        assert status == 400 and "cycle" in moved_line["detail"]
+        status, moved_line = request(
+            event["port"], token, f"{org_path}/{line['org_id']}?site_id={site_id}", method="PUT",
+            payload={"name": "managed line renamed", "parent_id": None}, deadline=deadline,
+        )
+        assert status == 200 and moved_line["org_id"] == line["org_id"]
+        status, parent = request(
+            event["port"], token, base, method="POST",
+            payload={"name": "managed parent", "kind": "line", "parent_id": None}, deadline=deadline,
+        )
+        assert status == 200
+        status, moved_line = request(
+            event["port"], token, f"{org_path}/{line['org_id']}?site_id={site_id}", method="PUT",
+            payload={"name": "managed line renamed", "parent_id": parent["org_id"]}, deadline=deadline,
+        )
+        assert status == 200 and moved_line["org_id"] == line["org_id"]
+        status, sibling = request(
+            event["port"], token, base, method="POST",
+            payload={"name": "managed sibling", "kind": "line", "parent_id": parent["org_id"]}, deadline=deadline,
+        )
+        assert status == 200
+        status, invalid = request(
+            event["port"], token, f"{org_path}/{sibling['org_id']}?site_id={site_id}", method="PUT",
+            payload={"name": "managed line renamed", "parent_id": parent["org_id"]}, deadline=deadline,
+        )
+        assert status == 400 and "duplicate" in invalid["detail"]
+        status, invalid = request(
+            event["port"], token, f"{org_path}/{parent['org_id']}?site_id={site_id}", method="PUT",
+            payload={"name": "managed parent", "parent_id": line["org_id"]}, deadline=deadline,
+        )
+        assert status == 400 and "cycle" in invalid["detail"]
+        status, invalid = request(
+            event["port"], token, f"{org_path}/{line['org_id']}?site_id={site_id}", method="PUT",
+            payload={"name": "managed line renamed", "parent_id": 999999}, deadline=deadline,
+        )
+        assert status == 400 and "does not exist" in invalid["detail"]
+        status, invalid = request(
+            event["port"], token, f"{org_path}/{line['org_id']}?site_id={site_id}", method="PUT",
+            payload={"name": "managed line renamed", "parent_id": line["org_id"]}, deadline=deadline,
+        )
+        assert status == 400 and "own parent" in invalid["detail"]
 
         devices = f"/api/v2/integer/catalog/devices?site_id={site_id}"
         status, created = request(
@@ -1015,15 +1107,36 @@ def test_windows_managed_product_child_real_write_api_roundtrip_and_restart(cont
         status, before = request(event["port"], token, detail_path, deadline=deadline)
         assert status == 200
         address_ids = [item["address_id"] for item in before["addresses"]["items"]]
+        history_path = root / str(site_id) / "history.sqlite3"
+        history_before = history_path.read_bytes()
         status, edited = request(
             event["port"], token, detail_path, method="PUT",
-            payload={"name": "managed switch renamed", "kind": "switch", "org_id": line["org_id"]},
+            payload={"name": "managed switch renamed", "kind": "switch", "org_id": line["org_id"],
+                     "primary_address": "192.0.2.62", "backup_address": "2001:db8::62"},
             deadline=deadline,
         )
         assert status == 200 and edited["device_id"] == device_id
         status, after = request(event["port"], token, detail_path, deadline=deadline)
         assert status == 200 and after["device"]["name"] == "managed switch renamed"
         assert [item["address_id"] for item in after["addresses"]["items"]] == address_ids
+        assert [(item["role"], item["address"]) for item in after["addresses"]["items"]] == [
+            ("PRIMARY", "192.0.2.62"), ("BACKUP", "2001:db8::62"),
+        ]
+        assert history_path.read_bytes() == history_before
+        with closing(sqlite3.connect(history_path)) as history, history:
+            history.execute(
+                "INSERT INTO device_events(device_id,session_id,observed_at_ns,event_kind) VALUES (?,?,?,?)",
+                (device_id, 1, 1, "inventory"),
+            )
+        history_before = history_path.read_bytes()
+        status, rejected = request(
+            event["port"], token, detail_path, method="PUT",
+            payload={"name": "must not overwrite", "kind": "switch", "org_id": None,
+                     "primary_address": "192.0.2.63", "backup_address": "2001:db8::62"},
+            deadline=deadline,
+        )
+        assert status == 400 and "no collection evidence" in rejected["detail"]
+        assert history_path.read_bytes() == history_before
 
         status, retired = request(
             event["port"], token, detail_path, method="DELETE", deadline=deadline,
@@ -1048,12 +1161,34 @@ def test_windows_managed_product_child_real_write_api_roundtrip_and_restart(cont
         assert status == 200 and persisted["device"]["name"] == "managed switch renamed"
         assert persisted["device"]["retired"] is True
         assert [item["address_id"] for item in persisted["addresses"]["items"]] == address_ids
+        assert [(item["role"], item["address"]) for item in persisted["addresses"]["items"]] == [
+            ("PRIMARY", "192.0.2.62"), ("BACKUP", "2001:db8::62"),
+        ]
         status, organizations = request(
             event["port"], token, f"/api/v2/integer/catalog/organizations?site_id={site_id}", deadline=deadline,
         )
         assert status == 200
-        station_row = next(item for item in organizations["items"] if item["org_id"] == station["org_id"])
-        assert station_row["parent_org_id"] == line["org_id"]
+        line_row = next(item for item in organizations["items"] if item["org_id"] == line["org_id"])
+        assert line_row["name"] == "managed line renamed" and line_row["parent_org_id"] == parent["org_id"]
+    finally:
+        parent.close()
+        thread.join(15)
+        incoming.close()
+    assert not thread.is_alive() and codes == [0]
+    assert output.getvalue().splitlines()[-1] == '{"event":"closed"}'
+
+    current = read_approved_catalog_receipt(selection.location, expected_site_id=site_id, expected_site_schema=3)
+    (profile / "product-catalog-write-approval.json").unlink()
+    stage_launch(current, launch_ids[2])
+    token, incoming, parent, thread, output, event, deadline, codes = start_child(launch_ids[2])
+    try:
+        status, ready = request(event["port"], token, "/api/v2/integer/ready", deadline=deadline)
+        assert status == 200 and ready["write_enabled"] is False
+        status, denied = request(
+            event["port"], token, f"/api/v2/integer/catalog/organizations/{line['org_id']}?site_id={site_id}",
+            method="PUT", payload={"name": "must stay unchanged", "parent_id": parent["org_id"]}, deadline=deadline,
+        )
+        assert status == 405
     finally:
         parent.close()
         thread.join(15)

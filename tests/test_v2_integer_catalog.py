@@ -99,18 +99,104 @@ def test_native_device_metadata_edit_preserves_address_ids_and_history(isolated)
             "SELECT address_id FROM quick_ping_test_samples_v1 WHERE device_id = ?", (device_id,),
         ).fetchone() == (primary_id,)
 
-    with pytest.raises(ValueError, match="cannot be replaced or removed safely"):
+    with pytest.raises(ValueError, match="no collection evidence"):
+        site.save_device(
+            "must not overwrite", kind="switch", org_id=None, device_id=device_id,
+            primary_address="192.0.2.11", backup_address=None,
+        )
+    unchanged = catalog.IntegerCatalog(site).get_device(device_id)
+    assert unchanged.device.name == "switch-1-renamed"
+    assert [(item.address_id, item.role, item.address) for item in unchanged.addresses.items] == [
+        (primary_id, "PRIMARY", "192.0.2.10"),
+    ]
+    with closing(site._open("history")) as connection:
+        assert connection.execute(
+            "SELECT address_id FROM quick_ping_test_samples_v1 WHERE device_id = ?", (device_id,),
+        ).fetchone() == (primary_id,)
+
+    with pytest.raises(ValueError, match="cannot be added, removed, or ambiguous"):
         site.save_device(
             "switch-1-renamed", kind="switch", org_id=None, device_id=device_id,
             primary_address=None, backup_address="2001:db8::10",
         )
-    assert catalog.IntegerCatalog(site).get_device(device_id).addresses.items[0].address_id == primary_id
 
     with pytest.raises(ValueError, match="concrete IP"):
         site.save_device("invalid", primary_address="not-an-ip")
     with pytest.raises(ValueError, match="organization"):
         site.save_device("invalid", org_id=999)
 
+
+
+def test_native_unused_address_correction_keeps_primary_backup_identity_separate(isolated):
+    site = foundation.initialize_integer_site(isolated, 73)
+    device = site.save_device("switch", kind="switch", primary_address="192.0.2.20", backup_address="192.0.2.20")
+    before = catalog.IntegerCatalog(site).get_device(device)
+    ids = {item.role: item.address_id for item in before.addresses.items}
+    assert ids["PRIMARY"] != ids["BACKUP"]
+    before_layers = {name: (site.directory / f"{name}.sqlite3").read_bytes() for name in ("dynamic", "tasks", "history")}
+    assert site.save_device("renamed", kind="switch", device_id=device,
+                            primary_address="2001:0DB8::1", backup_address="192.0.2.20") == device
+    after = catalog.IntegerCatalog(site).get_device(device)
+    assert [(item.address_id, item.role, item.address) for item in after.addresses.items] == [
+        (ids["PRIMARY"], "PRIMARY", "2001:db8::1"), (ids["BACKUP"], "BACKUP", "192.0.2.20"),
+    ]
+    assert site.save_device("renamed", kind="switch", device_id=device,
+                            primary_address="2001:db8::1", backup_address="192.0.2.21") == device
+    reopened = catalog.IntegerCatalog(foundation.IntegerSite(isolated, 73)).get_device(device)
+    assert [(item.address_id, item.role, item.address) for item in reopened.addresses.items] == [
+        (ids["PRIMARY"], "PRIMARY", "2001:db8::1"), (ids["BACKUP"], "BACKUP", "192.0.2.21"),
+    ]
+    assert {name: (site.directory / f"{name}.sqlite3").read_bytes() for name in before_layers} == before_layers
+    for invalid in ("not-an-ip", "2001:db8::1%eth0"):
+        with pytest.raises(ValueError, match="concrete IP"):
+            site.save_device("must not change", kind="switch", device_id=device,
+                             primary_address=invalid, backup_address="192.0.2.42")
+    with pytest.raises(ValueError, match="cannot be added, removed, or ambiguous"):
+        site.save_device("must not change", kind="switch", device_id=device,
+                         primary_address=None, backup_address="192.0.2.42")
+    assert catalog.IntegerCatalog(site).get_device(device) == reopened
+
+
+@pytest.mark.parametrize("evidence", ["dynamic", "tasks", "history", "raw", "detached_archive", "binding", "unknown_schema"])
+def test_address_correction_refuses_collection_or_unknown_evidence_without_touching_original(isolated, evidence):
+    site = foundation.initialize_integer_site(isolated, 74)
+    device = site.save_device("switch", kind="switch", primary_address="192.0.2.10")
+    initial = catalog.IntegerCatalog(site).get_device(device)
+    address_id = initial.addresses.items[0].address_id
+    if evidence == "dynamic":
+        with closing(site._open("dynamic", writable=True)) as db, db:
+            db.execute("INSERT INTO switch_lldp_current VALUES (?,?,?,?,?,?,?,?)",
+                       (1, device, address_id, 1, 1, 1, "a" * 64, "[]"))
+    elif evidence == "tasks":
+        with closing(site._open("tasks", writable=True)) as db, db:
+            db.execute("INSERT INTO tasks(state) VALUES ('APPROVED')")
+    elif evidence == "history":
+        with closing(site._open("history", writable=True)) as db, db:
+            db.execute("INSERT INTO device_events(device_id,session_id,observed_at_ns,event_kind) VALUES (?,?,?,?)",
+                       (device, 1, 1, "inventory"))
+    elif evidence == "raw":
+        (site.directory / "raw" / "unmapped.log").write_bytes(b"synthetic")
+    elif evidence == "detached_archive":
+        (site.directory / "archive" / "old-generation").mkdir()
+    elif evidence == "binding":
+        source = site.register_source("synthetic")
+        generation = site.enroll_source_generation(source)
+        site.bind_source_device(foundation.SourceDeviceKey(source, generation, 1), device)
+    elif evidence == "unknown_schema":
+        with closing(site._open("history", writable=True)) as db, db:
+            db.execute("CREATE TABLE unknown_event(value INTEGER)")
+    before = {path.relative_to(site.directory): path.read_bytes()
+              for path in site.directory.rglob("*") if path.is_file()}
+    with pytest.raises(ValueError, match="no collection evidence"):
+        site.save_device("must not rename", kind="switch", device_id=device,
+                         primary_address="192.0.2.11", backup_address=None)
+    assert catalog.IntegerCatalog(site).get_device(device) == initial
+    assert {path.relative_to(site.directory): path.read_bytes()
+            for path in site.directory.rglob("*") if path.is_file()} == before
+    # Identical address pair is not a correction; metadata remains available.
+    assert site.save_device("metadata only", kind="switch", device_id=device,
+                            primary_address="192.0.2.10", backup_address=None) == device
+    assert catalog.IntegerCatalog(site).get_device(device).addresses.items == initial.addresses.items
 
 def test_native_device_metadata_edit_preserves_multiple_addresses_and_retirement(isolated):
     site = foundation.initialize_integer_site(isolated, 72)
