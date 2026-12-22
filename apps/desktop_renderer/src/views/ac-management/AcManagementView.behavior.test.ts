@@ -689,6 +689,8 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
       expect.any(AbortSignal),
     )
     expect(wrapper.get('[data-testid="native-ac-resource-current"]').text()).toContain('最近完整 AC/FIT-AP 资源快照：1 条')
+    expect(wrapper.get('[data-testid="native-ac-resource-snapshot"]').text()).toContain('TEST AP')
+    expect(wrapper.get('[data-testid="native-ac-resource-snapshot"]').text()).toContain('00:11:22:33:44:55')
     await findButton('详情').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('所属 AC：TEST AC')

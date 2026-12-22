@@ -193,6 +193,15 @@ const nativeController = ref<InventoryDevice>()
 const nativeControllerDetail = ref<InventoryDetail>()
 const nativeAcResourceAddress = computed(() => nativeControllerDetail.value?.addresses.items.find(address => address.role === 'PRIMARY') || nativeControllerDetail.value?.addresses.items[0])
 const nativeAcResourceCurrent = ref<FitApResourceCurrent>()
+const nativeAcResourceRows = computed(() => (nativeAcResourceCurrent.value?.status === 'observed'
+  ? nativeAcResourceCurrent.value.items
+  : []).map((item, index) => ({
+  row: index + 1,
+  name: String(item.ap_name ?? item.name ?? '未命名 AP'),
+  mac: String(item.ap_mac ?? item.mac ?? '—'),
+  address: String(item.ap_ip ?? item.ap_address ?? item.ip ?? '—'),
+  state: String(item.online ?? item.state ?? item.status ?? '未知'),
+})))
 const nativeAcResourceBusy = ref(false)
 const nativeAcResourceError = ref('')
 const nativeAcResourceCollectionBusy = ref(false)
@@ -1420,6 +1429,16 @@ function formatBytes(value: number): string {
           {{ nativeObservationTime(nativeAcResourceCurrent.observed_at_ns || '') }}
         </span>
         <span v-else>尚无完整 AC/FIT-AP 资源快照。</span>
+      </div>
+      <div v-if="nativeAcResourceRows.length" class="content-card" data-testid="native-ac-resource-snapshot">
+        <table class="nc-native-resource-table">
+          <thead><tr><th>FIT-AP</th><th>MAC</th><th>管理地址</th><th>采集状态</th></tr></thead>
+          <tbody>
+            <tr v-for="item in nativeAcResourceRows" :key="item.row">
+              <td>{{ item.name }}</td><td>{{ item.mac }}</td><td>{{ item.address }}</td><td>{{ item.state }}</td>
+            </tr>
+          </tbody>
+        </table>
       </div>
       <div v-if="nativeFitApSummary" class="summary-grid summary-grid--compact">
         <article><span>筛选关联记录总数</span><strong>{{ nativeFitApSummary.total }}</strong></article>
