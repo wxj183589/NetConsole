@@ -84,12 +84,25 @@ or overwrites a nonempty slot. Tests exercise product-level close/reopen
 with persistent synthetic SQLite data, the actual witness writer and issuer,
 and emulated native authority. This is not Windows restart acceptance.
 
-## Explicit operator preparation (Windows source distribution)
+## Explicit operator preparation (Windows source and installed product)
 
 The first-party executable module `netconsole.backend.v2_product_quick_ping_prepare`
 accepts `--inspect-intent`, `--verify-intent`, or `--confirm-prepare` from an interactive Windows
-console. It obtains the current user's Roaming AppData from the Windows Known
-Folder API, not an environment override. Inspection checks the protected
+console. In the installed/unpacked product directory the same operator logic is
+available without Python, from a native Windows console:
+
+```powershell
+.\resources\backend\NetConsoleBackend.exe --v2-quick-ping-prepare --inspect-intent
+.\resources\backend\NetConsoleBackend.exe --v2-quick-ping-prepare --verify-intent
+.\resources\backend\NetConsoleBackend.exe --v2-quick-ping-prepare --confirm-prepare
+```
+
+The frozen entry validates its exact product bundle and requires interactive input
+and output. It rejects additional arguments, runtime/storage test selectors,
+DATA/runtime/project root overrides and ambient production-write permission.
+It does not start the product child, select a target or create independent intent.
+It obtains the current user's Roaming AppData from the Windows Known Folder API,
+not an environment override. Inspection checks the protected
 intent and pinned unused grant slot read-only; it does not open operational
 data, issue an approval, or start collection. Verification additionally opens
 the quiescent enrolled site under the existing native collector guard without

@@ -96,5 +96,19 @@ test('Quick Ping native menu explains the independent operator path without auth
   assert.match(notices[0].detail, /关闭 V2 产品后/)
   assert.match(notices[0].detail, /--inspect-intent/)
   assert.match(notices[0].detail, /--verify-intent/)
-  assert.match(notices[0].detail, /READY_FOR_EXPLICIT_PREPARE.*--confirm-prepare/)
+  assert.match(notices[0].detail, /READY_FOR_EXPLICIT_PREPARE.*--confirm-prepare/s)
+})
+
+test('packaged preparation notice prints the exact frozen interactive command, never invokes it', () => {
+  const notices = []
+  const menu = catalogQuickPingPreparationMenu(notice => notices.push(notice), true)
+  menu.submenu[0].click()
+  assert.equal(notices.length, 1)
+  const detail = notices[0].detail
+  assert.match(detail, /安装目录中的 Windows 本地交互控制台/)
+  for (const mode of ['inspect-intent', 'verify-intent', 'confirm-prepare']) {
+    assert.ok(detail.includes(`.\\resources\\backend\\NetConsoleBackend.exe --v2-quick-ping-prepare --${mode}`))
+  }
+  assert.match(detail, /键入 PREPARE/)
+  assert.doesNotMatch(detail, /python -m|--operator-directory|--allow-production-write/)
 })
