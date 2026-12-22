@@ -322,6 +322,12 @@ def open_v2_persistent_catalog(
                     raise error from None
                 if completion is not None:
                     app.state.quick_ping_completion = completion
+                    try:
+                        saved = application.persist_completion(completion)
+                    except (OSError, RuntimeError, TypeError, ValueError):
+                        app.state.quick_ping_completion_witness = "UNCONFIRMED"
+                    else:
+                        app.state.quick_ping_completion_witness = "PERSISTED" if saved else "NOT_REQUESTED"
             response.headers.update(_NO_STORE)
             completed = {**binding, "status": "completed", "facts": facts}
             if quick_ping_history is not None:

@@ -12,6 +12,7 @@ from netconsole.backend.v2_persistent_quick_ping_history import (
 from netconsole.backend.v2_product_quick_ping_approval import (
     _hold_product_quick_ping_history_approval, read_product_prior_quick_ping_history, read_product_quick_ping_approval,
 )
+from netconsole.backend.v2_product_quick_ping_completion import persist_product_quick_ping_completion
 from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatalogEnrollment
 from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt, ApprovedCatalogSelection, _hex
 from netconsole.storage.v2_host_operator_approval import CatalogHostApproval, _read_product_syslog_revision
@@ -107,7 +108,12 @@ class ProductCollectorApprovalProvider:
             return approved
 
         def quick_ping_factory() -> IntegerQuickPingDesktopApplication:
-            return IntegerQuickPingDesktopApplication(revalidate_quick_ping())
+            return IntegerQuickPingDesktopApplication(
+                revalidate_quick_ping(),
+                completion_writer=lambda completion: persist_product_quick_ping_completion(
+                    selection, receipt, approved, completion, static_file_id=live_catalog.approved_static_file_id,
+                ),
+            )
 
         return CatalogHostApproval(
             quick_ping_application_factory=quick_ping_factory,
