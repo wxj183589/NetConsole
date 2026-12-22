@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
 import { Refresh } from '@element-plus/icons-vue'
 import { ElMessage } from 'element-plus'
 import { getGroundQuickPing, getGroundQuickPingSamples, listGroundQuickPing, startGroundQuickPing, stopGroundQuickPing, stopGroundQuickPingTarget } from '../../api/groundUnattended'
@@ -7,8 +7,264 @@ import type { GroundQuickPingRun, GroundQuickPingTarget, GroundTrain } from '../
 import QuickPingChart from '../../components/ground-unattended/QuickPingChart.vue'
 import { isFeatureEnabled, isFeatureVisible } from '../../features'
 import { t } from '../../i18n/runtime'
+import {
+  getIntegerCatalogDevice, getIntegerQuickPingApprovedTarget, getIntegerQuickPingHistory, getIntegerRuntimeReady,
+  listIntegerCatalogDevices, startIntegerQuickPing, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail,
+  type IntegerQuickPingApprovedTarget, type IntegerQuickPingFact,
+} from '../../api/v2IntegerCatalog'
+import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
+import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 
 const props = defineProps<{ trains: GroundTrain[]; active: boolean; mrId?: string }>()
+const nativeRuntimeRevision = ref(0)
+const nativeMode = computed(() => { nativeRuntimeRevision.value; return Boolean(getRuntimeConfig().integerPersistentReadOnly) })
+const nativeScope = ref<{ siteId: string; launchId: string }>()
+const nativeApprovedTarget = ref<IntegerQuickPingApprovedTarget>()
+const nativeDevices = ref<IntegerCatalogDevice[]>([])
+const nativeDevice = ref<IntegerCatalogDeviceDetail>()
+const nativeDeviceId = ref('')
+const nativeAddressId = ref('')
+const nativeFacts = ref<IntegerQuickPingFact[]>([])
+const nativeState = ref('未开始')
+const nativeError = ref('')
+const nativeLoading = ref(false)
+const nativeHistoryRange = ref<Date[]>([])
+const nativeTaskId = ref('')
+const nativeSessionId = ref('')
+const nativeConfiguration = computed(() => nativeApprovedTarget.value?.configuration)
+let nativeController: AbortController | undefined
+let nativeDeviceController: AbortController | undefined
+let nativeHistoryController: AbortController | undefined
+let nativeGeneration = 0
+let nativeDeviceRequest = 0
+let nativeHistoryRequest = 0
+let removeNativeRuntimeListener: (() => void) | undefined
+
+const nativeAddresses = computed(() => nativeDevice.value?.addresses.items || [])
+const nativeSelectedAddress = computed(() => nativeAddresses.value.find((item) => String(item.address_id) === nativeAddressId.value))
+const nativeCanStart = computed(() => {
+  const approved = nativeApprovedTarget.value
+  const address = nativeSelectedAddress.value
+  return Boolean(nativeScope.value && approved && nativeDeviceId.value === String(approved.device_id)
+    && address && nativeAddressId.value === String(approved.address_id)
+    && address.role === approved.role && address.address === approved.address)
+})
+const nativeChartRows = computed(() => nativeFacts.value.map((fact) => ({
+    received_at: fact.received_at,
+    target_ip: nativeApprovedTarget.value?.address || '',
+    sample: { ok: fact.outcome === 'REPLY', rtt_ms: fact.rtt_ms, seq: Number(fact.probe_sequence) },
+  })))
+
+function nativeErrorText(cause: unknown, fallback: string): string {
+  const message = cause instanceof Error ? cause.message : String(cause || '')
+  if (/approval|required|authorized|批准|授权/i.test(message)) return '当前工作区尚未授权快速检测。'
+  if (/scope|launch|site|lease|局点|范围|不匹配/i.test(message)) return '当前局点已变化，请重新选择设备。'
+  return fallback
+}
+
+function resetNative(message = ''): void {
+  nativeGeneration += 1
+  nativeDeviceRequest += 1
+  nativeHistoryRequest += 1
+  nativeController?.abort()
+  nativeDeviceController?.abort()
+  nativeHistoryController?.abort()
+  nativeController = undefined
+  nativeDeviceController = undefined
+  nativeHistoryController = undefined
+  nativeScope.value = undefined
+  nativeApprovedTarget.value = undefined
+  nativeDevices.value = []
+  nativeDevice.value = undefined
+  nativeDeviceId.value = ''
+  nativeAddressId.value = ''
+  nativeFacts.value = []
+  nativeTaskId.value = ''
+  nativeSessionId.value = ''
+  nativeHistoryRange.value = []
+  nativeLoading.value = false
+  nativeState.value = message ? '暂不可用' : '未开始'
+  nativeError.value = message
+}
+
+function currentNativeScope(): { siteId: string; launchId: string } | undefined {
+  const scope = getRuntimeConfig().integerPersistentReadOnly
+  const site = activeSiteContext.value
+  if (!scope || siteContextState.value === 'switching' || site && site.siteId !== scope.siteId) return undefined
+  return scope
+}
+
+async function loadNativeDevice(deviceId: string): Promise<void> {
+  const scope = nativeScope.value
+  if (!scope || !deviceId) return
+  const generation = nativeGeneration
+  const request = ++nativeDeviceRequest
+  nativeDeviceController?.abort()
+  const controller = nativeDeviceController = new AbortController()
+  nativeLoading.value = true
+  nativeError.value = ''
+  nativeDevice.value = undefined
+  nativeAddressId.value = ''
+  nativeFacts.value = []
+  nativeTaskId.value = ''
+  nativeSessionId.value = ''
+  try {
+    const detail = await getIntegerCatalogDevice(scope.siteId, deviceId, { signal: controller.signal })
+    if (generation !== nativeGeneration || request !== nativeDeviceRequest || controller.signal.aborted) return
+    if (String(detail.site_id) !== scope.siteId || detail.launch_id !== scope.launchId
+      || String(detail.device.device_id) !== deviceId) throw new Error('设备目录与当前局点不匹配')
+    nativeDevice.value = detail
+    nativeDeviceId.value = deviceId
+    nativeAddressId.value = ''
+  } catch (cause) {
+    if (generation === nativeGeneration && request === nativeDeviceRequest && !controller.signal.aborted) {
+      nativeError.value = nativeErrorText(cause, '设备信息暂时不可用，请稍后重试。')
+    }
+  } finally {
+    if (nativeDeviceController === controller) nativeDeviceController = undefined
+    if (generation === nativeGeneration && request === nativeDeviceRequest) nativeLoading.value = false
+  }
+}
+
+async function initializeNative(): Promise<void> {
+  if (!nativeMode.value) { resetNative(); return }
+  const scope = currentNativeScope()
+  if (!scope) {
+    resetNative(siteContextState.value === 'switching' ? '正在切换局点，请稍候。' : '当前局点暂时无法进行快速检测。')
+    return
+  }
+  const generation = ++nativeGeneration
+  nativeController?.abort()
+  const controller = nativeController = new AbortController()
+  nativeDeviceController?.abort()
+  nativeHistoryController?.abort()
+  nativeDeviceRequest += 1
+  nativeHistoryRequest += 1
+  nativeScope.value = undefined
+  nativeApprovedTarget.value = undefined
+  nativeDevices.value = []
+  nativeDevice.value = undefined
+  nativeDeviceId.value = ''
+  nativeAddressId.value = ''
+  nativeFacts.value = []
+  nativeTaskId.value = ''
+  nativeSessionId.value = ''
+  nativeHistoryRange.value = []
+  nativeState.value = '未开始'
+  nativeLoading.value = true
+  nativeError.value = ''
+  try {
+    const [ready, approved, page] = await Promise.all([
+      getIntegerRuntimeReady(controller.signal),
+      getIntegerQuickPingApprovedTarget(scope.siteId, scope.launchId, controller.signal),
+      listIntegerCatalogDevices(scope.siteId, { limit: 500, signal: controller.signal }),
+    ])
+    if (generation !== nativeGeneration || controller.signal.aborted || String(ready.site_id) !== scope.siteId || ready.launch_id !== scope.launchId
+      || ready.status !== 'ready' || String(approved.site_id) !== scope.siteId || approved.launch_id !== scope.launchId
+      || String(page.site_id) !== scope.siteId || page.launch_id !== scope.launchId) return
+    nativeScope.value = scope
+    nativeApprovedTarget.value = approved
+    nativeDevices.value = page.items
+    await loadNativeDevice(String(approved.device_id))
+    if (generation !== nativeGeneration || controller.signal.aborted) return
+    if (nativeDevice.value && !nativeAddresses.value.some((item) => String(item.address_id) === String(approved.address_id))) {
+      throw new Error('当前设备不包含可用的管理地址')
+    }
+    if (!nativeDevice.value) throw new Error('当前设备信息暂时不可用')
+    nativeAddressId.value = String(approved.address_id)
+  } catch (cause) {
+    if (generation === nativeGeneration && !controller.signal.aborted) {
+      nativeState.value = '暂不可用'
+      nativeError.value = nativeErrorText(cause, '快速检测暂时不可用，请稍后重试。')
+    }
+  } finally { if (nativeController === controller) nativeLoading.value = false }
+}
+
+async function readNativeHistory(taskId: string, sessionId: string, parentSignal?: AbortSignal): Promise<boolean> {
+  const scope = nativeScope.value
+  if (!scope) return false
+  const generation = nativeGeneration
+  const request = ++nativeHistoryRequest
+  nativeHistoryController?.abort()
+  const controller = parentSignal ? undefined : nativeHistoryController = new AbortController()
+  const signal = parentSignal || controller!.signal
+  const [start, end] = nativeHistoryRange.value
+  nativeLoading.value = true
+  try {
+    const history = await getIntegerQuickPingHistory(scope.siteId, scope.launchId, taskId, sessionId, {
+      limit: nativeConfiguration.value?.probe_count,
+      ...(start ? { receivedFrom: start.toISOString() } : {}),
+      ...(end ? { receivedBefore: end.toISOString() } : {}),
+      signal,
+    })
+    if (generation !== nativeGeneration || request !== nativeHistoryRequest || signal.aborted) return false
+    if (String(history.site_id) !== scope.siteId || history.launch_id !== scope.launchId
+      || String(history.task_id) !== taskId || String(history.session_id) !== sessionId) {
+      throw new Error('Quick Ping 历史结果与当前检测不匹配')
+    }
+    nativeFacts.value = history.facts
+    return true
+  } catch (cause) {
+    if (generation === nativeGeneration && request === nativeHistoryRequest && !signal.aborted) {
+      nativeError.value = nativeErrorText(cause, '历史结果暂时不可用，请稍后重试。')
+    }
+    return false
+  } finally {
+    if (nativeHistoryController === controller) nativeHistoryController = undefined
+    if (generation === nativeGeneration && request === nativeHistoryRequest) nativeLoading.value = false
+  }
+}
+
+async function startNative(): Promise<void> {
+  if (!nativeScope.value || !nativeCanStart.value || nativeLoading.value) {
+    nativeError.value = '请选择可用的设备和管理地址。'
+    return
+  }
+  const generation = nativeGeneration
+  nativeController?.abort()
+  nativeHistoryController?.abort()
+  nativeLoading.value = true
+  nativeError.value = ''
+  nativeState.value = '检测中'
+  nativeFacts.value = []
+  nativeTaskId.value = ''
+  nativeSessionId.value = ''
+  const controller = nativeController = new AbortController()
+  try {
+    const started = await startIntegerQuickPing(nativeScope.value.siteId, nativeScope.value.launchId, controller.signal)
+    if (String(started.site_id) !== nativeScope.value.siteId || started.launch_id !== nativeScope.value.launchId
+      || !started.task_id || !started.session_id) throw new Error('Host 返回的 Quick Ping 任务范围不完整')
+    const taskId = String(started.task_id), sessionId = String(started.session_id)
+    nativeTaskId.value = taskId
+    nativeSessionId.value = sessionId
+    if (!await readNativeHistory(taskId, sessionId, controller.signal)) throw new Error('历史结果暂时不可用')
+    if (generation === nativeGeneration && !controller.signal.aborted) {
+      nativeState.value = started.completion_witness === 'PERSISTED' ? '已完成' : '已完成，结果待确认'
+    }
+  } catch (cause) {
+    if (generation === nativeGeneration && !controller.signal.aborted) {
+      nativeState.value = '失败'
+      nativeError.value = nativeErrorText(cause, '快速检测失败，请稍后重试。')
+    }
+  } finally { if (nativeController === controller) nativeLoading.value = false }
+}
+
+onMounted(() => {
+  removeNativeRuntimeListener = onPlatformRuntimeStatusChanged(() => {
+    nativeRuntimeRevision.value += 1
+    void initializeNative()
+  })
+  void initializeNative()
+})
+watch([() => activeSiteContext.value?.siteId, () => activeSiteContext.value?.revision, siteContextState], () => {
+  if (nativeMode.value) void initializeNative()
+})
+watch(nativeHistoryRange, () => {
+  if (nativeTaskId.value && nativeSessionId.value && nativeScope.value && !nativeLoading.value) {
+    nativeFacts.value = []
+    void readNativeHistory(nativeTaskId.value, nativeSessionId.value)
+  }
+})
 const runs = ref<GroundQuickPingRun[]>([])
 const selected = ref<GroundQuickPingRun | null>(null)
 const selectedKeys = ref<string[]>([])
@@ -134,6 +390,7 @@ let timer: ReturnType<typeof setTimeout> | undefined
 let controller: AbortController | undefined
 
 async function refresh(showError = false): Promise<void> {
+  if (nativeMode.value) return
   const current = ++generation
   controller?.abort()
   const request = new AbortController()
@@ -306,6 +563,7 @@ async function poll(): Promise<void> {
   if (props.active && current === pollGeneration) timer = setTimeout(poll, 2000)
 }
 watch(() => props.active, (active) => {
+  if (nativeMode.value) return
   ++pollGeneration
   if (timer) clearTimeout(timer)
   if (active) { void poll(); if (selected.value && sampleTarget.value) void loadSamples() }
@@ -330,18 +588,51 @@ watch(() => selected.value?.run_id, () => {
   if (props.active && sampleTarget.value) void loadSamples()
 })
 watch([sampleTarget, sampleRange, customSampleRange], () => { if (props.active) void loadSamples() })
-onBeforeUnmount(() => { disposed = true; ++generation; ++pollGeneration; ++sampleGeneration; controller?.abort(); sampleController?.abort(); if (timer) clearTimeout(timer) })
+onBeforeUnmount(() => {
+  disposed = true
+  ++generation; ++pollGeneration; ++sampleGeneration
+  controller?.abort(); sampleController?.abort()
+  removeNativeRuntimeListener?.()
+  resetNative()
+  if (timer) clearTimeout(timer)
+})
 </script>
 
 <template>
-  <section class="quick-ping-page">
+  <section v-if="nativeMode" class="quick-ping-page native-quick-ping-page" aria-label="V2 Quick Ping">
+    <header class="quick-heading"><div><h2>{{ t('ground.quick.title', '快速 Ping') }}</h2><p>选择设备和管理地址，完成一次有限检测。</p></div><el-tag type="info">{{ nativeState }}</el-tag></header>
+    <div class="quick-setup">
+      <div class="toolbar">
+        <el-select :model-value="nativeDeviceId" placeholder="选择设备" filterable :loading="nativeLoading" @update:model-value="loadNativeDevice">
+          <el-option v-for="device in nativeDevices" :key="String(device.device_id)" :label="device.name" :value="String(device.device_id)" />
+        </el-select>
+        <el-select v-model="nativeAddressId" placeholder="选择管理地址" :disabled="!nativeDevice" :loading="nativeLoading">
+          <el-option v-for="address in nativeAddresses" :key="String(address.address_id)" :label="`${address.role === 'PRIMARY' ? '主用' : '备用'} · ${address.address}`" :value="String(address.address_id)" />
+        </el-select>
+        <el-button type="primary" :loading="nativeLoading" :disabled="!nativeCanStart" @click="startNative">开始检测</el-button>
+      </div>
+      <div class="selected-targets">
+        <span v-if="nativeDevice && nativeSelectedAddress">{{ nativeDevice.device.name }} · {{ nativeSelectedAddress.address }}</span>
+        <span v-else>请选择设备和管理地址</span>
+        <span v-if="nativeConfiguration" class="muted">{{ nativeConfiguration.probe_count }} 次探测 · 间隔 {{ nativeConfiguration.interval_ms }} ms · 超时 {{ nativeConfiguration.timeout_ms }} ms · 包大小 {{ nativeConfiguration.packet_size }} 字节</span>
+      </div>
+      <el-alert v-if="nativeError" :title="nativeError" type="error" :closable="false" />
+    </div>
+    <div v-if="nativeTaskId" class="detail">
+      <div class="metrics"><span>有效样本 <b>{{ nativeFacts.length }}</b></span><span>成功 <b>{{ nativeFacts.filter((fact) => fact.outcome === 'REPLY').length }}</b></span><span>丢包 <b>{{ nativeFacts.filter((fact) => fact.outcome === 'NO_REPLY').length }}</b></span><span>最新 RTT <b>{{ nativeFacts.at(-1)?.rtt_ms ?? '—' }} ms</b></span></div>
+      <div class="toolbar"><el-date-picker v-model="nativeHistoryRange" type="datetimerange" start-placeholder="历史开始时间" end-placeholder="历史结束时间" /><span class="muted">按所选时间读取检测结果</span></div>
+      <QuickPingChart :rows="nativeChartRows" :interval-ms="nativeConfiguration?.interval_ms || 0" :active="active" />
+    </div>
+    <p v-else class="empty">开始后显示检测曲线；当前局点不可用时不会启动检测。</p>
+  </section>
+  <section v-else class="quick-ping-page">
     <header class="quick-heading"><div><h2>{{ t('ground.quick.title', '快速 Ping') }}</h2><p>{{ t('ground.quick.subtitle', '车载 MR 管理地址批量检测') }}</p></div><span>{{ selectedTargets.length }} {{ t('ground.quick.selected_ips', '已选 IP') }}</span></header>
     <div class="quick-setup">
     <div class="toolbar">
       <el-select v-model="trainFilter" clearable filterable :placeholder="t('ground.quick.all_trains', '全部列车')"><el-option v-for="train in trains" :key="train.train_id" :label="train.train_no || train.train_id" :value="train.train_id" /></el-select>
       <el-select v-model="roleFilter" clearable placeholder="CT / CW"><el-option label="CT" value="CT" /><el-option label="CW" value="CW" /></el-select>
       <el-select v-model="addressFilter" clearable :placeholder="t('ground.quick.address_roles', '主用 / 备用')"><el-option :label="t('ground.quick.primary', '主用')" value="PRIMARY" /><el-option :label="t('ground.quick.backup', '备用')" value="BACKUP" /></el-select>
-      <el-input v-model="targetQuery" clearable class="target-search" :placeholder="t('ground.quick.search_mr', '搜索 MR 名称或 UUID')" />
+      <el-input v-model="targetQuery" clearable class="target-search" :placeholder="t('ground.quick.search_mr', '搜索 MR 名称或地址')" />
       <el-select v-model="selectedKeys" multiple collapse-tags collapse-tags-tooltip filterable class="target-select" :placeholder="t('ground.quick.select_addresses', '选择 MR 监测地址')"><el-option-group v-for="group in targetGroups" :key="group.label" :label="group.label"><el-option v-for="target in group.rows" :key="targetKey(target)" :label="`${target.train_no || target.train_id} / ${target.mr_role} / ${target.mr_name || target.mr_id} / ${target.address_role}`" :value="targetKey(target)" :disabled="targetDisabled(target)"><span>{{ target.mr_name || target.mr_id }} / {{ target.address_role }}</span><small v-if="occupiedBy(target)" class="occupied">{{ t('ground.quick.occupied', '占用任务') }}: {{ occupiedBy(target) }}</small></el-option></el-option-group></el-select>
     </div>
     <div class="selected-targets">
