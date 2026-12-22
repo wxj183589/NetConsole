@@ -144,6 +144,9 @@ def test_managed_product_child_emits_verified_launch_correlation(monkeypatch, tm
 
     monkeypatch.setattr(child, "open_static_export_destination", missing)
     monkeypatch.setattr(child, "read_static_catalog_import_approval", missing)
+    # This older mocked child has no native stopped DATA authority. Real
+    # renewal and close proofs are exercised by the managed subprocess test.
+    monkeypatch.setattr(child, "rotate_stopped_product_native_launch", missing)
     seen = []
 
     @contextmanager
@@ -190,4 +193,11 @@ def test_managed_product_child_emits_verified_launch_correlation(monkeypatch, tm
     ]
     assert seen[0]["launch_id"] == expected
     assert ("heartbeat_application_factory" in seen[0]) == (case == "approved")
+    close_path = f.control / f"product-native-launch-{_LAUNCH}-closed.proof"
+    assert close_path.exists() is (case == "approved")
+    if case == "approved":
+        consumed = (f.control / f"product-native-launch-{_LAUNCH}-consumed.proof").read_bytes()
+        assert close_path.read_bytes() == launch._closed_bytes(
+            f.receipt, _LAUNCH, json.loads((f.control / launch._FILENAME).read_bytes()), consumed,
+        )
     assert not f.invoked
