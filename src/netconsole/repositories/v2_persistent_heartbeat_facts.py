@@ -71,7 +71,26 @@ def read_native_heartbeat_facts(site, selection):
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("BEGIN")
         _verify_formal_heartbeat_schema(db)
-        return tuple(tuple(_read_rows(db, key, expected, required=True)) for key, expected in selection)
+        # The exact schema has a (run_id, sequence) primary key. Read only
+        # the approved keys in one bounded statement, never a whole-run range.
+        sequences = tuple(key[1] for key, _ in selection)
+        placeholders = ",".join("?" for _ in sequences)
+        rows = db.execute(
+            f"SELECT * FROM heartbeat_facts WHERE run_id=? AND sequence IN ({placeholders}) LIMIT ?",
+            (run_id, *sequences, len(selection) + 1),
+        ).fetchall()
+        by_key = {row[:2]: row for row in rows}
+        if len(rows) != len(by_key) or len(rows) > len(selection):
+            raise ValueError("Heartbeat History differs from exact approved immutable Raw projection")
+        result = []
+        for key, expected in selection:
+            row = by_key.pop(key, None)
+            if row != expected:
+                raise ValueError("Heartbeat History differs from exact approved immutable Raw projection")
+            result.append(() if row is None else (row,))
+        if by_key:
+            raise ValueError("Heartbeat History differs from exact approved immutable Raw projection")
+        return tuple(result)
 
 
 def read_native_heartbeat_fact(site, key, expected):
