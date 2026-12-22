@@ -15,6 +15,7 @@ from netconsole.backend.v2_product_quick_ping_approval import (
 )
 from netconsole.backend.v2_product_quick_ping_completion import persist_product_quick_ping_completion
 from netconsole.backend.v2_product_syslog_approval import build_product_native_syslog_approval
+from netconsole.backend.v2_product_syslog_history_approval import bind_product_syslog_history
 from netconsole.backend.v2_product_syslog_evidence import (
     ProtectedSyslogSegmentEvidence, verify_native_syslog_enrollment,
 )
@@ -93,6 +94,7 @@ class ProductCollectorApprovalProvider:
         self, selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, launch_id: str,
     ) -> tuple[CatalogHostApproval | None, TrustedLiveStaticCatalogEnrollment | None]:
         syslog = self._syslog.bind(selection, receipt, launch_id)
+        syslog_history = bind_product_syslog_history(selection, receipt, launch_id)
         prior_history = None
         try:
             with _hold_product_quick_ping_history_approval(selection, receipt, launch_id) as approved_history:
@@ -112,11 +114,12 @@ class ProductCollectorApprovalProvider:
         except (OSError, ValueError, TypeError, RuntimeError):
             # An unavailable or malformed Quick Ping grant never enables a
             # writable operation and leaves the existing Catalog lease intact.
-            if prior_history is None:
+            if prior_history is None and syslog_history is None:
                 return syslog, None
             return CatalogHostApproval(
                 syslog_application_factory=syslog.syslog_application_factory if syslog else None,
                 quick_ping_prior_history=prior_history,
+                syslog_history_reader=syslog_history,
             ), None
 
         def revalidate_quick_ping():
@@ -141,4 +144,5 @@ class ProductCollectorApprovalProvider:
             syslog_application_factory=syslog.syslog_application_factory if syslog else None,
             quick_ping_history=TrustedQuickPingHistoryReader(approved, revalidate_quick_ping),
             quick_ping_prior_history=prior_history,
+            syslog_history_reader=syslog_history,
         ), live_catalog

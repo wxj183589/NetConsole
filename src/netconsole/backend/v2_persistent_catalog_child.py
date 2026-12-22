@@ -231,6 +231,8 @@ def serve_from_parent(
                     owner_kwargs["quick_ping_prior_history"] = host_approval.quick_ping_prior_history
                 if host_approval.syslog_application_factory is not None:
                     owner_kwargs["syslog_application_factory"] = host_approval.syslog_application_factory
+                if host_approval.syslog_history_reader is not None:
+                    owner_kwargs["syslog_history_reader"] = host_approval.syslog_history_reader
             app = held.enter_context(app_owner(enrollment, **owner_kwargs))
             export_destination = import_approval = None
             if is_fixed:
