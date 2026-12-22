@@ -42,7 +42,25 @@ export function catalogQuickPingPreparationMenu(showNotice, packaged = false) {
 }
 
 /** A new window never opens before the previous child has proved clean closure. */
-export async function runCatalogSiteWindows({ launch, present, isStopping }) {
+export async function runCatalogSiteWindows({ launch, present, isStopping, onCloseUnconfirmed }) {
+  async function proveClose(close) {
+    if (!onCloseUnconfirmed) return close()
+    for (;;) {
+      try { await close(); return } catch {
+        // The operator can request another bounded observation. A failed
+        // notice must not cause teardown or a new owner either.
+        try { await onCloseUnconfirmed() } catch { await new Promise(() => {}) }
+      }
+    }
+  }
+  async function proveFailedLaunch(error) {
+    if (error?.childClosed === true) return true
+    if (typeof error?.retryClose !== 'function' || !onCloseUnconfirmed) return false
+    // A failed, unpresented candidate may only be retired after observed
+    // process exit. No renderer token was given out during its launch.
+    await proveClose(error.retryClose)
+    return true
+  }
   let request
   let previous
   for (;;) {
@@ -51,16 +69,19 @@ export async function runCatalogSiteWindows({ launch, present, isStopping }) {
     try {
       owned = await launch(request)
     } catch (error) {
-      if (error?.childClosed !== true || previous === undefined || isStopping()) throw error
+      if (!await proveFailedLaunch(error) || previous === undefined || isStopping()) throw error
       // Recovery uses a new independently approved prior site; never reuse a
       // stale process, endpoint, renderer or token.
-      owned = await launch(previous)
+      try { owned = await launch(previous) } catch (recoveryError) {
+        await proveFailedLaunch(recoveryError)
+        throw recoveryError
+      }
     }
     let choice
     try {
       if (!isStopping()) choice = await present(owned)
     } finally {
-      await owned.close()
+      await proveClose(owned.close)
     }
     if (isStopping() || choice === undefined) return
     if (choice === owned.siteId || !owned.siteChoices.includes(choice)) {

@@ -123,6 +123,55 @@ export function catalogChildInvocation(surface, parentEnv, packaged = false) {
   return { args: ['-B', '-m', module], env }
 }
 
+/** Keep native ownership on timeout; a subsequent check observes, never resends shutdown. */
+export function createCatalogChildShutdown(child, { confirmedClosed, timeoutMs = 6500 }) {
+  let requested = false
+  let result
+  let pending
+  child.once('close', (code, signal) => {
+    result = { code, signal }
+    pending?.settle(result)
+  })
+
+  function waitForExit() {
+    if (result) return Promise.resolve(result)
+    if (pending) return pending.promise
+    let resolve
+    const promise = new Promise(done => { resolve = done })
+    const settle = value => {
+      clearTimeout(timer)
+      pending = undefined
+      resolve(value)
+    }
+    const timer = setTimeout(() => settle(undefined), timeoutMs)
+    pending = { promise, settle }
+    return promise
+  }
+
+  async function close(requireClosedEvent) {
+    if (!requested) {
+      requested = true
+      // EOF is part of the owned control protocol. Never terminate the child
+      // to manufacture a successful drain; collectors may still own resources.
+      if (!result) {
+        try { child.stdin.end('{"command":"shutdown"}\n') } catch { /* Still wait for the native close proof. */ }
+      }
+    }
+    const settled = await waitForExit()
+    if (!settled || (requireClosedEvent && (
+      settled.code !== 0 || settled.signal !== null || !confirmedClosed()
+    ))) throw new Error('Catalog child close unconfirmed')
+  }
+
+  return {
+    close: () => close(true),
+    // Only a failed launch whose renderer authority was never handed out
+    // can use a process-exit proof without a collector drain event.
+    closeUnpresented: () => close(false),
+    requested: () => requested,
+  }
+}
+
 export async function launchApprovedCatalog(approved, { timeoutMs = 6000, requestedSiteId, surface = 'catalog' } = {}) {
   const validated = validateCatalogApproval(approved)
   const fixedSelection = Object.prototype.hasOwnProperty.call(validated, 'operatorDirectory')
@@ -158,15 +207,13 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     env, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
   })
   let closedEvent = false
-  let stderrlessFailure = false
+  let protocolFailure = false
+  let childExited = false
   let announced
   let buffered = ''
-  let childClosed = false
-  const finished = new Promise(resolve => child.once('close', (code, signal) => {
-    childClosed = true
-    resolve({ code, signal })
-  }))
-  let closePromise
+  const shutdown = createCatalogChildShutdown(child, {
+    confirmedClosed: () => closedEvent && !protocolFailure && buffered.length === 0,
+  })
   let actionPending
   let actionUncertain = false
   function settleAction(status) {
@@ -178,7 +225,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   }
 
   function runAction(action, args, timeout) {
-    if (actionPending || actionUncertain || closePromise || childClosed || stderrlessFailure) {
+    if (actionPending || actionUncertain || shutdown.requested() || childExited || protocolFailure) {
       return Promise.resolve('failed')
     }
     const requestId = randomBytes(16).toString('hex')
@@ -202,25 +249,14 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   const exportStaticSnapshot = filename => exportDirectory && typeof filename === 'string' && filename.length <= 101
     ? runAction('export', { filename }, 10000) : Promise.resolve('failed')
   const importStaticSnapshot = () => importSiteId ? runAction('import', {}, 30000) : Promise.resolve('failed')
-  const close = () => closePromise ??= (async () => {
-    child.stdin.end('{"command":"shutdown"}\n')
-    const settled = await Promise.race([finished, pause(6500, null, { ref: false })])
-    if (!settled) {
-      child.kill()
-      const exited = await Promise.race([finished, pause(2000, null, { ref: false })])
-      if (!exited) throw new Error('Catalog child close unconfirmed')
-    }
-    if (!settled || settled.code !== 0 || settled.signal !== null || !closedEvent) {
-      throw new Error('Catalog child close unconfirmed')
-    }
-  })()
-  child.once('error', () => { stderrlessFailure = true })
-  child.stdin.on('error', () => { stderrlessFailure = true })
+  child.once('error', () => { protocolFailure = true })
+  child.stdin.on('error', () => { protocolFailure = true })
+  child.stdout.on('error', () => { protocolFailure = true })
   child.stdout.setEncoding('utf8')
   child.stdout.on('data', chunk => {
-    if (stderrlessFailure) return
+    if (protocolFailure) return
     buffered += chunk
-    if (buffered.length > maxLine) { stderrlessFailure = true; return }
+    if (buffered.length > maxLine) { protocolFailure = true; return }
     let newline
     while ((newline = buffered.indexOf('\n')) >= 0) {
       const line = buffered.slice(0, newline)
@@ -256,26 +292,31 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
           const success = msg.event === 'static-export' ? 'saved' : 'imported'
           if (actionPending && msg.event === actionPending.event && msg.request_id === actionPending.requestId
               && [success, 'exists', 'failed'].includes(msg.status)) settleAction(msg.status)
-          else if (!actionUncertain) stderrlessFailure = true
-        } else if (msg?.event === 'closed' && !closedEvent) closedEvent = true
-        else stderrlessFailure = true
-      } catch { stderrlessFailure = true }
+          else if (!actionUncertain) protocolFailure = true
+        } else if (msg?.event === 'closed' && shutdown.requested() && !closedEvent
+            && Object.keys(msg).length === 1) closedEvent = true
+        else protocolFailure = true
+      } catch { protocolFailure = true }
     }
   })
-  child.once('exit', () => { stderrlessFailure = true; settleAction('unconfirmed') })
-  child.stdin.write(JSON.stringify({
-    schema: 1, profile, ...selectionWire, session_token: token, launch_id: launchId,
-  }) + '\n')
+  child.once('exit', () => {
+    childExited = true
+    if (actionPending) actionUncertain = true
+    settleAction('unconfirmed')
+  })
   try {
+    child.stdin.write(JSON.stringify({
+      schema: 1, profile, ...selectionWire, session_token: token, launch_id: launchId,
+    }) + '\n')
     const deadline = AbortSignal.timeout(timeoutMs)
-    while (!deadline.aborted && !stderrlessFailure) {
+    while (!deadline.aborted && !protocolFailure && !childExited) {
       if (announced !== undefined && siteId !== undefined) {
         try {
           const baseUrl = await confirmCatalogReadiness({ port: announced, token, launchId, siteId, signal: deadline })
-          if (!stderrlessFailure) return Object.freeze({
+          if (!protocolFailure && !childExited) return Object.freeze({
             baseUrl, launchId, siteId, token, siteChoices: Object.freeze([...siteChoices]),
             ...(exportDirectory ? { exportDirectory, exportStaticSnapshot } : {}),
-            ...(importSiteId ? { importSiteId, importStaticSnapshot } : {}), close,
+            ...(importSiteId ? { importSiteId, importStaticSnapshot } : {}), close: shutdown.close,
           })
         } catch (error) {
           // Connection refusal may just be a not-yet-listening owned child.
@@ -287,7 +328,12 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     }
     throw new Error('Catalog child did not become ready')
   } catch {
-    try { await close() } catch { /* Never claim a successful start with unknown owned shutdown. */ }
-    throw Object.assign(new Error('Persistent V2 Catalog start unconfirmed'), { childClosed })
+    let childClosed = false
+    // No renderer/session authority was returned; only exact process exit
+    // proves this failed candidate safe to retire. Retain its waiter on timeout.
+    try { await shutdown.closeUnpresented(); childClosed = true } catch { /* No force-kill or new owner. */ }
+    throw Object.assign(new Error('Persistent V2 Catalog start unconfirmed'), {
+      childClosed, ...(!childClosed ? { retryClose: shutdown.closeUnpresented } : {}),
+    })
   }
 }
