@@ -4,17 +4,23 @@ import { defineComponent, h } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
+import { ApiRequestError } from '../../api/client'
+
 const mocks = vi.hoisted(() => ({
   activeSiteContext: { value: { siteId: '1', displayName: 'Site A', revision: 'a' } as null | { siteId: string; displayName: string; revision: string } },
   getIntegerCatalogDevice: vi.fn(),
+  getIntegerQuickPingHistory: vi.fn(),
   listIntegerCatalogDevices: vi.fn(),
   listIntegerCatalogOrganizations: vi.fn(),
+  startIntegerQuickPing: vi.fn(),
 }))
 
 vi.mock('../../api/v2IntegerCatalog', () => ({
   getIntegerCatalogDevice: mocks.getIntegerCatalogDevice,
+  getIntegerQuickPingHistory: mocks.getIntegerQuickPingHistory,
   listIntegerCatalogDevices: mocks.listIntegerCatalogDevices,
   listIntegerCatalogOrganizations: mocks.listIntegerCatalogOrganizations,
+  startIntegerQuickPing: mocks.startIntegerQuickPing,
 }))
 vi.mock('../../stores/siteContext', () => ({
   activeSiteContext: mocks.activeSiteContext,
@@ -39,8 +45,10 @@ function pendingRequest(): { promise: Promise<unknown>; resolve: (value: unknown
 afterEach(() => {
   mocks.activeSiteContext.value = { siteId: '1', displayName: 'Site A', revision: 'a' }
   mocks.getIntegerCatalogDevice.mockReset()
+  mocks.getIntegerQuickPingHistory.mockReset()
   mocks.listIntegerCatalogDevices.mockReset()
   mocks.listIntegerCatalogOrganizations.mockReset()
+  mocks.startIntegerQuickPing.mockReset()
 })
 
 describe('V2 integer device management route', () => {
@@ -186,6 +194,100 @@ it('identifies the Electron V2 product slice without changing the read-only data
   })
   await flushPromises()
   expect(wrapper.get('.site').text()).toContain('基础资料切片')
+  wrapper.unmount()
+})
+
+it('uses only the trusted start IDs to read V2 Product Quick Ping History', async () => {
+  const siteId = '41'
+  const launchId = 'a'.repeat(32)
+  mocks.listIntegerCatalogDevices.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
+  mocks.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
+  mocks.startIntegerQuickPing.mockResolvedValue({
+    model: 'netconsole-v2-integer', schema_version: 1, site_id: siteId, launch_id: launchId,
+    status: 'completed', task_id: '9007199254740993', session_id: '9007199254740994', facts: 2,
+  })
+  mocks.getIntegerQuickPingHistory.mockResolvedValue({
+    model: 'netconsole-v2-integer', schema_version: 1, site_id: siteId, launch_id: launchId,
+    task_id: '9007199254740993', session_id: '9007199254740994',
+    facts: [
+      { probe_sequence: '1', received_at: '2026-12-22T00:00:00Z', outcome: 'NO_REPLY', rtt_ms: null },
+      { probe_sequence: '2', received_at: '2026-12-22T00:00:01Z', outcome: 'REPLY', rtt_ms: 12 },
+    ],
+  })
+  const wrapper = mount(V2IntegerDeviceManagementView, {
+    props: { expectedSiteId: siteId, expectedLaunchId: launchId, persistentReadOnly: true, productSurface: true },
+    global: { stubs: { NcDataTable: tableStub, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
+  })
+  await flushPromises()
+  await wrapper.get('[data-testid="integer-quick-ping-start"]').trigger('click')
+  await flushPromises()
+  expect(mocks.startIntegerQuickPing).toHaveBeenCalledWith(siteId, launchId, expect.any(AbortSignal))
+  expect(mocks.getIntegerQuickPingHistory).toHaveBeenCalledWith(
+    siteId, launchId, '9007199254740993', '9007199254740994', expect.any(AbortSignal),
+  )
+  expect(wrapper.get('[data-testid="integer-quick-ping-state"]').text()).toContain('已完成')
+  expect(wrapper.get('[data-testid="integer-quick-ping-history"]').text()).toContain('NO_REPLY')
+  expect(wrapper.get('[data-testid="integer-quick-ping-history"]').text()).toContain('12 ms')
+  expect(wrapper.text()).toContain('Task 9007199254740993 · Session 9007199254740994')
+  wrapper.unmount()
+})
+
+it('keeps the product Quick Ping closed without Host approval and never reads history', async () => {
+  const siteId = '41'
+  const launchId = 'a'.repeat(32)
+  mocks.listIntegerCatalogDevices.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
+  mocks.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
+  mocks.startIntegerQuickPing.mockRejectedValue(new ApiRequestError('forbidden', 403))
+  const wrapper = mount(V2IntegerDeviceManagementView, {
+    props: { expectedSiteId: siteId, expectedLaunchId: launchId, persistentReadOnly: true, productSurface: true },
+    global: { stubs: { NcDataTable: tableStub, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
+  })
+  await flushPromises()
+  await wrapper.get('[data-testid="integer-quick-ping-start"]').trigger('click')
+  await flushPromises()
+  expect(wrapper.get('[data-testid="integer-quick-ping-state"]').text()).toContain('未授权')
+  expect(wrapper.get('[data-testid="integer-quick-ping-error"]').text()).toContain('未发送数据包')
+  expect(mocks.getIntegerQuickPingHistory).not.toHaveBeenCalled()
+  expect((wrapper.get('[data-testid="integer-quick-ping-start"]').element as HTMLButtonElement).disabled).toBe(true)
+  wrapper.unmount()
+})
+
+it('shows a failed state when the approved Quick Ping start cannot complete', async () => {
+  const siteId = '41'
+  const launchId = 'a'.repeat(32)
+  mocks.listIntegerCatalogDevices.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
+  mocks.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
+  mocks.startIntegerQuickPing.mockRejectedValue(new ApiRequestError('Quick Ping execution failed', 503))
+  const wrapper = mount(V2IntegerDeviceManagementView, {
+    props: { expectedSiteId: siteId, expectedLaunchId: launchId, persistentReadOnly: true, productSurface: true },
+    global: { stubs: { NcDataTable: tableStub, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
+  })
+  await flushPromises()
+  await wrapper.get('[data-testid="integer-quick-ping-start"]').trigger('click')
+  await flushPromises()
+  expect(wrapper.get('[data-testid="integer-quick-ping-state"]').text()).toContain('失败')
+  expect(wrapper.get('[data-testid="integer-quick-ping-error"]').text()).toContain('Quick Ping execution failed')
+  expect(mocks.getIntegerQuickPingHistory).not.toHaveBeenCalled()
+  wrapper.unmount()
+})
+
+it('shows an unfinished state when start does not return a completed trusted task', async () => {
+  const siteId = '41'
+  const launchId = 'a'.repeat(32)
+  mocks.listIntegerCatalogDevices.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
+  mocks.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
+  mocks.startIntegerQuickPing.mockResolvedValue({
+    model: 'netconsole-v2-integer', schema_version: 1, site_id: siteId, launch_id: launchId, status: 'pending',
+  })
+  const wrapper = mount(V2IntegerDeviceManagementView, {
+    props: { expectedSiteId: siteId, expectedLaunchId: launchId, persistentReadOnly: true, productSurface: true },
+    global: { stubs: { NcDataTable: tableStub, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
+  })
+  await flushPromises()
+  await wrapper.get('[data-testid="integer-quick-ping-start"]').trigger('click')
+  await flushPromises()
+  expect(wrapper.get('[data-testid="integer-quick-ping-state"]').text()).toContain('未完成')
+  expect(mocks.getIntegerQuickPingHistory).not.toHaveBeenCalled()
   wrapper.unmount()
 })
 

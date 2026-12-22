@@ -89,6 +89,56 @@ export interface IntegerCatalogDeviceDetail {
   ports: IntegerCatalogRelatedPage<{ port_id: IntegerWireId; name: string }>
 }
 
+export interface IntegerQuickPingStart {
+  model: 'netconsole-v2-integer'
+  schema_version: 1
+  site_id: IntegerWireId
+  launch_id: string
+  status: string
+  task_id?: string
+  session_id?: string
+  facts?: number
+}
+
+export interface IntegerQuickPingFact {
+  probe_sequence: IntegerWireId
+  received_at: string
+  outcome: 'REPLY' | 'NO_REPLY'
+  rtt_ms: number | null
+}
+
+export interface IntegerQuickPingHistory {
+  model: 'netconsole-v2-integer'
+  schema_version: 1
+  site_id: IntegerWireId
+  launch_id: string
+  task_id: string
+  session_id: string
+  facts: IntegerQuickPingFact[]
+}
+
+export function startIntegerQuickPing(
+  siteId: string, launchId: string, signal?: AbortSignal,
+): Promise<IntegerQuickPingStart> {
+  const params = new URLSearchParams({ site_id: siteId, launch_id: launchId })
+  return apiRequest<IntegerQuickPingStart>(
+    `/api/v2/integer/quick-ping/start?${params}`,
+    { method: 'POST', ...(signal ? { signal } : {}), coalesce: false },
+  )
+}
+
+export function getIntegerQuickPingHistory(
+  siteId: string, launchId: string, taskId: string, sessionId: string, signal?: AbortSignal,
+): Promise<IntegerQuickPingHistory> {
+  const params = new URLSearchParams({
+    site_id: siteId, launch_id: launchId, task_id: taskId, session_id: sessionId,
+  })
+  return apiRequest<IntegerQuickPingHistory>(
+    `/api/v2/integer/quick-ping/history?${params}`,
+    signal ? { signal, coalesce: false } : { coalesce: false },
+  )
+}
+
 export function getIntegerCatalogDevice(
   siteId: string, deviceId: string,
   options: { afterAddressId?: IntegerWireId; afterPortId?: IntegerWireId; signal?: AbortSignal } = {},
