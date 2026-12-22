@@ -1,6 +1,6 @@
 import { apiRequest } from './client'
-import { assertTracksideApPage, tracksideApPath } from './v2TracksideApScope'
-import type { TracksideApBusinessPage, TracksideApBusinessScope } from './v2TracksideApScope'
+import { assertTracksideApPage, assertTracksideApSummary, tracksideApPath, tracksideApSummaryPath } from './v2TracksideApScope'
+import type { TracksideApBusinessPage, TracksideApBusinessScope, TracksideApInventorySummary } from './v2TracksideApScope'
 
 export async function getTracksideApBusinessPage(
   scope: TracksideApBusinessScope, options: { after?: number | string; apName?: string; station?: string; signal?: AbortSignal } = {},
@@ -10,4 +10,14 @@ export async function getTracksideApBusinessPage(
   })
   assertTracksideApPage(scope, page, options.after)
   return page
+}
+
+export async function getTracksideApInventorySummary(
+  scope: TracksideApBusinessScope, options: { apName?: string; station?: string; signal?: AbortSignal } = {},
+): Promise<TracksideApInventorySummary> {
+  const summary = await apiRequest<TracksideApInventorySummary>(tracksideApSummaryPath(scope, options), {
+    signal: options.signal, coalesce: false,
+  })
+  assertTracksideApSummary(scope, summary)
+  return summary
 }

@@ -39,21 +39,45 @@ export interface TracksideApBusinessPage {
   verified_zero_switch_observations: number | null
 }
 
+export interface TracksideApInventorySummary {
+  site_id: IntegerWireId
+  launch_id: string
+  inventory_count: number
+  planned_count: number
+  assigned_station_count: number
+  linked_ac_count: number
+}
+
 const PAGE_LIMIT = 40
 export function tracksideApId(value: unknown): string {
   if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return String(value)
   if (typeof value === 'string' && /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n) return value
   throw new Error('轨旁 AP 整数身份无效')
 }
-export function tracksideApPath(scope: TracksideApBusinessScope, after?: IntegerWireId, filters: { apName?: string; station?: string } = {}): string {
+function tracksideFilterParams(scope: TracksideApBusinessScope, filters: { apName?: string; station?: string }): URLSearchParams {
   if (!/^[a-f0-9]{32}$/.test(scope.launchId)) throw new Error('轨旁 AP 启动范围无效')
-  const params = new URLSearchParams({
-    site_id: tracksideApId(scope.siteId), requested_launch_id: scope.launchId, limit: String(PAGE_LIMIT),
-  })
-  if (after !== undefined) params.set('after_id', tracksideApId(after))
+  const params = new URLSearchParams({ site_id: tracksideApId(scope.siteId), requested_launch_id: scope.launchId })
   if (filters.apName) params.set('ap_name', filters.apName)
   if (filters.station) params.set('station', filters.station)
+  return params
+}
+export function tracksideApPath(scope: TracksideApBusinessScope, after?: IntegerWireId, filters: { apName?: string; station?: string } = {}): string {
+  const params = tracksideFilterParams(scope, filters)
+  params.set('limit', String(PAGE_LIMIT))
+  if (after !== undefined) params.set('after_id', tracksideApId(after))
   return `/api/v2/integer/catalog/trackside-ap?${params}`
+}
+export function tracksideApSummaryPath(scope: TracksideApBusinessScope, filters: { apName?: string; station?: string } = {}): string {
+  return `/api/v2/integer/catalog/trackside-ap/summary?${tracksideFilterParams(scope, filters)}`
+}
+export function assertTracksideApSummary(scope: TracksideApBusinessScope, summary: TracksideApInventorySummary): void {
+  const total = summary?.inventory_count
+  if (!summary || tracksideApId(summary.site_id) !== tracksideApId(scope.siteId) || summary.launch_id !== scope.launchId
+    || !Number.isSafeInteger(total) || total < 0
+    || ![summary.planned_count, summary.assigned_station_count, summary.linked_ac_count]
+      .every((count) => Number.isSafeInteger(count) && count >= 0 && count <= total)) {
+    throw new Error('轨旁 AP 资源统计范围或数量无效')
+  }
 }
 
 const timestamp = (value: unknown): boolean => value === null || (

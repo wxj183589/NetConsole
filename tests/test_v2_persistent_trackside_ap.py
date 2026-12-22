@@ -190,3 +190,26 @@ def test_inventory_filter_applied_before_cursor_without_planning_requirement(inv
         invalid = client.get(_PATH, params=params | {"station": " TEST station"}, headers=headers)
         assert invalid.status_code == 400
         assert client.get(_PATH, params=params | {"station": "other"}, headers=headers).json()["items"] == []
+
+
+def test_actual_filtered_inventory_summary_distinguishes_resources_from_online(inventory):
+    site, scope, *_ = inventory
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token=_TOKEN)
+    install_persistent_trackside_ap_route(app, scope, _LAUNCH)
+    params = {"site_id": str(site.site_id), "requested_launch_id": _LAUNCH}
+    headers = {DESKTOP_SESSION_HEADER: _TOKEN}
+    before = {file.name: file.read_bytes() for file in site.directory.glob("*.sqlite3")}
+    with TestClient(app) as client:
+        assert client.get(_PATH + "/summary", params=params).status_code == 401
+        assert client.get(_PATH + "/summary", params=params | {"requested_launch_id": "wrong"}, headers=headers).status_code == 409
+        result = client.get(_PATH + "/summary", params=params, headers=headers)
+        assert result.status_code == 200
+        assert result.json() == {"site_id": str(site.site_id), "launch_id": _LAUNCH, "inventory_count": 2,
+                                 "planned_count": 1, "assigned_station_count": 1, "linked_ac_count": 1}
+        filtered = client.get(_PATH + "/summary", params=params | {"ap_name": "unplanned", "station": "TEST station"}, headers=headers).json()
+        assert filtered["inventory_count"] == filtered["assigned_station_count"] == filtered["linked_ac_count"] == 1
+        assert filtered["planned_count"] == 0
+        assert client.get(_PATH + "/summary", params=params | {"after_id": "1"}, headers=headers).status_code == 400
+        assert client.get(_PATH + "/summary", params=params | {"station": " other"}, headers=headers).status_code == 400
+    assert before == {file.name: file.read_bytes() for file in site.directory.glob("*.sqlite3")}

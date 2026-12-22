@@ -39,9 +39,9 @@ import { getIntegerCatalogDevice, listIntegerCatalogOrganizations } from '../../
 import type { IntegerCatalogDeviceDetail } from '../../api/v2IntegerCatalog'
 import { getFitApOpticalPage } from '../../api/v2FitApOptical'
 import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
-import { getTracksideApBusinessPage } from '../../api/v2TracksideAp'
+import { getTracksideApBusinessPage, getTracksideApInventorySummary } from '../../api/v2TracksideAp'
 import { TRACKSIDE_AP_COLUMNS, tracksideApDisplayValue } from '../../api/v2TracksideApScope'
-import type { TracksideApBusinessPage as NativeTracksidePage, TracksideApBusinessRow as NativeTracksideRow } from '../../api/v2TracksideApScope'
+import type { TracksideApBusinessPage as NativeTracksidePage, TracksideApBusinessRow as NativeTracksideRow, TracksideApInventorySummary } from '../../api/v2TracksideApScope'
 import { getActiveSite } from '../../api/siteStorage'
 import type { NcDataTableContextMenuItem } from '../../components/table/NcDataTableContextMenu'
 import {
@@ -225,6 +225,9 @@ const nativeError = ref('')
 const nativeDraft = reactive({ apName: '', station: '' })
 const nativeApplied = ref({ apName: '', station: '' })
 const nativeCursors = ref<(number | string | undefined)[]>([undefined])
+const nativeSummary = ref<TracksideApInventorySummary>()
+const nativeSummaryError = ref(false)
+let nativeSummaryController: AbortController | undefined
 const nativeStationOptions = ref<string[]>([])
 const nativeStationsIncomplete = ref(false)
 let nativeRowsController: AbortController | undefined
@@ -368,6 +371,7 @@ function refreshNativeAfterMenu(): void {
   // Existing native menus own credentials, collection and export. Returning
   // focus re-reads durable evidence rather than inferring task success.
   void loadNativeRows(nativeCursors.value)
+  if (nativeCursors.value.length > 1) void loadNativeSummary()
   if (nativeDetailVisible.value) void readNativeDetail(nativeOpticalAddress.value)
 }
 
@@ -376,6 +380,10 @@ function invalidateNative(clearFilters = false): void {
   nativeRevision += 1
   nativeRowsController?.abort()
   nativeStationsController?.abort()
+  nativeSummaryController?.abort()
+  nativeSummaryController = undefined
+  nativeSummary.value = undefined
+  nativeSummaryError.value = false
   nativeRowsController = nativeStationsController = undefined
   nativePage.value = undefined
   nativeLoading.value = false
@@ -389,10 +397,27 @@ function invalidateNative(clearFilters = false): void {
     nativeStationsIncomplete.value = false
   }
 }
+async function loadNativeSummary(): Promise<void> {
+  const scope = nativeScope.value
+  const key = nativeScopeKey.value
+  if (!scope || !pageActive.value) return
+  nativeSummaryController?.abort()
+  const current = nativeSummaryController = new AbortController()
+  nativeSummary.value = undefined
+  nativeSummaryError.value = false
+  try {
+    const result = await getTracksideApInventorySummary(scope, { ...nativeApplied.value, signal: current.signal })
+    if (current.signal.aborted || nativeSummaryController !== current || key !== nativeScopeKey.value) return
+    nativeSummary.value = result
+  } catch {
+    if (!current.signal.aborted && nativeSummaryController === current && key === nativeScopeKey.value) nativeSummaryError.value = true
+  } finally { if (nativeSummaryController === current) nativeSummaryController = undefined }
+}
 async function loadNativeRows(cursors: (number | string | undefined)[] = [undefined]): Promise<void> {
   const scope = nativeScope.value
   const key = nativeScopeKey.value
   if (!scope || !pageActive.value) return
+  if (cursors.length === 1) void loadNativeSummary()
   nativeRowsController?.abort()
   const current = nativeRowsController = new AbortController()
   nativePage.value = undefined
@@ -1712,6 +1737,15 @@ onBeforeUnmount(() => {
     <section class="scope-summary">
       <span>包含已登记 FIT-AP 及已验证事实，不要求区间规划。</span>
       <span>使用应用菜单「轨旁 AP」「交换机」进行已批准的单任务采集，Excel 导出使用「文件」菜单。返回后读取实际发布的数据；全站批量更新、工程编辑、在线统计和 WPS 同步仍不可用。</span>
+    </section>
+    <section class="kpi-strip" data-testid="native-trackside-inventory-summary">
+      <div class="kpi-primary">
+        <span class="kpi-item"><small>筛选资源总数</small><strong>{{ nativeSummary?.inventory_count ?? '—' }}</strong></span>
+        <span class="kpi-item"><small>已登记区间</small><strong>{{ nativeSummary?.planned_count ?? '—' }}</strong></span>
+        <span class="kpi-item"><small>已归属站点</small><strong>{{ nativeSummary?.assigned_station_count ?? '—' }}</strong></span>
+        <span class="kpi-item"><small>有 AC 关联</small><strong>{{ nativeSummary?.linked_ac_count ?? '—' }}</strong></span>
+      </div>
+      <small v-if="nativeSummaryError">资源统计暂不可读</small><small v-else>基础资料统计，不代表在线率</small>
     </section>
     <el-alert v-if="!nativeScope" title="当前局点尚未就绪，暂不能查询轨旁 AP。" type="warning" :closable="false" show-icon />
     <el-alert v-else-if="nativeError" :title="nativeError" type="error" :closable="false" show-icon />

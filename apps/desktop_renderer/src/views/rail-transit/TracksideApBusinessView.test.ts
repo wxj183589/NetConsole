@@ -43,7 +43,7 @@ const api = vi.hoisted(() => ({
   updateTracksideWpsTarget: vi.fn(),
   tracksideApBusinessDownloadRequest: vi.fn(),
 }))
-const nativeApi = vi.hoisted(() => ({ getTracksideApBusinessPage: vi.fn(), listIntegerCatalogOrganizations: vi.fn(), getIntegerCatalogDevice: vi.fn(), getFitApOpticalPage: vi.fn() }))
+const nativeApi = vi.hoisted(() => ({ getTracksideApBusinessPage: vi.fn(), getTracksideApInventorySummary: vi.fn(), listIntegerCatalogOrganizations: vi.fn(), getIntegerCatalogDevice: vi.fn(), getFitApOpticalPage: vi.fn() }))
 const taskApi = vi.hoisted(() => ({
   acknowledgeAllTaskAlerts: vi.fn(),
   acknowledgeTask: vi.fn(),
@@ -84,7 +84,7 @@ const consoleMocks = vi.hoisted(() => ({
 }))
 
 vi.mock('../../api/tracksideApBusiness', () => api)
-vi.mock('../../api/v2TracksideAp', () => ({ getTracksideApBusinessPage: nativeApi.getTracksideApBusinessPage }))
+vi.mock('../../api/v2TracksideAp', () => ({ getTracksideApBusinessPage: nativeApi.getTracksideApBusinessPage, getTracksideApInventorySummary: nativeApi.getTracksideApInventorySummary }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: nativeApi.getFitApOpticalPage }))
 vi.mock('../../api/v2IntegerCatalog', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../api/v2IntegerCatalog')>(),
@@ -606,6 +606,10 @@ describe('TracksideApBusinessView mounted behavior', () => {
     platformMocks.hostType = 'browser'
     platformMocks.runtimeBinding = undefined
     nativeApi.getTracksideApBusinessPage.mockReset()
+    nativeApi.getTracksideApInventorySummary.mockReset()
+    nativeApi.getTracksideApInventorySummary.mockImplementation(async (scope: { siteId: string; launchId: string }) => ({
+      site_id: scope.siteId, launch_id: scope.launchId, inventory_count: 2, planned_count: 1, assigned_station_count: 1, linked_ac_count: 0,
+    }))
     nativeApi.listIntegerCatalogOrganizations.mockReset()
     nativeApi.getIntegerCatalogDevice.mockReset()
     nativeApi.getFitApOpticalPage.mockReset()
@@ -681,12 +685,15 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(columns.find((column) => column.key === 'switch_rx_power')?.displayValue(row)).toBe('未知')
     expect(wrapper.text()).toContain('不要求区间规划')
     expect(wrapper.text()).toContain('不是 AP 离线数量')
+    expect(wrapper.get('[data-testid="native-trackside-inventory-summary"]').text()).toContain('筛选资源总数2')
+    expect(wrapper.text()).toContain('基础资料统计，不代表在线率')
     expect(wrapper.text()).not.toContain(String(row.fit_ap_id))
     await wrapper.get('input[placeholder="AP 名称（全局）"]').setValue('unplanned')
     await wrapper.get('select').setValue('TEST station')
     await buttons(wrapper, '查询')[0].trigger('click')
     await flushPromises()
     expect(nativeApi.getTracksideApBusinessPage.mock.calls[1][1]).toMatchObject({ apName: 'unplanned', station: 'TEST station' })
+    expect(nativeApi.getTracksideApInventorySummary.mock.calls[1][1]).toMatchObject({ apName: 'unplanned', station: 'TEST station' })
     await buttons(wrapper, '下一页')[0].trigger('click')
     const late = nativeApi.getTracksideApBusinessPage.mock.calls[2][1]
     expect(late.after).toBe(row.fit_ap_id)
