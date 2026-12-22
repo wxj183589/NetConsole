@@ -10,7 +10,7 @@ import type { IntegerWireId } from '../../api/v2IntegerCatalog'
 const props = defineProps<{
   siteId: IntegerWireId
   launchId: string
-  operation: Extract<V2CollectionHistoryOperation, 'FIT_AP_OPTICAL' | 'SWITCH_LLDP'>
+  operation: Extract<V2CollectionHistoryOperation, 'FIT_AP_OPTICAL' | 'SWITCH_LLDP' | 'AC_FIT_AP_RESOURCES' | 'SWITCH_PORT_INVENTORY'>
   deviceId: IntegerWireId
   addressId: IntegerWireId
 }>()

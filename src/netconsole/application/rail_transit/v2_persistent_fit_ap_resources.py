@@ -1,0 +1,136 @@
+"""Bounded H3C AC resource capture for the V2 integer resource snapshot."""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+from hashlib import sha256
+import json
+import re
+from threading import Event
+from time import time_ns
+from typing import Protocol
+
+from netconsole.core.runtime_environment import runtime_mode
+from netconsole.core.runtime_mode import RuntimeMode
+from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample, decide_pressure
+from netconsole.core.v2_integer_identity import require_id
+from netconsole.services.h3c_ac_collect_service import (
+    FIT_AP_RESOURCE_COMMANDS, parse_ac_resource_outputs,
+)
+
+_MAX_RAW_BYTES = 4 * 1024 * 1024
+_COMMAND_REJECTION = re.compile(
+    r"(?im)^[ \t]*(?:%[ \t]*(?:unrecognized command|incomplete command|ambiguous command|"
+    r"wrong parameter|too many parameters|permission denied|invalid input)\b|error:[ \t]+)"
+)
+
+
+class H3cAcResourceSession(Protocol):
+    host: str
+
+    def send_command_timing(
+        self, command_string: str, *, read_timeout: float, last_read: float,
+        strip_prompt: bool, strip_command: bool,
+    ) -> str: ...
+
+
+@dataclass(frozen=True, slots=True)
+class IntegerAcResourceCapture:
+    site_id: int
+    source_id: int
+    generation_id: int
+    ac_id: int
+    address_id: int
+    role: str
+    approved_address: str
+
+    def __post_init__(self) -> None:
+        for value in (self.site_id, self.source_id, self.generation_id, self.ac_id, self.address_id):
+            require_id(value)
+        if type(self.role) is not str or self.role not in {"PRIMARY", "BACKUP"}:
+            raise ValueError("AC resource capture requires an explicit address role")
+        if type(self.approved_address) is not str or not self.approved_address or "%" in self.approved_address:
+            raise ValueError("AC resource capture requires one approved endpoint")
+
+
+@dataclass(frozen=True, slots=True)
+class AcResourceCaptureProjection:
+    capture: IntegerAcResourceCapture
+    observed_at_ns: int
+    raw_payload: bytes
+    raw_sha256: str
+    resources: tuple[dict[str, object], ...]
+
+
+def _raw_payload(outputs: dict[str, str]) -> bytes:
+    try:
+        encoded = json.dumps(
+            {command: outputs[command] for command in FIT_AP_RESOURCE_COMMANDS},
+            ensure_ascii=False, sort_keys=True, separators=(",", ":"),
+        ).encode("utf-8")
+    except (KeyError, TypeError, ValueError):
+        raise ValueError("AC resource Raw envelope is invalid") from None
+    if not 1 <= len(encoded) <= _MAX_RAW_BYTES:
+        raise ValueError("AC resource Raw envelope exceeds its bounded size")
+    return encoded
+
+
+def _resource_rows(outputs: dict[str, str], ac_id: int, observed_at_ns: int) -> tuple[dict[str, object], ...]:
+    if any(type(outputs.get(command)) is not str or not outputs[command] for command in FIT_AP_RESOURCE_COMMANDS):
+        raise ValueError("AC resource capture did not return every required command")
+    if any(_COMMAND_REJECTION.search(outputs[command]) for command in FIT_AP_RESOURCE_COMMANDS):
+        raise ValueError("AC resource capture contains a command rejection")
+    _summary, rows = parse_ac_resource_outputs(
+        outputs, str(ac_id), f"v2-{observed_at_ns}", "",
+        collected_at=str(observed_at_ns),
+    )
+    normalized: list[dict[str, object]] = []
+    for row in rows:
+        item = {
+            key: value for key, value in row.items()
+            if key not in {"ac_device_uuid", "collect_run_uuid", "raw_log_path"} and value is not None
+        }
+        try:
+            json.dumps(item, ensure_ascii=False, allow_nan=False)
+        except (TypeError, ValueError):
+            raise ValueError("AC resource parser returned a non-JSON value") from None
+        normalized.append(item)
+    normalized.sort(key=lambda item: (
+        str(item.get("ap_mac") or "").casefold(), str(item.get("serial_number") or "").casefold(),
+        str(item.get("ap_name") or "").casefold(),
+    ))
+    return tuple(normalized)
+
+
+def capture_native_ac_fit_ap_resources(
+    capture: IntegerAcResourceCapture, *, session: H3cAcResourceSession,
+    budget: ResourceBudget, sample, stop: Event,
+) -> AcResourceCaptureProjection:
+    """Collect the full AC resource command set without opening or closing Host I/O."""
+    if (
+        runtime_mode() is not RuntimeMode.DESKTOP
+        or type(capture) is not IntegerAcResourceCapture
+        or getattr(session, "host", None) != capture.approved_address
+        or not callable(getattr(session, "send_command_timing", None))
+    ):
+        raise PermissionError("AC resource capture requires an approved Desktop H3C session")
+    if type(budget) is not ResourceBudget or type(stop) is not Event or not callable(sample):
+        raise ValueError("AC resource capture requires typed resource evidence and stop signal")
+    if stop.is_set() or not decide_pressure(sample(), budget).may_start_capture:
+        raise InterruptedError("AC resource capture is cancelled or held by resource budget")
+    outputs: dict[str, str] = {}
+    for command in FIT_AP_RESOURCE_COMMANDS:
+        if stop.is_set():
+            raise InterruptedError("AC resource capture cancelled")
+        output = session.send_command_timing(
+            command, read_timeout=30, last_read=2, strip_prompt=False, strip_command=False,
+        )
+        if type(output) is not str or not 1 <= len(output.encode("utf-8")) <= _MAX_RAW_BYTES:
+            raise ValueError("AC resource response is not bounded decoded text")
+        outputs[command] = output
+    observed_at_ns = require_id(time_ns())
+    payload = _raw_payload(outputs)
+    rows = _resource_rows(outputs, capture.ac_id, observed_at_ns)
+    if stop.is_set():
+        raise InterruptedError("AC resource capture cancelled after read")
+    return AcResourceCaptureProjection(capture, observed_at_ns, payload, sha256(payload).hexdigest(), rows)

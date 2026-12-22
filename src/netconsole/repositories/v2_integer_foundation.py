@@ -75,7 +75,7 @@ _FORMAL_QUICK_PING_SCHEMA = {
 _COLLECTION_ADMISSION_DDL = """CREATE TABLE collection_admissions (
     task_id INTEGER PRIMARY KEY REFERENCES tasks(task_id),
     session_id INTEGER NOT NULL UNIQUE REFERENCES sessions(session_id),
-    operation TEXT NOT NULL CHECK(operation IN ('FIT_AP_OPTICAL','SWITCH_LLDP','AC_MESH_LINK','MR_MESH_LINK','HEARTBEAT','SYSLOG')),
+    operation TEXT NOT NULL CHECK(operation IN ('FIT_AP_OPTICAL','SWITCH_LLDP','AC_MESH_LINK','MR_MESH_LINK','HEARTBEAT','SYSLOG','AC_FIT_AP_RESOURCES','SWITCH_PORT_INVENTORY')),
     source_id INTEGER CHECK(source_id IS NULL OR source_id > 0),
     generation_id INTEGER CHECK(generation_id IS NULL OR generation_id > 0),
     device_id INTEGER CHECK(device_id IS NULL OR device_id > 0),
@@ -99,7 +99,7 @@ _COLLECTION_HISTORY_INDEX_DDL = """CREATE TABLE collection_history_index (
     task_id INTEGER PRIMARY KEY CHECK(task_id > 0),
     session_id INTEGER NOT NULL UNIQUE CHECK(session_id > 0),
     site_id INTEGER NOT NULL CHECK(site_id > 0),
-    operation TEXT NOT NULL CHECK(operation IN ('FIT_AP_OPTICAL','SWITCH_LLDP','AC_MESH_LINK','MR_MESH_LINK','HEARTBEAT','SYSLOG')),
+    operation TEXT NOT NULL CHECK(operation IN ('FIT_AP_OPTICAL','SWITCH_LLDP','AC_MESH_LINK','MR_MESH_LINK','HEARTBEAT','SYSLOG','AC_FIT_AP_RESOURCES','SWITCH_PORT_INVENTORY')),
     source_id INTEGER CHECK(source_id IS NULL OR source_id > 0),
     generation_id INTEGER CHECK(generation_id IS NULL OR generation_id > 0),
     device_id INTEGER CHECK(device_id IS NULL OR device_id > 0),
@@ -263,6 +263,34 @@ _FIT_AP_OPTICAL_DDL = """CREATE TABLE fit_ap_optical_current (
     evidence TEXT NOT NULL CHECK(length(evidence) = 64),
     CHECK(rx_dbm IS NOT NULL OR tx_dbm IS NOT NULL),
     UNIQUE(fit_ap_id,address_id,interface)
+) STRICT"""
+
+
+_FIT_AP_RESOURCE_CURRENT_DDL = """CREATE TABLE fit_ap_resource_current (
+    observation_id INTEGER PRIMARY KEY CHECK(observation_id > 0),
+    ac_id INTEGER NOT NULL CHECK(ac_id > 0),
+    address_id INTEGER NOT NULL CHECK(address_id > 0),
+    source_id INTEGER NOT NULL CHECK(source_id > 0),
+    generation_id INTEGER NOT NULL CHECK(generation_id > 0),
+    observed_at_ns INTEGER NOT NULL CHECK(observed_at_ns > 0),
+    evidence TEXT NOT NULL CHECK(length(evidence) = 64),
+    resources_json TEXT NOT NULL CHECK(length(resources_json) BETWEEN 2 AND 4194304),
+    UNIQUE(ac_id,address_id)
+) STRICT"""
+
+
+_FIT_AP_RESOURCE_FACTS_DDL = """CREATE TABLE fit_ap_resource_facts (
+    observation_id INTEGER PRIMARY KEY CHECK(observation_id > 0),
+    task_id INTEGER NOT NULL UNIQUE CHECK(task_id > 0),
+    session_id INTEGER NOT NULL UNIQUE CHECK(session_id > 0),
+    site_id INTEGER NOT NULL CHECK(site_id > 0),
+    ac_id INTEGER NOT NULL CHECK(ac_id > 0),
+    address_id INTEGER NOT NULL CHECK(address_id > 0),
+    source_id INTEGER NOT NULL CHECK(source_id > 0),
+    generation_id INTEGER NOT NULL CHECK(generation_id > 0),
+    observed_at_ns INTEGER NOT NULL CHECK(observed_at_ns > 0),
+    evidence TEXT NOT NULL CHECK(length(evidence) = 64),
+    resources_json TEXT NOT NULL CHECK(length(resources_json) BETWEEN 2 AND 4194304)
 ) STRICT"""
 
 
@@ -510,6 +538,7 @@ _ADDRESS_CORRECTION_TABLES = {
     "dynamic": {
         "device_state": "SELECT 1 FROM device_state LIMIT 1",
         "fit_ap_optical_current": "SELECT 1 FROM fit_ap_optical_current LIMIT 1",
+        "fit_ap_resource_current": "SELECT 1 FROM fit_ap_resource_current LIMIT 1",
         "switch_lldp_current": "SELECT 1 FROM switch_lldp_current LIMIT 1",
         "sqlite_sequence": "SELECT 1 FROM sqlite_sequence LIMIT 1",
     },
@@ -526,14 +555,15 @@ _ADDRESS_CORRECTION_TABLES = {
         "quick_ping_facts": "SELECT 1 FROM quick_ping_facts LIMIT 1",
         "heartbeat_facts": "SELECT 1 FROM heartbeat_facts LIMIT 1",
         "syslog_facts": "SELECT 1 FROM syslog_facts LIMIT 1",
+        "fit_ap_resource_facts": "SELECT 1 FROM fit_ap_resource_facts LIMIT 1",
         "ac_mesh_link_observations": "SELECT 1 FROM ac_mesh_link_observations LIMIT 1",
         "sqlite_sequence": "SELECT 1 FROM sqlite_sequence LIMIT 1",
     },
 }
 _ADDRESS_CORRECTION_REQUIRED = {
-    "dynamic": {"device_state", "fit_ap_optical_current", "switch_lldp_current"},
+    "dynamic": {"device_state", "fit_ap_optical_current", "fit_ap_resource_current", "switch_lldp_current"},
     "tasks": {"tasks", "sessions", "sqlite_sequence"},
-    "history": {"device_events", "quick_ping_test_samples_v1", "sqlite_sequence"},
+    "history": {"device_events", "quick_ping_test_samples_v1", "fit_ap_resource_facts", "sqlite_sequence"},
 }
 _ADDRESS_CORRECTION_BLOCKED = (
     "management address correction requires a site with no collection evidence or prior collection binding; "
@@ -1241,6 +1271,7 @@ def _build_integer_site(
             connection.execute("INSERT INTO site_meta VALUES (?, ?, ?)", (site_id, domain, _SCHEMA_VERSION))
             if domain == "dynamic":
                 connection.execute(_FIT_AP_OPTICAL_DDL)
+                connection.execute(_FIT_AP_RESOURCE_CURRENT_DDL)
                 connection.execute(_SWITCH_LLDP_CURRENT_DDL)
             if include_formal_quick_ping and domain in _FORMAL_QUICK_PING_SCHEMA:
                 connection.execute(_FORMAL_QUICK_PING_SCHEMA[domain][1])
@@ -1251,6 +1282,8 @@ def _build_integer_site(
                     connection.execute(ddl)
             if include_formal_mr_mesh and domain == "history":
                 connection.execute(_MR_MESH_LINK_DDL)
+            if domain == "history":
+                connection.execute(_FIT_AP_RESOURCE_FACTS_DDL)
             if include_formal_ac_mesh and domain == "history":
                 connection.execute(_AC_MESH_LINK_DDL)
             if include_formal_heartbeat and domain == "history":

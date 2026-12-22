@@ -19,7 +19,10 @@ from netconsole.repositories.v2_integer_foundation import (
 )
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_live_journals
 
-_OPERATIONS = frozenset({"FIT_AP_OPTICAL", "SWITCH_LLDP", "AC_MESH_LINK", "MR_MESH_LINK", "HEARTBEAT", "SYSLOG"})
+_OPERATIONS = frozenset({
+    "FIT_AP_OPTICAL", "SWITCH_LLDP", "AC_MESH_LINK", "MR_MESH_LINK", "HEARTBEAT", "SYSLOG",
+    "AC_FIT_AP_RESOURCES", "SWITCH_PORT_INVENTORY",
+})
 _ROLES = frozenset({"PRIMARY", "BACKUP"})
 _HEX32 = re.compile(r"[0-9a-f]{32}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
@@ -427,6 +430,8 @@ def read_collection_raw(site: _ReadOnlySite, task_id: int) -> tuple[CollectionHi
         "FIT_AP_OPTICAL": "fit-ap-optical", "SWITCH_LLDP": "switch-lldp",
         "AC_MESH_LINK": "ac-mesh-link-v9", "MR_MESH_LINK": "mr-mesh-link-command",
         "HEARTBEAT": "heartbeat-timed-output",
+        "AC_FIT_AP_RESOURCES": "ac-fit-ap-resources",
+        "SWITCH_PORT_INVENTORY": "switch-port-inventory",
     }[item.operation]
     if not isinstance(metadata, dict) or metadata.get("kind") != expected_kind or metadata.get("raw_sha256") != sha256(payload).hexdigest():
         raise ValueError("collection History Raw payload differs from its receipt")

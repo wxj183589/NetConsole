@@ -49,15 +49,17 @@ def _upgrade_collection_table(db: sqlite3.Connection, name: str, ddl: str) -> bo
         ) STRICT""",)
     else:
         candidates = []
-        for operations in (
+        operation_clauses = (
+            "('FIT_AP_OPTICAL','SWITCH_LLDP','AC_MESH_LINK','MR_MESH_LINK','HEARTBEAT','SYSLOG','AC_FIT_AP_RESOURCES','SWITCH_PORT_INVENTORY')",
+            "('FIT_AP_OPTICAL','SWITCH_LLDP','AC_MESH_LINK','MR_MESH_LINK','HEARTBEAT','SYSLOG')",
             "('FIT_AP_OPTICAL','SWITCH_LLDP','AC_MESH_LINK','MR_MESH_LINK','HEARTBEAT')",
             "('FIT_AP_OPTICAL','SWITCH_LLDP','AC_MESH_LINK','MR_MESH_LINK')",
             "('FIT_AP_OPTICAL','SWITCH_LLDP')",
-        ):
-            item = ddl.replace(
-                "('FIT_AP_OPTICAL','SWITCH_LLDP','AC_MESH_LINK','MR_MESH_LINK','HEARTBEAT','SYSLOG')",
-                operations,
-            )
+        )
+        for operations in operation_clauses:
+            item = ddl.replace(operation_clauses[0], operations)
+            if item == ddl and operations != operation_clauses[0]:
+                continue
             for field in ("source_id", "generation_id", "device_id", "address_id"):
                 item = item.replace(
                     f"{field} INTEGER CHECK({field} IS NULL OR {field} > 0)",
@@ -171,6 +173,7 @@ def migrate(root: Path, site_ids: tuple[int, ...], backup_root: Path) -> list[tu
         created.extend(_mutate(
             site / "dynamic.sqlite3", site_id, "dynamic",
             (("fit_ap_optical_current", foundation._FIT_AP_OPTICAL_DDL),
+             ("fit_ap_resource_current", foundation._FIT_AP_RESOURCE_CURRENT_DDL),
              ("switch_lldp_current", foundation._SWITCH_LLDP_CURRENT_DDL)),
         ))
         created.extend(_mutate(
@@ -181,6 +184,7 @@ def migrate(root: Path, site_ids: tuple[int, ...], backup_root: Path) -> list[tu
         created.extend(_mutate(
             site / "history.sqlite3", site_id, "history",
             (("collection_history_index", foundation._COLLECTION_HISTORY_INDEX_DDL),
+             ("fit_ap_resource_facts", foundation._FIT_AP_RESOURCE_FACTS_DDL),
              ("ac_mesh_link_observations", foundation._AC_MESH_LINK_DDL),
              ("mr_mesh_link_observations", foundation._MR_MESH_LINK_DDL)),
             (("collection_history_target_time", "collection_history_index", foundation._COLLECTION_HISTORY_LOOKUP_DDL),),

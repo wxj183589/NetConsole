@@ -15,6 +15,7 @@ from netconsole.backend.v2_product_quick_ping_approval import (
 )
 from netconsole.backend.v2_product_quick_ping_completion import persist_product_quick_ping_completion
 from netconsole.backend.v2_product_fit_ap_optical_approval import ProductFitApOpticalOwner
+from netconsole.backend.v2_product_ac_resources_approval import ProductAcResourceOwner
 from netconsole.backend.v2_product_switch_lldp_approval import ProductSwitchLldpOwner
 from netconsole.backend.v2_product_heartbeat_approval import bind_product_heartbeat_factory
 from netconsole.backend.v2_product_heartbeat_history_approval import bind_product_heartbeat_history
@@ -27,6 +28,7 @@ from netconsole.backend.v2_product_syslog_evidence import (
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApCredentialProvider
 from netconsole.application.rail_transit.v2_persistent_fit_ap import H3cOpticalSession
+from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import H3cAcResourceSession
 from netconsole.application.rail_transit.v2_switch_host_session import H3cSwitchSession, HostSwitchCredentialProvider
 from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatalogEnrollment, TrustedV2CatalogEnrollment
 from netconsole.backend.v2_persistent_catalog_writer import PersistentCatalogWriteOwner
@@ -136,6 +138,9 @@ class ProductCollectorApprovalProvider:
         switch_lldp_credential_provider: HostSwitchCredentialProvider | None = None,
         switch_lldp_budget: ResourceBudget | None = None,
         switch_lldp_sample: Callable[[], ResourceSample] | None = None,
+        ac_resource_session: H3cAcResourceSession | None = None,
+        ac_resource_budget: ResourceBudget | None = None,
+        ac_resource_sample: Callable[[], ResourceSample] | None = None,
         catalog_write_owner_factory: CatalogWriteOwnerFactory | None = None,
     ) -> None:
         if catalog_write_owner_factory is not None and not callable(catalog_write_owner_factory):
@@ -173,6 +178,14 @@ class ProductCollectorApprovalProvider:
         self._switch = (
             switch_lldp_session, switch_lldp_credential_provider, switch_lldp_budget, switch_lldp_sample,
         )
+        if ac_resource_session is not None and not callable(getattr(ac_resource_session, "send_command_timing", None)):
+            raise TypeError("product AC resources requires a Host session")
+        supplied = ac_resource_session is not None
+        if supplied and (type(ac_resource_budget) is not ResourceBudget or not callable(ac_resource_sample)):
+            raise TypeError("product AC resources requires Host resource evidence")
+        if not supplied and (ac_resource_budget is not None or ac_resource_sample is not None):
+            raise TypeError("product AC resource evidence alone confers no session")
+        self._ac_resources = (ac_resource_session, ac_resource_budget, ac_resource_sample)
 
     def bind(
         self, selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, launch_id: str, *,
@@ -222,6 +235,15 @@ class ProductCollectorApprovalProvider:
             except (OSError, ValueError, TypeError, RuntimeError):
                 # Missing/revoked switch grant leaves Catalog read-only.
                 pass
+        ac_resources = None
+        session, budget, sample = self._ac_resources
+        if allow_launch_bound and session is not None:
+            try:
+                ac_resources = ProductAcResourceOwner(
+                    selection, receipt, launch_id, session=session, budget=budget, sample=sample,
+                )
+            except (OSError, ValueError, TypeError, RuntimeError):
+                pass
         prior_history = None
         try:
             with _hold_product_quick_ping_history_approval(selection, receipt, launch_id) as approved_history:
@@ -252,12 +274,16 @@ class ProductCollectorApprovalProvider:
                 live_catalog = switch.live_static_enrollment
             if switch is not None and switch.live_static_enrollment != live_catalog:
                 switch = None
+            if live_catalog is None and ac_resources is not None:
+                live_catalog = ac_resources.live_static_enrollment
+            if ac_resources is not None and ac_resources.live_static_enrollment != live_catalog:
+                ac_resources = None
             if syslog_live is not None and syslog_live != live_catalog:
                 syslog = None
                 syslog_factory = None
             if (
                 prior_history is None and syslog_history is None and heartbeat is None and heartbeat_history is None
-                and optical is None and switch is None and history_index is None
+                and optical is None and switch is None and ac_resources is None and history_index is None
             ):
                 return (CatalogHostApproval(catalog_write_owner=write_owner) if write_owner is not None else syslog), live_catalog
             return CatalogHostApproval(
@@ -269,6 +295,7 @@ class ProductCollectorApprovalProvider:
                 history_index_reader=history_index,
                 fit_ap_optical_owner=optical,
                 switch_lldp_owner=switch,
+                ac_resource_owner=ac_resources,
                 catalog_write_owner=write_owner,
             ), live_catalog
 
@@ -300,6 +327,8 @@ class ProductCollectorApprovalProvider:
             optical = None
         if switch is not None and switch.live_static_enrollment != live_catalog:
             switch = None
+        if ac_resources is not None and ac_resources.live_static_enrollment != live_catalog:
+            ac_resources = None
         return CatalogHostApproval(
             quick_ping_application_factory=quick_ping_factory,
             syslog_application_factory=syslog_factory,
@@ -311,5 +340,6 @@ class ProductCollectorApprovalProvider:
             history_index_reader=history_index,
             fit_ap_optical_owner=optical,
             switch_lldp_owner=switch,
+            ac_resource_owner=ac_resources,
             catalog_write_owner=write_owner,
         ), live_catalog

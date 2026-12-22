@@ -1,0 +1,200 @@
+"""Raw-first publication for one independently approved AC resource capture."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from contextlib import ExitStack, closing
+from dataclasses import asdict, dataclass
+from hashlib import sha256
+import json
+import re
+from threading import Event
+from time import time_ns
+
+from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
+    ApprovedV2CollectorReservation, _reserve_persistent_v2_collector,
+)
+from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import (
+    AcResourceCaptureProjection, H3cAcResourceSession, IntegerAcResourceCapture,
+    capture_native_ac_fit_ap_resources,
+)
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object, _publish_approved_empty_pair
+from netconsole.core.runtime_environment import runtime_mode
+from netconsole.core.runtime_mode import RuntimeMode
+from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+from netconsole.core.v2_integer_identity import require_id
+from netconsole.repositories.v2_persistent_catalog import _no_live_journals
+from netconsole.repositories.v2_persistent_fit_ap_resources import publish_fit_ap_resource_snapshot
+from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
+
+_RAW_LIMIT = 4 * 1024 * 1024
+_RECEIPT_LIMIT = 4096
+_HEX32 = re.compile(r"[0-9a-f]{32}")
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovedAcResourceSlot:
+    reservation: ApprovedV2CollectorReservation
+    capture: IntegerAcResourceCapture
+    session_id: int
+    dynamic_file_id: str
+    raw_directory_id: str
+    raw_file_id: str
+    receipt_file_id: str
+    static_file_id: str
+
+    def __post_init__(self) -> None:
+        require_id(self.session_id)
+        ids = (
+            self.dynamic_file_id, self.raw_directory_id, self.raw_file_id,
+            self.receipt_file_id, self.static_file_id,
+        )
+        if (
+            type(self.reservation) is not ApprovedV2CollectorReservation
+            or type(self.capture) is not IntegerAcResourceCapture
+            or self.capture.site_id != self.reservation.enrollment.site_id
+            or any(type(value) is not str or _HEX32.fullmatch(value) is None for value in ids)
+            or len(set(ids)) != len(ids) or self.reservation.guard_file_id in ids
+        ):
+            raise ValueError("AC resource capture requires exact independent native files")
+
+
+@dataclass(frozen=True, slots=True)
+class ApprovedAcResourceProjection(ApprovedAcResourceSlot):
+    observed_at_ns: int
+    raw_sha256: str
+    receipt_sha256: str
+    raw_payload: bytes
+    resources: tuple[dict[str, object], ...]
+
+    def __post_init__(self) -> None:
+        ApprovedAcResourceSlot.__post_init__(self)
+        require_id(self.observed_at_ns)
+        if (
+            type(self.raw_payload) is not bytes or not 1 <= len(self.raw_payload) <= _RAW_LIMIT
+            or type(self.raw_sha256) is not str or not re.fullmatch(r"[0-9a-f]{64}", self.raw_sha256)
+            or sha256(self.raw_payload).hexdigest() != self.raw_sha256
+            or type(self.receipt_sha256) is not str or not re.fullmatch(r"[0-9a-f]{64}", self.receipt_sha256)
+            or type(self.resources) is not tuple
+        ):
+            raise ValueError("AC resource capture projection is invalid")
+
+
+def _pin_ac_resource_folder(root, site, slot, held):
+    layer = site.directory / "raw"
+    domain = layer / "ac_fit_ap_resources"
+    folder = domain / f"session-{slot.session_id}"
+    _pin_raw_object(root, layer, held, directory=True)
+    _pin_raw_object(root, domain, held, directory=True)
+    _, folder_id = _pin_raw_object(root, folder, held, directory=True)
+    if folder_id != slot.raw_directory_id:
+        raise ValueError("AC resource Raw directory differs from approval")
+    return folder
+
+
+def _read_current_address(site, capture: IntegerAcResourceCapture) -> str:
+    with closing(site._open("static")) as static:
+        row = static.execute(
+            """SELECT a.address FROM management_addresses AS a
+               JOIN devices AS d USING(device_id)
+               WHERE a.address_id=? AND a.device_id=? AND d.kind='ac' AND d.retired=0""",
+            (capture.address_id, capture.ac_id),
+        ).fetchone()
+    if row is None or type(row[0]) is not str:
+        raise LookupError("AC resource target is not enrolled")
+    return row[0]
+
+
+def _receipt(capture: IntegerAcResourceCapture, session_id: int, payload: bytes, observed_at_ns: int) -> bytes:
+    return json.dumps({
+        "kind": "ac-fit-ap-resources", "schema": 1, "capture": asdict(capture),
+        "session_id": require_id(session_id), "observed_at_ns": require_id(observed_at_ns),
+        "size": len(payload), "raw_sha256": sha256(payload).hexdigest(),
+    }, sort_keys=True, separators=(",", ":")).encode("ascii")
+
+
+def capture_approved_ac_resources(
+    slot: ApprovedAcResourceSlot, *, session: H3cAcResourceSession,
+    budget: ResourceBudget, sample: Callable[[], ResourceSample], stop: Event,
+) -> ApprovedAcResourceProjection:
+    """Capture exactly the approved AC endpoint and persist Raw before Facts."""
+    if runtime_mode() is not RuntimeMode.DESKTOP or type(slot) is not ApprovedAcResourceSlot:
+        raise PermissionError("AC resource capture requires independent Desktop approval")
+    if type(budget) is not ResourceBudget or not callable(sample) or type(stop) is not Event:
+        raise ValueError("AC resource capture requires typed resource evidence and stop signal")
+    enrollment = slot.reservation.enrollment
+    with (
+        _reserve_persistent_v2_collector(slot.reservation, approved_static_file_id=slot.static_file_id) as site,
+        pin_persistent_windows_root(enrollment.root) as root,
+        ExitStack() as held,
+    ):
+        address = _read_current_address(site, slot.capture)
+        if address != slot.capture.approved_address or (
+            root.volume_id, root.file_id
+        ) != (enrollment.approved_root_volume_id, enrollment.approved_root_file_id):
+            raise PermissionError("AC resource current Static target differs from approval")
+        folder = _pin_ac_resource_folder(root, site, slot, held)
+        _publish_approved_empty_pair(
+            root, folder, sequence=1, raw_file_id=slot.raw_file_id,
+            receipt_file_id=slot.receipt_file_id, payload=None, receipt=None,
+            payload_limit=_RAW_LIMIT, receipt_limit=_RECEIPT_LIMIT,
+        )
+        projection = capture_native_ac_fit_ap_resources(
+            slot.capture, session=session, budget=budget, sample=sample, stop=stop,
+        )
+        receipt = _receipt(slot.capture, slot.session_id, projection.raw_payload, projection.observed_at_ns)
+        _publish_approved_empty_pair(
+            root, folder, sequence=1, raw_file_id=slot.raw_file_id,
+            receipt_file_id=slot.receipt_file_id, payload=projection.raw_payload, receipt=receipt,
+            payload_limit=_RAW_LIMIT, receipt_limit=_RECEIPT_LIMIT,
+        )
+        return ApprovedAcResourceProjection(
+            slot.reservation, slot.capture, slot.session_id, slot.dynamic_file_id,
+            slot.raw_directory_id, slot.raw_file_id, slot.receipt_file_id, slot.static_file_id,
+            projection.observed_at_ns, projection.raw_sha256, sha256(receipt).hexdigest(),
+            projection.raw_payload, projection.resources,
+        )
+
+
+def publish_approved_ac_resources(projection: ApprovedAcResourceProjection, *, task_id: int) -> int:
+    """Verify the committed Raw pair and publish Current plus immutable Facts."""
+    if runtime_mode() is not RuntimeMode.DESKTOP or type(projection) is not ApprovedAcResourceProjection:
+        raise PermissionError("AC resource projection requires trusted Desktop approval")
+    enrollment = projection.reservation.enrollment
+    with (
+        _reserve_persistent_v2_collector(
+            projection.reservation, approved_static_file_id=projection.static_file_id,
+        ) as site,
+        pin_persistent_windows_root(enrollment.root) as root,
+        ExitStack() as held,
+    ):
+        if _read_current_address(site, projection.capture) != projection.capture.approved_address or (
+            root.volume_id, root.file_id
+        ) != (enrollment.approved_root_volume_id, enrollment.approved_root_file_id):
+            raise PermissionError("AC resource current Static target differs from approval")
+        folder = _pin_ac_resource_folder(root, site, projection, held)
+        raw, raw_id = _pin_raw_object(root, folder / "1.raw", held)
+        receipt_handle, receipt_id = _pin_raw_object(root, folder / "1.receipt", held)
+        if (raw_id, receipt_id) != (projection.raw_file_id, projection.receipt_file_id):
+            raise ValueError("AC resource Raw identities differ from approval")
+        payload = root.api.read_snapshot(raw, root.api.snapshot_length(raw, _RAW_LIMIT))
+        receipt = root.api.read_snapshot(receipt_handle, root.api.snapshot_length(receipt_handle, _RECEIPT_LIMIT))
+        if payload != projection.raw_payload or sha256(payload).hexdigest() != projection.raw_sha256:
+            raise ValueError("AC resource Raw payload differs from capture witness")
+        if sha256(receipt).hexdigest() != projection.receipt_sha256 or receipt != _receipt(
+            projection.capture, projection.session_id, payload, projection.observed_at_ns,
+        ):
+            raise ValueError("AC resource Raw receipt differs from capture witness")
+        dynamic = site.directory / "dynamic.sqlite3"
+        handle, identity = root.api.open_checked(dynamic, held, directory=False, read_control=True, pinned_index=True)
+        root.acl.check(handle, protected=False)
+        if f"{int(identity.volume):016x}" != root.volume_id or bytes(identity.file_id).hex() != projection.dynamic_file_id:
+            raise ValueError("AC resource Dynamic differs from approval")
+        _no_live_journals(dynamic)
+        return publish_fit_ap_resource_snapshot(
+            site, task_id=task_id, session_id=projection.session_id,
+            ac_id=projection.capture.ac_id, address_id=projection.capture.address_id,
+            source_id=projection.capture.source_id, generation_id=projection.capture.generation_id,
+            observed_at_ns=projection.observed_at_ns, evidence=projection.raw_sha256,
+            resources=list(projection.resources),
+        )

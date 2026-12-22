@@ -22,6 +22,7 @@ from netconsole.backend.v2_persistent_catalog import _install_catalog_device_rea
 from netconsole.backend.v2_product_copy_reader import copy_reader_binding, hold_approved_product_copy_reader
 from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
 from netconsole.backend.v2_persistent_fit_ap_optical import install_persistent_fit_ap_optical_route
+from netconsole.backend.v2_persistent_fit_ap_resources import install_persistent_fit_ap_resources_route
 from netconsole.backend.v2_persistent_history_index import _id, _wire_cursor, _wire_item as _wire_history_item
 from netconsole.backend.v2_persistent_quick_ping_history import (
     page_verified_quick_ping_history, parse_quick_ping_history_range,
@@ -111,6 +112,7 @@ def open_v2_stopped_copy_catalog(
             return {**binding, "site_profile": _wire_item(profile)}
 
         install_persistent_fit_ap_optical_route(app, site, launch_id)
+        install_persistent_fit_ap_resources_route(app, site, launch_id)
         install_persistent_switch_lldp_route(app, site, launch_id)
         install_persistent_trackside_ap_route(app, site, launch_id)
         # The copied site is for read/analysis only. Do not expose the

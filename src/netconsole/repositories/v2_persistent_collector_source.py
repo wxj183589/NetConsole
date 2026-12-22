@@ -42,13 +42,13 @@ class SourceDeviceReview:
 def _expected_tables(domain: str) -> set[str]:
     names = set(re.findall(r"CREATE TABLE ([a-z0-9_]+)", _STORES[domain])) | {"site_meta"}
     if domain == "dynamic":
-        names |= {"fit_ap_optical_current", "switch_lldp_current"}
+        names |= {"fit_ap_optical_current", "fit_ap_resource_current", "switch_lldp_current"}
     if domain in _FORMAL_QUICK_PING_SCHEMA:
         names.add(_FORMAL_QUICK_PING_SCHEMA[domain][0])
     if domain in _FORMAL_SYSLOG_SCHEMA:
         names |= {name for kind, name, _, _ in _FORMAL_SYSLOG_SCHEMA[domain] if kind == "table"}
     if domain == "history":
-        names.add("heartbeat_facts")
+        names |= {"heartbeat_facts", "fit_ap_resource_facts"}
     return names
 
 

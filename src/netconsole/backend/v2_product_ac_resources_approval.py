@@ -1,0 +1,235 @@
+"""Independent product owner for one AC FIT-AP resource snapshot."""
+
+from __future__ import annotations
+
+from collections.abc import Callable
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from hashlib import sha256
+import json
+from threading import Event, Lock
+from time import time_ns
+
+from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
+from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
+    ApprovedV2CollectorReservation, _reserve_persistent_v2_collector,
+)
+from netconsole.application.rail_transit.v2_persistent_ac_resources import (
+    ApprovedAcResourceSlot, H3cAcResourceSession, capture_approved_ac_resources,
+    publish_approved_ac_resources,
+)
+from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import IntegerAcResourceCapture
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import _create_file
+from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+from netconsole.core.v2_integer_identity import decode_id, encode_id
+from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatalogEnrollment, TrustedV2CatalogEnrollment
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    admit_collection_task, finish_collection_task, transition_collection_task,
+)
+from netconsole.storage.v2_catalog_operator_receipt import (
+    ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation, _hex, _protected_profile,
+)
+from netconsole.storage.v2_host_operator_approval import _hold_product_grant
+
+_FILENAME = "product-ac-fit-ap-resources-approval.json"
+_KIND = "netconsole-v2-product-ac-fit-ap-resources-approval"
+_FIELDS = {
+    "kind", "schema", "site_id", "root_volume_id", "root_file_id", "ready_marker_sha256",
+    "static_snapshot_sha256", "launch_id", "source_id", "generation_id", "ac_id", "address_id",
+    "role", "address", "session_id", "guard_file_id", "static_file_id", "dynamic_file_id",
+    "raw_directory_id", "raw_file_id", "receipt_file_id", "evidence_volume_id", "evidence_file_id",
+}
+
+
+def _canonical(value: dict) -> bytes:
+    return json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+@dataclass(frozen=True, slots=True)
+class _Grant:
+    slot: ApprovedAcResourceSlot
+    location: TrustedCatalogReceiptLocation
+    launch: str
+    digest: str
+
+    @property
+    def data_ids(self) -> tuple[str, ...]:
+        return (
+            self.slot.reservation.enrollment.approved_root_file_id, self.slot.reservation.guard_file_id,
+            self.slot.static_file_id, self.slot.dynamic_file_id, self.slot.raw_directory_id,
+            self.slot.raw_file_id, self.slot.receipt_file_id,
+        )
+
+
+@contextmanager
+def _hold_native_grant(selection, receipt, launch):
+    with _hold_product_grant(selection, receipt, filename=_FILENAME, kind=_KIND, fields=_FIELDS) as (record, _):
+        if not _hex(launch, 32) or record["launch_id"] != launch or record["static_snapshot_sha256"] != receipt.static_snapshot_sha256:
+            raise PermissionError("AC resource approval differs from launch or enrolled snapshot")
+        enrollment = TrustedV2CatalogEnrollment(
+            receipt.root, receipt.site_id, receipt.ready_marker_sha256,
+            receipt.root_volume_id, receipt.root_file_id, receipt.static_snapshot_sha256,
+        )
+        capture = IntegerAcResourceCapture(
+            receipt.site_id, decode_id(record["source_id"]), decode_id(record["generation_id"]),
+            decode_id(record["ac_id"]), decode_id(record["address_id"]), record["role"], record["address"],
+        )
+        slot = ApprovedAcResourceSlot(
+            ApprovedV2CollectorReservation(enrollment, record["guard_file_id"]), capture,
+            decode_id(record["session_id"]),
+            *(record[key] for key in ("dynamic_file_id", "raw_directory_id", "raw_file_id", "receipt_file_id", "static_file_id")),
+        )
+        location = TrustedCatalogReceiptLocation(
+            selection.location.directory / "ac-fit-ap-resources-evidence",
+            record["evidence_volume_id"], record["evidence_file_id"],
+        )
+        grant = _Grant(slot, location, launch, sha256(_canonical(record)).hexdigest())
+        if (
+            len(set(grant.data_ids)) != len(grant.data_ids)
+            or (location.volume_id, location.file_id) in {
+                (selection.location.volume_id, selection.location.file_id),
+                *((receipt.root_volume_id, identity) for identity in grant.data_ids),
+            }
+            or receipt.root.is_relative_to(selection.location.directory)
+            or location.directory.is_relative_to(receipt.root)
+        ):
+            raise PermissionError("AC resource approval requires independent DATA and evidence identities")
+        yield grant
+
+
+class ProductAcResourceOwner:
+    """One fixed AC endpoint; renderer input can never widen this scope."""
+
+    def __init__(
+        self, selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, launch_id: str, *,
+        session: H3cAcResourceSession, budget: ResourceBudget, sample: Callable[[], ResourceSample],
+    ) -> None:
+        if not callable(getattr(session, "send_command_timing", None)) or not isinstance(getattr(session, "host", None), str):
+            raise ValueError("AC resource owner requires a Host H3C session")
+        if type(budget) is not ResourceBudget or not callable(sample):
+            raise ValueError("AC resource owner requires typed Host resource evidence")
+        with _hold_native_grant(selection, receipt, launch_id) as grant:
+            if session.host != grant.slot.capture.approved_address:
+                raise PermissionError("AC resource Host session differs from approved endpoint")
+            self._grant = grant
+        self._selection, self._receipt = selection, receipt
+        self._session, self._budget, self._sample = session, budget, sample
+        self._stop, self._lock, self._used = Event(), Lock(), False
+        self._close_unconfirmed = False
+        self._last_task_id: int | None = None
+
+    @property
+    def live_static_enrollment(self):
+        return TrustedLiveStaticCatalogEnrollment(self._grant.slot.reservation.enrollment, self._grant.slot.static_file_id)
+
+    @property
+    def request(self):
+        return self._grant.slot.capture
+
+    def matches(self, enrollment: TrustedV2CatalogEnrollment, launch: str) -> bool:
+        return (enrollment, launch) == (self.live_static_enrollment.catalog, self._grant.launch)
+
+    def request_shutdown(self) -> None:
+        self._stop.set()
+
+    @property
+    def last_task_id(self) -> int | None:
+        return self._last_task_id
+
+    @property
+    def unattended_state(self) -> str:
+        if not self._lock.acquire(blocking=False):
+            return "BUSY"
+        try:
+            if self._close_unconfirmed:
+                return "DRAIN_UNCONFIRMED"
+            return "ATTEMPTED" if self._used else "NOT_STARTED"
+        finally:
+            self._lock.release()
+
+    @property
+    def shutdown_drained(self) -> bool:
+        if not self._stop.is_set() or not self._lock.acquire(blocking=False):
+            return False
+        try:
+            return not self._close_unconfirmed
+        finally:
+            self._lock.release()
+
+    def _claim(self, grant, profile) -> None:
+        path = grant.location.directory / f"ac-fit-ap-resources-{grant.slot.session_id}-consumed.proof"
+        body = _canonical({
+            "kind": "netconsole-v2-product-ac-fit-ap-resources-consumed-proof", "schema": 1,
+            "site_id": str(grant.slot.capture.site_id), "launch_id": grant.launch,
+            "session_id": str(grant.slot.session_id), "grant_sha256": grant.digest,
+        })
+        with ExitStack() as held:
+            handle, identity = _create_file(profile, path, held, set(grant.data_ids) | {
+                grant.location.file_id, self._selection.location.file_id,
+            })
+            _write_marker_handle(handle, body)
+        with ExitStack() as held:
+            handle, reopened = _pin_raw_object(profile, path, held)
+            if reopened != identity or profile.api.read_snapshot(handle, profile.api.snapshot_length(handle, len(body))) != body:
+                raise ValueError("AC resource consumption proof unconfirmed")
+
+    def run(self, *, dispatch_id: str | None = None) -> dict:
+        del dispatch_id
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("AC resource owner already running")
+        try:
+            if self._used or self._stop.is_set():
+                raise PermissionError("AC resource owner already used or stopping")
+            with (
+                _hold_native_grant(self._selection, self._receipt, self._grant.launch) as grant,
+                _protected_profile(self._grant.location.directory) as evidence,
+            ):
+                if grant != self._grant or (evidence.volume_id, evidence.file_id) != (grant.location.volume_id, grant.location.file_id):
+                    raise PermissionError("AC resource independent approval changed")
+                capture = grant.slot.capture
+                with _reserve_persistent_v2_collector(
+                    grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id,
+                ) as task_site:
+                    admission = admit_collection_task(
+                        task_site, operation="AC_FIT_AP_RESOURCES", session_id=grant.slot.session_id,
+                        source_id=capture.source_id, generation_id=capture.generation_id,
+                        device_id=capture.ac_id, address_id=capture.address_id, role=capture.role,
+                    )
+                    self._last_task_id = admission.task_id
+                    transition_collection_task(task_site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
+                    transition_collection_task(task_site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+                self._used = True
+                try:
+                    self._claim(grant, evidence)
+                    projection = capture_approved_ac_resources(
+                        grant.slot, session=self._session, budget=self._budget, sample=self._sample, stop=self._stop,
+                    )
+                    count = publish_approved_ac_resources(projection, task_id=admission.task_id)
+                    result = {
+                        "status": "observed", "task_id": encode_id(admission.task_id),
+                        "session_id": encode_id(grant.slot.session_id), "count": count,
+                        "raw_receipt_sha256": projection.receipt_sha256,
+                    }
+                    with _reserve_persistent_v2_collector(
+                        grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id,
+                    ) as task_site:
+                        finish_collection_task(
+                            task_site, admission, outcome="OBSERVED", fact_count=count,
+                            raw_receipt_sha256=projection.receipt_sha256, raw_file_id=grant.slot.raw_file_id,
+                            receipt_file_id=grant.slot.receipt_file_id,
+                            raw_locator=f"ac_fit_ap_resources/session-{grant.slot.session_id}/1.raw",
+                            observed_at_ns=time_ns(),
+                        )
+                    return result
+                except BaseException as exc:
+                    with _reserve_persistent_v2_collector(
+                        grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id,
+                    ) as task_site:
+                        finish_collection_task(
+                            task_site, admission, outcome="CANCELLED" if self._stop.is_set() else "FAILED",
+                            error_code="cancelled" if self._stop.is_set() else type(exc).__name__, observed_at_ns=time_ns(),
+                        )
+                    raise
+        finally:
+            self._lock.release()

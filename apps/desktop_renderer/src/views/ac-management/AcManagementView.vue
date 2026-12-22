@@ -23,6 +23,8 @@ import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../p
 import { activeSiteContext, siteContextMode, siteContextState } from '../../stores/siteContext'
 import { getFitApOpticalPage } from '../../api/v2FitApOptical'
 import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
+import { getFitApResourceCurrent } from '../../api/v2FitApResources'
+import type { FitApResourceCurrent } from '../../api/v2FitApResources'
 import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
 import { getTracksideApBusinessPage } from '../../api/v2TracksideAp'
 import type { TracksideApBusinessRow } from '../../api/v2TracksideApScope'
@@ -189,6 +191,11 @@ const nativeHistoryLaunchId = computed(() => nativeScope.value?.launchId || '')
 const nativeControllers = ref<InventoryPage>()
 const nativeController = ref<InventoryDevice>()
 const nativeControllerDetail = ref<InventoryDetail>()
+const nativeAcResourceAddress = computed(() => nativeControllerDetail.value?.addresses.items.find(address => address.role === 'PRIMARY') || nativeControllerDetail.value?.addresses.items[0])
+const nativeAcResourceCurrent = ref<FitApResourceCurrent>()
+const nativeAcResourceBusy = ref(false)
+const nativeAcResourceError = ref('')
+let nativeAcResourceRequest: AbortController | undefined
 const nativeApDetail = ref<InventoryDetail>()
 const nativeOpticalPage = ref<FitApOpticalPage>()
 const nativeOpticalAddress = ref<IntegerWireId>()
@@ -601,6 +608,11 @@ function resetNativeApDetail(): void {
   nativeDetailError.value = ''
 }
 function resetNativeAp(): void {
+  nativeAcResourceRequest?.abort()
+  nativeAcResourceRequest = undefined
+  nativeAcResourceCurrent.value = undefined
+  nativeAcResourceBusy.value = false
+  nativeAcResourceError.value = ''
   nativeApRequest?.abort()
   nativeApRequest = undefined
   nativeController.value = undefined
@@ -611,6 +623,30 @@ function resetNativeAp(): void {
   nativeApBusy.value = false
   nativeApError.value = ''
   resetNativeApDetail()
+}
+async function readNativeAcResource(detail: InventoryDetail): Promise<void> {
+  const scope = nativeScope.value
+  const controller = nativeController.value
+  const address = detail.addresses.items.find(item => item.role === 'PRIMARY') || detail.addresses.items[0]
+  if (!scope || !controller || !address || nativeId(detail.device.device_id) !== nativeId(controller.device_id)) return
+  nativeAcResourceRequest?.abort()
+  const request = nativeAcResourceRequest = new AbortController()
+  const key = nativeKey.value
+  nativeAcResourceBusy.value = true
+  nativeAcResourceError.value = ''
+  try {
+    const result = await getFitApResourceCurrent({
+      ...scope, acId: detail.device.device_id, addressId: address.address_id,
+    }, request.signal)
+    if (request !== nativeAcResourceRequest || request.signal.aborted || key !== nativeKey.value) return
+    nativeAcResourceCurrent.value = result
+  } catch {
+    if (request === nativeAcResourceRequest && !request.signal.aborted && key === nativeKey.value) {
+      nativeAcResourceError.value = 'AC/FIT-AP 资源快照暂不可读取；未知不代表没有资源。'
+    }
+  } finally {
+    if (request === nativeAcResourceRequest) { nativeAcResourceRequest = undefined; nativeAcResourceBusy.value = false }
+  }
 }
 function invalidateNativeAc(): void {
   nativeAcRequest?.abort()
@@ -669,6 +705,7 @@ async function loadNativeAp(row: InventoryDevice, cursors: (IntegerWireId | unde
     )) throw new Error('关联资源组织范围无效')
     nativeControllerDetail.value = result
     nativeApCursors.value = cursors
+    void readNativeAcResource(result)
   } catch {
     if (request === nativeApRequest && !request.signal.aborted && key === nativeKey.value) nativeApError.value = '该控制器关联资源暂不可读取；未知不代表无 AP。'
   } finally { if (request === nativeApRequest) { nativeApRequest = undefined; nativeApBusy.value = false } }
@@ -1334,8 +1371,21 @@ function formatBytes(value: number): string {
           <div class="ac-info-details"><p>{{ nativeControllerDetail.device.name }}</p>
             <p v-for="address in nativeControllerDetail.addresses.items" :key="String(address.address_id)">{{ address.role === 'PRIMARY' ? '主管理' : '备用' }} · {{ address.address }}</p>
             <p v-if="nativeControllerDetail.addresses.has_more">首批地址已显示，更多地址尚未读取。</p>
+            <V2CollectionHistoryPanel
+              v-if="nativeHistorySiteId && nativeAcResourceAddress"
+              :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="AC_FIT_AP_RESOURCES"
+              :device-id="nativeControllerDetail.device.device_id" :address-id="nativeAcResourceAddress.address_id" />
           </div>
         </NcFloatingWindow>
+      </div>
+      <el-alert v-if="nativeAcResourceError" :title="nativeAcResourceError" type="warning" :closable="false" />
+      <div v-if="nativeAcResourceCurrent" class="ac-info-details" data-testid="native-ac-resource-current">
+        <span v-if="nativeAcResourceBusy">正在读取 AC 资源快照…</span>
+        <span v-else-if="nativeAcResourceCurrent.status === 'observed'">
+          最近完整 AC/FIT-AP 资源快照：{{ nativeAcResourceCurrent.items.length }} 条 ·
+          {{ nativeObservationTime(nativeAcResourceCurrent.observed_at_ns || '') }}
+        </span>
+        <span v-else>尚无完整 AC/FIT-AP 资源快照。</span>
       </div>
       <div v-if="nativeFitApSummary" class="summary-grid summary-grid--compact">
         <article><span>筛选关联记录总数</span><strong>{{ nativeFitApSummary.total }}</strong></article>
