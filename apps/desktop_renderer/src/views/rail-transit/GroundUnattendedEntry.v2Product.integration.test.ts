@@ -1,122 +1,239 @@
 // @vitest-environment happy-dom
 
-import { defineComponent } from 'vue'
+import { defineComponent, nextTick } from 'vue'
+import { createPinia } from 'pinia'
+import { createMemoryHistory, createRouter } from 'vue-router'
 import { flushPromises, mount } from '@vue/test-utils'
-import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import { clearSiteContext, markSiteContextSwitching, setActiveSiteContext, setSiteContextMode } from '../../stores/siteContext'
+import type { ActiveRuntimeConfig } from '../../platform/types'
+import type { BackendStatus } from '../../../../desktop_electron/src/shared/bridge'
 
-const mocks = vi.hoisted(() => ({
-  v2Product: false,
-  legacyList: vi.fn(),
-  legacyGet: vi.fn(),
-  legacySamples: vi.fn(),
-  legacyStart: vi.fn(),
-  legacyStop: vi.fn(),
-  legacyStopTarget: vi.fn(),
-  onPlatformRuntimeStatusChanged: vi.fn(() => () => undefined),
+const runtime = vi.hoisted(() => ({
+  product: true,
+  config: { hostType: 'electron', apiBaseUrl: 'http://127.0.0.1:49991', apiToken: 'synthetic-native-session' } as ActiveRuntimeConfig,
+  listeners: new Set<(status: BackendStatus) => void>(),
+  requests: [] as { path: string; query: URLSearchParams; method: string; signal?: AbortSignal | null }[],
 }))
-
-vi.mock('../../router/v2ProductGuard', () => ({ isV2ProductMode: () => mocks.v2Product }))
-vi.mock('../../platform/runtime', () => ({ onPlatformRuntimeStatusChanged: mocks.onPlatformRuntimeStatusChanged }))
+vi.mock('../../router/v2ProductGuard', () => ({ isV2ProductMode: () => runtime.product }))
+vi.mock('../../platform/runtime', async importOriginal => ({
+  ...await importOriginal<typeof import('../../platform/runtime')>(),
+  getRuntimeConfig: () => runtime.config,
+  resolveApiUrl: (path: string) => runtime.config.apiBaseUrl + path,
+  onPlatformRuntimeStatusChanged: (listener: (status: BackendStatus) => void) => {
+    runtime.listeners.add(listener)
+    return () => runtime.listeners.delete(listener)
+  },
+}))
 vi.mock('../../features', () => ({ isFeatureEnabled: () => true, isFeatureVisible: () => true }))
-vi.mock('../../api/groundUnattended', () => ({
-  listGroundQuickPing: mocks.legacyList,
-  getGroundQuickPing: mocks.legacyGet,
-  getGroundQuickPingSamples: mocks.legacySamples,
-  startGroundQuickPing: mocks.legacyStart,
-  stopGroundQuickPing: mocks.legacyStop,
-  stopGroundQuickPingTarget: mocks.legacyStopTarget,
-}))
-vi.mock('./QuickPingPage.vue', () => ({
-  __esModule: true,
-  __isTeleport: false,
-  __isKeepAlive: false,
-  __v_isVNode: false,
-  name: 'QuickPingPage',
-  default: defineComponent({
-    name: 'MatureQuickPingPage',
-    props: { trains: { type: Array, required: true }, active: { type: Boolean, required: true } },
-    template: '<div data-testid="v2-quick-ping" />',
-  }),
-}))
-vi.mock('../V2ProductUnavailableView.vue', () => ({
-  __esModule: true,
-  __isTeleport: false,
-  __isKeepAlive: false,
-  __v_isVNode: false,
-  name: 'V2ProductUnavailableView',
-  default: defineComponent({
-    name: 'V2ProductUnavailable',
-    template: '<div data-testid="v2-unavailable" />',
-  }),
-}))
-vi.mock('../../components/ground-unattended/QuickPingChart.vue', () => ({ default: { template: '<div />' } }))
-vi.mock('./GroundExecutionModes.vue', () => ({ default: { template: '<div data-testid="execution" />' } }))
-vi.mock('./GroundUnattendedView.vue', () => ({
-  __esModule: true,
-  __isTeleport: false,
-  __isKeepAlive: false,
-  __v_isVNode: false,
-  name: 'GroundUnattendedView',
-  default: { __isTeleport: false, __isKeepAlive: false, template: '<div data-testid="legacy-ground" />' },
-}))
+vi.mock('./GroundUnattendedView.vue', () => ({ __esModule: true, name: 'GroundUnattendedView', __isTeleport: false, __isKeepAlive: false, __v_isVNode: false, default: defineComponent({
+  name: 'LegacyGroundParent', template: '<div data-testid="legacy-ground" />',
+}) }))
+vi.mock('./GroundExecutionModes.vue', () => ({ __esModule: true, name: 'GroundExecutionModes', __isTeleport: false, __isKeepAlive: false, __v_isVNode: false, default: defineComponent({ template: '<div data-testid="execution" />' }) }))
+vi.mock('../../components/ground-unattended/QuickPingChart.vue', () => ({ default: defineComponent({ template: '<div />' }) }))
 
 import GroundUnattendedEntry from './GroundUnattendedEntry.vue'
+// Load the actual modules once before assertions; cold Vite compilation is
+// not product timing evidence and must not exhaust the async route wait.
+import './GroundNativeEntry.vue'
+import './HeartbeatPage.vue'
+import './SyslogPage.vue'
+import './QuickPingPage.vue'
+import '../V2ProductUnavailableView.vue'
+
+const siteId = '41', launchId = 'a'.repeat(32)
+const scope = { siteId, launchId }
+const binding = { model: 'netconsole-v2-integer', schema_version: 1, site_id: 41, launch_id: launchId }
+const listener = { address: '0.0.0.0', port: 5514, tcp_enabled: true, udp_enabled: true, revision: 'b'.repeat(64) }
+const device = { device_id: 4, name: '已登记检测设备', kind: 'switch', org_id: null, retired: false }
+
+function response(value: unknown, status = 200) {
+  return new Response(JSON.stringify(value), { status, headers: { 'Content-Type': 'application/json', 'Cache-Control': 'no-store' } })
+}
+function emitRuntime(status: BackendStatus) {
+  runtime.listeners.forEach(listener => listener(status))
+}
+
+function installTransport() {
+  // Real API client, auth headers, URL and V2 response validators; only the
+  // fixture transport substitutes for a live Windows Host.
+  vi.stubGlobal('fetch', vi.fn(async (input: string | URL, options: RequestInit) => {
+    const url = new URL(String(input))
+    const method = options?.method || 'GET'
+    runtime.requests.push({ path: url.pathname, query: url.searchParams, method, signal: options?.signal })
+    if (!url.pathname.startsWith('/api/v2/integer/')) return response({ detail: 'unexpected legacy API' }, 403)
+    expect(new Headers(options.headers).get('x-netconsole-session')).toBe(runtime.config.apiToken)
+    if (url.searchParams.has('site_id')) expect(url.searchParams.get('site_id')).toBe(siteId)
+    if (url.searchParams.has('launch_id')) expect(url.searchParams.get('launch_id')).toBe(launchId)
+    const path = url.pathname.replace('/api/v2/integer/', '')
+    switch (path) {
+      case 'heartbeat/status': return response({ ...binding, run_id: 7, state: 'RUNNING', drained: false, drain_unconfirmed: false })
+      case 'heartbeat/history/scope': return response({})
+      case 'heartbeat/stop': return response({ ...binding, run_id: 7, state: 'COMPLETED', drained: true, drain_unconfirmed: false })
+      case 'heartbeat/readback': return response({ ...binding, run_id: 7, count: 1, readback: [{
+        run_id: 7, sequence: 1, site_id: 41, source_id: 2, generation_id: 3, device_id: 4, address_id: 5,
+        role: 'PRIMARY', received_at: '2026-12-22T05:00:00Z', probe_sequence: 0, outcome: 'REPLY', rtt_ms: 4, timeout_ms: 100,
+      }] })
+      case 'syslog/status': return response({ ...binding, state: 'READY', saved_listener: listener, address: null, tcp_address: null, udp_address: null, loss: {} })
+      case 'syslog/config': return response({ ...binding, saved_listener: listener })
+      case 'syslog/history/scope': return response({})
+      case 'syslog/reopen': return response({ ...binding, state: 'RUNNING', saved_listener: listener, address: null,
+        tcp_address: { host: '0.0.0.0', port: 5514 }, udp_address: { host: '0.0.0.0', port: 5514 }, loss: {} })
+      case 'syslog/stop': return response({ ...binding, state: 'STOPPED', saved_listener: listener, address: null, tcp_address: null, udp_address: null, loss: {} })
+      case 'ready': return response({ ...binding, status: 'ready', profile: 'persistent-readonly' })
+      case 'quick-ping/target': return response({ ...binding, device_id: 4, address_id: 5, role: 'PRIMARY', address: '192.0.2.10',
+        configuration: { probe_count: 3, interval_ms: 1000, timeout_ms: 1000, packet_size: 32 } })
+      case 'quick-ping/start': return response({ ...binding, status: 'completed', task_id: 8, session_id: 9, completion_witness: 'PERSISTED' })
+      case 'quick-ping/history': return response({ ...binding, task_id: 8, session_id: 9,
+        facts: [{ probe_sequence: 0, received_at: '2026-12-22T05:00:00Z', outcome: 'REPLY', rtt_ms: 4 }] })
+      case 'catalog/devices': return response({ ...binding, items: [device], has_more: false, next_cursor: null })
+      case 'catalog/devices/4': return response({ ...binding, device, controller_id: null, ports: { items: [], has_more: false, next_cursor: null },
+        addresses: { items: [{ address_id: 5, role: 'PRIMARY', address: '192.0.2.10' }], has_more: false, next_cursor: null } })
+      default: return response({ detail: 'unexpected native API' }, 403)
+    }
+  }))
+}
+
+async function openPage(tab: string) {
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: GroundUnattendedEntry }] })
+  await router.push('/')
+  await router.isReady()
+  return mount(GroundUnattendedEntry, {
+    props: { initialTab: tab },
+    global: { plugins: [createPinia(), router],
+      stubs: {
+        ElButton: { props: ['disabled', 'loading'], emits: ['click'], template: '<button :disabled="disabled" @click="$emit(\'click\')"><slot /></button>' },
+        ElTag: { template: '<span><slot /></span>' },
+        ElAlert: { props: ['title'], template: '<div role="alert">{{title}}</div>' },
+        ElSelect: { template: '<div><slot /></div>' }, ElOption: true, ElDatePicker: true,
+      },
+    },
+  })
+}
+async function waitPage(wrapper: Awaited<ReturnType<typeof openPage>>, selector: string) {
+  await vi.waitFor(() => expect(wrapper.find(selector).exists()).toBe(true), { timeout: 6000 })
+  await flushPromises()
+}
+function countPath(path: string) { return runtime.requests.filter(request => request.path.endsWith(path)).length }
+function assertNoLegacy() { expect(runtime.requests.every(request => request.path.startsWith('/api/v2/integer/'))).toBe(true) }
 
 beforeEach(() => {
-  vi.clearAllMocks()
-  mocks.v2Product = true
+  runtime.product = true
+  runtime.config.integerPersistentReadOnly = scope
+  runtime.requests.length = 0
+  runtime.listeners.clear()
+  setSiteContextMode('v2-product')
+  setActiveSiteContext({ site_id: siteId, display_name: 'Synthetic site', revision: launchId })
+  installTransport()
+})
+afterEach(() => {
+  setSiteContextMode('legacy'); clearSiteContext()
+  vi.restoreAllMocks(); vi.unstubAllGlobals(); vi.useRealTimers(); runtime.listeners.clear()
 })
 
-describe('GroundUnattendedEntry V2 product integration', () => {
-  it('mounts the existing mature Quick Ping page and makes zero legacy ground API calls', async () => {
-    const wrapper = mount(GroundUnattendedEntry, { props: { initialTab: 'quick-ping' } })
-    await vi.waitFor(() => expect(wrapper.find('[data-testid="v2-quick-ping"]').exists()).toBe(true))
-    await flushPromises()
-
-    const quick = wrapper.findComponent({ name: 'MatureQuickPingPage' })
-    expect(quick.exists()).toBe(true)
-    expect(quick.props('active')).toBe(true)
-    expect(quick.props('trains')).toEqual([])
-    expect(wrapper.find('[data-testid="legacy-ground"]').exists()).toBe(false)
-    expect(mocks.legacyList).not.toHaveBeenCalled()
-    expect(mocks.legacyGet).not.toHaveBeenCalled()
-    expect(mocks.legacySamples).not.toHaveBeenCalled()
-    expect(mocks.legacyStart).not.toHaveBeenCalled()
-    expect(mocks.legacyStop).not.toHaveBeenCalled()
-    expect(mocks.legacyStopTarget).not.toHaveBeenCalled()
-    wrapper.unmount()
+describe('GroundUnattendedEntry V2 product integration — actual mature native pages', () => {
+  it('mounts the actual native Heartbeat route, polls only while visible, and reads durable facts after stop', async () => {
+    const wrapper = await openPage('heartbeat')
+    try {
+      await waitPage(wrapper, '.native-heartbeat-page')
+      expect(countPath('/heartbeat/status')).toBeGreaterThan(0)
+      const initial = countPath('/heartbeat/status')
+      await vi.waitFor(() => expect(countPath('/heartbeat/status')).toBeGreaterThan(initial), { timeout: 1800 })
+      const hidden = vi.spyOn(document, 'hidden', 'get').mockReturnValue(true)
+      document.dispatchEvent(new Event('visibilitychange'))
+      await flushPromises()
+      const hiddenCount = countPath('/heartbeat/status')
+      await new Promise(resolve => setTimeout(resolve, 1100))
+      expect(countPath('/heartbeat/status')).toBe(hiddenCount)
+      hidden.mockReturnValue(false)
+      document.dispatchEvent(new Event('visibilitychange'))
+      await vi.waitFor(() => expect(countPath('/heartbeat/status')).toBeGreaterThan(hiddenCount))
+      hidden.mockRestore()
+      await flushPromises()
+      const stop = wrapper.findAll('button').find(button => button.text() === '停止检测')!
+      expect(stop.element.disabled).toBe(false)
+      await stop.trigger('click')
+      await vi.waitFor(() => expect(wrapper.find('[data-testid="mature-heartbeat-facts"]').exists()).toBe(true))
+      expect(countPath('/heartbeat/stop')).toBe(1)
+      expect(wrapper.text()).toContain('停止状态：已确认完成')
+      expect(wrapper.text()).toContain('4')
+      expect(wrapper.find('[data-testid="legacy-ground"]').exists()).toBe(false)
+      assertNoLegacy()
+    } finally { wrapper.unmount() }
+    const after = runtime.requests.length
+    await new Promise(resolve => setTimeout(resolve, 1100))
+    expect(runtime.requests.length).toBe(after)
+    expect(runtime.listeners.size).toBe(0)
   })
 
-  it('keeps the established legacy parent for non-V2 runtime', async () => {
-    mocks.v2Product = false
-    const wrapper = mount(GroundUnattendedEntry, { props: { initialTab: '' } })
-    await vi.waitFor(() => expect(wrapper.find('[data-testid="legacy-ground"]').exists()).toBe(true))
-    await flushPromises()
+  it('mounts the actual Syslog and Quick Ping pages, switches safely, and never falls back after scope loss', async () => {
+    const wrapper = await openPage('syslog')
+    try {
+      await waitPage(wrapper, '.native-syslog-page')
+      await vi.waitFor(() => expect(wrapper.text()).toContain('5514'))
+      expect(wrapper.find('[data-testid="mature-syslog-protocols"]').exists()).toBe(true)
+      expect(countPath('/syslog/config')).toBeGreaterThan(0)
+      await wrapper.find('[data-testid="mature-syslog-start"]').trigger('click')
+      await vi.waitFor(() => expect(wrapper.text()).toContain('TCP / UDP 均监听'))
+      await wrapper.find('[data-testid="mature-syslog-stop"]').trigger('click')
+      await flushPromises()
+      expect(countPath('/syslog/stop')).toBe(1)
 
-    expect(wrapper.find('[data-testid="legacy-ground"]').exists()).toBe(true)
-    expect(wrapper.find('.native-quick-ping-page').exists()).toBe(false)
-    wrapper.unmount()
+      await wrapper.setProps({ initialTab: 'quick-ping' })
+      await waitPage(wrapper, '.native-quick-ping-page')
+      await vi.waitFor(() => expect(wrapper.text()).toContain('已登记检测设备 · 192.0.2.10'))
+      const start = wrapper.findAll('button').find(button => button.text() === '开始检测')!
+      expect(start.element.disabled).toBe(false)
+      await start.trigger('click')
+      await vi.waitFor(() => expect(wrapper.text()).toContain('已完成'))
+      expect(countPath('/quick-ping/start')).toBe(1)
+      expect(countPath('/quick-ping/history')).toBe(1)
+      expect(wrapper.find('.native-syslog-page').exists()).toBe(false)
+      assertNoLegacy()
+
+      markSiteContextSwitching()
+      emitRuntime({ state: 'starting' })
+      await nextTick(); await flushPromises()
+      delete runtime.config.integerPersistentReadOnly
+      runtime.product = false
+      emitRuntime({ state: 'failed' })
+      await nextTick()
+      const before = runtime.requests.length
+      await wrapper.setProps({ initialTab: 'heartbeat' })
+      await waitPage(wrapper, '.native-heartbeat-page')
+      expect(wrapper.findAll('button').find(button => button.text() === '开始检测')?.element.disabled).toBe(true)
+      await wrapper.setProps({ initialTab: 'syslog' })
+      await waitPage(wrapper, '.native-syslog-page')
+      expect(wrapper.find('[data-testid="mature-syslog-start"]').element.disabled).toBe(true)
+      await wrapper.setProps({ initialTab: 'quick-ping' })
+      await waitPage(wrapper, '.native-quick-ping-page')
+      expect(wrapper.find('[data-testid="legacy-ground"]').exists()).toBe(false)
+      expect(runtime.requests.length).toBe(before)
+      assertNoLegacy()
+    } finally { wrapper.unmount() }
+    // Trusted site mode is sticky across route remount when scope disappears.
+    const reopened = await openPage('heartbeat')
+    try {
+      await waitPage(reopened, '.native-heartbeat-page')
+      expect(reopened.text()).toMatch(/当前局点暂时无法进行 Heartbeat|正在切换局点/)
+      assertNoLegacy()
+    } finally { reopened.unmount() }
   })
 
-  it('does not mount the legacy parent for an unsupported V2 tab', async () => {
-    const wrapper = mount(GroundUnattendedEntry, { props: { initialTab: 'history' } })
-    await vi.waitFor(() => expect(wrapper.find('[data-testid="v2-unavailable"]').exists()).toBe(true))
-
-    expect(wrapper.find('[data-testid="legacy-ground"]').exists()).toBe(false)
-    expect(mocks.legacyList).not.toHaveBeenCalled()
-    expect(mocks.legacyGet).not.toHaveBeenCalled()
-    wrapper.unmount()
-  })
-
-  it.each(['heartbeat', 'syslog'])('leaves the %s route explicitly unavailable until its mature page is ready', async (tab) => {
-    const wrapper = mount(GroundUnattendedEntry, { props: { initialTab: tab } })
-    await vi.waitFor(() => expect(wrapper.find('[data-testid="v2-unavailable"]').exists()).toBe(true))
-
-    expect(wrapper.findComponent({ name: 'MatureQuickPingPage' }).exists()).toBe(false)
-    expect(wrapper.find('[data-testid="legacy-ground"]').exists()).toBe(false)
-    expect(mocks.legacyList).not.toHaveBeenCalled()
-    expect(mocks.legacyGet).not.toHaveBeenCalled()
-    expect(mocks.legacySamples).not.toHaveBeenCalled()
-    wrapper.unmount()
+  it('keeps the existing non-V2 parent and execution route, while unsupported V2 tabs remain unavailable', async () => {
+    runtime.product = false
+    setSiteContextMode('legacy')
+    delete runtime.config.integerPersistentReadOnly
+    const legacy = await openPage('')
+    try { await waitPage(legacy, '[data-testid="legacy-ground"]') } finally { legacy.unmount() }
+    const execution = await openPage('execution')
+    try { await waitPage(execution, '[data-testid="execution"]') } finally { execution.unmount() }
+    setSiteContextMode('v2-product')
+    const unavailable = await openPage('history')
+    try {
+      await vi.waitFor(() => expect(unavailable.text()).toContain('功能暂不可用'), { timeout: 6000 })
+      expect(unavailable.find('[data-testid="legacy-ground"]').exists()).toBe(false)
+      assertNoLegacy()
+    } finally { unavailable.unmount() }
   })
 })
