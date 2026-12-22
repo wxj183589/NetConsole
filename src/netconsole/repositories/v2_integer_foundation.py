@@ -1,6 +1,6 @@
 """Fresh four-store V2 foundation; isolated TEST creation only, no old schema."""
 
-from contextlib import closing
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from io import BytesIO
 from ipaddress import ip_address
@@ -426,6 +426,44 @@ CREATE TABLE heartbeat_test_facts_v1 (
 ) STRICT
 """
 _DATA_LAYERS = ("raw", "facts", "derived", "archive")
+# An in-place correction is safe only before collection evidence exists. The
+# current address_id is embedded in Facts and some readers join it to Static;
+# changing a used ID would reinterpret old observations. An eventual address
+# replacement needs a new ID and explicit retirement, not this correction.
+_ADDRESS_CORRECTION_TABLES = {
+    "dynamic": {
+        "device_state": "SELECT 1 FROM device_state LIMIT 1",
+        "fit_ap_optical_current": "SELECT 1 FROM fit_ap_optical_current LIMIT 1",
+        "switch_lldp_current": "SELECT 1 FROM switch_lldp_current LIMIT 1",
+        "sqlite_sequence": "SELECT 1 FROM sqlite_sequence LIMIT 1",
+    },
+    "tasks": {
+        "tasks": "SELECT 1 FROM tasks LIMIT 1",
+        "sessions": "SELECT 1 FROM sessions LIMIT 1",
+        "quick_ping_admissions": "SELECT 1 FROM quick_ping_admissions LIMIT 1",
+        "sqlite_sequence": "SELECT 1 FROM sqlite_sequence LIMIT 1",
+    },
+    "history": {
+        "device_events": "SELECT 1 FROM device_events LIMIT 1",
+        "quick_ping_test_samples_v1": "SELECT 1 FROM quick_ping_test_samples_v1 LIMIT 1",
+        "heartbeat_test_facts_v1": "SELECT 1 FROM heartbeat_test_facts_v1 LIMIT 1",
+        "quick_ping_facts": "SELECT 1 FROM quick_ping_facts LIMIT 1",
+        "heartbeat_facts": "SELECT 1 FROM heartbeat_facts LIMIT 1",
+        "syslog_facts": "SELECT 1 FROM syslog_facts LIMIT 1",
+        "ac_mesh_link_observations": "SELECT 1 FROM ac_mesh_link_observations LIMIT 1",
+        "sqlite_sequence": "SELECT 1 FROM sqlite_sequence LIMIT 1",
+    },
+}
+_ADDRESS_CORRECTION_REQUIRED = {
+    "dynamic": {"device_state", "fit_ap_optical_current", "switch_lldp_current"},
+    "tasks": {"tasks", "sessions", "sqlite_sequence"},
+    "history": {"device_events", "quick_ping_test_samples_v1", "sqlite_sequence"},
+}
+_ADDRESS_CORRECTION_BLOCKED = (
+    "management address correction requires a site with no collection evidence or prior collection binding; "
+    "used addresses require a new identity"
+)
+
 _STATIC_EXPORT_LIMIT = 50_000
 _STATIC_EXPORT_BYTES = 16 * 1024 * 1024
 _STATIC_EXPORT_PROJECTIONS = (
@@ -754,6 +792,52 @@ class IntegerSite:
                 "INSERT INTO devices(name,kind,org_id) VALUES (?, ?, ?)", (_name(name), kind, org_id),
             ).lastrowid)
 
+    def _require_unused_address_correction(
+        self, static: sqlite3.Connection, device_id: int, held: ExitStack,
+    ) -> None:
+        """Conservative no-evidence proof, holding rollback read locks until Static commits.
+
+        An empty row for one IP is not sufficient: unmapped Raw or an unknown
+        domain schema could still refer to it. This slice does not retire IDs
+        or reinterpret any current/history data. It intentionally declines
+        correction in sites with any collection artifacts or nonstatic rows.
+        """
+        if static.execute(
+            "SELECT 1 FROM source_device_bindings WHERE device_id=? LIMIT 1", (device_id,),
+        ).fetchone() is not None:
+            raise ValueError(_ADDRESS_CORRECTION_BLOCKED)
+        for store, proofs in _ADDRESS_CORRECTION_TABLES.items():
+            location = self.directory / f"{store}.sqlite3"
+            # WAL readers cannot block a concurrent writer's commit. Only
+            # rollback-mode stores without journal sidecars are admissible.
+            if any(os.path.lexists(location.with_name(location.name + suffix))
+                   for suffix in ("-wal", "-shm", "-journal")):
+                raise ValueError(_ADDRESS_CORRECTION_BLOCKED)
+            db = held.enter_context(closing(self._open(store)))
+            if db.execute("PRAGMA journal_mode").fetchone()[0].lower() not in {"delete", "truncate", "persist"}:
+                raise ValueError(_ADDRESS_CORRECTION_BLOCKED)
+            db.execute("BEGIN")
+            schema = db.execute(
+                "SELECT type,name FROM sqlite_schema WHERE type IN ('table','trigger','view')",
+            ).fetchall()
+            tables = {name for kind, name in schema if kind == "table"}
+            if (
+                any(kind != "table" for kind, _ in schema)
+                or not (_ADDRESS_CORRECTION_REQUIRED[store] | {"site_meta"}) <= tables
+                or not tables <= set(proofs) | {"site_meta"}
+            ):
+                raise ValueError(_ADDRESS_CORRECTION_BLOCKED)
+            for table, query in proofs.items():
+                if table in tables and db.execute(query).fetchone() is not None:
+                    raise ValueError(_ADDRESS_CORRECTION_BLOCKED)
+        self._require_empty_address_evidence_layers()
+
+    def _require_empty_address_evidence_layers(self) -> None:
+        for name in _DATA_LAYERS:
+            layer = self.directory / name
+            if safe_path(layer) != layer or not layer.is_dir() or next(layer.iterdir(), None) is not None:
+                raise ValueError(_ADDRESS_CORRECTION_BLOCKED)
+
     def save_device(
         self,
         name: str,
@@ -772,7 +856,7 @@ class IntegerSite:
             org_id = require_id(org_id)
         if device_id is not None:
             device_id = require_id(device_id)
-        with closing(self._open("static", writable=True)) as connection, connection:
+        with closing(self._open("static", writable=True)) as connection, ExitStack() as evidence, connection:
             connection.execute("BEGIN IMMEDIATE")
             if org_id is not None and connection.execute(
                 "SELECT 1 FROM organizations WHERE org_id = ?", (org_id,),
@@ -802,17 +886,37 @@ class IntegerSite:
                     raise ValueError("both management addresses must be supplied together")
                 if primary_address is not _UNCHANGED_ADDRESS:
                     requested_addresses = {
-                        (role, address) for role, address in (
-                            ("PRIMARY", _management_address(primary_address)),
-                            ("BACKUP", _management_address(backup_address)),
-                        ) if address is not None
+                        role: _management_address(address)
+                        for role, address in (("PRIMARY", primary_address), ("BACKUP", backup_address))
                     }
-                    current_addresses = set(connection.execute(
-                        "SELECT role, address FROM management_addresses WHERE device_id = ?",
+                    current_addresses = connection.execute(
+                        "SELECT address_id, role, address FROM management_addresses WHERE device_id = ?",
                         (device_id,),
-                    ).fetchall())
-                    if requested_addresses != current_addresses:
-                        raise ValueError("existing management addresses cannot be replaced or removed safely")
+                    ).fetchall()
+                    by_role = {role: [] for role in requested_addresses}
+                    for address_id, role, address in current_addresses:
+                        if role in by_role:
+                            by_role[role].append((address_id, address))
+                    if any(
+                        len(rows) > 1 or bool(rows) != (requested_addresses[role] is not None)
+                        for role, rows in by_role.items()
+                    ):
+                        raise ValueError("management address roles cannot be added, removed, or ambiguous")
+                    corrections = [
+                        (by_role[role][0][0], requested)
+                        for role, requested in requested_addresses.items()
+                        if by_role[role] and by_role[role][0][1] != requested
+                    ]
+                    if corrections:
+                        self._require_unused_address_correction(connection, device_id, evidence)
+                        for address_id, requested in corrections:
+                            connection.execute(
+                                "UPDATE management_addresses SET address = ? WHERE address_id = ?",
+                                (requested, address_id),
+                            )
+                        # Reject any newly materialized evidence before Static
+                        # commits, while the cross-store read locks remain held.
+                        self._require_empty_address_evidence_layers()
                 connection.execute(
                     "UPDATE devices SET name = ?, kind = ?, org_id = ? WHERE device_id = ?",
                     (name, kind, org_id, device_id),
