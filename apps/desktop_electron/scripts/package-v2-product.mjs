@@ -45,6 +45,18 @@ function sha256(path) {
   return createHash('sha256').update(readFileSync(path)).digest('hex')
 }
 
+function sha256AsarFile(asarPath, relativePath) {
+  const archive = readFileSync(asarPath)
+  const headerSize = archive.readUInt32LE(12)
+  const header = JSON.parse(archive.subarray(16, 16 + headerSize).toString('utf8'))
+  const entry = relativePath.split('/').reduce((current, part) => current?.files?.[part], header)
+  if (!entry || typeof entry.size !== 'number' || entry.offset === undefined) {
+    throw new Error(`V2 prepared dir app.asar is missing ${relativePath}`)
+  }
+  const start = 16 + headerSize + Number(entry.offset)
+  return createHash('sha256').update(archive.subarray(start, start + entry.size)).digest('hex')
+}
+
 function commandOutput(command, args, cwd) {
   return execFileSync(command, args, {
     cwd,
@@ -375,6 +387,15 @@ export function verifyPreparedBundle(unpackedRoot, expectedMetadata, { requireAp
     throw new Error('V2 prepared dir Backend build metadata hash does not match its source evidence')
   }
   const preparedAppAsarSha256 = sha256(join(root, 'resources', 'app.asar'))
+  const preparedAppAsar = join(root, 'resources', 'app.asar')
+  for (const [path, expectedHash] of [
+    ['dist/main/index.cjs', metadata.product_app?.main_sha256],
+    ['dist/preload/persistent-catalog.cjs', metadata.product_app?.preload_sha256],
+  ]) {
+    if (expectedHash !== sha256AsarFile(preparedAppAsar, path)) {
+      throw new Error(`V2 prepared dir app.asar ${path} hash does not match its source evidence`)
+    }
+  }
   if (
     metadata.prepared_app_asar_sha256
     && metadata.prepared_app_asar_sha256 !== preparedAppAsarSha256

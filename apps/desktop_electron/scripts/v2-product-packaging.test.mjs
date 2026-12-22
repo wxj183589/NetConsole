@@ -37,12 +37,41 @@ function sha256(value) {
   return createHash('sha256').update(value).digest('hex')
 }
 
+function createAsar(files) {
+  const header = { files: {} }
+  const payload = []
+  let offset = 0
+  for (const [path, content] of Object.entries(files)) {
+    const parts = path.split('/')
+    let directory = header
+    for (const part of parts.slice(0, -1)) {
+      directory.files[part] ??= { files: {} }
+      directory = directory.files[part]
+    }
+    const buffer = Buffer.from(content)
+    directory.files[parts.at(-1)] = { size: buffer.length, offset: String(offset) }
+    payload.push(buffer)
+    offset += buffer.length
+  }
+  const headerJson = Buffer.from(JSON.stringify(header), 'utf8')
+  const prefix = Buffer.alloc(16)
+  prefix.writeUInt32LE(4, 0)
+  prefix.writeUInt32LE(headerJson.length + 8, 4)
+  prefix.writeUInt32LE(headerJson.length + 4, 8)
+  prefix.writeUInt32LE(headerJson.length, 12)
+  return Buffer.concat([prefix, headerJson, ...payload])
+}
+
 async function createPreparedBundle(root, expected, { sourceCommit = expected.source_git_commit } = {}) {
   const resources = join(root, 'resources')
   const backend = join(resources, 'backend')
+  const appAsar = createAsar({
+    'dist/main/index.cjs': 'main',
+    'dist/preload/persistent-catalog.cjs': 'preload',
+  })
   await mkdir(backend, { recursive: true })
   await writeFile(join(root, 'NetConsoleV2.exe'), 'electron')
-  await writeFile(join(resources, 'app.asar'), 'asar')
+  await writeFile(join(resources, 'app.asar'), appAsar)
   await writeFile(join(backend, 'NetConsoleBackend.exe'), 'backend')
   await mkdir(join(backend, '_internal', 'netconsole', 'assets', 'runtime'), { recursive: true })
   await writeFile(join(backend, '_internal', 'netconsole', 'assets', 'runtime', 'build-metadata.json'), 'metadata')
@@ -51,7 +80,7 @@ async function createPreparedBundle(root, expected, { sourceCommit = expected.so
     JSON.stringify({
       ...expected,
       source_git_commit: sourceCommit,
-      prepared_app_asar_sha256: sha256('asar'),
+      prepared_app_asar_sha256: sha256(appAsar),
     }),
   )
 }
@@ -65,8 +94,8 @@ function preparedEvidence() {
       name: 'netconsole-v2-product',
       version: '1.6.0-dev.0',
       app_id: 'com.loveok.netconsole.v2',
-      main_sha256: 'b'.repeat(64),
-      preload_sha256: 'c'.repeat(64),
+      main_sha256: sha256('main'),
+      preload_sha256: sha256('preload'),
     },
     backend: {
       executable_sha256: sha256('backend'),
