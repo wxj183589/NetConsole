@@ -15,7 +15,8 @@ const mocks = vi.hoisted(() => ({
   startIntegerQuickPing: vi.fn(),
 }))
 
-vi.mock('../../api/v2IntegerCatalog', () => ({
+vi.mock('../../api/v2IntegerCatalog', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../api/v2IntegerCatalog')>(),
   getIntegerCatalogDevice: mocks.getIntegerCatalogDevice,
   getIntegerQuickPingHistory: mocks.getIntegerQuickPingHistory,
   listIntegerCatalogDevices: mocks.listIntegerCatalogDevices,
@@ -197,18 +198,18 @@ it('identifies the Electron V2 product slice without changing the read-only data
   wrapper.unmount()
 })
 
-it('uses only the trusted start IDs to read V2 Product Quick Ping History', async () => {
+it.each([[7, 8], ['9007199254740993', '9007199254740994']])('uses only trusted V2 Product Quick Ping History IDs %s/%s', async (taskId, sessionId) => {
   const siteId = '41'
   const launchId = 'a'.repeat(32)
   mocks.listIntegerCatalogDevices.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
   mocks.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
   mocks.startIntegerQuickPing.mockResolvedValue({
     model: 'netconsole-v2-integer', schema_version: 1, site_id: siteId, launch_id: launchId,
-    status: 'completed', task_id: '9007199254740993', session_id: '9007199254740994', facts: 2,
+    status: 'completed', task_id: taskId, session_id: sessionId, facts: 2,
   })
   mocks.getIntegerQuickPingHistory.mockResolvedValue({
     model: 'netconsole-v2-integer', schema_version: 1, site_id: siteId, launch_id: launchId,
-    task_id: '9007199254740993', session_id: '9007199254740994',
+    task_id: taskId, session_id: sessionId,
     facts: [
       { probe_sequence: '1', received_at: '2026-12-22T00:00:00Z', outcome: 'NO_REPLY', rtt_ms: null },
       { probe_sequence: '2', received_at: '2026-12-22T00:00:01Z', outcome: 'REPLY', rtt_ms: 12 },
@@ -223,12 +224,12 @@ it('uses only the trusted start IDs to read V2 Product Quick Ping History', asyn
   await flushPromises()
   expect(mocks.startIntegerQuickPing).toHaveBeenCalledWith(siteId, launchId, expect.any(AbortSignal))
   expect(mocks.getIntegerQuickPingHistory).toHaveBeenCalledWith(
-    siteId, launchId, '9007199254740993', '9007199254740994', expect.any(AbortSignal),
+    siteId, launchId, String(taskId), String(sessionId), expect.any(AbortSignal),
   )
   expect(wrapper.get('[data-testid="integer-quick-ping-state"]').text()).toContain('已完成')
   expect(wrapper.get('[data-testid="integer-quick-ping-history"]').text()).toContain('NO_REPLY')
   expect(wrapper.get('[data-testid="integer-quick-ping-history"]').text()).toContain('12 ms')
-  expect(wrapper.text()).toContain('Task 9007199254740993 · Session 9007199254740994')
+  expect(wrapper.text()).toContain('Task ' + String(taskId) + ' · Session ' + String(sessionId) + '')
   wrapper.unmount()
 })
 

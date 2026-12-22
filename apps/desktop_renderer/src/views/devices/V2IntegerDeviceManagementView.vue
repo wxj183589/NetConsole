@@ -4,7 +4,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { apiErrorDetail } from '../../api/client'
 import {
   getIntegerCatalogDevice, getIntegerQuickPingHistory, listIntegerCatalogDevices, listIntegerCatalogOrganizations,
-  startIntegerQuickPing, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerCatalogOrganization,
+  integerQuickPingIdText, quickPingScopeMatches, startIntegerQuickPing, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerCatalogOrganization,
   type IntegerQuickPingFact, type IntegerWireId,
 } from '../../api/v2IntegerCatalog'
 import NcDataTable from '../../components/table/NcDataTable.vue'
@@ -240,10 +240,6 @@ function quickPingRtt(fact: IntegerQuickPingFact): string {
   return fact.outcome === 'NO_REPLY' || fact.rtt_ms == null ? 'NO_REPLY' : `${fact.rtt_ms} ms`
 }
 
-function quickPingScopeMatches(result: { site_id: IntegerWireId; launch_id: string }): boolean {
-  return String(result.site_id) === props.expectedSiteId && result.launch_id === props.expectedLaunchId
-}
-
 async function startQuickPing(): Promise<void> {
   if (!quickPingCanStart.value) return
   quickPingStarted.value = true
@@ -259,25 +255,27 @@ async function startQuickPing(): Promise<void> {
   try {
     const started = await startIntegerQuickPing(props.expectedSiteId, props.expectedLaunchId, request.signal)
     if (request.signal.aborted) return
-    if (!quickPingScopeMatches(started) || started.status !== 'completed') {
+    if (!quickPingScopeMatches(started, props.expectedSiteId, props.expectedLaunchId) || started.status !== 'completed') {
       quickPingState.value = 'unfinished'
       quickPingError.value = 'Host 未返回已完成的 Quick Ping 结果'
       return
     }
-    if (typeof started.task_id !== 'string' || !started.task_id || typeof started.session_id !== 'string' || !started.session_id) {
+    const taskId = integerQuickPingIdText(started.task_id)
+    const sessionId = integerQuickPingIdText(started.session_id)
+    if (taskId == null || sessionId == null) {
       quickPingState.value = 'unfinished'
       quickPingError.value = 'Host 未返回受信 task_id/session_id，未读取历史'
       return
     }
-    quickPingTaskId.value = started.task_id
-    quickPingSessionId.value = started.session_id
+    quickPingTaskId.value = taskId
+    quickPingSessionId.value = sessionId
     startAccepted = true
     quickPingState.value = 'loading-history'
     const history = await getIntegerQuickPingHistory(
-      props.expectedSiteId, props.expectedLaunchId, started.task_id, started.session_id, request.signal,
+      props.expectedSiteId, props.expectedLaunchId, taskId, sessionId, request.signal,
     )
     if (request.signal.aborted) return
-    if (!quickPingScopeMatches(history) || history.task_id !== started.task_id || history.session_id !== started.session_id) {
+    if (!quickPingScopeMatches(history, props.expectedSiteId, props.expectedLaunchId) || integerQuickPingIdText(history.task_id) !== taskId || integerQuickPingIdText(history.session_id) !== sessionId) {
       quickPingState.value = 'unfinished'
       quickPingError.value = 'Quick Ping History 与本次受信任务不匹配'
       return
