@@ -16,7 +16,7 @@ from netconsole.application.rail_transit.v2_integer_persistent_collector_lease i
     ApprovedV2CollectorReservation, TrustedQuickPingApproval, TrustedQuickPingDispatchApproval,
 )
 from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (
-    TrustedQuickPingPreparationApproval, prepare_persistent_quick_ping,
+    TrustedQuickPingPreparationApproval, abandon_persistent_quick_ping_preparation, prepare_persistent_quick_ping,
 )
 from netconsole.application.rail_transit.v2_persistent_quick_ping_raw import TrustedQuickPingRawSlot
 from netconsole.application.rail_transit.v2_persistent_quick_ping_raw_provision import (
@@ -54,8 +54,8 @@ def prepare_fixed_product_quick_ping(
 
     The protected intent and pre-created zero-byte grant destination remain
     pinned throughout. Older or partially published grants are never changed.
-    An interrupted preparation may leave an admitted task or empty Raw
-    objects; leave such evidence for operator reconciliation, not auto-retry.
+    A proven pre-publication failure abandons exactly the admitted task.
+    Unconfirmed publication or abandonment retains evidence; never auto-retry.
     """
     selection = read_fixed_catalog_selection(operator)
     if selection.additive:
@@ -103,35 +103,49 @@ def prepare_fixed_product_quick_ping(
 
         _require_current_intent(intent)
         admitted = prepare_persistent_quick_ping(approval)
-        start = TrustedQuickPingDispatchApproval(approval.scope, admitted, approval.approved_address)
-        slots = provision_persistent_quick_ping_raw(
-            start, approved_raw_layer_id=intent["raw_layer_id"], slot_count=intent["slot_count"],
-        )
-        if (
-            type(slots) is not tuple or len(slots) != intent["slot_count"]
-            or any(type(slot) is not TrustedQuickPingRawSlot or slot.start != start for slot in slots)
-            or tuple(slot.sequence for slot in slots) != tuple(range(1, len(slots) + 1))
-            or len({slot.directory_id for slot in slots}) != 1
-        ):
-            raise ValueError("native Quick Ping preparation returned unexpected Raw scope")
-        identities = (
-            *(intent[key] for key in native_ids),
-            slots[0].directory_id,
-            *(identity for slot in slots for identity in (slot.raw_file_id, slot.receipt_file_id)),
-        )
-        if len(set(identities)) != len(identities):
-            raise ValueError("native Quick Ping preparation returned aliased Raw scope")
-        grant = {key: intent[key] for key in _FIELDS & _INTENT_FIELDS}
-        grant.update(
-            kind=_KIND, task_id=encode_id(admitted.task_id), session_id=encode_id(admitted.session_id),
-            raw_directory_id=slots[0].directory_id, slots=[[slot.raw_file_id, slot.receipt_file_id] for slot in slots],
-        )
-        data = json.dumps(grant, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        if len(data) > _MAX_PRODUCT_GRANT or control.api.snapshot_length(handle, 0) != 0:
-            raise ValueError("product Quick Ping grant destination cannot be published")
-        # The native reader's FILE_SHARE_READ-only policy cannot open while
-        # this write handle is active. Flush and verify the same checked file.
-        _require_current_intent(intent)
+        try:
+            start = TrustedQuickPingDispatchApproval(approval.scope, admitted, approval.approved_address)
+            slots = provision_persistent_quick_ping_raw(
+                start, approved_raw_layer_id=intent["raw_layer_id"], slot_count=intent["slot_count"],
+            )
+            if (
+                type(slots) is not tuple or len(slots) != intent["slot_count"]
+                or any(type(slot) is not TrustedQuickPingRawSlot or slot.start != start for slot in slots)
+                or tuple(slot.sequence for slot in slots) != tuple(range(1, len(slots) + 1))
+                or len({slot.directory_id for slot in slots}) != 1
+            ):
+                raise ValueError("native Quick Ping preparation returned unexpected Raw scope")
+            identities = (
+                *(intent[key] for key in native_ids),
+                slots[0].directory_id,
+                *(identity for slot in slots for identity in (slot.raw_file_id, slot.receipt_file_id)),
+            )
+            if len(set(identities)) != len(identities):
+                raise ValueError("native Quick Ping preparation returned aliased Raw scope")
+            grant = {key: intent[key] for key in _FIELDS & _INTENT_FIELDS}
+            grant.update(
+                kind=_KIND, task_id=encode_id(admitted.task_id), session_id=encode_id(admitted.session_id),
+                raw_directory_id=slots[0].directory_id, slots=[[slot.raw_file_id, slot.receipt_file_id] for slot in slots],
+            )
+            data = json.dumps(grant, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            if len(data) > _MAX_PRODUCT_GRANT or control.api.snapshot_length(handle, 0) != 0:
+                raise ValueError("product Quick Ping grant destination cannot be published")
+            # The native reader's FILE_SHARE_READ-only policy cannot open while
+            # this write handle is active. Flush and verify the same checked file.
+            _require_current_intent(intent)
+        except Exception as failure:
+            # The original checked writer still exclusively pins the exact
+            # grant object; only a proven empty slot *before publication*
+            # permits the corresponding pending preparation to be abandoned.
+            try:
+                control.acl.check(handle, protected=False)
+                if control.api.snapshot_length(handle, 0) == 0:
+                    abandon_persistent_quick_ping_preparation(approval, admitted)
+            except Exception:
+                failure.add_note("Quick Ping preparation abandonment unconfirmed")
+            raise
+        # Once publication is attempted, preserve ambiguous state even if a
+        # later check could observe zero bytes. Never retry over the slot.
         _write_marker_handle(handle, data)
         if control.api.read_snapshot(handle, control.api.snapshot_length(handle, len(data))) != data:
             raise RuntimeError("product Quick Ping grant readback is unconfirmed")

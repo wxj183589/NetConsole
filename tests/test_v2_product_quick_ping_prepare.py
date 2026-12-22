@@ -41,7 +41,8 @@ def scenario(monkeypatch):
     )
     fake = SimpleNamespace(
         grant=b"", calls=[], grant_id="6" * 32, missing=False, open_writers=0, open_intents=0,
-        provisioning_fails=False, writing_fails=False, clock=_CLOCK,
+        provisioning_fails=False, writing_fails=False, writing_fails_empty=False,
+        prepublish_nonempty=False, prepublish_unreadable=False, abandon_fails=False, clock=_CLOCK,
     )
     admitted = AdmittedQuickPing(_SITE, 10, 15, 16)
 
@@ -51,6 +52,8 @@ def scenario(monkeypatch):
         return fake.grant
 
     def length(handle, limit):
+        if handle == "grant" and fake.prepublish_unreadable and "provision" in fake.calls:
+            raise OSError("synthetic grant readback unavailable")
         size = len(raw(handle))
         if size > limit:
             raise ValueError("native size exceeds limit")
@@ -99,14 +102,26 @@ def scenario(monkeypatch):
         assert approved_raw_layer_id == intent["raw_layer_id"] and start.approved_admission is admitted
         fake.calls.append("provision")
         if fake.provisioning_fails:
+            if fake.prepublish_nonempty:
+                fake.grant = b"uncertain"
             raise OSError("synthetic allocation interrupted")
         return tuple(
             TrustedQuickPingRawSlot(start, i, "7" * 32, f"{i * 2:032x}", f"{i * 2 + 1:032x}") for i in range(1, slot_count + 1)
         )
 
+    def abandon(approval, result):
+        assert fake.open_writers == fake.open_intents == 1 and result is admitted
+        assert approval.scope.approved_request.admission_id == admitted.admission_id
+        fake.calls.append("abandon")
+        if fake.abandon_fails:
+            raise OSError("abandonment unconfirmed")
+        return True
+
     def write(handle, data):
         assert fake.open_writers == fake.open_intents == 1 and handle == "grant" and fake.grant == b""
         fake.calls.append("publish")
+        if fake.writing_fails_empty:
+            raise OSError("synthetic write attempted without confirmed bytes")
         fake.grant = data
         if fake.writing_fails:
             raise OSError("synthetic flush status unknown")
@@ -118,6 +133,7 @@ def scenario(monkeypatch):
     monkeypatch.setattr(host, "prepare_persistent_quick_ping", prepare)
     monkeypatch.setattr(host, "provision_persistent_quick_ping_raw", provision)
     monkeypatch.setattr(host, "_write_marker_handle", write)
+    monkeypatch.setattr(host, "abandon_persistent_quick_ping_preparation", abandon)
     return SimpleNamespace(operator=operator, selection=selection, receipt=receipt, intent=intent,
                            fake=fake, admitted=admitted)
 
@@ -184,7 +200,7 @@ def test_failed_provision_leaves_grant_empty_and_uncertain_publication_is_never_
     f.fake.provisioning_fails = True
     with pytest.raises(OSError, match="allocation interrupted"):
         host.prepare_fixed_product_quick_ping(f.operator, confirm=lambda _: True)
-    assert f.fake.calls == ["admit", "provision"] and f.fake.grant == b""
+    assert f.fake.calls == ["admit", "provision", "abandon"] and f.fake.grant == b""
 
     f.fake.provisioning_fails = False
     f.fake.writing_fails = True
@@ -194,6 +210,33 @@ def test_failed_provision_leaves_grant_empty_and_uncertain_publication_is_never_
     with pytest.raises(ValueError):
         host.prepare_fixed_product_quick_ping(f.operator, confirm=lambda _: pytest.fail("retried occupied grant"))
     assert f.fake.grant == saved
+
+
+@pytest.mark.parametrize("attribute", ["prepublish_nonempty", "prepublish_unreadable"])
+def test_uncertain_grant_before_publish_preserves_preparation(scenario, attribute):
+    f = scenario
+    f.fake.provisioning_fails = True
+    setattr(f.fake, attribute, True)
+    with pytest.raises(OSError, match="allocation interrupted"):
+        host.prepare_fixed_product_quick_ping(f.operator, confirm=lambda _: True)
+    assert f.fake.calls == ["admit", "provision"]
+
+
+def test_attempted_publish_does_not_abandon_even_if_zero_bytes_remain(scenario):
+    f = scenario
+    f.fake.writing_fails_empty = True
+    with pytest.raises(OSError, match="write attempted"):
+        host.prepare_fixed_product_quick_ping(f.operator, confirm=lambda _: True)
+    assert f.fake.grant == b"" and f.fake.calls == ["admit", "provision", "publish"]
+
+
+def test_abandonment_failure_keeps_original_exception(scenario):
+    f = scenario
+    f.fake.provisioning_fails = f.fake.abandon_fails = True
+    with pytest.raises(OSError, match="allocation interrupted") as error:
+        host.prepare_fixed_product_quick_ping(f.operator, confirm=lambda _: True)
+    assert f.fake.calls == ["admit", "provision", "abandon"]
+    assert "Quick Ping preparation abandonment unconfirmed" in error.value.__notes__
 
 
 @pytest.mark.parametrize("platform,args,tty", [

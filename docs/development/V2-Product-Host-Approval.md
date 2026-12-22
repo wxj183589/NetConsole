@@ -88,3 +88,10 @@ grant or retries an uncertain publication. A failed step may leave Tasks or
 Raw evidence for operator reconciliation. The separately authenticated V2
 product start is still necessary to run the grant; only its matching typed
 History grant can yield task/session IDs to the renderer.
+
+If an admitted preparation fails before publication is attempted and the same
+protected output handle still proves an empty grant, the operator preparation
+marks that exact pending admission `PREPARATION_ABANDONED`. Partial Raw files
+and allocated identities remain for reconciliation. If publication may have
+been attempted, or the grant or abandonment cannot be verified, preserve
+the pending evidence; never automatically reuse the grant or identifiers.
