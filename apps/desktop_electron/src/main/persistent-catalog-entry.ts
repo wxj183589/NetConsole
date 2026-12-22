@@ -1,4 +1,8 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu } from 'electron'
+import { app, BrowserWindow, dialog, ipcMain, Menu, type IpcMainEvent, type IpcMainInvokeEvent } from 'electron'
+import { DESKTOP_IPC, type WorkspaceWindowSnapshot } from '../shared/bridge'
+import { validateRendererReadyReport, validateWorkspaceWindowSnapshot } from '../shared/validation'
+import { createPersistentShellScope } from '../../scripts/persistent-shell-scope.mjs'
+import { resolveDesktopBackgroundColor } from './config'
 import { existsSync, realpathSync } from 'node:fs'
 import { join, resolve } from 'node:path'
 import { launchApprovedCatalog, type ApprovedCatalogActivation, type OwnedPersistentCatalog } from '../../scripts/persistent-catalog-launch.mjs'
@@ -274,14 +278,63 @@ async function presentPersistentCatalog(
   installWindowSecurity(window, () => [owned.baseUrl], () => [], false)
   window.webContents.on('will-navigate', (event, url) => { if (url !== target) event.preventDefault() })
   window.webContents.on('will-redirect', (event, url) => { if (url !== target) event.preventDefault() })
+  const shellScope = createPersistentShellScope<IpcMainInvokeEvent | IpcMainEvent>(
+    window, target, event => isTrustedRendererSender(event, window, [owned.baseUrl]),
+  )
   ipcMain.handle(channel, event => {
-    if (!isTrustedRendererSender(event, window, [owned.baseUrl]) || event.senderFrame?.url !== target) {
+    if (!shellScope.bindRuntime(event)) {
       throw new Error('Untrusted V2 Catalog renderer')
     }
     return {
       apiBaseUrl: owned.baseUrl, apiToken: owned.token,
       integerPersistentReadOnly: { siteId: owned.siteId, launchId: owned.launchId },
     }
+  })
+  let workspaceSnapshot: WorkspaceWindowSnapshot | null = null
+  const shellChannels = [
+    DESKTOP_IPC.getAppInfo, DESKTOP_IPC.getBackendStatus,
+    DESKTOP_IPC.getWorkspaceWindowState, DESKTOP_IPC.saveWorkspaceWindowState,
+  ]
+  const requireShell = (event: IpcMainInvokeEvent) => {
+    if (!shellScope.allowed(event) || !isCurrent()) throw new Error('Untrusted V2 product shell')
+  }
+  ipcMain.handle(DESKTOP_IPC.getAppInfo, event => {
+    requireShell(event)
+    return { version: app.getVersion(), platform: process.platform, isPackaged: app.isPackaged }
+  })
+  ipcMain.handle(DESKTOP_IPC.getBackendStatus, async event => {
+    requireShell(event)
+    const result = await owned.getBackendStatus()
+    requireShell(event)
+    return result
+  })
+  ipcMain.handle(DESKTOP_IPC.getWorkspaceWindowState, event => {
+    requireShell(event)
+    return { windowId: 'main', snapshot: workspaceSnapshot }
+  })
+  ipcMain.handle(DESKTOP_IPC.saveWorkspaceWindowState, (event, value: unknown) => {
+    requireShell(event)
+    const snapshot = validateWorkspaceWindowSnapshot(value)
+    if (snapshot.windowId !== 'main') throw new Error('Foreign workspace window')
+    workspaceSnapshot = snapshot
+  })
+  const reportRendererReady = (event: IpcMainEvent, value: unknown) => {
+    if (!shellScope.allowed(event) || !isCurrent()) return
+    try {
+      const report = validateRendererReadyReport(value)
+      if ('resolvedTheme' in report) {
+        window.setBackgroundColor(resolveDesktopBackgroundColor(report.resolvedTheme))
+      } else if ((!report.surface || report.surface === 'main')
+        && (report.siteId === undefined || report.siteId === owned.siteId)
+        && (report.phase !== 'interactive' || report.siteId === owned.siteId)) {
+        // The renderer's report is diagnostic only, not independent backend health or admission proof.
+        console.info('NETCONSOLE_V2_RENDERER_PHASE', report.phase)
+      }
+    } catch { /* Reject malformed reports without logging caller payload. */ }
+  }
+  ipcMain.on(DESKTOP_IPC.rendererReady, reportRendererReady)
+  const removeStatus = owned.onBackendStatusChanged(status => {
+    if (!window.isDestroyed()) window.webContents.send(DESKTOP_IPC.backendStatusChanged, status)
   })
   try {
     await partition.cookies.set({
@@ -294,6 +347,10 @@ async function presentPersistentCatalog(
     return nextSite
   } finally {
     ipcMain.removeHandler(channel)
+    for (const shellChannel of shellChannels) ipcMain.removeHandler(shellChannel)
+    ipcMain.removeListener(DESKTOP_IPC.rendererReady, reportRendererReady)
+    removeStatus()
+    workspaceSnapshot = null
     if (!window.isDestroyed()) window.destroy()
     setWindow(undefined)
     await fileActionPending

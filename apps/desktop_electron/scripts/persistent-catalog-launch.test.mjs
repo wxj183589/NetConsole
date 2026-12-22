@@ -373,6 +373,9 @@ input.on('line', line => {
     }, { surface: 'product', timeoutMs: 3000, launchId: callerChoice })
     assert.equal(owned.launchId, effective)
     assert.equal(owned.siteId, siteId)
+    assert.deepEqual(await owned.getBackendStatus(), { state: 'ready', baseUrl: owned.baseUrl })
+    const statuses = []
+    const unsubscribe = owned.onBackendStatusChanged(value => statuses.push(value))
     assert.equal(await owned.exportStaticSnapshot('synthetic.json'), 'saved')
     assert.equal(await owned.exportTracksideApWorkbook('../outside.xlsx'), 'failed')
     assert.equal(await owned.exportTracksideApWorkbook('CON.xlsx'), 'failed')
@@ -390,6 +393,10 @@ input.on('line', line => {
     assert.equal(await owned.collectSwitchLldp(), 'failed')
     assert.equal(await owned.collectFitApOptical(), 'observed')
     assert.equal(await owned.collectFitApOptical(), 'failed')
+    await owned.close()
+    assert.deepEqual(statuses, [{ state: 'stopped' }])
+    assert.deepEqual(await owned.getBackendStatus(), { state: 'stopped' })
+    unsubscribe()
   } finally {
     await owned?.close()
     await unlink(executable)

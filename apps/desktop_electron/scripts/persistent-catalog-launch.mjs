@@ -301,6 +301,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   let closedEvent = false
   let protocolFailure = false
   let childExited = false
+  let childExitClean = false
   let announced
   let buffered = ''
   const shutdown = createCatalogChildShutdown(child, {
@@ -456,8 +457,31 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
       } catch { protocolFailure = true }
     }
   })
-  child.once('exit', () => {
+  const statusListeners = new Set()
+  const getBackendStatus = async () => {
+    if (childExited && childExitClean && closedEvent && !protocolFailure) return { state: 'stopped' }
+    if (childExited || protocolFailure || shutdown.requested() || announced === undefined || launchId === undefined) {
+      return { state: 'failed' }
+    }
+    try {
+      const baseUrl = await confirmCatalogReadiness({
+        port: announced, token, launchId, siteId, signal: AbortSignal.timeout(2000),
+      })
+      return childExited || protocolFailure || shutdown.requested()
+        ? { state: 'failed' } : { state: 'ready', baseUrl }
+    } catch { return { state: 'failed' } }
+  }
+  const onBackendStatusChanged = listener => {
+    statusListeners.add(listener)
+    return () => statusListeners.delete(listener)
+  }
+  child.once('exit', (code, signal) => {
     childExited = true
+    childExitClean = code === 0 && signal === null
+    for (const listener of statusListeners) {
+      try { listener({ state: childExitClean && closedEvent && !protocolFailure ? 'stopped' : 'failed' }) } catch { /* owner closed */ }
+    }
+    statusListeners.clear()
     if (actionPending) actionUncertain = true
     settleAction('unconfirmed')
   })
@@ -472,6 +496,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
           const baseUrl = await confirmCatalogReadiness({ port: announced, token, launchId, siteId, signal: deadline })
           if (!protocolFailure && !childExited) return Object.freeze({
             baseUrl, launchId, siteId, token, siteChoices: Object.freeze([...siteChoices]),
+            getBackendStatus, onBackendStatusChanged,
             ...(exportDirectory ? { exportDirectory, exportStaticSnapshot } : {}),
             ...(tracksideApExport ? { exportTracksideApWorkbook } : {}),
             ...(importSiteId ? { importSiteId, importStaticSnapshot } : {}),
