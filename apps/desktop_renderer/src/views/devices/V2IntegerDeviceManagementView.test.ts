@@ -314,6 +314,7 @@ it.each([[7, 8], ['9007199254740993', '9007199254740994']])('uses only trusted V
   mocks.getIntegerQuickPingHistory.mockResolvedValue({
     model: 'netconsole-v2-integer', schema_version: 1, site_id: siteId, launch_id: launchId,
     task_id: taskId, session_id: sessionId,
+    target: { device_id: 11, address_id: 21, role: "PRIMARY", approved_address: "127.0.0.1" },
     facts: [
       { probe_sequence: '1', received_at: '2026-12-22T00:00:00Z', outcome: 'NO_REPLY', rtt_ms: null },
       { probe_sequence: '2', received_at: '2026-12-22T00:00:01Z', outcome: 'REPLY', rtt_ms: 12 },
@@ -333,6 +334,8 @@ it.each([[7, 8], ['9007199254740993', '9007199254740994']])('uses only trusted V
   expect(wrapper.get('[data-testid="integer-quick-ping-state"]').text()).toContain('已完成')
   expect(wrapper.get('[data-testid="integer-quick-ping-history"]').text()).toContain('NO_REPLY')
   expect(wrapper.get('[data-testid="integer-quick-ping-history"]').text()).toContain('12 ms')
+  expect(wrapper.get('[data-testid="integer-quick-ping-history"]').text()).toContain('主管理地址 PRIMARY · 设备 ID 11 · 地址 ID 21 · 127.0.0.1')
+  expect(wrapper.get('[data-testid="quick-ping-loss-rate"]').text()).toBe('50%')
   expect(wrapper.get('[data-testid="integer-quick-ping-witness"]').text()).toContain('已保存')
   expect(wrapper.text()).toContain(launchId)
   expect(wrapper.text()).toContain('Task ' + String(taskId) + ' · Session ' + String(sessionId) + '')
@@ -372,18 +375,21 @@ it.each([[7, 8], ['9007199254740993', '9007199254740994']])('reads approved prio
     .mockResolvedValueOnce({
       model: 'netconsole-v2-integer', schema_version: 1, site_id: siteId, launch_id: launchId,
       prior_launch_id: priorLaunchId, task_id: wireTaskId, session_id: wireSessionId,
+      target: { device_id: 11, address_id: 22, role: "BACKUP", approved_address: null },
       has_more: true, next_cursor: 0,
       facts: [{ probe_sequence: 0, received_at: '2026-12-22T00:00:00Z', outcome: 'REPLY', rtt_ms: 11 }],
     })
     .mockResolvedValueOnce({
       model: 'netconsole-v2-integer', schema_version: 1, site_id: siteId, launch_id: launchId,
       prior_launch_id: priorLaunchId, task_id: wireTaskId, session_id: wireSessionId,
+      target: { device_id: 11, address_id: 22, role: "BACKUP", approved_address: null },
       has_more: true, next_cursor: 1,
       facts: [{ probe_sequence: 1, received_at: '2026-12-22T00:00:01Z', outcome: 'NO_REPLY', rtt_ms: null }],
     })
     .mockResolvedValueOnce({
       model: 'netconsole-v2-integer', schema_version: 1, site_id: siteId, launch_id: launchId,
       prior_launch_id: priorLaunchId, task_id: wireTaskId, session_id: wireSessionId,
+      target: { device_id: 11, address_id: 22, role: "BACKUP", approved_address: null },
       has_more: false, next_cursor: null,
       facts: [{ probe_sequence: 2, received_at: '2026-12-22T00:00:02Z', outcome: 'REPLY', rtt_ms: 13 }],
     })
@@ -403,6 +409,8 @@ it.each([[7, 8], ['9007199254740993', '9007199254740994']])('reads approved prio
   })
   expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-state"]').text()).toContain('已读取持久历史')
   expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-table"]').text()).toContain('11 ms')
+  expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-table"]').text()).toContain('备用管理地址 BACKUP · 设备 ID 11 · 地址 ID 22 · 原始 IP 未保留')
+  expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-table"]').text()).toContain('仍有后续样本')
 
   await wrapper.get('form.quick-ping-history-query').findAll('button').find(button => button.text() === '下一页')!.trigger('click')
   await flushPromises()
@@ -416,6 +424,8 @@ it.each([[7, 8], ['9007199254740993', '9007199254740994']])('reads approved prio
     priorLaunchId, afterProbeSequence: 1, limit: 1, signal: expect.any(AbortSignal),
   })
   expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-table"]').text()).toContain('13 ms')
+  expect(wrapper.get('[data-testid="quick-ping-loss-rate"]').text()).toBe('33.33%')
+  expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-table"]').text()).toContain('完整已批准任务')
   wrapper.unmount()
 })
 
@@ -839,5 +849,45 @@ it('submits and clears scoped backend search, aborting a stale prior query', asy
   await flushPromises()
   expect(wrapper.text()).toContain(exactDevice.name)
   expect(wrapper.text()).not.toContain('stale result')
+  wrapper.unmount()
+})
+
+
+it('refuses mixing historical address roles across pages and clears stale chart after revocation', async () => {
+  const siteId = '41', launchId = 'b'.repeat(32), priorLaunchId = 'a'.repeat(32)
+  mocks.listIntegerCatalogDevices.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
+  mocks.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
+  const base = { site_id: siteId, launch_id: launchId, prior_launch_id: priorLaunchId, task_id: 7, session_id: 8 }
+  const first = { ...base, has_more: true, next_cursor: 0, target: { device_id: 11, address_id: 21, role: 'PRIMARY', approved_address: null },
+    facts: [{ probe_sequence: 0, received_at: '2026-12-22T00:00:00Z', outcome: 'REPLY', rtt_ms: 0 }] }
+  mocks.getIntegerQuickPingHistory.mockResolvedValueOnce(first)
+    .mockResolvedValueOnce({ ...base, has_more: false, next_cursor: null, target: { device_id: 11, address_id: 22, role: 'BACKUP', approved_address: null },
+      facts: [{ probe_sequence: 1, received_at: '2026-12-22T00:00:01Z', outcome: 'NO_REPLY', rtt_ms: null }] })
+    .mockResolvedValueOnce(first)
+    .mockRejectedValueOnce(new ApiRequestError('revoked', 403))
+  const wrapper = mount(V2IntegerDeviceManagementView, {
+    props: { expectedSiteId: siteId, expectedLaunchId: launchId, persistentReadOnly: true, productSurface: true },
+    global: { stubs: { NcDataTable: tableStub, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
+  })
+  await flushPromises()
+  await wrapper.get('[aria-label="prior launch ID"]').setValue(priorLaunchId)
+  await wrapper.get('[aria-label="prior task ID"]').setValue('7')
+  await wrapper.get('[aria-label="prior session ID"]').setValue('8')
+  const form = wrapper.get('form.quick-ping-history-query')
+  const next = () => form.findAll('button').find(button => button.text() === '下一页')!.trigger('click')
+  await form.trigger('submit')
+  await flushPromises()
+  expect(wrapper.get('[data-testid="quick-ping-rtt-range"]').text()).toBe('0 ms')
+  await next()
+  await flushPromises()
+  expect(wrapper.find('[data-testid="integer-quick-ping-prior-history-table"]').exists()).toBe(false)
+  expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-error"]').text()).toContain('上一页不一致')
+  await form.trigger('submit')
+  await flushPromises()
+  await next()
+  await flushPromises()
+  expect(wrapper.find('[data-testid="integer-quick-ping-prior-history-table"]').exists()).toBe(false)
+  expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-state"]').text()).toContain('授权不可用')
+  expect(mocks.startIntegerQuickPing).not.toHaveBeenCalled()
   wrapper.unmount()
 })

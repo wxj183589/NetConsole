@@ -226,6 +226,9 @@ def test_native_fping_product_run_and_independently_approved_history_reopen(
         cold = client.get(f"{route}/history", headers=restarted_headers, params=cold_params)
         assert cold.status_code == 200, cold.text
         assert cold.json()["facts"] == current.json()["facts"]
+        target = {"device_id": encode_id(request.device_id), "address_id": encode_id(request.address_id), "role": request.role}
+        assert current.json()["target"] == {**target, "approved_address": "127.0.0.1"}
+        assert cold.json()["target"] == {**target, "approved_address": None}
         assert cold.json()["prior_launch_id"] == correlation["launch_id"] and cold.json()["launch_id"] == restarted
         assert client.post(f"{route}/start", headers=restarted_headers, params={
             "site_id": params["site_id"], "launch_id": restarted,

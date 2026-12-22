@@ -5,11 +5,13 @@ import { apiErrorDetail } from '../../api/client'
 import {
   getIntegerCatalogDevice, getIntegerCatalogSiteProfile, getIntegerQuickPingHistory, listIntegerCatalogDevices, listIntegerCatalogOrganizations,
   integerQuickPingIdText, quickPingScopeMatches, validIntegerId, startIntegerQuickPing, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerCatalogOrganization,
-  formatQuickPingCorrelation, parseQuickPingCorrelation, type IntegerQuickPingFact, type IntegerWireId,
+  formatQuickPingCorrelation, parseQuickPingCorrelation, quickPingHistoryTarget, type IntegerQuickPingFact, type IntegerWireId,
 } from '../../api/v2IntegerCatalog'
 import V2FitApOpticalPanel from './V2FitApOpticalPanel.vue'
 import V2IntegerSyslogView from './V2IntegerSyslogView.vue'
 import V2IntegerHeartbeatView from './V2IntegerHeartbeatView.vue'
+import V2QuickPingHistorySummary from './V2QuickPingHistorySummary.vue'
+import { validateQuickPingHistoryFacts } from './v2QuickPingHistoryChart'
 import V2SwitchLldpPanel from './V2SwitchLldpPanel.vue'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
@@ -78,6 +80,7 @@ const quickPingSessionId = ref('')
 const quickPingCorrelationStatus = ref('')
 const quickPingWitness = ref<'PERSISTED' | 'UNCONFIRMED' | 'NOT_REQUESTED'>()
 const quickPingFacts = ref<IntegerQuickPingFact[]>([])
+const quickPingTarget = ref<ReturnType<typeof quickPingHistoryTarget>>()
 const quickPingStarted = ref(false)
 type PriorQuickPingHistoryState = 'idle' | 'loading' | 'loaded' | 'unauthorized' | 'failed'
 interface PriorQuickPingHistoryScope {
@@ -95,6 +98,7 @@ const priorHistoryReceivedBefore = ref('')
 const priorHistoryState = ref<PriorQuickPingHistoryState>('idle')
 const priorHistoryError = ref('')
 const priorHistoryFacts = ref<IntegerQuickPingFact[]>([])
+const priorHistoryTarget = ref<ReturnType<typeof quickPingHistoryTarget>>()
 const priorHistoryHasMore = ref(false)
 const priorHistoryNextCursor = ref<number | null>(null)
 const priorHistoryPageCount = ref(0)
@@ -309,6 +313,7 @@ function resetQuickPing(): void {
   quickPingCorrelationStatus.value = ''
   quickPingWitness.value = undefined
   quickPingFacts.value = []
+  quickPingTarget.value = undefined
   quickPingStarted.value = false
 }
 
@@ -330,8 +335,10 @@ const priorHistoryCanNext = computed(() => priorHistoryState.value === 'loaded'
   && priorHistoryHasMore.value && priorHistoryNextCursor.value !== null
   && priorHistoryPageCount.value < 3 && Boolean(priorHistoryScope.value))
 
-function quickPingRtt(fact: IntegerQuickPingFact): string {
-  return fact.outcome === 'NO_REPLY' || fact.rtt_ms == null ? 'NO_REPLY' : `${fact.rtt_ms} ms`
+
+function targetLabel(target: ReturnType<typeof quickPingHistoryTarget>): string | undefined {
+  if (!target) return undefined
+  return `${target.role === 'PRIMARY' ? '主管理地址 PRIMARY' : '备用管理地址 BACKUP'} · 设备 ID ${target.deviceId} · 地址 ID ${target.addressId} · ${target.approvedAddress ?? '原始 IP 未保留'}`
 }
 
 async function copyQuickPingCorrelation(): Promise<void> {
@@ -374,6 +381,7 @@ function resetPriorQuickPingHistory(): void {
   priorHistoryState.value = 'idle'
   priorHistoryError.value = ''
   priorHistoryFacts.value = []
+  priorHistoryTarget.value = undefined
   priorHistoryHasMore.value = false
   priorHistoryNextCursor.value = null
   priorHistoryPageCount.value = 0
@@ -410,6 +418,7 @@ async function queryPriorQuickPingHistory(afterProbeSequence?: number, requested
   if (afterProbeSequence === undefined) {
     priorHistoryScope.value = scope
     priorHistoryFacts.value = []
+    priorHistoryTarget.value = undefined
     priorHistoryHasMore.value = false
     priorHistoryNextCursor.value = null
     priorHistoryPageCount.value = 0
@@ -445,11 +454,18 @@ async function queryPriorQuickPingHistory(afterProbeSequence?: number, requested
       || typeof history.has_more !== 'boolean' || (nextCursor !== null && nextCursor !== undefined
         && (!Number.isInteger(nextCursor) || nextCursor < 0 || nextCursor > 2))
       || nextCursor === undefined || history.has_more !== (nextCursor !== null)
+      || !validateQuickPingHistoryFacts(history.facts, afterProbeSequence ?? -1)
       || history.facts.length > priorHistoryPageSize
       || priorHistoryFacts.value.length + history.facts.length > 3
+      || (history.has_more && (history.facts.length !== 1 || Number(history.facts[0]?.probe_sequence) !== nextCursor || nextCursor === 2))
     ) {
       throw new Error('Host 返回的 prior-run History scope 或分页元数据不匹配，未显示结果')
     }
+    const returnedTarget = quickPingHistoryTarget(history.target)
+    if (afterProbeSequence !== undefined && JSON.stringify(returnedTarget) !== JSON.stringify(priorHistoryTarget.value)) {
+      throw new Error('Host 返回的 prior-run 地址身份与上一页不一致，未显示混合结果')
+    }
+    priorHistoryTarget.value = returnedTarget
     priorHistoryFacts.value = afterProbeSequence === undefined
       ? history.facts : [...priorHistoryFacts.value, ...history.facts]
     priorHistoryHasMore.value = history.has_more
@@ -460,6 +476,12 @@ async function queryPriorQuickPingHistory(afterProbeSequence?: number, requested
     if (request.signal.aborted || generation !== priorHistoryGeneration || priorHistoryRequest !== request) return
     const detail = apiErrorDetail(cause)
     priorHistoryState.value = detail.status === 403 ? 'unauthorized' : 'failed'
+    // Revocation or a mismatched page cannot leave stale statistics visible.
+    priorHistoryFacts.value = []
+    priorHistoryTarget.value = undefined
+    priorHistoryHasMore.value = false
+    priorHistoryNextCursor.value = null
+    priorHistoryPageCount.value = 0
     priorHistoryError.value = detail.status === 403
       ? 'Host 未批准或已撤销 prior-run Quick Ping History，未读取持久历史'
       : detail.message
@@ -481,6 +503,7 @@ async function startQuickPing(): Promise<void> {
   quickPingState.value = 'starting'
   quickPingError.value = ''
   quickPingFacts.value = []
+  quickPingTarget.value = undefined
   quickPingLaunchId.value = ''
   quickPingTaskId.value = ''
   quickPingSessionId.value = ''
@@ -516,11 +539,12 @@ async function startQuickPing(): Promise<void> {
       props.expectedSiteId, props.expectedLaunchId, taskId, sessionId, { signal: request.signal },
     )
     if (request.signal.aborted) return
-    if (!quickPingScopeMatches(history, props.expectedSiteId, props.expectedLaunchId) || integerQuickPingIdText(history.task_id) !== taskId || integerQuickPingIdText(history.session_id) !== sessionId) {
+    if (!quickPingScopeMatches(history, props.expectedSiteId, props.expectedLaunchId) || integerQuickPingIdText(history.task_id) !== taskId || integerQuickPingIdText(history.session_id) !== sessionId || !validateQuickPingHistoryFacts(history.facts)) {
       quickPingState.value = 'unfinished'
       quickPingError.value = 'Quick Ping History 与本次受信任务不匹配'
       return
     }
+    quickPingTarget.value = quickPingHistoryTarget(history.target)
     quickPingFacts.value = history.facts
     quickPingState.value = 'completed'
   } catch (cause) {
@@ -628,15 +652,8 @@ onBeforeUnmount(() => {
         完成证据：{{ { PERSISTED: '已保存', UNCONFIRMED: '未确认', NOT_REQUESTED: '未请求' }[quickPingWitness] }}；历史读取仍需独立授权。
       </p>
       <p v-if="quickPingError" data-testid="integer-quick-ping-error" role="alert">{{ quickPingError }}</p>
-      <table v-if="quickPingFacts.length" data-testid="integer-quick-ping-history">
-        <thead><tr><th>序号</th><th>接收时间</th><th>结果</th><th>RTT</th></tr></thead>
-        <tbody>
-          <tr v-for="fact in quickPingFacts" :key="String(fact.probe_sequence)">
-            <td>{{ fact.probe_sequence }}</td><td>{{ fact.received_at }}</td>
-            <td>{{ fact.outcome === 'NO_REPLY' ? 'NO_REPLY' : 'REPLY' }}</td><td>{{ quickPingRtt(fact) }}</td>
-          </tr>
-        </tbody>
-      </table>
+      <V2QuickPingHistorySummary v-if="quickPingFacts.length && quickPingState === 'completed'" data-testid="integer-quick-ping-history"
+        :facts="quickPingFacts" :target-label="targetLabel(quickPingTarget)" />
       <p v-else-if="quickPingState === 'completed'">没有历史样本</p>
     </section>
     <section v-if="productSurface && persistentReadOnly" class="integer-quick-ping prior-history" aria-label="V2 Quick Ping 已批准历史">
@@ -669,16 +686,8 @@ onBeforeUnmount(() => {
         本次查询接收时间：[{{ priorHistoryScope.receivedFrom }}, {{ priorHistoryScope.receivedBefore }})
       </p>
       <p v-if="priorHistoryError" data-testid="integer-quick-ping-prior-history-error" role="alert">{{ priorHistoryError }}</p>
-      <table v-if="priorHistoryFacts.length" data-testid="integer-quick-ping-prior-history-table">
-        <caption>Host 已批准的持久 History</caption>
-        <thead><tr><th>序号</th><th>接收时间</th><th>结果</th><th>RTT</th></tr></thead>
-        <tbody>
-          <tr v-for="fact in priorHistoryFacts" :key="String(fact.probe_sequence)">
-            <td>{{ fact.probe_sequence }}</td><td>{{ fact.received_at }}</td>
-            <td>{{ fact.outcome === 'NO_REPLY' ? 'NO_REPLY' : 'REPLY' }}</td><td>{{ quickPingRtt(fact) }}</td>
-          </tr>
-        </tbody>
-      </table>
+      <V2QuickPingHistorySummary v-if="priorHistoryFacts.length && priorHistoryState === 'loaded'" data-testid="integer-quick-ping-prior-history-table"
+        :facts="priorHistoryFacts" :target-label="targetLabel(priorHistoryTarget)" :has-more="priorHistoryHasMore" :filtered="Boolean(priorHistoryScope?.receivedFrom)" />
       <p v-else-if="priorHistoryState === 'loaded'">{{ priorHistoryScope?.receivedFrom ? '已批准的持久历史中没有符合时间范围的样本' : '没有已批准的持久历史样本' }}</p>
     </section>
     <details v-if="persistentReadOnly" class="catalog-organizations">
@@ -794,8 +803,6 @@ onBeforeUnmount(() => {
 .quick-ping-header h2 { margin: 0; font-size: 16px; }
 .quick-ping-header span, .quick-ping-identifiers { color: var(--nc-text-muted); font-size: 13px; }
 .integer-quick-ping p { margin: 0; }
-.integer-quick-ping table { width: 100%; border-collapse: collapse; }
-.integer-quick-ping th, .integer-quick-ping td { padding: 6px 8px; border-bottom: 1px solid var(--el-border-color-lighter); text-align: left; }
 .quick-ping-history-query { display: flex; align-items: end; flex-wrap: wrap; gap: 8px; }
 .quick-ping-history-query label { display: flex; flex-direction: column; gap: 3px; color: var(--nc-text-muted); font-size: 12px; }
 .quick-ping-history-query input { min-width: 160px; padding: 5px 7px; border: 1px solid var(--el-border-color); border-radius: 4px; }

@@ -475,6 +475,7 @@ def test_protected_history_intent_is_not_dispatch_authority_and_is_reread(enroll
         assert response.json() == {
             **params, "task_id": 15, "session_id": 16, "facts": [],
             "model": "netconsole-v2-integer", "schema_version": 1,
+            "target": {"device_id": 13, "address_id": 14, "role": "PRIMARY", "approved_address": None},
         }
         assert response.headers["cache-control"] == "no-store"
         revoked = True

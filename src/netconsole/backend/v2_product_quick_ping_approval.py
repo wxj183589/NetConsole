@@ -133,6 +133,7 @@ def read_product_prior_quick_ping_history(
     prior_launch_id: str,
     task_id: int,
     session_id: int,
+    include_target: bool = False,
 ):
     """Read one prior run using a fresh protected Host intent, never a dispatch grant.
 
@@ -142,5 +143,5 @@ def read_product_prior_quick_ping_history(
     with _hold_product_quick_ping_history_approval(selection, receipt, current_launch_id) as approval:
         return read_prior_quick_ping_history(
             enrollment, current_launch_id=current_launch_id, prior_launch_id=prior_launch_id,
-            task_id=task_id, session_id=session_id, read_host_approval=lambda: approval,
+            task_id=task_id, session_id=session_id, read_host_approval=lambda: approval, include_target=include_target,
         )

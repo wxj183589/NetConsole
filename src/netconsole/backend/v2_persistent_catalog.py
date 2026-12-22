@@ -25,7 +25,7 @@ from netconsole.backend.v2_persistent_heartbeat_history import (
 from netconsole.backend.v2_product_heartbeat_approval import ProductHeartbeatFactory
 from netconsole.backend.v2_product_syslog_approval import ProductSyslogFactory
 from netconsole.backend.v2_persistent_quick_ping_history import (
-    TrustedQuickPingHistoryReader, TrustedQuickPingPriorRunReader, page_verified_quick_ping_history,
+    TrustedQuickPingHistoryReader, TrustedQuickPingPriorRunReader, VerifiedQuickPingPriorHistory, page_verified_quick_ping_history,
     parse_quick_ping_history_range,
 )
 from netconsole.backend.v2_persistent_switch_lldp import install_persistent_switch_lldp_route
@@ -464,8 +464,17 @@ def open_v2_persistent_catalog(
             try:
                 if prior_launch_id is None:
                     probes = quick_ping_history.read()
+                    target = quick_ping_history.approval.start.scope.approved_request
+                    approved_address = quick_ping_history.approval.start.approved_address
                 else:
-                    probes = quick_ping_prior_history.read_proof(prior_launch_id, requested_task, requested_session)
+                    verified = quick_ping_prior_history.read_proof(prior_launch_id, requested_task, requested_session)
+                    if type(verified) is not VerifiedQuickPingPriorHistory or encode_id(verified.target.site_id) != binding["site_id"]:
+                        raise PermissionError("Quick Ping historical target scope unconfirmed")
+                    probes, target = verified.probes, verified.target
+                    # The independent prior completion witness retains integer
+                    # address identity, not the original literal IP. Never infer
+                    # a historical address from current mutable Static.
+                    approved_address = None
                     if paged:
                         probes, cursor = page_verified_quick_ping_history(
                             probes, after=after_probe_sequence, limit=3 if limit is None else limit,
@@ -479,6 +488,8 @@ def open_v2_persistent_catalog(
             return {
                 **binding, **page_meta, "task_id": encode_id(requested_task), "session_id": encode_id(requested_session),
                 **({"prior_launch_id": prior_launch_id} if prior_launch_id is not None else {}),
+                "target": {"device_id": encode_id(target.device_id), "address_id": encode_id(target.address_id),
+                           "role": target.role, "approved_address": approved_address},
                 "facts": [
                     {"probe_sequence": p.probe_sequence, "received_at": p.received_at,
                      "outcome": p.outcome, "rtt_ms": p.rtt_ms}
