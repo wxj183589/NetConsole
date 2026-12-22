@@ -6,7 +6,7 @@ vi.mock('./client', () => ({ apiRequest: request }))
 
 describe('native organization creation', () => {
   it('dispatches one exact integer organization POST without coalescing', async () => {
-    const payload = { name: 'Station', kind: 'station' as const, parent_org_id: '9007199254740993' }
+    const payload = { name: 'Station', kind: 'station' as const, parent_id: '9007199254740993' }
     const receipt = { site_id: 7, launch_id: 'a'.repeat(32), org_id: 9 }
     request.mockResolvedValue(receipt)
     expect(await createIntegerCatalogOrganization('7', payload)).toEqual(receipt)

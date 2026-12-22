@@ -87,7 +87,7 @@ describe('mature native organization workspace', () => {
     await enterCreate(wrapper)
     await button(wrapper, '保存').trigger('click'); await flushPromises()
     expect(m.create).toHaveBeenCalledTimes(1)
-    expect(m.create).toHaveBeenCalledWith(site, { name: 'New Station', kind: 'station', parent_org_id: highId })
+    expect(m.create).toHaveBeenCalledWith(site, { name: 'New Station', kind: 'station', parent_id: highId })
     expect(m.organizations.mock.calls.length).toBeGreaterThan(1)
     expect(m.list.mock.lastCall?.[1].organization).toBe(id)
     expect(wrapper.text()).toContain('已新增组织并重新读取实际资料')

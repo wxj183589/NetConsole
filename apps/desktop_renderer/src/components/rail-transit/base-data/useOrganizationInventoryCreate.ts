@@ -79,7 +79,7 @@ export function useOrganizationInventoryCreate(
     const site = scope.expectedSiteId, launch = scope.expectedLaunchId, stamp = generation
     if (!active(site, launch, stamp)) return
     const parent = form.parent
-    const payload = { name: form.name.trim(), kind: form.kind, parent_org_id: wireParent(parent) }
+    const payload = { name: form.name.trim(), kind: form.kind, parent_id: wireParent(parent) }
     busy.value = true
     error.value = ''
     notice.value = undefined

@@ -6,7 +6,7 @@ export type IntegerOrganizationKind = 'station' | 'depot' | 'parking_yard' | 'ot
 export interface IntegerOrganizationCreate {
   name: string
   kind: IntegerOrganizationKind
-  parent_org_id: IntegerWireId
+  parent_id: IntegerWireId
 }
 
 interface IntegerOrganizationReceipt {
