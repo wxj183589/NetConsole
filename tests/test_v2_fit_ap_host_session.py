@@ -15,7 +15,7 @@ from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
 from test_v2_persistent_fit_ap_optical import native_optics  # noqa: F401
-from test_v2_product_fit_ap_optical_approval import protected_optical  # noqa: F401
+from test_v2_product_fit_ap_optical_approval import optical_product_child, protected_optical  # noqa: F401
 
 _USER, _PASSWORD = "synthetic-operator", "synthetic-ephemeral-password"
 _PROMPT = b"<LAB-FITAP>"
@@ -309,12 +309,12 @@ def test_actual_connect_setup_watchdog_closes_only_owned_loopback_socket(loopbac
     assert not worker.is_alive() and not failures
 
 
-def test_actual_protected_product_post_owns_ephemeral_comware_session(protected_optical, simulator, monkeypatch):  # noqa: F811
+def test_actual_product_child_post_owns_ephemeral_comware_session(optical_product_child, simulator, monkeypatch):  # noqa: F811
     from fastapi.testclient import TestClient
 
     from netconsole.backend import v2_product_fit_ap_optical_approval as product
 
-    f = protected_optical
+    f, exercise = optical_product_child
     port, commands, finished = simulator
     id_ = f.site.register_management_address(f.slot.target.request.fit_ap_id, f.slot.target.request.role, "127.0.0.1")
     f.params["address_id"] = str(id_)
@@ -328,21 +328,57 @@ def test_actual_protected_product_post_owns_ephemeral_comware_session(protected_
         calls.append(scope)
         return host.HostFitApSshCredential(scope, port, _USER, _PASSWORD)
 
-    owner = product.ProductFitApOpticalOwner(
-        f.selection, f.receipt, "a"*32, credential_provider=credentials,
-        budget=f.budget, sample=lambda: ResourceSample(f.budget.disk_soft_bytes+1),
-    )
-    assert not calls and not f.proof.exists()
-    with TestClient(f.app(owner)) as client:
-        headers = {"x-netconsole-session": "b"*32}
-        path = "/api/v2/integer/catalog/fit-ap-optical"
-        assert client.post(path+"/collect", params=f.params, headers=headers, json={"password": "bad"}).status_code == 400
+    def callback(app, kwargs):
+        owner = kwargs["fit_ap_optical_owner"]
+        assert type(owner) is product.ProductFitApOpticalOwner
         assert not calls and not f.proof.exists()
-        result = client.post(path+"/collect", params=f.params, headers=headers)
-        assert result.status_code == 200 and result.json()["status"] == "observed", result.text
-        read = client.get(path, params=f.params, headers=headers)
-        assert read.status_code == 200 and read.json()["items"][0]["rx_dbm"] == -7.55
-    owner.request_shutdown()
-    assert owner.shutdown_drained and finished.wait(3)
+        with TestClient(app) as client:
+            headers = {"x-netconsole-session": "b"*32}
+            path = "/api/v2/integer/catalog/fit-ap-optical"
+            assert client.post(path+"/collect", params=f.params, headers=headers, json={"password": "bad"}).status_code == 400
+            assert not calls and not f.proof.exists()
+            result = client.post(path+"/collect", params=f.params, headers=headers)
+            assert result.status_code == 200 and result.json()["status"] == "observed", result.text
+            read = client.get(path, params=f.params, headers=headers)
+            assert read.status_code == 200 and read.json()["items"][0]["rx_dbm"] == -7.55
+        app.state.request_quick_ping_shutdown()
+        assert owner.shutdown_drained and app.state.probe_owned_shutdown() == "closed" and finished.wait(3)
+
+    exercise(callback, with_session=False, credential_provider=credentials)
     assert len(calls) == 1 and commands.count(b"display transceiver diagnosis interface") == 1
     assert b"GigabitEthernet1/0/2" in f.raw.read_bytes()
+
+
+def test_product_child_never_reads_credential_without_native_launch(optical_product_child):  # noqa: F811
+    from fastapi.testclient import TestClient
+
+    f, exercise = optical_product_child
+
+    def callback(app, kwargs):
+        assert "fit_ap_optical_owner" not in kwargs
+        with TestClient(app) as client:
+            response = client.post(
+                "/api/v2/integer/catalog/fit-ap-optical/collect",
+                params=f.params, headers={"x-netconsole-session": "b"*32},
+            )
+            assert response.status_code == 403
+
+    exercise(callback, with_session=False, native_launch=False,
+             credential_provider=lambda *_a: pytest.fail("unauthorized credential lookup"))
+    assert not f.proof.exists()
+
+
+def test_credential_provider_failure_does_not_export_secret_or_open_socket(loopback_slot, monkeypatch):
+    _, slot, _ = loopback_slot
+    budget = ResourceBudget()
+    monkeypatch.setattr(host.socket, "create_connection", lambda *_a, **_kw: pytest.fail("unapproved socket"))
+
+    def credentials(_scope):
+        raise RuntimeError(_PASSWORD)
+
+    with pytest.raises(PermissionError, match="credential unavailable") as failure, host.open_native_fit_ap_ssh_session(
+        slot, credential_provider=credentials, budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes+1),
+        stop=Event(),
+    ):
+        pytest.fail("failed credential provider became a session")
+    assert _PASSWORD not in str(failure.value)

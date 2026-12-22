@@ -77,7 +77,10 @@ def _close_owned(session, owned: socket.socket) -> None:
     finally:
         # This is the independently opened, finite direct socket, never a shared
         # relay. Closing it first bounds failed CLI logout/handshake cleanup.
-        _close_socket(owned)
+        try:
+            _close_socket(owned)
+        except OSError:
+            raise HostFitApSshCloseUnconfirmed("FIT-AP SSH socket close unconfirmed") from None
     if session is not None:
         try:
             session.disconnect()
@@ -153,6 +156,8 @@ def _open_direct(approval, credential, stop, *, connector):
             watcher.join(_CLOSE_SECONDS)
         if owned is not None:
             _close_owned(session, owned)
+        if watcher is not None and watcher.is_alive():
+            raise HostFitApSshCloseUnconfirmed("FIT-AP SSH setup monitor exit unconfirmed")
         if stop.is_set():
             raise InterruptedError("FIT-AP SSH setup cancelled") from None
         if interrupted.is_set():
@@ -204,7 +209,10 @@ def open_native_fit_ap_ssh_session(
         ) as site:
             if _read_current_fit_ap_address(site, approval.capture.target) != approval.target.approved_address:
                 raise PermissionError("FIT-AP SSH target is no longer current in the approved Static scope")
-            credential = credential_provider(approval.target)
+            try:
+                credential = credential_provider(approval.target)
+            except Exception:
+                raise PermissionError("approved FIT-AP SSH credential unavailable") from None
             if type(credential) is not HostFitApSshCredential or credential.target != approval.target:
                 raise PermissionError("FIT-AP SSH credential scope differs from approved target")
             _check_start(stop, budget, sample)

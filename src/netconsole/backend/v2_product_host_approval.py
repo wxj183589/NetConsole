@@ -23,6 +23,7 @@ from netconsole.backend.v2_product_syslog_evidence import (
     ProtectedSyslogSegmentEvidence, verify_native_syslog_enrollment,
 )
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApCredentialProvider
 from netconsole.application.rail_transit.v2_persistent_fit_ap import H3cOpticalSession
 from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatalogEnrollment
 from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt, ApprovedCatalogSelection, _hex
@@ -95,22 +96,28 @@ class ProductCollectorApprovalProvider:
     def __init__(
         self, syslog_builder: SyslogApprovalBuilder | None = None, *,
         fit_ap_optical_session: H3cOpticalSession | None = None,
+        fit_ap_optical_credential_provider: HostFitApCredentialProvider | None = None,
         fit_ap_optical_budget: ResourceBudget | None = None,
         fit_ap_optical_sample: Callable[[], ResourceSample] | None = None,
     ) -> None:
         self._syslog = ProductSyslogApprovalProvider(syslog_builder)
-        # An independently authorized Host may inject an already-open
-        # session. The default packaged provider creates no H3C connection.
-        if fit_ap_optical_session is not None and (
-            not callable(getattr(fit_ap_optical_session, "send_command_timing", None))
-            or type(fit_ap_optical_budget) is not ResourceBudget or not callable(fit_ap_optical_sample)
-        ):
-            raise TypeError("product FIT-AP optical requires a Host session and resource evidence")
-        if fit_ap_optical_session is None and (
-            fit_ap_optical_budget is not None or fit_ap_optical_sample is not None
-        ):
+        # An independently authorized Host may inject its already-open
+        # session or an ephemeral, exact-scope credential provider. The
+        # default packaged provider obtains neither and opens no H3C connection.
+        if fit_ap_optical_session is not None and fit_ap_optical_credential_provider is not None:
+            raise TypeError("product FIT-AP optical requires only one independent Host session source")
+        if fit_ap_optical_session is not None and not callable(getattr(fit_ap_optical_session, "send_command_timing", None)):
+            raise TypeError("product FIT-AP optical requires a Host session")
+        if fit_ap_optical_credential_provider is not None and not callable(fit_ap_optical_credential_provider):
+            raise TypeError("product FIT-AP optical requires a scoped Host credential provider")
+        supplied = fit_ap_optical_session is not None or fit_ap_optical_credential_provider is not None
+        if supplied and (type(fit_ap_optical_budget) is not ResourceBudget or not callable(fit_ap_optical_sample)):
+            raise TypeError("product FIT-AP optical requires Host resource evidence")
+        if not supplied and (fit_ap_optical_budget is not None or fit_ap_optical_sample is not None):
             raise TypeError("product FIT-AP optical resource evidence alone confers no session")
-        self._optical = (fit_ap_optical_session, fit_ap_optical_budget, fit_ap_optical_sample)
+        self._optical = (
+            fit_ap_optical_session, fit_ap_optical_credential_provider, fit_ap_optical_budget, fit_ap_optical_sample,
+        )
 
     def bind(
         self, selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, launch_id: str, *,
@@ -125,11 +132,12 @@ class ProductCollectorApprovalProvider:
         heartbeat = bind_product_heartbeat_factory(selection, receipt, launch_id) if allow_launch_bound else None
         heartbeat_history = bind_product_heartbeat_history(selection, receipt, launch_id)
         optical = None
-        session, budget, sample = self._optical
-        if allow_launch_bound and session is not None:
+        session, credential_provider, budget, sample = self._optical
+        if allow_launch_bound and (session is not None or credential_provider is not None):
             try:
                 optical = ProductFitApOpticalOwner(
-                    selection, receipt, launch_id, session=session, budget=budget, sample=sample,
+                    selection, receipt, launch_id, session=session, credential_provider=credential_provider,
+                    budget=budget, sample=sample,
                 )
             except (OSError, ValueError, TypeError, RuntimeError):
                 # A missing or revoked optical grant must not block Catalog.
