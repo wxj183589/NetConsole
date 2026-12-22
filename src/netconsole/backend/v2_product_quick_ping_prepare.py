@@ -175,6 +175,7 @@ def prepare_fixed_product_quick_ping(
         # Once publication is attempted, preserve ambiguous state even if a
         # later check could observe zero bytes. Never retry over the slot.
         _write_marker_handle(handle, data)
+        control.api.rewind(handle)
         if control.api.read_snapshot(handle, control.api.snapshot_length(handle, len(data))) != data:
             raise RuntimeError("product Quick Ping grant readback is unconfirmed")
         return admitted

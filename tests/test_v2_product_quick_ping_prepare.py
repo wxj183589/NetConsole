@@ -43,7 +43,7 @@ def scenario(monkeypatch):
         grant=b"", calls=[], grant_id="6" * 32, missing=False, open_writers=0, open_intents=0,
         provisioning_fails=False, writing_fails=False, writing_fails_empty=False,
         prepublish_nonempty=False, prepublish_unreadable=False, abandon_fails=False, clock=_CLOCK,
-        grants_opened=[],
+        grants_opened=[], grant_position=0, rewind_fails=False,
     )
     admitted = AdmittedQuickPing(_SITE, 10, 15, 16)
 
@@ -79,6 +79,19 @@ def scenario(monkeypatch):
             assert not fake.open_writers
         return "grant", SimpleNamespace(volume=1, file_id=bytes.fromhex(fake.grant_id))
 
+    def rewind(handle):
+        assert fake.open_writers == 1 and handle == "grant"
+        assert fake.grant_position == len(fake.grant) > 0
+        if fake.rewind_fails:
+            raise OSError("confirmed write, rewind unavailable")
+        fake.grant_position = 0
+
+    def read(handle, count):
+        if handle == "intent":
+            return raw(handle)[:count]
+        position = fake.grant_position if fake.open_writers else 0
+        return raw(handle)[position:position + count]
+
     @contextmanager
     def protected(path):
         assert path == location.directory
@@ -86,7 +99,7 @@ def scenario(monkeypatch):
             volume_id=_VOLUME, file_id=location.file_id,
             api=SimpleNamespace(
                 open_checked=open_checked, snapshot_length=length,
-                read_snapshot=lambda handle, count: raw(handle)[:count],
+                read_snapshot=read, rewind=rewind,
             ),
             acl=SimpleNamespace(check=lambda handle, protected: None),
         )
@@ -125,6 +138,7 @@ def scenario(monkeypatch):
         if fake.writing_fails_empty:
             raise OSError("synthetic write attempted without confirmed bytes")
         fake.grant = data
+        fake.grant_position = len(data)
         if fake.writing_fails:
             raise OSError("synthetic flush status unknown")
 
@@ -295,3 +309,14 @@ def test_local_cli_displays_exact_protected_scope_and_requires_prepare(scenario,
         assert f.fake.grant
     else:
         assert f.fake.calls == [] and f.fake.grant == b""
+
+
+
+def test_rewind_failure_retains_published_evidence_without_abandon_or_retry(scenario):
+    f = scenario
+    f.fake.rewind_fails = True
+    with pytest.raises(OSError, match="rewind unavailable"):
+        host.prepare_fixed_product_quick_ping(f.operator, confirm=lambda _: True)
+    assert f.fake.grant and f.fake.calls == ["admit", "provision", "publish"]
+    with pytest.raises(ValueError, match="native size exceeds limit"):
+        host.prepare_fixed_product_quick_ping(f.operator, confirm=lambda _: pytest.fail("retried publication"))
