@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { bindCatalogWindowTitle, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, runCatalogSiteWindows } from './persistent-catalog-switch.mjs'
+import { bindCatalogWindowTitle, catalogCollectorSourcePreparationMenu, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, runCatalogSiteWindows } from './persistent-catalog-switch.mjs'
 
 const a = '9007199254740993'
 const b = '9007199254740994'
@@ -94,6 +94,9 @@ test('Quick Ping native menu explains the independent operator path without auth
   assert.equal(notices.length, 1)
   assert.match(notices[0].message, /独立批准.*不验证或授予权限/)
   assert.match(notices[0].detail, /关闭 V2 产品后/)
+  assert.match(notices[0].detail, /--preview-intent.*--stage-intent/s)
+  assert.match(notices[0].detail, /预览仅只读.*CONFIRM INTENT/s)
+  assert.match(notices[0].detail, /不重复签发|不要重复签发/)
   assert.match(notices[0].detail, /--inspect-intent/)
   assert.match(notices[0].detail, /--verify-intent/)
   assert.match(notices[0].detail, /READY_FOR_EXPLICIT_PREPARE.*--confirm-prepare/s)
@@ -106,7 +109,7 @@ test('packaged preparation notice prints the exact frozen interactive command, n
   assert.equal(notices.length, 1)
   const detail = notices[0].detail
   assert.match(detail, /安装目录中的 Windows 本地交互控制台/)
-  for (const mode of ['inspect-intent', 'verify-intent', 'confirm-prepare']) {
+  for (const mode of ['preview-intent', 'stage-intent', 'inspect-intent', 'verify-intent', 'confirm-prepare']) {
     assert.ok(detail.includes(`.\\resources\\backend\\NetConsoleBackend.exe --v2-quick-ping-prepare --${mode}`))
   }
   assert.match(detail, /键入 PREPARE/)
@@ -184,5 +187,26 @@ test('native-launch menu only instructs exact interactive identity preparation s
     assert.match(detail, /独立操作员提供与该启动 ID 匹配的业务采集授权/)
     assert.match(detail, /不会覆盖或自动删除/)
     assert.doesNotMatch(detail, /--allow-production-write|--operator-directory|--start/)
+  }
+})
+
+test('first collector source menu gives only exact explicit registration instructions', () => {
+  for (const [packaged, command] of [
+    [false, 'python -m netconsole.backend.v2_product_collector_source_prepare'],
+    [true, '.\\resources\\backend\\NetConsoleBackend.exe --v2-collector-source-prepare'],
+  ]) {
+    const notices = []
+    const menu = catalogCollectorSourcePreparationMenu(notice => notices.push(notice), packaged)
+    assert.equal(menu.label, '采集源')
+    assert.equal(notices.length, 0)
+    menu.submenu[0].click()
+    assert.equal(notices.length, 1)
+    assert.match(notices[0].message, /尚无采集源和设备映射.*不登记采集源、不签发授权/)
+    const detail = notices[0].detail
+    assert.match(detail, /正常关闭 V2 产品并确认后端排空后/)
+    assert.ok(detail.includes(`${command} --confirm-register --source-name "SOURCE_NAME" --device-id DEVICE_ID --local-device-id LOCAL_DEVICE_ID`))
+    assert.match(detail, /大写占位符.*独立批准/)
+    assert.match(detail, /明确键入 REGISTER.*不授予采集权限/)
+    assert.doesNotMatch(detail, /--allow-production-write|--data-root|--operator-directory|--start/)
   }
 })

@@ -405,6 +405,32 @@ def test_entrypoint_dispatches_packaged_electron_backend(monkeypatch) -> None:
     assert calls == [["--host", "127.0.0.1", "--port", "0"]]
 
 
+@pytest.mark.parametrize("tail", [
+    ["--confirm-register", "--source-name", "synthetic", "--device-id", "12", "--local-device-id", "13"],
+    ["--allow-production-write"], [],
+])
+def test_entrypoint_collector_source_prepare_dispatches_before_legacy_flags(monkeypatch, tail) -> None:
+    from netconsole import entrypoint
+
+    expected = ["NetConsoleBackend.exe", "--v2-collector-source-prepare", *tail]
+    calls = []
+    monkeypatch.setattr(sys, "argv", expected)
+    monkeypatch.delenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", raising=False)
+    monkeypatch.setenv("NETCONSOLE_SMOKE_TEST", "1")
+
+    def packaged_main():
+        assert sys.argv == expected
+        assert "NETCONSOLE_ALLOW_PRODUCTION_WRITE" not in os.environ
+        calls.append(tail)
+        return 9
+
+    monkeypatch.setitem(sys.modules, "netconsole.backend.v2_product_collector_source_prepare", SimpleNamespace(
+        packaged_main=packaged_main,
+    ))
+    assert entrypoint.main() == 9
+    assert calls == [tail]
+
+
 @pytest.mark.parametrize("tail", [["--confirm-prepare"], ["--confirm-prepare", "--allow-production-write"], []])
 def test_entrypoint_native_launch_prepare_dispatches_before_legacy_flags(monkeypatch, tail) -> None:
     from netconsole import entrypoint

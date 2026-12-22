@@ -31,9 +31,10 @@ export function catalogQuickPingPreparationMenu(showNotice, packaged = false) {
         type: 'info',
         title: 'Quick Ping 独立批准与准备',
         message: 'Quick Ping 必须先取得独立批准的准备意向。当前菜单不验证或授予权限。',
-        detail: `关闭 V2 产品后，在${consoleLocation}运行：\n`
-          + `${command} --inspect-intent\n`
-          + `${command} --verify-intent\n`
+        detail: `关闭 V2 产品后，已授权操作员可在${consoleLocation}运行：\n`
+          + `${command} --preview-intent\n${command} --stage-intent\n`
+          + '预览仅只读；核对已有采集源、当前代次、未使用的准入 ID、设备/管理地址整数 ID、主备角色/IP 和 4–8 个 Raw 槽位，意向签发须明确键入 CONFIRM INTENT。不会创建采集任务或启动采集。\n'
+          + `已有独立批准意向时不要重复签发；检查并验证：\n${command} --inspect-intent\n${command} --verify-intent\n`
           + `仅在 READY_FOR_EXPLICIT_PREPARE 后，才可另行明确确认：\n${command} --confirm-prepare\n`
           + '核对当前批准范围并键入 PREPARE。准备不会启动采集。',
       }),
@@ -60,6 +61,29 @@ export function catalogNativeLaunchPreparationMenu(showNotice, packaged = false)
           + '核对控制台显示的已登记局点、新启动 ID 和 15 分钟有效期，并明确键入 PREPARE。\n'
           + '随后仍须独立操作员提供与该启动 ID 匹配的业务采集授权。重新打开产品不会自动采集。\n'
           + '已有启动票据不会覆盖或自动删除；如已过期、已消费或状态不明，请按批准的人工恢复流程核查。',
+      }),
+    }],
+  }
+}
+
+/** First-source registration requires independent enrolled scope and a native operator, not the menu. */
+export function catalogCollectorSourcePreparationMenu(showNotice, packaged = false) {
+  const command = packaged
+    ? '.\\resources\\backend\\NetConsoleBackend.exe --v2-collector-source-prepare'
+    : 'python -m netconsole.backend.v2_product_collector_source_prepare'
+  const consoleLocation = packaged ? '安装目录中的 Windows 本地交互控制台' : '受信任的 Windows 源码发行版的本地交互控制台'
+  return {
+    label: '采集源',
+    submenu: [{
+      label: '首次采集源登记说明…',
+      click: () => showNotice({
+        type: 'info',
+        title: 'V2 首次采集源登记',
+        message: '仅用于已批准且尚无采集源和设备映射的主局点。菜单不登记采集源、不签发授权，也不会自动采集。',
+        detail: `正常关闭 V2 产品并确认后端排空后，在${consoleLocation}运行：\n`
+          + `${command} --confirm-register --source-name "SOURCE_NAME" --device-id DEVICE_ID --local-device-id LOCAL_DEVICE_ID\n`
+          + '将三个大写占位符分别替换为已核实且独立批准的采集源名称、现有设备整数 ID 和源本地设备整数 ID，不能猜测或临时生成设备身份。\n'
+          + '核对控制台显示的受信任局点及映射，明确键入 REGISTER。新增采集源并不授予采集权限；已有映射不覆盖。',
       }),
     }],
   }
