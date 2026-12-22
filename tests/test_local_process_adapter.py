@@ -122,12 +122,25 @@ class _FakeProcessTree:
 
 
 class _FakeKernel32:
-    def __init__(self, *, assign_result: bool = True, close_results: tuple[bool, ...] = (True,)) -> None:
+    def __init__(
+        self,
+        *,
+        assign_result: bool = True,
+        close_results: tuple[bool, ...] = (True,),
+        active_processes: int = 0,
+        query_result: bool = True,
+        terminate_result: bool = True,
+    ) -> None:
         self.assign_result = assign_result
         self.close_results = list(close_results)
+        self.active_processes = active_processes
+        self.query_result = query_result
+        self.terminate_result = terminate_result
         self.set_calls: list[tuple[object, int, object, int]] = []
         self.assign_calls: list[tuple[object, object]] = []
         self.close_calls: list[object] = []
+        self.query_calls: list[object] = []
+        self.terminate_calls: list[object] = []
 
     def CreateJobObjectW(self, _security, _name):
         return 101
@@ -143,6 +156,19 @@ class _FakeKernel32:
     def CloseHandle(self, handle):
         self.close_calls.append(handle)
         return self.close_results.pop(0) if self.close_results else True
+
+    def QueryInformationJobObject(self, handle, _info_class, information, _size, _returned):
+        self.query_calls.append(handle)
+        if not self.query_result:
+            return False
+        information._obj.ActiveProcesses = self.active_processes
+        return True
+
+    def TerminateJobObject(self, handle, _exit_code):
+        self.terminate_calls.append(handle)
+        if self.terminate_result:
+            self.active_processes = 0
+        return self.terminate_result
 
 
 class _PopenFactory:
@@ -469,7 +495,7 @@ def test_local_process_adapter_retries_windows_job_close_after_release_failure(t
     assert service.get_task(job_id).status is TaskState.COMPLETED
 
 
-def test_local_process_adapter_unconfirmed_windows_job_close_fails_once_and_releases_budget(
+def test_local_process_adapter_close_failure_terminates_owned_tree_before_releasing_budget(
     tmp_path: Path,
 ) -> None:
     paths, service = _service(tmp_path)
@@ -481,7 +507,7 @@ def test_local_process_adapter_unconfirmed_windows_job_close_fails_once_and_rele
     second = _FakeProcess(
         stdout=io.BytesIO(encode_event(finished_event(second_job_id, {"ok": True})).encode("utf-8"))
     )
-    kernel32 = _FakeKernel32(close_results=(False, False))
+    kernel32 = _FakeKernel32(close_results=(False, False, False, False), active_processes=1)
     process_tree = _WindowsJobObject.bind(202, kernel32)
     process_trees = iter((process_tree, None))
     completions: list[LocalProcessCompletion] = []
@@ -500,16 +526,57 @@ def test_local_process_adapter_unconfirmed_windows_job_close_fails_once_and_rele
     assert failed is not None
     assert failed.status is TaskState.FAILED
     assert "Worker 进程树关闭未确认" in failed.error_message
-    assert kernel32.close_calls == [101, 101]
-    assert budget.snapshot().active == 0
+    _wait_until(lambda: len(kernel32.close_calls) == 4)
+    assert len(kernel32.close_calls) == 4
+    _wait_until(lambda: kernel32.terminate_calls == [101])
+    assert kernel32.terminate_calls == [101]
     assert len(completions) == 1
     assert completions[0].payload is not None
     assert completions[0].payload["type"] == "error"
 
+    _wait_until(lambda: budget.snapshot().active == 0)
     adapter.start_job(_job(paths, second_job_id))
     _wait_until(lambda: not adapter.is_running(second_job_id))
     assert service.get_task(second_job_id).status is TaskState.COMPLETED
     assert budget.snapshot().active == 0
+
+
+def test_local_process_adapter_unconfirmed_tree_holds_budget_and_blocks_new_worker(
+    tmp_path: Path,
+) -> None:
+    paths, service = _service(tmp_path)
+    job_id = "local-process-tree-unresolved"
+    process = _FakeProcess(
+        stdout=io.BytesIO(encode_event(finished_event(job_id, {"ok": True})).encode("utf-8"))
+    )
+    kernel32 = _FakeKernel32(
+        close_results=(False, False, False, False),
+        query_result=False,
+        terminate_result=False,
+    )
+    budget = ProcessBudget(limit=1)
+    adapter = LocalProcessAdapter(
+        service,
+        popen_factory=_PopenFactory(process),
+        process_tree_factory=lambda _process: _WindowsJobObject.bind(202, kernel32),
+        process_budget=budget,
+    )
+
+    adapter.start_job(_job(paths, job_id))
+    _wait_until(lambda: not adapter.is_running(job_id))
+    _wait_until(lambda: len(kernel32.terminate_calls) == 1)
+
+    failed = service.get_task(job_id)
+    assert failed is not None
+    assert failed.status is TaskState.FAILED
+    assert "Worker 进程树关闭未确认" in failed.error_message
+    _wait_until(lambda: len(kernel32.close_calls) == 4)
+    assert len(kernel32.close_calls) == 4
+    assert budget.snapshot().active == 1
+    assert adapter._unresolved_states[job_id].budget_lease_released is False
+
+    with pytest.raises(ProcessBudgetExceeded):
+        adapter.start_job(_job(paths, "local-process-tree-blocked"))
 
 
 def test_windows_job_object_assignment_failure_closes_handle() -> None:
