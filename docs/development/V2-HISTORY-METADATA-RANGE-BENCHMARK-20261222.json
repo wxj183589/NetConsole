@@ -1,0 +1,249 @@
+{
+  "100k_per_kind": {
+    "HEARTBEAT": {
+      "identical_digest": "7675a386b4b47fdf0e56e735e401197a0b2a780e92b53dc7a1cd294365873b01",
+      "indexed": {
+        "cpu_ms": 65.413,
+        "fact_rows_per_s": 25754.1,
+        "ops_per_s": 919.8,
+        "p50_ms": 1.07904,
+        "p95_ms": 1.33124,
+        "p99_ms": 1.6074,
+        "samples": 60
+      },
+      "matched_rows": 96,
+      "page_sizes": [
+        32,
+        32,
+        20
+      ],
+      "query_plans": {
+        "indexed": [
+          [
+            5,
+            0,
+            49,
+            "SEARCH heartbeat_facts USING INDEX heartbeat_history_range (device_id=? AND address_id=? AND role=? AND <expr>>? AND <expr><?)"
+          ]
+        ],
+        "scan": [
+          [
+            4,
+            0,
+            215,
+            "SCAN heartbeat_facts"
+          ],
+          [
+            60,
+            0,
+            0,
+            "USE TEMP B-TREE FOR ORDER BY"
+          ]
+        ]
+      },
+      "scan": {
+        "cpu_ms": 601.935,
+        "fact_rows_per_s": 2791.9,
+        "ops_per_s": 99.7,
+        "p50_ms": 9.90744,
+        "p95_ms": 11.18213,
+        "p99_ms": 13.90913,
+        "samples": 60
+      }
+    },
+    "QUICK_PING": {
+      "identical_digest": "6853bcf5d046879467abb2df99f46272acc52bd4c8caf3b5e01e0cb984d68788",
+      "indexed": {
+        "cpu_ms": 78.95,
+        "fact_rows_per_s": 21322.3,
+        "ops_per_s": 761.5,
+        "p50_ms": 1.25994,
+        "p95_ms": 1.58578,
+        "p99_ms": 2.68235,
+        "samples": 60
+      },
+      "matched_rows": 87,
+      "page_sizes": [
+        32,
+        32,
+        20
+      ],
+      "query_plans": {
+        "indexed": [
+          [
+            5,
+            0,
+            49,
+            "SEARCH quick_ping_facts USING INDEX quick_ping_history_range (device_id=? AND address_id=? AND role=? AND <expr>>? AND <expr><?)"
+          ]
+        ],
+        "scan": [
+          [
+            4,
+            0,
+            215,
+            "SCAN quick_ping_facts"
+          ],
+          [
+            60,
+            0,
+            0,
+            "USE TEMP B-TREE FOR ORDER BY"
+          ]
+        ]
+      },
+      "scan": {
+        "cpu_ms": 767.309,
+        "fact_rows_per_s": 2190.5,
+        "ops_per_s": 78.2,
+        "p50_ms": 12.50806,
+        "p95_ms": 14.46631,
+        "p99_ms": 20.89651,
+        "samples": 60
+      }
+    },
+    "heartbeat_rows": 100000,
+    "history_bytes_after_drop_and_vacuum": 40009728,
+    "history_bytes_with_indexes": 49676288,
+    "index_and_layout_delta_bytes": 9666560,
+    "integrity": "PASS",
+    "process_max_rss_kib": 23152,
+    "quick_ping_rows": 100002,
+    "seed_ms_with_indexes": 3308.466,
+    "text_expression_index_comparison": {
+      "history_bytes_after_drop_and_vacuum": 40009728,
+      "history_bytes_with_indexes": 53764096,
+      "index_and_layout_delta_bytes": 13754368
+    }
+  },
+  "500k_per_kind": {
+    "HEARTBEAT": {
+      "identical_digest": "7bd78afaba70792ae72e73ff273c019c352a63082bcf35717f22b4ab6fed37fa",
+      "indexed": {
+        "cpu_ms": 74.264,
+        "fact_rows_per_s": 22689.5,
+        "ops_per_s": 810.3,
+        "p50_ms": 1.13951,
+        "p95_ms": 1.88623,
+        "p99_ms": 4.01127,
+        "samples": 60
+      },
+      "matched_rows": 448,
+      "page_sizes": [
+        32,
+        32,
+        20
+      ],
+      "query_plans": {
+        "indexed": [
+          [
+            5,
+            0,
+            49,
+            "SEARCH heartbeat_facts USING INDEX heartbeat_history_range (device_id=? AND address_id=? AND role=? AND <expr>>? AND <expr><?)"
+          ]
+        ],
+        "scan": [
+          [
+            4,
+            0,
+            215,
+            "SCAN heartbeat_facts"
+          ],
+          [
+            60,
+            0,
+            0,
+            "USE TEMP B-TREE FOR ORDER BY"
+          ]
+        ]
+      },
+      "scan": {
+        "cpu_ms": 2710.124,
+        "fact_rows_per_s": 619.3,
+        "ops_per_s": 22.1,
+        "p50_ms": 41.76019,
+        "p95_ms": 57.9807,
+        "p99_ms": 104.24318,
+        "samples": 60
+      }
+    },
+    "QUICK_PING": {
+      "identical_digest": "69379a0a3303c869816ed78a930cb57cd54255cf0a87cdda7191bf9a62cf50d6",
+      "indexed": {
+        "cpu_ms": 83.724,
+        "fact_rows_per_s": 20102.9,
+        "ops_per_s": 718.0,
+        "p50_ms": 1.35559,
+        "p95_ms": 1.83489,
+        "p99_ms": 1.92983,
+        "samples": 60
+      },
+      "matched_rows": 429,
+      "page_sizes": [
+        32,
+        32,
+        20
+      ],
+      "query_plans": {
+        "indexed": [
+          [
+            5,
+            0,
+            49,
+            "SEARCH quick_ping_facts USING INDEX quick_ping_history_range (device_id=? AND address_id=? AND role=? AND <expr>>? AND <expr><?)"
+          ]
+        ],
+        "scan": [
+          [
+            4,
+            0,
+            215,
+            "SCAN quick_ping_facts"
+          ],
+          [
+            60,
+            0,
+            0,
+            "USE TEMP B-TREE FOR ORDER BY"
+          ]
+        ]
+      },
+      "scan": {
+        "cpu_ms": 3607.898,
+        "fact_rows_per_s": 465.4,
+        "ops_per_s": 16.6,
+        "p50_ms": 58.66106,
+        "p95_ms": 73.74948,
+        "p99_ms": 79.44454,
+        "samples": 60
+      }
+    },
+    "heartbeat_rows": 500000,
+    "history_bytes_after_drop_and_vacuum": 204083200,
+    "history_bytes_with_indexes": 255221760,
+    "index_and_layout_delta_bytes": 51138560,
+    "integrity": "PASS",
+    "process_max_rss_kib": 23536,
+    "quick_ping_rows": 500001,
+    "seed_ms_with_indexes": 20857.923,
+    "text_expression_index_comparison": {
+      "history_bytes_after_drop_and_vacuum": 204083200,
+      "history_bytes_with_indexes": 277389312,
+      "index_and_layout_delta_bytes": 73306112
+    }
+  },
+  "commit": "e08890de97f5338683b72ed1fba83ceed835b26b",
+  "cpu_count": 9,
+  "interpretation": {
+    "base_commit": "e08890de97f5338683b72ed1fba83ceed835b26b",
+    "command": "PYTHONPATH=src:. NETCONSOLE_RUNTIME_MODE=test NETCONSOLE_ALLOW_PRODUCTION_WRITE=0 python scripts/dev/benchmark_v2_integer_history_repository.py --history-range-only --reads 60",
+    "comparison": "Both alternatives use same generated rows, offset-aware absolute range, target role, page sizes and cursor. Baseline is counterfactual full scan, not a prior product implementation. Candidate includes actual repository schema/index verification. Text normalization expression was tried then replaced by compact integer UTC millisecond key; same output digests and smaller index+layout delta. No comparison to real device collection performance.",
+    "decision": "Adopt exact integer UTC millisecond expression index for fresh formal History only. Existing V2 databases without exact indexes return unavailable; do not create, rebuild or mutate on query. Later explicit additive provisioning requires independent authorization.",
+    "scope": "No old history migration, no Raw/Fact-detail disclosure or verification claim, no native Windows/Electron/physical cold disk measurement. Only committed metadata. Query cannot reveal unselected rows or infer missing RAW_ONLY/loss. Generated TEST databases removed."
+  },
+  "kernel": "Linux-6.18.64-x86_64-with-glibc2.41",
+  "python": "3.12.16",
+  "scope": "Same generated History and exact absolute offset-aware target/range/cursor metadata. Baseline is an equivalent hypothetical SQL scan, not a pre-existing product route. Candidate actual repository includes scope/index verification; no native Windows/Raw/device timing. OS filesystem cache uncontrolled; storage delta includes VACUUM layout.",
+  "sqlite": "3.55.0"
+}

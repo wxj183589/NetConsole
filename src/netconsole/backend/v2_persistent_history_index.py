@@ -1,0 +1,133 @@
+"""Read-only bounded metadata discovery for independently approved V2 History."""
+
+from collections.abc import Callable
+from contextlib import AbstractContextManager
+from dataclasses import dataclass, field
+import re
+from sqlite3 import DatabaseError
+
+from fastapi import FastAPI, HTTPException, Query, Request, Response
+
+from netconsole.application.rail_transit.v2_persistent_history_index import (
+    TrustedHistoryIndexApproval, read_closed_history_index,
+)
+from netconsole.core.v2_history_index_scope import HistoryIndexCursor, HistoryIndexSelection, history_utc_millis
+from netconsole.core.v2_integer_identity import encode_id, require_id
+from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
+from netconsole.repositories.v2_persistent_history_index import HistoryIndexCursorInvalid, HistoryIndexUnavailable
+
+_PATH = "/api/v2/integer/history-index"
+_NO_STORE = {"Cache-Control": "no-store"}
+
+
+@dataclass(frozen=True, slots=True)
+class TrustedProductHistoryIndexReader:
+    approval: TrustedHistoryIndexApproval
+    hold_approval: Callable[[], AbstractContextManager[TrustedHistoryIndexApproval]] = field(repr=False)
+
+    def __post_init__(self):
+        if type(self.approval) is not TrustedHistoryIndexApproval or not callable(self.hold_approval):
+            raise ValueError("independent History metadata reader required")
+
+    def read(self, selection, *, after=None, limit=32):
+        with self.hold_approval() as current:
+            if current != self.approval:
+                raise PermissionError("History metadata approval changed")
+            return read_closed_history_index(current, selection, after=after, limit=limit)
+
+
+def _id(value, *, zero=False):
+    if zero and value == "0":
+        return 0
+    if re.fullmatch(r"[1-9][0-9]{0,18}", value) is None:
+        raise ValueError("noncanonical integer History scope")
+    return require_id(int(value))
+
+
+def _wire_cursor(cursor):
+    return {"received_utc": cursor.received_utc, "collection_id": encode_id(cursor.collection_id),
+            "sequence": encode_id(cursor.sequence) if cursor.sequence else 0}
+
+
+def _wire_item(item, kind):
+    return {
+        "session_id": encode_id(item.collection_id) if kind == "QUICK_PING" else None,
+        "run_id": encode_id(item.collection_id) if kind == "HEARTBEAT" else None,
+        "sequence": encode_id(item.sequence) if item.sequence else 0,
+        "task_id": None if item.task_id is None else encode_id(item.task_id),
+        "capture_launch_id": item.capture_launch_id,
+        **{key: encode_id(getattr(item, key)) for key in ("source_id", "generation_id", "device_id", "address_id")},
+        "role": item.role, "received_at": item.received_at, "received_utc": item.received_utc,
+    }
+
+
+def install_persistent_history_index_route(
+    app: FastAPI, enrollment: TrustedV2CatalogEnrollment, launch_id: str, *,
+    lease_active: Callable[[], bool], reader: TrustedProductHistoryIndexReader | None = None,
+):
+    if (
+        type(enrollment) is not TrustedV2CatalogEnrollment or re.fullmatch("[a-f0-9]{32}", launch_id) is None
+        or not callable(lease_active) or (reader is not None and (
+            type(reader) is not TrustedProductHistoryIndexReader
+            or (reader.approval.reservation.enrollment, reader.approval.audience_launch_id) != (enrollment, launch_id)
+        ))
+    ):
+        raise ValueError("History metadata reader does not match active Catalog scope")
+
+    @app.get(_PATH)
+    def history_index(
+        request: Request, response: Response, site_id: str, requested_launch_id: str, kind: str,
+        device_id: str, address_id: str, role: str, received_from: str, received_before: str,
+        after_received_utc: str | None = None, after_collection_id: str | None = None, after_sequence: str | None = None,
+        limit: int = Query(default=32, ge=1, le=100),
+    ):
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+        if (site_id, requested_launch_id) != (str(enrollment.site_id), launch_id):
+            raise HTTPException(409, "persistent V2 History index scope changed", headers=_NO_STORE)
+        keys = [key for key, _ in request.query_params.multi_items()]
+        if len(keys) != len(set(keys)) or set(keys) - {
+            "site_id", "requested_launch_id", "kind", "device_id", "address_id", "role",
+            "received_from", "received_before", "after_received_utc", "after_collection_id", "after_sequence", "limit",
+        }:
+            raise HTTPException(400, "invalid History metadata query", headers=_NO_STORE)
+        if reader is None:
+            raise HTTPException(403, "operator History metadata approval required", headers=_NO_STORE)
+        try:
+            selection = HistoryIndexSelection(kind, _id(device_id), _id(address_id), role,
+                                              history_utc_millis(received_from), history_utc_millis(received_before))
+            cursor = None
+            values = (after_received_utc, after_collection_id, after_sequence)
+            if any(value is not None for value in values):
+                if any(value is None for value in values):
+                    raise ValueError("all History cursor fields required")
+                cursor = HistoryIndexCursor(history_utc_millis(after_received_utc), _id(after_collection_id),
+                                            _id(after_sequence, zero=kind == "QUICK_PING"))
+                cursor.validate(selection)
+        except (TypeError, ValueError):
+            raise HTTPException(400, "invalid History metadata scope or cursor", headers=_NO_STORE) from None
+        if not reader.approval.selection.contains(selection):
+            raise HTTPException(403, "History metadata is outside operator approved range", headers=_NO_STORE)
+        if not lease_active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        try:
+            items, more = reader.read(selection, after=cursor, limit=limit)
+        except PermissionError:
+            raise HTTPException(403, "operator History metadata approval required", headers=_NO_STORE) from None
+        except HistoryIndexCursorInvalid:
+            raise HTTPException(400, "invalid History metadata cursor", headers=_NO_STORE) from None
+        except HistoryIndexUnavailable:
+            raise HTTPException(503, "History metadata index unavailable; existing DATA unchanged", headers=_NO_STORE) from None
+        except (OSError, RuntimeError, TypeError, ValueError, DatabaseError):
+            raise HTTPException(503, "History metadata read unavailable", headers=_NO_STORE) from None
+        if not lease_active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        response.headers.update(_NO_STORE)
+        return {
+            "site_id": encode_id(enrollment.site_id), "launch_id": launch_id, "kind": kind,
+            "device_id": encode_id(selection.device_id), "address_id": encode_id(selection.address_id), "role": role,
+            "received_from": selection.received_from, "received_before": selection.received_before,
+            "evidence": "COMMITTED_FACT_METADATA_ONLY", "coverage": "RAW_ONLY_OR_MISSING_NOT_ENUMERATED",
+            "items": [_wire_item(item, kind) for item in items], "has_more": more,
+            "next_cursor": _wire_cursor(items[-1].cursor()) if more else None,
+        }

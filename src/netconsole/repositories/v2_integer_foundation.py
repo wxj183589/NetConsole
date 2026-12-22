@@ -48,6 +48,22 @@ _QUICK_PING_FACTS_DDL = """CREATE TABLE quick_ping_facts (
        OR (outcome='NO_REPLY' AND rtt_ms IS NULL)),
     PRIMARY KEY(session_id, probe_sequence)
 ) STRICT, WITHOUT ROWID"""
+# The original receipt retains its offset; this separate deterministic
+# expression orders only metadata by absolute UTC milliseconds.
+# Exact integer milliseconds from offset-aware, millisecond-resolution stamps.
+# Keep NULL for unsupported times rather than rounding or inventing a zone.
+_HISTORY_RECEIVED_MS = (
+    "(CAST(strftime('%s', received_at) AS INTEGER)*1000"
+    "+CAST(substr(strftime('%f', received_at),4,3) AS INTEGER))"
+)
+_QUICK_PING_HISTORY_RANGE_DDL = (
+    "CREATE INDEX quick_ping_history_range ON quick_ping_facts("
+    "device_id,address_id,role," + _HISTORY_RECEIVED_MS + ",session_id,probe_sequence)"
+)
+_HEARTBEAT_HISTORY_RANGE_DDL = (
+    "CREATE INDEX heartbeat_history_range ON heartbeat_facts("
+    "device_id,address_id,role," + _HISTORY_RECEIVED_MS + ",run_id,sequence)"
+)
 _FORMAL_QUICK_PING_SCHEMA = {
     "tasks": ("quick_ping_admissions", _QUICK_PING_ADMISSION_DDL),
     "history": ("quick_ping_facts", _QUICK_PING_FACTS_DDL),
@@ -836,11 +852,14 @@ def _build_integer_site(
                 connection.execute(_SWITCH_LLDP_CURRENT_DDL)
             if include_formal_quick_ping and domain in _FORMAL_QUICK_PING_SCHEMA:
                 connection.execute(_FORMAL_QUICK_PING_SCHEMA[domain][1])
+                if domain == "history":
+                    connection.execute(_QUICK_PING_HISTORY_RANGE_DDL)
             if include_formal_syslog and domain in _FORMAL_SYSLOG_SCHEMA:
                 for _kind, _name, _table, ddl in _FORMAL_SYSLOG_SCHEMA[domain]:
                     connection.execute(ddl)
             if include_formal_heartbeat and domain == "history":
                 connection.execute(_HEARTBEAT_FACTS_DDL)
+                connection.execute(_HEARTBEAT_HISTORY_RANGE_DDL)
             if include_heartbeat_test_history and domain == "history":
                 connection.execute(_HEARTBEAT_TEST_HISTORY_DDL)
             if snapshot is not None and domain == "static":
