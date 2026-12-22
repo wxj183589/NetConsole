@@ -11,10 +11,12 @@ import pytest
 from fastapi.testclient import TestClient
 
 from netconsole.backend import v2_persistent_catalog as catalog
+from netconsole.backend import v2_persistent_quick_ping_history as quick_history
 from netconsole.backend import v2_product_host_approval as owner
 from netconsole.backend import v2_product_quick_ping_completion as witness_owner
 from netconsole.backend import v2_product_quick_ping_history_approve as issuer
 from netconsole.core.v2_integer_identity import encode_id
+from netconsole.repositories.v2_persistent_quick_ping_facts import PublishedQuickPingFact
 from netconsole.storage import v2_host_operator_approval as storage
 from netconsole.storage.v2_catalog_operator_receipt import (
     ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation, read_fixed_catalog_selection,
@@ -219,12 +221,53 @@ def _exercise_history_reopen(facts_trial, tmp_path, monkeypatch, *, native_contr
             assert (item["rtt_ms"] is None) == (seq == 1)
         terminal = client.get(url, headers=headers, params={**params(restarted), "after_probe_sequence": 2})
         assert terminal.json()["facts"] == [] and terminal.json()["next_cursor"] is None
+
+        # The fixture's received timestamp is 00:01:00.123 +08:00.
+        # The same absolute instant on the previous UTC day is inclusive.
+        window = {
+            "received_from": "2026-12-20T16:01:00.123Z",
+            "received_before": "2026-12-21T00:01:00.124+08:00",
+        }
+        for seq, after in [(0, {}), (1, {"after_probe_sequence": 0}), (2, {"after_probe_sequence": 1})]:
+            selected = client.get(url, headers=headers, params=params(restarted) | window | after)
+            assert selected.status_code == 200
+            assert [fact["probe_sequence"] for fact in selected.json()["facts"]] == [seq]
+            assert selected.json()["next_cursor"] == (seq if seq < 2 else None)
+        empty_window = {
+            "received_from": "2026-12-20T16:00:59Z",
+            "received_before": "2026-12-20T16:01:00.123Z",
+        }
+        empty = client.get(url, headers=headers, params=params(restarted) | empty_window)
+        assert empty.status_code == 200
+        assert empty.json()["facts"] == []
+        assert empty.json()["has_more"] is False and empty.json()["next_cursor"] is None
+        unpaged = params(restarted)
+        del unpaged["limit"]
+        all_selected = client.get(url, headers=headers, params=unpaged | window)
+        assert [fact["probe_sequence"] for fact in all_selected.json()["facts"]] == [0, 1, 2]
+        assert all_selected.json()["has_more"] is False
+        for invalid in (
+            {"received_from": window["received_from"]},
+            {"received_before": window["received_before"]},
+            window | {"received_before": "2026-12-20T16:01:00.123Z"},
+            window | {"received_from": "2026-12-20T16:01:00.125Z"},
+            window | {"received_from": "2026-12-20T16:01:00.123"},
+            window | {"received_from": "2026-12-20T16:01:00+24:00"},
+            window | {"received_from": "2026-02-30T00:00:00Z"},
+        ):
+            rejected = client.get(url, headers=headers, params=params(restarted) | invalid)
+            assert rejected.status_code == 400
+            assert rejected.headers["cache-control"] == "no-store"
+        assert client.get(url, headers=headers, params=params(restarted) | window | {
+            "session_id": "2",
+        }).status_code == 403
         assert _snapshot(enrollment.root) == before
 
-        # Page one must still verify the other two committed facts.
+        # Page one and an empty time window must still verify all committed facts.
         with closing(sqlite3.connect(history)) as db, db:
             db.execute("UPDATE quick_ping_facts SET rtt_ms=55 WHERE probe_sequence=2")
         assert client.get(url, headers=headers, params=params(restarted)).status_code == 503
+        assert client.get(url, headers=headers, params=params(restarted) | empty_window).status_code == 503
         grant_path.unlink()
         assert client.get(url, headers=headers, params=params(restarted)).status_code == 403
 
@@ -236,3 +279,25 @@ def test_product_reopen_pages_only_approved_unchanged_committed_history(facts_tr
 @pytest.mark.skipif(os.name != "nt", reason="requires native Windows NTFS CONTROL")
 def test_native_control_witness_grant_and_product_history_reopen(facts_trial, tmp_path, monkeypatch, control_temp):
     _exercise_history_reopen(facts_trial, tmp_path, monkeypatch, native_control=control_temp)
+
+
+def test_verified_history_range_keeps_probe_cursor_during_wall_clock_rollback():
+    probes = tuple(
+        PublishedQuickPingFact(seq, stamp, "REPLY", 0.1, str(seq) * 64)
+        for seq, stamp in enumerate((
+            "2026-12-21T12:00:00.123+00:00",
+            "2026-12-21T12:00:01.123+00:00",
+            "2026-12-21T12:00:00.122+00:00",
+        ))
+    )
+    window = quick_history.parse_quick_ping_history_range(
+        "2026-12-21T20:00:00.122+08:00", "2026-12-21T12:00:01.123Z",
+    )
+    first, cursor = quick_history.page_verified_quick_ping_history(
+        probes, after=None, limit=1, received_range=window,
+    )
+    assert first == (probes[0],) and cursor == 0
+    second, end = quick_history.page_verified_quick_ping_history(
+        probes, after=cursor, limit=1, received_range=window,
+    )
+    assert second == (probes[2],) and end is None
