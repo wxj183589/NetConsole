@@ -56,16 +56,34 @@ class _JobObjectExtendedLimitInformation(ctypes.Structure):
     ]
 
 
+class _JobObjectBasicAccountingInformation(ctypes.Structure):
+    _fields_ = [
+        ("TotalUserTime", ctypes.c_longlong),
+        ("TotalKernelTime", ctypes.c_longlong),
+        ("ThisPeriodTotalUserTime", ctypes.c_longlong),
+        ("ThisPeriodTotalKernelTime", ctypes.c_longlong),
+        ("TotalPageFaultCount", wintypes.DWORD),
+        ("TotalProcesses", wintypes.DWORD),
+        ("ActiveProcesses", wintypes.DWORD),
+        ("TotalTerminatedProcesses", wintypes.DWORD),
+    ]
+
+
 class _WindowsJobObject:
     """持有启用 KILL_ON_JOB_CLOSE 的 Windows Job Object。"""
 
+    # A close-only test double must explicitly set this to False. Real Job
+    # Objects own a process tree and require terminate/query/close ordering.
+    owns_process_tree = True
+
     _EXTENDED_LIMIT_INFORMATION = 9
+    _BASIC_ACCOUNTING_INFORMATION = 1
     _LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 
     def __init__(self, handle: int, kernel32: object) -> None:
         self._handle = handle
         self._kernel32 = kernel32
-        self._lock = threading.Lock()
+        self._lock = threading.RLock()
 
     @classmethod
     def bind(cls, process_handle: int, kernel32: object) -> _WindowsJobObject:
@@ -94,13 +112,55 @@ class _WindowsJobObject:
             handle = self._handle
             if not handle:
                 return
+            if not self._kernel32.TerminateJobObject(handle, 1):
+                raise OSError(ctypes.get_last_error(), "终止 Windows Job Object 进程树失败")
+            deadline = time.monotonic() + _PROCESS_TREE_CLOSE_QUERY_TIMEOUT_SECONDS
+            while True:
+                if self._is_empty_locked():
+                    break
+                remaining = deadline - time.monotonic()
+                if remaining <= 0:
+                    raise TimeoutError("Windows Job Object 进程树收口超时")
+                time.sleep(min(_PROCESS_TREE_QUERY_INTERVAL_SECONDS, remaining))
             if not self._kernel32.CloseHandle(handle):
                 raise OSError(ctypes.get_last_error(), "关闭 Windows Job Object 失败")
             self._handle = 0
 
+    def is_empty(self) -> bool:
+        with self._lock:
+            return self._is_empty_locked()
+
+    def _is_empty_locked(self) -> bool:
+        if not self._handle:
+            return True
+        information = _JobObjectBasicAccountingInformation()
+        returned = wintypes.DWORD()
+        if not self._kernel32.QueryInformationJobObject(
+            self._handle,
+            self._BASIC_ACCOUNTING_INFORMATION,
+            ctypes.byref(information),
+            ctypes.sizeof(information),
+            ctypes.byref(returned),
+        ):
+            raise OSError(ctypes.get_last_error(), "查询 Windows Job Object 进程树失败")
+        return information.ActiveProcesses == 0
+
+    def terminate(self) -> None:
+        with self._lock:
+            handle = self._handle
+            if not handle:
+                return
+            if not self._kernel32.TerminateJobObject(handle, 1):
+                raise OSError(ctypes.get_last_error(), "终止 Windows Job Object 进程树失败")
+
 
 ProcessTreeGuard = _WindowsJobObject
 ProcessTreeFactory = Callable[[subprocess.Popen[bytes]], ProcessTreeGuard | None]
+# shortcut: bounded retries keep an OS handle failure from becoming an unbounded worker loop.
+_MAX_PROCESS_TREE_CLOSE_ATTEMPTS = 4
+_PROCESS_TREE_RECOVERY_DELAYS = (0.01, 0.05, 0.1, 0.2)
+_PROCESS_TREE_CLOSE_QUERY_TIMEOUT_SECONDS = 0.5
+_PROCESS_TREE_QUERY_INTERVAL_SECONDS = 0.01
 
 
 @dataclass(frozen=True)
@@ -194,6 +254,16 @@ def _windows_process_tree_factory(process: subprocess.Popen[bytes]) -> ProcessTr
     kernel32.SetInformationJobObject.restype = wintypes.BOOL
     kernel32.AssignProcessToJobObject.argtypes = [wintypes.HANDLE, wintypes.HANDLE]
     kernel32.AssignProcessToJobObject.restype = wintypes.BOOL
+    kernel32.QueryInformationJobObject.argtypes = [
+        wintypes.HANDLE,
+        wintypes.INT,
+        wintypes.LPVOID,
+        wintypes.DWORD,
+        ctypes.POINTER(wintypes.DWORD),
+    ]
+    kernel32.QueryInformationJobObject.restype = wintypes.BOOL
+    kernel32.TerminateJobObject.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    kernel32.TerminateJobObject.restype = wintypes.BOOL
     kernel32.CloseHandle.argtypes = [wintypes.HANDLE]
     kernel32.CloseHandle.restype = wintypes.BOOL
     process_handle = getattr(process, "_handle", None)
@@ -221,7 +291,12 @@ class _RunningLocalProcess:
     finalized: bool = False
     terminalizing: bool = False
     process_tree_closed: bool = False
+    process_tree_exit_confirmed: bool = False
+    process_tree_close_attempts: int = 0
+    process_tree_recovery_scheduled: bool = False
+    process_tree_terminate_attempted: bool = False
     budget_release_scheduled: bool = False
+    budget_lease_released: bool = False
     budget_release_lock: threading.Lock = field(default_factory=threading.Lock)
     forced: bool = False
 
@@ -256,6 +331,7 @@ class LocalProcessAdapter:
         self._read_size = max(1024, int(read_size))
         self._process_budget = process_budget if process_budget is not None else _DEFAULT_PROCESS_BUDGET
         self._states: dict[str, _RunningLocalProcess] = {}
+        self._unresolved_states: dict[str, _RunningLocalProcess] = {}
         self._state_lock = threading.RLock()
         self._service_lock = threading.RLock()
         self._closing = False
@@ -332,7 +408,9 @@ class LocalProcessAdapter:
             with self._service_lock:
                 self.task_service.mark_running(state.job_id)
         except Exception as exc:
-            self._stop_process_now(process, process_tree)
+            if self._stop_process_now(process, process_tree):
+                state.process_tree_closed = True
+                state.process_tree_exit_confirmed = True
             with self._service_lock:
                 self.task_service.fail_start(state.job_id, str(exc) or exc.__class__.__name__)
             state.done.set()
@@ -352,7 +430,9 @@ class LocalProcessAdapter:
                     self._states.pop(state.job_id, None)
                     start_error = exc
         if rejected_by_shutdown or start_error is not None:
-            self._stop_process_now(process, process_tree)
+            if self._stop_process_now(process, process_tree):
+                state.process_tree_closed = True
+                state.process_tree_exit_confirmed = True
             message = "本地 Worker 进程宿主正在关闭" if rejected_by_shutdown else str(start_error or "Worker 监控线程启动失败")
             with self._service_lock:
                 if rejected_by_shutdown:
@@ -586,16 +666,27 @@ class LocalProcessAdapter:
                 self.task_service.feed_stderr(state.job_id, str(exc).encode("utf-8", errors="strict"))
         # Worker 被终止时，其子进程可能仍持有 stdout/stderr 管道。先关闭 Job
         # Object 回收整棵进程树，避免下面的 pipe join 永久等待。
-        self._close_process_tree(state)
+        process_tree_closed = self._close_process_tree(state)
+        if not process_tree_closed:
+            process_tree_closed = self._close_process_tree(state)
+        if not process_tree_closed:
+            # 管道可能仍被未收口的子进程持有，不能让终态线程无限等待。
+            self._close_process_pipes(state)
         for thread in (state.stdout_thread, state.stderr_thread):
             if thread is not None and thread is not threading.current_thread():
-                thread.join()
+                thread.join(None if process_tree_closed else self._terminate_timeout_seconds)
         if not self._claim_finalization(state):
             return
         payload: dict[str, object] | None = None
         try:
             with self._service_lock:
-                payload = self.task_service.complete(state.job_id, exit_code)
+                if process_tree_closed:
+                    payload = self.task_service.complete(state.job_id, exit_code)
+                else:
+                    payload = self.task_service.fail_start(
+                        state.job_id,
+                        "Worker 进程树关闭未确认",
+                    )
         except Exception as exc:
             app_logger.log_error("LOCAL_WORKER_COMPLETE_FAILED", f"job_id={state.job_id} error={exc}")
         finally:
@@ -660,7 +751,8 @@ class LocalProcessAdapter:
 
     def _kill_process(self, state: _RunningLocalProcess) -> None:
         state.forced = True
-        self._close_process_tree(state)
+        if not self._close_process_tree(state):
+            self._terminate_process_tree(state)
         try:
             if state.process.poll() is None:
                 state.process.kill()
@@ -671,12 +763,13 @@ class LocalProcessAdapter:
     def _stop_process_now(
         process: subprocess.Popen[bytes],
         process_tree: ProcessTreeGuard | None = None,
-    ) -> None:
+    ) -> bool:
+        process_tree_closed = True
         if process_tree is not None:
             try:
                 process_tree.close()
             except Exception:
-                pass
+                process_tree_closed = False
         try:
             if process.poll() is None:
                 process.terminate()
@@ -687,6 +780,7 @@ class LocalProcessAdapter:
                     process.wait(timeout=1.0)
         except Exception:
             pass
+        return process_tree_closed
 
     @staticmethod
     def _wait_states(states: tuple[_RunningLocalProcess, ...], deadline: float) -> None:
@@ -721,16 +815,23 @@ class LocalProcessAdapter:
             self._remove_state(state)
 
     def _remove_state(self, state: _RunningLocalProcess) -> None:
-        self._close_process_tree(state)
+        if state.process_tree is not None and not state.process_tree_closed:
+            self._park_unresolved_state(state)
+            return
         with self._state_lock:
             if self._states.get(state.job_id) is state:
                 self._states.pop(state.job_id, None)
+            if self._unresolved_states.get(state.job_id) is state:
+                self._unresolved_states.pop(state.job_id, None)
         state.done.set()
         self._release_budget(state)
 
     def _release_budget(self, state: _RunningLocalProcess) -> None:
+        if state.process_tree is not None and not self._process_tree_safe_to_release(state):
+            self._park_unresolved_state(state)
+            return
         if state.process.poll() is not None:
-            state.budget_lease.release()
+            self._release_budget_lease(state)
             return
         with state.budget_release_lock:
             if state.budget_release_scheduled:
@@ -744,12 +845,105 @@ class LocalProcessAdapter:
         ).start()
 
     @staticmethod
-    def _release_budget_after_exit(state: _RunningLocalProcess) -> None:
+    def _release_budget_lease(state: _RunningLocalProcess) -> None:
+        with state.budget_release_lock:
+            if state.budget_lease_released:
+                return
+            state.budget_lease_released = True
+        state.budget_lease.release()
+
+    def _park_unresolved_state(self, state: _RunningLocalProcess) -> None:
+        with self._state_lock:
+            if self._states.get(state.job_id) is state:
+                self._states.pop(state.job_id, None)
+            self._unresolved_states[state.job_id] = state
+        state.done.set()
+        if self._process_tree_safe_to_release(state):
+            self._release_budget(state)
+        self._schedule_process_tree_recovery(state)
+
+    def _schedule_process_tree_recovery(self, state: _RunningLocalProcess) -> None:
+        with state.process_tree_lock:
+            if state.process_tree_closed or state.process_tree_recovery_scheduled:
+                return
+            state.process_tree_recovery_scheduled = True
+        threading.Thread(
+            target=self._recover_process_tree,
+            args=(state,),
+            name=f"local-job-process-tree-recovery-{state.job_id}",
+            daemon=True,
+        ).start()
+
+    def _recover_process_tree(self, state: _RunningLocalProcess) -> None:
+        for delay in _PROCESS_TREE_RECOVERY_DELAYS:
+            if delay:
+                time.sleep(delay)
+            if self._close_process_tree(state):
+                with self._state_lock:
+                    if self._unresolved_states.get(state.job_id) is state:
+                        self._unresolved_states.pop(state.job_id, None)
+                self._release_budget(state)
+                return
+            if self._process_tree_safe_to_release(state):
+                self._release_budget(state)
+                continue
+            self._terminate_process_tree(state)
+        app_logger.log_error(
+            "LOCAL_WORKER_PROCESS_TREE_UNRESOLVED",
+            f"job_id={state.job_id} budget_held={not state.budget_lease_released}",
+        )
+
+    @staticmethod
+    def _process_tree_safe_to_release(state: _RunningLocalProcess) -> bool:
+        with state.process_tree_lock:
+            if state.process_tree is None or state.process_tree_closed:
+                return True
+            owns_process_tree = bool(getattr(state.process_tree, "owns_process_tree", True))
+            if not owns_process_tree:
+                return False
+            checker = getattr(state.process_tree, "is_empty", None)
+            if not callable(checker):
+                return False
+            try:
+                empty = bool(checker())
+            except OSError as exc:
+                app_logger.log_error(
+                    "LOCAL_WORKER_PROCESS_TREE_QUERY_FAILED",
+                    f"job_id={state.job_id} error={exc}",
+                )
+                return False
+            if empty:
+                state.process_tree_exit_confirmed = True
+            # A zero ActiveProcesses query is necessary but not sufficient:
+            # the owned handle must also close successfully before release.
+            return state.process_tree_closed
+
+    @staticmethod
+    def _terminate_process_tree(state: _RunningLocalProcess) -> bool:
+        with state.process_tree_lock:
+            if state.process_tree_closed or state.process_tree_terminate_attempted:
+                return state.process_tree_closed
+            process_tree = state.process_tree
+            terminate = getattr(process_tree, "terminate", None)
+            if not callable(terminate):
+                return False
+            state.process_tree_terminate_attempted = True
+            try:
+                terminate()
+            except OSError as exc:
+                app_logger.log_error(
+                    "LOCAL_WORKER_PROCESS_TREE_TERMINATE_FAILED",
+                    f"job_id={state.job_id} error={exc}",
+                )
+                return False
+            return True
+
+    def _release_budget_after_exit(self, state: _RunningLocalProcess) -> None:
         try:
             state.process.wait()
         except Exception:
             return
-        state.budget_lease.release()
+        self._release_budget_lease(state)
 
     @staticmethod
     def _close_process_pipes(state: _RunningLocalProcess) -> None:
@@ -775,20 +969,35 @@ class LocalProcessAdapter:
             return None
 
     @staticmethod
-    def _close_process_tree(state: _RunningLocalProcess) -> None:
+    def _close_process_tree(state: _RunningLocalProcess) -> bool:
         with state.process_tree_lock:
             if state.process_tree_closed:
-                return
+                return True
             process_tree = state.process_tree
             if process_tree is None:
                 state.process_tree_closed = True
-                return
+                return True
+            if state.process_tree_close_attempts >= _MAX_PROCESS_TREE_CLOSE_ATTEMPTS:
+                return False
+            state.process_tree_close_attempts += 1
+            if bool(getattr(process_tree, "owns_process_tree", True)) and (
+                not callable(getattr(process_tree, "terminate", None))
+                or not callable(getattr(process_tree, "is_empty", None))
+            ):
+                app_logger.log_error(
+                    "LOCAL_WORKER_PROCESS_TREE_CONTRACT_INVALID",
+                    f"job_id={state.job_id} owned process tree lacks termination/query contract",
+                )
+                return False
             try:
                 process_tree.close()
             except Exception as exc:
                 app_logger.log_error("LOCAL_WORKER_PROCESS_TREE_CLOSE_FAILED", f"job_id={state.job_id} error={exc}")
+                return False
             else:
                 state.process_tree_closed = True
+                state.process_tree_exit_confirmed = True
+                return True
 
     @staticmethod
     def _notify_completion(
