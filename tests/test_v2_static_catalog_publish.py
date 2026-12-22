@@ -28,7 +28,11 @@ def fixture_snapshot(tmp_path, monkeypatch):
 def _synthetic_held(root):
     return SimpleNamespace(
         canonical_root=root, volume_id="0" * 15 + "1",
-        api=SimpleNamespace(open_checked=lambda *a, **k: (object(), SimpleNamespace(volume=1))),
+        api=SimpleNamespace(
+            open_checked=lambda path, *_a, **_kw: (path, SimpleNamespace(volume=1)),
+            snapshot_length=lambda path, cap: min(path.stat().st_size, cap),
+            read_snapshot=lambda path, _length: path.read_bytes(),
+        ),
         acl=SimpleNamespace(check=lambda *a, **k: None),
     )
 
@@ -303,3 +307,44 @@ def test_owned_export_uses_ready_child_pipe_not_a_public_save_api(tmp_path, monk
         assert reloaded.active["A1"].value == "synthetic AP workbook"
     finally:
         reloaded.close()
+
+
+@pytest.mark.parametrize("fault", ["same-length-bytes", "wrong-volume", "read-failure"])
+def test_static_owner_never_reports_saved_without_final_independent_readback(
+    tmp_path, monkeypatch, fixture_snapshot, fault,
+):
+    from io import StringIO
+
+    from netconsole.backend import v2_persistent_catalog_child as child
+
+    held = _synthetic_held(tmp_path)
+    target = tmp_path / "Static.json"
+    def no_clobber(source, destination):
+        os.link(source, destination)
+        source.unlink()
+        if fault == "same-length-bytes":
+            raw = destination.read_bytes()
+            destination.write_bytes(b"!" + raw[1:])
+    monkeypatch.setattr(publisher, "_rename_no_replace", no_clobber)
+    original_open = held.api.open_checked
+    def open_checked(path, *args, **flags):
+        if path == target:
+            if fault == "read-failure":
+                raise OSError("synthetic final reader failure")
+            if fault == "wrong-volume":
+                return path, SimpleNamespace(volume=2)
+        return original_open(path, *args, **flags)
+    monkeypatch.setattr(held.api, "open_checked", open_checked)
+    message = {"command": "export-static", "request_id": "a"*32,
+               "site_id": 12, "launch_id": "b"*32, "filename": target.name}
+    output = StringIO()
+    def execute():
+        assert child._export_command(message, destination=held, site_id=12, launch_id="b"*32,
+                                     capture=lambda: fixture_snapshot, output=output)
+    execute()
+    published = target.read_bytes()
+    assert len(published) == len(fixture_snapshot)
+    execute()
+    assert target.read_bytes() == published  # failed verification never deletes or overwrites evidence
+    assert [json.loads(line)["status"] for line in output.getvalue().splitlines()] == ["failed", "exists"]
+    assert not list(tmp_path.glob(".*.netconsole-v2-persistent-*"))
