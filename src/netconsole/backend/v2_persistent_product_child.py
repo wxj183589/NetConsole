@@ -4,17 +4,17 @@ import sys
 from typing import TextIO
 
 from netconsole.backend.v2_persistent_catalog_child import _event, serve_from_parent
-from netconsole.backend.v2_product_host_approval import ProductSyslogApprovalProvider, SyslogApprovalBuilder
+from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider, SyslogApprovalBuilder
 
 
 def serve_product_from_parent(
     control: TextIO, output: TextIO, *, build_syslog_approval: SyslogApprovalBuilder | None = None,
 ) -> int:
-    # A production durable owner must be supplied here by the trusted Python
-    # host, never by Electron stdin or the renderer. Until it lands, the
-    # protected Catalog remains usable and collection stays unavailable.
+    # Quick Ping is available only when an independent grant names an
+    # existing admission and all pre-provisioned native identities. Syslog
+    # still requires a typed durable owner supplied by first-party code.
     return serve_from_parent(
-        control, output, product_approval_provider=ProductSyslogApprovalProvider(build_syslog_approval),
+        control, output, product_approval_provider=ProductCollectorApprovalProvider(build_syslog_approval),
     )
 
 

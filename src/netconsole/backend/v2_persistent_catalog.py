@@ -12,7 +12,8 @@ from netconsole.backend.desktop_session import DesktopSessionMiddleware
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
 from netconsole.repositories.v2_persistent_catalog import (
-    TrustedV2CatalogEnrollment, open_pinned_catalog_scope,
+    TrustedLiveStaticCatalogEnrollment, TrustedV2CatalogEnrollment, open_pinned_catalog_scope,
+    open_pinned_live_static_catalog_scope,
 )
 from netconsole.repositories.v2_static_catalog_export import export_static_catalog
 
@@ -68,6 +69,7 @@ def _syslog_address(value: object) -> dict[str, object] | None:
 def open_v2_persistent_catalog(
     enrollment: TrustedV2CatalogEnrollment, *, session_token: str, launch_id: str,
     quick_ping_application_factory=None, syslog_application_factory=None,
+    live_static_enrollment: TrustedLiveStaticCatalogEnrollment | None = None,
 ) -> Iterator[FastAPI]:
     """The authenticated backend capability, scoped to the parent-owned lease.
 
@@ -81,7 +83,18 @@ def open_v2_persistent_catalog(
         or not isinstance(launch_id, str) or re.fullmatch("[0-9a-f]{32}", launch_id) is None
     ):
         raise ValueError("invalid persistent V2 parent session")
-    with open_pinned_catalog_scope(enrollment) as site:
+    if live_static_enrollment is None:
+        lease = open_pinned_catalog_scope(enrollment)
+    else:
+        if (
+            type(live_static_enrollment) is not TrustedLiveStaticCatalogEnrollment
+            or live_static_enrollment.catalog != enrollment or not callable(quick_ping_application_factory)
+        ):
+            raise ValueError("live Static scope requires an exact independently approved Quick Ping owner")
+        # Do not hold read-only Windows handles on the peer writer's
+        # independently pinned Tasks and History objects.
+        lease = open_pinned_live_static_catalog_scope(live_static_enrollment)
+    with lease as site:
         app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
         app.add_middleware(DesktopSessionMiddleware, token=session_token)
         quick_ping_lock = Lock()

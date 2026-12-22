@@ -39,3 +39,5 @@ export function dispatchCatalogDesktopEntry<T>(argv: readonly string[], packaged
 }): T
 
 export function launchApprovedCatalog(approved: ApprovedCatalogActivation, options?: { requestedSiteId?: string; timeoutMs?: number; surface?: 'catalog' | 'product' }): Promise<OwnedPersistentCatalog>
+
+export function catalogChildInvocation(surface: 'catalog' | 'product', parentEnv: Record<string, string | undefined>): { args: string[]; env: Record<string, string | undefined> }

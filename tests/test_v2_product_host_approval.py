@@ -44,6 +44,8 @@ def approval_fixture(monkeypatch):
     handle = object()
 
     def open_checked(path, _held, **kwargs):
+        if path == location.directory / "product-quick-ping-approval.json":
+            raise FileNotFoundError
         native.calls.append("open")
         assert path == location.directory / "product-syslog-approval.json"
         assert kwargs == {"directory": False, "read_control": True, "snapshot_reader": True}
@@ -103,7 +105,7 @@ def test_protected_product_grant_is_bounded_and_identity_checked(approval_fixtur
 def test_product_grant_rejects_changed_scope_or_arbitrary_runtime_arguments(approval_fixture, field, value):
     f = approval_fixture
     f.fields[field] = value
-    with pytest.raises(ValueError, match="product Syslog grant"):
+    with pytest.raises(ValueError, match="product (Syslog revision|grant)"):
         storage._read_product_syslog_revision(f.selection, f.receipt)
 
 

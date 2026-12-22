@@ -1,0 +1,161 @@
+"""Protected pre-admitted product Quick Ping; fake native handles, no probes."""
+
+from contextlib import contextmanager
+from io import StringIO
+import json
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from netconsole.backend import v2_persistent_catalog as catalog
+from netconsole.backend import v2_persistent_catalog_child as child
+from netconsole.backend import v2_persistent_product_child as product
+from netconsole.backend import v2_product_host_approval as owner
+from netconsole.backend.v2_product_quick_ping_approval import read_product_quick_ping_approval
+from netconsole.storage import v2_host_operator_approval as storage
+from netconsole.storage.v2_catalog_operator_receipt import (
+    ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation,
+)
+
+
+_SITE = 9007199254740993
+_LAUNCH = "b" * 32
+_VOLUME = "0" * 15 + "1"
+
+
+@pytest.fixture()
+def enrolled(monkeypatch):
+    operator = Path.cwd() / "NetConsole-V2-Operator"
+    location = TrustedCatalogReceiptLocation(operator / "catalog-control", _VOLUME, "c" * 32)
+    selection = ApprovedCatalogSelection(location, _SITE)
+    receipt = ApprovedCatalogReceipt(
+        Path.cwd() / "synthetic-data", _VOLUME, "d" * 32, _SITE, 3, "e" * 64, "f" * 64,
+    )
+    fields = dict(
+        kind="netconsole-v2-product-quick-ping-approval", schema=1, site_id=str(_SITE),
+        root_volume_id=_VOLUME, root_file_id=receipt.root_file_id,
+        ready_marker_sha256=receipt.ready_marker_sha256,
+        static_file_id="1" * 32, guard_file_id="2" * 32, tasks_file_id="3" * 32,
+        history_file_id="4" * 32, raw_directory_id="5" * 32,
+        admission_id=10, source_id=11, generation_id=12, device_id=13,
+        address_id=14, role="PRIMARY", approved_address="192.0.2.1", task_id=15, session_id=16,
+        slots=[[f"{number:032x}", f"{number + 1:032x}"] for number in range(20, 28, 2)],
+    )
+    captured = SimpleNamespace(disabled=False, paths=[])
+
+    def raw():
+        return json.dumps(fields, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+    def open_checked(path, _held, **kwargs):
+        captured.paths.append(path)
+        assert path == location.directory / "product-quick-ping-approval.json"
+        assert kwargs == dict(directory=False, read_control=True, snapshot_reader=True)
+        if captured.disabled:
+            raise FileNotFoundError
+        return object(), SimpleNamespace(volume=1)
+
+    @contextmanager
+    def pinned(path):
+        assert path == location.directory
+        yield SimpleNamespace(
+            volume_id=_VOLUME, file_id=location.file_id,
+            api=SimpleNamespace(
+                open_checked=open_checked,
+                read_snapshot=lambda _handle, length: raw()[:length],
+                snapshot_length=lambda _handle, limit: min(len(raw()), limit + 1),
+            ),
+            acl=SimpleNamespace(check=lambda _handle, protected: None),
+        )
+
+    monkeypatch.setattr(storage, "_protected_profile", pinned)
+    monkeypatch.setattr(child, "read_fixed_catalog_selection", lambda _path: selection)
+    monkeypatch.setattr(child, "read_approved_catalog_receipt", lambda *_a, **_kw: receipt)
+    monkeypatch.setattr(child, "read_fixed_catalog_roster", lambda *_: {})
+    return SimpleNamespace(selection=selection, receipt=receipt, fields=fields, native=captured, operator=operator)
+
+
+def test_product_reconstructs_exact_existing_quick_ping_owner_and_live_static_lease(enrolled):
+    f = enrolled
+    approval, live_catalog = read_product_quick_ping_approval(f.selection, f.receipt, _LAUNCH)
+    assert approval.launch_id == _LAUNCH
+    before = approval.start.approved_admission
+    assert (before.site_id, before.admission_id, before.task_id, before.session_id) == (_SITE, 10, 15, 16)
+    request = approval.start.scope.approved_request
+    assert (request.source_id, request.generation_id, request.device_id, request.address_id, request.role) == (
+        11, 12, 13, 14, "PRIMARY",
+    )
+    assert approval.start.approved_address == "192.0.2.1"
+    assert (approval.start.scope.tasks_file_id, approval.history_file_id) == (f.fields["tasks_file_id"],
+                                                                            f.fields["history_file_id"])
+    assert [slot.sequence for slot in approval.slots] == [1, 2, 3, 4]
+    assert live_catalog.catalog == approval.start.scope.reservation.enrollment
+    assert live_catalog.approved_static_file_id == f.fields["static_file_id"]
+
+
+@pytest.mark.parametrize("field,value", [
+    ("target", "renderer"), ("task_id", "15"), ("session_id", True), ("site_id", 12),
+    ("root_file_id", "0" * 32), ("ready_marker_sha256", "0" * 64), ("role", "UNKNOWN"),
+    ("approved_address", "224.0.0.1"), ("approved_address", "localhost"),
+    ("static_file_id", "2" * 32), ("history_file_id", "3" * 32), ("raw_directory_id", "4" * 32),
+    ("slots", []), ("slots", [["a" * 32, "b" * 32]] * 4),
+])
+def test_untrusted_or_aliased_grant_never_admits_quick_ping_or_live_catalog(enrolled, field, value):
+    f = enrolled
+    f.fields[field] = value
+    assert owner.ProductCollectorApprovalProvider().bind(f.selection, f.receipt, _LAUNCH) == (None, None)
+
+
+@pytest.mark.parametrize("available", [True, False])
+def test_actual_product_child_passes_only_protected_grant_to_catalog_owner(enrolled, monkeypatch, available):
+    f = enrolled
+    f.native.disabled = not available
+    created = []
+
+    @contextmanager
+    def stop_before_socket(enrollment, **kwargs):
+        created.append((enrollment, kwargs))
+        raise RuntimeError("synthetic owner never listens")
+        yield  # pragma: no cover
+
+    monkeypatch.setattr(product, "serve_from_parent", lambda control, output, **kwargs:
+                        child.serve_from_parent(control, output, app_owner=stop_before_socket, **kwargs))
+    wire = {
+        "schema": 1, "profile": "persistent-readonly", "operator_directory": str(f.operator),
+        "session_token": "synthetic-only", "launch_id": _LAUNCH,
+    }
+    output = StringIO()
+    assert product.serve_product_from_parent(StringIO(json.dumps(wire) + "\n"), output) == 1
+    assert output.getvalue() == '{"event":"startup-blocked"}\n'
+    [(catalog_enrollment, kwargs)] = created
+    if available:
+        assert kwargs["live_static_enrollment"].catalog == catalog_enrollment
+        monkeypatch.setattr(owner, "IntegerQuickPingDesktopApplication", lambda approval: approval)
+        factory = kwargs["quick_ping_application_factory"]
+        assert factory().launch_id == _LAUNCH
+        f.fields["approved_address"] = "192.0.2.2"
+        with pytest.raises(PermissionError):
+            factory()
+    else:
+        assert "quick_ping_application_factory" not in kwargs
+        assert "live_static_enrollment" not in kwargs
+
+
+def test_live_catalog_lease_requires_matching_approved_quick_ping_factory(enrolled, monkeypatch):
+    f = enrolled
+    _, live = read_product_quick_ping_approval(f.selection, f.receipt, _LAUNCH)
+    calls = []
+
+    @contextmanager
+    def live_only(candidate):
+        calls.append(candidate)
+        yield SimpleNamespace(site_id=_SITE)
+
+    monkeypatch.setattr(catalog, "open_pinned_live_static_catalog_scope", live_only)
+    monkeypatch.setattr(catalog, "open_pinned_catalog_scope", lambda *_: pytest.fail("took a full reader"))
+    opts = dict(session_token="s" * 32, launch_id=_LAUNCH, live_static_enrollment=live)
+    with pytest.raises(ValueError, match="exact independently approved"):
+        with catalog.open_v2_persistent_catalog(live.catalog, **opts):
+            pytest.fail("unapproved live scope")
+    with catalog.open_v2_persistent_catalog(live.catalog, quick_ping_application_factory=lambda: None, **opts):
+        assert calls == [live]

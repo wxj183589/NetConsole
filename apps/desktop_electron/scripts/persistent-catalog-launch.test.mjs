@@ -4,6 +4,7 @@ import { createServer } from 'node:http'
 import { resolve } from 'node:path'
 import { test } from 'node:test'
 import {
+  catalogChildInvocation,
   confirmCatalogReadiness,
   dispatchCatalogDesktopEntry,
   launchApprovedCatalog,
@@ -100,4 +101,19 @@ test('product child cannot be launched with a direct receipt or a caller-named m
     pythonExecutable: direct.pythonExecutable, backendSourceRoot: direct.backendSourceRoot,
   }
   await assert.rejects(launchApprovedCatalog(fixed, { surface: 'arbitrary.module' }), /launch surface/)
+})
+
+test('only the fixed product child gets Desktop mode, without ambient application selectors', () => {
+  const parentEnv = {
+    SYSTEMROOT: 'C:/synthetic-windows', NETCONSOLE_RUNTIME_MODE: 'test',
+    NETCONSOLE_DATA_ROOT: 'C:/untrusted-data', PYTHONPATH: 'C:/untrusted-code',
+  }
+  assert.deepEqual(catalogChildInvocation('catalog', parentEnv), {
+    args: ['-B', '-m', 'netconsole.backend.v2_persistent_catalog_child'],
+    env: { SYSTEMROOT: 'C:/synthetic-windows' },
+  })
+  assert.deepEqual(catalogChildInvocation('product', parentEnv), {
+    args: ['-B', '-m', 'netconsole.backend.v2_persistent_product_child'],
+    env: { SYSTEMROOT: 'C:/synthetic-windows', NETCONSOLE_RUNTIME_MODE: 'desktop-development' },
+  })
 })

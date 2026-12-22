@@ -1,10 +1,13 @@
-"""Bind a verified product-only grant to the first-party native Syslog owner."""
+"""Bind verified product-only grants to first-party native collector owners."""
 
 from collections.abc import Callable
 
 from netconsole.application.rail_transit.v2_integer_syslog_desktop import (
     IntegerSyslogDesktopRuntime, TrustedIntegerSyslogDesktopApproval,
 )
+from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingDesktopApplication
+from netconsole.backend.v2_product_quick_ping_approval import read_product_quick_ping_approval
+from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatalogEnrollment
 from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt, ApprovedCatalogSelection, _hex
 from netconsole.storage.v2_host_operator_approval import CatalogHostApproval, _read_product_syslog_revision
 
@@ -51,3 +54,35 @@ class ProductSyslogApprovalProvider:
             return IntegerSyslogDesktopRuntime(approval)
 
         return CatalogHostApproval(syslog_application_factory=application_factory)
+
+
+class ProductCollectorApprovalProvider:
+    """Connect first-party collectors without a renderer-specified resource."""
+
+    def __init__(self, syslog_builder: SyslogApprovalBuilder | None = None) -> None:
+        self._syslog = ProductSyslogApprovalProvider(syslog_builder)
+
+    def bind(
+        self, selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, launch_id: str,
+    ) -> tuple[CatalogHostApproval | None, TrustedLiveStaticCatalogEnrollment | None]:
+        syslog = self._syslog.bind(selection, receipt, launch_id)
+        try:
+            approved, live_catalog = read_product_quick_ping_approval(selection, receipt, launch_id)
+        except (OSError, ValueError, TypeError, RuntimeError):
+            # An unavailable or malformed Quick Ping grant never enables a
+            # writable operation and leaves the existing Catalog lease intact.
+            return syslog, None
+
+        def quick_ping_factory() -> IntegerQuickPingDesktopApplication:
+            try:
+                current = read_product_quick_ping_approval(selection, receipt, launch_id)
+                if current != (approved, live_catalog):
+                    raise PermissionError("product Quick Ping grant changed")
+            except (OSError, ValueError, TypeError, RuntimeError):
+                raise PermissionError("product Quick Ping grant no longer valid") from None
+            return IntegerQuickPingDesktopApplication(approved)
+
+        return CatalogHostApproval(
+            quick_ping_application_factory=quick_ping_factory,
+            syslog_application_factory=syslog.syslog_application_factory if syslog else None,
+        ), live_catalog
