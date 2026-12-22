@@ -1,0 +1,199 @@
+"""Synthetic product clean-close proof, native-copy contract and independent cold read."""
+
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import replace
+from hashlib import sha256
+from time import time
+from types import SimpleNamespace
+
+import pytest
+
+from netconsole.backend import v2_product_closed_site_copy as closed_copy
+from netconsole.backend import v2_product_native_launch as launch
+from netconsole.backend import v2_product_stopped_site_copy as product_source
+from netconsole.repositories import v2_integer_site_copy_read as copy_read
+from netconsole.repositories import v2_integer_site_copy_source as copy_source
+from netconsole.repositories.v2_integer_catalog import IntegerCatalog
+from netconsole.storage import v2_host_operator_approval as grants
+from netconsole.storage import v2_catalog_operator_receipt as controls
+from netconsole.storage.v2_catalog_operator_receipt import (
+    ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation,
+)
+from netconsole.storage.v2_persistent_bootstrap import HeldPrivateWindowsDirectory
+from test_v2_integer_site_copy_read import (
+    _SyntheticNative, _directory_rows, _wire,
+    copied_site, copy_destination, stopped_source,  # noqa: F401
+)
+
+_LAUNCH = "a"*32
+
+
+@pytest.fixture
+def approved_closed_copy(copy_destination, tmp_path, monkeypatch):  # noqa: F811
+    initial, _, _, destination, destination_native, acl, _ = copy_destination
+    formal = tmp_path / "formal-data"
+    formal.mkdir()
+    directory = formal / str(initial.site_id)
+    initial.directory.rename(directory)
+    root_id = "ee"*16
+    source = replace(initial, directory=directory, approved_data_root_file_id=root_id)
+    operator = tmp_path / "NetConsole-V2-Operator"
+    control = operator / "catalog-control"
+    control.mkdir(parents=True)
+    control_id = "ac"*16
+    # Synthetic profile only; no actual product TEST role admission.
+    monkeypatch.setattr(controls, "_BOUNDARY_NAMES", frozenset())
+    selection = ApprovedCatalogSelection(
+        TrustedCatalogReceiptLocation(control, source.source_volume_id, control_id), source.site_id,
+    )
+    receipt = ApprovedCatalogReceipt(
+        formal, source.source_volume_id, root_id, source.site_id, 3, "e"*64, "f"*64,
+    )
+    active = {"guard": False}
+    held_profiles = []
+
+    class Native(_SyntheticNative):
+        def open_checked(self, path, held, *, directory, read_control, snapshot_reader=None, raw_writer=False):
+            if not path.exists():
+                raise FileNotFoundError(path)
+            if path == source.directory / copy_source._GUARD and active["guard"]:
+                raise PermissionError("collector guard busy")
+            handle, _ = super().open_checked(path, held, directory=directory, read_control=read_control,
+                                               snapshot_reader=not directory if snapshot_reader is None else snapshot_reader)
+            guess = {
+                source.directory: bytes.fromhex(source.source_file_id),
+                source.directory / copy_source._GUARD: bytes.fromhex(source.approved_guard_file_id),
+            }.get(path, path.stat().st_ino.to_bytes(16, "little"))
+            return handle, SimpleNamespace(volume=int(source.source_volume_id, 16), file_id=guess)
+
+        def create_empty_raw_slot(self, path, held):
+            handle = held.enter_context(path.open("xb+"))
+            return handle, SimpleNamespace(volume=int(source.source_volume_id, 16),
+                                           file_id=path.stat().st_ino.to_bytes(16, "little"))
+
+        @staticmethod
+        def read_snapshot(handle, length):
+            return handle.read(length)
+
+    driver = Native()
+
+    @contextmanager
+    def control_pin(path):
+        assert path == control
+        held_profiles.append(path)
+        try:
+            with ExitStack() as held:
+                yield HeldPrivateWindowsDirectory(path, driver, acl, held, source.source_volume_id, control_id)
+        finally:
+            held_profiles.pop()
+
+    @contextmanager
+    def source_pin(path):
+        assert path == formal and held_profiles
+        with ExitStack() as held:
+            yield HeldPrivateWindowsDirectory(path, driver, acl, held, source.source_volume_id, root_id)
+
+    @contextmanager
+    def destination_pin(path):
+        assert path == destination.parent
+        with ExitStack() as held:
+            yield HeldPrivateWindowsDirectory(
+                path, destination_native, acl, held, destination.approved_parent_volume_id,
+                destination.approved_parent_file_id,
+            )
+
+    monkeypatch.setattr(grants, "_protected_profile", control_pin)
+    monkeypatch.setattr(product_source, "pin_persistent_windows_root", source_pin)
+    monkeypatch.setattr(copy_source, "pin_persistent_windows_root", source_pin)
+    monkeypatch.setattr(copy_read, "pin_persistent_windows_root", destination_pin)
+    monkeypatch.setattr(launch, "_write_marker_handle", lambda handle, data: (handle.write(data), handle.flush()))
+    fields = {
+        "schema": 1, "site_id": str(source.site_id), "root_volume_id": source.source_volume_id,
+        "root_file_id": root_id, "ready_marker_sha256": receipt.ready_marker_sha256,
+        "static_snapshot_sha256": receipt.static_snapshot_sha256, "launch_id": _LAUNCH,
+    }
+    now = int(time())
+    intent = {
+        **fields, "kind": launch._KIND, "issued_at_unix": now - 1, "expires_at_unix": now + 60,
+    }
+    (control / launch._FILENAME).write_bytes(_wire(intent))
+    approval = {
+        **fields, "kind": closed_copy._KIND, "source_file_id": source.source_file_id,
+        "guard_file_id": source.approved_guard_file_id,
+        "destination_parent": str(destination.parent), "destination_name": destination.name,
+        "destination_volume_id": destination.approved_parent_volume_id,
+        "destination_parent_file_id": destination.approved_parent_file_id,
+    }
+    approval_path = control / closed_copy._FILENAME
+
+    def stage(value):
+        approval_path.write_bytes(_wire(value))
+
+    stage(approval)
+    assert launch.consume_product_native_launch(selection, receipt) == _LAUNCH
+    return SimpleNamespace(
+        source=source, destination=destination, receipt=receipt, selection=selection,
+        control=control, driver=driver, intent=intent, approval=approval, stage=stage,
+        active=active, held_profiles=held_profiles,
+        copy=lambda: closed_copy.copy_closed_product_site(selection, receipt, _LAUNCH),
+        close=lambda: launch.persist_product_native_launch_closed(selection, receipt, _LAUNCH),
+        approval_path=approval_path,
+    )
+
+
+def test_real_copy_pipeline_only_after_current_clean_close_and_cold_reads_complete_data(approved_closed_copy):
+    f = approved_closed_copy
+    target = f.destination.parent / f.destination.name
+    original = _directory_rows(f.source.directory)
+    with pytest.raises(FileNotFoundError):
+        f.copy()
+    assert not target.exists()
+    # The product's real callback is invoked by the test after its synthetic
+    # writer fixture has closed. It is not a native Windows shutdown proof.
+    f.close()
+    result = f.copy()
+    assert result.directory == target and result.manifest_sha256 == sha256(result.manifest).hexdigest()
+    assert _directory_rows(f.source.directory) == original
+    enrollment = copy_read.TrustedStoppedSiteCopyEnrollment(
+        result.directory, result.site_id, result.destination_volume_id, result.destination_file_id,
+        result.manifest_sha256, approved_destination_parent_file_id=f.destination.approved_parent_file_id,
+    )
+    with copy_read.open_verified_stopped_site_copy(enrollment, result.manifest) as site:
+        assert IntegerCatalog(site).list_devices().items[0].name == "Copied switch"
+        with closing(site._open("history")) as history:
+            assert history.execute("SELECT event_kind FROM device_events").fetchone() == ("link-event",)
+        assert (site.directory / "raw" / "capture.sealed").read_bytes() == b"test evidence"
+    assert not site.active()
+    with pytest.raises(FileExistsError):
+        f.copy()
+    assert not f.held_profiles and _directory_rows(f.source.directory) == original
+
+
+@pytest.mark.parametrize("fault", ["missing-approval", "old-launch", "rotated-intent", "changed-consumed", "changed-proof", "wrong-source",
+                                    "active-writer", "overlapping-data", "overlapping-control"])
+def test_refuses_unapproved_stale_or_active_copy_before_destination_creation(approved_closed_copy, fault):
+    f = approved_closed_copy
+    f.close()
+    if fault == "missing-approval":
+        f.approval_path.unlink()
+    elif fault == "old-launch":
+        f.stage({**f.approval, "launch_id": "b"*32})
+    elif fault == "rotated-intent":
+        (f.control / launch._FILENAME).write_bytes(_wire({**f.intent, "launch_id": "b"*32}))
+    elif fault == "changed-consumed":
+        (f.control / f"product-native-launch-{_LAUNCH}-consumed.proof").write_bytes(b"stale")
+    elif fault == "changed-proof":
+        path = f.control / f"product-native-launch-{_LAUNCH}-closed.proof"
+        path.write_bytes(b"stale")
+    elif fault == "wrong-source":
+        f.stage({**f.approval, "source_file_id": "ff"*16})
+    elif fault == "active-writer":
+        f.active["guard"] = True
+    elif fault == "overlapping-data":
+        f.stage({**f.approval, "destination_parent": str(f.receipt.root)})
+    elif fault == "overlapping-control":
+        f.stage({**f.approval, "destination_parent": str(f.control.parent)})
+    with pytest.raises((OSError, ValueError)):
+        f.copy()
+    assert not list(f.destination.parent.iterdir())
+    assert not f.held_profiles

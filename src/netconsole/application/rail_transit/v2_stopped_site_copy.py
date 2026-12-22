@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Iterator
-from contextlib import ExitStack
+from collections.abc import Callable, Iterable, Iterator
+from contextlib import AbstractContextManager, ExitStack
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass, replace
@@ -149,6 +149,17 @@ def copy_stopped_site(
     Nothing is deleted automatically.
     The caller still needs an independent read-only destination enrollment.
     """
+    return _copy_site_from_held_plan(
+        source, destination, lambda: prepare_stopped_site_copy(source, lifecycle),
+    )
+
+
+def _copy_site_from_held_plan(
+    source: TrustedStoppedSiteCopySource,
+    destination: TrustedNewSiteCopyDestination,
+    prepare: Callable[[], AbstractContextManager[HeldStoppedSiteCopyPlan]],
+) -> StoppedSiteCopyResult:
+    """Shared byte-publication path; caller keeps actual stop proof and native pins held."""
     if type(source) is not TrustedStoppedSiteCopySource or type(destination) is not TrustedNewSiteCopyDestination:
         raise ValueError("site copy needs independent source and new destination approvals")
     with pin_operator_private_windows_profile(destination.parent) as parent:
@@ -161,7 +172,7 @@ def copy_stopped_site(
             raise ValueError("site copy target overlaps the original source")
         _require_absent(target)
 
-        with prepare_stopped_site_copy(source, lifecycle) as plan:
+        with prepare() as plan:
             if target.is_relative_to(plan.directory) or plan.directory.is_relative_to(target):
                 raise ValueError("site copy target overlaps the pinned original source")
             temporary_name = f".netconsole-v2-copy-{token_hex(16)}"
