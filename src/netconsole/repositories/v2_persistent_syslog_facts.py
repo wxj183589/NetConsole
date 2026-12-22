@@ -122,3 +122,14 @@ def read_native_syslog_listener_settings(site) -> tuple[str, int, bool, bool]:
     if type(tcp) is not int or type(udp) is not int or tcp not in (0, 1) or udp not in (0, 1):
         raise ValueError("invalid saved Syslog protocol flags")
     return address, port, bool(tcp), bool(udp)
+
+
+def require_unused_native_syslog_scope(site, run_id: int, session_id: int, raw_stream_id: int) -> None:
+    """Read-only disjointness check before publishing an independent run grant."""
+    with closing(site._open("history")) as db:
+        _verify_formal_syslog_schema(db, "history")
+        if db.execute(
+            "SELECT 1 FROM syslog_facts WHERE run_id=? OR session_id=? OR raw_stream_id=? LIMIT 1",
+            (require_id(run_id), require_id(session_id), require_id(raw_stream_id)),
+        ).fetchone() is not None:
+            raise ValueError("Syslog run/session/Raw stream already contain History")
