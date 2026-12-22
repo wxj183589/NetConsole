@@ -4,6 +4,7 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import DeviceManagementInventory from './DeviceManagementInventory.vue'
 import { organizationTree } from './useDeviceInventory'
 import { routerKey } from 'vue-router'
+import { ApiRequestError } from '../../api/client'
 
 const m = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn(), organizations: vi.fn(),
   lldp: vi.fn(), optical: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
@@ -266,6 +267,96 @@ describe('mature inventory write authorization', () => {
     expect(m.detail.mock.lastCall?.[1]).toBe(highId)
     expect(m.success).toHaveBeenCalledWith('设备已保存')
     expect(m.list.mock.calls.length).toBeGreaterThan(1)
+    wrapper.unmount()
+  })
+
+  it('corrects exactly one existing same-IP role through explicit native capability, preserving both address IDs', async () => {
+    m.ready.mockResolvedValue({ ...ready, address_correction_enabled: true })
+    const base = await m.detail('8', highId, {})
+    const old = { ...base, addresses: { ...base.addresses, items: [
+      { address_id: 3, role: 'PRIMARY', address: '192.0.2.1' },
+      { address_id: 4, role: 'BACKUP', address: '192.0.2.1' },
+    ] } }
+    m.detail.mockClear().mockResolvedValue(old)
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '编辑'); await flushPromises()
+    expect(wrapper.get('[data-testid="inventory-primary-address"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('[data-testid="inventory-backup-address"]').attributes('disabled')).toBeUndefined()
+    await wrapper.get('[data-testid="inventory-primary-address"]').setValue('192.0.2.2')
+    m.update.mockImplementationOnce(async () => {
+      m.detail.mockResolvedValue({ ...old, addresses: { ...old.addresses, items: [
+        { address_id: 3, role: 'PRIMARY', address: '192.0.2.2' },
+        old.addresses.items[1],
+      ] } })
+      return { site_id:8, launch_id:launch, device_id:highId }
+    })
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
+    expect(m.update).toHaveBeenCalledTimes(1)
+    expect(m.update).toHaveBeenCalledWith('8', highId, { name: device.name, kind: device.kind, org_id: 2,
+      primary_address:'192.0.2.2', backup_address:'192.0.2.1' })
+    expect(m.detail).toHaveBeenCalledTimes(3)
+    expect(m.success).toHaveBeenCalledWith('设备已保存')
+    expect(wrapper.get('.device-context-body').text()).toContain('192.0.2.2')
+    expect(wrapper.get('.device-context-body').text()).toContain('192.0.2.1')
+    wrapper.unmount()
+  })
+  it('keeps address edits disabled without the separate native capability or for absent roles', async () => {
+    const noCorrection = open(); await flushPromises()
+    await clickText(noCorrection, '编辑'); await flushPromises()
+    expect(noCorrection.get('[data-testid="inventory-primary-address"]').attributes('disabled')).toBeDefined()
+    noCorrection.unmount()
+    m.ready.mockResolvedValue({ ...ready, address_correction_enabled: true })
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '编辑'); await flushPromises()
+    expect(wrapper.get('[data-testid="inventory-primary-address"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('[data-testid="inventory-backup-address"]').attributes('disabled')).toBeDefined()
+    await wrapper.get('[data-testid="inventory-primary-address"]').setValue('')
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
+    expect(m.update).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('不得新增、删除或混淆主备地址')
+    wrapper.unmount()
+  })
+  it('rejects a used address through native evidence proof without claiming success or resubmitting', async () => {
+    m.ready.mockResolvedValue({ ...ready, address_correction_enabled: true })
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '编辑'); await flushPromises()
+    await wrapper.get('[data-testid="inventory-primary-address"]').setValue('192.0.2.2')
+    m.update.mockRejectedValueOnce(new ApiRequestError('management address correction requires a site with no collection evidence', 400))
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
+    expect(m.update).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('不能直接校正已使用的地址')
+    expect(m.success).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+  it('does not send an address correction after the native capability is revoked', async () => {
+    m.ready.mockResolvedValue({ ...ready, address_correction_enabled: true })
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '编辑'); await flushPromises()
+    await wrapper.get('[data-testid="inventory-primary-address"]').setValue('192.0.2.2')
+    m.ready.mockResolvedValue({ ...ready, address_correction_enabled: false })
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
+    expect(m.update).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="inventory-primary-address"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).toContain('未获管理地址校正授权')
+    wrapper.unmount()
+  })
+  it('does not present an address correction with changed integer address identity as successful', async () => {
+    m.ready.mockResolvedValue({ ...ready, address_correction_enabled: true })
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '编辑'); await flushPromises()
+    const base = await m.detail.mock.results[0].value
+    await wrapper.get('[data-testid="inventory-primary-address"]').setValue('192.0.2.2')
+    m.update.mockImplementationOnce(async () => {
+      m.detail.mockResolvedValue({ ...base, addresses: { ...base.addresses, items: [
+        { address_id: 9, role: 'PRIMARY', address:'192.0.2.2' },
+      ] } })
+      return { site_id:8, launch_id:launch, device_id:highId }
+    })
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
+    expect(m.update).toHaveBeenCalledTimes(1)
+    expect(m.warning).toHaveBeenCalled()
+    expect(m.success).not.toHaveBeenCalled()
+    expect(wrapper.find('.device-detail-summary').exists()).toBe(false)
     wrapper.unmount()
   })
 

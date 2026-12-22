@@ -27,7 +27,7 @@ const {
 const labels: Record<string, string> = { switch: '交换机', ac: '无线控制器 AC', fit_ap: 'FIT-AP', mr: 'MR', other: '其他' }
 const organizationName = (row: InventoryDevice) => row.org_id === null ? '未分组' : names.value.get(String(row.org_id)) ?? '组织待核实'
 const writer = useDeviceInventoryWrite(props, () => load(true))
-const { capability, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary } = writer
+const { capability, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, canCorrectAddress } = writer
 // Keep user-selected immutable identity snapshots across ordinary keyset pages
 // and filters, never across an owner/launch switch. Only current-page events
 // may add or remove current-page rows.
@@ -392,9 +392,11 @@ function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
             </el-select></el-form-item>
           </section>
           <section class="form-section"><h3>连接</h3>
-            <el-form-item label="主管理地址"><el-input v-model="form.primary" :disabled="mode === 'edit'" /></el-form-item>
-            <el-form-item label="备用管理地址"><el-input v-model="form.backup" :disabled="mode === 'edit'" /></el-form-item>
-            <el-alert v-if="mode === 'edit'" title="已有管理地址的整数身份受历史引用保护，暂不支持替换或删除。" type="info" :closable="false" />
+            <el-form-item label="主管理地址"><el-input v-model="form.primary" data-testid="inventory-primary-address" :disabled="mode === 'edit' && !canCorrectAddress('PRIMARY')" /></el-form-item>
+            <el-form-item label="备用管理地址"><el-input v-model="form.backup" data-testid="inventory-backup-address" :disabled="mode === 'edit' && !canCorrectAddress('BACKUP')" /></el-form-item>
+            <el-alert v-if="mode === 'edit'" :title="canCorrectAddress('PRIMARY') || canCorrectAddress('BACKUP')
+              ? '仅可校正尚无采集证据的既有地址，后端将独立核验。已使用地址不得直接修改；不能新增或删除主备角色。'
+              : '已有管理地址的整数身份受历史引用保护，当前不可校正、替换或删除。'" type="info" :closable="false" />
           </section>
         </div>
       </el-form>

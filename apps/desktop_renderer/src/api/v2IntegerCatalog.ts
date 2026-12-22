@@ -9,6 +9,8 @@ export interface IntegerRuntimeReady {
   launch_id: string
   status: 'ready'
   profile?: 'persistent-readonly'
+  /** Host permits a no-evidence correction request; the writer still proves eligibility. */
+  address_correction_enabled?: boolean
 }
 
 export interface IntegerCatalogDevice {
@@ -119,7 +121,9 @@ export interface IntegerDeviceWritePayload {
   backup_address: string | null
 }
 
-export type IntegerDeviceUpdatePayload = Pick<IntegerDeviceWritePayload, 'name' | 'kind' | 'org_id'>
+type IntegerDeviceEditMetadata = Pick<IntegerDeviceWritePayload, 'name' | 'kind' | 'org_id'>
+export type IntegerDeviceUpdatePayload = IntegerDeviceEditMetadata
+  | (IntegerDeviceEditMetadata & Pick<IntegerDeviceWritePayload, 'primary_address' | 'backup_address'>)
 
 export interface IntegerDeviceWriteResult {
   launch_id: string

@@ -35,6 +35,10 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
   const editing = ref('')
   const editorLoading = ref(false)
   const baselineAddresses = ref('')
+  const baselineAddressIds = ref('')
+  const baselineAddressRows = ref<{ id: string; role: string; address: string }[]>([])
+  const baselineComplete = ref(false)
+  const addressCorrectionAuthorized = ref(false)
   const form = reactive({ name: '', kind: 'other', organization: '', primary: '', backup: '' })
   const { confirm } = useConfirm()
   let statusRequest: AbortController | undefined
@@ -57,6 +61,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
   async function refreshCapability(): Promise<boolean> {
     statusRequest?.abort()
     capability.value = disabled()
+    addressCorrectionAuthorized.value = false
     const request = statusRequest = new AbortController()
     const site = scope.expectedSiteId, launch = scope.expectedLaunchId, stamp = generation
     if (!active(site, launch, stamp)) return false
@@ -65,13 +70,14 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
       if (request.signal.aborted || statusRequest !== request || !active(site, launch, stamp)) return false
       if (!inventoryWriteReady(result, site, launch)) return false
       capability.value = { create: true, update: true, retire: true }
+      addressCorrectionAuthorized.value = result.address_correction_enabled === true
       return true
     } catch { return false }
   }
 
   function openCreate(organization: string) {
     if (!capability.value.create || busy.value) return
-    mode.value = 'create'; editing.value = ''; state.value = ''; baselineAddresses.value = ''
+    mode.value = 'create'; editing.value = ''; state.value = ''; clearAddressBaseline()
     Object.assign(form, { name: '', kind: 'other', organization: organization === '__ungrouped__' ? '' : organization, primary: '', backup: '' })
     visible.value = true
   }
@@ -79,11 +85,30 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
     return JSON.stringify([detail.addresses.has_more, detail.addresses.next_cursor,
       ...detail.addresses.items.map(item => [identity(item.address_id), item.role, item.address])])
   }
+  function addressIdSignature(detail: Awaited<ReturnType<typeof getIntegerInventoryDetail>>) {
+    return JSON.stringify([detail.addresses.has_more, detail.addresses.next_cursor,
+      ...detail.addresses.items.map(item => [identity(item.address_id), item.role])])
+  }
+  function clearAddressBaseline() {
+    baselineAddresses.value = ''; baselineAddressIds.value = ''; baselineAddressRows.value = []
+    baselineComplete.value = false
+  }
+  function oldRoleAddress(role: 'PRIMARY' | 'BACKUP') {
+    return baselineAddressRows.value.find(item => item.role === role)?.address ?? null
+  }
+  const addressRoleShapeValid = computed(() => baselineComplete.value
+    && baselineAddressRows.value.every(item => item.role === 'PRIMARY' || item.role === 'BACKUP')
+    && new Set(baselineAddressRows.value.map(item => item.role)).size === baselineAddressRows.value.length
+    && new Set(baselineAddressRows.value.map(item => item.id)).size === baselineAddressRows.value.length)
+  function canCorrectAddress(role: 'PRIMARY' | 'BACKUP') {
+    return mode.value === 'edit' && addressCorrectionAuthorized.value && addressRoleShapeValid.value
+      && oldRoleAddress(role) !== null
+  }
   async function openEdit(row: InventoryDevice) {
     if (!capability.value.update || row.retired || busy.value) return
     const site = scope.expectedSiteId, launch = scope.expectedLaunchId, stamp = generation
     if (!active(site, launch, stamp)) return
-    mode.value = 'edit'; editing.value = identity(row.device_id); state.value = ''; baselineAddresses.value = ''
+    mode.value = 'edit'; editing.value = identity(row.device_id); state.value = ''; clearAddressBaseline()
     Object.assign(form, { name: '', kind: 'other', organization: '', primary: '', backup: '' })
     visible.value = true; editorLoading.value = true; busy.value = true
     const request = readbackRequest = new AbortController()
@@ -93,6 +118,9 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
       verifyBinding(actual, site, launch)
       if (identity(actual.device.device_id) !== editing.value || actual.device.retired) throw new Error('设备编辑身份已变化')
       baselineAddresses.value = addressSignature(actual)
+      baselineAddressIds.value = addressIdSignature(actual)
+      baselineAddressRows.value = actual.addresses.items.map(item => ({ id: identity(item.address_id), role: item.role, address: item.address }))
+      baselineComplete.value = !actual.addresses.has_more && actual.addresses.next_cursor === null
       Object.assign(form, { name: actual.device.name, kind: actual.device.kind,
         organization: actual.device.org_id === null ? '' : identity(actual.device.org_id),
         primary: actual.addresses.items.find(item => item.role === 'PRIMARY')?.address ?? '',
@@ -115,6 +143,15 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
     try { orgId = canonicalOrg(form.organization) } catch { state.value = '组织选择无效'; return }
     const payload = { name: form.name.trim(), kind: form.kind, org_id: orgId }
     const primary = form.primary.trim() || null, backup = form.backup.trim() || null
+    const correction = action === 'update' && (
+      comparableAddress(primary) !== comparableAddress(oldRoleAddress('PRIMARY'))
+      || comparableAddress(backup) !== comparableAddress(oldRoleAddress('BACKUP'))
+    )
+    if (correction && (!addressCorrectionAuthorized.value || !addressRoleShapeValid.value
+      || Boolean(primary) !== Boolean(oldRoleAddress('PRIMARY')) || Boolean(backup) !== Boolean(oldRoleAddress('BACKUP')))) {
+      state.value = '仅允许已批准的未采集地址校正，不得新增、删除或混淆主备地址。'
+      return
+    }
     if (!payload.name || payload.name.length > 255) { state.value = '请输入有效设备名称'; return }
     if (!active(site, launch, stamp)) return
     busy.value = true
@@ -123,10 +160,19 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
     let dispatched = false
     try {
       if (!await refreshCapability() || !active(site, launch, stamp) || !capability.value[action]) throw new Error('当前运行范围未授权写入')
+      if (correction) {
+        if (!addressCorrectionAuthorized.value) throw new Error('当前局点未获管理地址校正授权')
+        const request = readbackRequest = new AbortController()
+        const current = await getIntegerInventoryDetail(site, original, { signal: request.signal })
+        if (!active(site, launch, stamp) || request.signal.aborted) return
+        verifyBinding(current, site, launch)
+        if (identity(current.device.device_id) !== original || current.device.retired
+          || addressSignature(current) !== baselineAddresses.value) throw new Error('管理地址资料已变化，请关闭后重新读取')
+      }
       dispatched = true
       const result = action === 'create'
         ? await createIntegerCatalogDevice(site, { ...payload, primary_address: primary, backup_address: backup })
-        : await updateIntegerCatalogDevice(site, original, payload)
+        : await updateIntegerCatalogDevice(site, original, correction ? { ...payload, primary_address: primary, backup_address: backup } : payload)
       wrote = true
       if (!active(site, launch, stamp)) return
       verifyBinding(result, site, launch)
@@ -138,7 +184,12 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
       verifyBinding(actual, site, launch)
       if (identity(actual.device.device_id) !== id || actual.device.name !== payload.name || actual.device.kind !== payload.kind
         || identity(actual.device.org_id) !== identity(payload.org_id) || actual.device.retired) throw new Error('设备保存后的真实读回未确认')
-      if (action === 'update' && addressSignature(actual) !== baselineAddresses.value) throw new Error('管理地址身份读回不一致')
+      if (action === 'update' && !correction && addressSignature(actual) !== baselineAddresses.value) throw new Error('管理地址身份读回不一致')
+      if (correction && (addressIdSignature(actual) !== baselineAddressIds.value
+        || comparableAddress(actual.addresses.items.find(item => item.role === 'PRIMARY')?.address ?? null) !== comparableAddress(primary)
+        || comparableAddress(actual.addresses.items.find(item => item.role === 'BACKUP')?.address ?? null) !== comparableAddress(backup))) {
+        throw new Error('管理地址校正后的整数身份或地址读回不一致')
+      }
       if (action === 'create' && (
         comparableAddress(actual.addresses.items.find(item => item.role === 'PRIMARY')?.address ?? null) !== comparableAddress(primary)
         || comparableAddress(actual.addresses.items.find(item => item.role === 'BACKUP')?.address ?? null) !== comparableAddress(backup)
@@ -156,6 +207,14 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
       const uncertain = wrote || (dispatched && ![400, 401, 403, 404, 409, 422].includes(apiErrorDetail(cause).status ?? 0))
       state.value = uncertain ? '写入结果或真实读回未确认；请刷新核对，不要重复提交。'
         : cause instanceof Error ? cause.message : '设备保存失败'
+      if (correction && dispatched && !uncertain) {
+        const detail = apiErrorDetail(cause)
+        if (detail.status === 400 && detail.originalMessage.toLowerCase().includes('no collection evidence')) {
+          state.value = '局点已有采集证据、历史或来源绑定，不能直接校正已使用的地址。'
+        } else if ([401, 403, 404, 405].includes(detail.status)) {
+          state.value = '当前局点未获管理地址校正授权。'
+        }
+      }
       if (uncertain) { visible.value = false; ElMessage.warning(state.value); await reload() }
     } finally {
       if (stamp === generation) { busy.value = false; void refreshCapability() }
@@ -274,10 +333,10 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
 
   function reset() {
     generation++; statusRequest?.abort(); readbackRequest?.abort()
-    capability.value = disabled(); visible.value = false; editing.value = ''; busy.value = false; editorLoading.value = false; baselineAddresses.value = ''; state.value = ''; batchRetireSummary.value = ''
+    capability.value = disabled(); visible.value = false; editing.value = ''; busy.value = false; editorLoading.value = false; clearAddressBaseline(); addressCorrectionAuthorized.value = false; state.value = ''; batchRetireSummary.value = ''
   }
   watch(() => [scope.expectedSiteId, scope.expectedLaunchId], () => { reset(); void refreshCapability() }, { immediate: true })
   onBeforeUnmount(() => { mounted = false; reset() })
 
-  return { capability, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary }
+  return { capability, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary, canCorrectAddress }
 }
