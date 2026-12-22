@@ -4,3 +4,6 @@ export function runCatalogSiteWindows(options: {
   present: (owned: OwnedPersistentCatalog) => Promise<string | undefined>
   isStopping: () => boolean
 }): Promise<void>
+
+export function bindCatalogWindowTitle(window: Electron.BrowserWindow, owned: OwnedPersistentCatalog, surface: 'catalog' | 'product'): void
+export function catalogSiteMenu(owned: OwnedPersistentCatalog, selectSite: (siteId: string) => void): Electron.MenuItemConstructorOptions
