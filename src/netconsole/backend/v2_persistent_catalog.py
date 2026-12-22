@@ -14,6 +14,7 @@ from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingDeskt
 from netconsole.backend.v2_persistent_fit_ap_optical import install_persistent_fit_ap_optical_route
 from netconsole.backend.v2_persistent_quick_ping_history import (
     TrustedQuickPingHistoryReader, TrustedQuickPingPriorRunReader, page_verified_quick_ping_history,
+    parse_quick_ping_history_range,
 )
 from netconsole.backend.v2_persistent_switch_lldp import install_persistent_switch_lldp_route
 from netconsole.backend.v2_persistent_syslog_history import (
@@ -357,13 +358,15 @@ def open_v2_persistent_catalog(
             prior_launch_id: str | None = None,
             after_probe_sequence: int | None = Query(default=None, ge=0, le=2),
             limit: int | None = Query(default=None, ge=1, le=3),
+            received_from: str | None = None, received_before: str | None = None,
         ) -> dict:
             scope(site_id, response)
             if launch_id != binding["launch_id"]:
                 raise HTTPException(409, "persistent V2 launch scope changed", headers=_NO_STORE)
             if prior_launch_id is None and quick_ping_history is None:
                 raise HTTPException(403, "operator Quick Ping History approval required", headers=_NO_STORE)
-            paged = after_probe_sequence is not None or limit is not None
+            ranged = received_from is not None or received_before is not None
+            paged = after_probe_sequence is not None or limit is not None or ranged
             if paged and prior_launch_id is None:
                 raise HTTPException(400, "Quick Ping History paging requires a prior launch", headers=_NO_STORE)
             requested_task, requested_session = _optional_id(task_id), _optional_id(session_id)
@@ -375,6 +378,10 @@ def open_v2_persistent_catalog(
                 raise HTTPException(403, "operator Quick Ping History approval required", headers=_NO_STORE)
             if not site.active():
                 raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+            try:
+                received_range = parse_quick_ping_history_range(received_from, received_before)
+            except ValueError:
+                raise HTTPException(400, "invalid Quick Ping History receive range", headers=_NO_STORE) from None
             page_meta = {}
             try:
                 if prior_launch_id is None:
@@ -384,6 +391,7 @@ def open_v2_persistent_catalog(
                     if paged:
                         probes, cursor = page_verified_quick_ping_history(
                             probes, after=after_probe_sequence, limit=3 if limit is None else limit,
+                            received_range=received_range,
                         )
                         page_meta = {"has_more": cursor is not None, "next_cursor": cursor}
             except PermissionError:
