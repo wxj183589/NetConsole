@@ -3,10 +3,10 @@
 from __future__ import annotations
 
 from contextlib import ExitStack
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 import hashlib
 import json
-from threading import RLock
+from threading import Event, RLock
 from typing import Callable
 
 from netconsole.application.rail_transit.v2_persistent_syslog_history import (
@@ -16,6 +16,8 @@ from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import (
     ClosedSyslogRawRun, PersistedSyslogBatch, RetainedSyslogSegment, TrustedPersistentSyslogRawRun,
     open_persistent_syslog_raw_run,
 )
+from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.repositories.v2_persistent_collection_tasks import finish_collection_task
 
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
@@ -58,6 +60,7 @@ class NativeSyslogDesktopHandoff:
     retain: Callable[[PersistedSyslogBatch], None]
     retain_close: Callable[[ClosedSyslogRawRun, str, str], None] | None = None
     before_start: Callable[[], None] | None = None
+    project_after_close: bool = False
 
     def __post_init__(self) -> None:
         if type(self.raw) is not TrustedPersistentSyslogRawRun or not callable(self.retain):
@@ -66,6 +69,8 @@ class NativeSyslogDesktopHandoff:
             raise TypeError("invalid Syslog closed proof receiver")
         if self.before_start is not None and not callable(self.before_start):
             raise TypeError("invalid Syslog launch preflight")
+        if type(self.project_after_close) is not bool:
+            raise TypeError("invalid Syslog Facts projection mode")
         ids = (self.static_file_id, self.history_file_id)
         if (
             any(type(x) is not str or len(x) != 32 or any(c not in "0123456789abcdef" for c in x)
@@ -86,6 +91,7 @@ class _NativeRunHandoff:
         self.stop_failed = False
         self.release_uncertain = False
         self._collection_tasks: tuple[dict[str, object], ...] = ()
+        self._facts: tuple[dict[str, object], ...] = ()
 
     def begin(self):
         if self.used:
@@ -113,16 +119,25 @@ class _NativeRunHandoff:
     def finish(self, *, clean: bool):
         if self.writer is None:
             return
+        entries = ()
         try:
             if clean:
                 witness = self.writer.close()
                 self._collection_tasks = self.writer.collection_tasks()
+                entries = self.writer.collection_entries()
                 if self.approval.retain_close is not None:
                     self.approval.retain_close(witness, self.approval.static_file_id, self.approval.history_file_id)
                 self.closed = witness
             else:
+                self.writer.abort_collection_tasks()
+                self._collection_tasks = self.writer.collection_tasks()
                 self.stop_failed = True
         except BaseException:
+            try:
+                self.writer.abort_collection_tasks()
+                self._collection_tasks = self.writer.collection_tasks()
+            except BaseException:
+                pass
             self.stop_failed = True
             raise
         finally:
@@ -130,6 +145,32 @@ class _NativeRunHandoff:
             self.release_uncertain = True
             self.resources.close()
             self.release_uncertain = False
+        if clean and self.closed is not None and self.approval.project_after_close and entries:
+            try:
+                for admission, segment in entries:
+                    facts = self.history(segment, publish=True)
+                    self._promote_collection_task(admission, segment, len(facts))
+                    self._facts = (*self._facts, *(asdict(item) for item in facts))
+                    self._collection_tasks = tuple(
+                        {
+                            **row, "state": "COMPLETED", "outcome": "OBSERVED", "fact_count": len(facts),
+                        }
+                        if row["task_id"] == admission.task_id else row
+                        for row in self._collection_tasks
+                    )
+            except BaseException:
+                self.stop_failed = True
+                raise
+
+    def _promote_collection_task(self, admission, segment, fact_count: int) -> None:
+        raw = self.approval.raw
+        site = _ReadOnlySite(raw.reservation.enrollment.root / str(raw.scope.site_id), raw.scope.site_id, Event())
+        finish_collection_task(
+            site, admission, outcome="OBSERVED", fact_count=fact_count,
+            raw_receipt_sha256=segment.seal.receipt_sha256, raw_file_id=segment.slot.raw_file_id,
+            receipt_file_id=segment.slot.receipt_file_id,
+            raw_locator=f"syslog/run-{segment.slot.scope.run_id}-session-{segment.slot.scope.session_id}-stream-{segment.slot.scope.raw_stream_id}/{segment.slot.segment_id}.raw",
+        )
 
     def history(self, batch: PersistedSyslogBatch | RetainedSyslogSegment, *, publish: bool):
         raw = self.approval.raw
@@ -149,6 +190,9 @@ class _NativeRunHandoff:
         if self.writer is not None:
             return self.writer.collection_tasks()
         return self._collection_tasks
+
+    def readback(self):
+        return tuple(dict(item) for item in self._facts)
 
 
 @dataclass(frozen=True, slots=True)
@@ -308,7 +352,9 @@ class IntegerSyslogDesktopRuntime:
     def readback(self) -> tuple[dict[str, object], ...]:
         with self._lock:
             if self._native is not None:
-                raise RuntimeError("native History requires independently retained segment evidence")
+                if not self._native.approval.project_after_close:
+                    raise RuntimeError("native History requires independently retained segment evidence")
+                return self._native.readback()
             return tuple(dict(item) for item in self._approval.durable.read_facts())
 
     def collection_tasks(self) -> tuple[dict[str, object], ...]:

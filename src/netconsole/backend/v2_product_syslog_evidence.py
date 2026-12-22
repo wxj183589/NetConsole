@@ -226,4 +226,7 @@ class ProtectedSyslogSegmentEvidence:
         self, receipt: ApprovedCatalogReceipt, *, static_file_id: str, history_file_id: str,
     ) -> NativeSyslogDesktopHandoff:
         verify_native_syslog_enrollment(self._raw, receipt)
-        return NativeSyslogDesktopHandoff(self._raw, static_file_id, history_file_id, self.retain, self.retain_close)
+        return NativeSyslogDesktopHandoff(
+            self._raw, static_file_id, history_file_id, self.retain, self.retain_close,
+            project_after_close=True,
+        )

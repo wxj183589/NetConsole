@@ -125,7 +125,7 @@ def _exercise(selection, receipt, config, ids, proof_volume, proof_id):
         stopped_tasks = client.get(f"{aggregate}/tasks", params=params, headers=_HEADERS).json()["other_runs"][0]
         assert stopped_tasks["tasks_binding"] == "READ"
         assert len(stopped_tasks["tasks"]) == 2
-        assert {row["outcome"] for row in stopped_tasks["tasks"]} == {"RAW_ONLY"}
+        assert {row["outcome"] for row in stopped_tasks["tasks"]} == {"OBSERVED"}
         collection_history = client.get(
             "/api/v2/integer/collection-history",
             params={"site_id": params["site_id"], "requested_launch_id": params["launch_id"], "operation": "SYSLOG"},
@@ -134,7 +134,7 @@ def _exercise(selection, receipt, config, ids, proof_volume, proof_id):
         assert collection_history.status_code == 200, collection_history.text
         history_items = collection_history.json()["items"]
         assert len(history_items) == 2 and all(
-            item["device_id"] is None and item["address_id"] is None and item["outcome"] == "RAW_ONLY"
+            item["device_id"] is None and item["address_id"] is None and item["outcome"] == "OBSERVED"
             for item in history_items
         )
         raw_response = client.get(
@@ -147,9 +147,8 @@ def _exercise(selection, receipt, config, ids, proof_volume, proof_id):
         retainer = evidence.ProtectedSyslogSegmentEvidence(factory.grant.raw, factory.grant.proof, _LAUNCH)
         witness = retainer.read_close(static_file_id=ids[2], history_file_id=ids[3])
         assert (witness.segments, witness.records) == (2, 2)
-        # Explicit existing native Host-only projection (not a product GET).
-        # The product capture route currently seals Raw; an independent bounded
-        # product projection caller remains a separate integration requirement.
+        # Re-read the closed projection through the native evidence boundary to
+        # verify the product stop projection is idempotent and cold-read safe.
         first = retainer.closed_history_segment(receipt, 1, static_file_id=ids[2], history_file_id=ids[3], publish=True)
         second = retainer.closed_history_segment(receipt, 2, static_file_id=ids[2], history_file_id=ids[3], publish=True)
         assert first[0].transport == "UDP" and second[0].transport == "TCP"

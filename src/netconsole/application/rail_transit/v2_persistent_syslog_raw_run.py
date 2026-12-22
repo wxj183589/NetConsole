@@ -257,9 +257,33 @@ class _PersistentSyslogRawRun:
         with self._lock:
             return tuple(dict(row) for row in self._collection_tasks)
 
+    def collection_entries(self):
+        with self._lock:
+            return tuple(
+                (admission, RetainedSyslogSegment(slot, seal))
+                for admission, slot, seal, _count in self._collection_entries
+            )
+
+    def abort_collection_tasks(self):
+        with self._lock:
+            for admission, slot, seal, count in self._collection_entries:
+                row = next((item for item in self._collection_tasks if item["task_id"] == admission.task_id), None)
+                if row is None or row["state"] != "RUNNING":
+                    continue
+                self._finish_collection_entry(
+                    admission, outcome="DRAIN_UNCONFIRMED", fact_count=count,
+                    raw_receipt_sha256=seal.receipt_sha256, raw_file_id=slot.raw_file_id,
+                    receipt_file_id=slot.receipt_file_id,
+                    raw_locator=f"syslog/run-{slot.scope.run_id}-session-{slot.scope.session_id}-stream-{slot.scope.raw_stream_id}/{slot.segment_id}.raw",
+                    error_code="SYSLOG_RAW_STOP_UNCONFIRMED",
+                )
+
     def _finish_collection_entry(self, admission, *, outcome, fact_count=None, **kwargs):
         finish_collection_task(self._collection_site, admission, outcome=outcome, fact_count=fact_count, **kwargs)
-        states = {"OBSERVED": "COMPLETED", "RAW_ONLY": "RAW_ONLY", "FAILED": "FAILED"}
+        states = {
+            "OBSERVED": "COMPLETED", "RAW_ONLY": "RAW_ONLY", "FAILED": "FAILED",
+            "DRAIN_UNCONFIRMED": "DRAIN_UNCONFIRMED",
+        }
         for row in self._collection_tasks:
             if row["task_id"] == admission.task_id:
                 row.update(state=states[outcome], outcome=outcome, fact_count=fact_count)
