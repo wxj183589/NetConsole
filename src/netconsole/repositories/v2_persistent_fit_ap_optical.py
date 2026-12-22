@@ -94,31 +94,47 @@ def read_fit_ap_optical_current(site, *, fit_ap_id: int, address_id: int, after:
         ).fetchone()
         if parent is None:
             raise LookupError("FIT-AP optical target is not enrolled")
+        # The physical interface rows can include a retired AC or superseded
+        # source generation.  Qualify before counting a page, rather than
+        # returning a misleading empty page that still has a continuation.
+        # Stream target-local rows in bounded chunks under the same two
+        # read snapshots; never hold all stale rows nor widen the target.
+        selected = []
+        physical_after = after
+        ac_id = parent[0]
+        chunk_size = 128
         with closing(site._open("dynamic")) as dynamic:
+            dynamic.execute("PRAGMA query_only=ON")
+            dynamic.execute("BEGIN")
             _qualify(dynamic, site.site_id)
-            fetched = dynamic.execute(
-                """SELECT interface,ac_id,source_id,generation_id,observed_at_ns,rx_dbm,tx_dbm
-                   FROM fit_ap_optical_current WHERE fit_ap_id=? AND address_id=? AND interface>?
-                   ORDER BY interface LIMIT ?""",
-                (fit_ap_id, address_id, after, limit + 1),
-            ).fetchall()
-        page = fetched[:limit]
-        identities = {row[2] for row in page}
-        generations = {}
-        if identities:
-            placeholders = ",".join("?" for _ in identities)
-            generations = dict(static.execute(
-                f"""SELECT g.source_id,g.generation_id FROM source_generations AS g JOIN sources USING(source_id)
-                   WHERE g.source_id IN ({placeholders})
-                     AND g.generation_id=(SELECT max(generation_id) FROM source_generations
-                                          WHERE source_id=g.source_id)
-                     AND EXISTS (SELECT 1 FROM source_device_bindings AS b
-                                 WHERE b.source_id=g.source_id AND b.generation_id=g.generation_id
-                                   AND b.device_id=?)
-                     AND EXISTS (SELECT 1 FROM source_device_bindings AS b
-                                 WHERE b.source_id=g.source_id AND b.generation_id=g.generation_id
-                                   AND b.device_id=?)""", (*identities, fit_ap_id, parent[0]),
-            ))
-        return [
-            row for row in page if row[1] == parent[0] and generations.get(row[2]) == row[3]
-        ], page[-1][0] if len(fetched) > limit else None
+            while len(selected) <= limit:
+                candidates = dynamic.execute(
+                    """SELECT interface,ac_id,source_id,generation_id,observed_at_ns,rx_dbm,tx_dbm
+                       FROM fit_ap_optical_current WHERE fit_ap_id=? AND address_id=? AND ac_id=? AND interface>?
+                       ORDER BY interface LIMIT ?""",
+                    (fit_ap_id, address_id, ac_id, physical_after, chunk_size),
+                ).fetchall()
+                if not candidates:
+                    break
+                identities = tuple(sorted({row[2] for row in candidates}))
+                placeholders = ",".join("?" for _ in identities)
+                generations = dict(static.execute(
+                    f"""SELECT g.source_id,g.generation_id FROM source_generations AS g JOIN sources USING(source_id)
+                       WHERE g.source_id IN ({placeholders})
+                         AND g.generation_id=(SELECT max(generation_id) FROM source_generations
+                                              WHERE source_id=g.source_id)
+                         AND EXISTS (SELECT 1 FROM source_device_bindings AS b
+                                     WHERE b.source_id=g.source_id AND b.generation_id=g.generation_id
+                                       AND b.device_id=?)
+                         AND EXISTS (SELECT 1 FROM source_device_bindings AS b
+                                     WHERE b.source_id=g.source_id AND b.generation_id=g.generation_id
+                                       AND b.device_id=?)""", (*identities, fit_ap_id, ac_id),
+                ))
+                selected.extend(row for row in candidates if generations.get(row[2]) == row[3])
+                if len(candidates) < chunk_size:
+                    break
+                physical_after = candidates[-1][0]
+        if not site.active():
+            raise ValueError("FIT-AP optical current lease ended")
+        page = selected[:limit]
+        return page, page[-1][0] if len(selected) > limit else None

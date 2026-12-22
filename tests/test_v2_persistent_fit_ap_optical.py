@@ -364,3 +364,73 @@ def test_native_optical_run_raw_first_and_no_late_current(native_optics, monkeyp
         assert rows == []
         with closing(site._open("dynamic")) as db:
             assert db.execute("SELECT count(*) FROM fit_ap_optical_current").fetchone() == (0,)
+
+
+def test_catalog_optics_paginates_only_current_qualified_interfaces(native_optics):
+    """A stale physical page must not hide real current observations."""
+    from threading import Event
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
+    from netconsole.backend.v2_persistent_fit_ap_optical import install_persistent_fit_ap_optical_route
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+
+    site, prepare, raw = native_optics
+    approved = prepare(100)
+    assert optical.publish_native_fit_ap_optical(approved) == 1
+    request = approved.target.request
+    source = request.target.source_id
+    old = request.target.generation_id
+    current = site.enroll_source_generation(source)
+    site.bind_source_device(SourceDeviceKey(source, current, request.target.local_device_id), request.fit_ap_id)
+    site.bind_source_device(SourceDeviceKey(source, current, request.controller.local_device_id), request.ac_id)
+    alternate = site.register_management_address(request.fit_ap_id, "BACKUP", "192.0.2.25")
+
+    # Seed actual integer Dynamic rows for the read regression.  The older
+    # generation exceeds the internal chunk size; wrong-AC and other-address
+    # rows also must never enter this current page or determine has_more.
+    def row(interface, generation, *, address=request.address_id, ac=request.ac_id):
+        return (request.fit_ap_id, address, interface, ac, source, generation, 101,
+                -7.0, -4.0, "a"*64)
+
+    with closing(site._open("dynamic", writable=True)) as db, db:
+        db.executemany(
+            """INSERT INTO fit_ap_optical_current
+               (fit_ap_id,address_id,interface,ac_id,source_id,generation_id,observed_at_ns,rx_dbm,tx_dbm,evidence)
+               VALUES (?,?,?,?,?,?,?,?,?,?)""",
+            [row(f"OLD-{i:03}", old) for i in range(131)] + [
+                row("ZZ-CURRENT-1", current),
+                row("ZZ-CURRENT-2", current),
+                row("ZZZ-OLD-TAIL", old),
+                row("ZZ-WRONG-AC", current, ac=request.ac_id + 999),
+                row("ZZ-BACKUP-ONLY", current, address=alternate),
+            ],
+        )
+    before = {p: p.read_bytes() for p in (site.directory / "static.sqlite3", site.directory / "dynamic.sqlite3", raw)}
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    launch, token = "b"*32, "a"*32
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token=token)
+    install_persistent_fit_ap_optical_route(app, view, launch)
+    params = dict(site_id=str(site.site_id), requested_launch_id=launch,
+                  fit_ap_id=str(request.fit_ap_id), address_id=str(request.address_id), limit=1)
+    with TestClient(app) as client:
+        def read(**extra):
+            response = client.get("/api/v2/integer/catalog/fit-ap-optical", params=params | extra,
+                                  headers={DESKTOP_SESSION_HEADER: token})
+            assert response.status_code == 200
+            assert response.headers["Cache-Control"] == "no-store"
+            return response.json()
+        first = read()
+        assert [item["interface"] for item in first["items"]] == ["ZZ-CURRENT-1"]
+        assert first["next_cursor"] == "ZZ-CURRENT-1"
+        second = read(after=first["next_cursor"])
+        assert [item["interface"] for item in second["items"]] == ["ZZ-CURRENT-2"]
+        assert second["next_cursor"] is None
+        assert read(address_id=str(alternate))["items"][0]["interface"] == "ZZ-BACKUP-ONLY"
+        assert read(after="ZZ-CURRENT-2")["items"] == []
+        assert read(after="ZZ-CURRENT-2")["next_cursor"] is None
+    assert all(p.read_bytes() == content for p, content in before.items())
