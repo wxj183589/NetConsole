@@ -65,6 +65,7 @@ def persist_product_quick_ping_completion(selection, receipt, approval, completi
             if len(payload) > _MAX_PRODUCT_GRANT:
                 raise ValueError("Quick Ping completion witness exceeds the protected record limit")
             _write_marker_handle(handle, payload)
+            control.api.rewind(handle)
             if control.api.read_snapshot(handle, control.api.snapshot_length(handle, len(payload))) != payload:
                 raise RuntimeError("Quick Ping completion witness readback is unconfirmed")
             return True

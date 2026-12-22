@@ -582,12 +582,13 @@ def test_protected_completion_witness_never_overwrites_or_issues_read_grant(enro
     if change == "launch":
         intent["prior_launch_id"] = "6" * 32
     payloads = []
+    native_handle = SimpleNamespace(offset=0)
 
     def open_checked(path, _stack, **kwargs):
         assert path == f.selection.location.directory / witness._WITNESS_FILENAME
         assert kwargs == dict(directory=False, read_control=True, raw_writer=True)
         pinned_id = "9" * 32 if change == "slot" else destination
-        return object(), SimpleNamespace(volume=1, file_id=bytes.fromhex(pinned_id))
+        return native_handle, SimpleNamespace(volume=1, file_id=bytes.fromhex(pinned_id))
 
     @contextmanager
     def hold(_selection, _receipt, **keywords):
@@ -600,11 +601,20 @@ def test_protected_completion_witness_never_overwrites_or_issues_read_grant(enro
                                           open_checked=open_checked,
                                           snapshot_length=lambda _, limit: (len(payloads[0]) if payloads else
                                                                              int(change == "occupied")),
-                                          read_snapshot=lambda *_: b"partial" if change == "readback" else payloads[0],
+                                          rewind=lambda handle: setattr(handle, "offset", 0),
+                                          read_snapshot=lambda handle, length: (
+                                              b"partial" if change == "readback" else
+                                              payloads[0][handle.offset:handle.offset + length]
+                                          ),
                                       ))
 
     monkeypatch.setattr(witness, "_hold_product_grant", hold)
-    monkeypatch.setattr(witness, "_write_marker_handle", lambda _, data: payloads.append(data))
+    def write(handle, data):
+        assert handle is native_handle
+        payloads.append(data)
+        handle.offset = len(data)
+
+    monkeypatch.setattr(witness, "_write_marker_handle", write)
 
     def persist():
         return witness.persist_product_quick_ping_completion(
