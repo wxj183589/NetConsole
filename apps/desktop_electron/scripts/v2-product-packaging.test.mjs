@@ -62,6 +62,32 @@ function createAsar(files) {
   return Buffer.concat([prefix, headerJson, ...payload])
 }
 
+function buildMetadata(commit) {
+  return {
+    app_version: 'v1.5.29', product_version: '1.5.29', file_version: '1.5.29.0',
+    git_commit_full: commit, git_commit_short: commit.slice(0, 8),
+    frontend_commit: commit, backend_commit: commit, build_time_utc: '2026-12-22T00:00:00Z',
+    build_dirty: false, build_source: 'git-release', build_number: 0, published: false,
+  }
+}
+
+function rendererMetadata(commit, version = '1.6.0-dev.0') {
+  const metadata = buildMetadata(commit)
+  return {
+    ...metadata, app_version: version, product_version: version.replace(/^v/u, ''),
+    file_version: `${version.replace(/^v/u, '')}.0`, git_commit: commit,
+    build_time: metadata.build_time_utc,
+    build_id: `${version}+${commit}`, navigation_schema_version: 1,
+  }
+}
+
+async function writeRendererMetadata(backend, commit, version) {
+  const renderer = join(backend, '_internal', 'netconsole', 'assets', 'desktop_renderer')
+  await mkdir(renderer, { recursive: true })
+  await writeFile(join(renderer, 'index.html'), '<title>Renderer</title>')
+  await writeFile(join(renderer, 'desktop-renderer-build-meta.json'), JSON.stringify(rendererMetadata(commit, version)))
+}
+
 async function createPreparedBundle(root, expected, { sourceCommit = expected.source_git_commit } = {}) {
   const resources = join(root, 'resources')
   const backend = join(resources, 'backend')
@@ -74,7 +100,8 @@ async function createPreparedBundle(root, expected, { sourceCommit = expected.so
   await writeFile(join(resources, 'app.asar'), appAsar)
   await writeFile(join(backend, 'NetConsoleBackend.exe'), 'backend')
   await mkdir(join(backend, '_internal', 'netconsole', 'assets', 'runtime'), { recursive: true })
-  await writeFile(join(backend, '_internal', 'netconsole', 'assets', 'runtime', 'build-metadata.json'), 'metadata')
+  await writeFile(join(backend, '_internal', 'netconsole', 'assets', 'runtime', 'build-metadata.json'), JSON.stringify(buildMetadata(expected.source_git_commit)))
+  await writeRendererMetadata(backend, expected.source_git_commit)
   await writeFile(
     join(resources, V2_PRODUCT_BUILD_METADATA_NAME),
     JSON.stringify({
@@ -99,7 +126,12 @@ function preparedEvidence() {
     },
     backend: {
       executable_sha256: sha256('backend'),
-      build_metadata_sha256: sha256('metadata'),
+      build_metadata_sha256: sha256(JSON.stringify(buildMetadata(commit))),
+      build_git_commit_full: commit,
+    },
+    renderer: {
+      version: '1.6.0-dev.0',
+      build_metadata_sha256: sha256(JSON.stringify(rendererMetadata(commit))),
       build_git_commit_full: commit,
     },
   }
@@ -259,7 +291,7 @@ test('stages source and native build evidence as a prepared resource', async () 
     await writeFile(join(backend, 'NetConsoleBackend.exe'), 'backend')
     await writeFile(
       join(backend, '_internal', 'netconsole', 'assets', 'runtime', 'build-metadata.json'),
-      JSON.stringify({ git_commit_full: commit, frontend_commit: commit, backend_commit: commit }),
+      JSON.stringify(buildMetadata(commit)),
     )
     await writeFile(join(productApp, 'package.json'), JSON.stringify({
       name: 'netconsole-v2-product',
@@ -267,11 +299,36 @@ test('stages source and native build evidence as a prepared resource', async () 
       main: 'dist/main/index.cjs',
       build: { appId: 'com.loveok.netconsole.v2', extraResources: [] },
     }))
+    await writeRendererMetadata(backend, commit)
     const metadata = createPreparedBundleMetadata(productApp, backend, commit)
+    assert.equal(metadata.renderer.version, '1.6.0-dev.0')
+    await writeRendererMetadata(backend, commit, 'v1.5.29')
+    assert.throws(() => createPreparedBundleMetadata(productApp, backend, commit), /Renderer version or provenance/u)
+    await writeRendererMetadata(backend, commit)
     stagePreparedBundleMetadata(productApp, metadata)
     const staged = JSON.parse(await readFile(join(productApp, 'package.json'), 'utf8'))
     assert.equal(staged.build.extraResources.at(-1).to, V2_PRODUCT_BUILD_METADATA_NAME)
     assert.deepEqual(JSON.parse(await readFile(join(productApp, V2_PRODUCT_BUILD_METADATA_NAME), 'utf8')), metadata)
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+
+test('rejects a prepared bundle with legacy Renderer metadata despite the current Electron version', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'netconsole-v2-legacy-renderer-test-'))
+  try {
+    const expected = preparedEvidence()
+    await createPreparedBundle(root, expected)
+    await writeRendererMetadata(join(root, 'resources', 'backend'), expected.source_git_commit, 'v1.5.29')
+    assert.throws(() => verifyPreparedBundle(root, expected), /Renderer version or provenance/u)
+    // Old prepared schema without Renderer evidence must not be reused.
+    const path = join(root, 'resources', V2_PRODUCT_BUILD_METADATA_NAME)
+    const old = JSON.parse(await readFile(path, 'utf8'))
+    old.schema = 'netconsole.v2-product-build-metadata.v1'
+    delete old.renderer
+    await writeFile(path, JSON.stringify(old))
+    assert.throws(() => verifyPreparedBundle(root), /schema mismatch/u)
   } finally {
     await rm(root, { recursive: true, force: true })
   }

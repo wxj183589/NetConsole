@@ -32,7 +32,9 @@ from scripts.build.build_metadata import (
 )
 from scripts.build.build_config import BuildConfig, load_config
 from scripts.build.check_runtime_deps import check_locked_environment
-from scripts.build.web_frontend_meta import validate_web_frontend_meta
+from scripts.build.web_frontend_meta import (
+    renderer_build_command, renderer_build_version, validate_web_frontend_meta,
+)
 
 
 BACKENDS = ("pyinstaller",)
@@ -206,11 +208,11 @@ def build_desktop_renderer(
         release=False,
     )
     env[BUILD_METADATA_ENV] = encode_build_metadata(metadata)
-    run([pnpm, "build"], cwd=config.renderer_dir, env=env)
+    run(renderer_build_command(pnpm), cwd=config.renderer_dir, env=env)
     try:
         validate_web_frontend_meta(
             config.renderer_dir / "dist",
-            expected_version=config.app_version,
+            expected_version=renderer_build_version(config.app_version),
             expected_commit=str(metadata["git_commit_full"]),
             expected_build_time=str(metadata["build_time_utc"]),
             expected_dirty=bool(metadata["build_dirty"]),

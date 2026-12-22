@@ -19,7 +19,7 @@ export const V2_PNPM_PATH_ENV = 'NETCONSOLE_PNPM_PATH'
 export const V2_PNPM_VERSION = '11.16.0'
 export const WINDOWS_MAX_PATH = 260
 export const V2_PRODUCT_TARGETS = Object.freeze(['portable', 'nsis'])
-export const V2_PRODUCT_BUILD_METADATA_SCHEMA = 'netconsole.v2-product-build-metadata.v1'
+export const V2_PRODUCT_BUILD_METADATA_SCHEMA = 'netconsole.v2-product-build-metadata.v2'
 export const V2_PRODUCT_BUILD_METADATA_NAME = 'v2-product-build-metadata.json'
 
 const appRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
@@ -287,6 +287,52 @@ function backendBuildMetadataPath(backendRoot) {
   return candidates.find((path) => existsSync(path))
 }
 
+function productRendererEvidence(backendRoot, backendMetadata, sourceCommit) {
+  const rendererRoot = [
+    join(backendRoot, '_internal', 'netconsole', 'assets', 'desktop_renderer'),
+    join(backendRoot, 'netconsole', 'assets', 'desktop_renderer'),
+  ].find((root) => existsSync(join(root, 'desktop-renderer-build-meta.json')))
+  if (!rendererRoot || !existsSync(join(rendererRoot, 'index.html'))) {
+    throw new Error('V2 prepared Renderer build metadata is missing')
+  }
+  const path = join(rendererRoot, 'desktop-renderer-build-meta.json')
+  const renderer = readJson(path)
+  const backend = readJson(backendMetadata)
+  if (typeof sourceCommit !== 'string' || !/^[0-9a-f]{40}$/u.test(sourceCommit)) {
+    throw new Error('V2 prepared Renderer source commit is not a complete SHA')
+  }
+  const expectedIdentity = renderer.build_dirty ? `${sourceCommit}-dirty` : sourceCommit
+  if (
+    renderer.app_version !== V2_PRODUCT_VERSION
+    || renderer.product_version !== V2_PRODUCT_VERSION
+    || !Number.isInteger(renderer.build_number) || renderer.build_number < 0 || renderer.build_number > 65535
+    || typeof renderer.build_source !== 'string' || !renderer.build_source
+    || !Number.isInteger(renderer.navigation_schema_version) || renderer.navigation_schema_version < 1
+    || renderer.file_version !== `${V2_PRODUCT_VERSION}.${renderer.build_number}`
+    || renderer.git_commit_full !== sourceCommit
+    || renderer.git_commit_short !== sourceCommit.slice(0, 8)
+    || renderer.frontend_commit !== sourceCommit
+    || renderer.backend_commit !== sourceCommit
+    || renderer.git_commit !== expectedIdentity
+    || renderer.build_id !== `${V2_PRODUCT_VERSION}+${expectedIdentity}`
+    || renderer.build_time !== renderer.build_time_utc
+    || typeof renderer.build_time_utc !== 'string'
+    || !renderer.build_time_utc.endsWith('Z')
+    || typeof renderer.build_dirty !== 'boolean'
+    || typeof renderer.published !== 'boolean'
+    || ['git_commit_full', 'git_commit_short', 'frontend_commit', 'backend_commit',
+      'build_time_utc', 'build_dirty', 'build_source', 'build_number', 'published']
+      .some((field) => renderer[field] !== backend[field])
+  ) {
+    throw new Error('V2 prepared Renderer version or provenance does not match the current product')
+  }
+  return {
+    version: renderer.app_version,
+    build_metadata_sha256: sha256(path),
+    build_git_commit_full: renderer.git_commit_full,
+  }
+}
+
 export function createPreparedBundleMetadata(
   productApp,
   backendRoot,
@@ -338,6 +384,7 @@ export function createPreparedBundleMetadata(
       build_metadata_sha256: sha256(backendMetadata),
       build_git_commit_full: backendBuild.git_commit_full,
     },
+    renderer: productRendererEvidence(backendRoot, backendMetadata, sourceCommit),
   }
 }
 
@@ -399,6 +446,10 @@ export function verifyPreparedBundle(unpackedRoot, expectedMetadata, { requireAp
   if (metadata.backend?.build_metadata_sha256 !== sha256(preparedBackendMetadata)) {
     throw new Error('V2 prepared dir Backend build metadata hash does not match its source evidence')
   }
+  const rendererEvidence = productRendererEvidence(preparedBackendRoot, preparedBackendMetadata, metadata.source_git_commit)
+  if (JSON.stringify(metadata.renderer) !== JSON.stringify(rendererEvidence)) {
+    throw new Error('V2 prepared dir Renderer metadata hash does not match its source evidence')
+  }
   const preparedAppAsarSha256 = sha256(join(root, 'resources', 'app.asar'))
   const preparedAppAsar = join(root, 'resources', 'app.asar')
   for (const [path, expectedHash] of [
@@ -451,7 +502,7 @@ function runNodeScript(scriptPath, args, cwd) {
 function runPackagePrepare() {
   runNodeScript(join(appRoot, 'node_modules', 'typescript', 'bin', 'tsc'), ['--noEmit', '-p', 'tsconfig.json'], appRoot)
   runNodeScript(join(appRoot, 'scripts', 'build.mjs'), [], appRoot)
-  runNodeScript(join(appRoot, 'scripts', 'package.mjs'), [], appRoot)
+  runNodeScript(join(appRoot, 'scripts', 'package.mjs'), ['--v2-product'], appRoot)
 }
 
 function parseArgs(args) {

@@ -22,7 +22,7 @@ from netconsole.build.clean_build_lock import (
     validate_pyinstaller_command,
 )
 from netconsole.core.resources import get_changelog_path
-from netconsole.core.version import APP_BYLINE, APP_NAME, APP_VERSION
+from netconsole.core.version import APP_BYLINE, APP_NAME, APP_VERSION, V2_PRODUCT_VERSION
 
 
 TEST_COMMIT = "1" * 40
@@ -55,10 +55,12 @@ def _web_metadata(
     return {
         **metadata,
         "app_version": app_version,
+        "product_version": app_version.removeprefix("v"),
+        "file_version": f"{app_version.removeprefix('v')}.0",
         "git_commit": commit,
         "build_time": TEST_BUILD_TIME,
         "navigation_schema_version": 1,
-        "build_id": f"{APP_VERSION}+{commit}",
+        "build_id": f"{app_version}+{commit}",
     }
 
 
@@ -275,7 +277,14 @@ def test_release_tools_are_copied_only_from_versioned_local_resources():
     assert "download" not in source.casefold()
 
 
-def test_clean_build_always_rebuilds_and_validates_desktop_renderer(tmp_path, monkeypatch):
+@pytest.mark.parametrize("profile, expected_version, mode_args", [
+    ("v1", APP_VERSION, []),
+    ("v2-product", V2_PRODUCT_VERSION, ["--mode", "v2-product"]),
+])
+def test_clean_build_always_rebuilds_and_validates_desktop_renderer(
+    tmp_path, monkeypatch, profile, expected_version, mode_args,
+):
+    monkeypatch.setenv("NETCONSOLE_RENDERER_PROFILE", profile)
     renderer_dir = tmp_path / "apps" / "desktop_renderer"
     (renderer_dir / "node_modules").mkdir(parents=True)
     (renderer_dir / "dist").mkdir()
@@ -289,7 +298,7 @@ def test_clean_build_always_rebuilds_and_validates_desktop_renderer(tmp_path, mo
         calls.append((command, cwd))
         (renderer_dir / "dist" / "index.html").write_text("renderer", encoding="utf-8")
         (renderer_dir / "dist" / "desktop-renderer-build-meta.json").write_text(
-            json.dumps(_web_metadata()),
+            json.dumps(_web_metadata(app_version=expected_version)),
             encoding="utf-8",
         )
 
@@ -300,7 +309,7 @@ def test_clean_build_always_rebuilds_and_validates_desktop_renderer(tmp_path, mo
 
     clean_build_spec.ensure_desktop_renderer()
 
-    assert calls == [(["pnpm.cmd", "build"], renderer_dir)]
+    assert calls == [(["pnpm.cmd", "build", *mode_args], renderer_dir)]
 
 
 def test_clean_build_metadata_is_collected_once_per_process(monkeypatch):
@@ -370,21 +379,33 @@ def test_web_frontend_metadata_rejects_inconsistent_version_fields(tmp_path):
         )
 
 
+@pytest.mark.parametrize("profile, expected_version", [
+    ("v1", APP_VERSION),
+    ("v2-product", V2_PRODUCT_VERSION),
+])
 def test_packaged_desktop_renderer_metadata_uses_desktop_renderer_path(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, profile, expected_version,
 ):
+    monkeypatch.setenv("NETCONSOLE_RENDERER_PROFILE", profile)
     renderer_dist = (
         tmp_path / "_internal" / "netconsole" / "assets" / "desktop_renderer"
     )
     renderer_dist.mkdir(parents=True)
     (renderer_dist / "index.html").write_text("renderer", encoding="utf-8")
     (renderer_dist / "desktop-renderer-build-meta.json").write_text(
-        json.dumps(_web_metadata()),
+        json.dumps(_web_metadata(app_version=expected_version)),
         encoding="utf-8",
     )
     monkeypatch.setattr(clean_build_spec, "_BUILD_METADATA", _build_metadata())
 
     clean_build_spec.validate_packaged_web_frontend(tmp_path)
+    assert clean_build_spec.require_build_metadata()["app_version"] == APP_VERSION
+    if profile == "v2-product":
+        (renderer_dist / "desktop-renderer-build-meta.json").write_text(
+            json.dumps(_web_metadata()), encoding="utf-8",
+        )
+        with pytest.raises(CleanBuildLockError, match="构建身份与后端不一致"):
+            clean_build_spec.validate_packaged_web_frontend(tmp_path)
 
 
 def test_build_metadata_reads_git_head_and_changes_with_commit(tmp_path: Path) -> None:

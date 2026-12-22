@@ -1,16 +1,20 @@
 import { execFile } from 'node:child_process'
 import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
+import { readFileSync } from 'node:fs'
 import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
-import { build } from 'esbuild'
 
 const appRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const execFileAsync = promisify(execFile)
 const v2ProductWindowsTargets = new Set(['dir', 'portable', 'nsis'])
+// Reading product identity and prepared metadata does not need to load the build tool.
+const build = async (options) => (await import('esbuild')).build(options)
 // V2 internal artifact version stays independent from the legacy V1 package.
-export const V2_PRODUCT_VERSION = '1.6.0-dev.0'
+const versionSource = readFileSync(resolve(appRoot, '..', '..', 'src/netconsole/core/version.py'), 'utf8')
+export const V2_PRODUCT_VERSION = versionSource.match(/^V2_PRODUCT_VERSION\s*=\s*["']([^"']+)["']/m)?.[1]
+if (!V2_PRODUCT_VERSION) throw new Error('Missing independent V2_PRODUCT_VERSION')
 
 const common = {
   bundle: true,

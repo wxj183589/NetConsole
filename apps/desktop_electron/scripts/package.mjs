@@ -17,13 +17,18 @@ const stagingRoot = resolve(appRoot, 'dist', 'package-resources')
 const backendStaging = resolve(stagingRoot, 'backend')
 const edition = String(process.env.NETCONSOLE_BUILD_EDITION || 'full').trim().toLowerCase()
 const portableBuild = process.env.NETCONSOLE_PORTABLE_BUILD === '1'
+const args = process.argv.slice(2)
+if (args.length && !(args.length === 1 && args[0] === '--v2-product')) {
+  throw new Error('Unknown Backend package profile')
+}
+const rendererProfile = args.length ? 'v2-product' : 'v1'
 
 if (!python) throw new Error('未找到项目 .venv Python，无法构建 NetConsoleBackend.exe')
 if (edition !== 'full') {
   throw new Error(`NETCONSOLE_BUILD_EDITION 当前仅允许 full，当前为：${edition}`)
 }
 
-const env = { ...process.env, NETCONSOLE_BUILD_EDITION: edition }
+const env = { ...process.env, NETCONSOLE_BUILD_EDITION: edition, NETCONSOLE_RENDERER_PROFILE: rendererProfile }
 const sourceRoot = resolve(projectRoot, 'src')
 env.PYTHONPATH = env.PYTHONPATH ? `${sourceRoot}${delimiter}${env.PYTHONPATH}` : sourceRoot
 
