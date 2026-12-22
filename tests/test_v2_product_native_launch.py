@@ -144,6 +144,9 @@ def test_managed_product_child_emits_verified_launch_correlation(monkeypatch, tm
 
     monkeypatch.setattr(child, "open_static_export_destination", missing)
     monkeypatch.setattr(child, "read_static_catalog_import_approval", missing)
+    # This older mocked child has no native stopped DATA authority. Real
+    # renewal and close proofs are exercised by the managed subprocess test.
+    monkeypatch.setattr(child, "rotate_stopped_product_native_launch", missing)
     seen = []
 
     @contextmanager
