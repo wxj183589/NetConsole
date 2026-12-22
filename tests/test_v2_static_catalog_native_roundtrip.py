@@ -1,10 +1,13 @@
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import hashlib
 import json
 import os
 import shutil
 import sqlite3
 from types import SimpleNamespace
+
+import pytest
+from test_v2_product_quick_ping_native_control import _acl, control_temp  # noqa: F401
 
 from netconsole.application.rail_transit import v2_integer_persistent_bootstrap as bootstrap
 from netconsole.application.rail_transit import v2_static_catalog_import as static_import
@@ -31,7 +34,7 @@ def _tree_bytes(root):
     }
 
 
-def test_native_static_export_to_independently_approved_import_round_trip(tmp_path, monkeypatch):
+def test_static_export_to_independently_approved_import_round_trip_with_native_seam(tmp_path, monkeypatch):
     """A real Static export can enter the approved inbox without renaming or UUID data."""
     primary_site_id = 9007199254740993
     source_site_id = 9007199254740994
@@ -116,10 +119,15 @@ def test_native_static_export_to_independently_approved_import_round_trip(tmp_pa
         def open_checked(path, _held, **permissions):
             if permissions.get("directory"):
                 assert permissions == {"directory": True, "read_control": True}
-                return path, SimpleNamespace(volume=int(volume_id, 16), file_id=b"d" * 16)
+                return path, SimpleNamespace(volume=int(volume_id, 16), file_id=path.stat().st_ino.to_bytes(16, "big"))
             assert permissions == {"directory": False, "read_control": True, "snapshot_reader": True}
             volume = inbox_volume_id if path == inbox / filename else volume_id
-            return path, SimpleNamespace(volume=int(volume, 16), file_id=b"f" * 16)
+            return path, SimpleNamespace(volume=int(volume, 16), file_id=path.stat().st_ino.to_bytes(16, "big"))
+
+        @staticmethod
+        def create_empty_raw_slot(path, _held):
+            path.touch(exist_ok=False)
+            return path, SimpleNamespace(volume=int(volume_id, 16), file_id=path.stat().st_ino.to_bytes(16, "big"))
 
         @staticmethod
         def snapshot_length(path, limit):
@@ -159,13 +167,15 @@ def test_native_static_export_to_independently_approved_import_round_trip(tmp_pa
     @contextmanager
     def admit_root(path, expected):
         assert path == target_root and expected == candidate
-        yield SimpleNamespace(
-            canonical_root=target_root, volume_id=volume_id, file_id=root_file_id,
-            api=NativeFiles(), acl=SimpleNamespace(check=lambda *_a, **_k: None),
-        )
+        with ExitStack() as held:
+            yield SimpleNamespace(
+                canonical_root=target_root, volume_id=volume_id, file_id=root_file_id, held=held,
+                api=NativeFiles(), acl=SimpleNamespace(check=lambda *_a, **_k: None),
+            )
 
     monkeypatch.setattr(bootstrap, "_open_persistent_root", admit_root)
     monkeypatch.setattr(bootstrap, "_rename_no_replace", no_clobber)
+    monkeypatch.setattr(bootstrap, "_write_marker_handle", lambda path, data: path.write_bytes(data))
     primary_receipt = ApprovedCatalogReceipt(
         target_root, volume_id, root_file_id, primary_site_id, 3,
         hashlib.sha256(primary_snapshot).hexdigest(), hashlib.sha256(ready).hexdigest(),
@@ -181,3 +191,61 @@ def test_native_static_export_to_independently_approved_import_round_trip(tmp_pa
     assert _tree_bytes(target_root / str(primary_site_id)) == before_primary
     assert exported.read_bytes() == snapshot
     assert (inbox / filename).read_bytes() == snapshot
+
+
+@pytest.mark.skipif(os.name != "nt", reason="requires actual local NTFS native handles")
+def test_windows_native_static_export_and_additive_import(control_temp, tmp_path, monkeypatch):  # noqa: F811
+    """Real native protected export, independent inbox receipt and additive DATA publication."""
+    from netconsole.core import runtime_environment
+    from netconsole.core.v2_integer_identity import encode_id
+    from netconsole.storage.v2_persistent_bootstrap import (
+        pin_operator_private_windows_profile, pin_persistent_windows_root,
+    )
+
+    primary_id, candidate_id = 9007199254740993, 9007199254740994
+    primary_seed, candidate_seed = tmp_path / "seed-a", tmp_path / "seed-b"
+    primary_seed.mkdir()
+    candidate_seed.mkdir()
+    a, b = _snapshot(primary_seed, primary_id), _snapshot(candidate_seed, candidate_id)
+
+    root, operator, exports, inbox = [control_temp / name for name in ("synthetic-data", "operator", "exports", "inbox")]
+    for item in (root, operator, exports, inbox):
+        item.mkdir()
+        _acl(item)
+    monkeypatch.setattr(runtime_environment, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    monkeypatch.setattr(bootstrap, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    monkeypatch.delenv("NETCONSOLE_DEV_REAL_DATA", raising=False)
+    with pin_persistent_windows_root(root) as pinned:
+        primary = bootstrap.IntegerPersistentBootstrapPin(
+            pinned.volume_id, pinned.file_id, encode_id(primary_id), hashlib.sha256(a).hexdigest(),
+        )
+    result = bootstrap.IntegerPersistentBootstrapOperator(root, primary, a).construct()
+    before = _tree_bytes(root / str(primary_id))
+    filename = f"NetConsole-V2-Static-{candidate_id}.json"
+    with pin_operator_private_windows_profile(exports) as held:
+        publisher.publish_static_catalog_export(held, filename, b, site_id=candidate_id)
+        with pytest.raises((FileExistsError, ValueError, OSError)):
+            publisher.publish_static_catalog_export(held, filename, b, site_id=candidate_id)
+    assert (exports / filename).read_bytes() == b
+    shutil.copyfile(exports / filename, inbox / filename)
+    with pin_operator_private_windows_profile(inbox) as source:
+        record = {
+            "candidate_site_id": encode_id(candidate_id), "filename": filename,
+            "inbox": str(inbox), "inbox_file_id": source.file_id, "inbox_volume_id": source.volume_id,
+            "kind": "netconsole-v2-static-import-approval", "primary_ready_marker_sha256": result.ready_marker_sha256,
+            "primary_site_id": encode_id(primary_id), "schema": 2, "static_snapshot_sha256": hashlib.sha256(b).hexdigest(),
+        }
+    (operator / "catalog-static-import.json").write_bytes(
+        json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode(),
+    )
+    receipt = ApprovedCatalogReceipt(root, primary.root_volume_id, primary.root_file_id, primary_id, 3,
+                                     primary.static_snapshot_sha256, result.ready_marker_sha256)
+    approved = import_approval.read_static_catalog_import_approval(operator, receipt)
+    assert approved.filename == filename and approved.target_site_id == candidate_id
+    approved.apply(root)
+    assert _tree_bytes(root / str(primary_id)) == before
+    assert (inbox / filename).read_bytes() == b == (exports / filename).read_bytes()
+    assert (root / str(candidate_id) / bootstrap.PERSISTENT_COLLECTOR_GUARD_NAME).read_bytes() == b""
+    with pytest.raises((FileExistsError, ValueError, OSError)):
+        approved.apply(root)
+    assert _tree_bytes(root / str(primary_id)) == before
