@@ -1,5 +1,6 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { routerKey } from 'vue-router'
 import { Edit, MoreFilled, Plus, Refresh, View } from '@element-plus/icons-vue'
 import ContextPanel from '../../components/workspace/ContextPanel.vue'
 import NcDataTable from '../../components/table/NcDataTable.vue'
@@ -11,9 +12,12 @@ import { loadUiPreference, readUiPreference, saveUiPreference } from '../../plat
 import type { InventoryDevice } from '../../api/v2DeviceInventory'
 import { useDeviceInventory } from './useDeviceInventory'
 import { useDeviceInventoryWrite } from './useDeviceInventoryWrite'
+import { identity } from './deviceInventoryIdentity'
+import { getRuntimeConfig } from '../../platform/runtime'
 
 const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string }>()
 const inventory = useDeviceInventory(props)
+const router = inject(routerKey, undefined)
 const {
   rows, tree, names, searchInput, group, kind, size, page, next, loading, loaded, error, organizationError,
   selected, detail, detailLoading, detailError, load, loadOrganizations, searchDevices, selectGroup,
@@ -65,6 +69,33 @@ onMounted(async () => {
 })
 onBeforeUnmount(() => { mounted = false })
 const currentRow = computed(() => rows.value.find(row => String(row.device_id) === selected.value))
+const detailOrganization = computed(() => {
+  try {
+    const record = detail.value
+    if (!record || record.device.org_id === null || !router
+      || identity(record.site_id) !== props.expectedSiteId || record.launch_id !== props.expectedLaunchId) return ''
+    const id = identity(record.device.org_id)
+    return names.value.has(id) ? id : ''
+  } catch { return '' }
+})
+const organizationNavigationError = ref('')
+watch(selected, () => { organizationNavigationError.value = '' })
+function openOrganization() {
+  const id = detailOrganization.value
+  const runtime = getRuntimeConfig()
+  if (!id || !router || runtime.hostType !== 'electron'
+    || runtime.integerPersistentReadOnly?.siteId !== props.expectedSiteId
+    || runtime.integerPersistentReadOnly?.launchId !== props.expectedLaunchId) return
+  organizationNavigationError.value = ''
+  const site = props.expectedSiteId, launch = props.expectedLaunchId, deviceId = selected.value
+  void router.push({ name: 'rail-transit-infrastructure', query: {
+    org_id: id, org_site: site, org_launch: launch,
+  } }).catch(() => {
+    if (props.expectedSiteId === site && props.expectedLaunchId === launch && selected.value === deviceId) {
+      organizationNavigationError.value = '组织结构工作区暂不可用。'
+    }
+  })
+}
 function refresh() { void loadOrganizations(); void load(true); void refreshCapability() }
 function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
   if (currentRow.value && !detailLoading.value) void showDetail(currentRow.value, part)
@@ -160,7 +191,8 @@ function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
             <template v-if="detail">
               <div class="device-detail-summary"><h2>{{ detail.device.name }}</h2><span class="device-status-pill">{{ detail.device.retired ? '已退役' : '在库' }}</span></div>
               <section class="device-detail-section"><h3>基础资料</h3><dl>
-                <dt>组织</dt><dd>{{ detail.device.org_id === null ? '未分组' : names.get(String(detail.device.org_id)) ?? '组织待核实' }}</dd>
+                <dt>组织</dt><dd>{{ detail.device.org_id === null ? '未分组' : names.get(String(detail.device.org_id)) ?? '组织待核实' }}
+                  <el-button v-if="detailOrganization" link type="primary" @click="openOrganization">查看所属组织</el-button><p v-if="organizationNavigationError" role="status">{{ organizationNavigationError }}</p></dd>
                 <dt>类型</dt><dd>{{ labels[detail.device.kind] ?? '未分类' }}</dd>
                 <template v-if="detail.device.kind === 'fit_ap'"><dt>关联 AC</dt><dd>{{ detail.controller_name ?? '未关联' }}</dd></template>
               </dl></section>

@@ -3,9 +3,10 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import DeviceManagementInventory from './DeviceManagementInventory.vue'
 import { organizationTree } from './useDeviceInventory'
+import { routerKey } from 'vue-router'
 
 const m = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn(), organizations: vi.fn(),
-  ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
+  ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
 vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail }))
 vi.mock('../../api/v2IntegerCatalog', () => ({
   listIntegerCatalogOrganizations: m.organizations, getIntegerRuntimeReady: m.ready,
@@ -31,6 +32,7 @@ const orgPage = { site_id: 8, launch_id: launch, has_more: false, next_cursor: n
 
 function open() {
   return mount(DeviceManagementInventory, { props: params, global: {
+    provide: { [routerKey]: { push: m.routePush } },
     directives: { loading: () => undefined },
     stubs: {
       DeviceGroupPanel: { props: ['organizationTree'], emits: ['select'], template: '<aside><button data-testid="station" @click="$emit(\'select\',[\'2\'])">{{ organizationTree[0]?.children[0]?.label }}</button><slot/></aside>' },
@@ -58,7 +60,7 @@ describe('mature persistent inventory', () => {
     m.runtime.mockReset().mockReturnValue({ hostType:'electron', integerPersistentReadOnly:{ siteId:'8', launchId:launch } })
     m.ready.mockReset().mockResolvedValue({ model:'netconsole-v2-integer', schema_version:1, site_id:8, launch_id:launch,
       status:'ready', profile:'persistent-readonly', write_enabled:false })
-    m.create.mockReset(); m.update.mockReset(); m.retire.mockReset()
+    m.create.mockReset(); m.update.mockReset(); m.retire.mockReset(); m.routePush.mockReset().mockResolvedValue(undefined)
     m.confirm.mockReset().mockResolvedValue(true); m.success.mockReset(); m.warning.mockReset()
     m.list.mockReset().mockResolvedValue(page())
     m.organizations.mockReset().mockResolvedValue(orgPage)
@@ -99,6 +101,19 @@ describe('mature persistent inventory', () => {
     wrapper.unmount()
   })
 
+  it('opens the original organization workspace from a trusted device readback, never an editable identifier', async () => {
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '详情'); await flushPromises()
+    await clickText(wrapper, '查看所属组织')
+    expect(m.routePush).toHaveBeenCalledWith({ name: 'rail-transit-infrastructure', query: {
+      org_id: '2', org_site: '8', org_launch: launch,
+    } })
+    m.runtime.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: { siteId: '9', launchId: 'b'.repeat(32) } })
+    await clickText(wrapper, '查看所属组织')
+    expect(m.routePush).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
   it('ignores stale A response after scope changes to B and back', async () => {
     let resolveA: (value: ReturnType<typeof page>) => void = () => undefined
     m.list.mockImplementationOnce(() => new Promise(resolve => { resolveA = resolve }))
@@ -136,7 +151,7 @@ describe('mature inventory write authorization', () => {
     m.ready.mockReset().mockResolvedValue(ready)
     m.list.mockReset().mockResolvedValue(page())
     m.organizations.mockReset().mockResolvedValue(orgPage)
-    m.create.mockReset(); m.update.mockReset(); m.retire.mockReset()
+    m.create.mockReset(); m.update.mockReset(); m.retire.mockReset(); m.routePush.mockReset().mockResolvedValue(undefined)
     m.confirm.mockReset().mockResolvedValue(true); m.success.mockReset(); m.warning.mockReset()
     m.detail.mockReset().mockResolvedValue({ site_id:8, launch_id:launch, device,
       controller_id:null, controller_name:null,
