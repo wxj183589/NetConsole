@@ -4,6 +4,7 @@ from contextlib import ExitStack, closing
 from dataclasses import replace
 import os
 import sqlite3
+from threading import Event
 import time
 
 import pytest
@@ -12,6 +13,8 @@ from netconsole.application.rail_transit import v2_persistent_heartbeat as hb
 from netconsole.application.rail_transit import v2_persistent_heartbeat_desktop as adapter
 from netconsole.backend.electron_integer_heartbeat import IntegerHeartbeatDesktopApplication
 from netconsole.core.runtime_mode import RuntimeMode
+from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw
 from netconsole.services.job_center.local_process_adapter import ProcessBudget
 from test_v2_persistent_heartbeat import _fixture, _REPLY, _STAMP, _TIMEOUT
 
@@ -78,7 +81,7 @@ def _run_fixture(monkeypatch, tmp_path, *, native=False, retained=True):
 @pytest.mark.parametrize("native", [False, pytest.param(True, marks=pytest.mark.skipif(
     os.name != "nt", reason="requires true Windows native Raw handles"))])
 def test_native_desktop_bounded_run_and_independent_cold_read(monkeypatch, tmp_path, native):
-    approval, seals, folder, _, closed_tools = _run_fixture(monkeypatch, tmp_path, native=native)
+    approval, seals, folder, directory, closed_tools = _run_fixture(monkeypatch, tmp_path, native=native)
     invoked = []
 
     def fping(**kwargs):
@@ -107,6 +110,17 @@ def test_native_desktop_bounded_run_and_independent_cold_read(monkeypatch, tmp_p
     for slot, seal in seals:
         rows = hb.read_heartbeat_native_slot(hb.TrustedHeartbeatNativeRead(slot, seal))
         assert rows[0][1] == slot.sequence and rows[0][-1] == seal.receipt_sha256
+    with closing(sqlite3.connect(directory / "tasks.sqlite3")) as db:
+        assert db.execute(
+            "SELECT ca.operation,t.state,ca.outcome,ca.fact_count FROM collection_admissions ca JOIN tasks t USING(task_id) ORDER BY ca.task_id",
+        ).fetchall() == [("HEARTBEAT", "COMPLETED", "OBSERVED", 1), ("HEARTBEAT", "COMPLETED", "OBSERVED", 1)]
+    with closing(sqlite3.connect(directory / "history.sqlite3")) as db:
+        assert db.execute(
+            "SELECT operation,outcome,fact_count FROM collection_history_index ORDER BY task_id",
+        ).fetchall() == [("HEARTBEAT", "OBSERVED", 1), ("HEARTBEAT", "OBSERVED", 1)]
+        task_ids = [row[0] for row in db.execute("SELECT task_id FROM collection_history_index ORDER BY task_id")]
+    replay_site = _ReadOnlySite(directory, 12, Event())
+    assert [read_collection_raw(replay_site, task_id)[1] for task_id in task_ids] == [_REPLY, _TIMEOUT]
     with pytest.raises(RuntimeError, match="one-use"):
         app.start()
 
@@ -274,6 +288,13 @@ def test_native_admission_batches_fresh_facts_only_after_all_raw_preflights(monk
             "occupied-fact": ["raw", "raw", "facts"], "occupied-raw": ["raw"], "wrong-generation": [],
         }[fault]
     assert not seals
-    assert before == (history.read_bytes(), tuple(path.read_bytes() for path in sorted(folder.iterdir())))
+    assert tuple(path.read_bytes() for path in sorted(folder.iterdir())) == before[1]
+    with closing(sqlite3.connect(directory / "tasks.sqlite3")) as db:
+        assert db.execute(
+            "SELECT ca.operation,t.state,ca.outcome FROM collection_admissions ca JOIN tasks t USING(task_id) ORDER BY ca.task_id",
+        ).fetchall() == (
+            [("HEARTBEAT", "CANCELLED", "CANCELLED"), ("HEARTBEAT", "CANCELLED", "CANCELLED")]
+            if fault is None else []
+        )
     with pytest.raises(RuntimeError, match="one-use"):
         durable.admit(12, 21, "192.0.2.9")

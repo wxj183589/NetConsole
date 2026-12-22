@@ -26,6 +26,9 @@ class HeartbeatDurableRawFacts:
     def read_facts(self) -> tuple[Mapping[str, object], ...]:
         raise NotImplementedError
 
+    def collection_tasks(self) -> tuple[Mapping[str, object], ...]:
+        return ()
+
     def close_after_confirmed_exit(self) -> None:
         """Release any held durable owner only after runner drain and child exit."""
 
@@ -204,6 +207,12 @@ class IntegerHeartbeatDesktopRuntime:
         rows = self._approval.durable.read_facts()
         if type(rows) is not tuple or any(not isinstance(row, Mapping) for row in rows):
             raise TypeError("Heartbeat Raw/Facts readback must be a tuple of mappings")
+        return tuple(dict(row) for row in rows)
+
+    def collection_tasks(self) -> tuple[dict[str, object], ...]:
+        rows = self._approval.durable.collection_tasks()
+        if type(rows) is not tuple or any(not isinstance(row, Mapping) for row in rows):
+            raise TypeError("Heartbeat Tasks readback must be a tuple of mappings")
         return tuple(dict(row) for row in rows)
 
     def _observe_child(self, child: object) -> None:

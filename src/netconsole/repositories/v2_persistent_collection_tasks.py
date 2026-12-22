@@ -19,7 +19,7 @@ from netconsole.repositories.v2_integer_foundation import (
 )
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_live_journals
 
-_OPERATIONS = frozenset({"FIT_AP_OPTICAL", "SWITCH_LLDP", "AC_MESH_LINK", "MR_MESH_LINK"})
+_OPERATIONS = frozenset({"FIT_AP_OPTICAL", "SWITCH_LLDP", "AC_MESH_LINK", "MR_MESH_LINK", "HEARTBEAT"})
 _ROLES = frozenset({"PRIMARY", "BACKUP"})
 _HEX32 = re.compile(r"[0-9a-f]{32}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
@@ -77,9 +77,9 @@ def _positive(value: int, label: str) -> int:
 
 
 def _validate_scope(
-    site: _ReadOnlySite, operation: str, session_id: int, source_id: int, generation_id: int,
+    site: _ReadOnlySite, operation: str, session_id: int | None, source_id: int, generation_id: int,
     device_id: int, address_id: int, role: str,
-) -> tuple[int, ...]:
+) -> tuple[int | None, ...]:
     if not isinstance(site, _ReadOnlySite) or not site.active():
         raise ValueError("persistent collection Tasks lease is not active")
     if operation not in _OPERATIONS:
@@ -87,10 +87,10 @@ def _validate_scope(
     if role not in _ROLES:
         raise ValueError("collection admission requires an explicit address role")
     values = tuple(_positive(value, name) for value, name in (
-        (site.site_id, "site_id"), (session_id, "session_id"), (source_id, "source_id"),
+        (site.site_id, "site_id"), (source_id, "source_id"),
         (generation_id, "generation_id"), (device_id, "device_id"), (address_id, "address_id"),
     ))
-    return values
+    return (values[0], None if session_id is None else _positive(session_id, "session_id"), *values[1:])
 
 
 @contextmanager
@@ -147,26 +147,33 @@ def _history_transaction(site: _ReadOnlySite) -> Iterator[sqlite3.Connection]:
 
 
 def admit_collection_task(
-    site: _ReadOnlySite, *, operation: str, session_id: int, source_id: int, generation_id: int,
+    site: _ReadOnlySite, *, operation: str, session_id: int | None, source_id: int, generation_id: int,
     device_id: int, address_id: int, role: str, admitted_at_ns: int | None = None,
 ) -> CollectionAdmission:
     values = _validate_scope(site, operation, session_id, source_id, generation_id, device_id, address_id, role)
     stamp = _positive(time_ns() if admitted_at_ns is None else admitted_at_ns, "admitted_at_ns")
     with _tasks_transaction(site) as db:
-        if db.execute("SELECT 1 FROM sessions WHERE session_id=?", (values[1],)).fetchone() is not None:
+        if values[1] is not None and db.execute("SELECT 1 FROM sessions WHERE session_id=?", (values[1],)).fetchone() is not None:
             raise ValueError("collection session_id is already bound")
         task_id = _positive(db.execute("INSERT INTO tasks(state) VALUES ('ADMITTED')").lastrowid, "task_id")
-        db.execute(
-            "INSERT INTO sessions(session_id,task_id,source_id,generation_id) VALUES (?,?,?,?)",
-            (values[1], task_id, values[2], values[3]),
-        )
+        if values[1] is None:
+            session_id = _positive(db.execute(
+                "INSERT INTO sessions(task_id,source_id,generation_id) VALUES (?,?,?)",
+                (task_id, values[2], values[3]),
+            ).lastrowid, "session_id")
+        else:
+            session_id = values[1]
+            db.execute(
+                "INSERT INTO sessions(session_id,task_id,source_id,generation_id) VALUES (?,?,?,?)",
+                (session_id, task_id, values[2], values[3]),
+            )
         db.execute(
             """INSERT INTO collection_admissions(
                 task_id,session_id,operation,source_id,generation_id,device_id,address_id,role,admitted_at_ns
             ) VALUES (?,?,?,?,?,?,?,?,?)""",
-            (task_id, values[1], operation, values[2], values[3], values[4], values[5], role, stamp),
+            (task_id, session_id, operation, values[2], values[3], values[4], values[5], role, stamp),
         )
-    return CollectionAdmission(values[0], task_id, values[1], operation, values[2], values[3], values[4], values[5], role)
+    return CollectionAdmission(values[0], task_id, session_id, operation, values[2], values[3], values[4], values[5], role)
 
 
 def bind_existing_collection_task(
@@ -389,6 +396,7 @@ def read_collection_raw(site: _ReadOnlySite, task_id: int) -> tuple[CollectionHi
     expected_kind = {
         "FIT_AP_OPTICAL": "fit-ap-optical", "SWITCH_LLDP": "switch-lldp",
         "AC_MESH_LINK": "ac-mesh-link-v9", "MR_MESH_LINK": "mr-mesh-link-command",
+        "HEARTBEAT": "heartbeat-timed-output",
     }[item.operation]
     if not isinstance(metadata, dict) or metadata.get("kind") != expected_kind or metadata.get("raw_sha256") != sha256(payload).hexdigest():
         raise ValueError("collection History Raw payload differs from its receipt")

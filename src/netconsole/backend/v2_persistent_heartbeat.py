@@ -125,6 +125,22 @@ class _HeartbeatProductOwner:
         except (*_ERRORS, KeyError):
             raise HTTPException(503, "Heartbeat readback unavailable", headers=_NO_STORE) from None
 
+    def task_snapshot(self) -> dict:
+        application = self._application
+        if application is None:
+            return {"status": "NOT_STARTED", "tasks": []}
+        try:
+            tasks = application.collection_tasks()
+            return {
+                "status": "READ",
+                "tasks": [
+                    {**row, "task_id": encode_id(row["task_id"]), "session_id": encode_id(row["session_id"])}
+                    for row in tasks
+                ],
+            }
+        except (OSError, RuntimeError, TypeError, ValueError, KeyError):
+            return {"status": "UNAVAILABLE", "tasks": []}
+
 
 def install_persistent_heartbeat_routes(
     app: FastAPI, enrollment: TrustedV2CatalogEnrollment, launch_id: str, *,

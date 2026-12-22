@@ -75,7 +75,7 @@ _FORMAL_QUICK_PING_SCHEMA = {
 _COLLECTION_ADMISSION_DDL = """CREATE TABLE collection_admissions (
     task_id INTEGER PRIMARY KEY REFERENCES tasks(task_id),
     session_id INTEGER NOT NULL UNIQUE REFERENCES sessions(session_id),
-    operation TEXT NOT NULL CHECK(operation IN ('FIT_AP_OPTICAL','SWITCH_LLDP','AC_MESH_LINK','MR_MESH_LINK')),
+    operation TEXT NOT NULL CHECK(operation IN ('FIT_AP_OPTICAL','SWITCH_LLDP','AC_MESH_LINK','MR_MESH_LINK','HEARTBEAT')),
     source_id INTEGER NOT NULL CHECK(source_id > 0),
     generation_id INTEGER NOT NULL CHECK(generation_id > 0),
     device_id INTEGER NOT NULL CHECK(device_id > 0),
@@ -97,7 +97,7 @@ _COLLECTION_HISTORY_INDEX_DDL = """CREATE TABLE collection_history_index (
     task_id INTEGER PRIMARY KEY CHECK(task_id > 0),
     session_id INTEGER NOT NULL UNIQUE CHECK(session_id > 0),
     site_id INTEGER NOT NULL CHECK(site_id > 0),
-    operation TEXT NOT NULL CHECK(operation IN ('FIT_AP_OPTICAL','SWITCH_LLDP','AC_MESH_LINK','MR_MESH_LINK')),
+    operation TEXT NOT NULL CHECK(operation IN ('FIT_AP_OPTICAL','SWITCH_LLDP','AC_MESH_LINK','MR_MESH_LINK','HEARTBEAT')),
     source_id INTEGER NOT NULL CHECK(source_id > 0),
     generation_id INTEGER NOT NULL CHECK(generation_id > 0),
     device_id INTEGER NOT NULL CHECK(device_id > 0),

@@ -22,6 +22,10 @@ from netconsole.core.shutdown_manager import shutdown_manager
 from netconsole.repositories.v2_persistent_heartbeat_facts import (
     read_native_heartbeat_facts, require_current_heartbeat_target,
 )
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    CollectionAdmission, admit_collection_task, finish_collection_task,
+    transition_collection_task,
+)
 
 _MAX_SLOTS = 32
 _MAX_WINDOW_MS = 60_000
@@ -88,6 +92,8 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
         self._rows = []
         self._rows_lock = Lock()
         self._lock = Lock()
+        self._collection_admissions: tuple[CollectionAdmission, ...] = ()
+        self._collection_tasks: list[dict[str, object]] = []
 
     @property
     def capacity_exhausted(self):
@@ -119,8 +125,31 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
                 # exact same-run snapshot; all native Raw preflights have
                 # succeeded and the independently claimed run is still unused.
                 read_native_heartbeat_facts(site, tuple((slot.scope()[:2], None) for slot in self.approval.slots))
+                admissions = tuple(
+                    admit_collection_task(
+                        site, operation="HEARTBEAT", session_id=None,
+                        source_id=slot.source_id, generation_id=slot.generation_id,
+                        device_id=slot.device_id, address_id=slot.address_id, role=slot.role,
+                    )
+                    for slot in self.approval.slots
+                )
+                for admission in admissions:
+                    transition_collection_task(site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
+                    transition_collection_task(site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+                self._collection_tasks = [
+                    {"task_id": admission.task_id, "session_id": admission.session_id,
+                     "operation": admission.operation, "state": "RUNNING", "outcome": None,
+                     "fact_count": None}
+                    for admission in admissions
+                ]
                 if self.approval.claim_operator_run is not None:
-                    self.approval.claim_operator_run()
+                    try:
+                        self.approval.claim_operator_run()
+                    except BaseException:
+                        for admission in admissions:
+                            finish_collection_task(site, admission, outcome="FAILED", error_code="HEARTBEAT_RUN_CLAIM_FAILED")
+                        raise
+                self._collection_admissions = admissions
                 self._scope = (site, root, folder, history)
                 self._owned = opening.pop_all()
 
@@ -130,16 +159,27 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
                 raise RuntimeError("Heartbeat native Raw allocation unavailable or exhausted")
             if type(timeout_ms) is not int or timeout_ms != self.approval.timeout_ms:
                 raise PermissionError("Heartbeat capture timeout differs from approved run")
-            slot = self.approval.slots[self._cursor]
+            slot_index = self._cursor
+            slot = self.approval.slots[slot_index]
+            admission = self._collection_admissions[slot_index]
             # Consume the slot even when write, seal retention or Facts verification fails.
             self._cursor += 1
             try:
-                _, rows = native._persist_held_heartbeat_slot(
+                seal, rows = native._persist_held_heartbeat_slot(
                     *self._scope, slot, payload, received_at, timeout_ms, retain=self.approval.retain_seal,
                 )
             except BaseException:
+                self._finish_collection_task(admission, outcome="FAILED", error_code="HEARTBEAT_CAPTURE_FAILED")
+                for pending in self._collection_admissions[slot_index + 1:]:
+                    self._finish_collection_task(pending, outcome="CANCELLED", error_code="HEARTBEAT_CAPTURE_FAILED")
                 self._cursor = len(self.approval.slots)
                 raise
+            self._finish_collection_task(
+                admission, outcome="OBSERVED" if rows else "RAW_ONLY", fact_count=len(rows),
+                raw_receipt_sha256=seal.receipt_sha256, raw_file_id=slot.raw_file_id,
+                receipt_file_id=slot.receipt_file_id,
+                raw_locator=f"heartbeat/run-{slot.run_id}/{slot.sequence}.raw",
+            )
             with self._rows_lock:
                 self._rows.extend(rows)
 
@@ -149,8 +189,25 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
         with self._rows_lock:
             return tuple(dict(zip(_FACT_FIELDS, row, strict=True)) for row in self._rows)
 
+    def collection_tasks(self):
+        with self._lock:
+            return tuple(dict(row) for row in self._collection_tasks)
+
+    def _finish_collection_task(self, admission, *, outcome, fact_count=None, **kwargs):
+        finish_collection_task(
+            self._scope[0], admission, outcome=outcome, fact_count=fact_count, **kwargs,
+        )
+        states = {"OBSERVED": "COMPLETED", "RAW_ONLY": "RAW_ONLY", "FAILED": "FAILED", "CANCELLED": "CANCELLED"}
+        for row in self._collection_tasks:
+            if row["task_id"] == admission.task_id:
+                row.update(state=states[outcome], outcome=outcome, fact_count=fact_count)
+
     def close_after_confirmed_exit(self):
         with self._lock:
+            if self._scope is not None and self._collection_admissions:
+                site = self._scope[0]
+                for admission in self._collection_admissions[self._cursor:]:
+                    self._finish_collection_task(admission, outcome="CANCELLED", error_code="HEARTBEAT_WINDOW_STOPPED")
             if self._owned is not None:
                 self._owned.close()
                 self._owned = None

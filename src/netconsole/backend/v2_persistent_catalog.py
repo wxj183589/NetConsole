@@ -1193,17 +1193,18 @@ def open_v2_persistent_catalog(
                                 }
                     finally:
                         quick_ping_lock.release()
-            # These are Host-bound run identities, not Tasks table primary
-            # keys. Neither a run grant nor a successful drain proves a
-            # persisted task completion or that a run ever started.
+            # Host-bound run identities remain distinct from Tasks primary
+            # keys; attached shared task rows are returned separately.
             runs = []
             if heartbeat_application_factory is not None:
+                heartbeat_tasks = heartbeat_owner.task_snapshot()
                 runs.append({
                     "owner": "heartbeat",
                     "identity_origin": "HOST_BOUND_RUN",
                     "run_id": encode_id(heartbeat_application_factory.run_id),
                     "session_id": None,
-                    "tasks_binding": "NOT_LINKED",
+                    "tasks_binding": heartbeat_tasks["status"],
+                    "tasks": heartbeat_tasks["tasks"],
                 })
             if type(syslog_application_factory) is ProductSyslogFactory:
                 raw_scope = syslog_application_factory.grant.raw.scope

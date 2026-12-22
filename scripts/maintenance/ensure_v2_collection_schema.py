@@ -40,11 +40,17 @@ def _upgrade_collection_table(db: sqlite3.Connection, name: str, ddl: str) -> bo
     ).fetchone()
     if row is None or _norm(row[0]) == _norm(ddl):
         return False
-    legacy = ddl.replace(
-        "('FIT_AP_OPTICAL','SWITCH_LLDP','AC_MESH_LINK','MR_MESH_LINK')",
-        "('FIT_AP_OPTICAL','SWITCH_LLDP')",
+    legacy = (
+        ddl.replace(
+            "('FIT_AP_OPTICAL','SWITCH_LLDP','AC_MESH_LINK','MR_MESH_LINK','HEARTBEAT')",
+            "('FIT_AP_OPTICAL','SWITCH_LLDP','AC_MESH_LINK','MR_MESH_LINK')",
+        ),
+        ddl.replace(
+            "('FIT_AP_OPTICAL','SWITCH_LLDP','AC_MESH_LINK','MR_MESH_LINK','HEARTBEAT')",
+            "('FIT_AP_OPTICAL','SWITCH_LLDP')",
+        ),
     )
-    if _norm(row[0]) != _norm(legacy) or db.execute(
+    if _norm(row[0]) not in {_norm(item) for item in legacy} or db.execute(
         "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name=?", (name,),
     ).fetchone():
         raise ValueError(f"existing table {name} differs from the V2 contract")
