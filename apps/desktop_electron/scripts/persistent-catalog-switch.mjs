@@ -22,6 +22,9 @@ export function catalogQuickPingPreparationMenu(showNotice, packaged = false) {
   const command = packaged
     ? '.\\resources\\backend\\NetConsoleBackend.exe --v2-quick-ping-prepare'
     : 'python -m netconsole.backend.v2_product_quick_ping_prepare'
+  const history = packaged
+    ? '.\\resources\\backend\\NetConsoleBackend.exe --v2-quick-ping-history-approve'
+    : 'python -m netconsole.backend.v2_product_quick_ping_history_approve'
   const consoleLocation = packaged ? '安装目录中的 Windows 本地交互控制台' : '受信任的 Windows 源码发行版的本地交互控制台'
   return {
     label: 'Quick Ping',
@@ -36,7 +39,12 @@ export function catalogQuickPingPreparationMenu(showNotice, packaged = false) {
           + '预览仅只读；核对已有采集源、当前代次、未使用的准入 ID、设备/管理地址整数 ID、主备角色/IP 和 4–8 个 Raw 槽位，意向签发须明确键入 CONFIRM INTENT。不会创建采集任务或启动采集。\n'
           + `已有独立批准意向时不要重复签发；检查并验证：\n${command} --inspect-intent\n${command} --verify-intent\n`
           + `仅在 READY_FOR_EXPLICIT_PREPARE 后，才可另行明确确认：\n${command} --confirm-prepare\n`
-          + '核对当前批准范围并键入 PREPARE。准备不会启动采集。',
+          + '核对当前批准范围并键入 PREPARE。准备不会启动采集。\n'
+          + `已有完成证明的历史运行：\n${history} --preview-history\n${history} --stage-history\n`
+          + '核对原运行及已保存事实后键入 STAGE HISTORY，仅准备独立读取授权。\n'
+          + `${history} --confirm-history\n`
+          + '明确键入 APPROVE HISTORY。不会启动采集或覆盖历史。',
+
       }),
     }],
   }

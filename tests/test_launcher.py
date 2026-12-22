@@ -564,6 +564,7 @@ def test_runtime_supervisor_starts_health_endpoint_and_stops(tmp_path: Path) -> 
     assert runtime.web_server.thread_alive is False
 
 @pytest.mark.parametrize("command,module,tail", [
+    ("--v2-quick-ping-history-approve", "v2_product_quick_ping_history_approve", ["--stage-history"]),
     ("--v2-heartbeat-prepare", "v2_product_heartbeat_prepare", ["--confirm-run"]),
     ("--v2-syslog-settings-prepare", "v2_product_syslog_settings_prepare", ["--confirm-save"]),
     ("--v2-syslog-prepare", "v2_product_syslog_prepare", ["--prepare-evidence"]),
