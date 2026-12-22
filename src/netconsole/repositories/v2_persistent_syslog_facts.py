@@ -178,7 +178,9 @@ def read_stopped_copy_syslog_facts(site, *, device_id, address_id, received_from
                           (*params, *after)).fetchall() != [(1,)]:
                 raise PermissionError("copied Syslog cursor is not a committed selected observation")
             where += " AND (received_ns,session_id,raw_stream_id,sequence)>(?,?,?,?)"
-            params += after
+            # The cursor was independently found within the selected range.
+            # Seek an optional time index at its stamp, retaining strict tie-breaking.
+            params = (device_id, address_id, after[0], received_before_ns, *after)
         rows = tuple(db.execute(
             "SELECT " + _COPY_COLUMNS + where +
             " ORDER BY received_ns,session_id,raw_stream_id,sequence LIMIT ?", (*params, limit + 1),

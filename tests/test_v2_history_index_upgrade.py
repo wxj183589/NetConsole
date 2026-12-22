@@ -124,6 +124,20 @@ def trial(monkeypatch, tmp_path):
         db.execute("INSERT INTO device_events(device_id,session_id,observed_at_ns,event_kind) VALUES(1,99,123,'earlier')")
         db.execute("INSERT INTO device_events(device_id,session_id,observed_at_ns,event_kind) VALUES(1,99,124,'retired')")
         db.execute("DELETE FROM device_events WHERE event_id=2")
+        # Integer receive timestamps include ties, late arrival, a second
+        # address, and an UNMAPPED observation.  The immutable backup contains
+        # the same data; only the source may gain the opt-in index.
+        db.executemany("INSERT INTO syslog_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
+            (1, 2, seq, 3, 1, "TCP", "192.0.2.1", 514, stamp, 3,
+             "a"*64, "b"*64, "test", "PARSED", "RFC5424", 5, "test",
+             None, None, device, address, state)
+            for seq, stamp, device, address, state in (
+                (1, 101, 4, 5, "MAPPED"), (2, 101, 4, 5, "MAPPED"),
+                (3, 100, 4, 5, "MAPPED"), (4, 102, 4, 6, "MAPPED"),
+                (5, 103, None, None, "UNMAPPED"),
+            )
+        ))
+
     (site / "raw" / "capture.raw").write_bytes(b"preserved original evidence")
     guard = site / ".netconsole-v2-collector.guard"
     guard.touch()
@@ -309,3 +323,94 @@ def test_unindexable_timestamp_rejected_by_maintenance_snapshot(trial):
     with pytest.raises(ValueError, match="exact supported"):
         repository.read_history_logical_snapshot(_ReadOnlySite(trial.site, 12, Event()), _KINDS)
     assert _indexes(trial.history) == set()
+
+
+def test_syslog_stopped_source_opt_in_preserves_copy_and_page_order(trial):
+    from threading import Event
+    from netconsole.repositories.v2_persistent_syslog_facts import read_stopped_copy_syslog_facts
+
+    trial.approval = replace(trial.approval, kinds=("SYSLOG",))
+    scope = _ReadOnlySite(trial.site, 12, Event())
+    backup_scope = _ReadOnlySite(trial.backup, 12, Event())
+    scope_args = dict(device_id=4, address_id=5, received_from_ns=100,
+                      received_before_ns=104, limit=1)
+
+    def pages(site):
+        found = []
+        after = None
+        while True:
+            part, more = read_stopped_copy_syslog_facts(site, after=after, **scope_args)
+            found.extend(part)
+            if not more:
+                return tuple(found)
+            after = (part[-1][8], *part[-1][:3])
+
+    baseline = pages(backup_scope)
+    assert [row[2] for row in baseline] == [3, 1, 2]
+    backup_bytes = _fingerprints(trial.backup)
+    source_other = _fingerprints(trial.site, exclude_history=True)
+    result = _apply(trial)
+    assert result.created == ("syslog_facts_mapped_history_range",)
+    assert result.schema_version_after - result.schema_version_before == 1
+    assert dict(result.logical.row_counts)["syslog_facts"] == 5
+    assert pages(scope) == pages(backup_scope) == baseline
+    assert _indexes(trial.history) == set()
+    assert _fingerprints(trial.backup) == backup_bytes
+    assert _fingerprints(trial.site, exclude_history=True) == source_other
+    assert trial.owner.events == ["stop", "drain", "close", "release"]
+    with closing(sqlite3.connect(trial.history)) as db:
+        assert db.execute("SELECT sql FROM sqlite_schema WHERE name='syslog_facts_mapped_history_range'").fetchone() == (
+            repository._SYSLOG_HISTORY_RANGE_DDL,
+        )
+    source_after = trial.history.read_bytes()
+    repeated = _apply(trial)
+    assert repeated.created == () and repeated.logical == result.logical
+    assert trial.history.read_bytes() == source_after
+    assert _fingerprints(trial.backup) == backup_bytes
+
+
+def test_syslog_stale_source_refuses_before_index_creation(trial):
+    trial.approval = replace(trial.approval, kinds=("SYSLOG",))
+    with closing(sqlite3.connect(trial.history)) as db, db:
+        db.execute("UPDATE syslog_facts SET received_ns=999 WHERE sequence=1")
+    before = _fingerprints(trial.site)
+    with pytest.raises(ValueError, match="differ from independently verified backup"):
+        _apply(trial)
+    assert trial.owner.stopped and "release" not in trial.owner.events
+    assert _fingerprints(trial.site) == before
+
+
+def test_syslog_existing_different_index_is_never_replaced(trial):
+    trial.approval = replace(trial.approval, kinds=("SYSLOG",))
+    with closing(sqlite3.connect(trial.history)) as db, db:
+        db.execute("CREATE INDEX syslog_facts_mapped_history_range ON syslog_facts(received_ns)")
+    before = _fingerprints(trial.site)
+    with pytest.raises(ValueError, match="never replace"):
+        _apply(trial)
+    assert trial.owner.stopped and "release" not in trial.owner.events
+    assert _fingerprints(trial.site) == before
+
+
+def test_syslog_index_failure_rolls_back_prior_index_and_stays_stopped(trial, monkeypatch):
+    trial.approval = replace(trial.approval, kinds=("HEARTBEAT", "SYSLOG"))
+    before = _fingerprints(trial.site)
+    backup = _fingerprints(trial.backup)
+    connect = sqlite3.connect
+
+    class Fault(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            if sql.startswith("CREATE INDEX syslog_facts_mapped_history_range"):
+                raise sqlite3.OperationalError("synthetic Syslog DDL failure")
+            return super().execute(sql, *args, **kwargs)
+
+    def injected(path, *args, **kwargs):
+        if str(path).endswith("history.sqlite3?mode=rw"):
+            kwargs["factory"] = Fault
+        return connect(path, *args, **kwargs)
+
+    monkeypatch.setattr(repository.sqlite3, "connect", injected)
+    with pytest.raises(sqlite3.OperationalError, match="Syslog DDL failure"):
+        _apply(trial)
+    assert _fingerprints(trial.site) == before
+    assert _fingerprints(trial.backup) == backup
+    assert trial.owner.stopped and "release" not in trial.owner.events
