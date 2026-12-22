@@ -428,3 +428,44 @@ def test_desktop_failed_host_retention_preserves_raw_without_stop_witness(monkey
     assert not runtime.stop() and not leased
     assert (run / "1.raw").is_file() and (run / "1.receipt").is_file()
     assert not (run / "run.closed").exists() and runtime.closed_raw_witness() is None
+
+
+def test_product_persists_and_recovers_one_independent_native_proof(monkeypatch, tmp_path):
+    from netconsole.backend import v2_product_syslog_evidence as evidence
+    from netconsole.storage import v2_catalog_operator_receipt as controls
+
+    approval, api, _, _ = _fixture(monkeypatch, tmp_path)
+    control = tmp_path / "operator-control"
+    control.mkdir()
+    identity = bytes.fromhex("42" * 16)
+    api.ids[control] = identity
+    volume = f"{_VOLUME:016x}"
+    # Native boundary is deliberately stubbed only for this temporary fixture.
+    monkeypatch.setattr(controls, "_BOUNDARY_NAMES", frozenset())
+    location = evidence.TrustedCatalogReceiptLocation(control, volume, identity.hex())
+    retainer = evidence.ProtectedSyslogSegmentEvidence(approval, location, "5" * 32)
+
+    @contextmanager
+    def pin(path):
+        assert path == control
+        with ExitStack() as held:
+            api.open_checked(path, held, directory=True, read_control=True)
+            yield SimpleNamespace(api=api, acl=SimpleNamespace(check=lambda *_a, **_k: None),
+                                  volume_id=volume, file_id=identity.hex())
+
+    monkeypatch.setattr(evidence, "_protected_profile", pin)
+    monkeypatch.setattr(evidence, "_write_marker_handle", api.flush)
+
+    with rolling.open_persistent_syslog_raw_run(approval) as writer:
+        writer.admit(site_id=12, run_id=21)
+        batch = writer.persist_batch((_env(1),))
+        retainer.retain(batch)
+        proof, = control.iterdir()
+        before = proof.read_bytes()
+        assert retainer.read(1) == rolling.RetainedSyslogSegment(batch.slot, batch.seal)
+        with pytest.raises(FileExistsError):
+            retainer.retain(batch)
+        assert proof.read_bytes() == before
+        proof.write_bytes(before.replace(b'"segment":1', b'"segment":2'))
+        with pytest.raises(ValueError, match="requested scope"):
+            retainer.read(1)
