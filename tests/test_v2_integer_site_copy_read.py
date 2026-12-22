@@ -1,4 +1,4 @@
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from dataclasses import replace
 from hashlib import sha256
 import json
@@ -11,10 +11,14 @@ from types import SimpleNamespace
 import pytest
 
 from netconsole.application.rail_transit import v2_stopped_site_copy as copy_product
+from netconsole.application.rail_transit import v2_integer_persistent_collector_lease as collector
+from netconsole.application.rail_transit import v2_stopped_site_copy_adapter as copy_adapter
+from netconsole.core.v2_integer_identity import encode_id
 from netconsole.repositories import v2_integer_foundation as foundation
 from netconsole.repositories import v2_integer_site_copy_read as copy_read
 from netconsole.repositories import v2_integer_site_copy_source as copy_source
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
+from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
 from netconsole.storage.v2_persistent_bootstrap import HeldPrivateWindowsDirectory
 
 _SITE_ID = (1 << 53) + 100
@@ -565,7 +569,7 @@ _WINDOWS_NATIVE_COPY = pytest.mark.skipif(
 
 @pytest.fixture
 def protected_windows_copy(tmp_path_factory, monkeypatch):
-    """Bind exactly two disposable TEST roots to real NTFS handle/ACL checks.
+    """Bind an isolated TEST catalog and disposable CONTROL to real NTFS checks.
 
     Production role admission still rejects these paths. The test substitutes
     only the isolated root providers, never a native file/lock/rename operation.
@@ -577,9 +581,9 @@ def protected_windows_copy(tmp_path_factory, monkeypatch):
     from netconsole.storage.v2_windows_capture_probe import _Win32
 
     base = tmp_path_factory.mktemp("c").resolve()
-    source_run = base / "_runs" / "s" / "r"
-    destination_parent = base / "d"
-    for role in (source_run, destination_parent):
+    catalog_root = base / "_runs" / "s" / "r"
+    destination_parent = base / "control"
+    for role in (catalog_root, destination_parent):
         role.mkdir(parents=True)
         _set_owner_private_acl(role)
     monkeypatch.setattr(foundation, "test_data_root_base", lambda: base)
@@ -587,7 +591,7 @@ def protected_windows_copy(tmp_path_factory, monkeypatch):
     monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
     monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
     monkeypatch.delenv("NETCONSOLE_DEV_REAL_DATA", raising=False)
-    site = foundation.initialize_integer_site(source_run, _SITE_ID)
+    site = foundation.initialize_integer_site(catalog_root, _SITE_ID)
     device_id = site.register_device("Native copied switch", kind="switch")
     with closing(site._open("history", writable=True)) as db, db:
         db.execute(
@@ -604,9 +608,9 @@ def protected_windows_copy(tmp_path_factory, monkeypatch):
 
     @contextmanager
     def pin_fixture_directory(directory):
-        assert directory in {site.directory, destination_parent, target}
+        assert directory in {catalog_root, site.directory, destination_parent, target}
         assert safe_path(directory) == directory
-        protected = source_run if directory == site.directory else destination_parent
+        protected = destination_parent if directory in {destination_parent, target} else catalog_root
         with ExitStack() as held:
             volume = None
             for path in (*reversed(directory.parents), directory):
@@ -622,9 +626,22 @@ def protected_windows_copy(tmp_path_factory, monkeypatch):
                 directory, api, acl, held, f"{volume:016x}", bytes(identity.file_id).hex(),
             )
 
-    # Independently enroll the exact original directory/guard and absent
-    # destination parent before calling the candidate publication path.
-    with pin_fixture_directory(site.directory) as original, pin_fixture_directory(destination_parent) as parent:
+    # Independently enroll the exact catalog root, original directory/guard and
+    # absent disposable CONTROL parent before calling the candidate path.
+    with pin_fixture_directory(catalog_root) as catalog, pin_fixture_directory(site.directory) as original, pin_fixture_directory(destination_parent) as parent:
+        marker = {
+            "kind": "netconsole-v2-persistent",
+            "profile": "integer-v2",
+            "root_file_id": catalog.file_id,
+            "root_volume_id": catalog.volume_id,
+            "schema": 1,
+            "site_id": encode_id(_SITE_ID),
+            "site_schema": foundation._SCHEMA_VERSION,
+            "static_snapshot_sha256": "0" * 64,
+            "state": "READY",
+        }
+        marker_bytes = json.dumps(marker, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode("utf-8")
+        (catalog_root / collector._ROOT_MARKER).write_bytes(marker_bytes)
         guard, guard_id = api.open_checked(
             site.directory / copy_source._GUARD, original.held, directory=False,
             read_control=True, snapshot_reader=True,
@@ -634,24 +651,47 @@ def protected_windows_copy(tmp_path_factory, monkeypatch):
         source = copy_source.TrustedStoppedSiteCopySource(
             site.directory, _SITE_ID, original.volume_id, original.file_id, bytes(guard_id.file_id).hex(),
         )
+        enrollment = TrustedV2CatalogEnrollment(
+            catalog_root, _SITE_ID, sha256(marker_bytes).hexdigest(), catalog.volume_id, catalog.file_id,
+            marker["static_snapshot_sha256"],
+        )
+        reservation = collector.ApprovedV2CollectorReservation(enrollment, source.approved_guard_file_id)
         approval = copy_product.TrustedNewSiteCopyDestination(
             destination_parent, target.name, parent.volume_id, parent.file_id,
         )
     assert not target.exists()
     calls = []
 
-    # This fixture intentionally starts no task, process or collector.
-    lifecycle = copy_source.StoppedSiteCopyLifecycle(
-        source,
-        stop=lambda: calls.append("held") or True,
-        drain=lambda: True,
-        close=lambda: True,
-        release=lambda: calls.append("released") or True,
-    )
+    class RegisteredOwner:
+        def writer(self, _kind):
+            return nullcontext()
+
+        def stop(self):
+            calls.append("held")
+            return True
+
+        def drain(self):
+            return True
+
+        def close(self):
+            return True
+
+        def release(self):
+            calls.append("released")
+            return True
+
+    owner = RegisteredOwner()
+    lifecycle = copy_adapter.bind_stopped_site_copy_lifecycle(source, reservation, owner)
 
     @contextmanager
     def source_pin(path):
-        assert path == site.directory and calls == ["held"]
+        assert path == site.directory and calls and calls[-1] == "held"
+        with pin_fixture_directory(path) as held:
+            yield held
+
+    @contextmanager
+    def catalog_pin(path):
+        assert path == catalog_root
         with pin_fixture_directory(path) as held:
             yield held
 
@@ -668,6 +708,7 @@ def protected_windows_copy(tmp_path_factory, monkeypatch):
             yield held
 
     monkeypatch.setattr(copy_source, "pin_persistent_windows_root", source_pin)
+    monkeypatch.setattr(collector, "pin_persistent_windows_root", catalog_pin)
     monkeypatch.setattr(copy_product, "pin_operator_private_windows_profile", destination_pin)
     monkeypatch.setattr(copy_read, "pin_persistent_windows_root", copied_pin)
     return SimpleNamespace(
@@ -680,9 +721,23 @@ def protected_windows_copy(tmp_path_factory, monkeypatch):
 def test_windows_native_copy_and_cold_read(protected_windows_copy):
     case = protected_windows_copy
     original_inventory = _directory_rows(case.original)
+    with copy_source.prepare_stopped_site_copy(case.source, case.lifecycle) as plan:
+        with pytest.raises(RuntimeError, match="not accepting writers"):
+            with case.lifecycle.writer("task"):
+                pytest.fail("STOPPING gate admitted a new writer")
+        with ExitStack() as native_writer, pytest.raises(OSError) as error:
+            case.api.open_checked(
+                case.original / copy_source._GUARD, native_writer, directory=False, raw_writer=True,
+            )
+        assert error.value.winerror == 32  # ERROR_SHARING_VIOLATION, native read pin blocks writers.
+        assert plan.site_id == case.source.site_id
+    with ExitStack() as native_writer:
+        case.api.open_checked(
+            case.original / copy_source._GUARD, native_writer, directory=False, raw_writer=True,
+        )
     result = copy_product.copy_stopped_site(case.source, case.destination, case.lifecycle)
 
-    assert case.calls == ["held", "released"]
+    assert case.calls == ["held", "released", "held", "released"]
     assert result.site_id == _SITE_ID and result.directory == case.target
     assert result.excluded_source_controls == (copy_source._GUARD,)
     assert _directory_rows(case.original) == original_inventory
