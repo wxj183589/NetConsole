@@ -61,7 +61,8 @@ export function clearSiteContext(state: SiteContextState = 'loading'): void {
   refreshPromise = null
   activeSiteContext.value = null
   siteContextState.value = state
-  siteContextMode.value = 'legacy'
+  // V2 mode is a trusted window binding; a backend restart must not reopen legacy site APIs.
+  if (siteContextMode.value !== 'v2-product') siteContextMode.value = 'legacy'
 }
 
 export function setSiteContextMode(mode: SiteContextMode): void {
