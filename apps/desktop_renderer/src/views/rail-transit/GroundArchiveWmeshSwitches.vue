@@ -221,7 +221,7 @@ async function readSwitches() {
       <p v-if="loading || nativeCatalogLoading" role="status">正在读取切换证据或设备目录…</p>
       <p v-if="nativeError" role="alert">{{ nativeError }}</p>
       <template v-if="nativeRows && nativeSelection">
-        <el-button v-if="nativeRows.length" :disabled="loading" @click="copyNativeEvidence">复制当前 {{ nativeRows.length }} 条记录（CSV）</el-button>
+        <el-button v-if="nativeRows.length" data-testid="native-wmesh-copy" :disabled="loading" @click="copyNativeEvidence">复制当前 {{ nativeRows.length }} 条记录（CSV）</el-button>
         <p v-if="copyStatus" role="status">{{ copyStatus }}</p>
         <p v-if="!nativeRows.length">已验证片段内没有与所选地址及接收窗口匹配的{{ eventLabels[eventType] }}记录，不代表没有事件。</p>
         <details v-for="row in nativeRows" :key="String(row.sequence)">
