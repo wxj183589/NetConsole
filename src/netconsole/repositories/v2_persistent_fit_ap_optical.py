@@ -2,6 +2,7 @@
 
 from contextlib import closing
 import sqlite3
+from threading import Event
 
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_foundation import _FIT_AP_OPTICAL_DDL, _SCHEMA_VERSION
@@ -25,10 +26,12 @@ def _qualify(db: sqlite3.Connection, site_id: int) -> None:
         raise ValueError("FIT-AP optical Dynamic schema is not independently provisioned")
 
 
-def _publish_verified_fit_ap_optical(site, rows: tuple[tuple, ...]) -> None:
-    """Only called under native site, Raw and Dynamic pins; never provisions."""
+def _publish_verified_fit_ap_optical(site, rows: tuple[tuple, ...], *, stop: Event | None = None) -> bool:
+    """Publish under held native pins; False means stopped before COMMIT."""
     if not rows or len(rows) > 128 or not site.active():
         raise ValueError("FIT-AP optical requires bounded verified positive observations")
+    if stop is not None and stop.is_set():
+        return False
     dynamic = site.directory / "dynamic.sqlite3"
     _no_live_journals(dynamic)
     with closing(sqlite3.connect(dynamic.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
@@ -54,6 +57,9 @@ def _publish_verified_fit_ap_optical(site, rows: tuple[tuple, ...]) -> None:
                          observed_at_ns=excluded.observed_at_ns,rx_dbm=excluded.rx_dbm,
                          tx_dbm=excluded.tx_dbm,evidence=excluded.evidence""", row,
                 )
+            if stop is not None and stop.is_set():
+                db.execute("ROLLBACK")
+                return False
             db.execute("COMMIT")
         except BaseException:
             if db.in_transaction:
@@ -63,6 +69,7 @@ def _publish_verified_fit_ap_optical(site, rows: tuple[tuple, ...]) -> None:
         _qualify(db, site.site_id)
         if any(db.execute(_READ, row[:3]).fetchone() != row for row in rows):
             raise ValueError("FIT-AP optical Dynamic readback did not verify")
+    return True
 
 
 def read_fit_ap_optical_current(site, *, fit_ap_id: int, address_id: int, after: str, limit: int) -> tuple[list, str | None]:

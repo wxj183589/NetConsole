@@ -61,6 +61,15 @@ class ApprovedFitApOpticalProjection(ApprovedFitApOpticalSlot):
             raise ValueError("FIT-AP optical projection requires an exact receipt digest")
 
 
+
+class NativeFitApOpticalDeferred(RuntimeError):
+    """Verified Raw remains available; this live run did not publish new Facts."""
+
+    def __init__(self, projection: ApprovedFitApOpticalProjection) -> None:
+        super().__init__("FIT-AP native optical analysis deferred after verified Raw")
+        self.projection = projection
+
+
 def _pin_fit_ap_optical_folder(root, site, approval, held):
     layer = site.directory / "raw"
     domain = layer / "fit_ap_optical"
@@ -123,6 +132,20 @@ def capture_native_fit_ap_optical(
         )
 
 
+
+def run_native_fit_ap_optical(
+    approval: ApprovedFitApOpticalSlot, *, collect: ApprovedH3cFitApOpticalCollector,
+    budget: ResourceBudget, sample: Callable[[], ResourceSample], stop: Event,
+) -> tuple[ApprovedFitApOpticalProjection, int]:
+    """Run one approved native capture through Raw-first current publication."""
+    projection = capture_native_fit_ap_optical(
+        approval, collect=collect, budget=budget, sample=sample, stop=stop,
+    )
+    if stop.is_set() or not decide_pressure(sample(), budget).may_start_analysis:
+        raise NativeFitApOpticalDeferred(projection)
+    return projection, publish_native_fit_ap_optical(projection, stop=stop)
+
+
 def _fit_ap_optical_receipt(
     capture: FitApOpticalCapture, address: str, payload: bytes, observed_at_ns: int,
 ) -> bytes:
@@ -133,10 +156,16 @@ def _fit_ap_optical_receipt(
     }, sort_keys=True, separators=(",", ":")).encode("ascii")
 
 
-def publish_native_fit_ap_optical(approval: ApprovedFitApOpticalProjection) -> int:
+def publish_native_fit_ap_optical(
+    approval: ApprovedFitApOpticalProjection, *, stop: Event | None = None,
+) -> int:
     """Recheck scope, exact timestamp and Raw while pinned; write Dynamic only."""
     if runtime_mode() is not RuntimeMode.DESKTOP or type(approval) is not ApprovedFitApOpticalProjection:
         raise PermissionError("FIT-AP optical native projection requires trusted Desktop approval")
+    if stop is not None and type(stop) is not Event:
+        raise ValueError("FIT-AP optical requires a typed stop signal")
+    if stop is not None and stop.is_set():
+        raise NativeFitApOpticalDeferred(approval)
     capture = approval.capture
     request = capture.target
     enrollment = approval.target.reservation.enrollment
@@ -164,6 +193,8 @@ def publish_native_fit_ap_optical(approval: ApprovedFitApOpticalProjection) -> i
         stamp = require_id(metadata.get("observed_at_ns") if type(metadata) is dict else None)
         if receipt != _fit_ap_optical_receipt(capture, address, payload, stamp):
             raise ValueError("FIT-AP optical Raw bytes, timestamp or integer scope do not match receipt")
+        if stop is not None and stop.is_set():
+            raise NativeFitApOpticalDeferred(approval)
         rows = _fit_ap_optical_rows(payload)
 
         dynamic = site.directory / "dynamic.sqlite3"
@@ -174,11 +205,14 @@ def publish_native_fit_ap_optical(approval: ApprovedFitApOpticalProjection) -> i
         _no_live_journals(dynamic)
         length = root.api.snapshot_length(handle, 1 << 50)
         _rollback_header(next(root.api.snapshot_chunks(handle, length), b""))
-        _publish_verified_fit_ap_optical(site, tuple((
+        if stop is not None and stop.is_set():
+            raise NativeFitApOpticalDeferred(approval)
+        if not _publish_verified_fit_ap_optical(site, tuple((
             request.fit_ap_id, request.address_id, row["optical_interface_normalized"], request.ac_id,
             request.target.source_id, request.target.generation_id, stamp, _power(row["rx_power"]),
             _power(row["tx_power"]), approval.receipt_sha256,
-        ) for row in rows))
+        ) for row in rows), stop=stop):
+            raise NativeFitApOpticalDeferred(approval)
         return len(rows)
 
 
