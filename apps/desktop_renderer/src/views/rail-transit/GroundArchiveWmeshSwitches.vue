@@ -1,6 +1,12 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { apiRequest } from '../../api/client'
+import { getRuntimeConfig, getPlatformRuntimeStatus, getPlatformAdapter } from '../../platform/runtime'
+import { activeSiteContext, siteContextState } from '../../stores/siteContext'
+import { getIntegerCatalogDevice, listIntegerCatalogDevices, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerWireId } from '../../api/v2IntegerCatalog'
+import { getIntegerSyslogHistory, getIntegerSyslogHistoryScope, type IntegerSyslogHistoryFact } from '../../api/v2IntegerSyslog'
+import { approvedWmeshScope, isWireId, nativeWmeshEvidenceCsv, selectNativeWmeshHistory, validWmeshWindow, wmeshReceivedTime, type NativeWmeshBinding, type NativeWmeshEventType } from './nativeWmeshHistory'
+import V2SyslogRadioEventCell from '../devices/V2SyslogRadioEventCell.vue'
 
 interface WmeshSwitch {
   id: number; event_type: 'MESH_ACTIVELINK_SWITCH'; device_uuid: string
@@ -15,8 +21,10 @@ interface SwitchPage {
   clock_basis: 'RECEIVE_TIME'; source_mode: 'archive-read-only'; source_type: 'WMESH_SYSLOG'
   truncated: boolean; items: WmeshSwitch[]
 }
-const props = defineProps<{ siteId: string; mrId: string; startTime: string; endTime: string }>()
+const props = defineProps<{ siteId: string; mrId: string; startTime: string; endTime: string;
+  nativeMode?: boolean; nativeScope?: NativeWmeshBinding }>()
 const scope = computed(() => {
+  if (props.nativeMode) return null
   const { siteId, mrId, startTime, endTime } = props
   const span = Date.parse(endTime) - Date.parse(startTime)
   if (!siteId || !mrId || ['all', '*'].includes(mrId.toLowerCase()) || !Number.isFinite(span) || span <= 0 || span > 86_400_000) return null
@@ -27,7 +35,124 @@ const error = ref('')
 const loading = ref(false)
 let controller: AbortController | null = null
 watch(scope, () => { controller?.abort(); state.value = null; error.value = ''; loading.value = false }, { flush: 'sync' })
-onBeforeUnmount(() => controller?.abort())
+const nativeDevices = ref<IntegerCatalogDevice[]>([])
+const nativeCursor = ref<IntegerWireId | null>(null)
+const nativeSearch = ref('')
+const appliedSearch = ref('')
+const nativeDevice = ref('')
+const nativeAddresses = ref<IntegerCatalogDeviceDetail['addresses']['items']>([])
+const nativeAddress = ref('')
+const nativeRows = ref<IntegerSyslogHistoryFact[] | null>(null)
+const eventType = ref<NativeWmeshEventType>('MESH_ACTIVELINK_SWITCH')
+const eventLabels: Record<NativeWmeshEventType, string> = {
+  MESH_ACTIVELINK_SWITCH: '主链路切换', MESH_LINKUP: '链路建立', MESH_LINKDOWN: '链路断开',
+}
+const nativeCatalogLoading = ref(false)
+const nativeError = ref('')
+const copyStatus = ref('')
+let catalogRequest: AbortController | null = null
+let nativeHistoryRequest: AbortController | null = null
+const currentAddress = computed(() => nativeAddresses.value.find(row => String(row.address_id) === nativeAddress.value))
+const nativeSelection = computed(() => {
+  const target = currentAddress.value
+  return props.nativeScope && nativeDevice.value && target && (target.role === 'PRIMARY' || target.role === 'BACKUP')
+    && validWmeshWindow(props.startTime, props.endTime) ? {
+      deviceId: nativeDevice.value, addressId: String(target.address_id), address: target.address, role: target.role as 'PRIMARY' | 'BACKUP',
+      startTime: props.startTime, endTime: props.endTime, eventType: eventType.value,
+    } : null
+})
+function resetNativeHistory() {
+  nativeHistoryRequest?.abort(); nativeRows.value = null; nativeError.value = ''; copyStatus.value = ''; loading.value = false
+}
+function currentBinding(key: NativeWmeshBinding) {
+  const runtime = getRuntimeConfig().integerPersistentReadOnly
+  const site = activeSiteContext.value
+  return props.nativeMode && props.nativeScope?.siteId === key.siteId && props.nativeScope.launchId === key.launchId
+    && getPlatformRuntimeStatus().state === 'ready' && runtime?.siteId === key.siteId && runtime.launchId === key.launchId
+    && siteContextState.value === 'ready' && site?.siteId === key.siteId && site.revision === key.launchId
+}
+async function readDevices(next = false) {
+  const key = props.nativeScope
+  if (!props.nativeMode || !key || (next && nativeCursor.value === null)) return
+  catalogRequest?.abort(); resetNativeHistory()
+  nativeDevice.value = ''; nativeAddress.value = ''; nativeAddresses.value = []; nativeDevices.value = []
+  const signal = (catalogRequest = new AbortController()).signal
+  const afterId = next ? nativeCursor.value ?? undefined : undefined
+  if (!next) appliedSearch.value = nativeSearch.value.trim()
+  const term = appliedSearch.value
+  nativeCursor.value = null; nativeCatalogLoading.value = true
+  try {
+    const page = await listIntegerCatalogDevices(key.siteId, { limit: 100, afterId, signal,
+      ...(term ? { search: { field: 'name', value: term } as const } : {}) })
+    if (signal.aborted || !currentBinding(key)) return
+    if (String(page.site_id) !== key.siteId || page.launch_id !== key.launchId || !Array.isArray(page.items)
+      || page.items.length > 100 || page.has_more !== (page.next_cursor !== null)
+      || page.items.some(row => !isWireId(row.device_id))
+      || (page.next_cursor !== null && (!isWireId(page.next_cursor) || (afterId !== undefined && BigInt(page.next_cursor) <= BigInt(afterId))))) {
+      throw new Error('设备目录范围或分页不一致，未显示设备。')
+    }
+    nativeDevices.value = page.items.filter(row => row.kind === 'mr')
+    nativeCursor.value = page.next_cursor
+  } catch (cause) {
+    if (!signal.aborted && currentBinding(key)) nativeError.value = cause instanceof Error ? cause.message : 'MR 目录不可读。'
+  } finally { if (!signal.aborted && currentBinding(key)) nativeCatalogLoading.value = false }
+}
+async function readNativeAddresses(deviceId: string) {
+  const key = props.nativeScope
+  catalogRequest?.abort(); resetNativeHistory(); nativeAddress.value = ''; nativeAddresses.value = []
+  if (!props.nativeMode || !key || !nativeDevices.value.some(row => String(row.device_id) === deviceId)) return
+  const signal = (catalogRequest = new AbortController()).signal
+  nativeCatalogLoading.value = true
+  try {
+    const detail = await getIntegerCatalogDevice(key.siteId, deviceId, { signal })
+    if (signal.aborted || !currentBinding(key) || nativeDevice.value !== deviceId) return
+    if (String(detail.site_id) !== key.siteId || detail.launch_id !== key.launchId || String(detail.device.device_id) !== deviceId
+      || detail.device.kind !== 'mr' || detail.addresses.has_more || !Array.isArray(detail.addresses.items)
+      || detail.addresses.items.some(row => !isWireId(row.address_id))) throw new Error('MR 管理地址目录不完整或与当前局点不匹配。')
+    nativeAddresses.value = detail.addresses.items.filter(row => row.role === 'PRIMARY' || row.role === 'BACKUP')
+  } catch (cause) {
+    if (!signal.aborted && currentBinding(key)) nativeError.value = cause instanceof Error ? cause.message : '管理地址不可读。'
+  } finally { if (!signal.aborted && currentBinding(key)) nativeCatalogLoading.value = false }
+}
+async function readNativeSwitches() {
+  const key = props.nativeScope; const selected = nativeSelection.value
+  if (!key || !selected || loading.value) return
+  resetNativeHistory(); loading.value = true
+  const signal = (nativeHistoryRequest = new AbortController()).signal
+  try {
+    const approved = approvedWmeshScope(key, await getIntegerSyslogHistoryScope(key.siteId, key.launchId, signal))
+    if (signal.aborted || !currentBinding(key) || nativeSelection.value !== selected) return
+    const page = await getIntegerSyslogHistory(key.siteId, key.launchId, approved, { signal, limit: 64 })
+    if (signal.aborted || !currentBinding(key) || nativeSelection.value !== selected) return
+    nativeRows.value = selectNativeWmeshHistory(key, approved, selected, page)
+  } catch (cause) {
+    if (!signal.aborted && currentBinding(key)) nativeError.value = cause instanceof Error ? cause.message : 'WMESH 历史不可读。'
+  } finally { if (!signal.aborted && currentBinding(key)) loading.value = false }
+}
+async function copyNativeEvidence() {
+  const key = props.nativeScope; const selection = nativeSelection.value; const rows = nativeRows.value
+  if (!key || !selection || !rows?.length || !currentBinding(key)) return
+  const name = nativeDevices.value.find(device => String(device.device_id) === selection.deviceId)?.name
+  if (!name) return
+  try {
+    const result = await getPlatformAdapter().writeClipboardText(nativeWmeshEvidenceCsv(rows, selection, name))
+    if (!currentBinding(key) || nativeRows.value !== rows || nativeSelection.value !== selection) return
+    copyStatus.value = result.success ? '已复制当前匹配记录（CSV），仅包含当前已读取片段。' : '复制失败，请重试。'
+  } catch {
+    if (currentBinding(key) && nativeRows.value === rows && nativeSelection.value === selection) copyStatus.value = '复制失败，请重试。'
+  }
+}
+watch(() => [props.nativeMode, props.nativeScope?.siteId, props.nativeScope?.launchId], () => {
+  catalogRequest?.abort(); resetNativeHistory(); nativeDevices.value = []; nativeCursor.value = null
+  nativeDevice.value = ''; nativeAddresses.value = []; nativeAddress.value = ''; nativeSearch.value = ''; nativeCatalogLoading.value = false
+  if (props.nativeMode && props.nativeScope) void readDevices()
+}, { immediate: true, flush: 'sync' })
+watch(() => [nativeAddress.value, eventType.value, props.startTime, props.endTime], resetNativeHistory, { flush: 'sync' })
+watch(nativeDevice, (device) => {
+  if (device) void readNativeAddresses(device)
+  else { catalogRequest?.abort(); resetNativeHistory(); nativeAddresses.value = []; nativeAddress.value = ''; nativeCatalogLoading.value = false }
+}, { flush: 'sync' })
+onBeforeUnmount(() => { controller?.abort(); catalogRequest?.abort(); nativeHistoryRequest?.abort() })
 const flagLabel: Record<string, string> = {
   RAW_LOCATOR_MISSING: '缺原记录位置',
   SOURCE_QUALITY_NOT_COMPLETE: '原记录质量未确认',
@@ -71,7 +196,41 @@ async function readSwitches() {
 
 <template>
   <section aria-label="归档 WMESH 切换证据">
-    <h3>WMESH 主链路切换证据</h3>
+    <h3>WMESH {{ nativeMode ? eventLabels[eventType] : '主链路切换' }}证据</h3>
+    <template v-if="nativeMode">
+      <p>按已验证的原生 Syslog 历史片段和接收时间读取 WMESH 链路事件。仅显示与所选 MR 管理地址精确映射的原记录，不推断方向、连接时长或丢包因果。</p>
+      <el-radio-group v-if="nativeScope" v-model="eventType" aria-label="WMESH 事件类型">
+        <el-radio-button v-for="(label, type) in eventLabels" :key="type" :value="type">{{ label }}</el-radio-button>
+      </el-radio-group>
+      <div v-if="nativeScope" class="wmesh-target-toolbar">
+        <el-input v-model="nativeSearch" clearable aria-label="搜索 MR 名称" placeholder="搜索 MR 名称" @keydown.enter.prevent="readDevices()" />
+        <el-button :disabled="nativeCatalogLoading" @click="readDevices()">搜索</el-button>
+        <el-select v-model="nativeDevice" clearable filterable aria-label="MR 设备" placeholder="选择 MR 设备" :disabled="nativeCatalogLoading">
+          <el-option v-for="row in nativeDevices" :key="String(row.device_id)" :value="String(row.device_id)" :label="row.name + (row.retired ? '（已退役）' : '')" />
+        </el-select>
+        <el-button v-if="nativeCursor !== null" :disabled="nativeCatalogLoading" @click="readDevices(true)">下一页设备</el-button>
+        <el-select v-model="nativeAddress" clearable aria-label="MR 管理地址" placeholder="选择主用或备用管理地址" :disabled="nativeCatalogLoading || !nativeDevice">
+          <el-option v-for="row in nativeAddresses" :key="String(row.address_id)" :value="String(row.address_id)" :label="`${row.role === 'PRIMARY' ? '主用' : '备用'} · ${row.address}`" />
+        </el-select>
+        <button type="button" :disabled="!nativeSelection || loading || nativeCatalogLoading" @click="readNativeSwitches">读取可视窗口的 WMESH {{ eventLabels[eventType] }}</button>
+      </div>
+      <p v-else>当前局点尚未就绪，未读取数据。</p>
+      <p v-if="nativeScope && !validWmeshWindow(startTime, endTime)">请选择 24 小时以内的有效接收时间窗口。</p>
+      <p v-if="loading || nativeCatalogLoading" role="status">正在读取切换证据或设备目录…</p>
+      <p v-if="nativeError" role="alert">{{ nativeError }}</p>
+      <template v-if="nativeRows && nativeSelection">
+        <el-button v-if="nativeRows.length" :disabled="loading" @click="copyNativeEvidence">复制当前 {{ nativeRows.length }} 条记录（CSV）</el-button>
+        <p v-if="copyStatus" role="status">{{ copyStatus }}</p>
+        <p v-if="!nativeRows.length">已验证片段内没有与所选地址及接收窗口匹配的{{ eventLabels[eventType] }}记录，不代表没有事件。</p>
+        <details v-for="row in nativeRows" :key="String(row.sequence)">
+          <summary>接收 {{ wmeshReceivedTime(row.received_ns) }} · {{ nativeDevices.find(device => String(device.device_id) === nativeSelection?.deviceId)?.name || 'MR' }} · {{ nativeSelection.role === 'PRIMARY' ? '主用' : '备用' }}管理地址 {{ row.source_ip }}</summary>
+          <V2SyslogRadioEventCell :event="row.radio_event" />
+          <p>设备钟（原样）：{{ row.reported_time_text || '未记载' }}<span v-if="row.device_time_with_offset"> · {{ row.device_time_with_offset }}</span> · 传输：{{ row.transport }}</p>
+          <p>日志内容：{{ row.message }}</p>
+        </details>
+      </template>
+    </template>
+    <template v-else>
     <p>只读原 WMESH 明确报告的切换记录，按接收时间筛选；缺少明确接收时区的记录不定位。不用快照变化推断切换，不推断行车方向、连接时长或丢包因果。</p>
     <button v-if="scope" type="button" :disabled="loading" @click="readSwitches">读取可视窗口的 WMESH 切换</button>
     <p v-else>请先输入一个归档 MR 设备标识，并将可视窗口缩到 24 小时内。</p>
@@ -92,5 +251,11 @@ async function readSwitches() {
         <p v-if="row.evidence_flags.length">{{ row.evidence_flags.map(flag => flagLabel[flag] || '证据未定').join('；') }}</p>
       </details>
     </template>
+    </template>
   </section>
 </template>
+
+<style scoped>
+.wmesh-target-toolbar { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; }
+.wmesh-target-toolbar :deep(.el-input), .wmesh-target-toolbar :deep(.el-select) { width: 220px; }
+</style>
