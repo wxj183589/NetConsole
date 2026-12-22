@@ -1,0 +1,190 @@
+"""Authenticated product-only Heartbeat lifecycle under exact Catalog scope."""
+
+from collections.abc import Callable
+import sqlite3
+from threading import Event, Lock
+
+from fastapi import FastAPI, HTTPException, Request, Response
+
+from netconsole.backend.electron_integer_heartbeat import IntegerHeartbeatDesktopApplication
+from netconsole.backend.v2_product_heartbeat_approval import ProductHeartbeatFactory
+from netconsole.core.v2_integer_identity import encode_id
+from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
+
+_PATH = "/api/v2/integer/heartbeat"
+_NO_STORE = {"Cache-Control": "no-store"}
+_ERRORS = (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError)
+_IDENTITIES = ("run_id", "sequence", "site_id", "source_id", "generation_id", "device_id", "address_id")
+_FIELDS = ("role", "received_at", "outcome", "rtt_ms", "timeout_ms")
+
+
+class _HeartbeatProductOwner:
+    """One explicit Host-approved application; never construct from status/GET."""
+
+    def __init__(self, factory: ProductHeartbeatFactory | None):
+        self._factory = factory
+        self._lock = Lock()
+        self._stopping = Event()
+        self._application: IntegerHeartbeatDesktopApplication | None = None
+        self._used = False
+
+    def request_shutdown(self):
+        self._stopping.set()
+        # Do not wait behind a start/stop HTTP handler before signalling stop.
+        owner = self._application
+        if owner is not None:
+            owner.request_shutdown()
+
+    def close(self) -> bool:
+        self.request_shutdown()
+        if not self._lock.acquire(blocking=False):
+            return False
+        try:
+            if self._application is None:
+                return True
+            try:
+                return self._application.stop() is True and self._application.drained
+            except Exception:
+                # Never discard an owner with unresolved native ownership.
+                return False
+        finally:
+            self._lock.release()
+
+    def require_current_read(self) -> None:
+        # While admitted, the same protected grant is pinned by the native
+        # owner. After drain, check the fixed grant again; cached rows are
+        # neither a new run authority nor an unbounded prior History reader.
+        application = self._application
+        if application is None or application.drained:
+            try:
+                self._factory.require_current()
+            except PermissionError:
+                raise HTTPException(403, "operator Heartbeat approval required", headers=_NO_STORE) from None
+
+    def status(self) -> dict:
+        application = self._application
+        state = "READY" if application is None else application.state
+        if self._used and state == "READY":
+            state = "FAILED"  # explicit start attempted but preflight rejected
+        drained = True if application is None else application.drained
+        return {
+            "run_id": encode_id(self._factory.run_id), "state": state, "drained": drained,
+            "drain_unconfirmed": not drained and state in {"FAILED", "DRAIN_UNCONFIRMED"},
+        }
+
+    def start(self) -> dict:
+        with self._lock:
+            if self._stopping.is_set():
+                raise HTTPException(503, "Heartbeat owner is stopping", headers=_NO_STORE)
+            if self._used:
+                raise HTTPException(409, "Heartbeat approval already used", headers=_NO_STORE)
+            try:
+                application = self._factory()
+                if type(application) is not IntegerHeartbeatDesktopApplication:
+                    raise ValueError("invalid trusted Heartbeat host application")
+                self._application = application
+                self._used = True
+                if self._stopping.is_set():
+                    application.request_shutdown()
+                    raise RuntimeError("Heartbeat owner is stopping")
+                application.start()
+            except PermissionError:
+                raise HTTPException(403, "operator Heartbeat approval required", headers=_NO_STORE) from None
+            except _ERRORS:
+                raise HTTPException(503, "Heartbeat start unavailable", headers=_NO_STORE) from None
+            return self.status()
+
+    def stop(self) -> dict:
+        with self._lock:
+            if self._application is not None:
+                try:
+                    if self._application.stop() is not True or not self._application.drained:
+                        raise RuntimeError("Heartbeat drain unconfirmed")
+                except _ERRORS:
+                    raise HTTPException(503, "Heartbeat drain not confirmed", headers=_NO_STORE) from None
+            return self.status()
+
+    def readback(self) -> list[dict]:
+        application = self._application
+        if application is None:
+            return []
+        try:
+            facts = application.readback()
+            result = []
+            for row in facts:
+                if row["run_id"] != self._factory.run_id:
+                    raise ValueError("Heartbeat result differs from approved run")
+                # Only verified business Facts cross this interface; not Raw,
+                # evidence digest, Native file identities or the approved grant.
+                result.append({
+                    **{name: encode_id(row[name]) for name in _IDENTITIES},
+                    "probe_sequence": encode_id(row["probe_sequence"]) if row["probe_sequence"] != 0 else 0,
+                    **{name: row[name] for name in _FIELDS},
+                })
+            return result
+        except (*_ERRORS, KeyError):
+            raise HTTPException(503, "Heartbeat readback unavailable", headers=_NO_STORE) from None
+
+
+def install_persistent_heartbeat_routes(
+    app: FastAPI, enrollment: TrustedV2CatalogEnrollment, launch_id: str, *,
+    lease_active: Callable[[], bool], factory: ProductHeartbeatFactory | None,
+) -> _HeartbeatProductOwner:
+    if factory is not None and (
+        type(factory) is not ProductHeartbeatFactory or not factory.matches(enrollment, launch_id)
+    ):
+        raise ValueError("Heartbeat factory differs from exact product Catalog lease")
+    owner = _HeartbeatProductOwner(factory)
+    binding = {
+        "model": "netconsole-v2-integer", "site_id": encode_id(enrollment.site_id),
+        "schema_version": 1, "launch_id": launch_id,
+    }
+
+    def require_scope(request: Request, response: Response, site_id: str, requested_launch: str):
+        response.headers.update(_NO_STORE)
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+        if site_id != str(enrollment.site_id) or requested_launch != launch_id:
+            raise HTTPException(409, "persistent V2 Heartbeat scope changed", headers=_NO_STORE)
+        if sorted(key for key, _value in request.query_params.multi_items()) != ["launch_id", "site_id"]:
+            raise HTTPException(400, "Heartbeat accepts only the current site and launch", headers=_NO_STORE)
+        if request.method == "POST" and (
+            request.headers.get("content-length") not in (None, "0") or "transfer-encoding" in request.headers
+        ):
+            raise HTTPException(400, "Heartbeat start and stop accept no payload", headers=_NO_STORE)
+        if factory is None:
+            raise HTTPException(403, "operator Heartbeat approval required", headers=_NO_STORE)
+        if not lease_active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+
+    @app.get(f"{_PATH}/status")
+    def status(request: Request, response: Response, site_id: str, launch_id: str) -> dict:
+        require_scope(request, response, site_id, launch_id)
+        owner.require_current_read()
+        return {**binding, **owner.status()}
+
+    @app.post(f"{_PATH}/start", status_code=202)
+    def start(request: Request, response: Response, site_id: str, launch_id: str) -> dict:
+        require_scope(request, response, site_id, launch_id)
+        return {**binding, **owner.start()}
+
+    @app.get(f"{_PATH}/readback")
+    def readback(request: Request, response: Response, site_id: str, launch_id: str) -> dict:
+        require_scope(request, response, site_id, launch_id)
+        owner.require_current_read()
+        rows = owner.readback()
+        return {**binding, "run_id": encode_id(factory.run_id), "readback": rows, "count": len(rows)}
+
+    @app.get(f"{_PATH}/facts")
+    def facts(request: Request, response: Response, site_id: str, launch_id: str) -> dict:
+        require_scope(request, response, site_id, launch_id)
+        owner.require_current_read()
+        rows = owner.readback()
+        return {**binding, "run_id": encode_id(factory.run_id), "facts": rows, "count": len(rows)}
+
+    @app.post(f"{_PATH}/stop")
+    def stop(request: Request, response: Response, site_id: str, launch_id: str) -> dict:
+        require_scope(request, response, site_id, launch_id)
+        return {**binding, **owner.stop()}
+
+    return owner

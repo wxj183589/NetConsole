@@ -34,11 +34,13 @@ class CatalogHostApproval:
     quick_ping_history: object | None = None
     quick_ping_prior_history: object | None = None
     syslog_history_reader: object | None = None
+    heartbeat_application_factory: ApplicationFactory | None = None
 
     def __post_init__(self) -> None:
         for factory in (
             self.quick_ping_application_factory,
             self.syslog_application_factory,
+            self.heartbeat_application_factory,
         ):
             if factory is not None and not callable(factory):
                 raise TypeError("Host approval application factory must be callable")
@@ -49,8 +51,8 @@ class TrustedCatalogHostApprovalSupplier:
 
     Quick Ping and Syslog factories are intentionally opaque here. Their own
     typed constructors remain responsible for validating the complete Raw/Facts
-    approval. Heartbeat is not exposed because the current Catalog child has no
-    corresponding formal route or durable approval handoff.
+    approval. The first-party product provider binds Heartbeat independently
+    from its protected fixed grant, not from this optional supplier.
     """
 
     def __init__(
