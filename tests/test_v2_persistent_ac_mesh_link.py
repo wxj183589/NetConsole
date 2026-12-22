@@ -339,3 +339,87 @@ def test_task_lifecycle_changes_after_response_preserve_raw_without_new_history(
         mesh.publish_ac_mesh(projection, stop=Event())
     with closing(site._open("history")) as db:
         assert db.execute("SELECT count(*) FROM ac_mesh_link_observations").fetchone() == (0,)
+
+
+def _dispatch(host, authority):
+    from netconsole.backend.v2_product_ac_mesh_dispatch import HostAcMeshDispatch
+    budget = ResourceBudget()
+    return HostAcMeshDispatch(authority[0], session=host, revalidate=lambda: authority[0],
+        budget=budget, sample=lambda: ResourceSample(budget.disk_soft_bytes + 1))
+
+
+def test_private_dispatch_handoff_observations_do_not_claim_task_completion(native_ac):
+    from netconsole.backend.v2_product_ac_mesh_dispatch import AcMeshDispatchBinding
+    site, slot, raw, _, events, host = native_ac
+    binding = AcMeshDispatchBinding(slot, "a"*32)
+    dispatch = _dispatch(host, [binding])
+    assert dispatch.matches(slot.reservation.enrollment, "a"*32)
+    assert not dispatch.matches(slot.reservation.enrollment, "b"*32)
+    result = dispatch.run()
+    assert result.observations == 1 and events == ["1.raw", "1.receipt"] and raw.read_bytes() == _RESPONSE.encode()
+    with pytest.raises(PermissionError, match="has not completed"):
+        dispatch.verify_owner_completed(result)
+    with closing(site._open("tasks", writable=True)) as db, db:
+        assert db.execute("SELECT state FROM tasks WHERE task_id=11").fetchone() == ("DISPATCH_CLAIMED",)
+        db.execute("UPDATE tasks SET state='COMPLETED' WHERE task_id=11")
+    assert dispatch.verify_owner_completed(result) == 1
+    with pytest.raises(PermissionError, match="attempted"):
+        dispatch.run()
+    assert len(host.calls) == 1
+    dispatch.request_shutdown()
+    assert dispatch.shutdown_drained
+
+
+def test_private_dispatch_revocation_before_or_during_response_never_publishes(native_ac):
+    from netconsole.backend.v2_product_ac_mesh_dispatch import AcMeshDispatchBinding
+    site, slot, raw, _, events, host = native_ac
+    binding = AcMeshDispatchBinding(slot, "a"*32)
+    approvals = [binding]
+    dispatch = _dispatch(host, approvals)
+    approvals[0] = None
+    with pytest.raises(PermissionError, match="approval changed"):
+        dispatch.run()
+    assert not host.calls and not events
+    approvals[0] = binding
+    send = host.send_command_timing
+
+    def receive(*args, **kwargs):
+        response = send(*args, **kwargs)
+        approvals[0] = None
+        return response
+
+    host.send_command_timing = receive
+    with pytest.raises(mesh.AcMeshAnalysisDeferred) as caught:
+        dispatch.run()
+    assert caught.value.projection.slot == slot
+    assert raw.read_bytes() == _RESPONSE.encode() and events == ["1.raw", "1.receipt"]
+    with closing(site._open("history")) as db:
+        assert db.execute("SELECT count(*) FROM ac_mesh_link_observations").fetchone() == (0,)
+    approvals[0] = binding
+    with pytest.raises(PermissionError, match="attempted"):
+        dispatch.run()
+    assert len(host.calls) == 1
+
+
+def test_private_dispatch_exposes_retained_proof_not_false_success_when_projection_rejected(native_ac):
+    from netconsole.backend.v2_product_ac_mesh_dispatch import AcMeshDispatchBinding, AcMeshDispatchUnconfirmed
+    site, slot, raw, _, events, host = native_ac
+    binding = AcMeshDispatchBinding(slot, "a"*32)
+    dispatch = _dispatch(host, [binding])
+    send = host.send_command_timing
+
+    def receive(*args, **kwargs):
+        response = send(*args, **kwargs)
+        with closing(site._open("tasks", writable=True)) as db, db:
+            db.execute("UPDATE tasks SET state='PREPARATION_ABANDONED' WHERE task_id=11")
+        return response
+
+    host.send_command_timing = receive
+    with pytest.raises(AcMeshDispatchUnconfirmed) as caught:
+        dispatch.run()
+    assert caught.value.projection.slot == slot
+    assert raw.read_bytes() == _RESPONSE.encode() and events == ["1.raw", "1.receipt"]
+    with closing(site._open("history")) as db:
+        assert db.execute("SELECT count(*) FROM ac_mesh_link_observations").fetchone() == (0,)
+    with pytest.raises(PermissionError, match="attempted"):
+        dispatch.run()
