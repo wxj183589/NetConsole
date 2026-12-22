@@ -170,3 +170,46 @@ def test_empty_inventory_is_not_a_claim_that_all_switches_are_unobserved(invento
     page = read_trackside_ap_business(scope)
     assert page["items"] == [] and page["facts_status"] == "available"
     assert page["verified_zero_switch_observations"] == 1
+
+
+def test_inventory_filter_applied_before_cursor_without_planning_requirement(inventory):
+    site, scope, ap, missing, *_ = inventory
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token=_TOKEN)
+    install_persistent_trackside_ap_route(app, scope, _LAUNCH)
+    params = {"site_id": str(site.site_id), "requested_launch_id": _LAUNCH, "limit": "1"}
+    headers = {DESKTOP_SESSION_HEADER: _TOKEN}
+    with TestClient(app) as client:
+        page = client.get(_PATH, params=params | {"ap_name": "UNPLANNED", "station": "TEST station"}, headers=headers)
+        assert page.status_code == 200, page.text
+        assert [row["fit_ap_id"] for row in page.json()["items"]] == [ap]
+        assert page.json()["items"][0]["planning_state"] == "not_recorded"
+        assert page.json()["next_cursor"] is None
+        later = client.get(_PATH, params=params | {"ap_name": "unplanned", "after_id": str(ap)}, headers=headers)
+        assert later.status_code == 200 and later.json()["items"] == []
+        invalid = client.get(_PATH, params=params | {"station": " TEST station"}, headers=headers)
+        assert invalid.status_code == 400
+        assert client.get(_PATH, params=params | {"station": "other"}, headers=headers).json()["items"] == []
+
+
+def test_actual_filtered_inventory_summary_distinguishes_resources_from_online(inventory):
+    site, scope, *_ = inventory
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token=_TOKEN)
+    install_persistent_trackside_ap_route(app, scope, _LAUNCH)
+    params = {"site_id": str(site.site_id), "requested_launch_id": _LAUNCH}
+    headers = {DESKTOP_SESSION_HEADER: _TOKEN}
+    before = {file.name: file.read_bytes() for file in site.directory.glob("*.sqlite3")}
+    with TestClient(app) as client:
+        assert client.get(_PATH + "/summary", params=params).status_code == 401
+        assert client.get(_PATH + "/summary", params=params | {"requested_launch_id": "wrong"}, headers=headers).status_code == 409
+        result = client.get(_PATH + "/summary", params=params, headers=headers)
+        assert result.status_code == 200
+        assert result.json() == {"site_id": str(site.site_id), "launch_id": _LAUNCH, "inventory_count": 2,
+                                 "planned_count": 1, "assigned_station_count": 1, "linked_ac_count": 1}
+        filtered = client.get(_PATH + "/summary", params=params | {"ap_name": "unplanned", "station": "TEST station"}, headers=headers).json()
+        assert filtered["inventory_count"] == filtered["assigned_station_count"] == filtered["linked_ac_count"] == 1
+        assert filtered["planned_count"] == 0
+        assert client.get(_PATH + "/summary", params=params | {"after_id": "1"}, headers=headers).status_code == 400
+        assert client.get(_PATH + "/summary", params=params | {"station": " other"}, headers=headers).status_code == 400
+    assert before == {file.name: file.read_bytes() for file in site.directory.glob("*.sqlite3")}

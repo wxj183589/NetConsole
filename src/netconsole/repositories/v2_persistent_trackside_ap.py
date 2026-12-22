@@ -173,12 +173,49 @@ def _read_current(static, dynamic, site_id, page):
     return devices, candidates, ambiguous, reported_optical, len([row for row in zero if is_current_switch(row)])
 
 
-def read_trackside_ap_business(site, *, after_id: int | None = None, limit: int = _MAX_PAGE) -> dict:
+def _validate_inventory_filters(ap_name: str | None, station: str | None) -> None:
+    for value in (ap_name, station):
+        if value is not None and (
+            type(value) is not str or not value or len(value) > 200
+            or value != value.strip() or any(ord(char) < 32 for char in value)
+        ):
+            raise ValueError("invalid trackside AP inventory filter")
+
+
+def read_trackside_ap_inventory_summary(site, *, ap_name: str | None = None, station: str | None = None) -> dict:
+    """Filtered Static resource counts, not online status or inferred reachability."""
+    if not site.active():
+        raise ValueError("invalid active trackside AP summary scope")
+    _validate_inventory_filters(ap_name, station)
+    with closing(site._open("static")) as static:
+        static.execute("PRAGMA trusted_schema=OFF")
+        static.execute("PRAGMA query_only=ON")
+        static.execute("BEGIN")
+        total, planned, grouped, linked = static.execute(
+            """SELECT COUNT(*),
+                      COUNT(CASE WHEN EXISTS(SELECT 1 FROM fit_ap_segments s WHERE s.fit_ap_id=ap.device_id) THEN 1 END),
+                      COUNT(org.org_id), COUNT(ac.device_id)
+               FROM devices ap
+               LEFT JOIN organizations org ON org.org_id=ap.org_id AND org.kind IN ('station','depot','parking_yard')
+               LEFT JOIN fit_ap_ac rel ON rel.fit_ap_id=ap.device_id
+               LEFT JOIN devices ac ON ac.device_id=rel.ac_id AND ac.kind='ac' AND ac.retired=0
+               WHERE ap.kind='fit_ap' AND ap.retired=0
+                 AND (? IS NULL OR instr(lower(ap.name),lower(?))>0)
+                 AND (? IS NULL OR org.name=?)""", (ap_name, ap_name, station, station),
+        ).fetchone()
+    return {"inventory_count": total, "planned_count": planned, "assigned_station_count": grouped, "linked_ac_count": linked}
+
+
+def read_trackside_ap_business(
+    site, *, after_id: int | None = None, limit: int = _MAX_PAGE,
+    ap_name: str | None = None, station: str | None = None,
+) -> dict:
     """One exact site page. Static rows remain visible even if Dynamic is unavailable."""
     if after_id is not None:
         require_id(after_id)
     if type(limit) is not int or not 1 <= limit <= _MAX_PAGE or not site.active():
         raise ValueError("invalid active trackside AP page scope")
+    _validate_inventory_filters(ap_name, station)
     with closing(site._open("static")) as static:
         static.execute("PRAGMA trusted_schema=OFF")
         static.execute("PRAGMA query_only=ON")
@@ -191,7 +228,9 @@ def read_trackside_ap_business(site, *, after_id: int | None = None, limit: int 
                LEFT JOIN fit_ap_ac rel ON rel.fit_ap_id=ap.device_id
                LEFT JOIN devices ac ON ac.device_id=rel.ac_id AND ac.kind='ac' AND ac.retired=0
                WHERE ap.kind='fit_ap' AND ap.retired=0 AND ap.device_id>?
-               ORDER BY ap.device_id LIMIT ?""", (after_id or 0, limit + 1),
+                 AND (? IS NULL OR instr(lower(ap.name),lower(?))>0)
+                 AND (? IS NULL OR org.name=?)
+               ORDER BY ap.device_id LIMIT ?""", (after_id or 0, ap_name, ap_name, station, station, limit + 1),
         ).fetchall()
         page = rows[:limit]
         facts_available = "dynamic" in site.domains
