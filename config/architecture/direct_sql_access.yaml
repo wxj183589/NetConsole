@@ -1,4 +1,5 @@
 [
+  {"path": "tests/test_v2_product_heartbeat_history.py", "classification": "TEST_ONLY", "owner": "test", "reason": "Corrupts only a disposable synthetic Heartbeat History Fact to verify that out-of-page corruption fails the whole approved read."},
   {"path": "tests/test_v2_persistent_heartbeat_desktop.py", "classification": "TEST_ONLY", "owner": "test", "reason": "Only synthetic Heartbeat run control fixtures with approved Native Raw/Facts and synthetic child; verifies independent retention order."},
   {"path": "src/netconsole/repositories/v2_persistent_heartbeat_facts.py", "classification": "REPOSITORY_REQUIRED", "owner": "storage", "reason": "Exact approved native Heartbeat Raw projection in pinned History, current Static target verification and immutable readback."},
   {"path": "tests/test_v2_persistent_heartbeat.py", "classification": "TEST_ONLY", "owner": "test", "reason": "Builds only independent synthetic Heartbeat Static and History fixtures and checks exact Raw replay."},
