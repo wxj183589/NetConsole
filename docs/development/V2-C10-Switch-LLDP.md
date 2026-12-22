@@ -83,3 +83,10 @@ interface with at most 100 rows. It hides outdated AC/source-generation
 observations and preserves null optical readings as null. Static-only
 selection cannot read Dynamic; switch readings and the established
 twelve-column export are not supplied or altered by this route.
+
+The integer Device Detail can embed the standalone `V2FitApOpticalPanel`
+for a non-retired FIT-AP. Pass the selected Detail's site, launch, device
+ID and visible management address entries. The panel requests only the
+explicitly selected address, replaces each bounded page, cancels on scope
+change, and distinguishes unavailable data from an empty page. It displays
+measurement nulls without converting them to zero.
