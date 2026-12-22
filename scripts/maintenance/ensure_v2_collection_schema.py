@@ -60,6 +60,14 @@ def _upgrade_collection_table(db: sqlite3.Connection, name: str, ddl: str) -> bo
             item = ddl.replace(operation_clauses[0], operations)
             if item == ddl and operations != operation_clauses[0]:
                 continue
+            # Older development roots kept nullable scope columns so the
+            # site-level SYSLOG admission could remain a valid row. Preserve
+            # that semantic while rebuilding only the operation CHECK.
+            legacy = item
+            marker = "    CHECK((operation='SYSLOG' AND "
+            if marker in legacy and "SYSLOG" not in operations:
+                legacy = legacy[:legacy.index(marker)].rstrip().rstrip(",") + "\n) STRICT"
+            candidates.append(legacy)
             for field in ("source_id", "generation_id", "device_id", "address_id"):
                 item = item.replace(
                     f"{field} INTEGER CHECK({field} IS NULL OR {field} > 0)",
