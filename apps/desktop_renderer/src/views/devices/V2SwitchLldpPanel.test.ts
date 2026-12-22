@@ -172,8 +172,6 @@ it('reads the formal SWITCH_PORT_INVENTORY Current snapshot and exposes its unif
   const wrapper = mount(Panel, { props })
   await wrapper.get('select').setValue('12')
   await flushPromises()
-  await wrapper.findAll('button').find(button => button.text() === '读取 SWITCH_PORT_INVENTORY')!.trigger('click')
-  await flushPromises()
   expect(mocks.getSwitchPortInventory).toHaveBeenCalledWith({
     siteId: props.siteId, launchId: props.launchId, deviceId: 9, addressId: '12',
   }, expect.any(AbortSignal))

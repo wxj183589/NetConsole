@@ -212,7 +212,7 @@ watch(addressId, () => {
   reset()
   if (addressId.value) {
     updatePortCollectionAvailability()
-    void load()
+    void Promise.all([load(), readPortInventory()])
   }
 }, { flush: 'sync' })
 onUnmounted(reset)
