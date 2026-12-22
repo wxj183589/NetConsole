@@ -2,6 +2,10 @@
 
 The first-party Windows V2 product source launcher selects
 `netconsole.backend.v2_persistent_product_child` and sets Desktop mode itself.
+The packaged Electron launcher selects the package-owned
+`NetConsoleBackend.exe --v2-product-child` entrypoint and sets
+`NETCONSOLE_RUNTIME_MODE=desktop-packaged`; it never invokes a source module or
+accepts a caller-selected Backend path.
 The legacy and standalone read-only Catalog launchers do not inherit this
 mode or construct a product collector. Product selection requires the fixed
 protected operator profile. Direct receipt hand-offs and roster alternatives
@@ -35,10 +39,10 @@ existing one-shot dispatch transaction still prevents replay. No receipt or
 collector can be installed through the Catalog API, stdin DTO, environment,
 or UI. Missing or rejected grants leave the full read-only Catalog intact.
 
-Receipt issuance, native slot provisioning, actual Windows product packages,
-and acceptance on a real field device are separate work and are not implied
-by this source path. A Syslog receipt remains a separate owner-approved set of
-operator settings and requires its own first-party durable owner.
+Receipt issuance, native slot provisioning, and acceptance on a real field
+device are separate work and are not implied by either launch path. A Syslog
+receipt remains a separate owner-approved set of operator settings and requires
+its own first-party durable owner.
 
 ## Completed Quick Ping readback
 

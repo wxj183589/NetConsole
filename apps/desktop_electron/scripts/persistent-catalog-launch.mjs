@@ -1,6 +1,6 @@
 import { spawn } from 'node:child_process'
 import { randomBytes } from 'node:crypto'
-import { isAbsolute } from 'node:path'
+import { dirname, isAbsolute } from 'node:path'
 import { setTimeout as pause } from 'node:timers/promises'
 
 const flag = '--v2-persistent-catalog'
@@ -30,7 +30,8 @@ export function dispatchCatalogDesktopEntry(argv, packaged, { legacy, catalog, p
   return catalog()
 }
 
-const fixedApprovalKeys = new Set(['operatorDirectory', 'pythonExecutable', 'backendSourceRoot'])
+const fixedSourceApprovalKeys = new Set(['operatorDirectory', 'pythonExecutable', 'backendSourceRoot'])
+const fixedPackagedApprovalKeys = new Set(['operatorDirectory', 'backendExecutable'])
 const directApprovalKeys = new Set([
   'controlDirectory', 'controlVolumeId', 'controlFileId', 'siteId', 'pythonExecutable', 'backendSourceRoot',
 ])
@@ -41,11 +42,16 @@ export function validateCatalogApproval(approval) {
     throw new Error('Catalog activation unavailable')
   }
   const fixedSelection = Object.prototype.hasOwnProperty.call(approval, 'operatorDirectory')
-  const allowedKeys = fixedSelection ? fixedApprovalKeys : directApprovalKeys
+  const packagedSelection = fixedSelection && Object.prototype.hasOwnProperty.call(approval, 'backendExecutable')
+  const allowedKeys = packagedSelection
+    ? fixedPackagedApprovalKeys
+    : fixedSelection ? fixedSourceApprovalKeys : directApprovalKeys
   if (Reflect.ownKeys(approval).some(key => typeof key !== 'string' || !allowedKeys.has(key))) {
     throw new Error('Catalog approval contains unsupported capability')
   }
-  if (!absolute(approval.pythonExecutable) || !absolute(approval.backendSourceRoot)) {
+  if (packagedSelection) {
+    if (!absolute(approval.backendExecutable)) throw new Error('Catalog packaged backend unavailable')
+  } else if (!absolute(approval.pythonExecutable) || !absolute(approval.backendSourceRoot)) {
     throw new Error('Catalog activation unavailable')
   }
   if (fixedSelection) {
@@ -102,9 +108,14 @@ export async function confirmCatalogReadiness({ port, token, launchId, siteId, s
 
 // This map is first-party code, not a module name or environment supplied
 // by the operator receipt or renderer.
-export function catalogChildInvocation(surface, parentEnv) {
+export function catalogChildInvocation(surface, parentEnv, packaged = false) {
   if (surface !== 'catalog' && surface !== 'product') throw new Error('Unapproved Catalog launch surface')
   const env = Object.fromEntries(Object.entries(parentEnv).filter(([key]) => /^SYSTEMROOT$|^WINDIR$/iu.test(key)))
+  if (packaged) {
+    if (surface !== 'product') throw new Error('Packaged Catalog launch surface is not approved')
+    env.NETCONSOLE_RUNTIME_MODE = 'desktop-packaged'
+    return { args: ['--v2-product-child'], env }
+  }
   if (surface === 'product') env.NETCONSOLE_RUNTIME_MODE = 'desktop-development'
   const module = surface === 'product'
     ? 'netconsole.backend.v2_persistent_product_child'
@@ -114,8 +125,8 @@ export function catalogChildInvocation(surface, parentEnv) {
 
 export async function launchApprovedCatalog(approved, { timeoutMs = 6000, requestedSiteId, surface = 'catalog' } = {}) {
   const validated = validateCatalogApproval(approved)
-  const { pythonExecutable, backendSourceRoot } = validated
   const fixedSelection = Object.prototype.hasOwnProperty.call(validated, 'operatorDirectory')
+  const packagedSelection = Object.prototype.hasOwnProperty.call(validated, 'backendExecutable')
   if ((surface !== 'catalog' && surface !== 'product') || (surface === 'product' && !fixedSelection)) {
     throw new Error('Unapproved Catalog launch surface')
   }
@@ -137,11 +148,14 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     control_file_id: validated.controlFileId,
     site_id: wireId(validated.siteId),
   }
-  // Only the installed native Python receives approved paths, via inherited
+  // Only the fixed native Backend receives approved paths, via inherited
   // stdin. No repository/data selector, user profile or credential env reaches it.
-  const { args, env } = catalogChildInvocation(surface, process.env)
-  const child = spawn(pythonExecutable, args, {
-    cwd: backendSourceRoot, env, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
+  const executable = packagedSelection ? validated.backendExecutable : validated.pythonExecutable
+  const workingDirectory = packagedSelection ? dirname(executable) : validated.backendSourceRoot
+  const { args, env } = catalogChildInvocation(surface, process.env, packagedSelection)
+  const child = spawn(executable, args, {
+    ...(workingDirectory ? { cwd: workingDirectory } : {}),
+    env, stdio: ['pipe', 'pipe', 'ignore'], windowsHide: true,
   })
   let closedEvent = false
   let stderrlessFailure = false

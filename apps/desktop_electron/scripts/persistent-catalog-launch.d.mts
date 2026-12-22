@@ -15,7 +15,15 @@ interface FixedOperatorCatalogActivation {
   readonly backendSourceRoot: string
 }
 
-export type ApprovedCatalogActivation = DirectApprovedCatalogActivation | FixedOperatorCatalogActivation
+interface FixedPackagedCatalogActivation {
+  readonly operatorDirectory: string
+  readonly backendExecutable: string
+}
+
+export type ApprovedCatalogActivation =
+  | DirectApprovedCatalogActivation
+  | FixedOperatorCatalogActivation
+  | FixedPackagedCatalogActivation
 
 export function validateCatalogApproval(approval: unknown): ApprovedCatalogActivation
 
@@ -40,4 +48,4 @@ export function dispatchCatalogDesktopEntry<T>(argv: readonly string[], packaged
 
 export function launchApprovedCatalog(approved: ApprovedCatalogActivation, options?: { requestedSiteId?: string; timeoutMs?: number; surface?: 'catalog' | 'product' }): Promise<OwnedPersistentCatalog>
 
-export function catalogChildInvocation(surface: 'catalog' | 'product', parentEnv: Record<string, string | undefined>): { args: string[]; env: Record<string, string | undefined> }
+export function catalogChildInvocation(surface: 'catalog' | 'product', parentEnv: Record<string, string | undefined>, packaged?: boolean): { args: string[]; env: Record<string, string | undefined> }
