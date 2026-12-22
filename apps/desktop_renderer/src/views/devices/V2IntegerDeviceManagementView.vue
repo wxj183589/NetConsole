@@ -3,7 +3,7 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import { apiErrorDetail } from '../../api/client'
 import {
-  getIntegerCatalogDevice, getIntegerQuickPingHistory, listIntegerCatalogDevices, listIntegerCatalogOrganizations,
+  getIntegerCatalogDevice, getIntegerCatalogSiteProfile, getIntegerQuickPingHistory, listIntegerCatalogDevices, listIntegerCatalogOrganizations,
   integerQuickPingIdText, quickPingScopeMatches, validIntegerId, startIntegerQuickPing, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerCatalogOrganization,
   type IntegerQuickPingFact, type IntegerWireId,
 } from '../../api/v2IntegerCatalog'
@@ -46,6 +46,11 @@ const loaded = ref(false)
 const error = ref('')
 const siteName = ref('')
 const siteId = ref('')
+type SiteProfileState = 'idle' | 'loading' | 'ready' | 'missing' | 'unavailable'
+const siteProfileState = ref<SiteProfileState>(productSurfaceReady.value ? 'loading' : 'idle')
+const siteProfile = ref<{ displayName: string; siteId: string }>()
+let siteProfileRequest: AbortController | undefined
+let siteProfileGeneration = 0
 const organizations = ref<IntegerCatalogOrganization[]>([])
 const nextOrganization = ref<IntegerWireId | null>(null)
 const organizationError = ref('')
@@ -116,6 +121,40 @@ function toRow(item: IntegerCatalogDevice): IntegerDeviceRow {
   }
 }
 
+async function loadSiteProfile(): Promise<void> {
+  if (!productSurfaceReady.value) return
+  siteProfileRequest?.abort()
+  const generation = ++siteProfileGeneration
+  const request = new AbortController()
+  siteProfileRequest = request
+  const requestedSiteId = props.expectedSiteId
+  const requestedLaunchId = props.expectedLaunchId
+  siteProfile.value = undefined
+  siteProfileState.value = 'loading'
+  const current = () => (
+    siteProfileRequest === request && !request.signal.aborted && generation === siteProfileGeneration
+    && productSurfaceReady.value
+    && props.expectedSiteId === requestedSiteId && props.expectedLaunchId === requestedLaunchId
+  )
+  try {
+    const result = await getIntegerCatalogSiteProfile(requestedSiteId, { signal: request.signal })
+    if (!current()) return
+    const profile = result.site_profile
+    if (
+      String(result.site_id) !== requestedSiteId || result.launch_id !== requestedLaunchId
+      || !profile || String(profile.site_id) !== requestedSiteId
+      || typeof profile.display_name !== 'string' || !profile.display_name.trim()
+    ) throw new Error('权威局点资料与当前局点不匹配')
+    siteProfile.value = { displayName: profile.display_name, siteId: requestedSiteId }
+    siteProfileState.value = 'ready'
+  } catch (cause) {
+    if (!current()) return
+    siteProfileState.value = apiErrorDetail(cause).status === 404 ? 'missing' : 'unavailable'
+  } finally {
+    if (siteProfileRequest === request) siteProfileRequest = undefined
+  }
+}
+
 async function load(afterId?: IntegerWireId): Promise<void> {
   closeDetail()
   const generation = ++requestGeneration
@@ -142,8 +181,10 @@ async function load(afterId?: IntegerWireId): Promise<void> {
       throw new Error('设备目录绑定与当前局点不匹配')
     }
     siteId.value = requestedSiteId
-    const context = activeSiteContext.value
-    siteName.value = context?.siteId === requestedSiteId ? context.displayName || requestedSiteId : requestedSiteId
+    if (!productSurfaceReady.value) {
+      const context = activeSiteContext.value
+      siteName.value = context?.siteId === requestedSiteId ? context.displayName || requestedSiteId : requestedSiteId
+    }
     rows.value = page.items.map(toRow)
     nextCursor.value = page.has_more ? page.next_cursor : null
     loaded.value = true
@@ -455,6 +496,11 @@ async function startQuickPing(): Promise<void> {
 
 function reset(): void {
   productView.value = 'catalog'
+  siteProfileRequest?.abort()
+  siteProfileRequest = undefined
+  siteProfileGeneration += 1
+  siteProfile.value = undefined
+  siteProfileState.value = productSurfaceReady.value ? 'loading' : 'idle'
   resetQuickPing()
   resetPriorQuickPingHistory()
   rows.value = []
@@ -472,6 +518,7 @@ function reset(): void {
   organizationError.value = ''
   void load()
   void loadOrganizations()
+  void loadSiteProfile()
 }
 
 function loadNext(): void {
@@ -484,6 +531,8 @@ onBeforeUnmount(() => {
   requestGeneration += 1
   requestController?.abort()
   organizationRequest?.abort()
+  siteProfileGeneration += 1
+  siteProfileRequest?.abort()
   quickPingRequest?.abort()
   resetPriorQuickPingHistory()
   closeDetail()
@@ -498,7 +547,13 @@ onBeforeUnmount(() => {
         <span v-if="persistentReadOnly" class="site">
           {{ productSurface ? 'NetConsole V2 · 基础资料切片' : 'NetConsole V2 · 只读' }}
         </span>
-        <span v-if="siteName" class="site">{{ siteName }} · {{ siteId }}</span>
+        <span v-if="!productSurfaceReady && siteName" class="site">{{ siteName }} · {{ siteId }}</span>
+        <span v-if="productSurfaceReady" class="site" data-testid="integer-product-site-profile" role="status">
+          <template v-if="siteProfileState === 'ready' && siteProfile">{{ siteProfile.displayName }} · {{ siteProfile.siteId }}</template>
+          <template v-else-if="siteProfileState === 'loading'">正在读取权威局点资料…</template>
+          <template v-else-if="siteProfileState === 'missing'">未找到权威局点资料 · ID {{ expectedSiteId }}</template>
+          <template v-else>权威局点资料不可用 · ID {{ expectedSiteId }}</template>
+        </span>
       </div>
     </header>
     <nav v-if="productSurfaceReady" class="product-navigation" aria-label="NetConsole V2 产品视图" role="tablist">

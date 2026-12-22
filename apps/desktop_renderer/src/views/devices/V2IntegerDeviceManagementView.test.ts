@@ -9,6 +9,7 @@ import { ApiRequestError } from '../../api/client'
 const mocks = vi.hoisted(() => ({
   activeSiteContext: { value: { siteId: '1', displayName: 'Site A', revision: 'a' } as null | { siteId: string; displayName: string; revision: string } },
   getIntegerCatalogDevice: vi.fn(),
+  getIntegerCatalogSiteProfile: vi.fn(),
   getIntegerQuickPingHistory: vi.fn(),
   getIntegerSyslogHistory: vi.fn(),
   getIntegerSyslogReadback: vi.fn(),
@@ -21,6 +22,7 @@ const mocks = vi.hoisted(() => ({
 vi.mock('../../api/v2IntegerCatalog', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../api/v2IntegerCatalog')>(),
   getIntegerCatalogDevice: mocks.getIntegerCatalogDevice,
+  getIntegerCatalogSiteProfile: mocks.getIntegerCatalogSiteProfile,
   getIntegerQuickPingHistory: mocks.getIntegerQuickPingHistory,
   listIntegerCatalogDevices: mocks.listIntegerCatalogDevices,
   listIntegerCatalogOrganizations: mocks.listIntegerCatalogOrganizations,
@@ -56,6 +58,7 @@ function pendingRequest(): { promise: Promise<unknown>; resolve: (value: unknown
 afterEach(() => {
   mocks.activeSiteContext.value = { siteId: '1', displayName: 'Site A', revision: 'a' }
   mocks.getIntegerCatalogDevice.mockReset()
+  mocks.getIntegerCatalogSiteProfile.mockReset()
   mocks.getIntegerQuickPingHistory.mockReset()
   mocks.getIntegerSyslogHistory.mockReset()
   mocks.getIntegerSyslogReadback.mockReset()
@@ -66,6 +69,94 @@ afterEach(() => {
 })
 
 describe('V2 integer device management route', () => {
+  it('shows only a validated authoritative Product site profile', async () => {
+    const siteId = '9007199254740993'
+    const launchId = 'a'.repeat(32)
+    mocks.listIntegerCatalogDevices.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
+    mocks.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
+    mocks.getIntegerCatalogSiteProfile.mockResolvedValue({
+      site_id: siteId, launch_id: launchId,
+      site_profile: { site_id: siteId, display_name: 'Exact authoritative site', line_org_id: '7' },
+    })
+    const wrapper = mount(V2IntegerDeviceManagementView, {
+      props: { expectedSiteId: siteId, expectedLaunchId: launchId, persistentReadOnly: true, productSurface: true },
+      global: { stubs: { NcDataTable: tableStub, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
+    })
+    await flushPromises()
+    const profile = wrapper.get('[data-testid="integer-product-site-profile"]')
+    expect(profile.text()).toContain('Exact authoritative site')
+    expect(profile.text()).toContain(siteId)
+    expect(profile.text()).not.toContain('Site A')
+    expect(mocks.getIntegerCatalogSiteProfile).toHaveBeenCalledWith(siteId, { signal: expect.any(AbortSignal) })
+    wrapper.unmount()
+  })
+
+  it('uses an explicit fallback for a missing or invalid authoritative profile', async () => {
+    const siteId = '41'
+    const launchId = 'a'.repeat(32)
+    mocks.listIntegerCatalogDevices.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
+    mocks.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
+    mocks.getIntegerCatalogSiteProfile.mockRejectedValue(new ApiRequestError('not found', 404))
+    const wrapper = mount(V2IntegerDeviceManagementView, {
+      props: { expectedSiteId: siteId, expectedLaunchId: launchId, persistentReadOnly: true, productSurface: true },
+      global: { stubs: { NcDataTable: tableStub, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
+    })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="integer-product-site-profile"]').text()).toBe(`未找到权威局点资料 · ID ${siteId}`)
+    wrapper.unmount()
+
+    mocks.getIntegerCatalogSiteProfile.mockResolvedValue({
+      site_id: siteId, launch_id: launchId,
+      site_profile: { site_id: '42', display_name: 'Forged site', line_org_id: '7' },
+    })
+    const invalidWrapper = mount(V2IntegerDeviceManagementView, {
+      props: { expectedSiteId: siteId, expectedLaunchId: launchId, persistentReadOnly: true, productSurface: true },
+      global: { stubs: { NcDataTable: tableStub, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
+    })
+    await flushPromises()
+    expect(invalidWrapper.get('[data-testid="integer-product-site-profile"]').text()).toBe(`权威局点资料不可用 · ID ${siteId}`)
+    expect(invalidWrapper.text()).not.toContain('Forged site')
+    invalidWrapper.unmount()
+  })
+
+  it('cancels stale site profile responses across A/B/A switches', async () => {
+    const siteA = '41'
+    const siteB = '42'
+    const launchA = 'a'.repeat(32)
+    const launchB = 'b'.repeat(32)
+    const first = pendingRequest()
+    const second = pendingRequest()
+    const third = pendingRequest()
+    mocks.listIntegerCatalogDevices.mockImplementation(async (site: string) => ({ site_id: site, launch_id: site === siteA ? launchA : launchB, items: [], next_cursor: null, has_more: false }))
+    mocks.listIntegerCatalogOrganizations.mockImplementation(async (site: string) => ({ site_id: site, launch_id: site === siteA ? launchA : launchB, items: [], next_cursor: null, has_more: false }))
+    mocks.getIntegerCatalogSiteProfile
+      .mockImplementationOnce(() => first.promise)
+      .mockImplementationOnce(() => second.promise)
+      .mockImplementationOnce(() => third.promise)
+    const wrapper = mount(V2IntegerDeviceManagementView, {
+      props: { expectedSiteId: siteA, expectedLaunchId: launchA, persistentReadOnly: true, productSurface: true },
+      global: { stubs: { NcDataTable: tableStub, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
+    })
+    await flushPromises()
+    const firstSignal = mocks.getIntegerCatalogSiteProfile.mock.calls[0][1].signal as AbortSignal
+    await wrapper.setProps({ expectedSiteId: siteB, expectedLaunchId: launchB })
+    await flushPromises()
+    const secondSignal = mocks.getIntegerCatalogSiteProfile.mock.calls[1][1].signal as AbortSignal
+    await wrapper.setProps({ expectedSiteId: siteA, expectedLaunchId: launchA })
+    await flushPromises()
+    expect(firstSignal.aborted).toBe(true)
+    expect(secondSignal.aborted).toBe(true)
+
+    first.resolve({ site_id: siteA, launch_id: launchA, site_profile: { site_id: siteA, display_name: 'stale A', line_org_id: '7' } })
+    second.resolve({ site_id: siteB, launch_id: launchB, site_profile: { site_id: siteB, display_name: 'stale B', line_org_id: '7' } })
+    third.resolve({ site_id: siteA, launch_id: launchA, site_profile: { site_id: siteA, display_name: 'latest A', line_org_id: '7' } })
+    await flushPromises()
+    expect(wrapper.get('[data-testid="integer-product-site-profile"]').text()).toBe('latest A · 41')
+    expect(wrapper.text()).not.toContain('stale A')
+    expect(wrapper.text()).not.toContain('stale B')
+    wrapper.unmount()
+  })
+
   it('keeps a late site A catalog response from replacing site B with the same integer device ID', async () => {
     const first = pendingRequest()
     const second = pendingRequest()
