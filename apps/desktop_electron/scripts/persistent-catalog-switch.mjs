@@ -47,6 +47,9 @@ export function catalogNativeLaunchPreparationMenu(showNotice, packaged = false)
   const command = packaged
     ? '.\\resources\\backend\\NetConsoleBackend.exe --v2-native-launch-prepare --confirm-prepare'
     : 'python -m netconsole.backend.v2_product_native_launch_prepare --confirm-prepare'
+  const heartbeat = packaged
+    ? '.\\resources\\backend\\NetConsoleBackend.exe --v2-heartbeat-prepare'
+    : 'python -m netconsole.backend.v2_product_heartbeat_prepare'
   const consoleLocation = packaged ? '安装目录中的 Windows 本地交互控制台' : '受信任的 Windows 源码发行版的本地交互控制台'
   return {
     label: '原生启动',
@@ -60,7 +63,11 @@ export function catalogNativeLaunchPreparationMenu(showNotice, packaged = false)
           + `${command}\n`
           + '核对控制台显示的已登记局点、新启动 ID 和 15 分钟有效期，并明确键入 PREPARE。\n'
           + '随后仍须独立操作员提供与该启动 ID 匹配的业务采集授权。重新打开产品不会自动采集。\n'
-          + '已有启动票据不会覆盖或自动删除；如已过期、已消费或状态不明，请按批准的人工恢复流程核查。',
+          + '已有启动票据不会覆盖或自动删除；如已过期、已消费或状态不明，请按批准的人工恢复流程核查。\n'
+          + `Heartbeat 首次准备独立证据目录（键入 CREATE EVIDENCE）：\n${heartbeat} --prepare-evidence\n`
+          + `获得一次性启动身份且已有核实采集源后：\n${heartbeat} --preview-run\n${heartbeat} --confirm-run\n`
+          + '核对设备、管理地址整数 ID、主备角色/IP、采样数量及时间窗口后明确键入 APPROVE HEARTBEAT。不会自动开始采集。',
+
       }),
     }],
   }
