@@ -708,8 +708,11 @@ it('opens the product Syslog view only through explicit navigation, keeps the ac
   expect(mocks.getIntegerSyslogStatus).toHaveBeenCalledWith(siteId, launchId, expect.any(AbortSignal))
   expect(mocks.getIntegerSyslogReadback).toHaveBeenCalledWith(siteId, launchId, expect.any(AbortSignal))
   expect(mocks.getIntegerSyslogHistory).not.toHaveBeenCalled()
-  expect(wrapper.get('[data-testid="v2-integer-syslog"]').text()).toContain(`局点 ${siteId}`)
-  expect(wrapper.get('[data-testid="v2-integer-syslog"]').text()).toContain(`launch ${launchId}`)
+  const displayedSyslog = wrapper.get('[data-testid="v2-integer-syslog"]').text()
+  expect(displayedSyslog).toContain('当前工作区 Syslog')
+  expect(displayedSyslog).toContain('运行中')
+  expect(displayedSyslog).not.toContain(siteId)
+  expect(displayedSyslog).not.toContain(launchId)
   wrapper.unmount()
 })
 
