@@ -6,8 +6,12 @@ from netconsole.application.rail_transit.v2_integer_syslog_desktop import (
     IntegerSyslogDesktopRuntime, TrustedIntegerSyslogDesktopApproval,
 )
 from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingDesktopApplication
-from netconsole.backend.v2_persistent_quick_ping_history import TrustedQuickPingHistoryReader
-from netconsole.backend.v2_product_quick_ping_approval import read_product_quick_ping_approval
+from netconsole.backend.v2_persistent_quick_ping_history import (
+    TrustedQuickPingHistoryReader, TrustedQuickPingPriorRunReader,
+)
+from netconsole.backend.v2_product_quick_ping_approval import (
+    _hold_product_quick_ping_history_approval, read_product_prior_quick_ping_history, read_product_quick_ping_approval,
+)
 from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatalogEnrollment
 from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt, ApprovedCatalogSelection, _hex
 from netconsole.storage.v2_host_operator_approval import CatalogHostApproval, _read_product_syslog_revision
@@ -67,12 +71,31 @@ class ProductCollectorApprovalProvider:
         self, selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, launch_id: str,
     ) -> tuple[CatalogHostApproval | None, TrustedLiveStaticCatalogEnrollment | None]:
         syslog = self._syslog.bind(selection, receipt, launch_id)
+        prior_history = None
+        try:
+            with _hold_product_quick_ping_history_approval(selection, receipt, launch_id) as approved_history:
+                enrollment = approved_history.completed.reservation.enrollment
+        except (OSError, ValueError, TypeError, RuntimeError):
+            # An unavailable historical intent never affects collection or Catalog.
+            pass
+        else:
+            prior_history = TrustedQuickPingPriorRunReader(
+                enrollment, launch_id, lambda prior, task, session: read_product_prior_quick_ping_history(
+                    selection, receipt, enrollment, current_launch_id=launch_id, prior_launch_id=prior,
+                    task_id=task, session_id=session,
+                ),
+            )
         try:
             approved, live_catalog = read_product_quick_ping_approval(selection, receipt, launch_id)
         except (OSError, ValueError, TypeError, RuntimeError):
             # An unavailable or malformed Quick Ping grant never enables a
             # writable operation and leaves the existing Catalog lease intact.
-            return syslog, None
+            if prior_history is None:
+                return syslog, None
+            return CatalogHostApproval(
+                syslog_application_factory=syslog.syslog_application_factory if syslog else None,
+                quick_ping_prior_history=prior_history,
+            ), None
 
         def revalidate_quick_ping():
             try:
@@ -90,4 +113,5 @@ class ProductCollectorApprovalProvider:
             quick_ping_application_factory=quick_ping_factory,
             syslog_application_factory=syslog.syslog_application_factory if syslog else None,
             quick_ping_history=TrustedQuickPingHistoryReader(approved, revalidate_quick_ping),
+            quick_ping_prior_history=prior_history,
         ), live_catalog
