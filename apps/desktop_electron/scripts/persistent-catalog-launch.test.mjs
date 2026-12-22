@@ -339,7 +339,7 @@ input.on('line', line => {
       res.end(JSON.stringify({model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',site_id:siteId,launch_id:effective}))
     })
     server.listen(0, '127.0.0.1', () => emit({event:'listening',port:server.address().port,site_id:siteId,
-      site_choices:[siteId],requested_launch_id:first.launch_id,launch_id:effective,export_directory:process.cwd(),trackside_ap_export:true,fit_ap_credential_scope:scope,switch_lldp_credential_scope:switchScope}))
+      site_choices:[siteId],requested_launch_id:first.launch_id,launch_id:effective,export_directory:process.cwd(),trackside_ap_export:true,stopped_site_copy_target:process.cwd(),fit_ap_credential_scope:scope,switch_lldp_credential_scope:switchScope}))
   } else if (value.command === 'export-static') {
     emit({event:'static-export',request_id:value.request_id,status:value.launch_id === effective && value.site_id === siteId ? 'saved' : 'failed'})
   } else if (value.command === 'export-trackside-ap') {
@@ -358,6 +358,17 @@ input.on('line', line => {
       && value.username === 'switch-fixture' && value.password === 'synthetic-switch-secret' && value.port === 22
     if (switchAccepted) switchDispatch = value.request_id
     emit({event:'switch-lldp-credential',request_id:value.request_id,status:switchAccepted ? 'accepted' : 'failed'})
+  } else if (value.command === 'stop-and-copy-site') {
+    const valid = value.launch_id === effective && value.site_id === siteId
+      && /^[0-9a-f]{32}$/.test(value.request_id)
+      && Object.keys(value).sort().join(',') === 'command,launch_id,request_id,site_id'
+    clearTimeout(watchdog)
+    input.close()
+    server.close(() => {
+      emit({event:'stopped-site-copy',request_id:value.request_id,status:valid ? 'saved' : 'failed'})
+      emit({event:'closed'})
+    })
+    server.closeAllConnections()
   } else if (value.command === 'shutdown') {
     clearTimeout(watchdog)
     input.close()
@@ -393,6 +404,9 @@ input.on('line', line => {
     assert.equal(await owned.collectSwitchLldp(), 'failed')
     assert.equal(await owned.collectFitApOptical(), 'observed')
     assert.equal(await owned.collectFitApOptical(), 'failed')
+    assert.equal(owned.stoppedSiteCopyTarget, root)
+    assert.equal(await owned.copyStoppedSite(), 'saved')
+    assert.equal(await owned.copyStoppedSite(), 'failed')
     await owned.close()
     assert.deepEqual(statuses, [{ state: 'stopped' }])
     assert.deepEqual(await owned.getBackendStatus(), { state: 'stopped' })

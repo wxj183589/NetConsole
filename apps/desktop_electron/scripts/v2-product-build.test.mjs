@@ -34,10 +34,9 @@ test('builds the isolated V2 product bundle with its startup identity', async ()
 
 test('emits official isolated V2 portable and NSIS target contracts', async () => {
   const packageJson = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
-  assert.match(packageJson.scripts['package:v2-product:portable'], /--v2-product --target portable/u)
-  assert.match(packageJson.scripts['package:v2-product:portable'], /--win portable --x64/u)
-  assert.match(packageJson.scripts['package:v2-product:nsis'], /--v2-product --target nsis/u)
-  assert.match(packageJson.scripts['package:v2-product:nsis'], /--win nsis --x64/u)
+  assert.match(packageJson.scripts['package:v2-product:dual'], /package-v2-product\.mjs --target both/u)
+  assert.match(packageJson.scripts['package:v2-product:portable'], /package-v2-product\.mjs --target portable/u)
+  assert.match(packageJson.scripts['package:v2-product:nsis'], /package-v2-product\.mjs --target nsis/u)
 
   for (const target of ['portable', 'nsis']) {
     const root = await mkdtemp(join(tmpdir(), `netconsole-v2-product-${target}-`))

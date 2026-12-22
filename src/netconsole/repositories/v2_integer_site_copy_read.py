@@ -9,7 +9,7 @@ from __future__ import annotations
 
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from hashlib import sha256
 from hmac import compare_digest
 import json
@@ -56,6 +56,7 @@ class TrustedStoppedSiteCopyEnrollment:
     destination_volume_id: str
     destination_file_id: str
     approved_manifest_sha256: str
+    approved_destination_parent_file_id: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.directory, Path) or not self.directory.is_absolute() or ".." in self.directory.parts:
@@ -67,6 +68,13 @@ class TrustedStoppedSiteCopyEnrollment:
             and _hex(self.approved_manifest_sha256, 64)
         ):
             raise ValueError("site copy requires independent manifest and destination identity pins")
+        if self.approved_destination_parent_file_id is not None and not (
+            _hex(self.approved_destination_parent_file_id, 32)
+            and self.approved_destination_parent_file_id != self.destination_file_id
+            and self.directory != self.directory.parent
+            and len(_entry_parts(self.directory.name)) == 1
+        ):
+            raise ValueError("site copy requires an independent destination parent identity and ordinary child")
 
 
 @dataclass(frozen=True, slots=True)
@@ -252,8 +260,26 @@ def open_verified_stopped_site_copy(
     if type(enrollment) is not TrustedStoppedSiteCopyEnrollment:
         raise ValueError("trusted stopped-site copy enrollment is required")
     entries = _manifest(enrollment, manifest)
-    with pin_persistent_windows_root(enrollment.directory) as root:
-        if (root.volume_id, root.file_id) != (enrollment.destination_volume_id, enrollment.destination_file_id):
+    parent_id = enrollment.approved_destination_parent_file_id
+    directory = enrollment.directory if parent_id is None else enrollment.directory.parent
+    with pin_persistent_windows_root(directory) as approved:
+        if parent_id is None:
+            root = approved
+        else:
+            # Newly copied site directories inherit their independently
+            # protected destination parent ACL. Do not accept inheritance
+            # from a caller-selected or merely existing directory.
+            if (approved.canonical_root, approved.volume_id, approved.file_id) != (
+                directory, enrollment.destination_volume_id, parent_id,
+            ):
+                raise ValueError("copied site parent differs from the independently approved native directory")
+            _, identity = _pin_entry(approved, (enrollment.directory.name,), directory=True)
+            root = replace(
+                approved, canonical_root=enrollment.directory, file_id=identity.hex(),
+            )
+        if (root.canonical_root, root.volume_id, root.file_id) != (
+            enrollment.directory, enrollment.destination_volume_id, enrollment.destination_file_id,
+        ):
             raise ValueError("copied site differs from the approved native directory")
         yield _verify_copied_payload(root, entries, enrollment.site_id)
 

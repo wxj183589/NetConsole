@@ -457,15 +457,24 @@ def test_actual_site_copy_reopens_complete_integer_business_data(copy_destinatio
 
     @contextmanager
     def pin(path):
+        assert path == approval.parent
         with ExitStack() as held:
             yield HeldPrivateWindowsDirectory(
-                path, native, acl, held, result.destination_volume_id, native.identity(path).file_id.hex(),
+                path, native, acl, held, result.destination_volume_id, approval.approved_parent_file_id,
             )
 
     monkeypatch.setattr(copy_read, "pin_persistent_windows_root", pin)
     enrollment = copy_read.TrustedStoppedSiteCopyEnrollment(
         result.directory, result.site_id, result.destination_volume_id, result.destination_file_id, result.manifest_sha256,
+        approved_destination_parent_file_id=approval.approved_parent_file_id,
     )
+    for changed in (
+        replace(enrollment, approved_destination_parent_file_id="ff"*16),
+        replace(enrollment, destination_file_id="ff"*16),
+    ):
+        with pytest.raises(ValueError, match="differs from the .*approved native directory"):
+            with copy_read.open_verified_stopped_site_copy(changed, result.manifest):
+                pytest.fail("mismatched copied site identity accepted")
     with copy_read.open_verified_stopped_site_copy(enrollment, result.manifest) as scope:
         assert IntegerCatalog(scope).list_devices().items[0].name == "Copied switch"
         with closing(scope._open("history")) as db:
@@ -705,7 +714,9 @@ def protected_windows_copy(tmp_path_factory, monkeypatch):
 
     @contextmanager
     def copied_pin(path):
-        assert path == target
+        # Actual production reader pins the independently protected parent,
+        # not the copied child with an inherited DACL.
+        assert path == destination_parent
         with pin_fixture_directory(path) as held:
             yield held
 
@@ -750,11 +761,13 @@ def test_windows_native_copy_and_cold_read(protected_windows_copy):
     assert _directory_rows(case.target) == expected
     assert list(case.target.parent.iterdir()) == [case.target]
     source_digest = sha256(result.manifest).hexdigest()
-    with case.pin_copied(case.target) as copied:
-        assert copied.file_id == result.destination_file_id and copied.volume_id == result.destination_volume_id
-        assert copied.file_id != case.source.source_file_id
+    with case.pin_copied(case.target.parent) as parent:
+        _, child_id = copy_read._pin_entry(parent, (case.target.name,), directory=True)
+        assert child_id.hex() == result.destination_file_id and parent.volume_id == result.destination_volume_id
+        assert child_id.hex() != case.source.source_file_id
         enrollment = copy_read.TrustedStoppedSiteCopyEnrollment(
-            case.target, _SITE_ID, copied.volume_id, copied.file_id, source_digest,
+            case.target, _SITE_ID, parent.volume_id, child_id.hex(), source_digest,
+            approved_destination_parent_file_id=parent.file_id,
         )
     with copy_read.open_verified_stopped_site_copy(enrollment, result.manifest) as scope:
         assert IntegerCatalog(scope).list_devices().items[0].device_id == case.device_id
