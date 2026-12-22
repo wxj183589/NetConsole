@@ -256,6 +256,10 @@ const nativeDetailRow = ref<NativeTracksideRow>()
 const nativeDetail = ref<IntegerCatalogDeviceDetail>()
 const nativeDetailLoading = ref(false)
 const nativeDetailError = ref('')
+const nativeAcDetail = ref<IntegerCatalogDeviceDetail>()
+const nativeAcLoading = ref(false)
+const nativeAcError = ref('')
+let nativeAcController: AbortController | undefined
 const nativeOpticalAddress = ref('')
 const nativeOpticalPage = ref<FitApOpticalPage>()
 const nativeOpticalLoading = ref(false)
@@ -294,6 +298,39 @@ const nativeOpticalColumns: NcTableColumn<FitApOpticalPage['items'][number]>[] =
   { key: 'observed_at_ns', label: '观测时间', valueType: 'datetime', displayValue: (row) => nativeTime(row.observed_at_ns) },
 ]
 const nativeOpticalRowKey = (row: FitApOpticalPage['items'][number]) => row.interface
+function invalidateNativeAcDetail(): void {
+  nativeAcController?.abort()
+  nativeAcController = undefined
+  nativeAcDetail.value = undefined
+  nativeAcLoading.value = false
+  nativeAcError.value = ''
+}
+async function readNativeAc(): Promise<void> {
+  const scope = nativeScope.value
+  const row = nativeDetailRow.value
+  const detail = nativeDetail.value
+  if (!scope || !row || !detail || row.ac_id === null || detail.controller_id === null
+    || String(row.ac_id) !== String(detail.controller_id)) return
+  invalidateNativeAcDetail()
+  const current = nativeAcController = new AbortController()
+  const key = nativeScopeKey.value
+  nativeAcLoading.value = true
+  try {
+    const ac = await getIntegerCatalogDevice(scope.siteId, tracksideApId(row.ac_id), { signal: current.signal })
+    if (current.signal.aborted || nativeAcController !== current || key !== nativeScopeKey.value) return
+    if (String(ac.site_id) !== scope.siteId || ac.launch_id !== scope.launchId
+      || String(ac.device.device_id) !== String(row.ac_id) || ac.device.kind !== 'ac' || ac.device.retired) {
+      throw new Error('AC 基础身份已变化')
+    }
+    nativeAcDetail.value = ac
+  } catch {
+    if (!current.signal.aborted && nativeAcController === current && key === nativeScopeKey.value) {
+      nativeAcError.value = '当前关联 AC 资料不可读取，可能已发生变更。'
+    }
+  } finally {
+    if (nativeAcController === current) { nativeAcController = undefined; nativeAcLoading.value = false }
+  }
+}
 function invalidateNativeOptical(): void {
   nativeOpticalController?.abort()
   nativeOpticalController = undefined
@@ -405,6 +442,7 @@ function closeNativeDetail(): void {
   invalidateNativeLldp()
   nativeDetailController?.abort()
   nativeDetailController = undefined
+  invalidateNativeAcDetail()
   nativeDetailRow.value = undefined
   nativeDetail.value = undefined
   nativeDetailVisible.value = false
@@ -418,17 +456,28 @@ async function loadNativeOptical(after?: string): Promise<void> {
   const row = nativeDetailRow.value
   const key = nativeScopeKey.value
   const address = nativeOpticalAddresses.value.find((item) => String(item.address_id) === nativeOpticalAddress.value)
-  if (!scope || !row || !address || !nativeDetailVisible.value) return
+  const detail = nativeDetail.value
+  if (!scope || !row || !address || !nativeDetailVisible.value || !detail) return
   invalidateNativeOptical()
+  if (row.ac_id === null || detail.controller_id === null || String(detail.controller_id) !== String(row.ac_id)) {
+    nativeOpticalError.value = '当前 AP 没有已核实 AC 关联，无法确认当前光衰。'
+    return
+  }
+  const expectedAc = tracksideApId(row.ac_id)
   const current = nativeOpticalController = new AbortController()
   nativeOpticalLoading.value = true
   try {
     const result = await getFitApOpticalPage({ ...scope, fitApId: row.fit_ap_id, addressId: address.address_id }, { after, signal: current.signal })
     if (current.signal.aborted || nativeOpticalController !== current || key !== nativeScopeKey.value) return
+    if (String(result.site_id) !== scope.siteId || result.launch_id !== scope.launchId
+      || String(result.fit_ap_id) !== String(row.fit_ap_id) || String(result.address_id) !== String(address.address_id)
+      || result.items.some(item => tracksideApId(item.ac_id) !== expectedAc)) {
+      throw new Error('当前 AP 光衰的 AC 关联已变化')
+    }
     nativeOpticalPage.value = result
   } catch {
     if (!current.signal.aborted && nativeOpticalController === current && key === nativeScopeKey.value) {
-      nativeOpticalError.value = '当前光衰数据不可读取；无法确认是否存在有效观测。'
+      nativeOpticalError.value = '当前光衰数据不可读取或 AC 关联已变化；无法确认是否存在有效观测。'
     }
   } finally {
     if (nativeOpticalController === current) {
@@ -443,6 +492,7 @@ async function readNativeDetail(preferredAddress = ''): Promise<void> {
   const key = nativeScopeKey.value
   if (!scope || !row || !nativeDetailVisible.value) return
   nativeDetailController?.abort()
+  invalidateNativeAcDetail()
   invalidateNativeOptical()
   nativeDetail.value = undefined
   nativeDetailError.value = ''
@@ -455,12 +505,16 @@ async function readNativeDetail(preferredAddress = ''): Promise<void> {
       || String(detail.device.device_id) !== String(row.fit_ap_id) || detail.device.kind !== 'fit_ap' || detail.device.retired) {
       throw new Error('AP 资料范围已变化')
     }
+    if (String(detail.controller_id) !== String(row.ac_id)) {
+      nativeDetailError.value = 'AP 与 AC 关联已变化，请刷新当前业务表，不读取旧关联光衰。'
+      return
+    }
     nativeDetail.value = detail
     const addresses = nativeOpticalAddresses.value
     const selected = addresses.find((address) => String(address.address_id) === preferredAddress)
       || (addresses.length === 1 ? addresses[0] : undefined)
     nativeOpticalAddress.value = selected ? String(selected.address_id) : ''
-    if (selected) void loadNativeOptical()
+    if (selected && detail.controller_id !== null) void loadNativeOptical()
   } catch {
     if (!current.signal.aborted && nativeDetailController === current && key === nativeScopeKey.value) {
       nativeOpticalAddress.value = ''
@@ -491,7 +545,6 @@ function refreshNativeAfterMenu(): void {
   // focus re-reads durable evidence rather than inferring task success.
   void loadNativeRows(nativeCursors.value)
   if (nativeCursors.value.length > 1) void loadNativeSummary()
-  if (nativeDetailVisible.value) void readNativeDetail(nativeOpticalAddress.value)
 }
 
 function invalidateNative(clearFilters = false): void {
@@ -541,6 +594,15 @@ async function loadNativeRows(cursors: (number | string | undefined)[] = [undefi
   nativePage.value = undefined
   nativeError.value = ''
   nativeLoading.value = true
+  if (nativeDetailVisible.value) {
+    nativeDetailController?.abort()
+    nativeDetailController = undefined
+    nativeDetail.value = undefined
+    nativeDetailLoading.value = true
+    invalidateNativeAcDetail()
+    invalidateNativeOptical()
+    invalidateNativeLldp()
+  }
   try {
     const result = await getTracksideApBusinessPage(scope, {
       after: cursors[cursors.length - 1], ...nativeApplied.value, signal: current.signal,
@@ -553,6 +615,7 @@ async function loadNativeRows(cursors: (number | string | undefined)[] = [undefi
       if (currentRow) {
         nativeDetailRow.value = currentRow
         if (nativeLldpOpened.value) void loadNativeLldp()
+        if (nativeDetailVisible.value) void readNativeDetail(nativeOpticalAddress.value)
       } else closeNativeDetail()
     }
   } catch {
@@ -1978,11 +2041,20 @@ onBeforeUnmount(() => {
         <el-alert v-if="nativeDetailError" :title="nativeDetailError" type="warning" :closable="false" />
         <p v-if="nativeDetailLoading">正在读取 AP 资料…</p>
         <template v-else-if="nativeDetail">
+          <p v-if="nativeDetail.controller_id === null">当前 AP 未登记有效 AC 关联，光衰不可确认。</p>
+          <el-button v-else link type="primary" :disabled="nativeAcLoading" @click="readNativeAc()">查看所属 AC</el-button>
+          <el-alert v-if="nativeAcError" :title="nativeAcError" type="warning" :closable="false" />
+          <template v-if="nativeAcDetail">
+            <p>当前所属 AC：{{ nativeAcDetail.device.name }}</p>
+            <p v-for="address in nativeAcDetail.addresses.items" :key="String(address.address_id)">{{ address.role === 'PRIMARY' ? 'AC 主管理' : 'AC 备用' }} · {{ address.address }}</p>
+            <p v-if="!nativeAcDetail.addresses.items.length">AC 无已登记管理地址。</p>
+            <p v-if="nativeAcDetail.addresses.has_more">AC 仅显示首批管理地址。</p>
+          </template>
           <div class="toolbar">
             <el-select v-model="nativeOpticalAddress" placeholder="选择管理地址" :disabled="!nativeOpticalAddresses.length" @change="selectNativeOpticalAddress">
               <el-option v-for="address in nativeOpticalAddresses" :key="String(address.address_id)" :value="String(address.address_id)" :label="`${address.role === 'PRIMARY' ? '主管理' : '备用'} · ${address.address}`" />
             </el-select>
-            <el-button :disabled="!nativeOpticalAddress || nativeOpticalLoading" @click="loadNativeOptical()">刷新光衰</el-button>
+            <el-button :disabled="!nativeOpticalAddress || nativeOpticalLoading || nativeDetail.controller_id === null" @click="loadNativeOptical()">刷新光衰</el-button>
             <span v-if="nativeDetail.addresses.has_more">当前仅显示首批管理地址。</span>
           </div>
           <p v-if="!nativeOpticalAddresses.length">没有可用管理地址。</p>

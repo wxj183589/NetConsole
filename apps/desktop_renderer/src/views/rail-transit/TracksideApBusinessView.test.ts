@@ -759,6 +759,19 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(nativeApi.getIntegerCatalogDevice).toHaveBeenCalledWith(scope.siteId, row.fit_ap_id, expect.objectContaining({ signal: expect.anything() }))
     expect(nativeApi.getFitApOpticalPage.mock.calls[0][0]).toEqual({ ...scope, fitApId: row.fit_ap_id, addressId: address.address_id })
     expect(wrapper.text()).toContain('主管理 · 192.0.2.11')
+    nativeApi.getIntegerCatalogDevice.mockResolvedValueOnce({
+      site_id: scope.siteId, launch_id: scope.launchId,
+      device: { device_id: 3, name: 'Registered AC', kind: 'ac', retired: false, org_id: 1 },
+      controller_id: null, addresses: { items: [
+        { address_id: 41, role: 'PRIMARY', address: '192.0.2.80' },
+        { address_id: 42, role: 'BACKUP', address: '192.0.2.81' },
+      ], has_more: false, next_cursor: null }, ports: { items: [], has_more: false, next_cursor: null },
+    })
+    await buttons(wrapper, '查看所属 AC')[0].trigger('click')
+    await flushPromises()
+    expect(nativeApi.getIntegerCatalogDevice).toHaveBeenLastCalledWith(scope.siteId, '3', expect.objectContaining({ signal: expect.anything() }))
+    expect(wrapper.text()).toContain('当前所属 AC：Registered AC')
+    expect(wrapper.text()).toContain('AC 备用 · 192.0.2.81')
     expect(wrapper.text()).toContain('已验证 LLDP 关联：TEST switch / GE1/0/1')
     expect(wrapper.text()).toContain('单任务采集')
     await buttons(wrapper, '复制本页表格')[0].trigger('click')
@@ -821,6 +834,21 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(wrapper.text()).not.toContain('已验证本次观测为零邻居')
     expect(wrapper.text()).not.toContain('Registered TEST neighbor')
     expect(wrapper.text()).not.toContain(String(row.fit_ap_id))
+    expect(wrapper.text()).not.toContain('当前所属 AC：Registered AC')
+    nativeApi.getFitApOpticalPage.mockResolvedValueOnce({ ...optical, items: [{ ...optical.items[0], ac_id: 4, rx_dbm: -5 }] })
+    await buttons(wrapper, '刷新光衰')[0].trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('AC 关联已变化；无法确认是否存在有效观测')
+    expect(detailTable()).toBeUndefined()
+    const opticalReads = nativeApi.getFitApOpticalPage.mock.calls.length
+    nativeApi.getIntegerCatalogDevice.mockResolvedValueOnce({ site_id: scope.siteId, launch_id: scope.launchId,
+      device: { device_id: row.fit_ap_id, name: row.ap_name, kind: 'fit_ap', retired: false, org_id: 1 },
+      controller_id: 4, addresses: { items: [address], has_more: false, next_cursor: null }, ports: { items: [], has_more: false, next_cursor: null } })
+    window.dispatchEvent(new Event('focus'))
+    await flushPromises()
+    expect(wrapper.text()).toContain('AP 与 AC 关联已变化，请刷新当前业务表')
+    expect(nativeApi.getFitApOpticalPage).toHaveBeenCalledTimes(opticalReads)
+    expect(detailTable()).toBeUndefined()
     nativeApi.getTracksideApBusinessPage.mockRejectedValueOnce(new Error('read failed'))
     window.dispatchEvent(new Event('focus'))
     await flushPromises()
