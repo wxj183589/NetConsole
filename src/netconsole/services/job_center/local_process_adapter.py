@@ -92,9 +92,11 @@ class _WindowsJobObject:
     def close(self) -> None:
         with self._lock:
             handle = self._handle
+            if not handle:
+                return
+            if not self._kernel32.CloseHandle(handle):
+                raise OSError(ctypes.get_last_error(), "关闭 Windows Job Object 失败")
             self._handle = 0
-        if handle and not self._kernel32.CloseHandle(handle):
-            raise OSError(ctypes.get_last_error(), "关闭 Windows Job Object 失败")
 
 
 ProcessTreeGuard = _WindowsJobObject
@@ -777,14 +779,16 @@ class LocalProcessAdapter:
         with state.process_tree_lock:
             if state.process_tree_closed:
                 return
-            state.process_tree_closed = True
             process_tree = state.process_tree
-        if process_tree is None:
-            return
-        try:
-            process_tree.close()
-        except Exception as exc:
-            app_logger.log_error("LOCAL_WORKER_PROCESS_TREE_CLOSE_FAILED", f"job_id={state.job_id} error={exc}")
+            if process_tree is None:
+                state.process_tree_closed = True
+                return
+            try:
+                process_tree.close()
+            except Exception as exc:
+                app_logger.log_error("LOCAL_WORKER_PROCESS_TREE_CLOSE_FAILED", f"job_id={state.job_id} error={exc}")
+            else:
+                state.process_tree_closed = True
 
     @staticmethod
     def _notify_completion(
