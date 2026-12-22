@@ -9,22 +9,38 @@ from netconsole.core.v2_integer_identity import require_id
 _STAMP = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?(?:Z|[+-]\d{2}:\d{2})", re.ASCII)
 
 
-def history_utc_millis(value: str) -> str:
-    """Normalize absolute time without inferring a timezone or rounding."""
+def _parse_history_utc(value: str) -> datetime:
     if type(value) is not str or _STAMP.fullmatch(value) is None or value.endswith("-00:00"):
         raise ValueError("explicit millisecond-resolution offset-aware history time required")
     try:
-        moment = datetime.fromisoformat(value).astimezone(timezone.utc)
+        return datetime.fromisoformat(value).astimezone(timezone.utc)
     except (ValueError, OverflowError):
         raise ValueError("invalid history timestamp") from None
+
+
+def _format_history_utc(moment: datetime) -> str:
     return moment.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+
+
+def _history_epoch(moment: datetime) -> int:
+    delta = moment - datetime(1970, 1, 1, tzinfo=timezone.utc)
+    return delta.days * 86_400_000 + delta.seconds * 1000 + delta.microseconds // 1000
+
+
+def history_utc_millis(value: str) -> str:
+    """Normalize absolute time without inferring a timezone or rounding."""
+    return _format_history_utc(_parse_history_utc(value))
 
 
 def history_epoch_millis(value: str) -> int:
     """Exact UTC integer key; no float timestamp rounding or assumed zone."""
-    utc = datetime.fromisoformat(history_utc_millis(value))
-    delta = utc - datetime(1970, 1, 1, tzinfo=timezone.utc)
-    return delta.days * 86_400_000 + delta.seconds * 1000 + delta.microseconds // 1000
+    return _history_epoch(_parse_history_utc(value))
+
+
+def _history_timestamp_parts(value: str) -> tuple[int, str]:
+    """Derive both exact History representations from one validated moment."""
+    moment = _parse_history_utc(value)
+    return _history_epoch(moment), _format_history_utc(moment)
 
 
 @dataclass(frozen=True, slots=True)
