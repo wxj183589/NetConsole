@@ -447,6 +447,12 @@ function runNodeScript(scriptPath, args, cwd) {
   })
 }
 
+function runPackagePrepare() {
+  runNodeScript(join(appRoot, 'node_modules', 'typescript', 'bin', 'tsc'), ['--noEmit', '-p', 'tsconfig.json'], appRoot)
+  runNodeScript(join(appRoot, 'scripts', 'build.mjs'), [], appRoot)
+  runNodeScript(join(appRoot, 'scripts', 'package.mjs'), [], appRoot)
+}
+
 function parseArgs(args) {
   let target = 'both'
   let preparedDir
@@ -496,7 +502,7 @@ export async function packageV2Product(args = process.argv.slice(2)) {
       )
     }
     verifyPinnedPnpm(appRoot)
-    runPnpm(['run', 'package:prepare'], appRoot)
+    runPackagePrepare()
     // Keep the shared NSIS policy in the project config; --dir still creates the single prepared bundle.
     await buildV2Product(productApp, 'nsis')
     const expectedMetadata = createPreparedBundleMetadata(productApp, backendRoot)
