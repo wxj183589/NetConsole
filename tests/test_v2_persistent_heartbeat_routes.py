@@ -121,7 +121,8 @@ def test_explicit_exit_signals_current_owner_and_denies_overlap(monkeypatch, tmp
     assert (f.folder / "1.raw").read_bytes() == _REPLY
 
 
-def test_unconfirmed_exit_retains_native_lease_and_refuses_catalog_close(monkeypatch, tmp_path):
+@pytest.mark.parametrize("managed", [False, True])
+def test_unconfirmed_exit_retains_native_lease_and_refuses_catalog_close(monkeypatch, tmp_path, managed):
     f, enrollment, factory, live = _open_fixture(monkeypatch, tmp_path)
     process = _Child()
     process.poll = lambda: None
@@ -142,7 +143,9 @@ def test_unconfirmed_exit_retains_native_lease_and_refuses_catalog_close(monkeyp
         yield
 
     monkeypatch.setattr(adapter, "run_fping_v5_json", fping)
-    with pytest.raises(RuntimeError, match="Heartbeat owner drain remains unconfirmed"):
+    from contextlib import nullcontext
+
+    with (nullcontext() if managed else pytest.raises(RuntimeError, match="Heartbeat owner drain remains unconfirmed")):
         with catalog.open_v2_persistent_catalog(
             enrollment, session_token=_TOKEN, launch_id=_LAUNCH,
             heartbeat_application_factory=factory, live_static_enrollment=live,
@@ -152,7 +155,20 @@ def test_unconfirmed_exit_retains_native_lease_and_refuses_catalog_close(monkeyp
             status = client.get(f"{_PATH}/status", params=_PARAMS, headers=_HEADERS).json()
             assert status["drain_unconfirmed"] is True and status["drained"] is False
             assert client.post(f"{_PATH}/stop", params=_PARAMS, headers=_HEADERS).status_code == 503
-    assert len(applications) == 1 and f.active_profiles
+            if managed:
+                for _ in range(3):
+                    assert app.state.probe_owned_shutdown() == "pending"
+                    assert f.active_profiles
+                assert client.post(f"{_PATH}/start", params=_PARAMS, headers=_HEADERS).status_code == 503
+                process.poll = lambda: 1
+                assert app.state.probe_owned_shutdown() == "closed"
+                assert app.state.probe_owned_shutdown() == "closed"
+                assert not f.active_profiles
+    assert len(applications) == 1
+    if managed:
+        assert not f.active_profiles
+        return
+    assert f.active_profiles
     # Subsequent exact exit evidence releases the same retained owner; no rearm.
     process.poll = lambda: 1
     assert applications[0].release_after_confirmed_exit() and not f.active_profiles

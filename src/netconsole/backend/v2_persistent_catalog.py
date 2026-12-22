@@ -8,6 +8,7 @@ from threading import Event, Lock
 
 from fastapi import FastAPI, HTTPException, Query, Response
 
+from netconsole.application.rail_transit.v2_integer_syslog_desktop import IntegerSyslogDesktopRuntime
 from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import PublishedQuickPingCompletion
 from netconsole.backend.desktop_session import DesktopSessionMiddleware
 from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingDesktopApplication
@@ -145,6 +146,9 @@ def open_v2_persistent_catalog(
             quick_ping_stopping.set()
             syslog_stopping.set()
             heartbeat_owner.request_shutdown()
+            owner = syslog_application
+            if type(owner) is IntegerSyslogDesktopRuntime:
+                owner.request_shutdown()
 
         app.state.request_quick_ping_shutdown = request_shutdown
         syslog_lock = Lock()
@@ -476,12 +480,15 @@ def open_v2_persistent_catalog(
                 "addresses": _wire_page(record.addresses), "ports": _wire_page(record.ports),
             }
 
-        try:
-            yield app
-        finally:
+        shutdown_result: str | None = None
+        shutdown_error = "Collector owner exit remains unconfirmed"
+
+        def probe_shutdown() -> str:
+            """Only the managed parent may poll cleanup; never restart an owner."""
+            nonlocal shutdown_result, shutdown_error
+            if shutdown_result is not None:
+                return shutdown_result
             request_shutdown()
-            # A blocking handler that outlives bounded HTTP shutdown is not a
-            # confirmed close. Stop both trusted owners when their locks permit.
             ping_closed = False
             if quick_ping_lock.acquire(blocking=False):
                 try:
@@ -490,6 +497,7 @@ def open_v2_persistent_catalog(
                     quick_ping_lock.release()
 
             syslog_closed = False
+            syslog_released = False
             if syslog_lock.acquire(blocking=False):
                 try:
                     if syslog_application is None:
@@ -499,12 +507,29 @@ def open_v2_persistent_catalog(
                             syslog_closed = syslog_application.stop() is True
                         except Exception:
                             syslog_closed = False
+                        # A native run may have closed every owned resource but
+                        # failed durable finalization. It must not report clean
+                        # shutdown, nor keep an idle backend forever.
+                        if type(syslog_application) is IntegerSyslogDesktopRuntime:
+                            syslog_released = syslog_application.shutdown_resources_released
                 finally:
                     syslog_lock.release()
             heartbeat_closed = heartbeat_owner.close()
             if not ping_closed:
-                raise RuntimeError("Quick Ping owner exit remains unconfirmed")
-            if not syslog_closed:
-                raise RuntimeError("Syslog owner drain remains unconfirmed")
-            if not heartbeat_closed:
-                raise RuntimeError("Heartbeat owner drain remains unconfirmed")
+                shutdown_error = "Quick Ping owner exit remains unconfirmed"
+            elif not syslog_closed:
+                shutdown_error = "Syslog owner drain remains unconfirmed"
+            elif not heartbeat_closed:
+                shutdown_error = "Heartbeat owner drain remains unconfirmed"
+            if not ping_closed or not (syslog_closed or syslog_released) or not heartbeat_closed:
+                return "pending"
+            shutdown_result = "closed" if syslog_closed else "failed"
+            return shutdown_result
+
+        app.state.probe_owned_shutdown = probe_shutdown
+        try:
+            yield app
+        finally:
+            result = probe_shutdown()
+            if result != "closed":
+                raise RuntimeError(shutdown_error)
