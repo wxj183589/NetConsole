@@ -157,6 +157,30 @@ def test_native_unused_address_correction_keeps_primary_backup_identity_separate
     assert catalog.IntegerCatalog(site).get_device(device) == reopened
 
 
+def test_address_correction_checks_current_collection_tables(isolated):
+    site = foundation.initialize_integer_site(isolated, 75)
+    device = site.save_device("switch", kind="switch", primary_address="192.0.2.10")
+    address = catalog.IntegerCatalog(site).get_device(device).addresses.items[0].address_id
+
+    with closing(site._open("tasks", writable=True)) as tasks, tasks:
+        tasks.execute("INSERT INTO tasks(state) VALUES ('APPROVED')")
+        task_id = tasks.execute("SELECT task_id FROM tasks").fetchone()[0]
+        tasks.execute("INSERT INTO sessions(task_id) VALUES (?)", (task_id,))
+        session_id = tasks.execute("SELECT session_id FROM sessions").fetchone()[0]
+        tasks.execute(
+            "INSERT INTO collection_admissions(task_id,session_id,operation,source_id,generation_id,device_id,address_id,role,admitted_at_ns) "
+            "VALUES (?,?,?,?,?,?,?,?,?)",
+            (task_id, session_id, "SWITCH_PORT_INVENTORY", 1, 1, device, address, "PRIMARY", 1),
+        )
+
+    with pytest.raises(ValueError, match="no collection evidence"):
+        site.save_device(
+            "must not change", kind="switch", device_id=device,
+            primary_address="192.0.2.11", backup_address=None,
+        )
+    assert catalog.IntegerCatalog(site).get_device(device).addresses.items[0].address_id == address
+
+
 @pytest.mark.parametrize("evidence", ["dynamic", "tasks", "history", "raw", "detached_archive", "binding", "unknown_schema"])
 def test_address_correction_refuses_collection_or_unknown_evidence_without_touching_original(isolated, evidence):
     site = foundation.initialize_integer_site(isolated, 74)
