@@ -720,6 +720,83 @@ describe('TracksideApBusinessView mounted behavior', () => {
     wrapper.unmount()
   })
 
+  it('filters actual optical and association evidence on the returned page without fabricating global counts or exporting other rows', async () => {
+    const a = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
+    const b = { siteId: '9007199254740994', launchId: 'b'.repeat(32) }
+    platformMocks.hostType = 'electron'
+    platformMocks.runtimeBinding = a
+    setSiteContextMode('v2-product')
+    setActiveSiteContext({ site_id: a.siteId, revision: a.launchId })
+    const base: NativeRow = {
+      fit_ap_id: 10, ac_id: 3, planning_state: 'not_recorded',
+      association_state: 'not_observed', ap_optical_state: 'observed',
+      lldp_observed_at_ns: null, ap_optical_observed_at_ns: '101',
+      site: 'TEST station', device_name: null, switch_vendor: null, interface_name: null,
+      link_status: null, ap_mac: null, ap_name: 'Measured zero AP', switch_rx_power: null,
+      switch_optical_status: null, ap_rx_power: 0, ap_optical_status: null, updated_at: '101',
+    }
+    const ambiguous: NativeRow = { ...base, fit_ap_id: 11, ap_name: 'Ambiguous AP', association_state: 'ambiguous',
+      ap_optical_state: 'ambiguous', ap_rx_power: null, ap_optical_observed_at_ns: null, updated_at: null }
+    const noRx: NativeRow = { ...base, fit_ap_id: 12, ap_name: 'No RX AP', ap_optical_state: 'rx_unavailable', ap_rx_power: null }
+    const unavailable: NativeRow = { ...base, fit_ap_id: 13, ap_name: 'Unavailable AP', association_state: 'unavailable',
+      ap_optical_state: 'unavailable', ap_rx_power: null, ap_optical_observed_at_ns: null, updated_at: null }
+    nativeApi.getTracksideApBusinessPage.mockResolvedValueOnce({
+      site_id: a.siteId, launch_id: a.launchId, items: [base, ambiguous, noRx], next_cursor: 12,
+      facts_status: 'available', verified_zero_switch_observations: 1,
+    }).mockResolvedValueOnce({
+      site_id: a.siteId, launch_id: a.launchId, items: [unavailable], next_cursor: null,
+      facts_status: 'unavailable', verified_zero_switch_observations: null,
+    }).mockResolvedValueOnce({
+      site_id: b.siteId, launch_id: b.launchId, items: [base], next_cursor: null,
+      facts_status: 'available', verified_zero_switch_observations: 0,
+    })
+    nativeApi.getTracksideApInventorySummary.mockResolvedValue({ site_id: a.siteId, launch_id: a.launchId,
+      inventory_count: 4, planned_count: 0, assigned_station_count: 4, linked_ac_count: 4 })
+    nativeApi.listIntegerCatalogOrganizations.mockImplementation(async (siteId: string) => ({
+      site_id: siteId, launch_id: platformMocks.runtimeBinding?.launchId, items: [], has_more: false, next_cursor: null,
+    }))
+    const wrapper = await mountView()
+    const evidence = () => wrapper.get('[data-testid="native-trackside-page-evidence"]').text()
+    expect(evidence()).toContain('本页事实覆盖（其余页未核查）')
+    expect(evidence()).toContain('已观测收光 1')
+    expect(evidence()).toContain('观测无收光值 1')
+    expect(evidence()).toContain('光衰观测歧义 1')
+    expect(wrapper.get('[data-testid="native-trackside-inventory-summary"]').text()).toContain('筛选资源总数4')
+    const filters = wrapper.findAll('select')
+    expect(filters.length).toBe(3)
+    await filters[1].setValue('ambiguous')
+    expect(wrapper.getComponent(NcDataTableStub).props('data')).toEqual([ambiguous])
+    expect(evidence()).toContain('已观测收光 1')
+    await buttons(wrapper, '复制本页筛选结果')[0].trigger('click')
+    await flushPromises()
+    const copied = platformMocks.writeClipboardText.mock.calls[0][0] as string
+    expect(copied).toContain('Ambiguous AP')
+    expect(copied).not.toContain('Measured zero AP')
+    expect(copied).not.toContain('No RX AP')
+    await filters[2].setValue('not_observed')
+    expect(wrapper.getComponent(NcDataTableStub).props('data')).toEqual([])
+    await filters[2].setValue('')
+    await buttons(wrapper, '下一页')[0].trigger('click')
+    await flushPromises()
+    expect(nativeApi.getTracksideApBusinessPage.mock.calls[1][1]).toMatchObject({ after: 12 })
+    expect(wrapper.getComponent(NcDataTableStub).props('data')).toEqual([])
+    expect(evidence()).toContain('光衰事实不可用 1')
+    expect(evidence()).toContain('已观测收光 0')
+    await wrapper.findAll('select')[1].setValue('unavailable')
+    expect(wrapper.getComponent(NcDataTableStub).props('data')).toEqual([unavailable])
+    expect(wrapper.text()).toContain('当前动态事实不可用')
+    markSiteContextSwitching()
+    platformMocks.runtimeBinding = b
+    nativeApi.getTracksideApInventorySummary.mockResolvedValue({ site_id: b.siteId, launch_id: b.launchId,
+      inventory_count: 1, planned_count: 0, assigned_station_count: 1, linked_ac_count: 1 })
+    setActiveSiteContext({ site_id: b.siteId, revision: b.launchId })
+    await flushPromises()
+    expect(wrapper.getComponent(NcDataTableStub).props('data')).toEqual([base])
+    expect(evidence()).toContain('光衰事实不可用 0')
+    expect(api.listTracksideApBusiness).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('opens native AP business detail and re-reads persisted optical and LLDP evidence when returning from the native menus', async () => {
     const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
     const row: NativeRow = {
@@ -759,6 +836,19 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(nativeApi.getIntegerCatalogDevice).toHaveBeenCalledWith(scope.siteId, row.fit_ap_id, expect.objectContaining({ signal: expect.anything() }))
     expect(nativeApi.getFitApOpticalPage.mock.calls[0][0]).toEqual({ ...scope, fitApId: row.fit_ap_id, addressId: address.address_id })
     expect(wrapper.text()).toContain('主管理 · 192.0.2.11')
+    nativeApi.getIntegerCatalogDevice.mockResolvedValueOnce({
+      site_id: scope.siteId, launch_id: scope.launchId,
+      device: { device_id: 3, name: 'Registered AC', kind: 'ac', retired: false, org_id: 1 },
+      controller_id: null, addresses: { items: [
+        { address_id: 41, role: 'PRIMARY', address: '192.0.2.80' },
+        { address_id: 42, role: 'BACKUP', address: '192.0.2.81' },
+      ], has_more: false, next_cursor: null }, ports: { items: [], has_more: false, next_cursor: null },
+    })
+    await buttons(wrapper, '查看所属 AC')[0].trigger('click')
+    await flushPromises()
+    expect(nativeApi.getIntegerCatalogDevice).toHaveBeenLastCalledWith(scope.siteId, '3', expect.objectContaining({ signal: expect.anything() }))
+    expect(wrapper.text()).toContain('当前所属 AC：Registered AC')
+    expect(wrapper.text()).toContain('AC 备用 · 192.0.2.81')
     expect(wrapper.text()).toContain('已验证 LLDP 关联：TEST switch / GE1/0/1')
     expect(wrapper.text()).toContain('单任务采集')
     await buttons(wrapper, '复制本页表格')[0].trigger('click')
@@ -821,6 +911,21 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(wrapper.text()).not.toContain('已验证本次观测为零邻居')
     expect(wrapper.text()).not.toContain('Registered TEST neighbor')
     expect(wrapper.text()).not.toContain(String(row.fit_ap_id))
+    expect(wrapper.text()).not.toContain('当前所属 AC：Registered AC')
+    nativeApi.getFitApOpticalPage.mockResolvedValueOnce({ ...optical, items: [{ ...optical.items[0], ac_id: 4, rx_dbm: -5 }] })
+    await buttons(wrapper, '刷新光衰')[0].trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('AC 关联已变化；无法确认是否存在有效观测')
+    expect(detailTable()).toBeUndefined()
+    const opticalReads = nativeApi.getFitApOpticalPage.mock.calls.length
+    nativeApi.getIntegerCatalogDevice.mockResolvedValueOnce({ site_id: scope.siteId, launch_id: scope.launchId,
+      device: { device_id: row.fit_ap_id, name: row.ap_name, kind: 'fit_ap', retired: false, org_id: 1 },
+      controller_id: 4, addresses: { items: [address], has_more: false, next_cursor: null }, ports: { items: [], has_more: false, next_cursor: null } })
+    window.dispatchEvent(new Event('focus'))
+    await flushPromises()
+    expect(wrapper.text()).toContain('AP 与 AC 关联已变化，请刷新当前业务表')
+    expect(nativeApi.getFitApOpticalPage).toHaveBeenCalledTimes(opticalReads)
+    expect(detailTable()).toBeUndefined()
     nativeApi.getTracksideApBusinessPage.mockRejectedValueOnce(new Error('read failed'))
     window.dispatchEvent(new Event('focus'))
     await flushPromises()
