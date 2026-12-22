@@ -33,7 +33,12 @@ import { t } from '../../i18n/runtime'
 import { useUserSelectedExport } from '../../composables/useUserSelectedExport'
 import { useExternalTerminalLauncher } from '../../composables/useExternalTerminalLauncher'
 import { useDeviceConsoleTab } from '../../composables/useDeviceConsoleTab'
-import { getPlatformAdapter } from '../../platform/runtime'
+import { getPlatformAdapter, getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
+import { activeSiteContext, siteContextMode, siteContextState } from '../../stores/siteContext'
+import { listIntegerCatalogOrganizations } from '../../api/v2IntegerCatalog'
+import { getTracksideApBusinessPage } from '../../api/v2TracksideAp'
+import { TRACKSIDE_AP_COLUMNS, tracksideApDisplayValue } from '../../api/v2TracksideApScope'
+import type { TracksideApBusinessPage as NativeTracksidePage, TracksideApBusinessRow as NativeTracksideRow } from '../../api/v2TracksideApScope'
 import { getActiveSite } from '../../api/siteStorage'
 import type { NcDataTableContextMenuItem } from '../../components/table/NcDataTableContextMenu'
 import {
@@ -194,6 +199,130 @@ const businessColumns: NcTableColumn<TracksideApBusinessRow>[] = [
   { key: 'updated_at', label: t('trackside.snapshot.business_time', '业务更新时间'), valueType: 'datetime' },
   { key: 'actions', label: '操作', valueType: 'actions', cellKind: 'actions', actionLabels: [t('trackside.engineering.association', '工程关联'), t('engineering.context', '工程上下文'), '端口光衰历史', '问题记录', '更新站点', '更新 AP'] },
 ]
+
+// The original mature business route owns both its table layout and the
+// native inventory projection. Product scope is sticky across runtime loss;
+// a failed or switching V2 session must never fall back to legacy requests.
+const nativeProductSeen = ref(Boolean(getRuntimeConfig().integerPersistentReadOnly) || siteContextMode.value === 'v2-product')
+const nativeRuntimeRevision = ref(0)
+const nativeRuntimeAvailable = ref(true)
+const nativeMode = computed(() => nativeProductSeen.value || siteContextMode.value === 'v2-product')
+const nativeScope = computed(() => {
+  nativeRuntimeRevision.value
+  const scope = getRuntimeConfig().integerPersistentReadOnly
+  const context = activeSiteContext.value
+  if (!nativeMode.value || !nativeRuntimeAvailable.value || !scope || siteContextState.value !== 'ready'
+    || !context || context.siteId !== scope.siteId || context.revision !== scope.launchId) return undefined
+  return scope
+})
+const nativeScopeKey = computed(() => nativeScope.value ? `${nativeScope.value.siteId}:${nativeScope.value.launchId}:${nativeRuntimeRevision.value}` : '')
+const nativePage = ref<NativeTracksidePage>()
+const nativeLoading = ref(false)
+const nativeError = ref('')
+const nativeDraft = reactive({ apName: '', station: '' })
+const nativeApplied = ref({ apName: '', station: '' })
+const nativeCursors = ref<(number | string | undefined)[]>([undefined])
+const nativeStationOptions = ref<string[]>([])
+const nativeStationsIncomplete = ref(false)
+let nativeRowsController: AbortController | undefined
+let nativeStationsController: AbortController | undefined
+let removeNativeRuntimeListener: (() => void) | undefined
+let nativeRevision = 0
+const nativeColumns: NcTableColumn<NativeTracksideRow>[] = TRACKSIDE_AP_COLUMNS.map(([key, label]) => {
+  const mature = businessColumns.find((column) => column.key === key)
+  return {
+    key, label: mature?.label || label, valueType: mature?.valueType,
+    fixed: mature?.fixed, stretch: mature?.stretch,
+    displayValue: (row) => {
+      if (key === 'updated_at' && row.updated_at !== null) {
+        const stamp = new Date(Number(BigInt(row.updated_at) / 1000000n))
+        return Number.isNaN(stamp.getTime()) ? '未知' : stamp.toLocaleString()
+      }
+      return tracksideApDisplayValue(row, key)
+    },
+  }
+})
+const nativeRowKey = (row: NativeTracksideRow) => String(row.fit_ap_id)
+function invalidateNative(clearFilters = false): void {
+  nativeRevision += 1
+  nativeRowsController?.abort()
+  nativeStationsController?.abort()
+  nativeRowsController = nativeStationsController = undefined
+  nativePage.value = undefined
+  nativeLoading.value = false
+  nativeError.value = ''
+  nativeCursors.value = [undefined]
+  if (clearFilters) {
+    nativeDraft.apName = nativeDraft.station = ''
+    nativeApplied.value = { apName: '', station: '' }
+    nativeStationOptions.value = []
+    nativeStationsIncomplete.value = false
+  }
+}
+async function loadNativeRows(cursors: (number | string | undefined)[] = [undefined]): Promise<void> {
+  const scope = nativeScope.value
+  const key = nativeScopeKey.value
+  if (!scope || !pageActive.value) return
+  nativeRowsController?.abort()
+  const current = nativeRowsController = new AbortController()
+  nativePage.value = undefined
+  nativeError.value = ''
+  nativeLoading.value = true
+  try {
+    const result = await getTracksideApBusinessPage(scope, {
+      after: cursors[cursors.length - 1], ...nativeApplied.value, signal: current.signal,
+    })
+    if (current.signal.aborted || nativeRowsController !== current || key !== nativeScopeKey.value) return
+    nativePage.value = result
+    nativeCursors.value = cursors
+  } catch {
+    if (!current.signal.aborted && nativeRowsController === current && key === nativeScopeKey.value) {
+      nativeError.value = '轨旁 AP 资料暂不可用，请刷新。'
+    }
+  } finally {
+    if (nativeRowsController === current) {
+      nativeRowsController = undefined
+      nativeLoading.value = false
+    }
+  }
+}
+async function loadNativeStations(): Promise<void> {
+  const scope = nativeScope.value
+  const key = nativeScopeKey.value
+  if (!scope || !pageActive.value) return
+  nativeStationsController?.abort()
+  const current = nativeStationsController = new AbortController()
+  try {
+    const result = await listIntegerCatalogOrganizations(scope.siteId, { signal: current.signal })
+    if (current.signal.aborted || nativeStationsController !== current || key !== nativeScopeKey.value) return
+    if (String(result.site_id) !== scope.siteId || result.launch_id !== scope.launchId) throw new Error('组织范围不匹配')
+    nativeStationOptions.value = [...new Set(result.items.filter((org) => ['station', 'depot', 'parking_yard'].includes(org.kind)).map((org) => org.name))]
+    nativeStationsIncomplete.value = result.has_more
+  } catch {
+    if (!current.signal.aborted && nativeStationsController === current) nativeStationsIncomplete.value = true
+  } finally { if (nativeStationsController === current) nativeStationsController = undefined }
+}
+function queryNative(): void {
+  nativeApplied.value = { apName: (nativeDraft.apName || '').trim(), station: (nativeDraft.station || '').trim() }
+  void loadNativeRows()
+}
+function reloadNativeScope(clearFilters = true): void {
+  invalidateNative(clearFilters)
+  const revision = nativeRevision
+  void nextTick(() => {
+    if (revision !== nativeRevision || !pageMounted || !pageActive.value || !nativeScope.value) return
+    void loadNativeStations()
+    void loadNativeRows()
+  })
+}
+watch(nativeScopeKey, () => { if (nativeMode.value) reloadNativeScope() }, { flush: 'sync' })
+watch(nativeMode, (isNative) => {
+  if (!isNative) return
+  cancelProjectionReads()
+  siteGeneration.value += 1
+  wpsRequestGeneration += 1
+  taskObservationReady = false
+}, { flush: 'sync' })
 
 const excludedColumns: NcTableColumn<TracksideApScopeExcluded>[] = [
   { key: 'device_name', label: '设备名称', valueType: 'name', minWidth: 170 },
@@ -1273,7 +1402,7 @@ function exportTimestamp(now = new Date()): string {
 watch(
   () => tracksideTasks.value.map((item) => `${item.id}:${item.type}:${item.status}`),
   () => {
-    if (!taskObservationReady) return
+    if (nativeMode.value || !taskObservationReady) return
     const newlyCompleted = tracksideTasks.value.filter((item) => (
       businessProjectionTaskTypes.has(item.type)
       && !activeStates.has(item.status)
@@ -1327,11 +1456,13 @@ function showUnconfirmedTracksideSite(): void {
 }
 
 function handleBeforeSiteSwitch(): void {
+  if (nativeMode.value) { invalidateNative(true); return }
   siteSwitchPending = true
   resetTracksideSite()
 }
 
 function handleOpticalThresholdChanged(): void {
+  if (nativeMode.value) return
   if (pageActive.value) void refreshBusinessProjection({ forceNewRevision: true })
   else markPageDirty('光衰告警阈值已更新')
 }
@@ -1347,10 +1478,12 @@ function resumeTracksideSite(committedSite = ''): void {
 }
 
 function handleSiteContextChanged(event: Event): void {
+  if (nativeMode.value) return
   resumeTracksideSite((event as CustomEvent<SiteContextChangedDetail | undefined>).detail?.siteId || '')
 }
 
 function handleSiteSwitchMetadata(event: Event): void {
+  if (nativeMode.value) return
   if ((event as CustomEvent<SiteSwitchMetadataDetail>).detail?.state !== 'rollback' || !siteSwitchPending) return
   // The proposed target was never authoritative. Reload whichever site the
   // Backend reports after rollback, even if this KeepAlive component survived.
@@ -1360,6 +1493,10 @@ function handleSiteSwitchMetadata(event: Event): void {
 onActivated(() => {
   pageActive.value = true
   if (!pageMounted) return
+  if (nativeMode.value) {
+    if (!nativePage.value && !nativeRowsController) reloadNativeScope(false)
+    return
+  }
   void restoreTableScroll()
   if (initialLoading.value) return
   if (!page.value) {
@@ -1373,6 +1510,7 @@ onActivated(() => {
 
 onDeactivated(() => {
   pageActive.value = false
+  if (nativeMode.value) { invalidateNative(); return }
   if (rowsController || onlineStatusController) markPageDirty('轨旁 AP 查询已取消')
   cancelProjectionReads()
   saveTableScroll()
@@ -1393,6 +1531,12 @@ function observeCurrentTasks(generation: number): void {
 
 onMounted(() => {
   pageMounted = true
+  removeNativeRuntimeListener = onPlatformRuntimeStatusChanged((status) => {
+    if (getRuntimeConfig().integerPersistentReadOnly || siteContextMode.value === 'v2-product') nativeProductSeen.value = true
+    nativeRuntimeAvailable.value = status.state === 'ready'
+    nativeRuntimeRevision.value += 1
+  })
+  if (nativeMode.value) { reloadNativeScope(); return }
   window.addEventListener(BEFORE_SITE_SWITCH_EVENT, handleBeforeSiteSwitch)
   window.addEventListener(SITE_CONTEXT_CHANGED_EVENT, handleSiteContextChanged)
   window.addEventListener(SITE_SWITCH_METADATA_EVENT, handleSiteSwitchMetadata)
@@ -1406,6 +1550,8 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  removeNativeRuntimeListener?.()
+  invalidateNative()
   window.removeEventListener(BEFORE_SITE_SWITCH_EVENT, handleBeforeSiteSwitch)
   window.removeEventListener(SITE_CONTEXT_CHANGED_EVENT, handleSiteContextChanged)
   window.removeEventListener(SITE_SWITCH_METADATA_EVENT, handleSiteSwitchMetadata)
@@ -1418,7 +1564,49 @@ onBeforeUnmount(() => {
 </script>
 
 <template>
-  <section class="trackside-page">
+  <section v-if="nativeMode" class="trackside-page" data-testid="native-trackside-workspace">
+    <header class="page-heading">
+      <h1>轨旁 AP 业务</h1>
+      <div class="actions">
+        <el-button :loading="nativeLoading" :disabled="!nativeScope" @click="loadNativeRows(nativeCursors)">刷新</el-button>
+        <el-button type="primary" disabled title="轨旁 AP 光衰批量更新尚未接管">更新全部光衰</el-button>
+      </div>
+    </header>
+    <section class="scope-summary">
+      <span>包含已登记 FIT-AP 及已验证事实，不要求区间规划。</span>
+      <span>独立批准的 Excel 导出使用文件菜单；光衰更新、工程编辑、在线统计、WPS 同步尚未接管。</span>
+    </section>
+    <el-alert v-if="!nativeScope" title="当前局点尚未就绪，暂不能查询轨旁 AP。" type="warning" :closable="false" show-icon />
+    <el-alert v-else-if="nativeError" :title="nativeError" type="error" :closable="false" show-icon />
+    <el-alert v-if="nativePage?.facts_status === 'unavailable'" title="当前动态事实不可用，仅显示基础资料；未知值不代表设备离线或光衰正常。" type="warning" :closable="false" show-icon />
+    <section v-else-if="nativePage" class="diagnostic-summary">
+      <strong class="diagnostic-title">关联诊断</strong>
+      <span>已验证零邻居的交换机地址观测 {{ nativePage.verified_zero_switch_observations }} 条，不是 AP 离线数量。</span>
+    </section>
+    <div class="content-card">
+      <div class="toolbar">
+        <el-input v-model="nativeDraft.apName" maxlength="200" clearable placeholder="AP 名称（全局）" :disabled="!nativeScope" @keyup.enter="queryNative" />
+        <el-select v-model="nativeDraft.station" filterable allow-create clearable default-first-option class="station-select" placeholder="全部站点" :disabled="!nativeScope">
+          <el-option v-for="name in nativeStationOptions" :key="name" :label="name" :value="name" />
+        </el-select>
+        <el-button type="primary" :loading="nativeLoading" :disabled="!nativeScope" @click="queryNative">查询</el-button>
+        <span v-if="nativeStationsIncomplete" class="work-scope-filter-hint">可输入其他站点的完整名称。</span>
+        <span class="work-scope-filter-hint">交换机、接口、MAC 全局检索及异常筛选尚未接管。</span>
+      </div>
+      <div class="business-table-host">
+        <NcDataTable v-loading="nativeLoading" :key="nativeScopeKey" table-id="trackside-ap-business" route-key="/rail-transit/trackside-ap-business"
+          :data="nativePage?.items || []" :columns="nativeColumns" :row-key="nativeRowKey" class="business-table" height="100%" :empty-text="nativeLoading ? '正在查询…' : '当前范围暂无 AP 资源'" />
+      </div>
+      <div class="pagination">
+        <span>第 {{ nativeCursors.length }} 页 · 当前 {{ nativePage?.items.length ?? '—' }} 条</span>
+        <div class="actions">
+          <el-button :disabled="nativeLoading || !nativeScope || nativeCursors.length <= 1" @click="loadNativeRows(nativeCursors.slice(0, -1))">上一页</el-button>
+          <el-button :disabled="nativeLoading || !nativeScope || nativePage?.next_cursor == null" @click="nativePage?.next_cursor != null && loadNativeRows([...nativeCursors, nativePage.next_cursor])">下一页</el-button>
+        </div>
+      </div>
+    </div>
+  </section>
+  <section v-else class="trackside-page">
     <TracksideApEngineeringEditor v-if="typeof route?.query.engineering_ap === 'string'" :key="route.query.engineering_ap" :ap-id="route.query.engineering_ap" @saved="refreshBusinessProjection({ forceNewRevision: true })" />
     <header class="page-heading">
       <h1>轨旁 AP 业务</h1>

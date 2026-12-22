@@ -12,7 +12,9 @@ import { setAppLocale } from '../../i18n/runtime'
 import { resetUserSelectedExportForTests } from '../../composables/useUserSelectedExport'
 import { useTaskStore } from '../../stores/tasks'
 import { BEFORE_SITE_SWITCH_EVENT, SITE_CONTEXT_CHANGED_EVENT, coordinateSiteSwitch, notifyBeforeSiteSwitch } from '../../workspace/site-switch'
-import { clearSiteContext } from '../../stores/siteContext'
+import { clearSiteContext, markSiteContextSwitching, setActiveSiteContext, setSiteContextMode } from '../../stores/siteContext'
+import type { TracksideApBusinessPage as NativePage, TracksideApBusinessRow as NativeRow } from '../../api/v2TracksideApScope'
+import { TRACKSIDE_AP_COLUMNS } from '../../api/v2TracksideApScope'
 import type {
   TracksideApBusinessPage,
   TracksideApBusinessRow,
@@ -41,6 +43,7 @@ const api = vi.hoisted(() => ({
   updateTracksideWpsTarget: vi.fn(),
   tracksideApBusinessDownloadRequest: vi.fn(),
 }))
+const nativeApi = vi.hoisted(() => ({ getTracksideApBusinessPage: vi.fn(), listIntegerCatalogOrganizations: vi.fn() }))
 const taskApi = vi.hoisted(() => ({
   acknowledgeAllTaskAlerts: vi.fn(),
   acknowledgeTask: vi.fn(),
@@ -58,6 +61,7 @@ const platformMocks = vi.hoisted(() => ({
   openExternalUrl: vi.fn(),
   writeClipboardText: vi.fn(),
   hostType: 'browser' as 'browser' | 'electron',
+  runtimeBinding: undefined as { siteId: string; launchId: string } | undefined,
 }))
 const confirmMocks = vi.hoisted(() => ({
   confirm: vi.fn(async () => true),
@@ -80,10 +84,17 @@ const consoleMocks = vi.hoisted(() => ({
 }))
 
 vi.mock('../../api/tracksideApBusiness', () => api)
+vi.mock('../../api/v2TracksideAp', () => ({ getTracksideApBusinessPage: nativeApi.getTracksideApBusinessPage }))
+vi.mock('../../api/v2IntegerCatalog', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../api/v2IntegerCatalog')>(),
+  listIntegerCatalogOrganizations: nativeApi.listIntegerCatalogOrganizations,
+}))
 vi.mock('../../api/tasks', () => taskApi)
 vi.mock('../../api/siteStorage', () => siteApi)
 vi.mock('../../platform/runtime', () => ({
   downloadBackendResource: platformMocks.downloadBackendResource,
+  getRuntimeConfig: () => ({ hostType: platformMocks.hostType, integerPersistentReadOnly: platformMocks.runtimeBinding }),
+  onPlatformRuntimeStatusChanged: () => () => undefined,
   getPlatformAdapter: () => ({
     hostType: platformMocks.hostType,
     chooseSavePath: platformMocks.chooseSavePath,
@@ -590,6 +601,11 @@ describe('TracksideApBusinessView mounted behavior', () => {
       path: 'D:\\operator\\宁波地铁12号线_轨旁AP业务_20260721_234501.xlsx',
     })
     platformMocks.hostType = 'browser'
+    platformMocks.runtimeBinding = undefined
+    nativeApi.getTracksideApBusinessPage.mockReset()
+    nativeApi.listIntegerCatalogOrganizations.mockReset()
+    setSiteContextMode('legacy')
+    clearSiteContext()
     siteApi.getActiveSite.mockReset()
     siteApi.getActiveSite.mockResolvedValue({ site_id: 'demo', display_name: '宁波地铁12号线' })
     terminalMocks.preflightDeviceTerminalTargets.mockReset()
@@ -614,10 +630,75 @@ describe('TracksideApBusinessView mounted behavior', () => {
   })
 
   afterEach(() => {
+    setSiteContextMode('legacy')
+    clearSiteContext()
     resetRendererFeaturesForTest()
     setAppLocale('zh_CN')
     vi.mocked(ElMessageBox.confirm).mockRestore()
     vi.useRealTimers()
+  })
+
+  it('runs the original mature workspace on scoped integer inventory, real global filters and no legacy calls', async () => {
+    const a = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
+    const b = { siteId: '9007199254740994', launchId: 'b'.repeat(32) }
+    platformMocks.hostType = 'electron'
+    platformMocks.runtimeBinding = a
+    setSiteContextMode('v2-product')
+    setActiveSiteContext({ site_id: a.siteId, revision: a.launchId })
+    const row: NativeRow = {
+      fit_ap_id: '9007199254740995', ac_id: null, planning_state: 'not_recorded',
+      association_state: 'not_observed', ap_optical_state: 'observed',
+      lldp_observed_at_ns: null, ap_optical_observed_at_ns: '101',
+      site: 'TEST station', device_name: null, switch_vendor: null, interface_name: null,
+      link_status: null, ap_mac: null, ap_name: 'TEST unplanned AP', switch_rx_power: null,
+      switch_optical_status: null, ap_rx_power: 0, ap_optical_status: null, updated_at: '101',
+    }
+    const first: NativePage = {
+      site_id: a.siteId, launch_id: a.launchId, items: [row], next_cursor: row.fit_ap_id,
+      facts_status: 'available', verified_zero_switch_observations: 1,
+    }
+    let completeLate!: (page: NativePage) => void
+    nativeApi.getTracksideApBusinessPage.mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(first)
+      .mockReturnValueOnce(new Promise<NativePage>((resolve) => { completeLate = resolve }))
+      .mockResolvedValueOnce({ ...first, site_id: b.siteId, launch_id: b.launchId, items: [], next_cursor: null })
+    nativeApi.listIntegerCatalogOrganizations.mockImplementation(async (siteId: string) => ({
+      site_id: siteId, launch_id: platformMocks.runtimeBinding?.launchId,
+      items: [{ org_id: 1, name: 'TEST station', kind: 'station' }], has_more: false, next_cursor: null,
+    }))
+    const wrapper = await mountView()
+    expect(wrapper.find('[data-testid="native-trackside-workspace"]').exists()).toBe(true)
+    const table = wrapper.getComponent(NcDataTableStub)
+    const columns = table.props('columns') as Array<{ key: string; displayValue: (value: NativeRow) => string }>
+    expect(columns.map((column) => column.key)).toEqual(TRACKSIDE_AP_COLUMNS.map(([key]) => key))
+    expect(table.props('data')).toEqual([row])
+    expect(columns.find((column) => column.key === 'ap_rx_power')?.displayValue(row)).toBe('0')
+    expect(columns.find((column) => column.key === 'switch_rx_power')?.displayValue(row)).toBe('未知')
+    expect(wrapper.text()).toContain('不要求区间规划')
+    expect(wrapper.text()).toContain('不是 AP 离线数量')
+    expect(wrapper.text()).not.toContain(String(row.fit_ap_id))
+    await wrapper.get('input[placeholder="AP 名称（全局）"]').setValue('unplanned')
+    await wrapper.get('select').setValue('TEST station')
+    await buttons(wrapper, '查询')[0].trigger('click')
+    await flushPromises()
+    expect(nativeApi.getTracksideApBusinessPage.mock.calls[1][1]).toMatchObject({ apName: 'unplanned', station: 'TEST station' })
+    await buttons(wrapper, '下一页')[0].trigger('click')
+    const late = nativeApi.getTracksideApBusinessPage.mock.calls[2][1]
+    expect(late.after).toBe(row.fit_ap_id)
+    markSiteContextSwitching()
+    expect(late.signal.aborted).toBe(true)
+    platformMocks.runtimeBinding = b
+    setActiveSiteContext({ site_id: b.siteId, revision: b.launchId })
+    completeLate(first)
+    await flushPromises()
+    expect(wrapper.getComponent(NcDataTableStub).props('data')).toEqual([])
+    expect(nativeApi.getTracksideApBusinessPage.mock.calls[3][0]).toEqual(b)
+    expect(nativeApi.getTracksideApBusinessPage.mock.calls[3][1]).toMatchObject({ apName: '', station: '' })
+    expect(api.listTracksideApBusiness).not.toHaveBeenCalled()
+    expect(api.getTracksideApConcurrency).not.toHaveBeenCalled()
+    expect(siteApi.getActiveSite).not.toHaveBeenCalled()
+    expect(taskApi.listTasks).not.toHaveBeenCalled()
+    wrapper.unmount()
   })
 
   it('renders the business table without the removed task card', async () => {
