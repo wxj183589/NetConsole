@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
   getInventoryDetail: vi.fn(),
   getNativeOptical: vi.fn(),
   getNativeSwitchAssociation: vi.fn(),
+  getNativeLldpPage: vi.fn(),
   listNativeOrgs: vi.fn(),
   nativeClipboard: vi.fn(),
   legacyControllerList: vi.fn(),
@@ -41,6 +42,7 @@ vi.mock('../../platform/runtime', () => ({
 vi.mock('../../api/v2IntegerCatalog', async (importOriginal) => ({ ...await importOriginal<typeof import('../../api/v2IntegerCatalog')>(), listIntegerCatalogOrganizations: mocks.listNativeOrgs }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: mocks.getNativeOptical }))
 vi.mock('../../api/v2TracksideAp', () => ({ getTracksideApBusinessPage: mocks.getNativeSwitchAssociation }))
+vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: mocks.getNativeLldpPage }))
 vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: mocks.listInventory, getIntegerInventoryDetail: mocks.getInventoryDetail }))
 vi.mock('../../api/acManagement', async importOriginal => ({ ...await importOriginal<typeof import('../../api/acManagement')>(), listAcControllers: mocks.legacyControllerList, getAcDeployments: mocks.legacyDeployments }))
 vi.mock('../../api/acWebParity', () => ({
@@ -651,12 +653,12 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     // keyset predecessor; same-name neighbors cannot become this AP.
     const association = {
       fit_ap_id: ap.device_id, ac_id: ac.device_id, switch_device_id: 99, switch_address_id: 100,
-      planning_state: 'segment_recorded', association_state: 'reported_ip_match', ap_optical_state: 'not_observed',
-      lldp_observed_at_ns: '1766400000000000000', ap_optical_observed_at_ns: null,
+      planning_state: 'segment_recorded', association_state: 'reported_ip_match', ap_optical_state: 'observed',
+      lldp_observed_at_ns: '1766400000000000000', ap_optical_observed_at_ns: '1766400000001000000',
       site: 'Same station', device_name: 'TEST SWITCH', switch_vendor: null,
       interface_name: 'GE1/0/23', link_status: null, ap_mac: 'aa:bb:cc:dd:ee:ff', ap_name: ap.name,
-      switch_rx_power: null, switch_optical_status: null, ap_rx_power: null, ap_optical_status: null,
-      updated_at: '1766400000000000000',
+      switch_rx_power: null, switch_optical_status: null, ap_rx_power: 0, ap_optical_status: null,
+      updated_at: '1766400000001000000',
     }
     const associationPage = { ...wired, items: [association], next_cursor: null, facts_status: 'available', verified_zero_switch_observations: 0 }
     mocks.getNativeSwitchAssociation.mockReset().mockResolvedValueOnce(associationPage)
@@ -669,6 +671,86 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     expect(associationPanel().text()).toContain('aa:bb:cc:dd:ee:ff')
     expect(associationPanel().text()).toContain('LLDP 观测时间')
     expect(associationPanel().text()).toContain('非在线状态')
+    expect(associationPanel().text()).toContain('AP 已保存收光观测：0 dBm')
+    expect(associationPanel().text()).toContain('业务汇总，未指定主备地址')
+
+    const proofButton = () => findButton('核对该 AP 的 LLDP 邻居')
+    const proofPanel = () => wrapper.find('[data-testid="native-neighbor-proof"]')
+    const neighbor = { local_interface: 'GE1/0/23', neighbor_interface: 'GE1/0/2',
+      neighbor_mac: 'aa:bb:cc:dd:ee:ff', neighbor_ip: '192.0.2.3', neighbor_sysname: 'TEST reported AP' }
+    const mapped = { state: 'MAPPED', device_id: ap.device_id, address_id: 2, role: 'BACKUP' }
+    const unmapped = { state: 'UNMAPPED', device_id: null, address_id: null, role: null }
+    const digest = 'c'.repeat(64)
+    const pageBase = { ...wired, device_id: 99, address_id: 100, status: 'observed',
+      observed_at_ns: association.lldp_observed_at_ns, association_basis: 'CURRENT_STATIC_MANAGEMENT_ADDRESS' }
+    const unrelated = Array.from({ length: 40 }, (_, index) => ({
+      local_interface: 'GE1/0/' + (index + 40), neighbor_ip: '192.0.2.99',
+      neighbor_sysname: 'Do not show unrelated neighbor ' + index,
+    }))
+    const first = { ...pageBase, items: unrelated, neighbor_associations: unrelated.map(() => unmapped), next_cursor: digest + ':40' }
+    const second = { ...pageBase, items: [neighbor], neighbor_associations: [mapped], next_cursor: null }
+    mocks.getNativeLldpPage.mockReset().mockResolvedValueOnce(first).mockResolvedValueOnce(second)
+    mocks.getNativeSwitchAssociation.mockResolvedValueOnce(associationPage)
+    await proofButton().trigger('click')
+    await flushPromises()
+    expect(mocks.getNativeLldpPage).toHaveBeenNthCalledWith(1, { ...scope, deviceId: '99', addressId: '100' },
+      expect.objectContaining({ cursor: undefined, signal: expect.anything() }))
+    expect(mocks.getNativeLldpPage).toHaveBeenNthCalledWith(2, { ...scope, deviceId: '99', addressId: '100' },
+      expect.objectContaining({ cursor: digest + ':40' }))
+    expect(mocks.getInventoryDetail).toHaveBeenLastCalledWith(scope.siteId, ap.device_id,
+      expect.objectContaining({ afterAddressId: '1' }))
+    expect(proofPanel().text()).toContain('已确认唯一登记邻居 · 备用')
+    expect(proofPanel().text()).toContain('邻居报告 IP：192.0.2.3 · 邻居接口：GE1/0/2')
+    expect(proofPanel().text()).toContain('TEST reported AP')
+    expect(wrapper.text()).not.toContain('Do not show unrelated neighbor')
+
+    // Observations changing across pages are never combined.
+    mocks.getNativeLldpPage.mockResolvedValueOnce(first).mockResolvedValueOnce({ ...second, observed_at_ns: '1766400000001000000' })
+    await proofButton().trigger('click')
+    await flushPromises()
+    expect(proofPanel().exists()).toBe(false)
+    expect(wrapper.text()).toContain('当前 LLDP 快照或登记关联已变化')
+
+    // More than one exact matching neighbor is ambiguous; no preferred row.
+    mocks.getNativeLldpPage.mockResolvedValueOnce({ ...second, items: [neighbor, neighbor], neighbor_associations: [mapped, mapped] })
+    await proofButton().trigger('click')
+    await flushPromises()
+    expect(proofPanel().exists()).toBe(false)
+    expect(wrapper.text()).toContain('邻居记录不唯一')
+
+    // A complete read with no unique match cannot establish no neighbor.
+    mocks.getNativeLldpPage.mockResolvedValueOnce({ ...second, items: [neighbor], neighbor_associations: [unmapped] })
+    await proofButton().trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('未确认唯一对应当前登记 AP 地址的邻居')
+    expect(proofPanel().exists()).toBe(false)
+
+    // Reaching the explicit bounded page cap also cannot establish absence.
+    mocks.getNativeLldpPage.mockImplementation(async (_scope, options) => {
+      const start = options.cursor ? Number(String(options.cursor).split(':')[1]) : 0
+      return { ...first, next_cursor: digest + ':' + String(start + 40) }
+    })
+    const beforeLimitCalls = mocks.getNativeLldpPage.mock.calls.length
+    await proofButton().trigger('click')
+    await flushPromises()
+    expect(mocks.getNativeLldpPage.mock.calls.length - beforeLimitCalls).toBe(25)
+    expect(wrapper.text()).toContain('快照核对上限（1000 条），剩余未覆盖')
+    expect(proofPanel().exists()).toBe(false)
+
+    // Explicit cancellation keeps the saved association but no inferred proof.
+    let resolveProof!: (response: unknown) => void
+    mocks.getNativeLldpPage.mockImplementationOnce(() => new Promise(resolve => { resolveProof = resolve }))
+    await proofButton().trigger('click')
+    await flushPromises()
+    const proofSignal = mocks.getNativeLldpPage.mock.lastCall?.[1].signal as AbortSignal
+    await findButton('取消 LLDP 核对').trigger('click')
+    await flushPromises()
+    expect(proofSignal.aborted).toBe(true)
+    resolveProof(second)
+    await flushPromises()
+    expect(wrapper.text()).toContain('读取已取消；剩余快照未核对')
+    expect(associationPanel().text()).toContain('TEST SWITCH')
+    expect(proofPanel().exists()).toBe(false)
 
     // A same-name row for a different AP is not a match.
     mocks.getNativeSwitchAssociation.mockResolvedValueOnce({ ...associationPage, items: [{ ...association, fit_ap_id: nextAp.device_id }] })
@@ -684,12 +766,14 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     expect(wrapper.text()).toContain('已保存交换机关联无法核对')
 
     const unproven = { ...association, switch_device_id: null, switch_address_id: null, device_name: null,
-      interface_name: null, lldp_observed_at_ns: null, ap_mac: null, updated_at: null }
+      interface_name: null, lldp_observed_at_ns: null, ap_mac: null,
+      ap_optical_state: 'not_observed', ap_rx_power: null, ap_optical_observed_at_ns: null, updated_at: null }
     for (const [state, text] of [
       ['ambiguous', '关联存在歧义'], ['not_observed', '尚无已验证的当前 LLDP 关联'], ['unavailable', 'LLDP 事实不可用'],
     ]) {
       mocks.getNativeSwitchAssociation.mockResolvedValueOnce({
-        ...associationPage, items: [{ ...unproven, association_state: state }],
+        ...associationPage, items: [{ ...unproven, association_state: state,
+          ap_optical_state: state === 'unavailable' ? 'unavailable' : 'not_observed' }],
         facts_status: state === 'unavailable' ? 'unavailable' : 'available',
         verified_zero_switch_observations: state === 'unavailable' ? null : 0,
       })

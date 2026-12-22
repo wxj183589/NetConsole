@@ -24,6 +24,8 @@ import { getFitApOpticalPage } from '../../api/v2FitApOptical'
 import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
 import { getTracksideApBusinessPage } from '../../api/v2TracksideAp'
 import type { TracksideApBusinessRow } from '../../api/v2TracksideApScope'
+import { getSwitchLldpPage } from '../../api/v2SwitchLldp'
+import type { SwitchLldpPage } from '../../api/v2SwitchLldpScope'
 import { listIntegerInventory, getIntegerInventoryDetail } from '../../api/v2DeviceInventory'
 import type { InventoryDevice, InventoryDetail, InventoryPage } from '../../api/v2DeviceInventory'
 import { validIntegerId, listIntegerCatalogOrganizations } from '../../api/v2IntegerCatalog'
@@ -193,6 +195,11 @@ const nativeSwitchAssociation = ref<TracksideApBusinessRow>()
 const nativeSwitchAssociationBusy = ref(false)
 const nativeSwitchAssociationError = ref('')
 let nativeSwitchAssociationRequest: AbortController | undefined
+type NativeNeighborProof = SwitchLldpPage['items'][number] & { role: 'PRIMARY' | 'BACKUP'; addressId: IntegerWireId }
+const nativeNeighborProof = ref<NativeNeighborProof>()
+const nativeNeighborProofBusy = ref(false)
+const nativeNeighborProofError = ref('')
+let nativeNeighborProofRequest: AbortController | undefined
 const nativeApVisible = ref(false)
 const nativeAcVisible = ref(false)
 const nativeControllerQuery = ref('')
@@ -387,7 +394,126 @@ const nativeOpticalColumns: NcTableColumn<FitApOpticalPage['items'][number]>[] =
   acColumn('observed_at_ns', '观测时间', 'datetime', { displayValue: row => nativeObservationTime(row.observed_at_ns) }),
 ]
 const nativeOpticalRowKey = (row: FitApOpticalPage['items'][number]) => row.interface
+function resetNativeNeighborProof(): void {
+  nativeNeighborProofRequest?.abort()
+  nativeNeighborProofRequest = undefined
+  nativeNeighborProof.value = undefined
+  nativeNeighborProofBusy.value = false
+  nativeNeighborProofError.value = ''
+}
+
+function cancelNativeNeighborProof(): void {
+  resetNativeNeighborProof()
+  nativeNeighborProofError.value = '读取已取消；剩余快照未核对，不表示无邻居。'
+}
+
+async function readNativeNeighborProof(): Promise<void> {
+  const scope = nativeScope.value
+  const summary = nativeSwitchAssociation.value
+  const detail = nativeApDetail.value
+  const controller = nativeController.value
+  if (!scope || !summary || !detail || !controller || controller.retired || detail.device.retired
+    || !nativeApVisible.value || summary.association_state !== 'reported_ip_match'
+    || summary.switch_device_id == null || summary.switch_address_id == null || !summary.lldp_observed_at_ns
+    || summary.ac_id === null || nativeId(summary.ac_id) !== nativeId(controller.device_id)
+    || nativeId(summary.fit_ap_id) !== nativeId(detail.device.device_id)) return
+  resetNativeNeighborProof()
+  const current = nativeNeighborProofRequest = new AbortController()
+  const key = nativeKey.value
+  const apId = nativeId(detail.device.device_id)
+  const acId = nativeId(controller.device_id)
+  const switchId = nativeId(summary.switch_device_id)
+  const switchAddressId = nativeId(summary.switch_address_id)
+  nativeNeighborProofBusy.value = true
+  let failure = '当前 LLDP 快照或登记关联已变化，请重新读取关联，不表示设备无邻居。'
+  try {
+    let cursor: string | undefined
+    let match: NativeNeighborProof | undefined
+    for (let pageIndex = 0; pageIndex < 25; pageIndex++) {
+      const page = await getSwitchLldpPage({ ...scope, deviceId: switchId, addressId: switchAddressId }, {
+        cursor, signal: current.signal,
+      })
+      if (current !== nativeNeighborProofRequest || current.signal.aborted || key !== nativeKey.value) return
+      if (String(page.site_id) !== scope.siteId || page.launch_id !== scope.launchId
+        || nativeId(page.device_id) !== switchId || nativeId(page.address_id) !== switchAddressId
+        || page.status !== 'observed' || page.observed_at_ns !== summary.lldp_observed_at_ns
+        || page.association_basis !== 'CURRENT_STATIC_MANAGEMENT_ADDRESS'
+        || !page.neighbor_associations || page.neighbor_associations.length !== page.items.length) throw new Error('快照或关联已变化')
+      for (const [index, neighbor] of page.items.entries()) {
+        const association = page.neighbor_associations[index]
+        if (association?.state !== 'MAPPED' || nativeId(association.device_id) !== apId
+          || neighbor.local_interface !== summary.interface_name || !neighbor.neighbor_ip
+          || (summary.ap_mac !== null && neighbor.neighbor_mac?.toLowerCase() !== summary.ap_mac.toLowerCase())) continue
+        if (match) {
+          failure = '该快照内对应当前 AP 的邻居记录不唯一，不能选择一条作为证明。'
+          throw new Error('邻居证据不唯一')
+        }
+        match = { ...neighbor, role: association.role, addressId: association.address_id }
+      }
+      if (page.next_cursor === null) break
+      if (pageIndex === 24) {
+        failure = '已达本次快照核对上限（1000 条），剩余未覆盖，不能判断是否存在唯一匹配邻居。'
+        throw new Error('快照核对不完整')
+      }
+      // Native cursor is bound to the exact persisted snapshot digest and
+      // monotonically increasing 40-row offset, never an unbounded walk.
+      const next = /^([a-f0-9]{64}):([1-9][0-9]{0,2})$/.exec(page.next_cursor)
+      if (!next || page.items.length !== 40 || Number(next[2]) !== (pageIndex + 1) * 40
+        || (cursor !== undefined && cursor.split(':')[0] !== next[1])) throw new Error('快照游标无效')
+      cursor = page.next_cursor
+    }
+    if (!match) {
+      failure = '已核对该快照，但未确认唯一对应当前登记 AP 地址的邻居；不表示设备无邻居或离线。'
+      throw new Error('无唯一确认')
+    }
+    // Reopen the exact mapped address, not all AP addresses. The independent
+    // native projection determines identity; compare the currently registered
+    // literal and role before showing the reported neighbor.
+    const addressId = nativeId(match.addressId)
+    const predecessor = BigInt(addressId) - 1n
+    const actual = await getIntegerInventoryDetail(scope.siteId, apId, {
+      afterAddressId: predecessor > 0n ? String(predecessor) : undefined, signal: current.signal,
+    })
+    if (current !== nativeNeighborProofRequest || current.signal.aborted || key !== nativeKey.value) return
+    const address = actual.addresses.items.find(item => nativeId(item.address_id) === addressId)
+    let sameAddress = address?.address === match.neighbor_ip
+    if (!sameAddress && address?.address.includes(':') && match.neighbor_ip?.includes(':')
+      && !address.address.includes('%') && !match.neighbor_ip.includes('%')) {
+      try { sameAddress = new URL(`http://[${address.address}]/`).hostname === new URL(`http://[${match.neighbor_ip}]/`).hostname } catch { /* reject malformed literal */ }
+    }
+    if (String(actual.site_id) !== scope.siteId || actual.launch_id !== scope.launchId
+      || nativeId(actual.device.device_id) !== apId || actual.device.kind !== 'fit_ap' || actual.device.retired
+      || actual.controller_id === null || nativeId(actual.controller_id) !== acId || !address
+      || address.role !== match.role || !sameAddress) throw new Error('当前 AP 地址已变化')
+    // Recheck the original business association after completing the pages.
+    // A newer observation or differently matched address must not be
+    // combined with an earlier saved summary.
+    const apPredecessor = BigInt(apId) - 1n
+    const checked = await getTracksideApBusinessPage(scope, {
+      after: apPredecessor > 0n ? String(apPredecessor) : undefined, signal: current.signal,
+    })
+    if (current !== nativeNeighborProofRequest || current.signal.aborted || key !== nativeKey.value) return
+    const row = checked.items[0]
+    if (String(checked.site_id) !== scope.siteId || checked.launch_id !== scope.launchId
+      || !row || nativeId(row.fit_ap_id) !== apId || row.ac_id === null || nativeId(row.ac_id) !== acId
+      || row.association_state !== 'reported_ip_match' || row.switch_device_id == null || row.switch_address_id == null
+      || nativeId(row.switch_device_id) !== switchId || nativeId(row.switch_address_id) !== switchAddressId
+      || row.interface_name !== summary.interface_name || row.ap_mac !== summary.ap_mac
+      || row.lldp_observed_at_ns !== summary.lldp_observed_at_ns || nativeSwitchAssociation.value !== summary) {
+      throw new Error('业务关联已变化')
+    }
+    nativeNeighborProof.value = match
+  } catch {
+    if (current === nativeNeighborProofRequest && !current.signal.aborted && key === nativeKey.value) {
+      nativeNeighborProofError.value = failure
+    }
+  } finally {
+    if (current === nativeNeighborProofRequest) { nativeNeighborProofRequest = undefined; nativeNeighborProofBusy.value = false }
+  }
+}
+
 function resetNativeSwitchAssociation(): void {
+  resetNativeNeighborProof()
   nativeSwitchAssociationRequest?.abort()
   nativeSwitchAssociationRequest = undefined
   nativeSwitchAssociation.value = undefined
@@ -1239,10 +1365,31 @@ function formatBytes(value: number): string {
               <p>交换机：{{ nativeSwitchAssociation.device_name }} · 端口：{{ nativeSwitchAssociation.interface_name }}</p>
               <p>邻居报告 MAC：{{ nativeSwitchAssociation.ap_mac || '未报告' }}</p>
               <p>LLDP 观测时间：{{ nativeSwitchAssociation.lldp_observed_at_ns ? nativeObservationTime(nativeSwitchAssociation.lldp_observed_at_ns) : '未知' }}</p>
+              <el-button v-if="nativeSwitchAssociation.switch_device_id != null && nativeSwitchAssociation.switch_address_id != null"
+                link type="primary" :disabled="nativeNeighborProofBusy" @click="readNativeNeighborProof">核对该 AP 的 LLDP 邻居</el-button>
+              <p v-else>未确认唯一交换机观测地址，不能核对此 LLDP 快照。</p>
+              <template v-if="nativeNeighborProofBusy">
+                <p>正在核对同一已保存快照内的 AP 邻居…</p>
+                <el-button link @click="cancelNativeNeighborProof">取消 LLDP 核对</el-button>
+              </template>
+              <el-alert v-if="nativeNeighborProofError" :title="nativeNeighborProofError" type="warning" :closable="false" />
+              <div v-if="nativeNeighborProof" data-testid="native-neighbor-proof">
+                <p>已确认唯一登记邻居 · {{ nativeNeighborProof.role === 'PRIMARY' ? '主管理' : '备用' }}</p>
+                <p>邻居报告 IP：{{ nativeNeighborProof.neighbor_ip }} · 邻居接口：{{ nativeNeighborProof.neighbor_interface || '未报告' }}</p>
+                <p>邻居报告名称：{{ nativeNeighborProof.neighbor_sysname || '未报告' }}</p>
+              </div>
             </template>
             <p v-else-if="nativeSwitchAssociation.association_state === 'ambiguous'">关联存在歧义，不显示猜测交换机或端口。</p>
             <p v-else-if="nativeSwitchAssociation.association_state === 'not_observed'">尚无已验证的当前 LLDP 关联，不代表设备离线。</p>
             <p v-else>LLDP 事实不可用，不代表无关联或设备离线。</p>
+            <p v-if="nativeSwitchAssociation.ap_optical_state === 'observed'">
+              AP 已保存收光观测：{{ nativePower(nativeSwitchAssociation.ap_rx_power) }} dBm ·
+              {{ nativeSwitchAssociation.ap_optical_observed_at_ns ? nativeObservationTime(nativeSwitchAssociation.ap_optical_observed_at_ns) : '未知' }}（业务汇总，未指定主备地址）
+            </p>
+            <p v-else-if="nativeSwitchAssociation.ap_optical_state === 'rx_unavailable'">AP 光衰有观测但未报告收光值。</p>
+            <p v-else-if="nativeSwitchAssociation.ap_optical_state === 'ambiguous'">AP 光衰观测存在歧义，不选择读数。</p>
+            <p v-else-if="nativeSwitchAssociation.ap_optical_state === 'not_observed'">尚无已验证 AP 收光观测。</p>
+            <p v-else>AP 光衰事实不可用。</p>
           </div>
           <el-alert v-if="nativeOpticalError" :title="nativeOpticalError" type="warning" :closable="false" />
           <p v-if="nativeOpticalBusy">正在读取已保存的当前光衰…</p>
