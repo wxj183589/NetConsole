@@ -11,6 +11,7 @@ from fastapi import FastAPI, HTTPException, Query, Response
 from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import PublishedQuickPingCompletion
 from netconsole.backend.desktop_session import DesktopSessionMiddleware
 from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingDesktopApplication
+from netconsole.backend.v2_persistent_fit_ap_optical import install_persistent_fit_ap_optical_route
 from netconsole.backend.v2_persistent_quick_ping_history import (
     TrustedQuickPingHistoryReader, TrustedQuickPingPriorRunReader, page_verified_quick_ping_history,
 )
@@ -131,6 +132,7 @@ def open_v2_persistent_catalog(
             "model": "netconsole-v2-integer", "site_id": encode_id(site.site_id),
             "schema_version": 1, "launch_id": launch_id,
         }
+        install_persistent_fit_ap_optical_route(app, site, launch_id)
 
         @app.get("/api/v2/integer/ready")
         def ready(response: Response) -> dict:

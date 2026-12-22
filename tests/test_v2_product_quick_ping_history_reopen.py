@@ -75,6 +75,15 @@ def test_product_reopen_pages_only_approved_unchanged_committed_history(facts_tr
     witness_path.touch()
     grant_path.touch()
 
+    positions = {}
+
+    def read_snapshot(handle, length):
+        start = positions[handle]
+        data = handle.read_bytes()[start:start + length]
+        assert len(data) == length
+        positions[handle] += length
+        return data
+
     @contextmanager
     def protected(path):
         assert path == control
@@ -86,13 +95,14 @@ def test_product_reopen_pages_only_approved_unchanged_committed_history(facts_tr
                 assert handle in {witness_path, grant_path}
             if not handle.exists():
                 raise FileNotFoundError(candidate)
+            positions[handle] = 0
             ident = witness_id if handle == witness_path else destination_id
             return handle, SimpleNamespace(volume=int(volume, 16), file_id=bytes.fromhex(ident))
 
         yield SimpleNamespace(
             volume_id=volume, file_id=location.file_id,
             api=SimpleNamespace(open_checked=opened, snapshot_length=lambda handle, _limit: handle.stat().st_size,
-                                read_snapshot=lambda handle, length: handle.read_bytes()[:length]),
+                                read_snapshot=read_snapshot, rewind=lambda handle: positions.__setitem__(handle, 0)),
             acl=SimpleNamespace(check=lambda *_args, **_kwargs: None),
         )
 
@@ -107,6 +117,7 @@ def test_product_reopen_pages_only_approved_unchanged_committed_history(facts_tr
             output.write(payload)
             output.flush()
             os.fsync(output.fileno())
+            positions[handle] = output.tell()
 
     monkeypatch.setattr(storage, "_protected_profile", protected)
     monkeypatch.setattr(catalog, "open_pinned_catalog_scope", pinned)
