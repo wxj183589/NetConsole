@@ -1,7 +1,8 @@
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
-import { createIntegerCatalogOrganization, type IntegerOrganizationKind } from '../../../api/v2OrganizationInventory'
+import { createIntegerCatalogOrganization, updateIntegerCatalogOrganization, type IntegerOrganizationKind } from '../../../api/v2OrganizationInventory'
 import { getIntegerRuntimeReady, type IntegerCatalogOrganization } from '../../../api/v2IntegerCatalog'
 import { getRuntimeConfig } from '../../../platform/runtime'
+import { apiErrorDetail } from '../../../api/client'
 import { identity, inventoryWriteReady } from '../../../views/devices/deviceInventoryIdentity'
 import type { InventoryScope } from '../../../views/devices/useDeviceInventory'
 
@@ -26,9 +27,11 @@ export function useOrganizationInventoryCreate(
   const authorized = ref(false)
   const busy = ref(false)
   const visible = ref(false)
+  const mode = ref<'create' | 'edit'>('create')
+  const original = ref<IntegerCatalogOrganization>()
   const error = ref('')
   const notice = ref<{ type: 'success' | 'warning'; text: string }>()
-  const form = reactive<{ name: string; kind: IntegerOrganizationKind; parent: string }>({ name: '', kind: 'station', parent: '' })
+  const form = reactive<{ name: string; kind: string; parent: string }>({ name: '', kind: 'station', parent: '' })
   let generation = 0
   let mounted = true
   let readyRequest: AbortController | undefined
@@ -58,14 +61,44 @@ export function useOrganizationInventoryCreate(
   function knownParent(value: string): boolean {
     return Boolean(value && organizations().some(item => identity(item.org_id) === value))
   }
+  function allowedEditParent(id: string, parent: string): boolean {
+    if (!parent) return true
+    const byId = new Map(organizations().map(item => [identity(item.org_id), item]))
+    const visited = new Set([id])
+    let cursor = parent
+    while (cursor) {
+      if (visited.has(cursor)) return false
+      visited.add(cursor)
+      const row = byId.get(cursor)
+      if (!row) return false
+      cursor = identity(row.parent_org_id)
+    }
+    return true
+  }
   const canCreate = computed(() => authorized.value && organizations().length > 0)
+  const canEdit = canCreate
+  const editingId = computed(() => original.value ? identity(original.value.org_id) : '')
+  const parentAllowed = computed(() => mode.value === 'create'
+    ? knownParent(form.parent) : Boolean(editingId.value && allowedEditParent(editingId.value, form.parent)))
   const valid = computed(() => Boolean(form.name.trim()) && form.name.trim().length <= 255
-    && !form.name.includes('\0') && organizationCreateKinds.some(item => item.kind === form.kind)
-    && knownParent(form.parent))
+    && !form.name.includes('\0') && parentAllowed.value
+    && (mode.value === 'create' ? organizationCreateKinds.some(item => item.kind === form.kind)
+      : Boolean(original.value && (form.name.trim() !== original.value.name || form.parent !== identity(original.value.parent_org_id)))))
 
   function open(selected: string): void {
     if (!canCreate.value || busy.value || !active(scope.expectedSiteId, scope.expectedLaunchId, generation)) return
+    mode.value = 'create'; original.value = undefined
     Object.assign(form, { name: '', kind: 'station', parent: knownParent(selected) ? selected : '' })
+    error.value = ''
+    notice.value = undefined
+    visible.value = true
+  }
+  function openEdit(selected: string): void {
+    if (!canEdit.value || busy.value || !active(scope.expectedSiteId, scope.expectedLaunchId, generation)) return
+    const row = organizations().find(item => identity(item.org_id) === selected)
+    if (!row) return
+    mode.value = 'edit'; original.value = { ...row }
+    Object.assign(form, { name: row.name, kind: row.kind, parent: identity(row.parent_org_id) })
     error.value = ''
     notice.value = undefined
     visible.value = true
@@ -79,37 +112,69 @@ export function useOrganizationInventoryCreate(
     const site = scope.expectedSiteId, launch = scope.expectedLaunchId, stamp = generation
     if (!active(site, launch, stamp)) return
     const parent = form.parent
-    const payload = { name: form.name.trim(), kind: form.kind, parent_id: wireParent(parent) }
+    const editing = mode.value === 'edit'
+    const previous = original.value ? { ...original.value } : undefined
+    const name = form.name.trim(), kind = form.kind
     busy.value = true
     error.value = ''
     notice.value = undefined
     let dispatched = false
+    let receivedReceipt = false
     try {
-      if (!await refreshCapability() || !active(site, launch, stamp) || !knownParent(parent)) {
+      // Editing starts from a fresh complete catalog; reject an already changed
+      // source rather than silently overwriting it. Native writer still owns
+      // the final transactional cycle/duplicate/authority checks.
+      if (editing) {
+        if (!previous) throw new Error('组织资料未核验')
+        await reload()
+        if (!active(site, launch, stamp)) return
+        const current = organizations().find(item => identity(item.org_id) === identity(previous.org_id))
+        if (!current || current.name !== previous.name || current.kind !== previous.kind
+          || identity(current.parent_org_id) !== identity(previous.parent_org_id)) {
+          throw new Error('组织资料已经变化，请关闭后重新读取。')
+        }
+      }
+      if (!await refreshCapability() || !active(site, launch, stamp) ||
+        (editing ? !previous || !allowedEditParent(identity(previous.org_id), parent) : !knownParent(parent))) {
         throw new Error('当前局点没有组织写入授权，或上级组织已变更。')
       }
       const existing = new Set(organizations().map(item => identity(item.org_id)))
-      // A POST is never retried. No URL or user-visible name can confer the write capability.
       dispatched = true
-      const result = await createIntegerCatalogOrganization(site, payload)
+      const result = editing && previous
+        ? await updateIntegerCatalogOrganization(site, identity(previous.org_id), { name, parent_id: parent ? wireParent(parent) : null })
+        : await createIntegerCatalogOrganization(site, { name, kind: kind as IntegerOrganizationKind, parent_id: wireParent(parent) })
+      receivedReceipt = true
       if (!active(site, launch, stamp)) return
       if (identity(result.site_id) !== site || result.launch_id !== launch) throw new Error('组织写入回执与当前局点不匹配')
       const id = identity(result.org_id)
-      if (!id || existing.has(id)) throw new Error('新增组织身份回执未确认')
-      // Refresh the entire real keyset-paginated organization tree, not a synthetic row.
+      if (editing ? !previous || id !== identity(previous.org_id) : !id || existing.has(id)) throw new Error('组织身份回执未确认')
       await reload()
       if (!active(site, launch, stamp)) return
       const actual = organizations().find(item => identity(item.org_id) === id)
-      if (!actual || actual.name !== payload.name || actual.kind !== payload.kind
-        || identity(actual.parent_org_id) !== parent) throw new Error('组织新增后的真实读回未确认')
+      if (!actual || actual.name !== name || actual.kind !== kind
+        || identity(actual.parent_org_id) !== parent) throw new Error('组织写入后的真实读回未确认')
       visible.value = false
       select(id)
-      notice.value = { type: 'success', text: '已新增组织并重新读取实际资料。' }
+      notice.value = { type: 'success', text: editing ? '已保存组织并重新读取实际资料。' : '已新增组织并重新读取实际资料。' }
     } catch (cause) {
       if (!active(site, launch, stamp)) return
+      if (editing && dispatched && !receivedReceipt) {
+        const detail = apiErrorDetail(cause)
+        if ([400, 401, 403, 404, 405, 422].includes(detail.status)) {
+          const message = detail.originalMessage.toLowerCase()
+          error.value = message.includes('cycle') || message.includes('own parent')
+            ? '上级组织不能是自己或下级组织。'
+            : message.includes('duplicate') ? '目标上级下已存在同名同类别组织。'
+            : message.includes('does not exist') ? '组织或上级组织已不存在，请刷新。'
+            : '组织修改被拒绝，请核对授权和组织资料。'
+          return
+        }
+      }
       if (dispatched) {
         visible.value = false
-        notice.value = { type: 'warning', text: '组织新增结果未确认，请刷新核对实际组织结构，不要重复提交。' }
+        notice.value = { type: 'warning', text: editing
+          ? '组织修改结果未确认，请刷新核对实际组织结构，不要重复提交。'
+          : '组织新增结果未确认，请刷新核对实际组织结构，不要重复提交。' }
         await reload()
       } else error.value = cause instanceof Error ? cause.message : '当前局点未授权组织写入'
     } finally {
@@ -120,6 +185,7 @@ export function useOrganizationInventoryCreate(
     generation++
     readyRequest?.abort()
     authorized.value = false
+    mode.value = 'create'; original.value = undefined
     visible.value = false
     busy.value = false
     error.value = ''
@@ -127,5 +193,5 @@ export function useOrganizationInventoryCreate(
   }
   watch(() => [scope.expectedSiteId, scope.expectedLaunchId], () => { reset(); void refreshCapability() }, { immediate: true })
   onBeforeUnmount(() => { mounted = false; reset() })
-  return { canCreate, busy, valid, visible, form, error, notice, open, close, save, refreshCapability }
+  return { canCreate, canEdit, mode, editingId, parentAllowed, busy, valid, visible, form, error, notice, open, openEdit, close, save, refreshCapability }
 }

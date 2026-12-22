@@ -3,17 +3,18 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import View from './RailTransitInfrastructureView.vue'
+import { ApiRequestError } from '../../api/client'
 
 const m = vi.hoisted(() => ({
   runtime: vi.fn(), ready: vi.fn(), profile: vi.fn(), organizations: vi.fn(), list: vi.fn(), detail: vi.fn(),
-  legacyRefresh: vi.fn(), legacyObserver: vi.fn(), observe: vi.fn(), create: vi.fn(), update: vi.fn(),
+  legacyRefresh: vi.fn(), legacyObserver: vi.fn(), observe: vi.fn(), create: vi.fn(), update: vi.fn(), updateOrg: vi.fn(),
 }))
 vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: m.runtime, onPlatformRuntimeStatusChanged: m.observe }))
 vi.mock('../../api/v2IntegerCatalog', () => ({
   getIntegerRuntimeReady: m.ready, getIntegerCatalogSiteProfile: m.profile, listIntegerCatalogOrganizations: m.organizations,
   updateIntegerCatalogDevice: m.update,
 }))
-vi.mock('../../api/v2OrganizationInventory', () => ({ createIntegerCatalogOrganization: m.create }))
+vi.mock('../../api/v2OrganizationInventory', () => ({ createIntegerCatalogOrganization: m.create, updateIntegerCatalogOrganization: m.updateOrg }))
 vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail }))
 vi.mock('../../stores/siteContext', async () => {
   const { ref } = await import('vue')
@@ -52,6 +53,10 @@ beforeEach(() => {
   })
 })
 
+type TreeStubNode = { id: string; label: string; children: TreeStubNode[] }
+function flattenTree(items: TreeStubNode[]): TreeStubNode[] {
+  return items.flatMap(item => [item, ...flattenTree(item.children)])
+}
 async function open(query = "") {
   const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/rail-transit/infrastructure', component: View }] })
   await router.push('/rail-transit/infrastructure' + query); await router.isReady()
@@ -63,7 +68,7 @@ async function open(query = "") {
     'el-select': true, 'el-option': true, 'el-alert': { props: ['title'], template: '<div>{{title}}</div>' }, 'el-empty': true, 'el-skeleton': true, 'el-tag': true,
     'el-dialog': { props: ['modelValue'], template: '<section v-if="modelValue"><slot/><slot name="footer"/></section>' },
     'el-form': { template: '<form><slot/></form>' }, 'el-form-item': { template: '<div><slot/></div>' },
-    'el-tree-select': { props: ['modelValue','data'], emits:['update:modelValue'], template: '<select :value="modelValue" @change="$emit(\'update:modelValue\',$event.target.value)"><option value="">未分组</option><template v-for="root in data"><option :value="root.id">{{root.label}}</option><option v-for="child in root.children" :value="child.id">{{child.label}}</option></template></select>' },
+    'el-tree-select': { props: ['modelValue','data'], emits:['update:modelValue'], methods: { flattenTree }, template: '<select :value="modelValue" @change="$emit(\'update:modelValue\',$event.target.value)"><option value="">无上级</option><option v-for="item in flattenTree(data || [])" :value="item.id">{{item.label}}</option></select>' },
     'el-input': { props: ['modelValue'], emits: ['update:modelValue'], template: '<input :value="modelValue" @input="$emit(\'update:modelValue\',$event.target.value)"/>' },
   } } })
 }
@@ -133,6 +138,101 @@ describe('mature native organization workspace', () => {
     expect(wrapper.text()).toContain('没有组织写入授权')
     wrapper.unmount()
   })
+  const targetOrg = '9007199254740997'
+  const childOrg = '9007199254740998'
+  const editableRows = [...orgRows, {org_id:targetOrg, name:'Other depot',kind:'depot',parent_org_id:null},
+    {org_id:childOrg,name:'Child platform',kind:'station',parent_org_id:highId}]
+  async function openOrganizationEdit() {
+    m.ready.mockResolvedValue({ ...ready, write_enabled: true })
+    m.organizations.mockResolvedValue(pages(editableRows))
+    const wrapper = await open('?org_id=' + highId + '&org_site=' + site + '&org_launch=' + launch)
+    await flushPromises()
+    await button(wrapper, '编辑节点').trigger('click')
+    await flushPromises()
+    return wrapper
+  }
+  it('edits the actual existing stable node, excludes self and descendants, reads back exact parent and identity', async () => {
+    const wrapper = await openOrganizationEdit()
+    const parent = wrapper.get('select[aria-label="上级组织"]')
+    expect(parent.findAll('option').map(option => option.attributes('value'))).not.toContain(highId)
+    expect(parent.findAll('option').map(option => option.attributes('value'))).not.toContain(childOrg)
+    expect(parent.findAll('option').map(option => option.attributes('value'))).toContain(targetOrg)
+    await parent.setValue(targetOrg)
+    await wrapper.get('input[aria-label="组织名称"]').setValue('Renamed station')
+    const updated = editableRows.map(org => org.org_id === highId ? { ...org, name: 'Renamed station', parent_org_id: targetOrg } : org)
+    m.updateOrg.mockImplementationOnce(async () => {
+      m.organizations.mockResolvedValue(pages(updated))
+      return { ...scope, org_id: highId }
+    })
+    await button(wrapper, '保存').trigger('click'); await flushPromises()
+    expect(m.updateOrg).toHaveBeenCalledTimes(1)
+    expect(m.updateOrg).toHaveBeenCalledWith(site, highId, { name: 'Renamed station', parent_id: targetOrg })
+    expect(m.list.mock.lastCall?.[1].organization).toBe(highId)
+    expect(wrapper.text()).toContain('已保存组织并重新读取实际资料')
+    expect(wrapper.text()).toContain('Renamed station')
+    expect(wrapper.text()).toContain('Other depot')
+    expect(wrapper.text()).not.toContain(highId)
+    wrapper.unmount()
+  })
+  it('refuses organization editing when original source was independently changed or writer readiness revoked', async () => {
+    const wrapper = await openOrganizationEdit()
+    await wrapper.get('input[aria-label="组织名称"]').setValue('Renamed station')
+    m.organizations.mockResolvedValueOnce(pages(editableRows.map(org => org.org_id === highId
+      ? { ...org, name: 'Other process edit' } : org)))
+    await button(wrapper, '保存').trigger('click'); await flushPromises()
+    expect(m.updateOrg).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('组织资料已经变化')
+    wrapper.unmount()
+    const revoked = await openOrganizationEdit()
+    await revoked.get('input[aria-label="组织名称"]').setValue('Renamed station')
+    m.ready.mockResolvedValue({ ...ready, write_enabled: false })
+    await button(revoked, '保存').trigger('click'); await flushPromises()
+    expect(m.updateOrg).not.toHaveBeenCalled()
+    expect(revoked.text()).toContain('当前局点没有组织写入授权')
+    revoked.unmount()
+  })
+  it('reports backend duplicate/cycle rejection without claiming success or retrying; null parent stays native null', async () => {
+    const wrapper = await openOrganizationEdit()
+    await wrapper.get('select[aria-label="上级组织"]').setValue('')
+    await wrapper.get('input[aria-label="组织名称"]').setValue('Renamed station')
+    m.updateOrg.mockRejectedValueOnce(new ApiRequestError('duplicate organization under the same parent', 400))
+    await button(wrapper, '保存').trigger('click'); await flushPromises()
+    expect(m.updateOrg).toHaveBeenCalledWith(site, highId, { name: 'Renamed station', parent_id: null })
+    expect(m.updateOrg).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('目标上级下已存在同名同类别组织')
+    expect(wrapper.text()).not.toContain('已保存组织并重新读取实际资料')
+    expect(wrapper.find('input[aria-label="组织名称"]').exists()).toBe(true)
+    m.updateOrg.mockRejectedValueOnce(new ApiRequestError('organization parent cycle',400))
+    // A second, explicitly clicked attempt may be rejected by the backend; there is no automatic retry.
+    await button(wrapper, '保存').trigger('click'); await flushPromises()
+    expect(m.updateOrg).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('上级组织不能是自己或下级组织')
+    wrapper.unmount()
+  })
+  it('does not accept a successful-looking receipt for a different organization or reopen after switching owner', async () => {
+    const wrapper = await openOrganizationEdit()
+    await wrapper.get('input[aria-label="组织名称"]').setValue('Renamed station')
+    m.updateOrg.mockResolvedValueOnce({ ...scope, org_id: targetOrg })
+    await button(wrapper, '保存').trigger('click'); await flushPromises()
+    expect(m.updateOrg).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('组织修改结果未确认')
+    expect(wrapper.text()).not.toContain('已保存组织并重新读取实际资料')
+    wrapper.unmount()
+    m.updateOrg.mockClear()
+    const switched = await openOrganizationEdit()
+    await switched.get('input[aria-label="组织名称"]').setValue('Later rename')
+    let resolve!: (value: unknown) => void
+    m.updateOrg.mockImplementationOnce(() => new Promise(done => { resolve = done }))
+    await button(switched, '保存').trigger('click'); await flushPromises()
+    expect(m.updateOrg).toHaveBeenCalledTimes(1)
+    onRuntime({state:'starting'})
+    await flushPromises()
+    resolve({ ...scope, org_id: highId }); await flushPromises()
+    expect(switched.text()).not.toContain('已保存组织并重新读取实际资料')
+    expect(switched.find('input[aria-label="组织名称"]').exists()).toBe(false)
+    switched.unmount()
+  })
+
   it('moves only a real device organization using the shared native writer, preserving identity and address readback', async () => {
     m.ready.mockResolvedValue({ ...ready, write_enabled: true })
     const wrapper = await open(); await flushPromises()

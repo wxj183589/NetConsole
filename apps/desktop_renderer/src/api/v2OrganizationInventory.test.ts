@@ -1,5 +1,5 @@
 import { describe, expect, it, vi } from 'vitest'
-import { createIntegerCatalogOrganization } from './v2OrganizationInventory'
+import { createIntegerCatalogOrganization, updateIntegerCatalogOrganization } from './v2OrganizationInventory'
 
 const request = vi.hoisted(() => vi.fn())
 vi.mock('./client', () => ({ apiRequest: request }))
@@ -14,4 +14,16 @@ describe('native organization creation', () => {
     expect(request).toHaveBeenCalledWith('/api/v2/integer/catalog/organizations?site_id=7',
       { method: 'POST', body: JSON.stringify(payload), coalesce: false })
   })
+  it('dispatches one exact existing-organization PUT preserving full integer precision and nullable parent', async () => {
+    request.mockClear()
+    const id = '9007199254740999'
+    const receipt = { site_id: '9007199254740997', launch_id: 'a'.repeat(32), org_id: id }
+    const payload = { name: 'Moved station', parent_id: null }
+    request.mockResolvedValue(receipt)
+    expect(await updateIntegerCatalogOrganization(receipt.site_id, id, payload)).toEqual(receipt)
+    expect(request).toHaveBeenCalledTimes(1)
+    expect(request).toHaveBeenCalledWith('/api/v2/integer/catalog/organizations/9007199254740999?site_id=9007199254740997',
+      { method: 'PUT', body: JSON.stringify(payload), coalesce: false })
+  })
+
 })

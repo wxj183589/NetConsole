@@ -82,12 +82,20 @@ watch(() => [props.requestedOrgId, props.requestedSiteId, props.requestedLaunchI
 const writer = useOrganizationInventoryCreate(props, () => organizations.value, loadOrganizations, id => {
   choose([id]); activeTab.value = 'node-info'
 })
-const { canCreate, busy: createBusy, valid: createValid, visible: createVisible,
-  form: createForm, error: createError, notice, open: openCreate, close: closeCreate, save: saveCreate,
+const { canCreate, canEdit, mode: organizationMode, editingId, parentAllowed, busy: createBusy, valid: createValid, visible: createVisible,
+  form: createForm, error: createError, notice, open: openCreate, openEdit: openEditOrganization, close: closeCreate, save: saveCreate,
 } = writer
 // The native device writer already protects stable IDs and management
 // addresses. Reuse its real edit/readback path; the organization workspace
-// only exposes the organization field, never a node rename/move operation.
+// device operation only exposes the organization's member assignment.
+const parentTree = computed(() => {
+  if (organizationMode.value !== 'edit') return tree.value
+  const excluded = editingId.value
+  const prune = (items: typeof tree.value): typeof tree.value => items
+    .filter(item => item.id !== excluded)
+    .map(item => ({ ...item, children: prune(item.children) }))
+  return prune(tree.value)
+})
 const moveWriter = useDeviceInventoryWrite(props, () => load(true))
 const { capability: moveCapability, busy: moveBusy, visible: moveVisible, form: moveForm,
   permitted: movePermitted, state: moveState } = moveWriter
@@ -232,7 +240,8 @@ watch(() => [props.expectedSiteId, props.expectedLaunchId], () => { activeTab.va
           </div>
         </section>
         <section v-if="activeTab === 'node-info'" class="tab-workspace detail-workspace" aria-label="节点信息">
-          <header class="tab-heading"><div><h3>{{ locationName }}</h3><p>已持久化的静态组织资料</p></div><el-button disabled>编辑节点</el-button></header>
+          <header class="tab-heading"><div><h3>{{ locationName }}</h3><p>已持久化的静态组织资料</p></div><el-button :disabled="!node || !canEdit || createBusy || moveVisible || moveChecking"
+            @click="node && openEditOrganization(identity(node.org_id))">编辑节点</el-button></header>
           <dl v-if="node" class="node-info-grid">
             <div><dt>节点名称</dt><dd>{{ node.name }}</dd></div>
             <div><dt>节点类别</dt><dd>{{ label(node.kind) }}</dd></div>
@@ -245,26 +254,30 @@ watch(() => [props.expectedSiteId, props.expectedLaunchId], () => { activeTab.va
         <section v-if="gapText" class="tab-workspace detail-workspace"><el-alert :title="gapText" type="info" :closable="false" /></section>
       </main>
     </div>
-    <el-dialog :model-value="createVisible" title="新增组织" width="min(470px, 95vw)"
+    <el-dialog :model-value="createVisible" :title="organizationMode === 'edit' ? '编辑组织节点' : '新增组织'" width="min(470px, 95vw)"
       :close-on-click-modal="false" :show-close="!createBusy" :close-on-press-escape="!createBusy" @close="closeCreate">
       <el-alert v-if="createError" :title="createError" type="error" :closable="false" />
       <el-form label-width="85px" :disabled="createBusy" @submit.prevent="saveCreate">
         <el-form-item label="组织类型">
-          <el-select v-model="createForm.kind" aria-label="组织类型">
+          <el-select v-if="organizationMode === 'create'" v-model="createForm.kind" aria-label="组织类型">
             <el-option v-for="choice in organizationCreateKinds" :key="choice.kind" :label="choice.label" :value="choice.kind" />
           </el-select>
+          <span v-else>{{ label(createForm.kind) }}（保持原类别）</span>
         </el-form-item>
-        <el-form-item label="上级组织" required>
-          <el-tree-select v-model="createForm.parent" :data="tree" node-key="id" :props="{ value: 'id', label: 'label', children: 'children' }"
-            check-strictly filterable placeholder="请选择上级组织" aria-label="上级组织" />
+        <el-form-item label="上级组织" :required="organizationMode === 'create'">
+          <el-tree-select v-model="createForm.parent" :data="parentTree" node-key="id" :props="{ value: 'id', label: 'label', children: 'children' }"
+            check-strictly filterable :clearable="organizationMode === 'edit'" :value-on-clear="''"
+            :placeholder="organizationMode === 'edit' ? '无上级组织' : '请选择上级组织'" aria-label="上级组织" />
+          <small v-if="organizationMode === 'edit' && !parentAllowed">上级组织不能是自己或下级节点。</small>
         </el-form-item>
+        <p v-if="organizationMode === 'edit'">仅更新名称及上级组织，原组织整数身份和直属设备归属保持不变。</p>
         <el-form-item label="组织名称" required>
           <el-input v-model="createForm.name" :maxlength="255" aria-label="组织名称" />
         </el-form-item>
       </el-form>
       <template #footer>
         <el-button :disabled="createBusy" @click="closeCreate">取消</el-button>
-        <el-button type="primary" :disabled="!canCreate || !createValid" :loading="createBusy" @click="saveCreate">保存</el-button>
+        <el-button type="primary" :disabled="!(organizationMode === 'edit' ? canEdit : canCreate) || !createValid || createBusy" :loading="createBusy" @click="saveCreate">保存</el-button>
       </template>
     </el-dialog>
     <el-dialog :model-value="moveVisible" title="调整设备组织归属" width="min(550px, 95vw)"
