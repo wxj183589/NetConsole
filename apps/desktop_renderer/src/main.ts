@@ -99,7 +99,8 @@ async function bootstrap(): Promise<void> {
       }
       const { default: Catalog } = await import('./views/devices/V2IntegerDeviceManagementView.vue')
       createApp(Catalog, {
-        expectedSiteId: persistent.siteId, expectedLaunchId: persistent.launchId, persistentReadOnly: true,
+        expectedSiteId: persistent.siteId, expectedLaunchId: persistent.launchId,
+        persistentReadOnly: ready.write_enabled !== true,
         productSurface: requiresV2Product,
       }).use(createPinia()).mount('#app')
     } catch {

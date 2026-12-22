@@ -4,6 +4,7 @@ Only the Windows file/ACL API is emulated on Linux. No native ACL claim and no
 production path, Electron window, new default, or live network listener.
 """
 from contextlib import closing, contextmanager
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
@@ -557,6 +558,75 @@ def test_readonly_organizations_fit_ap_controller_and_address_pages(enrolled):
         assert client.get(f"{_PATH}/{_SITE}", params=query, headers=_HEADERS).json()["device"]["device_id"] == str(_SITE)
         assert client.post(org_url, headers=_HEADERS).status_code == 405
     assert _snapshot(enrollment.root) == before
+
+
+def test_approved_persistent_writer_uses_native_site_and_preserves_address_history(enrolled, monkeypatch):
+    site, issue = enrolled
+    from netconsole.backend.v2_persistent_catalog_writer import PersistentCatalogWriteOwner
+    from netconsole.repositories.v2_integer_catalog import IntegerCatalog
+    from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
+    from netconsole.storage.v2_catalog_operator_receipt import (
+        ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation,
+    )
+
+    enrollment = catalog.TrustedV2CatalogEnrollment(
+        site.root, _SITE, issue().approved_ready_marker_sha256,
+        f"{_VOLUME:016x}", _ROOT_ID, "a" * 64,
+    )
+    profile = Path(Path.cwd().anchor) / "synthetic-writer-control" / "NetConsole-V2-Operator"
+    selection = ApprovedCatalogSelection(
+        TrustedCatalogReceiptLocation(profile, f"{_VOLUME:016x}", "2" * 32), _SITE,
+    )
+    receipt = ApprovedCatalogReceipt(
+        site.root, f"{_VOLUME:016x}", _ROOT_ID, _SITE, 3, "a" * 64,
+        enrollment.approved_ready_marker_sha256,
+    )
+    owner = PersistentCatalogWriteOwner(enrollment, selection, receipt, _LAUNCH)
+    writes = []
+
+    @contextmanager
+    def approved_writer(_self):
+        writes.append("open")
+        yield SimpleNamespace(
+            site=PersistentIntegerSite(site.root, _SITE),
+            refresh_generation=lambda: writes.append("generation"),
+        )
+
+    monkeypatch.setattr(PersistentCatalogWriteOwner, "open", approved_writer)
+    with _open(enrollment, catalog_write_owner=owner) as app, TestClient(app) as client:
+        ready = client.get("/api/v2/integer/ready", headers=_HEADERS)
+        assert ready.status_code == 200 and ready.json()["write_enabled"] is True
+        line = client.post(
+            "/api/v2/integer/catalog/organizations", params={"site_id": str(_SITE)},
+            headers=_HEADERS, json={"name": "Synthetic line", "kind": "line", "parent_id": None},
+        )
+        assert line.status_code == 200
+        device = client.post(
+            "/api/v2/integer/catalog/devices", params={"site_id": str(_SITE)}, headers=_HEADERS,
+            json={"name": "Synthetic switch", "kind": "switch", "org_id": line.json()["org_id"],
+                  "primary_address": "192.0.2.40", "backup_address": "2001:db8::40"},
+        )
+        assert device.status_code == 200
+        device_id = device.json()["device_id"]
+        detail = client.get(f"{_PATH}/{device_id}", params={"site_id": str(_SITE)}, headers=_HEADERS).json()
+        addresses = [(item["address_id"], item["role"], item["address"]) for item in detail["addresses"]["items"]]
+        edited = client.put(
+            f"{_PATH}/{device_id}", params={"site_id": str(_SITE)}, headers=_HEADERS,
+            json={"name": "Synthetic switch renamed", "kind": "switch", "org_id": None},
+        )
+        assert edited.status_code == 200
+        retired = client.delete(f"{_PATH}/{device_id}", params={"site_id": str(_SITE)}, headers=_HEADERS)
+        assert retired.status_code == 200
+    assert writes == ["open", "generation", "generation", "generation", "generation"]
+    reopened = PersistentIntegerSite(site.root, _SITE)
+    final = IntegerCatalog(reopened).get_device(int(device_id))
+    assert final is not None and final.device.retired and final.device.name == "Synthetic switch renamed"
+    assert [(item.address_id, item.role, item.address) for item in final.addresses.items] == addresses
+
+    stale = replace(owner, launch_id="b" * 32)
+    with pytest.raises(ValueError, match="authenticated launch"):
+        with _open(enrollment, catalog_write_owner=stale):
+            pytest.fail("stale writer was accepted")
 
 
 def _windows_ipv4_table_has_catalog_listener(table: bytes, port: int) -> bool:

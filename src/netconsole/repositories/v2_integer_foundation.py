@@ -870,6 +870,17 @@ class IntegerSite:
             return require_id(row[0]) if row is not None else None
 
 
+@dataclass(frozen=True, slots=True)
+class PersistentIntegerSite(IntegerSite):
+    """The same native four-store operations under an already-approved V2 root."""
+
+    @property
+    def directory(self) -> Path:
+        if not isinstance(self.root, Path) or not self.root.is_absolute() or safe_path(self.root) != self.root:
+            raise ValueError("persistent V2 site root must be canonical")
+        return self.root / str(require_id(self.site_id))
+
+
 def initialize_integer_site(root: Path, site_id: int) -> IntegerSite:
     """Initialize once. A failed partial folder is not opened or overwritten."""
     return _create_new_site(IntegerSite(root, require_id(site_id)))

@@ -52,7 +52,7 @@ async function selectRuntime(): Promise<void> {
     scope.value = {
       siteId: binding.siteId,
       launchId: binding.launchId,
-      persistentReadOnly: Boolean(persistent),
+      persistentReadOnly: Boolean(persistent) && ready.write_enabled !== true,
       productSurface,
     }
     mode.value = 'integer'

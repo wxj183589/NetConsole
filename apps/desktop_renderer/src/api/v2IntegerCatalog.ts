@@ -9,6 +9,7 @@ export interface IntegerRuntimeReady {
   launch_id: string
   status: 'ready'
   profile?: 'persistent-readonly'
+  write_enabled?: boolean
 }
 
 export interface IntegerCatalogDevice {
