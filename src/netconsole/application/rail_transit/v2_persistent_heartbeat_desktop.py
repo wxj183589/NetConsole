@@ -20,7 +20,7 @@ from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.shutdown_manager import shutdown_manager
 from netconsole.repositories.v2_persistent_heartbeat_facts import (
-    read_native_heartbeat_fact, require_current_heartbeat_target,
+    read_native_heartbeat_facts, require_current_heartbeat_target,
 )
 
 _MAX_SLOTS = 32
@@ -115,8 +115,10 @@ class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
                         receipt_file_id=slot.receipt_file_id, payload=None, receipt=None,
                         payload_limit=native.FPING_OUTPUT_LIMIT, receipt_limit=native._RECEIPT_LIMIT,
                     )
-                    # A prior Fact for an allegedly fresh Raw slot is not reusable.
-                    read_native_heartbeat_fact(site, slot.scope()[:2], None)
+                # Reject every occupied allegedly fresh Fact slot within one
+                # exact same-run snapshot; all native Raw preflights have
+                # succeeded and the independently claimed run is still unused.
+                read_native_heartbeat_facts(site, tuple((slot.scope()[:2], None) for slot in self.approval.slots))
                 if self.approval.claim_operator_run is not None:
                     self.approval.claim_operator_run()
                 self._scope = (site, root, folder, history)
