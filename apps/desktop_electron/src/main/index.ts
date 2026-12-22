@@ -35,6 +35,7 @@ import { ExternalToolService } from './external-tool-service'
 import { launchExternalToolElevated } from './elevated-tool-launcher'
 import { readExternalToolSystemSettings } from './external-tool-settings'
 import { StartupTimeline } from './startup-timeline'
+import { RuntimeResourceMonitor } from './runtime-resource-monitor'
 import { StartupProgressPage } from './startup-progress-page'
 import { ShutdownProgressPage } from './shutdown-progress-page'
 import { getManagedWindowTitle, setManagedWindowTitle } from './window-title'
@@ -233,6 +234,7 @@ let managedLogger: ManagedDesktopLogger | undefined
 let desktopIpc: DesktopIpcRegistration | undefined
 const startupStartedAt = process.hrtime.bigint()
 let startupTimeline: StartupTimeline | undefined
+let runtimeResourceMonitor: RuntimeResourceMonitor | undefined
 let startupProgressPage: StartupProgressPage | undefined
 let shutdownProgressPage: ShutdownProgressPage | undefined
 let bootstrapStore: DesktopBootstrapStore | undefined
@@ -561,6 +563,11 @@ async function startDesktop(): Promise<void> {
     minimumLevel: config.runtimeMode === 'desktop-development' ? 'DEBUG' : 'INFO',
   })
   logger = managedLogger
+  runtimeResourceMonitor = new RuntimeResourceMonitor({
+    logger,
+    appMetrics: () => app.getAppMetrics(),
+  })
+  runtimeResourceMonitor.start()
   logger('ELECTRON_STORAGE_MODE', `mode=${desktopStorageContext.mode}`)
   logger('ELECTRON_RUNTIME_CONTRACT', `data_root=${desktopStorageContext.dataRoot} runtime_root=${desktopStorageContext.runtimeRoot}`)
   logger('NETCONSOLE_STORAGE_ROOT_SELECTED', `data_root=${config.dataRoot} source=${desktopDataRootResolution.source} fallback_used=false`)
@@ -2177,6 +2184,8 @@ function beginShutdownAndExit(): void {
 }
 
 async function shutdown(restart?: BackendRestartShutdown): Promise<boolean> {
+  runtimeResourceMonitor?.stop()
+  runtimeResourceMonitor = undefined
   if (restartTimer) clearInterval(restartTimer)
   restartTimer = undefined
   if (smokeWatchdogTimer) clearTimeout(smokeWatchdogTimer)
