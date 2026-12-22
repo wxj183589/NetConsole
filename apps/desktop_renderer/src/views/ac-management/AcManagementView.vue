@@ -20,6 +20,8 @@ import type { AcFitApResourceExportScope } from '../../api/acWebParity'
 import { isFeatureEnabled } from '../../features'
 import { downloadBackendResource, getPlatformAdapter, getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { activeSiteContext, siteContextMode, siteContextState } from '../../stores/siteContext'
+import { getFitApOpticalPage } from '../../api/v2FitApOptical'
+import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
 import { listIntegerInventory, getIntegerInventoryDetail } from '../../api/v2DeviceInventory'
 import type { InventoryDevice, InventoryDetail, InventoryPage } from '../../api/v2DeviceInventory'
 import { validIntegerId } from '../../api/v2IntegerCatalog'
@@ -180,6 +182,11 @@ const nativeControllers = ref<InventoryPage>()
 const nativeController = ref<InventoryDevice>()
 const nativeControllerDetail = ref<InventoryDetail>()
 const nativeApDetail = ref<InventoryDetail>()
+const nativeOpticalPage = ref<FitApOpticalPage>()
+const nativeOpticalAddress = ref<IntegerWireId>()
+const nativeOpticalBusy = ref(false)
+const nativeOpticalError = ref('')
+let nativeOpticalRequest: AbortController | undefined
 const nativeApVisible = ref(false)
 const nativeAcVisible = ref(false)
 const nativeControllerQuery = ref('')
@@ -201,6 +208,8 @@ let legacyPolling = false
 let viewMounted = false
 const nativeApRows = computed(() => (nativeControllerDetail.value?.fit_aps.items || []).filter(row =>
   row.name.toLocaleLowerCase().includes(nativeApQuery.value.trim().toLocaleLowerCase())))
+const nativeRegisteredCount = computed(() => nativeControllerDetail.value?.fit_aps.items.filter(row => !row.retired).length)
+const nativeRetiredCount = computed(() => nativeControllerDetail.value?.fit_aps.items.filter(row => row.retired).length)
 const nativeRowKey = (row: IntegerCatalogDevice) => String(row.device_id)
 const nativeApColumns: NcTableColumn<IntegerCatalogDevice>[] = [
   acColumn('name', 'AP 名称', 'name', { fixed: 'left' }),
@@ -227,7 +236,55 @@ function nativePageValid(page: { items: IntegerCatalogDevice[]; has_more: boolea
     ? page.items.length > 0 && page.next_cursor !== null && nativeId(page.next_cursor) === String(previous)
     : page.next_cursor === null)
 }
+function resetNativeOptical(): void {
+  nativeOpticalRequest?.abort()
+  nativeOpticalRequest = undefined
+  nativeOpticalPage.value = undefined
+  nativeOpticalAddress.value = undefined
+  nativeOpticalBusy.value = false
+  nativeOpticalError.value = ''
+}
+async function readNativeOptical(addressId: IntegerWireId, after?: string): Promise<void> {
+  const scope = nativeScope.value
+  const controller = nativeController.value
+  const detail = nativeApDetail.value
+  if (!scope || !controller || controller.retired || !detail || detail.device.retired || !nativeApVisible.value
+    || !detail.addresses.items.some(address => nativeId(address.address_id) === nativeId(addressId))) return
+  resetNativeOptical()
+  nativeOpticalAddress.value = addressId
+  nativeOpticalBusy.value = true
+  const request = nativeOpticalRequest = new AbortController()
+  const key = nativeKey.value
+  try {
+    const result = await getFitApOpticalPage({
+      ...scope, fitApId: detail.device.device_id, addressId,
+    }, { after, signal: request.signal })
+    if (request !== nativeOpticalRequest || request.signal.aborted || key !== nativeKey.value) return
+    if (String(result.site_id) !== scope.siteId || result.launch_id !== scope.launchId
+      || nativeId(result.fit_ap_id) !== nativeId(detail.device.device_id) || nativeId(result.address_id) !== nativeId(addressId)
+      || result.items.some(item => nativeId(item.ac_id) !== nativeId(controller.device_id))) throw new Error('当前光衰 AP/AC 关联范围无效')
+    nativeOpticalPage.value = result
+  } catch {
+    if (request === nativeOpticalRequest && !request.signal.aborted && key === nativeKey.value) nativeOpticalError.value = '当前光衰无法读取；不代表光衰正常或设备离线。'
+  } finally { if (request === nativeOpticalRequest) { nativeOpticalRequest = undefined; nativeOpticalBusy.value = false } }
+}
+function nativeObservationTime(value: string): string {
+  if (!validIntegerId(value)) return '未知'
+  const stamp = new Date(Number(BigInt(value) / 1000000n))
+  return Number.isNaN(stamp.getTime()) ? '未知' : stamp.toLocaleString()
+}
+function nativePower(value: number | null): string {
+  return typeof value === 'number' && Number.isFinite(value) ? String(value) : '未知'
+}
+const nativeOpticalColumns: NcTableColumn<FitApOpticalPage['items'][number]>[] = [
+  acColumn('interface', '接口', 'port'),
+  acColumn('rx_dbm', '接收 (dBm)', 'number', { displayValue: row => nativePower(row.rx_dbm) }),
+  acColumn('tx_dbm', '发送 (dBm)', 'number', { displayValue: row => nativePower(row.tx_dbm) }),
+  acColumn('observed_at_ns', '观测时间', 'datetime', { displayValue: row => nativeObservationTime(row.observed_at_ns) }),
+]
+const nativeOpticalRowKey = (row: FitApOpticalPage['items'][number]) => row.interface
 function resetNativeApDetail(): void {
+  resetNativeOptical()
   nativeDetailRequest?.abort()
   nativeDetailRequest = undefined
   nativeApDetail.value = undefined
@@ -964,6 +1021,12 @@ function formatBytes(value: number): string {
           </div>
         </NcFloatingWindow>
       </div>
+      <div v-if="nativeControllerDetail" class="summary-grid summary-grid--compact">
+        <article><span>本页关联记录</span><strong>{{ nativeControllerDetail.fit_aps.items.length }}</strong></article>
+        <article><span>本页已登记</span><strong>{{ nativeRegisteredCount }}</strong></article>
+        <article><span>本页已退役</span><strong>{{ nativeRetiredCount }}</strong></article>
+        <article><span>在线 / 离线</span><strong>未知</strong></article>
+      </div>
       <div class="content-card">
         <el-alert v-if="nativeApError" :title="nativeApError" type="error" :closable="false" />
         <div class="filter-bar filter-bar--compact">
@@ -986,10 +1049,21 @@ function formatBytes(value: number): string {
         <el-alert v-if="nativeDetailError" :title="nativeDetailError" type="warning" :closable="false" />
         <template v-if="nativeApDetail"><h3>{{ nativeApDetail.device.name }}</h3>
           <p>所属 AC：{{ nativeApDetail.controller_name || nativeController?.name || '未知' }} · {{ nativeApDetail.device.retired ? '已退役' : '已登记' }}</p>
-          <p v-for="address in nativeApDetail.addresses.items" :key="String(address.address_id)">{{ address.role === 'PRIMARY' ? '主管理' : '备用' }} · {{ address.address }}</p>
+          <p v-for="address in nativeApDetail.addresses.items" :key="String(address.address_id)">
+            {{ address.role === 'PRIMARY' ? '主管理' : '备用' }} · {{ address.address }}
+            <el-button v-if="!nativeApDetail.device.retired && !nativeController?.retired" link type="primary" :disabled="nativeOpticalBusy" @click="readNativeOptical(address.address_id)">查看已保存光衰</el-button>
+          </p>
           <p v-if="!nativeApDetail.addresses.items.length">无已登记管理地址</p>
           <p v-if="nativeApDetail.addresses.has_more">首批地址已显示，更多地址尚未读取。</p>
           <p>在线状态：未知</p>
+          <el-alert v-if="nativeOpticalError" :title="nativeOpticalError" type="warning" :closable="false" />
+          <p v-if="nativeOpticalBusy">正在读取已保存的当前光衰…</p>
+          <template v-if="nativeOpticalPage">
+            <h4>当前 AP 光衰 · {{ nativeApDetail.addresses.items.find(address => String(address.address_id) === String(nativeOpticalAddress))?.address || '未知地址' }}</h4>
+            <NcDataTable table-id="ac-fit-ap-native-optical" route-key="/ac-management" :data="nativeOpticalPage.items" :columns="nativeOpticalColumns" :row-key="nativeOpticalRowKey" :show-column-settings="false" height="240" empty-text="没有已验证的当前光衰记录" />
+            <el-button :disabled="nativeOpticalAddress == null" @click="nativeOpticalAddress != null && readNativeOptical(nativeOpticalAddress)">返回光衰首页</el-button>
+            <el-button :disabled="nativeOpticalPage.next_cursor === null" @click="nativeOpticalAddress != null && nativeOpticalPage.next_cursor !== null && readNativeOptical(nativeOpticalAddress,nativeOpticalPage.next_cursor)">下一页光衰</el-button>
+          </template>
         </template>
       </NcFloatingWindow>
     </div>

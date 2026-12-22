@@ -14,6 +14,7 @@ const mocks = vi.hoisted(() => ({
   nativeBinding: undefined as undefined | { siteId: string; launchId: string },
   listInventory: vi.fn(),
   getInventoryDetail: vi.fn(),
+  getNativeOptical: vi.fn(),
   createActionPlan: vi.fn(),
   confirmActionPlan: vi.fn(),
   executeActionPlan: vi.fn(),
@@ -32,6 +33,7 @@ vi.mock('../../platform/runtime', () => ({
   onPlatformRuntimeStatusChanged: () => () => undefined,
   getPlatformAdapter: () => ({ openExternalUrl: mocks.openExternalUrl }),
 }))
+vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: mocks.getNativeOptical }))
 vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: mocks.listInventory, getIntegerInventoryDetail: mocks.getInventoryDetail }))
 vi.mock('../../api/acWebParity', () => ({
   createAcActionPlan: mocks.createActionPlan,
@@ -129,7 +131,7 @@ const optionStub = defineComponent({
 
 const dataTableStub = defineComponent({
   name: 'NcDataTable',
-  props: { tableId: { type: String, default: '' }, contextMenuItems: { type: Array, default: () => [] }, data: { type: Array, default: () => [] } },
+  props: { tableId: { type: String, default: '' }, contextMenuItems: { type: Array, default: () => [] }, columns: { type: Array, default: () => [] }, data: { type: Array, default: () => [] } },
   setup(props, { slots }) {
     return () => h('div', { class: 'nc-data-table', 'data-table-id': props.tableId, 'data-menu-count': props.contextMenuItems.length, 'data-row-count': props.data.length },
       mocks.nativeBinding ? props.data.flatMap(row => [h('p', String((row as { name?: string }).name || '')), slots['cell-actions']?.({ row })]) : [])
@@ -594,6 +596,8 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
           { address_id: 1, role: 'PRIMARY', address: '192.0.2.2' },
           { address_id: 2, role: 'BACKUP', address: '192.0.2.3' },
         ] } })
+  const observed = { interface: 'GE1/0/1', ac_id: ac.device_id, source_id: 1, generation_id: 1, observed_at_ns: '100', rx_dbm: 0, tx_dbm: null }
+  mocks.getNativeOptical.mockReset().mockResolvedValue({ ...wired, fit_ap_id: ap.device_id, address_id: 2, next_cursor: null, items: [observed] })
   const wrapper = mountView()
   try {
     await flushPromises()
@@ -611,11 +615,25 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     expect(wrapper.text()).toContain('所属 AC：TEST AC')
     expect(wrapper.text()).toContain('备用 · 192.0.2.3')
     expect(wrapper.text()).toContain('在线状态：未知')
+    expect(wrapper.text()).toContain('本页已登记')
+    expect(mocks.getNativeOptical).not.toHaveBeenCalled()
+    const opticalButtons = wrapper.findAll('button').filter(button => button.text() === '查看已保存光衰')
+    expect(opticalButtons).toHaveLength(2)
+    await opticalButtons[1].trigger('click')
+    await flushPromises()
+    expect(mocks.getNativeOptical).toHaveBeenCalledWith({ ...scope, fitApId: ap.device_id, addressId: 2 }, expect.objectContaining({ signal: expect.anything() }))
+    expect(wrapper.text()).toContain('当前 AP 光衰 · 192.0.2.3')
+    const opticalTable = wrapper.findAllComponents(dataTableStub).find(table => table.props('tableId') === 'ac-fit-ap-native-optical')!
+    expect(opticalTable.props('data')).toEqual([observed])
+    const opticalColumns = opticalTable.props('columns') as { key: string; displayValue?: (row: typeof observed) => unknown }[]
+    expect(opticalColumns.find(column => column.key === 'rx_dbm')?.displayValue?.(observed)).toBe('0')
+    expect(opticalColumns.find(column => column.key === 'tx_dbm')?.displayValue?.(observed)).toBe('未知')
     expect(wrapper.text()).not.toContain(ap.device_id)
     await findButton('下一页 AP').trigger('click')
     await flushPromises()
     expect(mocks.getInventoryDetail).toHaveBeenLastCalledWith(scope.siteId, ac.device_id, expect.objectContaining({ afterFitApId: ap.device_id }))
     expect(wrapper.text()).toContain('TEST AP next')
+    expect(wrapper.text()).not.toContain('当前 AP 光衰')
     let returnOldPage!: (response: unknown) => void
     mocks.listInventory.mockImplementationOnce(() => new Promise(resolve => { returnOldPage = resolve }))
     await findButton('刷新已有数据').trigger('click')
