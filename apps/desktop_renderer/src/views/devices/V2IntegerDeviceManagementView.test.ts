@@ -205,7 +205,7 @@ it.each([[7, 8], ['9007199254740993', '9007199254740994']])('uses only trusted V
   mocks.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
   mocks.startIntegerQuickPing.mockResolvedValue({
     model: 'netconsole-v2-integer', schema_version: 1, site_id: siteId, launch_id: launchId,
-    status: 'completed', task_id: taskId, session_id: sessionId, facts: 2,
+    status: 'completed', task_id: taskId, session_id: sessionId, facts: 2, completion_witness: 'PERSISTED',
   })
   mocks.getIntegerQuickPingHistory.mockResolvedValue({
     model: 'netconsole-v2-integer', schema_version: 1, site_id: siteId, launch_id: launchId,
@@ -229,6 +229,8 @@ it.each([[7, 8], ['9007199254740993', '9007199254740994']])('uses only trusted V
   expect(wrapper.get('[data-testid="integer-quick-ping-state"]').text()).toContain('已完成')
   expect(wrapper.get('[data-testid="integer-quick-ping-history"]').text()).toContain('NO_REPLY')
   expect(wrapper.get('[data-testid="integer-quick-ping-history"]').text()).toContain('12 ms')
+  expect(wrapper.get('[data-testid="integer-quick-ping-witness"]').text()).toContain('已保存')
+  expect(wrapper.text()).toContain(launchId)
   expect(wrapper.text()).toContain('Task ' + String(taskId) + ' · Session ' + String(sessionId) + '')
   wrapper.unmount()
 })

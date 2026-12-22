@@ -57,12 +57,15 @@ class NativeSyslogDesktopHandoff:
     history_file_id: str
     retain: Callable[[PersistedSyslogBatch], None]
     retain_close: Callable[[ClosedSyslogRawRun, str, str], None] | None = None
+    before_start: Callable[[], None] | None = None
 
     def __post_init__(self) -> None:
         if type(self.raw) is not TrustedPersistentSyslogRawRun or not callable(self.retain):
             raise ValueError("independent Syslog run and seal receiver required")
         if self.retain_close is not None and not callable(self.retain_close):
             raise TypeError("invalid Syslog closed proof receiver")
+        if self.before_start is not None and not callable(self.before_start):
+            raise TypeError("invalid Syslog launch preflight")
         ids = (self.static_file_id, self.history_file_id)
         if (
             any(type(x) is not str or len(x) != 32 or any(c not in "0123456789abcdef" for c in x)
@@ -87,6 +90,8 @@ class _NativeRunHandoff:
             raise RuntimeError("native Syslog approval has already been consumed")
         self.used = True
         try:
+            if self.approval.before_start is not None:
+                self.approval.before_start()
             self.writer = self.resources.enter_context(open_persistent_syslog_raw_run(self.approval.raw))
         except BaseException:
             self.stop_failed = True

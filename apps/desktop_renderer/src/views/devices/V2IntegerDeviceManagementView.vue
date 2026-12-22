@@ -8,6 +8,7 @@ import {
   type IntegerQuickPingFact, type IntegerWireId,
 } from '../../api/v2IntegerCatalog'
 import V2FitApOpticalPanel from './V2FitApOpticalPanel.vue'
+import V2SwitchLldpPanel from './V2SwitchLldpPanel.vue'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
 import { activeSiteContext } from '../../stores/siteContext'
@@ -56,6 +57,7 @@ const quickPingState = ref<QuickPingState>('idle')
 const quickPingError = ref('')
 const quickPingTaskId = ref('')
 const quickPingSessionId = ref('')
+const quickPingWitness = ref<'PERSISTED' | 'UNCONFIRMED' | 'NOT_REQUESTED'>()
 const quickPingFacts = ref<IntegerQuickPingFact[]>([])
 const quickPingStarted = ref(false)
 type PriorQuickPingHistoryState = 'idle' | 'loading' | 'loaded' | 'unauthorized' | 'failed'
@@ -241,6 +243,7 @@ function resetQuickPing(): void {
   quickPingError.value = ''
   quickPingTaskId.value = ''
   quickPingSessionId.value = ''
+  quickPingWitness.value = undefined
   quickPingFacts.value = []
   quickPingStarted.value = false
 }
@@ -372,6 +375,7 @@ async function startQuickPing(): Promise<void> {
   quickPingFacts.value = []
   quickPingTaskId.value = ''
   quickPingSessionId.value = ''
+  quickPingWitness.value = undefined
   quickPingRequest?.abort()
   const request = new AbortController()
   quickPingRequest = request
@@ -393,6 +397,8 @@ async function startQuickPing(): Promise<void> {
     }
     quickPingTaskId.value = taskId
     quickPingSessionId.value = sessionId
+    if (started.completion_witness === 'PERSISTED' || started.completion_witness === 'UNCONFIRMED'
+      || started.completion_witness === 'NOT_REQUESTED') quickPingWitness.value = started.completion_witness
     startAccepted = true
     quickPingState.value = 'loading-history'
     const history = await getIntegerQuickPingHistory(
@@ -477,6 +483,10 @@ onBeforeUnmount(() => {
       </header>
       <p data-testid="integer-quick-ping-state" role="status">状态：{{ quickPingStateLabel }}</p>
       <p v-if="quickPingTaskId" class="quick-ping-identifiers">Task {{ quickPingTaskId }} · Session {{ quickPingSessionId }}</p>
+      <p v-if="quickPingTaskId" class="quick-ping-identifiers">Launch {{ expectedLaunchId }}</p>
+      <p v-if="quickPingWitness" data-testid="integer-quick-ping-witness" role="status">
+        完成证据：{{ { PERSISTED: '已保存', UNCONFIRMED: '未确认', NOT_REQUESTED: '未请求' }[quickPingWitness] }}；历史读取仍需独立授权。
+      </p>
       <p v-if="quickPingError" data-testid="integer-quick-ping-error" role="alert">{{ quickPingError }}</p>
       <table v-if="quickPingFacts.length" data-testid="integer-quick-ping-history">
         <thead><tr><th>序号</th><th>接收时间</th><th>结果</th><th>RTT</th></tr></thead>
@@ -584,6 +594,10 @@ onBeforeUnmount(() => {
         <V2FitApOpticalPanel
           v-if="productSurface && persistentReadOnly && detail.device.kind === 'fit_ap' && !detail.device.retired"
           :site-id="detail.site_id" :launch-id="detail.launch_id" :fit-ap-id="detail.device.device_id"
+          :addresses="detail.addresses.items" />
+        <V2SwitchLldpPanel
+          v-if="productSurface && persistentReadOnly && detail.device.kind === 'switch' && !detail.device.retired"
+          :site-id="detail.site_id" :launch-id="detail.launch_id" :device-id="detail.device.device_id"
           :addresses="detail.addresses.items" />
         <h3>端口</h3>
         <p v-if="!detail.ports.items.length">无端口记录</p>
