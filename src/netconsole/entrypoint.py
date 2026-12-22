@@ -458,6 +458,10 @@ def _validate_data_root_from_installer(arguments: list[str]) -> int:
 
 
 def main() -> int:
+    if len(sys.argv) >= 2 and sys.argv[1] == "--v2-syslog-settings-prepare":
+        from netconsole.backend.v2_product_syslog_settings_prepare import packaged_main
+
+        return packaged_main()
     if len(sys.argv) >= 2 and sys.argv[1] == "--v2-syslog-prepare":
         from netconsole.backend.v2_product_syslog_prepare import packaged_main
 

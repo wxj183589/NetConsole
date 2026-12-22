@@ -93,6 +93,7 @@ export function catalogCollectorSourcePreparationMenu(showNotice, packaged = fal
 export function catalogSyslogPreparationMenu(showNotice, packaged = false) {
   const prefix = packaged ? '.\\resources\\backend\\NetConsoleBackend.exe' : 'python -m'
   const prepare = packaged ? `${prefix} --v2-syslog-prepare` : `${prefix} netconsole.backend.v2_product_syslog_prepare`
+  const settings = packaged ? `${prefix} --v2-syslog-settings-prepare` : `${prefix} netconsole.backend.v2_product_syslog_settings_prepare`
   const projection = packaged ? `${prefix} --v2-syslog-projection` : `${prefix} netconsole.backend.v2_product_syslog_projection`
   return {
     label: 'Syslog',
@@ -103,6 +104,8 @@ export function catalogSyslogPreparationMenu(showNotice, packaged = false) {
         title: 'Syslog 原生采集与历史 Facts',
         message: '仅提供已授权操作员的本地交互命令，不执行命令、不自动授予权限、不启动采集。',
         detail: '正常关闭产品并确认后端排空后，在 Windows 本地交互控制台执行。\n'
+          + `修改已保存配置（使用实际所需的地址与端口，协议标志 0/1，至少开启一种）：\n${settings} --confirm-save --address 0.0.0.0 --port 514 --tcp-enabled 1 --udp-enabled 1\n`
+          + '核对旧值与拟保存值后明确键入 SAVE。保存不会启动监听，旧授权不会被覆盖。\n'
           + `首次准备独立证据目录（键入 CREATE EVIDENCE）：\n${prepare} --prepare-evidence\n`
           + '先使用“原生启动”菜单说明准备一次性启动身份；确认已有保存的监听配置及未使用的整数 ID。\n'
           + `${prepare} --preview-run\n${prepare} --confirm-run\n`

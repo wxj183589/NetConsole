@@ -220,6 +220,7 @@ test('Syslog menu instructs exact local prepare and closed-segment projection wi
   menu.submenu[0].click()
   assert.equal(notices.length, 1)
   assert.match(notices[0].message, /不执行命令、不自动授予权限、不启动采集/)
+  assert.ok(notices[0].detail.includes('NetConsoleBackend.exe --v2-syslog-settings-prepare --confirm-save --address 0.0.0.0 --port 514 --tcp-enabled 1 --udp-enabled 1'))
   for (const mode of ['--prepare-evidence', '--preview-run', '--confirm-run']) {
     assert.ok(notices[0].detail.includes(`NetConsoleBackend.exe --v2-syslog-prepare ${mode}`))
   }
