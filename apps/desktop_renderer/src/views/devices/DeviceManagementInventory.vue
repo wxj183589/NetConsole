@@ -1,0 +1,186 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { MoreFilled, Plus, Refresh, View } from '@element-plus/icons-vue'
+import ContextPanel from '../../components/workspace/ContextPanel.vue'
+import NcDataTable from '../../components/table/NcDataTable.vue'
+import type { NcTableColumn } from '../../components/table/NcTableColumn'
+import DeviceGroupPanel from './DeviceGroupPanel.vue'
+import DevicePaneDivider from './DevicePaneDivider.vue'
+import { deviceDensityOptions, deviceLayoutKey, devicePaneLimits, readDeviceLayout } from './deviceLayout'
+import { loadUiPreference, readUiPreference, saveUiPreference } from '../../platform/uiPreferences'
+import type { InventoryDevice } from '../../api/v2DeviceInventory'
+import { useDeviceInventory } from './useDeviceInventory'
+
+const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string }>()
+const inventory = useDeviceInventory(props)
+const {
+  rows, tree, names, searchInput, group, kind, size, page, next, loading, loaded, error, organizationError,
+  selected, detail, detailLoading, detailError, load, loadOrganizations, searchDevices, selectGroup,
+  previousPage, nextPage, showDetail, closeDetail,
+} = inventory
+const labels: Record<string, string> = { switch: '交换机', ac: '无线控制器 AC', fit_ap: 'FIT-AP', mr: 'MR', other: '其他' }
+const organizationName = (row: InventoryDevice) => row.org_id === null ? '未分组' : names.value.get(String(row.org_id)) ?? '组织待核实'
+const columns: NcTableColumn<InventoryDevice>[] = [
+  { key: 'name', label: '设备名称', valueType: 'name', fixed: 'left', stretch: 'priority', stretchWeight: 5, minWidth: 220, maxWidth: 680 },
+  { key: 'primary_address', label: '管理 IP', valueType: 'ip', minWidth: 160, stretch: 'normal', displayValue: row => row.primary_address ?? '—' },
+  { key: 'backup_address', label: '备用管理 IP', valueType: 'ip', minWidth: 160, stretch: 'normal', displayValue: row => row.backup_address ?? '—' },
+  { key: 'kind', label: '设备类型', valueType: 'text', minWidth: 132, displayValue: row => labels[row.kind] ?? '未分类' },
+  { key: 'organization', label: '组织归属', valueType: 'text', minWidth: 160, displayValue: organizationName },
+  { key: 'retired', label: '资源状态', valueType: 'status', cellKind: 'tag', width: 112, stretch: 'none' },
+  { key: 'actions', label: '操作', valueType: 'actions', cellKind: 'actions', actionLabels: ['详情', '编辑', '更多'], width: 184, fixed: 'right', stretch: 'none' },
+]
+const layout = ref(readDeviceLayout(readUiPreference(deviceLayoutKey, null)))
+const workspaceElement = ref<HTMLElement>()
+const workspaceWidth = ref(0)
+const groupWidthPreview = ref<number | null>(null)
+const groupExpandedOverride = ref<boolean | null>(null)
+let layoutEdited = false
+const narrowWorkspace = computed(() => workspaceWidth.value > 0 && workspaceWidth.value < 1100)
+const wideWorkspace = computed(() => workspaceWidth.value >= 2000)
+const groupExpanded = computed(() => groupExpandedOverride.value ?? !narrowWorkspace.value)
+const groupWidth = computed(() => groupWidthPreview.value ?? layout.value.groupWidth ?? (wideWorkspace.value ? 232 : 200))
+const contextWidth = computed(() => layout.value.contextWidth ?? (wideWorkspace.value ? 384 : 320))
+function setLayout(patch: Partial<typeof layout.value>) {
+  layoutEdited = true
+  layout.value = { ...layout.value, ...patch }
+  void saveUiPreference(deviceLayoutKey, { ...layout.value }).catch(() => undefined)
+}
+watch(workspaceElement, (element, _, cleanup) => {
+  if (!element || typeof ResizeObserver === 'undefined') return
+  const observer = new ResizeObserver(([entry]) => { if (entry) workspaceWidth.value = Math.round(entry.contentRect.width) })
+  observer.observe(element)
+  cleanup(() => observer.disconnect())
+})
+let mounted = true
+onMounted(async () => {
+  const stored = await loadUiPreference(deviceLayoutKey, layout.value)
+  if (mounted && !layoutEdited) layout.value = readDeviceLayout(stored)
+})
+onBeforeUnmount(() => { mounted = false })
+const currentRow = computed(() => rows.value.find(row => String(row.device_id) === selected.value))
+function refresh() { void loadOrganizations(); void load(true) }
+function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
+  if (currentRow.value && !detailLoading.value) void showDetail(currentRow.value, part)
+}
+</script>
+
+<template>
+  <section class="device-management" :data-density="layout.density" aria-label="设备管理">
+    <div ref="workspaceElement" class="device-workspace" :class="{ 'is-narrow': narrowWorkspace }"
+      :style="{ '--device-group-width': groupWidth + 'px', '--device-context-width': contextWidth + 'px' }">
+      <DeviceGroupPanel id="device-group-pane" :groups="[]" :counts="[]" :organization-tree="tree"
+        :selection="group ? [group] : []" :expanded="groupExpanded" manage-disabled
+        @select="selectGroup" @toggle="groupExpandedOverride = !groupExpanded">
+        <el-alert v-if="organizationError" :title="organizationError" type="error" :closable="false">
+          <el-button link @click="loadOrganizations()">重试</el-button>
+        </el-alert>
+      </DeviceGroupPanel>
+      <DevicePaneDivider v-if="groupExpanded && !narrowWorkspace" label="调整组织结构宽度" controls="device-group-pane"
+        side="left" :width="groupWidth" v-bind="devicePaneLimits.group"
+        @preview="groupWidthPreview = $event" @resize="setLayout({ groupWidth: $event })" />
+      <div class="device-main">
+        <div class="content-card device-list-heading">
+          <div class="device-heading-title"><h1>设备管理</h1><small>基础资料 · 只读</small></div>
+          <div class="action-bar">
+            <el-button type="primary" :icon="Plus" disabled title="当前运行范围未授权写入">新建设备</el-button>
+            <el-button :icon="Refresh" :loading="loading" @click="refresh">刷新</el-button>
+            <el-button disabled title="当前运行范围未授权导入">导入</el-button>
+            <el-button disabled title="当前运行范围未授权导出">导出</el-button>
+            <el-dropdown trigger="click">
+              <el-button :icon="MoreFilled">更多操作</el-button>
+              <template #dropdown><el-dropdown-menu>
+                <el-dropdown-item v-for="option in deviceDensityOptions" :key="option.value"
+                  :disabled="layout.density === option.value" @click="setLayout({ density: option.value })">{{ option.label }}</el-dropdown-item>
+                <el-dropdown-item disabled>分组管理（未授权）</el-dropdown-item>
+                <el-dropdown-item disabled>批量更新设备（未授权）</el-dropdown-item>
+              </el-dropdown-menu></template>
+            </el-dropdown>
+          </div>
+        </div>
+        <div class="content-card filters filters--compact">
+          <div class="filter-core-row inventory-filter-row">
+            <el-input v-model="searchInput" maxlength="100" clearable aria-label="搜索名称或地址"
+              placeholder="搜索名称或地址" @keyup.enter="searchDevices" @clear="searchDevices" />
+            <el-button :disabled="loading" @click="searchDevices">搜索</el-button>
+            <el-select v-model="kind" clearable placeholder="全部类型" aria-label="设备类型">
+              <el-option v-for="(label, value) in labels" :key="value" :value="value" :label="label" />
+            </el-select>
+          </div>
+        </div>
+        <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon>
+          <el-button link @click="load()">重试</el-button>
+        </el-alert>
+        <div v-loading="loading && loaded" class="content-card table-card" :aria-busy="loading">
+          <div class="device-table-host" tabindex="-1">
+            <el-skeleton v-if="loading && !loaded" :rows="6" />
+            <el-empty v-else-if="!rows.length" :description="error ? '设备资料暂不可用' : '没有符合条件的设备'" />
+            <NcDataTable v-else :stripe="false" compact table-id="device-inventory-v2" route-key="/devices"
+              :data="rows" :columns="columns" row-key="device_id" height="100%" @row-dblclick="showDetail($event)">
+              <template #cell-retired="{ row }"><span class="device-status-pill" :data-tone="row.retired ? 'warning' : 'info'">{{ row.retired ? '已退役' : '在库' }}</span></template>
+              <template #cell-actions="{ row }">
+                <div class="device-row-actions">
+                  <el-button link type="primary" :icon="View" @click="showDetail(row)">详情</el-button>
+                  <el-button link disabled title="当前运行范围未授权写入">编辑</el-button>
+                  <el-dropdown trigger="click"><el-button link :icon="MoreFilled">更多</el-button>
+                    <template #dropdown><el-dropdown-menu><el-dropdown-item @click="showDetail(row)">设备资料</el-dropdown-item>
+                      <el-dropdown-item disabled>永久删除（未授权）</el-dropdown-item>
+                    </el-dropdown-menu></template>
+                  </el-dropdown>
+                </div>
+              </template>
+            </NcDataTable>
+          </div>
+          <div class="inventory-pagination">
+            <span>第 {{ page }} 页 · 当前 {{ rows.length }} 台</span>
+            <el-select v-model="size" aria-label="每页设备数"><el-option v-for="n in [20, 50, 100, 200]" :key="n" :label="n + ' 台/页'" :value="n" /></el-select>
+            <el-button :disabled="loading || page <= 1" @click="previousPage">上一页</el-button>
+            <el-button :disabled="loading || next === null" @click="nextPage">下一页</el-button>
+          </div>
+        </div>
+      </div>
+      <div v-if="selected" class="device-detail-drawer" @keydown.esc.stop="closeDetail">
+        <ContextPanel :preferred-width="contextWidth" id="device-context-pane" mode="open" kind="device" title="设备详情"
+          @update:mode="mode => { if (mode === 'closed') closeDetail() }">
+          <div class="device-context-body">
+            <el-skeleton v-if="detailLoading && !detail" :rows="4" />
+            <el-alert v-if="detailError" :title="detailError" type="error" :closable="false" />
+            <template v-if="detail">
+              <div class="device-detail-summary"><h2>{{ detail.device.name }}</h2><span class="device-status-pill">{{ detail.device.retired ? '已退役' : '在库' }}</span></div>
+              <section class="device-detail-section"><h3>基础资料</h3><dl>
+                <dt>组织</dt><dd>{{ detail.device.org_id === null ? '未分组' : names.get(String(detail.device.org_id)) ?? '组织待核实' }}</dd>
+                <dt>类型</dt><dd>{{ labels[detail.device.kind] ?? '未分类' }}</dd>
+                <template v-if="detail.device.kind === 'fit_ap'"><dt>关联 AC</dt><dd>{{ detail.controller_name ?? '未关联' }}</dd></template>
+              </dl></section>
+              <section class="device-detail-section"><h3>管理地址</h3><dl>
+                <template v-for="address in detail.addresses.items" :key="String(address.address_id)">
+                  <dt>{{ address.role === 'PRIMARY' ? '主管理地址' : '备用管理地址' }}</dt><dd class="device-address">{{ address.address }}</dd>
+                </template>
+              </dl><p v-if="!detail.addresses.items.length">未配置管理地址</p>
+                <el-button v-if="detail.addresses.has_more" link :disabled="detailLoading" @click="moreDetail('addresses')">加载更多地址</el-button>
+              </section>
+              <section class="device-detail-section"><h3>端口</h3>
+                <p v-if="!detail.ports.items.length">暂无端口资料</p>
+                <ul class="inventory-related-list"><li v-for="port in detail.ports.items" :key="String(port.port_id)">{{ port.name }}</li></ul>
+                <el-button v-if="detail.ports.has_more" link :disabled="detailLoading" @click="moreDetail('ports')">加载更多端口</el-button>
+              </section>
+              <section v-if="detail.device.kind === 'ac'" class="device-detail-section"><h3>关联 FIT-AP</h3>
+                <p v-if="!detail.fit_aps.items.length">暂无关联 FIT-AP</p>
+                <ul class="inventory-related-list"><li v-for="ap in detail.fit_aps.items" :key="String(ap.device_id)">{{ ap.name }}<span v-if="ap.retired"> · 已退役</span></li></ul>
+                <el-button v-if="detail.fit_aps.has_more" link :disabled="detailLoading" @click="moreDetail('fit_aps')">加载更多 FIT-AP</el-button>
+              </section>
+              <div class="device-detail-actions"><el-button disabled>编辑</el-button></div>
+            </template>
+          </div>
+        </ContextPanel>
+      </div>
+    </div>
+  </section>
+</template>
+
+<style scoped src="./deviceWorkspace.css"></style>
+<style scoped>
+.inventory-filter-row { grid-template-columns: minmax(180px, 2fr) auto minmax(120px, 1fr); }
+.inventory-pagination { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-end; gap: 8px; padding: 8px 12px 0; }
+.inventory-pagination :deep(.el-select) { width: 120px; }
+.inventory-related-list { padding-inline-start: 20px; overflow-wrap: anywhere; }
+</style>

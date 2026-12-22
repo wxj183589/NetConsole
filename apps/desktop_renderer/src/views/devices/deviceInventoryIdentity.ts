@@ -1,0 +1,36 @@
+import type { IntegerCatalogOrganization, IntegerWireId } from '../../api/v2IntegerCatalog'
+
+export interface OrganizationTreeItem { id: string; label: string; children: OrganizationTreeItem[] }
+
+export function identity(value: IntegerWireId | null): string {
+  if (value === null) return ''
+  if (typeof value === 'number' && (!Number.isSafeInteger(value) || value <= 0)) throw new Error('设备身份数据无效')
+  if (!/^[1-9][0-9]{0,18}$/.test(String(value)) || BigInt(value) > 9223372036854775807n) throw new Error('设备身份数据无效')
+  return String(value)
+}
+export function organizationTree(items: IntegerCatalogOrganization[]): OrganizationTreeItem[] {
+  const byId = new Map<string, OrganizationTreeItem>()
+  const parents = new Map<string, string>()
+  for (const item of items) {
+    const id = identity(item.org_id)
+    if (byId.has(id)) throw new Error('组织结构身份重复')
+    byId.set(id, { id, label: item.name, children: [] })
+    parents.set(id, identity(item.parent_org_id))
+  }
+  const root: OrganizationTreeItem[] = []
+  const verified = new Set<string>()
+  for (const [id, node] of byId) {
+    let parent = parents.get(id)!
+    if (!parent) { root.push(node); verified.add(id); continue }
+    const visited = new Set([id])
+    while (parent && !verified.has(parent)) {
+      if (visited.has(parent) || !byId.has(parent)) throw new Error('组织结构关系无效')
+      visited.add(parent)
+      parent = parents.get(parent)!
+    }
+    for (const checked of visited) verified.add(checked)
+    byId.get(parents.get(id)!)!.children.push(node)
+  }
+  return root
+}
+
