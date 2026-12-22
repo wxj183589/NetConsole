@@ -262,6 +262,33 @@ def test_quick_ping_unconfirmed_owner_is_retained_through_product_close(enrolled
     assert calls == ["factory", "run", "release", "release"]
 
 
+def test_managed_quick_ping_probes_preserve_owner_until_exact_confirmation(enrolled):
+    _, issue = enrolled
+    calls = []
+    confirmed = False
+
+    class ApprovedApplication:
+        def run(self):
+            calls.append("run")
+            raise RuntimeError("synthetic incomplete run")
+
+        def release_after_confirmed_exit(self):
+            calls.append("release")
+            return confirmed
+
+    with _open(issue(), quick_ping_application_factory=ApprovedApplication) as app, TestClient(app) as client:
+        params = {"site_id": str(_SITE), "launch_id": _LAUNCH}
+        path = "/api/v2/integer/quick-ping/start"
+        assert client.post(path, params=params, headers=_HEADERS).status_code == 503
+        assert app.state.probe_owned_shutdown() == "pending"
+        assert app.state.probe_owned_shutdown() == "pending"
+        assert client.post(path, params=params, headers=_HEADERS).status_code == 503
+        confirmed = True
+        assert app.state.probe_owned_shutdown() == "closed"
+        assert app.state.probe_owned_shutdown() == "closed"
+    assert calls == ["run", "release", "release", "release", "release"]
+
+
 def test_quick_ping_product_rejects_new_start_after_one_shot_or_shutdown(enrolled):
     _, issue = enrolled
     params = {"site_id": str(_SITE), "launch_id": _LAUNCH}
@@ -771,7 +798,8 @@ def test_managed_catalog_bad_or_unapproved_input_never_announces_listener(enroll
         assert output.getvalue() == '{"event":"startup-blocked"}\n'
 
 
-def test_managed_child_never_emits_closed_when_product_owner_cannot_drain(enrolled, monkeypatch):
+@pytest.mark.parametrize("eventual", [False, True])
+def test_managed_child_never_emits_closed_when_product_owner_cannot_drain(enrolled, monkeypatch, eventual):
     import json
     from io import StringIO
 
@@ -782,10 +810,32 @@ def test_managed_child_never_emits_closed_when_product_owner_cannot_drain(enroll
     enrollment = issue()
     notices = []
 
+    probes = []
+    output = StringIO()
+
+    def probe():
+        probes.append("probe")
+        assert "listener closed" not in notices
+        assert "closed" not in output.getvalue()
+        return "pending" if len(probes) < 3 else "closed"
+
+    def wait(delay):
+        assert delay >= 0.1
+        assert probes and notices == ["stop"]
+        assert "closed" not in output.getvalue()
+
     @contextmanager
     def incomplete_owner(*_args, **_kwargs):
-        yield SimpleNamespace(state=SimpleNamespace(request_quick_ping_shutdown=lambda: notices.append("stop")))
-        raise RuntimeError("synthetic unconfirmed owner")
+        state = SimpleNamespace(request_quick_ping_shutdown=lambda: notices.append("stop"))
+        if eventual:
+            state.probe_owned_shutdown = probe
+        yield SimpleNamespace(state=state)
+        if eventual:
+            assert len(probes) == 3
+        else:
+            raise RuntimeError("synthetic unconfirmed owner")
+
+    monkeypatch.setattr(child, "sleep", wait)
 
     class FakeSocket:
         def bind(self, address):
@@ -821,11 +871,12 @@ def test_managed_child_never_emits_closed_when_product_owner_cannot_drain(enroll
         "control_volume_id": f"{_VOLUME:016x}", "control_file_id": "1" * 32,
         "site_id": str(_SITE), "session_token": _TOKEN, "launch_id": _LAUNCH,
     }
-    output = StringIO()
-    assert child.serve_from_parent(StringIO(json.dumps(wire) + "\n"), output, app_owner=incomplete_owner) == 1
+    assert child.serve_from_parent(StringIO(json.dumps(wire) + "\n"), output, app_owner=incomplete_owner) == (
+        0 if eventual else 1
+    )
     assert notices == ["stop", "listener closed"]
     assert [json.loads(line)["event"] for line in output.getvalue().splitlines()] == [
-        "listening", "shutdown-unconfirmed",
+        "listening", "closed" if eventual else "shutdown-unconfirmed",
     ]
 
 

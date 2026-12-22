@@ -243,3 +243,21 @@ Closing or switching the owned Catalog signals stop and never announces
 a confirmed close when Heartbeat ownership is unconfirmed. The separate
 independent operator provisioning mechanism and prior-history read
 authorization remain prerequisites rather than self-issued grants.
+
+### Managed child shutdown ownership
+
+After private parent shutdown/EOF the managed Catalog child cancels admission
+and stops the HTTP server. A bounded drain probe observes the same owned
+Quick Ping, Heartbeat and Syslog owners under their lifecycle locks. While
+any owner's native exit/drain remains unknown, the child keeps its actual
+Catalog context, process budget and held native reservations; it retries
+only cleanup, never dispatches another run. Pending is silent on stdout:
+the parent can time out observationally and retry its wait without resending
+shutdown or introducing an invalid protocol event. Only positively confirmed
+clean drain and successful context cleanup permit the exact `closed` event
+and exit code 0. When native Syslog positively releases ingress and file
+ownership but fails durable finalization, it remains a failed shutdown
+(exit 1 without `closed`), not an indefinitely retained idle process or a
+successful seal. Unknown child ownership is not converted into an exit
+witness. External force-termination or power loss are not solved by this
+in-process retention mechanism.

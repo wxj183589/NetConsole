@@ -9,6 +9,7 @@ from pathlib import Path
 import socket
 import sys
 from threading import Thread
+from time import sleep
 from typing import TextIO
 
 import uvicorn
@@ -310,7 +311,19 @@ def serve_from_parent(
             ))
             Thread(target=stop, name="v2-catalog-owned-control", daemon=True).start()
             failed = "shutdown-unconfirmed"
-            server.run(sockets=[listener])
+            try:
+                server.run(sockets=[listener])
+            finally:
+                probe = getattr(app.state, "probe_owned_shutdown", None)
+                if callable(probe):
+                    # HTTP is no longer serving new work. Keep this exact
+                    # ExitStack alive through any unresolved owned operation;
+                    # EOF from the parent is an instruction to drain, not
+                    # permission to release native reservations prematurely.
+                    # A pending protocol event would invalidate the parent's
+                    # eventual exact closed proof, so pending is silent.
+                    while probe() == "pending":
+                        sleep(0.25)
             if not server.started:
                 _event(output, failed)
                 return 1
