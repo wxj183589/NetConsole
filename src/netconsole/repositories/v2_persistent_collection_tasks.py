@@ -19,7 +19,7 @@ from netconsole.repositories.v2_integer_foundation import (
 )
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_live_journals
 
-_OPERATIONS = frozenset({"FIT_AP_OPTICAL", "SWITCH_LLDP"})
+_OPERATIONS = frozenset({"FIT_AP_OPTICAL", "SWITCH_LLDP", "AC_MESH_LINK", "MR_MESH_LINK"})
 _ROLES = frozenset({"PRIMARY", "BACKUP"})
 _HEX32 = re.compile(r"[0-9a-f]{32}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
@@ -169,6 +169,39 @@ def admit_collection_task(
     return CollectionAdmission(values[0], task_id, values[1], operation, values[2], values[3], values[4], values[5], role)
 
 
+def bind_existing_collection_task(
+    site: _ReadOnlySite, *, task_id: int, session_id: int, operation: str,
+    source_id: int, generation_id: int, device_id: int, address_id: int, role: str,
+    admitted_at_ns: int | None = None,
+) -> CollectionAdmission:
+    """Attach an already-admitted mature task to the shared collector index."""
+    task = _positive(task_id, "task_id")
+    values = _validate_scope(site, operation, session_id, source_id, generation_id, device_id, address_id, role)
+    stamp = _positive(time_ns() if admitted_at_ns is None else admitted_at_ns, "admitted_at_ns")
+    expected = (task, values[1], operation, values[2], values[3], values[4], values[5], role)
+    with _tasks_transaction(site) as db:
+        row = db.execute(
+            """SELECT t.task_id,s.session_id,s.source_id,s.generation_id,ca.operation,ca.source_id,
+                      ca.generation_id,ca.device_id,ca.address_id,ca.role
+               FROM tasks AS t JOIN sessions AS s ON s.task_id=t.task_id
+               LEFT JOIN collection_admissions AS ca ON ca.task_id=t.task_id
+               WHERE t.task_id=? AND s.session_id=?""", (task, values[1]),
+        ).fetchone()
+        if row is None or row[:4] != (task, values[1], values[2], values[3]):
+            raise ValueError("existing collection task/session scope differs")
+        existing = row[4:]
+        if existing != (None, None, None, None, None, None) and existing != expected[2:]:
+            raise ValueError("existing collection admission scope differs")
+        if existing == (None, None, None, None, None, None):
+            db.execute(
+                """INSERT INTO collection_admissions(
+                    task_id,session_id,operation,source_id,generation_id,device_id,address_id,role,admitted_at_ns
+                ) VALUES (?,?,?,?,?,?,?,?,?)""",
+                (task, values[1], operation, values[2], values[3], values[4], values[5], role, stamp),
+            )
+    return CollectionAdmission(values[0], task, values[1], operation, values[2], values[3], values[4], values[5], role)
+
+
 def transition_collection_task(site: _ReadOnlySite, admission: CollectionAdmission, *, expected: str, state: str) -> None:
     if type(admission) is not CollectionAdmission or admission.site_id != site.site_id:
         raise ValueError("collection task is outside the active site")
@@ -199,7 +232,7 @@ def finish_collection_task(
     site: _ReadOnlySite, admission: CollectionAdmission, *, outcome: str, fact_count: int | None = None,
     raw_receipt_sha256: str | None = None, raw_file_id: str | None = None,
     receipt_file_id: str | None = None, raw_locator: str | None = None, error_code: str | None = None,
-    observed_at_ns: int | None = None,
+    observed_at_ns: int | None = None, advance_task_state: bool = True,
 ) -> None:
     if outcome not in {"OBSERVED", "RAW_ONLY", "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED"}:
         raise ValueError("invalid collection task outcome")
@@ -249,6 +282,8 @@ def finish_collection_task(
             (completed, outcome, fact_count, raw_receipt_sha256, raw_file_id, receipt_file_id, raw_locator, error_code, admission.task_id),
         ).rowcount != 1:
             raise ValueError("collection admission disappeared before completion")
+        if not advance_task_state:
+            return
         current = db.execute("SELECT state FROM tasks WHERE task_id=?", (admission.task_id,)).fetchone()
         if current == (state,):
             return
@@ -351,7 +386,10 @@ def read_collection_raw(site: _ReadOnlySite, task_id: int) -> tuple[CollectionHi
     if len(payload) > 4 * 1024 * 1024 or len(receipt) > 4096 or sha256(receipt).hexdigest() != item.raw_receipt_sha256:
         raise ValueError("collection History Raw receipt digest differs")
     metadata = json.loads(receipt)
-    expected_kind = {"FIT_AP_OPTICAL": "fit-ap-optical", "SWITCH_LLDP": "switch-lldp"}[item.operation]
+    expected_kind = {
+        "FIT_AP_OPTICAL": "fit-ap-optical", "SWITCH_LLDP": "switch-lldp",
+        "AC_MESH_LINK": "ac-mesh-link-v9", "MR_MESH_LINK": "mr-mesh-link-command",
+    }[item.operation]
     if not isinstance(metadata, dict) or metadata.get("kind") != expected_kind or metadata.get("raw_sha256") != sha256(payload).hexdigest():
         raise ValueError("collection History Raw payload differs from its receipt")
     return item, payload

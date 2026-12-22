@@ -137,6 +137,14 @@ def test_verified_raw_first_history_idempotence_and_exact_read(native_mr):
         mesh.read_mr_mesh(approval)
     assert mesh.project_mr_mesh(approval) == 2
     assert mesh.project_mr_mesh(approval) == 2
+    with closing(site._open("tasks")) as db:
+        assert db.execute(
+            "SELECT operation,outcome,fact_count FROM collection_admissions WHERE task_id=11",
+        ).fetchone() == ("MR_MESH_LINK", "OBSERVED", 2)
+    with closing(site._open("history")) as db:
+        assert db.execute(
+            "SELECT operation,outcome,fact_count,raw_locator FROM collection_history_index WHERE task_id=11",
+        ).fetchone() == ("MR_MESH_LINK", "OBSERVED", 2, "mr_mesh_link/session-12/1.raw")
     rows = mesh.read_mr_mesh(approval)
     assert len(rows) == 2 and rows[0][3:8] == (slot.target.device_id,slot.target.address_id,
         slot.target.source.source_id,slot.target.source.generation_id,1797897600123456789)

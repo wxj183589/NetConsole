@@ -23,6 +23,7 @@ from netconsole.repositories.v2_persistent_ac_mesh_link import (
     IntegerAcMeshTarget, current_ac_mesh_address, exact_ac_mesh_task_state, publish_ac_mesh_observations, read_ac_mesh_observations,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
+from netconsole.repositories.v2_persistent_collection_tasks import bind_existing_collection_task, finish_collection_task
 from netconsole.services.ac.mesh_link_v2 import C08_MESH_V9, needs_mesh_v5_fallback
 from netconsole.services.vehicle_mr_online import H3CComwareV9VehicleMrMeshLinkParser
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
@@ -232,10 +233,32 @@ def publish_ac_mesh(projection: AcMeshProjection, *, stop: Event) -> int:
     with _verified_history(projection, write=True) as (site, rows, state):
         if stop.is_set():
             raise AcMeshAnalysisDeferred(projection)
+        slot = projection.slot
+        admission = bind_existing_collection_task(
+            site, task_id=slot.task_id, session_id=slot.session_id, operation="AC_MESH_LINK",
+            source_id=slot.target.source.source_id, generation_id=slot.target.source.generation_id,
+            device_id=slot.target.ac_id, address_id=slot.target.address_id, role=slot.target.role,
+        )
         # A completed task is immutable: verify previously committed facts on retry.
         if state == "COMPLETED":
-            return len(read_ac_mesh_observations(site, rows))
-        return publish_ac_mesh_observations(site, rows)
+            count = len(read_ac_mesh_observations(site, rows))
+            finish_collection_task(
+                site, admission, outcome="OBSERVED", fact_count=count,
+                raw_receipt_sha256=projection.receipt_sha256, raw_file_id=slot.raw_file_id,
+                receipt_file_id=slot.receipt_file_id,
+                raw_locator=f"ac_mesh_link/session-{slot.session_id}/{slot.sequence}.raw",
+                observed_at_ns=rows[0][7], advance_task_state=False,
+            )
+            return count
+        count = publish_ac_mesh_observations(site, rows)
+        finish_collection_task(
+            site, admission, outcome="OBSERVED", fact_count=count,
+            raw_receipt_sha256=projection.receipt_sha256, raw_file_id=slot.raw_file_id,
+            receipt_file_id=slot.receipt_file_id,
+            raw_locator=f"ac_mesh_link/session-{slot.session_id}/{slot.sequence}.raw",
+            observed_at_ns=rows[0][7], advance_task_state=False,
+        )
+        return count
 
 
 def run_ac_mesh(slot: AcMeshSlot, *, session: AcMeshHostSession, budget: ResourceBudget,

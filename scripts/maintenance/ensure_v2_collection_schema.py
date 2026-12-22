@@ -1,7 +1,8 @@
 """Add the shared V2 collector schema to an already-built V2 development root.
 
-This is deliberately additive: it refuses missing/invalid site identity, never
-drops or rewrites a table, and creates a SQLite backup before each mutation.
+This is deliberately additive: it refuses missing/invalid site identity, only
+upgrades the known empty/first-version collector CHECK transactionally, and
+creates a SQLite backup before each mutation.
 """
 
 from __future__ import annotations
@@ -32,6 +33,33 @@ def _verify_table(db: sqlite3.Connection, name: str, ddl: str) -> bool:
     return True
 
 
+def _upgrade_collection_table(db: sqlite3.Connection, name: str, ddl: str) -> bool:
+    """Upgrade the first-version operation CHECK while preserving every row."""
+    row = db.execute(
+        "SELECT sql FROM sqlite_schema WHERE type='table' AND name=?", (name,),
+    ).fetchone()
+    if row is None or _norm(row[0]) == _norm(ddl):
+        return False
+    legacy = ddl.replace(
+        "('FIT_AP_OPTICAL','SWITCH_LLDP','AC_MESH_LINK','MR_MESH_LINK')",
+        "('FIT_AP_OPTICAL','SWITCH_LLDP')",
+    )
+    if _norm(row[0]) != _norm(legacy) or db.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name=?", (name,),
+    ).fetchone():
+        raise ValueError(f"existing table {name} differs from the V2 contract")
+    columns = [item[1] for item in db.execute(f"PRAGMA table_info({name})").fetchall()]
+    quoted = ",".join('"' + column.replace('"', '""') + '"' for column in columns)
+    old_name = f"{name}__v1"
+    if db.execute("SELECT 1 FROM sqlite_schema WHERE name=?", (old_name,)).fetchone():
+        raise ValueError(f"legacy upgrade target already exists: {old_name}")
+    db.execute(f"ALTER TABLE {name} RENAME TO {old_name}")
+    db.execute(ddl)
+    db.execute(f"INSERT INTO {name}({quoted}) SELECT {quoted} FROM {old_name}")
+    db.execute(f"DROP TABLE {old_name}")
+    return True
+
+
 def _backup(source: Path, destination: Path) -> None:
     destination.parent.mkdir(parents=True, exist_ok=True)
     if destination.exists():
@@ -57,7 +85,9 @@ def _mutate(path: Path, site_id: int, domain: str, statements: tuple[tuple[str, 
         db.execute("BEGIN IMMEDIATE")
         try:
             for name, ddl in statements:
-                if not _verify_table(db, name, ddl):
+                if _upgrade_collection_table(db, name, ddl):
+                    created.append(f"{name}:upgraded")
+                elif not _verify_table(db, name, ddl):
                     db.execute(ddl)
                     created.append(name)
             for name, table, ddl in indexes:
@@ -109,7 +139,9 @@ def migrate(root: Path, site_ids: tuple[int, ...], backup_root: Path) -> list[tu
         ))
         created.extend(_mutate(
             site / "history.sqlite3", site_id, "history",
-            (("collection_history_index", foundation._COLLECTION_HISTORY_INDEX_DDL),),
+            (("collection_history_index", foundation._COLLECTION_HISTORY_INDEX_DDL),
+             ("ac_mesh_link_observations", foundation._AC_MESH_LINK_DDL),
+             ("mr_mesh_link_observations", foundation._MR_MESH_LINK_DDL)),
             (("collection_history_target_time", "collection_history_index", foundation._COLLECTION_HISTORY_LOOKUP_DDL),),
         ))
         results.append((site_id, tuple(created)))

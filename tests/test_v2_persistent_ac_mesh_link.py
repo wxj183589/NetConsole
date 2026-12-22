@@ -142,6 +142,14 @@ def test_capture_before_publish_and_exact_cold_read(native_ac):
         mesh.read_ac_mesh(projection)
     assert mesh.publish_ac_mesh(projection, stop=Event()) == 1
     assert mesh.publish_ac_mesh(projection, stop=Event()) == 1
+    with closing(site._open("tasks")) as db:
+        assert db.execute(
+            "SELECT operation,outcome,fact_count FROM collection_admissions WHERE task_id=11",
+        ).fetchone() == ("AC_MESH_LINK", "OBSERVED", 1)
+    with closing(site._open("history")) as db:
+        assert db.execute(
+            "SELECT operation,outcome,fact_count,raw_locator FROM collection_history_index WHERE task_id=11",
+        ).fetchone() == ("AC_MESH_LINK", "OBSERVED", 1, "ac_mesh_link/session-12/1.raw")
     rows = mesh.read_ac_mesh(projection)
     assert len(rows) == 1
     assert rows[0][3:7] == (slot.target.ac_id, slot.target.address_id, slot.target.source.source_id, slot.target.source.generation_id)

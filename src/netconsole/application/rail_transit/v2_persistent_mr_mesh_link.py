@@ -19,6 +19,7 @@ from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
+from netconsole.repositories.v2_persistent_collection_tasks import bind_existing_collection_task, finish_collection_task
 from netconsole.repositories.v2_persistent_mr_mesh_link import (
     IntegerMrMeshTarget, current_mr_mesh_scope, publish_mr_mesh_observations, read_mr_mesh_observations,
 )
@@ -140,9 +141,31 @@ def _held_verified_mr_observations(approval, *, publish):
 def project_mr_mesh(approval: ApprovedMrMeshProjection) -> int:
     """Publish exact positive observations, or verify immutable completed-task retry."""
     with _held_verified_mr_observations(approval, publish=True) as (site, rows, state):
+        slot = approval.slot
+        admission = bind_existing_collection_task(
+            site, task_id=slot.task_id, session_id=slot.session_id, operation="MR_MESH_LINK",
+            source_id=slot.target.source.source_id, generation_id=slot.target.source.generation_id,
+            device_id=slot.target.device_id, address_id=slot.target.address_id, role=slot.target.role,
+        )
         if state == "COMPLETED":
-            return len(read_mr_mesh_observations(site, rows))
-        return publish_mr_mesh_observations(site, rows)
+            count = len(read_mr_mesh_observations(site, rows))
+            finish_collection_task(
+                site, admission, outcome="OBSERVED", fact_count=count,
+                raw_receipt_sha256=approval.receipt_sha256, raw_file_id=slot.raw_file_id,
+                receipt_file_id=slot.receipt_file_id,
+                raw_locator=f"mr_mesh_link/session-{slot.session_id}/{slot.sequence}.raw",
+                observed_at_ns=rows[0][7], advance_task_state=False,
+            )
+            return count
+        count = publish_mr_mesh_observations(site, rows)
+        finish_collection_task(
+            site, admission, outcome="OBSERVED", fact_count=count,
+            raw_receipt_sha256=approval.receipt_sha256, raw_file_id=slot.raw_file_id,
+            receipt_file_id=slot.receipt_file_id,
+            raw_locator=f"mr_mesh_link/session-{slot.session_id}/{slot.sequence}.raw",
+            observed_at_ns=rows[0][7], advance_task_state=False,
+        )
+        return count
 
 
 def read_mr_mesh(approval: ApprovedMrMeshProjection):
