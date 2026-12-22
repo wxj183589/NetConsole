@@ -286,6 +286,11 @@ const effective = '${effective}'
 const siteId = '${siteId}'
 const scope = {site_id:siteId, launch_id:effective, ac_id:'1', fit_ap_id:'3', address_id:'4', role:'PRIMARY',
   address:'127.0.0.1', source_id:'1', generation_id:'2', controller_local_id:'8', target_local_id:'9'}
+const switchScope = {site_id:siteId, launch_id:effective, device_id:'7', address_id:'6', role:'PRIMARY',
+  address:'127.0.0.1', source_id:'1', generation_id:'2', local_device_id:'10'}
+let switchAccepted = false
+let switchDispatch
+let switchCollected = false
 let credentialAccepted = false
 let dispatchId
 let collected = false
@@ -300,6 +305,19 @@ input.on('line', line => {
     first = value
     if (first.launch_id === '${callerChoice}' || !/^[0-9a-f]{32}$/.test(first.launch_id)) return process.exitCode = 2
     server = createServer((req, res) => {
+      if (req.url.startsWith('/api/v2/integer/catalog/switch-lldp/collect?')) {
+        const query = new URL(req.url, 'http://127.0.0.1').searchParams
+        if (!switchAccepted || switchCollected || req.method !== 'POST' || req.headers['x-netconsole-session'] !== first.session_token
+            || req.headers['x-netconsole-switch-request'] !== switchDispatch || switchDispatch === dispatchId
+            || query.get('site_id') !== siteId || query.get('requested_launch_id') !== effective
+            || query.get('device_id') !== '7' || query.get('address_id') !== '6' || query.size !== 4) {
+          res.writeHead(403).end(); return
+        }
+        switchCollected = true
+        res.setHeader('Cache-Control', 'no-store')
+        res.end(JSON.stringify({site_id:siteId,launch_id:effective,device_id:'7',address_id:'6',status:'observed',count:1}))
+        return
+      }
       if (req.url.startsWith('/api/v2/integer/catalog/fit-ap-optical/collect?')) {
         const query = new URL(req.url, 'http://127.0.0.1').searchParams
         if (!credentialAccepted || collected || req.method !== 'POST' || req.headers['x-netconsole-session'] !== first.session_token
@@ -320,7 +338,7 @@ input.on('line', line => {
       res.end(JSON.stringify({model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',site_id:siteId,launch_id:effective}))
     })
     server.listen(0, '127.0.0.1', () => emit({event:'listening',port:server.address().port,site_id:siteId,
-      site_choices:[siteId],requested_launch_id:first.launch_id,launch_id:effective,export_directory:process.cwd(),fit_ap_credential_scope:scope}))
+      site_choices:[siteId],requested_launch_id:first.launch_id,launch_id:effective,export_directory:process.cwd(),fit_ap_credential_scope:scope,switch_lldp_credential_scope:switchScope}))
   } else if (value.command === 'export-static') {
     emit({event:'static-export',request_id:value.request_id,status:value.launch_id === effective && value.site_id === siteId ? 'saved' : 'failed'})
   } else if (value.command === 'provide-fit-ap-credential') {
@@ -328,6 +346,11 @@ input.on('line', line => {
       && value.username === 'fixture' && value.password === 'synthetic-secret' && value.port === 22
     if (credentialAccepted) dispatchId = value.request_id
     emit({event:'fit-ap-credential',request_id:value.request_id,status:credentialAccepted ? 'accepted' : 'failed'})
+  } else if (value.command === 'provide-switch-lldp-credential') {
+    switchAccepted = !switchAccepted && JSON.stringify(value.scope) === JSON.stringify(switchScope)
+      && value.username === 'switch-fixture' && value.password === 'synthetic-switch-secret' && value.port === 22
+    if (switchAccepted) switchDispatch = value.request_id
+    emit({event:'switch-lldp-credential',request_id:value.request_id,status:switchAccepted ? 'accepted' : 'failed'})
   } else if (value.command === 'shutdown') {
     clearTimeout(watchdog)
     input.close()
@@ -348,6 +371,12 @@ input.on('line', line => {
     assert.equal(owned.fitApCredentialScope.site_id, siteId)
     assert.equal(await owned.provideFitApCredential({ username:'fixture', password:'synthetic-secret', port:22 }), 'accepted')
     assert.equal(await owned.provideFitApCredential({ username:'fixture', password:'synthetic-secret', port:22 }), 'failed')
+    assert.equal(await owned.collectSwitchLldp(), 'failed')
+    assert.equal(owned.switchCredentialScope.device_id, '7')
+    assert.equal(await owned.provideSwitchCredential({ username:'switch-fixture', password:'synthetic-switch-secret', port:22 }), 'accepted')
+    assert.equal(await owned.provideSwitchCredential({ username:'switch-fixture', password:'synthetic-switch-secret', port:22 }), 'failed')
+    assert.equal(await owned.collectSwitchLldp(), 'observed')
+    assert.equal(await owned.collectSwitchLldp(), 'failed')
     assert.equal(await owned.collectFitApOptical(), 'observed')
     assert.equal(await owned.collectFitApOptical(), 'failed')
   } finally {

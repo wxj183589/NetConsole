@@ -113,7 +113,7 @@ def install_persistent_switch_lldp_route(
         try:
             return {
                 "site_id": encode_id(site.site_id), "launch_id": launch_id, "device_id": encode_id(switch),
-                "address_id": encode_id(address), **owner.run(),
+                "address_id": encode_id(address), **owner.run(dispatch_id=request.headers.get("x-netconsole-switch-request")),
             }
         except PermissionError:
             raise HTTPException(403, "operator switch LLDP approval unavailable", headers=_NO_STORE) from None

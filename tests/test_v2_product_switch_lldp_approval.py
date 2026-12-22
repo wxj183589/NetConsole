@@ -348,7 +348,7 @@ def switch_product_child(protected_switch, monkeypatch, tmp_path):
     wire = {"schema": 1, "profile": "persistent-readonly", "session_token": _TOKEN,
             "launch_id": _LAUNCH, "operator_directory": str(tmp_path / "NetConsole-V2-Operator")}
 
-    def exercise(callback, *, native_launch=True, session=None, credential_provider=None):
+    def exercise(callback, *, native_launch=True, session=None, credential_provider=None, prompt_mode=False):
         launch[0] = _LAUNCH if native_launch else None
         provider = ProductCollectorApprovalProvider(**(
             dict(switch_lldp_session=session, switch_lldp_credential_provider=credential_provider,
@@ -369,7 +369,7 @@ def switch_product_child(protected_switch, monkeypatch, tmp_path):
                             child.serve_from_parent(control, output, app_owner=owner_before_socket, **kwargs))
         out = StringIO()
         assert product_child.serve_product_from_parent(
-            StringIO(product._wire(wire).decode() + "\n"), out, product_approval_provider=provider,
+            StringIO(product._wire(wire).decode() + "\n"), out, product_approval_provider=None if prompt_mode else provider,
         ) == 1  # controlled fixture abort before binding the HTTP listener
         assert len(entered) == 1 and out.getvalue() == '{"event":"startup-blocked"}\n'
 
@@ -522,3 +522,57 @@ def test_current_scope_only_status_never_mints_grant_or_starts_capture(protected
     with TestClient(f.app(f.owner(session=Session()))) as client:
         assert client.get(path, params=f.params, headers=_HEADERS).json()["collection_available"] is False
     assert calls == ["capture"]
+
+def test_switch_product_prompt_exact_private_dispatch_and_local_ssh(switch_product_child, simulated_switch):
+    from io import StringIO
+    from netconsole.backend import v2_persistent_catalog_child as child
+
+    f, exercise = switch_product_child
+    port, commands, done = simulated_switch
+
+    def callback(app, kwargs):
+        owner = kwargs["switch_lldp_owner"]
+        pending = owner._credential_provider
+        scope = pending.scope
+        output = StringIO()
+        assert not pending.ready and not owner.collection_available()
+
+        def provide(scope, operation="switch-lldp"):
+            command = {"command": "provide-"+operation+"-credential", "request_id": "e"*32,
+                       "scope": scope, "port": port, "username": _USER, "password": _PASSWORD}
+            assert child._fit_ap_credential_command(
+                command, pending=pending, owner=owner, selection=f.selection, receipt=f.receipt,
+                launch_id=_LAUNCH, running=lambda: True, output=output, operation=operation,
+            )
+            assert not command and _PASSWORD not in output.getvalue()
+
+        with TestClient(app) as client:
+            assert client.post(_PATH+"/collect", params=f.params, headers=_HEADERS).status_code == 403
+            assert not f.proof.exists()
+            provide(scope | {"device_id": "999"})
+            provide(scope, "fit-ap")
+            assert not pending.ready
+            provide(scope)
+            assert pending.ready and not commands and not f.proof.exists()
+            assert '"status":"accepted"' in output.getvalue()
+            assert not owner.collection_available()
+            assert client.post(_PATH+"/collect", params=f.params, headers=_HEADERS).status_code == 403
+            assert client.post(_PATH+"/collect", params=f.params, headers=_HEADERS | {
+                "x-netconsole-switch-request": "f"*32,
+            }).status_code == 403
+            assert pending.ready and not f.proof.exists()
+            response = client.post(_PATH+"/collect", params=f.params, headers=_HEADERS | {
+                "x-netconsole-switch-request": "e"*32,
+            })
+            assert response.status_code == 200 and response.json()["count"] == 1, response.text
+            assert not pending.ready
+            assert client.get(_PATH, params=f.params, headers=_HEADERS).json()["status"] == "observed"
+            provide(scope)
+            assert output.getvalue().endswith('"status":"failed"}\n')
+        app.state.request_quick_ping_shutdown()
+        assert owner.shutdown_drained and app.state.probe_owned_shutdown() == "closed" and done.wait(3)
+
+    exercise(callback, prompt_mode=True)
+    assert commands.count(b"display lldp neighbor-information list") == 1
+    assert b"NEIGHBOR" in f.raw.read_bytes()
+    assert _PASSWORD.encode() not in f.raw.read_bytes() + f.proof.read_bytes()
