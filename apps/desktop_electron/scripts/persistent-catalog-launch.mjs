@@ -69,6 +69,30 @@ function canonicalSite(siteId) {
   return typeof siteId === 'string' && /^[1-9][0-9]{0,18}$/u.test(siteId) && BigInt(siteId) <= maxWireId
 }
 
+function canonicalLaunchId(value) {
+  return typeof value === 'string' && value.length === 32 && /^[0-9a-f]{32}$/u.test(value)
+}
+
+/** The launch ID is resolved only by this first-party child's private listener announcement. */
+export function resolveCatalogListeningLaunchId(surface, requestedLaunchId, announcement) {
+  if (!canonicalLaunchId(requestedLaunchId)) throw new Error('Invalid Catalog requested launch identity')
+  if (surface === 'product') {
+    // A protected one-use ticket may choose the effective identity. The
+    // original random parent challenge binds this announcement to our own
+    // spawn; it is not itself permission to collect. The child alone consumes
+    // independent authority, then the exact effective ID must pass readiness.
+    if (announcement?.requested_launch_id !== requestedLaunchId || !canonicalLaunchId(announcement?.launch_id)) {
+      throw new Error('Invalid owned product launch handoff')
+    }
+    return announcement.launch_id
+  }
+  if (surface !== 'catalog' || Object.hasOwn(announcement ?? {}, 'requested_launch_id')
+      || Object.hasOwn(announcement ?? {}, 'launch_id')) {
+    throw new Error('Unexpected Catalog launch handoff')
+  }
+  return requestedLaunchId
+}
+
 async function readBoundBody(response) {
   const reader = response.body?.getReader()
   if (!reader) throw new Error('Catalog readiness missing')
@@ -186,7 +210,8 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   let exportDirectory
   let importSiteId
   let siteId = fixedSelection ? undefined : validated.siteId
-  const launchId = randomBytes(16).toString('hex')
+  const requestedLaunchId = randomBytes(16).toString('hex')
+  let launchId = surface === 'catalog' ? requestedLaunchId : undefined
   const token = randomBytes(32).toString('base64url')
   const wireId = id => BigInt(id) <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(id) : id
   const selectionWire = fixedSelection ? {
@@ -225,7 +250,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   }
 
   function runAction(action, args, timeout) {
-    if (actionPending || actionUncertain || shutdown.requested() || childExited || protocolFailure) {
+    if (actionPending || actionUncertain || shutdown.requested() || childExited || protocolFailure || launchId === undefined) {
       return Promise.resolve('failed')
     }
     const requestId = randomBytes(16).toString('hex')
@@ -265,6 +290,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
         const msg = JSON.parse(line)
         if (msg?.event === 'listening' && Number.isInteger(msg.port) && announced === undefined
           && (fixedSelection ? canonicalSite(msg.site_id) : msg.site_id === undefined)) {
+          launchId = resolveCatalogListeningLaunchId(surface, requestedLaunchId, msg)
           announced = msg.port
           if (fixedSelection) {
             siteId = msg.site_id
@@ -306,11 +332,11 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   })
   try {
     child.stdin.write(JSON.stringify({
-      schema: 1, profile, ...selectionWire, session_token: token, launch_id: launchId,
+      schema: 1, profile, ...selectionWire, session_token: token, launch_id: requestedLaunchId,
     }) + '\n')
     const deadline = AbortSignal.timeout(timeoutMs)
     while (!deadline.aborted && !protocolFailure && !childExited) {
-      if (announced !== undefined && siteId !== undefined) {
+      if (announced !== undefined && siteId !== undefined && launchId !== undefined) {
         try {
           const baseUrl = await confirmCatalogReadiness({ port: announced, token, launchId, siteId, signal: deadline })
           if (!protocolFailure && !childExited) return Object.freeze({
