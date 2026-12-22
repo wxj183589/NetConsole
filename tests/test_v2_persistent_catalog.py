@@ -778,7 +778,7 @@ def test_windows_native_writer_stops_on_publication_failure_and_preserves_commit
             TrustedCatalogReceiptLocation(profile, pinned.volume_id, pinned.file_id), site_id,
         )
     receipt_value = {
-        "kind": "netconsole-v2-catalog-enrollment", "schema": 1, "site_id": str(site_id), "state": "READY",
+        "kind": "netconsole-v2-catalog-enrollment", "schema": 1, "site_id": encode_id(site_id), "state": "READY",
         "root": str(root), "site_schema": 3, "root_volume_id": result.root_volume_id,
         "root_file_id": result.root_file_id, "static_snapshot_sha256": result.static_snapshot_sha256,
         "ready_marker_sha256": result.ready_marker_sha256,
@@ -959,7 +959,7 @@ def test_windows_managed_product_child_real_write_api_roundtrip_and_restart(cont
             TrustedCatalogReceiptLocation(profile, pinned.volume_id, pinned.file_id), site_id,
         )
     receipt = {
-        "kind": "netconsole-v2-catalog-enrollment", "schema": 1, "site_id": str(site_id), "state": "READY",
+        "kind": "netconsole-v2-catalog-enrollment", "schema": 1, "site_id": encode_id(site_id), "state": "READY",
         "root": str(root), "site_schema": 3, "root_volume_id": result.root_volume_id,
         "root_file_id": result.root_file_id, "static_snapshot_sha256": result.static_snapshot_sha256,
         "ready_marker_sha256": result.ready_marker_sha256,
@@ -1097,11 +1097,18 @@ def test_windows_managed_product_child_real_write_api_roundtrip_and_restart(cont
     assert output.getvalue().splitlines()[-1] == '{"event":"closed"}'
 
     current = read_approved_catalog_receipt(selection.location, expected_site_id=site_id, expected_site_schema=3)
-    stage_launch(current, launch_ids[1])
+    prior_ticket = (profile / "product-native-launch-intent.json").read_bytes()
+    closed = json.loads((profile / f"product-native-launch-{launch_ids[0]}-closed.proof").read_bytes())
+    assert closed["successor_ready_marker_sha256"] == current.ready_marker_sha256
+    assert closed["successor_static_snapshot_sha256"] == current.static_snapshot_sha256
+    # No fixture overwrites the old ticket. The actual managed child must
+    # verify the prior close and rotate to the durable new generation itself.
     token, incoming, parent, thread, output, event, deadline, codes = start_child(launch_ids[1])
     try:
         status, ready = request(event["port"], token, "/api/v2/integer/ready", deadline=deadline)
-        assert status == 200 and ready["write_enabled"] is True and ready["launch_id"] == launch_ids[1]
+        assert status == 200 and ready["write_enabled"] is True
+        assert ready["launch_id"] == event["launch_id"] and event["launch_id"] not in launch_ids
+        assert (profile / f"product-native-launch-{launch_ids[0]}-retired.json").read_bytes() == prior_ticket
         status, persisted = request(
             event["port"], token, f"/api/v2/integer/catalog/devices/{device_id}?site_id={site_id}", deadline=deadline,
         )
