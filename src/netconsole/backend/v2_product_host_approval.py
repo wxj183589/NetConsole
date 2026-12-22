@@ -15,6 +15,7 @@ from netconsole.backend.v2_product_quick_ping_approval import (
 )
 from netconsole.backend.v2_product_quick_ping_completion import persist_product_quick_ping_completion
 from netconsole.backend.v2_product_heartbeat_approval import bind_product_heartbeat_factory
+from netconsole.backend.v2_product_heartbeat_history_approval import bind_product_heartbeat_history
 from netconsole.backend.v2_product_syslog_approval import build_product_native_syslog_approval
 from netconsole.backend.v2_product_syslog_history_approval import bind_product_syslog_history
 from netconsole.backend.v2_product_syslog_evidence import (
@@ -98,6 +99,7 @@ class ProductCollectorApprovalProvider:
         syslog = self._syslog.bind(selection, receipt, launch_id) if allow_launch_bound else None
         syslog_history = bind_product_syslog_history(selection, receipt, launch_id)
         heartbeat = bind_product_heartbeat_factory(selection, receipt, launch_id) if allow_launch_bound else None
+        heartbeat_history = bind_product_heartbeat_history(selection, receipt, launch_id)
         prior_history = None
         try:
             with _hold_product_quick_ping_history_approval(selection, receipt, launch_id) as approved_history:
@@ -117,13 +119,14 @@ class ProductCollectorApprovalProvider:
         except (OSError, ValueError, TypeError, RuntimeError):
             # An unavailable or malformed Quick Ping grant never enables a
             # writable operation and leaves the existing Catalog lease intact.
-            if prior_history is None and syslog_history is None and heartbeat is None:
+            if prior_history is None and syslog_history is None and heartbeat is None and heartbeat_history is None:
                 return syslog, None
             return CatalogHostApproval(
                 syslog_application_factory=syslog.syslog_application_factory if syslog else None,
                 quick_ping_prior_history=prior_history,
                 syslog_history_reader=syslog_history,
                 heartbeat_application_factory=heartbeat,
+                heartbeat_history_reader=heartbeat_history,
             ), heartbeat.live_static_enrollment if heartbeat is not None else None
 
         def revalidate_quick_ping():
@@ -154,4 +157,5 @@ class ProductCollectorApprovalProvider:
             quick_ping_prior_history=prior_history,
             syslog_history_reader=syslog_history,
             heartbeat_application_factory=heartbeat,
+            heartbeat_history_reader=heartbeat_history,
         ), live_catalog

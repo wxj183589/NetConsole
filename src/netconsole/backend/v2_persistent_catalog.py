@@ -14,6 +14,9 @@ from netconsole.backend.desktop_session import DesktopSessionMiddleware
 from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingDesktopApplication
 from netconsole.backend.v2_persistent_fit_ap_optical import install_persistent_fit_ap_optical_route
 from netconsole.backend.v2_persistent_heartbeat import install_persistent_heartbeat_routes
+from netconsole.backend.v2_persistent_heartbeat_history import (
+    TrustedProductHeartbeatHistoryReader, install_persistent_heartbeat_history_route,
+)
 from netconsole.backend.v2_product_heartbeat_approval import ProductHeartbeatFactory
 from netconsole.backend.v2_persistent_quick_ping_history import (
     TrustedQuickPingHistoryReader, TrustedQuickPingPriorRunReader, page_verified_quick_ping_history,
@@ -88,6 +91,7 @@ def open_v2_persistent_catalog(
     quick_ping_prior_history: TrustedQuickPingPriorRunReader | None = None,
     syslog_history_reader: TrustedProductSyslogHistoryReader | None = None,
     heartbeat_application_factory: ProductHeartbeatFactory | None = None,
+    heartbeat_history_reader: TrustedProductHeartbeatHistoryReader | None = None,
 ) -> Iterator[FastAPI]:
     """The authenticated backend capability, scoped to the parent-owned lease.
 
@@ -117,6 +121,12 @@ def open_v2_persistent_catalog(
         or heartbeat_application_factory.live_static_enrollment != live_static_enrollment
     ):
         raise ValueError("Heartbeat owner requires its exact independently approved live Static Catalog")
+    if heartbeat_history_reader is not None and (
+        type(heartbeat_history_reader) is not TrustedProductHeartbeatHistoryReader
+        or (heartbeat_history_reader.approval.enrollment, heartbeat_history_reader.approval.audience_launch_id)
+        != (enrollment, launch_id)
+    ):
+        raise ValueError("Heartbeat History reader does not match the authenticated Catalog lease")
     if live_static_enrollment is None:
         lease = open_pinned_catalog_scope(enrollment)
     else:
@@ -140,6 +150,9 @@ def open_v2_persistent_catalog(
 
         heartbeat_owner = install_persistent_heartbeat_routes(
             app, enrollment, launch_id, lease_active=site.active, factory=heartbeat_application_factory,
+        )
+        install_persistent_heartbeat_history_route(
+            app, enrollment, launch_id, lease_active=site.active, reader=heartbeat_history_reader,
         )
 
         def request_shutdown() -> None:

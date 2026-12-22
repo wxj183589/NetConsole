@@ -1,21 +1,27 @@
 """Prior-run fixed approval reads existing native product proof, Raw and Facts only."""
 
-from contextlib import ExitStack, closing
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 from hashlib import sha256
+from io import StringIO
 import json
 import os
 import sqlite3
+from threading import Event
 
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from netconsole.application.rail_transit import v2_persistent_heartbeat_desktop as adapter
+from netconsole.backend import v2_persistent_catalog as catalog
+from netconsole.backend import v2_persistent_catalog_child as child
 from netconsole.backend import v2_persistent_heartbeat_history as history
 from netconsole.backend import v2_product_heartbeat_approval as capture
 from netconsole.backend import v2_product_heartbeat_history_approval as host
+from netconsole.backend import v2_product_host_approval as provider
 from netconsole.backend.desktop_session import DesktopSessionMiddleware
+from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from test_v2_persistent_heartbeat import _REPLY, _STAMP, _TIMEOUT
 from test_v2_product_heartbeat_approval import _Child, _LAUNCH, _product_fixture, _wait
 
@@ -194,3 +200,115 @@ def test_exact_prior_selection_rejects_changed_grant_or_proofs_and_skips_unappro
         assert client.get(_PATH, params=params, headers=_HEADERS).status_code == 503
         assert len(f.invoked) == 1
     assert host.bind_product_heartbeat_history(replace(f.selection, additive=True), f.receipt, _CURRENT) is None
+
+
+def _catalog_lease(monkeypatch, f):
+    enrollment = f.slot.reservation.enrollment
+
+    @contextmanager
+    def pinned(value):
+        assert value == enrollment
+        closed = Event()
+        try:
+            yield _ReadOnlySite(f.directory, enrollment.site_id, closed)
+        finally:
+            closed.set()
+
+    @contextmanager
+    def live(value):
+        assert value.catalog == enrollment and value.approved_static_file_id == f.slot.static_file_id
+        with pinned(enrollment) as site:
+            yield site
+
+    monkeypatch.setattr(catalog, "open_pinned_catalog_scope", pinned)
+    monkeypatch.setattr(catalog, "open_pinned_live_static_catalog_scope", live)
+    return enrollment
+
+
+def test_fixed_product_child_binds_prior_heartbeat_history_without_native_launch_ticket(monkeypatch, tmp_path):
+    f, record, grant, stage = _capture_fixture(monkeypatch, tmp_path, False)
+    enrollment = _catalog_lease(monkeypatch, f)
+    host_provider = provider.ProductCollectorApprovalProvider()
+    assert host_provider.bind(f.selection, f.receipt, _CURRENT, allow_launch_bound=False) == (None, None)
+    stage(record)
+    approval, live = host_provider.bind(f.selection, f.receipt, _CURRENT, allow_launch_bound=False)
+    assert live is None and approval.heartbeat_application_factory is None
+    assert approval.heartbeat_history_reader.approval.audience_launch_id == _CURRENT
+    with pytest.raises(ValueError, match="Heartbeat History reader"):
+        with catalog.open_v2_persistent_catalog(
+            enrollment, session_token=_TOKEN, launch_id="c" * 32,
+            heartbeat_history_reader=approval.heartbeat_history_reader,
+        ):
+            pytest.fail("mismatched historical audience entered Catalog")
+
+    monkeypatch.setattr(child, "read_fixed_catalog_selection", lambda _: f.selection)
+    monkeypatch.setattr(child, "read_approved_catalog_receipt", lambda *_a, **_k: f.receipt)
+    monkeypatch.setattr(child, "read_fixed_catalog_roster", lambda *_: {})
+    seen = []
+    params = dict(site_id="12", launch_id=_CURRENT, prior_launch_id=_LAUNCH, run_id="21")
+
+    @contextmanager
+    def inspect_owner(value, **kwargs):
+        # Actual managed Catalog routes are installed rather than only
+        # inspecting the kwargs. The independent ticket file is absent.
+        seen.append(kwargs)
+        assert value == enrollment
+        assert "heartbeat_history_reader" in kwargs and kwargs["launch_id"] == _CURRENT
+        assert "heartbeat_application_factory" not in kwargs and "live_static_enrollment" not in kwargs
+        with catalog.open_v2_persistent_catalog(value, **kwargs) as app, TestClient(app) as client:
+            assert client.get(_PATH, headers=_HEADERS, params=params).status_code == 200
+            assert client.get("/api/v2/integer/heartbeat/status", headers=_HEADERS, params={
+                "site_id": "12", "launch_id": _CURRENT,
+            }).status_code == 403
+            assert client.get("/api/v2/integer/ready", headers=_HEADERS).status_code == 200
+            grant.unlink()
+            assert client.get(_PATH, headers=_HEADERS, params=params).status_code == 403
+            assert client.get("/api/v2/integer/ready", headers=_HEADERS).status_code == 200
+        raise RuntimeError("synthetic fixed-child inspection before any listener")
+        yield
+
+    before = _bytes(enrollment.root)
+    output = StringIO()
+    wire = {
+        "schema": 1, "profile": "persistent-readonly", "session_token": _TOKEN,
+        "operator_directory": str(f.control.parent), "launch_id": _CURRENT,
+    }
+    assert child.serve_from_parent(
+        StringIO(json.dumps(wire) + "\n"), output, app_owner=inspect_owner, product_approval_provider=host_provider,
+    ) == 1
+    assert output.getvalue() == '{"event":"startup-blocked"}\n' and len(seen) == 1
+    assert _bytes(enrollment.root) == before and len(f.invoked) == 1
+
+
+def test_prior_heartbeat_history_revocation_does_not_revoke_independent_live_owner(monkeypatch, tmp_path):
+    f, record, grant, stage = _capture_fixture(monkeypatch, tmp_path, False)
+    enrollment = _catalog_lease(monkeypatch, f)
+    # A separately provisioned new live run, not the consumed capture run.
+    folder = f.folder.parent / "run-22"
+    folder.mkdir()
+    directory_id = f.driver.ids.setdefault(folder, (len(f.driver.ids) + 123).to_bytes(16, "little")).hex()
+    pair = []
+    for suffix in ("raw", "receipt"):
+        path = folder / f"1.{suffix}"
+        path.touch()
+        pair.append(f.driver.ids.setdefault(path, (len(f.driver.ids) + 123).to_bytes(16, "little")).hex())
+    f.stage({**f.record, "launch_id": _CURRENT, "run_id": 22, "directory_id": directory_id, "slots": [pair]})
+    host_provider = provider.ProductCollectorApprovalProvider()
+    current, live = host_provider.bind(f.selection, f.receipt, _CURRENT)
+    assert current.heartbeat_application_factory.run_id == 22 and current.heartbeat_history_reader is None
+    stage(record)
+    bound, live = host_provider.bind(f.selection, f.receipt, _CURRENT)
+    assert bound.heartbeat_application_factory.run_id == 22 and bound.heartbeat_history_reader.approval.run_id == 21
+    params = dict(site_id="12", launch_id=_CURRENT)
+    historical = {**params, "prior_launch_id": _LAUNCH, "run_id": "21"}
+    with catalog.open_v2_persistent_catalog(
+        enrollment, session_token=_TOKEN, launch_id=_CURRENT, live_static_enrollment=live,
+        heartbeat_application_factory=bound.heartbeat_application_factory,
+        heartbeat_history_reader=bound.heartbeat_history_reader,
+    ) as app, TestClient(app) as client:
+        assert client.get("/api/v2/integer/heartbeat/status", headers=_HEADERS, params=params).json()["state"] == "READY"
+        assert client.get(_PATH, headers=_HEADERS, params=historical).status_code == 200
+        grant.unlink()
+        assert client.get(_PATH, headers=_HEADERS, params=historical).status_code == 403
+        assert client.get("/api/v2/integer/heartbeat/status", headers=_HEADERS, params=params).json()["run_id"] == 22
+    assert len(f.invoked) == 1 and (folder / "1.raw").read_bytes() == b""
