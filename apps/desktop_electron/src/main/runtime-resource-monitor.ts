@@ -54,29 +54,34 @@ export class RuntimeResourceMonitor {
   }
 
   private sample(): void {
-    const memory = this.memoryUsage()
-    const cpu = this.cpuUsage()
-    const metrics = this.options.appMetrics().map(metric => ({
-      ...(metric.type ? { type: metric.type } : {}),
-      ...(Number.isInteger(metric.pid) ? { pid: metric.pid } : {}),
-      working_set_bytes: Math.max(0, Number(metric.memory?.workingSetSize ?? 0)) * 1024,
-      peak_working_set_bytes: Math.max(0, Number(metric.memory?.peakWorkingSetSize ?? 0)) * 1024,
-      cpu_percent: Math.max(0, Number(metric.cpu?.percentCPUUsage ?? 0)),
-    }))
-    this.options.logger('ELECTRON_RESOURCE_SAMPLE', JSON.stringify({
-      sampled_at: new Date(this.now()).toISOString(),
-      uptime_ms: Math.round(process.uptime() * 1000),
-      process: {
-        rss_bytes: memory.rss,
-        heap_used_bytes: memory.heapUsed,
-        heap_total_bytes: memory.heapTotal,
-        external_bytes: memory.external,
-        array_buffers_bytes: memory.arrayBuffers,
-        cpu_user_us: cpu.user,
-        cpu_system_us: cpu.system,
-      },
-      app_metrics: metrics,
-      app_metrics_count: metrics.length,
-    }))
+    try {
+      const memory = this.memoryUsage()
+      const cpu = this.cpuUsage()
+      const metrics = this.options.appMetrics().map(metric => ({
+        ...(metric.type ? { type: metric.type } : {}),
+        ...(Number.isInteger(metric.pid) ? { pid: metric.pid } : {}),
+        working_set_bytes: Math.max(0, Number(metric.memory?.workingSetSize ?? 0)) * 1024,
+        peak_working_set_bytes: Math.max(0, Number(metric.memory?.peakWorkingSetSize ?? 0)) * 1024,
+        cpu_percent: Math.max(0, Number(metric.cpu?.percentCPUUsage ?? 0)),
+      }))
+      this.options.logger('ELECTRON_RESOURCE_SAMPLE', JSON.stringify({
+        sampled_at: new Date(this.now()).toISOString(),
+        uptime_ms: Math.round(process.uptime() * 1000),
+        process: {
+          rss_bytes: memory.rss,
+          heap_used_bytes: memory.heapUsed,
+          heap_total_bytes: memory.heapTotal,
+          external_bytes: memory.external,
+          array_buffers_bytes: memory.arrayBuffers,
+          cpu_user_us: cpu.user,
+          cpu_system_us: cpu.system,
+        },
+        app_metrics: metrics,
+        app_metrics_count: metrics.length,
+      }))
+    } catch {
+      // Resource telemetry must not take down Electron when a child exits during shutdown.
+      this.options.logger('ELECTRON_RESOURCE_SAMPLE_FAILED', 'reason=sample_unavailable')
+    }
   }
 }

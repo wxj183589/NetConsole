@@ -50,4 +50,30 @@ describe('RuntimeResourceMonitor', () => {
     expect(setInterval).toHaveBeenCalledOnce()
     monitor.stop()
   })
+
+  it('keeps the timer alive when a Windows child metric is temporarily unavailable', () => {
+    const logs: Array<[string, string | undefined]> = []
+    const clear = vi.fn()
+    let callback: (() => void) | undefined
+    const monitor = new RuntimeResourceMonitor({
+      logger: (event, detail) => logs.push([event, detail]),
+      appMetrics: () => { throw new Error('child already exited') },
+      setInterval: ((fn: () => void) => {
+        callback = fn
+        return 1 as unknown as NodeJS.Timeout
+      }) as RuntimeResourceMonitorOptions['setInterval'],
+      clearInterval: clear,
+      intervalMs: 1_000,
+    })
+
+    monitor.start()
+    callback?.()
+    monitor.stop()
+
+    expect(logs).toEqual([
+      ['ELECTRON_RESOURCE_SAMPLE_FAILED', 'reason=sample_unavailable'],
+      ['ELECTRON_RESOURCE_SAMPLE_FAILED', 'reason=sample_unavailable'],
+    ])
+    expect(clear).toHaveBeenCalledOnce()
+  })
 })
