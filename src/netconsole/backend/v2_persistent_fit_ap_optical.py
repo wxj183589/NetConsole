@@ -91,7 +91,7 @@ def install_persistent_fit_ap_optical_route(
         if not site.active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
         try:
-            return {"site_id": encode_id(site.site_id), "launch_id": launch_id, **owner.run()}
+            return {"site_id": encode_id(site.site_id), "launch_id": launch_id, **owner.run(dispatch_id=request.headers.get("x-netconsole-optical-request"))}
         except NativeFitApOpticalDeferred as deferred:
             capture = deferred.projection.capture
             return {

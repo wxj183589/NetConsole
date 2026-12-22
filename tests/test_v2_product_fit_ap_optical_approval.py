@@ -295,7 +295,7 @@ def optical_product_child(protected_optical, monkeypatch, tmp_path):
     wire = {"schema": 1, "profile": "persistent-readonly", "session_token": _TOKEN,
             "launch_id": _LAUNCH, "operator_directory": str(tmp_path / "NetConsole-V2-Operator")}
 
-    def exercise(callback, *, with_session=True, native_launch=True, credential_provider=None, private_wire=None):
+    def exercise(callback, *, with_session=True, native_launch=True, credential_provider=None, private_wire=None, prompt_mode=False):
         approved_launch[0] = _LAUNCH if native_launch else None
         host = ProductCollectorApprovalProvider(**(
             dict(fit_ap_optical_session=f.session if with_session else None,
@@ -320,7 +320,7 @@ def optical_product_child(protected_optical, monkeypatch, tmp_path):
         assert product_child.serve_product_from_parent(
             StringIO(product._canonical(wire if private_wire is None else wire | {"fit_ap_credential": private_wire})
                      .decode("utf-8") + "\n"), output,
-            product_approval_provider=host if private_wire is None else None,
+            product_approval_provider=host if private_wire is None and not prompt_mode else None,
         ) == 1  # test-only interruption before a listening socket
         assert len(entered) == 1 and output.getvalue() == '{"event":"startup-blocked"}\n'
 

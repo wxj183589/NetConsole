@@ -23,7 +23,7 @@ from netconsole.application.rail_transit.v2_static_catalog_publish import (
 )
 from netconsole.backend.v2_persistent_catalog import open_v2_persistent_catalog
 from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider
-from netconsole.backend.v2_product_fit_ap_credentials import PrivateFitApCredential
+from netconsole.backend.v2_product_fit_ap_credentials import PendingFitApCredential, PrivateFitApCredential
 from netconsole.backend.v2_product_fit_ap_optical_approval import _hold_native_grant
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.backend.v2_product_native_launch import consume_product_native_launch
@@ -139,6 +139,34 @@ def _import_command(message, *, approval, site_id, launch_id, apply, output):
     return True
 
 
+def _fit_ap_credential_command(message, *, pending, owner, selection, receipt, launch_id, running, output):
+    """One private native-owner action; never start collection or echo credentials."""
+    if type(message) is not dict or message.get("command") != "provide-fit-ap-credential":
+        return False
+    request_id = message.get("request_id")
+    if not _hex(request_id, 32):
+        message.clear()
+        return False
+    result = "failed"
+    try:
+        if (
+            message.keys() != {"command", "request_id", "scope", "port", "username", "password"}
+            or pending is None or owner is None or not running()
+        ):
+            raise PermissionError("private credential handoff unavailable")
+        with _hold_native_grant(selection, receipt, launch_id) as grant:
+            if not owner.accepts_pending_credential(grant, pending):
+                raise PermissionError("private credential scope changed")
+            pending.supply(message["scope"], message["port"], message["username"], message["password"], request_id)
+        result = "accepted"
+    except (OSError, ValueError, TypeError, RuntimeError):
+        pass
+    finally:
+        message.clear()
+    _event(output, "fit-ap-credential", request_id=request_id, status=result)
+    return True
+
+
 def serve_from_parent(
     control: TextIO, output: TextIO, *, app_owner=open_v2_persistent_catalog,
     host_approval_supplier: TrustedCatalogHostApprovalSupplier | None = None,
@@ -150,6 +178,7 @@ def serve_from_parent(
     """Read private parent input; never select an enrollment through argv or env."""
     failed = "startup-blocked"
     private_credential = None
+    prompt_credential = None
     try:
         request = _read_control(control)
         if type(request) is dict and "fit_ap_credential" in request:
@@ -262,11 +291,25 @@ def serve_from_parent(
                     )
                 except (OSError, ValueError, TypeError, RuntimeError):
                     private_credential.discard()
+            elif allow_private_fit_ap_credential and approved_launch is not None:
+                try:
+                    with _hold_native_grant(selection, receipt, approved_launch) as grant:
+                        prompt_credential = PendingFitApCredential(approved_launch, grant.slot.target)
+                    product_approval_provider = ProductCollectorApprovalProvider(
+                        fit_ap_optical_credential_provider=prompt_credential,
+                        fit_ap_optical_budget=ResourceBudget(),
+                        fit_ap_optical_sample=lambda: ResourceSample(disk_usage(receipt.root).free),
+                    )
+                except (OSError, ValueError, TypeError, RuntimeError):
+                    prompt_credential = None
             host_approval, live_catalog = product_approval_provider.bind(
                 selection, receipt, request["launch_id"], allow_launch_bound=approved_launch is not None,
             )
         if private_credential is not None and (host_approval is None or host_approval.fit_ap_optical_owner is None):
             private_credential.discard()
+        if prompt_credential is not None and (host_approval is None or host_approval.fit_ap_optical_owner is None):
+            prompt_credential.discard()
+            prompt_credential = None
         with ExitStack() as held:
             owner_kwargs = {"session_token": request["session_token"], "launch_id": request["launch_id"]}
             if live_catalog is not None:
@@ -342,6 +385,13 @@ def serve_from_parent(
                                 command, destination=export_destination, site_id=site_id,
                                 launch_id=request["launch_id"], capture=capture, output=output,
                             )
+                            or _fit_ap_credential_command(
+                                command, pending=prompt_credential,
+                                owner=host_approval.fit_ap_optical_owner if host_approval else None,
+                                selection=selection if is_fixed else None, receipt=receipt,
+                                launch_id=request["launch_id"], running=lambda: server.started and not server.should_exit,
+                                output=output,
+                            )
                             or _import_command(
                                 command, approval=import_approval, site_id=site_id,
                                 launch_id=request["launch_id"], apply=apply_import, output=output,
@@ -365,7 +415,7 @@ def serve_from_parent(
                 {"export_directory": str(export_destination.canonical_root)} if export_destination is not None else {}
             ), **(
                 {"import_site_id": str(import_approval.target_site_id)} if import_approval is not None else {}
-            ))
+            ), **({"fit_ap_credential_scope": prompt_credential.scope} if prompt_credential is not None else {}))
             Thread(target=stop, name="v2-catalog-owned-control", daemon=True).start()
             failed = "shutdown-unconfirmed"
             try:
@@ -393,6 +443,8 @@ def serve_from_parent(
     finally:
         if private_credential is not None:
             private_credential.discard()
+        if prompt_credential is not None:
+            prompt_credential.discard()
 
 
 def main() -> int:

@@ -471,3 +471,79 @@ def test_private_pipe_credential_is_single_use_and_hidden(loopback_slot):
     assert credential(slot.target).password == _PASSWORD
     with pytest.raises(PermissionError, match="unavailable"):
         credential(slot.target)
+
+
+def test_private_prompt_separate_approval_no_capture_until_explicit_post(
+    optical_product_child, simulator, monkeypatch,  # noqa: F811
+):
+    from io import StringIO
+    from fastapi.testclient import TestClient
+    from netconsole.backend import v2_product_fit_ap_optical_approval as product
+    from netconsole.backend import v2_persistent_catalog_child as child
+
+    f, exercise = optical_product_child
+    port, commands, finished = simulator
+    id_ = f.site.register_management_address(f.slot.target.request.fit_ap_id, f.slot.target.request.role, "127.0.0.1")
+    f.params["address_id"] = str(id_)
+    f.record.update(address_id=id_, address="127.0.0.1")
+    f.grant_path.write_bytes(product._canonical(f.record))
+    monkeypatch.setattr(host, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    monkeypatch.setattr(host, "_reserve_persistent_v2_collector", optical._reserve_persistent_v2_collector)
+
+    def callback(app, kwargs):
+        owner = kwargs["fit_ap_optical_owner"]
+        pending = owner._credential_provider
+        assert not pending.ready
+        output = StringIO()
+        scope = pending.scope
+
+        def provide(scope, *, running=True):
+            command = {"command": "provide-fit-ap-credential", "request_id": "a"*32, "scope": scope,
+                       "port": port, "username": _USER, "password": _PASSWORD}
+            assert child._fit_ap_credential_command(
+                command, pending=pending, owner=owner, selection=f.selection, receipt=f.receipt,
+                launch_id=f.record["launch_id"], running=lambda: running, output=output,
+            )
+            assert not command
+            assert _PASSWORD not in output.getvalue()
+
+        with TestClient(app) as client:
+            route = "/api/v2/integer/catalog/fit-ap-optical"
+            headers = {"x-netconsole-session": "b"*32}
+            assert client.post(route+"/collect", params=f.params, headers=headers).status_code == 403
+            assert not f.proof.exists() and not commands
+            provide(scope | {"role": "BACKUP"})
+            provide(scope, running=False)
+            assert not pending.ready and not commands
+            provide(scope)
+            assert pending.ready and not f.proof.exists() and not commands
+            assert '"status":"accepted"' in output.getvalue()
+            # The ordinary authenticated renderer cannot start a staged prompt.
+            assert client.post(route+"/collect", params=f.params, headers=headers).status_code == 403
+            assert pending.ready and not f.proof.exists()
+            response = client.post(route+"/collect", params=f.params, headers=headers | {"x-netconsole-optical-request": "a"*32})
+            assert response.status_code == 200, response.text
+            assert not pending.ready
+            provide(scope)
+            assert output.getvalue().endswith('"status":"failed"}\n')
+        app.state.request_quick_ping_shutdown()
+        assert app.state.probe_owned_shutdown() == "closed" and finished.wait(3)
+
+    exercise(callback, with_session=False, prompt_mode=True)
+    assert commands.count(b"display transceiver diagnosis interface") == 1
+
+
+def test_pending_credential_discard_invalidates_current_and_future_submission(loopback_slot):
+    from netconsole.backend.v2_product_fit_ap_credentials import PendingFitApCredential
+
+    _, slot, _ = loopback_slot
+    pending = PendingFitApCredential("a"*32, slot.target)
+    scope = pending.scope
+    pending.supply(scope, 22, _USER, _PASSWORD, "a"*32)
+    assert pending.ready
+    pending.discard()
+    assert not pending.ready
+    with pytest.raises(PermissionError):
+        pending.supply(scope, 22, _USER, _PASSWORD, "a"*32)
+    with pytest.raises(PermissionError):
+        pending(slot.target)

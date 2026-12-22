@@ -1,0 +1,78 @@
+import { BrowserWindow, ipcMain } from 'electron'
+import { randomBytes } from 'node:crypto'
+import { join } from 'node:path'
+import { isTrustedFitApPromptSender, type FitApCredentials, type FitApCredentialScope } from '../../scripts/persistent-catalog-launch.mjs'
+import { secureWebPreferences } from './security'
+
+const channel = 'netconsole:v2-fit-ap:credential'
+
+export async function promptFitApCredential(
+  parent: BrowserWindow, scope: FitApCredentialScope, isCurrent: () => boolean,
+  provide: (credentials: FitApCredentials) => Promise<'accepted' | 'failed' | 'unconfirmed'>,
+): Promise<'accepted' | 'failed' | 'unconfirmed' | 'cancelled'> {
+  if (!isCurrent()) return 'cancelled'
+  // Values are fixed child-announced decimal IDs, ASCII IP and role. Do not
+  // embed any credential in HTML, URL, argv, files or a product page.
+  const html = `<!doctype html><html lang="zh"><meta charset="utf-8">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; form-action 'none'; base-uri 'none'">
+<title>FIT-AP 光衰 SSH 凭据</title>
+<h3>仅为已批准的 FIT-AP 光衰任务提供一次凭据</h3>
+<p>局点 ${scope.site_id} · AC ${scope.ac_id} · AP ${scope.fit_ap_id} · 地址 ${scope.address_id} (${scope.role})</p>
+<p>目标 ${scope.address} · 来源 ${scope.source_id} · 代次 ${scope.generation_id}</p>
+<p>凭据不保存；此操作不会启动采集。取消请关闭窗口。</p>
+<form id="credential" autocomplete="off">
+<label>SSH 端口 <input id="port" type="number" min="1" max="65535" value="22" required></label><br>
+<label>用户名 <input id="username" maxlength="255" autocomplete="off" required></label><br>
+<label>密码 <input id="password" type="password" maxlength="1024" autocomplete="off" required></label><br>
+<button type="submit">提供一次凭据</button></form></html>`
+  const url = 'data:text/html;charset=utf-8,' + encodeURIComponent(html)
+  const modal = new BrowserWindow({
+    parent, modal: true, show: false, width: 560, height: 360, resizable: false,
+    title: 'FIT-AP 光衰 SSH 凭据',
+    webPreferences: {
+      ...secureWebPreferences(join(__dirname, '../preload/fit-ap-credential.cjs'), false),
+      partition: 'v2-fit-ap-credential-' + randomBytes(16).toString('hex'),
+    },
+  })
+  const session = modal.webContents.session
+  modal.setMenu(null)
+  modal.webContents.setWindowOpenHandler(() => ({ action: 'deny' }))
+  modal.webContents.on('will-navigate', event => event.preventDefault())
+  modal.webContents.on('will-redirect', event => event.preventDefault())
+  modal.webContents.on('will-attach-webview', event => event.preventDefault())
+  session.on('will-download', event => event.preventDefault())
+  session.setPermissionCheckHandler(() => false)
+  session.setPermissionRequestHandler((_contents, _permission, callback) => callback(false))
+  let submitted = false
+  let outcome: 'accepted' | 'failed' | 'unconfirmed' | 'cancelled' = 'cancelled'
+  let pending: Promise<void> | undefined
+  const closed = new Promise<void>(resolve => modal.once('closed', resolve))
+  const closeModal = () => { if (!modal.isDestroyed()) modal.destroy() }
+  parent.once('closed', closeModal)
+  ipcMain.handle(channel, (event, credentials: FitApCredentials) => {
+    if (submitted || !isCurrent() || !isTrustedFitApPromptSender(event, modal, url)) {
+      throw new Error('Untrusted private FIT-AP credential prompt')
+    }
+    submitted = true
+    pending = (async () => {
+      try { outcome = await provide(credentials) }
+      catch { outcome = 'failed' }
+      finally { closeModal() }
+    })()
+    return undefined
+  })
+  try {
+    await modal.loadURL(url)
+    if (isCurrent() && !modal.isDestroyed()) modal.show()
+    else closeModal()
+    await closed
+    await pending
+    return isCurrent() ? outcome : 'cancelled'
+  } finally {
+    ipcMain.removeHandler(channel)
+    parent.removeListener('closed', closeModal)
+    closeModal()
+    await session.clearStorageData()
+    await session.closeAllConnections()
+  }
+}
