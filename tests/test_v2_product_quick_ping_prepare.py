@@ -43,6 +43,7 @@ def scenario(monkeypatch):
         grant=b"", calls=[], grant_id="6" * 32, missing=False, open_writers=0, open_intents=0,
         provisioning_fails=False, writing_fails=False, writing_fails_empty=False,
         prepublish_nonempty=False, prepublish_unreadable=False, abandon_fails=False, clock=_CLOCK,
+        grants_opened=[],
     )
     admitted = AdmittedQuickPing(_SITE, 10, 15, 16)
 
@@ -69,6 +70,7 @@ def scenario(monkeypatch):
             held.callback(lambda: setattr(fake, "open_intents", fake.open_intents - 1))
             return "intent", SimpleNamespace(volume=1)
         assert path.name == host._GRANT
+        fake.grants_opened.append(bool(flags.get("raw_writer")))
         if flags.get("raw_writer"):
             assert not fake.open_writers
             fake.open_writers += 1
@@ -255,3 +257,41 @@ def test_command_rejects_noninteractive_unapproved_arguments_before_profile_look
     monkeypatch.setattr(host, "_windows_operator_directory", lambda: pytest.fail("searched Windows profiles"))
     assert host.main() == 1
     assert capsys.readouterr().err.strip() == "NETCONSOLE_V2_QUICK_PING_PREPARATION_REQUIRES_LOCAL_OPERATOR"
+
+
+def test_inspect_exact_intent_never_opens_grant_for_write_or_admits(scenario):
+    f = scenario
+    displayed = host.inspect_fixed_product_quick_ping(f.operator)
+    assert "device 13, address 14 (PRIMARY 192.0.2.1)" in displayed
+    assert f"Site {_SITE}" in displayed and "synthetic-data" in displayed
+    assert "Admission 10, source 11, generation 12, Raw slots 4" in displayed
+    assert str(f.intent["expires_at_unix"]) in displayed
+    assert f.fake.calls == [] and f.fake.grant == b"" and f.fake.grants_opened == [False]
+    f.intent["expires_at_unix"] = _CLOCK
+    with pytest.raises(PermissionError, match="expired"):
+        host.inspect_fixed_product_quick_ping(f.operator)
+
+
+@pytest.mark.parametrize("mode,answer,expected", [
+    ("--inspect-intent", None, 0), ("--confirm-prepare", "no", 1), ("--confirm-prepare", "PREPARE", 0),
+])
+def test_local_cli_displays_exact_protected_scope_and_requires_prepare(scenario, monkeypatch, capsys, mode, answer, expected):
+    f = scenario
+    monkeypatch.setattr(host, "sys", SimpleNamespace(
+        platform="win32", argv=["prepare", mode], stdin=SimpleNamespace(isatty=lambda: True), stderr=sys.stderr,
+    ))
+    monkeypatch.setattr(host, "_windows_operator_directory", lambda: f.operator)
+
+    def operator_input(prompt):
+        assert answer is not None, "inspection prompted for approval"
+        assert "Type PREPARE" in prompt
+        return answer
+
+    monkeypatch.setattr("builtins.input", operator_input)
+    assert host.main() == expected
+    assert "address 14 (PRIMARY 192.0.2.1)" in capsys.readouterr().out
+    if answer == "PREPARE":
+        assert f.fake.calls == ["admit", "provision", "publish"]
+        assert f.fake.grant
+    else:
+        assert f.fake.calls == [] and f.fake.grant == b""

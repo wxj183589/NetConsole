@@ -75,10 +75,15 @@ synthetic authority coverage, not end-to-end Windows restart acceptance.
 ## Explicit operator preparation (Windows source distribution)
 
 The first-party executable module `netconsole.backend.v2_product_quick_ping_prepare`
-accepts only `--confirm-prepare` from an interactive Windows console. It obtains
-the current user's Roaming AppData from the Windows Known Folder API, not an
-environment override. The operator must separately confirm the displayed exact
-site, device, role and management address. This does not run Quick Ping.
+accepts `--inspect-intent` or `--confirm-prepare` from an interactive Windows
+console. It obtains the current user's Roaming AppData from the Windows Known
+Folder API, not an environment override. Inspection checks the protected
+intent and pinned unused grant slot read-only; it does not open operational
+data, issue an approval, or start collection. Both commands show the exact
+approved site, root, device, management-address ID/role/IP, admission, source,
+generation, Raw slot count and expiry (Unix UTC). Preparation shows the freshly
+validated held scope and requires the operator to type `PREPARE`. It does not
+run Quick Ping.
 
 Close any open V2 product session first so its read-only leases do not block
 the native preparation transaction. An independent owner must have already installed

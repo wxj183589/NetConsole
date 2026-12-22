@@ -1,7 +1,7 @@
 """Explicit Windows operator preparation for one pre-approved product Quick Ping."""
 
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import ctypes
 from ctypes import wintypes
 import json
@@ -47,16 +47,8 @@ def _require_current_intent(intent: dict) -> None:
         raise PermissionError("product Quick Ping preparation intent expired or is not current")
 
 
-def prepare_fixed_product_quick_ping(
-    operator: Path, *, confirm: Callable[[TrustedQuickPingPreparationApproval], bool],
-) -> AdmittedQuickPing:
-    """Consume only an independent operator intent. Never launch or take UI input.
-
-    The protected intent and pre-created zero-byte grant destination remain
-    pinned throughout. Older or partially published grants are never changed.
-    A proven pre-publication failure abandons exactly the admitted task.
-    Unconfirmed publication or abandonment retains evidence; never auto-retry.
-    """
+@contextmanager
+def _hold_preparation(operator: Path, *, write_grant: bool):
     selection = read_fixed_catalog_selection(operator)
     if selection.additive:
         raise PermissionError("product Quick Ping preparation requires the fixed primary site")
@@ -89,7 +81,8 @@ def prepare_fixed_product_quick_ping(
         )
         destination = selection.location.directory / _GRANT
         handle, identity = control.api.open_checked(
-            destination, writer, directory=False, read_control=True, raw_writer=True,
+            destination, writer, directory=False, read_control=True,
+            raw_writer=write_grant, snapshot_reader=not write_grant,
         )
         control.acl.check(handle, protected=False)
         if (
@@ -98,6 +91,41 @@ def prepare_fixed_product_quick_ping(
             or control.api.snapshot_length(handle, 0) != 0
         ):
             raise PermissionError("product Quick Ping grant slot differs or is already occupied")
+        yield intent, control, handle, native_ids, approval
+
+
+def _describe_preparation(approval: TrustedQuickPingPreparationApproval, intent: dict) -> str:
+    request = approval.scope.approved_request
+    root = approval.scope.reservation.enrollment.root
+    return (
+        f"Site {request.site_id}, root {json.dumps(str(root))}, device {request.device_id}, "
+        f"address {request.address_id} ({request.role} {approval.approved_address})\n"
+        f"Admission {request.admission_id}, source {request.source_id}, generation {request.generation_id}, "
+        f"Raw slots {intent['slot_count']}, approval expiry Unix UTC {intent['expires_at_unix']}"
+    )
+
+
+def inspect_fixed_product_quick_ping(operator: Path) -> str:
+    """Inspect exact protected approval and unused destination, never opening a writer."""
+    with _hold_preparation(operator, write_grant=False) as (intent, _, _, _, approval):
+        _require_current_intent(intent)
+        return _describe_preparation(approval, intent)
+
+
+def prepare_fixed_product_quick_ping(
+    operator: Path, *, confirm: Callable[[TrustedQuickPingPreparationApproval], bool],
+    review: Callable[[str], None] | None = None,
+) -> AdmittedQuickPing:
+    """Consume only an independent operator intent. Never launch or take UI input.
+
+    The protected intent and pre-created zero-byte grant destination remain
+    pinned throughout. Older or partially published grants are never changed.
+    A proven pre-publication failure abandons exactly the admitted task.
+    Unconfirmed publication or abandonment retains evidence; never auto-retry.
+    """
+    with _hold_preparation(operator, write_grant=True) as (intent, control, handle, native_ids, approval):
+        if review is not None:
+            review(_describe_preparation(approval, intent))
         if confirm(approval) is not True:
             raise PermissionError("product Quick Ping preparation requires explicit operator confirmation")
 
@@ -179,19 +207,25 @@ def _windows_operator_directory() -> Path:
 
 
 def main() -> int:
-    if sys.platform != "win32" or sys.argv[1:] != ["--confirm-prepare"] or not sys.stdin.isatty():
+    if (
+        sys.platform != "win32" or sys.argv[1:] not in (["--confirm-prepare"], ["--inspect-intent"])
+        or not sys.stdin.isatty()
+    ):
         print("NETCONSOLE_V2_QUICK_PING_PREPARATION_REQUIRES_LOCAL_OPERATOR", file=sys.stderr)
         return 1
 
-    def confirm(approved: TrustedQuickPingPreparationApproval) -> bool:
-        request = approved.scope.approved_request
-        print(f"Site {request.site_id}, device {request.device_id}, {request.role} {approved.approved_address}")
+    def confirm(_: TrustedQuickPingPreparationApproval) -> bool:
         return input("Prepare the independently approved one-shot Quick Ping (no collection now)? Type PREPARE: ") == (
             "PREPARE"
         )
 
     try:
-        result = prepare_fixed_product_quick_ping(_windows_operator_directory(), confirm=confirm)
+        operator = _windows_operator_directory()
+        if sys.argv[1:] == ["--inspect-intent"]:
+            print(inspect_fixed_product_quick_ping(operator))
+            print("Protected preparation intent inspected; no data changed and no collection started.")
+            return 0
+        result = prepare_fixed_product_quick_ping(operator, confirm=confirm, review=print)
     except (OSError, ValueError, RuntimeError, TypeError, EOFError, DatabaseError):
         print("NETCONSOLE_V2_QUICK_PING_PREPARATION_UNCONFIRMED", file=sys.stderr)
         return 1

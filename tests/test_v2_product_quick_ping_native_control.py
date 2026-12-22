@@ -145,6 +145,8 @@ def test_native_control_needs_protected_exact_intent_and_local_confirmation(cont
     with pytest.raises(ValueError, match="unrelated identity"):
         host.prepare_fixed_product_quick_ping(operator, confirm=never_confirm)
     _acl(path)
+    assert "device 13, address 14 (PRIMARY 192.0.2.1)" in host.inspect_fixed_product_quick_ping(operator)
+    assert grant.read_bytes() == b"" and calls == []
     with pytest.raises(PermissionError, match="explicit operator confirmation"):
         host.prepare_fixed_product_quick_ping(operator, confirm=lambda _: False)
     assert grant.read_bytes() == b"" and calls == []
