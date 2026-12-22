@@ -77,6 +77,13 @@ class IntegerQuickPingDesktopApplication:
     def readback(self):
         return read_published_quick_ping_facts(self._approval)
 
+    @property
+    def raw_records(self) -> int:
+        return self._adapter.raw_records
+
+    def request_stop(self) -> bool:
+        return self._adapter.request_stop()
+
     def release_after_confirmed_exit(self) -> bool:
         return self._adapter.release_after_confirmed_exit()
 

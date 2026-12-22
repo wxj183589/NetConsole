@@ -9,7 +9,7 @@ import { isFeatureEnabled, isFeatureVisible } from '../../features'
 import { t } from '../../i18n/runtime'
 import {
   getIntegerCatalogDevice, getIntegerQuickPingApprovedTarget, getIntegerQuickPingHistory, getIntegerRuntimeReady,
-  listIntegerCatalogDevices, startIntegerQuickPing, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail,
+  listIntegerCatalogDevices, startIntegerQuickPing, stopIntegerQuickPing, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail,
   type IntegerQuickPingApprovedTarget, type IntegerQuickPingFact,
 } from '../../api/v2IntegerCatalog'
 import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
@@ -33,6 +33,7 @@ const nativeTaskId = ref('')
 const nativeSessionId = ref('')
 const nativeConfiguration = computed(() => nativeApprovedTarget.value?.configuration)
 let nativeController: AbortController | undefined
+let nativeStopController: AbortController | undefined
 let nativeDeviceController: AbortController | undefined
 let nativeHistoryController: AbortController | undefined
 let nativeGeneration = 0
@@ -49,6 +50,7 @@ const nativeCanStart = computed(() => {
     && address && nativeAddressId.value === String(approved.address_id)
     && address.role === approved.role && address.address === approved.address)
 })
+const nativeCanStop = computed(() => Boolean(nativeScope.value && ['检测中', '正在停止'].includes(nativeState.value)))
 const nativeChartRows = computed(() => nativeFacts.value.map((fact) => ({
     received_at: fact.received_at,
     target_ip: nativeApprovedTarget.value?.address || '',
@@ -67,9 +69,11 @@ function resetNative(message = ''): void {
   nativeDeviceRequest += 1
   nativeHistoryRequest += 1
   nativeController?.abort()
+  nativeStopController?.abort()
   nativeDeviceController?.abort()
   nativeHistoryController?.abort()
   nativeController = undefined
+  nativeStopController = undefined
   nativeDeviceController = undefined
   nativeHistoryController = undefined
   nativeScope.value = undefined
@@ -232,8 +236,15 @@ async function startNative(): Promise<void> {
   const controller = nativeController = new AbortController()
   try {
     const started = await startIntegerQuickPing(nativeScope.value.siteId, nativeScope.value.launchId, controller.signal)
-    if (String(started.site_id) !== nativeScope.value.siteId || started.launch_id !== nativeScope.value.launchId
-      || !started.task_id || !started.session_id) throw new Error('Host 返回的 Quick Ping 任务范围不完整')
+    if (String(started.site_id) !== nativeScope.value.siteId || started.launch_id !== nativeScope.value.launchId) {
+      throw new Error('Quick Ping 结果与当前局点不匹配')
+    }
+    if (started.status === 'cancelled') {
+      nativeState.value = '已取消'
+      nativeError.value = '检测已取消，已保留已经确认的原始证据。'
+      return
+    }
+    if (started.status !== 'completed' || !started.task_id || !started.session_id) throw new Error('Quick Ping 未完成')
     const taskId = String(started.task_id), sessionId = String(started.session_id)
     nativeTaskId.value = taskId
     nativeSessionId.value = sessionId
@@ -247,6 +258,36 @@ async function startNative(): Promise<void> {
       nativeError.value = nativeErrorText(cause, '快速检测失败，请稍后重试。')
     }
   } finally { if (nativeController === controller) nativeLoading.value = false }
+}
+
+async function stopNative(): Promise<void> {
+  const scope = nativeScope.value
+  if (!scope || !nativeCanStop.value || nativeStopController) return
+  nativeState.value = '正在停止'
+  nativeError.value = ''
+  const controller = nativeStopController = new AbortController()
+  try {
+    const stopped = await stopIntegerQuickPing(scope.siteId, scope.launchId, controller.signal)
+    if (String(stopped.site_id) !== scope.siteId || stopped.launch_id !== scope.launchId) {
+      throw new Error('Quick Ping 停止结果与当前局点不匹配')
+    }
+    if (stopped.status === 'cancelled') {
+      nativeState.value = '已取消'
+      nativeError.value = '检测已取消，已保留已经确认的原始证据。'
+    } else if (stopped.status === 'completed') {
+      nativeState.value = '已完成'
+    } else {
+      nativeState.value = '停止未确认'
+      nativeError.value = '停止尚未确认完成，请稍后重试。'
+    }
+  } catch (cause) {
+    if (!controller.signal.aborted) {
+      nativeState.value = '停止未确认'
+      nativeError.value = nativeErrorText(cause, '停止尚未确认完成，请稍后重试。')
+    }
+  } finally {
+    if (nativeStopController === controller) nativeStopController = undefined
+  }
 }
 
 onMounted(() => {
@@ -610,6 +651,7 @@ onBeforeUnmount(() => {
           <el-option v-for="address in nativeAddresses" :key="String(address.address_id)" :label="`${address.role === 'PRIMARY' ? '主用' : '备用'} · ${address.address}`" :value="String(address.address_id)" />
         </el-select>
         <el-button type="primary" :loading="nativeLoading" :disabled="!nativeCanStart" @click="startNative">开始检测</el-button>
+        <el-button type="danger" plain :loading="nativeState === '正在停止'" :disabled="!nativeCanStop" @click="stopNative">停止检测</el-button>
       </div>
       <div class="selected-targets">
         <span v-if="nativeDevice && nativeSelectedAddress">{{ nativeDevice.device.name }} · {{ nativeSelectedAddress.address }}</span>

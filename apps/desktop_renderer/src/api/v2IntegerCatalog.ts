@@ -160,11 +160,17 @@ export interface IntegerQuickPingStart {
   schema_version: 1
   site_id: IntegerWireId
   launch_id: string
-  status: string
+  status: 'ready' | 'running' | 'completed' | 'cancelled' | 'failed' | 'drain_unconfirmed'
   task_id?: IntegerWireId
   session_id?: IntegerWireId
   facts?: number
   completion_witness?: 'PERSISTED' | 'UNCONFIRMED' | 'NOT_REQUESTED'
+}
+
+export interface IntegerQuickPingStatus extends IntegerQuickPingStart {
+  status: 'ready' | 'running' | 'completed' | 'cancelled' | 'failed' | 'drain_unconfirmed'
+  raw_records?: number
+  drain_unconfirmed?: boolean
 }
 
 export interface IntegerQuickPingConfiguration {
@@ -282,6 +288,26 @@ export function startIntegerQuickPing(
   const params = new URLSearchParams({ site_id: siteId, launch_id: launchId })
   return apiRequest<IntegerQuickPingStart>(
     `/api/v2/integer/quick-ping/start?${params}`,
+    { method: 'POST', ...(signal ? { signal } : {}), coalesce: false },
+  )
+}
+
+export function getIntegerQuickPingStatus(
+  siteId: string, launchId: string, signal?: AbortSignal,
+): Promise<IntegerQuickPingStatus> {
+  const params = new URLSearchParams({ site_id: siteId, launch_id: launchId })
+  return apiRequest<IntegerQuickPingStatus>(
+    `/api/v2/integer/quick-ping/status?${params}`,
+    signal ? { signal, coalesce: false } : { coalesce: false },
+  )
+}
+
+export function stopIntegerQuickPing(
+  siteId: string, launchId: string, signal?: AbortSignal,
+): Promise<IntegerQuickPingStatus> {
+  const params = new URLSearchParams({ site_id: siteId, launch_id: launchId })
+  return apiRequest<IntegerQuickPingStatus>(
+    `/api/v2/integer/quick-ping/stop?${params}`,
     { method: 'POST', ...(signal ? { signal } : {}), coalesce: false },
   )
 }

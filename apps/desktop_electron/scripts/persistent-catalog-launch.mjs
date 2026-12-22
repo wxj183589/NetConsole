@@ -265,7 +265,7 @@ export function createCatalogChildShutdown(child, { confirmedClosed, timeoutMs =
   }
 }
 
-export async function launchApprovedCatalog(approved, { timeoutMs = 6000, requestedSiteId, surface = 'catalog' } = {}) {
+export async function launchApprovedCatalog(approved, { timeoutMs = 6000, requestedSiteId, copyReaderDigest, surface = 'catalog' } = {}) {
   const validated = validateCatalogApproval(approved)
   const fixedSelection = Object.prototype.hasOwnProperty.call(validated, 'operatorDirectory')
   const packagedSelection = Object.prototype.hasOwnProperty.call(validated, 'backendExecutable')
@@ -275,6 +275,12 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   if (requestedSiteId !== undefined && (!fixedSelection || !canonicalSite(requestedSiteId))) {
     throw new Error('Unapproved Catalog selection key')
   }
+  if (copyReaderDigest !== undefined && (
+    surface !== 'product' || !fixedSelection || requestedSiteId !== undefined
+    || typeof copyReaderDigest !== 'string' || !/^[0-9a-f]{64}$/.test(copyReaderDigest)
+  )) throw new Error('Unapproved stopped-copy reader selection')
+  const copyReadonly = copyReaderDigest !== undefined
+  let copyReaderScope
   let siteChoices = []
   let exportDirectory
   let tracksideApExport = false
@@ -290,6 +296,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   const selectionWire = fixedSelection ? {
     operator_directory: validated.operatorDirectory,
     ...(requestedSiteId === undefined ? {} : { requested_site_id: wireId(requestedSiteId) }),
+    ...(copyReadonly ? { copy_reader_digest: copyReaderDigest } : {}),
   } : {
     control_directory: validated.controlDirectory, control_volume_id: validated.controlVolumeId,
     control_file_id: validated.controlFileId,
@@ -441,6 +448,15 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
         if (msg?.event === 'listening' && Number.isInteger(msg.port) && announced === undefined
           && (fixedSelection ? canonicalSite(msg.site_id) : msg.site_id === undefined)) {
           launchId = resolveCatalogListeningLaunchId(surface, requestedLaunchId, msg)
+          if (copyReadonly) {
+            if (msg.stopped_copy_readonly !== true || msg.launch_id !== requestedLaunchId
+                || msg.copy_reader_scope !== undefined || msg.export_directory !== undefined
+                || msg.trackside_ap_export !== undefined || msg.stopped_site_copy_target !== undefined
+                || msg.import_site_id !== undefined || msg.fit_ap_credential_scope !== undefined
+                || msg.switch_lldp_credential_scope !== undefined) throw new Error('Invalid isolated copy reader surface')
+          } else if (msg.stopped_copy_readonly !== undefined) {
+            throw new Error('Unexpected stopped-copy selection')
+          }
           announced = msg.port
           if (fixedSelection) {
             siteId = msg.site_id
@@ -449,7 +465,19 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
                 || !Array.isArray(choices) || choices.length < 1 || choices.length > 9
                 || !choices.every(canonicalSite) || !choices.includes(siteId)
                 || new Set(choices).size !== choices.length) throw new Error('Invalid owned Catalog roster')
+            if (copyReadonly && (choices.length !== 1 || choices[0] !== siteId)) {
+              throw new Error('Stopped copy cannot expose source roster')
+            }
             siteChoices = choices
+            if (msg.copy_reader_scope !== undefined) {
+              const candidate = msg.copy_reader_scope
+              if (surface !== 'product' || !candidate || Object.keys(candidate).sort().join(',') !== 'digest,directory,site_id'
+                  || typeof candidate.digest !== 'string' || !/^[0-9a-f]{64}$/.test(candidate.digest)
+                  || !canonicalSite(candidate.site_id) || typeof candidate.directory !== 'string'
+                  || !isAbsolute(candidate.directory) || candidate.directory.includes('\0')
+                  || candidate.directory.length > 2048) throw new Error('Invalid independently approved copy reader')
+              copyReaderScope = Object.freeze({ digest: candidate.digest, siteId: candidate.site_id, directory: candidate.directory })
+            }
             if (msg.export_directory !== undefined) {
               if (typeof msg.export_directory !== 'string' || !isAbsolute(msg.export_directory)
                   || msg.export_directory.includes('\0') || msg.export_directory.length > 2048) {
@@ -537,7 +565,8 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
           const baseUrl = await confirmCatalogReadiness({ port: announced, token, launchId, siteId, signal: deadline })
           if (!protocolFailure && !childExited) return Object.freeze({
             baseUrl, launchId, siteId, token, siteChoices: Object.freeze([...siteChoices]),
-            getBackendStatus, onBackendStatusChanged,
+            getBackendStatus, onBackendStatusChanged, copyReadonly,
+            ...(copyReaderScope ? { copyReaderScope } : {}),
             ...(exportDirectory ? { exportDirectory, exportStaticSnapshot } : {}),
             ...(tracksideApExport ? { exportTracksideApWorkbook } : {}),
             ...(stoppedSiteCopyTarget ? { stoppedSiteCopyTarget, copyStoppedSite } : {}),

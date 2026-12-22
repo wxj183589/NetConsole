@@ -1,0 +1,73 @@
+"""Independent protected operator enrollment for a verified whole-site copy."""
+
+from contextlib import ExitStack, contextmanager
+from hashlib import sha256
+import json
+from pathlib import Path
+
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+from netconsole.core.v2_integer_identity import decode_id
+from netconsole.repositories.v2_integer_site_copy_read import (
+    TrustedStoppedSiteCopyEnrollment, _MAX_MANIFEST_BYTES, _manifest,
+)
+from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
+
+_RECEIPT = "catalog-copy-reader.json"
+_MANIFEST = "catalog-copy-reader-manifest.json"
+_KIND = "netconsole-v2-stopped-site-copy-reader"
+_FIELDS = {
+    "kind", "schema", "site_id", "directory", "destination_volume_id", "destination_file_id",
+    "destination_parent_file_id", "source_manifest_sha256",
+}
+
+
+@contextmanager
+def hold_approved_product_copy_reader(operator: Path):
+    """Hold the separately approved READ receipt and original manifest; no authority from a copy grant."""
+    if not isinstance(operator, Path) or operator.name != "NetConsole-V2-Operator":
+        raise PermissionError("copy read requires the fixed native operator profile")
+    with pin_operator_private_windows_profile(operator) as root, ExitStack() as held:
+        receipt_handle, receipt_id = _pin_raw_object(root, operator / _RECEIPT, held)
+        manifest_handle, manifest_id = _pin_raw_object(root, operator / _MANIFEST, held)
+        if receipt_id == manifest_id:
+            raise PermissionError("copy reader receipt and manifest identities overlap")
+        raw = root.api.read_snapshot(receipt_handle, root.api.snapshot_length(receipt_handle, 4096))
+        record = json.loads(raw.decode("utf-8"))
+        if (
+            type(record) is not dict or record.keys() != _FIELDS or record["kind"] != _KIND
+            or type(record["schema"]) is not int or record["schema"] != 1
+            or json.dumps(record, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8") != raw
+            or type(record["directory"]) is not str
+        ):
+            raise PermissionError("invalid independent stopped-copy read receipt")
+        directory = Path(record["directory"])
+        if str(directory) != record["directory"] or any((
+            directory.is_relative_to(operator), operator.is_relative_to(directory),
+        )):
+            raise PermissionError("copied site must be independent of the operator profile")
+        enrollment = TrustedStoppedSiteCopyEnrollment(
+            directory, decode_id(record["site_id"]), record["destination_volume_id"],
+            record["destination_file_id"], record["source_manifest_sha256"],
+            approved_destination_parent_file_id=record["destination_parent_file_id"],
+        )
+        manifest = root.api.read_snapshot(manifest_handle, root.api.snapshot_length(manifest_handle, _MAX_MANIFEST_BYTES))
+        if sha256(manifest).hexdigest() != enrollment.approved_manifest_sha256:
+            raise PermissionError("copy reader manifest differs from the independent source digest")
+        _manifest(enrollment, manifest)
+        yield enrollment, manifest
+
+
+def copy_reader_binding(enrollment: TrustedStoppedSiteCopyEnrollment) -> str:
+    """Bind the exact independent reader preview selected by the native operator."""
+    if type(enrollment) is not TrustedStoppedSiteCopyEnrollment:
+        raise ValueError("copy reader binding needs independently approved enrollment")
+    return sha256(json.dumps({
+        "directory": str(enrollment.directory), "site_id": str(enrollment.site_id),
+        "destination_volume_id": enrollment.destination_volume_id,
+        "destination_file_id": enrollment.destination_file_id,
+        "destination_parent_file_id": enrollment.approved_destination_parent_file_id,
+        "source_manifest_sha256": enrollment.approved_manifest_sha256,
+    }, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+
+
+__all__ = ["hold_approved_product_copy_reader", "copy_reader_binding"]

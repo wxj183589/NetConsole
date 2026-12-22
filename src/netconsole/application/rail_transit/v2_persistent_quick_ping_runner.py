@@ -3,6 +3,7 @@
 from collections.abc import Callable, Iterable
 from contextlib import ExitStack
 from dataclasses import dataclass, field
+from threading import Lock
 from typing import Protocol
 
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
@@ -34,6 +35,8 @@ class _FiniteOwnedChild(Protocol):
     """
 
     def records(self) -> Iterable[tuple[bytes, str, int]]: ...
+
+    def request_stop(self) -> None: ...
 
     def finish(self) -> int | None: ...
 
@@ -80,6 +83,25 @@ class _BoundedQuickPingOwner:
         self._held: ExitStack | None = None
         self._child: _FiniteOwnedChild | None = None
         self._used = False
+        self._stop_requested = False
+        self._finished = False
+        self._lock = Lock()
+        self._received = 0
+
+    @property
+    def received_count(self) -> int:
+        with self._lock:
+            return self._received
+
+    def request_stop(self) -> bool:
+        with self._lock:
+            if self._finished:
+                return False
+            self._stop_requested = True
+            child = self._child
+        if child is not None:
+            child.request_stop()
+        return True
 
     def release_after_confirmed_exit(self) -> bool:
         if self._held is None:
@@ -97,6 +119,9 @@ class _BoundedQuickPingOwner:
         """Private testable integration; no registered HTTP/UI/native caller."""
         if self._used:
             raise ValueError("Quick Ping run owner is one-use")
+        with self._lock:
+            if self._stop_requested:
+                raise QuickPingStopped("Quick Ping stopped before native capture started")
         self._used = True
         authority = self._approval
         admitted = authority.approved_admission
@@ -123,6 +148,10 @@ class _BoundedQuickPingOwner:
         self._held = held
         try:
             self._child = spawn(claim.address, len(self._slots), _RUN_SECONDS)
+            with self._lock:
+                stop_requested = self._stop_requested
+            if stop_requested:
+                self._child.request_stop()
         except (ProcessBudgetExceeded, _ProvenQuickPingPrelaunchRejection):
             # The process budget or native prelaunch rejected before Popen.
             # The one-shot claim remains consumed, but no process depends on
@@ -133,19 +162,28 @@ class _BoundedQuickPingOwner:
         receipts = []
         try:
             for payload, stamp, timeout in self._child.records():
+                # Cancellation stops new process output; it must not discard
+                # already accepted bytes during the bounded pipe drain.
                 if len(receipts) >= len(self._slots):
                     raise ValueError("Quick Ping output exceeded reserved slots; capture incomplete")
                 slot = self._slots[len(receipts)]
                 data, evidence = _timed_receipt(slot, claim, payload, stamp, timeout)
                 _publish_pair(root, slot, site.directory, payload, data)
                 receipts.append(evidence)
+                with self._lock:
+                    self._received = len(receipts)
         finally:
             status = self._child.finish()
             if type(status) is not int:
                 raise RuntimeError("Quick Ping child exit unconfirmed; reservation held")
+            with self._lock:
+                self._finished = True
+                stop_requested = self._stop_requested
             held.close()
             self._held = None
             self._child = None
+        if stop_requested:
+            raise QuickPingStopped("Quick Ping stopped before Raw capture completed")
         # The pinned single-target fping uses 1 for an unreachable host. Only
         # the Desktop caller may forward that candidate to Facts, where the
         # exit must match complete, independently reread probe evidence.
@@ -155,3 +193,7 @@ class _BoundedQuickPingOwner:
         object.__setattr__(proven, "_owner_proof", _COMPLETE_OWNED_RUN)
         object.__setattr__(proven, "_exit_status", status)
         return proven
+
+
+class QuickPingStopped(RuntimeError):
+    """The operator stopped the owned native capture before natural EOF."""

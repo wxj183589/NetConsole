@@ -1,13 +1,15 @@
 import { describe, expect, it } from 'vitest'
+import { readFileSync } from 'node:fs'
 
 import viewSource from './DeviceManagementView.vue?raw'
-import workspaceStyles from './deviceWorkspace.css?raw'
+const workspaceStyles = readFileSync(new URL('./deviceWorkspace.css', import.meta.url), 'utf8')
 const source = viewSource + workspaceStyles
 import deviceTypesSource from '../../types/deviceManagement.ts?raw'
 import coordinatorSource from '../../composables/useUserSelectedExport.ts?raw'
 
 describe('Device Management Web view', () => {
   it('centers a responsive 2K workspace and gives the device table the remaining window height', () => {
+    expect(viewSource).toContain('<style scoped src="./deviceWorkspace.css">')
     expect(source).toContain('.device-management { display: flex; width: 100%; height: 100%; max-width: 2240px;')
     expect(source).toContain('margin: 0 auto')
     expect(source).toContain('.table-card { display: flex; min-height: 0; flex: 1;')

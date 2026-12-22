@@ -1,0 +1,200 @@
+"""Real isolated copy -> separate read approval -> authenticated Catalog and indexed History."""
+
+from contextlib import ExitStack, contextmanager
+from hashlib import sha256
+import json
+
+import pytest
+from fastapi.testclient import TestClient
+
+from netconsole.backend import v2_product_copy_reader as reader
+from netconsole.backend.v2_persistent_copy_catalog import open_v2_stopped_copy_catalog
+from netconsole.storage.v2_persistent_bootstrap import HeldPrivateWindowsDirectory
+from test_v2_integer_site_copy_read import (
+    _directory_rows, _seed_copy_reader_http_fixture,
+    copied_site, copy_destination, stopped_source,  # noqa: F401
+)
+from test_v2_product_closed_site_copy import approved_closed_copy  # noqa: F401
+
+_TOKEN = "s"*32
+_LAUNCH = "f"*32
+_HEADERS = {"x-netconsole-session": _TOKEN}
+_PREFIX = "/api/v2/integer"
+
+
+@pytest.fixture
+def reader_copy(approved_closed_copy, monkeypatch):  # noqa: F811
+    f = approved_closed_copy
+    device = _seed_copy_reader_http_fixture(f.source)
+    source_before = _directory_rows(f.source.directory)
+    assert f.consume() == "a"*32
+    f.close()
+    result = f.copy()
+
+    operator = f.control.parent
+    @contextmanager
+    def protected(path):
+        assert path == operator
+        with ExitStack() as held:
+            yield HeldPrivateWindowsDirectory(
+                path, f.driver, type("Acl", (), {"check": lambda *_a, **_k: None})(), held,
+                f.source.source_volume_id, "ad"*16,
+            )
+    monkeypatch.setattr(reader, "pin_operator_private_windows_profile", protected)
+    copy_before = _directory_rows(result.directory)
+    record = {
+        "kind": reader._KIND, "schema": 1, "site_id": str(result.site_id),
+        "directory": str(result.directory), "destination_volume_id": result.destination_volume_id,
+        "destination_file_id": result.destination_file_id,
+        "destination_parent_file_id": f.destination.approved_parent_file_id,
+        "source_manifest_sha256": result.manifest_sha256,
+    }
+
+    def stage(value):
+        (operator / reader._RECEIPT).write_bytes(json.dumps(
+            value, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        ).encode())
+        (operator / reader._MANIFEST).write_bytes(result.manifest)
+
+    return f, result, device, operator, record, stage, source_before, copy_before
+
+
+def test_copy_read_requires_separate_receipt_and_real_http_catalog_and_history(reader_copy):
+    f, result, device, operator, record, stage, source_before, copy_before = reader_copy
+    # The existing approved full-copy grant and valid result never grant read.
+    with pytest.raises(FileNotFoundError):
+        with reader.hold_approved_product_copy_reader(operator):
+            pytest.fail("copy grant incorrectly grants independent read")
+    stage(record)
+    with reader.hold_approved_product_copy_reader(operator) as (enrollment, manifest):
+        with open_v2_stopped_copy_catalog(enrollment, manifest, session_token=_TOKEN, launch_id=_LAUNCH) as app:
+            with TestClient(app) as client:
+                query = {"site_id": str(result.site_id)}
+                assert client.get(_PREFIX + "/ready").status_code == 401
+                ready = client.get(_PREFIX + "/ready", headers=_HEADERS)
+                assert ready.json()["site_id"] == str(result.site_id) and ready.json()["launch_id"] == _LAUNCH
+                devices = client.get(_PREFIX + "/catalog/devices", params=query, headers=_HEADERS)
+                assert devices.json()["items"][0]["name"] == "Copied switch"
+                detail = client.get(f"{_PREFIX}/catalog/devices/{device}", params=query, headers=_HEADERS)
+                assert detail.json()["addresses"]["items"][0]["address"] == "192.0.2.9"
+                # The same mature product inventory UI must receive the exact
+                # native filtering/detail shape from an independently opened copy.
+                inventory = client.get(_PREFIX + "/catalog/devices", params={**query, "inventory": True, "search": "192.0.2.9"}, headers=_HEADERS)
+                assert inventory.status_code == 200
+                assert [item["device_id"] for item in inventory.json()["items"]] == [device]
+                assert inventory.json()["items"][0]["primary_address"] == "192.0.2.9"
+                assert client.get(_PREFIX + "/catalog/devices", params={**query, "inventory": True, "kind": "invalid"}, headers=_HEADERS).status_code == 400
+                inventory_detail = client.get(f"{_PREFIX}/catalog/devices/{device}", params={**query, "inventory": True}, headers=_HEADERS)
+                assert inventory_detail.status_code == 200 and "fit_aps" in inventory_detail.json()
+                assert "controller_name" in inventory_detail.json()
+                history_query = {**query, "requested_launch_id": _LAUNCH, "kind": "HEARTBEAT",
+                                 "device_id": str(device), "address_id": "2", "role": "PRIMARY",
+                                 "received_from": "2026-12-22T00:00:00.000Z",
+                                 "received_before": "2026-12-22T01:00:00.000Z", "limit": 1}
+                page = client.get(_PREFIX + "/history-index", params=history_query, headers=_HEADERS).json()
+                assert page["items"][0]["run_id"] == 10 and page["has_more"]
+                cursor = page["next_cursor"]
+                tail = client.get(_PREFIX + "/history-index", headers=_HEADERS, params={
+                    **history_query, "after_received_utc": cursor["received_utc"],
+                    "after_collection_id": cursor["collection_id"], "after_sequence": cursor["sequence"],
+                }).json()
+                assert not tail["has_more"] and tail["items"][0]["sequence"] == 2
+                assert client.get(_PREFIX + "/catalog/devices", params={"site_id": "1"}, headers=_HEADERS).status_code == 409
+                assert client.get(_PREFIX + "/history-index", params={
+                    **history_query, "requested_launch_id": "0"*32,
+                }, headers=_HEADERS).status_code == 409
+                assert client.post(_PREFIX + "/catalog/devices", json={"name": "must not write"}, headers=_HEADERS).status_code == 405
+                assert client.post(_PREFIX + "/heartbeat/start", params=query, headers=_HEADERS).status_code == 405
+                assert app.state.capture_trackside_ap_workbook is None
+    assert _directory_rows(result.directory) == copy_before
+    assert _directory_rows(f.source.directory) == source_before
+
+
+@pytest.mark.parametrize("fault", ["wrong-kind", "wrong-parent", "wrong-target", "tampered-manifest"])
+def test_copy_reader_rejects_unapproved_identity_or_manifest(reader_copy, fault):
+    _, result, _, operator, record, stage, _, before = reader_copy
+    if fault == "wrong-kind":
+        record = {**record, "kind": "netconsole-v2-product-stopped-site-copy-approval"}
+    elif fault == "wrong-parent":
+        record = {**record, "destination_parent_file_id": "ff"*16}
+    elif fault == "wrong-target":
+        record = {**record, "destination_file_id": "ff"*16}
+    stage(record)
+    if fault == "tampered-manifest":
+        (operator / reader._MANIFEST).write_bytes(b"tampered")
+    with pytest.raises((ValueError, PermissionError)):
+        with reader.hold_approved_product_copy_reader(operator) as (enrollment, manifest):
+            with open_v2_stopped_copy_catalog(enrollment, manifest, session_token=_TOKEN, launch_id=_LAUNCH):
+                pytest.fail("unapproved copy opened")
+    assert _directory_rows(result.directory) == before
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_product_copy_child_actual_private_pipe_and_http_never_selects_original(reader_copy, monkeypatch, valid):
+    import os
+    from contextlib import nullcontext
+    from io import StringIO
+    from threading import Event, Thread
+    import httpx
+    import uvicorn
+    from netconsole.backend import v2_persistent_catalog_child as child
+    from netconsole.backend import v2_persistent_copy_catalog as copy_app
+    from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider
+
+    f, result, _, operator, record, stage, source_before, copy_before = reader_copy
+    stage(record)
+    with reader.hold_approved_product_copy_reader(operator) as (enrollment, _):
+        digest = reader.copy_reader_binding(enrollment)
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("copy-only child must never read original source or bind its collectors")
+
+    monkeypatch.setattr(child, "read_fixed_catalog_selection", forbidden)
+    monkeypatch.setattr(child, "read_approved_catalog_receipt", forbidden)
+    monkeypatch.setattr(ProductCollectorApprovalProvider, "bind", forbidden)
+    monkeypatch.setattr(child, "_mount_fixed_renderer", lambda *_a, **_kw: None)
+    monkeypatch.setattr(copy_app, "pin_operator_private_windows_profile", lambda *_: nullcontext())
+    ready = Event()
+    startup = uvicorn.Server.startup
+
+    async def observed_start(server, *args, **kwargs):
+        await startup(server, *args, **kwargs)
+        if server.started:
+            ready.set()
+    monkeypatch.setattr(uvicorn.Server, "startup", observed_start)
+    read_fd, write_fd = os.pipe()
+    output, exit_codes = StringIO(), []
+    with os.fdopen(read_fd) as incoming, os.fdopen(write_fd, "w") as sender:
+        receiver = Thread(target=lambda: exit_codes.append(child.serve_from_parent(
+            incoming, output, product_approval_provider=ProductCollectorApprovalProvider(),
+        )), daemon=True)
+        receiver.start()
+        try:
+            sender.write(json.dumps({
+                "schema": 1, "profile": "persistent-readonly", "session_token": _TOKEN,
+                "operator_directory": str(operator), "launch_id": _LAUNCH,
+                "copy_reader_digest": digest if valid else "0"*64,
+            }) + "\n")
+            sender.flush()
+            if valid:
+                assert ready.wait(5), output.getvalue()
+                listening = json.loads(output.getvalue().splitlines()[0])
+                assert listening["stopped_copy_readonly"] is True
+                assert listening["site_choices"] == [str(result.site_id)]
+                assert "export_directory" not in listening and "fit_ap_credential_scope" not in listening
+                base = f"http://127.0.0.1:{listening['port']}"
+                response = httpx.get(base + _PREFIX + "/catalog/devices", params={"site_id": str(result.site_id)},
+                                     headers=_HEADERS, timeout=5, trust_env=False)
+                assert response.json()["items"][0]["name"] == "Copied switch"
+                assert httpx.post(base + _PREFIX + "/catalog/devices", json={}, headers=_HEADERS,
+                                  timeout=5, trust_env=False).status_code == 405
+                sender.write('{"command":"shutdown"}\n')
+                sender.flush()
+            receiver.join(10)
+        finally:
+            sender.close()
+            receiver.join(10)
+    assert not receiver.is_alive() and exit_codes == [0 if valid else 1]
+    events = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert events[-1] == {"event": "closed" if valid else "startup-blocked"}
+    assert _directory_rows(f.source.directory) == source_before
+    assert _directory_rows(result.directory) == copy_before

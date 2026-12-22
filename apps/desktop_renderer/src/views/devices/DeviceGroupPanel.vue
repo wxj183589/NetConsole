@@ -25,6 +25,9 @@ watch(() => props.selection[0], value => organizationTreeRef.value?.setCurrentKe
 function filterOrganization(value: string, node: OrganizationTreeItem): boolean {
   return !value || node.label.toLocaleLowerCase().includes(value.trim().toLocaleLowerCase())
 }
+function selectOrganization(node: OrganizationTreeItem): void {
+  emit('select', [String(node.id)])
+}
 const menu = ref<{ x: number; y: number; selection: string[] }>()
 const filteredGroups = computed(() => {
   const keyword = search.value.trim().toLocaleLowerCase()
@@ -74,7 +77,7 @@ function manageGroups(): void {
       <el-tree v-if="organizationTree" ref="organizationTreeRef" :data="organizationTree"
         node-key="id" :current-node-key="selection[0]" highlight-current :default-expanded-keys="organizationTree.map(node => node.id)"
         :expand-on-click-node="false" :filter-node-method="filterOrganization"
-        @node-click="node => emit('select', [String(node.id)])" />
+        @node-click="selectOrganization" />
       <button v-for="group in filteredGroups" :key="group.id" type="button" :class="{ active: selection.length === 1 && selection[0] === String(group.id) }" :aria-pressed="selection.length === 1 && selection[0] === String(group.id)" @click="$emit('select', [String(group.id)])" @contextmenu.prevent.stop="openGroupMenu($event, [String(group.id)])"><el-icon><FolderOpened /></el-icon> {{ group.name }} <span v-if="counts.some(item => item.id === group.id)">({{ counts.find(item => item.id === group.id)?.device_count }})</span></button>
       <p v-if="!organizationTree && search.trim() && !filteredGroups.length" class="device-groups-empty">{{ t('device_groups.no_match', '无匹配分组') }}</p>
     </template>

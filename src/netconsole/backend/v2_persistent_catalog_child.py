@@ -24,6 +24,8 @@ from netconsole.application.rail_transit.v2_static_catalog_publish import (
 from netconsole.application.rail_transit.v2_trackside_ap_export import publish_trackside_ap_workbook
 from netconsole.backend.v2_persistent_catalog import open_v2_persistent_catalog
 from netconsole.backend.v2_product_closed_site_copy import copy_closed_product_site, preview_stopped_product_copy
+from netconsole.backend.v2_persistent_copy_catalog import serve_stopped_copy_from_parent
+from netconsole.backend.v2_product_copy_reader import copy_reader_binding, hold_approved_product_copy_reader
 from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider
 from netconsole.backend.v2_product_fit_ap_credentials import PendingFitApCredential, PendingSwitchLldpCredential, PrivateFitApCredential
 from netconsole.backend.v2_product_fit_ap_optical_approval import _hold_native_grant
@@ -214,6 +216,7 @@ def serve_from_parent(
     shutdown_confirmed = False
     copy_action = None
     copy_request_id = None
+    copy_reader_scope = None
     try:
         request = _read_control(control)
         if type(request) is dict and "fit_ap_credential" in request:
@@ -227,7 +230,7 @@ def serve_from_parent(
                     wire.clear()
                 del wire
         if (
-            type(request) is not dict or request.keys() not in (_DIRECT_FIELDS, _FIXED_FIELDS, _FIXED_FIELDS | {"requested_site_id"})
+            type(request) is not dict or request.keys() not in (_DIRECT_FIELDS, _FIXED_FIELDS, _FIXED_FIELDS | {"requested_site_id"}, _FIXED_FIELDS | {"copy_reader_digest"})
             or type(request["schema"]) is not int or request["schema"] != 1
             or request["profile"] != _PROFILE
         ):
@@ -249,6 +252,17 @@ def serve_from_parent(
             not is_fixed or _path(request["operator_directory"]) != fixed_operator_directory
         ):
             raise ValueError("packaged product requires the current Windows operator profile")
+        if "copy_reader_digest" in request:
+            if (
+                product_approval_provider is None or not is_fixed or private_credential is not None
+                or not _hex(request["copy_reader_digest"], 64)
+            ):
+                raise PermissionError("copy reader requires its own fixed product handoff")
+            return serve_stopped_copy_from_parent(
+                control, output, operator=_path(request["operator_directory"]), request=request,
+                read_control=_read_control, event=_event,
+                mount_renderer=lambda app: _mount_fixed_renderer(app, bundled_root=bundled_renderer_root),
+            )
         site_choices: list[str] = []
         if is_fixed:
             operator = _path(request["operator_directory"])
@@ -418,6 +432,19 @@ def serve_from_parent(
                     # Missing/invalid export-only authority cannot weaken or
                     # prevent the already approved read-only Catalog.
                     pass
+                if product_approval_provider is not None:
+                    try:
+                        with hold_approved_product_copy_reader(operator) as (copy_enrollment, _):
+                            directory = copy_enrollment.directory
+                            if len(str(directory)) <= 2048 and not (
+                                directory.is_relative_to(receipt.root) or receipt.root.is_relative_to(directory)
+                            ):
+                                copy_reader_scope = {
+                                    "digest": copy_reader_binding(copy_enrollment),
+                                    "site_id": str(copy_enrollment.site_id), "directory": str(directory),
+                                }
+                    except (OSError, ValueError, RuntimeError, TypeError):
+                        pass
                 try:
                     approved_import = read_static_catalog_import_approval(operator, receipt)
                     if str(approved_import.target_site_id) not in site_choices:
@@ -526,7 +553,8 @@ def serve_from_parent(
                 {"trackside_ap_export": True} if can_export_trackside_ap else {}
             ), **(
                 {"import_site_id": str(import_approval.target_site_id)} if import_approval is not None else {}
-            ), **({"stopped_site_copy_target": copy_action.target} if copy_action is not None else {}),
+            ), **({"copy_reader_scope": copy_reader_scope} if copy_reader_scope is not None else {}),
+                **({"stopped_site_copy_target": copy_action.target} if copy_action is not None else {}),
                 **({"fit_ap_credential_scope": prompt_credential.scope} if prompt_credential is not None else {}),
                 **({"switch_lldp_credential_scope": switch_prompt.scope} if switch_prompt is not None else {}))
             Thread(target=stop, name="v2-catalog-owned-control", daemon=True).start()
