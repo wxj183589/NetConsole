@@ -22,7 +22,7 @@ def enrolled(monkeypatch, tmp_path):
     root = tmp_path / "synthetic-catalog"
     leaf = root / "8"
     leaf.mkdir(parents=True)
-    _build_integer_site(leaf, 8)
+    _build_integer_site(leaf, 8, include_formal_quick_ping=True)
     guard = leaf / collector._GUARD
     guard.touch()
     volume = 7
@@ -59,7 +59,10 @@ def enrolled(monkeypatch, tmp_path):
                     raise PermissionError("synthetic native sharing violation")
                 exclusive.add(path)
                 stack.callback(exclusive.remove, path)
-            native_id = guard_id if path == guard else b"t" * 16 if pinned_index else b"o" * 16
+            native_id = {
+                guard: guard_id, leaf / "tasks.sqlite3": b"t" * 16,
+                leaf / "static.sqlite3": b"s" * 16, leaf / "history.sqlite3": b"h" * 16,
+            }.get(path, b"o" * 16)
             return path, SimpleNamespace(volume=volume, file_id=native_id)
 
         def snapshot_length(self, handle, limit):
@@ -206,8 +209,6 @@ def test_native_tasks_pin_allows_sqlite_open_but_prevents_replacement(tmp_path):
 
 @pytest.fixture
 def quick_ping(enrolled):
-    from netconsole.repositories.v2_integer_foundation import _QUICK_PING_ADMISSION_DDL
-
     reservation, leaf, guard, opened, exclusive = enrolled
     with sqlite3.connect(leaf / "static.sqlite3") as db:
         db.executescript(
@@ -224,11 +225,94 @@ def quick_ping(enrolled):
         )
     db.close()
     tasks = leaf / "tasks.sqlite3"
-    with sqlite3.connect(tasks) as db:
-        db.execute(_QUICK_PING_ADMISSION_DDL)
-    db.close()
     request = collector.QuickPingAdmission(8, 47, 7, 2, 11, 22, "BACKUP")
     return collector.TrustedQuickPingApproval(reservation, (b"t" * 16).hex(), request), tasks, guard, opened, exclusive
+
+
+@pytest.fixture
+def prepared_admission(quick_ping, monkeypatch):
+    from netconsole.application.rail_transit import v2_persistent_quick_ping_facts as facts
+
+    scope, tasks, _guard, opened, exclusive = quick_ping
+    monkeypatch.setattr(facts, "pin_persistent_windows_root", collector.pin_persistent_windows_root)
+    approval = facts.TrustedQuickPingPreparationApproval(scope, (b"s" * 16).hex(), (b"h" * 16).hex(), "192.0.2.2")
+    return facts, approval, tasks, opened, exclusive
+
+
+def test_prepares_exact_existing_site_without_raw_or_launch_and_never_duplicates(prepared_admission):
+    facts, approval, tasks, opened, exclusive = prepared_admission
+    root = approval.scope.reservation.enrollment.root
+    before = _snapshot(root)
+    result = facts.prepare_persistent_quick_ping(approval)
+    assert result == collector.AdmittedQuickPing(8, 47, 1, 1)
+    assert (tasks.parent / "history.sqlite3") in opened
+    assert not any("raw" in path.parts for path in opened)
+    assert not exclusive
+    assert _head_task(tasks) == ("ADMITTED",)
+    after = _snapshot(root)
+    assert set(after) == set(before)
+    assert {p for p, data in after.items() if before[p] != data} == {tasks.relative_to(root)}
+    with pytest.raises(ValueError, match="already consumed"):
+        facts.prepare_persistent_quick_ping(replace(approval, scope=replace(approval.scope)))
+    assert _snapshot(root) == after
+    with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
+        db.execute("UPDATE management_addresses SET address='192.0.2.8' WHERE address_id=22")
+    db.close()
+    after_address_edit = _snapshot(root)
+    with pytest.raises(ValueError, match="already consumed"):
+        facts.prepare_persistent_quick_ping(replace(approval, approved_address="192.0.2.8"))
+    assert _snapshot(root) == after_address_edit
+    assert not exclusive
+
+
+@pytest.mark.parametrize("drift", ["static-file", "history-file", "history-schema", "address", "new-generation"])
+def test_preparation_denies_replaced_or_changed_authority_before_any_write(prepared_admission, drift):
+    facts, approval, tasks, _opened, exclusive = prepared_admission
+    if drift == "static-file":
+        approval = replace(approval, static_file_id="e" * 32)
+    elif drift == "history-file":
+        approval = replace(approval, history_file_id="e" * 32)
+    elif drift == "history-schema":
+        with sqlite3.connect(tasks.parent / "history.sqlite3") as db:
+            db.execute("DROP TABLE quick_ping_facts")
+        db.close()
+    elif drift == "address":
+        approval = replace(approval, approved_address="192.0.2.8")
+    else:
+        with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
+            db.execute("INSERT INTO source_generations VALUES (7,3)")
+        db.close()
+    root = approval.scope.reservation.enrollment.root
+    before = _snapshot(root)
+    with pytest.raises(ValueError, match="approved|provisioned|current"):
+        facts.prepare_persistent_quick_ping(approval)
+    assert _snapshot(root) == before and _head_task(tasks) is None
+    assert not exclusive
+
+
+def test_pending_raw_scope_is_read_only_and_refuses_changed_address_or_consumed_task(prepared_admission):
+    from netconsole.repositories.v2_persistent_quick_ping_admission import _require_pending_raw_scope
+
+    facts, approval, tasks, _opened, exclusive = prepared_admission
+    admitted = facts.prepare_persistent_quick_ping(approval)
+    scope = approval.scope
+    root = scope.reservation.enrollment.root
+    before = _snapshot(root)
+    with collector._reserve_persistent_v2_collector(scope.reservation, approved_tasks_file_id=scope.tasks_file_id) as site:
+        _require_pending_raw_scope(site, admitted, scope.approved_request, approval.approved_address)
+        with pytest.raises(ValueError, match="pending task"):
+            _require_pending_raw_scope(site, admitted, replace(scope.approved_request, role="PRIMARY"), approval.approved_address)
+        with pytest.raises(ValueError, match="target or address"):
+            _require_pending_raw_scope(site, admitted, scope.approved_request, "192.0.2.8")
+    assert _snapshot(root) == before
+    execution = collector.TrustedQuickPingDispatchApproval(scope, admitted, approval.approved_address)
+    collector.claim_persistent_quick_ping_dispatch(execution, admitted)
+    after = _snapshot(root)
+    with collector._reserve_persistent_v2_collector(scope.reservation, approved_tasks_file_id=scope.tasks_file_id) as site:
+        with pytest.raises(ValueError, match="pending task"):
+            _require_pending_raw_scope(site, admitted, scope.approved_request, approval.approved_address)
+    assert _snapshot(root) == after and _head_task(tasks) == ("DISPATCH_CLAIMED",)
+    assert not exclusive
 
 
 def test_positive_durable_typed_admission_and_replay(quick_ping):
@@ -276,8 +360,9 @@ def test_scope_mismatch_fails_before_storage_access(quick_ping):
 
 
 @pytest.mark.parametrize("failure", ["schema", "trigger", "partial"])
-def test_no_mutation_without_provisioning_or_after_failed_partial_admission(quick_ping, monkeypatch, failure):
-    approval, tasks, _guard, _opened, exclusive = quick_ping
+def test_no_mutation_without_provisioning_or_after_failed_partial_admission(prepared_admission, monkeypatch, failure):
+    facts, preparation, tasks, _opened, exclusive = prepared_admission
+    approval = preparation.scope
     from netconsole.repositories import v2_persistent_quick_ping_admission as store
 
     if failure in {"schema", "trigger"}:
@@ -307,7 +392,7 @@ def test_no_mutation_without_provisioning_or_after_failed_partial_admission(quic
     before = _snapshot(approval.reservation.enrollment.root)
     expected = sqlite3.OperationalError if failure == "partial" else ValueError
     with pytest.raises(expected, match={"schema": "provisioned", "trigger": "trigger", "partial": "injected"}[failure]):
-        collector.admit_persistent_quick_ping(approval, approval.approved_request)
+        facts.prepare_persistent_quick_ping(preparation)
     assert not exclusive
     assert _snapshot(approval.reservation.enrollment.root) == before
 
@@ -617,7 +702,6 @@ def test_bounded_runner_keeps_confirmed_records_on_failure(bounded_owner, failur
 def facts_trial(quick_ping, monkeypatch):
     from netconsole.application.rail_transit import v2_persistent_quick_ping_facts as facts
     from netconsole.application.rail_transit import v2_persistent_quick_ping_runner as runner
-    from netconsole.repositories.v2_integer_foundation import _QUICK_PING_FACTS_DDL
 
     approval, tasks, guard, opened, exclusive = quick_ping
     with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
@@ -629,9 +713,6 @@ def facts_trial(quick_ping, monkeypatch):
         (start, tasks, guard, opened, exclusive), native=False, claim_task=False, slot_count=5,
     )
     history = tasks.parent / "history.sqlite3"
-    with sqlite3.connect(history) as db:
-        db.execute(_QUICK_PING_FACTS_DDL)
-    db.close()
 
     @contextmanager
     def pin(_path):
@@ -892,7 +973,7 @@ def test_live_static_pages_during_exclusive_tasks_transaction(quick_ping, monkey
     with pin(enrollment.root) as root:
         monkeypatch.setattr(catalog, "_Win32", lambda: root.api)
         monkeypatch.setattr(catalog, "_PrivateCaptureAcl", lambda: root.acl)
-        live = catalog.TrustedLiveStaticCatalogEnrollment(enrollment, (b"o" * 16).hex())
+        live = catalog.TrustedLiveStaticCatalogEnrollment(enrollment, (b"s" * 16).hex())
         begin, commit = Event(), Event()
         connect = sqlite3.connect
 

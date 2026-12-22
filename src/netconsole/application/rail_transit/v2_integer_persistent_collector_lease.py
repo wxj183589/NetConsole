@@ -49,6 +49,7 @@ class ApprovedV2CollectorReservation:
 @contextmanager
 def _reserve_persistent_v2_collector(
     approval: ApprovedV2CollectorReservation, *, approved_tasks_file_id: str | None = None,
+    approved_static_file_id: str | None = None,
 ) -> Iterator[_ReadOnlySite]:
     """Hold one site's pre-provisioned guard and verified read-only Static.
 
@@ -62,10 +63,9 @@ def _reserve_persistent_v2_collector(
     """
     if type(approval) is not ApprovedV2CollectorReservation:
         raise ValueError("explicit operator collector reservation is required")
-    if approved_tasks_file_id is not None and (
-        type(approved_tasks_file_id) is not str or re.fullmatch("[0-9a-f]{32}", approved_tasks_file_id) is None
-    ):
-        raise ValueError("invalid independently approved Tasks file identity")
+    for domain, identity in (("Tasks", approved_tasks_file_id), ("Static", approved_static_file_id)):
+        if identity is not None and (type(identity) is not str or re.fullmatch("[0-9a-f]{32}", identity) is None):
+            raise ValueError(f"invalid independently approved {domain} file identity")
     enrollment = approval.enrollment
     with pin_persistent_windows_root(enrollment.root) as root, ExitStack() as held:
         if (root.volume_id, root.file_id) != (enrollment.approved_root_volume_id, enrollment.approved_root_file_id):
@@ -103,6 +103,8 @@ def _reserve_persistent_v2_collector(
 
         static = directory / "static.sqlite3"
         static_handle, static_id = pin(static)
+        if approved_static_file_id is not None and static_id != approved_static_file_id:
+            raise ValueError("Static file differs from the independently approved identity")
         _no_live_journals(static)
         length = root.api.snapshot_length(static_handle, 1 << 50)
         _rollback_header(next(root.api.snapshot_chunks(static_handle, length), b""))
