@@ -8,7 +8,7 @@ export const appRoutes: RouteRecordRaw[] = [
     component: () => import('../layouts/AppLayout.vue'),
     children: [
       { path: '', name: 'dashboard', component: () => import('../views/DashboardView.vue'), meta: { navigationId: 'dashboard', moduleId: 'dashboard', title: '运维工作台', tabTitle: '运维工作台', desktopOnly: false } },
-      { path: 'network/devices', name: 'device-management', component: () => import('../views/devices/DeviceManagementRouteView.vue'), meta: { navigationId: 'devices', featureId: 'module.devices', moduleId: 'devices', title: '设备管理', tabTitle: '设备管理', desktopOnly: false, workspace: { identity: 'singleton', cache: true, allowDuplicate: false } } },
+      { path: 'network/devices', name: 'device-management', component: () => import('../views/devices/DeviceManagementRouteView.vue'), meta: { navigationId: 'devices', featureId: 'module.devices', moduleId: 'devices', title: '设备管理', tabTitle: '设备管理', desktopOnly: false, preserveStartupRoute: true, workspace: { identity: 'singleton', cache: true, allowDuplicate: false } } },
       { path: 'devices/archive', name: 'device-archives', component: () => import('../views/devices/DeviceArchiveListView.vue'), meta: { navigationId: 'device-archives', featureId: 'module.devices', moduleId: 'devices', title: '设备档案', tabTitle: '设备档案', desktopOnly: false, workspace: { identity: 'singleton', cache: false, allowDuplicate: false } } },
       { path: 'console', name: 'device-console', component: () => import('../views/console/ConsoleWorkspaceView.vue'), meta: { navigationId: 'device-console', featureId: 'module.console', moduleId: 'console', title: '控制台', tabTitle: '控制台', desktopOnly: false, workspace: { identity: 'resource', resourceQuery: ['site_id', 'device_uuid'], cache: true, allowDuplicate: false } } },
       { path: 'devices/:deviceId', name: 'device-detail', component: () => import('../views/devices/DeviceDetailView.vue'), meta: { navigationId: 'device-archives', featureId: 'module.devices', moduleId: 'devices', title: '设备档案', desktopOnly: false, hiddenRoute: true, workspace: { identity: 'resource', resourceParams: ['deviceId'], allowDuplicate: false } } },
@@ -59,6 +59,7 @@ export const appRoutes: RouteRecordRaw[] = [
       { path: 'feature-flags', name: 'retired-feature-delivery', component: () => import('../views/settings/RetiredFeatureDeliveryView.vue'), meta: { moduleId: 'settings', title: '版本与功能交付', tabTitle: '版本与功能交付', desktopOnly: true, hiddenRoute: true, workspace: { cache: false, allowDuplicate: false } } },
       { path: 'command-reference', name: 'command-reference', redirect: (to) => ({ name: 'logs', query: { ...to.query, tab: 'command-reference' }, hash: to.hash }), meta: { moduleId: 'logs', title: '命令参考', desktopOnly: false, hiddenRoute: true } },
       { path: 'logs', name: 'logs', component: () => import('../views/system/SystemMaintenanceView.vue'), meta: { navigationId: 'logs', featureId: 'module.logs', moduleId: 'logs', title: '软件说明与维护', tabTitle: '日志与维护', desktopOnly: false } },
+      { path: 'v2/unavailable', name: 'v2-product-unavailable', component: () => import('../views/V2ProductUnavailableView.vue'), meta: { title: '功能暂不可用', tabTitle: '功能暂不可用', desktopOnly: false, hiddenRoute: true, workspace: { cache: false, allowDuplicate: false } } },
     ],
   },
 ]

@@ -1,0 +1,64 @@
+// @vitest-environment happy-dom
+
+import { defineComponent } from 'vue'
+import { createMemoryHistory, createRouter, type RouteRecordRaw } from 'vue-router'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+
+const mocks = vi.hoisted(() => ({
+  enforceRouteFeature: vi.fn().mockResolvedValue(true),
+  getRuntimeConfig: vi.fn(),
+}))
+
+vi.mock('./featureGuard', () => ({ enforceRouteFeature: mocks.enforceRouteFeature }))
+vi.mock('../platform/runtime', () => ({ getRuntimeConfig: mocks.getRuntimeConfig }))
+
+import { enforceApplicationRoute } from './index'
+import { appRoutes } from './routes'
+
+const Page = defineComponent({ render: () => null })
+
+function records(routes: RouteRecordRaw[]): RouteRecordRaw[] {
+  return routes.map((route): RouteRecordRaw => 'redirect' in route
+    ? route
+    : { ...route, component: Page, children: route.children ? records(route.children) : undefined } as RouteRecordRaw)
+}
+
+function guardedRouter() {
+  const router = createRouter({ history: createMemoryHistory(), routes: records(appRoutes) })
+  router.beforeEach(enforceApplicationRoute)
+  return router
+}
+
+describe('V2 product route integration', () => {
+  beforeEach(() => {
+    mocks.enforceRouteFeature.mockClear()
+    mocks.getRuntimeConfig.mockReset().mockReturnValue({
+      hostType: 'electron',
+      integerPersistentReadOnly: { siteId: '41', launchId: 'a'.repeat(32) },
+    })
+  })
+
+  it('routes root and supported URL changes without invoking legacy feature APIs', async () => {
+    const router = guardedRouter()
+
+    await router.push('/')
+    expect(router.currentRoute.value.name).toBe('device-management')
+    expect(router.currentRoute.value.query.v2_product).toBe('1')
+
+    await router.push('/network/devices?tab=syslog')
+    expect(router.currentRoute.value.name).toBe('device-management')
+    expect(router.currentRoute.value.query).toEqual({ tab: 'syslog', v2_product: '1' })
+
+    await router.push('/tasks')
+    expect(router.currentRoute.value.name).toBe('v2-product-unavailable')
+    expect(mocks.enforceRouteFeature).not.toHaveBeenCalled()
+  })
+
+  it('uses the legacy guard only when the trusted V2 runtime mode is absent', async () => {
+    mocks.getRuntimeConfig.mockReturnValue({ hostType: 'electron' })
+    const router = guardedRouter()
+
+    await router.push('/tasks')
+    expect(mocks.enforceRouteFeature).toHaveBeenCalledOnce()
+  })
+})
