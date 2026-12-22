@@ -1,7 +1,7 @@
 // @vitest-environment happy-dom
 
 import { defineComponent, h, reactive, useAttrs, type Component } from 'vue'
-import { mount, type VueWrapper } from '@vue/test-utils'
+import { mount, flushPromises, type VueWrapper } from '@vue/test-utils'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 
 const mocks = vi.hoisted(() => ({
@@ -11,6 +11,9 @@ const mocks = vi.hoisted(() => ({
   confirm: vi.fn(),
   openExternalUrl: vi.fn(),
   hostType: 'electron',
+  nativeBinding: undefined as undefined | { siteId: string; launchId: string },
+  listInventory: vi.fn(),
+  getInventoryDetail: vi.fn(),
   createActionPlan: vi.fn(),
   confirmActionPlan: vi.fn(),
   executeActionPlan: vi.fn(),
@@ -25,9 +28,11 @@ vi.mock('vue-router', () => ({
   useRouter: () => ({ push: mocks.routerPush }),
 }))
 vi.mock('../../platform/runtime', () => ({
-  getRuntimeConfig: () => ({ hostType: mocks.hostType }),
+  getRuntimeConfig: () => ({ hostType: mocks.hostType, integerPersistentReadOnly: mocks.nativeBinding }),
+  onPlatformRuntimeStatusChanged: () => () => undefined,
   getPlatformAdapter: () => ({ openExternalUrl: mocks.openExternalUrl }),
 }))
+vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: mocks.listInventory, getIntegerInventoryDetail: mocks.getInventoryDetail }))
 vi.mock('../../api/acWebParity', () => ({
   createAcActionPlan: mocks.createActionPlan,
   confirmAcActionPlan: mocks.confirmActionPlan,
@@ -45,6 +50,7 @@ vi.mock('../../stores/acManagement', () => ({ useAcManagementStore: () => mocks.
 vi.mock('../../stores/tasks', () => ({ useTaskStore: () => mocks.taskStore }))
 
 import AcManagementView from './AcManagementView.vue'
+import { clearSiteContext, setActiveSiteContext, setSiteContextMode, markSiteContextSwitching } from '../../stores/siteContext'
 import { resetRendererFeaturesForTest, setRendererFeaturesForTest } from '../../features'
 
 const passthrough = defineComponent({
@@ -124,8 +130,9 @@ const optionStub = defineComponent({
 const dataTableStub = defineComponent({
   name: 'NcDataTable',
   props: { tableId: { type: String, default: '' }, contextMenuItems: { type: Array, default: () => [] }, data: { type: Array, default: () => [] } },
-  setup(props) {
-    return () => h('div', { class: 'nc-data-table', 'data-table-id': props.tableId, 'data-menu-count': props.contextMenuItems.length, 'data-row-count': props.data.length })
+  setup(props, { slots }) {
+    return () => h('div', { class: 'nc-data-table', 'data-table-id': props.tableId, 'data-menu-count': props.contextMenuItems.length, 'data-row-count': props.data.length },
+      mocks.nativeBinding ? props.data.flatMap(row => [h('p', String((row as { name?: string }).name || '')), slots['cell-actions']?.({ row })]) : [])
   },
 })
 
@@ -398,6 +405,9 @@ describe('AC Management optical detail behavior', () => {
     mocks.confirm.mockReset()
     mocks.openExternalUrl.mockReset()
     mocks.hostType = 'electron'
+    mocks.nativeBinding = undefined
+    setSiteContextMode('legacy')
+    clearSiteContext()
     mocks.createActionPlan.mockReset()
     mocks.confirmActionPlan.mockReset()
     mocks.executeActionPlan.mockReset()
@@ -563,4 +573,74 @@ describe('AC Management optical detail behavior', () => {
     expect((mocks.store!.trackActionTask as ReturnType<typeof vi.fn>)).toHaveBeenCalledWith('action-task-1')
     wrapper.unmount()
   })
+})
+
+it('uses the mature AC route against exact native Catalog pages, with association details and no legacy polling', async () => {
+  const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
+  const ac = { device_id: '9007199254740994', name: 'TEST AC', kind: 'ac', org_id: null, retired: false, primary_address: '192.0.2.1', backup_address: null }
+  const ap = { device_id: '9007199254740995', name: 'TEST AP', kind: 'fit_ap', org_id: null, retired: false }
+  const nextAp = { ...ap, device_id: '9007199254740996', name: 'TEST AP next', retired: true }
+  const empty = { items: [], next_cursor: null, has_more: false }
+  const wired = { site_id: scope.siteId, launch_id: scope.launchId }
+  mocks.nativeBinding = scope
+  setSiteContextMode('v2-product')
+  setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId, display_name: 'TEST 局点' })
+  mocks.listInventory.mockReset().mockResolvedValue({ ...wired, items: [ac], next_cursor: null, has_more: false })
+  mocks.getInventoryDetail.mockReset().mockImplementation(async (_site: string, id: string, options: { afterFitApId?: string }) => id === ac.device_id
+    ? { ...wired, device: ac, controller_id: null, controller_name: null, addresses: empty, ports: empty,
+        fit_aps: options.afterFitApId ? { items: [nextAp], next_cursor: null, has_more: false } : { items: [ap], next_cursor: ap.device_id, has_more: true } }
+    : { ...wired, device: ap, controller_id: ac.device_id, controller_name: ac.name, ports: empty, fit_aps: empty,
+        addresses: { ...empty, items: [
+          { address_id: 1, role: 'PRIMARY', address: '192.0.2.2' },
+          { address_id: 2, role: 'BACKUP', address: '192.0.2.3' },
+        ] } })
+  const wrapper = mountView()
+  try {
+    await flushPromises()
+    expect(mocks.listInventory).toHaveBeenCalledWith(scope.siteId, { search: '', organization: '', kind: 'ac' }, expect.objectContaining({ signal: expect.anything() }))
+    expect(mocks.store?.startPolling).not.toHaveBeenCalled()
+    expect(mocks.taskStore?.acquirePolling).not.toHaveBeenCalled()
+    expect(wrapper.text()).not.toContain('更新 FIT-AP 资源')
+    await wrapper.find('.ac-controller-entry').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('主管理地址 192.0.2.1')
+    expect(wrapper.text()).toContain('TEST AP')
+    const findButton = (label: string) => wrapper.findAll('button').find(button => button.text() === label)!
+    await findButton('详情').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('所属 AC：TEST AC')
+    expect(wrapper.text()).toContain('备用 · 192.0.2.3')
+    expect(wrapper.text()).toContain('在线状态：未知')
+    expect(wrapper.text()).not.toContain(ap.device_id)
+    await findButton('下一页 AP').trigger('click')
+    await flushPromises()
+    expect(mocks.getInventoryDetail).toHaveBeenLastCalledWith(scope.siteId, ac.device_id, expect.objectContaining({ afterFitApId: ap.device_id }))
+    expect(wrapper.text()).toContain('TEST AP next')
+    let returnOldPage!: (response: unknown) => void
+    mocks.listInventory.mockImplementationOnce(() => new Promise(resolve => { returnOldPage = resolve }))
+    await findButton('刷新已有数据').trigger('click')
+    await flushPromises()
+    const oldSignal = mocks.listInventory.mock.calls.at(-1)?.[2].signal as AbortSignal
+    markSiteContextSwitching()
+    await flushPromises()
+    expect(oldSignal.aborted).toBe(true)
+    expect(wrapper.text()).toContain('当前局点尚未就绪')
+    expect(wrapper.text()).not.toContain('TEST AP next')
+    const secondScope = { siteId: '9007199254741000', launchId: 'b'.repeat(32) }
+    const secondAc = { ...ac, name: 'Different site AC' }
+    mocks.nativeBinding = secondScope
+    mocks.listInventory.mockResolvedValueOnce({ site_id: secondScope.siteId, launch_id: secondScope.launchId, items: [secondAc], has_more: false, next_cursor: null })
+    setActiveSiteContext({ site_id: secondScope.siteId, revision: secondScope.launchId, display_name: 'Second TEST' })
+    await flushPromises()
+    returnOldPage({ ...wired, items: [ac], has_more: false, next_cursor: null })
+    await flushPromises()
+    expect(wrapper.text()).toContain('Different site AC')
+    expect(wrapper.text()).not.toContain('TEST AC')
+    expect(mocks.store?.startPolling).not.toHaveBeenCalled()
+  } finally {
+    wrapper.unmount()
+    setSiteContextMode('legacy')
+    clearSiteContext()
+    mocks.nativeBinding = undefined
+  }
 })
