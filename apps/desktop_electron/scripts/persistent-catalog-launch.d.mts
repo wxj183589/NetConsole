@@ -29,6 +29,21 @@ export function validateCatalogApproval(approval: unknown): ApprovedCatalogActiv
 
 export type StaticExportResult = 'saved' | 'exists' | 'failed' | 'unconfirmed'
 
+export interface FitApCredentialScope {
+  readonly launch_id: string
+  readonly site_id: string
+  readonly ac_id: string
+  readonly fit_ap_id: string
+  readonly address_id: string
+  readonly role: 'PRIMARY' | 'BACKUP'
+  readonly address: string
+  readonly source_id: string
+  readonly generation_id: string
+  readonly controller_local_id: string
+  readonly target_local_id: string
+}
+export function isTrustedFitApPromptSender(event: { sender: unknown; senderFrame?: { url: string } | null }, modal: { isDestroyed(): boolean; webContents: { mainFrame: unknown } }, expectedUrl: string): boolean
+export interface FitApCredentials { port: number; username: string; password: string }
 export interface OwnedPersistentCatalog {
   readonly baseUrl: string
   readonly launchId: string
@@ -39,6 +54,9 @@ export interface OwnedPersistentCatalog {
   readonly importStaticSnapshot?: () => Promise<StaticCatalogImportStatus>
   readonly exportDirectory?: string
   readonly exportStaticSnapshot?: (filename: string) => Promise<StaticExportResult>
+  readonly fitApCredentialScope?: FitApCredentialScope
+  readonly provideFitApCredential?: (credentials: FitApCredentials) => Promise<'accepted' | 'failed' | 'unconfirmed'>
+  readonly collectFitApOptical?: () => Promise<'observed' | 'raw_only' | 'failed' | 'unconfirmed'>
   close(): Promise<void>
 }
 

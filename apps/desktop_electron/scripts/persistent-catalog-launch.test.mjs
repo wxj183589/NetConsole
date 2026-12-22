@@ -16,6 +16,9 @@ import {
   resolveCatalogListeningLaunchId,
   selectCatalogDesktopEntry,
   validateCatalogApproval,
+  validateFitApCredentialScope,
+  buildFitApCredentialCommand,
+  isTrustedFitApPromptSender,
 } from './persistent-catalog-launch.mjs'
 
 const flag = '--v2-persistent-catalog'
@@ -281,6 +284,11 @@ import {createServer} from 'node:http'
 import {createInterface} from 'node:readline'
 const effective = '${effective}'
 const siteId = '${siteId}'
+const scope = {site_id:siteId, launch_id:effective, ac_id:'1', fit_ap_id:'3', address_id:'4', role:'PRIMARY',
+  address:'127.0.0.1', source_id:'1', generation_id:'2', controller_local_id:'8', target_local_id:'9'}
+let credentialAccepted = false
+let dispatchId
+let collected = false
 const emit = event => process.stdout.write(JSON.stringify(event) + '\\n')
 const input = createInterface({input: process.stdin})
 let first
@@ -292,6 +300,19 @@ input.on('line', line => {
     first = value
     if (first.launch_id === '${callerChoice}' || !/^[0-9a-f]{32}$/.test(first.launch_id)) return process.exitCode = 2
     server = createServer((req, res) => {
+      if (req.url.startsWith('/api/v2/integer/catalog/fit-ap-optical/collect?')) {
+        const query = new URL(req.url, 'http://127.0.0.1').searchParams
+        if (!credentialAccepted || collected || req.method !== 'POST' || req.headers['x-netconsole-session'] !== first.session_token
+            || req.headers['x-netconsole-optical-request'] !== dispatchId
+            || query.get('site_id') !== siteId || query.get('requested_launch_id') !== effective
+            || query.get('fit_ap_id') !== '3' || query.get('address_id') !== '4' || query.size !== 4) {
+          res.writeHead(403).end(); return
+        }
+        collected = true
+        res.setHeader('Cache-Control', 'no-store')
+        res.end(JSON.stringify({site_id:siteId,launch_id:effective,status:'observed',count:1}))
+        return
+      }
       if (req.url !== '/api/v2/integer/ready' || req.headers['x-netconsole-session'] !== first.session_token) {
         res.writeHead(401).end(); return
       }
@@ -299,9 +320,14 @@ input.on('line', line => {
       res.end(JSON.stringify({model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',site_id:siteId,launch_id:effective}))
     })
     server.listen(0, '127.0.0.1', () => emit({event:'listening',port:server.address().port,site_id:siteId,
-      site_choices:[siteId],requested_launch_id:first.launch_id,launch_id:effective,export_directory:process.cwd()}))
+      site_choices:[siteId],requested_launch_id:first.launch_id,launch_id:effective,export_directory:process.cwd(),fit_ap_credential_scope:scope}))
   } else if (value.command === 'export-static') {
     emit({event:'static-export',request_id:value.request_id,status:value.launch_id === effective && value.site_id === siteId ? 'saved' : 'failed'})
+  } else if (value.command === 'provide-fit-ap-credential') {
+    credentialAccepted = !credentialAccepted && JSON.stringify(value.scope) === JSON.stringify(scope)
+      && value.username === 'fixture' && value.password === 'synthetic-secret' && value.port === 22
+    if (credentialAccepted) dispatchId = value.request_id
+    emit({event:'fit-ap-credential',request_id:value.request_id,status:credentialAccepted ? 'accepted' : 'failed'})
   } else if (value.command === 'shutdown') {
     clearTimeout(watchdog)
     input.close()
@@ -318,9 +344,41 @@ input.on('line', line => {
     assert.equal(owned.launchId, effective)
     assert.equal(owned.siteId, siteId)
     assert.equal(await owned.exportStaticSnapshot('synthetic.json'), 'saved')
+    assert.equal(await owned.collectFitApOptical(), 'failed')
+    assert.equal(owned.fitApCredentialScope.site_id, siteId)
+    assert.equal(await owned.provideFitApCredential({ username:'fixture', password:'synthetic-secret', port:22 }), 'accepted')
+    assert.equal(await owned.provideFitApCredential({ username:'fixture', password:'synthetic-secret', port:22 }), 'failed')
+    assert.equal(await owned.collectFitApOptical(), 'observed')
+    assert.equal(await owned.collectFitApOptical(), 'failed')
   } finally {
     await owned?.close()
     await unlink(executable)
     await rmdir(root)
   }
+})
+
+test('exact optical credential scope and command reject widening or hidden fields', () => {
+  const scope = { site_id:'8', launch_id:'a'.repeat(32), ac_id:'1', fit_ap_id:'3', address_id:'4',
+    source_id:'1', generation_id:'2', controller_local_id:'8', target_local_id:'9', role:'PRIMARY', address:'127.0.0.1' }
+  assert.deepEqual(validateFitApCredentialScope(scope, '8', scope.launch_id), scope)
+  assert.throws(() => validateFitApCredentialScope({...scope, role:'other'}, '8', scope.launch_id), /Invalid/)
+  assert.throws(() => validateFitApCredentialScope({...scope, address:'<script>'}, '8', scope.launch_id), /Invalid/)
+  assert.throws(() => validateFitApCredentialScope(scope, '9', scope.launch_id), /Invalid/)
+  const request = JSON.parse(buildFitApCredentialCommand(scope, 'b'.repeat(32), { username:'fixture', password:'secret', port:22 }))
+  assert.equal(request.scope.site_id, '8')
+  assert.throws(() => buildFitApCredentialCommand(scope, 'b'.repeat(32), { username:'fixture', password:'secret', port:22, command:'arbitrary' }), /Invalid/)
+})
+
+test('credential IPC sender must be the exact live isolated modal main frame and fixed document', () => {
+  const url = 'data:text/html,fixture'
+  const frame = {url}
+  const webContents = {mainFrame:frame}
+  let closed = false
+  const modal = {webContents,isDestroyed:()=>closed}
+  assert.equal(isTrustedFitApPromptSender({sender:webContents,senderFrame:frame}, modal, url), true)
+  assert.equal(isTrustedFitApPromptSender({sender:{},senderFrame:frame}, modal, url), false)
+  assert.equal(isTrustedFitApPromptSender({sender:webContents,senderFrame:{url}}, modal, url), false)
+  assert.equal(isTrustedFitApPromptSender({sender:webContents,senderFrame:frame}, modal, 'http://127.0.0.1'), false)
+  closed = true
+  assert.equal(isTrustedFitApPromptSender({sender:webContents,senderFrame:frame}, modal, url), false)
 })

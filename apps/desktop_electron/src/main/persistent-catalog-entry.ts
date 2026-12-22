@@ -5,6 +5,7 @@ import { launchApprovedCatalog, type ApprovedCatalogActivation, type OwnedPersis
 import { runStaticCatalogImport } from '../../scripts/persistent-catalog-import-action.mjs'
 import { runStaticCatalogExport } from '../../scripts/persistent-catalog-export-action.mjs'
 import { bindCatalogWindowTitle, catalogCollectorSourcePreparationMenu, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, catalogSyslogPreparationMenu, catalogStaticImportPreparationMenu, runCatalogSiteWindows } from '../../scripts/persistent-catalog-switch.mjs'
+import { promptFitApCredential } from './fit-ap-credential-dialog'
 import { installWindowSecurity, isTrustedRendererSender, secureWebPreferences } from './security'
 
 /** Both source and packaged launchers use the fixed per-user operator authority.
@@ -182,7 +183,59 @@ async function presentPersistentCatalog(
       menu.push(catalogStaticImportPreparationMenu(showPreparationNotice, app.isPackaged))
     }
   }
-  window.setMenu(Menu.buildFromTemplate(menu))
+  if (surface === 'product' && owned.fitApCredentialScope && owned.provideFitApCredential && owned.collectFitApOptical) {
+    const scope = owned.fitApCredentialScope
+    const provide = owned.provideFitApCredential
+    const collect = owned.collectFitApOptical
+    let submitted = false
+    let accepted = false
+    let collectionRequested = false
+    menu.push({ label: '轨旁 AP', submenu: [{
+      label: '为批准的光衰任务提供 SSH 凭据',
+      click: () => {
+        if (fileActionPending || submitted || !isCurrent()) return
+        fileActionPending = (async () => {
+          const result = await promptFitApCredential(window, scope, isCurrent, credentials => {
+            submitted = true
+            return provide(credentials)
+          })
+          if (!isCurrent() || result === 'cancelled') return
+          accepted = result === 'accepted'
+          const action = windowMenu.getMenuItemById('v2-fit-ap-collect')
+          if (action) action.enabled = accepted
+          await dialog.showMessageBox(window, {
+            type: result === 'accepted' ? 'info' : 'warning',
+            message: result === 'accepted' ? '一次性凭据已交给当前任务；尚未启动采集。' : '凭据没有得到确认；请勿重复提交。',
+          })
+        })().catch(() => undefined).finally(() => { fileActionPending = undefined })
+      },
+    }, {
+      id: 'v2-fit-ap-collect', label: '执行已批准的 AP 光衰采集', enabled: false,
+      click: () => {
+        if (!accepted || collectionRequested || fileActionPending || !isCurrent()) return
+        fileActionPending = (async () => {
+          const confirm = await dialog.showMessageBox(window, {
+            type: 'question', message: `采集局点 ${scope.site_id} · AP ${scope.fit_ap_id} (${scope.address}) 光衰？`,
+            detail: '这将执行一次已批准的实际采集，并先保存原始日志。',
+            buttons: ['取消', '采集'], cancelId: 0, defaultId: 0, noLink: true,
+          })
+          if (confirm.response !== 1 || !isCurrent()) return
+          collectionRequested = true
+          const action = windowMenu.getMenuItemById('v2-fit-ap-collect')
+          if (action) action.enabled = false
+          const result = await collect()
+          if (!isCurrent()) return
+          await dialog.showMessageBox(window, {
+            type: result === 'observed' ? 'info' : 'warning',
+            message: { observed: '本次光衰结果已持久化并发布。', raw_only: '已保留原始数据，但未发布当前光衰结果。',
+              failed: '采集失败，未发布有效当前结果。', unconfirmed: '采集结果尚未确认，请勿自动重试。' }[result],
+          })
+        })().catch(() => undefined).finally(() => { fileActionPending = undefined })
+      },
+    }] })
+  }
+  const windowMenu = Menu.buildFromTemplate(menu)
+  window.setMenu(windowMenu)
   installWindowSecurity(window, () => [owned.baseUrl], () => [], false)
   window.webContents.on('will-navigate', (event, url) => { if (url !== target) event.preventDefault() })
   window.webContents.on('will-redirect', (event, url) => { if (url !== target) event.preventDefault() })

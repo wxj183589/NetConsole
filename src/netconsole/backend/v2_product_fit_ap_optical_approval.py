@@ -22,6 +22,7 @@ from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import (
 )
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import _create_file
+from netconsole.backend.v2_product_fit_ap_credentials import PendingFitApCredential
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.core.v2_integer_identity import SourceDeviceKey, decode_id, encode_id
 from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatalogEnrollment, TrustedV2CatalogEnrollment
@@ -151,8 +152,16 @@ class ProductFitApOpticalOwner:
     def matches(self, enrollment: TrustedV2CatalogEnrollment, launch: str) -> bool:
         return (enrollment, launch) == (self.live_static_enrollment.catalog, self._grant.launch)
 
+    def accepts_pending_credential(self, grant, pending: PendingFitApCredential) -> bool:
+        return (
+            grant == self._grant and pending is self._credential_provider
+            and not self._stop.is_set() and not self._used
+        )
+
     def request_shutdown(self) -> None:
         self._stop.set()
+        if type(self._credential_provider) is PendingFitApCredential:
+            self._credential_provider.discard()
 
     @property
     def shutdown_drained(self) -> bool:
@@ -185,11 +194,13 @@ class ProductFitApOpticalOwner:
             ) != body:
                 raise ValueError("FIT-AP optical consumption proof changed after native flush")
 
-    def run(self) -> dict:
+    def run(self, *, dispatch_id: str | None = None) -> dict:
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("FIT-AP optical owner already running")
         try:
-            if self._used or self._stop.is_set():
+            if (self._used or self._stop.is_set() or (
+                type(self._credential_provider) is PendingFitApCredential and not self._credential_provider.authorized(dispatch_id)
+            )):
                 raise PermissionError("FIT-AP optical owner already used or stopping")
             with (
                 _hold_native_grant(self._selection, self._receipt, self._grant.launch) as grant,

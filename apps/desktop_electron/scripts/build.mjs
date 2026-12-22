@@ -54,6 +54,8 @@ async function buildMain(outputRoot) {
       entryPoints: [resolve(appRoot, 'src/preload/persistent-catalog.ts')],
       outfile: resolve(outputRoot, 'preload/persistent-catalog.cjs'),
     }),
+    build({ ...common, entryPoints: [resolve(appRoot, 'src/preload/fit-ap-credential.ts')],
+      outfile: resolve(outputRoot, 'preload/fit-ap-credential.cjs') }),
     execFileAsync('go', [
       'build',
       '-trimpath',
@@ -111,6 +113,8 @@ export async function buildV2Product(
       outfile: resolve(productApp, 'dist/main/index.cjs') }),
     build({ ...common, entryPoints: [resolve(appRoot, 'src/preload/persistent-catalog.ts')],
       outfile: resolve(productApp, 'dist/preload/persistent-catalog.cjs') }),
+    build({ ...common, entryPoints: [resolve(appRoot, 'src/preload/fit-ap-credential.ts')],
+      outfile: resolve(productApp, 'dist/preload/fit-ap-credential.cjs') }),
   ])
   await writeFile(resolve(productApp, 'package.json'),
     JSON.stringify({
