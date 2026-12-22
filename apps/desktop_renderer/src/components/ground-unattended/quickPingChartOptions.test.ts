@@ -125,3 +125,25 @@ describe('Quick Ping chart semantics', () => {
     expect(option.xAxis).toMatchObject({ min: start + 10_000, max: start + 9_990_000 })
   })
 })
+
+it('discrete native replay renders only actual per-probe points, including zero RTT and failed reply', () => {
+  const time = Date.parse('2026-12-21T00:00:00Z')
+  const rows = [
+    { target_ip: '备用管理地址', received_at: new Date(time).toISOString(), status: 'SUCCESS', rtt_display_ms: 0, loss_percent: 0 },
+    { target_ip: '备用管理地址', received_at: new Date(time + 10_000).toISOString(), status: 'PACKET_LOSS', rtt_display_ms: null, loss_percent: 100 },
+    { target_ip: '备用管理地址', received_at: new Date(time + 11_000).toISOString(), status: 'PACKET_LOSS', rtt_display_ms: null, loss_percent: 100 },
+    { target_ip: '主管理地址', received_at: new Date(time + 12_000).toISOString(), status: 'SUCCESS', rtt_display_ms: 5, loss_percent: 0 },
+  ]
+  const option = quickPingChartOption(rows, 0, readNetConsoleChartTokens(), { connectNulls: false }, undefined, '', undefined, [], true) as {
+    series: Array<{id: string; type: string; data: unknown[]; markArea?: unknown}>
+  }
+  expect(option.series.every(series => series.type === 'scatter' && series.markArea === undefined)).toBe(true)
+  expect(option.series.find(series => series.id === 'ping_rtt:备用管理地址')?.data).toEqual([[time, 0]])
+  expect(option.series.find(series => series.id === 'ping_failure:备用管理地址')?.data).toEqual([[time + 10_000, 100], [time + 11_000, 100]])
+  expect(option.series.find(series => series.id === 'ping_rtt:主管理地址')?.data).toEqual([[time + 12_000, 5]])
+  expect(option.series.some(series => series.id.startsWith('ping_loss_second'))).toBe(false)
+})
+it('discrete mode without facts has no series and no fabricated loss', () => {
+  const option = quickPingChartOption([], 0, readNetConsoleChartTokens(), { connectNulls: false }, undefined, '', undefined, [], true)
+  expect(option.series).toEqual([])
+})

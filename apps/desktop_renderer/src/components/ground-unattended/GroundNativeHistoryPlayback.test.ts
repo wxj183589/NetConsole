@@ -6,11 +6,16 @@ import GroundNativeHistoryPlayback from './GroundNativeHistoryPlayback.vue'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 
 const binding = { siteId: '19', launchId: 'a'.repeat(32) }
-const mocks = vi.hoisted(() => ({ ready: vi.fn(), devices: vi.fn(), detail: vi.fn(), index: vi.fn(), scope: vi.fn(), facts: vi.fn(), syslog: vi.fn(), liveSyslog: vi.fn(), runtime: vi.fn(), status: vi.fn(), clipboard: vi.fn() }))
+const mocks = vi.hoisted(() => ({ ready: vi.fn(), devices: vi.fn(), detail: vi.fn(), index: vi.fn(), scope: vi.fn(), facts: vi.fn(), heartbeat: vi.fn(), syslog: vi.fn(), liveSyslog: vi.fn(), runtime: vi.fn(), status: vi.fn(), clipboard: vi.fn() }))
 vi.mock('../../api/v2IntegerCatalog', async original => ({ ...await original<typeof import('../../api/v2IntegerCatalog')>(),
   getIntegerRuntimeReady: mocks.ready, listIntegerCatalogDevices: mocks.devices, getIntegerCatalogDevice: mocks.detail, getIntegerQuickPingHistory: mocks.facts,
 }))
-vi.mock('../../api/v2IntegerHistoryIndex', async original => ({ ...await original<typeof import('../../api/v2IntegerHistoryIndex')>(), getIntegerHistoryIndex: mocks.index, getIntegerHistoryIndexScope: mocks.scope }))
+vi.mock('../../api/v2IntegerHistoryIndex', async original => ({ ...await original<typeof import('../../api/v2IntegerHistoryIndex')>(), getIntegerHistoryIndex: mocks.index, getIntegerHistoryIndexScope: mocks.scope, getCopyHeartbeatFact: mocks.heartbeat }))
+vi.mock('./QuickPingChart.vue', async () => {
+  const { defineComponent, h } = await import('vue')
+  return { default: defineComponent({ name: 'QuickPingChart', props: { rows: Array, discreteSamples: Boolean, active: Boolean, intervalMs: Number, start: String, end: String },
+    setup() { return () => h('div', { 'data-testid': 'actual-probe-chart' }) } }) }
+})
 vi.mock('../../api/v2CopySyslogHistory', () => ({ getCopySyslogHistory: mocks.syslog }))
 vi.mock('../../api/v2LiveSyslogReplay', () => ({ getLiveSyslogReplay: mocks.liveSyslog }))
 vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: mocks.runtime, onPlatformRuntimeStatusChanged: mocks.status, getPlatformAdapter: () => ({writeClipboardText: mocks.clipboard}) }))
@@ -58,6 +63,8 @@ it('uses visible device, role and date selection, keyset page and selected fact 
   await wrapper.findAll('button').find(item => item.text() === '查看采样')!.trigger('click'); await flushPromises()
   expect(mocks.facts).toHaveBeenCalledWith('19', binding.launchId, '6', '8', expect.objectContaining({ priorLaunchId: row.capture_launch_id }))
   expect(wrapper.text()).toContain('未重新验证源站 Raw')
+  expect(wrapper.text()).toContain('采样事实不完整')
+  expect(wrapper.find('[data-testid="actual-probe-chart"]').exists()).toBe(false)
   await wrapper.findAll('button').find(item => item.text() === '下一页')!.trigger('click'); await flushPromises()
   expect(mocks.index.mock.calls.at(-1)?.[1].after).toEqual({ received_utc: row.received_utc, collection_id: 8, sequence: 0 })
   siteContextState.value = 'switching'; await flushPromises()
@@ -138,5 +145,49 @@ it('copies only the currently displayed verified history page and removes the ac
   expect(wrapper.text()).toContain('已复制当前页')
   siteContextState.value = 'switching'; await flushPromises()
   expect(wrapper.text()).not.toContain('复制当前页')
+  wrapper.unmount()
+})
+
+it('draws the complete verified selected Quick Ping group as real discrete points, and clears on switch', async () => {
+  const approved = { ...binding, kind: 'QUICK_PING', deviceId: '17', addressId: '13', role: 'BACKUP', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
+  mocks.scope.mockResolvedValue(approved)
+  const response = await mocks.facts()
+  mocks.facts.mockClear()
+  mocks.facts.mockResolvedValue({ ...response, facts: [
+    { probe_sequence: 0, received_at: row.received_at, outcome: 'REPLY', rtt_ms: 0 },
+    { probe_sequence: 1, received_at: '2026-12-21T08:00:01.123+08:00', outcome: 'NO_REPLY', rtt_ms: null },
+    { probe_sequence: 2, received_at: '2026-12-21T08:00:02.123+08:00', outcome: 'REPLY', rtt_ms: 3 },
+  ] })
+  const wrapper = open(); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '查询回放')!.trigger('click'); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '查看采样')!.trigger('click'); await flushPromises()
+  const chart = wrapper.findComponent({ name: 'QuickPingChart' })
+  expect(chart.exists()).toBe(true)
+  expect(chart.props('discreteSamples')).toBe(true)
+  expect(chart.props('rows')).toEqual([
+    { received_at: row.received_at, target_ip: '备用管理地址', status: 'SUCCESS', rtt_display_ms: 0, loss_percent: 0 },
+    { received_at: '2026-12-21T08:00:01.123+08:00', target_ip: '备用管理地址', status: 'PACKET_LOSS', rtt_display_ms: null, loss_percent: 100 },
+    { received_at: '2026-12-21T08:00:02.123+08:00', target_ip: '备用管理地址', status: 'SUCCESS', rtt_display_ms: 3, loss_percent: 0 },
+  ])
+  siteContextState.value = 'switching'; await flushPromises()
+  expect(wrapper.findComponent({ name: 'QuickPingChart' }).exists()).toBe(false)
+  wrapper.unmount()
+})
+it('plots one copied Heartbeat probe with actual persisted target and explicit timeout without inferring the run', async () => {
+  mocks.ready.mockResolvedValue({ ...wire, status: 'ready', profile: 'persistent-readonly', model: 'netconsole-v2-integer', schema_version: 1, stopped_copy_readonly: true })
+  const hbRow = { ...row, session_id: null, run_id: 9, sequence: 1, task_id: null, capture_launch_id: null }
+  mocks.index.mockResolvedValue({ items: [hbRow], has_more: false, next_cursor: null })
+  mocks.heartbeat.mockResolvedValue({ received_at: row.received_at, probe_sequence: 1, outcome: 'NO_REPLY', rtt_ms: null, timeout_ms: 120, observed_target: '10.0.0.4' })
+  const wrapper = open(); await flushPromises()
+  wrapper.findAllComponents({ name: 'ElSelect' })[0]!.vm.$emit('update:modelValue', 'HEARTBEAT')
+  wrapper.findAllComponents({ name: 'ElSelect' })[1]!.vm.$emit('update:modelValue', '17'); await flushPromises()
+  wrapper.findAllComponents({ name: 'ElSelect' })[2]!.vm.$emit('update:modelValue', '13')
+  wrapper.findComponent({ name: 'ElDatePicker' }).vm.$emit('update:modelValue', [new Date('2026-12-21T00:00:00Z'), new Date('2026-12-22T00:00:00Z')]); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '查询回放')!.trigger('click'); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '查看采样')!.trigger('click'); await flushPromises()
+  const chart = wrapper.findComponent({ name: 'QuickPingChart' })
+  expect(chart.exists()).toBe(true)
+  expect(chart.props('rows')).toEqual([{ received_at: row.received_at, target_ip: '备用管理地址 · 10.0.0.4', status: 'PACKET_LOSS', rtt_display_ms: null, loss_percent: 100 }])
+  expect(wrapper.text()).toContain('一个 Heartbeat 探测')
   wrapper.unmount()
 })

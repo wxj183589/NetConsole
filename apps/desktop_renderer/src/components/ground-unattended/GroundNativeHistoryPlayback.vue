@@ -12,6 +12,8 @@ import { getIntegerHistoryIndex, getIntegerHistoryIndexScope, getCopyHeartbeatFa
 import { getCopySyslogHistory, type SyslogReplaySelection, type CopySyslogPage, type CopySyslogCursor, type MappedSyslogFact } from '../../api/v2CopySyslogHistory'
 import { getLiveSyslogReplay, type LiveSyslogReplayPage } from '../../api/v2LiveSyslogReplay'
 import { historyPageClipboard } from './nativeHistoryPageClipboard'
+import QuickPingChart from './QuickPingChart.vue'
+import { completeQuickPingProbeChart, singleHeartbeatProbeChart } from './nativeHistoryProbeChart'
 
 type Scope = { siteId: string; launchId: string }
 const scope = ref<Scope>()
@@ -55,6 +57,12 @@ const selectedAddress = computed(() => addresses.value.find(item => String(item.
 const selectedDevice = computed(() => devices.value.find(item => String(item.device_id) === deviceId.value))
 const siteName = computed(() => activeSiteContext.value?.displayName || '当前局点')
 const addressLabel = (role: string) => role === 'PRIMARY' ? '主管理地址' : '备用管理地址'
+const probeChart = computed(() => {
+  const requested = queryScope.value
+  if (!requested || requested.kind === 'SYSLOG') return undefined
+  if (requested.kind === 'HEARTBEAT') return heartbeatFact.value ? singleHeartbeatProbeChart(heartbeatFact.value, addressLabel(requested.role)) : undefined
+  return completeQuickPingProbeChart(facts.value, addressLabel(requested.role), historicalAddress.value)
+})
 const format = (value: string) => `${formatBusinessDateTime(value)}.${String(new Date(value).getUTCMilliseconds()).padStart(3, '0')}`
 const selection = computed<HistorySelection | SyslogReplaySelection | undefined>(() => {
   const current = scope.value, address = selectedAddress.value, [start, end] = range.value || []
@@ -333,6 +341,12 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <div class="timeline-controls"><el-button :disabled="loading || copying || !syslogPage.items.length" @click="copyCurrentPage">复制当前页</el-button><el-button :disabled="loading || pageNumber === 0" @click="readPage(pageNumber - 1, cursors[pageNumber - 1])">上一页</el-button><span>第 {{ pageNumber + 1 }} 页</span><el-button :disabled="loading || !syslogPage.has_more || syslogPage.next_cursor === null" @click="readPage(pageNumber + 1, syslogPage.next_cursor ?? undefined)">下一页</el-button></div>
     </section>
     <el-alert v-if="factError" :title="factError" type="warning" :closable="false" />
+    <section v-if="probeChart" class="track" aria-label="已确认探测样本图">
+      <h3>已确认探测样本图</h3>
+      <p class="playback-boundary">{{ heartbeatFact ? '仅所选已提交的一个 Heartbeat 探测。' : '仅所选完整的三个快速 Ping 探测。' }} 各点是实际接收时间与已确认结果，不连线、不推断未观测时段或整体丢包率。</p>
+      <QuickPingChart :rows="probeChart.rows" :interval-ms="0" :active="true" :start="probeChart.start" :end="probeChart.end" discrete-samples />
+    </section>
+    <p v-else-if="facts.length" class="playback-boundary">当前选定范围内采样事实不完整或接收时间无法区分；仅显示已核验明细，不绘制推测曲线。</p>
     <section v-if="heartbeatFact" class="track" aria-label="Heartbeat 采样明细">
       <h3>Heartbeat 采样明细</h3><p class="playback-boundary">整站副本已验证清单内的已提交事实，未重新验证源站 Raw。</p>
       <el-descriptions :column="2" border><el-descriptions-item label="接收时间">{{ format(heartbeatFact.received_at) }}</el-descriptions-item><el-descriptions-item label="实际探测地址">{{ heartbeatFact.observed_target }}</el-descriptions-item><el-descriptions-item label="探测结果">{{ heartbeatFact.outcome === 'REPLY' ? '收到回复' : '未收到回复' }}</el-descriptions-item><el-descriptions-item label="RTT (ms)">{{ heartbeatFact.rtt_ms ?? '未知' }}</el-descriptions-item><el-descriptions-item label="超时设置 (ms)">{{ heartbeatFact.timeout_ms }}</el-descriptions-item></el-descriptions>
