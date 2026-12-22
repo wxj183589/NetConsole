@@ -28,11 +28,41 @@ from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSamp
 from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApCredentialProvider
 from netconsole.application.rail_transit.v2_persistent_fit_ap import H3cOpticalSession
 from netconsole.application.rail_transit.v2_switch_host_session import H3cSwitchSession, HostSwitchCredentialProvider
-from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatalogEnrollment
+from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatalogEnrollment, TrustedV2CatalogEnrollment
+from netconsole.backend.v2_persistent_catalog_writer import PersistentCatalogWriteOwner
 from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt, ApprovedCatalogSelection, _hex
 from netconsole.storage.v2_host_operator_approval import CatalogHostApproval, _read_product_syslog_revision
 
 SyslogApprovalBuilder = Callable[[ApprovedCatalogReceipt, str, str], TrustedIntegerSyslogDesktopApproval]
+CatalogWriteOwnerFactory = Callable[[ApprovedCatalogSelection, ApprovedCatalogReceipt, str], PersistentCatalogWriteOwner | None]
+
+
+def _bind_product_catalog_write_owner(
+    selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, launch_id: str,
+) -> PersistentCatalogWriteOwner | None:
+    """Consume only the protected, independently provisioned Static write grant."""
+    if selection.additive or receipt.primary_site_id is not None:
+        return None
+    try:
+        _read_product_catalog_write_grant(selection, receipt)
+        enrollment = TrustedV2CatalogEnrollment(
+            receipt.root, receipt.site_id, receipt.ready_marker_sha256,
+            receipt.root_volume_id, receipt.root_file_id, receipt.static_snapshot_sha256,
+        )
+        return PersistentCatalogWriteOwner(enrollment, selection, receipt, launch_id)
+    except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
+        return None
+
+
+def _read_product_catalog_write_grant(selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt) -> dict:
+    from netconsole.storage.v2_host_operator_approval import _read_product_grant
+
+    return _read_product_grant(
+        selection, receipt,
+        filename="product-catalog-write-approval.json",
+        kind="netconsole-v2-product-catalog-write-approval",
+        fields={"kind", "schema", "site_id", "root_volume_id", "root_file_id", "ready_marker_sha256"},
+    )
 
 
 class ProductSyslogApprovalProvider:
@@ -106,7 +136,11 @@ class ProductCollectorApprovalProvider:
         switch_lldp_credential_provider: HostSwitchCredentialProvider | None = None,
         switch_lldp_budget: ResourceBudget | None = None,
         switch_lldp_sample: Callable[[], ResourceSample] | None = None,
+        catalog_write_owner_factory: CatalogWriteOwnerFactory | None = None,
     ) -> None:
+        if catalog_write_owner_factory is not None and not callable(catalog_write_owner_factory):
+            raise TypeError("persistent Catalog writer requires a trusted Host factory")
+        self._catalog_write_owner_factory = catalog_write_owner_factory
         self._syslog = ProductSyslogApprovalProvider(syslog_builder)
         # An independently authorized Host may inject its already-open
         # session or an ephemeral, exact-scope credential provider. The
@@ -144,6 +178,15 @@ class ProductCollectorApprovalProvider:
         self, selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, launch_id: str, *,
         allow_launch_bound: bool = True,
     ) -> tuple[CatalogHostApproval | None, TrustedLiveStaticCatalogEnrollment | None]:
+        write_owner = None
+        if allow_launch_bound and self._catalog_write_owner_factory is not None:
+            try:
+                candidate = self._catalog_write_owner_factory(selection, receipt, launch_id)
+                if candidate is not None and type(candidate) is PersistentCatalogWriteOwner and candidate.launch_id == launch_id:
+                    write_owner = candidate
+            except (OSError, PermissionError, RuntimeError, TypeError, ValueError):
+                # Missing or stale write authority leaves the mature Catalog read-only.
+                pass
         syslog = self._syslog.bind(selection, receipt, launch_id) if allow_launch_bound else None
         syslog_factory = syslog.syslog_application_factory if syslog is not None else None
         syslog_live = (
@@ -210,7 +253,7 @@ class ProductCollectorApprovalProvider:
                 prior_history is None and syslog_history is None and heartbeat is None and heartbeat_history is None
                 and optical is None and switch is None and history_index is None
             ):
-                return syslog, live_catalog
+                return (CatalogHostApproval(catalog_write_owner=write_owner) if write_owner is not None else syslog), live_catalog
             return CatalogHostApproval(
                 syslog_application_factory=syslog_factory,
                 quick_ping_prior_history=prior_history,
@@ -220,6 +263,7 @@ class ProductCollectorApprovalProvider:
                 history_index_reader=history_index,
                 fit_ap_optical_owner=optical,
                 switch_lldp_owner=switch,
+                catalog_write_owner=write_owner,
             ), live_catalog
 
         def revalidate_quick_ping():
@@ -261,4 +305,5 @@ class ProductCollectorApprovalProvider:
             history_index_reader=history_index,
             fit_ap_optical_owner=optical,
             switch_lldp_owner=switch,
+            catalog_write_owner=write_owner,
         ), live_catalog

@@ -39,6 +39,7 @@ class CatalogHostApproval:
     fit_ap_optical_owner: object | None = None
     switch_lldp_owner: object | None = None
     history_index_reader: object | None = None
+    catalog_write_owner: object | None = None
 
     def __post_init__(self) -> None:
         for factory in (
@@ -65,6 +66,7 @@ class TrustedCatalogHostApprovalSupplier:
         *,
         quick_ping_application_factory: ApplicationFactory | None = None,
         syslog_application_factory: ApplicationFactory | None = None,
+        catalog_write_owner: object | None = None,
     ) -> None:
         if type(selection) is not ApprovedCatalogSelection:
             raise TypeError("Host approval requires the protected Catalog selection")
@@ -72,6 +74,7 @@ class TrustedCatalogHostApprovalSupplier:
         self._approval = CatalogHostApproval(
             quick_ping_application_factory,
             syslog_application_factory,
+            catalog_write_owner=catalog_write_owner,
         )
 
     def supply(self, selection: ApprovedCatalogSelection) -> CatalogHostApproval:

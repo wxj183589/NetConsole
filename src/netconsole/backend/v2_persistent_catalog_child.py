@@ -416,6 +416,8 @@ def serve_from_parent(
                     owner_kwargs["fit_ap_optical_owner"] = host_approval.fit_ap_optical_owner
                 if host_approval.switch_lldp_owner is not None:
                     owner_kwargs["switch_lldp_owner"] = host_approval.switch_lldp_owner
+                if host_approval.catalog_write_owner is not None:
+                    owner_kwargs["catalog_write_owner"] = host_approval.catalog_write_owner
             app = held.enter_context(app_owner(enrollment, **owner_kwargs))
             export_destination = import_approval = None
             if is_fixed:

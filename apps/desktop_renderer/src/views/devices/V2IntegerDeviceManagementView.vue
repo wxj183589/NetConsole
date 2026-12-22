@@ -38,7 +38,7 @@ const props = defineProps<{
 }>()
 type ProductView = 'catalog' | 'syslog' | 'heartbeat' | 'unattended' | 'trackside-ap'
 const productView = ref<ProductView>('catalog')
-const productSurfaceReady = computed(() => Boolean(props.productSurface && props.persistentReadOnly))
+const productSurfaceReady = computed(() => Boolean(props.productSurface))
 
 function selectProductView(view: ProductView): void {
   if (productSurfaceReady.value) productView.value = view
@@ -266,7 +266,7 @@ async function loadDetail(deviceId: string, page?: 'addresses' | 'ports'): Promi
   detailError.value = ''
   const requestedSite = props.expectedSiteId
   const requestedLaunch = props.expectedLaunchId
-  const current = () => detailRequest === request && !request.signal.aborted && props.persistentReadOnly
+  const current = () => detailRequest === request && !request.signal.aborted
     && props.expectedSiteId === requestedSite && props.expectedLaunchId === requestedLaunch
     && selectedDevice.value === deviceId
   try {
@@ -859,11 +859,11 @@ onBeforeUnmount(() => {
         <button v-if="detail.addresses.has_more" type="button" :disabled="detailLoading"
           @click="loadDetail(selectedDevice, 'addresses')">地址下一页</button>
         <V2FitApOpticalPanel
-          v-if="productSurface && persistentReadOnly && detail.device.kind === 'fit_ap' && !detail.device.retired"
+          v-if="productSurface && detail.device.kind === 'fit_ap' && !detail.device.retired"
           :site-id="detail.site_id" :launch-id="detail.launch_id" :fit-ap-id="detail.device.device_id"
           :addresses="detail.addresses.items" />
         <V2SwitchLldpPanel
-          v-if="productSurface && persistentReadOnly && detail.device.kind === 'switch' && !detail.device.retired"
+          v-if="productSurface && detail.device.kind === 'switch' && !detail.device.retired"
           :site-id="detail.site_id" :launch-id="detail.launch_id" :device-id="detail.device.device_id"
           :addresses="detail.addresses.items" />
         <h3>端口</h3>

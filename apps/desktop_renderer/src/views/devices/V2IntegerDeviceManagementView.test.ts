@@ -764,7 +764,7 @@ const exactDetail = {
   ports: relatedPage([{ port_id: '9007199254740997', name: 'Synthetic port' }]),
 }
 
-function mountPersistent() {
+function mountPersistent(persistentReadOnly = true) {
   mocks.listIntegerCatalogDevices.mockImplementation(async (site: string) => ({
     ...(site === scopeA.site_id ? scopeA : scopeB), ...relatedPage([exactDevice]),
   }))
@@ -772,7 +772,7 @@ function mountPersistent() {
     ...(site === scopeA.site_id ? scopeA : scopeB), ...relatedPage([]),
   }))
   return mount(V2IntegerDeviceManagementView, {
-    props: { expectedSiteId: scopeA.site_id, expectedLaunchId: scopeA.launch_id, persistentReadOnly: true },
+    props: { expectedSiteId: scopeA.site_id, expectedLaunchId: scopeA.launch_id, persistentReadOnly },
     global: { stubs: { NcDataTable: tableStub, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
   })
 }
@@ -810,6 +810,17 @@ it('mounts the optical panel only for active FIT-AP Product detail', async () =>
   expect(optical.text()).toContain('192.0.2.1')
   await wrapper.setProps({ productSurface: false })
   expect(wrapper.find('section[aria-label="FIT-AP 当前光衰"]').exists()).toBe(false)
+  wrapper.unmount()
+})
+
+it('keeps the mature FIT-AP panel visible when catalog writes are approved', async () => {
+  mocks.getIntegerCatalogDevice.mockResolvedValue(exactDetail)
+  const wrapper = mountPersistent(false)
+  await wrapper.setProps({ productSurface: true })
+  await flushPromises()
+  await wrapper.get('button.detail-link').trigger('click')
+  await flushPromises()
+  expect(wrapper.get('section[aria-label="FIT-AP 当前光衰"]')).toBeTruthy()
   wrapper.unmount()
 })
 

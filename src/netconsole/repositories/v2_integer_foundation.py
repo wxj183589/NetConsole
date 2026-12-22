@@ -655,6 +655,46 @@ class IntegerSite:
                 "INSERT INTO organizations(name,kind,parent_org_id) VALUES (?, ?, ?)", (_name(name), kind, parent_id),
             ).lastrowid)
 
+    def update_organization(self, org_id: int, name: str, parent_id: int | None = None) -> int:
+        """Rename or move one organization without changing its stable identity."""
+        org_id = require_id(org_id)
+        name = _name(name)
+        parent_id = None if parent_id is None else require_id(parent_id)
+        with closing(self._open("static", writable=True)) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            row = connection.execute(
+                "SELECT kind FROM organizations WHERE org_id = ?", (org_id,),
+            ).fetchone()
+            if row is None:
+                raise ValueError("V2 organization does not exist")
+            if parent_id == org_id:
+                raise ValueError("organization cannot be its own parent")
+            seen = {org_id}
+            current = parent_id
+            while current is not None:
+                if current in seen:
+                    raise ValueError("organization parent cycle")
+                seen.add(current)
+                parent = connection.execute(
+                    "SELECT parent_org_id FROM organizations WHERE org_id = ?", (current,),
+                ).fetchone()
+                if parent is None:
+                    raise ValueError("organization parent does not exist")
+                current = parent[0]
+            duplicate = connection.execute(
+                """SELECT 1 FROM organizations
+                   WHERE org_id <> ? AND name = ? AND kind = ?
+                     AND ((parent_org_id = ?) OR (parent_org_id IS NULL AND ? IS NULL))""",
+                (org_id, name, row[0], parent_id, parent_id),
+            ).fetchone()
+            if duplicate is not None:
+                raise ValueError("duplicate organization under the same parent")
+            connection.execute(
+                "UPDATE organizations SET name = ?, parent_org_id = ? WHERE org_id = ?",
+                (name, parent_id, org_id),
+            )
+        return org_id
+
     def register_device(self, name: str, *, kind: str = "other", org_id: int | None = None) -> int:
         if org_id is not None:
             require_id(org_id)
@@ -907,6 +947,17 @@ class IntegerSite:
                 (key.source_id, key.generation_id, key.local_device_id),
             ).fetchone()
             return require_id(row[0]) if row is not None else None
+
+
+@dataclass(frozen=True, slots=True)
+class PersistentIntegerSite(IntegerSite):
+    """The same native four-store operations under an already-approved V2 root."""
+
+    @property
+    def directory(self) -> Path:
+        if not isinstance(self.root, Path) or not self.root.is_absolute() or safe_path(self.root) != self.root:
+            raise ValueError("persistent V2 site root must be canonical")
+        return self.root / str(require_id(self.site_id))
 
 
 def initialize_integer_site(root: Path, site_id: int) -> IntegerSite:

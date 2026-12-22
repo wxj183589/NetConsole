@@ -6,7 +6,9 @@ import sys
 from typing import TextIO
 
 from netconsole.backend.v2_persistent_catalog_child import _event, serve_from_parent
-from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider, SyslogApprovalBuilder
+from netconsole.backend.v2_product_host_approval import (
+    ProductCollectorApprovalProvider, SyslogApprovalBuilder, _bind_product_catalog_write_owner,
+)
 from netconsole.backend.v2_product_quick_ping_prepare import _windows_operator_directory
 from netconsole.core.test_storage import safe_path
 
@@ -24,8 +26,9 @@ def serve_product_from_parent(
         raise TypeError("product collector provider requires one independent Host source")
     return serve_from_parent(
         control, output, product_approval_provider=(
-            product_approval_provider if product_approval_provider is not None
-            else ProductCollectorApprovalProvider(build_syslog_approval)
+            product_approval_provider if product_approval_provider is not None else ProductCollectorApprovalProvider(
+                build_syslog_approval, catalog_write_owner_factory=_bind_product_catalog_write_owner,
+            )
         ),
         allow_private_fit_ap_credential=(product_approval_provider is None and build_syslog_approval is None),
     )
@@ -72,7 +75,9 @@ def packaged_main() -> int:
         return 1
     os.environ["NETCONSOLE_RUNTIME_MODE"] = "desktop-packaged"
     return serve_from_parent(
-        sys.stdin, sys.stdout, product_approval_provider=ProductCollectorApprovalProvider(),
+        sys.stdin, sys.stdout, product_approval_provider=ProductCollectorApprovalProvider(
+            catalog_write_owner_factory=_bind_product_catalog_write_owner,
+        ),
         fixed_operator_directory=operator, bundled_renderer_root=renderer, allow_private_fit_ap_credential=True,
     )
 

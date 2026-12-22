@@ -4,6 +4,7 @@ Only the Windows file/ACL API is emulated on Linux. No native ACL claim and no
 production path, Electron window, new default, or live network listener.
 """
 from contextlib import closing, contextmanager
+from dataclasses import replace
 import hashlib
 import json
 from pathlib import Path
@@ -23,6 +24,8 @@ from netconsole.core.runtime_environment import test_data_root_base as isolated_
 from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
 from netconsole.repositories.v2_integer_foundation import initialize_integer_site
 from netconsole.storage import v2_persistent_bootstrap as bootstrap
+
+pytest_plugins = ["test_v2_product_quick_ping_native_control"]
 
 _SITE = 9007199254740993
 _VOLUME = 7
@@ -601,7 +604,507 @@ def test_readonly_organizations_fit_ap_controller_and_address_pages(enrolled):
         assert client.get(f"{_PATH}/99", params=query, headers=_HEADERS).status_code == 404
         assert client.get(f"{_PATH}/{_SITE}", params=query, headers=_HEADERS).json()["device"]["device_id"] == str(_SITE)
         assert client.post(org_url, headers=_HEADERS).status_code == 405
+        assert client.put(f"{org_url}/1", headers=_HEADERS, json={"name": "blocked", "parent_id": None}).status_code == 405
     assert _snapshot(enrollment.root) == before
+
+
+def test_approved_persistent_writer_uses_native_site_and_preserves_address_history(enrolled, monkeypatch):
+    site, issue = enrolled
+    from netconsole.backend.v2_persistent_catalog_writer import PersistentCatalogWriteOwner
+    from netconsole.repositories.v2_integer_catalog import IntegerCatalog
+    from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
+    from netconsole.storage.v2_catalog_operator_receipt import (
+        ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation,
+    )
+
+    enrollment = catalog.TrustedV2CatalogEnrollment(
+        site.root, _SITE, issue().approved_ready_marker_sha256,
+        f"{_VOLUME:016x}", _ROOT_ID, "a" * 64,
+    )
+    profile = Path(Path.cwd().anchor) / "synthetic-writer-control" / "NetConsole-V2-Operator"
+    selection = ApprovedCatalogSelection(
+        TrustedCatalogReceiptLocation(profile, f"{_VOLUME:016x}", "2" * 32), _SITE,
+    )
+    receipt = ApprovedCatalogReceipt(
+        site.root, f"{_VOLUME:016x}", _ROOT_ID, _SITE, 3, "a" * 64,
+        enrollment.approved_ready_marker_sha256,
+    )
+    owner = PersistentCatalogWriteOwner(enrollment, selection, receipt, _LAUNCH)
+    writes = []
+
+    @contextmanager
+    def approved_writer(_self):
+        writes.append("open")
+        yield SimpleNamespace(
+            site=PersistentIntegerSite(site.root, _SITE),
+            is_available=lambda lease_active: lease_active(),
+            mutate=lambda operation: (writes.append("generation"), operation(PersistentIntegerSite(site.root, _SITE)))[1],
+        )
+
+    monkeypatch.setattr(PersistentCatalogWriteOwner, "open", approved_writer)
+    with _open(enrollment, catalog_write_owner=owner) as app, TestClient(app) as client:
+        ready = client.get("/api/v2/integer/ready", headers=_HEADERS)
+        assert ready.status_code == 200 and ready.json()["write_enabled"] is True
+        line = client.post(
+            "/api/v2/integer/catalog/organizations", params={"site_id": str(_SITE)},
+            headers=_HEADERS, json={"name": "Synthetic line", "kind": "line", "parent_id": None},
+        )
+        assert line.status_code == 200
+        parent = client.post(
+            "/api/v2/integer/catalog/organizations", params={"site_id": str(_SITE)},
+            headers=_HEADERS, json={"name": "Synthetic parent", "kind": "line", "parent_id": None},
+        )
+        assert parent.status_code == 200
+        line_id = line.json()["org_id"]
+        parent_id = parent.json()["org_id"]
+        device = client.post(
+            "/api/v2/integer/catalog/devices", params={"site_id": str(_SITE)}, headers=_HEADERS,
+            json={"name": "Synthetic switch", "kind": "switch", "org_id": line_id,
+                  "primary_address": "192.0.2.40", "backup_address": "2001:db8::40"},
+        )
+        assert device.status_code == 200
+        device_id = device.json()["device_id"]
+        detail = client.get(f"{_PATH}/{device_id}", params={"site_id": str(_SITE)}, headers=_HEADERS).json()
+        addresses = [(item["address_id"], item["role"], item["address"]) for item in detail["addresses"]["items"]]
+        moved = client.put(
+            f"/api/v2/integer/catalog/organizations/{line_id}", params={"site_id": str(_SITE)},
+            headers=_HEADERS, json={"name": "Synthetic line renamed", "parent_id": parent_id},
+        )
+        assert moved.status_code == 200 and moved.json()["org_id"] == line_id
+        moved_device = client.get(
+            f"{_PATH}/{device_id}", params={"site_id": str(_SITE)}, headers=_HEADERS,
+        ).json()
+        assert moved_device["device"]["org_id"] == line_id
+        assert [(item["address_id"], item["role"], item["address"]) for item in moved_device["addresses"]["items"]] == addresses
+        cycle = client.put(
+            f"/api/v2/integer/catalog/organizations/{parent_id}", params={"site_id": str(_SITE)},
+            headers=_HEADERS, json={"name": "Synthetic parent", "parent_id": line_id},
+        )
+        assert cycle.status_code == 400 and "cycle" in cycle.json()["detail"]
+        duplicate = client.put(
+            f"/api/v2/integer/catalog/organizations/{parent_id}", params={"site_id": str(_SITE)},
+            headers=_HEADERS, json={"name": "Synthetic line renamed", "parent_id": None},
+        )
+        assert duplicate.status_code == 400 and "duplicate" in duplicate.json()["detail"]
+        organizations = client.get(
+            "/api/v2/integer/catalog/organizations", params={"site_id": str(_SITE)}, headers=_HEADERS,
+        ).json()["items"]
+        line_row = next(item for item in organizations if item["org_id"] == line_id)
+        assert line_row["name"] == "Synthetic line renamed" and line_row["parent_org_id"] == parent_id
+        edited = client.put(
+            f"{_PATH}/{device_id}", params={"site_id": str(_SITE)}, headers=_HEADERS,
+            json={"name": "Synthetic switch renamed", "kind": "switch", "org_id": None},
+        )
+        assert edited.status_code == 200
+        retired = client.delete(f"{_PATH}/{device_id}", params={"site_id": str(_SITE)}, headers=_HEADERS)
+        assert retired.status_code == 200
+    reopened = PersistentIntegerSite(site.root, _SITE)
+    final = IntegerCatalog(reopened).get_device(int(device_id))
+    assert final is not None and final.device.retired and final.device.name == "Synthetic switch renamed"
+    assert [(item.address_id, item.role, item.address) for item in final.addresses.items] == addresses
+
+    stale = replace(owner, launch_id="b" * 32)
+    with pytest.raises(ValueError, match="authenticated launch"):
+        with _open(enrollment, catalog_write_owner=stale):
+            pytest.fail("stale writer was accepted")
+
+
+@pytest.mark.parametrize("failure_call", [1, 2, 3])
+def test_windows_native_writer_stops_on_publication_failure_and_preserves_committed_data(
+    control_temp, tmp_path, monkeypatch, failure_call,
+):
+    """Actual native owner: share conflict and publication failure are fail-closed."""
+    from netconsole.application.rail_transit import v2_integer_persistent_bootstrap as bootstrap
+    from netconsole.backend import v2_persistent_catalog_writer as writer_module
+    from netconsole.backend.v2_persistent_catalog_writer import PersistentCatalogWriteOwner
+    from netconsole.core import runtime_environment
+    from netconsole.core.v2_integer_identity import encode_id
+    from netconsole.repositories.v2_integer_foundation import initialize_integer_site
+    from netconsole.storage.v2_catalog_operator_receipt import (
+        ApprovedCatalogSelection, TrustedCatalogReceiptLocation,
+        read_approved_catalog_receipt,
+    )
+    from netconsole.storage.v2_persistent_bootstrap import (
+        pin_operator_private_windows_profile, pin_persistent_windows_root,
+    )
+    from test_v2_product_quick_ping_native_control import _acl
+    site_id = _SITE
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    seed_site = initialize_integer_site(seed, site_id)
+    line = seed_site.register_organization("native line", "line")
+    seed_site.register_site_profile("native site", line)
+    seed_site.set_syslog_settings()
+    seed_site.register_device("native seed", kind="switch")
+    snapshot = seed_site.export_static_snapshot(include_collection_config=True)
+    root = control_temp / "synthetic-data"
+    operator = control_temp / "NetConsole-V2-Operator"
+    profile = operator / "catalog-control"
+    for path in (root, operator, profile):
+        path.mkdir()
+        _acl(path)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
+    monkeypatch.delenv("NETCONSOLE_DEV_REAL_DATA", raising=False)
+    monkeypatch.setattr(runtime_environment, "runtime_mode", lambda: runtime_environment.RuntimeMode.DESKTOP)
+    monkeypatch.setattr(bootstrap, "runtime_mode", lambda: runtime_environment.RuntimeMode.DESKTOP)
+
+    with pin_persistent_windows_root(root) as pinned:
+        pin = bootstrap.IntegerPersistentBootstrapPin(
+            pinned.volume_id, pinned.file_id, encode_id(site_id), hashlib.sha256(snapshot).hexdigest(),
+        )
+    result = bootstrap.IntegerPersistentBootstrapOperator(root, pin, snapshot).construct()
+    with pin_operator_private_windows_profile(profile) as pinned:
+        selection = ApprovedCatalogSelection(
+            TrustedCatalogReceiptLocation(profile, pinned.volume_id, pinned.file_id), site_id,
+        )
+    receipt_value = {
+        "kind": "netconsole-v2-catalog-enrollment", "schema": 1, "site_id": str(site_id), "state": "READY",
+        "root": str(root), "site_schema": 3, "root_volume_id": result.root_volume_id,
+        "root_file_id": result.root_file_id, "static_snapshot_sha256": result.static_snapshot_sha256,
+        "ready_marker_sha256": result.ready_marker_sha256,
+    }
+    (profile / "catalog-enrollment.json").write_bytes(
+        json.dumps(receipt_value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    )
+    (profile / "product-catalog-write-approval.json").write_bytes(json.dumps({
+        "kind": "netconsole-v2-product-catalog-write-approval", "schema": 1, "site_id": str(site_id),
+        "root_volume_id": result.root_volume_id, "root_file_id": result.root_file_id,
+        "ready_marker_sha256": result.ready_marker_sha256,
+    }, sort_keys=True, separators=(",", ":")).encode())
+
+    def make_owner():
+        current = read_approved_catalog_receipt(selection.location, expected_site_id=site_id, expected_site_schema=3)
+        enrolled = catalog.TrustedV2CatalogEnrollment(
+            current.root, site_id, current.ready_marker_sha256, current.root_volume_id,
+            current.root_file_id, current.static_snapshot_sha256,
+        )
+        return enrolled, PersistentCatalogWriteOwner(enrolled, selection, current, _LAUNCH)
+
+    enrollment, owner = make_owner()
+    with _open(enrollment, catalog_write_owner=owner) as app, TestClient(app) as client:
+        created = client.post(
+            "/api/v2/integer/catalog/organizations", params={"site_id": str(site_id)}, headers=_HEADERS,
+            json={"name": "native line", "kind": "line", "parent_id": None},
+        )
+        assert created.status_code == 200
+        native_device = client.post(
+            "/api/v2/integer/catalog/devices", params={"site_id": str(site_id)}, headers=_HEADERS,
+            json={"name": "native switch", "kind": "switch", "org_id": created.json()["org_id"],
+                  "primary_address": "192.0.2.41", "backup_address": "2001:db8::41"},
+        )
+        assert native_device.status_code == 200
+        native_device_id = native_device.json()["device_id"]
+        native_before = client.get(
+            f"/api/v2/integer/catalog/devices/{native_device_id}",
+            params={"site_id": str(site_id)}, headers=_HEADERS,
+        ).json()
+        edited = client.put(
+            f"/api/v2/integer/catalog/devices/{native_device_id}",
+            params={"site_id": str(site_id)}, headers=_HEADERS,
+            json={"name": "native switch renamed", "kind": "switch", "org_id": None},
+        )
+        assert edited.status_code == 200
+        native_after = client.get(
+            f"/api/v2/integer/catalog/devices/{native_device_id}",
+            params={"site_id": str(site_id)}, headers=_HEADERS,
+        ).json()
+        assert native_after["device"]["device_id"] == native_before["device"]["device_id"] == native_device_id
+        assert [item["address_id"] for item in native_after["addresses"]["items"]] == [
+            item["address_id"] for item in native_before["addresses"]["items"]
+        ]
+
+    enrollment, owner = make_owner()
+    with _open(enrollment) as readonly, TestClient(readonly) as read_client:
+        with _open(enrollment, catalog_write_owner=owner) as writable, TestClient(writable) as write_client:
+            blocked = write_client.post(
+                "/api/v2/integer/catalog/devices", params={"site_id": str(site_id)}, headers=_HEADERS,
+                json={"name": "share-blocked", "kind": "switch", "org_id": None,
+                      "primary_address": None, "backup_address": None},
+            )
+            assert blocked.status_code == 409
+        assert read_client.get(
+            "/api/v2/integer/catalog/organizations", params={"site_id": str(site_id)}, headers=_HEADERS,
+        ).status_code == 200
+
+    enrollment, owner = make_owner()
+    from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
+    native_save_device = PersistentIntegerSite.save_device
+
+    def fail_before_db_commit(*_args, **_kwargs):
+        raise sqlite3.DatabaseError("synthetic DB boundary interruption")
+
+    monkeypatch.setattr(PersistentIntegerSite, "save_device", fail_before_db_commit)
+    with _open(enrollment, catalog_write_owner=owner) as app, TestClient(app) as client:
+        assert client.post(
+            "/api/v2/integer/catalog/devices", params={"site_id": str(site_id)}, headers=_HEADERS,
+            json={"name": "db-failure", "kind": "switch", "org_id": None,
+                  "primary_address": None, "backup_address": None},
+        ).status_code == 409
+    monkeypatch.setattr(PersistentIntegerSite, "save_device", native_save_device)
+
+    enrollment, owner = make_owner()
+    calls = 0
+    native_write = writer_module._write_marker_handle
+
+    def fail_at_grant(handle, data):
+        nonlocal calls
+        calls += 1
+        if calls == failure_call:
+            raise OSError("synthetic publication interruption")
+        native_write(handle, data)
+
+    monkeypatch.setattr(writer_module, "_write_marker_handle", fail_at_grant)
+    with _open(enrollment, catalog_write_owner=owner) as app, TestClient(app) as client:
+        failed = client.post(
+            "/api/v2/integer/catalog/devices", params={"site_id": str(site_id)}, headers=_HEADERS,
+            json={"name": "committed-before-grant-failure", "kind": "switch", "org_id": None,
+                  "primary_address": "192.0.2.50", "backup_address": None},
+        )
+        assert failed.status_code == 409
+        assert client.get("/api/v2/integer/ready", headers=_HEADERS).json()["write_enabled"] is False
+        assert client.post(
+            "/api/v2/integer/catalog/organizations", params={"site_id": str(site_id)}, headers=_HEADERS,
+            json={"name": "stopped", "kind": "line", "parent_id": None},
+        ).status_code == 409
+    with closing(sqlite3.connect(root / str(site_id) / "static.sqlite3")) as db:
+        assert db.execute(
+            "SELECT name FROM devices WHERE name=?", ("committed-before-grant-failure",),
+        ).fetchone() == ("committed-before-grant-failure",)
+    current = read_approved_catalog_receipt(selection.location, expected_site_id=site_id, expected_site_schema=3)
+    stopped_enrollment = catalog.TrustedV2CatalogEnrollment(
+        current.root, site_id, current.ready_marker_sha256, current.root_volume_id,
+        current.root_file_id, current.static_snapshot_sha256,
+    )
+    stopped_owner = PersistentCatalogWriteOwner(stopped_enrollment, selection, current, _LAUNCH)
+    with pytest.raises((PermissionError, ValueError, OSError)):
+        with _open(stopped_enrollment, catalog_write_owner=stopped_owner):
+            pytest.fail("incomplete native publication reopened")
+
+
+def test_windows_managed_product_child_real_write_api_roundtrip_and_restart(control_temp, tmp_path, monkeypatch):
+    """Exercise the real Product child, grant binding, writer lease and HTTP writes."""
+    from http.client import HTTPConnection
+    from io import StringIO
+    import os
+    from threading import Thread
+    from time import monotonic, sleep
+
+    from netconsole.application.rail_transit import v2_integer_persistent_bootstrap as bootstrap
+    from netconsole.backend import v2_persistent_catalog_child as catalog_child
+    from netconsole.backend import v2_persistent_product_child as product_child
+    from netconsole.core.v2_integer_identity import encode_id
+    from netconsole.repositories.v2_integer_foundation import initialize_integer_site
+    from netconsole.storage.v2_catalog_operator_receipt import (
+        ApprovedCatalogSelection, TrustedCatalogReceiptLocation, read_approved_catalog_receipt,
+    )
+    from netconsole.storage.v2_persistent_bootstrap import (
+        pin_operator_private_windows_profile, pin_persistent_windows_root,
+    )
+    from test_v2_product_native_launch import launch_record
+    from test_v2_product_quick_ping_native_control import _acl
+
+    site_id = _SITE
+    launch_ids = ("c" * 32, "d" * 32)
+    root = control_temp / "synthetic-product-data"
+    operator = control_temp / "NetConsole-V2-Operator"
+    profile = operator / "catalog-control"
+    runtime = operator / "catalog-runtime"
+    for directory in (root, operator, profile, runtime):
+        directory.mkdir()
+        _acl(directory)
+
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    monkeypatch.delenv("NETCONSOLE_DEV_REAL_DATA", raising=False)
+    monkeypatch.setattr(catalog_child, "_mount_fixed_renderer", lambda _app: None)
+
+    seed = tmp_path / "seed"
+    seed.mkdir()
+    seed_site = initialize_integer_site(seed, site_id)
+    seed_line = seed_site.register_organization("synthetic seed line", "line")
+    seed_site.register_site_profile("synthetic product site", seed_line)
+    seed_site.set_syslog_settings()
+    seed_site.register_device("synthetic seed device", kind="switch")
+    snapshot = seed_site.export_static_snapshot(include_collection_config=True)
+
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
+    with pin_persistent_windows_root(root) as pinned:
+        bootstrap_pin = bootstrap.IntegerPersistentBootstrapPin(
+            pinned.volume_id, pinned.file_id, encode_id(site_id), hashlib.sha256(snapshot).hexdigest(),
+        )
+    result = bootstrap.IntegerPersistentBootstrapOperator(root, bootstrap_pin, snapshot).construct()
+
+    with pin_operator_private_windows_profile(profile) as pinned:
+        selection = ApprovedCatalogSelection(
+            TrustedCatalogReceiptLocation(profile, pinned.volume_id, pinned.file_id), site_id,
+        )
+    receipt = {
+        "kind": "netconsole-v2-catalog-enrollment", "schema": 1, "site_id": str(site_id), "state": "READY",
+        "root": str(root), "site_schema": 3, "root_volume_id": result.root_volume_id,
+        "root_file_id": result.root_file_id, "static_snapshot_sha256": result.static_snapshot_sha256,
+        "ready_marker_sha256": result.ready_marker_sha256,
+    }
+    grant = {
+        "kind": "netconsole-v2-product-catalog-write-approval", "schema": 1, "site_id": str(site_id),
+        "root_volume_id": result.root_volume_id, "root_file_id": result.root_file_id,
+        "ready_marker_sha256": result.ready_marker_sha256,
+    }
+    (operator / "catalog-selection.json").write_bytes(json.dumps({
+        "kind": "netconsole-v2-catalog-selection", "schema": 1, "site_id": encode_id(site_id),
+        "volume_id": selection.location.volume_id, "file_id": selection.location.file_id,
+    }, sort_keys=True, separators=(",", ":")).encode())
+    (profile / "catalog-enrollment.json").write_bytes(
+        json.dumps(receipt, sort_keys=True, separators=(",", ":")).encode()
+    )
+    (profile / "product-catalog-write-approval.json").write_bytes(
+        json.dumps(grant, sort_keys=True, separators=(",", ":")).encode()
+    )
+
+    def stage_launch(receipt_value, launch_id):
+        record = launch_record(SimpleNamespace(
+            site_id=site_id, root_volume_id=receipt_value.root_volume_id, root_file_id=receipt_value.root_file_id,
+            ready_marker_sha256=receipt_value.ready_marker_sha256,
+            static_snapshot_sha256=receipt_value.static_snapshot_sha256,
+        ))
+        record["launch_id"] = launch_id
+        (profile / "product-native-launch-intent.json").write_bytes(
+            json.dumps(record, sort_keys=True, separators=(",", ":")).encode()
+        )
+
+    current = read_approved_catalog_receipt(
+        selection.location, expected_site_id=site_id, expected_site_schema=3,
+    )
+    stage_launch(current, launch_ids[0])
+
+    def start_child(launch_id):
+        token = "synthetic-managed-product-session-value"
+        output = StringIO()
+        codes = []
+        read_fd, write_fd = os.pipe()
+        incoming = os.fdopen(read_fd, "r")
+        parent = os.fdopen(write_fd, "w")
+        thread = Thread(
+            target=lambda: codes.append(product_child.serve_product_from_parent(incoming, output)), daemon=True,
+        )
+        thread.start()
+        parent.write(json.dumps({
+            "schema": 1, "profile": "persistent-readonly", "session_token": token,
+            "launch_id": launch_id, "operator_directory": str(operator),
+        }) + "\n")
+        parent.flush()
+        deadline = monotonic() + 15
+        while "\n" not in output.getvalue() and monotonic() < deadline:
+            sleep(0.02)
+        lines = output.getvalue().splitlines()
+        assert lines, output.getvalue()
+        event = json.loads(lines[0])
+        assert event["event"] == "listening", output.getvalue()
+        return token, incoming, parent, thread, output, event, deadline, codes
+
+    def request(port, token, path, *, method="GET", payload=None, deadline):
+        body = None if payload is None else json.dumps(payload)
+        headers = {} if token is None else {"x-netconsole-session": token}
+        if body is not None:
+            headers["content-type"] = "application/json"
+        while monotonic() < deadline:
+            connection = HTTPConnection("127.0.0.1", port, timeout=1)
+            try:
+                connection.request(method, path, body=body, headers=headers)
+                response = connection.getresponse()
+                raw = response.read()
+                return response.status, json.loads(raw) if raw else {}
+            except (ConnectionRefusedError, ConnectionResetError):
+                sleep(0.03)
+            finally:
+                connection.close()
+        pytest.fail(f"managed product child did not answer {method} {path}")
+
+    token, incoming, parent, thread, output, event, deadline, codes = start_child(launch_ids[0])
+    try:
+        base = f"/api/v2/integer/catalog/organizations?site_id={site_id}"
+        status, _ = request(event["port"], None, "/api/v2/integer/ready", deadline=deadline)
+        assert status == 401
+        status, _ = request(
+            event["port"], None, base, method="POST",
+            payload={"name": "unauthorized", "kind": "line", "parent_id": None}, deadline=deadline,
+        )
+        assert status == 401
+        status, ready = request(
+            event["port"], token, "/api/v2/integer/ready", deadline=deadline,
+        )
+        assert status == 200 and ready["write_enabled"] is True and ready["launch_id"] == launch_ids[0]
+
+        status, line = request(
+            event["port"], token, base, method="POST", payload={"name": "managed line", "kind": "line", "parent_id": None},
+            deadline=deadline,
+        )
+        assert status == 200 and type(line["org_id"]) is int and line["org_id"] > 0
+        status, station = request(
+            event["port"], token, base, method="POST",
+            payload={"name": "managed station", "kind": "station", "parent_id": line["org_id"]}, deadline=deadline,
+        )
+        assert status == 200 and type(station["org_id"]) is int and station["org_id"] > 0
+
+        devices = f"/api/v2/integer/catalog/devices?site_id={site_id}"
+        status, created = request(
+            event["port"], token, devices, method="POST",
+            payload={"name": "managed switch", "kind": "switch", "org_id": station["org_id"],
+                     "primary_address": "192.0.2.61", "backup_address": "2001:db8::61"},
+            deadline=deadline,
+        )
+        assert status == 200 and type(created["device_id"]) is int and created["device_id"] > 0
+        device_id = created["device_id"]
+        detail_path = f"/api/v2/integer/catalog/devices/{device_id}?site_id={site_id}"
+        status, before = request(event["port"], token, detail_path, deadline=deadline)
+        assert status == 200
+        address_ids = [item["address_id"] for item in before["addresses"]["items"]]
+        status, edited = request(
+            event["port"], token, detail_path, method="PUT",
+            payload={"name": "managed switch renamed", "kind": "switch", "org_id": line["org_id"]},
+            deadline=deadline,
+        )
+        assert status == 200 and edited["device_id"] == device_id
+        status, after = request(event["port"], token, detail_path, deadline=deadline)
+        assert status == 200 and after["device"]["name"] == "managed switch renamed"
+        assert [item["address_id"] for item in after["addresses"]["items"]] == address_ids
+
+        status, retired = request(
+            event["port"], token, detail_path, method="DELETE", deadline=deadline,
+        )
+        assert status == 200 and retired["retired"] is True
+    finally:
+        parent.close()
+        thread.join(15)
+        incoming.close()
+    assert not thread.is_alive() and codes == [0]
+    assert output.getvalue().splitlines()[-1] == '{"event":"closed"}'
+
+    current = read_approved_catalog_receipt(selection.location, expected_site_id=site_id, expected_site_schema=3)
+    stage_launch(current, launch_ids[1])
+    token, incoming, parent, thread, output, event, deadline, codes = start_child(launch_ids[1])
+    try:
+        status, ready = request(event["port"], token, "/api/v2/integer/ready", deadline=deadline)
+        assert status == 200 and ready["write_enabled"] is True and ready["launch_id"] == launch_ids[1]
+        status, persisted = request(
+            event["port"], token, f"/api/v2/integer/catalog/devices/{device_id}?site_id={site_id}", deadline=deadline,
+        )
+        assert status == 200 and persisted["device"]["name"] == "managed switch renamed"
+        assert persisted["device"]["retired"] is True
+        assert [item["address_id"] for item in persisted["addresses"]["items"]] == address_ids
+        status, organizations = request(
+            event["port"], token, f"/api/v2/integer/catalog/organizations?site_id={site_id}", deadline=deadline,
+        )
+        assert status == 200
+        station_row = next(item for item in organizations["items"] if item["org_id"] == station["org_id"])
+        assert station_row["parent_org_id"] == line["org_id"]
+    finally:
+        parent.close()
+        thread.join(15)
+        incoming.close()
+    assert not thread.is_alive() and codes == [0]
+    assert output.getvalue().splitlines()[-1] == '{"event":"closed"}'
 
 
 def _windows_ipv4_table_has_catalog_listener(table: bytes, port: int) -> bool:
