@@ -22,6 +22,8 @@ from netconsole.application.rail_transit.v2_static_catalog_publish import (
 from netconsole.backend.v2_persistent_catalog import open_v2_persistent_catalog
 from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider
 from netconsole.core.test_storage import safe_path
+from netconsole.core.resources import package_resource_path
+from netconsole.core.runtime_environment import is_packaged_runtime
 from netconsole.core.v2_integer_identity import decode_id
 from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
 from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
@@ -68,9 +70,13 @@ def _event(output, event, **fields):
 
 
 def _mount_fixed_renderer(app) -> None:
-    # Only the renderer produced in this actual source checkout. Neither the
-    # receipt, launcher flags nor requests can name an assets directory.
-    root = Path(__file__).resolve().parents[3] / "apps" / "desktop_renderer" / "dist"
+    # Only the renderer produced in this source checkout or package. Neither
+    # the receipt, launcher flags nor requests can name an assets directory.
+    root = (
+        package_resource_path("assets", "desktop_renderer")
+        if is_packaged_runtime()
+        else Path(__file__).resolve().parents[3] / "apps" / "desktop_renderer" / "dist"
+    )
     index, assets = root / "index.html", root / "assets"
     for path in (root, index, assets):
         if safe_path(path) != path:

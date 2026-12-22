@@ -786,6 +786,24 @@ def test_existing_renderer_assets_are_served_same_origin_only_to_authorized_cata
             assert client.get("/api/device-management/devices").status_code == 404
 
 
+def test_packaged_renderer_assets_use_the_frozen_backend_resource(enrolled, tmp_path, monkeypatch):
+    from netconsole.backend import v2_persistent_catalog_child as child
+
+    dist = tmp_path / "frozen" / "netconsole" / "assets" / "desktop_renderer"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text('<div id="packaged-app"></div>', encoding="utf-8")
+    (dist / "assets/device.js").write_text('syntheticPackagedBundle()', encoding="utf-8")
+    monkeypatch.setattr(child, "is_packaged_runtime", lambda: True)
+    monkeypatch.setattr(child, "package_resource_path", lambda *parts: dist)
+    _, issue = enrolled
+    with _open(issue()) as app:
+        child._mount_fixed_renderer(app)
+        with TestClient(app) as client:
+            client.cookies.set("netconsole_desktop_session", _TOKEN)
+            assert client.get("/network/devices").text == '<div id="packaged-app"></div>'
+            assert client.get("/assets/device.js").text == 'syntheticPackagedBundle()'
+
+
 def _issue_additive(enrolled):
     _, issue = enrolled
     primary = issue()

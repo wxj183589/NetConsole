@@ -467,8 +467,14 @@ def main() -> int:
         sys.argv = [item for item in sys.argv if item != "--allow-production-write"]
     if os.environ.get("NETCONSOLE_SMOKE_TEST") == "1":
         return 0
-    _enable_faulthandler()
     try:
+        if len(sys.argv) >= 2 and sys.argv[1] == "--v2-persistent-product-child":
+            if not is_packaged_runtime() or len(sys.argv) != 2:
+                return 1
+            from netconsole.backend.v2_persistent_product_child import serve_product_from_parent
+
+            return serve_product_from_parent(sys.stdin, sys.stdout)
+        _enable_faulthandler()
         if len(sys.argv) >= 2 and sys.argv[1] == "--electron-backend":
             from netconsole.backend.electron_runtime import main as run_electron_backend
 

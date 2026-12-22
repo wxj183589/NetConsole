@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
@@ -101,7 +101,19 @@ export async function buildV2Product(outputRoot = resolve(appRoot, '..', '..', '
       outfile: resolve(productApp, 'dist/preload/persistent-catalog.cjs') }),
   ])
   await writeFile(resolve(productApp, 'package.json'),
-    JSON.stringify({ name: 'netconsole-v2-product', version, main: 'dist/main/index.cjs' }))
+    JSON.stringify({
+      name: 'netconsole-v2-product', version, main: 'dist/main/index.cjs',
+      build: {
+        appId: 'com.loveok.netconsole.v2', productName: 'NetConsole V2', asar: true,
+        directories: { output: '../../dist/electron-v2-product' },
+        files: ['dist/main/**/*', 'dist/preload/**/*', 'package.json'],
+        extraResources: [{
+          from: relative(productApp, resolve(appRoot, 'dist', 'package-resources', 'backend')).replaceAll('\\', '/'),
+          to: 'backend',
+        }],
+        win: { executableName: 'NetConsoleV2', target: [{ target: 'dir', arch: ['x64'] }] },
+      },
+    }))
   return productApp
 }
 
