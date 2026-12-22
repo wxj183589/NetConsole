@@ -61,6 +61,7 @@ class _JobObjectBasicAccountingInformation(ctypes.Structure):
         ("TotalUserTime", ctypes.c_longlong),
         ("TotalKernelTime", ctypes.c_longlong),
         ("ThisPeriodTotalUserTime", ctypes.c_longlong),
+        ("ThisPeriodTotalKernelTime", ctypes.c_longlong),
         ("TotalPageFaultCount", wintypes.DWORD),
         ("TotalProcesses", wintypes.DWORD),
         ("ActiveProcesses", wintypes.DWORD),
