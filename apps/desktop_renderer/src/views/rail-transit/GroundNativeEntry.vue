@@ -67,6 +67,12 @@ async function stopUnattended(): Promise<void> {
   catch (cause) { unattendedError.value = cause instanceof Error ? cause.message : 'V2 无人值守停止未确认' }
   finally { if (unattendedBusy.value === 'stop') unattendedBusy.value = '' }
 }
+async function openHistoryReplay(): Promise<void> {
+  await router.push({
+    name: 'ground-unattended-replay',
+    query: { from: 'unattended', tab: 'playback' },
+  })
+}
 const unattendedCanStop = computed(() => unattendedStatus.value?.state === 'OPEN' && unattendedBusy.value === '')
 const unattendedStateLabel = computed(() => ({ EMPTY: '未配置', OPEN: '运行中', DRAIN_PENDING: '停止中', DRAINED: '已停止', DRAIN_FAILED: '停止失败' } as Record<string, string>)[unattendedStatus.value?.state || ''] || '未读取')
 const unattendedOwnerCount = computed(() => unattendedStatus.value ? Object.values(unattendedStatus.value.owners).filter(owner => owner.configured).length : 0)
@@ -109,6 +115,7 @@ async function changeTab(tab: string | number) {
       <span v-if="unattendedTasks?.quick_ping_task.task">Quick Ping Task {{ unattendedTasks.quick_ping_task.task.task_id }} · {{ unattendedTasks.quick_ping_task.task.persisted_state }}</span>
       <button type="button" :disabled="unattendedBusy !== ''" @click="refreshUnattended">刷新统一状态</button>
       <button type="button" :disabled="!unattendedCanStop" @click="stopUnattended">停止并等待所有者排空</button>
+      <button type="button" data-testid="v2-unattended-open-replay" @click="openHistoryReplay">打开 History / Raw 回放</button>
     </div>
     <div v-if="unattendedHistoryTasks.length" class="v2-unattended-history" data-testid="v2-unattended-history-feedback" aria-label="已持久化无人值守任务">
       <span v-for="task in unattendedHistoryTasks" :key="`${task.owner}-${task.taskId}-${task.sessionId}`">

@@ -123,7 +123,7 @@ async function openPage(tab: string, routed = false) {
   const router = createRouter({ history: createMemoryHistory(), routes: [{
     path: '/rail-transit/ground-unattended', name: 'ground-unattended', component: GroundUnattendedEntry,
     props: route => ({ initialTab: typeof route.query.tab === 'string' ? route.query.tab : '' }),
-  }] })
+  }, { path: '/rail-transit/ground-unattended-replay', name: 'ground-unattended-replay', component: defineComponent({ template: '<div data-testid="ground-replay-route" />' }) }] })
   await router.push({ name: 'ground-unattended', query: { tab, fixture: 'preserve' }, hash: '#history' })
   await router.isReady()
   const wrapper = mount(routed ? RouterView : GroundUnattendedEntry, {
@@ -176,6 +176,18 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       await vi.waitFor(() => expect(wrapper.find('[data-testid="v2-unattended-history-feedback"]').exists()).toBe(true))
       expect(wrapper.get('[data-testid="v2-unattended-history-feedback"]').text()).toContain('Heartbeat Task 8 · 已完成 · 事实已观测 · Facts 1')
       expect(wrapper.get('[data-testid="v2-unattended-history-feedback"]').text()).toContain('Syslog Task 12 · 仅原始数据 · 仅保留原始数据 · Facts 0')
+    } finally { wrapper.unmount() }
+  })
+
+  it('opens the V2 History/Raw replay route from the formal unattended entry', async () => {
+    const wrapper = await openPage('heartbeat', true)
+    try {
+      await waitPage(wrapper, '.native-heartbeat-page')
+      await wrapper.get('[data-testid="v2-unattended-open-replay"]').trigger('click')
+      await vi.waitFor(() => expect(wrapper.routeRouter.currentRoute.value.name).toBe('ground-unattended-replay'))
+      expect(wrapper.routeRouter.currentRoute.value.query).toEqual({ from: 'unattended', tab: 'playback' })
+      expect(wrapper.find('[data-testid="ground-replay-route"]').exists()).toBe(true)
+      assertNoLegacy()
     } finally { wrapper.unmount() }
   })
 
