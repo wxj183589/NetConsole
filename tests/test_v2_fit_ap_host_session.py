@@ -382,3 +382,92 @@ def test_credential_provider_failure_does_not_export_secret_or_open_socket(loopb
     ):
         pytest.fail("failed credential provider became a session")
     assert _PASSWORD not in str(failure.value)
+
+
+def _private_wire(f, port):
+    return {
+        k: f.record[k] for k in (
+            "launch_id", "site_id", "ac_id", "fit_ap_id", "address_id", "role", "address",
+            "source_id", "generation_id", "controller_local_id", "target_local_id",
+        )
+    } | {"site_id": int(f.record["site_id"]), "port": port, "username": _USER, "password": _PASSWORD}
+
+
+def test_first_party_private_pipe_product_child_uses_exact_h3c_credential(
+    optical_product_child, simulator, monkeypatch, caplog,  # noqa: F811
+):
+    from fastapi.testclient import TestClient
+    from netconsole.backend import v2_product_fit_ap_optical_approval as product
+
+    f, exercise = optical_product_child
+    port, commands, finished = simulator
+    id_ = f.site.register_management_address(f.slot.target.request.fit_ap_id, f.slot.target.request.role, "127.0.0.1")
+    f.params["address_id"] = str(id_)
+    f.record.update(address_id=id_, address="127.0.0.1")
+    f.grant_path.write_bytes(product._canonical(f.record))
+    monkeypatch.setattr(host, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    monkeypatch.setattr(host, "_reserve_persistent_v2_collector", optical._reserve_persistent_v2_collector)
+
+    def callback(app, kwargs):
+        owner = kwargs["fit_ap_optical_owner"]
+        assert not f.proof.exists()
+        with TestClient(app) as client:
+            headers = {"x-netconsole-session": "b"*32}
+            path = "/api/v2/integer/catalog/fit-ap-optical"
+            result = client.post(path+"/collect", params=f.params, headers=headers)
+            assert result.status_code == 200 and result.json()["status"] == "observed", result.text
+            read = client.get(path, params=f.params, headers=headers)
+            assert read.status_code == 200 and read.json()["items"][0]["rx_dbm"] == -7.55
+            assert client.post(path+"/collect", params=f.params, headers=headers).status_code == 403
+            assert _PASSWORD not in result.text + read.text
+        app.state.request_quick_ping_shutdown()
+        assert owner.shutdown_drained and app.state.probe_owned_shutdown() == "closed" and finished.wait(3)
+
+    exercise(callback, with_session=False, private_wire=_private_wire(f, port))
+    assert commands.count(b"display transceiver diagnosis interface") == 1
+    assert b"GigabitEthernet1/0/2" in f.raw.read_bytes()
+    assert _PASSWORD not in caplog.text
+    assert _PASSWORD.encode() not in f.raw.read_bytes() + f.proof.read_bytes()
+
+
+@pytest.mark.parametrize("case", ["no_launch", "wrong_launch", "wrong_role", "wrong_generation", "wrong_address_id"])
+def test_private_pipe_cannot_mint_scope(optical_product_child, case, monkeypatch):  # noqa: F811
+    from fastapi.testclient import TestClient
+
+    f, exercise = optical_product_child
+    wire = _private_wire(f, 22)
+    if case != "no_launch":
+        key, value = {
+            "wrong_launch": ("launch_id", "c"*32), "wrong_role": ("role", "BACKUP"),
+            "wrong_generation": ("generation_id", 999), "wrong_address_id": ("address_id", 999),
+        }[case]
+        wire[key] = value
+    monkeypatch.setattr(host, "_open_direct", lambda *_a, **_kw: pytest.fail("scope mismatch opened SSH"))
+
+    def callback(app, kwargs):
+        assert "fit_ap_optical_owner" not in kwargs
+        with TestClient(app) as client:
+            response = client.post(
+                "/api/v2/integer/catalog/fit-ap-optical/collect",
+                params=f.params, headers={"x-netconsole-session": "b"*32},
+            )
+            assert response.status_code == 403
+
+    exercise(callback, with_session=False, native_launch=case != "no_launch", private_wire=wire)
+    assert not f.proof.exists()
+
+
+def test_private_pipe_credential_is_single_use_and_hidden(loopback_slot):
+    from netconsole.backend.v2_product_fit_ap_credentials import PrivateFitApCredential
+
+    _, slot, _ = loopback_slot
+    request = slot.target.request
+    credential = PrivateFitApCredential("a"*32, (
+        request.site_id, request.ac_id, request.fit_ap_id, request.address_id, request.role,
+        slot.target.approved_address, request.target.source_id, request.target.generation_id,
+        request.controller.local_device_id, request.target.local_device_id,
+    ), 22, (_USER, _PASSWORD))
+    assert _PASSWORD not in repr(credential)
+    assert credential(slot.target).password == _PASSWORD
+    with pytest.raises(PermissionError, match="unavailable"):
+        credential(slot.target)

@@ -27,6 +27,7 @@ def serve_product_from_parent(
             product_approval_provider if product_approval_provider is not None
             else ProductCollectorApprovalProvider(build_syslog_approval)
         ),
+        allow_private_fit_ap_credential=(product_approval_provider is None and build_syslog_approval is None),
     )
 
 
@@ -72,7 +73,7 @@ def packaged_main() -> int:
     os.environ["NETCONSOLE_RUNTIME_MODE"] = "desktop-packaged"
     return serve_from_parent(
         sys.stdin, sys.stdout, product_approval_provider=ProductCollectorApprovalProvider(),
-        fixed_operator_directory=operator, bundled_renderer_root=renderer,
+        fixed_operator_directory=operator, bundled_renderer_root=renderer, allow_private_fit_ap_credential=True,
     )
 
 def main() -> int:
