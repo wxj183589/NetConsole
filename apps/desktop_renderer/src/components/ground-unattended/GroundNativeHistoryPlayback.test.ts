@@ -6,14 +6,14 @@ import GroundNativeHistoryPlayback from './GroundNativeHistoryPlayback.vue'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 
 const binding = { siteId: '19', launchId: 'a'.repeat(32) }
-const mocks = vi.hoisted(() => ({ ready: vi.fn(), devices: vi.fn(), detail: vi.fn(), index: vi.fn(), scope: vi.fn(), facts: vi.fn(), syslog: vi.fn(), liveSyslog: vi.fn(), runtime: vi.fn(), status: vi.fn() }))
+const mocks = vi.hoisted(() => ({ ready: vi.fn(), devices: vi.fn(), detail: vi.fn(), index: vi.fn(), scope: vi.fn(), facts: vi.fn(), syslog: vi.fn(), liveSyslog: vi.fn(), runtime: vi.fn(), status: vi.fn(), clipboard: vi.fn() }))
 vi.mock('../../api/v2IntegerCatalog', async original => ({ ...await original<typeof import('../../api/v2IntegerCatalog')>(),
   getIntegerRuntimeReady: mocks.ready, listIntegerCatalogDevices: mocks.devices, getIntegerCatalogDevice: mocks.detail, getIntegerQuickPingHistory: mocks.facts,
 }))
 vi.mock('../../api/v2IntegerHistoryIndex', async original => ({ ...await original<typeof import('../../api/v2IntegerHistoryIndex')>(), getIntegerHistoryIndex: mocks.index, getIntegerHistoryIndexScope: mocks.scope }))
 vi.mock('../../api/v2CopySyslogHistory', () => ({ getCopySyslogHistory: mocks.syslog }))
 vi.mock('../../api/v2LiveSyslogReplay', () => ({ getLiveSyslogReplay: mocks.liveSyslog }))
-vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: mocks.runtime, onPlatformRuntimeStatusChanged: mocks.status }))
+vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: mocks.runtime, onPlatformRuntimeStatusChanged: mocks.status, getPlatformAdapter: () => ({writeClipboardText: mocks.clipboard}) }))
 vi.mock('../table/NcDataTable.vue', async () => {
   const { defineComponent, h } = await import('vue')
   return { default: defineComponent({ props: { data: Array }, setup(props, { slots }) {
@@ -35,6 +35,7 @@ beforeEach(() => {
   activeSiteContext.value = { siteId: binding.siteId, displayName: '站点', revision: binding.launchId }
   siteContextState.value = 'ready'
   mocks.status.mockReturnValue(() => undefined)
+  mocks.clipboard.mockResolvedValue({ success: true })
   mocks.runtime.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: binding })
   mocks.ready.mockResolvedValue({ ...wire, status: 'ready', profile: 'persistent-readonly', model: 'netconsole-v2-integer', schema_version: 1 })
   mocks.scope.mockResolvedValue(undefined)
@@ -120,5 +121,22 @@ it('does not prefill when the current address role differs from saved approval',
   expect(wrapper.text()).not.toContain('已选定当前局点')
   expect(wrapper.findAll('button').find(item => item.text() === '查询回放')!.attributes('disabled')).toBeDefined()
   expect(mocks.devices).toHaveBeenLastCalledWith('19', expect.objectContaining({ limit: 100 }))
+  wrapper.unmount()
+})
+
+it('copies only the currently displayed verified history page and removes the action on switch', async () => {
+  const approved = { ...binding, kind: 'QUICK_PING', deviceId: '17', addressId: '13', role: 'BACKUP', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
+  mocks.scope.mockResolvedValue(approved)
+  const wrapper = open(); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '查询回放')!.trigger('click'); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '复制当前页')!.trigger('click'); await flushPromises()
+  expect(mocks.clipboard).toHaveBeenCalledOnce()
+  const content = mocks.clipboard.mock.calls[0]?.[0]
+  expect(content).toContain('当前目录地址（不代表历史地址）')
+  expect(content).toContain('站控设备\t10.0.0.3\t仅已提交事实索引')
+  expect(content).not.toContain(binding.launchId)
+  expect(wrapper.text()).toContain('已复制当前页')
+  siteContextState.value = 'switching'; await flushPromises()
+  expect(wrapper.text()).not.toContain('复制当前页')
   wrapper.unmount()
 })

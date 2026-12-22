@@ -4,13 +4,14 @@ import { Refresh } from '@element-plus/icons-vue'
 import NcDataTable from '../table/NcDataTable.vue'
 import type { NcTableColumn } from '../table/NcTableColumn'
 import { formatBusinessDateTime } from '../../utils/dateTime'
-import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
+import { getPlatformAdapter, getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getIntegerCatalogDevice, getIntegerRuntimeReady, listIntegerCatalogDevices, getIntegerQuickPingHistory,
   integerQuickPingIdText, quickPingHistoryTarget, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerQuickPingFact, type IntegerWireId } from '../../api/v2IntegerCatalog'
 import { getIntegerHistoryIndex, getIntegerHistoryIndexScope, getCopyHeartbeatFact, historyItemCursor, type CopyHeartbeatFact, type HistoryCursor, type HistoryIndexItem, type HistoryIndexPage, type HistoryKind, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
 import { getCopySyslogHistory, type SyslogReplaySelection, type CopySyslogPage, type CopySyslogCursor, type MappedSyslogFact } from '../../api/v2CopySyslogHistory'
 import { getLiveSyslogReplay, type LiveSyslogReplayPage } from '../../api/v2LiveSyslogReplay'
+import { historyPageClipboard } from './nativeHistoryPageClipboard'
 
 type Scope = { siteId: string; launchId: string }
 const scope = ref<Scope>()
@@ -36,6 +37,8 @@ const catalogLoading = ref(false)
 const error = ref('')
 const factLoading = ref(false)
 const factError = ref('')
+const copyNotice = ref('')
+const copying = ref(false)
 const facts = ref<IntegerQuickPingFact[]>([])
 const historicalAddress = ref<string | null>(null)
 const factEvidence = ref<'independent' | 'copy'>('independent')
@@ -78,7 +81,7 @@ function clearFacts() {
 }
 function clearHistory() {
   historyRequest?.abort(); historyRequest = undefined; page.value = undefined; syslogPage.value = undefined; queryScope.value = undefined
-  cursors.value = [undefined]; pageNumber.value = 0; loading.value = false; error.value = ''; clearFacts()
+  cursors.value = [undefined]; pageNumber.value = 0; loading.value = false; error.value = ''; copyNotice.value = ''; clearFacts()
 }
 function reset() {
   catalogRequest?.abort(); catalogRequest = undefined; scope.value = undefined; stoppedCopy.value = false; approvedPrefilled.value = false; range.value = []; if (kind.value === 'SYSLOG') kind.value = 'QUICK_PING'; devices.value = []; deviceNext.value = null
@@ -175,7 +178,7 @@ async function loadDevice(value: string, after?: IntegerWireId) {
 async function readPage(index: number, after?: HistoryCursor | CopySyslogCursor) {
   const requested = queryScope.value
   if (!requested) return
-  historyRequest?.abort(); clearFacts(); page.value = undefined; syslogPage.value = undefined; error.value = ''; loading.value = true
+  historyRequest?.abort(); clearFacts(); page.value = undefined; syslogPage.value = undefined; error.value = ''; copyNotice.value = ''; loading.value = true
   const controller = historyRequest = new AbortController()
   try {
     if (requested.kind === 'SYSLOG') {
@@ -263,6 +266,30 @@ const syslogColumns: NcTableColumn<MappedSyslogFact>[] = [
   { key: 'parse_state', label: '解析状态', displayValue: row => row.parse_state === 'PARSED' ? '已解析' : '未解释' },
   { key: 'message', label: '消息', valueType: 'description', showOverflowTooltip: true, displayValue: row => row.message ?? '未解析消息' },
 ]
+async function copyCurrentPage() {
+  const requested = queryScope.value, metadata = page.value, syslog = syslogPage.value
+  if (!requested || !visible || loading.value || copying.value || !(metadata?.items.length || syslog?.items.length)) return
+  const controller = new AbortController()
+  if (!current(requested, controller)) return
+  const device = selectedDevice.value?.name ?? '', catalogAddress = selectedAddress.value?.address ?? ''
+  const commonHeaders = ['当前目录设备', '当前目录地址（不代表历史地址）', '证据']
+  let text: string
+  try {
+    text = syslog ? historyPageClipboard([...commonHeaders, '接收时间（UTC+8）', '实际来源 IP', '协议', '设备时间（原偏移）', '解析状态', '消息'],
+      syslog.items.map(row => [device, catalogAddress,
+        syslog.evidence === 'MANIFEST_BOUND_COMMITTED_FACTS' ? '整站副本已提交事实（仅保存映射）' : '独立批准的单个已关段',
+        formatNs(row.received_ns), row.source_ip, row.transport, row.device_time_with_offset, row.parse_state, row.message]))
+      : historyPageClipboard([...commonHeaders, '接收时间（UTC+8）', '来源', '地址角色'],
+        metadata!.items.map(row => [device, catalogAddress, '仅已提交事实索引', format(row.received_at), requested.kind === 'QUICK_PING' ? '快速 Ping' : 'Heartbeat', addressLabel(row.role)]))
+  } catch { copyNotice.value = '当前页无法完整复制，未改变剪贴板。'; return }
+  copying.value = true; copyNotice.value = ''
+  try {
+    const result = await getPlatformAdapter().writeClipboardText(text)
+    if (current(requested, controller) && queryScope.value === requested && page.value === metadata && syslogPage.value === syslog)
+      copyNotice.value = result.success ? '已复制当前页（仅当前可见结果，控制字符已转义）' : '复制当前页失败。'
+  } catch { if (current(requested, controller) && queryScope.value === requested) copyNotice.value = '复制当前页失败。' }
+  finally { copying.value = false }
+}
 watch(deviceId, value => { if (!prefilling) { approvedPrefilled.value = false; void loadDevice(value) } }, { flush: 'sync' })
 watch(selection, () => { if (!prefilling) approvedPrefilled.value = false; clearHistory() }, { flush: 'sync' })
 watch(() => [activeSiteContext.value?.siteId, activeSiteContext.value?.revision, siteContextState.value], () => { if (visible) void refresh() }, { flush: 'sync' })
@@ -291,18 +318,19 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
     <p v-if="approvedPrefilled" class="playback-boundary">已选定当前局点独立登记的历史范围，可直接查询或搜索其他设备；实际查询仍按已批准范围核验。</p>
     <p class="playback-boundary">历史回放只读已落盘数据；时间选择器按本机时区，列表以北京时间显示，时间范围最长 31 天，结束时间不含在查询内。索引仅列出已提交事实，不枚举仅原始输出或缺失记录，不能据此推断丢包、在线状态或历史 IP。</p>
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
+    <p v-if="copyNotice" class="playback-boundary" role="status">{{ copyNotice }}</p>
     <section v-if="page" aria-label="历史时间轴" class="playback-results">
       <p class="playback-boundary">{{ selectedDevice?.name }} · 当前目录 {{ selectedAddress?.address }}；历史身份以持久记录为准。</p>
       <NcDataTable table-id="ground-native-history-timeline" route-key="rail.ground-history-playback" :data="page.items" :columns="columns" :row-key="rowKey" max-height="360" empty-text="当前条件没有已提交事实" auto-height>
         <template #cell-actions="{ row }"><el-button v-if="kind === 'QUICK_PING' || stoppedCopy" link type="primary" :loading="factLoading" @click="readHistoryFact(row)">查看采样</el-button><span v-else>事实明细暂未接管</span></template>
       </NcDataTable>
-      <div class="timeline-controls"><el-button :disabled="loading || pageNumber === 0" @click="readPage(pageNumber - 1, cursors[pageNumber - 1])">上一页</el-button><span>第 {{ pageNumber + 1 }} 页</span><el-button :disabled="loading || !page.has_more || page.next_cursor === null" @click="readPage(pageNumber + 1, page.next_cursor ?? undefined)">下一页</el-button></div>
+      <div class="timeline-controls"><el-button :disabled="loading || copying || !page.items.length" @click="copyCurrentPage">复制当前页</el-button><el-button :disabled="loading || pageNumber === 0" @click="readPage(pageNumber - 1, cursors[pageNumber - 1])">上一页</el-button><span>第 {{ pageNumber + 1 }} 页</span><el-button :disabled="loading || !page.has_more || page.next_cursor === null" @click="readPage(pageNumber + 1, page.next_cursor ?? undefined)">下一页</el-button></div>
     </section>
     <section v-if="syslogPage" aria-label="Syslog 历史时间轴" class="playback-results">
       <p v-if="syslogPage.evidence === 'MANIFEST_BOUND_COMMITTED_FACTS'" class="playback-boundary">整站副本已验证清单内的已提交 Syslog 事实，仅枚举选定设备与地址的已保存映射；不包含未知映射，不推断历史地址角色或无线事件，未重新验证源站 Raw。</p>
       <p v-else class="playback-boundary">仅读取当前独立批准的一个已关段 Syslog 段（最多 64 条），并按保存的设备/地址身份、接收时间筛选；不代表整站历史，无匹配不代表没有其他事件。</p>
       <NcDataTable table-id="ground-native-syslog" route-key="rail.ground-history-playback" :data="syslogPage.items" :columns="syslogColumns" :row-key="syslogRowKey" max-height="360" empty-text="当前条件没有匹配的已提交事实" auto-height />
-      <div class="timeline-controls"><el-button :disabled="loading || pageNumber === 0" @click="readPage(pageNumber - 1, cursors[pageNumber - 1])">上一页</el-button><span>第 {{ pageNumber + 1 }} 页</span><el-button :disabled="loading || !syslogPage.has_more || syslogPage.next_cursor === null" @click="readPage(pageNumber + 1, syslogPage.next_cursor ?? undefined)">下一页</el-button></div>
+      <div class="timeline-controls"><el-button :disabled="loading || copying || !syslogPage.items.length" @click="copyCurrentPage">复制当前页</el-button><el-button :disabled="loading || pageNumber === 0" @click="readPage(pageNumber - 1, cursors[pageNumber - 1])">上一页</el-button><span>第 {{ pageNumber + 1 }} 页</span><el-button :disabled="loading || !syslogPage.has_more || syslogPage.next_cursor === null" @click="readPage(pageNumber + 1, syslogPage.next_cursor ?? undefined)">下一页</el-button></div>
     </section>
     <el-alert v-if="factError" :title="factError" type="warning" :closable="false" />
     <section v-if="heartbeatFact" class="track" aria-label="Heartbeat 采样明细">
