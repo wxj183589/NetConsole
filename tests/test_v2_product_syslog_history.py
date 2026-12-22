@@ -2,6 +2,7 @@
 
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -11,8 +12,10 @@ from fastapi.testclient import TestClient
 from netconsole.application.rail_transit import v2_persistent_syslog_raw_run as rolling
 from netconsole.backend import v2_persistent_syslog_history as product
 from netconsole.backend import v2_product_syslog_evidence as evidence
+from netconsole.backend import v2_product_syslog_history_approval as host
 from netconsole.backend.desktop_session import DesktopSessionMiddleware
 from netconsole.storage import v2_catalog_operator_receipt as controls
+from netconsole.storage import v2_host_operator_approval as grants
 from test_v2_persistent_syslog_raw_run import _VOLUME, _env, _fixture, _native_id
 
 _TOKEN = "s" * 32
@@ -35,12 +38,19 @@ def test_product_syslog_history_cold_pages_only_one_separately_approved_segment(
     enrollment = raw.reservation.enrollment
     control = tmp_path / "synthetic-operator-control"
     control.mkdir()
+    evidence_dir = control / "syslog-evidence"
+    evidence_dir.mkdir()
+    control_id = bytes.fromhex("43" * 16)
     profile_id = bytes.fromhex("42" * 16)
-    native.ids[control] = profile_id
+    native.ids[control] = control_id
+    native.ids[evidence_dir] = profile_id
     volume = f"{_VOLUME:016x}"
     # Only the portable CONTROL fixture emulates its private native profile.
     monkeypatch.setattr(controls, "_BOUNDARY_NAMES", frozenset())
-    location = controls.TrustedCatalogReceiptLocation(control, volume, profile_id.hex())
+    location = controls.TrustedCatalogReceiptLocation(evidence_dir, volume, profile_id.hex())
+    selection = controls.ApprovedCatalogSelection(
+        controls.TrustedCatalogReceiptLocation(control, volume, control_id.hex()), enrollment.site_id,
+    )
     receipt = controls.ApprovedCatalogReceipt(
         enrollment.root, volume, enrollment.approved_root_file_id, enrollment.site_id, 3,
         enrollment.approved_snapshot_sha256, enrollment.approved_ready_marker_sha256,
@@ -48,13 +58,20 @@ def test_product_syslog_history_cold_pages_only_one_separately_approved_segment(
 
     @contextmanager
     def protected(path):
-        assert path == control
+        assert path in {control, evidence_dir}
         with ExitStack() as held:
             native.open_checked(path, held, directory=True, read_control=True)
-            yield SimpleNamespace(api=native, acl=SimpleNamespace(check=lambda *_a, **_kw: None),
-                                  volume_id=volume, file_id=profile_id.hex())
+            def check(handle, *, protected):
+                if handle.parent == control and handle.is_file():
+                    assert handle.name == host._FILENAME and not protected
+                if handle == evidence_dir:
+                    assert path == evidence_dir
+
+            yield SimpleNamespace(api=native, acl=SimpleNamespace(check=check),
+                                  volume_id=volume, file_id=native.ids[path].hex())
 
     monkeypatch.setattr(evidence, "_protected_profile", protected)
+    monkeypatch.setattr(grants, "_protected_profile", protected)
     monkeypatch.setattr(evidence, "_write_marker_handle", native.flush)
     producer = evidence.ProtectedSyslogSegmentEvidence(raw, location, _CAPTURE)
     site = run.parents[2]
@@ -67,13 +84,34 @@ def test_product_syslog_history_cold_pages_only_one_separately_approved_segment(
         producer.retain_close(writer.close(), static_id, history_id)
     del producer
     cold = evidence.ProtectedSyslogSegmentEvidence(raw, location, _CAPTURE)
-    approved = product.TrustedProductSyslogHistoryApproval(
-        enrollment, _CURRENT, _CAPTURE, 21, 31, 41, 1, 1, 2, static_id, history_id,
+    assert host.bind_product_syslog_history(selection, receipt, _CURRENT) is None
+    payload = dict(
+        kind=host._KIND, schema=1, site_id=str(receipt.site_id), root_volume_id=volume,
+        root_file_id=receipt.root_file_id, ready_marker_sha256=receipt.ready_marker_sha256,
+        static_snapshot_sha256=receipt.static_snapshot_sha256, capture_launch_id=_CAPTURE,
+        settings_revision=raw.settings_revision, run_id=21, session_id=31, raw_stream_id=41, segment_id=1,
+        first_sequence=1, count=2, guard_file_id=raw.reservation.guard_file_id, raw_layer_id=raw.raw_layer_id,
+        static_file_id=static_id, history_file_id=history_id, evidence_volume_id=volume,
+        evidence_file_id=profile_id.hex(),
     )
-    active, allowed = True, True
-    reader = product.TrustedProductSyslogHistoryReader(
-        approved, lambda: approved if allowed else None, raw, receipt, cold,
-    )
+    grant_path = control / host._FILENAME
+
+    def stage(record):
+        grant_path.write_bytes(json.dumps(record, separators=(",", ":"), sort_keys=True).encode())
+
+    for invalid in (
+        {"capture_launch_id": _CURRENT}, {"count": True}, {"segment_id": "1"},
+        {"static_snapshot_sha256": "9" * 64}, {"evidence_file_id": control_id.hex()},
+        {"kind": "netconsole-v2-product-syslog-native-run-approval"}, {"evidence_directory": str(tmp_path)},
+    ):
+        stage({**payload, **invalid})
+        assert host.bind_product_syslog_history(selection, receipt, _CURRENT) is None
+    stage(payload)
+    # This cold authority binds despite having no current collection grant.
+    assert not (control / "product-syslog-native-run-approval.json").exists()
+    reader = host.bind_product_syslog_history(selection, receipt, _CURRENT)
+    assert reader.raw == raw and reader.approval.capture_launch_id == _CAPTURE
+    active = True
     params = dict(site_id="12", requested_launch_id=_CURRENT, capture_launch_id=_CAPTURE,
                   run_id="21", session_id="31", raw_stream_id="41", segment_id="1", limit=1)
     monkeypatch.setattr(rolling, "open_persistent_syslog_raw_run",
@@ -116,8 +154,13 @@ def test_product_syslog_history_cold_pages_only_one_separately_approved_segment(
         active = False
         assert client.get(_PATH, headers=_HEADERS, params=params).status_code == 503
         active = True
-        allowed = False
+        for update in ({"segment_id": 2}, {"settings_revision": "0" * 64}, {"evidence_file_id": "8" * 32}):
+            stage({**payload, **update})
+            native.operations.clear()
+            assert client.get(_PATH, headers=_HEADERS, params=params).status_code == 403
+            assert {name for op, name in native.operations if op == "open-read"} == {host._FILENAME}
+        grant_path.unlink()
         assert client.get(_PATH, headers=_HEADERS, params=params).status_code == 403
-        allowed = True
+        stage(payload)
         (run / "run.closed").write_bytes(b"invalid protected closure")
         assert client.get(_PATH, headers=_HEADERS, params=params).status_code == 503
