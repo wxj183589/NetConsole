@@ -665,11 +665,30 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     expect(mocks.nativeClipboard).toHaveBeenCalledWith(expect.stringContaining('TEST AC\tTEST AP\t192.0.2.2\t192.0.2.3\tSame station · 车站 / Line A\t已登记\t未知'))
     expect(mocks.nativeClipboard.mock.calls[0][0]).not.toContain(ap.device_id)
     await findButton('AC 详情').trigger('click')
+    const refreshedResourceCurrent = {
+      ...wired,
+      ac_id: ac.device_id,
+      address_id: '1',
+      status: 'observed',
+      source_id: '1',
+      generation_id: '1',
+      observed_at_ns: '101',
+      evidence: 'a'.repeat(64),
+      items: [{ ap_name: 'TEST AP', ap_mac: '00:11:22:33:44:55', online: true }],
+    }
+    const resourceReadsBeforeCollect = mocks.getNativeAcResourceCurrent.mock.calls.length
+    mocks.getNativeAcResourceCurrent.mockResolvedValueOnce(refreshedResourceCurrent)
     await findButton('采集 AC/FIT-AP 资源').trigger('click')
     await flushPromises()
     expect(mocks.requestNativeCollection).toHaveBeenCalledWith({
       operation: 'ac-fit-ap-resources', deviceId: ac.device_id, addressId: '1',
     })
+    expect(mocks.getNativeAcResourceCurrent).toHaveBeenCalledTimes(resourceReadsBeforeCollect + 1)
+    expect(mocks.getNativeAcResourceCurrent).toHaveBeenLastCalledWith(
+      expect.objectContaining({ ...scope, acId: ac.device_id, addressId: 1 }),
+      expect.any(AbortSignal),
+    )
+    expect(wrapper.get('[data-testid="native-ac-resource-current"]').text()).toContain('最近完整 AC/FIT-AP 资源快照：1 条')
     await findButton('详情').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('所属 AC：TEST AC')
