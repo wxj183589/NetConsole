@@ -22,7 +22,7 @@ from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_foundation import _verify_formal_heartbeat_schema
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
 from netconsole.repositories.v2_persistent_heartbeat_facts import (
-    publish_native_heartbeat_fact, read_native_heartbeat_fact, require_current_heartbeat_target,
+    publish_native_heartbeat_fact, read_native_heartbeat_fact, read_native_heartbeat_facts, require_current_heartbeat_target,
 )
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 
@@ -230,3 +230,39 @@ def read_heartbeat_native_slot(approval):
     with _held(slot, writer=False) as (site, root, folder, _history, held):
         expected = _cold_project(root, folder, held, slot, approval.seal)
         return read_native_heartbeat_fact(site, slot.scope()[:2], expected)
+
+
+def read_heartbeat_native_slots(approvals):
+    """Cold-read a bounded exact prior-run selection under one native lease.
+
+    Keep every Raw and receipt pair pinned until the immutable History
+    snapshot passes. No writer, cache, scan, or newly inferred approval.
+    """
+    if (
+        runtime_mode() is not RuntimeMode.DESKTOP or type(approvals) is not tuple
+        or not 1 <= len(approvals) <= 32
+        or any(type(approval) is not TrustedHeartbeatNativeRead for approval in approvals)
+    ):
+        raise PermissionError("Heartbeat requires independent bounded Desktop History approvals")
+    slots = tuple(approval.slot for approval in approvals)
+    first = slots[0]
+    keys = ("reservation", "run_id", "source_id", "generation_id", "device_id", "address_id",
+            "role", "target", "static_file_id", "history_file_id", "raw_layer_id", "directory_id")
+    sequences = tuple(slot.sequence for slot in slots)
+    if sequences != tuple(sorted(set(sequences))) or any(
+        getattr(slot, key) != getattr(first, key) for slot in slots for key in keys
+    ):
+        raise PermissionError("Heartbeat History approvals must share one ordered native run")
+    identities = (
+        first.reservation.guard_file_id, first.reservation.enrollment.approved_root_file_id,
+        first.static_file_id, first.history_file_id, first.raw_layer_id, first.directory_id,
+        *(value for slot in slots for value in (slot.raw_file_id, slot.receipt_file_id)),
+    )
+    if len(set(identities)) != len(identities):
+        raise PermissionError("Heartbeat History slot identities alias")
+    with _held(first, writer=False) as (site, root, folder, _history, held):
+        selection = tuple(
+            (approval.slot.scope()[:2], _cold_project(root, folder, held, approval.slot, approval.seal))
+            for approval in approvals
+        )
+        return read_native_heartbeat_facts(site, selection)
