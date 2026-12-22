@@ -9,7 +9,7 @@ import pageSource from './QuickPingPage.vue?raw'
 
 const api = vi.hoisted(() => ({ list: vi.fn(), get: vi.fn(), start: vi.fn(), stop: vi.fn(), stopTarget: vi.fn(), samples: vi.fn() }))
 const nativeApi = vi.hoisted(() => ({
-  ready: vi.fn(), target: vi.fn(), devices: vi.fn(), device: vi.fn(), start: vi.fn(), history: vi.fn(),
+  ready: vi.fn(), target: vi.fn(), devices: vi.fn(), device: vi.fn(), start: vi.fn(), stop: vi.fn(), history: vi.fn(),
 }))
 const runtime = vi.hoisted(() => ({
   config: {} as { integerPersistentReadOnly?: { siteId: string; launchId: string } },
@@ -26,6 +26,7 @@ vi.mock('../../api/v2IntegerCatalog', () => ({
   listIntegerCatalogDevices: nativeApi.devices,
   getIntegerCatalogDevice: nativeApi.device,
   startIntegerQuickPing: nativeApi.start,
+  stopIntegerQuickPing: nativeApi.stop,
   getIntegerQuickPingHistory: nativeApi.history,
 }))
 vi.mock('../../platform/runtime', () => ({
@@ -112,6 +113,25 @@ describe('QuickPingPage', () => {
     )
     expect(api.start).not.toHaveBeenCalled()
     expect(api.list).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('stops through the native owner and keeps the start request alive until cancellation is confirmed', async () => {
+    enableNative()
+    let resolveStart!: (value: unknown) => void
+    nativeApi.start.mockReturnValue(new Promise(resolve => { resolveStart = resolve }))
+    const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: true } })
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { startNative: () => Promise<void>; stopNative: () => Promise<void>; nativeCanStop: boolean; nativeState: string }
+    const start = vm.startNative()
+    await flushPromises()
+    expect(vm.nativeCanStop).toBe(true)
+    nativeApi.stop.mockResolvedValue({ site_id: nativeScope.siteId, launch_id: nativeScope.launchId, status: 'cancelled', facts: 0, raw_records: 2 })
+    await vm.stopNative()
+    expect(nativeApi.stop).toHaveBeenCalledWith(nativeScope.siteId, nativeScope.launchId, expect.any(AbortSignal))
+    expect(vm.nativeState).toBe('已取消')
+    resolveStart({ site_id: nativeScope.siteId, launch_id: nativeScope.launchId, status: 'cancelled', facts: 0, raw_records: 2 })
+    await start
     wrapper.unmount()
   })
 

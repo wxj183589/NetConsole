@@ -10,6 +10,7 @@ from pathlib import Path
 import sqlite3
 import stat
 import sys
+from threading import Event, Thread
 from types import SimpleNamespace
 
 import pytest
@@ -131,7 +132,7 @@ def test_product_catalog_real_authenticated_query_no_writes_or_fallback(enrolled
         assert client.get(optics, params={**optical_params, "requested_launch_id": "wrong"},
                           headers=_HEADERS).status_code == 409
         assert client.get(optics, params=optical_params, headers=_HEADERS).status_code == 404
-        assert client.get("/api/v2/integer/quick-ping/status", headers=_HEADERS).status_code == 404
+        assert client.get("/api/v2/integer/quick-ping/status", params={"site_id": str(_SITE), "launch_id": _LAUNCH}, headers=_HEADERS).status_code == 403
         assert client.post("/api/v2/integer/syslog/start", headers=_HEADERS).status_code == 404
         history = "/api/v2/integer/syslog/history"
         history_params = {"site_id": str(_SITE), "requested_launch_id": _LAUNCH,
@@ -251,6 +252,50 @@ def test_quick_ping_product_control_requires_host_approval_and_uses_no_renderer_
         assert response.status_code == 200
         assert response.json()["status"] == "completed" and response.json()["facts"] == 3
         assert calls == ["factory", "run", "release"]
+
+
+def test_quick_ping_stop_signals_the_real_owner_and_keeps_partial_raw_count(enrolled):
+    _, issue = enrolled
+    params = {"site_id": str(_SITE), "launch_id": _LAUNCH}
+    started = Event()
+    stopped = Event()
+    calls = []
+
+    class ApprovedApplication:
+        raw_records = 2
+
+        def run(self):
+            from netconsole.application.rail_transit.v2_persistent_quick_ping_runner import QuickPingStopped
+
+            calls.append("run")
+            started.set()
+            assert stopped.wait(2)
+            raise QuickPingStopped("cancelled by test")
+
+        def request_stop(self):
+            calls.append("stop")
+            stopped.set()
+            return True
+
+        def release_after_confirmed_exit(self):
+            calls.append("release")
+            return True
+
+    with _open(issue(), quick_ping_application_factory=ApprovedApplication) as app, TestClient(app) as client:
+        response = []
+        worker = Thread(target=lambda: response.append(client.post(
+            "/api/v2/integer/quick-ping/start", params=params, headers=_HEADERS,
+        )))
+        worker.start()
+        assert started.wait(2)
+        stopped_response = client.post("/api/v2/integer/quick-ping/stop", params=params, headers=_HEADERS)
+        worker.join(2)
+        assert not worker.is_alive()
+        assert stopped_response.status_code == 200
+        assert stopped_response.json()["status"] == "cancelled"
+        assert stopped_response.json()["raw_records"] == 2
+        assert response[0].status_code == 200 and response[0].json()["status"] == "cancelled"
+        assert calls == ["run", "stop", "release"]
 
 
 @pytest.mark.parametrize("confirmed_on_close", [True, False])

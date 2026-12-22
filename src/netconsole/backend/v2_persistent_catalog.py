@@ -16,6 +16,7 @@ from netconsole.application.rail_transit.v2_integer_syslog_desktop import (
 )
 from netconsole.backend.desktop_session import DesktopSessionMiddleware
 from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingDesktopApplication
+from netconsole.application.rail_transit.v2_persistent_quick_ping_runner import QuickPingStopped
 from netconsole.backend.v2_persistent_fit_ap_optical import install_persistent_fit_ap_optical_route
 from netconsole.backend.v2_product_fit_ap_optical_approval import ProductFitApOpticalOwner
 from netconsole.backend.v2_product_switch_lldp_approval import ProductSwitchLldpOwner
@@ -176,8 +177,16 @@ def open_v2_persistent_catalog(
         app.add_middleware(DesktopSessionMiddleware, token=session_token)
         quick_ping_lock = Lock()
         quick_ping_stopping = Event()
+        quick_ping_done = Event()
+        quick_ping_done.set()
         quick_ping_application = None
         quick_ping_used = False
+        quick_ping_state = "READY"
+        quick_ping_raw_records = 0
+        quick_ping_facts = 0
+        quick_ping_completion_witness = None
+        quick_ping_task_id = None
+        quick_ping_session_id = None
         syslog_stopping = Event()
 
         heartbeat_owner = install_persistent_heartbeat_routes(
@@ -188,9 +197,14 @@ def open_v2_persistent_catalog(
         )
 
         def request_shutdown() -> None:
+            owner = quick_ping_application
             quick_ping_stopping.set()
             syslog_stopping.set()
             heartbeat_owner.request_shutdown()
+            if owner is not None:
+                request_stop = getattr(owner, "request_stop", None)
+                if callable(request_stop):
+                    request_stop()
             if fit_ap_optical_owner is not None:
                 fit_ap_optical_owner.request_shutdown()
             if switch_lldp_owner is not None:
@@ -366,6 +380,22 @@ def open_v2_persistent_catalog(
             response.headers.update(_NO_STORE)
             return {**payload, "reopened": True}
 
+        def quick_ping_status_payload() -> dict[str, object]:
+            payload: dict[str, object] = {
+                **binding,
+                "status": quick_ping_state.lower(),
+                "facts": quick_ping_facts,
+                "raw_records": quick_ping_raw_records,
+                "drain_unconfirmed": quick_ping_state == "DRAIN_UNCONFIRMED",
+            }
+            if quick_ping_task_id is not None:
+                payload["task_id"] = encode_id(quick_ping_task_id)
+            if quick_ping_session_id is not None:
+                payload["session_id"] = encode_id(quick_ping_session_id)
+            if quick_ping_completion_witness is not None:
+                payload["completion_witness"] = quick_ping_completion_witness
+            return payload
+
         def release_quick_ping() -> bool:
             """Run only under the lifecycle lock; retain an unconfirmed owner."""
             nonlocal quick_ping_application
@@ -403,7 +433,9 @@ def open_v2_persistent_catalog(
         @app.post("/api/v2/integer/quick-ping/start")
         def start_quick_ping(response: Response, site_id: str, launch_id: str) -> dict:
             """Run only a host-installed, already-approved one-shot application."""
-            nonlocal quick_ping_application, quick_ping_used
+            nonlocal quick_ping_application, quick_ping_used, quick_ping_state
+            nonlocal quick_ping_raw_records, quick_ping_facts, quick_ping_completion_witness
+            nonlocal quick_ping_task_id, quick_ping_session_id
             scope(site_id, response)
             if launch_id != binding["launch_id"]:
                 raise HTTPException(409, "persistent V2 launch scope changed", headers=_NO_STORE)
@@ -416,9 +448,6 @@ def open_v2_persistent_catalog(
                     raise HTTPException(503, "Quick Ping drain is not confirmed", headers=_NO_STORE)
                 if quick_ping_used:
                     raise HTTPException(409, "operator Quick Ping approval already used", headers=_NO_STORE)
-                error = None
-                completion = None
-                witness_status = None
                 try:
                     application = quick_ping_application_factory()
                     run = getattr(application, "run", None)
@@ -432,46 +461,114 @@ def open_v2_persistent_catalog(
                         raise PermissionError("Quick Ping owner differs from the approved History scope")
                     quick_ping_application = application
                     quick_ping_used = True
-                    if type(application) is IntegerQuickPingDesktopApplication:
-                        completion = application.run_verified()
-                        if (
-                            type(completion) is not PublishedQuickPingCompletion
-                            or completion.admitted != application.approval.start.approved_admission
-                            or completion.launch_id != binding["launch_id"]
-                            or completion.probes != quick_ping_configuration()["probe_count"]
-                        ):
-                            raise RuntimeError("Quick Ping completion scope changed")
-                        facts = completion.probes
-                    else:
-                        facts = run()
-                    if type(facts) is not int or facts < 1:
-                        raise RuntimeError("Quick Ping completion was not confirmed")
                 except PermissionError:
-                    error = HTTPException(403, "operator Quick Ping approval required", headers=_NO_STORE)
+                    raise HTTPException(403, "operator Quick Ping approval required", headers=_NO_STORE) from None
                 except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
-                    error = HTTPException(503, "Quick Ping execution failed", headers=_NO_STORE)
-                if not release_quick_ping():
-                    raise HTTPException(503, "Quick Ping drain is not confirmed", headers=_NO_STORE)
-                if error is not None:
-                    raise error from None
-                if completion is not None:
-                    app.state.quick_ping_completion = completion
-                    try:
-                        saved = application.persist_completion(completion)
-                    except (OSError, RuntimeError, TypeError, ValueError):
-                        witness_status = "UNCONFIRMED"
-                    else:
-                        witness_status = "PERSISTED" if saved else "NOT_REQUESTED"
-                    app.state.quick_ping_completion_witness = witness_status
+                    raise HTTPException(503, "Quick Ping execution failed", headers=_NO_STORE) from None
+                quick_ping_state = "RUNNING"
+                quick_ping_raw_records = 0
+                quick_ping_facts = 0
+                quick_ping_completion_witness = None
+                quick_ping_done.clear()
+                if quick_ping_history is not None:
+                    admitted = quick_ping_history.approval.start.approved_admission
+                    quick_ping_task_id = admitted.task_id
+                    quick_ping_session_id = admitted.session_id
+
+            completion = None
+            error = None
+            drain_confirmed = True
+            try:
+                if type(application) is IntegerQuickPingDesktopApplication:
+                    completion = application.run_verified()
+                    if (
+                        type(completion) is not PublishedQuickPingCompletion
+                        or completion.admitted != application.approval.start.approved_admission
+                        or completion.launch_id != binding["launch_id"]
+                        or completion.probes != quick_ping_configuration()["probe_count"]
+                    ):
+                        raise RuntimeError("Quick Ping completion scope changed")
+                    facts = completion.probes
+                else:
+                    facts = run()
+                if type(facts) is not int or facts < 1:
+                    raise RuntimeError("Quick Ping completion was not confirmed")
+                with quick_ping_lock:
+                    quick_ping_state = "COMPLETED"
+                    quick_ping_facts = facts
+                    quick_ping_raw_records = int(getattr(application, "raw_records", 0))
+                    if completion is not None:
+                        app.state.quick_ping_completion = completion
+                        try:
+                            saved = application.persist_completion(completion)
+                        except (OSError, RuntimeError, TypeError, ValueError):
+                            quick_ping_completion_witness = "UNCONFIRMED"
+                        else:
+                            quick_ping_completion_witness = "PERSISTED" if saved else "NOT_REQUESTED"
+                        app.state.quick_ping_completion_witness = quick_ping_completion_witness
+            except QuickPingStopped:
+                with quick_ping_lock:
+                    quick_ping_state = "CANCELLED"
+                    quick_ping_raw_records = int(getattr(application, "raw_records", 0))
+            except PermissionError:
+                error = HTTPException(403, "operator Quick Ping approval required", headers=_NO_STORE)
+                with quick_ping_lock:
+                    quick_ping_state = "FAILED"
+            except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
+                error = HTTPException(503, "Quick Ping execution failed", headers=_NO_STORE)
+                with quick_ping_lock:
+                    quick_ping_state = "FAILED"
+            finally:
+                with quick_ping_lock:
+                    drain_confirmed = release_quick_ping()
+                    if not drain_confirmed:
+                        quick_ping_state = "DRAIN_UNCONFIRMED"
+                    quick_ping_done.set()
+            if not drain_confirmed:
+                raise HTTPException(503, "Quick Ping drain is not confirmed", headers=_NO_STORE)
+            if error is not None:
+                raise error from None
             response.headers.update(_NO_STORE)
-            completed = {**binding, "status": "completed", "facts": facts}
-            if completion is not None:
-                completed.update(
-                    task_id=encode_id(completion.admitted.task_id),
-                    session_id=encode_id(completion.admitted.session_id),
-                    completion_witness=witness_status,
-                )
-            return completed
+            if quick_ping_state == "COMPLETED":
+                completed = {**binding, "status": "completed", "facts": quick_ping_facts}
+                if quick_ping_task_id is not None:
+                    completed["task_id"] = encode_id(quick_ping_task_id)
+                if quick_ping_session_id is not None:
+                    completed["session_id"] = encode_id(quick_ping_session_id)
+                if quick_ping_completion_witness is not None:
+                    completed["completion_witness"] = quick_ping_completion_witness
+                return completed
+            return quick_ping_status_payload()
+
+        @app.get("/api/v2/integer/quick-ping/status")
+        def quick_ping_status(response: Response, site_id: str, launch_id: str) -> dict:
+            scope(site_id, response)
+            if launch_id != binding["launch_id"]:
+                raise HTTPException(409, "persistent V2 launch scope changed", headers=_NO_STORE)
+            if quick_ping_application_factory is None:
+                raise HTTPException(403, "operator Quick Ping approval required", headers=_NO_STORE)
+            response.headers.update(_NO_STORE)
+            return quick_ping_status_payload()
+
+        @app.post("/api/v2/integer/quick-ping/stop")
+        def stop_quick_ping(response: Response, site_id: str, launch_id: str) -> dict:
+            scope(site_id, response)
+            if launch_id != binding["launch_id"]:
+                raise HTTPException(409, "persistent V2 launch scope changed", headers=_NO_STORE)
+            if quick_ping_application_factory is None:
+                raise HTTPException(403, "operator Quick Ping approval required", headers=_NO_STORE)
+            with quick_ping_lock:
+                application = quick_ping_application
+                state = quick_ping_state
+            if state == "RUNNING" and application is not None:
+                request_stop = getattr(application, "request_stop", None)
+                if not callable(request_stop):
+                    raise HTTPException(503, "Quick Ping owner cannot confirm stop", headers=_NO_STORE)
+                request_stop()
+                if not quick_ping_done.wait(12.0):
+                    raise HTTPException(503, "Quick Ping drain is not confirmed", headers=_NO_STORE)
+            response.headers.update(_NO_STORE)
+            return quick_ping_status_payload()
 
         @app.get("/api/v2/integer/quick-ping/history")
         def quick_ping_history_read(

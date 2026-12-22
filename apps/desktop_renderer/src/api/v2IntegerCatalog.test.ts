@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
-  getIntegerCatalogDevice, getIntegerCatalogSiteProfile, getIntegerQuickPingApprovedTarget, getIntegerQuickPingHistory, getIntegerRuntimeReady, listIntegerCatalogDevices,
-  formatQuickPingCorrelation, integerQuickPingIdText, parseQuickPingCorrelation, startIntegerQuickPing,
+  getIntegerCatalogDevice, getIntegerCatalogSiteProfile, getIntegerQuickPingApprovedTarget, getIntegerQuickPingHistory, getIntegerQuickPingStatus, getIntegerRuntimeReady, listIntegerCatalogDevices,
+  formatQuickPingCorrelation, integerQuickPingIdText, parseQuickPingCorrelation, startIntegerQuickPing, stopIntegerQuickPing,
 } from './v2IntegerCatalog'
 
 describe('V2 integer catalog API', () => {
@@ -75,6 +75,22 @@ describe('V2 integer catalog API', () => {
       '/api/v2/integer/catalog/site-profile?site_id=41',
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     )
+  })
+
+  it('uses dedicated Quick Ping status and stop endpoints', async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      model: 'netconsole-v2-integer', schema_version: 1, site_id: '41', launch_id: 'a'.repeat(32),
+      status: 'cancelled', facts: 0, raw_records: 2,
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    vi.stubGlobal('fetch', fetchMock)
+
+    await getIntegerQuickPingStatus('41', 'a'.repeat(32))
+    await stopIntegerQuickPing('41', 'a'.repeat(32))
+
+    expect(String(fetchMock.mock.calls[0]?.[0])).toBe(
+      `/api/v2/integer/quick-ping/status?site_id=41&launch_id=${'a'.repeat(32)}`,
+    )
+    expect(fetchMock.mock.calls[1]?.[1]).toEqual(expect.objectContaining({ method: 'POST' }))
   })
 
   it('starts only through the approved product endpoint and reads history with returned IDs', async () => {
