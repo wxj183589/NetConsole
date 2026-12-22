@@ -358,6 +358,62 @@ def test_native_no_replace_publish_preserves_complete_site_and_receipt_identity(
     assert _read_static(root, 2)[1] == (1, "TEST switch 2", 1)
 
 
+@pytest.mark.parametrize("fault", [None, "parent", "site", "volume", "acl"])
+def test_stopped_copy_pins_approved_data_parent_and_private_integer_child(tmp_path, monkeypatch, fault):
+    from netconsole.repositories import v2_integer_site_copy_source as source_copy
+
+    parent = tmp_path / "formal-data"
+    parent.mkdir()
+    site_path = parent / "2"
+    site_path.mkdir()
+    volume, parent_id, site_id, guard_id = "ab" * 8, "ba" * 16, "cd" * 16, "dc" * 16
+    source = source_copy.TrustedStoppedSiteCopySource(
+        site_path, 2, volume, site_id, guard_id, approved_data_root_file_id=parent_id,
+    )
+    calls = []
+
+    def open_checked(path, held, *, directory, read_control):
+        assert path == site_path and directory and read_control
+        calls.append("child-held")
+        held.callback(calls.append, "child-released")
+        return 7, SimpleNamespace(
+            volume=int("ff" * 8 if fault == "volume" else volume, 16),
+            file_id=bytes.fromhex("ef" * 16 if fault == "site" else site_id),
+        )
+
+    def check(handle, *, protected):
+        calls.append("child-private")
+        assert handle == 7 and protected is False
+        if fault == "acl":
+            raise ValueError("private child ACL invalid")
+
+    @contextmanager
+    def pin(path):
+        assert path == parent  # never fall back to treating an inherited child as a protected root
+        calls.append("parent-held")
+        with ExitStack() as held:
+            held.callback(calls.append, "parent-released")
+            yield SimpleNamespace(
+                canonical_root=parent, volume_id=volume,
+                file_id="ab" * 16 if fault == "parent" else parent_id,
+                api=SimpleNamespace(open_checked=open_checked), acl=SimpleNamespace(check=check), held=held,
+            )
+
+    monkeypatch.setattr(source_copy, "pin_persistent_windows_root", pin)
+    if fault:
+        with pytest.raises(ValueError, match="independently approved|private child ACL"):
+            with source_copy._pin_stopped_copy_source(source):
+                pytest.fail("unapproved parent/child yielded copy authority")
+    else:
+        with source_copy._pin_stopped_copy_source(source) as held:
+            assert (held.canonical_root, held.file_id, held.volume_id) == (site_path, site_id, volume)
+            assert calls == ["parent-held", "child-held", "child-private"]
+    assert calls == (
+        ["parent-held", "parent-released"] if fault == "parent"
+        else ["parent-held", "child-held", "child-private", "child-released", "parent-released"]
+    )
+
+
 @pytest.mark.skipif(os.name != "nt", reason="requires actual Windows native pins in disposable CONTROL fixture")
 def test_native_additive_guard_and_stopped_copy_admission(control_temp, monkeypatch):  # noqa: F811
     from netconsole.core import runtime_environment
@@ -402,6 +458,7 @@ def test_native_additive_guard_and_stopped_copy_admission(control_temp, monkeypa
     source = TrustedStoppedSiteCopySource(
         result.site_directory, result.site_id, result.root_volume_id, site_id,
         result.collector_guard_file_id, result.ready_marker_sha256,
+        approved_data_root_file_id=pin.candidate.root_file_id,
     )
     # The fresh fixture has no runtime owner or active writer. These positive
     # hooks apply only to this isolated newly constructed site.
