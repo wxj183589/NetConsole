@@ -665,3 +665,68 @@ def test_protected_completion_witness_never_overwrites_or_issues_read_grant(enro
         with pytest.raises(PermissionError):
             persist()
         assert len(payloads) == 1
+
+
+def test_operator_completion_stage_to_real_writer_without_renderer_or_read_grant(enrolled, monkeypatch):
+    from netconsole.backend import v2_product_quick_ping_completion_stage as stage
+
+    f = enrolled
+    request, live = read_product_quick_ping_approval(f.selection, f.receipt, _LAUNCH)
+    names = (witness._INTENT_FILENAME, witness._WITNESS_FILENAME)
+    ids = ("ce" * 16, "ec" * 16)
+    slots = {name: SimpleNamespace(native_id=file_id, data=b"", offset=0) for name, file_id in zip(names, ids)}
+
+    def open_checked(path, _stack, **options):
+        assert options == dict(directory=False, read_control=True, raw_writer=True)
+        slot = slots[path.name]
+        return slot, SimpleNamespace(volume=1, file_id=bytes.fromhex(slot.native_id))
+
+    def snapshot_length(handle, limit):
+        if len(handle.data) > limit:
+            raise ValueError("read limit")
+        return len(handle.data)
+
+    def write(handle, data):
+        assert not handle.data
+        handle.data, handle.offset = data, len(data)
+
+    @contextmanager
+    def pin(directory):
+        assert directory == f.selection.location.directory
+        yield SimpleNamespace(
+            volume_id=_VOLUME, file_id=f.selection.location.file_id,
+            acl=SimpleNamespace(check=lambda *a, **kw: None),
+            api=SimpleNamespace(open_checked=open_checked, snapshot_length=snapshot_length,
+                                read_snapshot=lambda h, n: h.data[h.offset:h.offset + n],
+                                rewind=lambda h: setattr(h, "offset", 0)),
+        )
+
+    @contextmanager
+    def hold(selection, receipt, *, filename, kind, fields):
+        assert (selection, receipt) == (f.selection, f.receipt)
+        record = json.loads(slots[filename].data)
+        assert record.keys() == fields and record["kind"] == kind
+        with pin(selection.location.directory) as control:
+            yield record, control
+
+    monkeypatch.setattr(stage, "read_fixed_catalog_selection", lambda _: f.selection)
+    monkeypatch.setattr(stage, "read_approved_catalog_receipt", lambda *a, **k: f.receipt)
+    monkeypatch.setattr(stage, "pin_operator_private_windows_profile", pin)
+    monkeypatch.setattr(stage, "_write_marker_handle", write)
+    monkeypatch.setattr(witness, "_write_marker_handle", write)
+    monkeypatch.setattr(witness, "_hold_product_grant", hold)
+    args = dict(launch_id=_LAUNCH, intent_file_id=ids[0], witness_file_id=ids[1])
+    with pytest.raises(PermissionError, match="explicit operator confirmation"):
+        stage.stage_product_quick_ping_completion(f.selection.location.directory, **args, confirm=lambda _: False)
+    assert all(not slot.data for slot in slots.values())
+    stage.stage_product_quick_ping_completion(
+        f.selection.location.directory, **args, confirm=lambda approved: approved == request,
+    )
+    assert not slots[names[1]].data
+    completion = PublishedQuickPingCompletion(request.start.approved_admission, _LAUNCH, "7" * 64, 3)
+    assert witness.persist_product_quick_ping_completion(
+        f.selection, f.receipt, request, completion, static_file_id=live.approved_static_file_id,
+    )
+    record = json.loads(slots[names[1]].data)
+    assert record["kind"] == witness._WITNESS_KIND and record["expected_facts_sha256"] == "7" * 64
+    assert record["site_id"] == str(f.receipt.site_id)
