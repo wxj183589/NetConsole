@@ -126,7 +126,7 @@ def test_caller_failure_releases_guard(enrolled_fit_ap):
     assert events == ["acquired", "released"]
 
 
-@pytest.mark.parametrize("case", ["valid", "wrong_scope", "bad_readback", "unparsed", "cancel", "drain", "pressure", "defer"])
+@pytest.mark.parametrize("case", ["valid", "wrong_scope", "bad_readback", "unparsed", "cancel", "drain", "pressure", "defer", "wrong_session"])
 def test_desktop_optical_projects_only_verified_scoped_raw(enrolled_fit_ap, case):
     from hashlib import sha256
 
@@ -151,13 +151,21 @@ def test_desktop_optical_projects_only_verified_scoped_raw(enrolled_fit_ap, case
         b"43       3.31       6.10     -7.55         -6.09\r\n"
     ) if case != "unparsed" else b"Command rejected"
 
-    def collect(address):
-        assert address == approval.approved_address
-        assert events == ["acquired"]
-        trace.append("collect")
-        if case == "drain":
-            stop.set()
-        return raw
+    class Session:
+        host = "192.0.2.99" if case == "wrong_session" else approval.approved_address
+
+        def send_command_timing(self, command, **options):
+            assert command == "display transceiver diagnosis interface"
+            assert options == {
+                "read_timeout": 12, "last_read": 2, "strip_prompt": False, "strip_command": False,
+            }
+            assert events == ["acquired"]
+            trace.append("collect")
+            if case == "drain":
+                stop.set()
+            return raw.decode("utf-8")
+
+    collect = fit_ap.ApprovedH3cFitApOpticalCollector(approval, Session())
 
     def persist(capture, payload):
         assert capture.target == approval.request and capture.session_id == 12
@@ -194,6 +202,10 @@ def test_desktop_optical_projects_only_verified_scoped_raw(enrolled_fit_ap, case
             run()
         assert deferred.value.receipt.capture.target == approval.request
         assert trace == ["collect", "raw", "read"]
+    elif case == "wrong_session":
+        with pytest.raises(PermissionError, match="endpoint"):
+            run()
+        assert not trace
     elif case == "pressure":
         with pytest.raises(RuntimeError, match="budget"):
             run()

@@ -51,3 +51,9 @@ it completes Raw persistence and verification even after a stop. If stopped
 or analysis is under resource pressure, it returns the verified Raw receipt
 in the deferred outcome and publishes no new facts. The existing exclusive
 site lease does not authorize parallel same-site captures.
+
+The Desktop H3C optical port accepts a host-owned, already-open Netmiko
+session and rejects a different endpoint before issuing the fixed read-only
+diagnosis command. The port retains the decoded command response (including
+echo and prompt where provided) for Raw capture and does not provision
+credentials, open sessions, or grant connection ownership.
