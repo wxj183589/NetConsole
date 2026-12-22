@@ -224,7 +224,7 @@ def _seed_copy_reader_http_fixture(source, *, quick_ping_fault=None):
         db.execute(foundation._SYSLOG_BY_SEGMENT_DDL)
         timestamp = 1797897600000000000
         db.executemany("INSERT INTO syslog_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [
-            (11, 12, seq, 13, 1, transport, "192.0.2.9", 514, timestamp + offset,
+            (11, 12, seq, 13, 1, transport, "192.0.2.10" if seq == 8 else "192.0.2.9", 514, timestamp + offset,
              24, "a"*64, "c"*64, "fixture", "PARSED", "RFC5424", 14, message,
              "2026-12-22T08:00:00+08:00", "2026-12-22T08:00:00+08:00", mapped_device, address, state)
             for seq, offset, transport, message, mapped_device, address, state in [
@@ -233,6 +233,10 @@ def _seed_copy_reader_http_fixture(source, *, quick_ping_fault=None):
                 (3, 1, "UDP", "other address", device, 3, "MAPPED"),
                 (4, 2, "UDP", "unmapped", None, None, "UNMAPPED"),
                 (5, 100, "TCP", "outside window", device, 2, "MAPPED"),
+                (6, 2, "TCP", "second unmapped", None, None, "UNMAPPED"),
+                (7, 3, "UDP", "ambiguous", None, None, "AMBIGUOUS"),
+                (8, 3, "TCP", "different source", None, None, "UNMAPPED"),
+                (9, 100, "TCP", "unmapped outside window", None, None, "UNMAPPED"),
             ]
         ])
     # The manifest independently binds this synthetic completed Tasks/History pair.

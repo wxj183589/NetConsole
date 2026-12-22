@@ -151,22 +151,49 @@ _COPY_SCOPE = (
 )
 
 
+_COPY_UNASSOCIATED_SCOPE = (
+    " FROM syslog_facts WHERE source_ip=? AND mapping_state=? AND device_id IS NULL AND address_id IS NULL"
+    " AND received_ns>=? AND received_ns<?"
+)
+
+
 def read_stopped_copy_syslog_facts(site, *, device_id, address_id, received_from_ns,
                                   received_before_ns, after=None, limit=32):
-    """One bounded committed page; never reconstruct identities or read Raw."""
+    """One bounded committed mapped page; never reconstruct identities or read Raw."""
     require_id(device_id)
     require_id(address_id)
+    return _read_copy_syslog_scoped(
+        site, _COPY_SCOPE, (device_id, address_id),
+        lambda row: row[-3:] == (device_id, address_id, "MAPPED"),
+        received_from_ns, received_before_ns, after, limit,
+    )
+
+
+def read_stopped_copy_unassociated_syslog_facts(site, *, source_ip, mapping_state,
+                                                received_from_ns, received_before_ns, after=None, limit=32):
+    """Read exactly one observed source and persisted no-identity state from a whole-site copy."""
+    if (type(source_ip) is not str or "%" in source_ip or str(ip_address(source_ip)) != source_ip
+            or mapping_state not in ("UNMAPPED", "AMBIGUOUS")):
+        raise ValueError("exact copied Syslog source and unassociated state required")
+    return _read_copy_syslog_scoped(
+        site, _COPY_UNASSOCIATED_SCOPE, (source_ip, mapping_state),
+        lambda row: row[6] == source_ip and row[-3:] == (None, None, mapping_state),
+        received_from_ns, received_before_ns, after, limit,
+    )
+
+
+def _read_copy_syslog_scoped(site, scope, identity, matches, received_from_ns, received_before_ns, after, limit):
     if (type(received_from_ns) is not int or type(received_before_ns) is not int
             or not 0 <= received_from_ns < received_before_ns <= (1 << 63) - 1
             or received_before_ns - received_from_ns > 31 * 86_400 * 10**9
             or type(limit) is not int or not 1 <= limit <= 64):
         raise ValueError("bounded copied Syslog time range required")
-    params = (device_id, address_id, received_from_ns, received_before_ns)
+    params = (*identity, received_from_ns, received_before_ns)
     with closing(site._open("history")) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         _verify_formal_syslog_schema(db, "history")
         db.execute("BEGIN")
-        where = _COPY_SCOPE
+        where = scope
         if after is not None:
             if (type(after) is not tuple or len(after) != 4
                     or type(after[0]) is not int or not received_from_ns <= after[0] < received_before_ns):
@@ -178,9 +205,8 @@ def read_stopped_copy_syslog_facts(site, *, device_id, address_id, received_from
                           (*params, *after)).fetchall() != [(1,)]:
                 raise PermissionError("copied Syslog cursor is not a committed selected observation")
             where += " AND (received_ns,session_id,raw_stream_id,sequence)>(?,?,?,?)"
-            # The cursor was independently found within the selected range.
-            # Seek an optional time index at its stamp, retaining strict tie-breaking.
-            params = (device_id, address_id, after[0], received_before_ns, *after)
+            # Preserve strict tie-breaking and optional mapped index seek.
+            params = (*identity, after[0], received_before_ns, *after)
         rows = tuple(db.execute(
             "SELECT " + _COPY_COLUMNS + where +
             " ORDER BY received_ns,session_id,raw_stream_id,sequence LIMIT ?", (*params, limit + 1),
@@ -188,7 +214,7 @@ def read_stopped_copy_syslog_facts(site, *, device_id, address_id, received_from
         for row in rows:
             for value in row[:5]:
                 require_id(value)
-            if (row[-3:] != (device_id, address_id, "MAPPED")
+            if (not matches(row)
                     or not received_from_ns <= row[8] < received_before_ns
                     or row[5] not in {"TCP", "UDP"} or str(ip_address(row[6])) != row[6]
                     or not 1 <= row[7] <= 65535 or row[9] < 0
