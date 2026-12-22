@@ -8,6 +8,7 @@ import GlobalTaskStatusBar from './GlobalTaskStatusBar.vue'
 import { ElMessage } from 'element-plus'
 
 import { getHealth, getRendererBuildMeta } from '../api/client'
+import { getIntegerRuntimeReady } from '../api/v2IntegerCatalog'
 import { isFeatureVisible, loadRendererFeatures } from '../features'
 import {
   findNavigation,
@@ -115,17 +116,38 @@ function updateViewport(): void {
 }
 
 async function refreshBackendHealth(): Promise<void> {
+  const generation = ++backendHealthGeneration
   if (v2Product) {
-    backendOnline.value = true
-    dataRoot.value = ''
-    dataEnvironmentLabel.value = 'V2'
-    setWorkspaceWindowTitleContext('', 'V2')
-    if (!version.value) {
-      try { version.value = (await getPlatformAdapter().getAppInfo()).version } catch { /* keep the shell usable */ }
+    try {
+      const scope = getRuntimeConfig().integerPersistentReadOnly
+      const ready = await getIntegerRuntimeReady()
+      if (
+        !scope
+        || ready.model !== 'netconsole-v2-integer'
+        || ready.schema_version !== 1
+        || ready.status !== 'ready'
+        || String(ready.site_id) !== scope.siteId
+        || ready.launch_id !== scope.launchId
+      ) throw new Error('V2 运行时就绪范围不匹配')
+      if (generation !== backendHealthGeneration) return
+      backendOnline.value = true
+      dataRoot.value = ''
+      dataEnvironmentLabel.value = 'V2'
+      unattendedStatus.value = '已确认'
+      setWorkspaceWindowTitleContext('', 'V2')
+      if (!version.value) {
+        try { version.value = (await getPlatformAdapter().getAppInfo()).version } catch { /* keep the shell usable */ }
+      }
+    } catch {
+      if (generation !== backendHealthGeneration) return
+      backendOnline.value = false
+      dataRoot.value = ''
+      dataEnvironmentLabel.value = 'V2 · 未连接'
+      unattendedStatus.value = ''
+      setWorkspaceWindowTitleContext('', dataEnvironmentLabel.value)
     }
     return
   }
-  const generation = ++backendHealthGeneration
   try {
     const health = await getHealth()
     if (generation !== backendHealthGeneration) return
