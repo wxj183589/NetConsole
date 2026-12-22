@@ -6,7 +6,7 @@ import GroundNativeHistoryPlayback from './GroundNativeHistoryPlayback.vue'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 
 const binding = { siteId: '19', launchId: 'a'.repeat(32) }
-const mocks = vi.hoisted(() => ({ ready: vi.fn(), devices: vi.fn(), detail: vi.fn(), index: vi.fn(), scope: vi.fn(), facts: vi.fn(), heartbeat: vi.fn(), syslog: vi.fn(), liveSyslog: vi.fn(), runtime: vi.fn(), status: vi.fn(), clipboard: vi.fn() }))
+const mocks = vi.hoisted(() => ({ ready: vi.fn(), devices: vi.fn(), detail: vi.fn(), index: vi.fn(), scope: vi.fn(), facts: vi.fn(), heartbeat: vi.fn(), syslog: vi.fn(), unassociated: vi.fn(), liveSyslog: vi.fn(), runtime: vi.fn(), status: vi.fn(), clipboard: vi.fn() }))
 vi.mock('../../api/v2IntegerCatalog', async original => ({ ...await original<typeof import('../../api/v2IntegerCatalog')>(),
   getIntegerRuntimeReady: mocks.ready, listIntegerCatalogDevices: mocks.devices, getIntegerCatalogDevice: mocks.detail, getIntegerQuickPingHistory: mocks.facts,
 }))
@@ -16,7 +16,7 @@ vi.mock('./QuickPingChart.vue', async () => {
   return { default: defineComponent({ name: 'QuickPingChart', props: { rows: Array, discreteSamples: Boolean, active: Boolean, intervalMs: Number, start: String, end: String },
     setup() { return () => h('div', { 'data-testid': 'actual-probe-chart' }) } }) }
 })
-vi.mock('../../api/v2CopySyslogHistory', () => ({ getCopySyslogHistory: mocks.syslog }))
+vi.mock('../../api/v2CopySyslogHistory', () => ({ getCopySyslogHistory: mocks.syslog, getCopyUnassociatedSyslogHistory: mocks.unassociated }))
 vi.mock('../../api/v2LiveSyslogReplay', () => ({ getLiveSyslogReplay: mocks.liveSyslog }))
 vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: mocks.runtime, onPlatformRuntimeStatusChanged: mocks.status, getPlatformAdapter: () => ({writeClipboardText: mocks.clipboard}) }))
 vi.mock('../table/NcDataTable.vue', async () => {
@@ -394,5 +394,37 @@ it('drills from a real selected receipt time, but never retains previous range a
   expect(wrapper.text()).toContain('返回上次查询区间')
   siteContextState.value='switching'; await flushPromises()
   expect(wrapper.text()).not.toContain('返回上次查询区间')
+  wrapper.unmount()
+})
+
+it('offers unassociated source only inside verified copy and clears pending results on site switch', async () => {
+  mocks.ready.mockResolvedValue({...wire,status:'ready',profile:'persistent-readonly',model:'netconsole-v2-integer',schema_version:1,stopped_copy_readonly:true})
+  const cursor = {received_ns:'1797811200000000001',session_id:1,raw_stream_id:2,sequence:3}
+  mocks.unassociated.mockResolvedValue({items:[],has_more:true,next_cursor:cursor})
+  const wrapper = open(); await flushPromises()
+  wrapper.findAllComponents({ name: 'ElSelect' })[0]!.vm.$emit('update:modelValue','SYSLOG'); await flushPromises()
+  await wrapper.findAll('button').find(item=>item.text()==='查询未关联来源')!.trigger('click'); await flushPromises()
+  expect(wrapper.findAllComponents({name:'ElSelect'})).toHaveLength(2)
+  wrapper.findComponent({name:'ElInput'}).vm.$emit('update:modelValue','192.0.2.5')
+  wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]); await flushPromises()
+  await wrapper.findAll('button').find(item=>item.text()==='查询未关联日志')!.trigger('click'); await flushPromises()
+  expect(mocks.unassociated).toHaveBeenCalledWith({...binding,sourceIp:'192.0.2.5',mappingState:'UNMAPPED',from:'2026-12-21T00:00:00.000Z',before:'2026-12-22T00:00:00.000Z'},expect.objectContaining({signal:expect.anything(),limit:32}))
+  expect(mocks.syslog).not.toHaveBeenCalled(); expect(mocks.liveSyslog).not.toHaveBeenCalled()
+  let resolveLate!: (value:unknown)=>void
+  mocks.unassociated.mockReturnValueOnce(new Promise(resolve=>{resolveLate=resolve}))
+  await wrapper.findAll('button').find(item=>item.text()==='未关联下一页')!.trigger('click'); await flushPromises()
+  expect(mocks.unassociated.mock.calls[1]?.[1].after).toEqual(cursor)
+  const signal = mocks.unassociated.mock.calls[1]?.[1].signal
+  siteContextState.value='switching'; await flushPromises()
+  expect(signal.aborted).toBe(true); resolveLate({items:[],has_more:false,next_cursor:null}); await flushPromises()
+  expect(wrapper.find('[aria-label="整站副本未关联 Syslog"]').exists()).toBe(false)
+  wrapper.unmount()
+})
+
+it('never offers unassociated copy action for ordinary source-side read scope', async () => {
+  const wrapper = open(); await flushPromises()
+  wrapper.findAllComponents({name:'ElSelect'})[0]!.vm.$emit('update:modelValue','SYSLOG'); await flushPromises()
+  expect(wrapper.findAll('button').some(button=>button.text()==='查询未关联来源')).toBe(false)
+  expect(mocks.unassociated).not.toHaveBeenCalled()
   wrapper.unmount()
 })
