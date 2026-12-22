@@ -10,3 +10,4 @@ export function bindCatalogWindowTitle(window: Electron.BrowserWindow, owned: Ow
 export function catalogSiteMenu(owned: OwnedPersistentCatalog, selectSite: (siteId: string) => void): Electron.MenuItemConstructorOptions
 export function catalogQuickPingPreparationMenu(showNotice: (notice: Electron.MessageBoxOptions) => void, packaged?: boolean): Electron.MenuItemConstructorOptions
 export function catalogNativeLaunchPreparationMenu(showNotice: (notice: Electron.MessageBoxOptions) => void, packaged?: boolean): Electron.MenuItemConstructorOptions
+export function catalogCollectorSourcePreparationMenu(showNotice: (notice: Electron.MessageBoxOptions) => void, packaged?: boolean): Electron.MenuItemConstructorOptions
