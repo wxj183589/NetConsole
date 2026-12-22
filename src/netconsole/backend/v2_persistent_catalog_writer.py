@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterator
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, field
 import hashlib
@@ -154,6 +154,42 @@ class PersistentCatalogWriteSession:
     grant_id: object
     _lock: RLock = field(default_factory=RLock, repr=False)
     _failed: bool = field(default=False, init=False, repr=False)
+
+    def is_available(self, lease_active: Callable[[], bool] | None = None) -> bool:
+        """Report whether this trusted session can still accept a mutation."""
+        with self._lock:
+            if self._failed:
+                return False
+            try:
+                if lease_active is not None and not lease_active():
+                    self._failed = True
+                    return False
+                with ExitStack() as checked:
+                    marker_handle, marker_identity = self.api.open_checked(
+                        self.marker, checked, directory=False, read_control=True, snapshot_reader=True,
+                    )
+                    self.acl.check(marker_handle, protected=False)
+                    if bytes(marker_identity.file_id) != bytes(self.marker_id.file_id):
+                        raise PermissionError("persistent Catalog marker identity changed")
+                    receipt_handle, _ = _open_control_file(
+                        self.control, self.api, self.acl, self.control.canonical_root / _RECEIPT,
+                        checked, expected_id=self.receipt_id, raw_writer=False,
+                    )
+                    grant_handle, _ = _open_control_file(
+                        self.control, self.api, self.acl, self.control.canonical_root / _GRANT,
+                        checked, expected_id=self.grant_id, raw_writer=False,
+                    )
+                    self._validate_live_state(
+                        self._read_handle(marker_handle),
+                        self._read_handle(receipt_handle),
+                        self._read_handle(grant_handle),
+                    )
+                if hashlib.sha256(_static_snapshot(self.site)).hexdigest() != self.receipt.static_snapshot_sha256:
+                    raise PermissionError("persistent Catalog database changed outside the approved writer")
+                return True
+            except Exception:
+                self._failed = True
+                return False
 
     def mutate(self, operation):
         """Run one DB transaction and publish its generation under one native gate."""

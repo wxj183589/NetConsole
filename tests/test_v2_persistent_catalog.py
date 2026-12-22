@@ -591,6 +591,7 @@ def test_approved_persistent_writer_uses_native_site_and_preserves_address_histo
         writes.append("open")
         yield SimpleNamespace(
             site=PersistentIntegerSite(site.root, _SITE),
+            is_available=lambda lease_active: lease_active(),
             mutate=lambda operation: (writes.append("generation"), operation(PersistentIntegerSite(site.root, _SITE)))[1],
         )
 
@@ -784,6 +785,7 @@ def test_windows_native_writer_stops_on_publication_failure_and_preserves_commit
                   "primary_address": "192.0.2.50", "backup_address": None},
         )
         assert failed.status_code == 409
+        assert client.get("/api/v2/integer/ready", headers=_HEADERS).json()["write_enabled"] is False
         assert client.post(
             "/api/v2/integer/catalog/organizations", params={"site_id": str(site_id)}, headers=_HEADERS,
             json={"name": "stopped", "kind": "line", "parent_id": None},

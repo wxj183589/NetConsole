@@ -245,7 +245,7 @@ def open_v2_persistent_catalog(
             response.headers.update(_NO_STORE)
             return {
                 **binding, "status": "ready", "profile": "persistent-readonly",
-                "write_enabled": write_session is not None,
+                "write_enabled": write_session is not None and write_session.is_available(site.active),
             }
 
         def scope(site_id: str, response: Response) -> IntegerCatalog:
