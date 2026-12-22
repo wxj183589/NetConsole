@@ -54,7 +54,9 @@ function snapshot() {
       status: 'READ',
       task: { task_id: '9', session_id: '10', persisted_state: 'COMPLETED', fact_evidence: 'VERIFIED', verified_facts: 3 },
     },
-    other_runs: [{ owner: 'heartbeat', identity_origin: 'HOST_BOUND_RUN', run_id: '11', session_id: null, tasks_binding: 'NOT_LINKED' }],
+    other_runs: [{ owner: 'heartbeat', identity_origin: 'HOST_BOUND_RUN', run_id: '11', session_id: null, tasks_binding: 'READ', tasks: [
+      { task_id: '12', session_id: '13', operation: 'HEARTBEAT', state: 'COMPLETED', outcome: 'OBSERVED', fact_count: 1 },
+    ] }],
   }
 }
 

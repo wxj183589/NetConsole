@@ -107,7 +107,15 @@ export interface IntegerUnattendedTasks extends IntegerUnattendedStatus {
     identity_origin: 'HOST_BOUND_RUN'
     run_id: IntegerWireId
     session_id: IntegerWireId | null
-    tasks_binding: 'NOT_LINKED'
+    tasks_binding: 'NOT_STARTED' | 'READ' | 'UNAVAILABLE'
+    tasks: Array<{
+      task_id: IntegerWireId
+      session_id: IntegerWireId
+      operation: 'HEARTBEAT' | 'SYSLOG'
+      state: 'ADMITTED' | 'DISPATCH_CLAIMED' | 'RUNNING' | 'COMPLETED' | 'RAW_ONLY' | 'FAILED' | 'CANCELLED' | 'DRAIN_UNCONFIRMED'
+      outcome: 'OBSERVED' | 'RAW_ONLY' | 'FAILED' | 'CANCELLED' | 'DRAIN_UNCONFIRMED' | null
+      fact_count: number | null
+    }>
   }>
 }
 
@@ -136,8 +144,16 @@ export async function getIntegerUnattendedTasks(
   for (const run of result.other_runs) {
     if (!run || !['heartbeat', 'syslog'].includes(run.owner) || owners.has(run.owner)
       || !result.owners[run.owner].configured || run.identity_origin !== 'HOST_BOUND_RUN'
-      || run.tasks_binding !== 'NOT_LINKED' || integerQuickPingIdText(run.run_id) === null
-      || (run.owner === 'heartbeat' ? run.session_id !== null : integerQuickPingIdText(run.session_id) === null)) {
+      || !['NOT_STARTED', 'READ', 'UNAVAILABLE'].includes(run.tasks_binding)
+      || !Array.isArray(run.tasks) || (run.tasks_binding !== 'READ' && run.tasks.length !== 0)
+      || integerQuickPingIdText(run.run_id) === null
+      || (run.owner === 'heartbeat' ? run.session_id !== null : integerQuickPingIdText(run.session_id) === null)
+      || run.tasks.some(task => integerQuickPingIdText(task.task_id) === null
+        || integerQuickPingIdText(task.session_id) === null
+        || !['HEARTBEAT', 'SYSLOG'].includes(task.operation)
+        || !['ADMITTED', 'DISPATCH_CLAIMED', 'RUNNING', 'COMPLETED', 'RAW_ONLY', 'FAILED', 'CANCELLED', 'DRAIN_UNCONFIRMED'].includes(task.state)
+        || !(task.outcome === null || ['OBSERVED', 'RAW_ONLY', 'FAILED', 'CANCELLED', 'DRAIN_UNCONFIRMED'].includes(task.outcome))
+        || !(task.fact_count === null || Number.isSafeInteger(task.fact_count) && task.fact_count >= 0))) {
       throw new Error('Host 返回的运行标识或 Tasks 关联无效')
     }
     owners.add(run.owner)

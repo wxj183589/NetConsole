@@ -4,6 +4,7 @@ import { onUnmounted, ref, watch } from 'vue'
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
 import { collectSwitchLldp, getSwitchLldpCollectionStatus, getSwitchLldpPage } from '../../api/v2SwitchLldp'
 import type { SwitchLldpCollectionResult, SwitchLldpPage, SwitchLldpScope } from '../../api/v2SwitchLldpScope'
+import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
 
 const props = defineProps<{
   siteId: IntegerWireId
@@ -183,5 +184,9 @@ onUnmounted(reset)
       <button type="button" :disabled="collecting" @click="load()">返回首页</button>
       <button v-if="page.next_cursor !== null" type="button" :disabled="collecting" @click="load(page.next_cursor)">下一页</button>
     </template>
+    <V2CollectionHistoryPanel
+      v-if="addressId"
+      :site-id="props.siteId" :launch-id="props.launchId" operation="SWITCH_LLDP"
+      :device-id="props.deviceId" :address-id="addressId" />
   </section>
 </template>

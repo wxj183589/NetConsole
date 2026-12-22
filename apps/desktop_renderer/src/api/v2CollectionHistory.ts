@@ -1,4 +1,7 @@
 import { apiRequest } from './client'
+import { getRuntimeConfig, resolveApiUrl } from '../platform/runtime'
+
+const DESKTOP_SESSION_HEADER = 'X-NetConsole-Session'
 
 export type V2CollectionHistoryOperation = 'FIT_AP_OPTICAL' | 'SWITCH_LLDP' | 'AC_MESH_LINK' | 'MR_MESH_LINK' | 'HEARTBEAT' | 'SYSLOG'
 
@@ -68,4 +71,21 @@ export function getV2CollectionTaskStatus(
     `/api/v2/integer/collection-tasks/${encodeURIComponent(taskId)}?${params}`,
     signal ? { signal, coalesce: false } : { coalesce: false },
   )
+}
+
+export async function getV2CollectionHistoryRaw(
+  scope: { siteId: string; launchId: string }, taskId: string, signal?: AbortSignal,
+): Promise<Uint8Array> {
+  const runtime = getRuntimeConfig()
+  const response = await fetch(resolveApiUrl(
+    `/api/v2/integer/collection-history/${encodeURIComponent(taskId)}/raw?${new URLSearchParams({
+      site_id: scope.siteId, requested_launch_id: scope.launchId,
+    })}`,
+  ), {
+    signal,
+    credentials: runtime.hostType === 'electron' ? 'include' : 'same-origin',
+    headers: runtime.apiToken ? { [DESKTOP_SESSION_HEADER]: runtime.apiToken } : undefined,
+  })
+  if (!response.ok) throw new Error(`Raw 历史证据读取失败 (${response.status})`)
+  return new Uint8Array(await response.arrayBuffer())
 }

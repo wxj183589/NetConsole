@@ -109,7 +109,9 @@ it('only reads Tasks on demand and never equates an unverified persisted state o
       task_id: 1, session_id: 2, persisted_state: 'COMPLETED',
       fact_evidence: 'UNCONFIRMED', verified_facts: null,
     } },
-    other_runs: [{ owner: 'syslog', identity_origin: 'HOST_BOUND_RUN', run_id: 3, session_id: 4, tasks_binding: 'NOT_LINKED' }],
+    other_runs: [{ owner: 'syslog', identity_origin: 'HOST_BOUND_RUN', run_id: 3, session_id: 4, tasks_binding: 'READ', tasks: [
+      { task_id: 5, session_id: 6, operation: 'SYSLOG', state: 'RAW_ONLY', outcome: 'RAW_ONLY', fact_count: 1 },
+    ] }],
   })
   const wrapper = mount(Panel, { props })
   await flushPromises()
@@ -119,7 +121,8 @@ it('only reads Tasks on demand and never equates an unverified persisted state o
   expect(mocks.getIntegerUnattendedTasks).toHaveBeenCalledExactlyOnceWith(props, expect.any(AbortSignal))
   expect(wrapper.get('[data-testid="unattended-task-evidence"]').text()).toContain('Tasks 库状态：COMPLETED')
   expect(wrapper.get('[role="alert"]').text()).toContain('不得视为完成')
-  expect(wrapper.get('[data-testid="unattended-task-evidence"]').text()).toContain('尚未关联 Tasks 记录')
+  expect(wrapper.get('[data-testid="unattended-task-evidence"]').text()).toContain('已关联实际 Tasks 记录')
+  expect(wrapper.get('[data-testid="unattended-task-evidence"]').text()).toContain('Task 5')
   expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
   await wrapper.get('[data-testid="unattended-refresh"]').trigger('click')
   await flushPromises()

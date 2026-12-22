@@ -67,7 +67,9 @@ it('distinguishes exact persisted Tasks evidence from an unlinked native run', a
       task_id: 1, session_id: '9007199254740995', persisted_state: 'COMPLETED',
       fact_evidence: 'UNCONFIRMED', verified_facts: null,
     } },
-    other_runs: [{ owner: 'syslog', identity_origin: 'HOST_BOUND_RUN', run_id: 1, session_id: 2, tasks_binding: 'NOT_LINKED' }],
+    other_runs: [{ owner: 'syslog', identity_origin: 'HOST_BOUND_RUN', run_id: 1, session_id: 2, tasks_binding: 'READ', tasks: [
+      { task_id: 3, session_id: 4, operation: 'SYSLOG', state: 'RAW_ONLY', outcome: 'RAW_ONLY', fact_count: 1 },
+    ] }],
   }
   const fetchMock = vi.fn(async () => json(snapshot))
   vi.stubGlobal('fetch', fetchMock)

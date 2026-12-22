@@ -41,6 +41,9 @@ const taskReadLabels: Record<IntegerUnattendedTasks['quick_ping_task']['status']
   NOT_BOUND: '未绑定当前任务批准', NOT_AUTHORIZED: '读取批准已失效',
   BUSY: '所有者仍在执行，等待后读取', UNAVAILABLE: '当前 Tasks 存储暂不可读取', READ: '已读取实际 Tasks 记录',
 }
+const taskBindingLabels: Record<'NOT_STARTED' | 'READ' | 'UNAVAILABLE', string> = {
+  NOT_STARTED: '尚未产生 Tasks 记录', READ: '已关联实际 Tasks 记录', UNAVAILABLE: 'Tasks 记录暂不可读取',
+}
 const canStop = computed(() => !busy.value && Boolean(status.value
   && (status.value.state === 'OPEN' || status.value.state === 'DRAIN_PENDING')))
 
@@ -156,11 +159,20 @@ onBeforeUnmount(reset)
           <p v-else-if="tasks.quick_ping_task.task.fact_evidence === 'UNCONFIRMED'" role="alert">Tasks 记为完成，但 Facts 尚未核验，不得视为完成。</p>
           <p v-else>未获得已完成任务的 Facts 证据。</p>
         </div>
-        <p v-for="run in tasks.other_runs" :key="run.owner">
-          {{ names[run.owner] }}：Host 绑定 Run ID {{ run.run_id }}
-          <span v-if="run.session_id !== null"> · Session ID {{ run.session_id }}</span>
-          （尚未关联 Tasks 记录，不代表已运行或完成）
-        </p>
+        <div v-for="run in tasks.other_runs" :key="run.owner">
+          <p>
+            {{ names[run.owner] }}：Host 绑定 Run ID {{ run.run_id }}
+            <span v-if="run.session_id !== null"> · Session ID {{ run.session_id }}</span>
+            · {{ taskBindingLabels[run.tasks_binding] }}
+          </p>
+          <ul v-if="run.tasks.length">
+            <li v-for="task in run.tasks" :key="task.task_id">
+              Task {{ task.task_id }} · Session {{ task.session_id }} · {{ task.state }}
+              <span v-if="task.outcome !== null"> · {{ task.outcome }}</span>
+              <span v-if="task.fact_count !== null"> · Facts {{ task.fact_count }}</span>
+            </li>
+          </ul>
+        </div>
       </section>
     </div>
   </section>

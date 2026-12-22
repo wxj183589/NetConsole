@@ -4,6 +4,7 @@ import { onUnmounted, ref, watch } from 'vue'
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
 import { getFitApOpticalPage } from '../../api/v2FitApOptical'
 import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
+import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
 
 const props = defineProps<{
   siteId: IntegerWireId
@@ -96,5 +97,9 @@ onUnmounted(reset)
       <button type="button" @click="load()">返回首页</button>
       <button v-if="page.next_cursor !== null" type="button" @click="load(page.next_cursor)">下一页</button>
     </template>
+    <V2CollectionHistoryPanel
+      v-if="addressId"
+      :site-id="props.siteId" :launch-id="props.launchId" operation="FIT_AP_OPTICAL"
+      :device-id="props.fitApId" :address-id="addressId" />
   </section>
 </template>
