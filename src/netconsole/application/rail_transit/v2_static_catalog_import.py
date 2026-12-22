@@ -17,6 +17,12 @@ _FILENAME = re.compile(r"[\w-][\w -]{0,95}\.json", re.ASCII)
 _RESERVED = re.compile(r"(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])\.json", re.IGNORECASE)
 
 
+def validate_static_snapshot_filename(filename: object) -> str:
+    if type(filename) is not str or not _FILENAME.fullmatch(filename) or _RESERVED.fullmatch(filename):
+        raise ValueError("invalid Static Snapshot filename")
+    return filename
+
+
 def import_approved_static_snapshot(
     data_root: Path,
     approval: IntegerPersistentAddSitePin,
@@ -33,8 +39,7 @@ def import_approved_static_snapshot(
     """
     if type(approval) is not IntegerPersistentAddSitePin or not isinstance(data_root, Path):
         raise ValueError("independently approved DATA and candidate site are required")
-    if type(filename) is not str or not _FILENAME.fullmatch(filename) or _RESERVED.fullmatch(filename):
-        raise ValueError("invalid Static Snapshot filename")
+    filename = validate_static_snapshot_filename(filename)
     if (
         type(inbox_volume_id) is not str or not re.fullmatch("[0-9a-f]{16}", inbox_volume_id)
         or type(inbox_file_id) is not str or not re.fullmatch("[0-9a-f]{32}", inbox_file_id)
