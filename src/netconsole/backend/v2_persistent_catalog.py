@@ -9,6 +9,9 @@ from threading import Event, Lock
 from fastapi import FastAPI, HTTPException, Query, Response
 
 from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import PublishedQuickPingCompletion
+from netconsole.application.rail_transit.v2_integer_syslog_desktop import (
+    SyslogListenerConfig, syslog_listener_revision,
+)
 from netconsole.backend.desktop_session import DesktopSessionMiddleware
 from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingDesktopApplication
 from netconsole.backend.v2_persistent_fit_ap_optical import install_persistent_fit_ap_optical_route
@@ -191,11 +194,23 @@ def open_v2_persistent_catalog(
             loss = getattr(application, "loss_snapshot", None)
             if callable(loss):
                 loss = loss()
-            if not isinstance(state, str) or not isinstance(loss, dict):
+            saved_listener = getattr(application, "saved_listener", None)
+            saved_revision = getattr(application, "saved_revision", None)
+            if (
+                not isinstance(state, str)
+                or not isinstance(loss, dict)
+                or type(saved_listener) is not SyslogListenerConfig
+                or type(saved_revision) is not str
+                or saved_revision != syslog_listener_revision(site.site_id, saved_listener)
+            ):
                 raise ValueError("invalid trusted Syslog status")
             return {
                 **binding,
                 "state": state,
+                "saved_listener": {
+                    **saved_listener.as_settings(),
+                    "revision": saved_revision,
+                },
                 "address": _syslog_address(getattr(application, "address", None)),
                 "tcp_address": _syslog_address(getattr(application, "tcp_address", None)),
                 "udp_address": _syslog_address(getattr(application, "udp_address", None)),

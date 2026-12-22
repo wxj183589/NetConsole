@@ -6,12 +6,21 @@ export interface IntegerSyslogAddress {
   port: number
 }
 
+export interface IntegerSyslogSavedListener {
+  address: string
+  port: number
+  tcp_enabled: boolean
+  udp_enabled: boolean
+  revision: string
+}
+
 export interface IntegerSyslogStatus {
   model: 'netconsole-v2-integer'
   schema_version: 1
   site_id: IntegerWireId
   launch_id: string
   state: string
+  saved_listener: IntegerSyslogSavedListener
   address: IntegerSyslogAddress | null
   tcp_address: IntegerSyslogAddress | null
   udp_address: IntegerSyslogAddress | null
