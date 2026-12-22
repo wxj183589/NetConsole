@@ -34,18 +34,24 @@ import type { IntegerCatalogDeviceDetail } from './v2IntegerCatalog'
 export interface InventoryDetail extends IntegerCatalogDeviceDetail {
   controller_name: string | null
   fit_aps: { items: IntegerCatalogDevice[]; next_cursor: IntegerWireId | null; has_more: boolean }
+  fit_ap_summary?: { total: number; retired: number; unassigned: number; segment_unrecorded: number }
 }
 
 export function getIntegerInventoryDetail(siteId: string, deviceId: string, options: {
   afterAddressId?: IntegerWireId
   afterPortId?: IntegerWireId
   afterFitApId?: IntegerWireId
+  fitApOrganization?: string
+  fitApSearch?: string
   signal: AbortSignal
 }): Promise<InventoryDetail> {
   const params = new URLSearchParams({ site_id: siteId, inventory: 'true', limit: '100' })
   if (options.afterAddressId !== undefined) params.set('after_address_id', String(options.afterAddressId))
   if (options.afterPortId !== undefined) params.set('after_port_id', String(options.afterPortId))
   if (options.afterFitApId !== undefined) params.set('after_fit_ap_id', String(options.afterFitApId))
+  if (options.fitApOrganization === '__unassigned__') params.set('fit_ap_unassigned', 'true')
+  else if (options.fitApOrganization) params.set('fit_ap_org_id', options.fitApOrganization)
+  if (options.fitApSearch) params.set('fit_ap_search', options.fitApSearch)
   return apiRequest<InventoryDetail>(`/api/v2/integer/catalog/devices/${encodeURIComponent(deviceId)}?${params}`, {
     signal: options.signal, coalesce: false,
   })

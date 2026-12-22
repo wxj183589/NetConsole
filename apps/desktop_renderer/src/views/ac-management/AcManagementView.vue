@@ -24,8 +24,8 @@ import { getFitApOpticalPage } from '../../api/v2FitApOptical'
 import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
 import { listIntegerInventory, getIntegerInventoryDetail } from '../../api/v2DeviceInventory'
 import type { InventoryDevice, InventoryDetail, InventoryPage } from '../../api/v2DeviceInventory'
-import { validIntegerId } from '../../api/v2IntegerCatalog'
-import type { IntegerCatalogDevice, IntegerWireId } from '../../api/v2IntegerCatalog'
+import { validIntegerId, listIntegerCatalogOrganizations } from '../../api/v2IntegerCatalog'
+import type { IntegerCatalogDevice, IntegerCatalogOrganization, IntegerWireId } from '../../api/v2IntegerCatalog'
 import { useAcManagementStore } from '../../stores/acManagement'
 import { useConfirm } from '../../components/feedback/useConfirm'
 import { useTaskStore } from '../../stores/tasks'
@@ -192,6 +192,12 @@ const nativeAcVisible = ref(false)
 const nativeControllerQuery = ref('')
 const nativeControllerApplied = ref('')
 const nativeApQuery = ref('')
+const nativeApSearchApplied = ref('')
+const nativeApOrg = ref('')
+const nativeApOrgApplied = ref('')
+const nativeOrgChoices = ref<{ label: string; value: string }[]>([])
+const nativeOrgIncomplete = ref(false)
+let nativeOrgRequest: AbortController | undefined
 const nativeAcCursors = ref<(IntegerWireId | undefined)[]>([undefined])
 const nativeApCursors = ref<(IntegerWireId | undefined)[]>([undefined])
 const nativeAcBusy = ref(false)
@@ -206,10 +212,8 @@ let nativeDetailRequest: AbortController | undefined
 let removeNativeStatus: (() => void) | undefined
 let legacyPolling = false
 let viewMounted = false
-const nativeApRows = computed(() => (nativeControllerDetail.value?.fit_aps.items || []).filter(row =>
-  row.name.toLocaleLowerCase().includes(nativeApQuery.value.trim().toLocaleLowerCase())))
-const nativeRegisteredCount = computed(() => nativeControllerDetail.value?.fit_aps.items.filter(row => !row.retired).length)
-const nativeRetiredCount = computed(() => nativeControllerDetail.value?.fit_aps.items.filter(row => row.retired).length)
+const nativeApRows = computed(() => nativeControllerDetail.value?.fit_aps.items || [])
+const nativeFitApSummary = computed(() => nativeControllerDetail.value?.fit_ap_summary)
 const nativeRowKey = (row: IntegerCatalogDevice) => String(row.device_id)
 const nativeApColumns: NcTableColumn<IntegerCatalogDevice>[] = [
   acColumn('name', 'AP 名称', 'name', { fixed: 'left' }),
@@ -236,6 +240,66 @@ function nativePageValid(page: { items: IntegerCatalogDevice[]; has_more: boolea
     ? page.items.length > 0 && page.next_cursor !== null && nativeId(page.next_cursor) === String(previous)
     : page.next_cursor === null)
 }
+
+function resetNativeOrgChoices(): void {
+  nativeOrgRequest?.abort()
+  nativeOrgRequest = undefined
+  nativeOrgChoices.value = []
+  nativeOrgIncomplete.value = false
+}
+async function loadNativeOrgChoices(): Promise<void> {
+  const scope = nativeScope.value
+  if (!scope) return
+  resetNativeOrgChoices()
+  const request = nativeOrgRequest = new AbortController()
+  const key = nativeKey.value
+  const organizations: IntegerCatalogOrganization[] = []
+  let after: IntegerWireId | undefined
+  try {
+    for (let pageNumber = 0; pageNumber < 10; pageNumber++) {
+      const page = await listIntegerCatalogOrganizations(scope.siteId, { afterId: after, signal: request.signal })
+      if (request !== nativeOrgRequest || request.signal.aborted || key !== nativeKey.value) return
+      if (String(page.site_id) !== scope.siteId || page.launch_id !== scope.launchId || !Array.isArray(page.items)
+        || page.items.length > 100) throw new Error('组织范围无效')
+      let previous = BigInt(after === undefined ? '0' : nativeId(after))
+      for (const org of page.items) {
+        const id = BigInt(nativeId(org.org_id))
+        if (id <= previous || !org.name) throw new Error('组织分页无效')
+        previous = id
+        organizations.push(org)
+      }
+      if (!page.has_more) { if (page.next_cursor !== null) throw new Error('组织游标无效'); break }
+      if (page.next_cursor === null || !page.items.length || nativeId(page.next_cursor) !== String(previous)) throw new Error('组织游标无效')
+      after = page.next_cursor
+      if (pageNumber === 9) nativeOrgIncomplete.value = true
+    }
+    const names = new Map(organizations.map(org => [nativeId(org.org_id), org.name]))
+    const kinds: Record<string, string> = { station: '车站', depot: '车辆段', parking_yard: '停车场', line: '线路', group: '分组' }
+    const choices = organizations.map(org => ({
+      value: nativeId(org.org_id),
+      label: `${org.name} · ${kinds[org.kind] || '组织'}${org.parent_org_id === null ? '' : ' / ' + (names.get(nativeId(org.parent_org_id)) || '上级未加载')}`,
+    }))
+    const occurrence = new Map<string, number>()
+    const counts = new Map<string, number>()
+    choices.forEach(choice => counts.set(choice.label, (counts.get(choice.label) || 0) + 1))
+    nativeOrgChoices.value = choices.map(choice => {
+      if ((counts.get(choice.label) || 0) <= 1) return choice
+      const position = (occurrence.get(choice.label) || 0) + 1
+      occurrence.set(choice.label, position)
+      return { ...choice, label: `${choice.label}（同名条目 ${position}）` }
+    })
+  } catch {
+    if (request === nativeOrgRequest && !request.signal.aborted && key === nativeKey.value) nativeOrgIncomplete.value = true
+  } finally { if (request === nativeOrgRequest) nativeOrgRequest = undefined }
+}
+function queryNativeAps(): void {
+  if (!nativeController.value || (nativeApOrg.value && nativeApOrg.value !== '__unassigned__'
+    && !nativeOrgChoices.value.some(org => org.value === nativeApOrg.value))) return
+  nativeApSearchApplied.value = nativeApQuery.value.trim()
+  nativeApOrgApplied.value = nativeApOrg.value
+  void loadNativeAp(nativeController.value)
+}
+
 function resetNativeOptical(): void {
   nativeOpticalRequest?.abort()
   nativeOpticalRequest = undefined
@@ -299,7 +363,7 @@ function resetNativeAp(): void {
   nativeControllerDetail.value = undefined
   nativeAcVisible.value = false
   nativeApCursors.value = [undefined]
-  nativeApQuery.value = ''
+  nativeApQuery.value = nativeApSearchApplied.value = nativeApOrg.value = nativeApOrgApplied.value = ''
   nativeApBusy.value = false
   nativeApError.value = ''
   resetNativeApDetail()
@@ -348,11 +412,17 @@ async function loadNativeAp(row: InventoryDevice, cursors: (IntegerWireId | unde
   const key = nativeKey.value
   const after = cursors[cursors.length - 1]
   try {
-    const result = await getIntegerInventoryDetail(scope.siteId, nativeId(row.device_id), { afterFitApId: after, signal: request.signal })
+    const result = await getIntegerInventoryDetail(scope.siteId, nativeId(row.device_id), { afterFitApId: after, fitApOrganization: nativeApOrgApplied.value, fitApSearch: nativeApSearchApplied.value, signal: request.signal })
     if (request.signal.aborted || request !== nativeApRequest || key !== nativeKey.value) return
     if (String(result.site_id) !== scope.siteId || result.launch_id !== scope.launchId
       || nativeId(result.device.device_id) !== nativeId(row.device_id) || result.device.kind !== 'ac'
       || result.device.retired !== row.retired || !nativePageValid(result.fit_aps, 'fit_ap', after)) throw new Error('AP 关联范围无效')
+    const summary = result.fit_ap_summary
+    if (!summary || !Number.isSafeInteger(summary.total) || summary.total < result.fit_aps.items.length
+      || ![summary.retired, summary.unassigned, summary.segment_unrecorded].every(value => Number.isSafeInteger(value) && value >= 0 && value <= summary.total)) throw new Error('关联资源统计无效')
+    if (nativeApOrgApplied.value && result.fit_aps.items.some(item =>
+      nativeApOrgApplied.value === '__unassigned__' ? item.org_id !== null : item.org_id === null || nativeId(item.org_id) !== nativeApOrgApplied.value
+    )) throw new Error('关联资源组织范围无效')
     nativeControllerDetail.value = result
     nativeApCursors.value = cursors
   } catch {
@@ -388,7 +458,8 @@ watch(nativeKey, () => {
   if (!viewMounted || !nativeMode.value) return
   nativeControllerQuery.value = nativeControllerApplied.value = ''
   invalidateNativeAc()
-  if (nativeScope.value) void loadNativeControllers()
+  resetNativeOrgChoices()
+  if (nativeScope.value) { void loadNativeControllers(); void loadNativeOrgChoices() }
 }, { flush: 'sync' })
 watch(nativeMode, native => {
   if (!native) return
@@ -535,7 +606,7 @@ onMounted(() => {
     nativeReady.value = status.state === 'ready'
     nativeRevision.value++
   })
-  if (nativeMode.value) { if (nativeScope.value) void loadNativeControllers(); return }
+  if (nativeMode.value) { if (nativeScope.value) { void loadNativeControllers(); void loadNativeOrgChoices() } return }
   legacyPolling = true
   document.addEventListener('visibilitychange', handleVisibility)
   store.startPolling()
@@ -547,6 +618,7 @@ onMounted(() => {
 onBeforeUnmount(() => {
   viewMounted = false
   removeNativeStatus?.()
+  resetNativeOrgChoices()
   invalidateNativeAc()
   if (!legacyPolling) return
   currentLldpRequest++
@@ -1021,16 +1093,25 @@ function formatBytes(value: number): string {
           </div>
         </NcFloatingWindow>
       </div>
-      <div v-if="nativeControllerDetail" class="summary-grid summary-grid--compact">
-        <article><span>本页关联记录</span><strong>{{ nativeControllerDetail.fit_aps.items.length }}</strong></article>
-        <article><span>本页已登记</span><strong>{{ nativeRegisteredCount }}</strong></article>
-        <article><span>本页已退役</span><strong>{{ nativeRetiredCount }}</strong></article>
+      <div v-if="nativeFitApSummary" class="summary-grid summary-grid--compact">
+        <article><span>筛选关联记录总数</span><strong>{{ nativeFitApSummary.total }}</strong></article>
+        <article><span>已登记（非退役）</span><strong>{{ nativeFitApSummary.total - nativeFitApSummary.retired }}</strong></article>
+        <article><span>已退役</span><strong>{{ nativeFitApSummary.retired }}</strong></article>
+        <article><span>未归属组织</span><strong>{{ nativeFitApSummary.unassigned }}</strong></article>
+        <article><span>未登记区间</span><strong>{{ nativeFitApSummary.segment_unrecorded }}</strong></article>
         <article><span>在线 / 离线</span><strong>未知</strong></article>
       </div>
       <div class="content-card">
         <el-alert v-if="nativeApError" :title="nativeApError" type="error" :closable="false" />
         <div class="filter-bar filter-bar--compact">
-          <el-input v-model="nativeApQuery" clearable placeholder="筛选本页 AP 名称" :disabled="!nativeControllerDetail" />
+          <el-input v-model="nativeApQuery" maxlength="100" clearable placeholder="关联 AP 名称或管理 IP" :disabled="!nativeController" @keyup.enter="queryNativeAps" />
+          <el-select v-model="nativeApOrg" filterable clearable placeholder="全部组织（非 AC 配置分组）" :disabled="!nativeController">
+            <el-option value="" label="全部组织" />
+            <el-option value="__unassigned__" label="未归属组织" />
+            <el-option v-for="org in nativeOrgChoices" :key="org.value" :value="org.value" :label="org.label" />
+          </el-select>
+          <el-button :disabled="!nativeController || nativeApBusy" @click="queryNativeAps">应用筛选</el-button>
+          <small v-if="nativeOrgIncomplete">部分组织可能尚未加载。</small>
           <span>FIT-AP 资源 · 仅登记关联，不代表在线率。分组、Radio、在线统计及现场采集暂不可用。</span>
         </div>
         <NcDataTable v-loading="nativeApBusy" table-id="ac-fit-ap-resources" route-key="/ac-management"

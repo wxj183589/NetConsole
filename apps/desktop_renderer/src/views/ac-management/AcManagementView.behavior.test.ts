@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   listInventory: vi.fn(),
   getInventoryDetail: vi.fn(),
   getNativeOptical: vi.fn(),
+  listNativeOrgs: vi.fn(),
   createActionPlan: vi.fn(),
   confirmActionPlan: vi.fn(),
   executeActionPlan: vi.fn(),
@@ -33,6 +34,7 @@ vi.mock('../../platform/runtime', () => ({
   onPlatformRuntimeStatusChanged: () => () => undefined,
   getPlatformAdapter: () => ({ openExternalUrl: mocks.openExternalUrl }),
 }))
+vi.mock('../../api/v2IntegerCatalog', async (importOriginal) => ({ ...await importOriginal<typeof import('../../api/v2IntegerCatalog')>(), listIntegerCatalogOrganizations: mocks.listNativeOrgs }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: mocks.getNativeOptical }))
 vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: mocks.listInventory, getIntegerInventoryDetail: mocks.getInventoryDetail }))
 vi.mock('../../api/acWebParity', () => ({
@@ -123,9 +125,9 @@ const alertStub = defineComponent({
 })
 
 const optionStub = defineComponent({
-  props: { label: { type: String, default: '' } },
+  props: { label: { type: String, default: '' }, value: { type: String, default: '' } },
   setup(props) {
-    return () => h('option', props.label)
+    return () => h('option', { value: props.value }, props.label)
   },
 })
 
@@ -146,6 +148,14 @@ const multiFilterStub = defineComponent({
   },
 })
 
+const nativeSelectStub = defineComponent({
+  props: { modelValue: String, placeholder: String },
+  emits: ['update:modelValue'],
+  setup(props, { slots, emit }) {
+    return () => h('select', { 'data-native-select': props.placeholder, value: props.modelValue,
+      onChange: (event: Event) => emit('update:modelValue', (event.target as HTMLSelectElement).value) }, slots.default?.())
+  },
+})
 const stubs: Record<string, Component> = {
   ElAlert: alertStub,
   ElButton: buttonStub,
@@ -379,7 +389,7 @@ function mountView(selectedOptical = optical(), activeAction = ''): VueWrapper {
   mocks.taskStore = reactive({ tasks: [], acquirePolling: vi.fn(), releasePolling: vi.fn(), refresh: vi.fn() })
   return mount(AcManagementView, {
     global: {
-      stubs,
+      stubs: mocks.nativeBinding ? { ...stubs, ElSelect: nativeSelectStub } : stubs,
       directives: { loading: () => undefined },
     },
   })
@@ -580,7 +590,7 @@ describe('AC Management optical detail behavior', () => {
 it('uses the mature AC route against exact native Catalog pages, with association details and no legacy polling', async () => {
   const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
   const ac = { device_id: '9007199254740994', name: 'TEST AC', kind: 'ac', org_id: null, retired: false, primary_address: '192.0.2.1', backup_address: null }
-  const ap = { device_id: '9007199254740995', name: 'TEST AP', kind: 'fit_ap', org_id: null, retired: false }
+  const ap = { device_id: '9007199254740995', name: 'TEST AP', kind: 'fit_ap', org_id: 3, retired: false }
   const nextAp = { ...ap, device_id: '9007199254740996', name: 'TEST AP next', retired: true }
   const empty = { items: [], next_cursor: null, has_more: false }
   const wired = { site_id: scope.siteId, launch_id: scope.launchId }
@@ -588,9 +598,17 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId, display_name: 'TEST 局点' })
   mocks.listInventory.mockReset().mockResolvedValue({ ...wired, items: [ac], next_cursor: null, has_more: false })
-  mocks.getInventoryDetail.mockReset().mockImplementation(async (_site: string, id: string, options: { afterFitApId?: string }) => id === ac.device_id
+  mocks.listNativeOrgs.mockReset().mockImplementation(async (site: string, options: { afterId?: number }) => ({
+    site_id: site, launch_id: mocks.nativeBinding?.launchId,
+    items: options.afterId ? [{ org_id: 3, parent_org_id: 1, name: 'Same station', kind: 'station' },
+      { org_id: 4, parent_org_id: 2, name: 'Same station', kind: 'station' }]
+      : [{ org_id: 1, parent_org_id: null, name: 'Line A', kind: 'line' }, { org_id: 2, parent_org_id: null, name: 'Line B', kind: 'line' }],
+    has_more: !options.afterId, next_cursor: options.afterId ? null : 2,
+  }))
+  mocks.getInventoryDetail.mockReset().mockImplementation(async (_site: string, id: string, options: { afterFitApId?: string; fitApOrganization?: string; fitApSearch?: string }) => id === ac.device_id
     ? { ...wired, device: ac, controller_id: null, controller_name: null, addresses: empty, ports: empty,
-        fit_aps: options.afterFitApId ? { items: [nextAp], next_cursor: null, has_more: false } : { items: [ap], next_cursor: ap.device_id, has_more: true } }
+        fit_ap_summary: options.fitApOrganization === '4' ? { total: 0, retired: 0, unassigned: 0, segment_unrecorded: 0 } : { total: 2, retired: 1, unassigned: 0, segment_unrecorded: 1 },
+        fit_aps: options.fitApOrganization === '4' ? empty : options.afterFitApId ? { items: [nextAp], next_cursor: null, has_more: false } : { items: [ap], next_cursor: ap.device_id, has_more: true } }
     : { ...wired, device: ap, controller_id: ac.device_id, controller_name: ac.name, ports: empty, fit_aps: empty,
         addresses: { ...empty, items: [
           { address_id: 1, role: 'PRIMARY', address: '192.0.2.2' },
@@ -615,7 +633,9 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     expect(wrapper.text()).toContain('所属 AC：TEST AC')
     expect(wrapper.text()).toContain('备用 · 192.0.2.3')
     expect(wrapper.text()).toContain('在线状态：未知')
-    expect(wrapper.text()).toContain('本页已登记')
+    expect(wrapper.text()).toContain('筛选关联记录总数')
+    expect(wrapper.text()).toContain('Same station · 车站 / Line A')
+    expect(wrapper.text()).toContain('Same station · 车站 / Line B')
     expect(mocks.getNativeOptical).not.toHaveBeenCalled()
     const opticalButtons = wrapper.findAll('button').filter(button => button.text() === '查看已保存光衰')
     expect(opticalButtons).toHaveLength(2)
@@ -634,6 +654,14 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     expect(mocks.getInventoryDetail).toHaveBeenLastCalledWith(scope.siteId, ac.device_id, expect.objectContaining({ afterFitApId: ap.device_id }))
     expect(wrapper.text()).toContain('TEST AP next')
     expect(wrapper.text()).not.toContain('当前 AP 光衰')
+    const orgSelect = wrapper.find('select[data-native-select="全部组织（非 AC 配置分组）"]')
+    await orgSelect.setValue('4')
+    await flushPromises()
+    await findButton('应用筛选').trigger('click')
+    await flushPromises()
+    expect(mocks.getInventoryDetail).toHaveBeenLastCalledWith(scope.siteId, ac.device_id, expect.objectContaining({ fitApOrganization: '4', afterFitApId: undefined }))
+    expect(wrapper.find('[data-table-id="ac-fit-ap-resources"]').attributes('data-row-count')).toBe('0')
+    expect(wrapper.text()).not.toContain('TEST AP next')
     let returnOldPage!: (response: unknown) => void
     mocks.listInventory.mockImplementationOnce(() => new Promise(resolve => { returnOldPage = resolve }))
     await findButton('刷新已有数据').trigger('click')
