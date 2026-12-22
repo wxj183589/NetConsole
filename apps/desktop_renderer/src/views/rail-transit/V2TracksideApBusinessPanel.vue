@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { onUnmounted, ref, watch } from 'vue'
+import { nextTick, onUnmounted, ref, watch } from 'vue'
 import { getTracksideApBusinessPage } from '../../api/v2TracksideAp'
 import { TRACKSIDE_AP_COLUMNS, tracksideApDisplayValue } from '../../api/v2TracksideApScope'
 import type { TracksideApBusinessPage } from '../../api/v2TracksideApScope'
@@ -32,8 +32,22 @@ async function load(after?: number | string) {
   }
 }
 
-watch(() => [props.siteId, props.launchId], () => void load(), { immediate: true, flush: 'sync' })
-onUnmounted(reset)
+let scopeRevision = 0
+watch(() => [props.siteId, props.launchId], () => {
+  // Props may change individually in a single Vue render. Invalidate the
+  // old request synchronously, but read only the final paired site/launch
+  // after Vue has finished applying both props.
+  reset()
+  state.value = 'loading'
+  const revision = ++scopeRevision
+  void nextTick(() => {
+    if (revision === scopeRevision) void load()
+  })
+}, { immediate: true, flush: 'sync' })
+onUnmounted(() => {
+  scopeRevision += 1
+  reset()
+})
 
 const associationText = {
   reported_ip_match: 'LLDP 报告 IP 唯一匹配',

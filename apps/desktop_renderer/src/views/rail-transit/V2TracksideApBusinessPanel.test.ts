@@ -78,6 +78,12 @@ it('passes exact cursor and discards a late previous-site page', async () => {
   expect(options.signal.aborted).toBe(true)
   resolve(page)
   await flushPromises()
+  // A two-prop switch must not issue an intermediate mismatched site/launch
+  // request, even though the previous page is invalidated synchronously.
+  expect(mocks.getTracksideApBusinessPage).toHaveBeenCalledTimes(3)
+  expect(mocks.getTracksideApBusinessPage.mock.calls[2][0]).toEqual({
+    siteId: '9007199254740997', launchId: 'b'.repeat(32),
+  })
   expect(wrapper.text()).not.toContain('TEST unplanned AP')
   expect(wrapper.text()).toContain('当前页面无 FIT-AP 资源')
   wrapper.unmount()
