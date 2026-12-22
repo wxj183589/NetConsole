@@ -122,8 +122,9 @@ class _FakeProcessTree:
 
 
 class _FakeKernel32:
-    def __init__(self, *, assign_result: bool = True) -> None:
+    def __init__(self, *, assign_result: bool = True, close_results: tuple[bool, ...] = (True,)) -> None:
         self.assign_result = assign_result
+        self.close_results = list(close_results)
         self.set_calls: list[tuple[object, int, object, int]] = []
         self.assign_calls: list[tuple[object, object]] = []
         self.close_calls: list[object] = []
@@ -141,7 +142,7 @@ class _FakeKernel32:
 
     def CloseHandle(self, handle):
         self.close_calls.append(handle)
-        return True
+        return self.close_results.pop(0) if self.close_results else True
 
 
 class _PopenFactory:
@@ -446,6 +447,25 @@ def test_windows_job_object_enables_kill_on_close_and_closes_idempotently() -> N
     process_tree.close()
     process_tree.close()
     assert kernel32.close_calls == [101]
+
+
+def test_local_process_adapter_retries_windows_job_close_after_release_failure(tmp_path: Path) -> None:
+    paths, service = _service(tmp_path)
+    job_id = "local-process-tree-close-retry"
+    process = _FakeProcess(
+        stdout=io.BytesIO(encode_event(finished_event(job_id, {"ok": True})).encode("utf-8"))
+    )
+    kernel32 = _FakeKernel32(close_results=(False, True))
+    adapter = LocalProcessAdapter(
+        service,
+        popen_factory=_PopenFactory(process),
+        process_tree_factory=lambda _process: _WindowsJobObject.bind(202, kernel32),
+    )
+
+    adapter.start_job(_job(paths, job_id))
+    _wait_until(lambda: not adapter.is_running(job_id))
+
+    assert kernel32.close_calls == [101, 101]
 
 
 def test_windows_job_object_assignment_failure_closes_handle() -> None:

@@ -35,6 +35,14 @@ class OrganizationCatalogEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class OrganizationCatalogDetail:
+    organization: OrganizationCatalogEntry
+    parent: OrganizationCatalogEntry | None
+    children: IntegerCatalogPage[OrganizationCatalogEntry]
+    devices: IntegerCatalogPage[DeviceCatalogEntry]
+
+
+@dataclass(frozen=True, slots=True)
 class ManagementAddressCatalogEntry:
     address_id: int
     role: str
@@ -127,6 +135,15 @@ def _device(row: tuple[object, ...]) -> DeviceCatalogEntry:
     )
 
 
+def _organization(row: tuple[object, ...]) -> OrganizationCatalogEntry:
+    return OrganizationCatalogEntry(
+        org_id=require_id(row[0]),
+        parent_org_id=None if row[1] is None else require_id(row[1]),
+        kind=str(row[2]),
+        name=str(row[3]),
+    )
+
+
 def _child_rows(
     connection: Connection,
     *,
@@ -144,6 +161,29 @@ def _child_rows(
         (device_id, *params, limit + 1),
     )) as cursor:
         return cursor.fetchall()
+
+
+def _relation_page(
+    connection: Connection,
+    *,
+    table: str,
+    key_column: str,
+    columns: str,
+    where: str,
+    params: tuple[object, ...],
+    after_id: int | None,
+    limit: int,
+    convert: Callable[[tuple[object, ...]], _CatalogEntry],
+) -> IntegerCatalogPage[_CatalogEntry]:
+    after_id, limit = _cursor(after_id), _limit(limit)
+    cursor = "" if after_id is None else f" AND {key_column} > ?"
+    with closing(connection.execute(
+        f"SELECT {columns} FROM {table} WHERE {where}{cursor} "
+        f"ORDER BY {key_column} ASC LIMIT ?",
+        (*params, *(() if after_id is None else (after_id,)), limit + 1),
+    )) as result:
+        rows = result.fetchall()
+    return _page(rows, limit, convert)
 
 
 @dataclass(frozen=True, slots=True)
@@ -233,6 +273,63 @@ class IntegerCatalog:
             ports=_page(ports, limit, lambda p: PortCatalogEntry(require_id(p[0]), str(p[1]))),
         )
 
+    def get_organization(
+        self,
+        org_id: int,
+        *,
+        after_child_id: int | None = None,
+        after_device_id: int | None = None,
+        limit: int = 100,
+    ) -> OrganizationCatalogDetail | None:
+        """Read one organization and its bounded relations from one Static snapshot."""
+        org_id = require_id(org_id)
+        after_child_id, after_device_id = _cursor(after_child_id), _cursor(after_device_id)
+        limit = _limit(limit)
+        with closing(self.site._open("static")) as connection, connection:
+            connection.execute("PRAGMA query_only = ON").close()
+            connection.execute("BEGIN").close()
+            with closing(connection.execute(
+                "SELECT org_id, parent_org_id, kind, name FROM organizations WHERE org_id = ?",
+                (org_id,),
+            )) as cursor:
+                row = cursor.fetchone()
+            if row is None:
+                return None
+            organization = _organization(row)
+            parent = None
+            if organization.parent_org_id is not None:
+                with closing(connection.execute(
+                    "SELECT org_id, parent_org_id, kind, name FROM organizations WHERE org_id = ?",
+                    (organization.parent_org_id,),
+                )) as cursor:
+                    parent_row = cursor.fetchone()
+                if parent_row is None:
+                    raise ValueError("Catalog organization parent is missing")
+                parent = _organization(parent_row)
+            children = _relation_page(
+                connection,
+                table="organizations",
+                key_column="org_id",
+                columns="org_id, parent_org_id, kind, name",
+                where="parent_org_id = ?",
+                params=(org_id,),
+                after_id=after_child_id,
+                limit=limit,
+                convert=_organization,
+            )
+            devices = _relation_page(
+                connection,
+                table="devices",
+                key_column="device_id",
+                columns="device_id, name, kind, org_id, retired",
+                where="org_id = ?",
+                params=(org_id,),
+                after_id=after_device_id,
+                limit=limit,
+                convert=_device,
+            )
+        return OrganizationCatalogDetail(organization, parent, children, devices)
+
     def list_organizations(
         self, *, after_id: int | None = None, limit: int = 100
     ) -> IntegerCatalogPage[OrganizationCatalogEntry]:
@@ -243,12 +340,7 @@ class IntegerCatalog:
             columns="org_id, parent_org_id, kind, name",
             after_id=after_id,
             limit=limit,
-            convert=lambda row: OrganizationCatalogEntry(
-                org_id=require_id(row[0]),
-                parent_org_id=None if row[1] is None else require_id(row[1]),
-                kind=str(row[2]),
-                name=str(row[3]),
-            ),
+            convert=_organization,
         )
 
 
@@ -259,6 +351,7 @@ __all__ = [
     "IntegerCatalogPage",
     "MAX_PAGE_SIZE",
     "ManagementAddressCatalogEntry",
+    "OrganizationCatalogDetail",
     "OrganizationCatalogEntry",
     "PortCatalogEntry",
 ]
