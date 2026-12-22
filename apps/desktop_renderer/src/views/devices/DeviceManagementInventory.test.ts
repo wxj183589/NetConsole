@@ -1,0 +1,449 @@
+// @vitest-environment happy-dom
+import { flushPromises, mount } from '@vue/test-utils'
+import { beforeEach, describe, expect, it, vi } from 'vitest'
+import DeviceManagementInventory from './DeviceManagementInventory.vue'
+import { organizationTree } from './useDeviceInventory'
+import { routerKey } from 'vue-router'
+
+const m = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn(), organizations: vi.fn(),
+  lldp: vi.fn(), optical: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
+vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: m.lldp }))
+vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: m.optical }))
+vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail }))
+vi.mock('../../api/v2IntegerCatalog', () => ({
+  listIntegerCatalogOrganizations: m.organizations, getIntegerRuntimeReady: m.ready,
+  createIntegerCatalogDevice: m.create, updateIntegerCatalogDevice: m.update, retireIntegerCatalogDevice: m.retire,
+}))
+vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: m.runtime }))
+vi.mock('../../components/feedback/useConfirm', () => ({ useConfirm: () => ({ confirm: m.confirm }) }))
+vi.mock('element-plus', async importOriginal => ({
+  ...(await importOriginal<typeof import('element-plus')>()),
+  ElMessage: { success: m.success, warning: m.warning },
+}))
+
+const highId = '9007199254740993'
+const launch = 'a'.repeat(32)
+const params = { expectedSiteId: '8', expectedLaunchId: launch }
+const device = { device_id: highId, name: 'Station switch', kind: 'switch', org_id: 2, retired: false,
+  primary_address: '192.0.2.1', backup_address: '198.51.100.8' }
+const page = (items = [device], cursor: string | null = highId) => ({
+  site_id: 8, launch_id: launch, items, has_more: cursor !== null, next_cursor: cursor,
+})
+const orgPage = { site_id: 8, launch_id: launch, has_more: false, next_cursor: null,
+  items: [{ org_id: 1, parent_org_id: null, kind: 'line', name: 'Line' }, { org_id: 2, parent_org_id: 1, kind: 'station', name: 'Station' }] }
+
+function open() {
+  return mount(DeviceManagementInventory, { props: params, global: {
+    provide: { [routerKey]: { push: m.routePush } },
+    directives: { loading: () => undefined },
+    stubs: {
+      DeviceGroupPanel: { props: ['organizationTree'], emits: ['select'], template: '<aside><button data-testid="station" @click="$emit(\'select\',[\'2\'])">{{ organizationTree[0]?.children[0]?.label }}</button><slot/></aside>' },
+      DevicePaneDivider: true,
+      ContextPanel: { template: '<section><slot/></section>' },
+      NcDataTable: { props: ['data', 'columns'], emits: ['selection-change'], template: '<div><button data-testid="select-current-page" @click="$emit(\'selection-change\',data)">选择当前页</button><div v-for="row in data" :key="row.device_id"><span>{{row.name}}</span><span>{{row.primary_address}}</span><span>{{row.backup_address}}</span><slot name="cell-actions" :row="row"/></div></div>' },
+      'el-button': { props: ['disabled'], emits: ['click'], template: '<button :disabled="disabled" @click="$emit(\'click\')"><slot/></button>' },
+      'el-input': { props: ['modelValue'], emits: ['update:modelValue'], template: '<input :value="modelValue" @input="$emit(\'update:modelValue\',$event.target.value)"/>' },
+      'el-select': true, 'el-option': true, 'el-dropdown': true, 'el-dropdown-menu': true, 'el-dropdown-item': true,
+      'el-dialog': { props: ['modelValue'], template: '<section v-if="modelValue"><slot/><slot name="footer"/></section>' },
+      'el-form': { template: '<form><slot/></form>' }, 'el-form-item': { template: '<div><slot/></div>' },
+      'el-tree-select': true,
+      'el-empty': true, 'el-alert': true, 'el-skeleton': true,
+    },
+  } })
+}
+function clickText(wrapper: ReturnType<typeof open>, text: string) {
+  const button = wrapper.findAll('button').find(item => item.text() === text)
+  if (!button) throw new Error('button not found: ' + text)
+  return button.trigger('click')
+}
+
+describe('mature persistent inventory', () => {
+  beforeEach(() => {
+    m.runtime.mockReset().mockReturnValue({ hostType:'electron', integerPersistentReadOnly:{ siteId:'8', launchId:launch } })
+    m.ready.mockReset().mockResolvedValue({ model:'netconsole-v2-integer', schema_version:1, site_id:8, launch_id:launch,
+      status:'ready', profile:'persistent-readonly', write_enabled:false })
+    m.create.mockReset(); m.update.mockReset(); m.retire.mockReset(); m.routePush.mockReset().mockResolvedValue(undefined)
+    m.confirm.mockReset().mockResolvedValue(true); m.success.mockReset(); m.warning.mockReset()
+    m.list.mockReset().mockResolvedValue(page())
+    m.organizations.mockReset().mockResolvedValue(orgPage)
+    m.detail.mockReset().mockResolvedValue({ site_id: 8, launch_id: launch, device,
+      controller_id: null, controller_name: null,
+      addresses: { items: [{ address_id: 3, role: 'PRIMARY', address: '192.0.2.1' },
+        { address_id: 4, role: 'BACKUP', address: '198.51.100.8' }], has_more: false, next_cursor: null },
+      ports: { items: [{ port_id: 5, name: 'GE1/0/1' }], has_more: false, next_cursor: null },
+      fit_aps: { items: [], has_more: false, next_cursor: null },
+    })
+  })
+
+  it('reuses mature workspace, organization selection, name/address search and keyset page controls', async () => {
+    const wrapper = open()
+    await flushPromises()
+    expect(wrapper.find('.device-workspace').exists()).toBe(true)
+    expect(wrapper.text()).toContain('Station switch')
+    expect(wrapper.text()).toContain('192.0.2.1')
+    expect(wrapper.text()).not.toContain(highId)
+    expect(wrapper.get('[data-testid="station"]').text()).toBe('Station')
+    await wrapper.get('[data-testid="station"]').trigger('click')
+    await flushPromises()
+    expect(m.list.mock.lastCall?.[1]).toEqual({ search: '', organization: '2', kind: '' })
+    await wrapper.get('input').setValue('198.51.100')
+    await clickText(wrapper, '搜索'); await flushPromises()
+    expect(m.list.mock.lastCall?.[1]).toEqual({ search: '198.51.100', organization: '2', kind: '' })
+    m.list.mockResolvedValueOnce(page([], null))
+    await clickText(wrapper, '下一页'); await flushPromises()
+    expect(m.list.mock.lastCall?.[2].afterId).toBe(highId)
+    await clickText(wrapper, '上一页'); await flushPromises()
+    expect(m.list.mock.lastCall?.[2].afterId).toBeUndefined()
+    await clickText(wrapper, '详情'); await flushPromises()
+    expect(m.detail.mock.lastCall?.[1]).toBe(highId)
+    expect(wrapper.text()).toContain('GE1/0/1')
+    expect(wrapper.text()).toContain('备用管理地址')
+    expect(wrapper.findAll('button').find(item => item.text() === '新建设备')?.attributes('disabled')).toBeDefined()
+    expect(wrapper.text()).not.toContain(highId)
+    wrapper.unmount()
+  })
+
+  it('opens the original organization workspace from a trusted device readback, never an editable identifier', async () => {
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '详情'); await flushPromises()
+    await clickText(wrapper, '查看所属组织')
+    expect(m.routePush).toHaveBeenCalledWith({ name: 'rail-transit-infrastructure', query: {
+      org_id: '2', org_site: '8', org_launch: launch,
+    } })
+    m.runtime.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: { siteId: '9', launchId: 'b'.repeat(32) } })
+    await clickText(wrapper, '查看所属组织')
+    expect(m.routePush).toHaveBeenCalledTimes(1)
+    wrapper.unmount()
+  })
+
+  it('ignores stale A response after scope changes to B and back', async () => {
+    let resolveA: (value: ReturnType<typeof page>) => void = () => undefined
+    m.list.mockImplementationOnce(() => new Promise(resolve => { resolveA = resolve }))
+    const wrapper = open()
+    const first = m.list.mock.calls[0][2].signal as AbortSignal
+    const launchB = 'b'.repeat(32)
+    m.list.mockResolvedValueOnce({ ...page([], null), site_id: 9, launch_id: launchB })
+    m.organizations.mockResolvedValueOnce({ ...orgPage, site_id: 9, launch_id: launchB })
+    await wrapper.setProps({ expectedSiteId: '9', expectedLaunchId: launchB })
+    await flushPromises()
+    expect(first.aborted).toBe(true)
+    m.list.mockResolvedValueOnce(page([{...device, name:'Current A'}], null))
+    await wrapper.setProps(params)
+    await flushPromises()
+    resolveA(page([{...device, name:'Stale A'}], null))
+    await flushPromises()
+    expect(wrapper.text()).toContain('Current A')
+    expect(wrapper.text()).not.toContain('Stale A')
+    wrapper.unmount()
+  })
+
+  it('reads current LLDP by explicit primary/backup address, distinguishes empty observation from missing, and ignores stale response', async () => {
+    m.lldp.mockReset()
+    const primary = { site_id: 8, launch_id: launch, device_id: highId, address_id: 3,
+      status: 'observed', observed_at_ns: '1797916500000000000', next_cursor: null, items: [] }
+    let resolvePrimary!: (value: typeof primary) => void
+    m.lldp.mockImplementationOnce(() => new Promise(resolve => { resolvePrimary = resolve }))
+    m.lldp.mockResolvedValueOnce({ ...primary, address_id: 4, status: 'absent', observed_at_ns: null })
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '详情'); await flushPromises()
+    expect(m.lldp).not.toHaveBeenCalled()
+    await clickText(wrapper, '主 · 192.0.2.1')
+    const stale = m.lldp.mock.lastCall?.[1].signal as AbortSignal
+    await clickText(wrapper, '备 · 198.51.100.8'); await flushPromises()
+    expect(stale.aborted).toBe(true)
+    expect(m.lldp.mock.lastCall?.[0]).toEqual({ siteId: '8', launchId: launch, deviceId: highId, addressId: '4' })
+    expect(wrapper.text()).toContain('没有当前 LLDP 观测记录')
+    resolvePrimary(primary); await flushPromises()
+    expect(wrapper.text()).not.toContain('已验证：0 个邻居')
+    m.lldp.mockResolvedValueOnce(primary)
+    await clickText(wrapper, '主 · 192.0.2.1'); await flushPromises()
+    expect(wrapper.text()).toContain('已验证：0 个邻居')
+    expect(wrapper.text()).not.toContain(primary.observed_at_ns)
+    m.runtime.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: { siteId: '9', launchId: 'b'.repeat(32) } })
+    await clickText(wrapper, '备 · 198.51.100.8'); await flushPromises()
+    expect(m.lldp).toHaveBeenCalledTimes(3)
+    expect(wrapper.text()).not.toContain('已验证：0 个邻居')
+    wrapper.unmount()
+  })
+
+  it('reads true AP optical values in mature detail (including zero versus unrecorded) without starting collection', async () => {
+    m.optical.mockReset().mockResolvedValue({ site_id: '8', launch_id: launch, fit_ap_id: highId, address_id: '3', next_cursor: null,
+      items: [{ interface: 'GE1', ac_id: 1, source_id: 2, generation_id: 3, observed_at_ns: '1797916500000000000',
+        rx_dbm: null, tx_dbm: 0 }] })
+    const fixture = await m.detail('8', highId, {})
+    m.detail.mockClear().mockResolvedValue({ ...fixture, device: { ...device, kind: 'fit_ap' }, controller_id: 7, controller_name: 'Verified AC' })
+    m.list.mockResolvedValue(page([{ ...device, kind: 'fit_ap' }], null))
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '详情'); await flushPromises()
+    expect(m.optical).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('Verified AC')
+    await clickText(wrapper, '主 · 192.0.2.1'); await flushPromises()
+    expect(m.optical.mock.lastCall?.[0]).toEqual({ siteId:'8', launchId:launch, fitApId:highId, addressId:'3' })
+    const facts = wrapper.get('[aria-label="当前 AP 光功率"]')
+    expect(facts.text()).toContain('GE1')
+    expect(facts.text()).toContain('接收 (dBm)未记录')
+    expect(facts.text()).toContain('发送 (dBm)0')
+    expect(facts.text()).not.toContain(highId)
+    wrapper.unmount()
+  })
+
+  it('opens exact linked FIT-AP and AC details outside the current inventory page, then returns without guessing identities', async () => {
+    const ac = { ...device, name: 'Controller', kind: 'ac' }
+    const apId = '9007199254740995'
+    const ap = { device_id: apId, name: 'Retired AP', kind: 'fit_ap', org_id: 2, retired: true }
+    const fixture = await m.detail('8', highId, {})
+    m.detail.mockClear().mockImplementation(async (_site: string, id: string, options: { afterPortId?: number }) => {
+      if (id === highId) return { ...fixture, device: ac, controller_id: null, controller_name: null,
+        fit_aps: { items: [ap], has_more: false, next_cursor: null } }
+      if (id === apId) return { ...fixture, device: ap, controller_id: highId, controller_name: ac.name,
+        ports: options.afterPortId
+          ? { items: [{ port_id: 7, name: 'AP uplink 2' }], has_more: false, next_cursor: null }
+          : { items: [{ port_id: 6, name: 'AP uplink 1' }], has_more: true, next_cursor: 6 } }
+      throw new Error('unknown device')
+    })
+    m.list.mockResolvedValue(page([ac], null))
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '详情'); await flushPromises()
+    await clickText(wrapper, 'Retired AP'); await flushPromises()
+    expect(m.detail.mock.lastCall?.[1]).toBe(apId)
+    expect(wrapper.text()).toContain('AP uplink 1')
+    expect(wrapper.text()).toContain('已退役')
+    // Linked detail is not a row of the current page, so detail pagination must
+    // use the actual verified returned device identity rather than list index.
+    await clickText(wrapper, '加载更多端口'); await flushPromises()
+    expect(m.detail.mock.lastCall?.[1]).toBe(apId)
+    expect(m.detail.mock.lastCall?.[2].afterPortId).toBe(6)
+    expect(wrapper.text()).toContain('AP uplink 2')
+    await clickText(wrapper, 'Controller'); await flushPromises()
+    expect(m.detail.mock.lastCall?.[1]).toBe(highId)
+    await clickText(wrapper, '返回上一级设备'); await flushPromises()
+    expect(m.detail.mock.lastCall?.[1]).toBe(apId)
+    m.runtime.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: { siteId: '9', launchId: 'b'.repeat(32) } })
+    const count = m.detail.mock.calls.length
+    await clickText(wrapper, 'Controller'); await flushPromises()
+    await clickText(wrapper, '返回上一级设备'); await flushPromises()
+    expect(m.detail.mock.calls).toHaveLength(count)
+    expect(wrapper.text()).not.toContain(apId)
+    wrapper.unmount()
+  })
+
+  it('keeps precise organization IDs and refuses missing or cyclic parents', () => {
+    const large = { org_id: highId, parent_org_id: null, name: 'Large', kind: 'line' }
+    expect(organizationTree([large])[0].id).toBe(highId)
+    expect(() => organizationTree([{ ...large, parent_org_id: 2 }])).toThrow()
+    expect(() => organizationTree([{ ...large, parent_org_id: highId }])).toThrow()
+  })
+})
+
+describe('mature inventory write authorization', () => {
+  const ready = { model:'netconsole-v2-integer', schema_version:1, site_id:8, launch_id:launch,
+    status:'ready', profile:'persistent-readonly', write_enabled:true }
+  beforeEach(() => {
+    m.runtime.mockReset().mockReturnValue({ hostType:'electron', integerPersistentReadOnly:{ siteId:'8', launchId:launch } })
+    m.ready.mockReset().mockResolvedValue(ready)
+    m.list.mockReset().mockResolvedValue(page())
+    m.organizations.mockReset().mockResolvedValue(orgPage)
+    m.create.mockReset(); m.update.mockReset(); m.retire.mockReset(); m.routePush.mockReset().mockResolvedValue(undefined)
+    m.confirm.mockReset().mockResolvedValue(true); m.success.mockReset(); m.warning.mockReset()
+    m.detail.mockReset().mockResolvedValue({ site_id:8, launch_id:launch, device,
+      controller_id:null, controller_name:null,
+      addresses:{items:[{address_id: 3, role:'PRIMARY',address:'192.0.2.1'}],has_more:false,next_cursor:null},
+      ports:{items:[],has_more:false,next_cursor:null},fit_aps:{items:[],has_more:false,next_cursor:null},
+    })
+  })
+  it('enables only exact backend write readiness and edits by precise persistent ID, not row index', async () => {
+    const wrapper = open(); await flushPromises()
+    expect(wrapper.get('[data-testid="inventory-create"]').attributes('disabled')).toBeUndefined()
+    await clickText(wrapper, '编辑'); await flushPromises()
+    const name = wrapper.get('[data-testid="inventory-device-name"]')
+    await name.setValue('Renamed switch')
+    const previous = await m.detail.mock.results[0].value
+    m.update.mockResolvedValueOnce({site_id:8,launch_id:launch,device_id:highId})
+    m.detail.mockResolvedValueOnce({...previous,device:{...device,name:'Renamed switch'}})
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click')
+    await flushPromises()
+    expect(m.update).toHaveBeenCalledWith('8',highId,{name:'Renamed switch',kind:'switch',org_id:2})
+    expect(m.detail.mock.lastCall?.[1]).toBe(highId)
+    expect(m.success).toHaveBeenCalledWith('设备已保存')
+    expect(m.list.mock.calls.length).toBeGreaterThan(1)
+    wrapper.unmount()
+  })
+
+  it('creates in the selected real organization, then confirms a persistent ID by GET', async () => {
+    const wrapper = open(); await flushPromises()
+    await wrapper.get('[data-testid="station"]').trigger('click'); await flushPromises()
+    await wrapper.get('[data-testid="inventory-create"]').trigger('click')
+    await wrapper.get('[data-testid="inventory-device-name"]').setValue('New device')
+    m.create.mockResolvedValueOnce({site_id:8,launch_id:launch,device_id:highId})
+    m.detail.mockResolvedValueOnce({site_id:8,launch_id:launch,device:{...device,name:'New device',kind:'other'},
+      addresses:{items:[],has_more:false,next_cursor:null}, ports:{items:[],has_more:false,next_cursor:null},
+      fit_aps:{items:[],has_more:false,next_cursor:null},controller_id:null,controller_name:null})
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
+    expect(m.create).toHaveBeenCalledWith('8',{name:'New device',kind:'other',org_id:2,primary_address:null,backup_address:null})
+    expect(m.detail.mock.lastCall?.[1]).toBe(highId)
+    expect(m.success).toHaveBeenCalledWith('设备已创建')
+    wrapper.unmount()
+  })
+
+  it('retirement needs explicit mature confirmation, exact same persistent ID and readback', async () => {
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '详情'); await flushPromises()
+    const previous = await m.detail.mock.results[0].value
+    m.confirm.mockResolvedValueOnce(false)
+    await clickText(wrapper, '退役'); await flushPromises()
+    expect(m.retire).not.toHaveBeenCalled()
+    m.retire.mockResolvedValueOnce({site_id:8,launch_id:launch,device_id:highId,retired:true})
+    m.detail.mockResolvedValueOnce({...previous,device:{...device,retired:true}})
+    await clickText(wrapper, '退役'); await flushPromises()
+    expect(m.retire).toHaveBeenCalledWith('8',highId)
+    expect(m.detail.mock.lastCall?.[1]).toBe(highId)
+    expect(m.success).toHaveBeenCalledWith('设备已退役，历史身份保留')
+    wrapper.unmount()
+  })
+
+
+  const second = { ...device, device_id: '9007199254740994', name: 'Second switch' }
+  function batchFixture() {
+    m.list.mockResolvedValue(page([device, second], null))
+    const retired = new Set<string>()
+    m.detail.mockImplementation(async (_site: string, id: string) => ({
+      site_id: 8, launch_id: launch,
+      device: { ...(id === device.device_id ? device : second), retired: retired.has(id) },
+      controller_id: null, controller_name: null,
+      addresses: { items: [{ address_id: 3, role: 'PRIMARY', address: device.primary_address },
+        { address_id: 4, role: 'BACKUP', address: device.backup_address }], has_more: false, next_cursor: null },
+      ports: { items: [], has_more: false, next_cursor: null }, fit_aps: { items: [], has_more: false, next_cursor: null },
+    }))
+    m.retire.mockImplementation(async (_site: string, id: string) => {
+      retired.add(id); return { site_id: 8, launch_id: launch, device_id: id, retired: true }
+    })
+  }
+  async function chooseBatch(wrapper: ReturnType<typeof open>) {
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click')
+    await clickText(wrapper, '逐项退役'); await flushPromises()
+  }
+  it('confirms selected names, then retires each with independent truthful readback', async () => {
+    batchFixture()
+    const wrapper = open(); await flushPromises()
+    await chooseBatch(wrapper)
+    expect(m.confirm.mock.lastCall?.[0].message).toContain('Station switch')
+    expect(m.confirm.mock.lastCall?.[0].message).toContain('Second switch')
+    expect(m.retire.mock.calls).toEqual([['8', highId], ['8', second.device_id]])
+    expect(m.detail.mock.calls.map(call => call[1])).toEqual([highId, highId, second.device_id, second.device_id])
+    expect(m.detail.mock.invocationCallOrder[1]).toBeLessThan(m.retire.mock.invocationCallOrder[1])
+    expect(wrapper.text()).toContain('已核验退役 2/2 台')
+    wrapper.unmount()
+  })
+  it('stops after unconfirmed retirement; never retries or proceeds to next device', async () => {
+    batchFixture()
+    m.retire.mockResolvedValueOnce({ site_id: 8, launch_id: launch, device_id: highId, retired: false })
+    const wrapper = open(); await flushPromises()
+    await chooseBatch(wrapper)
+    expect(m.retire.mock.calls).toEqual([['8', highId]])
+    expect(wrapper.text()).toContain('已核验退役 0 台')
+    expect(wrapper.text()).toContain('结果未确认')
+    expect(wrapper.text()).toContain('未执行后续 1 台')
+    wrapper.unmount()
+  })
+  it('reports partial result and refuses further writes when permission is revoked', async () => {
+    batchFixture()
+    m.ready.mockResolvedValueOnce(ready).mockResolvedValueOnce(ready).mockResolvedValue({ ...ready, write_enabled: false })
+    const wrapper = open(); await flushPromises()
+    await chooseBatch(wrapper)
+    expect(m.retire.mock.calls).toEqual([['8', highId]])
+    expect(wrapper.text()).toContain('已核验退役 1 台')
+    expect(wrapper.text()).toContain('未执行写入')
+    wrapper.unmount()
+  })
+  it('fails before writing when the selected device readback has a different identity', async () => {
+    batchFixture()
+    const actualDetail = await m.detail('8', highId)
+    m.detail.mockClear()
+    m.detail.mockResolvedValueOnce({ ...actualDetail, device: { ...actualDetail.device, device_id: second.device_id } })
+    const wrapper = open(); await flushPromises()
+    await chooseBatch(wrapper)
+    expect(m.retire).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('校验失败（未执行写入）')
+    wrapper.unmount()
+  })
+
+  it('does not dispatch any batch retirement when confirmation is cancelled', async () => {
+    batchFixture()
+    m.confirm.mockResolvedValueOnce(false)
+    const wrapper = open(); await flushPromises()
+    await chooseBatch(wrapper)
+    expect(m.retire).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('keeps explicit batch selection across pages, rejects over-budget additions, and clears selections on a scope change', async () => {
+    const makeRows = (start: number, end: number) => Array.from({ length: end - start }, (_, index) => ({
+      ...device, device_id: (BigInt(highId) + BigInt(start + index)).toString(), name: 'Switch ' + (start + index),
+    }))
+    const first = makeRows(0, 50), secondPage = makeRows(50, 100), third = makeRows(100, 101)
+    m.list.mockResolvedValueOnce(page(first, first.at(-1)!.device_id))
+      .mockResolvedValueOnce(page(secondPage, secondPage.at(-1)!.device_id))
+      .mockResolvedValueOnce(page(third, null))
+    const wrapper = open(); await flushPromises()
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('已选 50 台 · 本页 50 台')
+    await clickText(wrapper, '下一页'); await flushPromises()
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click'); await flushPromises()
+    expect(wrapper.text()).toContain('已选 100 台 · 本页 50 台')
+    await clickText(wrapper, '下一页'); await flushPromises()
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click'); await flushPromises()
+    expect(wrapper.text()).toContain('最多选择 100 台')
+    expect(wrapper.text()).toContain('已选 100 台 · 本页 0 台')
+    await clickText(wrapper, '清空选择'); await flushPromises()
+    expect(wrapper.text()).not.toContain('已选 100 台')
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click'); await flushPromises()
+    expect(wrapper.text()).toContain('已选 1 台')
+    const launchB = 'b'.repeat(32)
+    m.runtime.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: { siteId:'9', launchId:launchB } })
+    m.ready.mockResolvedValue({ ...ready, site_id:9, launch_id:launchB })
+    m.list.mockResolvedValue({ ...page(third,null), site_id:9, launch_id:launchB })
+    m.organizations.mockResolvedValue({ ...orgPage, site_id:9, launch_id:launchB })
+    await wrapper.setProps({ expectedSiteId:'9', expectedLaunchId:launchB }); await flushPromises()
+    expect(wrapper.text()).not.toContain('已选 1 台')
+    expect(m.retire).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('drops a previously selected snapshot when the real device metadata changes on returning to its page', async () => {
+    const second = { ...device, device_id: '9007199254740994', name: 'Other switch' }
+    m.list.mockResolvedValueOnce(page([device], highId))
+      .mockResolvedValueOnce(page([second], null))
+      .mockResolvedValueOnce(page([{ ...device, name: 'Updated switch' }], highId))
+    const wrapper = open(); await flushPromises()
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click'); await flushPromises()
+    expect(wrapper.text()).toContain('已选 1 台')
+    await clickText(wrapper, '下一页'); await flushPromises()
+    expect(wrapper.text()).toContain('已选 1 台 · 本页 0 台')
+    await clickText(wrapper, '上一页'); await flushPromises()
+    expect(wrapper.text()).toContain('已取消这些选择')
+    expect(wrapper.text()).not.toContain('已选 1 台')
+    expect(m.retire).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('fails closed when backend write readiness is lost before save', async () => {
+    const wrapper = open(); await flushPromises()
+    await wrapper.get('[data-testid="inventory-create"]').trigger('click')
+    await wrapper.get('[data-testid="inventory-device-name"]').setValue('New device')
+    m.ready.mockResolvedValue({...ready, write_enabled:false})
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click')
+    await flushPromises()
+    expect(m.create).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="inventory-create"]').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('never enables writes on a mismatched ready launch', async () => {
+    m.ready.mockResolvedValue({...ready, launch_id:'b'.repeat(32)})
+    const wrapper = open(); await flushPromises()
+    expect(wrapper.get('[data-testid="inventory-create"]').attributes('disabled')).toBeDefined()
+    expect(m.create).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+})

@@ -5,6 +5,12 @@ import { provideGroundContext } from './useGroundUnattended'
 import GroundSyslogDetail from './GroundSyslogDetail.vue'
 import GroundV2PinnedHistory from './GroundV2PinnedHistory.vue'
 import { GROUND_TAB_FEATURES } from './groundFeatures'
+import { isV2ProductMode } from '../../router/v2ProductGuard'
+import { siteContextMode } from '../../stores/siteContext'
+import GroundNativeHistoryPlayback from '../../components/ground-unattended/GroundNativeHistoryPlayback.vue'
+
+// Preserve the real replay workspace; a V2 window must never initialize the legacy replay context.
+const nativeProduct = isV2ProductMode() || siteContextMode.value === 'v2-product'
 
 const Playback = defineAsyncComponent(() => import('../../components/ground-unattended/GroundHistoryPlayback.vue'))
 const ArchivePage = defineAsyncComponent(() => import('./ArchivePage.vue'))
@@ -14,7 +20,7 @@ const {
   historySyslogRunId, generalLoadIssues, loadIssueDescription, loadAll, deleteSelectedRunHistory,
   archiveDialog, archiveVerification, archiveDetailTab, selectedArchive, archiveRecordCount, groundStatusLabel,
   groundRunModeLabel, bytes, verifyArchive, downloadArchiveSummary, downloadArchiveZip,
-} = provideGroundContext('replay')
+} = nativeProduct ? {} as ReturnType<typeof provideGroundContext> : provideGroundContext('replay')
 const active = computed(() => activeTab.value === 'playback' && pageVisible.value && pageActivated.value)
 const historicalRuns = computed(() => runs.value.filter((run) => run.actual_started_at && run.actual_ended_at
   && ['COMPLETED', 'FAILED', 'CANCELLED', 'ERROR'].includes(run.state)))
@@ -29,7 +35,11 @@ const archiveVerificationLabel = computed(() => ({
 </script>
 
 <template>
-  <main v-loading="loading" class="ground-page">
+  <main v-if="nativeProduct" class="ground-page">
+    <header class="page-heading"><h1>地面无人值守 · 归档回放</h1></header>
+    <GroundNativeHistoryPlayback />
+  </main>
+  <main v-else v-loading="loading" class="ground-page">
     <header class="page-heading">
       <h1>{{ t('ground.replay_title', '地面无人值守 · 归档回放') }}</h1>
       <el-button :icon="Refresh" :loading="loading" @click="loadAll()">{{ t('common.refresh', '刷新') }}</el-button>

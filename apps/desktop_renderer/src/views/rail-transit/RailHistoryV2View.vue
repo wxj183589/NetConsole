@@ -38,7 +38,8 @@ import type {
   HistoryV2Track,
   HistoryV2Viewport,
 } from '../../types/historyV2'
-import { activeSiteContext, siteContextState } from '../../stores/siteContext'
+import { activeSiteContext, siteContextMode, siteContextState } from '../../stores/siteContext'
+import { getRuntimeConfig, getPlatformRuntimeStatus, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { getHealth } from '../../api/client'
 import { getWorkspaceWindowTitleContext } from '../../workspace/runtime'
 import { listRecentOnlineMrSessions } from '../../api/onlineMr'
@@ -68,6 +69,28 @@ const quickRanges: Array<{ key: Exclude<RangeKey, 'custom'>; label: string }> = 
   { key: '7d', label: '7 天' }, { key: '30d', label: '30 天' },
 ]
 
+// Existing workspace's first native historical feature uses the original WMESH
+// evidence component. During a runtime rebind never fall back to legacy APIs.
+const nativeRuntime = ref(getRuntimeConfig().integerPersistentReadOnly)
+const nativeRuntimeReady = ref(getPlatformRuntimeStatus().state === 'ready')
+const nativeProduct = computed(() => siteContextMode.value === 'v2-product' || Boolean(nativeRuntime.value))
+const nativeScope = computed(() => {
+  const scope = nativeRuntime.value; const site = activeSiteContext.value
+  return nativeRuntimeReady.value && scope && siteContextState.value === 'ready'
+    && site?.siteId === scope.siteId && site.revision === scope.launchId ? scope : undefined
+})
+const initialEnd = new Date()
+const nativeWindow = ref<[Date, Date] | null>([new Date(initialEnd.getTime() - 86_400_000), initialEnd])
+function setNativeRange(value: Exclude<RangeKey, 'custom'>) {
+  const end = new Date()
+  nativeWindow.value = [new Date(end.getTime() - rangeToMilliseconds(value)), end]
+}
+function setNativeWindow(value: [Date, Date] | null) { nativeWindow.value = value }
+function nativeTime(index: 0 | 1): string {
+  const date = nativeWindow.value?.[index]
+  return date instanceof Date && Number.isFinite(date.getTime()) ? date.toISOString() : ''
+}
+let removeNativeStatusListener: (() => void) | undefined
 const activeTab = ref<TabKey>('ground')
 const overlaySyslog = ref(false)
 const result = ref<HistoryV2Result | null>(null)
@@ -178,9 +201,15 @@ const qualityItems = computed<V2StatusStripItem[]>(() => result.value ? [
 ] : [])
 
 onMounted(() => {
+  removeNativeStatusListener = onPlatformRuntimeStatusChanged(status => {
+    nativeRuntimeReady.value = status.state === 'ready'
+    nativeRuntime.value = getRuntimeConfig().integerPersistentReadOnly
+  })
+  if (nativeProduct.value) return
   void loadSessions()
   void initializeQueryContext()
 })
+onBeforeUnmount(() => removeNativeStatusListener?.())
 onBeforeUnmount(() => {
   pageDisposed = true
   queryRequest.cancel()
@@ -190,6 +219,7 @@ onBeforeUnmount(() => {
   stopReplay()
 })
 watch(activeTab, () => {
+  if (nativeProduct.value) return
   result.value = null
   businessSessionId.value = ''
   targetIp.value = ''
@@ -212,6 +242,7 @@ watch(activeTab, () => {
   void load()
 })
 watch(mode, () => {
+  if (nativeProduct.value) return
   timeRangeOpen.value = false
   stopLivePolling()
   queryRequest.cancel()
@@ -224,6 +255,7 @@ watch(mode, () => {
   if (activeTab.value === 'online-mr') void load()
 })
 watch(paused, (isPaused) => {
+  if (nativeProduct.value) return
   if (mode.value !== 'live' || activeTab.value !== 'online-mr') return
   if (isPaused) {
     livePoller.pause()
@@ -234,6 +266,7 @@ watch(paused, (isPaused) => {
   }
 })
 watch(sourceMode, () => {
+  if (nativeProduct.value) return
   archiveTargetDraft.value = archiveTargetIp.value = ''
   stopReplay()
   if (activeTab.value === 'ground' || activeTab.value === 'mesh') {
@@ -248,6 +281,7 @@ watch(sourceMode, () => {
   }
 })
 watch([() => activeSiteContext.value?.siteId, () => activeSiteContext.value?.revision, siteContextState], ([siteId, revision, state], [previousSiteId, previousRevision, previousState]) => {
+  if (nativeProduct.value) return
   if (siteId === previousSiteId && revision === previousRevision && state === previousState) return
   archiveEvidenceSelected.value = false
   stopLivePolling()
@@ -284,11 +318,13 @@ watch([() => activeSiteContext.value?.siteId, () => activeSiteContext.value?.rev
 })
 
 watch(selectedMrSessionId, () => {
+  if (nativeProduct.value) return
   if (selectedMrSessionId.value && mode.value === 'live') mode.value = 'history'
   if (activeTab.value === 'online-mr' || activeTab.value === 'mr-archive') reloadObject()
 })
 
 watch([businessSessionId, sourceMode], () => {
+  if (nativeProduct.value) return
   fleetTargetsRequest?.abort()
   fleetTargets.value = []
   fleetTargetIdentity.value = ''
@@ -334,6 +370,7 @@ function selectArchiveTarget(value: string): void {
 }
 
 function reloadObject(): void {
+  if (nativeProduct.value) return
   queryRequest.cancel()
   stopReplay()
   result.value = null
@@ -344,6 +381,7 @@ function reloadObject(): void {
 }
 
 async function initializeQueryContext(): Promise<void> {
+  if (nativeProduct.value) return
   const appContext = getWorkspaceWindowTitleContext()
   if (appContext.dataRoot) {
     dataRootScope.value = appContext.dataRoot
@@ -361,6 +399,7 @@ async function initializeQueryContext(): Promise<void> {
 }
 
 async function loadSessions(): Promise<void> {
+  if (nativeProduct.value) return
   mrSessionRequest?.abort()
   mrSessions.value = []
   quickRuns.value = []
@@ -409,6 +448,7 @@ function readArchiveEvidence(): void {
 }
 
 async function load(preserveViewport = false, more = false, page?: { index: number; cursor?: string }, readEvidence = false): Promise<void> {
+  if (nativeProduct.value) return
   if (siteContextState.value === 'switching') return
   if (readEvidence && !canSelectArchiveEvidence.value) return
   archiveEvidenceSelected.value = readEvidence
@@ -482,6 +522,7 @@ function stopLivePolling(): void {
 }
 
 async function pollLiveMetrics(signal: AbortSignal): Promise<void> {
+  if (nativeProduct.value) return
   const previous = result.value
   if (mode.value !== 'live' || activeTab.value !== 'online-mr' || paused.value || loading.value || !previous || signal.aborted) return
   const latestTimestamp = previous.points.reduce((latest, point) => Math.max(latest, Date.parse(point.timestamp)), 0)
@@ -768,11 +809,24 @@ function formatTime(value: string): string {
 
 <template>
   <main class="history-v2-page">
-    <V2PageHeader title="历史数据分析" :mode="resultSourceMode === 'archive-read-only' ? 'BUSINESS DATA / READ ONLY' : 'SYNTHETIC / READ ONLY'" :mode-type="resultSourceMode === 'archive-read-only' ? 'success' : 'warning'">
-      <template #actions><el-button size="small" :icon="Refresh" :loading="loading" @click="load">刷新</el-button></template>
+    <V2PageHeader title="历史数据分析" :mode="nativeProduct || resultSourceMode === 'archive-read-only' ? 'BUSINESS DATA / READ ONLY' : 'SYNTHETIC / READ ONLY'" :mode-type="nativeProduct || resultSourceMode === 'archive-read-only' ? 'success' : 'warning'">
+      <template #actions><el-button v-if="!nativeProduct" size="small" :icon="Refresh" :loading="loading" @click="load">刷新</el-button></template>
     </V2PageHeader>
     <el-alert v-if="error" :title="error" type="error" :closable="false" show-icon />
-    <el-tabs v-model="activeTab" class="history-v2-tabs">
+    <el-tabs v-if="nativeProduct" model-value="ground" class="history-v2-tabs">
+      <el-tab-pane v-for="item in tabs" :key="item.key" :name="item.key" :label="item.label" :disabled="item.key !== 'ground'" lazy>
+        <template v-if="item.key === 'ground'">
+          <V2QueryToolbar label="历史查询工具栏">
+            <strong class="module-context">MR 日志与 WMESH 链路事件</strong>
+            <el-button v-for="quick in quickRanges.filter(row => row.key !== '7d' && row.key !== '30d')" :key="quick.key" size="small" @click="setNativeRange(quick.key)">{{ quick.label }}</el-button>
+            <el-date-picker :model-value="nativeWindow" type="datetimerange" :editable="false" range-separator="至" start-placeholder="接收时间起点" end-placeholder="接收时间终点" size="small" @update:model-value="setNativeWindow" />
+          </V2QueryToolbar>
+          <GroundArchiveWmeshSwitches native-mode :native-scope="nativeScope" :site-id="nativeScope?.siteId || ''" mr-id="" :start-time="nativeTime(0)" :end-time="nativeTime(1)" />
+          <p class="muted">当前只读原生 MR 日志内容与 WMESH 链路事件证据；车载 MR 实时会话、MESH 原始指标及跨源轨迹尚未接入此工作区，未显示推断值。</p>
+        </template>
+      </el-tab-pane>
+    </el-tabs>
+    <el-tabs v-else v-model="activeTab" class="history-v2-tabs">
       <el-tab-pane v-for="item in tabs" :key="item.key" :name="item.key" :label="item.label" lazy>
         <V2QueryToolbar label="历史查询工具栏" :busy="loading" @submit="load">
           <el-select v-if="activeTab === 'online-mr' || activeTab === 'mr-archive'" v-model="selectedMrSessionId" class="mr-session-select" clearable filterable :placeholder="activeTab === 'online-mr' ? '当前 MR 会话' : '选择 MR 归档会话'" aria-label="MR 会话"><el-option v-for="session in mrSessions" :key="session.session_id" :label="`${session.mr_name} · ${session.device_name} · ${session.started_at || session.created_at || session.session_id}`" :value="session.session_id" /></el-select>

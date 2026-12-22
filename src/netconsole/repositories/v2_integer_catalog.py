@@ -27,6 +27,12 @@ class DeviceCatalogEntry:
 
 
 @dataclass(frozen=True, slots=True)
+class DeviceInventoryEntry(DeviceCatalogEntry):
+    primary_address: str | None
+    backup_address: str | None
+
+
+@dataclass(frozen=True, slots=True)
 class OrganizationCatalogEntry:
     org_id: int
     parent_org_id: int | None
@@ -71,6 +77,13 @@ class DeviceCatalogDetail:
     controller_id: int | None
     addresses: IntegerCatalogPage[ManagementAddressCatalogEntry]
     ports: IntegerCatalogPage[PortCatalogEntry]
+
+
+@dataclass(frozen=True, slots=True)
+class DeviceInventoryDetail(DeviceCatalogDetail):
+    controller_name: str | None
+    fit_aps: IntegerCatalogPage[DeviceInventoryEntry]
+    fit_ap_summary: dict[str, int]
 
 
 @dataclass(frozen=True, slots=True)
@@ -140,6 +153,21 @@ def _device(row: tuple[object, ...]) -> DeviceCatalogEntry:
         org_id=None if row[3] is None else require_id(row[3]),
         retired=bool(row[4]),
     )
+
+
+def _inventory_device(row: tuple[object, ...]) -> DeviceInventoryEntry:
+    device = _device(row)
+    return DeviceInventoryEntry(
+        device.device_id, device.name, device.kind, device.org_id, device.retired,
+        None if row[5] is None else str(row[5]), None if row[6] is None else str(row[6]),
+    )
+
+
+_INVENTORY_DEVICE_COLUMNS = (
+    "d.device_id, d.name, d.kind, d.org_id, d.retired, "
+    "(SELECT address FROM management_addresses WHERE device_id=d.device_id AND role='PRIMARY' ORDER BY address_id LIMIT 1), "
+    "(SELECT address FROM management_addresses WHERE device_id=d.device_id AND role='BACKUP' ORDER BY address_id LIMIT 1)"
+)
 
 
 def _organization(row: tuple[object, ...]) -> OrganizationCatalogEntry:
@@ -256,17 +284,80 @@ class IntegerCatalog:
                 rows = cursor.fetchall()
         return _page(rows, limit, _device)
 
+    def list_inventory_devices(
+        self, *, search: str | None = None, organization_id: int | None = None,
+        unassigned: bool = False, kind: str | None = None, after_id: int | None = None, limit: int = 100,
+    ) -> IntegerCatalogPage[DeviceInventoryEntry]:
+        """Mature inventory page: filter before paging, never fetch all device details."""
+        after_id, limit = _cursor(after_id), _limit(limit)
+        if type(unassigned) is not bool or (organization_id is not None and unassigned):
+            raise ValueError("invalid organization filter")
+        if kind is not None and kind not in {"switch", "ac", "fit_ap", "mr", "other"}:
+            raise ValueError("invalid device kind")
+        if search is not None and (
+            not isinstance(search, str) or search != search.strip()
+            or not 1 <= len(search) <= 100 or any(ord(c) < 32 for c in search)
+        ):
+            raise ValueError("invalid inventory search")
+        criteria = ["d.device_id > ?"]
+        params = [after_id or 0]
+        cte = ""
+        if organization_id is not None:
+            # UNION (not UNION ALL) also bounds a corrupt organization's cycle.
+            cte = ("WITH RECURSIVE subtree(org_id) AS (SELECT org_id FROM organizations WHERE org_id = ? "
+                   "UNION SELECT o.org_id FROM organizations o JOIN subtree s ON o.parent_org_id=s.org_id) ")
+            params.insert(0, require_id(organization_id))
+            criteria.append("d.org_id IN (SELECT org_id FROM subtree)")
+        elif unassigned:
+            criteria.append("d.org_id IS NULL")
+        if kind is not None:
+            criteria.append("d.kind = ?")
+            params.append(kind)
+        if search is not None:
+            criteria.append(
+                "(instr(lower(d.name), lower(?)) > 0 OR EXISTS (SELECT 1 FROM management_addresses m "
+                "WHERE m.device_id=d.device_id AND instr(lower(m.address), lower(?)) > 0))"
+            )
+            params.extend((search, search))
+        params.append(limit + 1)
+
+        with closing(self.site._open("static")) as connection:
+            connection.execute("PRAGMA query_only = ON").close()
+            with closing(connection.execute(
+                cte + "SELECT " + _INVENTORY_DEVICE_COLUMNS + " FROM devices d WHERE "
+                + " AND ".join(criteria) + " ORDER BY d.device_id LIMIT ?",
+                params,
+            )) as cursor:
+                rows = cursor.fetchall()
+        return _page(rows, limit, _inventory_device)
+
     def get_device(
         self,
         device_id: int,
         *,
         after_address_id: int | None = None,
         after_port_id: int | None = None,
+        after_fit_ap_id: int | None = None,
+        fit_ap_org_id: int | None = None,
+        fit_ap_unassigned: bool = False,
+        fit_ap_search: str | None = None,
+        inventory: bool = False,
         limit: int = 100,
     ) -> DeviceCatalogDetail | None:
         """Read a single local device and bounded child pages from one Static snapshot."""
         device_id = require_id(device_id)
         after_address_id, after_port_id = _cursor(after_address_id), _cursor(after_port_id)
+        after_fit_ap_id = _cursor(after_fit_ap_id)
+        fit_ap_org_id = _cursor(fit_ap_org_id)
+        if type(fit_ap_unassigned) is not bool or (fit_ap_unassigned and fit_ap_org_id is not None):
+            raise ValueError("invalid FIT-AP organization scope")
+        if fit_ap_search is not None and (
+            not isinstance(fit_ap_search, str) or fit_ap_search != fit_ap_search.strip()
+            or not 1 <= len(fit_ap_search) <= 100 or any(ord(c) < 32 for c in fit_ap_search)
+        ):
+            raise ValueError("invalid FIT-AP search")
+        if not inventory and (after_fit_ap_id is not None or fit_ap_org_id is not None or fit_ap_unassigned or fit_ap_search is not None):
+            raise ValueError("FIT-AP filters require inventory detail")
         limit = _limit(limit)
         with closing(self.site._open("static")) as connection, connection:
             connection.execute("PRAGMA query_only = ON").close()
@@ -288,7 +379,46 @@ class IntegerCatalog:
                 connection, table="ports", key="port_id", columns="port_id, name",
                 device_id=device_id, after_id=after_port_id, limit=limit,
             )
-        return DeviceCatalogDetail(
+            if inventory:
+                with closing(connection.execute(
+                    "SELECT name FROM devices WHERE device_id=?", (row[5],),
+                )) as cursor:
+                    controller = cursor.fetchone()
+                # Exact organization identity, not a name or inferred AC group.
+                # Compute counts before paging from the same Static snapshot.
+                criteria = ["r.ac_id=?", "d.kind='fit_ap'"]
+                params = [device_id]
+                if fit_ap_org_id is not None:
+                    criteria.append("d.org_id=?")
+                    params.append(fit_ap_org_id)
+                elif fit_ap_unassigned:
+                    criteria.append("d.org_id IS NULL")
+                if fit_ap_search is not None:
+                    criteria.append(
+                        "(instr(lower(d.name), lower(?)) > 0 OR EXISTS (SELECT 1 FROM management_addresses m "
+                        "WHERE m.device_id=d.device_id AND instr(lower(m.address), lower(?)) > 0))"
+                    )
+                    params.extend((fit_ap_search, fit_ap_search))
+                clause = " FROM fit_ap_ac r JOIN devices d ON d.device_id=r.fit_ap_id WHERE " + " AND ".join(criteria)
+                with closing(connection.execute(
+                    "SELECT " + _INVENTORY_DEVICE_COLUMNS + clause
+                    + " AND d.device_id>? ORDER BY d.device_id LIMIT ?",
+                    (*params, after_fit_ap_id or 0, limit + 1),
+                )) as cursor:
+                    fit_aps = cursor.fetchall()
+                if row[2] == "ac":
+                    with closing(connection.execute(
+                        "SELECT COUNT(*), COUNT(CASE WHEN d.retired=1 THEN 1 END), "
+                        "COUNT(CASE WHEN d.org_id IS NULL THEN 1 END), "
+                        "COUNT(CASE WHEN NOT EXISTS (SELECT 1 FROM fit_ap_segments s "
+                        "WHERE s.fit_ap_id=d.device_id) THEN 1 END)" + clause,
+                        params,
+                    )) as cursor:
+                        total, retired, unassigned, unplanned = cursor.fetchone()
+                else:
+                    total = retired = unassigned = unplanned = 0
+                fit_ap_summary = {"total": total, "retired": retired, "unassigned": unassigned, "segment_unrecorded": unplanned}
+        detail = DeviceCatalogDetail(
             device=_device(row),
             controller_id=None if row[5] is None else require_id(row[5]),
             addresses=_page(addresses, limit, lambda a: ManagementAddressCatalogEntry(
@@ -296,6 +426,12 @@ class IntegerCatalog:
             )),
             ports=_page(ports, limit, lambda p: PortCatalogEntry(require_id(p[0]), str(p[1]))),
         )
+        if inventory:
+            return DeviceInventoryDetail(
+                detail.device, detail.controller_id, detail.addresses, detail.ports,
+                None if controller is None else str(controller[0]), _page(fit_aps, limit, _inventory_device), fit_ap_summary,
+            )
+        return detail
 
     def get_organization(
         self,

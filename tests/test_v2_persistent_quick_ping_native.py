@@ -275,3 +275,17 @@ def test_shutdown_exit_one_is_not_natural_fping_loss(monkeypatch, registry):
     monkeypatch.setattr(native.shutdown_manager, "is_shutting_down", lambda: True)
     assert adapter.finish() == -1
     assert not registry and child.stdout.closed and budget.snapshot().active == 0
+
+
+def test_stop_drains_already_received_native_pipe_and_releases_budget(registry):
+    lines = (b'first\n', b'accepted before stop\r\n', b'last buffered\n')
+    child = _Child(b''.join(lines))
+    budget = ProcessBudget(limit=1)
+    adapter = native._FiniteNativeChild(child, ExitStack(), monotonic() + 2, budget.reserve())
+    records = iter(adapter.records())
+    assert next(records)[0] == lines[0]
+    adapter.request_stop()
+    assert child.stopped
+    assert tuple(record[0] for record in records) == lines[1:]
+    assert adapter.finish() == -1
+    assert not registry and child.stdout.closed and budget.snapshot().active == 0

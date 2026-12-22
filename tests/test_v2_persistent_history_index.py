@@ -144,8 +144,10 @@ def test_metadata_operator_grant_and_native_read_route(monkeypatch, tmp_path, re
     params = dict(site_id="12", requested_launch_id=_LAUNCH, kind="HEARTBEAT", device_id="1",
                   address_id="2", role="PRIMARY", received_from="2026-12-22T08:00:00+08:00",
                   received_before=_END, limit=2)
+    discovery = {"site_id": "12", "requested_launch_id": _LAUNCH}
     assert host.bind_product_history_index(f.selection, f.receipt, _LAUNCH) is None
     with client_for(None) as client:
+        assert client.get(_PATH + "/scope", params=discovery, headers=_HEADERS).json() == {}
         assert client.get(_PATH, params=params, headers=_HEADERS).status_code == 403
     for wrong in ({"history_file_id": f.selection.location.file_id}, {"audience_launch_id": "e"*32},
                   {"received_before": "2027-01-30T00:00:00.000Z"}, {"device_id": "1"}, {"raw_path": str(tmp_path)}):
@@ -165,7 +167,16 @@ def test_metadata_operator_grant_and_native_read_route(monkeypatch, tmp_path, re
 
     monkeypatch.setattr(app, "read_history_index", pinned)
     before = history.read_bytes()
+    with client_for(reader, active=lambda: False) as client:
+        assert client.get(_PATH + "/scope", params=discovery, headers=_HEADERS).status_code == 503
     with client_for(reader) as client:
+        assert client.get(_PATH + "/scope", params=discovery).status_code == 401
+        assert client.get(_PATH + "/scope", params=discovery | {"site_id": "13"}, headers=_HEADERS).status_code == 409
+        assert client.get(_PATH + "/scope", params=discovery | {"device_id": "1"}, headers=_HEADERS).status_code == 400
+        scope = client.get(_PATH + "/scope", params=discovery, headers=_HEADERS)
+        assert scope.status_code == 200 and scope.headers["cache-control"] == "no-store"
+        assert scope.json() == {"site_id": 12, "launch_id": _LAUNCH, "kind": "HEARTBEAT", "device_id": 1,
+                                "address_id": 2, "role": "PRIMARY", "received_from": _START, "received_before": _END}
         assert client.get(_PATH, params=params).status_code == 401
         assert client.get(_PATH, params={**params, "site_id": "13"}, headers=_HEADERS).status_code == 409
         for override in ({"kind": "QUICK_PING"}, {"device_id": "2"}, {"address_id": "3"}, {"role": "BACKUP"},
@@ -186,9 +197,11 @@ def test_metadata_operator_grant_and_native_read_route(monkeypatch, tmp_path, re
         assert [item["sequence"] for item in tail["items"]] == [3, 2] and not tail["has_more"]
         assert client.get(_PATH, params=params | query_params | {"after_collection_id": "99"}, headers=_HEADERS).status_code == 400
         stage({**record, "device_id": 2})
+        assert client.get(_PATH + "/scope", params=discovery, headers=_HEADERS).json() == {}
         assert client.get(_PATH, params=params, headers=_HEADERS).status_code == 403
         stage(record)
         grant.unlink()
+        assert client.get(_PATH + "/scope", params=discovery, headers=_HEADERS).json() == {}
         assert client.get(_PATH, params=params, headers=_HEADERS).status_code == 403
     assert history.read_bytes() == before
     assert not f.invoked
@@ -205,3 +218,30 @@ def test_compact_sqlite_integer_time_key_matches_exact_python_absolute_millis(st
         actual = db.execute(f"WITH sample(received_at) AS (VALUES (?)) SELECT {_HISTORY_RECEIVED_MS} FROM sample",
                             (stamp,)).fetchone()
     assert actual == (history_epoch_millis(stamp),)
+
+
+@pytest.mark.parametrize(("value", "utc", "epoch"), [
+    ("1970-01-01T08:00:00.001+08:00", "1970-01-01T00:00:00.001Z", 1),
+    ("1969-12-31T18:59:59.999-05:00", "1969-12-31T23:59:59.999Z", -1),
+    ("1970-01-01T00:00:00.1Z", "1970-01-01T00:00:00.100Z", 100),
+    ("1970-01-01T00:00:00.01+00:00", "1970-01-01T00:00:00.010Z", 10),
+    ("1970-01-01T00:00:00Z", "1970-01-01T00:00:00.000Z", 0),
+])
+def test_exact_history_timestamp_parts_preserve_offsets_and_signed_epoch(value, utc, epoch):
+    from netconsole.core.v2_history_index_scope import _history_timestamp_parts, history_utc_millis
+
+    assert _history_timestamp_parts(value) == (epoch, utc)
+    assert history_epoch_millis(value) == epoch
+    assert history_utc_millis(value) == utc
+
+
+@pytest.mark.parametrize("value", [
+    "1970-01-01T00:00:00-00:00", "1970-01-01T00:00:00", "1970-01-01T00:00:00.0001Z",
+    "1970-01-01T00:00:60Z", "0001-01-01T00:00:00+01:00", "9999-12-31T23:59:59-01:00",
+])
+def test_history_timestamp_parts_refuse_ambiguous_or_invalid_time(value):
+    from netconsole.core.v2_history_index_scope import _history_timestamp_parts, history_utc_millis
+
+    for derive in (_history_timestamp_parts, history_epoch_millis, history_utc_millis):
+        with pytest.raises(ValueError):
+            derive(value)

@@ -9,9 +9,12 @@ export const TRACKSIDE_AP_COLUMNS = [
 export type TracksideApColumn = typeof TRACKSIDE_AP_COLUMNS[number][0]
 
 export interface TracksideApBusinessScope { siteId: IntegerWireId; launchId: string }
+export interface TracksideApFilters { apName?: string; station?: string; stationId?: IntegerWireId }
 export interface TracksideApBusinessRow {
   fit_ap_id: IntegerWireId
   ac_id: IntegerWireId | null
+  switch_device_id?: IntegerWireId | null
+  switch_address_id?: IntegerWireId | null
   planning_state: 'segment_recorded' | 'not_recorded'
   association_state: 'reported_ip_match' | 'ambiguous' | 'not_observed' | 'unavailable'
   ap_optical_state: 'observed' | 'rx_unavailable' | 'ambiguous' | 'not_observed' | 'unavailable'
@@ -39,19 +42,47 @@ export interface TracksideApBusinessPage {
   verified_zero_switch_observations: number | null
 }
 
+export interface TracksideApInventorySummary {
+  site_id: IntegerWireId
+  launch_id: string
+  inventory_count: number
+  planned_count: number
+  assigned_station_count: number
+  linked_ac_count: number
+}
+
 const PAGE_LIMIT = 40
 export function tracksideApId(value: unknown): string {
   if (typeof value === 'number' && Number.isSafeInteger(value) && value > 0) return String(value)
   if (typeof value === 'string' && /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n) return value
   throw new Error('轨旁 AP 整数身份无效')
 }
-export function tracksideApPath(scope: TracksideApBusinessScope, after?: IntegerWireId): string {
+function tracksideFilterParams(scope: TracksideApBusinessScope, filters: TracksideApFilters): URLSearchParams {
   if (!/^[a-f0-9]{32}$/.test(scope.launchId)) throw new Error('轨旁 AP 启动范围无效')
-  const params = new URLSearchParams({
-    site_id: tracksideApId(scope.siteId), requested_launch_id: scope.launchId, limit: String(PAGE_LIMIT),
-  })
+  const params = new URLSearchParams({ site_id: tracksideApId(scope.siteId), requested_launch_id: scope.launchId })
+  if (filters.apName) params.set('ap_name', filters.apName)
+  if (filters.station && filters.stationId !== undefined) throw new Error('站点名称与身份不能同时筛选')
+  if (filters.station) params.set('station', filters.station)
+  if (filters.stationId !== undefined) params.set('station_id', tracksideApId(filters.stationId))
+  return params
+}
+export function tracksideApPath(scope: TracksideApBusinessScope, after?: IntegerWireId, filters: TracksideApFilters = {}): string {
+  const params = tracksideFilterParams(scope, filters)
+  params.set('limit', String(PAGE_LIMIT))
   if (after !== undefined) params.set('after_id', tracksideApId(after))
   return `/api/v2/integer/catalog/trackside-ap?${params}`
+}
+export function tracksideApSummaryPath(scope: TracksideApBusinessScope, filters: TracksideApFilters = {}): string {
+  return `/api/v2/integer/catalog/trackside-ap/summary?${tracksideFilterParams(scope, filters)}`
+}
+export function assertTracksideApSummary(scope: TracksideApBusinessScope, summary: TracksideApInventorySummary): void {
+  const total = summary?.inventory_count
+  if (!summary || tracksideApId(summary.site_id) !== tracksideApId(scope.siteId) || summary.launch_id !== scope.launchId
+    || !Number.isSafeInteger(total) || total < 0
+    || ![summary.planned_count, summary.assigned_station_count, summary.linked_ac_count]
+      .every((count) => Number.isSafeInteger(count) && count >= 0 && count <= total)) {
+    throw new Error('轨旁 AP 资源统计范围或数量无效')
+  }
 }
 
 const timestamp = (value: unknown): boolean => value === null || (
@@ -76,6 +107,12 @@ export function assertTracksideApPage(
     if (!row) throw new Error('轨旁 AP 记录无效')
     const current = BigInt(tracksideApId(row.fit_ap_id))
     if (row.ac_id !== null) tracksideApId(row.ac_id)
+    if (row.switch_device_id != null) tracksideApId(row.switch_device_id)
+    if (row.switch_address_id != null) tracksideApId(row.switch_address_id)
+    if ((row.switch_address_id != null && row.switch_device_id == null)
+      || (row.switch_device_id != null && row.association_state !== 'reported_ip_match')) {
+      throw new Error('轨旁 AP 交换机关联身份无效')
+    }
     if (
       current <= last || typeof row.ap_name !== 'string' || !row.ap_name
       || !['segment_recorded', 'not_recorded'].includes(row.planning_state)
@@ -113,4 +150,21 @@ export function tracksideApDisplayValue(row: TracksideApBusinessRow, key: Tracks
   // presentation of the same timestamp, not a current collection claim.
   const instant = new Date(Number(BigInt(value) / 1000000n))
   return Number.isNaN(instant.getTime()) ? String(value) : `${instant.toLocaleString()} · ${value} ns`
+}
+
+// Copy the exact visible page, not a station-wide export. Neutralize spreadsheet
+// formula prefixes in device-supplied text and keep verified numeric powers numeric.
+function spreadsheetText(value: string): string {
+  const plain = value.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ')
+  return /^\s*[=+\-@"]/u.test(plain) ? `'${plain}` : plain
+}
+export function tracksideApPageTsv(rows: TracksideApBusinessRow[]): string {
+  return [
+    TRACKSIDE_AP_COLUMNS.map(([, label]) => label).join('\t'),
+    ...rows.map((row) => TRACKSIDE_AP_COLUMNS.map(([key]) => {
+      const value = row[key]
+      if (typeof value === 'number' && Number.isFinite(value)) return String(value)
+      return spreadsheetText(tracksideApDisplayValue(row, key))
+    }).join('\t')),
+  ].join('\r\n')
 }

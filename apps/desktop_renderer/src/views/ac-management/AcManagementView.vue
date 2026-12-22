@@ -18,7 +18,14 @@ import {
 } from '../../api/acWebParity'
 import type { AcFitApResourceExportScope } from '../../api/acWebParity'
 import { isFeatureEnabled } from '../../features'
-import { downloadBackendResource, getPlatformAdapter, getRuntimeConfig } from '../../platform/runtime'
+import { downloadBackendResource, getPlatformAdapter, getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
+import { activeSiteContext, siteContextMode, siteContextState } from '../../stores/siteContext'
+import { getFitApOpticalPage } from '../../api/v2FitApOptical'
+import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
+import { listIntegerInventory, getIntegerInventoryDetail } from '../../api/v2DeviceInventory'
+import type { InventoryDevice, InventoryDetail, InventoryPage } from '../../api/v2DeviceInventory'
+import { validIntegerId, listIntegerCatalogOrganizations } from '../../api/v2IntegerCatalog'
+import type { IntegerCatalogDevice, IntegerCatalogOrganization, IntegerWireId } from '../../api/v2IntegerCatalog'
 import { useAcManagementStore } from '../../stores/acManagement'
 import { useConfirm } from '../../components/feedback/useConfirm'
 import { useTaskStore } from '../../stores/tasks'
@@ -156,6 +163,348 @@ const columns: NcTableColumn<AcAp>[] = [
   acColumn('actions', '操作', 'actions', { cellKind: 'actions', actionLabels: ['详情'] }),
 ]
 
+
+// Native resources use the same mature AC workspace, navigation and detail
+// window. An unavailable V2 runtime never opens the legacy polling path.
+const nativeSeen = ref(Boolean(getRuntimeConfig().integerPersistentReadOnly) || siteContextMode.value === 'v2-product')
+const nativeMode = computed(() => nativeSeen.value || siteContextMode.value === 'v2-product')
+const nativeRevision = ref(0)
+const nativeReady = ref(true)
+const nativeScope = computed(() => {
+  nativeRevision.value
+  const binding = getRuntimeConfig().integerPersistentReadOnly
+  const context = activeSiteContext.value
+  return nativeMode.value && nativeReady.value && siteContextState.value === 'ready' && binding
+    && context?.siteId === binding.siteId && context.revision === binding.launchId ? binding : undefined
+})
+const nativeKey = computed(() => nativeScope.value ? `${nativeScope.value.siteId}:${nativeScope.value.launchId}:${nativeRevision.value}` : '')
+const nativeControllers = ref<InventoryPage>()
+const nativeController = ref<InventoryDevice>()
+const nativeControllerDetail = ref<InventoryDetail>()
+const nativeApDetail = ref<InventoryDetail>()
+const nativeOpticalPage = ref<FitApOpticalPage>()
+const nativeOpticalAddress = ref<IntegerWireId>()
+const nativeOpticalBusy = ref(false)
+const nativeOpticalError = ref('')
+let nativeOpticalRequest: AbortController | undefined
+const nativeApVisible = ref(false)
+const nativeAcVisible = ref(false)
+const nativeControllerQuery = ref('')
+const nativeControllerApplied = ref('')
+const nativeApQuery = ref('')
+const nativeApSearchApplied = ref('')
+const nativeApOrg = ref('')
+const nativeApOrgApplied = ref('')
+const nativeOrgChoices = ref<{ label: string; value: string }[]>([])
+const nativeOrgIncomplete = ref(false)
+let nativeOrgRequest: AbortController | undefined
+const nativeAcCursors = ref<(IntegerWireId | undefined)[]>([undefined])
+const nativeApCursors = ref<(IntegerWireId | undefined)[]>([undefined])
+const nativeAcBusy = ref(false)
+const nativeApBusy = ref(false)
+const nativeDetailBusy = ref(false)
+const nativeAcError = ref('')
+const nativeApError = ref('')
+const nativeDetailError = ref('')
+let nativeAcRequest: AbortController | undefined
+let nativeApRequest: AbortController | undefined
+let nativeDetailRequest: AbortController | undefined
+let removeNativeStatus: (() => void) | undefined
+let legacyPolling = false
+let viewMounted = false
+const nativeApRows = computed(() => nativeControllerDetail.value?.fit_aps.items || [])
+const nativeFitApSummary = computed(() => nativeControllerDetail.value?.fit_ap_summary)
+const nativeRowKey = (row: IntegerCatalogDevice) => String(row.device_id)
+const nativeApColumns: NcTableColumn<InventoryDevice>[] = [
+  acColumn('name', 'AP 名称', 'name', { fixed: 'left' }),
+  acColumn('primary_address', '主管理 IP（首条）', 'ip', { displayValue: row => nativeAddressText(row.primary_address) }),
+  acColumn('backup_address', '备用 IP（首条）', 'ip', { displayValue: row => nativeAddressText(row.backup_address) }),
+  acColumn('organization', '组织', 'name', { displayValue: row => nativeOrganizationLabel(row) }),
+  acColumn('resource', '资源状态', 'status', { displayValue: row => row.retired ? '已退役' : '已登记' }),
+  acColumn('status', '在线状态', 'status', { displayValue: () => '未知' }),
+  acColumn('actions', '操作', 'actions', { actionLabels: ['详情'] }),
+]
+function nativeAddressText(value: string | null): string {
+  return value == null ? '未登记' : value
+}
+function nativeOrganizationLabel(row: InventoryDevice): string {
+  const orgId = row.org_id
+  if (orgId === null) return '未归属组织'
+  const exact = nativeId(orgId)
+  return nativeOrgChoices.value.find(org => org.value === exact)?.label || '组织资料未加载'
+}
+function nativeSpreadsheetText(value: string): string {
+  const text = value.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ')
+  return /^\s*[=+\-@"]/u.test(text) ? `'${text}` : text
+}
+async function copyNativeApPage(): Promise<void> {
+  const detail = nativeControllerDetail.value
+  const controller = nativeController.value
+  const scope = nativeScope.value
+  if (!scope || !detail || !controller || nativeApBusy.value || !detail.fit_aps.items.length
+    || String(detail.site_id) !== scope.siteId || detail.launch_id !== scope.launchId
+    || nativeId(detail.device.device_id) !== nativeId(controller.device_id)) return
+  const headers = ['AC 名称', 'AP 名称', '主管理 IP（首条）', '备用 IP（首条）', '组织', '资源状态', '在线状态']
+  const rows = detail.fit_aps.items.map(row => [
+    detail.device.name, row.name, nativeAddressText(row.primary_address), nativeAddressText(row.backup_address),
+    nativeOrganizationLabel(row), row.retired ? '已退役' : '已登记', '未知',
+  ])
+  try {
+    const text = [headers, ...rows].map(cells => cells.map(nativeSpreadsheetText).join('\t')).join('\r\n')
+    const result = await getPlatformAdapter().writeClipboardText(text)
+    if (!result.success) { ElMessage.error(result.error || '复制失败'); return }
+    ElMessage.success('已复制本页 FIT-AP 资源')
+  } catch { ElMessage.error('本页资源复制失败') }
+}
+function nativeId(value: IntegerWireId): string {
+  const id = String(value)
+  if ((typeof value === 'number' && !Number.isSafeInteger(value)) || !validIntegerId(id)) throw new Error('资源身份无效')
+  return id
+}
+function nativePageValid(page: { items: IntegerCatalogDevice[]; has_more: boolean; next_cursor: IntegerWireId | null }, kind: string, after?: IntegerWireId): boolean {
+  let previous = BigInt(after === undefined ? '0' : nativeId(after))
+  if (!Array.isArray(page.items) || page.items.length > 100) return false
+  for (const row of page.items) {
+    if (!row || row.kind !== kind || typeof row.name !== 'string' || !row.name || typeof row.retired !== 'boolean') return false
+    const id = BigInt(nativeId(row.device_id))
+    if (id <= previous) return false
+    previous = id
+  }
+  return typeof page.has_more === 'boolean' && (page.has_more
+    ? page.items.length > 0 && page.next_cursor !== null && nativeId(page.next_cursor) === String(previous)
+    : page.next_cursor === null)
+}
+
+function resetNativeOrgChoices(): void {
+  nativeOrgRequest?.abort()
+  nativeOrgRequest = undefined
+  nativeOrgChoices.value = []
+  nativeOrgIncomplete.value = false
+}
+async function loadNativeOrgChoices(): Promise<void> {
+  const scope = nativeScope.value
+  if (!scope) return
+  resetNativeOrgChoices()
+  const request = nativeOrgRequest = new AbortController()
+  const key = nativeKey.value
+  const organizations: IntegerCatalogOrganization[] = []
+  let after: IntegerWireId | undefined
+  try {
+    for (let pageNumber = 0; pageNumber < 10; pageNumber++) {
+      const page = await listIntegerCatalogOrganizations(scope.siteId, { afterId: after, signal: request.signal })
+      if (request !== nativeOrgRequest || request.signal.aborted || key !== nativeKey.value) return
+      if (String(page.site_id) !== scope.siteId || page.launch_id !== scope.launchId || !Array.isArray(page.items)
+        || page.items.length > 100) throw new Error('组织范围无效')
+      let previous = BigInt(after === undefined ? '0' : nativeId(after))
+      for (const org of page.items) {
+        const id = BigInt(nativeId(org.org_id))
+        if (id <= previous || !org.name) throw new Error('组织分页无效')
+        previous = id
+        organizations.push(org)
+      }
+      if (!page.has_more) { if (page.next_cursor !== null) throw new Error('组织游标无效'); break }
+      if (page.next_cursor === null || !page.items.length || nativeId(page.next_cursor) !== String(previous)) throw new Error('组织游标无效')
+      after = page.next_cursor
+      if (pageNumber === 9) nativeOrgIncomplete.value = true
+    }
+    const names = new Map(organizations.map(org => [nativeId(org.org_id), org.name]))
+    const kinds: Record<string, string> = { station: '车站', depot: '车辆段', parking_yard: '停车场', line: '线路', group: '分组' }
+    const choices = organizations.map(org => ({
+      value: nativeId(org.org_id),
+      label: `${org.name} · ${kinds[org.kind] || '组织'}${org.parent_org_id === null ? '' : ' / ' + (names.get(nativeId(org.parent_org_id)) || '上级未加载')}`,
+    }))
+    const occurrence = new Map<string, number>()
+    const counts = new Map<string, number>()
+    choices.forEach(choice => counts.set(choice.label, (counts.get(choice.label) || 0) + 1))
+    nativeOrgChoices.value = choices.map(choice => {
+      if ((counts.get(choice.label) || 0) <= 1) return choice
+      const position = (occurrence.get(choice.label) || 0) + 1
+      occurrence.set(choice.label, position)
+      return { ...choice, label: `${choice.label}（同名条目 ${position}）` }
+    })
+  } catch {
+    if (request === nativeOrgRequest && !request.signal.aborted && key === nativeKey.value) nativeOrgIncomplete.value = true
+  } finally { if (request === nativeOrgRequest) nativeOrgRequest = undefined }
+}
+function queryNativeAps(): void {
+  if (!nativeController.value || (nativeApOrg.value && nativeApOrg.value !== '__unassigned__'
+    && !nativeOrgChoices.value.some(org => org.value === nativeApOrg.value))) return
+  nativeApSearchApplied.value = nativeApQuery.value.trim()
+  nativeApOrgApplied.value = nativeApOrg.value
+  void loadNativeAp(nativeController.value)
+}
+
+function resetNativeOptical(): void {
+  nativeOpticalRequest?.abort()
+  nativeOpticalRequest = undefined
+  nativeOpticalPage.value = undefined
+  nativeOpticalAddress.value = undefined
+  nativeOpticalBusy.value = false
+  nativeOpticalError.value = ''
+}
+async function readNativeOptical(addressId: IntegerWireId, after?: string): Promise<void> {
+  const scope = nativeScope.value
+  const controller = nativeController.value
+  const detail = nativeApDetail.value
+  if (!scope || !controller || controller.retired || !detail || detail.device.retired || !nativeApVisible.value
+    || !detail.addresses.items.some(address => nativeId(address.address_id) === nativeId(addressId))) return
+  resetNativeOptical()
+  nativeOpticalAddress.value = addressId
+  nativeOpticalBusy.value = true
+  const request = nativeOpticalRequest = new AbortController()
+  const key = nativeKey.value
+  try {
+    const result = await getFitApOpticalPage({
+      ...scope, fitApId: detail.device.device_id, addressId,
+    }, { after, signal: request.signal })
+    if (request !== nativeOpticalRequest || request.signal.aborted || key !== nativeKey.value) return
+    if (String(result.site_id) !== scope.siteId || result.launch_id !== scope.launchId
+      || nativeId(result.fit_ap_id) !== nativeId(detail.device.device_id) || nativeId(result.address_id) !== nativeId(addressId)
+      || result.items.some(item => nativeId(item.ac_id) !== nativeId(controller.device_id))) throw new Error('当前光衰 AP/AC 关联范围无效')
+    nativeOpticalPage.value = result
+  } catch {
+    if (request === nativeOpticalRequest && !request.signal.aborted && key === nativeKey.value) nativeOpticalError.value = '当前光衰无法读取；不代表光衰正常或设备离线。'
+  } finally { if (request === nativeOpticalRequest) { nativeOpticalRequest = undefined; nativeOpticalBusy.value = false } }
+}
+function nativeObservationTime(value: string): string {
+  if (!validIntegerId(value)) return '未知'
+  const stamp = new Date(Number(BigInt(value) / 1000000n))
+  return Number.isNaN(stamp.getTime()) ? '未知' : stamp.toLocaleString()
+}
+function nativePower(value: number | null): string {
+  return typeof value === 'number' && Number.isFinite(value) ? String(value) : '未知'
+}
+const nativeOpticalColumns: NcTableColumn<FitApOpticalPage['items'][number]>[] = [
+  acColumn('interface', '接口', 'port'),
+  acColumn('rx_dbm', '接收 (dBm)', 'number', { displayValue: row => nativePower(row.rx_dbm) }),
+  acColumn('tx_dbm', '发送 (dBm)', 'number', { displayValue: row => nativePower(row.tx_dbm) }),
+  acColumn('observed_at_ns', '观测时间', 'datetime', { displayValue: row => nativeObservationTime(row.observed_at_ns) }),
+]
+const nativeOpticalRowKey = (row: FitApOpticalPage['items'][number]) => row.interface
+function resetNativeApDetail(): void {
+  resetNativeOptical()
+  nativeDetailRequest?.abort()
+  nativeDetailRequest = undefined
+  nativeApDetail.value = undefined
+  nativeApVisible.value = false
+  nativeDetailBusy.value = false
+  nativeDetailError.value = ''
+}
+function resetNativeAp(): void {
+  nativeApRequest?.abort()
+  nativeApRequest = undefined
+  nativeController.value = undefined
+  nativeControllerDetail.value = undefined
+  nativeAcVisible.value = false
+  nativeApCursors.value = [undefined]
+  nativeApQuery.value = nativeApSearchApplied.value = nativeApOrg.value = nativeApOrgApplied.value = ''
+  nativeApBusy.value = false
+  nativeApError.value = ''
+  resetNativeApDetail()
+}
+function invalidateNativeAc(): void {
+  nativeAcRequest?.abort()
+  nativeAcRequest = undefined
+  nativeControllers.value = undefined
+  nativeAcBusy.value = false
+  nativeAcError.value = ''
+  nativeAcCursors.value = [undefined]
+  resetNativeAp()
+}
+async function loadNativeControllers(cursors: (IntegerWireId | undefined)[] = [undefined]): Promise<void> {
+  const scope = nativeScope.value
+  if (!scope) return
+  invalidateNativeAc()
+  const request = nativeAcRequest = new AbortController()
+  const key = nativeKey.value
+  nativeAcBusy.value = true
+  const after = cursors[cursors.length - 1]
+  try {
+    const result = await listIntegerInventory(scope.siteId, { search: nativeControllerApplied.value, organization: '', kind: 'ac' }, { limit: 100, afterId: after, signal: request.signal })
+    if (request.signal.aborted || request !== nativeAcRequest || key !== nativeKey.value) return
+    if (String(result.site_id) !== scope.siteId || result.launch_id !== scope.launchId || !nativePageValid(result, 'ac', after)) throw new Error('控制器范围无效')
+    nativeControllers.value = result
+    nativeAcCursors.value = cursors
+  } catch {
+    if (request === nativeAcRequest && !request.signal.aborted && key === nativeKey.value) nativeAcError.value = '控制器资源暂不可读取，请刷新。'
+  } finally { if (request === nativeAcRequest) { nativeAcRequest = undefined; nativeAcBusy.value = false } }
+}
+function queryNativeControllers(): void {
+  nativeControllerApplied.value = nativeControllerQuery.value.trim()
+  void loadNativeControllers()
+}
+async function loadNativeAp(row: InventoryDevice, cursors: (IntegerWireId | undefined)[] = [undefined]): Promise<void> {
+  const scope = nativeScope.value
+  if (!scope || !nativeControllers.value?.items.some(ac => ac.device_id === row.device_id)) return
+  nativeApRequest?.abort()
+  resetNativeApDetail()
+  nativeController.value = row
+  nativeControllerDetail.value = undefined
+  nativeApError.value = ''
+  nativeApBusy.value = true
+  const request = nativeApRequest = new AbortController()
+  const key = nativeKey.value
+  const after = cursors[cursors.length - 1]
+  try {
+    const result = await getIntegerInventoryDetail(scope.siteId, nativeId(row.device_id), { afterFitApId: after, fitApOrganization: nativeApOrgApplied.value, fitApSearch: nativeApSearchApplied.value, signal: request.signal })
+    if (request.signal.aborted || request !== nativeApRequest || key !== nativeKey.value) return
+    if (String(result.site_id) !== scope.siteId || result.launch_id !== scope.launchId
+      || nativeId(result.device.device_id) !== nativeId(row.device_id) || result.device.kind !== 'ac'
+      || result.device.retired !== row.retired || !nativePageValid(result.fit_aps, 'fit_ap', after)) throw new Error('AP 关联范围无效')
+    const summary = result.fit_ap_summary
+    if (!summary || !Number.isSafeInteger(summary.total) || summary.total < result.fit_aps.items.length
+      || ![summary.retired, summary.unassigned, summary.segment_unrecorded].every(value => Number.isSafeInteger(value) && value >= 0 && value <= summary.total)) throw new Error('关联资源统计无效')
+    if (nativeApOrgApplied.value && result.fit_aps.items.some(item =>
+      nativeApOrgApplied.value === '__unassigned__' ? item.org_id !== null : item.org_id === null || nativeId(item.org_id) !== nativeApOrgApplied.value
+    )) throw new Error('关联资源组织范围无效')
+    nativeControllerDetail.value = result
+    nativeApCursors.value = cursors
+  } catch {
+    if (request === nativeApRequest && !request.signal.aborted && key === nativeKey.value) nativeApError.value = '该控制器关联资源暂不可读取；未知不代表无 AP。'
+  } finally { if (request === nativeApRequest) { nativeApRequest = undefined; nativeApBusy.value = false } }
+}
+async function selectNativeAc(row: InventoryDevice): Promise<void> {
+  resetNativeAp()
+  await loadNativeAp(row)
+}
+async function openNativeAp(row: IntegerCatalogDevice): Promise<void> {
+  const scope = nativeScope.value
+  const controller = nativeController.value
+  if (!scope || !controller || !nativeControllerDetail.value?.fit_aps.items.some(item => item.device_id === row.device_id)) return
+  resetNativeApDetail()
+  nativeApVisible.value = true
+  nativeDetailBusy.value = true
+  const request = nativeDetailRequest = new AbortController()
+  const key = nativeKey.value
+  try {
+    const result = await getIntegerInventoryDetail(scope.siteId, nativeId(row.device_id), { signal: request.signal })
+    if (request.signal.aborted || request !== nativeDetailRequest || key !== nativeKey.value) return
+    if (String(result.site_id) !== scope.siteId || result.launch_id !== scope.launchId
+      || nativeId(result.device.device_id) !== nativeId(row.device_id) || result.device.kind !== 'fit_ap'
+      || result.controller_id === null || nativeId(result.controller_id) !== nativeId(controller.device_id)) throw new Error('AP 关联已变化')
+    nativeApDetail.value = result
+  } catch {
+    if (request === nativeDetailRequest && !request.signal.aborted && key === nativeKey.value) nativeDetailError.value = 'AP 资料或所属 AC 已变化，请刷新。'
+  } finally { if (request === nativeDetailRequest) { nativeDetailRequest = undefined; nativeDetailBusy.value = false } }
+}
+watch(nativeApVisible, visible => { if (!visible) resetNativeApDetail() })
+watch(nativeKey, () => {
+  if (!viewMounted || !nativeMode.value) return
+  nativeControllerQuery.value = nativeControllerApplied.value = ''
+  invalidateNativeAc()
+  resetNativeOrgChoices()
+  if (nativeScope.value) { void loadNativeControllers(); void loadNativeOrgChoices() }
+}, { flush: 'sync' })
+watch(nativeMode, native => {
+  if (!native) return
+  nativeSeen.value = true
+  if (!legacyPolling) return
+  document.removeEventListener('visibilitychange', handleVisibility)
+  store.stopPolling()
+  taskStore.releasePolling(pollingConsumer)
+  legacyPolling = false
+}, { flush: 'sync' })
+
 const snapshotColumns: NcTableColumn<AcConfigSnapshot>[] = [
   acColumn('timestamp', '采集时间', 'datetime', { displayValue: (row) => formatTime(row.timestamp) }),
   acColumn('ac_name', 'AC 名称', 'name'),
@@ -247,6 +596,7 @@ const fitApContextMenuItems = computed<NcDataTableContextMenuItem<AcAp>[]>(() =>
 ])
 
 async function openRouteApDetail(): Promise<void> {
+  if (nativeMode.value) return
   const acId = typeof route.query.ac_id === 'string' ? route.query.ac_id : ''
   const apId = typeof route.query.ap === 'string' ? route.query.ap : ''
   const group = typeof route.query.ap_group === 'string' ? route.query.ap_group : ''
@@ -284,6 +634,14 @@ function selectApGroup(acId: string, group = '', model = ''): void {
 }
 
 onMounted(() => {
+  viewMounted = true
+  removeNativeStatus = onPlatformRuntimeStatusChanged((status) => {
+    if (getRuntimeConfig().integerPersistentReadOnly || siteContextMode.value === 'v2-product') nativeSeen.value = true
+    nativeReady.value = status.state === 'ready'
+    nativeRevision.value++
+  })
+  if (nativeMode.value) { if (nativeScope.value) { void loadNativeControllers(); void loadNativeOrgChoices() } return }
+  legacyPolling = true
   document.addEventListener('visibilitychange', handleVisibility)
   store.startPolling()
   taskStore.acquirePolling(pollingConsumer)
@@ -292,6 +650,11 @@ onMounted(() => {
 })
 
 onBeforeUnmount(() => {
+  viewMounted = false
+  removeNativeStatus?.()
+  resetNativeOrgChoices()
+  invalidateNativeAc()
+  if (!legacyPolling) return
   currentLldpRequest++
   recentRequest++
   document.removeEventListener('visibilitychange', handleVisibility)
@@ -300,6 +663,7 @@ onBeforeUnmount(() => {
 })
 
 function handleVisibility(): void {
+  if (nativeMode.value) return
   if (document.hidden) {
     store.stopPolling()
     taskStore.releasePolling(pollingConsumer)
@@ -523,7 +887,7 @@ async function openDetailById(apId: string): Promise<void> {
 }
 
 watch(() => store.selected, (detail) => {
-  if (detail?.ap.id === apContextId.value) void refreshCurrentLldp(detail.ap.id)
+  if (!nativeMode.value && detail?.ap.id === apContextId.value) void refreshCurrentLldp(detail.ap.id)
 })
 
 async function refreshCurrentLldp(apId: string): Promise<void> {
@@ -730,7 +1094,98 @@ function formatBytes(value: number): string {
 </script>
 
 <template>
-  <section class="ac-management">
+
+  <section v-if="nativeMode" class="ac-management">
+    <aside class="ac-resource-navigation" aria-label="控制器">
+      <el-input v-model="nativeControllerQuery" maxlength="100" clearable placeholder="搜索控制器名称或管理 IP" :disabled="!nativeScope" @keyup.enter="queryNativeControllers" />
+      <el-button :disabled="!nativeScope || nativeAcBusy" @click="queryNativeControllers">搜索控制器</el-button>
+      <details open>
+        <summary>控制器 · 本页 {{ nativeControllers?.items.length ?? '—' }}</summary>
+        <p v-if="nativeAcBusy">正在读取控制器资料…</p>
+        <button v-for="ac in nativeControllers?.items" :key="nativeRowKey(ac)" type="button" class="ac-controller-entry"
+          :aria-pressed="nativeController?.device_id === ac.device_id" :title="[ac.primary_address, ac.backup_address].filter(Boolean).join(' / ')"
+          @click="selectNativeAc(ac)">{{ ac.name }}{{ ac.retired ? '（已退役）' : '' }}</button>
+        <p v-if="nativeControllers && !nativeControllers.items.length">此范围暂无控制器。</p>
+        <el-button :disabled="nativeAcBusy || nativeAcCursors.length <= 1" @click="loadNativeControllers(nativeAcCursors.slice(0,-1))">上一页</el-button>
+        <el-button :disabled="nativeAcBusy || nativeControllers?.next_cursor == null" @click="nativeControllers?.next_cursor != null && loadNativeControllers([...nativeAcCursors,nativeControllers.next_cursor])">下一页</el-button>
+      </details>
+    </aside>
+    <div class="ac-work-area">
+      <div class="page-toolbar page-toolbar--compact">
+        <div><h2>{{ nativeController?.name || 'AC 管理' }}</h2><p>{{ activeSiteContext?.displayName || '当前局点' }} · 已登记基础资源</p></div>
+        <div class="toolbar-actions"><el-button :disabled="!nativeScope || nativeAcBusy" @click="queryNativeControllers">刷新已有数据</el-button></div>
+      </div>
+      <el-alert v-if="!nativeScope" title="当前局点尚未就绪" type="warning" :closable="false" />
+      <el-alert v-else-if="nativeAcError" :title="nativeAcError" type="error" :closable="false" />
+      <div v-if="nativeController" class="ac-info-strip">
+        <div class="ac-info-summary"><span>主管理地址 {{ nativeController.primary_address || '未登记' }} · 备用 {{ nativeController.backup_address || '未登记' }}</span>
+          <el-button link type="primary" :disabled="!nativeControllerDetail" @click="nativeAcVisible = true">AC 详情</el-button></div>
+        <NcFloatingWindow v-if="nativeControllerDetail" v-model="nativeAcVisible" title="AC 详情" initial-position="right" window-id="ac-detail" route-key="/ac-management">
+          <div class="ac-info-details"><p>{{ nativeControllerDetail.device.name }}</p>
+            <p v-for="address in nativeControllerDetail.addresses.items" :key="String(address.address_id)">{{ address.role === 'PRIMARY' ? '主管理' : '备用' }} · {{ address.address }}</p>
+            <p v-if="nativeControllerDetail.addresses.has_more">首批地址已显示，更多地址尚未读取。</p>
+          </div>
+        </NcFloatingWindow>
+      </div>
+      <div v-if="nativeFitApSummary" class="summary-grid summary-grid--compact">
+        <article><span>筛选关联记录总数</span><strong>{{ nativeFitApSummary.total }}</strong></article>
+        <article><span>已登记（非退役）</span><strong>{{ nativeFitApSummary.total - nativeFitApSummary.retired }}</strong></article>
+        <article><span>已退役</span><strong>{{ nativeFitApSummary.retired }}</strong></article>
+        <article><span>未归属组织</span><strong>{{ nativeFitApSummary.unassigned }}</strong></article>
+        <article><span>未登记区间</span><strong>{{ nativeFitApSummary.segment_unrecorded }}</strong></article>
+        <article><span>在线 / 离线</span><strong>未知</strong></article>
+      </div>
+      <div class="content-card">
+        <el-alert v-if="nativeApError" :title="nativeApError" type="error" :closable="false" />
+        <div class="filter-bar filter-bar--compact">
+          <el-input v-model="nativeApQuery" maxlength="100" clearable placeholder="关联 AP 名称或管理 IP" :disabled="!nativeController" @keyup.enter="queryNativeAps" />
+          <el-select v-model="nativeApOrg" filterable clearable placeholder="全部组织（非 AC 配置分组）" :disabled="!nativeController">
+            <el-option value="" label="全部组织" />
+            <el-option value="__unassigned__" label="未归属组织" />
+            <el-option v-for="org in nativeOrgChoices" :key="org.value" :value="org.value" :label="org.label" />
+          </el-select>
+          <el-button :disabled="!nativeController || nativeApBusy" @click="queryNativeAps">应用筛选</el-button>
+          <small v-if="nativeOrgIncomplete">部分组织可能尚未加载。</small>
+          <span>FIT-AP 资源 · 仅登记关联，不代表在线率。分组、Radio、在线统计及现场采集暂不可用。</span>
+        </div>
+        <NcDataTable v-loading="nativeApBusy" table-id="ac-fit-ap-resources" route-key="/ac-management"
+          :data="nativeApRows" :columns="nativeApColumns" :row-key="nativeRowKey" height="calc(100vh - 365px)"
+          :empty-text="nativeControllerDetail ? '当前页暂无关联 FIT-AP' : '请选择控制器以读取资源'">
+          <template #cell-name="{ row }"><el-button link type="primary" @click="openNativeAp(row)">{{ row.name }}</el-button></template>
+          <template #cell-actions="{ row }"><el-button link type="primary" @click="openNativeAp(row)">详情</el-button></template>
+        </NcDataTable>
+        <div class="pagination-row">
+          <span>第 {{ nativeApCursors.length }} 页 · 本页 {{ nativeControllerDetail?.fit_aps.items.length ?? '—' }} 条</span>
+          <el-button :disabled="!nativeControllerDetail?.fit_aps.items.length || nativeApBusy" @click="copyNativeApPage">复制本页 FIT-AP 资源</el-button>
+          <el-button :disabled="nativeApBusy || !nativeController || nativeApCursors.length <= 1" @click="nativeController && loadNativeAp(nativeController,nativeApCursors.slice(0,-1))">上一页 AP</el-button>
+          <el-button :disabled="nativeApBusy || !nativeController || nativeControllerDetail?.fit_aps.next_cursor == null" @click="nativeController && nativeControllerDetail?.fit_aps.next_cursor != null && loadNativeAp(nativeController,[...nativeApCursors,nativeControllerDetail.fit_aps.next_cursor])">下一页 AP</el-button>
+        </div>
+      </div>
+      <NcFloatingWindow v-if="nativeApVisible" v-model="nativeApVisible" title="FIT-AP 详情" initial-position="right" window-id="fit-ap-detail" route-key="/ac-management">
+        <p v-if="nativeDetailBusy">正在读取 AP 资料…</p>
+        <el-alert v-if="nativeDetailError" :title="nativeDetailError" type="warning" :closable="false" />
+        <template v-if="nativeApDetail"><h3>{{ nativeApDetail.device.name }}</h3>
+          <p>所属 AC：{{ nativeApDetail.controller_name || nativeController?.name || '未知' }} · {{ nativeApDetail.device.retired ? '已退役' : '已登记' }}</p>
+          <p v-for="address in nativeApDetail.addresses.items" :key="String(address.address_id)">
+            {{ address.role === 'PRIMARY' ? '主管理' : '备用' }} · {{ address.address }}
+            <el-button v-if="!nativeApDetail.device.retired && !nativeController?.retired" link type="primary" :disabled="nativeOpticalBusy" @click="readNativeOptical(address.address_id)">查看已保存光衰</el-button>
+          </p>
+          <p v-if="!nativeApDetail.addresses.items.length">无已登记管理地址</p>
+          <p v-if="nativeApDetail.addresses.has_more">首批地址已显示，更多地址尚未读取。</p>
+          <p>在线状态：未知</p>
+          <el-alert v-if="nativeOpticalError" :title="nativeOpticalError" type="warning" :closable="false" />
+          <p v-if="nativeOpticalBusy">正在读取已保存的当前光衰…</p>
+          <template v-if="nativeOpticalPage">
+            <h4>当前 AP 光衰 · {{ nativeApDetail.addresses.items.find(address => String(address.address_id) === String(nativeOpticalAddress))?.address || '未知地址' }}</h4>
+            <NcDataTable table-id="ac-fit-ap-native-optical" route-key="/ac-management" :data="nativeOpticalPage.items" :columns="nativeOpticalColumns" :row-key="nativeOpticalRowKey" :show-column-settings="false" height="240" empty-text="没有已验证的当前光衰记录" />
+            <el-button :disabled="nativeOpticalAddress == null" @click="nativeOpticalAddress != null && readNativeOptical(nativeOpticalAddress)">返回光衰首页</el-button>
+            <el-button :disabled="nativeOpticalPage.next_cursor === null" @click="nativeOpticalAddress != null && nativeOpticalPage.next_cursor !== null && readNativeOptical(nativeOpticalAddress,nativeOpticalPage.next_cursor)">下一页光衰</el-button>
+          </template>
+        </template>
+      </NcFloatingWindow>
+    </div>
+  </section>
+  <section v-else class="ac-management">
     <aside class="ac-resource-navigation" :aria-label="t('ac.controllers', '控制器')">
       <el-input v-model="controllerSearch" clearable :placeholder="t('ac.controller.search', '搜索控制器')" />
       <details open>

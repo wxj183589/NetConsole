@@ -1,9 +1,11 @@
 <script setup lang="ts">
-import { defineAsyncComponent, onBeforeUnmount, onMounted, ref, shallowRef } from 'vue'
+import { defineAsyncComponent, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
 
 import { getIntegerRuntimeReady } from '../../api/v2IntegerCatalog'
 import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import V2IntegerDeviceManagementView from './V2IntegerDeviceManagementView.vue'
+import DeviceManagementInventory from './DeviceManagementInventory.vue'
+import { siteContextMode } from '../../stores/siteContext'
 
 const DeviceManagementView = defineAsyncComponent(() => import('./DeviceManagementView.vue'))
 type RouteMode = 'detecting' | 'legacy' | 'integer' | 'error'
@@ -15,13 +17,15 @@ const error = ref('')
 let controller: AbortController | undefined
 let removeListener: (() => void) | undefined
 let selectedRuntime = ''
+let trustedProductMode = siteContextMode.value === 'v2-product'
 
 async function selectRuntime(): Promise<void> {
   const config = getRuntimeConfig()
   const persistent = config.hostType === 'electron' ? config.integerPersistentReadOnly : undefined
   const test = config.hostType === 'electron' ? config.integerTest : undefined
-  const binding = persistent ?? test
-  const productSurface = Boolean(persistent)
+  if (persistent || siteContextMode.value === 'v2-product') trustedProductMode = true
+  const productSurface = trustedProductMode
+  const binding = productSurface ? persistent : test
   const key = binding ? `${config.apiBaseUrl}:${binding.launchId}:${binding.siteId}:${persistent ? 'product' : 'test'}` : productSurface ? 'product-unbound' : 'legacy'
   if (selectedRuntime === key) return
   selectedRuntime = key
@@ -32,11 +36,6 @@ async function selectRuntime(): Promise<void> {
       mode.value = 'error'
       error.value = 'V2 Product 授权范围未加载，已拒绝回退旧设备页面'
     } else mode.value = 'legacy'
-    return
-  }
-  if (productSurface && !persistent) {
-    mode.value = 'error'
-    error.value = 'V2 Product 未获得受信只读局点范围，已拒绝回退旧设备页面'
     return
   }
   mode.value = 'detecting'
@@ -62,6 +61,12 @@ async function selectRuntime(): Promise<void> {
   }
 }
 
+watch(siteContextMode, mode => {
+  if (mode === 'v2-product' && !trustedProductMode) {
+    trustedProductMode = true
+    void selectRuntime()
+  }
+}, { flush: 'sync' })
 onMounted(() => {
   removeListener = onPlatformRuntimeStatusChanged((status) => {
     if (status.state === 'ready') void selectRuntime()
@@ -83,6 +88,12 @@ onBeforeUnmount(() => {
 
 <template>
   <DeviceManagementView v-if="mode === 'legacy'" />
+  <DeviceManagementInventory
+    v-else-if="mode === 'integer' && scope?.productSurface"
+    :key="`${scope.siteId}:${scope.launchId}`"
+    :expected-site-id="scope.siteId"
+    :expected-launch-id="scope.launchId"
+  />
   <V2IntegerDeviceManagementView
     v-else-if="mode === 'integer' && scope"
     :key="`${scope.siteId}:${scope.launchId}`"

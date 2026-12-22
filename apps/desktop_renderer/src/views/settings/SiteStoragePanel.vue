@@ -5,11 +5,13 @@ import { ArrowDown, MoreFilled } from '@element-plus/icons-vue'
 
 import { activateSite, applySiteCleanup, applySiteRetention, auditSite, createSite, exportSite, exportLightweightBundle, getDataRoot, getLatestSiteAudit, getLatestSiteRetention, getSiteReturnImportReceipt, importSite, inspectSitePackage, listSites, migrateDataRoot, migrateSite, preflightSiteActivation, prepareSiteCleanup, rebuildDemoSite, scanSiteRetention, trashSite, updateSite, validateDataRoot, type DataRootSnapshot, type SiteCollectionReturnAuthority, type SiteConflictChoice, type SiteConflictResolution, type SitePackageInspection, type SitePackageType, type SiteRecord, type SiteRetentionCandidate, type SiteRetentionReport, type SiteReturnLldpCounts } from '../../api/siteStorage'
 import { ApiRequestError } from '../../api/client'
-import { getPlatformAdapter } from '../../platform/runtime'
+import { getPlatformAdapter, getRuntimeConfig, getPlatformRuntimeStatus, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
+import { getIntegerCatalogSiteProfile, getIntegerRuntimeReady } from '../../api/v2IntegerCatalog'
+import { identity } from '../devices/deviceInventoryIdentity'
 import { getTask } from '../../api/tasks'
 import { changeTerminalMigrationDisplay, previewTerminalMigrationDisplay, type TerminalMigrationDisplay } from '../../api/terminal'
 import { useConfirm } from '../../components/feedback/useConfirm'
-import { activeSiteContext, getSiteContextSnapshot, refreshSiteContext, siteContextState } from '../../stores/siteContext'
+import { activeSiteContext, getSiteContextSnapshot, refreshSiteContext, siteContextState, siteContextMode } from '../../stores/siteContext'
 import { useWorkspaceStore } from '../../stores/workspace'
 import { coordinateSiteSwitch, LEGACY_SITE_CONTEXT_CHANGED_EVENT, notifySiteContextChanged, SITE_CONTEXT_CHANGED_EVENT } from '../../workspace/site-switch'
 import { UI_PREFERENCE_KEYS } from '../../../../desktop_electron/src/shared/bridge'
@@ -226,14 +228,87 @@ const selectedRetentionBytes = computed(() => selectedRetentionCandidates.value.
   0,
 ))
 
+// The product's native Main menu owns its protected site roster and switching.
+// This page may read the current exact binding only; it must never activate
+// a V2 site through legacy API or manufacture a roster from arbitrary IDs.
+const productMode = ref(Boolean(getRuntimeConfig().integerPersistentReadOnly)
+  || siteContextMode.value === 'v2-product')
+const productSite = ref<{ siteId: string; launchId: string; displayName: string }>()
+const productRuntimeReady = ref(getPlatformRuntimeStatus().state === 'ready')
+let productRead: AbortController | undefined
+let stopRuntimeStatus: (() => void) | undefined
+function clearProductSite(): void {
+  productRead?.abort()
+  productRead = undefined
+  productSite.value = undefined
+  loading.value = false
+  error.value = ''
+}
+async function reloadProductSite(): Promise<void> {
+  clearProductSite()
+  // Startup/rebind retains the preceding runtime config until the new owner
+  // becomes ready. Never use that still-addressable prior binding to refresh.
+  if (!productRuntimeReady.value || getPlatformRuntimeStatus().state !== 'ready') return
+  const runtime = getRuntimeConfig()
+  const binding = runtime.hostType === 'electron' ? runtime.integerPersistentReadOnly : undefined
+  if (!binding) {
+    error.value = '当前 V2 局点尚未就绪'
+    return
+  }
+  const request = productRead = new AbortController()
+  loading.value = true
+  try {
+    const ready = await getIntegerRuntimeReady(request.signal)
+    if (request.signal.aborted || !productRuntimeReady.value || getPlatformRuntimeStatus().state !== 'ready') return
+    if (ready.model !== 'netconsole-v2-integer' || ready.schema_version !== 1
+      || ready.profile !== 'persistent-readonly' || ready.status !== 'ready'
+      || identity(ready.site_id) !== binding.siteId || ready.launch_id !== binding.launchId) {
+      throw new Error('当前 V2 局点尚未通过就绪校验')
+    }
+    const profile = await getIntegerCatalogSiteProfile(binding.siteId, { signal: request.signal })
+    if (request.signal.aborted || !productRuntimeReady.value || getPlatformRuntimeStatus().state !== 'ready') return
+    const latest = getRuntimeConfig().integerPersistentReadOnly
+    if (latest?.siteId !== binding.siteId || latest?.launchId !== binding.launchId
+      || identity(profile.site_id) !== binding.siteId || profile.launch_id !== binding.launchId
+      || identity(profile.site_profile.site_id) !== binding.siteId
+      || !profile.site_profile.display_name.trim()) throw new Error('局点已变更，请重新读取')
+    productSite.value = { ...binding, displayName: profile.site_profile.display_name }
+  } catch {
+    if (!request.signal.aborted) error.value = '当前局点读取失败，请刷新或检查局点菜单'
+  } finally {
+    if (!request.signal.aborted) loading.value = false
+  }
+}
+function enterProductMode(): void {
+  productMode.value = true
+  reloadGeneration += 1
+  window.removeEventListener(SITE_CONTEXT_CHANGED_EVENT, handleSiteContextChanged)
+  window.removeEventListener(LEGACY_SITE_CONTEXT_CHANGED_EVENT, handleSiteContextChanged)
+  void reloadProductSite()
+}
+watch(siteContextMode, mode => {
+  if (mode === 'v2-product' && !productMode.value) enterProductMode()
+}, { flush: 'sync' })
+
 onMounted(() => {
   panelMounted = true
+  stopRuntimeStatus = onPlatformRuntimeStatusChanged(status => {
+    productRuntimeReady.value = status.state === 'ready'
+    if (status.state === 'ready' && (productMode.value || getRuntimeConfig().integerPersistentReadOnly)) enterProductMode()
+    else if (productMode.value) clearProductSite()
+  })
+  if (productMode.value) {
+    void reloadProductSite()
+    return
+  }
   window.addEventListener(SITE_CONTEXT_CHANGED_EVENT, handleSiteContextChanged)
   window.addEventListener(LEGACY_SITE_CONTEXT_CHANGED_EVENT, handleSiteContextChanged)
   if (desktopOnly) void reload().catch(() => undefined)
 })
 onBeforeUnmount(() => {
   panelMounted = false
+  clearProductSite()
+  stopRuntimeStatus?.()
   invalidateVerifiedReturn()
   returnPickerGeneration += 1
   window.removeEventListener(SITE_CONTEXT_CHANGED_EVENT, handleSiteContextChanged)
@@ -241,12 +316,14 @@ onBeforeUnmount(() => {
 })
 
 function handleSiteContextChanged(): void {
+  if (productMode.value) return
   invalidateVerifiedReturn('当前局点上下文已改变，请重新核验。')
   if (busy.value) return
   void reload({ reportError: false }).catch(() => undefined)
 }
 
 async function reload(options: { reportError?: boolean } = {}): Promise<void> {
+  if (productMode.value) return reloadProductSite()
   const generation = ++reloadGeneration
   if (panelMounted) {
     loading.value = true
@@ -352,6 +429,7 @@ async function switchSite(site: SiteRecord, options: { confirm?: boolean; allowB
 }
 
 async function requestSwitch(siteId: string): Promise<void> {
+  if (productMode.value) return
   queuedTraySiteId = siteId
   if (traySwitchPromise) return traySwitchPromise
   const process = async (): Promise<void> => {
@@ -359,6 +437,7 @@ async function requestSwitch(siteId: string): Promise<void> {
       const nextSiteId = queuedTraySiteId
       queuedTraySiteId = ''
       await reload({ reportError: false })
+      if (productMode.value) return
       const target = sites.value.find((site) => site.site_id === nextSiteId)
       if (!target) {
         ElMessage.error('目标局点已不存在或当前不可用')
@@ -370,7 +449,7 @@ async function requestSwitch(siteId: string): Promise<void> {
   const currentPromise = process().finally(() => {
     if (traySwitchPromise === currentPromise) traySwitchPromise = undefined
     queuedTraySiteId = ''
-    getPlatformAdapter().reportSiteSwitchState(false)
+    if (!productMode.value) getPlatformAdapter().reportSiteSwitchState(false)
   })
   traySwitchPromise = currentPromise
   return currentPromise
@@ -1202,7 +1281,42 @@ function displayValue(value: unknown): string { if (value === null || value === 
 
 <template>
   <section
-    v-if="desktopOnly"
+    v-if="productMode"
+    ref="panelRoot"
+    id="site-storage-management"
+    tabindex="-1"
+    class="storage-panel"
+    :class="{ 'storage-panel--focused': focused }"
+    v-loading="loading"
+  >
+    <div class="panel-heading">
+      <div><h2>局点与数据管理</h2><p>当前局点使用 V2 独立业务数据。</p></div>
+      <div class="actions">
+        <el-button data-testid="refresh-product-site" :loading="loading" :disabled="!productRuntimeReady" @click="reloadProductSite">刷新当前局点</el-button>
+      </div>
+    </div>
+    <el-alert v-if="!productRuntimeReady" title="当前局点正在切换或后端尚未就绪，暂不可读取。" type="info" :closable="false" />
+    <el-alert v-else-if="error" :title="error" type="error" :closable="false" />
+    <div v-if="productSite" class="site-list" style="margin-top:16px">
+      <article class="site-item active">
+        <div class="site-content">
+          <div class="site-main">
+            <strong>{{ productSite.displayName }}</strong>
+            <el-tag type="success">当前</el-tag>
+          </div>
+          <div class="site-facts"><span>已读取当前局点基础资料</span></div>
+        </div>
+      </article>
+    </div>
+    <el-alert
+      title="切换已登记局点，请使用窗口顶部“局点”菜单。"
+      description="菜单由程序核验可用局点，切换后重新打开对应业务数据。当前页仅显示已核验的当前局点。"
+      type="info" :closable="false" show-icon style="margin-top:16px"
+    />
+    <p class="product-storage-note">基础资料导入、导出及停止后复制整站 Data，请使用窗口顶部“文件”菜单中已开放的操作。</p>
+  </section>
+  <section
+    v-else-if="desktopOnly"
     ref="panelRoot"
     id="site-storage-management"
     tabindex="-1"
@@ -1614,6 +1728,7 @@ function displayValue(value: unknown): string { if (value === null || value === 
 </template>
 
 <style scoped>
+.product-storage-note{color:var(--nc-text-secondary);font-size:13px;margin:12px 0 0}
 .return-authority-form{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,290px),1fr));column-gap:16px}
 .return-file-name{display:block;max-width:100%;overflow-wrap:anywhere;color:var(--el-text-color-secondary)}
 .terminal-migration-table{width:100%;margin-top:12px;border-collapse:collapse;text-align:left;overflow-wrap:anywhere}

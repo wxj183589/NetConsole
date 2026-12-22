@@ -166,3 +166,50 @@ def test_native_windows_raw_and_history(monkeypatch, tmp_path):
     seal, records = hb.persist_heartbeat_native_slot(slot, _REPLY, _STAMP, 500)
     assert len(records) == 1
     assert hb.read_heartbeat_native_slot(hb.TrustedHeartbeatNativeRead(slot, seal)) == records
+
+
+@pytest.mark.parametrize("fault", [None, "missing", "changed", "raw-only"])
+def test_closed_heartbeat_history_uses_one_exact_bounded_query(monkeypatch, tmp_path, fault):
+    from netconsole.repositories.v2_persistent_heartbeat_facts import read_native_heartbeat_facts
+
+    directory = tmp_path / "12"
+    directory.mkdir()
+    _build_integer_site(directory, 12, include_formal_heartbeat=True)
+    history = directory / "history.sqlite3"
+
+    def fact(run, sequence):
+        return (run, sequence, 12, 3, 4, 1, 2, "PRIMARY", "192.0.2.9", _STAMP,
+                sequence, "REPLY", 12.25, 500, "1" * 64)
+
+    # Full bounded request with a deliberate nonconsecutive selection and a
+    # RAW_ONLY entry; facts from unselected keys/runs must remain invisible.
+    selection = tuple(((21, seq), None if seq == 5 else fact(21, seq)) for seq in range(1, 64, 2))
+    rows = [expected for _, expected in selection if expected is not None]
+    if fault == "missing":
+        rows.remove(fact(21, 3))
+    elif fault == "changed":
+        row = fact(21, 3)
+        rows[rows.index(row)] = (*row[:12], 13.0, *row[13:])
+    elif fault == "raw-only":
+        rows.append(fact(21, 5))
+    rows.extend((fact(21, 2), fact(22, 5)))
+    with closing(sqlite3.connect(history)) as db, db:
+        db.executemany("INSERT INTO heartbeat_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
+    before = history.read_bytes()
+    selects = []
+
+    def open_history(role):
+        assert role == "history"
+        db = sqlite3.connect(history.as_uri() + "?mode=ro", uri=True)
+        db.set_trace_callback(lambda sql: selects.append(sql) if "FROM heartbeat_facts" in sql else None)
+        return db
+
+    site = SimpleNamespace(site_id=12, _open=open_history)
+    if fault is None:
+        expected_result = tuple(() if expected is None else (expected,) for _, expected in selection)
+        assert read_native_heartbeat_facts(site, selection) == expected_result
+    else:
+        with pytest.raises(ValueError, match="History differs"):
+            read_native_heartbeat_facts(site, selection)
+    assert len(selects) == 1
+    assert history.read_bytes() == before

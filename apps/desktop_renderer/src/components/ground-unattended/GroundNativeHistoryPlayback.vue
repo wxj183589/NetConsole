@@ -1,0 +1,475 @@
+<script setup lang="ts">
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
+import { Refresh } from '@element-plus/icons-vue'
+import NcDataTable from '../table/NcDataTable.vue'
+import type { NcTableColumn } from '../table/NcTableColumn'
+import { formatBusinessDateTime } from '../../utils/dateTime'
+import { getPlatformAdapter, getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
+import { activeSiteContext, siteContextState } from '../../stores/siteContext'
+import { getIntegerCatalogDevice, getIntegerRuntimeReady, listIntegerCatalogDevices, getIntegerQuickPingHistory,
+  integerQuickPingIdText, quickPingHistoryTarget, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerQuickPingFact, type IntegerWireId } from '../../api/v2IntegerCatalog'
+import { getIntegerHistoryIndex, getIntegerHistoryIndexScope, getCopyHeartbeatFact, historyItemCursor, historyScopeMatches as scopeMatches, type CopyHeartbeatFact, type HistoryCursor, type HistoryIndexItem, type HistoryIndexPage, type HistoryKind, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
+import { getCopySyslogHistory, type SyslogReplaySelection, type CopySyslogPage, type CopySyslogCursor, type MappedSyslogFact } from '../../api/v2CopySyslogHistory'
+import { getLiveSyslogReplay, type LiveSyslogReplayPage } from '../../api/v2LiveSyslogReplay'
+import { historyPageClipboard } from './nativeHistoryPageClipboard'
+import QuickPingChart from './QuickPingChart.vue'
+import { completeQuickPingProbeChart, singleHeartbeatProbeChart } from './nativeHistoryProbePoints'
+import { MAX_HISTORY_REVIEW_ROWS, reviewHistoryRange, type HistoryReviewResult } from './nativeHistoryRangeReview'
+import { nearbyHistoryDisplay, nearbyHistorySelection } from './nativeHistoryNeighbors'
+
+type Scope = { siteId: string; launchId: string }
+const scope = ref<Scope>()
+const devices = ref<IntegerCatalogDevice[]>([])
+const deviceNext = ref<IntegerWireId | null>(null)
+const deviceSearch = ref('')
+const activeDeviceSearch = ref('')
+const devicePage = ref(0)
+const deviceCursors = ref<(IntegerWireId | undefined)[]>([undefined])
+const deviceId = ref('')
+const addresses = ref<IntegerCatalogDeviceDetail['addresses']['items']>([])
+const addressNext = ref<IntegerWireId | null>(null)
+const addressId = ref('')
+const kind = ref<HistoryKind | 'SYSLOG'>('QUICK_PING')
+const range = ref<Date[]>([])
+const page = ref<HistoryIndexPage>()
+const syslogPage = ref<CopySyslogPage | LiveSyslogReplayPage>()
+const queryScope = ref<HistorySelection | SyslogReplaySelection>()
+const cursors = ref<(HistoryCursor | CopySyslogCursor | undefined)[]>([undefined])
+const pageNumber = ref(0)
+const loading = ref(false)
+const catalogLoading = ref(false)
+const error = ref('')
+const factLoading = ref(false)
+const factError = ref('')
+const copyNotice = ref('')
+const copying = ref(false)
+const rangeReview = ref<HistoryReviewResult>()
+const rangeReviewKind = ref<HistoryKind | 'SYSLOG'>()
+const reviewing = computed(() => rangeReview.value?.status === 'RUNNING')
+let reviewRequest: AbortController | undefined
+const neighborAnchor = ref<HistoryIndexItem>()
+const neighborScope = ref<HistorySelection>()
+const neighborPage = ref<HistoryIndexPage>()
+const neighborLoading = ref(false)
+const neighborError = ref('')
+const neighborCursors = ref<(HistoryCursor | undefined)[]>([undefined])
+const neighborPageNumber = ref(0)
+let neighborRequest: AbortController | undefined
+
+const facts = ref<IntegerQuickPingFact[]>([])
+const historicalAddress = ref<string | null>(null)
+const factEvidence = ref<'independent' | 'copy'>('independent')
+const stoppedCopy = ref(false)
+const heartbeatFact = ref<CopyHeartbeatFact>()
+let catalogRequest: AbortController | undefined
+let historyRequest: AbortController | undefined
+let factRequest: AbortController | undefined
+let removeListener: (() => void) | undefined
+let visible = false
+let prefilling = false
+const approvedPrefilled = ref(false)
+const selectedAddress = computed(() => addresses.value.find(item => String(item.address_id) === addressId.value))
+const selectedDevice = computed(() => devices.value.find(item => String(item.device_id) === deviceId.value))
+const siteName = computed(() => activeSiteContext.value?.displayName || '当前局点')
+const addressLabel = (role: string) => role === 'PRIMARY' ? '主管理地址' : '备用管理地址'
+const probeChart = computed(() => {
+  const requested = queryScope.value
+  if (!requested || requested.kind === 'SYSLOG') return undefined
+  if (requested.kind === 'HEARTBEAT') return heartbeatFact.value ? singleHeartbeatProbeChart(heartbeatFact.value, addressLabel(requested.role)) : undefined
+  return completeQuickPingProbeChart(facts.value, addressLabel(requested.role), historicalAddress.value)
+})
+const format = (value: string) => `${formatBusinessDateTime(value)}.${String(new Date(value).getUTCMilliseconds()).padStart(3, '0')}`
+const selection = computed<HistorySelection | SyslogReplaySelection | undefined>(() => {
+  const current = scope.value, address = selectedAddress.value, [start, end] = range.value || []
+  if (!current || !deviceId.value || !address || (address.role !== 'PRIMARY' && address.role !== 'BACKUP')
+    || !(start instanceof Date) || !(end instanceof Date) || !Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime())
+    || end <= start || end.getTime() - start.getTime() > 31 * 86_400_000) return undefined
+  const base = { ...current, deviceId: deviceId.value, addressId: addressId.value, from: start.toISOString(), before: end.toISOString() }
+  if (kind.value === 'SYSLOG') return { ...base, kind: 'SYSLOG' }
+  return { ...base, kind: kind.value, role: address.role }
+})
+function trustedScope() {
+  const runtime = getRuntimeConfig(), site = activeSiteContext.value
+  const current = runtime.integerPersistentReadOnly
+  return runtime.hostType === 'electron' && current && siteContextState.value === 'ready'
+    && site?.siteId === current.siteId && site.revision === current.launchId ? current : undefined
+}
+function current(expected: Scope, controller: AbortController) {
+  const binding = trustedScope()
+  return visible && !controller.signal.aborted && !!binding && binding.siteId === expected.siteId && binding.launchId === expected.launchId
+}
+function clearFacts() {
+  factRequest?.abort(); factRequest = undefined; facts.value = []; heartbeatFact.value = undefined; historicalAddress.value = null; factEvidence.value = 'independent'
+  factError.value = ''; factLoading.value = false
+}
+function clearNeighbors() {
+  neighborRequest?.abort(); neighborRequest = undefined
+  neighborAnchor.value = undefined; neighborScope.value = undefined; neighborPage.value = undefined; neighborLoading.value = false; neighborError.value = ''
+  neighborCursors.value = [undefined]; neighborPageNumber.value = 0
+}
+function clearHistory() {
+  clearNeighbors()
+  reviewRequest?.abort(); reviewRequest = undefined; rangeReview.value = undefined; rangeReviewKind.value = undefined
+  historyRequest?.abort(); historyRequest = undefined; page.value = undefined; syslogPage.value = undefined; queryScope.value = undefined
+  cursors.value = [undefined]; pageNumber.value = 0; loading.value = false; error.value = ''; copyNotice.value = ''; clearFacts()
+}
+function reset() {
+  catalogRequest?.abort(); catalogRequest = undefined; scope.value = undefined; stoppedCopy.value = false; approvedPrefilled.value = false; range.value = []; if (kind.value === 'SYSLOG') kind.value = 'QUICK_PING'; devices.value = []; deviceNext.value = null
+  deviceSearch.value = ''; activeDeviceSearch.value = ''; devicePage.value = 0; deviceCursors.value = [undefined]
+  deviceId.value = ''; addressId.value = ''; addresses.value = []; addressNext.value = null; catalogLoading.value = false; clearHistory()
+}
+
+async function loadDevices(expected: Scope, after?: IntegerWireId, index = 0) {
+  catalogRequest?.abort(); const controller = catalogRequest = new AbortController()
+  catalogLoading.value = true; error.value = ''; devices.value = []; deviceNext.value = null
+  try {
+    const result = await listIntegerCatalogDevices(expected.siteId, { afterId: after, limit: 100, signal: controller.signal, ...(activeDeviceSearch.value ? { search: { field: 'name', value: activeDeviceSearch.value } as const } : {}) })
+    if (catalogRequest !== controller || !current(expected, controller)) return
+    if (!scopeMatches(result, expected) || !Array.isArray(result.items) || result.items.length > 100
+      || typeof result.has_more !== 'boolean' || result.items.some(item => !integerQuickPingIdText(item.device_id) || typeof item.name !== 'string')
+      || result.has_more && (result.items.length !== 100 || integerQuickPingIdText(result.next_cursor) !== integerQuickPingIdText(result.items.at(-1)?.device_id) || result.next_cursor === after)
+      || !result.has_more && result.next_cursor !== null) throw new Error('目录范围无效')
+    devices.value = result.items; deviceNext.value = result.next_cursor; devicePage.value = index
+    deviceCursors.value[index] = after; deviceCursors.value.splice(index + 1)
+  } catch { if (catalogRequest === controller && current(expected, controller)) error.value = '设备目录读取失败。' }
+  finally { if (catalogRequest === controller) catalogLoading.value = false }
+}
+async function prefillApproved(binding: Scope, controller: AbortController): Promise<boolean> {
+  try {
+    const approved = await getIntegerHistoryIndexScope(binding, controller.signal)
+    if (!approved || catalogRequest !== controller || !current(binding, controller)) return false
+    const targets = await listIntegerCatalogDevices(binding.siteId, { limit: 1, search: { field: 'device_id', value: approved.deviceId }, signal: controller.signal })
+    if (!scopeMatches(targets, binding) || targets.has_more !== false || targets.next_cursor !== null || targets.items.length !== 1
+      || integerQuickPingIdText(targets.items[0]?.device_id) !== approved.deviceId || typeof targets.items[0]?.name !== 'string'
+      || catalogRequest !== controller || !current(binding, controller)) return false
+    const detail = await getIntegerCatalogDevice(binding.siteId, approved.deviceId, { signal: controller.signal })
+    if (!scopeMatches(detail, binding) || integerQuickPingIdText(detail.device.device_id) !== approved.deviceId
+      || !Array.isArray(detail.addresses.items) || detail.addresses.items.length > 100 || typeof detail.addresses.has_more !== 'boolean'
+      || (detail.addresses.has_more ? detail.addresses.items.length !== 100 || integerQuickPingIdText(detail.addresses.next_cursor) !== integerQuickPingIdText(detail.addresses.items.at(-1)?.address_id) : detail.addresses.next_cursor !== null)
+      || catalogRequest !== controller || !current(binding, controller)) return false
+    const valid = detail.addresses.items.filter(item => integerQuickPingIdText(item.address_id) !== null && (item.role === 'PRIMARY' || item.role === 'BACKUP') && typeof item.address === 'string' && item.address.length > 0)
+    if (!valid.some(item => integerQuickPingIdText(item.address_id) === approved.addressId && item.role === approved.role)) return false
+    prefilling = true
+    try {
+      devices.value = targets.items; deviceId.value = approved.deviceId
+      addresses.value = valid; addressNext.value = detail.addresses.next_cursor; addressId.value = approved.addressId
+      kind.value = approved.kind; range.value = [new Date(approved.from), new Date(approved.before)]
+      approvedPrefilled.value = true
+    } finally { prefilling = false }
+    return true
+  } catch { return false }
+}
+async function refresh() {
+  reset()
+  const binding = trustedScope()
+  if (!visible || !binding) return
+  const controller = catalogRequest = new AbortController()
+  catalogLoading.value = true
+  try {
+    const ready = await getIntegerRuntimeReady(controller.signal)
+    if (catalogRequest !== controller || !current(binding, controller)) return
+    if (!scopeMatches(ready, binding) || ready.model !== 'netconsole-v2-integer' || ready.status !== 'ready' || ready.schema_version !== 1 || ready.profile !== 'persistent-readonly') throw new Error('局点不匹配')
+    scope.value = binding; stoppedCopy.value = (ready as typeof ready & { stopped_copy_readonly?: unknown }).stopped_copy_readonly === true
+    if (!stoppedCopy.value && await prefillApproved(binding, controller)) return
+    if (catalogRequest === controller && current(binding, controller)) await loadDevices(binding)
+  } catch { if (catalogRequest === controller && current(binding, controller)) error.value = '当前局点历史目录尚不可用。' }
+  finally { if (catalogRequest === controller) catalogLoading.value = false }
+}
+async function searchDevices() {
+  const binding = scope.value
+  if (!binding) return
+  deviceId.value = ''; activeDeviceSearch.value = deviceSearch.value.trim(); deviceCursors.value = [undefined]; devicePage.value = 0
+  if (activeDeviceSearch.value.length > 100) { error.value = '设备名称查询过长。'; return }
+  await loadDevices(binding)
+}
+async function browseDevices(index: number, after?: IntegerWireId) {
+  const binding = scope.value
+  if (!binding) return
+  deviceId.value = ''; await loadDevices(binding, after, index)
+}
+async function loadDevice(value: string, after?: IntegerWireId) {
+  catalogRequest?.abort(); if (after === undefined) addresses.value = []; addressNext.value = null; addressId.value = ''; clearHistory()
+  const binding = scope.value
+  if (!binding || !devices.value.some(item => String(item.device_id) === value)) return
+  const controller = catalogRequest = new AbortController(); catalogLoading.value = true
+  try {
+    const detail = await getIntegerCatalogDevice(binding.siteId, value, { signal: controller.signal, afterAddressId: after })
+    if (catalogRequest !== controller || !current(binding, controller) || deviceId.value !== value) return
+    if (!scopeMatches(detail, binding) || integerQuickPingIdText(detail.device.device_id) !== value || !Array.isArray(detail.addresses.items) || detail.addresses.items.length > 100
+      || typeof detail.addresses.has_more !== 'boolean' || detail.addresses.has_more && (detail.addresses.items.length !== 100 || integerQuickPingIdText(detail.addresses.next_cursor) !== integerQuickPingIdText(detail.addresses.items.at(-1)?.address_id) || detail.addresses.next_cursor === after)
+      || !detail.addresses.has_more && detail.addresses.next_cursor !== null) throw new Error('设备范围不匹配')
+    const valid = detail.addresses.items.filter(item => integerQuickPingIdText(item.address_id) !== null && (item.role === 'PRIMARY' || item.role === 'BACKUP') && typeof item.address === 'string' && item.address.length > 0)
+    addresses.value = after === undefined ? valid : [...addresses.value, ...valid]; addressNext.value = detail.addresses.next_cursor
+  } catch { if (catalogRequest === controller && current(binding, controller)) error.value = '设备管理地址读取失败。' }
+  finally { if (catalogRequest === controller) catalogLoading.value = false }
+}
+async function readPage(index: number, after?: HistoryCursor | CopySyslogCursor) {
+  const requested = queryScope.value
+  if (!requested) return
+  historyRequest?.abort(); clearFacts(); clearNeighbors(); page.value = undefined; syslogPage.value = undefined; error.value = ''; copyNotice.value = ''; loading.value = true
+  const controller = historyRequest = new AbortController()
+  try {
+    if (requested.kind === 'SYSLOG') {
+      if (after && (!stoppedCopy.value || !('received_ns' in after))) throw new Error('Syslog 查询范围不匹配')
+      const result = stoppedCopy.value ? await getCopySyslogHistory(requested, { after: after as CopySyslogCursor | undefined, signal: controller.signal })
+        : await getLiveSyslogReplay(requested, controller.signal)
+      if (historyRequest !== controller || !current(requested, controller)) return
+      syslogPage.value = result
+    } else {
+      if (after && !('received_utc' in after)) throw new Error('历史查询范围不匹配')
+      const result = await getIntegerHistoryIndex(requested, { after: after as HistoryCursor | undefined, signal: controller.signal })
+      if (historyRequest !== controller || !current(requested, controller)) return
+      page.value = result
+    }
+    pageNumber.value = index
+    cursors.value[index] = after
+    cursors.value.splice(index + 1)
+  } catch { if (historyRequest === controller && current(requested, controller)) error.value = '当前历史范围未获批准或暂不可读。未改用旧历史。' }
+  finally { if (historyRequest === controller) loading.value = false }
+}
+function query() {
+  const selected = selection.value
+  clearHistory()
+  if (!selected) return
+  queryScope.value = selected; void readPage(0)
+}
+async function readNeighborPage(index: number, after?: HistoryCursor) {
+  const requested = neighborScope.value
+  if (!requested || !neighborAnchor.value) return
+  neighborRequest?.abort()
+  const controller = neighborRequest = new AbortController()
+  neighborPage.value = undefined; neighborError.value = ''; neighborLoading.value = true
+  try {
+    const result = await getIntegerHistoryIndex(requested, { after, limit: 32, signal: controller.signal })
+    if (neighborRequest !== controller || !current(requested, controller)) return
+    neighborPage.value = result; neighborPageNumber.value = index
+    neighborCursors.value[index] = after; neighborCursors.value.splice(index + 1)
+  } catch { if (neighborRequest === controller && current(requested, controller)) neighborError.value = '相邻已提交索引暂不可读；未推断或补写任何采样。' }
+  finally { if (neighborRequest === controller) neighborLoading.value = false }
+}
+function showNeighbors(row: HistoryIndexItem) {
+  const requested = queryScope.value
+  if (!requested || requested.kind === 'SYSLOG') return
+  clearNeighbors()
+  try {
+    neighborScope.value = nearbyHistorySelection(requested, row)
+    neighborAnchor.value = row
+    void readNeighborPage(0)
+  } catch { neighborError.value = '所选索引已不在当前历史范围内。' }
+}
+function neighborLabel(row: HistoryIndexItem) {
+  if (!neighborScope.value || !neighborAnchor.value) return ''
+  const display = nearbyHistoryDisplay(neighborScope.value, neighborAnchor.value, row)
+  return display.selected ? '所选记录' : `${display.deltaMs > 0 ? '+' : ''}${display.deltaMs} ms`
+}
+const neighborColumns: NcTableColumn<HistoryIndexItem>[] = [
+  { key: 'received_at', label: '接收时间 (UTC+8)', valueType: 'datetime', displayValue: row => format(row.received_at) },
+  { key: 'relative', label: '相对所选接收时刻', displayValue: neighborLabel },
+  { key: 'role', label: '地址角色', displayValue: row => addressLabel(row.role) },
+  { key: 'evidence', label: '证据', displayValue: () => '已提交事实索引' },
+]
+async function readFacts(row: HistoryIndexItem) {
+  const requested = queryScope.value
+  if (!requested || requested.kind !== 'QUICK_PING' || !row.capture_launch_id || row.session_id === null || row.task_id === null) return
+  clearFacts(); factLoading.value = true
+  const controller = factRequest = new AbortController()
+  const prior = row.capture_launch_id === requested.launchId ? undefined : row.capture_launch_id
+  try {
+    const result = await getIntegerQuickPingHistory(requested.siteId, requested.launchId, String(row.task_id), String(row.session_id),
+      { priorLaunchId: prior, receivedFrom: requested.from, receivedBefore: requested.before, limit: 3, signal: controller.signal })
+    if (factRequest !== controller || !current(requested, controller)) return
+    const target = quickPingHistoryTarget(result.target)
+    const evidence = (result as typeof result & { evidence?: unknown }).evidence
+    if (evidence !== undefined && evidence !== 'MANIFEST_BOUND_COMMITTED_FACTS') throw new Error('历史事实证据无效')
+    if (!scopeMatches(result, requested) || result.model !== 'netconsole-v2-integer' || result.schema_version !== 1
+      || integerQuickPingIdText(result.task_id) !== String(row.task_id) || integerQuickPingIdText(result.session_id) !== String(row.session_id)
+      || result.prior_launch_id !== prior || !target || target.deviceId !== requested.deviceId || target.addressId !== requested.addressId || target.role !== requested.role
+      || result.has_more !== false || result.next_cursor !== null || !Array.isArray(result.facts) || result.facts.length > 3
+      || new Set(result.facts.map(fact => fact.probe_sequence)).size !== result.facts.length
+      || result.facts.some(fact => !(fact.probe_sequence === 0 || fact.probe_sequence === 1 || fact.probe_sequence === 2)
+        || typeof fact.received_at !== 'string' || !/(?:Z|[+-]\d{2}:\d{2})$/.test(fact.received_at) || fact.received_at.endsWith('-00:00') || !Number.isFinite(Date.parse(fact.received_at)) || new Date(fact.received_at).toISOString() < requested.from || new Date(fact.received_at).toISOString() >= requested.before
+        || (fact.outcome === 'REPLY' ? typeof fact.rtt_ms !== 'number' || !Number.isFinite(fact.rtt_ms) || fact.rtt_ms < 0 : fact.outcome !== 'NO_REPLY' || fact.rtt_ms !== null))
+      || !result.facts.some(fact => fact.probe_sequence === row.sequence && new Date(fact.received_at).toISOString() === row.received_utc)) throw new Error('历史事实范围不匹配')
+    facts.value = result.facts; historicalAddress.value = target.approvedAddress
+    factEvidence.value = evidence === 'MANIFEST_BOUND_COMMITTED_FACTS' ? 'copy' : 'independent'
+  } catch { if (factRequest === controller && current(requested, controller)) factError.value = '历史采样事实需独立批准，当前不可读。' }
+  finally { if (factRequest === controller) factLoading.value = false }
+}
+async function readHistoryFact(row: HistoryIndexItem) {
+  const requested = queryScope.value
+  if (requested?.kind === 'QUICK_PING') return readFacts(row)
+  if (!requested || requested.kind !== 'HEARTBEAT' || !stoppedCopy.value) return
+  clearFacts(); factLoading.value = true
+  const controller = factRequest = new AbortController()
+  try {
+    const fact = await getCopyHeartbeatFact(requested, row, controller.signal)
+    if (factRequest !== controller || !current(requested, controller)) return
+    heartbeatFact.value = fact
+  } catch { if (factRequest === controller && current(requested, controller)) factError.value = '副本 Heartbeat 采样事实暂不可读。' }
+  finally { if (factRequest === controller) factLoading.value = false }
+}
+function rowKey(row: HistoryIndexItem) { const cursor = historyItemCursor(row, queryScope.value?.kind === 'HEARTBEAT' ? 'HEARTBEAT' : 'QUICK_PING'); return `${cursor.received_utc}:${cursor.collection_id}:${cursor.sequence}` }
+const columns: NcTableColumn<HistoryIndexItem>[] = [
+  { key: 'received_at', label: '接收时间 (UTC+8)', valueType: 'datetime', displayValue: row => format(row.received_at) },
+  { key: 'kind', label: '来源', displayValue: () => kind.value === 'QUICK_PING' ? '快速 Ping' : 'Heartbeat' },
+  { key: 'role', label: '地址角色', displayValue: row => addressLabel(row.role) },
+  { key: 'evidence', label: '证据', displayValue: () => '已提交事实索引' },
+  { key: 'actions', label: '操作', valueType: 'actions', cellKind: 'actions', actionLabels: ['查看采样', '前后采样'] },
+]
+function formatNs(value: string) {
+  const ns = BigInt(value), milliseconds = ns / 1_000_000n
+  return `${format(new Date(Number(milliseconds)).toISOString())}${String(ns % 1_000_000n).padStart(6, '0')}`
+}
+function syslogRowKey(row: MappedSyslogFact) { return `${row.received_ns}:${row.session_id}:${row.raw_stream_id}:${row.sequence}` }
+const syslogColumns: NcTableColumn<MappedSyslogFact>[] = [
+  { key: 'received_ns', label: '接收时间 (UTC+8)', valueType: 'datetime', displayValue: row => formatNs(row.received_ns) },
+  { key: 'source_ip', label: '实际来源 IP', valueType: 'ip' },
+  { key: 'transport', label: '协议' },
+  { key: 'device_time_with_offset', label: '设备时间（原偏移）', displayValue: row => row.device_time_with_offset ?? '未确认' },
+  { key: 'parse_state', label: '解析状态', displayValue: row => row.parse_state === 'PARSED' ? '已解析' : '未解释' },
+  { key: 'message', label: '消息', valueType: 'description', showOverflowTooltip: true, displayValue: row => row.message ?? '未解析消息' },
+]
+async function reviewSelectedRange() {
+  const requested = queryScope.value
+  if (!requested || !visible || reviewing.value || loading.value || !(page.value || syslogPage.value)
+    || (requested.kind === 'SYSLOG' && !stoppedCopy.value)) return
+  const controller = reviewRequest = new AbortController()
+  if (!current(requested, controller)) return
+  rangeReviewKind.value = requested.kind
+  const progress = (result: HistoryReviewResult) => {
+    if (reviewRequest === controller && queryScope.value === requested && visible) rangeReview.value = result
+  }
+  // Existing API clients revalidate every cursor, row, exact selection and authority.
+  if (requested.kind === 'SYSLOG') {
+    await reviewHistoryRange<MappedSyslogFact, CopySyslogCursor>({
+      readPage: (after, limit, signal) => getCopySyslogHistory(requested, { after, limit, signal }),
+      received: row => row.received_ns, cursorKey: cursor => `${cursor.received_ns}:${cursor.session_id}:${cursor.raw_stream_id}:${cursor.sequence}`,
+      compareReceived: (left, right) => BigInt(left) < BigInt(right) ? -1 : BigInt(left) > BigInt(right) ? 1 : 0,
+      pageSize: 64, signal: controller.signal, progress,
+    })
+  } else {
+    await reviewHistoryRange<HistoryIndexItem, HistoryCursor>({
+      readPage: (after, limit, signal) => getIntegerHistoryIndex(requested, { after, limit, signal }),
+      received: row => row.received_utc, cursorKey: cursor => `${cursor.received_utc}:${cursor.collection_id}:${cursor.sequence}`,
+      compareReceived: (left, right) => left.localeCompare(right),
+      pageSize: 100, signal: controller.signal, progress,
+    })
+  }
+  if (reviewRequest === controller) reviewRequest = undefined
+}
+const reviewStatusLabel = computed(() => ({
+  RUNNING: '正在逐页核对', END_REACHED: '已到达本次分页末尾', ROW_LIMIT: '达到核对上限，剩余未核对',
+  CANCELLED: '已停止核对，结果不完整', FAILED: '核对中断，结果不完整',
+})[rangeReview.value?.status ?? 'RUNNING'])
+const formatReviewTime = (value: string | null) => value === null ? '无已核对记录' : rangeReviewKind.value === 'SYSLOG' ? formatNs(value) : format(value)
+
+async function copyCurrentPage() {
+  const requested = queryScope.value, metadata = page.value, syslog = syslogPage.value
+  if (!requested || !visible || loading.value || copying.value || !(metadata?.items.length || syslog?.items.length)) return
+  const controller = new AbortController()
+  if (!current(requested, controller)) return
+  const device = selectedDevice.value?.name ?? '', catalogAddress = selectedAddress.value?.address ?? ''
+  const commonHeaders = ['当前目录设备', '当前目录地址（不代表历史地址）', '证据']
+  let text: string
+  try {
+    text = syslog ? historyPageClipboard([...commonHeaders, '接收时间（UTC+8）', '实际来源 IP', '协议', '设备时间（原偏移）', '解析状态', '消息'],
+      syslog.items.map(row => [device, catalogAddress,
+        syslog.evidence === 'MANIFEST_BOUND_COMMITTED_FACTS' ? '整站副本已提交事实（仅保存映射）' : '独立批准的单个已关段',
+        formatNs(row.received_ns), row.source_ip, row.transport, row.device_time_with_offset, row.parse_state, row.message]))
+      : historyPageClipboard([...commonHeaders, '接收时间（UTC+8）', '来源', '地址角色'],
+        metadata!.items.map(row => [device, catalogAddress, '仅已提交事实索引', format(row.received_at), requested.kind === 'QUICK_PING' ? '快速 Ping' : 'Heartbeat', addressLabel(row.role)]))
+  } catch { copyNotice.value = '当前页无法完整复制，未改变剪贴板。'; return }
+  copying.value = true; copyNotice.value = ''
+  try {
+    const result = await getPlatformAdapter().writeClipboardText(text)
+    if (current(requested, controller) && queryScope.value === requested && page.value === metadata && syslogPage.value === syslog)
+      copyNotice.value = result.success ? '已复制当前页（仅当前可见结果，控制字符已转义）' : '复制当前页失败。'
+  } catch { if (current(requested, controller) && queryScope.value === requested) copyNotice.value = '复制当前页失败。' }
+  finally { copying.value = false }
+}
+watch(deviceId, value => { if (!prefilling) { approvedPrefilled.value = false; void loadDevice(value) } }, { flush: 'sync' })
+watch(selection, () => { if (!prefilling) approvedPrefilled.value = false; clearHistory() }, { flush: 'sync' })
+watch(() => [activeSiteContext.value?.siteId, activeSiteContext.value?.revision, siteContextState.value], () => { if (visible) void refresh() }, { flush: 'sync' })
+onMounted(() => { visible = true; removeListener = onPlatformRuntimeStatusChanged(status => { if (status.state === 'ready' && visible) void refresh(); else reset() }); void refresh() })
+onActivated(() => { if (!visible) { visible = true; void refresh() } })
+onDeactivated(() => { visible = false; reset() })
+onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
+</script>
+
+<template>
+  <section class="playback-workspace" aria-label="历史回放">
+    <header class="playback-heading"><h2>运行回放</h2><el-button :icon="Refresh" :loading="catalogLoading" @click="refresh">刷新</el-button></header>
+    <div class="playback-toolbar">
+      <span>{{ siteName }}</span>
+      <el-select v-model="kind" aria-label="采集来源"><el-option label="快速 Ping" value="QUICK_PING" /><el-option label="Heartbeat" value="HEARTBEAT" /><el-option label="Syslog" value="SYSLOG" /></el-select>
+      <el-input v-model="deviceSearch" maxlength="100" clearable placeholder="设备名称" aria-label="搜索设备" @keyup.enter="searchDevices" @clear="searchDevices" />
+      <el-button :disabled="catalogLoading || !scope" @click="searchDevices">搜索设备</el-button>
+      <el-select v-model="deviceId" filterable :disabled="catalogLoading || !scope" placeholder="选择设备" aria-label="设备"><el-option v-for="device in devices" :key="String(device.device_id)" :value="String(device.device_id)" :label="device.name + (device.retired ? '（已退役）' : '')" /></el-select>
+      <el-button v-if="devicePage > 0" :disabled="catalogLoading" @click="browseDevices(devicePage - 1, deviceCursors[devicePage - 1])">上一批设备</el-button>
+      <el-button v-if="deviceNext !== null" :disabled="catalogLoading" @click="browseDevices(devicePage + 1, deviceNext ?? undefined)">更多设备</el-button>
+      <el-select v-model="addressId" :disabled="!addresses.length || catalogLoading" placeholder="选择管理地址" aria-label="管理地址"><el-option v-for="address in addresses" :key="String(address.address_id)" :value="String(address.address_id)" :label="`${addressLabel(address.role)} · ${address.address}`" /></el-select>
+      <el-button v-if="addressNext !== null" :disabled="catalogLoading" @click="loadDevice(deviceId, addressNext ?? undefined)">更多管理地址</el-button>
+      <el-date-picker v-model="range" type="datetimerange" start-placeholder="开始时间" end-placeholder="结束时间" />
+      <el-button type="primary" :disabled="!selection || catalogLoading" :loading="loading" @click="query">查询回放</el-button>
+    </div>
+    <p v-if="approvedPrefilled" class="playback-boundary">已选定当前局点独立登记的历史范围，可直接查询或搜索其他设备；实际查询仍按已批准范围核验。</p>
+    <p class="playback-boundary">历史回放只读已落盘数据；时间选择器按本机时区，列表以北京时间显示，时间范围最长 31 天，结束时间不含在查询内。索引仅列出已提交事实，不枚举仅原始输出或缺失记录，不能据此推断丢包、在线状态或历史 IP。</p>
+    <el-alert v-if="error" :title="error" type="error" :closable="false" />
+    <p v-if="copyNotice" class="playback-boundary" role="status">{{ copyNotice }}</p>
+    <section v-if="page" aria-label="历史时间轴" class="playback-results">
+      <p class="playback-boundary">{{ selectedDevice?.name }} · 当前目录 {{ selectedAddress?.address }}；历史身份以持久记录为准。</p>
+      <NcDataTable table-id="ground-native-history-timeline" route-key="rail.ground-history-playback" :data="page.items" :columns="columns" :row-key="rowKey" max-height="360" empty-text="当前条件没有已提交事实" auto-height>
+        <template #cell-actions="{ row }"><el-button v-if="kind === 'QUICK_PING' || stoppedCopy" link type="primary" :loading="factLoading" @click="readHistoryFact(row)">查看采样</el-button><span v-else>事实明细暂未接管</span><el-button link type="primary" @click="showNeighbors(row)">前后采样</el-button></template>
+      </NcDataTable>
+      <div class="timeline-controls"><el-button :disabled="loading || copying || !page.items.length" @click="copyCurrentPage">复制当前页</el-button><el-button :disabled="loading || pageNumber === 0" @click="readPage(pageNumber - 1, cursors[pageNumber - 1])">上一页</el-button><span>第 {{ pageNumber + 1 }} 页</span><el-button :disabled="loading || !page.has_more || page.next_cursor === null" @click="readPage(pageNumber + 1, page.next_cursor ?? undefined)">下一页</el-button></div>
+    </section>
+    <section v-if="neighborAnchor || neighborError" class="track" aria-label="同地址相邻采样">
+      <h3>同地址相邻采样</h3>
+      <p v-if="neighborAnchor" class="playback-boundary">所选记录接收时间：{{ format(neighborAnchor.received_at) }}（UTC+8）。仅查询当前设备、同管理地址、同采集来源的前后 5 秒内已提交索引，并裁剪至原查询范围。不代表因果关联或连续丢包，当前页也可能尚未包含所选记录。</p>
+      <el-button @click="clearNeighbors">关闭相邻采样</el-button>
+      <p v-if="neighborLoading" class="playback-boundary" role="status">正在读取相邻索引</p>
+      <el-alert v-if="neighborError" :title="neighborError" type="warning" :closable="false" />
+      <template v-if="neighborPage">
+        <NcDataTable table-id="ground-native-history-neighbors" route-key="rail.ground-history-playback" :data="neighborPage.items" :columns="neighborColumns" :row-key="rowKey" max-height="260" empty-text="该范围没有已提交索引" auto-height />
+        <div class="timeline-controls"><el-button :disabled="neighborLoading || neighborPageNumber === 0" @click="readNeighborPage(neighborPageNumber - 1, neighborCursors[neighborPageNumber - 1])">相邻上一页</el-button><span>相邻第 {{ neighborPageNumber + 1 }} 页</span><el-button :disabled="neighborLoading || !neighborPage.has_more || neighborPage.next_cursor === null" @click="readNeighborPage(neighborPageNumber + 1, neighborPage.next_cursor ?? undefined)">相邻下一页</el-button></div>
+      </template>
+    </section>
+    <section v-if="syslogPage" aria-label="Syslog 历史时间轴" class="playback-results">
+      <p v-if="syslogPage.evidence === 'MANIFEST_BOUND_COMMITTED_FACTS'" class="playback-boundary">整站副本已验证清单内的已提交 Syslog 事实，仅枚举选定设备与地址的已保存映射；不包含未知映射，不推断历史地址角色或无线事件，未重新验证源站 Raw。</p>
+      <p v-else class="playback-boundary">仅读取当前独立批准的一个已关段 Syslog 段（最多 64 条），并按保存的设备/地址身份、接收时间筛选；不代表整站历史，无匹配不代表没有其他事件。</p>
+      <NcDataTable table-id="ground-native-syslog" route-key="rail.ground-history-playback" :data="syslogPage.items" :columns="syslogColumns" :row-key="syslogRowKey" max-height="360" empty-text="当前条件没有匹配的已提交事实" auto-height />
+      <div class="timeline-controls"><el-button :disabled="loading || copying || !syslogPage.items.length" @click="copyCurrentPage">复制当前页</el-button><el-button :disabled="loading || pageNumber === 0" @click="readPage(pageNumber - 1, cursors[pageNumber - 1])">上一页</el-button><span>第 {{ pageNumber + 1 }} 页</span><el-button :disabled="loading || !syslogPage.has_more || syslogPage.next_cursor === null" @click="readPage(pageNumber + 1, syslogPage.next_cursor ?? undefined)">下一页</el-button></div>
+    </section>
+    <section v-if="page || (syslogPage && stoppedCopy) || rangeReview" class="track" aria-label="所选范围核对">
+      <h3>所选范围核对</h3>
+      <p class="playback-boundary">按当前设备、地址及时间范围从第一页逐页核对，最多 {{ MAX_HISTORY_REVIEW_ROWS }} 条；仅核对已提交{{ queryScope?.kind === 'SYSLOG' ? '映射事实' : '事实索引' }}，不保留整个结果集，不推断缺失记录或丢包。{{ stoppedCopy ? '整站副本按已验证清单读取。' : '源站逐页独立核验，不是一个固定快照。' }} 当前未提供全范围文件导出。</p>
+      <el-button :disabled="reviewing || loading || !(page || syslogPage)" @click="reviewSelectedRange">核对所选范围</el-button>
+      <el-button v-if="reviewing" @click="reviewRequest?.abort()">停止核对</el-button>
+      <div v-if="rangeReview" role="status" class="playback-boundary">
+        <div>{{ reviewStatusLabel }} · 已核对 {{ rangeReview.pages }} 页 / {{ rangeReview.rows }} 条</div>
+        <div>最早已核对接收时间（UTC+8）：{{ formatReviewTime(rangeReview.first) }}</div>
+        <div>最近已核对接收时间（UTC+8）：{{ formatReviewTime(rangeReview.last) }}</div>
+      </div>
+    </section>
+    <p v-else-if="syslogPage" class="playback-boundary">当前源站 Syslog 仅获单个已关段读取批准，不提供全范围核对或文件导出。</p>
+    <el-alert v-if="factError" :title="factError" type="warning" :closable="false" />
+    <section v-if="probeChart" class="track" aria-label="已确认探测样本图">
+      <h3>已确认探测样本图</h3>
+      <p class="playback-boundary">{{ heartbeatFact ? '仅所选已提交的一个 Heartbeat 探测。' : '仅所选完整的三个快速 Ping 探测。' }} 各点是实际接收时间与已确认结果，不连线、不推断未观测时段或整体丢包率。</p>
+      <QuickPingChart :rows="probeChart.rows" :interval-ms="0" :active="true" :start="probeChart.start" :end="probeChart.end" discrete-samples />
+    </section>
+    <p v-else-if="facts.length" class="playback-boundary">当前选定范围内采样事实不完整或接收时间无法区分；仅显示已核验明细，不绘制推测曲线。</p>
+    <section v-if="heartbeatFact" class="track" aria-label="Heartbeat 采样明细">
+      <h3>Heartbeat 采样明细</h3><p class="playback-boundary">整站副本已验证清单内的已提交事实，未重新验证源站 Raw。</p>
+      <el-descriptions :column="2" border><el-descriptions-item label="接收时间">{{ format(heartbeatFact.received_at) }}</el-descriptions-item><el-descriptions-item label="实际探测地址">{{ heartbeatFact.observed_target }}</el-descriptions-item><el-descriptions-item label="探测结果">{{ heartbeatFact.outcome === 'REPLY' ? '收到回复' : '未收到回复' }}</el-descriptions-item><el-descriptions-item label="RTT (ms)">{{ heartbeatFact.rtt_ms ?? '未知' }}</el-descriptions-item><el-descriptions-item label="超时设置 (ms)">{{ heartbeatFact.timeout_ms }}</el-descriptions-item></el-descriptions>
+    </section>
+    <section v-if="facts.length" class="track" aria-label="快速 Ping 采样明细">
+      <h3>快速 Ping 采样明细</h3><p class="playback-boundary">历史地址：{{ historicalAddress ?? '未保留字面 IP' }}；{{ factEvidence === 'copy' ? '整站副本已验证清单内的已提交事实，未重新验证源站 Raw。' : '仅显示独立核验的样本。' }}</p>
+      <el-table :data="facts" size="small"><el-table-column label="接收时间"><template #default="{ row }">{{ format(row.received_at) }}</template></el-table-column><el-table-column label="探测结果"><template #default="{ row }">{{ row.outcome === 'REPLY' ? '收到回复' : '未收到回复' }}</template></el-table-column><el-table-column label="RTT (ms)"><template #default="{ row }">{{ row.rtt_ms ?? '未知' }}</template></el-table-column></el-table>
+    </section>
+  </section>
+</template>
+
+<style scoped>
+.playback-workspace{display:flex;flex-direction:column;gap:14px;min-width:0}.playback-heading{display:flex;justify-content:space-between;align-items:center}.playback-heading h2{margin:0;font-size:16px}.playback-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px}.playback-toolbar :deep(.el-select){width:210px}.playback-toolbar :deep(.el-input){max-width:210px}.playback-boundary{margin:0;color:var(--el-text-color-secondary);font-size:13px}.track,.playback-results{border:1px solid var(--el-border-color-light);border-radius:8px;padding:12px;min-width:0}.track h3{margin:0 0 10px;font-size:14px}.timeline-controls{display:flex;align-items:center;gap:10px;margin-top:12px}
+</style>

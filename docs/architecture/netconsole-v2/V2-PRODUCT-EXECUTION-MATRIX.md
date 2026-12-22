@@ -126,3 +126,21 @@ F（G08/G09）与产品接管及 Windows 构建并行。已经证实被替换并
 | M32 独立旧 Syslog 工作区 | DEPRECATE / P2 | R1 / PC-14 | PARTIAL | 旧 Syslog 深链继续跳转；不得默认重新建单独工作区 |
 | M33 历史远端执行 Agent | DEPRECATE / P2 | R0 / PC-01 | PASS_WITH_EVIDENCE_CAVEATS | 仅本地能力的既有禁用边界，不能据此新增远端运行 |
 | M34 完整跨源通信质量模型（V2 新目标） | REFACTOR / P1 | R2 / PC-21 | BLOCKED | 未有跨源车辆质量端到端；先补稳定车辆、AP、区间、时标与血缘 |
+
+## 2026-12-22 15:34 实际产品接管增量（沿用 C15 的 M01–M34）
+
+用户体验确认：成熟主框架已恢复，但内嵌临时验证面板不算正式接管。直接改造原有成熟 Vue 业务布局、组件与独立路由；设备管理不得承担 Syslog、Heartbeat、轨旁 AP、无人值守等业务。内部整数 ID、Host 授权、凭证、时间区间及关联自动处理；不恢复 UUID、旧 DB、旧历史、旧包或双写。成熟业务完整接管后才退役临时验证页和无有效调用的旧实现。以下只更新当前相关模块，其他 C15 状态保持，不重作全量审计。证据基线 `5cbde48f31b63d9dcf11cc2913d66002b63ac639`，候选与正式交付分别记录。六维证据独立，不能将底层或原生测试换算为 L4。
+
+| C15 模块 / 原成熟页面 | 底层架构 | 原生后端 | 正式接线 | 成熟 UI | 实际用户闭环 | 性能/稳定性及下一缺口 |
+| --- | --- | --- | --- | --- | --- | --- | --- |
+| M01 设备管理 `DeviceManagementView.vue`、`DeviceGroupPanel.vue` | 整数 Static 已实现 | Catalog GET/详情可读；安全 writer 未交付 | 原路由仍转入临时 `V2IntegerDeviceManagementView`（PARTIAL） | C2 正在直接复用原布局、操作栏、搜索分页；R3负责安全 CRUD | 尚无完整真实增删改查 L4 | 实机分页/组织/IP查询、稳定整数身份与真实写入异常恢复待验；不得靠前端全库筛选 |
+| M04 组织结构/线路基础 `DeviceGroupPanel.vue` 与原 rail 业务工作区 | Static 整数组织 | Catalog GET 可读 | 仅部分显示 | C2 复用成熟树和实际组织筛选，不能只展示列表 | 编辑、切站、重启未验 L4 | 真实杭9/杭10组织规模、一致性及资源释放待验 |
+| M11 Quick Ping `QuickPingPage.vue` | Tasks/Raw/History 整数基础 | 原生 fping loopback/Raw/Facts 和历史已验证 | 成熟 `GroundUnattendedEntry` 路由已接线（L3） | 已有设备地址、配置、实际历史时窗及图表，R2增强停止与排空 | 尚未固定最新制品真实成熟页面启动/停止/重开；R4负责 | 相同语义真实采集 P50/P95/CPU/RSS 与停机释放需验；不得以内部ID表单或测试计数放行 |
+| M12 Heartbeat `HeartbeatPage.vue`、`HeartbeatSettings.vue` | 整数 Raw/Facts/History | 有独立采集证据 | 原有成熟路由仍待直接接管 | 当前 V2IntegerHeartbeatView 仅临时候选；不得当L4 | 独立页面真实选设备、启停、历史读回未验 | R2/共同Tasks后续；批写、有界并发、低配长稳待验 |
+| M13 Syslog `SyslogPage.vue`、`GroundSyslogDetail.vue` | 整数 Raw/Facts 与TCP/UDP共享任务 | Win同口回环、持久事实链已具证据 | 专属原成熟业务入口待接管 | 当前 V2IntegerSyslogView 为临时；保留原独立业务路由以及无人值守中正式可用链接，不建立重复采集 | 双协议用户启停、排空、重启冷读未验L4 | 队列、背压、丢弃统计、真实磁盘/RSS及长稳待验 |
+| M09 轨旁 AP `TracksideApBusinessView.vue` | 整数 Static/动态事实 | H3C LLDP、FIT-AP Raw/Facts 部分原生链已接入 | 正式业务投影仍PARTIAL | V2TracksideApBusinessPanel 仅临时；恢复原成熟12列、首次发现、零邻居、光衰、统计导出 | 无真实用户完整链路L4 | 千AP、采集/解析/发布与内存、真实Windows验收待验 |
+| M10 无人值守 `GroundUnattendedView.vue`、`GroundUnattendedReplayView.vue` | 原生Tasks/预算/History | QuickPing/HB/Syslog分项已有，统一生命周期部分 | 成熟 quick ping 路由先接入，其余不得回退旧API | 旧成熟工作区直接接管，禁止塞设备页 | 完整启动、停止、排空归档、回放未验 L4 | 多源同任务、资源释放、真实长稳待验 |
+| M19 任务中心（原 TaskCenter 工作区） | Tasks 整数 | 当前事实/任务读取 | R1正式原路由改造中 | 不将新验证面板冒充原任务中心 | 用户操作与原生任务生命周期待验 | 统一状态事件、限频、有界队列及实际资源待验 |
+| M20 多局点与整站 Data（原文件/局点菜单） | 四库及复制持久性机制 | 关闭证据+复制/独立读校验，独立真实只读reader候选待正式集成 | 5cbde48f 原生菜单→明确用户确认→真实clean close→受信复制已接线 | 复用原主框架打开受信副本，C1继续，无新验证UI | 真实Windows独立副本打开、源隔离/重启待验 | 真实大站复制耗时和资源、无覆盖；复杂多机同步延期 |
+
+当前四路 ROG 配置仍为 R1/R2 Luna xhigh、R3/R4 Luna high；C1副本、C2原成熟设备/组织读侧云端独立编码。以上均未将 L4、现场、RC1 上调。后续按业务原页和实际运行证据滚动更新本节，而非不断新增台账。

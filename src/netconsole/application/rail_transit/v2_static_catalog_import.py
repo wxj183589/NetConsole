@@ -8,6 +8,7 @@ from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import 
     IntegerPersistentAddSiteOperator,
     IntegerPersistentAddSitePin,
     IntegerPersistentBootstrapOperator,
+    IntegerPersistentBootstrapPin,
     IntegerPersistentBootstrapResult,
 )
 from netconsole.core.v2_static_snapshot_validation import MAX_SNAPSHOT_BYTES, preflight_static_snapshot
@@ -25,7 +26,7 @@ def validate_static_snapshot_filename(filename: object) -> str:
 
 def import_approved_static_snapshot(
     data_root: Path,
-    approval: IntegerPersistentAddSitePin,
+    approval: IntegerPersistentAddSitePin | IntegerPersistentBootstrapPin,
     *,
     inbox: Path,
     inbox_volume_id: str,
@@ -35,10 +36,14 @@ def import_approved_static_snapshot(
     """Explicit operator boundary; never derive approval from the incoming file.
 
     The caller must supply separately approved DATA/site/digest and inbox identity
-    pins. This service neither selects a site for launch nor creates an enrollment.
+    pins. A BootstrapPin is for the first site in a new empty DATA root only;
+    an AddSitePin requires an existing separately approved primary READY site.
+    This service neither selects a site for launch nor creates an enrollment.
     """
-    if type(approval) is not IntegerPersistentAddSitePin or not isinstance(data_root, Path):
+    if type(approval) not in {IntegerPersistentAddSitePin, IntegerPersistentBootstrapPin} or not isinstance(data_root, Path):
         raise ValueError("independently approved DATA and candidate site are required")
+    first_site = type(approval) is IntegerPersistentBootstrapPin
+    candidate = approval if first_site else approval.candidate
     filename = validate_static_snapshot_filename(filename)
     if (
         type(inbox_volume_id) is not str or not re.fullmatch("[0-9a-f]{16}", inbox_volume_id)
@@ -59,9 +64,12 @@ def import_approved_static_snapshot(
         if f"{int(identity.volume):016x}" != source.volume_id:
             raise ValueError("Static import file crossed the approved volume")
         raw = source.api.read_snapshot(handle, source.api.snapshot_length(handle, MAX_SNAPSHOT_BYTES))
-    snapshot = preflight_static_snapshot(raw, expected_site_id=approval.candidate.site_id_int)
+    snapshot = preflight_static_snapshot(raw, expected_site_id=candidate.site_id_int)
     if not snapshot.records.get("site_profile"):
         raise ValueError("initial import requires a schema 3 or 4 Static Snapshot")
-    # A2 checks the independent digest, the actual DATA identity, both site
-    # IDs and the primary READY receipt, then publishes only to an absent site.
+    # The selected existing operator independently checks the digest and actual
+    # DATA identity. First import insists on a completely empty root; additive
+    # import checks both site IDs and the primary READY receipt.
+    if first_site:
+        return IntegerPersistentBootstrapOperator(data_root, approval, raw).construct()
     return IntegerPersistentAddSiteOperator(data_root, approval, raw).construct()

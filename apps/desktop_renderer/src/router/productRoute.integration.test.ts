@@ -53,8 +53,24 @@ describe('V2 product route integration', () => {
     expect(router.currentRoute.value.name).toBe('ground-unattended')
     expect(router.currentRoute.value.query).toEqual({ tab: 'quick-ping' })
 
+    for (const [path, name] of [
+      ['/ac-management', 'ac-controllers'],
+      ['/ac-management/fit-aps', 'ac-controllers'],
+      ['/rail-transit/infrastructure', 'rail-transit-infrastructure'],
+      ['/rail-transit/trackside-ap-business', 'rail-trackside-ap-business'],
+      ['/rail-transit/ground-unattended-replay', 'ground-unattended-replay'],
+      ['/rail-transit/history-v2', 'rail-history-v2'],
+      ['/storage-management', 'site-storage'],
+    ]) {
+      await router.push(path)
+      expect(router.currentRoute.value.name).toBe(name)
+    }
+
     await router.push('/rail-transit/ground-unattended?tab=syslog')
     expect(router.currentRoute.value.name).toBe('ground-unattended')
+
+    await router.push('/ac-management/extensions')
+    expect(router.currentRoute.value.name).toBe('v2-product-unavailable')
 
     await router.push('/tasks')
     expect(router.currentRoute.value.name).toBe('tasks')

@@ -3,6 +3,7 @@
 from contextlib import closing
 from ipaddress import ip_address
 import sqlite3
+import re
 
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_foundation import _verify_formal_syslog_schema
@@ -133,3 +134,66 @@ def require_unused_native_syslog_scope(site, run_id: int, session_id: int, raw_s
             (require_id(run_id), require_id(session_id), require_id(raw_stream_id)),
         ).fetchone() is not None:
             raise ValueError("Syslog run/session/Raw stream already contain History")
+
+
+# A stopped copy grants reads of its manifest-bound committed History, not
+# the original source's Raw witness or the current Static role. Syslog's
+# schema records a mapped device/address and receive nanoseconds, not role,
+# source/generation IDs, capture launch or persisted typed radio events.
+_COPY_COLUMNS = (
+    "session_id,raw_stream_id,sequence,run_id,segment_id,transport,source_ip,"
+    "source_port,received_ns,raw_size,raw_sha256,receipt_sha256,parse_state,"
+    "format,priority,message,reported_time_text,device_time_with_offset,device_id,address_id,mapping_state"
+)
+_COPY_SCOPE = (
+    " FROM syslog_facts WHERE device_id=? AND address_id=? AND mapping_state='MAPPED'"
+    " AND received_ns>=? AND received_ns<?"
+)
+
+
+def read_stopped_copy_syslog_facts(site, *, device_id, address_id, received_from_ns,
+                                  received_before_ns, after=None, limit=32):
+    """One bounded committed page; never reconstruct identities or read Raw."""
+    require_id(device_id)
+    require_id(address_id)
+    if (type(received_from_ns) is not int or type(received_before_ns) is not int
+            or not 0 <= received_from_ns < received_before_ns <= (1 << 63) - 1
+            or received_before_ns - received_from_ns > 31 * 86_400 * 10**9
+            or type(limit) is not int or not 1 <= limit <= 64):
+        raise ValueError("bounded copied Syslog time range required")
+    params = (device_id, address_id, received_from_ns, received_before_ns)
+    with closing(site._open("history")) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        _verify_formal_syslog_schema(db, "history")
+        db.execute("BEGIN")
+        where = _COPY_SCOPE
+        if after is not None:
+            if (type(after) is not tuple or len(after) != 4
+                    or type(after[0]) is not int or not received_from_ns <= after[0] < received_before_ns):
+                raise PermissionError("copied Syslog cursor outside selected scope")
+            for value in after[1:]:
+                require_id(value)
+            if db.execute("SELECT 1" + where +
+                          " AND (received_ns,session_id,raw_stream_id,sequence)=(?,?,?,?) LIMIT 2",
+                          (*params, *after)).fetchall() != [(1,)]:
+                raise PermissionError("copied Syslog cursor is not a committed selected observation")
+            where += " AND (received_ns,session_id,raw_stream_id,sequence)>(?,?,?,?)"
+            # The cursor was independently found within the selected range.
+            # Seek an optional time index at its stamp, retaining strict tie-breaking.
+            params = (device_id, address_id, after[0], received_before_ns, *after)
+        rows = tuple(db.execute(
+            "SELECT " + _COPY_COLUMNS + where +
+            " ORDER BY received_ns,session_id,raw_stream_id,sequence LIMIT ?", (*params, limit + 1),
+        ))
+        for row in rows:
+            for value in row[:5]:
+                require_id(value)
+            if (row[-3:] != (device_id, address_id, "MAPPED")
+                    or not received_from_ns <= row[8] < received_before_ns
+                    or row[5] not in {"TCP", "UDP"} or str(ip_address(row[6])) != row[6]
+                    or not 1 <= row[7] <= 65535 or row[9] < 0
+                    or any(re.fullmatch("[a-f0-9]{64}", value) is None for value in row[10:12])):
+                raise ValueError("copied Syslog Fact differs from selected committed scope")
+        if not site.active():
+            raise ValueError("stopped copy lease ended")
+        return rows[:limit], len(rows) > limit

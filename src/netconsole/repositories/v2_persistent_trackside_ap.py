@@ -154,7 +154,12 @@ def _read_current(static, dynamic, site_id, page):
         key = row[0], peer["local_interface"], peer.get("neighbor_mac")
         old = candidates[ap].get(key)
         if old is None or row[4] > old[0]:
-            candidates[ap][key] = row[4], peer
+            candidates[ap][key] = row[4], peer, row[1]
+        elif row[4] == old[0] and old[2] != row[1]:
+            # The same port/MAC remains an unambiguous association; equally
+            # recent evidence from different management addresses does not
+            # identify one exact LLDP snapshot to drill down into.
+            candidates[ap][key] = old[0], old[1], None
 
     reported_optical = defaultdict(list)
     for ap, address, interface, ac, source, generation, stamp, rx, tx, proof in optical:
@@ -173,12 +178,56 @@ def _read_current(static, dynamic, site_id, page):
     return devices, candidates, ambiguous, reported_optical, len([row for row in zero if is_current_switch(row)])
 
 
-def read_trackside_ap_business(site, *, after_id: int | None = None, limit: int = _MAX_PAGE) -> dict:
+def _validate_inventory_filters(ap_name: str | None, station: str | None, station_id: int | None) -> None:
+    if station_id is not None:
+        require_id(station_id)
+        if station is not None:
+            raise ValueError("station name and identity cannot both filter inventory")
+    for value in (ap_name, station):
+        if value is not None and (
+            type(value) is not str or not value or len(value) > 200
+            or value != value.strip() or any(ord(char) < 32 for char in value)
+        ):
+            raise ValueError("invalid trackside AP inventory filter")
+
+
+def read_trackside_ap_inventory_summary(
+    site, *, ap_name: str | None = None, station: str | None = None, station_id: int | None = None,
+) -> dict:
+    """Filtered Static resource counts, not online status or inferred reachability."""
+    if not site.active():
+        raise ValueError("invalid active trackside AP summary scope")
+    _validate_inventory_filters(ap_name, station, station_id)
+    with closing(site._open("static")) as static:
+        static.execute("PRAGMA trusted_schema=OFF")
+        static.execute("PRAGMA query_only=ON")
+        static.execute("BEGIN")
+        total, planned, grouped, linked = static.execute(
+            """SELECT COUNT(*),
+                      COUNT(CASE WHEN EXISTS(SELECT 1 FROM fit_ap_segments s WHERE s.fit_ap_id=ap.device_id) THEN 1 END),
+                      COUNT(org.org_id), COUNT(ac.device_id)
+               FROM devices ap
+               LEFT JOIN organizations org ON org.org_id=ap.org_id AND org.kind IN ('station','depot','parking_yard')
+               LEFT JOIN fit_ap_ac rel ON rel.fit_ap_id=ap.device_id
+               LEFT JOIN devices ac ON ac.device_id=rel.ac_id AND ac.kind='ac' AND ac.retired=0
+               WHERE ap.kind='fit_ap' AND ap.retired=0
+                 AND (? IS NULL OR instr(lower(ap.name),lower(?))>0)
+                 AND (? IS NULL OR org.name=?) AND (? IS NULL OR org.org_id=?)""",
+            (ap_name, ap_name, station, station, station_id, station_id),
+        ).fetchone()
+    return {"inventory_count": total, "planned_count": planned, "assigned_station_count": grouped, "linked_ac_count": linked}
+
+
+def read_trackside_ap_business(
+    site, *, after_id: int | None = None, limit: int = _MAX_PAGE,
+    ap_name: str | None = None, station: str | None = None, station_id: int | None = None,
+) -> dict:
     """One exact site page. Static rows remain visible even if Dynamic is unavailable."""
     if after_id is not None:
         require_id(after_id)
     if type(limit) is not int or not 1 <= limit <= _MAX_PAGE or not site.active():
         raise ValueError("invalid active trackside AP page scope")
+    _validate_inventory_filters(ap_name, station, station_id)
     with closing(site._open("static")) as static:
         static.execute("PRAGMA trusted_schema=OFF")
         static.execute("PRAGMA query_only=ON")
@@ -191,7 +240,10 @@ def read_trackside_ap_business(site, *, after_id: int | None = None, limit: int 
                LEFT JOIN fit_ap_ac rel ON rel.fit_ap_id=ap.device_id
                LEFT JOIN devices ac ON ac.device_id=rel.ac_id AND ac.kind='ac' AND ac.retired=0
                WHERE ap.kind='fit_ap' AND ap.retired=0 AND ap.device_id>?
-               ORDER BY ap.device_id LIMIT ?""", (after_id or 0, limit + 1),
+                 AND (? IS NULL OR instr(lower(ap.name),lower(?))>0)
+                 AND (? IS NULL OR org.name=?) AND (? IS NULL OR org.org_id=?)
+               ORDER BY ap.device_id LIMIT ?""",
+            (after_id or 0, ap_name, ap_name, station, station, station_id, station_id, limit + 1),
         ).fetchall()
         page = rows[:limit]
         facts_available = "dynamic" in site.domains
@@ -218,10 +270,10 @@ def read_trackside_ap_business(site, *, after_id: int | None = None, limit: int 
                 "ambiguous" if len(optics) > 1 else "not_observed" if not optics else
                 "rx_unavailable" if optics[0][1] is None else "observed"
             )
-            switch_name = interface = mac = rx = lldp_time = optical_time = None
+            switch_name = interface = mac = rx = lldp_time = optical_time = switch_id = switch_address_id = None
             if association == "reported_ip_match":
-                (switch, interface, reported_mac), (lldp_time, _peer) = next(iter(ll.items()))
-                switch_name = devices[switch][0]
+                (switch_id, interface, reported_mac), (lldp_time, _peer, switch_address_id) = next(iter(ll.items()))
+                switch_name = devices[switch_id][0]
                 mac = reported_mac if reported_mac is not None and _MAC.fullmatch(reported_mac) else None
             if optical_state in {"observed", "rx_unavailable"}:
                 optical_time, rx = optics[0]
@@ -231,6 +283,8 @@ def read_trackside_ap_business(site, *, after_id: int | None = None, limit: int 
             # either optical threshold verdict; those fields are explicitly null.
             items.append({
                 "fit_ap_id": encode_id(ap), "ac_id": None if ac is None else encode_id(ac),
+                "switch_device_id": None if switch_id is None else encode_id(switch_id),
+                "switch_address_id": None if switch_address_id is None else encode_id(switch_address_id),
                 "planning_state": "segment_recorded" if planned else "not_recorded",
                 "association_state": association, "ap_optical_state": optical_state,
                 "lldp_observed_at_ns": None if lldp_time is None else str(lldp_time),

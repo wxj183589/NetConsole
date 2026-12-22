@@ -1,0 +1,75 @@
+import { describe, expect, it } from 'vitest'
+import { approvedWmeshScope, nativeWmeshEvidenceCsv, selectNativeWmeshHistory, type NativeWmeshSelection } from './nativeWmeshHistory'
+import type { IntegerSyslogHistoryFact, IntegerSyslogHistoryPage } from '../../api/v2IntegerSyslog'
+
+const binding = { siteId: '41', launchId: 'a'.repeat(32) }
+const discovery = { site_id: 41, launch_id: binding.launchId, capture_launch_id: 'b'.repeat(32), run_id: 2, session_id: 3, raw_stream_id: 4, segment_id: 5 }
+const scope = approvedWmeshScope(binding, discovery)
+const selection: NativeWmeshSelection = { deviceId: '9007199254740993', addressId: '23', address: '192.0.2.2', role: 'BACKUP',
+  startTime: '2026-12-22T00:00:00Z', endTime: '2026-12-22T00:01:00Z' }
+const lower = BigInt(Date.parse(selection.startTime)) * 1_000_000n
+const upper = BigInt(Date.parse(selection.endTime)) * 1_000_000n
+const row: IntegerSyslogHistoryFact = {
+  sequence: 1, transport: 'TCP', source_ip: selection.address, source_port: 514,
+  received_ns: String(lower), device_id: selection.deviceId, address_id: 23, mapping_state: 'MAPPED', parse_state: 'OK', format: 'RFC3164', priority: 13,
+  message: 'switch original', reported_time_text: 'Dec 21 21:12:01', device_time_with_offset: null,
+  radio_event: { state: 'PARTIAL', family: 'WMESH', event_type: 'MESH_ACTIVELINK_SWITCH', peer_mac: '02:00:00:00:00:01',
+    previous_peer_mac: null, reported_rssi: 0, previous_reported_rssi: null, interface_name: null, physical_state: null, reason_code: null,
+    switch_reason_code: 0, old_active_link_missing: null },
+}
+const page = (items: IntegerSyslogHistoryFact[]): IntegerSyslogHistoryPage => ({ ...discovery, items, has_more: false, next_cursor: null })
+
+describe('native bounded WMESH history', () => {
+  it('preserves exact selected address and receive time; does not infer role, direction or device time', () => {
+    const other = { ...row, sequence: 2, source_ip: '192.0.2.1', address_id: 22 }
+    const unmapped = { ...row, sequence: 3, mapping_state: 'AMBIGUOUS', address_id: null }
+    const before = { ...row, sequence: 4, received_ns: String(lower - 1n) }
+    const end = { ...row, sequence: 5, received_ns: String(upper) }
+    const last = { ...row, sequence: 6, received_ns: String(upper - 1n) }
+    const selected = selectNativeWmeshHistory(binding, scope, selection, page([row, other, unmapped, before, end, last]))
+    expect(selected).toEqual([row, last])
+    expect(selected[0]?.reported_time_text).toBe('Dec 21 21:12:01')
+    expect(selected[0]?.radio_event?.previous_peer_mac).toBeNull()
+    expect(selected[0]?.radio_event?.reported_rssi).toBe(0)
+  })
+  it('fails closed on missing approval, wrong launch, mismatched segment, truncated or stale facts', () => {
+    expect(() => approvedWmeshScope(binding, {})).toThrow()
+    expect(() => approvedWmeshScope(binding, { ...discovery, launch_id: 'x' })).toThrow()
+    expect(() => selectNativeWmeshHistory(binding, scope, selection, { ...page([row]), segment_id: 6 })).toThrow()
+    expect(() => selectNativeWmeshHistory(binding, scope, selection, { ...page([row]), has_more: true, next_cursor: 1 })).toThrow()
+    expect(() => selectNativeWmeshHistory(binding, scope, selection, page([row, row]))).toThrow()
+    expect(() => selectNativeWmeshHistory(binding, scope, selection, page([{ ...row, received_ns: 'bad' }]))).toThrow()
+  })
+})
+
+it('keeps link establishment, link disconnection and active-link switch distinct from the same approved segment', () => {
+  const up = { ...row, sequence: 2, radio_event: { ...row.radio_event!, event_type: 'MESH_LINKUP' } }
+  const down = { ...row, sequence: 3, radio_event: { ...row.radio_event!, event_type: 'MESH_LINKDOWN' } }
+  const evidence = page([row, up, down])
+  expect(selectNativeWmeshHistory(binding, scope, { ...selection, eventType: 'MESH_ACTIVELINK_SWITCH' }, evidence)).toEqual([row])
+  expect(selectNativeWmeshHistory(binding, scope, { ...selection, eventType: 'MESH_LINKUP' }, evidence)).toEqual([up])
+  expect(selectNativeWmeshHistory(binding, scope, { ...selection, eventType: 'MESH_LINKDOWN' }, evidence)).toEqual([down])
+})
+
+it('copies only approved evidence with nanosecond UTC receive time, original device clock and safe spreadsheet quoting', () => {
+  const fact = { ...row, received_ns: String(lower + 123456789n), message: '=HYPERLINK("https://example.invalid", "log")\nnext' }
+  const csv = nativeWmeshEvidenceCsv([fact], selection, 'MR, A')
+  expect(csv).toContain('"MR, A","备用","192.0.2.2","2026-12-22T00:00:00.123456789Z","Dec 21 21:12:01",""')
+  expect(csv).toContain('"0"')
+  expect(csv).toContain(`"'=HYPERLINK(""https://example.invalid"", ""log"")\nnext"`)
+  expect(csv).not.toContain(selection.deviceId)
+  expect(csv).not.toContain('undefined')
+})
+
+it('queries actual MR log text even without radio classification while preserving exact address and receive time', () => {
+  const unmatched = { ...row, sequence: 2, source_ip: '192.0.2.1', address_id: 22, radio_event: null, message: 'UNSUPPORTED reboot' }
+  const unknown = { ...row, sequence: 3, mapping_state: 'AMBIGUOUS', address_id: null, radio_event: null, message: 'reboot' }
+  const parsed = { ...row, sequence: 4, radio_event: null, parse_state: 'UNSUPPORTED', message: 'Unexpected REBOOT condition' }
+  const outside = { ...parsed, sequence: 5, received_ns: String(upper) }
+  const selectionForLogs: NativeWmeshSelection = { ...selection, eventType: 'MR_LOG', keyword: ' reboot ' }
+  const result = selectNativeWmeshHistory(binding, scope, selectionForLogs, page([row, unmatched, unknown, parsed, outside]))
+  expect(result).toEqual([parsed])
+  expect(nativeWmeshEvidenceCsv(result, selectionForLogs, 'MR-A')).toContain('"UNSUPPORTED"')
+  expect(selectNativeWmeshHistory(binding, scope, { ...selectionForLogs, keyword: '' }, page([row, parsed]))).toEqual([row, parsed])
+  expect(() => selectNativeWmeshHistory(binding, scope, { ...selectionForLogs, keyword: 'x'.repeat(257) }, page([row]))).toThrow()
+})

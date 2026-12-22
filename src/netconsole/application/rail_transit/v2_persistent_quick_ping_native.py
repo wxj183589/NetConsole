@@ -167,6 +167,11 @@ class _FiniteNativeChild:
                 raise item
             yield item
 
+    def request_stop(self) -> None:
+        # Stop the owned process, not the output pump. Bytes already accepted
+        # by the pipe or bounded queue still need to reach durable Raw.
+        _stop_process(self._process)
+
     def finish(self) -> int | None:
         if self._status is not None:
             return self._status
@@ -262,6 +267,13 @@ class WindowsDesktopQuickPingAdapter:
 
     def run(self) -> BoundedQuickPingRawRun:
         return self._owner.run(_spawn_desktop, allow_unreachable=True)
+
+    @property
+    def raw_records(self) -> int:
+        return self._owner.received_count
+
+    def request_stop(self) -> bool:
+        return self._owner.request_stop()
 
     def release_after_confirmed_exit(self) -> bool:
         return self._owner.release_after_confirmed_exit()

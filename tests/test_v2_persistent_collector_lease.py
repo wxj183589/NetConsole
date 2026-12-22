@@ -1344,3 +1344,31 @@ def test_product_current_tasks_reads_exact_persisted_state_without_mutation(fact
         revoked = True
         assert read()["quick_ping_task"] == {"status": "NOT_AUTHORIZED", "task": None}
     assert _head_task(tasks) == ("COMPLETED",)
+
+
+def test_bounded_stop_preserves_all_buffered_raw_without_claiming_completion(bounded_owner):
+    from netconsole.application.rail_transit.v2_persistent_quick_ping_runner import QuickPingStopped
+
+    owner, _tasks, paths, writes, exclusive = bounded_owner
+    records = (b'first\n', b'already accepted\r\n')
+
+    class Child:
+        stopped = False
+
+        def request_stop(self):
+            self.stopped = True
+
+        def records(self):
+            yield (records[0], _RAW_TIME, 100)
+            assert owner.request_stop() and self.stopped
+            yield (records[1], _RAW_TIME, 100)
+
+        def finish(self):
+            assert exclusive and writes == paths[1:]
+            return -1
+
+    with pytest.raises(QuickPingStopped):
+        owner.run(lambda *_: Child())
+    assert owner.received_count == 2 and not exclusive
+    assert [paths[1].read_bytes(), paths[3].read_bytes()] == list(records)
+    assert owner.release_after_confirmed_exit()

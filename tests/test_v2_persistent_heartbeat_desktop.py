@@ -220,3 +220,60 @@ def test_failed_tool_preflight_never_attempts_native_start(monkeypatch, tmp_path
     app.start()
     _wait(lambda: budget.snapshot().active == 0)
     assert app.state == "FAILED" and app.readback() == ()
+
+
+@pytest.mark.parametrize("fault", [None, "occupied-fact", "occupied-raw", "wrong-generation"])
+def test_native_admission_batches_fresh_facts_only_after_all_raw_preflights(monkeypatch, tmp_path, fault):
+    from contextlib import nullcontext
+    from netconsole.repositories.v2_persistent_heartbeat_facts import read_native_heartbeat_facts
+
+    approval, seals, folder, directory, _ = _run_fixture(monkeypatch, tmp_path)
+    history = directory / "history.sqlite3"
+    if fault == "occupied-fact":
+        with closing(sqlite3.connect(history)) as db, db:
+            db.execute("INSERT INTO heartbeat_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (
+                21, 2, 12, 3, 4, 1, 2, "PRIMARY", "192.0.2.9", _STAMP, 2,
+                "REPLY", 12.25, 500, "1" * 64,
+            ))
+    elif fault == "occupied-raw":
+        (folder / "2.raw").write_bytes(b"existing evidence")
+    elif fault == "wrong-generation":
+        approval = replace(approval, slots=tuple(replace(slot, generation_id=5) for slot in approval.slots))
+
+    events = []
+    preflight = hb._publish_approved_empty_pair
+
+    def check_raw(*args, **kwargs):
+        assert kwargs["payload"] is None and kwargs["receipt"] is None
+        preflight(*args, **kwargs)
+        events.append(("raw", kwargs["sequence"]))
+
+    def check_facts(site, selection):
+        assert events == [("raw", 1), ("raw", 2)]
+        assert selection == (((21, 1), None), ((21, 2), None))
+        events.append(("facts", selection))
+        return read_native_heartbeat_facts(site, selection)
+
+    def claim():
+        assert events[-1][0] == "facts"
+        events.append(("claim", None))
+
+    monkeypatch.setattr(hb, "_publish_approved_empty_pair", check_raw)
+    monkeypatch.setattr(adapter, "read_native_heartbeat_facts", check_facts)
+    approval = replace(approval, hold_operator_approval=nullcontext, claim_operator_run=claim)
+    durable = adapter.NativeHeartbeatDurable(approval)
+    before = history.read_bytes(), tuple(path.read_bytes() for path in sorted(folder.iterdir()))
+    if fault is None:
+        durable.admit(12, 21, "192.0.2.9")
+        assert [event[0] for event in events] == ["raw", "raw", "facts", "claim"]
+        durable.close_after_confirmed_exit()
+    else:
+        with pytest.raises((PermissionError, ValueError)):
+            durable.admit(12, 21, "192.0.2.9")
+        assert [event[0] for event in events] == {
+            "occupied-fact": ["raw", "raw", "facts"], "occupied-raw": ["raw"], "wrong-generation": [],
+        }[fault]
+    assert not seals
+    assert before == (history.read_bytes(), tuple(path.read_bytes() for path in sorted(folder.iterdir())))
+    with pytest.raises(RuntimeError, match="one-use"):
+        durable.admit(12, 21, "192.0.2.9")

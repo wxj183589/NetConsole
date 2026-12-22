@@ -12,7 +12,9 @@ import { setAppLocale } from '../../i18n/runtime'
 import { resetUserSelectedExportForTests } from '../../composables/useUserSelectedExport'
 import { useTaskStore } from '../../stores/tasks'
 import { BEFORE_SITE_SWITCH_EVENT, SITE_CONTEXT_CHANGED_EVENT, coordinateSiteSwitch, notifyBeforeSiteSwitch } from '../../workspace/site-switch'
-import { clearSiteContext } from '../../stores/siteContext'
+import { clearSiteContext, markSiteContextSwitching, setActiveSiteContext, setSiteContextMode } from '../../stores/siteContext'
+import type { TracksideApBusinessPage as NativePage, TracksideApBusinessRow as NativeRow } from '../../api/v2TracksideApScope'
+import { TRACKSIDE_AP_COLUMNS } from '../../api/v2TracksideApScope'
 import type {
   TracksideApBusinessPage,
   TracksideApBusinessRow,
@@ -41,6 +43,7 @@ const api = vi.hoisted(() => ({
   updateTracksideWpsTarget: vi.fn(),
   tracksideApBusinessDownloadRequest: vi.fn(),
 }))
+const nativeApi = vi.hoisted(() => ({ getTracksideApBusinessPage: vi.fn(), getTracksideApInventorySummary: vi.fn(), listIntegerCatalogOrganizations: vi.fn(), getIntegerCatalogDevice: vi.fn(), getFitApOpticalPage: vi.fn(), getSwitchLldpPage: vi.fn() }))
 const taskApi = vi.hoisted(() => ({
   acknowledgeAllTaskAlerts: vi.fn(),
   acknowledgeTask: vi.fn(),
@@ -58,6 +61,7 @@ const platformMocks = vi.hoisted(() => ({
   openExternalUrl: vi.fn(),
   writeClipboardText: vi.fn(),
   hostType: 'browser' as 'browser' | 'electron',
+  runtimeBinding: undefined as { siteId: string; launchId: string } | undefined,
 }))
 const confirmMocks = vi.hoisted(() => ({
   confirm: vi.fn(async () => true),
@@ -80,10 +84,20 @@ const consoleMocks = vi.hoisted(() => ({
 }))
 
 vi.mock('../../api/tracksideApBusiness', () => api)
+vi.mock('../../api/v2TracksideAp', () => ({ getTracksideApBusinessPage: nativeApi.getTracksideApBusinessPage, getTracksideApInventorySummary: nativeApi.getTracksideApInventorySummary }))
+vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: nativeApi.getSwitchLldpPage }))
+vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: nativeApi.getFitApOpticalPage }))
+vi.mock('../../api/v2IntegerCatalog', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../api/v2IntegerCatalog')>(),
+  listIntegerCatalogOrganizations: nativeApi.listIntegerCatalogOrganizations,
+  getIntegerCatalogDevice: nativeApi.getIntegerCatalogDevice,
+}))
 vi.mock('../../api/tasks', () => taskApi)
 vi.mock('../../api/siteStorage', () => siteApi)
 vi.mock('../../platform/runtime', () => ({
   downloadBackendResource: platformMocks.downloadBackendResource,
+  getRuntimeConfig: () => ({ hostType: platformMocks.hostType, integerPersistentReadOnly: platformMocks.runtimeBinding }),
+  onPlatformRuntimeStatusChanged: () => () => undefined,
   getPlatformAdapter: () => ({
     hostType: platformMocks.hostType,
     chooseSavePath: platformMocks.chooseSavePath,
@@ -420,6 +434,7 @@ const NcDataTableStub = defineComponent({
         <slot name="cell-ap_device_optical_status" :row="row" />
         <slot name="cell-ap_optical_status" :row="row" />
         <slot name="cell-optical_severity" :row="row" />
+        <slot name="cell-ap_name" :row="row" />
         <slot name="cell-actions" :row="row" />
       </div>
       <div v-if="showSummary" class="table-summary" data-testid="nc-data-table-summary" />
@@ -590,6 +605,18 @@ describe('TracksideApBusinessView mounted behavior', () => {
       path: 'D:\\operator\\宁波地铁12号线_轨旁AP业务_20260721_234501.xlsx',
     })
     platformMocks.hostType = 'browser'
+    platformMocks.runtimeBinding = undefined
+    nativeApi.getTracksideApBusinessPage.mockReset()
+    nativeApi.getTracksideApInventorySummary.mockReset()
+    nativeApi.getTracksideApInventorySummary.mockImplementation(async (scope: { siteId: string; launchId: string }) => ({
+      site_id: scope.siteId, launch_id: scope.launchId, inventory_count: 2, planned_count: 1, assigned_station_count: 1, linked_ac_count: 0,
+    }))
+    nativeApi.listIntegerCatalogOrganizations.mockReset()
+    nativeApi.getIntegerCatalogDevice.mockReset()
+    nativeApi.getFitApOpticalPage.mockReset()
+    nativeApi.getSwitchLldpPage.mockReset()
+    setSiteContextMode('legacy')
+    clearSiteContext()
     siteApi.getActiveSite.mockReset()
     siteApi.getActiveSite.mockResolvedValue({ site_id: 'demo', display_name: '宁波地铁12号线' })
     terminalMocks.preflightDeviceTerminalTargets.mockReset()
@@ -614,10 +641,161 @@ describe('TracksideApBusinessView mounted behavior', () => {
   })
 
   afterEach(() => {
+    setSiteContextMode('legacy')
+    clearSiteContext()
     resetRendererFeaturesForTest()
     setAppLocale('zh_CN')
     vi.mocked(ElMessageBox.confirm).mockRestore()
     vi.useRealTimers()
+  })
+
+  it('runs the original mature workspace on scoped integer inventory, real global filters and no legacy calls', async () => {
+    const a = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
+    const b = { siteId: '9007199254740994', launchId: 'b'.repeat(32) }
+    platformMocks.hostType = 'electron'
+    platformMocks.runtimeBinding = a
+    setSiteContextMode('v2-product')
+    setActiveSiteContext({ site_id: a.siteId, revision: a.launchId })
+    const row: NativeRow = {
+      fit_ap_id: '9007199254740995', ac_id: null, planning_state: 'not_recorded',
+      association_state: 'not_observed', ap_optical_state: 'observed',
+      lldp_observed_at_ns: null, ap_optical_observed_at_ns: '101',
+      site: 'TEST station', device_name: null, switch_vendor: null, interface_name: null,
+      link_status: null, ap_mac: null, ap_name: 'TEST unplanned AP', switch_rx_power: null,
+      switch_optical_status: null, ap_rx_power: 0, ap_optical_status: null, updated_at: '101',
+    }
+    const first: NativePage = {
+      site_id: a.siteId, launch_id: a.launchId, items: [row], next_cursor: row.fit_ap_id,
+      facts_status: 'available', verified_zero_switch_observations: 1,
+    }
+    let completeLate!: (page: NativePage) => void
+    nativeApi.getTracksideApBusinessPage.mockResolvedValueOnce(first)
+      .mockResolvedValueOnce(first)
+      .mockReturnValueOnce(new Promise<NativePage>((resolve) => { completeLate = resolve }))
+      .mockResolvedValueOnce({ ...first, site_id: b.siteId, launch_id: b.launchId, items: [], next_cursor: null })
+    nativeApi.listIntegerCatalogOrganizations.mockImplementation(async (siteId: string, options: { afterId?: string }) => ({
+      site_id: siteId, launch_id: platformMocks.runtimeBinding?.launchId,
+      items: options.afterId ? [{ org_id: 2, name: 'TEST station', kind: 'depot', parent_org_id: null }]
+        : [{ org_id: 1, name: 'TEST station', kind: 'station', parent_org_id: null }],
+      has_more: !options.afterId, next_cursor: options.afterId ? null : 1,
+    }))
+    const wrapper = await mountView()
+    expect(wrapper.find('[data-testid="native-trackside-workspace"]').exists()).toBe(true)
+    const table = wrapper.getComponent(NcDataTableStub)
+    const columns = table.props('columns') as Array<{ key: string; displayValue: (value: NativeRow) => string }>
+    expect(columns.map((column) => column.key)).toEqual(TRACKSIDE_AP_COLUMNS.map(([key]) => key))
+    expect(table.props('data')).toEqual([row])
+    expect(columns.find((column) => column.key === 'ap_rx_power')?.displayValue(row)).toBe('0')
+    expect(columns.find((column) => column.key === 'switch_rx_power')?.displayValue(row)).toBe('未知')
+    expect(wrapper.text()).toContain('不要求区间规划')
+    expect(wrapper.text()).toContain('不是 AP 离线数量')
+    expect(wrapper.get('[data-testid="native-trackside-inventory-summary"]').text()).toContain('筛选资源总数2')
+    expect(wrapper.text()).toContain('基础资料统计，不代表在线率')
+    expect(wrapper.text()).not.toContain(String(row.fit_ap_id))
+    await wrapper.get('input[placeholder="AP 名称（全局）"]').setValue('unplanned')
+    expect(wrapper.get('select').text()).toContain('TEST station · 车站')
+    expect(wrapper.get('select').text()).toContain('TEST station · 车辆段')
+    await wrapper.get('select').setValue('org:1')
+    await buttons(wrapper, '查询')[0].trigger('click')
+    await flushPromises()
+    expect(nativeApi.getTracksideApBusinessPage.mock.calls[1][1]).toMatchObject({ apName: 'unplanned', station: '', stationId: '1' })
+    expect(nativeApi.getTracksideApInventorySummary.mock.calls[1][1]).toMatchObject({ apName: 'unplanned', station: '', stationId: '1' })
+    await buttons(wrapper, '下一页')[0].trigger('click')
+    const late = nativeApi.getTracksideApBusinessPage.mock.calls[2][1]
+    expect(late.after).toBe(row.fit_ap_id)
+    markSiteContextSwitching()
+    expect(late.signal.aborted).toBe(true)
+    platformMocks.runtimeBinding = b
+    setActiveSiteContext({ site_id: b.siteId, revision: b.launchId })
+    completeLate(first)
+    await flushPromises()
+    expect(wrapper.getComponent(NcDataTableStub).props('data')).toEqual([])
+    expect(nativeApi.getTracksideApBusinessPage.mock.calls[3][0]).toEqual(b)
+    expect(nativeApi.getTracksideApBusinessPage.mock.calls[3][1]).toMatchObject({ apName: '', station: '' })
+    expect(api.listTracksideApBusiness).not.toHaveBeenCalled()
+    expect(api.getTracksideApConcurrency).not.toHaveBeenCalled()
+    expect(siteApi.getActiveSite).not.toHaveBeenCalled()
+    expect(taskApi.listTasks).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('opens native AP business detail and re-reads persisted optical and LLDP evidence when returning from the native menus', async () => {
+    const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
+    const row: NativeRow = {
+      fit_ap_id: '9007199254740995', ac_id: 3, planning_state: 'not_recorded',
+      switch_device_id: '9007199254740997', switch_address_id: '9007199254740998',
+      association_state: 'reported_ip_match', ap_optical_state: 'observed',
+      lldp_observed_at_ns: '100', ap_optical_observed_at_ns: '101',
+      site: 'TEST station', device_name: 'TEST switch', switch_vendor: null, interface_name: 'GE1/0/1',
+      link_status: null, ap_mac: 'aa:bb:cc:dd:ee:ff', ap_name: 'TEST AP', switch_rx_power: null,
+      switch_optical_status: null, ap_rx_power: 0, ap_optical_status: null, updated_at: '101',
+    }
+    const page = { site_id: scope.siteId, launch_id: scope.launchId, items: [row], next_cursor: null,
+      facts_status: 'available', verified_zero_switch_observations: 1 } satisfies NativePage
+    const afterRow: NativeRow = { ...row, association_state: 'not_observed', device_name: null, interface_name: null,
+      switch_device_id: null, switch_address_id: null,
+      ap_mac: null, lldp_observed_at_ns: null, ap_rx_power: -2.5, ap_optical_observed_at_ns: '102', updated_at: '102' }
+    const address = { address_id: '9007199254740996', role: 'PRIMARY', address: '192.0.2.11' }
+    nativeApi.getTracksideApBusinessPage.mockResolvedValueOnce(page).mockResolvedValue({ ...page, items: [afterRow] })
+    nativeApi.getIntegerCatalogDevice.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId,
+      device: { device_id: row.fit_ap_id, name: row.ap_name, kind: 'fit_ap', retired: false, org_id: 1 },
+      controller_id: 3, addresses: { items: [address], has_more: false, next_cursor: null }, ports: { items: [], has_more: false, next_cursor: null } })
+    const optical = { site_id: scope.siteId, launch_id: scope.launchId, fit_ap_id: row.fit_ap_id, address_id: address.address_id,
+      next_cursor: null, items: [{ interface: 'GE1/0/1', ac_id: 3, source_id: 4, generation_id: 1, observed_at_ns: '101', rx_dbm: 0, tx_dbm: null }] }
+    nativeApi.getFitApOpticalPage.mockResolvedValueOnce(optical).mockResolvedValue({ ...optical, items: [{ ...optical.items[0], rx_dbm: -2.5 }] })
+    nativeApi.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId, items: [], has_more: false })
+    platformMocks.hostType = 'electron'
+    platformMocks.runtimeBinding = scope
+    setSiteContextMode('v2-product')
+    setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId })
+    const wrapper = mount(TracksideApBusinessView, { global: { directives: { loading: () => undefined }, stubs: {
+      ...ElementStubs, NcDataTable: NcDataTableStub, NcMultiValueFilter: NcMultiValueFilterStub,
+      NcFloatingWindow: defineComponent({ props: { modelValue: Boolean, title: String }, template: '<div v-if="modelValue"><h2>{{ title }}</h2><slot /></div>' }),
+    } } })
+    await flushPromises()
+    await buttons(wrapper, 'TEST AP')[0].trigger('click')
+    await flushPromises()
+    expect(nativeApi.getIntegerCatalogDevice).toHaveBeenCalledWith(scope.siteId, row.fit_ap_id, expect.objectContaining({ signal: expect.anything() }))
+    expect(nativeApi.getFitApOpticalPage.mock.calls[0][0]).toEqual({ ...scope, fitApId: row.fit_ap_id, addressId: address.address_id })
+    expect(wrapper.text()).toContain('主管理 · 192.0.2.11')
+    expect(wrapper.text()).toContain('已验证 LLDP 关联：TEST switch / GE1/0/1')
+    expect(wrapper.text()).toContain('单任务采集')
+    await buttons(wrapper, '复制本页表格')[0].trigger('click')
+    await flushPromises()
+    expect(platformMocks.writeClipboardText).toHaveBeenCalledTimes(1)
+    const copied = platformMocks.writeClipboardText.mock.calls[0][0] as string
+    expect(copied.split('\r\n').map((line) => line.split('\t').length)).toEqual([12, 12])
+    expect(copied).toContain('TEST AP')
+    expect(copied).not.toContain(row.fit_ap_id)
+    nativeApi.getSwitchLldpPage.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId,
+      device_id: row.switch_device_id, address_id: row.switch_address_id, status: 'observed', observed_at_ns: '102',
+      next_cursor: null, items: [] })
+    await buttons(wrapper, '查看交换机 LLDP')[0].trigger('click')
+    await flushPromises()
+    expect(nativeApi.getSwitchLldpPage.mock.calls[0][0]).toEqual({ ...scope, deviceId: row.switch_device_id, addressId: row.switch_address_id })
+    expect(wrapper.text()).toContain('已验证本次观测为零邻居')
+    expect(wrapper.text()).toContain('当前邻居观测已变化')
+    expect(wrapper.text()).not.toContain(String(row.switch_device_id))
+    const detailTable = () => wrapper.findAllComponents(NcDataTableStub).find((item) => item.props('tableId') === 'trackside-native-ap-optical')!
+    expect(detailTable().props('data')).toEqual(optical.items)
+    window.dispatchEvent(new Event('focus'))
+    await flushPromises()
+    expect(nativeApi.getTracksideApBusinessPage).toHaveBeenCalledTimes(2)
+    expect(nativeApi.getFitApOpticalPage).toHaveBeenCalledTimes(2)
+    expect(detailTable().props('data')).toEqual([{ ...optical.items[0], rx_dbm: -2.5 }])
+    expect(wrapper.text()).toContain('没有可确认的当前 LLDP 关联')
+    expect(wrapper.text()).not.toContain('已验证本次观测为零邻居')
+    expect(wrapper.text()).not.toContain(String(row.fit_ap_id))
+    nativeApi.getTracksideApBusinessPage.mockRejectedValueOnce(new Error('read failed'))
+    window.dispatchEvent(new Event('focus'))
+    await flushPromises()
+    expect(wrapper.text()).toContain('轨旁 AP 资料暂不可用')
+    expect(wrapper.text()).not.toContain('AP 业务详情')
+    await buttons(wrapper, '复制本页表格')[0].trigger('click')
+    expect(platformMocks.writeClipboardText).toHaveBeenCalledTimes(1)
+    expect(api.startTracksideApUpdate).not.toHaveBeenCalled()
+    expect(api.startTracksideApBusinessExport).not.toHaveBeenCalled()
+    wrapper.unmount()
   })
 
   it('renders the business table without the removed task card', async () => {

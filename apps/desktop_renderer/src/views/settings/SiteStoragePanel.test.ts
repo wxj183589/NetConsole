@@ -6,14 +6,16 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import * as api from '../../api/siteStorage'
 import * as tasks from '../../api/tasks'
+import * as integer from '../../api/v2IntegerCatalog'
 import { ApiRequestError } from '../../api/client'
-import { clearSiteContext, markSiteContextSwitching, setActiveSiteContext } from '../../stores/siteContext'
+import { clearSiteContext, markSiteContextSwitching, setActiveSiteContext, setSiteContextMode } from '../../stores/siteContext'
 import { setAppLocale } from '../../i18n/runtime'
 import type { SiteRecord, SiteRetentionReport } from '../../api/siteStorage'
 import SiteStoragePanel from './SiteStoragePanel.vue'
 
 vi.mock('../../api/siteStorage')
 vi.mock('../../api/tasks')
+vi.mock('../../api/v2IntegerCatalog')
 
 const workspace = vi.hoisted(() => ({
   checkpoint: {
@@ -41,7 +43,16 @@ const adapter = {
   onTraySiteSwitchRequested: vi.fn(() => () => undefined),
   reportSiteSwitchState: vi.fn(),
 }
-vi.mock('../../platform/runtime', () => ({ getPlatformAdapter: () => adapter }))
+const runtimeConfig = vi.fn()
+let runtimeListener: (status: { state: string }) => void
+let runtimeState = 'ready'
+function emitRuntimeState(state: string) { runtimeState = state; runtimeListener({ state }) }
+vi.mock('../../platform/runtime', () => ({
+  getPlatformAdapter: () => adapter,
+  getRuntimeConfig: () => runtimeConfig(),
+  getPlatformRuntimeStatus: () => ({ state: runtimeState }),
+  onPlatformRuntimeStatusChanged: (listener: typeof runtimeListener) => { runtimeListener = listener; return () => undefined },
+}))
 
 const mountedPanels: VueWrapper[] = []
 
@@ -165,7 +176,10 @@ async function emitSiteCommand(wrapper: VueWrapper, siteId: string, command: str
 
 beforeEach(() => {
   vi.clearAllMocks()
+  setSiteContextMode('legacy')
   clearSiteContext()
+  runtimeState = 'ready'
+  runtimeConfig.mockReturnValue({ hostType: 'electron' })
   workspace.createSnapshot.mockReturnValue(workspace.checkpoint)
   workspace.prepareForSiteSwitch.mockResolvedValue(workspace.checkpoint)
   workspace.restoreAfterFailedSiteSwitch.mockResolvedValue(undefined)
@@ -1399,5 +1413,99 @@ describe('SiteStoragePanel independent field return', () => {
     await flushPromises()
     invalidated()
     expect(api.importSite).not.toHaveBeenCalled()
+  })
+})
+
+
+describe('mature site storage in V2 product', () => {
+  const siteA = '9007199254740993'
+  const launchA = 'a'.repeat(32)
+  const siteB = '7'
+  const launchB = 'b'.repeat(32)
+  function bind(siteId: string, launchId: string, displayName: string) {
+    runtimeConfig.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: { siteId, launchId } })
+    vi.mocked(integer.getIntegerRuntimeReady).mockResolvedValue({
+      model: 'netconsole-v2-integer', schema_version: 1, status: 'ready',
+      profile: 'persistent-readonly', site_id: siteId, launch_id: launchId,
+    })
+    vi.mocked(integer.getIntegerCatalogSiteProfile).mockResolvedValue({
+      site_id: siteId, launch_id: launchId, site_profile: { site_id: siteId, display_name: displayName, line_org_id: 1 },
+    })
+  }
+  it('shows trusted current site and directs switching to actual native menu without legacy API or exposed internal IDs', async () => {
+    setSiteContextMode('v2-product')
+    bind(siteA, launchA, '杭州9号线')
+    const wrapper = mountPanel({ global: { directives: { loading: () => undefined } } })
+    await flushPromises()
+    expect(wrapper.text()).toContain('杭州9号线')
+    expect(wrapper.text()).toContain('局点”菜单')
+    expect(wrapper.text()).not.toContain(siteA)
+    expect(wrapper.text()).not.toContain(launchA)
+    expect(wrapper.find('[data-testid="create-site"]').exists()).toBe(false)
+    expect(api.listSites).not.toHaveBeenCalled()
+    expect(api.getDataRoot).not.toHaveBeenCalled()
+    await (wrapper.vm as unknown as { requestSwitch: (value: string) => Promise<void> }).requestSwitch(siteB)
+    expect(api.activateSite).not.toHaveBeenCalled()
+    expect(adapter.restartBackend).not.toHaveBeenCalled()
+    emitRuntimeState('starting')
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('杭州9号线')
+    bind(siteB, launchB, '杭州10号线')
+    emitRuntimeState('ready')
+    await flushPromises()
+    expect(wrapper.text()).toContain('杭州10号线')
+    expect(wrapper.text()).not.toContain('杭州9号线')
+    bind(siteA, 'c'.repeat(32), '杭州9号线')
+    emitRuntimeState('ready')
+    await flushPromises()
+    expect(wrapper.text()).toContain('杭州9号线')
+    expect(wrapper.text()).not.toContain('杭州10号线')
+    expect(api.listSites).not.toHaveBeenCalled()
+  })
+  it('disables refresh while rebinding and drops an old delayed profile even if its previous binding still exists', async () => {
+    setSiteContextMode('v2-product')
+    bind(siteA, launchA, '杭州9号线')
+    let resolveOld!: (value: Awaited<ReturnType<typeof integer.getIntegerCatalogSiteProfile>>) => void
+    vi.mocked(integer.getIntegerCatalogSiteProfile).mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve }))
+    const wrapper = mountPanel({ global: { directives: { loading: () => undefined } } })
+    await flushPromises()
+    const staleSignal = vi.mocked(integer.getIntegerCatalogSiteProfile).mock.lastCall?.[1]?.signal
+    const readyReadCount = vi.mocked(integer.getIntegerRuntimeReady).mock.calls.length
+    emitRuntimeState('starting')
+    await flushPromises()
+    expect(staleSignal?.aborted).toBe(true)
+    expect(wrapper.get('[data-testid="refresh-product-site"]').attributes('disabled')).toBeDefined()
+    // Exposed refresh via parent may still be called while the UI button is disabled.
+    await (wrapper.vm as unknown as { reload: () => Promise<void> }).reload()
+    resolveOld({ site_id: siteA, launch_id: launchA, site_profile: { site_id: siteA, display_name: '旧响应', line_org_id: 1 } })
+    await flushPromises()
+    expect(vi.mocked(integer.getIntegerRuntimeReady).mock.calls).toHaveLength(readyReadCount)
+    expect(wrapper.text()).not.toContain('旧响应')
+    expect(wrapper.text()).toContain('暂不可读取')
+    bind(siteB, launchB, '杭州10号线')
+    emitRuntimeState('ready')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="refresh-product-site"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.text()).toContain('杭州10号线')
+    expect(wrapper.text()).not.toContain('旧响应')
+    expect(api.listSites).not.toHaveBeenCalled()
+  })
+
+  it('rejects a foreign response and stays in V2 mode if the binding disappears', async () => {
+    setSiteContextMode('v2-product')
+    bind(siteA, launchA, '杭州9号线')
+    vi.mocked(integer.getIntegerCatalogSiteProfile).mockResolvedValue({
+      site_id: siteB, launch_id: launchB, site_profile: { site_id: siteB, display_name: 'Foreign site', line_org_id: 1 },
+    })
+    const wrapper = mountPanel({ global: { directives: { loading: () => undefined } } })
+    await flushPromises()
+    expect(wrapper.text()).not.toContain('Foreign site')
+    expect(wrapper.text()).toContain('当前局点读取失败')
+    runtimeConfig.mockReturnValue({ hostType: 'electron' })
+    emitRuntimeState('ready')
+    await flushPromises()
+    expect(wrapper.text()).toContain('当前 V2 局点尚未就绪')
+    expect(api.listSites).not.toHaveBeenCalled()
+    expect(api.getDataRoot).not.toHaveBeenCalled()
   })
 })

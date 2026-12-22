@@ -11,7 +11,7 @@ import sqlite3
 from netconsole.repositories.v2_integer_foundation import _verify_formal_quick_ping_schema
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 from netconsole.repositories.v2_persistent_quick_ping_admission import (
-    ClaimedQuickPingDispatch, _admission_transaction, _exact_task_state, _require_task_site,
+    AdmittedQuickPing, ClaimedQuickPingDispatch, QuickPingAdmission, _admission_transaction, _exact_task_state, _require_task_site,
 )
 
 
@@ -103,6 +103,37 @@ def _read_published_facts(
     if expected_facts_sha256 is not None and _facts_content_sha256(rows) != expected_facts_sha256:
         raise ValueError("published Quick Ping History differs from independently approved Facts digest")
     return tuple(results)
+
+
+def read_stopped_copy_quick_ping_facts(
+    site, *, task_id: int, session_id: int, prior_launch_id: str,
+) -> tuple[QuickPingAdmission, tuple[PublishedQuickPingFact, ...]]:
+    """Match copied Tasks and committed History; the caller holds the approved byte manifest.
+
+    This is not a source-run approval or a fresh Raw verification. It must not
+    resolve the original site, consult mutable Static, or enable a collector.
+    """
+    if not site.active():
+        raise PermissionError("stopped-copy lease ended")
+    if type(prior_launch_id) is not str or re.fullmatch("[a-f0-9]{32}", prior_launch_id) is None:
+        raise ValueError("invalid copied Quick Ping launch identity")
+    with closing(site._open("tasks")) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        _verify_formal_quick_ping_schema(db, "tasks")
+        rows = db.execute(
+            """SELECT t.state,a.admission_id,s.source_id,s.generation_id,a.device_id,a.address_id,a.role
+               FROM quick_ping_admissions AS a JOIN sessions AS s USING(session_id)
+               JOIN tasks AS t USING(task_id) WHERE t.task_id=? AND s.session_id=? LIMIT 2""",
+            (task_id, session_id),
+        ).fetchall()
+    if len(rows) != 1 or rows[0][0] != "COMPLETED":
+        raise PermissionError("exact completed copied Quick Ping task is required")
+    target = QuickPingAdmission(site.site_id, *rows[0][1:])
+    admitted = AdmittedQuickPing(site.site_id, target.admission_id, task_id, session_id)
+    probes = _read_published_facts(site, admitted, target, prior_launch_id)
+    if not site.active():
+        raise PermissionError("stopped-copy lease ended")
+    return target, probes
 
 
 def _mark_quick_ping_complete(site, claim: ClaimedQuickPingDispatch) -> None:

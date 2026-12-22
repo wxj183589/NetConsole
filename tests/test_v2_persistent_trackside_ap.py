@@ -170,3 +170,88 @@ def test_empty_inventory_is_not_a_claim_that_all_switches_are_unobserved(invento
     page = read_trackside_ap_business(scope)
     assert page["items"] == [] and page["facts_status"] == "available"
     assert page["verified_zero_switch_observations"] == 1
+
+
+def test_inventory_filter_applied_before_cursor_without_planning_requirement(inventory):
+    site, scope, ap, missing, *_ = inventory
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token=_TOKEN)
+    install_persistent_trackside_ap_route(app, scope, _LAUNCH)
+    params = {"site_id": str(site.site_id), "requested_launch_id": _LAUNCH, "limit": "1"}
+    headers = {DESKTOP_SESSION_HEADER: _TOKEN}
+    with TestClient(app) as client:
+        page = client.get(_PATH, params=params | {"ap_name": "UNPLANNED", "station": "TEST station"}, headers=headers)
+        assert page.status_code == 200, page.text
+        assert [row["fit_ap_id"] for row in page.json()["items"]] == [ap]
+        assert page.json()["items"][0]["planning_state"] == "not_recorded"
+        assert page.json()["next_cursor"] is None
+        later = client.get(_PATH, params=params | {"ap_name": "unplanned", "after_id": str(ap)}, headers=headers)
+        assert later.status_code == 200 and later.json()["items"] == []
+        invalid = client.get(_PATH, params=params | {"station": " TEST station"}, headers=headers)
+        assert invalid.status_code == 400
+        assert client.get(_PATH, params=params | {"station": "other"}, headers=headers).json()["items"] == []
+
+
+def test_actual_filtered_inventory_summary_distinguishes_resources_from_online(inventory):
+    site, scope, *_ = inventory
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token=_TOKEN)
+    install_persistent_trackside_ap_route(app, scope, _LAUNCH)
+    params = {"site_id": str(site.site_id), "requested_launch_id": _LAUNCH}
+    headers = {DESKTOP_SESSION_HEADER: _TOKEN}
+    before = {file.name: file.read_bytes() for file in site.directory.glob("*.sqlite3")}
+    with TestClient(app) as client:
+        assert client.get(_PATH + "/summary", params=params).status_code == 401
+        assert client.get(_PATH + "/summary", params=params | {"requested_launch_id": "wrong"}, headers=headers).status_code == 409
+        result = client.get(_PATH + "/summary", params=params, headers=headers)
+        assert result.status_code == 200
+        assert result.json() == {"site_id": str(site.site_id), "launch_id": _LAUNCH, "inventory_count": 2,
+                                 "planned_count": 1, "assigned_station_count": 1, "linked_ac_count": 1}
+        filtered = client.get(_PATH + "/summary", params=params | {"ap_name": "unplanned", "station": "TEST station"}, headers=headers).json()
+        assert filtered["inventory_count"] == filtered["assigned_station_count"] == filtered["linked_ac_count"] == 1
+        assert filtered["planned_count"] == 0
+        assert client.get(_PATH + "/summary", params=params | {"after_id": "1"}, headers=headers).status_code == 400
+        assert client.get(_PATH + "/summary", params=params | {"station": " other"}, headers=headers).status_code == 400
+    assert before == {file.name: file.read_bytes() for file in site.directory.glob("*.sqlite3")}
+
+
+def test_station_identity_filters_distinguish_same_name_organizations(inventory):
+    site, scope, ap, *_ = inventory
+    with closing(site._open("static")) as static:
+        original_org = static.execute("SELECT org_id FROM devices WHERE device_id=?", (ap,)).fetchone()[0]
+    other_org = site.register_organization("TEST station", "depot")
+    other_ap = site.register_device("TEST depot AP", kind="fit_ap", org_id=other_org)
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token=_TOKEN)
+    install_persistent_trackside_ap_route(app, scope, _LAUNCH)
+    params = {"site_id": str(site.site_id), "requested_launch_id": _LAUNCH}
+    headers = {DESKTOP_SESSION_HEADER: _TOKEN}
+    with TestClient(app) as client:
+        for organization, device in ((original_org, ap), (other_org, other_ap)):
+            filtered = params | {"station_id": str(organization)}
+            result = client.get(_PATH, params=filtered, headers=headers)
+            assert result.status_code == 200 and [row["fit_ap_id"] for row in result.json()["items"]] == [device]
+            assert client.get(_PATH + "/summary", params=filtered, headers=headers).json()["inventory_count"] == 1
+        named = params | {"station": "TEST station"}
+        assert client.get(_PATH + "/summary", params=named, headers=headers).json()["inventory_count"] == 2
+        assert client.get(_PATH, params=named | {"station_id": str(other_org)}, headers=headers).status_code == 400
+        assert client.get(_PATH + "/summary", params=params | {"station_id": "01"}, headers=headers).status_code == 400
+
+
+def test_exact_switch_detail_identity_disambiguates_management_address_observation(inventory):
+    site, scope, ap, _, _, _, source, peer, _, _ = inventory
+    initial = read_trackside_ap_business(scope)["items"][0]
+    switch = initial["switch_device_id"]
+    assert initial["fit_ap_id"] == ap and switch is not None
+    original_address = initial["switch_address_id"]
+    assert original_address is not None
+    backup = site.register_management_address(switch, "BACKUP", "192.0.2.19")
+    generation = 1  # inventory enrolls the source once
+    data = json.dumps([peer], sort_keys=True, separators=(",", ":"))
+    _publish_verified_switch_lldp(scope, (switch, backup, source, generation, 100, "b"*64, data))
+    tied = read_trackside_ap_business(scope)["items"][0]
+    assert tied["association_state"] == "reported_ip_match" and tied["switch_device_id"] == switch
+    assert tied["switch_address_id"] is None
+    _publish_verified_switch_lldp(scope, (switch, backup, source, generation, 102, "c"*64, data))
+    newest = read_trackside_ap_business(scope)["items"][0]
+    assert newest["switch_address_id"] == backup and newest["lldp_observed_at_ns"] == "102"

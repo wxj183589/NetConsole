@@ -2,7 +2,12 @@ import type { RouteLocationNormalized, RouteLocationRaw } from 'vue-router'
 
 import { getRuntimeConfig } from '../platform/runtime'
 
-const V2_PRODUCT_ROUTES = new Set(['device-management', 'tasks', 'system-settings', 'v2-product-unavailable'])
+// These original business routes now have concrete integer-native product branches.
+const V2_PRODUCT_ROUTES = new Set([
+  'device-management', 'ac-controllers', 'rail-transit-infrastructure', 'rail-trackside-ap-business',
+  'ground-unattended-replay', 'rail-history-v2', 'site-storage', 'tasks', 'system-settings',
+  'v2-product-unavailable',
+])
 
 export function isV2ProductMode(): boolean {
   const runtime = getRuntimeConfig()

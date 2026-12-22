@@ -10,7 +10,7 @@ export function quickPingChartOption(
   rows: Array<Record<string, unknown>>, intervalMs: number, theme: NetConsoleChartTokens,
   gapPolicy: { connectNulls: false } = { connectNulls: false },
   viewport?: { start: string; end: string }, selectedTime = '', fullDomain?: { start: string; end: string },
-  secondLossBuckets: Array<Record<string, unknown>> = [],
+  secondLossBuckets: Array<Record<string, unknown>> = [], discreteSamples = false,
 ): Record<string, unknown> {
   const axisStart = Date.parse(fullDomain?.start || '')
   const axisEnd = Date.parse(fullDomain?.end || '')
@@ -38,7 +38,7 @@ export function quickPingChartOption(
       }
       firstFailure = lastFailure = undefined
     }
-    for (const point of points) {
+    for (const point of discreteSamples ? [] : points) {
       if (point.target !== target) continue
       if (lastFailure && point.time - lastFailure.time > Math.max(1000, intervalMs * 3)) closeFailures()
       if (isPingFailureStatus(point.status)) {
@@ -50,7 +50,7 @@ export function quickPingChartOption(
     const rtt: Array<[number, number | null]> = [], success: Array<[number, number | null]> = [], failure: Array<[number, number | null]> = [], unknown: Array<[number, string]> = []
     for (let index = 0; index < targetPoints.length; index++) {
       const point = targetPoints[index]!, previous = targetPoints[index - 1]
-      if (previous && point.time - previous.time > Math.max(1000, intervalMs * 3)) {
+      if (!discreteSamples && previous && point.time - previous.time > Math.max(1000, intervalMs * 3)) {
         rtt.push([previous.time + 1, null]); success.push([previous.time + 1, null]); failure.push([previous.time + 1, null])
       }
       const failureStatus = isPingFailureStatus(point.status)
@@ -98,9 +98,18 @@ export function quickPingChartOption(
       { type: 'value', name: '%', min: 0, max: 100, axisLabel: { formatter: (value: number) => formatTimelineMetricValue('ping_loss', value) }, splitLine: { show: false } },
       { type: 'category', data: ['UNKNOWN'], show: false },
     ],
-    series: targetKeys.flatMap((target) => {
+    series: targetKeys.flatMap<Record<string, unknown>>((target) => {
       const data = buildSeriesData(target)
       const suffix = targetKeys.length > 1 ? ` · ${target}` : ''
+      if (discreteSamples) {
+        // A bounded persisted probe group is not a continuous time series.
+        // Keep only real observed points, no interpolation, failure spans, or invented bucket statistics.
+        return [
+          { id: `ping_rtt:${target}`, name: `RTT（ms）${suffix}`, type: 'scatter', symbolSize: 8, data: data.rtt.filter(([, value]) => value !== null), itemStyle: { color: PING_CHART_COLORS.rtt } },
+          { id: `ping_success:${target}`, name: `收到回复${suffix}`, type: 'scatter', yAxisIndex: 1, symbolSize: 8, data: data.success.filter(([, value]) => value !== null), itemStyle: { color: PING_CHART_COLORS.success } },
+          { id: `ping_failure:${target}`, name: `未收到回复${suffix}`, type: 'scatter', yAxisIndex: 1, symbolSize: 8, data: data.failure.filter(([, value]) => value !== null), itemStyle: { color: PING_CHART_COLORS.failure } },
+        ]
+      }
       return [
         { id: `ping_rtt:${target}`, name: `RTT（ms）${suffix}`, type: 'line', showSymbol: false, ...gapPolicy, data: data.rtt, lineStyle: { color: PING_CHART_COLORS.rtt }, itemStyle: { color: PING_CHART_COLORS.rtt }, markLine: selectedTime ? { silent: true, symbol: 'none', data: [{ xAxis: Date.parse(selectedTime) }] } : { data: [] }, tooltip: { valueFormatter: (value: number | null) => formatTimelineMetricValue('ping_rtt', value) } },
         { id: `ping_success:${target}`, name: `连通${suffix}`, type: 'line', yAxisIndex: 1, showSymbol: true, symbolSize: 6, ...gapPolicy, data: data.success, lineStyle: { color: PING_CHART_COLORS.success, width: 2 }, itemStyle: { color: PING_CHART_COLORS.success }, tooltip: { valueFormatter: (value: number | null) => formatTimelineMetricValue('ping_loss', value) } },
