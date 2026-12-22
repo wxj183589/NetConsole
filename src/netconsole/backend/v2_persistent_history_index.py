@@ -17,6 +17,7 @@ from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnroll
 from netconsole.repositories.v2_persistent_history_index import HistoryIndexCursorInvalid, HistoryIndexUnavailable
 
 _PATH = "/api/v2/integer/history-index"
+_SCOPE_PATH = f"{_PATH}/scope"
 _NO_STORE = {"Cache-Control": "no-store"}
 
 
@@ -28,6 +29,13 @@ class TrustedProductHistoryIndexReader:
     def __post_init__(self):
         if type(self.approval) is not TrustedHistoryIndexApproval or not callable(self.hold_approval):
             raise ValueError("independent History metadata reader required")
+
+    def scope(self) -> HistoryIndexSelection:
+        """Expose only the existing, revalidated metadata read selection."""
+        with self.hold_approval() as current:
+            if current != self.approval:
+                raise PermissionError("History metadata approval changed")
+            return current.selection
 
     def read(self, selection, *, after=None, limit=32):
         with self.hold_approval() as current:
@@ -73,6 +81,35 @@ def install_persistent_history_index_route(
         ))
     ):
         raise ValueError("History metadata reader does not match active Catalog scope")
+
+    @app.get(_SCOPE_PATH)
+    def history_scope(request: Request, response: Response, site_id: str, requested_launch_id: str) -> dict:
+        """Discover an already approved bounded metadata range; never mint read authority."""
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+        if (site_id, requested_launch_id) != (str(enrollment.site_id), launch_id):
+            raise HTTPException(409, "persistent V2 History index scope changed", headers=_NO_STORE)
+        keys = [key for key, _ in request.query_params.multi_items()]
+        if len(keys) != 2 or set(keys) != {"site_id", "requested_launch_id"}:
+            raise HTTPException(400, "invalid History metadata discovery", headers=_NO_STORE)
+        if not lease_active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        payload = {}
+        if reader is not None:
+            try:
+                selection = reader.scope()
+            except (PermissionError, OSError, RuntimeError, TypeError, ValueError, DatabaseError):
+                # Match native Syslog discovery: missing/revoked approval is not a capability.
+                pass
+            else:
+                payload = {"site_id": encode_id(enrollment.site_id), "launch_id": launch_id,
+                           "kind": selection.kind, "device_id": encode_id(selection.device_id),
+                           "address_id": encode_id(selection.address_id), "role": selection.role,
+                           "received_from": selection.received_from, "received_before": selection.received_before}
+        if not lease_active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        response.headers.update(_NO_STORE)
+        return payload
 
     @app.get(_PATH)
     def history_index(

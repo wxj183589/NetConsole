@@ -144,8 +144,10 @@ def test_metadata_operator_grant_and_native_read_route(monkeypatch, tmp_path, re
     params = dict(site_id="12", requested_launch_id=_LAUNCH, kind="HEARTBEAT", device_id="1",
                   address_id="2", role="PRIMARY", received_from="2026-12-22T08:00:00+08:00",
                   received_before=_END, limit=2)
+    discovery = {"site_id": "12", "requested_launch_id": _LAUNCH}
     assert host.bind_product_history_index(f.selection, f.receipt, _LAUNCH) is None
     with client_for(None) as client:
+        assert client.get(_PATH + "/scope", params=discovery, headers=_HEADERS).json() == {}
         assert client.get(_PATH, params=params, headers=_HEADERS).status_code == 403
     for wrong in ({"history_file_id": f.selection.location.file_id}, {"audience_launch_id": "e"*32},
                   {"received_before": "2027-01-30T00:00:00.000Z"}, {"device_id": "1"}, {"raw_path": str(tmp_path)}):
@@ -165,7 +167,16 @@ def test_metadata_operator_grant_and_native_read_route(monkeypatch, tmp_path, re
 
     monkeypatch.setattr(app, "read_history_index", pinned)
     before = history.read_bytes()
+    with client_for(reader, active=lambda: False) as client:
+        assert client.get(_PATH + "/scope", params=discovery, headers=_HEADERS).status_code == 503
     with client_for(reader) as client:
+        assert client.get(_PATH + "/scope", params=discovery).status_code == 401
+        assert client.get(_PATH + "/scope", params=discovery | {"site_id": "13"}, headers=_HEADERS).status_code == 409
+        assert client.get(_PATH + "/scope", params=discovery | {"device_id": "1"}, headers=_HEADERS).status_code == 400
+        scope = client.get(_PATH + "/scope", params=discovery, headers=_HEADERS)
+        assert scope.status_code == 200 and scope.headers["cache-control"] == "no-store"
+        assert scope.json() == {"site_id": 12, "launch_id": _LAUNCH, "kind": "HEARTBEAT", "device_id": 1,
+                                "address_id": 2, "role": "PRIMARY", "received_from": _START, "received_before": _END}
         assert client.get(_PATH, params=params).status_code == 401
         assert client.get(_PATH, params={**params, "site_id": "13"}, headers=_HEADERS).status_code == 409
         for override in ({"kind": "QUICK_PING"}, {"device_id": "2"}, {"address_id": "3"}, {"role": "BACKUP"},
@@ -186,9 +197,11 @@ def test_metadata_operator_grant_and_native_read_route(monkeypatch, tmp_path, re
         assert [item["sequence"] for item in tail["items"]] == [3, 2] and not tail["has_more"]
         assert client.get(_PATH, params=params | query_params | {"after_collection_id": "99"}, headers=_HEADERS).status_code == 400
         stage({**record, "device_id": 2})
+        assert client.get(_PATH + "/scope", params=discovery, headers=_HEADERS).json() == {}
         assert client.get(_PATH, params=params, headers=_HEADERS).status_code == 403
         stage(record)
         grant.unlink()
+        assert client.get(_PATH + "/scope", params=discovery, headers=_HEADERS).json() == {}
         assert client.get(_PATH, params=params, headers=_HEADERS).status_code == 403
     assert history.read_bytes() == before
     assert not f.invoked
