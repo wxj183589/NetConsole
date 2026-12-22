@@ -10,6 +10,9 @@ from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import 
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
     TrustedQuickPingDispatchApproval, _reserve_persistent_v2_collector,
 )
+from netconsole.application.rail_transit.v2_persistent_raw_pair import (
+    _pin_raw_object, _publish_approved_empty_pair,
+)
 from netconsole.core.ping.fping_v5_models import validate_timed_parser_inputs
 from netconsole.core.ping.fping_v5_runner import FPING_OUTPUT_LIMIT
 from netconsole.repositories.v2_persistent_quick_ping_admission import (
@@ -50,17 +53,6 @@ class PersistentQuickPingRawReceipt:
     receipt_sha256: str
 
 
-def _pin_raw_object(root, path, stack, *, directory=False, write=False) -> tuple[int, str]:
-    handle, identity = root.api.open_checked(
-        path, stack, directory=directory, read_control=True, raw_writer=write,
-        snapshot_reader=not directory and not write,
-    )
-    root.acl.check(handle, protected=False)
-    if f"{int(identity.volume):016x}" != root.volume_id:
-        raise ValueError("Quick Ping Raw slot crossed its approved volume")
-    return handle, bytes(identity.file_id).hex()
-
-
 def _pin_slot_directory(root, slot, directory, held):
     raw_layer = directory / "raw"
     capture_layer = raw_layer / "quick_ping"
@@ -77,35 +69,12 @@ def _pin_slot_directory(root, slot, directory, held):
 def _publish_pair(root, slot: TrustedQuickPingRawSlot, directory, payload: bytes | None, receipt: bytes | None) -> None:
     with ExitStack() as held:
         scoped = _pin_slot_directory(root, slot, directory, held)
-        raw = scoped / f"{slot.sequence}.raw"
-        index = scoped / f"{slot.sequence}.receipt"
-        with ExitStack() as receipt_hold:
-            with ExitStack() as raw_hold:
-                raw_handle, raw_id = _pin_raw_object(root, raw, raw_hold, write=True)
-                receipt_handle, receipt_id = _pin_raw_object(root, index, receipt_hold, write=True)
-                if (raw_id, receipt_id) != (slot.raw_file_id, slot.receipt_file_id):
-                    raise ValueError("Quick Ping Raw files differ from approved identities")
-                if root.api.snapshot_length(raw_handle, 1) != 0 or root.api.snapshot_length(receipt_handle, 1) != 0:
-                    raise ValueError("Quick Ping Raw slot is occupied or incomplete; preserve evidence")
-                if payload is None:
-                    return
-                if receipt is None:
-                    raise ValueError("Quick Ping Raw payload requires a receipt body")
-                _write_marker_handle(raw_handle, payload)
-
-            # Reopen the exact flushed raw file before publishing the receipt.
-            raw_reader, opened_id = _pin_raw_object(root, raw, held)
-            if opened_id != raw_id or root.api.read_snapshot(
-                raw_reader, root.api.snapshot_length(raw_reader, len(payload)),
-            ) != payload:
-                raise ValueError("Quick Ping flushed Raw readback mismatch")
-            _write_marker_handle(receipt_handle, receipt)
-
-        receipt_reader, opened_id = _pin_raw_object(root, index, held)
-        if opened_id != receipt_id or root.api.read_snapshot(
-            receipt_reader, root.api.snapshot_length(receipt_reader, _MAX_RECEIPT),
-        ) != receipt:
-            raise ValueError("Quick Ping flushed receipt readback mismatch")
+        _publish_approved_empty_pair(
+            root, scoped, sequence=slot.sequence,
+            raw_file_id=slot.raw_file_id, receipt_file_id=slot.receipt_file_id,
+            payload=payload, receipt=receipt, payload_limit=FPING_OUTPUT_LIMIT, receipt_limit=_MAX_RECEIPT,
+            write_and_flush=_write_marker_handle,
+        )
 
 
 def persist_quick_ping_raw(
