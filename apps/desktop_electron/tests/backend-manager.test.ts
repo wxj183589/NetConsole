@@ -430,6 +430,17 @@ describe('PythonBackendManager', () => {
     expect(manager.getStatus().state).toBe('failed')
   })
 
+  it('contains a Windows child-pipe close error during runtime teardown', async () => {
+    const logs: string[] = []
+    const { manager, child } = createManager({ logger: event => logs.push(event) })
+    await manager.start()
+
+    expect(() => child.stderr.emit('error', new Error('pipe closed during process exit'))).not.toThrow()
+    expect(logs).toContain('ELECTRON_BACKEND_PIPE_ERROR')
+
+    await manager.stop()
+  })
+
   it('reports escalation as failure even after a shutdown marker', async () => {
     const child = new FakeChild(false)
     child.stdin.on('data', (chunk) => {

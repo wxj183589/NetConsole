@@ -1160,6 +1160,12 @@ function attachLineLogger(
     if (pending) onLine?.(pending)
     logBackendOutput(source, pending, secret, logger)
   })
+  stream.on('error', (cause: Error) => {
+    // Windows can close an owned child pipe before the exit event is delivered.
+    // Keep that expected teardown observable without turning it into an uncaught Electron error.
+    const message = redactSensitiveText(cause instanceof Error ? cause.message : String(cause), [secret])
+    logger('ELECTRON_BACKEND_PIPE_ERROR', `source=${source} reason=${message || 'unknown'}`)
+  })
 }
 
 function logBackendOutput(
