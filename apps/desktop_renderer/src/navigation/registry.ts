@@ -113,9 +113,16 @@ export function findNavigation(navigationId: string): NavigationItem | undefined
 export function visibleNavigation(
   isVisible: (featureId: string) => boolean,
   items: NavigationItem[] = navigationRegistry,
+  nativeProduct = false,
 ): NavigationItem[] {
   return items
-    .map((entry) => ({ ...entry, children: visibleNavigation(isVisible, entry.children) }))
+    .map((entry) => ({
+      ...entry,
+      ...(nativeProduct && entry.navigation_id === 'rail.history-v2'
+        ? { title: '无线通信历史', internal_only: false, parity_state: 'READ_ONLY' as const }
+        : {}),
+      children: visibleNavigation(isVisible, entry.children, nativeProduct),
+    }))
     .filter((entry) => {
       if (!entry.implemented) return false
       if (entry.internal_only) return false

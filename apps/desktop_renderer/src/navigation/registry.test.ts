@@ -70,7 +70,10 @@ describe('Web navigation registry', () => {
 
     expect(history?.internal_only).toBe(true)
     expect(history?.parity_state).toBe('UI_ONLY')
-    expect(visibleNavigation(() => true).some((item) => item.navigation_id === 'rail.history-v2')).toBe(false)
+    expect(flattenNavigation(visibleNavigation(() => true)).some((item) => item.navigation_id === 'rail.history-v2')).toBe(false)
+    const nativeHistory = flattenNavigation(visibleNavigation(() => true, undefined, true))
+      .find((item) => item.navigation_id === 'rail.history-v2')
+    expect(nativeHistory).toMatchObject({ title: '无线通信历史', internal_only: false, parity_state: 'READ_ONLY' })
     expect([
       'rail.infrastructure',
       'rail.trackside-ap-business',

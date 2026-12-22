@@ -59,7 +59,7 @@ let removeRuntimeStatusListener: (() => void) | undefined
 let backendHealthGeneration = 0
 let backendHealthController: AbortController | undefined
 
-const navigationItems = computed(() => visibleNavigation(v2Product ? () => true : isFeatureVisible))
+const navigationItems = computed(() => visibleNavigation(v2Product ? () => true : isFeatureVisible, undefined, v2Product))
 const activeNavigation = computed(() => findNavigation(String(route.meta.navigationId || 'dashboard')))
 const activeMenu = computed(() => activeNavigation.value?.route_path || '/')
 const activeModule = computed(() => navigationItems.value.find(entry =>
