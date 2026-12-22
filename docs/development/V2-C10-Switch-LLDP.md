@@ -57,3 +57,61 @@ session and rejects a different endpoint before issuing the fixed read-only
 diagnosis command. The port retains the decoded command response (including
 echo and prompt where provided) for Raw capture and does not provision
 credentials, open sessions, or grant connection ownership.
+
+Native Dynamic projection revalidates enrolled scope under the existing
+collector guard and holds independently pinned Raw, receipt and Dynamic
+files. Only exact receipt bytes binding the payload, endpoint, integer
+capture and host observation timestamp can publish. Positive per-interface
+facts commit together, then cold-read back; an exact retry is idempotent
+and stale or conflicting observations leave current values unchanged.
+Only a freshly built integer site gets the optical table; a previously
+existing Dynamic store without it is refused, not migrated on collection.
+The host still provisions and authorizes the Raw/receipt pair independently.
+
+The native optical capture entry takes an independently approved, existing
+empty NTFS Raw/receipt pair and a matching host-owned H3C session. It checks
+pair identities and emptiness before issuing the read-only command, then
+flushes and verifies the received bytes and internally computed timed
+receipt under the held collector guard. A stop during capture leaves a
+verified receipt for separate projection and never writes Facts implicitly.
+A retry cannot overwrite an occupied or partially written pair.
+
+The authenticated integer Catalog can install a bounded current FIT-AP
+optical endpoint on its closed four-domain lease. The endpoint is scoped to
+the site and launch, requires explicit FIT-AP and address IDs, and pages by
+interface with at most 100 rows. It hides outdated AC/source-generation
+observations and preserves null optical readings as null. Static-only
+selection cannot read Dynamic; switch readings and the established
+twelve-column export are not supplied or altered by this route.
+
+The integer Device Detail can embed the standalone `V2FitApOpticalPanel`
+for a non-retired FIT-AP. Pass the selected Detail's site, launch, device
+ID and visible management address entries. The panel requests only the
+explicitly selected address, replaces each bounded page, cancels on scope
+change, and distinguishes unavailable data from an empty page. It displays
+measurement nulls without converting them to zero.
+
+The formal Desktop switch LLDP projection requires already-present paired Raw
+and receipt files with independent NTFS identities. It checks the exact
+site/switch/source generation/address scope, receipt digest and observation
+timestamp before parsing a completely framed response, including a known
+header with no neighbors. Dynamic updates are atomic, read back, and reject
+stale or conflicting evidence. A verified zero replaces the current list;
+failed or malformed responses do not replace current facts. Reported
+neighbor attributes are not joined to guessed device identities. Only fresh
+site construction provisions the table; projection never migrates it.
+
+The authenticated integer Catalog can add the current switch LLDP reader on
+its closed Dynamic lease. The route binds site, launch, switch and address
+IDs, checks the currently enrolled source generation, and pages at most 100
+reported observations. Continuations belong to that exact receipt; a newer
+observation invalidates the old continuation. Verified zero is an observed
+empty result with its own timestamp; absent has no observation timestamp.
+An unavailable store fails explicitly. A parse failure remains a producer
+error and cannot overwrite or masquerade as verified zero.
+
+A device detail can embed the standalone `V2SwitchLldpPanel` for an active
+switch. Only the selected management address is queried. The panel cancels
+stale site/launch/device/address requests, preserves receipt-bound paging
+and displays verified zero with exact time separately from absent and
+unavailable. Only reported neighbor attributes are displayed.

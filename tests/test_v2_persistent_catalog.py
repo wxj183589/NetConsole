@@ -122,8 +122,21 @@ def test_product_catalog_real_authenticated_query_no_writes_or_fallback(enrolled
         assert second.json()["items"][0]["device_id"] == str(_SITE)
         assert client.post(_PATH, headers=_HEADERS).status_code == 405
         assert client.get("/api/device-management/devices", headers=_HEADERS).status_code == 404
+        optics = "/api/v2/integer/catalog/fit-ap-optical"
+        optical_params = {"site_id": str(_SITE), "requested_launch_id": _LAUNCH,
+                          "fit_ap_id": "1", "address_id": "2"}
+        assert client.get(optics, params=optical_params).status_code == 401
+        assert client.get(optics, params={**optical_params, "requested_launch_id": "wrong"},
+                          headers=_HEADERS).status_code == 409
+        assert client.get(optics, params=optical_params, headers=_HEADERS).status_code == 404
         assert client.get("/api/v2/integer/quick-ping/status", headers=_HEADERS).status_code == 404
         assert client.post("/api/v2/integer/syslog/start", headers=_HEADERS).status_code == 404
+        history = "/api/v2/integer/syslog/history"
+        history_params = {"site_id": str(_SITE), "requested_launch_id": _LAUNCH,
+                          "capture_launch_id": "b" * 32, "run_id": "1", "session_id": "1",
+                          "raw_stream_id": "1", "segment_id": "1"}
+        assert client.get(history, params=history_params).status_code == 401
+        assert client.get(history, params=history_params, headers=_HEADERS).status_code == 403
         with catalog.open_pinned_catalog_scope(enrollment) as scoped, closing(scoped._open("static")) as db:
             assert db.execute("PRAGMA query_only").fetchone() == (1,)
             with pytest.raises(sqlite3.OperationalError, match="readonly"):
@@ -299,6 +312,34 @@ def test_syslog_product_readback_requires_host_factory_and_keeps_lifecycle_host_
         )
         assert reopened.json()["reopened"] is True and reopened.json()["state"] == "RUNNING"
         assert calls == ["factory", "readback", "readback", "stop", "reopen"]
+        app.state.request_quick_ping_shutdown()
+        refused = client.post("/api/v2/integer/syslog/reopen", params=params, headers=_HEADERS)
+        assert refused.status_code == 503
+    assert calls == ["factory", "readback", "readback", "stop", "reopen", "stop"]
+
+
+@pytest.mark.parametrize("raise_on_stop", [False, True])
+def test_catalog_close_requires_positive_syslog_drain(enrolled, raise_on_stop):
+    _, issue = enrolled
+    calls = []
+
+    def stop():
+        calls.append("stop")
+        if raise_on_stop:
+            raise OSError("synthetic unconfirmed stop")
+        return False
+
+    application = SimpleNamespace(
+        state="RUNNING", address=None, tcp_address=None, udp_address=None,
+        loss_snapshot=lambda: {}, readback=lambda: (), stop=stop, reopen=lambda: ("127.0.0.1", 514),
+    )
+    with pytest.raises(RuntimeError, match="Syslog owner drain remains unconfirmed"):
+        with _open(issue(), syslog_application_factory=lambda: application) as app, TestClient(app) as client:
+            params = {"site_id": str(_SITE), "launch_id": _LAUNCH}
+            response = client.get("/api/v2/integer/syslog/status", params=params, headers=_HEADERS)
+            assert response.status_code == 200
+    assert calls == ["stop"]
+
 
 
 def test_syslog_host_factory_rejects_unapproved_input():
@@ -784,6 +825,22 @@ def test_existing_renderer_assets_are_served_same_origin_only_to_authorized_cata
             assert client.get("/assets/device.js").text == 'syntheticExistingBundle()'
             assert client.get("/dashboard").status_code == 404
             assert client.get("/api/device-management/devices").status_code == 404
+
+
+def test_packaged_renderer_assets_use_the_frozen_backend_resource(enrolled, tmp_path):
+    from netconsole.backend import v2_persistent_catalog_child as child
+
+    dist = tmp_path / "frozen" / "netconsole" / "assets" / "desktop_renderer"
+    (dist / "assets").mkdir(parents=True)
+    (dist / "index.html").write_text('<div id="packaged-app"></div>', encoding="utf-8")
+    (dist / "assets/device.js").write_text('syntheticPackagedBundle()', encoding="utf-8")
+    _, issue = enrolled
+    with _open(issue()) as app:
+        child._mount_fixed_renderer(app, bundled_root=dist)
+        with TestClient(app) as client:
+            client.cookies.set("netconsole_desktop_session", _TOKEN)
+            assert client.get("/network/devices").text == '<div id="packaged-app"></div>'
+            assert client.get("/assets/device.js").text == 'syntheticPackagedBundle()'
 
 
 def _issue_additive(enrolled):

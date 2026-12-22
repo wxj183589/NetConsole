@@ -10,12 +10,16 @@ const mocks = vi.hoisted(() => ({
   activeSiteContext: { value: { siteId: '1', displayName: 'Site A', revision: 'a' } as null | { siteId: string; displayName: string; revision: string } },
   getIntegerCatalogDevice: vi.fn(),
   getIntegerQuickPingHistory: vi.fn(),
+  getIntegerSyslogHistory: vi.fn(),
+  getIntegerSyslogReadback: vi.fn(),
+  getIntegerSyslogStatus: vi.fn(),
   listIntegerCatalogDevices: vi.fn(),
   listIntegerCatalogOrganizations: vi.fn(),
   startIntegerQuickPing: vi.fn(),
 }))
 
-vi.mock('../../api/v2IntegerCatalog', () => ({
+vi.mock('../../api/v2IntegerCatalog', async (importOriginal) => ({
+  ...await importOriginal<typeof import('../../api/v2IntegerCatalog')>(),
   getIntegerCatalogDevice: mocks.getIntegerCatalogDevice,
   getIntegerQuickPingHistory: mocks.getIntegerQuickPingHistory,
   listIntegerCatalogDevices: mocks.listIntegerCatalogDevices,
@@ -24,6 +28,13 @@ vi.mock('../../api/v2IntegerCatalog', () => ({
 }))
 vi.mock('../../stores/siteContext', () => ({
   activeSiteContext: mocks.activeSiteContext,
+}))
+vi.mock('../../api/v2IntegerSyslog', () => ({
+  getIntegerSyslogHistory: mocks.getIntegerSyslogHistory,
+  getIntegerSyslogReadback: mocks.getIntegerSyslogReadback,
+  getIntegerSyslogStatus: mocks.getIntegerSyslogStatus,
+  reopenIntegerSyslog: vi.fn(),
+  stopIntegerSyslog: vi.fn(),
 }))
 
 import V2IntegerDeviceManagementView from './V2IntegerDeviceManagementView.vue'
@@ -46,6 +57,9 @@ afterEach(() => {
   mocks.activeSiteContext.value = { siteId: '1', displayName: 'Site A', revision: 'a' }
   mocks.getIntegerCatalogDevice.mockReset()
   mocks.getIntegerQuickPingHistory.mockReset()
+  mocks.getIntegerSyslogHistory.mockReset()
+  mocks.getIntegerSyslogReadback.mockReset()
+  mocks.getIntegerSyslogStatus.mockReset()
   mocks.listIntegerCatalogDevices.mockReset()
   mocks.listIntegerCatalogOrganizations.mockReset()
   mocks.startIntegerQuickPing.mockReset()
@@ -152,6 +166,38 @@ it('shows organizations only through the existing persistent view and keeps exac
   wrapper.unmount()
 })
 
+it('keeps earlier organization rows when loading the next bounded page', async () => {
+  const siteId = '1'
+  const launchId = 'a'.repeat(32)
+  mocks.listIntegerCatalogDevices.mockResolvedValue({
+    site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false,
+  })
+  mocks.listIntegerCatalogOrganizations
+    .mockResolvedValueOnce({
+      site_id: siteId, launch_id: launchId, next_cursor: '10', has_more: true,
+      items: [{ org_id: '10', parent_org_id: null, name: 'Line', kind: 'line' }],
+    })
+    .mockResolvedValueOnce({
+      site_id: siteId, launch_id: launchId, next_cursor: null, has_more: false,
+      items: [{ org_id: '11', parent_org_id: '10', name: 'Station', kind: 'station' }],
+    })
+  const wrapper = mount(V2IntegerDeviceManagementView, {
+    props: { expectedSiteId: siteId, expectedLaunchId: launchId, persistentReadOnly: true },
+    global: { stubs: { NcDataTable: tableStub, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
+  })
+  await flushPromises()
+  const details = wrapper.get('details')
+  expect(details.text()).toContain('Line')
+  await details.get('button').trigger('click')
+  await flushPromises()
+  expect(details.text()).toContain('Line')
+  expect(details.text()).toContain('Station')
+  expect(mocks.listIntegerCatalogOrganizations).toHaveBeenNthCalledWith(2, siteId, {
+    afterId: '10', signal: expect.any(AbortSignal),
+  })
+  wrapper.unmount()
+})
+
 it('identifies the Electron V2 product slice without changing the read-only data contract', async () => {
   mocks.listIntegerCatalogDevices.mockResolvedValue({
     site_id: '1', launch_id: 'a'.repeat(32), items: [], next_cursor: null, has_more: false,
@@ -165,18 +211,18 @@ it('identifies the Electron V2 product slice without changing the read-only data
   wrapper.unmount()
 })
 
-it('uses only the trusted start IDs to read V2 Product Quick Ping History', async () => {
+it.each([[7, 8], ['9007199254740993', '9007199254740994']])('uses only trusted V2 Product Quick Ping History IDs %s/%s', async (taskId, sessionId) => {
   const siteId = '41'
   const launchId = 'a'.repeat(32)
   mocks.listIntegerCatalogDevices.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
   mocks.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
   mocks.startIntegerQuickPing.mockResolvedValue({
     model: 'netconsole-v2-integer', schema_version: 1, site_id: siteId, launch_id: launchId,
-    status: 'completed', task_id: '9007199254740993', session_id: '9007199254740994', facts: 2,
+    status: 'completed', task_id: taskId, session_id: sessionId, facts: 2, completion_witness: 'PERSISTED',
   })
   mocks.getIntegerQuickPingHistory.mockResolvedValue({
     model: 'netconsole-v2-integer', schema_version: 1, site_id: siteId, launch_id: launchId,
-    task_id: '9007199254740993', session_id: '9007199254740994',
+    task_id: taskId, session_id: sessionId,
     facts: [
       { probe_sequence: '1', received_at: '2026-12-22T00:00:00Z', outcome: 'NO_REPLY', rtt_ms: null },
       { probe_sequence: '2', received_at: '2026-12-22T00:00:01Z', outcome: 'REPLY', rtt_ms: 12 },
@@ -191,35 +237,43 @@ it('uses only the trusted start IDs to read V2 Product Quick Ping History', asyn
   await flushPromises()
   expect(mocks.startIntegerQuickPing).toHaveBeenCalledWith(siteId, launchId, expect.any(AbortSignal))
   expect(mocks.getIntegerQuickPingHistory).toHaveBeenCalledWith(
-    siteId, launchId, '9007199254740993', '9007199254740994', { signal: expect.any(AbortSignal) },
+    siteId, launchId, String(taskId), String(sessionId), { signal: expect.any(AbortSignal) },
   )
   expect(wrapper.get('[data-testid="integer-quick-ping-state"]').text()).toContain('已完成')
   expect(wrapper.get('[data-testid="integer-quick-ping-history"]').text()).toContain('NO_REPLY')
   expect(wrapper.get('[data-testid="integer-quick-ping-history"]').text()).toContain('12 ms')
-  expect(wrapper.text()).toContain('Task 9007199254740993 · Session 9007199254740994')
+  expect(wrapper.get('[data-testid="integer-quick-ping-witness"]').text()).toContain('已保存')
+  expect(wrapper.text()).toContain(launchId)
+  expect(wrapper.text()).toContain('Task ' + String(taskId) + ' · Session ' + String(sessionId) + '')
   wrapper.unmount()
 })
 
-it('reads approved prior-run persisted History in bounded pages without starting Quick Ping', async () => {
+it.each([[7, 8], ['9007199254740993', '9007199254740994']])('reads approved prior-run History IDs %s/%s without starting Quick Ping', async (wireTaskId, wireSessionId) => {
   const siteId = '41'
   const launchId = 'b'.repeat(32)
   const priorLaunchId = 'a'.repeat(32)
-  const taskId = '9007199254740993'
-  const sessionId = '9007199254740994'
+  const taskId = String(wireTaskId)
+  const sessionId = String(wireSessionId)
   mocks.listIntegerCatalogDevices.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
   mocks.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
   mocks.getIntegerQuickPingHistory
     .mockResolvedValueOnce({
       model: 'netconsole-v2-integer', schema_version: 1, site_id: siteId, launch_id: launchId,
-      prior_launch_id: priorLaunchId, task_id: taskId, session_id: sessionId,
+      prior_launch_id: priorLaunchId, task_id: wireTaskId, session_id: wireSessionId,
       has_more: true, next_cursor: 0,
       facts: [{ probe_sequence: 0, received_at: '2026-12-22T00:00:00Z', outcome: 'REPLY', rtt_ms: 11 }],
     })
     .mockResolvedValueOnce({
       model: 'netconsole-v2-integer', schema_version: 1, site_id: siteId, launch_id: launchId,
-      prior_launch_id: priorLaunchId, task_id: taskId, session_id: sessionId,
-      has_more: false, next_cursor: null,
+      prior_launch_id: priorLaunchId, task_id: wireTaskId, session_id: wireSessionId,
+      has_more: true, next_cursor: 1,
       facts: [{ probe_sequence: 1, received_at: '2026-12-22T00:00:01Z', outcome: 'NO_REPLY', rtt_ms: null }],
+    })
+    .mockResolvedValueOnce({
+      model: 'netconsole-v2-integer', schema_version: 1, site_id: siteId, launch_id: launchId,
+      prior_launch_id: priorLaunchId, task_id: wireTaskId, session_id: wireSessionId,
+      has_more: false, next_cursor: null,
+      facts: [{ probe_sequence: 2, received_at: '2026-12-22T00:00:02Z', outcome: 'REPLY', rtt_ms: 13 }],
     })
   const wrapper = mount(V2IntegerDeviceManagementView, {
     props: { expectedSiteId: siteId, expectedLaunchId: launchId, persistentReadOnly: true, productSurface: true },
@@ -244,6 +298,12 @@ it('reads approved prior-run persisted History in bounded pages without starting
     priorLaunchId, afterProbeSequence: 0, limit: 1, signal: expect.any(AbortSignal),
   })
   expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-table"]').text()).toContain('NO_REPLY')
+  await wrapper.get('form.quick-ping-history-query').findAll('button').find(button => button.text() === '下一页')!.trigger('click')
+  await flushPromises()
+  expect(mocks.getIntegerQuickPingHistory).toHaveBeenNthCalledWith(3, siteId, launchId, taskId, sessionId, {
+    priorLaunchId, afterProbeSequence: 1, limit: 1, signal: expect.any(AbortSignal),
+  })
+  expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-table"]').text()).toContain('13 ms')
   wrapper.unmount()
 })
 
@@ -364,6 +424,36 @@ it('shows a failed state when the approved Quick Ping start cannot complete', as
   wrapper.unmount()
 })
 
+it('opens the product Syslog view only through explicit navigation, keeps the active scope, and does not start or invent History', async () => {
+  const siteId = '9007199254740993'
+  const launchId = 'a'.repeat(32)
+  mocks.listIntegerCatalogDevices.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
+  mocks.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
+  mocks.getIntegerSyslogStatus.mockResolvedValue({
+    model: 'netconsole-v2-integer', schema_version: 1, site_id: siteId, launch_id: launchId,
+    state: 'RUNNING', address: null, tcp_address: { host: '0.0.0.0', port: 514 }, udp_address: null, loss: {},
+  })
+  mocks.getIntegerSyslogReadback.mockResolvedValue({
+    model: 'netconsole-v2-integer', schema_version: 1, site_id: siteId, launch_id: launchId, readback: [], count: 0,
+  })
+  const wrapper = mount(V2IntegerDeviceManagementView, {
+    props: { expectedSiteId: siteId, expectedLaunchId: launchId, persistentReadOnly: true, productSurface: true },
+    global: { stubs: { NcDataTable: tableStub, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
+  })
+  await flushPromises()
+  expect(mocks.getIntegerSyslogStatus).not.toHaveBeenCalled()
+  expect(wrapper.get('[data-testid="integer-product-catalog-tab"]').attributes('aria-selected')).toBe('true')
+
+  await wrapper.get('[data-testid="integer-product-syslog-tab"]').trigger('click')
+  await flushPromises()
+  expect(mocks.getIntegerSyslogStatus).toHaveBeenCalledWith(siteId, launchId, expect.any(AbortSignal))
+  expect(mocks.getIntegerSyslogReadback).toHaveBeenCalledWith(siteId, launchId, expect.any(AbortSignal))
+  expect(mocks.getIntegerSyslogHistory).not.toHaveBeenCalled()
+  expect(wrapper.get('[data-testid="v2-integer-syslog"]').text()).toContain(`局点 ${siteId}`)
+  expect(wrapper.get('[data-testid="v2-integer-syslog"]').text()).toContain(`launch ${launchId}`)
+  wrapper.unmount()
+})
+
 it('shows an unfinished state when start does not return a completed trusted task', async () => {
   const siteId = '41'
   const launchId = 'a'.repeat(32)
@@ -426,6 +516,20 @@ it('opens the exact row, shows only available addresses, and paginates ports ind
   expect(panel.text()).toContain('Next synthetic port')
   expect(panel.text()).toContain('192.0.2.1')
   expect(mocks.getIntegerCatalogDevice).toHaveBeenNthCalledWith(2, scopeA.site_id, exactDevice.device_id, { signal: expect.any(AbortSignal), afterPortId: '9007199254740997' })
+  wrapper.unmount()
+})
+
+it('mounts the optical panel only for active FIT-AP Product detail', async () => {
+  mocks.getIntegerCatalogDevice.mockResolvedValue(exactDetail)
+  const wrapper = mountPersistent()
+  await wrapper.setProps({ productSurface: true })
+  await flushPromises()
+  await wrapper.get('button.detail-link').trigger('click')
+  await flushPromises()
+  const optical = wrapper.get('section[aria-label="FIT-AP 当前光衰"]')
+  expect(optical.text()).toContain('192.0.2.1')
+  await wrapper.setProps({ productSurface: false })
+  expect(wrapper.find('section[aria-label="FIT-AP 当前光衰"]').exists()).toBe(false)
   wrapper.unmount()
 })
 

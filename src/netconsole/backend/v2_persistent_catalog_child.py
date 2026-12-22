@@ -67,10 +67,12 @@ def _event(output, event, **fields):
     print(json.dumps({"event": event, **fields}, separators=(",", ":")), file=output, flush=True)
 
 
-def _mount_fixed_renderer(app) -> None:
-    # Only the renderer produced in this actual source checkout. Neither the
-    # receipt, launcher flags nor requests can name an assets directory.
-    root = Path(__file__).resolve().parents[3] / "apps" / "desktop_renderer" / "dist"
+def _mount_fixed_renderer(app, *, bundled_root: Path | None = None) -> None:
+    # Source checkout build, or the first-party frozen host's fixed bundled
+    # asset root. No receipt, launcher argument or request names assets.
+    root = bundled_root if bundled_root is not None else (
+        Path(__file__).resolve().parents[3] / "apps" / "desktop_renderer" / "dist"
+    )
     index, assets = root / "index.html", root / "assets"
     for path in (root, index, assets):
         if safe_path(path) != path:
@@ -135,6 +137,8 @@ def serve_from_parent(
     control: TextIO, output: TextIO, *, app_owner=open_v2_persistent_catalog,
     host_approval_supplier: TrustedCatalogHostApprovalSupplier | None = None,
     product_approval_provider: ProductCollectorApprovalProvider | None = None,
+    fixed_operator_directory: Path | None = None,
+    bundled_renderer_root: Path | None = None,
 ) -> int:
     """Read private parent input; never select an enrollment through argv or env."""
     failed = "startup-blocked"
@@ -156,6 +160,10 @@ def serve_from_parent(
             or type(product_approval_provider) is not ProductCollectorApprovalProvider
         ):
             raise ValueError("Product approval requires a distinct fixed operator handoff")
+        if fixed_operator_directory is not None and (
+            not is_fixed or _path(request["operator_directory"]) != fixed_operator_directory
+        ):
+            raise ValueError("packaged product requires the current Windows operator profile")
         site_choices: list[str] = []
         if is_fixed:
             operator = _path(request["operator_directory"])
@@ -219,15 +227,22 @@ def serve_from_parent(
                     owner_kwargs["quick_ping_application_factory"] = host_approval.quick_ping_application_factory
                 if host_approval.quick_ping_history is not None:
                     owner_kwargs["quick_ping_history"] = host_approval.quick_ping_history
+                if host_approval.quick_ping_prior_history is not None:
+                    owner_kwargs["quick_ping_prior_history"] = host_approval.quick_ping_prior_history
                 if host_approval.syslog_application_factory is not None:
                     owner_kwargs["syslog_application_factory"] = host_approval.syslog_application_factory
+                if host_approval.syslog_history_reader is not None:
+                    owner_kwargs["syslog_history_reader"] = host_approval.syslog_history_reader
             app = held.enter_context(app_owner(enrollment, **owner_kwargs))
             export_destination = import_approval = None
             if is_fixed:
                 from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
 
                 held.enter_context(pin_operator_private_windows_profile(_path(request["operator_directory"]) / "catalog-runtime"))
-                _mount_fixed_renderer(app)
+                if bundled_renderer_root is None:
+                    _mount_fixed_renderer(app)
+                else:
+                    _mount_fixed_renderer(app, bundled_root=bundled_renderer_root)
                 try:
                     export_destination = held.enter_context(open_static_export_destination(operator, enrollment.root))
                 except (OSError, ValueError):

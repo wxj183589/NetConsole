@@ -2,10 +2,20 @@
 
 from __future__ import annotations
 
+from contextlib import ExitStack
 from dataclasses import dataclass
 import hashlib
 import json
 from threading import RLock
+from typing import Callable
+
+from netconsole.application.rail_transit.v2_persistent_syslog_history import (
+    PublishedSyslogFact, TrustedPersistentSyslogHistory, publish_closed_syslog_history, read_closed_syslog_history,
+)
+from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import (
+    ClosedSyslogRawRun, PersistedSyslogBatch, RetainedSyslogSegment, TrustedPersistentSyslogRawRun,
+    open_persistent_syslog_raw_run,
+)
 
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
@@ -35,6 +45,101 @@ def syslog_listener_revision(site_id: int, config: SyslogListenerConfig) -> str:
 
 
 @dataclass(frozen=True, slots=True)
+class NativeSyslogDesktopHandoff:
+    """Host-only exact Raw approval and independently enrolled History identities.
+
+    The host must retain each seal independently before the callback returns;
+    listener admission alone does not supply this authority or evidence sink.
+    """
+
+    raw: TrustedPersistentSyslogRawRun
+    static_file_id: str
+    history_file_id: str
+    retain: Callable[[PersistedSyslogBatch], None]
+    retain_close: Callable[[ClosedSyslogRawRun, str, str], None] | None = None
+    before_start: Callable[[], None] | None = None
+
+    def __post_init__(self) -> None:
+        if type(self.raw) is not TrustedPersistentSyslogRawRun or not callable(self.retain):
+            raise ValueError("independent Syslog run and seal receiver required")
+        if self.retain_close is not None and not callable(self.retain_close):
+            raise TypeError("invalid Syslog closed proof receiver")
+        if self.before_start is not None and not callable(self.before_start):
+            raise TypeError("invalid Syslog launch preflight")
+        ids = (self.static_file_id, self.history_file_id)
+        if (
+            any(type(x) is not str or len(x) != 32 or any(c not in "0123456789abcdef" for c in x)
+                for x in ids)
+            or len({*ids, self.raw.raw_layer_id, self.raw.reservation.guard_file_id,
+                    self.raw.reservation.enrollment.approved_root_file_id}) != 5
+        ):
+            raise ValueError("independently enrolled Syslog store identities required")
+
+
+class _NativeRunHandoff:
+    def __init__(self, approval: NativeSyslogDesktopHandoff):
+        self.approval = approval
+        self.resources = ExitStack()
+        self.writer = None
+        self.closed: ClosedSyslogRawRun | None = None
+        self.used = False
+        self.stop_failed = False
+
+    def begin(self):
+        if self.used:
+            raise RuntimeError("native Syslog approval has already been consumed")
+        self.used = True
+        try:
+            if self.approval.before_start is not None:
+                self.approval.before_start()
+            self.writer = self.resources.enter_context(open_persistent_syslog_raw_run(self.approval.raw))
+        except BaseException:
+            self.stop_failed = True
+            self.resources.close()
+            raise
+
+    def admit(self, *, site_id, run_id):
+        return self.writer.admit(site_id=site_id, run_id=run_id)
+
+    def persist(self, envelope):
+        batch = self.writer.persist_batch((envelope,))
+        self.approval.retain(batch)
+        return batch.receipts[0]
+
+    def finish(self, *, clean: bool):
+        if self.writer is None:
+            return
+        try:
+            if clean:
+                witness = self.writer.close()
+                if self.approval.retain_close is not None:
+                    self.approval.retain_close(witness, self.approval.static_file_id, self.approval.history_file_id)
+                self.closed = witness
+            else:
+                self.stop_failed = True
+        except BaseException:
+            self.stop_failed = True
+            raise
+        finally:
+            self.writer = None
+            self.resources.close()
+
+    def history(self, batch: PersistedSyslogBatch | RetainedSyslogSegment, *, publish: bool):
+        raw = self.approval.raw
+        if (
+            self.closed is None or type(batch) not in {PersistedSyslogBatch, RetainedSyslogSegment}
+            or (batch.slot.scope, batch.slot.reservation, batch.slot.settings_revision, batch.slot.raw_layer_id)
+            != (raw.scope, raw.reservation, raw.settings_revision, raw.raw_layer_id)
+        ):
+            raise PermissionError("exact retained Syslog segment and clean stop evidence required")
+        approval = TrustedPersistentSyslogHistory(
+            batch.slot, batch.seal, self.closed, self.approval.static_file_id, self.approval.history_file_id,
+        )
+        project = publish_closed_syslog_history if publish else read_closed_syslog_history
+        return project(approval)
+
+
+@dataclass(frozen=True, slots=True)
 class TrustedIntegerSyslogDesktopApproval:
     """Host-created approval; no renderer request or filesystem path is accepted."""
 
@@ -42,7 +147,7 @@ class TrustedIntegerSyslogDesktopApproval:
     run_id: int
     saved_listener: SyslogListenerConfig
     saved_revision: str
-    durable: IntegerSyslogFactsRawApi
+    durable: IntegerSyslogFactsRawApi | NativeSyslogDesktopHandoff
 
     def __post_init__(self) -> None:
         site_id = require_id(self.site_id)
@@ -56,7 +161,13 @@ class TrustedIntegerSyslogDesktopApproval:
             or self.saved_revision != syslog_listener_revision(site_id, self.saved_listener)
         ):
             raise ValueError("Syslog settings revision is not the saved host approval")
-        if not all(
+        if type(self.durable) is NativeSyslogDesktopHandoff:
+            raw = self.durable.raw
+            if (raw.scope.site_id, raw.scope.run_id, raw.settings_revision) != (
+                site_id, self.run_id, self.saved_revision,
+            ):
+                raise ValueError("native Syslog handoff differs from independently approved listener scope")
+        elif not all(
             callable(getattr(self.durable, name, None))
             for name in ("admit", "persist", "project", "replay_facts", "read_facts")
         ):
@@ -78,15 +189,20 @@ class IntegerSyslogDesktopRuntime:
             raise ValueError("formal integer Syslog host approval is required")
         self._approval = approval
         self._lock = RLock()
+        self._native = (
+            _NativeRunHandoff(approval.durable) if type(approval.durable) is NativeSyslogDesktopHandoff else None
+        )
         self._ingress = IntegerSyslogIngress(
             site_id=approval.site_id,
             run_id=approval.run_id,
-            durable=approval.durable,
+            durable=self._native if self._native is not None else approval.durable,
             publish=self._project_fact,
         )
 
     @property
     def state(self):
+        if self._native is not None and self._native.stop_failed:
+            return "UNAVAILABLE"
         return self._ingress.state
 
     @property
@@ -103,11 +219,24 @@ class IntegerSyslogDesktopRuntime:
 
     @property
     def loss_snapshot(self) -> dict[str, int | str]:
-        return self._ingress.loss_snapshot()
+        loss = self._ingress.loss_snapshot()
+        if self._native is not None and self._native.stop_failed:
+            loss.setdefault("failure_code", "RAW_STOP_UNCONFIRMED")
+        return loss
 
     def start(self) -> tuple[str, int]:
         with self._lock:
-            self._approval.durable.replay_facts()
+            if self._native is None:
+                self._approval.durable.replay_facts()
+            else:
+                self._native.begin()
+                try:
+                    return self._ingress._start_listeners(self._approval.saved_listener)
+                except BaseException:
+                    self._native.stop_failed = True
+                    if self._ingress.stop():
+                        self._native.finish(clean=False)
+                    raise
             # shortcut: reuse the shared bounded ingress until it exposes a
             # public Desktop-configured start; the approval remains the only
             # source of listener settings.
@@ -115,31 +244,60 @@ class IntegerSyslogDesktopRuntime:
 
     def stop(self, *, timeout: float = 2.0) -> bool:
         with self._lock:
-            return self._ingress.stop(timeout=timeout)
+            drained = self._ingress.stop(timeout=timeout)
+            if self._native is None or not drained:
+                return drained
+            clean = not self._native.stop_failed and not self._ingress.loss_snapshot().get("failure_code")
+            active = self._native.writer is not None
+            self._native.finish(clean=clean)
+            return clean if active else self._native.closed is not None or not self._native.used
 
     def request_shutdown(self) -> None:
         self._ingress.request_shutdown()
 
     def reopen(self) -> tuple[str, int]:
         with self._lock:
+            if self._native is not None:
+                # The current product route calls reopen for its initial start.
+                # Never reuse a native run or its exclusively allocated files.
+                return self.start()
             if not self._ingress.stop():
                 raise RuntimeError("integer Syslog Desktop drain is unconfirmed")
             return self.start()
 
     def readback(self) -> tuple[dict[str, object], ...]:
         with self._lock:
+            if self._native is not None:
+                raise RuntimeError("native History requires independently retained segment evidence")
             return tuple(dict(item) for item in self._approval.durable.read_facts())
+
+    def closed_raw_witness(self) -> ClosedSyslogRawRun | None:
+        """Exact successful stop witness for the host to retain, separate from renderer status."""
+        with self._lock:
+            return self._native.closed if self._native is not None else None
+
+    def closed_history_segment(
+        self, batch: PersistedSyslogBatch | RetainedSyslogSegment, *, publish: bool = False,
+    ) -> tuple[PublishedSyslogFact, ...]:
+        """Host-only bounded projection/readback for one independently retained segment."""
+        with self._lock:
+            if self._native is None:
+                raise PermissionError("native Syslog handoff unavailable")
+            return self._native.history(batch, publish=publish)
 
     def _project_fact(
         self,
         envelope: IntegerSyslogEnvelope,
         receipt: IntegerSyslogDurableReceipt,
     ) -> None:
-        self._approval.durable.project(envelope, receipt)
+        if self._native is None:
+            self._approval.durable.project(envelope, receipt)
+        # Native Facts projection is only supported after the drained Raw lease closes.
 
 
 __all__ = [
     "IntegerSyslogDesktopRuntime",
+    "NativeSyslogDesktopHandoff",
     "TrustedIntegerSyslogDesktopApproval",
     "syslog_listener_revision",
 ]

@@ -50,6 +50,7 @@ describe('standalone V2 integer Syslog view', () => {
     expect(wrapper.get('[data-testid="integer-syslog-protocols"]').text()).toContain('正在监听')
     expect(wrapper.get('[data-testid="integer-syslog-protocols"]').text()).toContain('UDP')
     expect(wrapper.get('[data-testid="integer-syslog-protocols"]').text()).toContain('未监听')
+    expect(wrapper.get('[data-testid="integer-syslog-protocol-summary"]').text()).toContain('部分协议监听：TCP')
     expect(wrapper.get('[data-testid="integer-syslog-reopen"]').text()).toContain('启动 / 重开')
     expect(wrapper.findAll('[data-testid="integer-syslog-stop"]')).toHaveLength(1)
 

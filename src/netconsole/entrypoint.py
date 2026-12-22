@@ -458,6 +458,10 @@ def _validate_data_root_from_installer(arguments: list[str]) -> int:
 
 
 def main() -> int:
+    if len(sys.argv) >= 2 and sys.argv[1] == "--v2-product-child":
+        from netconsole.backend.v2_persistent_product_child import packaged_main
+
+        return packaged_main()
     if len(sys.argv) >= 2 and sys.argv[1] == "--local-network-service-worker":
         from netconsole.services.local_network_services.worker import main as run_network_service
 
@@ -467,8 +471,8 @@ def main() -> int:
         sys.argv = [item for item in sys.argv if item != "--allow-production-write"]
     if os.environ.get("NETCONSOLE_SMOKE_TEST") == "1":
         return 0
-    _enable_faulthandler()
     try:
+        _enable_faulthandler()
         if len(sys.argv) >= 2 and sys.argv[1] == "--electron-backend":
             from netconsole.backend.electron_runtime import main as run_electron_backend
 

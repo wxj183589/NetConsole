@@ -32,6 +32,8 @@ class CatalogHostApproval:
     syslog_application_factory: ApplicationFactory | None = None
     # The product API checks the exact reader type and its enrollment/launch.
     quick_ping_history: object | None = None
+    quick_ping_prior_history: object | None = None
+    syslog_history_reader: object | None = None
 
     def __post_init__(self) -> None:
         for factory in (

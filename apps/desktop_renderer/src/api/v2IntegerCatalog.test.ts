@@ -2,11 +2,21 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
   getIntegerCatalogDevice, getIntegerQuickPingHistory, getIntegerRuntimeReady, listIntegerCatalogDevices,
-  startIntegerQuickPing,
+  integerQuickPingIdText, startIntegerQuickPing,
 } from './v2IntegerCatalog'
 
 describe('V2 integer catalog API', () => {
   afterEach(() => vi.unstubAllGlobals())
+
+  it('keeps compact and signed int64 IDs exact, rejecting unsafe or noncanonical values', () => {
+    expect(integerQuickPingIdText(7)).toBe('7')
+    expect(integerQuickPingIdText(Number.MAX_SAFE_INTEGER)).toBe('9007199254740991')
+    expect(integerQuickPingIdText('9007199254740993')).toBe('9007199254740993')
+    expect(integerQuickPingIdText('9223372036854775807')).toBe('9223372036854775807')
+    for (const value of [0, -1, 1.1, 9007199254740992, '7', '09007199254740993', '9223372036854775808', null]) {
+      expect(integerQuickPingIdText(value)).toBeNull()
+    }
+  })
 
   it('uses the authenticated integer runtime paths and keeps the site scope in the URL', async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL) => new Response(JSON.stringify(
@@ -39,7 +49,7 @@ describe('V2 integer catalog API', () => {
     vi.stubGlobal('fetch', fetchMock)
 
     const started = await startIntegerQuickPing('41', 'a'.repeat(32))
-    await getIntegerQuickPingHistory('41', 'a'.repeat(32), started.task_id!, started.session_id!)
+    await getIntegerQuickPingHistory('41', 'a'.repeat(32), integerQuickPingIdText(started.task_id)!, integerQuickPingIdText(started.session_id)!)
 
     expect(fetchMock).toHaveBeenNthCalledWith(1,
       `/api/v2/integer/quick-ping/start?site_id=41&launch_id=${'a'.repeat(32)}`,

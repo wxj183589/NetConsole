@@ -108,8 +108,10 @@ class IntegerPersistentBootstrapOperator:
                     marker_reserved = True
                     stage = _new_stage(root, site_id)
                     _verify_staging_directory(admission, stage)
-                    foundation._build_integer_site(stage, site_id, snapshot=snapshot, include_formal_quick_ping=True)
-                    _verify_built_site(stage, site_id, require_formal_quick_ping=True)
+                    foundation._build_integer_site(
+                        stage, site_id, snapshot=snapshot, include_formal_quick_ping=True, include_formal_syslog=True,
+                    )
+                    _verify_built_site(stage, site_id, require_formal_quick_ping=True, require_formal_syslog=True)
                     _verify_staging_directory(admission, stage)
                     _rename_no_replace(stage, target)
                     _verify_published_site(admission, target, site_id)
@@ -379,7 +381,7 @@ def _verify_published_site(admission: HeldPrivateWindowsDirectory, folder: Path,
     admission.acl.check(handle, protected=False)
     if int(identity.volume) != int(admission.volume_id, 16):
         raise ValueError("published V2 site crossed the pinned root volume")
-    _verify_built_site(folder, site_id, require_formal_quick_ping=True)
+    _verify_built_site(folder, site_id, require_formal_quick_ping=True, require_formal_syslog=True)
 
 
 def _marker_bytes(pin: IntegerPersistentBootstrapPin, *, state: str) -> bytes:
@@ -463,7 +465,9 @@ def _restore_incomplete_marker(
         _write_marker_handle(handle, data)
 
 
-def _verify_built_site(folder: Path, site_id: int, *, require_formal_quick_ping: bool = False) -> None:
+def _verify_built_site(
+    folder: Path, site_id: int, *, require_formal_quick_ping: bool = False, require_formal_syslog: bool = False,
+) -> None:
     safe_path(folder)
     expected = {*(f"{domain}.sqlite3" for domain in foundation._STORES), *foundation._DATA_LAYERS, "ready"}
     entries = tuple(folder.iterdir())
@@ -486,6 +490,8 @@ def _verify_built_site(folder: Path, site_id: int, *, require_formal_quick_ping:
                 raise ValueError("persistent V2 stage failed its foundation verification")
             if require_formal_quick_ping and domain in foundation._FORMAL_QUICK_PING_SCHEMA:
                 foundation._verify_formal_quick_ping_schema(connection, domain)
+            if require_formal_syslog and domain in foundation._FORMAL_SYSLOG_SCHEMA:
+                foundation._verify_formal_syslog_schema(connection, domain)
 
 
 __all__ = [

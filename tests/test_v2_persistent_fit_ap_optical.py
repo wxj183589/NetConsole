@@ -1,0 +1,199 @@
+"""Real synthetic Dynamic transactions with emulated native handles."""
+
+from contextlib import closing, contextmanager
+from dataclasses import replace
+from hashlib import sha256
+from types import SimpleNamespace
+
+import pytest
+
+from netconsole.application.rail_transit import v2_persistent_fit_ap as fit_ap
+from netconsole.application.rail_transit import v2_persistent_fit_ap_optical as optical
+from netconsole.core.runtime_mode import RuntimeMode
+from test_v2_persistent_fit_ap import enrolled_fit_ap  # noqa: F401
+
+
+@pytest.fixture
+def native_optics(enrolled_fit_ap, monkeypatch):  # noqa: F811 - pytest resolves the imported fixture by name
+    site, target, *_ = enrolled_fit_ap
+    scope = site.directory / "raw" / "fit_ap_optical" / "session-12"
+    scope.mkdir(parents=True)
+    raw = scope / "1.raw"
+    receipt = scope / "1.receipt"
+    dynamic = site.directory / "dynamic.sqlite3"
+    capture = fit_ap.FitApOpticalCapture(target.request, 12, 1)
+    payload = (
+        b"GigabitEthernet1/0/2 transceiver diagnostic information:\r\n"
+        b"Current diagnostic parameters:\r\n"
+        b"Temp.(C) Voltage(V) Bias(mA) RX power(dBm) TX power(dBm)\r\n"
+        b"43       3.31       6.10     -7.55         -6.09\r\n"
+    )
+    identities = {scope: b"s"*16, raw: b"r"*16, receipt: b"i"*16, dynamic: b"d"*16}
+    enrollment = target.reservation.enrollment
+
+    class Driver:
+        def open_checked(self, path, _stack, **options):
+            assert options["read_control"]
+            return path, SimpleNamespace(
+                volume=int(enrollment.approved_root_volume_id, 16), file_id=identities.get(path, b"f"*16),
+            )
+
+        def snapshot_length(self, path, limit):
+            size = path.stat().st_size
+            if size > limit:
+                raise ValueError("native snapshot exceeds bound")
+            return size
+
+        def read_snapshot(self, path, size):
+            return path.read_bytes()[:size]
+
+        def snapshot_chunks(self, path, size):
+            yield self.read_snapshot(path, min(size, 512))
+
+    @contextmanager
+    def pin(root):
+        assert root == enrollment.root
+        yield SimpleNamespace(
+            api=Driver(), acl=SimpleNamespace(check=lambda *_args, **_kwargs: None),
+            file_id=enrollment.approved_root_file_id, volume_id=enrollment.approved_root_volume_id,
+        )
+
+    monkeypatch.setattr(optical, "pin_persistent_windows_root", pin)
+    monkeypatch.setattr(optical, "_reserve_persistent_v2_collector", fit_ap._reserve_persistent_v2_collector)
+    monkeypatch.setattr(optical, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+
+    def prepare(stamp, data=payload):
+        body = optical._fit_ap_optical_receipt(capture, target.approved_address, data, stamp)
+        raw.write_bytes(data)
+        receipt.write_bytes(body)
+        return optical.ApprovedFitApOpticalProjection(
+            target, capture, identities[dynamic].hex(), identities[scope].hex(),
+            identities[raw].hex(), identities[receipt].hex(), sha256(body).hexdigest(),
+        )
+
+    return site, prepare, raw
+
+
+def test_exact_replay_and_stale_observation(native_optics):
+    site, prepare, _ = native_optics
+    approval = prepare(100)
+    assert optical.publish_native_fit_ap_optical(approval) == 1
+    assert optical.publish_native_fit_ap_optical(approval) == 1
+    stale = prepare(99)
+    with pytest.raises(ValueError, match="stale"):
+        optical.publish_native_fit_ap_optical(stale)
+    with closing(site._open("dynamic")) as db:
+        assert db.execute(
+            "SELECT observed_at_ns,rx_dbm,tx_dbm,evidence FROM fit_ap_optical_current",
+        ).fetchall() == [(100, -7.55, -6.09, approval.receipt_sha256)]
+
+
+def test_tampered_raw_wrong_file_and_missing_schema_rejected(native_optics):
+    site, prepare, raw = native_optics
+    approval = prepare(100)
+    raw.write_bytes(b"not the confirmed bytes")
+    with pytest.raises(ValueError, match="do not match receipt"):
+        optical.publish_native_fit_ap_optical(approval)
+    approval = prepare(100)
+    with pytest.raises(ValueError, match="Dynamic differs"):
+        optical.publish_native_fit_ap_optical(replace(approval, dynamic_file_id="e"*32))
+    with closing(site._open("dynamic", writable=True)) as db, db:
+        db.execute("DROP TABLE fit_ap_optical_current")
+    with pytest.raises(ValueError, match="not independently provisioned"):
+        optical.publish_native_fit_ap_optical(approval)
+    with closing(site._open("dynamic")) as db:
+        assert not db.execute(
+            "SELECT 1 FROM sqlite_schema WHERE name='fit_ap_optical_current'",
+        ).fetchone()
+
+
+def test_native_capture_returns_internal_witness_and_refuses_occupied_slot(native_optics, monkeypatch):
+    from threading import Event
+
+    from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+
+    site, prepare, raw = native_optics
+    old = prepare(100)
+    payload = raw.read_bytes()
+    raw.write_bytes(b"")
+    raw.with_suffix(".receipt").write_bytes(b"")
+    slot = optical.ApprovedFitApOpticalSlot(
+        old.target, old.capture, old.dynamic_file_id, old.raw_directory_id, old.raw_file_id, old.receipt_file_id,
+    )
+    original = optical._publish_approved_empty_pair
+    monkeypatch.setattr(optical, "_publish_approved_empty_pair", lambda *args, **kw: original(
+        *args, **kw, write_and_flush=lambda path, data: path.write_bytes(data),
+    ))
+    monkeypatch.setattr(optical, "time_ns", lambda: 101)
+    stop = Event()
+    calls = []
+
+    class Session:
+        host = old.target.approved_address
+
+        def send_command_timing(self, *_args, **_kwargs):
+            calls.append("capture")
+            stop.set()
+            return payload.decode("utf-8")
+
+    collector = fit_ap.ApprovedH3cFitApOpticalCollector(old.target, Session())
+    budget = ResourceBudget()
+
+    def capture():
+        return optical.capture_native_fit_ap_optical(
+            slot, collect=collector, stop=stop, budget=budget,
+            sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
+        )
+
+    result = capture()
+    assert stop.is_set() and raw.read_bytes() == payload
+    assert result.receipt_sha256 == sha256(raw.with_suffix(".receipt").read_bytes()).hexdigest()
+    with closing(site._open("dynamic")) as db:
+        assert db.execute("SELECT count(*) FROM fit_ap_optical_current").fetchone() == (0,)
+    stop.clear()
+    with pytest.raises(ValueError):
+        capture()
+    assert calls == ["capture"]
+    assert optical.publish_native_fit_ap_optical(result) == 1
+
+
+def test_authenticated_catalog_optics_filters_scope_and_stale_generation(native_optics):
+    from threading import Event
+
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
+    from netconsole.backend.v2_persistent_fit_ap_optical import install_persistent_fit_ap_optical_route
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+
+    site, prepare, _ = native_optics
+    approved = prepare(101)
+    assert optical.publish_native_fit_ap_optical(approved) == 1
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token="a"*32)
+    preferred = _ReadOnlySite(site.directory, site.site_id, Event())
+    launch_id = "b"*32
+    install_persistent_fit_ap_optical_route(app, preferred, launch_id)
+    path = "/api/v2/integer/catalog/fit-ap-optical"
+    request = approved.target.request
+    params = dict(
+        site_id=str(site.site_id), requested_launch_id=launch_id,
+        fit_ap_id=str(request.fit_ap_id), address_id=str(request.address_id), limit=1,
+    )
+    headers = {DESKTOP_SESSION_HEADER: "a"*32}
+    with TestClient(app) as client:
+        assert client.get(path, params=params).status_code == 401
+        assert client.get(path, params=params | {"site_id": "99"}, headers=headers).status_code == 409
+        assert client.get(path, params=params | {"requested_launch_id": "wrong"}, headers=headers).status_code == 409
+        response = client.get(path, params=params, headers=headers)
+        assert response.status_code == 200 and response.headers["Cache-Control"] == "no-store"
+        [item] = response.json()["items"]
+        assert (item["ac_id"], item["observed_at_ns"], item["rx_dbm"], item["tx_dbm"]) == (
+            request.ac_id, "101", -7.55, -6.09,
+        )
+        assert client.get(path, params=params | {"address_id": "999"}, headers=headers).status_code == 404
+        site.enroll_source_generation(request.target.source_id)
+        assert client.get(path, params=params, headers=headers).json()["items"] == []
+        preferred.closed.set()
+        assert client.get(path, params=params, headers=headers).status_code == 503

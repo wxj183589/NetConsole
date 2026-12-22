@@ -1,6 +1,6 @@
 import { execFile } from 'node:child_process'
 import { copyFile, mkdir, readFile, rm, writeFile } from 'node:fs/promises'
-import { dirname, join, resolve } from 'node:path'
+import { dirname, join, relative, resolve } from 'node:path'
 import { fileURLToPath } from 'node:url'
 import { promisify } from 'node:util'
 
@@ -85,15 +85,39 @@ async function buildStaticProduct() {
 
 export async function buildV2Product(outputRoot = resolve(appRoot, '..', '..', 'dist', 'v2-product-app')) {
   const productApp = resolve(outputRoot)
-  const { version } = JSON.parse(await readFile(resolve(appRoot, 'package.json'), 'utf8'))
+  const { version, devDependencies } = JSON.parse(await readFile(resolve(appRoot, 'package.json'), 'utf8'))
+  const electronVersion = devDependencies?.electron
+  if (typeof electronVersion !== 'string' || !/^\d+\.\d+\.\d+$/.test(electronVersion)) {
+    throw new Error('V2 Product requires an exact pinned Electron version')
+  }
+  const productLauncher = [
+    "import { startSelectedV2Product } from './src/main/v2-product-entry.ts'",
+    'void startSelectedV2Product()',
+  ].join('\n')
   await Promise.all([
-    build({ ...common, entryPoints: [resolve(appRoot, 'src/main/v2-product-entry.ts')],
+    build({ ...common, stdin: {
+      contents: productLauncher,
+      resolveDir: appRoot,
+      sourcefile: 'v2-product-launcher.ts',
+    },
       outfile: resolve(productApp, 'dist/main/index.cjs') }),
     build({ ...common, entryPoints: [resolve(appRoot, 'src/preload/persistent-catalog.ts')],
       outfile: resolve(productApp, 'dist/preload/persistent-catalog.cjs') }),
   ])
   await writeFile(resolve(productApp, 'package.json'),
-    JSON.stringify({ name: 'netconsole-v2-product', version, main: 'dist/main/index.cjs' }))
+    JSON.stringify({
+      name: 'netconsole-v2-product', version, main: 'dist/main/index.cjs',
+      build: {
+        appId: 'com.loveok.netconsole.v2', productName: 'NetConsole V2', asar: true, electronVersion,
+        directories: { output: '../../dist/electron-v2-product' },
+        files: ['dist/main/**/*', 'dist/preload/**/*', 'package.json'],
+        extraResources: [{
+          from: relative(productApp, resolve(appRoot, 'dist', 'package-resources', 'backend')).replaceAll('\\', '/'),
+          to: 'backend',
+        }],
+        win: { executableName: 'NetConsoleV2', target: [{ target: 'dir', arch: ['x64'] }] },
+      },
+    }))
   return productApp
 }
 

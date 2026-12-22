@@ -2,6 +2,7 @@ from contextlib import ExitStack, closing, contextmanager
 from dataclasses import replace
 from hashlib import sha256
 import json
+import os
 from pathlib import Path
 import shutil
 import sqlite3
@@ -508,3 +509,192 @@ def test_copy_rejects_a_substituted_ready_identity_even_if_empty(copy_destinatio
     with pytest.raises(ValueError, match="READY identity is unconfirmed"):
         copy_product.copy_stopped_site(source, approval, hold_stopped)
     assert (approval.parent / "stale-ready-evidence").is_file() and target.is_dir()
+
+
+_WINDOWS_NATIVE_COPY = pytest.mark.skipif(
+    os.name != "nt" or os.environ.get("NETCONSOLE_TEST_WINDOWS_STOPPED_SITE_COPY") != "1",
+    reason="requires opt-in Windows NTFS stopped-site copy TEST",
+)
+
+
+@pytest.fixture
+def protected_windows_copy(tmp_path_factory, monkeypatch):
+    """Bind exactly two disposable TEST roots to real NTFS handle/ACL checks.
+
+    Production role admission still rejects these paths. The test substitutes
+    only the isolated root providers, never a native file/lock/rename operation.
+    """
+    from test_windows_bundled_fping_heartbeat import _set_owner_private_acl
+
+    from netconsole.core.test_storage import safe_path
+    from netconsole.storage.v2_windows_capture_acl import _PrivateCaptureAcl
+    from netconsole.storage.v2_windows_capture_probe import _Win32
+
+    base = tmp_path_factory.mktemp("c").resolve()
+    source_run = base / "_runs" / "s" / "r"
+    destination_parent = base / "d"
+    for role in (source_run, destination_parent):
+        role.mkdir(parents=True)
+        _set_owner_private_acl(role)
+    monkeypatch.setattr(foundation, "test_data_root_base", lambda: base)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
+    monkeypatch.delenv("NETCONSOLE_DEV_REAL_DATA", raising=False)
+    site = foundation.initialize_integer_site(source_run, _SITE_ID)
+    device_id = site.register_device("Native copied switch", kind="switch")
+    with closing(site._open("history", writable=True)) as db, db:
+        db.execute(
+            "INSERT INTO device_events (device_id,session_id,observed_at_ns,event_kind) VALUES (?,?,?,?)",
+            (device_id, 8, 12, "native-link-event"),
+        )
+    (site.directory / copy_source._GUARD).touch()
+    (site.directory / "raw" / "session.raw").write_bytes(b"native copy chunk " * 12288)
+    for layer in ("facts", "derived", "archive"):
+        (site.directory / layer / f"{layer}.sample").write_bytes(layer.encode())
+    (site.directory / "archive" / "empty").mkdir()
+    api, acl = _Win32(), _PrivateCaptureAcl()
+    target = destination_parent / "copy"
+
+    @contextmanager
+    def pin_fixture_directory(directory):
+        assert directory in {site.directory, destination_parent, target}
+        assert safe_path(directory) == directory
+        protected = source_run if directory == site.directory else destination_parent
+        with ExitStack() as held:
+            volume = None
+            for path in (*reversed(directory.parents), directory):
+                owned = path.is_relative_to(protected)
+                handle, identity = api.open_checked(path, held, directory=True, read_control=owned)
+                if volume is None:
+                    api._require_local_ntfs(directory.anchor, handle)
+                    volume = int(identity.volume)
+                assert int(identity.volume) == volume
+                if owned:
+                    acl.check(handle, protected=path == protected)
+            yield HeldPrivateWindowsDirectory(
+                directory, api, acl, held, f"{volume:016x}", bytes(identity.file_id).hex(),
+            )
+
+    # Independently enroll the exact original directory/guard and absent
+    # destination parent before calling the candidate publication path.
+    with pin_fixture_directory(site.directory) as original, pin_fixture_directory(destination_parent) as parent:
+        guard, guard_id = api.open_checked(
+            site.directory / copy_source._GUARD, original.held, directory=False,
+            read_control=True, snapshot_reader=True,
+        )
+        acl.check(guard, protected=False)
+        assert api.snapshot_length(guard, 0) == 0
+        source = copy_source.TrustedStoppedSiteCopySource(
+            site.directory, _SITE_ID, original.volume_id, original.file_id, bytes(guard_id.file_id).hex(),
+        )
+        approval = copy_product.TrustedNewSiteCopyDestination(
+            destination_parent, target.name, parent.volume_id, parent.file_id,
+        )
+    assert not target.exists()
+    calls = []
+
+    @contextmanager
+    def held_test_owner():
+        # This fixture intentionally starts no task, process or collector.
+        calls.append("held")
+        try:
+            yield copy_source.HeldStoppedOwnerEvidence(source.site_id, source.source_volume_id, source.source_file_id)
+        finally:
+            calls.append("released")
+
+    @contextmanager
+    def source_pin(path):
+        assert path == site.directory and calls[-1] == "held"
+        with pin_fixture_directory(path) as held:
+            yield held
+
+    @contextmanager
+    def destination_pin(path):
+        assert path == destination_parent
+        with pin_fixture_directory(path) as held:
+            yield held
+
+    @contextmanager
+    def copied_pin(path):
+        assert path == target
+        with pin_fixture_directory(path) as held:
+            yield held
+
+    monkeypatch.setattr(copy_source, "pin_persistent_windows_root", source_pin)
+    monkeypatch.setattr(copy_product, "pin_operator_private_windows_profile", destination_pin)
+    monkeypatch.setattr(copy_read, "pin_persistent_windows_root", copied_pin)
+    return SimpleNamespace(
+        source=source, original=site.directory, destination=approval, target=target, held_owner=held_test_owner,
+        calls=calls, api=api, pin_copied=copied_pin, device_id=device_id,
+    )
+
+
+@_WINDOWS_NATIVE_COPY
+def test_windows_native_copy_and_cold_read(protected_windows_copy):
+    case = protected_windows_copy
+    original_inventory = _directory_rows(case.original)
+    result = copy_product.copy_stopped_site(case.source, case.destination, case.held_owner)
+
+    assert case.calls == ["held", "released"]
+    assert result.site_id == _SITE_ID and result.directory == case.target
+    assert result.excluded_source_controls == (copy_source._GUARD,)
+    assert _directory_rows(case.original) == original_inventory
+    expected = [row for row in original_inventory if row["path"] != copy_source._GUARD]
+    assert _directory_rows(case.target) == expected
+    assert list(case.target.parent.iterdir()) == [case.target]
+    source_digest = sha256(result.manifest).hexdigest()
+    with case.pin_copied(case.target) as copied:
+        assert copied.file_id == result.destination_file_id and copied.volume_id == result.destination_volume_id
+        assert copied.file_id != case.source.source_file_id
+        enrollment = copy_read.TrustedStoppedSiteCopyEnrollment(
+            case.target, _SITE_ID, copied.volume_id, copied.file_id, source_digest,
+        )
+    with copy_read.open_verified_stopped_site_copy(enrollment, result.manifest) as scope:
+        assert IntegerCatalog(scope).list_devices().items[0].device_id == case.device_id
+        with closing(scope._open("history")) as db:
+            assert db.execute("SELECT device_id,session_id,event_kind FROM device_events").fetchone() == (
+                case.device_id, 8, "native-link-event",
+            )
+            with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                db.execute("DELETE FROM device_events")
+    assert _directory_rows(case.target) == expected
+
+
+@_WINDOWS_NATIVE_COPY
+def test_windows_native_copy_denies_open_guard(protected_windows_copy):
+    case = protected_windows_copy
+    with ExitStack() as native_writer:
+        case.api.open_checked(
+            case.original / copy_source._GUARD, native_writer, directory=False, raw_writer=True,
+        )
+        with pytest.raises(OSError) as error:
+            copy_product.copy_stopped_site(case.source, case.destination, case.held_owner)
+        assert error.value.winerror == 32  # ERROR_SHARING_VIOLATION, not an emulated denial.
+    assert case.calls == ["held", "released"]
+    assert list(case.target.parent.iterdir()) == []
+
+
+@_WINDOWS_NATIVE_COPY
+def test_windows_native_copy_no_replace_after_absence_check(protected_windows_copy, monkeypatch):
+    from netconsole.application.rail_transit import v2_integer_persistent_bootstrap as publisher
+
+    case = protected_windows_copy
+    require_absent = publisher._require_absent
+    forbidden = b"foreign directory is never overwritten"
+
+    def create_racing_target(path):
+        require_absent(path)
+        if path == case.target:
+            # After the path check inside *real* MoveFileExW helper, not
+            # before the public admission check. Do not emulate the move.
+            path.mkdir()
+            (path / "keep.txt").write_bytes(forbidden)
+
+    monkeypatch.setattr(publisher, "_require_absent", create_racing_target)
+    with pytest.raises(OSError):
+        copy_product.copy_stopped_site(case.source, case.destination, case.held_owner)
+    assert (case.target / "keep.txt").read_bytes() == forbidden
+    assert not (case.target / "ready").exists()
+    [stage] = [candidate for candidate in case.target.parent.iterdir() if candidate != case.target]
+    assert (stage / "history.sqlite3").is_file() and not (stage / "ready").exists()

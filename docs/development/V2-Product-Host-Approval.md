@@ -2,6 +2,10 @@
 
 The first-party Windows V2 product source launcher selects
 `netconsole.backend.v2_persistent_product_child` and sets Desktop mode itself.
+The packaged Electron launcher selects the package-owned
+`NetConsoleBackend.exe --v2-product-child` entrypoint and sets
+`NETCONSOLE_RUNTIME_MODE=desktop-packaged`; it never invokes a source module or
+accepts a caller-selected Backend path.
 The legacy and standalone read-only Catalog launchers do not inherit this
 mode or construct a product collector. Product selection requires the fixed
 protected operator profile. Direct receipt hand-offs and roster alternatives
@@ -35,10 +39,10 @@ existing one-shot dispatch transaction still prevents replay. No receipt or
 collector can be installed through the Catalog API, stdin DTO, environment,
 or UI. Missing or rejected grants leave the full read-only Catalog intact.
 
-Receipt issuance, native slot provisioning, actual Windows product packages,
-and acceptance on a real field device are separate work and are not implied
-by this source path. A Syslog receipt remains a separate owner-approved set of
-operator settings and requires its own first-party durable owner.
+Receipt issuance, native slot provisioning, and acceptance on a real field
+device are separate work and are not implied by either launch path. A Syslog
+receipt remains a separate owner-approved set of operator settings and requires
+its own first-party durable owner.
 
 ## Completed Quick Ping readback
 
@@ -49,16 +53,55 @@ target, or a new grant. The reader rechecks the grant, uses the existing
 read-only pinned Tasks/History reader, and refuses incomplete tasks rather
 than treating them as empty history. The response returns probe sequence,
 receive time, outcome, and nullable RTT, not internal receipt hashes.
-This does not start or retry a collector, reverify Raw, or authorize opening
-a previous launch's History after a restart.
+This does not start or retry a collector or reverify Raw.
+
+When `prior_launch_id` is supplied, the current `launch_id` still binds the
+authenticated product launch. That request can read only the exact prior run
+selected by a separate `product-quick-ping-history-approval.json` in the
+native protected operator control directory. Its distinct purpose, enrollment,
+original launch, task/session and committed Facts digest are checked; it
+does not grant collection. Removing the issued read approval revokes subsequent reads. Prior-run requests
+can optionally supply `limit` (1–3) or `after_probe_sequence` (0–2, exclusive);
+the response then includes `has_more` and the numeric `next_cursor` (or null).
+Each page verifies all committed Facts for the exact run before slicing, so
+paging never hides tampering in a row outside the requested page.
+A local Windows operator can run
+`python -m netconsole.backend.v2_product_quick_ping_history_approve --confirm-history`
+from the trusted source distribution. It requires a separately staged
+`product-quick-ping-history-issuance.json` and a distinct
+`product-quick-ping-completion-witness.json` in the protected operator
+directory, plus a pre-created, identified empty output slot. The issuance record carries
+the original owner-produced completion digest and the exact source, task,
+session, launch, and storage identity, plus the destination and a short
+authorization window. The product Host can separately persist its verified
+completion witness after drain into a slot independently authorized by
+`product-quick-ping-completion-intent.json`; the witness by itself grants no
+read access. The issuance command matches both records, shows the scope,
+requires explicit local confirmation, verifies the completed Tasks/History,
+then flushes and reads back only the read-only approval. It never
+reconstructs a witness from mutable database rows, creates a collection grant
+or overwrites a nonempty slot. Tests exercise product-level close/reopen
+with persistent synthetic SQLite data, the actual witness writer and issuer,
+and emulated native authority. This is not Windows restart acceptance.
 
 ## Explicit operator preparation (Windows source distribution)
 
 The first-party executable module `netconsole.backend.v2_product_quick_ping_prepare`
-accepts only `--confirm-prepare` from an interactive Windows console. It obtains
-the current user's Roaming AppData from the Windows Known Folder API, not an
-environment override. The operator must separately confirm the displayed exact
-site, device, role and management address. This does not run Quick Ping.
+accepts `--inspect-intent`, `--verify-intent`, or `--confirm-prepare` from an interactive Windows
+console. It obtains the current user's Roaming AppData from the Windows Known
+Folder API, not an environment override. Inspection checks the protected
+intent and pinned unused grant slot read-only; it does not open operational
+data, issue an approval, or start collection. Verification additionally opens
+the quiescent enrolled site under the existing native collector guard without
+changing its contents. It checks the actual Static, Tasks, History and Raw
+identities, validates History schema and the current non-retired Static device
+address, role, source and generation. It does not admit a task or allocate Raw.
+All commands show the exact
+approved site, root, device, management-address ID/role/IP, admission, source,
+generation, Raw slot count and expiry (Unix UTC). Preparation shows the freshly
+validated held scope and requires the operator to type `PREPARE`. It preflights
+the DATA inputs before the prompt; admission then performs its own existing
+exact checks. Preparation does not run Quick Ping.
 
 Close any open V2 product session first so its read-only leases do not block
 the native preparation transaction. An independent owner must have already installed
@@ -79,3 +122,57 @@ grant or retries an uncertain publication. A failed step may leave Tasks or
 Raw evidence for operator reconciliation. The separately authenticated V2
 product start is still necessary to run the grant; only its matching typed
 History grant can yield task/session IDs to the renderer.
+
+If an admitted preparation fails before publication is attempted and the same
+protected output handle still proves an empty grant, the operator preparation
+marks that exact pending admission `PREPARATION_ABANDONED`. Partial Raw files
+and allocated identities remain for reconciliation. If publication may have
+been attempted, or the grant or abandonment cannot be verified, preserve
+the pending evidence; never automatically reuse the grant or identifiers.
+
+### Independent authorization dependency
+
+Catalog enrollment and selection prove where the approved site is, not who
+may ping which address. No first-party product control currently issues a new
+independent preparation intent. Deploying this path requires a separately
+approved root and exact Quick Ping target (site, source/generation, device,
+management-address ID and role, literal address), and approval of the actual
+Static, Tasks, History, collector guard, Raw layer and empty grant object
+identities. The owner must install the protected intent and output slot before
+the console command can act; selecting a site or clicking Start does not
+substitute for that approval. Do not synthesize it from renderer input or
+existing Catalog selection.
+
+The Windows native CONTROL fixture in
+`tests/test_v2_product_quick_ping_native_control.py` requires `NETCONSOLE_TEST_WINDOWS_CONTROL=1` and
+`NETCONSOLE_TEST_WINDOWS_CONTROL_DIR` pointing to a new, task-owned absolute
+`nc-v2-native-control-*` child of the workspace `temp` directory. Leave pytest
+`--basetemp` in its normal TEST tree; the fixture creates and removes only
+its separate CONTROL directory. It uses isolated
+owner-only control files, the real native reader/writer, and synthetic DATA
+callbacks. The named TEST-role rejection also runs without this opt-in path.
+This is control-boundary validation only, not evidence of a real issuer,
+collector, operational data root, or product acceptance.
+
+## Prior-run Syslog History read authority
+
+Only trusted local Host provisioning may stage the fixed
+`catalog-control/product-syslog-history-approval.json` under the protected
+primary Catalog selection. Its kind is
+`netconsole-v2-product-syslog-history-approval`, schema 1. The record must be
+authorized independently of collection and of the existence of Raw/Facts.
+It names the original capture launch, run/session/Raw-stream/segment, exact
+first sequence and count (1–64), settings revision, enrolled site root and
+Static snapshot, independent guard/Raw/Static/History file identities, and
+the volume/file identity of the fixed `catalog-control/syslog-evidence`
+profile. It cannot supply a path. Scope IDs use the canonical integer wire
+encoding; the base grant site ID follows the protected Catalog grant format.
+
+`bind_product_syslog_history(selection, receipt, current_launch_id)` returns
+a typed read-only reader or no authority. It does not read the active
+collection grant. Removing or changing the read record refuses subsequent
+queries on a bound listener. The authenticated product route requires the
+current Catalog launch and exact original scope; each page verifies one
+bounded closed Raw segment and its existing History Facts. It does not
+publish Facts, scan the run or start a listener. This reader is not an
+operator command for creating a production grant.

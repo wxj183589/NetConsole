@@ -79,6 +79,38 @@ def test_catalog_is_read_only_and_rejects_unbounded_or_nonpositive_cursors(isola
         reader.list_organizations(limit=True)
 
 
+def test_device_search_uses_literal_keyset_pages_and_skips_exact_tail_read(isolated):
+    site = foundation.initialize_integer_site(isolated, 9)
+    first = site.register_device("Switch % exact")
+    second = site.register_device("switch % 后续")
+    site.register_device("switch ordinary")
+
+    class CountingScope:
+        def __init__(self, wrapped):
+            self.wrapped = wrapped
+            self.opens = 0
+
+        def _open(self, store):
+            self.opens += 1
+            return self.wrapped._open(store)
+
+    scope = CountingScope(site)
+    reader = catalog.IntegerCatalog(scope)
+    page = reader.find_devices(name_contains="SWITCH %", limit=1)
+    assert [item.device_id for item in page.items] == [first]
+    assert page.next_cursor == first and page.has_more
+    next_page = reader.find_devices(name_contains="SWITCH %", after_id=first, limit=1)
+    assert [item.device_id for item in next_page.items] == [second]
+    assert not next_page.has_more
+
+    exact = reader.find_devices(exact_device_id=second, limit=1)
+    assert [item.device_id for item in exact.items] == [second]
+    opens = scope.opens
+    tail = reader.find_devices(exact_device_id=second, after_id=second, limit=1)
+    assert tail == catalog.IntegerCatalogPage([], None, False)
+    assert scope.opens == opens
+
+
 def test_device_detail_scopes_relations_and_pages_to_selected_integer_site(isolated):
     site_a = foundation.initialize_integer_site(isolated, 41)
     site_b = foundation.initialize_integer_site(isolated, 42)
@@ -169,6 +201,32 @@ def test_organization_detail_reads_relations_from_one_site_snapshot(isolated):
     assert other is not None and other.organization.name == "station-B"
     assert other.parent is not None and other.parent.name == "line-B"
     assert Path(site_a.directory / "static.sqlite3").read_bytes() == before
+
+
+def test_organization_detail_reads_parent_with_one_bounded_join(isolated):
+    site = foundation.initialize_integer_site(isolated, 53)
+    line = site.register_organization("line", "line")
+    station = site.register_organization("station", "station", line)
+    site.register_organization("depot", "depot", station)
+    device = site.register_device("switch", org_id=station)
+    statements = []
+
+    class TracingScope:
+        def _open(self, store):
+            connection = site._open(store)
+            connection.set_trace_callback(statements.append)
+            return connection
+
+    result = catalog.IntegerCatalog(TracingScope()).get_organization(station, limit=1)
+
+    assert result is not None
+    assert result.organization == catalog.OrganizationCatalogEntry(station, line, "station", "station")
+    assert result.parent == catalog.OrganizationCatalogEntry(line, None, "line", "line")
+    assert result.children.items[0].name == "depot"
+    assert result.devices.items[0].device_id == device
+    selects = [statement for statement in statements if statement.lstrip().upper().startswith("SELECT ")]
+    assert len(selects) == 3
+    assert any("LEFT JOIN organizations AS p" in statement for statement in selects)
 
 
 @pytest.mark.parametrize(

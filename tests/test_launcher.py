@@ -405,6 +405,32 @@ def test_entrypoint_dispatches_packaged_electron_backend(monkeypatch) -> None:
     assert calls == [["--host", "127.0.0.1", "--port", "0"]]
 
 
+def test_entrypoint_dispatches_only_packaged_v2_product_child(monkeypatch) -> None:
+    from netconsole import entrypoint
+    from netconsole.backend import v2_persistent_product_child
+
+    calls = []
+    monkeypatch.setattr(sys, "argv", ["NetConsoleBackend.exe", "--v2-product-child"])
+    monkeypatch.setattr(entrypoint, "is_packaged_runtime", lambda: True)
+    monkeypatch.setattr(
+        v2_persistent_product_child,
+        "packaged_main",
+        lambda: calls.append((sys.stdin, sys.stdout)) or 9,
+    )
+
+    assert entrypoint.main() == 9
+    assert calls == [(sys.stdin, sys.stdout)]
+
+
+def test_entrypoint_rejects_v2_product_child_from_source_runtime(monkeypatch) -> None:
+    from netconsole import entrypoint
+
+    monkeypatch.setattr(sys, "argv", ["python.exe", "--v2-product-child"])
+    monkeypatch.setattr(entrypoint, "is_packaged_runtime", lambda: False)
+
+    assert entrypoint.main() == 1
+
+
 def test_server_mode_uses_requested_loopback_bind(tmp_path: Path, monkeypatch) -> None:
     import netconsole.launcher.runtime_supervisor as supervisor_module
 

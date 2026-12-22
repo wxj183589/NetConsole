@@ -1,10 +1,11 @@
 """Explicit Windows operator preparation for one pre-approved product Quick Ping."""
 
 from collections.abc import Callable
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 import ctypes
 from ctypes import wintypes
 import json
+from ipaddress import ip_address
 from pathlib import Path
 from sqlite3 import DatabaseError
 import sys
@@ -16,17 +17,21 @@ from netconsole.application.rail_transit.v2_integer_persistent_collector_lease i
     ApprovedV2CollectorReservation, TrustedQuickPingApproval, TrustedQuickPingDispatchApproval,
 )
 from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (
-    TrustedQuickPingPreparationApproval, prepare_persistent_quick_ping,
+    TrustedQuickPingPreparationApproval, _held_quick_ping_history, _require_history_schema,
+    abandon_persistent_quick_ping_preparation, prepare_persistent_quick_ping,
 )
 from netconsole.application.rail_transit.v2_persistent_quick_ping_raw import TrustedQuickPingRawSlot
 from netconsole.application.rail_transit.v2_persistent_quick_ping_raw_provision import (
     provision_persistent_quick_ping_raw,
 )
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.backend.v2_product_quick_ping_approval import _FIELDS, _FILE_FIELDS, _REQUEST_FIELDS
 from netconsole.core.v2_integer_identity import decode_id, encode_id
 from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
 from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
-from netconsole.repositories.v2_persistent_quick_ping_admission import AdmittedQuickPing, QuickPingAdmission
+from netconsole.repositories.v2_persistent_quick_ping_admission import (
+    AdmittedQuickPing, QuickPingAdmission, _current_target_address,
+)
 from netconsole.storage.v2_catalog_operator_receipt import _hex, read_approved_catalog_receipt, read_fixed_catalog_selection
 from netconsole.storage.v2_host_operator_approval import _MAX_PRODUCT_GRANT, _hold_product_grant
 
@@ -47,16 +52,8 @@ def _require_current_intent(intent: dict) -> None:
         raise PermissionError("product Quick Ping preparation intent expired or is not current")
 
 
-def prepare_fixed_product_quick_ping(
-    operator: Path, *, confirm: Callable[[TrustedQuickPingPreparationApproval], bool],
-) -> AdmittedQuickPing:
-    """Consume only an independent operator intent. Never launch or take UI input.
-
-    The protected intent and pre-created zero-byte grant destination remain
-    pinned throughout. Older or partially published grants are never changed.
-    An interrupted preparation may leave an admitted task or empty Raw
-    objects; leave such evidence for operator reconciliation, not auto-retry.
-    """
+@contextmanager
+def _hold_preparation(operator: Path, *, write_grant: bool):
     selection = read_fixed_catalog_selection(operator)
     if selection.additive:
         raise PermissionError("product Quick Ping preparation requires the fixed primary site")
@@ -89,7 +86,8 @@ def prepare_fixed_product_quick_ping(
         )
         destination = selection.location.directory / _GRANT
         handle, identity = control.api.open_checked(
-            destination, writer, directory=False, read_control=True, raw_writer=True,
+            destination, writer, directory=False, read_control=True,
+            raw_writer=write_grant, snapshot_reader=not write_grant,
         )
         control.acl.check(handle, protected=False)
         if (
@@ -98,41 +96,117 @@ def prepare_fixed_product_quick_ping(
             or control.api.snapshot_length(handle, 0) != 0
         ):
             raise PermissionError("product Quick Ping grant slot differs or is already occupied")
+        yield intent, control, handle, native_ids, approval
+
+
+def _describe_preparation(approval: TrustedQuickPingPreparationApproval, intent: dict) -> str:
+    request = approval.scope.approved_request
+    root = approval.scope.reservation.enrollment.root
+    return (
+        f"Site {request.site_id}, root {json.dumps(str(root))}, device {request.device_id}, "
+        f"address {request.address_id} ({request.role} {approval.approved_address})\n"
+        f"Admission {request.admission_id}, source {request.source_id}, generation {request.generation_id}, "
+        f"Raw slots {intent['slot_count']}, approval expiry Unix UTC {intent['expires_at_unix']}"
+    )
+
+
+def inspect_fixed_product_quick_ping(operator: Path) -> str:
+    """Inspect exact protected approval and unused destination, never opening a writer."""
+    with _hold_preparation(operator, write_grant=False) as (intent, _, _, _, approval):
+        _require_current_intent(intent)
+        return _describe_preparation(approval, intent)
+
+
+def _verify_preparation_data(approval: TrustedQuickPingPreparationApproval, raw_layer_id: str) -> None:
+    """Check only the enrolled quiescent DATA set and exact independent Static target."""
+    scope = approval.scope
+    with _held_quick_ping_history(
+        scope.reservation, scope.tasks_file_id, approval.history_file_id, writer=False,
+        static_file_id=approval.static_file_id,
+    ) as (site, root, held, _history):
+        _require_history_schema(site)
+        current = _current_target_address(site, scope.approved_request)
+        if current is None or str(ip_address(current)) != approval.approved_address:
+            raise PermissionError("approved Quick Ping management target no longer matches Static")
+        _, actual_raw = _pin_raw_object(root, site.directory / "raw", held, directory=True)
+        if actual_raw != raw_layer_id:
+            raise PermissionError("approved Quick Ping Raw layer identity changed")
+
+
+def verify_fixed_product_quick_ping(operator: Path) -> str:
+    """Prove the exact intent matches actual native DATA without changing it."""
+    with _hold_preparation(operator, write_grant=False) as (intent, _, _, _, approval):
+        _verify_preparation_data(approval, intent["raw_layer_id"])
+        _require_current_intent(intent)
+        return _describe_preparation(approval, intent)
+
+
+def prepare_fixed_product_quick_ping(
+    operator: Path, *, confirm: Callable[[TrustedQuickPingPreparationApproval], bool],
+    review: Callable[[str], None] | None = None,
+) -> AdmittedQuickPing:
+    """Consume only an independent operator intent. Never launch or take UI input.
+
+    The protected intent and pre-created zero-byte grant destination remain
+    pinned throughout. Older or partially published grants are never changed.
+    A proven pre-publication failure abandons exactly the admitted task.
+    Unconfirmed publication or abandonment retains evidence; never auto-retry.
+    """
+    with _hold_preparation(operator, write_grant=True) as (intent, control, handle, native_ids, approval):
+        _verify_preparation_data(approval, intent["raw_layer_id"])
+        _require_current_intent(intent)
+        if review is not None:
+            review(_describe_preparation(approval, intent))
         if confirm(approval) is not True:
             raise PermissionError("product Quick Ping preparation requires explicit operator confirmation")
 
         _require_current_intent(intent)
         admitted = prepare_persistent_quick_ping(approval)
-        start = TrustedQuickPingDispatchApproval(approval.scope, admitted, approval.approved_address)
-        slots = provision_persistent_quick_ping_raw(
-            start, approved_raw_layer_id=intent["raw_layer_id"], slot_count=intent["slot_count"],
-        )
-        if (
-            type(slots) is not tuple or len(slots) != intent["slot_count"]
-            or any(type(slot) is not TrustedQuickPingRawSlot or slot.start != start for slot in slots)
-            or tuple(slot.sequence for slot in slots) != tuple(range(1, len(slots) + 1))
-            or len({slot.directory_id for slot in slots}) != 1
-        ):
-            raise ValueError("native Quick Ping preparation returned unexpected Raw scope")
-        identities = (
-            *(intent[key] for key in native_ids),
-            slots[0].directory_id,
-            *(identity for slot in slots for identity in (slot.raw_file_id, slot.receipt_file_id)),
-        )
-        if len(set(identities)) != len(identities):
-            raise ValueError("native Quick Ping preparation returned aliased Raw scope")
-        grant = {key: intent[key] for key in _FIELDS & _INTENT_FIELDS}
-        grant.update(
-            kind=_KIND, task_id=encode_id(admitted.task_id), session_id=encode_id(admitted.session_id),
-            raw_directory_id=slots[0].directory_id, slots=[[slot.raw_file_id, slot.receipt_file_id] for slot in slots],
-        )
-        data = json.dumps(grant, sort_keys=True, separators=(",", ":")).encode("utf-8")
-        if len(data) > _MAX_PRODUCT_GRANT or control.api.snapshot_length(handle, 0) != 0:
-            raise ValueError("product Quick Ping grant destination cannot be published")
-        # The native reader's FILE_SHARE_READ-only policy cannot open while
-        # this write handle is active. Flush and verify the same checked file.
-        _require_current_intent(intent)
+        try:
+            start = TrustedQuickPingDispatchApproval(approval.scope, admitted, approval.approved_address)
+            slots = provision_persistent_quick_ping_raw(
+                start, approved_raw_layer_id=intent["raw_layer_id"], slot_count=intent["slot_count"],
+            )
+            if (
+                type(slots) is not tuple or len(slots) != intent["slot_count"]
+                or any(type(slot) is not TrustedQuickPingRawSlot or slot.start != start for slot in slots)
+                or tuple(slot.sequence for slot in slots) != tuple(range(1, len(slots) + 1))
+                or len({slot.directory_id for slot in slots}) != 1
+            ):
+                raise ValueError("native Quick Ping preparation returned unexpected Raw scope")
+            identities = (
+                *(intent[key] for key in native_ids),
+                slots[0].directory_id,
+                *(identity for slot in slots for identity in (slot.raw_file_id, slot.receipt_file_id)),
+            )
+            if len(set(identities)) != len(identities):
+                raise ValueError("native Quick Ping preparation returned aliased Raw scope")
+            grant = {key: intent[key] for key in _FIELDS & _INTENT_FIELDS}
+            grant.update(
+                kind=_KIND, task_id=encode_id(admitted.task_id), session_id=encode_id(admitted.session_id),
+                raw_directory_id=slots[0].directory_id, slots=[[slot.raw_file_id, slot.receipt_file_id] for slot in slots],
+            )
+            data = json.dumps(grant, sort_keys=True, separators=(",", ":")).encode("utf-8")
+            if len(data) > _MAX_PRODUCT_GRANT or control.api.snapshot_length(handle, 0) != 0:
+                raise ValueError("product Quick Ping grant destination cannot be published")
+            # The native reader's FILE_SHARE_READ-only policy cannot open while
+            # this write handle is active. Flush and verify the same checked file.
+            _require_current_intent(intent)
+        except Exception as failure:
+            # The original checked writer still exclusively pins the exact
+            # grant object; only a proven empty slot *before publication*
+            # permits the corresponding pending preparation to be abandoned.
+            try:
+                control.acl.check(handle, protected=False)
+                if control.api.snapshot_length(handle, 0) == 0:
+                    abandon_persistent_quick_ping_preparation(approval, admitted)
+            except Exception:
+                failure.add_note("Quick Ping preparation abandonment unconfirmed")
+            raise
+        # Once publication is attempted, preserve ambiguous state even if a
+        # later check could observe zero bytes. Never retry over the slot.
         _write_marker_handle(handle, data)
+        control.api.rewind(handle)
         if control.api.read_snapshot(handle, control.api.snapshot_length(handle, len(data))) != data:
             raise RuntimeError("product Quick Ping grant readback is unconfirmed")
         return admitted
@@ -165,19 +239,29 @@ def _windows_operator_directory() -> Path:
 
 
 def main() -> int:
-    if sys.platform != "win32" or sys.argv[1:] != ["--confirm-prepare"] or not sys.stdin.isatty():
+    if (
+        sys.platform != "win32" or sys.argv[1:] not in (["--confirm-prepare"], ["--inspect-intent"], ["--verify-intent"])
+        or not sys.stdin.isatty()
+    ):
         print("NETCONSOLE_V2_QUICK_PING_PREPARATION_REQUIRES_LOCAL_OPERATOR", file=sys.stderr)
         return 1
 
-    def confirm(approved: TrustedQuickPingPreparationApproval) -> bool:
-        request = approved.scope.approved_request
-        print(f"Site {request.site_id}, device {request.device_id}, {request.role} {approved.approved_address}")
+    def confirm(_: TrustedQuickPingPreparationApproval) -> bool:
         return input("Prepare the independently approved one-shot Quick Ping (no collection now)? Type PREPARE: ") == (
             "PREPARE"
         )
 
     try:
-        result = prepare_fixed_product_quick_ping(_windows_operator_directory(), confirm=confirm)
+        operator = _windows_operator_directory()
+        if sys.argv[1:] == ["--inspect-intent"]:
+            print(inspect_fixed_product_quick_ping(operator))
+            print("Protected preparation intent inspected; no data changed and no collection started.")
+            return 0
+        if sys.argv[1:] == ["--verify-intent"]:
+            print(verify_fixed_product_quick_ping(operator))
+            print("Protected intent matches current Static and native data pins; no data changed or collection started.")
+            return 0
+        result = prepare_fixed_product_quick_ping(operator, confirm=confirm, review=print)
     except (OSError, ValueError, RuntimeError, TypeError, EOFError, DatabaseError):
         print("NETCONSOLE_V2_QUICK_PING_PREPARATION_UNCONFIRMED", file=sys.stderr)
         return 1

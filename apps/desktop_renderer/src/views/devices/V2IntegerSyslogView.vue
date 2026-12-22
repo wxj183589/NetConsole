@@ -45,6 +45,12 @@ const protocols = computed(() => [
   { key: 'tcp', label: 'TCP', address: status.value?.tcp_address ?? null },
   { key: 'udp', label: 'UDP', address: status.value?.udp_address ?? null },
 ])
+const protocolSummary = computed(() => {
+  const active = protocols.value.filter((protocol) => protocol.address !== null).map((protocol) => protocol.label)
+  if (!active.length) return '无协议监听'
+  if (active.length === protocols.value.length) return 'TCP / UDP 均监听'
+  return `部分协议监听：${active.join(' / ')}`
+})
 
 function matchesScope(payload: { site_id: IntegerWireId; launch_id: string }): boolean {
   return String(payload.site_id) === props.expectedSiteId && payload.launch_id === props.expectedLaunchId
@@ -231,6 +237,7 @@ onBeforeUnmount(() => {
     <template v-if="status">
       <section class="status-card" aria-label="Syslog 状态">
         <div class="status-line"><span>总体状态</span><strong data-testid="integer-syslog-state">{{ statusLabel }}</strong></div>
+        <div class="status-line"><span>协议状态</span><strong data-testid="integer-syslog-protocol-summary">{{ protocolSummary }}</strong></div>
         <div class="status-line"><span>丢失/容量证据</span><span>{{ lossLabel(status.loss) }}</span></div>
         <table class="protocols" data-testid="integer-syslog-protocols">
           <caption>监听协议实际状态</caption>

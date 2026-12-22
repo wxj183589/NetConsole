@@ -8,9 +8,17 @@ from threading import Event, Lock
 
 from fastapi import FastAPI, HTTPException, Query, Response
 
+from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import PublishedQuickPingCompletion
 from netconsole.backend.desktop_session import DesktopSessionMiddleware
 from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingDesktopApplication
-from netconsole.backend.v2_persistent_quick_ping_history import TrustedQuickPingHistoryReader
+from netconsole.backend.v2_persistent_fit_ap_optical import install_persistent_fit_ap_optical_route
+from netconsole.backend.v2_persistent_quick_ping_history import (
+    TrustedQuickPingHistoryReader, TrustedQuickPingPriorRunReader, page_verified_quick_ping_history,
+)
+from netconsole.backend.v2_persistent_switch_lldp import install_persistent_switch_lldp_route
+from netconsole.backend.v2_persistent_syslog_history import (
+    TrustedProductSyslogHistoryReader, install_persistent_syslog_history_route,
+)
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
 from netconsole.repositories.v2_persistent_catalog import (
@@ -73,6 +81,8 @@ def open_v2_persistent_catalog(
     quick_ping_application_factory=None, syslog_application_factory=None,
     live_static_enrollment: TrustedLiveStaticCatalogEnrollment | None = None,
     quick_ping_history: TrustedQuickPingHistoryReader | None = None,
+    quick_ping_prior_history: TrustedQuickPingPriorRunReader | None = None,
+    syslog_history_reader: TrustedProductSyslogHistoryReader | None = None,
 ) -> Iterator[FastAPI]:
     """The authenticated backend capability, scoped to the parent-owned lease.
 
@@ -91,6 +101,11 @@ def open_v2_persistent_catalog(
         or not quick_ping_history.matches(enrollment, launch_id)
     ):
         raise ValueError("Quick Ping History approval does not match the Catalog launch")
+    if quick_ping_prior_history is not None and (
+        type(quick_ping_prior_history) is not TrustedQuickPingPriorRunReader
+        or not quick_ping_prior_history.matches(enrollment, launch_id)
+    ):
+        raise ValueError("Quick Ping prior-run History approval does not match the Catalog launch")
     if live_static_enrollment is None:
         lease = open_pinned_catalog_scope(enrollment)
     else:
@@ -109,13 +124,24 @@ def open_v2_persistent_catalog(
         quick_ping_stopping = Event()
         quick_ping_application = None
         quick_ping_used = False
-        app.state.request_quick_ping_shutdown = quick_ping_stopping.set
+        syslog_stopping = Event()
+
+        def request_shutdown() -> None:
+            quick_ping_stopping.set()
+            syslog_stopping.set()
+
+        app.state.request_quick_ping_shutdown = request_shutdown
         syslog_lock = Lock()
         syslog_application = None
         binding = {
             "model": "netconsole-v2-integer", "site_id": encode_id(site.site_id),
             "schema_version": 1, "launch_id": launch_id,
         }
+        install_persistent_fit_ap_optical_route(app, site, launch_id)
+        install_persistent_switch_lldp_route(app, site, launch_id)
+        install_persistent_syslog_history_route(
+            app, enrollment, launch_id, lease_active=site.active, reader=syslog_history_reader,
+        )
 
         @app.get("/api/v2/integer/ready")
         def ready(response: Response) -> dict:
@@ -134,6 +160,7 @@ def open_v2_persistent_catalog(
         # renderer-supplied path or separate storage scope.
         app.state.capture_static_snapshot = lambda: export_static_catalog(site, site_id=site.site_id)
 
+        @contextmanager
         def syslog_application_for(response: Response, site_id: str, requested_launch_id: str):
             nonlocal syslog_application
             scope(site_id, response)
@@ -142,6 +169,8 @@ def open_v2_persistent_catalog(
             if syslog_application_factory is None:
                 raise HTTPException(403, "operator Syslog approval required", headers=_NO_STORE)
             with syslog_lock:
+                if syslog_stopping.is_set():
+                    raise HTTPException(503, "integer Syslog owner is stopping", headers=_NO_STORE)
                 if syslog_application is None:
                     try:
                         syslog_application = syslog_application_factory()
@@ -154,7 +183,7 @@ def open_v2_persistent_catalog(
                     for name in ("readback", "stop", "reopen")
                 ):
                     raise HTTPException(503, "invalid trusted Syslog host application", headers=_NO_STORE)
-                return syslog_application
+                yield syslog_application
 
         def syslog_status(application) -> dict[str, object]:
             state = getattr(application, "state", None)
@@ -181,8 +210,7 @@ def open_v2_persistent_catalog(
 
         @app.get("/api/v2/integer/syslog/status")
         def syslog_status_read(response: Response, site_id: str, launch_id: str) -> dict:
-            application = syslog_application_for(response, site_id, launch_id)
-            with syslog_lock:
+            with syslog_application_for(response, site_id, launch_id) as application:
                 try:
                     payload = syslog_status(application)
                 except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
@@ -192,8 +220,7 @@ def open_v2_persistent_catalog(
 
         @app.get("/api/v2/integer/syslog/facts")
         def syslog_facts(response: Response, site_id: str, launch_id: str) -> dict:
-            application = syslog_application_for(response, site_id, launch_id)
-            with syslog_lock:
+            with syslog_application_for(response, site_id, launch_id) as application:
                 try:
                     facts = syslog_readback(application)
                 except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
@@ -203,8 +230,7 @@ def open_v2_persistent_catalog(
 
         @app.get("/api/v2/integer/syslog/readback")
         def syslog_readback_route(response: Response, site_id: str, launch_id: str) -> dict:
-            application = syslog_application_for(response, site_id, launch_id)
-            with syslog_lock:
+            with syslog_application_for(response, site_id, launch_id) as application:
                 try:
                     readback = syslog_readback(application)
                 except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
@@ -214,8 +240,7 @@ def open_v2_persistent_catalog(
 
         @app.post("/api/v2/integer/syslog/stop")
         def syslog_stop(response: Response, site_id: str, launch_id: str) -> dict:
-            application = syslog_application_for(response, site_id, launch_id)
-            with syslog_lock:
+            with syslog_application_for(response, site_id, launch_id) as application:
                 try:
                     if application.stop() is not True:
                         raise RuntimeError("Syslog drain is not confirmed")
@@ -229,8 +254,7 @@ def open_v2_persistent_catalog(
 
         @app.post("/api/v2/integer/syslog/reopen")
         def syslog_reopen(response: Response, site_id: str, launch_id: str) -> dict:
-            application = syslog_application_for(response, site_id, launch_id)
-            with syslog_lock:
+            with syslog_application_for(response, site_id, launch_id) as application:
                 try:
                     address = application.reopen()
                     _syslog_address(address)
@@ -271,6 +295,8 @@ def open_v2_persistent_catalog(
                 if quick_ping_used:
                     raise HTTPException(409, "operator Quick Ping approval already used", headers=_NO_STORE)
                 error = None
+                completion = None
+                witness_status = None
                 try:
                     application = quick_ping_application_factory()
                     run = getattr(application, "run", None)
@@ -284,7 +310,18 @@ def open_v2_persistent_catalog(
                         raise PermissionError("Quick Ping owner differs from the approved History scope")
                     quick_ping_application = application
                     quick_ping_used = True
-                    facts = run()
+                    if type(application) is IntegerQuickPingDesktopApplication:
+                        completion = application.run_verified()
+                        if (
+                            type(completion) is not PublishedQuickPingCompletion
+                            or completion.admitted != application.approval.start.approved_admission
+                            or completion.launch_id != binding["launch_id"]
+                            or completion.probes != 3
+                        ):
+                            raise RuntimeError("Quick Ping completion scope changed")
+                        facts = completion.probes
+                    else:
+                        facts = run()
                     if type(facts) is not int or facts < 1:
                         raise RuntimeError("Quick Ping completion was not confirmed")
                 except PermissionError:
@@ -295,35 +332,67 @@ def open_v2_persistent_catalog(
                     raise HTTPException(503, "Quick Ping drain is not confirmed", headers=_NO_STORE)
                 if error is not None:
                     raise error from None
+                if completion is not None:
+                    app.state.quick_ping_completion = completion
+                    try:
+                        saved = application.persist_completion(completion)
+                    except (OSError, RuntimeError, TypeError, ValueError):
+                        witness_status = "UNCONFIRMED"
+                    else:
+                        witness_status = "PERSISTED" if saved else "NOT_REQUESTED"
+                    app.state.quick_ping_completion_witness = witness_status
             response.headers.update(_NO_STORE)
             completed = {**binding, "status": "completed", "facts": facts}
-            if quick_ping_history is not None:
-                admitted = quick_ping_history.approval.start.approved_admission
-                completed.update(task_id=encode_id(admitted.task_id), session_id=encode_id(admitted.session_id))
+            if completion is not None:
+                completed.update(
+                    task_id=encode_id(completion.admitted.task_id),
+                    session_id=encode_id(completion.admitted.session_id),
+                    completion_witness=witness_status,
+                )
             return completed
 
         @app.get("/api/v2/integer/quick-ping/history")
         def quick_ping_history_read(
             response: Response, site_id: str, launch_id: str, task_id: str, session_id: str,
+            prior_launch_id: str | None = None,
+            after_probe_sequence: int | None = Query(default=None, ge=0, le=2),
+            limit: int | None = Query(default=None, ge=1, le=3),
         ) -> dict:
             scope(site_id, response)
             if launch_id != binding["launch_id"]:
                 raise HTTPException(409, "persistent V2 launch scope changed", headers=_NO_STORE)
-            if quick_ping_history is None:
+            if prior_launch_id is None and quick_ping_history is None:
                 raise HTTPException(403, "operator Quick Ping History approval required", headers=_NO_STORE)
-            admitted = quick_ping_history.approval.start.approved_admission
-            if (_optional_id(task_id), _optional_id(session_id)) != (admitted.task_id, admitted.session_id):
-                raise HTTPException(409, "Quick Ping History task scope changed", headers=_NO_STORE)
+            paged = after_probe_sequence is not None or limit is not None
+            if paged and prior_launch_id is None:
+                raise HTTPException(400, "Quick Ping History paging requires a prior launch", headers=_NO_STORE)
+            requested_task, requested_session = _optional_id(task_id), _optional_id(session_id)
+            if prior_launch_id is None:
+                admitted = quick_ping_history.approval.start.approved_admission
+                if (requested_task, requested_session) != (admitted.task_id, admitted.session_id):
+                    raise HTTPException(409, "Quick Ping History task scope changed", headers=_NO_STORE)
+            elif quick_ping_prior_history is None or requested_task is None or requested_session is None:
+                raise HTTPException(403, "operator Quick Ping History approval required", headers=_NO_STORE)
             if not site.active():
                 raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+            page_meta = {}
             try:
-                probes = quick_ping_history.read()
+                if prior_launch_id is None:
+                    probes = quick_ping_history.read()
+                else:
+                    probes = quick_ping_prior_history.read_proof(prior_launch_id, requested_task, requested_session)
+                    if paged:
+                        probes, cursor = page_verified_quick_ping_history(
+                            probes, after=after_probe_sequence, limit=3 if limit is None else limit,
+                        )
+                        page_meta = {"has_more": cursor is not None, "next_cursor": cursor}
             except PermissionError:
                 raise HTTPException(403, "operator Quick Ping History approval required", headers=_NO_STORE) from None
             except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
                 raise HTTPException(503, "Quick Ping History unavailable", headers=_NO_STORE) from None
             return {
-                **binding, "task_id": encode_id(admitted.task_id), "session_id": encode_id(admitted.session_id),
+                **binding, **page_meta, "task_id": encode_id(requested_task), "session_id": encode_id(requested_session),
+                **({"prior_launch_id": prior_launch_id} if prior_launch_id is not None else {}),
                 "facts": [
                     {"probe_sequence": p.probe_sequence, "received_at": p.received_at,
                      "outcome": p.outcome, "rtt_ms": p.rtt_ms}
@@ -387,14 +456,29 @@ def open_v2_persistent_catalog(
         try:
             yield app
         finally:
-            quick_ping_stopping.set()
-            # Uvicorn has already given active handlers a bounded drain. A
-            # still-running blocking call must not be released or treated
-            # as a clean close: the native parent refuses the site switch.
-            if not quick_ping_lock.acquire(blocking=False):
-                raise RuntimeError("Quick Ping handler did not stop")
-            try:
-                if not release_quick_ping():
-                    raise RuntimeError("Quick Ping owner exit remains unconfirmed")
-            finally:
-                quick_ping_lock.release()
+            request_shutdown()
+            # A blocking handler that outlives bounded HTTP shutdown is not a
+            # confirmed close. Stop both trusted owners when their locks permit.
+            ping_closed = False
+            if quick_ping_lock.acquire(blocking=False):
+                try:
+                    ping_closed = release_quick_ping()
+                finally:
+                    quick_ping_lock.release()
+
+            syslog_closed = False
+            if syslog_lock.acquire(blocking=False):
+                try:
+                    if syslog_application is None:
+                        syslog_closed = True
+                    else:
+                        try:
+                            syslog_closed = syslog_application.stop() is True
+                        except Exception:
+                            syslog_closed = False
+                finally:
+                    syslog_lock.release()
+            if not ping_closed:
+                raise RuntimeError("Quick Ping owner exit remains unconfirmed")
+            if not syslog_closed:
+                raise RuntimeError("Syslog owner drain remains unconfirmed")

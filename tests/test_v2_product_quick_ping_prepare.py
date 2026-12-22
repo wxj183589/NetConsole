@@ -2,6 +2,7 @@
 
 from contextlib import contextmanager
 import json
+import sqlite3
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +21,7 @@ from netconsole.storage.v2_catalog_operator_receipt import (
 _CLOCK = 1234567890
 _SITE = 9007199254740993
 _VOLUME = f"{1:016x}"
+_VERIFY_PREPARATION_DATA = host._verify_preparation_data
 
 
 @pytest.fixture()
@@ -41,7 +43,9 @@ def scenario(monkeypatch):
     )
     fake = SimpleNamespace(
         grant=b"", calls=[], grant_id="6" * 32, missing=False, open_writers=0, open_intents=0,
-        provisioning_fails=False, writing_fails=False, clock=_CLOCK,
+        provisioning_fails=False, writing_fails=False, writing_fails_empty=False,
+        prepublish_nonempty=False, prepublish_unreadable=False, abandon_fails=False, clock=_CLOCK,
+        grants_opened=[], grant_position=0, rewind_fails=False, preflight=[], preflight_failure=False,
     )
     admitted = AdmittedQuickPing(_SITE, 10, 15, 16)
 
@@ -51,6 +55,8 @@ def scenario(monkeypatch):
         return fake.grant
 
     def length(handle, limit):
+        if handle == "grant" and fake.prepublish_unreadable and "provision" in fake.calls:
+            raise OSError("synthetic grant readback unavailable")
         size = len(raw(handle))
         if size > limit:
             raise ValueError("native size exceeds limit")
@@ -66,6 +72,7 @@ def scenario(monkeypatch):
             held.callback(lambda: setattr(fake, "open_intents", fake.open_intents - 1))
             return "intent", SimpleNamespace(volume=1)
         assert path.name == host._GRANT
+        fake.grants_opened.append(bool(flags.get("raw_writer")))
         if flags.get("raw_writer"):
             assert not fake.open_writers
             fake.open_writers += 1
@@ -74,6 +81,19 @@ def scenario(monkeypatch):
             assert not fake.open_writers
         return "grant", SimpleNamespace(volume=1, file_id=bytes.fromhex(fake.grant_id))
 
+    def rewind(handle):
+        assert fake.open_writers == 1 and handle == "grant"
+        assert fake.grant_position == len(fake.grant) > 0
+        if fake.rewind_fails:
+            raise OSError("confirmed write, rewind unavailable")
+        fake.grant_position = 0
+
+    def read(handle, count):
+        if handle == "intent":
+            return raw(handle)[:count]
+        position = fake.grant_position if fake.open_writers else 0
+        return raw(handle)[position:position + count]
+
     @contextmanager
     def protected(path):
         assert path == location.directory
@@ -81,10 +101,16 @@ def scenario(monkeypatch):
             volume_id=_VOLUME, file_id=location.file_id,
             api=SimpleNamespace(
                 open_checked=open_checked, snapshot_length=length,
-                read_snapshot=lambda handle, count: raw(handle)[:count],
+                read_snapshot=read, rewind=rewind,
             ),
             acl=SimpleNamespace(check=lambda handle, protected: None),
         )
+
+    def preflight(approval, raw_layer_id):
+        assert fake.open_intents == 1
+        fake.preflight.append((approval.scope.approved_request, raw_layer_id))
+        if fake.preflight_failure:
+            raise PermissionError("native DATA does not match the independently approved scope")
 
     def prepare(approval):
         assert fake.open_writers == fake.open_intents == 1
@@ -99,15 +125,28 @@ def scenario(monkeypatch):
         assert approved_raw_layer_id == intent["raw_layer_id"] and start.approved_admission is admitted
         fake.calls.append("provision")
         if fake.provisioning_fails:
+            if fake.prepublish_nonempty:
+                fake.grant = b"uncertain"
             raise OSError("synthetic allocation interrupted")
         return tuple(
             TrustedQuickPingRawSlot(start, i, "7" * 32, f"{i * 2:032x}", f"{i * 2 + 1:032x}") for i in range(1, slot_count + 1)
         )
 
+    def abandon(approval, result):
+        assert fake.open_writers == fake.open_intents == 1 and result is admitted
+        assert approval.scope.approved_request.admission_id == admitted.admission_id
+        fake.calls.append("abandon")
+        if fake.abandon_fails:
+            raise OSError("abandonment unconfirmed")
+        return True
+
     def write(handle, data):
         assert fake.open_writers == fake.open_intents == 1 and handle == "grant" and fake.grant == b""
         fake.calls.append("publish")
+        if fake.writing_fails_empty:
+            raise OSError("synthetic write attempted without confirmed bytes")
         fake.grant = data
+        fake.grant_position = len(data)
         if fake.writing_fails:
             raise OSError("synthetic flush status unknown")
 
@@ -115,9 +154,11 @@ def scenario(monkeypatch):
     monkeypatch.setattr(storage, "_protected_profile", protected)
     monkeypatch.setattr(host, "read_fixed_catalog_selection", lambda path: selection)
     monkeypatch.setattr(host, "read_approved_catalog_receipt", lambda *_a, **_kw: receipt)
+    monkeypatch.setattr(host, "_verify_preparation_data", preflight)
     monkeypatch.setattr(host, "prepare_persistent_quick_ping", prepare)
     monkeypatch.setattr(host, "provision_persistent_quick_ping_raw", provision)
     monkeypatch.setattr(host, "_write_marker_handle", write)
+    monkeypatch.setattr(host, "abandon_persistent_quick_ping_preparation", abandon)
     return SimpleNamespace(operator=operator, selection=selection, receipt=receipt, intent=intent,
                            fake=fake, admitted=admitted)
 
@@ -184,7 +225,7 @@ def test_failed_provision_leaves_grant_empty_and_uncertain_publication_is_never_
     f.fake.provisioning_fails = True
     with pytest.raises(OSError, match="allocation interrupted"):
         host.prepare_fixed_product_quick_ping(f.operator, confirm=lambda _: True)
-    assert f.fake.calls == ["admit", "provision"] and f.fake.grant == b""
+    assert f.fake.calls == ["admit", "provision", "abandon"] and f.fake.grant == b""
 
     f.fake.provisioning_fails = False
     f.fake.writing_fails = True
@@ -194,6 +235,33 @@ def test_failed_provision_leaves_grant_empty_and_uncertain_publication_is_never_
     with pytest.raises(ValueError):
         host.prepare_fixed_product_quick_ping(f.operator, confirm=lambda _: pytest.fail("retried occupied grant"))
     assert f.fake.grant == saved
+
+
+@pytest.mark.parametrize("attribute", ["prepublish_nonempty", "prepublish_unreadable"])
+def test_uncertain_grant_before_publish_preserves_preparation(scenario, attribute):
+    f = scenario
+    f.fake.provisioning_fails = True
+    setattr(f.fake, attribute, True)
+    with pytest.raises(OSError, match="allocation interrupted"):
+        host.prepare_fixed_product_quick_ping(f.operator, confirm=lambda _: True)
+    assert f.fake.calls == ["admit", "provision"]
+
+
+def test_attempted_publish_does_not_abandon_even_if_zero_bytes_remain(scenario):
+    f = scenario
+    f.fake.writing_fails_empty = True
+    with pytest.raises(OSError, match="write attempted"):
+        host.prepare_fixed_product_quick_ping(f.operator, confirm=lambda _: True)
+    assert f.fake.grant == b"" and f.fake.calls == ["admit", "provision", "publish"]
+
+
+def test_abandonment_failure_keeps_original_exception(scenario):
+    f = scenario
+    f.fake.provisioning_fails = f.fake.abandon_fails = True
+    with pytest.raises(OSError, match="allocation interrupted") as error:
+        host.prepare_fixed_product_quick_ping(f.operator, confirm=lambda _: True)
+    assert f.fake.calls == ["admit", "provision", "abandon"]
+    assert "Quick Ping preparation abandonment unconfirmed" in error.value.__notes__
 
 
 @pytest.mark.parametrize("platform,args,tty", [
@@ -212,3 +280,130 @@ def test_command_rejects_noninteractive_unapproved_arguments_before_profile_look
     monkeypatch.setattr(host, "_windows_operator_directory", lambda: pytest.fail("searched Windows profiles"))
     assert host.main() == 1
     assert capsys.readouterr().err.strip() == "NETCONSOLE_V2_QUICK_PING_PREPARATION_REQUIRES_LOCAL_OPERATOR"
+
+
+def test_inspect_exact_intent_never_opens_grant_for_write_or_admits(scenario):
+    f = scenario
+    displayed = host.inspect_fixed_product_quick_ping(f.operator)
+    assert "device 13, address 14 (PRIMARY 192.0.2.1)" in displayed
+    assert f"Site {_SITE}" in displayed and "synthetic-data" in displayed
+    assert "Admission 10, source 11, generation 12, Raw slots 4" in displayed
+    assert str(f.intent["expires_at_unix"]) in displayed
+    assert f.fake.calls == [] and f.fake.grant == b"" and f.fake.grants_opened == [False]
+    f.intent["expires_at_unix"] = _CLOCK
+    with pytest.raises(PermissionError, match="expired"):
+        host.inspect_fixed_product_quick_ping(f.operator)
+
+
+@pytest.mark.parametrize("mode,answer,expected", [
+    ("--inspect-intent", None, 0), ("--verify-intent", None, 0),
+    ("--confirm-prepare", "no", 1), ("--confirm-prepare", "PREPARE", 0),
+])
+def test_local_cli_displays_exact_protected_scope_and_requires_prepare(scenario, monkeypatch, capsys, mode, answer, expected):
+    f = scenario
+    monkeypatch.setattr(host, "sys", SimpleNamespace(
+        platform="win32", argv=["prepare", mode], stdin=SimpleNamespace(isatty=lambda: True), stderr=sys.stderr,
+    ))
+    monkeypatch.setattr(host, "_windows_operator_directory", lambda: f.operator)
+
+    def operator_input(prompt):
+        assert answer is not None, "inspection prompted for approval"
+        assert "Type PREPARE" in prompt
+        return answer
+
+    monkeypatch.setattr("builtins.input", operator_input)
+    assert host.main() == expected
+    assert "address 14 (PRIMARY 192.0.2.1)" in capsys.readouterr().out
+    if answer == "PREPARE":
+        assert f.fake.calls == ["admit", "provision", "publish"]
+        assert f.fake.grant
+    else:
+        assert f.fake.calls == [] and f.fake.grant == b""
+
+
+
+def test_rewind_failure_retains_published_evidence_without_abandon_or_retry(scenario):
+    f = scenario
+    f.fake.rewind_fails = True
+    with pytest.raises(OSError, match="rewind unavailable"):
+        host.prepare_fixed_product_quick_ping(f.operator, confirm=lambda _: True)
+    assert f.fake.grant and f.fake.calls == ["admit", "provision", "publish"]
+    with pytest.raises(ValueError, match="native size exceeds limit"):
+        host.prepare_fixed_product_quick_ping(f.operator, confirm=lambda _: pytest.fail("retried publication"))
+
+
+
+def test_wrong_native_data_stops_before_local_confirmation_or_admission(scenario):
+    f = scenario
+    f.fake.preflight_failure = True
+    with pytest.raises(PermissionError, match="native DATA"):
+        host.prepare_fixed_product_quick_ping(f.operator, confirm=lambda _: pytest.fail("wrong native DATA"))
+    assert f.fake.calls == [] and f.fake.grant == b"" and len(f.fake.preflight) == 1
+
+
+@pytest.mark.parametrize("target,role,generation,actual_raw,result", [
+    ("192.0.2.1", "PRIMARY", 12, "5" * 32, None),
+    (None, "PRIMARY", 12, "5" * 32, "management target"),
+    ("192.0.2.9", "PRIMARY", 12, "5" * 32, "management target"),
+    ("192.0.2.1", "BACKUP", 12, "5" * 32, "management target"),
+    ("192.0.2.1", "PRIMARY", 17, "5" * 32, "management target"),
+    ("192.0.2.1", "PRIMARY", 12, "9" * 32, "Raw layer"),
+])
+def test_existing_data_verification_requires_actual_static_and_raw_pins(
+    scenario, monkeypatch, target, role, generation, actual_raw, result,
+):
+    f = scenario
+    def open_static(domain):
+        assert domain == "static"
+        db = sqlite3.connect(":memory:")
+        db.executescript("""
+            CREATE TABLE management_addresses(address_id, device_id, role, address);
+            CREATE TABLE devices(device_id, retired);
+            CREATE TABLE sources(source_id);
+            CREATE TABLE source_generations(source_id, generation_id);
+            CREATE TABLE source_device_bindings(source_id, generation_id, device_id);
+            INSERT INTO devices VALUES (13, 0);
+            INSERT INTO sources VALUES (11);
+            INSERT INTO source_generations VALUES (11, 12);
+            INSERT INTO source_device_bindings VALUES (11, 12, 13);
+        """)
+        if generation != 12:
+            db.execute("INSERT INTO source_generations VALUES (11, ?)", (generation,))
+        if target is not None:
+            db.execute("INSERT INTO management_addresses VALUES (14, 13, ?, ?)", (role, target))
+        db.execute("PRAGMA query_only=ON")
+        return db
+
+    site = SimpleNamespace(directory=f.receipt.root / str(_SITE), _open=open_static)
+    root = object()
+    pins = object()
+    approval = host.TrustedQuickPingPreparationApproval(
+        host.TrustedQuickPingApproval(
+            host.ApprovedV2CollectorReservation(
+                host.TrustedV2CatalogEnrollment(
+                    f.receipt.root, _SITE, "f" * 64, _VOLUME, "d" * 32, "e" * 64,
+                ), "2" * 32,
+            ), "3" * 32,
+            host.QuickPingAdmission(_SITE, 10, 11, 12, 13, 14, "PRIMARY"),
+        ), "1" * 32, "4" * 32, "192.0.2.1",
+    )
+
+    @contextmanager
+    def read_only_history(reservation, tasks_id, history_id, *, writer, static_file_id):
+        assert reservation == approval.scope.reservation
+        assert (tasks_id, history_id, static_file_id) == ("3" * 32, "4" * 32, "1" * 32)
+        assert writer is False
+        yield site, root, pins, object()
+
+    def pin_data_root(held_root, path, held_pins, *, directory):
+        assert held_root is root and path == site.directory / "raw" and held_pins is pins and directory is True
+        return object(), actual_raw
+
+    monkeypatch.setattr(host, "_held_quick_ping_history", read_only_history)
+    monkeypatch.setattr(host, "_require_history_schema", lambda view: None if view is site else pytest.fail("wrong site"))
+    monkeypatch.setattr(host, "_pin_raw_object", pin_data_root)
+    if result is None:
+        _VERIFY_PREPARATION_DATA(approval, "5" * 32)
+    else:
+        with pytest.raises(PermissionError, match=result):
+            _VERIFY_PREPARATION_DATA(approval, "5" * 32)

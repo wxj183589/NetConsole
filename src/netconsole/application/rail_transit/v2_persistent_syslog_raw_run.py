@@ -1,0 +1,269 @@
+"""One authorized rolling Syslog Raw owner; no listener or History authority."""
+
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from hashlib import sha256
+import re
+from threading import Lock
+
+from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
+from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
+    ApprovedV2CollectorReservation, _reserve_persistent_v2_collector,
+)
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+from netconsole.application.rail_transit.v2_persistent_syslog_segment import (
+    PersistentSyslogSeal,
+    TrustedPersistentSyslogSegment,
+    _canonical,
+    _decode,
+    _encode_records,
+    _identity,
+    _read_held_segment,
+    _seal_prepared_segment,
+)
+from netconsole.services.ground_unattended.integer_syslog_ingress import (
+    IntegerSyslogDurableReceipt, IntegerSyslogEnvelope, IntegerSyslogRawAdmission,
+)
+from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
+
+_CLOSE_FILE = "run.closed"
+_CLOSE_LIMIT = 4096
+_INITIAL_CHAIN = sha256(b"netconsole-v2-syslog-seals/1").hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class TrustedPersistentSyslogRawRun:
+    """Host-only authority, separate from listener configuration and Raw contents."""
+
+    reservation: ApprovedV2CollectorReservation
+    scope: IntegerSyslogRawAdmission
+    settings_revision: str
+    raw_layer_id: str
+
+    def __post_init__(self) -> None:
+        if (
+            type(self.reservation) is not ApprovedV2CollectorReservation
+            or type(self.scope) is not IntegerSyslogRawAdmission
+            or self.scope.site_id != self.reservation.enrollment.site_id
+            or type(self.settings_revision) is not str or re.fullmatch("[0-9a-f]{64}", self.settings_revision) is None
+            or type(self.raw_layer_id) is not str or re.fullmatch("[0-9a-f]{32}", self.raw_layer_id) is None
+            or len({self.raw_layer_id, self.reservation.enrollment.approved_root_file_id,
+                    self.reservation.guard_file_id}) != 3
+        ):
+            raise ValueError("independent Syslog Raw run authority is required")
+
+
+@dataclass(frozen=True, slots=True)
+class PersistedSyslogBatch:
+    """A bounded batch, verified before any envelope receipt is returned."""
+
+    slot: TrustedPersistentSyslogSegment
+    seal: PersistentSyslogSeal
+    receipts: tuple[IntegerSyslogDurableReceipt, ...]
+
+
+@dataclass(frozen=True, slots=True)
+class RetainedSyslogSegment:
+    """Scope and seal recovered from a separately protected Host proof."""
+
+    slot: TrustedPersistentSyslogSegment
+    seal: PersistentSyslogSeal
+
+
+@dataclass(frozen=True, slots=True)
+class ClosedSyslogRawRun:
+    """Acknowledged prefix witness; a future cold reader must verify the chain."""
+
+    run_directory_id: str
+    marker_file_id: str
+    marker_sha256: str
+    segments: int
+    records: int
+    chain_sha256: str
+
+
+def _close_payload(scope, revision, directory, segments, records, chain_sha256) -> bytes:
+    return _canonical({
+        "kind": "netconsole-v2-syslog-raw-close", "schema": 1,
+        "scope": [str(item) for item in _identity(scope)],
+        "revision": revision, "directory": directory, "segments": str(segments),
+        "records": str(records), "chain_sha256": chain_sha256,
+    })
+
+
+def _create_file(root, path, stack: ExitStack, forbidden: set[str]) -> tuple[int, str]:
+    handle, identity = root.api.create_empty_raw_slot(path, stack)
+    root.acl.check(handle, protected=False)
+    file_id = bytes(identity.file_id).hex()
+    if (
+        f"{int(identity.volume):016x}" != root.volume_id or file_id in forbidden
+        or root.api.snapshot_length(handle, 0) != 0
+    ):
+        raise ValueError("Syslog CREATE_NEW file differs from an exclusive empty identity")
+    return handle, file_id
+
+
+class _PersistentSyslogRawRun:
+    """A lease-bound, one-use Raw handoff with one synchronous in-flight batch."""
+
+    def __init__(self, approval, root, run, run_id, directory_ids):
+        self._approval = approval
+        self._root = root
+        self._run = run
+        self._directory_id = run_id
+        self._reserved_ids = frozenset(directory_ids)
+        self._lock = Lock()
+        self._state = "READY"
+        self._segments = 0
+        self._records = 0
+        self._chain = _INITIAL_CHAIN
+        self._tail: tuple[TrustedPersistentSyslogSegment, PersistentSyslogSeal] | None = None
+        self._closed: ClosedSyslogRawRun | None = None
+
+    def admit(self, *, site_id: int, run_id: int) -> IntegerSyslogRawAdmission:
+        scope = self._approval.scope
+        with self._lock:
+            if (
+                self._state != "READY" or type(site_id) is not int or type(run_id) is not int
+                or (site_id, run_id) != (scope.site_id, scope.run_id)
+            ):
+                raise ValueError("Syslog Raw owner requires the exact one-use run admission")
+            self._state = "ACTIVE"
+            return scope
+
+    def persist(self, envelope: IntegerSyslogEnvelope) -> IntegerSyslogDurableReceipt:
+        """Immediate compatibility mode for the current serial ingress."""
+        return self.persist_batch((envelope,)).receipts[0]
+
+    def persist_batch(self, envelopes: tuple[IntegerSyslogEnvelope, ...]) -> PersistedSyslogBatch:
+        """No deferred acknowledgements or unbounded queue; call blocks through seal."""
+        with self._lock:
+            if self._state != "ACTIVE":
+                raise ValueError("Syslog Raw run is not active")
+            approval = self._approval
+            next_segment, first_sequence = self._segments + 1, self._records + 1
+            raw, receipt = _encode_records(
+                approval.scope, approval.settings_revision, next_segment, first_sequence, envelopes,
+            )
+            try:
+                with ExitStack() as previous:
+                    forbidden = self._pin_tail(previous)
+                    with ExitStack() as writers:
+                        _, raw_id = _create_file(
+                            self._root, self._run / f"{next_segment}.raw", writers, forbidden,
+                        )
+                        _, receipt_id = _create_file(
+                            self._root, self._run / f"{next_segment}.receipt", writers, forbidden | {raw_id},
+                        )
+                    slot = TrustedPersistentSyslogSegment(
+                        approval.reservation, approval.scope, approval.settings_revision, next_segment,
+                        first_sequence, approval.raw_layer_id, self._directory_id, raw_id, receipt_id,
+                    )
+                    seal = _seal_prepared_segment(self._root, self._run, slot, len(envelopes), raw, receipt)
+                # Decoder uses the already verified exact bytes, not a second disk write or index.
+                receipts = tuple(item for _, item in _decode(slot, seal, raw, receipt))
+                chain = sha256(_canonical([
+                    self._chain, str(slot.segment_id), str(slot.first_sequence), seal.count,
+                    slot.raw_file_id, slot.receipt_file_id, seal.raw_sha256, seal.receipt_sha256,
+                ])).hexdigest()
+            except BaseException:
+                self._state = "FAILED"
+                raise
+            self._segments = next_segment
+            self._records += len(envelopes)
+            self._tail = slot, seal
+            self._chain = chain
+            return PersistedSyslogBatch(slot, seal, receipts)
+
+    def _pin_tail(self, stack: ExitStack) -> set[str]:
+        forbidden = set(self._reserved_ids)
+        if self._tail is not None:
+            slot, seal = self._tail
+            _read_held_segment(self._root, self._run, stack, slot, seal)
+            forbidden.update((slot.raw_file_id, slot.receipt_file_id))
+        return forbidden
+
+    def close(self) -> ClosedSyslogRawRun:
+        """After ingress drain, publish only the already acknowledged verified prefix."""
+        with self._lock:
+            if self._state == "CLOSED" and self._closed is not None:
+                return self._closed
+            if self._state != "ACTIVE":
+                raise ValueError("cannot close an unadmitted or uncertain Syslog Raw run")
+            payload = _close_payload(
+                self._approval.scope, self._approval.settings_revision,
+                self._directory_id, self._segments, self._records, self._chain,
+            )
+            marker = self._run / _CLOSE_FILE
+            try:
+                with ExitStack() as held:
+                    forbidden = self._pin_tail(held)
+                    with ExitStack() as writer:
+                        handle, marker_id = _create_file(self._root, marker, writer, forbidden)
+                        _write_marker_handle(handle, payload)
+                    handle, reopened_id = _pin_raw_object(self._root, marker, held)
+                    if reopened_id != marker_id or self._root.api.read_snapshot(
+                        handle, self._root.api.snapshot_length(handle, _CLOSE_LIMIT),
+                    ) != payload:
+                        raise ValueError("Syslog closed run marker changed after native flush")
+            except BaseException:
+                self._state = "FAILED"
+                raise
+            self._closed = ClosedSyslogRawRun(
+                self._directory_id, marker_id, sha256(payload).hexdigest(),
+                self._segments, self._records, self._chain,
+            )
+            self._state = "CLOSED"
+            return self._closed
+
+    def _invalidate(self) -> None:
+        with self._lock:
+            self._state = "RELEASED"
+
+
+@contextmanager
+def open_persistent_syslog_raw_run(approval: TrustedPersistentSyslogRawRun):
+    """Pin the sole collector and create one fresh run; never resume an existing run.
+
+    Normal callers drain ingress and explicitly close before releasing the
+    lease. If preparation, persistence or closure fails, preserve all objects;
+    no context exit implicitly publishes a successful stop.
+    """
+    if type(approval) is not TrustedPersistentSyslogRawRun:
+        raise ValueError("explicit operator Syslog Raw run approval is required")
+    enrollment = approval.reservation.enrollment
+    with (
+        _reserve_persistent_v2_collector(approval.reservation) as site,
+        pin_persistent_windows_root(enrollment.root) as root,
+        ExitStack() as held,
+    ):
+        if (root.volume_id, root.file_id) != (enrollment.approved_root_volume_id, enrollment.approved_root_file_id):
+            raise ValueError("Syslog Raw run root differs from independent enrollment")
+        raw = site.directory / "raw"
+        _, raw_id = _pin_raw_object(root, raw, held, directory=True)
+        if raw_id != approval.raw_layer_id:
+            raise ValueError("Syslog Raw layer differs from approved identity")
+        identities = {root.file_id, raw_id, approval.reservation.guard_file_id}
+
+        stream = raw / "syslog"
+        try:
+            stream.mkdir()
+        except FileExistsError:
+            pass  # Shared fixed container; native checks reject reparse and unapproved ACLs.
+        _, stream_id = _pin_raw_object(root, stream, held, directory=True)
+        if stream_id in identities:
+            raise ValueError("Syslog container aliases an independently approved object")
+        identities.add(stream_id)
+
+        scope = approval.scope
+        run = stream / f"run-{scope.run_id}-session-{scope.session_id}-stream-{scope.raw_stream_id}"
+        run.mkdir()  # Never open or clean up someone else's pre-existing run.
+        _, run_id = _pin_raw_object(root, run, held, directory=True)
+        if run_id in identities:
+            raise ValueError("Syslog run directory aliases a pinned object")
+        identities.add(run_id)
+        writer = _PersistentSyslogRawRun(approval, root, run, run_id, identities)
+        try:
+            yield writer
+        finally:
+            writer._invalidate()

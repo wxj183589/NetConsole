@@ -4,11 +4,15 @@ import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { apiErrorDetail } from '../../api/client'
 import {
   getIntegerCatalogDevice, getIntegerQuickPingHistory, listIntegerCatalogDevices, listIntegerCatalogOrganizations,
-  startIntegerQuickPing, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerCatalogOrganization,
+  integerQuickPingIdText, quickPingScopeMatches, validIntegerId, startIntegerQuickPing, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerCatalogOrganization,
   type IntegerQuickPingFact, type IntegerWireId,
 } from '../../api/v2IntegerCatalog'
+import V2FitApOpticalPanel from './V2FitApOpticalPanel.vue'
+import V2IntegerSyslogView from './V2IntegerSyslogView.vue'
+import V2SwitchLldpPanel from './V2SwitchLldpPanel.vue'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
+import type { IntegerSyslogHistoryScope } from '../../api/v2IntegerSyslog'
 import { activeSiteContext } from '../../stores/siteContext'
 
 interface IntegerDeviceRow {
@@ -24,7 +28,16 @@ const props = defineProps<{
   expectedLaunchId: string
   persistentReadOnly?: boolean
   productSurface?: boolean
+  approvedSyslogHistoryScope?: IntegerSyslogHistoryScope
 }>()
+type ProductView = 'catalog' | 'syslog'
+const productView = ref<ProductView>('catalog')
+const productSurfaceReady = computed(() => Boolean(props.productSurface && props.persistentReadOnly))
+
+function selectProductView(view: ProductView): void {
+  if (productSurfaceReady.value) productView.value = view
+}
+
 const rows = ref<IntegerDeviceRow[]>([])
 const nextCursor = ref<IntegerWireId | null>(null)
 const pageSize = 100
@@ -55,6 +68,7 @@ const quickPingState = ref<QuickPingState>('idle')
 const quickPingError = ref('')
 const quickPingTaskId = ref('')
 const quickPingSessionId = ref('')
+const quickPingWitness = ref<'PERSISTED' | 'UNCONFIRMED' | 'NOT_REQUESTED'>()
 const quickPingFacts = ref<IntegerQuickPingFact[]>([])
 const quickPingStarted = ref(false)
 type PriorQuickPingHistoryState = 'idle' | 'loading' | 'loaded' | 'unauthorized' | 'failed'
@@ -154,7 +168,7 @@ async function loadOrganizations(afterId?: IntegerWireId): Promise<void> {
     if (String(result.site_id) !== selectedSite || result.launch_id !== selectedLaunch) {
       throw new Error('组织目录绑定与当前局点不匹配')
     }
-    organizations.value = result.items
+    organizations.value = afterId === undefined ? result.items : [...organizations.value, ...result.items]
     nextOrganization.value = result.has_more ? result.next_cursor : null
   } catch (cause) {
     if (!request.signal.aborted) organizationError.value = apiErrorDetail(cause).message
@@ -240,6 +254,7 @@ function resetQuickPing(): void {
   quickPingError.value = ''
   quickPingTaskId.value = ''
   quickPingSessionId.value = ''
+  quickPingWitness.value = undefined
   quickPingFacts.value = []
   quickPingStarted.value = false
 }
@@ -261,14 +276,6 @@ const priorHistoryCanNext = computed(() => priorHistoryState.value === 'loaded'
 
 function quickPingRtt(fact: IntegerQuickPingFact): string {
   return fact.outcome === 'NO_REPLY' || fact.rtt_ms == null ? 'NO_REPLY' : `${fact.rtt_ms} ms`
-}
-
-function quickPingScopeMatches(result: { site_id: IntegerWireId; launch_id: string }): boolean {
-  return String(result.site_id) === props.expectedSiteId && result.launch_id === props.expectedLaunchId
-}
-
-function validIntegerId(value: string): boolean {
-  return /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n
 }
 
 function resetPriorQuickPingHistory(): void {
@@ -336,8 +343,8 @@ async function queryPriorQuickPingHistory(afterProbeSequence?: number, requested
     ) return
     const nextCursor = history.next_cursor
     if (
-      !quickPingScopeMatches(history) || history.prior_launch_id !== scope.priorLaunchId
-      || history.task_id !== scope.taskId || history.session_id !== scope.sessionId
+      !quickPingScopeMatches(history, requestedSiteId, requestedLaunchId) || history.prior_launch_id !== scope.priorLaunchId
+      || integerQuickPingIdText(history.task_id) !== scope.taskId || integerQuickPingIdText(history.session_id) !== scope.sessionId
       || typeof history.has_more !== 'boolean' || (nextCursor !== null && nextCursor !== undefined
         && (!Number.isInteger(nextCursor) || nextCursor < 0 || nextCursor > 2))
       || nextCursor === undefined || history.has_more !== (nextCursor !== null)
@@ -379,6 +386,7 @@ async function startQuickPing(): Promise<void> {
   quickPingFacts.value = []
   quickPingTaskId.value = ''
   quickPingSessionId.value = ''
+  quickPingWitness.value = undefined
   quickPingRequest?.abort()
   const request = new AbortController()
   quickPingRequest = request
@@ -386,25 +394,29 @@ async function startQuickPing(): Promise<void> {
   try {
     const started = await startIntegerQuickPing(props.expectedSiteId, props.expectedLaunchId, request.signal)
     if (request.signal.aborted) return
-    if (!quickPingScopeMatches(started) || started.status !== 'completed') {
+    if (!quickPingScopeMatches(started, props.expectedSiteId, props.expectedLaunchId) || started.status !== 'completed') {
       quickPingState.value = 'unfinished'
       quickPingError.value = 'Host 未返回已完成的 Quick Ping 结果'
       return
     }
-    if (typeof started.task_id !== 'string' || !started.task_id || typeof started.session_id !== 'string' || !started.session_id) {
+    const taskId = integerQuickPingIdText(started.task_id)
+    const sessionId = integerQuickPingIdText(started.session_id)
+    if (taskId == null || sessionId == null) {
       quickPingState.value = 'unfinished'
       quickPingError.value = 'Host 未返回受信 task_id/session_id，未读取历史'
       return
     }
-    quickPingTaskId.value = started.task_id
-    quickPingSessionId.value = started.session_id
+    quickPingTaskId.value = taskId
+    quickPingSessionId.value = sessionId
+    if (started.completion_witness === 'PERSISTED' || started.completion_witness === 'UNCONFIRMED'
+      || started.completion_witness === 'NOT_REQUESTED') quickPingWitness.value = started.completion_witness
     startAccepted = true
     quickPingState.value = 'loading-history'
     const history = await getIntegerQuickPingHistory(
-      props.expectedSiteId, props.expectedLaunchId, started.task_id, started.session_id, { signal: request.signal },
+      props.expectedSiteId, props.expectedLaunchId, taskId, sessionId, { signal: request.signal },
     )
     if (request.signal.aborted) return
-    if (!quickPingScopeMatches(history) || history.task_id !== started.task_id || history.session_id !== started.session_id) {
+    if (!quickPingScopeMatches(history, props.expectedSiteId, props.expectedLaunchId) || integerQuickPingIdText(history.task_id) !== taskId || integerQuickPingIdText(history.session_id) !== sessionId) {
       quickPingState.value = 'unfinished'
       quickPingError.value = 'Quick Ping History 与本次受信任务不匹配'
       return
@@ -424,6 +436,7 @@ async function startQuickPing(): Promise<void> {
 }
 
 function reset(): void {
+  productView.value = 'catalog'
   resetQuickPing()
   resetPriorQuickPingHistory()
   rows.value = []
@@ -470,6 +483,13 @@ onBeforeUnmount(() => {
         <span v-if="siteName" class="site">{{ siteName }} · {{ siteId }}</span>
       </div>
     </header>
+    <nav v-if="productSurfaceReady" class="product-navigation" aria-label="NetConsole V2 产品视图" role="tablist">
+      <button type="button" role="tab" data-testid="integer-product-catalog-tab"
+        :aria-selected="productView === 'catalog'" @click="selectProductView('catalog')">设备目录</button>
+      <button type="button" role="tab" data-testid="integer-product-syslog-tab"
+        :aria-selected="productView === 'syslog'" @click="selectProductView('syslog')">Syslog</button>
+    </nav>
+    <template v-if="!productSurfaceReady || productView === 'catalog'">
     <section v-if="productSurface && persistentReadOnly" class="integer-quick-ping" aria-label="V2 Quick Ping">
       <header class="quick-ping-header">
         <div>
@@ -482,6 +502,10 @@ onBeforeUnmount(() => {
       </header>
       <p data-testid="integer-quick-ping-state" role="status">状态：{{ quickPingStateLabel }}</p>
       <p v-if="quickPingTaskId" class="quick-ping-identifiers">Task {{ quickPingTaskId }} · Session {{ quickPingSessionId }}</p>
+      <p v-if="quickPingTaskId" class="quick-ping-identifiers">Launch {{ expectedLaunchId }}</p>
+      <p v-if="quickPingWitness" data-testid="integer-quick-ping-witness" role="status">
+        完成证据：{{ { PERSISTED: '已保存', UNCONFIRMED: '未确认', NOT_REQUESTED: '未请求' }[quickPingWitness] }}；历史读取仍需独立授权。
+      </p>
       <p v-if="quickPingError" data-testid="integer-quick-ping-error" role="alert">{{ quickPingError }}</p>
       <table v-if="quickPingFacts.length" data-testid="integer-quick-ping-history">
         <thead><tr><th>序号</th><th>接收时间</th><th>结果</th><th>RTT</th></tr></thead>
@@ -586,6 +610,14 @@ onBeforeUnmount(() => {
         </ul>
         <button v-if="detail.addresses.has_more" type="button" :disabled="detailLoading"
           @click="loadDetail(selectedDevice, 'addresses')">地址下一页</button>
+        <V2FitApOpticalPanel
+          v-if="productSurface && persistentReadOnly && detail.device.kind === 'fit_ap' && !detail.device.retired"
+          :site-id="detail.site_id" :launch-id="detail.launch_id" :fit-ap-id="detail.device.device_id"
+          :addresses="detail.addresses.items" />
+        <V2SwitchLldpPanel
+          v-if="productSurface && persistentReadOnly && detail.device.kind === 'switch' && !detail.device.retired"
+          :site-id="detail.site_id" :launch-id="detail.launch_id" :device-id="detail.device.device_id"
+          :addresses="detail.addresses.items" />
         <h3>端口</h3>
         <p v-if="!detail.ports.items.length">无端口记录</p>
         <ul v-else>
@@ -599,6 +631,13 @@ onBeforeUnmount(() => {
       <button type="button" :disabled="loading" @click="load()">返回首页</button>
       <button v-if="nextCursor !== null" type="button" :disabled="loading" @click="loadNext">下一页</button>
     </div>
+    </template>
+    <V2IntegerSyslogView
+      v-else
+      :expected-site-id="expectedSiteId"
+      :expected-launch-id="expectedLaunchId"
+      :approved-history-scope="approvedSyslogHistoryScope"
+    />
   </section>
 </template>
 
@@ -607,6 +646,9 @@ onBeforeUnmount(() => {
 .heading { display: flex; align-items: center; justify-content: space-between; min-height: 44px; }
 .heading h1 { margin: 0; }
 .site { color: var(--nc-text-muted); font-size: 13px; }
+.product-navigation { display: flex; gap: 4px; border-bottom: 1px solid var(--el-border-color-lighter); }
+.product-navigation button { min-height: 34px; padding: 0 12px; border: 0; border-bottom: 2px solid transparent; background: transparent; color: var(--nc-text-muted); cursor: pointer; }
+.product-navigation button[aria-selected='true'] { border-bottom-color: var(--el-color-primary); color: var(--el-color-primary); }
 .catalog-pagination, .catalog-search { display: flex; align-items: center; flex-wrap: wrap; gap: 8px; }
 .table-host { display: flex; flex: 1; min-height: 0; flex-direction: column; }
 .table-host :deep(.nc-data-table) { flex: 1; min-height: 0; }

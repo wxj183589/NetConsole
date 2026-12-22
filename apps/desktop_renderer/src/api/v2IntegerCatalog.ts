@@ -95,9 +95,10 @@ export interface IntegerQuickPingStart {
   site_id: IntegerWireId
   launch_id: string
   status: string
-  task_id?: string
-  session_id?: string
+  task_id?: IntegerWireId
+  session_id?: IntegerWireId
   facts?: number
+  completion_witness?: 'PERSISTED' | 'UNCONFIRMED' | 'NOT_REQUESTED'
 }
 
 export interface IntegerQuickPingFact {
@@ -112,12 +113,30 @@ export interface IntegerQuickPingHistory {
   schema_version: 1
   site_id: IntegerWireId
   launch_id: string
-  task_id: string
-  session_id: string
+  task_id: IntegerWireId
+  session_id: IntegerWireId
   prior_launch_id?: string
   has_more?: boolean
   next_cursor?: number | null
   facts: IntegerQuickPingFact[]
+}
+
+/** Decode the backend's compact numeric ID or canonical >2^53-1 decimal ID without precision loss. */
+export function integerQuickPingIdText(value: unknown): string | null {
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0 ? String(value) : null
+  if (typeof value !== 'string' || !/^[1-9][0-9]{15,18}$/.test(value)) return null
+  const id = BigInt(value)
+  return id > BigInt(Number.MAX_SAFE_INTEGER) && id <= 9223372036854775807n ? value : null
+}
+
+export function quickPingScopeMatches(
+  result: { site_id: IntegerWireId; launch_id: string }, siteId: string, launchId: string,
+): boolean {
+  return String(result.site_id) === siteId && result.launch_id === launchId
+}
+
+export function validIntegerId(value: string): boolean {
+  return /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n
 }
 
 export interface IntegerQuickPingHistoryOptions {

@@ -133,6 +133,11 @@ class _Win32:
             wintypes.HANDLE, wintypes.LPVOID, wintypes.DWORD, ctypes.POINTER(wintypes.DWORD), wintypes.LPVOID,
         ]
         self.read_file.restype = wintypes.BOOL
+        self.set_pointer = kernel.SetFilePointerEx
+        self.set_pointer.argtypes = [
+            wintypes.HANDLE, ctypes.c_longlong, ctypes.POINTER(ctypes.c_longlong), wintypes.DWORD,
+        ]
+        self.set_pointer.restype = wintypes.BOOL
         self.drive_type = kernel.GetDriveTypeW
         self.drive_type.argtypes = [wintypes.LPCWSTR]
         self.drive_type.restype = wintypes.UINT
@@ -202,6 +207,11 @@ class _Win32:
         if not 0 <= opened.end_of_file <= limit or opened.link_count != 1 or opened.delete_pending:
             raise ValueError("Windows TEST crash evidence exceeds its read limit or lost its identity")
         return opened.end_of_file
+
+    def rewind(self, handle: int) -> None:
+        """Seek to byte zero on the same checked handle before a readback."""
+        if not self.set_pointer(handle, 0, None, 0):  # FILE_BEGIN
+            raise ctypes.WinError(ctypes.get_last_error())
 
     def read_snapshot(self, handle: int, length: int) -> bytes:
         data = bytearray()
