@@ -1,0 +1,203 @@
+"""Isolated V2 switch-port adapter and persistence contract tests."""
+
+from contextlib import closing
+from threading import Event
+import json
+import sqlite3
+
+import pytest
+
+from netconsole.application.rail_transit import v2_persistent_switch_ports as ports
+from netconsole.core.runtime_mode import RuntimeMode
+from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+from netconsole.core.v2_integer_identity import SourceDeviceKey
+from netconsole.repositories import v2_integer_foundation as foundation
+from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.repositories.v2_persistent_switch_ports import (
+    _SWITCH_PORT_CURRENT_DDL, _SWITCH_PORT_FACTS_DDL, publish_switch_port_snapshot,
+    read_switch_port_current, read_switch_port_facts,
+)
+
+
+_INTERFACE = """GigabitEthernet1/0/1 current state: UP
+Line protocol current state: UP
+Description: uplink-to-trackside
+Speed : 1000Mbps
+Duplex: full-duplex
+GigabitEthernet1/0/2 current state: DOWN
+Line protocol current state: DOWN
+"""
+_LLDP = "GigabitEthernet1/0/1 0011.2233.4455 GigabitEthernet1/0/2 NEIGHBOR\n"
+_OPTICAL = """GigabitEthernet1/0/1 transceiver diagnostic information
+Current diagnostic parameters
+25 3.30 5.00 -2.10 -1.80
+"""
+
+
+@pytest.fixture
+def switch_site(tmp_path, monkeypatch):
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    root = tmp_path / "_runs" / "switch-ports" / "isolated"
+    root.mkdir(parents=True)
+    site = foundation.initialize_integer_site(root, 18)
+    switch = site.register_device("Synthetic switch", kind="switch")
+    address = site.register_management_address(switch, "PRIMARY", "192.0.2.18")
+    source = site.register_source("switch port source")
+    generation = site.enroll_source_generation(source)
+    site.bind_source_device(SourceDeviceKey(source, generation, 180), switch)
+    for domain, ddl in (("dynamic", _SWITCH_PORT_CURRENT_DDL), ("history", _SWITCH_PORT_FACTS_DDL)):
+        with closing(sqlite3.connect(site.directory / f"{domain}.sqlite3")) as db:
+            db.executescript(ddl)
+            db.commit()
+    return _ReadOnlySite(site.directory, site.site_id, Event()), switch, address, source, generation
+
+
+class Session:
+    host = "192.0.2.18"
+
+    def __init__(self, outputs):
+        self.outputs = outputs
+        self.calls = []
+
+    def send_command_timing(self, command, **options):
+        self.calls.append((command, options))
+        return self.outputs[command]
+
+
+def _target(switch_site):
+    site, device_id, address_id, source_id, generation_id = switch_site
+    return ports.IntegerSwitchPortCapture(
+        site.site_id, source_id, generation_id, device_id, address_id, "192.0.2.18",
+    )
+
+
+def _sample():
+    return ResourceSample(disk_free_bytes=1 << 40)
+
+
+def test_h3c_capture_builds_bounded_raw_and_merges_port_facts(switch_site, monkeypatch):
+    monkeypatch.setattr(ports, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    target = _target(switch_site)
+    session = Session({
+        "display interface brief": _INTERFACE,
+        "display lldp neighbor-information list": _LLDP,
+        "display transceiver diagnosis interface": _OPTICAL,
+    })
+    capture = ports.capture_h3c_switch_ports(
+        target, session=session, budget=ResourceBudget(), sample=_sample, stop=Event(),
+    )
+    assert [command for command, _ in session.calls] == list(ports._COMMANDS)
+    assert capture.raw_sha256 == ports.sha256(capture.raw_payload).hexdigest()
+    assert len(capture.raw_payload) <= ports._RAW_LIMIT
+    assert [row["interface_name"] for row in capture.ports] == ["GigabitEthernet1/0/1", "GigabitEthernet1/0/2"]
+    assert capture.ports[0]["neighbor_mac"] == "0011.2233.4455"
+    assert capture.ports[0]["rx_power"] == "-2.10"
+    envelope = json.loads(capture.raw_payload)
+    assert envelope["kind"] == "switch-port-inventory"
+    assert envelope["scope"]["device_id"] == target.device_id
+
+
+def test_publish_current_and_immutable_facts_replace_deleted_ports_and_survive_reopen(switch_site):
+    site, device_id, address_id, source_id, generation_id = switch_site
+    rows = ({"interface_name": "GigabitEthernet1/0/1", "link_status": "UP"},
+            {"interface_name": "GigabitEthernet1/0/2", "link_status": "DOWN"})
+    assert publish_switch_port_snapshot(
+        site, task_id=1, session_id=2, device_id=device_id, address_id=address_id,
+        source_id=source_id, generation_id=generation_id, observed_at_ns=100,
+        evidence="a" * 64, ports=rows,
+    ) == 2
+    assert publish_switch_port_snapshot(
+        site, task_id=1, session_id=2, device_id=device_id, address_id=address_id,
+        source_id=source_id, generation_id=generation_id, observed_at_ns=100,
+        evidence="a" * 64, ports=rows,
+    ) == 2
+    assert publish_switch_port_snapshot(
+        site, task_id=3, session_id=4, device_id=device_id, address_id=address_id,
+        source_id=source_id, generation_id=generation_id, observed_at_ns=101,
+        evidence="b" * 64, ports=({"interface_name": "GigabitEthernet1/0/1", "link_status": "UP"},),
+    ) == 1
+    current = read_switch_port_current(site, device_id=device_id, address_id=address_id)
+    assert current["status"] == "observed" and len(current["items"]) == 1
+    assert read_switch_port_facts(site, task_id=1)["items"][1]["interface_name"] == "GigabitEthernet1/0/2"
+    assert read_switch_port_facts(site, task_id=3)["observed_at_ns"] == "101"
+    with pytest.raises(ValueError, match="stale"):
+        publish_switch_port_snapshot(
+            site, task_id=5, session_id=6, device_id=device_id, address_id=address_id,
+            source_id=source_id, generation_id=generation_id, observed_at_ns=100,
+            evidence="c" * 64, ports=rows,
+        )
+    with pytest.raises(ValueError, match="immutable fact"):
+        publish_switch_port_snapshot(
+            site, task_id=1, session_id=2, device_id=device_id, address_id=address_id,
+            source_id=source_id, generation_id=generation_id, observed_at_ns=102,
+            evidence="e" * 64, ports=rows,
+        )
+    assert read_switch_port_current(site, device_id=device_id, address_id=address_id)["observed_at_ns"] == "101"
+
+
+def test_repository_rejects_cross_scope_and_missing_preprovisioned_schema(switch_site):
+    site, device_id, address_id, source_id, generation_id = switch_site
+    with pytest.raises(LookupError, match="not enrolled"):
+        read_switch_port_current(site, device_id=device_id + 1, address_id=address_id)
+    with closing(sqlite3.connect(site.directory / "dynamic.sqlite3")) as db:
+        db.execute("DROP TABLE switch_port_current")
+        db.commit()
+    with pytest.raises(ValueError, match="pre-provisioned"):
+        read_switch_port_current(site, device_id=device_id, address_id=address_id)
+
+
+def test_capture_rejects_wrong_host_and_cli_error(switch_site, monkeypatch):
+    monkeypatch.setattr(ports, "runtime_mode", lambda: RuntimeMode.DESKTOP)
+    target = _target(switch_site)
+    outputs = {
+        "display interface brief": _INTERFACE,
+        "display lldp neighbor-information list": _LLDP,
+        "display transceiver diagnosis interface": _OPTICAL,
+    }
+    wrong = Session(outputs)
+    wrong.host = "192.0.2.99"
+    with pytest.raises(PermissionError):
+        ports.capture_h3c_switch_ports(target, session=wrong, budget=ResourceBudget(), sample=_sample, stop=Event())
+    failed = Session(outputs | {"display interface brief": "% Error: invalid input"})
+    with pytest.raises(ValueError, match="command failed"):
+        ports.capture_h3c_switch_ports(target, session=failed, budget=ResourceBudget(), sample=_sample, stop=Event())
+
+
+def test_backend_route_reads_exact_integer_scope_and_requires_desktop_session(switch_site):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+
+    from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
+    from netconsole.backend.v2_persistent_switch_ports import install_persistent_switch_ports_route
+
+    site, device_id, address_id, source_id, generation_id = switch_site
+    publish_switch_port_snapshot(
+        site, task_id=21, session_id=22, device_id=device_id, address_id=address_id,
+        source_id=source_id, generation_id=generation_id, observed_at_ns=300,
+        evidence="d" * 64, ports=({"interface_name": "GigabitEthernet1/0/1", "link_status": "UP"},),
+    )
+    token, launch_id = "e" * 32, "f" * 32
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token=token)
+    install_persistent_switch_ports_route(app, site, launch_id)
+    params = {
+        "site_id": str(site.site_id), "requested_launch_id": launch_id,
+        "device_id": str(device_id), "address_id": str(address_id),
+    }
+    with TestClient(app) as client:
+        assert client.get("/api/v2/integer/catalog/switch-port-inventory", params=params).status_code == 401
+        response = client.get(
+            "/api/v2/integer/catalog/switch-port-inventory", params=params,
+            headers={DESKTOP_SESSION_HEADER: token},
+        )
+        assert response.status_code == 200
+        assert response.headers["Cache-Control"] == "no-store"
+        assert response.json()["items"][0]["interface_name"] == "GigabitEthernet1/0/1"
+        assert client.get(
+            "/api/v2/integer/catalog/switch-port-inventory", params=params | {"extra": "1"},
+            headers={DESKTOP_SESSION_HEADER: token},
+        ).status_code == 400
+        assert client.get(
+            "/api/v2/integer/catalog/switch-port-inventory", params=params | {"requested_launch_id": "0"},
+            headers={DESKTOP_SESSION_HEADER: token},
+        ).status_code == 409
