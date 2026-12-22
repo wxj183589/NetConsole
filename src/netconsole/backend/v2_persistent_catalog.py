@@ -9,6 +9,7 @@ from threading import Event, Lock
 from fastapi import FastAPI, HTTPException, Query, Response
 
 from netconsole.backend.desktop_session import DesktopSessionMiddleware
+from netconsole.backend.v2_persistent_quick_ping_history import TrustedQuickPingHistoryReader
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
 from netconsole.repositories.v2_persistent_catalog import (
@@ -70,6 +71,7 @@ def open_v2_persistent_catalog(
     enrollment: TrustedV2CatalogEnrollment, *, session_token: str, launch_id: str,
     quick_ping_application_factory=None, syslog_application_factory=None,
     live_static_enrollment: TrustedLiveStaticCatalogEnrollment | None = None,
+    quick_ping_history: TrustedQuickPingHistoryReader | None = None,
 ) -> Iterator[FastAPI]:
     """The authenticated backend capability, scoped to the parent-owned lease.
 
@@ -83,6 +85,11 @@ def open_v2_persistent_catalog(
         or not isinstance(launch_id, str) or re.fullmatch("[0-9a-f]{32}", launch_id) is None
     ):
         raise ValueError("invalid persistent V2 parent session")
+    if quick_ping_history is not None and (
+        type(quick_ping_history) is not TrustedQuickPingHistoryReader
+        or not quick_ping_history.matches(enrollment, launch_id)
+    ):
+        raise ValueError("Quick Ping History approval does not match the Catalog launch")
     if live_static_enrollment is None:
         lease = open_pinned_catalog_scope(enrollment)
     else:
@@ -284,6 +291,35 @@ def open_v2_persistent_catalog(
                     raise error from None
             response.headers.update(_NO_STORE)
             return {**binding, "status": "completed", "facts": facts}
+
+        @app.get("/api/v2/integer/quick-ping/history")
+        def quick_ping_history_read(
+            response: Response, site_id: str, launch_id: str, task_id: str, session_id: str,
+        ) -> dict:
+            scope(site_id, response)
+            if launch_id != binding["launch_id"]:
+                raise HTTPException(409, "persistent V2 launch scope changed", headers=_NO_STORE)
+            if quick_ping_history is None:
+                raise HTTPException(403, "operator Quick Ping History approval required", headers=_NO_STORE)
+            admitted = quick_ping_history.approval.start.approved_admission
+            if (_optional_id(task_id), _optional_id(session_id)) != (admitted.task_id, admitted.session_id):
+                raise HTTPException(409, "Quick Ping History task scope changed", headers=_NO_STORE)
+            if not site.active():
+                raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+            try:
+                probes = quick_ping_history.read()
+            except PermissionError:
+                raise HTTPException(403, "operator Quick Ping History approval required", headers=_NO_STORE) from None
+            except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
+                raise HTTPException(503, "Quick Ping History unavailable", headers=_NO_STORE) from None
+            return {
+                **binding, "task_id": encode_id(admitted.task_id), "session_id": encode_id(admitted.session_id),
+                "facts": [
+                    {"probe_sequence": p.probe_sequence, "received_at": p.received_at,
+                     "outcome": p.outcome, "rtt_ms": p.rtt_ms}
+                    for p in probes
+                ],
+            }
 
         @app.get("/api/v2/integer/static-snapshot")
         def static_snapshot(response: Response, site_id: str) -> Response:

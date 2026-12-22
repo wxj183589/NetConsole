@@ -39,3 +39,15 @@ Receipt issuance, native slot provisioning, actual Windows product packages,
 and acceptance on a real field device are separate work and are not implied
 by this source path. A Syslog receipt remains a separate owner-approved set of
 operator settings and requires its own first-party durable owner.
+
+## Completed Quick Ping readback
+
+The authenticated product GET `/api/v2/integer/quick-ping/history` accepts
+`site_id`, `launch_id`, `task_id`, and `session_id` for the exact task already
+approved by the Host. The request cannot provide a database path, another
+target, or a new grant. The reader rechecks the grant, uses the existing
+read-only pinned Tasks/History reader, and refuses incomplete tasks rather
+than treating them as empty history. The response returns probe sequence,
+receive time, outcome, and nullable RTT, not internal receipt hashes.
+This does not start or retry a collector, reverify Raw, or authorize opening
+a previous launch's History after a restart.

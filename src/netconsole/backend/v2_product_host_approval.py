@@ -6,6 +6,7 @@ from netconsole.application.rail_transit.v2_integer_syslog_desktop import (
     IntegerSyslogDesktopRuntime, TrustedIntegerSyslogDesktopApproval,
 )
 from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingDesktopApplication
+from netconsole.backend.v2_persistent_quick_ping_history import TrustedQuickPingHistoryReader
 from netconsole.backend.v2_product_quick_ping_approval import read_product_quick_ping_approval
 from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatalogEnrollment
 from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt, ApprovedCatalogSelection, _hex
@@ -73,16 +74,20 @@ class ProductCollectorApprovalProvider:
             # writable operation and leaves the existing Catalog lease intact.
             return syslog, None
 
-        def quick_ping_factory() -> IntegerQuickPingDesktopApplication:
+        def revalidate_quick_ping():
             try:
                 current = read_product_quick_ping_approval(selection, receipt, launch_id)
                 if current != (approved, live_catalog):
                     raise PermissionError("product Quick Ping grant changed")
             except (OSError, ValueError, TypeError, RuntimeError):
                 raise PermissionError("product Quick Ping grant no longer valid") from None
-            return IntegerQuickPingDesktopApplication(approved)
+            return approved
+
+        def quick_ping_factory() -> IntegerQuickPingDesktopApplication:
+            return IntegerQuickPingDesktopApplication(revalidate_quick_ping())
 
         return CatalogHostApproval(
             quick_ping_application_factory=quick_ping_factory,
             syslog_application_factory=syslog.syslog_application_factory if syslog else None,
+            quick_ping_history=TrustedQuickPingHistoryReader(approved, revalidate_quick_ping),
         ), live_catalog
