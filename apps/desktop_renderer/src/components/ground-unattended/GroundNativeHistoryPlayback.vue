@@ -14,8 +14,13 @@ type Scope = { siteId: string; launchId: string }
 const scope = ref<Scope>()
 const devices = ref<IntegerCatalogDevice[]>([])
 const deviceNext = ref<IntegerWireId | null>(null)
+const deviceSearch = ref('')
+const activeDeviceSearch = ref('')
+const devicePage = ref(0)
+const deviceCursors = ref<(IntegerWireId | undefined)[]>([undefined])
 const deviceId = ref('')
 const addresses = ref<IntegerCatalogDeviceDetail['addresses']['items']>([])
+const addressNext = ref<IntegerWireId | null>(null)
 const addressId = ref('')
 const kind = ref<HistoryKind>('QUICK_PING')
 const range = ref<Date[]>([])
@@ -71,22 +76,24 @@ function clearHistory() {
 }
 function reset() {
   catalogRequest?.abort(); catalogRequest = undefined; scope.value = undefined; stoppedCopy.value = false; devices.value = []; deviceNext.value = null
-  deviceId.value = ''; addressId.value = ''; addresses.value = []; catalogLoading.value = false; clearHistory()
+  deviceSearch.value = ''; activeDeviceSearch.value = ''; devicePage.value = 0; deviceCursors.value = [undefined]
+  deviceId.value = ''; addressId.value = ''; addresses.value = []; addressNext.value = null; catalogLoading.value = false; clearHistory()
 }
 function scopeMatches(value: { site_id: IntegerWireId; launch_id: string }, expected: Scope) {
   return integerQuickPingIdText(value.site_id) === expected.siteId && value.launch_id === expected.launchId
 }
-async function loadDevices(expected: Scope, after?: IntegerWireId) {
+async function loadDevices(expected: Scope, after?: IntegerWireId, index = 0) {
   catalogRequest?.abort(); const controller = catalogRequest = new AbortController()
-  catalogLoading.value = true; error.value = ''
+  catalogLoading.value = true; error.value = ''; devices.value = []; deviceNext.value = null
   try {
-    const result = await listIntegerCatalogDevices(expected.siteId, { afterId: after, limit: 100, signal: controller.signal })
+    const result = await listIntegerCatalogDevices(expected.siteId, { afterId: after, limit: 100, signal: controller.signal, ...(activeDeviceSearch.value ? { search: { field: 'name', value: activeDeviceSearch.value } as const } : {}) })
     if (catalogRequest !== controller || !current(expected, controller)) return
     if (!scopeMatches(result, expected) || !Array.isArray(result.items) || result.items.length > 100
-      || result.items.some(item => !integerQuickPingIdText(item.device_id) || typeof item.name !== 'string')
-      || result.has_more && (!integerQuickPingIdText(result.next_cursor) || result.next_cursor === after)
+      || typeof result.has_more !== 'boolean' || result.items.some(item => !integerQuickPingIdText(item.device_id) || typeof item.name !== 'string')
+      || result.has_more && (result.items.length !== 100 || integerQuickPingIdText(result.next_cursor) !== integerQuickPingIdText(result.items.at(-1)?.device_id) || result.next_cursor === after)
       || !result.has_more && result.next_cursor !== null) throw new Error('目录范围无效')
-    devices.value = result.items; deviceNext.value = result.next_cursor
+    devices.value = result.items; deviceNext.value = result.next_cursor; devicePage.value = index
+    deviceCursors.value[index] = after; deviceCursors.value.splice(index + 1)
   } catch { if (catalogRequest === controller && current(expected, controller)) error.value = '设备目录读取失败。' }
   finally { if (catalogRequest === controller) catalogLoading.value = false }
 }
@@ -105,21 +112,31 @@ async function refresh() {
   } catch { if (catalogRequest === controller && current(binding, controller)) error.value = '当前局点历史目录尚不可用。' }
   finally { if (catalogRequest === controller) catalogLoading.value = false }
 }
-async function nextDevicePage() {
+async function searchDevices() {
   const binding = scope.value
-  if (!binding || deviceNext.value === null) return
-  deviceId.value = ''; await loadDevices(binding, deviceNext.value)
+  if (!binding) return
+  deviceId.value = ''; activeDeviceSearch.value = deviceSearch.value.trim(); deviceCursors.value = [undefined]; devicePage.value = 0
+  if (activeDeviceSearch.value.length > 100) { error.value = '设备名称查询过长。'; return }
+  await loadDevices(binding)
 }
-async function loadDevice(value: string) {
-  catalogRequest?.abort(); addresses.value = []; addressId.value = ''; clearHistory()
+async function browseDevices(index: number, after?: IntegerWireId) {
+  const binding = scope.value
+  if (!binding) return
+  deviceId.value = ''; await loadDevices(binding, after, index)
+}
+async function loadDevice(value: string, after?: IntegerWireId) {
+  catalogRequest?.abort(); if (after === undefined) addresses.value = []; addressNext.value = null; addressId.value = ''; clearHistory()
   const binding = scope.value
   if (!binding || !devices.value.some(item => String(item.device_id) === value)) return
   const controller = catalogRequest = new AbortController(); catalogLoading.value = true
   try {
-    const detail = await getIntegerCatalogDevice(binding.siteId, value, { signal: controller.signal })
+    const detail = await getIntegerCatalogDevice(binding.siteId, value, { signal: controller.signal, afterAddressId: after })
     if (catalogRequest !== controller || !current(binding, controller) || deviceId.value !== value) return
-    if (!scopeMatches(detail, binding) || integerQuickPingIdText(detail.device.device_id) !== value || !Array.isArray(detail.addresses.items)) throw new Error('设备范围不匹配')
-    addresses.value = detail.addresses.items.filter(item => integerQuickPingIdText(item.address_id) !== null && (item.role === 'PRIMARY' || item.role === 'BACKUP') && typeof item.address === 'string' && item.address.length > 0)
+    if (!scopeMatches(detail, binding) || integerQuickPingIdText(detail.device.device_id) !== value || !Array.isArray(detail.addresses.items) || detail.addresses.items.length > 100
+      || typeof detail.addresses.has_more !== 'boolean' || detail.addresses.has_more && (detail.addresses.items.length !== 100 || integerQuickPingIdText(detail.addresses.next_cursor) !== integerQuickPingIdText(detail.addresses.items.at(-1)?.address_id) || detail.addresses.next_cursor === after)
+      || !detail.addresses.has_more && detail.addresses.next_cursor !== null) throw new Error('设备范围不匹配')
+    const valid = detail.addresses.items.filter(item => integerQuickPingIdText(item.address_id) !== null && (item.role === 'PRIMARY' || item.role === 'BACKUP') && typeof item.address === 'string' && item.address.length > 0)
+    addresses.value = after === undefined ? valid : [...addresses.value, ...valid]; addressNext.value = detail.addresses.next_cursor
   } catch { if (catalogRequest === controller && current(binding, controller)) error.value = '设备管理地址读取失败。' }
   finally { if (catalogRequest === controller) catalogLoading.value = false }
 }
@@ -206,13 +223,17 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
     <div class="playback-toolbar">
       <span>{{ siteName }}</span>
       <el-select v-model="kind" aria-label="采集来源"><el-option label="快速 Ping" value="QUICK_PING" /><el-option label="Heartbeat" value="HEARTBEAT" /></el-select>
+      <el-input v-model="deviceSearch" maxlength="100" clearable placeholder="设备名称" aria-label="搜索设备" @keyup.enter="searchDevices" @clear="searchDevices" />
+      <el-button :disabled="catalogLoading || !scope" @click="searchDevices">搜索设备</el-button>
       <el-select v-model="deviceId" filterable :disabled="catalogLoading || !scope" placeholder="选择设备" aria-label="设备"><el-option v-for="device in devices" :key="String(device.device_id)" :value="String(device.device_id)" :label="device.name + (device.retired ? '（已退役）' : '')" /></el-select>
-      <el-button v-if="deviceNext !== null" :disabled="catalogLoading" @click="nextDevicePage">更多设备</el-button>
+      <el-button v-if="devicePage > 0" :disabled="catalogLoading" @click="browseDevices(devicePage - 1, deviceCursors[devicePage - 1])">上一批设备</el-button>
+      <el-button v-if="deviceNext !== null" :disabled="catalogLoading" @click="browseDevices(devicePage + 1, deviceNext ?? undefined)">更多设备</el-button>
       <el-select v-model="addressId" :disabled="!addresses.length || catalogLoading" placeholder="选择管理地址" aria-label="管理地址"><el-option v-for="address in addresses" :key="String(address.address_id)" :value="String(address.address_id)" :label="`${addressLabel(address.role)} · ${address.address}`" /></el-select>
+      <el-button v-if="addressNext !== null" :disabled="catalogLoading" @click="loadDevice(deviceId, addressNext ?? undefined)">更多管理地址</el-button>
       <el-date-picker v-model="range" type="datetimerange" start-placeholder="开始时间" end-placeholder="结束时间" />
       <el-button type="primary" :disabled="!selection || catalogLoading" :loading="loading" @click="query">查询回放</el-button>
     </div>
-    <p class="playback-boundary">历史回放只读已落盘数据；列表以北京时间显示，时间范围最长 31 天，结束时间不含在查询内。索引仅列出已提交事实，不枚举仅原始输出或缺失记录，不能据此推断丢包、在线状态或历史 IP。</p>
+    <p class="playback-boundary">历史回放只读已落盘数据；时间选择器按本机时区，列表以北京时间显示，时间范围最长 31 天，结束时间不含在查询内。索引仅列出已提交事实，不枚举仅原始输出或缺失记录，不能据此推断丢包、在线状态或历史 IP。</p>
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
     <section v-if="page" aria-label="历史时间轴" class="playback-results">
       <p class="playback-boundary">{{ selectedDevice?.name }} · 当前目录 {{ selectedAddress?.address }}；历史身份以持久记录为准。</p>
@@ -234,5 +255,5 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
 </template>
 
 <style scoped>
-.playback-workspace{display:flex;flex-direction:column;gap:14px;min-width:0}.playback-heading{display:flex;justify-content:space-between;align-items:center}.playback-heading h2{margin:0;font-size:16px}.playback-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px}.playback-toolbar :deep(.el-select){width:210px}.playback-boundary{margin:0;color:var(--el-text-color-secondary);font-size:13px}.track,.playback-results{border:1px solid var(--el-border-color-light);border-radius:8px;padding:12px;min-width:0}.track h3{margin:0 0 10px;font-size:14px}.timeline-controls{display:flex;align-items:center;gap:10px;margin-top:12px}
+.playback-workspace{display:flex;flex-direction:column;gap:14px;min-width:0}.playback-heading{display:flex;justify-content:space-between;align-items:center}.playback-heading h2{margin:0;font-size:16px}.playback-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px}.playback-toolbar :deep(.el-select){width:210px}.playback-toolbar :deep(.el-input){max-width:210px}.playback-boundary{margin:0;color:var(--el-text-color-secondary);font-size:13px}.track,.playback-results{border:1px solid var(--el-border-color-light);border-radius:8px;padding:12px;min-width:0}.track h3{margin:0 0 10px;font-size:14px}.timeline-controls{display:flex;align-items:center;gap:10px;margin-top:12px}
 </style>

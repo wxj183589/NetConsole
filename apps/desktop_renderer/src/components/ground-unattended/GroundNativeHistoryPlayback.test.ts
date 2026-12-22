@@ -23,10 +23,11 @@ const device = { device_id: 17, name: '站控设备', kind: 'switch', org_id: nu
 const row = { session_id: 8, run_id: null, sequence: 0, task_id: 6, capture_launch_id: 'b'.repeat(32), source_id: 4, generation_id: 5,
   device_id: 17, address_id: 13, role: 'BACKUP', received_at: '2026-12-21T08:00:00.123+08:00', received_utc: '2026-12-21T00:00:00.123Z' }
 const select = defineComponent({ name: 'ElSelect', props: ['modelValue'], emits: ['update:modelValue'], setup(_, { slots }) { return () => h('div', slots.default?.()) } })
+const input = defineComponent({ name: 'ElInput', props: ['modelValue'], emits: ['update:modelValue'], setup() { return () => h('div') } })
 const picker = defineComponent({ name: 'ElDatePicker', props: ['modelValue'], emits: ['update:modelValue'], setup() { return () => h('div') } })
 const button = defineComponent({ props: { disabled: Boolean }, emits: ['click'], setup(props, { emit, slots }) { return () => h('button', { disabled: props.disabled, onClick: () => emit('click') }, slots.default?.()) } })
 function open() {
-  return mount(GroundNativeHistoryPlayback, { global: { stubs: { ElSelect: select, ElOption: true, ElDatePicker: picker, ElButton: button, ElAlert: true, ElTable: true, ElTableColumn: true } } })
+  return mount(GroundNativeHistoryPlayback, { global: { stubs: { ElSelect: select, ElOption: true, ElDatePicker: picker, ElInput: input, ElButton: button, ElAlert: true, ElTable: true, ElTableColumn: true } } })
 }
 beforeEach(() => {
   activeSiteContext.value = { siteId: binding.siteId, displayName: '站点', revision: binding.launchId }
@@ -35,7 +36,7 @@ beforeEach(() => {
   mocks.runtime.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: binding })
   mocks.ready.mockResolvedValue({ ...wire, status: 'ready', profile: 'persistent-readonly', model: 'netconsole-v2-integer', schema_version: 1 })
   mocks.devices.mockResolvedValue({ ...wire, items: [device], has_more: false, next_cursor: null })
-  mocks.detail.mockResolvedValue({ ...wire, device, addresses: { items: [{ address_id: 13, address: '10.0.0.3', role: 'BACKUP' }] } })
+  mocks.detail.mockResolvedValue({ ...wire, device, addresses: { items: [{ address_id: 13, address: '10.0.0.3', role: 'BACKUP' }], has_more: false, next_cursor: null } })
   mocks.index.mockResolvedValue({ items: [row], has_more: true, next_cursor: { received_utc: row.received_utc, collection_id: 8, sequence: 0 } })
   mocks.facts.mockResolvedValue({ ...wire, model: 'netconsole-v2-integer', schema_version: 1, task_id: 6, session_id: 8, prior_launch_id: row.capture_launch_id, has_more: false, next_cursor: null,
     evidence: 'MANIFEST_BOUND_COMMITTED_FACTS', target: { device_id: 17, address_id: 13, role: 'BACKUP', approved_address: null },
@@ -58,5 +59,13 @@ it('uses visible device, role and date selection, keyset page and selected fact 
   siteContextState.value = 'switching'; await flushPromises()
   expect(wrapper.text()).not.toContain('第 2 页')
   expect(wrapper.text()).not.toContain('未重新验证源站 Raw')
+  wrapper.unmount()
+})
+
+it('searches formal device catalog by name rather than loading the entire station', async () => {
+  const wrapper = open(); await flushPromises()
+  wrapper.findComponent({ name: 'ElInput' }).vm.$emit('update:modelValue', '站控'); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '搜索设备')!.trigger('click'); await flushPromises()
+  expect(mocks.devices).toHaveBeenLastCalledWith('19', expect.objectContaining({ limit: 100, search: { field: 'name', value: '站控' } }))
   wrapper.unmount()
 })
