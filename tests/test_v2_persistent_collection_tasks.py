@@ -65,6 +65,32 @@ def test_collection_session_cannot_be_reused(collection_site):
         admit_collection_task(view, **kwargs)
 
 
+def test_terminal_commit_is_atomic_when_tasks_database_is_locked(collection_site):
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    admission = admit_collection_task(
+        view, operation="SWITCH_LLDP", session_id=9002, source_id=2, generation_id=3,
+        device_id=4, address_id=5, role="PRIMARY", admitted_at_ns=20,
+    )
+    transition_collection_task(view, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
+    transition_collection_task(view, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+
+    lock = sqlite3.connect(collection_site.directory / "tasks.sqlite3", isolation_level=None, timeout=0)
+    lock.execute("BEGIN IMMEDIATE")
+    try:
+        with pytest.raises(sqlite3.OperationalError, match="locked"):
+            finish_collection_task(
+                view, admission, outcome="FAILED", error_code="synthetic-lock", observed_at_ns=21,
+            )
+    finally:
+        lock.execute("ROLLBACK")
+        lock.close()
+
+    assert read_collection_history(view, operation="SWITCH_LLDP", device_id=4, address_id=5) == ()
+    with closing(sqlite3.connect(collection_site.directory / "tasks.sqlite3")) as db:
+        assert db.execute("SELECT outcome,completed_at_ns FROM collection_admissions WHERE task_id=?", (admission.task_id,)).fetchone() == (None, None)
+        assert db.execute("SELECT state FROM tasks WHERE task_id=?", (admission.task_id,)).fetchone() == ("RUNNING",)
+
+
 def test_site_level_syslog_admission_keeps_device_scope_empty_and_replays_raw(collection_site):
     view = _ReadOnlySite(collection_site.directory, 1, Event())
     admission = admit_collection_task(

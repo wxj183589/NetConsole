@@ -14,7 +14,6 @@ from time import time_ns
 
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_foundation import (
-    _COLLECTION_ADMISSION_DDL, _COLLECTION_HISTORY_INDEX_DDL, _COLLECTION_HISTORY_LOOKUP_DDL,
     _SCHEMA_VERSION, _verify_collection_schema,
 )
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_live_journals
@@ -132,29 +131,50 @@ def _tasks_transaction(site: _ReadOnlySite) -> Iterator[sqlite3.Connection]:
 
 
 @contextmanager
-def _history_transaction(site: _ReadOnlySite) -> Iterator[sqlite3.Connection]:
+def _tasks_history_transaction(site: _ReadOnlySite) -> Iterator[sqlite3.Connection]:
+    """Commit the shared Tasks/History terminal state as one SQLite unit."""
     if not site.active():
-        raise ValueError("persistent collection History lease is not active")
-    path = site.directory / "history.sqlite3"
-    _no_live_journals(path)
-    with closing(sqlite3.connect(path.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
+        raise ValueError("persistent collection Tasks lease is not active")
+    tasks_path = site.directory / "tasks.sqlite3"
+    history_path = site.directory / "history.sqlite3"
+    _no_live_journals(tasks_path)
+    _no_live_journals(history_path)
+    with closing(sqlite3.connect(tasks_path.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
         db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA foreign_keys=ON")
         db.execute("PRAGMA synchronous=FULL")
         if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
-            raise ValueError("persistent collection History requires DELETE rollback journal mode")
+            raise ValueError("persistent collection Tasks requires DELETE rollback journal mode")
         if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
-            (site.site_id, "history", _SCHEMA_VERSION),
+            (site.site_id, "tasks", _SCHEMA_VERSION),
         ]:
-            raise ValueError("persistent collection History identity mismatch")
-        db.execute("BEGIN IMMEDIATE")
+            raise ValueError("persistent collection Tasks identity mismatch")
+        with closing(sqlite3.connect(history_path.as_uri() + "?mode=rw", uri=True)) as history:
+            history.execute("PRAGMA query_only=ON")
+            if history.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+                raise ValueError("persistent collection History requires DELETE rollback journal mode")
+            if history.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
+                (site.site_id, "history", _SCHEMA_VERSION),
+            ]:
+                raise ValueError("persistent collection History identity mismatch")
+            _verify_collection_schema(history, "history")
+        db.execute("ATTACH DATABASE ? AS history_db", (history_path.as_uri() + "?mode=rw",))
         try:
-            _verify_collection_schema(db, "history")
-            yield db
-            db.execute("COMMIT")
-        except BaseException:
-            if db.in_transaction:
-                db.execute("ROLLBACK")
-            raise
+            if db.execute("SELECT site_id,domain,version FROM history_db.site_meta LIMIT 2").fetchall() != [
+                (site.site_id, "history", _SCHEMA_VERSION),
+            ]:
+                raise ValueError("persistent collection History identity changed before commit")
+            db.execute("BEGIN IMMEDIATE")
+            try:
+                _verify_collection_schema(db, "tasks")
+                yield db
+                db.execute("COMMIT")
+            except BaseException:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+                raise
+        finally:
+            db.execute("DETACH DATABASE history_db")
 
 
 def admit_collection_task(
@@ -270,11 +290,11 @@ def finish_collection_task(
     completed = _positive(time_ns() if observed_at_ns is None else observed_at_ns, "observed_at_ns")
     state = {"OBSERVED": "COMPLETED", "RAW_ONLY": "RAW_ONLY", "FAILED": "FAILED",
              "CANCELLED": "CANCELLED", "DRAIN_UNCONFIRMED": "DRAIN_UNCONFIRMED"}[outcome]
-    with _history_transaction(site) as history:
-        existing = history.execute(
+    with _tasks_history_transaction(site) as db:
+        existing = db.execute(
             """SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,
                observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator
-               FROM collection_history_index WHERE task_id=?""", (admission.task_id,),
+               FROM history_db.collection_history_index WHERE task_id=?""", (admission.task_id,),
         ).fetchone()
         expected = (
             admission.task_id, admission.session_id, site.site_id, admission.operation,
@@ -283,22 +303,21 @@ def finish_collection_task(
             receipt_file_id, raw_locator,
         )
         if existing is None:
-            history.execute(
-                """INSERT INTO collection_history_index(
+            db.execute(
+                """INSERT INTO history_db.collection_history_index(
                     task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,
                     observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator
                 ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", expected,
             )
         elif existing[0:9] + existing[12:] == expected[0:9] + expected[12:] and existing[10] == "RAW_ONLY" and outcome == "OBSERVED":
-            history.execute(
-                "UPDATE collection_history_index SET observed_at_ns=?,outcome='OBSERVED',fact_count=? WHERE task_id=?",
+            db.execute(
+                "UPDATE history_db.collection_history_index SET observed_at_ns=?,outcome='OBSERVED',fact_count=? WHERE task_id=?",
                 (completed, fact_count, admission.task_id),
             )
         elif existing[0:9] + existing[10:] != expected[0:9] + expected[10:]:
             raise ValueError("collection History evidence differs from the existing committed row")
         else:
             completed = existing[9]
-    with _tasks_transaction(site) as db:
         if db.execute(
             """UPDATE collection_admissions SET completed_at_ns=?,outcome=?,fact_count=?,raw_receipt_sha256=?,
                raw_file_id=?,receipt_file_id=?,raw_locator=?,error_code=? WHERE task_id=?""",
