@@ -237,6 +237,8 @@ def test_product_syslog_history_cold_pages_only_one_separately_approved_segment(
         assert item["radio_event"]["state"] == "PARSED"
         assert item["radio_event"]["event_type"] == "MESH_LINKUP"
         assert item["radio_event"]["reported_rssi"] == 25
+        assert item["radio_event"]["reported_peer_radio_mode"] == 3
+        assert item["radio_event"]["reported_peer_quantity"] is None
         assert item["radio_event"]["peer_mac"] == "0200-0000-0001"
         second = client.get(_PATH, headers=_HEADERS, params={**params, "after_sequence": "1"}).json()
         assert not second["has_more"] and second["next_cursor"] is None and second["items"][0]["sequence"] == 2

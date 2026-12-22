@@ -32,6 +32,9 @@ const eventLabels: Record<string, string> = {
       </div>
       <code v-if="event.family && event.event_type" class="muted">{{ event.family }} / {{ event.event_type }}</code>
       <dl v-if="event.state === 'PARSED' || event.state === 'PARTIAL'" class="details">
+        <template v-if="event.interface_type">
+          <dt>接口类型</dt><dd>{{ event.interface_type === 'RADIO' ? '无线电接口' : event.interface_type }}</dd>
+        </template>
         <template v-if="event.interface_name">
           <dt>接口</dt><dd>{{ event.interface_name }}</dd>
         </template>
@@ -45,6 +48,21 @@ const eventLabels: Record<string, string> = {
         <template v-else-if="event.peer_mac">
           <dt>对端 MAC</dt><dd>{{ event.peer_mac }}</dd>
         </template>
+        <template v-if="event.previous_peer_radio_mac">
+          <dt>切出端 radio MAC（报告）</dt><dd>{{ event.previous_peer_radio_mac }}</dd>
+        </template>
+        <template v-if="event.peer_radio_mac">
+          <dt>切入端 radio MAC（报告）</dt><dd>{{ event.peer_radio_mac }}</dd>
+        </template>
+        <template v-if="event.reported_peer_quantity != null">
+          <dt>Peer 数量（日志报告）</dt><dd>{{ event.reported_peer_quantity }}</dd>
+        </template>
+        <template v-if="event.reported_link_quantity != null">
+          <dt>链路数量（日志报告）</dt><dd>{{ event.reported_link_quantity }}</dd>
+        </template>
+        <template v-if="event.reported_peer_radio_mode != null">
+          <dt>Peer radio mode（报告）</dt><dd>{{ event.reported_peer_radio_mode }}</dd>
+        </template>
         <template v-if="event.previous_reported_rssi != null">
           <dt>原链路 RSSI（报告值）</dt><dd>{{ event.previous_reported_rssi }}</dd>
         </template>
@@ -53,6 +71,9 @@ const eventLabels: Record<string, string> = {
         </template>
         <template v-if="event.reason_code">
           <dt>原因代码</dt><dd>{{ event.reason_code }}</dd>
+        </template>
+        <template v-if="event.reason_raw">
+          <dt>断开原因（原报告）</dt><dd>{{ event.reason_raw }}</dd>
         </template>
         <template v-if="event.switch_reason_code != null">
           <dt>切换原因代码</dt><dd>{{ event.switch_reason_code }}</dd>

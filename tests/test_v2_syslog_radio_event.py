@@ -20,11 +20,17 @@ def test_h3c_event_projection_preserves_original_link_evidence():
         "IFNET_PHY_UPDOWN", "MESH_LINKUP", "MESH_ACTIVELINK_SWITCH", "MESH_LINKDOWN", "MESH_ACTIVELINK_SWITCH",
     ]
     assert rows[0].physical_state == "UP" and rows[0].interface_name == "WLAN-Radio1/0/1"
+    assert rows[0].interface_type == "RADIO"
     assert rows[1].reported_rssi == 25 and rows[1].peer_mac == "0200-0000-0001"
+    assert rows[1].reported_peer_radio_mode == 3
     assert rows[2].old_active_link_missing is True and rows[2].previous_peer_mac is None
-    assert rows[3].reason_code == "WEAK_RSSI_LOCAL"
+    assert rows[2].previous_peer_radio_mac is None and rows[2].peer_radio_mac == "0200-0000-00a1"
+    assert (rows[2].reported_peer_quantity, rows[2].reported_link_quantity) == (13, 1)
+    assert rows[3].reason_code == "WEAK_RSSI_LOCAL" and rows[3].reason_raw == "Weak RSSI (local)"
     assert (rows[4].previous_reported_rssi, rows[4].reported_rssi) == (15, 56)
     assert rows[4].previous_peer_mac == "0200-0000-0001" and rows[4].peer_mac == "0200-0000-0002"
+    assert rows[4].previous_peer_radio_mac == "0200-0000-00a1" and rows[4].peer_radio_mac == "0200-0000-00b1"
+    assert (rows[4].reported_peer_quantity, rows[4].reported_link_quantity) == (13, 3)
 
 
 @pytest.mark.parametrize(("payload", "parsed", "state", "family"), [
@@ -44,3 +50,16 @@ def test_distinguishes_uninterpreted_unknown_partial_and_malformed(payload, pars
     assert (event.state, event.family) == (state, family)
     if state in {"RAW_ONLY", "UNSUPPORTED", "MALFORMED"}:
         assert event.peer_mac is None and event.reported_rssi is None
+
+
+def test_radio_report_quantities_keep_zero_and_reject_unbounded_wire_numbers():
+    payload = (b"WMESH/5/MESH_ACTIVELINK_SWITCH: Switch an active link from NA_0000-0000-0000(0) "
+               b"to 0200-0000-00a1_0200-0000-0001(15): peer quantity = 0, link quantity = 0, switch reason = 0.")
+    event = classify_verified_syslog_radio_event(payload, parsed=True)
+    assert event.reported_peer_quantity == event.reported_link_quantity == 0
+    assert event.switch_reason_code == 0
+    assert event.previous_peer_radio_mac is None
+    oversized = payload.replace(b"peer quantity = 0", b"peer quantity = 2147483648")
+    malformed = classify_verified_syslog_radio_event(oversized, parsed=True)
+    assert malformed.state == "MALFORMED"
+    assert malformed.reported_peer_quantity is None and malformed.peer_mac is None

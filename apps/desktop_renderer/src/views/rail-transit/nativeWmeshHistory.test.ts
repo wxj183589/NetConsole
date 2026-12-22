@@ -73,3 +73,18 @@ it('queries actual MR log text even without radio classification while preservin
   expect(selectNativeWmeshHistory(binding, scope, { ...selectionForLogs, keyword: '' }, page([row, parsed]))).toEqual([row, parsed])
   expect(() => selectNativeWmeshHistory(binding, scope, { ...selectionForLogs, keyword: 'x'.repeat(257) }, page([row]))).toThrow()
 })
+
+
+it('keeps MR interface state separate from WMESH events and retains exact radio evidence in CSV', () => {
+  const ifnet = { ...row, sequence: 2, radio_event: { ...row.radio_event!, family: 'IFNET' as const,
+    event_type: 'IFNET_PHY_UPDOWN', interface_type: 'RADIO', interface_name: 'WLAN-Radio1/0/1', physical_state: 'DOWN' } }
+  const other = { ...ifnet, sequence: 3, source_ip: '192.0.2.1', address_id: 22 }
+  const wrongFamily = { ...ifnet, sequence: 4, radio_event: { ...ifnet.radio_event, family: 'WMESH' as const } }
+  const chosen: NativeWmeshSelection = { ...selection, eventType: 'IFNET_PHY_UPDOWN' }
+  expect(selectNativeWmeshHistory(binding, scope, chosen, page([row, ifnet, other, wrongFamily]))).toEqual([ifnet])
+  const switchRow = { ...row, radio_event: { ...row.radio_event!, peer_radio_mac: '0200-0000-00b1',
+    previous_peer_radio_mac: '0200-0000-00a1', reported_peer_quantity: 13, reported_link_quantity: 0 } }
+  const csv = nativeWmeshEvidenceCsv([switchRow], selection, 'MR-A')
+  expect(csv).toContain('"0200-0000-00a1","0200-0000-00b1","13","0"')
+  expect(csv).toContain('链路数量（日志报告）')
+})

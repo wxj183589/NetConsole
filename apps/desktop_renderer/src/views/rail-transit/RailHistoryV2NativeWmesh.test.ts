@@ -54,7 +54,7 @@ it('uses the selected backup management address and reads an approved native Sys
     if (path.startsWith('/api/v2/integer/syslog/history/scope?')) return scope
     expect(path).toMatch(/\/api\/v2\/integer\/syslog\/history\?/)
     expect(new URL(path, 'http://localhost').searchParams.get('segment_id')).toBe('8')
-    return { ...scope, items: [fact, { ...fact, sequence: 2, address_id: 24, source_ip: '192.0.2.1' }, { ...fact, sequence: 3, radio_event: null, parse_state: 'UNSUPPORTED', message: 'MR reboot message' }, { ...fact, sequence: 4, radio_event: null, parse_state: 'UNSUPPORTED', received_ns: String(BigInt(receiveTime) + 987654321n), message: 'MR reboot complete' }], has_more: false, next_cursor: null }
+    return { ...scope, items: [fact, { ...fact, sequence: 2, address_id: 24, source_ip: '192.0.2.1' }, { ...fact, sequence: 3, radio_event: null, parse_state: 'UNSUPPORTED', message: 'MR reboot message' }, { ...fact, sequence: 4, radio_event: null, parse_state: 'UNSUPPORTED', received_ns: String(BigInt(receiveTime) + 987654321n), message: 'MR reboot complete' }, { ...fact, sequence: 5, radio_event: { family: 'IFNET', event_type: 'IFNET_PHY_UPDOWN', state: 'PARSED', interface_type: 'RADIO', interface_name: 'WLAN-Radio1/0/1', physical_state: 'DOWN' }, message: 'Physical state on WLAN-Radio1/0/1 changed to down' }], has_more: false, next_cursor: null }
   })
   const wrapper = shallowMount(GroundArchiveWmeshSwitches, { props: { nativeMode: true, nativeScope: binding, siteId: '41', mrId: '', startTime: '2026-12-22T00:00:00Z', endTime: '2026-12-22T00:01:00Z' } })
   try {
@@ -91,6 +91,14 @@ it('uses the selected backup management address and reads an approved native Sys
     expect(runtime.clipboard.mock.calls[1]?.[0]).not.toContain('MR reboot message')
     expect(runtime.clipboard.mock.calls[1]?.[0]).not.toContain('192.0.2.1')
     expect(wrapper.text()).toContain('已复制当前单条日志记录')
+    vm.eventType = 'IFNET_PHY_UPDOWN'; vm.nativeKeyword = ''
+    await flushPromises()
+    expect(wrapper.find('details').exists()).toBe(false)
+    await wrapper.get('button[type="button"]').trigger('click'); await flushPromises()
+    expect(wrapper.findAll('details')).toHaveLength(1)
+    expect(wrapper.get('details').text()).toContain('Physical state on WLAN-Radio1/0/1 changed to down')
+    expect(wrapper.text()).toContain('MR 接口物理状态证据')
+    expect(wrapper.text()).not.toContain('MR reboot message')
     await wrapper.setProps({ nativeScope: undefined }); await flushPromises()
     await vm.copyNativeEvidence()
     expect(runtime.clipboard).toHaveBeenCalledTimes(2)
