@@ -1,0 +1,220 @@
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import replace
+from hashlib import sha256
+import json
+from pathlib import Path
+import shutil
+import sqlite3
+from types import SimpleNamespace
+
+import pytest
+
+from netconsole.repositories import v2_integer_foundation as foundation
+from netconsole.repositories import v2_integer_site_copy_read as copy_read
+from netconsole.repositories.v2_integer_catalog import IntegerCatalog
+
+_SITE_ID = (1 << 53) + 100
+_DESTINATION_VOLUME = "00000000000000ab"
+_DESTINATION_FILE = "ab" * 16
+
+
+class _SyntheticNative:
+    """Checks calls and supplies read paths; not Windows sharing/ACL proof."""
+
+    def __init__(self):
+        self.opened = []
+
+    def open_checked(self, path, held, *, directory, read_control, snapshot_reader):
+        assert read_control and snapshot_reader is not directory
+        assert path.is_dir() if directory else path.is_file()
+        if path.is_symlink():
+            raise ValueError("synthetic reparse point rejected")
+        self.opened.append(path)
+        handle = path if directory else held.enter_context(path.open("rb"))
+        return handle, SimpleNamespace(volume=int(_DESTINATION_VOLUME, 16))
+
+    @staticmethod
+    def snapshot_length(handle, limit):
+        length = handle.seek(0, 2)
+        handle.seek(0)
+        if length > limit:
+            raise ValueError("synthetic file size excess")
+        return length
+
+    @staticmethod
+    def snapshot_chunks(handle, length):
+        while length:
+            chunk = handle.read(min(length, 37))
+            assert chunk
+            yield chunk
+            length -= len(chunk)
+
+
+def _wire(value):
+    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
+
+
+def _directory_rows(directory):
+    rows = []
+    for path in sorted(directory.rglob("*")):
+        item = {"path": path.relative_to(directory).as_posix()}
+        if not path.is_dir():
+            raw = path.read_bytes()
+            item.update({"bytes": len(raw), "sha256": sha256(raw).hexdigest()})
+        rows.append(item)
+    return rows
+
+
+def _manifest(directory):
+    return {
+        "kind": "netconsole-v2-stopped-site-copy",
+        "schema": 1,
+        "site_schema": foundation._SCHEMA_VERSION,
+        "site_id": str(_SITE_ID),
+        "source_volume_id": "00000000000000cd",
+        "source_file_id": "cd" * 16,
+        "entries": _directory_rows(directory),
+    }
+
+
+@pytest.fixture
+def copied_site(tmp_path, monkeypatch):
+    original = tmp_path / "_runs" / "copy" / "source"
+    original.mkdir(parents=True)
+    monkeypatch.setattr(foundation, "test_data_root_base", lambda: tmp_path)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
+    monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
+    monkeypatch.delenv("NETCONSOLE_DEV_REAL_DATA", raising=False)
+    site = foundation.initialize_integer_site(original, _SITE_ID)
+    device_id = site.register_device("Copied switch", kind="switch")
+    with closing(site._open("history", writable=True)) as db, db:
+        db.execute(
+            "INSERT INTO device_events (device_id,session_id,observed_at_ns,event_kind) VALUES (?,?,?,?)",
+            (device_id, 8, 12, "link-event"),
+        )
+    (site.directory / "raw" / "capture.sealed").write_bytes(b"test evidence")
+    (site.directory / "archive" / "empty").mkdir()
+    destination = tmp_path / "copied-site"
+    shutil.copytree(site.directory, destination)
+    body = _manifest(site.directory)
+    raw = _wire(body)
+    enrolled = copy_read.TrustedStoppedSiteCopyEnrollment(
+        destination, _SITE_ID, _DESTINATION_VOLUME, _DESTINATION_FILE, sha256(raw).hexdigest(),
+    )
+    native = _SyntheticNative()
+
+    @contextmanager
+    def pin(directory: Path):
+        assert directory == destination
+        with ExitStack() as held:
+            yield SimpleNamespace(
+                canonical_root=directory, volume_id=_DESTINATION_VOLUME, file_id=_DESTINATION_FILE,
+                api=native, acl=SimpleNamespace(check=lambda handle, protected: None), held=held,
+            )
+
+    monkeypatch.setattr(copy_read, "pin_persistent_windows_root", pin)
+    return enrolled, body, raw, device_id, native
+
+
+def test_copy_reads_original_integer_catalog_history_and_raw_without_writes(copied_site):
+    enrolled, body, raw, device_id, native = copied_site
+
+    with copy_read.open_verified_stopped_site_copy(enrolled, raw) as scope:
+        assert scope.site_id == _SITE_ID and scope.directory == enrolled.directory
+        devices = IntegerCatalog(scope).list_devices()
+        assert [(device.device_id, device.name) for device in devices.items] == [(device_id, "Copied switch")]
+        with closing(scope._open("history")) as db:
+            assert db.execute(
+                "SELECT device_id,session_id,observed_at_ns,event_kind FROM device_events"
+            ).fetchall() == [(device_id, 8, 12, "link-event")]
+            with pytest.raises(sqlite3.OperationalError, match="readonly"):
+                db.execute("DELETE FROM device_events")
+        assert enrolled.directory / "raw" / "capture.sealed" in native.opened
+    assert not scope.active()
+    with pytest.raises(ValueError, match="no longer|not active"):
+        scope._open("static")
+    assert _directory_rows(enrolled.directory) == body["entries"]
+
+
+@pytest.mark.parametrize("unexpected", ["history.sqlite3-wal", "raw/other.capture", "archive/empty/extra"])
+def test_copy_refuses_unmanifested_child(copied_site, unexpected):
+    enrolled, _, raw, _, _ = copied_site
+    (enrolled.directory / unexpected).write_bytes(b"unverified")
+    with pytest.raises(ValueError, match="unexpected child"):
+        with copy_read.open_verified_stopped_site_copy(enrolled, raw):
+            pytest.fail("unverified copy opened")
+
+
+def test_copy_refuses_even_equal_length_raw_tampering(copied_site):
+    enrolled, _, raw, _, _ = copied_site
+    (enrolled.directory / "raw" / "capture.sealed").write_bytes(b"test replaced")
+    with pytest.raises(ValueError, match="file digest"):
+        with copy_read.open_verified_stopped_site_copy(enrolled, raw):
+            pytest.fail("changed copy opened")
+
+
+@pytest.mark.parametrize("alias", ["raw/../outside", "raw/C:alias", "raw/CON.txt", "raw/capture.sealed."])
+def test_copy_refuses_unsafe_windows_paths_before_open(copied_site, alias):
+    enrolled, body, _, _, native = copied_site
+    body["entries"].append({"path": alias})
+    raw = _wire(body)
+    enrolled = replace(enrolled, approved_manifest_sha256=sha256(raw).hexdigest())
+    with pytest.raises(ValueError, match="unsafe Windows path"):
+        with copy_read.open_verified_stopped_site_copy(enrolled, raw):
+            pytest.fail("unsafe copy opened")
+    assert native.opened == []
+
+
+def test_copy_refuses_recomputed_manifest_without_external_pin(copied_site):
+    enrolled, body, _, _, native = copied_site
+    body["source_file_id"] = "de" * 16
+    with pytest.raises(ValueError, match="manifest pin mismatch"):
+        with copy_read.open_verified_stopped_site_copy(enrolled, _wire(body)):
+            pytest.fail("self-asserted manifest authorized the copied site")
+    assert native.opened == []
+
+
+def test_copy_refuses_wrong_destination_native_identity(copied_site):
+    enrolled, _, raw, _, native = copied_site
+    enrolled = replace(enrolled, destination_file_id="ef" * 16)
+    with pytest.raises(ValueError, match="approved native directory"):
+        with copy_read.open_verified_stopped_site_copy(enrolled, raw):
+            pytest.fail("wrong destination opened")
+    assert native.opened == []
+
+
+def test_copy_refuses_case_insensitive_duplicate_paths(copied_site):
+    enrolled, body, _, _, native = copied_site
+    body["entries"].append({"path": "raw/CAPTURE.SEALED"})
+    raw = _wire(body)
+    enrolled = replace(enrolled, approved_manifest_sha256=sha256(raw).hexdigest())
+    with pytest.raises(ValueError, match="duplicate, alias"):
+        with copy_read.open_verified_stopped_site_copy(enrolled, raw):
+            pytest.fail("aliased copy opened")
+    assert native.opened == []
+
+
+def test_copy_refuses_wrong_sqlite_site_even_with_verified_bytes(copied_site):
+    enrolled, body, _, _, _ = copied_site
+    with closing(sqlite3.connect(enrolled.directory / "history.sqlite3")) as db, db:
+        db.execute("UPDATE site_meta SET site_id = ?", (_SITE_ID + 1,))
+    body["entries"] = _directory_rows(enrolled.directory)
+    raw = _wire(body)
+    enrolled = replace(enrolled, approved_manifest_sha256=sha256(raw).hexdigest())
+    with pytest.raises(ValueError, match="database identity mismatch"):
+        with copy_read.open_verified_stopped_site_copy(enrolled, raw):
+            pytest.fail("mixed-site copy opened")
+
+
+def test_copy_no_wal_header_even_without_sidecars(copied_site):
+    enrolled, body, _, _, _ = copied_site
+    database = enrolled.directory / "history.sqlite3"
+    original = database.read_bytes()
+    database.write_bytes(original[:18] + b"\x02\x02" + original[20:])
+    body["entries"] = _directory_rows(enrolled.directory)
+    raw = _wire(body)
+    enrolled = replace(enrolled, approved_manifest_sha256=sha256(raw).hexdigest())
+    with pytest.raises(ValueError, match="rollback-format SQLite"):
+        with copy_read.open_verified_stopped_site_copy(enrolled, raw):
+            pytest.fail("uncheckpointed copy opened")
+    assert not list(enrolled.directory.glob("history.sqlite3-*"))
