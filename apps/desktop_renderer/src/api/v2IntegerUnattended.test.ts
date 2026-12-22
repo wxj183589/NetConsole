@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import {
-  getIntegerUnattendedStatus, stopIntegerUnattended, type IntegerUnattendedStatus,
+  getIntegerUnattendedStatus, stopIntegerUnattended, getIntegerUnattendedTasks, type IntegerUnattendedStatus,
 } from './v2IntegerUnattended'
 
 const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
@@ -58,4 +58,27 @@ it('does not issue malformed identities or a newline-suffixed launch', async () 
   await expect(stopIntegerUnattended({ ...scope, siteId: '1\n' })).rejects.toThrow('无效')
   await expect(stopIntegerUnattended({ ...scope, launchId: scope.launchId + '\n' })).rejects.toThrow('无效')
   expect(fetchMock).not.toHaveBeenCalled()
+})
+
+it('distinguishes exact persisted Tasks evidence from an unlinked native run', async () => {
+  const snapshot = {
+    ...ready, coverage: 'CURRENT_HOST_BOUND_ONLY',
+    quick_ping_task: { status: 'READ', task: {
+      task_id: 1, session_id: '9007199254740995', persisted_state: 'COMPLETED',
+      fact_evidence: 'UNCONFIRMED', verified_facts: null,
+    } },
+    other_runs: [{ owner: 'syslog', identity_origin: 'HOST_BOUND_RUN', run_id: 1, session_id: 2, tasks_binding: 'NOT_LINKED' }],
+  }
+  const fetchMock = vi.fn(async () => json(snapshot))
+  vi.stubGlobal('fetch', fetchMock)
+  expect(await getIntegerUnattendedTasks(scope)).toEqual(snapshot)
+  const calls = fetchMock.mock.calls as unknown as Array<[RequestInfo | URL, RequestInit?]>
+  expect(String(calls[0]![0])).toContain('/unattended/tasks?')
+  expect(calls[0]![1]?.method).toBeUndefined()
+  vi.stubGlobal('fetch', vi.fn(async () => json({
+    ...snapshot, quick_ping_task: { ...snapshot.quick_ping_task, task: {
+      ...snapshot.quick_ping_task.task, verified_facts: 3,
+    } },
+  })))
+  await expect(getIntegerUnattendedTasks(scope)).rejects.toThrow('Facts')
 })

@@ -7,7 +7,7 @@ import re
 
 from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (
     TrustedQuickPingCompletedReadApproval, TrustedQuickPingFactsApproval,
-    read_completed_quick_ping_history, read_published_quick_ping_facts,
+    read_completed_quick_ping_history, read_persisted_quick_ping_task_state, read_published_quick_ping_facts,
 )
 from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
 from netconsole.repositories.v2_persistent_quick_ping_facts import PublishedQuickPingFact
@@ -32,6 +32,11 @@ class TrustedQuickPingHistoryReader:
             self.approval.start.scope.reservation.enrollment == enrollment
             and self.approval.launch_id == launch_id
         )
+
+    def task_state(self) -> str:
+        if self.revalidate is not None and self.revalidate() != self.approval:
+            raise PermissionError("Quick Ping task authority changed")
+        return read_persisted_quick_ping_task_state(self.approval)
 
     def read(self) -> tuple[PublishedQuickPingFact, ...]:
         if self.revalidate is not None and self.revalidate() != self.approval:

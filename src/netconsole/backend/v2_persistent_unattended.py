@@ -14,7 +14,7 @@ _NO_STORE = {"Cache-Control": "no-store"}
 
 def install_persistent_unattended_routes(
     app: FastAPI, binding: dict, *, lease_active: Callable[[], bool],
-    snapshot: Callable[[], dict], drain: Callable[[], str],
+    snapshot: Callable[[], dict], drain: Callable[[], str], tasks_snapshot: Callable[[], dict],
 ) -> None:
     def require_scope(request: Request, response: Response, site_id: str, launch_id: str):
         response.headers.update(_NO_STORE)
@@ -35,6 +35,11 @@ def install_persistent_unattended_routes(
     def status(request: Request, response: Response, site_id: str, launch_id: str) -> dict:
         require_scope(request, response, site_id, launch_id)
         return {**binding, **snapshot()}
+
+    @app.get(f"{_PATH}/tasks")
+    def tasks(request: Request, response: Response, site_id: str, launch_id: str) -> dict:
+        require_scope(request, response, site_id, launch_id)
+        return {**binding, **tasks_snapshot()}
 
     @app.post(f"{_PATH}/stop")
     def stop(request: Request, response: Response, site_id: str, launch_id: str) -> dict:

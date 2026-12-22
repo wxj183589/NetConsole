@@ -3,13 +3,14 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { apiErrorDetail } from '../../api/client'
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
 import {
-  UNATTENDED_OWNERS, getIntegerUnattendedStatus, stopIntegerUnattended,
-  type IntegerUnattendedStatus, type UnattendedOwner,
+  UNATTENDED_OWNERS, getIntegerUnattendedStatus, getIntegerUnattendedTasks, stopIntegerUnattended,
+  type IntegerUnattendedStatus, type IntegerUnattendedTasks, type UnattendedOwner,
 } from '../../api/v2IntegerUnattended'
 
 const props = defineProps<{ siteId: IntegerWireId; launchId: string }>()
 const status = ref<IntegerUnattendedStatus>()
-const busy = ref<'status' | 'stop'>()
+const tasks = ref<IntegerUnattendedTasks>()
+const busy = ref<'status' | 'stop' | 'tasks'>()
 const error = ref('')
 const confirming = ref(false)
 let request: AbortController | undefined
@@ -36,6 +37,10 @@ const drainLabels: Record<IntegerUnattendedStatus['owners'][UnattendedOwner]['dr
   NOT_CONFIGURED: '不适用', NOT_PROBED: '尚未检查', DRAINED: '已确认排空',
   UNCONFIRMED: '未确认排空', FINALIZATION_FAILED: '持久化收尾失败',
 }
+const taskReadLabels: Record<IntegerUnattendedTasks['quick_ping_task']['status'], string> = {
+  NOT_BOUND: '未绑定当前任务批准', NOT_AUTHORIZED: '读取批准已失效',
+  BUSY: '所有者仍在执行，等待后读取', UNAVAILABLE: '当前 Tasks 存储暂不可读取', READ: '已读取实际 Tasks 记录',
+}
 const canStop = computed(() => !busy.value && Boolean(status.value
   && (status.value.state === 'OPEN' || status.value.state === 'DRAIN_PENDING')))
 
@@ -44,11 +49,12 @@ function reset() {
   request = undefined
   busy.value = undefined
   status.value = undefined
+  tasks.value = undefined
   confirming.value = false
   error.value = ''
 }
 
-async function perform(operation: 'status' | 'stop') {
+async function perform(operation: 'status' | 'stop' | 'tasks') {
   if (busy.value || (operation === 'stop' && (!confirming.value || !canStop.value))) return
   confirming.value = false
   const current = new AbortController()
@@ -59,6 +65,7 @@ async function perform(operation: 'status' | 'stop') {
   busy.value = operation
   error.value = ''
   status.value = undefined
+  tasks.value = undefined
   try {
     let result: IntegerUnattendedStatus
     if (operation === 'stop') {
@@ -75,6 +82,10 @@ async function perform(operation: 'status' | 'stop') {
           error.value = '停止请求未获确认，请核对当前状态后再操作。'
         }
       }
+    } else if (operation === 'tasks') {
+      const read = await getIntegerUnattendedTasks(scope, current.signal)
+      if (active()) tasks.value = read
+      result = read
     } else {
       result = await getIntegerUnattendedStatus(scope, current.signal)
     }
@@ -107,6 +118,7 @@ onBeforeUnmount(reset)
     <p>仅观察当前 Host 会话已绑定的采集所有者。各业务仍需独立启动；当前不提供统一启动或自动续跑。</p>
     <div class="controls">
       <button type="button" data-testid="unattended-refresh" :disabled="Boolean(busy)" @click="perform('status')">刷新状态</button>
+      <button type="button" data-testid="unattended-tasks" :disabled="Boolean(busy)" @click="perform('tasks')">读取当前任务记录</button>
       <button type="button" data-testid="unattended-stop" :disabled="!canStop || confirming" @click="confirming = true">
         {{ status?.state === 'DRAIN_PENDING' ? '再次确认排空' : '停止当前会话全部采集' }}
       </button>
@@ -134,6 +146,22 @@ onBeforeUnmount(reset)
         </tbody>
       </table>
       <p>排空只表示 Host 确认的资源与收尾状态，不等同于全部业务已完成或全部历史已归档。</p>
+      <section v-if="tasks" data-testid="unattended-task-evidence" aria-label="当前任务证据">
+        <h3>当前 Host 任务记录（非全局历史）</h3>
+        <p>Quick Ping：{{ taskReadLabels[tasks.quick_ping_task.status] }}</p>
+        <div v-if="tasks.quick_ping_task.task">
+          <p>Task ID：{{ tasks.quick_ping_task.task.task_id }} · Session ID：{{ tasks.quick_ping_task.task.session_id }}</p>
+          <p>Tasks 库状态：{{ tasks.quick_ping_task.task.persisted_state }}</p>
+          <p v-if="tasks.quick_ping_task.task.fact_evidence === 'VERIFIED'">已核验 Facts：{{ tasks.quick_ping_task.task.verified_facts }}</p>
+          <p v-else-if="tasks.quick_ping_task.task.fact_evidence === 'UNCONFIRMED'" role="alert">Tasks 记为完成，但 Facts 尚未核验，不得视为完成。</p>
+          <p v-else>未获得已完成任务的 Facts 证据。</p>
+        </div>
+        <p v-for="run in tasks.other_runs" :key="run.owner">
+          {{ names[run.owner] }}：Host 绑定 Run ID {{ run.run_id }}
+          <span v-if="run.session_id !== null"> · Session ID {{ run.session_id }}</span>
+          （尚未关联 Tasks 记录，不代表已运行或完成）
+        </p>
+      </section>
     </div>
   </section>
 </template>

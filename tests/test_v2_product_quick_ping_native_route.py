@@ -148,6 +148,8 @@ def test_native_fping_product_run_and_independently_approved_history_reopen(
         enrollment, session_token=token, launch_id=prior, live_static_enrollment=live,
         quick_ping_application_factory=initial.quick_ping_application_factory, quick_ping_history=initial.quick_ping_history,
     ) as app, TestClient(app) as client:
+        task_route = "/api/v2/integer/unattended/tasks"
+        assert client.get(task_route, headers=headers, params=params).json()["quick_ping_task"]["task"]["persisted_state"] == "ADMITTED"
         started = client.post(f"{route}/start", headers=headers, params=params)
         assert started.status_code == 200, started.text
         assert started.json() == {
@@ -155,6 +157,8 @@ def test_native_fping_product_run_and_independently_approved_history_reopen(
             "status": "completed", "facts": 3, "task_id": encode_id(admitted.task_id),
             "session_id": encode_id(admitted.session_id), "completion_witness": "PERSISTED",
         }
+        task = client.get(task_route, headers=headers, params=params).json()["quick_ping_task"]["task"]
+        assert task["persisted_state"] == "COMPLETED" and task["verified_facts"] == 3
         correlation = {key: started.json()[key] for key in ("launch_id", "task_id", "session_id")}
         completion = app.state.quick_ping_completion
         assert (completion.admitted, completion.launch_id) == (admitted, correlation["launch_id"])

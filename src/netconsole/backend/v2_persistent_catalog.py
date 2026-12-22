@@ -719,8 +719,82 @@ def open_v2_persistent_catalog(
                 },
             }
 
+        def unattended_tasks_snapshot() -> dict:
+            """One approved current admission, not a site-wide task inventory."""
+            observed = unattended_snapshot()
+            task_read = {"status": "NOT_BOUND", "task": None}
+            if quick_ping_history is not None:
+                if not quick_ping_lock.acquire(blocking=False):
+                    task_read["status"] = "BUSY"
+                else:
+                    try:
+                        # Avoid touching the collector guard when an unresolved
+                        # process already owns the current admission.
+                        if quick_ping_application is not None:
+                            task_read["status"] = "BUSY"
+                        else:
+                            try:
+                                persisted = quick_ping_history.task_state()
+                            except PermissionError:
+                                task_read["status"] = "NOT_AUTHORIZED"
+                            except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
+                                task_read["status"] = "UNAVAILABLE"
+                            else:
+                                admitted = quick_ping_history.approval.start.approved_admission
+                                fact_evidence, count = "NOT_COMPLETED", None
+                                if persisted == "COMPLETED":
+                                    try:
+                                        facts = quick_ping_history.read()
+                                        if len(facts) != 3:
+                                            raise ValueError("incomplete Quick Ping Facts")
+                                        fact_evidence, count = "VERIFIED", len(facts)
+                                    except PermissionError:
+                                        fact_evidence = "NOT_AUTHORIZED"
+                                    except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
+                                        fact_evidence = "UNCONFIRMED"
+                                task_read = {"status": "NOT_AUTHORIZED", "task": None} if fact_evidence == "NOT_AUTHORIZED" else {
+                                    "status": "READ",
+                                    "task": {
+                                        "task_id": encode_id(admitted.task_id),
+                                        "session_id": encode_id(admitted.session_id),
+                                        "persisted_state": persisted,
+                                        "fact_evidence": fact_evidence,
+                                        "verified_facts": count,
+                                    },
+                                }
+                    finally:
+                        quick_ping_lock.release()
+            # These are Host-bound run identities, not Tasks table primary
+            # keys. Neither a run grant nor a successful drain proves a
+            # persisted task completion or that a run ever started.
+            runs = []
+            if heartbeat_application_factory is not None:
+                runs.append({
+                    "owner": "heartbeat",
+                    "identity_origin": "HOST_BOUND_RUN",
+                    "run_id": encode_id(heartbeat_application_factory.run_id),
+                    "session_id": None,
+                    "tasks_binding": "NOT_LINKED",
+                })
+            if type(syslog_application_factory) is ProductSyslogFactory:
+                raw_scope = syslog_application_factory.grant.raw.scope
+                runs.append({
+                    "owner": "syslog",
+                    "identity_origin": "HOST_BOUND_RUN",
+                    "run_id": encode_id(raw_scope.run_id),
+                    "session_id": encode_id(raw_scope.session_id),
+                    "tasks_binding": "NOT_LINKED",
+                })
+            return {
+                **observed,
+                "quick_ping_task": task_read,
+                "other_runs": runs,
+                "coverage": "CURRENT_HOST_BOUND_ONLY",
+            }
+
         install_persistent_unattended_routes(
             app, binding, lease_active=site.active, snapshot=unattended_snapshot, drain=probe_shutdown,
+            tasks_snapshot=unattended_tasks_snapshot,
         )
         app.state.probe_owned_shutdown = probe_shutdown
         try:

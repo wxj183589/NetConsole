@@ -22,7 +22,7 @@ from netconsole.repositories.v2_integer_foundation import _verify_formal_quick_p
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
 from netconsole.repositories.v2_persistent_quick_ping_admission import (
     AdmittedQuickPing, QuickPingAdmission, _abandon_preparation_under_held_pins, _admit_under_held_pins,
-    _require_claimed_raw_scope, _require_completed_facts_scope,
+    _require_claimed_raw_scope, _require_completed_facts_scope, read_exact_quick_ping_task_state,
 )
 from netconsole.repositories.v2_persistent_quick_ping_facts import (
     PublishedQuickPingFact, _facts_content_sha256, _mark_quick_ping_complete, _publish_verified_facts,
@@ -307,6 +307,17 @@ def require_ready_quick_ping_facts(approval: TrustedQuickPingFactsApproval) -> N
     scope = approval.start.scope
     with _held_quick_ping_history(scope.reservation, scope.tasks_file_id, approval.history_file_id, writer=False) as (site, _, _held, _history):
         _require_history_schema(site)
+
+
+def read_persisted_quick_ping_task_state(approval: TrustedQuickPingFactsApproval) -> str:
+    """Observe Tasks without touching History, Raw slots or launching a process."""
+    if type(approval) is not TrustedQuickPingFactsApproval:
+        raise PermissionError("independent current Quick Ping approval is required")
+    start = approval.start
+    with _reserve_persistent_v2_collector(
+        start.scope.reservation, approved_tasks_file_id=start.scope.tasks_file_id,
+    ) as site:
+        return read_exact_quick_ping_task_state(site, start.scope.approved_request, start.approved_admission)
 
 
 def read_published_quick_ping_facts(approval: TrustedQuickPingFactsApproval) -> tuple[PublishedQuickPingFact, ...]:

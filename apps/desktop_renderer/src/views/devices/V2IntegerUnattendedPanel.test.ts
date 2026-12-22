@@ -4,7 +4,7 @@ import { afterEach, expect, it, vi } from 'vitest'
 import { ApiRequestError } from '../../api/client'
 import type { IntegerUnattendedStatus } from '../../api/v2IntegerUnattended'
 
-const mocks = vi.hoisted(() => ({ getIntegerUnattendedStatus: vi.fn(), stopIntegerUnattended: vi.fn() }))
+const mocks = vi.hoisted(() => ({ getIntegerUnattendedStatus: vi.fn(), getIntegerUnattendedTasks: vi.fn(), stopIntegerUnattended: vi.fn() }))
 vi.mock('../../api/v2IntegerUnattended', async importOriginal => ({
   ...await importOriginal<typeof import('../../api/v2IntegerUnattended')>(), ...mocks,
 }))
@@ -98,5 +98,31 @@ it('clears stale scope and aborts a pending stop without letting its late respon
   await flushPromises()
   expect(wrapper.get('[data-testid="unattended-state"]').text()).toContain('没有已绑定')
   expect(wrapper.get('[data-testid="unattended-stop"]').element).toHaveProperty('disabled', true)
+  wrapper.unmount()
+})
+
+it('only reads Tasks on demand and never equates an unverified persisted state or Host-bound run with completion', async () => {
+  mocks.getIntegerUnattendedStatus.mockResolvedValue(open)
+  mocks.getIntegerUnattendedTasks.mockResolvedValue({
+    ...open, coverage: 'CURRENT_HOST_BOUND_ONLY',
+    quick_ping_task: { status: 'READ', task: {
+      task_id: 1, session_id: 2, persisted_state: 'COMPLETED',
+      fact_evidence: 'UNCONFIRMED', verified_facts: null,
+    } },
+    other_runs: [{ owner: 'syslog', identity_origin: 'HOST_BOUND_RUN', run_id: 3, session_id: 4, tasks_binding: 'NOT_LINKED' }],
+  })
+  const wrapper = mount(Panel, { props })
+  await flushPromises()
+  expect(mocks.getIntegerUnattendedTasks).not.toHaveBeenCalled()
+  await wrapper.get('[data-testid="unattended-tasks"]').trigger('click')
+  await flushPromises()
+  expect(mocks.getIntegerUnattendedTasks).toHaveBeenCalledExactlyOnceWith(props, expect.any(AbortSignal))
+  expect(wrapper.get('[data-testid="unattended-task-evidence"]').text()).toContain('Tasks 库状态：COMPLETED')
+  expect(wrapper.get('[role="alert"]').text()).toContain('不得视为完成')
+  expect(wrapper.get('[data-testid="unattended-task-evidence"]').text()).toContain('尚未关联 Tasks 记录')
+  expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+  await wrapper.get('[data-testid="unattended-refresh"]').trigger('click')
+  await flushPromises()
+  expect(wrapper.find('[data-testid="unattended-task-evidence"]').exists()).toBe(false)
   wrapper.unmount()
 })
