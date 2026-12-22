@@ -368,7 +368,10 @@ def _full_schema4_http_export(tmp_path, monkeypatch):
     before = _tree_bytes(source.directory)
 
     @contextmanager
-    def fixture_scope(_enrollment):
+    def fixture_scope(_enrollment, *, hold_files: bool = True):
+        # This source is an authenticated closed read-only Catalog. Only a
+        # separately approved writer may request an unheld reader probe.
+        assert hold_files is True
         yield SimpleNamespace(site_id=site_id, active=lambda: True, _open=source._open)
 
     with monkeypatch.context() as fixture:
