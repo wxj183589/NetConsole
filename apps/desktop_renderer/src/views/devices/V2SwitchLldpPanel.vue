@@ -2,6 +2,8 @@
 import { onUnmounted, ref, watch } from 'vue'
 
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
+import { getSwitchPortInventory } from '../../api/v2SwitchPortInventory'
+import type { SwitchPortInventoryPage } from '../../api/v2SwitchPortInventoryScope'
 import { collectSwitchLldp, getSwitchLldpCollectionStatus, getSwitchLldpPage } from '../../api/v2SwitchLldp'
 import type { SwitchLldpCollectionResult, SwitchLldpPage, SwitchLldpScope } from '../../api/v2SwitchLldpScope'
 import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
@@ -21,8 +23,12 @@ const availabilityState = ref<'idle' | 'checking' | 'ready' | 'unavailable'>('id
 const collecting = ref(false)
 const collectionResult = ref<SwitchLldpCollectionResult>()
 const collectionUnconfirmed = ref(false)
+const portPage = ref<SwitchPortInventoryPage>()
+const portState = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
+const portError = ref('')
 let request: AbortController | undefined
 let collectionRequest: AbortController | undefined
+let portRequest: AbortController | undefined
 
 function currentScope(): SwitchLldpScope {
   return { siteId: props.siteId, launchId: props.launchId, deviceId: props.deviceId, addressId: addressId.value }
@@ -37,13 +43,42 @@ function reset() {
   request = undefined
   collectionRequest?.abort()
   collectionRequest = undefined
+  portRequest?.abort()
+  portRequest = undefined
   collectionAvailable.value = false
   availabilityState.value = 'idle'
   collecting.value = false
   collectionResult.value = undefined
   collectionUnconfirmed.value = false
+  portPage.value = undefined
+  portState.value = 'idle'
+  portError.value = ''
   page.value = undefined
   state.value = 'idle'
+}
+
+async function readPortInventory() {
+  if (!hasAddress()) return
+  portRequest?.abort()
+  const current = new AbortController()
+  portRequest = current
+  portState.value = 'loading'
+  portError.value = ''
+  portPage.value = undefined
+  try {
+    const result = await getSwitchPortInventory({
+      siteId: props.siteId, launchId: props.launchId, deviceId: props.deviceId, addressId: addressId.value,
+    }, current.signal)
+    if (portRequest !== current || current.signal.aborted) return
+    portPage.value = result
+    portState.value = 'ready'
+  } catch (cause) {
+    if (portRequest !== current || current.signal.aborted) return
+    portState.value = 'error'
+    portError.value = cause instanceof Error ? cause.message : '交换机端口 Current 读取失败'
+  } finally {
+    if (portRequest === current) portRequest = undefined
+  }
 }
 
 watch(() => [props.siteId, props.launchId, props.deviceId], () => {
@@ -184,9 +219,33 @@ onUnmounted(reset)
       <button type="button" :disabled="collecting" @click="load()">返回首页</button>
       <button v-if="page.next_cursor !== null" type="button" :disabled="collecting" @click="load(page.next_cursor)">下一页</button>
     </template>
+    <section v-if="addressId" aria-label="SWITCH_PORT_INVENTORY 当前端口">
+      <h4>交换机端口 Current</h4>
+      <button type="button" :disabled="portState === 'loading'" @click="readPortInventory">
+        {{ portState === 'loading' ? '读取中…' : '读取 SWITCH_PORT_INVENTORY' }}
+      </button>
+      <p v-if="portState === 'error'" role="alert">{{ portError }}</p>
+      <p v-else-if="portState === 'ready' && portPage?.status === 'absent'" role="status">暂无已验证的交换机端口 Current 快照。</p>
+      <template v-else-if="portState === 'ready' && portPage?.status === 'observed'">
+        <p role="status">已读取 {{ portPage.items.length }} 个端口；观测时间 {{ portPage.observed_at_ns }}。</p>
+        <ul v-if="portPage.items.length">
+          <li v-for="row in portPage.items" :key="row.interface_name">
+            {{ row.interface_name }} · {{ row.link_status ?? row.status ?? '状态未记录' }}
+            <span v-if="row.neighbor_sysname"> · LLDP {{ row.neighbor_sysname }}</span>
+            <span v-if="row.rx_power"> · Rx {{ row.rx_power }}</span>
+          </li>
+        </ul>
+        <p v-else role="status">已验证：0 个端口。</p>
+      </template>
+      <p v-else role="status">尚未读取交换机端口 Current。</p>
+    </section>
     <V2CollectionHistoryPanel
       v-if="addressId"
       :site-id="props.siteId" :launch-id="props.launchId" operation="SWITCH_LLDP"
+      :device-id="props.deviceId" :address-id="addressId" />
+    <V2CollectionHistoryPanel
+      v-if="addressId"
+      :site-id="props.siteId" :launch-id="props.launchId" operation="SWITCH_PORT_INVENTORY"
       :device-id="props.deviceId" :address-id="addressId" />
   </section>
 </template>

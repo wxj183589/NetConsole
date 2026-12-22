@@ -4,8 +4,9 @@ import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import type { SwitchLldpPage } from '../../api/v2SwitchLldpScope'
 
-const mocks = vi.hoisted(() => ({ getSwitchLldpPage: vi.fn(), getSwitchLldpCollectionStatus: vi.fn(), collectSwitchLldp: vi.fn() }))
+const mocks = vi.hoisted(() => ({ getSwitchLldpPage: vi.fn(), getSwitchLldpCollectionStatus: vi.fn(), collectSwitchLldp: vi.fn(), getSwitchPortInventory: vi.fn() }))
 vi.mock('../../api/v2SwitchLldp', () => mocks)
+vi.mock('../../api/v2SwitchPortInventory', () => ({ getSwitchPortInventory: mocks.getSwitchPortInventory }))
 import Panel from './V2SwitchLldpPanel.vue'
 
 const props = {
@@ -26,6 +27,7 @@ afterEach(() => {
   mocks.getSwitchLldpPage.mockReset()
   mocks.getSwitchLldpCollectionStatus.mockReset()
   mocks.collectSwitchLldp.mockReset()
+  mocks.getSwitchPortInventory.mockReset()
 })
 
 it('distinguishes absent, observed zero with exact time, and unavailable', async () => {
@@ -148,5 +150,39 @@ it('detaches an in-flight collection from a later site/launch and ignores late r
   await flushPromises()
   expect(wrapper.text()).not.toContain('本次采集已发布')
   expect(mocks.getSwitchLldpPage).toHaveBeenCalledTimes(1)
+  wrapper.unmount()
+})
+
+it('reads the formal SWITCH_PORT_INVENTORY Current snapshot and exposes its unified History panel', async () => {
+  mocks.getSwitchLldpPage.mockResolvedValue(absent)
+  mocks.getSwitchPortInventory.mockResolvedValue({
+    site_id: props.siteId, launch_id: props.launchId, device_id: 9, address_id: 12,
+    status: 'observed', observed_at_ns: '9007199254740997', evidence: 'b'.repeat(64),
+    items: [{ interface_name: 'GigabitEthernet1/0/1', link_status: 'UP', neighbor_sysname: 'Trackside-A', rx_power: '-2.10' }],
+  })
+  const wrapper = mount(Panel, { props })
+  await wrapper.get('select').setValue('12')
+  await flushPromises()
+  await wrapper.findAll('button').find(button => button.text() === '读取 SWITCH_PORT_INVENTORY')!.trigger('click')
+  await flushPromises()
+  expect(mocks.getSwitchPortInventory).toHaveBeenCalledWith({
+    siteId: props.siteId, launchId: props.launchId, deviceId: 9, addressId: '12',
+  }, expect.any(AbortSignal))
+  expect(wrapper.get('[aria-label="SWITCH_PORT_INVENTORY 当前端口"]').text()).toContain('GigabitEthernet1/0/1')
+  expect(wrapper.text()).toContain('Trackside-A')
+  expect(wrapper.findAll('[aria-label="SWITCH_PORT_INVENTORY 统一采集历史"]').length).toBe(1)
+  wrapper.unmount()
+})
+
+it('shows the Current route error without inventing a V1 inventory result', async () => {
+  mocks.getSwitchLldpPage.mockResolvedValue(absent)
+  mocks.getSwitchPortInventory.mockRejectedValue(new Error('交换机端口当前数据不可用'))
+  const wrapper = mount(Panel, { props })
+  await wrapper.get('select').setValue('12')
+  await flushPromises()
+  await wrapper.findAll('button').find(button => button.text() === '读取 SWITCH_PORT_INVENTORY')!.trigger('click')
+  await flushPromises()
+  expect(wrapper.get('[aria-label="SWITCH_PORT_INVENTORY 当前端口"] [role="alert"]').text()).toContain('当前数据不可用')
+  expect(wrapper.text()).not.toContain('V1')
   wrapper.unmount()
 })
