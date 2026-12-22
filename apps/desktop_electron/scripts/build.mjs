@@ -8,6 +8,7 @@ import { build } from 'esbuild'
 
 const appRoot = resolve(dirname(fileURLToPath(import.meta.url)), '..')
 const execFileAsync = promisify(execFile)
+const v2ProductWindowsTargets = new Set(['dir', 'portable', 'nsis'])
 
 const common = {
   bundle: true,
@@ -83,7 +84,13 @@ async function buildStaticProduct() {
     JSON.stringify({ name: 'netconsole-v2-static', version, main: 'dist/main/index.cjs' }))
 }
 
-export async function buildV2Product(outputRoot = resolve(appRoot, '..', '..', 'dist', 'v2-product-app')) {
+export async function buildV2Product(
+  outputRoot = resolve(appRoot, '..', '..', 'dist', 'v2-product-app'),
+  target = 'dir',
+) {
+  if (!v2ProductWindowsTargets.has(target)) {
+    throw new Error(`Unsupported V2 Product Windows target: ${target}`)
+  }
   const productApp = resolve(outputRoot)
   const { version, devDependencies } = JSON.parse(await readFile(resolve(appRoot, 'package.json'), 'utf8'))
   const electronVersion = devDependencies?.electron
@@ -108,14 +115,28 @@ export async function buildV2Product(outputRoot = resolve(appRoot, '..', '..', '
     JSON.stringify({
       name: 'netconsole-v2-product', version, main: 'dist/main/index.cjs',
       build: {
-        appId: 'com.loveok.netconsole.v2', productName: 'NetConsole V2', asar: true, electronVersion,
+        appId: 'com.loveok.netconsole.v2', productName: 'NetConsole V2', asar: true,
+        electronVersion, forceCodeSigning: false,
         directories: { output: '../../dist/electron-v2-product' },
         files: ['dist/main/**/*', 'dist/preload/**/*', 'package.json'],
         extraResources: [{
           from: relative(productApp, resolve(appRoot, 'dist', 'package-resources', 'backend')).replaceAll('\\', '/'),
           to: 'backend',
         }],
-        win: { executableName: 'NetConsoleV2', target: [{ target: 'dir', arch: ['x64'] }] },
+        win: {
+          executableName: 'NetConsoleV2',
+          target: [{ target, arch: ['x64'] }],
+          ...(target === 'portable'
+            ? { artifactName: 'NetConsoleV2-${version}-${arch}-portable.${ext}' }
+            : target === 'nsis'
+              ? { artifactName: 'NetConsoleV2-${version}-${arch}-setup.${ext}' }
+              : {}),
+        },
+        // V2 never uses the V1 HKLM DataRoot include; its operator authority is per-user.
+        ...(target === 'nsis'
+          ? { nsis: { oneClick: false, perMachine: false, allowToChangeInstallationDirectory: true,
+            deleteAppDataOnUninstall: false } }
+          : {}),
       },
     }))
   return productApp
@@ -124,7 +145,17 @@ export async function buildV2Product(outputRoot = resolve(appRoot, '..', '..', '
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
   const args = process.argv.slice(2)
   if (args.length === 1 && args[0] === '--v2-static') await buildStaticProduct()
-  else if (args.length === 1 && args[0] === '--v2-product') await buildV2Product()
+  else if (args[0] === '--v2-product') {
+    const target = args.length === 1
+      ? 'dir'
+      : args.length === 3 && args[1] === '--target'
+        ? args[2]
+        : args.length === 2 && args[1].startsWith('--target=')
+          ? args[1].slice('--target='.length)
+          : undefined
+    if (!target) throw new Error('Unknown Electron build profile')
+    await buildV2Product(undefined, target)
+  }
   else if (!args.length) {
     const outputRoot = resolve(appRoot, 'dist')
     await rm(outputRoot, { recursive: true, force: true })

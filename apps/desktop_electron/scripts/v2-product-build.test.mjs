@@ -14,13 +14,51 @@ test('builds the isolated V2 product bundle with its startup identity', async ()
 
     assert.equal(packageJson.name, 'netconsole-v2-product')
     assert.equal(packageJson.main, 'dist/main/index.cjs')
+    assert.equal(packageJson.build.appId, 'com.loveok.netconsole.v2')
     const locked = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
     assert.equal(packageJson.build.electronVersion, locked.devDependencies.electron)
+    assert.equal(packageJson.build.forceCodeSigning, false)
     assert.equal(packageJson.build?.extraResources?.[0]?.to, 'backend')
     assert.match(packageJson.build?.extraResources?.[0]?.from ?? '', /package-resources[\\/]backend/u)
     assert.match(mainBundle, /v2_product=1/u)
     assert.match(mainBundle, /startSelectedV2Product\(\);/u)
     await stat(resolve(productApp, 'dist/preload/persistent-catalog.cjs'))
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
+test('emits official isolated V2 portable and NSIS target contracts', async () => {
+  const packageJson = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+  assert.match(packageJson.scripts['package:v2-product:portable'], /--v2-product --target portable/u)
+  assert.match(packageJson.scripts['package:v2-product:portable'], /--win portable --x64/u)
+  assert.match(packageJson.scripts['package:v2-product:nsis'], /--v2-product --target nsis/u)
+  assert.match(packageJson.scripts['package:v2-product:nsis'], /--win nsis --x64/u)
+
+  for (const target of ['portable', 'nsis']) {
+    const root = await mkdtemp(join(tmpdir(), `netconsole-v2-product-${target}-`))
+    try {
+      const productApp = await buildV2Product(root, target)
+      const generated = JSON.parse(await readFile(resolve(productApp, 'package.json'), 'utf8'))
+      assert.deepEqual(generated.build.win.target, [{ target, arch: ['x64'] }])
+      assert.equal(generated.build.appId, 'com.loveok.netconsole.v2')
+      assert.equal(generated.build.forceCodeSigning, false)
+      if (target === 'nsis') {
+        assert.equal(generated.build.nsis.perMachine, false)
+        assert.equal(generated.build.nsis.include, undefined)
+      } else {
+        assert.equal(generated.build.nsis, undefined)
+      }
+    } finally {
+      await rm(root, { recursive: true, force: true })
+    }
+  }
+})
+
+test('rejects unsupported V2 Windows targets before generating a package', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'netconsole-v2-product-invalid-'))
+  try {
+    await assert.rejects(() => buildV2Product(root, 'squirrel'), /Unsupported V2 Product Windows target/u)
   } finally {
     await rm(root, { recursive: true, force: true })
   }

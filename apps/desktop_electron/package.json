@@ -25,6 +25,8 @@
     "package:prepare": "pnpm run build:main && node scripts/package.mjs",
     "package:dir": "pnpm run package:prepare && electron-builder --dir --win --x64",
     "package:v2-product": "pnpm run package:prepare && node scripts/build.mjs --v2-product && electron-builder --projectDir ../../dist/v2-product-app --dir --win --x64",
+    "package:v2-product:portable": "pnpm run package:prepare && node scripts/build.mjs --v2-product --target portable && electron-builder --projectDir ../../dist/v2-product-app --win portable --x64",
+    "package:v2-product:nsis": "pnpm run package:prepare && node scripts/build.mjs --v2-product --target nsis && electron-builder --projectDir ../../dist/v2-product-app --win nsis --x64",
     "package:portable": "node scripts/package-portable.mjs",
     "package": "pnpm run package:full",
     "package:full": "node scripts/build-edition-installer.mjs full",
