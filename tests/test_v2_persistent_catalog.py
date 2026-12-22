@@ -1118,28 +1118,28 @@ def test_windows_managed_product_child_real_write_api_roundtrip_and_restart(cont
             payload={"name": "managed line renamed", "parent_id": None}, deadline=deadline,
         )
         assert status == 200 and moved_line["org_id"] == line["org_id"]
-        status, parent = request(
+        status, parent_org = request(
             event["port"], token, base, method="POST",
             payload={"name": "managed parent", "kind": "line", "parent_id": None}, deadline=deadline,
         )
         assert status == 200
         status, moved_line = request(
             event["port"], token, f"{org_path}/{line['org_id']}?site_id={site_id}", method="PUT",
-            payload={"name": "managed line renamed", "parent_id": parent["org_id"]}, deadline=deadline,
+            payload={"name": "managed line renamed", "parent_id": parent_org["org_id"]}, deadline=deadline,
         )
         assert status == 200 and moved_line["org_id"] == line["org_id"]
         status, sibling = request(
             event["port"], token, base, method="POST",
-            payload={"name": "managed sibling", "kind": "line", "parent_id": parent["org_id"]}, deadline=deadline,
+            payload={"name": "managed sibling", "kind": "line", "parent_id": parent_org["org_id"]}, deadline=deadline,
         )
         assert status == 200
         status, invalid = request(
             event["port"], token, f"{org_path}/{sibling['org_id']}?site_id={site_id}", method="PUT",
-            payload={"name": "managed line renamed", "parent_id": parent["org_id"]}, deadline=deadline,
+            payload={"name": "managed line renamed", "parent_id": parent_org["org_id"]}, deadline=deadline,
         )
         assert status == 400 and "duplicate" in invalid["detail"]
         status, invalid = request(
-            event["port"], token, f"{org_path}/{parent['org_id']}?site_id={site_id}", method="PUT",
+            event["port"], token, f"{org_path}/{parent_org['org_id']}?site_id={site_id}", method="PUT",
             payload={"name": "managed parent", "parent_id": line["org_id"]}, deadline=deadline,
         )
         assert status == 400 and "cycle" in invalid["detail"]
@@ -1236,7 +1236,7 @@ def test_windows_managed_product_child_real_write_api_roundtrip_and_restart(cont
         )
         assert status == 200
         line_row = next(item for item in organizations["items"] if item["org_id"] == line["org_id"])
-        assert line_row["name"] == "managed line renamed" and line_row["parent_org_id"] == parent["org_id"]
+        assert line_row["name"] == "managed line renamed" and line_row["parent_org_id"] == parent_org["org_id"]
     finally:
         parent.close()
         thread.join(15)
@@ -1253,9 +1253,10 @@ def test_windows_managed_product_child_real_write_api_roundtrip_and_restart(cont
         assert status == 200 and ready["write_enabled"] is False
         status, denied = request(
             event["port"], token, f"/api/v2/integer/catalog/organizations/{line['org_id']}?site_id={site_id}",
-            method="PUT", payload={"name": "must stay unchanged", "parent_id": parent["org_id"]}, deadline=deadline,
+            method="PUT", payload={"name": "must stay unchanged", "parent_id": parent_org["org_id"]}, deadline=deadline,
         )
-        assert status == 405
+        # The read-only router has no organization-item mutation endpoint.
+        assert status == 404
     finally:
         parent.close()
         thread.join(15)

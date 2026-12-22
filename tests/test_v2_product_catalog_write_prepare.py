@@ -154,7 +154,7 @@ def test_cli_requires_typed_confirmation_and_describes_scope(scenario, monkeypat
     def typed(prompt):
         assert "APPROVE CATALOG" in prompt and not f.path.exists()
         printed = capsys.readouterr().out
-        assert "site: 12" in printed and str(f.root) in printed
+        assert "site: 12" in printed and repr(str(f.root)) in printed
         assert f.receipt.ready_marker_sha256 in printed and "does not authorize collection" in printed
         return "APPROVE CATALOG"
 
