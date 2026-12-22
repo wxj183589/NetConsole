@@ -36,12 +36,12 @@ import { useDeviceConsoleTab } from '../../composables/useDeviceConsoleTab'
 import { getPlatformAdapter, getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { activeSiteContext, siteContextMode, siteContextState } from '../../stores/siteContext'
 import { getIntegerCatalogDevice, listIntegerCatalogOrganizations } from '../../api/v2IntegerCatalog'
-import type { IntegerCatalogDeviceDetail } from '../../api/v2IntegerCatalog'
+import type { IntegerCatalogDeviceDetail, IntegerCatalogOrganization } from '../../api/v2IntegerCatalog'
 import { getFitApOpticalPage } from '../../api/v2FitApOptical'
 import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
 import { getTracksideApBusinessPage, getTracksideApInventorySummary } from '../../api/v2TracksideAp'
-import { TRACKSIDE_AP_COLUMNS, tracksideApDisplayValue } from '../../api/v2TracksideApScope'
-import type { TracksideApBusinessPage as NativeTracksidePage, TracksideApBusinessRow as NativeTracksideRow, TracksideApInventorySummary } from '../../api/v2TracksideApScope'
+import { TRACKSIDE_AP_COLUMNS, tracksideApDisplayValue, tracksideApId } from '../../api/v2TracksideApScope'
+import type { TracksideApBusinessPage as NativeTracksidePage, TracksideApBusinessRow as NativeTracksideRow, TracksideApFilters, TracksideApInventorySummary } from '../../api/v2TracksideApScope'
 import { getActiveSite } from '../../api/siteStorage'
 import type { NcDataTableContextMenuItem } from '../../components/table/NcDataTableContextMenu'
 import {
@@ -223,12 +223,12 @@ const nativePage = ref<NativeTracksidePage>()
 const nativeLoading = ref(false)
 const nativeError = ref('')
 const nativeDraft = reactive({ apName: '', station: '' })
-const nativeApplied = ref({ apName: '', station: '' })
+const nativeApplied = ref<TracksideApFilters>({ apName: '', station: '' })
 const nativeCursors = ref<(number | string | undefined)[]>([undefined])
 const nativeSummary = ref<TracksideApInventorySummary>()
 const nativeSummaryError = ref(false)
 let nativeSummaryController: AbortController | undefined
-const nativeStationOptions = ref<string[]>([])
+const nativeStationOptions = ref<{ value: string; label: string; id: string }[]>([])
 const nativeStationsIncomplete = ref(false)
 let nativeRowsController: AbortController | undefined
 let nativeStationsController: AbortController | undefined
@@ -391,8 +391,7 @@ function invalidateNative(clearFilters = false): void {
   nativeCursors.value = [undefined]
   if (clearFilters) {
     nativeDraft.apName = nativeDraft.station = ''
-    closeNativeDetail()
-  nativeApplied.value = { apName: '', station: '' }
+    nativeApplied.value = { apName: '', station: '' }
     nativeStationOptions.value = []
     nativeStationsIncomplete.value = false
   }
@@ -446,24 +445,66 @@ async function loadNativeRows(cursors: (number | string | undefined)[] = [undefi
     }
   }
 }
+function stationChoices(organizations: IntegerCatalogOrganization[]): { value: string; label: string; id: string }[] {
+  const names = new Map(organizations.map((org) => [tracksideApId(org.org_id), org.name]))
+  const kinds: Record<string, string> = { station: '车站', depot: '车辆段', parking_yard: '停车场' }
+  const options = organizations.filter((org) => kinds[org.kind]).map((org) => {
+    const id = tracksideApId(org.org_id)
+    const parent = org.parent_org_id === null ? '' : names.get(tracksideApId(org.parent_org_id)) || ''
+    return { id, value: `org:${id}`, label: `${org.name} · ${kinds[org.kind]}${parent ? ` / ${parent}` : ''}` }
+  })
+  const counts = new Map<string, number>()
+  for (const option of options) counts.set(option.label, (counts.get(option.label) || 0) + 1)
+  const ordinal = new Map<string, number>()
+  return options.map((option) => {
+    if ((counts.get(option.label) || 0) < 2) return option
+    const position = (ordinal.get(option.label) || 0) + 1
+    ordinal.set(option.label, position)
+    return { ...option, label: `${option.label}（同名条目 ${position}，请核对组织）` }
+  })
+}
 async function loadNativeStations(): Promise<void> {
   const scope = nativeScope.value
   const key = nativeScopeKey.value
   if (!scope || !pageActive.value) return
   nativeStationsController?.abort()
   const current = nativeStationsController = new AbortController()
+  const organizations: IntegerCatalogOrganization[] = []
+  let after: string | undefined
+  let last = 0n
+  let incomplete = true
   try {
-    const result = await listIntegerCatalogOrganizations(scope.siteId, { signal: current.signal })
-    if (current.signal.aborted || nativeStationsController !== current || key !== nativeScopeKey.value) return
-    if (String(result.site_id) !== scope.siteId || result.launch_id !== scope.launchId) throw new Error('组织范围不匹配')
-    nativeStationOptions.value = [...new Set(result.items.filter((org) => ['station', 'depot', 'parking_yard'].includes(org.kind)).map((org) => org.name))]
-    nativeStationsIncomplete.value = result.has_more
+    // Bounded Static metadata pages, not a load of the AP/device inventory.
+    for (let index = 0; index < 10; index += 1) {
+      const result = await listIntegerCatalogOrganizations(scope.siteId, { afterId: after, signal: current.signal })
+      if (current.signal.aborted || nativeStationsController !== current || key !== nativeScopeKey.value) return
+      if (String(result.site_id) !== scope.siteId || result.launch_id !== scope.launchId || !Array.isArray(result.items) || result.items.length > 100) throw new Error('组织范围不匹配')
+      for (const org of result.items) {
+        const id = BigInt(tracksideApId(org.org_id))
+        if (id <= last || typeof org.name !== 'string' || !org.name) throw new Error('组织记录或游标无效')
+        last = id
+        organizations.push(org)
+      }
+      if (!result.has_more) { incomplete = false; break }
+      after = tracksideApId(result.next_cursor)
+      if (!result.items.length || BigInt(after) !== last) throw new Error('组织分页游标无效')
+    }
+    nativeStationOptions.value = stationChoices(organizations)
+    nativeStationsIncomplete.value = incomplete
   } catch {
-    if (!current.signal.aborted && nativeStationsController === current) nativeStationsIncomplete.value = true
+    if (!current.signal.aborted && nativeStationsController === current) {
+      nativeStationOptions.value = []
+      nativeStationsIncomplete.value = true
+    }
   } finally { if (nativeStationsController === current) nativeStationsController = undefined }
 }
 function queryNative(): void {
-  nativeApplied.value = { apName: (nativeDraft.apName || '').trim(), station: (nativeDraft.station || '').trim() }
+  closeNativeDetail()
+  const station = (nativeDraft.station || '').trim()
+  const choice = nativeStationOptions.value.find((option) => option.value === station)
+  nativeApplied.value = choice
+    ? { apName: (nativeDraft.apName || '').trim(), station: '', stationId: choice.id }
+    : { apName: (nativeDraft.apName || '').trim(), station }
   void loadNativeRows()
 }
 function reloadNativeScope(clearFilters = true): void {
@@ -1758,10 +1799,10 @@ onBeforeUnmount(() => {
       <div class="toolbar">
         <el-input v-model="nativeDraft.apName" maxlength="200" clearable placeholder="AP 名称（全局）" :disabled="!nativeScope" @keyup.enter="queryNative" />
         <el-select v-model="nativeDraft.station" filterable allow-create clearable default-first-option class="station-select" placeholder="全部站点" :disabled="!nativeScope">
-          <el-option v-for="name in nativeStationOptions" :key="name" :label="name" :value="name" />
+          <el-option v-for="option in nativeStationOptions" :key="option.value" :label="option.label" :value="option.value" />
         </el-select>
         <el-button type="primary" :loading="nativeLoading" :disabled="!nativeScope" @click="queryNative">查询</el-button>
-        <span v-if="nativeStationsIncomplete" class="work-scope-filter-hint">可输入其他站点的完整名称。</span>
+        <span v-if="nativeStationsIncomplete" class="work-scope-filter-hint">组织列表可能未完整加载，也可输入站点完整名称（同名将全部匹配）。</span>
         <span class="work-scope-filter-hint">交换机、接口、MAC 全局检索及异常筛选尚未接管。</span>
       </div>
       <div class="business-table-host">

@@ -213,3 +213,26 @@ def test_actual_filtered_inventory_summary_distinguishes_resources_from_online(i
         assert client.get(_PATH + "/summary", params=params | {"after_id": "1"}, headers=headers).status_code == 400
         assert client.get(_PATH + "/summary", params=params | {"station": " other"}, headers=headers).status_code == 400
     assert before == {file.name: file.read_bytes() for file in site.directory.glob("*.sqlite3")}
+
+
+def test_station_identity_filters_distinguish_same_name_organizations(inventory):
+    site, scope, ap, *_ = inventory
+    with closing(site._open("static")) as static:
+        original_org = static.execute("SELECT org_id FROM devices WHERE device_id=?", (ap,)).fetchone()[0]
+    other_org = site.register_organization("TEST station", "depot")
+    other_ap = site.register_device("TEST depot AP", kind="fit_ap", org_id=other_org)
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token=_TOKEN)
+    install_persistent_trackside_ap_route(app, scope, _LAUNCH)
+    params = {"site_id": str(site.site_id), "requested_launch_id": _LAUNCH}
+    headers = {DESKTOP_SESSION_HEADER: _TOKEN}
+    with TestClient(app) as client:
+        for organization, device in ((original_org, ap), (other_org, other_ap)):
+            filtered = params | {"station_id": str(organization)}
+            result = client.get(_PATH, params=filtered, headers=headers)
+            assert result.status_code == 200 and [row["fit_ap_id"] for row in result.json()["items"]] == [device]
+            assert client.get(_PATH + "/summary", params=filtered, headers=headers).json()["inventory_count"] == 1
+        named = params | {"station": "TEST station"}
+        assert client.get(_PATH + "/summary", params=named, headers=headers).json()["inventory_count"] == 2
+        assert client.get(_PATH, params=named | {"station_id": str(other_org)}, headers=headers).status_code == 400
+        assert client.get(_PATH + "/summary", params=params | {"station_id": "01"}, headers=headers).status_code == 400

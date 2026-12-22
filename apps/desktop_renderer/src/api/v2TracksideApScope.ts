@@ -9,6 +9,7 @@ export const TRACKSIDE_AP_COLUMNS = [
 export type TracksideApColumn = typeof TRACKSIDE_AP_COLUMNS[number][0]
 
 export interface TracksideApBusinessScope { siteId: IntegerWireId; launchId: string }
+export interface TracksideApFilters { apName?: string; station?: string; stationId?: IntegerWireId }
 export interface TracksideApBusinessRow {
   fit_ap_id: IntegerWireId
   ac_id: IntegerWireId | null
@@ -54,20 +55,22 @@ export function tracksideApId(value: unknown): string {
   if (typeof value === 'string' && /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n) return value
   throw new Error('轨旁 AP 整数身份无效')
 }
-function tracksideFilterParams(scope: TracksideApBusinessScope, filters: { apName?: string; station?: string }): URLSearchParams {
+function tracksideFilterParams(scope: TracksideApBusinessScope, filters: TracksideApFilters): URLSearchParams {
   if (!/^[a-f0-9]{32}$/.test(scope.launchId)) throw new Error('轨旁 AP 启动范围无效')
   const params = new URLSearchParams({ site_id: tracksideApId(scope.siteId), requested_launch_id: scope.launchId })
   if (filters.apName) params.set('ap_name', filters.apName)
+  if (filters.station && filters.stationId !== undefined) throw new Error('站点名称与身份不能同时筛选')
   if (filters.station) params.set('station', filters.station)
+  if (filters.stationId !== undefined) params.set('station_id', tracksideApId(filters.stationId))
   return params
 }
-export function tracksideApPath(scope: TracksideApBusinessScope, after?: IntegerWireId, filters: { apName?: string; station?: string } = {}): string {
+export function tracksideApPath(scope: TracksideApBusinessScope, after?: IntegerWireId, filters: TracksideApFilters = {}): string {
   const params = tracksideFilterParams(scope, filters)
   params.set('limit', String(PAGE_LIMIT))
   if (after !== undefined) params.set('after_id', tracksideApId(after))
   return `/api/v2/integer/catalog/trackside-ap?${params}`
 }
-export function tracksideApSummaryPath(scope: TracksideApBusinessScope, filters: { apName?: string; station?: string } = {}): string {
+export function tracksideApSummaryPath(scope: TracksideApBusinessScope, filters: TracksideApFilters = {}): string {
   return `/api/v2/integer/catalog/trackside-ap/summary?${tracksideFilterParams(scope, filters)}`
 }
 export function assertTracksideApSummary(scope: TracksideApBusinessScope, summary: TracksideApInventorySummary): void {

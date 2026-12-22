@@ -671,9 +671,11 @@ describe('TracksideApBusinessView mounted behavior', () => {
       .mockResolvedValueOnce(first)
       .mockReturnValueOnce(new Promise<NativePage>((resolve) => { completeLate = resolve }))
       .mockResolvedValueOnce({ ...first, site_id: b.siteId, launch_id: b.launchId, items: [], next_cursor: null })
-    nativeApi.listIntegerCatalogOrganizations.mockImplementation(async (siteId: string) => ({
+    nativeApi.listIntegerCatalogOrganizations.mockImplementation(async (siteId: string, options: { afterId?: string }) => ({
       site_id: siteId, launch_id: platformMocks.runtimeBinding?.launchId,
-      items: [{ org_id: 1, name: 'TEST station', kind: 'station' }], has_more: false, next_cursor: null,
+      items: options.afterId ? [{ org_id: 2, name: 'TEST station', kind: 'depot', parent_org_id: null }]
+        : [{ org_id: 1, name: 'TEST station', kind: 'station', parent_org_id: null }],
+      has_more: !options.afterId, next_cursor: options.afterId ? null : 1,
     }))
     const wrapper = await mountView()
     expect(wrapper.find('[data-testid="native-trackside-workspace"]').exists()).toBe(true)
@@ -689,11 +691,13 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(wrapper.text()).toContain('基础资料统计，不代表在线率')
     expect(wrapper.text()).not.toContain(String(row.fit_ap_id))
     await wrapper.get('input[placeholder="AP 名称（全局）"]').setValue('unplanned')
-    await wrapper.get('select').setValue('TEST station')
+    expect(wrapper.get('select').text()).toContain('TEST station · 车站')
+    expect(wrapper.get('select').text()).toContain('TEST station · 车辆段')
+    await wrapper.get('select').setValue('org:1')
     await buttons(wrapper, '查询')[0].trigger('click')
     await flushPromises()
-    expect(nativeApi.getTracksideApBusinessPage.mock.calls[1][1]).toMatchObject({ apName: 'unplanned', station: 'TEST station' })
-    expect(nativeApi.getTracksideApInventorySummary.mock.calls[1][1]).toMatchObject({ apName: 'unplanned', station: 'TEST station' })
+    expect(nativeApi.getTracksideApBusinessPage.mock.calls[1][1]).toMatchObject({ apName: 'unplanned', station: '', stationId: '1' })
+    expect(nativeApi.getTracksideApInventorySummary.mock.calls[1][1]).toMatchObject({ apName: 'unplanned', station: '', stationId: '1' })
     await buttons(wrapper, '下一页')[0].trigger('click')
     const late = nativeApi.getTracksideApBusinessPage.mock.calls[2][1]
     expect(late.after).toBe(row.fit_ap_id)
