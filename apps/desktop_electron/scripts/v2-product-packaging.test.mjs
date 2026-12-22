@@ -140,6 +140,24 @@ test('does not pass pnpm.cmd as a direct Windows executable', async () => {
   }
 })
 
+test('runs pnpm.mjs through Node when pnpm provides npm_execpath', async () => {
+  const root = await mkdtemp(join(tmpdir(), 'netconsole-v2-pnpm-mjs-invocation-'))
+  try {
+    const pnpm = join(root, 'pnpm.mjs')
+    await writeFile(pnpm, 'console.log(process.argv[2])')
+    const nodePath = 'C:\\Program Files\\nodejs\\node.exe'
+    const invocation = createPnpmInvocation(['--version'], {
+      env: { npm_execpath: pnpm },
+      platform: 'win32',
+      nodePath,
+    })
+    assert.equal(invocation.command, nodePath)
+    assert.deepEqual(invocation.args, [pnpm, '--version'])
+  } finally {
+    await rm(root, { recursive: true, force: true })
+  }
+})
+
 test('diagnoses the exact NSIS template path limit before invoking the builder', () => {
   const longPath = `C:\\${'x'.repeat(WINDOWS_MAX_PATH)}`
   assert.match(nsisTemplatePathDiagnostic(longPath), /V2_NSIS_TEMPLATE_PATH_TOO_LONG/u)

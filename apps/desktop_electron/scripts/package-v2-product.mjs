@@ -86,10 +86,10 @@ export function createPnpmInvocation(
     if (!isAbsolute(candidate) || !existsSync(candidate)) {
       throw new Error(`${configured ? V2_PNPM_PATH_ENV : 'npm_execpath'} must point to an existing absolute pnpm CLI`)
     }
-    if (platform !== 'win32' || /\.(?:c?js)$/iu.test(candidate)) {
+    if (platform !== 'win32' || /\.(?:c?js|mjs)$/iu.test(candidate)) {
       return {
-        command: platform === 'win32' && /\.(?:c?js)$/iu.test(candidate) ? nodePath : candidate,
-        args: platform === 'win32' && /\.(?:c?js)$/iu.test(candidate) ? [candidate, ...args] : args,
+        command: platform === 'win32' && /\.(?:c?js|mjs)$/iu.test(candidate) ? nodePath : candidate,
+        args: platform === 'win32' && /\.(?:c?js|mjs)$/iu.test(candidate) ? [candidate, ...args] : args,
       }
     }
     const comspec = env.ComSpec || env.COMSPEC || 'cmd.exe'
