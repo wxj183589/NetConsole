@@ -229,5 +229,17 @@ independent historical read grant.
 The bounded owner stops at its finite observation capacity or elapsed
 window. This does not certify unseen subprocess output or a complete
 continuous Heartbeat task. No renderer input issues approval, changes the
-scope or grants a subsequent run. The product Host route and an independent
-operator provisioning mechanism remain separate integration tasks.
+scope or grants a subsequent run. The managed product child forwards only the verified primary Host
+factory with its exact live-Static enrollment, so the Catalog does not
+pin the peer writer's History as a read-only snapshot. Conflicting
+collector Static pins do not widen Heartbeat authority. The authenticated
+`/api/v2/integer/heartbeat` routes accept only current `site_id` and
+`launch_id`: GET `status`, `readback` and `facts`, POST `start` (202)
+and `stop`. No POST payload is accepted; GET never constructs or starts
+a native owner. Current-run readback exposes only synchronously verified
+business facts, not Raw, proof digests or authority, and rechecks the
+fixed grant after drain. Revocation does not suppress stop/cleanup.
+Closing or switching the owned Catalog signals stop and never announces
+a confirmed close when Heartbeat ownership is unconfirmed. The separate
+independent operator provisioning mechanism and prior-history read
+authorization remain prerequisites rather than self-issued grants.
