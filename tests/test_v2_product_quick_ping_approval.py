@@ -309,8 +309,13 @@ def test_prior_run_reader_requires_independent_exact_evidence_after_restart(enro
         read()
 
 
-@pytest.mark.parametrize("matching,drained", [(True, True), (True, False), (False, True)])
-def test_successful_product_start_discloses_only_exact_approved_history_task_ids(enrolled, monkeypatch, matching, drained):
+@pytest.mark.parametrize("matching,drained,witness_status", [
+    (True, True, "PERSISTED"), (True, True, "NOT_REQUESTED"), (True, True, "UNCONFIRMED"),
+    (True, False, None), (False, True, None),
+])
+def test_product_start_discloses_only_exact_task_scope_and_witness_status(
+    enrolled, monkeypatch, matching, drained, witness_status,
+):
     f = enrolled
     host, live = owner.ProductCollectorApprovalProvider().bind(f.selection, f.receipt, _LAUNCH)
     assert host is not None and live is not None and host.quick_ping_history is not None
@@ -330,7 +335,13 @@ def test_successful_product_start_discloses_only_exact_approved_history_task_ids
     completion = PublishedQuickPingCompletion(expected.start.approved_admission, _LAUNCH, "a" * 64, 3)
     monkeypatch.setattr(cls, "run_verified", lambda self: calls.append(self.approval) or completion)
     persisted = []
-    monkeypatch.setattr(owner, "persist_product_quick_ping_completion", lambda *a, **_k: persisted.append(a[-1]) or True)
+    def save(*args, **_kwargs):
+        persisted.append(args[-1])
+        if witness_status == "UNCONFIRMED":
+            raise OSError("private file path must not appear in the response")
+        return witness_status == "PERSISTED"
+
+    monkeypatch.setattr(owner, "persist_product_quick_ping_completion", save)
     confirmations = iter([drained, True])
     monkeypatch.setattr(cls, "release_after_confirmed_exit", lambda self: next(confirmations))
     monkeypatch.setattr(catalog, "open_pinned_live_static_catalog_scope", static_only)
@@ -346,14 +357,18 @@ def test_successful_product_start_discloses_only_exact_approved_history_task_ids
         )
     if matching and drained:
         assert result.status_code == 200 and calls == [expected]
-        assert result.json()["task_id"] == 15 and result.json()["session_id"] == 16
+        assert result.json() == {
+            "model": "netconsole-v2-integer", "schema_version": 1,
+            "site_id": str(_SITE), "launch_id": _LAUNCH, "status": "completed", "facts": 3,
+            "task_id": 15, "session_id": 16, "completion_witness": witness_status,
+        }
         assert app.state.quick_ping_completion is completion
-        assert app.state.quick_ping_completion_witness == "PERSISTED" and persisted == [completion]
-        assert completion.facts_sha256 not in result.text
+        assert app.state.quick_ping_completion_witness == witness_status and persisted == [completion]
+        assert completion.facts_sha256 not in result.text and "private file path" not in result.text
     else:
         assert result.status_code == (503 if matching else 403)
         assert calls == ([expected] if matching else [])
-        assert "task_id" not in result.json()
+        assert not {"task_id", "session_id", "completion_witness"} & result.json().keys()
         assert not hasattr(app.state, "quick_ping_completion") and not persisted
 
 
