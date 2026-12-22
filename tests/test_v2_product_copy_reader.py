@@ -1,20 +1,20 @@
 """Real isolated copy -> separate read approval -> authenticated Catalog and indexed History."""
 
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, contextmanager
 from hashlib import sha256
 import json
-import sqlite3
 
 import pytest
 from fastapi.testclient import TestClient
 
 from netconsole.backend import v2_product_copy_reader as reader
 from netconsole.backend.v2_persistent_copy_catalog import open_v2_stopped_copy_catalog
-from netconsole.repositories import v2_integer_foundation as foundation
 from netconsole.storage.v2_persistent_bootstrap import HeldPrivateWindowsDirectory
-from test_v2_integer_site_copy_read import _directory_rows, copied_site, copy_destination, stopped_source  # noqa: F401
+from test_v2_integer_site_copy_read import (
+    _directory_rows, _seed_copy_reader_http_fixture,
+    copied_site, copy_destination, stopped_source,  # noqa: F401
+)
 from test_v2_product_closed_site_copy import approved_closed_copy  # noqa: F401
-from test_v2_persistent_history_index import _hb
 
 _TOKEN = "s"*32
 _LAUNCH = "f"*32
@@ -25,18 +25,7 @@ _PREFIX = "/api/v2/integer"
 @pytest.fixture
 def reader_copy(approved_closed_copy, monkeypatch):  # noqa: F811
     f = approved_closed_copy
-    # Real existing synthetic business schema and bounded indexed History.
-    with closing(sqlite3.connect(f.source.directory / "static.sqlite3")) as db, db:
-        device = db.execute("SELECT device_id FROM devices").fetchone()[0]
-        db.execute("INSERT INTO management_addresses(address_id,device_id,role,address) VALUES (?,?,?,?)",
-                   (2, device, "PRIMARY", "192.0.2.9"))
-    with closing(sqlite3.connect(f.source.directory / "history.sqlite3")) as db, db:
-        db.execute(foundation._HEARTBEAT_FACTS_DDL)
-        db.execute(foundation._HEARTBEAT_HISTORY_RANGE_DDL)
-        db.executemany("INSERT INTO heartbeat_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", [
-            _hb(10, 1, "2026-12-22T08:00:00.000+08:00", site=f.source.site_id),
-            _hb(10, 2, "2026-12-22T00:10:00.000+00:00", site=f.source.site_id),
-        ])
+    device = _seed_copy_reader_http_fixture(f.source)
     source_before = _directory_rows(f.source.directory)
     assert f.consume() == "a"*32
     f.close()
