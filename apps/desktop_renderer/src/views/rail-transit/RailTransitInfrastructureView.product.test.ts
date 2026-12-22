@@ -51,9 +51,9 @@ beforeEach(() => {
   })
 })
 
-async function open() {
+async function open(query = "") {
   const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/rail-transit/infrastructure', component: View }] })
-  await router.push('/rail-transit/infrastructure'); await router.isReady()
+  await router.push('/rail-transit/infrastructure' + query); await router.isReady()
   return mount(View, { global: { plugins: [router], directives: { loading: () => undefined }, stubs: {
     DeviceGroupPanel: { props: ['organizationTree'], emits: ['select'], template: '<aside><button data-testid="station" @click="$emit(\'select\',[organizationTree[0].children[0].id])">{{organizationTree[0]?.children[0]?.label}}</button></aside>' },
     NcDataTable: { props: ['data'], template: '<div v-for="row in data" :key="row.device_id">{{row.name}} · {{row.primary_address}}<slot name="cell-actions" :row="row"/></div>' },
@@ -76,6 +76,28 @@ async function enterCreate(wrapper: Awaited<ReturnType<typeof open>>) {
 }
 
 describe('mature native organization workspace', () => {
+  it('resolves the scoped organization deep link only after trusted organization GET, by actual name not an ID field', async () => {
+    const wrapper = await open('?org_id=' + highId + '&org_site=' + site + '&org_launch=' + launch)
+    await flushPromises()
+    expect(m.list.mock.lastCall?.[1].organization).toBe(highId)
+    expect(wrapper.get('button[aria-pressed="true"]').text()).toBe('节点信息')
+    expect(wrapper.text()).toContain('Demo Station')
+    expect(wrapper.text()).not.toContain(highId)
+    wrapper.unmount()
+  })
+  it('rejects another launch and nonexistent organization rather than silently selecting a numeric collision', async () => {
+    const stale = await open('?org_id=' + highId + '&org_site=' + site + '&org_launch=' + 'b'.repeat(32))
+    await flushPromises()
+    expect(stale.text()).toContain('组织定位已过期')
+    expect(m.list.mock.calls.every(call => call[1].organization === '')).toBe(true)
+    stale.unmount()
+    m.list.mockClear()
+    const missing = await open('?org_id=999&org_site=' + site + '&org_launch=' + launch)
+    await flushPromises()
+    expect(missing.text()).toContain('当前局点未找到所选组织')
+    expect(m.list.mock.calls.every(call => call[1].organization === '')).toBe(true)
+    missing.unmount()
+  })
   it('requires actual write readiness and confirms a new real integer organization by scoped paginated GET', async () => {
     m.ready.mockResolvedValue({ ...ready, write_enabled: true })
     const id = '9007199254740996'

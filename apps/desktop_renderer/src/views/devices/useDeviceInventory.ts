@@ -22,6 +22,7 @@ export function useDeviceInventory(scope: InventoryScope) {
   const loaded = ref(false)
   const error = ref('')
   const organizationError = ref('')
+  const organizationsLoaded = ref(false)
   const selected = ref('')
   const detail = ref<InventoryDetail>()
   const detailLoading = ref(false)
@@ -48,6 +49,7 @@ export function useDeviceInventory(scope: InventoryScope) {
     const request = orgRequest = new AbortController()
     const site = scope.expectedSiteId, launch = scope.expectedLaunchId
     organizations.value = []
+    organizationsLoaded.value = false
     organizationError.value = ''
     const items: IntegerCatalogOrganization[] = []
     try {
@@ -60,6 +62,7 @@ export function useDeviceInventory(scope: InventoryScope) {
         if (!result.has_more) {
           organizationTree(items)
           organizations.value = items
+          organizationsLoaded.value = true
           return
         }
         if (result.next_cursor === null || (afterId !== undefined && BigInt(result.next_cursor) <= BigInt(afterId))) throw new Error('组织分页状态无效')
@@ -153,7 +156,7 @@ export function useDeviceInventory(scope: InventoryScope) {
   onBeforeUnmount(stop)
 
   return {
-    rows, organizations, tree, names, searchInput, group, kind, size, page, next, loading, loaded, error, organizationError,
+    rows, organizations, organizationsLoaded, tree, names, searchInput, group, kind, size, page, next, loading, loaded, error, organizationError,
     selected, detail, detailLoading, detailError, load, loadOrganizations, searchDevices, selectGroup,
     previousPage, nextPage, showDetail, closeDetail,
   }

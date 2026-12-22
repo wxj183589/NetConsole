@@ -9,10 +9,10 @@ import { identity } from '../../../views/devices/deviceInventoryIdentity'
 import type { InventoryDevice } from '../../../api/v2DeviceInventory'
 import { organizationCreateKinds, useOrganizationInventoryCreate } from './useOrganizationInventoryCreate'
 
-const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; siteName: string }>()
+const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; siteName: string; requestedOrgId?: string; requestedSiteId?: string; requestedLaunchId?: string }>()
 const inventory = useDeviceInventory(props)
 const {
-  rows, organizations, tree, names, group, searchInput, size, page, next, loading, loaded,
+  rows, organizations, organizationsLoaded, tree, names, group, searchInput, size, page, next, loading, loaded,
   error, organizationError, selected, detail, detailLoading, detailError,
   load, loadOrganizations, searchDevices, selectGroup, previousPage, nextPage, showDetail, closeDetail,
 } = inventory
@@ -48,7 +48,35 @@ const gapText = computed(() => ({
   relations: '工程关系的编辑与变更暂未接入 V2。',
   history: '组织变更历史暂未接入 V2。',
 }[activeTab.value as 'engineering' | 'relations' | 'history'] ?? ''))
-function choose(selection: string[]) { activeTab.value = 'devices'; selectGroup(selection) }
+const locationError = ref('')
+let appliedLink = ''
+function choose(selection: string[]) { locationError.value = ''; activeTab.value = 'devices'; selectGroup(selection) }
+watch(() => [props.requestedOrgId, props.requestedSiteId, props.requestedLaunchId,
+  props.expectedSiteId, props.expectedLaunchId, organizationsLoaded.value], () => {
+  if (props.requestedOrgId === undefined) {
+    if (appliedLink) choose([])
+    appliedLink = ''
+    return
+  }
+  const key = JSON.stringify([props.requestedOrgId, props.requestedSiteId, props.requestedLaunchId, props.expectedSiteId, props.expectedLaunchId])
+  if (key === appliedLink) return
+  if (props.requestedSiteId !== props.expectedSiteId || props.requestedLaunchId !== props.expectedLaunchId) {
+    appliedLink = key
+    choose([])
+    locationError.value = '组织定位已过期，请在当前局点重新选择组织。'
+    return
+  }
+  if (!organizationsLoaded.value) return
+  appliedLink = key
+  const selectedNode = organizations.value.find(item => identity(item.org_id) === props.requestedOrgId)
+  if (!selectedNode) {
+    choose([])
+    locationError.value = '当前局点未找到所选组织，请重新选择。'
+    return
+  }
+  choose([identity(selectedNode.org_id)])
+  activeTab.value = 'node-info'
+}, { immediate: true })
 const writer = useOrganizationInventoryCreate(props, () => organizations.value, loadOrganizations, id => {
   choose([id]); activeTab.value = 'node-info'
 })
@@ -71,6 +99,7 @@ watch(() => [props.expectedSiteId, props.expectedLaunchId], () => { activeTab.va
       <el-button disabled title="组织批量操作尚未接入">批量操作</el-button>
     </header>
     <el-alert v-if="notice" :title="notice.text" :type="notice.type" :closable="false" />
+    <el-alert v-if="locationError" :title="locationError" type="warning" :closable="false" />
     <el-alert v-if="organizationError" :title="organizationError" type="error" :closable="false" />
     <div class="workbench-columns" :class="{ 'navigation-collapsed': collapsed }">
       <nav class="organization" aria-label="组织结构树">

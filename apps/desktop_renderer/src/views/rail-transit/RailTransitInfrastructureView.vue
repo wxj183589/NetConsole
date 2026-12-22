@@ -102,7 +102,10 @@ onBeforeRouteLeave(() => workbench.value?.confirmRelationshipNavigation() ?? tru
   <section class="rail-infrastructure" data-testid="infrastructure-page">
     <template v-if="productMode">
       <InfrastructureCatalogWorkbench v-if="scope" :key="`${scope.siteId}:${scope.launchId}`"
-        :expected-site-id="scope.siteId" :expected-launch-id="scope.launchId" :site-name="scope.siteName" />
+        :expected-site-id="scope.siteId" :expected-launch-id="scope.launchId" :site-name="scope.siteName"
+        :requested-org-id="typeof route.query.org_id === 'string' ? route.query.org_id : route.query.org_id === undefined ? undefined : ''"
+        :requested-site-id="typeof route.query.org_site === 'string' ? route.query.org_site : undefined"
+        :requested-launch-id="typeof route.query.org_launch === 'string' ? route.query.org_launch : undefined" />
       <el-alert v-else-if="productError" :title="productError" type="error" :closable="false" />
       <el-skeleton v-else :rows="6" animated />
       <el-button v-if="productError" @click="loadProductScope">重试</el-button>
