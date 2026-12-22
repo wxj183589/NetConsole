@@ -748,7 +748,6 @@ def test_windows_native_writer_stops_on_publication_failure_and_preserves_commit
     if failure_call == 1:
         # A realistic large Static store must not be rejected by a fixed
         # one-MiB full-file header probe. This is synthetic TEST data only.
-        from contextlib import closing
         with closing(seed_site._open("static", writable=True)) as connection, connection:
             connection.executemany(
                 "INSERT INTO devices(name,kind) VALUES (?,?)",
