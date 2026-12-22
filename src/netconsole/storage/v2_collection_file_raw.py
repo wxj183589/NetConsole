@@ -1,4 +1,4 @@
-"""Private POSIX TEST store for actual product V2 collection ports."""
+"""Private isolated TEST store for actual product V2 collection ports."""
 
 from __future__ import annotations
 
@@ -84,10 +84,22 @@ def _fsync(path: Path) -> None:
 
 
 def _read(path: Path, limit: int) -> bytes:
+    # Windows has no O_NOFOLLOW. Check the directory entry before and after
+    # opening so a reparse-point swap cannot redirect a receipt read.
+    path_info = path.lstat()
+    if (
+        not stat.S_ISREG(path_info.st_mode) or _is_reparse(path_info)
+        or path_info.st_nlink != 1 or not _owned(path_info)
+    ):
+        raise ValueError("unsafe or oversized durable file")
     flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     with os.fdopen(os.open(path, flags), "rb") as handle:
         info = os.fstat(handle.fileno())
-        if not stat.S_ISREG(info.st_mode) or _is_reparse(info) or info.st_nlink != 1 or not _owned(info) or info.st_size > limit:
+        if (
+            not stat.S_ISREG(info.st_mode) or _is_reparse(info) or info.st_nlink != 1
+            or not _owned(info) or info.st_size > limit
+            or (info.st_dev, info.st_ino) != (path_info.st_dev, path_info.st_ino)
+        ):
             raise ValueError("unsafe or oversized durable file")
         data = handle.read(limit + 1)
         if len(data) != info.st_size:

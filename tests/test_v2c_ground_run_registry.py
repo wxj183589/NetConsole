@@ -4,27 +4,36 @@ import json
 import os
 import subprocess
 import sys
+import tempfile
+from pathlib import Path
 from threading import Event
 from time import monotonic, sleep
 
 import pytest
 
 from netconsole.core.v2_collection_engine import CollectionIssue, CollectionMode, CollectionProgress
+from netconsole.core.runtime_environment import repository_workspace_root
 from netconsole.services.ground_unattended.application_service import GroundUnattendedError
 from netconsole.services.v2_ground_run_registry import GroundRunRegistry
 
-pytestmark = pytest.mark.skipif(os.name != "posix", reason="private POSIX TEST registry")
 CAPTURE = CollectionMode.COLLECT_ONLY
 REPLAY = CollectionMode.OFFLINE_REPLAY
 
 
 @pytest.fixture
 def paths(tmp_path, monkeypatch):
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "test")
     monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "0")
-    active, ledger = tmp_path / "active", tmp_path / "ledger"
-    active.mkdir(mode=0o700)
-    ledger.mkdir(mode=0o700)
-    return active, ledger
+    approved = repository_workspace_root() / "test-data" / "NetConsole" / "_runs"
+    task = approved / "v2-ground-registry"
+    task.mkdir(parents=True, exist_ok=True)
+    with tempfile.TemporaryDirectory(dir=task) as run:
+        root = Path(run)
+        active, ledger = root / "active", root / "ledger"
+        active.mkdir(mode=0o700)
+        ledger.mkdir(mode=0o700)
+        monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(active))
+        yield active, ledger
 
 
 def wait_until(worker, site, mode, run_id, states):
@@ -161,7 +170,15 @@ assert entered.wait(2)
 print(response.run_id, flush=True)
 os._exit(23)
 """
-    cp = subprocess.run([sys.executable, "-c", script, str(active), str(ledger)], capture_output=True, text=True, timeout=9, check=False)
+    child_env = os.environ.copy()
+    source_root = str(Path(__file__).resolve().parents[1] / "src")
+    child_env["PYTHONPATH"] = os.pathsep.join(
+        value for value in (source_root, child_env.get("PYTHONPATH", "")) if value
+    )
+    cp = subprocess.run(
+        [sys.executable, "-c", script, str(active), str(ledger)],
+        capture_output=True, text=True, timeout=9, check=False, env=child_env,
+    )
     assert cp.returncode == 23, cp.stderr
     run_id = cp.stdout.strip()
     assert json.loads((ledger / "runs.json").read_text(encoding="utf-8"))["runs"][0]["state"] == "RUNNING"
@@ -172,6 +189,13 @@ os._exit(23)
         assert json.loads((ledger / "runs.json").read_text(encoding="utf-8"))["runs"][0]["state"] == "FAILED"
     finally:
         assert recovered.close()
+    # Recovery must release the Windows registry lock before the next process
+    # (or the next desktop backend instance) opens the same ledger.
+    reopened = GroundRunRegistry(ledger, active_data_root=active)
+    try:
+        assert reopened.status("site-a", CAPTURE, run_id).state == "FAILED"
+    finally:
+        assert reopened.close()
 
 
 def test_path_and_environment_guards(paths, tmp_path, monkeypatch):
@@ -180,13 +204,20 @@ def test_path_and_environment_guards(paths, tmp_path, monkeypatch):
     child.mkdir(mode=0o700)
     with pytest.raises(ValueError, match="outside"):
         GroundRunRegistry(child, active_data_root=active)
-    (tmp_path / "link").symlink_to(ledger, target_is_directory=True)
+    link = ledger.parent / "link"
+    link.symlink_to(ledger, target_is_directory=True)
     with pytest.raises(ValueError, match="Reparse"):
-        GroundRunRegistry(tmp_path / "link", active_data_root=active)
-    ledger.chmod(0o755)
-    with pytest.raises(ValueError, match="private"):
-        GroundRunRegistry(ledger, active_data_root=active)
-    ledger.chmod(0o700)
+        GroundRunRegistry(link, active_data_root=active)
+    if os.name == "nt":
+        regular = ledger.parent / "regular"
+        regular.write_bytes(b"not a directory")
+        with pytest.raises(ValueError, match="private registry directory"):
+            GroundRunRegistry(regular, active_data_root=active)
+    else:
+        ledger.chmod(0o755)
+        with pytest.raises(ValueError, match="private"):
+            GroundRunRegistry(ledger, active_data_root=active)
+        ledger.chmod(0o700)
     registry = GroundRunRegistry(ledger, active_data_root=active)
     try:
         monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "1")
@@ -199,6 +230,22 @@ def test_path_and_environment_guards(paths, tmp_path, monkeypatch):
     (ledger / "runs.json").chmod(0o600)
     with pytest.raises(ValueError, match="storage"):
         GroundRunRegistry(ledger, active_data_root=active)
+
+
+def test_reparse_registry_lock_is_rejected_without_leaking_the_handle(paths):
+    active, ledger = paths
+    registry = GroundRunRegistry(ledger, active_data_root=active)
+    assert registry.close()
+    lock = ledger / ".runs.lock"
+    enrolled = ledger.parent / "enrolled.lock"
+    lock.rename(enrolled)
+    lock.symlink_to(enrolled)
+    try:
+        with pytest.raises(ValueError, match="registry lock"):
+            GroundRunRegistry(ledger, active_data_root=active)
+    finally:
+        lock.unlink()
+        enrolled.rename(lock)
 
 
 def test_second_mode_can_run_in_parallel_but_same_mode_cannot_double_start(paths):
@@ -230,22 +277,31 @@ def test_second_mode_can_run_in_parallel_but_same_mode_cannot_double_start(paths
 
 def test_unconfirmed_post_replace_receipt_is_interrupted_not_accepted(paths, monkeypatch):
     import stat
+    import netconsole.services.v2_ground_run_registry as registry_module
 
     active, ledger = paths
     registry = GroundRunRegistry(ledger, active_data_root=active)
     called = Event()
     original = os.fsync
+    original_directory_sync = registry_module._fsync
     def fail_directory_sync(fd):
         if stat.S_ISDIR(os.fstat(fd).st_mode):
             raise OSError("directory durability unconfirmed")
         return original(fd)
-    monkeypatch.setattr(os, "fsync", fail_directory_sync)
+    if os.name == "nt":
+        monkeypatch.setattr(
+            registry_module, "_fsync",
+            lambda path: (_ for _ in ()).throw(OSError("directory durability unconfirmed")),
+        )
+    else:
+        monkeypatch.setattr(os, "fsync", fail_directory_sync)
     try:
         with pytest.raises(GroundUnattendedError) as error:
             registry.submit("site-a", CAPTURE, lambda _: called.set())
         assert error.value.status_code == 503 and not called.is_set()
     finally:
         monkeypatch.setattr(os, "fsync", original)
+        monkeypatch.setattr(registry_module, "_fsync", original_directory_sync)
         assert registry.close()
     unconfirmed = json.loads((ledger / "runs.json").read_text(encoding="utf-8"))["runs"][0]
     recovered = GroundRunRegistry(ledger, active_data_root=active)

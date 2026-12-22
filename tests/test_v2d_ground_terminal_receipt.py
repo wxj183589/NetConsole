@@ -56,9 +56,13 @@ def deny(*_args, **_kwargs):
 
 @pytest.fixture
 def setup(monkeypatch):
-    for name in ("bind", "connect", "connect_ex"):
-        monkeypatch.setattr(socket.socket, name, deny)
-    monkeypatch.setattr(socket, "getaddrinfo", deny)
+    # POSIX TestClient uses an in-process transport without a loopback socket.
+    # Windows Proactor uses socketpair() to build its event loop; the managed
+    # stop/archive test installs the narrower device-socket guard itself.
+    if os.name != "nt":
+        for name in ("bind", "connect", "connect_ex"):
+            monkeypatch.setattr(socket.socket, name, deny)
+        monkeypatch.setattr(socket, "getaddrinfo", deny)
     for key in (
         "NETCONSOLE_V2_REPOSITORY_PROFILE",
         "NETCONSOLE_DEV_REAL_DATA",

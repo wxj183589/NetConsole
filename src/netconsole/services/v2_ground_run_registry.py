@@ -6,6 +6,7 @@ product Task Center migration is part of this TEST-only registry.
 from __future__ import annotations
 
 import json
+import errno
 import os
 import re
 import stat
@@ -54,6 +55,10 @@ def _private(info: os.stat_result, *, directory: bool = False) -> bool:
     return stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1
 
 
+def _is_reparse(info: os.stat_result) -> bool:
+    return bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
 def _valid_scope(site: str, mode: CollectionMode) -> bool:
     return (
         type(site) is str and _SITE.fullmatch(site) is not None
@@ -68,7 +73,7 @@ class GroundRunRegistry:
         self, root: Path, *, active_data_root: Path, max_workers: int = 2, max_history: int = 128,
     ) -> None:
         if not _test_only() or not Path(root).is_absolute() or not Path(active_data_root).is_absolute():
-            raise ValueError("explicit POSIX TEST registry paths required")
+            raise ValueError("explicit isolated TEST registry paths required")
         if (type(max_workers) is not int or not 1 <= max_workers <= 4
                 or type(max_history) is not int or not max_workers <= max_history <= _MAX_ROWS):
             raise ValueError("invalid bounded job limits")
@@ -126,15 +131,21 @@ class GroundRunRegistry:
             path = self.root / _LOCK
             fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_BINARY)
             try:
+                existing = path.lstat()
+                if _is_reparse(existing):
+                    raise ValueError("invalid registry lock file")
                 if os.fstat(fd).st_size == 0:
                     os.write(fd, b"0")
                     os.fsync(fd)
                 os.lseek(fd, 0, os.SEEK_SET)
                 if not _private(os.fstat(fd)):
                     raise ValueError("invalid registry lock file")
+                _bound_file_path(self.root, _LOCK, _identity(os.fstat(fd)))
                 msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
-            except BaseException:
+            except BaseException as exc:
                 os.close(fd)
+                if os.name == "nt" and isinstance(exc, PermissionError):
+                    raise BlockingIOError(errno.EAGAIN, "registry lock is already held") from exc
                 raise
             return fd
         import fcntl
@@ -187,11 +198,13 @@ class GroundRunRegistry:
             fd = os.open(stage, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_BINARY)
         else:
             fd = os.open(_STAGE, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=self._dir_fd)
+        stage_identity = _identity(os.fstat(fd)) if os.name == "nt" else None
         with os.fdopen(fd, "wb") as stream:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
         if os.name == "nt":
+            _bound_file_path(self.root, _STAGE, stage_identity)
             os.replace(stage, self.root / _LEDGER)
             _fsync(self.root)
         else:
@@ -482,12 +495,17 @@ def _ledger_bytes(directory: int) -> tuple[bytes, tuple[int, int]]:
 
 def _ledger_bytes_path(root: Path) -> tuple[bytes, tuple[int, int]]:
     path = root / _LEDGER
+    path_info = path.lstat()
+    if not _private(path_info) or _is_reparse(path_info):
+        raise ValueError("invalid registry ledger storage")
     flags = os.O_RDONLY | os.O_BINARY
     fd = os.open(path, flags)
     with os.fdopen(fd, "rb") as stream:
         before = os.fstat(stream.fileno())
         if not _private(before) or before.st_size > _MAX_BYTES:
             raise ValueError("invalid registry ledger storage")
+        if _identity(before) != _identity(path_info):
+            raise ValueError("registry ledger changed during open")
         content = stream.read(_MAX_BYTES + 1)
         after = os.fstat(stream.fileno())
         if (len(content) != before.st_size or before.st_size != after.st_size
@@ -671,6 +689,7 @@ class GroundTerminalRunReader:
 
             self._check_directory(None)
             lock_path = self.root / _LOCK
+            _bound_file_path(self.root, _LOCK, self.pin.lock_identity)
             with lock_path.open("r+b") as lock:
                 handle = lock.fileno()
                 info = os.fstat(handle)

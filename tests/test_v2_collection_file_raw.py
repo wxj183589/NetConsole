@@ -29,7 +29,9 @@ def sink(monkeypatch):
     task.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(dir=task) as work:
         root = Path(work).resolve()
-        monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(root / "active"))
+        active = root.parent / f"{root.name}-active"
+        active.mkdir()
+        monkeypatch.setenv("NETCONSOLE_DATA_ROOT", str(active))
         yield FileReceiptSink(root / "v2-capture", item().key.stream)
 
 
@@ -57,6 +59,22 @@ def test_conflict_missing_body_and_production_guard(sink, monkeypatch):
     monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE", "1")
     with pytest.raises(ValueError, match="TEST"):
         sink.commit(item(2))
+
+
+def test_reparse_receipt_is_rejected_before_windows_follow(sink):
+    first = item()
+    sink.commit(first)
+    raw, _ = sink._locations(first.key)
+    target = sink.root.parent / "unrelated.raw"
+    target.write_bytes(first.capture.payload)
+    raw.unlink()
+    raw.symlink_to(target)
+    try:
+        with pytest.raises(ValueError, match="unsafe"):
+            sink.replay(first.key)
+    finally:
+        raw.unlink()
+        target.unlink()
 
 
 def test_body_without_receipt_cannot_be_replayed_but_identical_may_resume(sink, monkeypatch):

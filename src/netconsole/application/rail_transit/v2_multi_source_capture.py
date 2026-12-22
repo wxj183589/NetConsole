@@ -201,7 +201,7 @@ def execute_capture_plan(
     Adapters must respect their finite remaining I/O timeout and the shared
     stop token. A noncooperating lane keeps the managed task outstanding.
     """
-    if (os.name != "posix" or runtime_mode() is not RuntimeMode.TEST
+    if (os.name not in {"posix", "nt"} or runtime_mode() is not RuntimeMode.TEST
             or os.environ.get("NETCONSOLE_ALLOW_PRODUCTION_WRITE") != "0"
             or os.environ.get("NETCONSOLE_COLLECTION_MODE", "").strip().casefold() != "disabled"):
         raise ValueError("explicit isolated TEST with legacy collection disabled required")
