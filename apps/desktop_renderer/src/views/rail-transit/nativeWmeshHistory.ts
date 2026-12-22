@@ -1,11 +1,11 @@
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
 import type { IntegerSyslogHistoryFact, IntegerSyslogHistoryPage, IntegerSyslogHistoryScope, IntegerSyslogHistoryScopeDiscovery } from '../../api/v2IntegerSyslog'
 
-export type NativeWmeshEventType = 'MESH_ACTIVELINK_SWITCH' | 'MESH_LINKUP' | 'MESH_LINKDOWN'
+export type NativeWmeshEventType = 'MESH_ACTIVELINK_SWITCH' | 'MESH_LINKUP' | 'MESH_LINKDOWN' | 'MR_LOG'
 export interface NativeWmeshBinding { siteId: string; launchId: string }
 export interface NativeWmeshSelection {
   deviceId: string; addressId: string; address: string; role: 'PRIMARY' | 'BACKUP'
-  startTime: string; endTime: string; eventType?: NativeWmeshEventType
+  startTime: string; endTime: string; eventType?: NativeWmeshEventType; keyword?: string
 }
 
 export function isWireId(value: unknown): value is IntegerWireId {
@@ -41,7 +41,9 @@ export function selectNativeWmeshHistory(binding: NativeWmeshBinding, expected: 
     throw new Error('Syslog 历史来源、范围或分页证据不一致，未显示结果。')
   }
   const eventType = selection.eventType ?? 'MESH_ACTIVELINK_SWITCH'
-  if (!['MESH_ACTIVELINK_SWITCH', 'MESH_LINKUP', 'MESH_LINKDOWN'].includes(eventType)) throw new Error('不支持的 WMESH 事件类型。')
+  if (!['MESH_ACTIVELINK_SWITCH', 'MESH_LINKUP', 'MESH_LINKDOWN', 'MR_LOG'].includes(eventType)) throw new Error('不支持的 MR 日志或 WMESH 事件类型。')
+  const keyword = selection.keyword?.trim().toLowerCase() ?? ''
+  if (keyword.length > 256) throw new Error('日志搜索词不能超过 256 个字符。')
   const from = BigInt(Date.parse(selection.startTime)) * 1_000_000n
   const until = BigInt(Date.parse(selection.endTime)) * 1_000_000n
   let previous = 0n
@@ -57,7 +59,8 @@ export function selectNativeWmeshHistory(binding: NativeWmeshBinding, expected: 
     if (received >= from && received < until && row.mapping_state === 'MAPPED'
         && isWireId(row.device_id) && String(row.device_id) === selection.deviceId
         && isWireId(row.address_id) && String(row.address_id) === selection.addressId && row.source_ip === selection.address
-        && row.radio_event?.family === 'WMESH' && row.radio_event.event_type === eventType) selected.push(row)
+        && (eventType === 'MR_LOG' || (row.radio_event?.family === 'WMESH' && row.radio_event.event_type === eventType))
+        && (!keyword || (typeof row.message === 'string' && row.message.toLowerCase().includes(keyword)))) selected.push(row)
   }
   return selected
 }
@@ -84,12 +87,12 @@ export function nativeWmeshEvidenceCsv(rows: readonly IntegerSyslogHistoryFact[]
     return new Date(Number(wholeSeconds * 1000n)).toISOString().replace(/\.000Z$/, `.${String(ns % 1_000_000_000n).padStart(9, '0')}Z`)
   }
   const header = ['MR 设备', '管理地址角色', '来源 IP', '接收时间 UTC', '设备钟原文', '设备时间（带偏移）', '传输协议',
-    '事件类型', '解析状态', '切出 Peer', 'Peer', '报告 RSSI', '切出报告 RSSI', '接口', '物理状态', '原因代码',
+    '事件类型', '无线事件解析状态', 'Syslog 格式', 'Syslog 解析状态', '切出 Peer', 'Peer', '报告 RSSI', '切出报告 RSSI', '接口', '物理状态', '原因代码',
     '主链路切换原因代码', '切出链路缺失', '日志内容']
   const lines = rows.map(row => {
     const radio = row.radio_event
     return [deviceName, selection.role === 'PRIMARY' ? '主用' : '备用', row.source_ip, utc(row.received_ns), row.reported_time_text,
-      row.device_time_with_offset, row.transport, radio?.event_type, radio?.state, radio?.previous_peer_mac, radio?.peer_mac,
+      row.device_time_with_offset, row.transport, radio?.event_type, radio?.state, row.format, row.parse_state, radio?.previous_peer_mac, radio?.peer_mac,
       radio?.reported_rssi, radio?.previous_reported_rssi, radio?.interface_name, radio?.physical_state, radio?.reason_code,
       radio?.switch_reason_code, radio?.old_active_link_missing, row.message].map(cell).join(',')
   })
