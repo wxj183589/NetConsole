@@ -29,12 +29,14 @@ from threading import Event
 from time import perf_counter_ns, process_time_ns
 
 from netconsole.core.runtime_environment import test_data_root_base
+from netconsole.core.v2_history_index_scope import HistoryIndexSelection, history_epoch_millis, history_utc_millis
 from netconsole.core.test_storage import safe_path
 from netconsole.repositories.v2_integer_foundation import (
     _FORMAL_QUICK_PING_SCHEMA,
     _build_integer_site,
 )
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.repositories import v2_persistent_history_index as history_index
 from netconsole.repositories.v2_persistent_quick_ping_admission import AdmittedQuickPing, QuickPingAdmission
 from netconsole.repositories import v2_persistent_quick_ping_facts as qp
 from netconsole.repositories import v2_persistent_heartbeat_facts as hb
@@ -309,10 +311,103 @@ def run_heartbeat_selection(folder, reads):
         "integrity": "PASS", "scope": "Same 32-slot exact selection; repository read only. Baseline 32 separate read-only connections, candidate one read-only transaction. No cache, real Raw bytes or native Windows authority benchmark."
     }
 
+
+def run_history_range(folder, volume, reads):
+    """Indexed real metadata page vs a same-data hypothetical scan, not old product."""
+    folder.mkdir()
+    _build_integer_site(folder, SITE, include_formal_quick_ping=True, include_formal_heartbeat=True)
+    path = folder / "history.sqlite3"
+    site = _ReadOnlySite(folder, SITE, Event())
+    offsets = (timezone.utc, timezone(timedelta(hours=8)), timezone(timedelta(hours=-5)))
+
+    def with_offset(row, n):
+        stamp = datetime.fromisoformat(row[9]).astimezone(offsets[n % 3]).isoformat(timespec="milliseconds")
+        return (*row[:9], stamp, *row[10:])
+
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA synchronous=FULL")
+        started = perf_counter_ns()
+        sessions = (volume + 2) // 3
+        for begin in range(1, sessions + 1, 1024):
+            with db:
+                db.executemany(QP_INSERT, (with_offset(row, session + row[1])
+                    for session in range(begin, min(sessions + 1, begin + 1024)) for row in qp_rows(session)))
+        for begin in range(1, volume + 1, 3072):
+            with db:
+                db.executemany(HB_INSERT, (with_offset(hb_row(i), i) for i in range(begin, min(volume + 1, begin + 3072))))
+        seed_ms = milliseconds(started)
+    size = path.stat().st_size
+    device, address, role = target(17)
+    result = {"history_bytes_with_indexes": size, "heartbeat_rows": volume, "quick_ping_rows": sessions * 3,
+              "seed_ms_with_indexes": round(seed_ms, 3)}
+    for kind in ("QUICK_PING", "HEARTBEAT"):
+        table, index, _ddl, key, seq, task, launch = history_index._KINDS[kind]
+        expr = history_index._HISTORY_RECEIVED_MS
+        window = HistoryIndexSelection(kind, device, address, role,
+                                       history_utc_millis(START.isoformat()),
+                                       history_utc_millis((START + timedelta(days=14)).isoformat()))
+        fields = f"{key},{seq},site_id,source_id,generation_id,device_id,address_id,role,received_at,{expr},{task},{launch}"
+        predicate = f"WHERE device_id=? AND address_id=? AND role=? AND {expr}>=? AND {expr}<?"
+        args = (device, address, role, history_epoch_millis(window.received_from), history_epoch_millis(window.received_before))
+        scan = f"SELECT {fields} FROM {table} NOT INDEXED {predicate}"
+        order = f" ORDER BY {expr},{key},{seq}"
+        indexed = scan.replace("NOT INDEXED", f"INDEXED BY {index}")
+        with closing(site._open("history")) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            expected = tuple(history_index._item_from_row(row) for row in db.execute(scan + order, args))
+            plans = {"scan": db.execute("EXPLAIN QUERY PLAN " + scan + order + " LIMIT 33", args).fetchall(),
+                     "indexed": db.execute("EXPLAIN QUERY PLAN " + indexed + order + " LIMIT 33", args).fetchall()}
+            assert len(expected) > 32
+        times, cpu = [[], []], [0, 0]
+        hashes = [sha256(), sha256()]
+        positions = [0, len(expected) // 2, max(0, len(expected) - 20)]
+        for i in range(reads):
+            position = positions[i % len(positions)]
+            cursor = expected[position - 1].cursor() if position else None
+            params = args
+            where = ""
+            if cursor is not None:
+                where = f" AND ({expr},{key},{seq})>(?,?,?)"
+                ms = history_epoch_millis(cursor.received_utc)
+                params = (*args[:3], ms, args[4], ms, cursor.collection_id, cursor.sequence)
+            for variant in ((0, 1) if i % 2 == 0 else (1, 0)):
+                cp, start = process_time_ns(), perf_counter_ns()
+                if variant == 0:
+                    with closing(site._open("history")) as db:
+                        db.execute("PRAGMA trusted_schema=OFF")
+                        data = db.execute(scan + where + order + " LIMIT 33", params).fetchall()
+                    actual = tuple(history_index._item_from_row(row) for row in data[:32]), len(data) > 32
+                else:
+                    actual = history_index.read_history_index(site, window, after=cursor, limit=32)
+                times[variant].append(milliseconds(start))
+                cpu[variant] += process_time_ns() - cp
+                assert actual == (expected[position:position + 32], position + 32 < len(expected))
+                hashes[variant].update(repr(actual).encode("utf-8"))
+        assert hashes[0].hexdigest() == hashes[1].hexdigest()
+        page_sizes = [len(expected[p:p + 32]) for p in positions]
+        averages = sum(page_sizes[i % 3] for i in range(reads)) / reads
+        result[kind] = {"matched_rows": len(expected), "page_sizes": page_sizes,
+                        "scan": metrics(times[0], cpu[0], averages),
+                        "indexed": metrics(times[1], cpu[1], averages), "identical_digest": hashes[0].hexdigest(),
+                        "query_plans": plans}
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+        db.execute("DROP INDEX quick_ping_history_range")
+        db.execute("DROP INDEX heartbeat_history_range")
+        db.commit()
+        db.execute("VACUUM")
+    result["history_bytes_after_drop_and_vacuum"] = path.stat().st_size
+    result["index_and_layout_delta_bytes"] = size - path.stat().st_size
+    result["integrity"] = "PASS"
+    result["process_max_rss_kib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
+    return result
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--reads", type=int, default=1000)
     parser.add_argument("--writes", type=int, default=100)
+    parser.add_argument("--history-range-only", action="store_true",
+                        help="Measure actual indexed metadata range vs equivalent hypothetical scan")
     parser.add_argument("--heartbeat-selections-only", action="store_true",
                         help="Compare the real bounded 32-slot exact History read on a fresh synthetic store")
     args = parser.parse_args()
@@ -328,7 +423,14 @@ def main():
               "sqlite": sqlite3.sqlite_version, "cpu_count": os.cpu_count(),
               "scope": "Repository calls with new SQLite connection each read and FULL/DELETE commit, OS filesystem cache uncontrolled; not Windows native Raw or real devices / end-to-end. Deterministic synthetic receipt strings, exact Fact content validated; same database for read A/B. Timed calls exclude synthetic argument construction and output digest/outer equality checks. Linux /proc/self/io bytes are process-attributed filesystem I/O, not physical device telemetry."}
     with tempfile.TemporaryDirectory(prefix="history-", dir=root) as temp:
-        if args.heartbeat_selections_only:
+        if args.history_range_only:
+            report["scope"] = ("Same generated History and exact absolute offset-aware target/range/cursor metadata. "
+                               "Baseline is an equivalent hypothetical SQL scan, not a pre-existing product route. "
+                               "Candidate actual repository includes scope/index verification; no native Windows/Raw/device timing. "
+                               "OS filesystem cache uncontrolled; storage delta includes VACUUM layout.")
+            report["100k_per_kind"] = run_history_range(Path(temp) / "range100k", 100000, args.reads)
+            report["500k_per_kind"] = run_history_range(Path(temp) / "range500k", 500000, args.reads)
+        elif args.heartbeat_selections_only:
             report["heartbeat_selection"] = run_heartbeat_selection(Path(temp) / "hb-selection", args.reads)
         else:
             report["100k"] = run(Path(temp) / "100k", 16667, 50000, args.reads, args.writes)
