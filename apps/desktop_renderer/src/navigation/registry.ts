@@ -134,7 +134,8 @@ export function visibleNavigation(
 }
 
 const V2_PRODUCT_NAVIGATION_IDS = new Set([
-  'device-records', 'devices', 'rail', 'rail.ground-unattended',
+  'device-records', 'devices', 'ac', 'ac.controllers', 'rail', 'rail.infrastructure',
+  'rail.trackside-ap-business', 'rail.ground-unattended', 'rail.ground-unattended-replay',
   'device-tasks', 'tasks', 'maintenance', 'settings',
 ])
 
