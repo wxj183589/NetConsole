@@ -251,3 +251,104 @@ def test_optional_history_capability_does_not_rebuild_existing_sites(tmp_path):
     assert history.read_bytes()==original
     with closing(sqlite3.connect(history)) as db:
         assert db.execute("SELECT 1 FROM sqlite_schema WHERE name='mr_mesh_link_observations'").fetchone() is None
+
+
+def test_private_mr_dispatch_captures_raw_and_projects_history(native_mr, monkeypatch):
+    from netconsole.backend import v2_product_mr_mesh_dispatch as dispatch_module
+    from netconsole.backend.v2_product_mr_mesh_dispatch import HostMrMeshDispatch, MrMeshDispatchBinding
+    from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+
+    site, slot, raw, receipt, events, _ = native_mr
+    monkeypatch.setattr(dispatch_module, "pin_persistent_windows_root", mesh.pin_persistent_windows_root)
+    monkeypatch.setattr(dispatch_module, "_reserve_persistent_v2_collector", mesh._reserve_persistent_v2_collector)
+
+    def flush(path, payload):
+        events.append(path.name)
+        with path.open("rb+") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+
+    monkeypatch.setattr(
+        dispatch_module,
+        "_publish_approved_empty_pair",
+        lambda root, folder, **kwargs: _publish_approved_empty_pair(
+            root, folder, write_and_flush=flush, **kwargs,
+        ),
+    )
+
+    class Host:
+        host = "192.0.2.12"
+
+        def __init__(self):
+            self.calls = []
+
+        def send_command_timing(self, command_string, **kwargs):
+            self.calls.append((command_string, kwargs))
+            return _RESPONSE.decode()
+
+    host = Host()
+    binding = MrMeshDispatchBinding(slot, "a" * 32)
+    budget = ResourceBudget()
+    dispatch = HostMrMeshDispatch(
+        binding, session=host, revalidate=lambda: binding, budget=budget,
+        sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
+    )
+    outcome = dispatch.run()
+    assert outcome.observations == 2
+    assert len(host.calls) == 1 and events == ["1.raw", "1.receipt"]
+    assert raw.read_bytes() == _RESPONSE
+    assert sha256(receipt.read_bytes()).hexdigest() == outcome.projection.receipt_sha256
+    with closing(site._open("tasks")) as db:
+        assert db.execute(
+            "SELECT operation,outcome,fact_count FROM collection_admissions WHERE task_id=11",
+        ).fetchone() == ("MR_MESH_LINK", "OBSERVED", 2)
+    assert dispatch.verify_owner_completed(outcome) == 2
+
+
+def test_private_mr_dispatch_retains_raw_when_task_changes(native_mr, monkeypatch):
+    from netconsole.backend import v2_product_mr_mesh_dispatch as dispatch_module
+    from netconsole.backend.v2_product_mr_mesh_dispatch import (
+        HostMrMeshDispatch, MrMeshDispatchBinding, MrMeshDispatchUnconfirmed,
+    )
+    from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+
+    site, slot, raw, _, events, _ = native_mr
+    monkeypatch.setattr(dispatch_module, "pin_persistent_windows_root", mesh.pin_persistent_windows_root)
+    monkeypatch.setattr(dispatch_module, "_reserve_persistent_v2_collector", mesh._reserve_persistent_v2_collector)
+
+    def flush(path, payload):
+        events.append(path.name)
+        with path.open("rb+") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+
+    monkeypatch.setattr(
+        dispatch_module,
+        "_publish_approved_empty_pair",
+        lambda root, folder, **kwargs: _publish_approved_empty_pair(
+            root, folder, write_and_flush=flush, **kwargs,
+        ),
+    )
+
+    class Host:
+        host = "192.0.2.12"
+
+        def send_command_timing(self, *_args, **_kwargs):
+            with closing(site._open("tasks", writable=True)) as db, db:
+                db.execute("UPDATE tasks SET state='PREPARATION_ABANDONED' WHERE task_id=11")
+            return _RESPONSE.decode()
+
+    binding = MrMeshDispatchBinding(slot, "a" * 32)
+    budget = ResourceBudget()
+    dispatch = HostMrMeshDispatch(
+        binding, session=Host(), revalidate=lambda: binding, budget=budget,
+        sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
+    )
+    with pytest.raises(MrMeshDispatchUnconfirmed) as caught:
+        dispatch.run()
+    assert caught.value.projection.slot == slot
+    assert raw.read_bytes() == _RESPONSE and events == ["1.raw", "1.receipt"]
+    with closing(site._open("history")) as db:
+        assert db.execute("SELECT count(*) FROM mr_mesh_link_observations").fetchone() == (0,)
