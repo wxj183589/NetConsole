@@ -443,3 +443,62 @@ test('credential IPC sender must be the exact live isolated modal main frame and
   closed = true
   assert.equal(isTrustedFitApPromptSender({sender:webContents,senderFrame:frame}, modal, url), false)
 })
+
+test('actual product child opens only exact independently selected copy digest and no writer surface', {
+  skip: process.platform === 'win32' || /\s/u.test(process.execPath),
+}, async () => {
+  const root = await mkdtemp(join(tmpdir(), 'netconsole-v2-copy-read-'))
+  const executable = join(root, 'synthetic-copy.mjs')
+  const digest = 'a'.repeat(64)
+  const siteId = '9007199254740993'
+  await writeFile(executable, `#!${process.execPath}
+import {createServer} from 'node:http'
+import {createInterface} from 'node:readline'
+const input = createInterface({input:process.stdin})
+let server
+let started = false
+const emit = event => process.stdout.write(JSON.stringify(event) + '\\n')
+input.on('line', line => {
+  const command = JSON.parse(line)
+  if (!started) {
+    if (command.copy_reader_digest !== '${digest}' || command.requested_site_id !== undefined
+        || !/^[a-f0-9]{32}$/.test(command.launch_id)) { process.exit(2); return }
+    started = true
+    server = createServer((req, res) => {
+      if (req.url !== '/api/v2/integer/ready' || req.headers['x-netconsole-session'] !== command.session_token) {
+        res.writeHead(403).end(); return
+      }
+      res.setHeader('Cache-Control', 'no-store')
+      res.end(JSON.stringify({model:'netconsole-v2-integer',schema_version:1,status:'ready',
+        profile:'persistent-readonly',site_id:'${siteId}',launch_id:command.launch_id}))
+    })
+    server.listen(0,'127.0.0.1', () => emit({event:'listening',port:server.address().port,
+      site_id:'${siteId}',site_choices:['${siteId}'],requested_launch_id:command.launch_id,
+      launch_id:command.launch_id,stopped_copy_readonly:true}))
+  } else if (command.command === 'shutdown') {
+    input.close()
+    server.close(() => emit({event:'closed'}))
+    server.closeAllConnections()
+  }
+})
+`, { mode: 0o700 })
+  const approved = { operatorDirectory: join(root, 'NetConsole-V2-Operator'), pythonExecutable: executable, backendSourceRoot: root }
+  let owned
+  try {
+    await assert.rejects(launchApprovedCatalog(approved, { surface:'product', copyReaderDigest:digest, requestedSiteId:'1' }), /selection/)
+    await assert.rejects(launchApprovedCatalog(approved, { surface:'catalog', copyReaderDigest:digest }), /selection/)
+    owned = await launchApprovedCatalog(approved, { surface:'product', copyReaderDigest:digest, timeoutMs:3000 })
+    assert.equal(owned.copyReadonly, true)
+    assert.equal(owned.siteId, siteId)
+    assert.deepEqual(owned.siteChoices, [siteId])
+    assert.equal(owned.copyStoppedSite, undefined)
+    assert.equal(owned.exportStaticSnapshot, undefined)
+    assert.equal(owned.provideFitApCredential, undefined)
+    assert.equal(owned.copyReaderScope, undefined)
+    await owned.close()
+  } finally {
+    await owned?.close()
+    await unlink(executable)
+    await rmdir(root)
+  }
+})

@@ -128,3 +128,74 @@ def test_copy_reader_rejects_unapproved_identity_or_manifest(reader_copy, fault)
             with open_v2_stopped_copy_catalog(enrollment, manifest, session_token=_TOKEN, launch_id=_LAUNCH):
                 pytest.fail("unapproved copy opened")
     assert _directory_rows(result.directory) == before
+
+
+@pytest.mark.parametrize("valid", [True, False])
+def test_product_copy_child_actual_private_pipe_and_http_never_selects_original(reader_copy, monkeypatch, valid):
+    import os
+    from contextlib import nullcontext
+    from io import StringIO
+    from threading import Event, Thread
+    import httpx
+    import uvicorn
+    from netconsole.backend import v2_persistent_catalog_child as child
+    from netconsole.backend import v2_persistent_copy_catalog as copy_app
+    from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider
+
+    f, result, _, operator, record, stage, source_before, copy_before = reader_copy
+    stage(record)
+    with reader.hold_approved_product_copy_reader(operator) as (enrollment, _):
+        digest = reader.copy_reader_binding(enrollment)
+    def forbidden(*_args, **_kwargs):
+        pytest.fail("copy-only child must never read original source or bind its collectors")
+
+    monkeypatch.setattr(child, "read_fixed_catalog_selection", forbidden)
+    monkeypatch.setattr(child, "read_approved_catalog_receipt", forbidden)
+    monkeypatch.setattr(ProductCollectorApprovalProvider, "bind", forbidden)
+    monkeypatch.setattr(child, "_mount_fixed_renderer", lambda *_a, **_kw: None)
+    monkeypatch.setattr(copy_app, "pin_operator_private_windows_profile", lambda *_: nullcontext())
+    ready = Event()
+    startup = uvicorn.Server.startup
+
+    async def observed_start(server, *args, **kwargs):
+        await startup(server, *args, **kwargs)
+        if server.started:
+            ready.set()
+    monkeypatch.setattr(uvicorn.Server, "startup", observed_start)
+    read_fd, write_fd = os.pipe()
+    output, exit_codes = StringIO(), []
+    with os.fdopen(read_fd) as incoming, os.fdopen(write_fd, "w") as sender:
+        receiver = Thread(target=lambda: exit_codes.append(child.serve_from_parent(
+            incoming, output, product_approval_provider=ProductCollectorApprovalProvider(),
+        )), daemon=True)
+        receiver.start()
+        try:
+            sender.write(json.dumps({
+                "schema": 1, "profile": "persistent-readonly", "session_token": _TOKEN,
+                "operator_directory": str(operator), "launch_id": _LAUNCH,
+                "copy_reader_digest": digest if valid else "0"*64,
+            }) + "\n")
+            sender.flush()
+            if valid:
+                assert ready.wait(5), output.getvalue()
+                listening = json.loads(output.getvalue().splitlines()[0])
+                assert listening["stopped_copy_readonly"] is True
+                assert listening["site_choices"] == [str(result.site_id)]
+                assert "export_directory" not in listening and "fit_ap_credential_scope" not in listening
+                base = f"http://127.0.0.1:{listening['port']}"
+                response = httpx.get(base + _PREFIX + "/catalog/devices", params={"site_id": str(result.site_id)},
+                                     headers=_HEADERS, timeout=5, trust_env=False)
+                assert response.json()["items"][0]["name"] == "Copied switch"
+                assert httpx.post(base + _PREFIX + "/catalog/devices", json={}, headers=_HEADERS,
+                                  timeout=5, trust_env=False).status_code == 405
+                sender.write('{"command":"shutdown"}\n')
+                sender.flush()
+            receiver.join(10)
+        finally:
+            sender.close()
+            receiver.join(10)
+    assert not receiver.is_alive() and exit_codes == [0 if valid else 1]
+    events = [json.loads(line) for line in output.getvalue().splitlines()]
+    assert events[-1] == {"event": "closed" if valid else "startup-blocked"}
+    assert _directory_rows(f.source.directory) == source_before
+    assert _directory_rows(result.directory) == copy_before

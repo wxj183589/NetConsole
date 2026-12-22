@@ -5,15 +5,21 @@ source database, or generic path/SQL API. Stable Catalog/Facts queries are
 shared with the normal product; only the HTTP read surface is bound here.
 """
 
-from contextlib import contextmanager
+from contextlib import ExitStack, closing, contextmanager
 import re
 import sqlite3
+import socket
+from threading import Thread
+
+import uvicorn
 
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 from starlette.responses import JSONResponse
 
 from netconsole.backend.desktop_session import DesktopSessionMiddleware
 from netconsole.backend.v2_persistent_catalog import _optional_id, _read_catalog, _wire_item, _wire_page
+from netconsole.backend.v2_product_copy_reader import copy_reader_binding, hold_approved_product_copy_reader
+from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
 from netconsole.backend.v2_persistent_fit_ap_optical import install_persistent_fit_ap_optical_route
 from netconsole.backend.v2_persistent_history_index import _id, _wire_cursor, _wire_item as _wire_history_item
 from netconsole.backend.v2_persistent_switch_lldp import install_persistent_switch_lldp_route
@@ -186,4 +192,44 @@ def open_v2_stopped_copy_catalog(
         yield app
 
 
-__all__ = ["open_v2_stopped_copy_catalog"]
+def serve_stopped_copy_from_parent(
+    control, output, *, operator, request, read_control, event, mount_renderer,
+):
+    """The actual managed product child copy-only mode, with no source enrollment or writer."""
+    with ExitStack() as held:
+        enrollment, manifest = held.enter_context(hold_approved_product_copy_reader(operator))
+        if copy_reader_binding(enrollment) != request["copy_reader_digest"]:
+            raise PermissionError("copy reader approval changed since native confirmation")
+        app = held.enter_context(open_v2_stopped_copy_catalog(
+            enrollment, manifest, session_token=request["session_token"], launch_id=request["launch_id"],
+        ))
+        held.enter_context(pin_operator_private_windows_profile(operator / "catalog-runtime"))
+        mount_renderer(app)
+        listener = held.enter_context(closing(socket.socket(socket.AF_INET, socket.SOCK_STREAM)))
+        listener.bind(("127.0.0.1", 0))
+        server = uvicorn.Server(uvicorn.Config(
+            app, access_log=False, log_config=None, proxy_headers=False, lifespan="off",
+            timeout_keep_alive=3, timeout_graceful_shutdown=5, limit_concurrency=16,
+        ))
+
+        def stop():
+            try:
+                # No copy, export, mutation or collection commands exist.
+                read_control(control)
+            except (OSError, ValueError):
+                pass
+            finally:
+                server.should_exit = True
+
+        event(output, "listening", port=listener.getsockname()[1], site_id=str(enrollment.site_id),
+              site_choices=[str(enrollment.site_id)], requested_launch_id=request["launch_id"],
+              launch_id=request["launch_id"], stopped_copy_readonly=True)
+        Thread(target=stop, name="v2-copy-readonly-control", daemon=True).start()
+        server.run(sockets=[listener])
+        if not server.started:
+            return 1
+    event(output, "closed")
+    return 0
+
+
+__all__ = ["open_v2_stopped_copy_catalog", "serve_stopped_copy_from_parent"]

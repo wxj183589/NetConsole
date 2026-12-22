@@ -57,4 +57,17 @@ def hold_approved_product_copy_reader(operator: Path):
         yield enrollment, manifest
 
 
-__all__ = ["hold_approved_product_copy_reader"]
+def copy_reader_binding(enrollment: TrustedStoppedSiteCopyEnrollment) -> str:
+    """Bind the exact independent reader preview selected by the native operator."""
+    if type(enrollment) is not TrustedStoppedSiteCopyEnrollment:
+        raise ValueError("copy reader binding needs independently approved enrollment")
+    return sha256(json.dumps({
+        "directory": str(enrollment.directory), "site_id": str(enrollment.site_id),
+        "destination_volume_id": enrollment.destination_volume_id,
+        "destination_file_id": enrollment.destination_file_id,
+        "destination_parent_file_id": enrollment.approved_destination_parent_file_id,
+        "source_manifest_sha256": enrollment.approved_manifest_sha256,
+    }, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()).hexdigest()
+
+
+__all__ = ["hold_approved_product_copy_reader", "copy_reader_binding"]

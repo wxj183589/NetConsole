@@ -55,7 +55,23 @@ export async function startSelectedPersistentCatalog(
     const approved = await loadApproved()
     if (!approved || !('operatorDirectory' in approved)) throw new Error('Catalog activation unavailable')
     await runCatalogSiteWindows({
-      launch: (requestedSiteId) => launchApprovedCatalog(approved, { requestedSiteId, surface }),
+      launch: async (requestedSiteId) => {
+        if (requestedSiteId?.startsWith('copy:')) {
+          try {
+            return await launchApprovedCatalog(approved, {
+              copyReaderDigest: requestedSiteId.slice(5), surface, timeoutMs: 600_000,
+            })
+          } catch (error) {
+            await app.whenReady()
+            await dialog.showMessageBox({
+              type: 'warning', message: '独立副本未能打开。请核实单独的只读许可及来源清单。',
+              detail: '不会写入副本或使用旧版数据库。如原局点已安全关闭，将按原有恢复流程重新核验。',
+            })
+            throw error
+          }
+        }
+        return launchApprovedCatalog(approved, { requestedSiteId, surface })
+      },
       present: (owned) => presentPersistentCatalog(owned, window => { currentWindow = window }, () => stopping, surface),
       isStopping: () => stopping,
       onCloseUnconfirmed: async () => {
@@ -221,6 +237,25 @@ async function presentPersistentCatalog(
       },
     })
   }
+  if (surface === 'product' && owned.copyReaderScope && !owned.copyReadonly) {
+    const copyReader = owned.copyReaderScope
+    fileMenu.push({
+      label: '打开已独立批准的整站副本（只读）…',
+      click: () => {
+        if (fileActionPending || !isCurrent()) return
+        fileActionPending = (async () => {
+          const result = await dialog.showMessageBox(window, {
+            type: 'question', message: `关闭当前局点后只读打开副本局点 ${copyReader.siteId}？`,
+            detail: `独立批准的副本：${copyReader.directory}\n不会写入副本或启动采集。大规模完整性核验可能需要数分钟。`,
+            buttons: ['取消', '打开副本'], defaultId: 0, cancelId: 0, noLink: true,
+          })
+          if (result.response !== 1 || !isCurrent()) return
+          nextSite = 'copy:' + copyReader.digest
+          window.close()
+        })().catch(() => undefined).finally(() => { fileActionPending = undefined })
+      },
+    })
+  }
   if (fileMenu.length) menu.push({ label: '文件', submenu: fileMenu })
   menu.push(catalogSiteMenu(owned, siteId => {
     if (!fileActionPending && isCurrent()) {
@@ -228,7 +263,7 @@ async function presentPersistentCatalog(
       window.close()
     }
   }))
-  if (surface === 'product') {
+  if (surface === 'product' && !owned.copyReadonly) {
     const showPreparationNotice = (notice: Electron.MessageBoxOptions) => {
       if (!fileActionPending && isCurrent()) {
         fileActionPending = dialog.showMessageBox(window, notice).then(() => undefined)
