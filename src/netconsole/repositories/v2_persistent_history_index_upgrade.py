@@ -1,4 +1,4 @@
-"""Only the exact two V2 History metadata indexes; explicit stopped maintenance."""
+"""Exact stopped V2 History index or single optional MR table maintenance."""
 
 from contextlib import closing
 from dataclasses import dataclass
@@ -8,7 +8,8 @@ import sqlite3
 
 from netconsole.core.v2_history_index_scope import history_epoch_millis
 from netconsole.repositories.v2_integer_foundation import (
-    _HISTORY_RECEIVED_MS, _SCHEMA_VERSION, _verify_formal_heartbeat_schema, _verify_formal_quick_ping_schema,
+    _AC_MESH_LINK_DDL, _MR_MESH_LINK_DDL, _HISTORY_RECEIVED_MS, _SCHEMA_VERSION,
+    _verify_formal_heartbeat_schema, _verify_formal_quick_ping_schema,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 from netconsole.repositories.v2_persistent_history_index import _KINDS
@@ -24,6 +25,8 @@ _ORDER = {
     "quick_ping_facts": "session_id,probe_sequence",
     "heartbeat_facts": "run_id,sequence",
     "syslog_facts": "session_id,raw_stream_id,sequence",
+    "ac_mesh_link_observations": "session_id,sequence,ordinal",
+    "mr_mesh_link_observations": "session_id,sequence,ordinal",
 }
 _INDEXES = {value[1]: (value[0], value[2]) for value in _KINDS.values()}
 
@@ -66,8 +69,20 @@ def _index_state(db):
     return existing
 
 
-def _snapshot(db, site_id, kinds):
-    selected = _selected_tables(kinds)
+def _optional_mesh_schema(db):
+    present = set()
+    for table, ddl in (("ac_mesh_link_observations", _AC_MESH_LINK_DDL),
+                       ("mr_mesh_link_observations", _MR_MESH_LINK_DDL)):
+        row = db.execute("SELECT type,tbl_name,sql FROM sqlite_schema WHERE name=?", (table,)).fetchone()
+        if row is not None:
+            if row[:2] != ("table", table) or " ".join((row[2] or "").split()) != " ".join(ddl.split()):
+                raise ValueError("existing native Mesh-Link History schema differs from canonical capability")
+            present.add(table)
+    return present
+
+
+def _logical_snapshot(db, site_id, *, kinds=None, exclude_empty_mr=False):
+    selected = _selected_tables(kinds) if kinds is not None else set()
     if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [(site_id, "history", _SCHEMA_VERSION)]:
         raise ValueError("History maintenance site/domain/schema differs from approval")
     if "quick_ping_facts" in selected:
@@ -75,14 +90,23 @@ def _snapshot(db, site_id, kinds):
     if "heartbeat_facts" in selected:
         _verify_formal_heartbeat_schema(db)
     _index_state(db)
-    schema = tuple(row for row in db.execute(
+    optional = _optional_mesh_schema(db)
+    omit_mr = (exclude_empty_mr and "mr_mesh_link_observations" in optional
+               and db.execute("SELECT 1 FROM mr_mesh_link_observations LIMIT 1").fetchone() is None)
+    all_schema = tuple(db.execute(
         "SELECT type,name,tbl_name,sql FROM sqlite_schema ORDER BY type,name,tbl_name",
-    ) if row[1] not in _INDEXES)
+    ))
+    if omit_mr and any(row[2] == "mr_mesh_link_observations" and row[:2] != ("table", "mr_mesh_link_observations")
+                       for row in all_schema):
+        raise ValueError("MR Mesh-Link optional schema contains unexpected dependent objects")
+    schema = tuple(row for row in all_schema
+                   if (kinds is None or row[1] not in _INDEXES)
+                   and not (omit_mr and row[1] == "mr_mesh_link_observations"))
     tables = {name for kind, name, _, _ in schema if kind == "table"}
     if not selected <= tables or tables - _ORDER.keys() or any(kind not in {"table", "index"} for kind, *_ in schema):
         raise ValueError("unknown or incomplete formal V2 History schema; maintenance refused")
-    # Exclude only the two precisely verified optional indexes. All other
-    # schema, user_version, row contents and ID allocation records must match.
+    # The precise caller capability determines the sole schema exclusion. All
+    # other schema, user_version, rows and ID allocation records must match.
     version = db.execute("PRAGMA user_version").fetchone()[0]
     digest = sha256(_encode((version, schema)))
     counts = []
@@ -100,6 +124,34 @@ def _snapshot(db, site_id, kinds):
                 count += 1
         counts.append((table, count))
     return HistoryLogicalSnapshot(digest.hexdigest(), tuple(counts), version)
+
+
+def _snapshot(db, site_id, kinds):
+    return _logical_snapshot(db, site_id, kinds=kinds)
+
+
+@dataclass(frozen=True, slots=True)
+class MrMeshHistorySnapshot:
+    logical: HistoryLogicalSnapshot
+    present: bool
+    empty: bool
+
+
+@dataclass(frozen=True, slots=True)
+class MrMeshHistoryUpgradeResult:
+    created: bool
+    logical: HistoryLogicalSnapshot
+    schema_version_before: int
+    schema_version_after: int
+
+
+def _mr_mesh_snapshot(db, site_id):
+    present = "mr_mesh_link_observations" in _optional_mesh_schema(db)
+    empty = not present or db.execute("SELECT 1 FROM mr_mesh_link_observations LIMIT 1").fetchone() is None
+    # Include all existing schema and rows. Exclude only the single expected
+    # empty capability table, never any prior MR observations or other indexes.
+    logical = _logical_snapshot(db, site_id, exclude_empty_mr=True)
+    return MrMeshHistorySnapshot(logical, present, empty)
 
 
 def _integrity(db):
@@ -177,3 +229,60 @@ def _upgrade_history_indexes(site, history, kinds, *, backup, require_original_b
                 or db.execute("PRAGMA schema_version").fetchone()[0] != schema_after):
             raise RuntimeError("History index maintenance cold verification unconfirmed; preserve backup")
     return HistoryIndexUpgradeResult(missing, before, schema_before, schema_after)
+
+
+def read_mr_mesh_maintenance_snapshot(site):
+    with closing(site._open("history")) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("BEGIN")
+        _integrity(db)
+        return _mr_mesh_snapshot(db, site.site_id)
+
+
+def _add_mr_mesh_history(site, history, *, backup, require_original_backup_bytes):
+    """Fixed additive table under the existing independently held native maintenance lease."""
+    if type(backup) is not MrMeshHistorySnapshot or not callable(require_original_backup_bytes):
+        raise ValueError("independently verified MR Mesh-Link History backup required")
+    if not site.active() or history != site.directory / "history.sqlite3":
+        raise PermissionError("MR Mesh-Link History maintenance is outside held site")
+    _no_live_journals(history)
+    with closing(sqlite3.connect(history.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("PRAGMA synchronous=FULL")
+        if db.execute("PRAGMA journal_mode").fetchone() != ("delete",) or db.execute("PRAGMA synchronous").fetchone() != (2,):
+            raise ValueError("MR Mesh-Link History maintenance requires FULL rollback-format SQLite")
+        db.execute("BEGIN IMMEDIATE")
+        try:
+            _integrity(db)
+            before = _mr_mesh_snapshot(db, site.site_id)
+            if before.logical != backup.logical or (backup.present and not before.present) or (
+                before.present and not backup.present and not before.empty
+            ):
+                raise ValueError("MR Mesh-Link History contents differ from independently verified backup")
+            schema_before = db.execute("PRAGMA schema_version").fetchone()[0]
+            created = not before.present
+            if created:
+                if require_original_backup_bytes() is not True:
+                    raise ValueError("MR Mesh-Link History bytes differ from stopped-source backup")
+                db.execute(_MR_MESH_LINK_DDL)
+            after = _mr_mesh_snapshot(db, site.site_id)
+            if not after.present or after.logical != before.logical or (created and not after.empty):
+                raise ValueError("History logical data changed during MR Mesh-Link additive maintenance")
+            _integrity(db)
+            schema_after = db.execute("PRAGMA schema_version").fetchone()[0]
+            if schema_after - schema_before != int(created):
+                raise ValueError("unexpected History schema generation change")
+            db.execute("COMMIT")
+        except BaseException:
+            if db.in_transaction:
+                db.execute("ROLLBACK")
+            raise
+    _no_live_journals(history)
+    with closing(site._open("history")) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("BEGIN")
+        _integrity(db)
+        if (_mr_mesh_snapshot(db, site.site_id) != after
+                or db.execute("PRAGMA schema_version").fetchone()[0] != schema_after):
+            raise RuntimeError("MR Mesh-Link History cold verification unconfirmed; preserve stopped backup")
+    return MrMeshHistoryUpgradeResult(created, before.logical, schema_before, schema_after)

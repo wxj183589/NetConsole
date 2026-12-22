@@ -309,3 +309,136 @@ def test_unindexable_timestamp_rejected_by_maintenance_snapshot(trial):
     with pytest.raises(ValueError, match="exact supported"):
         repository.read_history_logical_snapshot(_ReadOnlySite(trial.site, 12, Event()), _KINDS)
     assert _indexes(trial.history) == set()
+
+
+def _mr_approval(trial):
+    a = trial.approval
+    return maintenance.TrustedMrMeshHistoryMaintenanceApproval(
+        a.reservation, a.source, a.backup, a.static_file_id, a.history_file_id, "MR_MESH_LINK_HISTORY_V1",
+    )
+
+
+def _apply_mr(trial):
+    return maintenance.upgrade_approved_mr_mesh_history(_mr_approval(trial), trial.manifest, trial.owner)
+
+
+def test_mr_only_stopped_table_upgrade_keeps_existing_history_raw_and_backup(trial):
+    before = _fingerprints(trial.site, exclude_history=True)
+    backup = _fingerprints(trial.backup)
+    result = _apply_mr(trial)
+    assert result.created and result.schema_version_after - result.schema_version_before == 1
+    assert dict(result.logical.row_counts)["device_events"] == 1
+    with closing(sqlite3.connect(trial.history)) as db:
+        from netconsole.repositories.v2_integer_foundation import _MR_MESH_LINK_DDL
+        assert db.execute("SELECT sql FROM sqlite_schema WHERE name='mr_mesh_link_observations'").fetchone() == (_MR_MESH_LINK_DDL,)
+        assert db.execute("SELECT count(*) FROM mr_mesh_link_observations").fetchone() == (0,)
+        assert db.execute("SELECT seq FROM sqlite_sequence WHERE name='device_events'").fetchone() == (2,)
+    assert _indexes(trial.history) == set()  # no unrelated index changes
+    assert _fingerprints(trial.site, exclude_history=True) == before and _fingerprints(trial.backup) == backup
+    committed = trial.history.read_bytes()
+    again = _apply_mr(trial)
+    assert not again.created and again.logical == result.logical
+    assert again.schema_version_after == again.schema_version_before and trial.history.read_bytes() == committed
+    assert trial.owner.events == ["stop", "drain", "close", "release"] * 2
+
+
+def test_mr_only_grant_rejects_index_permission_and_wrong_root_before_stopping(trial):
+    before = _fingerprints(trial.site)
+    with pytest.raises(PermissionError, match="MR-only"):
+        maintenance.upgrade_approved_mr_mesh_history(trial.approval, trial.manifest, trial.owner)
+    with pytest.raises(PermissionError, match="explicit approval"):
+        maintenance.upgrade_approved_history_indexes(_mr_approval(trial), trial.manifest, trial.owner)
+    with pytest.raises(ValueError, match="MR-only"):
+        replace(_mr_approval(trial), capability="QUICK_PING")
+    with pytest.raises(ValueError, match="distinct"):
+        replace(_mr_approval(trial), backup=replace(trial.approval.backup, directory=trial.site))
+    assert _fingerprints(trial.site) == before and not trial.owner.events
+
+
+def test_mr_upgrade_refuses_corrupt_backup_or_source_raw_change(trial):
+    original = (trial.backup / "raw" / "capture.raw").read_bytes()
+    (trial.backup / "raw" / "capture.raw").write_bytes(b"bad")
+    before = _fingerprints(trial.site)
+    with pytest.raises(ValueError, match="copied site file"):
+        _apply_mr(trial)
+    assert not trial.owner.events and _fingerprints(trial.site) == before
+    (trial.backup / "raw" / "capture.raw").write_bytes(original)
+    (trial.site / "raw" / "capture.raw").write_bytes(b"x" * len(original))
+    current = _fingerprints(trial.site)
+    with pytest.raises(ValueError, match="source Raw evidence differs"):
+        _apply_mr(trial)
+    assert trial.owner.stopped and "release" not in trial.owner.events
+    assert _fingerprints(trial.site) == current
+
+
+def test_mr_upgrade_refuses_unconfirmed_drain_before_ddl(trial):
+    before = _fingerprints(trial.site)
+    trial.owner.drain = lambda: False
+    with pytest.raises(RuntimeError, match="drain is unconfirmed"):
+        _apply_mr(trial)
+    assert _fingerprints(trial.site) == before and "release" not in trial.owner.events
+
+
+def test_mr_upgrade_failure_after_ddl_before_commit_rolls_back(trial, monkeypatch):
+    before = _fingerprints(trial.site)
+    connect = sqlite3.connect
+
+    class Fault(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            result = super().execute(sql, *args, **kwargs)
+            if sql.startswith("CREATE TABLE mr_mesh_link_observations"):
+                raise sqlite3.OperationalError("injected after MR table DDL")
+            return result
+
+    def injected(path, *args, **kwargs):
+        if str(path).endswith("history.sqlite3?mode=rw"):
+            kwargs["factory"] = Fault
+        return connect(path, *args, **kwargs)
+
+    monkeypatch.setattr(repository.sqlite3, "connect", injected)
+    with pytest.raises(sqlite3.OperationalError, match="injected after"):
+        _apply_mr(trial)
+    assert _fingerprints(trial.site) == before
+    assert trial.owner.stopped and "release" not in trial.owner.events
+
+
+def test_mr_upgrade_postcommit_failure_retains_backup_and_stopped_owner(trial, monkeypatch):
+    before = _fingerprints(trial.site, exclude_history=True)
+    backup = _fingerprints(trial.backup)
+    original = _ReadOnlySite._open
+
+    def fail_cold(self, store):
+        if self.directory == trial.site and store == "history":
+            raise RuntimeError("injected MR cold verification failure")
+        return original(self, store)
+
+    monkeypatch.setattr(_ReadOnlySite, "_open", fail_cold)
+    with pytest.raises(RuntimeError, match="cold verification"):
+        _apply_mr(trial)
+    with closing(sqlite3.connect(trial.history)) as db:
+        assert db.execute("SELECT count(*) FROM mr_mesh_link_observations").fetchone() == (0,)
+    assert _fingerprints(trial.site, exclude_history=True) == before
+    assert _fingerprints(trial.backup) == backup
+    assert trial.owner.stopped and "release" not in trial.owner.events
+
+
+def test_mr_upgrade_never_treats_stale_backup_as_authority_over_existing_mr_rows(trial):
+    assert _apply_mr(trial).created
+    with closing(sqlite3.connect(trial.history)) as db, db:
+        db.execute("""
+            INSERT INTO mr_mesh_link_observations VALUES
+            (12,1,1,2,3,4,5,6,'MR peer','0200-0000-0001','0200-0000-0002','WLAN-MeshLink1',
+             'Active(a)',52,'a','00h 01m 00s',?)
+        """, ("a"*64,))
+    before = _fingerprints(trial.site)
+    with pytest.raises(ValueError, match="differ from independently verified backup"):
+        _apply_mr(trial)
+    assert _fingerprints(trial.site) == before and trial.owner.stopped
+
+
+def test_mr_upgrade_rejects_wrong_native_history_pin_before_ddl(trial):
+    before = _fingerprints(trial.site)
+    wrong = replace(_mr_approval(trial), history_file_id="f"*32)
+    with pytest.raises(PermissionError, match="store identity changed"):
+        maintenance.upgrade_approved_mr_mesh_history(wrong, trial.manifest, trial.owner)
+    assert _fingerprints(trial.site) == before and trial.owner.stopped
