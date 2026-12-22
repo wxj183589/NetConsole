@@ -106,3 +106,19 @@ def _publish_verified_syslog_facts(site, history, base: tuple[tuple, ...]) -> tu
     if _read_verified_syslog_facts(site, base) != rows:
         raise ValueError("Syslog Facts cold History readback did not verify")
     return rows
+
+
+def read_native_syslog_listener_settings(site) -> tuple[str, int, bool, bool]:
+    """Read one saved configuration using an already verified Static lease."""
+    with closing(site._open("static")) as db:
+        _verify_formal_syslog_schema(db, "static")
+        rows = db.execute(
+            "SELECT bind_address,port,tcp_enabled,udp_enabled FROM syslog_settings WHERE site_id=? LIMIT 2",
+            (site.site_id,),
+        ).fetchall()
+    if len(rows) != 1:
+        raise ValueError("explicit saved Syslog listener configuration is required")
+    address, port, tcp, udp = rows[0]
+    if type(tcp) is not int or type(udp) is not int or tcp not in (0, 1) or udp not in (0, 1):
+        raise ValueError("invalid saved Syslog protocol flags")
+    return address, port, bool(tcp), bool(udp)

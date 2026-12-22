@@ -16,7 +16,7 @@ def serve_product_from_parent(
 ) -> int:
     # Quick Ping is available only when an independent grant names an
     # existing admission and all pre-provisioned native identities. Syslog
-    # still requires a typed durable owner supplied by first-party code.
+    # uses the default native grant consumer unless a trusted builder is injected.
     return serve_from_parent(
         control, output, product_approval_provider=ProductCollectorApprovalProvider(build_syslog_approval),
     )

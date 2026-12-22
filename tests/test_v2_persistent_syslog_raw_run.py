@@ -513,3 +513,31 @@ def test_product_persists_and_recovers_one_independent_native_proof(monkeypatch,
     proof.write_bytes(before.replace(b'"segment":1', b'"segment":2'))
     with pytest.raises(ValueError, match="requested scope"):
         retainer.read(1)
+
+
+def test_native_product_preflight_reads_saved_dual_protocol_config_under_lease(monkeypatch, tmp_path):
+    from netconsole.application.rail_transit.v2_integer_syslog_desktop import syslog_listener_revision
+    from netconsole.backend import v2_product_syslog_approval as product
+    from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
+
+    raw, api, run, leased = _fixture(monkeypatch, tmp_path, with_history=True)
+    site = run.parents[2]
+    with closing(sqlite3.connect(site / "static.sqlite3")) as db, db:
+        db.execute("INSERT INTO syslog_settings VALUES(12,'127.0.0.1',15140,1,1)")
+    expected = SyslogListenerConfig(address="127.0.0.1", port=15140)
+    raw = replace(raw, settings_revision=syslog_listener_revision(12, expected))
+    grant = product._NativeGrant(
+        raw, _native_id(api, site / "static.sqlite3", native=False),
+        _native_id(api, site / "history.sqlite3", native=False), None, "5" * 32,
+    )
+    monkeypatch.setattr(product, "_reserve_persistent_v2_collector", rolling._reserve_persistent_v2_collector)
+    monkeypatch.setattr(product, "pin_persistent_windows_root", rolling.pin_persistent_windows_root)
+    before = {path.name for path in site.iterdir()}
+    assert product._saved_listener(grant) == expected and not leased
+    assert {path.name for path in site.iterdir()} == before and not run.exists()
+    with pytest.raises(PermissionError, match="store identities"):
+        product._saved_listener(replace(grant, history="6" * 32))
+    with closing(sqlite3.connect(site / "static.sqlite3")) as db, db:
+        db.execute("UPDATE syslog_settings SET port=15141 WHERE site_id=12")
+    with pytest.raises(PermissionError, match="listener settings changed"):
+        product._saved_listener(grant)
