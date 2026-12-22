@@ -2,7 +2,8 @@
 
 import { defineComponent, nextTick } from 'vue'
 import { createPinia } from 'pinia'
-import { createMemoryHistory, createRouter } from 'vue-router'
+import { createMemoryHistory, createRouter, RouterView } from 'vue-router'
+import { ElTabs, ElTabPane } from 'element-plus'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { clearSiteContext, markSiteContextSwitching, setActiveSiteContext, setSiteContextMode } from '../../stores/siteContext'
@@ -11,7 +12,7 @@ import type { BackendStatus } from '../../../../desktop_electron/src/shared/brid
 
 const runtime = vi.hoisted(() => ({
   product: true,
-  config: { hostType: 'electron', apiBaseUrl: 'http://127.0.0.1:49991', apiToken: 'synthetic-native-session' } as ActiveRuntimeConfig,
+  config: { hostType: 'electron', apiBaseUrl: 'http://127.0.0.1:49991', apiToken: 'synthetic-native-session' } as Omit<ActiveRuntimeConfig, 'integerPersistentReadOnly'> & { integerPersistentReadOnly?: ActiveRuntimeConfig['integerPersistentReadOnly'] },
   listeners: new Set<(status: BackendStatus) => void>(),
   requests: [] as { path: string; query: URLSearchParams; method: string; signal?: AbortSignal | null }[],
 }))
@@ -94,13 +95,16 @@ function installTransport() {
   }))
 }
 
-async function openPage(tab: string) {
-  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/', component: GroundUnattendedEntry }] })
-  await router.push('/')
+async function openPage(tab: string, routed = false) {
+  const router = createRouter({ history: createMemoryHistory(), routes: [{
+    path: '/rail-transit/ground-unattended', name: 'ground-unattended', component: GroundUnattendedEntry,
+    props: route => ({ initialTab: typeof route.query.tab === 'string' ? route.query.tab : '' }),
+  }] })
+  await router.push({ name: 'ground-unattended', query: { tab, fixture: 'preserve' }, hash: '#history' })
   await router.isReady()
-  return mount(GroundUnattendedEntry, {
-    props: { initialTab: tab },
-    global: { plugins: [createPinia(), router],
+  const wrapper = mount(routed ? RouterView : GroundUnattendedEntry, {
+    ...(routed ? {} : { props: { initialTab: tab } }),
+    global: { plugins: [createPinia(), router], components: { ElTabs, ElTabPane },
       stubs: {
         ElButton: { props: ['disabled', 'loading'], emits: ['click'], template: '<button :disabled="disabled" @click="$emit(\'click\')"><slot /></button>' },
         ElTag: { template: '<span><slot /></span>' },
@@ -109,6 +113,7 @@ async function openPage(tab: string) {
       },
     },
   })
+  return Object.assign(wrapper, { routeRouter: router })
 }
 async function waitPage(wrapper: Awaited<ReturnType<typeof openPage>>, selector: string) {
   await vi.waitFor(() => expect(wrapper.find(selector).exists()).toBe(true), { timeout: 6000 })
@@ -167,8 +172,21 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
   })
 
   it('mounts the actual Syslog and Quick Ping pages, switches safely, and never falls back after scope loss', async () => {
-    const wrapper = await openPage('syslog')
+    const wrapper = await openPage('quick-ping', true)
+    async function selectTab(tab: string) {
+      // Real original ElementPlus tab interaction; the route drives the page
+      // props, without a manual URL or renderer-supplied business IDs.
+      await wrapper.get('#tab-' + tab).trigger('click')
+      await vi.waitFor(() => expect(wrapper.routeRouter.currentRoute.value.query.tab).toBe(tab))
+      expect(wrapper.routeRouter.currentRoute.value.query.fixture).toBe('preserve')
+      expect(wrapper.routeRouter.currentRoute.value.hash).toBe('#history')
+    }
     try {
+      await waitPage(wrapper, '.native-quick-ping-page')
+      await selectTab('heartbeat')
+      await waitPage(wrapper, '.native-heartbeat-page')
+      expect(countPath('/heartbeat/status')).toBeGreaterThan(0)
+      await selectTab('syslog')
       await waitPage(wrapper, '.native-syslog-page')
       await vi.waitFor(() => expect(wrapper.text()).toContain('5514'))
       expect(wrapper.find('[data-testid="mature-syslog-protocols"]').exists()).toBe(true)
@@ -179,7 +197,7 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       await flushPromises()
       expect(countPath('/syslog/stop')).toBe(1)
 
-      await wrapper.setProps({ initialTab: 'quick-ping' })
+      await selectTab('quick-ping')
       await waitPage(wrapper, '.native-quick-ping-page')
       await vi.waitFor(() => expect(wrapper.text()).toContain('已登记检测设备 · 192.0.2.10'))
       const start = wrapper.findAll('button').find(button => button.text() === '开始检测')!
@@ -199,13 +217,13 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       emitRuntime({ state: 'failed' })
       await nextTick()
       const before = runtime.requests.length
-      await wrapper.setProps({ initialTab: 'heartbeat' })
+      await selectTab('heartbeat')
       await waitPage(wrapper, '.native-heartbeat-page')
       expect(wrapper.findAll('button').find(button => button.text() === '开始检测')?.element.disabled).toBe(true)
-      await wrapper.setProps({ initialTab: 'syslog' })
+      await selectTab('syslog')
       await waitPage(wrapper, '.native-syslog-page')
-      expect(wrapper.find('[data-testid="mature-syslog-start"]').element.disabled).toBe(true)
-      await wrapper.setProps({ initialTab: 'quick-ping' })
+      expect(wrapper.find('[data-testid="mature-syslog-start"]').attributes('disabled')).toBeDefined()
+      await selectTab('quick-ping')
       await waitPage(wrapper, '.native-quick-ping-page')
       expect(wrapper.find('[data-testid="legacy-ground"]').exists()).toBe(false)
       expect(runtime.requests.length).toBe(before)
