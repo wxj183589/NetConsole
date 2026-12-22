@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { getIntegerHistoryIndex, getIntegerHistoryIndexScope, getCopyHeartbeatFact, type HistoryIndexItem, type HistoryIndexPage, type HistorySelection } from './v2IntegerHistoryIndex'
+import { getIntegerHistoryIndex, getIntegerHistoryIndexScope, getCopyHeartbeatFact, historyScopeMatches, type HistoryIndexItem, type HistoryIndexPage, type HistorySelection } from './v2IntegerHistoryIndex'
 
 const selection: HistorySelection = { siteId: '9007199254740993', launchId: 'a'.repeat(32), kind: 'QUICK_PING',
   deviceId: '9007199254740995', addressId: '13', role: 'BACKUP', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
@@ -10,6 +10,12 @@ const page: HistoryIndexPage = { site_id: selection.siteId, launch_id: selection
   received_from: selection.from, received_before: selection.before, evidence: 'COMMITTED_FACT_METADATA_ONLY', coverage: 'RAW_ONLY_OR_MISSING_NOT_ENUMERATED', items: [sample], has_more: true, next_cursor: cursor }
 const json = (value: unknown) => new Response(JSON.stringify(value), { headers: { 'Content-Type': 'application/json' } })
 afterEach(() => vi.unstubAllGlobals())
+it('guards the actual site and launch without inventing a scope or coercing unsafe numeric IDs', () => {
+  expect(historyScopeMatches({ site_id: selection.siteId, launch_id: selection.launchId }, selection)).toBe(true)
+  expect(historyScopeMatches({ site_id: Number(selection.siteId), launch_id: selection.launchId }, selection)).toBe(false)
+  expect(historyScopeMatches({ site_id: selection.siteId, launch_id: 'c'.repeat(32) }, selection)).toBe(false)
+  expect(historyScopeMatches({ site_id: 41, launch_id: selection.launchId }, selection)).toBe(false)
+})
 
 it('uses the authenticated native range and exact 64-bit cursor without reducing IDs through JS number', async () => {
   const nextSample = { ...sample, sequence: 1 }
