@@ -22,6 +22,9 @@ from netconsole.backend.v2_product_copy_reader import copy_reader_binding, hold_
 from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
 from netconsole.backend.v2_persistent_fit_ap_optical import install_persistent_fit_ap_optical_route
 from netconsole.backend.v2_persistent_history_index import _id, _wire_cursor, _wire_item as _wire_history_item
+from netconsole.backend.v2_persistent_quick_ping_history import (
+    page_verified_quick_ping_history, parse_quick_ping_history_range,
+)
 from netconsole.backend.v2_persistent_switch_lldp import install_persistent_switch_lldp_route
 from netconsole.backend.v2_persistent_trackside_ap import install_persistent_trackside_ap_route
 from netconsole.core.v2_history_index_scope import HistoryIndexCursor, HistoryIndexSelection, history_utc_millis
@@ -29,6 +32,9 @@ from netconsole.core.v2_integer_identity import encode_id
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
 from netconsole.repositories.v2_integer_site_copy_read import TrustedStoppedSiteCopyEnrollment, open_verified_stopped_site_copy
 from netconsole.repositories.v2_persistent_history_index import HistoryIndexCursorInvalid, HistoryIndexUnavailable, read_history_index
+from netconsole.repositories.v2_persistent_quick_ping_facts import read_stopped_copy_quick_ping_facts
+from netconsole.repositories.v2_persistent_heartbeat_facts import read_stopped_copy_heartbeat_fact
+from netconsole.repositories.v2_persistent_syslog_facts import read_stopped_copy_syslog_facts
 
 _NO_STORE = {"Cache-Control": "no-store"}
 
@@ -80,7 +86,7 @@ def open_v2_stopped_copy_catalog(
         @app.get("/api/v2/integer/ready")
         def ready(response: Response):
             scope(str(site.site_id), response)
-            return {**binding, "status": "ready", "profile": "persistent-readonly"}
+            return {**binding, "status": "ready", "profile": "persistent-readonly", "stopped_copy_readonly": True}
 
         _install_catalog_device_reads(app, scope, binding)
 
@@ -150,6 +156,155 @@ def open_v2_stopped_copy_catalog(
                 "evidence": "COMMITTED_FACT_METADATA_ONLY", "coverage": "RAW_ONLY_OR_MISSING_NOT_ENUMERATED",
                 "items": [_wire_history_item(item, kind) for item in items], "has_more": more,
                 "next_cursor": _wire_cursor(items[-1].cursor()) if more else None,
+            }
+
+        @app.get("/api/v2/integer/history-index/heartbeat-fact")
+        def heartbeat_fact(
+            request: Request, response: Response, site_id: str, requested_launch_id: str,
+            run_id: str, sequence: str, source_id: str, generation_id: str, device_id: str,
+            address_id: str, role: str, received_utc: str,
+        ):
+            scope(site_id, response)
+            if requested_launch_id != launch_id:
+                raise HTTPException(409, "stopped-copy Heartbeat scope changed", headers=_NO_STORE)
+            keys = [key for key, _ in request.query_params.multi_items()]
+            if len(keys) != len(set(keys)) or set(keys) - {
+                "site_id", "requested_launch_id", "run_id", "sequence", "source_id", "generation_id",
+                "device_id", "address_id", "role", "received_utc",
+            }:
+                raise HTTPException(400, "invalid copied Heartbeat Fact query", headers=_NO_STORE)
+            try:
+                ids = tuple(_id(value) for value in (run_id, sequence, source_id, generation_id, device_id, address_id))
+                if role not in {"PRIMARY", "BACKUP"} or received_utc != history_utc_millis(received_utc):
+                    raise ValueError("invalid copied Heartbeat selection")
+            except (TypeError, ValueError):
+                raise HTTPException(400, "invalid copied Heartbeat Fact scope", headers=_NO_STORE) from None
+            try:
+                row = read_stopped_copy_heartbeat_fact(
+                    site, **dict(zip(("run_id", "sequence", "source_id", "generation_id", "device_id", "address_id"),
+                                    ids, strict=True)), role=role, received_utc=received_utc,
+                )
+            except PermissionError:
+                raise HTTPException(403, "exact copied Heartbeat observation required", headers=_NO_STORE) from None
+            except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
+                raise HTTPException(503, "copied Heartbeat Fact unavailable", headers=_NO_STORE) from None
+            return {
+                **binding, **{name: encode_id(value) for name, value in zip(("run_id", "sequence", "source_id",
+                    "generation_id", "device_id", "address_id"), ids, strict=True)},
+                "role": role, "received_utc": received_utc, "evidence": "MANIFEST_BOUND_COMMITTED_FACTS",
+                "fact": {"observed_target": row[8], "received_at": row[9],
+                         "probe_sequence": encode_id(row[10]) if row[10] else 0,
+                         "outcome": row[11], "rtt_ms": row[12], "timeout_ms": row[13]},
+            }
+
+        @app.get("/api/v2/integer/history-index/syslog-facts")
+        def syslog_facts(
+            request: Request, response: Response, site_id: str, requested_launch_id: str,
+            device_id: str, address_id: str, received_from_ns: str, received_before_ns: str,
+            after_received_ns: str | None = None, after_session_id: str | None = None,
+            after_raw_stream_id: str | None = None, after_sequence: str | None = None,
+            limit: int = Query(32, ge=1, le=64),
+        ):
+            scope(site_id, response)
+            if requested_launch_id != launch_id:
+                raise HTTPException(409, "stopped-copy Syslog scope changed", headers=_NO_STORE)
+            keys = [key for key, _ in request.query_params.multi_items()]
+            if len(keys) != len(set(keys)) or set(keys) - {
+                "site_id", "requested_launch_id", "device_id", "address_id", "received_from_ns",
+                "received_before_ns", "after_received_ns", "after_session_id", "after_raw_stream_id",
+                "after_sequence", "limit",
+            }:
+                raise HTTPException(400, "invalid copied Syslog Facts query", headers=_NO_STORE)
+            try:
+                device, address = _id(device_id), _id(address_id)
+                start, end = (_id(value, zero=True) for value in (received_from_ns, received_before_ns))
+                if not 0 <= start < end or end - start > 31 * 86_400 * 10**9:
+                    raise ValueError("invalid copied Syslog range")
+                after = None
+                cursor = (after_received_ns, after_session_id, after_raw_stream_id, after_sequence)
+                if any(value is not None for value in cursor):
+                    if any(value is None for value in cursor):
+                        raise ValueError("all copied Syslog cursor fields required")
+                    after = (_id(cursor[0], zero=True), *(_id(value) for value in cursor[1:]))
+            except (TypeError, ValueError):
+                raise HTTPException(400, "invalid copied Syslog Facts scope", headers=_NO_STORE) from None
+            try:
+                rows, more = read_stopped_copy_syslog_facts(
+                    site, device_id=device, address_id=address, received_from_ns=start,
+                    received_before_ns=end, after=after, limit=limit,
+                )
+            except PermissionError:
+                raise HTTPException(403, "exact copied Syslog cursor required", headers=_NO_STORE) from None
+            except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
+                raise HTTPException(503, "copied Syslog Facts unavailable", headers=_NO_STORE) from None
+
+            def cursor_for(row):
+                return dict(zip(("received_ns", "session_id", "raw_stream_id", "sequence"),
+                                (str(row[8]), *(encode_id(value) for value in row[:3])), strict=True))
+
+            return {**binding, "device_id": encode_id(device), "address_id": encode_id(address),
+                    "received_from_ns": str(start), "received_before_ns": str(end),
+                    "evidence": "MANIFEST_BOUND_COMMITTED_FACTS", "coverage": "MAPPED_COMMITTED_FACTS_ONLY",
+                    "items": [{**cursor_for(row), "run_id": encode_id(row[3]), "segment_id": encode_id(row[4]),
+                               "transport": row[5], "source_ip": row[6], "source_port": row[7],
+                               "parse_state": row[12], "format": row[13], "priority": row[14], "message": row[15],
+                               "reported_time_text": row[16], "device_time_with_offset": row[17],
+                               "device_id": encode_id(row[18]), "address_id": encode_id(row[19]),
+                               "mapping_state": row[20]} for row in rows],
+                    "has_more": more, "next_cursor": cursor_for(rows[-1]) if more else None}
+
+        @app.get("/api/v2/integer/quick-ping/history")
+        def quick_ping_history(
+            request: Request, response: Response, site_id: str, launch_id: str, task_id: str, session_id: str,
+            prior_launch_id: str | None = None,
+            after_probe_sequence: int | None = Query(default=None, ge=0, le=2),
+            limit: int | None = Query(default=None, ge=1, le=3),
+            received_from: str | None = None, received_before: str | None = None,
+        ):
+            scope(site_id, response)
+            if launch_id != binding["launch_id"]:
+                raise HTTPException(409, "stopped-copy launch scope changed", headers=_NO_STORE)
+            keys = [key for key, _ in request.query_params.multi_items()]
+            if len(keys) != len(set(keys)) or set(keys) - {
+                "site_id", "launch_id", "task_id", "session_id", "prior_launch_id",
+                "after_probe_sequence", "limit", "received_from", "received_before",
+            }:
+                raise HTTPException(400, "invalid copied Quick Ping History query", headers=_NO_STORE)
+            # An independently opened copy has no current-launch collector.
+            if prior_launch_id is None or prior_launch_id == launch_id:
+                raise HTTPException(403, "copied Quick Ping History requires its prior launch", headers=_NO_STORE)
+            if re.fullmatch("[a-f0-9]{32}", prior_launch_id) is None:
+                raise HTTPException(400, "invalid copied Quick Ping prior launch", headers=_NO_STORE)
+            requested_task, requested_session = _optional_id(task_id), _optional_id(session_id)
+            try:
+                received_range = parse_quick_ping_history_range(received_from, received_before)
+            except ValueError:
+                raise HTTPException(400, "invalid Quick Ping History receive range", headers=_NO_STORE) from None
+            page_meta = {}
+            try:
+                target, probes = read_stopped_copy_quick_ping_facts(
+                    site, task_id=requested_task, session_id=requested_session, prior_launch_id=prior_launch_id,
+                )
+                if after_probe_sequence is not None or limit is not None or received_range is not None:
+                    probes, cursor = page_verified_quick_ping_history(
+                        probes, after=after_probe_sequence, limit=3 if limit is None else limit,
+                        received_range=received_range,
+                    )
+                    page_meta = {"has_more": cursor is not None, "next_cursor": cursor}
+            except PermissionError:
+                raise HTTPException(403, "exact completed copied Quick Ping scope required", headers=_NO_STORE) from None
+            except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
+                raise HTTPException(503, "copied Quick Ping History unavailable", headers=_NO_STORE) from None
+            return {
+                **binding, **page_meta, "task_id": encode_id(requested_task), "session_id": encode_id(requested_session),
+                "prior_launch_id": prior_launch_id, "evidence": "MANIFEST_BOUND_COMMITTED_FACTS",
+                "target": {"device_id": encode_id(target.device_id), "address_id": encode_id(target.address_id),
+                           "role": target.role, "approved_address": None},
+                "facts": [
+                    {"probe_sequence": p.probe_sequence, "received_at": p.received_at,
+                     "outcome": p.outcome, "rtt_ms": p.rtt_ms}
+                    for p in probes
+                ],
             }
 
         yield app

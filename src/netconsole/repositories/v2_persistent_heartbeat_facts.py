@@ -1,8 +1,11 @@
 """One exact immutable Heartbeat fact under the caller's separately pinned store."""
 
 from contextlib import closing
+from ipaddress import ip_address
+import re
 import sqlite3
 
+from netconsole.core.v2_history_index_scope import history_utc_millis
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_foundation import _verify_formal_heartbeat_schema
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
@@ -78,6 +81,47 @@ def read_native_heartbeat_fact(site, key, expected):
     with closing(site._open("history")) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         return tuple(_read_exact(db, key, expected, required=True))
+
+
+def read_stopped_copy_heartbeat_fact(
+    site, *, run_id: int, sequence: int, source_id: int, generation_id: int,
+    device_id: int, address_id: int, role: str, received_utc: str,
+) -> tuple:
+    """Read one selected committed Fact from an independently manifest-bound copy.
+
+    Heartbeat Facts do not contain capture launch identity. Do not fabricate a
+    prior launch or present this as independent source Raw/receipt replay.
+    """
+    for value in (run_id, sequence, source_id, generation_id, device_id, address_id):
+        require_id(value)
+    if role not in {"PRIMARY", "BACKUP"} or received_utc != history_utc_millis(received_utc):
+        raise ValueError("invalid copied Heartbeat selection")
+    if not site.active():
+        raise PermissionError("stopped-copy lease ended")
+    with closing(site._open("history")) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        _verify_formal_heartbeat_schema(db)
+        rows = db.execute("SELECT * FROM heartbeat_facts WHERE run_id=? AND sequence=? LIMIT 2",
+                          (run_id, sequence)).fetchall()
+    if len(rows) != 1 or rows[0][:8] != (
+        run_id, sequence, site.site_id, source_id, generation_id, device_id, address_id, role,
+    ):
+        raise PermissionError("copied Heartbeat identity differs from selected observation")
+    row = rows[0]
+    target, stamp, probe, outcome, rtt, timeout, digest = row[8:]
+    address = ip_address(target)
+    if (
+        str(address) != target or address.is_unspecified or address.is_multicast
+        or history_utc_millis(stamp) != received_utc or type(probe) is not int or probe < 0
+        or (outcome == "REPLY" and (rtt is None or not 0 <= rtt <= 60_000))
+        or (outcome == "NO_REPLY" and rtt is not None) or outcome not in {"REPLY", "NO_REPLY"}
+        or type(timeout) is not int or not 1 <= timeout <= 60_000
+        or re.fullmatch("[a-f0-9]{64}", digest) is None
+    ):
+        raise ValueError("copied Heartbeat Fact differs from selected time or valid persisted shape")
+    if not site.active():
+        raise PermissionError("stopped-copy lease ended")
+    return row
 
 
 def publish_native_heartbeat_fact(site, history, key, expected):
