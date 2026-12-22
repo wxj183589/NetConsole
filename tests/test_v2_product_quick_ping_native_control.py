@@ -15,11 +15,13 @@ from netconsole.application.rail_transit.v2_persistent_quick_ping_raw import Tru
 from netconsole.backend import v2_product_quick_ping_prepare as host
 from netconsole.core.runtime_environment import repository_workspace_root
 from netconsole.core.test_storage import safe_path
+from netconsole.core.v2_integer_identity import decode_id, encode_id
 from netconsole.repositories.v2_persistent_quick_ping_admission import AdmittedQuickPing
+from netconsole.storage.v2_catalog_operator_receipt import TrustedCatalogReceiptLocation, _parse
 from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
 from netconsole.storage.v2_windows_capture_acl import _PrivateCaptureAcl
 
-pytestmark = pytest.mark.skipif(os.name != "nt", reason="requires real Windows NTFS CONTROL handles")
+windows_control = pytest.mark.skipif(os.name != "nt", reason="requires real Windows NTFS CONTROL handles")
 
 
 def _acl(path, *, shared=False):
@@ -48,6 +50,41 @@ def _acl(path, *, shared=False):
 
 def _record(path, **fields):
     path.write_bytes(json.dumps(fields, separators=(",", ":"), sort_keys=True, ensure_ascii=False).encode())
+
+
+def _records(root, volume, profile_id, grant_id):
+    site_id = 51
+    root_pin = dict(root_volume_id=volume, root_file_id="d" * 32, ready_marker_sha256="f" * 64)
+    # Catalog uses the compact integer wire codec; the product grant
+    # contract separately specifies a decimal string for the same site.
+    selection = dict(kind="netconsole-v2-catalog-selection", schema=1,
+                     site_id=encode_id(site_id), volume_id=volume, file_id=profile_id)
+    enrollment = dict(kind="netconsole-v2-catalog-enrollment", schema=1, site_id=encode_id(site_id),
+                      state="READY", root=str(root / "never-created-data"), site_schema=3,
+                      static_snapshot_sha256="e" * 64, **root_pin)
+    intent = dict(
+        kind="netconsole-v2-product-quick-ping-preparation", schema=1, site_id=str(site_id), **root_pin,
+        static_file_id="1" * 32, guard_file_id="2" * 32, tasks_file_id="3" * 32, history_file_id="4" * 32,
+        raw_layer_id="5" * 32, grant_file_id=grant_id, slot_count=4,
+        admission_id=10, source_id=11, generation_id=12, device_id=13, address_id=14,
+        role="PRIMARY", approved_address="192.0.2.1", issued_at_unix=1000, expires_at_unix=1200,
+    )
+    return selection, enrollment, intent
+
+
+def test_native_fixture_uses_distinct_canonical_catalog_and_product_id_types():
+    tmp_path = Path(Path.cwd().anchor) / "synthetic-control-fixture"
+    selection, enrollment, intent = _records(tmp_path, "1" * 16, "c" * 32, "6" * 32)
+    site_id = decode_id(selection["site_id"])
+    assert site_id == 51
+    location = TrustedCatalogReceiptLocation(
+        tmp_path / "NetConsole-V2-Operator" / "catalog-control", selection["volume_id"], selection["file_id"],
+    )
+    raw = json.dumps(enrollment, separators=(",", ":"), sort_keys=True).encode()
+    receipt = _parse(raw, location, site_id, 3)
+    assert intent["site_id"] == str(receipt.site_id)
+    assert intent.keys() == host._INTENT_FIELDS
+    assert tuple(decode_id(intent[key]) for key in host._REQUEST_FIELDS) == (10, 11, 12, 13, 14)
 
 
 @pytest.fixture()
@@ -91,21 +128,9 @@ def control(control_temp, monkeypatch):
     with pin_operator_private_windows_profile(profile) as pinned, ExitStack() as held:
         _, grant_identity = pinned.api.open_checked(grant, held, directory=False, read_control=True, snapshot_reader=True)
         volume, profile_id, grant_id = pinned.volume_id, pinned.file_id, bytes(grant_identity.file_id).hex()
-    _record(operator / "catalog-selection.json", kind="netconsole-v2-catalog-selection", schema=1,
-            site_id="51", volume_id=volume, file_id=profile_id)
-    root_pin = dict(site_id="51", root_volume_id=volume, root_file_id="d" * 32, ready_marker_sha256="f" * 64)
-    _record(
-        profile / "catalog-enrollment.json", kind="netconsole-v2-catalog-enrollment", schema=1,
-        state="READY", root=str(tmp_path / "never-created-data"), site_schema=3,
-        static_snapshot_sha256="e" * 64, **root_pin,
-    )
-    intent = dict(
-        kind="netconsole-v2-product-quick-ping-preparation", schema=1, **root_pin,
-        static_file_id="1" * 32, guard_file_id="2" * 32, tasks_file_id="3" * 32, history_file_id="4" * 32,
-        raw_layer_id="5" * 32, grant_file_id=grant_id, slot_count=4,
-        admission_id=10, source_id=11, generation_id=12, device_id=13, address_id=14,
-        role="PRIMARY", approved_address="192.0.2.1", issued_at_unix=1000, expires_at_unix=1200,
-    )
+    selection, enrollment, intent = _records(tmp_path, volume, profile_id, grant_id)
+    _record(operator / "catalog-selection.json", **selection)
+    _record(profile / "catalog-enrollment.json", **enrollment)
     calls = []
     admitted = AdmittedQuickPing(51, 10, 15, 16)
 
@@ -126,6 +151,7 @@ def control(control_temp, monkeypatch):
     return operator, profile / host._INTENT, intent, grant, calls
 
 
+@windows_control
 def test_native_control_needs_protected_exact_intent_and_local_confirmation(control):
     operator, path, intent, grant, calls = control
 
@@ -162,6 +188,7 @@ def test_native_control_needs_protected_exact_intent_and_local_confirmation(cont
     assert calls == ["admission", "allocation"]
 
 
+@windows_control
 def test_native_control_never_admits_reserved_test_data_path(tmp_path):
     reserved = tmp_path / "test-data" / "NetConsole-V2-Operator"
     with pytest.raises(ValueError, match="cannot overlap TEST"):
