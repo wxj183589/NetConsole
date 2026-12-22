@@ -14,6 +14,8 @@ test('builds the isolated V2 product bundle with its startup identity', async ()
 
     assert.equal(packageJson.name, 'netconsole-v2-product')
     assert.equal(packageJson.main, 'dist/main/index.cjs')
+    const locked = JSON.parse(await readFile(new URL('../package.json', import.meta.url), 'utf8'))
+    assert.equal(packageJson.build.electronVersion, locked.devDependencies.electron)
     assert.equal(packageJson.build?.extraResources?.[0]?.to, 'backend')
     assert.match(packageJson.build?.extraResources?.[0]?.from ?? '', /package-resources[\\/]backend/u)
     assert.match(mainBundle, /v2_product=1/u)

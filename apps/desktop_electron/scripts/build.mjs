@@ -85,7 +85,11 @@ async function buildStaticProduct() {
 
 export async function buildV2Product(outputRoot = resolve(appRoot, '..', '..', 'dist', 'v2-product-app')) {
   const productApp = resolve(outputRoot)
-  const { version } = JSON.parse(await readFile(resolve(appRoot, 'package.json'), 'utf8'))
+  const { version, devDependencies } = JSON.parse(await readFile(resolve(appRoot, 'package.json'), 'utf8'))
+  const electronVersion = devDependencies?.electron
+  if (typeof electronVersion !== 'string' || !/^\d+\.\d+\.\d+$/.test(electronVersion)) {
+    throw new Error('V2 Product requires an exact pinned Electron version')
+  }
   const productLauncher = [
     "import { startSelectedV2Product } from './src/main/v2-product-entry.ts'",
     'void startSelectedV2Product()',
@@ -104,7 +108,7 @@ export async function buildV2Product(outputRoot = resolve(appRoot, '..', '..', '
     JSON.stringify({
       name: 'netconsole-v2-product', version, main: 'dist/main/index.cjs',
       build: {
-        appId: 'com.loveok.netconsole.v2', productName: 'NetConsole V2', asar: true,
+        appId: 'com.loveok.netconsole.v2', productName: 'NetConsole V2', asar: true, electronVersion,
         directories: { output: '../../dist/electron-v2-product' },
         files: ['dist/main/**/*', 'dist/preload/**/*', 'package.json'],
         extraResources: [{
