@@ -250,10 +250,71 @@ def run(folder, qp_sessions, hb_rows_count, reads, writes):
     return result
 
 
+
+def run_heartbeat_selection(folder, reads):
+    """Compare actual exact per-slot repository read vs one bounded snapshot."""
+    folder.mkdir()
+    _build_integer_site(folder, SITE, include_formal_heartbeat=True)
+    path = folder / "history.sqlite3"
+    site = _ReadOnlySite(folder, SITE, Event())
+    # Generate roughly 500k unrelated observations; two RAW_ONLY slots in
+    # every selected 32-slot run deliberately have no committed Fact.
+    count = 500000
+    runs = count // 32
+    rng = random.Random(44912)
+    requested_runs = [rng.randint(1, runs) for _ in range(reads)]
+    selected_runs = set(requested_runs)
+
+    def raw_only(row):
+        return row[0] in selected_runs and row[1] in (7, 23)
+
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("PRAGMA synchronous=FULL")
+        for begin in range(1, count + 1, 3072):
+            with db:
+                db.executemany(HB_INSERT, (row for row in (
+                    hb_row(i) for i in range(begin, min(count + 1, begin + 3072))
+                ) if not raw_only(row)))
+        rows = db.execute("SELECT COUNT(*) FROM heartbeat_facts").fetchone()[0]
+        assert rows == count - 2 * len(selected_runs)
+    times, cpu = [[], []], [0, 0]
+    digests = [sha256(), sha256()]
+    io_before = io_counts()
+    for i, run_id in enumerate(requested_runs):
+        selected = tuple((row[:2], None if raw_only(row) else row) for row in (
+            hb_row(j) for j in range((run_id - 1) * 32 + 1, run_id * 32 + 1)
+        ))
+        expected = tuple(() if row is None else (row,) for _key, row in selected)
+        for variant in ((0, 1) if i % 2 == 0 else (1, 0)):
+            start, cp = perf_counter_ns(), process_time_ns()
+            if variant == 0:
+                actual = tuple(hb.read_native_heartbeat_fact(site, key, row) for key, row in selected)
+            else:
+                actual = hb.read_native_heartbeat_facts(site, selected)
+            times[variant].append(milliseconds(start))
+            cpu[variant] += process_time_ns() - cp
+            assert actual == expected
+            digests[variant].update(repr(actual).encode("utf-8"))
+    a, b = [item.hexdigest() for item in digests]
+    assert a == b
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("SELECT COUNT(*) FROM heartbeat_facts").fetchone() == (rows,)
+        assert db.execute("PRAGMA integrity_check").fetchall() == [("ok",)]
+    return {
+        "history_rows": rows, "history_bytes": path.stat().st_size, "selection_slots": 32,
+        "fact_rows_per_selection": 30, "raw_only_slots_per_selection": 2,
+        "baseline": metrics(times[0], cpu[0], 30), "candidate": metrics(times[1], cpu[1], 30),
+        "identical_digest": a, "combined_process_io_bytes": io_delta(io_before),
+        "process_max_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+        "integrity": "PASS", "scope": "Same 32-slot exact selection; repository read only. Baseline 32 separate read-only connections, candidate one read-only transaction. No cache, real Raw bytes or native Windows authority benchmark."
+    }
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--reads", type=int, default=1000)
     parser.add_argument("--writes", type=int, default=100)
+    parser.add_argument("--heartbeat-selections-only", action="store_true",
+                        help="Compare the real bounded 32-slot exact History read on a fresh synthetic store")
     args = parser.parse_args()
     if (platform.system() != "Linux" or os.environ.get("NETCONSOLE_RUNTIME_MODE") != "test"
             or os.environ.get("NETCONSOLE_ALLOW_PRODUCTION_WRITE") != "0"
@@ -267,8 +328,11 @@ def main():
               "sqlite": sqlite3.sqlite_version, "cpu_count": os.cpu_count(),
               "scope": "Repository calls with new SQLite connection each read and FULL/DELETE commit, OS filesystem cache uncontrolled; not Windows native Raw or real devices / end-to-end. Deterministic synthetic receipt strings, exact Fact content validated; same database for read A/B. Timed calls exclude synthetic argument construction and output digest/outer equality checks. Linux /proc/self/io bytes are process-attributed filesystem I/O, not physical device telemetry."}
     with tempfile.TemporaryDirectory(prefix="history-", dir=root) as temp:
-        report["100k"] = run(Path(temp) / "100k", 16667, 50000, args.reads, args.writes)
-        report["1m"] = run(Path(temp) / "1m", 166667, 500000, args.reads, args.writes)
+        if args.heartbeat_selections_only:
+            report["heartbeat_selection"] = run_heartbeat_selection(Path(temp) / "hb-selection", args.reads)
+        else:
+            report["100k"] = run(Path(temp) / "100k", 16667, 50000, args.reads, args.writes)
+            report["1m"] = run(Path(temp) / "1m", 166667, 500000, args.reads, args.writes)
     print(json.dumps(report, indent=2, sort_keys=True))
 
 

@@ -10,7 +10,7 @@ from sqlite3 import DatabaseError
 from fastapi import FastAPI, HTTPException, Query, Request, Response
 
 from netconsole.application.rail_transit.v2_persistent_heartbeat import (
-    HeartbeatNativeSeal, TrustedHeartbeatNativeRead, TrustedHeartbeatNativeSlot, read_heartbeat_native_slot,
+    HeartbeatNativeSeal, TrustedHeartbeatNativeRead, TrustedHeartbeatNativeSlot, read_heartbeat_native_slots,
 )
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.core.v2_integer_identity import encode_id, require_id
@@ -151,7 +151,7 @@ class TrustedProductHeartbeatHistoryReader:
                 **_base(a, "netconsole-v2-product-heartbeat-consumed-proof"), "slots": a.capture_slot_count,
             }):
                 raise ValueError("Heartbeat consumed proof differs from the independently selected prior run")
-            items = []
+            approvals = []
             for slot in a.slots:
                 name = f"heartbeat-{a.capture_launch_id}-{a.run_id}-{slot.sequence}.proof"
                 data, value = _proof(evidence, location.directory / name, held, identities)
@@ -164,7 +164,12 @@ class TrustedProductHeartbeatHistoryReader:
                     "raw_sha256": seal.raw_sha256, "receipt_sha256": seal.receipt_sha256,
                 }):
                     raise ValueError("Heartbeat retained seal differs from its independently approved slot")
-                rows = read_heartbeat_native_slot(approval)
+                approvals.append(approval)
+            selected = read_heartbeat_native_slots(tuple(approvals))
+            if type(selected) is not tuple or len(selected) != len(a.slots):
+                raise ValueError("Heartbeat History differs from approved slot selection")
+            items = []
+            for slot, rows in zip(a.slots, selected, strict=True):
                 if type(rows) is not tuple or len(rows) > 1:
                     raise ValueError("Heartbeat History contains unexpected rows for one slot")
                 items.append({

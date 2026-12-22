@@ -13,6 +13,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
+from netconsole.application.rail_transit import v2_persistent_heartbeat as native_heartbeat
 from netconsole.application.rail_transit import v2_persistent_heartbeat_desktop as adapter
 from netconsole.backend import v2_persistent_catalog as catalog
 from netconsole.backend import v2_persistent_catalog_child as child
@@ -118,17 +119,40 @@ def test_prior_heartbeat_history_verifies_all_approved_slots_and_pages_without_r
     active = True
     before = _bytes(enrollment.root)
     proofs = _bytes(f.control)
-    original = history.read_heartbeat_native_slot
+    original = history.read_heartbeat_native_slots
+    original_held = native_heartbeat._held
+    original_rows = native_heartbeat.read_native_heartbeat_facts
+    leases = []
 
-    def verify(approval):
-        # No authority gap between checking the fixed grant and cold read.
+    @contextmanager
+    def one_lease(slot, *, writer):
+        assert writer is False
+        leases.append(slot.sequence)
+        with original_held(slot, writer=writer) as held:
+            yield held
+
+    def verify_rows(site, selection):
+        assert tuple(key[1] for key, _expected in selection) == (1, 2, 3)
+        if not native:
+            for sequence in (1, 2, 3):
+                for suffix in ("raw", "receipt"):
+                    assert f.driver.handles[f.folder / f"{sequence}.{suffix}"] is False
+        return original_rows(site, selection)
+
+    monkeypatch.setattr(native_heartbeat, "_held", one_lease)
+    monkeypatch.setattr(native_heartbeat, "read_native_heartbeat_facts", verify_rows)
+
+    def verify(approvals):
+        # All approved seals remain held during the one same-run lease.
+        assert tuple(approval.slot.sequence for approval in approvals) == (1, 2, 3)
         if not native:
             assert f.driver.handles[grant] is False
-            name = f"heartbeat-{_LAUNCH}-{f.slot.run_id}-{approval.slot.sequence}.proof"
-            assert f.driver.handles[f.evidence / name] is False
-        return original(approval)
+            for approval in approvals:
+                name = f"heartbeat-{_LAUNCH}-{f.slot.run_id}-{approval.slot.sequence}.proof"
+                assert f.driver.handles[f.evidence / name] is False
+        return original(approvals)
 
-    monkeypatch.setattr(history, "read_heartbeat_native_slot", verify)
+    monkeypatch.setattr(history, "read_heartbeat_native_slots", verify)
     with TestClient(_app(enrollment, reader, lambda: active)) as client:
         assert client.get(_PATH, params=params).status_code == 401
         assert client.get(_PATH, params=params | {"site_id": "13"}, headers=_HEADERS).status_code == 409
@@ -140,7 +164,9 @@ def test_prior_heartbeat_history_verifies_all_approved_slots_and_pages_without_r
         assert client.get(_PATH, params=params | {"limit": 33}, headers=_HEADERS).status_code == 422
         all_items = []
         for sequence, after in ((1, {}), (2, {"after_sequence": "1"}), (3, {"after_sequence": "2"})):
+            leases.clear()
             response = client.get(_PATH, params=params | after, headers=_HEADERS)
+            assert leases == [1]
             assert response.status_code == 200 and response.headers["cache-control"] == "no-store"
             body = response.json()
             assert body["launch_id"] == _CURRENT and body["prior_launch_id"] == _LAUNCH
@@ -157,9 +183,38 @@ def test_prior_heartbeat_history_verifies_all_approved_slots_and_pages_without_r
         assert client.get(_PATH, params=params | {"after_sequence": "3"}, headers=_HEADERS).json()["items"] == []
         assert _bytes(enrollment.root) == before and _bytes(f.control) == proofs and len(f.invoked) == 1
 
+        # Losing the Catalog lease during a bounded read must suppress its complete result.
+        def ended(approvals):
+            nonlocal active
+            rows = verify(approvals)
+            active = False
+            return rows
+
+        monkeypatch.setattr(history, "read_heartbeat_native_slots", ended)
+        assert client.get(_PATH, params=params, headers=_HEADERS).status_code == 503
+        active = True
+        monkeypatch.setattr(history, "read_heartbeat_native_slots", verify)
+
         # Corrupt a Fact outside the first page. Never return a successful
         # page or disguise the missing verification as RAW_ONLY.
+        # A damaged later Raw pair likewise invalidates even the first page,
+        # without losing the previously committed Fact or other Raw evidence.
+        tail = f.folder / "3.raw"
+        raw_before = tail.read_bytes()
+        tail.write_bytes(raw_before + b"broken")
+        assert client.get(_PATH, params=params, headers=_HEADERS).status_code == 503
+        tail.write_bytes(raw_before)
+        assert _bytes(enrollment.root) == before and _bytes(f.control) == proofs
         db_path = f.directory / "history.sqlite3"
+        # A fabricated Fact for an independently proven RAW_ONLY slot is not
+        # interpreted as successful capture, even if it is outside page one.
+        with closing(sqlite3.connect(db_path)) as db, db:
+            row = db.execute("SELECT * FROM heartbeat_facts WHERE sequence=1").fetchone()
+            db.execute("INSERT INTO heartbeat_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (row[0], 2, *row[2:]))
+        assert client.get(_PATH, params=params, headers=_HEADERS).status_code == 503
+        with closing(sqlite3.connect(db_path)) as db, db:
+            db.execute("DELETE FROM heartbeat_facts WHERE sequence=2")
+        assert client.get(_PATH, params=params, headers=_HEADERS).status_code == 200
         with closing(sqlite3.connect(db_path)) as db, db:
             db.execute("UPDATE heartbeat_facts SET timeout_ms=101 WHERE sequence=3")
         assert client.get(_PATH, params=params, headers=_HEADERS).status_code == 503
@@ -312,3 +367,27 @@ def test_prior_heartbeat_history_revocation_does_not_revoke_independent_live_own
         assert client.get(_PATH, headers=_HEADERS, params=historical).status_code == 403
         assert client.get("/api/v2/integer/heartbeat/status", headers=_HEADERS, params=params).json()["run_id"] == 22
     assert len(f.invoked) == 1 and (folder / "1.raw").read_bytes() == b""
+
+
+def test_native_history_batch_rejects_cross_run_order_duplicates_and_aliases_before_open(monkeypatch, tmp_path):
+    f, record, _grant, stage = _capture_fixture(monkeypatch, tmp_path, False)
+    stage(record)
+    slots = host.bind_product_heartbeat_history(f.selection, f.receipt, _CURRENT).approval.slots
+    seal = native_heartbeat.HeartbeatNativeSeal("a" * 64, "b" * 64)
+    def read(slot):
+        return native_heartbeat.TrustedHeartbeatNativeRead(slot, seal)
+
+    @contextmanager
+    def denied(*_args, **_kwargs):
+        pytest.fail("invalid batch must never acquire DATA lease")
+        yield
+
+    monkeypatch.setattr(native_heartbeat, "_held", denied)
+    for invalid in (
+        (), (read(slots[0]),) * 33, (read(slots[1]), read(slots[0])),
+        (read(slots[0]), read(slots[0])),
+        (read(slots[0]), read(replace(slots[1], run_id=22))),
+        (read(slots[0]), read(replace(slots[1], raw_file_id=slots[0].raw_file_id))),
+    ):
+        with pytest.raises(PermissionError):
+            native_heartbeat.read_heartbeat_native_slots(invalid)
