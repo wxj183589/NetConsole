@@ -109,6 +109,8 @@ it('prefills only a real catalog-matched approved native target and time range',
   expect(mocks.devices).toHaveBeenCalledWith('19', expect.objectContaining({ search: { field: 'device_id', value: '17' } }))
   await wrapper.findAll('button').find(item => item.text() === '查询回放')!.trigger('click'); await flushPromises()
   expect(mocks.index).toHaveBeenCalledWith(approved, expect.objectContaining({ signal: expect.anything() }))
+  wrapper.findComponent({ name: 'ElDatePicker' }).vm.$emit('update:modelValue', [new Date('2026-12-21T01:00:00Z'), new Date('2026-12-22T00:00:00Z')]); await flushPromises()
+  expect(wrapper.text()).not.toContain('已选定当前局点')
   wrapper.unmount()
 })
 

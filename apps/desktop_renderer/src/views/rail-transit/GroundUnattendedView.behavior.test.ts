@@ -92,7 +92,7 @@ vi.mock('vue-router', async (importOriginal) => {
   const actual = await importOriginal<typeof import('vue-router')>()
   return { ...actual, useRouter: () => ({ push: vi.fn() }) }
 })
-vi.mock('../../platform/runtime', () => ({ downloadBackendResource: api.downloadBackendResource, getRuntimeConfig: () => ({ hostType: 'browser' }) }))
+vi.mock('../../platform/runtime', () => ({ downloadBackendResource: api.downloadBackendResource, getRuntimeConfig: () => ({ hostType: 'browser' }), onPlatformRuntimeStatusChanged: () => () => undefined }))
 vi.mock('../../components/ground-unattended/GroundPingChart.vue', async () => {
   const { defineComponent, h } = await import('vue')
   return { default: defineComponent(() => () => h('div', { class: 'ground-ping-chart' })) }

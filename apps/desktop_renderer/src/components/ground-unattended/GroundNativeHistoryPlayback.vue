@@ -264,7 +264,7 @@ const syslogColumns: NcTableColumn<MappedSyslogFact>[] = [
   { key: 'message', label: '消息', valueType: 'description', showOverflowTooltip: true, displayValue: row => row.message ?? '未解析消息' },
 ]
 watch(deviceId, value => { if (!prefilling) { approvedPrefilled.value = false; void loadDevice(value) } }, { flush: 'sync' })
-watch(selection, clearHistory, { flush: 'sync' })
+watch(selection, () => { if (!prefilling) approvedPrefilled.value = false; clearHistory() }, { flush: 'sync' })
 watch(() => [activeSiteContext.value?.siteId, activeSiteContext.value?.revision, siteContextState.value], () => { if (visible) void refresh() }, { flush: 'sync' })
 onMounted(() => { visible = true; removeListener = onPlatformRuntimeStatusChanged(status => { if (status.state === 'ready' && visible) void refresh(); else reset() }); void refresh() })
 onActivated(() => { if (!visible) { visible = true; void refresh() } })
