@@ -54,7 +54,7 @@ it('uses the selected backup management address and reads an approved native Sys
     if (path.startsWith('/api/v2/integer/syslog/history/scope?')) return scope
     expect(path).toMatch(/\/api\/v2\/integer\/syslog\/history\?/)
     expect(new URL(path, 'http://localhost').searchParams.get('segment_id')).toBe('8')
-    return { ...scope, items: [fact, { ...fact, sequence: 2, address_id: 24, source_ip: '192.0.2.1' }, { ...fact, sequence: 3, radio_event: null, parse_state: 'UNSUPPORTED', message: 'MR reboot message' }], has_more: false, next_cursor: null }
+    return { ...scope, items: [fact, { ...fact, sequence: 2, address_id: 24, source_ip: '192.0.2.1' }, { ...fact, sequence: 3, radio_event: null, parse_state: 'UNSUPPORTED', message: 'MR reboot message' }, { ...fact, sequence: 4, radio_event: null, parse_state: 'UNSUPPORTED', received_ns: String(BigInt(receiveTime) + 987654321n), message: 'MR reboot complete' }], has_more: false, next_cursor: null }
   })
   const wrapper = shallowMount(GroundArchiveWmeshSwitches, { props: { nativeMode: true, nativeScope: binding, siteId: '41', mrId: '', startTime: '2026-12-22T00:00:00Z', endTime: '2026-12-22T00:01:00Z' } })
   try {
@@ -76,13 +76,24 @@ it('uses the selected backup management address and reads an approved native Sys
     await flushPromises()
     expect(wrapper.find('details').exists()).toBe(false)
     await wrapper.get('button[type="button"]').trigger('click'); await flushPromises()
-    expect(wrapper.findAll('details')).toHaveLength(1)
+    expect(wrapper.findAll('details')).toHaveLength(2)
     expect(wrapper.get('details').text()).toContain('MR reboot message')
     expect(wrapper.get('details').text()).toContain('UNSUPPORTED')
     expect(wrapper.get('details').text()).not.toContain('original switch')
+    const selectedRow = wrapper.findAll('details')[1]!
+    expect(selectedRow.text()).toContain('2026-12-22T00:00:10.987654321Z')
+    expect(selectedRow.text()).toContain('来源端口：514')
+    expect(selectedRow.text()).toContain('当前许可只读经验证的 History 事实')
+    await selectedRow.get('[data-testid="native-wmesh-copy-row"]').trigger('click')
+    await flushPromises()
+    expect(runtime.clipboard.mock.calls[1]?.[0]).toContain('MR reboot complete')
+    expect(runtime.clipboard.mock.calls[1]?.[0]).toContain('"TCP","514"')
+    expect(runtime.clipboard.mock.calls[1]?.[0]).not.toContain('MR reboot message')
+    expect(runtime.clipboard.mock.calls[1]?.[0]).not.toContain('192.0.2.1')
+    expect(wrapper.text()).toContain('已复制当前单条日志记录')
     await wrapper.setProps({ nativeScope: undefined }); await flushPromises()
     await vm.copyNativeEvidence()
-    expect(runtime.clipboard).toHaveBeenCalledTimes(1)
+    expect(runtime.clipboard).toHaveBeenCalledTimes(2)
     expect(wrapper.find('details').exists()).toBe(false)
   } finally { wrapper.unmount() }
 })

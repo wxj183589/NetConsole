@@ -5,7 +5,7 @@ import { getRuntimeConfig, getPlatformRuntimeStatus, getPlatformAdapter } from '
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getIntegerCatalogDevice, listIntegerCatalogDevices, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerWireId } from '../../api/v2IntegerCatalog'
 import { getIntegerSyslogHistory, getIntegerSyslogHistoryScope, type IntegerSyslogHistoryFact } from '../../api/v2IntegerSyslog'
-import { approvedWmeshScope, isWireId, nativeWmeshEvidenceCsv, selectNativeWmeshHistory, validWmeshWindow, wmeshReceivedTime, type NativeWmeshBinding, type NativeWmeshEventType } from './nativeWmeshHistory'
+import { approvedWmeshScope, isWireId, nativeWmeshEvidenceCsv, selectNativeWmeshHistory, validWmeshWindow, wmeshReceivedTime, wmeshReceivedUtc, type NativeWmeshBinding, type NativeWmeshEventType } from './nativeWmeshHistory'
 import V2SyslogRadioEventCell from '../devices/V2SyslogRadioEventCell.vue'
 
 interface WmeshSwitch {
@@ -130,15 +130,15 @@ async function readNativeSwitches() {
     if (!signal.aborted && currentBinding(key)) nativeError.value = cause instanceof Error ? cause.message : 'WMESH 历史不可读。'
   } finally { if (!signal.aborted && currentBinding(key)) loading.value = false }
 }
-async function copyNativeEvidence() {
+async function copyNativeEvidence(row?: IntegerSyslogHistoryFact) {
   const key = props.nativeScope; const selection = nativeSelection.value; const rows = nativeRows.value
-  if (!key || !selection || !rows?.length || !currentBinding(key)) return
+  if (!key || !selection || !rows?.length || !currentBinding(key) || (row && !rows.includes(row))) return
   const name = nativeDevices.value.find(device => String(device.device_id) === selection.deviceId)?.name
   if (!name) return
   try {
-    const result = await getPlatformAdapter().writeClipboardText(nativeWmeshEvidenceCsv(rows, selection, name))
+    const result = await getPlatformAdapter().writeClipboardText(nativeWmeshEvidenceCsv(row ? [row] : rows, selection, name))
     if (!currentBinding(key) || nativeRows.value !== rows || nativeSelection.value !== selection) return
-    copyStatus.value = result.success ? '已复制当前匹配记录（CSV），仅包含当前已读取片段。' : '复制失败，请重试。'
+    copyStatus.value = result.success ? (row ? '已复制当前单条日志记录（CSV）。' : '已复制当前匹配记录（CSV），仅包含当前已读取片段。') : '复制失败，请重试。'
   } catch {
     if (currentBinding(key) && nativeRows.value === rows && nativeSelection.value === selection) copyStatus.value = '复制失败，请重试。'
   }
@@ -221,14 +221,18 @@ async function readSwitches() {
       <p v-if="loading || nativeCatalogLoading" role="status">正在读取切换证据或设备目录…</p>
       <p v-if="nativeError" role="alert">{{ nativeError }}</p>
       <template v-if="nativeRows && nativeSelection">
-        <el-button v-if="nativeRows.length" data-testid="native-wmesh-copy" :disabled="loading" @click="copyNativeEvidence">复制当前 {{ nativeRows.length }} 条记录（CSV）</el-button>
+        <el-button v-if="nativeRows.length" data-testid="native-wmesh-copy" :disabled="loading" @click="copyNativeEvidence()">复制当前 {{ nativeRows.length }} 条记录（CSV）</el-button>
         <p v-if="copyStatus" role="status">{{ copyStatus }}</p>
         <p v-if="!nativeRows.length">已验证片段内没有与所选地址及接收窗口匹配的{{ eventLabels[eventType] }}记录，不代表没有事件。</p>
         <details v-for="row in nativeRows" :key="String(row.sequence)">
           <summary>接收 {{ wmeshReceivedTime(row.received_ns) }} · {{ nativeDevices.find(device => String(device.device_id) === nativeSelection?.deviceId)?.name || 'MR' }} · {{ nativeSelection.role === 'PRIMARY' ? '主用' : '备用' }}管理地址 {{ row.source_ip }}</summary>
           <V2SyslogRadioEventCell :event="row.radio_event" />
-          <p>设备钟（原样）：{{ row.reported_time_text || '未记载' }}<span v-if="row.device_time_with_offset"> · {{ row.device_time_with_offset }}</span> · 传输：{{ row.transport }} · Syslog：{{ row.format }} / {{ row.parse_state }}</p>
-          <p>日志内容：{{ row.message }}</p>
+          <p>接收时间（UTC，纳秒精度）：{{ wmeshReceivedUtc(row.received_ns) }}</p>
+          <p>设备钟（原样）：{{ row.reported_time_text || '未记载' }}<span v-if="row.device_time_with_offset"> · {{ row.device_time_with_offset }}</span></p>
+          <p>传输：{{ row.transport }} · 来源端口：{{ row.source_port }} · Syslog：{{ row.format || '未识别' }} / {{ row.parse_state }}</p>
+          <p>日志内容（History 事实）：<span v-if="row.message !== null && row.message !== undefined">{{ row.message }}</span><span v-else>未能解析出日志文本。</span></p>
+          <p>当前许可只读经验证的 History 事实，不提供原始报文字节。</p>
+          <el-button data-testid="native-wmesh-copy-row" @click="copyNativeEvidence(row)">复制此条日志（CSV）</el-button>
         </details>
       </template>
     </template>
