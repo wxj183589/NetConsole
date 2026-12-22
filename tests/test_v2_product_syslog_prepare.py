@@ -31,7 +31,7 @@ def scene(tmp_path, monkeypatch):
     leaf.mkdir(parents=True)
     _build_integer_site(leaf, 8, include_formal_syslog=True)
     with sqlite3.connect(leaf / "static.sqlite3") as db:
-        db.execute("INSERT INTO syslog_settings VALUES(8,'127.0.0.1',1514,1,1)")
+        db.execute("UPDATE syslog_settings SET bind_address='127.0.0.1',port=1514,tcp_enabled=1,udp_enabled=1 WHERE site_id=8")
     db.close()
     (leaf / prepare._GUARD).touch()
     op = tmp_path / "NetConsole-V2-Operator"
