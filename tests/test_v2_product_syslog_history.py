@@ -4,7 +4,6 @@ import json
 from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
-from time import time
 
 import pytest
 from fastapi import FastAPI
@@ -66,7 +65,7 @@ def test_product_syslog_history_cold_pages_only_one_separately_approved_segment(
             native.open_checked(path, held, directory=True, read_control=True)
             def check(handle, *, protected):
                 if handle.parent == control and handle.is_file():
-                    assert handle.name in {host._FILENAME, projection._FILENAME} and not protected
+                    assert handle.name in {host._FILENAME, projection._FILENAME, projection._NATIVE_FILENAME} and not protected
                 if handle == evidence_dir:
                     assert path == evidence_dir
 
@@ -76,6 +75,7 @@ def test_product_syslog_history_cold_pages_only_one_separately_approved_segment(
     monkeypatch.setattr(evidence, "_protected_profile", protected)
     monkeypatch.setattr(grants, "_protected_profile", protected)
     monkeypatch.setattr(evidence, "_write_marker_handle", native.flush)
+    monkeypatch.setattr(projection, "_write_marker_handle", native.flush)
     producer = evidence.ProtectedSyslogSegmentEvidence(raw, location, _CAPTURE)
     site = run.parents[2]
     static_id = _native_id(native, site / "static.sqlite3", native=False)
@@ -159,10 +159,34 @@ def test_product_syslog_history_cold_pages_only_one_separately_approved_segment(
         # operator command must validate the original protected close and segment.
         with pytest.raises(OSError):
             projection.project_fixed_product_syslog_segment(control, confirm=lambda *_: True)
-        now = int(time())
-        intent = {**payload, "kind": projection._KIND, "issued_at_unix": now - 1, "expires_at_unix": now + 600}
+        # Actual operator preparation derives exact scope from the original
+        # native grant and protected close/segment proofs, not renderer input.
+        with pytest.raises(OSError):
+            projection.preview_fixed_product_syslog_segment(control, _CAPTURE, 1)
+        native_grant = {key: payload[key] for key in projection._NATIVE_FIELDS & payload.keys()}
+        native_grant.update(kind=projection._NATIVE_KIND, launch_id=_CAPTURE)
+        native_path = control / projection._NATIVE_FILENAME
+        native_path.write_bytes(json.dumps(native_grant, separators=(",", ":"), sort_keys=True).encode())
+        before_preview = {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()}
+        with pytest.raises(PermissionError):
+            projection.preview_fixed_product_syslog_segment(control, _CURRENT, 1)
+        preview = projection.preview_fixed_product_syslog_segment(control, _CAPTURE, 1)
+        assert preview.seal.count == 2
+        with pytest.raises(PermissionError):
+            projection.stage_fixed_product_syslog_projection(control, _CAPTURE, 1, confirm=lambda *_: False)
+        assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file()} == before_preview
+        assert projection.stage_fixed_product_syslog_projection(
+            control, _CAPTURE, 1, confirm=lambda launch, approval: (launch, approval) == (_CAPTURE, preview),
+        ) == preview
+        assert {path: path.read_bytes() for path in tmp_path.rglob("*") if path.is_file() and path != projection_path} == before_preview
+        sealed_intent = projection_path.read_bytes()
+        with pytest.raises(FileExistsError):
+            projection.stage_fixed_product_syslog_projection(control, _CAPTURE, 2, confirm=lambda *_: True)
+        assert projection_path.read_bytes() == sealed_intent
+        intent = json.loads(sealed_intent)
         for invalid in (
-            {"kind": host._KIND}, {"expires_at_unix": now - 1},
+            {"kind": host._KIND}, {"expires_at_unix": intent["issued_at_unix"]},
+            {"raw_sha256": "f" * 64}, {"closed_marker_id": "a" * 32},
             {"count": 1}, {"first_sequence": 2}, {"segment_id": 2},
             {"settings_revision": "0" * 64}, {"capture_launch_id": _CURRENT},
         ):
@@ -228,3 +252,32 @@ def test_product_syslog_history_cold_pages_only_one_separately_approved_segment(
         stage(payload)
         (run / "run.closed").write_bytes(b"invalid protected closure")
         assert client.get(_PATH, headers=_HEADERS, params=params).status_code == 503
+
+
+def test_projection_command_accepts_only_exact_modes_and_canonical_segment(monkeypatch, tmp_path, capsys):
+    calls = []
+    monkeypatch.setattr(projection, "_local_console", lambda **_: True)
+    monkeypatch.setattr(projection, "_windows_operator_directory", lambda: tmp_path)
+    monkeypatch.setattr(projection, "_show", lambda launch, approval: calls.append(("show", launch, approval)))
+    monkeypatch.setattr(
+        projection, "preview_fixed_product_syslog_segment",
+        lambda operator, launch, segment: calls.append(("preview", operator, launch, segment)) or "proof",
+    )
+
+    def stage(operator, launch, segment, *, confirm):
+        assert confirm(launch, "proof") is True
+        calls.append(("stage", operator, launch, segment))
+
+    monkeypatch.setattr(projection, "stage_fixed_product_syslog_projection", stage)
+    monkeypatch.setattr("builtins.input", lambda _prompt: "PREPARE SYSLOG")
+    assert projection.main(["--preview-projection", _CAPTURE, "9223372036854775807"]) == 0
+    assert calls[0] == ("preview", tmp_path, _CAPTURE, 9223372036854775807)
+    assert projection.main(["--prepare-projection", _CAPTURE, "1"]) == 0
+    assert calls[-1] == ("stage", tmp_path, _CAPTURE, 1)
+    for invalid in ("0", "01", "+1", "1.0", "9223372036854775808", "../1"):
+        assert projection.main(["--prepare-projection", _CAPTURE, invalid]) == 1
+    assert projection.main(["--prepare-projection", _CAPTURE, "1", str(tmp_path)]) == 1
+    assert len(calls) == 4
+    monkeypatch.setattr(projection, "_local_console", lambda **_: False)
+    assert projection.main(["--confirm-projection"]) == 1
+    assert "REQUIRES_LOCAL_OPERATOR" in capsys.readouterr().err
