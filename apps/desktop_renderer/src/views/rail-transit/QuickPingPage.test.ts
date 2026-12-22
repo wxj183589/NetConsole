@@ -115,6 +115,19 @@ describe('QuickPingPage', () => {
     wrapper.unmount()
   })
 
+  it('keeps the mature native route closed when Host approval is rejected', async () => {
+    enableNative()
+    nativeApi.target.mockRejectedValue(new Error('operator approval required'))
+    const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: false } })
+    await flushPromises()
+    const vm = wrapper.vm as unknown as { nativeState: string; nativeError: string }
+    expect(vm.nativeState).toBe('暂不可用')
+    expect(vm.nativeError).toBe('当前工作区尚未授权快速检测。')
+    expect(nativeApi.start).not.toHaveBeenCalled()
+    expect(nativeApi.history).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('discards a late device response after an exact device selection changes', async () => {
     enableNative()
     let resolveFirst!: (value: unknown) => void

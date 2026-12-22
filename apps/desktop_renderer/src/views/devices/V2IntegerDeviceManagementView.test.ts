@@ -348,277 +348,26 @@ it.each([[7, 8], ['9007199254740993', '9007199254740994']])('uses only trusted V
   wrapper.unmount()
 })
 
-// Retired user-facing prior-run history flow; current Quick Ping keeps IDs internal.
-it.skip.each([[7, 8], ['9007199254740993', '9007199254740994']])('reads approved prior-run History IDs %s/%s without starting Quick Ping', async (wireTaskId, wireSessionId) => {
+it('does not expose retired prior-run controls or query history', async () => {
   const siteId = '41'
-  const launchId = 'b'.repeat(32)
-  const priorLaunchId = 'a'.repeat(32)
-  const taskId = String(wireTaskId)
-  const sessionId = String(wireSessionId)
+  const launchId = 'a'.repeat(32)
   mocks.listIntegerCatalogDevices.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
   mocks.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
-  mocks.getIntegerQuickPingHistory
-    .mockResolvedValueOnce({
-      model: 'netconsole-v2-integer', schema_version: 1, site_id: siteId, launch_id: launchId,
-      prior_launch_id: priorLaunchId, task_id: wireTaskId, session_id: wireSessionId,
-      target: { device_id: 11, address_id: 22, role: "BACKUP", approved_address: null },
-      has_more: true, next_cursor: 0,
-      facts: [{ probe_sequence: 0, received_at: '2026-12-22T00:00:00Z', outcome: 'REPLY', rtt_ms: 11 }],
-    })
-    .mockResolvedValueOnce({
-      model: 'netconsole-v2-integer', schema_version: 1, site_id: siteId, launch_id: launchId,
-      prior_launch_id: priorLaunchId, task_id: wireTaskId, session_id: wireSessionId,
-      target: { device_id: 11, address_id: 22, role: "BACKUP", approved_address: null },
-      has_more: true, next_cursor: 1,
-      facts: [{ probe_sequence: 1, received_at: '2026-12-22T00:00:01Z', outcome: 'NO_REPLY', rtt_ms: null }],
-    })
-    .mockResolvedValueOnce({
-      model: 'netconsole-v2-integer', schema_version: 1, site_id: siteId, launch_id: launchId,
-      prior_launch_id: priorLaunchId, task_id: wireTaskId, session_id: wireSessionId,
-      target: { device_id: 11, address_id: 22, role: "BACKUP", approved_address: null },
-      has_more: false, next_cursor: null,
-      facts: [{ probe_sequence: 2, received_at: '2026-12-22T00:00:02Z', outcome: 'REPLY', rtt_ms: 13 }],
-    })
   const wrapper = mount(V2IntegerDeviceManagementView, {
     props: { expectedSiteId: siteId, expectedLaunchId: launchId, persistentReadOnly: true, productSurface: true },
     global: { stubs: { NcDataTable: tableStub, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
   })
   await flushPromises()
-  await wrapper.get('[aria-label="prior launch ID"]').setValue(priorLaunchId)
-  await wrapper.get('[aria-label="prior task ID"]').setValue(taskId)
-  await wrapper.get('[aria-label="prior session ID"]').setValue(sessionId)
-  await wrapper.get('form.quick-ping-history-query').trigger('submit')
-  await flushPromises()
+  expect(wrapper.find('[aria-label="prior history correlation"]').exists()).toBe(false)
+  expect(wrapper.find('[aria-label="prior launch ID"]').exists()).toBe(false)
+  expect(wrapper.find('[aria-label="prior task ID"]').exists()).toBe(false)
+  expect(wrapper.find('[aria-label="prior session ID"]').exists()).toBe(false)
+  expect(wrapper.find('[aria-label="prior history received from"]').exists()).toBe(false)
+  expect(wrapper.find('[aria-label="prior history received before"]').exists()).toBe(false)
+  expect(wrapper.find('[data-testid="integer-quick-ping-prior-history-state"]').exists()).toBe(false)
+  expect(wrapper.text()).not.toContain('prior-run History')
   expect(mocks.startIntegerQuickPing).not.toHaveBeenCalled()
-  expect(mocks.getIntegerQuickPingHistory).toHaveBeenNthCalledWith(1, siteId, launchId, taskId, sessionId, {
-    priorLaunchId, limit: 1, signal: expect.any(AbortSignal),
-  })
-  expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-state"]').text()).toContain('已读取持久历史')
-  expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-table"]').text()).toContain('11 ms')
-  expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-table"]').text()).toContain('备用管理地址 BACKUP · 设备 ID 11 · 地址 ID 22 · 原始 IP 未保留')
-  expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-table"]').text()).toContain('仍有后续样本')
-
-  await wrapper.get('form.quick-ping-history-query').findAll('button').find(button => button.text() === '下一页')!.trigger('click')
-  await flushPromises()
-  expect(mocks.getIntegerQuickPingHistory).toHaveBeenNthCalledWith(2, siteId, launchId, taskId, sessionId, {
-    priorLaunchId, afterProbeSequence: 0, limit: 1, signal: expect.any(AbortSignal),
-  })
-  expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-table"]').text()).toContain('NO_REPLY')
-  await wrapper.get('form.quick-ping-history-query').findAll('button').find(button => button.text() === '下一页')!.trigger('click')
-  await flushPromises()
-  expect(mocks.getIntegerQuickPingHistory).toHaveBeenNthCalledWith(3, siteId, launchId, taskId, sessionId, {
-    priorLaunchId, afterProbeSequence: 1, limit: 1, signal: expect.any(AbortSignal),
-  })
-  expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-table"]').text()).toContain('13 ms')
-  expect(wrapper.get('[data-testid="quick-ping-loss-rate"]').text()).toBe('33.33%')
-  expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-table"]').text()).toContain('完整已批准任务')
-  wrapper.unmount()
-})
-
-it.skip('pastes correlation IDs after relaunch without submitting or changing the range', async () => {
-  const siteId = '41'
-  const launchId = 'b'.repeat(32)
-  const priorLaunchId = 'a'.repeat(32)
-  const taskId = '9007199254740993'
-  const sessionId = '9223372036854775807'
-  const receivedFrom = '2026-12-21T00:00:00Z'
-  const receivedBefore = '2026-12-21T00:00:01Z'
-  mocks.listIntegerCatalogDevices.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
-  mocks.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
-  mocks.getIntegerQuickPingHistory.mockRejectedValue(new ApiRequestError('operator Quick Ping History approval required', 403))
-  const wrapper = mount(V2IntegerDeviceManagementView, {
-    props: { expectedSiteId: siteId, expectedLaunchId: launchId, persistentReadOnly: true, productSurface: true },
-    global: { stubs: { NcDataTable: tableStub, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
-  })
-  await flushPromises()
-  const paste = wrapper.get('[aria-label="prior history correlation"]')
-  const fill = wrapper.get('[data-testid="integer-quick-ping-fill-correlation"]')
-  const taskField = wrapper.get('[aria-label="prior task ID"]')
-  const sessionField = wrapper.get('[aria-label="prior session ID"]')
-  const launchField = wrapper.get('[aria-label="prior launch ID"]')
-  await taskField.setValue('7')
-  await sessionField.setValue('8')
-  await launchField.setValue('c'.repeat(32))
-  await wrapper.get('[aria-label="prior history received from"]').setValue(receivedFrom)
-  await wrapper.get('[aria-label="prior history received before"]').setValue(receivedBefore)
-  const correlation = `nc-v2-quick-ping:v1:${priorLaunchId}:${taskId}:${sessionId}`
-  await paste.setValue(correlation.replace(taskId, '0' + taskId))
-  await fill.trigger('click')
-  expect(wrapper.text()).toContain('原查询字段保持不变')
-  expect(taskField.element).toHaveProperty('value', '7')
-  expect(sessionField.element).toHaveProperty('value', '8')
-  expect(launchField.element).toHaveProperty('value', 'c'.repeat(32))
-  await paste.setValue(correlation)
-  await fill.trigger('click')
-  expect(wrapper.text()).toContain('请另行点击查询，仍需 Host 独立授权')
-  expect(taskField.element).toHaveProperty('value', taskId)
-  expect(sessionField.element).toHaveProperty('value', sessionId)
-  expect(launchField.element).toHaveProperty('value', priorLaunchId)
-  expect(wrapper.get('[aria-label="prior history received from"]').element).toHaveProperty('value', receivedFrom)
-  expect(wrapper.get('[aria-label="prior history received before"]').element).toHaveProperty('value', receivedBefore)
   expect(mocks.getIntegerQuickPingHistory).not.toHaveBeenCalled()
-  expect(mocks.startIntegerQuickPing).not.toHaveBeenCalled()
-  await wrapper.get('form.quick-ping-history-query').trigger('submit')
-  await flushPromises()
-  expect(mocks.getIntegerQuickPingHistory).toHaveBeenCalledWith(siteId, launchId, taskId, sessionId, {
-    priorLaunchId, limit: 1, receivedFrom, receivedBefore, signal: expect.any(AbortSignal),
-  })
-  expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-state"]').text()).toContain('授权不可用')
-  expect(mocks.startIntegerQuickPing).not.toHaveBeenCalled()
-  await wrapper.setProps({ expectedSiteId: '42', expectedLaunchId: 'd'.repeat(32) })
-  await flushPromises()
-  expect(paste.element).toHaveProperty('value', '')
-  expect(taskField.element).toHaveProperty('value', '')
-  expect(sessionField.element).toHaveProperty('value', '')
-  expect(launchField.element).toHaveProperty('value', '')
-  wrapper.unmount()
-})
-
-it.skip('requires paired receive bounds and keeps the applied range pinned across prior-run pages', async () => {
-  const siteId = '41'
-  const launchId = 'b'.repeat(32)
-  const priorLaunchId = 'a'.repeat(32)
-  const receivedFrom = '2026-12-21T00:01:00.123000+08:00'
-  const receivedBefore = '2026-12-20T16:01:00.123001Z'
-  mocks.listIntegerCatalogDevices.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
-  mocks.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
-  const response = {
-    model: 'netconsole-v2-integer', schema_version: 1, site_id: siteId, launch_id: launchId,
-    prior_launch_id: priorLaunchId, task_id: 7, session_id: 8,
-  }
-  mocks.getIntegerQuickPingHistory
-    .mockResolvedValueOnce({ ...response, has_more: true, next_cursor: 0,
-      facts: [{ probe_sequence: 0, received_at: '2026-12-21T00:01:00.123+08:00', outcome: 'REPLY', rtt_ms: 11 }] })
-    .mockResolvedValueOnce({ ...response, has_more: false, next_cursor: null,
-      facts: [{ probe_sequence: 2, received_at: '2026-12-21T00:01:00.123+08:00', outcome: 'NO_REPLY', rtt_ms: null }] })
-    .mockResolvedValueOnce({ ...response, has_more: false, next_cursor: null, facts: [] })
-  const wrapper = mount(V2IntegerDeviceManagementView, {
-    props: { expectedSiteId: siteId, expectedLaunchId: launchId, persistentReadOnly: true, productSurface: true },
-    global: { stubs: { NcDataTable: tableStub, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
-  })
-  await flushPromises()
-  const form = wrapper.get('form.quick-ping-history-query')
-  await wrapper.get('[aria-label="prior launch ID"]').setValue(priorLaunchId)
-  await wrapper.get('[aria-label="prior task ID"]').setValue('7')
-  await wrapper.get('[aria-label="prior session ID"]').setValue('8')
-  await wrapper.get('[aria-label="prior history received from"]').setValue(receivedFrom)
-  await form.trigger('submit')
-  expect(mocks.getIntegerQuickPingHistory).not.toHaveBeenCalled()
-  expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-error"]').text()).toContain('成对填写')
-
-  await wrapper.get('[aria-label="prior history received before"]').setValue(receivedBefore)
-  await form.trigger('submit')
-  await flushPromises()
-  expect(mocks.getIntegerQuickPingHistory).toHaveBeenNthCalledWith(1, siteId, launchId, '7', '8', {
-    priorLaunchId, limit: 1, receivedFrom, receivedBefore, signal: expect.any(AbortSignal),
-  })
-  expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-range"]').text()).toContain(receivedBefore)
-
-  // Editing the draft doesn't relabel existing results or alter the active page cursor's range.
-  const newFrom = '2026-12-21T00:01:00.123001+08:00'
-  const newBefore = '2026-12-21T00:01:00.124+08:00'
-  await wrapper.get('[aria-label="prior history received from"]').setValue(newFrom)
-  await wrapper.get('[aria-label="prior history received before"]').setValue(newBefore)
-  await form.findAll('button').find(button => button.text() === '下一页')!.trigger('click')
-  await flushPromises()
-  expect(mocks.getIntegerQuickPingHistory).toHaveBeenNthCalledWith(2, siteId, launchId, '7', '8', {
-    priorLaunchId, afterProbeSequence: 0, limit: 1, receivedFrom, receivedBefore, signal: expect.any(AbortSignal),
-  })
-  expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-range"]').text()).toContain(receivedBefore)
-  expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-table"]').text()).toContain('NO_REPLY')
-
-  // A new explicit query starts at the first page with the newly chosen range.
-  await form.trigger('submit')
-  await flushPromises()
-  expect(mocks.getIntegerQuickPingHistory).toHaveBeenNthCalledWith(3, siteId, launchId, '7', '8', {
-    priorLaunchId, limit: 1, receivedFrom: newFrom, receivedBefore: newBefore, signal: expect.any(AbortSignal),
-  })
-  expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-range"]').text()).toContain(newBefore)
-  expect(wrapper.find('[data-testid="integer-quick-ping-prior-history-table"]').exists()).toBe(false)
-  expect(wrapper.text()).toContain('已批准的持久历史中没有符合时间范围的样本')
-  expect(mocks.startIntegerQuickPing).not.toHaveBeenCalled()
-  wrapper.unmount()
-})
-
-it.skip('keeps prior-run authorization unavailable distinct and rejects the old non-paged response', async () => {
-  const siteId = '41'
-  const launchId = 'b'.repeat(32)
-  mocks.listIntegerCatalogDevices.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
-  mocks.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
-  mocks.getIntegerQuickPingHistory.mockRejectedValue(new ApiRequestError('operator Quick Ping History approval required', 403))
-  const wrapper = mount(V2IntegerDeviceManagementView, {
-    props: { expectedSiteId: siteId, expectedLaunchId: launchId, persistentReadOnly: true, productSurface: true },
-    global: { stubs: { NcDataTable: tableStub, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
-  })
-  await flushPromises()
-  await wrapper.get('[aria-label="prior launch ID"]').setValue('a'.repeat(32))
-  await wrapper.get('[aria-label="prior task ID"]').setValue('9007199254740993')
-  await wrapper.get('[aria-label="prior session ID"]').setValue('9007199254740994')
-  await wrapper.get('form.quick-ping-history-query').trigger('submit')
-  await flushPromises()
-  expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-state"]').text()).toContain('授权不可用')
-  expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-error"]').text()).toContain('未批准或已撤销')
-  expect(wrapper.find('[data-testid="integer-quick-ping-prior-history-table"]').exists()).toBe(false)
-  wrapper.unmount()
-
-  mocks.getIntegerQuickPingHistory.mockResolvedValue({
-    model: 'netconsole-v2-integer', schema_version: 1, site_id: siteId, launch_id: launchId,
-    task_id: '9007199254740993', session_id: '9007199254740994',
-    facts: [{ probe_sequence: 0, received_at: '2026-12-22T00:00:00Z', outcome: 'REPLY', rtt_ms: 9 }],
-  })
-  const fallbackWrapper = mount(V2IntegerDeviceManagementView, {
-    props: { expectedSiteId: siteId, expectedLaunchId: launchId, persistentReadOnly: true, productSurface: true },
-    global: { stubs: { NcDataTable: tableStub, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
-  })
-  await flushPromises()
-  await fallbackWrapper.get('[aria-label="prior launch ID"]').setValue('a'.repeat(32))
-  await fallbackWrapper.get('[aria-label="prior task ID"]').setValue('9007199254740993')
-  await fallbackWrapper.get('[aria-label="prior session ID"]').setValue('9007199254740994')
-  await fallbackWrapper.get('form.quick-ping-history-query').trigger('submit')
-  await flushPromises()
-  expect(fallbackWrapper.find('[data-testid="integer-quick-ping-prior-history-table"]').exists()).toBe(false)
-  expect(fallbackWrapper.get('[data-testid="integer-quick-ping-prior-history-error"]').text()).toContain('分页元数据不匹配')
-  fallbackWrapper.unmount()
-})
-
-it.skip('aborts prior-run History and drops a late page when the site changes', async () => {
-  const first = pendingRequest()
-  const siteA = '41'
-  const siteB = '42'
-  const launchA = 'a'.repeat(32)
-  const launchB = 'b'.repeat(32)
-  mocks.listIntegerCatalogDevices.mockImplementation(async (site: string) => ({
-    site_id: site, launch_id: site === siteA ? launchA : launchB, items: [], next_cursor: null, has_more: false,
-  }))
-  mocks.listIntegerCatalogOrganizations.mockImplementation(async (site: string) => ({
-    site_id: site, launch_id: site === siteA ? launchA : launchB, items: [], next_cursor: null, has_more: false,
-  }))
-  mocks.getIntegerQuickPingHistory.mockImplementationOnce(() => first.promise)
-  const wrapper = mount(V2IntegerDeviceManagementView, {
-    props: { expectedSiteId: siteA, expectedLaunchId: launchA, persistentReadOnly: true, productSurface: true },
-    global: { stubs: { NcDataTable: tableStub, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
-  })
-  await flushPromises()
-  await wrapper.get('[aria-label="prior launch ID"]').setValue('c'.repeat(32))
-  await wrapper.get('[aria-label="prior task ID"]').setValue('1')
-  await wrapper.get('[aria-label="prior session ID"]').setValue('2')
-  await wrapper.get('[aria-label="prior history received from"]').setValue('2026-12-22T00:00:00Z')
-  await wrapper.get('[aria-label="prior history received before"]').setValue('2026-12-22T00:00:01Z')
-  await wrapper.get('form.quick-ping-history-query').trigger('submit')
-  const signal = mocks.getIntegerQuickPingHistory.mock.calls[0][4].signal as AbortSignal
-  await wrapper.setProps({ expectedSiteId: siteB, expectedLaunchId: launchB })
-  await flushPromises()
-  expect(signal.aborted).toBe(true)
-  first.resolve({
-    model: 'netconsole-v2-integer', schema_version: 1, site_id: siteA, launch_id: launchA,
-    prior_launch_id: 'c'.repeat(32), task_id: '1', session_id: '2', has_more: false, next_cursor: null,
-    facts: [{ probe_sequence: 0, received_at: '2026-12-22T00:00:00Z', outcome: 'REPLY', rtt_ms: 3 }],
-  })
-  await flushPromises()
-  expect(wrapper.find('[data-testid="integer-quick-ping-prior-history-table"]').exists()).toBe(false)
-  expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-state"]').text()).toContain('未查询')
-  expect(wrapper.get('[aria-label="prior history received from"]').element).toHaveProperty('value', '')
-  expect(wrapper.get('[aria-label="prior history received before"]').element).toHaveProperty('value', '')
   wrapper.unmount()
 })
 
@@ -843,45 +592,6 @@ it('submits and clears scoped backend search, aborting a stale prior query', asy
   wrapper.unmount()
 })
 
-
-it.skip('refuses mixing historical address roles across pages and clears stale chart after revocation', async () => {
-  const siteId = '41', launchId = 'b'.repeat(32), priorLaunchId = 'a'.repeat(32)
-  mocks.listIntegerCatalogDevices.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
-  mocks.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
-  const base = { site_id: siteId, launch_id: launchId, prior_launch_id: priorLaunchId, task_id: 7, session_id: 8 }
-  const first = { ...base, has_more: true, next_cursor: 0, target: { device_id: 11, address_id: 21, role: 'PRIMARY', approved_address: null },
-    facts: [{ probe_sequence: 0, received_at: '2026-12-22T00:00:00Z', outcome: 'REPLY', rtt_ms: 0 }] }
-  mocks.getIntegerQuickPingHistory.mockResolvedValueOnce(first)
-    .mockResolvedValueOnce({ ...base, has_more: false, next_cursor: null, target: { device_id: 11, address_id: 22, role: 'BACKUP', approved_address: null },
-      facts: [{ probe_sequence: 1, received_at: '2026-12-22T00:00:01Z', outcome: 'NO_REPLY', rtt_ms: null }] })
-    .mockResolvedValueOnce(first)
-    .mockRejectedValueOnce(new ApiRequestError('revoked', 403))
-  const wrapper = mount(V2IntegerDeviceManagementView, {
-    props: { expectedSiteId: siteId, expectedLaunchId: launchId, persistentReadOnly: true, productSurface: true },
-    global: { stubs: { NcDataTable: tableStub, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
-  })
-  await flushPromises()
-  await wrapper.get('[aria-label="prior launch ID"]').setValue(priorLaunchId)
-  await wrapper.get('[aria-label="prior task ID"]').setValue('7')
-  await wrapper.get('[aria-label="prior session ID"]').setValue('8')
-  const form = wrapper.get('form.quick-ping-history-query')
-  const next = () => form.findAll('button').find(button => button.text() === '下一页')!.trigger('click')
-  await form.trigger('submit')
-  await flushPromises()
-  expect(wrapper.get('[data-testid="quick-ping-rtt-range"]').text()).toBe('0 ms')
-  await next()
-  await flushPromises()
-  expect(wrapper.find('[data-testid="integer-quick-ping-prior-history-table"]').exists()).toBe(false)
-  expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-error"]').text()).toContain('上一页不一致')
-  await form.trigger('submit')
-  await flushPromises()
-  await next()
-  await flushPromises()
-  expect(wrapper.find('[data-testid="integer-quick-ping-prior-history-table"]').exists()).toBe(false)
-  expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-state"]').text()).toContain('授权不可用')
-  expect(mocks.startIntegerQuickPing).not.toHaveBeenCalled()
-  wrapper.unmount()
-})
 
 it('opens trackside AP and unattended only through explicit product tabs with exact scope', async () => {
   const siteId = '9007199254740993'
