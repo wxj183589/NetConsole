@@ -151,7 +151,7 @@ it('maps the mature MR entry to the installed V2 collection History route withou
     expect(wrapper.text()).toContain('任务 9007199254740993')
     expect(wrapper.text()).toContain('Facts 2')
     expect(wrapper.text()).toContain('MR Mesh-Link 历史索引')
-    const rawFetch = vi.fn(async () => new Response('verified mr mesh raw', { status: 200 }))
+    const rawFetch = vi.fn(async (_input: RequestInfo | URL) => new Response('verified mr mesh raw', { status: 200 }))
     vi.stubGlobal('fetch', rawFetch)
     await wrapper.get('[data-testid="native-mr-mesh-raw"]').trigger('click'); await flushPromises()
     expect(String(rawFetch.mock.calls[0]?.[0])).toContain('/api/v2/integer/collection-history/9007199254740993/raw?')
