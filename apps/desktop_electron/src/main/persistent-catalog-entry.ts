@@ -7,8 +7,8 @@ import { runStaticCatalogExport } from '../../scripts/persistent-catalog-export-
 import { runCatalogSiteWindows } from '../../scripts/persistent-catalog-switch.mjs'
 import { installWindowSecurity, isTrustedRendererSender, secureWebPreferences } from './security'
 
-/** The default source is the fixed per-user operator authority. There is no
- *  CLI, environment, renderer, or same-data-root alternative. */
+/** Both source and packaged launchers use the fixed per-user operator authority.
+ *  The packaged launcher receives only the fixed package-owned Backend path. */
 export type ApprovedCatalogSource = () => Promise<ApprovedCatalogActivation | undefined>
 export type PersistentCatalogSurface = 'catalog' | 'product'
 
@@ -16,14 +16,17 @@ const operatorDirectory = (): string => join(app.getPath('appData'), 'NetConsole
 const channel = 'netconsole:v2-catalog:runtime'
 
 const fixedOperatorApproval: ApprovedCatalogSource = async () => {
-  if (process.platform !== 'win32' || app.isPackaged) return undefined
+  if (process.platform !== 'win32') return undefined
+  if (app.isPackaged) {
+    const backendExecutable = resolve(process.resourcesPath, 'backend', 'NetConsoleBackend.exe')
+    if (!existsSync(backendExecutable) || realpathSync(backendExecutable) !== backendExecutable) return undefined
+    return { operatorDirectory: operatorDirectory(), backendExecutable }
+  }
   const backendSourceRoot = resolve(app.getAppPath(), '..', '..', 'src')
   const pythonExecutable = resolve(app.getAppPath(), '..', '..', '.venv', 'Scripts', 'python.exe')
   if (![backendSourceRoot, pythonExecutable].every(path => existsSync(path) && realpathSync(path) === path)) {
     return undefined
   }
-  // The private native child validates the fixed authority and independently
-  // pinned control receipt before publishing a loopback listener.
   return { operatorDirectory: operatorDirectory(), pythonExecutable, backendSourceRoot }
 }
 

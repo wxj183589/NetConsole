@@ -471,8 +471,8 @@ def main() -> int:
         sys.argv = [item for item in sys.argv if item != "--allow-production-write"]
     if os.environ.get("NETCONSOLE_SMOKE_TEST") == "1":
         return 0
-    _enable_faulthandler()
     try:
+        _enable_faulthandler()
         if len(sys.argv) >= 2 and sys.argv[1] == "--electron-backend":
             from netconsole.backend.electron_runtime import main as run_electron_backend
 

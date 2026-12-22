@@ -117,3 +117,26 @@ test('only the fixed product child gets Desktop mode, without ambient applicatio
     env: { SYSTEMROOT: 'C:/synthetic-windows', NETCONSOLE_RUNTIME_MODE: 'desktop-development' },
   })
 })
+
+test('packaged product uses the fixed packaged Backend child and rejects Catalog mode', () => {
+  const parentEnv = {
+    SYSTEMROOT: 'C:/synthetic-windows', NETCONSOLE_DATA_ROOT: 'C:/untrusted-data',
+  }
+  assert.deepEqual(catalogChildInvocation('product', parentEnv, true), {
+    args: ['--v2-product-child'],
+    env: { SYSTEMROOT: 'C:/synthetic-windows', NETCONSOLE_RUNTIME_MODE: 'desktop-packaged' },
+  })
+  assert.throws(() => catalogChildInvocation('catalog', parentEnv, true), /not approved/)
+  assert.deepEqual(validateCatalogApproval({
+    operatorDirectory: 'C:/approved/NetConsole-V2-Operator',
+    backendExecutable: 'C:/approved/resources/backend/NetConsoleBackend.exe',
+  }), {
+    operatorDirectory: 'C:/approved/NetConsole-V2-Operator',
+    backendExecutable: 'C:/approved/resources/backend/NetConsoleBackend.exe',
+  })
+  assert.throws(() => validateCatalogApproval({
+    operatorDirectory: 'C:/approved/NetConsole-V2-Operator',
+    backendExecutable: 'C:/approved/resources/backend/NetConsoleBackend.exe',
+    pythonExecutable: 'C:/untrusted/python.exe',
+  }), /unsupported capability/)
+})
