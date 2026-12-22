@@ -17,7 +17,7 @@ import { taskStatusLabel } from '../../utils/taskStatus'
 import { formatTaskDateTime } from '../../utils/dateTime'
 import { cancelDeviceTaskSchedule, deviceMaintenanceTask, listDeviceTaskSchedules, deviceTaskLabels, type DeviceTaskKind, type DeviceTaskSchedule } from '../../api/deviceOperations'
 import { getIntegerUnattendedTasks, stopIntegerUnattended, type IntegerUnattendedTasks, type UnattendedOwner } from '../../api/v2IntegerUnattended'
-import { getV2CollectionHistoryRaw } from '../../api/v2CollectionHistory'
+import { downloadBackendResource } from '../../platform/runtime'
 import { isFeatureEnabled } from '../../features'
 import { t } from '../../i18n/runtime'
 import { isV2ProductMode } from '../../router/v2ProductGuard'
@@ -318,14 +318,13 @@ async function replayV2Raw(row: V2TaskRow): Promise<void> {
   if (!row.replayRaw || v2RawDownloading.value || !v2ScopeReady()) return
   v2RawDownloading.value = row.taskId
   try {
-    const raw = await getV2CollectionHistoryRaw(v2Scope!, row.taskId)
-    const url = URL.createObjectURL(new Blob([raw]))
-    const anchor = document.createElement('a')
-    anchor.href = url
-    anchor.download = `NetConsole-V2-${row.label}-${row.taskId}.raw`
-    anchor.click()
-    URL.revokeObjectURL(url)
-    ElMessage.success('Raw 历史证据已回放并下载。')
+    const result = await downloadBackendResource({
+      apiPath: `/api/v2/integer/collection-history/${encodeURIComponent(row.taskId)}/raw`,
+      query: { site_id: v2Scope!.siteId, requested_launch_id: v2Scope!.launchId },
+      suggestedName: `NetConsole-V2-${row.label}-${row.taskId}.raw`,
+    })
+    if (result.status === 'failed') throw new Error(result.error || 'Raw 历史证据回放失败。')
+    if (result.status !== 'cancelled') ElMessage.success('Raw 历史证据已回放并下载。')
   } catch (cause) {
     ElMessage.error(apiErrorDetail(cause).message || (cause instanceof Error ? cause.message : 'Raw 历史证据回放失败。'))
   } finally {

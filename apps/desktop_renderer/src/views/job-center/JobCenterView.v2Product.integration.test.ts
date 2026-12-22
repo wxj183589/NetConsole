@@ -9,19 +9,19 @@ const mocks = vi.hoisted(() => ({
   getRuntimeConfig: vi.fn(),
   getIntegerUnattendedTasks: vi.fn(),
   stopIntegerUnattended: vi.fn(),
-  getV2CollectionHistoryRaw: vi.fn(),
+  downloadBackendResource: vi.fn(),
   apiRequest: vi.fn(),
   confirm: vi.fn(),
 }))
 
 vi.mock('../../router/v2ProductGuard', () => ({ isV2ProductMode: () => true }))
-vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: mocks.getRuntimeConfig }))
+vi.mock('../../platform/runtime', () => ({
+  getRuntimeConfig: mocks.getRuntimeConfig,
+  downloadBackendResource: mocks.downloadBackendResource,
+}))
 vi.mock('../../api/v2IntegerUnattended', () => ({
   getIntegerUnattendedTasks: mocks.getIntegerUnattendedTasks,
   stopIntegerUnattended: mocks.stopIntegerUnattended,
-}))
-vi.mock('../../api/v2CollectionHistory', () => ({
-  getV2CollectionHistoryRaw: mocks.getV2CollectionHistoryRaw,
 }))
 vi.mock('../../api/client', () => ({
   apiRequest: mocks.apiRequest,
@@ -93,6 +93,22 @@ describe('JobCenterView V2 product integration', () => {
     expect(wrapper.text()).toContain('AC/FIT-AP 资源')
     expect(wrapper.text()).toContain('回放 Raw')
     expect(wrapper.text()).not.toContain(scope.launchId)
+    wrapper.unmount()
+  })
+
+  it('replays Raw through the trusted platform download adapter', async () => {
+    mocks.downloadBackendResource.mockResolvedValue({ status: 'saved' })
+    const wrapper = mount(JobCenterView, { global: { stubs: { 'el-button': ButtonStub, 'el-alert': true, 'el-skeleton': true } } })
+    await flushPromises()
+
+    await wrapper.findAll('button').find(button => button.text() === '回放 Raw')!.trigger('click')
+    await flushPromises()
+
+    expect(mocks.downloadBackendResource).toHaveBeenCalledWith({
+      apiPath: '/api/v2/integer/collection-history/12/raw',
+      query: { site_id: scope.siteId, requested_launch_id: scope.launchId },
+      suggestedName: 'NetConsole-V2-Heartbeat-12.raw',
+    })
     wrapper.unmount()
   })
 
