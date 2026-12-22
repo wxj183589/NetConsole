@@ -271,7 +271,7 @@ test('authenticated ready response must match the effective child launch, never 
 // Exercise the real parent process/pipe/HTTP and action code using an owned
 // synthetic executable on POSIX. No field data, Python approval or grant is
 // synthesized by this fixture; Windows unit tests cover the same wire cases.
-test('owned product launch and Static action carry only the authenticated effective child ID', {
+test('owned product launch and Static/AP actions carry only the authenticated effective child ID', {
   skip: process.platform === 'win32' || /\s/u.test(process.execPath),
 }, async () => {
   const root = await mkdtemp(join(tmpdir(), 'netconsole-v2-launch-binding-'))
@@ -294,6 +294,7 @@ let switchCollected = false
 let credentialAccepted = false
 let dispatchId
 let collected = false
+let apExported = false
 const emit = event => process.stdout.write(JSON.stringify(event) + '\\n')
 const input = createInterface({input: process.stdin})
 let first
@@ -338,9 +339,15 @@ input.on('line', line => {
       res.end(JSON.stringify({model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',site_id:siteId,launch_id:effective}))
     })
     server.listen(0, '127.0.0.1', () => emit({event:'listening',port:server.address().port,site_id:siteId,
-      site_choices:[siteId],requested_launch_id:first.launch_id,launch_id:effective,export_directory:process.cwd(),fit_ap_credential_scope:scope,switch_lldp_credential_scope:switchScope}))
+      site_choices:[siteId],requested_launch_id:first.launch_id,launch_id:effective,export_directory:process.cwd(),trackside_ap_export:true,fit_ap_credential_scope:scope,switch_lldp_credential_scope:switchScope}))
   } else if (value.command === 'export-static') {
     emit({event:'static-export',request_id:value.request_id,status:value.launch_id === effective && value.site_id === siteId ? 'saved' : 'failed'})
+  } else if (value.command === 'export-trackside-ap') {
+    const valid = value.launch_id === effective && value.site_id === siteId
+      && /^[0-9a-f]{32}$/.test(value.request_id) && value.filename === 'Trackside.xlsx'
+      && Object.keys(value).sort().join(',') === 'command,filename,launch_id,request_id,site_id'
+    emit({event:'trackside-ap-export', request_id:value.request_id, status:valid ? (apExported ? 'exists' : 'saved') : 'failed'})
+    if (valid) apExported = true
   } else if (value.command === 'provide-fit-ap-credential') {
     credentialAccepted = !credentialAccepted && JSON.stringify(value.scope) === JSON.stringify(scope)
       && value.username === 'fixture' && value.password === 'synthetic-secret' && value.port === 22
@@ -367,6 +374,10 @@ input.on('line', line => {
     assert.equal(owned.launchId, effective)
     assert.equal(owned.siteId, siteId)
     assert.equal(await owned.exportStaticSnapshot('synthetic.json'), 'saved')
+    assert.equal(await owned.exportTracksideApWorkbook('../outside.xlsx'), 'failed')
+    assert.equal(await owned.exportTracksideApWorkbook('CON.xlsx'), 'failed')
+    assert.equal(await owned.exportTracksideApWorkbook('Trackside.xlsx'), 'saved')
+    assert.equal(await owned.exportTracksideApWorkbook('Trackside.xlsx'), 'exists')
     assert.equal(await owned.collectFitApOptical(), 'failed')
     assert.equal(owned.fitApCredentialScope.site_id, siteId)
     assert.equal(await owned.provideFitApCredential({ username:'fixture', password:'synthetic-secret', port:22 }), 'accepted')

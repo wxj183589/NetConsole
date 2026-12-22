@@ -65,6 +65,7 @@ export interface OwnedPersistentCatalog {
   readonly importStaticSnapshot?: () => Promise<StaticCatalogImportStatus>
   readonly exportDirectory?: string
   readonly exportStaticSnapshot?: (filename: string) => Promise<StaticExportResult>
+  readonly exportTracksideApWorkbook?: (filename: string) => Promise<StaticExportResult>
   readonly fitApCredentialScope?: FitApCredentialScope
   readonly provideFitApCredential?: (credentials: FitApCredentials) => Promise<'accepted' | 'failed' | 'unconfirmed'>
   readonly collectFitApOptical?: () => Promise<'observed' | 'raw_only' | 'failed' | 'unconfirmed'>

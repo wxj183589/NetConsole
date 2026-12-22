@@ -4,6 +4,7 @@ import { join, resolve } from 'node:path'
 import { launchApprovedCatalog, type ApprovedCatalogActivation, type OwnedPersistentCatalog } from '../../scripts/persistent-catalog-launch.mjs'
 import { runStaticCatalogImport } from '../../scripts/persistent-catalog-import-action.mjs'
 import { runStaticCatalogExport } from '../../scripts/persistent-catalog-export-action.mjs'
+import { runTracksideApExcelExport } from '../../scripts/persistent-trackside-ap-export-action.mjs'
 import { bindCatalogWindowTitle, catalogCollectorSourcePreparationMenu, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, catalogSyslogPreparationMenu, catalogStaticImportPreparationMenu, runCatalogSiteWindows } from '../../scripts/persistent-catalog-switch.mjs'
 import { promptFitApCredential } from './fit-ap-credential-dialog'
 import { installWindowSecurity, isTrustedRendererSender, secureWebPreferences } from './security'
@@ -124,6 +125,34 @@ async function presentPersistentCatalog(
             exists: '目标文件已存在，没有覆盖。请另选文件名。',
             outside: '只能保存到管理员预先批准的独立导出目录。',
             failed: '未能导出基础资料快照。',
+            unconfirmed: '没有收到保存确认，请先检查已批准的导出目录，不要直接重试。',
+          }
+          await dialog.showMessageBox(window, { message: messages[result], type: result === 'saved' ? 'info' : 'warning' })
+        })().catch(() => undefined).finally(() => { fileActionPending = undefined })
+      },
+    })
+  }
+  if (surface === 'product' && owned.exportDirectory && owned.exportTracksideApWorkbook) {
+    fileMenu.push({
+      label: '导出轨旁 AP 业务 Excel',
+      click: () => {
+        if (fileActionPending || !isCurrent()) return
+        fileActionPending = (async () => {
+          const result = await runTracksideApExcelExport({
+            owned, isCurrent,
+            choose: defaultPath => dialog.showSaveDialog(window, {
+              title: '导出轨旁 AP 业务 Excel',
+              defaultPath,
+              filters: [{ name: 'Excel 工作簿', extensions: ['xlsx'] }],
+              properties: ['dontAddToRecent'],
+            }),
+          }).catch(() => 'failed' as const)
+          if (!isCurrent() || result === 'cancelled' || result === 'unavailable') return
+          const messages = {
+            saved: '已保存当前局点的轨旁 AP 业务 Excel。',
+            exists: '目标文件已存在，没有覆盖。请另选文件名。',
+            outside: '只能保存到管理员预先批准的独立导出目录。',
+            failed: '未能导出完整轨旁 AP 业务 Excel；请检查当前局点的数据及文件名。',
             unconfirmed: '没有收到保存确认，请先检查已批准的导出目录，不要直接重试。',
           }
           await dialog.showMessageBox(window, { message: messages[result], type: result === 'saved' ? 'info' : 'warning' })

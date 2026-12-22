@@ -272,6 +272,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   }
   let siteChoices = []
   let exportDirectory
+  let tracksideApExport = false
   let importSiteId
   let fitApCredentialScope
   let switchCredentialScope
@@ -315,7 +316,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     resolve(status)
   }
 
-  function runAction(action, args, timeout) {
+  function runAction(command, event, args, timeout) {
     if (actionPending || actionUncertain || shutdown.requested() || childExited || protocolFailure || launchId === undefined) {
       return Promise.resolve('failed')
     }
@@ -326,9 +327,9 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
         settleAction('unconfirmed')
       }, timeout)
       timer.unref()
-      actionPending = { requestId, timer, resolve, event: 'static-' + action }
+      actionPending = { requestId, timer, resolve, event }
       child.stdin.write(JSON.stringify({
-        command: action + '-static', request_id: requestId, launch_id: launchId, site_id: wireId(siteId), ...args,
+        command, request_id: requestId, launch_id: launchId, site_id: wireId(siteId), ...args,
       }) + '\n', error => {
         if (error) {
           actionUncertain = true
@@ -338,8 +339,12 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     })
   }
   const exportStaticSnapshot = filename => exportDirectory && typeof filename === 'string' && filename.length <= 101
-    ? runAction('export', { filename }, 10000) : Promise.resolve('failed')
-  const importStaticSnapshot = () => importSiteId ? runAction('import', {}, 30000) : Promise.resolve('failed')
+    ? runAction('export-static', 'static-export', { filename }, 10000) : Promise.resolve('failed')
+  const importStaticSnapshot = () => importSiteId ? runAction('import-static', 'static-import', {}, 30000) : Promise.resolve('failed')
+  const exportTracksideApWorkbook = filename => tracksideApExport && exportDirectory && typeof filename === 'string'
+    && /^[A-Za-z0-9_-][A-Za-z0-9_ -]{0,95}\.xlsx$/.test(filename)
+    && !/^(?:CON|PRN|AUX|NUL|COM[0-9]|LPT[0-9])\.xlsx$/i.test(filename)
+    ? runAction('export-trackside-ap', 'trackside-ap-export', { filename }, 60000) : Promise.resolve('failed')
   function credentialActions(operation, getScope) {
     let provided = false, accepted = false, dispatchId, collectionRequested = false
     const provide = credentials => {
@@ -421,6 +426,10 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               }
               exportDirectory = msg.export_directory
             }
+            if (msg.trackside_ap_export !== undefined) {
+              if (msg.trackside_ap_export !== true || !exportDirectory) throw new Error('Invalid approved trackside AP export scope')
+              tracksideApExport = true
+            }
             if (msg.fit_ap_credential_scope !== undefined) {
               if (surface !== 'product') throw new Error('Unexpected optical credential scope')
               fitApCredentialScope = validateFitApCredentialScope(msg.fit_ap_credential_scope, siteId, launchId)
@@ -436,8 +445,8 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               importSiteId = msg.import_site_id
             }
           }
-        } else if (['static-export', 'static-import', 'fit-ap-credential', 'switch-lldp-credential'].includes(msg?.event)) {
-          const success = msg.event === 'static-export' ? 'saved' : msg.event === 'static-import' ? 'imported' : 'accepted'
+        } else if (['static-export', 'trackside-ap-export', 'static-import', 'fit-ap-credential', 'switch-lldp-credential'].includes(msg?.event)) {
+          const success = ['static-export', 'trackside-ap-export'].includes(msg.event) ? 'saved' : msg.event === 'static-import' ? 'imported' : 'accepted'
           if (actionPending && msg.event === actionPending.event && msg.request_id === actionPending.requestId
               && (msg.event.endsWith('-credential') ? [success, 'failed'] : [success, 'exists', 'failed']).includes(msg.status)) settleAction(msg.status)
           else if (!actionUncertain) protocolFailure = true
@@ -464,6 +473,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
           if (!protocolFailure && !childExited) return Object.freeze({
             baseUrl, launchId, siteId, token, siteChoices: Object.freeze([...siteChoices]),
             ...(exportDirectory ? { exportDirectory, exportStaticSnapshot } : {}),
+            ...(tracksideApExport ? { exportTracksideApWorkbook } : {}),
             ...(importSiteId ? { importSiteId, importStaticSnapshot } : {}),
             ...(fitApCredentialScope ? { fitApCredentialScope, provideFitApCredential: fitApActions.provide,
               collectFitApOptical: fitApActions.collect } : {}),
