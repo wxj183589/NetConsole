@@ -1,14 +1,14 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
-  getIntegerSyslogHistory, getIntegerSyslogHistoryScope, getIntegerSyslogReadback, getIntegerSyslogStatus,
+  getIntegerSyslogConfig, getIntegerSyslogHistory, getIntegerSyslogHistoryScope, getIntegerSyslogReadback, getIntegerSyslogStatus,
   reopenIntegerSyslog, stopIntegerSyslog,
 } from './v2IntegerSyslog'
 
 describe('V2 integer Syslog API', () => {
   afterEach(() => vi.unstubAllGlobals())
 
-  it('uses the authenticated site and launch scope for status, readback, reopen, and stop', async () => {
+  it('uses the authenticated site and launch scope for config, status, readback, reopen, and stop', async () => {
     const fetchMock = vi.fn(async (input: RequestInfo | URL, _options?: RequestInit) => new Response(JSON.stringify({
       model: 'netconsole-v2-integer', schema_version: 1, site_id: '41', launch_id: 'a'.repeat(32),
       saved_listener: { address: '0.0.0.0', port: 514, tcp_enabled: true, udp_enabled: true, revision: 'c'.repeat(64) },
@@ -18,20 +18,22 @@ describe('V2 integer Syslog API', () => {
     }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
     vi.stubGlobal('fetch', fetchMock)
 
+    await getIntegerSyslogConfig('41', 'a'.repeat(32))
     await getIntegerSyslogStatus('41', 'a'.repeat(32))
     await getIntegerSyslogReadback('41', 'a'.repeat(32))
     await reopenIntegerSyslog('41', 'a'.repeat(32))
     await stopIntegerSyslog('41', 'a'.repeat(32))
 
     expect(fetchMock.mock.calls.map(([url]) => String(url))).toEqual([
+      `/api/v2/integer/syslog/config?site_id=41&launch_id=${'a'.repeat(32)}`,
       `/api/v2/integer/syslog/status?site_id=41&launch_id=${'a'.repeat(32)}`,
       `/api/v2/integer/syslog/readback?site_id=41&launch_id=${'a'.repeat(32)}`,
       `/api/v2/integer/syslog/reopen?site_id=41&launch_id=${'a'.repeat(32)}`,
       `/api/v2/integer/syslog/stop?site_id=41&launch_id=${'a'.repeat(32)}`,
     ])
     const calls = fetchMock.mock.calls as unknown as Array<[RequestInfo | URL, RequestInit?]>
-    expect(calls[2]?.[1]?.method).toBe('POST')
     expect(calls[3]?.[1]?.method).toBe('POST')
+    expect(calls[4]?.[1]?.method).toBe('POST')
   })
 
   it('passes the separately approved bounded History scope without inventing authority', async () => {

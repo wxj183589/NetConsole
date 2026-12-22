@@ -28,6 +28,14 @@ export interface IntegerSyslogStatus {
   loss: Record<string, number | string>
 }
 
+export interface IntegerSyslogConfig {
+  model: 'netconsole-v2-integer'
+  schema_version: 1
+  site_id: IntegerWireId
+  launch_id: string
+  saved_listener: IntegerSyslogSavedListener
+}
+
 export interface IntegerSyslogReadback {
   model: 'netconsole-v2-integer'
   schema_version: 1
@@ -92,6 +100,13 @@ function scopedParams(siteId: string, launchId: string): URLSearchParams {
 
 function readOptions(signal?: AbortSignal) {
   return signal ? { signal, coalesce: false } : { coalesce: false as const }
+}
+
+export function getIntegerSyslogConfig(siteId: string, launchId: string, signal?: AbortSignal): Promise<IntegerSyslogConfig> {
+  return apiRequest<IntegerSyslogConfig>(
+    `/api/v2/integer/syslog/config?${scopedParams(siteId, launchId)}`,
+    readOptions(signal),
+  )
 }
 
 export function getIntegerSyslogStatus(siteId: string, launchId: string, signal?: AbortSignal): Promise<IntegerSyslogStatus> {

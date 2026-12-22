@@ -1,11 +1,12 @@
 // @vitest-environment happy-dom
 
 import { flushPromises, mount } from '@vue/test-utils'
-import { afterEach, describe, expect, it, vi } from 'vitest'
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 
 import { ApiRequestError } from '../../api/client'
 
 const mocks = vi.hoisted(() => ({
+  getIntegerSyslogConfig: vi.fn(),
   getIntegerSyslogHistory: vi.fn(),
   getIntegerSyslogHistoryScope: vi.fn(),
   getIntegerSyslogReadback: vi.fn(),
@@ -15,6 +16,7 @@ const mocks = vi.hoisted(() => ({
 }))
 
 vi.mock('../../api/v2IntegerSyslog', () => ({
+  getIntegerSyslogConfig: mocks.getIntegerSyslogConfig,
   getIntegerSyslogHistory: mocks.getIntegerSyslogHistory,
   getIntegerSyslogHistoryScope: mocks.getIntegerSyslogHistoryScope,
   getIntegerSyslogReadback: mocks.getIntegerSyslogReadback,
@@ -35,6 +37,7 @@ const running = {
 }
 
 afterEach(() => {
+  mocks.getIntegerSyslogConfig.mockReset()
   mocks.getIntegerSyslogHistory.mockReset()
   mocks.getIntegerSyslogHistoryScope.mockReset()
   mocks.getIntegerSyslogReadback.mockReset()
@@ -44,6 +47,10 @@ afterEach(() => {
 })
 
 describe('standalone V2 integer Syslog view', () => {
+  beforeEach(() => {
+    mocks.getIntegerSyslogConfig.mockResolvedValue(running)
+  })
+
   it('shows actual TCP/UDP status and uses reopen as the only start control', async () => {
     mocks.getIntegerSyslogStatus.mockResolvedValue(running)
     mocks.getIntegerSyslogReadback.mockResolvedValue({ ...running, readback: [], count: 0 })
@@ -79,6 +86,8 @@ describe('standalone V2 integer Syslog view', () => {
     const wrapper = mount(V2IntegerSyslogView, { props: { expectedSiteId: siteId, expectedLaunchId: launchId } })
     await flushPromises()
 
+    expect(mocks.getIntegerSyslogConfig).toHaveBeenCalledWith(siteId, launchId, expect.any(AbortSignal))
+    expect(wrapper.get('[data-testid="integer-syslog-saved-listener"]').text()).toContain('0.0.0.0:514')
     expect(wrapper.text()).toContain('Host 未批准 Syslog 操作')
     expect(wrapper.text()).toContain('未提供 Host 单独签发的 History 范围')
     expect(mocks.getIntegerSyslogReadback).not.toHaveBeenCalled()

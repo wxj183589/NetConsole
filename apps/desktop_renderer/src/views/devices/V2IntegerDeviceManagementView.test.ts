@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   getIntegerCatalogSiteProfile: vi.fn(),
   getIntegerQuickPingHistory: vi.fn(),
   getIntegerSyslogHistory: vi.fn(),
+  getIntegerSyslogConfig: vi.fn(),
   getIntegerSyslogReadback: vi.fn(),
   getIntegerSyslogStatus: vi.fn(),
   listIntegerCatalogDevices: vi.fn(),
@@ -33,6 +34,7 @@ vi.mock('../../stores/siteContext', () => ({
 }))
 vi.mock('../../api/v2IntegerSyslog', () => ({
   getIntegerSyslogHistory: mocks.getIntegerSyslogHistory,
+  getIntegerSyslogConfig: mocks.getIntegerSyslogConfig,
   getIntegerSyslogReadback: mocks.getIntegerSyslogReadback,
   getIntegerSyslogStatus: mocks.getIntegerSyslogStatus,
   reopenIntegerSyslog: vi.fn(),
@@ -61,6 +63,7 @@ afterEach(() => {
   mocks.getIntegerCatalogSiteProfile.mockReset()
   mocks.getIntegerQuickPingHistory.mockReset()
   mocks.getIntegerSyslogHistory.mockReset()
+  mocks.getIntegerSyslogConfig.mockReset()
   mocks.getIntegerSyslogReadback.mockReset()
   mocks.getIntegerSyslogStatus.mockReset()
   mocks.listIntegerCatalogDevices.mockReset()
@@ -682,7 +685,12 @@ it('opens the product Syslog view only through explicit navigation, keeps the ac
   mocks.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
   mocks.getIntegerSyslogStatus.mockResolvedValue({
     model: 'netconsole-v2-integer', schema_version: 1, site_id: siteId, launch_id: launchId,
+    saved_listener: { address: '0.0.0.0', port: 514, tcp_enabled: true, udp_enabled: true, revision: 'c'.repeat(64) },
     state: 'RUNNING', address: null, tcp_address: { host: '0.0.0.0', port: 514 }, udp_address: null, loss: {},
+  })
+  mocks.getIntegerSyslogConfig.mockResolvedValue({
+    model: 'netconsole-v2-integer', schema_version: 1, site_id: siteId, launch_id: launchId,
+    saved_listener: { address: '0.0.0.0', port: 514, tcp_enabled: true, udp_enabled: true, revision: 'c'.repeat(64) },
   })
   mocks.getIntegerSyslogReadback.mockResolvedValue({
     model: 'netconsole-v2-integer', schema_version: 1, site_id: siteId, launch_id: launchId, readback: [], count: 0,
