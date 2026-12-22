@@ -78,8 +78,18 @@ def test_protected_static_import_receipt_and_owned_command(tmp_path, monkeypatch
     assert applied == [((data, plan.plan), {
         "inbox": inbox, "filename": "Static.json", "inbox_volume_id": plan.volume_id, "inbox_file_id": plan.file_id,
     })]
+    named = record | {"schema": 2, "filename": "NetConsole-V2-Static-9007199254740993.json"}
+    raw = _bytes(named)
+    plan = imports.read_static_catalog_import_approval(operator, primary)
+    assert plan.filename == named["filename"]
+    plan.apply(data)
+    assert applied[-1] == ((data, plan.plan), {
+        "inbox": inbox, "filename": named["filename"],
+        "inbox_volume_id": plan.volume_id, "inbox_file_id": plan.file_id,
+    })
     for changes in ({"inbox": str(data / "inbox")}, {"primary_ready_marker_sha256": "00" * 32},
-                    {"candidate_site_id": str(primary_id)}, {"candidate_site_id": 9007199254740993}):
-        raw = _bytes(record | changes)
+                    {"candidate_site_id": str(primary_id)}, {"candidate_site_id": 9007199254740993},
+                    {"filename": "../Static.json"}, {"filename": "Static.txt"}):
+        raw = _bytes(named | changes)
         with pytest.raises(ValueError):
             imports.read_static_catalog_import_approval(operator, primary)
