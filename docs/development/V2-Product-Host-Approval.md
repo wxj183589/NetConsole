@@ -261,3 +261,36 @@ ownership but fails durable finalization, it remains a failed shutdown
 successful seal. Unknown child ownership is not converted into an exit
 witness. External force-termination or power loss are not solved by this
 in-process retention mechanism.
+
+### Independently staged native launch (Heartbeat and Syslog)
+
+A protected primary Catalog operator may independently stage
+`catalog-control/product-native-launch-intent.json` before opening the
+product. The canonical v1 JSON has exactly the fields `kind` (value
+`netconsole-v2-product-native-launch-intent`), `schema` (integer 1),
+`site_id` (decimal string), `root_volume_id`, `root_file_id`,
+`ready_marker_sha256`, `static_snapshot_sha256`, `launch_id` (fresh
+nonzero lowercase 32-hex), `issued_at_unix` and `expires_at_unix`
+(integer UTC seconds, at most 900 seconds apart). The same independent
+operator must separately provision the precise collector grant naming this
+launch and its approved DATA/native run identities. This module does not
+issue or provision either grant.
+
+Only the product child consumes the intent by creating
+`product-native-launch-<launch_id>-consumed.proof` in that exact protected
+CONTROL profile, with native CREATE_NEW, flush and exact readback before
+selecting the effective launch. An occupied, incomplete, non-current,
+wrong-site or invalid intent cannot select a launch. Missing or rejected
+intent retains the ordinary parent-created random launch and disables
+launch-bound Heartbeat/Syslog; independently staged Quick Ping and prior
+History approvals retain their existing distinct semantics. Additive
+sites cannot claim the primary launch. The private product listening event
+contains both the original `requested_launch_id` correlation and verified
+effective `launch_id`; the parent checks the correlation before using the
+effective launch for authenticated readiness, scope and actions.
+No renderer input selects the effective launch or proves authorization.
+No listener or device acquisition is started by ticket consumption.
+Restart requires a freshly independently approved intent; retain consumed
+proofs even for failed startup. Expiry limits selection, not the later
+lifetime of separate collector grants; their independent rechecks still
+apply.

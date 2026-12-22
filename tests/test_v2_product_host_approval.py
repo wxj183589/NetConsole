@@ -47,7 +47,7 @@ def approval_fixture(monkeypatch):
     def open_checked(path, _held, **kwargs):
         if path.name in {
             "product-quick-ping-history-approval.json", "product-syslog-history-approval.json",
-            "product-heartbeat-native-run-approval.json",
+            "product-heartbeat-native-run-approval.json", "product-native-launch-intent.json",
         }:
             raise FileNotFoundError(path)
         if path == location.directory / "product-quick-ping-approval.json":
@@ -229,8 +229,8 @@ def test_child_forwards_only_verified_fixed_primary_product_grant(
         assert not owned and not f.native.calls
     else:
         assert len(owned) == 1
-        assert ("syslog_application_factory" in owned[0]) == (surface == "product" and mode == "fixed" and available)
-        assert ("open" in f.native.calls) == (surface == "product" and mode == "fixed")
+        assert "syslog_application_factory" not in owned[0]  # no independent one-use launch intent
+        assert "open" not in f.native.calls  # no native Syslog grant without consumed launch
 
 
 def test_native_product_owner_requires_full_enrollment_and_bound_proof_receiver(approval_fixture, monkeypatch):

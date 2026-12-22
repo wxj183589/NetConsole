@@ -176,6 +176,11 @@ def test_unconfirmed_exit_retains_native_lease_and_refuses_catalog_close(monkeyp
 
 def test_first_party_child_forwards_bound_heartbeat_and_live_static_only(monkeypatch, tmp_path):
     f, enrollment, _factory, _live = _open_fixture(monkeypatch, tmp_path)
+    from netconsole.backend import v2_product_native_launch as native_launch
+    from test_v2_product_native_launch import stage, launch_record
+
+    monkeypatch.setattr(native_launch, "_write_marker_handle", f.driver.flush)
+    stage(f.control, launch_record(f.receipt))
     monkeypatch.setattr(child, "read_fixed_catalog_selection", lambda _: f.selection)
     monkeypatch.setattr(child, "read_approved_catalog_receipt", lambda *_a, **_k: f.receipt)
     monkeypatch.setattr(child, "read_fixed_catalog_roster", lambda *_: {})
@@ -189,7 +194,7 @@ def test_first_party_child_forwards_bound_heartbeat_and_live_static_only(monkeyp
 
     wire = {
         "schema": 1, "profile": "persistent-readonly", "session_token": _TOKEN,
-        "operator_directory": str(f.control.parent), "launch_id": _LAUNCH,
+        "operator_directory": str(f.control.parent), "launch_id": "b" * 32,
     }
     output = StringIO()
     assert child.serve_from_parent(
@@ -200,6 +205,7 @@ def test_first_party_child_forwards_bound_heartbeat_and_live_static_only(monkeyp
     value, settings = seen[0]
     assert value == enrollment
     assert settings["heartbeat_application_factory"].matches(enrollment, _LAUNCH)
+    assert settings["launch_id"] == _LAUNCH
     assert settings["live_static_enrollment"] == settings["heartbeat_application_factory"].live_static_enrollment
     assert not f.invoked and not list(f.evidence.iterdir())
     with pytest.raises(ValueError, match="Heartbeat owner"):
@@ -210,6 +216,15 @@ def test_first_party_child_forwards_bound_heartbeat_and_live_static_only(monkeyp
         ):
             pytest.fail("mismatched launch accepted")
 
+    # Reopening cannot select that consumed launch, even if caller knows it.
+    seen.clear()
+    output = StringIO()
+    assert child.serve_from_parent(
+        StringIO(json.dumps(wire) + "\n"), output, app_owner=inert_owner,
+        product_approval_provider=host.ProductCollectorApprovalProvider(),
+    ) == 1
+    assert "heartbeat_application_factory" not in seen[0][1]
+    assert seen[0][1]["launch_id"] == "b" * 32
     monkeypatch.setattr(child, "read_fixed_catalog_selection", lambda _: replace(f.selection, additive=True))
     seen.clear()
     output = StringIO()

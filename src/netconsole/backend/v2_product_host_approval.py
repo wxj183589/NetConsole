@@ -92,11 +92,12 @@ class ProductCollectorApprovalProvider:
         self._syslog = ProductSyslogApprovalProvider(syslog_builder)
 
     def bind(
-        self, selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, launch_id: str,
+        self, selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, launch_id: str, *,
+        allow_launch_bound: bool = True,
     ) -> tuple[CatalogHostApproval | None, TrustedLiveStaticCatalogEnrollment | None]:
-        syslog = self._syslog.bind(selection, receipt, launch_id)
+        syslog = self._syslog.bind(selection, receipt, launch_id) if allow_launch_bound else None
         syslog_history = bind_product_syslog_history(selection, receipt, launch_id)
-        heartbeat = bind_product_heartbeat_factory(selection, receipt, launch_id)
+        heartbeat = bind_product_heartbeat_factory(selection, receipt, launch_id) if allow_launch_bound else None
         prior_history = None
         try:
             with _hold_product_quick_ping_history_approval(selection, receipt, launch_id) as approved_history:
