@@ -16,6 +16,7 @@ const mocks = vi.hoisted(() => ({
   getInventoryDetail: vi.fn(),
   getNativeOptical: vi.fn(),
   listNativeOrgs: vi.fn(),
+  nativeClipboard: vi.fn(),
   createActionPlan: vi.fn(),
   confirmActionPlan: vi.fn(),
   executeActionPlan: vi.fn(),
@@ -32,7 +33,7 @@ vi.mock('vue-router', () => ({
 vi.mock('../../platform/runtime', () => ({
   getRuntimeConfig: () => ({ hostType: mocks.hostType, integerPersistentReadOnly: mocks.nativeBinding }),
   onPlatformRuntimeStatusChanged: () => () => undefined,
-  getPlatformAdapter: () => ({ openExternalUrl: mocks.openExternalUrl }),
+  getPlatformAdapter: () => ({ openExternalUrl: mocks.openExternalUrl, writeClipboardText: mocks.nativeClipboard }),
 }))
 vi.mock('../../api/v2IntegerCatalog', async (importOriginal) => ({ ...await importOriginal<typeof import('../../api/v2IntegerCatalog')>(), listIntegerCatalogOrganizations: mocks.listNativeOrgs }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: mocks.getNativeOptical }))
@@ -590,8 +591,8 @@ describe('AC Management optical detail behavior', () => {
 it('uses the mature AC route against exact native Catalog pages, with association details and no legacy polling', async () => {
   const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
   const ac = { device_id: '9007199254740994', name: 'TEST AC', kind: 'ac', org_id: null, retired: false, primary_address: '192.0.2.1', backup_address: null }
-  const ap = { device_id: '9007199254740995', name: 'TEST AP', kind: 'fit_ap', org_id: 3, retired: false }
-  const nextAp = { ...ap, device_id: '9007199254740996', name: 'TEST AP next', retired: true }
+  const ap = { device_id: '9007199254740995', name: 'TEST AP', kind: 'fit_ap', org_id: 3, retired: false, primary_address: '192.0.2.2', backup_address: '192.0.2.3' }
+  const nextAp = { ...ap, device_id: '9007199254740996', name: '=TEST AP next', retired: true, primary_address: null, backup_address: '192.0.2.5' }
   const empty = { items: [], next_cursor: null, has_more: false }
   const wired = { site_id: scope.siteId, launch_id: scope.launchId }
   mocks.nativeBinding = scope
@@ -615,6 +616,7 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
           { address_id: 2, role: 'BACKUP', address: '192.0.2.3' },
         ] } })
   const observed = { interface: 'GE1/0/1', ac_id: ac.device_id, source_id: 1, generation_id: 1, observed_at_ns: '100', rx_dbm: 0, tx_dbm: null }
+  mocks.nativeClipboard.mockReset().mockResolvedValue({ success: true })
   mocks.getNativeOptical.mockReset().mockResolvedValue({ ...wired, fit_ap_id: ap.device_id, address_id: 2, next_cursor: null, items: [observed] })
   const wrapper = mountView()
   try {
@@ -628,6 +630,12 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     expect(wrapper.text()).toContain('主管理地址 192.0.2.1')
     expect(wrapper.text()).toContain('TEST AP')
     const findButton = (label: string) => wrapper.findAll('button').find(button => button.text() === label)!
+    const apTable = wrapper.findAllComponents(dataTableStub).find(table => table.props('tableId') === 'ac-fit-ap-resources')!
+    expect(apTable.props('data')).toEqual([ap])
+    await findButton('复制本页 FIT-AP 资源').trigger('click')
+    await flushPromises()
+    expect(mocks.nativeClipboard).toHaveBeenCalledWith(expect.stringContaining('TEST AC\tTEST AP\t192.0.2.2\t192.0.2.3\tSame station · 车站 / Line A\t已登记\t未知'))
+    expect(mocks.nativeClipboard.mock.calls[0][0]).not.toContain(ap.device_id)
     await findButton('详情').trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('所属 AC：TEST AC')
@@ -653,6 +661,9 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     await flushPromises()
     expect(mocks.getInventoryDetail).toHaveBeenLastCalledWith(scope.siteId, ac.device_id, expect.objectContaining({ afterFitApId: ap.device_id }))
     expect(wrapper.text()).toContain('TEST AP next')
+    await findButton('复制本页 FIT-AP 资源').trigger('click')
+    await flushPromises()
+    expect(mocks.nativeClipboard).toHaveBeenCalledWith(expect.stringContaining("TEST AC\t'=TEST AP next\t未登记\t192.0.2.5"))
     expect(wrapper.text()).not.toContain('当前 AP 光衰')
     const orgSelect = wrapper.find('select[data-native-select="全部组织（非 AC 配置分组）"]')
     await orgSelect.setValue('4')
@@ -661,6 +672,9 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     await flushPromises()
     expect(mocks.getInventoryDetail).toHaveBeenLastCalledWith(scope.siteId, ac.device_id, expect.objectContaining({ fitApOrganization: '4', afterFitApId: undefined }))
     expect(wrapper.find('[data-table-id="ac-fit-ap-resources"]').attributes('data-row-count')).toBe('0')
+    await findButton('复制本页 FIT-AP 资源').trigger('click')
+    await flushPromises()
+    expect(mocks.nativeClipboard).toHaveBeenCalledTimes(2)
     expect(wrapper.text()).not.toContain('TEST AP next')
     let returnOldPage!: (response: unknown) => void
     mocks.listInventory.mockImplementationOnce(() => new Promise(resolve => { returnOldPage = resolve }))

@@ -82,7 +82,7 @@ class DeviceCatalogDetail:
 @dataclass(frozen=True, slots=True)
 class DeviceInventoryDetail(DeviceCatalogDetail):
     controller_name: str | None
-    fit_aps: IntegerCatalogPage[DeviceCatalogEntry]
+    fit_aps: IntegerCatalogPage[DeviceInventoryEntry]
     fit_ap_summary: dict[str, int]
 
 
@@ -153,6 +153,21 @@ def _device(row: tuple[object, ...]) -> DeviceCatalogEntry:
         org_id=None if row[3] is None else require_id(row[3]),
         retired=bool(row[4]),
     )
+
+
+def _inventory_device(row: tuple[object, ...]) -> DeviceInventoryEntry:
+    device = _device(row)
+    return DeviceInventoryEntry(
+        device.device_id, device.name, device.kind, device.org_id, device.retired,
+        None if row[5] is None else str(row[5]), None if row[6] is None else str(row[6]),
+    )
+
+
+_INVENTORY_DEVICE_COLUMNS = (
+    "d.device_id, d.name, d.kind, d.org_id, d.retired, "
+    "(SELECT address FROM management_addresses WHERE device_id=d.device_id AND role='PRIMARY' ORDER BY address_id LIMIT 1), "
+    "(SELECT address FROM management_addresses WHERE device_id=d.device_id AND role='BACKUP' ORDER BY address_id LIMIT 1)"
+)
 
 
 def _organization(row: tuple[object, ...]) -> OrganizationCatalogEntry:
@@ -306,24 +321,15 @@ class IntegerCatalog:
             params.extend((search, search))
         params.append(limit + 1)
 
-        def convert(row):
-            device = _device(row)
-            return DeviceInventoryEntry(
-                device.device_id, device.name, device.kind, device.org_id, device.retired,
-                None if row[5] is None else str(row[5]), None if row[6] is None else str(row[6]),
-            )
-
         with closing(self.site._open("static")) as connection:
             connection.execute("PRAGMA query_only = ON").close()
             with closing(connection.execute(
-                cte + "SELECT d.device_id, d.name, d.kind, d.org_id, d.retired, "
-                "(SELECT address FROM management_addresses WHERE device_id=d.device_id AND role='PRIMARY' ORDER BY address_id LIMIT 1), "
-                "(SELECT address FROM management_addresses WHERE device_id=d.device_id AND role='BACKUP' ORDER BY address_id LIMIT 1) "
-                "FROM devices d WHERE " + " AND ".join(criteria) + " ORDER BY d.device_id LIMIT ?",
+                cte + "SELECT " + _INVENTORY_DEVICE_COLUMNS + " FROM devices d WHERE "
+                + " AND ".join(criteria) + " ORDER BY d.device_id LIMIT ?",
                 params,
             )) as cursor:
                 rows = cursor.fetchall()
-        return _page(rows, limit, convert)
+        return _page(rows, limit, _inventory_device)
 
     def get_device(
         self,
@@ -395,7 +401,7 @@ class IntegerCatalog:
                     params.extend((fit_ap_search, fit_ap_search))
                 clause = " FROM fit_ap_ac r JOIN devices d ON d.device_id=r.fit_ap_id WHERE " + " AND ".join(criteria)
                 with closing(connection.execute(
-                    "SELECT d.device_id, d.name, d.kind, d.org_id, d.retired" + clause
+                    "SELECT " + _INVENTORY_DEVICE_COLUMNS + clause
                     + " AND d.device_id>? ORDER BY d.device_id LIMIT ?",
                     (*params, after_fit_ap_id or 0, limit + 1),
                 )) as cursor:
@@ -423,7 +429,7 @@ class IntegerCatalog:
         if inventory:
             return DeviceInventoryDetail(
                 detail.device, detail.controller_id, detail.addresses, detail.ports,
-                None if controller is None else str(controller[0]), _page(fit_aps, limit, _device), fit_ap_summary,
+                None if controller is None else str(controller[0]), _page(fit_aps, limit, _inventory_device), fit_ap_summary,
             )
         return detail
 

@@ -1344,6 +1344,8 @@ def test_ac_fit_ap_exact_organization_filter_counts_before_cursor_and_has_no_onl
     site.enroll_fit_ap(outside, other_ac)
     segment = site.register_rail_segment(org_a, org_b, "up")
     site.assign_fit_ap_segment(ap_a, segment)
+    site.register_management_address(ap_a, "PRIMARY", "192.0.2.10")
+    site.register_management_address(ap_a, "BACKUP", "192.0.2.20")
     site.register_management_address(ap_retired, "BACKUP", "192.0.2.25")
     site.retire_device(ap_retired)
     enrollment = issue()
@@ -1354,10 +1356,14 @@ def test_ac_fit_ap_exact_organization_filter_counts_before_cursor_and_has_no_onl
         first = client.get(path, params=query, headers=_HEADERS).json()
         assert str(first["fit_aps"]["items"][0]["device_id"]) == str(ap_a)
         assert first["fit_aps"]["has_more"]
+        assert first["fit_aps"]["items"][0]["primary_address"] == "192.0.2.10"
+        assert first["fit_aps"]["items"][0]["backup_address"] == "192.0.2.20"
         summary = {"total": 2, "retired": 1, "unassigned": 0, "segment_unrecorded": 1}
         assert first["fit_ap_summary"] == summary
         second = client.get(path, params=query | {"after_fit_ap_id": str(ap_a)}, headers=_HEADERS).json()
         assert str(second["fit_aps"]["items"][0]["device_id"]) == str(ap_retired)
+        assert second["fit_aps"]["items"][0]["primary_address"] is None
+        assert second["fit_aps"]["items"][0]["backup_address"] == "192.0.2.25"
         assert not second["fit_aps"]["has_more"] and second["fit_ap_summary"] == summary
         narrowed = client.get(path, params=query | {"fit_ap_search": "192.0.2.25"}, headers=_HEADERS).json()
         assert narrowed["fit_ap_summary"]["total"] == narrowed["fit_ap_summary"]["retired"] == 1

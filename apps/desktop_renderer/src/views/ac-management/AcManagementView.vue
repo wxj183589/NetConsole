@@ -215,13 +215,44 @@ let viewMounted = false
 const nativeApRows = computed(() => nativeControllerDetail.value?.fit_aps.items || [])
 const nativeFitApSummary = computed(() => nativeControllerDetail.value?.fit_ap_summary)
 const nativeRowKey = (row: IntegerCatalogDevice) => String(row.device_id)
-const nativeApColumns: NcTableColumn<IntegerCatalogDevice>[] = [
+const nativeApColumns: NcTableColumn<InventoryDevice>[] = [
   acColumn('name', 'AP 名称', 'name', { fixed: 'left' }),
-  acColumn('ip', 'AP IP', 'ip', { displayValue: () => '查看详情' }),
+  acColumn('primary_address', '主管理 IP（首条）', 'ip', { displayValue: row => nativeAddressText(row.primary_address) }),
+  acColumn('backup_address', '备用 IP（首条）', 'ip', { displayValue: row => nativeAddressText(row.backup_address) }),
+  acColumn('organization', '组织', 'name', { displayValue: row => nativeOrganizationLabel(row) }),
   acColumn('resource', '资源状态', 'status', { displayValue: row => row.retired ? '已退役' : '已登记' }),
   acColumn('status', '在线状态', 'status', { displayValue: () => '未知' }),
   acColumn('actions', '操作', 'actions', { actionLabels: ['详情'] }),
 ]
+function nativeAddressText(value: string | null): string {
+  return value == null ? '未登记' : value
+}
+function nativeOrganizationLabel(row: InventoryDevice): string {
+  return row.org_id === null ? '未归属组织' : nativeOrgChoices.value.find(org => org.value === nativeId(row.org_id))?.label || '组织资料未加载'
+}
+function nativeSpreadsheetText(value: string): string {
+  const text = value.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ')
+  return /^\s*[=+\-@"]/u.test(text) ? `'${text}` : text
+}
+async function copyNativeApPage(): Promise<void> {
+  const detail = nativeControllerDetail.value
+  const controller = nativeController.value
+  const scope = nativeScope.value
+  if (!scope || !detail || !controller || nativeApBusy.value || !detail.fit_aps.items.length
+    || String(detail.site_id) !== scope.siteId || detail.launch_id !== scope.launchId
+    || nativeId(detail.device.device_id) !== nativeId(controller.device_id)) return
+  const headers = ['AC 名称', 'AP 名称', '主管理 IP（首条）', '备用 IP（首条）', '组织', '资源状态', '在线状态']
+  const rows = detail.fit_aps.items.map(row => [
+    detail.device.name, row.name, nativeAddressText(row.primary_address), nativeAddressText(row.backup_address),
+    nativeOrganizationLabel(row), row.retired ? '已退役' : '已登记', '未知',
+  ])
+  try {
+    const text = [headers, ...rows].map(cells => cells.map(nativeSpreadsheetText).join('\t')).join('\r\n')
+    const result = await getPlatformAdapter().writeClipboardText(text)
+    if (!result.success) { ElMessage.error(result.error || '复制失败'); return }
+    ElMessage.success('已复制本页 FIT-AP 资源')
+  } catch { ElMessage.error('本页资源复制失败') }
+}
 function nativeId(value: IntegerWireId): string {
   const id = String(value)
   if ((typeof value === 'number' && !Number.isSafeInteger(value)) || !validIntegerId(id)) throw new Error('资源身份无效')
@@ -1117,10 +1148,12 @@ function formatBytes(value: number): string {
         <NcDataTable v-loading="nativeApBusy" table-id="ac-fit-ap-resources" route-key="/ac-management"
           :data="nativeApRows" :columns="nativeApColumns" :row-key="nativeRowKey" height="calc(100vh - 365px)"
           :empty-text="nativeControllerDetail ? '当前页暂无关联 FIT-AP' : '请选择控制器以读取资源'">
+          <template #cell-name="{ row }"><el-button link type="primary" @click="openNativeAp(row)">{{ row.name }}</el-button></template>
           <template #cell-actions="{ row }"><el-button link type="primary" @click="openNativeAp(row)">详情</el-button></template>
         </NcDataTable>
         <div class="pagination-row">
           <span>第 {{ nativeApCursors.length }} 页 · 本页 {{ nativeControllerDetail?.fit_aps.items.length ?? '—' }} 条</span>
+          <el-button :disabled="!nativeControllerDetail?.fit_aps.items.length || nativeApBusy" @click="copyNativeApPage">复制本页 FIT-AP 资源</el-button>
           <el-button :disabled="nativeApBusy || !nativeController || nativeApCursors.length <= 1" @click="nativeController && loadNativeAp(nativeController,nativeApCursors.slice(0,-1))">上一页 AP</el-button>
           <el-button :disabled="nativeApBusy || !nativeController || nativeControllerDetail?.fit_aps.next_cursor == null" @click="nativeController && nativeControllerDetail?.fit_aps.next_cursor != null && loadNativeAp(nativeController,[...nativeApCursors,nativeControllerDetail.fit_aps.next_cursor])">下一页 AP</el-button>
         </div>
