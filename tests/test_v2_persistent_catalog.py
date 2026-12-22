@@ -131,6 +131,12 @@ def test_product_catalog_real_authenticated_query_no_writes_or_fallback(enrolled
         assert client.get(optics, params=optical_params, headers=_HEADERS).status_code == 404
         assert client.get("/api/v2/integer/quick-ping/status", headers=_HEADERS).status_code == 404
         assert client.post("/api/v2/integer/syslog/start", headers=_HEADERS).status_code == 404
+        history = "/api/v2/integer/syslog/history"
+        history_params = {"site_id": str(_SITE), "requested_launch_id": _LAUNCH,
+                          "capture_launch_id": "b" * 32, "run_id": "1", "session_id": "1",
+                          "raw_stream_id": "1", "segment_id": "1"}
+        assert client.get(history, params=history_params).status_code == 401
+        assert client.get(history, params=history_params, headers=_HEADERS).status_code == 403
         with catalog.open_pinned_catalog_scope(enrollment) as scoped, closing(scoped._open("static")) as db:
             assert db.execute("PRAGMA query_only").fetchone() == (1,)
             with pytest.raises(sqlite3.OperationalError, match="readonly"):

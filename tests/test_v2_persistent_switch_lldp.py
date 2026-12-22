@@ -22,7 +22,7 @@ _END = b"<TEST-SW>\r\n"
 
 
 @pytest.fixture
-def native_switch(enrolled_fit_ap, monkeypatch):
+def native_switch(enrolled_fit_ap, monkeypatch):  # noqa: F811 - pytest resolves the imported fixture by name
     site, target, *_ = enrolled_fit_ap
     device = site.register_device("Synthetic SW", kind="switch")
     address = "192.0.2.21"
@@ -81,21 +81,30 @@ def native_switch(enrolled_fit_ap, monkeypatch):
     return site, prepare, raw
 
 
-def test_native_switch_current_replay_empty_and_stale_leave_evidence(native_switch):
+def test_native_switch_current_replay_zero_replaces_and_failed_or_stale_do_not(native_switch):
     site, prepare, _ = native_switch
     approved = prepare(100)
     assert switch.publish_native_switch_lldp(approved) == 1
     assert switch.publish_native_switch_lldp(approved) == 1
-    with pytest.raises(ValueError, match="empty leaves current unchanged"):
-        switch.publish_native_switch_lldp(prepare(101, _HEADER + _END))
+    with closing(site._open("dynamic")) as db:
+        [(neighbors,)] = db.execute("SELECT neighbors_json FROM switch_lldp_current").fetchall()
+    assert "NEIGHBOR" in neighbors and "neighbor_device_id" not in neighbors
+    zero = prepare(101, _HEADER + _END)
+    assert switch.publish_native_switch_lldp(zero) == 0
+    assert switch.publish_native_switch_lldp(zero) == 0
+    with pytest.raises(ValueError, match="matching prompt"):
+        switch.publish_native_switch_lldp(prepare(102, _HEADER))
     with pytest.raises(ValueError, match="stale"):
-        switch.publish_native_switch_lldp(prepare(99))
+        switch.publish_native_switch_lldp(prepare(100))
     with closing(site._open("dynamic")) as db:
         [(stamp, digest, neighbors)] = db.execute(
             "SELECT observed_at_ns,evidence,neighbors_json FROM switch_lldp_current",
         ).fetchall()
-    assert (stamp, digest) == (100, approved.receipt_sha256)
-    assert "NEIGHBOR" in neighbors and "neighbor_device_id" not in neighbors
+    assert (stamp, digest, neighbors) == (101, zero.receipt_sha256, "[]")
+    assert switch.publish_native_switch_lldp(prepare(103)) == 1
+    with closing(site._open("dynamic")) as db:
+        [(stamp, neighbors)] = db.execute("SELECT observed_at_ns,neighbors_json FROM switch_lldp_current").fetchall()
+    assert stamp == 103 and "NEIGHBOR" in neighbors
 
 
 def test_native_switch_checks_exact_raw_file_and_current_source(native_switch):

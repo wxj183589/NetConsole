@@ -162,7 +162,7 @@ def test_live_catalog_lease_requires_matching_approved_quick_ping_factory(enroll
     @contextmanager
     def live_only(candidate):
         calls.append(candidate)
-        yield SimpleNamespace(site_id=_SITE)
+        yield SimpleNamespace(site_id=_SITE, active=lambda: True)
 
     monkeypatch.setattr(catalog, "open_pinned_live_static_catalog_scope", live_only)
     monkeypatch.setattr(catalog, "open_pinned_catalog_scope", lambda *_: pytest.fail("took a full reader"))
@@ -246,7 +246,7 @@ def test_no_history_approval_is_fail_closed(enrolled, monkeypatch):
 
     @contextmanager
     def pinned(_enrollment):
-        yield SimpleNamespace(site_id=_SITE)
+        yield SimpleNamespace(site_id=_SITE, active=lambda: True)
 
     monkeypatch.setattr(catalog, "open_pinned_catalog_scope", pinned)
     with catalog.open_v2_persistent_catalog(

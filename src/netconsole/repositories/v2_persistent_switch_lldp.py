@@ -1,4 +1,4 @@
-"""Durable positive LLDP current facts under a caller-held native Dynamic pin."""
+"""Durable verified LLDP current facts under a caller-held native Dynamic pin."""
 
 from contextlib import closing
 import sqlite3

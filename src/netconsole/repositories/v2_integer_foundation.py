@@ -144,7 +144,7 @@ _SWITCH_LLDP_CURRENT_DDL = """CREATE TABLE switch_lldp_current (
     generation_id INTEGER NOT NULL CHECK(generation_id > 0),
     observed_at_ns INTEGER NOT NULL CHECK(observed_at_ns > 0),
     evidence TEXT NOT NULL CHECK(length(evidence) = 64),
-    neighbors_json TEXT NOT NULL CHECK(length(neighbors_json) BETWEEN 3 AND 1048576),
+    neighbors_json TEXT NOT NULL CHECK(length(neighbors_json) BETWEEN 2 AND 1048576),
     UNIQUE(device_id, address_id)
 ) STRICT"""
 

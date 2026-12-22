@@ -66,7 +66,7 @@ def _switch_lldp_receipt(
 
 
 def publish_native_switch_lldp(approval: ApprovedSwitchLldpProjection) -> int:
-    """Project only complete positive reported neighbors, not inferred device links."""
+    """Project only complete framed reported neighbors, including an explicit zero."""
     if runtime_mode() is not RuntimeMode.DESKTOP or type(approval) is not ApprovedSwitchLldpProjection:
         raise PermissionError("Switch LLDP requires trusted Desktop projection approval")
     request = approval.request
@@ -102,8 +102,8 @@ def publish_native_switch_lldp(approval: ApprovedSwitchLldpProjection) -> int:
         if receipt != _switch_lldp_receipt(request, approval.approved_address, approval.session_id, payload, stamp):
             raise ValueError("Switch LLDP Raw bytes, timestamp or integer scope do not match receipt")
         rows = _verified_lldp_list_reply(payload.decode("utf-8"))
-        if not 1 <= len(rows) <= 1000:
-            raise ValueError("Switch LLDP requires bounded positive observations; empty leaves current unchanged")
+        if len(rows) > 1000:
+            raise ValueError("Switch LLDP exceeds bounded verified observations")
         neighbors = json.dumps(rows, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
         if len(neighbors) > 1024 * 1024:
             raise ValueError("Switch LLDP exceeds current fact byte limit")

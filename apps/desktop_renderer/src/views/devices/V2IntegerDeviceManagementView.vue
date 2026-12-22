@@ -7,6 +7,7 @@ import {
   integerQuickPingIdText, quickPingScopeMatches, startIntegerQuickPing, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerCatalogOrganization,
   type IntegerQuickPingFact, type IntegerWireId,
 } from '../../api/v2IntegerCatalog'
+import V2FitApOpticalPanel from './V2FitApOpticalPanel.vue'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
 import { activeSiteContext } from '../../stores/siteContext'
@@ -424,6 +425,10 @@ onBeforeUnmount(() => {
         </ul>
         <button v-if="detail.addresses.has_more" type="button" :disabled="detailLoading"
           @click="loadDetail(selectedDevice, 'addresses')">地址下一页</button>
+        <V2FitApOpticalPanel
+          v-if="productSurface && persistentReadOnly && detail.device.kind === 'fit_ap' && !detail.device.retired"
+          :site-id="detail.site_id" :launch-id="detail.launch_id" :fit-ap-id="detail.device.device_id"
+          :addresses="detail.addresses.items" />
         <h3>端口</h3>
         <p v-if="!detail.ports.items.length">无端口记录</p>
         <ul v-else>

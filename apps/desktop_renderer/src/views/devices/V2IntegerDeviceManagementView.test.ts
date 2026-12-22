@@ -337,6 +337,20 @@ it('opens the exact row, shows only available addresses, and paginates ports ind
   wrapper.unmount()
 })
 
+it('mounts the optical panel only for active FIT-AP Product detail', async () => {
+  mocks.getIntegerCatalogDevice.mockResolvedValue(exactDetail)
+  const wrapper = mountPersistent()
+  await wrapper.setProps({ productSurface: true })
+  await flushPromises()
+  await wrapper.get('button.detail-link').trigger('click')
+  await flushPromises()
+  const optical = wrapper.get('section[aria-label="FIT-AP 当前光衰"]')
+  expect(optical.text()).toContain('192.0.2.1')
+  await wrapper.setProps({ productSurface: false })
+  expect(wrapper.find('section[aria-label="FIT-AP 当前光衰"]').exists()).toBe(false)
+  wrapper.unmount()
+})
+
 it('aborts a late wrong-site detail for the same device and rejects mismatched identities', async () => {
   const pending = pendingRequest()
   mocks.getIntegerCatalogDevice.mockImplementationOnce(() => pending.promise)

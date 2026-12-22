@@ -15,6 +15,9 @@ from netconsole.backend.v2_persistent_fit_ap_optical import install_persistent_f
 from netconsole.backend.v2_persistent_quick_ping_history import (
     TrustedQuickPingHistoryReader, TrustedQuickPingPriorRunReader, page_verified_quick_ping_history,
 )
+from netconsole.backend.v2_persistent_syslog_history import (
+    TrustedProductSyslogHistoryReader, install_persistent_syslog_history_route,
+)
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
 from netconsole.repositories.v2_persistent_catalog import (
@@ -78,6 +81,7 @@ def open_v2_persistent_catalog(
     live_static_enrollment: TrustedLiveStaticCatalogEnrollment | None = None,
     quick_ping_history: TrustedQuickPingHistoryReader | None = None,
     quick_ping_prior_history: TrustedQuickPingPriorRunReader | None = None,
+    syslog_history_reader: TrustedProductSyslogHistoryReader | None = None,
 ) -> Iterator[FastAPI]:
     """The authenticated backend capability, scoped to the parent-owned lease.
 
@@ -133,6 +137,9 @@ def open_v2_persistent_catalog(
             "schema_version": 1, "launch_id": launch_id,
         }
         install_persistent_fit_ap_optical_route(app, site, launch_id)
+        install_persistent_syslog_history_route(
+            app, enrollment, launch_id, lease_active=site.active, reader=syslog_history_reader,
+        )
 
         @app.get("/api/v2/integer/ready")
         def ready(response: Response) -> dict:
