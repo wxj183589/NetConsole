@@ -135,6 +135,9 @@ def hold_first_static_catalog_import_approval(operator: Path):
             raise ValueError("Static import receipt crossed authority volume")
 
         def read():
+            # Win32 ReadFile advances the held handle; every revalidation must
+            # seek that same protected file identity back to byte zero.
+            control.api.rewind(handle)
             return control.api.read_snapshot(handle, control.api.snapshot_length(handle, 4096))
 
         raw = read()

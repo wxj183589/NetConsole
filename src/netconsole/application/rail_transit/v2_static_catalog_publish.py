@@ -60,6 +60,20 @@ def publish_static_catalog_export(
         raise ValueError("invalid Static Snapshot filename")
     preflight_static_snapshot(data, expected_site_id=site_id)
     _publish_approved_export_bytes(held, filename, data, site_id=site_id)
+    # Report "saved" only after a new native snapshot reader verifies the
+    # final published file under the same independently pinned parent.
+    # Do not delete or overwrite a published path if readback cannot prove it.
+    with ExitStack() as readback:
+        handle, identity = held.api.open_checked(
+            held.canonical_root / filename, readback, directory=False, read_control=True, snapshot_reader=True,
+        )
+        held.acl.check(handle, protected=False)
+        if f"{int(identity.volume):016x}" != held.volume_id:
+            raise ValueError("published Static snapshot crossed the approved volume")
+        if held.api.snapshot_length(handle, len(data)) != len(data):
+            raise ValueError("published Static snapshot length differs from the approved bytes")
+        if held.api.read_snapshot(handle, len(data)) != data:
+            raise ValueError("published Static snapshot readback differs from the approved bytes")
 
 
 def _publish_approved_export_bytes(

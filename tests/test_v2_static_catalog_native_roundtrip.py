@@ -60,7 +60,9 @@ def test_static_export_to_independently_approved_import_round_trip_with_native_s
         canonical_root=export_dir,
         volume_id=export_volume_id,
         api=SimpleNamespace(
-            open_checked=lambda *_a, **_k: (object(), SimpleNamespace(volume=int(export_volume_id, 16))),
+            open_checked=lambda path, *_a, **_k: (path, SimpleNamespace(volume=int(export_volume_id, 16))),
+            snapshot_length=lambda path, limit: min(path.stat().st_size, limit),
+            read_snapshot=lambda path, _length: path.read_bytes(),
         ),
         acl=SimpleNamespace(check=lambda *_a, **_k: None),
     )
@@ -433,6 +435,9 @@ def test_first_site_import_complete_schema4_with_synthetic_native_seam(tmp_path,
     volume = "12"*8
 
     class NativeFiles:
+        def __init__(self):
+            self.receipt_offset = {}
+
         @staticmethod
         def identity(path):
             return SimpleNamespace(volume=int(volume, 16), file_id=path.stat().st_ino.to_bytes(16, "big"))
@@ -440,7 +445,12 @@ def test_first_site_import_complete_schema4_with_synthetic_native_seam(tmp_path,
         def open_checked(self, path, _held, **permissions):
             assert path.is_dir() if permissions["directory"] else path.is_file()
             assert not path.is_symlink()
+            if path.name == "catalog-static-import.json":
+                self.receipt_offset[path] = 0
             return path, self.identity(path)
+
+        def rewind(self, path):
+            self.receipt_offset[path] = 0
 
         def create_empty_raw_slot(self, path, _held):
             path.touch(exist_ok=False)
@@ -452,9 +462,12 @@ def test_first_site_import_complete_schema4_with_synthetic_native_seam(tmp_path,
             assert length <= limit
             return length
 
-        @staticmethod
-        def read_snapshot(path, length):
+        def read_snapshot(self, path, length):
             raw = path.read_bytes()
+            if path in self.receipt_offset:
+                offset = self.receipt_offset[path]
+                raw = raw[offset:offset + length]
+                self.receipt_offset[path] = offset + len(raw)
             assert len(raw) == length
             return raw
 
