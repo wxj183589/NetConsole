@@ -5,7 +5,7 @@ import { getRuntimeConfig, getPlatformRuntimeStatus, getPlatformAdapter } from '
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getIntegerCatalogDevice, listIntegerCatalogDevices, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerWireId } from '../../api/v2IntegerCatalog'
 import { getIntegerSyslogHistory, getIntegerSyslogHistoryScope, type IntegerSyslogHistoryFact } from '../../api/v2IntegerSyslog'
-import { approvedWmeshScope, isWireId, nativeWmeshEvidenceCsv, selectNativeWmeshHistory, validWmeshWindow, wmeshReceivedTime, wmeshReceivedUtc, type NativeWmeshBinding, type NativeWmeshEventType } from './nativeWmeshHistory'
+import { approvedWmeshScope, isWireId, isWmeshLinkQuery, nativeWmeshEvidenceCsv, nativeWmeshMac, selectNativeWmeshHistory, validWmeshWindow, wmeshReceivedTime, wmeshReceivedUtc, type NativeWmeshBinding, type NativeWmeshEventType, type NativeWmeshMacField } from './nativeWmeshHistory'
 import V2SyslogRadioEventCell from '../devices/V2SyslogRadioEventCell.vue'
 
 interface WmeshSwitch {
@@ -45,8 +45,12 @@ const nativeAddress = ref('')
 const nativeRows = ref<IntegerSyslogHistoryFact[] | null>(null)
 const eventType = ref<NativeWmeshEventType>('MESH_ACTIVELINK_SWITCH')
 const nativeKeyword = ref('')
+const nativeMac = ref('')
+const nativeMacField = ref<NativeWmeshMacField>('PEER')
+const nativeMacValid = computed(() => !nativeMac.value.trim() || !!nativeWmeshMac(nativeMac.value))
+const macQueryEnabled = computed(() => isWmeshLinkQuery(eventType.value))
 const eventLabels: Record<NativeWmeshEventType, string> = {
-  MESH_ACTIVELINK_SWITCH: '主链路切换', MESH_LINKUP: '链路建立', MESH_LINKDOWN: '链路断开', MR_LOG: 'MR 日志内容', IFNET_PHY_UPDOWN: '接口物理状态变化',
+  WMESH_ALL: '全部链路事件（接收时间）', MESH_ACTIVELINK_SWITCH: '主链路切换', MESH_LINKUP: '链路建立', MESH_LINKDOWN: '链路断开', MR_LOG: 'MR 日志内容', IFNET_PHY_UPDOWN: '接口物理状态变化',
 }
 const nativeCatalogLoading = ref(false)
 const nativeError = ref('')
@@ -57,9 +61,10 @@ const currentAddress = computed(() => nativeAddresses.value.find(row => String(r
 const nativeSelection = computed(() => {
   const target = currentAddress.value
   return props.nativeScope && nativeDevice.value && target && (target.role === 'PRIMARY' || target.role === 'BACKUP')
-    && validWmeshWindow(props.startTime, props.endTime) ? {
+    && validWmeshWindow(props.startTime, props.endTime) && (!macQueryEnabled.value || nativeMacValid.value) ? {
       deviceId: nativeDevice.value, addressId: String(target.address_id), address: target.address, role: target.role as 'PRIMARY' | 'BACKUP',
       startTime: props.startTime, endTime: props.endTime, eventType: eventType.value, keyword: nativeKeyword.value,
+      ...(macQueryEnabled.value ? { mac: nativeMac.value, macField: nativeMacField.value } : {}),
     } : null
 })
 function resetNativeHistory() {
@@ -145,10 +150,10 @@ async function copyNativeEvidence(row?: IntegerSyslogHistoryFact) {
 }
 watch(() => [props.nativeMode, props.nativeScope?.siteId, props.nativeScope?.launchId], () => {
   catalogRequest?.abort(); resetNativeHistory(); nativeDevices.value = []; nativeCursor.value = null
-  nativeDevice.value = ''; nativeAddresses.value = []; nativeAddress.value = ''; nativeSearch.value = ''; nativeKeyword.value = ''; nativeCatalogLoading.value = false
+  nativeDevice.value = ''; nativeAddresses.value = []; nativeAddress.value = ''; nativeSearch.value = ''; nativeKeyword.value = ''; nativeMac.value = ''; nativeMacField.value = 'PEER'; nativeCatalogLoading.value = false
   if (props.nativeMode && props.nativeScope) void readDevices()
 }, { immediate: true, flush: 'sync' })
-watch(() => [nativeAddress.value, eventType.value, nativeKeyword.value, props.startTime, props.endTime], resetNativeHistory, { flush: 'sync' })
+watch(() => [nativeAddress.value, eventType.value, nativeKeyword.value, nativeMac.value, nativeMacField.value, props.startTime, props.endTime], resetNativeHistory, { flush: 'sync' })
 watch(nativeDevice, (device) => {
   if (device) void readNativeAddresses(device)
   else { catalogRequest?.abort(); resetNativeHistory(); nativeAddresses.value = []; nativeAddress.value = ''; nativeCatalogLoading.value = false }
@@ -213,19 +218,28 @@ async function readSwitches() {
         <el-select v-model="nativeAddress" clearable aria-label="MR 管理地址" placeholder="选择主用或备用管理地址" :disabled="nativeCatalogLoading || !nativeDevice">
           <el-option v-for="row in nativeAddresses" :key="String(row.address_id)" :value="String(row.address_id)" :label="`${row.role === 'PRIMARY' ? '主用' : '备用'} · ${row.address}`" />
         </el-select>
+        <template v-if="macQueryEnabled">
+          <el-select v-model="nativeMacField" aria-label="MAC 证据类型">
+            <el-option label="Peer MAC（报告）" value="PEER" />
+            <el-option label="radio MAC（报告）" value="RADIO" />
+          </el-select>
+          <el-input v-model="nativeMac" :maxlength="17" clearable aria-label="完整链路 MAC" placeholder="完整 MAC（可选）" @keydown.enter.prevent="readNativeSwitches" />
+        </template>
         <el-input v-model="nativeKeyword" clearable :maxlength="256" aria-label="日志内容搜索" placeholder="日志关键字（可选）" @keydown.enter.prevent="readNativeSwitches" />
         <button type="button" :disabled="!nativeSelection || loading || nativeCatalogLoading" @click="readNativeSwitches">读取可视窗口的 {{ eventType === 'MR_LOG' || eventType === 'IFNET_PHY_UPDOWN' ? eventLabels[eventType] : 'WMESH ' + eventLabels[eventType] }}</button>
       </div>
       <p v-else>当前局点尚未就绪，未读取数据。</p>
+      <p v-if="nativeScope && macQueryEnabled && !nativeMacValid" role="alert">请输入完整 MAC，例如 0200-0000-0001 或 02:00:00:00:00:01；不按名称、前缀或工程位置推断。</p>
       <p v-if="nativeScope && !validWmeshWindow(startTime, endTime)">请选择 24 小时以内的有效接收时间窗口。</p>
       <p v-if="loading || nativeCatalogLoading" role="status">正在读取切换证据或设备目录…</p>
       <p v-if="nativeError" role="alert">{{ nativeError }}</p>
       <template v-if="nativeRows && nativeSelection">
         <el-button v-if="nativeRows.length" data-testid="native-wmesh-copy" :disabled="loading" @click="copyNativeEvidence()">复制当前 {{ nativeRows.length }} 条记录（CSV）</el-button>
         <p v-if="copyStatus" role="status">{{ copyStatus }}</p>
+        <p v-if="nativeRows.length && eventType === 'WMESH_ALL'">按日志接收时间排序；同一接收时刻只保留采集序号顺序，不推断因果、切换持续时间或在线状态。</p>
         <p v-if="!nativeRows.length">已验证片段内没有与所选地址及接收窗口匹配的{{ eventLabels[eventType] }}记录，不代表没有事件。</p>
         <details v-for="row in nativeRows" :key="String(row.sequence)">
-          <summary>接收 {{ wmeshReceivedTime(row.received_ns) }} · {{ nativeDevices.find(device => String(device.device_id) === nativeSelection?.deviceId)?.name || 'MR' }} · {{ nativeSelection.role === 'PRIMARY' ? '主用' : '备用' }}管理地址 {{ row.source_ip }}</summary>
+          <summary>接收 {{ wmeshReceivedTime(row.received_ns) }} · {{ nativeDevices.find(device => String(device.device_id) === nativeSelection?.deviceId)?.name || 'MR' }} · {{ nativeSelection.role === 'PRIMARY' ? '主用' : '备用' }}管理地址 {{ row.source_ip }} · {{ row.radio_event?.event_type ? (eventLabels[row.radio_event.event_type as NativeWmeshEventType] || 'MR 日志') : 'MR 日志' }}</summary>
           <V2SyslogRadioEventCell :event="row.radio_event" />
           <p>接收时间（UTC，纳秒精度）：{{ wmeshReceivedUtc(row.received_ns) }}</p>
           <p>设备钟（原样）：{{ row.reported_time_text || '未记载' }}<span v-if="row.device_time_with_offset"> · {{ row.device_time_with_offset }}</span></p>

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { approvedWmeshScope, nativeWmeshEvidenceCsv, selectNativeWmeshHistory, type NativeWmeshSelection } from './nativeWmeshHistory'
+import { approvedWmeshScope, nativeWmeshEvidenceCsv, nativeWmeshMac, selectNativeWmeshHistory, type NativeWmeshSelection } from './nativeWmeshHistory'
 import type { IntegerSyslogHistoryFact, IntegerSyslogHistoryPage } from '../../api/v2IntegerSyslog'
 
 const binding = { siteId: '41', launchId: 'a'.repeat(32) }
@@ -87,4 +87,35 @@ it('keeps MR interface state separate from WMESH events and retains exact radio 
   const csv = nativeWmeshEvidenceCsv([switchRow], selection, 'MR-A')
   expect(csv).toContain('"0200-0000-00a1","0200-0000-00b1","13","0"')
   expect(csv).toContain('链路数量（日志报告）')
+})
+
+
+it('combines only explicit WMESH observations by receive time and matches peer versus radio MAC independently', () => {
+  const selectedPeer = '0200-0000-00aa'
+  const reportedRadio = '0200-0000-00bb'
+  const make = (sequence: number, received: bigint, event_type: string, fields: object) => ({
+    ...row, sequence, received_ns: String(received),
+    radio_event: { ...row.radio_event!, event_type, ...fields },
+  })
+  const switched = make(1, lower + 9n, 'MESH_ACTIVELINK_SWITCH', {
+    previous_peer_mac: selectedPeer, peer_mac: '0200-0000-00cc', previous_peer_radio_mac: reportedRadio,
+  })
+  const established = make(2, lower + 1n, 'MESH_LINKUP', { peer_mac: selectedPeer })
+  const lost = make(3, lower + 1n, 'MESH_LINKDOWN', { peer_mac: selectedPeer })
+  const radioOnly = make(4, lower + 4n, 'MESH_ACTIVELINK_SWITCH', { peer_mac: reportedRadio, peer_radio_mac: selectedPeer })
+  const malformed = make(5, lower + 5n, 'MESH_LINKDOWN', { peer_mac: selectedPeer, state: 'MALFORMED' })
+  const otherAddress = { ...lost, sequence: 6, address_id: 22, source_ip: '192.0.2.1' }
+  const ifnet = make(7, lower + 7n, 'IFNET_PHY_UPDOWN', { family: 'IFNET', peer_mac: selectedPeer })
+  const outside = { ...established, sequence: 8, received_ns: String(upper) }
+  const evidence = page([switched, established, lost, radioOnly, malformed, otherAddress, ifnet, outside])
+  const combined: NativeWmeshSelection = { ...selection, eventType: 'WMESH_ALL' }
+  expect(selectNativeWmeshHistory(binding, scope, combined, evidence)).toEqual([established, lost, radioOnly, malformed, switched])
+  expect(selectNativeWmeshHistory(binding, scope, { ...combined, mac: '02:00:00:00:00:AA', macField: 'PEER' }, evidence))
+    .toEqual([established, lost, switched])
+  expect(selectNativeWmeshHistory(binding, scope, { ...combined, mac: '0200.0000.00bb', macField: 'RADIO' }, evidence)).toEqual([switched])
+  expect(selectNativeWmeshHistory(binding, scope, { ...combined, mac: '0200000000aa', macField: 'RADIO' }, evidence)).toEqual([radioOnly])
+  expect(() => selectNativeWmeshHistory(binding, scope, { ...combined, mac: '0200' }, evidence)).toThrow()
+  expect(() => selectNativeWmeshHistory(binding, scope, { ...combined, eventType: 'IFNET_PHY_UPDOWN', mac: selectedPeer }, evidence)).toThrow()
+  expect(nativeWmeshMac('02-00-00-00-00-aa')).toBe('0200000000aa')
+  expect(nativeWmeshMac('02:00-00:00:00-aa')).toBeNull()
 })
