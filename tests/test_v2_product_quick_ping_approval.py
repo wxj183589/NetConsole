@@ -7,12 +7,15 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+from fastapi.testclient import TestClient
 
 from netconsole.backend import v2_persistent_catalog as catalog
 from netconsole.backend import v2_persistent_catalog_child as child
 from netconsole.backend import v2_persistent_product_child as product
+from netconsole.backend import v2_persistent_quick_ping_history as history
 from netconsole.backend import v2_product_host_approval as owner
 from netconsole.backend.v2_product_quick_ping_approval import read_product_quick_ping_approval
+from netconsole.repositories.v2_persistent_quick_ping_facts import PublishedQuickPingFact
 from netconsole.storage import v2_host_operator_approval as storage
 from netconsole.storage.v2_catalog_operator_receipt import (
     ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation,
@@ -133,11 +136,13 @@ def test_actual_product_child_passes_only_protected_grant_to_catalog_owner(enrol
         monkeypatch.setattr(owner, "IntegerQuickPingDesktopApplication", lambda approval: approval)
         factory = kwargs["quick_ping_application_factory"]
         assert factory().launch_id == _LAUNCH
+        assert kwargs["quick_ping_history"].approval.launch_id == _LAUNCH
         f.fields["approved_address"] = "192.0.2.2"
         with pytest.raises(PermissionError):
             factory()
     else:
         assert "quick_ping_application_factory" not in kwargs
+        assert "quick_ping_history" not in kwargs
         assert "live_static_enrollment" not in kwargs
 
 
@@ -159,3 +164,88 @@ def test_live_catalog_lease_requires_matching_approved_quick_ping_factory(enroll
             pytest.fail("unapproved live scope")
     with catalog.open_v2_persistent_catalog(live.catalog, quick_ping_application_factory=lambda: None, **opts):
         assert calls == [live]
+
+
+def test_product_history_requires_exact_approved_launch_and_never_starts_collection(enrolled, monkeypatch):
+    f = enrolled
+    f.fields.update(task_id=str(_SITE + 2), session_id=str(_SITE + 3))
+    products, live = owner.ProductCollectorApprovalProvider().bind(f.selection, f.receipt, _LAUNCH)
+    approval = products.quick_ping_history.approval
+    admitted = approval.start.approved_admission
+    reads = []
+    active = True
+
+    @contextmanager
+    def pinned_static(candidate):
+        assert candidate == live
+        yield SimpleNamespace(site_id=_SITE, active=lambda: active)
+
+    def cold_read(current):
+        reads.append(current)
+        return (
+            PublishedQuickPingFact(0, "2026-12-22T02:00:00Z", "REPLY", 2.25, "a" * 64),
+            PublishedQuickPingFact(1, "2026-12-22T02:00:01Z", "NO_REPLY", None, "b" * 64),
+            PublishedQuickPingFact(2, "2026-12-22T02:00:02Z", "REPLY", 5.5, "c" * 64),
+        )
+
+    monkeypatch.setattr(catalog, "open_pinned_live_static_catalog_scope", pinned_static)
+    monkeypatch.setattr(history, "read_published_quick_ping_facts", cold_read)
+    monkeypatch.setattr(owner, "IntegerQuickPingDesktopApplication", lambda *_: pytest.fail("GET started collector"))
+    params = dict(site_id=str(_SITE), launch_id=_LAUNCH, task_id=str(admitted.task_id),
+                  session_id=str(admitted.session_id))
+    url = "/api/v2/integer/quick-ping/history"
+    token = "s" * 32
+    headers = {"x-netconsole-session": token}
+    opts = dict(
+        session_token=token, live_static_enrollment=live,
+        quick_ping_application_factory=products.quick_ping_application_factory,
+        quick_ping_history=products.quick_ping_history,
+    )
+    with pytest.raises(ValueError, match="does not match"):
+        with catalog.open_v2_persistent_catalog(live.catalog, launch_id="1" * 32, **opts):
+            pytest.fail("opened wrong launch")
+    with catalog.open_v2_persistent_catalog(live.catalog, launch_id=_LAUNCH, **opts) as app, TestClient(app) as client:
+        assert client.get(url, params=params).status_code == 401
+        for field, changed in (("site_id", "1"), ("launch_id", "1" * 32), ("task_id", "1"), ("session_id", "1")):
+            assert client.get(url, params={**params, field: changed}, headers=headers).status_code == 409
+        assert client.get(url, params={**params, "task_id": "01"}, headers=headers).status_code == 400
+        assert reads == []
+        result = client.get(url, params=params, headers=headers)
+        assert result.status_code == 200
+        assert result.headers["cache-control"] == "no-store"
+        body = result.json()
+        assert (body["task_id"], body["session_id"], body["site_id"], body["launch_id"]) == (
+            params["task_id"], params["session_id"], params["site_id"], _LAUNCH,
+        )
+        assert body["facts"][1] == {
+            "probe_sequence": 1, "received_at": "2026-12-22T02:00:01Z", "outcome": "NO_REPLY", "rtt_ms": None,
+        }
+        assert "receipt_sha256" not in result.text
+        assert reads == [approval]
+        active = False
+        assert client.get(url, params=params, headers=headers).status_code == 503
+        active = True
+        f.native.disabled = True
+        rejected = client.get(url, params=params, headers=headers)
+        assert rejected.status_code == 403
+        assert rejected.headers["cache-control"] == "no-store"
+        assert reads == [approval]
+
+
+def test_no_history_approval_is_fail_closed(enrolled, monkeypatch):
+    f = enrolled
+    _, live = read_product_quick_ping_approval(f.selection, f.receipt, _LAUNCH)
+
+    @contextmanager
+    def pinned(_enrollment):
+        yield SimpleNamespace(site_id=_SITE)
+
+    monkeypatch.setattr(catalog, "open_pinned_catalog_scope", pinned)
+    with catalog.open_v2_persistent_catalog(
+        live.catalog, launch_id=_LAUNCH, session_token="s" * 32,
+    ) as app, TestClient(app) as client:
+        result = client.get("/api/v2/integer/quick-ping/history", params={
+            "site_id": str(_SITE), "launch_id": _LAUNCH, "task_id": "15", "session_id": "16",
+        }, headers={"x-netconsole-session": "s" * 32})
+        assert result.status_code == 403
+        assert result.headers["cache-control"] == "no-store"
