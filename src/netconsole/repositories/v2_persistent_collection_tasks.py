@@ -19,7 +19,7 @@ from netconsole.repositories.v2_integer_foundation import (
 )
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_live_journals
 
-_OPERATIONS = frozenset({"FIT_AP_OPTICAL", "SWITCH_LLDP", "AC_MESH_LINK", "MR_MESH_LINK", "HEARTBEAT"})
+_OPERATIONS = frozenset({"FIT_AP_OPTICAL", "SWITCH_LLDP", "AC_MESH_LINK", "MR_MESH_LINK", "HEARTBEAT", "SYSLOG"})
 _ROLES = frozenset({"PRIMARY", "BACKUP"})
 _HEX32 = re.compile(r"[0-9a-f]{32}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
@@ -31,11 +31,11 @@ class CollectionAdmission:
     task_id: int
     session_id: int
     operation: str
-    source_id: int
-    generation_id: int
-    device_id: int
-    address_id: int
-    role: str
+    source_id: int | None
+    generation_id: int | None
+    device_id: int | None
+    address_id: int | None
+    role: str | None
 
 
 @dataclass(frozen=True, slots=True)
@@ -44,11 +44,11 @@ class CollectionHistoryItem:
     session_id: int
     site_id: int
     operation: str
-    source_id: int
-    generation_id: int
-    device_id: int
-    address_id: int
-    role: str
+    source_id: int | None
+    generation_id: int | None
+    device_id: int | None
+    address_id: int | None
+    role: str | None
     observed_at_ns: int
     outcome: str
     fact_count: int | None
@@ -77,20 +77,28 @@ def _positive(value: int, label: str) -> int:
 
 
 def _validate_scope(
-    site: _ReadOnlySite, operation: str, session_id: int | None, source_id: int, generation_id: int,
-    device_id: int, address_id: int, role: str,
+    site: _ReadOnlySite, operation: str, session_id: int | None, source_id: int | None, generation_id: int | None,
+    device_id: int | None, address_id: int | None, role: str | None,
 ) -> tuple[int | None, ...]:
     if not isinstance(site, _ReadOnlySite) or not site.active():
         raise ValueError("persistent collection Tasks lease is not active")
     if operation not in _OPERATIONS:
         raise ValueError("unsupported V2 collection operation")
-    if role not in _ROLES:
-        raise ValueError("collection admission requires an explicit address role")
-    values = tuple(_positive(value, name) for value, name in (
-        (site.site_id, "site_id"), (source_id, "source_id"),
-        (generation_id, "generation_id"), (device_id, "device_id"), (address_id, "address_id"),
-    ))
-    return (values[0], None if session_id is None else _positive(session_id, "session_id"), *values[1:])
+    if operation == "SYSLOG":
+        if any(value is not None for value in (source_id, generation_id, device_id, address_id, role)):
+            raise ValueError("site-level Syslog admission cannot carry a device target")
+    else:
+        if role not in _ROLES or any(value is None for value in (source_id, generation_id, device_id, address_id)):
+            raise ValueError("collection admission requires an explicit integer target")
+    values = [_positive(site.site_id, "site_id")]
+    values.append(None if session_id is None else _positive(session_id, "session_id"))
+    values.extend(
+        None if value is None else _positive(value, name)
+        for value, name in ((source_id, "source_id"), (generation_id, "generation_id"),
+                            (device_id, "device_id"), (address_id, "address_id"))
+    )
+    values.append(role)
+    return tuple(values)
 
 
 @contextmanager
@@ -147,8 +155,8 @@ def _history_transaction(site: _ReadOnlySite) -> Iterator[sqlite3.Connection]:
 
 
 def admit_collection_task(
-    site: _ReadOnlySite, *, operation: str, session_id: int | None, source_id: int, generation_id: int,
-    device_id: int, address_id: int, role: str, admitted_at_ns: int | None = None,
+    site: _ReadOnlySite, *, operation: str, session_id: int | None, source_id: int | None, generation_id: int | None,
+    device_id: int | None, address_id: int | None, role: str | None, admitted_at_ns: int | None = None,
 ) -> CollectionAdmission:
     values = _validate_scope(site, operation, session_id, source_id, generation_id, device_id, address_id, role)
     stamp = _positive(time_ns() if admitted_at_ns is None else admitted_at_ns, "admitted_at_ns")
@@ -278,6 +286,11 @@ def finish_collection_task(
                     observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator
                 ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)""", expected,
             )
+        elif existing[0:9] + existing[12:] == expected[0:9] + expected[12:] and existing[10] == "RAW_ONLY" and outcome == "OBSERVED":
+            history.execute(
+                "UPDATE collection_history_index SET observed_at_ns=?,outcome='OBSERVED',fact_count=? WHERE task_id=?",
+                (completed, fact_count, admission.task_id),
+            )
         elif existing[0:9] + existing[10:] != expected[0:9] + expected[10:]:
             raise ValueError("collection History evidence differs from the existing committed row")
         else:
@@ -293,6 +306,10 @@ def finish_collection_task(
             return
         current = db.execute("SELECT state FROM tasks WHERE task_id=?", (admission.task_id,)).fetchone()
         if current == (state,):
+            return
+        if current == ("RAW_ONLY",) and state == "COMPLETED":
+            if db.execute("UPDATE tasks SET state='COMPLETED' WHERE task_id=? AND state='RAW_ONLY'", (admission.task_id,)).rowcount != 1:
+                raise ValueError("collection task RAW_ONLY promotion changed")
             return
         if current != ("RUNNING",) or db.execute(
             "UPDATE tasks SET state=? WHERE task_id=? AND state='RUNNING'", (state, admission.task_id),
@@ -322,12 +339,18 @@ def read_collection_task(site: _ReadOnlySite, task_id: int) -> CollectionTaskSta
 
 
 def read_collection_history(
-    site: _ReadOnlySite, *, operation: str, device_id: int, address_id: int,
+    site: _ReadOnlySite, *, operation: str, device_id: int | None, address_id: int | None,
     after_observed_at_ns: int = 0, before_observed_at_ns: int | None = None, limit: int = 100,
 ) -> tuple[CollectionHistoryItem, ...]:
     if not isinstance(site, _ReadOnlySite) or not site.active() or operation not in _OPERATIONS:
         raise ValueError("invalid collection History scope")
-    device_id, address_id = _positive(device_id, "device_id"), _positive(address_id, "address_id")
+    if operation == "SYSLOG":
+        if device_id is not None or address_id is not None:
+            raise ValueError("site-level Syslog History cannot carry a device target")
+    elif device_id is None or address_id is None:
+        raise ValueError("device History requires an integer device target")
+    else:
+        device_id, address_id = _positive(device_id, "device_id"), _positive(address_id, "address_id")
     after_observed_at_ns = _positive(after_observed_at_ns, "after_observed_at_ns") if after_observed_at_ns else 0
     before = None if before_observed_at_ns is None else _positive(before_observed_at_ns, "before_observed_at_ns")
     if before is not None and before <= after_observed_at_ns:
@@ -343,8 +366,11 @@ def read_collection_history(
         ]:
             raise ValueError("persistent collection History identity mismatch")
         _verify_collection_schema(db, "history")
-        clauses = ["operation=?", "device_id=?", "address_id=?", "observed_at_ns>=?"]
-        args: list[object] = [operation, device_id, address_id, after_observed_at_ns]
+        clauses = ["operation=?", "observed_at_ns>=?"]
+        args: list[object] = [operation, after_observed_at_ns]
+        if operation != "SYSLOG":
+            clauses[1:1] = ["device_id=?", "address_id=?"]
+            args[1:1] = [device_id, address_id]
         if before is not None:
             clauses.append("observed_at_ns<?")
             args.append(before)
@@ -393,6 +419,10 @@ def read_collection_raw(site: _ReadOnlySite, task_id: int) -> tuple[CollectionHi
     if len(payload) > 4 * 1024 * 1024 or len(receipt) > 4096 or sha256(receipt).hexdigest() != item.raw_receipt_sha256:
         raise ValueError("collection History Raw receipt digest differs")
     metadata = json.loads(receipt)
+    if item.operation == "SYSLOG":
+        if not isinstance(metadata, dict) or metadata.get("raw_sha256") != sha256(payload).hexdigest():
+            raise ValueError("collection History Syslog payload differs from its receipt")
+        return item, payload
     expected_kind = {
         "FIT_AP_OPTICAL": "fit-ap-optical", "SWITCH_LLDP": "switch-lldp",
         "AC_MESH_LINK": "ac-mesh-link-v9", "MR_MESH_LINK": "mr-mesh-link-command",

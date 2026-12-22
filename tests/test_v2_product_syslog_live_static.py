@@ -98,7 +98,7 @@ def _exercise(selection, receipt, config, ids, proof_volume, proof_id):
         tasks = client.get(f"{aggregate}/tasks", params=params, headers=_HEADERS).json()
         assert tasks["other_runs"] == [{
             "owner": "syslog", "identity_origin": "HOST_BOUND_RUN",
-            "run_id": 21, "session_id": 31, "tasks_binding": "NOT_LINKED",
+            "run_id": 21, "session_id": 31, "tasks_binding": "NOT_STARTED", "tasks": [],
         }]
         assert tasks["quick_ping_task"] == {"status": "NOT_BOUND", "task": None}
         assert not run.exists() and not list(proof.iterdir())
@@ -122,6 +122,26 @@ def _exercise(selection, receipt, config, ids, proof_volume, proof_id):
         assert stopped.status_code == 200, stopped.text
         assert stopped.json()["state"] == "DRAINED"
         assert stopped.json()["owners"]["syslog"]["drain"] == "DRAINED"
+        stopped_tasks = client.get(f"{aggregate}/tasks", params=params, headers=_HEADERS).json()["other_runs"][0]
+        assert stopped_tasks["tasks_binding"] == "READ"
+        assert len(stopped_tasks["tasks"]) == 2
+        assert {row["outcome"] for row in stopped_tasks["tasks"]} == {"RAW_ONLY"}
+        collection_history = client.get(
+            "/api/v2/integer/collection-history",
+            params={"site_id": params["site_id"], "requested_launch_id": params["launch_id"], "operation": "SYSLOG"},
+            headers=_HEADERS,
+        )
+        assert collection_history.status_code == 200, collection_history.text
+        history_items = collection_history.json()["items"]
+        assert len(history_items) == 2 and all(
+            item["device_id"] is None and item["address_id"] is None and item["outcome"] == "RAW_ONLY"
+            for item in history_items
+        )
+        raw_response = client.get(
+            f"/api/v2/integer/collection-history/{history_items[0]['task_id']}/raw",
+            params={"site_id": params["site_id"], "requested_launch_id": params["launch_id"]}, headers=_HEADERS,
+        )
+        assert raw_response.status_code == 200 and raw_response.content.startswith(b"NCSYSLOG\x01")
         assert client.post("/api/v2/integer/syslog/reopen", params=params, headers=_HEADERS).status_code == 503
         assert (run / "run.closed").is_file()
         retainer = evidence.ProtectedSyslogSegmentEvidence(factory.grant.raw, factory.grant.proof, _LAUNCH)

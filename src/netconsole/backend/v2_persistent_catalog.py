@@ -6,7 +6,7 @@ import re
 import sqlite3
 from threading import Event, Lock
 
-from fastapi import Body, FastAPI, HTTPException, Query, Response
+from fastapi import Body, FastAPI, HTTPException, Query, Request, Response
 
 from netconsole.application.rail_transit.v2_integer_syslog_desktop import IntegerSyslogDesktopRuntime
 from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import PublishedQuickPingCompletion
@@ -84,7 +84,8 @@ def _wire_page(page) -> dict:
 def _wire_collection_history_item(item) -> dict:
     payload = asdict(item)
     for key in ("task_id", "session_id", "site_id", "source_id", "generation_id", "device_id", "address_id"):
-        payload[key] = encode_id(payload[key])
+        if payload[key] is not None:
+            payload[key] = encode_id(payload[key])
     payload["observed_at_ns"] = str(payload["observed_at_ns"])
     return payload
 
@@ -320,8 +321,8 @@ def open_v2_persistent_catalog(
 
         @app.get("/api/v2/integer/collection-history")
         def collection_history(
-            request, response: Response, site_id: str, requested_launch_id: str, operation: str,
-            device_id: str, address_id: str, after_observed_at_ns: str = "0",
+            request: Request, response: Response, site_id: str, requested_launch_id: str, operation: str,
+            device_id: str | None = None, address_id: str | None = None, after_observed_at_ns: str = "0",
             before_observed_at_ns: str | None = None, limit: int = Query(default=100, ge=1, le=100),
         ) -> dict:
             response.headers.update(_NO_STORE)
@@ -346,7 +347,9 @@ def open_v2_persistent_catalog(
                         raise ValueError
                     before = int(before_observed_at_ns)
                 device, address = _optional_id(device_id), _optional_id(address_id)
-                if device is None or address is None:
+                if operation == "SYSLOG" and (device is not None or address is not None):
+                    raise ValueError
+                if operation != "SYSLOG" and (device is None or address is None):
                     raise ValueError
                 items = read_collection_history(
                     site, operation=operation, device_id=device, address_id=address,
@@ -358,12 +361,13 @@ def open_v2_persistent_catalog(
                 raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
             return {
                 "site_id": encode_id(site.site_id), "launch_id": launch_id, "operation": operation,
-                "device_id": encode_id(device), "address_id": encode_id(address),
+                "device_id": None if device is None else encode_id(device),
+                "address_id": None if address is None else encode_id(address),
                 "evidence": "COMMITTED_RAW_AND_CURRENT_INDEX", "items": [_wire_collection_history_item(item) for item in items],
             }
 
         @app.get("/api/v2/integer/collection-tasks/{task_id}")
-        def collection_task_status(request, response: Response, task_id: str, site_id: str, requested_launch_id: str) -> dict:
+        def collection_task_status(request: Request, response: Response, task_id: str, site_id: str, requested_launch_id: str) -> dict:
             response.headers.update(_NO_STORE)
             if getattr(request.state, "desktop_session_authenticated", False) is not True:
                 raise HTTPException(401, "desktop session required", headers=_NO_STORE)
@@ -389,7 +393,7 @@ def open_v2_persistent_catalog(
             return {"site_id": encode_id(site.site_id), "launch_id": launch_id, **payload}
 
         @app.get("/api/v2/integer/collection-history/{task_id}/raw")
-        def collection_history_raw(request, task_id: str, site_id: str, requested_launch_id: str) -> Response:
+        def collection_history_raw(request: Request, task_id: str, site_id: str, requested_launch_id: str) -> Response:
             if getattr(request.state, "desktop_session_authenticated", False) is not True:
                 raise HTTPException(401, "desktop session required", headers=_NO_STORE)
             if (site_id, requested_launch_id) != (str(site.site_id), launch_id):
@@ -1208,12 +1212,29 @@ def open_v2_persistent_catalog(
                 })
             if type(syslog_application_factory) is ProductSyslogFactory:
                 raw_scope = syslog_application_factory.grant.raw.scope
+                syslog_tasks = {"status": "NOT_STARTED", "tasks": []}
+                if syslog_application is not None:
+                    try:
+                        syslog_tasks = {
+                            "status": "READ",
+                            "tasks": [
+                                {
+                                    **row,
+                                    "task_id": encode_id(row["task_id"]),
+                                    "session_id": encode_id(row["session_id"]),
+                                }
+                                for row in syslog_application.collection_tasks()
+                            ],
+                        }
+                    except (OSError, RuntimeError, TypeError, ValueError, KeyError):
+                        syslog_tasks = {"status": "UNAVAILABLE", "tasks": []}
                 runs.append({
                     "owner": "syslog",
                     "identity_origin": "HOST_BOUND_RUN",
                     "run_id": encode_id(raw_scope.run_id),
                     "session_id": encode_id(raw_scope.session_id),
-                    "tasks_binding": "NOT_LINKED",
+                    "tasks_binding": syslog_tasks["status"],
+                    "tasks": syslog_tasks["tasks"],
                 })
             return {
                 **observed,

@@ -1,17 +1,17 @@
 import { apiRequest } from './client'
 
-export type V2CollectionHistoryOperation = 'FIT_AP_OPTICAL' | 'SWITCH_LLDP'
+export type V2CollectionHistoryOperation = 'FIT_AP_OPTICAL' | 'SWITCH_LLDP' | 'AC_MESH_LINK' | 'MR_MESH_LINK' | 'HEARTBEAT' | 'SYSLOG'
 
 export interface V2CollectionHistoryItem {
   task_id: string
   session_id: string
   site_id: string
   operation: V2CollectionHistoryOperation
-  source_id: string
-  generation_id: string
-  device_id: string
-  address_id: string
-  role: 'PRIMARY' | 'BACKUP'
+  source_id: string | null
+  generation_id: string | null
+  device_id: string | null
+  address_id: string | null
+  role: 'PRIMARY' | 'BACKUP' | null
   observed_at_ns: string
   outcome: 'OBSERVED' | 'RAW_ONLY' | 'FAILED' | 'CANCELLED' | 'DRAIN_UNCONFIRMED'
   fact_count: number | null
@@ -25,8 +25,8 @@ export interface V2CollectionHistoryPage {
   site_id: string
   launch_id: string
   operation: V2CollectionHistoryOperation
-  device_id: string
-  address_id: string
+  device_id: string | null
+  address_id: string | null
   evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX'
   items: V2CollectionHistoryItem[]
 }
@@ -44,14 +44,15 @@ export interface V2CollectionTaskStatus {
 }
 
 export function getV2CollectionHistory(
-  scope: { siteId: string; launchId: string; operation: V2CollectionHistoryOperation; deviceId: string; addressId: string },
+  scope: { siteId: string; launchId: string; operation: V2CollectionHistoryOperation; deviceId?: string; addressId?: string },
   options: { afterObservedAtNs?: string; beforeObservedAtNs?: string; limit?: number; signal?: AbortSignal } = {},
 ): Promise<V2CollectionHistoryPage> {
   const params = new URLSearchParams({
     site_id: scope.siteId, requested_launch_id: scope.launchId, operation: scope.operation,
-    device_id: scope.deviceId, address_id: scope.addressId,
     after_observed_at_ns: options.afterObservedAtNs ?? '0', limit: String(options.limit ?? 100),
   })
+  if (scope.deviceId !== undefined) params.set('device_id', scope.deviceId)
+  if (scope.addressId !== undefined) params.set('address_id', scope.addressId)
   if (options.beforeObservedAtNs !== undefined) params.set('before_observed_at_ns', options.beforeObservedAtNs)
   return apiRequest<V2CollectionHistoryPage>(
     `/api/v2/integer/collection-history?${params}`,

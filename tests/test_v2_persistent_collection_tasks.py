@@ -63,3 +63,29 @@ def test_collection_session_cannot_be_reused(collection_site):
     admit_collection_task(view, **kwargs)
     with pytest.raises(ValueError, match="already bound"):
         admit_collection_task(view, **kwargs)
+
+
+def test_site_level_syslog_admission_keeps_device_scope_empty_and_replays_raw(collection_site):
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    admission = admit_collection_task(
+        view, operation="SYSLOG", session_id=None, source_id=None, generation_id=None,
+        device_id=None, address_id=None, role=None, admitted_at_ns=20,
+    )
+    transition_collection_task(view, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
+    transition_collection_task(view, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+    raw_dir = collection_site.directory / "raw" / "syslog" / "run-11-session-12-stream-13"
+    raw_dir.mkdir(parents=True)
+    payload = b"<13>syslog segment"
+    receipt = json.dumps({"raw_sha256": hashlib.sha256(payload).hexdigest()}, separators=(",", ":")).encode()
+    (raw_dir / "1.raw").write_bytes(payload)
+    (raw_dir / "1.receipt").write_bytes(receipt)
+    finish_collection_task(
+        view, admission, outcome="RAW_ONLY", fact_count=1,
+        raw_receipt_sha256=hashlib.sha256(receipt).hexdigest(),
+        raw_file_id="d" * 32, receipt_file_id="e" * 32,
+        raw_locator="syslog/run-11-session-12-stream-13/1.raw", observed_at_ns=21,
+    )
+    page = read_collection_history(view, operation="SYSLOG", device_id=None, address_id=None)
+    assert page[0].device_id is None and page[0].address_id is None and page[0].outcome == "RAW_ONLY"
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw
+    assert read_collection_raw(view, admission.task_id)[1] == payload

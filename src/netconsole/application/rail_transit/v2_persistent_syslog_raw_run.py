@@ -4,7 +4,7 @@ from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 import re
-from threading import Lock
+from threading import Event, Lock
 
 from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
 from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
@@ -23,6 +23,10 @@ from netconsole.application.rail_transit.v2_persistent_syslog_segment import (
 )
 from netconsole.services.ground_unattended.integer_syslog_ingress import (
     IntegerSyslogDurableReceipt, IntegerSyslogEnvelope, IntegerSyslogRawAdmission,
+)
+from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    CollectionAdmission, admit_collection_task, finish_collection_task, transition_collection_task,
 )
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 
@@ -119,6 +123,15 @@ class _PersistentSyslogRawRun:
         self._chain = _INITIAL_CHAIN
         self._tail: tuple[TrustedPersistentSyslogSegment, PersistentSyslogSeal] | None = None
         self._closed: ClosedSyslogRawRun | None = None
+        self._collection_site = _ReadOnlySite(
+            approval.reservation.enrollment.root / str(approval.scope.site_id), approval.scope.site_id, Event(),
+        )
+        self._collection_enabled = all(
+            (self._collection_site.directory / f"{domain}.sqlite3").is_file()
+            for domain in ("tasks", "history")
+        )
+        self._collection_entries: list[tuple[CollectionAdmission, TrustedPersistentSyslogSegment, PersistentSyslogSeal, int]] = []
+        self._collection_tasks: list[dict[str, object]] = []
 
     def admit(self, *, site_id: int, run_id: int) -> IntegerSyslogRawAdmission:
         scope = self._approval.scope
@@ -145,6 +158,19 @@ class _PersistentSyslogRawRun:
             raw, receipt = _encode_records(
                 approval.scope, approval.settings_revision, next_segment, first_sequence, envelopes,
             )
+            admission = None
+            if self._collection_enabled:
+                admission = admit_collection_task(
+                    self._collection_site, operation="SYSLOG", session_id=None,
+                    source_id=None, generation_id=None, device_id=None, address_id=None, role=None,
+                )
+                transition_collection_task(self._collection_site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
+                transition_collection_task(self._collection_site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+                self._collection_tasks.append({
+                    "task_id": admission.task_id, "session_id": admission.session_id,
+                    "operation": admission.operation, "state": "RUNNING", "outcome": None,
+                    "fact_count": None,
+                })
             try:
                 with ExitStack() as previous:
                     forbidden = self._pin_tail(previous)
@@ -167,12 +193,16 @@ class _PersistentSyslogRawRun:
                     slot.raw_file_id, slot.receipt_file_id, seal.raw_sha256, seal.receipt_sha256,
                 ])).hexdigest()
             except BaseException:
+                if admission is not None:
+                    self._finish_collection_entry(admission, outcome="FAILED", error_code="SYSLOG_RAW_SEGMENT_FAILED")
                 self._state = "FAILED"
                 raise
             self._segments = next_segment
             self._records += len(envelopes)
             self._tail = slot, seal
             self._chain = chain
+            if admission is not None:
+                self._collection_entries.append((admission, slot, seal, len(envelopes)))
             return PersistedSyslogBatch(slot, seal, receipts)
 
     def _pin_tail(self, stack: ExitStack) -> set[str]:
@@ -206,6 +236,13 @@ class _PersistentSyslogRawRun:
                         handle, self._root.api.snapshot_length(handle, _CLOSE_LIMIT),
                     ) != payload:
                         raise ValueError("Syslog closed run marker changed after native flush")
+                for admission, slot, seal, count in self._collection_entries:
+                    self._finish_collection_entry(
+                        admission, outcome="RAW_ONLY", fact_count=count,
+                        raw_receipt_sha256=seal.receipt_sha256, raw_file_id=slot.raw_file_id,
+                        receipt_file_id=slot.receipt_file_id,
+                        raw_locator=f"syslog/run-{slot.scope.run_id}-session-{slot.scope.session_id}-stream-{slot.scope.raw_stream_id}/{slot.segment_id}.raw",
+                    )
             except BaseException:
                 self._state = "FAILED"
                 raise
@@ -216,9 +253,21 @@ class _PersistentSyslogRawRun:
             self._state = "CLOSED"
             return self._closed
 
+    def collection_tasks(self):
+        with self._lock:
+            return tuple(dict(row) for row in self._collection_tasks)
+
+    def _finish_collection_entry(self, admission, *, outcome, fact_count=None, **kwargs):
+        finish_collection_task(self._collection_site, admission, outcome=outcome, fact_count=fact_count, **kwargs)
+        states = {"OBSERVED": "COMPLETED", "RAW_ONLY": "RAW_ONLY", "FAILED": "FAILED"}
+        for row in self._collection_tasks:
+            if row["task_id"] == admission.task_id:
+                row.update(state=states[outcome], outcome=outcome, fact_count=fact_count)
+
     def _invalidate(self) -> None:
         with self._lock:
             self._state = "RELEASED"
+            self._collection_site.closed.set()
 
 
 @contextmanager

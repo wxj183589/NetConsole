@@ -40,17 +40,43 @@ def _upgrade_collection_table(db: sqlite3.Connection, name: str, ddl: str) -> bo
     ).fetchone()
     if row is None or _norm(row[0]) == _norm(ddl):
         return False
-    legacy = (
-        ddl.replace(
+    if name == "sessions":
+        candidates = ("""CREATE TABLE sessions (
+            session_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(session_id > 0),
+            task_id INTEGER NOT NULL REFERENCES tasks(task_id),
+            source_id INTEGER NOT NULL CHECK(source_id > 0),
+            generation_id INTEGER NOT NULL CHECK(generation_id > 0)
+        ) STRICT""",)
+    else:
+        candidates = []
+        for operations in (
             "('FIT_AP_OPTICAL','SWITCH_LLDP','AC_MESH_LINK','MR_MESH_LINK','HEARTBEAT')",
             "('FIT_AP_OPTICAL','SWITCH_LLDP','AC_MESH_LINK','MR_MESH_LINK')",
-        ),
-        ddl.replace(
-            "('FIT_AP_OPTICAL','SWITCH_LLDP','AC_MESH_LINK','MR_MESH_LINK','HEARTBEAT')",
             "('FIT_AP_OPTICAL','SWITCH_LLDP')",
-        ),
-    )
-    if _norm(row[0]) not in {_norm(item) for item in legacy} or db.execute(
+        ):
+            item = ddl.replace(
+                "('FIT_AP_OPTICAL','SWITCH_LLDP','AC_MESH_LINK','MR_MESH_LINK','HEARTBEAT','SYSLOG')",
+                operations,
+            )
+            for field in ("source_id", "generation_id", "device_id", "address_id"):
+                item = item.replace(
+                    f"{field} INTEGER CHECK({field} IS NULL OR {field} > 0)",
+                    f"{field} INTEGER NOT NULL CHECK({field} > 0)",
+                )
+            item = item.replace(
+                "    role TEXT CHECK(role IS NULL OR role IN ('PRIMARY','BACKUP'))",
+                "    role TEXT NOT NULL CHECK(role IN ('PRIMARY','BACKUP'))",
+            )
+            marker = "    CHECK((operation='SYSLOG' AND "
+            if marker in item:
+                item = item[:item.index(marker)].rstrip().rstrip(",") + "\n) STRICT"
+            candidates.append(item)
+        if name == "collection_admissions":
+            candidates.extend(item.replace(
+                "REFERENCES sessions(session_id)", 'REFERENCES "sessions__v1"(session_id)',
+            ) for item in tuple(candidates))
+        candidates = tuple(candidates)
+    if _norm(row[0]) not in {_norm(item) for item in candidates} or db.execute(
         "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name=?", (name,),
     ).fetchone():
         raise ValueError(f"existing table {name} differs from the V2 contract")
@@ -81,7 +107,8 @@ def _mutate(path: Path, site_id: int, domain: str, statements: tuple[tuple[str, 
         raise ValueError(f"database has live journal sidecars: {path}")
     created: list[str] = []
     with sqlite3.connect(path, isolation_level=None, timeout=0) as db:
-        db.execute("PRAGMA foreign_keys=ON")
+        rebuilds_sessions = any(name == "sessions" for name, _ddl in statements)
+        db.execute("PRAGMA foreign_keys=OFF" if rebuilds_sessions else "PRAGMA foreign_keys=ON")
         if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
             raise ValueError(f"database is not in DELETE journal mode: {path}")
         if db.execute("SELECT site_id,domain,version FROM site_meta LIMIT 2").fetchall() != [
@@ -107,7 +134,14 @@ def _mutate(path: Path, site_id: int, domain: str, statements: tuple[tuple[str, 
         except BaseException:
             if db.in_transaction:
                 db.execute("ROLLBACK")
+            if rebuilds_sessions:
+                db.execute("PRAGMA foreign_keys=ON")
             raise
+        if rebuilds_sessions:
+            db.execute("PRAGMA foreign_keys=ON")
+            violations = db.execute("PRAGMA foreign_key_check").fetchall()
+            if violations:
+                raise ValueError(f"foreign key check failed after mutation: {violations}")
         if db.execute("PRAGMA quick_check").fetchone() != ("ok",):
             raise ValueError(f"quick_check failed after mutation: {path}")
     return created
@@ -141,7 +175,8 @@ def migrate(root: Path, site_ids: tuple[int, ...], backup_root: Path) -> list[tu
         ))
         created.extend(_mutate(
             site / "tasks.sqlite3", site_id, "tasks",
-            (("collection_admissions", foundation._COLLECTION_ADMISSION_DDL),),
+            (("sessions", foundation._COLLECTION_SESSIONS_DDL),
+             ("collection_admissions", foundation._COLLECTION_ADMISSION_DDL),),
         ))
         created.extend(_mutate(
             site / "history.sqlite3", site_id, "history",

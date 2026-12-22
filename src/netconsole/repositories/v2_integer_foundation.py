@@ -75,12 +75,12 @@ _FORMAL_QUICK_PING_SCHEMA = {
 _COLLECTION_ADMISSION_DDL = """CREATE TABLE collection_admissions (
     task_id INTEGER PRIMARY KEY REFERENCES tasks(task_id),
     session_id INTEGER NOT NULL UNIQUE REFERENCES sessions(session_id),
-    operation TEXT NOT NULL CHECK(operation IN ('FIT_AP_OPTICAL','SWITCH_LLDP','AC_MESH_LINK','MR_MESH_LINK','HEARTBEAT')),
-    source_id INTEGER NOT NULL CHECK(source_id > 0),
-    generation_id INTEGER NOT NULL CHECK(generation_id > 0),
-    device_id INTEGER NOT NULL CHECK(device_id > 0),
-    address_id INTEGER NOT NULL CHECK(address_id > 0),
-    role TEXT NOT NULL CHECK(role IN ('PRIMARY','BACKUP')),
+    operation TEXT NOT NULL CHECK(operation IN ('FIT_AP_OPTICAL','SWITCH_LLDP','AC_MESH_LINK','MR_MESH_LINK','HEARTBEAT','SYSLOG')),
+    source_id INTEGER CHECK(source_id IS NULL OR source_id > 0),
+    generation_id INTEGER CHECK(generation_id IS NULL OR generation_id > 0),
+    device_id INTEGER CHECK(device_id IS NULL OR device_id > 0),
+    address_id INTEGER CHECK(address_id IS NULL OR address_id > 0),
+    role TEXT CHECK(role IS NULL OR role IN ('PRIMARY','BACKUP')),
     admitted_at_ns INTEGER NOT NULL CHECK(admitted_at_ns > 0),
     started_at_ns INTEGER CHECK(started_at_ns IS NULL OR started_at_ns > 0),
     completed_at_ns INTEGER CHECK(completed_at_ns IS NULL OR completed_at_ns > 0),
@@ -90,31 +90,42 @@ _COLLECTION_ADMISSION_DDL = """CREATE TABLE collection_admissions (
     raw_file_id TEXT CHECK(raw_file_id IS NULL OR length(raw_file_id) = 32),
     receipt_file_id TEXT CHECK(receipt_file_id IS NULL OR length(receipt_file_id) = 32),
     raw_locator TEXT CHECK(raw_locator IS NULL OR length(raw_locator) BETWEEN 1 AND 255),
-    error_code TEXT
+    error_code TEXT,
+    CHECK((operation='SYSLOG' AND source_id IS NULL AND generation_id IS NULL AND device_id IS NULL AND address_id IS NULL AND role IS NULL)
+       OR (operation<>'SYSLOG' AND source_id IS NOT NULL AND generation_id IS NOT NULL AND device_id IS NOT NULL AND address_id IS NOT NULL AND role IS NOT NULL))
 ) STRICT"""
 
 _COLLECTION_HISTORY_INDEX_DDL = """CREATE TABLE collection_history_index (
     task_id INTEGER PRIMARY KEY CHECK(task_id > 0),
     session_id INTEGER NOT NULL UNIQUE CHECK(session_id > 0),
     site_id INTEGER NOT NULL CHECK(site_id > 0),
-    operation TEXT NOT NULL CHECK(operation IN ('FIT_AP_OPTICAL','SWITCH_LLDP','AC_MESH_LINK','MR_MESH_LINK','HEARTBEAT')),
-    source_id INTEGER NOT NULL CHECK(source_id > 0),
-    generation_id INTEGER NOT NULL CHECK(generation_id > 0),
-    device_id INTEGER NOT NULL CHECK(device_id > 0),
-    address_id INTEGER NOT NULL CHECK(address_id > 0),
-    role TEXT NOT NULL CHECK(role IN ('PRIMARY','BACKUP')),
+    operation TEXT NOT NULL CHECK(operation IN ('FIT_AP_OPTICAL','SWITCH_LLDP','AC_MESH_LINK','MR_MESH_LINK','HEARTBEAT','SYSLOG')),
+    source_id INTEGER CHECK(source_id IS NULL OR source_id > 0),
+    generation_id INTEGER CHECK(generation_id IS NULL OR generation_id > 0),
+    device_id INTEGER CHECK(device_id IS NULL OR device_id > 0),
+    address_id INTEGER CHECK(address_id IS NULL OR address_id > 0),
+    role TEXT CHECK(role IS NULL OR role IN ('PRIMARY','BACKUP')),
     observed_at_ns INTEGER NOT NULL CHECK(observed_at_ns > 0),
     outcome TEXT NOT NULL CHECK(outcome IN ('OBSERVED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED')),
     fact_count INTEGER CHECK(fact_count IS NULL OR fact_count >= 0),
     raw_receipt_sha256 TEXT CHECK(raw_receipt_sha256 IS NULL OR length(raw_receipt_sha256) = 64),
     raw_file_id TEXT CHECK(raw_file_id IS NULL OR length(raw_file_id) = 32),
     receipt_file_id TEXT CHECK(receipt_file_id IS NULL OR length(receipt_file_id) = 32),
-    raw_locator TEXT CHECK(raw_locator IS NULL OR length(raw_locator) BETWEEN 1 AND 255)
+    raw_locator TEXT CHECK(raw_locator IS NULL OR length(raw_locator) BETWEEN 1 AND 255),
+    CHECK((operation='SYSLOG' AND source_id IS NULL AND generation_id IS NULL AND device_id IS NULL AND address_id IS NULL AND role IS NULL)
+       OR (operation<>'SYSLOG' AND source_id IS NOT NULL AND generation_id IS NOT NULL AND device_id IS NOT NULL AND address_id IS NOT NULL AND role IS NOT NULL))
 ) STRICT"""
 _COLLECTION_HISTORY_LOOKUP_DDL = (
     "CREATE INDEX collection_history_target_time ON collection_history_index("
     "operation,device_id,address_id,observed_at_ns,task_id)"
 )
+_COLLECTION_SESSIONS_DDL = """CREATE TABLE sessions (
+    session_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(session_id > 0),
+    task_id INTEGER NOT NULL REFERENCES tasks(task_id),
+    source_id INTEGER CHECK(source_id IS NULL OR source_id > 0),
+    generation_id INTEGER CHECK(generation_id IS NULL OR generation_id > 0),
+    CHECK((source_id IS NULL AND generation_id IS NULL) OR (source_id IS NOT NULL AND generation_id IS NOT NULL))
+) STRICT"""
 
 
 def _verify_exact_table(connection: sqlite3.Connection, table: str, ddl: str, label: str) -> None:
@@ -427,12 +438,7 @@ _STORES = {
             parent_task_id INTEGER REFERENCES tasks(task_id),
             state TEXT NOT NULL
         ) STRICT;
-        CREATE TABLE sessions (
-            session_id INTEGER PRIMARY KEY AUTOINCREMENT CHECK(session_id > 0),
-            task_id INTEGER NOT NULL REFERENCES tasks(task_id),
-            source_id INTEGER NOT NULL CHECK(source_id > 0),
-            generation_id INTEGER NOT NULL CHECK(generation_id > 0)
-        ) STRICT;
+        """ + _COLLECTION_SESSIONS_DDL + ";" + """
         """ + _COLLECTION_ADMISSION_DDL + """
     """,
     "history": """

@@ -85,6 +85,7 @@ class _NativeRunHandoff:
         self.used = False
         self.stop_failed = False
         self.release_uncertain = False
+        self._collection_tasks: tuple[dict[str, object], ...] = ()
 
     def begin(self):
         if self.used:
@@ -115,6 +116,7 @@ class _NativeRunHandoff:
         try:
             if clean:
                 witness = self.writer.close()
+                self._collection_tasks = self.writer.collection_tasks()
                 if self.approval.retain_close is not None:
                     self.approval.retain_close(witness, self.approval.static_file_id, self.approval.history_file_id)
                 self.closed = witness
@@ -142,6 +144,11 @@ class _NativeRunHandoff:
         )
         project = publish_closed_syslog_history if publish else read_closed_syslog_history
         return project(approval)
+
+    def collection_tasks(self):
+        if self.writer is not None:
+            return self.writer.collection_tasks()
+        return self._collection_tasks
 
 
 @dataclass(frozen=True, slots=True)
@@ -303,6 +310,12 @@ class IntegerSyslogDesktopRuntime:
             if self._native is not None:
                 raise RuntimeError("native History requires independently retained segment evidence")
             return tuple(dict(item) for item in self._approval.durable.read_facts())
+
+    def collection_tasks(self) -> tuple[dict[str, object], ...]:
+        with self._lock:
+            if self._native is None:
+                return ()
+            return tuple(dict(item) for item in self._native.collection_tasks())
 
     def closed_raw_witness(self) -> ClosedSyslogRawRun | None:
         """Exact successful stop witness for the host to retain, separate from renderer status."""
