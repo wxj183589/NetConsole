@@ -63,6 +63,14 @@ class PersistedSyslogBatch:
 
 
 @dataclass(frozen=True, slots=True)
+class RetainedSyslogSegment:
+    """Scope and seal recovered from a separately protected Host proof."""
+
+    slot: TrustedPersistentSyslogSegment
+    seal: PersistentSyslogSeal
+
+
+@dataclass(frozen=True, slots=True)
 class ClosedSyslogRawRun:
     """Acknowledged prefix witness; a future cold reader must verify the chain."""
 

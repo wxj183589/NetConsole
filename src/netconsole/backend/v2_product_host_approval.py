@@ -3,7 +3,7 @@
 from collections.abc import Callable
 
 from netconsole.application.rail_transit.v2_integer_syslog_desktop import (
-    IntegerSyslogDesktopRuntime, TrustedIntegerSyslogDesktopApproval,
+    IntegerSyslogDesktopRuntime, NativeSyslogDesktopHandoff, TrustedIntegerSyslogDesktopApproval,
 )
 from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingDesktopApplication
 from netconsole.backend.v2_persistent_quick_ping_history import (
@@ -13,6 +13,9 @@ from netconsole.backend.v2_product_quick_ping_approval import (
     _hold_product_quick_ping_history_approval, read_product_prior_quick_ping_history, read_product_quick_ping_approval,
 )
 from netconsole.backend.v2_product_quick_ping_completion import persist_product_quick_ping_completion
+from netconsole.backend.v2_product_syslog_evidence import (
+    ProtectedSyslogSegmentEvidence, verify_native_syslog_enrollment,
+)
 from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatalogEnrollment
 from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt, ApprovedCatalogSelection, _hex
 from netconsole.storage.v2_host_operator_approval import CatalogHostApproval, _read_product_syslog_revision
@@ -57,6 +60,16 @@ class ProductSyslogApprovalProvider:
                 or approval.site_id != receipt.site_id or approval.saved_revision != revision
             ):
                 raise PermissionError("product Syslog builder returned an unbound owner")
+            if type(approval.durable) is NativeSyslogDesktopHandoff:
+                handoff = approval.durable
+                verify_native_syslog_enrollment(handoff.raw, receipt)
+                retainer = getattr(handoff.retain, "__self__", None)
+                if (
+                    type(retainer) is not ProtectedSyslogSegmentEvidence
+                    or handoff.retain != retainer.retain or handoff.retain_close != retainer.retain_close
+                ):
+                    raise PermissionError("product native Syslog requires protected independent segment evidence")
+                retainer.verify_binding(handoff.raw, launch_id)
             return IntegerSyslogDesktopRuntime(approval)
 
         return CatalogHostApproval(syslog_application_factory=application_factory)

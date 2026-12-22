@@ -13,7 +13,8 @@ from netconsole.application.rail_transit.v2_persistent_syslog_history import (
     PublishedSyslogFact, TrustedPersistentSyslogHistory, publish_closed_syslog_history, read_closed_syslog_history,
 )
 from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import (
-    ClosedSyslogRawRun, PersistedSyslogBatch, TrustedPersistentSyslogRawRun, open_persistent_syslog_raw_run,
+    ClosedSyslogRawRun, PersistedSyslogBatch, RetainedSyslogSegment, TrustedPersistentSyslogRawRun,
+    open_persistent_syslog_raw_run,
 )
 
 from netconsole.core.runtime_environment import runtime_mode
@@ -55,10 +56,13 @@ class NativeSyslogDesktopHandoff:
     static_file_id: str
     history_file_id: str
     retain: Callable[[PersistedSyslogBatch], None]
+    retain_close: Callable[[ClosedSyslogRawRun, str, str], None] | None = None
 
     def __post_init__(self) -> None:
         if type(self.raw) is not TrustedPersistentSyslogRawRun or not callable(self.retain):
             raise ValueError("independent Syslog run and seal receiver required")
+        if self.retain_close is not None and not callable(self.retain_close):
+            raise TypeError("invalid Syslog closed proof receiver")
         ids = (self.static_file_id, self.history_file_id)
         if (
             any(type(x) is not str or len(x) != 32 or any(c not in "0123456789abcdef" for c in x)
@@ -102,7 +106,10 @@ class _NativeRunHandoff:
             return
         try:
             if clean:
-                self.closed = self.writer.close()
+                witness = self.writer.close()
+                if self.approval.retain_close is not None:
+                    self.approval.retain_close(witness, self.approval.static_file_id, self.approval.history_file_id)
+                self.closed = witness
             else:
                 self.stop_failed = True
         except BaseException:
@@ -112,10 +119,10 @@ class _NativeRunHandoff:
             self.writer = None
             self.resources.close()
 
-    def history(self, batch: PersistedSyslogBatch, *, publish: bool):
+    def history(self, batch: PersistedSyslogBatch | RetainedSyslogSegment, *, publish: bool):
         raw = self.approval.raw
         if (
-            self.closed is None or type(batch) is not PersistedSyslogBatch
+            self.closed is None or type(batch) not in {PersistedSyslogBatch, RetainedSyslogSegment}
             or (batch.slot.scope, batch.slot.reservation, batch.slot.settings_revision, batch.slot.raw_layer_id)
             != (raw.scope, raw.reservation, raw.settings_revision, raw.raw_layer_id)
         ):
@@ -265,7 +272,7 @@ class IntegerSyslogDesktopRuntime:
             return self._native.closed if self._native is not None else None
 
     def closed_history_segment(
-        self, batch: PersistedSyslogBatch, *, publish: bool = False,
+        self, batch: PersistedSyslogBatch | RetainedSyslogSegment, *, publish: bool = False,
     ) -> tuple[PublishedSyslogFact, ...]:
         """Host-only bounded projection/readback for one independently retained segment."""
         with self._lock:

@@ -223,3 +223,41 @@ def test_child_forwards_only_verified_fixed_primary_product_grant(
         assert len(owned) == 1
         assert ("syslog_application_factory" in owned[0]) == (surface == "product" and mode == "fixed" and available)
         assert ("open" in f.native.calls) == (surface == "product" and mode == "fixed")
+
+
+def test_native_product_owner_requires_full_enrollment_and_bound_proof_receiver(approval_fixture, monkeypatch):
+    from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import ApprovedV2CollectorReservation
+    from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import TrustedPersistentSyslogRawRun
+    from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
+    from netconsole.services.ground_unattended.integer_syslog_ingress import IntegerSyslogRawAdmission
+
+    f = approval_fixture
+    r = f.receipt
+    enrolled = TrustedV2CatalogEnrollment(
+        r.root, r.site_id, r.ready_marker_sha256, r.root_volume_id, r.root_file_id, r.static_snapshot_sha256,
+    )
+    raw = TrustedPersistentSyslogRawRun(
+        ApprovedV2CollectorReservation(enrolled, "1" * 32),
+        IntegerSyslogRawAdmission(_SITE, 12, 13, 14), _REVISION, "2" * 32,
+    )
+    from netconsole.backend import v2_product_syslog_evidence as evidence
+
+    monkeypatch.setattr(evidence, "_protected_profile", storage._protected_profile)
+    proof = provider.ProtectedSyslogSegmentEvidence(raw, f.selection.location, _LAUNCH)
+    candidate = TrustedIntegerSyslogDesktopApproval(
+        _SITE, 12, _CONFIG, _REVISION, proof.make_handoff(r, static_file_id="3" * 32, history_file_id="4" * 32),
+    )
+    monkeypatch.setattr(provider, "IntegerSyslogDesktopRuntime", lambda approval: approval)
+    factory = provider.ProductSyslogApprovalProvider(lambda *_: candidate).bind(f.selection, r, _LAUNCH)
+    assert factory.syslog_application_factory() is candidate
+    with pytest.raises(PermissionError, match="Catalog receipt"):
+        proof.make_handoff(replace(r, static_snapshot_sha256="0" * 64),
+                           static_file_id="3" * 32, history_file_id="4" * 32)
+
+    wrong_launch = provider.ProductSyslogApprovalProvider(lambda *_: candidate).bind(f.selection, r, "0" * 32)
+    with pytest.raises(PermissionError, match="different launch"):
+        wrong_launch.syslog_application_factory()
+
+    candidate = replace(candidate, durable=replace(candidate.durable, retain=lambda _: None))
+    with pytest.raises(PermissionError, match="protected independent"):
+        factory.syslog_application_factory()
