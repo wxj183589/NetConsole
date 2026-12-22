@@ -70,6 +70,49 @@ onMounted(async () => {
 })
 onBeforeUnmount(() => { mounted = false })
 const currentRow = computed(() => rows.value.find(row => String(row.device_id) === selected.value))
+const detailTrail = ref<string[]>([])
+function openDetail(row: InventoryDevice) {
+  detailTrail.value = []
+  void showDetail(row)
+}
+function closeInventoryDetail() {
+  detailTrail.value = []
+  closeDetail()
+}
+function currentDetailScope(): boolean {
+  try {
+    const record = detail.value
+    const runtime = getRuntimeConfig()
+    return Boolean(record && !detailLoading.value && runtime.hostType === 'electron'
+      && runtime.integerPersistentReadOnly?.siteId === props.expectedSiteId
+      && runtime.integerPersistentReadOnly?.launchId === props.expectedLaunchId
+      && identity(record.site_id) === props.expectedSiteId && record.launch_id === props.expectedLaunchId
+      && identity(record.device.device_id) === selected.value)
+  } catch { return false }
+}
+function openRelatedDevice(id: string, role: 'controller' | 'fit_ap') {
+  if (!currentDetailScope() || !detail.value || detailTrail.value.length >= 20 || id === selected.value) return
+  const record = detail.value
+  try {
+    const linked = role === 'controller'
+      ? record.device.kind === 'fit_ap' && record.controller_id !== null && identity(record.controller_id) === id
+      : record.device.kind === 'ac' && record.fit_aps.items.some(item => identity(item.device_id) === id)
+    if (!linked) return
+    detailTrail.value = [...detailTrail.value, selected.value]
+    void showDetail({ device_id: id })
+  } catch { /* Invalid relationship evidence cannot navigate. */ }
+}
+function returnToPreviousDevice() {
+  const id = detailTrail.value.at(-1)
+  if (!id || detailLoading.value) return
+  const runtime = getRuntimeConfig()
+  if (runtime.hostType !== 'electron' || runtime.integerPersistentReadOnly?.siteId !== props.expectedSiteId
+    || runtime.integerPersistentReadOnly?.launchId !== props.expectedLaunchId) return
+  detailTrail.value = detailTrail.value.slice(0, -1)
+  void showDetail({ device_id: id })
+}
+watch(() => [props.expectedSiteId, props.expectedLaunchId], () => { detailTrail.value = [] }, { flush: 'sync' })
+watch(selected, value => { if (!value) detailTrail.value = [] })
 const detailOrganization = computed(() => {
   try {
     const record = detail.value
@@ -99,7 +142,7 @@ function openOrganization() {
 }
 function refresh() { void loadOrganizations(); void load(true); void refreshCapability() }
 function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
-  if (currentRow.value && !detailLoading.value) void showDetail(currentRow.value, part)
+  if (currentDetailScope() && detail.value) void showDetail(detail.value.device, part)
 }
 </script>
 
@@ -161,14 +204,14 @@ function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
             <el-skeleton v-if="loading && !loaded" :rows="6" />
             <el-empty v-else-if="!rows.length" :description="error ? '设备资料暂不可用' : '没有符合条件的设备'" />
             <NcDataTable v-else :stripe="false" compact table-id="device-inventory-v2" route-key="/devices"
-              :data="rows" :columns="columns" row-key="device_id" height="100%" @selection-change="selection = $event" @row-dblclick="showDetail($event)">
+              :data="rows" :columns="columns" row-key="device_id" height="100%" @selection-change="selection = $event" @row-dblclick="openDetail($event)">
               <template #cell-retired="{ row }"><span class="device-status-pill" :data-tone="row.retired ? 'warning' : 'info'">{{ row.retired ? '已退役' : '在库' }}</span></template>
               <template #cell-actions="{ row }">
                 <div class="device-row-actions">
-                  <el-button link type="primary" :icon="View" @click="showDetail(row)">详情</el-button>
+                  <el-button link type="primary" :icon="View" @click="openDetail(row)">详情</el-button>
                   <el-button link :disabled="!capability.update || row.retired || busy" @click="openEdit(row)">编辑</el-button>
                   <el-dropdown trigger="click"><el-button link :icon="MoreFilled">更多</el-button>
-                    <template #dropdown><el-dropdown-menu><el-dropdown-item @click="showDetail(row)">设备资料</el-dropdown-item>
+                    <template #dropdown><el-dropdown-menu><el-dropdown-item @click="openDetail(row)">设备资料</el-dropdown-item>
                       <el-dropdown-item :disabled="!capability.retire || row.retired || busy" @click="retire(row)">退役设备</el-dropdown-item>
                     </el-dropdown-menu></template>
                   </el-dropdown>
@@ -184,10 +227,11 @@ function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
           </div>
         </div>
       </div>
-      <div v-if="selected" class="device-detail-drawer" @keydown.esc.stop="closeDetail">
+      <div v-if="selected" class="device-detail-drawer" @keydown.esc.stop="closeInventoryDetail">
         <ContextPanel :preferred-width="contextWidth" id="device-context-pane" mode="open" kind="device" title="设备详情"
-          @update:mode="mode => { if (mode === 'closed') closeDetail() }">
+          @update:mode="mode => { if (mode === 'closed') closeInventoryDetail() }">
           <div class="device-context-body">
+            <el-button v-if="detailTrail.length" link :disabled="detailLoading" @click="returnToPreviousDevice">返回上一级设备</el-button>
             <el-skeleton v-if="detailLoading && !detail" :rows="4" />
             <el-alert v-if="detailError" :title="detailError" type="error" :closable="false" />
             <template v-if="detail">
@@ -196,7 +240,11 @@ function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
                 <dt>组织</dt><dd>{{ detail.device.org_id === null ? '未分组' : names.get(String(detail.device.org_id)) ?? '组织待核实' }}
                   <el-button v-if="detailOrganization" link type="primary" @click="openOrganization">查看所属组织</el-button><p v-if="organizationNavigationError" role="status">{{ organizationNavigationError }}</p></dd>
                 <dt>类型</dt><dd>{{ labels[detail.device.kind] ?? '未分类' }}</dd>
-                <template v-if="detail.device.kind === 'fit_ap'"><dt>关联 AC</dt><dd>{{ detail.controller_name ?? '未关联' }}</dd></template>
+                <template v-if="detail.device.kind === 'fit_ap'"><dt>关联 AC</dt><dd>
+                  <el-button v-if="detail.controller_id !== null" link type="primary" :disabled="detailLoading || detailTrail.length >= 20"
+                    @click="openRelatedDevice(String(detail.controller_id), 'controller')">{{ detail.controller_name || '查看已关联 AC' }}</el-button>
+                  <span v-else>未关联</span>
+                </dd></template>
               </dl></section>
               <section class="device-detail-section"><h3>管理地址</h3><dl>
                 <template v-for="address in detail.addresses.items" :key="String(address.address_id)">
@@ -212,7 +260,9 @@ function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
               </section>
               <section v-if="detail.device.kind === 'ac'" class="device-detail-section"><h3>关联 FIT-AP</h3>
                 <p v-if="!detail.fit_aps.items.length">暂无关联 FIT-AP</p>
-                <ul class="inventory-related-list"><li v-for="ap in detail.fit_aps.items" :key="String(ap.device_id)">{{ ap.name }}<span v-if="ap.retired"> · 已退役</span></li></ul>
+                <ul class="inventory-related-list"><li v-for="ap in detail.fit_aps.items" :key="String(ap.device_id)">
+                  <el-button link type="primary" :disabled="detailLoading || detailTrail.length >= 20" @click="openRelatedDevice(String(ap.device_id), 'fit_ap')">{{ ap.name }}</el-button><span v-if="ap.retired"> · 已退役</span>
+                </li></ul>
                 <el-button v-if="detail.fit_aps.has_more" link :disabled="detailLoading" @click="moreDetail('fit_aps')">加载更多 FIT-AP</el-button>
               </section>
               <DeviceInventoryFacts v-if="detail.device.kind === 'switch' || detail.device.kind === 'fit_ap'"

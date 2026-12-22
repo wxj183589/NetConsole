@@ -115,7 +115,7 @@ export function useDeviceInventory(scope: InventoryScope) {
     }
   }
 
-  async function showDetail(row: InventoryDevice, part?: 'addresses' | 'ports' | 'fit_aps') {
+  async function showDetail(row: Pick<InventoryDevice, 'device_id'>, part?: 'addresses' | 'ports' | 'fit_aps') {
     const id = identity(row.device_id)
     if (part && selected.value !== id) return
     if (!part) closeDetail()

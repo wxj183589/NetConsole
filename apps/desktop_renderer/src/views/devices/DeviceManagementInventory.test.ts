@@ -171,7 +171,7 @@ describe('mature persistent inventory', () => {
       items: [{ interface: 'GE1', ac_id: 1, source_id: 2, generation_id: 3, observed_at_ns: '1797916500000000000',
         rx_dbm: null, tx_dbm: 0 }] })
     const fixture = await m.detail('8', highId, {})
-    m.detail.mockClear().mockResolvedValue({ ...fixture, device: { ...device, kind: 'fit_ap' }, controller_name: 'Verified AC' })
+    m.detail.mockClear().mockResolvedValue({ ...fixture, device: { ...device, kind: 'fit_ap' }, controller_id: 7, controller_name: 'Verified AC' })
     m.list.mockResolvedValue(page([{ ...device, kind: 'fit_ap' }], null))
     const wrapper = open(); await flushPromises()
     await clickText(wrapper, '详情'); await flushPromises()
@@ -184,6 +184,46 @@ describe('mature persistent inventory', () => {
     expect(facts.text()).toContain('接收 (dBm)未记录')
     expect(facts.text()).toContain('发送 (dBm)0')
     expect(facts.text()).not.toContain(highId)
+    wrapper.unmount()
+  })
+
+  it('opens exact linked FIT-AP and AC details outside the current inventory page, then returns without guessing identities', async () => {
+    const ac = { ...device, name: 'Controller', kind: 'ac' }
+    const apId = '9007199254740995'
+    const ap = { device_id: apId, name: 'Retired AP', kind: 'fit_ap', org_id: 2, retired: true }
+    const fixture = await m.detail('8', highId, {})
+    m.detail.mockClear().mockImplementation(async (_site: string, id: string, options: { afterPortId?: number }) => {
+      if (id === highId) return { ...fixture, device: ac, controller_id: null, controller_name: null,
+        fit_aps: { items: [ap], has_more: false, next_cursor: null } }
+      if (id === apId) return { ...fixture, device: ap, controller_id: highId, controller_name: ac.name,
+        ports: options.afterPortId
+          ? { items: [{ port_id: 7, name: 'AP uplink 2' }], has_more: false, next_cursor: null }
+          : { items: [{ port_id: 6, name: 'AP uplink 1' }], has_more: true, next_cursor: 6 } }
+      throw new Error('unknown device')
+    })
+    m.list.mockResolvedValue(page([ac], null))
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '详情'); await flushPromises()
+    await clickText(wrapper, 'Retired AP'); await flushPromises()
+    expect(m.detail.mock.lastCall?.[1]).toBe(apId)
+    expect(wrapper.text()).toContain('AP uplink 1')
+    expect(wrapper.text()).toContain('已退役')
+    // Linked detail is not a row of the current page, so detail pagination must
+    // use the actual verified returned device identity rather than list index.
+    await clickText(wrapper, '加载更多端口'); await flushPromises()
+    expect(m.detail.mock.lastCall?.[1]).toBe(apId)
+    expect(m.detail.mock.lastCall?.[2].afterPortId).toBe(6)
+    expect(wrapper.text()).toContain('AP uplink 2')
+    await clickText(wrapper, 'Controller'); await flushPromises()
+    expect(m.detail.mock.lastCall?.[1]).toBe(highId)
+    await clickText(wrapper, '返回上一级设备'); await flushPromises()
+    expect(m.detail.mock.lastCall?.[1]).toBe(apId)
+    m.runtime.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: { siteId: '9', launchId: 'b'.repeat(32) } })
+    const count = m.detail.mock.calls.length
+    await clickText(wrapper, 'Controller'); await flushPromises()
+    await clickText(wrapper, '返回上一级设备'); await flushPromises()
+    expect(m.detail.mock.calls).toHaveLength(count)
+    expect(wrapper.text()).not.toContain(apId)
     wrapper.unmount()
   })
 
