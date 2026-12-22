@@ -10,8 +10,8 @@ V2 回执保存分页器提供的解码文本 `raw_output`，在输出清洗后�
 
 ## 当前 V2 caller 契约
 
-`register_integer_switch_lldp_read_application` 是这条切片的只读
-application caller。它只接受独立批准的整数请求、已发布 `run_id`、端口
+`read_integer_switch_lldp_readback` 是这条切片的一次性只读 backend caller；
+它复用 `register_integer_switch_lldp_read_application`，只接受独立批准的整数请求、已发布 `run_id`、端口
 身份和已封闭 `GenerationSeal`；注册时及每次读取都重新校验当前 source /
 generation / device / address 绑定，调用现有分页服务，并通过已封闭 Raw
 回执返回 `raw_sha256`、`raw_byte_count` 以及 Dynamic 的最新尝试、当前事实
@@ -22,3 +22,6 @@ generation / device / address 绑定，调用现有分页服务，并通过已�
 接入 Electron 正式产品入口或 `D:\NetConsoleData-dev-v2` 的生产采集路由。
 正式 root 的 Dynamic 写入 lease、真实设备传输和 Electron 菜单接线留在后续
 切片，不能由本切片的测试通过替代。
+
+调用者在当前发布代次发生冲突、Raw seal 缺失或证据不完整时拒绝请求，
+不会按站点名称、地址文本或模糊设备身份继续读取。

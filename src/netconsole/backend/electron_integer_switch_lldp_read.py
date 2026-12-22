@@ -152,3 +152,12 @@ def register_integer_switch_lldp_read_application(
     # Stale, substituted or still-open proof isn't an admitted capability.
     reader.read(limit=1)
     return reader
+
+
+def read_integer_switch_lldp_readback(
+    site: IntegerSite, *, launch_id: str, pin: IntegerSwitchLldpReadPin,
+    limit: int = 50, cursor: SwitchLldpPortCursor | None = None,
+) -> IntegerSwitchLldpReadResult:
+    """Serve one approved read-only LLDP Raw/Facts readback request."""
+    reader = register_integer_switch_lldp_read_application(site, launch_id=launch_id, pin=pin)
+    return reader.read(limit=limit, cursor=cursor)

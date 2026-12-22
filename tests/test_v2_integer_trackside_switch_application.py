@@ -507,6 +507,7 @@ def test_registered_headless_switch_reader_admits_only_closed_current_reference(
     from netconsole.backend.electron_integer_switch_lldp_read import (
         IntegerSwitchLldpReadApplication,
         IntegerSwitchLldpReadPin,
+        read_integer_switch_lldp_readback,
         register_integer_switch_lldp_read_application,
     )
 
@@ -535,7 +536,7 @@ def test_registered_headless_switch_reader_admits_only_closed_current_reference(
     reader = register()
     assert isinstance(reader, IntegerSwitchLldpReadApplication)
     scope_snapshot = {file.name: file.stat().st_mtime_ns for file in sink.stream_root.iterdir()}
-    read = reader.read()
+    read = read_integer_switch_lldp_readback(site, launch_id=launch, pin=pin)
     assert read.page.current_run_id == run.run_id and read.page.neighbors[0]["local_port_id"] == port
     assert read.raw_sha256 == sha256(_LIST.encode()).hexdigest() and read.raw_byte_count == len(_LIST.encode())
     assert not register(replace(pin, port_id=other_port)).read().page.neighbors
@@ -552,6 +553,7 @@ def test_registered_headless_switch_reader_admits_only_closed_current_reference(
 def test_registered_headless_switch_reader_rejects_unpinned_raw_and_new_publication(managed_switch, monkeypatch):
     from netconsole.backend.electron_integer_switch_lldp_read import (
         IntegerSwitchLldpReadPin,
+        read_integer_switch_lldp_readback,
         register_integer_switch_lldp_read_application,
     )
 
@@ -582,7 +584,29 @@ def test_registered_headless_switch_reader_rejects_unpinned_raw_and_new_publicat
     next_run = collect(_EMPTY)
     assert next_run.current_published
     with pytest.raises(PermissionError, match="does not match the current publication"):
-        reader.read()
+        read_integer_switch_lldp_readback(site, launch_id=pin.launch_id, pin=pin)
+
+
+@pytest.mark.skipif(os.name != "posix", reason="no no-create Windows B2 sealed receipt reader")
+def test_switch_readback_caller_rejects_missing_closed_evidence(managed_switch, monkeypatch):
+    from netconsole.backend.electron_integer_switch_lldp_read import (
+        IntegerSwitchLldpReadPin,
+        read_integer_switch_lldp_readback,
+    )
+
+    monkeypatch.setenv("NETCONSOLE_STORAGE_MODE", "isolated_test")
+    monkeypatch.setenv("NETCONSOLE_COLLECTION_MODE", "disabled")
+    site, request, capture_root = managed_switch
+    port = site.register_port(request.device_id, "GE1/0/1")
+    run = IntegerTracksideSwitchOwner(site, request, capture_root, lambda *_: _LIST).collect()
+    sink = FileReceiptSink(capture_root, run.stream, create=False)
+    seal = sink.seal(first_sequence=1, confirmed_count=1)
+    pin = IntegerSwitchLldpReadPin("9" * 32, request, port, run.run_id, capture_root, seal)
+    (sink.stream_root / "generation.seal").unlink()
+
+    with pytest.raises((OSError, ValueError)):
+        read_integer_switch_lldp_readback(site, launch_id=pin.launch_id, pin=pin)
+    assert not (sink.stream_root / "generation.seal").exists()
 
 
 @pytest.mark.skipif(os.name != "nt", reason="Windows native closed-writer test")
