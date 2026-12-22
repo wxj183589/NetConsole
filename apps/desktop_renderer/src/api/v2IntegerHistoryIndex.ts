@@ -108,3 +108,52 @@ export async function getIntegerHistoryIndex(selection: HistorySelection, option
   }
   return page
 }
+
+export interface CopyHeartbeatFact {
+  received_at: string
+  probe_sequence: IntegerWireId
+  outcome: 'REPLY' | 'NO_REPLY'
+  rtt_ms: number | null
+  timeout_ms: number
+  observed_target: string
+}
+interface CopyHeartbeatFactResponse {
+  model: 'netconsole-v2-integer'
+  schema_version: 1
+  site_id: IntegerWireId
+  launch_id: string
+  run_id: IntegerWireId
+  sequence: IntegerWireId
+  source_id: IntegerWireId
+  generation_id: IntegerWireId
+  device_id: IntegerWireId
+  address_id: IntegerWireId
+  role: HistoryRole
+  received_utc: string
+  evidence: 'MANIFEST_BOUND_COMMITTED_FACTS'
+  fact: CopyHeartbeatFact
+}
+
+/** This reader is only for a separately opened immutable, verified stopped-copy scope. */
+export async function getCopyHeartbeatFact(selection: HistorySelection, row: HistoryIndexItem, signal?: AbortSignal): Promise<CopyHeartbeatFact> {
+  const ids = { run_id: integerQuickPingIdText(row.run_id), sequence: integerQuickPingIdText(row.sequence),
+    source_id: integerQuickPingIdText(row.source_id), generation_id: integerQuickPingIdText(row.generation_id),
+    device_id: integerQuickPingIdText(row.device_id), address_id: integerQuickPingIdText(row.address_id) }
+  if (selection.kind !== 'HEARTBEAT' || !validIntegerId(selection.siteId) || !launchPattern.test(selection.launchId) || Object.values(ids).some(id => id === null)
+    || ids.device_id !== selection.deviceId || ids.address_id !== selection.addressId || row.role !== selection.role || row.capture_launch_id !== null
+    || row.session_id !== null || row.task_id !== null || !canonicalUtc(row.received_utc) || row.received_utc < selection.from || row.received_utc >= selection.before) throw new Error('副本 Heartbeat 历史范围无效')
+  const params = new URLSearchParams({ site_id: selection.siteId, requested_launch_id: selection.launchId,
+    ...(ids as Record<string, string>), role: row.role, received_utc: row.received_utc })
+  const result = await apiRequest<CopyHeartbeatFactResponse>(`/api/v2/integer/history-index/heartbeat-fact?${params}`, { signal, coalesce: false })
+  const fact = result?.fact
+  if (!result || result.model !== 'netconsole-v2-integer' || result.schema_version !== 1 || result.evidence !== 'MANIFEST_BOUND_COMMITTED_FACTS'
+    || integerQuickPingIdText(result.site_id) !== selection.siteId || result.launch_id !== selection.launchId
+    || Object.entries(ids).some(([key, value]) => integerQuickPingIdText(result[key as keyof typeof ids]) !== value)
+    || result.role !== row.role || result.received_utc !== row.received_utc || !fact || typeof fact.received_at !== 'string'
+    || !/(?:Z|[+-]\d{2}:\d{2})$/.test(fact.received_at) || fact.received_at.endsWith('-00:00') || !Number.isFinite(Date.parse(fact.received_at))
+    || new Date(fact.received_at).toISOString() !== row.received_utc || (fact.probe_sequence !== 0 && !integerQuickPingIdText(fact.probe_sequence))
+    || !Number.isInteger(fact.timeout_ms) || fact.timeout_ms < 1 || fact.timeout_ms > 60_000
+    || typeof fact.observed_target !== 'string' || !fact.observed_target.length || fact.observed_target.length > 64 || /\s|[\x00-\x1f]/.test(fact.observed_target)
+    || (fact.outcome === 'REPLY' ? typeof fact.rtt_ms !== 'number' || !Number.isFinite(fact.rtt_ms) || fact.rtt_ms < 0 || fact.rtt_ms > 60_000 : fact.outcome !== 'NO_REPLY' || fact.rtt_ms !== null)) throw new Error('副本 Heartbeat 事实身份或证据无效')
+  return fact
+}

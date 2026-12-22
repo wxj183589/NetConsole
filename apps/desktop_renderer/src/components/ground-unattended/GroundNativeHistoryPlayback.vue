@@ -8,7 +8,7 @@ import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getIntegerCatalogDevice, getIntegerRuntimeReady, listIntegerCatalogDevices, getIntegerQuickPingHistory,
   integerQuickPingIdText, quickPingHistoryTarget, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerQuickPingFact, type IntegerWireId } from '../../api/v2IntegerCatalog'
-import { getIntegerHistoryIndex, historyItemCursor, type HistoryCursor, type HistoryIndexItem, type HistoryIndexPage, type HistoryKind, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
+import { getIntegerHistoryIndex, getCopyHeartbeatFact, historyItemCursor, type CopyHeartbeatFact, type HistoryCursor, type HistoryIndexItem, type HistoryIndexPage, type HistoryKind, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
 
 type Scope = { siteId: string; launchId: string }
 const scope = ref<Scope>()
@@ -31,6 +31,8 @@ const factError = ref('')
 const facts = ref<IntegerQuickPingFact[]>([])
 const historicalAddress = ref<string | null>(null)
 const factEvidence = ref<'independent' | 'copy'>('independent')
+const stoppedCopy = ref(false)
+const heartbeatFact = ref<CopyHeartbeatFact>()
 let catalogRequest: AbortController | undefined
 let historyRequest: AbortController | undefined
 let factRequest: AbortController | undefined
@@ -40,7 +42,7 @@ const selectedAddress = computed(() => addresses.value.find(item => String(item.
 const selectedDevice = computed(() => devices.value.find(item => String(item.device_id) === deviceId.value))
 const siteName = computed(() => activeSiteContext.value?.displayName || '当前局点')
 const addressLabel = (role: string) => role === 'PRIMARY' ? '主管理地址' : '备用管理地址'
-const format = (value: string) => formatBusinessDateTime(value)
+const format = (value: string) => `${formatBusinessDateTime(value)}.${String(new Date(value).getUTCMilliseconds()).padStart(3, '0')}`
 const selection = computed<HistorySelection | undefined>(() => {
   const current = scope.value, address = selectedAddress.value, [start, end] = range.value || []
   if (!current || !deviceId.value || !address || (address.role !== 'PRIMARY' && address.role !== 'BACKUP')
@@ -60,7 +62,7 @@ function current(expected: Scope, controller: AbortController) {
   return visible && !controller.signal.aborted && !!binding && binding.siteId === expected.siteId && binding.launchId === expected.launchId
 }
 function clearFacts() {
-  factRequest?.abort(); factRequest = undefined; facts.value = []; historicalAddress.value = null; factEvidence.value = 'independent'
+  factRequest?.abort(); factRequest = undefined; facts.value = []; heartbeatFact.value = undefined; historicalAddress.value = null; factEvidence.value = 'independent'
   factError.value = ''; factLoading.value = false
 }
 function clearHistory() {
@@ -68,7 +70,7 @@ function clearHistory() {
   cursors.value = [undefined]; pageNumber.value = 0; loading.value = false; error.value = ''; clearFacts()
 }
 function reset() {
-  catalogRequest?.abort(); catalogRequest = undefined; scope.value = undefined; devices.value = []; deviceNext.value = null
+  catalogRequest?.abort(); catalogRequest = undefined; scope.value = undefined; stoppedCopy.value = false; devices.value = []; deviceNext.value = null
   deviceId.value = ''; addressId.value = ''; addresses.value = []; catalogLoading.value = false; clearHistory()
 }
 function scopeMatches(value: { site_id: IntegerWireId; launch_id: string }, expected: Scope) {
@@ -98,7 +100,8 @@ async function refresh() {
     const ready = await getIntegerRuntimeReady(controller.signal)
     if (catalogRequest !== controller || !current(binding, controller)) return
     if (!scopeMatches(ready, binding) || ready.model !== 'netconsole-v2-integer' || ready.status !== 'ready' || ready.schema_version !== 1 || ready.profile !== 'persistent-readonly') throw new Error('局点不匹配')
-    scope.value = binding; await loadDevices(binding)
+    scope.value = binding; stoppedCopy.value = (ready as typeof ready & { stopped_copy_readonly?: unknown }).stopped_copy_readonly === true
+    await loadDevices(binding)
   } catch { if (catalogRequest === controller && current(binding, controller)) error.value = '当前局点历史目录尚不可用。' }
   finally { if (catalogRequest === controller) catalogLoading.value = false }
 }
@@ -167,9 +170,22 @@ async function readFacts(row: HistoryIndexItem) {
   } catch { if (factRequest === controller && current(requested, controller)) factError.value = '历史采样事实需独立批准，当前不可读。' }
   finally { if (factRequest === controller) factLoading.value = false }
 }
+async function readHistoryFact(row: HistoryIndexItem) {
+  const requested = queryScope.value
+  if (requested?.kind === 'QUICK_PING') return readFacts(row)
+  if (!requested || !stoppedCopy.value) return
+  clearFacts(); factLoading.value = true
+  const controller = factRequest = new AbortController()
+  try {
+    const fact = await getCopyHeartbeatFact(requested, row, controller.signal)
+    if (factRequest !== controller || !current(requested, controller)) return
+    heartbeatFact.value = fact
+  } catch { if (factRequest === controller && current(requested, controller)) factError.value = '副本 Heartbeat 采样事实暂不可读。' }
+  finally { if (factRequest === controller) factLoading.value = false }
+}
 function rowKey(row: HistoryIndexItem) { const cursor = historyItemCursor(row, queryScope.value?.kind ?? kind.value); return `${cursor.received_utc}:${cursor.collection_id}:${cursor.sequence}` }
 const columns: NcTableColumn<HistoryIndexItem>[] = [
-  { key: 'received_at', label: '接收时间', valueType: 'datetime', displayValue: row => format(row.received_at) },
+  { key: 'received_at', label: '接收时间 (UTC+8)', valueType: 'datetime', displayValue: row => format(row.received_at) },
   { key: 'kind', label: '来源', displayValue: () => kind.value === 'QUICK_PING' ? '快速 Ping' : 'Heartbeat' },
   { key: 'role', label: '地址角色', displayValue: row => addressLabel(row.role) },
   { key: 'evidence', label: '证据', displayValue: () => '已提交事实索引' },
@@ -196,16 +212,20 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <el-date-picker v-model="range" type="datetimerange" start-placeholder="开始时间" end-placeholder="结束时间" />
       <el-button type="primary" :disabled="!selection || catalogLoading" :loading="loading" @click="query">查询回放</el-button>
     </div>
-    <p class="playback-boundary">历史回放只读已落盘数据；时间范围最长 31 天，结束时间不含在查询内。索引仅列出已提交事实，不枚举仅原始输出或缺失记录，不能据此推断丢包、在线状态或历史 IP。</p>
+    <p class="playback-boundary">历史回放只读已落盘数据；列表以北京时间显示，时间范围最长 31 天，结束时间不含在查询内。索引仅列出已提交事实，不枚举仅原始输出或缺失记录，不能据此推断丢包、在线状态或历史 IP。</p>
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
     <section v-if="page" aria-label="历史时间轴" class="playback-results">
       <p class="playback-boundary">{{ selectedDevice?.name }} · 当前目录 {{ selectedAddress?.address }}；历史身份以持久记录为准。</p>
       <NcDataTable table-id="ground-native-history-timeline" route-key="rail.ground-history-playback" :data="page.items" :columns="columns" :row-key="rowKey" max-height="360" empty-text="当前条件没有已提交事实" auto-height>
-        <template #cell-actions="{ row }"><el-button v-if="kind === 'QUICK_PING'" link type="primary" :loading="factLoading" @click="readFacts(row)">查看采样</el-button><span v-else>事实明细暂未接管</span></template>
+        <template #cell-actions="{ row }"><el-button v-if="kind === 'QUICK_PING' || stoppedCopy" link type="primary" :loading="factLoading" @click="readHistoryFact(row)">查看采样</el-button><span v-else>事实明细暂未接管</span></template>
       </NcDataTable>
       <div class="timeline-controls"><el-button :disabled="loading || pageNumber === 0" @click="readPage(pageNumber - 1, cursors[pageNumber - 1])">上一页</el-button><span>第 {{ pageNumber + 1 }} 页</span><el-button :disabled="loading || !page.has_more || page.next_cursor === null" @click="readPage(pageNumber + 1, page.next_cursor ?? undefined)">下一页</el-button></div>
     </section>
     <el-alert v-if="factError" :title="factError" type="warning" :closable="false" />
+    <section v-if="heartbeatFact" class="track" aria-label="Heartbeat 采样明细">
+      <h3>Heartbeat 采样明细</h3><p class="playback-boundary">整站副本已验证清单内的已提交事实，未重新验证源站 Raw。</p>
+      <el-descriptions :column="2" border><el-descriptions-item label="接收时间">{{ format(heartbeatFact.received_at) }}</el-descriptions-item><el-descriptions-item label="实际探测地址">{{ heartbeatFact.observed_target }}</el-descriptions-item><el-descriptions-item label="探测结果">{{ heartbeatFact.outcome === 'REPLY' ? '收到回复' : '未收到回复' }}</el-descriptions-item><el-descriptions-item label="RTT (ms)">{{ heartbeatFact.rtt_ms ?? '未知' }}</el-descriptions-item><el-descriptions-item label="超时设置 (ms)">{{ heartbeatFact.timeout_ms }}</el-descriptions-item></el-descriptions>
+    </section>
     <section v-if="facts.length" class="track" aria-label="快速 Ping 采样明细">
       <h3>快速 Ping 采样明细</h3><p class="playback-boundary">历史地址：{{ historicalAddress ?? '未保留字面 IP' }}；{{ factEvidence === 'copy' ? '整站副本已验证清单内的已提交事实，未重新验证源站 Raw。' : '仅显示独立核验的样本。' }}</p>
       <el-table :data="facts" size="small"><el-table-column label="接收时间"><template #default="{ row }">{{ format(row.received_at) }}</template></el-table-column><el-table-column label="探测结果"><template #default="{ row }">{{ row.outcome === 'REPLY' ? '收到回复' : '未收到回复' }}</template></el-table-column><el-table-column label="RTT (ms)"><template #default="{ row }">{{ row.rtt_ms ?? '未知' }}</template></el-table-column></el-table>
