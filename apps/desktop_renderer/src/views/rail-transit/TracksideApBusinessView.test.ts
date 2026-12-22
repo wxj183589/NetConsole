@@ -435,6 +435,7 @@ const NcDataTableStub = defineComponent({
         <slot name="cell-ap_optical_status" :row="row" />
         <slot name="cell-optical_severity" :row="row" />
         <slot name="cell-ap_name" :row="row" />
+        <slot name="cell-association" :row="row" />
         <slot name="cell-actions" :row="row" />
       </div>
       <div v-if="showSummary" class="table-summary" data-testid="nc-data-table-summary" />
@@ -769,13 +770,46 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(copied).not.toContain(row.fit_ap_id)
     nativeApi.getSwitchLldpPage.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId,
       device_id: row.switch_device_id, address_id: row.switch_address_id, status: 'observed', observed_at_ns: '102',
-      next_cursor: null, items: [] })
+      next_cursor: null, items: [], association_basis: 'CURRENT_STATIC_MANAGEMENT_ADDRESS', neighbor_associations: [] })
     await buttons(wrapper, '查看交换机 LLDP')[0].trigger('click')
     await flushPromises()
     expect(nativeApi.getSwitchLldpPage.mock.calls[0][0]).toEqual({ ...scope, deviceId: row.switch_device_id, addressId: row.switch_address_id })
     expect(wrapper.text()).toContain('已验证本次观测为零邻居')
     expect(wrapper.text()).toContain('当前邻居观测已变化')
     expect(wrapper.text()).not.toContain(String(row.switch_device_id))
+    const neighborDeviceId = '9007199254741010'
+    const neighborAddressId = '9007199254741011'
+    const rawNeighbors = [
+      { local_interface: 'GE1/0/1', neighbor_ip: '192.0.2.50', neighbor_sysname: 'reported name' },
+      { local_interface: 'GE1/0/2', neighbor_ip: '192.0.2.51' },
+      { local_interface: 'GE1/0/3', neighbor_ip: '192.0.2.52' },
+      { local_interface: 'GE1/0/4' }, { local_interface: 'GE1/0/5', neighbor_ip: 'invalid' },
+    ]
+    nativeApi.getSwitchLldpPage.mockResolvedValueOnce({ site_id: scope.siteId, launch_id: scope.launchId,
+      device_id: row.switch_device_id, address_id: row.switch_address_id, status: 'observed', observed_at_ns: '102',
+      next_cursor: null, items: rawNeighbors, association_basis: 'CURRENT_STATIC_MANAGEMENT_ADDRESS',
+      neighbor_associations: [
+        { state: 'MAPPED', device_id: neighborDeviceId, address_id: neighborAddressId, role: 'BACKUP' },
+        ...['AMBIGUOUS', 'UNMAPPED', 'MISSING_IP', 'INVALID_IP'].map(state => ({ state, device_id: null, address_id: null, role: null })),
+      ] })
+    await buttons(wrapper, '查看交换机 LLDP')[0].trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('地址冲突，不能唯一关联')
+    expect(wrapper.text()).toContain('未匹配当前登记地址')
+    expect(wrapper.text()).toContain('未报告邻居 IP')
+    expect(wrapper.text()).toContain('报告 IP 无效')
+    expect(wrapper.text()).toContain('不代表采集时身份或设备在线')
+    expect(rawNeighbors[0]).toEqual({ local_interface: 'GE1/0/1', neighbor_ip: '192.0.2.50', neighbor_sysname: 'reported name' })
+    nativeApi.getIntegerCatalogDevice.mockResolvedValueOnce({ site_id: scope.siteId, launch_id: scope.launchId,
+      device: { device_id: neighborDeviceId, name: 'Registered TEST neighbor', kind: 'switch', retired: false, org_id: null },
+      controller_id: null, addresses: { items: [{ address_id: neighborAddressId, role: 'BACKUP', address: '192.0.2.50' }], has_more: false, next_cursor: null },
+      ports: { items: [], has_more: false, next_cursor: null } })
+    await buttons(wrapper, '已关联 · 备用')[0].trigger('click')
+    await flushPromises()
+    expect(nativeApi.getIntegerCatalogDevice).toHaveBeenLastCalledWith(scope.siteId, neighborDeviceId, expect.objectContaining({ afterAddressId: '9007199254741010', signal: expect.anything() }))
+    expect(wrapper.text()).toContain('当前登记设备：Registered TEST neighbor · 备用 192.0.2.50')
+    expect(wrapper.text()).not.toContain(neighborDeviceId)
+    expect(wrapper.text()).not.toContain(neighborAddressId)
     const detailTable = () => wrapper.findAllComponents(NcDataTableStub).find((item) => item.props('tableId') === 'trackside-native-ap-optical')!
     expect(detailTable().props('data')).toEqual(optical.items)
     window.dispatchEvent(new Event('focus'))
@@ -785,6 +819,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(detailTable().props('data')).toEqual([{ ...optical.items[0], rx_dbm: -2.5 }])
     expect(wrapper.text()).toContain('没有可确认的当前 LLDP 关联')
     expect(wrapper.text()).not.toContain('已验证本次观测为零邻居')
+    expect(wrapper.text()).not.toContain('Registered TEST neighbor')
     expect(wrapper.text()).not.toContain(String(row.fit_ap_id))
     nativeApi.getTracksideApBusinessPage.mockRejectedValueOnce(new Error('read failed'))
     window.dispatchEvent(new Event('focus'))

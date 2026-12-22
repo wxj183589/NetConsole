@@ -1,8 +1,8 @@
 import { describe, expect, it } from 'vitest'
 import {
-  assertSwitchLldpCollectionResult, assertSwitchLldpCollectionStatus, switchLldpCollectionPath, switchLldpPath,
+  assertSwitchLldpCollectionResult, assertSwitchLldpCollectionStatus, assertSwitchLldpPage, switchLldpCollectionPath, switchLldpPath,
 } from './v2SwitchLldpScope'
-import type { SwitchLldpCollectionResult } from './v2SwitchLldpScope'
+import type { SwitchLldpCollectionResult, SwitchLldpPage } from './v2SwitchLldpScope'
 
 const scope = {
   siteId: '9007199254740993', launchId: 'a'.repeat(32),
@@ -43,4 +43,29 @@ describe('switch LLDP exact collection wire contract', () => {
       { ...zero, device_id: '9007199254740996' },
     ]) expect(() => assertSwitchLldpCollectionResult(scope, invalid as SwitchLldpCollectionResult)).toThrow()
   })
+})
+
+it('validates independent current Static association projection beside unchanged reported LLDP rows', () => {
+  const page: SwitchLldpPage = {
+    ...identity, status: 'observed', observed_at_ns: '100', next_cursor: null,
+    items: [{ local_interface: 'GE1', neighbor_ip: '192.0.2.10', neighbor_sysname: 'reported name' }, { local_interface: 'GE2' }],
+    association_basis: 'CURRENT_STATIC_MANAGEMENT_ADDRESS',
+    neighbor_associations: [
+      { state: 'MAPPED', device_id: '9007199254740999', address_id: '9007199254741000', role: 'BACKUP' },
+      { state: 'MISSING_IP', device_id: null, address_id: null, role: null },
+    ],
+  }
+  expect(() => assertSwitchLldpPage(scope, page)).not.toThrow()
+  expect(page.items[0].neighbor_sysname).toBe('reported name')
+  const absent: SwitchLldpPage = { ...identity, status: 'absent', observed_at_ns: null, next_cursor: null, items: [],
+    association_basis: 'CURRENT_STATIC_MANAGEMENT_ADDRESS', neighbor_associations: [] }
+  expect(() => assertSwitchLldpPage(scope, absent)).not.toThrow()
+  expect(() => assertSwitchLldpPage(scope, { ...page, neighbor_associations: [] })).toThrow()
+  expect(() => assertSwitchLldpPage(scope, { ...page, association_basis: undefined })).toThrow()
+  for (const association of [
+    { state: 'MAPPED', device_id: 9007199254740999, address_id: 2, role: 'PRIMARY' },
+    { state: 'AMBIGUOUS', device_id: 1, address_id: null, role: null },
+    { state: 'MAPPED', device_id: 1, address_id: 2, role: null },
+  ]) expect(() => assertSwitchLldpPage(scope, { ...page,
+    neighbor_associations: [association, page.neighbor_associations![1]] } as SwitchLldpPage)).toThrow()
 })

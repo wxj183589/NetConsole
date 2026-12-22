@@ -7,6 +7,18 @@ export interface SwitchLldpScope {
   addressId: IntegerWireId
 }
 
+export type SwitchLldpAssociation = {
+  state: 'MAPPED'
+  device_id: IntegerWireId
+  address_id: IntegerWireId
+  role: 'PRIMARY' | 'BACKUP'
+} | {
+  state: 'UNMAPPED' | 'AMBIGUOUS' | 'MISSING_IP' | 'INVALID_IP'
+  device_id: null
+  address_id: null
+  role: null
+}
+
 export interface SwitchLldpPage {
   site_id: IntegerWireId
   launch_id: string
@@ -15,6 +27,8 @@ export interface SwitchLldpPage {
   status: 'absent' | 'observed'
   observed_at_ns: string | null
   next_cursor: string | null
+  association_basis?: 'CURRENT_STATIC_MANAGEMENT_ADDRESS'
+  neighbor_associations?: SwitchLldpAssociation[]
   items: {
     local_interface: string
     neighbor_interface?: string | null
@@ -105,4 +119,24 @@ export function assertSwitchLldpPage(scope: SwitchLldpScope, page: SwitchLldpPag
       ? page.observed_at_ns !== null || page.next_cursor !== null || page.items.length !== 0 || cursor !== undefined
       : page.status !== 'observed' || typeof page.observed_at_ns !== 'string' || !/^[1-9][0-9]{0,18}$/.test(page.observed_at_ns))
   ) throw new Error('交换机 LLDP 读取范围已变化或响应无效')
+  // Older/test-only read results may omit the independent projection. Never
+  // manufacture associations from the raw report; reject partially formed data.
+  if (page.association_basis === undefined && page.neighbor_associations === undefined) return
+  if (page.association_basis !== 'CURRENT_STATIC_MANAGEMENT_ADDRESS'
+    || !Array.isArray(page.neighbor_associations) || page.neighbor_associations.length !== page.items.length) {
+    throw new Error('交换机 LLDP 当前登记关联范围无效')
+  }
+  for (const [index, association] of page.neighbor_associations.entries()) {
+    if (!association) throw new Error('交换机 LLDP 当前登记关联无效')
+    if (association.state === 'MAPPED') {
+      exactId(association.device_id)
+      exactId(association.address_id)
+      if (!['PRIMARY', 'BACKUP'].includes(association.role) || !page.items[index]?.neighbor_ip) {
+        throw new Error('交换机 LLDP 当前管理地址关联无效')
+      }
+    } else if (!['UNMAPPED', 'AMBIGUOUS', 'MISSING_IP', 'INVALID_IP'].includes(association.state)
+      || association.device_id !== null || association.address_id !== null || association.role !== null) {
+      throw new Error('交换机 LLDP 当前登记关联无效')
+    }
+  }
 }
