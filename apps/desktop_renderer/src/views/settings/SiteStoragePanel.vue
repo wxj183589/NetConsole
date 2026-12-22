@@ -5,7 +5,7 @@ import { ArrowDown, MoreFilled } from '@element-plus/icons-vue'
 
 import { activateSite, applySiteCleanup, applySiteRetention, auditSite, createSite, exportSite, exportLightweightBundle, getDataRoot, getLatestSiteAudit, getLatestSiteRetention, getSiteReturnImportReceipt, importSite, inspectSitePackage, listSites, migrateDataRoot, migrateSite, preflightSiteActivation, prepareSiteCleanup, rebuildDemoSite, scanSiteRetention, trashSite, updateSite, validateDataRoot, type DataRootSnapshot, type SiteCollectionReturnAuthority, type SiteConflictChoice, type SiteConflictResolution, type SitePackageInspection, type SitePackageType, type SiteRecord, type SiteRetentionCandidate, type SiteRetentionReport, type SiteReturnLldpCounts } from '../../api/siteStorage'
 import { ApiRequestError } from '../../api/client'
-import { getPlatformAdapter, getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
+import { getPlatformAdapter, getRuntimeConfig, getPlatformRuntimeStatus, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { getIntegerCatalogSiteProfile, getIntegerRuntimeReady } from '../../api/v2IntegerCatalog'
 import { identity } from '../devices/deviceInventoryIdentity'
 import { getTask } from '../../api/tasks'
@@ -234,6 +234,7 @@ const selectedRetentionBytes = computed(() => selectedRetentionCandidates.value.
 const productMode = ref(Boolean(getRuntimeConfig().integerPersistentReadOnly)
   || siteContextMode.value === 'v2-product')
 const productSite = ref<{ siteId: string; launchId: string; displayName: string }>()
+const productRuntimeReady = ref(getPlatformRuntimeStatus().state === 'ready')
 let productRead: AbortController | undefined
 let stopRuntimeStatus: (() => void) | undefined
 function clearProductSite(): void {
@@ -245,6 +246,9 @@ function clearProductSite(): void {
 }
 async function reloadProductSite(): Promise<void> {
   clearProductSite()
+  // Startup/rebind retains the preceding runtime config until the new owner
+  // becomes ready. Never use that still-addressable prior binding to refresh.
+  if (!productRuntimeReady.value || getPlatformRuntimeStatus().state !== 'ready') return
   const runtime = getRuntimeConfig()
   const binding = runtime.hostType === 'electron' ? runtime.integerPersistentReadOnly : undefined
   if (!binding) {
@@ -255,14 +259,14 @@ async function reloadProductSite(): Promise<void> {
   loading.value = true
   try {
     const ready = await getIntegerRuntimeReady(request.signal)
-    if (request.signal.aborted) return
+    if (request.signal.aborted || !productRuntimeReady.value || getPlatformRuntimeStatus().state !== 'ready') return
     if (ready.model !== 'netconsole-v2-integer' || ready.schema_version !== 1
       || ready.profile !== 'persistent-readonly' || ready.status !== 'ready'
       || identity(ready.site_id) !== binding.siteId || ready.launch_id !== binding.launchId) {
       throw new Error('当前 V2 局点尚未通过就绪校验')
     }
     const profile = await getIntegerCatalogSiteProfile(binding.siteId, { signal: request.signal })
-    if (request.signal.aborted) return
+    if (request.signal.aborted || !productRuntimeReady.value || getPlatformRuntimeStatus().state !== 'ready') return
     const latest = getRuntimeConfig().integerPersistentReadOnly
     if (latest?.siteId !== binding.siteId || latest?.launchId !== binding.launchId
       || identity(profile.site_id) !== binding.siteId || profile.launch_id !== binding.launchId
@@ -289,6 +293,7 @@ watch(siteContextMode, mode => {
 onMounted(() => {
   panelMounted = true
   stopRuntimeStatus = onPlatformRuntimeStatusChanged(status => {
+    productRuntimeReady.value = status.state === 'ready'
     if (status.state === 'ready' && (productMode.value || getRuntimeConfig().integerPersistentReadOnly)) enterProductMode()
     else if (productMode.value) clearProductSite()
   })
@@ -1287,10 +1292,11 @@ function displayValue(value: unknown): string { if (value === null || value === 
     <div class="panel-heading">
       <div><h2>局点与数据管理</h2><p>当前局点使用 V2 独立业务数据。</p></div>
       <div class="actions">
-        <el-button :loading="loading" @click="reloadProductSite">刷新当前局点</el-button>
+        <el-button data-testid="refresh-product-site" :loading="loading" :disabled="!productRuntimeReady" @click="reloadProductSite">刷新当前局点</el-button>
       </div>
     </div>
-    <el-alert v-if="error" :title="error" type="error" :closable="false" />
+    <el-alert v-if="!productRuntimeReady" title="当前局点正在切换或后端尚未就绪，暂不可读取。" type="info" :closable="false" />
+    <el-alert v-else-if="error" :title="error" type="error" :closable="false" />
     <div v-if="productSite" class="site-list" style="margin-top:16px">
       <article class="site-item active">
         <div class="site-content">

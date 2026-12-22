@@ -6,7 +6,9 @@ import { organizationTree } from './useDeviceInventory'
 import { routerKey } from 'vue-router'
 
 const m = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn(), organizations: vi.fn(),
-  ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
+  lldp: vi.fn(), optical: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
+vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: m.lldp }))
+vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: m.optical }))
 vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail }))
 vi.mock('../../api/v2IntegerCatalog', () => ({
   listIntegerCatalogOrganizations: m.organizations, getIntegerRuntimeReady: m.ready,
@@ -132,6 +134,96 @@ describe('mature persistent inventory', () => {
     await flushPromises()
     expect(wrapper.text()).toContain('Current A')
     expect(wrapper.text()).not.toContain('Stale A')
+    wrapper.unmount()
+  })
+
+  it('reads current LLDP by explicit primary/backup address, distinguishes empty observation from missing, and ignores stale response', async () => {
+    m.lldp.mockReset()
+    const primary = { site_id: 8, launch_id: launch, device_id: highId, address_id: 3,
+      status: 'observed', observed_at_ns: '1797916500000000000', next_cursor: null, items: [] }
+    let resolvePrimary!: (value: typeof primary) => void
+    m.lldp.mockImplementationOnce(() => new Promise(resolve => { resolvePrimary = resolve }))
+    m.lldp.mockResolvedValueOnce({ ...primary, address_id: 4, status: 'absent', observed_at_ns: null })
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '详情'); await flushPromises()
+    expect(m.lldp).not.toHaveBeenCalled()
+    await clickText(wrapper, '主 · 192.0.2.1')
+    const stale = m.lldp.mock.lastCall?.[1].signal as AbortSignal
+    await clickText(wrapper, '备 · 198.51.100.8'); await flushPromises()
+    expect(stale.aborted).toBe(true)
+    expect(m.lldp.mock.lastCall?.[0]).toEqual({ siteId: '8', launchId: launch, deviceId: highId, addressId: '4' })
+    expect(wrapper.text()).toContain('没有当前 LLDP 观测记录')
+    resolvePrimary(primary); await flushPromises()
+    expect(wrapper.text()).not.toContain('已验证：0 个邻居')
+    m.lldp.mockResolvedValueOnce(primary)
+    await clickText(wrapper, '主 · 192.0.2.1'); await flushPromises()
+    expect(wrapper.text()).toContain('已验证：0 个邻居')
+    expect(wrapper.text()).not.toContain(primary.observed_at_ns)
+    m.runtime.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: { siteId: '9', launchId: 'b'.repeat(32) } })
+    await clickText(wrapper, '备 · 198.51.100.8'); await flushPromises()
+    expect(m.lldp).toHaveBeenCalledTimes(3)
+    expect(wrapper.text()).not.toContain('已验证：0 个邻居')
+    wrapper.unmount()
+  })
+
+  it('reads true AP optical values in mature detail (including zero versus unrecorded) without starting collection', async () => {
+    m.optical.mockReset().mockResolvedValue({ site_id: '8', launch_id: launch, fit_ap_id: highId, address_id: '3', next_cursor: null,
+      items: [{ interface: 'GE1', ac_id: 1, source_id: 2, generation_id: 3, observed_at_ns: '1797916500000000000',
+        rx_dbm: null, tx_dbm: 0 }] })
+    const fixture = await m.detail('8', highId, {})
+    m.detail.mockClear().mockResolvedValue({ ...fixture, device: { ...device, kind: 'fit_ap' }, controller_id: 7, controller_name: 'Verified AC' })
+    m.list.mockResolvedValue(page([{ ...device, kind: 'fit_ap' }], null))
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '详情'); await flushPromises()
+    expect(m.optical).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('Verified AC')
+    await clickText(wrapper, '主 · 192.0.2.1'); await flushPromises()
+    expect(m.optical.mock.lastCall?.[0]).toEqual({ siteId:'8', launchId:launch, fitApId:highId, addressId:'3' })
+    const facts = wrapper.get('[aria-label="当前 AP 光功率"]')
+    expect(facts.text()).toContain('GE1')
+    expect(facts.text()).toContain('接收 (dBm)未记录')
+    expect(facts.text()).toContain('发送 (dBm)0')
+    expect(facts.text()).not.toContain(highId)
+    wrapper.unmount()
+  })
+
+  it('opens exact linked FIT-AP and AC details outside the current inventory page, then returns without guessing identities', async () => {
+    const ac = { ...device, name: 'Controller', kind: 'ac' }
+    const apId = '9007199254740995'
+    const ap = { device_id: apId, name: 'Retired AP', kind: 'fit_ap', org_id: 2, retired: true }
+    const fixture = await m.detail('8', highId, {})
+    m.detail.mockClear().mockImplementation(async (_site: string, id: string, options: { afterPortId?: number }) => {
+      if (id === highId) return { ...fixture, device: ac, controller_id: null, controller_name: null,
+        fit_aps: { items: [ap], has_more: false, next_cursor: null } }
+      if (id === apId) return { ...fixture, device: ap, controller_id: highId, controller_name: ac.name,
+        ports: options.afterPortId
+          ? { items: [{ port_id: 7, name: 'AP uplink 2' }], has_more: false, next_cursor: null }
+          : { items: [{ port_id: 6, name: 'AP uplink 1' }], has_more: true, next_cursor: 6 } }
+      throw new Error('unknown device')
+    })
+    m.list.mockResolvedValue(page([ac], null))
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '详情'); await flushPromises()
+    await clickText(wrapper, 'Retired AP'); await flushPromises()
+    expect(m.detail.mock.lastCall?.[1]).toBe(apId)
+    expect(wrapper.text()).toContain('AP uplink 1')
+    expect(wrapper.text()).toContain('已退役')
+    // Linked detail is not a row of the current page, so detail pagination must
+    // use the actual verified returned device identity rather than list index.
+    await clickText(wrapper, '加载更多端口'); await flushPromises()
+    expect(m.detail.mock.lastCall?.[1]).toBe(apId)
+    expect(m.detail.mock.lastCall?.[2].afterPortId).toBe(6)
+    expect(wrapper.text()).toContain('AP uplink 2')
+    await clickText(wrapper, 'Controller'); await flushPromises()
+    expect(m.detail.mock.lastCall?.[1]).toBe(highId)
+    await clickText(wrapper, '返回上一级设备'); await flushPromises()
+    expect(m.detail.mock.lastCall?.[1]).toBe(apId)
+    m.runtime.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: { siteId: '9', launchId: 'b'.repeat(32) } })
+    const count = m.detail.mock.calls.length
+    await clickText(wrapper, 'Controller'); await flushPromises()
+    await clickText(wrapper, '返回上一级设备'); await flushPromises()
+    expect(m.detail.mock.calls).toHaveLength(count)
+    expect(wrapper.text()).not.toContain(apId)
     wrapper.unmount()
   })
 
@@ -280,6 +372,57 @@ describe('mature inventory write authorization', () => {
     m.confirm.mockResolvedValueOnce(false)
     const wrapper = open(); await flushPromises()
     await chooseBatch(wrapper)
+    expect(m.retire).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('keeps explicit batch selection across pages, rejects over-budget additions, and clears selections on a scope change', async () => {
+    const makeRows = (start: number, end: number) => Array.from({ length: end - start }, (_, index) => ({
+      ...device, device_id: (BigInt(highId) + BigInt(start + index)).toString(), name: 'Switch ' + (start + index),
+    }))
+    const first = makeRows(0, 50), secondPage = makeRows(50, 100), third = makeRows(100, 101)
+    m.list.mockResolvedValueOnce(page(first, first.at(-1)!.device_id))
+      .mockResolvedValueOnce(page(secondPage, secondPage.at(-1)!.device_id))
+      .mockResolvedValueOnce(page(third, null))
+    const wrapper = open(); await flushPromises()
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('已选 50 台 · 本页 50 台')
+    await clickText(wrapper, '下一页'); await flushPromises()
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click'); await flushPromises()
+    expect(wrapper.text()).toContain('已选 100 台 · 本页 50 台')
+    await clickText(wrapper, '下一页'); await flushPromises()
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click'); await flushPromises()
+    expect(wrapper.text()).toContain('最多选择 100 台')
+    expect(wrapper.text()).toContain('已选 100 台 · 本页 0 台')
+    await clickText(wrapper, '清空选择'); await flushPromises()
+    expect(wrapper.text()).not.toContain('已选 100 台')
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click'); await flushPromises()
+    expect(wrapper.text()).toContain('已选 1 台')
+    const launchB = 'b'.repeat(32)
+    m.runtime.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: { siteId:'9', launchId:launchB } })
+    m.ready.mockResolvedValue({ ...ready, site_id:9, launch_id:launchB })
+    m.list.mockResolvedValue({ ...page(third,null), site_id:9, launch_id:launchB })
+    m.organizations.mockResolvedValue({ ...orgPage, site_id:9, launch_id:launchB })
+    await wrapper.setProps({ expectedSiteId:'9', expectedLaunchId:launchB }); await flushPromises()
+    expect(wrapper.text()).not.toContain('已选 1 台')
+    expect(m.retire).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('drops a previously selected snapshot when the real device metadata changes on returning to its page', async () => {
+    const second = { ...device, device_id: '9007199254740994', name: 'Other switch' }
+    m.list.mockResolvedValueOnce(page([device], highId))
+      .mockResolvedValueOnce(page([second], null))
+      .mockResolvedValueOnce(page([{ ...device, name: 'Updated switch' }], highId))
+    const wrapper = open(); await flushPromises()
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click'); await flushPromises()
+    expect(wrapper.text()).toContain('已选 1 台')
+    await clickText(wrapper, '下一页'); await flushPromises()
+    expect(wrapper.text()).toContain('已选 1 台 · 本页 0 台')
+    await clickText(wrapper, '上一页'); await flushPromises()
+    expect(wrapper.text()).toContain('已取消这些选择')
+    expect(wrapper.text()).not.toContain('已选 1 台')
     expect(m.retire).not.toHaveBeenCalled()
     wrapper.unmount()
   })

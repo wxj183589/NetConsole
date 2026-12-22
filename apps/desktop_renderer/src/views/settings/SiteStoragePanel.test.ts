@@ -45,9 +45,12 @@ const adapter = {
 }
 const runtimeConfig = vi.fn()
 let runtimeListener: (status: { state: string }) => void
+let runtimeState = 'ready'
+function emitRuntimeState(state: string) { runtimeState = state; runtimeListener({ state }) }
 vi.mock('../../platform/runtime', () => ({
   getPlatformAdapter: () => adapter,
   getRuntimeConfig: () => runtimeConfig(),
+  getPlatformRuntimeStatus: () => ({ state: runtimeState }),
   onPlatformRuntimeStatusChanged: (listener: typeof runtimeListener) => { runtimeListener = listener; return () => undefined },
 }))
 
@@ -175,6 +178,7 @@ beforeEach(() => {
   vi.clearAllMocks()
   setSiteContextMode('legacy')
   clearSiteContext()
+  runtimeState = 'ready'
   runtimeConfig.mockReturnValue({ hostType: 'electron' })
   workspace.createSnapshot.mockReturnValue(workspace.checkpoint)
   workspace.prepareForSiteSwitch.mockResolvedValue(workspace.checkpoint)
@@ -1443,21 +1447,50 @@ describe('mature site storage in V2 product', () => {
     await (wrapper.vm as unknown as { requestSwitch: (value: string) => Promise<void> }).requestSwitch(siteB)
     expect(api.activateSite).not.toHaveBeenCalled()
     expect(adapter.restartBackend).not.toHaveBeenCalled()
-    runtimeListener({ state: 'starting' })
+    emitRuntimeState('starting')
     await flushPromises()
     expect(wrapper.text()).not.toContain('杭州9号线')
     bind(siteB, launchB, '杭州10号线')
-    runtimeListener({ state: 'ready' })
+    emitRuntimeState('ready')
     await flushPromises()
     expect(wrapper.text()).toContain('杭州10号线')
     expect(wrapper.text()).not.toContain('杭州9号线')
     bind(siteA, 'c'.repeat(32), '杭州9号线')
-    runtimeListener({ state: 'ready' })
+    emitRuntimeState('ready')
     await flushPromises()
     expect(wrapper.text()).toContain('杭州9号线')
     expect(wrapper.text()).not.toContain('杭州10号线')
     expect(api.listSites).not.toHaveBeenCalled()
   })
+  it('disables refresh while rebinding and drops an old delayed profile even if its previous binding still exists', async () => {
+    setSiteContextMode('v2-product')
+    bind(siteA, launchA, '杭州9号线')
+    let resolveOld!: (value: Awaited<ReturnType<typeof integer.getIntegerCatalogSiteProfile>>) => void
+    vi.mocked(integer.getIntegerCatalogSiteProfile).mockImplementationOnce(() => new Promise(resolve => { resolveOld = resolve }))
+    const wrapper = mountPanel({ global: { directives: { loading: () => undefined } } })
+    await flushPromises()
+    const staleSignal = vi.mocked(integer.getIntegerCatalogSiteProfile).mock.lastCall?.[1]?.signal
+    const readyReadCount = vi.mocked(integer.getIntegerRuntimeReady).mock.calls.length
+    emitRuntimeState('starting')
+    await flushPromises()
+    expect(staleSignal?.aborted).toBe(true)
+    expect(wrapper.get('[data-testid="refresh-product-site"]').attributes('disabled')).toBeDefined()
+    // Exposed refresh via parent may still be called while the UI button is disabled.
+    await (wrapper.vm as unknown as { reload: () => Promise<void> }).reload()
+    resolveOld({ site_id: siteA, launch_id: launchA, site_profile: { site_id: siteA, display_name: '旧响应', line_org_id: 1 } })
+    await flushPromises()
+    expect(vi.mocked(integer.getIntegerRuntimeReady).mock.calls).toHaveLength(readyReadCount)
+    expect(wrapper.text()).not.toContain('旧响应')
+    expect(wrapper.text()).toContain('暂不可读取')
+    bind(siteB, launchB, '杭州10号线')
+    emitRuntimeState('ready')
+    await flushPromises()
+    expect(wrapper.get('[data-testid="refresh-product-site"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.text()).toContain('杭州10号线')
+    expect(wrapper.text()).not.toContain('旧响应')
+    expect(api.listSites).not.toHaveBeenCalled()
+  })
+
   it('rejects a foreign response and stays in V2 mode if the binding disappears', async () => {
     setSiteContextMode('v2-product')
     bind(siteA, launchA, '杭州9号线')
@@ -1469,7 +1502,7 @@ describe('mature site storage in V2 product', () => {
     expect(wrapper.text()).not.toContain('Foreign site')
     expect(wrapper.text()).toContain('当前局点读取失败')
     runtimeConfig.mockReturnValue({ hostType: 'electron' })
-    runtimeListener({ state: 'ready' })
+    emitRuntimeState('ready')
     await flushPromises()
     expect(wrapper.text()).toContain('当前 V2 局点尚未就绪')
     expect(api.listSites).not.toHaveBeenCalled()
