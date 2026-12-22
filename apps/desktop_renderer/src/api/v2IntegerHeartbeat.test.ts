@@ -100,7 +100,7 @@ it('reads an independently scoped prior-run page with an exact slot cursor and n
 })
 
 it('discovers the approved prior-run scope without accepting user-entered IDs', async () => {
-  const fetchMock = vi.fn(async () => json({
+  const fetchMock = vi.fn(async (_input: RequestInfo | URL) => json({
     site_id: scope.siteId, launch_id: scope.launchId, prior_launch_id: priorLaunchId, run_id: binding.run_id,
   }))
   vi.stubGlobal('fetch', fetchMock)

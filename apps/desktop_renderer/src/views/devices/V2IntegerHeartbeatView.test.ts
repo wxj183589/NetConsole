@@ -172,7 +172,7 @@ it('discovers approved history and renders only user-facing facts', async () => 
   })
   const wrapper = mount(View, { props })
   await flushPromises()
-  expect(wrapper.get('[data-testid="heartbeat-history-load"]').exists()).toBe(true)
+  expect(wrapper.find('[data-testid="heartbeat-history-load"]').exists()).toBe(true)
   await wrapper.get('[data-testid="heartbeat-history-load"]').trigger('click')
   await flushPromises()
   expect(mocks.getIntegerHeartbeatHistory).toHaveBeenCalledWith(
