@@ -836,6 +836,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(nativeApi.getIntegerCatalogDevice).toHaveBeenCalledWith(scope.siteId, row.fit_ap_id, expect.objectContaining({ signal: expect.anything() }))
     expect(nativeApi.getFitApOpticalPage.mock.calls[0][0]).toEqual({ ...scope, fitApId: row.fit_ap_id, addressId: address.address_id })
     expect(wrapper.text()).toContain('主管理 · 192.0.2.11')
+    expect(wrapper.text()).toContain('统一采集历史')
     nativeApi.getIntegerCatalogDevice.mockResolvedValueOnce({
       site_id: scope.siteId, launch_id: scope.launchId,
       device: { device_id: 3, name: 'Registered AC', kind: 'ac', retired: false, org_id: 1 },

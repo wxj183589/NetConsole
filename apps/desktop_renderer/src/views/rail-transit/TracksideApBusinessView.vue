@@ -42,6 +42,7 @@ import { getSwitchLldpPage } from '../../api/v2SwitchLldp'
 import type { SwitchLldpAssociation, SwitchLldpPage } from '../../api/v2SwitchLldpScope'
 import { getFitApOpticalPage } from '../../api/v2FitApOptical'
 import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
+import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
 import { getTracksideApBusinessPage, getTracksideApInventorySummary } from '../../api/v2TracksideAp'
 import { TRACKSIDE_AP_COLUMNS, TRACKSIDE_OPTICAL_EVIDENCE_LABELS, TRACKSIDE_ASSOCIATION_EVIDENCE_LABELS, countTracksidePageEvidence, tracksideApDisplayValue, tracksideApId, tracksideApPageTsv } from '../../api/v2TracksideApScope'
 import type { TracksideApBusinessPage as NativeTracksidePage, TracksideApBusinessRow as NativeTracksideRow, TracksideApFilters, TracksideApInventorySummary } from '../../api/v2TracksideApScope'
@@ -276,6 +277,8 @@ const nativeLldpLoading = ref(false)
 const nativeLldpError = ref('')
 const nativeCollectionBusy = ref(false)
 const nativeCollectionError = ref('')
+const nativeHistorySiteId = computed(() => nativeScope.value?.siteId || '')
+const nativeHistoryLaunchId = computed(() => nativeScope.value?.launchId || '')
 const nativeLldpOpened = ref(false)
 const nativeNeighborDetail = ref<{ name: string; address: string; role: 'PRIMARY' | 'BACKUP' }>()
 const nativeNeighborBusy = ref(false)
@@ -2112,6 +2115,10 @@ onBeforeUnmount(() => {
           <el-button @click="loadNativeLldp()">返回首页</el-button>
           <el-button :disabled="nativeLldpPage.next_cursor === null" @click="nativeLldpPage.next_cursor !== null && loadNativeLldp(nativeLldpPage.next_cursor)">下一页</el-button>
         </template>
+        <V2CollectionHistoryPanel
+          v-if="nativeHistorySiteId && nativeDetailRow.switch_device_id != null && nativeDetailRow.switch_address_id != null"
+          :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="SWITCH_LLDP"
+          :device-id="nativeDetailRow.switch_device_id" :address-id="nativeDetailRow.switch_address_id" />
         <el-alert v-if="nativeDetailError" :title="nativeDetailError" type="warning" :closable="false" />
         <p v-if="nativeDetailLoading">正在读取 AP 资料…</p>
         <template v-else-if="nativeDetail">
@@ -2141,6 +2148,10 @@ onBeforeUnmount(() => {
             <el-button @click="loadNativeOptical()">返回首页</el-button>
             <el-button :disabled="nativeOpticalPage.next_cursor === null" @click="nativeOpticalPage.next_cursor !== null && loadNativeOptical(nativeOpticalPage.next_cursor)">下一页</el-button>
           </div>
+          <V2CollectionHistoryPanel
+            v-if="nativeHistorySiteId && nativeOpticalAddress"
+            :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="FIT_AP_OPTICAL"
+            :device-id="nativeDetailRow.fit_ap_id" :address-id="nativeOpticalAddress" />
         </template>
       </div>
     </NcFloatingWindow>
