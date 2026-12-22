@@ -119,8 +119,11 @@ def test_copy_reader_rejects_unapproved_identity_or_manifest(reader_copy, fault)
     assert _directory_rows(result.directory) == before
 
 
-@pytest.mark.parametrize("valid", [True, False])
-def test_product_copy_child_actual_private_pipe_and_http_never_selects_original(reader_copy, monkeypatch, valid):
+@pytest.mark.parametrize("valid, command", [
+    (True, {"command": "shutdown"}), (True, {"command": "export-static"}),
+    (True, {"command": "shutdown", "unexpected": True}), (False, None),
+])
+def test_product_copy_child_actual_private_pipe_and_http_never_selects_original(reader_copy, monkeypatch, valid, command):
     import os
     from contextlib import nullcontext
     from io import StringIO
@@ -177,15 +180,21 @@ def test_product_copy_child_actual_private_pipe_and_http_never_selects_original(
                 assert response.json()["items"][0]["name"] == "Copied switch"
                 assert httpx.post(base + _PREFIX + "/catalog/devices", json={}, headers=_HEADERS,
                                   timeout=5, trust_env=False).status_code == 405
-                sender.write('{"command":"shutdown"}\n')
+                sender.write(json.dumps(command) + "\n")
                 sender.flush()
             receiver.join(10)
         finally:
             sender.close()
             receiver.join(10)
-    assert not receiver.is_alive() and exit_codes == [0 if valid else 1]
+    clean = valid and command == {"command": "shutdown"}
+    assert not receiver.is_alive() and exit_codes == [0 if clean else 1]
     events = [json.loads(line) for line in output.getvalue().splitlines()]
-    assert events[-1] == {"event": "closed" if valid else "startup-blocked"}
+    if clean:
+        assert events[-1] == {"event": "closed"}
+    elif valid:
+        assert [event["event"] for event in events] == ["listening"]  # no false clean close
+    else:
+        assert events[-1] == {"event": "startup-blocked"}
     assert _directory_rows(f.source.directory) == source_before
     assert _directory_rows(result.directory) == copy_before
 
@@ -335,3 +344,62 @@ def test_copy_syslog_manifest_bound_saved_identity_and_bounded_cursor(reader_cop
             assert client.get(path, params=query, headers=_HEADERS).status_code == 503
     assert _directory_rows(f.source.directory) == source_before
     assert _directory_rows(result.directory) == copy_before
+
+
+def test_copy_shutdown_cancels_actual_sqlite_history_worker_and_drains(reader_copy, monkeypatch):
+    """Use real SQLite progress cancellation through the authenticated HTTP route."""
+    from contextlib import closing
+    from threading import Event, Thread
+    from netconsole.backend import v2_persistent_copy_catalog as copy_app
+
+    f, result, device, operator, record, stage, source_before, copy_before = reader_copy
+    stage(record)
+    entered, released = Event(), Event()
+    real_read = copy_app.read_history_index
+
+    def slow_read(site, selection, **kwargs):
+        # Synthetic workload stands in for a large History scan, but reads
+        # the actual independently approved immutable History connection.
+        with closing(site._open("history")) as db:
+            entered.set()
+            try:
+                db.execute("""WITH RECURSIVE rows(n) AS (
+                    VALUES(0) UNION ALL SELECT n+1 FROM rows WHERE n<1000000000
+                ) SELECT sum(n) FROM rows""").fetchone()
+            finally:
+                released.set()
+        return real_read(site, selection, **kwargs)
+
+    monkeypatch.setattr(copy_app, "read_history_index", slow_read)
+    query = {"site_id": str(result.site_id), "requested_launch_id": _LAUNCH,
+             "kind": "HEARTBEAT", "device_id": str(device), "address_id": "2", "role": "PRIMARY",
+             "received_from": "2026-12-22T00:00:00.000Z", "received_before": "2026-12-22T01:00:00.000Z"}
+    with reader.hold_approved_product_copy_reader(operator) as (enrollment, manifest):
+        with open_v2_stopped_copy_catalog(enrollment, manifest, session_token=_TOKEN, launch_id=_LAUNCH) as app:
+            with TestClient(app) as client:
+                responses = []
+                worker = Thread(target=lambda: responses.append(client.get(
+                    _PREFIX + "/history-index", params=query, headers=_HEADERS)), daemon=True)
+                worker.start()
+                try:
+                    assert entered.wait(3)
+                    assert not app.state.wait_copy_drained(0)
+                    app.state.begin_copy_shutdown()
+                    assert app.state.wait_copy_drained(3)
+                    assert released.wait(3)
+                    worker.join(3)
+                    assert not worker.is_alive() and responses[0].status_code == 503
+                    assert responses[0].json()["detail"] == "copied History metadata unavailable"
+                    assert client.get(_PREFIX + "/history-index", params=query, headers=_HEADERS).status_code == 503
+                    assert client.get(_PREFIX + "/ready", headers=_HEADERS).status_code == 503
+                finally:
+                    app.state.begin_copy_shutdown()
+                    worker.join(3)
+        # A later explicitly approved independent open works again. Closing
+        # the previous worker has not left its read scope or DB handle open.
+        monkeypatch.setattr(copy_app, "read_history_index", real_read)
+        with open_v2_stopped_copy_catalog(enrollment, manifest, session_token=_TOKEN, launch_id=_LAUNCH) as app:
+            with TestClient(app) as client:
+                assert client.get(_PREFIX + "/history-index", params=query, headers=_HEADERS).status_code == 200
+    assert _directory_rows(result.directory) == copy_before
+    assert _directory_rows(f.source.directory) == source_before

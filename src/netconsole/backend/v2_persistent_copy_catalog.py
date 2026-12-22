@@ -9,7 +9,7 @@ from contextlib import ExitStack, closing, contextmanager
 import re
 import sqlite3
 import socket
-from threading import Thread
+from threading import Event, Thread
 
 import uvicorn
 
@@ -70,6 +70,8 @@ def open_v2_stopped_copy_catalog(
         app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
         app.add_middleware(_ReadOnlyCopyMethods)
         app.add_middleware(DesktopSessionMiddleware, token=session_token)
+        app.state.begin_copy_shutdown = site.begin_shutdown
+        app.state.wait_copy_drained = site.wait_drained
         binding = {
             "model": "netconsole-v2-integer", "schema_version": 1,
             "site_id": encode_id(site.site_id), "launch_id": launch_id,
@@ -186,6 +188,8 @@ def open_v2_stopped_copy_catalog(
                 raise HTTPException(503, "copied History index unavailable; copy unchanged", headers=_NO_STORE) from None
             except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
                 raise HTTPException(503, "copied History metadata unavailable", headers=_NO_STORE) from None
+            if not site.active():
+                raise HTTPException(503, "stopped-copy lease ended", headers=_NO_STORE)
             return {
                 "site_id": encode_id(site.site_id), "launch_id": launch_id, "kind": kind,
                 "device_id": encode_id(selection.device_id), "address_id": encode_id(selection.address_id), "role": role,
@@ -222,6 +226,8 @@ def open_v2_stopped_copy_catalog(
                                     ids, strict=True)), role=role, received_utc=received_utc,
                 )
             except PermissionError:
+                if not site.active():
+                    raise HTTPException(503, "stopped-copy lease ended", headers=_NO_STORE) from None
                 raise HTTPException(403, "exact copied Heartbeat observation required", headers=_NO_STORE) from None
             except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
                 raise HTTPException(503, "copied Heartbeat Fact unavailable", headers=_NO_STORE) from None
@@ -271,6 +277,8 @@ def open_v2_stopped_copy_catalog(
                     received_before_ns=end, after=after, limit=limit,
                 )
             except PermissionError:
+                if not site.active():
+                    raise HTTPException(503, "stopped-copy lease ended", headers=_NO_STORE) from None
                 raise HTTPException(403, "exact copied Syslog cursor required", headers=_NO_STORE) from None
             except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
                 raise HTTPException(503, "copied Syslog Facts unavailable", headers=_NO_STORE) from None
@@ -329,6 +337,8 @@ def open_v2_stopped_copy_catalog(
                     )
                     page_meta = {"has_more": cursor is not None, "next_cursor": cursor}
             except PermissionError:
+                if not site.active():
+                    raise HTTPException(503, "stopped-copy lease ended", headers=_NO_STORE) from None
                 raise HTTPException(403, "exact completed copied Quick Ping scope required", headers=_NO_STORE) from None
             except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
                 raise HTTPException(503, "copied Quick Ping History unavailable", headers=_NO_STORE) from None
@@ -367,13 +377,19 @@ def serve_stopped_copy_from_parent(
             timeout_keep_alive=3, timeout_graceful_shutdown=5, limit_concurrency=16,
         ))
 
+        clean_shutdown = Event()
+
         def stop():
             try:
                 # No copy, export, mutation or collection commands exist.
-                read_control(control)
+                if read_control(control) == {"command": "shutdown"}:
+                    clean_shutdown.set()
             except (OSError, ValueError):
                 pass
             finally:
+                # Revoke the read lease before requesting server exit. SQLite
+                # work in a sync route checks cancellation on its own thread.
+                app.state.begin_copy_shutdown()
                 server.should_exit = True
 
         event(output, "listening", port=listener.getsockname()[1], site_id=str(enrollment.site_id),
@@ -381,7 +397,7 @@ def serve_stopped_copy_from_parent(
               launch_id=request["launch_id"], stopped_copy_readonly=True)
         Thread(target=stop, name="v2-copy-readonly-control", daemon=True).start()
         server.run(sockets=[listener])
-        if not server.started:
+        if not server.started or not clean_shutdown.is_set() or not app.state.wait_copy_drained():
             return 1
     event(output, "closed")
     return 0
