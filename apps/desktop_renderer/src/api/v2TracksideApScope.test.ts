@@ -24,3 +24,11 @@ it('scopes resource totals to exact site, launch and inventory filters without c
   expect(() => assertTracksideApSummary(scope, { ...summary, linked_ac_count: 3 })).toThrow()
   expect(() => assertTracksideApSummary(scope, { ...summary, launch_id: 'b'.repeat(32) })).toThrow()
 })
+
+it('uses the exact integer organization identity for same-name stations', () => {
+  const url = new URL(tracksideApPath(scope, undefined, { stationId: '9007199254740995' }), 'http://loopback')
+  expect(url.searchParams.get('station_id')).toBe('9007199254740995')
+  expect(url.searchParams.has('station')).toBe(false)
+  expect(() => tracksideApPath(scope, undefined, { station: 'same name', stationId: 1 })).toThrow()
+  expect(() => tracksideApPath(scope, undefined, { stationId: Number('9007199254740995') })).toThrow()
+})
