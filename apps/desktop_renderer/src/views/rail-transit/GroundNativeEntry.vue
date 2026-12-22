@@ -70,6 +70,22 @@ async function stopUnattended(): Promise<void> {
 const unattendedCanStop = computed(() => unattendedStatus.value?.state === 'OPEN' && unattendedBusy.value === '')
 const unattendedStateLabel = computed(() => ({ EMPTY: '未配置', OPEN: '运行中', DRAIN_PENDING: '停止中', DRAINED: '已停止', DRAIN_FAILED: '停止失败' } as Record<string, string>)[unattendedStatus.value?.state || ''] || '未读取')
 const unattendedOwnerCount = computed(() => unattendedStatus.value ? Object.values(unattendedStatus.value.owners).filter(owner => owner.configured).length : 0)
+const unattendedTaskStateLabel = (value: string): string => ({
+  ADMITTED: '已接纳', DISPATCH_CLAIMED: '已派发', RUNNING: '运行中', COMPLETED: '已完成',
+  RAW_ONLY: '仅原始数据', FAILED: '失败', CANCELLED: '已取消', DRAIN_UNCONFIRMED: '停止未确认',
+}[value] || value)
+const unattendedTaskOutcomeLabel = (value: string | null): string => ({
+  OBSERVED: '事实已观测', RAW_ONLY: '仅保留原始数据', FAILED: '失败', CANCELLED: '已取消', DRAIN_UNCONFIRMED: '停止未确认',
+}[value || ''] || '未结束')
+const unattendedOwnerLabel = (value: 'heartbeat' | 'syslog'): string => value === 'heartbeat' ? 'Heartbeat' : 'Syslog'
+const unattendedHistoryTasks = computed(() => (unattendedTasks.value?.other_runs || []).flatMap(run => run.tasks.map(task => ({
+  owner: unattendedOwnerLabel(run.owner),
+  taskId: String(task.task_id),
+  sessionId: String(task.session_id),
+  state: unattendedTaskStateLabel(task.state),
+  outcome: unattendedTaskOutcomeLabel(task.outcome),
+  factCount: task.fact_count,
+}))))
 watch([siteContextState, () => activeSiteContext.value?.siteId, () => activeSiteContext.value?.revision], () => { void refreshUnattended() })
 onMounted(() => { void refreshUnattended(); unattendedTimer = setInterval(() => { if (unattendedStatus.value?.state === 'OPEN') void refreshUnattended() }, 5000) })
 onBeforeUnmount(() => { unattendedRequest?.abort(); if (unattendedTimer) clearInterval(unattendedTimer) })
@@ -93,6 +109,11 @@ async function changeTab(tab: string | number) {
       <span v-if="unattendedTasks?.quick_ping_task.task">Quick Ping Task {{ unattendedTasks.quick_ping_task.task.task_id }} · {{ unattendedTasks.quick_ping_task.task.persisted_state }}</span>
       <button type="button" :disabled="unattendedBusy !== ''" @click="refreshUnattended">刷新统一状态</button>
       <button type="button" :disabled="!unattendedCanStop" @click="stopUnattended">停止并等待所有者排空</button>
+    </div>
+    <div v-if="unattendedHistoryTasks.length" class="v2-unattended-history" data-testid="v2-unattended-history-feedback" aria-label="已持久化无人值守任务">
+      <span v-for="task in unattendedHistoryTasks" :key="`${task.owner}-${task.taskId}-${task.sessionId}`">
+        {{ task.owner }} Task {{ task.taskId }} · {{ task.state }} · {{ task.outcome }} · Facts {{ task.factCount ?? '—' }}
+      </span>
     </div>
     <p v-if="unattendedError" role="alert">{{ unattendedError }}</p>
   </section>
@@ -121,5 +142,6 @@ async function changeTab(tab: string | number) {
 .v2-unattended-control span { color: var(--nc-text-secondary, #606266); font-size: 12px; }
 .v2-unattended-control button { padding: 4px 8px; border: 1px solid var(--nc-border, #dcdfe6); border-radius: 4px; background: transparent; cursor: pointer; }
 .v2-unattended-control button:disabled { cursor: not-allowed; opacity: .55; }
+.v2-unattended-history { display: flex; flex-wrap: wrap; gap: 6px 12px; padding: 0 10px; color: var(--nc-text-secondary, #606266); font-size: 12px; }
 .v2-unattended-shell > p { margin: 0; color: var(--el-color-danger, #f56c6c); }
 </style>

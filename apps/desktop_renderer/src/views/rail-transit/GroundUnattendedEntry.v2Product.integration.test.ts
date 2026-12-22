@@ -15,6 +15,7 @@ const runtime = vi.hoisted(() => ({
   config: { hostType: 'electron', apiBaseUrl: 'http://127.0.0.1:49991', apiToken: 'synthetic-native-session' } as Omit<ActiveRuntimeConfig, 'integerPersistentReadOnly'> & { integerPersistentReadOnly?: ActiveRuntimeConfig['integerPersistentReadOnly'] },
   listeners: new Set<(status: BackendStatus) => void>(),
   requests: [] as { path: string; query: URLSearchParams; method: string; signal?: AbortSignal | null }[],
+  taskRuns: [] as unknown[],
 }))
 vi.mock('../../router/v2ProductGuard', () => ({ isV2ProductMode: () => runtime.product }))
 vi.mock('../../platform/runtime', async importOriginal => ({
@@ -76,7 +77,7 @@ function installTransport() {
           ac_fit_ap_resources: { configured: true, state: 'READY', drain: 'UNCONFIRMED' },
         } })
       case 'unattended/tasks': return response({ ...binding, state: 'OPEN', availability: 'ALL_CONFIGURED', terminal_for_launch: false, aggregate_start_available: false,
-        coverage: 'CURRENT_HOST_BOUND_ONLY', quick_ping_task: { status: 'NOT_BOUND', task: null }, other_runs: [],
+        coverage: 'CURRENT_HOST_BOUND_ONLY', quick_ping_task: { status: 'NOT_BOUND', task: null }, other_runs: runtime.taskRuns,
         owners: {
           quick_ping: { configured: true, state: 'RUNNING', drain: 'UNCONFIRMED' }, heartbeat: { configured: true, state: 'RUNNING', drain: 'UNCONFIRMED' },
           syslog: { configured: true, state: 'RUNNING', drain: 'UNCONFIRMED' }, fit_ap_optical: { configured: true, state: 'READY', drain: 'UNCONFIRMED' },
@@ -149,6 +150,7 @@ beforeEach(() => {
   runtime.product = true
   runtime.config.integerPersistentReadOnly = scope
   runtime.requests.length = 0
+  runtime.taskRuns = []
   runtime.listeners.clear()
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: siteId, display_name: 'Synthetic site', revision: launchId })
@@ -160,6 +162,23 @@ afterEach(() => {
 })
 
 describe('GroundUnattendedEntry V2 product integration — actual mature native pages', () => {
+  it('shows persisted Heartbeat and Syslog task outcomes returned by the formal V2 Tasks caller', async () => {
+    runtime.taskRuns = [
+      { owner: 'heartbeat', identity_origin: 'HOST_BOUND_RUN', run_id: 7, session_id: null, tasks_binding: 'READ', tasks: [
+        { task_id: 8, session_id: 9, operation: 'HEARTBEAT', state: 'COMPLETED', outcome: 'OBSERVED', fact_count: 1 },
+      ] },
+      { owner: 'syslog', identity_origin: 'HOST_BOUND_RUN', run_id: 10, session_id: 11, tasks_binding: 'READ', tasks: [
+        { task_id: 12, session_id: 11, operation: 'SYSLOG', state: 'RAW_ONLY', outcome: 'RAW_ONLY', fact_count: 0 },
+      ] },
+    ]
+    const wrapper = await openPage('heartbeat')
+    try {
+      await vi.waitFor(() => expect(wrapper.find('[data-testid="v2-unattended-history-feedback"]').exists()).toBe(true))
+      expect(wrapper.get('[data-testid="v2-unattended-history-feedback"]').text()).toContain('Heartbeat Task 8 · 已完成 · 事实已观测 · Facts 1')
+      expect(wrapper.get('[data-testid="v2-unattended-history-feedback"]').text()).toContain('Syslog Task 12 · 仅原始数据 · 仅保留原始数据 · Facts 0')
+    } finally { wrapper.unmount() }
+  })
+
   it('mounts the actual native Heartbeat route, polls only while visible, and reads durable facts after stop', async () => {
     const wrapper = await openPage('heartbeat')
     try {
