@@ -86,8 +86,16 @@ async function buildStaticProduct() {
 export async function buildV2Product(outputRoot = resolve(appRoot, '..', '..', 'dist', 'v2-product-app')) {
   const productApp = resolve(outputRoot)
   const { version } = JSON.parse(await readFile(resolve(appRoot, 'package.json'), 'utf8'))
+  const productLauncher = [
+    "import { startSelectedV2Product } from './src/main/v2-product-entry.ts'",
+    'void startSelectedV2Product()',
+  ].join('\n')
   await Promise.all([
-    build({ ...common, entryPoints: [resolve(appRoot, 'src/main/v2-product-entry.ts')],
+    build({ ...common, stdin: {
+      contents: productLauncher,
+      resolveDir: appRoot,
+      sourcefile: 'v2-product-launcher.ts',
+    },
       outfile: resolve(productApp, 'dist/main/index.cjs') }),
     build({ ...common, entryPoints: [resolve(appRoot, 'src/preload/persistent-catalog.ts')],
       outfile: resolve(productApp, 'dist/preload/persistent-catalog.cjs') }),

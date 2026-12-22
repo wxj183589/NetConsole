@@ -144,6 +144,38 @@ it('shows organizations only through the existing persistent view and keeps exac
   wrapper.unmount()
 })
 
+it('keeps earlier organization rows when loading the next bounded page', async () => {
+  const siteId = '1'
+  const launchId = 'a'.repeat(32)
+  mocks.listIntegerCatalogDevices.mockResolvedValue({
+    site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false,
+  })
+  mocks.listIntegerCatalogOrganizations
+    .mockResolvedValueOnce({
+      site_id: siteId, launch_id: launchId, next_cursor: '10', has_more: true,
+      items: [{ org_id: '10', parent_org_id: null, name: 'Line', kind: 'line' }],
+    })
+    .mockResolvedValueOnce({
+      site_id: siteId, launch_id: launchId, next_cursor: null, has_more: false,
+      items: [{ org_id: '11', parent_org_id: '10', name: 'Station', kind: 'station' }],
+    })
+  const wrapper = mount(V2IntegerDeviceManagementView, {
+    props: { expectedSiteId: siteId, expectedLaunchId: launchId, persistentReadOnly: true },
+    global: { stubs: { NcDataTable: tableStub, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
+  })
+  await flushPromises()
+  const details = wrapper.get('details')
+  expect(details.text()).toContain('Line')
+  await details.get('button').trigger('click')
+  await flushPromises()
+  expect(details.text()).toContain('Line')
+  expect(details.text()).toContain('Station')
+  expect(mocks.listIntegerCatalogOrganizations).toHaveBeenNthCalledWith(2, siteId, {
+    afterId: '10', signal: expect.any(AbortSignal),
+  })
+  wrapper.unmount()
+})
+
 it('identifies the Electron V2 product slice without changing the read-only data contract', async () => {
   mocks.listIntegerCatalogDevices.mockResolvedValue({
     site_id: '1', launch_id: 'a'.repeat(32), items: [], next_cursor: null, has_more: false,

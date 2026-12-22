@@ -130,7 +130,7 @@ async function loadOrganizations(afterId?: IntegerWireId): Promise<void> {
     if (String(result.site_id) !== selectedSite || result.launch_id !== selectedLaunch) {
       throw new Error('组织目录绑定与当前局点不匹配')
     }
-    organizations.value = result.items
+    organizations.value = afterId === undefined ? result.items : [...organizations.value, ...result.items]
     nextOrganization.value = result.has_more ? result.next_cursor : null
   } catch (cause) {
     if (!request.signal.aborted) organizationError.value = apiErrorDetail(cause).message
