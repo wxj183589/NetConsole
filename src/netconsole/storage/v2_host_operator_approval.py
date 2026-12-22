@@ -36,6 +36,7 @@ class CatalogHostApproval:
     syslog_history_reader: object | None = None
     heartbeat_application_factory: ApplicationFactory | None = None
     heartbeat_history_reader: object | None = None
+    fit_ap_optical_owner: object | None = None
 
     def __post_init__(self) -> None:
         for factory in (

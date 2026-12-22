@@ -14,6 +14,7 @@ from netconsole.backend.v2_product_quick_ping_approval import (
     _hold_product_quick_ping_history_approval, read_product_prior_quick_ping_history, read_product_quick_ping_approval,
 )
 from netconsole.backend.v2_product_quick_ping_completion import persist_product_quick_ping_completion
+from netconsole.backend.v2_product_fit_ap_optical_approval import ProductFitApOpticalOwner
 from netconsole.backend.v2_product_heartbeat_approval import bind_product_heartbeat_factory
 from netconsole.backend.v2_product_heartbeat_history_approval import bind_product_heartbeat_history
 from netconsole.backend.v2_product_syslog_approval import ProductSyslogFactory, bind_product_syslog_factory
@@ -21,6 +22,8 @@ from netconsole.backend.v2_product_syslog_history_approval import bind_product_s
 from netconsole.backend.v2_product_syslog_evidence import (
     ProtectedSyslogSegmentEvidence, verify_native_syslog_enrollment,
 )
+from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+from netconsole.application.rail_transit.v2_persistent_fit_ap import H3cOpticalSession
 from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatalogEnrollment
 from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt, ApprovedCatalogSelection, _hex
 from netconsole.storage.v2_host_operator_approval import CatalogHostApproval, _read_product_syslog_revision
@@ -89,8 +92,25 @@ class ProductSyslogApprovalProvider:
 class ProductCollectorApprovalProvider:
     """Connect first-party collectors without a renderer-specified resource."""
 
-    def __init__(self, syslog_builder: SyslogApprovalBuilder | None = None) -> None:
+    def __init__(
+        self, syslog_builder: SyslogApprovalBuilder | None = None, *,
+        fit_ap_optical_session: H3cOpticalSession | None = None,
+        fit_ap_optical_budget: ResourceBudget | None = None,
+        fit_ap_optical_sample: Callable[[], ResourceSample] | None = None,
+    ) -> None:
         self._syslog = ProductSyslogApprovalProvider(syslog_builder)
+        # An independently authorized Host may inject an already-open
+        # session. The default packaged provider creates no H3C connection.
+        if fit_ap_optical_session is not None and (
+            not callable(getattr(fit_ap_optical_session, "send_command_timing", None))
+            or type(fit_ap_optical_budget) is not ResourceBudget or not callable(fit_ap_optical_sample)
+        ):
+            raise TypeError("product FIT-AP optical requires a Host session and resource evidence")
+        if fit_ap_optical_session is None and (
+            fit_ap_optical_budget is not None or fit_ap_optical_sample is not None
+        ):
+            raise TypeError("product FIT-AP optical resource evidence alone confers no session")
+        self._optical = (fit_ap_optical_session, fit_ap_optical_budget, fit_ap_optical_sample)
 
     def bind(
         self, selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, launch_id: str, *,
@@ -104,6 +124,16 @@ class ProductCollectorApprovalProvider:
         syslog_history = bind_product_syslog_history(selection, receipt, launch_id)
         heartbeat = bind_product_heartbeat_factory(selection, receipt, launch_id) if allow_launch_bound else None
         heartbeat_history = bind_product_heartbeat_history(selection, receipt, launch_id)
+        optical = None
+        session, budget, sample = self._optical
+        if allow_launch_bound and session is not None:
+            try:
+                optical = ProductFitApOpticalOwner(
+                    selection, receipt, launch_id, session=session, budget=budget, sample=sample,
+                )
+            except (OSError, ValueError, TypeError, RuntimeError):
+                # A missing or revoked optical grant must not block Catalog.
+                pass
         prior_history = None
         try:
             with _hold_product_quick_ping_history_approval(selection, receipt, launch_id) as approved_history:
@@ -124,10 +154,17 @@ class ProductCollectorApprovalProvider:
             # An unavailable or malformed Quick Ping grant never enables a
             # writable operation and leaves the existing Catalog lease intact.
             live_catalog = heartbeat.live_static_enrollment if heartbeat is not None else syslog_live
+            if live_catalog is None and optical is not None:
+                live_catalog = optical.live_static_enrollment
+            if optical is not None and optical.live_static_enrollment != live_catalog:
+                optical = None
             if syslog_live is not None and syslog_live != live_catalog:
                 syslog = None
                 syslog_factory = None
-            if prior_history is None and syslog_history is None and heartbeat is None and heartbeat_history is None:
+            if (
+                prior_history is None and syslog_history is None and heartbeat is None and heartbeat_history is None
+                and optical is None
+            ):
                 return syslog, live_catalog
             return CatalogHostApproval(
                 syslog_application_factory=syslog_factory,
@@ -135,6 +172,7 @@ class ProductCollectorApprovalProvider:
                 syslog_history_reader=syslog_history,
                 heartbeat_application_factory=heartbeat,
                 heartbeat_history_reader=heartbeat_history,
+                fit_ap_optical_owner=optical,
             ), live_catalog
 
         def revalidate_quick_ping():
@@ -161,6 +199,8 @@ class ProductCollectorApprovalProvider:
             heartbeat = None
         if syslog_live is not None and syslog_live != live_catalog:
             syslog_factory = None
+        if optical is not None and optical.live_static_enrollment != live_catalog:
+            optical = None
         return CatalogHostApproval(
             quick_ping_application_factory=quick_ping_factory,
             syslog_application_factory=syslog_factory,
@@ -169,4 +209,5 @@ class ProductCollectorApprovalProvider:
             syslog_history_reader=syslog_history,
             heartbeat_application_factory=heartbeat,
             heartbeat_history_reader=heartbeat_history,
+            fit_ap_optical_owner=optical,
         ), live_catalog

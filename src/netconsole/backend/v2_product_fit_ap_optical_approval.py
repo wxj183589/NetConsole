@@ -142,6 +142,14 @@ class ProductFitApOpticalOwner:
     def request_shutdown(self) -> None:
         self._stop.set()
 
+    @property
+    def shutdown_drained(self) -> bool:
+        """No in-flight native run or live read; the session remains Host-owned."""
+        if not self._stop.is_set() or not self._lock.acquire(blocking=False):
+            return False
+        self._lock.release()
+        return True
+
     def _claim(self, grant, profile) -> None:
         slot = grant.slot
         name = f"fit-ap-optical-{slot.capture.target.site_id}-{slot.capture.session_id}-{slot.capture.sequence}-consumed.proof"
@@ -197,6 +205,8 @@ class ProductFitApOpticalOwner:
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("FIT-AP optical current read waits for its finite run")
         try:
+            if self._stop.is_set():
+                raise RuntimeError("FIT-AP optical owner is stopping")
             slot = self._grant.slot
             enrollment = slot.target.reservation.enrollment
             with (
