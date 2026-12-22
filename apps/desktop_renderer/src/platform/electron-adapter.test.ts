@@ -136,6 +136,7 @@ it('preserves only exact approved V2 native collection scopes', async () => {
     integerPersistentReadOnly: { siteId: '9007199254740993', launchId: '9'.repeat(32) },
     v2NativeCollectionScopes: [
       { operation: 'fit-ap' as const, deviceId: '41', addressId: '43' },
+      { operation: 'switch-port-inventory' as const, deviceId: '51', addressId: '53' },
       { operation: 'ac-fit-ap-resources' as const, deviceId: '61', addressId: '63' },
     ],
   }
