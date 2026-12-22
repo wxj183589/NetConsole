@@ -1,9 +1,10 @@
 import type { OwnedPersistentCatalog } from './persistent-catalog-launch.mjs'
 export function runCatalogSiteWindows(options: {
   launch: (siteId?: string) => Promise<OwnedPersistentCatalog>
-  present: (owned: OwnedPersistentCatalog) => Promise<string | undefined>
+  present: (owned: OwnedPersistentCatalog, context?: { canReturnToSource: true }) => Promise<string | undefined>
   isStopping: () => boolean
   onCloseUnconfirmed?: (context?: { copyReadonly: true; terminal: boolean }) => Promise<void>
+  onReturnUnavailable?: () => Promise<void>
 }): Promise<void>
 
 export function bindCatalogWindowTitle(window: Electron.BrowserWindow, owned: OwnedPersistentCatalog, surface: 'catalog' | 'product'): void
@@ -13,3 +14,8 @@ export function catalogNativeLaunchPreparationMenu(showNotice: (notice: Electron
 export function catalogCollectorSourcePreparationMenu(showNotice: (notice: Electron.MessageBoxOptions) => void, packaged?: boolean): Electron.MenuItemConstructorOptions
 export function catalogSyslogPreparationMenu(showNotice: (notice: Electron.MessageBoxOptions) => void, packaged?: boolean): Electron.MenuItemConstructorOptions
 export function catalogStaticImportPreparationMenu(showNotice: (notice: Electron.MessageBoxOptions) => void, packaged?: boolean): Electron.MenuItemConstructorOptions
+
+export function requestReturnFromStoppedCopy(options: {
+  owned: OwnedPersistentCatalog; canReturnToSource: boolean; isCurrent: () => boolean;
+  confirm: () => Promise<boolean>;
+}): Promise<'return-to-source' | undefined>

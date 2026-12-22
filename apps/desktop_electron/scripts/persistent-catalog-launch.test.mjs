@@ -529,3 +529,87 @@ input.on('line', line => {
     await rmdir(root)
   }
 })
+
+test('native copy return performs three separate authenticated child launches with exact process closure', {
+  skip: process.platform === 'win32' || /\s/u.test(process.execPath),
+}, async () => {
+  const { runCatalogSiteWindows } = await import('./persistent-catalog-switch.mjs')
+  const root = await mkdtemp(join(tmpdir(), 'netconsole-v2-copy-return-'))
+  const executable = join(root, 'synthetic-copy-return.mjs')
+  const digest = 'd'.repeat(64)
+  const localSite = '9007199254740993'
+  const copiedSite = '9007199254740994'
+  await writeFile(executable, `#!${process.execPath}
+import {createServer} from 'node:http'
+import {createInterface} from 'node:readline'
+const input = createInterface({input:process.stdin})
+let server
+const emit = event => process.stdout.write(JSON.stringify(event) + '\\n')
+input.on('line', line => {
+  const command = JSON.parse(line)
+  if (!server) {
+    const copy = command.copy_reader_digest === '${digest}'
+    if (copy ? command.requested_site_id !== undefined :
+        command.copy_reader_digest !== undefined ||
+        (command.requested_site_id !== undefined && command.requested_site_id !== '${localSite}')) {
+      process.exitCode = 2; input.close(); return
+    }
+    const siteId = copy ? '${copiedSite}' : '${localSite}'
+    server = createServer((req, res) => {
+      if (req.url !== '/api/v2/integer/ready' || req.headers['x-netconsole-session'] !== command.session_token) {
+        res.writeHead(403).end(); return
+      }
+      res.setHeader('Cache-Control', 'no-store')
+      res.end(JSON.stringify({model:'netconsole-v2-integer',schema_version:1,status:'ready',
+        profile:'persistent-readonly',site_id:siteId,launch_id:command.launch_id,
+        ...(copy ? {stopped_copy_readonly:true} : {})}))
+    })
+    server.listen(0,'127.0.0.1', () => emit({event:'listening',port:server.address().port,
+      site_id:siteId,site_choices:[siteId],requested_launch_id:command.launch_id,launch_id:command.launch_id,
+      ...(copy ? {stopped_copy_readonly:true} : {
+        copy_reader_scope:{digest:'${digest}',site_id:'${copiedSite}',directory:process.cwd()}
+      })}))
+  } else if (command.command === 'shutdown') {
+    input.close(); server.close(() => emit({event:'closed'})); server.closeAllConnections()
+  }
+})
+`, {mode: 0o700})
+  const approval = {operatorDirectory: join(root, 'NetConsole-V2-Operator'), pythonExecutable: executable, backendSourceRoot: root}
+  const owners = []
+  try {
+    await runCatalogSiteWindows({
+      isStopping: () => false,
+      launch: async requestedSiteId => {
+        if (owners.length) assert.equal((await owners.at(-1).getBackendStatus()).state, 'stopped')
+        const owner = await launchApprovedCatalog(approval, requestedSiteId?.startsWith('copy:')
+          ? {surface: 'product', copyReaderDigest: requestedSiteId.slice(5), timeoutMs: 3000}
+          : {surface: 'product', requestedSiteId, timeoutMs: 3000})
+        owners.push(owner)
+        return owner
+      },
+      present: async (owner, context) => {
+        assert.equal((await owner.getBackendStatus()).state, 'ready')
+        if (owners.length === 1) return 'copy:' + owner.copyReaderScope.digest
+        if (owners.length === 2) {
+          assert.equal(owner.siteId, copiedSite)
+          assert.equal(owner.copyReadonly, true)
+          assert.equal(owner.exportStaticSnapshot, undefined)
+          assert.deepEqual(context, {canReturnToSource: true})
+          return 'return-to-source'
+        }
+        assert.equal(owner.siteId, localSite)
+        assert.equal(owner.copyReadonly, false)
+        assert.equal(context, undefined)
+        return undefined
+      },
+    })
+    assert.deepEqual(owners.map(owner => owner.siteId), [localSite, copiedSite, localSite])
+    assert.equal(new Set(owners.map(owner => owner.launchId)).size, 3)
+    assert.equal(new Set(owners.map(owner => owner.token)).size, 3)
+    for (const owner of owners) assert.equal((await owner.getBackendStatus()).state, 'stopped')
+  } finally {
+    for (const owner of owners) await owner.close().catch(() => undefined)
+    await unlink(executable)
+    await rmdir(root)
+  }
+})
