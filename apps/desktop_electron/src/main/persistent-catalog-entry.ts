@@ -46,7 +46,7 @@ export async function startSelectedPersistentCatalog(
     const approved = await loadApproved()
     if (!approved || !('operatorDirectory' in approved)) throw new Error('Catalog activation unavailable')
     await runCatalogSiteWindows({
-      launch: (requestedSiteId) => launchApprovedCatalog(approved, { requestedSiteId }),
+      launch: (requestedSiteId) => launchApprovedCatalog(approved, { requestedSiteId, surface }),
       present: (owned) => presentPersistentCatalog(owned, window => { currentWindow = window }, () => stopping, surface),
       isStopping: () => stopping,
     })

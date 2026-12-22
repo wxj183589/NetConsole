@@ -6,6 +6,7 @@ from ipaddress import ip_address
 import json
 from pathlib import Path
 import os
+import re
 import sqlite3
 
 from netconsole.core.runtime_environment import runtime_mode, test_data_root_base
@@ -18,6 +19,54 @@ from netconsole.core.v2_static_snapshot_validation import (
 )
 
 _SCHEMA_VERSION = 3
+
+# Additive capabilities for new operator-built sites, not a version migration.
+_QUICK_PING_ADMISSION_DDL = """CREATE TABLE quick_ping_admissions (
+    admission_id INTEGER PRIMARY KEY CHECK(admission_id > 0),
+    session_id INTEGER NOT NULL UNIQUE REFERENCES sessions(session_id),
+    device_id INTEGER NOT NULL CHECK(device_id > 0),
+    address_id INTEGER NOT NULL CHECK(address_id > 0),
+    role TEXT NOT NULL CHECK(role IN ('PRIMARY','BACKUP'))
+) STRICT"""
+_QUICK_PING_FACTS_DDL = """CREATE TABLE quick_ping_facts (
+    session_id INTEGER NOT NULL CHECK(session_id > 0),
+    probe_sequence INTEGER NOT NULL CHECK(probe_sequence BETWEEN 0 AND 2),
+    site_id INTEGER NOT NULL CHECK(site_id > 0),
+    task_id INTEGER NOT NULL CHECK(task_id > 0),
+    source_id INTEGER NOT NULL CHECK(source_id > 0),
+    generation_id INTEGER NOT NULL CHECK(generation_id > 0),
+    device_id INTEGER NOT NULL CHECK(device_id > 0),
+    address_id INTEGER NOT NULL CHECK(address_id > 0),
+    role TEXT NOT NULL CHECK(role IN ('PRIMARY','BACKUP')),
+    received_at TEXT NOT NULL,
+    outcome TEXT NOT NULL CHECK(outcome IN ('REPLY','NO_REPLY')),
+    rtt_ms REAL,
+    receipt_sha256 TEXT NOT NULL CHECK(length(receipt_sha256) = 64),
+    run_sha256 TEXT NOT NULL CHECK(length(run_sha256) = 64),
+    launch_id TEXT NOT NULL CHECK(length(launch_id) = 32),
+    CHECK((outcome='REPLY' AND rtt_ms IS NOT NULL AND rtt_ms BETWEEN 0 AND 60000)
+       OR (outcome='NO_REPLY' AND rtt_ms IS NULL)),
+    PRIMARY KEY(session_id, probe_sequence)
+) STRICT, WITHOUT ROWID"""
+_FORMAL_QUICK_PING_SCHEMA = {
+    "tasks": ("quick_ping_admissions", _QUICK_PING_ADMISSION_DDL),
+    "history": ("quick_ping_facts", _QUICK_PING_FACTS_DDL),
+}
+
+
+def _verify_formal_quick_ping_schema(connection: sqlite3.Connection, domain: str) -> None:
+    table, ddl = _FORMAL_QUICK_PING_SCHEMA[domain]
+    schema = connection.execute(
+        "SELECT sql FROM sqlite_schema WHERE type='table' AND name=?", (table,),
+    ).fetchone()
+    if schema is None or re.sub(r"\s+", " ", schema[0]) != re.sub(r"\s+", " ", ddl):
+        raise ValueError(f"Quick Ping {domain} schema not independently provisioned; existing data was not upgraded")
+    if connection.execute(
+        "SELECT 1 FROM sqlite_schema WHERE type='trigger' AND tbl_name=?", (table,),
+    ).fetchone():
+        raise ValueError(f"Quick Ping {domain} schema cannot contain triggers")
+
+
 _STORES = {
     "static": """
         CREATE TABLE organizations (
@@ -641,12 +690,14 @@ def _create_new_site(site: IntegerSite, *, snapshot: StaticSnapshotPreflight | N
 
 def _build_integer_site(
     folder: Path, site_id: int, *, snapshot: StaticSnapshotPreflight | None = None,
-    include_heartbeat_test_history: bool = False,
+    include_heartbeat_test_history: bool = False, include_formal_quick_ping: bool = False,
 ) -> None:
     """Build one already-admitted directory with the canonical V2 foundation."""
     site_id = require_id(site_id)
     if not isinstance(folder, Path) or not folder.is_dir():
         raise ValueError("integer site build directory must already exist")
+    if include_formal_quick_ping and (include_heartbeat_test_history or any(folder.iterdir())):
+        raise ValueError("formal Quick Ping provisioning requires a fresh non-TEST stage")
     if include_heartbeat_test_history:
         _scoped(folder.parent)
         if folder.name != str(site_id) or safe_path(folder) != folder:
@@ -660,6 +711,8 @@ def _build_integer_site(
                 "domain TEXT NOT NULL, version INTEGER NOT NULL) STRICT;" + schema,
             )
             connection.execute("INSERT INTO site_meta VALUES (?, ?, ?)", (site_id, domain, _SCHEMA_VERSION))
+            if include_formal_quick_ping and domain in _FORMAL_QUICK_PING_SCHEMA:
+                connection.execute(_FORMAL_QUICK_PING_SCHEMA[domain][1])
             if include_heartbeat_test_history and domain == "history":
                 connection.execute(_HEARTBEAT_TEST_HISTORY_DDL)
             if snapshot is not None and domain == "static":

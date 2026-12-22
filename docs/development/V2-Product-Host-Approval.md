@@ -1,0 +1,41 @@
+# Product host approvals and Quick Ping admission
+
+The first-party Windows V2 product source launcher selects
+`netconsole.backend.v2_persistent_product_child` and sets Desktop mode itself.
+The legacy and standalone read-only Catalog launchers do not inherit this
+mode or construct a product collector. Product selection requires the fixed
+protected operator profile. Direct receipt hand-offs and roster alternatives
+do not get a product collector.
+
+The fixed primary Catalog receipt directory may contain one separately
+provisioned `product-quick-ping-approval.json`. This is not a renderer DTO,
+nor is it created by starting the application. The protected native reader
+pins the directory's identity, validates the file's ACL, and requires a
+bounded canonical JSON object with precisely these fields:
+
+- `kind`: `netconsole-v2-product-quick-ping-approval`; `schema`: integer 1.
+- `site_id`: exact decimal string from the primary enrollment; `root_volume_id`,
+  `root_file_id`, and `ready_marker_sha256`: exact primary receipt witnesses.
+- `static_file_id`, `guard_file_id`, `tasks_file_id`, `history_file_id` and
+  `raw_directory_id`: distinct, existing native file or directory IDs.
+- `admission_id`, `source_id`, `generation_id`, `device_id`, `address_id`,
+  `task_id`, and `session_id`: canonical V2 wire IDs for an existing admitted
+  task; `role` and `approved_address`: exact approved management role and IP.
+- `slots`: four to eight ordered pairs of distinct pre-provisioned Raw file
+  and receipt file IDs, numbered by the existing task/session Raw contract.
+
+The secure reader never discovers, creates, or exports an authorization.
+The product first binds the receipt to the current launch, and only switches
+to the independently pinned Static-only reader when the grant checks out.
+This separates the Catalog's Windows read pins from the collector's Tasks
+and History files. An explicit authenticated start rechecks the original
+grant before constructing the native Quick Ping application, which validates
+the actual admission, current Static target, guard, and Raw objects. The
+existing one-shot dispatch transaction still prevents replay. No receipt or
+collector can be installed through the Catalog API, stdin DTO, environment,
+or UI. Missing or rejected grants leave the full read-only Catalog intact.
+
+Receipt issuance, native slot provisioning, actual Windows product packages,
+and acceptance on a real field device are separate work and are not implied
+by this source path. A Syslog receipt remains a separate owner-approved set of
+operator settings and requires its own first-party durable owner.

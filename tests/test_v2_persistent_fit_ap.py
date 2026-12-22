@@ -123,3 +123,51 @@ def test_caller_failure_releases_guard(enrolled_fit_ap):
     with pytest.raises(RuntimeError, match="caller failed"), fit_ap.hold_persistent_fit_ap_target(approval):
         raise RuntimeError("caller failed")
     assert events == ["acquired", "released"]
+
+
+@pytest.mark.parametrize("case", ["valid", "wrong_scope", "bad_readback", "unparsed"])
+def test_desktop_optical_projects_only_verified_scoped_raw(enrolled_fit_ap, case):
+    from hashlib import sha256
+
+    _, approval, events, *_ = enrolled_fit_ap
+    trace = []
+    raw = (
+        b"GigabitEthernet1/0/2 transceiver diagnostic information:\r\n"
+        b"Current diagnostic parameters:\r\n"
+        b"Temp.(C) Voltage(V) Bias(mA) RX power(dBm) TX power(dBm)\r\n"
+        b"43       3.31       6.10     -7.55         -6.09\r\n"
+    ) if case != "unparsed" else b"Command rejected"
+
+    def collect(address):
+        assert address == approval.approved_address
+        assert events == ["acquired"]
+        trace.append("collect")
+        return raw
+
+    def persist(capture, payload):
+        assert capture.target == approval.request and capture.session_id == 12
+        trace.append("raw")
+        if case == "wrong_scope":
+            capture = replace(capture, sequence=2)
+        return fit_ap.FitApOpticalRawReceipt(capture, sha256(payload).hexdigest(), len(payload))
+
+    def read_verified(receipt):
+        assert receipt.capture.sequence == 1
+        assert events == ["acquired"]
+        trace.append("read")
+        return raw if case != "bad_readback" else b"wrong"
+
+    def publish(receipt, rows):
+        assert events == ["acquired"]
+        assert receipt.capture.target == approval.request and len(rows) == 1
+        trace.append("facts")
+
+    port = fit_ap.TrustedFitApOpticalPort(approval, 12, collect, persist, read_verified, publish)
+    if case == "valid":
+        assert fit_ap.run_persistent_fit_ap_optical(port, sequence=1) == 1
+        assert trace == ["collect", "raw", "read", "facts"]
+    else:
+        with pytest.raises(ValueError):
+            fit_ap.run_persistent_fit_ap_optical(port, sequence=1)
+        assert trace == (["collect", "raw"] if case == "wrong_scope" else ["collect", "raw", "read"])
+    assert events == ["acquired", "released"]

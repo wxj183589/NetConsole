@@ -196,7 +196,9 @@ def test_syslog_product_readback_requires_host_factory_and_keeps_lifecycle_host_
     class ApprovedSyslog:
         state = SimpleNamespace(value="READY")
         address = tcp_address = udp_address = None
-        loss_snapshot = {"capacity_rejections": 0}
+
+        def loss_snapshot(self):
+            return {"capacity_rejections": 0}
 
         def readback(self):
             calls.append("readback")

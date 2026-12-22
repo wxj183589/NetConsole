@@ -50,8 +50,9 @@ def test_mock_staging_builds_current_foundation_without_operator_admission(
     stage = bootstrap._new_stage(root, int(site_id))
     bootstrap.foundation._build_integer_site(
         stage, int(site_id), snapshot=bootstrap.preflight_static_snapshot(snapshot, expected_site_id=int(site_id)),
+        include_formal_quick_ping=True,
     )
-    bootstrap._verify_built_site(stage, int(site_id))
+    bootstrap._verify_built_site(stage, int(site_id), require_formal_quick_ping=True)
 
     assert {path.name for path in stage.iterdir()} == {
         "static.sqlite3", "dynamic.sqlite3", "tasks.sqlite3", "history.sqlite3", "ready",
@@ -64,6 +65,23 @@ def test_mock_staging_builds_current_foundation_without_operator_admission(
         assert connection.execute("SELECT version FROM site_meta").fetchone() == (3,)
     assert not (root / str(site_id)).exists()
     assert not (root / bootstrap.PERSISTENT_MARKER_NAME).exists()
+
+
+def test_existing_v2_history_is_not_silently_provisioned(tmp_path):
+    existing = tmp_path / "previous-v2"
+    existing.mkdir()
+    bootstrap.foundation._build_integer_site(existing, 1)
+    with sqlite3.connect(existing / "history.sqlite3") as db:
+        db.execute(
+            "INSERT INTO device_events(device_id,session_id,observed_at_ns,event_kind) VALUES (1,2,3,'keep')",
+        )
+    db.close()
+    before = {p.name: p.read_bytes() for p in existing.glob("*.sqlite3")}
+    with pytest.raises(ValueError, match="fresh non-TEST stage"):
+        bootstrap.foundation._build_integer_site(existing, 1, include_formal_quick_ping=True)
+    with pytest.raises(ValueError, match="existing data was not upgraded"):
+        bootstrap._verify_built_site(existing, 1, require_formal_quick_ping=True)
+    assert {p.name: p.read_bytes() for p in existing.glob("*.sqlite3")} == before
 
 
 def test_missing_or_unmatched_independent_approval_fails_before_writing(
