@@ -483,12 +483,19 @@ def test_managed_catalog_child_real_loopback_admission_and_clean_pipe_shutdown(e
     from time import monotonic, sleep
 
     from netconsole.backend import v2_persistent_catalog_child as child
-    from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt
+    from netconsole.storage import v2_persistent_bootstrap as bootstrap
+    from netconsole.storage.v2_catalog_operator_receipt import (
+        ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation,
+    )
+    from netconsole.storage.v2_host_operator_approval import TrustedCatalogHostApprovalSupplier
 
     site, issue = enrolled
     enrollment = issue()
     original = _snapshot(site.root)
-    profile = Path(Path.cwd().anchor) / "synthetic-operator-control"
+    profile = Path(Path.cwd().anchor) / "synthetic-operator-control" / "NetConsole-V2-Operator"
+    selection = ApprovedCatalogSelection(
+        TrustedCatalogReceiptLocation(profile, f"{_VOLUME:016x}", "1" * 32), _SITE,
+    )
 
     def read_enrollment(location, *, expected_site_id, expected_site_schema, additive=False):
         assert location.directory == profile
@@ -500,6 +507,15 @@ def test_managed_catalog_child_real_loopback_admission_and_clean_pipe_shutdown(e
         )
 
     monkeypatch.setattr(child, "read_approved_catalog_receipt", read_enrollment)
+    monkeypatch.setattr(child, "read_fixed_catalog_selection", lambda _directory: selection)
+    monkeypatch.setattr(child, "read_fixed_catalog_roster", lambda *_: {})
+    monkeypatch.setattr(child, "_mount_fixed_renderer", lambda _app: None)
+
+    @contextmanager
+    def operator_runtime(_directory):
+        yield
+
+    monkeypatch.setattr(bootstrap, "pin_operator_private_windows_profile", operator_runtime)
     calls = []
 
     class ApprovedApplication:
@@ -534,17 +550,18 @@ def test_managed_catalog_child_real_loopback_admission_and_clean_pipe_shutdown(e
         return ApprovedSyslog()
 
     payload = {
-        "control_directory": str(profile), "control_volume_id": f"{_VOLUME:016x}", "control_file_id": "1" * 32,
-        "site_id": str(enrollment.site_id), "profile": "persistent-readonly", "schema": 1,
+        "operator_directory": str(profile), "profile": "persistent-readonly", "schema": 1,
         "session_token": _TOKEN, "launch_id": _LAUNCH,
     }
+    supplier = TrustedCatalogHostApprovalSupplier(
+        selection, quick_ping_application_factory=quick_ping_factory, syslog_application_factory=syslog_factory,
+    )
     output = StringIO()
     codes = []
     read_fd, write_fd = os.pipe()
     with os.fdopen(read_fd) as incoming, os.fdopen(write_fd, "w") as parent:
         thread = Thread(target=lambda: codes.append(child.serve_from_parent(
-            incoming, output, quick_ping_application_factory=quick_ping_factory,
-            syslog_application_factory=syslog_factory,
+            incoming, output, host_approval_supplier=supplier,
         )), daemon=True)
         thread.start()
         try:
@@ -554,7 +571,7 @@ def test_managed_catalog_child_real_loopback_admission_and_clean_pipe_shutdown(e
             while "\n" not in output.getvalue() and monotonic() < deadline:
                 sleep(0.02)
             event = json.loads(output.getvalue().splitlines()[0])
-            assert event.keys() == {"event", "port"} and event["event"] == "listening"
+            assert event["event"] == "listening" and event["site_id"] == str(_SITE)
 
             def request(path, headers, method="GET"):
                 while monotonic() < deadline:

@@ -27,6 +27,9 @@ from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnroll
 from netconsole.storage.v2_catalog_operator_receipt import (
     TrustedCatalogReceiptLocation, read_approved_catalog_receipt, read_fixed_catalog_roster, read_fixed_catalog_selection,
 )
+from netconsole.storage.v2_host_operator_approval import (
+    CatalogHostApproval, TrustedCatalogHostApprovalSupplier,
+)
 
 _MAX_LINE = 8192
 _PROFILE = "persistent-readonly"
@@ -129,7 +132,7 @@ def _import_command(message, *, approval, site_id, launch_id, apply, output):
 
 def serve_from_parent(
     control: TextIO, output: TextIO, *, app_owner=open_v2_persistent_catalog,
-    quick_ping_application_factory=None, syslog_application_factory=None,
+    host_approval_supplier: TrustedCatalogHostApprovalSupplier | None = None,
 ) -> int:
     """Read private parent input; never select an enrollment through argv or env."""
     failed = "startup-blocked"
@@ -142,6 +145,10 @@ def serve_from_parent(
         ):
             raise ValueError("invalid approved Catalog handoff")
         is_fixed = "operator_directory" in request
+        if host_approval_supplier is not None and type(host_approval_supplier) is not TrustedCatalogHostApprovalSupplier:
+            raise TypeError("invalid Host approval supplier")
+        if host_approval_supplier is not None and not is_fixed:
+            raise ValueError("Host approval requires the protected operator selection handoff")
         site_choices: list[str] = []
         if is_fixed:
             operator = _path(request["operator_directory"])
@@ -190,12 +197,16 @@ def serve_from_parent(
             receipt.root_volume_id, receipt.root_file_id, receipt.static_snapshot_sha256,
             receipt.primary_site_id, receipt.primary_ready_marker_sha256,
         )
+        host_approval: CatalogHostApproval | None = None
+        if host_approval_supplier is not None and site_id == selection.site_id:
+            host_approval = host_approval_supplier.supply(selection)
         with ExitStack() as held:
             owner_kwargs = {"session_token": request["session_token"], "launch_id": request["launch_id"]}
-            if quick_ping_application_factory is not None:
-                owner_kwargs["quick_ping_application_factory"] = quick_ping_application_factory
-            if syslog_application_factory is not None:
-                owner_kwargs["syslog_application_factory"] = syslog_application_factory
+            if host_approval is not None:
+                if host_approval.quick_ping_application_factory is not None:
+                    owner_kwargs["quick_ping_application_factory"] = host_approval.quick_ping_application_factory
+                if host_approval.syslog_application_factory is not None:
+                    owner_kwargs["syslog_application_factory"] = host_approval.syslog_application_factory
             app = held.enter_context(app_owner(enrollment, **owner_kwargs))
             export_destination = import_approval = None
             if is_fixed:
