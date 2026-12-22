@@ -15,6 +15,7 @@ from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (
 from netconsole.backend.v2_product_quick_ping_approval import (
     _HISTORY_FIELDS, _HISTORY_FILENAME, _HISTORY_KIND, _decode_completed_quick_ping_approval,
 )
+from netconsole.backend.v2_product_quick_ping_completion import _WITNESS_FILENAME as _WITNESS, _WITNESS_KIND
 from netconsole.backend.v2_product_quick_ping_prepare import _windows_operator_directory
 from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
 from netconsole.storage.v2_catalog_operator_receipt import _hex, read_approved_catalog_receipt, read_fixed_catalog_selection
@@ -50,9 +51,13 @@ def approve_fixed_product_quick_ping_history(
     )
     with _hold_product_grant(
         selection, receipt, filename=_INTENT, kind=_INTENT_KIND, fields=_INTENT_FIELDS,
-    ) as (intent, control), ExitStack() as writer:
+    ) as (intent, control), _hold_product_grant(
+        selection, receipt, filename=_WITNESS, kind=_WITNESS_KIND, fields=_HISTORY_FIELDS,
+    ) as (witness, _witness_control), ExitStack() as writer:
         _require_current_intent(intent)
-        approval = _decode_completed_quick_ping_approval(receipt, intent)
+        approval = _decode_completed_quick_ping_approval(receipt, witness)
+        if _decode_completed_quick_ping_approval(receipt, intent) != approval:
+            raise PermissionError("Quick Ping History issuance intent does not match the owner completion witness")
         destination_id = intent["destination_file_id"]
         if not _hex(destination_id, 32) or destination_id in {
             selection.location.file_id, receipt.root_file_id, approval.reservation.guard_file_id,
@@ -74,7 +79,7 @@ def approve_fixed_product_quick_ping_history(
             raise PermissionError("Quick Ping History issuance requires explicit operator confirmation")
         _require_current_intent(intent)
         read_completed_quick_ping_history(approval)
-        grant = {key: intent[key] for key in _HISTORY_FIELDS}
+        grant = {key: witness[key] for key in _HISTORY_FIELDS}
         grant["kind"] = _HISTORY_KIND
         data = json.dumps(grant, sort_keys=True, separators=(",", ":")).encode("utf-8")
         if len(data) > _MAX_PRODUCT_GRANT or control.api.snapshot_length(handle, 0) != 0:

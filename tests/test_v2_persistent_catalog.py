@@ -122,6 +122,13 @@ def test_product_catalog_real_authenticated_query_no_writes_or_fallback(enrolled
         assert second.json()["items"][0]["device_id"] == str(_SITE)
         assert client.post(_PATH, headers=_HEADERS).status_code == 405
         assert client.get("/api/device-management/devices", headers=_HEADERS).status_code == 404
+        optics = "/api/v2/integer/catalog/fit-ap-optical"
+        optical_params = {"site_id": str(_SITE), "requested_launch_id": _LAUNCH,
+                          "fit_ap_id": "1", "address_id": "2"}
+        assert client.get(optics, params=optical_params).status_code == 401
+        assert client.get(optics, params={**optical_params, "requested_launch_id": "wrong"},
+                          headers=_HEADERS).status_code == 409
+        assert client.get(optics, params=optical_params, headers=_HEADERS).status_code == 404
         assert client.get("/api/v2/integer/quick-ping/status", headers=_HEADERS).status_code == 404
         assert client.post("/api/v2/integer/syslog/start", headers=_HEADERS).status_code == 404
         with catalog.open_pinned_catalog_scope(enrollment) as scoped, closing(scoped._open("static")) as db:

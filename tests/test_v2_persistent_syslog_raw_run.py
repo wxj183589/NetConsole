@@ -344,3 +344,87 @@ def test_native_closed_raw_to_history_transaction_and_cold_read(monkeypatch, tmp
     published = history.publish_closed_syslog_history(permit)
     assert len(published) == 5
     assert history.read_closed_syslog_history(permit) == published
+
+
+def test_native_desktop_stop_hands_exact_segment_to_history(monkeypatch, tmp_path):
+    from netconsole.application.rail_transit import v2_integer_syslog_desktop as desktop
+    from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
+
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
+    raw, api, run, leased = _fixture(monkeypatch, tmp_path, with_history=True)
+    config = SyslogListenerConfig(address="127.0.0.1", port=15140)
+    revision = desktop.syslog_listener_revision(12, config)
+    raw = replace(raw, settings_revision=revision)
+    batches = []
+    site = run.parents[2]
+    native = desktop.NativeSyslogDesktopHandoff(
+        raw, _native_id(api, site / "static.sqlite3", native=False),
+        _native_id(api, site / "history.sqlite3", native=False), batches.append,
+    )
+    runtime = desktop.IntegerSyslogDesktopRuntime(
+        desktop.TrustedIntegerSyslogDesktopApproval(12, 21, config, revision, native),
+    )
+
+    # Exercise the real native owner paths under a synthetic driver, with
+    # process listener behavior injected at the test boundary (no actual bind).
+    def start(approved):
+        assert approved == config and leased
+        assert runtime._ingress._admit() == raw.scope
+        receipt = runtime._native.persist(_env(1, b"broken-but-retained"))
+        assert receipt == batches[0].receipts[0]
+        return ("127.0.0.1", 15140)
+
+    monkeypatch.setattr(runtime._ingress, "_start_listeners", start)
+    assert runtime.reopen() == ("127.0.0.1", 15140)
+    with pytest.raises(PermissionError, match="clean stop"):
+        runtime.closed_history_segment(batches[0], publish=True)
+    monkeypatch.setattr(runtime._ingress, "stop", lambda **_: False)
+    assert not runtime.stop() and leased and not (run / "run.closed").exists()
+    monkeypatch.setattr(runtime._ingress, "stop", lambda **_: True)
+    assert runtime.stop() and not leased and (run / "run.closed").exists()
+    assert runtime.stop()
+    facts = runtime.closed_history_segment(batches[0], publish=True)
+    assert len(facts) == 1 and facts[0].device_id == 1
+    assert runtime.closed_history_segment(batches[0]) == facts
+    with pytest.raises(RuntimeError, match="already been consumed"):
+        runtime.reopen()
+
+
+def test_desktop_failed_host_retention_preserves_raw_without_stop_witness(monkeypatch, tmp_path):
+    from netconsole.application.rail_transit import v2_integer_syslog_desktop as desktop
+    from netconsole.services.ground_unattended.integer_syslog_ingress import IntegerSyslogIngressState
+    from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
+
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
+    raw, api, run, leased = _fixture(monkeypatch, tmp_path, with_history=True)
+    config = SyslogListenerConfig(address="127.0.0.1", port=15140)
+    revision = desktop.syslog_listener_revision(12, config)
+    raw = replace(raw, settings_revision=revision)
+
+    def refuse(_batch):
+        raise OSError("independent evidence sink unavailable")
+
+    site = run.parents[2]
+    durable = desktop.NativeSyslogDesktopHandoff(
+        raw, _native_id(api, site / "static.sqlite3", native=False),
+        _native_id(api, site / "history.sqlite3", native=False), refuse,
+    )
+    with pytest.raises(ValueError, match="listener scope"):
+        desktop.TrustedIntegerSyslogDesktopApproval(12, 22, config, revision, durable)
+
+    runtime = desktop.IntegerSyslogDesktopRuntime(
+        desktop.TrustedIntegerSyslogDesktopApproval(12, 21, config, revision, durable),
+    )
+
+    def start(_config):
+        runtime._ingress._admission = runtime._ingress._admit()
+        runtime._ingress._state = IntegerSyslogIngressState.RUNNING
+        return ("127.0.0.1", 15140)
+
+    monkeypatch.setattr(runtime._ingress, "_start_listeners", start)
+    runtime.start()
+    assert runtime._ingress._submit_frame(b"raw survives", ("127.0.0.1", 32123), IntegerSyslogTransport.UDP) is False
+    assert runtime.loss_snapshot["failure_code"] == "DURABILITY_UNCONFIRMED"
+    assert not runtime.stop() and not leased
+    assert (run / "1.raw").is_file() and (run / "1.receipt").is_file()
+    assert not (run / "run.closed").exists() and runtime.closed_raw_witness() is None
