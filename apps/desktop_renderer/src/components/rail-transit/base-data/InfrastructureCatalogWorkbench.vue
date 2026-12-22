@@ -7,6 +7,7 @@ import DeviceGroupPanel from '../../../views/devices/DeviceGroupPanel.vue'
 import { useDeviceInventory } from '../../../views/devices/useDeviceInventory'
 import { identity } from '../../../views/devices/deviceInventoryIdentity'
 import type { InventoryDevice } from '../../../api/v2DeviceInventory'
+import { organizationCreateKinds, useOrganizationInventoryCreate } from './useOrganizationInventoryCreate'
 
 const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; siteName: string }>()
 const inventory = useDeviceInventory(props)
@@ -48,7 +49,13 @@ const gapText = computed(() => ({
   history: '组织变更历史暂未接入 V2。',
 }[activeTab.value as 'engineering' | 'relations' | 'history'] ?? ''))
 function choose(selection: string[]) { activeTab.value = 'devices'; selectGroup(selection) }
-function refresh() { void loadOrganizations(); void load(true) }
+const writer = useOrganizationInventoryCreate(props, () => organizations.value, loadOrganizations, id => {
+  choose([id]); activeTab.value = 'node-info'
+})
+const { canCreate, busy: createBusy, valid: createValid, visible: createVisible,
+  form: createForm, error: createError, notice, open: openCreate, close: closeCreate, save: saveCreate,
+} = writer
+function refresh() { void loadOrganizations(); void load(true); void writer.refreshCapability() }
 function more(part: 'addresses' | 'ports' | 'fit_aps') {
   if (currentRow.value && !detailLoading.value) void showDetail(currentRow.value, part)
 }
@@ -60,9 +67,10 @@ watch(() => [props.expectedSiteId, props.expectedLaunchId], () => { activeTab.va
     <header class="workbench-header" :aria-busy="loading">
       <div class="site-title"><strong>{{ siteName || '当前局点' }}</strong><span>组织结构</span></div>
       <el-button :loading="loading" @click="refresh">刷新</el-button>
-      <el-button disabled title="组织节点写入尚未接入">新增节点</el-button>
+      <el-button type="primary" :disabled="!canCreate || createBusy" @click="openCreate(group)">新增节点</el-button>
       <el-button disabled title="组织批量操作尚未接入">批量操作</el-button>
     </header>
+    <el-alert v-if="notice" :title="notice.text" :type="notice.type" :closable="false" />
     <el-alert v-if="organizationError" :title="organizationError" type="error" :closable="false" />
     <div class="workbench-columns" :class="{ 'navigation-collapsed': collapsed }">
       <nav class="organization" aria-label="组织结构树">
@@ -115,6 +123,28 @@ watch(() => [props.expectedSiteId, props.expectedLaunchId], () => { activeTab.va
         <section v-if="gapText" class="tab-workspace detail-workspace"><el-alert :title="gapText" type="info" :closable="false" /></section>
       </main>
     </div>
+    <el-dialog :model-value="createVisible" title="新增组织" width="min(470px, 95vw)"
+      :close-on-click-modal="false" :show-close="!createBusy" :close-on-press-escape="!createBusy" @close="closeCreate">
+      <el-alert v-if="createError" :title="createError" type="error" :closable="false" />
+      <el-form label-width="85px" :disabled="createBusy" @submit.prevent="saveCreate">
+        <el-form-item label="组织类型">
+          <el-select v-model="createForm.kind" aria-label="组织类型">
+            <el-option v-for="choice in organizationCreateKinds" :key="choice.kind" :label="choice.label" :value="choice.kind" />
+          </el-select>
+        </el-form-item>
+        <el-form-item label="上级组织" required>
+          <el-tree-select v-model="createForm.parent" :data="tree" node-key="id" :props="{ value: 'id', label: 'label', children: 'children' }"
+            check-strictly filterable placeholder="请选择上级组织" aria-label="上级组织" />
+        </el-form-item>
+        <el-form-item label="组织名称" required>
+          <el-input v-model="createForm.name" :maxlength="255" aria-label="组织名称" />
+        </el-form-item>
+      </el-form>
+      <template #footer>
+        <el-button :disabled="createBusy" @click="closeCreate">取消</el-button>
+        <el-button type="primary" :disabled="!canCreate || !createValid" :loading="createBusy" @click="saveCreate">保存</el-button>
+      </template>
+    </el-dialog>
     <ContextPanel v-if="selected" id="organization-device-context" title="设备详情" mode="open" kind="device" @update:mode="mode => { if (mode === 'closed') closeDetail() }">
       <el-alert v-if="detailError" :title="detailError" type="error" :closable="false" />
       <el-skeleton v-if="detailLoading && !detail" :rows="4" />

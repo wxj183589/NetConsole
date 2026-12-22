@@ -6,12 +6,13 @@ import View from './RailTransitInfrastructureView.vue'
 
 const m = vi.hoisted(() => ({
   runtime: vi.fn(), ready: vi.fn(), profile: vi.fn(), organizations: vi.fn(), list: vi.fn(), detail: vi.fn(),
-  legacyRefresh: vi.fn(), legacyObserver: vi.fn(), observe: vi.fn(),
+  legacyRefresh: vi.fn(), legacyObserver: vi.fn(), observe: vi.fn(), create: vi.fn(),
 }))
 vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: m.runtime, onPlatformRuntimeStatusChanged: m.observe }))
 vi.mock('../../api/v2IntegerCatalog', () => ({
   getIntegerRuntimeReady: m.ready, getIntegerCatalogSiteProfile: m.profile, listIntegerCatalogOrganizations: m.organizations,
 }))
+vi.mock('../../api/v2OrganizationInventory', () => ({ createIntegerCatalogOrganization: m.create }))
 vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail }))
 vi.mock('../../stores/siteContext', async () => {
   const { ref } = await import('vue')
@@ -59,10 +60,67 @@ async function open() {
     ContextPanel: { template: '<aside><slot/></aside>' },
     'el-button': { props: ['disabled'], emits: ['click'], template: '<button :disabled="disabled" @click="$emit(\'click\')"><slot/></button>' },
     'el-select': true, 'el-option': true, 'el-alert': { props: ['title'], template: '<div>{{title}}</div>' }, 'el-empty': true, 'el-skeleton': true, 'el-tag': true,
+    'el-dialog': { props: ['modelValue'], template: '<section v-if="modelValue"><slot/><slot name="footer"/></section>' },
+    'el-form': { template: '<form><slot/></form>' }, 'el-form-item': { template: '<div><slot/></div>' }, 'el-tree-select': true,
+    'el-input': { props: ['modelValue'], emits: ['update:modelValue'], template: '<input :value="modelValue" @input="$emit(\'update:modelValue\',$event.target.value)"/>' },
   } } })
 }
 
+function button(wrapper: Awaited<ReturnType<typeof open>>, label: string) {
+  return wrapper.findAll('button').find(item => item.text() === label)!
+}
+async function enterCreate(wrapper: Awaited<ReturnType<typeof open>>) {
+  await wrapper.get('[data-testid="station"]').trigger('click'); await flushPromises()
+  await button(wrapper, '新增节点').trigger('click')
+  await wrapper.get('input[aria-label="组织名称"]').setValue('New Station')
+}
+
 describe('mature native organization workspace', () => {
+  it('requires actual write readiness and confirms a new real integer organization by scoped paginated GET', async () => {
+    m.ready.mockResolvedValue({ ...ready, write_enabled: true })
+    const id = '9007199254740996'
+    m.create.mockImplementation(async () => {
+      m.organizations.mockResolvedValue(pages([...orgRows, { org_id: id, parent_org_id: highId, kind: 'station', name: 'New Station' }]))
+      return { ...scope, org_id: id }
+    })
+    const wrapper = await open(); await flushPromises()
+    await enterCreate(wrapper)
+    await button(wrapper, '保存').trigger('click'); await flushPromises()
+    expect(m.create).toHaveBeenCalledTimes(1)
+    expect(m.create).toHaveBeenCalledWith(site, { name: 'New Station', kind: 'station', parent_org_id: highId })
+    expect(m.organizations.mock.calls.length).toBeGreaterThan(1)
+    expect(m.list.mock.lastCall?.[1].organization).toBe(id)
+    expect(wrapper.text()).toContain('已新增组织并重新读取实际资料')
+    expect(wrapper.text()).toContain('New Station')
+    expect(wrapper.text()).not.toContain(id)
+    wrapper.unmount()
+  })
+  it('disables organization creation when runtime lacks explicit write permission and refuses stale approval before dispatch', async () => {
+    const noWriter = await open(); await flushPromises()
+    expect(button(noWriter, '新增节点').attributes('disabled')).toBeDefined()
+    expect(m.create).not.toHaveBeenCalled()
+    noWriter.unmount()
+    m.ready.mockResolvedValue({ ...ready, write_enabled: true })
+    const wrapper = await open(); await flushPromises()
+    await enterCreate(wrapper)
+    m.ready.mockResolvedValue({ ...ready, write_enabled: true, launch_id: 'b'.repeat(32) })
+    await button(wrapper, '保存').trigger('click'); await flushPromises()
+    expect(m.create).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('没有组织写入授权')
+    wrapper.unmount()
+  })
+  it('never repeats an unconfirmed write or reports creation without matching fresh organization data', async () => {
+    m.ready.mockResolvedValue({ ...ready, write_enabled: true })
+    m.create.mockResolvedValue({ ...scope, org_id: '9007199254740996' })
+    const wrapper = await open(); await flushPromises()
+    await enterCreate(wrapper)
+    await button(wrapper, '保存').trigger('click'); await flushPromises()
+    expect(m.create).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('组织新增结果未确认')
+    expect(wrapper.text()).not.toContain('已新增组织并重新读取实际资料')
+    expect(wrapper.find('input[aria-label="组织名称"]').exists()).toBe(false)
+    wrapper.unmount()
+  })
   it('queries the real integer organization subtree, renders node information and navigates device detail without legacy APIs', async () => {
     const wrapper = await open()
     await flushPromises()
