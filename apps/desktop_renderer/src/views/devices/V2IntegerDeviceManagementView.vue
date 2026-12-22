@@ -10,6 +10,8 @@ import {
 import V2FitApOpticalPanel from './V2FitApOpticalPanel.vue'
 import V2IntegerSyslogView from './V2IntegerSyslogView.vue'
 import V2IntegerHeartbeatView from './V2IntegerHeartbeatView.vue'
+import V2IntegerUnattendedPanel from './V2IntegerUnattendedPanel.vue'
+import V2TracksideApBusinessPanel from '../rail-transit/V2TracksideApBusinessPanel.vue'
 import V2QuickPingHistorySummary from './V2QuickPingHistorySummary.vue'
 import { validateQuickPingHistoryFacts } from './v2QuickPingHistoryChart'
 import V2SwitchLldpPanel from './V2SwitchLldpPanel.vue'
@@ -33,7 +35,7 @@ const props = defineProps<{
   productSurface?: boolean
   approvedSyslogHistoryScope?: IntegerSyslogHistoryScope
 }>()
-type ProductView = 'catalog' | 'syslog' | 'heartbeat'
+type ProductView = 'catalog' | 'syslog' | 'heartbeat' | 'unattended' | 'trackside-ap'
 const productView = ref<ProductView>('catalog')
 const productSurfaceReady = computed(() => Boolean(props.productSurface && props.persistentReadOnly))
 
@@ -628,6 +630,10 @@ onBeforeUnmount(() => {
         :aria-selected="productView === 'syslog'" @click="selectProductView('syslog')">Syslog</button>
       <button type="button" role="tab" data-testid="integer-product-heartbeat-tab"
         :aria-selected="productView === 'heartbeat'" @click="selectProductView('heartbeat')">Heartbeat</button>
+      <button type="button" role="tab" data-testid="integer-product-trackside-ap-tab"
+        :aria-selected="productView === 'trackside-ap'" @click="selectProductView('trackside-ap')">轨旁 AP</button>
+      <button type="button" role="tab" data-testid="integer-product-unattended-tab"
+        :aria-selected="productView === 'unattended'" @click="selectProductView('unattended')">地面无人值守</button>
     </nav>
     <template v-if="!productSurfaceReady || productView === 'catalog'">
     <section v-if="productSurface && persistentReadOnly" class="integer-quick-ping" aria-label="V2 Quick Ping">
@@ -779,7 +785,9 @@ onBeforeUnmount(() => {
       :expected-launch-id="expectedLaunchId"
       :approved-history-scope="approvedSyslogHistoryScope"
     />
-    <V2IntegerHeartbeatView v-else :site-id="expectedSiteId" :launch-id="expectedLaunchId" />
+    <V2IntegerHeartbeatView v-else-if="productView === 'heartbeat'" :site-id="expectedSiteId" :launch-id="expectedLaunchId" />
+    <V2TracksideApBusinessPanel v-else-if="productView === 'trackside-ap'" :site-id="expectedSiteId" :launch-id="expectedLaunchId" />
+    <V2IntegerUnattendedPanel v-else-if="productView === 'unattended'" :site-id="expectedSiteId" :launch-id="expectedLaunchId" />
   </section>
 </template>
 

@@ -899,3 +899,25 @@ it('refuses mixing historical address roles across pages and clears stale chart 
   expect(mocks.startIntegerQuickPing).not.toHaveBeenCalled()
   wrapper.unmount()
 })
+
+it('opens trackside AP and unattended only through explicit product tabs with exact scope', async () => {
+  const siteId = '9007199254740993'
+  const launchId = 'a'.repeat(32)
+  mocks.listIntegerCatalogDevices.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
+  mocks.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
+  const scoped = (id: string) => defineComponent({ props: { siteId: String, launchId: String }, setup(props) {
+    return () => h('div', { 'data-testid': id }, `${props.siteId}/${props.launchId}`)
+  } })
+  const wrapper = mount(V2IntegerDeviceManagementView, {
+    props: { expectedSiteId: siteId, expectedLaunchId: launchId, productSurface: true, persistentReadOnly: true },
+    global: { stubs: { NcDataTable: tableStub, V2TracksideApBusinessPanel: scoped('scoped-trackside'), V2IntegerUnattendedPanel: scoped('scoped-unattended'), 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
+  })
+  await flushPromises()
+  expect(wrapper.find('[data-testid="scoped-trackside"]').exists()).toBe(false)
+  await wrapper.get('[data-testid="integer-product-trackside-ap-tab"]').trigger('click')
+  expect(wrapper.get('[data-testid="scoped-trackside"]').text()).toBe(`${siteId}/${launchId}`)
+  await wrapper.get('[data-testid="integer-product-unattended-tab"]').trigger('click')
+  expect(wrapper.get('[data-testid="scoped-unattended"]').text()).toBe(`${siteId}/${launchId}`)
+  expect(wrapper.find('[data-testid="scoped-trackside"]').exists()).toBe(false)
+  wrapper.unmount()
+})

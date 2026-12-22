@@ -29,6 +29,7 @@ from netconsole.backend.v2_persistent_quick_ping_history import (
     parse_quick_ping_history_range,
 )
 from netconsole.backend.v2_persistent_switch_lldp import install_persistent_switch_lldp_route
+from netconsole.backend.v2_persistent_trackside_ap import install_persistent_trackside_ap_route
 from netconsole.backend.v2_persistent_unattended import install_persistent_unattended_routes
 from netconsole.backend.v2_persistent_syslog_history import (
     TrustedProductSyslogHistoryReader, install_persistent_syslog_history_route,
@@ -207,6 +208,7 @@ def open_v2_persistent_catalog(
         }
         install_persistent_fit_ap_optical_route(app, site, launch_id, owner=fit_ap_optical_owner)
         install_persistent_switch_lldp_route(app, site, launch_id, owner=switch_lldp_owner)
+        install_persistent_trackside_ap_route(app, site, launch_id)
         install_persistent_syslog_history_route(
             app, enrollment, launch_id, lease_active=site.active, reader=syslog_history_reader,
         )
