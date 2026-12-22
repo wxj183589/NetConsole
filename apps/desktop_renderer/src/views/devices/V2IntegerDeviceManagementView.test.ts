@@ -245,7 +245,28 @@ it.each([[7, 8], ['9007199254740993', '9007199254740994']])('uses only trusted V
   expect(wrapper.get('[data-testid="integer-quick-ping-witness"]').text()).toContain('已保存')
   expect(wrapper.text()).toContain(launchId)
   expect(wrapper.text()).toContain('Task ' + String(taskId) + ' · Session ' + String(sessionId) + '')
-  wrapper.unmount()
+  const correlation = `nc-v2-quick-ping:v1:${launchId}:${taskId}:${sessionId}`
+  const output = wrapper.get('[aria-label="Quick Ping correlation"]').element
+  expect(output).toHaveProperty('value', correlation)
+  expect(output).toHaveProperty('readOnly', true)
+  const originalClipboard = Object.getOwnPropertyDescriptor(navigator, 'clipboard')
+  const writeText = vi.fn().mockResolvedValueOnce(undefined).mockRejectedValueOnce(new Error('clipboard denied'))
+  Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })
+  try {
+    expect(writeText).not.toHaveBeenCalled()
+    const copy = wrapper.get('[data-testid="integer-quick-ping-copy-correlation"]')
+    await copy.trigger('click')
+    await flushPromises()
+    expect(writeText).toHaveBeenCalledWith(correlation)
+    expect(wrapper.text()).toContain('已复制关联编号（不含授权）')
+    await copy.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('请手工选择并复制关联编号')
+  } finally {
+    if (originalClipboard) Object.defineProperty(navigator, 'clipboard', originalClipboard)
+    else Reflect.deleteProperty(navigator, 'clipboard')
+    wrapper.unmount()
+  }
 })
 
 it.each([[7, 8], ['9007199254740993', '9007199254740994']])('reads approved prior-run History IDs %s/%s without starting Quick Ping', async (wireTaskId, wireSessionId) => {
@@ -304,6 +325,65 @@ it.each([[7, 8], ['9007199254740993', '9007199254740994']])('reads approved prio
     priorLaunchId, afterProbeSequence: 1, limit: 1, signal: expect.any(AbortSignal),
   })
   expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-table"]').text()).toContain('13 ms')
+  wrapper.unmount()
+})
+
+it('pastes correlation IDs after relaunch without submitting or changing the range', async () => {
+  const siteId = '41'
+  const launchId = 'b'.repeat(32)
+  const priorLaunchId = 'a'.repeat(32)
+  const taskId = '9007199254740993'
+  const sessionId = '9223372036854775807'
+  const receivedFrom = '2026-12-21T00:00:00Z'
+  const receivedBefore = '2026-12-21T00:00:01Z'
+  mocks.listIntegerCatalogDevices.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
+  mocks.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
+  mocks.getIntegerQuickPingHistory.mockRejectedValue(new ApiRequestError('operator Quick Ping History approval required', 403))
+  const wrapper = mount(V2IntegerDeviceManagementView, {
+    props: { expectedSiteId: siteId, expectedLaunchId: launchId, persistentReadOnly: true, productSurface: true },
+    global: { stubs: { NcDataTable: tableStub, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
+  })
+  await flushPromises()
+  const paste = wrapper.get('[aria-label="prior history correlation"]')
+  const fill = wrapper.get('[data-testid="integer-quick-ping-fill-correlation"]')
+  const taskField = wrapper.get('[aria-label="prior task ID"]')
+  const sessionField = wrapper.get('[aria-label="prior session ID"]')
+  const launchField = wrapper.get('[aria-label="prior launch ID"]')
+  await taskField.setValue('7')
+  await sessionField.setValue('8')
+  await launchField.setValue('c'.repeat(32))
+  await wrapper.get('[aria-label="prior history received from"]').setValue(receivedFrom)
+  await wrapper.get('[aria-label="prior history received before"]').setValue(receivedBefore)
+  const correlation = `nc-v2-quick-ping:v1:${priorLaunchId}:${taskId}:${sessionId}`
+  await paste.setValue(correlation.replace(taskId, '0' + taskId))
+  await fill.trigger('click')
+  expect(wrapper.text()).toContain('原查询字段保持不变')
+  expect(taskField.element).toHaveProperty('value', '7')
+  expect(sessionField.element).toHaveProperty('value', '8')
+  expect(launchField.element).toHaveProperty('value', 'c'.repeat(32))
+  await paste.setValue(correlation)
+  await fill.trigger('click')
+  expect(wrapper.text()).toContain('请另行点击查询，仍需 Host 独立授权')
+  expect(taskField.element).toHaveProperty('value', taskId)
+  expect(sessionField.element).toHaveProperty('value', sessionId)
+  expect(launchField.element).toHaveProperty('value', priorLaunchId)
+  expect(wrapper.get('[aria-label="prior history received from"]').element).toHaveProperty('value', receivedFrom)
+  expect(wrapper.get('[aria-label="prior history received before"]').element).toHaveProperty('value', receivedBefore)
+  expect(mocks.getIntegerQuickPingHistory).not.toHaveBeenCalled()
+  expect(mocks.startIntegerQuickPing).not.toHaveBeenCalled()
+  await wrapper.get('form.quick-ping-history-query').trigger('submit')
+  await flushPromises()
+  expect(mocks.getIntegerQuickPingHistory).toHaveBeenCalledWith(siteId, launchId, taskId, sessionId, {
+    priorLaunchId, limit: 1, receivedFrom, receivedBefore, signal: expect.any(AbortSignal),
+  })
+  expect(wrapper.get('[data-testid="integer-quick-ping-prior-history-state"]').text()).toContain('授权不可用')
+  expect(mocks.startIntegerQuickPing).not.toHaveBeenCalled()
+  await wrapper.setProps({ expectedSiteId: '42', expectedLaunchId: 'd'.repeat(32) })
+  await flushPromises()
+  expect(paste.element).toHaveProperty('value', '')
+  expect(taskField.element).toHaveProperty('value', '')
+  expect(sessionField.element).toHaveProperty('value', '')
+  expect(launchField.element).toHaveProperty('value', '')
   wrapper.unmount()
 })
 

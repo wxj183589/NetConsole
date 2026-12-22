@@ -5,7 +5,7 @@ import { apiErrorDetail } from '../../api/client'
 import {
   getIntegerCatalogDevice, getIntegerQuickPingHistory, listIntegerCatalogDevices, listIntegerCatalogOrganizations,
   integerQuickPingIdText, quickPingScopeMatches, validIntegerId, startIntegerQuickPing, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerCatalogOrganization,
-  type IntegerQuickPingFact, type IntegerWireId,
+  formatQuickPingCorrelation, parseQuickPingCorrelation, type IntegerQuickPingFact, type IntegerWireId,
 } from '../../api/v2IntegerCatalog'
 import V2FitApOpticalPanel from './V2FitApOpticalPanel.vue'
 import V2IntegerSyslogView from './V2IntegerSyslogView.vue'
@@ -66,8 +66,10 @@ let requestController: AbortController | undefined
 type QuickPingState = 'idle' | 'starting' | 'loading-history' | 'completed' | 'unauthorized' | 'failed' | 'unfinished'
 const quickPingState = ref<QuickPingState>('idle')
 const quickPingError = ref('')
+const quickPingLaunchId = ref('')
 const quickPingTaskId = ref('')
 const quickPingSessionId = ref('')
+const quickPingCorrelationStatus = ref('')
 const quickPingWitness = ref<'PERSISTED' | 'UNCONFIRMED' | 'NOT_REQUESTED'>()
 const quickPingFacts = ref<IntegerQuickPingFact[]>([])
 const quickPingStarted = ref(false)
@@ -77,6 +79,8 @@ interface PriorQuickPingHistoryScope {
   receivedFrom?: string; receivedBefore?: string
 }
 const priorHistoryPageSize = 1
+const priorHistoryCorrelationInput = ref('')
+const priorHistoryCorrelationStatus = ref('')
 const priorHistoryPriorLaunchId = ref('')
 const priorHistoryTaskId = ref('')
 const priorHistorySessionId = ref('')
@@ -257,8 +261,10 @@ function resetQuickPing(): void {
   quickPingRequest = undefined
   quickPingState.value = 'idle'
   quickPingError.value = ''
+  quickPingLaunchId.value = ''
   quickPingTaskId.value = ''
   quickPingSessionId.value = ''
+  quickPingCorrelationStatus.value = ''
   quickPingWitness.value = undefined
   quickPingFacts.value = []
   quickPingStarted.value = false
@@ -270,6 +276,9 @@ const quickPingStateLabel = computed(() => ({
 }[quickPingState.value]))
 const quickPingCanStart = computed(() => props.productSurface && props.persistentReadOnly
   && !quickPingStarted.value && quickPingState.value === 'idle')
+const quickPingCorrelation = computed(() => formatQuickPingCorrelation(
+  quickPingLaunchId.value, quickPingTaskId.value, quickPingSessionId.value,
+))
 const priorHistoryStateLabel = computed(() => ({
   idle: '未查询', loading: '读取中', loaded: '已读取持久历史', unauthorized: '授权不可用', failed: '读取失败',
 }[priorHistoryState.value]))
@@ -283,10 +292,38 @@ function quickPingRtt(fact: IntegerQuickPingFact): string {
   return fact.outcome === 'NO_REPLY' || fact.rtt_ms == null ? 'NO_REPLY' : `${fact.rtt_ms} ms`
 }
 
+async function copyQuickPingCorrelation(): Promise<void> {
+  const correlation = quickPingCorrelation.value
+  if (!correlation) return
+  let status: string
+  try {
+    await navigator.clipboard.writeText(correlation)
+    status = '已复制关联编号（不含授权）'
+  } catch {
+    status = '剪贴板不可用，请手工选择并复制关联编号'
+  }
+  if (quickPingCorrelation.value === correlation) quickPingCorrelationStatus.value = status
+}
+
+function fillPriorQuickPingCorrelation(): void {
+  if (!priorHistoryCanQuery.value) return
+  const correlation = parseQuickPingCorrelation(priorHistoryCorrelationInput.value.trim())
+  if (!correlation) {
+    priorHistoryCorrelationStatus.value = '关联编号格式无效，原查询字段保持不变'
+    return
+  }
+  priorHistoryPriorLaunchId.value = correlation.priorLaunchId
+  priorHistoryTaskId.value = correlation.taskId
+  priorHistorySessionId.value = correlation.sessionId
+  priorHistoryCorrelationStatus.value = '已填入原始 Launch / Task / Session ID；请另行点击查询，仍需 Host 独立授权。'
+}
+
 function resetPriorQuickPingHistory(): void {
   priorHistoryRequest?.abort()
   priorHistoryRequest = undefined
   priorHistoryGeneration += 1
+  priorHistoryCorrelationInput.value = ''
+  priorHistoryCorrelationStatus.value = ''
   priorHistoryPriorLaunchId.value = ''
   priorHistoryTaskId.value = ''
   priorHistorySessionId.value = ''
@@ -402,8 +439,10 @@ async function startQuickPing(): Promise<void> {
   quickPingState.value = 'starting'
   quickPingError.value = ''
   quickPingFacts.value = []
+  quickPingLaunchId.value = ''
   quickPingTaskId.value = ''
   quickPingSessionId.value = ''
+  quickPingCorrelationStatus.value = ''
   quickPingWitness.value = undefined
   quickPingRequest?.abort()
   const request = new AbortController()
@@ -424,6 +463,7 @@ async function startQuickPing(): Promise<void> {
       quickPingError.value = 'Host 未返回受信 task_id/session_id，未读取历史'
       return
     }
+    quickPingLaunchId.value = started.launch_id
     quickPingTaskId.value = taskId
     quickPingSessionId.value = sessionId
     if (started.completion_witness === 'PERSISTED' || started.completion_witness === 'UNCONFIRMED'
@@ -520,7 +560,12 @@ onBeforeUnmount(() => {
       </header>
       <p data-testid="integer-quick-ping-state" role="status">状态：{{ quickPingStateLabel }}</p>
       <p v-if="quickPingTaskId" class="quick-ping-identifiers">Task {{ quickPingTaskId }} · Session {{ quickPingSessionId }}</p>
-      <p v-if="quickPingTaskId" class="quick-ping-identifiers">Launch {{ expectedLaunchId }}</p>
+      <p v-if="quickPingTaskId" class="quick-ping-identifiers">Launch {{ quickPingLaunchId }}</p>
+      <div v-if="quickPingCorrelation" class="quick-ping-history-query">
+        <label>本次关联编号（不是授权）<input :value="quickPingCorrelation" aria-label="Quick Ping correlation" type="text" readonly /></label>
+        <button type="button" data-testid="integer-quick-ping-copy-correlation" @click="copyQuickPingCorrelation">复制关联编号</button>
+      </div>
+      <p v-if="quickPingCorrelationStatus" role="status">{{ quickPingCorrelationStatus }}</p>
       <p v-if="quickPingWitness" data-testid="integer-quick-ping-witness" role="status">
         完成证据：{{ { PERSISTED: '已保存', UNCONFIRMED: '未确认', NOT_REQUESTED: '未请求' }[quickPingWitness] }}；历史读取仍需独立授权。
       </p>
@@ -544,6 +589,11 @@ onBeforeUnmount(() => {
         </div>
         <span data-testid="integer-quick-ping-prior-history-state" role="status">状态：{{ priorHistoryStateLabel }}</span>
       </header>
+      <div class="quick-ping-history-query">
+        <label>粘贴关联编号（只填入 IDs）<input v-model="priorHistoryCorrelationInput" aria-label="prior history correlation" type="text" maxlength="128" /></label>
+        <button type="button" data-testid="integer-quick-ping-fill-correlation" :disabled="!priorHistoryCanQuery" @click="fillPriorQuickPingCorrelation">填入 IDs</button>
+      </div>
+      <p v-if="priorHistoryCorrelationStatus" role="status">{{ priorHistoryCorrelationStatus }}</p>
       <form class="quick-ping-history-query" @submit.prevent="queryPriorQuickPingHistory()">
         <label>Prior Launch ID <input v-model="priorHistoryPriorLaunchId" aria-label="prior launch ID" type="text" inputmode="text" maxlength="32" /></label>
         <label>Task ID <input v-model="priorHistoryTaskId" aria-label="prior task ID" type="text" inputmode="numeric" maxlength="19" /></label>

@@ -2,7 +2,7 @@ import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
   getIntegerCatalogDevice, getIntegerQuickPingHistory, getIntegerRuntimeReady, listIntegerCatalogDevices,
-  integerQuickPingIdText, startIntegerQuickPing,
+  formatQuickPingCorrelation, integerQuickPingIdText, parseQuickPingCorrelation, startIntegerQuickPing,
 } from './v2IntegerCatalog'
 
 describe('V2 integer catalog API', () => {
@@ -16,6 +16,27 @@ describe('V2 integer catalog API', () => {
     for (const value of [0, -1, 1.1, 9007199254740992, '7', '09007199254740993', '9223372036854775808', null]) {
       expect(integerQuickPingIdText(value)).toBeNull()
     }
+  })
+
+  it('roundtrips display-only exact correlation IDs and rejects noncanonical forms', () => {
+    const priorLaunchId = 'a'.repeat(32)
+    const taskId = '9007199254740993'
+    const sessionId = '9223372036854775807'
+    const exact = `nc-v2-quick-ping:v1:${priorLaunchId}:${taskId}:${sessionId}`
+    expect(formatQuickPingCorrelation(priorLaunchId, taskId, sessionId)).toBe(exact)
+    expect(parseQuickPingCorrelation(exact)).toEqual({ priorLaunchId, taskId, sessionId })
+    expect(parseQuickPingCorrelation(formatQuickPingCorrelation(priorLaunchId, '1', '2')!)).toEqual({
+      priorLaunchId, taskId: '1', sessionId: '2',
+    })
+    for (const invalid of [
+      exact.replace('v1:', 'v2:'), exact.replace(priorLaunchId, 'A'.repeat(32)),
+      exact.replace(priorLaunchId, 'a'.repeat(31)), exact.replace(taskId, '0' + taskId),
+      exact.replace(taskId, '0'), exact.replace(taskId, '-1'), exact.replace(taskId, '1.0'),
+      exact.replace(sessionId, '9223372036854775808'), exact + '\n',
+      exact + ':4', exact.replace(':' + sessionId, ''),
+    ]) expect(parseQuickPingCorrelation(invalid)).toBeNull()
+    expect(formatQuickPingCorrelation(priorLaunchId, '01', sessionId)).toBeNull()
+    expect(formatQuickPingCorrelation(priorLaunchId, taskId, '9223372036854775808')).toBeNull()
   })
 
   it('uses the authenticated integer runtime paths and keeps the site scope in the URL', async () => {

@@ -84,12 +84,25 @@ or overwrites a nonempty slot. Tests exercise product-level close/reopen
 with persistent synthetic SQLite data, the actual witness writer and issuer,
 and emulated native authority. This is not Windows restart acceptance.
 
-## Explicit operator preparation (Windows source distribution)
+## Explicit operator preparation (Windows source and installed product)
 
 The first-party executable module `netconsole.backend.v2_product_quick_ping_prepare`
 accepts `--inspect-intent`, `--verify-intent`, or `--confirm-prepare` from an interactive Windows
-console. It obtains the current user's Roaming AppData from the Windows Known
-Folder API, not an environment override. Inspection checks the protected
+console. In the installed/unpacked product directory the same operator logic is
+available without Python, from a native Windows console:
+
+```powershell
+.\resources\backend\NetConsoleBackend.exe --v2-quick-ping-prepare --inspect-intent
+.\resources\backend\NetConsoleBackend.exe --v2-quick-ping-prepare --verify-intent
+.\resources\backend\NetConsoleBackend.exe --v2-quick-ping-prepare --confirm-prepare
+```
+
+The frozen entry validates its exact product bundle and requires interactive input
+and output. It rejects additional arguments, runtime/storage test selectors,
+DATA/runtime/project root overrides and ambient production-write permission.
+It does not start the product child, select a target or create independent intent.
+It obtains the current user's Roaming AppData from the Windows Known Folder API,
+not an environment override. Inspection checks the protected
 intent and pinned unused grant slot read-only; it does not open operational
 data, issue an approval, or start collection. Verification additionally opens
 the quiescent enrolled site under the existing native collector guard without
@@ -183,3 +196,38 @@ current Catalog launch and exact original scope; each page verifies one
 bounded closed Raw segment and its existing History Facts. It does not
 publish Facts, scan the run or start a listener. This reader is not an
 operator command for creating a production grant.
+
+## Bounded native Heartbeat Host approval and slot evidence
+
+The independent local operator must provide the fixed
+`catalog-control/product-heartbeat-native-run-approval.json` (kind
+`netconsole-v2-product-heartbeat-native-run-approval`, schema 1). It has no
+path field and is valid only for the exact current primary Catalog launch,
+root, READY marker and Static snapshot. The record contains canonical
+integer run/source/generation/device/address IDs, role, literal target,
+period/timeout/window (1–60000 ms), exact DATA guard/Static/History/Raw-layer
+and run-directory native identities, and 1–32 ordered `[raw_file_id,
+receipt_file_id]` pairs for already provisioned empty slots. The separate
+fixed `catalog-control/heartbeat-evidence` directory is independently
+identified by volume/file ID and must be a protected CONTROL profile, not
+DATA. Allocation is not performed by this consumer.
+
+`bind_product_heartbeat_factory` binds the fixed record or returns no
+authority. Nothing starts on binding. Explicit start retains the protected
+grant handle and evidence directory identity across native DATA admission
+and acquisition. After preflight of all slots, a single immutable
+`heartbeat-site-<site>-run-<run>-consumed.proof` is written with CREATE_NEW
+before subprocess dispatch; it proves consumed intent, not process launch
+or success. It prevents reusing that run even across launches under the
+same retained CONTROL profile. Each accepted slot has a separate
+`heartbeat-<launch>-<run>-<sequence>.proof`, binding exact grant digest,
+Raw/receipt IDs and their digests. Native flush and verified readback under
+CONTROL are required before History projection; partial or existing proofs
+are never overwritten. A capture grant or retained slot proof is not an
+independent historical read grant.
+
+The bounded owner stops at its finite observation capacity or elapsed
+window. This does not certify unseen subprocess output or a complete
+continuous Heartbeat task. No renderer input issues approval, changes the
+scope or grants a subsequent run. The product Host route and an independent
+operator provisioning mechanism remain separate integration tasks.

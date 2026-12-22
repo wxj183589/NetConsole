@@ -8,6 +8,7 @@ import os
 from pathlib import Path
 from queue import Empty, Full, Queue
 import subprocess
+import sys
 from threading import Event, Thread
 from time import monotonic
 
@@ -52,11 +53,34 @@ def _fping_command(exe: Path, target: str) -> list[str]:
     return [str(exe), "-J", "-b", "64", "-c", "3", "-p", "100", "-t", str(_TIMEOUT_MS), target]
 
 
+def _tool_directory() -> Path:
+    """Select only source resources or the fixed frozen backend tool layout."""
+    frozen = getattr(sys, "frozen", False)
+    meipass = getattr(sys, "_MEIPASS", None)
+    if frozen is False and meipass is None:
+        return _TOOL_DIR
+    # PyInstaller puts Python modules in _internal, but build_release copies
+    # tools alongside that directory under the installed backend, not under
+    # source resources. Never fall back to source or a configured tool here.
+    executable = Path(sys.executable)
+    internal = executable.parent / "_internal"
+    if (
+        sys.platform != "win32" or frozen is not True
+        or not executable.is_absolute() or executable.name.casefold() != "netconsolebackend.exe"
+        or meipass is None or Path(meipass) != internal
+        or safe_path(executable) != executable or not executable.is_file()
+        or safe_path(internal) != internal or not internal.is_dir()
+    ):
+        raise ValueError("formal Quick Ping frozen backend layout is unavailable")
+    return executable.parent / "tools" / "windows-x64" / "fping"
+
+
 def _pin_tools(stack: ExitStack) -> Path:
-    paths = resolve_fping_v5_paths(fping_path=_TOOL_DIR / "fping.exe")
+    directory = _tool_directory()
+    paths = resolve_fping_v5_paths(fping_path=directory / "fping.exe")
     api = _Win32()
     for path in (paths.fping_path, paths.cygwin_dll_path):
-        expected = _TOOL_DIR / path.name
+        expected = directory / path.name
         if path != expected or safe_path(expected) != expected:
             raise ValueError("bundled fping escaped the pinned distribution")
         handle, _ = api.open_checked(path, stack, directory=False, snapshot_reader=True)

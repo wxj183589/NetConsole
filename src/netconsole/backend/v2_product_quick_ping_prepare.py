@@ -6,6 +6,7 @@ import ctypes
 from ctypes import wintypes
 import json
 from ipaddress import ip_address
+import os
 from pathlib import Path
 from sqlite3 import DatabaseError
 import sys
@@ -35,6 +36,8 @@ from netconsole.repositories.v2_persistent_quick_ping_admission import (
 from netconsole.storage.v2_catalog_operator_receipt import _hex, read_approved_catalog_receipt, read_fixed_catalog_selection
 from netconsole.storage.v2_host_operator_approval import _MAX_PRODUCT_GRANT, _hold_product_grant
 
+_MODES = frozenset({"--inspect-intent", "--verify-intent", "--confirm-prepare"})
+_PACKAGED_COMMAND = "--v2-quick-ping-prepare"
 _INTENT = "product-quick-ping-preparation.json"
 _GRANT = "product-quick-ping-approval.json"
 _KIND = "netconsole-v2-product-quick-ping-approval"
@@ -298,13 +301,19 @@ def _windows_operator_directory() -> Path:
         ole.CoUninitialize()
 
 
-def main() -> int:
-    if (
-        sys.platform != "win32" or sys.argv[1:] not in (["--confirm-prepare"], ["--inspect-intent"], ["--verify-intent"])
-        or not sys.stdin.isatty()
-    ):
+def _local_operator_required() -> int:
+    if sys.stderr is not None:
         print("NETCONSOLE_V2_QUICK_PING_PREPARATION_REQUIRES_LOCAL_OPERATOR", file=sys.stderr)
-        return 1
+    return 1
+
+
+def main(argv: list[str] | None = None) -> int:
+    args = sys.argv[1:] if argv is None else argv
+    if (
+        sys.platform != "win32" or len(args) != 1 or args[0] not in _MODES
+        or sys.stdin is None or not sys.stdin.isatty()
+    ):
+        return _local_operator_required()
 
     def confirm(_: TrustedQuickPingPreparationApproval) -> bool:
         return input("Prepare the independently approved one-shot Quick Ping (no collection now)? Type PREPARE: ") == (
@@ -313,8 +322,8 @@ def main() -> int:
 
     try:
         operator = _windows_operator_directory()
-        if sys.argv[1:] in (["--inspect-intent"], ["--verify-intent"]):
-            verify_data = sys.argv[1:] == ["--verify-intent"]
+        if args[0] in {"--inspect-intent", "--verify-intent"}:
+            verify_data = args[0] == "--verify-intent"
             status, scope = _read_only_preparation_status(operator, verify_data=verify_data)
             if scope is None:
                 print(f"NETCONSOLE_V2_QUICK_PING_{status}", file=sys.stderr)
@@ -333,6 +342,35 @@ def main() -> int:
         return 1
     print(f"NETCONSOLE_V2_QUICK_PING_PREPARED task={result.task_id} session={result.session_id}")
     return 0
+
+
+def packaged_main() -> int:
+    """Expose the same operator console in the exact frozen product backend."""
+    args = sys.argv[1:]
+    if (
+        sys.platform != "win32" or len(args) != 2 or args[0] != _PACKAGED_COMMAND or args[1] not in _MODES
+        or sys.stdin is None or not sys.stdin.isatty() or sys.stdout is None or not sys.stdout.isatty()
+        or os.environ.get("NETCONSOLE_RUNTIME_MODE") not in (None, "", "desktop-packaged")
+        or os.environ.get("NETCONSOLE_STORAGE_MODE") not in (None, "", "persistent")
+        or any(os.environ.get(key) not in (None, "", "0") for key in (
+            "NETCONSOLE_DEV_REAL_DATA", "NETCONSOLE_ALLOW_PRODUCTION_WRITE",
+        ))
+        or any(os.environ.get(key) for key in (
+            "NETCONSOLE_DATA_ROOT", "NETCONSOLE_RUNTIME_ROOT", "NETCONSOLE_PROJECT_ROOT", "NETCONSOLE_V2_TEST_HOME",
+        ))
+    ):
+        return _local_operator_required()
+    # Reuse the exact installed/frozen layout check, not a caller's executable
+    # or resource path. Import here because the product child uses our OS
+    # Known Folder helper. This preflight never launches the product child.
+    from netconsole.backend.v2_persistent_product_child import _packaged_renderer_root
+
+    try:
+        _packaged_renderer_root()
+    except (OSError, RuntimeError, ValueError):
+        return _local_operator_required()
+    os.environ["NETCONSOLE_RUNTIME_MODE"] = "desktop-packaged"
+    return main(args[1:])
 
 
 if __name__ == "__main__":
