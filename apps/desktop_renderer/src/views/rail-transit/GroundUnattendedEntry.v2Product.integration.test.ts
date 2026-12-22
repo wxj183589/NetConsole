@@ -72,20 +72,23 @@ function installTransport() {
         owners: {
           quick_ping: { configured: true, state: 'RUNNING', drain: 'UNCONFIRMED' }, heartbeat: { configured: true, state: 'RUNNING', drain: 'UNCONFIRMED' },
           syslog: { configured: true, state: 'RUNNING', drain: 'UNCONFIRMED' }, fit_ap_optical: { configured: true, state: 'READY', drain: 'UNCONFIRMED' },
-          switch_lldp: { configured: true, state: 'READY', drain: 'UNCONFIRMED' },
+          switch_lldp: { configured: true, state: 'READY', drain: 'UNCONFIRMED' }, switch_port_inventory: { configured: true, state: 'READY', drain: 'UNCONFIRMED' },
+          ac_fit_ap_resources: { configured: true, state: 'READY', drain: 'UNCONFIRMED' },
         } })
       case 'unattended/tasks': return response({ ...binding, state: 'OPEN', availability: 'ALL_CONFIGURED', terminal_for_launch: false, aggregate_start_available: false,
         coverage: 'CURRENT_HOST_BOUND_ONLY', quick_ping_task: { status: 'NOT_BOUND', task: null }, other_runs: [],
         owners: {
           quick_ping: { configured: true, state: 'RUNNING', drain: 'UNCONFIRMED' }, heartbeat: { configured: true, state: 'RUNNING', drain: 'UNCONFIRMED' },
           syslog: { configured: true, state: 'RUNNING', drain: 'UNCONFIRMED' }, fit_ap_optical: { configured: true, state: 'READY', drain: 'UNCONFIRMED' },
-          switch_lldp: { configured: true, state: 'READY', drain: 'UNCONFIRMED' },
+          switch_lldp: { configured: true, state: 'READY', drain: 'UNCONFIRMED' }, switch_port_inventory: { configured: true, state: 'READY', drain: 'UNCONFIRMED' },
+          ac_fit_ap_resources: { configured: true, state: 'READY', drain: 'UNCONFIRMED' },
         } })
       case 'unattended/stop': return response({ ...binding, state: 'DRAINED', availability: 'ALL_CONFIGURED', terminal_for_launch: true, aggregate_start_available: false,
         owners: {
           quick_ping: { configured: true, state: 'STOPPED', drain: 'DRAINED' }, heartbeat: { configured: true, state: 'STOPPED', drain: 'DRAINED' },
           syslog: { configured: true, state: 'STOPPED', drain: 'DRAINED' }, fit_ap_optical: { configured: true, state: 'STOPPED', drain: 'DRAINED' },
-          switch_lldp: { configured: true, state: 'STOPPED', drain: 'DRAINED' },
+          switch_lldp: { configured: true, state: 'STOPPED', drain: 'DRAINED' }, switch_port_inventory: { configured: true, state: 'STOPPED', drain: 'DRAINED' },
+          ac_fit_ap_resources: { configured: true, state: 'STOPPED', drain: 'DRAINED' },
         } })
       case 'heartbeat/status': return response({ ...binding, run_id: 7, state: 'RUNNING', drained: false, drain_unconfirmed: false })
       case 'heartbeat/history/scope': return response({})

@@ -5,7 +5,10 @@ export interface IntegerUnattendedScope {
   siteId: IntegerWireId
   launchId: string
 }
-export const UNATTENDED_OWNERS = ['quick_ping', 'syslog', 'heartbeat', 'fit_ap_optical', 'switch_lldp'] as const
+export const UNATTENDED_OWNERS = [
+  'quick_ping', 'syslog', 'heartbeat', 'fit_ap_optical', 'switch_lldp',
+  'switch_port_inventory', 'ac_fit_ap_resources',
+] as const
 export type UnattendedOwner = typeof UNATTENDED_OWNERS[number]
 const OWNER_STATES = [
   'NOT_CONFIGURED', 'NOT_STARTED', 'ATTEMPTED', 'OWNED', 'BUSY', 'UNKNOWN',

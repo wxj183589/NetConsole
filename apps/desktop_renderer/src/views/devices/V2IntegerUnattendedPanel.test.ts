@@ -18,6 +18,7 @@ const open: IntegerUnattendedStatus = {
   owners: {
     syslog: { configured: true, state: 'RUNNING', drain: 'NOT_PROBED' },
     quick_ping: absent, heartbeat: absent, fit_ap_optical: absent, switch_lldp: absent,
+    switch_port_inventory: absent, ac_fit_ap_resources: absent,
   },
 }
 const pending: IntegerUnattendedStatus = {

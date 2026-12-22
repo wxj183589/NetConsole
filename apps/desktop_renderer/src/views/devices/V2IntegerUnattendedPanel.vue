@@ -18,6 +18,7 @@ let request: AbortController | undefined
 const names: Record<UnattendedOwner, string> = {
   quick_ping: 'Quick Ping', syslog: 'Syslog', heartbeat: 'Heartbeat',
   fit_ap_optical: 'FIT-AP 光衰', switch_lldp: '交换机 LLDP',
+  switch_port_inventory: '交换机端口', ac_fit_ap_resources: 'AC/FIT-AP 资源',
 }
 const aggregateLabels: Record<IntegerUnattendedStatus['state'], string> = {
   EMPTY: '没有已绑定的采集所有者', OPEN: '当前会话开放（不代表正在采集）',

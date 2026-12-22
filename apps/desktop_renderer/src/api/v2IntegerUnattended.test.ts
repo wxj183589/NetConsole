@@ -10,6 +10,7 @@ const ready: IntegerUnattendedStatus = {
   state: 'OPEN', availability: 'PARTIAL', terminal_for_launch: false, aggregate_start_available: false,
   owners: {
     quick_ping: absent, heartbeat: absent, fit_ap_optical: absent, switch_lldp: absent,
+    switch_port_inventory: absent, ac_fit_ap_resources: absent,
     syslog: { configured: true, state: 'READY', drain: 'NOT_PROBED' },
   },
 }
