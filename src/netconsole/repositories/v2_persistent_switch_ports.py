@@ -9,6 +9,7 @@ import re
 import sqlite3
 
 from netconsole.core.v2_integer_identity import require_id
+from netconsole.core.v2_switch_port_snapshot import canonicalize_switch_ports
 from netconsole.repositories.v2_integer_foundation import (
     _SCHEMA_VERSION, _SWITCH_PORT_CURRENT_DDL, _SWITCH_PORT_FACTS_DDL,
 )
@@ -44,8 +45,7 @@ def _qualify(
 
 
 def _canonical_ports(ports: object) -> tuple[dict[str, object | None], ...]:
-    from netconsole.application.rail_transit.v2_persistent_switch_ports import _canonical_ports as normalize
-    return normalize(ports)
+    return canonicalize_switch_ports(ports)
 
 
 def _ports_json(ports: object) -> str:

@@ -145,10 +145,10 @@ async function changeTab(tab: string | number) {
 
 <style scoped>
 .v2-unattended-shell { display: grid; gap: 6px; padding: 8px 12px 0; }
-.v2-unattended-control { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 10px; border: 1px solid var(--nc-border, #dcdfe6); border-radius: 6px; }
-.v2-unattended-control span { color: var(--nc-text-secondary, #606266); font-size: 12px; }
-.v2-unattended-control button { padding: 4px 8px; border: 1px solid var(--nc-border, #dcdfe6); border-radius: 4px; background: transparent; cursor: pointer; }
+.v2-unattended-control { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; padding: 8px 10px; border: 1px solid var(--nc-border); border-radius: 6px; }
+.v2-unattended-control span { color: var(--nc-text-secondary); font-size: 12px; }
+.v2-unattended-control button { padding: 4px 8px; border: 1px solid var(--nc-border); border-radius: 4px; background: transparent; cursor: pointer; }
 .v2-unattended-control button:disabled { cursor: not-allowed; opacity: .55; }
-.v2-unattended-history { display: flex; flex-wrap: wrap; gap: 6px 12px; padding: 0 10px; color: var(--nc-text-secondary, #606266); font-size: 12px; }
-.v2-unattended-shell > p { margin: 0; color: var(--el-color-danger, #f56c6c); }
+.v2-unattended-history { display: flex; flex-wrap: wrap; gap: 6px 12px; padding: 0 10px; color: var(--nc-text-secondary); font-size: 12px; }
+.v2-unattended-shell > p { margin: 0; color: var(--el-color-danger); }
 </style>
