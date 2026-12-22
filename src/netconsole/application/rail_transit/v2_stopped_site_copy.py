@@ -2,8 +2,8 @@
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Iterator
-from contextlib import AbstractContextManager, ExitStack
+from collections.abc import Iterable, Iterator
+from contextlib import ExitStack
 import ctypes
 from ctypes import wintypes
 from dataclasses import dataclass, replace
@@ -18,8 +18,8 @@ from netconsole.repositories.v2_integer_site_copy_read import (
     _verify_copied_payload,
 )
 from netconsole.repositories.v2_integer_site_copy_source import (
-    HeldStoppedOwnerEvidence,
     HeldStoppedSiteCopyPlan,
+    StoppedSiteCopyLifecycle,
     TrustedStoppedSiteCopySource,
     prepare_stopped_site_copy,
 )
@@ -140,7 +140,7 @@ def _copy_stage(root: HeldPrivateWindowsDirectory, plan: HeldStoppedSiteCopyPlan
 def copy_stopped_site(
     source: TrustedStoppedSiteCopySource,
     destination: TrustedNewSiteCopyDestination,
-    hold_stopped_owner: Callable[[], AbstractContextManager[HeldStoppedOwnerEvidence]],
+    lifecycle: StoppedSiteCopyLifecycle,
 ) -> StoppedSiteCopyResult:
     """Stage and publish exact business Data without carrying forward source authority.
 
@@ -161,7 +161,7 @@ def copy_stopped_site(
             raise ValueError("site copy target overlaps the original source")
         _require_absent(target)
 
-        with prepare_stopped_site_copy(source, hold_stopped_owner) as plan:
+        with prepare_stopped_site_copy(source, lifecycle) as plan:
             if target.is_relative_to(plan.directory) or plan.directory.is_relative_to(target):
                 raise ValueError("site copy target overlaps the pinned original source")
             temporary_name = f".netconsole-v2-copy-{token_hex(16)}"

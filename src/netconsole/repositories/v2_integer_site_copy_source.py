@@ -1,20 +1,21 @@
-"""Build a copy manifest under trusted, held stopped-owner and native source pins.
+"""Build a copy manifest under a stopped lifecycle and native source pins.
 
 This does not stop a site, infer shutdown from a missing journal, make a copy,
-publish a manifest to disk, or issue the closure required from the actual owner.
+or publish a manifest to disk. The lifecycle boundary is supplied by the
+trusted task/collector owner and is held for the whole copy operation.
 """
 
 from __future__ import annotations
 
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, closing, contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from hashlib import sha256
 from hmac import compare_digest
 import json
 import os
 from pathlib import Path
-from threading import Event
+from threading import Event, Lock
 
 from netconsole.core.v2_integer_identity import decode_id, encode_id, require_id
 from netconsole.repositories.v2_integer_foundation import _DATA_LAYERS, _SCHEMA_VERSION
@@ -75,17 +76,108 @@ class TrustedStoppedSiteCopySource:
 
 @dataclass(frozen=True, slots=True)
 class HeldStoppedOwnerEvidence:
-    """Issued only by a trusted held owner after blocking admission and draining.
+    """Issued only after the trusted lifecycle has closed all source writers.
 
-    The issuer must retain its stop boundary through context exit, and have
-    confirmed the site writers, collectors, queues and handles drained. The
-    matching IDs bind that positive assertion; native lock acquisition alone
-    does not supply it. There is intentionally no product issuer yet.
+    Native lock acquisition alone does not supply this assertion. The matching
+    IDs bind it to the independently approved source.
     """
 
     site_id: int
     source_volume_id: str
     source_file_id: str
+
+
+class StoppedSiteCopyLifecycle:
+    """Unify task/collector admission and the exclusive stopped-copy boundary.
+
+    Every task or collector writer must enter :meth:`writer`. A stopped copy
+    first closes that admission gate, then requires the trusted owner to stop,
+    drain and close. The gate remains closed until the explicit release hook
+    succeeds after the copy context exits.
+    """
+
+    _WRITER_KINDS = frozenset({"task", "collector"})
+
+    def __init__(
+        self,
+        source: TrustedStoppedSiteCopySource,
+        *,
+        stop: Callable[[], bool],
+        drain: Callable[[], bool],
+        close: Callable[[], bool],
+        release: Callable[[], bool],
+    ) -> None:
+        if type(source) is not TrustedStoppedSiteCopySource:
+            raise ValueError("stopped site copy lifecycle requires an approved source")
+        if any(not callable(callback) for callback in (stop, drain, close, release)):
+            raise ValueError("stopped site copy lifecycle requires stop, drain, close and release hooks")
+        self._source = source
+        self._stop = stop
+        self._drain = drain
+        self._close = close
+        self._release = release
+        self._lock = Lock()
+        self._state = "OPEN"
+        self._active_writers = 0
+
+    @contextmanager
+    def writer(self, kind: str) -> Iterator[None]:
+        """Admit one task or collector writer while the site is open."""
+        if kind not in self._WRITER_KINDS:
+            raise ValueError("site writer lease kind must be task or collector")
+        with self._lock:
+            if self._state != "OPEN":
+                raise RuntimeError("stopped site copy lifecycle is not accepting writers")
+            self._active_writers += 1
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._active_writers -= 1
+
+    @contextmanager
+    def hold_stopped_owner(self) -> Iterator[HeldStoppedOwnerEvidence]:
+        """Stop and close the owner before exposing positive copy evidence."""
+        with self._lock:
+            if self._state != "OPEN":
+                raise RuntimeError("stopped site copy lifecycle is not open")
+            # This is the admission gate; no new task/collector writer can
+            # enter while the owner drains and the native guard is acquired.
+            self._state = "STOPPING"
+        yielded = False
+        try:
+            if self._stop() is not True:
+                raise RuntimeError("stopped site copy owner stop is unconfirmed")
+            if self._drain() is not True:
+                raise RuntimeError("stopped site copy owner drain is unconfirmed")
+            with self._lock:
+                if self._active_writers:
+                    raise RuntimeError("stopped site copy owner still has active writers")
+            if self._close() is not True:
+                raise RuntimeError("stopped site copy owner close is unconfirmed")
+            with self._lock:
+                self._state = "STOPPED"
+            yielded = True
+            yield HeldStoppedOwnerEvidence(
+                self._source.site_id, self._source.source_volume_id, self._source.source_file_id,
+            )
+        except BaseException:
+            if not yielded:
+                with self._lock:
+                    self._state = "FAILED"
+            raise
+        finally:
+            if yielded:
+                try:
+                    if self._release() is not True:
+                        raise RuntimeError("stopped site copy owner release is unconfirmed")
+                except BaseException:
+                    with self._lock:
+                        self._state = "FAILED"
+                    raise
+                else:
+                    with self._lock:
+                        self._state = "OPEN"
 
 
 @dataclass(frozen=True, slots=True)
@@ -189,12 +281,19 @@ def _scan(
 @contextmanager
 def prepare_stopped_site_copy(
     source: TrustedStoppedSiteCopySource,
-    hold_stopped_owner: Callable[[], AbstractContextManager[HeldStoppedOwnerEvidence]],
+    lifecycle: StoppedSiteCopyLifecycle,
 ) -> Iterator[HeldStoppedSiteCopyPlan]:
     """Return a bounded plan only while the original site remains pinned and stopped."""
-    if type(source) is not TrustedStoppedSiteCopySource or not callable(hold_stopped_owner):
-        raise ValueError("stopped site copy requires an approved source and a trusted held owner")
-    with hold_stopped_owner() as evidence:
+    if type(source) is not TrustedStoppedSiteCopySource or type(lifecycle) is not StoppedSiteCopyLifecycle:
+        raise ValueError("stopped site copy requires an approved source and lifecycle lease")
+    if (
+        lifecycle._source.directory, lifecycle._source.site_id,
+        lifecycle._source.source_volume_id, lifecycle._source.source_file_id,
+    ) != (
+        source.directory, source.site_id, source.source_volume_id, source.source_file_id,
+    ):
+        raise ValueError("stopped site copy lifecycle does not bind the approved source")
+    with lifecycle.hold_stopped_owner() as evidence:
         if type(evidence) is not HeldStoppedOwnerEvidence or (
             type(evidence.site_id) is not int
             or (evidence.site_id, evidence.source_volume_id, evidence.source_file_id)
@@ -246,6 +345,7 @@ def prepare_stopped_site_copy(
 __all__ = [
     "HeldStoppedOwnerEvidence",
     "HeldStoppedSiteCopyPlan",
+    "StoppedSiteCopyLifecycle",
     "TrustedStoppedSiteCopySource",
     "prepare_stopped_site_copy",
 ]
