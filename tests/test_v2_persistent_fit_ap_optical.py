@@ -265,3 +265,97 @@ def test_native_optical_rejected_reply_preserves_raw_and_previous_observation(na
     )
     assert cursor is None and len(rows) == 1
     assert rows[0][4:] == (100, -7.55, -6.09)
+
+
+@pytest.mark.parametrize("case", ["valid", "rejected", "stop_after_read", "pressure", "stale", "stop_in_commit"])
+def test_native_optical_run_raw_first_and_no_late_current(native_optics, monkeypatch, case):
+    from threading import Event
+
+    from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+    from netconsole.repositories import v2_persistent_fit_ap_optical as repo
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+
+    site, prepare, raw = native_optics
+    initial = prepare(100)
+    slot = optical.ApprovedFitApOpticalSlot(
+        initial.target, initial.capture, initial.dynamic_file_id, initial.raw_directory_id,
+        initial.raw_file_id, initial.receipt_file_id,
+    )
+    reply = raw.read_bytes()
+    if case == "rejected":
+        reply += b"% Unrecognized command found at '^' position.\r\n"
+    raw.write_bytes(b"")
+    receipt_path = raw.with_suffix(".receipt")
+    receipt_path.write_bytes(b"")
+    original = optical._publish_approved_empty_pair
+    monkeypatch.setattr(optical, "_publish_approved_empty_pair", lambda *args, **kw: original(
+        *args, **kw, write_and_flush=lambda path, data: path.write_bytes(data),
+    ))
+    monkeypatch.setattr(optical, "time_ns", lambda: 101)
+    stop, budget = Event(), ResourceBudget()
+    calls = []
+
+    class Session:
+        host = initial.target.approved_address
+
+        def send_command_timing(self, command, **options):
+            assert command == "display transceiver diagnosis interface"
+            assert options == dict(read_timeout=12, last_read=2, strip_prompt=False, strip_command=False)
+            calls.append("capture")
+            if case == "stop_after_read":
+                stop.set()
+            return reply.decode("utf-8")
+
+    def sample():
+        if not calls:
+            return ResourceSample(budget.disk_soft_bytes + 1)
+        if case == "stale":
+            site.enroll_source_generation(initial.capture.target.target.source_id)
+        return ResourceSample(
+            budget.disk_soft_bytes if case == "pressure" else budget.disk_soft_bytes + 1,
+        )
+
+    if case == "stop_in_commit":
+        original_qualify = repo._qualify
+
+        def qualify(db, site_id):
+            original_qualify(db, site_id)
+            db.set_trace_callback(
+                lambda statement: stop.set() if "INSERT INTO fit_ap_optical_current" in statement else None,
+            )
+
+        monkeypatch.setattr(repo, "_qualify", qualify)
+
+    def run():
+        return optical.run_native_fit_ap_optical(
+            slot, collect=fit_ap.ApprovedH3cFitApOpticalCollector(initial.target, Session()),
+            budget=budget, sample=sample, stop=stop,
+        )
+
+    if case == "valid":
+        witness, count = run()
+        assert count == 1 and witness.receipt_sha256 == sha256(receipt_path.read_bytes()).hexdigest()
+    elif case in {"stop_after_read", "pressure", "stop_in_commit"}:
+        with pytest.raises(optical.NativeFitApOpticalDeferred) as deferred:
+            run()
+        assert deferred.value.projection.receipt_sha256 == sha256(receipt_path.read_bytes()).hexdigest()
+    elif case == "stale":
+        with pytest.raises(PermissionError, match="current target"):
+            run()
+    else:
+        with pytest.raises(ValueError, match="command rejection"):
+            run()
+    assert calls == ["capture"] and raw.read_bytes() == reply and receipt_path.read_bytes()
+
+    request = initial.target.request
+    rows, cursor = repo.read_fit_ap_optical_current(
+        _ReadOnlySite(site.directory, site.site_id, Event()), fit_ap_id=request.fit_ap_id,
+        address_id=request.address_id, after="", limit=10,
+    )
+    assert cursor is None
+    if case == "valid":
+        assert len(rows) == 1 and rows[0][4:] == (101, -7.55, -6.09)
+    else:
+        assert rows == []
+        with closing(site._open("dynamic")) as db:
+            assert db.execute("SELECT count(*) FROM fit_ap_optical_current").fetchone() == (0,)
