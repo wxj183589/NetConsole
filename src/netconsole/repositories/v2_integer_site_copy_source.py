@@ -58,6 +58,7 @@ class TrustedStoppedSiteCopySource:
     source_file_id: str
     approved_guard_file_id: str
     approved_additive_marker_sha256: str | None = None
+    approved_data_root_file_id: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.directory, Path) or not self.directory.is_absolute() or ".." in self.directory.parts:
@@ -72,6 +73,12 @@ class TrustedStoppedSiteCopySource:
             raise ValueError("source copy requires independent native directory and guard identities")
         if self.approved_additive_marker_sha256 is not None and not _hex(self.approved_additive_marker_sha256, 64):
             raise ValueError("source copy additive marker requires an independent SHA-256 pin")
+        if self.approved_data_root_file_id is not None and not (
+            _hex(self.approved_data_root_file_id, 32)
+            and self.approved_data_root_file_id not in (self.source_file_id, self.approved_guard_file_id)
+            and self.directory.name == str(self.site_id)
+        ):
+            raise ValueError("source copy requires the approved DATA parent and canonical integer site leaf")
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,6 +201,41 @@ class HeldStoppedSiteCopyPlan:
     entries: tuple[_Entry, ...]
 
 
+@contextmanager
+def _pin_stopped_copy_source(source: TrustedStoppedSiteCopySource) -> Iterator[HeldPrivateWindowsDirectory]:
+    """Pin the independently approved DATA root and its exact private site child.
+
+    A formal site inherits the private DATA root ACL rather than owning a
+    protected root DACL itself. Only an explicit independent parent ID allows
+    this child admission. A directly protected source keeps its existing
+    native root admission; there is no fallback on ACL or identity failure.
+    """
+    parent_id = source.approved_data_root_file_id
+    directory = source.directory if parent_id is None else source.directory.parent
+    with pin_persistent_windows_root(directory) as protected:
+        if parent_id is None:
+            if (protected.volume_id, protected.file_id) != (source.source_volume_id, source.source_file_id):
+                raise ValueError("stopped source differs from the independently approved native directory")
+            yield protected
+            return
+        if (protected.volume_id, protected.file_id) != (source.source_volume_id, parent_id):
+            raise ValueError("stopped source differs from the independently approved DATA parent")
+        site_path = protected.canonical_root / str(source.site_id)
+        if site_path != source.directory:
+            raise ValueError("stopped source is not the independently approved canonical site child")
+        handle, identity = protected.api.open_checked(
+            site_path, protected.held, directory=True, read_control=True,
+        )
+        protected.acl.check(handle, protected=False)
+        if (f"{int(identity.volume):016x}", bytes(identity.file_id).hex()) != (
+            source.source_volume_id, source.source_file_id,
+        ):
+            raise ValueError("stopped source differs from the independently approved native directory")
+        yield HeldPrivateWindowsDirectory(
+            site_path, protected.api, protected.acl, protected.held, protected.volume_id, source.source_file_id,
+        )
+
+
 def _check_source_additive_marker(root: HeldPrivateWindowsDirectory, source: TrustedStoppedSiteCopySource) -> None:
     approved_digest = source.approved_additive_marker_sha256
     if approved_digest is None:
@@ -213,6 +255,7 @@ def _check_source_additive_marker(root: HeldPrivateWindowsDirectory, source: Tru
             and body["profile"] == "integer-v2" and body["state"] == "READY"
             and decode_id(body["site_id"]) == source.site_id
             and body["root_volume_id"] == root.volume_id and _hex(body["root_file_id"], 32)
+            and (source.approved_data_root_file_id is None or body["root_file_id"] == source.approved_data_root_file_id)
             and _hex(body["static_snapshot_sha256"], 64) and _hex(body["primary_ready_marker_sha256"], 64)
         )
     except (ValueError, RecursionError) as exc:
@@ -289,8 +332,10 @@ def prepare_stopped_site_copy(
     if (
         lifecycle._source.directory, lifecycle._source.site_id,
         lifecycle._source.source_volume_id, lifecycle._source.source_file_id,
+        lifecycle._source.approved_data_root_file_id,
     ) != (
         source.directory, source.site_id, source.source_volume_id, source.source_file_id,
+        source.approved_data_root_file_id,
     ):
         raise ValueError("stopped site copy lifecycle does not bind the approved source")
     with lifecycle.hold_stopped_owner() as evidence:
@@ -300,10 +345,7 @@ def prepare_stopped_site_copy(
             != (source.site_id, source.source_volume_id, source.source_file_id)
         ):
             raise ValueError("positive stopped-owner evidence does not bind the approved source")
-        with pin_persistent_windows_root(source.directory) as root:
-            if (root.volume_id, root.file_id) != (source.source_volume_id, source.source_file_id):
-                raise ValueError("stopped source differs from the independently approved native directory")
-
+        with _pin_stopped_copy_source(source) as root:
             # Existing formal collectors reserve this object with writable
             # access. Its read-only snapshot handle rejects such overlap in
             # either order and retains no-write/no-delete while the plan lives.
