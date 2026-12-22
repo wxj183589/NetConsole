@@ -84,6 +84,66 @@ def _read_catalog[T](operation: Callable[[], T]) -> T:
         raise HTTPException(503, "persistent V2 Catalog unavailable", headers=_NO_STORE) from exc
 
 
+def _install_catalog_device_reads(app, scope, binding):
+    """Use the same native device queries for live and independently opened copy views."""
+    @app.get("/api/v2/integer/catalog/devices")
+    def devices(response: Response, site_id: str, after_id: str | None = None,
+                name: str | None = Query(None, max_length=100), device_id: str | None = None,
+                inventory: bool = False, search: str | None = Query(None, max_length=100),
+                org_id: str | None = None, unassigned: bool = False, kind: str | None = None,
+                limit: int = Query(100, ge=1, le=500)) -> dict:
+        catalog = scope(site_id, response)
+        cursor = _optional_id(after_id)
+        if inventory:
+            if name is not None or device_id is not None or (org_id is not None and unassigned) or (
+                kind is not None and kind not in {"switch", "ac", "fit_ap", "mr", "other"}
+            ) or (search is not None and (not search or search != search.strip() or any(ord(c) < 32 for c in search))):
+                raise HTTPException(400, "invalid persistent V2 inventory filter", headers=_NO_STORE)
+            organization = _optional_id(org_id)
+            page = _read_catalog(lambda: catalog.list_inventory_devices(
+                search=search, organization_id=organization, unassigned=unassigned, kind=kind, after_id=cursor, limit=limit,
+            ))
+        elif search is not None or org_id is not None or unassigned or kind is not None:
+            raise HTTPException(400, "inventory filters require inventory mode", headers=_NO_STORE)
+        elif name is None and device_id is None:
+            page = _read_catalog(lambda: catalog.list_devices(after_id=cursor, limit=limit))
+        else:
+            identity = _optional_id(device_id)
+            if name is not None and (
+                identity is not None or not name or name != name.strip() or any(ord(c) < 32 for c in name)
+            ):
+                raise HTTPException(400, "invalid persistent V2 Catalog search", headers=_NO_STORE)
+            page = _read_catalog(lambda: catalog.find_devices(
+                name_contains=name, exact_device_id=identity, after_id=cursor, limit=limit,
+            ))
+        return {**binding, **_wire_page(page)}
+
+    @app.get("/api/v2/integer/catalog/devices/{device_id}")
+    def device(response: Response, site_id: str, device_id: str,
+               after_address_id: str | None = None, after_port_id: str | None = None,
+               inventory: bool = False, after_fit_ap_id: str | None = None,
+               limit: int = Query(100, ge=1, le=500)) -> dict:
+        catalog = scope(site_id, response)
+        identity = _optional_id(device_id)
+        if identity is None:
+            raise HTTPException(400, "persistent V2 device identity is required", headers=_NO_STORE)
+        address_cursor, port_cursor = _optional_id(after_address_id), _optional_id(after_port_id)
+        if after_fit_ap_id is not None and not inventory:
+            raise HTTPException(400, "FIT-AP page requires inventory detail", headers=_NO_STORE)
+        record = _read_catalog(lambda: catalog.get_device(
+            identity, after_address_id=address_cursor, after_port_id=port_cursor,
+            after_fit_ap_id=_optional_id(after_fit_ap_id), inventory=inventory, limit=limit,
+        ))
+        if record is None:
+            raise HTTPException(404, "persistent V2 device not found", headers=_NO_STORE)
+        return {
+            **binding, "device": _wire_item(record.device),
+            "controller_id": None if record.controller_id is None else encode_id(record.controller_id),
+            "addresses": _wire_page(record.addresses), "ports": _wire_page(record.ports),
+            **({"controller_name": record.controller_name, "fit_aps": _wire_page(record.fit_aps)} if inventory else {}),
+        }
+
+
 def _syslog_address(value: object) -> dict[str, object] | None:
     if value is None:
         return None
@@ -656,37 +716,7 @@ def open_v2_persistent_catalog(
             payload = _read_catalog(app.state.capture_static_snapshot)
             return Response(payload, media_type="application/json", headers=_NO_STORE)
 
-        @app.get("/api/v2/integer/catalog/devices")
-        def devices(response: Response, site_id: str, after_id: str | None = None,
-                    name: str | None = Query(None, max_length=100), device_id: str | None = None,
-                    inventory: bool = False, search: str | None = Query(None, max_length=100),
-                    org_id: str | None = None, unassigned: bool = False, kind: str | None = None,
-                    limit: int = Query(100, ge=1, le=500)) -> dict:
-            catalog = scope(site_id, response)
-            cursor = _optional_id(after_id)
-            if inventory:
-                if name is not None or device_id is not None or (org_id is not None and unassigned) or (
-                    kind is not None and kind not in {"switch", "ac", "fit_ap", "mr", "other"}
-                ) or (search is not None and (not search or search != search.strip() or any(ord(c) < 32 for c in search))):
-                    raise HTTPException(400, "invalid persistent V2 inventory filter", headers=_NO_STORE)
-                organization = _optional_id(org_id)
-                page = _read_catalog(lambda: catalog.list_inventory_devices(
-                    search=search, organization_id=organization, unassigned=unassigned, kind=kind, after_id=cursor, limit=limit,
-                ))
-            elif search is not None or org_id is not None or unassigned or kind is not None:
-                raise HTTPException(400, "inventory filters require inventory mode", headers=_NO_STORE)
-            elif name is None and device_id is None:
-                page = _read_catalog(lambda: catalog.list_devices(after_id=cursor, limit=limit))
-            else:
-                identity = _optional_id(device_id)
-                if name is not None and (
-                    identity is not None or not name or name != name.strip() or any(ord(c) < 32 for c in name)
-                ):
-                    raise HTTPException(400, "invalid persistent V2 Catalog search", headers=_NO_STORE)
-                page = _read_catalog(lambda: catalog.find_devices(
-                    name_contains=name, exact_device_id=identity, after_id=cursor, limit=limit,
-                ))
-            return {**binding, **_wire_page(page)}
+        _install_catalog_device_reads(app, scope, binding)
 
         @app.get("/api/v2/integer/catalog/organizations")
         def organizations(response: Response, site_id: str, after_id: str | None = None,
@@ -703,31 +733,6 @@ def open_v2_persistent_catalog(
             if profile is None:
                 raise HTTPException(404, "persistent V2 site profile not found", headers=_NO_STORE)
             return {**binding, "site_profile": _wire_item(profile)}
-
-        @app.get("/api/v2/integer/catalog/devices/{device_id}")
-        def device(response: Response, site_id: str, device_id: str,
-                   after_address_id: str | None = None, after_port_id: str | None = None,
-                   inventory: bool = False, after_fit_ap_id: str | None = None,
-                   limit: int = Query(100, ge=1, le=500)) -> dict:
-            catalog = scope(site_id, response)
-            identity = _optional_id(device_id)
-            if identity is None:
-                raise HTTPException(400, "persistent V2 device identity is required", headers=_NO_STORE)
-            address_cursor, port_cursor = _optional_id(after_address_id), _optional_id(after_port_id)
-            if after_fit_ap_id is not None and not inventory:
-                raise HTTPException(400, "FIT-AP page requires inventory detail", headers=_NO_STORE)
-            record = _read_catalog(lambda: catalog.get_device(
-                identity, after_address_id=address_cursor, after_port_id=port_cursor,
-                after_fit_ap_id=_optional_id(after_fit_ap_id), inventory=inventory, limit=limit,
-            ))
-            if record is None:
-                raise HTTPException(404, "persistent V2 device not found", headers=_NO_STORE)
-            return {
-                **binding, "device": _wire_item(record.device),
-                "controller_id": None if record.controller_id is None else encode_id(record.controller_id),
-                "addresses": _wire_page(record.addresses), "ports": _wire_page(record.ports),
-                **({"controller_name": record.controller_name, "fit_aps": _wire_page(record.fit_aps)} if inventory else {}),
-            }
 
         shutdown_lock = Lock()
         shutdown_result: str | None = None

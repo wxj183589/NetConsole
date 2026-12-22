@@ -17,7 +17,7 @@ from fastapi import FastAPI, HTTPException, Query, Request, Response
 from starlette.responses import JSONResponse
 
 from netconsole.backend.desktop_session import DesktopSessionMiddleware
-from netconsole.backend.v2_persistent_catalog import _optional_id, _read_catalog, _wire_item, _wire_page
+from netconsole.backend.v2_persistent_catalog import _install_catalog_device_reads, _optional_id, _read_catalog, _wire_item, _wire_page
 from netconsole.backend.v2_product_copy_reader import copy_reader_binding, hold_approved_product_copy_reader
 from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
 from netconsole.backend.v2_persistent_fit_ap_optical import install_persistent_fit_ap_optical_route
@@ -82,24 +82,7 @@ def open_v2_stopped_copy_catalog(
             scope(str(site.site_id), response)
             return {**binding, "status": "ready", "profile": "persistent-readonly"}
 
-        @app.get("/api/v2/integer/catalog/devices")
-        def devices(response: Response, site_id: str, after_id: str | None = None,
-                    name: str | None = Query(None, max_length=100), device_id: str | None = None,
-                    limit: int = Query(100, ge=1, le=500)):
-            catalog = scope(site_id, response)
-            cursor = _optional_id(after_id)
-            if name is None and device_id is None:
-                page = _read_catalog(lambda: catalog.list_devices(after_id=cursor, limit=limit))
-            else:
-                identity = _optional_id(device_id)
-                if name is not None and (
-                    identity is not None or not name or name != name.strip() or any(ord(c) < 32 for c in name)
-                ):
-                    raise HTTPException(400, "invalid persistent V2 Catalog search", headers=_NO_STORE)
-                page = _read_catalog(lambda: catalog.find_devices(
-                    name_contains=name, exact_device_id=identity, after_id=cursor, limit=limit,
-                ))
-            return {**binding, **_wire_page(page)}
+        _install_catalog_device_reads(app, scope, binding)
 
         @app.get("/api/v2/integer/catalog/organizations")
         def organizations(response: Response, site_id: str, after_id: str | None = None,
@@ -115,26 +98,6 @@ def open_v2_stopped_copy_catalog(
             if profile is None:
                 raise HTTPException(404, "persistent V2 site profile not found", headers=_NO_STORE)
             return {**binding, "site_profile": _wire_item(profile)}
-
-        @app.get("/api/v2/integer/catalog/devices/{device_id}")
-        def device(response: Response, site_id: str, device_id: str,
-                   after_address_id: str | None = None, after_port_id: str | None = None,
-                   limit: int = Query(100, ge=1, le=500)):
-            catalog = scope(site_id, response)
-            identity = _optional_id(device_id)
-            if identity is None:
-                raise HTTPException(400, "persistent V2 device identity is required", headers=_NO_STORE)
-            addresses, ports = _optional_id(after_address_id), _optional_id(after_port_id)
-            record = _read_catalog(lambda: catalog.get_device(
-                identity, after_address_id=addresses, after_port_id=ports, limit=limit,
-            ))
-            if record is None:
-                raise HTTPException(404, "persistent V2 device not found", headers=_NO_STORE)
-            return {
-                **binding, "device": _wire_item(record.device),
-                "controller_id": None if record.controller_id is None else encode_id(record.controller_id),
-                "addresses": _wire_page(record.addresses), "ports": _wire_page(record.ports),
-            }
 
         install_persistent_fit_ap_optical_route(app, site, launch_id)
         install_persistent_switch_lldp_route(app, site, launch_id)

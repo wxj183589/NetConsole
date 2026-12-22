@@ -77,6 +77,16 @@ def test_copy_read_requires_separate_receipt_and_real_http_catalog_and_history(r
                 assert devices.json()["items"][0]["name"] == "Copied switch"
                 detail = client.get(f"{_PREFIX}/catalog/devices/{device}", params=query, headers=_HEADERS)
                 assert detail.json()["addresses"]["items"][0]["address"] == "192.0.2.9"
+                # The same mature product inventory UI must receive the exact
+                # native filtering/detail shape from an independently opened copy.
+                inventory = client.get(_PREFIX + "/catalog/devices", params={**query, "inventory": True, "search": "192.0.2.9"}, headers=_HEADERS)
+                assert inventory.status_code == 200
+                assert [str(item["device_id"]) for item in inventory.json()["items"]] == [str(device)]
+                assert inventory.json()["items"][0]["primary_address"] == "192.0.2.9"
+                assert client.get(_PREFIX + "/catalog/devices", params={**query, "inventory": True, "kind": "invalid"}, headers=_HEADERS).status_code == 400
+                inventory_detail = client.get(f"{_PREFIX}/catalog/devices/{device}", params={**query, "inventory": True}, headers=_HEADERS)
+                assert inventory_detail.status_code == 200 and "fit_aps" in inventory_detail.json()
+                assert "controller_name" in inventory_detail.json()
                 history_query = {**query, "requested_launch_id": _LAUNCH, "kind": "HEARTBEAT",
                                  "device_id": str(device), "address_id": "2", "role": "PRIMARY",
                                  "received_from": "2026-12-22T00:00:00.000Z",
