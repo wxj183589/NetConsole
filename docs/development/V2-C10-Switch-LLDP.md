@@ -67,3 +67,11 @@ and stale or conflicting observations leave current values unchanged.
 Only a freshly built integer site gets the optical table; a previously
 existing Dynamic store without it is refused, not migrated on collection.
 The host still provisions and authorizes the Raw/receipt pair independently.
+
+The native optical capture entry takes an independently approved, existing
+empty NTFS Raw/receipt pair and a matching host-owned H3C session. It checks
+pair identities and emptiness before issuing the read-only command, then
+flushes and verifies the received bytes and internally computed timed
+receipt under the held collector guard. A stop during capture leaves a
+verified receipt for separate projection and never writes Facts implicitly.
+A retry cannot overwrite an occupied or partially written pair.
