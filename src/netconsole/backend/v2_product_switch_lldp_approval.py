@@ -1,0 +1,231 @@
+"""Fixed independently approved product Host Switch LLDP operation and live current reader."""
+
+from collections.abc import Callable
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass
+from hashlib import sha256
+import json
+from sqlite3 import DatabaseError
+from threading import Event, Lock
+
+from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
+from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
+from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
+    ApprovedV2CollectorReservation, _reserve_persistent_v2_collector,
+)
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+from netconsole.application.rail_transit.v2_persistent_switch_lldp import (
+    ApprovedSwitchLldpSlot, IntegerTracksideSwitchRequest, NativeSwitchLldpParseFailure,
+    capture_native_switch_lldp, publish_native_switch_lldp,
+)
+from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import _create_file
+from netconsole.application.rail_transit.v2_switch_host_session import HostSwitchCredentialProvider, open_native_switch_ssh_session
+from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+from netconsole.core.v2_integer_identity import decode_id, encode_id
+from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatalogEnrollment, TrustedV2CatalogEnrollment
+from netconsole.repositories.v2_persistent_switch_lldp import read_switch_lldp_current
+from netconsole.storage.v2_catalog_operator_receipt import (
+    ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation, _hex, _protected_profile,
+)
+from netconsole.storage.v2_host_operator_approval import _hold_product_grant
+from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
+
+_FILENAME = "product-switch-lldp-approval.json"
+_KIND = "netconsole-v2-product-switch-lldp-approval"
+_FIELDS = {
+    "kind", "schema", "site_id", "root_volume_id", "root_file_id", "ready_marker_sha256",
+    "static_snapshot_sha256", "launch_id", "source_id", "generation_id", "local_device_id",
+    "device_id", "address_id", "role", "address", "session_id",
+    "guard_file_id", "static_file_id", "dynamic_file_id", "raw_directory_id", "raw_file_id", "receipt_file_id",
+    "evidence_volume_id", "evidence_file_id",
+}
+
+
+def _wire(body):
+    return json.dumps(body, sort_keys=True, separators=(",", ":")).encode()
+
+
+@dataclass(frozen=True, slots=True)
+class _Grant:
+    slot: ApprovedSwitchLldpSlot
+    location: TrustedCatalogReceiptLocation
+    launch: str
+    digest: str
+
+    @property
+    def data_ids(self):
+        slot = self.slot
+        return {
+            slot.reservation.enrollment.approved_root_file_id, slot.reservation.guard_file_id, slot.static_file_id,
+            slot.dynamic_file_id, slot.raw_directory_id, slot.raw_file_id, slot.receipt_file_id,
+        }
+
+
+@contextmanager
+def _hold_native_grant(selection, receipt, launch):
+    with _hold_product_grant(selection, receipt, filename=_FILENAME, kind=_KIND, fields=_FIELDS) as (record, _):
+        if not _hex(launch, 32) or record["launch_id"] != launch or record["static_snapshot_sha256"] != receipt.static_snapshot_sha256:
+            raise PermissionError("switch LLDP approval differs from launch or enrolled snapshot")
+        enrolled = TrustedV2CatalogEnrollment(
+            receipt.root, receipt.site_id, receipt.ready_marker_sha256, receipt.root_volume_id,
+            receipt.root_file_id, receipt.static_snapshot_sha256,
+        )
+        request = IntegerTracksideSwitchRequest(
+            receipt.site_id, *(decode_id(record[key]) for key in (
+                "source_id", "generation_id", "local_device_id", "device_id", "address_id",
+            )), record["role"],
+        )
+        slot = ApprovedSwitchLldpSlot(
+            ApprovedV2CollectorReservation(enrolled, record["guard_file_id"]), request,
+            record["address"], decode_id(record["session_id"]),
+            *(record[key] for key in ("dynamic_file_id", "raw_directory_id", "raw_file_id", "receipt_file_id")),
+            static_file_id=record["static_file_id"],
+        )
+        location = TrustedCatalogReceiptLocation(
+            selection.location.directory / "switch-lldp-evidence", record["evidence_volume_id"], record["evidence_file_id"],
+        )
+        grant = _Grant(slot, location, launch, sha256(_wire(record)).hexdigest())
+        if (
+            not _hex(slot.static_file_id, 32) or len(grant.data_ids) != 7
+            or (location.volume_id, location.file_id) in {
+                (selection.location.volume_id, selection.location.file_id),
+                *((receipt.root_volume_id, identity) for identity in grant.data_ids),
+            }
+            or receipt.root.is_relative_to(selection.location.directory)
+            or selection.location.directory.is_relative_to(receipt.root)
+        ):
+            raise PermissionError("switch LLDP approval requires independent DATA and evidence identities")
+        yield grant
+
+
+class ProductSwitchLldpOwner:
+    """One explicit protected switch scope; no automatic grant or collection."""
+
+    def __init__(
+        self, selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, launch_id: str, *,
+        session=None, credential_provider: HostSwitchCredentialProvider | None = None,
+        budget: ResourceBudget, sample: Callable[[], ResourceSample],
+    ):
+        if (session is None) == (credential_provider is None) or (
+            credential_provider is not None and not callable(credential_provider)
+        ) or type(budget) is not ResourceBudget or not callable(sample):
+            raise ValueError("switch LLDP requires one independently authorized Host session and budget")
+        with _hold_native_grant(selection, receipt, launch_id) as grant:
+            self._grant = grant
+        if session is not None and (
+            getattr(session, "host", None) != grant.slot.approved_address or not callable(getattr(session, "send_command_timing", None))
+        ):
+            raise PermissionError("switch LLDP Host session differs from approved endpoint")
+        self._selection, self._receipt = selection, receipt
+        self._session, self._credential_provider = session, credential_provider
+        self._budget, self._sample = budget, sample
+        self._stop, self._lock, self._used = Event(), Lock(), False
+        self._close_unconfirmed = False
+
+    @property
+    def live_static_enrollment(self):
+        return TrustedLiveStaticCatalogEnrollment(self._grant.slot.reservation.enrollment, self._grant.slot.static_file_id)
+
+    @property
+    def request(self):
+        return self._grant.slot.request
+
+    def matches(self, enrollment, launch):
+        return (enrollment, launch) == (self.live_static_enrollment.catalog, self._grant.launch)
+
+    def request_shutdown(self):
+        self._stop.set()
+
+    @property
+    def shutdown_drained(self):
+        if not self._stop.is_set() or not self._lock.acquire(blocking=False):
+            return False
+        try:
+            return not self._close_unconfirmed
+        finally:
+            self._lock.release()
+
+    def _claim(self, grant, profile):
+        name = f"switch-lldp-{grant.slot.request.site_id}-{grant.slot.session_id}-consumed.proof"
+        body = _wire({
+            "kind": "netconsole-v2-product-switch-lldp-consumed-proof", "schema": 1,
+            "site_id": str(grant.slot.request.site_id), "launch_id": grant.launch,
+            "session_id": str(grant.slot.session_id), "grant_sha256": grant.digest,
+        })
+        path = grant.location.directory / name
+        with ExitStack() as held:
+            handle, identity = _create_file(profile, path, held, {*grant.data_ids, grant.location.file_id, self._selection.location.file_id})
+            _write_marker_handle(handle, body)
+        with ExitStack() as held:
+            handle, reopened = _pin_raw_object(profile, path, held)
+            if identity != reopened or profile.api.read_snapshot(handle, profile.api.snapshot_length(handle, len(body))) != body:
+                raise ValueError("switch LLDP consumption proof unconfirmed")
+
+    def _capture(self, session):
+        return capture_native_switch_lldp(
+            self._grant.slot, session=session, budget=self._budget, sample=self._sample, stop=self._stop,
+        )
+
+    def run(self):
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("switch LLDP owner already active")
+        try:
+            if self._used or self._stop.is_set():
+                raise PermissionError("switch LLDP owner already used or stopping")
+            with (
+                _hold_native_grant(self._selection, self._receipt, self._grant.launch) as grant,
+                _protected_profile(self._grant.location.directory) as evidence,
+            ):
+                if grant != self._grant or (evidence.volume_id, evidence.file_id) != (grant.location.volume_id, grant.location.file_id):
+                    raise PermissionError("switch LLDP independent approval changed")
+                self._used = True
+                self._claim(grant, evidence)
+                if self._session is not None:
+                    witness = self._capture(self._session)
+                else:
+                    try:
+                        with open_native_switch_ssh_session(
+                            grant.slot, credential_provider=self._credential_provider,
+                            budget=self._budget, sample=self._sample, stop=self._stop,
+                        ) as session:
+                            witness = self._capture(session)
+                    except HostFitApSshCloseUnconfirmed:
+                        self._close_unconfirmed = True
+                        raise
+                # A cancelled or invalid response can have durable Raw, but
+                # never masquerades as the legitimate zero-neighbor result.
+                result = {"session_id": encode_id(witness.session_id), "status": "raw_only", "count": None}
+                if self._stop.is_set():
+                    return {**result, "reason": "cancelled"}
+                try:
+                    count = publish_native_switch_lldp(witness)
+                except NativeSwitchLldpParseFailure:
+                    return {**result, "reason": "parse_failed"}
+                except (OSError, ValueError, RuntimeError, DatabaseError):
+                    return {**result, "reason": "not_published"}
+                return {"session_id": encode_id(witness.session_id), "status": "observed", "count": count}
+        finally:
+            self._lock.release()
+
+    def read_current(self, *, device_id, address_id, limit, cursor):
+        if (device_id, address_id) != (self.request.device_id, self.request.address_id):
+            raise PermissionError("switch LLDP live read requires exact Host request")
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("switch LLDP owner already active")
+        try:
+            if self._stop.is_set():
+                raise RuntimeError("switch LLDP owner stopping")
+            slot = self._grant.slot
+            enrollment = slot.reservation.enrollment
+            with (
+                _reserve_persistent_v2_collector(slot.reservation, approved_static_file_id=slot.static_file_id) as site,
+                pin_persistent_windows_root(enrollment.root) as root, ExitStack() as held,
+            ):
+                if (root.volume_id, root.file_id) != (enrollment.approved_root_volume_id, enrollment.approved_root_file_id):
+                    raise PermissionError("switch LLDP current read root changed")
+                _, identity = _pin_raw_object(root, site.directory / "dynamic.sqlite3", held)
+                if identity != slot.dynamic_file_id:
+                    raise PermissionError("switch LLDP current read Dynamic changed")
+                return read_switch_lldp_current(site, device_id=device_id, address_id=address_id, limit=limit, cursor=cursor)
+        finally:
+            self._lock.release()
