@@ -823,7 +823,10 @@ describe('TracksideApBusinessView mounted behavior', () => {
       switch_device_id: null, switch_address_id: null,
       ap_mac: null, lldp_observed_at_ns: null, ap_rx_power: -2.5, ap_optical_observed_at_ns: '102', updated_at: '102' }
     const address = { address_id: '9007199254740996', role: 'PRIMARY', address: '192.0.2.11' }
-    nativeApi.getTracksideApBusinessPage.mockResolvedValueOnce(page).mockResolvedValue({ ...page, items: [afterRow] })
+    nativeApi.getTracksideApBusinessPage
+      .mockResolvedValueOnce(page)
+      .mockResolvedValueOnce(page)
+      .mockResolvedValue({ ...page, items: [afterRow] })
     nativeApi.getIntegerCatalogDevice.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId,
       device: { device_id: row.fit_ap_id, name: row.ap_name, kind: 'fit_ap', retired: false, org_id: 1 },
       controller_id: 3, addresses: { items: [address], has_more: false, next_cursor: null }, ports: { items: [], has_more: false, next_cursor: null } })
@@ -892,7 +895,8 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(platformMocks.requestV2NativeCollection).toHaveBeenCalledWith({
       operation: 'switch-lldp', deviceId: String(row.switch_device_id), addressId: String(row.switch_address_id),
     })
-    expect(nativeApi.getSwitchLldpPage).toHaveBeenCalledTimes(2)
+    expect(nativeApi.getSwitchLldpPage).toHaveBeenCalledTimes(3)
+    expect(nativeApi.getTracksideApBusinessPage).toHaveBeenCalledTimes(2)
     expect(historyMounts.filter((operation) => operation === 'SWITCH_LLDP')).toHaveLength(2)
     expect(wrapper.get('[data-testid="trackside-history-stub"]').text()).toContain('SWITCH_LLDP')
     const neighborDeviceId = '9007199254741010'
@@ -929,11 +933,11 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(wrapper.text()).not.toContain(neighborDeviceId)
     expect(wrapper.text()).not.toContain(neighborAddressId)
     const detailTable = () => wrapper.findAllComponents(NcDataTableStub).find((item) => item.props('tableId') === 'trackside-native-ap-optical')!
-    expect(detailTable().props('data')).toEqual(optical.items)
+    expect(detailTable().props('data')).toEqual([{ ...optical.items[0], rx_dbm: -2.5 }])
     window.dispatchEvent(new Event('focus'))
     await flushPromises()
-    expect(nativeApi.getTracksideApBusinessPage).toHaveBeenCalledTimes(2)
-    expect(nativeApi.getFitApOpticalPage).toHaveBeenCalledTimes(2)
+    expect(nativeApi.getTracksideApBusinessPage).toHaveBeenCalledTimes(3)
+    expect(nativeApi.getFitApOpticalPage).toHaveBeenCalledTimes(3)
     expect(detailTable().props('data')).toEqual([{ ...optical.items[0], rx_dbm: -2.5 }])
     expect(wrapper.text()).toContain('没有可确认的当前 LLDP 关联')
     expect(wrapper.text()).not.toContain('已验证本次观测为零邻居')

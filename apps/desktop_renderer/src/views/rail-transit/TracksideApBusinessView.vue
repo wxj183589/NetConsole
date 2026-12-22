@@ -516,6 +516,7 @@ async function collectNativeFitApOptical(): Promise<void> {
     else if (result.status === 'raw_only') ElMessage.warning('AP 光衰原始数据已保存，但当前事实尚未发布。')
     else throw new Error(result.status === 'unconfirmed' ? '采集结果尚未确认，请勿重复操作。' : 'AP 光衰采集失败，未发布当前事实。')
     await loadNativeOptical()
+    await refreshNativeBusinessAfterCollection()
   } catch (cause) {
     nativeCollectionError.value = cause instanceof Error ? cause.message : 'AP 光衰采集失败。'
   } finally {
@@ -540,6 +541,7 @@ async function collectNativeSwitchLldp(): Promise<void> {
     else throw new Error(result.status === 'unconfirmed' ? '采集结果尚未确认，请勿重复操作。' : '交换机 LLDP 采集失败，未发布当前事实。')
     nativeLldpHistoryRevision.value += 1
     await loadNativeLldp()
+    await refreshNativeBusinessAfterCollection()
   } catch (cause) {
     nativeCollectionError.value = cause instanceof Error ? cause.message : '交换机 LLDP 采集失败。'
   } finally {
@@ -610,6 +612,14 @@ function refreshNativeAfterMenu(): void {
   // focus re-reads durable evidence rather than inferring task success.
   void loadNativeRows(nativeCursors.value)
   if (nativeCursors.value.length > 1) void loadNativeSummary()
+}
+
+async function refreshNativeBusinessAfterCollection(): Promise<void> {
+  if (!nativeMode.value || !nativeScope.value || !pageActive.value) return
+  // Native collection commits Raw and Current outside this page request.
+  // Re-read the business projection before reporting the operation finished.
+  await loadNativeRows(nativeCursors.value)
+  await loadNativeSummary()
 }
 
 function invalidateNative(clearFilters = false): void {
