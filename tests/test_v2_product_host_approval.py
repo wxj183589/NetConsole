@@ -45,7 +45,10 @@ def approval_fixture(monkeypatch):
     handle = object()
 
     def open_checked(path, _held, **kwargs):
-        if path.name in {"product-quick-ping-history-approval.json", "product-syslog-history-approval.json"}:
+        if path.name in {
+            "product-quick-ping-history-approval.json", "product-syslog-history-approval.json",
+            "product-heartbeat-native-run-approval.json",
+        }:
             raise FileNotFoundError(path)
         if path == location.directory / "product-quick-ping-approval.json":
             raise FileNotFoundError

@@ -12,6 +12,8 @@ from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import P
 from netconsole.backend.desktop_session import DesktopSessionMiddleware
 from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingDesktopApplication
 from netconsole.backend.v2_persistent_fit_ap_optical import install_persistent_fit_ap_optical_route
+from netconsole.backend.v2_persistent_heartbeat import install_persistent_heartbeat_routes
+from netconsole.backend.v2_product_heartbeat_approval import ProductHeartbeatFactory
 from netconsole.backend.v2_persistent_quick_ping_history import (
     TrustedQuickPingHistoryReader, TrustedQuickPingPriorRunReader, page_verified_quick_ping_history,
     parse_quick_ping_history_range,
@@ -84,6 +86,7 @@ def open_v2_persistent_catalog(
     quick_ping_history: TrustedQuickPingHistoryReader | None = None,
     quick_ping_prior_history: TrustedQuickPingPriorRunReader | None = None,
     syslog_history_reader: TrustedProductSyslogHistoryReader | None = None,
+    heartbeat_application_factory: ProductHeartbeatFactory | None = None,
 ) -> Iterator[FastAPI]:
     """The authenticated backend capability, scoped to the parent-owned lease.
 
@@ -107,14 +110,21 @@ def open_v2_persistent_catalog(
         or not quick_ping_prior_history.matches(enrollment, launch_id)
     ):
         raise ValueError("Quick Ping prior-run History approval does not match the Catalog launch")
+    if heartbeat_application_factory is not None and (
+        type(heartbeat_application_factory) is not ProductHeartbeatFactory
+        or not heartbeat_application_factory.matches(enrollment, launch_id)
+        or heartbeat_application_factory.live_static_enrollment != live_static_enrollment
+    ):
+        raise ValueError("Heartbeat owner requires its exact independently approved live Static Catalog")
     if live_static_enrollment is None:
         lease = open_pinned_catalog_scope(enrollment)
     else:
         if (
             type(live_static_enrollment) is not TrustedLiveStaticCatalogEnrollment
-            or live_static_enrollment.catalog != enrollment or not callable(quick_ping_application_factory)
+            or live_static_enrollment.catalog != enrollment
+            or not (callable(quick_ping_application_factory) or heartbeat_application_factory is not None)
         ):
-            raise ValueError("live Static scope requires an exact independently approved Quick Ping owner")
+            raise ValueError("live Static scope requires an exact independently approved collector owner")
         # Do not hold read-only Windows handles on the peer writer's
         # independently pinned Tasks and History objects.
         lease = open_pinned_live_static_catalog_scope(live_static_enrollment)
@@ -127,9 +137,14 @@ def open_v2_persistent_catalog(
         quick_ping_used = False
         syslog_stopping = Event()
 
+        heartbeat_owner = install_persistent_heartbeat_routes(
+            app, enrollment, launch_id, lease_active=site.active, factory=heartbeat_application_factory,
+        )
+
         def request_shutdown() -> None:
             quick_ping_stopping.set()
             syslog_stopping.set()
+            heartbeat_owner.request_shutdown()
 
         app.state.request_quick_ping_shutdown = request_shutdown
         syslog_lock = Lock()
@@ -494,7 +509,10 @@ def open_v2_persistent_catalog(
                             syslog_closed = False
                 finally:
                     syslog_lock.release()
+            heartbeat_closed = heartbeat_owner.close()
             if not ping_closed:
                 raise RuntimeError("Quick Ping owner exit remains unconfirmed")
             if not syslog_closed:
                 raise RuntimeError("Syslog owner drain remains unconfirmed")
+            if not heartbeat_closed:
+                raise RuntimeError("Heartbeat owner drain remains unconfirmed")

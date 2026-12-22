@@ -53,6 +53,10 @@ class IntegerHeartbeatDesktopApplication:
     def state(self) -> str:
         return self._runtime.state
 
+    @property
+    def drained(self) -> bool:
+        return self._runtime.drained
+
     def start(self) -> None:
         self._runtime.start()
 
