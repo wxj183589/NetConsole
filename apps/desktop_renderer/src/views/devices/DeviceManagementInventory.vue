@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
-import { MoreFilled, Plus, Refresh, View } from '@element-plus/icons-vue'
+import { Edit, MoreFilled, Plus, Refresh, View } from '@element-plus/icons-vue'
 import ContextPanel from '../../components/workspace/ContextPanel.vue'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
@@ -10,6 +10,7 @@ import { deviceDensityOptions, deviceLayoutKey, devicePaneLimits, readDeviceLayo
 import { loadUiPreference, readUiPreference, saveUiPreference } from '../../platform/uiPreferences'
 import type { InventoryDevice } from '../../api/v2DeviceInventory'
 import { useDeviceInventory } from './useDeviceInventory'
+import { useDeviceInventoryWrite } from './useDeviceInventoryWrite'
 
 const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string }>()
 const inventory = useDeviceInventory(props)
@@ -20,7 +21,13 @@ const {
 } = inventory
 const labels: Record<string, string> = { switch: '交换机', ac: '无线控制器 AC', fit_ap: 'FIT-AP', mr: 'MR', other: '其他' }
 const organizationName = (row: InventoryDevice) => row.org_id === null ? '未分组' : names.value.get(String(row.org_id)) ?? '组织待核实'
-const columns: NcTableColumn<InventoryDevice>[] = [
+const writer = useDeviceInventoryWrite(props, () => load(true))
+const { capability, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire } = writer
+const selection = ref<InventoryDevice[]>([])
+watch(rows, () => { selection.value = [] })
+const canWrite = computed(() => capability.value.create || capability.value.update || capability.value.retire)
+const columns = computed<NcTableColumn<InventoryDevice>[]>(() => [
+  ...(canWrite.value ? [{ key: 'selection', label: '', type: 'selection' as const, valueType: 'selection' as const, fixed: 'left' as const, hideable: false }] : []),
   { key: 'name', label: '设备名称', valueType: 'name', fixed: 'left', stretch: 'priority', stretchWeight: 5, minWidth: 220, maxWidth: 680 },
   { key: 'primary_address', label: '管理 IP', valueType: 'ip', minWidth: 160, stretch: 'normal', displayValue: row => row.primary_address ?? '—' },
   { key: 'backup_address', label: '备用管理 IP', valueType: 'ip', minWidth: 160, stretch: 'normal', displayValue: row => row.backup_address ?? '—' },
@@ -28,7 +35,7 @@ const columns: NcTableColumn<InventoryDevice>[] = [
   { key: 'organization', label: '组织归属', valueType: 'text', minWidth: 160, displayValue: organizationName },
   { key: 'retired', label: '资源状态', valueType: 'status', cellKind: 'tag', width: 112, stretch: 'none' },
   { key: 'actions', label: '操作', valueType: 'actions', cellKind: 'actions', actionLabels: ['详情', '编辑', '更多'], width: 184, fixed: 'right', stretch: 'none' },
-]
+])
 const layout = ref(readDeviceLayout(readUiPreference(deviceLayoutKey, null)))
 const workspaceElement = ref<HTMLElement>()
 const workspaceWidth = ref(0)
@@ -58,7 +65,7 @@ onMounted(async () => {
 })
 onBeforeUnmount(() => { mounted = false })
 const currentRow = computed(() => rows.value.find(row => String(row.device_id) === selected.value))
-function refresh() { void loadOrganizations(); void load(true) }
+function refresh() { void loadOrganizations(); void load(true); void refreshCapability() }
 function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
   if (currentRow.value && !detailLoading.value) void showDetail(currentRow.value, part)
 }
@@ -80,9 +87,9 @@ function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
         @preview="groupWidthPreview = $event" @resize="setLayout({ groupWidth: $event })" />
       <div class="device-main">
         <div class="content-card device-list-heading">
-          <div class="device-heading-title"><h1>设备管理</h1><small>基础资料 · 只读</small></div>
+          <div class="device-heading-title"><h1>设备管理</h1><small>{{ canWrite ? '基础资料 · 可编辑' : '基础资料 · 只读' }}</small></div>
           <div class="action-bar">
-            <el-button type="primary" :icon="Plus" disabled title="当前运行范围未授权写入">新建设备</el-button>
+            <el-button data-testid="inventory-create" type="primary" :icon="Plus" :disabled="!capability.create || busy" @click="openCreate(group)">新建设备</el-button>
             <el-button :icon="Refresh" :loading="loading" @click="refresh">刷新</el-button>
             <el-button disabled title="当前运行范围未授权导入">导入</el-button>
             <el-button disabled title="当前运行范围未授权导出">导出</el-button>
@@ -96,6 +103,12 @@ function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
               </el-dropdown-menu></template>
             </el-dropdown>
           </div>
+        </div>
+        <div v-if="selection.length" class="content-card device-batch-bar" role="group" aria-label="已选设备操作">
+          <span>已选 {{ selection.length }} 台</span>
+          <el-button :icon="Edit" :disabled="selection.length !== 1 || selection[0].retired || !capability.update || busy" @click="openEdit(selection[0])">编辑</el-button>
+          <el-button type="danger" plain :disabled="selection.length !== 1 || selection[0].retired || !capability.retire || busy" @click="retire(selection[0])">退役</el-button>
+          <small v-if="selection.length > 1">批量写入尚未接管；请选择单台设备。</small>
         </div>
         <div class="content-card filters filters--compact">
           <div class="filter-core-row inventory-filter-row">
@@ -115,15 +128,15 @@ function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
             <el-skeleton v-if="loading && !loaded" :rows="6" />
             <el-empty v-else-if="!rows.length" :description="error ? '设备资料暂不可用' : '没有符合条件的设备'" />
             <NcDataTable v-else :stripe="false" compact table-id="device-inventory-v2" route-key="/devices"
-              :data="rows" :columns="columns" row-key="device_id" height="100%" @row-dblclick="showDetail($event)">
+              :data="rows" :columns="columns" row-key="device_id" height="100%" @selection-change="selection = $event" @row-dblclick="showDetail($event)">
               <template #cell-retired="{ row }"><span class="device-status-pill" :data-tone="row.retired ? 'warning' : 'info'">{{ row.retired ? '已退役' : '在库' }}</span></template>
               <template #cell-actions="{ row }">
                 <div class="device-row-actions">
                   <el-button link type="primary" :icon="View" @click="showDetail(row)">详情</el-button>
-                  <el-button link disabled title="当前运行范围未授权写入">编辑</el-button>
+                  <el-button link :disabled="!capability.update || row.retired || busy" @click="openEdit(row)">编辑</el-button>
                   <el-dropdown trigger="click"><el-button link :icon="MoreFilled">更多</el-button>
                     <template #dropdown><el-dropdown-menu><el-dropdown-item @click="showDetail(row)">设备资料</el-dropdown-item>
-                      <el-dropdown-item disabled>永久删除（未授权）</el-dropdown-item>
+                      <el-dropdown-item :disabled="!capability.retire || row.retired || busy" @click="retire(row)">退役设备</el-dropdown-item>
                     </el-dropdown-menu></template>
                   </el-dropdown>
                 </div>
@@ -168,12 +181,44 @@ function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
                 <ul class="inventory-related-list"><li v-for="ap in detail.fit_aps.items" :key="String(ap.device_id)">{{ ap.name }}<span v-if="ap.retired"> · 已退役</span></li></ul>
                 <el-button v-if="detail.fit_aps.has_more" link :disabled="detailLoading" @click="moreDetail('fit_aps')">加载更多 FIT-AP</el-button>
               </section>
-              <div class="device-detail-actions"><el-button disabled>编辑</el-button></div>
+              <div class="device-detail-actions">
+                <el-button :disabled="!capability.update || detail.device.retired || busy || !currentRow"
+                  @click="currentRow && openEdit(currentRow)">编辑</el-button>
+                <el-button type="danger" plain :disabled="!capability.retire || detail.device.retired || busy || !currentRow"
+                  @click="currentRow && retire(currentRow)">退役</el-button>
+              </div>
             </template>
           </div>
         </ContextPanel>
       </div>
     </div>
+    <el-dialog v-model="visible" :title="mode === 'create' ? '新建设备' : '编辑设备'"
+      width="min(1120px, 96vw)" top="4vh" :close-on-click-modal="!busy" :close-on-press-escape="!busy" :show-close="!busy">
+      <el-alert v-if="state" :title="state" type="warning" show-icon :closable="false" />
+      <el-skeleton v-if="editorLoading" :rows="6" />
+      <el-form v-else label-width="118px" class="device-write-form" :disabled="busy">
+        <div class="form-grid">
+          <section class="form-section"><h3>基础信息</h3>
+            <el-form-item label="设备名称 *"><el-input v-model="form.name" data-testid="inventory-device-name" maxlength="255" /></el-form-item>
+            <el-form-item label="组织归属"><el-tree-select v-model="form.organization" :data="tree" node-key="id"
+              :props="{ value: 'id', label: 'label', children: 'children' }" check-strictly clearable filterable
+              placeholder="未分组" style="width:100%" /></el-form-item>
+            <el-form-item label="设备类型"><el-select v-model="form.kind" style="width:100%">
+              <el-option v-for="(label,value) in labels" :key="value" :label="label" :value="value" />
+            </el-select></el-form-item>
+          </section>
+          <section class="form-section"><h3>连接</h3>
+            <el-form-item label="主管理地址"><el-input v-model="form.primary" :disabled="mode === 'edit'" /></el-form-item>
+            <el-form-item label="备用管理地址"><el-input v-model="form.backup" :disabled="mode === 'edit'" /></el-form-item>
+            <el-alert v-if="mode === 'edit'" title="已有管理地址的整数身份受历史引用保护，暂不支持替换或删除。" type="info" :closable="false" />
+          </section>
+        </div>
+      </el-form>
+      <template #footer><div class="write-footer"><span>只保存当前局点已授权的基础资料。</span><div>
+        <el-button :disabled="busy" @click="visible = false">取消</el-button>
+        <el-button data-testid="inventory-save" type="primary" :loading="busy" :disabled="editorLoading || !permitted" @click="save">保存</el-button>
+      </div></div></template>
+    </el-dialog>
   </section>
 </template>
 

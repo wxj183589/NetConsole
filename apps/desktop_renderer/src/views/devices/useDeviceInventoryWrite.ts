@@ -1,0 +1,204 @@
+import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
+import { ElMessage } from 'element-plus'
+import { createIntegerCatalogDevice, updateIntegerCatalogDevice, retireIntegerCatalogDevice, getIntegerRuntimeReady } from '../../api/v2IntegerCatalog'
+import { getIntegerInventoryDetail, type InventoryDevice } from '../../api/v2DeviceInventory'
+import { apiErrorDetail } from '../../api/client'
+import { getRuntimeConfig } from '../../platform/runtime'
+import { useConfirm } from '../../components/feedback/useConfirm'
+import { identity, inventoryWriteReady } from './deviceInventoryIdentity'
+import type { InventoryScope } from './useDeviceInventory'
+
+type Permission = 'create' | 'update' | 'retire'
+const disabled = () => ({ create: false, update: false, retire: false })
+type Capability = Record<Permission, boolean>
+
+function comparableAddress(value: string | null): string | null {
+  if (value?.includes(':')) {
+    try { return new URL(`http://[${value}]`).hostname.slice(1, -1) } catch { return value }
+  }
+  return value
+}
+
+function canonicalOrg(value: string) {
+  if (!value) return null
+  const id = identity(value)
+  return BigInt(id) <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(id) : id
+}
+
+export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Promise<void>) {
+  const capability = ref<Capability>(disabled())
+  const busy = ref(false)
+  const state = ref('')
+  const visible = ref(false)
+  const mode = ref<'create' | 'edit'>('create')
+  const editing = ref('')
+  const editorLoading = ref(false)
+  const baselineAddresses = ref('')
+  const form = reactive({ name: '', kind: 'other', organization: '', primary: '', backup: '' })
+  const { confirm } = useConfirm()
+  let statusRequest: AbortController | undefined
+  let readbackRequest: AbortController | undefined
+  let generation = 0
+  let mounted = true
+
+  function active(site: string, launch: string, stamp = generation): boolean {
+    if (!mounted || stamp !== generation || scope.expectedSiteId !== site || scope.expectedLaunchId !== launch) return false
+    try {
+      const runtime = getRuntimeConfig()
+      return runtime.hostType === 'electron' && runtime.integerPersistentReadOnly?.siteId === site
+        && runtime.integerPersistentReadOnly?.launchId === launch
+    } catch { return false }
+  }
+  function verifyBinding(result: { site_id: number | string; launch_id: string }, site: string, launch: string) {
+    if (identity(result.site_id) !== site || result.launch_id !== launch) throw new Error('写入回执与当前局点不匹配')
+  }
+
+  async function refreshCapability(): Promise<boolean> {
+    statusRequest?.abort()
+    capability.value = disabled()
+    const request = statusRequest = new AbortController()
+    const site = scope.expectedSiteId, launch = scope.expectedLaunchId, stamp = generation
+    if (!active(site, launch, stamp)) return false
+    try {
+      const result = await getIntegerRuntimeReady(request.signal)
+      if (request.signal.aborted || statusRequest !== request || !active(site, launch, stamp)) return false
+      if (!inventoryWriteReady(result, site, launch)) return false
+      capability.value = { create: true, update: true, retire: true }
+      return true
+    } catch { return false }
+  }
+
+  function openCreate(organization: string) {
+    if (!capability.value.create || busy.value) return
+    mode.value = 'create'; editing.value = ''; state.value = ''; baselineAddresses.value = ''
+    Object.assign(form, { name: '', kind: 'other', organization: organization === '__ungrouped__' ? '' : organization, primary: '', backup: '' })
+    visible.value = true
+  }
+  function addressSignature(detail: Awaited<ReturnType<typeof getIntegerInventoryDetail>>) {
+    return JSON.stringify([detail.addresses.has_more, detail.addresses.next_cursor,
+      ...detail.addresses.items.map(item => [identity(item.address_id), item.role, item.address])])
+  }
+  async function openEdit(row: InventoryDevice) {
+    if (!capability.value.update || row.retired || busy.value) return
+    const site = scope.expectedSiteId, launch = scope.expectedLaunchId, stamp = generation
+    if (!active(site, launch, stamp)) return
+    mode.value = 'edit'; editing.value = identity(row.device_id); state.value = ''; baselineAddresses.value = ''
+    Object.assign(form, { name: '', kind: 'other', organization: '', primary: '', backup: '' })
+    visible.value = true; editorLoading.value = true; busy.value = true
+    const request = readbackRequest = new AbortController()
+    try {
+      const actual = await getIntegerInventoryDetail(site, editing.value, { signal: request.signal })
+      if (!active(site, launch, stamp) || request.signal.aborted) return
+      verifyBinding(actual, site, launch)
+      if (identity(actual.device.device_id) !== editing.value || actual.device.retired) throw new Error('设备编辑身份已变化')
+      baselineAddresses.value = addressSignature(actual)
+      Object.assign(form, { name: actual.device.name, kind: actual.device.kind,
+        organization: actual.device.org_id === null ? '' : identity(actual.device.org_id),
+        primary: actual.addresses.items.find(item => item.role === 'PRIMARY')?.address ?? '',
+        backup: actual.addresses.items.find(item => item.role === 'BACKUP')?.address ?? '' })
+    } catch (cause) {
+      if (active(site, launch, stamp)) state.value = cause instanceof Error ? cause.message : '设备编辑资料读取失败'
+    } finally {
+      if (stamp === generation) { busy.value = false; editorLoading.value = false }
+    }
+  }
+
+  const permitted = computed(() => mode.value === 'create' ? capability.value.create : capability.value.update && Boolean(baselineAddresses.value))
+
+  async function save() {
+    if (!visible.value || !permitted.value || busy.value) return
+    const site = scope.expectedSiteId, launch = scope.expectedLaunchId, stamp = generation
+    const action = mode.value === 'create' ? 'create' : 'update'
+    const original = editing.value
+    let orgId: ReturnType<typeof canonicalOrg>
+    try { orgId = canonicalOrg(form.organization) } catch { state.value = '组织选择无效'; return }
+    const payload = { name: form.name.trim(), kind: form.kind, org_id: orgId }
+    const primary = form.primary.trim() || null, backup = form.backup.trim() || null
+    if (!payload.name || payload.name.length > 255) { state.value = '请输入有效设备名称'; return }
+    if (!active(site, launch, stamp)) return
+    busy.value = true
+    state.value = ''
+    let wrote = false
+    let dispatched = false
+    try {
+      if (!await refreshCapability() || !active(site, launch, stamp) || !capability.value[action]) throw new Error('当前运行范围未授权写入')
+      dispatched = true
+      const result = action === 'create'
+        ? await createIntegerCatalogDevice(site, { ...payload, primary_address: primary, backup_address: backup })
+        : await updateIntegerCatalogDevice(site, original, payload)
+      wrote = true
+      if (!active(site, launch, stamp)) return
+      verifyBinding(result, site, launch)
+      const id = identity(result.device_id)
+      if (action === 'update' && id !== original) throw new Error('设备身份回执不一致')
+      const request = readbackRequest = new AbortController()
+      const actual = await getIntegerInventoryDetail(site, id, { signal: request.signal })
+      if (!active(site, launch, stamp) || request.signal.aborted) return
+      verifyBinding(actual, site, launch)
+      if (identity(actual.device.device_id) !== id || actual.device.name !== payload.name || actual.device.kind !== payload.kind
+        || identity(actual.device.org_id) !== identity(payload.org_id) || actual.device.retired) throw new Error('设备保存后的真实读回未确认')
+      if (action === 'update' && addressSignature(actual) !== baselineAddresses.value) throw new Error('管理地址身份读回不一致')
+      if (action === 'create' && (
+        comparableAddress(actual.addresses.items.find(item => item.role === 'PRIMARY')?.address ?? null) !== comparableAddress(primary)
+        || comparableAddress(actual.addresses.items.find(item => item.role === 'BACKUP')?.address ?? null) !== comparableAddress(backup)
+      )) throw new Error('新增设备管理地址读回不一致')
+      visible.value = false
+      await reload()
+      if (active(site, launch, stamp)) ElMessage.success(action === 'create' ? '设备已创建' : '设备已保存')
+    } catch (cause) {
+      if (!active(site, launch, stamp)) return
+      const uncertain = wrote || (dispatched && ![400, 401, 403, 404, 409, 422].includes(apiErrorDetail(cause).status ?? 0))
+      state.value = uncertain ? '写入结果或真实读回未确认；请刷新核对，不要重复提交。'
+        : cause instanceof Error ? cause.message : '设备保存失败'
+      if (uncertain) { visible.value = false; ElMessage.warning(state.value); await reload() }
+    } finally {
+      if (stamp === generation) { busy.value = false; void refreshCapability() }
+    }
+  }
+
+  async function retire(row: InventoryDevice) {
+    if (!capability.value.retire || row.retired || busy.value) return
+    const site = scope.expectedSiteId, launch = scope.expectedLaunchId, stamp = generation
+    const id = identity(row.device_id)
+    busy.value = true
+    let wrote = false
+    let dispatched = false
+    try {
+      if (!await confirm({ type: 'WARNING', title: '退役设备', message: `确定退役设备「${row.name}」？`,
+        detail: '退役保留设备整数身份及历史引用，不永久删除业务数据。',
+        confirmText: '确认退役', width: 'min(720px, calc(100vw - 32px))' })) return
+      if (!active(site, launch, stamp)) return
+      if (!await refreshCapability() || !active(site, launch, stamp) || !capability.value.retire) throw new Error('当前运行范围未授权退役')
+      dispatched = true
+      const result = await retireIntegerCatalogDevice(site, id)
+      wrote = true
+      if (!active(site, launch, stamp)) return
+      verifyBinding(result, site, launch)
+      if (identity(result.device_id) !== id || result.retired !== true) throw new Error('设备退役回执未确认')
+      const request = readbackRequest = new AbortController()
+      const actual = await getIntegerInventoryDetail(site, id, { signal: request.signal })
+      if (!active(site, launch, stamp) || request.signal.aborted) return
+      verifyBinding(actual, site, launch)
+      if (identity(actual.device.device_id) !== id || !actual.device.retired) throw new Error('设备退役后的真实读回未确认')
+      await reload()
+      if (active(site, launch, stamp)) ElMessage.success('设备已退役，历史身份保留')
+    } catch (cause) {
+      if (!active(site, launch, stamp)) return
+      const uncertain = wrote || (dispatched && ![400, 401, 403, 404, 409, 422].includes(apiErrorDetail(cause).status ?? 0))
+      ElMessage.warning(uncertain ? '退役结果或真实读回未确认；请刷新核对，不要重复提交。'
+        : cause instanceof Error ? cause.message : '设备退役失败')
+      if (uncertain) await reload()
+    } finally {
+      if (stamp === generation) { busy.value = false; void refreshCapability() }
+    }
+  }
+
+  function reset() {
+    generation++; statusRequest?.abort(); readbackRequest?.abort()
+    capability.value = disabled(); visible.value = false; editing.value = ''; busy.value = false; editorLoading.value = false; baselineAddresses.value = ''; state.value = ''
+  }
+  watch(() => [scope.expectedSiteId, scope.expectedLaunchId], () => { reset(); void refreshCapability() }, { immediate: true })
+  onBeforeUnmount(() => { mounted = false; reset() })
+
+  return { capability, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire }
+}

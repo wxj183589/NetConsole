@@ -2796,11 +2796,6 @@ function deviceListErrorMessage(cause: unknown): string {
 .group-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 8px 0; border-bottom: 1px solid var(--el-border-color-lighter); }
 .page-heading h1, .detail-heading h2, .detail-section h3 { margin: 0; }
 .state-alert { margin-bottom: 14px; }
-.device-batch-bar { display: flex; flex-wrap: wrap; align-items: center; gap: var(--device-toolbar-gap); padding: var(--device-toolbar-padding) 12px; margin-bottom: 8px; }
-.device-batch-bar { background: var(--el-color-primary-light-9); }
-.device-batch-bar > span { font-weight: 600; }
-.device-batch-bar > small { color: var(--nc-text-secondary); }
-.device-batch-bar :deep(.el-button + .el-button) { margin-inline-start: 0; }
 .device-action-group { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; min-width: 0; padding-inline-end: 8px; border-inline-end: 1px solid var(--el-border-color); }
 .device-action-group :deep(.el-button + .el-button) { margin-inline-start: 0; }
 .action-bar > span { margin-right: 4px; color: var(--nc-text-secondary); font-size: 13px; }
@@ -2832,16 +2827,6 @@ function deviceListErrorMessage(cause: unknown): string {
 .command-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 12px; background: var(--nc-bg-muted); border-radius: 7px; }
 .command-row + .command-row { margin-top: 8px; }
 .command-row code { overflow-wrap: anywhere; }
-.device-write-form { max-height: 70vh; padding: 18px 4px 0; overflow-y: auto; }
-.write-footer, .write-test-actions { display: flex; align-items: center; gap: 8px; }
-.write-footer { justify-content: space-between; flex-wrap: wrap; }
-.form-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 14px; }
-.form-grid.two-columns { grid-template-columns: repeat(2, minmax(0, 1fr)); }
-.form-section { padding: 14px; border: 1px solid var(--el-border-color-lighter); border-radius: 8px; }
-.form-section.full-width { margin-top: 14px; }
-.form-section summary { cursor: pointer; font-weight: 600; }
-.form-section[open] summary { margin-bottom: 14px; }
-.form-section h3, .form-section h4 { margin: 0 0 14px; }
 .terminal-settings-form { margin-top: 18px; }
 .field-warning { margin-left: 10px; color: var(--el-color-warning); font-size: 12px; }
 .import-summary { margin-top: 16px; overflow-wrap: anywhere; }

@@ -4,9 +4,19 @@ import { beforeEach, describe, expect, it, vi } from 'vitest'
 import DeviceManagementInventory from './DeviceManagementInventory.vue'
 import { organizationTree } from './useDeviceInventory'
 
-const m = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn(), organizations: vi.fn() }))
+const m = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn(), organizations: vi.fn(),
+  ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
 vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail }))
-vi.mock('../../api/v2IntegerCatalog', () => ({ listIntegerCatalogOrganizations: m.organizations }))
+vi.mock('../../api/v2IntegerCatalog', () => ({
+  listIntegerCatalogOrganizations: m.organizations, getIntegerRuntimeReady: m.ready,
+  createIntegerCatalogDevice: m.create, updateIntegerCatalogDevice: m.update, retireIntegerCatalogDevice: m.retire,
+}))
+vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: m.runtime }))
+vi.mock('../../components/feedback/useConfirm', () => ({ useConfirm: () => ({ confirm: m.confirm }) }))
+vi.mock('element-plus', async importOriginal => ({
+  ...(await importOriginal<typeof import('element-plus')>()),
+  ElMessage: { success: m.success, warning: m.warning },
+}))
 
 const highId = '9007199254740993'
 const launch = 'a'.repeat(32)
@@ -30,6 +40,9 @@ function open() {
       'el-button': { props: ['disabled'], emits: ['click'], template: '<button :disabled="disabled" @click="$emit(\'click\')"><slot/></button>' },
       'el-input': { props: ['modelValue'], emits: ['update:modelValue'], template: '<input :value="modelValue" @input="$emit(\'update:modelValue\',$event.target.value)"/>' },
       'el-select': true, 'el-option': true, 'el-dropdown': true, 'el-dropdown-menu': true, 'el-dropdown-item': true,
+      'el-dialog': { props: ['modelValue'], template: '<section v-if="modelValue"><slot/><slot name="footer"/></section>' },
+      'el-form': { template: '<form><slot/></form>' }, 'el-form-item': { template: '<div><slot/></div>' },
+      'el-tree-select': true,
       'el-empty': true, 'el-alert': true, 'el-skeleton': true,
     },
   } })
@@ -42,6 +55,11 @@ function clickText(wrapper: ReturnType<typeof open>, text: string) {
 
 describe('mature persistent inventory', () => {
   beforeEach(() => {
+    m.runtime.mockReset().mockReturnValue({ hostType:'electron', integerPersistentReadOnly:{ siteId:'8', launchId:launch } })
+    m.ready.mockReset().mockResolvedValue({ model:'netconsole-v2-integer', schema_version:1, site_id:8, launch_id:launch,
+      status:'ready', profile:'persistent-readonly', write_enabled:false })
+    m.create.mockReset(); m.update.mockReset(); m.retire.mockReset()
+    m.confirm.mockReset().mockResolvedValue(true); m.success.mockReset(); m.warning.mockReset()
     m.list.mockReset().mockResolvedValue(page())
     m.organizations.mockReset().mockResolvedValue(orgPage)
     m.detail.mockReset().mockResolvedValue({ site_id: 8, launch_id: launch, device,
@@ -107,5 +125,92 @@ describe('mature persistent inventory', () => {
     expect(organizationTree([large])[0].id).toBe(highId)
     expect(() => organizationTree([{ ...large, parent_org_id: 2 }])).toThrow()
     expect(() => organizationTree([{ ...large, parent_org_id: highId }])).toThrow()
+  })
+})
+
+describe('mature inventory write authorization', () => {
+  const ready = { model:'netconsole-v2-integer', schema_version:1, site_id:8, launch_id:launch,
+    status:'ready', profile:'persistent-readonly', write_enabled:true }
+  beforeEach(() => {
+    m.runtime.mockReset().mockReturnValue({ hostType:'electron', integerPersistentReadOnly:{ siteId:'8', launchId:launch } })
+    m.ready.mockReset().mockResolvedValue(ready)
+    m.list.mockReset().mockResolvedValue(page())
+    m.organizations.mockReset().mockResolvedValue(orgPage)
+    m.create.mockReset(); m.update.mockReset(); m.retire.mockReset()
+    m.confirm.mockReset().mockResolvedValue(true); m.success.mockReset(); m.warning.mockReset()
+    m.detail.mockReset().mockResolvedValue({ site_id:8, launch_id:launch, device,
+      controller_id:null, controller_name:null,
+      addresses:{items:[{address_id: 3, role:'PRIMARY',address:'192.0.2.1'}],has_more:false,next_cursor:null},
+      ports:{items:[],has_more:false,next_cursor:null},fit_aps:{items:[],has_more:false,next_cursor:null},
+    })
+  })
+  it('enables only exact backend write readiness and edits by precise persistent ID, not row index', async () => {
+    const wrapper = open(); await flushPromises()
+    expect(wrapper.get('[data-testid="inventory-create"]').attributes('disabled')).toBeUndefined()
+    await clickText(wrapper, '编辑'); await flushPromises()
+    const name = wrapper.get('[data-testid="inventory-device-name"]')
+    await name.setValue('Renamed switch')
+    const previous = await m.detail.mock.results[0].value
+    m.update.mockResolvedValueOnce({site_id:8,launch_id:launch,device_id:highId})
+    m.detail.mockResolvedValueOnce({...previous,device:{...device,name:'Renamed switch'}})
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click')
+    await flushPromises()
+    expect(m.update).toHaveBeenCalledWith('8',highId,{name:'Renamed switch',kind:'switch',org_id:2})
+    expect(m.detail.mock.lastCall?.[1]).toBe(highId)
+    expect(m.success).toHaveBeenCalledWith('设备已保存')
+    expect(m.list.mock.calls.length).toBeGreaterThan(1)
+    wrapper.unmount()
+  })
+
+  it('creates in the selected real organization, then confirms a persistent ID by GET', async () => {
+    const wrapper = open(); await flushPromises()
+    await wrapper.get('[data-testid="station"]').trigger('click'); await flushPromises()
+    await wrapper.get('[data-testid="inventory-create"]').trigger('click')
+    await wrapper.get('[data-testid="inventory-device-name"]').setValue('New device')
+    m.create.mockResolvedValueOnce({site_id:8,launch_id:launch,device_id:highId})
+    m.detail.mockResolvedValueOnce({site_id:8,launch_id:launch,device:{...device,name:'New device',kind:'other'},
+      addresses:{items:[],has_more:false,next_cursor:null}, ports:{items:[],has_more:false,next_cursor:null},
+      fit_aps:{items:[],has_more:false,next_cursor:null},controller_id:null,controller_name:null})
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
+    expect(m.create).toHaveBeenCalledWith('8',{name:'New device',kind:'other',org_id:2,primary_address:null,backup_address:null})
+    expect(m.detail.mock.lastCall?.[1]).toBe(highId)
+    expect(m.success).toHaveBeenCalledWith('设备已创建')
+    wrapper.unmount()
+  })
+
+  it('retirement needs explicit mature confirmation, exact same persistent ID and readback', async () => {
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '详情'); await flushPromises()
+    const previous = await m.detail.mock.results[0].value
+    m.confirm.mockResolvedValueOnce(false)
+    await clickText(wrapper, '退役'); await flushPromises()
+    expect(m.retire).not.toHaveBeenCalled()
+    m.retire.mockResolvedValueOnce({site_id:8,launch_id:launch,device_id:highId,retired:true})
+    m.detail.mockResolvedValueOnce({...previous,device:{...device,retired:true}})
+    await clickText(wrapper, '退役'); await flushPromises()
+    expect(m.retire).toHaveBeenCalledWith('8',highId)
+    expect(m.detail.mock.lastCall?.[1]).toBe(highId)
+    expect(m.success).toHaveBeenCalledWith('设备已退役，历史身份保留')
+    wrapper.unmount()
+  })
+
+  it('fails closed when backend write readiness is lost before save', async () => {
+    const wrapper = open(); await flushPromises()
+    await wrapper.get('[data-testid="inventory-create"]').trigger('click')
+    await wrapper.get('[data-testid="inventory-device-name"]').setValue('New device')
+    m.ready.mockResolvedValue({...ready, write_enabled:false})
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click')
+    await flushPromises()
+    expect(m.create).not.toHaveBeenCalled()
+    expect(wrapper.get('[data-testid="inventory-create"]').attributes('disabled')).toBeDefined()
+    wrapper.unmount()
+  })
+
+  it('never enables writes on a mismatched ready launch', async () => {
+    m.ready.mockResolvedValue({...ready, launch_id:'b'.repeat(32)})
+    const wrapper = open(); await flushPromises()
+    expect(wrapper.get('[data-testid="inventory-create"]').attributes('disabled')).toBeDefined()
+    expect(m.create).not.toHaveBeenCalled()
+    wrapper.unmount()
   })
 })
