@@ -153,6 +153,8 @@ class _FiniteNativeChild:
         self._reader = Thread(target=self._pump, name="fping-finite-raw-reader", daemon=True)
         self._reader.start()
         while True:
+            if self._stop.is_set():
+                raise RuntimeError("finite fping stopped before EOF")
             left = self._deadline - monotonic()
             if left <= 0:
                 raise TimeoutError("finite fping did not reach EOF by deadline")
@@ -160,12 +162,18 @@ class _FiniteNativeChild:
                 item = self._pending.get(timeout=left)
             except Empty:
                 raise TimeoutError("finite fping did not reach EOF by deadline") from None
+            if self._stop.is_set():
+                raise RuntimeError("finite fping stopped before EOF")
             if item is _EOF:
                 self._eof = True
                 return
             if isinstance(item, Exception):
                 raise item
             yield item
+
+    def request_stop(self) -> None:
+        self._stop.set()
+        _stop_process(self._process)
 
     def finish(self) -> int | None:
         if self._status is not None:
@@ -262,6 +270,13 @@ class WindowsDesktopQuickPingAdapter:
 
     def run(self) -> BoundedQuickPingRawRun:
         return self._owner.run(_spawn_desktop, allow_unreachable=True)
+
+    @property
+    def raw_records(self) -> int:
+        return self._owner.received_count
+
+    def request_stop(self) -> bool:
+        return self._owner.request_stop()
 
     def release_after_confirmed_exit(self) -> bool:
         return self._owner.release_after_confirmed_exit()
