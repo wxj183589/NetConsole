@@ -99,6 +99,9 @@ export async function buildV2Product(
     throw new Error(`Unsupported V2 Product Windows target: ${target}`)
   }
   const productApp = resolve(outputRoot)
+  const productIcon = relative(
+    productApp, resolve(appRoot, '..', '..', 'resources', 'branding', 'netconsole.ico'),
+  ).replaceAll('\\', '/')
   const { devDependencies } = JSON.parse(await readFile(resolve(appRoot, 'package.json'), 'utf8'))
   const electronVersion = devDependencies?.electron
   if (typeof electronVersion !== 'string' || !/^\d+\.\d+\.\d+$/.test(electronVersion)) {
@@ -125,6 +128,7 @@ export async function buildV2Product(
       name: 'netconsole-v2-product', version: V2_PRODUCT_VERSION, main: 'dist/main/index.cjs',
       build: {
         appId: 'com.loveok.netconsole.v2', productName: 'NetConsole V2', asar: true,
+        icon: productIcon,
         electronVersion, forceCodeSigning: false,
         directories: { output: '../../dist/electron-v2-product' },
         files: ['dist/main/**/*', 'dist/preload/**/*', 'package.json'],
@@ -144,7 +148,8 @@ export async function buildV2Product(
         // V2 never uses the V1 HKLM DataRoot include; its operator authority is per-user.
         ...(target === 'nsis'
           ? { nsis: { oneClick: false, perMachine: false, allowToChangeInstallationDirectory: true,
-            deleteAppDataOnUninstall: false } }
+            deleteAppDataOnUninstall: false, installerIcon: productIcon,
+            uninstallerIcon: productIcon, installerHeaderIcon: productIcon } }
           : {}),
       },
     }))

@@ -22,6 +22,7 @@ test('builds the isolated V2 product bundle with its startup identity', async ()
     assert.doesNotMatch(packageJson.version, /rc\d*$/iu)
     assert.equal(packageJson.build.electronVersion, locked.devDependencies.electron)
     assert.equal(packageJson.build.forceCodeSigning, false)
+    assert.match(packageJson.build.icon, /resources\/branding\/netconsole\.ico$/u)
     assert.equal(packageJson.build?.extraResources?.[0]?.to, 'backend')
     assert.match(packageJson.build?.extraResources?.[0]?.from ?? '', /package-resources[\\/]backend/u)
     assert.match(mainBundle, /v2_product=1/u)
@@ -47,9 +48,13 @@ test('emits official isolated V2 portable and NSIS target contracts', async () =
       assert.deepEqual(generated.build.win.target, [{ target, arch: ['x64'] }])
       assert.equal(generated.build.appId, 'com.loveok.netconsole.v2')
       assert.equal(generated.build.forceCodeSigning, false)
+      assert.match(generated.build.icon, /resources\/branding\/netconsole\.ico$/u)
       if (target === 'nsis') {
         assert.equal(generated.build.nsis.perMachine, false)
         assert.equal(generated.build.nsis.include, undefined)
+        assert.equal(generated.build.nsis.installerIcon, generated.build.icon)
+        assert.equal(generated.build.nsis.uninstallerIcon, generated.build.icon)
+        assert.equal(generated.build.nsis.installerHeaderIcon, generated.build.icon)
       } else {
         assert.equal(generated.build.nsis, undefined)
       }
