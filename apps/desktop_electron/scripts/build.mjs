@@ -83,8 +83,8 @@ async function buildStaticProduct() {
     JSON.stringify({ name: 'netconsole-v2-static', version, main: 'dist/main/index.cjs' }))
 }
 
-async function buildV2Product() {
-  const productApp = resolve(appRoot, '..', '..', 'dist', 'v2-product-app')
+export async function buildV2Product(outputRoot = resolve(appRoot, '..', '..', 'dist', 'v2-product-app')) {
+  const productApp = resolve(outputRoot)
   const { version } = JSON.parse(await readFile(resolve(appRoot, 'package.json'), 'utf8'))
   await Promise.all([
     build({ ...common, entryPoints: [resolve(appRoot, 'src/main/v2-product-entry.ts')],
@@ -94,6 +94,7 @@ async function buildV2Product() {
   ])
   await writeFile(resolve(productApp, 'package.json'),
     JSON.stringify({ name: 'netconsole-v2-product', version, main: 'dist/main/index.cjs' }))
+  return productApp
 }
 
 if (process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
