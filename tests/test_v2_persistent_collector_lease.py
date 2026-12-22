@@ -10,7 +10,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from netconsole.services.job_center.local_process_adapter import ProcessBudgetExceeded, ProcessBudgetSnapshot
+from netconsole.services.job_center.local_process_adapter import ProcessBudget, ProcessBudgetExceeded, ProcessBudgetSnapshot
 
 from netconsole.application.rail_transit import v2_integer_persistent_collector_lease as collector
 from netconsole.repositories.v2_integer_foundation import _build_integer_site
@@ -673,10 +673,12 @@ def test_native_formal_raw_pair_write_flush_reopen(pending_dispatch):
 
 
 @pytest.fixture
-def bounded_owner(pending_dispatch, monkeypatch):
+def bounded_owner(pending_dispatch, monkeypatch, request):
     from netconsole.application.rail_transit import v2_persistent_quick_ping_runner as runner
 
-    raw, slots, _claim, root, paths = _raw_fixture(pending_dispatch, native=False, claim_task=False, slot_count=2)
+    raw, slots, _claim, root, paths = _raw_fixture(
+        pending_dispatch, native=False, claim_task=False, slot_count=getattr(request, "param", 2),
+    )
     start, tasks, _guard, _opened, exclusive = pending_dispatch
     writes = []
 
@@ -749,6 +751,51 @@ def test_bounded_runner_releases_admission_when_process_budget_rejects(bounded_o
     with sqlite3.connect(tasks.as_uri() + "?mode=ro", uri=True) as db:
         assert db.execute("SELECT state FROM tasks").fetchall() == [("DISPATCH_CLAIMED",)]
     db.close()
+
+
+@pytest.mark.parametrize("bounded_owner", [5], indirect=True)
+@pytest.mark.parametrize("failure", ["pin", "command", "popen"])
+def test_native_prelaunch_rejection_only_releases_proven_no_child(bounded_owner, monkeypatch, failure):
+    from netconsole.application.rail_transit import v2_persistent_quick_ping_native as native
+
+    owner, tasks, paths, writes, exclusive = bounded_owner
+    history = tasks.parent / "history.sqlite3"
+    before_history = history.read_bytes()
+    budget = ProcessBudget(limit=1)
+    calls, released_tools = [], []
+
+    def pin_tools(stack):
+        assert exclusive
+        stack.callback(released_tools.append, True)
+        if failure == "pin":
+            raise ValueError("synthetic bundled DLL digest mismatch")
+        return tasks.parent / ("not-fping.exe" if failure == "command" else "fping.exe")
+
+    def popen(*args, **kwargs):
+        assert exclusive
+        calls.append(True)
+        raise OSError("ambiguous native launch failure")
+
+    monkeypatch.setattr(native, "default_process_budget", lambda: budget)
+    monkeypatch.setattr(native, "_pin_tools", pin_tools)
+    monkeypatch.setattr(native.subprocess, "Popen", popen)
+    if failure == "popen":
+        with pytest.raises(OSError, match="ambiguous native launch failure"):
+            owner.run(native._spawn_desktop)
+        assert calls == [True]
+        assert exclusive and not owner.release_after_confirmed_exit()
+    else:
+        with pytest.raises(native._ProvenQuickPingPrelaunchRejection, match="prelaunch rejected"):
+            owner.run(native._spawn_desktop)
+        assert not calls
+        assert not exclusive and owner.release_after_confirmed_exit()
+        assert budget.snapshot().active == 0
+    assert released_tools == [True]
+    assert _head_task(tasks) == ("DISPATCH_CLAIMED",)
+    assert not writes and all(not path.read_bytes() for path in paths[1:])
+    assert history.read_bytes() == before_history
+    with pytest.raises(ValueError, match="one-use"):
+        owner.run(lambda *_: pytest.fail("one-shot owner must not launch again"))
 
 
 @pytest.mark.parametrize("failure", ["overflow", "indeterminate-exit"])
