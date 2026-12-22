@@ -161,6 +161,7 @@ _MAX_PROCESS_TREE_CLOSE_ATTEMPTS = 4
 _PROCESS_TREE_RECOVERY_DELAYS = (0.01, 0.05, 0.1, 0.2)
 _PROCESS_TREE_CLOSE_QUERY_TIMEOUT_SECONDS = 0.5
 _PROCESS_TREE_QUERY_INTERVAL_SECONDS = 0.01
+_PROCESS_BUDGET_WAIT_RETRY_SECONDS = 0.05
 
 
 @dataclass(frozen=True)
@@ -939,10 +940,24 @@ class LocalProcessAdapter:
             return True
 
     def _release_budget_after_exit(self, state: _RunningLocalProcess) -> None:
-        try:
-            state.process.wait()
-        except Exception:
-            return
+        logged_wait_error = False
+        while True:
+            try:
+                state.process.wait()
+                break
+            except Exception as exc:
+                if not logged_wait_error:
+                    app_logger.log_error(
+                        "LOCAL_WORKER_BUDGET_WAIT_FAILED",
+                        f"job_id={state.job_id} error={exc}",
+                    )
+                    logged_wait_error = True
+                try:
+                    if state.process.poll() is not None:
+                        break
+                except Exception:
+                    pass
+                time.sleep(_PROCESS_BUDGET_WAIT_RETRY_SECONDS)
         self._release_budget_lease(state)
 
     @staticmethod
