@@ -203,6 +203,32 @@ def test_organization_detail_reads_relations_from_one_site_snapshot(isolated):
     assert Path(site_a.directory / "static.sqlite3").read_bytes() == before
 
 
+def test_organization_detail_reads_parent_with_one_bounded_join(isolated):
+    site = foundation.initialize_integer_site(isolated, 53)
+    line = site.register_organization("line", "line")
+    station = site.register_organization("station", "station", line)
+    site.register_organization("depot", "depot", station)
+    device = site.register_device("switch", org_id=station)
+    statements = []
+
+    class TracingScope:
+        def _open(self, store):
+            connection = site._open(store)
+            connection.set_trace_callback(statements.append)
+            return connection
+
+    result = catalog.IntegerCatalog(TracingScope()).get_organization(station, limit=1)
+
+    assert result is not None
+    assert result.organization == catalog.OrganizationCatalogEntry(station, line, "station", "station")
+    assert result.parent == catalog.OrganizationCatalogEntry(line, None, "line", "line")
+    assert result.children.items[0].name == "depot"
+    assert result.devices.items[0].device_id == device
+    selects = [statement for statement in statements if statement.lstrip().upper().startswith("SELECT ")]
+    assert len(selects) == 3
+    assert any("LEFT JOIN organizations AS p" in statement for statement in selects)
+
+
 @pytest.mark.parametrize(
     "device_id,kwargs",
     [(False, {}), (1, {"limit": 501}), (1, {"after_address_id": 0}), (1, {"after_port_id": "1"})],

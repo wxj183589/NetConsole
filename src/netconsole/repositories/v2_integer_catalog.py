@@ -292,23 +292,20 @@ class IntegerCatalog:
             connection.execute("PRAGMA query_only = ON").close()
             connection.execute("BEGIN").close()
             with closing(connection.execute(
-                "SELECT org_id, parent_org_id, kind, name FROM organizations WHERE org_id = ?",
+                "SELECT o.org_id, o.parent_org_id, o.kind, o.name, "
+                "p.org_id, p.parent_org_id, p.kind, p.name "
+                "FROM organizations AS o "
+                "LEFT JOIN organizations AS p ON p.org_id = o.parent_org_id "
+                "WHERE o.org_id = ?",
                 (org_id,),
             )) as cursor:
                 row = cursor.fetchone()
             if row is None:
                 return None
             organization = _organization(row)
-            parent = None
-            if organization.parent_org_id is not None:
-                with closing(connection.execute(
-                    "SELECT org_id, parent_org_id, kind, name FROM organizations WHERE org_id = ?",
-                    (organization.parent_org_id,),
-                )) as cursor:
-                    parent_row = cursor.fetchone()
-                if parent_row is None:
-                    raise ValueError("Catalog organization parent is missing")
-                parent = _organization(parent_row)
+            if organization.parent_org_id is not None and row[4] is None:
+                raise ValueError("Catalog organization parent is missing")
+            parent = None if row[4] is None else _organization(row[4:8])
             children = _relation_page(
                 connection,
                 table="organizations",
