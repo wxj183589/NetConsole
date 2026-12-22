@@ -3,6 +3,7 @@
 from contextlib import closing
 import sqlite3
 
+from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_foundation import _FIT_AP_OPTICAL_DDL, _SCHEMA_VERSION
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 
@@ -62,3 +63,45 @@ def _publish_verified_fit_ap_optical(site, rows: tuple[tuple, ...]) -> None:
         _qualify(db, site.site_id)
         if any(db.execute(_READ, row[:3]).fetchone() != row for row in rows):
             raise ValueError("FIT-AP optical Dynamic readback did not verify")
+
+
+def read_fit_ap_optical_current(site, *, fit_ap_id: int, address_id: int, after: str, limit: int) -> tuple[list, str | None]:
+    """Bounded current FIT-AP reads only on the pinned, closed Catalog."""
+    require_id(fit_ap_id)
+    require_id(address_id)
+    if (
+        type(after) is not str or len(after) > 80 or any(ord(c) < 32 for c in after)
+        or type(limit) is not int or not 1 <= limit <= 100
+    ):
+        raise ValueError("invalid optical cursor or limit")
+    with closing(site._open("static")) as static:
+        parent = static.execute(
+            """SELECT relation.ac_id FROM fit_ap_ac AS relation
+               JOIN devices AS ap ON ap.device_id=relation.fit_ap_id
+               JOIN devices AS ac ON ac.device_id=relation.ac_id
+               JOIN management_addresses AS a ON a.device_id=ap.device_id
+               WHERE ap.device_id=? AND a.address_id=? AND ap.kind='fit_ap' AND ap.retired=0
+                 AND ac.kind='ac' AND ac.retired=0""", (fit_ap_id, address_id),
+        ).fetchone()
+        if parent is None:
+            raise LookupError("FIT-AP optical target is not enrolled")
+        with closing(site._open("dynamic")) as dynamic:
+            _qualify(dynamic, site.site_id)
+            fetched = dynamic.execute(
+                """SELECT interface,ac_id,source_id,generation_id,observed_at_ns,rx_dbm,tx_dbm
+                   FROM fit_ap_optical_current WHERE fit_ap_id=? AND address_id=? AND interface>?
+                   ORDER BY interface LIMIT ?""",
+                (fit_ap_id, address_id, after, limit + 1),
+            ).fetchall()
+        page = fetched[:limit]
+        identities = {row[2] for row in page}
+        generations = {}
+        if identities:
+            placeholders = ",".join("?" for _ in identities)
+            generations = dict(static.execute(
+                f"""SELECT source_id,max(generation_id) FROM source_generations JOIN sources USING(source_id)
+                   WHERE source_id IN ({placeholders}) GROUP BY source_id""", tuple(identities),
+            ))
+        return [
+            row for row in page if row[1] == parent[0] and generations.get(row[2]) == row[3]
+        ], page[-1][0] if len(fetched) > limit else None
