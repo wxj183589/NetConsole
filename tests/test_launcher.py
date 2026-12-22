@@ -566,6 +566,7 @@ def test_runtime_supervisor_starts_health_endpoint_and_stops(tmp_path: Path) -> 
 @pytest.mark.parametrize("command,module,tail", [
     ("--v2-quick-ping-completion-stage", "v2_product_quick_ping_completion_stage", ["--stage-completion"]),
     ("--v2-quick-ping-history-approve", "v2_product_quick_ping_history_approve", ["--stage-history"]),
+    ("--v2-heartbeat-history-prepare", "v2_product_heartbeat_history_prepare", ["--confirm-history"]),
     ("--v2-heartbeat-prepare", "v2_product_heartbeat_prepare", ["--confirm-run"]),
     ("--v2-syslog-settings-prepare", "v2_product_syslog_settings_prepare", ["--confirm-save"]),
     ("--v2-syslog-prepare", "v2_product_syslog_prepare", ["--prepare-evidence"]),
