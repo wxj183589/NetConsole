@@ -45,6 +45,22 @@ def _serve_fixture(folder: Path, pending=False, expired=False):
             f.stage(f.record)
         mp.setattr(launch, "_write_marker_handle", f.driver.flush)
         mp.setattr(rotation, "_protected_profile", approval_storage._protected_profile)
+        # First synthetic child has no independently confirmed stopped owner.
+        # Emulate its OS identity handle only; the second child exercises the
+        # full rotation with stopped proof, and the native Windows test below
+        # continues to use the actual kernel rename/exclusion implementation.
+        @contextmanager
+        def first_rename_pin(control, path):
+            with ExitStack() as held:
+                yield rotation._pin_raw_object(control, path, held)
+
+        @contextmanager
+        def first_stopped(_receipt):
+            raise PermissionError("first synthetic child has no stopped-owner proof")
+            yield  # pragma: no cover
+
+        mp.setattr(rotation, "_rename_ticket", first_rename_pin)
+        mp.setattr(rotation, "_stopped_data", first_stopped)
         mp.setattr(managed, "read_fixed_catalog_selection", lambda _: f.selection)
         mp.setattr(managed, "read_approved_catalog_receipt", lambda *_a, **_k: f.receipt)
         mp.setattr(managed, "read_fixed_catalog_roster", lambda *_: {})
@@ -179,7 +195,7 @@ def _process(folder, source, first, *, pending=False, active=False, expired=Fals
             process.stdin.write(json.dumps(wire) + "\n")
             process.stdin.flush()
             event = json.loads(events.get(timeout=25))
-            assert event["event"] == "listening"
+            assert event["event"] == "listening", event
             deadline = monotonic() + 15
             while True:
                 connection = http.client.HTTPConnection("127.0.0.1", event["port"], timeout=2)

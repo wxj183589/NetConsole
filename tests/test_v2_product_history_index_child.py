@@ -20,6 +20,8 @@ from netconsole.backend import v2_persistent_catalog as catalog
 from netconsole.backend import v2_persistent_catalog_child as managed
 from netconsole.backend import v2_persistent_product_child as product
 from netconsole.backend import v2_product_history_index_approval as grants
+from netconsole.backend import v2_product_launch_rotation as rotation
+from netconsole.storage import v2_host_operator_approval as approval_storage
 from netconsole.backend.v2_product_host_approval import ProductCollectorApprovalProvider
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.storage import v2_persistent_bootstrap as storage
@@ -54,6 +56,19 @@ def _serve_fixture(folder: Path) -> int:
         monkeypatch.setattr(managed, "read_fixed_catalog_roster", lambda *_: {})
         monkeypatch.setattr(storage, "pin_operator_private_windows_profile", lambda _: nullcontext())
         monkeypatch.setattr(managed, "_mount_fixed_renderer", lambda _: None)
+
+        # This synthetic product has a verified range grant but deliberately
+        # no native launch ticket. Emulate only the native missing-file seam,
+        # not the production rotation/authorization decision.
+        @contextmanager
+        def absent_ticket(control, path):
+            assert path == f.control / rotation.native._FILENAME
+            assert not path.exists()
+            raise FileNotFoundError(path)
+            yield  # pragma: no cover
+
+        monkeypatch.setattr(rotation, "_protected_profile", approval_storage._protected_profile)
+        monkeypatch.setattr(rotation, "_rename_ticket", absent_ticket)
 
         def absent(*_args):
             raise FileNotFoundError("fixture has no unrelated import/export grant")
@@ -123,7 +138,7 @@ def test_real_managed_product_child_history_index_http_and_shutdown(tmp_path):
             proc.stdin.write(json.dumps(wire) + "\n")
             proc.stdin.flush()
             event = json.loads(events.get(timeout=25))
-            assert event["event"] == "listening" and event["launch_id"] == _LAUNCH and event["site_id"] == "12"
+            assert event["event"] == "listening" and event["launch_id"] == _LAUNCH and event["site_id"] == "12", event
 
             def get(path, params=None, headers=None):
                 conn = http.client.HTTPConnection("127.0.0.1", event["port"], timeout=2)
