@@ -261,9 +261,11 @@ def open_v2_persistent_catalog(
         or not catalog_write_owner.matches(enrollment, launch_id)
     ):
         raise ValueError("Catalog write owner does not match the authenticated launch")
-    hold_catalog_files = catalog_write_owner is None
+    # Stay on the ordinary pinned read-only contract by default. Only an
+    # independently verified writer owner uses the explicit nonholding probe.
+    pin_options = {} if catalog_write_owner is None else {"hold_files": False}
     if live_static_enrollment is None:
-        lease = open_pinned_catalog_scope(enrollment, hold_files=hold_catalog_files)
+        lease = open_pinned_catalog_scope(enrollment, **pin_options)
     else:
         if (
             type(live_static_enrollment) is not TrustedLiveStaticCatalogEnrollment
@@ -277,7 +279,7 @@ def open_v2_persistent_catalog(
             raise ValueError("live Static scope requires an exact independently approved collector owner")
         # Do not hold read-only Windows handles on the peer writer's
         # independently pinned Tasks and History objects.
-        lease = open_pinned_live_static_catalog_scope(live_static_enrollment, hold_files=hold_catalog_files)
+        lease = open_pinned_live_static_catalog_scope(live_static_enrollment, **pin_options)
     with lease as site, (
         catalog_write_owner.open() if catalog_write_owner is not None else nullcontext()
     ) as write_session:
