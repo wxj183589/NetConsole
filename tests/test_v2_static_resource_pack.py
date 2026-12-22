@@ -11,6 +11,7 @@ from netconsole.repositories.v2_static_resource_pack import (
     build_static_resource_pack,
     decode_static_resource_pack,
     encode_static_resource_pack,
+    export_static_resource_pack,
 )
 
 
@@ -66,6 +67,27 @@ def test_host_builds_integer_full_pack_and_roundtrips_canonically(isolated):
     assert all(isinstance(change.local_id, int) for change in pack.changes)
     assert b"uuid" not in data.lower()
     assert encode_static_resource_pack(pack) == data
+
+
+def test_authorized_catalog_caller_exports_current_host_resources(isolated):
+    site = foundation.initialize_integer_site(isolated, 1)
+    _seed(site)
+
+    class Scope:
+        site_id = site.site_id
+
+        def active(self):
+            return True
+
+        def _open(self, store):
+            assert store == "static"
+            return site._open(store)
+
+    data = export_static_resource_pack(
+        Scope(), site_id=1, source_id=7, generation_id=3,
+        base_revision=0, base_snapshot=None,
+    )
+    assert decode_static_resource_pack(data).revision == 1
 
 
 def test_host_delta_contains_update_addition_and_tombstone_and_is_idempotent(isolated):

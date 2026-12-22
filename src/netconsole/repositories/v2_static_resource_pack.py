@@ -195,7 +195,10 @@ def decode_static_resource_pack(data: bytes) -> StaticResourcePack:
         body = json.loads(data.decode("utf-8"), object_pairs_hook=_unique, parse_float=_reject_number, parse_constant=_reject_number)
     except (UnicodeDecodeError, UnicodeEncodeError, RecursionError, ValueError) as exc:
         raise ValueError("invalid V2 Static resource pack bytes") from exc
-    if type(body) is not dict or body.keys() != _FIELDS or body["kind"] != _KIND or body["schema"] != 1:
+    if (
+        type(body) is not dict or body.keys() != _FIELDS or body["kind"] != _KIND
+        or type(body["schema"]) is not int or body["schema"] != 1
+    ):
         raise ValueError("unrecognized V2 Static resource pack contract")
     if type(body["changes"]) is not list or len(body["changes"]) > MAX_CHANGES:
         raise ValueError("invalid Static resource change list")
