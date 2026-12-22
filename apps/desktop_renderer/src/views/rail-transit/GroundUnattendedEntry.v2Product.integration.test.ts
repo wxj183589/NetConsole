@@ -68,6 +68,25 @@ function installTransport() {
     if (url.searchParams.has('launch_id')) expect(url.searchParams.get('launch_id')).toBe(launchId)
     const path = url.pathname.replace('/api/v2/integer/', '')
     switch (path) {
+      case 'unattended/status': return response({ ...binding, state: 'OPEN', availability: 'ALL_CONFIGURED', terminal_for_launch: false, aggregate_start_available: false,
+        owners: {
+          quick_ping: { configured: true, state: 'RUNNING', drain: 'UNCONFIRMED' }, heartbeat: { configured: true, state: 'RUNNING', drain: 'UNCONFIRMED' },
+          syslog: { configured: true, state: 'RUNNING', drain: 'UNCONFIRMED' }, fit_ap_optical: { configured: true, state: 'READY', drain: 'UNCONFIRMED' },
+          switch_lldp: { configured: true, state: 'READY', drain: 'UNCONFIRMED' },
+        } })
+      case 'unattended/tasks': return response({ ...binding, state: 'OPEN', availability: 'ALL_CONFIGURED', terminal_for_launch: false, aggregate_start_available: false,
+        coverage: 'CURRENT_HOST_BOUND_ONLY', quick_ping_task: { status: 'NOT_BOUND', task: null }, other_runs: [],
+        owners: {
+          quick_ping: { configured: true, state: 'RUNNING', drain: 'UNCONFIRMED' }, heartbeat: { configured: true, state: 'RUNNING', drain: 'UNCONFIRMED' },
+          syslog: { configured: true, state: 'RUNNING', drain: 'UNCONFIRMED' }, fit_ap_optical: { configured: true, state: 'READY', drain: 'UNCONFIRMED' },
+          switch_lldp: { configured: true, state: 'READY', drain: 'UNCONFIRMED' },
+        } })
+      case 'unattended/stop': return response({ ...binding, state: 'DRAINED', availability: 'ALL_CONFIGURED', terminal_for_launch: true, aggregate_start_available: false,
+        owners: {
+          quick_ping: { configured: true, state: 'STOPPED', drain: 'DRAINED' }, heartbeat: { configured: true, state: 'STOPPED', drain: 'DRAINED' },
+          syslog: { configured: true, state: 'STOPPED', drain: 'DRAINED' }, fit_ap_optical: { configured: true, state: 'STOPPED', drain: 'DRAINED' },
+          switch_lldp: { configured: true, state: 'STOPPED', drain: 'DRAINED' },
+        } })
       case 'heartbeat/status': return response({ ...binding, run_id: 7, state: 'RUNNING', drained: false, drain_unconfirmed: false })
       case 'heartbeat/history/scope': return response({})
       case 'heartbeat/stop': return response({ ...binding, run_id: 7, state: 'COMPLETED', drained: true, drain_unconfirmed: false })
@@ -84,6 +103,7 @@ function installTransport() {
       case 'ready': return response({ ...binding, status: 'ready', profile: 'persistent-readonly' })
       case 'quick-ping/target': return response({ ...binding, device_id: 4, address_id: 5, role: 'PRIMARY', address: '192.0.2.10',
         configuration: { probe_count: 3, interval_ms: 1000, timeout_ms: 1000, packet_size: 32 } })
+      case 'quick-ping/status': return response({ ...binding, status: 'ready' })
       case 'quick-ping/start': return response({ ...binding, status: 'completed', task_id: 8, session_id: 9, completion_witness: 'PERSISTED' })
       case 'quick-ping/history': return response({ ...binding, task_id: 8, session_id: 9,
         facts: [{ probe_sequence: 0, received_at: '2026-12-22T05:00:00Z', outcome: 'REPLY', rtt_ms: 4 }] })
@@ -182,6 +202,9 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       expect(wrapper.routeRouter.currentRoute.value.hash).toBe('#history')
     }
     try {
+      await vi.waitFor(() => expect(wrapper.text()).toContain('V2 无人值守：运行中'))
+      await wrapper.findAll('button').find(button => button.text() === '停止并等待所有者排空')!.trigger('click')
+      await vi.waitFor(() => expect(countPath('/unattended/stop')).toBe(1))
       await waitPage(wrapper, '.native-quick-ping-page')
       await selectTab('heartbeat')
       await waitPage(wrapper, '.native-heartbeat-page')
