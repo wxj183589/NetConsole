@@ -146,6 +146,7 @@ def control(control_temp, monkeypatch):
                      for i in range(1, slot_count + 1))
 
     monkeypatch.setattr(host, "time", lambda: 1100)
+    monkeypatch.setattr(host, "_verify_preparation_data", lambda _approval, _raw: None)
     monkeypatch.setattr(host, "prepare_persistent_quick_ping", admit)
     monkeypatch.setattr(host, "provision_persistent_quick_ping_raw", allocate)
     return operator, profile / host._INTENT, intent, grant, calls
