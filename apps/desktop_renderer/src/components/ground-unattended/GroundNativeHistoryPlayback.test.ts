@@ -233,3 +233,40 @@ it('retains completed-page evidence and displays interruption rather than comple
   expect(wrapper.text()).toContain('已核对 1 页 / 100 条')
   wrapper.unmount()
 })
+
+it('queries neighboring actual metadata within the approved same-target scope and clears it after switching', async () => {
+  const approved = { ...binding, kind: 'QUICK_PING', deviceId: '17', addressId: '13', role: 'BACKUP', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
+  mocks.scope.mockResolvedValue(approved)
+  const cursor = {received_utc:row.received_utc,collection_id:8,sequence:0}
+  mocks.index.mockResolvedValueOnce({items:[row],has_more:false,next_cursor:null})
+    .mockResolvedValueOnce({items:[row],has_more:true,next_cursor:cursor})
+    .mockResolvedValueOnce({items:[],has_more:false,next_cursor:null})
+  const wrapper = open(); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '查询回放')!.trigger('click'); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '前后采样')!.trigger('click'); await flushPromises()
+  expect(mocks.index.mock.calls[1]?.[0]).toEqual({...approved,before:'2026-12-21T00:00:05.124Z'})
+  expect(wrapper.text()).toContain('不代表因果关联或连续丢包')
+  await wrapper.findAll('button').find(item => item.text() === '相邻下一页')!.trigger('click'); await flushPromises()
+  expect(mocks.index.mock.calls[2]?.[1]).toMatchObject({after:cursor,limit:32})
+  expect(wrapper.text()).toContain('相邻第 2 页')
+  siteContextState.value = 'switching'; await flushPromises()
+  expect(wrapper.text()).not.toContain('同地址相邻采样')
+  wrapper.unmount()
+})
+
+it('never displays late neighboring records after selected site changes', async () => {
+  const approved = { ...binding, kind: 'QUICK_PING', deviceId: '17', addressId: '13', role: 'BACKUP', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
+  mocks.scope.mockResolvedValue(approved)
+  let resolve!: (result: unknown) => void
+  mocks.index.mockResolvedValueOnce({items:[row],has_more:false,next_cursor:null})
+    .mockImplementationOnce(() => new Promise(done => {resolve=done}))
+  const wrapper = open(); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '查询回放')!.trigger('click'); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '前后采样')!.trigger('click'); await flushPromises()
+  const signal = mocks.index.mock.calls[1]?.[1].signal as AbortSignal
+  siteContextState.value = 'switching'; await flushPromises()
+  expect(signal.aborted).toBe(true)
+  resolve({items:[row],has_more:false,next_cursor:null}); await flushPromises()
+  expect(wrapper.text()).not.toContain('同地址相邻采样')
+  wrapper.unmount()
+})

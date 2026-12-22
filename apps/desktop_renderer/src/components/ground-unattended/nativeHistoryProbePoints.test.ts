@@ -1,5 +1,5 @@
 import { expect, it } from 'vitest'
-import { completeQuickPingProbeChart, singleHeartbeatProbeChart } from './nativeHistoryProbeChart'
+import { completeQuickPingProbeChart, singleHeartbeatProbeChart } from './nativeHistoryProbePoints'
 import type { IntegerQuickPingFact } from '../../api/v2IntegerCatalog'
 
 const facts: IntegerQuickPingFact[] = [
