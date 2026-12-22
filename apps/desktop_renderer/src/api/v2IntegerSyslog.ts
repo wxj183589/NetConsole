@@ -1,0 +1,125 @@
+import { apiRequest } from './client'
+import type { IntegerWireId } from './v2IntegerCatalog'
+
+export interface IntegerSyslogAddress {
+  host: string
+  port: number
+}
+
+export interface IntegerSyslogStatus {
+  model: 'netconsole-v2-integer'
+  schema_version: 1
+  site_id: IntegerWireId
+  launch_id: string
+  state: string
+  address: IntegerSyslogAddress | null
+  tcp_address: IntegerSyslogAddress | null
+  udp_address: IntegerSyslogAddress | null
+  loss: Record<string, number | string>
+}
+
+export interface IntegerSyslogReadback {
+  model: 'netconsole-v2-integer'
+  schema_version: 1
+  site_id: IntegerWireId
+  launch_id: string
+  readback: Array<Record<string, unknown>>
+  count: number
+}
+
+export interface IntegerSyslogHistoryScope {
+  captureLaunchId: string
+  runId: IntegerWireId
+  sessionId: IntegerWireId
+  rawStreamId: IntegerWireId
+  segmentId: IntegerWireId
+}
+
+export interface IntegerSyslogHistoryFact {
+  sequence: IntegerWireId
+  transport: string
+  source_ip: string
+  source_port: number
+  received_ns: string
+  device_id: IntegerWireId | null
+  address_id: IntegerWireId | null
+  mapping_state: string
+  parse_state: string
+  format: string
+  priority: number
+  message: string
+  reported_time_text: string | null
+  device_time_with_offset: string | null
+}
+
+export interface IntegerSyslogHistoryPage {
+  site_id: IntegerWireId
+  launch_id: string
+  capture_launch_id: string
+  run_id: IntegerWireId
+  session_id: IntegerWireId
+  raw_stream_id: IntegerWireId
+  segment_id: IntegerWireId
+  items: IntegerSyslogHistoryFact[]
+  has_more: boolean
+  next_cursor: IntegerWireId | null
+}
+
+function scopedParams(siteId: string, launchId: string): URLSearchParams {
+  return new URLSearchParams({ site_id: siteId, launch_id: launchId })
+}
+
+function readOptions(signal?: AbortSignal) {
+  return signal ? { signal, coalesce: false } : { coalesce: false as const }
+}
+
+export function getIntegerSyslogStatus(siteId: string, launchId: string, signal?: AbortSignal): Promise<IntegerSyslogStatus> {
+  return apiRequest<IntegerSyslogStatus>(
+    `/api/v2/integer/syslog/status?${scopedParams(siteId, launchId)}`,
+    readOptions(signal),
+  )
+}
+
+export function getIntegerSyslogReadback(siteId: string, launchId: string, signal?: AbortSignal): Promise<IntegerSyslogReadback> {
+  return apiRequest<IntegerSyslogReadback>(
+    `/api/v2/integer/syslog/readback?${scopedParams(siteId, launchId)}`,
+    readOptions(signal),
+  )
+}
+
+export function reopenIntegerSyslog(siteId: string, launchId: string, signal?: AbortSignal): Promise<IntegerSyslogStatus & { reopened: true }> {
+  return apiRequest<IntegerSyslogStatus & { reopened: true }>(
+    `/api/v2/integer/syslog/reopen?${scopedParams(siteId, launchId)}`,
+    { method: 'POST', ...(signal ? { signal } : {}), coalesce: false },
+  )
+}
+
+export function stopIntegerSyslog(siteId: string, launchId: string, signal?: AbortSignal): Promise<IntegerSyslogStatus> {
+  return apiRequest<IntegerSyslogStatus>(
+    `/api/v2/integer/syslog/stop?${scopedParams(siteId, launchId)}`,
+    { method: 'POST', ...(signal ? { signal } : {}), coalesce: false },
+  )
+}
+
+export function getIntegerSyslogHistory(
+  siteId: string,
+  launchId: string,
+  scope: IntegerSyslogHistoryScope,
+  options: { afterSequence?: IntegerWireId; limit?: number; signal?: AbortSignal } = {},
+): Promise<IntegerSyslogHistoryPage> {
+  const params = new URLSearchParams({
+    site_id: siteId,
+    requested_launch_id: launchId,
+    capture_launch_id: scope.captureLaunchId,
+    run_id: String(scope.runId),
+    session_id: String(scope.sessionId),
+    raw_stream_id: String(scope.rawStreamId),
+    segment_id: String(scope.segmentId),
+  })
+  if (options.afterSequence !== undefined) params.set('after_sequence', String(options.afterSequence))
+  if (options.limit !== undefined) params.set('limit', String(options.limit))
+  return apiRequest<IntegerSyslogHistoryPage>(
+    `/api/v2/integer/syslog/history?${params}`,
+    readOptions(options.signal),
+  )
+}

@@ -1,0 +1,116 @@
+// @vitest-environment happy-dom
+
+import { flushPromises, mount } from '@vue/test-utils'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+
+import { ApiRequestError } from '../../api/client'
+
+const mocks = vi.hoisted(() => ({
+  getIntegerSyslogHistory: vi.fn(),
+  getIntegerSyslogReadback: vi.fn(),
+  getIntegerSyslogStatus: vi.fn(),
+  reopenIntegerSyslog: vi.fn(),
+  stopIntegerSyslog: vi.fn(),
+}))
+
+vi.mock('../../api/v2IntegerSyslog', () => ({
+  getIntegerSyslogHistory: mocks.getIntegerSyslogHistory,
+  getIntegerSyslogReadback: mocks.getIntegerSyslogReadback,
+  getIntegerSyslogStatus: mocks.getIntegerSyslogStatus,
+  reopenIntegerSyslog: mocks.reopenIntegerSyslog,
+  stopIntegerSyslog: mocks.stopIntegerSyslog,
+}))
+
+import V2IntegerSyslogView from './V2IntegerSyslogView.vue'
+
+const siteId = '41'
+const launchId = 'a'.repeat(32)
+const running = {
+  model: 'netconsole-v2-integer' as const, schema_version: 1 as const, site_id: siteId, launch_id: launchId,
+  state: 'RUNNING', address: { host: '0.0.0.0', port: 514 },
+  tcp_address: { host: '0.0.0.0', port: 514 }, udp_address: null, loss: { capacity_rejections: 0 },
+}
+
+afterEach(() => {
+  mocks.getIntegerSyslogHistory.mockReset()
+  mocks.getIntegerSyslogReadback.mockReset()
+  mocks.getIntegerSyslogStatus.mockReset()
+  mocks.reopenIntegerSyslog.mockReset()
+  mocks.stopIntegerSyslog.mockReset()
+})
+
+describe('standalone V2 integer Syslog view', () => {
+  it('shows actual TCP/UDP status and uses reopen as the only start control', async () => {
+    mocks.getIntegerSyslogStatus.mockResolvedValue(running)
+    mocks.getIntegerSyslogReadback.mockResolvedValue({ ...running, readback: [], count: 0 })
+    const wrapper = mount(V2IntegerSyslogView, { props: { expectedSiteId: siteId, expectedLaunchId: launchId } })
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="integer-syslog-protocols"]').text()).toContain('TCP')
+    expect(wrapper.get('[data-testid="integer-syslog-protocols"]').text()).toContain('正在监听')
+    expect(wrapper.get('[data-testid="integer-syslog-protocols"]').text()).toContain('UDP')
+    expect(wrapper.get('[data-testid="integer-syslog-protocols"]').text()).toContain('未监听')
+    expect(wrapper.get('[data-testid="integer-syslog-reopen"]').text()).toContain('启动 / 重开')
+    expect(wrapper.findAll('[data-testid="integer-syslog-stop"]')).toHaveLength(1)
+
+    mocks.reopenIntegerSyslog.mockResolvedValue({ ...running, state: 'RUNNING', reopened: true })
+    await wrapper.get('[data-testid="integer-syslog-reopen"]').trigger('click')
+    await flushPromises()
+    expect(mocks.reopenIntegerSyslog).toHaveBeenCalledWith(siteId, launchId, expect.any(AbortSignal))
+    expect(mocks.getIntegerSyslogReadback).toHaveBeenCalledTimes(2)
+
+    mocks.stopIntegerSyslog.mockResolvedValue({ ...running, state: 'STOPPED', address: null, tcp_address: null, udp_address: null })
+    await wrapper.get('[data-testid="integer-syslog-stop"]').trigger('click')
+    await flushPromises()
+    expect(mocks.stopIntegerSyslog).toHaveBeenCalledWith(siteId, launchId, expect.any(AbortSignal))
+    wrapper.unmount()
+  })
+
+  it('does not read or show data when Syslog operator authorization is unavailable', async () => {
+    mocks.getIntegerSyslogStatus.mockRejectedValue(new ApiRequestError('operator Syslog approval required', 403))
+    const wrapper = mount(V2IntegerSyslogView, { props: { expectedSiteId: siteId, expectedLaunchId: launchId } })
+    await flushPromises()
+
+    expect(wrapper.text()).toContain('Host 未批准 Syslog 操作')
+    expect(wrapper.text()).toContain('未提供 Host 单独签发的 History 范围')
+    expect(mocks.getIntegerSyslogReadback).not.toHaveBeenCalled()
+    expect(wrapper.findAll('[data-testid="integer-syslog-readback"]')).toHaveLength(0)
+    expect(wrapper.findAll('[data-testid="integer-syslog-reopen"]')).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('keeps readback empty and explicit when readback approval is unavailable', async () => {
+    mocks.getIntegerSyslogStatus.mockResolvedValue(running)
+    mocks.getIntegerSyslogReadback.mockRejectedValue(new ApiRequestError('operator Syslog approval required', 403))
+    const wrapper = mount(V2IntegerSyslogView, { props: { expectedSiteId: siteId, expectedLaunchId: launchId } })
+    await flushPromises()
+
+    expect(wrapper.get('[data-testid="integer-syslog-readback-error"]').text()).toContain('未显示日志数据')
+    expect(wrapper.findAll('[data-testid="integer-syslog-readback"]')).toHaveLength(0)
+    wrapper.unmount()
+  })
+
+  it('reads only the Host-provided bounded History scope and keeps it separate from readback', async () => {
+    mocks.getIntegerSyslogStatus.mockResolvedValue(running)
+    mocks.getIntegerSyslogReadback.mockResolvedValue({ ...running, readback: [], count: 0 })
+    mocks.getIntegerSyslogHistory.mockResolvedValue({
+      ...running, capture_launch_id: 'b'.repeat(32), run_id: '1', session_id: '2', raw_stream_id: '3', segment_id: '4',
+      items: [{ sequence: '5', transport: 'UDP', source_ip: '192.0.2.1', source_port: 514, received_ns: '6', device_id: null, address_id: null, mapping_state: 'UNMAPPED', parse_state: 'OK', format: 'RFC3164', priority: 13, message: 'bounded', reported_time_text: null, device_time_with_offset: null }],
+      has_more: false, next_cursor: null,
+    })
+    const wrapper = mount(V2IntegerSyslogView, {
+      props: {
+        expectedSiteId: siteId, expectedLaunchId: launchId,
+        approvedHistoryScope: { captureLaunchId: 'b'.repeat(32), runId: '1', sessionId: '2', rawStreamId: '3', segmentId: '4' },
+      },
+    })
+    await flushPromises()
+    await wrapper.get('section.history button').trigger('click')
+    await flushPromises()
+
+    expect(mocks.getIntegerSyslogHistory).toHaveBeenCalledWith(siteId, launchId, expect.objectContaining({ captureLaunchId: 'b'.repeat(32) }), { limit: 32 })
+    expect(wrapper.get('[data-testid="integer-syslog-history"]').text()).toContain('bounded')
+    expect(wrapper.findAll('[data-testid="integer-syslog-readback"]')).toHaveLength(0)
+    wrapper.unmount()
+  })
+})
