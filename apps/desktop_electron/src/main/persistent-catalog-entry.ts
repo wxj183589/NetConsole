@@ -4,7 +4,7 @@ import { join, resolve } from 'node:path'
 import { launchApprovedCatalog, type ApprovedCatalogActivation, type OwnedPersistentCatalog } from '../../scripts/persistent-catalog-launch.mjs'
 import { runStaticCatalogImport } from '../../scripts/persistent-catalog-import-action.mjs'
 import { runStaticCatalogExport } from '../../scripts/persistent-catalog-export-action.mjs'
-import { bindCatalogWindowTitle, catalogQuickPingPreparationMenu, catalogSiteMenu, runCatalogSiteWindows } from '../../scripts/persistent-catalog-switch.mjs'
+import { bindCatalogWindowTitle, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, runCatalogSiteWindows } from '../../scripts/persistent-catalog-switch.mjs'
 import { installWindowSecurity, isTrustedRendererSender, secureWebPreferences } from './security'
 
 /** Both source and packaged launchers use the fixed per-user operator authority.
@@ -166,12 +166,16 @@ async function presentPersistentCatalog(
     }
   }))
   if (surface === 'product') {
-    menu.push(catalogQuickPingPreparationMenu(notice => {
+    const showPreparationNotice = (notice: Electron.MessageBoxOptions) => {
       if (!fileActionPending && isCurrent()) {
         fileActionPending = dialog.showMessageBox(window, notice).then(() => undefined)
           .catch(() => undefined).finally(() => { fileActionPending = undefined })
       }
-    }, app.isPackaged))
+    }
+    menu.push(
+      catalogQuickPingPreparationMenu(showPreparationNotice, app.isPackaged),
+      catalogNativeLaunchPreparationMenu(showPreparationNotice, app.isPackaged),
+    )
   }
   window.setMenu(Menu.buildFromTemplate(menu))
   installWindowSecurity(window, () => [owned.baseUrl], () => [], false)
