@@ -23,6 +23,7 @@ import random
 import re
 import resource
 import sqlite3
+import shutil
 import subprocess
 import tempfile
 from threading import Event
@@ -37,6 +38,7 @@ from netconsole.repositories.v2_integer_foundation import (
 )
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories import v2_persistent_history_index as history_index
+from netconsole.repositories import v2_persistent_history_index_upgrade as history_upgrade
 from netconsole.repositories.v2_persistent_quick_ping_admission import AdmittedQuickPing, QuickPingAdmission
 from netconsole.repositories import v2_persistent_quick_ping_facts as qp
 from netconsole.repositories import v2_persistent_heartbeat_facts as hb
@@ -402,10 +404,68 @@ def run_history_range(folder, volume, reads):
     result["process_max_rss_kib"] = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     return result
 
+
+def run_history_upgrade(folder):
+    """Actual index-only transaction expense on 100k synthetic formal rows."""
+    folder.mkdir()
+    _build_integer_site(folder, SITE, include_formal_quick_ping=True, include_formal_heartbeat=True)
+    path = folder / "history.sqlite3"
+    site = _ReadOnlySite(folder, SITE, Event())
+    with closing(sqlite3.connect(path)) as db:
+        db.execute("DROP INDEX heartbeat_history_range")
+        db.execute("DROP INDEX quick_ping_history_range")
+        db.commit()
+        for begin in range(1, 16668, 1024):
+            with db:
+                db.executemany(QP_INSERT, (row for session in range(begin, min(16668, begin+1024))
+                                          for row in qp_rows(session)))
+        for begin in range(1, 50001, 3072):
+            with db:
+                db.executemany(HB_INSERT, (hb_row(i) for i in range(begin, min(50001, begin+3072))))
+    backup_folder = folder.parent / "history-backup"
+    backup_folder.mkdir()
+    backup_path = backup_folder / path.name
+    shutil.copyfile(path, backup_path)
+
+    def fingerprint(file):
+        digest = sha256()
+        with file.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(65536), b""):
+                digest.update(chunk)
+        return digest.hexdigest()
+
+    size_before = path.stat().st_size
+    backup_bytes = fingerprint(backup_path)
+    kinds = ("HEARTBEAT", "QUICK_PING")
+    started = perf_counter_ns()
+    backup = history_upgrade.read_history_logical_snapshot(_ReadOnlySite(backup_folder, SITE, Event()), kinds)
+    backup_ms = milliseconds(started)
+    io_before, started, cpu = io_counts(), perf_counter_ns(), process_time_ns()
+    result = history_upgrade._upgrade_history_indexes(site, path, kinds, backup=backup,
+                                      require_original_backup_bytes=lambda: fingerprint(path) == backup_bytes)
+    elapsed, cpu_ms, io = milliseconds(started), (process_time_ns()-cpu)/1e6, io_delta(io_before)
+    after_bytes = fingerprint(path)
+    started = perf_counter_ns()
+    repeated = history_upgrade._upgrade_history_indexes(site, path, kinds, backup=backup,
+                                      require_original_backup_bytes=lambda: False)
+    repeat_ms = milliseconds(started)
+    assert result.logical == backup == repeated.logical and not repeated.created
+    assert fingerprint(path) == after_bytes and fingerprint(backup_path) == backup_bytes
+    return {"backup_snapshot_ms": round(backup_ms,3), "upgrade_ms": round(elapsed,3),
+            "upgrade_cpu_ms": round(cpu_ms,3), "repeated_no_op_ms": round(repeat_ms,3),
+            "process_io_bytes": io, "process_max_rss_kib": resource.getrusage(resource.RUSAGE_SELF).ru_maxrss,
+            "history_bytes_before": size_before, "history_bytes_after": path.stat().st_size,
+            "logical_sha256": result.logical.digest, "rows": dict(result.logical.row_counts),
+            "created": result.created, "schema_cookie_before": result.schema_version_before,
+            "schema_cookie_after": result.schema_version_after, "backup_and_repeat_byte_equality": True,
+            "integrity": "PASS", "scope": "Linux actual repository transaction; synthetic History copy, separate native stopped/backup and failure behavior verified by portable native fixture. Not ROG DATA or power-loss evidence."}
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--reads", type=int, default=1000)
     parser.add_argument("--writes", type=int, default=100)
+    parser.add_argument("--history-upgrade-only", action="store_true",
+                        help="Measure actual stopped index-only repository transaction on synthetic History")
     parser.add_argument("--history-range-only", action="store_true",
                         help="Measure actual indexed metadata range vs equivalent hypothetical scan")
     parser.add_argument("--heartbeat-selections-only", action="store_true",
@@ -423,7 +483,10 @@ def main():
               "sqlite": sqlite3.sqlite_version, "cpu_count": os.cpu_count(),
               "scope": "Repository calls with new SQLite connection each read and FULL/DELETE commit, OS filesystem cache uncontrolled; not Windows native Raw or real devices / end-to-end. Deterministic synthetic receipt strings, exact Fact content validated; same database for read A/B. Timed calls exclude synthetic argument construction and output digest/outer equality checks. Linux /proc/self/io bytes are process-attributed filesystem I/O, not physical device telemetry."}
     with tempfile.TemporaryDirectory(prefix="history-", dir=root) as temp:
-        if args.history_range_only:
+        if args.history_upgrade_only:
+            report["scope"] = "Actual index-only repository transaction and exact logical/byte repeat verification on generated History; no native Windows or actual DATA."
+            report["history_upgrade"] = run_history_upgrade(Path(temp) / "upgrade")
+        elif args.history_range_only:
             report["scope"] = ("Same generated History and exact absolute offset-aware target/range/cursor metadata. "
                                "Baseline is an equivalent hypothetical SQL scan, not a pre-existing product route. "
                                "Candidate actual repository includes scope/index verification; no native Windows/Raw/device timing. "

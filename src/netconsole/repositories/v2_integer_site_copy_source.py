@@ -149,8 +149,15 @@ class StoppedSiteCopyLifecycle:
                 self._active_writers -= 1
 
     @contextmanager
-    def hold_stopped_owner(self) -> Iterator[HeldStoppedOwnerEvidence]:
-        """Stop and close the owner before exposing positive copy evidence."""
+    def hold_stopped_owner(self, *, release_on_error: bool = True) -> Iterator[HeldStoppedOwnerEvidence]:
+        """Stop and close the owner before exposing positive copy evidence.
+
+        Copy is read-only. Explicit in-place maintenance can retain the
+        stopped/failed gate after an unconfirmed operation instead of
+        releasing the registered writer owner.
+        """
+        if type(release_on_error) is not bool:
+            raise ValueError("explicit stopped-owner release policy required")
         with self._lock:
             if self._state != "OPEN":
                 raise RuntimeError("stopped site copy lifecycle is not open")
@@ -158,6 +165,7 @@ class StoppedSiteCopyLifecycle:
             # enter while the owner drains and the native guard is acquired.
             self._state = "STOPPING"
         yielded = False
+        completed = False
         try:
             if self._stop() is not True:
                 raise RuntimeError("stopped site copy owner stop is unconfirmed")
@@ -174,13 +182,14 @@ class StoppedSiteCopyLifecycle:
             yield HeldStoppedOwnerEvidence(
                 self._source.site_id, self._source.source_volume_id, self._source.source_file_id,
             )
+            completed = True
         except BaseException:
-            if not yielded:
+            if not yielded or not release_on_error:
                 with self._lock:
                     self._state = "FAILED"
             raise
         finally:
-            if yielded:
+            if yielded and (completed or release_on_error):
                 try:
                     if self._release() is not True:
                         raise RuntimeError("stopped site copy owner release is unconfirmed")

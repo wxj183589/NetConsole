@@ -1,0 +1,311 @@
+"""Stopped index-only maintenance with actual SQLite and verified synthetic backup."""
+
+from contextlib import ExitStack, closing, contextmanager
+from dataclasses import replace
+from hashlib import sha256
+import json
+import shutil
+import sqlite3
+from types import SimpleNamespace
+
+import pytest
+
+from netconsole.application.rail_transit import v2_history_index_upgrade as maintenance
+from netconsole.application.rail_transit import v2_integer_persistent_collector_lease as collector
+from netconsole.repositories import v2_integer_site_copy_read as copy_read
+from netconsole.repositories import v2_integer_site_copy_source as copy_source
+from netconsole.repositories import v2_persistent_history_index_upgrade as repository
+from netconsole.repositories.v2_integer_foundation import _build_integer_site
+from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment, _ReadOnlySite
+from netconsole.repositories.v2_persistent_history_index import read_history_index
+from netconsole.storage.v2_persistent_bootstrap import HeldPrivateWindowsDirectory
+from test_v2_persistent_history_index import _seed, _selection
+
+_KINDS = ("HEARTBEAT", "QUICK_PING")
+
+
+def _canonical(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+def _fingerprints(root, *, exclude_history=False):
+    return {
+        path.relative_to(root).as_posix(): sha256(path.read_bytes()).hexdigest()
+        for path in root.rglob("*") if path.is_file() and (not exclude_history or path.name != "history.sqlite3")
+    }
+
+
+class NativeFixture:
+    """Actual bytes/identities with portable emulated native handles (not NTFS proof)."""
+    volume = "000000000000000b"
+
+    def __init__(self):
+        self.ids = {}
+        self.opened = []
+
+    def file_id(self, path):
+        return self.ids.setdefault(path, (len(self.ids) + 100).to_bytes(16, "little")).hex()
+
+    def open_checked(self, path, held, *, directory, read_control, snapshot_reader=False,
+                     raw_writer=False, pinned_index=False):
+        assert read_control and path.exists() and not path.is_symlink()
+        assert directory is path.is_dir()
+        assert snapshot_reader == (not directory and not raw_writer and not pinned_index)
+        self.opened.append((path, raw_writer, pinned_index))
+        return path, SimpleNamespace(volume=int(self.volume, 16), file_id=bytes.fromhex(self.file_id(path)))
+
+    @staticmethod
+    def snapshot_length(path, limit):
+        size = path.stat().st_size
+        if size > limit:
+            raise ValueError("synthetic size exceeds approved bound")
+        return size
+
+    @staticmethod
+    def snapshot_chunks(path, length):
+        with path.open("rb") as file:
+            while length:
+                chunk = file.read(min(length, 65536))
+                assert chunk
+                length -= len(chunk)
+                yield chunk
+
+    @staticmethod
+    def read_snapshot(path, length):
+        return path.read_bytes()[:length]
+
+    @staticmethod
+    def rewind(_path):
+        pass
+
+
+class Owner:
+    def __init__(self):
+        self.events = []
+        self.stopped = False
+
+    @contextmanager
+    def writer(self, _kind):
+        if self.stopped:
+            raise RuntimeError("owner is stopped")
+        yield
+
+    def stop(self):
+        self.events.append("stop")
+        self.stopped = True
+        return True
+
+    def drain(self):
+        self.events.append("drain")
+        return True
+
+    def close(self):
+        self.events.append("close")
+        return True
+
+    def release(self):
+        self.events.append("release")
+        self.stopped = False
+        return True
+
+
+@pytest.fixture
+def trial(monkeypatch, tmp_path):
+    data_root = tmp_path / "native-data"
+    site = data_root / "12"
+    site.mkdir(parents=True)
+    _build_integer_site(site, 12, include_formal_quick_ping=True, include_formal_heartbeat=True,
+                        include_formal_syslog=True)
+    history = site / "history.sqlite3"
+    _seed(history)
+    with closing(sqlite3.connect(history)) as db, db:
+        db.execute("DROP INDEX heartbeat_history_range")
+        db.execute("DROP INDEX quick_ping_history_range")
+        db.execute("INSERT INTO device_events(device_id,session_id,observed_at_ns,event_kind) VALUES(1,99,123,'earlier')")
+        db.execute("INSERT INTO device_events(device_id,session_id,observed_at_ns,event_kind) VALUES(1,99,124,'retired')")
+        db.execute("DELETE FROM device_events WHERE event_id=2")
+    (site / "raw" / "capture.raw").write_bytes(b"preserved original evidence")
+    guard = site / ".netconsole-v2-collector.guard"
+    guard.touch()
+    native = NativeFixture()
+    root_id = native.file_id(data_root)
+    site_id = native.file_id(site)
+    marker = _canonical({
+        "kind": "netconsole-v2-persistent", "schema": 1, "profile": "integer-v2", "state": "READY",
+        "root_volume_id": native.volume, "root_file_id": root_id, "site_id": 12,
+        "site_schema": 3, "static_snapshot_sha256": "a"*64,
+    })
+    (data_root / ".netconsole-v2-persistent").write_bytes(marker)
+    enrollment = TrustedV2CatalogEnrollment(data_root, 12, sha256(marker).hexdigest(), native.volume, root_id, "a"*64)
+    reservation = collector.ApprovedV2CollectorReservation(enrollment, native.file_id(guard))
+    source = copy_source.TrustedStoppedSiteCopySource(site, 12, native.volume, site_id,
+        reservation.guard_file_id, approved_data_root_file_id=root_id)
+    backup = tmp_path / "verified-backup"
+    shutil.copytree(site, backup, ignore=shutil.ignore_patterns(".netconsole-v2-collector.guard"))
+    # Synthetic independent stopped-source manifest, not a runtime-issued grant.
+    rows = []
+    for path in sorted(backup.rglob("*")):
+        value = {"path": path.relative_to(backup).as_posix()}
+        if path.is_file():
+            data = path.read_bytes()
+            value.update(bytes=len(data), sha256=sha256(data).hexdigest())
+        rows.append(value)
+    manifest = _canonical({"kind": "netconsole-v2-stopped-site-copy", "schema": 1, "site_id": 12,
+                           "site_schema": 3, "source_volume_id": native.volume, "source_file_id": site_id,
+                           "entries": rows})
+    copied = copy_read.TrustedStoppedSiteCopyEnrollment(backup, 12, native.volume, native.file_id(backup),
+                                                        sha256(manifest).hexdigest())
+    approval = maintenance.TrustedHistoryIndexMaintenanceApproval(
+        reservation, source, copied, native.file_id(site / "static.sqlite3"), native.file_id(history), _KINDS,
+    )
+    owner = Owner()
+
+    @contextmanager
+    def pin(path):
+        assert path in {data_root, backup}
+        with ExitStack() as held:
+            yield HeldPrivateWindowsDirectory(path, native, SimpleNamespace(check=lambda *_a, **_k: None),
+                                               held, native.volume, native.file_id(path))
+
+    monkeypatch.setattr(collector, "pin_persistent_windows_root", pin)
+    monkeypatch.setattr(copy_source, "pin_persistent_windows_root", pin)
+    monkeypatch.setattr(copy_read, "pin_persistent_windows_root", pin)
+    return SimpleNamespace(approval=approval, manifest=manifest, owner=owner, site=site, history=history,
+                           backup=backup, native=native)
+
+
+def _apply(trial):
+    return maintenance.upgrade_approved_history_indexes(trial.approval, trial.manifest, trial.owner)
+
+
+def _indexes(path):
+    with closing(sqlite3.connect(path)) as db:
+        return {r[0] for r in db.execute("SELECT name FROM sqlite_schema WHERE name IN "
+                                       "('heartbeat_history_range','quick_ping_history_range')")}
+
+
+def test_stopped_verified_backup_create_only_both_indexes_and_repeat(trial):
+    before = _fingerprints(trial.site, exclude_history=True)
+    backup_before = _fingerprints(trial.backup)
+    assert _indexes(trial.history) == set()
+    result = _apply(trial)
+    assert result.created == ("heartbeat_history_range", "quick_ping_history_range")
+    assert result.schema_version_after - result.schema_version_before == 2
+    assert result.logical.row_counts and dict(result.logical.row_counts)["device_events"] == 1
+    assert _indexes(trial.history) == set(result.created)
+    assert trial.owner.events == ["stop", "drain", "close", "release"]
+    assert _fingerprints(trial.site, exclude_history=True) == before
+    assert _fingerprints(trial.backup) == backup_before
+    from threading import Event
+    site = _ReadOnlySite(trial.site, 12, Event())
+    for kind in _KINDS:
+        rows, more = read_history_index(site, _selection(kind))
+        assert len(rows) == 4 and not more
+    with closing(sqlite3.connect(trial.history)) as db:
+        assert db.execute("SELECT seq FROM sqlite_sequence WHERE name='device_events'").fetchone() == (2,)
+        assert db.execute("SELECT version FROM site_meta").fetchone() == (3,)
+    physical_after = trial.history.read_bytes()
+    repeated = _apply(trial)
+    assert repeated.created == () and repeated.logical == result.logical
+    assert repeated.schema_version_before == repeated.schema_version_after
+    assert trial.history.read_bytes() == physical_after
+    assert trial.owner.events == ["stop", "drain", "close", "release"] * 2
+    assert _fingerprints(trial.site, exclude_history=True) == before
+
+
+def test_stale_backup_blocks_index_without_releasing_stopped_owner(trial):
+    with closing(sqlite3.connect(trial.history)) as db, db:
+        db.execute("UPDATE heartbeat_facts SET rtt_ms=5 WHERE run_id=10 AND sequence=1")
+    before = _fingerprints(trial.site)
+    with pytest.raises(ValueError, match="differ from independently verified backup"):
+        _apply(trial)
+    assert trial.owner.events == ["stop", "drain", "close"] and trial.owner.stopped
+    assert _indexes(trial.history) == set() and _fingerprints(trial.site) == before
+
+
+def test_wrong_index_never_replaced(trial):
+    with closing(sqlite3.connect(trial.history)) as db, db:
+        db.execute("CREATE INDEX heartbeat_history_range ON heartbeat_facts(sequence)")
+    before = trial.history.read_bytes()
+    with pytest.raises(ValueError, match="never replace"):
+        _apply(trial)
+    assert trial.owner.stopped and "release" not in trial.owner.events
+    assert trial.history.read_bytes() == before
+
+
+def test_damaged_backup_refused_before_stopping_source(trial):
+    (trial.backup / "raw" / "capture.raw").write_bytes(b"bad")
+    before = _fingerprints(trial.site)
+    with pytest.raises(ValueError, match="copied site file"):
+        _apply(trial)
+    assert not trial.owner.events and _fingerprints(trial.site) == before
+
+
+def test_second_ddl_failure_rolls_back_both_and_keeps_owner_stopped(trial, monkeypatch):
+    before = _fingerprints(trial.site)
+    connect = sqlite3.connect
+
+    class Fault(sqlite3.Connection):
+        def execute(self, sql, *args, **kwargs):
+            if sql.startswith("CREATE INDEX quick_ping_history_range"):
+                raise sqlite3.OperationalError("synthetic second DDL failure")
+            return super().execute(sql, *args, **kwargs)
+
+    def injected(path, *args, **kwargs):
+        if str(path).endswith("history.sqlite3?mode=rw"):
+            kwargs["factory"] = Fault
+        return connect(path, *args, **kwargs)
+
+    monkeypatch.setattr(repository.sqlite3, "connect", injected)
+    with pytest.raises(sqlite3.OperationalError, match="second DDL failure"):
+        _apply(trial)
+    assert _indexes(trial.history) == set()
+    assert _fingerprints(trial.site) == before
+    assert trial.owner.stopped and "release" not in trial.owner.events
+
+
+def test_postcommit_verification_failure_does_not_restore_or_resume(trial, monkeypatch):
+    before = _fingerprints(trial.site, exclude_history=True)
+    backup = _fingerprints(trial.backup)
+    original = _ReadOnlySite._open
+
+    def fail_cold(self, store):
+        if self.directory == trial.site and store == "history":
+            raise RuntimeError("synthetic postcommit read failure")
+        return original(self, store)
+
+    monkeypatch.setattr(_ReadOnlySite, "_open", fail_cold)
+    with pytest.raises(RuntimeError, match="postcommit"):
+        _apply(trial)
+    assert _indexes(trial.history) == {"quick_ping_history_range", "heartbeat_history_range"}
+    assert _fingerprints(trial.site, exclude_history=True) == before
+    assert _fingerprints(trial.backup) == backup
+    assert trial.owner.stopped and "release" not in trial.owner.events
+
+
+def test_backup_overlap_or_noncanonical_kind_is_refused(trial):
+    with pytest.raises(ValueError):
+        replace(trial.approval, backup=replace(trial.approval.backup, directory=trial.site))
+    with pytest.raises(ValueError):
+        replace(trial.approval, kinds=("QUICK_PING", "HEARTBEAT"))
+
+
+def test_logical_match_but_different_history_physical_bytes_requires_fresh_backup(trial):
+    with closing(sqlite3.connect(trial.history)) as db, db:
+        cookie = db.execute("PRAGMA schema_version").fetchone()[0]
+        db.execute(f"PRAGMA schema_version={cookie + 1}")
+    before = trial.history.read_bytes()
+    assert before != (trial.backup / "history.sqlite3").read_bytes()
+    with pytest.raises(ValueError, match="History bytes differ"):
+        _apply(trial)
+    assert trial.owner.stopped and "release" not in trial.owner.events
+    assert _indexes(trial.history) == set() and trial.history.read_bytes() == before
+
+
+def test_unindexable_timestamp_rejected_by_maintenance_snapshot(trial):
+    with closing(sqlite3.connect(trial.history)) as db, db:
+        db.execute("UPDATE heartbeat_facts SET received_at='2026-12-22T08:05:00.000+08:00:30' WHERE run_id=10 AND sequence=1")
+    from threading import Event
+    with pytest.raises(ValueError, match="exact supported"):
+        repository.read_history_logical_snapshot(_ReadOnlySite(trial.site, 12, Event()), _KINDS)
+    assert _indexes(trial.history) == set()
