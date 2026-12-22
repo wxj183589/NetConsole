@@ -53,7 +53,8 @@ function sha256AsarFile(asarPath, relativePath) {
   if (!entry || typeof entry.size !== 'number' || entry.offset === undefined) {
     throw new Error(`V2 prepared dir app.asar is missing ${relativePath}`)
   }
-  const start = 16 + headerSize + Number(entry.offset)
+  // Electron ASAR stores the data area after the 8-byte pickle-size prefix.
+  const start = 8 + archive.readUInt32LE(4) + Number(entry.offset)
   return createHash('sha256').update(archive.subarray(start, start + entry.size)).digest('hex')
 }
 
