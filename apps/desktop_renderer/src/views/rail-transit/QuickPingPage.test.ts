@@ -106,6 +106,10 @@ describe('QuickPingPage', () => {
       nativeScope.siteId, nativeScope.launchId, '101', '202', expect.objectContaining({ limit: 3 }),
     )
     expect(vm.nativeFacts).toHaveLength(2)
+    expect(wrapper.get('[data-testid="native-quick-ping-facts"]').text()).toContain('第 1 次')
+    expect(wrapper.get('[data-testid="native-quick-ping-facts"]').text()).toContain('成功')
+    expect(wrapper.get('[data-testid="native-quick-ping-facts"]').text()).toContain('未收到回复')
+    expect(wrapper.get('[data-testid="native-quick-ping-facts"]').text()).toContain('2026-12-22T05:00:01Z')
     vm.nativeHistoryRange = [new Date('2026-12-22T05:00:00Z'), new Date('2026-12-22T05:30:00Z')]
     await flushPromises()
     expect(nativeApi.history).toHaveBeenLastCalledWith(

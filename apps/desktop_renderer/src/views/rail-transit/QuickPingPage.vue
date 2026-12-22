@@ -115,6 +115,10 @@ function nativeStatusLabel(status: IntegerQuickPingStatus): string {
   return '未开始'
 }
 
+function nativeOutcomeLabel(outcome: IntegerQuickPingFact['outcome']): string {
+  return outcome === 'REPLY' ? '成功' : '未收到回复'
+}
+
 async function loadNativeDevice(deviceId: string): Promise<void> {
   const scope = nativeScope.value
   if (!scope || !exactNativeScope(scope) || !deviceId) return
@@ -704,6 +708,14 @@ onBeforeUnmount(() => {
       <div class="metrics"><span>有效样本 <b>{{ nativeFacts.length }}</b></span><span>成功 <b>{{ nativeFacts.filter((fact) => fact.outcome === 'REPLY').length }}</b></span><span>丢包 <b>{{ nativeFacts.filter((fact) => fact.outcome === 'NO_REPLY').length }}</b></span><span>最新 RTT <b>{{ nativeFacts.at(-1)?.rtt_ms ?? '—' }} ms</b></span></div>
       <div class="toolbar"><el-date-picker v-model="nativeHistoryRange" type="datetimerange" start-placeholder="历史开始时间" end-placeholder="历史结束时间" /><span class="muted">按所选时间读取检测结果</span></div>
       <QuickPingChart :rows="nativeChartRows" :interval-ms="nativeConfiguration?.interval_ms || 0" :active="active" />
+      <table v-if="nativeFacts.length" data-testid="native-quick-ping-facts">
+        <thead><tr><th>探测次数</th><th>接收时间</th><th>结果</th><th>RTT (ms)</th></tr></thead>
+        <tbody><tr v-for="fact in nativeFacts" :key="String(fact.probe_sequence)">
+          <td>第 {{ Number(fact.probe_sequence) + 1 }} 次</td><td>{{ fact.received_at }}</td>
+          <td>{{ nativeOutcomeLabel(fact.outcome) }}</td><td>{{ fact.rtt_ms ?? '—' }}</td>
+        </tr></tbody>
+      </table>
+      <p v-else class="empty">当前时间范围没有已保存探测事实。</p>
     </div>
     <p v-else class="empty">开始后显示检测曲线；当前局点不可用时不会启动检测。</p>
   </section>
