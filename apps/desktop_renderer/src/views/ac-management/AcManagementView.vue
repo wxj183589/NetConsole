@@ -228,7 +228,10 @@ function nativeAddressText(value: string | null): string {
   return value == null ? '未登记' : value
 }
 function nativeOrganizationLabel(row: InventoryDevice): string {
-  return row.org_id === null ? '未归属组织' : nativeOrgChoices.value.find(org => org.value === nativeId(row.org_id))?.label || '组织资料未加载'
+  const orgId = row.org_id
+  if (orgId === null) return '未归属组织'
+  const exact = nativeId(orgId)
+  return nativeOrgChoices.value.find(org => org.value === exact)?.label || '组织资料未加载'
 }
 function nativeSpreadsheetText(value: string): string {
   const text = value.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029]/g, ' ')

@@ -596,7 +596,7 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
   const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
   const ac = { device_id: '9007199254740994', name: 'TEST AC', kind: 'ac', org_id: null, retired: false, primary_address: '192.0.2.1', backup_address: null }
   const ap = { device_id: '9007199254740995', name: 'TEST AP', kind: 'fit_ap', org_id: 3, retired: false, primary_address: '192.0.2.2', backup_address: '192.0.2.3' }
-  const nextAp = { ...ap, device_id: '9007199254740996', name: '=TEST AP next', retired: true, primary_address: null, backup_address: '192.0.2.5' }
+  const nextAp = { ...ap, device_id: '9007199254740996', name: '=TEST AP next', org_id: null, retired: true, primary_address: null, backup_address: '192.0.2.5' }
   const empty = { items: [], next_cursor: null, has_more: false }
   const wired = { site_id: scope.siteId, launch_id: scope.launchId }
   mocks.nativeBinding = scope
@@ -667,7 +667,7 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     expect(wrapper.text()).toContain('TEST AP next')
     await findButton('复制本页 FIT-AP 资源').trigger('click')
     await flushPromises()
-    expect(mocks.nativeClipboard).toHaveBeenCalledWith(expect.stringContaining("TEST AC\t'=TEST AP next\t未登记\t192.0.2.5"))
+    expect(mocks.nativeClipboard).toHaveBeenCalledWith(expect.stringContaining("TEST AC\t'=TEST AP next\t未登记\t192.0.2.5\t未归属组织"))
     expect(wrapper.text()).not.toContain('当前 AP 光衰')
     const orgSelect = wrapper.find('select[data-native-select="全部组织（非 AC 配置分组）"]')
     await orgSelect.setValue('4')
