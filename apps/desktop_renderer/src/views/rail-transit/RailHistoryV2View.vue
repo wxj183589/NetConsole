@@ -817,12 +817,12 @@ function formatTime(value: string): string {
       <el-tab-pane v-for="item in tabs" :key="item.key" :name="item.key" :label="item.label" :disabled="item.key !== 'ground'" lazy>
         <template v-if="item.key === 'ground'">
           <V2QueryToolbar label="历史查询工具栏">
-            <strong class="module-context">WMESH 主链路切换</strong>
+            <strong class="module-context">WMESH 链路事件</strong>
             <el-button v-for="quick in quickRanges.filter(row => row.key !== '7d' && row.key !== '30d')" :key="quick.key" size="small" @click="setNativeRange(quick.key)">{{ quick.label }}</el-button>
             <el-date-picker :model-value="nativeWindow" type="datetimerange" :editable="false" range-separator="至" start-placeholder="接收时间起点" end-placeholder="接收时间终点" size="small" @update:model-value="setNativeWindow" />
           </V2QueryToolbar>
           <GroundArchiveWmeshSwitches native-mode :native-scope="nativeScope" :site-id="nativeScope?.siteId || ''" mr-id="" :start-time="nativeTime(0)" :end-time="nativeTime(1)" />
-          <p class="muted">当前只读原生 WMESH 切换证据；车载 MR、MESH 原始指标及跨源轨迹尚未接入此工作区，未显示推断值。</p>
+          <p class="muted">当前只读原生 WMESH 链路事件证据；车载 MR、MESH 原始指标及跨源轨迹尚未接入此工作区，未显示推断值。</p>
         </template>
       </el-tab-pane>
     </el-tabs>

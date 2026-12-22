@@ -1,10 +1,11 @@
 import type { IntegerWireId } from '../../api/v2IntegerCatalog'
 import type { IntegerSyslogHistoryFact, IntegerSyslogHistoryPage, IntegerSyslogHistoryScope, IntegerSyslogHistoryScopeDiscovery } from '../../api/v2IntegerSyslog'
 
+export type NativeWmeshEventType = 'MESH_ACTIVELINK_SWITCH' | 'MESH_LINKUP' | 'MESH_LINKDOWN'
 export interface NativeWmeshBinding { siteId: string; launchId: string }
 export interface NativeWmeshSelection {
   deviceId: string; addressId: string; address: string; role: 'PRIMARY' | 'BACKUP'
-  startTime: string; endTime: string
+  startTime: string; endTime: string; eventType?: NativeWmeshEventType
 }
 
 export function isWireId(value: unknown): value is IntegerWireId {
@@ -39,6 +40,8 @@ export function selectNativeWmeshHistory(binding: NativeWmeshBinding, expected: 
       || !isWireId(selection.deviceId) || !isWireId(selection.addressId)) {
     throw new Error('Syslog 历史来源、范围或分页证据不一致，未显示结果。')
   }
+  const eventType = selection.eventType ?? 'MESH_ACTIVELINK_SWITCH'
+  if (!['MESH_ACTIVELINK_SWITCH', 'MESH_LINKUP', 'MESH_LINKDOWN'].includes(eventType)) throw new Error('不支持的 WMESH 事件类型。')
   const from = BigInt(Date.parse(selection.startTime)) * 1_000_000n
   const until = BigInt(Date.parse(selection.endTime)) * 1_000_000n
   let previous = 0n
@@ -54,7 +57,7 @@ export function selectNativeWmeshHistory(binding: NativeWmeshBinding, expected: 
     if (received >= from && received < until && row.mapping_state === 'MAPPED'
         && isWireId(row.device_id) && String(row.device_id) === selection.deviceId
         && isWireId(row.address_id) && String(row.address_id) === selection.addressId && row.source_ip === selection.address
-        && row.radio_event?.family === 'WMESH' && row.radio_event.event_type === 'MESH_ACTIVELINK_SWITCH') selected.push(row)
+        && row.radio_event?.family === 'WMESH' && row.radio_event.event_type === eventType) selected.push(row)
   }
   return selected
 }

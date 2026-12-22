@@ -41,3 +41,12 @@ describe('native bounded WMESH history', () => {
     expect(() => selectNativeWmeshHistory(binding, scope, selection, page([{ ...row, received_ns: 'bad' }]))).toThrow()
   })
 })
+
+it('keeps link establishment, link disconnection and active-link switch distinct from the same approved segment', () => {
+  const up = { ...row, sequence: 2, radio_event: { ...row.radio_event!, event_type: 'MESH_LINKUP' } }
+  const down = { ...row, sequence: 3, radio_event: { ...row.radio_event!, event_type: 'MESH_LINKDOWN' } }
+  const evidence = page([row, up, down])
+  expect(selectNativeWmeshHistory(binding, scope, { ...selection, eventType: 'MESH_ACTIVELINK_SWITCH' }, evidence)).toEqual([row])
+  expect(selectNativeWmeshHistory(binding, scope, { ...selection, eventType: 'MESH_LINKUP' }, evidence)).toEqual([up])
+  expect(selectNativeWmeshHistory(binding, scope, { ...selection, eventType: 'MESH_LINKDOWN' }, evidence)).toEqual([down])
+})
