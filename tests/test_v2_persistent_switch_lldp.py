@@ -299,3 +299,99 @@ def test_native_switch_capture_respects_admission_and_drains_received_raw(native
         assert not calls and raw.read_bytes() == b""
     with closing(site._open("dynamic")) as db:
         assert db.execute("SELECT count(*) FROM switch_lldp_current").fetchone() == (0,)
+
+
+def test_catalog_switch_lldp_reports_current_static_associations_separate_from_raw(native_switch):
+    from threading import Event
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
+    from netconsole.backend.v2_persistent_switch_lldp import install_persistent_switch_lldp_route
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+
+    site, prepare, raw = native_switch
+    device = site.register_device("Peer", kind="switch")
+    primary = site.register_management_address(device, "PRIMARY", "192.0.2.20")
+    backup = site.register_management_address(device, "BACKUP", "192.0.2.22")
+    duplicate = site.register_device("Different peer", kind="switch")
+    site.register_management_address(duplicate, "PRIMARY", "192.0.2.23")
+    site.register_management_address(device, "PRIMARY", "192.0.2.23")
+    retired = site.register_device("Retired peer", kind="switch")
+    site.register_management_address(retired, "PRIMARY", "192.0.2.24")
+    site.retire_device(retired)
+    # Same device, two address roles with an identical IP must also be
+    # ambiguous at the address-identity level, even without another device.
+    site.register_management_address(device, "PRIMARY", "192.0.2.25")
+    site.register_management_address(device, "BACKUP", "192.0.2.25")
+    # Identical reported name is not identity evidence.
+    payload = _HEADER + b"".join(
+        _ROW.replace(b"GE1/0/1", f"GE1/0/{n}".encode()).replace(b"192.0.2.20", f"192.0.2.{ip}".encode())
+        for n, ip in enumerate((20, 22, 23, 24, 25), 1)
+    ) + _END
+    approved = prepare(100, payload)
+    assert switch.publish_native_switch_lldp(approved) == 5
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    token, launch = "a"*32, "c"*32
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token=token)
+    install_persistent_switch_lldp_route(app, view, launch)
+    args = dict(site_id=str(site.site_id), requested_launch_id=launch,
+                device_id=str(approved.request.device_id), address_id=str(approved.request.address_id), limit=2)
+    before = {path: path.read_bytes() for path in site.directory.rglob("*") if path.is_file()}
+    with TestClient(app) as client:
+        def fetch(**extra):
+            return client.get("/api/v2/integer/catalog/switch-lldp", params=args | extra,
+                              headers={DESKTOP_SESSION_HEADER: token})
+        page = fetch().json()
+        assert page["association_basis"] == "CURRENT_STATIC_MANAGEMENT_ADDRESS"
+        assert [r["neighbor_ip"] for r in page["items"]] == ["192.0.2.20", "192.0.2.22"]
+        assert all("neighbor_device_id" not in item for item in page["items"])
+        assert page["neighbor_associations"] == [
+            dict(state="MAPPED", device_id=device, address_id=primary, role="PRIMARY"),
+            dict(state="MAPPED", device_id=device, address_id=backup, role="BACKUP"),
+        ]
+        second = fetch(cursor=page["next_cursor"]).json()
+        assert [r["neighbor_ip"] for r in second["items"]] == ["192.0.2.23", "192.0.2.24"]
+        assert second["neighbor_associations"] == [
+            dict(state="AMBIGUOUS", device_id=None, address_id=None, role=None),
+            dict(state="UNMAPPED", device_id=None, address_id=None, role=None),
+        ]
+        third = fetch(cursor=second["next_cursor"]).json()
+        assert [r["neighbor_ip"] for r in third["items"]] == ["192.0.2.25"]
+        assert third["neighbor_associations"] == [
+            dict(state="AMBIGUOUS", device_id=None, address_id=None, role=None),
+        ]
+        assert third["next_cursor"] is None
+    assert raw.read_bytes() == payload
+    assert before == {path: path.read_bytes() for path in site.directory.rglob("*") if path.is_file()}
+
+
+def test_switch_lldp_missing_and_invalid_ip_do_not_infer_identity(native_switch):
+    from threading import Event
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.repositories.v2_persistent_switch_lldp import read_switch_lldp_current
+    import json
+    site, prepare, _ = native_switch
+    approved = prepare(100)
+    assert switch.publish_native_switch_lldp(approved) == 1
+    rows = [
+        {"local_interface": "GE1/0/1", "neighbor_ip": None, "neighbor_sysname": "Peer"},
+        {"local_interface": "GE1/0/2", "neighbor_ip": "bad-hostname", "neighbor_sysname": "Peer"},
+    ]
+    # Inject a malformed historical row to exercise downstream fail-closed
+    # behavior.  No fabricated valid associations from name or missing IP.
+    with closing(site._open("dynamic", writable=True)) as db, db:
+        db.execute("UPDATE switch_lldp_current SET neighbors_json=?", (json.dumps(rows),))
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    query = dict(device_id=approved.request.device_id, address_id=approved.request.address_id, limit=10, cursor=None)
+    page = read_switch_lldp_current(view, **query)
+    assert page["items"] == rows
+    assert page["neighbor_associations"] == [
+        dict(state="MISSING_IP", device_id=None, address_id=None, role=None),
+        dict(state="INVALID_IP", device_id=None, address_id=None, role=None),
+    ]
+    rows[0].pop("local_interface")
+    with closing(site._open("dynamic", writable=True)) as db, db:
+        db.execute("UPDATE switch_lldp_current SET neighbors_json=?", (json.dumps(rows),))
+    with pytest.raises(ValueError, match="unexpected stored switch LLDP attributes"):
+        read_switch_lldp_current(view, **query)
