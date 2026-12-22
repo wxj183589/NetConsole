@@ -101,7 +101,14 @@ approved site, root, device, management-address ID/role/IP, admission, source,
 generation, Raw slot count and expiry (Unix UTC). Preparation shows the freshly
 validated held scope and requires the operator to type `PREPARE`. It preflights
 the DATA inputs before the prompt; admission then performs its own existing
-exact checks. Preparation does not run Quick Ping.
+exact checks. Preparation does not run Quick Ping. Read-only CLI status `INTENT_INSPECTED_DATA_NOT_VERIFIED`
+is not sufficient for preparation; `READY_FOR_EXPLICIT_PREPARE` means the
+independently approved intent and native DATA checks passed at that instant.
+Preparation still rechecks the current intent and requires explicit confirmation.
+An expired intent, invalid/mismatched scope, unconfirmed/occupied grant slot,
+or unconfirmed/mismatched DATA blocks preparation. A missing intent is reported
+as absent or unavailable only after the protected selection and receipt have
+been validated; failures do not print paths, record contents or exception detail.
 
 Close any open V2 product session first so its read-only leases do not block
 the native preparation transaction. An independent owner must have already installed

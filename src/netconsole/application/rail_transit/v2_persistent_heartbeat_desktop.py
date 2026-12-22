@@ -1,0 +1,229 @@
+"""Bounded native Heartbeat Host adapter for the existing Desktop runtime.
+
+This is one finite observation window, not the final rolling/unattended owner.
+Stopping at the authorized capacity or time bound does not certify unseen
+subprocess output or authorize a subsequent capture.
+"""
+
+from collections.abc import Callable
+from contextlib import ExitStack
+from dataclasses import dataclass
+from threading import Lock, Timer
+
+from netconsole.application.rail_transit.v2_integer_heartbeat_desktop import (
+    HeartbeatDurableRawFacts, TrustedIntegerHeartbeatDesktopApproval,
+)
+from netconsole.application.rail_transit import v2_persistent_heartbeat as native
+from netconsole.application.rail_transit.v2_persistent_quick_ping_native import _pin_tools
+from netconsole.core.ping.fping_v5_runner import FpingProcessExitUnconfirmed, run_fping_v5_json
+from netconsole.core.runtime_environment import runtime_mode
+from netconsole.core.runtime_mode import RuntimeMode
+from netconsole.core.shutdown_manager import shutdown_manager
+from netconsole.repositories.v2_persistent_heartbeat_facts import (
+    read_native_heartbeat_fact, require_current_heartbeat_target,
+)
+
+_MAX_SLOTS = 32
+_MAX_WINDOW_MS = 60_000
+_FACT_FIELDS = (
+    "run_id", "sequence", "site_id", "source_id", "generation_id", "device_id", "address_id",
+    "role", "target", "received_at", "probe_sequence", "outcome", "rtt_ms", "timeout_ms", "receipt_sha256",
+)
+
+
+@dataclass(frozen=True, slots=True)
+class TrustedHeartbeatNativeRun:
+    """Independent Host decision for one explicit, preallocated capture window.
+
+    Retainer must independently durably retain each exact seal, not merely
+    return a writer's self-issued read grant. No renderer inputs or default.
+    """
+
+    slots: tuple[native.TrustedHeartbeatNativeSlot, ...]
+    period_ms: int
+    timeout_ms: int
+    window_ms: int
+    retain_seal: Callable[[native.TrustedHeartbeatNativeSlot, native.HeartbeatNativeSeal], bool]
+
+    def __post_init__(self):
+        if (
+            type(self.slots) is not tuple or not 1 <= len(self.slots) <= _MAX_SLOTS
+            or any(type(slot) is not native.TrustedHeartbeatNativeSlot for slot in self.slots)
+            or tuple(slot.sequence for slot in self.slots) != tuple(range(1, len(self.slots) + 1))
+            or any(type(n) is not int or not 1 <= n <= _MAX_WINDOW_MS
+                   for n in (self.period_ms, self.timeout_ms, self.window_ms))
+            or not callable(self.retain_seal)
+        ):
+            raise ValueError("Heartbeat requires an exact bounded ordered native run allocation and seal retainer")
+        first = self.slots[0]
+        keys = ("reservation", "run_id", "source_id", "generation_id", "device_id",
+                "address_id", "role", "target", "static_file_id", "history_file_id", "raw_layer_id", "directory_id")
+        if any(getattr(slot, key) != getattr(first, key) for slot in self.slots for key in keys):
+            raise ValueError("Heartbeat run slots do not share one approved native scope")
+        ids = (
+            first.reservation.guard_file_id, first.reservation.enrollment.approved_root_file_id,
+            first.static_file_id, first.history_file_id, first.raw_layer_id, first.directory_id,
+            *(value for slot in self.slots for value in (slot.raw_file_id, slot.receipt_file_id)),
+        )
+        if len(set(ids)) != len(ids):
+            raise ValueError("Heartbeat run native file identities alias")
+
+
+class NativeHeartbeatDurable(HeartbeatDurableRawFacts):
+    """Hold one exact native collector lease through all accepted Raw records."""
+
+    def __init__(self, approval: TrustedHeartbeatNativeRun):
+        if type(approval) is not TrustedHeartbeatNativeRun:
+            raise ValueError("independent native Heartbeat run approval required")
+        self.approval = approval
+        self._owned: ExitStack | None = None
+        self._scope = None
+        self._used = False
+        self._cursor = 0
+        self._rows = []
+        self._lock = Lock()
+
+    @property
+    def capacity_exhausted(self):
+        with self._lock:
+            return self._cursor == len(self.approval.slots)
+
+    def admit(self, site_id: int, run_id: int, target: str) -> None:
+        if runtime_mode() is not RuntimeMode.DESKTOP:
+            raise PermissionError("native Heartbeat run requires Desktop")
+        first = self.approval.slots[0]
+        if (site_id, run_id, target) != (first.reservation.enrollment.site_id, first.run_id, first.target):
+            raise PermissionError("Heartbeat approval does not match the Desktop owner scope")
+        with self._lock:
+            if self._used:
+                raise RuntimeError("native Heartbeat run is one-use")
+            self._used = True
+            with ExitStack() as opening:
+                site, root, folder, history, _ = opening.enter_context(native._held(first, writer=True))
+                require_current_heartbeat_target(site, first)
+                for slot in self.approval.slots:
+                    native._publish_approved_empty_pair(
+                        root, folder, sequence=slot.sequence, raw_file_id=slot.raw_file_id,
+                        receipt_file_id=slot.receipt_file_id, payload=None, receipt=None,
+                        payload_limit=native.FPING_OUTPUT_LIMIT, receipt_limit=native._RECEIPT_LIMIT,
+                    )
+                    # A prior Fact for an allegedly fresh Raw slot is not reusable.
+                    read_native_heartbeat_fact(site, slot.scope()[:2], None)
+                self._scope = (site, root, folder, history)
+                self._owned = opening.pop_all()
+
+    def persist_raw_fact(self, payload: bytes, received_at: str, timeout_ms: int) -> None:
+        with self._lock:
+            if self._owned is None or self._scope is None or self._cursor >= len(self.approval.slots):
+                raise RuntimeError("Heartbeat native Raw allocation unavailable or exhausted")
+            if type(timeout_ms) is not int or timeout_ms != self.approval.timeout_ms:
+                raise PermissionError("Heartbeat capture timeout differs from approved run")
+            slot = self.approval.slots[self._cursor]
+            # Consume the slot even when write, seal retention or Facts verification fails.
+            self._cursor += 1
+            try:
+                _, rows = native._persist_held_heartbeat_slot(
+                    *self._scope, slot, payload, received_at, timeout_ms, retain=self.approval.retain_seal,
+                )
+            except BaseException:
+                self._cursor = len(self.approval.slots)
+                raise
+            self._rows.extend(rows)
+
+    def read_facts(self):
+        # Current-run observations already verified synchronously with Raw and
+        # History. Reopening prior slots still needs the independent read type.
+        with self._lock:
+            return tuple(dict(zip(_FACT_FIELDS, row, strict=True)) for row in self._rows)
+
+    def close_after_confirmed_exit(self):
+        with self._lock:
+            if self._owned is not None:
+                self._owned.close()
+                self._owned = None
+                self._scope = None
+
+
+class _PinnedHeartbeatChild:
+    """Hold tool pins before Popen until native runner outcome and exit are known."""
+
+    def __init__(self, tools):
+        self.tools = tools
+        self.child = None
+        self.finished = False
+        self.no_spawn = False
+        self.unconfirmed_cleanup = False
+
+    def poll(self):
+        if not self.finished or self.unconfirmed_cleanup:
+            return None
+        if self.no_spawn:
+            self.tools.close()
+            return 0
+        if self.child is None:
+            # Unknown Popen/observer boundary; never infer that nobody started.
+            return None
+        status = self.child.poll()
+        if type(status) is int:
+            shutdown_manager.unregister_process(self.child)
+            self.tools.close()
+            return status
+        return None
+
+
+def _bounded_runner(approval, stop, observe, persist):
+    durable = approval.durable
+    if type(durable) is not NativeHeartbeatDurable:
+        raise PermissionError("native Heartbeat requires the bounded durable run adapter")
+    tools = ExitStack()
+    try:
+        executable = _pin_tools(tools)
+    except BaseException:
+        tools.close()  # prelaunch rejection, no process attempted
+        raise
+    holder = _PinnedHeartbeatChild(tools)
+    observe(holder)
+    timer = Timer(durable.approval.window_ms / 1000, stop.set)
+    timer.daemon = True
+
+    def on_output(payload, stamp, timeout):
+        persist(payload, stamp, timeout)
+        if durable.capacity_exhausted:
+            stop.set()
+
+    try:
+        try:
+            timer.start()
+        except BaseException:
+            holder.no_spawn = True
+            raise
+        for _ in run_fping_v5_json(
+            target=approval.target, period_ms=approval.period_ms, timeout_ms=approval.timeout_ms,
+            fping_path=executable, count_json=None, stop_event=stop, parse_output=False,
+            process_observer=lambda child: setattr(holder, "child", child), persist_timed_output=on_output,
+        ):
+            pass
+        if holder.child is None:
+            holder.no_spawn = True  # normal early cancellation before the runner's Popen
+    except FpingProcessExitUnconfirmed:
+        holder.unconfirmed_cleanup = True
+        raise
+    finally:
+        timer.cancel()
+        if timer.ident is not None:
+            timer.join()
+        holder.finished = True
+
+
+def make_native_heartbeat_desktop(approval: TrustedHeartbeatNativeRun):
+    """Return exact Desktop approval+runner for an explicitly started Host owner."""
+    if runtime_mode() is not RuntimeMode.DESKTOP or type(approval) is not TrustedHeartbeatNativeRun:
+        raise PermissionError("independent native Desktop Heartbeat approval required")
+    first = approval.slots[0]
+    return (
+        TrustedIntegerHeartbeatDesktopApproval(
+            first.reservation.enrollment.site_id, first.run_id, first.target,
+            approval.period_ms, approval.timeout_ms, NativeHeartbeatDurable(approval),
+        ),
+        _bounded_runner,
+    )

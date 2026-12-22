@@ -21,7 +21,6 @@ def native_optics(enrolled_fit_ap, monkeypatch):  # noqa: F811 - pytest resolves
     raw = scope / "1.raw"
     receipt = scope / "1.receipt"
     dynamic = site.directory / "dynamic.sqlite3"
-    capture = fit_ap.FitApOpticalCapture(target.request, 12, 1)
     payload = (
         b"GigabitEthernet1/0/2 transceiver diagnostic information:\r\n"
         b"Current diagnostic parameters:\r\n"
@@ -62,13 +61,17 @@ def native_optics(enrolled_fit_ap, monkeypatch):  # noqa: F811 - pytest resolves
     monkeypatch.setattr(optical, "_reserve_persistent_v2_collector", fit_ap._reserve_persistent_v2_collector)
     monkeypatch.setattr(optical, "runtime_mode", lambda: RuntimeMode.DESKTOP)
 
-    def prepare(stamp, data=payload):
+    def prepare(stamp, data=payload, *, sequence=1):
+        capture = fit_ap.FitApOpticalCapture(target.request, 12, sequence)
+        output, index = scope / f"{sequence}.raw", scope / f"{sequence}.receipt"
+        if sequence != 1:
+            identities[output], identities[index] = b"x"*16, b"y"*16
         body = optical._fit_ap_optical_receipt(capture, target.approved_address, data, stamp)
-        raw.write_bytes(data)
-        receipt.write_bytes(body)
+        output.write_bytes(data)
+        index.write_bytes(body)
         return optical.ApprovedFitApOpticalProjection(
             target, capture, identities[dynamic].hex(), identities[scope].hex(),
-            identities[raw].hex(), identities[receipt].hex(), sha256(body).hexdigest(),
+            identities[output].hex(), identities[index].hex(), sha256(body).hexdigest(),
         )
 
     return site, prepare, raw
@@ -226,3 +229,39 @@ def test_optical_reader_requires_both_latest_source_bindings(native_optics, miss
     assert read_fit_ap_optical_current(view, **query) == ([], None)
     assert static_path.read_bytes() == static_before
     assert dynamic_path.read_bytes() == dynamic_before
+
+
+@pytest.mark.parametrize("suffix", [
+    b"% Unrecognized command found at '^' position.\r\n",
+    b"  % Incomplete command found at '^' position.\r\n",
+    b"Error: Failed to read diagnostics.\r\n",
+    b"No transceiver module is present.\r\n",
+])
+def test_native_optical_rejected_reply_preserves_raw_and_previous_observation(native_optics, suffix):
+    from threading import Event
+
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.repositories.v2_persistent_fit_ap_optical import read_fit_ap_optical_current
+
+    site, prepare, raw = native_optics
+    good = prepare(100)
+    assert optical.publish_native_fit_ap_optical(good) == 1
+    # A partial positive table plus a CLI rejection is not a verified
+    # observation. Explicitly non-positive diagnostics are not zero power.
+    payload = suffix if suffix.startswith(b"No transceiver") else raw.read_bytes() + suffix
+    rejected = prepare(101, payload, sequence=2)
+    dynamic = site.directory / "dynamic.sqlite3"
+    before = dynamic.read_bytes()
+    files = list(raw.parent.iterdir())
+    raw_before = {p: p.read_bytes() for p in files}
+    with pytest.raises(ValueError, match="command rejection|no positive evidence"):
+        optical.publish_native_fit_ap_optical(rejected)
+    assert dynamic.read_bytes() == before
+    assert {p: p.read_bytes() for p in files} == raw_before
+    request = good.target.request
+    rows, cursor = read_fit_ap_optical_current(
+        _ReadOnlySite(site.directory, site.site_id, Event()), fit_ap_id=request.fit_ap_id,
+        address_id=request.address_id, after="", limit=10,
+    )
+    assert cursor is None and len(rows) == 1
+    assert rows[0][4:] == (100, -7.55, -6.09)

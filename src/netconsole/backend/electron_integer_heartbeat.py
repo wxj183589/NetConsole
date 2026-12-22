@@ -17,6 +17,9 @@ from netconsole.application.rail_transit.v2_integer_heartbeat_desktop import (
     IntegerHeartbeatDesktopRuntime,
     TrustedIntegerHeartbeatDesktopApproval,
 )
+from netconsole.application.rail_transit.v2_persistent_heartbeat_desktop import (
+    TrustedHeartbeatNativeRun, make_native_heartbeat_desktop,
+)
 from netconsole.application.rail_transit.v2_integer_managed_owner import (
     IntegerManagedCapacityFull, IntegerManagedOwner, IntegerManagedOwnerStopping, IntegerManagedProfile,
     IntegerManagedStartUsed,
@@ -40,6 +43,11 @@ class IntegerHeartbeatDesktopApplication:
 
     def __init__(self, approval: TrustedIntegerHeartbeatDesktopApproval, **kwargs) -> None:
         self._runtime = IntegerHeartbeatDesktopRuntime(approval, **kwargs)
+
+    @classmethod
+    def from_native_run(cls, approval: TrustedHeartbeatNativeRun, *, process_budget=None):
+        desktop, runner = make_native_heartbeat_desktop(approval)
+        return cls(desktop, runner=runner, process_budget=process_budget)
 
     @property
     def state(self) -> str:

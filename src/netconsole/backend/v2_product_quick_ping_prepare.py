@@ -43,28 +43,44 @@ _INTENT_FIELDS = (_FIELDS - {"task_id", "session_id", "raw_directory_id", "slots
 }
 
 
+class _ExpiredPreparationIntent(PermissionError):
+    pass
+
+
+class _PreparationDataMismatch(PermissionError):
+    pass
+
+
 def _require_current_intent(intent: dict) -> None:
     issued, expiry = intent["issued_at_unix"], intent["expires_at_unix"]
-    if (
-        type(issued) is not int or type(expiry) is not int
-        or not 0 < expiry - issued <= 3600 or not issued <= time() < expiry
-    ):
-        raise PermissionError("product Quick Ping preparation intent expired or is not current")
+    now = time()
+    if type(issued) is not int or type(expiry) is not int or not 0 < expiry - issued <= 3600:
+        raise PermissionError("product Quick Ping preparation intent has an invalid validity window")
+    if now >= expiry:
+        raise _ExpiredPreparationIntent("product Quick Ping preparation intent expired")
+    if now < issued:
+        raise PermissionError("product Quick Ping preparation intent is not current")
 
 
 @contextmanager
-def _hold_preparation(operator: Path, *, write_grant: bool):
+def _hold_preparation(
+    operator: Path, *, write_grant: bool, observe: Callable[[str], None] | None = None,
+):
+    stage = observe or (lambda _: None)
     selection = read_fixed_catalog_selection(operator)
     if selection.additive:
         raise PermissionError("product Quick Ping preparation requires the fixed primary site")
     receipt = read_approved_catalog_receipt(
         selection.location, expected_site_id=selection.site_id, expected_site_schema=_SCHEMA_VERSION,
     )
+    stage("intent")
     with _hold_product_grant(
         selection, receipt, filename=_INTENT,
         kind="netconsole-v2-product-quick-ping-preparation", fields=_INTENT_FIELDS,
     ) as (intent, control), ExitStack() as writer:
+        stage("intent-time")
         _require_current_intent(intent)
+        stage("intent-fields")
         native_ids = (*_FILE_FIELDS[:-1], "raw_layer_id", "grant_file_id")
         if (
             not all(_hex(intent[key], 32) for key in native_ids)
@@ -84,6 +100,7 @@ def _hold_preparation(operator: Path, *, write_grant: bool):
             TrustedQuickPingApproval(reservation, intent["tasks_file_id"], request),
             intent["static_file_id"], intent["history_file_id"], intent["approved_address"],
         )
+        stage("grant")
         destination = selection.location.directory / _GRANT
         handle, identity = control.api.open_checked(
             destination, writer, directory=False, read_control=True,
@@ -112,9 +129,7 @@ def _describe_preparation(approval: TrustedQuickPingPreparationApproval, intent:
 
 def inspect_fixed_product_quick_ping(operator: Path) -> str:
     """Inspect exact protected approval and unused destination, never opening a writer."""
-    with _hold_preparation(operator, write_grant=False) as (intent, _, _, _, approval):
-        _require_current_intent(intent)
-        return _describe_preparation(approval, intent)
+    return _read_preparation(operator, verify_data=False)
 
 
 def _verify_preparation_data(approval: TrustedQuickPingPreparationApproval, raw_layer_id: str) -> None:
@@ -127,18 +142,63 @@ def _verify_preparation_data(approval: TrustedQuickPingPreparationApproval, raw_
         _require_history_schema(site)
         current = _current_target_address(site, scope.approved_request)
         if current is None or str(ip_address(current)) != approval.approved_address:
-            raise PermissionError("approved Quick Ping management target no longer matches Static")
+            raise _PreparationDataMismatch("approved Quick Ping management target no longer matches Static")
         _, actual_raw = _pin_raw_object(root, site.directory / "raw", held, directory=True)
         if actual_raw != raw_layer_id:
-            raise PermissionError("approved Quick Ping Raw layer identity changed")
+            raise _PreparationDataMismatch("approved Quick Ping Raw layer identity changed")
 
 
 def verify_fixed_product_quick_ping(operator: Path) -> str:
     """Prove the exact intent matches actual native DATA without changing it."""
-    with _hold_preparation(operator, write_grant=False) as (intent, _, _, _, approval):
-        _verify_preparation_data(approval, intent["raw_layer_id"])
+    return _read_preparation(operator, verify_data=True)
+
+
+def _read_preparation(
+    operator: Path, *, verify_data: bool, observe: Callable[[str], None] | None = None,
+) -> str:
+    stage = observe or (lambda _: None)
+    with _hold_preparation(operator, write_grant=False, observe=observe) as (intent, _, _, _, approval):
+        if verify_data:
+            stage("data")
+            _verify_preparation_data(approval, intent["raw_layer_id"])
+        stage("intent-time")
         _require_current_intent(intent)
-        return _describe_preparation(approval, intent)
+        scope = _describe_preparation(approval, intent)
+        stage("close")
+        return scope
+
+
+def _read_only_preparation_status(operator: Path, *, verify_data: bool) -> tuple[str, str | None]:
+    """Report the proved phase, never an untrusted path, value or exception detail."""
+    phase = "selection"
+
+    def observe(value: str) -> None:
+        nonlocal phase
+        phase = value
+
+    try:
+        scope = _read_preparation(operator, verify_data=verify_data, observe=observe)
+    except _ExpiredPreparationIntent:
+        return "INTENT_EXPIRED", None
+    except _PreparationDataMismatch:
+        return "DATA_MISMATCHED", None
+    except (OSError, ValueError, RuntimeError, TypeError, DatabaseError) as failure:
+        # A missing protective profile can race the receipt read; absence is
+        # reported as unavailable too, never as proof about any other path.
+        if phase == "intent" and isinstance(failure, FileNotFoundError):
+            return "INTENT_ABSENT_OR_UNAVAILABLE", None
+        if phase in ("intent", "intent-fields") and isinstance(failure, (ValueError, TypeError)):
+            return "INTENT_INVALID_OR_MISMATCHED", None
+        return {
+            "selection": "SELECTION_UNCONFIRMED",
+            "intent": "INTENT_UNCONFIRMED",
+            "intent-time": "INTENT_INVALID_OR_NOT_CURRENT",
+            "intent-fields": "INTENT_UNCONFIRMED",
+            "grant": "GRANT_UNCONFIRMED_OR_OCCUPIED",
+            "data": "DATA_UNCONFIRMED",
+            "close": "READBACK_UNCONFIRMED",
+        }[phase], None
+    return ("READY_FOR_EXPLICIT_PREPARE" if verify_data else "INTENT_INSPECTED_DATA_NOT_VERIFIED"), scope
 
 
 def prepare_fixed_product_quick_ping(
@@ -253,13 +313,19 @@ def main() -> int:
 
     try:
         operator = _windows_operator_directory()
-        if sys.argv[1:] == ["--inspect-intent"]:
-            print(inspect_fixed_product_quick_ping(operator))
-            print("Protected preparation intent inspected; no data changed and no collection started.")
-            return 0
-        if sys.argv[1:] == ["--verify-intent"]:
-            print(verify_fixed_product_quick_ping(operator))
-            print("Protected intent matches current Static and native data pins; no data changed or collection started.")
+        if sys.argv[1:] in (["--inspect-intent"], ["--verify-intent"]):
+            verify_data = sys.argv[1:] == ["--verify-intent"]
+            status, scope = _read_only_preparation_status(operator, verify_data=verify_data)
+            if scope is None:
+                print(f"NETCONSOLE_V2_QUICK_PING_{status}", file=sys.stderr)
+                return 1
+            print(scope)
+            print(f"NETCONSOLE_V2_QUICK_PING_{status}")
+            if verify_data:
+                print("Recheck with --confirm-prepare and explicitly type PREPARE; verification is not authorization.")
+            else:
+                print("Use --verify-intent after closing the product; inspection alone does not preflight DATA.")
+            print("No data changed and no collection started.")
             return 0
         result = prepare_fixed_product_quick_ping(operator, confirm=confirm, review=print)
     except (OSError, ValueError, RuntimeError, TypeError, EOFError, DatabaseError):

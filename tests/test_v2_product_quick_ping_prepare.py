@@ -322,6 +322,83 @@ def test_local_cli_displays_exact_protected_scope_and_requires_prepare(scenario,
 
 
 
+
+@pytest.mark.parametrize("case,expected", [
+    ("valid", "READY_FOR_EXPLICIT_PREPARE"),
+    ("absent", "INTENT_ABSENT_OR_UNAVAILABLE"),
+    ("expired", "INTENT_EXPIRED"),
+    ("future", "INTENT_INVALID_OR_NOT_CURRENT"),
+    ("mismatched", "INTENT_INVALID_OR_MISMATCHED"),
+    ("grant-occupied", "GRANT_UNCONFIRMED_OR_OCCUPIED"),
+    ("grant-replaced", "GRANT_UNCONFIRMED_OR_OCCUPIED"),
+    ("data-unconfirmed", "DATA_UNCONFIRMED"),
+    ("data-mismatched", "DATA_MISMATCHED"),
+    ("selection-unconfirmed", "SELECTION_UNCONFIRMED"),
+])
+def test_verify_cli_reports_proved_status_without_writer_or_error_detail(
+    scenario, monkeypatch, capsys, case, expected,
+):
+    f = scenario
+    monkeypatch.setattr(host, "sys", SimpleNamespace(
+        platform="win32", argv=["prepare", "--verify-intent"],
+        stdin=SimpleNamespace(isatty=lambda: True), stderr=sys.stderr,
+    ))
+    monkeypatch.setattr(host, "_windows_operator_directory", lambda: f.operator)
+    monkeypatch.setattr("builtins.input", lambda *_: pytest.fail("read-only status prompted for authorization"))
+    if case == "absent":
+        f.fake.missing = True
+    elif case == "expired":
+        f.intent["expires_at_unix"] = _CLOCK
+    elif case == "future":
+        f.intent["issued_at_unix"] = _CLOCK + 1
+    elif case == "mismatched":
+        f.intent["site_id"] = "1"
+    elif case == "grant-occupied":
+        f.fake.grant = b"untrusted-private-content"
+    elif case == "grant-replaced":
+        f.fake.grant_id = "0" * 32
+    elif case == "data-unconfirmed":
+        f.fake.preflight_failure = True
+    elif case == "data-mismatched":
+        def mismatch(*_):
+            raise host._PreparationDataMismatch("untrusted-private-content")
+        monkeypatch.setattr(host, "_verify_preparation_data", mismatch)
+    elif case == "selection-unconfirmed":
+        def no_selection(*_):
+            raise FileNotFoundError("untrusted-private-content")
+        monkeypatch.setattr(host, "read_fixed_catalog_selection", no_selection)
+    before = f.fake.grant
+    assert host.main() == (0 if case == "valid" else 1)
+    captured = capsys.readouterr()
+    marker = f"NETCONSOLE_V2_QUICK_PING_{expected}"
+    if case == "valid":
+        assert marker in captured.out and "verification is not authorization" in captured.out
+        assert "address 14 (PRIMARY 192.0.2.1)" in captured.out
+    else:
+        assert captured.err.strip() == marker
+        assert captured.out == ""
+    assert f.fake.grant == before and not f.fake.calls and not f.fake.open_writers
+    assert not any(f.fake.grants_opened)
+    assert f.fake.open_intents == 0
+
+
+def test_status_rechecks_expiry_after_data_preflight(scenario, monkeypatch):
+    f = scenario
+    def expire(*_):
+        f.fake.clock = f.intent["expires_at_unix"]
+    monkeypatch.setattr(host, "_verify_preparation_data", expire)
+    assert host._read_only_preparation_status(f.operator, verify_data=True) == ("INTENT_EXPIRED", None)
+    assert f.fake.calls == [] and f.fake.grants_opened == [False]
+
+
+def test_inspection_status_never_implies_ready_for_prepare(scenario):
+    f = scenario
+    status, scope = host._read_only_preparation_status(f.operator, verify_data=False)
+    assert status == "INTENT_INSPECTED_DATA_NOT_VERIFIED"
+    assert "address 14 (PRIMARY 192.0.2.1)" in scope
+    assert f.fake.preflight == [] and f.fake.calls == [] and f.fake.grants_opened == [False]
+
+
 def test_rewind_failure_retains_published_evidence_without_abandon_or_retry(scenario):
     f = scenario
     f.fake.rewind_fails = True

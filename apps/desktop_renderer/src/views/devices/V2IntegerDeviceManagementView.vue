@@ -72,11 +72,16 @@ const quickPingWitness = ref<'PERSISTED' | 'UNCONFIRMED' | 'NOT_REQUESTED'>()
 const quickPingFacts = ref<IntegerQuickPingFact[]>([])
 const quickPingStarted = ref(false)
 type PriorQuickPingHistoryState = 'idle' | 'loading' | 'loaded' | 'unauthorized' | 'failed'
-interface PriorQuickPingHistoryScope { priorLaunchId: string; taskId: string; sessionId: string }
+interface PriorQuickPingHistoryScope {
+  priorLaunchId: string; taskId: string; sessionId: string
+  receivedFrom?: string; receivedBefore?: string
+}
 const priorHistoryPageSize = 1
 const priorHistoryPriorLaunchId = ref('')
 const priorHistoryTaskId = ref('')
 const priorHistorySessionId = ref('')
+const priorHistoryReceivedFrom = ref('')
+const priorHistoryReceivedBefore = ref('')
 const priorHistoryState = ref<PriorQuickPingHistoryState>('idle')
 const priorHistoryError = ref('')
 const priorHistoryFacts = ref<IntegerQuickPingFact[]>([])
@@ -285,6 +290,8 @@ function resetPriorQuickPingHistory(): void {
   priorHistoryPriorLaunchId.value = ''
   priorHistoryTaskId.value = ''
   priorHistorySessionId.value = ''
+  priorHistoryReceivedFrom.value = ''
+  priorHistoryReceivedBefore.value = ''
   priorHistoryState.value = 'idle'
   priorHistoryError.value = ''
   priorHistoryFacts.value = []
@@ -306,7 +313,15 @@ function readPriorQuickPingHistoryScope(): PriorQuickPingHistoryScope | undefine
     priorHistoryError.value = '请输入 Host 已提供的正整数 task ID 和 session ID'
     return undefined
   }
-  return { priorLaunchId, taskId, sessionId }
+  const receivedFrom = priorHistoryReceivedFrom.value.trim()
+  const receivedBefore = priorHistoryReceivedBefore.value.trim()
+  if (Boolean(receivedFrom) !== Boolean(receivedBefore)) {
+    priorHistoryError.value = '接收时间起止必须成对填写，或全部留空'
+    return undefined
+  }
+  // Preserve explicit offsets and full precision. The Host alone validates
+  // absolute time order and filters the fully verified approved run.
+  return { priorLaunchId, taskId, sessionId, ...(receivedFrom && receivedBefore ? { receivedFrom, receivedBefore } : {}) }
 }
 
 async function queryPriorQuickPingHistory(afterProbeSequence?: number, requestedScope?: PriorQuickPingHistoryScope): Promise<void> {
@@ -334,6 +349,9 @@ async function queryPriorQuickPingHistory(afterProbeSequence?: number, requested
         priorLaunchId: scope.priorLaunchId,
         afterProbeSequence,
         limit: priorHistoryPageSize,
+        ...(scope.receivedFrom && scope.receivedBefore ? {
+          receivedFrom: scope.receivedFrom, receivedBefore: scope.receivedBefore,
+        } : {}),
         signal: request.signal,
       },
     )
@@ -530,11 +548,17 @@ onBeforeUnmount(() => {
         <label>Prior Launch ID <input v-model="priorHistoryPriorLaunchId" aria-label="prior launch ID" type="text" inputmode="text" maxlength="32" /></label>
         <label>Task ID <input v-model="priorHistoryTaskId" aria-label="prior task ID" type="text" inputmode="numeric" maxlength="19" /></label>
         <label>Session ID <input v-model="priorHistorySessionId" aria-label="prior session ID" type="text" inputmode="numeric" maxlength="19" /></label>
+        <label>接收起点（含，可选）<input v-model="priorHistoryReceivedFrom" aria-label="prior history received from" type="text" maxlength="32" placeholder="2026-12-21T00:00:00Z" /></label>
+        <label>接收终点（不含，可选）<input v-model="priorHistoryReceivedBefore" aria-label="prior history received before" type="text" maxlength="32" placeholder="2026-12-21T08:00:01+08:00" /></label>
         <button type="submit" :disabled="!priorHistoryCanQuery">查询持久历史</button>
         <button v-if="priorHistoryHasMore" type="button" :disabled="!priorHistoryCanNext" @click="loadNextPriorQuickPingHistory">下一页</button>
       </form>
+      <p class="quick-ping-identifiers">接收时间可全部留空，或成对填写带 Z / ±HH:MM 偏移的 RFC3339 时间。以实际绝对时间筛选。</p>
       <p v-if="priorHistoryScope" class="quick-ping-identifiers">
         Prior Launch {{ priorHistoryScope.priorLaunchId }} · Task {{ priorHistoryScope.taskId }} · Session {{ priorHistoryScope.sessionId }}
+      </p>
+      <p v-if="priorHistoryScope?.receivedFrom" class="quick-ping-identifiers" data-testid="integer-quick-ping-prior-history-range">
+        本次查询接收时间：[{{ priorHistoryScope.receivedFrom }}, {{ priorHistoryScope.receivedBefore }})
       </p>
       <p v-if="priorHistoryError" data-testid="integer-quick-ping-prior-history-error" role="alert">{{ priorHistoryError }}</p>
       <table v-if="priorHistoryFacts.length" data-testid="integer-quick-ping-prior-history-table">
@@ -547,7 +571,7 @@ onBeforeUnmount(() => {
           </tr>
         </tbody>
       </table>
-      <p v-else-if="priorHistoryState === 'loaded'">没有已批准的持久历史样本</p>
+      <p v-else-if="priorHistoryState === 'loaded'">{{ priorHistoryScope?.receivedFrom ? '已批准的持久历史中没有符合时间范围的样本' : '没有已批准的持久历史样本' }}</p>
     </section>
     <details v-if="persistentReadOnly" class="catalog-organizations">
       <summary>组织结构（只读）</summary>

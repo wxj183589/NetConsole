@@ -81,4 +81,25 @@ describe('V2 integer catalog API', () => {
       expect.objectContaining({ signal: expect.any(AbortSignal) }),
     )
   })
+
+  it('preserves the optional offset-aware receive bounds with exact prior run IDs and cursor', async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({ facts: [] }), {
+      status: 200, headers: { 'Content-Type': 'application/json' },
+    }))
+    vi.stubGlobal('fetch', fetchMock)
+    const receivedFrom = '2026-12-21T00:01:00.123456+08:00'
+    const receivedBefore = '2026-12-20T16:01:00.123457Z'
+    await getIntegerQuickPingHistory('41', 'b'.repeat(32), '9007199254740993', '9007199254740994', {
+      priorLaunchId: 'a'.repeat(32), afterProbeSequence: 0, limit: 1, receivedFrom, receivedBefore,
+    })
+    const calls = fetchMock.mock.calls as unknown as Array<[RequestInfo | URL, RequestInit?]>
+    const url = String(calls[0]![0])
+    expect(url).toContain('%2B08%3A00')
+    expect(Object.fromEntries(new URL(url, 'http://localhost').searchParams)).toEqual({
+      site_id: '41', launch_id: 'b'.repeat(32), task_id: '9007199254740993',
+      session_id: '9007199254740994', prior_launch_id: 'a'.repeat(32),
+      after_probe_sequence: '0', limit: '1', received_from: receivedFrom, received_before: receivedBefore,
+    })
+    expect(calls[0]?.[1]).not.toHaveProperty('method')
+  })
 })
