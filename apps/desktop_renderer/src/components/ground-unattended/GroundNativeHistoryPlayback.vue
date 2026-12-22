@@ -1,0 +1,214 @@
+<script setup lang="ts">
+import { computed, onActivated, onBeforeUnmount, onDeactivated, onMounted, ref, watch } from 'vue'
+import { Refresh } from '@element-plus/icons-vue'
+import NcDataTable from '../table/NcDataTable.vue'
+import type { NcTableColumn } from '../table/NcTableColumn'
+import { formatBusinessDateTime } from '../../utils/dateTime'
+import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
+import { activeSiteContext, siteContextState } from '../../stores/siteContext'
+import { getIntegerCatalogDevice, getIntegerRuntimeReady, listIntegerCatalogDevices, getIntegerQuickPingHistory,
+  integerQuickPingIdText, quickPingHistoryTarget, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerQuickPingFact, type IntegerWireId } from '../../api/v2IntegerCatalog'
+import { getIntegerHistoryIndex, historyItemCursor, type HistoryCursor, type HistoryIndexItem, type HistoryIndexPage, type HistoryKind, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
+
+type Scope = { siteId: string; launchId: string }
+const scope = ref<Scope>()
+const devices = ref<IntegerCatalogDevice[]>([])
+const deviceNext = ref<IntegerWireId | null>(null)
+const deviceId = ref('')
+const addresses = ref<IntegerCatalogDeviceDetail['addresses']['items']>([])
+const addressId = ref('')
+const kind = ref<HistoryKind>('QUICK_PING')
+const range = ref<Date[]>([])
+const page = ref<HistoryIndexPage>()
+const queryScope = ref<HistorySelection>()
+const cursors = ref<(HistoryCursor | undefined)[]>([undefined])
+const pageNumber = ref(0)
+const loading = ref(false)
+const catalogLoading = ref(false)
+const error = ref('')
+const factLoading = ref(false)
+const factError = ref('')
+const facts = ref<IntegerQuickPingFact[]>([])
+const historicalAddress = ref<string | null>(null)
+let catalogRequest: AbortController | undefined
+let historyRequest: AbortController | undefined
+let factRequest: AbortController | undefined
+let removeListener: (() => void) | undefined
+let visible = false
+const selectedAddress = computed(() => addresses.value.find(item => String(item.address_id) === addressId.value))
+const selectedDevice = computed(() => devices.value.find(item => String(item.device_id) === deviceId.value))
+const siteName = computed(() => activeSiteContext.value?.displayName || '当前局点')
+const addressLabel = (role: string) => role === 'PRIMARY' ? '主管理地址' : '备用管理地址'
+const format = (value: string) => formatBusinessDateTime(value)
+const selection = computed<HistorySelection | undefined>(() => {
+  const current = scope.value, address = selectedAddress.value, [start, end] = range.value || []
+  if (!current || !deviceId.value || !address || (address.role !== 'PRIMARY' && address.role !== 'BACKUP')
+    || !(start instanceof Date) || !(end instanceof Date) || !Number.isFinite(start.getTime()) || !Number.isFinite(end.getTime())
+    || end <= start || end.getTime() - start.getTime() > 31 * 86_400_000) return undefined
+  return { ...current, kind: kind.value, deviceId: deviceId.value, addressId: addressId.value, role: address.role,
+    from: start.toISOString(), before: end.toISOString() }
+})
+function trustedScope() {
+  const runtime = getRuntimeConfig(), site = activeSiteContext.value
+  const current = runtime.integerPersistentReadOnly
+  return runtime.hostType === 'electron' && current && siteContextState.value === 'ready'
+    && site?.siteId === current.siteId && site.revision === current.launchId ? current : undefined
+}
+function current(expected: Scope, controller: AbortController) {
+  const binding = trustedScope()
+  return visible && !controller.signal.aborted && !!binding && binding.siteId === expected.siteId && binding.launchId === expected.launchId
+}
+function clearFacts() {
+  factRequest?.abort(); factRequest = undefined; facts.value = []; historicalAddress.value = null
+  factError.value = ''; factLoading.value = false
+}
+function clearHistory() {
+  historyRequest?.abort(); historyRequest = undefined; page.value = undefined; queryScope.value = undefined
+  cursors.value = [undefined]; pageNumber.value = 0; loading.value = false; error.value = ''; clearFacts()
+}
+function reset() {
+  catalogRequest?.abort(); catalogRequest = undefined; scope.value = undefined; devices.value = []; deviceNext.value = null
+  deviceId.value = ''; addressId.value = ''; addresses.value = []; catalogLoading.value = false; clearHistory()
+}
+function scopeMatches(value: { site_id: IntegerWireId; launch_id: string }, expected: Scope) {
+  return integerQuickPingIdText(value.site_id) === expected.siteId && value.launch_id === expected.launchId
+}
+async function loadDevices(expected: Scope, after?: IntegerWireId) {
+  catalogRequest?.abort(); const controller = catalogRequest = new AbortController()
+  catalogLoading.value = true; error.value = ''
+  try {
+    const result = await listIntegerCatalogDevices(expected.siteId, { afterId: after, limit: 100, signal: controller.signal })
+    if (catalogRequest !== controller || !current(expected, controller)) return
+    if (!scopeMatches(result, expected) || !Array.isArray(result.items) || result.items.length > 100
+      || result.items.some(item => !integerQuickPingIdText(item.device_id) || typeof item.name !== 'string')
+      || result.has_more && (!integerQuickPingIdText(result.next_cursor) || result.next_cursor === after)
+      || !result.has_more && result.next_cursor !== null) throw new Error('目录范围无效')
+    devices.value = result.items; deviceNext.value = result.next_cursor
+  } catch { if (catalogRequest === controller && current(expected, controller)) error.value = '设备目录读取失败。' }
+  finally { if (catalogRequest === controller) catalogLoading.value = false }
+}
+async function refresh() {
+  reset()
+  const binding = trustedScope()
+  if (!visible || !binding) return
+  const controller = catalogRequest = new AbortController()
+  catalogLoading.value = true
+  try {
+    const ready = await getIntegerRuntimeReady(controller.signal)
+    if (catalogRequest !== controller || !current(binding, controller)) return
+    if (!scopeMatches(ready, binding) || ready.model !== 'netconsole-v2-integer' || ready.status !== 'ready' || ready.schema_version !== 1 || ready.profile !== 'persistent-readonly') throw new Error('局点不匹配')
+    scope.value = binding; await loadDevices(binding)
+  } catch { if (catalogRequest === controller && current(binding, controller)) error.value = '当前局点历史目录尚不可用。' }
+  finally { if (catalogRequest === controller) catalogLoading.value = false }
+}
+async function nextDevicePage() {
+  const binding = scope.value
+  if (!binding || deviceNext.value === null) return
+  deviceId.value = ''; await loadDevices(binding, deviceNext.value)
+}
+async function loadDevice(value: string) {
+  catalogRequest?.abort(); addresses.value = []; addressId.value = ''; clearHistory()
+  const binding = scope.value
+  if (!binding || !devices.value.some(item => String(item.device_id) === value)) return
+  const controller = catalogRequest = new AbortController(); catalogLoading.value = true
+  try {
+    const detail = await getIntegerCatalogDevice(binding.siteId, value, { signal: controller.signal })
+    if (catalogRequest !== controller || !current(binding, controller) || deviceId.value !== value) return
+    if (!scopeMatches(detail, binding) || integerQuickPingIdText(detail.device.device_id) !== value || !Array.isArray(detail.addresses.items)) throw new Error('设备范围不匹配')
+    addresses.value = detail.addresses.items.filter(item => integerQuickPingIdText(item.address_id) !== null && (item.role === 'PRIMARY' || item.role === 'BACKUP') && typeof item.address === 'string' && item.address.length > 0)
+  } catch { if (catalogRequest === controller && current(binding, controller)) error.value = '设备管理地址读取失败。' }
+  finally { if (catalogRequest === controller) catalogLoading.value = false }
+}
+async function readPage(index: number, after?: HistoryCursor) {
+  const requested = queryScope.value
+  if (!requested) return
+  historyRequest?.abort(); clearFacts(); page.value = undefined; error.value = ''; loading.value = true
+  const controller = historyRequest = new AbortController()
+  try {
+    const result = await getIntegerHistoryIndex(requested, { after, signal: controller.signal })
+    if (historyRequest !== controller || !current(requested, controller)) return
+    page.value = result; pageNumber.value = index
+    cursors.value[index] = after
+    cursors.value.splice(index + 1)
+  } catch { if (historyRequest === controller && current(requested, controller)) error.value = '当前历史范围未获批准或暂不可读。未改用旧历史。' }
+  finally { if (historyRequest === controller) loading.value = false }
+}
+function query() {
+  const selected = selection.value
+  clearHistory()
+  if (!selected) return
+  queryScope.value = selected; void readPage(0)
+}
+async function readFacts(row: HistoryIndexItem) {
+  const requested = queryScope.value
+  if (!requested || requested.kind !== 'QUICK_PING' || !row.capture_launch_id || row.session_id === null || row.task_id === null) return
+  clearFacts(); factLoading.value = true
+  const controller = factRequest = new AbortController()
+  const prior = row.capture_launch_id === requested.launchId ? undefined : row.capture_launch_id
+  try {
+    const result = await getIntegerQuickPingHistory(requested.siteId, requested.launchId, String(row.task_id), String(row.session_id),
+      { priorLaunchId: prior, receivedFrom: requested.from, receivedBefore: requested.before, limit: 3, signal: controller.signal })
+    if (factRequest !== controller || !current(requested, controller)) return
+    const target = quickPingHistoryTarget(result.target)
+    if (!scopeMatches(result, requested) || result.model !== 'netconsole-v2-integer' || result.schema_version !== 1
+      || integerQuickPingIdText(result.task_id) !== String(row.task_id) || integerQuickPingIdText(result.session_id) !== String(row.session_id)
+      || result.prior_launch_id !== prior || !target || target.deviceId !== requested.deviceId || target.addressId !== requested.addressId || target.role !== requested.role
+      || result.has_more !== false || result.next_cursor !== null || !Array.isArray(result.facts) || result.facts.length > 3
+      || new Set(result.facts.map(fact => fact.probe_sequence)).size !== result.facts.length
+      || result.facts.some(fact => !(fact.probe_sequence === 0 || fact.probe_sequence === 1 || fact.probe_sequence === 2)
+        || typeof fact.received_at !== 'string' || !/(?:Z|[+-]\d{2}:\d{2})$/.test(fact.received_at) || fact.received_at.endsWith('-00:00') || !Number.isFinite(Date.parse(fact.received_at)) || new Date(fact.received_at).toISOString() < requested.from || new Date(fact.received_at).toISOString() >= requested.before
+        || (fact.outcome === 'REPLY' ? typeof fact.rtt_ms !== 'number' || !Number.isFinite(fact.rtt_ms) || fact.rtt_ms < 0 : fact.outcome !== 'NO_REPLY' || fact.rtt_ms !== null))
+      || !result.facts.some(fact => fact.probe_sequence === row.sequence && new Date(fact.received_at).toISOString() === row.received_utc)) throw new Error('历史事实范围不匹配')
+    facts.value = result.facts; historicalAddress.value = target.approvedAddress
+  } catch { if (factRequest === controller && current(requested, controller)) factError.value = '历史采样事实需独立批准，当前不可读。' }
+  finally { if (factRequest === controller) factLoading.value = false }
+}
+function rowKey(row: HistoryIndexItem) { const cursor = historyItemCursor(row, queryScope.value?.kind ?? kind.value); return `${cursor.received_utc}:${cursor.collection_id}:${cursor.sequence}` }
+const columns: NcTableColumn<HistoryIndexItem>[] = [
+  { key: 'received_at', label: '接收时间', valueType: 'datetime', displayValue: row => format(row.received_at) },
+  { key: 'kind', label: '来源', displayValue: () => kind.value === 'QUICK_PING' ? '快速 Ping' : 'Heartbeat' },
+  { key: 'role', label: '地址角色', displayValue: row => addressLabel(row.role) },
+  { key: 'evidence', label: '证据', displayValue: () => '已提交事实索引' },
+  { key: 'actions', label: '操作', valueType: 'actions', cellKind: 'actions', actionLabels: ['查看采样'] },
+]
+watch(deviceId, value => void loadDevice(value), { flush: 'sync' })
+watch(selection, clearHistory, { flush: 'sync' })
+watch(() => [activeSiteContext.value?.siteId, activeSiteContext.value?.revision, siteContextState.value], () => { if (visible) void refresh() }, { flush: 'sync' })
+onMounted(() => { visible = true; removeListener = onPlatformRuntimeStatusChanged(status => { if (status.state === 'ready' && visible) void refresh(); else reset() }); void refresh() })
+onActivated(() => { if (!visible) { visible = true; void refresh() } })
+onDeactivated(() => { visible = false; reset() })
+onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
+</script>
+
+<template>
+  <section class="playback-workspace" aria-label="历史回放">
+    <header class="playback-heading"><h2>运行回放</h2><el-button :icon="Refresh" :loading="catalogLoading" @click="refresh">刷新</el-button></header>
+    <div class="playback-toolbar">
+      <span>{{ siteName }}</span>
+      <el-select v-model="kind" aria-label="采集来源"><el-option label="快速 Ping" value="QUICK_PING" /><el-option label="Heartbeat" value="HEARTBEAT" /></el-select>
+      <el-select v-model="deviceId" filterable :disabled="catalogLoading || !scope" placeholder="选择设备" aria-label="设备"><el-option v-for="device in devices" :key="String(device.device_id)" :value="String(device.device_id)" :label="device.name + (device.retired ? '（已退役）' : '')" /></el-select>
+      <el-button v-if="deviceNext !== null" :disabled="catalogLoading" @click="nextDevicePage">更多设备</el-button>
+      <el-select v-model="addressId" :disabled="!addresses.length || catalogLoading" placeholder="选择管理地址" aria-label="管理地址"><el-option v-for="address in addresses" :key="String(address.address_id)" :value="String(address.address_id)" :label="`${addressLabel(address.role)} · ${address.address}`" /></el-select>
+      <el-date-picker v-model="range" type="datetimerange" start-placeholder="开始时间" end-placeholder="结束时间" />
+      <el-button type="primary" :disabled="!selection || catalogLoading" :loading="loading" @click="query">查询回放</el-button>
+    </div>
+    <p class="playback-boundary">历史回放只读已落盘数据；时间范围最长 31 天，结束时间不含在查询内。索引仅列出已提交事实，不枚举仅原始输出或缺失记录，不能据此推断丢包、在线状态或历史 IP。</p>
+    <el-alert v-if="error" :title="error" type="error" :closable="false" />
+    <section v-if="page" aria-label="历史时间轴" class="playback-results">
+      <p class="playback-boundary">{{ selectedDevice?.name }} · 当前目录 {{ selectedAddress?.address }}；历史身份以持久记录为准。</p>
+      <NcDataTable table-id="ground-native-history-timeline" route-key="rail.ground-history-playback" :data="page.items" :columns="columns" :row-key="rowKey" max-height="360" empty-text="当前条件没有已提交事实" auto-height>
+        <template #cell-actions="{ row }"><el-button v-if="kind === 'QUICK_PING'" link type="primary" :loading="factLoading" @click="readFacts(row)">查看采样</el-button><span v-else>事实明细暂未接管</span></template>
+      </NcDataTable>
+      <div class="timeline-controls"><el-button :disabled="loading || pageNumber === 0" @click="readPage(pageNumber - 1, cursors[pageNumber - 1])">上一页</el-button><span>第 {{ pageNumber + 1 }} 页</span><el-button :disabled="loading || !page.has_more || page.next_cursor === null" @click="readPage(pageNumber + 1, page.next_cursor ?? undefined)">下一页</el-button></div>
+    </section>
+    <el-alert v-if="factError" :title="factError" type="warning" :closable="false" />
+    <section v-if="facts.length" class="track" aria-label="快速 Ping 采样明细">
+      <h3>快速 Ping 采样明细</h3><p class="playback-boundary">历史地址：{{ historicalAddress ?? '未保留字面 IP' }}；仅显示独立核验的样本。</p>
+      <el-table :data="facts" size="small"><el-table-column label="接收时间"><template #default="{ row }">{{ format(row.received_at) }}</template></el-table-column><el-table-column label="探测结果"><template #default="{ row }">{{ row.outcome === 'REPLY' ? '收到回复' : '未收到回复' }}</template></el-table-column><el-table-column label="RTT (ms)"><template #default="{ row }">{{ row.rtt_ms ?? '未知' }}</template></el-table-column></el-table>
+    </section>
+  </section>
+</template>
+
+<style scoped>
+.playback-workspace{display:flex;flex-direction:column;gap:14px;min-width:0}.playback-heading{display:flex;justify-content:space-between;align-items:center}.playback-heading h2{margin:0;font-size:16px}.playback-toolbar{display:flex;flex-wrap:wrap;align-items:center;gap:10px}.playback-toolbar :deep(.el-select){width:210px}.playback-boundary{margin:0;color:var(--el-text-color-secondary);font-size:13px}.track,.playback-results{border:1px solid var(--el-border-color-light);border-radius:8px;padding:12px;min-width:0}.track h3{margin:0 0 10px;font-size:14px}.timeline-controls{display:flex;align-items:center;gap:10px;margin-top:12px}
+</style>
