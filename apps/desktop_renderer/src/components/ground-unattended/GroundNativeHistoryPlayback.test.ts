@@ -93,6 +93,10 @@ it('offers copied Syslog only for independently verified stopped-copy readiness 
   expect(mocks.syslog).toHaveBeenCalledWith({ ...binding, kind: 'SYSLOG', deviceId: '17', addressId: '13', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }, expect.objectContaining({ signal: expect.anything() }))
   expect(mocks.index).not.toHaveBeenCalled()
   expect(wrapper.text()).toContain('不推断历史地址角色或无线事件')
+  await wrapper.findAll('button').find(item => item.text() === '核对所选范围')!.trigger('click'); await flushPromises()
+  expect(mocks.syslog.mock.calls[1]?.[1]).toMatchObject({ after:undefined, limit:64 })
+  expect(wrapper.text()).toContain('已核对 1 页 / 0 条')
+  expect(wrapper.text()).toContain('整站副本按已验证清单读取')
   wrapper.unmount()
 })
 
@@ -106,6 +110,8 @@ it('reads only the independently approved native Syslog segment for a live produ
   await wrapper.findAll('button').find(item => item.text() === '查询回放')!.trigger('click'); await flushPromises()
   expect(mocks.liveSyslog).toHaveBeenCalledWith({ ...binding, kind: 'SYSLOG', deviceId: '17', addressId: '13', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }, expect.anything())
   expect(mocks.syslog).not.toHaveBeenCalled(); expect(wrapper.text()).toContain('不代表整站历史')
+  expect(wrapper.text()).toContain('不提供全范围核对或文件导出')
+  expect(wrapper.findAll('button').some(item => item.text() === '核对所选范围')).toBe(false)
   wrapper.unmount()
 })
 
@@ -189,5 +195,41 @@ it('plots one copied Heartbeat probe with actual persisted target and explicit t
   expect(chart.exists()).toBe(true)
   expect(chart.props('rows')).toEqual([{ received_at: row.received_at, target_ip: '备用管理地址 · 10.0.0.4', status: 'PACKET_LOSS', rtt_display_ms: null, loss_percent: 100 }])
   expect(wrapper.text()).toContain('一个 Heartbeat 探测')
+  wrapper.unmount()
+})
+
+it('reviews selected native range from first cursor without pretending its pages form one snapshot', async () => {
+  const approved = { ...binding, kind: 'QUICK_PING', deviceId: '17', addressId: '13', role: 'BACKUP', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
+  mocks.scope.mockResolvedValue(approved)
+  const initial = { items: [row], has_more: false, next_cursor: null }
+  const items = Array.from({length:100}, (_,i) => ({...row, session_id: i+10}))
+  const cursor = {received_utc: row.received_utc, collection_id: 109, sequence: 0}
+  const last = {...row, session_id: 110, received_at:'2026-12-21T08:00:01.123+08:00', received_utc:'2026-12-21T00:00:01.123Z'}
+  mocks.index.mockResolvedValueOnce(initial).mockResolvedValueOnce({items,has_more:true,next_cursor:cursor}).mockResolvedValueOnce({items:[last],has_more:false,next_cursor:null})
+  const wrapper = open(); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '查询回放')!.trigger('click'); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '核对所选范围')!.trigger('click'); await flushPromises()
+  expect(mocks.index.mock.calls[1]).toEqual([approved, expect.objectContaining({after:undefined,limit:100})])
+  expect(mocks.index.mock.calls[2]).toEqual([approved, expect.objectContaining({after:cursor,limit:100})])
+  expect(wrapper.text()).toContain('已到达本次分页末尾')
+  expect(wrapper.text()).toContain('已核对 2 页 / 101 条')
+  expect(wrapper.text()).toContain('不是一个固定快照')
+  expect(wrapper.text()).toContain('当前未提供全范围文件导出')
+  siteContextState.value = 'switching'; await flushPromises()
+  expect(wrapper.text()).not.toContain('101 条')
+  wrapper.unmount()
+})
+
+it('retains completed-page evidence and displays interruption rather than completion after revoked permission', async () => {
+  const approved = { ...binding, kind: 'QUICK_PING', deviceId: '17', addressId: '13', role: 'BACKUP', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
+  mocks.scope.mockResolvedValue(approved)
+  const items = Array.from({length:100}, (_,i) => ({...row, session_id: i+10}))
+  const cursor = {received_utc: row.received_utc, collection_id:109, sequence:0}
+  mocks.index.mockResolvedValueOnce({items:[row],has_more:false,next_cursor:null}).mockResolvedValueOnce({items,has_more:true,next_cursor:cursor}).mockRejectedValueOnce(new Error('approval revoked'))
+  const wrapper = open(); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '查询回放')!.trigger('click'); await flushPromises()
+  await wrapper.findAll('button').find(item => item.text() === '核对所选范围')!.trigger('click'); await flushPromises()
+  expect(wrapper.text()).toContain('核对中断，结果不完整')
+  expect(wrapper.text()).toContain('已核对 1 页 / 100 条')
   wrapper.unmount()
 })

@@ -14,6 +14,7 @@ import { getLiveSyslogReplay, type LiveSyslogReplayPage } from '../../api/v2Live
 import { historyPageClipboard } from './nativeHistoryPageClipboard'
 import QuickPingChart from './QuickPingChart.vue'
 import { completeQuickPingProbeChart, singleHeartbeatProbeChart } from './nativeHistoryProbeChart'
+import { MAX_HISTORY_REVIEW_ROWS, reviewHistoryRange, type HistoryReviewResult } from './nativeHistoryRangeReview'
 
 type Scope = { siteId: string; launchId: string }
 const scope = ref<Scope>()
@@ -41,6 +42,10 @@ const factLoading = ref(false)
 const factError = ref('')
 const copyNotice = ref('')
 const copying = ref(false)
+const rangeReview = ref<HistoryReviewResult>()
+const rangeReviewKind = ref<HistoryKind | 'SYSLOG'>()
+const reviewing = computed(() => rangeReview.value?.status === 'RUNNING')
+let reviewRequest: AbortController | undefined
 const facts = ref<IntegerQuickPingFact[]>([])
 const historicalAddress = ref<string | null>(null)
 const factEvidence = ref<'independent' | 'copy'>('independent')
@@ -88,6 +93,7 @@ function clearFacts() {
   factError.value = ''; factLoading.value = false
 }
 function clearHistory() {
+  reviewRequest?.abort(); reviewRequest = undefined; rangeReview.value = undefined; rangeReviewKind.value = undefined
   historyRequest?.abort(); historyRequest = undefined; page.value = undefined; syslogPage.value = undefined; queryScope.value = undefined
   cursors.value = [undefined]; pageNumber.value = 0; loading.value = false; error.value = ''; copyNotice.value = ''; clearFacts()
 }
@@ -274,6 +280,40 @@ const syslogColumns: NcTableColumn<MappedSyslogFact>[] = [
   { key: 'parse_state', label: '解析状态', displayValue: row => row.parse_state === 'PARSED' ? '已解析' : '未解释' },
   { key: 'message', label: '消息', valueType: 'description', showOverflowTooltip: true, displayValue: row => row.message ?? '未解析消息' },
 ]
+async function reviewSelectedRange() {
+  const requested = queryScope.value
+  if (!requested || !visible || reviewing.value || loading.value || !(page.value || syslogPage.value)
+    || (requested.kind === 'SYSLOG' && !stoppedCopy.value)) return
+  const controller = reviewRequest = new AbortController()
+  if (!current(requested, controller)) return
+  rangeReviewKind.value = requested.kind
+  const progress = (result: HistoryReviewResult) => {
+    if (reviewRequest === controller && queryScope.value === requested && visible) rangeReview.value = result
+  }
+  // Existing API clients revalidate every cursor, row, exact selection and authority.
+  if (requested.kind === 'SYSLOG') {
+    await reviewHistoryRange<MappedSyslogFact, CopySyslogCursor>({
+      readPage: (after, limit, signal) => getCopySyslogHistory(requested, { after, limit, signal }),
+      received: row => row.received_ns, cursorKey: cursor => `${cursor.received_ns}:${cursor.session_id}:${cursor.raw_stream_id}:${cursor.sequence}`,
+      compareReceived: (left, right) => BigInt(left) < BigInt(right) ? -1 : BigInt(left) > BigInt(right) ? 1 : 0,
+      pageSize: 64, signal: controller.signal, progress,
+    })
+  } else {
+    await reviewHistoryRange<HistoryIndexItem, HistoryCursor>({
+      readPage: (after, limit, signal) => getIntegerHistoryIndex(requested, { after, limit, signal }),
+      received: row => row.received_utc, cursorKey: cursor => `${cursor.received_utc}:${cursor.collection_id}:${cursor.sequence}`,
+      compareReceived: (left, right) => left.localeCompare(right),
+      pageSize: 100, signal: controller.signal, progress,
+    })
+  }
+  if (reviewRequest === controller) reviewRequest = undefined
+}
+const reviewStatusLabel = computed(() => ({
+  RUNNING: '正在逐页核对', END_REACHED: '已到达本次分页末尾', ROW_LIMIT: '达到核对上限，剩余未核对',
+  CANCELLED: '已停止核对，结果不完整', FAILED: '核对中断，结果不完整',
+})[rangeReview.value?.status ?? 'RUNNING'])
+const formatReviewTime = (value: string | null) => value === null ? '无已核对记录' : rangeReviewKind.value === 'SYSLOG' ? formatNs(value) : format(value)
+
 async function copyCurrentPage() {
   const requested = queryScope.value, metadata = page.value, syslog = syslogPage.value
   if (!requested || !visible || loading.value || copying.value || !(metadata?.items.length || syslog?.items.length)) return
@@ -340,6 +380,18 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <NcDataTable table-id="ground-native-syslog" route-key="rail.ground-history-playback" :data="syslogPage.items" :columns="syslogColumns" :row-key="syslogRowKey" max-height="360" empty-text="当前条件没有匹配的已提交事实" auto-height />
       <div class="timeline-controls"><el-button :disabled="loading || copying || !syslogPage.items.length" @click="copyCurrentPage">复制当前页</el-button><el-button :disabled="loading || pageNumber === 0" @click="readPage(pageNumber - 1, cursors[pageNumber - 1])">上一页</el-button><span>第 {{ pageNumber + 1 }} 页</span><el-button :disabled="loading || !syslogPage.has_more || syslogPage.next_cursor === null" @click="readPage(pageNumber + 1, syslogPage.next_cursor ?? undefined)">下一页</el-button></div>
     </section>
+    <section v-if="page || (syslogPage && stoppedCopy) || rangeReview" class="track" aria-label="所选范围核对">
+      <h3>所选范围核对</h3>
+      <p class="playback-boundary">按当前设备、地址及时间范围从第一页逐页核对，最多 {{ MAX_HISTORY_REVIEW_ROWS }} 条；仅核对已提交{{ queryScope?.kind === 'SYSLOG' ? '映射事实' : '事实索引' }}，不保留整个结果集，不推断缺失记录或丢包。{{ stoppedCopy ? '整站副本按已验证清单读取。' : '源站逐页独立核验，不是一个固定快照。' }} 当前未提供全范围文件导出。</p>
+      <el-button :disabled="reviewing || loading || !(page || syslogPage)" @click="reviewSelectedRange">核对所选范围</el-button>
+      <el-button v-if="reviewing" @click="reviewRequest?.abort()">停止核对</el-button>
+      <div v-if="rangeReview" role="status" class="playback-boundary">
+        <div>{{ reviewStatusLabel }} · 已核对 {{ rangeReview.pages }} 页 / {{ rangeReview.rows }} 条</div>
+        <div>最早已核对接收时间（UTC+8）：{{ formatReviewTime(rangeReview.first) }}</div>
+        <div>最近已核对接收时间（UTC+8）：{{ formatReviewTime(rangeReview.last) }}</div>
+      </div>
+    </section>
+    <p v-else-if="syslogPage" class="playback-boundary">当前源站 Syslog 仅获单个已关段读取批准，不提供全范围核对或文件导出。</p>
     <el-alert v-if="factError" :title="factError" type="warning" :closable="false" />
     <section v-if="probeChart" class="track" aria-label="已确认探测样本图">
       <h3>已确认探测样本图</h3>
