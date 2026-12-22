@@ -22,6 +22,9 @@ from netconsole.backend.v2_product_copy_reader import copy_reader_binding, hold_
 from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_windows_profile
 from netconsole.backend.v2_persistent_fit_ap_optical import install_persistent_fit_ap_optical_route
 from netconsole.backend.v2_persistent_history_index import _id, _wire_cursor, _wire_item as _wire_history_item
+from netconsole.backend.v2_persistent_quick_ping_history import (
+    page_verified_quick_ping_history, parse_quick_ping_history_range,
+)
 from netconsole.backend.v2_persistent_switch_lldp import install_persistent_switch_lldp_route
 from netconsole.backend.v2_persistent_trackside_ap import install_persistent_trackside_ap_route
 from netconsole.core.v2_history_index_scope import HistoryIndexCursor, HistoryIndexSelection, history_utc_millis
@@ -29,6 +32,7 @@ from netconsole.core.v2_integer_identity import encode_id
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
 from netconsole.repositories.v2_integer_site_copy_read import TrustedStoppedSiteCopyEnrollment, open_verified_stopped_site_copy
 from netconsole.repositories.v2_persistent_history_index import HistoryIndexCursorInvalid, HistoryIndexUnavailable, read_history_index
+from netconsole.repositories.v2_persistent_quick_ping_facts import read_stopped_copy_quick_ping_facts
 
 _NO_STORE = {"Cache-Control": "no-store"}
 
@@ -187,6 +191,60 @@ def open_v2_stopped_copy_catalog(
                 "evidence": "COMMITTED_FACT_METADATA_ONLY", "coverage": "RAW_ONLY_OR_MISSING_NOT_ENUMERATED",
                 "items": [_wire_history_item(item, kind) for item in items], "has_more": more,
                 "next_cursor": _wire_cursor(items[-1].cursor()) if more else None,
+            }
+
+        @app.get("/api/v2/integer/quick-ping/history")
+        def quick_ping_history(
+            request: Request, response: Response, site_id: str, launch_id: str, task_id: str, session_id: str,
+            prior_launch_id: str | None = None,
+            after_probe_sequence: int | None = Query(default=None, ge=0, le=2),
+            limit: int | None = Query(default=None, ge=1, le=3),
+            received_from: str | None = None, received_before: str | None = None,
+        ):
+            scope(site_id, response)
+            if launch_id != binding["launch_id"]:
+                raise HTTPException(409, "stopped-copy launch scope changed", headers=_NO_STORE)
+            keys = [key for key, _ in request.query_params.multi_items()]
+            if len(keys) != len(set(keys)) or set(keys) - {
+                "site_id", "launch_id", "task_id", "session_id", "prior_launch_id",
+                "after_probe_sequence", "limit", "received_from", "received_before",
+            }:
+                raise HTTPException(400, "invalid copied Quick Ping History query", headers=_NO_STORE)
+            # An independently opened copy has no current-launch collector.
+            if prior_launch_id is None or prior_launch_id == launch_id:
+                raise HTTPException(403, "copied Quick Ping History requires its prior launch", headers=_NO_STORE)
+            if re.fullmatch("[a-f0-9]{32}", prior_launch_id) is None:
+                raise HTTPException(400, "invalid copied Quick Ping prior launch", headers=_NO_STORE)
+            requested_task, requested_session = _optional_id(task_id), _optional_id(session_id)
+            try:
+                received_range = parse_quick_ping_history_range(received_from, received_before)
+            except ValueError:
+                raise HTTPException(400, "invalid Quick Ping History receive range", headers=_NO_STORE) from None
+            page_meta = {}
+            try:
+                target, probes = read_stopped_copy_quick_ping_facts(
+                    site, task_id=requested_task, session_id=requested_session, prior_launch_id=prior_launch_id,
+                )
+                if after_probe_sequence is not None or limit is not None or received_range is not None:
+                    probes, cursor = page_verified_quick_ping_history(
+                        probes, after=after_probe_sequence, limit=3 if limit is None else limit,
+                        received_range=received_range,
+                    )
+                    page_meta = {"has_more": cursor is not None, "next_cursor": cursor}
+            except PermissionError:
+                raise HTTPException(403, "exact completed copied Quick Ping scope required", headers=_NO_STORE) from None
+            except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
+                raise HTTPException(503, "copied Quick Ping History unavailable", headers=_NO_STORE) from None
+            return {
+                **binding, **page_meta, "task_id": encode_id(requested_task), "session_id": encode_id(requested_session),
+                "prior_launch_id": prior_launch_id, "evidence": "MANIFEST_BOUND_COMMITTED_FACTS",
+                "target": {"device_id": encode_id(target.device_id), "address_id": encode_id(target.address_id),
+                           "role": target.role, "approved_address": None},
+                "facts": [
+                    {"probe_sequence": p.probe_sequence, "received_at": p.received_at,
+                     "outcome": p.outcome, "rtt_ms": p.rtt_ms}
+                    for p in probes
+                ],
             }
 
         yield app

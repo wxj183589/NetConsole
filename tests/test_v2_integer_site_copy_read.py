@@ -204,7 +204,7 @@ def test_copy_refuses_case_insensitive_duplicate_paths(copied_site):
     assert native.opened == []
 
 
-def _seed_copy_reader_http_fixture(source):
+def _seed_copy_reader_http_fixture(source, *, quick_ping_fault=None):
     """Prepare management address and indexed History in the stopped-source fixture."""
     from test_v2_persistent_history_index import _hb
 
@@ -219,6 +219,31 @@ def _seed_copy_reader_http_fixture(source):
             _hb(10, 1, "2026-12-22T08:00:00.000+08:00", site=source.site_id),
             _hb(10, 2, "2026-12-22T00:10:00.000+00:00", site=source.site_id),
         ])
+    # The manifest independently binds this synthetic completed Tasks/History pair.
+    with closing(sqlite3.connect(source.directory / "tasks.sqlite3")) as db, db:
+        db.execute(foundation._QUICK_PING_ADMISSION_DDL)
+        db.execute("INSERT INTO tasks(task_id,state) VALUES (?,?)",
+                   (110, "DISPATCH_CLAIMED" if quick_ping_fault == "pending" else "COMPLETED"))
+        db.execute("INSERT INTO sessions(session_id,task_id,source_id,generation_id) VALUES (?,?,?,?)",
+                   (10, 110, 3, 4))
+        db.execute("INSERT INTO quick_ping_admissions VALUES (?,?,?,?,?)", (9, 10, device, 2, "PRIMARY"))
+    with closing(sqlite3.connect(source.directory / "history.sqlite3")) as db, db:
+        db.execute(foundation._QUICK_PING_FACTS_DDL)
+        db.execute(foundation._QUICK_PING_HISTORY_RANGE_DDL)
+        rows = [(10, seq, source.site_id, 110, 3, 4, device, 2, "PRIMARY",
+                 f"2026-12-22T00:10:00.00{seq}+00:00", "REPLY" if seq != 1 else "NO_REPLY",
+                 0.0 if seq != 1 else None, sha256(f"copy-qp:{seq}".encode()).hexdigest(), "c"*64, "a"*32)
+                for seq in range(3)]
+        if quick_ping_fault == "missing-probe":
+            rows.pop()
+        elif quick_ping_fault in {"site", "address", "role", "device", "launch", "task", "receipt"}:
+            pos, value = {
+                "site": (2, source.site_id + 1), "address": (7, 3), "role": (8, "BACKUP"),
+                "device": (6, device + 1), "launch": (14, "b"*32), "task": (3, 111),
+                "receipt": (12, rows[0][12]),
+            }[quick_ping_fault]
+            rows[1] = (*rows[1][:pos], value, *rows[1][pos + 1:])
+        db.executemany("INSERT INTO quick_ping_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", rows)
     return device
 
 def test_copy_refuses_wrong_sqlite_site_even_with_verified_bytes(copied_site):
