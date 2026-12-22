@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
 
 import {
-  getIntegerCatalogDevice, getIntegerQuickPingHistory, getIntegerRuntimeReady, listIntegerCatalogDevices,
+  getIntegerCatalogDevice, getIntegerCatalogSiteProfile, getIntegerQuickPingHistory, getIntegerRuntimeReady, listIntegerCatalogDevices,
   formatQuickPingCorrelation, integerQuickPingIdText, parseQuickPingCorrelation, startIntegerQuickPing,
 } from './v2IntegerCatalog'
 
@@ -59,6 +59,22 @@ describe('V2 integer catalog API', () => {
       '/api/v2/integer/catalog/devices?site_id=41&limit=500&after_id=7',
       '/api/v2/integer/catalog/devices/9007199254740994?site_id=9007199254740993&limit=100&after_address_id=9007199254740995',
     ])
+  })
+
+  it('reads the static site profile through the scoped read-only endpoint', async () => {
+    const fetchMock = vi.fn(async () => new Response(JSON.stringify({
+      site_id: '41', launch_id: 'a'.repeat(32),
+      site_profile: { site_id: '41', display_name: 'Authoritative Site', line_org_id: '7' },
+    }), { status: 200, headers: { 'Content-Type': 'application/json' } }))
+    vi.stubGlobal('fetch', fetchMock)
+    const signal = new AbortController().signal
+
+    await getIntegerCatalogSiteProfile('41', { signal })
+
+    expect(fetchMock).toHaveBeenCalledWith(
+      '/api/v2/integer/catalog/site-profile?site_id=41',
+      expect.objectContaining({ signal: expect.any(AbortSignal) }),
+    )
   })
 
   it('starts only through the approved product endpoint and reads history with returned IDs', async () => {

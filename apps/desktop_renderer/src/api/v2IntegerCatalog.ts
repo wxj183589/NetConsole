@@ -62,6 +62,28 @@ export interface IntegerCatalogOrganizationPage {
   has_more: boolean
 }
 
+export interface IntegerCatalogSiteProfile {
+  site_id: IntegerWireId
+  display_name: string
+  line_org_id: IntegerWireId
+}
+
+export interface IntegerCatalogSiteProfileResponse {
+  launch_id: string
+  site_id: IntegerWireId
+  site_profile: IntegerCatalogSiteProfile
+}
+
+export function getIntegerCatalogSiteProfile(
+  siteId: string, options: { signal?: AbortSignal } = {},
+): Promise<IntegerCatalogSiteProfileResponse> {
+  const params = new URLSearchParams({ site_id: siteId })
+  return apiRequest<IntegerCatalogSiteProfileResponse>(
+    `/api/v2/integer/catalog/site-profile?${params}`,
+    options.signal ? { signal: options.signal, coalesce: false } : { coalesce: false },
+  )
+}
+
 export function listIntegerCatalogOrganizations(
   siteId: string,
   options: { afterId?: IntegerWireId; signal?: AbortSignal } = {},
