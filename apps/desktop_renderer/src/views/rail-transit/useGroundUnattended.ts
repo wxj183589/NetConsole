@@ -25,7 +25,7 @@ import NcFloatingWindow from '../../components/workspace/NcFloatingWindow.vue'
 import NcLogWorkspace from '../../components/workspace/NcLogWorkspace.vue'
 import { useAdaptiveTableHeight } from '../../composables/useAdaptiveTableHeight'
 import { t } from '../../i18n/runtime'
-import { downloadBackendResource } from '../../platform/runtime'
+import { downloadBackendResource, getRuntimeConfig } from '../../platform/runtime'
 import { useWorkspaceStore } from '../../stores/workspace'
 import { LEGACY_SITE_CONTEXT_CHANGED_EVENT, SITE_CONTEXT_CHANGED_EVENT } from '../../workspace/site-switch'
 import type {
@@ -1562,6 +1562,7 @@ function currentSyslogDeleteFilters(): GroundSyslogDeleteFilters {
 }
 
 async function loadSyslog(silent = false): Promise<void> {
+  if (getRuntimeConfig().integerPersistentReadOnly) return
   if (!syslogRunId.value) return
   if (!silent) syslogLoading.value = true
   const filters = currentSyslogDeleteFilters()

@@ -1,7 +1,7 @@
 import { afterEach, expect, it, vi } from 'vitest'
 
 import {
-  getIntegerHeartbeatFacts, getIntegerHeartbeatHistory, getIntegerHeartbeatReadback, getIntegerHeartbeatStatus,
+  getIntegerHeartbeatFacts, getIntegerHeartbeatHistory, getIntegerHeartbeatHistoryScope, getIntegerHeartbeatReadback, getIntegerHeartbeatStatus,
   startIntegerHeartbeat, stopIntegerHeartbeat, type IntegerHeartbeatFact,
 } from './v2IntegerHeartbeat'
 
@@ -97,6 +97,19 @@ it('reads an independently scoped prior-run page with an exact slot cursor and n
   expect(String(url)).toBe(`/api/v2/integer/heartbeat/history?site_id=${scope.siteId}&launch_id=${scope.launchId}&prior_launch_id=${priorLaunchId}&run_id=${binding.run_id}&limit=1&after_sequence=1`)
   expect(init?.body).toBeUndefined()
   expect(init?.method).toBeUndefined()
+})
+
+it('discovers the approved prior-run scope without accepting user-entered IDs', async () => {
+  const fetchMock = vi.fn(async () => json({
+    site_id: scope.siteId, launch_id: scope.launchId, prior_launch_id: priorLaunchId, run_id: binding.run_id,
+  }))
+  vi.stubGlobal('fetch', fetchMock)
+  await expect(getIntegerHeartbeatHistoryScope(scope)).resolves.toEqual({
+    site_id: scope.siteId, launch_id: scope.launchId, prior_launch_id: priorLaunchId, run_id: binding.run_id,
+  })
+  expect(String(fetchMock.mock.calls[0]![0])).toBe(
+    `/api/v2/integer/heartbeat/history/scope?site_id=${scope.siteId}&launch_id=${scope.launchId}`,
+  )
 })
 
 it.each([

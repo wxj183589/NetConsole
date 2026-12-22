@@ -18,6 +18,7 @@ from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnroll
 from netconsole.storage.v2_catalog_operator_receipt import TrustedCatalogReceiptLocation, _hex, _protected_profile
 
 _PATH = "/api/v2/integer/heartbeat/history"
+_SCOPE_PATH = f"{_PATH}/scope"
 _NO_STORE = {"Cache-Control": "no-store"}
 _MAX_SLOTS = 32
 _PROOF_LIMIT = 2048
@@ -179,6 +180,13 @@ class TrustedProductHeartbeatHistoryReader:
                 })
             return tuple(items)
 
+    def scope(self) -> tuple[str, int]:
+        """Return the currently revalidated prior-run scope for UI discovery."""
+        with self.hold_approval() as current:
+            if current != self.approval:
+                raise PermissionError("operator Heartbeat History approval changed")
+            return current.capture_launch_id, current.run_id
+
 
 def _id(value: str) -> int:
     try:
@@ -203,6 +211,34 @@ def install_persistent_heartbeat_history_route(
     ):
         raise ValueError("Heartbeat History reader does not match the authenticated Catalog lease")
     audience_launch_id = launch_id
+
+    @app.get(_SCOPE_PATH)
+    def history_scope(
+        request: Request, response: Response, site_id: str, launch_id: str,
+    ) -> dict:
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+        if (site_id, launch_id) != (str(enrollment.site_id), audience_launch_id):
+            raise HTTPException(409, "persistent V2 Heartbeat History scope changed", headers=_NO_STORE)
+        if not lease_active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        payload: dict[str, object] = {}
+        if reader is not None:
+            try:
+                prior_launch_id, run_id = reader.scope()
+            except (OSError, PermissionError, RuntimeError, TypeError, ValueError, DatabaseError):
+                # Revoked read authority is an empty discovery result; it must not
+                # expose the retired run or look like collection approval.
+                pass
+            else:
+                payload.update({
+                    "site_id": encode_id(enrollment.site_id), "launch_id": audience_launch_id,
+                    "prior_launch_id": prior_launch_id, "run_id": encode_id(run_id),
+                })
+        if not lease_active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        response.headers.update(_NO_STORE)
+        return payload
 
     @app.get(_PATH)
     def history(

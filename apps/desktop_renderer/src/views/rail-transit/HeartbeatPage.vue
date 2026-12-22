@@ -2,10 +2,20 @@
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { t } from '../../i18n/runtime'
+import { apiErrorDetail } from '../../api/client'
 import { isFeatureEnabled, isFeatureVisible } from '../../features'
 import { applyGroundHeartbeatInventory, getGroundHeartbeat, previewGroundHeartbeatInventory, requestGroundSyslogControl } from '../../api/groundUnattended'
 import { useExternalTerminalLauncher } from '../../composables/useExternalTerminalLauncher'
 import { useDeviceConsoleTab } from '../../composables/useDeviceConsoleTab'
+import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
+import { activeSiteContext, siteContextState } from '../../stores/siteContext'
+import {
+  getIntegerHeartbeatHistory, getIntegerHeartbeatHistoryScope, getIntegerHeartbeatReadback, getIntegerHeartbeatStatus,
+  integerHeartbeatIdText, startIntegerHeartbeat, stopIntegerHeartbeat,
+  type IntegerHeartbeatFact, type IntegerHeartbeatHistoryItem, type IntegerHeartbeatHistoryScope,
+  type IntegerHeartbeatHistoryScopeDiscovery, type IntegerHeartbeatScope, type IntegerHeartbeatStatus,
+} from '../../api/v2IntegerHeartbeat'
+import type { IntegerWireId } from '../../api/v2IntegerCatalog'
 import type { NcTableColumn } from '../../components/table'
 import type { GroundEndpoint, GroundPingTarget, GroundTrain, GroundHeartbeatPage, GroundHeartbeatMr, GroundHeartbeatTrain, GroundHeartbeatInventoryAction, GroundHeartbeatInventoryPreview } from '../../types/groundUnattended'
 import MrMonitoringDrawer from '../../components/ground-unattended/MrMonitoringDrawer.vue'
@@ -36,6 +46,27 @@ const menu = ref<{ mr: GroundHeartbeatMr; x: number; y: number } | null>(null)
 const viewMode = ref<'vehicles' | 'aps'>('vehicles')
 const mounted = ref(false), active = computed(() => mounted.value && pageVisible.value && pageActivated.value && activeTab.value === 'heartbeat')
 const heartbeatMrs = computed(() => heartbeat.value?.mrs || [])
+const nativeRuntimeRevision = ref(0)
+const nativeMode = computed(() => { nativeRuntimeRevision.value; return Boolean(getRuntimeConfig().integerPersistentReadOnly) })
+const nativeScope = ref<IntegerHeartbeatScope>()
+const nativeStatus = ref<IntegerHeartbeatStatus>()
+const nativeStatusCurrent = ref(false)
+const nativeBusy = ref<'status' | 'start' | 'stop' | 'readback' | ''>('')
+const nativeMayNeedStop = ref(false)
+const nativeError = ref('')
+const nativeFacts = ref<IntegerHeartbeatFact[]>([])
+const nativeHistoryScope = ref<IntegerHeartbeatHistoryScope>()
+const nativeHistory = ref<IntegerHeartbeatHistoryItem[]>([])
+const nativeHistoryState = ref<'idle' | 'loading' | 'ready' | 'unavailable' | 'failed'>('idle')
+const nativeHistoryError = ref('')
+const nativeHistoryRange = ref<Date[]>([])
+const nativeHistoryHasMore = ref(false)
+const nativeHistoryCursor = ref<IntegerWireId | null>(null)
+let nativeRequest: AbortController | undefined
+let nativeHistoryRequest: AbortController | undefined
+let removeNativeRuntimeListener: (() => void) | undefined
+let nativeGeneration = 0
+let nativeStatusTimer: ReturnType<typeof setTimeout> | undefined
 const quickPingVisible = computed(() => isFeatureVisible('ground_unattended.quick_ping') && isFeatureVisible('capability.ground_unattended.quick_ping'))
 const quickPingEnabled = computed(() => isFeatureEnabled('ground_unattended.quick_ping') && isFeatureEnabled('capability.ground_unattended.quick_ping'))
 const terminalEnabled = computed(() => isFeatureEnabled('capability.desktop_native_integration'))
@@ -66,8 +97,151 @@ const joinAllowed = computed(() => dataState.value === 'RUNNING' && selectedSysl
 const exitAllowed = computed(() => selectedSyslogMrs.value.some((id) => selectableSyslogRows.value.some((mr) => mr.mr_uuid === id && ['CONFIGURED', 'FAILED', 'UNKNOWN'].includes(mr.syslog_status || ''))))
 const dataStateMessage = computed(() => heartbeat.value?.data_state_message || '')
 const heartbeatStats = computed(() => heartbeat.value?.heartbeat_statistics)
+const nativeStatusLabel = computed(() => ({
+  READY: '就绪', RUNNING: '运行中', STOPPED: '已停止', COMPLETED: '已完成', FAILED: '失败', DRAIN_UNCONFIRMED: '停止未确认',
+} as Record<string, string>)[nativeStatus.value?.state || ''] || '未读取')
+const nativeCanStart = computed(() => !nativeBusy.value && nativeStatusCurrent.value
+  && nativeStatus.value?.state === 'READY' && nativeStatus.value.drained)
+const nativeCanStop = computed(() => !nativeBusy.value && nativeMayNeedStop.value)
+const nativeCanReadback = computed(() => !nativeBusy.value && nativeStatusCurrent.value && Boolean(nativeStatus.value)
+  && nativeStatus.value!.state !== 'RUNNING')
+const nativeVisibleHistory = computed(() => {
+  const [start, end] = nativeHistoryRange.value
+  if (!start || !end) return nativeHistory.value
+  const lower = start.getTime(), upper = end.getTime()
+  return nativeHistory.value.filter((item) => {
+    if (!item.fact) return false
+    const timestamp = Date.parse(item.fact.received_at)
+    return Number.isFinite(timestamp) && timestamp >= lower && timestamp <= upper
+  })
+})
+function nativeErrorText(cause: unknown, operation: 'status' | 'start' | 'stop' | 'readback'): string {
+  const detail = apiErrorDetail(cause)
+  if (detail.status === 401) return '当前会话未认证，未取得 Heartbeat 数据。'
+  if (detail.status === 403) return '当前工作区暂未授权 Heartbeat。'
+  if (detail.status === 409) return 'Heartbeat 当前范围已变化，请刷新局点后重试。'
+  if (detail.status === 503) return operation === 'stop' ? '停止尚未确认完成，请刷新状态或再次停止。' : 'Heartbeat 当前不可用，请稍后重试。'
+  return operation === 'readback' ? 'Heartbeat 数据暂时不可用，请稍后重试。' : 'Heartbeat 请求失败，请稍后重试。'
+}
+function formatUserDateTime(value: string): string {
+  const date = new Date(value)
+  return Number.isNaN(date.getTime()) ? '—' : new Intl.DateTimeFormat('zh-CN', {
+    year: 'numeric', month: '2-digit', day: '2-digit', hour: '2-digit', minute: '2-digit', second: '2-digit',
+  }).format(date)
+}
+function currentNativeScope(): IntegerHeartbeatScope | undefined {
+  const scope = getRuntimeConfig().integerPersistentReadOnly
+  const site = activeSiteContext.value
+  if (!scope || siteContextState.value === 'switching' || (site && site.siteId !== scope.siteId)) return undefined
+  return scope
+}
+function isCurrentNativeScope(scope: IntegerHeartbeatScope): boolean {
+  return nativeScope.value?.siteId === scope.siteId && nativeScope.value?.launchId === scope.launchId
+}
+function resetNative(message = ''): void {
+  nativeGeneration += 1
+  nativeRequest?.abort(); nativeHistoryRequest?.abort()
+  if (nativeStatusTimer) clearTimeout(nativeStatusTimer)
+  nativeStatusTimer = undefined
+  nativeRequest = undefined; nativeHistoryRequest = undefined
+  nativeScope.value = undefined; nativeStatus.value = undefined; nativeStatusCurrent.value = false
+  nativeBusy.value = ''; nativeMayNeedStop.value = false; nativeError.value = message; nativeFacts.value = []
+  nativeHistoryScope.value = undefined; nativeHistory.value = []; nativeHistoryState.value = message ? 'failed' : 'idle'
+  nativeHistoryError.value = ''; nativeHistoryRange.value = []; nativeHistoryHasMore.value = false; nativeHistoryCursor.value = null
+}
+function discoverNativeHistoryScope(result: IntegerHeartbeatHistoryScopeDiscovery, scope: IntegerHeartbeatScope): IntegerHeartbeatHistoryScope | undefined {
+  if (result.site_id === undefined || result.launch_id === undefined) return undefined
+  if (String(result.site_id) !== String(scope.siteId) || result.launch_id !== scope.launchId) throw new Error('Heartbeat 历史范围与当前局点不匹配')
+  if (result.prior_launch_id === undefined && result.run_id === undefined) return undefined
+  if (result.prior_launch_id === undefined || result.run_id === undefined
+    || result.prior_launch_id === scope.launchId || integerHeartbeatIdText(result.run_id) === null) throw new Error('Heartbeat 历史范围不完整')
+  return { priorLaunchId: result.prior_launch_id, runId: result.run_id }
+}
+async function loadNativeHistory(afterSequence?: IntegerWireId): Promise<void> {
+  const scope = nativeScope.value, historyScope = nativeHistoryScope.value
+  if (!scope || !historyScope) { nativeHistoryState.value = 'unavailable'; return }
+  nativeHistoryRequest?.abort()
+  const request = nativeHistoryRequest = new AbortController()
+  nativeHistoryState.value = 'loading'; nativeHistoryError.value = ''
+  try {
+    const result = await getIntegerHeartbeatHistory(scope, historyScope.priorLaunchId, String(historyScope.runId), {
+      afterSequence, limit: 32, signal: request.signal,
+    })
+    if (request.signal.aborted) return
+    nativeHistory.value = afterSequence === undefined ? result.items : [...nativeHistory.value, ...result.items]
+    nativeHistoryHasMore.value = result.has_more; nativeHistoryCursor.value = result.next_cursor; nativeHistoryState.value = 'ready'
+  } catch (cause) {
+    if (request.signal.aborted) return
+    nativeHistory.value = []; nativeHistoryHasMore.value = false; nativeHistoryCursor.value = null
+    nativeHistoryState.value = 'failed'; nativeHistoryError.value = cause instanceof Error ? cause.message : '历史记录暂时不可用，请稍后重试。'
+  } finally { if (nativeHistoryRequest === request) nativeHistoryRequest = undefined }
+}
+async function readNativeFacts(scope: IntegerHeartbeatScope, request: AbortController): Promise<void> {
+  const result = await getIntegerHeartbeatReadback(scope, request.signal)
+  if (request.signal.aborted || !isCurrentNativeScope(scope)) return
+  if (integerHeartbeatIdText(result.run_id) !== integerHeartbeatIdText(nativeStatus.value?.run_id)) throw new Error('Heartbeat 数据与当前运行不匹配')
+  nativeFacts.value = result.readback
+}
+function scheduleNativeStatus(): void {
+  if (nativeStatusTimer) clearTimeout(nativeStatusTimer)
+  nativeStatusTimer = undefined
+  if (!active.value || !nativeMode.value || nativeStatus.value?.state !== 'RUNNING') return
+  nativeStatusTimer = setTimeout(() => { nativeStatusTimer = undefined; void performNative('status') }, 1000)
+}
+async function performNative(operation: 'status' | 'start' | 'stop' | 'readback'): Promise<void> {
+  const scope = nativeScope.value
+  if (!scope || nativeBusy.value) return
+  if (operation === 'start' && !nativeCanStart.value) return
+  if (operation === 'stop' && !nativeCanStop.value) return
+  if (operation === 'readback' && !nativeCanReadback.value) return
+  nativeRequest?.abort()
+  const request = nativeRequest = new AbortController()
+  const generation = nativeGeneration
+  nativeBusy.value = operation; nativeError.value = ''
+  if (operation === 'start') { nativeStatusCurrent.value = false; nativeMayNeedStop.value = true; nativeFacts.value = [] }
+  try {
+    if (operation === 'readback') {
+      await readNativeFacts(scope, request)
+    } else {
+      const result = operation === 'start'
+        ? await startIntegerHeartbeat(scope, request.signal)
+        : operation === 'stop'
+          ? await stopIntegerHeartbeat(scope, request.signal)
+          : await getIntegerHeartbeatStatus(scope, request.signal)
+      if (request.signal.aborted || generation !== nativeGeneration || !isCurrentNativeScope(scope)) return
+      nativeStatus.value = result; nativeStatusCurrent.value = true; nativeMayNeedStop.value = !result.drained
+      if (result.state === 'COMPLETED') await readNativeFacts(scope, request)
+      scheduleNativeStatus()
+    }
+  } catch (cause) {
+    if (!request.signal.aborted && generation === nativeGeneration) { nativeStatusCurrent.value = false; nativeError.value = nativeErrorText(cause, operation) }
+  } finally { if (nativeRequest === request) { nativeRequest = undefined; nativeBusy.value = '' } }
+}
+async function initializeNative(): Promise<void> {
+  if (!nativeMode.value) { resetNative(); return }
+  const scope = currentNativeScope()
+  if (!scope) { resetNative(siteContextState.value === 'switching' ? '正在切换局点，请稍候。' : '当前局点暂时无法进行 Heartbeat。'); return }
+  const generation = ++nativeGeneration
+  nativeRequest?.abort(); nativeHistoryRequest?.abort()
+  const request = nativeRequest = new AbortController()
+  nativeScope.value = scope; nativeStatus.value = undefined; nativeStatusCurrent.value = false; nativeBusy.value = 'status'; nativeError.value = ''
+  nativeFacts.value = []; nativeHistory.value = []; nativeHistoryScope.value = undefined; nativeHistoryState.value = 'idle'; nativeHistoryError.value = ''
+  try {
+    const [status, historyScope] = await Promise.all([
+      getIntegerHeartbeatStatus(scope, request.signal), getIntegerHeartbeatHistoryScope(scope, request.signal),
+    ])
+    if (request.signal.aborted || generation !== nativeGeneration || !isCurrentNativeScope(scope)) return
+    nativeStatus.value = status; nativeStatusCurrent.value = true; nativeMayNeedStop.value = !status.drained
+    nativeHistoryScope.value = discoverNativeHistoryScope(historyScope, scope)
+    nativeHistoryState.value = nativeHistoryScope.value ? 'idle' : 'unavailable'
+    if (status.state === 'COMPLETED') await readNativeFacts(scope, request)
+    scheduleNativeStatus()
+  } catch (cause) {
+    if (!request.signal.aborted && generation === nativeGeneration) { nativeStatusCurrent.value = false; nativeError.value = nativeErrorText(cause, 'status') }
+  } finally { if (nativeRequest === request) { nativeRequest = undefined; nativeBusy.value = '' } }
+}
 async function loadHeartbeat(): Promise<void> {
-  if (!active.value || controller) return
+  if (!active.value || nativeMode.value || controller) return
   const current = generation, request = new AbortController(); controller = request; loading.value = true
   try {
     const data = await getGroundHeartbeat('', { signal: request.signal }, { data_mode: 'LIVE_COLLECTION', query: search.value.trim(), status: statusFilter.value, station: station.value, role: role.value, abnormal_only: abnormalOnly.value, page: page.value, page_size: pageSize.value })
@@ -92,18 +266,35 @@ function scheduleNextPoll(): void {
   timer = setTimeout(() => { timer = undefined; void loadHeartbeat() }, pollDelayMs)
 }
 function stopPolling(): void { generation++; controller?.abort(); controller = null; if (timer) clearTimeout(timer); timer = undefined; if (debounce) clearTimeout(debounce); loading.value = false }
-function restart(clear = false): void { stopPolling(); if (clear) { heartbeat.value = null; heartbeatError.value = ''; selectedMr.value = null; menu.value = null }; if (active.value) void loadHeartbeat() }
+function restart(clear = false): void {
+  stopPolling()
+  if (clear) { heartbeat.value = null; heartbeatError.value = ''; selectedMr.value = null; menu.value = null }
+  if (active.value && !nativeMode.value) void loadHeartbeat()
+}
 watch(active, (visible) => {
   if (!visible) { selectedMr.value = null; closeMenu() }
   restart()
+  if (visible && nativeMode.value) void initializeNative()
+})
+watch([nativeMode, () => activeSiteContext.value?.siteId, () => activeSiteContext.value?.revision, siteContextState], () => {
+  if (nativeMode.value) void initializeNative()
+  else resetNative()
+  restart(true)
 })
 watch([selectedRunId, quickContextRevision], () => restart(true))
 watch(search, () => { if (debounce) clearTimeout(debounce); debounce = setTimeout(() => { page.value = 1; restart() }, 250) })
 watch([statusFilter, station, role, abnormalOnly, pageSize], () => { if (page.value !== 1) page.value = 1; else restart() })
 watch(page, () => restart())
-onMounted(() => { mounted.value = true })
-onBeforeUnmount(stopPolling)
-function refresh(): void { restart(); emit('refresh') }
+onMounted(() => {
+  mounted.value = true
+  removeNativeRuntimeListener = onPlatformRuntimeStatusChanged(() => {
+    nativeRuntimeRevision.value += 1
+    void initializeNative()
+  })
+  void initializeNative()
+})
+onBeforeUnmount(() => { stopPolling(); resetNative(); removeNativeRuntimeListener?.() })
+function refresh(): void { if (nativeMode.value) void initializeNative(); else { restart(); emit('refresh') } }
 function toggleRefresh(): void { paused.value = !paused.value; restart() }
 async function previewManagement(action: GroundHeartbeatInventoryAction): Promise<void> {
   managementBusy.value = true; managementError.value = ''; managementPreview.value = null
@@ -216,7 +407,60 @@ const metrics = computed(() => {
 })
 </script>
 <template>
-  <section class="heartbeat-page">
+  <section v-if="nativeMode" class="heartbeat-page native-heartbeat-page" aria-label="Heartbeat">
+    <header class="heading">
+      <div><h2>Heartbeat</h2><span class="subtitle">设备心跳检测 · 实时状态与已验证数据</span></div>
+      <el-tag :type="nativeStatus?.state === 'RUNNING' ? 'success' : nativeStatus?.state === 'FAILED' ? 'danger' : 'info'">{{ nativeStatusLabel }}</el-tag>
+    </header>
+    <div class="native-heartbeat-actions">
+      <el-button type="primary" :loading="nativeBusy === 'start'" :disabled="!nativeCanStart" @click="performNative('start')">开始检测</el-button>
+      <el-button type="danger" plain :loading="nativeBusy === 'stop'" :disabled="!nativeCanStop" @click="performNative('stop')">停止检测</el-button>
+      <el-button :loading="nativeBusy === 'status'" :disabled="Boolean(nativeBusy)" @click="performNative('status')">刷新状态</el-button>
+      <el-button :loading="nativeBusy === 'readback'" :disabled="!nativeCanReadback" @click="performNative('readback')">读取当前数据</el-button>
+    </div>
+    <el-alert v-if="nativeError" :title="nativeError" type="error" :closable="false" />
+    <div class="state-banner" :class="`state-${(nativeStatus?.state || 'unknown').toLowerCase()}`">
+      <strong>当前状态：{{ nativeStatusLabel }}</strong>
+      <span v-if="nativeStatus">停止状态：{{ nativeStatus.drained ? '已确认完成' : '尚未确认' }}</span>
+      <span v-else>等待读取状态</span>
+    </div>
+    <div class="metrics native-heartbeat-metrics">
+      <div><span>有效样本</span><b>{{ nativeFacts.length }}</b></div>
+      <div><span>成功</span><b>{{ nativeFacts.filter((fact) => fact.outcome === 'REPLY').length }}</b></div>
+      <div><span>未收到回复</span><b>{{ nativeFacts.filter((fact) => fact.outcome === 'NO_REPLY').length }}</b></div>
+      <div><span>最新 RTT</span><b>{{ nativeFacts.at(-1)?.rtt_ms ?? '—' }}<small v-if="nativeFacts.length"> ms</small></b></div>
+    </div>
+    <table v-if="nativeFacts.length" class="native-heartbeat-table" data-testid="mature-heartbeat-facts">
+      <thead><tr><th>探测次数</th><th>管理角色</th><th>接收时间</th><th>结果</th><th>RTT (ms)</th><th>超时 (ms)</th></tr></thead>
+      <tbody><tr v-for="fact in nativeFacts" :key="String(fact.sequence)">
+        <td>第 {{ Number(fact.probe_sequence) + 1 }} 次</td><td>{{ fact.role === 'PRIMARY' ? '主用' : '备用' }}</td>
+        <td>{{ formatUserDateTime(fact.received_at) }}</td><td>{{ fact.outcome === 'REPLY' ? '成功' : '未收到回复' }}</td>
+        <td>{{ fact.rtt_ms ?? '—' }}</td><td>{{ fact.timeout_ms }}</td>
+      </tr></tbody>
+    </table>
+    <p v-else class="empty">完成检测后显示已验证样本。</p>
+    <section class="native-heartbeat-history" aria-label="Heartbeat 历史记录">
+      <header><h3>历史记录</h3><span class="muted">只读</span></header>
+      <template v-if="nativeHistoryScope">
+        <div class="native-heartbeat-history-toolbar">
+          <el-date-picker v-model="nativeHistoryRange" type="datetimerange" start-placeholder="历史开始时间" end-placeholder="历史结束时间" />
+          <el-button :loading="nativeHistoryState === 'loading'" @click="loadNativeHistory()">读取历史记录</el-button>
+          <el-button v-if="nativeHistoryHasMore && nativeHistoryCursor !== null" :loading="nativeHistoryState === 'loading'" @click="loadNativeHistory(nativeHistoryCursor)">继续加载</el-button>
+        </div>
+        <el-alert v-if="nativeHistoryError" :title="nativeHistoryError" type="error" :closable="false" />
+        <table v-if="nativeVisibleHistory.length" class="native-heartbeat-table" data-testid="mature-heartbeat-history">
+          <thead><tr><th>管理角色</th><th>接收时间</th><th>结果</th><th>RTT (ms)</th><th>超时 (ms)</th></tr></thead>
+          <tbody><tr v-for="item in nativeVisibleHistory" :key="String(item.sequence)">
+            <template v-if="item.fact"><td>{{ item.fact.role === 'PRIMARY' ? '主用' : '备用' }}</td><td>{{ formatUserDateTime(item.fact.received_at) }}</td><td>{{ item.fact.outcome === 'REPLY' ? '成功' : '未收到回复' }}</td><td>{{ item.fact.rtt_ms ?? '—' }}</td><td>{{ item.fact.timeout_ms }}</td></template>
+            <template v-else><td colspan="5">已保留原始证据，暂无可显示事实</td></template>
+          </tr></tbody>
+        </table>
+        <p v-else-if="nativeHistoryState === 'ready'" class="empty">所选时间范围没有可显示的历史记录。</p>
+      </template>
+      <p v-else class="muted">当前没有可读取的已授权历史记录。</p>
+    </section>
+  </section>
+  <section v-else class="heartbeat-page">
     <header class="heading"><div><h2>{{ t('ground.monitor.title', '心跳检测') }}</h2><span class="subtitle">{{ t('ground.monitor.subtitle', '车载 AP 心跳监测 · 实时在线状态') }}</span><span class="muted">{{ t('ground.resident.title', '常驻 Heartbeat') }} · {{ heartbeat?.run_state || t('ground.monitor.not_started', '未启动') }}</span></div><div class="heading-actions"><el-button :loading="managementBusy" :disabled="!managementEnabled" @click="previewManagement('SYNC')">{{ t('ground.monitor.sync_devices', '重新同步设备') }}</el-button><el-button :disabled="!managementEnabled || managementBusy" @click="previewManagement('CLEAR_DATA')">{{ t('ground.monitor.clear_data', '清空心跳数据') }}</el-button><el-button @click="toggleRefresh">{{ paused ? t('ground.monitor.resume_refresh', '恢复刷新') : t('ground.monitor.pause_refresh', '暂停刷新') }}</el-button><el-button :loading="loading" @click="refresh">{{ t('common.refresh', '刷新') }}</el-button></div></header>
     <el-alert v-if="heartbeatError" :title="heartbeatError" type="error" :closable="false" />
     <el-alert v-if="managementError" :title="managementError" type="error" closable @close="managementError = ''" />
@@ -268,3 +512,15 @@ const metrics = computed(() => {
 .heartbeat-page{display:flex;flex-direction:column;gap:12px;min-width:0}.heading{display:flex;justify-content:space-between;align-items:flex-start;gap:12px}.heading h2{font-size:22px;margin:0 0 4px}.subtitle{display:block;color:var(--el-text-color-regular);font-size:13px;margin-bottom:4px}.heading-actions{display:flex;justify-content:flex-end;gap:6px;flex-wrap:wrap}.muted{display:block;color:var(--el-text-color-secondary);font-size:12px}.state-banner{display:flex;align-items:center;gap:10px;padding:8px 12px;border-left:3px solid var(--el-color-info);background:var(--el-fill-color-light);font-size:13px}.state-banner span{color:var(--el-text-color-secondary)}.state-banner small{margin-left:auto;color:var(--el-text-color-secondary)}.state-running{border-color:var(--el-color-success)}.state-stale,.state-error{border-color:var(--el-color-warning)}.state-no_inventory,.state-disabled{border-color:var(--el-color-info)}.metrics{display:grid;grid-template-columns:repeat(7,minmax(0,1fr));gap:8px}.metrics>div{display:flex;flex-direction:column;gap:5px;padding:10px 12px;border:1px solid var(--el-border-color-lighter);background:var(--el-fill-color-light)}.metrics span{font-size:12px;color:var(--el-text-color-secondary)}.metrics b{font-size:22px}.view-tabs{display:flex;gap:6px}.filters{display:flex;align-items:center;gap:8px;flex-wrap:wrap;padding:9px;border:1px solid var(--el-border-color-lighter);background:var(--el-bg-color)}.filters .el-input{width:280px}.filters .el-select{width:150px}.train-list,.ap-list{display:flex;flex-direction:column;gap:6px}.train-row{display:grid;grid-template-columns:88px minmax(280px,1fr) minmax(280px,1fr) 150px;gap:8px;align-items:stretch;border-bottom:1px solid var(--el-border-color-lighter);padding:4px 0 10px}.train-row:focus-visible{outline:2px solid var(--el-color-primary);outline-offset:2px}.train-ident{display:flex;align-items:flex-start;justify-content:center;flex-direction:column;gap:4px;padding:6px}.train-ident strong{font-size:16px;overflow-wrap:anywhere}.train-ident small,.eyebrow{font-size:11px;color:var(--el-text-color-secondary)}.mr-card{min-width:0;padding:9px 10px;border:1px solid var(--el-border-color-light);border-radius:4px;cursor:pointer;background:var(--el-bg-color)}.mr-card:hover,.mr-card:focus-visible{border-color:var(--el-color-primary)}.mr-card-heading{display:flex;align-items:center;gap:8px}.mr-card-heading strong{font-size:14px}.more{margin-left:auto;border:0;background:transparent;color:var(--el-text-color-secondary);font-size:18px;cursor:pointer;padding:0 4px}.mr-name{display:flex;gap:8px;flex-wrap:wrap;margin-top:8px;overflow-wrap:anywhere}.mr-name span,.mr-meta,.absent span,.muted-value{color:var(--el-text-color-secondary);font-size:12px}.connection-context{margin-top:8px}.context-label{display:block;color:var(--el-text-color-secondary);font-size:11px;margin-bottom:4px}.tag-list{display:flex;gap:5px;flex-wrap:wrap}.more-tag{cursor:pointer}.mr-meta{display:flex;gap:10px;flex-wrap:wrap;margin-top:8px;font-size:11px}.absent{display:flex;align-items:center;gap:10px;cursor:default;background:var(--el-fill-color-light)}.train-summary{display:flex;flex-direction:column;justify-content:center;align-items:flex-start;gap:7px;font-size:12px;color:var(--el-text-color-secondary);padding:6px}.train-summary button,.train-actions button,.ap-row button{border:0;background:transparent;color:var(--el-color-primary);cursor:pointer;text-align:left;padding:0}.ap-row{display:grid;grid-template-columns:minmax(180px,1.4fr) 90px minmax(180px,1fr) minmax(150px,1fr) minmax(190px,1.2fr) 54px;gap:10px;align-items:center;padding:10px 8px;border-bottom:1px solid var(--el-border-color-lighter);font-size:12px}.ap-row:hover,.ap-row:focus-visible{background:var(--el-fill-color-light);outline:none}.ap-main{display:flex;flex-direction:column;gap:4px}.ap-main span,.ap-row>span{color:var(--el-text-color-secondary)}.ap-cell{display:flex;flex-direction:column;gap:3px}.empty{padding:32px;text-align:center;color:var(--el-text-color-secondary)}@media(max-width:1450px){.metrics{grid-template-columns:repeat(4,minmax(0,1fr))}.train-row{grid-template-columns:76px minmax(240px,1fr) minmax(240px,1fr) 132px}}@media(max-width:1200px){.metrics{grid-template-columns:repeat(3,minmax(0,1fr))}.train-row{grid-template-columns:72px minmax(210px,1fr) minmax(210px,1fr) 120px}}@media(max-width:800px){.metrics{grid-template-columns:repeat(2,minmax(0,1fr))}.heading-actions{width:100%;justify-content:flex-start}.train-row{grid-template-columns:1fr 1fr}.train-ident{grid-column:1/-1;flex-direction:row;justify-content:flex-start}.train-summary{grid-column:1/-1;flex-direction:row;align-items:center}.ap-row{grid-template-columns:1fr 1fr}.filters .el-input{width:100%}}@media(max-width:480px){.train-row{grid-template-columns:1fr}.train-ident{grid-column:auto}.train-summary{grid-column:auto;align-items:flex-start}.metrics{grid-template-columns:1fr}.ap-row{grid-template-columns:1fr}}
 </style>
 <style scoped>.train-row{grid-template-columns:88px minmax(280px,1fr) minmax(280px,1fr) 124px}.train-summary{align-items:center;text-align:center}.train-summary button{white-space:nowrap}@media(max-width:1450px){.train-row{grid-template-columns:76px minmax(240px,1fr) minmax(240px,1fr) 116px}}@media(max-width:1200px){.train-row{grid-template-columns:72px minmax(210px,1fr) minmax(210px,1fr) 108px}}</style>
+<style scoped>
+.native-heartbeat-page { padding: 4px 0; }
+.native-heartbeat-actions, .native-heartbeat-history-toolbar { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; }
+.native-heartbeat-metrics { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+.native-heartbeat-metrics small { font-size: 12px; font-weight: 400; }
+.native-heartbeat-table { width: 100%; border-collapse: collapse; }
+.native-heartbeat-table th, .native-heartbeat-table td { padding: 8px; border-bottom: 1px solid var(--el-border-color-lighter); text-align: left; }
+.native-heartbeat-history { display: flex; flex-direction: column; gap: 8px; padding-top: 8px; border-top: 1px solid var(--el-border-color-light); }
+.native-heartbeat-history header { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.native-heartbeat-history h3 { margin: 0; font-size: 16px; }
+@media(max-width: 800px) { .native-heartbeat-metrics { grid-template-columns: repeat(2, minmax(0, 1fr)); } .native-heartbeat-table { display: block; overflow-x: auto; } }
+</style>

@@ -716,22 +716,17 @@ it('opens the product Syslog view only through explicit navigation, keeps the ac
   wrapper.unmount()
 })
 
-it('opens Heartbeat only by explicit formal product navigation with the exact scope', async () => {
+it('does not expose the temporary Heartbeat validation view from device management', async () => {
   const siteId = '9007199254740993'
   const launchId = 'a'.repeat(32)
   mocks.listIntegerCatalogDevices.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
   mocks.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: siteId, launch_id: launchId, items: [], next_cursor: null, has_more: false })
-  const heartbeat = defineComponent({ props: { siteId: String, launchId: String }, setup(props) {
-    return () => h('div', { 'data-testid': 'scoped-heartbeat' }, `${props.siteId}/${props.launchId}`)
-  } })
   const wrapper = mount(V2IntegerDeviceManagementView, {
     props: { expectedSiteId: siteId, expectedLaunchId: launchId, persistentReadOnly: true, productSurface: true },
-    global: { stubs: { NcDataTable: tableStub, V2IntegerHeartbeatView: heartbeat, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
+    global: { stubs: { NcDataTable: tableStub, 'el-alert': true, 'el-empty': true, 'el-skeleton': true } },
   })
   await flushPromises()
-  expect(wrapper.find('[data-testid="scoped-heartbeat"]').exists()).toBe(false)
-  await wrapper.get('[data-testid="integer-product-heartbeat-tab"]').trigger('click')
-  expect(wrapper.get('[data-testid="scoped-heartbeat"]').text()).toBe(`${siteId}/${launchId}`)
+  expect(wrapper.find('[data-testid="integer-product-heartbeat-tab"]').exists()).toBe(false)
   expect(mocks.startIntegerQuickPing).not.toHaveBeenCalled()
   expect(mocks.getIntegerSyslogStatus).not.toHaveBeenCalled()
   wrapper.unmount()
