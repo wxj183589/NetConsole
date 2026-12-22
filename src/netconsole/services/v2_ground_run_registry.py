@@ -24,6 +24,7 @@ from netconsole.core.v2_collection_engine import (
     CollectionIssue, CollectionMode, CollectionProgress, SegmentState, TransferState,
 )
 from netconsole.core.v2_identity_contract import _hash, _uuid
+from netconsole.storage.v2_collection_file_raw import _fsync
 from netconsole.models.api.ground_unattended import (
     GROUND_V2_RUN_ID_PATTERN,
     GroundActionResponseDTO,
@@ -42,11 +43,13 @@ _SITE = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}")
 
 
 def _test_only() -> bool:
-    return os.name == "posix" and runtime_mode() is RuntimeMode.TEST and not production_write_allowed()
+    return os.name in {"posix", "nt"} and runtime_mode() is RuntimeMode.TEST and not production_write_allowed()
 
 
 def _private(info: os.stat_result, *, directory: bool = False) -> bool:
-    if info.st_uid != os.geteuid() or info.st_mode & 0o077:
+    if os.name != "nt" and (info.st_uid != os.geteuid() or info.st_mode & 0o077):
+        return False
+    if getattr(info, "st_file_attributes", 0) & 0x400:
         return False
     return stat.S_ISDIR(info.st_mode) if directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1
 
@@ -90,7 +93,10 @@ class GroundRunRegistry:
             directory_info = self.root.lstat()
             if not _private(directory_info, directory=True):
                 raise ValueError("private registry directory required")
-            self._dir_fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+            if os.name == "nt":
+                self._check_root()
+            else:
+                self._dir_fd = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
             self._check_root()
             self._lock_fd = self._open_lock()
             self._rows = self._load()
@@ -108,12 +114,29 @@ class GroundRunRegistry:
 
     def _check_root(self) -> None:
         info = self.root.lstat()
-        descriptor = os.fstat(self._dir_fd)
+        descriptor = os.fstat(self._dir_fd) if self._dir_fd is not None else None
         if (safe_path(self.root) != self.root or not _private(info, directory=True)
-                or (info.st_dev, info.st_ino) != (descriptor.st_dev, descriptor.st_ino)):
+                or descriptor is not None and (info.st_dev, info.st_ino) != (descriptor.st_dev, descriptor.st_ino)):
             raise ValueError("registry root identity is no longer valid")
 
     def _open_lock(self) -> int:
+        if os.name == "nt":
+            import msvcrt
+
+            path = self.root / _LOCK
+            fd = os.open(path, os.O_RDWR | os.O_CREAT | os.O_BINARY)
+            try:
+                if os.fstat(fd).st_size == 0:
+                    os.write(fd, b"0")
+                    os.fsync(fd)
+                os.lseek(fd, 0, os.SEEK_SET)
+                if not _private(os.fstat(fd)):
+                    raise ValueError("invalid registry lock file")
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            except BaseException:
+                os.close(fd)
+                raise
+            return fd
         import fcntl
 
         fd = os.open(_LOCK, os.O_RDWR | os.O_CREAT | os.O_NOFOLLOW | os.O_NONBLOCK, 0o600, dir_fd=self._dir_fd)
@@ -127,6 +150,17 @@ class GroundRunRegistry:
         return fd
 
     def _discard_stage(self) -> None:
+        if os.name == "nt":
+            path = self.root / _STAGE
+            try:
+                info = path.lstat()
+            except FileNotFoundError:
+                return
+            if not _private(info) or info.st_size > _MAX_BYTES:
+                raise ValueError("invalid staged registry")
+            path.unlink()
+            _fsync(self.root)
+            return
         try:
             info = os.stat(_STAGE, dir_fd=self._dir_fd, follow_symlinks=False)
         except FileNotFoundError:
@@ -138,7 +172,7 @@ class GroundRunRegistry:
 
     def _load(self) -> dict[str, GroundModeRunStatusDTO]:
         try:
-            content, _ = _ledger_bytes(self._dir_fd)
+            content, _ = _ledger_bytes_path(self.root) if os.name == "nt" else _ledger_bytes(self._dir_fd)
         except FileNotFoundError:
             return {}
         return _decode(content)
@@ -148,13 +182,21 @@ class GroundRunRegistry:
         payload = _encode(rows)
         if len(rows) > _MAX_ROWS or len(payload) > _MAX_BYTES:
             raise ValueError("registry ledger exceeds storage limit")
-        fd = os.open(_STAGE, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=self._dir_fd)
+        if os.name == "nt":
+            stage = self.root / _STAGE
+            fd = os.open(stage, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_BINARY)
+        else:
+            fd = os.open(_STAGE, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=self._dir_fd)
         with os.fdopen(fd, "wb") as stream:
             stream.write(payload)
             stream.flush()
             os.fsync(stream.fileno())
-        os.replace(_STAGE, _LEDGER, src_dir_fd=self._dir_fd, dst_dir_fd=self._dir_fd)
-        os.fsync(self._dir_fd)
+        if os.name == "nt":
+            os.replace(stage, self.root / _LEDGER)
+            _fsync(self.root)
+        else:
+            os.replace(_STAGE, _LEDGER, src_dir_fd=self._dir_fd, dst_dir_fd=self._dir_fd)
+            os.fsync(self._dir_fd)
         self._rows = rows
 
     def _commit(self, rows: dict[str, GroundModeRunStatusDTO]) -> None:
@@ -246,6 +288,16 @@ class GroundRunRegistry:
             if result.state not in _TERMINAL or run_id in self._workers:
                 raise GroundUnattendedError("GROUND_V2_RUN_NOT_TERMINAL", "任务尚无可确认的终态回执", status_code=409)
             try:
+                if os.name == "nt":
+                    _no_staging_path(self.root)
+                    data, file_pin = _ledger_bytes_path(self.root)
+                    lock_pin = _identity(os.fstat(self._lock_fd))
+                    _bound_file_path(self.root, _LOCK, lock_pin)
+                    _fsync(self.root)
+                    return GroundTerminalRunPin(
+                        authority_site, site, mode, run_id, sha256(data).hexdigest(),
+                        _identity(self.root.stat()), lock_pin, file_pin,
+                    )
                 _no_staging(self._dir_fd)
                 data, file_pin = _ledger_bytes(self._dir_fd)
                 if data != _encode(self._rows):
@@ -389,12 +441,24 @@ def _bound_file(directory: int, name: str, identity: tuple[int, int]) -> None:
         raise ValueError("registry file no longer matches its pin")
 
 
+def _bound_file_path(root: Path, name: str, identity: tuple[int, int]) -> None:
+    info = (root / name).lstat()
+    if not _private(info) or _identity(info) != identity:
+        raise ValueError("registry file no longer matches its pin")
+
+
 def _no_staging(directory: int) -> None:
     try:
         os.stat(_STAGE, dir_fd=directory, follow_symlinks=False)
     except FileNotFoundError:
         return
     raise ValueError("unconfirmed registry staging file exists")
+
+
+def _no_staging_path(root: Path) -> None:
+    path = root / _STAGE
+    if path.exists() or path.is_symlink():
+        raise ValueError("unconfirmed registry staging file exists")
 
 
 def _ledger_bytes(directory: int) -> tuple[bytes, tuple[int, int]]:
@@ -413,6 +477,24 @@ def _ledger_bytes(directory: int) -> tuple[bytes, tuple[int, int]]:
             _bound_file(directory, _LEDGER, pin)
         except FileNotFoundError as exc:
             raise ValueError("registry ledger vanished after opening") from exc
+        return content, pin
+
+
+def _ledger_bytes_path(root: Path) -> tuple[bytes, tuple[int, int]]:
+    path = root / _LEDGER
+    flags = os.O_RDONLY | os.O_BINARY
+    fd = os.open(path, flags)
+    with os.fdopen(fd, "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if not _private(before) or before.st_size > _MAX_BYTES:
+            raise ValueError("invalid registry ledger storage")
+        content = stream.read(_MAX_BYTES + 1)
+        after = os.fstat(stream.fileno())
+        if (len(content) != before.st_size or before.st_size != after.st_size
+                or before.st_mtime_ns != after.st_mtime_ns or before.st_ctime_ns != after.st_ctime_ns):
+            raise ValueError("registry ledger changed during read")
+        pin = _identity(before)
+        _bound_file_path(root, _LEDGER, pin)
         return content, pin
 
 
@@ -576,13 +658,44 @@ class GroundTerminalRunReader:
 
     def _check_directory(self, directory: int) -> None:
         info = self.root.lstat()
-        opened = os.fstat(directory)
+        opened = os.fstat(directory) if directory is not None else None
         if (safe_path(self.root) != self.root or not _private(info, directory=True)
-                or not _private(opened, directory=True) or _identity(info) != self.pin.directory_identity
-                or _identity(opened) != self.pin.directory_identity):
+                or opened is not None and (not _private(opened, directory=True)
+                                           or _identity(opened) != self.pin.directory_identity)
+                or _identity(info) != self.pin.directory_identity):
             raise ValueError("registry directory differs from pinned identity")
 
     def _read(self) -> GroundModeRunStatusDTO:
+        if os.name == "nt":
+            import msvcrt
+
+            self._check_directory(None)
+            lock_path = self.root / _LOCK
+            with lock_path.open("r+b") as lock:
+                handle = lock.fileno()
+                info = os.fstat(handle)
+                if not _private(info) or _identity(info) != self.pin.lock_identity:
+                    raise ValueError("registry lock differs from terminal pin")
+                lock.seek(0)
+                msvcrt.locking(handle, msvcrt.LK_NBLCK, 1)
+                try:
+                    _bound_file_path(self.root, _LOCK, self.pin.lock_identity)
+                    _no_staging_path(self.root)
+                    content, identity = _ledger_bytes_path(self.root)
+                    if identity != self.pin.ledger_identity or sha256(content).hexdigest() != self.pin.ledger_sha256:
+                        raise ValueError("registry ledger differs from terminal pin")
+                    row = _decode(content).get(self.pin.run_id)
+                    if (row is None or row.site_id != self.pin.site or row.mode is not self.pin.mode
+                            or row.state not in _TERMINAL):
+                        raise ValueError("no independently confirmed terminal row")
+                    self._check_directory(None)
+                    _bound_file_path(self.root, _LOCK, self.pin.lock_identity)
+                    _bound_file_path(self.root, _LEDGER, self.pin.ledger_identity)
+                    _no_staging_path(self.root)
+                    return row
+                finally:
+                    lock.seek(0)
+                    msvcrt.locking(handle, msvcrt.LK_UNLCK, 1)
         import fcntl
         directory = os.open(self.root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
         try:

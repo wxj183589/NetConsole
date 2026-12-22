@@ -1,4 +1,4 @@
-"""File-only transfer of sealed V2 evidence in a private POSIX TEST workspace.
+"""File-only transfer of sealed V2 evidence in a private isolated TEST workspace.
 
 Not an 8.6 Collection Bundle, import tool, live endpoint, or proof of sender identity.
 """
@@ -114,10 +114,10 @@ class SealedTransferReport:
 
 def _guard(path: Path) -> None:
     active = os.environ.get("NETCONSOLE_DATA_ROOT", "")
-    if (os.name != "posix" or runtime_mode() is not RuntimeMode.TEST
+    if (os.name not in {"posix", "nt"} or runtime_mode() is not RuntimeMode.TEST
             or os.environ.get("NETCONSOLE_ALLOW_PRODUCTION_WRITE") != "0"
             or not active or not Path(active).is_absolute()):
-        raise ValueError("sealed transfer requires isolated POSIX TEST")
+        raise ValueError("sealed transfer requires isolated TEST")
     base = safe_path(repository_workspace_root() / "test-data" / "NetConsole" / "_runs")
     parent = safe_path(path.parent)
     data_root = safe_path(Path(active))
@@ -131,6 +131,13 @@ def _guard(path: Path) -> None:
     # A matching site/stream pin identifies evidence, not the run entitled to read it.
     if not data_root.is_relative_to(parent.parent):
         raise ValueError("transfer directory does not belong to the active TEST run")
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        if stat.S_ISLNK(info.st_mode) or getattr(info, "st_file_attributes", 0) & 0x400:
+            raise FileExistsError("transfer destination is a reparse point")
     _directory(parent.parent)
     _directory(parent)
 
@@ -155,8 +162,10 @@ def _stamp(info: os.stat_result) -> tuple[int, ...]:
 def _size_hash(file: BinaryIO) -> tuple[int, str]:
     info = os.fstat(file.fileno())
     if (
-        not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
-        or stat.S_IMODE(info.st_mode) != 0o600 or not 0 < info.st_size <= _MAX_ZIP
+        not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+        or os.name != "nt" and info.st_uid != os.geteuid()
+        or os.name != "nt" and stat.S_IMODE(info.st_mode) != 0o600
+        or not 0 < info.st_size <= _MAX_ZIP
     ):
         raise ValueError("unsafe or oversized private transfer archive")
     file.seek(0)
@@ -348,7 +357,8 @@ def verify_sealed_transfer(
     if type(expected) is not SealedTransferPin or shard is not None and type(shard) is not RegisteredShardProfile:
         raise ValueError("independent transfer pin and typed optional shard profile required")
     try:
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(path, flags), "rb") as file:
             return _verified(file, pin=expected, shard=shard)
     except (BadZipFile, struct.error, binascii.Error, KeyError, TypeError, RecursionError) as exc:
         raise ValueError("invalid sealed V2 transfer archive") from exc
@@ -389,7 +399,8 @@ def _read_enrolled(path, expected, *, count, byte_limit, shard=None):
         raise ValueError("independent transfer pin required")
     items: list[Received] = []
     try:
-        with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as file:
+        flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        with os.fdopen(os.open(path, flags), "rb") as file:
             report = _verified(file, pin=expected, collected=items, byte_limit=byte_limit, count=count, shard=shard)
     except (BadZipFile, struct.error, binascii.Error, KeyError, TypeError, RecursionError) as exc:
         raise ValueError("invalid sealed V2 transfer archive") from exc

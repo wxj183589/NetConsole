@@ -35,11 +35,47 @@ def _wire(value) -> bytes:
 def _directory(path: Path) -> None:
     path = safe_path(path)
     info = path.stat()
-    if not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700:
+    if not stat.S_ISDIR(info.st_mode) or _is_reparse(info):
+        raise ValueError("requires an owner-private TEST directory")
+    if os.name != "nt" and (info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o700):
         raise ValueError("requires an owner-private TEST directory")
 
 
+def _is_reparse(info: os.stat_result) -> bool:
+    return bool(getattr(info, "st_file_attributes", 0) & 0x400)
+
+
+def _owned(info: os.stat_result) -> bool:
+    return os.name == "nt" or info.st_uid == os.geteuid()
+
+
 def _fsync(path: Path) -> None:
+    if os.name == "nt":
+        import ctypes
+        from ctypes import wintypes
+
+        kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+        create = kernel.CreateFileW
+        create.argtypes = [
+            wintypes.LPCWSTR, wintypes.DWORD, wintypes.DWORD, wintypes.LPVOID,
+            wintypes.DWORD, wintypes.DWORD, wintypes.HANDLE,
+        ]
+        create.restype = wintypes.HANDLE
+        flush = kernel.FlushFileBuffers
+        flush.argtypes = [wintypes.HANDLE]
+        flush.restype = wintypes.BOOL
+        close = kernel.CloseHandle
+        close.argtypes = [wintypes.HANDLE]
+        close.restype = wintypes.BOOL
+        handle = create(str(path), 0xC0000000, 0x00000007, None, 3, 0x02000000, None)
+        if handle == ctypes.c_void_p(-1).value:
+            raise ctypes.WinError(ctypes.get_last_error())
+        try:
+            if not flush(handle):
+                raise ctypes.WinError(ctypes.get_last_error())
+        finally:
+            close(handle)
+        return
     fd = os.open(path, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
     try:
         os.fsync(fd)
@@ -48,12 +84,10 @@ def _fsync(path: Path) -> None:
 
 
 def _read(path: Path, limit: int) -> bytes:
-    with os.fdopen(os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK), "rb") as handle:
+    flags = os.O_RDONLY | getattr(os, "O_BINARY", 0) | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    with os.fdopen(os.open(path, flags), "rb") as handle:
         info = os.fstat(handle.fileno())
-        if (
-            not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or info.st_uid != os.geteuid()
-            or info.st_size > limit
-        ):
+        if not stat.S_ISREG(info.st_mode) or _is_reparse(info) or info.st_nlink != 1 or not _owned(info) or info.st_size > limit:
             raise ValueError("unsafe or oversized durable file")
         data = handle.read(limit + 1)
         if len(data) != info.st_size:
@@ -100,11 +134,11 @@ class FileReceiptSink:
     def _guard(self) -> None:
         active = os.environ.get("NETCONSOLE_DATA_ROOT", "")
         if (
-            os.name != "posix" or runtime_mode() is not RuntimeMode.TEST
+            os.name not in {"posix", "nt"} or runtime_mode() is not RuntimeMode.TEST
             or os.environ.get("NETCONSOLE_ALLOW_PRODUCTION_WRITE") != "0"
             or not active or not Path(active).is_absolute()
         ):
-            raise ValueError("explicit isolated POSIX TEST configuration required")
+            raise ValueError("explicit isolated TEST configuration required")
         base = safe_path(repository_workspace_root() / "test-data" / "NetConsole" / "_runs")
         root = safe_path(self.root)
         active_root = safe_path(Path(active))

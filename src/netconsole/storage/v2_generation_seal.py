@@ -17,7 +17,7 @@ from netconsole.storage.v2_collection_file_raw import (
     _MAX_RESPONSE,
     _SOURCE_DESCRIPTOR,
     _SOURCE_DESCRIPTOR_LIMIT,
-    FileReceiptSink,
+    FileReceiptSink, _is_reparse, _owned,
     _fsync,
     _read,
     _wire,
@@ -71,8 +71,8 @@ def _summary(
                 # A killed sealer before rename may leave one private staged marker.
                 # It is not a receipt and never authorizes publication.
                 info = entry.stat(follow_symlinks=False)
-                if (ignored_stage or not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                        or info.st_uid != os.geteuid() or stat.S_IMODE(info.st_mode) != 0o600
+                if (ignored_stage or not stat.S_ISREG(info.st_mode) or _is_reparse(info) or info.st_nlink != 1
+                        or not _owned(info) or (os.name != "nt" and stat.S_IMODE(info.st_mode) != 0o600)
                         or info.st_size > _MAX_SEAL):
                     raise ValueError("unexpected seal staging artifact")
                 ignored_stage = True
