@@ -181,9 +181,13 @@ it('uses real mature table, tree, confirmation and site pages with same-IP addre
     if (url.pathname === '/api/v2/integer/catalog/organizations') return Promise.resolve(page(rows(boundSite)))
     if (url.pathname === '/api/v2/integer/catalog/site-profile') return Promise.resolve({ ...scope,
       site_profile: { site_id: boundSite, display_name: boundSite === siteA ? 'Site A' : 'Site B', line_org_id: 1 } })
-    if (url.pathname === '/api/v2/integer/catalog/devices') return Promise.resolve(page(
-      !url.searchParams.has('org_id') || url.searchParams.get('org_id') === otherA ? deviceRows() : [],
-    ))
+    if (url.pathname === '/api/v2/integer/catalog/devices') {
+      const allRows = !url.searchParams.has('org_id') || url.searchParams.get('org_id') === otherA ? deviceRows() : []
+      const search = url.searchParams.get('search')
+      if (search) return Promise.resolve(page(allRows.filter(row => row.name.includes(search))))
+      if (url.searchParams.get('after_id') === '11') return Promise.resolve(page(allRows.slice(1)))
+      return Promise.resolve({ ...page(allRows.slice(0, 1)), next_cursor: allRows.length > 1 ? '11' : null, has_more: allRows.length > 1 })
+    }
     if (/^\/api\/v2\/integer\/catalog\/devices\/1[12]$/.test(url.pathname)) return Promise.resolve({ ...scope,
       device: deviceRows().find(row => url.pathname.endsWith('/' + row.device_id)),
       controller_id: null, controller_name: null, addresses: page([
@@ -238,10 +242,25 @@ it('uses real mature table, tree, confirmation and site pages with same-IP addre
   await nodes[0].trigger('click'); await settle()
   expect(m.request.mock.calls.some(([path]) => String(path).includes('org_id=' + targetA))).toBe(true)
   await router.push('/network/devices'); await settle()
-  const checks = wrapper.findAll('.el-table__body input[type="checkbox"]')
-  expect(checks).toHaveLength(2)
-  await checks[0].setValue(true); await settle()
-  await checks[1].setValue(true); await settle()
+  function currentCheckbox() {
+    const checks = wrapper.findAll<HTMLInputElement>('.el-table__body input[type="checkbox"]')
+    expect(checks).toHaveLength(1)
+    return checks[0]
+  }
+  await currentCheckbox().setValue(true); await settle()
+  expect(wrapper.text()).toContain('已选 1 台 · 本页 1 台')
+  await click('下一页')
+  expect(wrapper.text()).toContain('已选 1 台 · 本页 0 台')
+  expect(currentCheckbox().element.checked).toBe(false)
+  await currentCheckbox().setValue(true); await settle()
+  expect(wrapper.text()).toContain('已选 2 台 · 本页 1 台')
+  await click('上一页')
+  expect(currentCheckbox().element.checked).toBe(true)
+  await wrapper.get('input[aria-label="搜索名称或地址"]').setValue('Device A 2')
+  await click('搜索')
+  expect(wrapper.text()).toContain('Device A 2')
+  expect(wrapper.text()).toContain('已选 2 台 · 本页 1 台')
+  expect(currentCheckbox().element.checked).toBe(true)
   await click('逐项退役')
   expect(wrapper.text()).toContain('确定逐项退役所选 2 台设备')
   expect(wrapper.text()).toContain('Device A 1')

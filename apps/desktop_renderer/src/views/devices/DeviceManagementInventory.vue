@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, inject, onBeforeUnmount, onMounted, ref, watch } from 'vue'
+import { computed, inject, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { routerKey } from 'vue-router'
 import { Edit, MoreFilled, Plus, Refresh, View } from '@element-plus/icons-vue'
 import ContextPanel from '../../components/workspace/ContextPanel.vue'
@@ -28,11 +28,88 @@ const labels: Record<string, string> = { switch: '交换机', ac: '无线控制�
 const organizationName = (row: InventoryDevice) => row.org_id === null ? '未分组' : names.value.get(String(row.org_id)) ?? '组织待核实'
 const writer = useDeviceInventoryWrite(props, () => load(true))
 const { capability, busy, state, visible, mode, form, editorLoading, permitted, refreshCapability, openCreate, openEdit, save, retire, retireBatch, batchRetireSummary } = writer
+// Keep user-selected immutable identity snapshots across ordinary keyset pages
+// and filters, never across an owner/launch switch. Only current-page events
+// may add or remove current-page rows.
 const selection = ref<InventoryDevice[]>([])
-watch(rows, () => { selection.value = [] })
+const selectionNotice = ref('')
+const inventoryTable = ref<{ clearSelection?: () => void; toggleRowSelection?: (row: InventoryDevice, selected?: boolean) => void }>()
 const canWrite = computed(() => capability.value.create || capability.value.update || capability.value.retire)
+const currentPageIds = computed(() => new Set(rows.value.map(row => identity(row.device_id))))
+const selectedOnPage = computed(() => selection.value.filter(row => currentPageIds.value.has(identity(row.device_id))).length)
+let selectionRestoreGeneration = 0
+let restoringSelection = false
+
+function snapshotMatches(before: InventoryDevice, after: InventoryDevice): boolean {
+  return identity(before.device_id) === identity(after.device_id) && before.name === after.name
+    && before.kind === after.kind && identity(before.org_id) === identity(after.org_id)
+    && before.retired === after.retired && before.primary_address === after.primary_address
+    && before.backup_address === after.backup_address
+}
+
+async function restorePageSelection() {
+  const generation = ++selectionRestoreGeneration
+  restoringSelection = true
+  await nextTick()
+  if (generation !== selectionRestoreGeneration) return
+  const table = inventoryTable.value
+  if (table && canWrite.value) {
+    const byId = new Map(rows.value.map(row => [identity(row.device_id), row]))
+    const valid = selection.value.filter(row => {
+      const current = byId.get(identity(row.device_id))
+      return !current || snapshotMatches(row, current)
+    })
+    if (valid.length !== selection.value.length) {
+      selectionNotice.value = '部分所选设备资料已变化，已取消这些选择，请重新核对。'
+      selection.value = valid
+    }
+    const selectedIds = new Set(valid.map(row => identity(row.device_id)))
+    table.clearSelection?.()
+    for (const row of rows.value) {
+      if (selectedIds.has(identity(row.device_id))) table.toggleRowSelection?.(row, true)
+    }
+  }
+  await nextTick()
+  if (generation === selectionRestoreGeneration) restoringSelection = false
+}
+
+function clearSelection() {
+  selection.value = []
+  selectionNotice.value = ''
+  void restorePageSelection()
+}
+function updateSelection(currentRows: InventoryDevice[]) {
+  if (restoringSelection || loading.value || busy.value || !canWrite.value) return
+  const byId = new Map(rows.value.map(row => [identity(row.device_id), row]))
+  const retained = selection.value.filter(row => !byId.has(identity(row.device_id)))
+  const seen = new Set<string>()
+  for (const row of currentRows) {
+    const id = identity(row.device_id)
+    const actual = byId.get(id)
+    if (!actual || actual.retired || seen.has(id) || !snapshotMatches(row, actual)) continue
+    seen.add(id)
+    retained.push({ ...actual })
+  }
+  if (retained.length > 100) {
+    selectionNotice.value = '最多选择 100 台设备，本次超限选择未保存。'
+    void restorePageSelection()
+    return
+  }
+  selection.value = retained
+  selectionNotice.value = ''
+}
+
+watch(rows, () => { void restorePageSelection() }, { flush: 'sync' })
+watch(inventoryTable, () => { void restorePageSelection() })
+watch(canWrite, value => {
+  if (value) void restorePageSelection()
+  else clearSelection()
+}, { flush: 'sync' })
+watch(() => [props.expectedSiteId, props.expectedLaunchId], clearSelection, { flush: 'sync' })
+onBeforeUnmount(() => { selectionRestoreGeneration++; selection.value = [] })
 const columns = computed<NcTableColumn<InventoryDevice>[]>(() => [
-  ...(canWrite.value ? [{ key: 'selection', label: '', type: 'selection' as const, valueType: 'selection' as const, fixed: 'left' as const, hideable: false }] : []),
+  ...(canWrite.value ? [{ key: 'selection', label: '', type: 'selection' as const, valueType: 'selection' as const, fixed: 'left' as const, hideable: false,
+    columnAttrs: { selectable: (row: InventoryDevice) => !row.retired && !busy.value } }] : []),
   { key: 'name', label: '设备名称', valueType: 'name', fixed: 'left', stretch: 'priority', stretchWeight: 5, minWidth: 220, maxWidth: 680 },
   { key: 'primary_address', label: '管理 IP', valueType: 'ip', minWidth: 160, stretch: 'normal', displayValue: row => row.primary_address ?? '—' },
   { key: 'backup_address', label: '备用管理 IP', valueType: 'ip', minWidth: 160, stretch: 'normal', displayValue: row => row.backup_address ?? '—' },
@@ -181,11 +258,14 @@ function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
         </div>
         <p v-if="batchRetireSummary" class="content-card device-batch-bar" role="status">{{ batchRetireSummary }}</p>
         <div v-if="selection.length" class="content-card device-batch-bar" role="group" aria-label="已选设备操作">
-          <span>已选 {{ selection.length }} 台</span>
-          <el-button :icon="Edit" :disabled="selection.length !== 1 || selection[0].retired || !capability.update || busy" @click="openEdit(selection[0])">编辑</el-button>
-          <el-button type="danger" plain :disabled="selection.length > 100 || selection.some(row => row.retired) || !capability.retire || busy" @click="selection.length === 1 ? retire(selection[0]) : retireBatch(selection)">{{ selection.length === 1 ? '退役' : '逐项退役' }}</el-button>
+          <span>已选 {{ selection.length }} 台 · 本页 {{ selectedOnPage }} 台</span>
+          <el-button link :disabled="busy" @click="clearSelection">清空选择</el-button>
+          <el-button :icon="Edit" :disabled="selection.length !== 1 || selectedOnPage !== 1 || selection[0].retired || !capability.update || busy || loading" @click="openEdit(selection[0])">编辑</el-button>
+          <el-button type="danger" plain :disabled="selection.length > 100 || (selection.length === 1 && selectedOnPage !== 1) || selection.some(row => row.retired) || !capability.retire || busy || loading" @click="selection.length === 1 ? retire(selection[0]) : retireBatch(selection)">{{ selection.length === 1 ? '退役' : '逐项退役' }}</el-button>
           <small v-if="selection.length > 1">逐项核验退役，非原子批处理；其他批量写入尚未接管。</small>
+          <small v-else-if="selectedOnPage === 0">单台编辑、退役需返回该设备所在页面核对。</small>
         </div>
+        <p v-if="selectionNotice" class="content-card device-batch-bar" role="status">{{ selectionNotice }}</p>
         <div class="content-card filters filters--compact">
           <div class="filter-core-row inventory-filter-row">
             <el-input v-model="searchInput" maxlength="100" clearable aria-label="搜索名称或地址"
@@ -203,8 +283,8 @@ function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
           <div class="device-table-host" tabindex="-1">
             <el-skeleton v-if="loading && !loaded" :rows="6" />
             <el-empty v-else-if="!rows.length" :description="error ? '设备资料暂不可用' : '没有符合条件的设备'" />
-            <NcDataTable v-else :stripe="false" compact table-id="device-inventory-v2" route-key="/devices"
-              :data="rows" :columns="columns" row-key="device_id" height="100%" @selection-change="selection = $event" @row-dblclick="openDetail($event)">
+            <NcDataTable v-else ref="inventoryTable" :stripe="false" compact table-id="device-inventory-v2" route-key="/devices"
+              :data="rows" :columns="columns" row-key="device_id" height="100%" @selection-change="updateSelection" @row-dblclick="openDetail($event)">
               <template #cell-retired="{ row }"><span class="device-status-pill" :data-tone="row.retired ? 'warning' : 'info'">{{ row.retired ? '已退役' : '在库' }}</span></template>
               <template #cell-actions="{ row }">
                 <div class="device-row-actions">
