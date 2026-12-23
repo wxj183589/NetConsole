@@ -216,6 +216,9 @@ const nativeAcUncertain = ref<Record<string,string>>({})
 const nativeAcPending = ref<Record<string,string>>({})
 const nativeAcRecoverBusy = ref(false)
 const nativeAcBatchSelection = ref<InventoryDevice[]>([])
+type NativeAcBatchAddress = { address_id: IntegerWireId; role: 'PRIMARY' | 'BACKUP'; address: string }
+const nativeAcBatchAddresses = ref<Record<string, NativeAcBatchAddress[]>>({})
+const nativeAcBatchAddressByDevice = ref<Record<string, string>>({})
 const nativeAcBatchStatus = ref<AcResourceBatchStatus | null>(null)
 const nativeAcBatchHistoryTarget = ref<AcResourceBatchStatus['items'][number] | null>(null)
 const nativeAcBatchBusy = ref(false)
@@ -729,6 +732,8 @@ function resetNativeAcBatch(): void {
   nativeAcBatchRequest = undefined
   clearNativeAcBatchTimer()
   nativeAcBatchSelection.value = []
+  nativeAcBatchAddresses.value = {}
+  nativeAcBatchAddressByDevice.value = {}
   nativeAcBatchStatus.value = null
   nativeAcBatchHistoryTarget.value = null
   nativeAcBatchBusy.value = false
@@ -739,13 +744,61 @@ function toggleNativeAcBatchSelection(row: InventoryDevice): void {
   if (nativeAcBatchActive.value || nativeAcBatchBusy.value || row.retired) return
   const id = nativeId(row.device_id)
   const index = nativeAcBatchSelection.value.findIndex(item => nativeId(item.device_id) === id)
-  if (index >= 0) nativeAcBatchSelection.value.splice(index, 1)
-  else if (nativeAcBatchSelection.value.length < 1000) nativeAcBatchSelection.value.push(row)
+  if (index >= 0) {
+    nativeAcBatchSelection.value.splice(index, 1)
+    const nextAddresses = { ...nativeAcBatchAddresses.value }
+    delete nextAddresses[id]
+    nativeAcBatchAddresses.value = nextAddresses
+    const nextSelected = { ...nativeAcBatchAddressByDevice.value }
+    delete nextSelected[id]
+    nativeAcBatchAddressByDevice.value = nextSelected
+  } else if (nativeAcBatchSelection.value.length < 1000) {
+    nativeAcBatchSelection.value.push(row)
+    void loadNativeAcBatchAddresses(row)
+  }
 }
 
 function nativeAcBatchSelected(row: InventoryDevice): boolean {
   const id = nativeId(row.device_id)
   return nativeAcBatchSelection.value.some(item => nativeId(item.device_id) === id)
+}
+
+function nativeAcBatchAddressesFor(row: InventoryDevice): readonly NativeAcBatchAddress[] {
+  return nativeAcBatchAddresses.value[nativeId(row.device_id)] || []
+}
+
+function setNativeAcBatchAddress(row: InventoryDevice, addressId: string): void {
+  const id = nativeId(row.device_id)
+  if (nativeAcBatchAddressesFor(row).some(address => String(address.address_id) === addressId)) {
+    nativeAcBatchAddressByDevice.value = { ...nativeAcBatchAddressByDevice.value, [id]: addressId }
+  }
+}
+
+async function loadNativeAcBatchAddresses(row: InventoryDevice): Promise<void> {
+  const scope = nativeScope.value
+  const id = nativeId(row.device_id)
+  if (!scope || !nativeAcBatchSelected(row)) return
+  try {
+    const detail = await getIntegerInventoryDetail(scope.siteId, id)
+    if (!nativeAcBatchSelected(row) || scope !== nativeScope.value || String(detail.site_id) !== scope.siteId
+      || detail.launch_id !== scope.launchId || nativeId(detail.device.device_id) !== id
+      || detail.device.kind !== 'ac' || detail.device.retired || detail.addresses.has_more) throw new Error('选定 AC 或管理地址已变化')
+    const addresses = detail.addresses.items.filter((address): address is NativeAcBatchAddress =>
+      validIntegerId(String(address.address_id)) && ['PRIMARY', 'BACKUP'].includes(address.role)
+      && typeof address.address === 'string' && address.address.length > 0,
+    ).map(address => ({ address_id: nativeId(address.address_id), role: address.role as NativeAcBatchAddress['role'], address: address.address }))
+    if (!addresses.length) throw new Error(`AC ${row.name} 没有可用管理地址`)
+    nativeAcBatchAddresses.value = { ...nativeAcBatchAddresses.value, [id]: addresses }
+    const current = nativeAcBatchAddressByDevice.value[id]
+    if (!addresses.some(address => String(address.address_id) === current)) {
+      const preferred = addresses.find(address => address.role === 'PRIMARY') || addresses[0]
+      nativeAcBatchAddressByDevice.value = { ...nativeAcBatchAddressByDevice.value, [id]: String(preferred.address_id) }
+    }
+  } catch (cause) {
+    if (nativeAcBatchSelected(row) && scope === nativeScope.value) {
+      nativeAcBatchError.value = cause instanceof Error ? cause.message : 'AC 管理地址读取失败，批量采集未启动'
+    }
+  }
 }
 
 function nativeAcBatchStateLabel(state: AcResourceBatchStatus['items'][number]['state']): string {
@@ -809,9 +862,14 @@ async function startNativeAcResourceBatch(): Promise<void> {
       if (!selectedRow || String(detail.site_id) !== scope.siteId || detail.launch_id !== scope.launchId
         || nativeId(detail.device.device_id) !== nativeId(selectedRow.device_id) || detail.device.kind !== 'ac'
         || detail.device.retired || detail.addresses.has_more) throw new Error('选定 AC 或管理地址已变化，批量采集未启动')
-      const primary = detail.addresses.items.filter(address => address.role === 'PRIMARY')
-      const backup = detail.addresses.items.filter(address => address.role === 'BACKUP')
-      const address = primary.length === 1 ? primary[0] : primary.length === 0 && backup.length === 1 ? backup[0] : undefined
+      const registered = detail.addresses.items.filter((address): address is NativeAcBatchAddress =>
+        validIntegerId(String(address.address_id)) && ['PRIMARY', 'BACKUP'].includes(address.role)
+        && typeof address.address === 'string' && address.address.length > 0,
+      ).map(address => ({ address_id: nativeId(address.address_id), role: address.role as NativeAcBatchAddress['role'], address: address.address }))
+      if (!registered.length) throw new Error(`AC ${selectedRow.name} 没有可用管理地址，批量采集未启动`)
+      const selectedAddressId = nativeAcBatchAddressByDevice.value[nativeId(selectedRow.device_id)]
+      const address = registered.find(item => String(item.address_id) === selectedAddressId)
+        || registered.find(item => item.role === 'PRIMARY') || registered[0]
       if (!address || !address.address || !['PRIMARY', 'BACKUP'].includes(address.role)) throw new Error(`AC ${selectedRow.name} 没有唯一可用管理地址，批量采集未启动`)
       return { ac_id: nativeId(detail.device.device_id), address_id: nativeId(address.address_id), role: address.role, address: address.address }
     })
@@ -964,6 +1022,8 @@ function invalidateNativeAc(): void {
   nativeAcError.value = ''
   nativeAcCursors.value = [undefined]
   nativeAcBatchSelection.value = []
+  nativeAcBatchAddresses.value = {}
+  nativeAcBatchAddressByDevice.value = {}
   resetNativeAp()
 }
 async function loadNativeControllers(cursors: (IntegerWireId | undefined)[] = [undefined]): Promise<void> {
@@ -1704,6 +1764,17 @@ function formatBytes(value: number): string {
           <el-tag v-for="(ac, index) in nativeAcBatchSelection" :key="nativeRowKey(ac)" :closable="!nativeAcBatchActive && !nativeAcBatchBusy" @close="nativeAcBatchSelection.splice(index, 1)">
             {{ ac.name }} · {{ ac.primary_address || ac.backup_address || '未登记地址' }}
           </el-tag>
+          <div v-for="ac in nativeAcBatchSelection" :key="`batch-address-${nativeRowKey(ac)}`" class="native-ac-batch-address">
+            <label :for="`native-ac-batch-address-${nativeRowKey(ac)}`">{{ ac.name }} 管理地址</label>
+            <select :id="`native-ac-batch-address-${nativeRowKey(ac)}`" :data-testid="`native-ac-batch-address-${nativeRowKey(ac)}`"
+              :value="nativeAcBatchAddressByDevice[nativeId(ac.device_id)] || ''" :disabled="nativeAcBatchActive || nativeAcBatchBusy || !nativeAcBatchAddressesFor(ac).length"
+              @change="setNativeAcBatchAddress(ac, ($event.target as HTMLSelectElement).value)">
+              <option v-if="!nativeAcBatchAddressesFor(ac).length" value="">正在读取已登记地址…</option>
+              <option v-for="address in nativeAcBatchAddressesFor(ac)" :key="String(address.address_id)" :value="String(address.address_id)">
+                {{ address.role === 'PRIMARY' ? 'PRIMARY 主用' : 'BACKUP 备用' }} · {{ address.address }}
+              </option>
+            </select>
+          </div>
         </div>
         <el-alert v-if="nativeAcBatchError" :title="nativeAcBatchError" type="warning" :closable="false" />
         <table v-if="nativeAcBatchStatus?.items.length" data-testid="native-ac-resource-batch-results">
