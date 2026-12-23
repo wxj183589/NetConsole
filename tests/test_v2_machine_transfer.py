@@ -1281,6 +1281,8 @@ def test_mr_mesh_return_verifies_original_command_and_host_positive_observations
     assert host.enroll_source_generation(source)==generation
     host.save_device("other device",kind="switch")
     resource=_resource(slot.target.device_id,"returned MR","mr",None);resource["backup_address"]=slot.address
+    # Model a delayed terminal acknowledgement; history must still use original receipt time.
+    facts[0]={**facts[0],"terminal_at_ns":facts[0]["observed_at_ns"]+1_000_000_000}
     package=tmp_path/"mr-return.zip"
     report=transfer.export_machine_return(package,site_id=sender.site_id,source_id=source,generation_id=generation,
         base_revision=0,revision=1,resources=[resource],facts=facts,raw=raws)
@@ -1346,6 +1348,16 @@ def test_mr_mesh_return_verifies_original_command_and_host_positive_observations
         assert result.status_code==200,result.text
         assert result.json()["evidence"]=="MACHINE_RETURN_RECONCILED"
         assert len(result.json()["items"])==1 and result.json()["items"][0]["task_id"]==str(bound.task_id)
+        received=facts[0]["observed_at_ns"]
+        selection=params|{"role":"BACKUP","from_ns":str(received-1),"before_ns":str(received+1)}
+        observed=client.get(url+"/observations",params=selection,headers=headers)
+        assert observed.status_code==200,observed.text
+        command,=observed.json()["items"]
+        assert command["received_ns"]==str(received) and command["terminal_at_ns"]==str(bound.observed_at_ns)
+        assert int(command["terminal_at_ns"])>received
+        assert command["observations"][0]["rssi"]==51
+        assert observed.json()["evidence"]=="MACHINE_RETURN_TASKS_RAW_FACTS_RECONCILED"
+        assert client.get(url+"/observations",params=selection|{"role":"PRIMARY"},headers=headers).status_code==403
         result=client.get(f"{url}/{bound.task_id}/raw",params=params,headers=headers)
         assert result.status_code==200,result.text
         assert result.content==payload and result.headers["x-netconsole-raw-payload-sha256"]==sha256(payload).hexdigest()
@@ -1391,6 +1403,8 @@ def test_ac_mesh_return_verifies_original_command_and_host_positive_observations
     assert host.enroll_source_generation(source)==generation
     host.save_device("other device",kind="switch")
     resource=_resource(slot.target.ac_id,"returned AC","ac",None);resource["backup_address"]=slot.address
+    # Model a delayed terminal acknowledgement; history must still use original receipt time.
+    facts[0]={**facts[0],"terminal_at_ns":facts[0]["observed_at_ns"]+1_000_000_000}
     package=tmp_path/"ac-return.zip"
     report=transfer.export_machine_return(package,site_id=sender.site_id,source_id=source,generation_id=generation,
         base_revision=0,revision=1,resources=[resource],facts=facts,raw=raws)
@@ -1472,6 +1486,16 @@ def test_ac_mesh_return_verifies_original_command_and_host_positive_observations
         result=client.get(url,params=params|window,headers=headers)
         assert result.status_code==200,result.text
         assert result.json()["evidence"]=="MACHINE_RETURN_RECONCILED" and result.json()["items"][0]["operation"]=="AC_MESH_LINK"
+        received=facts[0]["observed_at_ns"]
+        selection=params|{"role":"BACKUP","from_ns":str(received-1),"before_ns":str(received+1)}
+        observed=client.get(url+"/observations",params=selection,headers=headers)
+        assert observed.status_code==200,observed.text
+        command,=observed.json()["items"]
+        assert command["received_ns"]==str(received) and command["terminal_at_ns"]==str(item.observed_at_ns)
+        assert int(command["terminal_at_ns"])>received
+        assert command["observations"][0]["rssi"]==-52
+        assert observed.json()["evidence"]=="MACHINE_RETURN_TASKS_RAW_FACTS_RECONCILED"
+        assert client.get(url+"/observations",params=selection|{"role":"PRIMARY"},headers=headers).status_code==403
         result=client.get(f"{url}/{item.task_id}/raw",params=params,headers=headers)
         assert result.status_code==200,result.text
         assert result.content==payload and result.headers["x-netconsole-raw-payload-sha256"]==sha256(payload).hexdigest()

@@ -6,22 +6,23 @@ export type MrHistoryTarget = Omit<HistorySelection,'kind'>
 export interface MrHistoryCursor { received_ns:string; task_id:string|number }
 export interface MrObservation {ordinal:number;peer_name:string;peer_mac:string;bssid:string;interface:string;reported_link_state:string;rssi:number;radio_mode:string;reported_online_time:string}
 export interface AcObservation {ordinal:number;device_clock:string|null;local_ap_name:string;peer_name:string;peer_mac:string;local_mac:string;reported_link_state:string;rssi:number|null;rx_packets:string|number;tx_packets:string|number}
-export interface MrCommand extends MrHistoryCursor {session_id:string|number;source_id:string|number;generation_id:string|number;observed_address:string;observations:(MrObservation|AcObservation)[]}
+export interface MrCommand extends MrHistoryCursor {terminal_at_ns?:string;session_id:string|number;source_id:string|number;generation_id:string|number;observed_address:string;observations:(MrObservation|AcObservation)[]}
 interface MrPage {site_id:string|number;launch_id:string;device_id:string|number;address_id:string|number;role:string;operation:string;from_ns:string;before_ns:string;evidence:string;items:MrCommand[];has_more:boolean;next_cursor:MrHistoryCursor|null}
-export async function getNativeMrHistory(target:MrHistoryTarget,{after,signal,operation='MR_MESH_LINK'}:{after?:MrHistoryCursor;signal:AbortSignal;operation?:'MR_MESH_LINK'|'AC_MESH_LINK'}):Promise<MrPage>{
+export async function getNativeMrHistory(target:MrHistoryTarget,{after,signal,operation='MR_MESH_LINK',peer=false}:{after?:MrHistoryCursor;signal:AbortSignal;operation?:'MR_MESH_LINK'|'AC_MESH_LINK';peer?:boolean}):Promise<MrPage>{
   const from=syslogHistoryDateNs(target.from),before=syslogHistoryDateNs(target.before)
   const params=new URLSearchParams({site_id:target.siteId,requested_launch_id:target.launchId,device_id:target.deviceId,address_id:target.addressId,
-    role:target.role,from_ns:String(from),before_ns:String(before),limit:'4'})
+    role:target.role,from_ns:String(from),before_ns:String(before)})
+  if(!peer)params.set('limit','4')
   if(after){params.set('after_ns',after.received_ns);params.set('after_task_id',String(after.task_id))}
-  const page=await apiRequest<MrPage>('/api/v2/integer/history-index/'+(operation==='AC_MESH_LINK'?'ac':'mr')+'-mesh?'+params,{signal,coalesce:false})
+  const page=await apiRequest<MrPage>('/api/v2/integer/history-index/'+(operation==='AC_MESH_LINK'?'ac':'mr')+'-mesh'+(peer?'-return/observations':'')+'?'+params,{signal,coalesce:false})
   signal.throwIfAborted()
   if(!page||integerQuickPingIdText(page.site_id)!==target.siteId||page.launch_id!==target.launchId||integerQuickPingIdText(page.device_id)!==target.deviceId||
     integerQuickPingIdText(page.address_id)!==target.addressId||page.role!==target.role||page.from_ns!==String(from)||page.before_ns!==String(before)||
-    page.operation!==operation||page.evidence!=='NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED'||!Array.isArray(page.items)||page.items.length>4||typeof page.has_more!=='boolean')throw Error('MR 历史范围无效')
+    page.operation!==operation||page.evidence!==(peer?'MACHINE_RETURN_TASKS_RAW_FACTS_RECONCILED':'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED')||!Array.isArray(page.items)||page.items.length>4||typeof page.has_more!=='boolean')throw Error('MR 历史范围无效')
   let previous=after
   for(const item of page.items){
     const ns=syslogHistoryNs(item.received_ns),task=integerQuickPingIdText(item.task_id)
-    if(ns===null||ns<from||ns>=before||!task||!integerQuickPingIdText(item.session_id)||!integerQuickPingIdText(item.source_id)||!integerQuickPingIdText(item.generation_id)||
+    if(ns===null||ns<from||ns>=before||!task||peer&&(syslogHistoryNs(item.terminal_at_ns)===null||BigInt(item.terminal_at_ns!)<ns)||!integerQuickPingIdText(item.session_id)||!integerQuickPingIdText(item.source_id)||!integerQuickPingIdText(item.generation_id)||
       typeof item.observed_address!=='string'||!Array.isArray(item.observations)||!item.observations.length||item.observations.length>256||
       item.observations.some((row,i)=>row.ordinal!==i+1||[row.peer_name,row.peer_mac,row.reported_link_state].some(v=>typeof v!=='string')||
         (operation==='AC_MESH_LINK'? !('local_ap_name' in row)||[row.local_ap_name,row.local_mac].some(v=>typeof v!=='string')||

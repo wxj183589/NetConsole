@@ -410,6 +410,59 @@ def install_persistent_history_index_route(
         if not lease_active():
             raise HTTPException(503,"persistent V2 lease ended",headers=_NO_STORE)
 
+    @app.get(f"{_PATH}/ac-mesh-return/observations")
+    @app.get(f"{_PATH}/mr-mesh-return/observations")
+    def returned_mesh_observations(request: Request,response:Response,site_id:str,requested_launch_id:str,
+                                  device_id:str,address_id:str,role:str,from_ns:str,before_ns:str,
+                                  after_ns:str|None=None,after_task_id:str|None=None):
+        from contextlib import ExitStack
+        from netconsole.application.rail_transit.v2_machine_transfer import _verify_imported_mesh_evidence
+        from netconsole.application.rail_transit.v2_persistent_history_index import _require_enrolled_history_target
+        from netconsole.repositories.v2_imported_mesh_timeline import read_imported_mesh_timeline
+        _mr_return_scope(request,site_id,requested_launch_id,{"site_id","requested_launch_id","device_id","address_id","role",
+                                          "from_ns","before_ns","after_ns","after_task_id"})
+        operation="AC_MESH_LINK" if request.url.path==f"{_PATH}/ac-mesh-return/observations" else "MR_MESH_LINK"
+        try:
+            target,address,start,end=(_id(value) for value in (device_id,address_id,from_ns,before_ns))
+            if role not in {"PRIMARY","BACKUP"} or not 0<end-start<=31*86400*10**9 or (after_ns is None)!=(after_task_id is None):
+                raise ValueError("invalid peer Mesh-Link receive window")
+            after=None if after_ns is None else (_id(after_ns),_id(after_task_id))
+        except (ValueError,TypeError):
+            raise HTTPException(400,"invalid peer Mesh-Link observations scope",headers=_NO_STORE) from None
+        try:
+            with runtime_admission.hold_site(exclusive=True) as (site,root,_held):
+                _require_enrolled_history_target(site,target,address,role)
+                page,more=read_imported_mesh_timeline(site,operation=operation,device_id=target,address_id=address,
+                                     role=role,start=start,before=end,after=after)
+                items=[]
+                for item,received in page:
+                    with ExitStack() as pins:
+                        _payload,_body,records,source=_verify_imported_mesh_evidence(site,root,pins,item,operation=operation,include_observations=True)
+                    if source["received_ns"]!=received or len(records)!=item.fact_count:
+                        raise ValueError("peer Mesh-Link original receipt differs from selected observation")
+                    if operation=="AC_MESH_LINK":
+                        observations=[{"ordinal":i,"device_clock":r[0],"local_ap_name":r[1],"peer_name":r[2],"peer_mac":r[3],
+                                       "local_mac":r[4],"reported_link_state":r[5],"rssi":r[6],"rx_packets":encode_id(r[7]) if r[7] else 0,
+                                       "tx_packets":encode_id(r[8]) if r[8] else 0} for i,r in enumerate(records,1)]
+                    else:
+                        observations=[{"ordinal":i,"peer_name":r[0],"peer_mac":r[1],"bssid":r[2],"interface":r[3],
+                                       "reported_link_state":r[4],"rssi":r[5],"radio_mode":r[6],"reported_online_time":r[7]}
+                                      for i,r in enumerate(records,1)]
+                    items.append({"task_id":encode_id(item.task_id),"session_id":encode_id(item.session_id),"received_ns":str(received),
+                                  "terminal_at_ns":str(item.observed_at_ns),"source_id":encode_id(item.source_id),"generation_id":encode_id(item.generation_id),
+                                  "observed_address":source["address"],"observations":observations})
+        except PermissionError:
+            raise HTTPException(403,"peer Mesh-Link observations scope unavailable",headers=_NO_STORE) from None
+        except (OSError,RuntimeError,TypeError,ValueError,DatabaseError,KeyError):
+            raise HTTPException(503,"peer Mesh-Link observations evidence unavailable",headers=_NO_STORE) from None
+        if not lease_active():
+            raise HTTPException(503,"persistent V2 lease ended",headers=_NO_STORE)
+        response.headers.update(_NO_STORE)
+        return {"site_id":encode_id(runtime_admission.enrollment.site_id),"launch_id":launch_id,"device_id":encode_id(target),
+                "address_id":encode_id(address),"role":role,"from_ns":from_ns,"before_ns":before_ns,"operation":operation,
+                "evidence":"MACHINE_RETURN_TASKS_RAW_FACTS_RECONCILED","items":items,"has_more":more,
+                "next_cursor":None if not more else {"received_ns":items[-1]["received_ns"],"task_id":items[-1]["task_id"]}}
+
     @app.get(f"{_PATH}/ac-mesh-return/{{task_id}}/raw")
     @app.get(f"{_PATH}/mr-mesh-return/{{task_id}}/raw")
     def mr_mesh_return_raw(request: Request, task_id: str, site_id: str, requested_launch_id: str, device_id: str, address_id: str):

@@ -1735,7 +1735,7 @@ def verify_imported_heartbeat_evidence(site, root, held, bound, row):
     return payload,body
 
 
-def _verify_imported_mesh_evidence(site, root, held, item, *, operation):
+def _verify_imported_mesh_evidence(site, root, held, item, *, operation, include_observations=False):
     """Reparse the original peer response and compare the exact mapped durable Facts."""
     from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
     from netconsole.repositories.v2_persistent_collection_tasks import _read_completed_raw_binding
@@ -1802,7 +1802,7 @@ def _verify_imported_mesh_evidence(site, root, held, item, *, operation):
     read_observations(site,expected)
     if not site.active():
         raise PermissionError("imported Mesh-Link lease ended")
-    return payload,body
+    return (payload,body,records,source) if include_observations else (payload,body)
 
 
 def verify_imported_mr_mesh_evidence(site,root,held,item):

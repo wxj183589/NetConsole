@@ -784,5 +784,15 @@ it.each(['mr','ac'])('uses the actual %s node history lane with preserved report
   if(kind==='ac')expect(wrapper.text()).toContain('AP-7')
   expect(wrapper.text()).toContain('不是连接/断开时间')
   expect(wrapper.text()).toContain('RSSI 30')
+  const localPage=await mocks.mr.mock.results[0]!.value
+  expect(wrapper.text()).toContain('本机')
+  mocks.mr.mockResolvedValueOnce({...localPage,items:[{...localPage.items[0],task_id:9,source_id:7,generation_id:8,
+    terminal_at_ns:'1797811201123456789',observations:localPage.items[0].observations.map((item:unknown)=>({...item as object,rssi:40}))}]})
+  await wrapper.findAll('button').find(item=>item.text()==='读取其他电脑回传 Mesh-Link 观测')!.trigger('click');await flushPromises()
+  expect(mocks.mr.mock.calls.at(-1)?.[1]).toMatchObject({peer:true,...(kind==='ac'?{operation:'AC_MESH_LINK'}:{})})
+  expect(wrapper.text()).toContain('其他电脑回传')
+  expect(wrapper.text()).toContain('原接收时间见标题，任务终态记录')
+  expect(wrapper.text()).toContain('RSSI 30')
+  expect(wrapper.text()).toContain('RSSI 40')
   wrapper.unmount()
 })
