@@ -53,6 +53,31 @@ it('retains all equal-time observations across bounded lane pages and does not a
   wrapper.unmount()
 })
 
+it('clears failure and cancellation when all replay targets are removed',async()=>{
+  request.mockReset().mockRejectedValueOnce(new Error('read failed'))
+  const wrapper=mount(GroundNativeMultiAddressHistory,{props:{targets},global:{stubs:{ElButton:button}}})
+  try {
+    await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('未跳过任何地址')
+    await wrapper.setProps({targets:[]})
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="ground-multi-history-failed-targets"]').exists()).toBe(false)
+
+    let rejectLate!:(error:Error)=>void
+    request.mockImplementationOnce(()=>new Promise((_resolve,reject)=>{rejectLate=reject}))
+    await wrapper.setProps({targets})
+    const signal=request.mock.calls.at(-1)![1].signal as AbortSignal
+    expect(wrapper.text()).toContain('停止多地址查询')
+    await wrapper.setProps({targets:[]})
+    expect(signal.aborted).toBe(true)
+    rejectLate(new Error('late response'));await flushPromises()
+    expect(wrapper.text()).not.toContain('查询已停止')
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="native-replay-clock"]').exists()).toBe(false)
+    expect(wrapper.emitted('clearDetail')).toHaveLength(4)
+  } finally {wrapper.unmount()}
+})
+
 it('interleaves verified nanosecond Syslog with probe milliseconds and never labels logs with a historical address role',async()=>{
   const base={session_id:6,run_id:null,sequence:0,task_id:8,capture_launch_id:binding.launchId,source_id:4,generation_id:5,device_id:17,address_id:13,role:'BACKUP'}
   const stamp='2026-12-21T00:00:00.123Z'
