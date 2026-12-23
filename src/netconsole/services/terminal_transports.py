@@ -356,15 +356,16 @@ class NativeDirectSshInteractiveTransport(SshInteractiveTransport):
             self._close_witness = (sock, client, channel, probe, transport)
         sock, client, channel, probe, transport = self._close_witness
         # Independently retry each close, then verify OS/library terminal state.
-        for resource in (channel, client, sock, transport):
+        _interrupt_socket(sock)
+        for resource in (sock, channel, client, transport):
             if resource is not None:
                 try:
                     resource.close()
                 except Exception:
                     pass
-        if transport is not None:
+        if transport is not None and transport.is_alive():
             transport.join(timeout=2)
-        if probe is not None:
+        if probe is not None and probe.is_alive():
             probe.join(timeout=2)
         if (sock is not None and sock.fileno() != -1) or (channel is not None and not channel.closed) or (
             transport is not None and (transport.is_active() or transport.is_alive())

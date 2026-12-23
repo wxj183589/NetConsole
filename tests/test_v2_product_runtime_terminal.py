@@ -106,6 +106,8 @@ def test_native_direct_transport_real_localhost_shell_and_release(protocol):
         transport.write_input("system-view\r")
         _wait_for_output(transport,"system-view")
         transport.write_input("\x03")
+        if protocol=="SSH":
+            _wait_for_output(transport,"\x03")
     finally:
         transport.close()
         thread.join(timeout=4)
