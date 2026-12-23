@@ -111,6 +111,12 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
             assert client.get(path,params=params,headers=headers).json()["items"][0]["ap_name"]=="AP-01"
             with closing(site._open("history")) as db:
                 assert db.execute("SELECT count(*) FROM fit_ap_resource_facts").fetchone()==(1,)
+            # A valid Raw digest and matching terminal index cannot hide
+            # corrupted immutable business Facts.
+            with closing(site._open("history",writable=True)) as db,db:
+                db.execute("UPDATE fit_ap_resource_facts SET resources_json='[]' WHERE task_id=?",(result.json()["task_id"],))
+            with pytest.raises(ValueError,match="committed Fact differs"):
+                owner.read_collection_evidence(int(result.json()["task_id"]))
     assert prepare("d"*32)["status"]=="prepared"
     assert private({"command":"cancel-runtime-collection","operation":"ac-fit-ap-resources","request_id":"d"*32,
         "site_id":str(site.site_id),"launch_id":f.launch})["status"]=="cancelled"

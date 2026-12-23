@@ -15,7 +15,7 @@ from netconsole.application.rail_transit.v2_integer_persistent_collector_lease i
 )
 from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import (
     H3cAcResourceSession, IntegerAcResourceCapture,
-    capture_native_ac_fit_ap_resources,
+    capture_native_ac_fit_ap_resources, _resource_rows,
 )
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object, _publish_approved_empty_pair
 from netconsole.core.runtime_environment import runtime_mode
@@ -23,7 +23,7 @@ from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
-from netconsole.repositories.v2_persistent_fit_ap_resources import publish_fit_ap_resource_snapshot
+from netconsole.repositories.v2_persistent_fit_ap_resources import publish_fit_ap_resource_snapshot, verify_fit_ap_resource_fact
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 
 _RAW_LIMIT = 4 * 1024 * 1024
@@ -215,10 +215,36 @@ def publish_approved_ac_resources(projection: ApprovedAcResourceProjection, *, t
         if f"{int(identity.volume):016x}" != root.volume_id or bytes(identity.file_id).hex() != projection.dynamic_file_id:
             raise ValueError("AC resource Dynamic differs from approval")
         _no_live_journals(dynamic)
-        return publish_fit_ap_resource_snapshot(
+        count = publish_fit_ap_resource_snapshot(
             site, task_id=task_id, session_id=projection.session_id,
             ac_id=projection.capture.ac_id, address_id=projection.capture.address_id,
             source_id=projection.capture.source_id, generation_id=projection.capture.generation_id,
             observed_at_ns=projection.observed_at_ns, evidence=projection.raw_sha256,
             resources=list(projection.resources),
         )
+
+        verified = verify_fit_ap_resource_fact(
+            site, task_id=task_id, session_id=projection.session_id, ac_id=projection.capture.ac_id,
+            address_id=projection.capture.address_id, source_id=projection.capture.source_id,
+            generation_id=projection.capture.generation_id, observed_at_ns=projection.observed_at_ns,
+            evidence=projection.raw_sha256, resources=list(projection.resources),
+        )
+        if count != verified:
+            raise ValueError("AC resource committed Fact count changed")
+        return verified
+
+
+def verify_ac_resource_readback(site, item, payload: bytes):
+    """Reparse exact retained command bytes and compare immutable Fact evidence."""
+    from netconsole.services.h3c_ac_collect_service import FIT_AP_RESOURCE_COMMANDS
+    outputs=json.loads(payload)
+    if type(outputs) is not dict or set(outputs)!=set(FIT_AP_RESOURCE_COMMANDS):
+        raise ValueError("AC observed resource Raw is incomplete")
+    rows=_resource_rows(outputs,item.device_id,item.observed_at_ns)
+    count=verify_fit_ap_resource_fact(
+        site,task_id=item.task_id,session_id=item.session_id,ac_id=item.device_id,address_id=item.address_id,
+        source_id=item.source_id,generation_id=item.generation_id,observed_at_ns=item.observed_at_ns,
+        evidence=sha256(payload).hexdigest(),resources=list(rows),
+    )
+    if count != item.fact_count:
+        raise ValueError("AC resource exact indexed Fact count differs")

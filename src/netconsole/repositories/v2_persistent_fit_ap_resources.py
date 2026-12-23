@@ -199,3 +199,26 @@ def read_fit_ap_resource_current(site, *, ac_id: int, address_id: int) -> dict:
         "source_id": require_id(row[0]), "generation_id": require_id(row[1]),
         "observed_at_ns": require_id(row[2]), "evidence": _evidence(row[3]), "items": items,
     }
+
+
+def verify_fit_ap_resource_fact(
+    site, *, task_id: int, session_id: int, ac_id: int, address_id: int,
+    source_id: int, generation_id: int, observed_at_ns: int, evidence: str, resources: list[dict],
+) -> int:
+    """Verify the immutable exact History fact, never rely on newer Current."""
+    if not site.active():
+        raise PermissionError("FIT-AP resource Fact read lease ended")
+    expected = (
+        require_id(task_id),require_id(session_id),require_id(site.site_id),require_id(ac_id),require_id(address_id),
+        require_id(source_id),require_id(generation_id),require_id(observed_at_ns),_evidence(evidence),_resources_json(resources),
+    )
+    with closing(site._open("history")) as db:
+        _qualify(db,site.site_id,"history","fit_ap_resource_facts",_FIT_AP_RESOURCE_FACTS_DDL)
+        row=db.execute(
+            """SELECT task_id,session_id,site_id,ac_id,address_id,source_id,generation_id,
+                      observed_at_ns,evidence,resources_json FROM fit_ap_resource_facts WHERE task_id=?""",
+            (task_id,),
+        ).fetchone()
+    if row != expected or not site.active():
+        raise ValueError("FIT-AP resource committed Fact differs from exact Raw projection")
+    return len(resources)

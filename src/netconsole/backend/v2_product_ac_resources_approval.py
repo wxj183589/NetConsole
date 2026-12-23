@@ -20,7 +20,7 @@ from netconsole.application.rail_transit.v2_integer_persistent_collector_lease i
 )
 from netconsole.application.rail_transit.v2_persistent_ac_resources import (
     AcResourceRawOnly, AcResourceRawWitness, ApprovedAcResourceSlot, H3cAcResourceSession, capture_approved_ac_resources,
-    publish_approved_ac_resources,
+    publish_approved_ac_resources, verify_ac_resource_readback,
 )
 from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import IntegerAcResourceCapture
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
@@ -393,8 +393,11 @@ class ProductAcResourceOwner:
                         enrollment.approved_root_volume_id, enrollment.approved_root_file_id,
                     ):
                         raise PermissionError("finite collection readback root differs from approval")
-                    return read_exact_finite_collection(
+                    verified = read_exact_finite_collection(
                         root, site, held, proof=proof, forbidden_ids=grant.data_ids,
                     )
+                    if proof.outcome == "OBSERVED":
+                        verify_ac_resource_readback(site, verified.item,verified.payload)
+                    return verified
         finally:
             self._lock.release()
