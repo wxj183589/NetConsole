@@ -1,0 +1,53 @@
+--- a/src/netconsole/core/storage/optical_retention.py
++++ b/src/netconsole/core/storage/optical_retention.py
+@@ -367,9 +367,9 @@
+     if ap_uuid:
+         rows = conn.execute(
+             "SELECT * FROM optical_current "
+-            "WHERE site_id=? AND (ap_identity=? OR ap_uuid=?) "
++            "WHERE (site_id=? AND ap_identity=?) OR (ap_uuid=? AND +site_id=?) "
+             "ORDER BY updated_at ASC, id ASC",
+-            (site_id, ap_identity, ap_uuid),
++            (site_id, ap_identity, ap_uuid, site_id),
+         ).fetchall()
+     else:
+         rows = conn.execute(
+--- a/src/netconsole/services/h3c_ac_collect_service.py
++++ b/src/netconsole/services/h3c_ac_collect_service.py
+@@ -700,9 +700,13 @@
+             )
+             identity_started = time.monotonic()
+             progress("正在更新 AP Identity...")
+-            identity_update = ApIdentityMapService(repository.database).ensure_index(
+-                "ac_fit_ap_refresh_succeeded"
+-            )
++            try:  # EXPERIMENT: derived index; a concurrent source write must not fail the AC snapshot
++                identity_update = ApIdentityMapService(repository.database).ensure_index(
++                    "ac_fit_ap_refresh_succeeded"
++                )
++            except RuntimeError as exc:
++                identity_update = None
++                app_logger.log_warning("FIT_AP_IDENTITY_REBUILD_DEFERRED", f"ac_device_uuid={ac_device.device_uuid}; error={exc}")
+             identity_elapsed_ms = max(0, int((time.monotonic() - identity_started) * 1000))
+             progress(f"AP Identity 更新完成：{identity_elapsed_ms / 1000:.2f}s")
+             app_logger.log_info(
+--- a/src/netconsole/services/neighbor_matcher.py
++++ b/src/netconsole/services/neighbor_matcher.py
+@@ -395,12 +395,16 @@
+                 LEFT JOIN device_interfaces i ON i.device_uuid = d.device_uuid
+                 LEFT JOIN device_facts f ON f.device_uuid = d.device_uuid
+                 WHERE COALESCE(d.work_scope_status, 'included') = 'included'
++                  AND d.device_uuid IN (
++                      SELECT device_uuid FROM devices WHERE lower(replace(replace(replace(replace(COALESCE(mac_address, ''), ':', ''), '-', ''), '.', ''), ' ', '')) = ?
++                      UNION SELECT device_uuid FROM device_interfaces WHERE lower(replace(replace(replace(replace(COALESCE(mac_address, ''), ':', ''), '-', ''), '.', ''), ' ', '')) = ?
++                      UNION SELECT device_uuid FROM device_facts WHERE lower(replace(replace(replace(replace(COALESCE(mac_address, ''), ':', ''), '-', ''), '.', ''), ' ', '')) = ?)
+                   AND (lower(replace(replace(replace(replace(COALESCE(d.mac_address, ''), ':', ''), '-', ''), '.', ''), ' ', '')) = ?
+                    OR lower(replace(replace(replace(replace(COALESCE(i.mac_address, ''), ':', ''), '-', ''), '.', ''), ' ', '')) = ?
+                    OR lower(replace(replace(replace(replace(COALESCE(f.mac_address, ''), ':', ''), '-', ''), '.', ''), ' ', '')) = ?)
+                 ORDER BY d.name, i.interface_name
+                 """,
+-                (compact_mac, compact_mac, compact_mac),
++                (compact_mac, compact_mac, compact_mac, compact_mac, compact_mac, compact_mac),
+             ).fetchall()
+         candidates = {str(row["device_uuid"]): row for row in rows}
+         if len(candidates) == 1:
