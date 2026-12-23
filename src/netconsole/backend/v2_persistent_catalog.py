@@ -1151,7 +1151,7 @@ def open_v2_persistent_catalog(
                     raise HTTPException(409, "Quick Ping request is already admitted", headers=_NO_STORE)
                 def run_selected():
                     try:
-                        with runtime_admission.hold_identity():
+                        with runtime_admission.hold_site():
                             return execute_quick_ping(response, site_id, launch_id, (device_id, address_id))
                     except (OSError, ValueError, RuntimeError, sqlite3.DatabaseError):
                         raise HTTPException(503, "native runtime identity unavailable", headers=_NO_STORE) from None
@@ -1716,6 +1716,9 @@ def open_v2_persistent_catalog(
                 shutdown_error = "AC Mesh-Link owner drain remains unconfirmed"
             if collection_scheduler is not None and (collection_scheduler.active_count or collection_scheduler.pending_count):
                 shutdown_error = "finite collection scheduler drain remains unconfirmed"
+                return "pending"
+            if runtime_admission is not None and not runtime_admission.collector_guard_drained:
+                shutdown_error = "native runtime collector guard release remains unconfirmed"
                 return "pending"
             if not ac_mesh_closed or not mr_mesh_closed or not ping_closed or not (syslog_closed or syslog_released) or not heartbeat_closed or not optical_closed or not switch_closed or not switch_port_closed or not ac_resource_closed:
                 return "pending"

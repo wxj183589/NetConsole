@@ -667,7 +667,7 @@ def _runtime_heartbeat_transfer_command(message, *, runtime, destination, site_i
                 or message["launch_id"] != launch_id or not runtime.matches(runtime.enrollment,launch_id)
                 or runtime.enrollment.site_id != site_id):
             raise PermissionError("runtime Heartbeat transfer scope declined")
-        with runtime.hold_site(static_write=not export) as (site, root, held), runtime.hold_local_source(site) as identity:
+        with runtime.hold_site(static_write=not export, exclusive=True) as (site, root, held), runtime.hold_local_source(site) as identity:
             candidate = PersistentIntegerSite(runtime.enrollment.root,site.site_id)
             if export:
                 # The elected local machine source is protected independently
@@ -1022,7 +1022,7 @@ def serve_from_parent(
                         ("SWITCH_LLDP", "dynamic", qualify_switch_lldp, ProductRuntimeSwitchLldpCoordinator),
                     ):
                         try:
-                            with runtime.hold_site() as (native_site, _, __), closing(native_site._open(domain)) as db:
+                            with runtime.hold_site() as (native_site, _, __), native_site.transaction_guard(), closing(native_site._open(domain)) as db:
                                 qualify(db, native_site.site_id)
                             runtime_finite_owners[operation] = coordinator(
                                 runtime, operation, budget=ResourceBudget(), sample=lambda: ResourceSample(disk_usage(receipt.root).free),
