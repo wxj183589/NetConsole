@@ -250,7 +250,10 @@ async function presentPersistentCatalog(
   let configBatchFenced = false
   let opticalBatchFenced = false
   let acResourceBatchFenced = false
-  const fileActionBusy = () => Boolean(fileActionPending) || nativeCollectionScope.busyForFile() || opticalBatchFenced || acResourceBatchFenced || configBatchFenced
+  type CollectionBatchKind = 'optical' | 'ac-resource' | 'config' | 'switch' | 'mesh'
+  const collectionBatchPending = new Set<CollectionBatchKind>()
+  const fileActionBusy = () => Boolean(fileActionPending) || collectionBatchPending.size > 0
+    || nativeCollectionScope.busyForFile() || opticalBatchFenced || acResourceBatchFenced || configBatchFenced
   const menu: Electron.MenuItemConstructorOptions[] = []
   const isCurrent = () => !window.isDestroyed() && !isStopping() && nextSite === undefined
   const fileMenu: Electron.MenuItemConstructorOptions[] = []
@@ -1072,7 +1075,7 @@ async function presentPersistentCatalog(
   })
   ipcMain.handle(opticalBatchChannel, async (event,value:unknown): Promise<V2OpticalBatchResult> => {
     requireShell(event)
-    if (surface !== 'product' || owned.copyReadonly || !owned.startOpticalBatch || fileActionPending || opticalBatchFenced
+    if (surface !== 'product' || owned.copyReadonly || !owned.startOpticalBatch || fileActionPending || collectionBatchPending.has('optical') || opticalBatchFenced
       || !Array.isArray(value) || value.length < 1 || value.length > 1000) return {status:'failed'}
     const validId = (id:unknown): id is string => typeof id === 'string' && /^[1-9][0-9]{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n
     const targets: V2OpticalBatchTarget[] = []
@@ -1101,13 +1104,13 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
       } else if (result==='unconfirmed') opticalBatchFenced=true
       return typeof result === 'string' ? {status:result} : result
     })()
-    fileActionPending = pending
+    collectionBatchPending.add('optical')
     try { return await pending }
-    finally { if (fileActionPending === pending) fileActionPending = undefined }
+    finally { collectionBatchPending.delete('optical') }
   })
   ipcMain.handle(acResourceBatchChannel, async (event,value:unknown): Promise<V2OpticalBatchResult> => {
     requireShell(event)
-    if (surface !== 'product' || owned.copyReadonly || !owned.startAcResourceBatch || fileActionPending || acResourceBatchFenced
+    if (surface !== 'product' || owned.copyReadonly || !owned.startAcResourceBatch || fileActionPending || collectionBatchPending.has('ac-resource') || acResourceBatchFenced
       || !Array.isArray(value) || value.length < 1 || value.length > 1000) return {status:'failed'}
     const validId = (id:unknown): id is string => typeof id === 'string' && /^[1-9][0-9]{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n
     const targets: V2AcResourceBatchTarget[] = []
@@ -1134,13 +1137,13 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
       } else if (result==='unconfirmed') acResourceBatchFenced=true
       return typeof result === 'string' ? {status:result} : result
     })()
-    fileActionPending = pending
+    collectionBatchPending.add('ac-resource')
     try { return await pending }
-    finally { if (fileActionPending === pending) fileActionPending = undefined }
+    finally { collectionBatchPending.delete('ac-resource') }
   })
   ipcMain.handle(configBatchChannel, async (event,value:unknown): Promise<V2OpticalBatchResult> => {
     requireShell(event)
-    if (surface !== 'product' || owned.copyReadonly || !owned.startConfigBatch || fileActionBusy()
+    if (surface !== 'product' || owned.copyReadonly || !owned.startConfigBatch || fileActionPending || collectionBatchPending.has('config')
       || !Array.isArray(value) || value.length < 1 || value.length > 64) return {status:'failed'}
     const validId = (id:unknown): id is string => typeof id === 'string' && /^[1-9][0-9]{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n
     const targets: V2ConfigBatchTarget[] = []
@@ -1169,13 +1172,13 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
       } else if (result==='unconfirmed') configBatchFenced=true
       return typeof result === 'string' ? {status:result} : result
     })()
-    fileActionPending = pending
+    collectionBatchPending.add('config')
     try { return await pending }
-    finally { if (fileActionPending === pending) fileActionPending = undefined }
+    finally { collectionBatchPending.delete('config') }
   })
   ipcMain.handle(switchBatchChannel, async (event, value: unknown): Promise<V2SwitchBatchResult> => {
     requireShell(event)
-    if (surface !== 'product' || owned.copyReadonly || fileActionPending || !value || typeof value !== 'object') {
+    if (surface !== 'product' || owned.copyReadonly || fileActionPending || collectionBatchPending.has('switch') || !value || typeof value !== 'object') {
       return { status: 'failed', items: [] }
     }
     const request = value as Record<string, unknown>
@@ -1221,13 +1224,13 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
         operation, deviceId: target.device_id, addressId: target.address_id,
       }))
     })()
-    fileActionPending = pending
+    collectionBatchPending.add('switch')
     try { return await pending }
-    finally { if (fileActionPending === pending) fileActionPending = undefined }
+    finally { collectionBatchPending.delete('switch') }
   })
   ipcMain.handle(meshBatchChannel, async (event, value: unknown): Promise<V2MeshBatchResult> => {
     requireShell(event)
-    if (surface !== 'product' || owned.copyReadonly || fileActionPending || !value || typeof value !== 'object') {
+    if (surface !== 'product' || owned.copyReadonly || fileActionPending || collectionBatchPending.has('mesh') || !value || typeof value !== 'object') {
       return { status: 'failed', items: [] }
     }
     const request = value as Record<string, unknown>
@@ -1273,9 +1276,9 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
         operation, deviceId: target.device_id, addressId: target.address_id,
       }))
     })()
-    fileActionPending = pending
+    collectionBatchPending.add('mesh')
     try { return await pending }
-    finally { if (fileActionPending === pending) fileActionPending = undefined }
+    finally { collectionBatchPending.delete('mesh') }
   })
   ipcMain.handle(localSshChannel, async (event, value: unknown) => {
     requireShell(event)
