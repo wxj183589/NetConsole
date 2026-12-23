@@ -1925,6 +1925,13 @@ def test_mr_mesh_return_verifies_original_command_and_host_positive_observations
     returned.write_bytes(payload)
     repeat=transfer.import_machine_return(host,package,source_id=source,generation_id=generation,allowed_operations=operation)
     assert not repeat.imported and repeat.task_bindings==result.task_bindings
+    # A completed package must remain idempotently recoverable when its Raw
+    # payload disappears but the committed History/Tasks binding remains.
+    returned_raw = host.directory / "raw" / bound.raw_locator
+    returned_raw.unlink()
+    recovered = transfer.import_machine_return(host,package,source_id=source,generation_id=generation,allowed_operations=operation)
+    assert not recovered.imported and recovered.task_bindings==result.task_bindings
+    assert returned_raw.read_bytes() == payload
     bad=[{**facts[0],"items":[{**facts[0]["items"][0],"reported_rssi":999},facts[0]["items"][1]]}]
     with pytest.raises(ValueError,match="Facts differ"):
         transfer.export_machine_return(tmp_path/"invalid-mr.zip",site_id=sender.site_id,source_id=source,generation_id=generation,
