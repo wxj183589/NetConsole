@@ -5,7 +5,10 @@ import type {
   V2NativeCollectionResult,
 } from '../shared/bridge'
 
-type RunMeshTarget = (target: V2MeshBatchTarget) => Promise<Pick<V2NativeCollectionResult, 'status' | 'task_id' | 'session_id' | 'raw_receipt_sha256'>>
+type RunMeshTarget = (target: V2MeshBatchTarget) => Promise<Pick<V2NativeCollectionResult, 'status' | 'task_id' | 'session_id' | 'fact_count' | 'raw_receipt_sha256'> & {
+  /** Native MR/AC owners currently call this field `count`; normalize it here. */
+  readonly count?: number | null
+}>
 
 function terminalStatus(items: readonly V2MeshBatchItemResult[], total: number): V2MeshBatchResult['status'] {
   if (items.some(item => item.status === 'unconfirmed')) return 'unconfirmed'
@@ -26,7 +29,11 @@ export async function runMeshBatchInWaves(
     const results = await Promise.all(wave.map(async target => {
       try {
         const result = await runTarget(target)
-        return { ...target, ...result } satisfies V2MeshBatchItemResult
+        return {
+          ...target,
+          ...result,
+          fact_count: result.fact_count ?? result.count ?? null,
+        } satisfies V2MeshBatchItemResult
       } catch {
         return { ...target, status: 'failed' } satisfies V2MeshBatchItemResult
       }
