@@ -1,6 +1,6 @@
 import type { OwnedPersistentCatalog } from './persistent-catalog-launch.mjs'
 export function runCatalogSiteWindows(options: {
-  launch: (siteId?: string, context?: { returnOriginBinding: string }) => Promise<OwnedPersistentCatalog>
+  launch: (siteId?: string, context?: { returnOriginBinding?: string; copyReaderSelection?:Readonly<{directory:string;manifest_path:string}> }) => Promise<OwnedPersistentCatalog>
   present: (owned: OwnedPersistentCatalog, context?: { canReturnToSource: true }) => Promise<string | undefined>
   isStopping: () => boolean
   onCloseUnconfirmed?: (context?: { copyReadonly: true; terminal: boolean }) => Promise<void>

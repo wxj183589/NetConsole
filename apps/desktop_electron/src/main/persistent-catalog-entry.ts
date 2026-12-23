@@ -143,7 +143,7 @@ export async function startSelectedPersistentCatalog(
         if (requestedSiteId?.startsWith('copy:')) {
           try {
             return await launchApprovedCatalog(approved, {
-              copyReaderDigest: requestedSiteId.slice(5), surface, timeoutMs: 600_000,
+              copyReaderDigest: requestedSiteId.slice(5), copyReaderSelection:context?.copyReaderSelection,surface, timeoutMs: 600_000,
             })
           } catch (error) {
             await app.whenReady()
@@ -589,7 +589,7 @@ async function presentPersistentCatalog(
         if(confirmed.response!==1||!isCurrent())return
         const result=await prepared.run().catch(()=> 'unconfirmed' as const)
         if(!window.isDestroyed()){
-          const messages={saved:'整站复制及源清单已核验。',exists:'目标已有文件，不会覆盖。',failed:'复制前置条件未确认。',unconfirmed:'复制结果尚未确认，请保留证据，不要重复执行。'}
+          const messages={saved:'整站复制及源清单已核验。请将同级 .manifest.json 源清单和完整 Data 文件夹一起复制至目标电脑。',exists:'目标已有文件，不会覆盖。',failed:'复制前置条件未确认。',unconfirmed:'复制结果尚未确认，请保留证据，不要重复执行。'}
           await dialog.showMessageBox(window,{type:result==='saved'?'info':'warning',message:messages[result]})
           window.close()
         }
@@ -624,6 +624,30 @@ async function presentPersistentCatalog(
         })().catch(() => undefined).finally(() => { fileActionPending = undefined })
       },
     })
+  }
+  if(surface==='product'&&owned.previewSelectedCopyReader&&!owned.copyReadonly){
+    const preview=owned.previewSelectedCopyReader
+    fileMenu.push({label:'独立打开整站副本（只读）…',click:()=>{
+      if(fileActionBusy()||!isCurrent())return
+      fileActionPending=(async()=>{
+        const picked=await dialog.showOpenDialog(window,{title:'选择独立的已复制 Data 目录',properties:['openDirectory','dontAddToRecent']})
+        if(picked.canceled||picked.filePaths.length!==1||!isCurrent())return
+        const manifest=await dialog.showOpenDialog(window,{title:'单独选择原采集电脑生成的源完整性清单',filters:[{name:'V2 源清单',extensions:['json']}],properties:['openFile','dontAddToRecent']})
+        if(manifest.canceled||manifest.filePaths.length!==1||!isCurrent())return
+        const prepared=await preview(picked.filePaths[0]!,manifest.filePaths[0]!)
+        if(typeof prepared==='string'){
+          await dialog.showMessageBox(window,{type:'warning',message:'副本或独立源清单无效。不会修改数据。'})
+          return
+        }
+        const result=await dialog.showMessageBox(window,{type:'question',title:'独立只读打开整站副本',
+          message:`关闭当前局点，只读打开副本局点 ${prepared.siteId}？`,
+          detail:`副本：${prepared.directory}\n所选源清单 SHA-256：${prepared.manifestSha256}\n请确认此清单来自可信的原采集现场。独立后端将逐文件校验，不启动采集、不写入副本。`,
+          buttons:['取消','只读打开'],defaultId:0,cancelId:0,noLink:true})
+        if(result.response!==1||!isCurrent()||!prepared.confirm())return
+        nextSite='copy:'+prepared.digest
+        window.close()
+      })().catch(()=>undefined).finally(()=>{fileActionPending=undefined})
+    }})
   }
   if (surface === 'product' && owned.copyReaderScope && !owned.copyReadonly) {
     const copyReader = owned.copyReaderScope

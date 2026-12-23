@@ -929,7 +929,7 @@ def serve_from_parent(
                 del wire
         if (
             type(request) is not dict or request.keys() not in (_DIRECT_FIELDS, _FIXED_FIELDS, _FIXED_FIELDS | {"requested_site_id"},
-                                                     _FIXED_FIELDS | {"copy_reader_digest"},
+                                                     _FIXED_FIELDS | {"copy_reader_digest"}, _FIXED_FIELDS | {"copy_reader_digest","copy_reader_selection"},
                                                      _FIXED_FIELDS | {"requested_site_id", "return_origin_binding"})
             or type(request["schema"]) is not int or request["schema"] != 1
             or request["profile"] != _PROFILE
@@ -1541,6 +1541,23 @@ def serve_from_parent(
                                     or command.get("site_id")!=str(site_id) or command.get("launch_id")!=request["launch_id"]):
                                 config_upgrade_action=None
                             break
+                        if type(command) is dict and command.get("command") == "preview-selected-copy-reader":
+                            req=command.get("request_id")
+                            if _hex(req,32):
+                                preview=None
+                                try:
+                                    if (runtime_admission is None or not server.started or server.should_exit
+                                            or command.keys()!={"command","request_id","site_id","launch_id","directory","manifest_path"}
+                                            or command["site_id"]!=str(site_id) or command["launch_id"]!=request["launch_id"]
+                                            or not all(type(command[key]) is str and 1<=len(command[key])<=2048 and "\0" not in command[key] for key in ("directory","manifest_path"))):
+                                        raise PermissionError("selected copy reader scope differs")
+                                    from netconsole.backend.v2_product_copy_reader import preview_selected_copy_reader
+                                    preview=preview_selected_copy_reader(runtime_admission,operator,command["directory"],command["manifest_path"])
+                                except (OSError,ValueError,RuntimeError,TypeError,KeyError,sqlite3.DatabaseError):
+                                    pass
+                                _event(output,"selected-copy-reader-preview",request_id=req,status="prepared" if preview else "failed",
+                                    **({"preview":preview} if preview else {}))
+                            continue
                         if type(command) is dict and command.get("command") == "prepare-selected-stopped-copy":
                             selected_copy_action=None
                             selected_copy_prepare_id=None

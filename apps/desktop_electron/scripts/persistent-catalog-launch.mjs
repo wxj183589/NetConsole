@@ -353,7 +353,7 @@ export function createCatalogChildShutdown(child, { confirmedClosed, timeoutMs =
   }
 }
 
-export async function launchApprovedCatalog(approved, { timeoutMs = 6000, requestedSiteId, copyReaderDigest, returnOriginBinding, surface = 'catalog' } = {}) {
+export async function launchApprovedCatalog(approved, { timeoutMs = 6000, requestedSiteId, copyReaderDigest, copyReaderSelection, returnOriginBinding, surface = 'catalog' } = {}) {
   const validated = validateCatalogApproval(approved)
   const fixedSelection = Object.prototype.hasOwnProperty.call(validated, 'operatorDirectory')
   const packagedSelection = Object.prototype.hasOwnProperty.call(validated, 'backendExecutable')
@@ -367,6 +367,10 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     surface !== 'product' || !fixedSelection || requestedSiteId !== undefined
     || typeof copyReaderDigest !== 'string' || !/^[0-9a-f]{64}$/.test(copyReaderDigest)
   )) throw new Error('Unapproved stopped-copy reader selection')
+  if(copyReaderSelection!==undefined && (copyReaderDigest===undefined||!copyReaderSelection||
+    Object.keys(copyReaderSelection).sort().join(',')!=='directory,manifest_path'||
+    !Object.values(copyReaderSelection).every(path=>typeof path==='string'&&isAbsolute(path)&&path.length<=2048&&!path.includes('\0'))))
+    throw new Error('Invalid selected copy reader evidence')
   if (returnOriginBinding !== undefined && (
     surface !== 'product' || !fixedSelection || requestedSiteId === undefined || copyReaderDigest !== undefined
     || typeof returnOriginBinding !== 'string' || !/^[0-9a-f]{64}$/.test(returnOriginBinding)
@@ -416,6 +420,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     operator_directory: validated.operatorDirectory,
     ...(requestedSiteId === undefined ? {} : { requested_site_id: wireId(requestedSiteId) }),
     ...(copyReadonly ? { copy_reader_digest: copyReaderDigest } : {}),
+    ...(copyReaderSelection===undefined?{}:{copy_reader_selection:copyReaderSelection}),
     ...(returnOriginBinding === undefined ? {} : { return_origin_binding: returnOriginBinding }),
   } : {
     control_directory: validated.controlDirectory, control_volume_id: validated.controlVolumeId,
@@ -465,6 +470,30 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
         command: 'stop-and-copy-site', request_id: requestId, site_id: wireId(siteId), launch_id: launchId,
       })
     })
+  }
+  async function previewSelectedCopyReader(directory,manifestPath){
+    if(!selectedStoppedCopy||copyReadonly||![directory,manifestPath].every(path=>typeof path==='string'&&isAbsolute(path)&&path.length<=2048&&!path.includes('\0')))return 'failed'
+    const requestId=randomBytes(16).toString('hex')
+    const preview=await runtimePrivateAction(JSON.stringify({command:'preview-selected-copy-reader',
+      request_id:requestId,site_id:siteId,launch_id:launchId,directory,manifest_path:manifestPath})+'\n',
+      'selected-copy-reader-preview',requestId,15000,msg=>{
+        if(msg.status!=='prepared')return 'failed'
+        const p=msg.preview
+        if(!p||Object.keys(p).sort().join(',')!=='digest,directory,manifest_path,manifest_sha256,origin_binding,site_id'||
+          p.directory!==directory||p.manifest_path!==manifestPath||!canonicalSite(p.site_id)||
+          ![p.digest,p.manifest_sha256,p.origin_binding].every(x=>typeof x==='string'&&/^[0-9a-f]{64}$/.test(x)))
+          throw new Error('Invalid selected copy reader preview')
+        return Object.freeze({digest:p.digest,siteId:p.site_id,directory:p.directory,manifestSha256:p.manifest_sha256,
+          originBinding:p.origin_binding,selection:Object.freeze({directory,manifest_path:manifestPath})})
+      })
+    if(typeof preview==='string')return preview
+    let used=false
+    return Object.freeze({...preview,confirm:()=>{
+      if(used||shutdown.requested()||actionPending||actionUncertain||protocolFailure||childExited)return false
+      used=true
+      copyReaderScope=preview
+      return true
+    }})
   }
   async function prepareSelectedStoppedCopy(backupParent) {
     if (!selectedStoppedCopy || copyReadonly || !isAbsolute(backupParent) || backupParent.includes('\0')
@@ -1148,17 +1177,17 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
         } else if (['static-export', 'static-selected-export', 'static-upgrade-export','static-upgrade-apply','trackside-ap-export', 'static-import', 'static-selected-import', 'machine-transfer-export',
           'machine-transfer-import', 'fit-ap-credential', 'switch-lldp-credential',
           'switch-port-inventory-credential', 'ac-fit-ap-resources-credential', 'mr-mesh-link-credential', 'ac-mesh-link-credential', 'config-snapshot-credential',
-          'runtime-collection-prepare', 'runtime-collection-cancel', 'config-schema-prepare', 'selected-stopped-copy-prepare', 'runtime-terminal-prepare', 'runtime-terminal-open', 'runtime-terminal-cancel', 'runtime-sftp-upload-prepare', 'local-ssh-status', 'local-ssh-save', 'local-ssh-reset','local-ssh-use-prepared', 'start-fit-ap-batch', 'config-batch-start'].includes(msg?.event)) {
+          'runtime-collection-prepare', 'runtime-collection-cancel', 'config-schema-prepare', 'selected-stopped-copy-prepare', 'selected-copy-reader-preview', 'runtime-terminal-prepare', 'runtime-terminal-open', 'runtime-terminal-cancel', 'runtime-sftp-upload-prepare', 'local-ssh-status', 'local-ssh-save', 'local-ssh-reset','local-ssh-use-prepared', 'start-fit-ap-batch', 'config-batch-start'].includes(msg?.event)) {
           const success = ['static-export', 'static-selected-export', 'static-upgrade-export', 'trackside-ap-export', 'machine-transfer-export'].includes(msg.event)
             ? 'saved' : ['static-import', 'static-selected-import', 'static-upgrade-apply', 'machine-transfer-import'].includes(msg.event) ? 'imported' : 'accepted'
-          const runtimeStatuses = msg.event==='runtime-sftp-upload-prepare'?['prepared','exists','failed']:['runtime-collection-prepare','runtime-terminal-prepare','config-schema-prepare','selected-stopped-copy-prepare'].includes(msg.event) ? ['prepared','failed']
+          const runtimeStatuses = msg.event==='runtime-sftp-upload-prepare'?['prepared','exists','failed']:['runtime-collection-prepare','runtime-terminal-prepare','config-schema-prepare','selected-stopped-copy-prepare','selected-copy-reader-preview'].includes(msg.event) ? ['prepared','failed']
             : ['runtime-collection-cancel','runtime-terminal-cancel'].includes(msg.event) ? ['cancelled','unconfirmed','failed']
               : msg.event === 'runtime-terminal-open' ? ['opened','failed'] : null
           if (actionPending && msg.event === actionPending.event && msg.request_id === actionPending.requestId
               && (runtimeStatuses || (msg.event.endsWith('-credential') ? [success, 'failed']
                 : [success, 'exists', ...(msg.event === 'machine-transfer-export' ? ['unchanged', 'recovered', 'unsupported_static_extension'] : msg.event === 'machine-transfer-import' ? ['metadata_upgrade_required', 'metadata_conflict'] : []), 'failed'])).includes(msg.status)) {
             if (actionPending.validate) {
-              const expectedKeys = (['runtime-collection-prepare','runtime-terminal-prepare','config-schema-prepare','runtime-sftp-upload-prepare','selected-stopped-copy-prepare'].includes(msg.event) && msg.status === 'prepared')
+              const expectedKeys = (['runtime-collection-prepare','runtime-terminal-prepare','config-schema-prepare','runtime-sftp-upload-prepare','selected-stopped-copy-prepare','selected-copy-reader-preview'].includes(msg.event) && msg.status === 'prepared')
                 || (msg.event === 'runtime-terminal-open' && msg.status === 'opened') || (msg.event==='local-ssh-status' && msg.status==='accepted') ? 4 : 3
               if (Object.keys(msg).length !== expectedKeys) throw new Error('Unexpected private runtime response')
               settleAction(actionPending.validate(msg))
@@ -1219,7 +1248,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
           if (!protocolFailure && !childExited) return Object.freeze({
             baseUrl, launchId, siteId, token, siteChoices: Object.freeze([...siteChoices]),
             getBackendStatus, onBackendStatusChanged, copyReadonly,
-            ...(copyReaderScope ? { copyReaderScope } : {}),
+            get copyReaderScope(){return copyReaderScope},
             ...(selectedStaticExport ? { exportSelectedStatic } : {}),
             ...(selectedStaticImport ? { previewSelectedStatic, importSelectedStatic } : {}),
             ...(selectedStaticUpgrade ? {exportSelectedStaticUpgrade,previewSelectedStaticUpgrade,applySelectedStaticUpgrade} : {}),
@@ -1257,7 +1286,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             } : {}),
             ...(tracksideApExport ? { exportTracksideApWorkbook } : {}),
             ...(stoppedSiteCopyTarget ? { stoppedSiteCopyTarget, copyStoppedSite } : {}),
-            ...(selectedStoppedCopy ? {prepareSelectedStoppedCopy} : {}),
+            ...(selectedStoppedCopy ? {prepareSelectedStoppedCopy,previewSelectedCopyReader} : {}),
             ...(configSchemaUpgrade ? {prepareConfigSchemaUpgrade} : {}),
             get configSchemaUpgradeConfirmed() {return configSchemaUpgrade&&configUpgradeRequest?.status==='upgraded'&&childExited&&childExitClean&&closedEvent&&!protocolFailure},
 

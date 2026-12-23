@@ -287,6 +287,7 @@ class _StoppedCopyReadLease:
         self._stopping = Event()
         self._condition = Condition()
         self._connections = 0
+        self._read_scopes = 0
 
     @property
     def domains(self):
@@ -301,7 +302,27 @@ class _StoppedCopyReadLease:
 
     def wait_drained(self, timeout=5):
         with self._condition:
-            return self._condition.wait_for(lambda: self._connections == 0, timeout)
+            return self._condition.wait_for(lambda: self._connections == 0 and self._read_scopes == 0, timeout)
+
+    @contextmanager
+    def transaction_guard(self):
+        """Immutable pinned copy can serve read-only multi-store requests.
+
+        Count the whole read scope (including gaps between SQLite handles)
+        so shutdown cannot release source pins while a reader resumes.
+        """
+        with self._condition:
+            if not self.active():
+                raise PermissionError("stopped-copy lease ended")
+            self._read_scopes += 1
+        try:
+            yield
+            if not self.active():
+                raise PermissionError("stopped-copy lease ended")
+        finally:
+            with self._condition:
+                self._read_scopes -= 1
+                self._condition.notify_all()
 
     def _released(self):
         with self._condition:
@@ -329,7 +350,7 @@ class _StoppedCopyReadLease:
 
 @contextmanager
 def open_verified_stopped_site_copy(
-    enrollment: TrustedStoppedSiteCopyEnrollment, manifest: bytes,
+    enrollment: TrustedStoppedSiteCopyEnrollment, manifest: bytes, *, pin_destination=None,
 ) -> Iterator[_StoppedCopyReadLease]:
     """Hold and verify exact copied bytes, then expose only closed read-only stores."""
     if type(enrollment) is not TrustedStoppedSiteCopyEnrollment:
@@ -337,7 +358,7 @@ def open_verified_stopped_site_copy(
     entries = _manifest(enrollment, manifest)
     parent_id = enrollment.approved_destination_parent_file_id
     directory = enrollment.directory if parent_id is None else enrollment.directory.parent
-    with pin_persistent_windows_root(directory) as approved:
+    with (pin_destination or pin_persistent_windows_root)(directory) as approved:
         if parent_id is None:
             root = approved
         else:

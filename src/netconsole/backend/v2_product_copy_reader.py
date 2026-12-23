@@ -91,3 +91,44 @@ def copy_origin_binding(receipt: ApprovedCatalogReceipt) -> str:
 
 
 __all__ = ["hold_approved_product_copy_reader", "copy_reader_binding", "copy_origin_binding"]
+
+
+@contextmanager
+def hold_selected_copy_reader(operator:Path,data_root:Path,directory:Path,manifest_path:Path):
+    """Private Main-selected independent source manifest and copied directory."""
+    from netconsole.storage.v2_persistent_bootstrap import pin_selected_windows_directory
+    from netconsole.repositories.v2_integer_site_copy_read import _entry_parts,_pin_entry
+    for path in (directory,manifest_path):
+        if not path.is_absolute() or ".." in path.parts or any(
+                path.is_relative_to(root) or root.is_relative_to(path) for root in (operator,data_root)):
+            raise PermissionError("selected copy evidence overlaps original DATA or CONTROL")
+    if manifest_path.is_relative_to(directory) or not manifest_path.name.endswith(".manifest.json"):
+        raise ValueError("select independent portable source manifest outside copied Data")
+    if len(_entry_parts(directory.name))!=1 or len(_entry_parts(manifest_path.name))!=1:
+        raise ValueError("invalid selected copy names")
+    with pin_selected_windows_directory(directory.parent) as copied, pin_selected_windows_directory(manifest_path.parent) as evidence:
+        if copied.canonical_root!=directory.parent or evidence.canonical_root!=manifest_path.parent:
+            raise PermissionError("copy or manifest parent moved")
+        _,file_id=_pin_entry(copied,(directory.name,),directory=True)
+        handle,manifest_id=_pin_entry(evidence,(manifest_path.name,),directory=False)
+        raw=b"".join(evidence.api.snapshot_chunks(handle,evidence.api.snapshot_length(handle,_MAX_MANIFEST_BYTES)))
+        site_id=decode_id(json.loads(raw)["site_id"])
+        enrollment=TrustedStoppedSiteCopyEnrollment(directory,site_id,copied.volume_id,file_id.hex(),sha256(raw).hexdigest(),
+            approved_destination_parent_file_id=copied.file_id)
+        _manifest(enrollment,raw)
+        binding=sha256(json.dumps({"copied":copy_reader_binding(enrollment),"manifest":str(manifest_path),
+            "manifest_volume_id":evidence.volume_id,"manifest_parent_id":evidence.file_id,
+            "manifest_file_id":manifest_id.hex()},sort_keys=True,separators=(",",":")).encode()).hexdigest()
+        yield enrollment,raw,binding
+
+
+def preview_selected_copy_reader(runtime,operator:Path,directory:str,manifest_path:str):
+    """Preview metadata without launching collection or changing either site."""
+    runtime.require_current()
+    with hold_selected_copy_reader(operator,runtime._receipt.root,Path(directory),Path(manifest_path)) as (enrollment,raw,binding):
+        # Full byte verification is repeated by the fresh child after actual
+        # source close. During preview avoid a second long hash scan; source
+        # identity, canonical manifest and its independent native pin are held.
+        return {"digest":binding,"site_id":str(enrollment.site_id),"directory":str(enrollment.directory),
+                "manifest_path":manifest_path,"manifest_sha256":enrollment.approved_manifest_sha256,
+                "origin_binding":copy_origin_binding(runtime._receipt)}

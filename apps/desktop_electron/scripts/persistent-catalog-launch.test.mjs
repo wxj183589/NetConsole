@@ -1237,3 +1237,66 @@ input.on('line',line=>{
     await unlink(executable);await rmdir(root)
   }
 })
+
+test('ordinary selected copy preview requires explicit Main confirmation and starts separate read-only owner',{
+  skip:process.platform==='win32'||/\s/u.test(process.execPath),
+},async()=>{
+  const {runCatalogSiteWindows}=await import('./persistent-catalog-switch.mjs')
+  const root=await mkdtemp(join(tmpdir(),'selected-reader-'))
+  const executable=join(root,'fake.mjs'),directory=join(root,'copy'),manifest=join(root,'source.manifest.json')
+  const digest='d'.repeat(64),origin='a'.repeat(64)
+  await writeFile(executable,`#!${process.execPath}
+import {createServer} from 'node:http'
+import {createInterface} from 'node:readline'
+const input=createInterface({input:process.stdin}),emit=value=>process.stdout.write(JSON.stringify(value)+'\\n')
+let initial,server,copy
+input.on('line',line=>{
+ const msg=JSON.parse(line)
+ if(!initial){
+  initial=msg;copy=msg.copy_reader_digest!==undefined
+  if(copy&&(msg.copy_reader_digest!=='${digest}'||msg.copy_reader_selection?.directory!==${JSON.stringify(directory)}||
+    msg.copy_reader_selection?.manifest_path!==${JSON.stringify(manifest)})){process.exitCode=2;input.close();return}
+  server=createServer((req,res)=>{
+   if(req.headers['x-netconsole-session']!==initial.session_token){res.writeHead(403).end();return}
+   res.setHeader('Cache-Control','no-store')
+   res.end(JSON.stringify({model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',site_id:copy?'9':'8',launch_id:initial.launch_id,...(copy?{stopped_copy_readonly:true}:{})}))
+  })
+  server.listen(0,'127.0.0.1',()=>emit({event:'listening',port:server.address().port,site_id:copy?'9':'8',site_choices:[copy?'9':'8'],requested_launch_id:initial.launch_id,launch_id:initial.launch_id,...(copy?{stopped_copy_readonly:true}:{selected_stopped_copy:true})}))
+ }else if(msg.command==='preview-selected-copy-reader'){
+   emit({event:'selected-copy-reader-preview',request_id:msg.request_id,status:'prepared',preview:{
+     digest:'${digest}',site_id:'9',directory:msg.directory,manifest_path:msg.manifest_path,manifest_sha256:'${'e'.repeat(64)}',origin_binding:'${origin}'
+   }})
+ }else if(msg.command==='shutdown'){input.close();server.close(()=>emit({event:'closed'}));server.closeAllConnections()}
+})
+`,{mode:0o700})
+  const owners=[]
+  const approved={operatorDirectory:join(root,'NetConsole-V2-Operator'),pythonExecutable:executable,backendSourceRoot:root}
+  try{
+    await runCatalogSiteWindows({
+      isStopping:()=>false,
+      launch:async(request,context)=>{
+        if(owners.length)assert.equal((await owners.at(-1).getBackendStatus()).state,'stopped')
+        const owner=await launchApprovedCatalog(approved,request?.startsWith('copy:')
+          ?{surface:'product',copyReaderDigest:request.slice(5),copyReaderSelection:context.copyReaderSelection,timeoutMs:5000}
+          :{surface:'product',timeoutMs:5000})
+        owners.push(owner);return owner
+      },
+      present:async owner=>{
+        if(owners.length===1){
+          const preview=await owner.previewSelectedCopyReader(directory,manifest)
+          assert.equal(preview.siteId,'9')
+          assert.equal(owner.copyReaderScope,undefined)
+          assert.equal(preview.confirm(),true)
+          assert.equal(preview.confirm(),false)
+          assert.equal(owner.copyReaderScope.digest,digest)
+          return 'copy:'+digest
+        }
+        assert.equal(owner.copyReadonly,true)
+        assert.equal(owner.previewSelectedCopyReader,undefined)
+        assert.equal(owner.prepareSelectedStoppedCopy,undefined)
+        return undefined
+      },
+    })
+    assert.equal(owners.length,2)
+  }finally{for(const owner of owners)await owner.close().catch(()=>undefined);await unlink(executable);await rmdir(root)}
+})

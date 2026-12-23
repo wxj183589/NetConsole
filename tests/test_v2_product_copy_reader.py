@@ -628,3 +628,24 @@ def test_stopped_copy_export_reconciles_actual_facts_with_verified_manifest(read
             assert copy_site.wait_drained(0.1)
     assert _directory_rows(f.source.directory) == source_before
     assert _directory_rows(result.directory) == copy_before
+
+
+def test_copy_shutdown_waits_for_logical_read_scope_between_sqlite_connections(reader_copy):
+    from contextlib import closing
+    from netconsole.repositories.v2_integer_site_copy_read import open_verified_stopped_site_copy
+    f,result,device,operator,record,stage,source_before,copy_before=reader_copy
+    stage(record)
+    with reader.hold_approved_product_copy_reader(operator) as (enrollment,manifest):
+        with open_verified_stopped_site_copy(enrollment,manifest) as site:
+            with pytest.raises(PermissionError,match="lease ended"):
+                with site.transaction_guard():
+                    with closing(site._open("history")):pass
+                    # Even with no open connection, an ongoing logical read
+                    # owns the native snapshot until its entire scope exits.
+                    site.begin_shutdown()
+                    assert not site.wait_drained(0)
+            assert site.wait_drained(0)
+            with pytest.raises(PermissionError):
+                with site.transaction_guard():pass
+    assert _directory_rows(f.source.directory)==source_before
+    assert _directory_rows(result.directory)==copy_before

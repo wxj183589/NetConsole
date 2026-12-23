@@ -220,12 +220,13 @@ export async function runCatalogSiteWindows({ launch, present, isStopping, onClo
   // which the copy menu was invoked, never the copied site's integer ID.
   let copyOrigin
   let returnOriginBinding
+  let copyReaderSelection
   let configRestartSite
   for (;;) {
     if (isStopping()) return
     let owned
     try {
-      owned = await launch(request, returnOriginBinding === undefined ? undefined : { returnOriginBinding })
+      owned = await launch(request, returnOriginBinding !== undefined ? { returnOriginBinding } : copyReaderSelection===undefined?undefined:{copyReaderSelection})
     } catch (error) {
       const retired = await proveFailedLaunch(error)
       if (returnOriginBinding !== undefined) {
@@ -248,6 +249,7 @@ export async function runCatalogSiteWindows({ launch, present, isStopping, onClo
       }
     }
     returnOriginBinding = undefined
+    copyReaderSelection = undefined
     if (configRestartSite !== undefined) {
       if (owned.siteId !== configRestartSite || owned.copyReadonly || !owned.runtimeCollectionOperations?.includes('config-snapshot')) {
         await proveClose(owned.close,owned.copyReadonly===true)
@@ -289,6 +291,7 @@ export async function runCatalogSiteWindows({ launch, present, isStopping, onClo
       throw new Error('Unapproved Catalog switch')
     }
     copyOrigin = isApprovedCopy ? { siteId: owned.siteId, binding: owned.copyReaderScope.originBinding } : undefined
+    copyReaderSelection=isApprovedCopy ? owned.copyReaderScope.selection : undefined
     previous = owned.siteId
     request = choice
   }

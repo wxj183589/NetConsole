@@ -65,7 +65,7 @@ class _ReadOnlyCopyMethods:
 
 @contextmanager
 def open_v2_stopped_copy_catalog(
-    enrollment: TrustedStoppedSiteCopyEnrollment, manifest: bytes, *, session_token: str, launch_id: str,
+    enrollment: TrustedStoppedSiteCopyEnrollment, manifest: bytes, *, session_token: str, launch_id: str, pin_destination=None,
 ):
     """One independently verified copied site, not a normal product writable root."""
     if (
@@ -75,7 +75,7 @@ def open_v2_stopped_copy_catalog(
         or not isinstance(launch_id, str) or re.fullmatch("[0-9a-f]{32}", launch_id) is None
     ):
         raise PermissionError("invalid stopped-copy product session")
-    with open_verified_stopped_site_copy(enrollment, manifest) as site:
+    with open_verified_stopped_site_copy(enrollment, manifest, **({"pin_destination":pin_destination} if pin_destination is not None else {})) as site:
         app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
         app.add_middleware(_ReadOnlyCopyMethods)
         app.add_middleware(DesktopSessionMiddleware, token=session_token)
@@ -432,11 +432,26 @@ def serve_stopped_copy_from_parent(
 ):
     """The actual managed product child copy-only mode, with no source enrollment or writer."""
     with ExitStack() as held:
-        enrollment, manifest = held.enter_context(hold_approved_product_copy_reader(operator))
-        if copy_reader_binding(enrollment) != request["copy_reader_digest"]:
+        pin_destination=None
+        if "copy_reader_selection" in request:
+            from netconsole.backend.v2_product_copy_reader import hold_selected_copy_reader
+            from netconsole.storage.v2_catalog_operator_receipt import read_fixed_catalog_selection,read_approved_catalog_receipt
+            from netconsole.storage.v2_persistent_bootstrap import pin_selected_windows_directory
+            from pathlib import Path
+            selected=request["copy_reader_selection"]
+            if type(selected) is not dict or selected.keys()!={"directory","manifest_path"} or not all(type(v) is str for v in selected.values()):
+                raise PermissionError("invalid private selected copy")
+            origin=read_fixed_catalog_selection(operator)
+            receipt=read_approved_catalog_receipt(origin.location,expected_site_id=origin.site_id,expected_site_schema=3,additive=origin.additive)
+            enrollment,manifest,binding=held.enter_context(hold_selected_copy_reader(operator,receipt.root,Path(selected["directory"]),Path(selected["manifest_path"])))
+            pin_destination=pin_selected_windows_directory
+        else:
+            enrollment, manifest = held.enter_context(hold_approved_product_copy_reader(operator))
+            binding=copy_reader_binding(enrollment)
+        if binding != request["copy_reader_digest"]:
             raise PermissionError("copy reader approval changed since native confirmation")
         app = held.enter_context(open_v2_stopped_copy_catalog(
-            enrollment, manifest, session_token=request["session_token"], launch_id=request["launch_id"],
+            enrollment, manifest, session_token=request["session_token"], launch_id=request["launch_id"],pin_destination=pin_destination,
         ))
         held.enter_context(pin_operator_private_windows_profile(operator / "catalog-runtime"))
         mount_renderer(app)

@@ -373,3 +373,29 @@ def test_ordinary_selected_copy_no_manual_grant_actual_closed_manifest_and_cold_
             assert db.execute("SELECT event_kind FROM device_events").fetchone()==("link-event",)
     with pytest.raises(FileExistsError):
         closed_copy.copy_selected_closed_product_site(f.selection,r,_LAUNCH,action)
+    # Native ordinary selection of independent moved copy and SOURCE manifest.
+    from netconsole.backend.v2_product_copy_reader import hold_selected_copy_reader,preview_selected_copy_reader
+    from netconsole.backend.v2_persistent_copy_catalog import open_v2_stopped_copy_catalog
+    from fastapi.testclient import TestClient
+    sidecar=target.parent/(target.name+".manifest.json")
+    assert sidecar.read_bytes()==result.manifest
+    moved=target.with_name("relocated-copy");target.rename(moved)
+    preview=preview_selected_copy_reader(runtime,f.control.parent,str(moved),str(sidecar))
+    assert preview["site_id"]==str(r.site_id) and preview["manifest_sha256"]==result.manifest_sha256
+    before=_directory_rows(moved)
+    with hold_selected_copy_reader(f.control.parent,r.root,moved,sidecar) as (reader,raw,binding):
+        assert binding==preview["digest"]
+        with open_v2_stopped_copy_catalog(reader,raw,session_token="x"*32,launch_id="b"*32,pin_destination=f.destination_pin) as app:
+            with TestClient(app) as client:
+                response=client.get("/api/v2/integer/ready",headers={"X-NetConsole-Session":"x"*32})
+                assert response.status_code==200 and response.json()["stopped_copy_readonly"] is True
+                denied=client.post("/api/v2/integer/catalog/devices",headers={"X-NetConsole-Session":"x"*32},json={})
+                assert denied.status_code==405
+        with copy_read.open_verified_stopped_site_copy(reader,raw,pin_destination=f.destination_pin) as site:
+            assert (site.directory/"raw"/"capture.sealed").read_bytes()==b"test evidence"
+            for domain in ("static","dynamic","tasks","history"):
+                with closing(site._open(domain)):pass
+    assert _directory_rows(moved)==before and _directory_rows(f.source.directory)==original
+    sidecar.write_bytes(b"{}")
+    with pytest.raises((ValueError,KeyError)):
+        preview_selected_copy_reader(runtime,f.control.parent,str(moved),str(sidecar))

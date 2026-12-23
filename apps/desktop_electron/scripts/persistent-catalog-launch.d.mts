@@ -95,7 +95,10 @@ export interface OwnedPersistentCatalog {
   readonly token: string
   readonly siteChoices: readonly string[]
   readonly copyReadonly: boolean
-  readonly copyReaderScope?: Readonly<{ digest: string; siteId: string; directory: string; originBinding: string }>
+  readonly copyReaderScope?: Readonly<{ digest: string; siteId: string; directory: string; originBinding: string; selection?: Readonly<{directory:string;manifest_path:string}> }>
+  readonly previewSelectedCopyReader?: (directory:string,manifestPath:string)=>Promise<'failed'|'unconfirmed'|Readonly<{
+    digest:string;siteId:string;directory:string;manifestSha256:string;originBinding:string;confirm():boolean
+  }>>
   getBackendStatus(): Promise<BackendStatus>
   onBackendStatusChanged(listener: (status: BackendStatus) => void): () => void
   readonly importSiteId?: string
@@ -188,6 +191,6 @@ export function dispatchCatalogDesktopEntry<T>(argv: readonly string[], packaged
   legacy: () => T; catalog: () => T; product: () => T; blocked: () => T
 }): T
 
-export function launchApprovedCatalog(approved: ApprovedCatalogActivation, options?: { requestedSiteId?: string; copyReaderDigest?: string; returnOriginBinding?: string; timeoutMs?: number; surface?: 'catalog' | 'product' }): Promise<OwnedPersistentCatalog>
+export function launchApprovedCatalog(approved: ApprovedCatalogActivation, options?: { requestedSiteId?: string; copyReaderDigest?: string; copyReaderSelection?: Readonly<{directory:string;manifest_path:string}>; returnOriginBinding?: string; timeoutMs?: number; surface?: 'catalog' | 'product' }): Promise<OwnedPersistentCatalog>
 
 export function catalogChildInvocation(surface: 'catalog' | 'product', parentEnv: Record<string, string | undefined>, packaged?: boolean): { args: string[]; env: Record<string, string | undefined> }

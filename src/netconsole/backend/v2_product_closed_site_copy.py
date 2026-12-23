@@ -212,6 +212,7 @@ def prepare_selected_stopped_copy(runtime, parent_path: str) -> SelectedStoppedC
         destination=TrustedNewSiteCopyDestination(parent,
             f"NetConsole-V2-copy-{receipt.site_id}-{runtime.launch_id[:16]}",held.volume_id,held.file_id)
         _require_absent(parent/destination.name)
+        _require_absent(parent/(destination.name+".manifest.json"))
     reservation=ApprovedV2CollectorReservation(
         TrustedV2CatalogEnrollment(receipt.root,receipt.site_id,receipt.ready_marker_sha256,
             receipt.root_volume_id,receipt.root_file_id,receipt.static_snapshot_sha256,
@@ -274,7 +275,24 @@ def copy_selected_closed_product_site(selection, original, launch_id, action, *,
                         raise PermissionError("copy source native index changed")
                 with contextmanager(_plan_with_held_source)(source,site) as plan:
                     yield plan
+        sidecar=action.destination.parent/(action.destination.name+".manifest.json")
+        _require_absent(sidecar)
         result=_copy_site_from_held_plan(source,action.destination,prepare,pin_destination=pin_selected_windows_directory)
         _persist_copy_result(control,launch_id,result,action.destination,{control.file_id,current.root_file_id,
             source.source_file_id,source.approved_guard_file_id,consumed_id,closed_id})
+        # Separate portable SOURCE manifest, kept outside the strictly
+        # verified Data inventory. Never derive it from copied payload.
+        with pin_selected_windows_directory(action.destination.parent) as parent:
+            if (parent.volume_id,parent.file_id)!=(action.destination.approved_parent_volume_id,
+                    action.destination.approved_parent_file_id):
+                raise PermissionError("copy manifest parent changed")
+            from netconsole.application.rail_transit.v2_stopped_site_copy import _write_new_file
+            identity=_write_new_file(parent,sidecar,(result.manifest,),len(result.manifest))
+            from netconsole.repositories.v2_integer_site_copy_read import _pin_entry
+            from dataclasses import replace
+            with ExitStack() as verify:
+                handle,reopened=_pin_entry(replace(parent,held=verify),(sidecar.name,),directory=False)
+                raw=b"".join(parent.api.snapshot_chunks(handle,parent.api.snapshot_length(handle,_MAX_MANIFEST_BYTES)))
+                if reopened!=identity or raw!=result.manifest:
+                    raise PermissionError("portable source manifest readback unconfirmed")
         return result
