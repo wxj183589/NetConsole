@@ -12,31 +12,37 @@ const emit=defineEmits<{'update:modelValue':[boolean];created:[number]}>()
 const {confirm}=useConfirm()
 const text=ref('名称\t类型\t主地址\t备用地址\n'),destination=ref('')
 const result=shallowRef<DeviceImportPreview>(),busy=ref(false),error=ref(''),notice=ref('')
-const snapshot=shallowRef<{site:string;launch:string;text:string;destination:DeviceBatchDestination|null;label:string;digest:string}>()
+const snapshot=shallowRef<{site:string;launch:string;text:string;destination:DeviceBatchDestination|null;label:string;digest:string;inputKey:string}>()
 let generation=0
 function active(site:string,launch:string,stamp:number){const r=getRuntimeConfig().integerPersistentReadOnly;return props.modelValue&&generation===stamp&&props.expectedSiteId===site&&props.expectedLaunchId===launch&&r?.siteId===site&&r.launchId===launch}
 function reset(){generation++;busy.value=false;result.value=undefined;snapshot.value=undefined;text.value='名称\t类型\t主地址\t备用地址\n';destination.value='';error.value='';notice.value=''}
 watch(()=>[props.modelValue,props.expectedSiteId,props.expectedLaunchId],reset)
-watch([text,destination],()=>{result.value=undefined;snapshot.value=undefined;error.value='';notice.value=''})
 onBeforeUnmount(()=>generation++)
 function chosen(){
   if(destination.value==='__ungrouped__')return {row:null,label:'未分组'}
   const item=props.destinations.find(i=>i.valid&&identity(i.row.org_id)===destination.value)
   return item?{row:{org_id:identity(item.row.org_id),name:item.row.name,kind:item.row.kind,parent_org_id:identity(item.row.parent_org_id)||null},label:item.label}:undefined
 }
-const canConfirm=computed(()=>Boolean(snapshot.value&&result.value?.rows.length&&!result.value.errors.length&&!busy.value))
+const inputKey=computed(()=>{
+  const target=chosen()
+  return target?JSON.stringify([text.value,target.row]):null
+})
+let inputRevision=0
+watch(inputKey,()=>{inputRevision++;result.value=undefined;snapshot.value=undefined;error.value='';notice.value=''},{flush:'sync'})
+const canConfirm=computed(()=>Boolean(snapshot.value&&snapshot.value.inputKey===inputKey.value&&result.value?.rows.length&&!result.value.errors.length&&!busy.value))
 async function preview(){
-  const d=chosen(),site=props.expectedSiteId,launch=props.expectedLaunchId,stamp=generation,value=text.value
-  if(!d||busy.value||!active(site,launch,stamp))return
+  const d=chosen(),site=props.expectedSiteId,launch=props.expectedLaunchId,stamp=generation,value=text.value,key=inputKey.value,revision=inputRevision
+  if(!d||key===null||busy.value||!active(site,launch,stamp))return
   if(new TextEncoder().encode(value).length>65536){error.value='表格超过64 KiB，请分批';return}
   busy.value=true;error.value='';notice.value='';result.value=undefined;snapshot.value=undefined
   try{
     const data=await previewDeviceBatchImport(site,launch,value,d.row)
     if(!active(site,launch,stamp))return
+    if(inputRevision!==revision||inputKey.value!==key){error.value='表格或目标组织已变化，请重新预览。';return}
     if(identity(data.site_id)!==site||data.launch_id!==launch||!Array.isArray(data.rows)||!Array.isArray(data.errors)||data.rows.length>100)throw Error('导入预览范围未核实')
     result.value=data
     if(!data.errors.length&&data.rows.length&&typeof data.preview_digest==='string'&&/^[0-9a-f]{64}$/.test(data.preview_digest))
-      snapshot.value={site,launch,text:value,destination:d.row,label:d.label,digest:data.preview_digest}
+      snapshot.value={site,launch,text:value,destination:d.row,label:d.label,digest:data.preview_digest,inputKey:key}
   }catch(cause){if(active(site,launch,stamp))error.value=String(cause)}
   finally{if(active(site,launch,stamp))busy.value=false}
 }
@@ -46,9 +52,12 @@ async function submit(){
   busy.value=true;error.value='';let dispatched=false
   try{
     if(!await confirm({type:'WARNING',title:'确认批量新建设备',message:`将预览的 ${prior.rows.length} 台全新设备一次性登记至「${saved.label}」？任何错误整批不写入、不覆盖。`+prior.rows.map(r=>`\n${r.name}（${r.primary_address}）`).join(''),confirmText:'确认新建'}))return
-    if(!active(saved.site,saved.launch,stamp)||snapshot.value!==saved)return
+    if(!active(saved.site,saved.launch,stamp))return
+    if(snapshot.value!==saved||inputKey.value!==saved.inputKey)throw Error('表格或目标组织已变化，请重新预览。')
     const ready=await getIntegerRuntimeReady()
-    if(!active(saved.site,saved.launch,stamp)||!inventoryDeviceBatchCreateReady(ready,saved.site,saved.launch))throw Error('导入能力失效')
+    if(!active(saved.site,saved.launch,stamp))return
+    if(snapshot.value!==saved||inputKey.value!==saved.inputKey)throw Error('表格或目标组织已变化，请重新预览。')
+    if(!inventoryDeviceBatchCreateReady(ready,saved.site,saved.launch))throw Error('导入能力失效')
     dispatched=true
     const receipt=await createDeviceBatchImport(saved.site,saved.launch,saved.text,saved.destination,saved.digest)
     if(!active(saved.site,saved.launch,stamp))return
@@ -73,6 +82,6 @@ async function submit(){
       <ul><li v-for="(e,i) in result.errors" :key="i">第 {{e.line}} 行：{{e.message}}</li></ul>
       <el-table v-if="result.rows.length" :data="result.rows" max-height="320"><el-table-column prop="line" label="来源行"/><el-table-column prop="name" label="名称"/><el-table-column prop="kind" label="类型"/><el-table-column prop="primary_address" label="主地址"/><el-table-column prop="backup_address" label="备用地址"/></el-table>
     </template>
-    <template #footer><el-button :disabled="busy" @click="emit('update:modelValue',false)">关闭</el-button><el-button data-testid="batch-import-preview" :disabled="busy||!destination" @click="preview">预览校验</el-button><el-button data-testid="batch-import-confirm" :disabled="!canConfirm" type="primary" @click="submit">确认新建</el-button></template>
+    <template #footer><el-button :disabled="busy" @click="emit('update:modelValue',false)">关闭</el-button><el-button data-testid="batch-import-preview" :disabled="busy||inputKey===null" @click="preview">预览校验</el-button><el-button data-testid="batch-import-confirm" :disabled="!canConfirm" type="primary" @click="submit">确认新建</el-button></template>
   </el-dialog>
 </template>
