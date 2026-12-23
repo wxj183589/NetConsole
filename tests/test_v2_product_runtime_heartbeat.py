@@ -474,10 +474,27 @@ def test_private_runtime_heartbeat_transfer_selected_peer_roundtrip(monkeypatch,
     local=host.resolve_target(11,21)
     assert local.source_id!=peer
     assert action(host,"import-heartbeat-transfer","second.zip")=="failed"  # missing base
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer
+    pending=host_site.directory/"raw"/"machine-transfer"/"import-pending.json"
+    original_write=transfer._write_raw
+    monkeypatch.setattr(transfer,"_write_raw",lambda *a,**kw: (_ for _ in ()).throw(OSError("before returned HB Raw")))
+    assert action(host,"import-heartbeat-transfer","first.zip")=="failed"
+    first_inflight=json.loads(pending.read_bytes())["inflight"]
+    monkeypatch.setattr(transfer,"_write_raw",original_write)
+    host=runtime.ProductRuntimeAdmission(host._selection,host._receipt,"b"*32)
     assert action(host,"import-heartbeat-transfer","first.zip")=="imported"
     assert action(host,"import-heartbeat-transfer","first.zip")=="imported"
+    original_finish=transfer.finish_collection_task
+    monkeypatch.setattr(transfer,"finish_collection_task",lambda *a,**kw: (_ for _ in ()).throw(OSError("after HB Facts before terminal")))
+    assert action(host,"import-heartbeat-transfer","second.zip")=="failed"
+    second_inflight=json.loads(pending.read_bytes())["inflight"]
+    monkeypatch.setattr(transfer,"finish_collection_task",original_finish)
+    host=runtime.ProductRuntimeAdmission(host._selection,host._receipt,"c"*32)
     assert action(host,"import-heartbeat-transfer","second.zip")=="imported"
-    replay=runtime.ProductRuntimeAdmission(host._selection,host._receipt,"b"*32)
+    assert not pending.exists()
+    ledger=json.loads((pending.parent/"import-ledger.json").read_bytes())
+    assert [entry["task_bindings"] for entry in ledger["packages"]]==[[first_inflight[:2]],[second_inflight[:2]]]
+    replay=runtime.ProductRuntimeAdmission(host._selection,host._receipt,"d"*32)
     actual=history_utc_millis(_STAMP)
     selection=HistoryIndexSelection("HEARTBEAT",11,22,"BACKUP",actual[:10]+"T00:00:00.000Z",actual[:10]+"T23:59:59.999Z")
     with replay.hold_site() as (site,root,held):
