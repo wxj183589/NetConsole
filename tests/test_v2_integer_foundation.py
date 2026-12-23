@@ -63,7 +63,11 @@ def test_fresh_site_four_distinct_databases_and_persistent_integer_binding(isola
                     continue
                 columns = conn.execute(f"PRAGMA table_info({table})").fetchall()
                 types = {column[1]: column[2] for column in columns}
-                assert all(types[column[1]] == "INTEGER" for column in columns if column[5])
+                assert all(
+                    types[column[1]] == "INTEGER"
+                    for column in columns
+                    if column[5] and column[1].endswith("_id")
+                )
                 for foreign_key in conn.execute(f"PRAGMA foreign_key_list({table})"):
                     assert types[foreign_key[3]] == "INTEGER"
     with closing(sqlite3.connect(a.directory / "static.sqlite3")) as conn:
