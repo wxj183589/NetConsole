@@ -32,9 +32,10 @@ afterEach(async () => {
 })
 
 describe('artifact save bridge integration', () => {
-  it.each(['legacy CSV', 'native V2 JSON', 'native Quick Ping JSON', 'native WMESH event JSON', 'native Mesh observation JSON', 'native device archive CSV'] as const)('writes and verifies a real file through Preload bridge, Main IPC and download manager (%s)', async (variant) => {
+  it.each(['legacy CSV', 'native V2 JSON', 'native Quick Ping JSON', 'native multi-address JSON', 'native WMESH event JSON', 'native Mesh observation JSON', 'native device archive CSV'] as const)('writes and verifies a real file through Preload bridge, Main IPC and download manager (%s)', async (variant) => {
     const native = variant !== 'legacy CSV'
-    const quickPing = variant === 'native Quick Ping JSON'
+    const multi = variant === 'native multi-address JSON'
+    const quickPing = variant === 'native Quick Ping JSON' || multi
     const wmesh = variant === 'native WMESH event JSON'
     const mesh = variant === 'native Mesh observation JSON'
     const archive = variant === 'native device archive CSV'
@@ -123,7 +124,7 @@ describe('artifact save bridge integration', () => {
     } : native ? {
       apiPath: '/api/v2/integer/unattended/history/export',
       query: { site_id:'19',requested_launch_id:'a'.repeat(32),operation:quickPing ? 'QUICK_PING' : 'SYSLOG',from_at:'2026-12-21T00:00:00.000Z',
-        before_at:'2026-12-22T00:00:00.000Z',format:'json', ...(quickPing ? {device_id:'17',address_id:'14'} : {}) },
+        before_at:'2026-12-22T00:00:00.000Z',format:'json', ...(multi ? {targets:'[["17","13"],["17","14"]]'} : quickPing ? {device_id:'17',address_id:'14'} : {}) },
       suggestedName:quickPing ? 'netconsole-v2-unattended-quick_ping.json' : 'netconsole-v2-unattended-syslog.json',
     } : {
       apiPath:'/api/device-management/exports/integration-task/download',query:{artifact_id:'integration-artifact'},
@@ -173,3 +174,18 @@ async function loopbackServer(
     }),
   }
 }
+
+it('rejects ambiguous, oversized, or widened native multi-address history scopes before file selection', async()=>{
+  const {validatePersistentArtifactRequest}=await import('../src/main/persistent-artifact-download')
+  const scope={siteId:'19',launchId:'a'.repeat(32)}
+  const base={site_id:scope.siteId,requested_launch_id:scope.launchId,operation:'HEARTBEAT',
+    from_at:'2026-12-21T00:00:00.000Z',before_at:'2026-12-22T00:00:00.000Z',format:'json'}
+  const request=(query:Record<string,string>)=>({apiPath:'/api/v2/integer/unattended/history/export',query:{...base,...query},suggestedName:'history.json'})
+  expect(validatePersistentArtifactRequest(request({targets:'[["17","13"],["17","14"]]'}),scope).query?.targets).toBe('[["17","13"],["17","14"]]')
+  for(const query of [
+    {targets:'[["17","13"],["17","13"]]'}, {targets:'[[17,13]]'}, {targets:'[]'},
+    {targets:JSON.stringify(Array.from({length:17},(_,i)=>['17',String(i+1)]))},
+    {targets:'[["17","13"]]',device_id:'17'}, {targets:'[["17","13"]]',operation:'SYSLOG'},
+    {targets:'[["17","9223372036854775808"]]'},
+  ]) expect(()=>validatePersistentArtifactRequest(request(query as Record<string,string>),scope)).toThrow('invalid native V2 unattended export scope')
+})
