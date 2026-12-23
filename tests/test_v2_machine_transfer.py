@@ -3579,3 +3579,25 @@ def test_completed_resource_import_rejects_primary_backup_address_drift(isolated
         db.commit()
     with pytest.raises(ValueError, match="address binding differs"):
         import_machine_return(site, package, source_id=source, generation_id=generation)
+
+
+def test_machine_transfer_rejects_two_remote_resources_bound_to_one_host_id(isolated):
+    from netconsole.application.rail_transit.v2_machine_transfer import _validate_import_bindings
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+
+    (isolated / "host").mkdir()
+    site = foundation.initialize_integer_site(isolated / "host", 501)
+    source = site.register_source("peer")
+    generation = site.enroll_source_generation(source)
+    host_device = site.save_device("host switch", kind="switch", primary_address="192.0.2.1")
+    site.bind_source_device(SourceDeviceKey(source, generation, 10), host_device)
+
+    resources = [
+        _resource(10, "remote switch", "switch", "192.0.2.1"),
+        _resource(20, "remote AC", "ac", "192.0.2.2"),
+    ]
+    with pytest.raises(ValueError, match="Static resource scope"):
+        _validate_import_bindings(
+            site, source, generation, resources,
+            [[10, host_device], [20, host_device]],
+        )
