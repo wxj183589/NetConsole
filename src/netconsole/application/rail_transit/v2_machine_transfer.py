@@ -2307,6 +2307,12 @@ def _check_completed_return(site, host, package_id, fact, payload, record, *, so
             generation_id=generation_id, stamp=fact["observed_at_ns"],
             receipt_sha=item.raw_receipt_sha256, items=fact["items"],
         )
+    if fact["operation"] == "FIT_AP_OPTICAL":
+        _ensure_completed_fit_ap_optical_current(
+            site, fact=fact, payload=payload, target=target, address_id=address_id,
+            source_id=source_id, generation_id=generation_id, stamp=fact["observed_at_ns"],
+            receipt_sha=item.raw_receipt_sha256,
+        )
     if table is not None:
         if fact["operation"] == "SWITCH_PORT_INVENTORY":
             from netconsole.repositories.v2_persistent_switch_ports import _ports_json
@@ -2485,6 +2491,64 @@ def _ensure_completed_fit_ap_resource_current(
         )
         if db.execute(current_read, (target, address_id)).fetchone() != expected:
             raise ValueError("machine transfer completed FIT-AP resource Current readback differs; no replay")
+
+
+def _ensure_completed_fit_ap_optical_current(
+    site, *, fact, payload, target, address_id, source_id, generation_id, stamp, receipt_sha,
+):
+    """Restore active imported optical interface rows without replaying a task."""
+    from netconsole.repositories.v2_persistent_fit_ap_optical import _READ, _qualify
+
+    request, rows = _verified_return_optical(
+        fact, payload, site_id=site.site_id, source_id=source_id, generation_id=generation_id,
+    )
+    controller = site.resolve_source_device(SourceDeviceKey(source_id, generation_id, request.ac_id))
+    if controller is None:
+        raise ValueError("machine transfer completed optical controller mapping is missing")
+    with closing(site._open("static")) as db:
+        identity = db.execute("SELECT kind,retired FROM devices WHERE device_id=?", (target,)).fetchone()
+        ac = db.execute("SELECT kind,retired FROM devices WHERE device_id=?", (controller,)).fetchone()
+        relation = db.execute("SELECT ac_id FROM fit_ap_ac WHERE fit_ap_id=?", (target,)).fetchone()
+        generation = db.execute(
+            "SELECT max(generation_id) FROM source_generations WHERE source_id=?", (source_id,),
+        ).fetchone()
+    if (
+        identity is None or identity[0] != "fit_ap" or ac is None or ac[0] != "ac"
+        or identity[1] or ac[1] or relation != (controller,) or generation != (generation_id,)
+    ):
+        return
+
+    expected = {
+        row["interface"]: (
+            target, address_id, row["interface"], controller, source_id, generation_id,
+            stamp, row["rx_dbm"], row["tx_dbm"], receipt_sha,
+        )
+        for row in rows
+    }
+    restore = []
+    with closing(site._open("dynamic")) as db:
+        _qualify(db, site.site_id)
+        for interface, wanted in expected.items():
+            prior = db.execute(_READ, wanted[:3]).fetchone()
+            if prior is not None and prior[6] == stamp and prior != wanted:
+                raise ValueError("machine transfer completed FIT-AP optical Current differs; no replay")
+            if prior is not None and prior[6] >= stamp:
+                if not _HEX64.fullmatch(prior[9] or ""):
+                    raise ValueError("machine transfer completed FIT-AP optical Current evidence is invalid")
+            else:
+                restore.append(interface)
+    if restore:
+        _publish_return_optical(
+            _IntegerPublicationSite(site), target=target, controller=controller,
+            address_id=address_id, source_id=source_id, generation_id=generation_id,
+            stamp=stamp, receipt_sha=receipt_sha, items=rows,
+        )
+    if restore:
+        with closing(site._open("dynamic")) as db:
+            _qualify(db, site.site_id)
+            for interface in restore:
+                if db.execute(_READ, expected[interface][:3]).fetchone() != expected[interface]:
+                    raise ValueError("machine transfer completed FIT-AP optical Current readback differs; no replay")
 
 
 def _resume_unfinished_quick_ping_return(site, host, package_id, fact, payload, record, *, source_id, generation_id):
