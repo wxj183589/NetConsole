@@ -832,6 +832,7 @@ it('cancels a delayed combined history source without displaying its late result
 })
 
 it.each(['mr','ac'])('uses the actual %s node history lane with preserved reported state and exact selected role', async (kind) => {
+  vi.useFakeTimers({toFake:['setInterval','clearInterval']})
   const mr={...device,kind}
   mocks.index.mockResolvedValue({items:[],has_more:false,next_cursor:null})
   mocks.devices.mockResolvedValue({...wire,items:[mr],has_more:false,next_cursor:null})
@@ -866,6 +867,19 @@ it.each(['mr','ac'])('uses the actual %s node history lane with preserved report
   expect(wrapper.text()).toContain('已保存选定范围全部已核证命令观测及原始回显')
   await wrapper.findAll('button').find(item=>item.text()==='导出所选范围全部本机观测及原始回显')!.trigger('click');await flushPromises()
   expect(mocks.download.mock.calls.at(-1)?.[0].query.origin).toBe('NATIVE_CAPTURE')
+  const laneName=kind==='ac'?'AC':'MR'
+  const laneButton=`重新读取 ${laneName}`
+  const emptyLane=`没有匹配的已提交 ${laneName} 观测。`
+  mocks.mr.mockResolvedValueOnce({items:[],has_more:false,next_cursor:null})
+  await wrapper.findAll('button').find(item=>item.text()===laneButton)!.trigger('click');await flushPromises()
+  expect(wrapper.text()).toContain(emptyLane)
+  mocks.mr.mockRejectedValueOnce(new Error('temporary Mesh-Link read failure'))
+  await wrapper.findAll('button').find(item=>item.text()===laneButton)!.trigger('click');await flushPromises()
+  expect(wrapper.get('[role="alert"]').text()).toContain('本页读取或原始证据核验失败')
+  expect(wrapper.text()).not.toContain(emptyLane)
+  await wrapper.findAll('button').find(item=>item.text()===laneButton)!.trigger('click');await flushPromises()
+  expect(wrapper.text()).toContain('Standby(a)')
+  expect(wrapper.text()).not.toContain(emptyLane)
   wrapper.unmount()
 })
 
