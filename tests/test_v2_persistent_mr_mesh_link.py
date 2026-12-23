@@ -60,7 +60,10 @@ def native_mr(tmp_path, monkeypatch):
     raw.touch()
     receipt.touch()
     history = site.directory / "history.sqlite3"
-    identities = {folder: b"s"*16, raw: b"r"*16, receipt: b"i"*16, history: b"h"*16}
+    identities = {
+        folder: b"s"*16, raw: b"r"*16, receipt: b"i"*16, history: b"h"*16,
+        site.directory / "tasks.sqlite3": bytes.fromhex("7"*32),
+    }
 
     class Api:
         def open_checked(self, path, _stack, **options):
@@ -906,3 +909,123 @@ def test_local_recovery_requires_exact_original_positive_close_and_confirmation(
     assert prep.recover_fixed_product_mr_mesh(operator,review=reports.append,confirm=lambda:True)==("COMPLETED",2)
     assert prep.recover_fixed_product_mr_mesh(operator,review=reports.append,confirm=lambda:True)==("COMPLETED",2)
     assert events==["1.raw","1.receipt"] and raw.read_bytes()==_RESPONSE
+
+
+@pytest.mark.parametrize("response_payload,outcome,count", [
+    (_RESPONSE, "OBSERVED", 2),
+    (f"<MR>{MR_MESH_COMMAND}\n% Unrecognized command\n<MR>\n".encode(), "RAW_ONLY", None),
+])
+def test_live_static_catalog_mr_exact_owner_readback_is_not_broad_history_grant(
+    formal_mr_owner, monkeypatch, response_payload, outcome, count,
+):
+    from fastapi.testclient import TestClient
+    from netconsole.backend import v2_persistent_catalog as product
+    from netconsole.backend import v2_product_mr_mesh_approval as owner_module
+
+    site, slot, raw, receipt, events, record, host, bind = formal_mr_owner
+    owner = bind()
+    host.response = response_payload
+    launch = "a"*32
+    token = "synthetic-mr-desktop-session-token"
+    scope = {"site_id": "8", "requested_launch_id": launch}
+    target = scope | {"device_id": str(slot.target.device_id), "address_id": str(slot.target.address_id)}
+    headers = {"x-netconsole-session": token}
+    history_query = target | {"operation": "MR_MESH_LINK"}
+
+    @contextmanager
+    def live_scope(enrollment, **_kwargs):
+        assert enrollment == owner.live_static_enrollment
+        view = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
+        try:
+            yield view
+        finally:
+            view.closed.set()
+
+    monkeypatch.setattr(product, "open_pinned_live_static_catalog_scope", live_scope)
+    with product.open_v2_persistent_catalog(
+        slot.reservation.enrollment, session_token=token, launch_id=launch,
+        live_static_enrollment=owner.live_static_enrollment, mr_mesh_owner=owner,
+    ) as app, TestClient(app) as client:
+        history_url = "/api/v2/integer/collection-history"
+        task_url = f"/api/v2/integer/collection-tasks/{slot.task_id}"
+        raw_url = f"{history_url}/{slot.task_id}/raw"
+        collect = "/api/v2/integer/catalog/mr-mesh-link/collect"
+        assert client.get(history_url, params=history_query, headers=headers).json()["items"] == []
+        # A pre-provisioned task ID alone is not a completed owner's Raw grant.
+        assert client.get(task_url, params=scope, headers=headers).status_code == 403
+        assert client.get(raw_url, params=scope, headers=headers).status_code == 403
+
+        collected = client.post(collect, params=target, headers=headers)
+        assert collected.status_code == 200, collected.text
+        assert collected.json()["status"] == outcome.lower()
+        assert collected.json()["count"] == count
+
+        task = client.get(task_url, params=scope, headers=headers)
+        assert task.status_code == 200, task.text
+        expected_state = "COMPLETED" if outcome == "OBSERVED" else "RAW_ONLY"
+        assert task.json()["state"] == expected_state and task.json()["fact_count"] == count
+        history = client.get(history_url, params=history_query, headers=headers)
+        assert history.status_code == 200, history.text
+        items = history.json()["items"]
+        assert len(items) == 1 and items[0]["outcome"] == outcome and items[0]["fact_count"] == count
+        assert items[0]["role"] == "BACKUP" and int(items[0]["task_id"]) == slot.task_id
+        result = client.get(raw_url, params=scope, headers=headers)
+        assert result.status_code == 200 and result.content == response_payload
+        assert result.headers["Cache-Control"] == "no-store"
+        assert client.get(raw_url, params=scope).status_code == 401
+        assert client.get(history_url, params=history_query | {"operation": "AC_MESH_LINK"},
+                          headers=headers).status_code == 403
+        assert client.get(history_url, params=history_query | {"address_id": "999"},
+                          headers=headers).status_code == 403
+        assert client.get(f"{history_url}/{slot.task_id + 1}/raw", params=scope, headers=headers).status_code == 403
+        assert client.get(history_url, params=history_query | {
+            "after_observed_at_ns": str(int(items[0]["observed_at_ns"]) + 1),
+        }, headers=headers).json()["items"] == []
+
+        # The same current task ID, bytes and launch cannot substitute for
+        # an independently replaced native History file identity.
+        original_pin = owner_module.pin_persistent_windows_root
+
+        @contextmanager
+        def changed_index(actual):
+            with original_pin(actual) as root:
+                original_open = root.api.open_checked
+                def changed(candidate, *args, **kwargs):
+                    handle, identity = original_open(candidate, *args, **kwargs)
+                    if candidate.name == "history.sqlite3":
+                        identity = SimpleNamespace(volume=identity.volume, file_id=b"z"*16)
+                    return handle, identity
+                root.api.open_checked = changed
+                try:
+                    yield root
+                finally:
+                    root.api.open_checked = original_open
+
+        with monkeypatch.context() as changed:
+            changed.setattr(owner_module, "pin_persistent_windows_root", changed_index)
+            assert client.get(raw_url, params=scope, headers=headers).status_code == 403
+            assert client.get(task_url, params=scope, headers=headers).status_code == 403
+
+        original = raw.read_bytes()
+        try:
+            raw.write_bytes(b"tampered fixture")
+            assert client.get(raw_url, params=scope, headers=headers).status_code == 503
+            assert client.get(task_url, params=scope, headers=headers).status_code == 503
+        finally:
+            raw.write_bytes(original)
+        # Independent control may revoke a previously used grant; no readback
+        # remains authorized until a new explicit authority is established.
+        record["launch_id"] = "b"*32
+        try:
+            assert client.get(raw_url, params=scope, headers=headers).status_code == 403
+        finally:
+            record["launch_id"] = launch
+
+        stop = client.post("/api/v2/integer/unattended/stop",
+                           params={"site_id": "8", "launch_id": launch}, headers=headers)
+        assert stop.status_code == 200 and stop.json()["state"] == "DRAINED"
+        # Stop closes collection admission, not the active, still-approved
+        # completed result. No new command can be sent.
+        assert client.get(raw_url, params=scope, headers=headers).content == response_payload
+        assert client.post(collect, params=target, headers=headers).status_code != 200
+        assert host.calls == 1

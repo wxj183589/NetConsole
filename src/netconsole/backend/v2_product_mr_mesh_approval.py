@@ -18,6 +18,9 @@ from netconsole.application.rail_transit.v2_mr_mesh_host_session import (
 )
 from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
 from netconsole.backend.v2_product_fit_ap_credentials import _PendingCollectorCredential
+from netconsole.backend.v2_product_finite_collection_readback import (
+    ExactFiniteCollectionReadback, read_exact_finite_collection,
+)
 from netconsole.backend.v2_product_mr_mesh_dispatch import (
     HostMrMeshDispatch, MrMeshDispatchBinding, MrMeshDispatchUnconfirmed, MrMeshHostSession,
 )
@@ -152,6 +155,7 @@ class _ProductMeshOwner:
         self._used = False
         self._terminal_unconfirmed = False
         self._cancelled_unstarted = False
+        self._readback: ExactFiniteCollectionReadback | None = None
 
     @property
     def live_static_enrollment(self):
@@ -273,6 +277,53 @@ class _ProductMeshOwner:
             key.source_id, key.generation_id, self._device_id(slot.target), slot.target.address_id, slot.target.role,
         )
 
+    @staticmethod
+    def _pin_readback_root(path):
+        return pin_persistent_windows_root(path)
+
+    def _remember_terminal_readback(self, admission, *, outcome, count, receipt_sha256):
+        slot = self._binding.slot
+        # These index identities were independently approved before the
+        # task was admitted and re-held by the owner during terminal commit.
+        self._readback = ExactFiniteCollectionReadback(
+            admission, (slot.tasks_file_id, slot.history_file_id), outcome, count,
+            receipt_sha256, slot.directory_id, slot.raw_file_id, slot.receipt_file_id,
+            f"{self._raw_domain}/session-{slot.session_id}/{slot.sequence}.raw",
+        )
+
+    def read_collection_evidence(self, task_id: int):
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("Mesh-Link owner has not drained")
+        try:
+            proof = self._readback
+            if (
+                proof is None or proof.admission.task_id != task_id
+                or self._terminal_unconfirmed
+            ):
+                raise PermissionError("Mesh-Link readback requires exact current owner result")
+            with self._hold_grant(self._selection, self._receipt, self._binding.launch_id) as grant:
+                if grant != self._binding:
+                    raise PermissionError("Mesh-Link readback grant changed")
+                slot = grant.slot
+                enrollment = slot.reservation.enrollment
+                with (
+                    self._reserve() as site,
+                    self._pin_readback_root(enrollment.root) as root,
+                    ExitStack() as held,
+                ):
+                    if (root.volume_id, root.file_id) != (
+                        enrollment.approved_root_volume_id, enrollment.approved_root_file_id,
+                    ):
+                        raise PermissionError("Mesh-Link readback DATA root changed")
+                    return read_exact_finite_collection(
+                        root, site, held, proof=proof, forbidden_ids=(
+                            enrollment.approved_root_file_id, slot.reservation.guard_file_id,
+                            slot.static_file_id, slot.directory_id, slot.raw_file_id, slot.receipt_file_id,
+                        ),
+                    )
+        finally:
+            self._lock.release()
+
     def run(self, *, dispatch_id: str | None = None) -> dict:
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("Mesh-Link product owner already running")
@@ -327,6 +378,10 @@ class _ProductMeshOwner:
                             raw_locator=f"{self._raw_domain}/session-{slot.session_id}/{slot.sequence}.raw",
                             error_code=type(exc).__name__, observed_at_ns=exc.projection.received_ns,
                         )
+                    self._remember_terminal_readback(
+                        admission, outcome="RAW_ONLY", count=None,
+                        receipt_sha256=exc.projection.receipt_sha256,
+                    )
                     self._terminal_unconfirmed = False
                     return {
                         "status": "raw_only", "task_id": encode_id(slot.task_id),
@@ -352,6 +407,10 @@ class _ProductMeshOwner:
                         observed_at_ns=outcome.projection.received_ns,
                     )
                 self._verify_after_finish(dispatch, outcome)
+                self._remember_terminal_readback(
+                    admission, outcome="OBSERVED", count=count,
+                    receipt_sha256=outcome.projection.receipt_sha256,
+                )
                 self._terminal_unconfirmed = False
                 return {
                     "status": "observed", "task_id": encode_id(slot.task_id), "session_id": encode_id(slot.session_id),

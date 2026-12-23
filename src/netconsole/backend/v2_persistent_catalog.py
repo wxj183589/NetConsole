@@ -361,7 +361,7 @@ def open_v2_persistent_catalog(
         def live_finite_task_evidence(task_id: int):
             if not site.active():
                 raise RuntimeError("persistent V2 lease ended")
-            exact_readers = (fit_ap_optical_owner, switch_lldp_owner, switch_port_owner, ac_resource_owner)
+            exact_readers = (fit_ap_optical_owner, switch_lldp_owner, switch_port_owner, ac_resource_owner, mr_mesh_owner)
             matches = [owner for owner in exact_readers if owner is not None and owner.last_task_id == task_id]
             if len(matches) != 1:
                 raise PermissionError("live collection readback requires an exact finite owner Task")
@@ -378,6 +378,7 @@ def open_v2_persistent_catalog(
                 ("SWITCH_LLDP", switch_lldp_owner, "device_id"),
                 ("SWITCH_PORT_INVENTORY", switch_port_owner, "device_id"),
                 ("AC_FIT_AP_RESOURCES", ac_resource_owner, "ac_id"),
+                ("MR_MESH_LINK", mr_mesh_owner, "device_id"),
             )
             matches = [
                 owner for name, owner, field in bindings if name == operation and owner is not None
