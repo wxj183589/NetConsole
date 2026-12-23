@@ -1567,6 +1567,74 @@ def _has_unconfirmed_machine_admission(site, fact, *, source_id, generation_id) 
     return bool(rows)
 
 
+def _recover_unconfirmed_quick_ping_admission(site, package_id, fact, payload, *, source_id, generation_id):
+    """Recover one exact Quick Ping admission left before checkpoint binding."""
+    if fact["operation"] != "QUICK_PING":
+        return None
+    target = site.resolve_source_device(SourceDeviceKey(source_id, generation_id, fact["device_local_id"]))
+    if target is None:
+        raise ValueError("unfinished Quick Ping source mapping differs")
+    address_id = _address_id(site, target, fact["role"], fact["address"])
+    with closing(site._open("tasks")) as db:
+        rows = db.execute(
+            "SELECT t.state,a.admission_id,t.task_id,s.session_id,s.source_id,s.generation_id,"
+            "a.device_id,a.address_id,a.role FROM quick_ping_admissions a "
+            "JOIN sessions s USING(session_id) JOIN tasks t USING(task_id) "
+            "WHERE s.source_id=? AND s.generation_id=? AND a.device_id=? AND a.address_id=? "
+            "AND a.role=? AND t.state='ADMITTED' LIMIT 2",
+            (source_id, generation_id, target, address_id, fact["role"]),
+        ).fetchall()
+    if not rows:
+        return None
+    if len(rows) != 1:
+        raise ValueError("unfinished Quick Ping has no unique exact admission")
+    state, _admission_id, task, session, row_source, row_generation, device, row_address, role = rows[0]
+    if (state, row_source, row_generation, device, row_address, role) != (
+        "ADMITTED", source_id, generation_id, target, address_id, fact["role"],
+    ):
+        raise ValueError("unfinished Quick Ping admission scope differs")
+    locator, receipt = _returned_raw_evidence(package_id, fact, payload)
+    raw_path = site.directory / "raw" / locator
+    receipt_path = raw_path.with_suffix(".receipt")
+    from netconsole.repositories.v2_persistent_collection_tasks import _read_bounded
+    existing = raw_path.exists() or receipt_path.exists()
+    if existing:
+        for path, expected, limit in ((raw_path, payload, MAX_RAW_BYTES), (receipt_path, receipt, 4096)):
+            if path.resolve() != path.absolute() or path.is_symlink() or not path.is_file():
+                raise ValueError("unfinished Quick Ping Raw evidence is incomplete or redirected")
+            if _read_bounded(path, limit) != expected:
+                raise ValueError("unfinished Quick Ping Raw evidence differs")
+    expected_rows = _quick_ping_host_rows(
+        site, fact, payload, task=task, session=session, target=target, address_id=address_id,
+        source_id=source_id, generation_id=generation_id,
+    )
+    if len(expected_rows) != 3:
+        raise ValueError("unfinished Quick Ping requires exactly three probe facts")
+    with closing(site._open("history")) as db:
+        saved = tuple(db.execute(
+            "SELECT * FROM quick_ping_facts WHERE session_id=? ORDER BY probe_sequence", (session,),
+        ).fetchall())
+        evidence = db.execute(
+            "SELECT * FROM quick_ping_completion_evidence WHERE session_id=?", (session,),
+        ).fetchone()
+    if saved and saved != expected_rows:
+        raise ValueError("unfinished Quick Ping History facts differ")
+    if evidence is not None:
+        if not saved or not existing:
+            raise ValueError("unfinished Quick Ping completion evidence lacks exact three-probe Raw")
+        from netconsole.repositories.v2_persistent_quick_ping_facts import _facts_content_sha256
+        proof = _quick_ping_import_proof(package_id, fact, sha256(receipt).hexdigest(), locator)
+        expected_evidence = (
+            session, task, expected_rows[0][-1], _facts_content_sha256(expected_rows),
+            sha256(proof).hexdigest(), proof,
+        )
+        if evidence != expected_evidence:
+            raise ValueError("unfinished Quick Ping completion evidence differs")
+    elif saved:
+        raise ValueError("unfinished Quick Ping Facts lack completion evidence")
+    return [fact["remote_task_id"], task, session]
+
+
 def _validate_import_bindings(site, source_id, generation_id, resources, saved):
     if type(saved) is not list or any(type(row) is not list or len(row) != 2 for row in saved):
         raise ValueError("machine transfer completed Static bindings are invalid")
@@ -3095,10 +3163,18 @@ def import_machine_return(
             if inflight[0] != fact["remote_task_id"]:
                 raise ValueError("machine transfer previous import is unconfirmed; checkpoint task differs")
             if inflight[1] is None and inflight[2] is None:
-                if _has_unconfirmed_machine_admission(site, fact, source_id=source_id, generation_id=generation_id):
+                recovered = _recover_unconfirmed_quick_ping_admission(
+                    site, package_id, fact, raw[fact["raw_member"]],
+                    source_id=source_id, generation_id=generation_id,
+                )
+                if recovered is not None:
+                    checkpoint.update(inflight=recovered)
+                    inflight = checkpoint.record["inflight"]
+                elif _has_unconfirmed_machine_admission(site, fact, source_id=source_id, generation_id=generation_id):
                     raise ValueError("machine transfer previous import is unconfirmed; unknown task admission")
-                checkpoint.update(inflight=None)
-                inflight = None
+                else:
+                    checkpoint.update(inflight=None)
+                    inflight = None
             elif None in inflight:
                 raise ValueError("machine transfer previous import is unconfirmed; unknown task admission")
         if inflight is not None:
