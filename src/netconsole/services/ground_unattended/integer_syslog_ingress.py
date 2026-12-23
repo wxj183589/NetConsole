@@ -254,6 +254,7 @@ class IntegerSyslogIngress:
         self._batch_active = False
         self._batch_failed = False
         self._unconfirmed_records = 0
+        self._drain_timeout_count = 0
         self._failure_code: str | None = None
         self._capacity_rejections = 0
         self._rejected_before_admission = 0
@@ -293,6 +294,7 @@ class IntegerSyslogIngress:
                 "rejected_before_admission": self._rejected_before_admission,
                 **({"failure_code": self._failure_code} if self._failure_code else {}),
                 **({"unconfirmed_records": self._unconfirmed_records} if self._unconfirmed_records else {}),
+                **({"drain_timeout_count": self._drain_timeout_count} if self._drain_timeout_count else {}),
             }
 
     @property
@@ -466,12 +468,24 @@ class IntegerSyslogIngress:
                 self._thread = self._workers[0] if self._workers else None
                 if stopped:
                     self._native_receive_scope = None
-                if stopped and self._state in {
+                if stopped and self._failure_code == "DRAIN_UNCONFIRMED" and callable(getattr(self._durable,"persist_batch",None)):
+                    # Native workers retain every admitted group until its
+                    # exact receipt or a real terminal failure. This is now
+                    # positively drained; an earlier join timeout alone must
+                    # not force abort of a subsequently verified Raw run.
+                    # Any genuine durability/publication failure replaces
+                    # DRAIN_UNCONFIRMED and cannot enter this branch.
+                    self._state = IntegerSyslogIngressState.STOPPED
+                    self._failure_code = None
+                    self._last_error = None
+                elif stopped and self._state in {
                     IntegerSyslogIngressState.RUNNING,
                     IntegerSyslogIngressState.PARTIAL,
                 }:
                     self._state = IntegerSyslogIngressState.STOPPED
                 elif not stopped:
+                    if callable(getattr(self._durable,"persist_batch",None)):
+                        self._drain_timeout_count += 1
                     self._state = IntegerSyslogIngressState.UNAVAILABLE
                     if self._failure_code is None:
                         self._last_error = "INTEGER_SYSLOG_STOP_DRAIN_PENDING"
