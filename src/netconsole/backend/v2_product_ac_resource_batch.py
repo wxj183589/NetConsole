@@ -67,6 +67,7 @@ class ProductAcResourceBatch:
         self._pending = {}
         self._dispatch = {}
         self._parked = {}
+        self._individual_cancelled = set()
 
     @property
     def busy(self):
@@ -89,6 +90,7 @@ class ProductAcResourceBatch:
             self._seen.add(group)
             self._group, self._status, self._active = group, "preflight", True
             self._stop.clear()
+            self._individual_cancelled.clear()
             self._rows = [asdict(target) | {"state": "waiting", "reason": None, "task_id": None,
                 "session_id": None, "fact_count": None, "raw_receipt_sha256": None, "name": None} for target in targets]
         try:
@@ -115,6 +117,35 @@ class ProductAcResourceBatch:
     def owns_parked_owner(self, owner):
         with self._lock:
             return any(value is owner for value in self._parked.values())
+
+    def owns_active_dispatch(self, dispatch):
+        with self._lock:
+            return dispatch in self._dispatch.values()
+
+    def cancel_exact_owner(self, owner, dispatch, device_id):
+        with self._lock:
+            index = next((i for i, value in self._dispatch.items() if value == dispatch), None)
+            parked = next((i for i, value in self._parked.items() if value is owner), None)
+            if index is None and parked is None:
+                return False
+            if index is not None:
+                self._individual_cancelled.add(index)
+                token = self._rows[index]
+            else:
+                token = None
+        owner.request_shutdown()
+        if index is not None:
+            self.scheduler.cancel_owned(
+                catalog_collection_job_id("AC_FIT_AP_RESOURCES", self.runtime.enrollment.site_id, device_id), token,
+            )
+        if parked is not None and self.coordinator.recover_parked_owner(owner, self.scheduler, device_id):
+            with self._lock:
+                if self._parked.get(parked) is owner:
+                    self._parked.pop(parked)
+                    self._rows[parked].update(state="failed", reason="native_exit_confirmed_after_prior_failure")
+                if self._status == "drain_unconfirmed" and not self._parked and all(row["state"] != "drain_unconfirmed" for row in self._rows):
+                    self._status = "partial"
+        return True
 
     def recover(self, group=None):
         with self._lock:
@@ -331,11 +362,13 @@ class ProductAcResourceBatch:
                         self._parked[index] = owner_token
                 elif task["outcome"] in ("OBSERVED", "RAW_ONLY"):
                     state = "readback_unconfirmed"
-                elif self._stop.is_set() and task["state"] == "CANCELLED":
+                elif task["state"] == "CANCELLED" and (self._stop.is_set() or index in self._individual_cancelled):
                     state = "cancelled"
             self._change(index, state=state, reason="individual_task_stopped" if state == "cancelled" else "capture_or_verified_readback_failed",
                          **({"task_id": task["task_id"], "session_id": task["session_id"]} if task else {}))
-            return False
+            with self._lock:
+                individual = index in self._individual_cancelled
+            return individual and state == "cancelled"
         finally:
             with self._lock:
                 self._dispatch.pop(index, None)

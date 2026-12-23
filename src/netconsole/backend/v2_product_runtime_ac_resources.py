@@ -8,6 +8,7 @@ from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import I
 from netconsole.backend.v2_product_ac_resources_approval import ProductAcResourceOwner
 from netconsole.backend.v2_product_fit_ap_credentials import PendingAcResourceCredential
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
+from netconsole.backend.v2_persistent_collection_admission import catalog_collection_job_id
 from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator
 from netconsole.core.v2_integer_identity import encode_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
@@ -204,6 +205,20 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
                 continue
         latest = items[-1].owner._drain_admission()
         return {"session_id": encode_id(latest.session_id), "status": "READ" if rows else "UNAVAILABLE", "tasks": rows}
+
+    def cancel_exact_task(self, scheduler, task_id, session_id):
+        item = self._task_owner(task_id, session_id)
+        owner = item.owner
+        before = self._control_status(item, scheduler)
+        if not before["individual_cancel_available"]:
+            return {**before, "drain": "DRAINED"}
+        grouped = self.batch is not None and self.batch.cancel_exact_owner(owner, item.request_id, item.device_id)
+        if not grouped:
+            owner.request_shutdown()
+            scheduler.cancel_owned(catalog_collection_job_id(self.operation, self._admission.enrollment.site_id, item.device_id), owner)
+        after = self._control_status(item, scheduler)
+        drained = owner.shutdown_drained and after["state"] in {"COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED"}
+        return {**after, "drain": "DRAINED" if drained else "DRAIN_PENDING"}
 
     def read_batch_evidence(self, dispatch):
         with self._lock:
