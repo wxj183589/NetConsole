@@ -1,6 +1,6 @@
 import { expect, it } from 'vitest'
-import { assertTracksideApPage, assertTracksideApSummary, tracksideApPageTsv, tracksideApPath, tracksideApSummaryPath } from './v2TracksideApScope'
-import type { TracksideApBusinessPage } from './v2TracksideApScope'
+import { assertTracksideApPage, assertTracksideApSummary, assertTracksideApPlacement, tracksideApPlacementPath, tracksideApPageTsv, tracksideApPath, tracksideApSummaryPath } from './v2TracksideApScope'
+import type { TracksideApBusinessPage, TracksideApPlacement } from './v2TracksideApScope'
 
 const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
 const page: TracksideApBusinessPage = {
@@ -69,4 +69,27 @@ it('requires exact LLDP switch/address scope and independent non-older timestamp
     { ...row, updated_at: '101' }, { ...row, switch_rx_power: null, link_status: null },
   ]) expect(() => assertTracksideApPage(scope, { ...current, items: [bad] })).toThrow()
   expect(tracksideApPageTsv([row]).split('\r\n')[1].split('\t').slice(4, 8)).toEqual(['UP', '未知', 'AP', '0'])
+})
+
+it('preserves explicit organization and rail placement identities and rejects guessed endpoint matches', () => {
+  const org = { org_id: '9007199254740995', name: 'Group', kind: 'other' as const }
+  const filter = new URL(tracksideApSummaryPath(scope, { organizationId: org.org_id, includeDescendants: true }), 'http://loopback')
+  expect(filter.searchParams.get('organization_id')).toBe(org.org_id)
+  expect(filter.searchParams.get('include_descendants')).toBe('1')
+  expect(() => tracksideApPath(scope, undefined, { organizationId: org.org_id, stationId: 1 })).toThrow()
+  expect(() => tracksideApPath(scope, undefined, { includeDescendants: true })).toThrow()
+  expect(tracksideApPlacementPath(scope, '9007199254740997', '9007199254740998')).toContain('fit_ap_id=9007199254740997')
+  const placement: TracksideApPlacement = {
+    site_id: scope.siteId, launch_id: scope.launchId, fit_ap_id: '9007199254740997', ap_name: 'AP',
+    organization: org, planning_count: 1, next_cursor: null, items: [{
+      segment_id: 5, from_organization: { org_id: 6, name: 'A', kind: 'station' },
+      to_organization: { org_id: 7, name: 'B', kind: 'station' }, direction: 'up', organization_relation: 'not_endpoint',
+    }],
+  }
+  expect(() => assertTracksideApPlacement(scope, placement.fit_ap_id, placement)).not.toThrow()
+  expect(() => assertTracksideApPlacement(scope, placement.fit_ap_id, { ...placement, items: [
+    { ...placement.items[0], organization_relation: 'endpoint' },
+  ] })).toThrow('关系无效')
+  expect(() => assertTracksideApPlacement(scope, placement.fit_ap_id, { ...placement, planning_count: 2 })).toThrow('分页不完整')
+  expect(() => assertTracksideApPlacement({ ...scope, launchId: 'b'.repeat(32) }, placement.fit_ap_id, placement)).toThrow()
 })

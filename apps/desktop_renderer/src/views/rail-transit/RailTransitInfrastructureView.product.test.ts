@@ -58,7 +58,7 @@ function flattenTree(items: TreeStubNode[]): TreeStubNode[] {
   return items.flatMap(item => [item, ...flattenTree(item.children)])
 }
 async function open(query = "") {
-  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/rail-transit/infrastructure', component: View }] })
+  const router = createRouter({ history: createMemoryHistory(), routes: [{ path: '/rail-transit/infrastructure', component: View }, { path: '/rail-transit/trackside-ap-business', name: 'rail-trackside-ap-business', component: { template: '<div />' } }] })
   await router.push('/rail-transit/infrastructure' + query); await router.isReady()
   return mount(View, { global: { plugins: [router], directives: { loading: () => undefined }, stubs: {
     DeviceGroupPanel: { props: ['organizationTree'], emits: ['select'], template: '<aside><button data-testid="station" @click="$emit(\'select\',[organizationTree[0].children[0].id])">{{organizationTree[0]?.children[0]?.label}}</button></aside>' },
@@ -90,6 +90,8 @@ describe('mature native organization workspace', () => {
     expect(wrapper.get('button[aria-pressed="true"]').text()).toBe('节点信息')
     expect(wrapper.text()).toContain('Demo Station')
     expect(wrapper.text()).not.toContain(highId)
+    const link = wrapper.findAll('a').find(a => a.text().includes('查看本组织及已登记子组织的轨旁 AP'))
+    expect(link?.attributes('href')).toContain(`org_id=${highId}&org_site=${site}&org_launch=${launch}&org_children=1`)
     wrapper.unmount()
   })
   it('rejects another launch and nonexistent organization rather than silently selecting a numeric collision', async () => {

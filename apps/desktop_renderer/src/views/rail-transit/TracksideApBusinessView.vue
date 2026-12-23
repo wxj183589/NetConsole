@@ -43,9 +43,9 @@ import type { SwitchLldpAssociation, SwitchLldpPage } from '../../api/v2SwitchLl
 import { getFitApOpticalPage } from '../../api/v2FitApOptical'
 import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
 import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
-import { getTracksideApBusinessPage, getTracksideApInventorySummary } from '../../api/v2TracksideAp'
+import { getTracksideApBusinessPage, getTracksideApInventorySummary, getTracksideApPlacement } from '../../api/v2TracksideAp'
 import { TRACKSIDE_AP_COLUMNS, TRACKSIDE_OPTICAL_EVIDENCE_LABELS, TRACKSIDE_ASSOCIATION_EVIDENCE_LABELS, countTracksidePageEvidence, tracksideApDisplayValue, tracksideApId, tracksideApPageTsv, tracksideApOpticalFactTsv } from '../../api/v2TracksideApScope'
-import type { TracksideApBusinessPage as NativeTracksidePage, TracksideApBusinessRow as NativeTracksideRow, TracksideApFilters, TracksideApInventorySummary, TracksideApOpticalFactExportRow } from '../../api/v2TracksideApScope'
+import type { TracksideApBusinessPage as NativeTracksidePage, TracksideApBusinessRow as NativeTracksideRow, TracksideApFilters, TracksideApInventorySummary, TracksideApOpticalFactExportRow, TracksideApPlacement, TracksideApOrganization } from '../../api/v2TracksideApScope'
 import { getActiveSite } from '../../api/siteStorage'
 import type { NcDataTableContextMenuItem } from '../../components/table/NcDataTableContextMenu'
 import {
@@ -584,13 +584,15 @@ function openNativeBatchHistory(target: NativeApSelectionTarget): void {
 }
 const nativeLoading = ref(false)
 const nativeError = ref('')
-const nativeDraft = reactive({ apName: '', station: '' })
+const nativeDraft = reactive({ apName: '', station: '', includeDescendants: false })
 const nativeApplied = ref<TracksideApFilters>({ apName: '', station: '' })
 const nativeCursors = ref<(number | string | undefined)[]>([undefined])
 const nativeSummary = ref<TracksideApInventorySummary>()
 const nativeSummaryError = ref(false)
 let nativeSummaryController: AbortController | undefined
-const nativeStationOptions = ref<{ value: string; label: string; id: string }[]>([])
+const nativeStationOptions = ref<{ value: string; label: string; id: string; kind: string }[]>([])
+const nativeChosenOrganization = computed(() => nativeStationOptions.value.find(option => option.value === nativeDraft.station))
+const nativeOrganizationNavigationError = ref('')
 const nativeStationsIncomplete = ref(false)
 let nativeRowsController: AbortController | undefined
 let nativeStationsController: AbortController | undefined
@@ -616,6 +618,52 @@ const nativeDetailRow = ref<NativeTracksideRow>()
 const nativeDetail = ref<IntegerCatalogDeviceDetail>()
 const nativeDetailLoading = ref(false)
 const nativeDetailError = ref('')
+const nativePlacement = ref<TracksideApPlacement>()
+const nativePlacementLoading = ref(false)
+const nativePlacementError = ref('')
+let nativePlacementController: AbortController | undefined
+const nativeOrganizationKindLabels: Record<string, string> = { line: '线路', station: '车站', depot: '车辆段', parking_yard: '停车场', other: '其他组织' }
+const nativeOrganizationLabel = (org: TracksideApOrganization): string => `${org.name} · ${nativeOrganizationKindLabels[org.kind] || '组织'}`
+const nativePlacementRelationLabel = {
+  unassigned: 'AP 未登记直属组织；不推断归属',
+  endpoint: '直属组织是该区间已登记端点',
+  not_endpoint: '直属组织不是该区间端点；不推断异常',
+}
+function invalidateNativePlacement(): void {
+  nativePlacementController?.abort()
+  nativePlacementController = undefined
+  nativePlacement.value = undefined
+  nativePlacementLoading.value = false
+  nativePlacementError.value = ''
+}
+async function loadNativePlacement(after?: number | string): Promise<void> {
+  const scope = nativeScope.value
+  const row = nativeDetailRow.value
+  const detail = nativeDetail.value
+  const key = nativeScopeKey.value
+  invalidateNativePlacement()
+  if (!scope || !row || !detail || !nativeDetailVisible.value) return
+  const controller = nativePlacementController = new AbortController()
+  nativePlacementLoading.value = true
+  try {
+    const result = await getTracksideApPlacement(scope, row.fit_ap_id, { after, signal: controller.signal })
+    if (controller.signal.aborted || nativePlacementController !== controller || key !== nativeScopeKey.value) return
+    if (String(result.site_id) !== scope.siteId || result.launch_id !== scope.launchId
+      || String(result.fit_ap_id) !== String(row.fit_ap_id) || result.ap_name !== detail.device.name
+      || String(result.organization?.org_id ?? null) !== String(detail.device.org_id)) throw new Error('AP 组织资料已变化')
+    nativePlacement.value = result
+  } catch {
+    if (!controller.signal.aborted && nativePlacementController === controller && key === nativeScopeKey.value) {
+      nativePlacementError.value = 'AP 规划和组织归属不可核实，未显示推断结果。'
+    }
+  } finally {
+    if (nativePlacementController === controller) {
+      nativePlacementController = undefined
+      nativePlacementLoading.value = false
+    }
+  }
+}
+
 const nativeAcDetail = ref<IntegerCatalogDeviceDetail>()
 const nativeAcLoading = ref(false)
 const nativeAcError = ref('')
@@ -821,6 +869,7 @@ function nativeLldpRowKey(row: NativeLldpDisplayRow): string {
   return String(row.rowIndex)
 }
 function closeNativeDetail(): void {
+  invalidateNativePlacement()
   nativeCollectionStatus.value = ''
   nativeCollectionError.value = ''
   nativeLldpOpened.value = false
@@ -975,6 +1024,7 @@ async function readNativeDetail(preferredAddress = ''): Promise<void> {
   const key = nativeScopeKey.value
   if (!scope || !row || !nativeDetailVisible.value) return
   nativeDetailController?.abort()
+  invalidateNativePlacement()
   invalidateNativeAcDetail()
   invalidateNativeOptical()
   nativeDetail.value = undefined
@@ -993,6 +1043,7 @@ async function readNativeDetail(preferredAddress = ''): Promise<void> {
       return
     }
     nativeDetail.value = detail
+    void loadNativePlacement()
     const addresses = nativeOpticalAddresses.value
     const selected = preferredAddress
       ? addresses.find((address) => String(address.address_id) === preferredAddress)
@@ -1064,6 +1115,8 @@ function invalidateNative(clearFilters = false): void {
   nativeCursors.value = [undefined]
   if (clearFilters) {
     nativeDraft.apName = nativeDraft.station = ''
+    nativeDraft.includeDescendants = false
+    nativeOrganizationNavigationError.value = ''
     nativeOpticalFilter.value = nativeAssociationFilter.value = ''
     nativeApplied.value = { apName: '', station: '' }
     nativeStationOptions.value = []
@@ -1100,6 +1153,7 @@ async function loadNativeRows(cursors: (number | string | undefined)[] = [undefi
     nativeDetailController?.abort()
     nativeDetailController = undefined
     nativeDetail.value = undefined
+    invalidateNativePlacement()
     nativeDetailLoading.value = true
     invalidateNativeAcDetail()
     invalidateNativeOptical()
@@ -1132,13 +1186,13 @@ async function loadNativeRows(cursors: (number | string | undefined)[] = [undefi
     }
   }
 }
-function stationChoices(organizations: IntegerCatalogOrganization[]): { value: string; label: string; id: string }[] {
+function stationChoices(organizations: IntegerCatalogOrganization[]): { value: string; label: string; id: string; kind: string }[] {
   const names = new Map(organizations.map((org) => [tracksideApId(org.org_id), org.name]))
-  const kinds: Record<string, string> = { station: '车站', depot: '车辆段', parking_yard: '停车场' }
+  const kinds: Record<string, string> = { line: '线路', station: '车站', depot: '车辆段', parking_yard: '停车场', other: '其他组织' }
   const options = organizations.filter((org) => kinds[org.kind]).map((org) => {
     const id = tracksideApId(org.org_id)
     const parent = org.parent_org_id === null ? '' : names.get(tracksideApId(org.parent_org_id)) || ''
-    return { id, value: `org:${id}`, label: `${org.name} · ${kinds[org.kind]}${parent ? ` / ${parent}` : ''}` }
+    return { id, kind: org.kind, value: `org:${id}`, label: `${org.name} · ${kinds[org.kind]}${parent ? ` / ${parent}` : ''}` }
   })
   const counts = new Map<string, number>()
   for (const option of options) counts.set(option.label, (counts.get(option.label) || 0) + 1)
@@ -1150,6 +1204,27 @@ function stationChoices(organizations: IntegerCatalogOrganization[]): { value: s
     return { ...option, label: `${option.label}（同名条目 ${position}，请核对组织）` }
   })
 }
+function applyNativeOrganizationRoute(): boolean {
+  const query = route?.query
+  const scope = nativeScope.value
+  if (!scope || !query || query.org_id === undefined) return false
+  const value = query.org_id
+  if (typeof value !== 'string' || query.org_site !== scope.siteId || query.org_launch !== scope.launchId) {
+    nativeOrganizationNavigationError.value = '组织导航范围已变化，请在当前局点选择组织。'
+    return false
+  }
+  const choice = nativeStationOptions.value.find(option => option.id === value)
+  if (!choice) {
+    nativeOrganizationNavigationError.value = '当前局点未核实所请求的组织，请选择已有组织。'
+    return false
+  }
+  nativeOrganizationNavigationError.value = ''
+  nativeDraft.station = choice.value
+  nativeDraft.includeDescendants = query.org_children === '1'
+  queryNative()
+  return true
+}
+
 async function loadNativeStations(): Promise<void> {
   const scope = nativeScope.value
   const key = nativeScopeKey.value
@@ -1178,6 +1253,7 @@ async function loadNativeStations(): Promise<void> {
     }
     nativeStationOptions.value = stationChoices(organizations)
     nativeStationsIncomplete.value = incomplete
+    applyNativeOrganizationRoute()
   } catch {
     if (!current.signal.aborted && nativeStationsController === current) {
       nativeStationOptions.value = []
@@ -1185,13 +1261,19 @@ async function loadNativeStations(): Promise<void> {
     }
   } finally { if (nativeStationsController === current) nativeStationsController = undefined }
 }
+watch(() => [route?.query.org_id, route?.query.org_site, route?.query.org_launch, route?.query.org_children], () => {
+  if (nativeMode.value && pageActive.value && route?.query.org_id !== undefined) applyNativeOrganizationRoute()
+}, { flush: 'post' })
 function queryNative(): void {
   closeNativeDetail()
   const station = (nativeDraft.station || '').trim()
   const choice = nativeStationOptions.value.find((option) => option.value === station)
+  const apName = (nativeDraft.apName || '').trim()
   nativeApplied.value = choice
-    ? { apName: (nativeDraft.apName || '').trim(), station: '', stationId: choice.id }
-    : { apName: (nativeDraft.apName || '').trim(), station }
+    ? (nativeDraft.includeDescendants || !['station', 'depot', 'parking_yard'].includes(choice.kind)
+      ? { apName, organizationId: choice.id, includeDescendants: nativeDraft.includeDescendants }
+      : { apName, station: '', stationId: choice.id })
+    : { apName, station }
   void loadNativeRows()
 }
 function reloadNativeScope(clearFilters = true): void {
@@ -2481,7 +2563,7 @@ onBeforeUnmount(() => {
       <div class="kpi-primary">
         <span class="kpi-item"><small>筛选资源总数</small><strong>{{ nativeSummary?.inventory_count ?? '—' }}</strong></span>
         <span class="kpi-item"><small>已登记区间</small><strong>{{ nativeSummary?.planned_count ?? '—' }}</strong></span>
-        <span class="kpi-item"><small>已归属站点</small><strong>{{ nativeSummary?.assigned_station_count ?? '—' }}</strong></span>
+        <span class="kpi-item"><small>直属站点/场段</small><strong>{{ nativeSummary?.assigned_station_count ?? '—' }}</strong></span>
         <span class="kpi-item"><small>有 AC 关联</small><strong>{{ nativeSummary?.linked_ac_count ?? '—' }}</strong></span>
       </div>
       <small v-if="nativeSummaryError">资源统计暂不可读</small><small v-else>基础资料统计，不代表在线率</small>
@@ -2505,7 +2587,10 @@ onBeforeUnmount(() => {
         <el-select v-model="nativeDraft.station" filterable allow-create clearable default-first-option class="station-select" placeholder="全部站点" :disabled="!nativeScope">
           <el-option v-for="option in nativeStationOptions" :key="option.value" :label="option.label" :value="option.value" />
         </el-select>
+        <el-checkbox v-if="nativeChosenOrganization" v-model="nativeDraft.includeDescendants">包含已登记子组织</el-checkbox>
         <el-button type="primary" :loading="nativeLoading" :disabled="!nativeScope" @click="queryNative">查询</el-button>
+        <el-alert v-if="nativeOrganizationNavigationError" :title="nativeOrganizationNavigationError" type="warning" :closable="false" />
+        <span class="work-scope-filter-hint">按已登记直属组织筛选；包含子组织仅使用已登记父子关系，不按区间端点推断归属。</span>
         <span v-if="nativeStationsIncomplete" class="work-scope-filter-hint">组织列表可能未完整加载，也可输入站点完整名称（同名将全部匹配）。</span>
         <span class="work-scope-filter-hint">交换机、接口、MAC 及光衰异常的全局检索尚未接管。</span>
         <el-select v-model="nativeOpticalFilter" clearable placeholder="本页光衰证据（全部）" :disabled="!nativePage || nativeLoading">
@@ -2524,6 +2609,9 @@ onBeforeUnmount(() => {
               :disabled="nativeSelectionBusy || nativeBatchBusy || nativeOpticalReviewBusy || (!nativeSelectedApIds.has(String(row.fit_ap_id)) && nativeSelectedApRows.length >= NATIVE_AP_SELECTION_LIMIT)"
               @update:model-value="toggleNativeSelectedAp(row, $event === true)" />
             <el-button link type="primary" @click="openNativeDetail(row)">{{ row.ap_name }}</el-button>
+            <small v-if="row.organization" class="native-placement-detail">直属组织：{{ nativeOrganizationLabel(row.organization) }}</small>
+            <small v-else-if="row.organization === null" class="native-placement-detail">未登记直属组织</small>
+            <small v-if="row.planning_count !== undefined" class="native-placement-detail">{{ row.planning_count ? `已登记区间 ${row.planning_count} 条` : '未登记区间' }}</small>
           </template>
         </NcDataTable>
       </div>
@@ -2640,6 +2728,32 @@ onBeforeUnmount(() => {
         <el-alert v-if="nativeDetailError" :title="nativeDetailError" type="warning" :closable="false" />
         <p v-if="nativeDetailLoading">正在读取 AP 资料…</p>
         <template v-else-if="nativeDetail">
+          <section aria-label="AP 实际规划及组织归属">
+            <h3>实际规划与组织归属</h3>
+            <p v-if="nativePlacementLoading">正在读取已登记规划…</p>
+            <el-alert v-else-if="nativePlacementError" :title="nativePlacementError" type="warning" :closable="false" />
+            <template v-else-if="nativePlacement">
+              <p v-if="nativePlacement.organization">直属组织：{{ nativeOrganizationLabel(nativePlacement.organization) }}
+                <RouterLink :to="{ name: 'rail-transit-infrastructure', query: {
+                  org_id: String(nativePlacement.organization.org_id), org_site: nativeScope?.siteId, org_launch: nativeScope?.launchId
+                } }">查看所属组织</RouterLink>
+              </p>
+              <p v-else>未登记直属组织；不会按区间端点自动推断。</p>
+              <p v-if="!nativePlacement.planning_count">未登记区间，不代表 AP 离线或异常。</p>
+              <template v-else>
+                <p>实际登记区间 {{ nativePlacement.planning_count }} 条；下方仅显示本页，不推断未登记关系。</p>
+                <ul>
+                  <li v-for="segment in nativePlacement.items" :key="String(segment.segment_id)">
+                    {{ nativeOrganizationLabel(segment.from_organization) }} → {{ nativeOrganizationLabel(segment.to_organization) }}
+                    · 方向 {{ segment.direction }} · {{ nativePlacementRelationLabel[segment.organization_relation] }}
+                  </li>
+                </ul>
+                <el-button @click="loadNativePlacement()">返回区间首页</el-button>
+                <el-button :disabled="nativePlacement.next_cursor === null" @click="nativePlacement.next_cursor !== null && loadNativePlacement(nativePlacement.next_cursor)">下一页区间</el-button>
+              </template>
+            </template>
+            <el-button :disabled="nativePlacementLoading" @click="loadNativePlacement()">刷新实际规划</el-button>
+          </section>
           <p v-if="nativeDetail.controller_id === null">当前 AP 未登记有效 AC 关联，光衰不可确认。</p>
           <el-button v-else link type="primary" :disabled="nativeAcLoading" @click="readNativeAc()">查看所属 AC</el-button>
           <el-alert v-if="nativeAcError" :title="nativeAcError" type="warning" :closable="false" />
@@ -2957,6 +3071,7 @@ onBeforeUnmount(() => {
 </template>
 
 <style scoped>
+.native-placement-detail { display: block; color: var(--nc-text-muted); }
 .trackside-page{display:flex;height:100%;min-height:0;min-width:0;overflow:hidden;flex-direction:column;gap:7px}
 .page-heading,.actions,.toolbar,.pagination,.scope-summary{display:flex;align-items:center;gap:10px}
 .page-heading,.pagination{flex:none;justify-content:space-between}

@@ -208,6 +208,10 @@ watch(() => [props.expectedSiteId, props.expectedLaunchId], () => { activeTab.va
       <main class="organization-main" :class="'density-' + density">
         <div class="node-breadcrumb">
           <span>{{ siteName || '当前局点' }}</span><b>/</b><span>{{ node ? label(node.kind) : '组织结构' }}</span><b>/</b><strong>{{ locationName }}</strong>
+          <RouterLink v-if="node && organizationsLoaded"
+            :to="{ name: 'rail-trackside-ap-business', query: {
+              org_id: identity(node.org_id), org_site: expectedSiteId, org_launch: expectedLaunchId, org_children: '1'
+            } }">查看本组织及已登记子组织的轨旁 AP</RouterLink>
         </div>
         <nav class="node-tabs" aria-label="节点工作区页签">
           <button v-for="tab in tabs" :key="tab.id" type="button" :aria-pressed="activeTab === tab.id" @click="activeTab = tab.id">{{ tab.label }}</button>

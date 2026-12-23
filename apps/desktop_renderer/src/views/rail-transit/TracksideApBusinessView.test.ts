@@ -4,6 +4,7 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { createPinia, setActivePinia } from 'pinia'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { defineComponent, onMounted, ref } from 'vue'
+import { createMemoryHistory, createRouter } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
 
 import { ApiRequestError } from '../../api/client'
@@ -43,7 +44,7 @@ const api = vi.hoisted(() => ({
   updateTracksideWpsTarget: vi.fn(),
   tracksideApBusinessDownloadRequest: vi.fn(),
 }))
-const nativeApi = vi.hoisted(() => ({ getTracksideApBusinessPage: vi.fn(), getTracksideApInventorySummary: vi.fn(), listIntegerCatalogOrganizations: vi.fn(), getIntegerCatalogDevice: vi.fn(), getFitApOpticalPage: vi.fn(), getSwitchLldpPage: vi.fn() }))
+const nativeApi = vi.hoisted(() => ({ getTracksideApBusinessPage: vi.fn(), getTracksideApInventorySummary: vi.fn(), getTracksideApPlacement: vi.fn(), listIntegerCatalogOrganizations: vi.fn(), getIntegerCatalogDevice: vi.fn(), getFitApOpticalPage: vi.fn(), getSwitchLldpPage: vi.fn() }))
 const taskApi = vi.hoisted(() => ({
   acknowledgeAllTaskAlerts: vi.fn(),
   acknowledgeTask: vi.fn(),
@@ -87,7 +88,7 @@ const consoleMocks = vi.hoisted(() => ({
 }))
 
 vi.mock('../../api/tracksideApBusiness', () => api)
-vi.mock('../../api/v2TracksideAp', () => ({ getTracksideApBusinessPage: nativeApi.getTracksideApBusinessPage, getTracksideApInventorySummary: nativeApi.getTracksideApInventorySummary }))
+vi.mock('../../api/v2TracksideAp', () => ({ getTracksideApBusinessPage: nativeApi.getTracksideApBusinessPage, getTracksideApInventorySummary: nativeApi.getTracksideApInventorySummary, getTracksideApPlacement: nativeApi.getTracksideApPlacement }))
 vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: nativeApi.getSwitchLldpPage }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: nativeApi.getFitApOpticalPage }))
 vi.mock('../../api/v2IntegerCatalog', async (importOriginal) => ({
@@ -624,6 +625,8 @@ describe('TracksideApBusinessView mounted behavior', () => {
     nativeApi.getTracksideApInventorySummary.mockImplementation(async (scope: { siteId: string; launchId: string }) => ({
       site_id: scope.siteId, launch_id: scope.launchId, inventory_count: 2, planned_count: 1, assigned_station_count: 1, linked_ac_count: 0,
     }))
+    nativeApi.getTracksideApPlacement.mockReset()
+    nativeApi.getTracksideApPlacement.mockRejectedValue(new Error('fixture unavailable'))
     nativeApi.listIntegerCatalogOrganizations.mockReset()
     nativeApi.getIntegerCatalogDevice.mockReset()
     nativeApi.getFitApOpticalPage.mockReset()
@@ -660,6 +663,70 @@ describe('TracksideApBusinessView mounted behavior', () => {
     setAppLocale('zh_CN')
     vi.mocked(ElMessageBox.confirm).mockRestore()
     vi.useRealTimers()
+  })
+
+  it('opens precise organization navigation, filters registered descendants and displays actual Static rail assignments', async () => {
+    const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
+    const orgId = '9007199254740994'
+    const child = { org_id: 4, name: 'Same group', kind: 'other', parent_org_id: orgId }
+    const station = { org_id: orgId, name: 'TEST station', kind: 'station', parent_org_id: 1 }
+    const row: NativeRow = {
+      fit_ap_id: '9007199254740995', ac_id: null, planning_state: 'segment_recorded', planning_count: 1,
+      organization: { org_id: child.org_id, name: child.name, kind: 'other' },
+      association_state: 'unavailable', ap_optical_state: 'unavailable', lldp_observed_at_ns: null, ap_optical_observed_at_ns: null,
+      site: null, device_name: null, switch_vendor: null, interface_name: null, link_status: null,
+      ap_mac: null, ap_name: 'Planned AP', switch_rx_power: null, switch_optical_status: null,
+      ap_rx_power: null, ap_optical_status: null, updated_at: null,
+    }
+    nativeApi.getTracksideApBusinessPage.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId, items: [row],
+      next_cursor: null, facts_status: 'unavailable', verified_zero_switch_observations: null })
+    nativeApi.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId,
+      items: [{ org_id: 1, name: 'Line', kind: 'line', parent_org_id: null }, child, { ...child, org_id: 5, parent_org_id: null }, station],
+      has_more: false, next_cursor: null })
+    nativeApi.getIntegerCatalogDevice.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId,
+      device: { device_id: row.fit_ap_id, name: row.ap_name, kind: 'fit_ap', retired: false, org_id: child.org_id },
+      controller_id: null, addresses: { items: [], has_more: false, next_cursor: null }, ports: { items: [], has_more: false, next_cursor: null } })
+    nativeApi.getTracksideApPlacement.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId, fit_ap_id: row.fit_ap_id,
+      ap_name: row.ap_name, organization: row.organization, planning_count: 1, items: [
+        { segment_id: 9, from_organization: station, to_organization: { org_id: 6, name: 'End station', kind: 'station' },
+          direction: 'up', organization_relation: 'not_endpoint' },
+      ], next_cursor: null })
+    platformMocks.hostType = 'electron'
+    platformMocks.runtimeBinding = scope
+    setSiteContextMode('v2-product')
+    setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId })
+    const router = createRouter({ history: createMemoryHistory(), routes: [
+      { path: '/rail-transit/trackside-ap-business', name: 'rail-trackside-ap-business', component: TracksideApBusinessView },
+      { path: '/rail-transit/infrastructure', name: 'rail-transit-infrastructure', component: { template: '<div />' } },
+    ] })
+    await router.push({ name: 'rail-trackside-ap-business', query: { org_id: orgId, org_site: scope.siteId, org_launch: scope.launchId, org_children: '1' } })
+    await router.isReady()
+    const wrapper = mount(TracksideApBusinessView, { global: { plugins: [router], directives: { loading: () => undefined }, stubs: {
+      ...ElementStubs, NcDataTable: NcDataTableStub, NcMultiValueFilter: NcMultiValueFilterStub,
+      NcFloatingWindow: defineComponent({ props: { modelValue: Boolean, title: String }, template: '<div v-if="modelValue"><h2>{{ title }}</h2><slot /></div>' }),
+    } } })
+    await flushPromises()
+    expect(nativeApi.getTracksideApBusinessPage.mock.lastCall?.[1]).toMatchObject({ organizationId: orgId, includeDescendants: true })
+    expect(nativeApi.getTracksideApInventorySummary.mock.lastCall?.[1]).toMatchObject({ organizationId: orgId, includeDescendants: true })
+    expect(wrapper.text()).toContain('直属组织：Same group · 其他组织')
+    expect(wrapper.text()).toContain('已登记区间 1 条')
+    await buttons(wrapper, 'Planned AP')[0].trigger('click')
+    await flushPromises()
+    const placement = wrapper.get('[aria-label="AP 实际规划及组织归属"]')
+    expect(placement.text()).toContain('TEST station · 车站 → End station · 车站')
+    expect(placement.text()).toContain('方向 up')
+    expect(placement.text()).toContain('直属组织不是该区间端点；不推断异常')
+    expect(placement.get('a').attributes('href')).toContain('org_id=4')
+    expect(placement.get('a').attributes('href')).toContain(`org_launch=${scope.launchId}`)
+    expect(nativeApi.getTracksideApPlacement).toHaveBeenCalledWith(scope, row.fit_ap_id, expect.objectContaining({ signal: expect.anything() }))
+    // Selecting the same-named unrelated organization by exact identity
+    // neither includes the prior station nor infers a shared plan.
+    await wrapper.findAll('select')[0].setValue('org:5')
+    await buttons(wrapper, '查询')[0].trigger('click')
+    await flushPromises()
+    expect(nativeApi.getTracksideApBusinessPage.mock.lastCall?.[1]).toMatchObject({ organizationId: '5', includeDescendants: true })
+    expect(api.listTracksideApBusiness).not.toHaveBeenCalled()
+    wrapper.unmount()
   })
 
   it('runs the original mature workspace on scoped integer inventory, real global filters and no legacy calls', async () => {

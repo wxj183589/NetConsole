@@ -333,3 +333,56 @@ def test_switch_port_invalid_power_generation_and_missing_snapshot_never_fake_cu
     site.enroll_source_generation(source)
     row = read_trackside_ap_business(scope)["items"][0]
     assert row["switch_port_observed_at_ns"] is None and row["association_state"] == "not_observed"
+
+
+def test_organization_subtree_filter_and_exact_persisted_placement_on_live_static(inventory):
+    site, _, ap, missing, *_ = inventory
+    with closing(site._open("static")) as db:
+        station = db.execute("SELECT org_id FROM devices WHERE device_id=?", (ap,)).fetchone()[0]
+        original_segment = db.execute("SELECT segment_id FROM fit_ap_segments WHERE fit_ap_id=?", (missing,)).fetchone()[0]
+    child = site.register_organization("TEST group", "other", parent_id=station)
+    same_name_other = site.register_organization("TEST group", "other")
+    child_ap = site.register_device("child AP", kind="fit_ap", org_id=child)
+    unrelated = site.register_device("unrelated", kind="fit_ap", org_id=same_name_other)
+    site.assign_fit_ap_segment(child_ap, original_segment)
+    site.assign_fit_ap_segment(ap, original_segment)
+    view = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token=_TOKEN)
+    install_persistent_trackside_ap_route(app, view, _LAUNCH)
+    headers = {DESKTOP_SESSION_HEADER: _TOKEN}
+    params = {"site_id": str(site.site_id), "requested_launch_id": _LAUNCH}
+    before = {p.name: p.read_bytes() for p in site.directory.glob("*.sqlite3")}
+    with TestClient(app) as client:
+        direct = client.get(_PATH, params=params | {"organization_id": str(station)}, headers=headers).json()
+        assert [r["fit_ap_id"] for r in direct["items"]] == [ap]
+        expanded = client.get(_PATH, params=params | {"organization_id": str(station), "include_descendants": "1"}, headers=headers)
+        assert expanded.status_code == 200
+        assert [r["fit_ap_id"] for r in expanded.json()["items"]] == [ap, child_ap]
+        assert expanded.json()["facts_status"] == "unavailable"
+        assigned = expanded.json()["items"][1]
+        assert assigned["organization"] == {"org_id": child, "name": "TEST group", "kind": "other"}
+        assert assigned["site"] is None and assigned["planning_count"] == 1
+        assert assigned["link_status"] is None
+        other = client.get(_PATH, params=params | {"organization_id": str(same_name_other)}, headers=headers).json()
+        assert [r["fit_ap_id"] for r in other["items"]] == [unrelated]
+        summary = client.get(_PATH + "/summary", params=params | {"organization_id": str(station), "include_descendants": "1"}, headers=headers).json()
+        assert summary["inventory_count"] == 2 and summary["planned_count"] == 2 and summary["assigned_station_count"] == 1
+        assert client.get(_PATH, params=params | {"organization_id": str(station), "station_id": str(station)}, headers=headers).status_code == 400
+        assert client.get(_PATH, params=params | {"include_descendants": "1"}, headers=headers).status_code == 400
+        for device, relation in ((ap, "endpoint"), (child_ap, "not_endpoint"), (missing, "unassigned")):
+            query = params | {"fit_ap_id": str(device)}
+            placement = client.get(_PATH + "/placement", params=query, headers=headers)
+            assert placement.status_code == 200
+            body = placement.json()
+            assert body["fit_ap_id"] == device and body["planning_count"] == 1
+            item = body["items"][0]
+            assert item["from_organization"]["org_id"] == station and item["direction"] == "up"
+            assert item["organization_relation"] == relation
+            assert body["next_cursor"] is None
+        empty = client.get(_PATH + "/placement", params=params | {"fit_ap_id": str(unrelated)}, headers=headers).json()
+        assert empty["planning_count"] == 0 and empty["items"] == []
+        assert client.get(_PATH + "/placement", params=params | {"fit_ap_id": "999"}, headers=headers).status_code == 404
+        assert client.get(_PATH + "/placement", params=params | {"fit_ap_id": str(ap)}, headers={}).status_code == 401
+        assert client.get(_PATH + "/placement", params=params | {"fit_ap_id": str(ap), "requested_launch_id": "c"*32}, headers=headers).status_code == 409
+    assert before == {p.name: p.read_bytes() for p in site.directory.glob("*.sqlite3")}

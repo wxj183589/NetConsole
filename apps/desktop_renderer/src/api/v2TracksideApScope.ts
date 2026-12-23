@@ -9,13 +9,39 @@ export const TRACKSIDE_AP_COLUMNS = [
 export type TracksideApColumn = typeof TRACKSIDE_AP_COLUMNS[number][0]
 
 export interface TracksideApBusinessScope { siteId: IntegerWireId; launchId: string }
-export interface TracksideApFilters { apName?: string; station?: string; stationId?: IntegerWireId }
+export interface TracksideApFilters {
+  apName?: string; station?: string; stationId?: IntegerWireId
+  organizationId?: IntegerWireId; includeDescendants?: boolean
+}
+export interface TracksideApOrganization {
+  org_id: IntegerWireId
+  name: string
+  kind: 'line' | 'station' | 'depot' | 'parking_yard' | 'other'
+}
+export interface TracksideApPlacement {
+  site_id: IntegerWireId
+  launch_id: string
+  fit_ap_id: IntegerWireId
+  ap_name: string
+  organization: TracksideApOrganization | null
+  planning_count: number
+  items: {
+    segment_id: IntegerWireId
+    from_organization: TracksideApOrganization
+    to_organization: TracksideApOrganization
+    direction: string
+    organization_relation: 'unassigned' | 'endpoint' | 'not_endpoint'
+  }[]
+  next_cursor: IntegerWireId | null
+}
 export interface TracksideApBusinessRow {
   fit_ap_id: IntegerWireId
   ac_id: IntegerWireId | null
   switch_device_id?: IntegerWireId | null
   switch_address_id?: IntegerWireId | null
   planning_state: 'segment_recorded' | 'not_recorded'
+  planning_count?: number
+  organization?: TracksideApOrganization | null
   association_state: 'reported_ip_match' | 'ambiguous' | 'not_observed' | 'unavailable'
   ap_optical_state: 'observed' | 'rx_unavailable' | 'ambiguous' | 'not_observed' | 'unavailable'
   lldp_observed_at_ns: string | null
@@ -63,6 +89,12 @@ function tracksideFilterParams(scope: TracksideApBusinessScope, filters: Tracksi
   const params = new URLSearchParams({ site_id: tracksideApId(scope.siteId), requested_launch_id: scope.launchId })
   if (filters.apName) params.set('ap_name', filters.apName)
   if (filters.station && filters.stationId !== undefined) throw new Error('站点名称与身份不能同时筛选')
+  if ((filters.station || filters.stationId !== undefined) && filters.organizationId !== undefined
+    || filters.includeDescendants && filters.organizationId === undefined) throw new Error('组织范围不能与站点筛选混合')
+  if (filters.organizationId !== undefined) {
+    params.set('organization_id', tracksideApId(filters.organizationId))
+    if (filters.includeDescendants) params.set('include_descendants', '1')
+  }
   if (filters.station) params.set('station', filters.station)
   if (filters.stationId !== undefined) params.set('station_id', tracksideApId(filters.stationId))
   return params
@@ -76,6 +108,46 @@ export function tracksideApPath(scope: TracksideApBusinessScope, after?: Integer
 export function tracksideApSummaryPath(scope: TracksideApBusinessScope, filters: TracksideApFilters = {}): string {
   return `/api/v2/integer/catalog/trackside-ap/summary?${tracksideFilterParams(scope, filters)}`
 }
+export function tracksideApPlacementPath(scope: TracksideApBusinessScope, fitApId: IntegerWireId, after?: IntegerWireId): string {
+  const params = tracksideFilterParams(scope, {})
+  params.set('fit_ap_id', tracksideApId(fitApId))
+  params.set('limit', String(PAGE_LIMIT))
+  if (after !== undefined) params.set('after_id', tracksideApId(after))
+  return `/api/v2/integer/catalog/trackside-ap/placement?${params}`
+}
+function assertTracksideOrganization(organization: TracksideApOrganization): void {
+  tracksideApId(organization.org_id)
+  if (typeof organization.name !== 'string' || !organization.name
+    || !['line', 'station', 'depot', 'parking_yard', 'other'].includes(organization.kind)) throw new Error('AP 组织归属无效')
+}
+export function assertTracksideApPlacement(
+  scope: TracksideApBusinessScope, fitApId: IntegerWireId, result: TracksideApPlacement, after?: IntegerWireId,
+): void {
+  if (!result || tracksideApId(result.site_id) !== tracksideApId(scope.siteId)
+    || result.launch_id !== scope.launchId || tracksideApId(result.fit_ap_id) !== tracksideApId(fitApId)
+    || typeof result.ap_name !== 'string' || !result.ap_name || !Number.isSafeInteger(result.planning_count)
+    || result.planning_count < 0 || !Array.isArray(result.items) || result.items.length > PAGE_LIMIT
+    || result.items.length > result.planning_count) throw new Error('轨旁规划范围或数量无效')
+  if (result.organization !== null) assertTracksideOrganization(result.organization)
+  let last = after === undefined ? 0n : BigInt(tracksideApId(after))
+  for (const segment of result.items) {
+    const id = BigInt(tracksideApId(segment.segment_id))
+    assertTracksideOrganization(segment.from_organization)
+    assertTracksideOrganization(segment.to_organization)
+    const start = tracksideApId(segment.from_organization.org_id), end = tracksideApId(segment.to_organization.org_id)
+    const direct = result.organization === null ? null : tracksideApId(result.organization.org_id)
+    const relation = direct === null ? 'unassigned' : direct === start || direct === end ? 'endpoint' : 'not_endpoint'
+    if (id <= last || start === end || typeof segment.direction !== 'string' || !segment.direction
+      || segment.organization_relation !== relation) throw new Error('轨旁规划关系无效')
+    last = id
+  }
+  if (result.next_cursor === null) {
+    if (after === undefined && result.planning_count !== result.items.length) throw new Error('轨旁规划分页不完整')
+  } else if (!result.items.length || BigInt(tracksideApId(result.next_cursor)) !== last) {
+    throw new Error('轨旁规划分页游标无效')
+  }
+}
+
 export function assertTracksideApSummary(scope: TracksideApBusinessScope, summary: TracksideApInventorySummary): void {
   const total = summary?.inventory_count
   if (!summary || tracksideApId(summary.site_id) !== tracksideApId(scope.siteId) || summary.launch_id !== scope.launchId
@@ -107,6 +179,9 @@ export function assertTracksideApPage(
   for (const row of page.items) {
     if (!row) throw new Error('轨旁 AP 记录无效')
     const current = BigInt(tracksideApId(row.fit_ap_id))
+    if (row.organization != null) assertTracksideOrganization(row.organization)
+    if (row.planning_count !== undefined && (!Number.isSafeInteger(row.planning_count) || row.planning_count < 0
+      || (row.planning_count > 0) !== (row.planning_state === 'segment_recorded'))) throw new Error('AP 规划数量无效')
     const portTime = row.switch_port_observed_at_ns ?? null
     const observedPort = row.link_status !== null || row.switch_rx_power !== null
     if (row.ac_id !== null) tracksideApId(row.ac_id)
