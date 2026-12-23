@@ -497,6 +497,9 @@ async function prepareNextNative(): Promise<void> {
   if (!scope || !exactNativeScope(scope) || !nativeCanPrepareNext.value) return
   const generation = nativeGeneration, oldTask = nativeTaskId.value, oldSession = nativeSessionId.value
   nativeController?.abort()
+  // A terminal stop response may still be reading History. Retire that old
+  // observation so it cannot repaint the subsequent user selection.
+  nativeStopController?.abort(); nativeStopController = undefined
   nativeHistoryController?.abort(); nativeHistoryRequest += 1
   const controller = nativeController = new AbortController()
   nativeLoading.value = true; nativeError.value = ''
