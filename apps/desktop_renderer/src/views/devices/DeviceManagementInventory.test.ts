@@ -438,6 +438,24 @@ describe('mature inventory write authorization', () => {
     wrapper.unmount()
   })
 
+  it.each([
+    ['quasi-static rename', { name: 'Renamed after opening' }],
+    ['organization move', { org_id: 9 }],
+    ['type change', { kind: 'other' }],
+  ])('does not overwrite an archive after a concurrent %s when adding BACKUP', async (_, change) => {
+    m.ready.mockResolvedValue({ ...ready, write_enabled: false, metadata_edit_enabled: true, device_backup_add_enabled: true })
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '编辑'); await flushPromises()
+    const base = await m.detail.mock.results[0].value
+    await wrapper.get('[data-testid="inventory-backup-address"]').setValue('198.51.100.8')
+    m.detail.mockResolvedValue({ ...base, device: { ...base.device, ...change } })
+    await wrapper.get('[data-testid="inventory-save"]').trigger('click'); await flushPromises()
+    expect(m.update).not.toHaveBeenCalled()
+    expect(wrapper.text()).toContain('设备档案已变化，未提交管理地址')
+    expect(m.success).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('does not send an address correction after the native capability is revoked', async () => {
     m.ready.mockResolvedValue({ ...ready, address_correction_enabled: true })
     const wrapper = open(); await flushPromises()
