@@ -7,6 +7,13 @@ import { getRuntimeConfig } from '../../platform/runtime'
 import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
 
 type SwitchRow = { device_id: string; name: string; kind: string; state: string }
+type SwitchBatchEvidenceItem = V2SwitchBatchItemResult & {
+  readonly fact_count?: number | null
+  readonly raw_receipt_sha256?: string | null
+}
+type SwitchBatchEvidenceResult = Omit<V2SwitchBatchResult, 'items'> & {
+  readonly items: readonly SwitchBatchEvidenceItem[]
+}
 
 const props = defineProps<{
   siteId: string
@@ -18,7 +25,7 @@ const selectedIds = ref<string[]>([])
 const operation = ref<V2SwitchBatchOperation>('switch-port-inventory')
 const state = ref<'idle' | 'loading' | 'completed' | 'partial' | 'failed' | 'unconfirmed'>('idle')
 const message = ref('')
-const result = ref<V2SwitchBatchResult>()
+const result = ref<SwitchBatchEvidenceResult>()
 const historyTarget = ref<V2SwitchBatchItemResult>()
 
 const switchRows = computed(() => props.rows.filter(row => row.kind === 'switch' && row.state !== '已退役'))
@@ -52,7 +59,7 @@ async function start(): Promise<void> {
       }
     })
     const current = await startSwitchBatch({ operation: operation.value, targets })
-    result.value = current
+    result.value = current as SwitchBatchEvidenceResult
     state.value = current.status
     message.value = current.status === 'completed'
       ? `已完成 ${current.items.length} 台交换机采集。`
@@ -100,7 +107,7 @@ function openHistory(item: V2SwitchBatchItemResult): void {
     <p v-if="message" role="status">{{ message }}</p>
     <ul v-if="result?.items.length" aria-label="交换机批量采集结果">
       <li v-for="item in result.items" :key="`${item.device_id}:${item.address_id}`">
-        <span>{{ item.address }}：{{ item.status === 'observed' ? '已发布' : item.status === 'raw_only' ? '已保存原始数据' : item.status === 'unconfirmed' ? '未确认' : '失败' }} · Task {{ item.task_id ?? '—' }} · Session {{ item.session_id ?? '—' }}</span>
+        <span>{{ item.address }}：{{ item.status === 'observed' ? '已发布' : item.status === 'raw_only' ? '已保存原始数据' : item.status === 'unconfirmed' ? '未确认' : '失败' }} · Task {{ item.task_id ?? '—' }} · Session {{ item.session_id ?? '—' }} · Facts {{ item.fact_count ?? '—' }} · Raw receipt SHA-256 {{ item.raw_receipt_sha256 ?? '—' }}</span>
         <button v-if="item.status === 'observed' || item.status === 'raw_only'" type="button" data-testid="native-switch-batch-history" @click="openHistory(item)">读取该目标 History / Raw</button>
       </li>
     </ul>

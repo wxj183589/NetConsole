@@ -47,8 +47,8 @@ it('resolves selected switch addresses then submits one batch request', async ()
   mocks.start.mockResolvedValue({
     status: 'completed',
     items: [
-      { device_id: '11', address_id: '21', role: 'PRIMARY', address: '192.0.2.11', status: 'observed' },
-      { device_id: '12', address_id: '22', role: 'BACKUP', address: '192.0.2.12', status: 'raw_only', task_id: '102', session_id: '202' },
+      { device_id: '11', address_id: '21', role: 'PRIMARY', address: '192.0.2.11', status: 'observed', task_id: '101', session_id: '201', fact_count: 2, raw_receipt_sha256: 'a'.repeat(64) },
+      { device_id: '12', address_id: '22', role: 'BACKUP', address: '192.0.2.12', status: 'raw_only', task_id: '102', session_id: '202', fact_count: null, raw_receipt_sha256: 'b'.repeat(64) },
     ],
   })
   const wrapper = mount(Panel, { props, global: { stubs: { V2CollectionHistoryPanel: HistoryStub } } })
@@ -66,7 +66,8 @@ it('resolves selected switch addresses then submits one batch request', async ()
     ],
   })
   expect(wrapper.get('[role="status"]').text()).toContain('已完成 2 台交换机采集')
-  expect(wrapper.text()).toContain('Task 102 · Session 202')
+  expect(wrapper.text()).toContain('Task 101 · Session 201 · Facts 2 · Raw receipt SHA-256 ' + 'a'.repeat(64))
+  expect(wrapper.text()).toContain('Task 102 · Session 202 · Facts — · Raw receipt SHA-256 ' + 'b'.repeat(64))
   await wrapper.findAll('[data-testid="native-switch-batch-history"]')[0]!.trigger('click')
   expect(wrapper.get('[data-testid="history-stub"]').text()).toContain('9 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa SWITCH_PORT_INVENTORY 11 21 PRIMARY')
 })
