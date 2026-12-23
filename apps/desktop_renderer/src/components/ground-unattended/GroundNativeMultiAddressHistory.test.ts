@@ -7,6 +7,8 @@ import type { HistorySelection } from '../../api/v2IntegerHistoryIndex'
 const request=vi.hoisted(()=>vi.fn())
 const logs=vi.hoisted(()=>vi.fn())
 const mesh=vi.hoisted(()=>vi.fn())
+const chartProof=vi.hoisted(()=>vi.fn())
+vi.mock('./nativeHistoryPageProbeChart',()=>({verifyPageProbeChart:chartProof}))
 vi.mock('../../api/v2NativeMrHistory',async original=>({...await original<typeof import('../../api/v2NativeMrHistory')>(),getNativeMrHistory:mesh}))
 vi.mock('../../api/v2CopySyslogHistory',async original=>({...await original<typeof import('../../api/v2CopySyslogHistory')>(),getEnrolledSyslogHistory:logs}))
 vi.mock('../../api/v2IntegerHistoryIndex',async original=>({...await original<typeof import('../../api/v2IntegerHistoryIndex')>(),getIntegerHistoryIndex:request}))
@@ -159,4 +161,26 @@ it('stops a playing cursor on failed continuation and retains the previously ver
     expect(wrapper.get('[data-testid="native-replay-clock"]').text()).toContain('.100')
     expect(wrapper.get('[data-testid="native-replay-clock"]').text()).toContain('已暂停')
   }finally{wrapper.unmount();vi.useRealTimers()}
+})
+
+it('opens actual mature scatter only after all current-page probe evidence and clears it on failed new scope',async()=>{
+  const stamp=binding.from
+  const item={run_id:1,session_id:null,sequence:1,task_id:null,capture_launch_id:null,source_id:4,generation_id:5,device_id:17,address_id:13,role:'BACKUP',received_at:stamp,received_utc:stamp}
+  request.mockResolvedValue({items:[item],has_more:false,next_cursor:null})
+  const verified={target_ip:'实际备用地址',received_at:stamp,status:'SUCCESS',rtt_display_ms:0,loss_percent:0}
+  chartProof.mockResolvedValueOnce([verified]).mockRejectedValueOnce(Error('Raw unavailable'))
+  const wrapper=mount(GroundNativeMultiAddressHistory,{props:{targets:[targets[0]!]},global:{stubs:{ElButton:button,ElSlider:true,ElSelect:true,ElOption:true,QuickPingChart:true}}})
+  await flushPromises()
+  expect(wrapper.findComponent({name:'QuickPingChart'}).exists()).toBe(false)
+  await wrapper.findAll('button').find(b=>b.text()==='核验本页探测并绘图')!.trigger('click');await flushPromises()
+  expect(chartProof).toHaveBeenCalledWith([{target:targets[0],item}],expect.anything())
+  const graph=wrapper.findComponent({name:'QuickPingChart'})
+  expect(graph.exists()).toBe(true)
+  expect(graph.props('rows')).toEqual([verified])
+  expect(graph.props('discreteSamples')).toBe(true)
+  expect(graph.props('selectedTime')).toBe(stamp)
+  await wrapper.findAll('button').find(b=>b.text()==='从起始时间重新查询')!.trigger('click');await flushPromises()
+  expect(wrapper.findComponent({name:'QuickPingChart'}).exists()).toBe(false)
+  expect(wrapper.text()).toContain('未绘制部分结果')
+  wrapper.unmount()
 })

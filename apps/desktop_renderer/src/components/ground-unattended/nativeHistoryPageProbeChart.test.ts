@@ -1,0 +1,41 @@
+import {expect,it,vi} from 'vitest'
+import {verifyPageProbeChart} from './nativeHistoryPageProbeChart'
+const quick=vi.hoisted(()=>vi.fn())
+const heartbeat=vi.hoisted(()=>vi.fn())
+vi.mock('../../api/v2IntegerCatalog',async original=>({...await original<typeof import('../../api/v2IntegerCatalog')>(),getIntegerQuickPingHistory:quick}))
+vi.mock('../../api/v2IntegerHistoryIndex',async original=>({...await original<typeof import('../../api/v2IntegerHistoryIndex')>(),getEnrolledHeartbeatFact:heartbeat}))
+const target={siteId:'19',launchId:'a'.repeat(32),deviceId:'17',addressId:'13',role:'BACKUP' as const,kind:'QUICK_PING' as const,
+  from:'2026-12-21T00:00:00.000Z',before:'2026-12-21T00:01:00.000Z',name:'真实设备'}
+const stamp='2026-12-21T00:00:00.123Z'
+const row={session_id:8,run_id:null,sequence:0,task_id:6,capture_launch_id:target.launchId,source_id:4,generation_id:5,
+  device_id:17,address_id:13,role:'BACKUP' as const,received_at:stamp,received_utc:stamp}
+const proof={model:'netconsole-v2-integer',schema_version:1,site_id:19,launch_id:target.launchId,task_id:6,session_id:8,source_id:4,generation_id:5,
+  evidence:'ENROLLED_TASKS_RAW_FACTS_RECONCILED',target:{device_id:17,address_id:13,role:'BACKUP',approved_address:'192.0.2.13'},has_more:false,next_cursor:null,
+  facts:[{probe_sequence:0,received_at:stamp,outcome:'REPLY',rtt_ms:0},{probe_sequence:1,received_at:stamp,outcome:'NO_REPLY',rtt_ms:null},
+    {probe_sequence:2,received_at:'2026-12-21T00:00:00.200Z',outcome:'REPLY',rtt_ms:8}]}
+
+it('reconciles each selected page observation, caches one QP proof, preserves equal timestamp results and excludes samples outside the visible page',async()=>{
+  quick.mockReset().mockResolvedValue(proof)
+  heartbeat.mockReset().mockResolvedValue({received_at:stamp,probe_sequence:1,outcome:'REPLY',rtt_ms:3,observed_target:'192.0.2.14',timeout_ms:1000,machine_return:true})
+  const hb={...target,kind:'HEARTBEAT' as const,addressId:'14'}
+  const hbRow={...row,address_id:14,run_id:9,session_id:null,task_id:null,capture_launch_id:null,sequence:1}
+  const result=await verifyPageProbeChart([{target,item:row},{target,item:{...row,sequence:1}},{target:hb,item:hbRow}],new AbortController().signal)
+  expect(quick).toHaveBeenCalledOnce()
+  expect(heartbeat).toHaveBeenCalledOnce()
+  expect(result.map(r=>[r.received_at,r.status,r.rtt_display_ms,r.loss_percent])).toEqual([
+    [stamp,'SUCCESS',0,0],[stamp,'PACKET_LOSS',null,100],[stamp,'SUCCESS',3,0]])
+  expect(result[0]?.target_ip).toContain('192.0.2.13')
+  expect(result[2]?.target_ip).toContain('其他电脑回传')
+  expect(result[2]?.target_ip).toContain('192.0.2.14')
+})
+it('rejects wrong source identity, missing proof, duplicate or absent observation and cancellation',async()=>{
+  for(const wrong of [{...proof,source_id:9},{...proof,evidence:undefined},{...proof,facts:proof.facts.slice(1)}]){
+    quick.mockReset().mockResolvedValue(wrong)
+    await expect(verifyPageProbeChart([{target,item:row}],new AbortController().signal)).rejects.toThrow()
+  }
+  quick.mockReset().mockResolvedValue(proof)
+  await expect(verifyPageProbeChart([{target,item:row},{target,item:row}],new AbortController().signal)).rejects.toThrow('重复')
+  const controller=new AbortController()
+  quick.mockImplementation(async()=>{controller.abort();return proof})
+  await expect(verifyPageProbeChart([{target,item:row}],controller.signal)).rejects.toThrow()
+})

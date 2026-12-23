@@ -147,3 +147,18 @@ it('discrete mode without facts has no series and no fabricated loss', () => {
   const option = quickPingChartOption([], 0, readNetConsoleChartTokens(), { connectNulls: false }, undefined, '', undefined, [], true)
   expect(option.series).toEqual([])
 })
+
+it('discrete history tooltip preserves differing verified outcomes at the exact same millisecond and marks the shared cursor',()=>{
+  const stamp='2026-12-21T00:00:00.123Z',time=Date.parse(stamp)
+  const option=quickPingChartOption([
+    {target_ip:'actual',received_at:stamp,status:'SUCCESS',rtt_display_ms:0,loss_percent:0},
+    {target_ip:'actual',received_at:stamp,status:'PACKET_LOSS',rtt_display_ms:null,loss_percent:100},
+  ],0,readNetConsoleChartTokens(),{connectNulls:false},undefined,stamp,undefined,[],true) as {
+    tooltip:{formatter:(p:unknown)=>string};series:Array<{type:string;markLine?:{data:unknown[]};markArea?:unknown}>}
+  const text=option.tooltip.formatter([{axisValue:time,seriesName:'actual'}])
+  expect(text).toContain('0 ms')
+  expect(text).toContain('单包丢失')
+  expect(text).toContain('100%')
+  expect(option.series[0]?.markLine?.data).toEqual([{xAxis:time}])
+  expect(option.series.every(s=>s.type==='scatter'&&s.markArea===undefined)).toBe(true)
+})
