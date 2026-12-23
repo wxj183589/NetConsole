@@ -197,3 +197,47 @@ def test_private_terminal_prepare_open_and_authenticated_live_io(ordinary,monkey
         transports[-1].close_failure=False
         assert app.state.probe_owned_shutdown()=="closed"
     assert owner.shutdown_drained
+
+
+from test_v2_runtime_metadata_write import admitted  # noqa: F401,E402
+from test_v2_product_ssh_credentials import configured_store  # noqa: F401,E402
+
+
+def test_saved_local_ssh_native_terminal_uses_only_explicit_exact_private_target(admitted, configured_store):
+    from io import StringIO
+    import json
+    from netconsole.backend.v2_product_ssh_credentials import SshConfiguration
+    from netconsole.backend.v2_product_runtime_terminal import ProductTerminalPrivateRequests,runtime_terminal_private_command
+
+    runtime=admitted.owner
+    store=configured_store
+    store.save(admitted.device,1,SshConfiguration(2222,"saved-user","synthetic"))
+    status=store.status(admitted.device,1)
+    calls=[]
+    def factory(selection,credential):
+        calls.append((selection.device_id,selection.address_id,selection.role,credential.port,credential.password=="synthetic"))
+        return Transport(selection,credential)
+    budget=ResourceBudget()
+    terminal=ProductRuntimeTerminal(runtime,budget=budget,sample=lambda:ResourceSample(budget.disk_soft_bytes+1),factory=factory)
+    requests=ProductTerminalPrivateRequests(terminal)
+    output=StringIO()
+    scope={"site_id":str(admitted.site.site_id),"launch_id":runtime.launch_id}
+    def private(message):
+        assert runtime_terminal_private_command(message,requests=requests,ssh_store=store,
+            site_id=admitted.site.site_id,launch_id=runtime.launch_id,running=lambda:True,output=output)
+        assert not message and "saved-user" not in output.getvalue() and "synthetic" not in output.getvalue()
+        return json.loads(output.getvalue().splitlines()[-1])
+    def prepare(token,protocol="SSH"):
+        return private({"command":"prepare-runtime-terminal","request_id":token,**scope,
+            "device_id":str(admitted.device),"address_id":"1","protocol":protocol})["scope"]
+    def use(token,prepared,scope_key):
+        return private({"command":"runtime-terminal-use-saved","request_id":token,"scope":prepared,
+            "scope_key":scope_key,"cols":120,"rows":32})
+    first=prepare("a"*32)
+    assert use("a"*32,first,"0"*64)["status"]=="failed"
+    assert use("a"*32,first,status["scope_key"])["status"]=="failed"
+    assert use("b"*32,prepare("b"*32,"TELNET"),status["scope_key"])["status"]=="failed"
+    assert not calls
+    result=use("c"*32,prepare("c"*32),status["scope_key"])
+    assert result["status"]=="opened" and calls==[(admitted.device,1,"PRIMARY",2222,True)]
+    assert terminal.close(1) and terminal.shutdown_drained
