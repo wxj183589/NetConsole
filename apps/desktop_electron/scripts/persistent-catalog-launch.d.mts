@@ -125,6 +125,10 @@ export interface OwnedPersistentCatalog {
   readonly exportTracksideApWorkbook?: (filename: string) => Promise<StaticExportResult>
   readonly stoppedSiteCopyTarget?: string
   readonly copyStoppedSite?: () => Promise<StaticExportResult>
+  readonly prepareConfigSchemaUpgrade?: (backupParent:string)=>Promise<'failed'|'unconfirmed'|Readonly<{
+    target:string;run():Promise<'upgraded'|'rolled_back'|'failed'|'unconfirmed'>
+  }>>
+  readonly configSchemaUpgradeConfirmed?: boolean
   readonly fitApCredentialScope?: FitApCredentialScope
   readonly provideFitApCredential?: (credentials: FitApCredentials) => Promise<'accepted' | 'failed' | 'unconfirmed'>
   readonly collectFitApOptical?: () => Promise<'observed' | 'raw_only' | 'failed' | 'unconfirmed'>

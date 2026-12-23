@@ -243,6 +243,12 @@ def test_real_child_pipe_copies_only_after_lease_exit_and_proof(approved_closed_
         calls.append("copy")
         return real_copy(*args, **kwargs)
 
+    # This independent fixed-copy fixture uses a placeholder ROOT marker and
+    # does not supply an ordinary runtime admission. Make that existing scope
+    # unavailable at its real native pin boundary, not through a fake runtime.
+    from netconsole.backend import v2_product_runtime_admission as runtime_admission
+    monkeypatch.setattr(runtime_admission, "read_approved_catalog_receipt", lambda *_a, **_k: f.receipt)
+    monkeypatch.setattr(runtime_admission, "pin_persistent_windows_root", lambda *_: (_ for _ in ()).throw(ValueError("fixed-copy fixture has no ordinary runtime root")))
     monkeypatch.setattr(child, "read_fixed_catalog_selection", lambda _: f.selection)
     monkeypatch.setattr(child, "read_fixed_catalog_roster", lambda *_: {})
     monkeypatch.setattr(child, "read_approved_catalog_receipt", lambda *_a, **_k: f.receipt)

@@ -127,7 +127,7 @@ onBeforeUnmount(()=>{disposed=true;generation++;listRequest?.abort();detailReque
   <div class="page-header"><div><h1>配置采集中心</h1><p>采集并比较 H3C 运行配置和保存配置</p></div>
     <div class="heading-actions"><el-input v-model="search" placeholder="设备名称或管理地址" @keyup.enter="load()"/><el-select v-model="kind" @change="load()"><el-option label="交换机" value="switch"/><el-option label="无线控制器" value="ac"/></el-select><el-button :icon="Search" :disabled="busy" @click="load()">筛选</el-button><el-button :icon="Refresh" :disabled="busy" @click="load()">刷新</el-button><router-link :to="{name:'tasks-backup'}">任务中心</router-link></div>
   </div>
-  <el-alert v-if="!available" title="当前局点尚未启用原生配置采集。需要受控停机升级后重新打开局点。" type="info" :closable="false"/>
+  <el-alert v-if="!available" title="当前局点尚未启用原生配置采集。请从“文件 → 启用配置采集中心”执行受控备份升级后重新打开局点。" type="info" :closable="false"/>
   <el-alert v-if="error" :title="error" type="error" :closable="false"/><el-alert v-if="message" :title="message" type="info" :closable="false"/>
   <div v-if="available" class="main-grid">
     <div class="content-card device-card">

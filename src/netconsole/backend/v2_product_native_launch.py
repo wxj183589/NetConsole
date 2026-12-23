@@ -212,6 +212,10 @@ def consume_product_native_launch(
                 or (receipt.root_volume_id, receipt.root_file_id) == (control.volume_id, control.file_id)
             ):
                 raise PermissionError("native launch intent differs from exact enrolled site")
+            # Configuration DDL pending/indeterminate proof is not a
+            # condition that can be cured by issuing another launch ID.
+            from netconsole.backend.v2_product_closed_config_upgrade import _verify_pending_config_proofs
+            _verify_pending_config_proofs(control,receipt,readers)
             _require_current(record)
             data = _consumed_bytes(receipt, launch, record)
             if len(data) > _LIMIT:

@@ -377,6 +377,8 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   let exportDirectory
   let tracksideApExport = false
   let stoppedSiteCopyTarget
+  let configSchemaUpgrade = false
+  let configUpgradeRequest
   let importSiteId
   let importPreview
   let machineTransferSourceId
@@ -457,6 +459,38 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
         command: 'stop-and-copy-site', request_id: requestId, site_id: wireId(siteId), launch_id: launchId,
       })
     })
+  }
+  async function prepareConfigSchemaUpgrade(backupParent) {
+    if (!configSchemaUpgrade || copyReadonly || !isAbsolute(backupParent) || backupParent.includes('\0')
+        || backupParent.length > 2048) return 'failed'
+    const prepareId = randomBytes(16).toString('hex')
+    const prepared = await runtimePrivateAction(JSON.stringify({
+      command:'prepare-config-schema-upgrade',request_id:prepareId,site_id:siteId,launch_id:launchId,backup_parent:backupParent,
+    })+'\n','config-schema-prepare',prepareId,15000,msg=>{
+      if (msg.status!=='prepared') return 'failed'
+      if (typeof msg.target!=='string'||!isAbsolute(msg.target)||msg.target.includes('\0')||msg.target.length>2048)
+        throw new Error('Invalid configuration backup destination')
+      return msg.target
+    })
+    if (['failed','unconfirmed'].includes(prepared)) return prepared
+    // A second private prepare replaces the old action in the child. The
+    // trusted Main must explicitly confirm this exact displayed target.
+    let used=false
+    return Object.freeze({target:prepared,run:async()=>{
+      if (used||configUpgradeRequest||copyRequest||actionPending||actionUncertain||shutdown.requested()||childExited||protocolFailure)
+        return 'failed'
+      used=true
+      const requestId=randomBytes(16).toString('hex')
+      configUpgradeRequest={requestId,status:undefined}
+      return new Promise(resolve=>{
+        const settle=status=>{clearTimeout(timer);child.removeListener('close',onClose);resolve(status)}
+        const onClose=(code,signal)=>settle(code===0&&signal===null&&closedEvent&&!protocolFailure&&buffered.length===0
+          ? configUpgradeRequest.status??'unconfirmed':'unconfirmed')
+        const timer=setTimeout(()=>settle('unconfirmed'),30*60*1000);timer.unref()
+        child.once('close',onClose)
+        shutdown.request({command:'stop-and-upgrade-config-schema',request_id:requestId,prepare_id:prepareId,site_id:siteId,launch_id:launchId})
+      })
+    }})
   }
   function settleAction(status) {
     if (!actionPending) return
@@ -794,7 +828,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
           if (copyReadonly) {
             if (msg.stopped_copy_readonly !== true || msg.launch_id !== requestedLaunchId
                 || msg.copy_reader_scope !== undefined || msg.export_directory !== undefined
-                || msg.trackside_ap_export !== undefined || msg.stopped_site_copy_target !== undefined
+                || msg.trackside_ap_export !== undefined || msg.stopped_site_copy_target !== undefined || msg.config_schema_upgrade !== undefined
                  || msg.import_site_id !== undefined || msg.import_preview !== undefined || msg.fit_ap_credential_scope !== undefined
                  || msg.switch_lldp_credential_scope !== undefined
                  || msg.switch_port_inventory_credential_scope !== undefined
@@ -852,6 +886,10 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
                   || !isAbsolute(msg.stopped_site_copy_target) || msg.stopped_site_copy_target.includes('\0')
                   || msg.stopped_site_copy_target.length > 2048) throw new Error('Invalid approved stopped-site copy target')
               stoppedSiteCopyTarget = msg.stopped_site_copy_target
+            }
+            if (msg.config_schema_upgrade !== undefined) {
+              if (surface !== 'product' || msg.config_schema_upgrade !== true) throw new Error('Invalid configuration upgrade capability')
+              configSchemaUpgrade=true
             }
             if (msg.fit_ap_credential_scope !== undefined) {
               if (surface !== 'product') throw new Error('Unexpected optical credential scope')
@@ -971,22 +1009,26 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
         } else if (['static-export', 'static-selected-export', 'trackside-ap-export', 'static-import', 'static-selected-import', 'machine-transfer-export',
           'machine-transfer-import', 'fit-ap-credential', 'switch-lldp-credential',
           'switch-port-inventory-credential', 'ac-fit-ap-resources-credential', 'mr-mesh-link-credential', 'ac-mesh-link-credential', 'config-snapshot-credential',
-          'runtime-collection-prepare', 'runtime-collection-cancel', 'runtime-terminal-prepare', 'runtime-terminal-open', 'runtime-terminal-cancel', 'local-ssh-status', 'local-ssh-save', 'local-ssh-reset','local-ssh-use-prepared', 'start-fit-ap-batch'].includes(msg?.event)) {
+          'runtime-collection-prepare', 'runtime-collection-cancel', 'config-schema-prepare', 'runtime-terminal-prepare', 'runtime-terminal-open', 'runtime-terminal-cancel', 'local-ssh-status', 'local-ssh-save', 'local-ssh-reset','local-ssh-use-prepared', 'start-fit-ap-batch'].includes(msg?.event)) {
           const success = ['static-export', 'static-selected-export', 'trackside-ap-export', 'machine-transfer-export'].includes(msg.event)
             ? 'saved' : ['static-import', 'static-selected-import', 'machine-transfer-import'].includes(msg.event) ? 'imported' : 'accepted'
-          const runtimeStatuses = ['runtime-collection-prepare','runtime-terminal-prepare'].includes(msg.event) ? ['prepared','failed']
+          const runtimeStatuses = ['runtime-collection-prepare','runtime-terminal-prepare','config-schema-prepare'].includes(msg.event) ? ['prepared','failed']
             : ['runtime-collection-cancel','runtime-terminal-cancel'].includes(msg.event) ? ['cancelled','unconfirmed','failed']
               : msg.event === 'runtime-terminal-open' ? ['opened','failed'] : null
           if (actionPending && msg.event === actionPending.event && msg.request_id === actionPending.requestId
               && (runtimeStatuses || (msg.event.endsWith('-credential') ? [success, 'failed']
                 : [success, 'exists', ...(msg.event === 'machine-transfer-export' ? ['unchanged', 'recovered', 'unsupported_static_extension'] : msg.event === 'machine-transfer-import' ? ['metadata_upgrade_required', 'metadata_conflict'] : []), 'failed'])).includes(msg.status)) {
             if (actionPending.validate) {
-              const expectedKeys = (['runtime-collection-prepare','runtime-terminal-prepare'].includes(msg.event) && msg.status === 'prepared')
+              const expectedKeys = (['runtime-collection-prepare','runtime-terminal-prepare','config-schema-prepare'].includes(msg.event) && msg.status === 'prepared')
                 || (msg.event === 'runtime-terminal-open' && msg.status === 'opened') || (msg.event==='local-ssh-status' && msg.status==='accepted') ? 4 : 3
               if (Object.keys(msg).length !== expectedKeys) throw new Error('Unexpected private runtime response')
               settleAction(actionPending.validate(msg))
             } else settleAction(msg.status)
           } else if (!actionUncertain) protocolFailure = true
+        } else if (msg?.event === 'config-schema-upgrade') {
+          if (!configUpgradeRequest || configUpgradeRequest.status!==undefined || msg.request_id!==configUpgradeRequest.requestId
+              || Object.keys(msg).length!==3 || !['upgraded','rolled_back','failed','unconfirmed'].includes(msg.status)) protocolFailure=true
+          else configUpgradeRequest.status=msg.status
         } else if (msg?.event === 'stopped-site-copy') {
           if (!copyRequest || copyRequest.status !== undefined || msg.request_id !== copyRequest.requestId
               || Object.keys(msg).length !== 3 || !['saved', 'exists', 'failed', 'unconfirmed'].includes(msg.status)) {
@@ -1063,6 +1105,10 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             } : {}),
             ...(tracksideApExport ? { exportTracksideApWorkbook } : {}),
             ...(stoppedSiteCopyTarget ? { stoppedSiteCopyTarget, copyStoppedSite } : {}),
+            ...(configSchemaUpgrade ? {prepareConfigSchemaUpgrade} : {}),
+            get configSchemaUpgradeConfirmed() {return configSchemaUpgrade&&configUpgradeRequest?.status==='upgraded'&&childExited&&childExitClean&&closedEvent&&!protocolFailure},
+
+
             ...(importSiteId && importPreview ? { importSiteId, importPreview, importStaticSnapshot } : {}),
             ...(fitApCredentialScope ? { fitApCredentialScope, provideFitApCredential: fitApActions.provide,
               collectFitApOptical: fitApActions.collect } : {}),

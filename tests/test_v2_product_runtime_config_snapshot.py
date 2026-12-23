@@ -19,8 +19,34 @@ from test_v2_product_runtime_optical import ordinary  # noqa: F401
 from test_v2_config_snapshot_capture import _RUNNING,_SAVED
 
 
-def test_runtime_config_exact_private_prepare_raw_facts_and_rejected_capture(ordinary,monkeypatch):
+def test_runtime_config_exact_private_prepare_raw_facts_and_rejected_capture(ordinary,monkeypatch,tmp_path):
     f=ordinary;site=f.site
+    # Model a real existing native site before the new capability. Preserve
+    # all rows while restoring the exact prior SQLite constraints in this
+    # disposable fixture, then use the actual stopped upgrade + backup.
+    import sqlite3,shutil
+    from netconsole.repositories import v2_integer_foundation as schema
+    from netconsole.repositories.v2_config_snapshot_schema import upgrade_stopped_config_schema,require_config_snapshot_schema
+    for domain,table,ddl in (("tasks","collection_admissions",schema._PRE_CONFIG_ADMISSION_DDL),
+                              ("history","collection_history_index",schema._PRE_CONFIG_HISTORY_DDL)):
+        with sqlite3.connect(site.directory/(domain+".sqlite3")) as db:
+            db.execute(f"ALTER TABLE {table} RENAME TO previous_fixture")
+            db.execute(ddl)
+            db.execute(f"INSERT INTO {table} SELECT * FROM previous_fixture")
+            db.execute("DROP TABLE previous_fixture")
+            if domain=="history":
+                db.execute("DROP TABLE config_snapshot_facts")
+                db.execute(schema._COLLECTION_HISTORY_LOOKUP_DDL)
+                db.execute(schema._COLLECTION_HISTORY_RAW_LOCATOR_DDL)
+    stopped=_ReadOnlySite(site.directory,site.site_id,Event())
+    with pytest.raises(ValueError):
+        require_config_snapshot_schema(stopped)
+    backup=tmp_path/"existing-config-backup";backup.mkdir()
+    for domain in ("tasks","history"):
+        name=domain+".sqlite3"
+        shutil.copyfile(site.directory/name,backup/name)
+    upgrade_stopped_config_schema(stopped,backup_root=backup,recheck_stopped=lambda:True)
+    require_config_snapshot_schema(stopped)
     device=site.register_device("Config switch",kind="switch")
     primary=site.register_management_address(device,"PRIMARY","192.0.2.81")
     backup=site.register_management_address(device,"BACKUP","192.0.2.82")

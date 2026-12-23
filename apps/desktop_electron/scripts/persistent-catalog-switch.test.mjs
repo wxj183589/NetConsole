@@ -453,3 +453,23 @@ test('failed source reopening after clean return retires candidate but never sil
   assert.deepEqual(events, [['launch', undefined], ['closed source'], ['launch', 'copy:' + digest],
     ['closed copy'], ['launch', a], ['retired failed source candidate'], ['return failed notice']])
 })
+
+test('confirmed configuration maintenance reopens exact same site and checks actual native capability',async()=>{
+  const launches=[],closed=[]
+  let presented=0
+  await runCatalogSiteWindows({
+    launch:async(request)=>{
+      launches.push(request)
+      return {siteId:'8',siteChoices:['8','9'],copyReadonly:false,configSchemaUpgradeConfirmed:launches.length===1,
+        runtimeCollectionOperations:launches.length===2?['config-snapshot']:[],close:async()=>closed.push(launches.length)}
+    },
+    present:async()=>++presented===1?'restart-config-schema':undefined,isStopping:()=>false,
+  })
+  assert.deepEqual(launches,[undefined,'8'])
+  assert.deepEqual(closed,[1,2])
+  assert.equal(presented,2)
+  await assert.rejects(runCatalogSiteWindows({
+    launch:async()=>({siteId:'8',siteChoices:['8'],copyReadonly:false,configSchemaUpgradeConfirmed:false,close:async()=>{}}),
+    present:async()=>'restart-config-schema',isStopping:()=>false,
+  }),/Unconfirmed/)
+})

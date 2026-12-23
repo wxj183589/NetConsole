@@ -220,6 +220,7 @@ export async function runCatalogSiteWindows({ launch, present, isStopping, onClo
   // which the copy menu was invoked, never the copied site's integer ID.
   let copyOrigin
   let returnOriginBinding
+  let configRestartSite
   for (;;) {
     if (isStopping()) return
     let owned
@@ -247,6 +248,13 @@ export async function runCatalogSiteWindows({ launch, present, isStopping, onClo
       }
     }
     returnOriginBinding = undefined
+    if (configRestartSite !== undefined) {
+      if (owned.siteId !== configRestartSite || owned.copyReadonly || !owned.runtimeCollectionOperations?.includes('config-snapshot')) {
+        await proveClose(owned.close,owned.copyReadonly===true)
+        throw new Error('Configuration schema upgrade cold product capability unconfirmed')
+      }
+      configRestartSite=undefined
+    }
     const canReturnToSource = owned.copyReadonly === true && copyOrigin !== undefined
     let choice
     try {
@@ -255,6 +263,14 @@ export async function runCatalogSiteWindows({ launch, present, isStopping, onClo
       await proveClose(owned.close, owned.copyReadonly === true)
     }
     if (isStopping() || choice === undefined) return
+    if (choice === 'restart-config-schema') {
+      if (owned.copyReadonly || owned.configSchemaUpgradeConfirmed!==true) throw new Error('Unconfirmed configuration schema upgrade restart')
+      configRestartSite=owned.siteId
+      request=owned.siteId
+      previous=undefined
+      copyOrigin=undefined
+      continue
+    }
     if (choice === 'return-to-source') {
       if (!canReturnToSource) throw new Error('Unapproved Catalog switch')
       previous = undefined

@@ -158,11 +158,12 @@ def _copy_site_from_held_plan(
     source: TrustedStoppedSiteCopySource,
     destination: TrustedNewSiteCopyDestination,
     prepare: Callable[[], AbstractContextManager[HeldStoppedSiteCopyPlan]],
+    *, pin_destination=None,
 ) -> StoppedSiteCopyResult:
     """Shared byte-publication path; caller keeps actual stop proof and native pins held."""
     if type(source) is not TrustedStoppedSiteCopySource or type(destination) is not TrustedNewSiteCopyDestination:
         raise ValueError("site copy needs independent source and new destination approvals")
-    with pin_operator_private_windows_profile(destination.parent) as parent:
+    with (pin_destination or pin_operator_private_windows_profile)(destination.parent) as parent:
         if (parent.volume_id, parent.file_id) != (
             destination.approved_parent_volume_id, destination.approved_parent_file_id,
         ):

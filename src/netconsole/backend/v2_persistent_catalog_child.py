@@ -848,6 +848,10 @@ def serve_from_parent(
     catalog_successor_is_runtime = False
     copy_action = None
     copy_request_id = None
+    config_upgrade_action = None
+    config_upgrade_request_id = None
+    config_upgrade_prepare_id = None
+    config_upgrade_available = False
     copy_reader_scope = None
     try:
         request = _read_control(control)
@@ -963,6 +967,7 @@ def serve_from_parent(
             host_approval = host_approval_supplier.supply(selection)
         runtime_admission = None
         live_catalog = None
+
         if product_approval_provider is not None and site_id == selection.site_id and not selection.additive:
             renewed_identity = False
             # Do not spend one-use launch authority on a malformed parent
@@ -1181,6 +1186,13 @@ def serve_from_parent(
                 )
             except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
                 # Existing sites stay operable; only configuration collection awaits explicit stopped upgrade.
+                pass
+
+        if runtime_admission is not None and "CONFIG_SNAPSHOT" not in runtime_finite_owners:
+            from netconsole.backend.v2_product_closed_config_upgrade import config_upgrade_needed
+            try:
+                config_upgrade_available = config_upgrade_needed(runtime_admission)
+            except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
                 pass
 
         if private_credential is not None and (host_approval is None or host_approval.fit_ap_optical_owner is None):
@@ -1432,10 +1444,38 @@ def serve_from_parent(
             local_ssh = ProductSshCredentialStore(runtime_admission) if runtime_admission is not None else None
 
             def stop() -> None:
-                nonlocal copy_request_id, copy_action
+                nonlocal copy_request_id, copy_action, config_upgrade_action, config_upgrade_request_id, config_upgrade_prepare_id
                 try:
                     while True:
                         command = _read_control(control)
+                        if type(command) is dict and command.get("command") == "prepare-config-schema-upgrade":
+                            config_upgrade_action = None
+                            config_upgrade_prepare_id = None
+                            req=command.get("request_id")
+                            status="failed"
+                            if _hex(req,32):
+                                try:
+                                    if (not config_upgrade_available or not server.started or server.should_exit
+                                            or command.keys()!={"command","request_id","site_id","launch_id","backup_parent"}
+                                            or command["site_id"]!=str(site_id) or command["launch_id"]!=request["launch_id"]):
+                                        raise PermissionError("configuration maintenance selection differs")
+                                    from netconsole.backend.v2_product_closed_config_upgrade import prepare_selected_config_upgrade
+                                    config_upgrade_action=prepare_selected_config_upgrade(runtime_admission,command["backup_parent"])
+                                    config_upgrade_prepare_id=req
+                                    status="prepared"
+                                except (OSError,ValueError,RuntimeError,TypeError,sqlite3.DatabaseError):
+                                    pass
+                                _event(output,"config-schema-prepare",request_id=req,status=status,
+                                    **({"target":config_upgrade_action.target} if config_upgrade_action is not None else {}))
+                            continue
+                        if type(command) is dict and command.get("command") == "stop-and-upgrade-config-schema":
+                            config_upgrade_request_id=command.get("request_id") if _hex(command.get("request_id"),32) else None
+                            if (command.keys()!={"command","request_id","prepare_id","site_id","launch_id"}
+                                    or config_upgrade_request_id is None or config_upgrade_action is None
+                                    or command.get("prepare_id")!=config_upgrade_prepare_id
+                                    or command.get("site_id")!=str(site_id) or command.get("launch_id")!=request["launch_id"]):
+                                config_upgrade_action=None
+                            break
                         if type(command) is dict and command.get("command") == "stop-and-copy-site":
                             if _hex(command.get("request_id"), 32):
                                 copy_request_id = command["request_id"]
@@ -1579,6 +1619,7 @@ def serve_from_parent(
                    if machine_source_id is not None and machine_generation_id is not None
                    and machine_write_owner is not None else {}),
                 **({"stopped_site_copy_target": copy_action.target} if copy_action is not None else {}),
+                **({"config_schema_upgrade":True} if config_upgrade_available else {}),
                 **({"fit_ap_credential_scope": prompt_credential.scope} if prompt_credential is not None else {}),
                 **({"switch_lldp_credential_scope": switch_prompt.scope} if switch_prompt is not None else {}),
                 **({"switch_port_inventory_credential_scope": switch_port_prompt.scope} if switch_port_prompt is not None else {}),
@@ -1637,8 +1678,21 @@ def serve_from_parent(
             try:
                 persist_product_native_launch_closed(additive_runtime_selection, receipt, additive_runtime_launch,
                     **({"catalog_successor":catalog_successor,"runtime_successor":True} if catalog_successor is not None and catalog_successor_is_runtime else {}))
+                close_proof_saved = True
             except (OSError, RuntimeError, ValueError, TypeError):
                 pass
+        if config_upgrade_request_id is not None:
+            status="failed"
+            if config_upgrade_action is not None and close_proof_saved:
+                try:
+                    from netconsole.backend.v2_product_closed_config_upgrade import upgrade_closed_product_config_schema
+                    status=upgrade_closed_product_config_schema(
+                        additive_runtime_selection or selection,receipt,additive_runtime_launch or approved_launch,
+                        config_upgrade_action,catalog_successor=catalog_successor,runtime_successor=catalog_successor_is_runtime,
+                    )
+                except (OSError,RuntimeError,ValueError,TypeError,sqlite3.DatabaseError):
+                    status="unconfirmed"
+            _event(output,"config-schema-upgrade",request_id=config_upgrade_request_id,status=status)
         if copy_request_id is not None:
             status = "failed"
             if copy_action is not None and close_proof_saved:

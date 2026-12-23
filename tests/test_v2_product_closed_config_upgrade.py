@@ -1,0 +1,133 @@
+"""Actual stopped copy/SQLite DDL with synthetic native paths and exact close proof."""
+from contextlib import ExitStack, contextmanager
+from dataclasses import replace
+from hashlib import sha256
+import sqlite3
+from threading import Event
+from types import SimpleNamespace
+
+import pytest
+
+from netconsole.backend import v2_product_closed_config_upgrade as upgrade
+from netconsole.backend import v2_product_native_launch as launch
+from netconsole.repositories import v2_integer_foundation as f
+from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite,TrustedV2CatalogEnrollment
+from netconsole.repositories.v2_config_snapshot_schema import require_config_snapshot_schema
+from netconsole.storage import v2_catalog_operator_receipt as controls
+from netconsole.storage import v2_host_operator_approval as grants
+from netconsole.repositories import v2_integer_site_copy_read as copy_read
+from test_v2_product_closed_site_copy import approved_closed_copy,_LAUNCH  # noqa: F401
+from test_v2_integer_site_copy_read import copy_destination,stopped_source,copied_site,_wire  # noqa: F401
+
+
+@pytest.fixture(params=[False,True],ids=["primary","additive"])
+def prior_closed(approved_closed_copy,monkeypatch,request):
+    env=approved_closed_copy
+    source=env.source
+    for domain,table,ddl in (("tasks","collection_admissions",f._PRE_CONFIG_ADMISSION_DDL),
+                             ("history","collection_history_index",f._PRE_CONFIG_HISTORY_DDL)):
+        with sqlite3.connect(source.directory/(domain+".sqlite3")) as db:
+            db.execute(f"DROP TABLE {table}")
+            db.execute(ddl)
+            if domain=="history":
+                db.execute("DROP TABLE config_snapshot_facts")
+                db.execute(f._COLLECTION_HISTORY_LOOKUP_DDL)
+                db.execute(f._COLLECTION_HISTORY_RAW_LOCATOR_DDL)
+    root_fields={"schema":1,"profile":"integer-v2","state":"READY","site_schema":3,
+                 "root_volume_id":env.receipt.root_volume_id,"root_file_id":env.receipt.root_file_id,
+                 "static_snapshot_sha256":env.receipt.static_snapshot_sha256}
+    if request.param:
+        primary=1
+        primary_marker=_wire({**root_fields,"kind":"netconsole-v2-persistent","site_id":primary})
+        (env.receipt.root/".netconsole-v2-persistent").write_bytes(primary_marker)
+        digest=sha256(primary_marker).hexdigest()
+        marker=_wire({**root_fields,"kind":"netconsole-v2-site-ready","site_id":str(source.site_id),
+                      "primary_ready_marker_sha256":digest})
+        (source.directory/".netconsole-v2-site-ready").write_bytes(marker)
+        receipt=replace(env.receipt,ready_marker_sha256=sha256(marker).hexdigest(),
+                        primary_site_id=primary,primary_ready_marker_sha256=digest)
+        env.selection=replace(env.selection,additive=True)
+        monkeypatch.setattr(launch,"read_approved_catalog_receipt",lambda *args,**kwargs:receipt)
+        monkeypatch.setattr(launch,"_protected_profile",grants._protected_profile)
+    else:
+        marker=_wire({**root_fields,"kind":"netconsole-v2-persistent","site_id":str(source.site_id)})
+        (env.receipt.root/".netconsole-v2-persistent").write_bytes(marker)
+        receipt=replace(env.receipt,ready_marker_sha256=sha256(marker).hexdigest())
+    intent={**env.intent,"ready_marker_sha256":receipt.ready_marker_sha256}
+    (env.control/launch._FILENAME).write_bytes(_wire(intent))
+    monkeypatch.setattr(upgrade,"read_approved_catalog_receipt",lambda *args,**kwargs:receipt)
+    monkeypatch.setattr(controls,"_protected_profile",grants._protected_profile)
+    # Existing independently selected synthetic copy parent admission, with
+    # only native Windows file-ID/ACL API emulated.
+    monkeypatch.setattr(upgrade,"pin_selected_windows_directory",copy_read.pin_persistent_windows_root)
+    original=env.driver.open_checked
+    def pin(path,held,*,pinned_index=False,**kwargs):
+        if kwargs.pop("raw_writer",False) and path.name==".netconsole-v2-collector.guard":
+            kwargs["snapshot_reader"]=True
+            result=original(path,held,**kwargs)
+            env.active["guard"]=True
+            held.callback(lambda:env.active.update(guard=False))
+            return result
+        return original(path,held,**kwargs)
+    monkeypatch.setattr(env.driver,"open_checked",pin)
+    scope=TrustedV2CatalogEnrollment(receipt.root,receipt.site_id,receipt.ready_marker_sha256,
+        receipt.root_volume_id,receipt.root_file_id,receipt.static_snapshot_sha256,receipt.primary_site_id,receipt.primary_ready_marker_sha256)
+    identity=lambda name:(source.directory/name).stat().st_ino.to_bytes(16,"little").hex()
+    @contextmanager
+    def held_site():
+        active=Event()
+        try:yield _ReadOnlySite(source.directory,receipt.site_id,active),None,None
+        finally:active.set()
+    runtime=SimpleNamespace(_receipt=receipt,_selection=env.selection,enrollment=scope,launch_id=_LAUNCH,
+        require_current=lambda:None,hold_site=held_site,pins=SimpleNamespace(
+            reservation=SimpleNamespace(guard_file_id=source.approved_guard_file_id),
+            static_file_id=identity("static.sqlite3"),tasks_file_id=identity("tasks.sqlite3"),history_file_id=identity("history.sqlite3")))
+    action=upgrade.prepare_selected_config_upgrade(runtime,str(env.destination.parent))
+    assert not (action.destination.parent/action.destination.name).exists()
+    return env,receipt,action
+
+
+def test_ordinary_maintenance_positive_close_actual_copy_and_cold_schema(prior_closed):
+    env,receipt,action=prior_closed
+    target=action.destination.parent/action.destination.name
+    original={name:(env.source.directory/name).read_bytes() for name in ("tasks.sqlite3","history.sqlite3")}
+    assert launch.consume_product_native_launch(env.selection,receipt)==_LAUNCH
+    with pytest.raises((PermissionError,FileNotFoundError)):
+        upgrade.upgrade_closed_product_config_schema(env.selection,receipt,_LAUNCH,action)
+    assert not target.exists()
+    launch.persist_product_native_launch_closed(env.selection,receipt,_LAUNCH)
+    assert upgrade.upgrade_closed_product_config_schema(env.selection,receipt,_LAUNCH,action)=="upgraded"
+    assert all((target/name).read_bytes()==raw for name,raw in original.items())
+    assert (target/"raw/capture.sealed").read_bytes()==(env.source.directory/"raw/capture.sealed").read_bytes()
+    assert (target/"ready").stat().st_size==0
+    require_config_snapshot_schema(_ReadOnlySite(env.source.directory,receipt.site_id,Event()))
+    assert (env.control/f"product-config-schema-{_LAUNCH}.manifest.json").exists()
+    upgrade.ensure_no_unconfirmed_config_upgrade(env.selection,receipt)
+    with sqlite3.connect(env.source.directory/"history.sqlite3") as db,sqlite3.connect(target/"history.sqlite3") as prior:
+        assert db.execute("SELECT * FROM device_events").fetchall()==prior.execute("SELECT * FROM device_events").fetchall()
+
+
+def test_unconfirmed_cold_result_never_restarts_writable_site(prior_closed,monkeypatch):
+    env,receipt,action=prior_closed
+    assert launch.consume_product_native_launch(env.selection,receipt)==_LAUNCH
+    launch.persist_product_native_launch_closed(env.selection,receipt,_LAUNCH)
+    original=upgrade.upgrade_stopped_config_schema
+    def fail_after(*args,**kw):
+        original(*args,**kw)
+        raise RuntimeError("synthetic cold read unavailable")
+    monkeypatch.setattr(upgrade,"upgrade_stopped_config_schema",fail_after)
+    with pytest.raises(RuntimeError):
+        upgrade.upgrade_closed_product_config_schema(env.selection,receipt,_LAUNCH,action)
+    assert (action.destination.parent/action.destination.name/"ready").exists()
+    assert (env.control/f"product-config-schema-{_LAUNCH}-pending.proof").exists()
+    with pytest.raises((PermissionError,FileNotFoundError)):
+        upgrade.ensure_no_unconfirmed_config_upgrade(env.selection,receipt)
+    # Even a new otherwise valid ordinary product launch cannot resume over
+    # unresolved maintenance. The prior result is never inferred from DDL.
+    from time import time
+    now=int(time())
+    candidate={**env.intent,"ready_marker_sha256":receipt.ready_marker_sha256,"launch_id":"b"*32,
+               "issued_at_unix":now-1,"expires_at_unix":now+60}
+    (env.control/launch._FILENAME).write_bytes(_wire(candidate))
+    assert launch.consume_product_native_launch(env.selection,receipt) is None
+    assert not (env.control/("product-native-launch-"+"b"*32+"-consumed.proof")).exists()
