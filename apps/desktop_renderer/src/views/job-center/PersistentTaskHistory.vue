@@ -76,8 +76,9 @@ onDeactivated(reset)
         <td>{{taskHistoryOperations[row.operation]}}</td>
         <td>{{row.device_name || (row.device_id === null ? '局点' : '无当前设备登记')}}<span v-if="row.current_address"> · {{row.current_address}}</span>
           <span v-if="row.role"> · {{row.role==='BACKUP'?'备用':'主用'}}</span></td>
-        <td>{{taskHistoryStates[row.state]}}</td><td>{{row.outcome || '—'}}<span v-if="row.fact_count!==null"> · Facts {{row.fact_count}}</span></td>
-        <td>{{displayTime(row.admitted_at_ns)}}</td><td>{{displayTime(row.completed_at_ns)}}</td>
+        <td>{{taskHistoryStates[row.state]}}</td><td>{{row.outcome || (row.quick_ping_fact_evidence==='COMMITTED_HISTORY'?'已提交 History':row.quick_ping_fact_evidence==='UNAVAILABLE'?'Facts 证据缺失或不一致':'—')}}<span v-if="row.fact_count!==null"> · Facts {{row.fact_count}}</span></td>
+        <td>{{displayTime(row.admitted_at_ns)}}<small v-if="row.first_probe_received_at">首条探测：{{row.first_probe_received_at}}</small></td>
+        <td>{{displayTime(row.completed_at_ns)}}<small v-if="row.last_probe_received_at">末条探测：{{row.last_probe_received_at}}</small></td>
       </tr></tbody>
     </table>
     <p v-else-if="loaded">本页没有匹配记录。{{next!==null?'可继续查询下一页。':''}}</p>
@@ -89,5 +90,6 @@ onDeactivated(reset)
 .history-controls { display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin:12px 0; }
 .history-controls select { margin-left:5px; font:inherit; color:var(--el-text-color-primary); background:var(--el-fill-color-blank); border:1px solid var(--el-border-color); padding:4px; }
 .history-table { width:100%; border-collapse:collapse; text-align:left; }
+.history-table small { display:block; }
 .history-table th,.history-table td { padding:8px; border-bottom:1px solid var(--el-border-color); }
 </style>

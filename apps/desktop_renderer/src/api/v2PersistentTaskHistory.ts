@@ -19,6 +19,8 @@ export interface PersistedTaskRow {
   device_name: string | null; current_address: string | null
   admitted_at_ns: IntegerWireId | null; completed_at_ns: IntegerWireId | null
   outcome: string | null; fact_count: number | null
+  quick_ping_fact_evidence: 'COMMITTED_HISTORY' | 'UNAVAILABLE' | null
+  first_probe_received_at: string | null; last_probe_received_at: string | null
 }
 interface Result { site_id: string; launch_id: string; items: PersistedTaskRow[]; next_cursor: IntegerWireId | null }
 export async function readPersistedTaskHistory(scope: {siteId: string; launchId: string}, options: {
@@ -46,6 +48,15 @@ export async function readPersistedTaskHistory(scope: {siteId: string; launchId:
       || row.completed_at_ns !== null && !integerQuickPingIdText(row.completed_at_ns)
       || row.fact_count !== null && (!Number.isSafeInteger(row.fact_count) || row.fact_count < 0))
       throw Error('历史任务证据无效')
+    if (row.operation === 'QUICK_PING' && row.state === 'COMPLETED') {
+      if (row.quick_ping_fact_evidence === 'COMMITTED_HISTORY') {
+        if (row.fact_count !== 3 || !row.first_probe_received_at || !row.last_probe_received_at ||
+          !Number.isFinite(Date.parse(row.first_probe_received_at)) || !Number.isFinite(Date.parse(row.last_probe_received_at)) ||
+          Date.parse(row.first_probe_received_at) > Date.parse(row.last_probe_received_at)) throw Error('Quick Ping 持久证据无效')
+      } else if (row.quick_ping_fact_evidence !== 'UNAVAILABLE' || row.fact_count !== null ||
+        row.first_probe_received_at !== null || row.last_probe_received_at !== null) throw Error('Quick Ping 未知证据被错误填充')
+    } else if (row.quick_ping_fact_evidence !== null || row.first_probe_received_at !== null || row.last_probe_received_at !== null)
+      throw Error('任务证据类型不匹配')
     previous = BigInt(id)
   }
   if (page.next_cursor !== null) {

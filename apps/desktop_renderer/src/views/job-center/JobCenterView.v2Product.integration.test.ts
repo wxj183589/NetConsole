@@ -279,7 +279,13 @@ describe('JobCenterView V2 product integration', () => {
     const page={site_id:scope.siteId,launch_id:scope.launchId,items:[],next_cursor:30}
     mocks.apiRequest.mockResolvedValueOnce(page).mockResolvedValueOnce({...page,next_cursor:null,items:[{
       session_id:29,task_id:28,operation:'QUICK_PING',state:'COMPLETED',device_id:11,address_id:22,role:'BACKUP',
-      device_name:'测试设备',current_address:'127.0.0.1',admitted_at_ns:null,completed_at_ns:null,outcome:null,fact_count:null,
+      device_name:'测试设备',current_address:'127.0.0.1',admitted_at_ns:null,completed_at_ns:null,outcome:null,fact_count:3,
+      quick_ping_fact_evidence:'COMMITTED_HISTORY',first_probe_received_at:'2026-12-21T00:01:00.123+08:00',
+      last_probe_received_at:'2026-12-21T00:01:00.123+08:00',
+    },{
+      session_id:27,task_id:26,operation:'QUICK_PING',state:'COMPLETED',device_id:11,address_id:22,role:'BACKUP',
+      device_name:'证据缺失设备',current_address:'127.0.0.1',admitted_at_ns:null,completed_at_ns:null,outcome:null,fact_count:null,
+      quick_ping_fact_evidence:'UNAVAILABLE',first_probe_received_at:null,last_probe_received_at:null,
     }]})
     const history=wrapper.get('[data-testid="v2-task-history"]')
     await history.find('select').setValue('QUICK_PING')
@@ -291,6 +297,9 @@ describe('JobCenterView V2 product integration', () => {
     expect(mocks.apiRequest.mock.calls[1][0]).toContain('before_session_id=30')
     expect(history.text()).toContain('测试设备')
     expect(history.text()).toContain('127.0.0.1')
+    expect(history.text()).toContain('Facts 3')
+    expect(history.text()).toContain('首条探测：2026-12-21T00:01:00.123+08:00')
+    expect(history.text()).toContain('Facts 证据缺失或不一致')
     expect(history.text()).not.toContain('Facts 0')
     expect(history.text()).not.toContain('停止此任务')
     expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
