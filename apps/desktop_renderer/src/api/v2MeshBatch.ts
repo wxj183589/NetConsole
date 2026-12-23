@@ -8,7 +8,9 @@ function assertMeshBatchResult(value: V2MeshBatchResult): V2MeshBatchResult {
     || !Array.isArray(value.items) || value.items.length > 64
     || value.items.some(item => !item || typeof item.device_id !== 'string' || typeof item.address_id !== 'string'
       || !['PRIMARY', 'BACKUP'].includes(item.role) || typeof item.address !== 'string'
-      || !['observed', 'raw_only', 'failed', 'unconfirmed'].includes(item.status))) {
+      || !['observed', 'raw_only', 'failed', 'unconfirmed'].includes(item.status)
+      || (item.task_id !== undefined && !(typeof item.task_id === 'string' || Number.isSafeInteger(item.task_id)))
+      || (item.session_id !== undefined && !(typeof item.session_id === 'string' || Number.isSafeInteger(item.session_id))))) {
     throw new Error('MESH 批量采集返回无效结果')
   }
   return value

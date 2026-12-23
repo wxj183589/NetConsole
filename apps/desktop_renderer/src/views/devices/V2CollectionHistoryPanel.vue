@@ -12,7 +12,7 @@ import type { MrHistoryTarget } from '../../api/v2NativeMrHistory'
 const props = defineProps<{
   siteId: IntegerWireId
   launchId: string
-  operation: Extract<V2CollectionHistoryOperation, 'FIT_AP_OPTICAL' | 'SWITCH_LLDP' | 'AC_MESH_LINK' | 'AC_FIT_AP_RESOURCES' | 'SWITCH_PORT_INVENTORY'>
+  operation: Extract<V2CollectionHistoryOperation, 'FIT_AP_OPTICAL' | 'SWITCH_LLDP' | 'MR_MESH_LINK' | 'AC_MESH_LINK' | 'AC_FIT_AP_RESOURCES' | 'SWITCH_PORT_INVENTORY'>
   deviceId: IntegerWireId
   addressId: IntegerWireId
   addressRole?: string

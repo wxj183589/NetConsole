@@ -4,6 +4,7 @@ import { getIntegerCatalogDevice, validIntegerId, type IntegerCatalogDevice, typ
 import { startMeshBatch, type V2MeshBatchItemResult, type V2MeshBatchOperation } from '../../api/v2MeshBatch'
 import { activeSiteContext } from '../../stores/siteContext'
 import { getRuntimeConfig } from '../../platform/runtime'
+import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
 
 const props = withDefaults(defineProps<{
   operation: V2MeshBatchOperation
@@ -12,17 +13,22 @@ const props = withDefaults(defineProps<{
   runtimeMode: boolean
   disabled?: boolean
 }>(), { disabled: false })
-
 const selectedIds = ref<string[]>([])
 const addressByDevice = ref<Record<string, string>>({})
 const details = ref<Record<string, IntegerCatalogDeviceDetail>>({})
 const items = ref<V2MeshBatchItemResult[]>([])
+const historyTarget = ref<V2MeshBatchItemResult>()
 const resolving = ref(false), busy = ref(false), error = ref(''), feedback = ref('')
 let generation = 0
 let request: AbortController | undefined
 
 const deviceOptions = computed(() => props.devices.filter(item => !item.retired && validIntegerId(String(item.device_id))))
 const selectedDetails = computed(() => selectedIds.value.map(id => details.value[id]).filter(Boolean))
+const historyScope = computed(() => {
+  const binding = getRuntimeConfig().integerPersistentReadOnly
+  const site = activeSiteContext.value
+  return binding && site && site.siteId === binding.siteId && site.revision === binding.launchId ? binding : undefined
+})
 const canStart = computed(() => props.runtimeMode && !props.disabled && !resolving.value && !busy.value
   && selectedIds.value.length > 0 && selectedIds.value.length <= 64
   && selectedIds.value.every(id => {
@@ -44,7 +50,12 @@ function clearSelectionState() {
   addressByDevice.value = Object.fromEntries(Object.entries(addressByDevice.value).filter(([id]) => kept.has(id)))
   details.value = Object.fromEntries(Object.entries(details.value).filter(([id]) => kept.has(id)))
   items.value = []
+  historyTarget.value = undefined
   feedback.value = ''
+}
+
+function openHistory(item: V2MeshBatchItemResult) {
+  if (item.status === 'observed' || item.status === 'raw_only') historyTarget.value = item
 }
 
 async function loadSelectedDetails(ids: readonly string[]) {
@@ -154,9 +165,18 @@ watch(() => props.devices, () => {
     <div v-if="items.length" class="mesh-batch-results" data-testid="native-mesh-batch-results">
       <div class="mesh-batch-result-title">逐目标结果（Raw / Facts / Tasks / History 保持目标隔离）</div>
       <div v-for="item in items" :key="`${item.device_id}/${item.address_id}`" class="mesh-batch-result">
-        <span>{{ deviceName(item.device_id) }} · {{ item.address }} · {{ item.role }}</span><el-tag :type="item.status === 'observed' ? 'success' : item.status === 'raw_only' ? 'warning' : 'danger'">{{ item.status }}</el-tag>
+        <span>{{ deviceName(item.device_id) }} · {{ item.address }} · {{ item.role }} · Task {{ item.task_id ?? '—' }} · Session {{ item.session_id ?? '—' }}</span>
+        <el-tag :type="item.status === 'observed' ? 'success' : item.status === 'raw_only' ? 'warning' : 'danger'">{{ item.status }}</el-tag>
+        <el-button v-if="item.status === 'observed' || item.status === 'raw_only'" link size="small" data-testid="native-mesh-batch-history" @click="openHistory(item)">读取该目标 History / Raw</el-button>
       </div>
     </div>
+    <section v-if="historyTarget && historyScope" class="mesh-batch-history" data-testid="native-mesh-batch-history-panel">
+      <V2CollectionHistoryPanel
+        :key="`${operation}-${historyTarget.device_id}-${historyTarget.address_id}`"
+        :site-id="historyScope.siteId" :launch-id="historyScope.launchId"
+        :operation="operation === 'mr-mesh-link' ? 'MR_MESH_LINK' : 'AC_MESH_LINK'"
+        :device-id="historyTarget.device_id" :address-id="historyTarget.address_id" :address-role="historyTarget.role" />
+    </section>
   </section>
 </template>
 

@@ -22,7 +22,9 @@ describe('MESH batch Electron admission waves', () => {
       if (entered.length === 2) release()
       await gate
       active -= 1
-      return { status: target.device_id === '11' ? 'observed' as const : 'raw_only' as const }
+      return target.device_id === '11'
+        ? { status: 'observed' as const, task_id: '51', session_id: '61' }
+        : { status: 'raw_only' as const, task_id: '52', session_id: '62' }
     })
 
     const result = await runMeshBatchInWaves(targets.slice(0, 2), runTarget)
@@ -34,6 +36,7 @@ describe('MESH batch Electron admission waves', () => {
       { device_id: '11', status: 'observed' },
       { device_id: '12', status: 'raw_only' },
     ] })
+    expect(result.items).toMatchObject([{ task_id: '51', session_id: '61' }, { task_id: '52', session_id: '62' }])
   })
 
   it('does not enter or retry a later wave after an unconfirmed target', async () => {

@@ -34,6 +34,10 @@ const ElButton = defineComponent({
 })
 const ElOption = defineComponent({ props: { label: String }, template: '<span>{{ label }}</span>' })
 const ElTag = defineComponent({ template: '<span><slot /></span>' })
+const HistoryStub = defineComponent({
+  props: { siteId: [String, Number], launchId: String, operation: String, deviceId: [String, Number], addressId: [String, Number], addressRole: String },
+  template: '<div data-testid="history-stub">{{ siteId }} {{ launchId }} {{ operation }} {{ deviceId }} {{ addressId }} {{ addressRole }}</div>',
+})
 
 afterEach(() => {
   clearSiteContext(); setSiteContextMode('legacy'); vi.resetAllMocks()
@@ -56,7 +60,7 @@ it('resolves selected AC targets in bounded waves and submits one batch with per
       operation: 'ac-mesh-link', kind: 'ac', runtimeMode: true,
       devices: [{ device_id: '1', name: 'AC-1', kind: 'ac', org_id: null, retired: false }, { device_id: '2', name: 'AC-2', kind: 'ac', org_id: null, retired: false }],
     },
-    global: { stubs: { ElSelect, ElButton, ElOption, ElAlert: true, ElTag } },
+    global: { stubs: { ElSelect, ElButton, ElOption, ElAlert: true, ElTag, V2CollectionHistoryPanel: HistoryStub } },
   })
   try {
     const selects = wrapper.findAllComponents(ElSelect)
@@ -72,5 +76,33 @@ it('resolves selected AC targets in bounded waves and submits one batch with per
     ] })
     expect(wrapper.text()).toContain('observed')
     expect(wrapper.text()).toContain('raw_only')
+    await wrapper.findAll('[data-testid="native-mesh-batch-history"]')[0]!.trigger('click')
+    expect(wrapper.get('[data-testid="history-stub"]').text()).toContain('AC_MESH_LINK 1 21 PRIMARY')
+  } finally { wrapper.unmount() }
+})
+
+it('opens the exact MR target in the formal History and Raw path with task identity', async () => {
+  setSiteContextMode('v2-product')
+  setActiveSiteContext({ site_id: '41', revision: 'a'.repeat(32), display_name: 'fixture' })
+  mocks.getDetail.mockResolvedValue({
+    site_id: '41', launch_id: 'a'.repeat(32),
+    device: { device_id: '31', name: 'MR-31', kind: 'mr', retired: false },
+    addresses: { items: [{ address_id: '41', role: 'PRIMARY', address: '192.0.2.41' }], has_more: false, next_cursor: null },
+  })
+  const target = { device_id: '31', address_id: '41', role: 'PRIMARY' as const, address: '192.0.2.41' }
+  mocks.start.mockResolvedValue({ status: 'partial', items: [{ ...target, status: 'raw_only' as const, task_id: '51', session_id: '52' }] })
+  const wrapper = shallowMount(NativeMeshBatchPanel, {
+    props: { operation: 'mr-mesh-link', kind: 'mr', runtimeMode: true,
+      devices: [{ device_id: '31', name: 'MR-31', kind: 'mr', org_id: null, retired: false }] },
+    global: { stubs: { ElSelect, ElButton, ElOption, ElAlert: true, ElTag, V2CollectionHistoryPanel: HistoryStub } },
+  })
+  try {
+    await wrapper.findAllComponents(ElSelect)[0]!.vm.$emit('update:modelValue', ['31'])
+    await flushPromises()
+    await wrapper.find('[data-testid="native-mesh-batch-start"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="native-mesh-batch-history"]').trigger('click')
+    expect(wrapper.text()).toContain('Task 51 · Session 52')
+    expect(wrapper.get('[data-testid="history-stub"]').text()).toContain('MR_MESH_LINK 31 41 PRIMARY')
   } finally { wrapper.unmount() }
 })
