@@ -969,6 +969,7 @@ def open_v2_persistent_catalog(
                 "device_backup_add_enabled": ordinary_static_write,
                 "device_primary_add_enabled": ordinary_static_write,
                 "organization_rename_enabled": ordinary_static_write,
+                "organization_move_enabled": ordinary_static_write,
                 "organization_create_enabled": ordinary_static_write,
                 "site_rename_enabled": ordinary_static_write,
                 "site_health_check_enabled": runtime_admission is not None,
@@ -2132,6 +2133,34 @@ def open_v2_persistent_catalog(
                 raise HTTPException(400, str(exc), headers=_NO_STORE) from exc
             return {**binding, "org_id": encode_id(saved)}
 
+        @app.put("/api/v2/integer/catalog/organizations/{org_id}/move")
+        def move_registered_organization(response: Response, site_id: str, org_id: str,
+                                         payload: object = Body(...)) -> dict:
+            from netconsole.repositories.v2_persistent_organization_move import move_organization, verify_organization_move
+            writer = write_scope(site_id, response, metadata=True)
+            if writer is not runtime_metadata:
+                raise HTTPException(403, "ordinary organization writer unavailable", headers=_NO_STORE)
+            if type(payload) is not dict or set(payload) != {"expected", "target_id", "expected_target"}:
+                raise HTTPException(422, "exact organization move scope required", headers=_NO_STORE)
+            def expectation(value):
+                if type(value) is not dict or set(value) != {"name", "kind", "parent_id"}:
+                    raise ValueError("exact organization metadata required")
+                if type(value["name"]) is not str or type(value["kind"]) is not str:
+                    raise ValueError("invalid organization metadata")
+                return (value["name"], value["kind"], None if value["parent_id"] is None else decode_id(value["parent_id"]))
+            try:
+                identity = require_id(_optional_id(org_id))
+                target = decode_id(payload["target_id"])
+                expected, expected_target = expectation(payload["expected"]), expectation(payload["expected_target"])
+                def operation(site):
+                    moved = move_organization(site, identity, expected, target, expected_target)
+                    verify_organization_move(site, moved, target)
+                    return moved
+                saved = mutate(writer, operation)
+            except (ValueError, TypeError) as exc:
+                raise HTTPException(400, str(exc), headers=_NO_STORE) from exc
+            return {**binding, "org_id": encode_id(saved), "parent_id": encode_id(target)}
+
         @app.delete("/api/v2/integer/catalog/organizations/{org_id}/retire")
         def retire_unused_organization(response: Response, site_id: str, org_id: str,
                                        payload: object = Body(...)) -> dict:
@@ -2161,6 +2190,7 @@ def open_v2_persistent_catalog(
                 "/api/v2/integer/catalog/organizations",
                 "/api/v2/integer/catalog/organizations/{org_id}",
                 "/api/v2/integer/catalog/organizations/{org_id}/rename",
+                "/api/v2/integer/catalog/organizations/{org_id}/move",
                 "/api/v2/integer/catalog/organizations/{org_id}/retire",
             }
             app.router.routes = [
@@ -2175,6 +2205,7 @@ def open_v2_persistent_catalog(
                     "/api/v2/integer/catalog/devices/{device_id}/archive-metadata",
                     "/api/v2/integer/catalog/organizations/{org_id}/rename",
                     "/api/v2/integer/catalog/site-profile/rename",
+                "/api/v2/integer/catalog/organizations/{org_id}/move",
                 }
                     and "PUT" in route.methods)
             ]
