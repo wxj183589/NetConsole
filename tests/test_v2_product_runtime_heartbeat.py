@@ -326,3 +326,100 @@ def test_heartbeat_machine_return_reconciles_native_capture_and_host_ids(monkeyp
     with pytest.raises(ValueError,match="Facts differ"):
         transfer.export_machine_return(tmp_path/"bad-heartbeat.zip",site_id=enrollment.site_id,source_id=target.source_id,
            generation_id=target.generation_id,base_revision=1,revision=2,resources=[],facts=bad,raw=raw)
+
+
+def test_private_runtime_heartbeat_transfer_selected_peer_roundtrip(monkeypatch,tmp_path,enrolled):
+    from io import StringIO
+    from netconsole.backend import v2_persistent_catalog_child as child
+    from netconsole.storage import v2_persistent_bootstrap as storage
+    from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+    from netconsole.repositories.v2_persistent_history_index import read_history_index
+    from netconsole.core.v2_history_index_scope import HistoryIndexSelection,history_utc_millis
+    from netconsole.application.rail_transit.v2_persistent_history_index import read_enrolled_heartbeat_fact
+
+    sender,leaf,control,pin,_=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    monkeypatch.setattr(storage,"pin_persistent_windows_root",pin)
+    source_site=sender.enrollment.site_id
+    sender.register_local_source(11,22)
+    entered=Event()
+    def fping(**kwargs):
+        kwargs["process_observer"](_Child())
+        kwargs["persist_timed_output"](b'{"resp":{"host":"127.0.0.1","seq":1,"rtt":9.5}}',_STAMP,kwargs["timeout_ms"])
+        entered.set()
+        assert kwargs["stop_event"].wait(3)
+        return iter(())
+    monkeypatch.setattr(adapter,"run_fping_v5_json",fping)
+    token="a"*32
+    headers={"x-netconsole-session":token}
+    params={"site_id":str(source_site),"launch_id":sender.launch_id}
+    chosen={"device_id":"11","address_id":"22"}
+    directory=tmp_path/"approved-exchange"
+    directory.mkdir()
+    with pin(sender.enrollment.root) as pin_root:
+        destination=SimpleNamespace(canonical_root=directory,api=pin_root.api,acl=pin_root.acl,
+                                    volume_id=pin_root.volume_id,file_id="e"*32)
+    def action(owner,kind,name,**extra):
+        msg={"command":kind,"request_id":"2"*32,"site_id":owner.enrollment.site_id,
+             "launch_id":owner.launch_id,"filename":name,**extra}
+        out=StringIO()
+        assert child._runtime_heartbeat_transfer_command(msg,runtime=owner,destination=destination,
+                site_id=owner.enrollment.site_id,launch_id=owner.launch_id,running=lambda:True,output=out)
+        return json.loads(out.getvalue())["status"]
+    with catalog.open_v2_persistent_catalog(sender.enrollment,session_token=token,launch_id=sender.launch_id,
+                     runtime_admission=sender,live_static_enrollment=sender.live_static_enrollment) as app,TestClient(app) as client:
+        assert client.post("/api/v2/integer/heartbeat/start",params=params,headers=headers,json=chosen).status_code==202
+        assert entered.wait(3)
+        assert action(sender,"export-heartbeat-transfer","during.zip")=="failed"
+        assert client.post("/api/v2/integer/heartbeat/stop",params=params,headers=headers).status_code==200
+        assert action(sender,"export-heartbeat-transfer","bad.zip",source_id=1)=="failed"
+        write_state=child._write_machine_export_state
+        def fail_state(*_args,**_kwargs):
+            raise OSError("simulated loss after package publish")
+        monkeypatch.setattr(child,"_write_machine_export_state",fail_state)
+        assert action(sender,"export-heartbeat-transfer","first.zip")=="failed"
+        assert (directory/"first.zip").exists() and (directory/"machine-transfer-export-pending.json").exists()
+        monkeypatch.setattr(child,"_write_machine_export_state",write_state)
+        assert action(sender,"export-heartbeat-transfer","recovery.zip")=="recovered"
+        assert not (directory/"recovery.zip").exists()
+        assert action(sender,"export-heartbeat-transfer","repeat.zip")=="unchanged"
+        assert action(sender,"import-heartbeat-transfer","first.zip")=="failed"
+        entered.clear()
+        assert client.post("/api/v2/integer/heartbeat/start",params=params,headers=headers,json=chosen).status_code==202
+        assert entered.wait(3)
+        assert client.post("/api/v2/integer/heartbeat/stop",params=params,headers=headers).status_code==200
+        assert action(sender,"export-heartbeat-transfer","second.zip")=="saved"
+    assert not (directory/"during.zip").exists() and not (directory/"repeat.zip").exists()
+    # Independently enrolled host includes the source peer plus a different
+    # local collector source. Existing Static bindings prevent duplicate IDs.
+    host_tmp=tmp_path/"host"
+    host_tmp.mkdir()
+    from test_v2_persistent_collector_lease import enrolled as enrolled_fixture
+    host_enrolled=enrolled_fixture.__wrapped__(monkeypatch,host_tmp)
+    host,host_leaf,host_control,host_pin,_=runtime_site_fixture(monkeypatch,host_tmp,host_enrolled)
+    monkeypatch.setattr(storage,"pin_persistent_windows_root",host_pin)
+    host_site=PersistentIntegerSite(host.enrollment.root,host.enrollment.site_id)
+    peer=host_site.register_source("sender")
+    generation=host_site.enroll_source_generation(peer)
+    host_site.bind_source_device(SourceDeviceKey(peer,generation,11),11)
+    host_site.bind_source_device(SourceDeviceKey(peer,generation,33),33)
+    host.register_local_source(11,21)
+    local=host.resolve_target(11,21)
+    assert local.source_id!=peer
+    assert action(host,"import-heartbeat-transfer","second.zip")=="failed"  # missing base
+    assert action(host,"import-heartbeat-transfer","first.zip")=="imported"
+    assert action(host,"import-heartbeat-transfer","first.zip")=="imported"
+    assert action(host,"import-heartbeat-transfer","second.zip")=="imported"
+    replay=runtime.ProductRuntimeAdmission(host._selection,host._receipt,"b"*32)
+    actual=history_utc_millis(_STAMP)
+    selection=HistoryIndexSelection("HEARTBEAT",11,22,"BACKUP",actual[:10]+"T00:00:00.000Z",actual[:10]+"T23:59:59.999Z")
+    with replay.hold_site() as (site,root,held):
+        rows,more=read_history_index(site,selection)
+        assert len(rows)==2 and not more
+        for row in rows:
+            fact,origin=read_enrolled_heartbeat_fact(site,root,held,run_id=row.collection_id,sequence=row.sequence,
+                     source_id=row.source_id,generation_id=row.generation_id,device_id=11,address_id=22,role="BACKUP",
+                     received_utc=row.received_utc,include_origin=True)
+            assert origin=="MACHINE_RETURN" and fact[12]==9.5 and fact[3]==peer
+    assert host_site.enroll_source_generation(peer)>generation
+    assert action(host,"import-heartbeat-transfer","first.zip")=="failed"

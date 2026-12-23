@@ -384,6 +384,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   let machineReturnCollectionResults = false
   let machineReturnLldpResults = false
   let machineReturnOpticalResults = false
+  let machineRuntimeHeartbeatReturn = false
   let fitApCredentialScope
   let switchCredentialScope
   let switchPortInventoryCredentialScope
@@ -506,6 +507,12 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
     && machineTransferGenerationId && exportDirectory && typeof filename === 'string' && filename.length <= 101
     ? runAction('export-machine-transfer', 'machine-transfer-export', { filename, include_optical_results: true }, 30000)
     : Promise.resolve('failed')
+  const exportMachineHeartbeatReturn = filename => machineRuntimeHeartbeatReturn && exportDirectory
+    && typeof filename === 'string' && filename.length <= 101
+    ? runAction('export-heartbeat-transfer', 'machine-transfer-export', { filename }, 30000) : Promise.resolve('failed')
+  const importMachineHeartbeatReturn = filename => machineRuntimeHeartbeatReturn && exportDirectory
+    && typeof filename === 'string' && filename.length <= 101
+    ? runAction('import-heartbeat-transfer', 'machine-transfer-import', { filename }, 60000) : Promise.resolve('failed')
   const importMachineTransfer = filename => machineTransferSourceId && machineTransferGenerationId
     && exportDirectory && typeof filename === 'string' && filename.length <= 101
     ? runAction('import-machine-transfer', 'machine-transfer-import', { filename }, 60000) : Promise.resolve('failed')
@@ -672,7 +679,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
                  || msg.ac_fit_ap_resources_credential_scope !== undefined
                  || msg.machine_transfer_source_id !== undefined
                  || msg.machine_transfer_generation_id !== undefined
-                 || msg.machine_return_collection_results !== undefined || msg.machine_return_lldp_results !== undefined || msg.machine_return_optical_results !== undefined || msg.selected_static_export !== undefined || msg.selected_static_import !== undefined) throw new Error('Invalid isolated copy reader surface')
+                 || msg.machine_return_collection_results !== undefined || msg.machine_return_lldp_results !== undefined || msg.machine_return_optical_results !== undefined || msg.machine_runtime_heartbeat_return !== undefined || msg.selected_static_export !== undefined || msg.selected_static_import !== undefined) throw new Error('Invalid isolated copy reader surface')
           } else if (msg.stopped_copy_readonly !== undefined) {
             throw new Error('Unexpected stopped-copy selection')
           }
@@ -794,6 +801,12 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               }
               machineReturnLldpResults = true
             }
+            if (msg.machine_runtime_heartbeat_return !== undefined) {
+              if (msg.machine_runtime_heartbeat_return !== true || !exportDirectory || surface !== 'product') {
+                throw new Error('Invalid enrolled runtime Heartbeat return scope')
+              }
+              machineRuntimeHeartbeatReturn = true
+            }
             if (msg.machine_return_optical_results !== undefined) {
               if (msg.machine_return_optical_results !== true || !machineTransferSourceId
                   || !machineTransferGenerationId || !exportDirectory || surface !== 'product') {
@@ -889,6 +902,9 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               ...(machineReturnCollectionResults ? { exportMachineReturn } : {}),
               ...(machineReturnLldpResults ? { exportMachineLldpReturn } : {}),
               ...(machineReturnOpticalResults ? { exportMachineOpticalReturn } : {}),
+            } : {}),
+            ...(machineRuntimeHeartbeatReturn && exportDirectory ? {
+              machineTransferDirectory: exportDirectory, exportMachineHeartbeatReturn, importMachineHeartbeatReturn,
             } : {}),
             ...(tracksideApExport ? { exportTracksideApWorkbook } : {}),
             ...(stoppedSiteCopyTarget ? { stoppedSiteCopyTarget, copyStoppedSite } : {}),

@@ -79,3 +79,23 @@ test('optical return uses independent action, not prior LLDP grant', async () =>
   assert.equal(await runMachineReturnExport({ owned, isCurrent: () => true, choose, confirm, optical: true }), 'saved')
   assert.deepEqual(calls, ['D:\\exchange\\NetConsole-V2-Optical-Return-501.zip', 'optical.zip'])
 })
+
+test('runtime Heartbeat transfer uses explicit scope-specific actions and refuses stale dialogs', async () => {
+  const calls = []
+  const hb = { ...owned, exportMachineHeartbeatReturn: async name => { calls.push(name); return 'saved' },
+    importMachineHeartbeatReturn: async name => { calls.push(name); return 'imported' } }
+  const choose = async suggested => {
+    assert.match(suggested, /Heartbeat-Return-501\.zip$/)
+    return { canceled: false, filePath: 'D:\\exchange\\heartbeat.zip' }
+  }
+  const confirm = async () => true
+  assert.equal(await runMachineReturnExport({ owned, isCurrent: () => true, choose, confirm, heartbeat: true }), 'unavailable')
+  assert.equal(await runMachineReturnExport({ owned:hb, isCurrent: () => true, choose, confirm, heartbeat: true, optical:true }), 'unavailable')
+  assert.equal(await runMachineReturnExport({ owned:hb, isCurrent: () => true, choose, confirm, heartbeat: true }), 'saved')
+  const chooseImport = async () => ({ canceled:false,filePaths:['D:\\exchange\\heartbeat.zip'] })
+  assert.equal(await runMachineTransferImport({ owned:hb,isCurrent:()=>true,choose:chooseImport,confirm:async()=>false,heartbeat:true }), 'cancelled')
+  let current=true
+  assert.equal(await runMachineTransferImport({ owned:hb,isCurrent:()=>current,choose:chooseImport,confirm:async()=>{current=false;return true},heartbeat:true }), 'unavailable')
+  assert.equal(await runMachineTransferImport({ owned:hb,isCurrent:()=>true,choose:chooseImport,confirm,heartbeat:true }), 'imported')
+  assert.deepEqual(calls,['heartbeat.zip','heartbeat.zip'])
+})

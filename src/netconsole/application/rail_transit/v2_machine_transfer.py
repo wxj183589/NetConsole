@@ -1215,10 +1215,13 @@ def _check_completed_return(site, host, package_id, fact, payload, record, *, so
 
 def import_machine_return(
     site, package_path: Path, *, source_id: int, generation_id: int, allowed_operations: frozenset[str] = _BASE_RETURN_OPERATIONS,
+    expected_package_id=None,
 ) -> MachineImportReport:
     """Apply one slave return to a host with local integer IDs and idempotency."""
     source_id, generation_id = _positive(source_id, "source_id"), _positive(generation_id, "generation_id")
     package_id, manifest, resources, facts, raw = _read_package(package_path)
+    if expected_package_id is not None and package_id != expected_package_id:
+        raise PermissionError("selected machine transfer package changed after preflight")
     if (
         type(allowed_operations) is not frozenset or not allowed_operations <= _OPERATIONS
         or any(fact["operation"] not in allowed_operations for fact in facts)
