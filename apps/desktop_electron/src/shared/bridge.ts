@@ -95,6 +95,7 @@ export interface V2MeshBatchItemResult extends V2MeshBatchTarget {
   readonly status: V2NativeCollectionResult['status']
   readonly task_id?: V2NativeCollectionResult['task_id']
   readonly session_id?: V2NativeCollectionResult['session_id']
+  readonly fact_count?: V2NativeCollectionResult['fact_count']
   readonly raw_receipt_sha256?: V2NativeCollectionResult['raw_receipt_sha256']
 }
 export type V2MeshBatchResult = {

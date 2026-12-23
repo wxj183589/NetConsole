@@ -18,7 +18,7 @@ afterEach(() => { mocks.start.mockReset(); mocks.adapter = {} })
 
 it('submits AC/MR targets through one formal desktop bridge call', async () => {
   mocks.start.mockResolvedValue({ status: 'partial', items: request.targets.map((target, index) => ({
-    ...target, status: 'observed' as const, task_id: String(index + 51), session_id: String(index + 61), raw_receipt_sha256: `${index + 1}`.repeat(64),
+    ...target, status: 'observed' as const, task_id: String(index + 51), session_id: String(index + 61), fact_count: index + 1, raw_receipt_sha256: `${index + 1}`.repeat(64),
   })) })
 
   const result = await startMeshBatch(request)
@@ -27,10 +27,19 @@ it('submits AC/MR targets through one formal desktop bridge call', async () => {
   expect(result.items).toHaveLength(2)
   expect(result.items.map(item => item.device_id)).toEqual(['9', '10'])
   expect(result.items.map(item => item.raw_receipt_sha256)).toEqual(['1'.repeat(64), '2'.repeat(64)])
+  expect(result.items.map(item => item.fact_count)).toEqual([1, 2])
 })
 
 it('rejects an invalid MESH Raw receipt identity', async () => {
   mocks.start.mockResolvedValue({ status: 'partial', items: [{ ...request.targets[0], status: 'raw_only', raw_receipt_sha256: 'not-a-sha256' }] })
+
+  await expect(startMeshBatch(request)).rejects.toThrow('MESH 批量采集返回无效结果')
+})
+
+it('rejects an observed MESH result without Facts evidence', async () => {
+  mocks.start.mockResolvedValue({ status: 'completed', items: [{
+    ...request.targets[0], status: 'observed', task_id: '51', session_id: '61', raw_receipt_sha256: 'a'.repeat(64),
+  }] })
 
   await expect(startMeshBatch(request)).rejects.toThrow('MESH 批量采集返回无效结果')
 })

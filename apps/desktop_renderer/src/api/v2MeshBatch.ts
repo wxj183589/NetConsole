@@ -11,7 +11,15 @@ function assertMeshBatchResult(value: V2MeshBatchResult): V2MeshBatchResult {
       || !['observed', 'raw_only', 'failed', 'unconfirmed'].includes(item.status)
       || (item.task_id !== undefined && !(typeof item.task_id === 'string' || Number.isSafeInteger(item.task_id)))
       || (item.session_id !== undefined && !(typeof item.session_id === 'string' || Number.isSafeInteger(item.session_id)))
-      || (item.raw_receipt_sha256 !== undefined && (typeof item.raw_receipt_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(item.raw_receipt_sha256))))) {
+      || (item.fact_count !== undefined && item.fact_count !== null
+        && (!Number.isSafeInteger(item.fact_count) || item.fact_count < 0))
+      || (item.raw_receipt_sha256 !== undefined && (typeof item.raw_receipt_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(item.raw_receipt_sha256)))
+      || (item.status === 'observed' && (item.task_id === undefined || item.session_id === undefined
+        || !Number.isSafeInteger(item.fact_count) || item.fact_count < 0
+        || typeof item.raw_receipt_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(item.raw_receipt_sha256)))
+      || (item.status === 'raw_only' && (item.task_id === undefined || item.session_id === undefined
+        || item.fact_count !== null
+        || typeof item.raw_receipt_sha256 !== 'string' || !/^[a-f0-9]{64}$/.test(item.raw_receipt_sha256))))) {
     throw new Error('MESH 批量采集返回无效结果')
   }
   return value

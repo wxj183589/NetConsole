@@ -54,8 +54,8 @@ it('resolves selected AC targets in bounded waves and submits one batch with per
     addresses: { items: [{ address_id: `${Number(id) + 20}`, role: 'PRIMARY', address: `192.0.2.${id}` }], has_more: false, next_cursor: null },
   }))
   mocks.start.mockResolvedValue({ status: 'partial', items: [
-    { device_id: '1', address_id: '21', role: 'PRIMARY', address: '192.0.2.1', status: 'observed', raw_receipt_sha256: 'a'.repeat(64) },
-    { device_id: '2', address_id: '22', role: 'PRIMARY', address: '192.0.2.2', status: 'raw_only', raw_receipt_sha256: 'b'.repeat(64) },
+    { device_id: '1', address_id: '21', role: 'PRIMARY', address: '192.0.2.1', status: 'observed', fact_count: 2, raw_receipt_sha256: 'a'.repeat(64) },
+    { device_id: '2', address_id: '22', role: 'PRIMARY', address: '192.0.2.2', status: 'raw_only', fact_count: null, raw_receipt_sha256: 'b'.repeat(64) },
   ] })
   const wrapper = shallowMount(NativeMeshBatchPanel, {
     props: {
@@ -80,6 +80,7 @@ it('resolves selected AC targets in bounded waves and submits one batch with per
     expect(wrapper.text()).not.toContain('每波最多 2 个')
     expect(wrapper.text()).toContain('observed')
     expect(wrapper.text()).toContain('raw_only')
+    expect(wrapper.text()).toContain('Facts 2')
     expect(wrapper.text()).toContain(`Raw ${'a'.repeat(64)}`)
     await wrapper.findAll('[data-testid="native-mesh-batch-history"]')[0]!.trigger('click')
     expect(wrapper.get('[data-testid="history-stub"]').text()).toContain('AC_MESH_LINK 1 21 PRIMARY')
@@ -95,7 +96,7 @@ it('opens the exact MR target in the formal History and Raw path with task ident
     addresses: { items: [{ address_id: '41', role: 'PRIMARY', address: '192.0.2.41' }], has_more: false, next_cursor: null },
   })
   const target = { device_id: '31', address_id: '41', role: 'PRIMARY' as const, address: '192.0.2.41' }
-  mocks.start.mockResolvedValue({ status: 'partial', items: [{ ...target, status: 'raw_only' as const, task_id: '51', session_id: '52', raw_receipt_sha256: 'c'.repeat(64) }] })
+  mocks.start.mockResolvedValue({ status: 'partial', items: [{ ...target, status: 'raw_only' as const, task_id: '51', session_id: '52', fact_count: null, raw_receipt_sha256: 'c'.repeat(64) }] })
   const wrapper = shallowMount(NativeMeshBatchPanel, {
     props: { operation: 'mr-mesh-link', kind: 'mr', runtimeMode: true,
       devices: [{ device_id: '31', name: 'MR-31', kind: 'mr', org_id: null, retired: false }] },
@@ -126,7 +127,7 @@ it.each([
   })
   mocks.start.mockResolvedValue({ status: 'unconfirmed', items: [{
     device_id: deviceId, address_id: addressId, role: 'PRIMARY', address, status: 'unconfirmed',
-    task_id: '71', session_id: '81', raw_receipt_sha256: 'd'.repeat(64),
+    task_id: '71', session_id: '81', fact_count: null, raw_receipt_sha256: 'd'.repeat(64),
   }] })
   mocks.recover.mockResolvedValue({ status: 'drained' })
   const wrapper = shallowMount(NativeMeshBatchPanel, {

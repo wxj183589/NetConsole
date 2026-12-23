@@ -23,8 +23,8 @@ describe('MESH batch Electron admission waves', () => {
       await gate
       active -= 1
       return target.device_id === '11'
-        ? { status: 'observed' as const, task_id: '51', session_id: '61', raw_receipt_sha256: 'a'.repeat(64) }
-        : { status: 'raw_only' as const, task_id: '52', session_id: '62', raw_receipt_sha256: 'b'.repeat(64) }
+        ? { status: 'observed' as const, task_id: '51', session_id: '61', count: 3, raw_receipt_sha256: 'a'.repeat(64) }
+        : { status: 'raw_only' as const, task_id: '52', session_id: '62', count: null, raw_receipt_sha256: 'b'.repeat(64) }
     })
 
     const result = await runMeshBatchInWaves(targets.slice(0, 2), runTarget)
@@ -37,8 +37,8 @@ describe('MESH batch Electron admission waves', () => {
       { device_id: '12', status: 'raw_only' },
     ] })
     expect(result.items).toMatchObject([
-      { task_id: '51', session_id: '61', raw_receipt_sha256: 'a'.repeat(64) },
-      { task_id: '52', session_id: '62', raw_receipt_sha256: 'b'.repeat(64) },
+      { task_id: '51', session_id: '61', fact_count: 3, raw_receipt_sha256: 'a'.repeat(64) },
+      { task_id: '52', session_id: '62', fact_count: null, raw_receipt_sha256: 'b'.repeat(64) },
     ])
   })
 
