@@ -80,6 +80,7 @@ vi.mock('../../stores/tasks', () => ({ useTaskStore: () => mocks.taskStore }))
 
 import AcManagementView from './AcManagementView.vue'
 import WirelessWorkbenchView from './WirelessWorkbenchView.vue'
+import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
 import { clearSiteContext, setActiveSiteContext, setSiteContextMode, markSiteContextSwitching } from '../../stores/siteContext'
 import { resetRendererFeaturesForTest, setRendererFeaturesForTest } from '../../features'
 
@@ -1019,8 +1020,8 @@ it('submits multiple AC resource targets once and stops the owned batch through 
     ports: { items: [], has_more: false, next_cursor: null }, fit_aps: { items: [], has_more: false, next_cursor: null } })
   const idle = { ...wired, batch_id: null, status: 'idle', items: [] }
   const running = { ...wired, batch_id: 'b'.repeat(32), status: 'running', items: [
-    { ac_id: ac1.device_id, address_id: '11', role: 'PRIMARY', address: ac1.primary_address, name: ac1.name, state: 'running', reason: null, task_id: null, session_id: null, fact_count: null, raw_receipt_sha256: null },
-    { ac_id: ac2.device_id, address_id: '12', role: 'PRIMARY', address: ac2.primary_address, name: ac2.name, state: 'queued', reason: null, task_id: null, session_id: null, fact_count: null, raw_receipt_sha256: null },
+    { ac_id: ac1.device_id, address_id: '11', role: 'PRIMARY', address: ac1.primary_address, name: ac1.name, state: 'observed', reason: null, task_id: '51', session_id: '61', fact_count: 4, raw_receipt_sha256: 'c'.repeat(64) },
+    { ac_id: ac2.device_id, address_id: '12', role: 'PRIMARY', address: ac2.primary_address, name: ac2.name, state: 'raw_only', reason: null, task_id: '52', session_id: '62', fact_count: null, raw_receipt_sha256: 'd'.repeat(64) },
   ] }
   const cancelled = { ...running, status: 'cancelled', items: running.items.map(item => ({ ...item, state: 'cancelled' })) }
   mocks.nativeBinding = scope
@@ -1051,6 +1052,16 @@ it('submits multiple AC resource targets once and stops the owned batch through 
     ])
     expect(mocks.requestNativeCollection).toHaveBeenCalledTimes(nativeRequestCallsBeforeBatch)
     expect(wrapper.get('[data-testid="native-ac-resource-batch-results"]').text()).toContain('AC-1')
+    expect(wrapper.get('[data-testid="native-ac-resource-batch-results"]').text()).toContain('51')
+    expect(wrapper.get('[data-testid="native-ac-resource-batch-results"]').text()).toContain('61')
+    await wrapper.findAll('[data-testid="native-ac-resource-batch-history"]')[0]!.trigger('click')
+    const batchHistory = wrapper.findAllComponents(V2CollectionHistoryPanel).find(panel =>
+      panel.props('operation') === 'AC_FIT_AP_RESOURCES' && String(panel.props('deviceId')) === ac1.device_id,
+    )
+    expect(batchHistory?.props()).toMatchObject({
+      siteId: scope.siteId, launchId: scope.launchId, operation: 'AC_FIT_AP_RESOURCES',
+      deviceId: ac1.device_id, addressId: '11', addressRole: 'PRIMARY',
+    })
     await wrapper.get('[data-testid="native-ac-resource-batch-stop"]').trigger('click')
     await flushPromises()
     expect(mocks.stopAcResourceBatch).toHaveBeenCalledExactlyOnceWith(scope, 'b'.repeat(32), expect.any(AbortSignal))
