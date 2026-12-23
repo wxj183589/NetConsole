@@ -50,7 +50,7 @@ defineExpose({stop,restart:()=>load(),loading})
   <h4>{{peer?'其他电脑回传':'本机'}} {{ac?'AC':'MR'}} Mesh-Link 命令观察</h4>
   <p>{{peer ? '其他电脑来源已核对原始回执及本机持久映射；需停止采集后读取。' : '本机当前已登记来源的已提交观测。'}}原始命令回显、回执与持久化事实已核证；仅显示命令真实报告的链路状态，不是连接/断开时间或日志事件因果。其他来源、原始未解析和缺失数据未枚举。</p>
   <p v-if="loading">正在读取 {{ac?'AC':'MR'}}</p><p v-if="error" role="alert">{{ac?'AC':'MR'}} 本页读取或原始证据核验失败。</p><p v-if="cancelled">已停止 {{ac?'AC':'MR'}} 查询。</p>
-  <p v-if="loaded&&!commands.length">没有匹配的已提交 {{ac?'AC':'MR'}} 观测。</p>
+  <p v-if="loaded&&!commands.length&&!loading&&!error&&!cancelled">没有匹配的已提交 {{ac?'AC':'MR'}} 观测。</p>
   <el-button v-if="loading" @click="stop">停止 {{ac?'AC':'MR'}} 查询</el-button>
   <el-button @click="load()">重新读取 {{ac?'AC':'MR'}}</el-button>
   <el-button :disabled="exporting" :loading="exporting" @click="exportObservations">导出所选范围全部{{peer?'回传':'本机'}}观测及原始回显</el-button>
