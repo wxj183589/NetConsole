@@ -94,7 +94,12 @@ it('selects a registered device backup address, runs ordinary native collection 
       {device_id:device.device_id,address_id:'12',role:'BACKUP',address:'192.0.2.2'},
       {device_id:device.device_id,address_id:'11',role:'PRIMARY',address:'192.0.2.1'},
     ])
-    expect(wrapper.get('[data-testid="config-batch"]').text()).toContain('运行与保存配置已保存')
+    const batchText=wrapper.get('[data-testid="config-batch"]').text()
+    expect(batchText).toContain('运行与保存配置已保存')
+    expect(batchText).toContain('Task 17')
+    expect(batchText).toContain('Session 18')
+    expect(batchText).toContain('Facts 2')
+    expect(batchText).toContain(`Raw receipt ${'c'.repeat(64)}`)
 
 
   }finally{wrapper.unmount()}

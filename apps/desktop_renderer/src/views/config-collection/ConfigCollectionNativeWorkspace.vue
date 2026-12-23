@@ -288,7 +288,7 @@ onBeforeUnmount(()=>{disposed=true;resetGroup();generation++;listRequest?.abort(
       <el-button type="warning" :disabled="!group?.batch_id||!['preflight','running'].includes(group.status)" @click="refreshGroup(group?.batch_id??undefined,true)">停止批次</el-button></div></div>
     <div v-for="(item,index) in groupTargets" :key="item.device_id+':'+item.address_id">{{item.name}} · {{item.role==='PRIMARY'?'主':'备'}} {{item.address}} <el-button link :disabled="groupBusy" @click="groupTargets.splice(index,1)">移除</el-button></div>
     <el-alert v-if="group?.status==='drain_unconfirmed'" title="原采集资源尚未确认关闭，不能继续提交，请在任务中心核验。" type="warning" :closable="false"/>
-    <div v-for="item in group?.items??[]" :key="item.device_id+':'+item.address_id">{{item.role==='PRIMARY'?'主':'备'}} {{item.address}} · {{batchStateLabel[item.state]}}</div>
+    <div v-for="item in group?.items??[]" :key="item.device_id+':'+item.address_id">{{item.role==='PRIMARY'?'主':'备'}} {{item.address}} · {{batchStateLabel[item.state]}} · Task {{item.task_id||'—'}} · Session {{item.session_id||'—'}} · Facts {{item.fact_count??'—'}} · Raw receipt {{item.raw_receipt_sha256||'—'}}</div>
   </div>
   <div v-if="content||crossModel" class="content-card result-card">
     <div class="card-heading"><div><h2>配置结果</h2><p>已核验的原始配置快照</p></div><div class="heading-actions">
