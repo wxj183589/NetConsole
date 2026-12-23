@@ -365,6 +365,40 @@ def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_pat
                    and r["completed_at_ns"] is None for r in qp),qp
         filtered=client.get(path,params=query|{"operation":"QUICK_PING","state":"COMPLETED"},headers=headers).json()
         assert set(r["task_id"] for r in filtered["items"])==set(r["task_id"] for r in qp)
+        # The actual QP probe clock is from the native test records, unlike
+        # admission/completion clocks written by the Tasks owner.
+        from datetime import datetime, timezone, timedelta
+        stamp=datetime.fromisoformat(_RAW_TIME)
+        start=stamp.astimezone(timezone.utc).isoformat(timespec="milliseconds")
+        end=(stamp+timedelta(milliseconds=1)).astimezone(timezone.utc).isoformat(timespec="milliseconds")
+        selection=query|{"operation":"QUICK_PING","time_kind":"QUICK_PING_PROBE","from_at":start,"before_at":end}
+        result=client.get(path,params=selection,headers=headers)
+        assert result.status_code==200,result.text
+        assert len(result.json()["items"])==2 and result.json()["unknown_time_count"]==0
+        excluded=client.get(path,params=selection|{"time_kind":"ADMITTED"},headers=headers).json()
+        assert excluded["items"]==[] and excluded["unknown_time_count"]==2
+        previous=(stamp-timedelta(milliseconds=1)).astimezone(timezone.utc).isoformat(timespec="milliseconds")
+        assert client.get(path,params=selection|{"from_at":previous,"before_at":start},headers=headers).json()["items"]==[]
+        assert client.get(path,params=selection|{"from_at":start,"before_at":start},headers=headers).status_code==409
+        assert client.get(path,params=selection|{"from_at":"2026-12-21T00:01:00"},headers=headers).status_code==409
+        # Session-key pagination advances even when the bounded page contains
+        # no matching operation or selected timestamp.
+        first=client.get(path,params=selection|{"limit":1},headers=headers).json()
+        assert first["next_cursor"] is not None
+        collected=list(first["items"]);cursor=first["next_cursor"]
+        while cursor is not None:
+            page=client.get(path,params=selection|{"limit":1,"before_session_id":cursor},headers=headers).json()
+            collected.extend(page["items"])
+            cursor=page["next_cursor"]
+        assert {r["session_id"] for r in collected}=={r["session_id"] for r in qp}
+        # One known task admission timestamp belongs to a different clock.
+        known=next(r for r in hb if r["admitted_at_ns"] is not None)
+        instant=datetime(1970,1,1,tzinfo=timezone.utc)+timedelta(milliseconds=int(known["admitted_at_ns"])//1_000_000)
+        lower=instant.isoformat(timespec="milliseconds")
+        upper=(instant+timedelta(milliseconds=1)).isoformat(timespec="milliseconds")
+        admitted=client.get(path,params=query|{"operation":"HEARTBEAT","time_kind":"ADMITTED","from_at":lower,"before_at":upper},
+                            headers=headers).json()
+        assert known["session_id"] in {r["session_id"] for r in admitted["items"]}
         # Fault injection only in this fixture: one committed session loses a
         # probe fact. The page must not report a guessed count/time and must
         # preserve the independent valid session.
@@ -382,6 +416,8 @@ def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_pat
             assert missing["quick_ping_fact_evidence"]=="UNAVAILABLE" and missing["fact_count"] is None
             assert missing["first_probe_received_at"] is None and missing["last_probe_received_at"] is None
             assert by_session[qp[1]["session_id"]]["fact_count"]==3
+            timed=client.get(path,params=selection,headers=headers).json()
+            assert timed["unknown_time_count"]==1 and [r["session_id"] for r in timed["items"]]==[qp[1]["session_id"]]
         finally:
             with sqlite3.connect(leaf/"history.sqlite3") as db:
                 db.execute("INSERT INTO quick_ping_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",damaged)

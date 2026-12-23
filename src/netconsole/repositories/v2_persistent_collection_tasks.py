@@ -767,9 +767,25 @@ def read_collection_raw(site: _ReadOnlySite, task_id: int) -> tuple[CollectionHi
     return item, payload
 
 
-def read_persisted_task_page(site, *, operation=None, state=None, before_session_id=None, limit=50):
+def read_persisted_task_page(site, *, operation=None, state=None, before_session_id=None, limit=50,
+                             time_kind=None, from_at=None, before_at=None):
     """Read a bounded page from the existing Tasks owner, not live run state."""
     from netconsole.repositories.v2_integer_foundation import _verify_formal_quick_ping_schema
+    from netconsole.core.v2_history_index_scope import history_epoch_millis
+
+    if time_kind is None:
+        if from_at is not None or before_at is not None:
+            raise ValueError("task time selection requires an explicit time kind")
+        window = None
+    else:
+        if time_kind not in {"ADMITTED", "COMPLETED", "QUICK_PING_PROBE"} or from_at is None or before_at is None:
+            raise ValueError("complete task time selection required")
+        # The same exact offset-aware millisecond parser as the History owner.
+        # Compare task nanoseconds directly rather than rounding to a date.
+        lower, upper = (history_epoch_millis(value) * 1_000_000 for value in (from_at, before_at))
+        if not 0 <= lower < upper <= (1 << 63)-1:
+            raise ValueError("invalid half-open task time range")
+        window = (lower, upper)
 
     _require_collection_read_domains(site, "tasks", "static")
     operations = _OPERATIONS | {"QUICK_PING"}
@@ -849,15 +865,30 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
             name, address = labels.get((item["device_id"], item["address_id"], item["role"]), (None, None))
             item.update(device_name=name, current_address=address)
     qp_evidence = read_task_page_quick_ping_facts(site, qp_targets)
+    matched, unknown_time_count = [], 0
     for item in items:
         evidence = qp_evidence.get(item["session_id"]) if item["operation"] == "QUICK_PING" else None
         item.update(first_probe_received_at=None, last_probe_received_at=None, quick_ping_fact_evidence=None)
         if item["operation"] == "QUICK_PING" and item["state"] == "COMPLETED":
             item["quick_ping_fact_evidence"] = "UNAVAILABLE"
             if evidence is not None:
-                count, first, last = evidence
+                count, first, last, _probe_times = evidence
                 item.update(fact_count=count, first_probe_received_at=first, last_probe_received_at=last,
                             quick_ping_fact_evidence="COMMITTED_HISTORY")
+        if window is not None:
+            if time_kind == "QUICK_PING_PROBE":
+                # Match actual probe timestamps (not a first/last interval
+                # which could span a gap with no sampled evidence).
+                times = None if evidence is None else tuple(history_epoch_millis(stamp)*1_000_000 for stamp in evidence[3])
+            else:
+                stamp = item["admitted_at_ns" if time_kind == "ADMITTED" else "completed_at_ns"]
+                times = None if stamp is None else (stamp,)
+            if times is None:
+                unknown_time_count += 1
+                continue
+            if not any(window[0] <= value < window[1] for value in times):
+                continue
+        matched.append(item)
     if not site.active():
         raise ValueError("persistent Tasks lease ended during query")
-    return items, rows[limit-1][0] if len(rows) > limit else None
+    return matched, rows[limit-1][0] if len(rows) > limit else None, unknown_time_count

@@ -16,7 +16,8 @@ def install_persisted_task_history(app: FastAPI, site, launch_id: str, runtime):
     @app.get("/api/v2/integer/tasks/history")
     def task_history(request: Request, response: Response, site_id: str, requested_launch_id: str,
                      operation: str | None = None, state: str | None = None,
-                     before_session_id: str | None = None, limit: int = 50):
+                     before_session_id: str | None = None, limit: int = 50,
+                     time_kind: str | None = None, from_at: str | None = None, before_at: str | None = None):
         response.headers.update(_NO_STORE)
         if getattr(request.state, "desktop_session_authenticated", False) is not True:
             raise HTTPException(401, "desktop session required", headers=_NO_STORE)
@@ -25,6 +26,7 @@ def install_persisted_task_history(app: FastAPI, site, launch_id: str, runtime):
         keys = [key for key, _ in request.query_params.multi_items()]
         if len(keys) != len(set(keys)) or set(keys) - {
             "site_id", "requested_launch_id", "operation", "state", "before_session_id", "limit",
+            "time_kind", "from_at", "before_at",
         }:
             raise HTTPException(400, "invalid task history query", headers=_NO_STORE)
         try:
@@ -32,8 +34,9 @@ def install_persisted_task_history(app: FastAPI, site, launch_id: str, runtime):
             if cursor is not None and str(cursor) != before_session_id:
                 raise ValueError("noncanonical cursor")
             with runtime.hold_site() as (owned, _, __):
-                rows, next_cursor = read_persisted_task_page(
+                rows, next_cursor, unknown_time_count = read_persisted_task_page(
                     owned, operation=operation, state=state, before_session_id=cursor, limit=limit,
+                    time_kind=time_kind, from_at=from_at, before_at=before_at,
                 )
         except (OSError, ValueError, TypeError, RuntimeError, DatabaseError):
             raise HTTPException(409, "persisted Tasks unavailable or invalid scope", headers=_NO_STORE) from None
@@ -43,5 +46,5 @@ def install_persisted_task_history(app: FastAPI, site, launch_id: str, runtime):
             for name in ("task_id", "session_id", "device_id", "address_id", "admitted_at_ns", "completed_at_ns"):
                 if row[name] is not None:
                     row[name] = encode_id(row[name])
-        return {"site_id": site_id, "launch_id": launch_id, "items": rows,
+        return {"site_id": site_id, "launch_id": launch_id, "items": rows, "unknown_time_count": unknown_time_count,
                 "next_cursor": None if next_cursor is None else encode_id(next_cursor)}
