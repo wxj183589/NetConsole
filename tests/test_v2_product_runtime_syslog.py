@@ -22,11 +22,20 @@ from test_v2_persistent_syslog_raw_run import (
 
 
 def _port():
-    with socket.socket() as tcp, socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
-        tcp.bind(("127.0.0.1", 0))
-        port = tcp.getsockname()[1]
-        udp.bind(("127.0.0.1", port))
-        return port
+    # Windows may reject an ephemeral TCP candidate for the matching UDP
+    # endpoint when that candidate is reserved between the two binds. Choose
+    # only a port that accepts both protocols; the product still binds both
+    # sockets normally in the actual test.
+    for _ in range(32):
+        try:
+            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp, socket.socket() as tcp:
+                udp.bind(("127.0.0.1", 0))
+                port = udp.getsockname()[1]
+                tcp.bind(("127.0.0.1", port))
+                return port
+        except OSError:
+            continue
+    raise OSError("unable to reserve a dual-protocol loopback test port")
 
 
 @pytest.mark.parametrize("additive", [False, True])
