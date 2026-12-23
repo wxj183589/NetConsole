@@ -60,6 +60,61 @@ it('accepts AC Mesh-Link as the formal History and Raw replay operation', async 
   wrapper.unmount()
 })
 
+it.each(['MR_MESH_LINK', 'AC_MESH_LINK'] as const)('renders %s formal evidence identities', async operation => {
+  const meshProps = { ...props, operation }
+  mocks.getV2CollectionHistory.mockResolvedValueOnce({
+    site_id: meshProps.siteId, launch_id: meshProps.launchId, operation,
+    device_id: meshProps.deviceId, address_id: meshProps.addressId, evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX',
+    items: [{ task_id: '12', session_id: '13', site_id: meshProps.siteId, operation,
+      source_id: null, generation_id: null, device_id: meshProps.deviceId, address_id: meshProps.addressId,
+      role: 'PRIMARY', observed_at_ns: '101', outcome: 'OBSERVED', fact_count: 2,
+      raw_receipt_sha256: 'a'.repeat(64), raw_file_id: null, receipt_file_id: null, raw_locator: 'mesh/session-13/1.raw' }],
+    next_cursor: null,
+  })
+  const wrapper = mount(Panel, { props: meshProps })
+  await wrapper.get('button').trigger('click')
+  await flushPromises()
+  expect(wrapper.text()).toContain(operation === 'MR_MESH_LINK' ? 'MR Mesh-Link' : 'AC Mesh-Link')
+  const cells = wrapper.get('tbody tr').findAll('td')
+  expect(cells[1]!.text()).toBe('12')
+  expect(cells[2]!.text()).toBe('13')
+  expect(cells[4]!.text()).toBe('2')
+  expect(cells[5]!.text()).toBe('a'.repeat(64))
+  expect(wrapper.find('[data-testid="collection-history-next"]').exists()).toBe(false)
+  wrapper.unmount()
+})
+
+it('advances formal Mesh History with the exact timestamp and task cursor', async () => {
+  const meshProps = { ...props, operation: 'MR_MESH_LINK' as const }
+  const first = {
+    site_id: meshProps.siteId, launch_id: meshProps.launchId, operation: meshProps.operation,
+    device_id: meshProps.deviceId, address_id: meshProps.addressId, evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX' as const,
+    items: [{ task_id: '12', session_id: '13', site_id: meshProps.siteId, operation: meshProps.operation,
+      source_id: null, generation_id: null, device_id: meshProps.deviceId, address_id: meshProps.addressId,
+      role: 'PRIMARY' as const, observed_at_ns: '101', outcome: 'OBSERVED' as const, fact_count: 2,
+      raw_receipt_sha256: 'a'.repeat(64), raw_file_id: null, receipt_file_id: null, raw_locator: 'mesh/session-13/1.raw' }],
+    next_cursor: { observed_at_ns: '101', task_id: '12' },
+  }
+  const second = { ...first, items: [{ ...first.items[0], task_id: '14', session_id: '15', observed_at_ns: '202', raw_receipt_sha256: 'b'.repeat(64) }], next_cursor: null }
+  mocks.getV2CollectionHistory.mockResolvedValueOnce(first).mockResolvedValueOnce(second)
+  const wrapper = mount(Panel, { props: meshProps })
+  await wrapper.get('button').trigger('click')
+  await flushPromises()
+  await wrapper.get('[data-testid="collection-history-next"]').trigger('click')
+  await flushPromises()
+  expect(mocks.getV2CollectionHistory).toHaveBeenNthCalledWith(2, {
+    siteId: meshProps.siteId, launchId: meshProps.launchId, operation: meshProps.operation,
+    deviceId: meshProps.deviceId, addressId: meshProps.addressId,
+  }, { afterObservedAtNs: '101', afterTaskId: '12', limit: 20 })
+  const cells = wrapper.get('tbody tr').findAll('td')
+  expect(cells[1]!.text()).toBe('14')
+  expect(cells[2]!.text()).toBe('15')
+  expect(cells[4]!.text()).toBe('2')
+  expect(cells[5]!.text()).toBe('b'.repeat(64))
+  expect(wrapper.find('[data-testid="collection-history-next"]').exists()).toBe(false)
+  wrapper.unmount()
+})
+
 it('reads only reconciled imported AC in the selected time range and clears evidence on device change', async () => {
   const meshProps={...props,operation:'AC_MESH_LINK' as const}
   const item={task_id:'12',session_id:'13',site_id:props.siteId,operation:'AC_MESH_LINK',

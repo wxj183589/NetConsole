@@ -32,6 +32,7 @@ export interface V2CollectionHistoryPage {
   address_id: string | null
   evidence: 'COMMITTED_RAW_AND_CURRENT_INDEX'
   items: V2CollectionHistoryItem[]
+  next_cursor?: { observed_at_ns: string; task_id: string } | null
 }
 
 export interface V2CollectionTaskStatus {
