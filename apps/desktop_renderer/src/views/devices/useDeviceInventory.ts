@@ -167,7 +167,7 @@ export function useDeviceInventory(scope: InventoryScope) {
   onBeforeUnmount(stop)
 
   return {
-    rows, organizations, organizationsLoaded, tree, names, searchInput, group, kind, size, page, next, loading, loaded, error, organizationError,
+    rows, organizations, organizationsLoaded, tree, names, searchInput, search, group, kind, size, page, next, loading, loaded, error, organizationError,
     selected, detail, detailLoading, detailError, load, loadOrganizations, searchDevices, selectGroup,
     previousPage, nextPage, showDetail, closeDetail, presentVerifiedDetail,
   }

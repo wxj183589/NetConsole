@@ -32,17 +32,18 @@ afterEach(async () => {
 })
 
 describe('artifact save bridge integration', () => {
-  it.each(['legacy CSV', 'native V2 JSON', 'native Quick Ping JSON'] as const)('writes and verifies a real file through Preload bridge, Main IPC and download manager (%s)', async (variant) => {
+  it.each(['legacy CSV', 'native V2 JSON', 'native Quick Ping JSON', 'native device archive CSV'] as const)('writes and verifies a real file through Preload bridge, Main IPC and download manager (%s)', async (variant) => {
     const native = variant !== 'legacy CSV'
     const quickPing = variant === 'native Quick Ping JSON'
-    const content = Buffer.from(native ? JSON.stringify({coverage:'COMMITTED_FACTS_ONLY_RAW_ONLY_OR_MISSING_NOT_ENUMERATED', facts:['原始回采']})
+    const archive = variant === 'native device archive CSV'
+    const content = Buffer.from(native && !archive ? JSON.stringify({coverage:'COMMITTED_FACTS_ONLY_RAW_ONLY_OR_MISSING_NOT_ENUMERATED', facts:['原始回采']})
       : '\uFEFF名称,厂商\r\nAC-1,H3C\r\nSW-1,ZTE\r\n', 'utf8')
     const sha256 = createHash('sha256').update(content).digest('hex')
     let requestedUrl = ''
     const server = await loopbackServer((request, response) => {
       requestedUrl = request.url || ''
       response.writeHead(200, {
-        'Content-Type': native ? 'application/json' : 'text/csv; charset=utf-8',
+        'Content-Type': native && !archive ? 'application/json' : 'text/csv; charset=utf-8',
         'Content-Length': String(content.byteLength),
       })
       response.end(content)
@@ -54,7 +55,7 @@ describe('artifact save bridge integration', () => {
       ? dirname(configuredTarget)
       : await mkdtemp(resolve(tmpdir(), 'netconsole-artifact-save-integration-'))
     if (!configuredTarget) cleanup.push(() => rm(testDirectory, { recursive: true, force: true }))
-    const target = configuredTarget || resolve(testDirectory, native ? '用户选择历史.json' : '设备表.csv')
+    const target = configuredTarget || resolve(testDirectory, native && !archive ? '用户选择历史.json' : '设备表.csv')
     if (!isAbsolute(target)) throw new Error('NETCONSOLE_ARTIFACT_ACCEPTANCE_PATH must be absolute')
     await mkdir(dirname(target), { recursive: true })
 
@@ -107,7 +108,11 @@ describe('artifact save bridge integration', () => {
     }
     const bridge = createDesktopBridge(ipcRenderer)
 
-    const request: BackendDownloadRequest = native ? {
+    const request: BackendDownloadRequest = archive ? {
+      apiPath: '/api/v2/integer/catalog/device-archive/export',
+      query: { site_id: '19', requested_launch_id: 'a'.repeat(32), org_id: '2', kind: 'switch' },
+      suggestedName: 'netconsole-v2-device-archive.csv',
+    } : native ? {
       apiPath: '/api/v2/integer/unattended/history/export',
       query: { site_id:'19',requested_launch_id:'a'.repeat(32),operation:quickPing ? 'QUICK_PING' : 'SYSLOG',from_at:'2026-12-21T00:00:00.000Z',
         before_at:'2026-12-22T00:00:00.000Z',format:'json', ...(quickPing ? {device_id:'17',address_id:'14'} : {}) },

@@ -7,10 +7,10 @@ import DeviceArchiveListView from './DeviceArchiveListView.vue'
 
 const m = vi.hoisted(() => ({
   config: vi.fn(), observe: vi.fn(), ready: vi.fn(), profile: vi.fn(), organizations: vi.fn(),
-  inventory: vi.fn(), detail: vi.fn(), history: vi.fn(), raw: vi.fn(),
+  download: vi.fn(), inventory: vi.fn(), detail: vi.fn(), history: vi.fn(), raw: vi.fn(),
   legacyGet: vi.fn(), legacyList: vi.fn(), legacyGroups: vi.fn(), legacyTotals: vi.fn(),
 }))
-vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: m.config, onPlatformRuntimeStatusChanged: m.observe }))
+vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: m.config, onPlatformRuntimeStatusChanged: m.observe, downloadBackendResource: m.download }))
 vi.mock('../../platform/uiPreferences', () => ({ readUiPreference: () => ({}) }))
 vi.mock('../../features', () => ({ isFeatureEnabled: () => true }))
 vi.mock('../../composables/useDeviceConsoleTab', () => ({ useDeviceConsoleTab: () => ({ openDeviceConsoleTab: vi.fn() }) }))
@@ -145,6 +145,24 @@ it('rejects mis-scoped history and clears old evidence after target change or ru
   m.config.mockReturnValue({ hostType: 'electron' })
   await flushPromises()
   expect(wrapper.find('[aria-label="V2 原生设备档案"]').exists()).toBe(false)
+  assertNoLegacy()
+  wrapper.unmount()
+})
+
+
+it('exports only the visible applied native organization scope via a user-selected backend download', async () => {
+  const wrapper = await render()
+  await button(wrapper, '选择车站').trigger('click')
+  await flushPromises()
+  await wrapper.get('select[aria-label="档案设备类型"]').setValue('switch')
+  await flushPromises()
+  m.download.mockResolvedValue({ status: 'saved' })
+  await button(wrapper, '导出筛选范围 CSV').trigger('click')
+  await flushPromises()
+  expect(m.download).toHaveBeenCalledWith({ apiPath:'/api/v2/integer/catalog/device-archive/export',
+    query:{ site_id:site, requested_launch_id:launch, org_id:'2', kind:'switch' },
+    suggestedName:'NetConsole-V2-设备档案.csv',filters:[{name:'CSV 文件',extensions:['csv']}] })
+  expect(wrapper.text()).toContain('已保存当前筛选范围的基础档案')
   assertNoLegacy()
   wrapper.unmount()
 })

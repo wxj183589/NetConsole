@@ -221,6 +221,40 @@ def _relation_page(
     return _page(rows, limit, convert)
 
 
+def _inventory_filter(*, search: str | None, organization_id: int | None,
+                      unassigned: bool, kind: str | None, after_id: int | None) -> tuple[str, str, list]:
+    if type(unassigned) is not bool or (organization_id is not None and unassigned):
+        raise ValueError("invalid organization filter")
+    if kind is not None and kind not in {"switch", "ac", "fit_ap", "mr", "other"}:
+        raise ValueError("invalid device kind")
+    if search is not None and (
+        not isinstance(search, str) or search != search.strip()
+        or not 1 <= len(search) <= 100 or any(ord(c) < 32 for c in search)
+    ):
+        raise ValueError("invalid inventory search")
+    criteria = ["d.device_id > ?"]
+    params = [after_id or 0]
+    cte = ""
+    if organization_id is not None:
+        # UNION (not UNION ALL) also bounds a corrupt organization's cycle.
+        cte = ("WITH RECURSIVE subtree(org_id) AS (SELECT org_id FROM organizations WHERE org_id = ? "
+               "UNION SELECT o.org_id FROM organizations o JOIN subtree s ON o.parent_org_id=s.org_id) ")
+        params.insert(0, require_id(organization_id))
+        criteria.append("d.org_id IN (SELECT org_id FROM subtree)")
+    elif unassigned:
+        criteria.append("d.org_id IS NULL")
+    if kind is not None:
+        criteria.append("d.kind = ?")
+        params.append(kind)
+    if search is not None:
+        criteria.append(
+            "(instr(lower(d.name), lower(?)) > 0 OR EXISTS (SELECT 1 FROM management_addresses m "
+            "WHERE m.device_id=d.device_id AND instr(lower(m.address), lower(?)) > 0))"
+        )
+        params.extend((search, search))
+    return cte, " AND ".join(criteria), params
+
+
 @dataclass(frozen=True, slots=True)
 class IntegerCatalog:
     """Read-only access to the static catalog of one ``IntegerSite``."""
@@ -290,46 +324,33 @@ class IntegerCatalog:
     ) -> IntegerCatalogPage[DeviceInventoryEntry]:
         """Mature inventory page: filter before paging, never fetch all device details."""
         after_id, limit = _cursor(after_id), _limit(limit)
-        if type(unassigned) is not bool or (organization_id is not None and unassigned):
-            raise ValueError("invalid organization filter")
-        if kind is not None and kind not in {"switch", "ac", "fit_ap", "mr", "other"}:
-            raise ValueError("invalid device kind")
-        if search is not None and (
-            not isinstance(search, str) or search != search.strip()
-            or not 1 <= len(search) <= 100 or any(ord(c) < 32 for c in search)
-        ):
-            raise ValueError("invalid inventory search")
-        criteria = ["d.device_id > ?"]
-        params = [after_id or 0]
-        cte = ""
-        if organization_id is not None:
-            # UNION (not UNION ALL) also bounds a corrupt organization's cycle.
-            cte = ("WITH RECURSIVE subtree(org_id) AS (SELECT org_id FROM organizations WHERE org_id = ? "
-                   "UNION SELECT o.org_id FROM organizations o JOIN subtree s ON o.parent_org_id=s.org_id) ")
-            params.insert(0, require_id(organization_id))
-            criteria.append("d.org_id IN (SELECT org_id FROM subtree)")
-        elif unassigned:
-            criteria.append("d.org_id IS NULL")
-        if kind is not None:
-            criteria.append("d.kind = ?")
-            params.append(kind)
-        if search is not None:
-            criteria.append(
-                "(instr(lower(d.name), lower(?)) > 0 OR EXISTS (SELECT 1 FROM management_addresses m "
-                "WHERE m.device_id=d.device_id AND instr(lower(m.address), lower(?)) > 0))"
-            )
-            params.extend((search, search))
+        cte, where, params = _inventory_filter(search=search, organization_id=organization_id,
+            unassigned=unassigned, kind=kind, after_id=after_id)
         params.append(limit + 1)
 
         with closing(self.site._open("static")) as connection:
             connection.execute("PRAGMA query_only = ON").close()
             with closing(connection.execute(
                 cte + "SELECT " + _INVENTORY_DEVICE_COLUMNS + " FROM devices d WHERE "
-                + " AND ".join(criteria) + " ORDER BY d.device_id LIMIT ?",
+                + where + " ORDER BY d.device_id LIMIT ?",
                 params,
             )) as cursor:
                 rows = cursor.fetchall()
         return _page(rows, limit, _inventory_device)
+
+    def export_archive_inventory(self, *, search: str | None = None, organization_id: int | None = None,
+                                 unassigned: bool = False, kind: str | None = None) -> list[tuple]:
+        """A single pinned Static read, including the actual direct organization label."""
+        cte, where, params = _inventory_filter(search=search, organization_id=organization_id,
+            unassigned=unassigned, kind=kind, after_id=None)
+        with closing(self.site._open("static")) as connection:
+            connection.execute("PRAGMA query_only = ON").close()
+            with closing(connection.execute(
+                cte + "SELECT " + _INVENTORY_DEVICE_COLUMNS + ", o.name, (SELECT display_name FROM site_profile WHERE site_id = ?) FROM devices d "
+                "LEFT JOIN organizations o ON o.org_id=d.org_id WHERE " + where
+                + " ORDER BY d.device_id LIMIT ?", (*params[:1], self.site.site_id, *params[1:], 5001) if cte else (self.site.site_id, *params, 5001),
+            )) as cursor:
+                return cursor.fetchall()
 
     def get_device(
         self,

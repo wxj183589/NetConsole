@@ -4,6 +4,8 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from hashlib import sha256
 import os
+import csv
+from io import StringIO
 import re
 import sqlite3
 from threading import Event, Lock
@@ -155,6 +157,43 @@ def _install_catalog_device_reads(app, scope, binding):
                 name_contains=name, exact_device_id=identity, after_id=cursor, limit=limit,
             ))
         return {**binding, **_wire_page(page)}
+
+    @app.get("/api/v2/integer/catalog/device-archive/export")
+    def export_device_archive(response: Response, site_id: str, requested_launch_id: str,
+                              search: str | None = Query(None, max_length=100),
+                              org_id: str | None = None, unassigned: bool = False,
+                              kind: str | None = None) -> Response:
+        catalog = scope(site_id, response)
+        if requested_launch_id != binding["launch_id"]:
+            raise HTTPException(409, "persistent V2 archive scope changed", headers=_NO_STORE)
+        if (org_id is not None and unassigned) or (
+            kind is not None and kind not in {"switch", "ac", "fit_ap", "mr", "other"}
+        ) or (search is not None and (not search or search != search.strip() or any(ord(c) < 32 for c in search))):
+            raise HTTPException(400, "invalid persistent V2 archive filter", headers=_NO_STORE)
+        rows = _read_catalog(lambda: catalog.export_archive_inventory(search=search, organization_id=_optional_id(org_id),
+                                                                         unassigned=unassigned, kind=kind))
+        if len(rows) > 5000:
+            raise HTTPException(413, "archive export exceeds 5000 devices; narrow the filter", headers=_NO_STORE)
+        if not catalog.site.active():
+            raise HTTPException(503, "persistent V2 archive lease ended", headers=_NO_STORE)
+        target = StringIO(newline="")
+        writer = csv.writer(target, quoting=csv.QUOTE_ALL)
+        # No internal IDs, credentials or unverified vendor/model/status fields.
+        writer.writerow(("局点", "设备名称", "设备类型", "组织归属", "管理 IP", "备用地址", "资源状态"))
+        def cell(value):
+            value = "" if value is None else str(value)
+            # Spreadsheet formula injection: include tabs/CR/LF and leading whitespace.
+            return "'" + value if value.startswith(("\t", "\r", "\n")) or value.lstrip().startswith(("=", "+", "-", "@")) else value
+        kinds = {"switch": "交换机", "ac": "无线控制器 AC", "fit_ap": "FIT-AP", "mr": "MR", "other": "其他设备"}
+        for row in rows:
+            writer.writerow(tuple(cell(value) for value in (
+                row[8], row[1], kinds[row[2]], row[7] if row[3] is not None else "未分组",
+                row[5], row[6], "已退役" if row[4] else "在库",
+            )))
+        payload = target.getvalue().encode("utf-8-sig")
+        return Response(payload, media_type="text/csv", headers={**_NO_STORE,
+            "Content-Disposition": 'attachment; filename="netconsole-v2-device-archive.csv"',
+            "Content-Length": str(len(payload))})
 
     @app.get("/api/v2/integer/catalog/devices/{device_id}")
     def device(response: Response, site_id: str, device_id: str,

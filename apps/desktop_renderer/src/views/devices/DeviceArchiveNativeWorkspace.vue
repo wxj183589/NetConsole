@@ -3,7 +3,8 @@
 // layout, group tree, table, detail drawer and the same authenticated catalog
 // read path as device management; no legacy device/archive API.
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
-import { Refresh, Search, View } from '@element-plus/icons-vue'
+import { Download, Refresh, Search, View } from '@element-plus/icons-vue'
+import { downloadBackendResource } from '../../platform/runtime'
 import ContextPanel from '../../components/workspace/ContextPanel.vue'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
@@ -16,7 +17,7 @@ import { getV2CollectionHistory, getV2CollectionHistoryRawEvidence, type V2Colle
 const props = defineProps<{ expectedSiteId: string; expectedLaunchId: string; siteName: string }>()
 const {
   rows, tree, names, group, kind, size, page, next, loading, loaded, error, organizationError, selected, detail, detailLoading, detailError,
-  load, loadOrganizations, searchDevices, searchInput, selectGroup, previousPage, nextPage, showDetail, closeDetail,
+  load, loadOrganizations, searchDevices, searchInput, search, selectGroup, previousPage, nextPage, showDetail, closeDetail,
 } = useDeviceInventory(props)
 const kinds: Record<string, string> = { switch: '交换机', ac: '无线控制器 AC', fit_ap: 'FIT-AP', mr: 'MR', other: '其他设备' }
 const organizationName = (row: InventoryDevice) => row.org_id === null ? '未分组' : names.value.get(identity(row.org_id)) ?? '组织待核实'
@@ -87,6 +88,31 @@ function currentTarget() {
     addressId: historyAddress.value, operation: historyOperation.value, role: address.role }
 }
 function refresh() { void loadOrganizations(); void load(true) }
+const exportBusy = ref(false)
+const exportMessage = ref('')
+const exportFilter = computed(() => [props.expectedSiteId, props.expectedLaunchId, group.value, kind.value, search.value].join(':'))
+watch(exportFilter, () => { exportMessage.value = '' }, { flush: 'sync' })
+async function exportArchive() {
+  if (exportBusy.value || loading.value || !loaded.value || error.value || !rows.value.length) return
+  const scope = exportFilter.value
+  const query: Record<string, string> = { site_id: props.expectedSiteId, requested_launch_id: props.expectedLaunchId }
+  if (group.value === '__ungrouped__') query.unassigned = 'true'
+  else if (group.value) query.org_id = group.value
+  if (kind.value) query.kind = kind.value
+  if (search.value) query.search = search.value
+  exportBusy.value = true
+  exportMessage.value = ''
+  try {
+    const result = await downloadBackendResource({ apiPath: '/api/v2/integer/catalog/device-archive/export', query,
+      suggestedName: 'NetConsole-V2-设备档案.csv', filters: [{ name: 'CSV 文件', extensions: ['csv'] }] })
+    if (scope !== exportFilter.value) return
+    if (result.status === 'saved') exportMessage.value = '已保存当前筛选范围的基础档案。'
+    else if (result.status === 'started') exportMessage.value = '已开始下载当前筛选范围。'
+    else if (result.status === 'failed') exportMessage.value = '导出失败；如范围超过 5000 台，请缩小筛选。'
+  } catch { if (scope === exportFilter.value) exportMessage.value = '档案导出失败，未确认保存。' }
+  finally { exportBusy.value = false }
+}
+
 
 async function loadHistory(nextPage = false) {
   const target = currentTarget()
@@ -154,7 +180,9 @@ async function readRaw(item: V2CollectionHistoryItem) {
     <main class="archive-main" :aria-busy="loading">
       <header class="content-card archive-heading">
         <div><h1>设备档案</h1><small>{{ siteName }} · 已登记基础资料与真实采集档案</small></div>
-        <el-button :icon="Refresh" :loading="loading" @click="refresh">刷新</el-button>
+        <div><el-button :icon="Download" :loading="exportBusy" :disabled="loading || !loaded || !!error || !rows.length"
+          @click="exportArchive">导出筛选范围 CSV</el-button>
+        <el-button :icon="Refresh" :loading="loading" @click="refresh">刷新</el-button></div>
       </header>
       <div class="content-card archive-filters">
         <form class="archive-filter-row archive-filter-row--core" @submit.prevent="searchDevices">
@@ -166,6 +194,8 @@ async function readRaw(item: V2CollectionHistoryItem) {
           <el-button native-type="submit">搜索</el-button>
           <RouterLink :to="{ name: 'device-management' }">管理设备基础资料</RouterLink>
         </form>
+        <small>CSV 导出已登记基础资料（当前全部筛选范围，最多 5000 台，不含凭据及采集历史）。</small>
+        <p v-if="exportMessage" role="status">{{ exportMessage }}</p>
         <small>档案不推断在线状态；未进入 V2 持久库的型号、序列号等资料尚不可核实。</small>
       </div>
       <el-alert v-if="error" type="error" :title="error" :closable="false" class="archive-alert" />

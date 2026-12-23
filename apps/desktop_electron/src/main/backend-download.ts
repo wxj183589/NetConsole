@@ -222,6 +222,12 @@ export class BackendDownloadManager {
       let exactSize: number | undefined
       try {
         exactSize = resolveContentLength(response, request.expectedSizeBytes)
+        if (route === 'v2_device_archive' && (
+          !response.headers.has('content-length') || exactSize === undefined || exactSize > 16 * 1024 * 1024
+          || response.headers.get('content-type')?.split(';', 1)[0].trim().toLowerCase() !== 'text/csv'
+        )) {
+          throw new DownloadFailure('FILE_INTEGRITY_MISMATCH', '设备档案文件长度或格式未能核实。')
+        }
       } catch (cause) {
         await response.body.cancel().catch(() => undefined)
         throw cause
@@ -493,6 +499,7 @@ function downloadRouteCategory(apiPath: string): string {
   if (apiPath.startsWith('/api/file-management/')) return 'file_management'
   if (apiPath.startsWith('/api/config-collection/')) return 'config_collection'
   if (apiPath.startsWith('/api/rail-transit/mesh-analysis/')) return 'mesh_analysis'
+  if (apiPath === '/api/v2/integer/catalog/device-archive/export') return 'v2_device_archive'
   if (apiPath === '/api/v2/integer/unattended/history/export') return 'v2_unattended_history'
   return 'api'
 }

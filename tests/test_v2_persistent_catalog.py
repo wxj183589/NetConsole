@@ -2039,3 +2039,57 @@ def test_ac_fit_ap_exact_organization_filter_counts_before_cursor_and_has_no_onl
             assert client.get(path, params=query | invalid, headers=_HEADERS).status_code == 400
         assert client.get(path, params=query | {"site_id": "2"}, headers=_HEADERS).status_code == 409
     assert _snapshot(site.root) == before
+
+
+def test_native_device_archive_csv_exports_exact_filtered_scope_without_credentials(enrolled):
+    import csv
+    from io import StringIO
+
+    site, issue = enrolled
+    line = site.register_organization("Archive line", "line")
+    site.register_site_profile("真实局点", line)
+    station = site.register_organization("Station", "station", line)
+    depot = site.register_organization("Outside", "depot")
+    first = site.register_device("=unsafe", kind="switch", org_id=station)
+    wrong = site.register_device("Switch outside", kind="switch", org_id=depot)
+    second = site.register_device("Switch B", kind="switch", org_id=line)
+    site.register_management_address(first, "BACKUP", "198.51.100.8")
+    site.register_management_address(wrong, "BACKUP", "198.51.100.8")
+    site.register_management_address(second, "PRIMARY", "198.51.100.9")
+    enrollment = issue()
+    before = _snapshot(site.root)
+    path = "/api/v2/integer/catalog/device-archive/export"
+    query = {"site_id": str(_SITE), "requested_launch_id": _LAUNCH, "org_id": str(line),
+             "search": "198.51.100", "kind": "switch"}
+    with _open(enrollment) as app, TestClient(app) as client:
+        assert client.get(path, params=query).status_code == 401
+        response = client.get(path, params=query, headers=_HEADERS)
+        assert response.status_code == 200
+        assert response.headers["content-length"] == str(len(response.content))
+        assert response.headers["cache-control"] == "no-store"
+        assert response.headers["content-disposition"].endswith('device-archive.csv"')
+        assert list(csv.reader(StringIO(response.content.decode("utf-8-sig")))) == [
+            ["局点", "设备名称", "设备类型", "组织归属", "管理 IP", "备用地址", "资源状态"],
+            ["真实局点", "'=unsafe", "交换机", "Station", "", "198.51.100.8", "在库"],
+            ["真实局点", "Switch B", "交换机", "Archive line", "198.51.100.9", "", "在库"],
+        ]
+        for invalid, status in (({"site_id": "2"}, 409), ({"requested_launch_id": "b"*32}, 409),
+                                ({"unassigned": "true"}, 400), ({"org_id": "01"}, 400),
+                                ({"kind": "all"}, 400), ({"search": " "}, 400)):
+            assert client.get(path, params=query | invalid, headers=_HEADERS).status_code == status
+    assert _snapshot(site.root) == before
+
+
+def test_native_archive_csv_rejects_excess_scope_without_partial_download(enrolled):
+    site, issue = enrolled
+    with closing(site._open("static", writable=True)) as db, db:
+        db.executemany("INSERT INTO devices(name,kind) VALUES(?, 'other')",
+                       ((f"bulk device {n}",) for n in range(5001)))
+    with _open(issue()) as app, TestClient(app) as client:
+        path = "/api/v2/integer/catalog/device-archive/export"
+        query = {"site_id": str(_SITE), "requested_launch_id": _LAUNCH}
+        result = client.get(path, params=query, headers=_HEADERS)
+        assert result.status_code == 413 and "content-disposition" not in result.headers
+        narrowed = client.get(path, params=query | {"search": "bulk device 5000"}, headers=_HEADERS)
+        assert narrowed.status_code == 200
+        assert "bulk device 5000" in narrowed.content.decode("utf-8-sig")

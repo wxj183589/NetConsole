@@ -108,6 +108,28 @@ describe('backend download manager', () => {
       device_id: '17', address_id: '13' },
     suggestedName: 'netconsole-v2-unattended-heartbeat.json',
   }
+  it.each([
+    ['missing-length', { 'Content-Type': 'text/csv' }],
+    ['wrong-type', { 'Content-Type': 'text/plain', 'Content-Length': '3' }],
+  ] as const)('rejects native archive export integrity failure %s and preserves old file', async (_case, headers) => {
+    const server = await loopbackServer((_request, response) => {
+      response.writeHead(200, headers)
+      response.write('abc')
+      response.end()
+    })
+    const directory = await tempDirectory()
+    const target = resolve(directory, '设备档案.csv')
+    await writeFile(target, 'old', 'utf8')
+    const result = await downloadManager(server.origin, 'f'.repeat(48), target).download({
+      apiPath: '/api/v2/integer/catalog/device-archive/export',
+      query: { site_id: '19', requested_launch_id: 'a'.repeat(32), kind: 'switch' },
+      suggestedName: '设备档案.csv',
+    })
+    expect(result.status).toBe('failed')
+    expect(await readFile(target, 'utf8')).toBe('old')
+    expect(await readdir(directory)).toEqual(['设备档案.csv'])
+  })
+
   it('saves a real enrolled V2 export to the chosen destination using the server byte length', async () => {
     const payload = Buffer.from(JSON.stringify({facts: ['原始回采','历史记录']}))
     let requestedUrl = '', encoding = ''

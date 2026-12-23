@@ -267,3 +267,14 @@ describe('Electron security policy', () => {
     expect(isTrustedRendererSender({ sender: webContents, senderFrame: mainFrame }, window, origins)).toBe(false)
   })
 })
+
+it('only admits the bounded native archive CSV endpoint and exact site/launch/filter', () => {
+  const valid = { apiPath: '/api/v2/integer/catalog/device-archive/export',
+    suggestedName: '设备档案.csv', query: { site_id: '19', requested_launch_id: 'a'.repeat(32), org_id: '2', kind: 'switch' } }
+  expect(validateBackendDownloadRequest(valid)).toMatchObject(valid)
+  for (const extra of [{site_id:'0'}, {requested_launch_id:'bad'}, {unassigned:'true'}, {kind:'anything'},
+    {search:' '}, {org_id:'9223372036854775808'}, {password:'x'}, {path:'C:/other'}]) {
+    expect(() => validateBackendDownloadRequest({...valid, query:{...valid.query,...extra}})).toThrow()
+  }
+  expect(() => validateBackendDownloadRequest({...valid,suggestedName:'archive.json'})).toThrow()
+})
