@@ -5,7 +5,7 @@ import type {
   V2SwitchBatchTarget,
 } from '../shared/bridge'
 
-type RunSwitchTarget = (target: V2SwitchBatchTarget) => Promise<Pick<V2NativeCollectionResult, 'status'>>
+type RunSwitchTarget = (target: V2SwitchBatchTarget) => Promise<Pick<V2NativeCollectionResult, 'status' | 'task_id' | 'session_id'>>
 
 function terminalStatus(items: readonly V2SwitchBatchItemResult[], total: number): V2SwitchBatchResult['status'] {
   if (items.some(item => item.status === 'unconfirmed')) return 'unconfirmed'
@@ -27,7 +27,7 @@ export async function runSwitchBatchInWaves(
     const results = await Promise.all(wave.map(async target => {
       try {
         const result = await runTarget(target)
-        return { ...target, status: result.status } satisfies V2SwitchBatchItemResult
+        return { ...target, ...result } satisfies V2SwitchBatchItemResult
       } catch {
         return { ...target, status: 'failed' } satisfies V2SwitchBatchItemResult
       }

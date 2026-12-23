@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 
+import { defineComponent } from 'vue'
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
 
@@ -11,6 +12,11 @@ vi.mock('../../api/v2SwitchBatch', () => ({ startSwitchBatch: mocks.start }))
 vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: () => mocks.config }))
 
 import Panel from './V2SwitchBatchPanel.vue'
+
+const HistoryStub = defineComponent({
+  props: { siteId: [String, Number], launchId: String, operation: String, deviceId: [String, Number], addressId: [String, Number], addressRole: String },
+  template: '<div data-testid="history-stub">{{ siteId }} {{ launchId }} {{ operation }} {{ deviceId }} {{ addressId }} {{ addressRole }}</div>',
+})
 
 const props = {
   siteId: '9', launchId: 'a'.repeat(32), rows: [
@@ -42,10 +48,10 @@ it('resolves selected switch addresses then submits one batch request', async ()
     status: 'completed',
     items: [
       { device_id: '11', address_id: '21', role: 'PRIMARY', address: '192.0.2.11', status: 'observed' },
-      { device_id: '12', address_id: '22', role: 'BACKUP', address: '192.0.2.12', status: 'raw_only' },
+      { device_id: '12', address_id: '22', role: 'BACKUP', address: '192.0.2.12', status: 'raw_only', task_id: '102', session_id: '202' },
     ],
   })
-  const wrapper = mount(Panel, { props })
+  const wrapper = mount(Panel, { props, global: { stubs: { V2CollectionHistoryPanel: HistoryStub } } })
 
   await wrapper.get('select[aria-label="选择交换机"]').setValue(['11', '12'])
   await wrapper.get('button').trigger('click')
@@ -60,6 +66,27 @@ it('resolves selected switch addresses then submits one batch request', async ()
     ],
   })
   expect(wrapper.get('[role="status"]').text()).toContain('已完成 2 台交换机采集')
+  expect(wrapper.text()).toContain('Task 102 · Session 202')
+  await wrapper.findAll('[data-testid="native-switch-batch-history"]')[0]!.trigger('click')
+  expect(wrapper.get('[data-testid="history-stub"]').text()).toContain('9 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa SWITCH_PORT_INVENTORY 11 21 PRIMARY')
+})
+
+it('maps LLDP batch results to the exact target History and Raw entry', async () => {
+  mocks.getDetail.mockResolvedValue(detail('11', '21', 'PRIMARY', '192.0.2.11'))
+  mocks.start.mockResolvedValue({
+    status: 'completed',
+    items: [{ device_id: '11', address_id: '21', role: 'PRIMARY', address: '192.0.2.11', status: 'observed', task_id: '301', session_id: '401' }],
+  })
+  const wrapper = mount(Panel, { props, global: { stubs: { V2CollectionHistoryPanel: HistoryStub } } })
+
+  await wrapper.get('select[aria-label="交换机批量采集类型"]').setValue('switch-lldp')
+  await wrapper.get('select[aria-label="选择交换机"]').setValue(['11'])
+  await wrapper.get('button').trigger('click')
+  await flushPromises()
+  await wrapper.get('[data-testid="native-switch-batch-history"]').trigger('click')
+
+  expect(wrapper.text()).toContain('Task 301 · Session 401')
+  expect(wrapper.get('[data-testid="history-stub"]').text()).toContain('9 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa SWITCH_LLDP 11 21 PRIMARY')
 })
 
 it('keeps the formal entry unavailable when Electron did not advertise switch batch', async () => {
