@@ -880,6 +880,34 @@ it.each(['mr','ac'])('uses the actual %s node history lane with preserved report
   await wrapper.findAll('button').find(item=>item.text()===laneButton)!.trigger('click');await flushPromises()
   expect(wrapper.text()).toContain('Standby(a)')
   expect(wrapper.text()).not.toContain(emptyLane)
+
+  const cursor={received_ns:localPage.items[0].received_ns,task_id:localPage.items[0].task_id}
+  const local=wrapper.findAll(`[aria-label="${laneName} Mesh-Link历史观测"]`)[0]!
+  const action=(label:string)=>local.findAll('button').find(item=>item.text()===label)!
+  const retry='[data-testid="mesh-observation-retry"]'
+  mocks.mr.mockResolvedValueOnce({...localPage,has_more:true,next_cursor:cursor})
+  await action(laneButton).trigger('click');await flushPromises()
+  mocks.mr.mockRejectedValueOnce(new Error('next page unavailable'))
+  await action(`${laneName} 下一页`).trigger('click');await flushPromises()
+  expect(local.text()).toContain('第 1 页')
+  expect(local.text()).toContain('RSSI 30')
+  expect(local.get(retry).text()).toBe('重试')
+
+  let finish!:(value:unknown)=>void
+  mocks.mr.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+  await local.get(retry).trigger('click')
+  const signal=mocks.mr.mock.calls.at(-1)?.[1].signal as AbortSignal
+  await action(`停止 ${laneName} 查询`).trigger('click')
+  expect(signal.aborted).toBe(true)
+  finish({items:[],has_more:false,next_cursor:null});await flushPromises()
+  expect(local.text()).toContain('第 1 页')
+  expect(local.text()).toContain('RSSI 30')
+  expect(local.find(retry).exists()).toBe(true)
+
+  await local.get(retry).trigger('click');await flushPromises()
+  expect(mocks.mr.mock.calls.slice(-3).map(([, options])=>options.after)).toEqual([cursor,cursor,cursor])
+  expect(local.text()).toContain('第 2 页')
+  expect(local.find(retry).exists()).toBe(false)
   wrapper.unmount()
 })
 
