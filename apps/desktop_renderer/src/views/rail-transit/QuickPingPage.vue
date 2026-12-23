@@ -582,6 +582,8 @@ function assertBatch(result:IntegerQuickPingBatch,scope:{siteId:string;launchId:
       || result.items.some(r=>!integerQuickPingIdText(r.device_id)||!integerQuickPingIdText(r.address_id)
         || !['NOT_STARTED','QUEUED','PREPARING','ADMITTING','RUNNING','COMPLETED','CANCELLED','FAILED_UNCONFIRMED','DRAIN_UNCONFIRMED'].includes(r.state)
         || r.state==='NOT_STARTED' && (r.task_id!==null||r.session_id!==null)
+        || r.raw_receipt_sha256!==undefined && r.raw_receipt_sha256!==null
+          && (typeof r.raw_receipt_sha256!=='string' || !/^[0-9a-f]{64}$/i.test(r.raw_receipt_sha256))
         || r.state==='COMPLETED' && (!integerQuickPingIdText(r.task_id)||!integerQuickPingIdText(r.session_id)||r.persisted_state!=='COMPLETED'||r.facts!==3
           || !r.address || !['PRIMARY','BACKUP'].includes(r.role||'')))) throw new Error('批量检测结果范围或证据无效')
 }
@@ -1235,9 +1237,10 @@ onBeforeUnmount(() => {
         <el-button v-if="batchSelections.length" text :disabled="batchBusy" @click="batchSelections=[]">清空批量选择</el-button>
       </div>
       <div class="selected-targets"><el-tag v-for="(selected,i) in batchSelections" :key="batchKey(selected.target.device_id,selected.target.address_id)" :closable="!batchBusy" @close="batchSelections.splice(i,1)">{{ selected.name }} · {{ selected.target.role==='PRIMARY'?'主用':'备用' }} · {{ selected.target.address }}</el-tag></div>
-      <table v-if="batchResult?.items.length" data-testid="native-batch-results"><thead><tr><th>设备</th><th>管理地址</th><th>检测状态</th><th>已确认样本</th><th>操作</th></tr></thead>
+      <table v-if="batchResult?.items.length" data-testid="native-batch-results"><thead><tr><th>设备</th><th>管理地址</th><th>检测状态</th><th>已确认样本</th><th>Task / Session / Raw receipt</th><th>操作</th></tr></thead>
         <tbody><tr v-for="item in batchResult.items" :key="batchKey(item.device_id,item.address_id)">
           <td>{{ batchName(item) }}</td><td>{{ batchAddress(item) }}</td><td>{{ batchStateLabel(item.state,item.admission) }}</td><td>{{ item.state==='COMPLETED' ? item.facts : '—' }}</td>
+          <td>Task {{ item.task_id ?? '—' }} · Session {{ item.session_id ?? '—' }} · Raw {{ item.raw_receipt_sha256 ?? '—' }}</td>
           <td><el-button text :disabled="batchBusy || item.state!=='COMPLETED' || batchHistoryLoading" data-testid="native-batch-history" @click="readNativeBatchHistory(item)">查看结果</el-button></td>
         </tr></tbody>
       </table>

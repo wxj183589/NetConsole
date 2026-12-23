@@ -394,6 +394,7 @@ export interface IntegerQuickPingBatchItem {
   persisted_state: string | null
   facts: number | null
   raw_records: number | null
+  raw_receipt_sha256?: string | null
   reason: string | null
 }
 export interface IntegerQuickPingBatch {
