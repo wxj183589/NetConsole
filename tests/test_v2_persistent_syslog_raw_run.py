@@ -828,3 +828,67 @@ def test_failed_native_facts_promotion_keeps_repeated_stop_unconfirmed(monkeypat
     with closing(sqlite3.connect(site/"history.sqlite3")) as db:
         assert db.execute("SELECT count(*) FROM syslog_facts").fetchone()==(1,)
         assert db.execute("SELECT outcome FROM collection_history_index").fetchone()==("RAW_ONLY",)
+
+
+@pytest.mark.parametrize("real_failure",[False,True])
+def test_slow_native_disk_stop_retry_distinguishes_timed_wait_from_actual_receipt_failure(monkeypatch,tmp_path,real_failure):
+    import socket
+    from threading import Event
+    from time import monotonic,sleep
+    from netconsole.application.rail_transit import v2_integer_syslog_desktop as desktop
+    from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
+
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
+    approval,api,run,leased=_fixture(monkeypatch,tmp_path,with_history=True)
+    with socket.socket() as probe:
+        probe.bind(("127.0.0.1",0))
+        port=probe.getsockname()[1]
+    config=SyslogListenerConfig("127.0.0.1",port,True,False)
+    revision=desktop.syslog_listener_revision(12,config)
+    approval=replace(approval,settings_revision=revision)
+    site=run.parents[2]
+    handoff=desktop.NativeSyslogDesktopHandoff(
+        approval,_native_id(api,site/"static.sqlite3",native=False),
+        _native_id(api,site/"history.sqlite3",native=False),lambda _:None,project_after_close=True,
+    )
+    runtime=desktop.IntegerSyslogDesktopRuntime(desktop.TrustedIntegerSyslogDesktopApproval(12,21,config,revision,handoff))
+    entered,release=Event(),Event()
+    def delayed_flush(path,payload):
+        if path.name=="1.receipt":
+            entered.set()
+            assert release.wait(3)
+            if real_failure:
+                raise OSError("synthetic disk receipt flush fails after pending stop")
+        api.flush(path,payload)
+    monkeypatch.setattr(segment,"_publish_approved_empty_pair",lambda *a,**kw:
+        pair._publish_approved_empty_pair(*a,**kw,write_and_flush=delayed_flush))
+    address=runtime.start()
+    try:
+        with socket.create_connection(address,timeout=2) as first,socket.create_connection(address,timeout=2) as second:
+            first.sendall(b"3 one")
+            assert entered.wait(2)
+            second.sendall(b"3 two")
+            deadline=monotonic()+2
+            while runtime._ingress._sequence<2 and monotonic()<deadline:sleep(.01)
+            assert runtime._ingress._sequence==2
+            assert not runtime.stop(timeout=.02)
+            assert not runtime.shutdown_resources_released and leased
+            assert runtime.loss_snapshot["failure_code"]=="DRAIN_UNCONFIRMED"
+            assert not (run/"run.closed").exists()
+            release.set()
+            stopped=runtime.stop(timeout=3)
+        assert runtime.shutdown_resources_released and not leased
+        assert runtime.loss_snapshot["drain_timeout_count"]==1
+        if real_failure:
+            assert not stopped and not runtime.stop()
+            assert runtime.loss_snapshot["failure_code"]=="DURABILITY_UNCONFIRMED"
+            assert runtime.loss_snapshot["unconfirmed_records"]==2
+            assert not (run/"run.closed").exists()
+        else:
+            assert stopped and runtime.stop()
+            assert "failure_code" not in runtime.loss_snapshot
+            assert runtime.storage_snapshot["closed"] and runtime.confirmed_fact_count==2
+            assert [row["sequence"] for row in runtime.readback()]==[1,2]
+    finally:
+        release.set()
+        runtime.stop(timeout=3)
