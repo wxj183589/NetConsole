@@ -46,8 +46,11 @@ def approved_closed_copy(copy_destination, tmp_path, monkeypatch):  # noqa: F811
     selection = ApprovedCatalogSelection(
         TrustedCatalogReceiptLocation(control, source.source_volume_id, control_id), source.site_id,
     )
+    marker=_wire({"kind":"netconsole-v2-persistent","schema":1,"state":"READY","profile":"integer-v2","site_schema":3,
+        "site_id":str(source.site_id),"root_volume_id":source.source_volume_id,"root_file_id":root_id,"static_snapshot_sha256":"f"*64})
+    (formal/".netconsole-v2-persistent").write_bytes(marker)
     receipt = ApprovedCatalogReceipt(
-        formal, source.source_volume_id, root_id, source.site_id, 3, "e"*64, "f"*64,
+        formal, source.source_volume_id, root_id, source.site_id, 3, "f"*64, sha256(marker).hexdigest(),
     )
     active = {"guard": False}
     held_profiles = []
@@ -134,6 +137,7 @@ def approved_closed_copy(copy_destination, tmp_path, monkeypatch):  # noqa: F811
         consume=lambda: launch.consume_product_native_launch(selection, receipt),
         source=source, destination=destination, receipt=receipt, selection=selection,
         control=control, driver=driver, intent=intent, approval=approval, stage=stage,
+        source_pin=source_pin,destination_pin=destination_pin,
         active=active, held_profiles=held_profiles,
         copy=lambda: closed_copy.copy_closed_product_site(selection, receipt, _LAUNCH),
         close=lambda: launch.persist_product_native_launch_closed(selection, receipt, _LAUNCH),
@@ -324,3 +328,48 @@ def test_real_child_pipe_copies_only_after_lease_exit_and_proof(approved_closed_
             assert IntegerCatalog(site).list_devices().items[0].name == "Copied switch"
     else:
         assert not manifest.exists() and not result_proof.exists()
+
+def test_ordinary_selected_copy_no_manual_grant_actual_closed_manifest_and_cold_read(approved_closed_copy,monkeypatch):
+    from netconsole.storage import v2_persistent_bootstrap as bootstrap
+    from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
+    f=approved_closed_copy
+    f.approval_path.unlink()
+    monkeypatch.setattr(bootstrap,"pin_selected_windows_directory",f.destination_pin)
+    monkeypatch.setattr(bootstrap,"pin_persistent_windows_root",f.source_pin)
+    monkeypatch.setattr(controls,"read_approved_catalog_receipt",lambda *a,**kw:f.receipt)
+    r=f.receipt
+    enrollment=TrustedV2CatalogEnrollment(r.root,r.site_id,r.ready_marker_sha256,r.root_volume_id,r.root_file_id,r.static_snapshot_sha256)
+    def file_id(name):return (f.source.directory/name).stat().st_ino.to_bytes(16,"little").hex()
+    runtime=SimpleNamespace(_receipt=r,_selection=f.selection,launch_id=_LAUNCH,enrollment=enrollment,
+        require_current=lambda:None,pins=SimpleNamespace(reservation=SimpleNamespace(guard_file_id=f.source.approved_guard_file_id),
+        static_file_id=file_id("static.sqlite3"),dynamic_file_id=file_id("dynamic.sqlite3"),
+        tasks_file_id=file_id("tasks.sqlite3"),history_file_id=file_id("history.sqlite3"),raw_layer_id=file_id("raw")))
+    assert f.consume()==_LAUNCH
+    # Production runtime's root pin has already proven source identity. This
+    # fixture requires protected launch scope during its native source seam.
+    with grants._protected_profile(f.control):
+        action=closed_copy.prepare_selected_stopped_copy(runtime,str(f.destination.parent))
+    target=action.destination.parent/action.destination.name
+    original=_directory_rows(f.source.directory)
+    with pytest.raises(FileNotFoundError):
+        closed_copy.copy_selected_closed_product_site(f.selection,r,_LAUNCH,action)
+    assert not target.exists()
+    f.close()
+    f.active["guard"]=True
+    with pytest.raises(PermissionError):
+        closed_copy.copy_selected_closed_product_site(f.selection,r,_LAUNCH,action)
+    assert not target.exists()
+    f.active["guard"]=False
+    result=closed_copy.copy_selected_closed_product_site(f.selection,r,_LAUNCH,action)
+    assert result.directory==target and _directory_rows(f.source.directory)==original
+    proof=f.control/f"product-stopped-site-copy-{_LAUNCH}-result.proof"
+    assert proof.exists()
+    reader=copy_read.TrustedStoppedSiteCopyEnrollment(target,r.site_id,result.destination_volume_id,result.destination_file_id,
+        result.manifest_sha256,approved_destination_parent_file_id=action.destination.approved_parent_file_id)
+    with copy_read.open_verified_stopped_site_copy(reader,result.manifest) as site:
+        assert IntegerCatalog(site).list_devices().items[0].name=="Copied switch"
+        assert (site.directory/"raw"/"capture.sealed").read_bytes()==b"test evidence"
+        with closing(site._open("history")) as db:
+            assert db.execute("SELECT event_kind FROM device_events").fetchone()==("link-event",)
+    with pytest.raises(FileExistsError):
+        closed_copy.copy_selected_closed_product_site(f.selection,r,_LAUNCH,action)

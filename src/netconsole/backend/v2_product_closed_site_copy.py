@@ -177,3 +177,104 @@ def copy_closed_product_site(
 
 
 __all__ = ["ApprovedStoppedCopyAction", "preview_stopped_product_copy", "copy_closed_product_site"]
+
+@dataclass(frozen=True, slots=True)
+class SelectedStoppedCopyAction:
+    receipt: ApprovedCatalogReceipt
+    launch_id: str
+    enrollment: TrustedV2CatalogEnrollment
+    source: object
+    file_ids: tuple[str,...]
+    destination: TrustedNewSiteCopyDestination
+
+    @property
+    def target(self):
+        return str(self.destination.parent / self.destination.name)
+
+
+def prepare_selected_stopped_copy(runtime, parent_path: str) -> SelectedStoppedCopyAction:
+    """Private Main selected local parent; does not mutate or stop the site."""
+    from netconsole.storage.v2_persistent_bootstrap import pin_selected_windows_directory
+    if type(parent_path) is not str or not 1<=len(parent_path)<=2048 or "\0" in parent_path:
+        raise ValueError("invalid selected copy parent")
+    runtime.require_current()
+    receipt=runtime._receipt
+    selection=runtime._selection
+    parent=Path(parent_path)
+    if not parent.is_absolute() or ".." in parent.parts or any(
+        parent.is_relative_to(path) or path.is_relative_to(parent)
+        for path in (receipt.root,selection.location.directory.parent)
+    ):
+        raise PermissionError("copy target must be independent of DATA and CONTROL")
+    with pin_selected_windows_directory(parent) as held:
+        if held.canonical_root!=parent:
+            raise PermissionError("selected copy parent changed")
+        destination=TrustedNewSiteCopyDestination(parent,
+            f"NetConsole-V2-copy-{receipt.site_id}-{runtime.launch_id[:16]}",held.volume_id,held.file_id)
+        _require_absent(parent/destination.name)
+    reservation=ApprovedV2CollectorReservation(
+        TrustedV2CatalogEnrollment(receipt.root,receipt.site_id,receipt.ready_marker_sha256,
+            receipt.root_volume_id,receipt.root_file_id,receipt.static_snapshot_sha256,
+            receipt.primary_site_id,receipt.primary_ready_marker_sha256),
+        runtime.pins.reservation.guard_file_id)
+    source=build_stopped_site_copy_source(receipt,reservation)
+    p=runtime.pins
+    return SelectedStoppedCopyAction(receipt,runtime.launch_id,runtime.enrollment,source,
+        (p.static_file_id,p.dynamic_file_id,p.tasks_file_id,p.history_file_id,p.raw_layer_id),destination)
+
+
+def copy_selected_closed_product_site(selection, original, launch_id, action, *, catalog_successor=None,runtime_successor=False):
+    """Actual positively closed native launch, never a renderer supplied grant."""
+    from netconsole.storage.v2_catalog_operator_receipt import read_approved_catalog_receipt
+    from netconsole.storage.v2_persistent_bootstrap import pin_selected_windows_directory,pin_persistent_windows_root
+    from netconsole.repositories.v2_persistent_catalog import _ready_marker,_MAX_MARKER,_ADDITIVE_MARKER
+    from netconsole.repositories.v2_integer_site_copy_source import _pin_stopped_copy_source,_GUARD,_plan_with_held_source
+    from contextlib import contextmanager
+    current=catalog_successor or original
+    if type(action) is not SelectedStoppedCopyAction or (action.receipt,action.launch_id)!=(current,launch_id):
+        raise PermissionError("selected whole-site copy changed after confirmation")
+    with native_launch._hold_launch_record(selection,original,**({"current_receipt":current} if selection.additive else {})) as (record,control),ExitStack() as readers:
+        if record["launch_id"]!=launch_id or read_approved_catalog_receipt(selection.location,expected_site_id=current.site_id,
+                expected_site_schema=current.site_schema,additive=selection.additive)!=current:
+            raise PermissionError("closed selected launch differs")
+        def pinned(path):
+            handle,file_id=_pin_raw_object(control,path,readers)
+            return control.api.read_snapshot(handle,control.api.snapshot_length(handle,native_launch._LIMIT)),file_id
+        consumed,consumed_id=pinned(control.canonical_root/f"product-native-launch-{launch_id}-consumed.proof")
+        closed,closed_id=pinned(control.canonical_root/f"product-native-launch-{launch_id}-closed.proof")
+        expected=(native_launch._closed_bytes(original,launch_id,record,consumed) if catalog_successor is None else
+                  native_launch._catalog_successor_closed_bytes(original,launch_id,record,consumed,current,runtime_successor=runtime_successor))
+        if consumed_id==closed_id or consumed!=native_launch._consumed_bytes(original,launch_id,record) or closed!=expected:
+            raise PermissionError("selected copy requires actual persisted clean close")
+        if catalog_successor is not None:
+            native_launch._hold_catalog_successor(control,selection,current,readers,runtime_successor=runtime_successor)
+        source=action.source
+        for name in (f"product-stopped-site-copy-{launch_id}.manifest.json",f"product-stopped-site-copy-{launch_id}-result.proof"):
+            _require_absent(control.canonical_root/name)
+
+        @contextmanager
+        def prepare():
+            # Native root READY and the exact original collector guard remain
+            # pinned until the copied payload has itself been verified.
+            with pin_persistent_windows_root(current.root) as data, _pin_stopped_copy_source(source) as site, ExitStack() as held:
+                if (data.volume_id,data.file_id)!=(current.root_volume_id,current.root_file_id):
+                    raise PermissionError("copy DATA root changed")
+                marker,_=_pin_raw_object(data,current.root/".netconsole-v2-persistent",held)
+                _ready_marker(action.enrollment,data.api.read_snapshot(marker,data.api.snapshot_length(marker,_MAX_MARKER)),
+                              data.volume_id,data.file_id,primary=selection.additive)
+                if selection.additive:
+                    marker,_=_pin_raw_object(data,source.directory/_ADDITIVE_MARKER,held)
+                    _ready_marker(action.enrollment,data.api.read_snapshot(marker,data.api.snapshot_length(marker,_MAX_MARKER)),
+                                  data.volume_id,data.file_id)
+                guard,guard_id=_pin_raw_object(site,source.directory/_GUARD,held)
+                if guard_id!=source.approved_guard_file_id or site.api.snapshot_length(guard,0)!=0:
+                    raise PermissionError("copy stopped source guard changed")
+                for name,expected in zip(("static.sqlite3","dynamic.sqlite3","tasks.sqlite3","history.sqlite3","raw"), action.file_ids,strict=True):
+                    if _pin_raw_object(site,source.directory/name,held,directory=name=="raw")[1]!=expected:
+                        raise PermissionError("copy source native index changed")
+                with contextmanager(_plan_with_held_source)(source,site) as plan:
+                    yield plan
+        result=_copy_site_from_held_plan(source,action.destination,prepare,pin_destination=pin_selected_windows_directory)
+        _persist_copy_result(control,launch_id,result,action.destination,{control.file_id,current.root_file_id,
+            source.source_file_id,source.approved_guard_file_id,consumed_id,closed_id})
+        return result

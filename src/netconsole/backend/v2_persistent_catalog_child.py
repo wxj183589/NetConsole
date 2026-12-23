@@ -908,6 +908,8 @@ def serve_from_parent(
     catalog_successor_is_runtime = False
     copy_action = None
     copy_request_id = None
+    selected_copy_action = None
+    selected_copy_prepare_id = None
     config_upgrade_action = None
     config_upgrade_request_id = None
     config_upgrade_prepare_id = None
@@ -1507,7 +1509,7 @@ def serve_from_parent(
             local_ssh = ProductSshCredentialStore(runtime_admission) if runtime_admission is not None else None
 
             def stop() -> None:
-                nonlocal copy_request_id, copy_action, config_upgrade_action, config_upgrade_request_id, config_upgrade_prepare_id
+                nonlocal copy_request_id, copy_action, config_upgrade_action, config_upgrade_request_id, config_upgrade_prepare_id, selected_copy_action, selected_copy_prepare_id
                 try:
                     while True:
                         command = _read_control(control)
@@ -1539,7 +1541,37 @@ def serve_from_parent(
                                     or command.get("site_id")!=str(site_id) or command.get("launch_id")!=request["launch_id"]):
                                 config_upgrade_action=None
                             break
+                        if type(command) is dict and command.get("command") == "prepare-selected-stopped-copy":
+                            selected_copy_action=None
+                            selected_copy_prepare_id=None
+                            req=command.get("request_id")
+                            status="failed"
+                            if _hex(req,32):
+                                try:
+                                    if (runtime_admission is None or not server.started or server.should_exit
+                                            or command.keys()!={"command","request_id","site_id","launch_id","backup_parent"}
+                                            or command["site_id"]!=str(site_id) or command["launch_id"]!=request["launch_id"]):
+                                        raise PermissionError("selected stopped copy scope differs")
+                                    from netconsole.backend.v2_product_closed_site_copy import prepare_selected_stopped_copy
+                                    selected_copy_action=prepare_selected_stopped_copy(runtime_admission,command["backup_parent"])
+                                    selected_copy_prepare_id=req
+                                    status="prepared"
+                                except (OSError,ValueError,RuntimeError,TypeError,sqlite3.DatabaseError):
+                                    pass
+                                _event(output,"selected-stopped-copy-prepare",request_id=req,status=status,
+                                    **({"target":selected_copy_action.target} if selected_copy_action is not None else {}))
+                            continue
+                        if type(command) is dict and command.get("command") == "stop-and-copy-selected-site":
+                            copy_action=None
+                            copy_request_id=command.get("request_id") if _hex(command.get("request_id"),32) else None
+                            if (copy_request_id is None or selected_copy_action is None
+                                    or command.keys()!={"command","request_id","prepare_id","site_id","launch_id"}
+                                    or command["prepare_id"]!=selected_copy_prepare_id or command["site_id"]!=str(site_id)
+                                    or command["launch_id"]!=request["launch_id"]):
+                                selected_copy_action=None
+                            break
                         if type(command) is dict and command.get("command") == "stop-and-copy-site":
+                            selected_copy_action=None
                             if _hex(command.get("request_id"), 32):
                                 copy_request_id = command["request_id"]
                             try:
@@ -1685,6 +1717,7 @@ def serve_from_parent(
                    if machine_source_id is not None and machine_generation_id is not None
                    and machine_write_owner is not None else {}),
                 **({"stopped_site_copy_target": copy_action.target} if copy_action is not None else {}),
+                **({"selected_stopped_copy":True} if runtime_admission is not None else {}),
                 **({"config_schema_upgrade":True} if config_upgrade_available else {}),
                 **({"fit_ap_credential_scope": prompt_credential.scope} if prompt_credential is not None else {}),
                 **({"switch_lldp_credential_scope": switch_prompt.scope} if switch_prompt is not None else {}),
@@ -1761,9 +1794,14 @@ def serve_from_parent(
             _event(output,"config-schema-upgrade",request_id=config_upgrade_request_id,status=status)
         if copy_request_id is not None:
             status = "failed"
-            if copy_action is not None and close_proof_saved:
+            if (copy_action is not None or selected_copy_action is not None) and close_proof_saved:
                 try:
-                    copy_closed_product_site(selection, receipt, approved_launch, action=copy_action)
+                    if selected_copy_action is not None:
+                        from netconsole.backend.v2_product_closed_site_copy import copy_selected_closed_product_site
+                        copy_selected_closed_product_site(additive_runtime_selection or selection,receipt,additive_runtime_launch or approved_launch,selected_copy_action,
+                            catalog_successor=catalog_successor,runtime_successor=catalog_successor_is_runtime)
+                    else:
+                        copy_closed_product_site(selection, receipt, approved_launch, action=copy_action)
                     status = "saved"
                 except FileExistsError:
                     status = "exists"
