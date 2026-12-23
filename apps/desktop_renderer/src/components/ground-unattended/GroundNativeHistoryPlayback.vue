@@ -85,9 +85,14 @@ const multiExportSelection = computed(() => {
     targets:multiTargets.value.map(({deviceId,addressId})=>({deviceId,addressId}))}
 })
 const multiQueryOpen=ref(false)
+const multiOtherProbe=ref(false),multiSyslog=ref(false)
 const multiQueryTargets=computed(() => {
   const requested=multiExportSelection.value
-  return requested?multiTargets.value.map(t=>({...t,siteId:requested.siteId,launchId:requested.launchId,kind:requested.operation,from:requested.from,before:requested.before})):[]
+  if(!requested)return []
+  const kinds:('QUICK_PING'|'HEARTBEAT'|'SYSLOG')[]=[requested.operation]
+  if(multiOtherProbe.value)kinds.push(requested.operation==='QUICK_PING'?'HEARTBEAT':'QUICK_PING')
+  if(multiSyslog.value)kinds.push('SYSLOG')
+  return multiTargets.value.flatMap(t=>kinds.map(kind=>({...t,siteId:requested.siteId,launchId:requested.launchId,kind,from:requested.from,before:requested.before} as (MultiTarget & Scope & {kind:'QUICK_PING'|'HEARTBEAT';from:string;before:string}) | (MultiTarget & Scope & {kind:'SYSLOG';from:string;before:string}))))
 })
 function queryMulti(){clearHistory();if(multiQueryTargets.value.length)multiQueryOpen.value=true}
 async function exportMultiHistory(){
@@ -236,7 +241,7 @@ function clearHistory() {
   clearFacts()
 }
 function reset() {
-  multiTargets.value=[]
+  multiTargets.value=[];multiOtherProbe.value=false;multiSyslog.value=false
   locationRequest?.abort();locationRequest=undefined;locationChoices.value=undefined;locationKey.value='';locationLoading.value=false;locationError.value=''
   priorQueriedRange.value = undefined
   catalogRequest?.abort(); catalogRequest = undefined; scope.value = undefined; stoppedCopy.value = false; enrolledHistory.value = false; unassociatedMode.value = false; approvedPrefilled.value = false; range.value = []; if (kind.value === 'SYSLOG') kind.value = 'QUICK_PING'; devices.value = []; deviceNext.value = null
@@ -700,6 +705,11 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
           <el-button :disabled="exporting" @click="removeMultiTarget(index)">移除</el-button>
         </li>
       </ul>
+      <template v-if="multiTargets.length">
+        <label><input v-model="multiOtherProbe" type="checkbox" data-testid="multi-other-probe"/> 同时查询{{kind==='QUICK_PING'?' Heartbeat':' 快速 Ping'}}索引</label>
+        <label><input v-model="multiSyslog" type="checkbox" data-testid="multi-syslog"/> 同时查询已映射 Syslog（含真实无线事件）</label>
+        <p>上述附加来源仅影响查询时间轴；完整范围导出仍仅包含上方选定探测来源，避免未经验证的混合导出。</p>
+      </template>
       <el-button v-if="multiTargets.length" :disabled="!multiExportSelection || catalogLoading" @click="queryMulti">查询多地址时间轴</el-button>
       <el-button v-if="multiTargets.length" :disabled="!multiExportSelection || catalogLoading || exporting" :loading="exporting" @click="exportMultiHistory">导出所选多地址 Raw/Facts</el-button>
       <p v-if="multiTargets.length">先停止采集再导出。全部范围统一核验证据；不会将已显示页或部分成功记录冒充完整导出。无事实记录不代表丢包；工程归属不代表历史位置。</p>
