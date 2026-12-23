@@ -1216,3 +1216,73 @@ def test_retired_archive_metadata_export_refusal_is_explicit_and_has_no_checkpoi
         destination=destination,site=sender,site_id=512,launch_id="a"*32,source_id=source,generation_id=generation,output=result)
     assert json.loads(result.getvalue())["status"]=="unsupported_static_extension"
     assert not list(destination.canonical_root.iterdir())
+
+
+from test_v2_persistent_mr_mesh_link import native_mr
+
+
+def test_mr_mesh_return_verifies_original_command_and_host_positive_observations(tmp_path,monkeypatch,native_mr):
+    from contextlib import ExitStack
+    from threading import Event
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer,v2_persistent_mr_mesh_link as mesh
+    from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+    from netconsole.repositories.v2_persistent_mr_mesh_link import read_mr_mesh_observations
+    sender,slot,raw,receipt,_events,confirmed=native_mr
+    projection=confirmed()
+    assert mesh.project_mr_mesh(projection)==2
+    source=slot.target.source.source_id;generation=slot.target.source.generation_id
+    # The native projection publishes immutable data before the task owner
+    # advances its consumed dispatch to the terminal state.
+    from netconsole.repositories.v2_persistent_collection_tasks import bind_existing_collection_task,transition_collection_task
+    sender_view=_ReadOnlySite(sender.directory,sender.site_id,Event())
+    admission=bind_existing_collection_task(sender_view,task_id=slot.task_id,session_id=slot.session_id,operation="MR_MESH_LINK",
+                  source_id=source,generation_id=generation,device_id=slot.target.device_id,address_id=slot.target.address_id,role=slot.target.role)
+    transition_collection_task(sender_view,admission,expected="DISPATCH_CLAIMED",state="COMPLETED")
+    operation=frozenset({"MR_MESH_LINK"})
+    with mesh.pin_persistent_windows_root(slot.reservation.enrollment.root) as root:
+        def native_read(item):
+            with ExitStack() as held:
+                data,data_id=_pin_raw_object(root,raw,held);index,index_id=_pin_raw_object(root,receipt,held)
+                assert (data_id,index_id)==(item.raw_file_id,item.receipt_file_id)
+                return root.api.read_snapshot(data,root.api.snapshot_length(data,transfer.MAX_RAW_BYTES)),root.api.read_snapshot(index,root.api.snapshot_length(index,4096))
+        facts,raws,selected=transfer.capture_machine_return_facts(sender_view,source_id=source,generation_id=generation,
+            exported_task_ids=[],read_raw_pair=native_read,operations=operation)
+    assert len(facts)==1 and len(facts[0]["items"])==2 and selected=={slot.task_id}
+    assert facts[0]["items"][0]["reported_rssi"]==51 and facts[0]["role"]=="BACKUP"
+    host_root=tmp_path/"mr-host";host_root.mkdir()
+    host=foundation.PersistentIntegerSite(host_root,sender.site_id);host.directory.mkdir()
+    foundation._build_integer_site(host.directory,host.site_id,include_formal_mr_mesh=True)
+    assert host.register_source("sender")==source
+    assert host.enroll_source_generation(source)==generation
+    host.save_device("other device",kind="switch")
+    resource=_resource(slot.target.device_id,"returned MR","mr",None);resource["backup_address"]=slot.address
+    package=tmp_path/"mr-return.zip"
+    report=transfer.export_machine_return(package,site_id=sender.site_id,source_id=source,generation_id=generation,
+        base_revision=0,revision=1,resources=[resource],facts=facts,raw=raws)
+    with pytest.raises(PermissionError):
+        transfer.import_machine_return(host,package,source_id=source,generation_id=generation)
+    finish=transfer.finish_collection_task
+    def interrupt(*args,**kwargs):
+        finish(*args,**kwargs);raise OSError("MR terminal interruption")
+    monkeypatch.setattr(transfer,"finish_collection_task",interrupt)
+    with pytest.raises(OSError,match="terminal interruption"):
+        transfer.import_machine_return(host,package,source_id=source,generation_id=generation,allowed_operations=operation)
+    monkeypatch.setattr(transfer,"finish_collection_task",finish)
+    result=transfer.import_machine_return(host,package,source_id=source,generation_id=generation,allowed_operations=operation)
+    assert result.imported and result.package_id==report.package_id
+    mapped=dict(result.device_bindings)[slot.target.device_id];assert mapped!=slot.target.device_id
+    view=_ReadOnlySite(host.directory,host.site_id,Event())
+    bound,payload,body=read_collection_raw_evidence(view,result.task_bindings[0][1])
+    assert payload==raw.read_bytes() and json.loads(body)["source_receipt"]==receipt.read_text()
+    expected=transfer._mr_mesh_host_rows(view,facts[0],payload,session=bound.session_id,target=mapped,address_id=bound.address_id,
+                            source_id=source,generation_id=generation,receipt_sha=bound.raw_receipt_sha256)
+    actual=read_mr_mesh_observations(view,expected)
+    assert len(actual)==2 and [row[13] for row in actual]==[51,30]
+    repeat=transfer.import_machine_return(host,package,source_id=source,generation_id=generation,allowed_operations=operation)
+    assert not repeat.imported and repeat.task_bindings==result.task_bindings
+    bad=[{**facts[0],"items":[{**facts[0]["items"][0],"reported_rssi":999},facts[0]["items"][1]]}]
+    with pytest.raises(ValueError,match="Facts differ"):
+        transfer.export_machine_return(tmp_path/"invalid-mr.zip",site_id=sender.site_id,source_id=source,generation_id=generation,
+                                      base_revision=1,revision=2,resources=[],facts=bad,raw=raws)

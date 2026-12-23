@@ -14,6 +14,7 @@ export function runMachineTransferImport(options: {
   heartbeat?: boolean
   quickPing?: boolean
   syslog?: boolean
+  mrMesh?: boolean
 }): Promise<MachineTransferImportResult | 'unavailable' | 'cancelled' | 'outside'>
 
 export function runMachineReturnExport(options: {
@@ -26,4 +27,5 @@ export function runMachineReturnExport(options: {
   heartbeat?: boolean
   quickPing?: boolean
   syslog?: boolean
+  mrMesh?: boolean
 }): Promise<MachineTransferExportResult | 'cancelled' | 'unavailable' | 'outside'>

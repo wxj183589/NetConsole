@@ -119,6 +119,8 @@ export interface OwnedPersistentCatalog {
   readonly importMachineQuickPingReturn?: (filename: string) => Promise<MachineTransferImportResult>
   readonly exportMachineSyslogReturn?: (filename: string) => Promise<MachineTransferExportResult>
   readonly importMachineSyslogReturn?: (filename: string) => Promise<MachineTransferImportResult>
+  readonly exportMachineMrMeshReturn?: (filename: string) => Promise<MachineTransferExportResult>
+  readonly importMachineMrMeshReturn?: (filename: string) => Promise<MachineTransferImportResult>
   readonly importMachineTransfer?: (filename: string) => Promise<MachineTransferImportResult>
   readonly exportTracksideApWorkbook?: (filename: string) => Promise<StaticExportResult>
   readonly stoppedSiteCopyTarget?: string

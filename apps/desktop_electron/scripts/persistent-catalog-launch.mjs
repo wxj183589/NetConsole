@@ -389,6 +389,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   let machineRuntimeHeartbeatReturn = false
   let machineRuntimeQuickPingReturn = false
   let machineRuntimeSyslogReturn = false
+  let machineRuntimeMrMeshReturn = false
   let fitApCredentialScope
   let switchCredentialScope
   let switchPortInventoryCredentialScope
@@ -530,6 +531,12 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   const importMachineSyslogReturn = filename => machineRuntimeSyslogReturn && exportDirectory
     && typeof filename === 'string' && filename.length <= 101
     ? runAction('import-syslog-transfer', 'machine-transfer-import', { filename }, 60000) : Promise.resolve('failed')
+  const exportMachineMrMeshReturn = filename => machineRuntimeMrMeshReturn && exportDirectory
+    && typeof filename === 'string' && filename.length <= 101
+    ? runAction('export-mr-mesh-transfer', 'machine-transfer-export', { filename }, 30000) : Promise.resolve('failed')
+  const importMachineMrMeshReturn = filename => machineRuntimeMrMeshReturn && exportDirectory
+    && typeof filename === 'string' && filename.length <= 101
+    ? runAction('import-mr-mesh-transfer', 'machine-transfer-import', { filename }, 60000) : Promise.resolve('failed')
   const importMachineTransfer = filename => machineTransferSourceId && machineTransferGenerationId
     && exportDirectory && typeof filename === 'string' && filename.length <= 101
     ? runAction('import-machine-transfer', 'machine-transfer-import', { filename }, 60000) : Promise.resolve('failed')
@@ -794,7 +801,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
                  || msg.ac_fit_ap_resources_credential_scope !== undefined
                  || msg.machine_transfer_source_id !== undefined
                  || msg.machine_transfer_generation_id !== undefined
-                 || msg.machine_return_collection_results !== undefined || msg.machine_return_lldp_results !== undefined || msg.machine_return_optical_results !== undefined || msg.machine_runtime_heartbeat_return !== undefined || msg.machine_runtime_quick_ping_return !== undefined || msg.machine_runtime_syslog_return !== undefined || msg.selected_static_export !== undefined || msg.selected_static_import !== undefined) throw new Error('Invalid isolated copy reader surface')
+                 || msg.machine_return_collection_results !== undefined || msg.machine_return_lldp_results !== undefined || msg.machine_return_optical_results !== undefined || msg.machine_runtime_heartbeat_return !== undefined || msg.machine_runtime_quick_ping_return !== undefined || msg.machine_runtime_syslog_return !== undefined || msg.machine_runtime_mr_mesh_return !== undefined || msg.selected_static_export !== undefined || msg.selected_static_import !== undefined) throw new Error('Invalid isolated copy reader surface')
           } else if (msg.stopped_copy_readonly !== undefined) {
             throw new Error('Unexpected stopped-copy selection')
           }
@@ -938,6 +945,12 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               }
               machineRuntimeSyslogReturn = true
             }
+            if (msg.machine_runtime_mr_mesh_return !== undefined) {
+              if (msg.machine_runtime_mr_mesh_return !== true || !exportDirectory || surface !== 'product') {
+                throw new Error('Invalid enrolled runtime MrMesh return scope')
+              }
+              machineRuntimeMrMeshReturn = true
+            }
             if (msg.machine_return_optical_results !== undefined) {
               if (msg.machine_return_optical_results !== true || !machineTransferSourceId
                   || !machineTransferGenerationId || !exportDirectory || surface !== 'product') {
@@ -1044,6 +1057,9 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
             } : {}),
             ...(machineRuntimeSyslogReturn && exportDirectory ? {
               machineTransferDirectory: exportDirectory, exportMachineSyslogReturn, importMachineSyslogReturn,
+            } : {}),
+            ...(machineRuntimeMrMeshReturn && exportDirectory ? {
+              machineTransferDirectory: exportDirectory, exportMachineMrMeshReturn, importMachineMrMeshReturn,
             } : {}),
             ...(tracksideApExport ? { exportTracksideApWorkbook } : {}),
             ...(stoppedSiteCopyTarget ? { stoppedSiteCopyTarget, copyStoppedSite } : {}),

@@ -131,3 +131,18 @@ test('Syslog return selects only the confirmed Syslog action', async () => {
   assert.equal(await runMachineTransferImport({owned:logs,isCurrent:()=>true,choose:select,confirm,syslog:true}),'imported')
   assert.deepEqual(calls,['syslog.zip','syslog.zip'])
 })
+
+test('MrMesh return selects only the confirmed MrMesh action', async () => {
+  const calls=[]
+  const qp={...owned, exportMachineQuickPingReturn:async()=>assert.fail('wrong exporter'),importMachineQuickPingReturn:async()=>assert.fail('wrong importer')}
+  const choose=async()=>({canceled:false,filePath:'D:\\exchange\\mrMesh.zip'})
+  const select=async()=>({canceled:false,filePaths:['D:\\exchange\\mrMesh.zip']})
+  const confirm=async()=>true
+  assert.equal(await runMachineReturnExport({owned:qp,isCurrent:()=>true,choose,confirm,mrMesh:true}),'unavailable')
+  const logs={...qp,exportMachineMrMeshReturn:async name=>{calls.push(name);return 'saved'},importMachineMrMeshReturn:async name=>{calls.push(name);return 'imported'}}
+  assert.equal(await runMachineReturnExport({owned:logs,isCurrent:()=>true,choose,confirm,mrMesh:true,quickPing:true}),'unavailable')
+  assert.equal(await runMachineReturnExport({owned:logs,isCurrent:()=>true,choose,confirm,mrMesh:true}),'saved')
+  assert.equal(await runMachineTransferImport({owned:logs,isCurrent:()=>true,choose:select,mrMesh:true}),'unavailable')
+  assert.equal(await runMachineTransferImport({owned:logs,isCurrent:()=>true,choose:select,confirm,mrMesh:true}),'imported')
+  assert.deepEqual(calls,['mrMesh.zip','mrMesh.zip'])
+})

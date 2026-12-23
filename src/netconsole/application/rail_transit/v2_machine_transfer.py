@@ -40,7 +40,8 @@ _BASE_RETURN_OPERATIONS = frozenset({"AC_FIT_AP_RESOURCES", "SWITCH_PORT_INVENTO
 _LLDP_RETURN_OPERATIONS = frozenset({"SWITCH_LLDP"})
 _OPTICAL_RETURN_OPERATIONS = frozenset({"FIT_AP_OPTICAL"})
 _HEARTBEAT_RETURN_OPERATIONS = frozenset({"HEARTBEAT"})
-_RECEIPT_RETURN_OPERATIONS = _LLDP_RETURN_OPERATIONS | _OPTICAL_RETURN_OPERATIONS | _HEARTBEAT_RETURN_OPERATIONS
+_MR_MESH_RETURN_OPERATIONS = frozenset({"MR_MESH_LINK"})
+_RECEIPT_RETURN_OPERATIONS = _LLDP_RETURN_OPERATIONS | _OPTICAL_RETURN_OPERATIONS | _HEARTBEAT_RETURN_OPERATIONS | _MR_MESH_RETURN_OPERATIONS
 _QUICK_PING_RETURN_OPERATIONS = frozenset({"QUICK_PING"})
 _SYSLOG_RETURN_OPERATIONS = frozenset({"SYSLOG"})
 _OPERATIONS = _BASE_RETURN_OPERATIONS | _RECEIPT_RETURN_OPERATIONS | _QUICK_PING_RETURN_OPERATIONS | _SYSLOG_RETURN_OPERATIONS
@@ -52,6 +53,7 @@ _RETURN_OPERATIONS = {
     "HEARTBEAT": (None, "device_id", None, "heartbeat", "heartbeat-timed-output"),
     "QUICK_PING": (None, "device_id", None, "quick_ping", "quick-ping-machine-return"),
     "SYSLOG": (None, None, None, "syslog", "syslog-machine-return"),
+    "MR_MESH_LINK": (None, "device_id", None, "mr_mesh_link", "mr-mesh-link-command"),
 }
 _MAX_EXPORT_TASK_LEDGER = 100_000
 _MANIFEST_KEYS = frozenset({
@@ -477,6 +479,47 @@ def _host_heartbeat_row(host, fact, payload, *, session, target, address_id, sou
             *source[9:14],receipt_sha)
 
 
+_MR_MESH_RETURN_FIELDS=("peer_name","peer_mac","bssid","interface","reported_link_state","reported_rssi","radio_mode","reported_online_time")
+
+
+def _verified_return_mr_mesh(fact,payload,*,site_id,source_id,generation_id):
+    """Reparse the exact complete MR command response, preserve literal radio/clock evidence."""
+    from netconsole.repositories.v2_persistent_mr_mesh_link import IntegerMrMeshTarget
+    from netconsole.services.online_mr.v2_native_mesh_projection import MR_MESH_COMMAND,MAX_MR_MESH_RAW,parse_native_mr_mesh_rows
+    receipt=fact["source_receipt"].encode("ascii")
+    try:
+        metadata=json.loads(receipt)
+        target=dict(metadata["target"])
+        target["source"]=SourceDeviceKey(**target["source"])
+        request=IntegerMrMeshTarget(**target)
+        sequence=require_id(metadata["sequence"])
+    except (TypeError,KeyError,ValueError) as exc:
+        raise ValueError("returned MR Mesh-Link source receipt has invalid scope") from exc
+    if (
+        (request.site_id,request.source.source_id,request.source.generation_id,request.device_id,request.role)
+        !=(site_id,source_id,generation_id,fact["device_local_id"],fact["role"])
+        or not 1<=len(payload)<=MAX_MR_MESH_RAW or sha256(payload).hexdigest()!=fact["raw_sha256"]
+        or receipt!=json.dumps({"kind":"mr-mesh-link-command","schema":1,"target":asdict(request),
+             "address":fact["address"],"task_id":fact["remote_task_id"],"session_id":fact["remote_session_id"],
+             "sequence":sequence,"command":MR_MESH_COMMAND,"received_ns":fact["observed_at_ns"],"size":len(payload),
+             "raw_sha256":fact["raw_sha256"]},sort_keys=True,separators=(",",":")).encode("ascii")
+        or fact["terminal_at_ns"]<fact["observed_at_ns"]
+    ):
+        raise ValueError("returned MR Mesh-Link original Raw receipt differs")
+    records=parse_native_mr_mesh_rows(payload)
+    rows=[dict(zip(_MR_MESH_RETURN_FIELDS,record,strict=True)) for record in records]
+    if fact["items"]!=rows:
+        raise ValueError("returned MR Mesh-Link Facts differ from original Raw")
+    return request,sequence,tuple(records)
+
+
+def _mr_mesh_host_rows(host,fact,payload,*,session,target,address_id,source_id,generation_id,receipt_sha):
+    request,sequence,records=_verified_return_mr_mesh(fact,payload,site_id=host.site_id,source_id=source_id,generation_id=generation_id)
+    return tuple((session,sequence,i,target,address_id,source_id,generation_id,fact["observed_at_ns"],*record,receipt_sha)
+                 for i,record in enumerate(records,1))
+
+
+
 def capture_machine_return_facts(
     site, *, source_id: int, generation_id: int, exported_task_ids: object,
     read_raw_pair, operations: frozenset[str] = _BASE_RETURN_OPERATIONS,
@@ -489,7 +532,7 @@ def capture_machine_return_facts(
     """
     source_id, generation_id = _positive(source_id, "source_id"), _positive(generation_id, "generation_id")
     seen = _return_task_ids(exported_task_ids)
-    if not callable(read_raw_pair) or operations not in (_BASE_RETURN_OPERATIONS, _LLDP_RETURN_OPERATIONS, _OPTICAL_RETURN_OPERATIONS, _HEARTBEAT_RETURN_OPERATIONS):
+    if not callable(read_raw_pair) or operations not in (_BASE_RETURN_OPERATIONS, _LLDP_RETURN_OPERATIONS, _OPTICAL_RETURN_OPERATIONS, _HEARTBEAT_RETURN_OPERATIONS, _MR_MESH_RETURN_OPERATIONS):
         raise ValueError("machine return requires an exact Raw reader and separately approved operation scope")
     facts: list[dict[str, object]] = []
     raw: dict[str, bytes] = {}
@@ -538,7 +581,7 @@ def capture_machine_return_facts(
                 if re.fullmatch(r"heartbeat/run-[1-9][0-9]{0,18}/[1-9][0-9]{0,18}\.raw", item.raw_locator or "") is None:
                     raise ValueError("machine return Heartbeat Raw locator differs")
                 expected_locator = item.raw_locator
-            if item.operation == "FIT_AP_OPTICAL":
+            if item.operation in {"FIT_AP_OPTICAL","MR_MESH_LINK"}:
                 # Independently approved optical grants may use any positive
                 # sequence; check its exact receipt-bound locator below.
                 match = re.fullmatch(rf"{raw_domain}/session-{item.session_id}/([1-9][0-9]{{0,18}})\.raw", item.raw_locator or "")
@@ -565,7 +608,7 @@ def capture_machine_return_facts(
                 item.receipt_file_id,item.raw_locator,"COMPLETED",source_id,generation_id,
             ):
                 raise ValueError("machine return Tasks and History terminal evidence differ")
-            expected_kind = {"AC_FIT_AP_RESOURCES":"ac","FIT_AP_OPTICAL":"fit_ap","HEARTBEAT":None}.get(item.operation,"switch")
+            expected_kind = {"AC_FIT_AP_RESOURCES":"ac","FIT_AP_OPTICAL":"fit_ap","HEARTBEAT":None,"MR_MESH_LINK":"mr"}.get(item.operation,"switch")
             address = static.execute(
                 "SELECT address FROM management_addresses a JOIN devices d USING(device_id) "
                 "WHERE a.address_id=? AND a.device_id=? AND a.role=? AND d.retired=0 AND (? IS NULL OR d.kind=?)",
@@ -587,7 +630,24 @@ def capture_machine_return_facts(
                 "role": item.role, "observed_at_ns": item.observed_at_ns,
                 "raw_member": member, "raw_sha256": sha256(payload).hexdigest(),
             }
-            if item.operation == "HEARTBEAT":
+            if item.operation=="MR_MESH_LINK":
+                from netconsole.services.online_mr.v2_native_mesh_projection import parse_native_mr_mesh_rows
+                from netconsole.repositories.v2_persistent_mr_mesh_link import read_mr_mesh_observations
+                metadata=json.loads(receipt)
+                if type(metadata) is not dict: raise ValueError("returned MR Mesh source receipt invalid")
+                returned=_normalize_fact({**base,"observed_at_ns":metadata.get("received_ns"),"terminal_at_ns":item.observed_at_ns,
+                          "source_receipt":receipt.decode("ascii"),"source_receipt_sha256":item.raw_receipt_sha256,
+                          "items":[dict(zip(_MR_MESH_RETURN_FIELDS,record,strict=True)) for record in parse_native_mr_mesh_rows(payload)]})
+                request,sequence,records=_verified_return_mr_mesh(returned,payload,site_id=site.site_id,source_id=source_id,generation_id=generation_id)
+                if (len(records)!=item.fact_count or request.address_id!=item.address_id
+                        or item.raw_locator!=f"mr_mesh_link/session-{item.session_id}/{sequence}.raw"
+                        or static.execute("SELECT device_id FROM source_device_bindings WHERE source_id=? AND generation_id=? AND local_device_id=?",
+                                         (source_id,generation_id,request.source.local_device_id)).fetchone()!=(item.device_id,)):
+                    raise ValueError("MR Mesh-Link terminal source mapping differs")
+                rows=tuple((item.session_id,sequence,i,item.device_id,item.address_id,source_id,generation_id,
+                            returned["observed_at_ns"],*record,item.raw_receipt_sha256) for i,record in enumerate(records,1))
+                read_mr_mesh_observations(site,rows)
+            elif item.operation == "HEARTBEAT":
                 from netconsole.application.rail_transit.v2_persistent_heartbeat import _receipt, _project
                 from netconsole.repositories.v2_persistent_heartbeat_facts import read_native_heartbeat_fact
                 from netconsole.core.v2_history_index_scope import history_epoch_millis
@@ -1040,6 +1100,8 @@ def _planned_machine_return(*, site_id, source_id, generation_id, base_revision,
             _verified_return_quick_ping(fact,payload,site_id=site_id,source_id=source_id,generation_id=generation_id)
         if fact["operation"] == "SYSLOG":
             _verified_return_syslog(fact,payload,site_id=site_id,source_id=source_id,generation_id=generation_id)
+        if fact["operation"] == "MR_MESH_LINK":
+            _verified_return_mr_mesh(fact,payload,site_id=site_id,source_id=source_id,generation_id=generation_id)
         raw_items.append((member, payload))
     if len({name for name, _ in raw_items}) != len(raw_items):
         raise ValueError("returned Raw members must be unique")
@@ -1162,6 +1224,8 @@ def _read_package(path: Path) -> tuple[str, dict, list[dict], list[dict], dict[s
                 _verified_return_quick_ping(fact,payload,site_id=manifest["site_id"],source_id=manifest["source_id"],generation_id=manifest["generation_id"])
             if fact["operation"] == "SYSLOG":
                 _verified_return_syslog(fact,payload,site_id=manifest["site_id"],source_id=manifest["source_id"],generation_id=manifest["generation_id"])
+            if fact["operation"] == "MR_MESH_LINK":
+                _verified_return_mr_mesh(fact,payload,site_id=manifest["site_id"],source_id=manifest["source_id"],generation_id=manifest["generation_id"])
             raw[name] = payload
         if set(names) != required | set(raw):
             raise ValueError("machine transfer contains unreferenced Raw")
@@ -1819,6 +1883,10 @@ def _check_completed_return(site, host, package_id, fact, payload, record, *, so
         raise ValueError("machine transfer completed Tasks and History identities differ; no replay")
     # Verify the immutable structured table for operation types which have one.
     table, device_column, field, _, _ = _RETURN_OPERATIONS[fact["operation"]]
+    if fact["operation"]=="MR_MESH_LINK":
+        from netconsole.repositories.v2_persistent_mr_mesh_link import read_mr_mesh_observations
+        rows=_mr_mesh_host_rows(host,fact,payload,session=session,target=target,address_id=address_id,source_id=source_id,generation_id=generation_id,receipt_sha=item.raw_receipt_sha256)
+        read_mr_mesh_observations(host,rows)
     if fact["operation"] == "HEARTBEAT":
         from netconsole.repositories.v2_persistent_heartbeat_facts import read_native_heartbeat_fact
         expected = _host_heartbeat_row(host,fact,payload,session=session,target=target,address_id=address_id,
@@ -1872,6 +1940,10 @@ def import_machine_return(
         from netconsole.repositories.v2_integer_foundation import _verify_formal_syslog_schema
         with closing(site._open("history")) as db:
             _verify_formal_syslog_schema(db,"history")
+    if any(fact["operation"]=="MR_MESH_LINK" for fact in facts):
+        from netconsole.repositories.v2_persistent_mr_mesh_link import _qualify
+        with closing(site._open("history")) as db:
+            _qualify(db,site.site_id)
     ledger_path = _ledger_path(site)
     ledger = _read_ledger(ledger_path)
     same = next((item for item in ledger if item["package_id"] == package_id), None)
@@ -1994,6 +2066,10 @@ def import_machine_return(
                     address_id=address_id, source_id=source_id, generation_id=generation_id,
                     observed_at_ns=fact["observed_at_ns"], evidence=evidence, resources=fact["items"],
                 )
+            elif fact["operation"]=="MR_MESH_LINK":
+                from netconsole.repositories.v2_persistent_mr_mesh_link import publish_mr_mesh_observations
+                rows=_mr_mesh_host_rows(host,fact,raw[fact["raw_member"]],session=admission.session_id,target=target,address_id=address_id,source_id=source_id,generation_id=generation_id,receipt_sha=receipt_sha)
+                count=publish_mr_mesh_observations(host,rows)
             elif fact["operation"] == "HEARTBEAT":
                 from netconsole.repositories.v2_persistent_heartbeat_facts import publish_native_heartbeat_fact
                 expected = _host_heartbeat_row(host,fact,raw[fact["raw_member"]],session=admission.session_id,target=target,
