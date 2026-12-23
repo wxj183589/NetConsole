@@ -55,34 +55,44 @@ test('recover prior site with fresh readiness only when failed candidate is prov
   assert.deepEqual(unsafe.events, [['launch', a], ['window', a], ['close', a], ['launch', b]])
 })
 
-test('native title retains exact selected integer ID despite legacy renderer title', () => {
+test('native title shows verified selected site name despite legacy renderer title and refreshes a committed label', () => {
   const titles = []
-  let onPageTitle
+  let onPageTitle,changed
   const window = {
     setTitle: title => titles.push(title),
+    once:()=>undefined,
     on: (event, callback) => {
       assert.equal(event, 'page-title-updated')
       onPageTitle = callback
     },
   }
-  bindCatalogWindowTitle(window, { siteId: a }, 'product')
-  let prevented = false
-  onPageTitle({ preventDefault: () => { prevented = true } }, 'NetConsole v1.5.29 by wxj')
-  assert.equal(prevented, true)
-  assert.deepEqual(titles, Array(2).fill(`NetConsole V2 · 基础资料 · 局点 ${a}`))
-  bindCatalogWindowTitle(window, { siteId: b }, 'catalog')
-  assert.equal(titles.at(-1), `NetConsole V2 · 只读目录 · 局点 ${b}`)
+  const owner={siteId:a,siteChoices:[a,b],siteLabels:{[a]:'杭州9号线',[b]:'杭州10号线'},
+    onSiteLabelsChanged:fn=>{changed=fn;return ()=>undefined}}
+  bindCatalogWindowTitle(window,owner,'product')
+  let prevented=false
+  onPageTitle({preventDefault:()=>{prevented=true}},'NetConsole v1.5.29 by wxj')
+  assert.equal(prevented,true)
+  assert.deepEqual(titles,Array(2).fill('NetConsole V2 · 基础资料 · 杭州9号线'))
+  owner.siteLabels={[a]:'杭州9号线维护',[b]:'杭州10号线'}
+  changed()
+  assert.equal(titles.at(-1),'NetConsole V2 · 基础资料 · 杭州9号线维护')
+  bindCatalogWindowTitle(window,{siteId:b,siteChoices:[b]},'catalog')
+  assert.equal(titles.at(-1),'NetConsole V2 · 只读目录 · 局点名称未核实')
 })
 
-test('site menu always presents current exact ID, only roster alternatives select', () => {
-  const choices = []
-  const singleton = catalogSiteMenu({ siteId: a, siteChoices: [a] }, id => choices.push(id))
-  assert.deepEqual(singleton, { label: '局点', submenu: [{ label: `当前局点 ${a}`, enabled: false }] })
-  const menu = catalogSiteMenu({ siteId: b, siteChoices: [a, b] }, id => choices.push(id))
-  assert.equal(menu.submenu[0].label, `切换至局点 ${a}`)
+test('site menu shows trusted names and retains opaque IDs only for switch routing', () => {
+  const choices=[]
+  const singleton=catalogSiteMenu({siteId:a,siteChoices:[a]},id=>choices.push(id))
+  assert.equal(singleton.submenu[0].label,'当前局点：局点名称未核实')
+  const menu=catalogSiteMenu({siteId:b,siteChoices:[a,b],siteLabels:{[a]:'杭州9号线',[b]:'杭州10号线'}},id=>choices.push(id))
+  assert.equal(menu.submenu[0].label,'切换至：杭州9号线')
   menu.submenu[0].click()
-  assert.deepEqual(menu.submenu[1], { label: `当前局点 ${b}`, enabled: false })
-  assert.deepEqual(choices, [a])
+  assert.equal(menu.submenu[1].label,'当前局点：杭州10号线')
+  assert.equal(menu.submenu[1].enabled,false)
+  assert.deepEqual(choices,[a])
+  const duplicates=catalogSiteMenu({siteId:b,siteChoices:[a,b],siteLabels:{[a]:'局点',[b]:'局点'}},()=>{})
+  assert.equal(duplicates.submenu[0].label,'切换至：局点（同名 1）')
+  assert.equal(duplicates.submenu[1].label,'当前局点：局点（同名 2）')
 })
 
 test('Quick Ping native menu explains the independent operator path without authorizing', () => {

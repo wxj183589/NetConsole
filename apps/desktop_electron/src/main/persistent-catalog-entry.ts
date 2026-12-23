@@ -22,7 +22,7 @@ import { runStaticCatalogImport, runSelectedStaticImport } from '../../scripts/p
 import { runStaticCatalogExport, runSelectedStaticExport } from '../../scripts/persistent-catalog-export-action.mjs'
 import { runMachineReturnExport, runMachineTransferExport, runMachineTransferImport } from '../../scripts/persistent-machine-transfer-action.mjs'
 import { runTracksideApExcelExport } from '../../scripts/persistent-trackside-ap-export-action.mjs'
-import { bindCatalogWindowTitle, catalogCollectorSourcePreparationMenu, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, catalogSyslogPreparationMenu, catalogStaticImportPreparationMenu, requestReturnFromStoppedCopy, runCatalogSiteWindows } from '../../scripts/persistent-catalog-switch.mjs'
+import { bindCatalogWindowTitle, catalogSiteLabel, catalogCollectorSourcePreparationMenu, catalogNativeLaunchPreparationMenu, catalogQuickPingPreparationMenu, catalogSiteMenu, catalogSyslogPreparationMenu, catalogStaticImportPreparationMenu, requestReturnFromStoppedCopy, runCatalogSiteWindows } from '../../scripts/persistent-catalog-switch.mjs'
 import { promptFitApCredential } from './fit-ap-credential-dialog'
 import { saveNativeSftpDownload } from '../../scripts/persistent-sftp-download.mjs'
 import { uploadNativeSftpFile } from '../../scripts/persistent-sftp-upload.mjs'
@@ -835,6 +835,15 @@ async function presentPersistentCatalog(
   }
   const windowMenu = Menu.buildFromTemplate(menu)
   window.setMenu(windowMenu)
+  const releaseSiteLabels=owned.onSiteLabelsChanged?.(()=>{
+    if(window.isDestroyed())return
+    for(const siteId of owned.siteChoices){
+      const item=windowMenu.getMenuItemById(`site-choice-${siteId}`)
+      if(item)item.label=(siteId===owned.siteId?'当前局点：':'切换至：')+catalogSiteLabel(owned,siteId).replaceAll('&','&&')
+    }
+    window.setMenu(windowMenu)
+  })
+  if(releaseSiteLabels)window.once('closed',releaseSiteLabels)
   installWindowSecurity(window, () => [owned.baseUrl], () => [], false)
   window.webContents.on('will-navigate', (event, url) => { if (url !== target) event.preventDefault() })
   window.webContents.on('will-redirect', (event, url) => { if (url !== target) event.preventDefault() })

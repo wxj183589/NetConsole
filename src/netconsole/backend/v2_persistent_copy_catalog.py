@@ -81,6 +81,9 @@ def open_v2_stopped_copy_catalog(
         app.add_middleware(DesktopSessionMiddleware, token=session_token)
         app.state.begin_copy_shutdown = site.begin_shutdown
         app.state.wait_copy_drained = site.wait_drained
+        profile=IntegerCatalog(site).get_site_profile()
+        if profile is not None and isinstance(profile.display_name,str) and profile.display_name.strip() and len(profile.display_name)<=255 and all(ord(c)>=32 and ord(c)!=127 for c in profile.display_name):
+            app.state.verified_site_label=profile.display_name
         binding = {
             "model": "netconsole-v2-integer", "schema_version": 1,
             "site_id": encode_id(site.site_id), "launch_id": launch_id,
@@ -479,7 +482,8 @@ def serve_stopped_copy_from_parent(
 
         event(output, "listening", port=listener.getsockname()[1], site_id=str(enrollment.site_id),
               site_choices=[str(enrollment.site_id)], requested_launch_id=request["launch_id"],
-              launch_id=request["launch_id"], stopped_copy_readonly=True)
+              launch_id=request["launch_id"], stopped_copy_readonly=True,
+              **({"site_labels":{str(enrollment.site_id):app.state.verified_site_label}} if hasattr(app.state,"verified_site_label") else {}))
         Thread(target=stop, name="v2-copy-readonly-control", daemon=True).start()
         server.run(sockets=[listener])
         if not server.started or not clean_shutdown.is_set() or not app.state.wait_copy_drained():

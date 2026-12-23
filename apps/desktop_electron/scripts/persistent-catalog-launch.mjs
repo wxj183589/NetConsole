@@ -378,6 +378,10 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
   const copyReadonly = copyReaderDigest !== undefined
   let copyReaderScope
   let siteChoices = []
+  let siteLabels=Object.freeze({})
+  const siteLabelListeners=new Set()
+  const siteLabelValid=value=>typeof value==='string'&&value.trim().length>0&&value.length<=255&&!/[\u0000-\u001f\u007f]/u.test(value)
+  const onSiteLabelsChanged=listener=>{siteLabelListeners.add(listener);return ()=>siteLabelListeners.delete(listener)}
   let exportDirectory
   let tracksideApExport = false
   let stoppedSiteCopyTarget
@@ -1009,6 +1013,12 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               throw new Error('Stopped copy cannot expose source roster')
             }
             siteChoices = choices
+            if(msg.site_labels!==undefined){
+              if(!msg.site_labels||typeof msg.site_labels!=='object'||Array.isArray(msg.site_labels)||
+                Object.entries(msg.site_labels).some(([id,name])=>!siteChoices.includes(id)||!siteLabelValid(name)))
+                throw new Error('Invalid verified native site labels')
+              siteLabels=Object.freeze({...msg.site_labels})
+            }
             if (msg.copy_reader_scope !== undefined) {
               const candidate = msg.copy_reader_scope
               if (surface !== 'product' || !candidate || Object.keys(candidate).sort().join(',') !== 'digest,directory,origin_binding,site_id'
@@ -1187,6 +1197,11 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
               machineReturnOpticalResults = true
             }
           }
+        } else if(msg?.event==='site-label-updated'){
+          if(surface!=='product'||copyReadonly||announced===undefined||Object.keys(msg).sort().join(',')!=='event,launch_id,name,site_id'||
+              msg.site_id!==siteId||msg.launch_id!==launchId||!siteLabelValid(msg.name))throw new Error('Invalid verified site label update')
+          siteLabels=Object.freeze({...siteLabels,[siteId]:msg.name})
+          for(const listener of siteLabelListeners){try{listener(siteLabels)}catch{/* UI listener cannot change owner */}}
         } else if (msg?.event === 'static-upgrade-preview') {
           if (actionPending && msg.event === actionPending.event && msg.request_id === actionPending.requestId) {
             if (msg.status==='preview' && msg.preview_id===actionPending.requestId && Object.keys(msg).length===5) {
@@ -1283,6 +1298,7 @@ export async function launchApprovedCatalog(approved, { timeoutMs = 6000, reques
           const baseUrl = await confirmCatalogReadiness({ port: announced, token, launchId, siteId, signal: deadline, copyReadonly })
           if (!protocolFailure && !childExited) return Object.freeze({
             baseUrl, launchId, siteId, token, siteChoices: Object.freeze([...siteChoices]),
+            get siteLabels(){return siteLabels},onSiteLabelsChanged,
             getBackendStatus, onBackendStatusChanged, copyReadonly,
             get copyReaderScope(){return copyReaderScope},
             ...(selectedStaticExport ? { exportSelectedStatic } : {}),

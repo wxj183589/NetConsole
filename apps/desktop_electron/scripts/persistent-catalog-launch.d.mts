@@ -94,6 +94,8 @@ export interface OwnedPersistentCatalog {
   readonly siteId: string
   readonly token: string
   readonly siteChoices: readonly string[]
+  readonly siteLabels?: Readonly<Record<string,string>>
+  onSiteLabelsChanged?(listener:(labels:Readonly<Record<string,string>>)=>void):()=>void
   readonly copyReadonly: boolean
   readonly copyReaderScope?: Readonly<{ digest: string; siteId: string; directory: string; originBinding: string; selection?: Readonly<{directory:string;manifest_path:string}> }>
   readonly prepareCopyRecovery?: (directory:string,manifestPath:string,destinationParent:string)=>Promise<'failed'|'unconfirmed'|'exists'|Readonly<{

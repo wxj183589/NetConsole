@@ -1420,6 +1420,11 @@ def test_product_site_rename_formal_scope_duplicate_sibling_and_cold_persistence
     base={"display_name":"Renamed exact site","expected_name":previous,"confirmed":True}
     with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,
             runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app, TestClient(app) as client:
+        from netconsole.backend.v2_product_site_create import verified_product_site_labels
+        labels=verified_product_site_labels(owner)
+        assert labels=={str(selected):previous,str(sibling):duplicate}
+        events=[]
+        app.state.publish_site_label=events.append
         assert client.get("/api/v2/integer/ready",headers=headers).json()["site_rename_enabled"]
         assert client.put(path,params=params,json=base).status_code==401
         assert client.put(path,params={**params,"site_id":str(sibling)},headers=headers,json=base).status_code==409
@@ -1429,6 +1434,8 @@ def test_product_site_rename_formal_scope_duplicate_sibling_and_cold_persistence
         reply=client.put(path,params=params,headers=headers,json=base)
         assert reply.status_code==200,reply.text
         assert reply.json()["display_name"]=="Renamed exact site"
+        assert events==["Renamed exact site"]
+        assert verified_product_site_labels(owner)=={str(selected):"Renamed exact site",str(sibling):duplicate}
         assert client.put(path,params=params,headers=headers,json=base).status_code==400
         assert client.get("/api/v2/integer/catalog/site-profile",params={"site_id":str(selected)},headers=headers).json()["site_profile"]["display_name"]=="Renamed exact site"
     assert owner.static_receipt!=old

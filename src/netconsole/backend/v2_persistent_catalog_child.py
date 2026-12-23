@@ -14,7 +14,7 @@ from pathlib import Path
 import socket
 import sys
 from tempfile import NamedTemporaryFile
-from threading import Thread
+from threading import Thread, Lock
 from time import sleep
 from typing import TextIO
 
@@ -102,8 +102,14 @@ def _read_control(stream):
     return json.loads(line, object_pairs_hook=unique)
 
 
+_EVENT_LOCK=Lock()
+
+
 def _event(output, event, **fields):
-    print(json.dumps({"event": event, **fields}, separators=(",", ":")), file=output, flush=True)
+    # Route-originated, committed display updates must not interleave with
+    # any other owned child protocol output.
+    with _EVENT_LOCK:
+        print(json.dumps({"event": event, **fields}, ensure_ascii=False, separators=(",", ":")), file=output, flush=True)
 
 
 def _mount_fixed_renderer(app, *, bundled_root: Path | None = None) -> None:
@@ -1742,8 +1748,19 @@ def serve_from_parent(
                         request_shutdown()
                     server.should_exit = True
 
+            site_labels={}
+            if runtime_admission is not None:
+                from netconsole.backend.v2_product_site_create import verified_product_site_labels
+                try:
+                    site_labels={key:value for key,value in verified_product_site_labels(runtime_admission).items() if key in site_choices}
+                except (OSError,ValueError,RuntimeError,sqlite3.DatabaseError):
+                    pass
+                def publish_site_label(name):
+                    _event(output,"site-label-updated",site_id=str(site_id),launch_id=request["launch_id"],name=name)
+                app.state.publish_site_label=publish_site_label
+
             _event(output, "listening", port=listener.getsockname()[1], **(
-                {"site_id": str(site_id), "site_choices": site_choices} if is_fixed else {}
+                {"site_id": str(site_id), "site_choices": site_choices,**({"site_labels":site_labels} if runtime_admission is not None else {})} if is_fixed else {}
             ), **(
                 {"launch_id": request["launch_id"], "requested_launch_id": requested_launch}
                 if product_approval_provider is not None else {}

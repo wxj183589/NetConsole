@@ -1,19 +1,31 @@
-/** Render only the exact protected selection and roster supplied by the owned child. */
+/** Verified labels are presentation only; opaque integers still own the native switch. */
+export function catalogSiteLabel(owned,siteId){
+  const label=owned.siteLabels?.[siteId]
+  const choices=owned.siteChoices??[siteId]
+  if(typeof label!=='string'||!label.trim()){
+    return choices.length>1?`名称未核实（局点 ${choices.indexOf(siteId)+1}）`:'局点名称未核实'
+  }
+  const same=choices.filter(id=>owned.siteLabels?.[id]===label)
+  return same.length>1?`${label}（同名 ${same.indexOf(siteId)+1}）`:label
+}
+
 export function bindCatalogWindowTitle(window, owned, surface) {
-  const title = `NetConsole V2 · ${owned.copyReadonly ? '整站副本 · 只读' : surface === 'product' ? '基础资料' : '只读目录'} · 局点 ${owned.siteId}`
-  window.setTitle(title)
+  const update=()=>window.setTitle(`NetConsole V2 · ${owned.copyReadonly ? '整站副本 · 只读' : surface === 'product' ? '基础资料' : '只读目录'} · ${catalogSiteLabel(owned,owned.siteId)}`)
+  update()
   window.on('page-title-updated', event => {
     event.preventDefault()
-    window.setTitle(title)
+    update()
   })
+  const release=owned.onSiteLabelsChanged?.(update)
+  if(release)window.once('closed',release)
 }
 
 export function catalogSiteMenu(owned, selectSite) {
   return {
     label: '局点',
     submenu: owned.siteChoices.map(siteId => siteId === owned.siteId
-      ? { label: `当前局点 ${siteId}`, enabled: false }
-      : { label: `切换至局点 ${siteId}`, click: () => selectSite(siteId) }),
+      ? { id:`site-choice-${siteId}`,label: `当前局点：${catalogSiteLabel(owned,siteId).replaceAll('&','&&')}`, enabled: false }
+      : { id:`site-choice-${siteId}`,label: `切换至：${catalogSiteLabel(owned,siteId).replaceAll('&','&&')}`, click: () => selectSite(siteId) }),
   }
 }
 

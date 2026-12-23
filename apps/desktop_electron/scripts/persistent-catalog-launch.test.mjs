@@ -1269,9 +1269,10 @@ input.on('line',line=>{
    res.setHeader('Cache-Control','no-store')
    res.end(JSON.stringify({model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',site_id:copy?'9':'8',launch_id:initial.launch_id,...(copy?{stopped_copy_readonly:true}:{})}))
   })
-  server.listen(0,'127.0.0.1',()=>emit({event:'listening',port:server.address().port,site_id:copy?'9':'8',site_choices:[copy?'9':'8'],requested_launch_id:initial.launch_id,launch_id:initial.launch_id,...(copy?{stopped_copy_readonly:true}:{selected_stopped_copy:true})}))
+  server.listen(0,'127.0.0.1',()=>emit({event:'listening',port:server.address().port,site_id:copy?'9':'8',site_choices:[copy?'9':'8'],site_labels:copy?{'9':'备份局点'}:{'8':'原局点'},requested_launch_id:initial.launch_id,launch_id:initial.launch_id,...(copy?{stopped_copy_readonly:true}:{selected_stopped_copy:true})}))
  }else if(msg.command==='preview-copy-recovery'){
    const valid=msg.site_id==='8'&&msg.launch_id===initial.launch_id&&msg.directory&&msg.manifest_path&&msg.destination_parent
+   if(valid)emit({event:'site-label-updated',site_id:'8',launch_id:initial.launch_id,name:'更名后的局点'})
    emit({event:'copy-recovery-preview',request_id:msg.request_id,status:valid?'prepared':'failed',...(valid?{preview:{site_id:'9',target:msg.destination_parent+'/new-copy',manifest_sha256:'e'.repeat(64)}}:{})})
  }else if(msg.command==='apply-copy-recovery'){
    emit({event:'copy-recovery-apply',request_id:msg.request_id,status:msg.preview_id?'saved':'failed'})
@@ -1296,7 +1297,12 @@ input.on('line',line=>{
       },
       present:async owner=>{
         if(owners.length===1){
+          assert.equal(owner.siteLabels['8'],'原局点')
+          const updates=[];const unsubscribe=owner.onSiteLabelsChanged(labels=>updates.push(labels['8']))
           const recovery=await owner.prepareCopyRecovery(directory,manifest,root)
+          unsubscribe()
+          assert.deepEqual(updates,['更名后的局点'])
+          assert.equal(owner.siteLabels['8'],'更名后的局点')
           assert.equal(recovery.target,join(root,'new-copy'))
           assert.equal(await recovery.run(),'saved')
           assert.equal(await recovery.run(),'failed')
@@ -1310,6 +1316,7 @@ input.on('line',line=>{
           return 'copy:'+digest
         }
         assert.equal(owner.copyReadonly,true)
+        assert.equal(owner.siteLabels['9'],'备份局点')
         assert.equal(owner.previewSelectedCopyReader,undefined)
         assert.equal(owner.prepareSelectedStoppedCopy,undefined)
         assert.equal(owner.prepareCopyRecovery,undefined)

@@ -1977,6 +1977,12 @@ def open_v2_persistent_catalog(
                 saved=mutate(owner,lambda site:rename_product_site(owner,site,name=payload["display_name"],expected_name=payload["expected_name"]))
             except ValueError as exc:
                 raise HTTPException(400,str(exc),headers=_NO_STORE) from exc
+            publish_label=getattr(app.state,"publish_site_label",None)
+            if callable(publish_label):
+                try:
+                    publish_label(saved)
+                except (OSError,RuntimeError):
+                    pass  # Already committed, UI can reread current label.
             return {**binding,"display_name":saved}
 
         @app.post("/api/v2/integer/catalog/sites")

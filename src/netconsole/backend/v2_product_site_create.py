@@ -117,11 +117,12 @@ def hold_other_site_labels(runtime,name):
     if not ids:
         if selected.site_id!=primary_id:
             raise PermissionError("selected secondary namespace missing")
-        yield
+        yield {}
         return
     roster=read_fixed_catalog_roster(operator,primary_id)
     if set(roster)!=set(ids) or selected.site_id!=primary_id and roster.get(selected.site_id)!=runtime._selection.location:
         raise PermissionError("site label roster changed")
+    labels={}
     with writer.pin_persistent_windows_root(selected.root) as root,ExitStack() as held:
         if (root.volume_id,root.file_id)!=(selected.root_volume_id,selected.root_file_id):
             raise PermissionError("site label root changed")
@@ -159,7 +160,32 @@ def hold_other_site_labels(runtime,name):
                 raise PermissionError("registered site profile missing")
             if profile.display_name==name:
                 raise ValueError("a site with this name already exists")
-        yield
+            labels[str(site_id)]=profile.display_name
+        yield labels
+
+
+def verified_product_site_labels(runtime):
+    """Only authoritative current/registered native labels, not path matching."""
+    from netconsole.repositories.v2_integer_catalog import IntegerCatalog
+    from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
+    from netconsole.backend.v2_persistent_catalog_writer import _static_snapshot
+    with runtime.hold_site() as (site,_,__),site.transaction_guard():
+        selected=runtime.static_receipt
+        if sha256(_static_snapshot(PersistentIntegerSite(selected.root,selected.site_id))).hexdigest()!=selected.static_snapshot_sha256:
+            raise PermissionError("current site label does not match native receipt")
+        profile=IntegerCatalog(site).get_site_profile()
+        if profile is None:
+            raise PermissionError("registered current site profile missing")
+        labels={str(site.site_id):profile.display_name}
+    try:
+        with hold_other_site_labels(runtime,None) as siblings:
+            labels.update(siblings)
+    except (OSError,ValueError,RuntimeError):
+        # An uncertain sibling does not stop the current product or tell a
+        # user that a guessed folder name is authoritative.
+        pass
+    return {key:value for key,value in labels.items() if isinstance(value,str) and value.strip() and len(value)<=255
+            and all(ord(c)>=32 and ord(c)!=127 for c in value)}
 
 
 def rename_product_site(runtime,site,*,name,expected_name):
