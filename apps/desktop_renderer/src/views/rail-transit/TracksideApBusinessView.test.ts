@@ -65,6 +65,7 @@ const platformMocks = vi.hoisted(() => ({
   runtimeBinding: undefined as { siteId: string; launchId: string } | undefined,
   v2NativeCollectionScopes: [] as { operation: 'fit-ap' | 'switch-lldp' | 'switch-port-inventory' | 'ac-fit-ap-resources'; deviceId: string; addressId: string }[],
   v2RuntimeCollectionOperations: [] as Array<'fit-ap'>,
+  v2LocalSshConfiguration:false,
   requestV2NativeCollection: vi.fn(),
   v2OpticalBatch: false, startV2OpticalBatch: vi.fn(), getOpticalBatch: vi.fn(), stopOpticalBatch: vi.fn(),
 }))
@@ -107,6 +108,7 @@ vi.mock('../../platform/runtime', () => ({
     integerPersistentReadOnly: platformMocks.runtimeBinding,
     v2NativeCollectionScopes: platformMocks.v2NativeCollectionScopes,
     v2RuntimeCollectionOperations: platformMocks.v2RuntimeCollectionOperations,
+    v2LocalSshConfiguration:platformMocks.v2LocalSshConfiguration,
     v2OpticalBatch: platformMocks.v2OpticalBatch,
   }),
   onPlatformRuntimeStatusChanged: () => () => undefined,
@@ -623,6 +625,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     platformMocks.runtimeBinding = undefined
     platformMocks.v2NativeCollectionScopes = []
     platformMocks.v2RuntimeCollectionOperations = []
+    platformMocks.v2LocalSshConfiguration=false
     platformMocks.v2OpticalBatch = false
     platformMocks.startV2OpticalBatch.mockReset()
     platformMocks.getOpticalBatch.mockReset()
@@ -829,6 +832,7 @@ describe('TracksideApBusinessView mounted behavior', () => {
     const b = { siteId: '9007199254740994', launchId: 'b'.repeat(32) }
     platformMocks.hostType = 'electron'
     platformMocks.runtimeBinding = a
+    platformMocks.v2LocalSshConfiguration=true
     setSiteContextMode('v2-product')
     setActiveSiteContext({ site_id: a.siteId, revision: a.launchId })
     const base: NativeRow = {
@@ -877,6 +881,16 @@ describe('TracksideApBusinessView mounted behavior', () => {
     expect(copied).toContain('Ambiguous AP')
     expect(copied).not.toContain('Measured zero AP')
     expect(copied).not.toContain('No RX AP')
+    await buttons(wrapper,'导出本页显示 Excel')[0].trigger('click')
+    await flushPromises()
+    expect(platformMocks.downloadBackendResource).toHaveBeenLastCalledWith(expect.objectContaining({
+      apiPath:'/api/v2/integer/catalog/trackside-ap/export',query:{site_id:a.siteId,requested_launch_id:a.launchId,mode:'selected',selected_ids:'11'}}))
+    await buttons(wrapper,'选择本页 AP')[0].trigger('click')
+    await buttons(wrapper,'导出已选 AP Excel（最多64）')[0].trigger('click')
+    await flushPromises()
+    expect(platformMocks.downloadBackendResource).toHaveBeenLastCalledWith(expect.objectContaining({
+      apiPath:'/api/v2/integer/catalog/trackside-ap/export',query:{site_id:a.siteId,requested_launch_id:a.launchId,mode:'selected',selected_ids:'11'}}))
+
     await filters[2].setValue('not_observed')
     expect(wrapper.getComponent(NcDataTableStub).props('data')).toEqual([])
     await filters[2].setValue('')

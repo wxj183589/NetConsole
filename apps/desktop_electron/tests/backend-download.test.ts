@@ -87,6 +87,18 @@ describe('backend download manager', () => {
     await rm(target)
     expect((await manager.download(validatePersistentArtifactRequest({...request,query:{...query,ac_id:'17',mode:'all'}},scope))).status).toBe('saved')
     expect(await readFile(target)).toEqual(bytes)
+    await rm(target)
+    const observation={apiPath:'/api/v2/integer/catalog/ac-fit-ap-resources/export',suggestedName:'report.xlsx',
+      query:{...query,ac_id:'17',address_id:'21',role:'BACKUP',address:'192.0.2.15',source_id:'2',generation_id:'3',observed_at_ns:'101',evidence:'a'.repeat(64)}}
+    expect(()=>validatePersistentArtifactRequest({...observation,query:{...observation.query,evidence:'bad'}},scope)).toThrow()
+    expect((await manager.download(validatePersistentArtifactRequest(observation,scope))).status).toBe('saved')
+    expect(await readFile(target)).toEqual(bytes)
+    await rm(target)
+    const trackside={apiPath:'/api/v2/integer/catalog/trackside-ap/export',suggestedName:'report.xlsx',query:{...query,mode:'selected',selected_ids:'21,22'}}
+    expect(()=>validatePersistentArtifactRequest({...trackside,query:{...trackside.query,station:'wrong'}},scope)).toThrow()
+    expect(()=>validatePersistentArtifactRequest({...trackside,query:{...query,mode:'filtered'}},scope)).toThrow()
+    expect((await manager.download(validatePersistentArtifactRequest(trackside,scope))).status).toBe('saved')
+    expect(await readFile(target)).toEqual(bytes)
     await manager.shutdown()
     const rawTarget=resolve(directory,'task.raw')
     const raw=new BackendDownloadManager({backend:{getRuntimeInfo:()=>({baseUrl:server.origin,apiToken:'f'.repeat(48)})},

@@ -718,6 +718,11 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     expect(wrapper.get('[data-testid="native-ac-resource-snapshot"]').text()).toContain('TEST AP')
     expect(wrapper.get('[data-testid="native-ac-resource-snapshot"]').text()).toContain('00:11:22:33:44:55')
     expect(wrapper.get('[data-testid="native-ac-resource-current"]').text()).toContain('备用 192.0.2.9')
+    await findButton('导出本次完整采集快照 Excel').trigger('click');await flushPromises()
+    expect(mocks.download).toHaveBeenCalledWith(expect.objectContaining({apiPath:'/api/v2/integer/catalog/ac-fit-ap-resources/export',
+      query:{site_id:scope.siteId,requested_launch_id:scope.launchId,ac_id:String(ac.device_id),address_id:'99',
+        role:'BACKUP',address:'192.0.2.9',source_id:'1',generation_id:'1',observed_at_ns:'101',evidence:'a'.repeat(64)}}))
+
     const acAddressSelect = wrapper.find('select[data-native-select="选择 AC 资源管理地址"]')
     expect((acAddressSelect.element as HTMLSelectElement).value).toBe('99')
     mocks.requestNativeCollection.mockResolvedValueOnce({status:'unconfirmed'})
