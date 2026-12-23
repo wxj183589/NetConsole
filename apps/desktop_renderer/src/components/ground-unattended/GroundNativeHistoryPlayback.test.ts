@@ -830,3 +830,24 @@ it('uses actual registered segment device candidates then the exact native addre
  expect(mocks.index.mock.calls.length).toBe(oldIndexCalls)
  wrapper.unmount()
 })
+
+it('retains two explicitly selected addresses for one exact multi-address save, not the visible page', async()=>{
+  mocks.ready.mockResolvedValue({...wire,status:'ready',profile:'persistent-readonly',model:'netconsole-v2-integer',schema_version:1,enrolled_history_read:true})
+  mocks.detail.mockResolvedValue({...wire,device,addresses:{items:[{address_id:13,address:'10.0.0.3',role:'BACKUP'},{address_id:14,address:'10.0.0.4',role:'PRIMARY'}],has_more:false,next_cursor:null}})
+  const wrapper=open();await flushPromises()
+  wrapper.findAllComponents({name:'ElSelect'})[1]!.vm.$emit('update:modelValue','17');await flushPromises()
+  wrapper.findAllComponents({name:'ElSelect'})[2]!.vm.$emit('update:modelValue','13');await flushPromises()
+  const button=(label:string)=>wrapper.findAll('button').find(item=>item.text()===label)!
+  await button('加入多地址范围').trigger('click')
+  wrapper.findAllComponents({name:'ElSelect'})[2]!.vm.$emit('update:modelValue','14');await flushPromises()
+  await button('加入多地址范围').trigger('click')
+  wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]);await flushPromises()
+  await button('导出所选多地址 Raw/Facts').trigger('click');await flushPromises()
+  expect(mocks.download).toHaveBeenCalledOnce()
+  expect(mocks.download.mock.calls[0]?.[0].query).toEqual({site_id:'19',requested_launch_id:binding.launchId,operation:'QUICK_PING',
+    from_at:'2026-12-21T00:00:00.000Z',before_at:'2026-12-22T00:00:00.000Z',format:'json',targets:'[["17","13"],["17","14"]]'})
+  expect(wrapper.text()).toContain('多地址 V2 Raw/Facts 对账文件已保存')
+  siteContextState.value='switching';await flushPromises()
+  expect(wrapper.find('[aria-label="多地址连续时间范围导出"]').exists()).toBe(false)
+  wrapper.unmount()
+})

@@ -31,3 +31,14 @@ describe('v2UnattendedHistoryDownloadRequest', () => {
     expect(() => v2UnattendedHistoryDownloadRequest({ ...base, operation: 'SYSLOG', deviceId: '17', addressId: '13' })).toThrow('不接受设备或地址')
   })
 })
+
+it('encodes only explicit distinct multi-address QP/HB targets and never widens Syslog', () => {
+  const targets=[{deviceId:'17',addressId:'13'},{deviceId:'17',addressId:'14'}]
+  const request=v2UnattendedHistoryDownloadRequest({...base,operation:'HEARTBEAT',targets})
+  expect(JSON.parse(request.query!.targets!)).toEqual([['17','13'],['17','14']])
+  expect(request.query).not.toHaveProperty('device_id')
+  expect(request.query).not.toHaveProperty('address_id')
+  expect(()=>v2UnattendedHistoryDownloadRequest({...base,operation:'SYSLOG',targets})).toThrow('多地址')
+  expect(()=>v2UnattendedHistoryDownloadRequest({...base,operation:'QUICK_PING',targets:[targets[0]!,targets[0]!]})).toThrow('多地址')
+  expect(()=>v2UnattendedHistoryDownloadRequest({...base,operation:'QUICK_PING',targets,deviceId:'17'})).toThrow('多地址')
+})

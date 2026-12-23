@@ -64,6 +64,40 @@ const exportNotice = ref('')
 const exporting = ref(false)
 const syslogSiteExportConfirmed = ref(false)
 let exportGeneration = 0
+type MultiTarget = {deviceId:string;addressId:string;name:string;address:string;role:'PRIMARY'|'BACKUP'}
+const multiTargets = ref<MultiTarget[]>([])
+const multiEnabled = computed(() => enrolledHistory.value && !unassociatedMode.value && kind.value !== 'SYSLOG')
+const canAddMulti = computed(() => multiEnabled.value && !catalogLoading.value && !exporting.value && !!selectedAddress.value && !!selectedDevice.value
+  && multiTargets.value.length < 16 && !multiTargets.value.some(t=>t.deviceId===deviceId.value&&t.addressId===addressId.value))
+function addMultiTarget(){
+  const d=selectedDevice.value,a=selectedAddress.value
+  if(!canAddMulti.value||!d||!a||(a.role!=='PRIMARY'&&a.role!=='BACKUP'))return
+  multiTargets.value=[...multiTargets.value,{deviceId:deviceId.value,addressId:addressId.value,name:d.name,address:a.address,role:a.role}]
+}
+function removeMultiTarget(index:number){multiTargets.value=multiTargets.value.filter((_,i)=>i!==index)}
+const multiExportSelection = computed(() => {
+  const binding=scope.value,[start,end]=range.value||[]
+  if(!binding||!multiEnabled.value||!multiTargets.value.length||!(start instanceof Date)||!(end instanceof Date)
+    ||!Number.isFinite(start.getTime())||!Number.isFinite(end.getTime())||end<=start||end.getTime()-start.getTime()>31*86_400_000
+    ||kind.value==='SYSLOG')return undefined
+  return {...binding,operation:kind.value,from:start.toISOString(),before:end.toISOString(),
+    targets:multiTargets.value.map(({deviceId,addressId})=>({deviceId,addressId}))}
+})
+async function exportMultiHistory(){
+  const requested=multiExportSelection.value
+  if(!requested||!visible||exporting.value||catalogLoading.value)return
+  const generation=exportGeneration
+  const stillCurrent=()=>visible&&exportGeneration===generation&&multiExportSelection.value===requested
+    && trustedScope()?.siteId===requested.siteId&&trustedScope()?.launchId===requested.launchId
+  if(!stillCurrent())return
+  exporting.value=true;exportNotice.value=''
+  try{
+    const result=await downloadBackendResource(v2UnattendedHistoryDownloadRequest(requested))
+    if(stillCurrent())exportNotice.value=result.status==='saved'?'多地址 V2 Raw/Facts 对账文件已保存。':
+      result.status==='cancelled'?'已取消多地址导出。':result.status==='started'?'已发起保存，尚未确认完成。':result.error||'多地址导出未完成。'
+  }catch(cause){if(stillCurrent())exportNotice.value=cause instanceof Error?cause.message:String(cause)}
+  finally{exporting.value=false}
+}
 const rangeReview = ref<HistoryReviewResult>()
 const rangeReviewKind = ref<HistoryKind | 'SYSLOG'>()
 const reviewing = computed(() => rangeReview.value?.status === 'RUNNING')
@@ -195,6 +229,7 @@ function clearHistory() {
   clearFacts()
 }
 function reset() {
+  multiTargets.value=[]
   locationRequest?.abort();locationRequest=undefined;locationChoices.value=undefined;locationKey.value='';locationLoading.value=false;locationError.value=''
   priorQueriedRange.value = undefined
   catalogRequest?.abort(); catalogRequest = undefined; scope.value = undefined; stoppedCopy.value = false; enrolledHistory.value = false; unassociatedMode.value = false; approvedPrefilled.value = false; range.value = []; if (kind.value === 'SYSLOG') kind.value = 'QUICK_PING'; devices.value = []; deviceNext.value = null
@@ -304,6 +339,7 @@ async function loadLocationChoices(){
   finally{if(locationRequest===controller)locationLoading.value=false}
 }
 async function selectLocation(){
+  multiTargets.value=[]
   const expected=scope.value
   if(!expected)return
   deviceId.value='';clearHistory();approvedPrefilled.value=false;deviceCursors.value=[undefined];devicePage.value=0
@@ -605,7 +641,8 @@ async function copyCurrentPage() {
   } catch { if (current(requested, controller) && queryScope.value === requested) copyNotice.value = '复制当前页失败。' }
   finally { copying.value = false }
 }
-watch(kind, value => { if (value !== 'SYSLOG') unassociatedMode.value = false }, {flush:'sync'})
+watch(kind, value => { if (value !== 'SYSLOG') unassociatedMode.value = false; else multiTargets.value=[] }, {flush:'sync'})
+watch(multiTargets,()=>{exportGeneration+=1;exportNotice.value=''}, {flush:'sync'})
 function toggleUnassociatedMode() {
   if (!pagedSyslog.value || !scope.value || kind.value !== 'SYSLOG') return
   clearHistory(); unassociatedMode.value = !unassociatedMode.value
@@ -646,6 +683,18 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <el-button v-if="exportSelection" :disabled="catalogLoading || exporting || (exportSelection.operation === 'SYSLOG' && !syslogSiteExportConfirmed)" :loading="exporting" @click="exportV2History">{{ exportSelection.operation === 'SYSLOG' ? '导出整站 Syslog Raw/Facts' : '导出 V2 Raw/Facts' }}</el-button>
       <el-button v-if="canRestoreQueriedRange" :disabled="loading" @click="restoreQueriedRange">返回上次查询区间</el-button>
     </div>
+    <section v-if="multiEnabled" class="playback-boundary" aria-label="多地址连续时间范围导出">
+      <el-button :disabled="!canAddMulti" @click="addMultiTarget">加入多地址范围</el-button>
+      <span> 已选 {{multiTargets.length}} / 16 个明确管理地址；按上方来源、共同接收时间窗导出，不包含其他地址。</span>
+      <ul v-if="multiTargets.length">
+        <li v-for="(target,index) in multiTargets" :key="target.deviceId+':'+target.addressId">
+          {{target.name}} · {{addressLabel(target.role)}} · {{target.address}}
+          <el-button :disabled="exporting" @click="removeMultiTarget(index)">移除</el-button>
+        </li>
+      </ul>
+      <el-button v-if="multiTargets.length" :disabled="!multiExportSelection || catalogLoading || exporting" :loading="exporting" @click="exportMultiHistory">导出所选多地址 Raw/Facts</el-button>
+      <p v-if="multiTargets.length">先停止采集再导出。全部范围统一核验证据；不会将已显示页或部分成功记录冒充完整导出。无事实记录不代表丢包；工程归属不代表历史位置。</p>
+    </section>
     <GroundNativeCombinedHistory v-if="combined && combinedTarget && pagedSyslog" :target="combinedTarget" :copied="stoppedCopy" :mr-eligible="selectedDevice?.kind === 'mr'" :ac-eligible="selectedDevice?.kind === 'ac'" @detail="readHistoryFact" @clear-detail="clearFacts" />
     <GroundCopyUnassociatedSyslog v-if="unassociatedMode && pagedSyslog && scope" :scope="scope" :range="range" :enrolled="enrolledHistory" />
     <label v-if="exportSelection?.operation === 'SYSLOG'" class="playback-boundary">
@@ -654,7 +703,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
     </label>
     <p v-if="enrolledHistory && exportSelection" class="playback-boundary">按实际接收时间导出全部选定范围内已提交且原始证据完整的事实；不代表枚举未提交或缺失记录。Syslog 原始封段及快速 Ping 完整运行不可拆分，若边界截断，请扩大时间范围后重试。超出文件或记录上限时不会保存部分结果。</p>
     <p v-if="locationError" role="alert">{{locationError}}</p>
-    <p v-if="locationChoices" class="playback-boundary">工程位置筛选依据当前登记关系：车站仅筛选该组织树内设备；区间仅筛选明确登记的 FIT-AP。{{location ? '当前选择：'+location.label+'。' : ''}}选择后继续指定一台实际设备、管理地址及接收时间窗；不是整站/区间所有设备的历史汇总或批量导出。当前工程归属不是历史时刻位置，不推断车辆、邻站或历史漫游关系；未登记设备不自动纳入。</p>
+    <p v-if="locationChoices" class="playback-boundary">工程位置筛选依据当前登记关系：车站仅筛选该组织树内设备；区间仅筛选明确登记的 FIT-AP。{{location ? '当前选择：'+location.label+'。' : ''}}选择后继续指定实际设备、管理地址及接收时间窗；可逐个加入明确多地址导出范围，不等同整站/区间所有设备的历史汇总。当前工程归属不是历史时刻位置，不推断车辆、邻站或历史漫游关系；未登记设备不自动纳入。</p>
     <p v-if="approvedPrefilled" class="playback-boundary">已选定当前局点独立登记的历史范围，可直接查询或搜索其他设备；实际查询仍按已批准范围核验。</p>
     <p class="playback-boundary">历史回放只读已落盘数据；时间选择器按本机时区，列表以北京时间显示，时间范围最长 31 天，结束时间不含在查询内。索引仅列出已提交事实，不枚举仅原始输出或缺失记录，不能据此推断丢包、在线状态或历史 IP。</p>
     <el-alert v-if="error" :title="error" type="error" :closable="false" />

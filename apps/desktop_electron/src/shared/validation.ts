@@ -129,7 +129,7 @@ const DOWNLOAD_ENDPOINTS = [
   { pattern: /^\/api\/v2\/integer\/catalog\/trackside-ap\/export$/,query:new Set(['site_id','requested_launch_id','mode','selected_ids','ap_name','station','station_id','organization_id','include_descendants']),required:new Set(['site_id','requested_launch_id','mode']) },
   { pattern: /^\/api\/v2\/integer\/catalog\/fit-ap-inventory\/export$/, query: new Set(['site_id','requested_launch_id','ac_id','mode','search','org_id','unassigned','selected_ids']), required: new Set(['site_id','requested_launch_id','ac_id','mode']) },
   { pattern: /^\/api\/v2\/integer\/history-index\/wmesh-event-export$/, query: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','event_type','mac','mac_field','keyword','format']), required: new Set(['site_id','requested_launch_id','device_id','address_id','role','from_at','before_at','event_type','format']) },
-  { pattern: /^\/api\/v2\/integer\/unattended\/history\/export$/, query: new Set(['site_id', 'requested_launch_id', 'operation', 'from_at', 'before_at', 'format', 'device_id', 'address_id']), required: new Set(['site_id', 'requested_launch_id', 'operation', 'from_at', 'before_at', 'format']) },
+  { pattern: /^\/api\/v2\/integer\/unattended\/history\/export$/, query: new Set(['site_id', 'requested_launch_id', 'operation', 'from_at', 'before_at', 'format', 'device_id', 'address_id', 'targets']), required: new Set(['site_id', 'requested_launch_id', 'operation', 'from_at', 'before_at', 'format']) },
   { pattern: new RegExp(`^/api/rail-transit/ground-unattended/artifacts/${GROUND_ARCHIVE_ID}/download$`), query: new Set<string>(), required: new Set<string>() },
   { pattern: new RegExp(`^/api/rail-transit/ground-unattended/artifacts/${GROUND_ARCHIVE_ID}/summary-download$`), query: new Set<string>(), required: new Set<string>() },
   { pattern: /^\/api\/rail-transit\/base-data\/station-template$/, query: new Set(['site_id']), required: new Set<string>() },
@@ -1163,7 +1163,7 @@ function validateArtifactEndpoint(apiPath: string, query: Record<string, string>
     }
   }
   if (apiPath === '/api/v2/integer/unattended/history/export') {
-    validateNativeUnattendedExportScope(query)
+    validateNativeUnattendedExportScope(query, true)
   }
   if (apiPath === '/api/v2/integer/history-index/mesh-observation-export') {
     validateNativeUnattendedExportScope({...query,operation:'QUICK_PING'})
@@ -1186,7 +1186,7 @@ function validateArtifactEndpoint(apiPath: string, query: Record<string, string>
 
 }
 
-function validateNativeUnattendedExportScope(query: Record<string, string>): void {
+function validateNativeUnattendedExportScope(query: Record<string, string>, allowTargets = false): void {
   const validId = (value: string | undefined): boolean => Boolean(value && /^[1-9][0-9]{0,18}$/.test(value) && BigInt(value) <= 9223372036854775807n)
   const exactUtc = (value: string): number => {
     if (!/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/.test(value)) return NaN
@@ -1194,12 +1194,21 @@ function validateNativeUnattendedExportScope(query: Record<string, string>): voi
     return Number.isFinite(millis) && new Date(millis).toISOString() === value ? millis : NaN
   }
   const from = exactUtc(query.from_at), before = exactUtc(query.before_at)
+  let validTargets = false
+  if ('targets' in query && allowTargets && !('device_id' in query) && !('address_id' in query)) {
+    try {
+      const targets: unknown = JSON.parse(query.targets)
+      validTargets = Array.isArray(targets) && targets.length >= 1 && targets.length <= 16
+        && targets.every(t => Array.isArray(t) && t.length === 2 && t.every(id => typeof id === 'string' && validId(id)))
+        && new Set(targets.map(t => t.join(':'))).size === targets.length
+    } catch { validTargets = false }
+  }
   if (!validId(query.site_id) || !/^[a-f0-9]{32}$/.test(query.requested_launch_id)
     || query.format !== 'json' || !Number.isFinite(from) || !Number.isFinite(before)
     || from < 0 || before > 9223372036854 || before <= from || before - from > 31 * 86_400_000
     || (query.operation === 'HEARTBEAT' || query.operation === 'QUICK_PING'
-      ? !validId(query.device_id) || !validId(query.address_id)
-      : query.operation !== 'SYSLOG' || 'device_id' in query || 'address_id' in query)) {
+      ? ('targets' in query ? !validTargets : !validId(query.device_id) || !validId(query.address_id))
+      : query.operation !== 'SYSLOG' || 'device_id' in query || 'address_id' in query || 'targets' in query)) {
     throw new TypeError('invalid native V2 unattended export scope')
   }
 }

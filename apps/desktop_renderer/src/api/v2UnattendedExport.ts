@@ -10,11 +10,19 @@ export interface V2UnattendedExportSelection {
   before: string
   deviceId?: string
   addressId?: string
+  targets?: readonly { deviceId: string; addressId: string }[]
 }
 
 export function v2UnattendedHistoryDownloadRequest(selection: V2UnattendedExportSelection): BackendDownloadRequest {
   if (!selection.siteId || !selection.launchId || !selection.from || !selection.before) throw new Error('V2 导出缺少局点或时间范围')
-  if (selection.operation !== 'SYSLOG' && (!selection.deviceId || !selection.addressId)) throw new Error('V2 导出缺少整数设备或地址')
+  const targets = selection.targets
+  if (targets !== undefined) {
+    const validId = (id: string) => /^[1-9][0-9]{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n
+    if (selection.operation === 'SYSLOG' || selection.deviceId !== undefined || selection.addressId !== undefined
+      || targets.length < 1 || targets.length > 16 || targets.some(t => !validId(t.deviceId) || !validId(t.addressId))
+      || new Set(targets.map(t => t.deviceId + ':' + t.addressId)).size !== targets.length) throw new Error('V2 多地址导出范围无效')
+  }
+  if (targets === undefined && selection.operation !== 'SYSLOG' && (!selection.deviceId || !selection.addressId)) throw new Error('V2 导出缺少整数设备或地址')
   if (selection.operation === 'SYSLOG' && (selection.deviceId || selection.addressId)) throw new Error('Syslog V2 导出不接受设备或地址筛选')
   const query: Record<string, string> = {
     site_id: selection.siteId,
@@ -24,7 +32,9 @@ export function v2UnattendedHistoryDownloadRequest(selection: V2UnattendedExport
     before_at: selection.before,
     format: 'json',
   }
-  if (selection.operation !== 'SYSLOG') {
+  if (targets !== undefined) {
+    query.targets = JSON.stringify(targets.map(t => [t.deviceId,t.addressId]))
+  } else if (selection.operation !== 'SYSLOG') {
     query.device_id = selection.deviceId!
     query.address_id = selection.addressId!
   }
