@@ -133,3 +133,15 @@ it('keeps the formal entry unavailable when Electron did not advertise switch ba
   expect(wrapper.get('button').attributes('disabled')).toBeDefined()
   expect(wrapper.text()).toContain('当前桌面未提供交换机批量采集能力')
 })
+
+it('drops selections removed by a catalog refresh before allowing a new batch', async () => {
+  mocks.start.mockResolvedValue({ status: 'completed', items: [] })
+  const wrapper = mount(Panel, { props, global: { stubs: { V2CollectionHistoryPanel: HistoryStub } } })
+
+  await wrapper.get('select[aria-label="选择交换机"]').setValue(['11'])
+  await wrapper.setProps({ rows: [{ device_id: '13', name: 'AC', kind: 'ac', state: '当前' }] })
+
+  expect(wrapper.get('button').attributes('disabled')).toBeDefined()
+  expect(wrapper.findAll('select[aria-label="选择交换机"] option:checked')).toHaveLength(0)
+  expect(mocks.start).not.toHaveBeenCalled()
+})
