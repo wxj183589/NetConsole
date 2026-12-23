@@ -2409,7 +2409,12 @@ def _read_completed_collection_raw_evidence(
 
 
 def _restore_completed_mesh_raw_receipt(host, *, package_id, fact, payload, task):
-    """Restore only a missing imported MESH receipt from its immutable binding."""
+    """Restore a missing imported MESH Raw member from its immutable binding.
+
+    A completed package is replayable only when the persisted History/Tasks
+    binding and package-derived bytes agree exactly. Missing members are
+    recreated without overwriting any existing or conflicting file.
+    """
     if fact["operation"] not in {"MR_MESH_LINK", "AC_MESH_LINK"}:
         return False
     from netconsole.repositories.v2_persistent_collection_tasks import _read_bounded, read_collection_history_task
@@ -2430,25 +2435,28 @@ def _restore_completed_mesh_raw_receipt(host, *, package_id, fact, payload, task
         return False
     raw_path = raw_root / raw_relative
     receipt_path = raw_path.with_suffix(".receipt")
-    if (
-        raw_root.resolve() != raw_root
-        or not raw_path.is_relative_to(raw_root)
-        or raw_path.resolve() != raw_path
-        or not raw_path.is_file()
-        or receipt_path.is_symlink()
-        or receipt_path.exists()
-        or _read_bounded(raw_path, MAX_RAW_BYTES) != payload
+    if (raw_root.resolve() != raw_root or not raw_path.is_relative_to(raw_root)
+            or raw_path.resolve() != raw_path or receipt_path.resolve() != receipt_path
+            or raw_path.is_symlink() or receipt_path.is_symlink()):
+        return False
+    for path, expected, limit in (
+        (raw_path, payload, MAX_RAW_BYTES), (receipt_path, expected_receipt, 4096),
     ):
-        return False
-    try:
-        with receipt_path.open("xb") as stream:
-            stream.write(expected_receipt)
-            stream.flush()
-            os.fsync(stream.fileno())
-    except FileExistsError:
-        return False
-    if receipt_path.read_bytes() != expected_receipt:
-        raise ValueError("imported MESH Raw receipt recovery readback differs")
+        if path.exists():
+            if not path.is_file() or _read_bounded(path, limit) != expected:
+                raise ValueError("imported MESH Raw recovery found conflicting evidence")
+    raw_path.parent.mkdir(parents=True, exist_ok=True)
+    for path, expected in ((raw_path, payload), (receipt_path, expected_receipt)):
+        if not path.exists():
+            try:
+                with path.open("xb") as stream:
+                    stream.write(expected)
+                    stream.flush()
+                    os.fsync(stream.fileno())
+            except FileExistsError:
+                pass
+        if not path.is_file() or _read_bounded(path, len(expected)) != expected:
+            raise ValueError("imported MESH Raw recovery readback differs")
     return True
 
 
