@@ -138,7 +138,7 @@ export function visibleNavigation(
 const V2_PRODUCT_NAVIGATION_IDS = new Set([
   'device-records', 'devices', 'device-archives', 'device-console', 'ac', 'ac.controllers', 'rail', 'rail.infrastructure',
   'rail.trackside-ap-business', 'rail.ap-design', 'rail.base-data', 'rail.ground-unattended', 'rail.ground-unattended-replay',
-  'rail.history-v2', 'device-tasks', 'files.config-collection', 'tasks', 'maintenance', 'site-storage', 'settings', 'network-services', 'tools.connectivity',
+  'rail.history-v2', 'device-tasks', 'files.config-collection', 'tasks', 'maintenance', 'runtime-self-check', 'site-storage', 'settings', 'network-services', 'tools.connectivity',
 ])
 
 function keepV2ProductNavigation(item: NavigationItem): NavigationItem | undefined {

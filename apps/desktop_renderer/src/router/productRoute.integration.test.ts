@@ -64,6 +64,7 @@ describe('V2 product route integration', () => {
       ['/rail-transit/ground-unattended-replay', 'ground-unattended-replay'],
       ['/rail-transit/history-v2', 'rail-history-v2'],
       ['/storage-management', 'site-storage'],
+      ['/runtime-self-check', 'runtime-self-check'],
     ]) {
       await router.push(path)
       expect(router.currentRoute.value.name).toBe(name)
