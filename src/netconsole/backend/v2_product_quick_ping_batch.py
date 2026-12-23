@@ -276,7 +276,7 @@ class ProductQuickPingBatch:
         completed = None
         drained = True
         try:
-            with self._runtime.hold_identity(), hold_profile(self._runtime) as (_, __, identity, file_id):
+            with self._runtime.hold_site(), hold_profile(self._runtime) as (_, __, identity, file_id):
                 if identity is None or identity.state != "COMMITTED" or file_id != self._runtime._local_profile_id:
                     self._update(row,state="NOT_STARTED",reason="LOCAL_SOURCE_UNCONFIRMED")
                     return
