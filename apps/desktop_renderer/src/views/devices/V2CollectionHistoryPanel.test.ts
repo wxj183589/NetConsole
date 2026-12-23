@@ -126,3 +126,16 @@ it('opens actual AC structured observation history in existing panel only for an
  expect(wrapper.findComponent(GroundNativeMrHistory).exists()).toBe(false)
  wrapper.unmount()
 })
+
+it('opens actual MR structured Facts history from the batch target panel with MR semantics', async () => {
+ const mrProps={...props,operation:'MR_MESH_LINK' as const,addressRole:'PRIMARY'}
+ const wrapper=shallowMount(Panel,{props:mrProps})
+ await wrapper.get('input[aria-label="回传历史开始"]').setValue('2026-12-22T00:00')
+ await wrapper.get('input[aria-label="回传历史结束"]').setValue('2026-12-22T00:01')
+ await wrapper.get('[data-testid="mr-complete-local-history"]').trigger('click');await flushPromises()
+ expect(wrapper.getComponent(GroundNativeMrHistory).props()).toMatchObject({ac:false,peer:false,target:{siteId:mrProps.siteId,launchId:mrProps.launchId,
+   deviceId:mrProps.deviceId,addressId:mrProps.addressId,role:'PRIMARY',from:new Date('2026-12-22T00:00').toISOString(),before:new Date('2026-12-22T00:01').toISOString()}})
+ await wrapper.get('[data-testid="mr-complete-peer-history"]').trigger('click');await flushPromises()
+ expect(wrapper.getComponent(GroundNativeMrHistory).props()).toMatchObject({ac:false,peer:true})
+ wrapper.unmount()
+})
