@@ -1723,8 +1723,13 @@ def _validate_import_bindings(site, source_id, generation_id, resources, saved, 
         raise ValueError("machine transfer completed Static resource scope differs")
     by_remote = {item["local_id"]: item for item in resources}
     for remote, local in bindings.items():
-        if site.resolve_source_device(SourceDeviceKey(source_id, generation_id, remote)) != local or site.device(local) is None:
+        device = site.device(local)
+        if site.resolve_source_device(SourceDeviceKey(source_id, generation_id, remote)) != local or device is None:
             raise ValueError("machine transfer completed Static identity changed; no replay")
+        if by_remote[remote]["op"] == "retire" and not device[2]:
+            raise ValueError("machine transfer completed Static retirement state differs")
+        if by_remote[remote]["op"] == "upsert" and device[2]:
+            raise ValueError("machine transfer completed Static resource is retired")
     if restore_missing:
         _ensure_imported_static_increment(site, source_id, generation_id, resources, bindings)
     with closing(site._open("static")) as db:

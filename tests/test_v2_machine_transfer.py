@@ -3517,6 +3517,8 @@ def test_retired_ac_keeps_machine_return_evidence_but_hides_dynamic_current(isol
     assert (site.directory / "raw" / item.raw_locator).is_file()
     duplicate = import_machine_return(site, retire_package, source_id=source, generation_id=generation)
     assert not duplicate.imported
+    with pytest.raises(ValueError, match="resource is retired"):
+        import_machine_return(site, first_package, source_id=source, generation_id=generation)
 
 
 @pytest.mark.parametrize("kind,operation",[("mr","MR_MESH_LINK"),("ac","AC_MESH_LINK")])
