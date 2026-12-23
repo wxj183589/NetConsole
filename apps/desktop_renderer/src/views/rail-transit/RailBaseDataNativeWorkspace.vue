@@ -2,7 +2,7 @@
 import { ref,shallowRef,onMounted,onBeforeUnmount,computed } from 'vue'
 import { getRuntimeConfig,onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { getIntegerRuntimeReady } from '../../api/v2IntegerCatalog'
-import { getRailBaseData,addRailVehicle,type RailBaseData } from '../../api/v2RailBaseData'
+import { getRailBaseData,addRailVehicle,editRailVehicle,type RailBaseData } from '../../api/v2RailBaseData'
 import type { RailPlacementScope } from '../../api/v2RailPlacement'
 import { identity } from '../devices/deviceInventoryIdentity'
 import { useConfirm } from '../../components/feedback/useConfirm'
@@ -10,10 +10,11 @@ import NcDataTable from '../../components/table/NcDataTable.vue'
 import type { NcTableColumn } from '../../components/table/NcTableColumn'
 const {confirm}=useConfirm()
 const scope=shallowRef<RailPlacementScope>(),data=shallowRef<RailBaseData>()
-const error=ref(''),notice=ref(''),busy=ref(false),editable=ref(false),fleetCode=ref(''),home=ref('')
+const error=ref(''),notice=ref(''),busy=ref(false),editable=ref(false),editAllowed=ref(false),fleetCode=ref(''),home=ref('')
+const editing=shallowRef<RailBaseData['vehicles'][number]>()
 let request:AbortController|undefined
 let unsubscribe:(()=>void)|undefined
-function clear(){request?.abort();scope.value=undefined;data.value=undefined;editable.value=false;busy.value=false;notice.value='';fleetCode.value='';home.value=''}
+function clear(){request?.abort();scope.value=undefined;data.value=undefined;editable.value=false;editAllowed.value=false;editing.value=undefined;busy.value=false;notice.value='';fleetCode.value='';home.value=''}
 function matches(s:RailPlacementScope){const r=getRuntimeConfig().integerPersistentReadOnly;return r?.siteId===s.siteId&&r.launchId===s.launchId}
 function verify(s:RailPlacementScope,d:RailBaseData){
   if(identity(d.site_id)!==s.siteId||d.launch_id!==s.launchId||![d.stations,d.segments,d.homes,d.vehicles].every(Array.isArray))throw Error('基础资料范围未核实')
@@ -29,7 +30,7 @@ async function load(){
     const value=await getRailBaseData(current,controller.signal)
     verify(current,value)
     if(controller.signal.aborted||!matches(current))return
-    scope.value=current;data.value=value;editable.value=ready.rail_vehicle_create_enabled===true
+    scope.value=current;data.value=value;editable.value=ready.rail_vehicle_create_enabled===true;editAllowed.value=ready.rail_vehicle_edit_enabled===true
   }catch(cause){if(!controller.signal.aborted)error.value=String(cause)}
 }
 const homeOptions=computed(()=>{
@@ -38,23 +39,30 @@ const homeOptions=computed(()=>{
   for(const r of rows)counts.set(r.name,(counts.get(r.name)??0)+1)
   return rows.map(r=>({row:r,valid:counts.get(r.name)===1}))
 })
-const vehicleColumns:NcTableColumn<RailBaseData['vehicles'][number]>[]=[{key:'fleet_code',label:'列车/车辆编号',valueType:'text'},{key:'home_name',label:'所属车辆段/停车场',valueType:'text',displayValue:r=>r.home_name??'未确认'}]
+const vehicleColumns:NcTableColumn<RailBaseData['vehicles'][number]>[]=[{key:'fleet_code',label:'列车/车辆编号',valueType:'text'},{key:'home_name',label:'所属车辆段/停车场',valueType:'text',displayValue:r=>r.home_name??'未确认'},{key:'actions',label:'操作',valueType:'actions'}]
 const stationColumns:NcTableColumn<RailBaseData['stations'][number]>[]=[{key:'name',label:'已登记车站',valueType:'text'}]
 const segmentColumns:NcTableColumn<RailBaseData['segments'][number]>[]=[{key:'from_station',label:'起点站',valueType:'text'},{key:'to_station',label:'终点站',valueType:'text'},{key:'direction',label:'登记方向',valueType:'text'}]
+function beginEdit(row:RailBaseData['vehicles'][number]){
+  if(!editAllowed.value||busy.value||!scope.value||!matches(scope.value))return
+  editing.value={...row};fleetCode.value=row.fleet_code;home.value=identity(row.home_org_id)||'__unknown__';notice.value='';error.value=''
+}
+function cancelEdit(){editing.value=undefined;fleetCode.value='';home.value=''}
 async function add(){
   const s=scope.value,code=fleetCode.value.trim()
-  if(!s||!matches(s)||busy.value||!editable.value||!code||code.length>80||!home.value)return
+  const prior=editing.value
+  if(!s||!matches(s)||busy.value||!(prior?editAllowed.value:editable.value)||!code||code.length>80||!home.value)return
   const option=homeOptions.value.find(o=>identity(o.row.org_id)===home.value&&o.valid)
   if(home.value!=='__unknown__'&&!option)return
   const selected=option?{org_id:identity(option.row.org_id),name:option.row.name,kind:option.row.kind,parent_org_id:identity(option.row.parent_org_id)||null}:null
   busy.value=true;error.value='';notice.value=''
   try{
-    if(!await confirm({type:'WARNING',title:'确认车辆基础信息',message:`登记车辆「${code}」，归属：${option?.row.name??'未确认'}。不生成车辆运行历史或质量模型。`,confirmText:'确认登记'}))return
-    if(scope.value!==s||!matches(s))return
-    const value=await addRailVehicle(s,code,selected);verify(s,value)
+    if(!await confirm({type:'WARNING',title:'确认车辆基础信息',message:prior?`修改已登记车辆「${prior.fleet_code}」为「${code}」，归属：${option?.row.name??'未确认'}。保持原整数身份及历史关联。`:`登记车辆「${code}」，归属：${option?.row.name??'未确认'}。不生成车辆运行历史或质量模型。`,confirmText:prior?'确认修改':'确认登记'}))return
+    if(scope.value!==s||!matches(s)||editing.value!==prior)return
+    const value=prior?await editRailVehicle(s,identity(prior.vehicle_id),code,selected,prior.fleet_code,identity(prior.home_org_id)||null):await addRailVehicle(s,code,selected);verify(s,value)
+    if(prior&&identity(value.vehicle_id)!==identity(prior.vehicle_id))throw Error("车辆身份未核实")
     if(scope.value!==s||!matches(s))return
     if(!value.vehicles.some(r=>identity(r.vehicle_id)===identity(value.vehicle_id)&&r.fleet_code===code&&identity(r.home_org_id)===(selected?.org_id??'')))throw Error('车辆登记回执未核实')
-    data.value=value;fleetCode.value='';home.value='';notice.value='车辆基础信息已保存并独立读回'
+    data.value=value;cancelEdit();notice.value='车辆基础信息已保存并独立读回'
   }catch(cause){if(scope.value===s)error.value=String(cause)}
   finally{if(scope.value===s)busy.value=false}
 }
@@ -69,12 +77,12 @@ onBeforeUnmount(()=>{unsubscribe?.();clear()})
       <el-tabs>
         <el-tab-pane label="车辆基础信息">
           <p>仅显示已登记车辆编号和确认的归属；未确认归属留空。不推测车辆通信质量、MR映射或运行历史。</p>
-          <div v-if="editable" class="vehicle-editor">
+          <div v-if="editable||editing" class="vehicle-editor">
             <label>车辆编号 <el-input v-model="fleetCode" :maxlength="80" :disabled="busy"/></label>
             <label>归属 <el-select v-model="home" data-testid="vehicle-home" :disabled="busy" placeholder="请选择"><el-option label="未确认" value="__unknown__"/><el-option v-for="o in homeOptions" :key="identity(o.row.org_id)" :label="o.row.name" :disabled="!o.valid" :value="identity(o.row.org_id)"/></el-select></label>
-            <el-button data-testid="vehicle-register" :disabled="busy||!fleetCode.trim()||!home" type="primary" @click="add">登记车辆</el-button>
+            <el-button data-testid="vehicle-register" :disabled="busy||!fleetCode.trim()||!home" type="primary" @click="add">{{editing?'保存修改':'登记车辆'}}</el-button><el-button v-if="editing" :disabled="busy" @click="cancelEdit">取消</el-button>
           </div>
-          <NcDataTable table-id="rail-base-native-vehicles" route-key="/rail-transit/base-data" :data="data.vehicles" :columns="vehicleColumns"/>
+          <NcDataTable table-id="rail-base-native-vehicles" route-key="/rail-transit/base-data" :data="data.vehicles" :columns="vehicleColumns"><template #cell-actions="{row}"><el-button v-if="editAllowed" :disabled="busy" @click="beginEdit(row)">编辑</el-button></template></NcDataTable>
         </el-tab-pane>
         <el-tab-pane label="车站及区间">
           <p>只显示已登记真实站点及方向区间，列表顺序不表示线路站序；未确认里程/站序不推算。</p>

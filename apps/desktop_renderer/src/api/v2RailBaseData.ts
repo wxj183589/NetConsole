@@ -14,3 +14,8 @@ function path(scope:RailPlacementScope,create=false) {
 }
 export function getRailBaseData(scope:RailPlacementScope,signal?:AbortSignal){return apiRequest<RailBaseData>(path(scope),{signal,coalesce:false})}
 export function addRailVehicle(scope:RailPlacementScope,fleetCode:string,home:DeviceBatchDestination|null){return apiRequest<RailBaseData&{vehicle_id:IntegerWireId}>(path(scope,true),{method:'POST',body:JSON.stringify({fleet_code:fleetCode,home}),coalesce:false})}
+export function editRailVehicle(scope:RailPlacementScope,vehicleId:string,fleetCode:string,home:DeviceBatchDestination|null,expectedFleetCode:string,expectedHomeOrgId:string|null){
+  const params=new URLSearchParams({site_id:scope.siteId,requested_launch_id:scope.launchId})
+  return apiRequest<RailBaseData&{vehicle_id:IntegerWireId}>(`/api/v2/integer/catalog/rail-base-data/vehicles/${encodeURIComponent(vehicleId)}?${params}`,
+    {method:'PUT',body:JSON.stringify({fleet_code:fleetCode,home,expected_fleet_code:expectedFleetCode,expected_home_org_id:expectedHomeOrgId}),coalesce:false})
+}
