@@ -150,3 +150,90 @@ def test_workbook_retains_native_switch_link_rx_and_independent_timestamp(invent
         assert evidence[1][-3:] == ("100", "101", "103")
     finally:
         workbook.close()
+
+
+def test_export_window_matches_original_pages_and_scans_once_per_window(inventory,monkeypatch):
+    """Exact pages, wire identities, unknowns and observations must remain equal."""
+    import json
+    from time import perf_counter
+    from netconsole.core.v2_integer_identity import SourceDeviceKey,decode_id
+    from netconsole.repositories import v2_persistent_trackside_ap as reader
+    from netconsole.repositories.v2_persistent_switch_lldp import _publish_verified_switch_lldp
+    site,scope,ap,missing,_,ac,source,*_=inventory
+    count=1000 if os.environ.get("NC_TRACKSIDE_BENCH_CHILDREN")=="1" else 81
+    switches=80 if count==1000 else 5
+    ips=[]
+    for i in range(count):
+        device=site.register_device(f"Scope AP {i}",kind="fit_ap")
+        address=f"198.18.{i//250}.{i%250+1}"
+        site.register_management_address(device,"PRIMARY",address)
+        ips.append(address)
+    duplicate=site.register_device("Duplicate address",kind="fit_ap")
+    site.register_management_address(duplicate,"BACKUP",ips[0])
+    for i in range(switches):
+        switch=site.register_device(f"Scope switch {i}",kind="switch")
+        address_id=site.register_management_address(switch,"PRIMARY",f"192.0.2.{50+i}")
+        site.bind_source_device(SourceDeviceKey(source,1,10000+i),switch)
+        neighbors=[]
+        for j,ip in enumerate(ips[i::switches]):
+            neighbors.append({"neighbor_ip":ip,"local_interface":f"GE1/0/{j+1}","neighbor_mac":"00:11:22:33:44:55"})
+        for j in range(25):
+            neighbors.append({"neighbor_ip":f"198.19.{i}.{j+1}","local_interface":f"GE2/0/{j+1}"})
+        _publish_verified_switch_lldp(scope,(switch,address_id,source,1,200,"a"*64,
+            json.dumps(neighbors,sort_keys=True,separators=(",",":"))))
+    class Instrumented:
+        def __init__(self):
+            self.ll_scan=0;self.zero_scan=0
+        def __getattr__(self,key):return getattr(scope,key)
+        def _open(self,domain,**kwargs):
+            connection=scope._open(domain,**kwargs)
+            if domain=="dynamic":
+                def trace(statement):
+                    if "FROM switch_lldp_current l, json_each" in statement:self.ll_scan+=1
+                    if "FROM switch_lldp_current WHERE neighbors_json='[]'" in statement:self.zero_scan+=1
+                connection.set_trace_callback(trace)
+            return connection
+    def baseline(view):
+        after=None
+        while True:
+            row=reader.read_trackside_ap_business(view,after_id=after);yield row
+            if row["next_cursor"] is None:return
+            after=decode_id(row["next_cursor"])
+    old=Instrumented();started=perf_counter();expected=list(baseline(old));old_time=perf_counter()-started
+    new=Instrumented();started=perf_counter();actual=list(reader.iter_trackside_ap_snapshot_pages(new));new_time=perf_counter()-started
+    assert expected==actual
+    assert old.ll_scan>new.ll_scan and old.zero_scan>new.zero_scan
+    assert new.ll_scan==(len(actual)+reader._EXPORT_WINDOW_PAGES-1)//reader._EXPORT_WINDOW_PAGES
+    assert new.zero_scan==1
+    assert next(row for row in actual[-1]["items"] if row["ap_name"]=="Duplicate address")["association_state"]=="ambiguous"
+    assert next(row for page in actual for row in page["items"] if row["ap_name"]=="Scope AP 0")["association_state"]=="ambiguous"
+    print(f"trackside {count+3} AP rows, {switches+2} switch snapshots: baseline {old.ll_scan} neighbor scans/{old.zero_scan} zero scans {old_time:.3f}s, new {new.ll_scan}/{new.zero_scan} {new_time:.3f}s")
+    if os.environ.get("NC_TRACKSIDE_BENCH_CHILDREN")=="1":
+        # Separate Linux processes measure complete XLSX work, not only SQL.
+        import statistics,subprocess,sys
+        script=r"""
+import json,resource,sys
+from pathlib import Path
+from threading import Event
+from time import perf_counter
+from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.repositories import v2_persistent_trackside_ap as reader
+from netconsole.application.rail_transit import v2_trackside_ap_export as exporter
+scope=_ReadOnlySite(Path(sys.argv[1]),int(sys.argv[2]),Event())
+def baseline(site,**filters):
+    after=None
+    while True:
+        page=reader.read_trackside_ap_business(site,after_id=after,**filters);yield page
+        if page["next_cursor"] is None:return
+        after=int(page["next_cursor"])
+if sys.argv[3]=="baseline":exporter.iter_trackside_ap_snapshot_pages=baseline
+start=perf_counter()
+workbook=exporter.build_trackside_ap_workbook(scope,launch_id="a"*32)
+print(json.dumps({"seconds":perf_counter()-start,"peak_rss_mib":resource.getrusage(resource.RUSAGE_SELF).ru_maxrss/1024,"rows":workbook.row_count,"xlsx_bytes":len(workbook.data)}))
+"""
+        for mode in ("baseline","window"):
+            samples=[json.loads(subprocess.check_output([sys.executable,"-c",script,str(scope.directory),str(scope.site_id),mode],text=True)) for _ in range(3)]
+            assert all(sample["rows"]==count+3 for sample in samples)
+            print(mode,"whole-xlsx",json.dumps(samples),"median seconds",statistics.median(s["seconds"] for s in samples))
+    monkeypatch.setattr(reader,"_EXPORT_WINDOW_BYTES",1)
+    assert list(reader.iter_trackside_ap_snapshot_pages(scope))==expected
