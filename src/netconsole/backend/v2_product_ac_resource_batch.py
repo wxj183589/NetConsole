@@ -4,6 +4,7 @@ from concurrent.futures import CancelledError, FIRST_COMPLETED, wait
 from dataclasses import asdict, dataclass
 from ipaddress import ip_address
 from secrets import token_hex
+from sqlite3 import DatabaseError
 from threading import Event, RLock, Thread
 from time import monotonic
 import json
@@ -108,7 +109,7 @@ class ProductAcResourceBatch:
         for dispatch in dispatches:
             try:
                 self.coordinator.cancel(dispatch)
-            except (OSError, RuntimeError, ValueError):
+            except (OSError, RuntimeError, ValueError, DatabaseError):
                 pass
 
     def owns_parked_owner(self, owner):
@@ -168,7 +169,7 @@ class ProductAcResourceBatch:
                         key, name = self._credential_key(store, target)
                         keys.append(key)
                         self._change(index, state="ready", name=name)
-                    except (OSError, RuntimeError, ValueError, PermissionError):
+                    except (OSError, RuntimeError, ValueError, PermissionError, DatabaseError):
                         keys.append(None)
                         self._change(index, state="blocked", reason="target_or_saved_credential_unavailable")
                 if any(key is None for key in keys):
@@ -176,7 +177,7 @@ class ProductAcResourceBatch:
                 with self._lock:
                     self._status = "running"
                 self._run_waves(targets, keys, store)
-        except (OSError, RuntimeError, ValueError, PermissionError):
+        except (OSError, RuntimeError, ValueError, PermissionError, DatabaseError):
             pass
         finally:
             with self._lock:
@@ -230,7 +231,7 @@ class ProductAcResourceBatch:
                     except CollectionPrelaunchResourceBlocked:
                         self._change(index, state="not_submitted", reason="resource_prelaunch_blocked")
                         halted = True
-                    except (OSError, RuntimeError, ValueError, PermissionError):
+                    except (OSError, RuntimeError, ValueError, PermissionError, DatabaseError):
                         with self._lock:
                             state = self._rows[index]["state"]
                         self._change(index, state="not_submitted" if state == "queued" else "drain_unconfirmed",
@@ -248,7 +249,7 @@ class ProductAcResourceBatch:
                 self.scheduler.cancel_pending(job, future)
                 try:
                     future.result()
-                except (CancelledError, OSError, RuntimeError, ValueError, PermissionError):
+                except (CancelledError, OSError, RuntimeError, ValueError, PermissionError, DatabaseError):
                     with self._lock:
                         if self._rows[index]["state"] in ("running", "preparing"):
                             self._rows[index].update(state="drain_unconfirmed", reason="group_exception")
@@ -311,17 +312,17 @@ class ProductAcResourceBatch:
             self._change(index, state=item.outcome.lower(), task_id=str(item.task_id), session_id=str(item.session_id),
                          fact_count=item.fact_count, raw_receipt_sha256=item.raw_receipt_sha256)
             return True
-        except (OSError, RuntimeError, ValueError, PermissionError):
+        except (OSError, RuntimeError, ValueError, PermissionError, DatabaseError):
             state, task = "failed", None
             if prepared:
                 try:
                     snapshot = self.coordinator.batch_task_snapshot(dispatch)
                     task = snapshot["tasks"][0] if snapshot and snapshot["status"] == "READ" and len(snapshot["tasks"]) == 1 else None
-                except (OSError, RuntimeError, ValueError, PermissionError):
+                except (OSError, RuntimeError, ValueError, PermissionError, DatabaseError):
                     pass
                 try:
                     drained = self.coordinator.cancel(dispatch)
-                except (OSError, RuntimeError, ValueError, PermissionError):
+                except (OSError, RuntimeError, ValueError, PermissionError, DatabaseError):
                     drained = False
                 if not drained or task is None:
                     state = "drain_unconfirmed"
@@ -351,7 +352,7 @@ def ac_resource_batch_private_command(message, *, coordinator, site_id, launch_i
             raise PermissionError("AC resource batch private scope differs")
         coordinator.start_batch(request, parse_targets(message["targets"]))
         result["status"] = "accepted"
-    except (OSError, RuntimeError, TypeError, ValueError, PermissionError):
+    except (OSError, RuntimeError, TypeError, ValueError, PermissionError, DatabaseError):
         pass
     finally:
         message.clear()
