@@ -38,6 +38,7 @@ export interface IntegerSyslogStatus {
   udp_address: IntegerSyslogAddress | null
   loss: Record<string, number | string>
   storage?: IntegerSyslogRunStorage | Record<string, never>
+  confirmed_facts?: number
   finalization_recovery?: {
     state: 'NOT_CHECKED' | 'NONE' | 'RECOVERED' | 'PARTIAL' | 'UNCONFIRMED'
     promoted_segments: number
@@ -62,6 +63,9 @@ export interface IntegerSyslogReadback {
   launch_id: string
   readback: Array<Record<string, unknown>>
   count: number
+  total_count?: number
+  has_more?: boolean
+  coverage?: 'LATEST_COMMITTED_PREVIEW'
 }
 
 export interface IntegerSyslogHistoryScope {
