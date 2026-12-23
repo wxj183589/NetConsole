@@ -62,7 +62,7 @@ class RuntimeFitApOpticalOwner(ProductFitApOpticalOwner):
         from netconsole.backend.v2_product_local_source import hold_profile
         with self._runtime_admission.hold_identity(), hold_profile(self._runtime_admission) as (_, __, identity, file_id):
             target = self._runtime_binding.slot.capture.target.target
-            if identity is None or file_id != self._runtime_admission._local_profile_id or (
+            if identity is None or identity.state != "COMMITTED" or file_id != self._runtime_admission._local_profile_id or (
                 identity.source_id, identity.generation_id
             ) != (target.source_id, target.generation_id):
                 raise PermissionError("runtime optical local source profile changed")
