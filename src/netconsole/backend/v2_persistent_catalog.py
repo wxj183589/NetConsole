@@ -1903,6 +1903,27 @@ def open_v2_persistent_catalog(
                 raise HTTPException(400,str(exc),headers=_NO_STORE) from None
             return {**binding,**result}
 
+        @app.post("/api/v2/integer/catalog/devices/{device_id}/ports/batch")
+        def add_device_registered_ports(request:Request,response:Response,site_id:str,requested_launch_id:str,device_id:str,payload:object=Body(...)):
+            writer=write_scope(site_id,response,metadata=True)
+            if writer is not runtime_metadata:
+                raise HTTPException(403,"ordinary native port registration unavailable",headers=_NO_STORE)
+            if requested_launch_id!=launch_id or sorted(key for key,_ in request.query_params.multi_items())!=["requested_launch_id","site_id"]:
+                raise HTTPException(409,"native port scope changed",headers=_NO_STORE)
+            if type(payload) is not dict or set(payload)!={"device_name","device_kind","expected_org_id","port_names"} or any(type(payload[k]) is not str for k in ("device_name","device_kind")):
+                raise HTTPException(422,"explicit registered device and port names required",headers=_NO_STORE)
+            from netconsole.repositories.v2_persistent_device_port_metadata import add_registered_ports,readback_registered_ports
+            from netconsole.repositories.v2_persistent_device_batch import _id,BatchScopeChanged
+            try:
+                identity=_id(device_id);org=_id(payload["expected_org_id"],True)
+                rows=mutate(writer,lambda current:add_registered_ports(current,identity,payload["device_name"],payload["device_kind"],org,payload["port_names"]))
+                with runtime_metadata.hold_site() as (current,_,__):result=readback_registered_ports(current,identity,rows)
+            except BatchScopeChanged as exc:
+                raise HTTPException(409,str(exc),headers=_NO_STORE) from None
+            except ValueError as exc:
+                raise HTTPException(400,str(exc),headers=_NO_STORE) from None
+            return {**binding,**result}
+
         @app.post("/api/v2/integer/catalog/devices/{device_id}/fit-ap-controller")
         def add_fit_ap_controller(request:Request,response:Response,site_id:str,requested_launch_id:str,device_id:str,payload:object=Body(...)):
             writer=write_scope(site_id,response,metadata=True)
