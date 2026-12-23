@@ -56,6 +56,16 @@ it('rejects observed results without durable Facts and Raw evidence', async () =
   await expect(startSwitchBatch(request)).rejects.toThrow('交换机批量采集返回无效结果')
 })
 
+it('rejects evidence returned for a target outside the submitted switch scope', async () => {
+  mocks.start.mockResolvedValue({
+    status: 'completed',
+    items: [{ ...request.targets[0], device_id: '99', status: 'observed' as const,
+      task_id: '201', session_id: '301', fact_count: 1, raw_receipt_sha256: 'a'.repeat(64) }],
+  })
+
+  await expect(startSwitchBatch(request)).rejects.toThrow('交换机批量采集返回无效结果')
+})
+
 it('does not invent a batch when the Electron bridge is absent', async () => {
   mocks.adapter = {}
   await expect(startSwitchBatch(request)).rejects.toThrow('当前桌面未提供正式交换机批量采集入口')
