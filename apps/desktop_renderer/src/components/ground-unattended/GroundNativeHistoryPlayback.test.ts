@@ -914,3 +914,31 @@ it('exports both verified probe sources together only after an explicit combined
   expect(wrapper.text()).toContain('Quick Ping + Heartbeat 联合 Raw/Facts 对账文件已保存')
   wrapper.unmount()
 })
+
+it('allows Mesh-Link queries only for explicitly selected registered MR or AC addresses',async()=>{
+  const mr={...device,kind:'mr',name:'MR-A'}
+  const sw={...device,device_id:18,kind:'switch',name:'Switch-B'}
+  mocks.ready.mockResolvedValue({...wire,status:'ready',profile:'persistent-readonly',model:'netconsole-v2-integer',schema_version:1,enrolled_history_read:true})
+  mocks.devices.mockResolvedValue({...wire,items:[mr,sw],has_more:false,next_cursor:null})
+  mocks.detail.mockImplementation(async (_site,id)=>({...wire,device:id==='17'?mr:sw,addresses:{items:[{address_id:id==='17'?13:14,address:'10.0.0.3',role:'BACKUP'}],has_more:false,next_cursor:null}}))
+  mocks.index.mockResolvedValue({items:[],has_more:false,next_cursor:null})
+  mocks.mr.mockResolvedValue({items:[],has_more:false,next_cursor:null})
+  const wrapper=open();await flushPromises()
+  wrapper.findAllComponents({name:'ElSelect'})[1]!.vm.$emit('update:modelValue','18');await flushPromises()
+  wrapper.findAllComponents({name:'ElSelect'})[2]!.vm.$emit('update:modelValue','14');await flushPromises()
+  const button=(label:string)=>wrapper.findAll('button').find(item=>item.text()===label)!
+  await button('加入多地址范围').trigger('click')
+  expect(wrapper.find('[data-testid="multi-mesh-local"]').exists()).toBe(false)
+  wrapper.findAllComponents({name:'ElSelect'})[1]!.vm.$emit('update:modelValue','17');await flushPromises()
+  wrapper.findAllComponents({name:'ElSelect'})[2]!.vm.$emit('update:modelValue','13');await flushPromises()
+  await button('加入多地址范围').trigger('click')
+  wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]);await flushPromises()
+  await wrapper.get('[data-testid="multi-mesh-local"]').setValue(true)
+  await wrapper.get('[data-testid="multi-mesh-peer"]').setValue(true)
+  await button('查询多地址时间轴').trigger('click');await flushPromises()
+  expect(mocks.mr).toHaveBeenCalledTimes(2)
+  expect(mocks.mr.mock.calls.every(([scope])=>scope.deviceId==='17'&&scope.addressId==='13'&&scope.role==='BACKUP')).toBe(true)
+  expect(mocks.mr.mock.calls.map(call=>call[1].peer)).toEqual([false,true])
+  expect(mocks.index.mock.calls.map(call=>call[0].deviceId)).toEqual(['18','17'])
+  wrapper.unmount()
+})

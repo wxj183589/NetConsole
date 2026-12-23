@@ -668,6 +668,7 @@ async function copyCurrentPage() {
   finally { copying.value = false }
 }
 watch(kind, value => { if (value !== 'SYSLOG') unassociatedMode.value = false; else multiTargets.value=[] }, {flush:'sync'})
+watch(meshEligibleCount,count=>{if(!count){multiMeshLocal.value=false;multiMeshPeer.value=false}}, {flush:'sync'})
 watch(multiQueryTargets,()=>{multiQueryOpen.value=false;clearFacts();clearNearbyLogs()}, {flush:'sync'})
 watch(multiTargets,()=>{exportGeneration+=1;exportNotice.value=''}, {flush:'sync'})
 function toggleUnassociatedMode() {

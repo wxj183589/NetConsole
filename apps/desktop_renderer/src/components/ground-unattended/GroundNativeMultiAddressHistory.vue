@@ -86,13 +86,13 @@ async function read(){
           if(controller!==pending||pending.signal.aborted)return
           lane.buffer=result.items.map(item=>({kind:'MESH',target,item}))
           lane.exhausted=!result.has_more;lane.after=result.next_cursor??undefined
-        }else{
+        }else if(target.kind==='QUICK_PING'||target.kind==='HEARTBEAT'){
           if(lane.after&&!('received_utc' in lane.after))throw new Error('cursor')
           const result=await getIntegerHistoryIndex(target,{after:lane.after,limit:32,signal:pending.signal})
           if(controller!==pending||pending.signal.aborted)return
           lane.buffer=result.items.map(item=>({kind:'PROBE',target,item}))
           lane.exhausted=!result.has_more;lane.after=result.next_cursor??undefined
-        }
+        }else throw new Error('unsupported selected history source')
       }
       let earliest:Lane|undefined
       for(const lane of draft){

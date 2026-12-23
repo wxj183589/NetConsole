@@ -6,6 +6,8 @@ import GroundNativeMultiAddressHistory from './GroundNativeMultiAddressHistory.v
 import type { HistorySelection } from '../../api/v2IntegerHistoryIndex'
 const request=vi.hoisted(()=>vi.fn())
 const logs=vi.hoisted(()=>vi.fn())
+const mesh=vi.hoisted(()=>vi.fn())
+vi.mock('../../api/v2NativeMrHistory',async original=>({...await original<typeof import('../../api/v2NativeMrHistory')>(),getNativeMrHistory:mesh}))
 vi.mock('../../api/v2CopySyslogHistory',async original=>({...await original<typeof import('../../api/v2CopySyslogHistory')>(),getEnrolledSyslogHistory:logs}))
 vi.mock('../../api/v2IntegerHistoryIndex',async original=>({...await original<typeof import('../../api/v2IntegerHistoryIndex')>(),getIntegerHistoryIndex:request}))
 const button=defineComponent({props:{disabled:Boolean},emits:['click'],setup(props,{slots,emit}){return()=>h('button',{disabled:props.disabled,onClick:()=>emit('click')},slots.default?.())}})
@@ -69,5 +71,29 @@ it('interleaves verified nanosecond Syslog with probe milliseconds and never lab
   expect(wrapper.emitted('detail')?.[0]?.[1]).toMatchObject({kind:'QUICK_PING',addressId:'13',role:'BACKUP'})
   await rows[1]!.findAll('button')[1]!.trigger('click')
   expect(wrapper.emitted('nearby')?.[0]?.[1]).toMatchObject({kind:'QUICK_PING',addressId:'13',role:'BACKUP'})
+  wrapper.unmount()
+})
+
+it('merges independent local and peer Mesh commands by original receive nanoseconds without fabricating transitions',async()=>{
+  const base={session_id:8,run_id:null,sequence:0,task_id:9,capture_launch_id:binding.launchId,source_id:4,generation_id:5,device_id:17,address_id:13,role:'BACKUP'}
+  const stamp='2026-12-21T00:00:00.123Z',ns=BigInt(Date.parse(stamp))*1_000_000n
+  request.mockResolvedValue({items:[{...base,received_utc:stamp,received_at:stamp}],has_more:false,next_cursor:null})
+  mesh.mockImplementation(async (_selection,options)=>({items:[{received_ns:String(ns+(options.peer?-1n:1n)),task_id:1,session_id:2,source_id:options.peer?20:4,generation_id:5,
+    observed_address:'10.0.0.3',...(options.peer?{terminal_at_ns:String(ns+1_000_000_000n)}:{}),
+    observations:[{ordinal:1,peer_name:'真实AP',peer_mac:'01:02:03:04:05:06',reported_link_state:'CONNECTED',rssi:-41,bssid:'abc',interface:'wlan1',radio_mode:'mesh',reported_online_time:'30'}]}],has_more:false,next_cursor:null}))
+  const probe={...targets[0]!,kind:'QUICK_PING' as const},local={...targets[0]!,kind:'MR_MESH_LINK' as const,peer:false},peer={...local,peer:true}
+  const wrapper=mount(GroundNativeMultiAddressHistory,{props:{targets:[probe,local,peer]},global:{stubs:{ElButton:button,HistoryV2TimeNavigator:true,V2SyslogRadioEventCell:true}}})
+  await flushPromises()
+  const rows=wrapper.findAll('li')
+  expect(rows.map(row=>row.text())).toEqual([expect.stringContaining('其他电脑回传 MR'),expect.stringContaining('快速 Ping'),expect.stringContaining('本机 MR')])
+  expect(rows[0]!.text()).toContain('.122999999')
+  expect(rows[2]!.text()).toContain('.123000001')
+  expect(rows[0]!.text()).not.toContain('CONNECTED')
+  await rows[0]!.get('button').trigger('click')
+  expect(wrapper.text()).toContain('任务终态时间')
+  expect(wrapper.text()).toContain('真实AP')
+  expect(wrapper.text()).toContain('CONNECTED')
+  expect(mesh).toHaveBeenCalledWith(expect.objectContaining({deviceId:'17',addressId:'13',role:'BACKUP'}),expect.objectContaining({operation:'MR_MESH_LINK',peer:false}))
+  expect(mesh).toHaveBeenCalledWith(expect.objectContaining({deviceId:'17',addressId:'13',role:'BACKUP'}),expect.objectContaining({operation:'MR_MESH_LINK',peer:true}))
   wrapper.unmount()
 })
