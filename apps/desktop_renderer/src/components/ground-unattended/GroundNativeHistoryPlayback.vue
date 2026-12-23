@@ -184,6 +184,7 @@ let nearbyLogRequest: AbortController | undefined
 
 const combined = ref(false)
 const detailScope = ref<HistorySelection>()
+const pageRetry = ref<{ index: number; after?: HistoryCursor | CopySyslogCursor }>()
 const facts = ref<IntegerQuickPingFact[]>([])
 const historicalAddress = ref<string | null>(null)
 const factEvidence = ref<'independent' | 'copy' | 'enrolled' | 'machine-return'>('independent')
@@ -292,7 +293,7 @@ function clearHistory() {
   combined.value = false; multiQueryOpen.value=false; singleReplayOpen.value=false
   clearObservationFocus(); clearNearbyLogs(); clearNeighbors()
   reviewRequest?.abort(); reviewRequest = undefined; rangeReview.value = undefined; rangeReviewKind.value = undefined
-  historyRequest?.abort(); historyRequest = undefined; page.value = undefined; syslogPage.value = undefined; queryScope.value = undefined
+  historyRequest?.abort(); historyRequest = undefined; page.value = undefined; syslogPage.value = undefined; queryScope.value = undefined; pageRetry.value = undefined
   cursors.value = [undefined]; pageNumber.value = 0; loading.value = false; error.value = ''; copyNotice.value = ''; exportNotice.value = ''
   exportGeneration += 1; syslogSiteExportConfirmed.value = false
   clearFacts()
@@ -448,6 +449,8 @@ async function loadDevice(value: string, after?: IntegerWireId) {
 async function readPage(index: number, after?: HistoryCursor | CopySyslogCursor) {
   const requested = queryScope.value
   if (!requested) return
+  const attempt = { index, after }
+  pageRetry.value = attempt
   historyRequest?.abort(); clearFacts(); clearObservationFocus(); clearNearbyLogs(); clearNeighbors(); page.value = undefined; syslogPage.value = undefined; error.value = ''; copyNotice.value = ''; loading.value = true
   const controller = historyRequest = new AbortController()
   try {
@@ -463,6 +466,7 @@ async function readPage(index: number, after?: HistoryCursor | CopySyslogCursor)
       if (historyRequest !== controller || !current(requested, controller)) return
       page.value = result
     }
+    pageRetry.value = undefined
     pageNumber.value = index
     cursors.value[index] = after
     cursors.value.splice(index + 1)
@@ -473,6 +477,11 @@ async function readPage(index: number, after?: HistoryCursor | CopySyslogCursor)
     }
   }
   finally { if (historyRequest === controller) loading.value = false }
+}
+function retryPage() {
+  const attempt = pageRetry.value
+  if (!attempt || loading.value || !queryScope.value) return
+  void readPage(attempt.index, attempt.after)
 }
 function query() {
   const selected = selection.value
@@ -823,6 +832,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
     <p v-if="approvedPrefilled" class="playback-boundary">已选定当前局点独立登记的历史范围，可直接查询或搜索其他设备；实际查询仍按已批准范围核验。</p>
     <p class="playback-boundary">历史回放只读已落盘数据；时间选择器按本机时区，列表以北京时间显示，时间范围最长 31 天，结束时间不含在查询内。索引仅列出已提交事实，不枚举仅原始输出或缺失记录，不能据此推断丢包、在线状态或历史 IP。</p>
     <el-alert v-if="error" :title="error" type="error" :closable="false" />
+    <el-button v-if="pageRetry && error" data-testid="native-history-page-retry" @click="retryPage">重试当前页</el-button>
     <p v-if="copyNotice" class="playback-boundary" role="status">{{ copyNotice }}</p>
     <p v-if="exportNotice" class="playback-boundary" role="status">{{ exportNotice }}</p>
     <section v-if="markerDomain" class="track" aria-label="本页事实接收时间定位">
