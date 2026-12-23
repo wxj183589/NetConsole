@@ -14,7 +14,9 @@ from netconsole.storage.v2_persistent_bootstrap import pin_operator_private_wind
 _RETURN_GRANT = "catalog-machine-return-approval.json"
 _OPTICAL_RETURN_GRANT = "catalog-machine-return-optical-approval.json"
 _LLDP_RETURN_GRANT = "catalog-machine-return-lldp-approval.json"
-_RETURN_OPERATIONS = ["AC_FIT_AP_RESOURCES", "SWITCH_PORT_INVENTORY"]
+_RETURN_OPERATIONS = [
+    "AC_FIT_AP_RESOURCES", "SWITCH_PORT_INVENTORY", "MR_MESH_LINK", "AC_MESH_LINK",
+]
 
 
 def _approval_bytes(destination, enrollment, source_id: int, generation_id: int, *, lldp: bool = False, optical: bool = False) -> bytes:
