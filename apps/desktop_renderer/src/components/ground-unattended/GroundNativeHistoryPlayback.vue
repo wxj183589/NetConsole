@@ -53,6 +53,8 @@ const copyNotice = ref('')
 const copying = ref(false)
 const exportNotice = ref('')
 const exporting = ref(false)
+const syslogSiteExportConfirmed = ref(false)
+let exportGeneration = 0
 const rangeReview = ref<HistoryReviewResult>()
 const rangeReviewKind = ref<HistoryKind | 'SYSLOG'>()
 const reviewing = computed(() => rangeReview.value?.status === 'RUNNING')
@@ -133,7 +135,7 @@ const selection = computed<HistorySelection | SyslogReplaySelection | undefined>
 })
 const exportSelection = computed(() => {
   const requested = selection.value
-  if (!requested || requested.kind === 'QUICK_PING') return undefined
+  if (!requested || requested.kind === 'QUICK_PING' || unassociatedMode.value) return undefined
   return requested.kind === 'SYSLOG'
     ? { ...requested, operation: 'SYSLOG' as const, deviceId: undefined, addressId: undefined }
     : { ...requested, operation: 'HEARTBEAT' as const }
@@ -166,7 +168,9 @@ function clearHistory() {
   clearObservationFocus(); clearNearbyLogs(); clearNeighbors()
   reviewRequest?.abort(); reviewRequest = undefined; rangeReview.value = undefined; rangeReviewKind.value = undefined
   historyRequest?.abort(); historyRequest = undefined; page.value = undefined; syslogPage.value = undefined; queryScope.value = undefined
-  cursors.value = [undefined]; pageNumber.value = 0; loading.value = false; error.value = ''; copyNotice.value = ''; exportNotice.value = ''; clearFacts()
+  cursors.value = [undefined]; pageNumber.value = 0; loading.value = false; error.value = ''; copyNotice.value = ''; exportNotice.value = ''
+  exportGeneration += 1; syslogSiteExportConfirmed.value = false
+  clearFacts()
 }
 function reset() {
   priorQueriedRange.value = undefined
@@ -231,15 +235,30 @@ async function refresh() {
   } catch { if (catalogRequest === controller && current(binding, controller)) error.value = '当前局点历史目录尚不可用。' }
   finally { if (catalogRequest === controller) catalogLoading.value = false }
 }
+function exportStillCurrent(requested: NonNullable<typeof exportSelection.value>, generation: number): boolean {
+  const binding = trustedScope()
+  return visible && exportGeneration === generation && exportSelection.value === requested
+    && binding?.siteId === requested.siteId && binding.launchId === requested.launchId
+}
 async function exportV2History(): Promise<void> {
   const requested = exportSelection.value
-  if (!requested || exporting.value) return
+  const generation = exportGeneration
+  if (!requested || exporting.value || !exportStillCurrent(requested, generation)) return
+  // Syslog's existing V2 export contract is site-wide, not the selected
+  // replay device/address. Never silently widen the user's replay selection.
+  if (requested.operation === 'SYSLOG' && !syslogSiteExportConfirmed.value) return
+  syslogSiteExportConfirmed.value = false
   exporting.value = true; exportNotice.value = ''
   try {
     const result = await downloadBackendResource(v2UnattendedHistoryDownloadRequest(requested))
-    exportNotice.value = result.status === 'saved' ? 'V2 Raw/Facts 对账文件已保存。' : result.status === 'cancelled' ? '已取消 V2 导出。' : result.error || 'V2 导出未完成。'
+    if (!exportStillCurrent(requested, generation)) return
+    const label = requested.operation === 'SYSLOG' ? '整站 Syslog Raw/Facts' : 'V2 Raw/Facts'
+    exportNotice.value = result.status === 'saved' ? `${label} 对账文件已保存。`
+      : result.status === 'cancelled' ? '已取消 V2 导出。'
+      : result.status === 'started' ? '已发起 V2 文件保存，尚未确认完成。'
+      : result.error || 'V2 导出未完成。'
   } catch (cause) {
-    exportNotice.value = cause instanceof Error ? cause.message : String(cause)
+    if (exportStillCurrent(requested, generation)) exportNotice.value = cause instanceof Error ? cause.message : String(cause)
   } finally { exporting.value = false }
 }
 async function searchDevices() {
@@ -559,10 +578,14 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       </template>
       <el-date-picker v-model="range" type="datetimerange" start-placeholder="开始时间" end-placeholder="结束时间" />
       <el-button v-if="!unassociatedMode" type="primary" :disabled="!selection || catalogLoading" :loading="loading" @click="query">查询回放</el-button>
-      <el-button v-if="exportSelection" :disabled="catalogLoading" :loading="exporting" @click="exportV2History">导出 V2 Raw/Facts</el-button>
+      <el-button v-if="exportSelection" :disabled="catalogLoading || exporting || (exportSelection.operation === 'SYSLOG' && !syslogSiteExportConfirmed)" :loading="exporting" @click="exportV2History">{{ exportSelection.operation === 'SYSLOG' ? '导出整站 Syslog Raw/Facts' : '导出 V2 Raw/Facts' }}</el-button>
       <el-button v-if="canRestoreQueriedRange" :disabled="loading" @click="restoreQueriedRange">返回上次查询区间</el-button>
     </div>
     <GroundCopyUnassociatedSyslog v-if="unassociatedMode && stoppedCopy && scope" :scope="scope" :range="range" />
+    <label v-if="exportSelection?.operation === 'SYSLOG'" class="playback-boundary">
+      <input v-model="syslogSiteExportConfirmed" type="checkbox" data-testid="confirm-site-syslog-export" :disabled="exporting" />
+      确认导出 {{ siteName }} 所选时间范围内整站已对账的 Syslog Raw/Facts，不限当前回放所选设备、地址或可见页。
+    </label>
     <p v-if="approvedPrefilled" class="playback-boundary">已选定当前局点独立登记的历史范围，可直接查询或搜索其他设备；实际查询仍按已批准范围核验。</p>
     <p class="playback-boundary">历史回放只读已落盘数据；时间选择器按本机时区，列表以北京时间显示，时间范围最长 31 天，结束时间不含在查询内。索引仅列出已提交事实，不枚举仅原始输出或缺失记录，不能据此推断丢包、在线状态或历史 IP。</p>
     <el-alert v-if="error" :title="error" type="error" :closable="false" />

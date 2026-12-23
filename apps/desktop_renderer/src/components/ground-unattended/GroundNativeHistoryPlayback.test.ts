@@ -91,6 +91,57 @@ it('exports only the supported Heartbeat V2 range through the native download ca
   wrapper.unmount()
 })
 
+it('requires explicit fresh confirmation before exporting site-wide Syslog instead of the selected device', async () => {
+  const wrapper = open(); await flushPromises()
+  wrapper.findAllComponents({ name: 'ElSelect' })[0]!.vm.$emit('update:modelValue', 'SYSLOG')
+  wrapper.findAllComponents({ name: 'ElSelect' })[1]!.vm.$emit('update:modelValue', '17'); await flushPromises()
+  wrapper.findAllComponents({ name: 'ElSelect' })[2]!.vm.$emit('update:modelValue', '13')
+  const picker = wrapper.findComponent({ name: 'ElDatePicker' })
+  picker.vm.$emit('update:modelValue', [new Date('2026-12-21T00:00:00Z'), new Date('2026-12-22T00:00:00Z')]); await flushPromises()
+  const button = wrapper.findAll('button').find(item => item.text() === '导出整站 Syslog Raw/Facts')!
+  const confirm = wrapper.get('[data-testid="confirm-site-syslog-export"]')
+  expect(wrapper.text()).toContain('不限当前回放所选设备、地址或可见页')
+  expect(button.attributes('disabled')).toBeDefined()
+  await button.trigger('click')
+  expect(mocks.download).not.toHaveBeenCalled()
+  await confirm.setValue(true)
+  // Changing the time range requires a new affirmative site-scope choice.
+  picker.vm.$emit('update:modelValue', [new Date('2026-12-21T01:00:00Z'), new Date('2026-12-22T00:00:00Z')]); await flushPromises()
+  expect(button.attributes('disabled')).toBeDefined()
+  expect((confirm.element as HTMLInputElement).checked).toBe(false)
+  await confirm.setValue(true)
+  await button.trigger('click'); await flushPromises()
+  const request = mocks.download.mock.calls[0]?.[0]
+  expect(new URLSearchParams(request.apiPath.split('?')[1])).toEqual(new URLSearchParams({
+    site_id: '19', requested_launch_id: binding.launchId, operation: 'SYSLOG',
+    from_at: '2026-12-21T01:00:00.000Z', before_at: '2026-12-22T00:00:00.000Z', format: 'json',
+  }))
+  expect(wrapper.text()).toContain('整站 Syslog Raw/Facts 对账文件已保存')
+  expect(button.attributes('disabled')).toBeDefined()
+  wrapper.unmount()
+})
+
+it('does not attach a completed native download to a changed selection or allow a download from a stale launch', async () => {
+  let release!: (value: { status: 'saved' }) => void
+  mocks.download.mockReturnValue(new Promise(resolve => { release = resolve }))
+  const wrapper = open(); await flushPromises()
+  wrapper.findAllComponents({ name: 'ElSelect' })[0]!.vm.$emit('update:modelValue', 'HEARTBEAT')
+  wrapper.findAllComponents({ name: 'ElSelect' })[1]!.vm.$emit('update:modelValue', '17'); await flushPromises()
+  wrapper.findAllComponents({ name: 'ElSelect' })[2]!.vm.$emit('update:modelValue', '13')
+  const picker = wrapper.findComponent({ name: 'ElDatePicker' })
+  picker.vm.$emit('update:modelValue', [new Date('2026-12-21T00:00:00Z'), new Date('2026-12-22T00:00:00Z')]); await flushPromises()
+  const button = wrapper.findAll('button').find(item => item.text() === '导出 V2 Raw/Facts')!
+  await button.trigger('click'); await flushPromises()
+  expect(mocks.download).toHaveBeenCalledOnce()
+  picker.vm.$emit('update:modelValue', [new Date('2026-12-21T02:00:00Z'), new Date('2026-12-22T00:00:00Z')]); await flushPromises()
+  release({ status: 'saved' }); await flushPromises()
+  expect(wrapper.text()).not.toContain('V2 Raw/Facts 对账文件已保存')
+  mocks.runtime.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: { ...binding, launchId: 'c'.repeat(32) } })
+  await button.trigger('click'); await flushPromises()
+  expect(mocks.download).toHaveBeenCalledOnce()
+  wrapper.unmount()
+})
+
 it('searches formal device catalog by name rather than loading the entire station', async () => {
   const wrapper = open(); await flushPromises()
   wrapper.findComponent({ name: 'ElInput' }).vm.$emit('update:modelValue', '站控'); await flushPromises()
