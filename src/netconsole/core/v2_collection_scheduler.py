@@ -297,7 +297,7 @@ class CollectionScheduler:
             return Pressure(ResourceAction.NORMAL, ())
         try:
             pressure = self._resource_probe()
-        except (OSError, RuntimeError, ValueError):
+        except Exception:
             return Pressure(ResourceAction.STOP_CAPTURE, ("RESOURCE_PROBE_FAILED",))
         if type(pressure) is not Pressure:
             return Pressure(ResourceAction.STOP_CAPTURE, ("RESOURCE_PROBE_INVALID",))

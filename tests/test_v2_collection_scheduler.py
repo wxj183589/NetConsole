@@ -299,6 +299,18 @@ def test_formal_resource_probe_reads_current_backend_resident_and_host_counter(t
     assert not list(tmp_path.iterdir())
 
 
+def test_scheduler_fails_closed_when_resource_probe_raises_unexpected_exception():
+    def broken_probe():
+        raise TypeError("resource probe payload is malformed")
+
+    scheduler = CollectionEngine().create_scheduler(resource_probe=broken_probe)
+    try:
+        admission, future = scheduler.submit("blocked", "device-a", lambda _stop: None)
+        assert admission == ScheduleAdmission.RESOURCE_STOP and future is None
+    finally:
+        scheduler.shutdown()
+
+
 def test_native_unconfirmed_owner_parks_device_dependency_and_raw_until_exact_confirmed_exit():
     from netconsole.core.v2_collection_scheduler import CollectionScheduler
 

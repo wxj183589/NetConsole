@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, ref, watch } from 'vue'
 
 import { getIntegerCatalogDevice } from '../../api/v2IntegerCatalog'
 import { startSwitchBatch, type V2SwitchBatchItemResult, type V2SwitchBatchOperation, type V2SwitchBatchResult, type V2SwitchBatchTarget } from '../../api/v2SwitchBatch'
@@ -24,7 +24,13 @@ const historyTarget = ref<V2SwitchBatchItemResult>()
 const recoveryKey = ref('')
 
 const switchRows = computed(() => props.rows.filter(row => row.kind === 'switch' && row.state !== '已退役'))
-const canStart = computed(() => getRuntimeConfig().v2SwitchBatch === true && selectedIds.value.length > 0 && state.value !== 'loading')
+const canStart = computed(() => getRuntimeConfig().v2SwitchBatch === true && selectedRows().length > 0 && state.value !== 'loading')
+
+watch(switchRows, rows => {
+  const available = new Set(rows.map(row => row.device_id))
+  const next = selectedIds.value.filter(deviceId => available.has(deviceId))
+  if (next.length !== selectedIds.value.length) selectedIds.value = next
+})
 
 function selectedRows(): SwitchRow[] {
   const ids = new Set(selectedIds.value)
