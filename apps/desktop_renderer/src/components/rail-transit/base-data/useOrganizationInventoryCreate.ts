@@ -3,7 +3,7 @@ import { createIntegerCatalogOrganization, renameIntegerCatalogOrganization, upd
 import { getIntegerRuntimeReady, type IntegerCatalogOrganization } from '../../../api/v2IntegerCatalog'
 import { getRuntimeConfig } from '../../../platform/runtime'
 import { apiErrorDetail } from '../../../api/client'
-import { identity, inventoryWriteReady, inventoryOrganizationRenameReady } from '../../../views/devices/deviceInventoryIdentity'
+import { identity, inventoryWriteReady, inventoryOrganizationRenameReady, inventoryOrganizationCreateReady } from '../../../views/devices/deviceInventoryIdentity'
 import type { InventoryScope } from '../../../views/devices/useDeviceInventory'
 
 export const organizationCreateKinds: { kind: IntegerOrganizationKind; label: string }[] = [
@@ -26,6 +26,7 @@ export function useOrganizationInventoryCreate(
 ) {
   const authorized = ref(false)
   const renameAuthorized = ref(false)
+  const createAuthorized = ref(false)
   const editingRenameOnly = ref(false)
   const busy = ref(false)
   const visible = ref(false)
@@ -50,6 +51,7 @@ export function useOrganizationInventoryCreate(
     readyRequest?.abort()
     authorized.value = false
     renameAuthorized.value = false
+    createAuthorized.value = false
     const request = readyRequest = new AbortController()
     const site = scope.expectedSiteId, launch = scope.expectedLaunchId, stamp = generation
     if (!active(site, launch, stamp)) return false
@@ -58,7 +60,8 @@ export function useOrganizationInventoryCreate(
       if (request.signal.aborted || request !== readyRequest || !active(site, launch, stamp)) return false
       authorized.value = inventoryWriteReady(ready, site, launch)
       renameAuthorized.value = inventoryOrganizationRenameReady(ready, site, launch)
-      return authorized.value || renameAuthorized.value
+      createAuthorized.value = inventoryOrganizationCreateReady(ready, site, launch)
+      return authorized.value || renameAuthorized.value || createAuthorized.value
     } catch { return false }
   }
 
@@ -79,7 +82,7 @@ export function useOrganizationInventoryCreate(
     }
     return true
   }
-  const canCreate = computed(() => authorized.value && organizations().length > 0)
+  const canCreate = computed(() => (authorized.value || createAuthorized.value) && organizations().length > 0)
   const canEdit = computed(() => (authorized.value || renameAuthorized.value) && organizations().length > 0)
   const renameOnly = computed(() => editingRenameOnly.value || !authorized.value && renameAuthorized.value)
   const editingId = computed(() => original.value ? identity(original.value.org_id) : '')
@@ -146,7 +149,7 @@ export function useOrganizationInventoryCreate(
       const exactRename = editing && (editingRenameOnly.value || !authorized.value)
       if (editing ? (exactRename
         ? !previous || !renameAuthorized.value || parent !== identity(previous.parent_org_id) || kind !== previous.kind
-        : !authorized.value) : !authorized.value) {
+        : !authorized.value) : !authorized.value && !createAuthorized.value) {
         throw new Error('当前运行范围仅允许已核验组织名称修改，不能新增或移动组织。')
       }
       const existing = new Set(organizations().map(item => identity(item.org_id)))
@@ -174,7 +177,7 @@ export function useOrganizationInventoryCreate(
       notice.value = { type: 'success', text: editing ? '已保存组织并重新读取实际资料。' : '已新增组织并重新读取实际资料。' }
     } catch (cause) {
       if (!active(site, launch, stamp)) return
-      if (editing && dispatched && !receivedReceipt) {
+      if (dispatched && !receivedReceipt) {
         const detail = apiErrorDetail(cause)
         if ([400, 401, 403, 404, 405, 422].includes(detail.status)) {
           const message = detail.originalMessage.toLowerCase()
@@ -182,7 +185,7 @@ export function useOrganizationInventoryCreate(
             ? '上级组织不能是自己或下级组织。'
             : message.includes('duplicate') ? '目标上级下已存在同名同类别组织。'
             : message.includes('does not exist') ? '组织或上级组织已不存在，请刷新。'
-            : '组织修改被拒绝，请核对授权和组织资料。'
+            : editing ? '组织修改被拒绝，请核对授权和组织资料。' : '组织新增被拒绝，请核对授权和组织资料。'
           return
         }
       }
@@ -202,6 +205,7 @@ export function useOrganizationInventoryCreate(
     readyRequest?.abort()
     authorized.value = false
     renameAuthorized.value = false
+    createAuthorized.value = false
     mode.value = 'create'; original.value = undefined; editingRenameOnly.value = false
     visible.value = false
     busy.value = false

@@ -857,6 +857,7 @@ def open_v2_persistent_catalog(
                 "device_retire_enabled": ordinary_static_write,
                 "device_backup_add_enabled": ordinary_static_write,
                 "organization_rename_enabled": ordinary_static_write,
+                "organization_create_enabled": ordinary_static_write,
                 "address_correction_enabled": write_enabled and address_correction_scope,
                 **({
                     "enrolled_history_read": True,
@@ -1549,14 +1550,15 @@ def open_v2_persistent_catalog(
 
         @app.post("/api/v2/integer/catalog/organizations")
         def create_organization(response: Response, site_id: str, payload: object = Body(...)) -> dict:
-            writer = write_scope(site_id, response)
+            writer = write_scope(site_id, response, metadata=True)
             if type(payload) is not dict or set(payload) != {"name", "kind", "parent_id"}:
                 raise HTTPException(422, "organization payload must contain the native V2 fields", headers=_NO_STORE)
             try:
                 parent = None if payload["parent_id"] is None else _optional_id(str(payload["parent_id"]))
                 if payload["parent_id"] is not None and parent is None:
                     raise ValueError("invalid organization parent")
-                org_id = mutate(writer, lambda site: site.register_organization(payload["name"], payload["kind"], parent))
+                org_id = mutate(writer, lambda site: site.register_managed_organization(payload["name"], payload["kind"], parent)
+                                if writer is runtime_metadata else site.register_organization(payload["name"], payload["kind"], parent))
             except (OSError, sqlite3.DatabaseError) as exc:
                 raise HTTPException(409, "persistent V2 Catalog write could not be committed", headers=_NO_STORE) from exc
             except ValueError as exc:
@@ -1615,7 +1617,7 @@ def open_v2_persistent_catalog(
             }
             app.router.routes = [
                 route for route in app.router.routes if route.path not in write_paths
-                or (runtime_metadata is not None and route.path == "/api/v2/integer/catalog/devices"
+                or (runtime_metadata is not None and route.path in {"/api/v2/integer/catalog/devices", "/api/v2/integer/catalog/organizations"}
                     and "POST" in route.methods)
                 or (runtime_metadata is not None and route.path == "/api/v2/integer/catalog/devices/{device_id}"
                     and "DELETE" in route.methods)

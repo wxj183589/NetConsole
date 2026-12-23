@@ -70,3 +70,8 @@ export function inventoryDeviceRetireReady(value: unknown, site: string, launch:
 export function inventoryBackupAddReady(value: unknown, site: string, launch: string): boolean {
   return inventoryScopedReady(value, site, launch) && value.device_backup_add_enabled === true
 }
+
+
+export function inventoryOrganizationCreateReady(value: unknown, site: string, launch: string): boolean {
+  return inventoryScopedReady(value, site, launch) && value.organization_create_enabled === true
+}

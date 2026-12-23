@@ -768,3 +768,43 @@ def test_secondary_uncertain_receipt_publication_stops_only_exact_selected_marke
     assert admitted.marker.read_bytes()==old_marker
     with pytest.raises((OSError, ValueError, RuntimeError)):
         f.rotation.rotate_stopped_product_native_launch(f.selection,f.original,verified_primary_anchor=f.proof)
+
+
+@pytest.mark.parametrize("additive",[False,True])
+def test_ordinary_organization_creation_http_scoped_parent_and_stable_readback(admitted,monkeypatch,additive):
+    f=_additive_runtime(admitted,monkeypatch) if additive else None
+    owner=f.owner if f else admitted.owner
+    site_id=9 if additive else 8
+    previous=owner.static_receipt
+    params={"site_id":str(site_id)}
+    headers={"x-netconsole-session":"a"*32}
+    payload={"name":"Verified new station","kind":"station","parent_id":1}
+    path="/api/v2/integer/catalog/organizations"
+    with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,
+            runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app, TestClient(app) as client:
+        caps=client.get("/api/v2/integer/ready",headers=headers).json()
+        assert caps["organization_create_enabled"] and not caps["write_enabled"]
+        assert client.post(path,params=params,json=payload).status_code==401
+        assert client.post(path,params={"site_id":str(8 if additive else 9)},headers=headers,json=payload).status_code==409
+        for invalid in ({"parent_id":None},{"parent_id":9999},{"kind":"line"},{"kind":{}},{"org_id":20}):
+            assert client.post(path,params=params,headers=headers,json={**payload,**invalid}).status_code in (400,422)
+        assert owner.static_receipt==previous
+        result=client.post(path,params=params,headers=headers,json=payload)
+        assert result.status_code==200,result.text
+        org_id=result.json()["org_id"]
+        assert org_id>1
+        assert client.post(path,params=params,headers=headers,json=payload).status_code==400
+        assert client.put(f"{path}/{org_id}",params=params,headers=headers,json={"name":"move","parent_id":None}).status_code==404
+        result=client.get(path,params=params,headers=headers)
+        assert result.status_code==200
+        assert any(row["org_id"]==org_id and row["parent_org_id"]==1 for row in result.json()["items"])
+    if additive:
+        restarted=runtime.ProductRuntimeAdmission(f.selection,owner.static_receipt,"b"*32,verified_primary_anchor=f.proof)
+    else:
+        restarted=admitted.admission()
+    with restarted.hold_site() as (site,_,__):
+        with site._open("static") as db:
+            assert db.execute("SELECT org_id,name,kind,parent_org_id FROM organizations WHERE org_id=?",(org_id,)).fetchone()==(
+                org_id,"Verified new station","station",1)
+            assert db.execute("SELECT line_org_id FROM site_profile").fetchall()==[(1,)]
+    assert owner.static_receipt!=previous

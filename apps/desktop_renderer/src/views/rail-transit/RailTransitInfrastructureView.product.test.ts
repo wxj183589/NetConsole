@@ -126,6 +126,21 @@ describe('mature native organization workspace', () => {
     expect(wrapper.text()).not.toContain(id)
     wrapper.unmount()
   })
+  it('ordinary enrolled creation allocates a new exact organization but does not enable moving existing nodes', async () => {
+    m.ready.mockResolvedValue({ ...ready, write_enabled:false, organization_rename_enabled:true, organization_create_enabled:true })
+    const id='9007199254740996'
+    m.create.mockImplementation(async () => {
+      m.organizations.mockResolvedValue(pages([...orgRows,{org_id:id,parent_org_id:highId,kind:'station',name:'New Station'}]))
+      return {...scope,org_id:id}
+    })
+    const wrapper=await open(); await flushPromises()
+    await enterCreate(wrapper)
+    await button(wrapper,'保存').trigger('click'); await flushPromises()
+    expect(m.create).toHaveBeenCalledWith(site,{name:'New Station',kind:'station',parent_id:highId})
+    expect(wrapper.text()).toContain('已新增组织并重新读取实际资料')
+    expect(m.updateOrg).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
   it('disables organization creation when runtime lacks explicit write permission and refuses stale approval before dispatch', async () => {
     const noWriter = await open(); await flushPromises()
     expect(button(noWriter, '新增节点').attributes('disabled')).toBeDefined()

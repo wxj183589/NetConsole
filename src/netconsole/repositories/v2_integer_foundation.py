@@ -910,7 +910,13 @@ class IntegerSite:
                 raise ValueError("only FIT-AP devices can be assigned to a rail segment")
             db.execute("INSERT INTO fit_ap_segments VALUES (?, ?)", (fit_ap_id, segment_id))
 
-    def register_organization(self, name: str, kind: str, parent_id: int | None = None) -> int:
+    def register_managed_organization(self, name: str, kind: str, parent_id: int) -> int:
+        """Allocate a new ordinary organization under an exact existing parent."""
+        if type(kind) is not str or kind not in {"station","depot","parking_yard","other"}:
+            raise ValueError("ordinary organization creation requires an explicit business node kind")
+        return self.register_organization(name,kind,require_id(parent_id),_ordinary_create=True)
+
+    def register_organization(self, name: str, kind: str, parent_id: int | None = None, *, _ordinary_create=False) -> int:
         name = _name(name)
         if kind not in {"line", "station", "depot", "parking_yard", "other"}:
             raise ValueError("invalid V2 organization kind")
@@ -929,6 +935,8 @@ class IntegerSite:
                 (name, kind, parent_id, parent_id),
             ).fetchone()
             if existing is not None:
+                if _ordinary_create:
+                    raise ValueError("duplicate organization under selected parent")
                 return require_id(existing[0])
             return require_id(connection.execute(
                 "INSERT INTO organizations(name,kind,parent_org_id) VALUES (?, ?, ?)", (name, kind, parent_id),
