@@ -47,6 +47,7 @@ export interface MrMeshTaskState {
   state: 'ADMITTED' | 'DISPATCH_CLAIMED' | 'RUNNING' | 'COMPLETED' | 'RAW_ONLY' | 'FAILED' | 'CANCELLED' | 'DRAIN_UNCONFIRMED'
   outcome: 'OBSERVED' | 'RAW_ONLY' | 'FAILED' | 'CANCELLED' | 'DRAIN_UNCONFIRMED' | null
   factCount: number | null
+  rawReceiptSha256: string | null
   individualCancelAvailable: boolean
 }
 
@@ -263,7 +264,10 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
       const task = run?.tasks.find(item => item.operation === 'MR_MESH_LINK')
       currentTask.value = task ? {
         taskId: String(task.task_id), sessionId: String(task.session_id), state: task.state, outcome: task.outcome,
-        factCount: task.fact_count, individualCancelAvailable: task.individual_cancel_available === true,
+        factCount: task.fact_count,
+        rawReceiptSha256: historyItems.value.find(item => item.task_id === String(task.task_id))?.raw_receipt_sha256
+          ?? (typeof task.raw_receipt_sha256 === 'string' && /^[0-9a-f]{64}$/i.test(task.raw_receipt_sha256) ? task.raw_receipt_sha256.toLowerCase() : null),
+        individualCancelAvailable: task.individual_cancel_available === true,
       } : null
     } catch (cause) {
       if (same(snapshot, revision)) { currentTask.value = null; taskError.value = String(cause) }

@@ -46,7 +46,7 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
     coverage: 'CURRENT_HOST_BOUND_ONLY', quick_ping_task: { status: 'NOT_BOUND', task: null },
     other_runs: [{ owner: 'mr_mesh_link', identity_origin: 'HOST_BOUND_SESSION', run_id: null, session_id: 52,
       tasks_binding: 'READ', tasks: [{ task_id: 51, session_id: 52, operation: 'MR_MESH_LINK', state: taskState,
-        outcome: taskState === 'RUNNING' ? null : 'CANCELLED', fact_count: null, individual_cancel_available: cancelAvailable }] }],
+      outcome: taskState === 'RUNNING' ? null : 'CANCELLED', fact_count: null, raw_receipt_sha256: 'b'.repeat(64), individual_cancel_available: cancelAvailable }] }],
   })
   api.mockImplementation(async path => {
     if (path.startsWith('/api/v2/integer/catalog/devices?')) {
@@ -100,6 +100,7 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
     await flushPromises()
     expect(wrapper.text()).toContain('MR-CT')
     expect(wrapper.text()).toContain('AP-1')
+    expect(wrapper.get('[data-testid="mr-mesh-current-task-evidence"]').text()).toContain(`Task 51 · Session 52 · RUNNING · Facts — · Raw receipt SHA-256 ${'b'.repeat(64)}`)
     expect(vm.native.canCollect.value).toBe(true)
     await vm.native.collect()
     await flushPromises()

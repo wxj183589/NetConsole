@@ -48,7 +48,7 @@ const columns = [
     <el-alert v-if="native.feedback.value" :title="native.feedback.value" type="info" :closable="false" />
     <div class="data-bar">
       <span>已对账 History · {{ native.observations.value?.length ?? '—' }} 条 · Raw / Facts / Tasks 由后端正式证据链确认</span>
-      <span v-if="native.currentTask.value">任务 {{ native.currentTask.value.taskId }} · {{ native.currentTask.value.state }} · Facts {{ native.currentTask.value.factCount ?? '—' }}</span>
+      <span v-if="native.currentTask.value" data-testid="mr-mesh-current-task-evidence">Task {{ native.currentTask.value.taskId }} · Session {{ native.currentTask.value.sessionId }} · {{ native.currentTask.value.state }} · Facts {{ native.currentTask.value.factCount ?? '—' }} · Raw receipt SHA-256 {{ native.currentTask.value.rawReceiptSha256 ?? '—' }}</span>
     </div>
     <el-empty v-if="!native.observations.value?.length" description="暂无已确认 MR Mesh-Link 观测" />
     <NcDataTable v-else table-id="ground-mr-v2-observations" route-key="ground-mr" :data="native.observations.value.map(row => ({ ...row, received_time: wmeshReceivedUtc(row.received_ns) }))" :columns="columns" compact />
