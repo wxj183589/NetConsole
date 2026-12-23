@@ -483,6 +483,8 @@ def open_v2_persistent_catalog(
         install_local_network_calculator(app)
         from netconsole.backend.v2_local_tcp_diagnostic import install_local_tcp_diagnostic
         install_local_tcp_diagnostic(app,site,launch_id)
+        from netconsole.backend.v2_local_host_diagnostic import install_local_host_diagnostic
+        local_host_diagnostic=install_local_host_diagnostic(app,site,launch_id)
         quick_ping_lock = Lock()
         quick_ping_stopping = Event()
         unattended_cycles = UnattendedCycleOwner(quick_ping_stopping)
@@ -876,6 +878,7 @@ def open_v2_persistent_catalog(
 
         def request_product_shutdown():
             request_shutdown()
+            local_host_diagnostic.request_shutdown()
             if runtime_terminal is not None:
                 runtime_terminal.request_shutdown()
 
@@ -2741,6 +2744,8 @@ def open_v2_persistent_catalog(
         def product_probe_shutdown():
             result = probe_shutdown()
             if runtime_terminal is not None and not runtime_terminal.shutdown_drained:
+                return "pending"
+            if not local_host_diagnostic.shutdown_drained:
                 return "pending"
             return result
 

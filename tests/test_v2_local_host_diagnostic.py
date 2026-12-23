@@ -1,0 +1,118 @@
+"""Actual bounded child processes using isolated local fixtures, no network."""
+from threading import Event,Thread
+import subprocess
+import sys
+from fastapi.testclient import TestClient
+
+from netconsole.backend import v2_persistent_catalog as catalog
+from netconsole.backend import v2_local_host_diagnostic as diagnostic
+from test_v2_runtime_metadata_write import admitted  # noqa:F401
+
+
+def test_host_diagnostic_native_http_owned_process_output_stop_timeout(admitted,monkeypatch):
+    owner=admitted.owner
+    headers={"x-netconsole-session":"a"*32}
+    base="/api/v2/integer/local-diagnostic/host/"
+    scope={"site_id":"8","requested_launch_id":owner.launch_id}
+    before={p:p.read_bytes() for p in admitted.site.directory.glob("*.sqlite3")}
+    real_popen=subprocess.Popen
+    processes=[]
+    spawned=Event()
+    mode=["normal"]
+    def fixture(kind,target):
+        assert (kind,target) in {("dns","localhost"),("traceroute","127.0.0.1")}
+        if mode[0]=="pending":
+            return [sys.executable,"-c","import time; print('pending',flush=True); time.sleep(20)"]
+        if mode[0]=="fail":
+            return [sys.executable,"-c","print('diagnostic failed');raise SystemExit(2)"]
+        if mode[0]=="overflow":
+            return [sys.executable,"-c","print('x'*1000000)"]
+        return [sys.executable,"-c","print('isolated local fixture output')"]
+    def spawn(*args,**kwargs):
+        process=real_popen(*args,**kwargs)
+        processes.append(process)
+        spawned.set()
+        return process
+    monkeypatch.setattr(diagnostic,"host_diagnostic_command",fixture)
+    monkeypatch.setattr(diagnostic.subprocess,"Popen",spawn)
+    with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,
+        runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app,TestClient(app) as client:
+        token="1"*32
+        dns={"request_token":token,"target":"localhost"}
+        trace={"request_token":token,"target":"127.0.0.1"}
+        assert client.post(base+"dns",params=scope,json=dns).status_code==401
+        assert client.post(base+"dns",params=scope|{"requested_launch_id":"b"*32},headers=headers,json=dns).status_code==409
+        assert client.post(base+"dns",params=scope,headers=headers,json=dns|{"target":"localhost\nextra"}).status_code==422
+        assert client.post(base+"traceroute",params=scope,headers=headers,json=trace|{"target":"224.0.0.1"}).status_code==422
+        assert client.post(base+"dns",params=scope,headers=headers,json=dns).json()["result"]["output"]=="isolated local fixture output"
+        assert client.post(base+"traceroute",params=scope,headers=headers,json=trace).json()["result"]["status"]=="completed"
+        mode[0]="fail"
+        failed=client.post(base+"dns",params=scope,headers=headers,json=dns).json()["result"]
+        assert failed["status"]=="failed" and failed["returncode"]==2
+        mode[0]="overflow"
+        bounded=client.post(base+"dns",params=scope,headers=headers,json=dns).json()["result"]
+        assert bounded["output_truncated"] and len(bounded["output"])==diagnostic._MAX_OUTPUT
+        mode[0]="pending";spawned.clear()
+        output=[]
+        thread=Thread(target=lambda:output.append(client.post(base+"dns",params=scope,headers=headers,json=dns)))
+        thread.start();assert spawned.wait(3)
+        assert client.post(base+"traceroute",params=scope,headers=headers,json=trace).status_code==409
+        assert client.post(base+"traceroute/stop",params=scope,headers=headers,json={"request_token":token}).json()["status"]=="not_owned"
+        assert client.post(base+"dns/stop",params=scope,headers=headers,json={"request_token":"2"*32}).json()["status"]=="not_owned"
+        assert processes[-1].poll() is None
+        assert client.post(base+"dns/stop",params=scope,headers=headers,json={"request_token":token}).json()["status"]=="requested"
+        thread.join(4);assert not thread.is_alive()
+        assert output[0].json()["result"]["status"]=="cancelled"
+        assert processes[-1].poll() is not None and processes[-1].stdout.closed
+        monkeypatch.setattr(diagnostic,"_TIMEOUT",0.15)
+        timeout=client.post(base+"traceroute",params=scope,headers=headers,json=trace).json()["result"]
+        assert timeout["status"]=="timeout" and processes[-1].poll() is not None and processes[-1].stdout.closed
+        mode[0]="normal"
+        assert client.post(base+"dns",params=scope,headers=headers,json=dns).json()["result"]["status"]=="completed"
+        mode[0]="pending";spawned.clear();output.clear()
+        monkeypatch.setattr(diagnostic,"_TIMEOUT",25)
+        thread=Thread(target=lambda:output.append(client.post(base+"dns",params=scope,headers=headers,json=dns)))
+        thread.start();assert spawned.wait(3)
+        app.state.request_quick_ping_shutdown()
+        thread.join(4);assert not thread.is_alive()
+        assert output[0].json()["result"]["status"]=="cancelled"
+        assert app.state.probe_owned_shutdown()=="closed"
+    assert all(p.poll() is not None and p.stdout.closed for p in processes)
+    assert all(p.read_bytes()==raw for p,raw in before.items())
+
+
+def test_native_utilities_unavailable_is_not_fake_result(admitted):
+    import os
+    if os.name=="nt":return
+    owner=admitted.owner
+    with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,
+        runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app,TestClient(app) as client:
+        response=client.post("/api/v2/integer/local-diagnostic/host/dns",
+            params={"site_id":"8","requested_launch_id":owner.launch_id},
+            headers={"x-netconsole-session":"a"*32},json={"request_token":"1"*32,"target":"localhost"})
+        assert response.status_code==422 and "缺少" in response.json()["detail"]
+
+
+def test_uncertain_native_process_keeps_exact_owner_until_recovery(monkeypatch):
+    monkeypatch.setattr(diagnostic,"host_diagnostic_command",lambda *_:[sys.executable,"-c","import time;time.sleep(20)"])
+    runner=diagnostic.LocalHostDiagnostic()
+    real_join=runner._join
+    attempts=[]
+    def unconfirmed_once(process,capture):
+        attempts.append(process)
+        return False if len(attempts)==1 else real_join(process,capture)
+    monkeypatch.setattr(runner,"_join",unconfirmed_once)
+    monkeypatch.setattr(diagnostic,"_TIMEOUT",0.15)
+    result=runner.run("dns","a"*32,"localhost")
+    assert result["status"]=="drain_unconfirmed"
+    process=attempts[0]
+    try:
+        assert process.poll() is None
+        assert runner.stop("traceroute","a"*32)=="not_owned"
+        assert runner.stop("dns","b"*32)=="not_owned"
+        assert runner.stop("dns","a"*32)=="drained"
+        assert process.poll() is not None and process.stdout.closed
+        assert runner.stop("dns","a"*32)=="not_owned"
+    finally:
+        if process.poll() is None:
+            process.kill();process.wait()

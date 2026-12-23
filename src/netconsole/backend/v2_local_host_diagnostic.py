@@ -1,0 +1,219 @@
+"""Explicit single-target DNS / trace diagnostics using fixed native utilities."""
+from __future__ import annotations
+
+import ipaddress
+import locale
+import re
+import subprocess
+from threading import Lock, Event, Thread
+from time import monotonic
+
+from fastapi import Body, FastAPI, HTTPException, Request, Response
+from netconsole.services.network_tools.host_diagnostics import host_diagnostic_command
+from netconsole.utils.text_encoding import decode_bytes_with_fallback
+
+_MAX_OUTPUT=64*1024
+_TIMEOUT=25.0
+
+
+class _Capture:
+    """Drain the owned pipe continuously; only retain a bounded display prefix."""
+    def __init__(self, stream):
+        self.stream=stream
+        self.data=bytearray()
+        self.truncated=False
+        self.failed=False
+        self.thread=Thread(target=self._read,daemon=True)
+        self.thread.start()
+
+    def _read(self):
+        try:
+            while True:
+                chunk=self.stream.read(4096)
+                if not chunk:
+                    break
+                remaining=_MAX_OUTPUT-len(self.data)
+                if len(chunk)>remaining:
+                    self.truncated=True
+                self.data.extend(chunk[:remaining])
+        except OSError:
+            self.failed=True
+        finally:
+            self.stream.close()
+
+    def join(self):
+        self.thread.join(2)
+        return not self.thread.is_alive()
+
+
+class LocalHostDiagnostic:
+    def __init__(self):
+        self.lock=Lock()
+        self.request=None
+        self.event=None
+        self.process=None
+        self.uncertain=False
+        self.capture=None
+        self.recovering=False
+        self.closing=False
+
+    @staticmethod
+    def _join(process,capture):
+        """Only completed native wait and owned pipe drain prove exit."""
+        if process.poll() is None:
+            try:
+                process.kill()
+            except OSError:
+                pass
+        try:
+            process.wait(timeout=2)
+        except (OSError,subprocess.TimeoutExpired):
+            return False
+        if capture is None:
+            if process.stdout is not None:
+                process.stdout.close()
+            return process.poll() is not None
+        return process.poll() is not None and capture.join()
+
+    def run(self,kind,token,target):
+        command=host_diagnostic_command(kind,target)
+        with self.lock:
+            if self.closing or self.request is not None:
+                raise RuntimeError("已有本机诊断尚未结束")
+            stop=Event()
+            self.request,self.event,self.process,self.capture,self.uncertain=(kind,token),stop,None,None,False
+        process=capture=None
+        try:
+            if stop.is_set():
+                return {"status":"cancelled","returncode":None,"output":"","output_truncated":False}
+            process=subprocess.Popen(command,stdin=subprocess.DEVNULL,stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,creationflags=getattr(subprocess,"CREATE_NO_WINDOW",0))
+            with self.lock:
+                self.process=process
+            capture=_Capture(process.stdout)
+            with self.lock:
+                self.capture=capture
+            deadline=monotonic()+_TIMEOUT
+            status="completed"
+            while True:
+                if stop.is_set() or monotonic()>=deadline:
+                    status="cancelled" if stop.is_set() else "timeout"
+                    if not self._join(process,capture):
+                        return self._unconfirmed()
+                    break
+                try:
+                    process.wait(timeout=min(0.1,max(0.001,deadline-monotonic())))
+                    break
+                except subprocess.TimeoutExpired:
+                    continue
+            if process.poll() is None or not capture.join():
+                return self._unconfirmed()
+            if status=="completed" and (process.returncode!=0 or capture.failed):
+                status="failed"
+            with self.lock:
+                if stop.is_set():
+                    status="cancelled"
+                result=self._result(status,process.returncode,capture)
+                self.request=self.event=self.process=self.capture=None
+                return result
+        except (OSError,RuntimeError):
+            if process is not None:
+                if not self._join(process,capture):
+                    return self._unconfirmed()
+                if capture is not None:
+                    return self._result("failed",process.returncode,capture)
+                return {"status":"failed","returncode":process.returncode,"output":"无法启动诊断输出接收","output_truncated":False}
+            return {"status":"failed","returncode":None,"output":"无法启动本机系统诊断程序","output_truncated":False}
+        finally:
+            with self.lock:
+                if self.event is stop and not self.uncertain:
+                    self.request=self.event=self.process=self.capture=None
+
+    @staticmethod
+    def _result(status,code,capture):
+        text=decode_bytes_with_fallback(bytes(capture.data),encodings=("utf-8","oem",locale.getpreferredencoding(False))).text.strip()
+        return {"status":status,"returncode":code,"output":text,"output_truncated":capture.truncated}
+
+    def _unconfirmed(self):
+        with self.lock:
+            self.uncertain=True
+        return {"status":"drain_unconfirmed","returncode":None,"output":"原诊断进程退出尚未确认","output_truncated":False}
+
+    def stop(self,kind,token):
+        with self.lock:
+            if self.request!=(kind,token):
+                return "not_owned"
+            self.event.set()
+            if not self.uncertain:
+                return "requested"
+            if self.recovering:
+                return "unconfirmed"
+            self.recovering=True
+            process,event,capture=self.process,self.event,self.capture
+        try:
+            if not self._join(process,capture):
+                return "unconfirmed"
+            with self.lock:
+                if self.event is event:
+                    self.request=self.event=self.process=self.capture=None
+                    self.uncertain=False
+            return "drained"
+        finally:
+            with self.lock:
+                self.recovering=False
+
+
+    def request_shutdown(self):
+        with self.lock:
+            self.closing=True
+            if self.event is not None:
+                self.event.set()
+
+    @property
+    def shutdown_drained(self):
+        self.request_shutdown()
+        with self.lock:
+            if self.request is None:
+                return True
+            if not self.uncertain:
+                return False
+            kind,token=self.request
+        return self.stop(kind,token)=="drained"
+
+
+def install_local_host_diagnostic(app:FastAPI,site,launch_id:str):
+    owner=LocalHostDiagnostic()
+    def scope(request,response,site_id,requested_launch_id,kind,payload,keys):
+        response.headers["Cache-Control"]="no-store"
+        if kind not in ("dns","traceroute"):
+            raise HTTPException(404,"未接管的网络诊断")
+        if not site.active() or site_id!=str(site.site_id) or requested_launch_id!=launch_id or sorted(key for key,_ in request.query_params.multi_items())!=["requested_launch_id","site_id"]:
+            raise HTTPException(409,"本机诊断会话范围已变化")
+        if type(payload) is not dict or set(payload)!=keys or type(payload["request_token"]) is not str or not re.fullmatch(r"[0-9a-f]{32}",payload["request_token"]):
+            raise HTTPException(422,"本机诊断参数无效")
+        return payload["request_token"]
+
+    @app.post("/api/v2/integer/local-diagnostic/host/{kind}")
+    def run(kind:str,request:Request,response:Response,site_id:str,requested_launch_id:str,payload:object=Body(...)):
+        token=scope(request,response,site_id,requested_launch_id,kind,payload,{"request_token","target"})
+        target=payload["target"]
+        if type(target) is not str or not target or target.strip()!=target or len(target)>253 or any(ord(c)<32 or ord(c)==127 for c in target):
+            raise HTTPException(422,"请输入单个明确诊断目标")
+        try:
+            if kind=="traceroute":
+                address=ipaddress.ip_address(target)
+                if "%" in target or address.is_unspecified or address.is_multicast or str(address)=="255.255.255.255":
+                    raise ValueError("请输入单个有效 IP 地址")
+            result=owner.run(kind,token,target)
+        except ValueError as exc:
+            raise HTTPException(422,str(exc)) from None
+        except RuntimeError as exc:
+            raise HTTPException(409,str(exc)) from None
+        return {"site_id":site_id,"launch_id":launch_id,"request_token":token,"kind":kind,"target":target,"result":result}
+
+    @app.post("/api/v2/integer/local-diagnostic/host/{kind}/stop")
+    def stop(kind:str,request:Request,response:Response,site_id:str,requested_launch_id:str,payload:object=Body(...)):
+        token=scope(request,response,site_id,requested_launch_id,kind,payload,{"request_token"})
+        return {"site_id":site_id,"launch_id":launch_id,"request_token":token,"kind":kind,"status":owner.stop(kind,token)}
+
+    return owner

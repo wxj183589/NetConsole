@@ -23,6 +23,7 @@ import {
 import { useUserSelectedExport } from '../../composables/useUserSelectedExport'
 import { downloadBackendResource } from '../../platform/runtime'
 import NativeTcpDiagnostic from './NativeTcpDiagnostic.vue'
+import NativeHostDiagnostic from './NativeHostDiagnostic.vue'
 import NcDataTable from '../table/NcDataTable.vue'
 import type { NcTableColumn } from '../table/NcTableColumn'
 import { useTaskStore } from '../../stores/tasks'
@@ -397,7 +398,7 @@ function clearTaskResults(): void {
     </el-descriptions>
   </el-card>
 
-  <NativeTcpDiagnostic v-if="calculationOnly" />
+  <template v-if="calculationOnly"><NativeTcpDiagnostic /><NativeHostDiagnostic /></template>
   <el-card v-else shadow="never">
     <template #header><div class="header"><h2>网络诊断</h2><el-button :loading="loadingTasks" @click="refreshTasks">刷新历史</el-button></div></template>
     <el-alert v-if="taskStore.error" :title="taskStore.error" type="error" show-icon :closable="false" />
