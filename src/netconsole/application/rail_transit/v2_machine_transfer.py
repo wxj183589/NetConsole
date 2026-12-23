@@ -2031,6 +2031,15 @@ def _publish_return_quick_ping(host,request,admitted,package_id,fact,payload,loc
         raise ValueError("Quick Ping returned durable Facts or completion proof differ")
 
 
+def _ensure_completed_quick_ping_facts(host, *, session, rows, proof):
+    """Restore missing imported Quick Ping Facts from the verified Raw projection."""
+    from netconsole.repositories.v2_persistent_quick_ping_facts import _publish_verified_facts
+
+    _publish_verified_facts(
+        host, host.directory / "history.sqlite3", session, rows, proof=proof,
+    )
+
+
 def _check_completed_quick_ping_return(host,package_id,fact,payload,record,*,target,address_id,source_id,generation_id):
     from netconsole.repositories.v2_persistent_quick_ping_facts import read_quick_ping_completion_evidence
     from netconsole.repositories.v2_persistent_collection_tasks import _read_bounded
@@ -2044,6 +2053,8 @@ def _check_completed_quick_ping_return(host,package_id,fact,payload,record,*,tar
         raise ValueError("returned Quick Ping Raw or receipt differs")
     rows=_quick_ping_host_rows(host,fact,payload,task=task,session=session,target=target,address_id=address_id,
                                source_id=source_id,generation_id=generation_id)
+    proof = _quick_ping_import_proof(package_id, fact, sha256(receipt).hexdigest(), locator)
+    _ensure_completed_quick_ping_facts(host, session=session, rows=rows, proof=proof)
     request,probes,actual,proof=read_quick_ping_completion_evidence(host,task_id=task,session_id=session,launch_id=rows[0][-1])
     if (request.device_id,request.address_id,request.source_id,request.generation_id,request.role)!=(target,address_id,source_id,generation_id,fact["role"]) or actual!=rows or len(probes)!=3 or proof!=_quick_ping_import_proof(package_id,fact,sha256(receipt).hexdigest(),locator):
         raise ValueError("returned Quick Ping exact completed Facts differ")
