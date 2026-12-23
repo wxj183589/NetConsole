@@ -986,7 +986,8 @@ def test_private_runtime_quick_ping_transfer_selected_peer(monkeypatch,tmp_path,
             assert origin=="MACHINE_RETURN" and result[2]==address and len(result[1])==3
 
 
-def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(monkeypatch,tmp_path,enrolled):
+@pytest.mark.parametrize("stage", ["after_terminal", "after_facts", "before_facts"])
+def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(monkeypatch,tmp_path,enrolled,stage):
     from threading import Event
     import socket
     from fastapi.testclient import TestClient
@@ -1053,14 +1054,38 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
     with pytest.raises(PermissionError):
         transfer.import_machine_return(host,package,source_id=peer,generation_id=generation)
     finished=transfer.finish_collection_task
+    from netconsole.repositories import v2_persistent_syslog_facts as repository
+    publish=repository._publish_verified_syslog_facts
     def interrupt_after_complete(*args,**kwargs):
-        finished(*args,**kwargs)
+        if stage=="after_terminal": finished(*args,**kwargs)
         raise OSError("terminal interrupted")
-    monkeypatch.setattr(transfer,"finish_collection_task",interrupt_after_complete)
+    def interrupt_before_facts(*args,**kwargs):
+        raise OSError("terminal interrupted before Facts")
+    monkeypatch.setattr(transfer,"finish_collection_task",interrupt_after_complete if stage!="before_facts" else finished)
+    monkeypatch.setattr(repository,"_publish_verified_syslog_facts",interrupt_before_facts if stage=="before_facts" else publish)
     with pytest.raises(OSError,match="terminal interrupted"):
         transfer.import_machine_return(host,package,source_id=peer,generation_id=generation,allowed_operations=scope)
     monkeypatch.setattr(transfer,"finish_collection_task",finished)
+    monkeypatch.setattr(repository,"_publish_verified_syslog_facts",publish)
+    checkpoint=host.directory/"raw"/"machine-transfer"/"import-pending.json"
+    saved=json.loads(checkpoint.read_bytes())
+    host=foundation.PersistentIntegerSite(root,enrollment.site_id)
+    if stage=="before_facts":
+        with pytest.raises(ValueError,match="unfinished task blocked"):
+            transfer.import_machine_return(host,package,source_id=peer,generation_id=generation,allowed_operations=scope)
+        assert json.loads(checkpoint.read_bytes())==saved
+        assert (checkpoint.parent/"import-ledger.json").exists() is False
+        return
+    if stage=="after_facts":
+        receipt=next(checkpoint.parent.glob("*.receipt")); saved_receipt=receipt.read_bytes()
+        receipt.write_bytes(saved_receipt+b"x")
+        with pytest.raises(ValueError,match="unfinished task blocked"):
+            transfer.import_machine_return(host,package,source_id=peer,generation_id=generation,allowed_operations=scope)
+        assert json.loads(checkpoint.read_bytes())==saved
+        receipt.write_bytes(saved_receipt)
     result=transfer.import_machine_return(host,package,source_id=peer,generation_id=generation,allowed_operations=scope)
+    assert result.task_bindings[0]==tuple(saved["inflight"][:2])
+    assert not checkpoint.exists()
     assert result.imported and result.package_id==report.package_id
     mapped=dict(result.device_bindings)[11];assert mapped!=11
     view=_ReadOnlySite(host.directory,host.site_id,Event())
@@ -1124,8 +1149,19 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
     receiver.register_local_source(11,21)
     assert receiver.resolve_target(11,21).source_id!=registered
     assert action(receiver,"import-heartbeat-transfer","syslog.zip")=="failed"
+    if stage=="after_facts":
+        monkeypatch.setattr(transfer,"finish_collection_task",interrupt_after_complete)
+        assert action(receiver,"import-syslog-transfer","syslog.zip")=="failed"
+        marker=recipient.directory/"raw"/"machine-transfer"/"import-pending.json"
+        original_checkpoint=json.loads(marker.read_bytes())
+        monkeypatch.setattr(transfer,"finish_collection_task",finished)
+        receiver=runtime.ProductRuntimeAdmission(receiver._selection,receiver._receipt,"c"*32)
     assert action(receiver,"import-syslog-transfer","syslog.zip")=="imported"
     assert action(receiver,"import-syslog-transfer","syslog.zip")=="imported"
+    if stage=="after_facts":
+        imported_ledger=json.loads((marker.parent/"import-ledger.json").read_bytes())
+        assert list(original_checkpoint["inflight"][:2]) in imported_ledger["packages"][0]["task_bindings"]
+        assert not marker.exists()
     reopened=runtime.ProductRuntimeAdmission(receiver._selection,receiver._receipt,"b"*32)
     low=min(row["received_ns"] for fact in facts for row in fact["items"])
     high=max(row["received_ns"] for fact in facts for row in fact["items"])+1

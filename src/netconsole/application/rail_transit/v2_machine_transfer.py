@@ -2336,6 +2336,60 @@ def _resume_unfinished_quick_ping_return(site, host, package_id, fact, payload, 
         source_id=source_id,generation_id=generation_id)
 
 
+def _resume_unfinished_syslog_return(site,host,package_id,fact,payload,record,*,source_id,generation_id):
+    """Finish only a Syslog segment with already committed original mapped Facts.
+
+    Neither a bare Raw pair nor an uncommitted admission proves the frozen host
+    mapping. Those phases remain blocked rather than mapping the segment again.
+    """
+    from netconsole.repositories.v2_persistent_collection_tasks import CollectionAdmission,read_collection_history_task,_read_bounded
+    from netconsole.repositories.v2_persistent_syslog_facts import _read_verified_syslog_facts
+    remote,task,session=record
+    if remote!=fact["remote_task_id"]:
+        raise ValueError("unfinished Syslog remote task differs")
+    require_id(task);require_id(session)
+    with closing(host._open("tasks")) as db:
+        _verify_collection_schema(db,"tasks")
+        rows=db.execute(
+            "SELECT t.state,s.source_id,s.generation_id,c.session_id,c.operation,c.source_id,c.generation_id,c.device_id,c.address_id,c.role,"
+            "c.admitted_at_ns,c.completed_at_ns,c.outcome,c.fact_count,c.raw_receipt_sha256,c.raw_file_id,c.receipt_file_id,c.raw_locator "
+            "FROM tasks t JOIN sessions s USING(task_id) JOIN collection_admissions c ON c.task_id=t.task_id AND c.session_id=s.session_id "
+            "WHERE t.task_id=? AND s.session_id=?",(task,session)).fetchall()
+    if (rows!=[("RUNNING",None,None,session,"SYSLOG",None,None,None,None,None,
+                  fact["observed_at_ns"],None,None,None,None,None,None,None)]
+            or read_collection_history_task(host,task) is not None):
+        raise ValueError("unfinished Syslog exact admission or History differs")
+    # Name is deterministic, but the original mapping must come from the actual
+    # persisted wrapper. Never derive it from whatever addresses exist today.
+    locator=f"machine-transfer/{package_id[:16]}-{remote}.raw"
+    path=site.directory/"raw"/locator
+    receipt_path=path.with_suffix(".receipt")
+    for candidate in (path,receipt_path):
+        if candidate.resolve()!=candidate.absolute() or candidate.is_symlink() or not candidate.is_file():
+            raise ValueError("unfinished Syslog original Raw pair missing or redirected")
+    raw=_read_bounded(path,MAX_RAW_BYTES)
+    receipt=_read_bounded(receipt_path,4096)
+    try:
+        metadata=json.loads(receipt)
+        mapping=metadata["host_mapping"]
+    except (ValueError,TypeError,KeyError) as exc:
+        raise ValueError("unfinished Syslog original mapping absent") from exc
+    if raw!=payload or _returned_raw_evidence(package_id,fact,payload,syslog_mapping=mapping)!=(locator,receipt):
+        raise ValueError("unfinished Syslog original Raw or mapped wrapper differs")
+    digest=sha256(receipt).hexdigest()
+    projection=_mapped_syslog_return_rows(host,fact,payload,session=session,source_id=source_id,
+        generation_id=generation_id,receipt_sha=digest,saved_mapping=mapping)
+    # Required read, not an upsert: the committed rows independently bind the
+    # mapping wrapper hash and every original receive timestamp and payload.
+    if _read_verified_syslog_facts(host,tuple(row[:-3] for row in projection))!=projection:
+        raise ValueError("unfinished Syslog committed mapped Facts differ")
+    admission=CollectionAdmission(site.site_id,task,session,"SYSLOG",None,None,None,None,None)
+    finish_collection_task(host,admission,outcome="OBSERVED",fact_count=len(projection),raw_receipt_sha256=digest,
+        raw_file_id=sha256(locator.encode()).hexdigest()[:32],receipt_file_id=sha256(digest.encode()).hexdigest()[:32],
+        raw_locator=locator,observed_at_ns=fact["terminal_at_ns"])
+    _check_completed_syslog_return(host,package_id,fact,payload,record,source_id=source_id,generation_id=generation_id)
+
+
 def _resume_unfinished_exact_return(site,host,publication,package_id,fact,payload,record,*,source_id,generation_id):
     """Only checkpoint-proven operation-specific tasks may resume.
 
@@ -2343,6 +2397,8 @@ def _resume_unfinished_exact_return(site,host,publication,package_id,fact,payloa
     non-idempotent existing Facts remains blocked; never allocate another ID.
     """
     from netconsole.repositories.v2_persistent_collection_tasks import CollectionAdmission, read_collection_history_task, _read_bounded
+    if fact["operation"]=="SYSLOG":
+        return _resume_unfinished_syslog_return(site,host,package_id,fact,payload,record,source_id=source_id,generation_id=generation_id)
     if fact["operation"]=="QUICK_PING":
         return _resume_unfinished_quick_ping_return(site,host,package_id,fact,payload,record,source_id=source_id,generation_id=generation_id)
     if fact["operation"] not in {"SWITCH_PORT_INVENTORY","HEARTBEAT","MR_MESH_LINK","AC_MESH_LINK"} or record[0]!=fact["remote_task_id"]:
