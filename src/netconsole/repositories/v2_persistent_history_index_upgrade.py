@@ -8,7 +8,7 @@ import sqlite3
 
 from netconsole.core.v2_history_index_scope import history_epoch_millis
 from netconsole.repositories.v2_integer_foundation import (
-    _AC_MESH_LINK_DDL, _MR_MESH_LINK_DDL, _CONFIG_SNAPSHOT_FACTS_DDL, _HISTORY_RECEIVED_MS, _SCHEMA_VERSION, _COLLECTION_HISTORY_RAW_LOCATOR_DDL, _QUICK_PING_COMPLETION_EVIDENCE_DDL, _SYSLOG_HISTORY_RANGE_DDL, _SYSLOG_SITE_RANGE_DDL,
+    _AC_MESH_LINK_DDL, _MR_MESH_LINK_DDL, _AC_MESH_HISTORY_RANGE_DDL, _MR_MESH_HISTORY_RANGE_DDL, _CONFIG_SNAPSHOT_FACTS_DDL, _HISTORY_RECEIVED_MS, _SCHEMA_VERSION, _COLLECTION_HISTORY_RAW_LOCATOR_DDL, _QUICK_PING_COMPLETION_EVIDENCE_DDL, _SYSLOG_HISTORY_RANGE_DDL, _SYSLOG_SITE_RANGE_DDL,
     _verify_formal_heartbeat_schema, _verify_formal_quick_ping_schema, _verify_formal_syslog_schema, _verify_collection_schema,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
@@ -39,6 +39,8 @@ _ORDER = {
 # maintenance capability (never part of default collection provisioning).
 _MAINTENANCE_KINDS = {
     **{kind: value[:3] for kind, value in _KINDS.items()},
+    "AC_MESH_LINK": ("ac_mesh_link_observations", "ac_mesh_link_history_range", _AC_MESH_HISTORY_RANGE_DDL),
+    "MR_MESH_LINK": ("mr_mesh_link_observations", "mr_mesh_link_history_range", _MR_MESH_HISTORY_RANGE_DDL),
     "SYSLOG": ("syslog_facts", "syslog_facts_mapped_history_range", _SYSLOG_HISTORY_RANGE_DDL),
     "SYSLOG_SITE_RANGE": ("syslog_facts", "syslog_facts_site_history_range", _SYSLOG_SITE_RANGE_DDL),
     "COLLECTION_RAW_LOCATOR": ("collection_history_index", "collection_history_raw_locator", _COLLECTION_HISTORY_RAW_LOCATOR_DDL),

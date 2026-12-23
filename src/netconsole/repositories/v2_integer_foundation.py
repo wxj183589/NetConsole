@@ -500,6 +500,15 @@ _MR_MESH_LINK_DDL = """CREATE TABLE mr_mesh_link_observations (
     PRIMARY KEY(session_id,sequence,ordinal)
 ) STRICT, WITHOUT ROWID"""
 
+_AC_MESH_HISTORY_RANGE_DDL = (
+    "CREATE INDEX ac_mesh_link_history_range ON ac_mesh_link_observations("
+    "ac_id,address_id,source_id,generation_id,received_ns,session_id,sequence,ordinal)"
+)
+_MR_MESH_HISTORY_RANGE_DDL = (
+    "CREATE INDEX mr_mesh_link_history_range ON mr_mesh_link_observations("
+    "device_id,address_id,source_id,generation_id,received_ns,session_id,sequence,ordinal)"
+)
+
 
 _STORES = {
     "static": """
@@ -1706,11 +1715,13 @@ def _build_integer_site(
                     connection.execute(_SYSLOG_SITE_RANGE_DDL)
             if include_formal_mr_mesh and domain == "history":
                 connection.execute(_MR_MESH_LINK_DDL)
+                connection.execute(_MR_MESH_HISTORY_RANGE_DDL)
             if domain == "history":
                 connection.execute(_FIT_AP_RESOURCE_FACTS_DDL)
                 connection.execute(_SWITCH_PORT_FACTS_DDL)
             if include_formal_ac_mesh and domain == "history":
                 connection.execute(_AC_MESH_LINK_DDL)
+                connection.execute(_AC_MESH_HISTORY_RANGE_DDL)
             if include_formal_heartbeat and domain == "history":
                 connection.execute(_HEARTBEAT_FACTS_DDL)
                 connection.execute(_HEARTBEAT_HISTORY_RANGE_DDL)
