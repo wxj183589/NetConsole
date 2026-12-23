@@ -487,6 +487,41 @@ it('paginates nearby copied Syslog using the exact saved cursor without falling 
   wrapper.unmount()
 })
 
+it('retries the failed history page with its original cursor and clears the retry on selection change', async () => {
+  const selected = { ...binding, kind: 'QUICK_PING', deviceId: '17', addressId: '13', role: 'BACKUP', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
+  const cursor = { received_utc: row.received_utc, collection_id: 8, sequence: 0 }
+  const first = { items: [row], has_more: true, next_cursor: cursor }
+  const second = { items: [{ ...row, sequence: 1 }], has_more: false, next_cursor: null }
+  mocks.scope.mockResolvedValue(selected)
+  mocks.index.mockResolvedValueOnce(first).mockRejectedValueOnce(new Error('page unavailable'))
+    .mockResolvedValueOnce(second).mockRejectedValueOnce(new Error('previous page unavailable'))
+  const wrapper = open()
+  try {
+    await flushPromises()
+    const click = async (label: string) => {
+      await wrapper.findAll('button').find(item => item.text() === label)!.trigger('click')
+      await flushPromises()
+    }
+    const retry = '[data-testid="native-history-page-retry"]'
+    await click('查询回放')
+    await click('下一页')
+    expect(wrapper.find('[aria-label="定位第 1 条已提交记录"]').exists()).toBe(false)
+    expect(mocks.index).toHaveBeenCalledTimes(2)
+    await wrapper.get(retry).trigger('click'); await flushPromises()
+    expect(mocks.index).toHaveBeenCalledTimes(3)
+    expect(mocks.index.mock.calls.slice(1).map(([scope, options]) => [scope, options.after])).toEqual([[selected, cursor], [selected, cursor]])
+    expect(wrapper.text()).toContain('第 2 页')
+    expect(wrapper.find(retry).exists()).toBe(false)
+
+    await click('上一页')
+    expect(wrapper.find(retry).exists()).toBe(true)
+    wrapper.findComponent({ name: 'ElDatePicker' }).vm.$emit('update:modelValue', null)
+    await flushPromises()
+    expect(wrapper.find(retry).exists()).toBe(false)
+    expect(mocks.index).toHaveBeenCalledTimes(4)
+  } finally { wrapper.unmount() }
+})
+
 it('shows clipboard failures only on the page that initiated the copy', async () => {
   mocks.scope.mockResolvedValue({ ...binding, kind: 'QUICK_PING', deviceId: '17', addressId: '13', role: 'BACKUP', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' })
   mocks.index.mockResolvedValueOnce({ items: [row], has_more: true, next_cursor: { received_utc: row.received_utc, collection_id: 8, sequence: 0 } })
