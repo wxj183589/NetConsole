@@ -2,6 +2,8 @@
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from threading import Event, Lock, RLock
+from time import monotonic
+import re
 
 from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
 from netconsole.core.v2_integer_identity import encode_id, require_id
@@ -78,6 +80,8 @@ class ProductRuntimeTerminal:
         self._sessions = {}
         self._next_handle = 1
         self._stopping = False
+        self._sftp_uploads = {}
+        self._sftp_upload_seen = set()
 
     def selection(self, device_id, address_id, protocol):
         require_id(device_id); require_id(address_id)
@@ -216,6 +220,56 @@ class ProductRuntimeTerminal:
             except Exception:
                 raise RuntimeError("native SFTP download unavailable") from None
 
+    def prepare_sftp_upload(self,request_id,handle,directory,name,length,digest):
+        """Private Main request after explicit local-file/remote-target confirmation."""
+        from netconsole.application.rail_transit.v2_native_sftp import MAX_UPLOAD_BYTES
+        if (type(request_id) is not str or not re.fullmatch("[a-f0-9]{32}",request_id)
+                or type(length) is not int or not 0<=length<=MAX_UPLOAD_BYTES
+                or type(digest) is not str or not re.fullmatch("[a-f0-9]{64}",digest)):
+            raise ValueError("private SFTP upload scope invalid")
+        session=self._session(handle)
+        with session.lock:
+            if not decide_pressure(self._sample(),self._budget).may_start_capture:
+                raise RuntimeError("native SFTP resource budget unavailable")
+            target=self._sftp(session).upload_target(directory,name)
+            with self._lock:
+                now=monotonic()
+                self._sftp_uploads={key:value for key,value in self._sftp_uploads.items() if value[0]>now}
+                if self._stopping or request_id in self._sftp_upload_seen or len(self._sftp_upload_seen)>=10000 or len(self._sftp_uploads)>=8:
+                    raise PermissionError("private SFTP upload unavailable")
+                self._sftp_upload_seen.add(request_id)
+                self._sftp_uploads[request_id]=(now+30,handle,session.selection,directory,name,target,length,digest)
+        return {"target":target,"session":session.snapshot()}
+
+    def claim_sftp_upload(self,request_id,handle,length):
+        """Exact one-use private approval; reject before allocating HTTP payload."""
+        with self._lock:
+            prepared=self._sftp_uploads.pop(request_id,None)
+        if (prepared is None or prepared[0]<=monotonic() or prepared[1]!=handle or prepared[6]!=length):
+            raise PermissionError("private SFTP upload approval unavailable or expired")
+        return prepared
+
+    def upload_sftp(self,handle,prepared,data):
+        from netconsole.application.rail_transit.v2_native_sftp import NativeSftpUploadUnconfirmed
+        from hashlib import sha256
+        if type(prepared) is not tuple or len(prepared)!=8 or prepared[0]<=monotonic() or prepared[1]!=handle:
+            raise PermissionError("private SFTP upload target changed")
+        session=self._session(handle)
+        if session.selection!=prepared[2] or len(data)!=prepared[6] or sha256(data).hexdigest()!=prepared[7]:
+            raise PermissionError("private SFTP upload data or scope changed")
+        with session.lock:
+            if not decide_pressure(self._sample(),self._budget).may_start_capture:
+                raise RuntimeError("native SFTP resource budget unavailable")
+            try:
+                browser=self._sftp(session)
+                if browser.upload_target(prepared[3],prepared[4])!=prepared[5]:
+                    raise PermissionError("remote upload target changed")
+                return browser.upload(prepared[3],prepared[4],data,prepared[7],session.stop)
+            except FileExistsError:
+                return {"status":"exists"}
+            except NativeSftpUploadUnconfirmed:
+                return {"status":"unconfirmed"}
+
     def _close_locked(self,session):
         session.stop.set()
         session.state="CLOSING"
@@ -228,6 +282,7 @@ class ProductRuntimeTerminal:
         session.chunk=""
         with self._lock:
             self._sessions.pop(session.handle,None)
+            self._sftp_uploads={key:value for key,value in self._sftp_uploads.items() if value[1]!=session.handle}
         return True
 
     def close(self,handle):
@@ -254,6 +309,7 @@ class ProductRuntimeTerminal:
     def request_shutdown(self):
         with self._lock:
             self._stopping=True
+            self._sftp_uploads.clear()
             sessions=list(self._sessions.values())
         for session in sessions:
             session.stop.set()
@@ -342,7 +398,7 @@ def runtime_terminal_private_command(message, *, requests, site_id, launch_id, r
     if type(message) is not dict:
         return False
     command=message.get("command")
-    if command not in {"prepare-runtime-terminal","provide-runtime-terminal-credential","cancel-runtime-terminal","runtime-terminal-use-saved"}:
+    if command not in {"prepare-runtime-terminal","provide-runtime-terminal-credential","cancel-runtime-terminal","runtime-terminal-use-saved","prepare-runtime-sftp-upload"}:
         return False
     request_id=message.get("request_id")
     if type(request_id) is not str or re.fullmatch("[a-f0-9]{32}",request_id) is None:
@@ -350,13 +406,25 @@ def runtime_terminal_private_command(message, *, requests, site_id, launch_id, r
         return False
     event={"prepare-runtime-terminal":"runtime-terminal-prepare",
            "provide-runtime-terminal-credential":"runtime-terminal-open",
-           "cancel-runtime-terminal":"runtime-terminal-cancel","runtime-terminal-use-saved":"runtime-terminal-open"}[command]
+           "cancel-runtime-terminal":"runtime-terminal-cancel","runtime-terminal-use-saved":"runtime-terminal-open",
+           "prepare-runtime-sftp-upload":"runtime-sftp-upload-prepare"}[command]
     result={"event":event,"request_id":request_id,"status":"failed"}
     try:
         if (type(requests) is not ProductTerminalPrivateRequests or not running()
                 or requests.owner.admission.launch_id!=launch_id or requests.owner.admission.enrollment.site_id!=site_id):
             raise PermissionError("native terminal private launch changed")
-        if command=="provide-runtime-terminal-credential":
+        if command=="prepare-runtime-sftp-upload":
+            if (message.keys()!={"command","request_id","site_id","launch_id","handle","directory","name","length","digest"}
+                    or (message["site_id"],message["launch_id"])!=(str(site_id),launch_id)
+                    or type(message["handle"]) is not str or re.fullmatch("[1-9][0-9]{0,18}",message["handle"]) is None):
+                raise PermissionError("private SFTP upload request scope differs")
+            try:
+                result["scope"]=requests.owner.prepare_sftp_upload(request_id,require_id(int(message["handle"])),
+                    message["directory"],message["name"],message["length"],message["digest"])
+                result["status"]="prepared"
+            except FileExistsError:
+                result["status"]="exists"
+        elif command=="provide-runtime-terminal-credential":
             if message.keys()!={"command","request_id","scope","port","username","password","cols","rows"}:
                 raise PermissionError("native terminal credential request shape differs")
             credential=NativeTerminalCredential(message["port"],message["username"],message["password"])

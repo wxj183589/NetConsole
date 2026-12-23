@@ -3,12 +3,14 @@
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from hashlib import sha256
+import errno
 import posixpath
 import stat
 import unicodedata
 
 MAX_DIRECTORY_ENTRIES = 1000
 MAX_DOWNLOAD_BYTES = 16 * 1024 * 1024
+MAX_UPLOAD_BYTES = 16 * 1024 * 1024
 MAX_REMOTE_PATH = 4096
 _CHUNK = 64 * 1024
 
@@ -34,6 +36,10 @@ def _canonical_absolute(value):
 class NativeSftpDownload:
     data:bytes
     sha256:str
+
+
+class NativeSftpUploadUnconfirmed(RuntimeError):
+    """Exclusive creation began; preserve any partial new remote file."""
 
 
 class NativeSftpBrowser:
@@ -107,3 +113,79 @@ class NativeSftpBrowser:
         if self._path(path)!=selected or self._version(self._sftp.lstat(selected))!=self._version(before) or stop.is_set():
             raise ValueError("remote SFTP file changed or owner stopped")
         return NativeSftpDownload(bytes(data),digest.hexdigest())
+
+
+    def upload_target(self,directory,name):
+        if not directory:
+            raise ValueError("explicit remote upload directory required")
+        parent=self._path(directory)
+        if not stat.S_ISDIR(self._sftp.lstat(parent).st_mode):
+            raise ValueError("remote SFTP upload target is not a directory")
+        name=_safe_text(name)
+        if name in {".",".."} or "/" in name or name.startswith(".") or len(name.encode("utf-8"))>255:
+            raise ValueError("invalid remote upload file name")
+        target=_canonical_absolute(posixpath.join(parent,name))
+        try:
+            self._sftp.lstat(target)
+        except OSError as exc:
+            if exc.errno != errno.ENOENT:
+                raise
+        else:
+            raise FileExistsError("remote upload destination already exists")
+        return target
+
+    def upload(self,directory,name,data,expected_digest,stop):
+        """Exclusive new remote file only, followed by independently read digest.
+
+        Existing output is never opened for write, and failures never delete
+        or rename any remote path. Incomplete new files are reported explicitly.
+        """
+        if type(data) is not bytes or not 0<=len(data)<=MAX_UPLOAD_BYTES or sha256(data).hexdigest()!=expected_digest:
+            raise ValueError("local upload digest or length invalid")
+        if stop.is_set():
+            raise InterruptedError("native SFTP upload stopped before creation")
+        target=self.upload_target(directory,name)
+        started=False
+        try:
+            # SFTP OPEN CREATE|EXCL is the only remote publication permitted.
+            # Never use posix_rename or ordinary overwrite open.
+            with self._sftp.open(target,"wx",bufsize=0) as output:
+                started=True
+                for offset in range(0,len(data),_CHUNK):
+                    if stop.is_set():
+                        raise InterruptedError("native SFTP upload stopped")
+                    output.write(data[offset:offset+_CHUNK])
+                output.flush()
+                identity=output.stat()
+                if not stat.S_ISREG(identity.st_mode) or identity.st_size!=len(data):
+                    raise ValueError("remote upload size unconfirmed")
+            if self._path(target)!=target or stop.is_set():
+                raise InterruptedError("remote upload scope changed")
+            before=self._sftp.lstat(target)
+            if not stat.S_ISREG(before.st_mode) or before.st_size!=len(data):
+                raise ValueError("uploaded remote object differs")
+            hash_result=sha256();read=0
+            with self._sftp.open(target,"rb") as result:
+                if self._version(result.stat())!=self._version(before):
+                    raise ValueError("uploaded remote file changed")
+                while read<len(data):
+                    if stop.is_set():
+                        raise InterruptedError("remote upload verification stopped")
+                    chunk=result.read(min(_CHUNK,len(data)-read))
+                    if type(chunk) is not bytes or not chunk or len(chunk)>len(data)-read:
+                        raise ValueError("remote upload verification incomplete")
+                    read+=len(chunk);hash_result.update(chunk)
+                if result.read(1) or self._version(result.stat())!=self._version(before):
+                    raise ValueError("remote upload verification changed")
+            if (self._path(target)!=target or self._version(self._sftp.lstat(target))!=self._version(before)
+                    or hash_result.hexdigest()!=expected_digest or stop.is_set()):
+                raise ValueError("remote upload readback digest differs")
+            return {"status":"uploaded","remote_path":target,"size":len(data),"sha256":expected_digest}
+        except BaseException as exc:
+            if started:
+                raise NativeSftpUploadUnconfirmed("new remote upload or verification remains unconfirmed") from None
+            if isinstance(exc,OSError) and exc.errno==errno.EEXIST:
+                raise FileExistsError("remote upload destination already exists") from None
+            # A connection can fail after server-side creation but before
+            # returning its handle. Never claim nothing was written.
+            raise NativeSftpUploadUnconfirmed("remote exclusive creation acknowledgement unconfirmed") from None

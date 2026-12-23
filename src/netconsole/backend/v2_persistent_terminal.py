@@ -116,3 +116,27 @@ def install_persistent_terminal_routes(app:FastAPI,site,launch_id,*,owner:Produc
         return Response(content=result.data,media_type="application/octet-stream",headers={
             **_NO_STORE,"X-NetConsole-Content-Sha256":result.sha256,
         })
+
+    @app.post(path+"/{handle}/sftp/upload")
+    async def sftp_upload(request:Request,response:Response,site_id:str,requested_launch_id:str,handle:str):
+        from netconsole.application.rail_transit.v2_native_sftp import MAX_UPLOAD_BYTES
+        from starlette.concurrency import run_in_threadpool
+        check(request,response,site_id,requested_launch_id)
+        length_header=request.headers.get("content-length","")
+        if (not re.fullmatch(r"(?:0|[1-9][0-9]{0,7})",length_header) or "transfer-encoding" in request.headers
+                or request.headers.get("content-type")!="application/octet-stream"):
+            raise HTTPException(400,"SFTP upload requires bounded fixed length",headers=_NO_STORE)
+        length=int(length_header)
+        if length>MAX_UPLOAD_BYTES:
+            raise HTTPException(413,"SFTP upload exceeds bound",headers=_NO_STORE)
+        live_handle=_id(handle)
+        prepared=perform(lambda:owner.claim_sftp_upload(request.headers.get("x-netconsole-sftp-request"),live_handle,length))
+        payload=bytearray()
+        async for chunk in request.stream():
+            if len(payload)+len(chunk)>length:
+                raise HTTPException(413,"SFTP upload exceeds prepared length",headers=_NO_STORE)
+            payload.extend(chunk)
+        if len(payload)!=length:
+            raise HTTPException(400,"SFTP upload body differs from prepared length",headers=_NO_STORE)
+        result=await run_in_threadpool(lambda:perform(lambda:owner.upload_sftp(live_handle,prepared,bytes(payload))))
+        return {**binding,**result}

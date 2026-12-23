@@ -25,7 +25,7 @@ class LocalInterface(_LocalSftpInterface):
     def open(self,path,flags,attr):
         handle=super().open(path,flags,attr)
         if isinstance(handle,paramiko.SFTPHandle):
-            handle.stat=lambda:paramiko.SFTPAttributes.from_stat(os.fstat(handle.readfile.fileno()))
+            handle.stat=lambda:paramiko.SFTPAttributes.from_stat(os.fstat((getattr(handle,"readfile",None) or handle.writefile).fileno()))
         return handle
 
 
@@ -87,6 +87,33 @@ def test_native_sftp_real_ssh_sidecar_browse_download_and_close(tmp_path,ordinar
             assert downloaded.content==payload
             from hashlib import sha256
             assert downloaded.headers["x-netconsole-content-sha256"]==sha256(payload).hexdigest()
+            # Upload is a distinct explicitly prepared private Main action;
+            # only a synthetic localhost SFTP target is written.
+            from io import StringIO
+            import json
+            from netconsole.backend.v2_product_runtime_terminal import ProductTerminalPrivateRequests,runtime_terminal_private_command
+            requests=ProductTerminalPrivateRequests(owner);output=StringIO()
+            data=b"synthetic new content\x00\xff"
+            upload_path=path+"/upload"; upload_headers=headers|{"Content-Type":"application/octet-stream"}
+            def prepare(request_id,name="new.bin",directory="/home"):
+                assert runtime_terminal_private_command({"command":"prepare-runtime-sftp-upload","request_id":request_id,
+                    "site_id":str(site.site_id),"launch_id":ordinary.launch,"handle":"1","directory":directory,
+                    "name":name,"length":len(data),"digest":sha256(data).hexdigest()},requests=requests,site_id=site.site_id,
+                    launch_id=ordinary.launch,running=lambda:True,output=output)
+                return json.loads(output.getvalue().splitlines()[-1])
+            assert client.post(upload_path,params=params,headers=upload_headers,content=data).status_code==403
+            assert prepare("a"*32,"fixture.bin")["status"]=="exists"
+            assert prepare("b"*32,"new.bin","/outside")["status"]=="failed"
+            approval=prepare("c"*32)
+            assert approval["status"]=="prepared" and approval["scope"]["target"]=="/home/new.bin"
+            result=client.post(upload_path,params=params,headers=upload_headers|{"x-netconsole-sftp-request":"c"*32},content=data)
+            assert result.status_code==200,result.text
+            assert result.json()["status"]=="uploaded" and result.json()["sha256"]==sha256(data).hexdigest()
+            assert (home/"new.bin").read_bytes()==data and (home/"fixture.bin").read_bytes()==payload
+            assert client.post(upload_path,params=params,headers=upload_headers|{"x-netconsole-sftp-request":"c"*32},content=data).status_code==403
+            assert prepare("d"*32,"other.bin")["status"]=="prepared"
+            bad=client.post(upload_path,params=params,headers=upload_headers|{"x-netconsole-sftp-request":"d"*32},content=b"x"*len(data))
+            assert bad.status_code==403 and not (home/"other.bin").exists()
             assert client.delete("/api/v2/integer/terminal/sessions/1",params=params,headers=headers).json()["status"]=="closed"
             assert client.get(path,params=params|{"remote_path":""},headers=headers).status_code==403
     finally:
