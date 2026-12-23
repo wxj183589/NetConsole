@@ -2707,13 +2707,52 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
             assert not exclusive
             with sqlite3.connect(leaf/"history.sqlite3") as db:
                 assert db.execute("SELECT count(*) FROM config_snapshot_facts").fetchone()[0]==0
+        # Direct (non-batch) Quick Ping task center cancellation cannot use
+        # an old ID or stop the batch/whole site. Native exit uncertainty
+        # remains parked until the original child confirms actual exit.
+        with catalog.open_v2_persistent_catalog(enrollment,session_token=token,launch_id=reopened.launch_id,
+                runtime_admission=reopened,live_static_enrollment=reopened.live_static_enrollment) as app, TestClient(app) as client:
+            block_capture.set();child_entered.clear();child_stopped.clear()
+            replies=[]
+            worker=Thread(target=lambda:replies.append(client.post(base+"/start",params=qp_query,headers=headers,json=chosen)))
+            worker.start()
+            try:
+                assert child_entered.wait(3)
+                task=client.get("/api/v2/integer/unattended/tasks",params=qp_query,headers=headers).json()["quick_ping_batch_tasks"][0]
+                assert task["individual_cancel_available"] and task["state"]=="DISPATCH_CLAIMED"
+                cancel_path=f"/api/v2/integer/unattended/tasks/{task['task_id']}/cancel"
+                cancel_scope={**qp_query,"session_id":str(task["session_id"]),"operation":"QUICK_PING"}
+                assert client.post(cancel_path,params={**cancel_scope,"session_id":"99999"},headers=headers).status_code==403
+                result=client.post(cancel_path,params=cancel_scope,headers=headers)
+                assert result.status_code in (200,202),result.text
+            finally:
+                child_stopped.set();worker.join(4);block_capture.clear();child_entered.clear();child_stopped.clear();active_targets.clear()
+            assert replies[0].status_code==200 and replies[0].json()["status"]=="cancelled",replies[0].text
+            final=client.post(cancel_path,params=cancel_scope,headers=headers)
+            assert final.status_code==200 and final.json()["state"]=="DISPATCH_CLAIMED" and final.json()["drain"]=="DRAINED"
+            assert client.get("/api/v2/integer/unattended/status",params=qp_query,headers=headers).json()["state"]=="OPEN"
+            unconfirmed_exit.set()
+            try:
+                assert client.post(base+"/start",params=qp_query,headers=headers,json=chosen).status_code==503
+                task=client.get("/api/v2/integer/unattended/tasks",params=qp_query,headers=headers).json()["quick_ping_batch_tasks"][0]
+                assert task["native_outcome"]=="DRAIN_UNCONFIRMED"
+                cancel_path=f"/api/v2/integer/unattended/tasks/{task['task_id']}/cancel"
+                cancel_scope={**qp_query,"session_id":str(task["session_id"]),"operation":"QUICK_PING"}
+                result=client.post(cancel_path,params=cancel_scope,headers=headers)
+                assert result.status_code==202 and result.json()["drain"]=="DRAIN_PENDING"
+                assert client.get("/api/v2/integer/ready",headers=headers).json()["collection_finite_budget"]["parked_native_slots"]==1
+                assert not reopened.collector_guard_drained
+            finally:unconfirmed_exit.clear()
+            final=client.post(cancel_path,params=cancel_scope,headers=headers)
+            assert final.status_code==200 and final.json()["native_outcome"]=="FAILED" and final.json()["drain"]=="DRAINED"
+            assert reopened.collector_guard_drained
     with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
         db.execute("INSERT INTO source_generations VALUES (?,2)", (local_source,))
     db.close()
     assert reopened.local_source_state() == "BLOCKED"
     with pytest.raises(PermissionError):
         reopened.allocate_target(11,22)
-    assert len(spawned) == (24 if mode == "fresh" else 3) and not exclusive
+    assert len(spawned) == (26 if mode == "fresh" else 3) and not exclusive
 
 
 def test_enrolled_quick_ping_completion_reopens_original_native_proof(facts_trial):

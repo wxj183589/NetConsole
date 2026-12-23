@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from 'vitest'
 import {
-  getIntegerUnattendedStatus, stopIntegerUnattended, getIntegerUnattendedTasks, cancelIntegerFiniteTask, type IntegerUnattendedStatus,
+  getIntegerUnattendedStatus, stopIntegerUnattended, getIntegerUnattendedTasks, cancelIntegerFiniteTask, stopIntegerHeartbeatWindow, type IntegerUnattendedStatus,
 } from './v2IntegerUnattended'
 
 const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
@@ -214,4 +214,15 @@ it('supports exact config task native drain without treating unresolved close as
   vi.stubGlobal('fetch',vi.fn().mockResolvedValueOnce(json(pending,202)).mockResolvedValueOnce(json({...pending,drain:'DRAINED'})))
   expect(await cancelIntegerFiniteTask(scope,task)).toEqual(pending)
   await expect(cancelIntegerFiniteTask(scope,task)).rejects.toThrow('未确认')
+})
+
+
+it('uses exact Heartbeat window identity and rejects a stale or unconfirmed terminal reply',async()=>{
+  const runId='9007199254740994';const pending={site_id:scope.siteId,launch_id:scope.launchId,run_id:runId,native_state:'DRAIN_UNCONFIRMED',drain:'DRAIN_PENDING'}
+  const mock=vi.fn().mockResolvedValueOnce(json(pending,202)).mockResolvedValueOnce(json({...pending,drain:'DRAINED'})).mockResolvedValueOnce(json({...pending,run_id:'12'}))
+  vi.stubGlobal('fetch',mock)
+  expect(await stopIntegerHeartbeatWindow(scope,runId)).toEqual(pending)
+  expect(String(mock.mock.calls[0]![0])).toContain(`/unattended/heartbeat-runs/${runId}/stop?site_id=${scope.siteId}&launch_id=${scope.launchId}`)
+  await expect(stopIntegerHeartbeatWindow(scope,runId)).rejects.toThrow('未确认')
+  await expect(stopIntegerHeartbeatWindow(scope,runId)).rejects.toThrow('未确认')
 })

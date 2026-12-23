@@ -1461,6 +1461,41 @@ def open_v2_persistent_catalog(
             response.headers.update(_NO_STORE)
             return quick_ping_status_payload()
 
+        def direct_quick_ping_control(task=None,session=None,*,cancel=False):
+            nonlocal quick_ping_state
+            with quick_ping_lock:
+                reader=runtime_quick_ping_history
+                if runtime_admission is None or reader is None:
+                    raise PermissionError("ordinary Quick Ping task unavailable")
+                admitted=reader.approval.start.approved_admission
+                if task is not None and (admitted.task_id,admitted.session_id)!=(task,session):
+                    raise PermissionError("original direct Quick Ping task differs")
+                application=quick_ping_application
+                if cancel and application is not None:
+                    if application.approval!=reader.approval:
+                        raise PermissionError("direct Quick Ping owner changed")
+                    # Only this exact current application's signal; no batch
+                    # stop or aggregate stopping flag. The request lock still
+                    # excludes a replacement while the native worker drains.
+                    runtime_quick_ping_cancel.set()
+                    if quick_ping_state=="DRAIN_UNCONFIRMED":
+                        if release_quick_ping():quick_ping_state="FAILED"
+                    elif quick_ping_state=="RUNNING":
+                        application.request_stop()
+                state=reader.task_state()
+                active=quick_ping_application is not None
+                if cancel and not active and state=="ADMITTED":
+                    from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (
+                        TrustedQuickPingPreparationApproval,abandon_persistent_quick_ping_preparation,
+                    )
+                    approval=reader.approval; p=runtime_admission.pins
+                    prepared=TrustedQuickPingPreparationApproval(approval.start.scope,p.static_file_id,p.history_file_id,approval.start.approved_address)
+                    abandon_persistent_quick_ping_preparation(prepared,admitted)
+                    state=reader.task_state()
+                result={"task_id":encode_id(admitted.task_id),"session_id":encode_id(admitted.session_id),"operation":"QUICK_PING",
+                        "state":state,"native_outcome":quick_ping_state,"individual_cancel_available":active}
+                return {**result,"drain":"DRAIN_PENDING" if active else "DRAINED"}
+
         def batch_scope(site_id, requested_launch, response):
             scope(site_id,response)
             if requested_launch != binding["launch_id"]:
@@ -2121,11 +2156,37 @@ def open_v2_persistent_catalog(
             if not site.active():
                 raise HTTPException(503,"persistent V2 lease ended",headers=_NO_STORE)
             try:
-                result=runtime_quick_ping_batch.cancel_exact_task(task,session) if is_quick_ping else coordinator.cancel_exact_task(collection_scheduler,task,session)
+                if is_quick_ping:
+                    try:result=direct_quick_ping_control(task,session,cancel=True)
+                    except PermissionError:result=runtime_quick_ping_batch.cancel_exact_task(task,session)
+                else:result=coordinator.cancel_exact_task(collection_scheduler,task,session)
             except PermissionError:
                 raise HTTPException(403,"exact current-launch task unavailable",headers=_NO_STORE) from None
             except (OSError,RuntimeError,ValueError,sqlite3.DatabaseError):
                 raise HTTPException(503,"finite task drain not confirmed",headers=_NO_STORE) from None
+            response.status_code=200 if result["drain"]=="DRAINED" else 202
+            return {"site_id":encode_id(site.site_id),"launch_id":launch_id,**result}
+
+        @app.post("/api/v2/integer/unattended/heartbeat-runs/{run_id}/stop")
+        def stop_unattended_heartbeat_run(request: Request,response: Response,run_id: str,site_id: str,launch_id: str):
+            response.headers.update(_NO_STORE)
+            if getattr(request.state,"desktop_session_authenticated",False) is not True:
+                raise HTTPException(401,"desktop session required",headers=_NO_STORE)
+            if (site_id,launch_id)!=(str(site.site_id),binding["launch_id"]):
+                raise HTTPException(409,"Heartbeat window launch changed",headers=_NO_STORE)
+            if (sorted(k for k,_ in request.query_params.multi_items())!=["launch_id","site_id"]
+                    or request.headers.get("content-length") not in (None,"0") or "transfer-encoding" in request.headers):
+                raise HTTPException(400,"exact Heartbeat window scope required",headers=_NO_STORE)
+            if runtime_admission is None or not site.active():
+                raise HTTPException(403,"ordinary Heartbeat window unavailable",headers=_NO_STORE)
+            try:
+                if not run_id.isascii() or not run_id.isdecimal() or len(run_id)>19 or run_id.startswith("0"):raise ValueError("invalid run")
+                selected=require_id(int(run_id))
+            except ValueError:
+                raise HTTPException(400,"invalid Heartbeat window identity",headers=_NO_STORE) from None
+            try:result=heartbeat_owner.stop_exact_run(selected)
+            except PermissionError:
+                raise HTTPException(403,"exact current Heartbeat window required",headers=_NO_STORE) from None
             response.status_code=200 if result["drain"]=="DRAINED" else 202
             return {"site_id":encode_id(site.site_id),"launch_id":launch_id,**result}
 
@@ -2175,6 +2236,10 @@ def open_v2_persistent_catalog(
                                 }
                     finally:
                         quick_ping_lock.release()
+            direct_control=[]
+            if runtime_admission is not None and quick_ping_application is not None:
+                try:direct_control=[direct_quick_ping_control()]
+                except (OSError,RuntimeError,ValueError,TypeError,sqlite3.DatabaseError):pass
             # Host-bound run identities remain distinct from Tasks primary
             # keys; attached shared task rows are returned separately.
             runs = []
@@ -2187,6 +2252,7 @@ def open_v2_persistent_catalog(
                     "session_id": None,
                     "tasks_binding": heartbeat_tasks["status"],
                     "tasks": heartbeat_tasks["tasks"],
+                    **({"individual_stop_available":heartbeat_tasks["individual_stop_available"],"target":heartbeat_tasks["target"]} if "individual_stop_available" in heartbeat_tasks else {}),
                 })
             if syslog_lock.acquire(blocking=False):
                 try:
@@ -2285,7 +2351,7 @@ def open_v2_persistent_catalog(
             return {
                 **observed,
                 "quick_ping_task": task_read,
-                "quick_ping_batch_tasks":runtime_quick_ping_batch.control_tasks() if runtime_quick_ping_batch is not None else [],
+                "quick_ping_batch_tasks":direct_control+(runtime_quick_ping_batch.control_tasks() if runtime_quick_ping_batch is not None else []),
                 "other_runs": runs,
                 "coverage": "CURRENT_HOST_BOUND_ONLY",
             }

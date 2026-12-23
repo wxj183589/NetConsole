@@ -173,6 +173,8 @@ export interface IntegerUnattendedTasks extends IntegerUnattendedStatus {
     run_id: IntegerWireId | null
     session_id: IntegerWireId | null
     tasks_binding: 'NOT_STARTED' | 'READ' | 'UNAVAILABLE'
+    individual_stop_available?: boolean
+    target?: {address:string;role:'PRIMARY'|'BACKUP'}
     tasks: Array<{
       task_id: IntegerWireId
       session_id: IntegerWireId
@@ -190,7 +192,7 @@ export async function getIntegerUnattendedTasks(
 ): Promise<IntegerUnattendedTasks> {
   const result = await apiRequest<IntegerUnattendedTasks>(scopePath(scope, 'tasks'), { signal, coalesce: false })
   validate(scope, result)
-  if(result.quick_ping_batch_tasks!==undefined&&(!Array.isArray(result.quick_ping_batch_tasks)||result.quick_ping_batch_tasks.length>64||result.quick_ping_batch_tasks.some(task=>integerQuickPingIdText(task.task_id)===null||integerQuickPingIdText(task.session_id)===null||task.operation!=='QUICK_PING'||!['ADMITTED','DISPATCH_CLAIMED','COMPLETED','PREPARATION_ABANDONED'].includes(task.state)||typeof task.native_outcome!=='string'||typeof task.individual_cancel_available!=='boolean')))throw new Error('Quick Ping 持久任务范围未确认')
+  if(result.quick_ping_batch_tasks!==undefined&&(!Array.isArray(result.quick_ping_batch_tasks)||result.quick_ping_batch_tasks.length>65||new Set(result.quick_ping_batch_tasks.map(task=>String(task.task_id))).size!==result.quick_ping_batch_tasks.length||result.quick_ping_batch_tasks.some(task=>integerQuickPingIdText(task.task_id)===null||integerQuickPingIdText(task.session_id)===null||task.operation!=='QUICK_PING'||!['ADMITTED','DISPATCH_CLAIMED','COMPLETED','PREPARATION_ABANDONED'].includes(task.state)||typeof task.native_outcome!=='string'||typeof task.individual_cancel_available!=='boolean')))throw new Error('Quick Ping 持久任务范围未确认')
   const evidence = result.quick_ping_task
   if (result.coverage !== 'CURRENT_HOST_BOUND_ONLY' || !evidence
     || !['NOT_BOUND', 'NOT_AUTHORIZED', 'BUSY', 'UNAVAILABLE', 'READ'].includes(evidence.status)
@@ -212,6 +214,7 @@ export async function getIntegerUnattendedTasks(
     if (!run || !['heartbeat', 'syslog', 'mr_mesh_link', 'ac_mesh_link', 'fit_ap_optical', 'ac_fit_ap_resources', 'switch_lldp', 'switch_port_inventory', 'config_snapshot'].includes(run.owner) || owners.has(run.owner)
       || !result.owners[run.owner].configured || run.identity_origin !== (['mr_mesh_link', 'ac_mesh_link', 'fit_ap_optical', 'ac_fit_ap_resources', 'switch_lldp', 'switch_port_inventory', 'config_snapshot'].includes(run.owner) ? 'HOST_BOUND_SESSION' : 'HOST_BOUND_RUN')
       || !['NOT_STARTED', 'READ', 'UNAVAILABLE'].includes(run.tasks_binding)
+      || (run.individual_stop_available!==undefined&&(run.owner!=='heartbeat'||typeof run.individual_stop_available!=='boolean'||!run.target||typeof run.target.address!=='string'||!['PRIMARY','BACKUP'].includes(run.target.role)))
       || !Array.isArray(run.tasks) || (run.tasks_binding !== 'READ' && run.tasks.length !== 0)
       || (['mr_mesh_link', 'ac_mesh_link', 'fit_ap_optical', 'ac_fit_ap_resources', 'switch_lldp', 'switch_port_inventory', 'config_snapshot'].includes(run.owner) ? run.run_id !== null || run.tasks.length !== (run.tasks_binding === 'READ' ? 1 : 0) : integerQuickPingIdText(run.run_id) === null)
       || (run.owner === 'heartbeat' ? run.session_id !== null : integerQuickPingIdText(run.session_id) === null)
@@ -240,6 +243,15 @@ export async function cancelIntegerFiniteTask(scope:IntegerUnattendedScope, task
   if(String(result.site_id)!==siteId||result.launch_id!==scope.launchId||String(result.task_id)!==task.taskId||String(result.session_id)!==task.sessionId||result.operation!==task.operation
     ||!['DRAINED','DRAIN_PENDING'].includes(result.drain)||!['ADMITTED','DISPATCH_CLAIMED','RUNNING','COMPLETED','RAW_ONLY','FAILED','CANCELLED','DRAIN_UNCONFIRMED','PREPARATION_ABANDONED'].includes(result.state)
     ||result.drain==='DRAINED'&&!(task.operation==='QUICK_PING'?['DISPATCH_CLAIMED','COMPLETED','PREPARATION_ABANDONED']:['COMPLETED','RAW_ONLY','FAILED','CANCELLED']).includes(result.state))throw new Error('单任务退出结果未确认')
+  return result
+}
+
+export async function stopIntegerHeartbeatWindow(scope:IntegerUnattendedScope,runId:string,signal?:AbortSignal){
+  scopePath(scope,'tasks')
+  if(!validIntegerId(runId))throw new Error('无效的 Heartbeat 窗口')
+  const query=new URLSearchParams({site_id:String(scope.siteId),launch_id:scope.launchId})
+  const result=await apiRequest<{site_id:IntegerWireId;launch_id:string;run_id:IntegerWireId;drain:'DRAINED'|'DRAIN_PENDING';native_state:string}>(`/api/v2/integer/unattended/heartbeat-runs/${encodeURIComponent(runId)}/stop?${query}`,{method:'POST',signal,coalesce:false})
+  if(String(result.site_id)!==String(scope.siteId)||result.launch_id!==scope.launchId||String(result.run_id)!==runId||!['DRAINED','DRAIN_PENDING'].includes(result.drain)||typeof result.native_state!=='string'||result.drain==='DRAINED'&&result.native_state==='DRAIN_UNCONFIRMED')throw new Error('Heartbeat 窗口退出未确认')
   return result
 }
 

@@ -16,7 +16,7 @@ import type { TaskItem, TaskSummary } from '../../types/task'
 import { taskStatusLabel } from '../../utils/taskStatus'
 import { formatTaskDateTime } from '../../utils/dateTime'
 import { cancelDeviceTaskSchedule, deviceMaintenanceTask, listDeviceTaskSchedules, deviceTaskLabels, type DeviceTaskKind, type DeviceTaskSchedule } from '../../api/deviceOperations'
-import { getIntegerUnattendedTasks, stopIntegerUnattended, cancelIntegerFiniteTask, type IntegerUnattendedTasks, type UnattendedOwner } from '../../api/v2IntegerUnattended'
+import { getIntegerUnattendedTasks, stopIntegerUnattended, cancelIntegerFiniteTask, stopIntegerHeartbeatWindow, type IntegerUnattendedTasks, type UnattendedOwner } from '../../api/v2IntegerUnattended'
 import { getIntegerRuntimeReady, type IntegerRuntimeReady } from '../../api/v2IntegerCatalog'
 import { downloadBackendResource } from '../../platform/runtime'
 import { isFeatureEnabled } from '../../features'
@@ -359,6 +359,24 @@ async function stopV2Tasks(): Promise<void> {
   }
 }
 
+const v2HeartbeatWindow = computed(()=>v2Snapshot.value?.other_runs.find(run=>run.owner==='heartbeat'&&run.individual_stop_available&&run.run_id!==null))
+const v2HeartbeatStopping=ref(false)
+async function stopV2HeartbeatWindow():Promise<void>{
+  const run=v2HeartbeatWindow.value
+  if(!run||run.run_id===null||!v2ScopeReady()||v2HeartbeatStopping.value)return
+  const scope={...v2Scope!}
+  if(!await confirm({type:'WARNING',title:'仅停止当前 Heartbeat 地址窗口',message:'当前地址窗口尚未采集的样本将停止；其他采集继续运行。',confirmText:'停止窗口'}))return
+  if(!v2ScopeReady()||scope.launchId!==v2Scope!.launchId||scope.siteId!==v2Scope!.siteId)return
+  v2HeartbeatStopping.value=true
+  try{
+    const result=await stopIntegerHeartbeatWindow(scope,String(run.run_id))
+    if(!v2ScopeReady()||scope.launchId!==v2Scope!.launchId||scope.siteId!==v2Scope!.siteId)return
+    if(result.drain==='DRAIN_PENDING')ElMessage.info('Heartbeat 当前地址窗口正在排空。')
+    else ElMessage.success('已确认该 Heartbeat 窗口退出。')
+    await refreshV2Tasks()
+  }catch(cause){if(v2ScopeReady()&&scope.launchId===v2Scope!.launchId&&scope.siteId===v2Scope!.siteId)v2Error.value=apiErrorDetail(cause).message||'Heartbeat 窗口退出未确认。'}
+  finally{v2HeartbeatStopping.value=false}
+}
 const v2IndividualStopping=ref('')
 async function stopV2FiniteTask(row:V2TaskRow):Promise<void>{
   if(!v2ScopeReady()||!row.cancelable||!row.sessionId||!row.operation||v2IndividualStopping.value)return
@@ -592,6 +610,9 @@ function residentProgressLabel(task: TaskItem): string {
           </div>
           <el-skeleton v-if="v2Loading && !v2Snapshot" class="job-error" :rows="4" aria-label="正在加载任务" />
           <template v-else>
+            <p v-if="v2HeartbeatWindow">Heartbeat {{ v2HeartbeatWindow.target?.address }} · {{ v2HeartbeatWindow.target?.role==='BACKUP'?'备用地址':'主管理地址' }}
+              <el-button link type="danger" :loading="v2HeartbeatStopping" :disabled="v2HeartbeatStopping" data-testid="v2-heartbeat-window-stop" @click="stopV2HeartbeatWindow">停止此 Heartbeat 窗口</el-button>
+            </p>
             <table v-if="v2TaskRows.length" class="v2-task-table">
               <thead><tr><th>任务</th><th>状态</th><th>结果</th><th>历史证据</th></tr></thead>
               <tbody><tr v-for="row in v2TaskRows" :key="row.taskId">

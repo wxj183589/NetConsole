@@ -202,10 +202,12 @@ def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_pat
     chosen = {"device_id": "11", "address_id": "22"}
     base = "/api/v2/integer/heartbeat"
     # The ordinary trusted runtime profile is established once, not a task grant.
-    entered = Event()
+    entered = Event();native_exit=Event()
+    class DelayedChild(_Child):
+        def poll(self):return 0 if native_exit.is_set() else None
     def fping(**kwargs):
         assert kwargs["target"] == "127.0.0.1"
-        kwargs["process_observer"](_Child())
+        kwargs["process_observer"](DelayedChild())
         kwargs["persist_timed_output"](b'{"resp":{"host":"127.0.0.1","seq":1,"rtt":12.25}}', _STAMP, kwargs["timeout_ms"])
         entered.set()
         assert kwargs["stop_event"].wait(3)
@@ -224,6 +226,7 @@ def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_pat
         assert client.post(base+"/start",params=params, headers=headers,json={"device_id":"11","address_id":"23"}).status_code == 403
         ids=[]
         for _ in range(2):
+            native_exit.clear() if _==0 else native_exit.set()
             started=client.post(base+"/start",params=params,headers=headers,json=chosen)
             assert started.status_code == 202, started.text
             body=started.json()
@@ -232,9 +235,27 @@ def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_pat
             assert entered.wait(3)
             entered.clear()
             assert client.post(base+"/start",params=params,headers=headers,json=chosen).status_code==409
-            stopped=client.post(base+"/stop",params=params,headers=headers)
+            # Stop the exact current address window from the mature Tasks
+            # scope, not an individual sample/aggregate owner. Old run IDs
+            # cannot stop a replacement window.
+            snap=client.get("/api/v2/integer/unattended/tasks",params=params,headers=headers).json()
+            run=next(run for run in snap["other_runs"] if run["owner"]=="heartbeat")
+            assert run["individual_stop_available"] and run["target"]=={"address":"127.0.0.1","role":"BACKUP"}
+            path=f"/api/v2/integer/unattended/heartbeat-runs/{body['run_id']}/stop"
+            assert client.post(path.replace(str(body["run_id"])+"/stop","999999/stop"),params=params,headers=headers).status_code==403
+            if len(ids)==2:
+                assert client.post(f"/api/v2/integer/unattended/heartbeat-runs/{ids[0]}/stop",params=params,headers=headers).status_code==403
+            assert client.get(base+"/status",params=params,headers=headers).json()["drained"] is False
+            stopped=client.post(path,params=params,headers=headers)
+            if len(ids)==1:
+                assert stopped.status_code==202 and stopped.json()["drain"]=="DRAIN_PENDING"
+                assert not owned.collector_guard_drained
+                assert client.post(base+"/start",params=params,headers=headers,json=chosen).status_code==409
+                native_exit.set()
+                stopped=client.post(path,params=params,headers=headers)
             assert stopped.status_code==200, stopped.text
-            assert stopped.json()["drained"]
+            assert stopped.json()["drain"]=="DRAINED"
+            assert client.get("/api/v2/integer/unattended/status",params=params,headers=headers).json()["state"]=="OPEN"
             facts=client.get(base+"/facts",params=params,headers=headers).json()
             assert facts["count"]==1 and facts["facts"][0]["address_id"]==22
             tasks = client.get("/api/v2/integer/unattended/tasks",params=params,headers=headers).json()

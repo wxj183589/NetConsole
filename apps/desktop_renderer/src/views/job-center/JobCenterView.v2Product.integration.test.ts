@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   getIntegerRuntimeReady: vi.fn(),
   stopIntegerUnattended: vi.fn(),
   cancelIntegerFiniteTask: vi.fn(),
+  stopIntegerHeartbeatWindow: vi.fn(),
   downloadBackendResource: vi.fn(),
   apiRequest: vi.fn(),
   confirm: vi.fn(),
@@ -25,6 +26,7 @@ vi.mock('../../api/v2IntegerUnattended', () => ({
   getIntegerUnattendedTasks: mocks.getIntegerUnattendedTasks,
   stopIntegerUnattended: mocks.stopIntegerUnattended,
   cancelIntegerFiniteTask: mocks.cancelIntegerFiniteTask,
+  stopIntegerHeartbeatWindow: mocks.stopIntegerHeartbeatWindow,
 }))
 vi.mock('../../api/v2IntegerCatalog', async original => ({ ...await original<typeof import('../../api/v2IntegerCatalog')>(), getIntegerRuntimeReady: mocks.getIntegerRuntimeReady }))
 vi.mock('../../api/client', () => ({
@@ -197,6 +199,23 @@ describe('JobCenterView V2 product integration', () => {
     await wrapper.get('[data-testid="v2-finite-task-stop"]').trigger('click')
     await flushPromises()
     expect(mocks.cancelIntegerFiniteTask).toHaveBeenCalledExactlyOnceWith(scope,{taskId:'22',sessionId:'23',operation:'QUICK_PING'})
+    expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('stops one actual Heartbeat address window, not its sample task or aggregate',async()=>{
+    const live=snapshot()
+    const run=live.other_runs.find(item=>item.owner==='heartbeat')!
+    Object.assign(run,{individual_stop_available:true,target:{address:'192.0.2.1',role:'BACKUP'}})
+    mocks.getIntegerUnattendedTasks.mockResolvedValue(live)
+    mocks.stopIntegerHeartbeatWindow.mockResolvedValue({drain:'DRAIN_PENDING',native_state:'DRAIN_UNCONFIRMED'})
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    await flushPromises()
+    expect(wrapper.text()).toContain('192.0.2.1 · 备用地址')
+    await wrapper.get('[data-testid="v2-heartbeat-window-stop"]').trigger('click')
+    await flushPromises()
+    expect(mocks.stopIntegerHeartbeatWindow).toHaveBeenCalledExactlyOnceWith(scope,String(run.run_id))
+    expect(mocks.cancelIntegerFiniteTask).not.toHaveBeenCalled()
     expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
     wrapper.unmount()
   })

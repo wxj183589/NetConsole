@@ -143,6 +143,22 @@ class _HeartbeatProductOwner:
                     raise HTTPException(503, "Heartbeat drain not confirmed", headers=_NO_STORE) from None
             return self.status()
 
+    def stop_exact_run(self,run_id):
+        """A Heartbeat window is the native owner; its individual sample
+        tasks are immutable evidence, not separately stoppable processes."""
+        with self._lock:
+            if self._runtime is None or self._factory is None or self._factory.run_id!=run_id or self._application is None:
+                raise PermissionError("exact current Heartbeat window required")
+            application=self._application
+            if not application.drained:
+                try:
+                    application.request_shutdown()
+                    application.stop()
+                except _ERRORS:
+                    pass
+            return {"run_id":encode_id(run_id),"drain":"DRAINED" if application.drained else "DRAIN_PENDING",
+                    "native_state":application.state}
+
     def readback(self) -> list[dict]:
         application = self._application
         if application is None:
@@ -177,7 +193,12 @@ class _HeartbeatProductOwner:
         try:
             if self._factory is None:
                 return None
-            return {"run_id": encode_id(self._factory.run_id), **self.task_snapshot()}
+            snapshot={"run_id":encode_id(self._factory.run_id),**self.task_snapshot()}
+            if self._runtime is not None and self._application is not None:
+                target=self._factory.slots[0]
+                snapshot.update(individual_stop_available=not self._application.drained,
+                    target={"address":target.target,"role":target.role})
+            return snapshot
         finally:
             self._lock.release()
 
