@@ -91,3 +91,51 @@ def install_mr_mesh_history_route(
                 for row in rows
             ],
         }
+
+
+def install_persistent_mr_mesh_collect_route(app: FastAPI, site, launch_id: str, *, owner=None) -> None:
+    """Install the product-only finite command without accepting user-supplied task or grant parameters."""
+    from netconsole.backend.v2_product_mr_mesh_approval import ProductMrMeshOwner
+    from netconsole.core.v2_integer_identity import require_id
+
+    if owner is not None and (
+        type(owner) is not ProductMrMeshOwner or owner.request.site_id != site.site_id
+        or not owner.matches(owner.live_static_enrollment.catalog, launch_id)
+        or owner.live_static_enrollment.catalog.root / str(site.site_id) != site.directory
+    ):
+        raise ValueError("MR Mesh-Link collection owner differs from authenticated Catalog scope")
+
+    @app.post("/api/v2/integer/catalog/mr-mesh-link/collect")
+    def collect_mr_mesh(request: Request, response: Response, site_id: str, requested_launch_id: str,
+                        device_id: str, address_id: str) -> dict:
+        response.headers.update(_NO_STORE)
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+        if (site_id, requested_launch_id) != (str(site.site_id), launch_id):
+            raise HTTPException(409, "persistent V2 MR Mesh-Link scope changed", headers=_NO_STORE)
+        if (
+            sorted(key for key, _ in request.query_params.multi_items())
+            != ["address_id", "device_id", "requested_launch_id", "site_id"]
+            or request.headers.get("content-length") not in (None, "0")
+            or "transfer-encoding" in request.headers
+        ):
+            raise HTTPException(400, "MR Mesh-Link accepts exact identity scope only", headers=_NO_STORE)
+        try:
+            if any(re.fullmatch(r"[1-9][0-9]{0,18}", value) is None for value in (device_id, address_id)):
+                raise ValueError("invalid identity")
+            device, address = require_id(int(device_id)), require_id(int(address_id))
+        except ValueError:
+            raise HTTPException(400, "invalid integer MR Mesh-Link identity", headers=_NO_STORE) from None
+        if owner is None or (device, address) != (owner.request.device_id, owner.request.address_id):
+            raise HTTPException(403, "operator MR Mesh-Link approval required", headers=_NO_STORE)
+        if not site.active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        try:
+            return {
+                "site_id": encode_id(site.site_id), "launch_id": launch_id,
+                "device_id": encode_id(device), "address_id": encode_id(address), **owner.run(),
+            }
+        except PermissionError:
+            raise HTTPException(403, "operator MR Mesh-Link approval unavailable", headers=_NO_STORE) from None
+        except (OSError, RuntimeError, TypeError, ValueError, DatabaseError):
+            raise HTTPException(503, "MR Mesh-Link did not confirm publication", headers=_NO_STORE) from None

@@ -30,7 +30,9 @@ class IntegerMrMeshTarget:
             raise ValueError("MR Mesh-Link requires exact integer MR identity and address role")
 
 
-def current_mr_mesh_scope(site: _ReadOnlySite, target: IntegerMrMeshTarget, task_id: int, session_id: int) -> tuple[str, str]:
+def current_mr_mesh_scope(
+    site: _ReadOnlySite, target: IntegerMrMeshTarget, task_id: int, session_id: int, *, preclaim: bool = False,
+) -> tuple[str, str]:
     """Check active native Static and Tasks under the caller-held site guard."""
     require_id(task_id)
     require_id(session_id)
@@ -50,10 +52,14 @@ def current_mr_mesh_scope(site: _ReadOnlySite, target: IntegerMrMeshTarget, task
     with closing(site._open("tasks")) as db:
         task = db.execute(
             """SELECT t.state FROM tasks t JOIN sessions s ON s.task_id=t.task_id
-               WHERE t.task_id=? AND s.session_id=? AND s.source_id=? AND s.generation_id=?""",
-            (task_id, session_id, key.source_id, key.generation_id),
+               JOIN collection_admissions ca ON ca.task_id=t.task_id AND ca.session_id=s.session_id
+               WHERE t.task_id=? AND s.session_id=? AND s.source_id=? AND s.generation_id=?
+                 AND ca.operation='MR_MESH_LINK' AND ca.source_id=s.source_id AND ca.generation_id=s.generation_id
+                 AND ca.device_id=? AND ca.address_id=? AND ca.role=?""",
+            (task_id, session_id, key.source_id, key.generation_id, target.device_id, target.address_id, target.role),
         ).fetchone()
-    if address is None or task is None or task[0] not in {"DISPATCH_CLAIMED", "COMPLETED"}:
+    allowed = {"ADMITTED"} if preclaim else {"DISPATCH_CLAIMED", "RUNNING", "COMPLETED"}
+    if address is None or task is None or task[0] not in allowed:
         raise PermissionError("MR Mesh-Link approved address, generation or task/session scope changed")
     return address[0], task[0]
 

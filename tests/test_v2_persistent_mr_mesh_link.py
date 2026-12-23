@@ -46,6 +46,10 @@ def native_mr(tmp_path, monkeypatch):
     with closing(site._open("tasks", writable=True)) as db, db:
         db.execute("INSERT INTO tasks(task_id,state) VALUES (11,'DISPATCH_CLAIMED')")
         db.execute("INSERT INTO sessions(session_id,task_id,source_id,generation_id) VALUES (12,11,?,?)", (source,generation))
+        db.execute(
+            """INSERT INTO collection_admissions(task_id,session_id,operation,source_id,generation_id,device_id,address_id,role,admitted_at_ns)
+            VALUES (11,12,'MR_MESH_LINK',?,?,?,?,'BACKUP',1)""", (source,generation,mr,address),
+        )
 
     enrollment = TrustedV2CatalogEnrollment(run, 8, "a"*64, "a"*16, "b"*32, "c"*64)
     reservation = ApprovedV2CollectorReservation(enrollment, "d"*32)
@@ -351,4 +355,183 @@ def test_private_mr_dispatch_retains_raw_when_task_changes(native_mr, monkeypatc
     assert caught.value.projection.slot == slot
     assert raw.read_bytes() == _RESPONSE and events == ["1.raw", "1.receipt"]
     with closing(site._open("history")) as db:
+        assert db.execute("SELECT count(*) FROM mr_mesh_link_observations").fetchone() == (0,)
+
+
+def test_dispatch_rejects_other_collection_operation_before_command(native_mr, monkeypatch):
+    from netconsole.backend import v2_product_mr_mesh_dispatch as dispatch_module
+    from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+
+    site, slot, raw, receipt, _, _ = native_mr
+    with closing(site._open("tasks", writable=True)) as db, db:
+        db.execute("UPDATE collection_admissions SET operation='SWITCH_LLDP' WHERE task_id=11")
+    monkeypatch.setattr(dispatch_module, "pin_persistent_windows_root", mesh.pin_persistent_windows_root)
+    monkeypatch.setattr(dispatch_module, "_reserve_persistent_v2_collector", mesh._reserve_persistent_v2_collector)
+    class Host:
+        host = slot.address
+        def send_command_timing(self, *args, **kwargs):
+            pytest.fail("mismatched operation must not call device")
+    budget = ResourceBudget()
+    with pytest.raises(PermissionError, match="scope changed"):
+        dispatch_module.capture_mr_mesh(slot, session=Host(), budget=budget,
+            sample=lambda: ResourceSample(budget.disk_soft_bytes + 1), stop=Event())
+    assert raw.read_bytes() == receipt.read_bytes() == b""
+
+
+@pytest.fixture
+def formal_mr_owner(native_mr, monkeypatch, tmp_path):
+    from netconsole.backend import v2_product_mr_mesh_approval as owner_module
+    from netconsole.backend import v2_product_mr_mesh_dispatch as dispatch_module
+    from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+
+    site, slot, raw, receipt_file, events, _ = native_mr
+    with closing(site._open("tasks", writable=True)) as db, db:
+        db.execute("UPDATE tasks SET state='ADMITTED' WHERE task_id=11")
+    enrollment = slot.reservation.enrollment
+    control = tmp_path / "protected-operator"
+    control.mkdir()
+    selection = SimpleNamespace(location=SimpleNamespace(directory=control, volume_id="a"*16, file_id="9"*32))
+    receipt = SimpleNamespace(
+        root=enrollment.root, site_id=enrollment.site_id, ready_marker_sha256=enrollment.approved_ready_marker_sha256,
+        root_volume_id=enrollment.approved_root_volume_id, root_file_id=enrollment.approved_root_file_id,
+        static_snapshot_sha256=enrollment.approved_snapshot_sha256,
+    )
+    record = {
+        "kind": owner_module._KIND, "schema": 1, "site_id": str(receipt.site_id),
+        "root_volume_id": receipt.root_volume_id, "root_file_id": receipt.root_file_id,
+        "ready_marker_sha256": receipt.ready_marker_sha256, "static_snapshot_sha256": receipt.static_snapshot_sha256,
+        "launch_id": "a"*32, "source_id": slot.target.source.source_id,
+        "generation_id": slot.target.source.generation_id, "local_device_id": slot.target.source.local_device_id,
+        "device_id": slot.target.device_id, "address_id": slot.target.address_id, "role": slot.target.role,
+        "address": slot.address, "task_id": slot.task_id, "session_id": slot.session_id, "sequence": slot.sequence,
+        "guard_file_id": slot.reservation.guard_file_id, "static_file_id": slot.static_file_id,
+        "tasks_file_id": slot.tasks_file_id, "history_file_id": slot.history_file_id,
+        "raw_directory_id": slot.directory_id, "raw_file_id": slot.raw_file_id, "receipt_file_id": slot.receipt_file_id,
+    }
+    @contextmanager
+    def hold(selection_arg, receipt_arg, *, filename, kind, fields):
+        assert selection_arg is selection and receipt_arg is receipt
+        assert filename == "product-mr-mesh-link-approval.json" and kind == owner_module._KIND
+        assert set(record) == fields
+        yield dict(record), None
+
+    existing_reserve = mesh._reserve_persistent_v2_collector
+    @contextmanager
+    def reserve(approved, **pins):
+        assert approved == slot.reservation
+        with existing_reserve(slot.reservation, **pins) as view:
+            yield view
+    def flush(path, payload):
+        events.append(path.name)
+        with path.open("rb+") as stream:
+            stream.write(payload)
+            stream.flush()
+            os.fsync(stream.fileno())
+
+    monkeypatch.setattr(owner_module, "_hold_product_grant", hold)
+    monkeypatch.setattr(owner_module, "_reserve_persistent_v2_collector", reserve)
+    monkeypatch.setattr(owner_module, "pin_persistent_windows_root", mesh.pin_persistent_windows_root)
+    monkeypatch.setattr(mesh, "_reserve_persistent_v2_collector", reserve)
+    monkeypatch.setattr(dispatch_module, "_reserve_persistent_v2_collector", reserve)
+    monkeypatch.setattr(dispatch_module, "pin_persistent_windows_root", mesh.pin_persistent_windows_root)
+    monkeypatch.setattr(dispatch_module, "_publish_approved_empty_pair",
+        lambda root, folder, **kwargs: _publish_approved_empty_pair(root, folder, write_and_flush=flush, **kwargs))
+    class Host:
+        host = slot.address
+        calls = 0
+        def send_command_timing(self, *args, **kwargs):
+            self.calls += 1
+            return self.response.decode()
+    host = Host()
+    host.response = _RESPONSE
+    budget = ResourceBudget()
+    def bind():
+        return owner_module.bind_product_mr_mesh_owner(
+            selection, receipt, "a"*32, session=host, budget=budget,
+            sample=lambda: ResourceSample(budget.disk_soft_bytes + 1),
+        )
+    return site, slot, raw, receipt_file, events, record, host, bind
+
+
+def test_formal_mr_owner_route_exact_scope_durable_completion_and_no_replay(formal_mr_owner):
+    from fastapi import FastAPI
+    from fastapi.testclient import TestClient
+    from netconsole.backend.v2_persistent_mr_mesh_link import install_persistent_mr_mesh_collect_route
+    site, slot, raw, receipt, events, record, host, bind = formal_mr_owner
+    owner = bind()
+    assert owner is not None
+    app = FastAPI()
+    @app.middleware("http")
+    async def authenticated(request, call_next):
+        request.state.desktop_session_authenticated = request.headers.get("x-test-session") == "approved"
+        return await call_next(request)
+
+    view = _ReadOnlySite(site.directory, site.site_id, Event())
+    install_persistent_mr_mesh_collect_route(app, view, "a"*32, owner=owner)
+    client = TestClient(app)
+    url = "/api/v2/integer/catalog/mr-mesh-link/collect"
+    params = {"site_id": "8", "requested_launch_id": "a"*32,
+              "device_id": str(slot.target.device_id), "address_id": str(slot.target.address_id)}
+    headers = {"x-test-session": "approved"}
+    assert client.post(url, params=params).status_code == 401
+    assert client.post(url, params={**params, "address_id": "999"}, headers=headers).status_code == 403
+    assert client.post(url, params=params, headers=headers, json={"host":"192.0.2.99"}).status_code == 400
+    result = client.post(url, params=params, headers=headers)
+    assert result.status_code == 200, result.text
+    assert result.json()["count"] == 2 and result.json()["task_id"] == 11
+    assert raw.read_bytes() == _RESPONSE and events == ["1.raw", "1.receipt"]
+    with closing(site._open("tasks")) as db:
+        assert db.execute("SELECT state FROM tasks WHERE task_id=11").fetchone() == ("COMPLETED",)
+    with closing(site._open("history")) as db:
+        assert db.execute("SELECT outcome,fact_count FROM collection_history_index WHERE task_id=11").fetchone() == ("OBSERVED", 2)
+    assert bind() is not None
+    with pytest.raises(PermissionError, match="scope changed"):
+        bind().run()
+    assert host.calls == 1
+    assert client.post(url, params=params, headers=headers).status_code == 403
+
+
+def test_formal_mr_owner_raw_only_preserves_failed_parse_and_rejects_changed_grant(formal_mr_owner):
+    site, slot, raw, receipt, events, record, host, bind = formal_mr_owner
+    owner = bind()
+    record["launch_id"] = "b"*32
+    assert bind() is None
+    with pytest.raises(PermissionError):
+        owner.run()
+    assert host.calls == 0
+    record["launch_id"] = "a"*32
+    host.response = f"<MR>{MR_MESH_COMMAND}\n% Unrecognized command\n<MR>\n".encode()
+    from netconsole.backend.v2_product_mr_mesh_dispatch import MrMeshDispatchUnconfirmed
+    with pytest.raises(MrMeshDispatchUnconfirmed):
+        owner.run()
+    assert raw.read_bytes() == host.response and events == ["1.raw", "1.receipt"]
+    with closing(site._open("tasks")) as db:
+        assert db.execute("SELECT state FROM tasks WHERE task_id=11").fetchone() == ("RAW_ONLY",)
+    with closing(site._open("history")) as db:
+        import json
+        received_ns = json.loads(receipt.read_bytes())["received_ns"]
+        assert db.execute("SELECT outcome,raw_locator,observed_at_ns FROM collection_history_index WHERE task_id=11").fetchone() == (
+            "RAW_ONLY", "mr_mesh_link/session-12/1.raw", received_ns,
+        )
+        assert db.execute("SELECT count(*) FROM mr_mesh_link_observations").fetchone() == (0,)
+
+
+def test_formal_mr_stop_during_command_keeps_verified_raw_and_drains(formal_mr_owner):
+    import json
+    from netconsole.backend.v2_product_mr_mesh_dispatch import MrMeshDispatchDeferred
+    site, slot, raw, receipt, events, record, host, bind = formal_mr_owner
+    owner = bind()
+    def stop_after_accepting_command(*args, **kwargs):
+        owner.request_shutdown()
+        assert not owner.shutdown_drained
+        return _RESPONSE.decode()
+    host.send_command_timing = stop_after_accepting_command
+    with pytest.raises(MrMeshDispatchDeferred):
+        owner.run()
+    assert raw.read_bytes() == _RESPONSE and events == ["1.raw", "1.receipt"]
+    assert owner.shutdown_drained
+    with closing(site._open("history")) as db:
+        assert db.execute("SELECT outcome,observed_at_ns FROM collection_history_index WHERE task_id=11").fetchone() == (
+            "RAW_ONLY", json.loads(receipt.read_bytes())["received_ns"],
+        )
         assert db.execute("SELECT count(*) FROM mr_mesh_link_observations").fetchone() == (0,)

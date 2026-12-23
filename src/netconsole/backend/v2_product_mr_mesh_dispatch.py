@@ -81,7 +81,7 @@ def capture_mr_mesh(
         approved_tasks_file_id=slot.tasks_file_id,
     ) as site, pin_persistent_windows_root(enrollment.root) as root:
         address, state = current_mr_mesh_scope(site, slot.target, slot.task_id, slot.session_id)
-        if address != slot.address or state != "DISPATCH_CLAIMED":
+        if address != slot.address or state not in {"DISPATCH_CLAIMED", "RUNNING"}:
             raise PermissionError("MR Mesh-Link task is not the approved dispatch scope")
         if (root.volume_id, root.file_id) != (
             enrollment.approved_root_volume_id, enrollment.approved_root_file_id,
@@ -113,14 +113,15 @@ def capture_mr_mesh(
             payload = response.encode("utf-8", errors="strict")
             if len(payload) > MAX_MR_MESH_RAW:
                 raise ValueError("oversized MR Mesh-Link response bytes")
-            receipt = canonical_mr_mesh_receipt(slot, payload, time_ns())
+            received_ns = time_ns()
+            receipt = canonical_mr_mesh_receipt(slot, payload, received_ns)
             _publish_approved_empty_pair(
                 root, folder, sequence=slot.sequence,
                 raw_file_id=slot.raw_file_id, receipt_file_id=slot.receipt_file_id,
                 payload=payload, receipt=receipt, payload_limit=MAX_MR_MESH_RAW,
                 receipt_limit=_MAX_RECEIPT,
             )
-            return ApprovedMrMeshProjection(slot, sha256(receipt).hexdigest())
+            return ApprovedMrMeshProjection(slot, sha256(receipt).hexdigest(), received_ns)
 
 
 @dataclass(frozen=True, slots=True)
@@ -144,6 +145,10 @@ class MrMeshDispatchUnconfirmed(RuntimeError):
     def __init__(self, projection: ApprovedMrMeshProjection):
         super().__init__("MR Mesh-Link Raw retained; observation publication is unconfirmed")
         self.projection = projection
+
+
+class MrMeshDispatchDeferred(MrMeshDispatchUnconfirmed):
+    """Durable Raw exists but shutdown, pressure or revoked approval prevented analysis."""
 
 
 class HostMrMeshDispatch:
@@ -177,7 +182,8 @@ class HostMrMeshDispatch:
         return (enrollment, launch_id) == (self._binding.slot.reservation.enrollment, self._binding.launch_id)
 
     def _require_binding(self) -> None:
-        if self._revalidate() != self._binding:
+        current = self._revalidate()
+        if type(current) is not MrMeshDispatchBinding or current != self._binding:
             raise PermissionError("MR Mesh-Link Host dispatch approval changed")
 
     def request_shutdown(self) -> None:
@@ -204,14 +210,15 @@ class HostMrMeshDispatch:
             )
             try:
                 if self._stop.is_set() or not decide_pressure(self._sample(), self._budget).may_start_analysis:
-                    raise RuntimeError("MR Mesh-Link analysis deferred; preserve Raw")
+                    raise MrMeshDispatchDeferred(projection)
                 self._require_binding()
+            except MrMeshDispatchDeferred:
+                raise
+            except (OSError, RuntimeError, TypeError, ValueError, DatabaseError) as cause:
+                raise MrMeshDispatchDeferred(projection) from cause
+            try:
                 count = project_mr_mesh(projection)
-            except RuntimeError as cause:
-                if str(cause).startswith("MR Mesh-Link analysis deferred"):
-                    raise
-                raise MrMeshDispatchUnconfirmed(projection) from cause
-            except (OSError, TypeError, ValueError, DatabaseError) as cause:
+            except (OSError, RuntimeError, TypeError, ValueError, DatabaseError) as cause:
                 raise MrMeshDispatchUnconfirmed(projection) from cause
             outcome = MrMeshDispatchOutcome(projection, count)
             self._outcome = outcome
@@ -223,7 +230,9 @@ class HostMrMeshDispatch:
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("MR Mesh-Link dispatch still busy")
         try:
-            if self._stop.is_set() or outcome is not self._outcome:
+            # A completed capture is still evidence when shutdown arrives after
+            # publication; this is independent readback, not a new command.
+            if type(outcome) is not MrMeshDispatchOutcome or outcome is not self._outcome:
                 raise PermissionError("MR Mesh-Link completion witness does not belong to this dispatch")
             count = len(read_mr_mesh(outcome.projection))
             if count != outcome.observations:
@@ -234,5 +243,5 @@ class HostMrMeshDispatch:
 
 __all__ = [
     "HostMrMeshDispatch", "MrMeshDispatchBinding", "MrMeshDispatchOutcome",
-    "MrMeshDispatchUnconfirmed", "MrMeshHostSession", "capture_mr_mesh",
+    "MrMeshDispatchUnconfirmed", "MrMeshDispatchDeferred", "MrMeshHostSession", "capture_mr_mesh",
 ]

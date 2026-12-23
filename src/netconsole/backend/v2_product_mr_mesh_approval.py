@@ -1,0 +1,262 @@
+"""Product owner for one independently approved, already admitted MR observation.
+
+No renderer payload, grant issuance or alternate identity path is accepted. The
+Host remains responsible for acquiring and closing the exact endpoint session.
+"""
+
+from collections.abc import Callable
+from contextlib import ExitStack, contextmanager
+from threading import Event, Lock
+
+from netconsole.application.rail_transit.v2_integer_persistent_collector_lease import (
+    ApprovedV2CollectorReservation, _reserve_persistent_v2_collector,
+)
+from netconsole.application.rail_transit.v2_persistent_mr_mesh_link import ApprovedMrMeshRawSlot
+from netconsole.backend.v2_product_mr_mesh_dispatch import (
+    HostMrMeshDispatch, MrMeshDispatchBinding, MrMeshDispatchUnconfirmed, MrMeshHostSession,
+)
+from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
+from netconsole.core.v2_integer_identity import SourceDeviceKey, decode_id, encode_id
+from netconsole.repositories.v2_persistent_catalog import (
+    TrustedLiveStaticCatalogEnrollment, TrustedV2CatalogEnrollment, _no_live_journals, _rollback_header,
+)
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    CollectionAdmission, finish_collection_task, transition_collection_task,
+)
+from netconsole.repositories.v2_persistent_mr_mesh_link import IntegerMrMeshTarget, current_mr_mesh_scope
+from netconsole.storage.v2_catalog_operator_receipt import _hex
+from netconsole.storage.v2_host_operator_approval import _hold_product_grant
+from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
+
+
+_FILENAME = "product-mr-mesh-link-approval.json"
+_KIND = "netconsole-v2-product-mr-mesh-link-approval"
+_FIELDS = {
+    "kind", "schema", "site_id", "root_volume_id", "root_file_id", "ready_marker_sha256",
+    "static_snapshot_sha256", "launch_id", "source_id", "generation_id", "local_device_id", "device_id",
+    "address_id", "role", "address", "task_id", "session_id", "sequence", "guard_file_id", "static_file_id",
+    "tasks_file_id", "history_file_id", "raw_directory_id", "raw_file_id", "receipt_file_id",
+}
+
+
+def _decode(selection, receipt, record, launch_id):
+    if (
+        not _hex(launch_id, 32) or record["launch_id"] != launch_id
+        or record["static_snapshot_sha256"] != receipt.static_snapshot_sha256
+    ):
+        raise PermissionError("MR Mesh-Link product approval differs from enrolled launch")
+    identities = [
+        receipt.root_file_id, record["guard_file_id"], record["static_file_id"], record["tasks_file_id"],
+        record["history_file_id"], record["raw_directory_id"], record["raw_file_id"], record["receipt_file_id"],
+    ]
+    if (
+        len(set(identities)) != len(identities)
+        or (selection.location.volume_id == receipt.root_volume_id and selection.location.file_id in identities)
+        or selection.location.directory.is_relative_to(receipt.root)
+        or receipt.root.is_relative_to(selection.location.directory)
+    ):
+        raise PermissionError("MR Mesh-Link product approval aliases protected DATA or control identities")
+    enrollment = TrustedV2CatalogEnrollment(
+        receipt.root, receipt.site_id, receipt.ready_marker_sha256, receipt.root_volume_id,
+        receipt.root_file_id, receipt.static_snapshot_sha256,
+    )
+    target = IntegerMrMeshTarget(
+        receipt.site_id, SourceDeviceKey(*(decode_id(record[k]) for k in (
+            "source_id", "generation_id", "local_device_id",
+        ))), decode_id(record["device_id"]), decode_id(record["address_id"]), record["role"],
+    )
+    slot = ApprovedMrMeshRawSlot(
+        ApprovedV2CollectorReservation(enrollment, record["guard_file_id"]), target, record["address"],
+        *(decode_id(record[k]) for k in ("task_id", "session_id", "sequence")),
+        *(record[k] for k in ("static_file_id", "tasks_file_id", "history_file_id", "raw_directory_id",
+                              "raw_file_id", "receipt_file_id")),
+    )
+    return MrMeshDispatchBinding(slot, launch_id)
+
+
+@contextmanager
+def _hold_mr_grant(selection, receipt, launch_id):
+    with _hold_product_grant(selection, receipt, filename=_FILENAME, kind=_KIND, fields=_FIELDS) as (record, _):
+        yield _decode(selection, receipt, record, launch_id)
+
+
+class ProductMrMeshOwner:
+    """One formal MR command, using an independently supplied, exact Host session."""
+
+    def __init__(self, selection, receipt, launch_id, *, session: MrMeshHostSession,
+                 budget: ResourceBudget, sample: Callable[[], ResourceSample]):
+        if type(budget) is not ResourceBudget or not callable(sample):
+            raise ValueError("MR Mesh-Link owner needs typed resource evidence")
+        with _hold_mr_grant(selection, receipt, launch_id) as binding:
+            if (
+                getattr(session, "host", None) != binding.slot.address
+                or not callable(getattr(session, "send_command_timing", None))
+            ):
+                raise PermissionError("MR Mesh-Link owner session differs from approved endpoint")
+            self._binding = binding
+        self._selection, self._receipt = selection, receipt
+        self._session, self._budget, self._sample = session, budget, sample
+        self._stop, self._lock = Event(), Lock()
+        self._dispatch = None
+        self._used = False
+        self._terminal_unconfirmed = False
+
+    @property
+    def live_static_enrollment(self):
+        slot = self._binding.slot
+        return TrustedLiveStaticCatalogEnrollment(slot.reservation.enrollment, slot.static_file_id)
+
+    @property
+    def request(self):
+        return self._binding.slot.target
+
+    @property
+    def last_task_id(self):
+        return self._binding.slot.task_id if self._used else None
+
+    def matches(self, enrollment, launch_id):
+        return (enrollment, launch_id) == (self.live_static_enrollment.catalog, self._binding.launch_id)
+
+    def request_shutdown(self):
+        self._stop.set()
+        dispatch = self._dispatch
+        if dispatch is not None:
+            dispatch.request_shutdown()
+
+    @property
+    def shutdown_drained(self):
+        if not self._stop.is_set() or not self._lock.acquire(blocking=False):
+            return False
+        try:
+            return not self._terminal_unconfirmed and (self._dispatch is None or self._dispatch.shutdown_drained)
+        finally:
+            self._lock.release()
+
+    @property
+    def unattended_state(self):
+        if not self._lock.acquire(blocking=False):
+            return "BUSY"
+        try:
+            if self._terminal_unconfirmed:
+                return "DRAIN_UNCONFIRMED"
+            return "ATTEMPTED" if self._used else "NOT_STARTED"
+        finally:
+            self._lock.release()
+
+    def _revalidate(self):
+        try:
+            with _hold_mr_grant(self._selection, self._receipt, self._binding.launch_id) as current:
+                return current
+        except (OSError, RuntimeError, TypeError, ValueError):
+            return None
+
+    @contextmanager
+    def _reserve(self):
+        slot = self._binding.slot
+        enrollment = slot.reservation.enrollment
+        with (
+            _reserve_persistent_v2_collector(
+                slot.reservation, approved_static_file_id=slot.static_file_id, approved_tasks_file_id=slot.tasks_file_id,
+            ) as site,
+            pin_persistent_windows_root(enrollment.root) as root,
+            ExitStack() as held,
+        ):
+            if (root.volume_id, root.file_id) != (enrollment.approved_root_volume_id, enrollment.approved_root_file_id):
+                raise PermissionError("MR Mesh-Link owner DATA root changed")
+            history = site.directory / "history.sqlite3"
+            handle, identity = root.api.open_checked(
+                history, held, directory=False, read_control=True, pinned_index=True,
+            )
+            root.acl.check(handle, protected=False)
+            if f"{int(identity.volume):016x}" != root.volume_id or bytes(identity.file_id).hex() != slot.history_file_id:
+                raise PermissionError("MR Mesh-Link owner History differs from approval")
+            _no_live_journals(history)
+            _rollback_header(next(root.api.snapshot_chunks(handle, root.api.snapshot_length(handle, 1 << 50)), b""))
+            yield site
+
+    def _admission(self) -> CollectionAdmission:
+        slot = self._binding.slot
+        key = slot.target.source
+        return CollectionAdmission(
+            slot.target.site_id, slot.task_id, slot.session_id, "MR_MESH_LINK",
+            key.source_id, key.generation_id, slot.target.device_id, slot.target.address_id, slot.target.role,
+        )
+
+    def run(self) -> dict:
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("MR Mesh-Link product owner already running")
+        try:
+            if self._used or self._stop.is_set():
+                raise PermissionError("MR Mesh-Link product owner already attempted or stopping")
+            with _hold_mr_grant(self._selection, self._receipt, self._binding.launch_id) as current:
+                if current != self._binding:
+                    raise PermissionError("MR Mesh-Link product approval changed")
+                slot = current.slot
+                admission = self._admission()
+                with self._reserve() as site:
+                    address, _ = current_mr_mesh_scope(
+                        site, slot.target, slot.task_id, slot.session_id, preclaim=True,
+                    )
+                    if address != slot.address or self._stop.is_set():
+                        raise PermissionError("MR Mesh-Link approved scope changed or stopped")
+                    # Durable task claim is the one-use witness, not an in-memory flag.
+                    transition_collection_task(site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
+                    self._used = True
+                    self._terminal_unconfirmed = True
+                    transition_collection_task(site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+                dispatch = HostMrMeshDispatch(
+                    current, session=self._session, revalidate=self._revalidate, budget=self._budget, sample=self._sample,
+                )
+                self._dispatch = dispatch
+                if self._stop.is_set():
+                    dispatch.request_shutdown()
+                try:
+                    outcome = dispatch.run()
+                except MrMeshDispatchUnconfirmed as exc:
+                    # A publication/analysis failure cannot erase captured Raw.
+                    # Do not overwrite earlier OBSERVED evidence if publication partly completed.
+                    with self._reserve() as site:
+                        finish_collection_task(
+                            site, admission, outcome="RAW_ONLY",
+                            raw_receipt_sha256=exc.projection.receipt_sha256, raw_file_id=slot.raw_file_id,
+                            receipt_file_id=slot.receipt_file_id,
+                            raw_locator=f"mr_mesh_link/session-{slot.session_id}/{slot.sequence}.raw",
+                            error_code=type(exc).__name__, observed_at_ns=exc.projection.received_ns,
+                        )
+                    self._terminal_unconfirmed = False
+                    raise
+                except BaseException as exc:
+                    with self._reserve() as site:
+                        finish_collection_task(
+                            site, admission, outcome="CANCELLED" if self._stop.is_set() else "FAILED",
+                            error_code=type(exc).__name__,
+                        )
+                    self._terminal_unconfirmed = False
+                    raise
+                # Verify actual committed observations rather than a successful send-only acknowledgement.
+                count = dispatch.verify_owner_completed(outcome)
+                with self._reserve() as site:
+                    finish_collection_task(
+                        site, admission, outcome="OBSERVED", fact_count=count,
+                        raw_receipt_sha256=outcome.projection.receipt_sha256, raw_file_id=slot.raw_file_id,
+                        receipt_file_id=slot.receipt_file_id,
+                        raw_locator=f"mr_mesh_link/session-{slot.session_id}/{slot.sequence}.raw",
+                        observed_at_ns=outcome.projection.received_ns,
+                    )
+                self._terminal_unconfirmed = False
+                return {
+                    "status": "observed", "task_id": encode_id(slot.task_id), "session_id": encode_id(slot.session_id),
+                    "count": count, "raw_receipt_sha256": outcome.projection.receipt_sha256,
+                }
+        finally:
+            self._lock.release()
+
+
+def bind_product_mr_mesh_owner(selection, receipt, launch_id, *, session, budget, sample):
+    """No protected grant or no independent Host session means no collection owner."""
+    if session is None:
+        return None
+    try:
+        return ProductMrMeshOwner(selection, receipt, launch_id, session=session, budget=budget, sample=sample)
+    except (OSError, RuntimeError, TypeError, ValueError):
+        return None

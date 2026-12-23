@@ -64,11 +64,14 @@ class ApprovedMrMeshRawSlot:
 class ApprovedMrMeshProjection:
     slot: ApprovedMrMeshRawSlot
     receipt_sha256: str
+    received_ns: int | None = None
 
     def __post_init__(self):
         if (type(self.slot) is not ApprovedMrMeshRawSlot or type(self.receipt_sha256) is not str
             or not re.fullmatch("[0-9a-f]{64}", self.receipt_sha256)):
             raise ValueError("MR Mesh-Link independently retained receipt witness required")
+        if self.received_ns is not None:
+            require_id(self.received_ns)
 
 
 def canonical_mr_mesh_receipt(slot: ApprovedMrMeshRawSlot, payload: bytes, received_ns: int) -> bytes:
@@ -116,10 +119,11 @@ def _held_verified_mr_observations(approval, *, publish):
             raise ValueError("MR Mesh-Link Raw receipt empty or changed")
         fields = json.loads(receipt)
         received = require_id(fields.get("received_ns") if type(fields) is dict else None)
-        if receipt != canonical_mr_mesh_receipt(slot, payload, received):
+        if ((approval.received_ns is not None and approval.received_ns != received)
+            or receipt != canonical_mr_mesh_receipt(slot, payload, received)):
             raise ValueError("MR Mesh-Link Raw bytes or exact task/session/command receipt changed")
         history = site.directory / "history.sqlite3"
-        write = publish and task_state == "DISPATCH_CLAIMED"
+        write = publish and task_state in {"DISPATCH_CLAIMED", "RUNNING"}
         handle, identity = root.api.open_checked(history, held, directory=False, read_control=True,
                                                  pinned_index=write, snapshot_reader=not write)
         root.acl.check(handle, protected=False)
