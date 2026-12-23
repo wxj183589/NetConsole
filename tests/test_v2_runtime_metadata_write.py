@@ -947,3 +947,37 @@ def test_peer_static_successor_survives_later_raw_failure_and_exact_retry(admitt
         repeat=transfer.import_machine_return(session.site,package,source_id=peer,generation_id=generation,
             static_stage=lambda fn:session.mutate(fn,managed_transfer=True))
     assert not repeat.imported and repeat.task_bindings==report.task_bindings
+
+
+def test_peer_static_unconfirmed_checkpoint_blocks_exact_marker_after_actual_resource_change(admitted,monkeypatch):
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer
+    from test_v2_machine_transfer import _resource
+    from contextlib import closing
+    owner=admitted.owner
+    with owner.metadata_writer().open(runtime=owner) as session:
+        def enroll(site):
+            peer=site.register_source("peer")
+            return peer,site.enroll_source_generation(peer)
+        peer,generation=session.mutate(enroll)
+    old=owner.static_receipt
+    package=old.root.parent/"peer-uncertain.zip"
+    transfer.export_machine_return(package,site_id=old.site_id,source_id=peer,generation_id=generation,
+        base_revision=0,revision=1,resources=[_resource(99,"confirmed write","other","192.0.2.99")],facts=[],raw={})
+    original=transfer._ImportCheckpoint.update
+    def fail(checkpoint,**changes):
+        if "bindings" in changes:
+            raise OSError("unconfirmed binding checkpoint")
+        return original(checkpoint,**changes)
+    monkeypatch.setattr(transfer._ImportCheckpoint,"update",fail)
+    with pytest.raises(writer.PersistentCatalogWriteBlocked,match="uncertain"):
+        with owner.metadata_writer().open(runtime=owner) as session:
+            transfer.import_machine_return(session.site,package,source_id=peer,generation_id=generation,
+                static_stage=lambda fn:session.mutate(fn,managed_transfer=True))
+    assert json.loads(admitted.marker.read_bytes())["state"]=="INCOMPLETE"
+    assert owner.static_receipt==old
+    with closing(admitted.site._open("static")) as db:
+        assert db.execute("SELECT name FROM devices WHERE name='confirmed write'").fetchone()==("confirmed write",)
+    pending=admitted.site.directory/"raw"/"machine-transfer"/"import-pending.json"
+    assert json.loads(pending.read_bytes())["bindings"] is None
+    with pytest.raises((PermissionError,ValueError)):
+        admitted.admission()
