@@ -1264,7 +1264,7 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
         type: 'question', title: operation === 'mr-mesh-link' ? 'MR Mesh-Link 批量采集' : 'AC Mesh-Link 批量采集',
         message: `当前局点已选 ${targets.length} 个 ${operation === 'mr-mesh-link' ? 'MR' : 'AC'} 目标`,
         detail: `Renderer 将一次提交这些目标；每个目标仍由现有正式 native owner、Scheduler、Raw/Facts/Tasks/History 链路独立负责。
-仅使用所选管理地址的本机加密 SSH 凭据，不自动替换地址；批次按每波最多 2 个目标有界执行。
+仅使用所选管理地址的本机加密 SSH 凭据，不自动替换地址；批次由正式有界 Scheduler 负责跨设备并发。
 ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PRIMARY' ? '主用' : '备用'}`).join('\n')}${targets.length > 20 ? `\n另有 ${targets.length - 20} 个目标。` : ''}`,
         buttons: ['使用所选地址并采集', '取消'], defaultId: 1, cancelId: 1,
       })
