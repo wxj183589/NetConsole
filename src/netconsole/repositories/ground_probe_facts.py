@@ -18,6 +18,10 @@ DIMENSIONS = (
     "switch_id", "switch_interface", "location_snapshot_id", "position_quality",
     "mileage", "transition_context",
 )
+VEHICLE_QUALITY_GROUP_BY = (
+    "train_id", "mr_id", "target_ip", "mr_role", "direction", "station_id",
+    "section_id", "position_quality", "source",
+)
 _METRICS = ("success", "loss", "timeout", "collector_error", "warmup", "not_run")
 _KEYS = ("minute", *DIMENSIONS)
 _SCHEMA = f"""
@@ -298,6 +302,35 @@ class GroundProbeFactsRepository:
                 for key, totals in sorted(groups.items())
             ],
         }
+
+    def vehicle_quality_report(
+        self, *, start: str, end: str, filters: dict[str, str] | None = None,
+        grain: str = "total", time_zone: str = "UTC",
+    ) -> dict:
+        """Return traceable vehicle/MR probe facts without inventing a verdict.
+
+        The fixed dimensions keep primary and backup MR addresses separate while
+        ``position_quality`` preserves whether station/section evidence existed
+        at the probe timestamp.  The underlying ``report`` remains the single
+        aggregation path and its metrics are evidence, not a health conclusion.
+        """
+        result = self.report(
+            start=start,
+            end=end,
+            group_by=VEHICLE_QUALITY_GROUP_BY,
+            filters=filters,
+            grain=grain,
+            time_zone=time_zone,
+        )
+        total = result["totals"]["probe_total"]
+        unlocated = result["unlocated_probes"]
+        result["schema"] = "ground_vehicle_quality_v2"
+        result["location_evidence"] = {
+            "located_probes": total - unlocated,
+            "unlocated_probes": unlocated,
+            "has_unlocated": bool(unlocated),
+        }
+        return result
 
     def _verify_site(self, conn: sqlite3.Connection) -> None:
         identity = conn.execute("SELECT site_id FROM store_identity WHERE singleton=1").fetchone()
