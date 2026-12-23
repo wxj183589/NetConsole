@@ -26,8 +26,12 @@ describe('native AP engineering workspace',()=>{
   })
   it('updates a persisted AP interval association with expected identity and can remove only that association',async()=>{
     const data={site_id:8,launch_id:mocks.binding.launchId,stations:[{org_id:1,name:'站A'},{org_id:2,name:'站B'}],segments:[{segment_id:3,from_org_id:1,to_org_id:2,direction:'UP'},{segment_id:6,from_org_id:2,to_org_id:1,direction:'DOWN'}],aps:[{device_id:4,name:'AP-1'},{device_id:5,name:'AP-2'}],placements:[{device_id:4,segment_id:3}]}
+    data.aps.push({device_id:7,name:'AP-1'})
     let placements=[...data.placements]
-    mocks.confirm.mockResolvedValue(true)
+    mocks.confirm.mockClear()
+    mocks.request.mockClear()
+    let finishConfirm!: (approved:boolean)=>void
+    mocks.confirm.mockReturnValue(new Promise<boolean>(resolve=>{finishConfirm=resolve}))
     mocks.request.mockImplementation(async(path:string,options?:{method?:string;body?:string})=>{
       if(path.includes('/ready'))return {status:'ready',site_id:8,launch_id:mocks.binding.launchId,rail_placement_edit_enabled:true}
       if(options?.method==='PATCH'){
@@ -41,14 +45,29 @@ describe('native AP engineering workspace',()=>{
     await flushPromises()
     expect(wrapper.text()).toContain('AP-1 · 站A → 站B · 上行')
     await wrapper.findAll('button').find(button=>button.text()==='修改关联')!.trigger('click')
-    await wrapper.findAll('select').at(-2)!.setValue('5')
+    const apSelect=wrapper.findAll('select').at(-2)!
+    expect(apSelect.get<HTMLOptionElement>('option[value="7"]').element.disabled).toBe(true)
+    expect(apSelect.get<HTMLOptionElement>('option[value="4"]').element.disabled).toBe(false)
+    await apSelect.setValue('7')
+    const save=wrapper.findAll('button').find(button=>button.text()==='保存关联修改')!
+    expect(save.element.disabled).toBe(true)
+    await save.trigger('click');await flushPromises()
+    expect(mocks.request.mock.calls.some(([,opts])=>opts?.method==='PATCH')).toBe(false)
+    await apSelect.setValue('5')
     await wrapper.findAll('select').at(-1)!.setValue('6')
     await wrapper.findAll('button').find(button=>button.text()==='保存关联修改')!.trigger('click')
     await flushPromises()
     expect(wrapper.text()).toContain('AP-2 · 站B → 站A · 下行')
     expect(wrapper.text()).toContain('布点关联已更新并重新读取')
-    await wrapper.findAll('button').find(button=>button.text()==='移除关联')!.trigger('click')
+    const remove=wrapper.findAll('button').find(button=>button.text()==='移除关联')!
+    await remove.trigger('click')
+    expect(remove.element.disabled).toBe(true)
+    await remove.trigger('click')
+    expect(mocks.confirm).toHaveBeenCalledOnce()
+    expect(mocks.request.mock.calls.some(([,opts])=>opts?.method==='DELETE')).toBe(false)
+    finishConfirm(true)
     await flushPromises()
+    expect(mocks.request.mock.calls.filter(([,opts])=>opts?.method==='DELETE')).toHaveLength(1)
     expect(mocks.confirm).toHaveBeenLastCalledWith(expect.objectContaining({title:'移除 AP 布点关联',confirmText:'确认移除'}))
     expect(wrapper.text()).not.toContain('AP-2 · 站B → 站A · 下行')
     expect(wrapper.text()).toContain('AP 与区间资源已保留')
