@@ -2400,6 +2400,56 @@ def _read_completed_collection_raw_evidence(
             generation_id=generation_id,
         )
         return read_collection_raw_evidence(host, task)
+    except ValueError:
+        if not _restore_completed_mesh_raw_receipt(
+            host, package_id=package_id, fact=fact, payload=payload, task=task,
+        ):
+            raise
+        return read_collection_raw_evidence(host, task)
+
+
+def _restore_completed_mesh_raw_receipt(host, *, package_id, fact, payload, task):
+    """Restore only a missing imported MESH receipt from its immutable binding."""
+    if fact["operation"] not in {"MR_MESH_LINK", "AC_MESH_LINK"}:
+        return False
+    from netconsole.repositories.v2_persistent_collection_tasks import _read_bounded, read_collection_history_task
+
+    item = read_collection_history_task(host, task)
+    if item is None:
+        return False
+    locator, expected_receipt = _returned_raw_evidence(package_id, fact, payload)
+    if (
+        item.operation != fact["operation"]
+        or item.raw_locator != locator
+        or item.raw_receipt_sha256 != sha256(expected_receipt).hexdigest()
+    ):
+        return False
+    raw_root = host.directory.resolve() / "raw"
+    raw_relative = Path(locator)
+    if raw_relative.is_absolute() or ".." in raw_relative.parts:
+        return False
+    raw_path = raw_root / raw_relative
+    receipt_path = raw_path.with_suffix(".receipt")
+    if (
+        raw_root.resolve() != raw_root
+        or not raw_path.is_relative_to(raw_root)
+        or raw_path.resolve() != raw_path
+        or not raw_path.is_file()
+        or receipt_path.is_symlink()
+        or receipt_path.exists()
+        or _read_bounded(raw_path, MAX_RAW_BYTES) != payload
+    ):
+        return False
+    try:
+        with receipt_path.open("xb") as stream:
+            stream.write(expected_receipt)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except FileExistsError:
+        return False
+    if receipt_path.read_bytes() != expected_receipt:
+        raise ValueError("imported MESH Raw receipt recovery readback differs")
+    return True
 
 
 def _check_completed_syslog_return(host,package_id,fact,payload,record,*,source_id,generation_id):
