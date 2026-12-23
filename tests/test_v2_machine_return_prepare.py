@@ -196,4 +196,5 @@ def test_catalog_child_machine_import_adds_only_registered_mesh_operations_with_
     assert captured["allowed_operations"] == frozenset({
         "AC_FIT_AP_RESOURCES", "SWITCH_PORT_INVENTORY", "MR_MESH_LINK", "AC_MESH_LINK",
     })
+    assert captured["expected_package_id"] == "a" * 64
     assert "UNKNOWN_OPERATION" not in captured["allowed_operations"]
