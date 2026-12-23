@@ -345,3 +345,30 @@ def test_dense_equal_time_history_continuation_seeks_integer_suffix(tmp_path, mo
     assert callbacks < 100
     assert read_history_index(site, selection, after=last[-1].cursor()) == ((), False)
     assert path.read_bytes() == before
+
+
+def test_enrolled_history_reads_only_exact_registered_device_address_role(monkeypatch, tmp_path):
+    f = _product_fixture(monkeypatch, tmp_path)
+    _seed(f.directory / "history.sqlite3", both=False)
+    site = _ReadOnlySite(f.directory, f.slot.reservation.enrollment.site_id, Event(), ("static", "history"))
+    selection = HistoryIndexSelection("HEARTBEAT", f.slot.device_id, f.slot.address_id, f.slot.role, _START, _END)
+    # Bind the indexed fixtures to this independent Static fixture's exact target.
+    with closing(sqlite3.connect(f.directory / "history.sqlite3")) as db, db:
+        db.execute("UPDATE heartbeat_facts SET device_id=?,address_id=?,role=? WHERE run_id<>13",
+                   (selection.device_id, selection.address_id, selection.role))
+    before = (f.directory / "history.sqlite3").read_bytes()
+    result, more = app.read_enrolled_history_index(site, selection, limit=2)
+    assert [item.collection_id for item in result] == [9, 10] and more
+    tail, more = app.read_enrolled_history_index(site, selection, after=result[-1].cursor(), limit=2)
+    assert [item.sequence for item in tail] == [3, 2] and not more
+    for change in ({"device_id":999999}, {"address_id":999999}, {"role":"BACKUP" if selection.role=="PRIMARY" else "PRIMARY"}):
+        from dataclasses import replace
+        with pytest.raises(PermissionError, match="not registered"):
+            app.read_enrolled_history_index(site, replace(selection, **change))
+    for domains in (("static",), ("history",)):
+        with pytest.raises(PermissionError, match="pinned"):
+            app.read_enrolled_history_index(_ReadOnlySite(f.directory, site.site_id, Event(), domains), selection)
+    site.closed.set()
+    with pytest.raises(PermissionError, match="pinned"):
+        app.read_enrolled_history_index(site, selection)
+    assert (f.directory / "history.sqlite3").read_bytes() == before
