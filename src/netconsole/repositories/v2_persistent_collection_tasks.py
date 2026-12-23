@@ -25,6 +25,8 @@ _OPERATIONS = frozenset({
 _ROLES = frozenset({"PRIMARY", "BACKUP"})
 _HEX32 = re.compile(r"[0-9a-f]{32}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
+_COLLECTION_RAW_MAX_BYTES = 4 * 1024 * 1024
+_COLLECTION_RECEIPT_MAX_BYTES = 4096
 
 
 @dataclass(frozen=True, slots=True)
@@ -430,7 +432,21 @@ def read_collection_history(
             "FROM collection_history_index WHERE " + " AND ".join(clauses)
             + " ORDER BY observed_at_ns,task_id LIMIT ?", (*args, limit),
         ).fetchall()
-    return tuple(CollectionHistoryItem(*row) for row in rows)
+    items = tuple(CollectionHistoryItem(*row) for row in rows)
+    if any(item.site_id != site.site_id for item in items):
+        raise ValueError("collection History row differs from the active site")
+    return items
+
+
+def _read_bounded(path: Path, limit: int) -> bytes:
+    # Checking length only after read_bytes() allows damaged or replaced
+    # files to allocate arbitrarily large memory before rejection. Read at
+    # most one byte beyond the contract, even if the file grows concurrently.
+    with path.open("rb") as stream:
+        data = stream.read(limit + 1)
+    if len(data) > limit:
+        raise ValueError("collection History Raw evidence exceeds its byte limit")
+    return data
 
 
 def read_collection_raw(site: _ReadOnlySite, task_id: int) -> tuple[CollectionHistoryItem, bytes]:
@@ -455,19 +471,29 @@ def read_collection_raw(site: _ReadOnlySite, task_id: int) -> tuple[CollectionHi
     if row is None:
         raise LookupError("collection History task was not indexed")
     item = CollectionHistoryItem(*row)
+    if item.site_id != site.site_id:
+        raise ValueError("collection History row differs from the active site")
     if item.raw_locator is None or item.raw_receipt_sha256 is None:
         raise LookupError("collection History has no committed Raw evidence")
-    raw_root = (site.directory / "raw").resolve()
-    raw_path = (site.directory / "raw" / item.raw_locator).resolve()
-    if not raw_path.is_relative_to(raw_root) or not raw_path.is_file():
+    raw_root = site.directory.resolve() / "raw"
+    if raw_root.resolve() != raw_root:
+        raise ValueError("collection History Raw layer is redirected")
+    raw_relative = Path(item.raw_locator)
+    if raw_relative.is_absolute() or ".." in raw_relative.parts:
+        raise ValueError("collection History Raw locator is outside the site Raw layer")
+    raw_path = raw_root / raw_relative
+    if not raw_path.is_relative_to(raw_root) or raw_path.resolve() != raw_path or not raw_path.is_file():
         raise ValueError("collection History Raw locator is outside the site Raw layer")
     receipt_path = raw_path.with_suffix(".receipt")
-    if not receipt_path.is_relative_to(raw_root) or not receipt_path.is_file():
-        raise ValueError("collection History Raw receipt is missing")
-    payload = raw_path.read_bytes()
-    receipt = receipt_path.read_bytes()
-    if len(payload) > 4 * 1024 * 1024 or len(receipt) > 4096 or sha256(receipt).hexdigest() != item.raw_receipt_sha256:
+    if (not receipt_path.is_relative_to(raw_root) or receipt_path.resolve() != receipt_path
+            or not receipt_path.is_file()):
+        raise ValueError("collection History Raw receipt is missing or redirected")
+    receipt = _read_bounded(receipt_path, _COLLECTION_RECEIPT_MAX_BYTES)
+    if sha256(receipt).hexdigest() != item.raw_receipt_sha256:
         raise ValueError("collection History Raw receipt digest differs")
+    payload = _read_bounded(raw_path, _COLLECTION_RAW_MAX_BYTES)
+    if not site.active():
+        raise ValueError("persistent collection History lease ended during Raw read")
     metadata = json.loads(receipt)
     if item.operation == "SYSLOG":
         if not isinstance(metadata, dict) or metadata.get("raw_sha256") != sha256(payload).hexdigest():

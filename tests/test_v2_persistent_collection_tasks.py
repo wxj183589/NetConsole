@@ -3,6 +3,7 @@ from dataclasses import replace
 import hashlib
 import json
 import sqlite3
+from pathlib import Path
 from threading import Event
 
 import pytest
@@ -207,3 +208,89 @@ def test_collection_finish_rejects_changed_session_binding(collection_site):
     assert read_collection_history(view, operation="SWITCH_LLDP", device_id=4, address_id=5) == ()
     with closing(sqlite3.connect(collection_site.directory / "tasks.sqlite3")) as db:
         assert db.execute("SELECT state,outcome FROM tasks JOIN collection_admissions USING(task_id)").fetchone() == ("RUNNING", None)
+
+
+@pytest.fixture
+def collection_raw_pair(collection_site):
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    admission = admit_collection_task(
+        view, operation="SWITCH_LLDP", session_id=9001, source_id=2, generation_id=3,
+        device_id=4, address_id=5, role="PRIMARY", admitted_at_ns=20,
+    )
+    transition_collection_task(view, admission, expected="ADMITTED", state="RUNNING")
+    raw_dir = collection_site.directory / "raw" / "switch_lldp" / "session-9001"
+    raw_dir.mkdir(parents=True)
+    raw = raw_dir / "1.raw"
+    receipt_path = raw.with_suffix(".receipt")
+    payload = b"display lldp neighbor-information verbose\r\n"
+    raw.write_bytes(payload)
+    receipt = json.dumps({"kind": "switch-lldp", "raw_sha256": hashlib.sha256(payload).hexdigest()}).encode()
+    receipt_path.write_bytes(receipt)
+    finish_collection_task(
+        view, admission, outcome="OBSERVED", fact_count=1, raw_receipt_sha256=hashlib.sha256(receipt).hexdigest(),
+        raw_file_id="b" * 32, receipt_file_id="c" * 32, raw_locator="switch_lldp/session-9001/1.raw",
+        observed_at_ns=21,
+    )
+    return view, admission, raw, receipt_path
+
+
+@pytest.mark.parametrize("target, limit", [("raw", 4 * 1024 * 1024), ("receipt", 4096)])
+def test_collection_raw_read_is_bounded_before_allocation(collection_raw_pair, monkeypatch, target, limit):
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw
+    view, admission, raw, receipt = collection_raw_pair
+    oversized = raw if target == "raw" else receipt
+    with oversized.open("ab") as stream:
+        stream.truncate(32 * 1024 * 1024)
+    real_open = Path.open
+    reads = []
+
+    class RecordingReader:
+        def __init__(self, file):
+            self.file = file
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            self.file.close()
+
+        def read(self, size=-1):
+            reads.append(size)
+            # Fail immediately instead of allocating an unbounded buffer if
+            # the implementation ever regresses to read_bytes().
+            assert size == limit + 1
+            return self.file.read(size)
+
+    def open_recorded(path, *args, **kwargs):
+        file = real_open(path, *args, **kwargs)
+        return RecordingReader(file) if path == oversized and args and args[0] == "rb" else file
+
+    monkeypatch.setattr(Path, "open", open_recorded)
+    with pytest.raises(ValueError, match="exceeds its byte limit"):
+        read_collection_raw(view, admission.task_id)
+    assert reads == [limit + 1]
+
+
+def test_collection_raw_rejects_receipt_redirect_even_if_digest_matches(collection_raw_pair, tmp_path):
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw
+    view, admission, _, receipt = collection_raw_pair
+    outside = tmp_path / "outside.receipt"
+    outside.write_bytes(receipt.read_bytes())
+    receipt.unlink()
+    try:
+        receipt.symlink_to(outside)
+    except OSError:
+        pytest.skip("creating test symlinks is unavailable on this platform")
+    with pytest.raises(ValueError, match="receipt is missing or redirected"):
+        read_collection_raw(view, admission.task_id)
+
+
+def test_collection_history_and_raw_reject_row_with_wrong_site(collection_raw_pair):
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw
+    view, admission, _, _ = collection_raw_pair
+    with closing(sqlite3.connect(view.directory / "history.sqlite3")) as db, db:
+        db.execute("UPDATE collection_history_index SET site_id=2 WHERE task_id=?", (admission.task_id,))
+    with pytest.raises(ValueError, match="differs from the active site"):
+        read_collection_history(view, operation="SWITCH_LLDP", device_id=4, address_id=5)
+    with pytest.raises(ValueError, match="differs from the active site"):
+        read_collection_raw(view, admission.task_id)
