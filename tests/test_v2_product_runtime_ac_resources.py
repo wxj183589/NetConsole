@@ -5,19 +5,16 @@ import json
 from threading import Event
 
 import pytest
-from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from netconsole.application.rail_transit import v2_persistent_ac_resources as raw
 from netconsole.application.rail_transit import v2_persistent_fit_ap_resources as capture
 from netconsole.backend import v2_product_ac_resources_approval as fixed
 from netconsole.backend import v2_product_runtime_admission as admission_module
-from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
-from netconsole.backend.v2_persistent_ac_resources import install_persistent_ac_resource_route
-from netconsole.backend.v2_persistent_fit_ap_resources import install_persistent_fit_ap_resources_route
-from netconsole.backend.v2_product_runtime_ac_resources import ProductRuntimeAcResourceCoordinator
+from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER
+from netconsole.backend.v2_product_runtime_ac_resources import ProductRuntimeAcResourceCoordinator, qualify_runtime_ac_resource
+from netconsole.backend import v2_persistent_catalog as product
 from netconsole.backend.v2_product_runtime_mesh import runtime_finite_private_command
-from netconsole.backend.v2_persistent_collection_admission import open_catalog_collection_scheduler
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
@@ -82,21 +79,45 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
     assert private({"command":"provide-ac-fit-ap-resources-credential","request_id":"b"*32,
         "scope":scope,"port":22,"username":"fixture","password":"synthetic"})["status"]=="accepted"
     assert "synthetic" not in output.getvalue()
-    with open_catalog_collection_scheduler() as scheduler:
-        app=FastAPI();app.add_middleware(DesktopSessionMiddleware,token="b"*32)
+    @contextmanager
+    def live_scope(enrollment, **kwargs):
         view=_ReadOnlySite(site.directory,site.site_id,Event(),domains=("static",))
-        install_persistent_ac_resource_route(app,view,f.launch,scheduler=scheduler,runtime_owner=owner)
-        install_persistent_fit_ap_resources_route(app,view,f.launch,runtime_owner=owner)
+        try:
+            yield view
+        finally:
+            view.closed.set()
+    monkeypatch.setattr(product,"open_pinned_live_static_catalog_scope",live_scope)
+    with f.runtime.hold_site() as (native_site, _, __):
+        qualify_runtime_ac_resource(native_site)
+    scope={"site_id":str(site.site_id),"launch_id":f.launch}
+    query={"site_id":str(site.site_id),"requested_launch_id":f.launch}
+    with product.open_v2_persistent_catalog(f.runtime.enrollment,session_token="b"*32,launch_id=f.launch,
+        live_static_enrollment=f.runtime.live_static_enrollment,runtime_admission=f.runtime,
+        runtime_finite_owners={"AC_FIT_AP_RESOURCES":owner}) as app:
         path="/api/v2/integer/catalog/ac-fit-ap-resources"
         params={"site_id":str(site.site_id),"requested_launch_id":f.launch,"ac_id":str(ac),"address_id":str(backup)}
         headers={DESKTOP_SESSION_HEADER:"b"*32}
         with TestClient(app) as client:
+            status=client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()
+            assert status["owners"]["ac_fit_ap_resources"]["configured"] is True
             assert client.post(path+"/collect",params=params,headers=headers).status_code==403
             result=client.post(path+"/collect",params=params,headers={**headers,"x-netconsole-ac-resource-request":"b"*32})
             assert result.status_code==200,result.text
             assert result.json()["status"]=="observed" and result.json()["count"]==1
             proof=owner.read_collection_evidence(int(result.json()["task_id"]))
             assert json.loads(proof.payload)==_OUTPUTS and proof.task.state=="COMPLETED"
+            task_id=str(result.json()["task_id"])
+            snapshot=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()
+            run=snapshot["other_runs"][0]
+            assert run["owner"]=="ac_fit_ap_resources" and run["identity_origin"]=="HOST_BOUND_SESSION"
+            assert run["tasks"][0]["operation"]=="AC_FIT_AP_RESOURCES" and str(run["tasks"][0]["task_id"])==task_id
+            exact=client.get(f"/api/v2/integer/collection-tasks/{task_id}",params=query,headers=headers)
+            assert exact.status_code==200 and exact.json()["state"]=="COMPLETED"
+            history=client.get("/api/v2/integer/collection-history",params={**query,"operation":"AC_FIT_AP_RESOURCES",
+                "device_id":str(ac),"address_id":str(backup)},headers=headers)
+            assert history.status_code==200 and str(history.json()["items"][0]["task_id"])==task_id
+            response=client.get(f"/api/v2/integer/collection-history/{task_id}/raw",params=query,headers=headers)
+            assert response.status_code==200 and json.loads(response.content)==_OUTPUTS
             assert client.get(path,params=params,headers=headers).json()["items"][0]["ap_name"]=="AP-01"
             assert calls==[*capture.FIT_AP_RESOURCE_COMMANDS,"closed"]
             reject=True
@@ -117,8 +138,20 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
                 db.execute("UPDATE fit_ap_resource_facts SET resources_json='[]' WHERE task_id=?",(result.json()["task_id"],))
             with pytest.raises(ValueError,match="committed Fact differs"):
                 owner.read_collection_evidence(int(result.json()["task_id"]))
-    assert prepare("d"*32)["status"]=="prepared"
-    assert private({"command":"cancel-runtime-collection","operation":"ac-fit-ap-resources","request_id":"d"*32,
-        "site_id":str(site.site_id),"launch_id":f.launch})["status"]=="cancelled"
-    assert owner.task_snapshot()["tasks"][0]["state"]=="CANCELLED"
-    owner.request_shutdown();assert owner.shutdown_drained
+            assert prepare("d"*32)["status"]=="prepared"
+            assert private({"command":"cancel-runtime-collection","operation":"ac-fit-ap-resources","request_id":"d"*32,
+                "site_id":str(site.site_id),"launch_id":f.launch})["status"]=="cancelled"
+            assert owner.task_snapshot()["tasks"][0]["state"]=="CANCELLED"
+            stop=client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers)
+            assert stop.status_code==200 and stop.json()["owners"]["ac_fit_ap_resources"]["drain"]=="DRAINED"
+    assert owner.shutdown_drained
+
+
+@pytest.mark.parametrize("domain,table",[("dynamic","fit_ap_resource_current"),("history","fit_ap_resource_facts")])
+def test_runtime_ac_resource_capability_requires_both_actual_schemas(ordinary,domain,table):
+    site=ordinary.site
+    qualify_runtime_ac_resource(site)
+    with closing(site._open(domain,writable=True)) as db,db:
+        db.execute(f"DROP TABLE {table}")
+    with pytest.raises((ValueError,RuntimeError)):
+        qualify_runtime_ac_resource(site)

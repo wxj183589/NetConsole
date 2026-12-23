@@ -66,6 +66,8 @@ function snapshot() {
       { task_id: '12', session_id: '13', operation: 'HEARTBEAT', state: 'COMPLETED', outcome: 'OBSERVED', fact_count: 1 },
     ] }, { owner: 'mr_mesh_link', identity_origin: 'HOST_BOUND_SESSION', run_id: null, session_id: '15', tasks_binding: 'READ', tasks: [
       { task_id: '14', session_id: '15', operation: 'MR_MESH_LINK', state: 'RAW_ONLY', outcome: 'RAW_ONLY', fact_count: null },
+    ] }, { owner: 'ac_fit_ap_resources', identity_origin: 'HOST_BOUND_SESSION', run_id: null, session_id: '17', tasks_binding: 'READ', tasks: [
+      { task_id: '16', session_id: '17', operation: 'AC_FIT_AP_RESOURCES', state: 'COMPLETED', outcome: 'OBSERVED', fact_count: 1 },
     ] }],
   }
 }

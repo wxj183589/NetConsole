@@ -141,3 +141,17 @@ it('validates ordinary optical host session and rejects cross-operation evidence
   vi.stubGlobal('fetch',vi.fn(async()=>json(wrong)))
   await expect(getIntegerUnattendedTasks(scope)).rejects.toThrow('Host')
 })
+it('validates ordinary AC resource host session and rejects cross-operation evidence', async () => {
+  const snapshot = { ...ready, coverage: 'CURRENT_HOST_BOUND_ONLY',
+    owners: { ...ready.owners, ac_fit_ap_resources: { configured: true, state: 'ATTEMPTED', drain: 'NOT_PROBED' } },
+    quick_ping_task: { status: 'NOT_BOUND', task: null },
+    other_runs: [{ owner:'ac_fit_ap_resources', identity_origin:'HOST_BOUND_SESSION', run_id:null,
+      session_id:'9007199254740999', tasks_binding:'READ',
+      tasks:[{task_id:99,session_id:'9007199254740999',operation:'AC_FIT_AP_RESOURCES',state:'COMPLETED',outcome:'OBSERVED',fact_count:1}] }],
+  }
+  vi.stubGlobal('fetch', vi.fn(async () => json(snapshot)))
+  expect((await getIntegerUnattendedTasks(scope)).other_runs[0]?.tasks[0]?.operation).toBe('AC_FIT_AP_RESOURCES')
+  const wrong = { ...snapshot, other_runs:[{...snapshot.other_runs[0],tasks:[{...snapshot.other_runs[0]!.tasks[0],operation:'AC_MESH_LINK'}]}] }
+  vi.stubGlobal('fetch',vi.fn(async()=>json(wrong)))
+  await expect(getIntegerUnattendedTasks(scope)).rejects.toThrow('Host')
+})

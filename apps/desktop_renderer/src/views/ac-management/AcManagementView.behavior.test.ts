@@ -12,6 +12,7 @@ const mocks = vi.hoisted(() => ({
   openExternalUrl: vi.fn(),
   hostType: 'electron',
   nativeBinding: undefined as undefined | { siteId: string; launchId: string },
+  runtimeCollectionOperations: [] as string[],
   nativeCollectionScopes: [] as Array<{ operation: 'fit-ap' | 'switch-lldp' | 'ac-fit-ap-resources'; deviceId: string; addressId: string }>,
   requestNativeCollection: vi.fn(),
   listInventory: vi.fn(),
@@ -38,12 +39,12 @@ vi.mock('vue-router', () => ({
   useRouter: () => ({ push: mocks.routerPush }),
 }))
 vi.mock('../../platform/runtime', () => ({
-  getRuntimeConfig: () => ({ hostType: mocks.hostType, integerPersistentReadOnly: mocks.nativeBinding, v2NativeCollectionScopes: mocks.nativeCollectionScopes }),
+  getRuntimeConfig: () => ({ hostType: mocks.hostType, integerPersistentReadOnly: mocks.nativeBinding, v2NativeCollectionScopes: mocks.nativeCollectionScopes, v2RuntimeCollectionOperations: mocks.runtimeCollectionOperations }),
   onPlatformRuntimeStatusChanged: () => () => undefined,
   getPlatformAdapter: () => ({ openExternalUrl: mocks.openExternalUrl, writeClipboardText: mocks.nativeClipboard }),
 }))
-vi.mock('../../platform/v2NativeCollection', () => ({
-  canRequestV2NativeCollection: (operation: string, deviceId: string, addressId: string) => mocks.nativeCollectionScopes.some(scope => scope.operation === operation && scope.deviceId === deviceId && scope.addressId === addressId),
+vi.mock('../../platform/v2NativeCollection', async importOriginal => ({
+  ...await importOriginal<typeof import('../../platform/v2NativeCollection')>(),
   requestV2NativeCollection: mocks.requestNativeCollection,
 }))
 vi.mock('../../api/v2IntegerCatalog', async (importOriginal) => ({ ...await importOriginal<typeof import('../../api/v2IntegerCatalog')>(), listIntegerCatalogOrganizations: mocks.listNativeOrgs }))
@@ -436,6 +437,7 @@ describe('AC Management optical detail behavior', () => {
     mocks.hostType = 'electron'
     mocks.nativeBinding = undefined
     mocks.nativeCollectionScopes = []
+    mocks.runtimeCollectionOperations = []
     mocks.requestNativeCollection.mockReset()
     mocks.getNativeAcResourceCurrent.mockReset().mockResolvedValue({
       site_id: '9007199254740993', launch_id: 'a'.repeat(32), ac_id: '9007199254740994', address_id: '1',
@@ -620,8 +622,8 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
   mocks.nativeBinding = scope
   mocks.nativeCollectionScopes = [
     { operation: 'fit-ap', deviceId: ap.device_id, addressId: '2' },
-    { operation: 'ac-fit-ap-resources', deviceId: ac.device_id, addressId: '99' },
   ]
+  mocks.runtimeCollectionOperations = ['ac-fit-ap-resources']
   mocks.requestNativeCollection.mockReset().mockResolvedValue({ status: 'observed' })
   mocks.getNativeAcResourceCurrent.mockReset().mockResolvedValue({
     ...wired, ac_id: ac.device_id, address_id: '99', status: 'absent',
@@ -673,6 +675,10 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     expect(mocks.nativeClipboard).toHaveBeenCalledWith(expect.stringContaining('TEST AC\tTEST AP\t192.0.2.2\t192.0.2.3\tSame station · 车站 / Line A\t已登记\t未知'))
     expect(mocks.nativeClipboard.mock.calls[0][0]).not.toContain(ap.device_id)
     await findButton('AC 详情').trigger('click')
+    const selectedNativeAddress = wrapper.find('select[data-native-select="选择 AC 资源管理地址"]')
+    expect((selectedNativeAddress.element as HTMLSelectElement).value).toBe('1')
+    await selectedNativeAddress.setValue('99')
+    await flushPromises()
     const refreshedResourceCurrent = {
       ...wired,
       ac_id: ac.device_id,
@@ -708,7 +714,7 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     expect(mocks.getNativeAcResourceCurrent).toHaveBeenLastCalledWith(
       expect.objectContaining({ ...scope, acId: ac.device_id, addressId: 1 }), expect.any(AbortSignal),
     )
-    expect(wrapper.findAll('button').some(button => button.text() === '采集 AC/FIT-AP 资源')).toBe(false)
+    expect(wrapper.findAll('button').some(button => button.text() === '采集 AC/FIT-AP 资源')).toBe(true)
     expect(wrapper.find('[data-testid="native-ac-resource-snapshot"]').exists()).toBe(false)
     const continuation = 'c'.repeat(64) + ':1'
     mocks.getNativeAcResourceCurrent.mockResolvedValueOnce({

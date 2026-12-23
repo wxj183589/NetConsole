@@ -253,7 +253,7 @@ def open_v2_persistent_catalog(
         raise ValueError("native runtime admission differs from parent site scope")
     runtime_finite = dict(runtime_finite_owners or {})
     if runtime_finite and (runtime_admission is None or any(
-        operation not in {"MR_MESH_LINK", "AC_MESH_LINK", "FIT_AP_OPTICAL"} or not isinstance(owner, ProductRuntimeFiniteCoordinator)
+        operation not in {"MR_MESH_LINK", "AC_MESH_LINK", "FIT_AP_OPTICAL", "AC_FIT_AP_RESOURCES"} or not isinstance(owner, ProductRuntimeFiniteCoordinator)
         or owner.operation != operation or not owner.matches(enrollment, launch_id)
         or owner.live_static_enrollment != live_static_enrollment
         for operation, owner in runtime_finite.items()
@@ -262,6 +262,7 @@ def open_v2_persistent_catalog(
     runtime_mr = runtime_finite.get("MR_MESH_LINK")
     runtime_ac = runtime_finite.get("AC_MESH_LINK")
     runtime_optical = runtime_finite.get("FIT_AP_OPTICAL")
+    runtime_ac_resources = runtime_finite.get("AC_FIT_AP_RESOURCES")
     if quick_ping_history is not None and (
         type(quick_ping_history) is not TrustedQuickPingHistoryReader
         or not quick_ping_history.matches(enrollment, launch_id)
@@ -686,8 +687,8 @@ def open_v2_persistent_catalog(
             "schema_version": 1, "launch_id": launch_id,
         }
         install_persistent_fit_ap_optical_route(app, site, launch_id, owner=fit_ap_optical_owner, scheduler=collection_scheduler, runtime_owner=runtime_optical)
-        install_persistent_fit_ap_resources_route(app, site, launch_id, owner=ac_resource_owner)
-        install_persistent_ac_resource_route(app, site, launch_id, owner=ac_resource_owner, scheduler=collection_scheduler)
+        install_persistent_fit_ap_resources_route(app, site, launch_id, owner=ac_resource_owner, runtime_owner=runtime_ac_resources)
+        install_persistent_ac_resource_route(app, site, launch_id, owner=ac_resource_owner, scheduler=collection_scheduler, runtime_owner=runtime_ac_resources)
         install_persistent_switch_lldp_route(app, site, launch_id, owner=switch_lldp_owner, scheduler=collection_scheduler)
         install_persistent_switch_ports_route(app, site, launch_id, owner=switch_port_owner, scheduler=collection_scheduler)
         install_persistent_mr_mesh_collect_route(app, site, launch_id, owner=mr_mesh_owner, scheduler=collection_scheduler, runtime_owner=runtime_mr)
@@ -1486,7 +1487,7 @@ def open_v2_persistent_catalog(
             optical_closed = (fit_ap_optical_owner is None or fit_ap_optical_owner.shutdown_drained) and (runtime_optical is None or runtime_optical.shutdown_drained)
             switch_closed = switch_lldp_owner is None or switch_lldp_owner.shutdown_drained
             switch_port_closed = switch_port_owner is None or switch_port_owner.shutdown_drained
-            ac_resource_closed = ac_resource_owner is None or ac_resource_owner.shutdown_drained
+            ac_resource_closed = (ac_resource_owner is None or ac_resource_owner.shutdown_drained) and (runtime_ac_resources is None or runtime_ac_resources.shutdown_drained)
             mr_mesh_closed = mr_mesh_owner is None or (
                 (collection_scheduler is None or collection_scheduler.job_state(
                     catalog_collection_job_id("MR_MESH_LINK", site.site_id, mr_mesh_owner.request.device_id),
@@ -1552,7 +1553,7 @@ def open_v2_persistent_catalog(
             "fit_ap_optical": fit_ap_optical_owner is not None or runtime_optical is not None,
             "switch_lldp": switch_lldp_owner is not None,
             "switch_port_inventory": switch_port_owner is not None,
-            "ac_fit_ap_resources": ac_resource_owner is not None,
+            "ac_fit_ap_resources": ac_resource_owner is not None or runtime_ac_resources is not None,
             "mr_mesh_link": mr_mesh_owner is not None or runtime_mr is not None,
             "ac_mesh_link": ac_mesh_owner is not None or runtime_ac is not None,
         }
@@ -1620,8 +1621,8 @@ def open_v2_persistent_catalog(
                     if configured["switch_lldp"] else "NOT_STARTED",
                 "switch_port_inventory": finite_owner_state(switch_port_owner, "SWITCH_PORT_INVENTORY", switch_port_owner.request.device_id)
                     if configured["switch_port_inventory"] else "NOT_STARTED",
-                "ac_fit_ap_resources": finite_owner_state(ac_resource_owner, "AC_FIT_AP_RESOURCES", ac_resource_owner.request.ac_id)
-                    if configured["ac_fit_ap_resources"] else "NOT_STARTED",
+                "ac_fit_ap_resources": runtime_mesh_state(runtime_ac_resources, ac_resource_owner, "AC_FIT_AP_RESOURCES",
+                    ac_resource_owner.request.ac_id if ac_resource_owner is not None else None),
                 "mr_mesh_link": runtime_mesh_state(runtime_mr, mr_mesh_owner, "MR_MESH_LINK",
                     mr_mesh_owner.request.device_id if mr_mesh_owner is not None else None),
                 "ac_mesh_link": runtime_mesh_state(runtime_ac, ac_mesh_owner, "AC_MESH_LINK",
@@ -1750,6 +1751,16 @@ def open_v2_persistent_catalog(
                     "session_id": runtime_optical_tasks["session_id"],
                     "tasks_binding": runtime_optical_tasks["status"],
                     "tasks": runtime_optical_tasks["tasks"],
+                })
+            runtime_ac_resource_tasks = runtime_ac_resources.task_snapshot() if runtime_ac_resources is not None else None
+            if runtime_ac_resource_tasks is not None:
+                runs.append({
+                    "owner": "ac_fit_ap_resources",
+                    "identity_origin": "HOST_BOUND_SESSION",
+                    "run_id": None,
+                    "session_id": runtime_ac_resource_tasks["session_id"],
+                    "tasks_binding": runtime_ac_resource_tasks["status"],
+                    "tasks": runtime_ac_resource_tasks["tasks"],
                 })
             mr_tasks = runtime_mr.task_snapshot() if runtime_mr is not None else (mr_mesh_owner.task_snapshot() if mr_mesh_owner is not None else None)
             if mr_tasks is not None:
