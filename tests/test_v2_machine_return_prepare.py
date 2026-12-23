@@ -92,7 +92,10 @@ def test_explicit_fixed_operator_grant_no_automatic_creation_or_overwrite(author
     with pytest.raises(PermissionError, match="explicit"):
         prepare.prepare_fixed_machine_return_approval(operator, review=previews.append, confirm=lambda: False)
     assert not ticket.exists() and not writes
-    assert previews[0]["operations"] == ["AC_FIT_AP_RESOURCES", "SWITCH_PORT_INVENTORY"]
+    assert previews[0]["operations"] == [
+        "AC_FIT_AP_RESOURCES", "SWITCH_PORT_INVENTORY", "MR_MESH_LINK", "AC_MESH_LINK",
+    ]
+    assert "UNKNOWN_OPERATION" not in previews[0]["operations"]
     result = prepare.prepare_fixed_machine_return_approval(operator, review=previews.append, confirm=lambda: True)
     assert json.loads(ticket.read_bytes()) == result
     assert result["site_id"] == 503 and result["source_id"] == 1 and result["generation_id"] == 2

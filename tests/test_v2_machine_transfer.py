@@ -356,7 +356,7 @@ def test_machine_return_approval_is_distinct_from_static_grant_and_pins_scope(is
         "site_id": 503, "root_volume_id": enrollment.approved_root_volume_id,
         "root_file_id": enrollment.approved_root_file_id, "source_id": 1, "generation_id": 2,
         "directory": str(dest.canonical_root), "volume_id": dest.volume_id, "file_id": dest.file_id,
-        "operations": ["AC_FIT_AP_RESOURCES", "SWITCH_PORT_INVENTORY"],
+        "operations": ["AC_FIT_AP_RESOURCES", "SWITCH_PORT_INVENTORY", "MR_MESH_LINK", "AC_MESH_LINK"],
     }
     class Native:
         def open_checked(self, path, held, **flags):
