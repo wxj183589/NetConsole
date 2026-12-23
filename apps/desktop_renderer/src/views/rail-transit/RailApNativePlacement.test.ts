@@ -2,12 +2,13 @@
 import { mount,flushPromises } from '@vue/test-utils'
 import { describe,it,expect,vi } from 'vitest'
 import RailApNativePlacement from './RailApNativePlacement.vue'
-const mocks=vi.hoisted(()=>({request:vi.fn(),status:vi.fn(),binding:{siteId:'8',launchId:'a'.repeat(32)}}))
+const mocks=vi.hoisted(()=>({request:vi.fn(),status:vi.fn(),confirm:vi.fn(),binding:{siteId:'8',launchId:'a'.repeat(32)}}))
 vi.mock('../../platform/runtime',()=>({getRuntimeConfig:()=>({integerPersistentReadOnly:mocks.binding}),onPlatformRuntimeStatusChanged:(cb:unknown)=>{mocks.status(cb);return ()=>undefined}}))
 vi.mock('../../api/client',()=>({apiRequest:mocks.request}))
+vi.mock('../../components/feedback/useConfirm',()=>({useConfirm:()=>({confirm:mocks.confirm})}))
 describe('native AP engineering workspace',()=>{
   it('loads actual registered interval and saves an explicit selected association with readback',async()=>{
-    const data={site_id:8,launch_id:mocks.binding.launchId,stations:[{org_id:1,name:'站A'},{org_id:2,name:'站B'}],segments:[{segment_id:3,from_org_id:1,to_org_id:2,direction:'上行'}],aps:[{device_id:4,name:'AP-1'}],placements:[]}
+    const data={site_id:8,launch_id:mocks.binding.launchId,stations:[{org_id:1,name:'站A'},{org_id:2,name:'站B'}],segments:[{segment_id:3,from_org_id:1,to_org_id:2,direction:'上行'}],aps:[{device_id:4,name:'AP-1'},{device_id:5,name:'AP-2'}],placements:[]}
     mocks.request.mockImplementation(async(path:string,options?:{method?:string})=>path.includes('/ready')?{status:'ready',site_id:8,launch_id:mocks.binding.launchId,rail_placement_edit_enabled:true}:options?.method==='PUT'?{...data,placements:[{device_id:4,segment_id:3}]}:data)
     const wrapper=mount(RailApNativePlacement,{global:{stubs:{ElButton:{props:['disabled'],template:'<button :disabled="disabled"><slot/></button>'},ElAlert:{props:['title'],template:'<p>{{title}}</p>'},RailApDesignRecordTable:{props:['rows'],template:'<p v-for="row in rows">{{row.name}} {{row.interval}}</p>'}}}})
     await flushPromises()
@@ -20,7 +21,37 @@ describe('native AP engineering workspace',()=>{
     await flushPromises()
     expect(mocks.request).toHaveBeenCalledWith(expect.stringContaining('/rail-placement?'),expect.objectContaining({method:'PUT',body:'{"device_id":"4","segment_id":"3"}'}))
     expect(wrapper.text()).toContain('已保存并重新读取工程关联')
-    expect(wrapper.text()).toContain('AP-1 站A → 站B')
+    expect(wrapper.text()).toContain('AP-1 · 站A → 站B · 上行')
+    wrapper.unmount()
+  })
+  it('updates a persisted AP interval association with expected identity and can remove only that association',async()=>{
+    const data={site_id:8,launch_id:mocks.binding.launchId,stations:[{org_id:1,name:'站A'},{org_id:2,name:'站B'}],segments:[{segment_id:3,from_org_id:1,to_org_id:2,direction:'UP'},{segment_id:6,from_org_id:2,to_org_id:1,direction:'DOWN'}],aps:[{device_id:4,name:'AP-1'},{device_id:5,name:'AP-2'}],placements:[{device_id:4,segment_id:3}]}
+    let placements=[...data.placements]
+    mocks.confirm.mockResolvedValue(true)
+    mocks.request.mockImplementation(async(path:string,options?:{method?:string;body?:string})=>{
+      if(path.includes('/ready'))return {status:'ready',site_id:8,launch_id:mocks.binding.launchId,rail_placement_edit_enabled:true}
+      if(options?.method==='PATCH'){
+        const body=JSON.parse(options.body!)
+        expect(body).toEqual({device_id:'4',expected_segment_id:'3',replacement_device_id:'5',replacement_segment_id:'6'})
+        placements=[{device_id:5,segment_id:6}]
+      }else if(options?.method==='DELETE')placements=[]
+      return {...data,...(options?.method==='DELETE'?{removed:true}:{}),placements}
+    })
+    const wrapper=mount(RailApNativePlacement,{global:{stubs:{ElButton:{props:['disabled'],template:'<button :disabled="disabled" @click="$emit(\'click\')"><slot/></button>'},ElAlert:{props:['title'],template:'<p>{{title}}</p>'}}}})
+    await flushPromises()
+    expect(wrapper.text()).toContain('AP-1 · 站A → 站B · 上行')
+    await wrapper.findAll('button').find(button=>button.text()==='修改关联')!.trigger('click')
+    await wrapper.findAll('select').at(-2)!.setValue('5')
+    await wrapper.findAll('select').at(-1)!.setValue('6')
+    await wrapper.findAll('button').find(button=>button.text()==='保存关联修改')!.trigger('click')
+    await flushPromises()
+    expect(wrapper.text()).toContain('AP-2 · 站B → 站A · 下行')
+    expect(wrapper.text()).toContain('布点关联已更新并重新读取')
+    await wrapper.findAll('button').find(button=>button.text()==='移除关联')!.trigger('click')
+    await flushPromises()
+    expect(mocks.confirm).toHaveBeenLastCalledWith(expect.objectContaining({title:'移除 AP 布点关联',confirmText:'确认移除'}))
+    expect(wrapper.text()).not.toContain('AP-2 · 站B → 站A · 下行')
+    expect(wrapper.text()).toContain('AP 与区间资源已保留')
     wrapper.unmount()
   })
   it('registers an explicit directed pair without inventing station identities',async()=>{

@@ -81,6 +81,59 @@ def add_rail_placement(site, device_id: int, segment_id: int) -> bool:
         return db.execute("INSERT INTO fit_ap_segments VALUES (?,?) ON CONFLICT DO NOTHING",(device_id,segment_id)).rowcount==1
 
 
+def replace_rail_placement(
+    site,
+    device_id: int,
+    expected_segment_id: int,
+    replacement_device_id: int,
+    replacement_segment_id: int,
+) -> bool:
+    """Atomically move an explicit association after checking its exact preimage."""
+    device_id = require_id(device_id)
+    expected_segment_id = require_id(expected_segment_id)
+    replacement_device_id = require_id(replacement_device_id)
+    replacement_segment_id = require_id(replacement_segment_id)
+    with closing(site._open("static", writable=True)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if db.execute(
+            "SELECT 1 FROM fit_ap_segments WHERE fit_ap_id=? AND segment_id=?",
+            (device_id, expected_segment_id),
+        ).fetchone() is None:
+            raise ValueError("expected AP interval association changed")
+        if site._require_current_device(db, replacement_device_id) != "fit_ap":
+            raise ValueError("placement requires an active FIT-AP")
+        endpoints = db.execute("""SELECT s.from_org_id,s.to_org_id FROM rail_segments s
+            JOIN organizations a ON a.org_id=s.from_org_id AND a.kind='station'
+            JOIN organizations b ON b.org_id=s.to_org_id AND b.kind='station'
+            WHERE s.segment_id=?""", (replacement_segment_id,)).fetchone()
+        if endpoints is None or _active_station_ids(db, endpoints) != set(endpoints):
+            raise ValueError("active registered station segment required")
+        if (replacement_device_id, replacement_segment_id) != (device_id, expected_segment_id):
+            count = db.execute("SELECT count(*) FROM fit_ap_segments").fetchone()[0]
+            if count > _MAX * 4:
+                raise ValueError("rail placement workspace limit exceeded")
+            if db.execute(
+                "SELECT 1 FROM fit_ap_segments WHERE fit_ap_id=? AND segment_id=?",
+                (replacement_device_id, replacement_segment_id),
+            ).fetchone() is not None:
+                raise ValueError("replacement AP interval association already exists")
+            db.execute("DELETE FROM fit_ap_segments WHERE fit_ap_id=? AND segment_id=?", (device_id, expected_segment_id))
+            db.execute("INSERT INTO fit_ap_segments(fit_ap_id,segment_id) VALUES (?,?)", (replacement_device_id, replacement_segment_id))
+        return True
+
+
+def remove_rail_placement(site, device_id: int, segment_id: int) -> bool:
+    """Remove one exact AP/segment association, retaining both referenced resources."""
+    device_id, segment_id = require_id(device_id), require_id(segment_id)
+    with closing(site._open("static", writable=True)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        cursor = db.execute(
+            "DELETE FROM fit_ap_segments WHERE fit_ap_id=? AND segment_id=?",
+            (device_id, segment_id),
+        )
+        return cursor.rowcount == 1
+
+
 def normalize_rail_direction(value: str) -> str:
     return {"上行":"UP","下行":"DOWN"}.get(value,value.upper())
 

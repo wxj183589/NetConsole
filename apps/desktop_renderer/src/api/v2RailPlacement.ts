@@ -37,6 +37,22 @@ export async function addRailPlacement(scope:RailPlacementScope,deviceId:string,
   return value
 }
 
+export async function replaceRailPlacement(scope:RailPlacementScope,deviceId:string,expectedSegmentId:string,replacementDeviceId:string,replacementSegmentId:string) {
+  if(![deviceId,expectedSegmentId,replacementDeviceId,replacementSegmentId].every(validIntegerId)) throw new Error('工程关联身份无效')
+  const value=validate(scope,await apiRequest<RailPlacement>(path(scope),{method:'PATCH',body:JSON.stringify({device_id:deviceId,expected_segment_id:expectedSegmentId,replacement_device_id:replacementDeviceId,replacement_segment_id:replacementSegmentId}),coalesce:false}))
+  if((deviceId!==replacementDeviceId||expectedSegmentId!==replacementSegmentId)&&value.placements.some(p=>p.device_id===deviceId&&p.segment_id===expectedSegmentId)) throw new Error('旧布点关联仍然存在')
+  if(!value.placements.some(p=>p.device_id===replacementDeviceId&&p.segment_id===replacementSegmentId)) throw new Error('布点关联更新未核实')
+  return value
+}
+export async function removeRailPlacement(scope:RailPlacementScope,deviceId:string,segmentId:string) {
+  if(!validIntegerId(deviceId)||!validIntegerId(segmentId)) throw new Error('工程关联身份无效')
+  const endpoint=path(scope)+'&'+new URLSearchParams({device_id:deviceId,segment_id:segmentId})
+  const response=await apiRequest<RailPlacement & {removed:boolean}>(endpoint,{method:'DELETE',coalesce:false})
+  const value=validate(scope,response)
+  if(typeof response.removed!=='boolean'||value.placements.some(p=>p.device_id===deviceId&&p.segment_id===segmentId)) throw new Error('布点关联移除未核实')
+  return value
+}
+
 export async function registerRailSegment(scope:RailPlacementScope,fromOrgId:string,toOrgId:string,direction:string) {
   if(!validIntegerId(fromOrgId)||!validIntegerId(toOrgId)||fromOrgId===toOrgId||!direction||direction.length>32||direction.trim()!==direction) throw new Error('区间站点或方向无效')
   const endpoint=path(scope).replace('/rail-placement?','/rail-placement/segments?')
