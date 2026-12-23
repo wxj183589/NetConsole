@@ -1909,13 +1909,15 @@ def open_v2_persistent_catalog(
                 raise HTTPException(403,"ordinary native engineering assignment unavailable",headers=_NO_STORE)
             if requested_launch_id!=launch_id or sorted(key for key,_ in request.query_params.multi_items())!=["requested_launch_id","site_id"]:
                 raise HTTPException(409,"engineering assignment scope changed",headers=_NO_STORE)
-            if type(payload) is not dict or set(payload)!={"ap_name","ap_org_id","ac_id","ac_name","ac_org_id"} or any(type(payload[k]) is not str for k in ("ap_name","ac_name","ac_id")):
+            if type(payload) is not dict or set(payload)!={"ap_name","ap_org_id","ac_id","ac_name","ac_org_id","ac_primary_address","ac_backup_address"} or any(type(payload[k]) is not str for k in ("ap_name","ac_name","ac_id")):
                 raise HTTPException(422,"explicit registered AP and AC required",headers=_NO_STORE)
             from netconsole.repositories.v2_persistent_fit_ap_assignment import register_fit_ap_controller,readback_fit_ap_controller
             from netconsole.repositories.v2_persistent_device_batch import _id,BatchScopeChanged
             try:
                 ap_id=_id(device_id);ac_id=_id(payload["ac_id"]);ap_org=_id(payload["ap_org_id"],True);ac_org=_id(payload["ac_org_id"],True)
-                mutate(writer,lambda current:register_fit_ap_controller(current,ap_id,payload["ap_name"],ap_org,ac_id,payload["ac_name"],ac_org))
+                if any(value is not None and (type(value) is not str or not 1<=len(value)<=45) for value in (payload["ac_primary_address"],payload["ac_backup_address"])):
+                    raise ValueError("exact selected AC address snapshot required")
+                mutate(writer,lambda current:register_fit_ap_controller(current,ap_id,payload["ap_name"],ap_org,ac_id,payload["ac_name"],ac_org,payload["ac_primary_address"],payload["ac_backup_address"]))
                 with runtime_metadata.hold_site() as (current,_,__):result=readback_fit_ap_controller(current,ap_id,ac_id)
             except BatchScopeChanged as exc:
                 raise HTTPException(409,str(exc),headers=_NO_STORE) from None

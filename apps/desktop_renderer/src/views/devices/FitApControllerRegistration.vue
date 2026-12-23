@@ -68,7 +68,7 @@ async function save(){
     const ready=await getIntegerRuntimeReady()
     if(!active(s)||!inventoryFitApControllerCreateReady(ready,s.site,s.launch))throw Error('工程登记能力失效')
     dispatched=true
-    const result=await addFitApController(s.site,s.launch,s.ap,ap.name,identity(ap.org_id)||null,identity(choice.row.device_id),choice.row.name,identity(choice.row.org_id)||null)
+    const result=await addFitApController(s.site,s.launch,s.ap,ap.name,identity(ap.org_id)||null,identity(choice.row.device_id),choice.row.name,identity(choice.row.org_id)||null,choice.row.primary_address,choice.row.backup_address)
     if(!active(s))return
     if(identity(result.site_id)!==s.site||result.launch_id!==s.launch||identity(result.device_id)!==s.ap||identity(result.ac_id)!==identity(choice.row.device_id)||result.controller_name!==choice.row.name)throw Error('AC关联回执未核实')
     notice.value=`已登记并独立读回 AC ${result.controller_name}`;ElMessage.success(notice.value);open.value=false;emit('created',result.controller_name)
