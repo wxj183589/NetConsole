@@ -60,7 +60,7 @@ let removeRuntimeStatusListener: (() => void) | undefined
 let backendHealthGeneration = 0
 let backendHealthController: AbortController | undefined
 
-const navigationItems = computed(() => visibleNavigation(v2Product ? () => true : isFeatureVisible, undefined, v2Product))
+const navigationItems = computed(() => v2Product ? visibleV2ProductNavigation() : visibleNavigation(isFeatureVisible))
 const activeNavigation = computed(() => findNavigation(String(route.meta.navigationId || 'dashboard')))
 const activeMenu = computed(() => activeNavigation.value?.route_path || '/')
 const activeModule = computed(() => navigationItems.value.find(entry =>
@@ -252,7 +252,7 @@ onBeforeUnmount(() => {
           :aria-label="railVisible ? t('shell.hide_rail', '隐藏全局导航') : t('shell.show_rail', '显示全局导航')"
           :aria-pressed="!railVisible" @click="toggleRail" />
       </div>
-      <WorkspaceTabBar />
+      <WorkspaceTabBar :v2-product="v2Product" />
       <div class="title-bar-drag-space" aria-hidden="true" />
     </header>
     <div class="shell-body">

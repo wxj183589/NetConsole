@@ -55,6 +55,8 @@ describe('V2 product route integration', () => {
 
     for (const [path, name] of [
       ['/devices/archive', 'device-archives'],
+      ['/console', 'device-console'],
+      ['/config-center', 'config-collection'],
       ['/ac-management', 'ac-controllers'],
       ['/ac-management/fit-aps', 'ac-controllers'],
       ['/rail-transit/infrastructure', 'rail-transit-infrastructure'],
@@ -76,6 +78,10 @@ describe('V2 product route integration', () => {
     await router.push('/ac-management/extensions')
     expect(router.currentRoute.value.name).toBe('v2-product-unavailable')
 
+    await router.push('/tasks/backup')
+    expect(router.currentRoute.value.name).toBe('v2-product-unavailable')
+    await router.push('/file-manager')
+    expect(router.currentRoute.value.name).toBe('v2-product-unavailable')
     await router.push('/tasks')
     expect(router.currentRoute.value.name).toBe('tasks')
     expect(mocks.enforceRouteFeature).not.toHaveBeenCalled()

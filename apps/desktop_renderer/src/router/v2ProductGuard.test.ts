@@ -7,12 +7,14 @@ const route = (name: string, title = '设备档案') => ({ name, meta: { title }
 describe('V2 product route guard', () => {
   it('keeps the native integer product route and blocks unsupported mature pages', () => {
     for (const name of [
-      'device-management', 'device-archives', 'ac-controllers', 'rail-transit-infrastructure', 'rail-trackside-ap-business',
+      'device-management', 'device-archives', 'device-console', 'config-collection', 'ac-controllers', 'rail-transit-infrastructure', 'rail-trackside-ap-business',
       'ground-unattended-replay', 'rail-history-v2', 'site-storage', 'tasks', 'system-settings',
     ]) expect(enforceV2ProductRoute(route(name), true)).toBeUndefined()
-    expect(enforceV2ProductRoute(route('device-detail'), true)).toEqual({
-      name: 'v2-product-unavailable', query: { feature: '设备档案' },
-    })
+    for (const name of ['device-detail', 'tasks-backup', 'device-file-manager', 'logs']) {
+      expect(enforceV2ProductRoute(route(name), true)).toEqual({
+        name: 'v2-product-unavailable', query: { feature: '设备档案' },
+      })
+    }
   })
 
   it('does not affect the mature non-V2 renderer', () => {

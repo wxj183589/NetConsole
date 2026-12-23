@@ -4,7 +4,7 @@ import { afterEach,expect,it,vi } from 'vitest'
 import { setActiveSiteContext,clearSiteContext,setSiteContextMode } from '../../stores/siteContext'
 const m=vi.hoisted(()=>({site:'8',launch:'a'.repeat(32),api:vi.fn(),request:vi.fn(),batch:vi.fn(),exportFile:vi.fn()}))
 vi.mock('../../platform/runtime',()=>({
-  getRuntimeConfig:()=>({integerPersistentReadOnly:{siteId:m.site,launchId:m.launch},v2RuntimeCollectionOperations:['config-snapshot'],v2ConfigBatch:true}),
+  getRuntimeConfig:()=>({hostType:'electron',integerPersistentReadOnly:{siteId:m.site,launchId:m.launch},v2RuntimeCollectionOperations:['config-snapshot'],v2ConfigBatch:true}),
   getPlatformAdapter:()=>({requestV2NativeCollection:m.request,startV2ConfigBatch:m.batch,exportV2ConfigSnapshot:m.exportFile}),
 }))
 vi.mock('../../api/client',()=>({apiRequest:m.api}))
@@ -14,7 +14,7 @@ import ConfigCollectionEntry from './ConfigCollectionEntry.vue'
 afterEach(()=>{setSiteContextMode('legacy');clearSiteContext();vi.clearAllMocks()})
 
 it('selects a registered device backup address, runs ordinary native collection and opens persisted snapshot comparison',async()=>{
-  setSiteContextMode('v2-product');setActiveSiteContext({site_id:m.site,display_name:'测试局点',revision:m.launch})
+  setSiteContextMode('legacy');setActiveSiteContext({site_id:m.site,display_name:'测试局点',revision:m.launch})
   const scope={site_id:m.site,launch_id:m.launch,device_id:'9007199254740994',address_id:'12'}
   const device={device_id:scope.device_id,name:'Synthetic switch',kind:'switch',org_id:null,retired:false,primary_address:'192.0.2.1',backup_address:'192.0.2.2'}
   const empty={items:[],next_cursor:null,has_more:false}
@@ -50,6 +50,8 @@ it('selects a registered device backup address, runs ordinary native collection 
   try{
     await flushPromises()
     expect(wrapper.find('[data-testid="legacy-config"]').exists()).toBe(false)
+    setSiteContextMode('v2-product')
+    await flushPromises()
     await wrapper.findAll('button').find(b=>b.text()==='Synthetic switch')!.trigger('click')
     await flushPromises()
     await wrapper.get('[data-testid="config-address"]').setValue('12')

@@ -79,6 +79,7 @@ export const navigationRegistry: NavigationItem[] = [
       feature_id: 'module.devices', parent_id: 'device-tasks', order: index + 1, icon: 'tasks',
       parity_state: 'PARTIAL', desktop_only: false, internal_only: false, implemented: true,
     })),
+    item({ navigation_id: 'files.config-collection', title: '配置采集中心', route_name: 'config-collection', route_path: '/config-center', feature_id: 'module.config_collection', parent_id: 'device-tasks', order: 9, icon: 'tasks', parity_state: 'PARTIAL', desktop_only: false, internal_only: true, implemented: true }),
     item({ navigation_id: 'tasks', title: '其他网络设备任务', route_name: 'tasks', route_path: '/tasks', feature_id: 'module.task_center', parent_id: 'device-tasks', order: 10, icon: 'tasks', parity_state: 'PARTIAL', desktop_only: false, internal_only: false, implemented: true }),
   ] }),
   item({ navigation_id: 'tools', title: '工具集', order: 60, icon: 'tools', parity_state: 'IMPLEMENTED_UNVERIFIED', desktop_only: false, internal_only: false, implemented: true, children: [
@@ -121,6 +122,7 @@ export function visibleNavigation(
       ...(nativeProduct && entry.navigation_id === 'rail.history-v2'
         ? { title: '无线通信历史', internal_only: false, parity_state: 'READ_ONLY' as const }
         : {}),
+      ...(nativeProduct && entry.navigation_id === 'files.config-collection' ? { internal_only: false } : {}),
       children: visibleNavigation(isVisible, entry.children, nativeProduct),
     }))
     .filter((entry) => {
@@ -134,9 +136,9 @@ export function visibleNavigation(
 }
 
 const V2_PRODUCT_NAVIGATION_IDS = new Set([
-  'device-records', 'devices', 'device-archives', 'ac', 'ac.controllers', 'rail', 'rail.infrastructure',
+  'device-records', 'devices', 'device-archives', 'device-console', 'ac', 'ac.controllers', 'rail', 'rail.infrastructure',
   'rail.trackside-ap-business', 'rail.ap-design', 'rail.ground-unattended', 'rail.ground-unattended-replay',
-  'device-tasks', 'tasks', 'maintenance', 'settings', 'network-services', 'tools.connectivity',
+  'rail.history-v2', 'device-tasks', 'files.config-collection', 'tasks', 'maintenance', 'site-storage', 'settings', 'network-services', 'tools.connectivity',
 ])
 
 function keepV2ProductNavigation(item: NavigationItem): NavigationItem | undefined {
@@ -147,7 +149,7 @@ function keepV2ProductNavigation(item: NavigationItem): NavigationItem | undefin
 }
 
 export function visibleV2ProductNavigation(): NavigationItem[] {
-  return visibleNavigation(() => true)
+  return visibleNavigation(() => true, undefined, true)
     .map(keepV2ProductNavigation)
     .filter((entry): entry is NavigationItem => Boolean(entry))
 }

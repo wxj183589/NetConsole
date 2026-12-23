@@ -30,11 +30,6 @@ vi.mock('../features', () => ({
   isFeatureVisible: () => true,
   loadRendererFeatures: mocks.loadRendererFeatures,
 }))
-vi.mock('../navigation/registry', () => ({
-  findNavigation: () => undefined,
-  visibleNavigation: () => [],
-  visibleV2ProductNavigation: () => [],
-}))
 vi.mock('../platform/buildIdentity', () => ({ visibleVersionIdentity: () => '1.6.0-dev.0' }))
 vi.mock('../platform/runtime', () => ({
   getPlatformAdapter: () => ({
@@ -65,6 +60,7 @@ vi.mock('vue-router', async () => {
 })
 
 import AppLayout from './AppLayout.vue'
+import { flattenNavigation, type NavigationItem } from '../navigation/registry'
 
 const statusBar = defineComponent({
   props: { backendOnline: Boolean },
@@ -73,6 +69,13 @@ const statusBar = defineComponent({
   },
 })
 const Empty = defineComponent({ template: '<div />' })
+const NativeNavigation = defineComponent({
+  props: { entries: { type: Array as () => NavigationItem[], required: true } },
+  setup(props) {
+    return () => h('nav', flattenNavigation(props.entries).map(entry =>
+      h('span', { 'data-navigation': entry.navigation_id }, entry.title)))
+  },
+})
 
 const scope = { siteId: '41', launchId: 'a'.repeat(32) }
 function mounted() {
@@ -81,7 +84,7 @@ function mounted() {
       stubs: {
         CurrentSiteIndicator: Empty,
         DesktopRuntimeStatus: Empty,
-        GlobalNavigationRail: Empty,
+        GlobalNavigationRail: NativeNavigation,
         GlobalTaskStatusBar: statusBar,
         ModuleSidebar: Empty,
         WorkspaceTabBar: Empty,
@@ -115,6 +118,11 @@ describe('AppLayout V2 product health integration', () => {
     expect(mocks.getHealth).not.toHaveBeenCalled()
     expect(mocks.loadRendererFeatures).not.toHaveBeenCalled()
     expect(wrapper.get('[data-testid="backend-state"]').text()).toBe('online')
+    expect(wrapper.get('[data-navigation="device-console"]').text()).toBe('控制台')
+    expect(wrapper.get('[data-navigation="files.config-collection"]').text()).toBe('配置采集中心')
+    for (const id of ['tasks.backup', 'files.manager', 'logs', 'rail.online-mr']) {
+      expect(wrapper.find(`[data-navigation="${id}"]`).exists()).toBe(false)
+    }
     wrapper.unmount()
   })
 

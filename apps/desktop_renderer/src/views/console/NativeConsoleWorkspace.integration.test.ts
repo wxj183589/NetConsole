@@ -34,7 +34,7 @@ import ConsoleEntry from './ConsoleEntry.vue'
 afterEach(()=>{setSiteContextMode('legacy');clearSiteContext();vi.clearAllMocks()})
 
 it('uses mature xterm pane for integer selected backup Telnet, receives output, sends explicit input then closes',async()=>{
-  setSiteContextMode('v2-product')
+  setSiteContextMode('legacy')
   setActiveSiteContext({site_id:m.site,display_name:'测试局点',revision:m.launch})
   m.written=[];m.disposed=0
   const binding={site_id:m.site,launch_id:m.launch}
@@ -53,6 +53,8 @@ it('uses mature xterm pane for integer selected backup Telnet, receives output, 
   try {
     await flushPromises()
     expect(wrapper.find('[data-testid="legacy-terminal"]').exists()).toBe(false)
+    setSiteContextMode('v2-product')
+    await flushPromises()
     await wrapper.get('.native-console-device').trigger('click')
     await flushPromises()
     const fields=wrapper.findAll('select')
