@@ -1448,12 +1448,28 @@ class IntegerSite:
                                    org_id: int | None, primary_address: str | None,
                                    backup_address: str | None, expected_role: str | None = None) -> int:
         """Add one missing role; preserve every existing address ID and literal."""
+        expected_roles = None if expected_role is None else frozenset({expected_role})
+        return self.add_managed_device_addresses(
+            device_id, name, kind=kind, org_id=org_id,
+            primary_address=primary_address, backup_address=backup_address,
+            expected_roles=expected_roles,
+        )
+
+    def add_managed_device_addresses(self, device_id: int, name: str, *, kind: str,
+                                     org_id: int | None, primary_address: str | None,
+                                     backup_address: str | None,
+                                     expected_roles: frozenset[str] | None = None) -> int:
+        """Add the exact missing management roles in one native transaction."""
 
         device_id = require_id(device_id)
         name = _name(name)
         primary, backup = _management_address(primary_address), _management_address(backup_address)
         if primary is None:
             raise ValueError("ordinary address enrollment requires a concrete primary address")
+        if expected_roles is not None and (
+            type(expected_roles) is not frozenset or not expected_roles <= {"PRIMARY", "BACKUP"}
+        ):
+            raise ValueError("ordinary address enrollment expected roles are invalid")
         if org_id is not None:
             org_id = require_id(org_id)
         with closing(self._open("static", writable=True)) as connection, connection:
@@ -1470,18 +1486,19 @@ class IntegerSite:
             requested = {role:address for role,address in (("PRIMARY",primary),("BACKUP",backup)) if address is not None}
             current = dict(rows)
             missing = requested.keys() - current.keys()
-            if (len(current)!=len(rows) or len(missing)!=1 or any(requested.get(role)!=address for role,address in rows)
-                    or expected_role is not None and missing!={expected_role}):
-                raise ValueError("ordinary address enrollment requires exactly one missing role and unchanged existing addresses")
-            role=next(iter(missing))
-            address=requested[role]
-            ip=ip_address(address)
-            if ip.is_unspecified or ip.is_multicast or address=="255.255.255.255":
-                raise ValueError("ordinary address enrollment requires a usable new address")
-            connection.execute(
-                "INSERT INTO management_addresses(device_id,role,address) VALUES (?,?,?)",
-                (device_id,role,address),
-            )
+            if (len(current)!=len(rows) or any(requested.get(role)!=address for role,address in rows)
+                    or (expected_roles is None and len(missing)!=1)
+                    or (expected_roles is not None and missing != expected_roles)):
+                raise ValueError("ordinary address enrollment requires exact missing roles and unchanged existing addresses")
+            for role in sorted(missing):
+                address=requested[role]
+                ip=ip_address(address)
+                if ip.is_unspecified or ip.is_multicast or address=="255.255.255.255":
+                    raise ValueError("ordinary address enrollment requires a usable new address")
+                connection.execute(
+                    "INSERT INTO management_addresses(device_id,role,address) VALUES (?,?,?)",
+                    (device_id,role,address),
+                )
             connection.execute("UPDATE devices SET name=?,org_id=? WHERE device_id=?", (name,org_id,device_id))
             return device_id
 
