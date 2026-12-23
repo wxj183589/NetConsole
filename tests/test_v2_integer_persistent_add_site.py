@@ -813,3 +813,17 @@ def test_additive_import_reads_actual_versioned_primary_marker(prepared):
     assert json.loads(result.marker.read_bytes())["primary_ready_marker_sha256"]==current_pin.primary_ready_marker_sha256
     assert marker.read_bytes()==actual
     assert {key:(root/key).read_bytes() for key in before}==before
+
+
+def test_additive_import_rejects_invalid_actual_generation_even_with_matching_digest(prepared):
+    root,pin,_=prepared
+    marker=root/bootstrap.PERSISTENT_MARKER_NAME
+    current=json.loads(marker.read_bytes())
+    current["catalog_generation"]=True
+    actual=json.dumps(current,sort_keys=True,separators=(",",":")).encode()
+    marker.write_bytes(actual)
+    invalid=bootstrap.IntegerPersistentAddSitePin(pin.primary,pin.candidate,hashlib.sha256(actual).hexdigest())
+    before=_tree_bytes(root)
+    with pytest.raises(ValueError):
+        bootstrap.IntegerPersistentAddSiteOperator(root,invalid,_snapshot(2)).construct()
+    assert _tree_bytes(root)==before
