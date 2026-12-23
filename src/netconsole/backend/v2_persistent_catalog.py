@@ -1109,6 +1109,24 @@ def open_v2_persistent_catalog(
                 raise HTTPException(503,"registered rail base data unavailable",headers=_NO_STORE) from None
             return {**binding,**data}
 
+        @app.get("/api/v2/integer/catalog/rail-base-data/export")
+        def export_native_rail_base_data(request:Request,response:Response,site_id:str,requested_launch_id:str,category:str):
+            scope(site_id,response)
+            if requested_launch_id!=launch_id or sorted(key for key,_ in request.query_params.multi_items())!=["category","requested_launch_id","site_id"]:
+                raise HTTPException(409,"rail base-data export scope changed",headers=_NO_STORE)
+            if category not in ("stations","segments","vehicles"):
+                raise HTTPException(400,"invalid rail base-data export category",headers=_NO_STORE)
+            from netconsole.repositories.v2_persistent_rail_base_data import export_rail_base_data
+            try:
+                if runtime_metadata is not None:
+                    with runtime_metadata.hold_site() as (current,_,__):payload=export_rail_base_data(current,category)
+                else:payload=export_rail_base_data(site,category)
+            except (ValueError,OSError,sqlite3.DatabaseError):
+                raise HTTPException(503,"rail base-data export unavailable",headers=_NO_STORE) from None
+            return Response(payload,media_type="text/csv",headers={**_NO_STORE,
+                "Content-Disposition":f'attachment; filename="netconsole-v2-rail-{category}.csv"',
+                "Content-Length":str(len(payload))})
+
         @app.post("/api/v2/integer/catalog/rail-base-data/vehicles")
         def add_rail_vehicle(request:Request,response:Response,site_id:str,requested_launch_id:str,payload:object=Body(...)):
             rail_placement_scope(request,response,site_id,requested_launch_id)

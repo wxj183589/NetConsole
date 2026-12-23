@@ -59,3 +59,29 @@ def edit_registered_vehicle(site,vehicle_id,expected_code,expected_home,fleet_co
         if db.execute("SELECT fleet_code,home_org_id FROM vehicles WHERE vehicle_id=?",(identity,)).fetchone()!=(code,target):
             raise BatchScopeChanged("vehicle update readback mismatch")
         return identity
+
+
+def export_rail_base_data(site,category):
+    """Exact Static-only CSV; no fabricated ordering, mileage or vehicle quality."""
+    import csv
+    from io import StringIO
+    data=read_rail_base_data(site)
+    headers={
+        "stations":("已登记车站（非站序）",),
+        "segments":("登记起点站","登记终点站","登记方向"),
+        "vehicles":("列车/车辆编号","所属车辆段/停车场"),
+    }
+    if category not in headers:raise ValueError("invalid rail base-data export category")
+    keys={
+        "stations":("name",),"segments":("from_station","to_station","direction"),"vehicles":("fleet_code","home_name"),
+    }
+    def cell(value):
+        value="" if value is None else str(value)
+        return "'"+value if value.startswith(("\t","\r","\n")) or value.lstrip().startswith(("=","+","-","@")) else value
+    output=StringIO(newline="")
+    writer=csv.writer(output,quoting=csv.QUOTE_ALL)
+    writer.writerow(headers[category])
+    for row in data[category]:writer.writerow([cell(row[key]) for key in keys[category]])
+    payload=output.getvalue().encode("utf-8-sig")
+    if len(payload)>8*1024*1024:raise ValueError("rail base-data export exceeds 8 MiB")
+    return payload
