@@ -39,7 +39,7 @@ const columns = [
         <el-button v-if="native.recoveryAvailable.value" data-testid="mr-mesh-recover" type="warning" :disabled="native.busy.value" @click="native.recoverCurrent">确认恢复/排空</el-button>
       </div>
     </div>
-    <NativeMeshBatchPanel operation="mr-mesh-link" kind="mr" :devices="native.devices.value" :runtime-mode="native.runtimeMode.value" :disabled="native.busy.value || nativeStartBlocked" />
+    <NativeMeshBatchPanel operation="mr-mesh-link" kind="mr" :devices="native.devices.value" :runtime-mode="native.runtimeMode.value" :disabled="native.busy.value || nativeStartBlocked" @finished="native.refreshAfterBatch" />
     <el-alert v-if="native.catalogError.value" :title="native.catalogError.value" type="error" :closable="false" />
     <el-alert v-if="!native.target.value && !native.loading.value" :title="native.runtimeMode.value ? '请选择 MR 与独立管理地址' : '当前局点没有独立批准的 MR Mesh-Link 目标'" type="info" :closable="false" />
     <el-alert v-if="native.error.value" :title="native.error.value" type="error" :closable="false" />

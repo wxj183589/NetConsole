@@ -190,6 +190,28 @@ it('reads the formal SWITCH_PORT_INVENTORY Current snapshot and exposes its unif
   wrapper.unmount()
 })
 
+it('refreshes Current and mounts auto-loading History after a successful batch target', async () => {
+  mocks.getSwitchLldpPage.mockResolvedValue(absent)
+  mocks.getSwitchPortInventory.mockResolvedValue({
+    site_id: props.siteId, launch_id: props.launchId, device_id: 9, address_id: 12,
+    status: 'observed', observed_at_ns: '9007199254740997', evidence: 'b'.repeat(64), items: [],
+  })
+  const wrapper = mount(Panel, {
+    props: { ...props, refreshToken: 0 },
+    global: { stubs: { V2CollectionHistoryPanel: { props: ['autoLoad'], template: '<div data-testid="history" :data-auto-load="autoLoad" />' } } },
+  })
+  await wrapper.get('select').setValue('12')
+  await flushPromises()
+  const lldpCalls = mocks.getSwitchLldpPage.mock.calls.length
+  const portCalls = mocks.getSwitchPortInventory.mock.calls.length
+  await wrapper.setProps({ refreshToken: 1 })
+  await flushPromises()
+  expect(mocks.getSwitchLldpPage).toHaveBeenCalledTimes(lldpCalls + 1)
+  expect(mocks.getSwitchPortInventory).toHaveBeenCalledTimes(portCalls + 1)
+  expect(wrapper.get('[data-testid="history"]').attributes('data-auto-load')).toBe('true')
+  wrapper.unmount()
+})
+
 it('shows link and LLDP neighbor changes between distinct Current snapshots', async () => {
   mocks.getSwitchLldpPage.mockResolvedValue(absent)
   mocks.getSwitchPortInventory

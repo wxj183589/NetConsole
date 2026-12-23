@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { getIntegerCatalogDevice, validIntegerId, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail } from '../../api/v2IntegerCatalog'
-import { startMeshBatch, type V2MeshBatchItemResult, type V2MeshBatchOperation } from '../../api/v2MeshBatch'
+import { startMeshBatch, type V2MeshBatchItemResult, type V2MeshBatchOperation, type V2MeshBatchResult } from '../../api/v2MeshBatch'
 import { activeSiteContext } from '../../stores/siteContext'
 import { getPlatformAdapter, getRuntimeConfig } from '../../platform/runtime'
 import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
@@ -13,6 +13,7 @@ const props = withDefaults(defineProps<{
   runtimeMode: boolean
   disabled?: boolean
 }>(), { disabled: false })
+const emit = defineEmits<{ (event: 'finished', result: V2MeshBatchResult): void }>()
 const selectedIds = ref<string[]>([])
 const addressByDevice = ref<Record<string, string>>({})
 const details = ref<Record<string, IntegerCatalogDeviceDetail>>({})
@@ -145,6 +146,8 @@ async function collect() {
   try {
     const result = await startMeshBatch({ operation: props.operation, targets })
     items.value = [...result.items]
+    historyTarget.value = result.items.find(item => item.status === 'observed' || item.status === 'raw_only')
+    emit('finished', result)
     feedback.value = result.status === 'completed'
       ? '批量采集完成；每个目标的 Raw / Facts / Tasks / History 由正式 owner 独立保留'
       : result.status === 'cancelled'
@@ -203,7 +206,7 @@ watch(() => props.devices, () => {
         :key="`${operation}-${historyTarget.device_id}-${historyTarget.address_id}`"
         :site-id="historyScope.siteId" :launch-id="historyScope.launchId"
         :operation="operation === 'mr-mesh-link' ? 'MR_MESH_LINK' : 'AC_MESH_LINK'"
-        :device-id="historyTarget.device_id" :address-id="historyTarget.address_id" :address-role="historyTarget.role" />
+        :device-id="historyTarget.device_id" :address-id="historyTarget.address_id" :address-role="historyTarget.role" auto-load />
     </section>
   </section>
 </template>

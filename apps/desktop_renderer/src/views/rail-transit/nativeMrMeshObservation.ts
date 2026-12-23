@@ -6,6 +6,7 @@ import { getIntegerCatalogDevice, listIntegerCatalogDevices, validIntegerId, typ
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getPlatformAdapter, getPlatformRuntimeStatus, getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
+import type { V2MeshBatchResult } from '../../api/v2MeshBatch'
 
 interface Target { deviceId: string; addressId: string; name: string; address: string; role: string }
 export interface MrMeshObservation {
@@ -357,6 +358,15 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
     }
   }
 
+  async function refreshAfterBatch(result: V2MeshBatchResult): Promise<void> {
+    const selected = target.value
+    if (!selected || !result.items.some(item => String(item.device_id) === selected.deviceId
+      && String(item.address_id) === selected.addressId
+      && (item.status === 'observed' || item.status === 'raw_only'))) return
+    await loadHistory()
+    await refreshCurrentTask()
+  }
+
   watch(() => { const value = binding.value; return value ? [value.siteId, value.launchId, runtimeMode.value].join('/') : '' }, () => {
     resetCatalog(); if (runtimeMode.value) void loadDevices()
   }, { immediate: true })
@@ -365,7 +375,7 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
   }, { immediate: true })
   const remove = onPlatformRuntimeStatusChanged(() => { runtimeRevision.value++ })
   onBeforeUnmount(() => { remove(); resetCatalog(); reset() })
-  return { target, observations, error, feedback, busy, loading, canCollect, collect, loadHistory, runtimeMode, devices, addresses,
+  return { target, observations, error, feedback, busy, loading, canCollect, collect, loadHistory, refreshAfterBatch, runtimeMode, devices, addresses,
     deviceId, addressId, search, cursor, catalogLoading, catalogError, loadDevices, selectDevice, historyItems, historyLoading,
     currentTask, taskLoading, taskError, stopCurrentTask, recoveryAvailable, recoverCurrent, rawLoading, rawError, rawEvidence, loadRaw }
 }

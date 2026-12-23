@@ -4,6 +4,7 @@ import { getIntegerCatalogDevice, integerQuickPingIdText, listIntegerCatalogDevi
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getRuntimeConfig, getPlatformRuntimeStatus, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
+import type { V2MeshBatchResult } from '../../api/v2MeshBatch'
 
 interface Target { deviceId: string; addressId: string; name: string; address: string; role: string }
 interface Observation { received_ns: string; device_clock: string | null; local_ap_name: string; peer_name: string; peer_mac: string; local_mac: string; reported_state: string; rssi: number | null; rx_packets: string; tx_packets: string }
@@ -168,9 +169,16 @@ export function useNativeAcMeshObservation(enabled: () => boolean, blocked: () =
     } catch (cause) { if (same(snapshot, revision)) { consumed.value = true; error.value = String(cause) } }
     finally { if (same(snapshot, revision)) busy.value = false }
   }
+  async function refreshAfterBatch(result: V2MeshBatchResult): Promise<void> {
+    const selected = target.value
+    if (!selected || !result.items.some(item => String(item.device_id) === selected.deviceId
+      && String(item.address_id) === selected.addressId
+      && (item.status === 'observed' || item.status === 'raw_only'))) return
+    await loadObservations()
+  }
   watch(() => { const value=binding.value; return value ? [value.siteId,value.launchId,runtimeMode.value].join('/') : '' }, () => { resetCatalog(); if (runtimeMode.value) void loadControllers() }, { immediate: true })
   watch(() => { const value = scope.value; return value ? [value.siteId,value.launchId,value.deviceId,value.addressId].join('/') : '' }, () => { void loadTarget() }, { immediate: true })
   const remove = onPlatformRuntimeStatusChanged(() => { runtimeRevision.value++ })
   onBeforeUnmount(() => { remove(); resetCatalog(); reset() })
-  return { target, observations, evidence, error, feedback, busy, loading, canCollect, collect, loadObservations, runtimeMode, controllers, addresses, controllerId, addressId, search, cursor, catalogLoading, catalogError, loadControllers, selectController }
+  return { target, observations, evidence, error, feedback, busy, loading, canCollect, collect, loadObservations, refreshAfterBatch, runtimeMode, controllers, addresses, controllerId, addressId, search, cursor, catalogLoading, catalogError, loadControllers, selectController }
 }

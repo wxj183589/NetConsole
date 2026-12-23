@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import {
   getV2CollectionHistory, getV2CollectionHistoryRaw, getV2CollectionHistoryRawEvidence, getV2ImportedMrMeshHistory, getV2ImportedResourceHistory,
@@ -9,14 +9,15 @@ import type { IntegerWireId } from '../../api/v2IntegerCatalog'
 import GroundNativeMrHistory from '../../components/ground-unattended/GroundNativeMrHistory.vue'
 import type { MrHistoryTarget } from '../../api/v2NativeMrHistory'
 
-const props = defineProps<{
+const props = withDefaults(defineProps<{
   siteId: IntegerWireId
   launchId: string
   operation: Extract<V2CollectionHistoryOperation, 'FIT_AP_OPTICAL' | 'SWITCH_LLDP' | 'MR_MESH_LINK' | 'AC_MESH_LINK' | 'AC_FIT_AP_RESOURCES' | 'SWITCH_PORT_INVENTORY'>
   deviceId: IntegerWireId
   addressId: IntegerWireId
   addressRole?: string
-}>()
+  autoLoad?: boolean
+}>(), { autoLoad: false })
 
 const items = ref<V2CollectionHistoryItem[]>([])
 const state = ref<'idle' | 'loading' | 'ready' | 'error'>('idle')
@@ -99,6 +100,8 @@ async function load(next=false) {
     error.value = cause instanceof Error ? cause.message : '统一采集历史读取失败'
   }
 }
+
+onMounted(() => { if (props.autoLoad) void load() })
 
 async function loadImported(next=false) {
   const mesh=props.operation==='AC_MESH_LINK'||props.operation==='MR_MESH_LINK'

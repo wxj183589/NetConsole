@@ -40,7 +40,7 @@ const ElOption = defineComponent({ props: { label: String }, template: '<span>{{
 const ElTag = defineComponent({ template: '<span><slot /></span>' })
 const ElAlert = defineComponent({ props: { title: String }, template: '<div role="alert">{{ title }}</div>' })
 const HistoryStub = defineComponent({
-  props: { siteId: [String, Number], launchId: String, operation: String, deviceId: [String, Number], addressId: [String, Number], addressRole: String },
+  props: { siteId: [String, Number], launchId: String, operation: String, deviceId: [String, Number], addressId: [String, Number], addressRole: String, autoLoad: Boolean },
   template: '<div data-testid="history-stub">{{ siteId }} {{ launchId }} {{ operation }} {{ deviceId }} {{ addressId }} {{ addressRole }}</div>',
 })
 
@@ -112,6 +112,8 @@ it('resolves selected AC targets in bounded waves and submits one batch with per
     expect(wrapper.text()).toContain('raw_only')
     expect(wrapper.text()).toContain('Facts 2')
     expect(wrapper.text()).toContain(`Raw ${'a'.repeat(64)}`)
+    expect(wrapper.emitted('finished')?.[0]?.[0]).toMatchObject({ status: 'partial' })
+    expect(wrapper.getComponent(HistoryStub).props('autoLoad')).toBe(true)
     await wrapper.findAll('[data-testid="native-mesh-batch-history"]')[0]!.trigger('click')
     expect(wrapper.get('[data-testid="history-stub"]').text()).toContain('AC_MESH_LINK 1 21 PRIMARY')
   } finally { wrapper.unmount() }

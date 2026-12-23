@@ -14,7 +14,7 @@ vi.mock('../../platform/runtime', () => ({ getRuntimeConfig: () => mocks.config,
 import Panel from './V2SwitchBatchPanel.vue'
 
 const HistoryStub = defineComponent({
-  props: { siteId: [String, Number], launchId: String, operation: String, deviceId: [String, Number], addressId: [String, Number], addressRole: String },
+  props: { siteId: [String, Number], launchId: String, operation: String, deviceId: [String, Number], addressId: [String, Number], addressRole: String, autoLoad: Boolean },
   template: '<div data-testid="history-stub">{{ siteId }} {{ launchId }} {{ operation }} {{ deviceId }} {{ addressId }} {{ addressRole }}</div>',
 })
 
@@ -69,6 +69,8 @@ it('resolves selected switch addresses then submits one batch request', async ()
   expect(wrapper.get('[role="status"]').text()).toContain('已完成 2 台交换机采集')
   expect(wrapper.text()).toContain('Task 101 · Session 201 · Facts 2 · Raw receipt SHA-256 ' + 'a'.repeat(64))
   expect(wrapper.text()).toContain('Task 102 · Session 202 · Facts — · Raw receipt SHA-256 ' + 'b'.repeat(64))
+  expect(wrapper.emitted('finished')?.[0]?.[0]).toMatchObject({ status: 'completed' })
+  expect(wrapper.getComponent(HistoryStub).props('autoLoad')).toBe(true)
   await wrapper.findAll('[data-testid="native-switch-batch-history"]')[0]!.trigger('click')
   expect(wrapper.get('[data-testid="history-stub"]').text()).toContain('9 aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa SWITCH_PORT_INVENTORY 11 21 PRIMARY')
 })
