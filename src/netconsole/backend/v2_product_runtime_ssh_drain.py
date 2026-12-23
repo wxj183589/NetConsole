@@ -166,7 +166,8 @@ class RuntimeFiniteSshDrainCoordinator:
         active=scheduler.owns_job(key,owner)
         cancelable=active or task.state in {"ADMITTED","DISPATCH_CLAIMED","RUNNING","DRAIN_UNCONFIRMED"}
         return {"task_id":encode_id(task.task_id),"session_id":encode_id(task.session_id),"operation":task.operation,
-                "state":task.state,"outcome":task.outcome,"fact_count":task.fact_count,"individual_cancel_available":cancelable}
+                "state":task.state,"outcome":task.outcome,"fact_count":task.fact_count,
+                "raw_receipt_sha256":task.raw_receipt_sha256,"individual_cancel_available":cancelable}
 
     def control_snapshot(self,scheduler):
         # The actual persisted row remains visible while a running owner holds
