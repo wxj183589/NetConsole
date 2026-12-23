@@ -394,11 +394,11 @@ async function presentPersistentCatalog(
       },
     })
   }
-  for (const kind of ['heartbeat','quickPing','syslog','mrMesh'] as const) {
-    const quickPing = kind === 'quickPing', syslog = kind === 'syslog', mrMesh = kind === 'mrMesh'
-    const label = mrMesh ? 'MR Mesh-Link' : syslog ? 'Syslog' : quickPing ? '快速 Ping' : 'Heartbeat'
+  for (const kind of ['heartbeat','quickPing','syslog','mrMesh','acMesh'] as const) {
+    const quickPing = kind === 'quickPing', syslog = kind === 'syslog', mrMesh = kind === 'mrMesh', acMesh = kind === 'acMesh'
+    const label = acMesh ? 'AC Mesh-Link' : mrMesh ? 'MR Mesh-Link' : syslog ? 'Syslog' : quickPing ? '快速 Ping' : 'Heartbeat'
     if (surface !== 'product' || !owned.machineTransferDirectory ||
-        !(mrMesh ? owned.exportMachineMrMeshReturn && owned.importMachineMrMeshReturn : syslog ? owned.exportMachineSyslogReturn && owned.importMachineSyslogReturn : quickPing ? owned.exportMachineQuickPingReturn && owned.importMachineQuickPingReturn :
+        !(acMesh ? owned.exportMachineAcMeshReturn && owned.importMachineAcMeshReturn : mrMesh ? owned.exportMachineMrMeshReturn && owned.importMachineMrMeshReturn : syslog ? owned.exportMachineSyslogReturn && owned.importMachineSyslogReturn : quickPing ? owned.exportMachineQuickPingReturn && owned.importMachineQuickPingReturn :
                       owned.exportMachineHeartbeatReturn && owned.importMachineHeartbeatReturn)) continue
     fileMenu.push({
       label: `导出 V2 ${label} 回传包…`,
@@ -406,11 +406,11 @@ async function presentPersistentCatalog(
         if (fileActionBusy() || !isCurrent()) return
         fileActionPending = (async () => {
           const result = await runMachineReturnExport({
-            owned, isCurrent, heartbeat: !quickPing && !syslog && !mrMesh, quickPing, syslog, mrMesh,
+            owned, isCurrent, heartbeat: !quickPing && !syslog && !mrMesh && !acMesh, quickPing, syslog, mrMesh, acMesh,
             confirm: async () => (await dialog.showMessageBox(window, {
               type: 'question', title: `导出 ${label} 回传包`,
               message: `导出本机已完成的 ${label} 采集记录？`,
-              detail: mrMesh ? '请停止采集并排空。仅包含本机已完成的 MR Mesh-Link 原始命令回显、已验证事实及基础资源增量。' : syslog ? '请停止采集并排空。包含本机已确认完整的 Syslog 原始封段、事实、任务和基础资源增量；包括原来未关联或有歧义的记录。保存到已登记交换目录。' : '请先停止采集并排空。包含本机来源的原始探测记录、事实、任务和基础资源增量；其他来源及其他采集类型不导出。保存到已登记交换目录。',
+              detail: acMesh || mrMesh ? '请停止采集并排空。仅包含本机已完成的 Mesh-Link 原始命令回显、已验证事实及基础资源增量。' : syslog ? '请停止采集并排空。包含本机已确认完整的 Syslog 原始封段、事实、任务和基础资源增量；包括原来未关联或有歧义的记录。保存到已登记交换目录。' : '请先停止采集并排空。包含本机来源的原始探测记录、事实、任务和基础资源增量；其他来源及其他采集类型不导出。保存到已登记交换目录。',
               buttons: ['取消', '确认导出'], defaultId: 0, cancelId: 0,
             })).response === 1,
             choose: defaultPath => dialog.showSaveDialog(window, { title: `导出 ${label} 回传包`, defaultPath,
@@ -430,7 +430,7 @@ async function presentPersistentCatalog(
         if (fileActionBusy() || !isCurrent()) return
         fileActionPending = (async () => {
           const result = await runMachineTransferImport({
-            owned, isCurrent, heartbeat: !quickPing && !syslog && !mrMesh, quickPing, syslog, mrMesh,
+            owned, isCurrent, heartbeat: !quickPing && !syslog && !mrMesh && !acMesh, quickPing, syslog, mrMesh, acMesh,
             choose: options => dialog.showOpenDialog(window, { ...options, properties: ['openFile', 'dontAddToRecent'] }),
             confirm: async filename => (await dialog.showMessageBox(window, {
               type: 'question', title: `导入 ${label} 回传包`, message: `导入 ${filename}？`,

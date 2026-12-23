@@ -163,8 +163,8 @@ def capture_ac_mesh(slot: AcMeshSlot, *, session: AcMeshHostSession, budget: Res
         return AcMeshProjection(slot, sha256(receipt).hexdigest(), received_ns)
 
 
-def _rows(projection, payload, received_ns):
-    slot = projection.slot
+def parse_native_ac_mesh_rows(payload):
+    """Pure positive native V9 observations, with literal (not inferred) clock."""
     text = payload.decode("utf-8", errors="strict")
     if needs_mesh_v5_fallback(text):
         raise ValueError("AC Mesh-Link V9 command did not return usable text; preserve Raw")
@@ -184,7 +184,7 @@ def _rows(projection, payload, received_ns):
                 raise ValueError("AC Mesh-Link reported device clock outside supported bound")
             break
     result = []
-    for ordinal, link in enumerate(parsed.links, 1):
+    for link in parsed.links:
         if (not 1 <= len(link.local_ap_name) <= 256 or len(link.peer_name) > 256
             or not isinstance(link.peer_mac, str) or _MAC.fullmatch(link.peer_mac) is None
             or not isinstance(link.local_mac, str) or _MAC.fullmatch(link.local_mac) is None
@@ -192,11 +192,16 @@ def _rows(projection, payload, received_ns):
             or min(link.rx_packets, link.tx_packets) < 0 or max(link.rx_packets, link.tx_packets) > SQLITE_MAX_ID
             or link.rssi is not None and not -256 <= link.rssi <= 256):
             raise ValueError("AC Mesh-Link positive observation outside supported bounds; preserve Raw")
-        result.append((slot.session_id, slot.sequence, ordinal, slot.target.ac_id, slot.target.address_id,
-                       slot.target.source.source_id, slot.target.source.generation_id, received_ns,
-                       clock, link.local_ap_name, link.peer_name, link.peer_mac, link.local_mac,
-                       link.status, link.rssi, link.rx_packets, link.tx_packets, projection.receipt_sha256))
+        result.append((clock, link.local_ap_name, link.peer_name, link.peer_mac, link.local_mac,
+                       link.status, link.rssi, link.rx_packets, link.tx_packets))
     return tuple(result)
+
+
+def _rows(projection, payload, received_ns):
+    slot = projection.slot
+    return tuple((slot.session_id,slot.sequence,ordinal,slot.target.ac_id,slot.target.address_id,
+        slot.target.source.source_id,slot.target.source.generation_id,received_ns,*record,projection.receipt_sha256)
+        for ordinal,record in enumerate(parse_native_ac_mesh_rows(payload),1))
 
 
 @contextmanager

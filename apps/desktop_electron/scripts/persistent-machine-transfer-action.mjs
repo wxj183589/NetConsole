@@ -18,14 +18,14 @@ export async function runMachineTransferExport({ owned, isCurrent, choose }) {
   return exportMachineTransfer(win32.basename(result.filePath))
 }
 
-export async function runMachineReturnExport({ owned, isCurrent, choose, confirm, lldp = false, optical = false, heartbeat = false, quickPing = false, syslog = false, mrMesh = false }) {
+export async function runMachineReturnExport({ owned, isCurrent, choose, confirm, lldp = false, optical = false, heartbeat = false, quickPing = false, syslog = false, mrMesh = false, acMesh = false }) {
   const { machineTransferDirectory } = owned
-  if ([lldp,optical,heartbeat,quickPing,syslog,mrMesh].filter(Boolean).length > 1) return 'unavailable'
-  const exportMachineReturn = mrMesh ? owned.exportMachineMrMeshReturn : syslog ? owned.exportMachineSyslogReturn : quickPing ? owned.exportMachineQuickPingReturn : heartbeat ? owned.exportMachineHeartbeatReturn : optical ? owned.exportMachineOpticalReturn : lldp ? owned.exportMachineLldpReturn : owned.exportMachineReturn
+  if ([lldp,optical,heartbeat,quickPing,syslog,mrMesh,acMesh].filter(Boolean).length > 1) return 'unavailable'
+  const exportMachineReturn = acMesh ? owned.exportMachineAcMeshReturn : mrMesh ? owned.exportMachineMrMeshReturn : syslog ? owned.exportMachineSyslogReturn : quickPing ? owned.exportMachineQuickPingReturn : heartbeat ? owned.exportMachineHeartbeatReturn : optical ? owned.exportMachineOpticalReturn : lldp ? owned.exportMachineLldpReturn : owned.exportMachineReturn
   if (!machineTransferDirectory || !exportMachineReturn || !isCurrent()) return 'unavailable'
   if (!await confirm()) return 'cancelled'
   if (!isCurrent()) return 'unavailable'
-  const suggested = win32.join(machineTransferDirectory, `NetConsole-V2-${mrMesh ? 'MR-Mesh-' : syslog ? 'Syslog-' : quickPing ? 'Quick-Ping-' : heartbeat ? 'Heartbeat-' : optical ? 'Optical-' : lldp ? 'LLDP-' : ''}Return-${owned.siteId}.zip`)
+  const suggested = win32.join(machineTransferDirectory, `NetConsole-V2-${acMesh ? 'AC-Mesh-' : mrMesh ? 'MR-Mesh-' : syslog ? 'Syslog-' : quickPing ? 'Quick-Ping-' : heartbeat ? 'Heartbeat-' : optical ? 'Optical-' : lldp ? 'LLDP-' : ''}Return-${owned.siteId}.zip`)
   const result = await choose(suggested)
   if (result.canceled || !result.filePath) return 'cancelled'
   if (!isCurrent()) return 'unavailable'
@@ -36,11 +36,11 @@ export async function runMachineReturnExport({ owned, isCurrent, choose, confirm
   return exportMachineReturn(win32.basename(result.filePath))
 }
 
-export async function runMachineTransferImport({ owned, isCurrent, choose, confirm, heartbeat = false, quickPing = false, syslog = false, mrMesh = false }) {
+export async function runMachineTransferImport({ owned, isCurrent, choose, confirm, heartbeat = false, quickPing = false, syslog = false, mrMesh = false, acMesh = false }) {
   const { machineTransferDirectory } = owned
-  if ([heartbeat,quickPing,syslog,mrMesh].filter(Boolean).length > 1) return 'unavailable'
-  const importMachineTransfer = mrMesh ? owned.importMachineMrMeshReturn : syslog ? owned.importMachineSyslogReturn : quickPing ? owned.importMachineQuickPingReturn : heartbeat ? owned.importMachineHeartbeatReturn : owned.importMachineTransfer
-  if (!machineTransferDirectory || !importMachineTransfer || ((heartbeat || quickPing || syslog || mrMesh) && typeof confirm !== 'function') || !isCurrent()) return 'unavailable'
+  if ([heartbeat,quickPing,syslog,mrMesh,acMesh].filter(Boolean).length > 1) return 'unavailable'
+  const importMachineTransfer = acMesh ? owned.importMachineAcMeshReturn : mrMesh ? owned.importMachineMrMeshReturn : syslog ? owned.importMachineSyslogReturn : quickPing ? owned.importMachineQuickPingReturn : heartbeat ? owned.importMachineHeartbeatReturn : owned.importMachineTransfer
+  if (!machineTransferDirectory || !importMachineTransfer || ((heartbeat || quickPing || syslog || mrMesh || acMesh) && typeof confirm !== 'function') || !isCurrent()) return 'unavailable'
   const result = await choose({
     defaultPath: machineTransferDirectory,
     filters: [{ name: 'NetConsole V2 从机回传包', extensions: ['zip'] }],

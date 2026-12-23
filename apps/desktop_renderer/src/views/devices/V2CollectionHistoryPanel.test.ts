@@ -3,7 +3,7 @@
 import { flushPromises, mount } from '@vue/test-utils'
 import { afterEach, expect, it, vi } from 'vitest'
 
-const mocks = vi.hoisted(() => ({ getV2CollectionHistory: vi.fn(), getV2CollectionHistoryRaw: vi.fn() }))
+const mocks = vi.hoisted(() => ({ getV2CollectionHistory: vi.fn(), getV2CollectionHistoryRaw: vi.fn(), getV2CollectionHistoryRawEvidence:vi.fn(), getV2ImportedMrMeshHistory:vi.fn() }))
 vi.mock('../../api/v2CollectionHistory', () => mocks)
 import Panel from './V2CollectionHistoryPanel.vue'
 
@@ -56,5 +56,30 @@ it('accepts AC Mesh-Link as the formal History and Raw replay operation', async 
     siteId: meshProps.siteId, launchId: meshProps.launchId, operation: 'AC_MESH_LINK',
     deviceId: meshProps.deviceId, addressId: meshProps.addressId,
   }, { limit: 20 })
+  wrapper.unmount()
+})
+
+it('reads only reconciled imported AC in the selected time range and clears evidence on device change', async () => {
+  const meshProps={...props,operation:'AC_MESH_LINK' as const}
+  const item={task_id:'12',session_id:'13',site_id:props.siteId,operation:'AC_MESH_LINK',
+    source_id:'2',generation_id:'3',device_id:props.deviceId,address_id:props.addressId,
+    role:'BACKUP',observed_at_ns:String(BigInt(Date.parse('2026-12-22T00:00:30'))*1000000n),outcome:'OBSERVED',fact_count:1,
+    raw_receipt_sha256:'a'.repeat(64),raw_locator:'machine-transfer/abcdef0123456789-9.raw'}
+  mocks.getV2ImportedMrMeshHistory.mockResolvedValueOnce({site_id:props.siteId,launch_id:props.launchId,operation:'AC_MESH_LINK',
+    device_id:props.deviceId,address_id:props.addressId,evidence:'MACHINE_RETURN_RECONCILED',items:[item],next_cursor:null})
+  mocks.getV2CollectionHistoryRawEvidence.mockResolvedValueOnce(new TextEncoder().encode('real AC response'))
+  const wrapper=mount(Panel,{props:meshProps})
+  await wrapper.get('input[aria-label="回传历史开始"]').setValue('2026-12-22T00:00')
+  await wrapper.get('input[aria-label="回传历史结束"]').setValue('2026-12-22T00:01')
+  await wrapper.get('[data-testid="imported-ac-mesh-history"]').trigger('click');await flushPromises()
+  expect(mocks.getV2ImportedMrMeshHistory).toHaveBeenCalledWith({...meshProps},expect.objectContaining({beforeObservedAtNs:String(BigInt(Date.parse('2026-12-22T00:01'))*1000000n)}))
+  expect(wrapper.text()).toContain('已核对回传原始命令回显及事实')
+  await wrapper.findAll('button').find(button=>button.text()==='回放 Raw')!.trigger('click');await flushPromises()
+  expect(mocks.getV2CollectionHistoryRawEvidence).toHaveBeenCalledWith({siteId:props.siteId,launchId:props.launchId},'12',item.raw_receipt_sha256,undefined,
+    {deviceId:props.deviceId,addressId:props.addressId,operation:'AC_MESH_LINK'})
+  expect(wrapper.get('[data-testid="collection-history-raw"]').text()).toContain('real AC response')
+  await wrapper.setProps({deviceId:'123'})
+  expect(wrapper.find('[data-testid="collection-history-raw"]').exists()).toBe(false)
+  expect(wrapper.text()).not.toContain('real AC response')
   wrapper.unmount()
 })

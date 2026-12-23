@@ -15,6 +15,7 @@ export function runMachineTransferImport(options: {
   quickPing?: boolean
   syslog?: boolean
   mrMesh?: boolean
+  acMesh?: boolean
 }): Promise<MachineTransferImportResult | 'unavailable' | 'cancelled' | 'outside'>
 
 export function runMachineReturnExport(options: {
@@ -28,4 +29,5 @@ export function runMachineReturnExport(options: {
   quickPing?: boolean
   syslog?: boolean
   mrMesh?: boolean
+  acMesh?: boolean
 }): Promise<MachineTransferExportResult | 'cancelled' | 'unavailable' | 'outside'>

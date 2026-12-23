@@ -353,13 +353,15 @@ def install_persistent_history_index_route(
                            "device_id":None,"address_id":None,"mapping_state":row[20],"origin":origin} for row,origin in zip(rows,origins,strict=True)],
                 "has_more":more,"next_cursor":cursor_for(rows[-1]) if more else None}
 
+    @app.get(f"{_PATH}/ac-mesh-return")
     @app.get(f"{_PATH}/mr-mesh-return")
     def mr_mesh_return_page(request: Request, response: Response, site_id: str, requested_launch_id: str,
                             device_id: str, address_id: str, after_observed_at_ns: str, before_observed_at_ns: str,
                             after_task_id: str | None = None):
         from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history
-        from netconsole.application.rail_transit.v2_machine_transfer import verify_imported_mr_mesh_evidence
+        from netconsole.application.rail_transit.v2_machine_transfer import _verify_imported_mesh_evidence
         from netconsole.backend.v2_persistent_catalog import _wire_collection_history_item
+        operation="AC_MESH_LINK" if request.url.path==f"{_PATH}/ac-mesh-return" else "MR_MESH_LINK"
         _mr_return_scope(request, site_id, requested_launch_id, {
             "site_id","requested_launch_id","device_id","address_id","after_observed_at_ns","after_task_id","before_observed_at_ns",
         })
@@ -368,30 +370,30 @@ def install_persistent_history_index_route(
             after=_id(after_observed_at_ns,zero=True)
             before=_id(before_observed_at_ns)
             if not 0<=after<before or before-after>86_400*10**9:
-                raise ValueError("bounded 24-hour MR History window required")
+                raise ValueError("bounded 24-hour Mesh History window required")
             cursor=None if after_task_id is None else _id(after_task_id)
         except (TypeError,ValueError):
-            raise HTTPException(400,"invalid returned MR Mesh-Link cursor",headers=_NO_STORE) from None
+            raise HTTPException(400,"invalid returned Mesh-Link cursor",headers=_NO_STORE) from None
         try:
             # Stopped, bounded read; exact native files stay pinned throughout
             # each proof verification. Never enumerate a peer's other sites.
             with runtime_admission.hold_site(exclusive=True) as (site,root,held):
-                page=read_collection_history(site, operation="MR_MESH_LINK",device_id=target,address_id=address,
+                page=read_collection_history(site, operation=operation,device_id=target,address_id=address,
                     after_observed_at_ns=after,after_task_id=cursor,before_observed_at_ns=before,limit=16)
                 items=[]
                 for item in page:
                     if item.raw_locator and item.raw_locator.startswith("machine-transfer/"):
-                        verify_imported_mr_mesh_evidence(site,root,held,item)
+                        _verify_imported_mesh_evidence(site,root,held,item,operation=operation)
                         wire=_wire_collection_history_item(item)
                         for field in ("task_id","session_id","site_id","source_id","generation_id","device_id","address_id"):
                             wire[field]=str(wire[field]) if wire[field] is not None else None
                         items.append(wire)
         except (OSError,RuntimeError,TypeError,ValueError,DatabaseError,KeyError):
-            raise HTTPException(503,"returned MR Mesh-Link evidence unavailable",headers=_NO_STORE) from None
+            raise HTTPException(503,"returned Mesh-Link evidence unavailable",headers=_NO_STORE) from None
         if not lease_active():
             raise HTTPException(503,"persistent V2 lease ended",headers=_NO_STORE)
         response.headers.update(_NO_STORE)
-        return {"site_id":site_id,"launch_id":launch_id,"operation":"MR_MESH_LINK","device_id":device_id,"address_id":address_id,
+        return {"site_id":site_id,"launch_id":launch_id,"operation":operation,"device_id":device_id,"address_id":address_id,
                 "evidence":"MACHINE_RETURN_RECONCILED","items":items,"next_cursor":None if len(page)<16 else {
                     "observed_at_ns":str(page[-1].observed_at_ns),"task_id":str(page[-1].task_id)}}
 
@@ -402,30 +404,32 @@ def install_persistent_history_index_route(
             raise HTTPException(409,"persistent V2 History scope changed",headers=_NO_STORE)
         keys=[key for key,_ in request.query_params.multi_items()]
         if len(keys)!=len(set(keys)) or set(keys)-fields:
-            raise HTTPException(400,"invalid returned MR Mesh-Link scope",headers=_NO_STORE)
+            raise HTTPException(400,"invalid returned Mesh-Link scope",headers=_NO_STORE)
         if runtime_admission is None:
             raise HTTPException(403,"enrolled History runtime required",headers=_NO_STORE)
         if not lease_active():
             raise HTTPException(503,"persistent V2 lease ended",headers=_NO_STORE)
 
+    @app.get(f"{_PATH}/ac-mesh-return/{{task_id}}/raw")
     @app.get(f"{_PATH}/mr-mesh-return/{{task_id}}/raw")
     def mr_mesh_return_raw(request: Request, task_id: str, site_id: str, requested_launch_id: str, device_id: str, address_id: str):
         from hashlib import sha256
         from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history_task
-        from netconsole.application.rail_transit.v2_machine_transfer import verify_imported_mr_mesh_evidence
+        from netconsole.application.rail_transit.v2_machine_transfer import _verify_imported_mesh_evidence
+        operation="AC_MESH_LINK" if request.url.path.startswith(f"{_PATH}/ac-mesh-return/") else "MR_MESH_LINK"
         _mr_return_scope(request,site_id,requested_launch_id,{"site_id","requested_launch_id","device_id","address_id"})
         try:
             task,target,address=_id(task_id),_id(device_id),_id(address_id)
         except (TypeError,ValueError):
-            raise HTTPException(400,"invalid returned MR Mesh-Link task",headers=_NO_STORE) from None
+            raise HTTPException(400,"invalid returned Mesh-Link task",headers=_NO_STORE) from None
         try:
             with runtime_admission.hold_site(exclusive=True) as (site,root,held):
                 item=read_collection_history_task(site,task)
-                if item is None or (item.operation,item.device_id,item.address_id)!=("MR_MESH_LINK",target,address):
-                    raise PermissionError("returned MR Mesh-Link target differs")
-                payload,_=verify_imported_mr_mesh_evidence(site,root,held,item)
+                if item is None or (item.operation,item.device_id,item.address_id)!=(operation,target,address):
+                    raise PermissionError("returned Mesh-Link target differs")
+                payload,_=_verify_imported_mesh_evidence(site,root,held,item,operation=operation)
         except (OSError,RuntimeError,TypeError,ValueError,DatabaseError,KeyError):
-            raise HTTPException(503,"returned MR Mesh-Link evidence unavailable",headers=_NO_STORE) from None
+            raise HTTPException(503,"returned Mesh-Link evidence unavailable",headers=_NO_STORE) from None
         if not lease_active():
             raise HTTPException(503,"persistent V2 lease ended",headers=_NO_STORE)
         return Response(payload,media_type="application/octet-stream",headers={**_NO_STORE,
