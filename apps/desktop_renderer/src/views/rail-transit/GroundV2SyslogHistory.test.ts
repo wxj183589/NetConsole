@@ -286,6 +286,54 @@ describe('existing Ground archive replay route: optional V2 Syslog proof', () =>
     wrapper.unmount()
   })
 
+  it.each(['syslog', 'ping', 'heartbeat'] as const)('retries a failed %s projection only after explicit user action', async (kind) => {
+    const enabled = {
+      ...capabilities(),
+      v2_syslog_history_available: kind === 'syslog',
+      v2_quick_ping_history_available: kind === 'ping',
+      v2_heartbeat_history_available: kind === 'heartbeat',
+    }
+    const ping = {
+      ...evidence.items[0], record_id: 'retry-ping', data_type: 'quick_ping', event_type: 'QUICK_PING_SAMPLE',
+      mr_id: 'MR-X', mr_role: 'PRIMARY', status: 'REPLY', details: {
+        source_mode: 'v2_pinned_quick_ping', capture_format: 'process_output_bytes', target: '192.0.2.4',
+        site_alias: 'site-a', device_state: 'UNKNOWN', device_time: null, address_role: 'PRIMARY', ok: true, rtt_ms: 1,
+      },
+    }
+    const heartbeat = {
+      ...evidence.items[0], record_id: 'retry-heartbeat', data_type: 'heartbeat', event_type: 'HEARTBEAT_RAW_ONLY', status: 'RAW_ONLY',
+      mr_id: '', mr_role: '', details: {
+        source_mode: 'v2_pinned_heartbeat', capture_format: 'process_output_bytes', site_alias: 'site-a',
+        device_state: 'UNKNOWN', device_time: null, computed_status: false, gap_state: 'UNASSESSED',
+        site_uuid: 'isolated-uuid', source_id: 'heartbeat-source', session_id: 'heartbeat-session',
+        generation_id: 'heartbeat-generation', sequence: 1,
+      },
+    }
+    const available = kind === 'syslog' ? evidence : kind === 'ping'
+      ? { ...evidence, items: [ping], sources: { quick_ping: 'AVAILABLE' } }
+      : { ...evidence, items: [heartbeat], sources: { heartbeat: 'AVAILABLE' } }
+    const expectedTestId = kind === 'syslog' ? 'select-v2-syslog' : kind === 'ping' ? 'select-v2-ping' : 'select-v2-heartbeat'
+    const expectedSample = kind === 'syslog' ? 'pinned-v2-syslog-event' : kind === 'ping' ? 'pinned-v2-ping-sample' : 'pinned-v2-heartbeat'
+    mocks.request.mockResolvedValueOnce(enabled).mockRejectedValueOnce(new Error('temporarily unavailable'))
+      .mockResolvedValueOnce(available)
+    const { wrapper } = setup()
+    await flushPromises()
+    await wrapper.get(`[data-test="${expectedTestId}"]`).trigger('click')
+    await flushPromises()
+    expect(historyRequests()).toHaveLength(1)
+    expect(wrapper.get('[role="alert"]').text()).toContain('未改用旧历史')
+    expect(wrapper.find(`[data-test="${expectedSample}"]`).exists()).toBe(false)
+
+    await wrapper.get('[data-test="retry-v2-history"]').trigger('click')
+    await flushPromises()
+    expect(historyRequests()).toHaveLength(2)
+    expect(historyRequests()[1]?.[0]).toBe(historyRequests()[0]?.[0])
+    expect(historyRequests()[1]?.[1]?.signal).not.toBe(historyRequests()[0]?.[1]?.signal)
+    expect(wrapper.find('[role="alert"]').exists()).toBe(false)
+    expect(wrapper.find(`[data-test="${expectedSample}"]`).exists()).toBe(true)
+    wrapper.unmount()
+  })
+
   it('aborts, clears and ignores late history on site switch before the profile has reloaded', async () => {
     let resolve!: (reply: typeof evidence) => void
     const delayed = new Promise<typeof evidence>(done => { resolve = done })

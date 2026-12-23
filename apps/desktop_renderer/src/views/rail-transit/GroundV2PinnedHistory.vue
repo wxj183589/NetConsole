@@ -2,6 +2,7 @@
 import { onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { getGroundExecutionModes, getGroundPinnedHeartbeatHistory, getGroundPinnedQuickPingHistory, getGroundPinnedSyslogHistory } from '../../api/groundUnattended'
 import type { GroundHistoryRecord } from '../../types/groundUnattended'
+import { t } from '../../i18n/runtime'
 import { LEGACY_SITE_CONTEXT_CHANGED_EVENT, SITE_CONTEXT_CHANGED_EVENT } from '../../workspace/site-switch'
 
 const props = defineProps<{ siteId: string; allowSyslog: boolean; allowPing: boolean; allowHeartbeat?: boolean }>()
@@ -80,7 +81,7 @@ function validHeartbeat(item: GroundHistoryRecord, site: string) {
 }
 async function select(kind: HistorySource) {
   const site = props.siteId
-  if (!site || !sources.value.includes(kind) || (selected.value && source.value === kind)) return
+  if (!site || !sources.value.includes(kind) || (selected.value && source.value === kind && !error.value)) return
   closeSelection()
   source.value = kind
   const controller = new AbortController()
@@ -156,7 +157,10 @@ onBeforeUnmount(() => {
     <p v-else-if="source === 'heartbeat'">仅展示已核验的单次探测和原始输出，不推断设备在线、丢包或设备时间。</p>
     <p v-else>请选择一个独立来源；证据不会合并。</p>
     <p v-if="pending" role="status">正在核验已登记的证据</p>
-    <p v-else-if="error" role="alert">{{ error }}</p>
+    <div v-else-if="error" class="isolated-history-error">
+      <p role="alert">{{ error }}</p>
+      <button v-if="source" type="button" data-test="retry-v2-history" @click="select(source)">{{ t('common.retry', '重试') }}</button>
+    </div>
     <div v-else-if="events.length">
       <dl v-for="event in events" :key="event.record_id" :data-test="source === 'ping' ? 'pinned-v2-ping-sample' : source === 'heartbeat' ? 'pinned-v2-heartbeat' : 'pinned-v2-syslog-event'">
         <dt>{{ source !== 'syslog' ? '主机读取时间' : '接收时间' }}</dt><dd>{{ event.ts }}</dd>
@@ -192,4 +196,6 @@ onBeforeUnmount(() => {
 .isolated-history dl { display: grid; column-gap: 1rem; grid-template-columns: max-content minmax(0, 1fr); row-gap: .25rem; }
 .isolated-history dd { margin: 0; overflow-wrap: anywhere; }
 .isolated-history-message { white-space: pre-wrap; }
+.isolated-history-error { align-items: center; display: flex; flex-wrap: wrap; gap: .5rem 1rem; }
+.isolated-history-error p { margin: 0; }
 </style>
