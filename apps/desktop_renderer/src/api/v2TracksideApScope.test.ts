@@ -63,6 +63,13 @@ it('requires exact LLDP switch/address scope and independent non-older timestamp
   }
   const current: TracksideApBusinessPage = { ...page, facts_status: 'available', verified_zero_switch_observations: 0, items: [row] }
   expect(() => assertTracksideApPage(scope, current)).not.toThrow()
+  const confirmed={...row,switch_vendor:'Verified vendor',switch_vendor_source:'USER_CONFIRMED' as const,switch_vendor_updated_at_ns:'500'}
+  expect(()=>assertTracksideApPage(scope,{...current,items:[confirmed]})).not.toThrow()
+  expect(tracksideApPageTsv([confirmed]).split('\r\n')[1].split('\t')[2]).toBe('Verified vendor')
+  expect(()=>assertTracksideApPage(scope,{...current,items:[{...confirmed,switch_vendor_source:null}]})).toThrow()
+  expect(()=>assertTracksideApPage(scope,{...current,items:[{...confirmed,switch_vendor_updated_at_ns:'0'}]})).toThrow()
+  expect(()=>assertTracksideApPage(scope,{...current,items:[{...confirmed,switch_device_id:null}]})).toThrow()
+
   for (const bad of [
     { ...row, switch_port_observed_at_ns: null }, { ...row, switch_port_observed_at_ns: '100' },
     { ...row, switch_address_id: null }, { ...row, link_status: 'arbitrary' },

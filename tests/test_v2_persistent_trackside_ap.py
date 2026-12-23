@@ -428,3 +428,26 @@ def test_whole_station_selection_previews_all_exact_targets_no_collection(invent
                                 ({"organization_id":"01"},400),({"source_id":"1"},400)):
             assert client.get(path, params=query | invalid, headers=headers).status_code == status
     assert before == {p.name:p.read_bytes() for p in site.directory.glob("*.sqlite3")}
+
+
+def test_confirmed_switch_vendor_only_on_exact_current_association(inventory):
+    from netconsole.repositories.v2_persistent_device_metadata import write_device_metadata
+    site,scope,ap,missing,_,_,source,_,lldp,_=inventory
+    original=read_trackside_ap_business(scope)["items"][0]
+    switch=original["switch_device_id"]
+    metadata=write_device_metadata(site,switch,vendor="User verified vendor",model=None,serial=None,expected_updated_at_ns=None)
+    before={p.name:p.read_bytes() for p in site.directory.glob("*.sqlite3")}
+    app=FastAPI();app.add_middleware(DesktopSessionMiddleware,token=_TOKEN)
+    install_persistent_trackside_ap_route(app,scope,_LAUNCH)
+    with TestClient(app) as client:
+        page=client.get(_PATH,params={"site_id":str(site.site_id),"requested_launch_id":_LAUNCH},headers={DESKTOP_SESSION_HEADER:_TOKEN}).json()
+        row,absent=page["items"]
+        assert row["switch_vendor"]=="User verified vendor" and row["switch_vendor_source"]=="USER_CONFIRMED"
+        assert row["switch_vendor_updated_at_ns"]==str(metadata.updated_at_ns)
+        assert row["updated_at"]==original["updated_at"]
+        assert absent["switch_vendor"] is absent["switch_vendor_source"] is None
+    assert before=={p.name:p.read_bytes() for p in site.directory.glob("*.sqlite3")}
+    # The same metadata must never attach to a missing/stale LLDP relation.
+    site.enroll_source_generation(source)
+    row=read_trackside_ap_business(scope)["items"][0]
+    assert row["association_state"]=="not_observed" and row["switch_vendor"] is None

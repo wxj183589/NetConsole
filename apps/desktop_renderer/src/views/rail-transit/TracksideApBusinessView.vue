@@ -2702,7 +2702,7 @@ onBeforeUnmount(() => {
       </div>
     </header>
     <section class="scope-summary">
-      <span>包含已登记 FIT-AP 及已验证事实，不要求区间规划。交换机端口链路及收光为独立观测，不代表 AP 在线率。</span>
+      <span>包含已登记 FIT-AP 及已验证事实，不要求区间规划。交换机端口链路及收光为独立观测，不代表 AP 在线率。交换机厂商仅来自已确认设备档案，并非本次采集推断。</span>
       <span v-if="nativeRuntimeOptical">正常运行时可核对所选或整站 AP，统一使用各地址已保存的本机凭据；每个目标独立保存原始数据与事实。本次最多1000台。全新局点若尚未初始化本机采集身份，可在 Quick Ping 完成一次初始化；无需为每次采集准备外部文件。Excel 导出使用「文件」菜单。</span>
       <span v-else>在 AP 详情页对已批准目标执行单任务采集，Excel 导出使用「文件」菜单。返回后读取实际发布的数据；全站批量更新、工程编辑、在线统计和 WPS 同步仍不可用。</span>
     </section>

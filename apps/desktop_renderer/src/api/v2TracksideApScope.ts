@@ -50,6 +50,8 @@ export interface TracksideApBusinessRow {
   site: string | null
   device_name: string | null
   switch_vendor: string | null
+  switch_vendor_source?: 'USER_CONFIRMED' | null
+  switch_vendor_updated_at_ns?: string | null
   interface_name: string | null
   link_status: string | null
   ap_mac: string | null
@@ -210,7 +212,13 @@ export function assertTracksideApPage(
       || ![row.site, row.device_name, row.switch_vendor, row.interface_name, row.link_status, row.ap_mac,
         row.switch_optical_status, row.ap_optical_status].every(nullableText)
       || ![row.switch_rx_power, row.ap_rx_power].every(nullablePower)
-      || row.switch_vendor !== null
+      || (row.switch_vendor !== null ? (
+        row.association_state !== 'reported_ip_match' || row.switch_device_id == null
+        || row.switch_vendor_source !== 'USER_CONFIRMED' || !row.switch_vendor_updated_at_ns
+        || !timestamp(row.switch_vendor_updated_at_ns) || BigInt(row.switch_vendor_updated_at_ns) <= 0n
+        || !row.switch_vendor || row.switch_vendor.length > 255 || row.switch_vendor.trim() !== row.switch_vendor
+        || /[\x00-\x1f\x7f]/.test(row.switch_vendor)
+      ) : row.switch_vendor_source != null || row.switch_vendor_updated_at_ns != null)
       || (row.link_status !== null && !['UP', 'DOWN', 'ADM', 'STBY'].includes(row.link_status))
       || !timestamp(portTime)
       || (observedPort ? (

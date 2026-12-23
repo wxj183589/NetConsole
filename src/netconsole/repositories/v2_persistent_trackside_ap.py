@@ -82,6 +82,36 @@ def _approved_addresses(static, ids):
     return result
 
 
+def _confirmed_switch_vendors(static, candidates, ambiguous):
+    """Read one Static batch for the exact observed switches only.
+
+    Metadata is independent of Dynamic evidence. Invalid optional metadata is
+    not allowed to erase otherwise valid LLDP/optical observations.
+    """
+    from netconsole.repositories.v2_persistent_device_metadata import _table, _text
+    ids = sorted({next(iter(matches))[0] for ap,matches in candidates.items()
+                  if ap not in ambiguous and len(matches)==1})
+    if not ids:
+        return {}
+    try:
+        if not _table(static):
+            return {}
+        result = {}
+        for switch, vendor, source, updated in static.execute(
+            f"SELECT device_id,vendor,source,updated_at_ns FROM device_metadata WHERE device_id IN ({_placeholders(ids)})",
+            ids,
+        ):
+            try:
+                vendor = _text(vendor)
+                if vendor is not None and source == "USER_CONFIRMED":
+                    result[switch] = vendor, str(require_id(updated))
+            except ValueError:
+                continue
+        return result
+    except (OSError, ValueError, sqlite3.DatabaseError):
+        return {}
+
+
 def _switch_port_evidence(dynamic, site_id, candidates, ambiguous, is_current_switch):
     """Read only the exact LLDP-selected switch addresses, never a site-wide port scan.
 
@@ -345,10 +375,11 @@ def _inventory_rows(static,*,after_id,limit,ap_name,station,station_id,organizat
     return rows
 
 
-def _project_page(rows,limit,evidence=None):
+def _project_page(rows,limit,evidence=None,*,static=None):
     page=rows[:limit]
     facts_available=evidence is not None
     devices,candidates,ambiguous,optical,zero_count,switch_ports=evidence or ({},{},set(),{},None,{})
+    vendors=_confirmed_switch_vendors(static,candidates,ambiguous) if evidence is not None and static is not None else {}
     items = []
     for ap, name, org, ac, planned, organization, organization_name, organization_kind in page:
         ll = candidates.get(ap, {})
@@ -365,6 +396,7 @@ def _project_page(rows,limit,evidence=None):
             (switch_id, interface, reported_mac), (lldp_time, _peer, switch_address_id) = next(iter(ll.items()))
             switch_name = devices[switch_id][0]
             mac = reported_mac if reported_mac is not None and _MAC.fullmatch(reported_mac) else None
+        vendor, vendor_updated = vendors.get(switch_id, (None, None))
         if optical_state in {"observed", "rx_unavailable"}:
             optical_time, rx = optics[0]
         port_time, link, switch_rx = switch_ports.get(ap, (None, None, None)) if facts_available else (None, None, None)
@@ -384,7 +416,9 @@ def _project_page(rows,limit,evidence=None):
             "lldp_observed_at_ns": None if lldp_time is None else str(lldp_time),
             "ap_optical_observed_at_ns": None if optical_time is None else str(optical_time),
             "switch_port_observed_at_ns": None if port_time is None else str(port_time),
-            "site": org, "device_name": switch_name, "switch_vendor": None, "interface_name": interface,
+            "site": org, "device_name": switch_name, "switch_vendor": vendor,
+            "switch_vendor_source": "USER_CONFIRMED" if vendor is not None else None,
+            "switch_vendor_updated_at_ns": vendor_updated, "interface_name": interface,
             "link_status": link, "ap_mac": mac, "ap_name": name, "switch_rx_power": switch_rx,
             "switch_optical_status": None, "ap_rx_power": rx, "ap_optical_status": None,
             "updated_at": str(max(times)) if times else None,
@@ -434,7 +468,7 @@ def read_trackside_ap_business(
                     evidence=_read_current(static,dynamic,site.site_id,rows[:limit])
             except (OSError,ValueError,sqlite3.DatabaseError):
                 pass # Explicit Static-only; unavailable evidence is not zero.
-        return _project_page(rows,limit,evidence)
+        return _project_page(rows,limit,evidence,static=static)
 
 
 _EXPORT_WINDOW_PAGES=10
@@ -512,7 +546,7 @@ def iter_trackside_ap_snapshot_pages(site,*,ap_name=None,station=None,station_id
                     if not site.active():raise PermissionError("trackside AP snapshot lease ended")
                     evidence=_read_current(static,dynamic,site.site_id,rows[:_MAX_PAGE],
                         page_addresses=page_addresses,matching=matching,zero=zero,qualified=True)
-                    yield _project_page(rows,_MAX_PAGE,evidence)
+                    yield _project_page(rows,_MAX_PAGE,evidence,static=static)
     except (OSError,ValueError,sqlite3.DatabaseError) as exc:
         if isinstance(exc,PermissionError):raise
         raise ValueError("trackside AP Dynamic facts unavailable; workbook not exported") from exc
