@@ -31,6 +31,7 @@ export interface IntegerUnattendedStatus {
   availability: typeof AVAILABILITY[number]
   terminal_for_launch: boolean
   aggregate_start_available: boolean
+  live_targets?: IntegerUnattendedLiveTarget[]
   heartbeat_batch?: {
     active: boolean
     round: number
@@ -55,7 +56,7 @@ export interface IntegerUnattendedStatus {
   owners: Record<UnattendedOwner, IntegerUnattendedOwnerStatus>
 }
 
-function scopePath(scope: IntegerUnattendedScope, operation: 'status' | 'stop' | 'tasks' | 'start'): string {
+function scopePath(scope: IntegerUnattendedScope, operation: 'status' | 'stop' | 'tasks' | 'start' | 'live-summary'): string {
   const siteId = String(scope.siteId)
   if ((typeof scope.siteId === 'number' && !Number.isSafeInteger(scope.siteId))
     || !validIntegerId(siteId) || siteId !== siteId.trim()
@@ -94,6 +95,9 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
     || (result.state === 'DRAIN_FAILED' && !UNATTENDED_OWNERS.some(name => result.owners[name].drain === 'FINALIZATION_FAILED'))) {
     throw new Error('Host 返回的无人值守终止状态不一致')
   }
+  if (result.live_targets !== undefined && (!Array.isArray(result.live_targets) || result.live_targets.length>128
+    || result.live_targets.some(item=>!validLiveTarget(item))
+    || new Set(result.live_targets.map(liveTargetKey)).size!==result.live_targets.length)) throw new Error('实时采集选择范围未确认')
   const hbBatch = result.heartbeat_batch
   if (hbBatch !== undefined) {
     const count = (value:number|null)=>value===null || Number.isSafeInteger(value) && value>=0 && value<=64
@@ -255,5 +259,83 @@ export async function startIntegerUnattended(scope: IntegerUnattendedScope, sele
   if (!Array.isArray(result.start_results) || result.start_results.length !== expected.size ||
       result.start_results.some(item => !expected.delete(item.owner) || !['ACCEPTED','PARTIAL','CANCELLED','NOT_STARTED','UNCONFIRMED','QUEUED'].includes(item.status)) || expected.size)
     throw new Error('无人值守各业务启动结果未确认')
+  return result
+}
+
+export interface IntegerUnattendedLiveTarget {
+  kind: 'QUICK_PING' | 'HEARTBEAT'
+  device_id: IntegerWireId
+  address_id: IntegerWireId
+  role: 'PRIMARY' | 'BACKUP'
+  address: string
+}
+export interface IntegerLiveBucket {
+  start_ms: number
+  observed: number
+  lost: number
+  mean_rtt_ms: number | null
+  loss_percent: number | null
+}
+export interface IntegerLiveLossEvent {
+  first_ms: number
+  last_loss_ms: number
+  recovered_ms: number | null
+  lost: number
+}
+export interface IntegerUnattendedLiveSummary extends IntegerUnattendedLiveTarget {
+  model: 'netconsole-v2-integer'
+  schema_version: 1
+  site_id: IntegerWireId
+  launch_id: string
+  coverage: 'COMMITTED_LOCAL_SOURCE_FACTS_ONLY'
+  start_ms: number
+  end_ms: number
+  bucket_ms: 5000
+  buckets: IntegerLiveBucket[]
+  observed: number
+  lost: number
+  event_total: number
+  event_page: number
+  events: IntegerLiveLossEvent[]
+  more_events: boolean
+}
+export const liveTargetKey=(target:IntegerUnattendedLiveTarget)=>[target.kind,String(target.device_id),String(target.address_id)].join('/')
+function validLiveTarget(target:IntegerUnattendedLiveTarget) {
+  return !!target && ['QUICK_PING','HEARTBEAT'].includes(target.kind) && integerQuickPingIdText(target.device_id)!==null
+    && integerQuickPingIdText(target.address_id)!==null && ['PRIMARY','BACKUP'].includes(target.role)
+    && typeof target.address==='string' && target.address.length>0 && target.address.length<=64
+}
+export async function getIntegerUnattendedLiveSummary(scope:IntegerUnattendedScope,target:IntegerUnattendedLiveTarget,
+    windowSeconds:number,eventPage=1,anchorEndMs?:number,signal?:AbortSignal) {
+  if (!validLiveTarget(target) || ![60,180,300,600].includes(windowSeconds)
+    || !Number.isSafeInteger(eventPage) || eventPage<1 || eventPage>32
+    || (anchorEndMs!==undefined && (!Number.isSafeInteger(anchorEndMs)||anchorEndMs%5000!==0))) throw new Error('实时趋势范围无效')
+  const base=scopePath(scope,'live-summary')
+  const query=new URLSearchParams({kind:target.kind,device_id:String(target.device_id),address_id:String(target.address_id),
+    window_seconds:String(windowSeconds),event_page:String(eventPage)})
+  if(anchorEndMs!==undefined)query.set('anchor_end_ms',String(anchorEndMs))
+  const result=await apiRequest<IntegerUnattendedLiveSummary>(base+'&'+query,{signal,coalesce:false})
+  const count=(value:number)=>Number.isSafeInteger(value)&&value>=0&&value<=2048
+  const scalar=(value:number|null,max:number)=>typeof value==='number'&&Number.isFinite(value)&&value>=0&&value<=max
+  if (!result || result.model!=='netconsole-v2-integer' || result.schema_version!==1 || String(result.site_id)!==String(scope.siteId)
+    || result.launch_id!==scope.launchId || !validLiveTarget(result) || liveTargetKey(result)!==liveTargetKey(target)
+    || result.role!==target.role || result.address!==target.address || result.coverage!=='COMMITTED_LOCAL_SOURCE_FACTS_ONLY'
+    || result.bucket_ms!==5000 || !Number.isSafeInteger(result.start_ms)||!Number.isSafeInteger(result.end_ms)
+    || result.end_ms%5000!==0 || result.end_ms-result.start_ms!==windowSeconds*1000 || (anchorEndMs!==undefined&&result.end_ms!==anchorEndMs)
+    || !count(result.observed)||!count(result.lost)||result.lost>result.observed
+    || !Array.isArray(result.buckets)||result.buckets.length!==windowSeconds/5
+    || result.buckets.some((item,index)=>!item||item.start_ms!==result.start_ms+index*5000
+      || !count(item.observed)||!count(item.lost)||item.lost>item.observed
+      || (item.observed===0 ? item.loss_percent!==null : !scalar(item.loss_percent,100)||Math.abs(item.loss_percent!-100*item.lost/item.observed)>.001)
+      || (item.observed===item.lost ? item.mean_rtt_ms!==null : !scalar(item.mean_rtt_ms,60000)))
+    || result.buckets.reduce((sum,row)=>sum+row.observed,0)!==result.observed
+    || result.buckets.reduce((sum,row)=>sum+row.lost,0)!==result.lost
+    || !count(result.event_total)||result.event_total>result.lost||result.event_page!==eventPage
+    || !Array.isArray(result.events)||result.events.length!==Math.max(0,Math.min(64,result.event_total-(eventPage-1)*64))
+    || result.events.some(item=>!item||!Number.isSafeInteger(item.first_ms)||!Number.isSafeInteger(item.last_loss_ms)
+      || item.first_ms<result.start_ms||item.last_loss_ms<item.first_ms||item.last_loss_ms>=result.end_ms
+      || !count(item.lost)||item.lost<1
+      || (item.recovered_ms!==null&&(!Number.isSafeInteger(item.recovered_ms)||item.recovered_ms<item.last_loss_ms||item.recovered_ms>=result.end_ms)))
+    || result.more_events!==(eventPage*64<result.event_total)) throw new Error('实时趋势数据未确认')
   return result
 }

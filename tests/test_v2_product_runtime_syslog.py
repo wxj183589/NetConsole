@@ -456,8 +456,10 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
         def __init__(self,target):self.target=target
         def records(self):
             for i in range(3):
-                yield (json.dumps({"resp":{"host":self.target,"seq":i,"size":72,"rtt":.1}})+"\n").encode(),_RAW_TIME,100
-            yield (json.dumps({"summary":{"host":self.target,"xmt":3,"rcv":3,"loss":0}})+"\n").encode(),"2026-12-21T00:01:01.123+08:00",100
+                payload=({"timeout":{"host":self.target,"seq":i}} if i==(1 if self.target=="127.0.0.1" else 2) else
+                         {"resp":{"host":self.target,"seq":i,"size":72,"rtt":.1}})
+                yield (json.dumps(payload)+"\n").encode(),_RAW_TIME,100
+            yield (json.dumps({"summary":{"host":self.target,"xmt":3,"rcv":2,"loss":33}})+"\n").encode(),"2026-12-21T00:01:01.123+08:00",100
         def request_stop(self):pass
         def finish(self):return 0
     def spawn(target,count,elapsed):
@@ -563,6 +565,38 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
         assert sorted(ping_runs)==["127.0.0.1"]*2+["192.0.2.3"]*2
         with collector._reserve_persistent_v2_collector(external):pass
         assert len(list(control.glob("syslog-runtime-*-closed.proof")))==1
+        # Read actual already-persisted Facts from both rounds through the
+        # formal bounded realtime route, not a synthetic per-packet DTO.
+        from netconsole.core.v2_history_index_scope import history_epoch_millis
+        live_endpoint=url+"unattended/live-summary"
+        now_ms=history_epoch_millis(_RAW_TIME)+6000
+        monkeypatch.setattr(catalog,"time_ns",lambda:now_ms*1_000_000)
+        params=scope|chosen|{"kind":"QUICK_PING","window_seconds":60}
+        assert client.get(live_endpoint,params=params).status_code==401
+        assert client.get(live_endpoint,params=params|{"address_id":"21"},headers=headers).status_code==403
+        assert client.get(live_endpoint,params=params|{"site_id":"999"},headers=headers).status_code==409
+        trend=client.get(live_endpoint,params=params,headers=headers)
+        assert trend.status_code==200,trend.text
+        summary=trend.json()
+        assert summary["coverage"]=="COMMITTED_LOCAL_SOURCE_FACTS_ONLY" and summary["observed"]==6 and summary["lost"]==2
+        assert len(summary["buckets"])==12 and summary["event_total"]==2
+        has_samples=[bucket for bucket in summary["buckets"] if bucket["observed"]]
+        assert len(has_samples)==1 and has_samples[0]["lost"]==2 and has_samples[0]["mean_rtt_ms"]==.1
+        assert all(bucket["loss_percent"] is None and bucket["mean_rtt_ms"] is None for bucket in summary["buckets"] if not bucket["observed"])
+        assert all(event["recovered_ms"] is not None and event["lost"]==1 for event in summary["events"])
+        other=client.get(live_endpoint,params=scope|{"device_id":"33","address_id":"23","kind":"QUICK_PING","window_seconds":60},headers=headers)
+        assert other.status_code==200 and other.json()["event_total"]==2
+        assert all(event["recovered_ms"] is None for event in other.json()["events"])
+        second=client.get(live_endpoint,params=params|{"anchor_end_ms":summary["end_ms"],"event_page":2},headers=headers)
+        assert second.status_code==200 and second.json()["events"]==[]
+        assert client.get(live_endpoint,params=params|{"anchor_end_ms":summary["end_ms"]-605000},headers=headers).status_code==400
+        now_ms=history_epoch_millis(_STAMP)+6000
+        hb_trend=client.get(live_endpoint,params=scope|chosen|{"kind":"HEARTBEAT","window_seconds":60},headers=headers)
+        assert hb_trend.status_code==200,hb_trend.text
+        assert hb_trend.json()["observed"]==2 and hb_trend.json()["lost"]==0 and hb_trend.json()["role"]=="BACKUP"
+        if multi_hb:
+            primary=client.get(live_endpoint,params=scope|{"device_id":"11","address_id":"21","kind":"HEARTBEAT","window_seconds":60},headers=headers)
+            assert primary.status_code==200 and primary.json()["observed"]==2 and primary.json()["role"]=="PRIMARY"
     # Cold read all four real previous native tasks from a fresh launch,
     # independently verifying commit receipts and the original raw pairs.
     pressure=False

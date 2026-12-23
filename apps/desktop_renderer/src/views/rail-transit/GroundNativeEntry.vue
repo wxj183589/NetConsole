@@ -5,6 +5,7 @@ import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch 
 import { useRoute, useRouter } from 'vue-router'
 import { t } from '../../i18n/runtime'
 import GroundNativeStartPlan from './GroundNativeStartPlan.vue'
+import GroundNativeLiveSummary from './GroundNativeLiveSummary.vue'
 import { provideGroundContext } from './useGroundUnattended'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
@@ -278,6 +279,8 @@ async function changeTab(tab: string | number) {
         {{ task.owner }} · {{ task.state }} · {{ task.outcome }} · 事实 {{ task.factCount ?? '—' }}
       </span>
     </div>
+    <GroundNativeLiveSummary v-if="unattendedStatus?.live_targets?.length"
+      :scope="aggregateScope" :targets="unattendedStatus.live_targets" :active="active"/>
     <p v-if="unattendedError" role="alert">{{ unattendedError }}</p>
   </section>
   <el-tabs v-if="supportedTab" :key="tabRevision" :model-value="activeTab" class="ground-tabs" @tab-change="changeTab">

@@ -351,6 +351,25 @@ describe('Ground Ping chart lifecycle', () => {
     wrapper.unmount()
   })
 
+  it('draws actual bounded bucket means and loss percentages without inventing missing samples', async () => {
+    const start=1_800_000_000_000
+    const buckets=[
+      {start_ms:start,observed:3,lost:1,mean_rtt_ms:4.5,loss_percent:33.333},
+      {start_ms:start+5000,observed:0,lost:0,mean_rtt_ms:null,loss_percent:null},
+      {start_ms:start+10000,observed:2,lost:2,mean_rtt_ms:null,loss_percent:100},
+    ]
+    const wrapper=mount(GroundPingChart,{props:{series:null,summary:{buckets,start_ms:start,end_ms:start+15000}}})
+    await flushPromises()
+    const rtt=mocks.setOption.mock.calls[0]?.[0],loss=mocks.setOption.mock.calls[1]?.[0]
+    expect(rtt.series).toHaveLength(1);expect(loss.series).toHaveLength(1)
+    expect(rtt.series[0].data.map((point:{value:[number,number|null]})=>point.value[1])).toEqual([4.5,null,null])
+    expect(loss.series[0].data.map((point:{value:[number,number|null]})=>point.value[1])).toEqual([33.333,null,100])
+    expect(loss.series[0].connectNulls).toBe(false)
+    expect(loss.tooltip.formatter({data:loss.series[0].data[1]})).toContain('未观察')
+    expect(wrapper.text()).toContain('已观测丢包率（5 秒桶）')
+    wrapper.unmount()
+  })
+
   it('does not retain chart or observer resources across 100 open-close cycles', async () => {
     for (let cycle = 0; cycle < 100; cycle += 1) {
       const wrapper = mount(GroundPingChart, { props: { series } })

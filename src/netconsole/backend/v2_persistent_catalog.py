@@ -10,7 +10,7 @@ from io import StringIO
 import re
 import sqlite3
 from threading import Event, Lock
-from time import monotonic
+from time import monotonic, time_ns
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request, Response
 from fastapi.responses import StreamingResponse
@@ -36,6 +36,8 @@ from netconsole.backend.v2_persistent_mr_mesh_link import install_persistent_mr_
 from netconsole.backend.v2_product_mr_mesh_approval import ProductMrMeshOwner
 from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
 from netconsole.backend.v2_product_runtime_heartbeat_batch import ProductHeartbeatBatch
+from netconsole.repositories.v2_unattended_live_summary import read_unattended_live_summary, BUCKET_MS, WINDOW_SECONDS
+from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
 from netconsole.backend.v2_product_ac_mesh_approval import ProductAcMeshOwner
 from netconsole.backend.v2_persistent_ac_mesh_link import install_persistent_ac_mesh_collect_route
@@ -451,6 +453,8 @@ def open_v2_persistent_catalog(
         quick_ping_lock = Lock()
         quick_ping_stopping = Event()
         unattended_cycles = UnattendedCycleOwner(quick_ping_stopping)
+        live_targets_lock = Lock()
+        live_targets = {}
         quick_ping_done = Event()
         quick_ping_done.set()
         quick_ping_application = None
@@ -1984,11 +1988,14 @@ def open_v2_persistent_catalog(
                 "DRAIN_FAILED" if result == "failed" else
                 "DRAIN_PENDING" if stopping else "OPEN"
             )
+            with live_targets_lock:
+                live_scope_targets = list(live_targets.values())
             return {
                 "state": state, "terminal_for_launch": stopping,
                 "aggregate_start_available": (runtime_admission is not None and state == "OPEN"
                     and not unattended_cycles.active and not runtime_heartbeat_batch.busy and runtime_admission.local_source_state() == "READY"),
-                **({"cycle": unattended_cycles.snapshot(), "heartbeat_batch": hb_batch_state} if runtime_admission is not None else {}),
+                **({"cycle": unattended_cycles.snapshot(), "heartbeat_batch": hb_batch_state,
+                    "live_targets": live_scope_targets} if runtime_admission is not None else {}),
                 "availability": (
                     "EMPTY" if configured_count == 0 else
                     "PARTIAL" if configured_count < len(configured) else "ALL_CONFIGURED"
@@ -2181,12 +2188,17 @@ def open_v2_persistent_catalog(
                 # have passed preflight. Individual owner starts still
                 # independently revalidate current authority afterwards.
                 try:
+                    selected_live_targets = {}
+                    def preview(kind, device, address):
+                        selected = runtime_admission.preview_target(device,address)
+                        selected_live_targets[(kind,device,address)] = {"kind":kind,"device_id":encode_id(device),
+                            "address_id":encode_id(address),"role":selected.role,"address":selected.address}
                     for target in targets:
-                        runtime_admission.preview_target(target.device_id, target.address_id)
+                        preview("QUICK_PING",target.device_id,target.address_id)
                     if heartbeat is not None:
-                        runtime_admission.preview_target(*heartbeat)
+                        preview("HEARTBEAT",*heartbeat)
                     for hb_target in heartbeat_targets:
-                        runtime_admission.preview_target(hb_target.device_id,hb_target.address_id)
+                        preview("HEARTBEAT",hb_target.device_id,hb_target.address_id)
                     if syslog_revision is not None:
                         with runtime_admission.hold_site() as (selected_site, _, __), selected_site.transaction_guard():
                             address, port, tcp, udp = read_native_syslog_listener_settings(selected_site)
@@ -2207,6 +2219,10 @@ def open_v2_persistent_catalog(
                     with syslog_lock:
                         if syslog_application is not None and not syslog_application.shutdown_resources_released:
                             raise HTTPException(409, "Syslog owner is already admitted", headers=_NO_STORE)
+
+                with live_targets_lock:
+                    live_targets.clear()
+                    live_targets.update(selected_live_targets)
 
                 results = []
                 def attempt(name, action):
@@ -2350,6 +2366,49 @@ def open_v2_persistent_catalog(
                 return results
             finally:
                 aggregate_start_lock.release()
+
+        @app.get("/api/v2/integer/unattended/live-summary")
+        def unattended_live_summary(request: Request, response: Response, site_id: str, launch_id: str,
+                                    kind: str, device_id: str, address_id: str, window_seconds: int=300,
+                                    event_page: int=1, anchor_end_ms: int | None=None):
+            response.headers.update(_NO_STORE)
+            if getattr(request.state,"desktop_session_authenticated",False) is not True:
+                raise HTTPException(401,"desktop session required",headers=_NO_STORE)
+            if (site_id,launch_id)!=(str(site.site_id),binding["launch_id"]):
+                raise HTTPException(409,"unattended live scope changed",headers=_NO_STORE)
+            keys=[key for key,_ in request.query_params.multi_items()]
+            if len(keys)!=len(set(keys)) or set(keys)-{"site_id","launch_id","kind","device_id","address_id","window_seconds","event_page","anchor_end_ms"}:
+                raise HTTPException(400,"invalid live trend query",headers=_NO_STORE)
+            if runtime_admission is None or not site.active():
+                raise HTTPException(403,"enrolled live trend unavailable",headers=_NO_STORE)
+            device,address=_optional_id(device_id),_optional_id(address_id)
+            with live_targets_lock:
+                selected=live_targets.get((kind,device,address))
+            if selected is None:
+                raise HTTPException(403,"select an exact address in the current unattended configuration",headers=_NO_STORE)
+            now_end=(time_ns()//1_000_000//BUCKET_MS)*BUCKET_MS
+            end=now_end if anchor_end_ms is None else anchor_end_ms
+            if not now_end-600_000<=end<=now_end or end%BUCKET_MS or window_seconds not in WINDOW_SECONDS:
+                raise HTTPException(400,"live trend anchor or window out of bounds",headers=_NO_STORE)
+            try:
+                # Hold the same native runtime lease and current local source,
+                # never the renderer's arbitrary History path or old store.
+                with runtime_admission.hold_site() as (selected_site,_,__), runtime_admission.hold_local_source(selected_site) as identity:
+                    current=preview_runtime_target(selected_site,device,address)
+                    if (current.role,current.address)!=(selected["role"],selected["address"]):
+                        raise PermissionError("current address differs from selected plan")
+                    result=read_unattended_live_summary(selected_site,kind=kind,device_id=device,address_id=address,
+                        role=current.role,source_id=identity.source_id,generation_id=identity.generation_id,
+                        end_ms=end,window_seconds=window_seconds,event_page=event_page)
+                if not site.active():
+                    raise PermissionError("live site lease ended")
+                return {**binding, **selected, **result}
+            except PermissionError:
+                raise HTTPException(403,"live address scope or source changed",headers=_NO_STORE) from None
+            except ValueError as exc:
+                raise HTTPException(409,str(exc),headers=_NO_STORE) from None
+            except (OSError,RuntimeError,TypeError,sqlite3.DatabaseError):
+                raise HTTPException(503,"bounded live History query unavailable",headers=_NO_STORE) from None
 
         install_persistent_unattended_routes(
             app, binding, lease_active=site.active, snapshot=unattended_snapshot, drain=probe_shutdown,

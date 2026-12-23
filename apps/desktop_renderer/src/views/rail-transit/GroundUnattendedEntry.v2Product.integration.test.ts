@@ -25,6 +25,7 @@ const runtime = vi.hoisted(() => ({
   startGate: undefined as Promise<void> | undefined,
   cycle: undefined as Record<string,unknown> | undefined,
   heartbeatBatch: undefined as Record<string,unknown> | undefined,
+  liveTargets: undefined as Array<Record<string,unknown>> | undefined,
 }))
 vi.mock('../../router/v2ProductGuard', () => ({ isV2ProductMode: () => runtime.product }))
 vi.mock('../../platform/runtime', async importOriginal => ({
@@ -42,6 +43,7 @@ vi.mock('./GroundUnattendedView.vue', () => ({ __esModule: true, name: 'GroundUn
 }) }))
 vi.mock('./GroundExecutionModes.vue', () => ({ __esModule: true, name: 'GroundExecutionModes', __isTeleport: false, __isKeepAlive: false, __v_isVNode: false, default: defineComponent({ template: '<div data-testid="execution" />' }) }))
 vi.mock('../../components/ground-unattended/QuickPingChart.vue', () => ({ default: defineComponent({ template: '<div />' }) }))
+vi.mock('../../components/ground-unattended/GroundPingChart.vue', () => ({ default: defineComponent({ template: '<div data-testid="committed-chart" />' }) }))
 
 import GroundUnattendedEntry from './GroundUnattendedEntry.vue'
 // Load the actual modules once before assertions; cold Vite compilation is
@@ -73,6 +75,7 @@ function aggregateSnapshot() {
   return { ...binding, state, availability: 'ALL_CONFIGURED', terminal_for_launch: state !== 'OPEN', aggregate_start_available: runtime.aggregateAvailable && state === 'OPEN' && !runtime.cycle?.active,
     ...(runtime.cycle ? {cycle:runtime.cycle} : {}),
     ...(runtime.heartbeatBatch ? {heartbeat_batch:runtime.heartbeatBatch} : {}),
+    ...(runtime.liveTargets ? {live_targets:runtime.liveTargets} : {}),
     owners: {
       quick_ping: activeOwner, heartbeat: activeOwner,
       syslog: failed ? { ...activeOwner, drain: 'FINALIZATION_FAILED' } : activeOwner,
@@ -93,6 +96,18 @@ function installTransport() {
     const path = url.pathname.replace('/api/v2/integer/', '')
     switch (path) {
       case 'unattended/status': return response(aggregateSnapshot())
+      case 'unattended/live-summary': {
+        expect(url.searchParams.get('device_id')).toBe('4')
+        expect(url.searchParams.get('address_id')).toBe('5')
+        expect(url.searchParams.get('kind')).toBe('QUICK_PING')
+        const end=1800000000000,start=end-300000
+        return response({...binding,kind:'QUICK_PING',device_id:4,address_id:5,role:'PRIMARY',address:'192.0.2.10',
+          coverage:'COMMITTED_LOCAL_SOURCE_FACTS_ONLY',start_ms:start,end_ms:end,bucket_ms:5000,observed:2,lost:1,event_total:1,event_page:1,more_events:false,
+          buckets:Array.from({length:60},(_,i)=>({start_ms:start+i*5000,observed:i===1?2:0,lost:i===1?1:0,
+            mean_rtt_ms:i===1?4:null,loss_percent:i===1?50:null})),
+          events:[{first_ms:start+5000,last_loss_ms:start+5000,recovered_ms:null,lost:1}]})
+      }
+
       case 'unattended/tasks': return runtime.failTasks ? response({ detail: 'Task evidence unavailable' }, 403) : response({
         ...aggregateSnapshot(), coverage: 'CURRENT_HOST_BOUND_ONLY', quick_ping_task: { status: 'NOT_BOUND', task: null }, other_runs: runtime.taskRuns,
       })
@@ -101,6 +116,7 @@ function installTransport() {
         await runtime.startGate
         runtime.cycle={active:true,state:'WAITING',period_seconds:7,rounds_started:1,rounds_completed:1,
           last_results:[{owner:'heartbeat',status:'PARTIAL'},{owner:'quick_ping',status:'COMPLETED'}],fault:null}
+        runtime.liveTargets=[{kind:'QUICK_PING',device_id:4,address_id:5,role:'PRIMARY',address:'192.0.2.10'}]
         runtime.heartbeatBatch={active:false,state:'PARTIAL',round:1,complete_windows:true,items:[
           {device_id:4,address_id:5,address:'192.0.2.10',role:'PRIMARY',state:'PARTIAL',reason:null,run_id:9,
            task_count:16,observed:1,raw_only:0,unobserved:15,failed:0,pending:0},
@@ -178,7 +194,7 @@ beforeEach(() => {
   runtime.requests.length = 0
   runtime.taskRuns = []
   runtime.drainState = 'OPEN'; runtime.stopResults = []; runtime.stopGate = undefined; runtime.failTasks = false
-  runtime.aggregateAvailable=false;runtime.planBody=undefined;runtime.startGate=undefined;runtime.cycle=undefined;runtime.heartbeatBatch=undefined
+  runtime.aggregateAvailable=false;runtime.planBody=undefined;runtime.startGate=undefined;runtime.cycle=undefined;runtime.heartbeatBatch=undefined;runtime.liveTargets=undefined
   runtime.listeners.clear()
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: siteId, display_name: 'Synthetic site', revision: launchId })
@@ -257,6 +273,11 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       expect(wrapper.get('[data-testid="v2-unattended-cycle"]').text()).toContain('快速 Ping · 轮次已完成')
       expect(wrapper.get('[data-testid="v2-heartbeat-batch"]').text()).toContain('主 192.0.2.10 · 已结束部分窗口')
       expect(wrapper.get('[data-testid="v2-heartbeat-batch"]').text()).toContain('未观测槽位 15')
+      await vi.waitFor(()=>expect(wrapper.get('[data-testid="ground-live-count"]').text()).toContain('已观测 2 条 · 未收到回复 1 条'))
+      expect(wrapper.get('[data-testid="ground-live-events"]').text()).toContain('未观察到恢复')
+      expect(wrapper.get('[data-testid="ground-live-events"]').text()).toContain('192.0.2.10')
+      expect(wrapper.find('[data-testid="committed-chart"]').exists()).toBe(true)
+
 
       expect(wrapper.get('[data-testid="v2-unattended-stop"]').attributes('disabled')).toBeUndefined()
       expect(plan.get('[data-testid="ground-plan-start"]').attributes('disabled')).toBeDefined()
