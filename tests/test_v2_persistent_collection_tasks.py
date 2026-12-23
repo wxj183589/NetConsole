@@ -406,3 +406,56 @@ def test_exact_collection_history_read_includes_terminal_without_raw(collection_
     assert item.outcome == "FAILED" and item.raw_locator is None
     with pytest.raises(LookupError, match="no committed Raw evidence"):
         read_collection_raw_evidence(view, admission.task_id)
+
+
+def test_formal_collection_history_http_composite_cursor_is_exact_and_closed_scope_only(collection_site, monkeypatch):
+    from contextlib import contextmanager
+    from fastapi.testclient import TestClient
+    from netconsole.backend import v2_persistent_catalog as backend
+
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    tasks = []
+    for stamp, device in [(21, 4), (21, 4), (22, 4), (21, 4), (21, 99), (23, 4)]:
+        admission = admit_collection_task(
+            view, operation="SWITCH_LLDP", session_id=None, source_id=2, generation_id=3,
+            device_id=device, address_id=5, role="PRIMARY", admitted_at_ns=20,
+        )
+        finish_collection_task(view, admission, outcome="FAILED", error_code="isolated-fixture", observed_at_ns=stamp)
+        tasks.append(str(admission.task_id))
+
+    @contextmanager
+    def held(_enrollment):
+        yield view
+
+    monkeypatch.setattr(backend, "open_pinned_catalog_scope", held)
+    token = "synthetic-desktop-session-pagination-12345"
+    launch = "a" * 32
+    scope = {"site_id":"1", "requested_launch_id":launch, "operation":"SWITCH_LLDP",
+             "device_id":"4", "address_id":"5", "after_observed_at_ns":"21",
+             "before_observed_at_ns":"23", "limit":"2"}
+    enrollment = backend.TrustedV2CatalogEnrollment(view.directory.parent, 1, "b" * 64)
+    endpoint = "/api/v2/integer/collection-history"
+    headers = {"x-netconsole-session":token}
+    with backend.open_v2_persistent_catalog(enrollment, session_token=token, launch_id=launch) as app, TestClient(app) as client:
+        assert client.get(endpoint, params=scope).status_code == 401
+        response = client.get(endpoint, params=scope, headers=headers)
+        assert response.status_code == 200
+        first = response.json()["items"]
+        assert [str(item["task_id"]) for item in first] == tasks[:2]
+        cursor = {**scope, "after_observed_at_ns":first[-1]["observed_at_ns"], "after_task_id":first[-1]["task_id"]}
+        response = client.get(endpoint, params=cursor, headers=headers)
+        assert response.status_code == 200
+        second = response.json()["items"]
+        assert [str(item["task_id"]) for item in second] == [tasks[3], tasks[2]]
+        cursor = {**scope, "after_observed_at_ns":second[-1]["observed_at_ns"], "after_task_id":second[-1]["task_id"]}
+        assert client.get(endpoint, params=cursor, headers=headers).json()["items"] == []
+        for changes in ({"after_task_id":tasks[4]}, {"after_task_id":tasks[0],"after_observed_at_ns":"22"},
+                        {"after_task_id":"0"}, {"after_task_id":"01"}, {"after_task_id":tasks[0],"after_observed_at_ns":"0"},
+                        {"after_task_id":"9223372036854775808"}):
+            assert client.get(endpoint, params=scope | changes, headers=headers).status_code == 400
+        assert client.get(endpoint, params=list(scope.items())+[("after_task_id", tasks[0]), ("after_task_id", tasks[1])],
+                          headers=headers).status_code == 400
+        assert client.get(endpoint, params=cursor | {"site_id":"2"}, headers=headers).status_code == 409
+    view = _ReadOnlySite(collection_site.directory, 1, Event(), domains=("static",))
+    with backend.open_v2_persistent_catalog(enrollment, session_token=token, launch_id=launch) as app, TestClient(app) as client:
+        assert client.get(endpoint, params=cursor, headers=headers).status_code == 403

@@ -395,6 +395,7 @@ def open_v2_persistent_catalog(
             request: Request, response: Response, site_id: str, requested_launch_id: str, operation: str,
             device_id: str | None = None, address_id: str | None = None, after_observed_at_ns: str = "0",
             before_observed_at_ns: str | None = None, limit: int = Query(default=100, ge=1, le=100),
+            after_task_id: str | None = None,
         ) -> dict:
             response.headers.update(_NO_STORE)
             if getattr(request.state, "desktop_session_authenticated", False) is not True:
@@ -404,7 +405,7 @@ def open_v2_persistent_catalog(
             keys = [key for key, _ in request.query_params.multi_items()]
             allowed = {
                 "site_id", "requested_launch_id", "operation", "device_id", "address_id",
-                "after_observed_at_ns", "before_observed_at_ns", "limit",
+                "after_observed_at_ns", "before_observed_at_ns", "limit", "after_task_id",
             }
             if len(keys) != len(set(keys)) or set(keys) - allowed:
                 raise HTTPException(400, "invalid collection History query", headers=_NO_STORE)
@@ -412,6 +413,9 @@ def open_v2_persistent_catalog(
                 if not re.fullmatch(r"(?:0|[1-9][0-9]{0,18})", after_observed_at_ns):
                     raise ValueError
                 after = int(after_observed_at_ns)
+                cursor_task = _optional_id(after_task_id)
+                if after_task_id is not None and (cursor_task is None or not after):
+                    raise ValueError
                 before = None
                 if before_observed_at_ns is not None:
                     if not re.fullmatch(r"[1-9][0-9]{0,18}", before_observed_at_ns):
@@ -430,8 +434,11 @@ def open_v2_persistent_catalog(
                     items = read_collection_history(
                         site, operation=operation, device_id=device, address_id=address,
                         after_observed_at_ns=after, before_observed_at_ns=before, limit=limit,
+                        after_task_id=cursor_task,
                     )
                 else:
+                    if cursor_task is not None:
+                        raise PermissionError("collection History cursor requires approved History domain")
                     items = tuple(
                         item for item in live_finite_history(operation, device, address)
                         if item.observed_at_ns >= after and (before is None or item.observed_at_ns < before)
