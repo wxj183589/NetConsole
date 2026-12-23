@@ -27,8 +27,17 @@ def test_vehicle_base_data_explicit_home_and_cold_read(admitted):
         unknown=c.post(path+"/vehicles",params=scope,headers=headers,json={"fleet_code":"Train-B","home":None})
         assert unknown.status_code==200,unknown.text
         assert unknown.json()["vehicles"][1]["home_org_id"] is None
+        edit={"fleet_code":"Train-A-corrected","home":None,"expected_fleet_code":"Train-A","expected_home_org_id":str(depot)}
+        edit_path=path+f"/vehicles/{identity}"
+        assert c.put(edit_path,params=scope,headers=headers,json=edit|{"expected_fleet_code":"stale"}).status_code==409
+        assert c.put(edit_path,params=scope,headers=headers,json=edit|{"fleet_code":"Train-B"}).status_code==409
+        changed=c.put(edit_path,params=scope,headers=headers,json=edit)
+        assert changed.status_code==200,changed.text
+        assert changed.json()["vehicle_id"]==identity and changed.json()["vehicles"][0]["fleet_code"]=="Train-A-corrected"
+        assert changed.json()["vehicles"][0]["home_org_id"] is None
+        assert c.put(edit_path,params=scope,headers=headers,json=edit).status_code==409
     restarted=admitted.admission()
     with restarted.hold_site() as (s,_,__):
         with closing(s._open("static")) as db:
-            assert db.execute("SELECT vehicle_id,fleet_code,home_org_id FROM vehicles ORDER BY vehicle_id").fetchall()[0]==(identity,"Train-A",depot)
+            assert db.execute("SELECT vehicle_id,fleet_code,home_org_id FROM vehicles ORDER BY vehicle_id").fetchall()[0]==(identity,"Train-A-corrected",None)
     assert all(p.read_bytes()==raw for p,raw in other.items())

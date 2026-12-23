@@ -9,13 +9,13 @@ vi.mock('../../components/feedback/useConfirm',()=>({useConfirm:()=>({confirm:m.
 it('registers confirmed native vehicle home and reads actual vehicle/list without fabricating station sequence',async()=>{
   const data={site_id:8,launch_id:m.scope.launchId,stations:[{org_id:1,name:'A'},{org_id:2,name:'B'}],segments:[{segment_id:3,from_station:'A',to_station:'B',direction:'UP'}],homes:[{org_id:4,name:'Depot',kind:'depot',parent_org_id:null}],vehicles:[]}
   m.confirm.mockResolvedValue(true)
-  m.request.mockImplementation(async(path:string,options?:{method?:string})=>path.includes('/ready')?{site_id:8,launch_id:m.scope.launchId,status:'ready',rail_vehicle_create_enabled:true}:options?.method==='POST'?{...data,vehicle_id:6,vehicles:[{vehicle_id:6,fleet_code:'Train-A',home_org_id:4,home_name:'Depot'}]}:data)
+  m.request.mockImplementation(async(path:string,options?:{method?:string})=>path.includes('/ready')?{site_id:8,launch_id:m.scope.launchId,status:'ready',rail_vehicle_create_enabled:true,rail_vehicle_edit_enabled:true}:options?.method==='PUT'?{...data,vehicle_id:6,vehicles:[{vehicle_id:6,fleet_code:'Train-A-corrected',home_org_id:null,home_name:null}]}:options?.method==='POST'?{...data,vehicle_id:6,vehicles:[{vehicle_id:6,fleet_code:'Train-A',home_org_id:4,home_name:'Depot'}]}:data)
   const wrapper=mount(Workspace,{global:{stubs:{ElButton:{props:['disabled'],template:'<button :disabled="disabled"><slot/></button>'},ElAlert:{props:['title'],template:'<p>{{title}}</p>'},
     ElTabs:{template:'<section><slot/></section>'},ElTabPane:{template:'<section><slot/></section>'},
     ElInput:{props:['modelValue'],emits:['update:modelValue'],template:'<input :value="modelValue" @input="$emit(\'update:modelValue\',$event.target.value)"/>'},
     ElSelect:{props:['modelValue'],emits:['update:modelValue'],template:'<select :value="modelValue" @change="$emit(\'update:modelValue\',$event.target.value)"><slot/></select>'},
     ElOption:{props:['label','value'],template:'<option :value="value">{{label}}</option>'},
-    NcDataTable:{props:['data'],template:'<div>{{JSON.stringify(data)}}</div>'},RouterLink:{template:'<span><slot/></span>'}}}})
+    NcDataTable:{props:['data'],template:'<div>{{JSON.stringify(data)}}<slot v-for="row in data" name="cell-actions" :row="row"/></div>'},RouterLink:{template:'<span><slot/></span>'}}}})
   await flushPromises()
   expect(wrapper.text()).toContain('列表顺序不表示线路站序')
   await wrapper.get('input').setValue('Train-A')
@@ -24,5 +24,11 @@ it('registers confirmed native vehicle home and reads actual vehicle/list withou
   expect(m.request).toHaveBeenCalledWith(expect.stringContaining('/rail-base-data/vehicles?'),expect.objectContaining({method:'POST',body:'{"fleet_code":"Train-A","home":{"org_id":"4","name":"Depot","kind":"depot","parent_org_id":null}}'}))
   expect(wrapper.text()).toContain('车辆基础信息已保存并独立读回')
   expect(wrapper.text()).toContain('Train-A')
+  await wrapper.findAll('button').find(b=>b.text()==='编辑')!.trigger('click')
+  await wrapper.get('input').setValue('Train-A-corrected')
+  await wrapper.get('[data-testid="vehicle-home"]').setValue('__unknown__')
+  await wrapper.get('[data-testid="vehicle-register"]').trigger('click');await flushPromises()
+  expect(m.request).toHaveBeenCalledWith(expect.stringContaining('/rail-base-data/vehicles/6?'),expect.objectContaining({method:'PUT',body:'{"fleet_code":"Train-A-corrected","home":null,"expected_fleet_code":"Train-A","expected_home_org_id":"4"}'}))
+  expect(wrapper.text()).toContain('Train-A-corrected')
   wrapper.unmount()
 })
