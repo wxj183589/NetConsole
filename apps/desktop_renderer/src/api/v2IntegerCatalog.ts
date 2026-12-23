@@ -31,6 +31,7 @@ export interface IntegerRuntimeReady {
   device_primary_add_enabled?: boolean
   /** Exact ordinary organization rename, never organization creation, move or deletion. */
   organization_rename_enabled?: boolean
+  organization_move_enabled?: boolean
   organization_create_enabled?: boolean
   site_create_enabled?: boolean
   site_rename_enabled?: boolean

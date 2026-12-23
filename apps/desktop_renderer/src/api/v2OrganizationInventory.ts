@@ -66,3 +66,17 @@ export function retireUnusedIntegerCatalogOrganization(
     { method: 'DELETE', body: JSON.stringify(payload), coalesce: false },
   )
 }
+
+export interface IntegerOrganizationExpectation {
+  name: string
+  kind: string
+  parent_id: IntegerWireId | null
+}
+export function moveIntegerCatalogOrganization(siteId: string, organizationId: string, payload: {
+  expected: IntegerOrganizationExpectation; target_id: IntegerWireId; expected_target: IntegerOrganizationExpectation
+}): Promise<IntegerOrganizationReceipt & { parent_id: IntegerWireId }> {
+  return apiRequest(
+    `/api/v2/integer/catalog/organizations/${encodeURIComponent(organizationId)}/move?site_id=${encodeURIComponent(siteId)}`,
+    { method: 'PUT', body: JSON.stringify(payload), coalesce: false },
+  )
+}

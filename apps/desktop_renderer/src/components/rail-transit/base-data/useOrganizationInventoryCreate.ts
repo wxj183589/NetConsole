@@ -1,9 +1,9 @@
 import { computed, onBeforeUnmount, reactive, ref, watch } from 'vue'
-import { retireUnusedIntegerCatalogOrganization, createIntegerCatalogOrganization, renameIntegerCatalogOrganization, updateIntegerCatalogOrganization, type IntegerOrganizationKind } from '../../../api/v2OrganizationInventory'
+import { moveIntegerCatalogOrganization, retireUnusedIntegerCatalogOrganization, createIntegerCatalogOrganization, renameIntegerCatalogOrganization, updateIntegerCatalogOrganization, type IntegerOrganizationKind } from '../../../api/v2OrganizationInventory'
 import { getIntegerRuntimeReady, type IntegerCatalogOrganization } from '../../../api/v2IntegerCatalog'
 import { getRuntimeConfig } from '../../../platform/runtime'
 import { apiErrorDetail } from '../../../api/client'
-import { identity, inventoryWriteReady, inventoryOrganizationRenameReady, inventoryOrganizationCreateReady, inventoryOrganizationRemoveReady } from '../../../views/devices/deviceInventoryIdentity'
+import { identity, inventoryOrganizationMoveReady, inventoryWriteReady, inventoryOrganizationRenameReady, inventoryOrganizationCreateReady, inventoryOrganizationRemoveReady } from '../../../views/devices/deviceInventoryIdentity'
 import { useConfirm } from '../../feedback/useConfirm'
 import type { InventoryScope } from '../../../views/devices/useDeviceInventory'
 
@@ -29,6 +29,7 @@ export function useOrganizationInventoryCreate(
   const removeAuthorized = ref(false)
   const authorized = ref(false)
   const renameAuthorized = ref(false)
+  const moveAuthorized = ref(false)
   const createAuthorized = ref(false)
   const editingRenameOnly = ref(false)
   const busy = ref(false)
@@ -54,6 +55,7 @@ export function useOrganizationInventoryCreate(
     readyRequest?.abort()
     authorized.value = false
     renameAuthorized.value = false
+    moveAuthorized.value = false
     createAuthorized.value = false
     removeAuthorized.value = false
     const request = readyRequest = new AbortController()
@@ -64,9 +66,10 @@ export function useOrganizationInventoryCreate(
       if (request.signal.aborted || request !== readyRequest || !active(site, launch, stamp)) return false
       authorized.value = inventoryWriteReady(ready, site, launch)
       renameAuthorized.value = inventoryOrganizationRenameReady(ready, site, launch)
+      moveAuthorized.value = inventoryOrganizationMoveReady(ready, site, launch)
       createAuthorized.value = inventoryOrganizationCreateReady(ready, site, launch)
       removeAuthorized.value = inventoryOrganizationRemoveReady(ready, site, launch)
-      return authorized.value || renameAuthorized.value || createAuthorized.value || removeAuthorized.value
+      return authorized.value || renameAuthorized.value || moveAuthorized.value || createAuthorized.value || removeAuthorized.value
     } catch { return false }
   }
 
@@ -74,7 +77,7 @@ export function useOrganizationInventoryCreate(
     return Boolean(value && organizations().some(item => !item.retired && identity(item.org_id) === value))
   }
   function allowedEditParent(id: string, parent: string): boolean {
-    if (!parent) return true
+    if (!parent) return !exactMoveAllowed.value
     const byId = new Map(organizations().map(item => [identity(item.org_id), item]))
     const visited = new Set([id])
     let cursor = parent
@@ -89,7 +92,8 @@ export function useOrganizationInventoryCreate(
   }
   const canCreate = computed(() => (authorized.value || createAuthorized.value) && organizations().length > 0)
   const canEdit = computed(() => (authorized.value || renameAuthorized.value) && organizations().length > 0)
-  const renameOnly = computed(() => editingRenameOnly.value || !authorized.value && renameAuthorized.value)
+  const exactMoveAllowed = computed(() => !authorized.value && moveAuthorized.value && !!original.value && original.value.kind !== "line" && original.value.parent_org_id !== null)
+  const renameOnly = computed(() => (editingRenameOnly.value || !authorized.value && renameAuthorized.value) && !exactMoveAllowed.value)
   const editingId = computed(() => original.value ? identity(original.value.org_id) : '')
   const parentAllowed = computed(() => mode.value === 'create'
     ? knownParent(form.parent) : Boolean(editingId.value && allowedEditParent(editingId.value, form.parent)))
@@ -125,6 +129,8 @@ export function useOrganizationInventoryCreate(
     const site = scope.expectedSiteId, launch = scope.expectedLaunchId, stamp = generation
     if (!active(site, launch, stamp)) return
     const parent = form.parent
+    const target = organizations().find(item => identity(item.org_id) === parent && !item.retired)
+    const targetExpected = target ? { name: target.name, kind: target.kind, parent_id: target.parent_org_id } : undefined
     const editing = mode.value === 'edit'
     const previous = original.value ? { ...original.value } : undefined
     const name = form.name.trim(), kind = form.kind
@@ -151,15 +157,23 @@ export function useOrganizationInventoryCreate(
         (editing ? !previous || !allowedEditParent(identity(previous.org_id), parent) : !knownParent(parent))) {
         throw new Error('当前局点没有组织写入授权，或上级组织已变更。')
       }
-      const exactRename = editing && (editingRenameOnly.value || !authorized.value)
+      const exactMove = editing && !!previous && !authorized.value && parent !== identity(previous.parent_org_id)
+      if (exactMove) {
+        if (!exactMoveAllowed.value || !targetExpected || !parent || name !== previous?.name || !knownParent(parent)) throw new Error("请单独修改上级组织，名称修改可另行保存。")
+        if (!await confirm({ type: "WARNING", title: "移动组织", message: `确定将「${previous?.name}」移动至「${targetExpected.name}」？`, detail: "保留原组织身份、直属设备、子节点及历史引用；仅改变上级组织。", confirmText: "确认移动" })) return
+        if (!active(site, launch, stamp)) return
+      }
+      const exactRename = editing && !exactMove && (editingRenameOnly.value || !authorized.value)
       if (editing ? (exactRename
         ? !previous || !renameAuthorized.value || parent !== identity(previous.parent_org_id) || kind !== previous.kind
-        : !authorized.value) : !authorized.value && !createAuthorized.value) {
+        : !authorized.value && !exactMove) : !authorized.value && !createAuthorized.value) {
         throw new Error('当前运行范围仅允许已核验组织名称修改，不能新增或移动组织。')
       }
       const existing = new Set(organizations().map(item => identity(item.org_id)))
       dispatched = true
-      const result = exactRename && previous
+      const result = exactMove && previous && targetExpected
+        ? await moveIntegerCatalogOrganization(site, identity(previous.org_id), { expected: { name: previous.name, kind: previous.kind, parent_id: previous.parent_org_id }, target_id: wireParent(parent), expected_target: targetExpected })
+        : exactRename && previous
         ? await renameIntegerCatalogOrganization(site, identity(previous.org_id), {
           name, expected_name: previous.name, expected_kind: previous.kind,
           expected_parent_id: previous.parent_org_id,
@@ -169,6 +183,7 @@ export function useOrganizationInventoryCreate(
           : await createIntegerCatalogOrganization(site, { name, kind: kind as IntegerOrganizationKind, parent_id: wireParent(parent) })
       receivedReceipt = true
       if (!active(site, launch, stamp)) return
+      if (exactMove && (!("parent_id" in result) || identity(result.parent_id as string) !== parent)) throw new Error("组织移动回执未确认")
       if (identity(result.site_id) !== site || result.launch_id !== launch) throw new Error('组织写入回执与当前局点不匹配')
       const id = identity(result.org_id)
       if (editing ? !previous || id !== identity(previous.org_id) : !id || existing.has(id)) throw new Error('组织身份回执未确认')
@@ -253,6 +268,7 @@ export function useOrganizationInventoryCreate(
     readyRequest?.abort()
     authorized.value = false
     renameAuthorized.value = false
+    moveAuthorized.value = false
     createAuthorized.value = false
     removeAuthorized.value = false
     mode.value = 'create'; original.value = undefined; editingRenameOnly.value = false
@@ -263,5 +279,5 @@ export function useOrganizationInventoryCreate(
   }
   watch(() => [scope.expectedSiteId, scope.expectedLaunchId], () => { reset(); void refreshCapability() }, { immediate: true })
   onBeforeUnmount(() => { mounted = false; reset() })
-  return { removeAuthorized, removeUnused, canCreate, canEdit, renameOnly, mode, editingId, parentAllowed, busy, valid, visible, form, error, notice, open, openEdit, close, save, refreshCapability }
+  return { removeAuthorized, removeUnused, canCreate, canEdit, renameOnly, exactMoveAllowed, mode, editingId, parentAllowed, busy, valid, visible, form, error, notice, open, openEdit, close, save, refreshCapability }
 }
