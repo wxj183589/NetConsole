@@ -240,14 +240,17 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
             raise
 
     def read_current(self, *, fit_ap_id, address_id, after, limit):
-        target = self._admission.resolve_target(fit_ap_id, address_id, self.operation)
-        if target.kind != "fit_ap":
-            raise PermissionError("runtime optical read is not FIT-AP")
+        from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
+
         with self._lock:
             latest = self._latest(fit_ap_id, address_id)
         if latest and latest.unattended_state in {"BUSY", "DRAIN_UNCONFIRMED"}:
             raise RuntimeError("runtime optical Current waits for confirmed drain")
-        # Exact current device/address under enrolled runtime root/index/guard.
-        # No broad Dynamic lease is exposed to the renderer.
+        # Exact current registered device/address under the same enrolled
+        # runtime root/index/guard. Reading existing observations never
+        # allocates a new machine-local binding or authorizes a command.
         with self._admission.hold_site() as (site, _, __):
+            target = preview_runtime_target(site, fit_ap_id, address_id)
+            if target.kind != "fit_ap":
+                raise PermissionError("runtime optical read is not FIT-AP")
             return read_fit_ap_optical_current(site, fit_ap_id=fit_ap_id, address_id=address_id, after=after, limit=limit)
