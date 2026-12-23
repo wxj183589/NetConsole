@@ -29,6 +29,27 @@ def read_history_locations(site):
                         for i,a,b,direction in segments]}
 
 
+def _location_scope(db,kind,location_id):
+    if kind=="STATION":
+        if db.execute("SELECT org_id FROM organizations WHERE org_id=? AND kind='station'",(location_id,)).fetchone()!=(location_id,) or _active_station_ids(db,(location_id,))!={location_id}:
+            raise PermissionError("registered current station unavailable")
+        prefix=("WITH RECURSIVE subtree(org_id) AS (SELECT org_id FROM organizations WHERE org_id=? "
+                "UNION SELECT o.org_id FROM organizations o JOIN subtree s ON o.parent_org_id=s.org_id) ")
+        base=" FROM devices d WHERE d.org_id IN (SELECT org_id FROM subtree)"
+        args=(location_id,)
+    else:
+        endpoints=db.execute("SELECT s.from_org_id,s.to_org_id FROM rail_segments s "
+                             "JOIN organizations a ON a.org_id=s.from_org_id AND a.kind='station' "
+                             "JOIN organizations b ON b.org_id=s.to_org_id AND b.kind='station' WHERE s.segment_id=?",
+                             (location_id,)).fetchone()
+        if endpoints is None or _active_station_ids(db,endpoints)!=set(endpoints):
+            raise PermissionError("registered current segment unavailable")
+        prefix=""
+        base=" FROM devices d JOIN fit_ap_segments p ON p.fit_ap_id=d.device_id WHERE p.segment_id=? AND d.kind='fit_ap'"
+        args=(location_id,)
+    return prefix,base,args
+
+
 def read_history_location_devices(site,*,kind,location_id,after=None,search=None,limit=100):
     require_id(location_id)
     if kind not in {"STATION","SEGMENT"} or not 1<=limit<=100 or search is not None and (
@@ -39,23 +60,7 @@ def read_history_location_devices(site,*,kind,location_id,after=None,search=None
     with site.transaction_guard(),closing(site._open("static")) as db:
         db.execute("PRAGMA query_only=ON")
         db.execute("BEGIN")
-        if kind=="STATION":
-            if db.execute("SELECT org_id FROM organizations WHERE org_id=? AND kind='station'",(location_id,)).fetchone()!=(location_id,) or _active_station_ids(db,(location_id,))!={location_id}:
-                raise PermissionError("registered current station unavailable")
-            prefix=("WITH RECURSIVE subtree(org_id) AS (SELECT org_id FROM organizations WHERE org_id=? "
-                    "UNION SELECT o.org_id FROM organizations o JOIN subtree s ON o.parent_org_id=s.org_id) ")
-            base=" FROM devices d WHERE d.org_id IN (SELECT org_id FROM subtree)"
-            args=(location_id,)
-        else:
-            endpoints=db.execute("SELECT s.from_org_id,s.to_org_id FROM rail_segments s "
-                                 "JOIN organizations a ON a.org_id=s.from_org_id AND a.kind='station' "
-                                 "JOIN organizations b ON b.org_id=s.to_org_id AND b.kind='station' WHERE s.segment_id=?",
-                                 (location_id,)).fetchone()
-            if endpoints is None or _active_station_ids(db,endpoints)!=set(endpoints):
-                raise PermissionError("registered current segment unavailable")
-            prefix=""
-            base=" FROM devices d JOIN fit_ap_segments p ON p.fit_ap_id=d.device_id WHERE p.segment_id=? AND d.kind='fit_ap'"
-            args=(location_id,)
+        prefix,base,args=_location_scope(db,kind,location_id)
         if search is not None:
             base+=" AND instr(lower(d.name),lower(?))>0"
             args+=(search,)
@@ -75,3 +80,51 @@ def read_history_location_devices(site,*,kind,location_id,after=None,search=None
     if not site.active():
         raise PermissionError("history location scope ended")
     return _page(rows,limit,_device)
+
+
+def read_history_location_addresses(site,*,kind,location_id,role=None,after=None,search=None,limit=32):
+    """One current registered management-address page, not historical positioning."""
+    require_id(location_id)
+    if (kind not in {"STATION","SEGMENT"} or type(limit) is not int or not 1<=limit<=32
+            or role not in {None,"PRIMARY","BACKUP"} or search is not None and (
+                not 1<=len(search)<=100 or search.strip()!=search or any(ord(c)<32 for c in search))):
+        raise ValueError("invalid current engineering address selection")
+    if after is not None:
+        require_id(after)
+    with site.transaction_guard(),closing(site._open("static")) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        prefix,base,args=_location_scope(db,kind,location_id)
+        base=base.replace(" FROM devices d"," FROM devices d JOIN management_addresses m ON m.device_id=d.device_id",1)
+        if search is not None:
+            base+=" AND instr(lower(d.name),lower(?))>0"
+            args+=(search,)
+        if role is not None:
+            base+=" AND m.role=?"
+            args+=(role,)
+        remaining=1000
+        def budget():
+            nonlocal remaining
+            remaining-=1
+            return remaining<=0
+        db.set_progress_handler(budget,1000)
+        if after is not None:
+            if db.execute(prefix+"SELECT m.address_id"+base+" AND m.address_id=? LIMIT 2",(*args,after)).fetchall()!=[(after,)]:
+                raise ValueError("address cursor outside current registered engineering selection")
+            base+=" AND m.address_id>?"
+            args+=(after,)
+        rows=db.execute(prefix+"SELECT m.address_id,d.device_id,d.name,d.kind,d.retired,m.role,m.address"+base+
+                        " ORDER BY m.address_id LIMIT ?",(*args,limit+1)).fetchall()
+    if not site.active():
+        raise PermissionError("history engineering address scope ended")
+    items=[]
+    from ipaddress import ip_address
+    for aid,did,name,device_kind,retired,selected_role,address in rows[:limit]:
+        require_id(aid);require_id(did)
+        if (selected_role not in {"PRIMARY","BACKUP"} or device_kind not in {"switch","ac","fit_ap","mr","other"}
+                or str(ip_address(address))!=address or retired not in {0,1}):
+            raise ValueError("registered management address shape invalid")
+        items.append({"address_id":encode_id(aid),"device_id":encode_id(did),"name":name,"kind":device_kind,
+                      "retired":bool(retired),"role":selected_role,"address":address})
+    more=len(rows)>limit
+    return {"items":items,"has_more":more,"next_cursor":items[-1]["address_id"] if more else None}

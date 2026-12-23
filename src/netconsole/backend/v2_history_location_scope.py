@@ -3,7 +3,7 @@ import re
 from sqlite3 import DatabaseError
 from fastapi import HTTPException, Query, Request, Response
 from netconsole.core.v2_integer_identity import require_id,encode_id
-from netconsole.repositories.v2_history_location_devices import read_history_locations,read_history_location_devices
+from netconsole.repositories.v2_history_location_devices import read_history_locations,read_history_location_devices,read_history_location_addresses
 
 _NO_STORE={"Cache-Control":"no-store"}
 
@@ -62,3 +62,23 @@ def install_history_location_scope(app,runtime,*,lease_active):
         return {**binding(),"kind":kind,"location_id":encode_id(identity),"next_cursor":None if page.next_cursor is None else encode_id(page.next_cursor),
                 "has_more":page.has_more,"items":[{"device_id":encode_id(row.device_id),"name":row.name,"kind":row.kind,
                 "org_id":None if row.org_id is None else encode_id(row.org_id),"retired":row.retired} for row in page.items]}
+
+    @app.get("/api/v2/integer/history-index/location-addresses")
+    def addresses(request:Request,response:Response,site_id:str,requested_launch_id:str,kind:str,location_id:str,
+                  after_id:str|None=None,name:str|None=None,role:str|None=None,limit:int=Query(32,ge=1,le=32)):
+        require_scope(request,response,site_id,requested_launch_id,{"site_id","requested_launch_id","kind","location_id","after_id","name","role","limit"})
+        try:
+            identity=ident(location_id)
+            after=None if after_id is None else ident(after_id)
+        except ValueError:
+            raise HTTPException(400,"invalid location or address cursor",headers=_NO_STORE) from None
+        try:
+            with runtime.hold_site() as (site,_,__):
+                page=read_history_location_addresses(site,kind=kind,location_id=identity,after=after,search=name,role=role,limit=limit)
+        except PermissionError:
+            raise HTTPException(403,"registered history engineering scope unavailable",headers=_NO_STORE) from None
+        except ValueError:
+            raise HTTPException(400,"invalid engineering address range or cursor",headers=_NO_STORE) from None
+        except (OSError,RuntimeError,TypeError,DatabaseError):
+            raise HTTPException(503,"bounded engineering address query unavailable",headers=_NO_STORE) from None
+        return {**binding(),"kind":kind,"location_id":encode_id(identity),"role":role,**page}
