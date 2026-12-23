@@ -731,6 +731,16 @@ def open_v2_persistent_catalog(
         # renderer-supplied path or separate storage scope.
         app.state.capture_static_snapshot = lambda: export_static_catalog(site, site_id=site.site_id)
 
+        def require_runtime_syslog_request(request: Request) -> None:
+            if runtime_admission is None:
+                return
+            if sorted(key for key, _ in request.query_params.multi_items()) != ["launch_id", "site_id"]:
+                raise HTTPException(400, "ordinary Syslog accepts only current site and launch", headers=_NO_STORE)
+            if request.method == "POST" and (
+                request.headers.get("content-length") not in (None, "0") or "transfer-encoding" in request.headers
+            ):
+                raise HTTPException(400, "ordinary Syslog start and stop accept no payload", headers=_NO_STORE)
+
         def require_syslog_binding(response: Response, site_id: str, requested_launch_id: str) -> None:
             scope(site_id, response)
             if requested_launch_id != binding["launch_id"]:
@@ -810,7 +820,8 @@ def open_v2_persistent_catalog(
             }
 
         @app.get("/api/v2/integer/syslog/config")
-        def syslog_config(response: Response, site_id: str, launch_id: str) -> dict:
+        def syslog_config(request: Request, response: Response, site_id: str, launch_id: str) -> dict:
+            require_runtime_syslog_request(request)
             require_syslog_binding(response, site_id, launch_id)
             saved_listener = _read_catalog(static_saved_listener)
             return {**binding, "saved_listener": saved_listener}
@@ -819,7 +830,8 @@ def open_v2_persistent_catalog(
             install_runtime_syslog_settings_route(app, application_for=syslog_application_for, binding=binding)
 
         @app.get("/api/v2/integer/syslog/status")
-        def syslog_status_read(response: Response, site_id: str, launch_id: str) -> dict:
+        def syslog_status_read(request: Request, response: Response, site_id: str, launch_id: str) -> dict:
+            require_runtime_syslog_request(request)
             with syslog_application_for(response, site_id, launch_id) as application:
                 try:
                     if type(application) is ProductRuntimeSyslog:
@@ -831,7 +843,8 @@ def open_v2_persistent_catalog(
             return payload
 
         @app.get("/api/v2/integer/syslog/facts")
-        def syslog_facts(response: Response, site_id: str, launch_id: str) -> dict:
+        def syslog_facts(request: Request, response: Response, site_id: str, launch_id: str) -> dict:
+            require_runtime_syslog_request(request)
             with syslog_application_for(response, site_id, launch_id) as application:
                 try:
                     facts = syslog_readback(application)
@@ -841,7 +854,8 @@ def open_v2_persistent_catalog(
             return {**binding, "facts": facts, "count": len(facts)}
 
         @app.get("/api/v2/integer/syslog/readback")
-        def syslog_readback_route(response: Response, site_id: str, launch_id: str) -> dict:
+        def syslog_readback_route(request: Request, response: Response, site_id: str, launch_id: str) -> dict:
+            require_runtime_syslog_request(request)
             with syslog_application_for(response, site_id, launch_id) as application:
                 try:
                     readback = syslog_readback(application)
@@ -851,7 +865,8 @@ def open_v2_persistent_catalog(
             return {**binding, "readback": readback, "count": len(readback)}
 
         @app.post("/api/v2/integer/syslog/stop")
-        def syslog_stop(response: Response, site_id: str, launch_id: str) -> dict:
+        def syslog_stop(request: Request, response: Response, site_id: str, launch_id: str) -> dict:
+            require_runtime_syslog_request(request)
             with syslog_application_for(response, site_id, launch_id) as application:
                 try:
                     if application.stop() is not True:
@@ -865,7 +880,8 @@ def open_v2_persistent_catalog(
             return payload
 
         @app.post("/api/v2/integer/syslog/reopen")
-        def syslog_reopen(response: Response, site_id: str, launch_id: str) -> dict:
+        def syslog_reopen(request: Request, response: Response, site_id: str, launch_id: str) -> dict:
+            require_runtime_syslog_request(request)
             with syslog_application_for(response, site_id, launch_id) as application:
                 try:
                     address = application.reopen()

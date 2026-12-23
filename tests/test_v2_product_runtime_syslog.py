@@ -63,6 +63,8 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
             payload={**config.as_settings(),"expected_revision":status["saved_listener"]["revision"]}
             saved=client.put(url+"/config",params=scope,headers=headers,json=payload)
             assert saved.status_code==200,saved.text
+            assert client.post(url+"/reopen",params=scope,headers=headers,json={"port":514}).status_code==400
+            assert client.post(url+"/reopen",params={**scope,"port":"514"},headers=headers).status_code==400
             started=client.post(url+"/reopen",params=scope,headers=headers)
             assert started.status_code==200,started.text
             state=started.json()

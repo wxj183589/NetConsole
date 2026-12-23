@@ -227,12 +227,14 @@ class ProductRuntimeSyslog:
 
 def install_runtime_syslog_settings_route(app, *, application_for, binding):
     """Use the product Catalog's authenticated exact site/launch owner scope."""
-    from fastapi import Body, HTTPException, Response
+    from fastapi import Body, HTTPException, Request, Response
 
     @app.put("/api/v2/integer/syslog/config")
-    def save_runtime_syslog_settings(response: Response, site_id: str, launch_id: str, payload: object = Body(...)):
+    def save_runtime_syslog_settings(request: Request, response: Response, site_id: str, launch_id: str, payload: object = Body(...)):
         headers = {"Cache-Control": "no-store"}
         response.headers.update(headers)
+        if sorted(key for key, _ in request.query_params.multi_items()) != ["launch_id", "site_id"]:
+            raise HTTPException(400, "ordinary Syslog accepts only current site and launch", headers=headers)
         if type(payload) is not dict or set(payload) != {"address", "port", "tcp_enabled", "udp_enabled", "expected_revision"}:
             raise HTTPException(400, "explicit Syslog configuration and revision required", headers=headers)
         expected = payload["expected_revision"]
