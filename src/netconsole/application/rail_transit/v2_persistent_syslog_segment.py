@@ -246,13 +246,16 @@ def read_closed_persistent_syslog_segment(
         return _read_held_segment(root, run, held, slot, witness)
 
 
-def _read_held_segment(root, run, held, slot, witness):
+def _read_held_segment_evidence(root, run, held, slot, witness):
     raw, raw_id = _pin_raw_object(root, run / f"{slot.segment_id}.raw", held)
     receipt, receipt_id = _pin_raw_object(root, run / f"{slot.segment_id}.receipt", held)
     if (raw_id, receipt_id) != (slot.raw_file_id, slot.receipt_file_id):
         raise ValueError("Syslog closed segment file identity changed")
-    return _decode(
-        slot, witness,
-        root.api.read_snapshot(raw, root.api.snapshot_length(raw, _MAX_RAW)),
-        root.api.read_snapshot(receipt, root.api.snapshot_length(receipt, _MAX_RECEIPT)),
-    )
+    payload = root.api.read_snapshot(raw, root.api.snapshot_length(raw, _MAX_RAW))
+    body = root.api.read_snapshot(receipt, root.api.snapshot_length(receipt, _MAX_RECEIPT))
+    return _decode(slot, witness, payload, body), payload, body
+
+
+def _read_held_segment(root, run, held, slot, witness):
+    verified, _payload, _receipt = _read_held_segment_evidence(root, run, held, slot, witness)
+    return verified

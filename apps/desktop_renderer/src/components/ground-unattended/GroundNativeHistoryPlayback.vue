@@ -10,7 +10,7 @@ import { getIntegerCatalogDevice, getIntegerRuntimeReady, listIntegerCatalogDevi
   integerQuickPingIdText, quickPingHistoryTarget, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerQuickPingFact, type IntegerWireId } from '../../api/v2IntegerCatalog'
 import { getIntegerHistoryIndex, getIntegerHistoryIndexScope, getCopyHeartbeatFact, getEnrolledHeartbeatFact, historyScopeMatches as scopeMatches, exactHistoryReceiptTime, historyReceiptUtc, type CopyHeartbeatFact, type HistoryCursor, type HistoryIndexItem, type HistoryIndexPage, type HistoryKind, type HistorySelection } from '../../api/v2IntegerHistoryIndex'
 import { getIntegerHeartbeatFacts, integerHeartbeatIdText, type IntegerHeartbeatFact } from '../../api/v2IntegerHeartbeat'
-import { getCopySyslogHistory, type SyslogReplaySelection, type CopySyslogPage, type CopySyslogCursor, type MappedSyslogFact } from '../../api/v2CopySyslogHistory'
+import { getCopySyslogHistory, getEnrolledSyslogHistory, type SyslogReplaySelection, type CopySyslogPage, type CopySyslogCursor, type MappedSyslogFact } from '../../api/v2CopySyslogHistory'
 import { getLiveSyslogReplay, type LiveSyslogReplayPage } from '../../api/v2LiveSyslogReplay'
 import { historyPageClipboard } from './nativeHistoryPageClipboard'
 import QuickPingChart from './QuickPingChart.vue'
@@ -82,6 +82,7 @@ const historicalAddress = ref<string | null>(null)
 const factEvidence = ref<'independent' | 'copy' | 'enrolled'>('independent')
 const stoppedCopy = ref(false)
 const enrolledHistory = ref(false)
+const pagedSyslog = computed(() => stoppedCopy.value || enrolledHistory.value)
 const unassociatedMode = ref(false)
 type HeartbeatReplayFact = HeartbeatProbeFact & { evidence: 'independent' | 'copy' | 'enrolled' }
 const heartbeatFact = ref<HeartbeatReplayFact>()
@@ -298,8 +299,8 @@ async function readPage(index: number, after?: HistoryCursor | CopySyslogCursor)
   const controller = historyRequest = new AbortController()
   try {
     if (requested.kind === 'SYSLOG') {
-      if (after && (!stoppedCopy.value || !('received_ns' in after))) throw new Error('Syslog 查询范围不匹配')
-      const result = stoppedCopy.value ? await getCopySyslogHistory(requested, { after: after as CopySyslogCursor | undefined, signal: controller.signal })
+      if (after && (!pagedSyslog.value || !('received_ns' in after))) throw new Error('Syslog 查询范围不匹配')
+      const result = pagedSyslog.value ? await (stoppedCopy.value ? getCopySyslogHistory : getEnrolledSyslogHistory)(requested, { after: after as CopySyslogCursor | undefined, signal: controller.signal })
         : await getLiveSyslogReplay(requested, controller.signal)
       if (historyRequest !== controller || !current(requested, controller)) return
       syslogPage.value = result
@@ -343,12 +344,12 @@ function restoreQueriedRange() {
 }
 async function readNearbyLogPage(index: number, after?: CopySyslogCursor) {
   const requested = nearbyLogScope.value
-  if (!requested || !nearbyLogAnchor.value || (after && !stoppedCopy.value)) return
+  if (!requested || !nearbyLogAnchor.value || (after && !pagedSyslog.value)) return
   nearbyLogRequest?.abort()
   const controller = nearbyLogRequest = new AbortController()
   nearbyLogPage.value = undefined; nearbyLogError.value = ''; nearbyLogLoading.value = true
   try {
-    const result = stoppedCopy.value ? await getCopySyslogHistory(requested, { after, limit: 32, signal: controller.signal })
+    const result = pagedSyslog.value ? await (stoppedCopy.value ? getCopySyslogHistory : getEnrolledSyslogHistory)(requested, { after, limit: 32, signal: controller.signal })
       : await getLiveSyslogReplay(requested, controller.signal)
     if (nearbyLogRequest !== controller || !current(requested, controller)) return
     nearbyLogPage.value = result; nearbyLogPageNumber.value = index
@@ -500,7 +501,7 @@ const nearbyLogColumns: NcTableColumn<MappedSyslogFact>[] = [
 async function reviewSelectedRange() {
   const requested = queryScope.value
   if (!requested || !visible || reviewing.value || loading.value || !(page.value || syslogPage.value)
-    || (requested.kind === 'SYSLOG' && !stoppedCopy.value)) return
+    || (requested.kind === 'SYSLOG' && !pagedSyslog.value)) return
   const controller = reviewRequest = new AbortController()
   if (!current(requested, controller)) return
   rangeReviewKind.value = requested.kind
@@ -510,7 +511,7 @@ async function reviewSelectedRange() {
   // Existing API clients revalidate every cursor, row, exact selection and authority.
   if (requested.kind === 'SYSLOG') {
     await reviewHistoryRange<MappedSyslogFact, CopySyslogCursor>({
-      readPage: (after, limit, signal) => getCopySyslogHistory(requested, { after, limit, signal }),
+      readPage: (after, limit, signal) => (stoppedCopy.value ? getCopySyslogHistory : getEnrolledSyslogHistory)(requested, { after, limit, signal }),
       received: row => row.received_ns, cursorKey: cursor => `${cursor.received_ns}:${cursor.session_id}:${cursor.raw_stream_id}:${cursor.sequence}`,
       compareReceived: (left, right) => BigInt(left) < BigInt(right) ? -1 : BigInt(left) > BigInt(right) ? 1 : 0,
       pageSize: 64, signal: controller.signal, progress,
@@ -542,7 +543,7 @@ async function copyCurrentPage() {
   try {
     text = syslog ? historyPageClipboard([...commonHeaders, '接收时间（UTC+8）', '实际来源 IP', '协议', '设备时间（原偏移）', '解析状态', '消息'],
       visibleSyslogItems.value.map(row => [device, catalogAddress,
-        syslog.evidence === 'MANIFEST_BOUND_COMMITTED_FACTS' ? '整站副本已提交事实（仅保存映射）' : '独立批准的单个已关段',
+        syslog.evidence === 'MANIFEST_BOUND_COMMITTED_FACTS' ? '整站副本已提交事实（仅保存映射）' : syslog.evidence === 'ENROLLED_TASKS_RAW_FACTS_RECONCILED' ? '原始日志、任务及已提交事实对账' : '独立批准的单个已关段',
         formatNs(row.received_ns), row.source_ip, row.transport, row.device_time_with_offset, row.parse_state, row.message]))
       : historyPageClipboard([...commonHeaders, '接收时间（UTC+8）', '来源', '地址角色'],
         visibleHistoryItems.value.map(row => [device, catalogAddress, '仅已提交事实索引', format(row.received_at), requested.kind === 'QUICK_PING' ? '快速 Ping' : 'Heartbeat', addressLabel(row.role)]))
@@ -626,9 +627,10 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <el-alert v-if="nearbyLogError" :title="nearbyLogError" type="warning" :closable="false" />
       <template v-if="nearbyLogPage">
         <p v-if="nearbyLogPage.evidence === 'MANIFEST_BOUND_COMMITTED_FACTS'" class="playback-boundary">整站副本已验证清单内已提交且有保存映射的日志；未重新核验源站 Raw，不覆盖未知映射。</p>
+        <p v-else-if="nearbyLogPage.evidence === 'ENROLLED_TASKS_RAW_FACTS_RECONCILED'" class="playback-boundary">已核对原始日志、回执、停止证明、任务及已提交映射事实；不推断历史地址角色或因果。</p>
         <p v-else class="playback-boundary">源站仅当前独立批准的一个已关段，最多 64 条；无匹配不代表其他时间或段没有事件。</p>
         <NcDataTable table-id="ground-native-history-nearby-syslog" route-key="rail.ground-history-playback" :data="nearbyLogPage.items" :columns="nearbyLogColumns" :row-key="syslogRowKey" max-height="260" empty-text="当前批准范围内没有匹配映射事实" auto-height />
-        <div v-if="stoppedCopy" class="timeline-controls"><el-button :disabled="nearbyLogLoading || nearbyLogPageNumber === 0" @click="readNearbyLogPage(nearbyLogPageNumber - 1, nearbyLogCursors[nearbyLogPageNumber - 1])">附近日志上一页</el-button><span>附近日志第 {{ nearbyLogPageNumber + 1 }} 页</span><el-button :disabled="nearbyLogLoading || !nearbyLogPage.has_more || nearbyLogPage.next_cursor === null" @click="readNearbyLogPage(nearbyLogPageNumber + 1, nearbyLogPage.next_cursor ?? undefined)">附近日志下一页</el-button></div>
+        <div v-if="pagedSyslog" class="timeline-controls"><el-button :disabled="nearbyLogLoading || nearbyLogPageNumber === 0" @click="readNearbyLogPage(nearbyLogPageNumber - 1, nearbyLogCursors[nearbyLogPageNumber - 1])">附近日志上一页</el-button><span>附近日志第 {{ nearbyLogPageNumber + 1 }} 页</span><el-button :disabled="nearbyLogLoading || !nearbyLogPage.has_more || nearbyLogPage.next_cursor === null" @click="readNearbyLogPage(nearbyLogPageNumber + 1, nearbyLogPage.next_cursor ?? undefined)">附近日志下一页</el-button></div>
       </template>
     </section>
     <section v-if="neighborAnchor || neighborError" class="track" aria-label="同地址相邻采样">
@@ -644,11 +646,12 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
     </section>
     <section v-if="syslogPage" aria-label="Syslog 历史时间轴" class="playback-results">
       <p v-if="syslogPage.evidence === 'MANIFEST_BOUND_COMMITTED_FACTS'" class="playback-boundary">整站副本已验证清单内的已提交 Syslog 事实，仅枚举选定设备与地址的已保存映射；不包含未知映射，不推断历史地址角色或无线事件，未重新验证源站 Raw。</p>
+      <p v-else-if="syslogPage.evidence === 'ENROLLED_TASKS_RAW_FACTS_RECONCILED'" class="playback-boundary">已核对原始日志、回执、停止证明、任务及已提交映射事实。仅查询选定设备、地址和接收时间，不包含未知映射或推断无线事件。</p>
       <p v-else class="playback-boundary">仅读取当前独立批准的一个已关段 Syslog 段（最多 64 条），并按保存的设备/地址身份、接收时间筛选；不代表整站历史，无匹配不代表没有其他事件。</p>
       <NcDataTable table-id="ground-native-syslog" route-key="rail.ground-history-playback" :data="visibleSyslogItems" :columns="pageSyslogColumns" :row-key="syslogRowKey" max-height="360" empty-text="当前条件没有匹配的已提交事实" auto-height><template #cell-actions="{row}"><el-button link type="primary" @click.stop="focusObservation(syslogRowKey(row))">定位时间</el-button></template></NcDataTable>
       <div class="timeline-controls"><el-button :disabled="loading || copying || !syslogPage.items.length" @click="copyCurrentPage">{{ focusedObservationKey ? '复制当前可见记录' : '复制当前页' }}</el-button><el-button :disabled="loading || pageNumber === 0" @click="readPage(pageNumber - 1, cursors[pageNumber - 1])">上一页</el-button><span>第 {{ pageNumber + 1 }} 页</span><el-button :disabled="loading || !syslogPage.has_more || syslogPage.next_cursor === null" @click="readPage(pageNumber + 1, syslogPage.next_cursor ?? undefined)">下一页</el-button></div>
     </section>
-    <section v-if="page || (syslogPage && stoppedCopy) || rangeReview" class="track" aria-label="所选范围核对">
+    <section v-if="page || (syslogPage && pagedSyslog) || rangeReview" class="track" aria-label="所选范围核对">
       <h3>所选范围核对</h3>
       <p class="playback-boundary">按当前设备、地址及时间范围从第一页逐页核对，最多 {{ MAX_HISTORY_REVIEW_ROWS }} 条；仅核对已提交{{ queryScope?.kind === 'SYSLOG' ? '映射事实' : '事实索引' }}，不保留整个结果集，不推断缺失记录或丢包。{{ stoppedCopy ? '整站副本按已验证清单读取。' : '源站逐页独立核验，不是一个固定快照。' }} Heartbeat / Syslog 可另行导出已完成 Tasks 对账的 V2 Raw/Facts 文件；快速 Ping 暂不提供整段文件导出。</p>
       <el-button :disabled="reviewing || loading || !(page || syslogPage)" @click="reviewSelectedRange">核对所选范围</el-button>

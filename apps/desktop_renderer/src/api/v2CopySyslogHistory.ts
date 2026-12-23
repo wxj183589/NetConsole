@@ -43,7 +43,7 @@ export interface CopySyslogPage {
   address_id: IntegerWireId
   received_from_ns: string
   received_before_ns: string
-  evidence: 'MANIFEST_BOUND_COMMITTED_FACTS'
+  evidence: 'MANIFEST_BOUND_COMMITTED_FACTS' | 'ENROLLED_TASKS_RAW_FACTS_RECONCILED'
   coverage: 'MAPPED_COMMITTED_FACTS_ONLY'
   items: MappedSyslogFact[]
   has_more: boolean
@@ -87,7 +87,14 @@ function assertCopySyslogObservation(row: CopySyslogObservation): void {
 }
 
 /** Only for a separately opened stopped-copy scope. Stored mappings and received nanoseconds, not inferred role/Radio classification. */
-export async function getCopySyslogHistory(selection: SyslogReplaySelection, options: { after?: CopySyslogCursor; limit?: number; signal?: AbortSignal } = {}): Promise<CopySyslogPage> {
+type SyslogPageOptions = { after?: CopySyslogCursor; limit?: number; signal?: AbortSignal }
+export function getCopySyslogHistory(selection: SyslogReplaySelection, options: SyslogPageOptions = {}): Promise<CopySyslogPage> {
+  return getVerifiedSyslogHistory(selection, 'MANIFEST_BOUND_COMMITTED_FACTS', options)
+}
+export function getEnrolledSyslogHistory(selection: SyslogReplaySelection, options: SyslogPageOptions = {}): Promise<CopySyslogPage> {
+  return getVerifiedSyslogHistory(selection, 'ENROLLED_TASKS_RAW_FACTS_RECONCILED', options)
+}
+async function getVerifiedSyslogHistory(selection: SyslogReplaySelection, evidence: CopySyslogPage['evidence'], options: SyslogPageOptions): Promise<CopySyslogPage> {
   const { after, limit = 32, signal } = options
   const from = syslogHistoryDateNs(selection.from), before = syslogHistoryDateNs(selection.before)
   if (selection.kind !== 'SYSLOG' || ![selection.siteId, selection.deviceId, selection.addressId].every(validIntegerId)
@@ -100,10 +107,12 @@ export async function getCopySyslogHistory(selection: SyslogReplaySelection, opt
     params.set('after_received_ns', after.received_ns); params.set('after_session_id', String(after.session_id))
     params.set('after_raw_stream_id', String(after.raw_stream_id)); params.set('after_sequence', String(after.sequence))
   }
+  signal?.throwIfAborted()
   const page = await apiRequest<CopySyslogPage>(`/api/v2/integer/history-index/syslog-facts?${params}`, { signal, coalesce: false })
+  signal?.throwIfAborted()
   if (!page || page.model !== 'netconsole-v2-integer' || page.schema_version !== 1 || integerQuickPingIdText(page.site_id) !== selection.siteId || page.launch_id !== selection.launchId
     || integerQuickPingIdText(page.device_id) !== selection.deviceId || integerQuickPingIdText(page.address_id) !== selection.addressId
-    || page.received_from_ns !== String(from) || page.received_before_ns !== String(before) || page.evidence !== 'MANIFEST_BOUND_COMMITTED_FACTS' || page.coverage !== 'MAPPED_COMMITTED_FACTS_ONLY'
+    || page.received_from_ns !== String(from) || page.received_before_ns !== String(before) || page.evidence !== evidence || page.coverage !== 'MAPPED_COMMITTED_FACTS_ONLY'
     || !Array.isArray(page.items) || page.items.length > limit || typeof page.has_more !== 'boolean') throw new Error('副本 Syslog 历史范围或证据不匹配')
   for (const row of page.items) {
     assertMappedSyslogFact(row, selection)

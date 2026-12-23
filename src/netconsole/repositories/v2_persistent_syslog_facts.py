@@ -158,14 +158,14 @@ _COPY_UNASSOCIATED_SCOPE = (
 
 
 def read_stopped_copy_syslog_facts(site, *, device_id, address_id, received_from_ns,
-                                  received_before_ns, after=None, limit=32):
+                                  received_before_ns, after=None, limit=32, max_work=None):
     """One bounded committed mapped page; never reconstruct identities or read Raw."""
     require_id(device_id)
     require_id(address_id)
     return _read_copy_syslog_scoped(
         site, _COPY_SCOPE, (device_id, address_id),
         lambda row: row[-3:] == (device_id, address_id, "MAPPED"),
-        received_from_ns, received_before_ns, after, limit,
+        received_from_ns, received_before_ns, after, limit, max_work=max_work,
     )
 
 
@@ -182,7 +182,7 @@ def read_stopped_copy_unassociated_syslog_facts(site, *, source_ip, mapping_stat
     )
 
 
-def _read_copy_syslog_scoped(site, scope, identity, matches, received_from_ns, received_before_ns, after, limit):
+def _read_copy_syslog_scoped(site, scope, identity, matches, received_from_ns, received_before_ns, after, limit, *, max_work=None):
     if (type(received_from_ns) is not int or type(received_before_ns) is not int
             or not 0 <= received_from_ns < received_before_ns <= (1 << 63) - 1
             or received_before_ns - received_from_ns > 31 * 86_400 * 10**9
@@ -193,6 +193,15 @@ def _read_copy_syslog_scoped(site, scope, identity, matches, received_from_ns, r
         db.execute("PRAGMA trusted_schema=OFF")
         _verify_formal_syslog_schema(db, "history")
         db.execute("BEGIN")
+        if max_work is not None:
+            if type(max_work) is not int or not 1 <= max_work <= 10_000:
+                raise ValueError("invalid bounded Syslog History work budget")
+            callbacks = 0
+            def check_progress():
+                nonlocal callbacks
+                callbacks += 1
+                return int(callbacks > max_work or not site.active())
+            db.set_progress_handler(check_progress, 1000)
         where = scope
         if after is not None:
             if (type(after) is not tuple or len(after) != 4

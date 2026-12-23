@@ -121,6 +121,7 @@ def trial(monkeypatch, tmp_path):
     with closing(sqlite3.connect(history)) as db, db:
         db.execute("DROP INDEX heartbeat_history_range")
         db.execute("DROP INDEX quick_ping_history_range")
+        db.execute("DROP INDEX syslog_facts_mapped_history_range")
         db.execute("DROP INDEX collection_history_raw_locator")
         db.execute("DROP TABLE quick_ping_completion_evidence")
         db.executemany("INSERT INTO collection_history_index VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", (

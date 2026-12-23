@@ -103,3 +103,42 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
     assert len(list(control.glob("syslog-runtime-*-closed.proof"))) == 2
     if additive:
         assert {path.name:path.read_bytes() for path in primary.glob("*.sqlite3")} == primary_before
+
+
+    # After product owner has drained both runs, open a new native launch.
+    # No per-query staged History grant exists; every page is anchored to
+    # the original automatic allocation/segment/close proof and terminal Tasks.
+    from netconsole.backend import v2_product_runtime_syslog_history as replay
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    monkeypatch.setattr(replay, "_protected_profile", protected)
+    reopened = ProductRuntimeAdmission(owned._selection, owned._receipt, "b"*32)
+    with sqlite3.connect(leaf/"history.sqlite3") as db:
+        low, high = db.execute("SELECT MIN(received_ns),MAX(received_ns) FROM syslog_facts").fetchone()
+    params = {"site_id":str(reopened.enrollment.site_id),"requested_launch_id":reopened.launch_id,
+              "device_id":"11","address_id":"22","received_from_ns":str(low),
+              "received_before_ns":str(high+1),"limit":2}
+    endpoint = "/api/v2/integer/history-index/syslog-facts"
+    with catalog.open_v2_persistent_catalog(reopened.enrollment, session_token=token, launch_id=reopened.launch_id,
+            runtime_admission=reopened, live_static_enrollment=reopened.live_static_enrollment) as server, TestClient(server) as client:
+        assert client.get(endpoint,params=params).status_code == 401
+        assert client.get(endpoint,params=params | {"site_id":"999"},headers=headers).status_code == 409
+        assert client.get(endpoint,params=params | {"device_id":"99"},headers=headers).status_code == 403
+        response = client.get(endpoint,params=params,headers=headers)
+        assert response.status_code == 200, response.text
+        first_page = response.json()
+        assert first_page["evidence"] == "ENROLLED_TASKS_RAW_FACTS_RECONCILED" and first_page["has_more"]
+        cursor = {f"after_{key}":str(value) for key,value in first_page["next_cursor"].items()}
+        second = client.get(endpoint,params=params | cursor,headers=headers)
+        assert second.status_code == 200, second.text
+        items = first_page["items"] + second.json()["items"]
+        assert len(items) == 4 and {item["run_id"] for item in items} == set(run_ids) and not second.json()["has_more"]
+        assert {item["message"] for item in items} == {"UDP-0","TCP-0","UDP-1","TCP-1"}
+        assert len({(item["session_id"],item["raw_stream_id"],item["sequence"]) for item in items}) == 4
+        raw_path = leaf/"raw"/"syslog"/f"run-{run_ids[0]}-session-{run_ids[0]}-stream-{run_ids[0]}"/"1.raw"
+        original = raw_path.read_bytes()
+        raw_path.write_bytes(original + b"x")
+        assert client.get(endpoint,params=params,headers=headers).status_code == 503
+        raw_path.write_bytes(original)
+        with sqlite3.connect(leaf/"tasks.sqlite3") as db:
+            db.execute("UPDATE collection_admissions SET raw_file_id=? WHERE task_id=(SELECT MIN(task_id) FROM collection_admissions WHERE operation='SYSLOG')",("f"*32,))
+        assert client.get(endpoint,params=params,headers=headers).status_code == 403

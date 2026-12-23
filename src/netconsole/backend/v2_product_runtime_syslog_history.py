@@ -1,0 +1,155 @@
+"""Ordinary enrolled Syslog replay using automatically retained native stop proofs."""
+from contextlib import ExitStack
+import json
+import re
+
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+from netconsole.application.rail_transit.v2_persistent_syslog_history import (
+    TrustedPersistentSyslogHistory, read_held_closed_syslog_rows,
+)
+from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import TrustedPersistentSyslogRawRun
+from netconsole.backend.v2_product_syslog_evidence import ProtectedSyslogSegmentEvidence
+from netconsole.core.v2_integer_identity import require_id
+from netconsole.repositories.v2_persistent_collection_tasks import read_completed_syslog_raw_binding
+from netconsole.repositories.v2_persistent_syslog_facts import read_stopped_copy_syslog_facts
+from netconsole.services.ground_unattended.integer_syslog_ingress import IntegerSyslogRawAdmission
+from netconsole.storage.v2_catalog_operator_receipt import _protected_profile
+
+
+def _runtime_run_evidence(runtime, control, held, site, run_id, session_id, stream_id):
+    # Ordinary runtime allocation uses equal separately scoped integers. Never
+    # infer a legacy/independently staged run's grant from a matching filename.
+    if (session_id, stream_id) != (run_id, run_id):
+        raise PermissionError("Syslog row lacks an ordinary runtime allocation")
+    location, pins = runtime._selection.location, runtime.pins
+    path = location.directory / f"syslog-runtime-site-{site.site_id}-run-{run_id}-allocated.proof"
+    handle, file_id = _pin_raw_object(control, path, held)
+    body = control.api.read_snapshot(handle, control.api.snapshot_length(handle, 4096))
+    value = json.loads(body)
+    keys = {"kind","schema","site_id","launch_id","run_id","source_id","generation_id","revision"}
+    if (type(value) is not dict or set(value) != keys
+            or json.dumps(value, sort_keys=True, separators=(",", ":")).encode() != body
+            or value["kind"] != "netconsole-v2-runtime-syslog-allocation"
+            or type(value["schema"]) is not int or value["schema"] != 1
+            or (value["site_id"], value["run_id"]) != (str(site.site_id), str(run_id))
+            or not isinstance(value["launch_id"], str) or not re.fullmatch("[a-f0-9]{32}", value["launch_id"])
+            or not isinstance(value["revision"], str) or not re.fullmatch("[a-f0-9]{64}", value["revision"])
+            or any(type(value[key]) is not str or not re.fullmatch("[1-9][0-9]{0,18}", value[key])
+                   for key in ("source_id", "generation_id"))
+            or file_id in {location.file_id, pins.static_file_id, pins.history_file_id, pins.tasks_file_id,
+                           pins.dynamic_file_id, pins.raw_layer_id, pins.reservation.guard_file_id,
+                           pins.reservation.enrollment.approved_root_file_id}):
+        raise PermissionError("Syslog original runtime allocation evidence differs")
+    for key in ("source_id", "generation_id"):
+        require_id(int(value[key]))
+    raw = TrustedPersistentSyslogRawRun(
+        pins.reservation, IntegerSyslogRawAdmission(site.site_id, run_id, session_id, stream_id),
+        value["revision"], pins.raw_layer_id,
+    )
+    evidence = ProtectedSyslogSegmentEvidence(raw, location, value["launch_id"], runtime_namespace=True)
+    evidence.verify_binding(raw, value["launch_id"])
+    return evidence, evidence.read_close(static_file_id=pins.static_file_id, history_file_id=pins.history_file_id)
+
+
+def read_enrolled_syslog_page(runtime, *, device_id, address_id, received_from_ns, received_before_ns,
+                              after=None, limit=32):
+    """Bounded mapped page; every returned segment has independent native Raw and terminal Tasks proof."""
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    # Syslog persists address ID, but not role. Verify exact current
+    # device/address relationship without reconstructing prior role or IP.
+    from netconsole.repositories.v2_integer_catalog import IntegerCatalog
+    if type(runtime) is not ProductRuntimeAdmission:
+        raise PermissionError("trusted enrolled runtime required")
+    with runtime.hold_site() as (site, root, _held), _protected_profile(runtime._selection.location.directory) as control, ExitStack() as proofs:
+        location = runtime._selection.location
+        if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
+            raise PermissionError("Syslog CONTROL profile identity changed")
+        detail = IntegerCatalog(site).get_device(device_id, after_address_id=address_id-1 or None, limit=1)
+        if detail is None or len(detail.addresses.items) != 1 or detail.addresses.items[0].address_id != address_id:
+            raise PermissionError("Syslog selected address is not registered for this device")
+        rows, more = read_stopped_copy_syslog_facts(
+            site, device_id=device_id, address_id=address_id, received_from_ns=received_from_ns,
+            received_before_ns=received_before_ns, after=after, limit=limit, max_work=2000,
+        )
+        runs = {}
+        groups = {}
+        for row in rows:
+            session_id, stream_id, _sequence, run_id, segment_id = row[:5]
+            groups.setdefault((run_id, session_id, stream_id, segment_id), []).append(row)
+        for key, selected in groups.items():
+            run_id, session_id, stream_id, segment_id = key
+            run = key[:3]
+            if selected:
+                if run not in runs:
+                    runs[run] = _runtime_run_evidence(runtime, control, proofs, site, *run)
+                evidence, closed = runs[run]
+                retained = evidence.read(segment_id)
+                approval = TrustedPersistentSyslogHistory(
+                    retained.slot, retained.seal, closed, runtime.pins.static_file_id, runtime.pins.history_file_id,
+                )
+                bound = read_completed_syslog_raw_binding(
+                    site, run_id=run_id, session_id=session_id, raw_stream_id=stream_id,
+                    segment_id=segment_id, fact_count=retained.seal.count,
+                    receipt_sha256=retained.seal.receipt_sha256,
+                )
+                if (bound.raw_file_id,bound.receipt_file_id) != (retained.slot.raw_file_id,retained.slot.receipt_file_id):
+                    raise PermissionError("Syslog terminal Tasks Raw identity differs from native proof")
+                with ExitStack() as segment_pins:
+                    full = read_held_closed_syslog_rows(site, root, segment_pins, approval)
+                # Compare only selected rows and release the full segment
+                # before opening the next one. No accumulated Raw or Facts.
+                by_sequence = {item[2]: (*item[:12], *item[13:]) for item in full}
+                if any(by_sequence.get(row[2]) != row for row in selected):
+                    raise ValueError("selected Syslog row differs from original Raw projection")
+                del full, by_sequence
+        return rows, more
+
+
+def read_fixed_syslog_collection_evidence(factory, *, tasks_file_id, admission, retained):
+    """Exact current fixed owner closed segment, never a site-wide History grant."""
+    from netconsole.backend import v2_product_syslog_approval as product
+    from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import RetainedSyslogSegment
+    from netconsole.backend.v2_product_finite_collection_readback import (
+        VerifiedFiniteCollectionReadback, pin_collection_indexes,
+    )
+    if (type(factory) is not product.ProductSyslogFactory or type(retained) is not RetainedSyslogSegment
+            or admission.operation != "SYSLOG" or type(tasks_file_id) is not str
+            or not re.fullmatch("[a-f0-9]{32}", tasks_file_id)):
+        raise PermissionError("exact current fixed Syslog owner proof required")
+    grant = factory.grant
+    current = product._read_native_grant(factory.selection, factory.receipt, grant.launch, grant.raw.settings_revision)
+    if current != grant or (retained.slot.scope, retained.slot.reservation) != (grant.raw.scope, grant.raw.reservation):
+        raise PermissionError("fixed Syslog owner scope changed")
+    evidence = ProtectedSyslogSegmentEvidence(grant.raw, grant.proof, grant.launch)
+    close = evidence.read_close(static_file_id=grant.static, history_file_id=grant.history)
+    if evidence.read(retained.slot.segment_id) != retained:
+        raise PermissionError("fixed Syslog segment independent proof changed")
+    slot, seal = retained.slot, retained.seal
+    approval = TrustedPersistentSyslogHistory(slot, seal, close, grant.static, grant.history)
+    enrollment = grant.raw.reservation.enrollment
+    forbidden = {enrollment.approved_root_file_id, grant.raw.raw_layer_id,
+                 grant.raw.reservation.guard_file_id, grant.static, slot.run_directory_id,
+                 slot.raw_file_id, slot.receipt_file_id, close.marker_file_id}
+    with (product._reserve_persistent_v2_collector(grant.raw.reservation, approved_static_file_id=grant.static) as site,
+          product.pin_persistent_windows_root(enrollment.root) as root, ExitStack() as held):
+        if (root.volume_id, root.file_id) != (enrollment.approved_root_volume_id,enrollment.approved_root_file_id):
+            raise PermissionError("fixed Syslog native root changed")
+        # Keep the native DB identities pinned in the same guard reservation.
+        pin_collection_indexes(root, site, held, forbidden_ids=forbidden, expected=(tasks_file_id, grant.history))
+        bound = read_completed_syslog_raw_binding(
+            site, run_id=slot.scope.run_id, session_id=slot.scope.session_id, raw_stream_id=slot.scope.raw_stream_id,
+            segment_id=slot.segment_id, fact_count=seal.count, receipt_sha256=seal.receipt_sha256,
+        )
+        if (bound.task_id,bound.session_id,bound.site_id,bound.operation,bound.raw_file_id,bound.receipt_file_id) != (
+                admission.task_id,admission.session_id,admission.site_id,admission.operation,slot.raw_file_id,slot.receipt_file_id):
+            raise PermissionError("fixed Syslog terminal binding changed")
+        from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task
+        task = read_collection_task(site, admission.task_id)
+        if task is None or task.state != "COMPLETED" or task.completed_at_ns != bound.observed_at_ns:
+            raise PermissionError("fixed Syslog terminal task changed")
+        # Native proof includes the independently retained close marker and
+        # full committed Facts, not just the requested Task's Raw bytes.
+        rows, payload, _receipt = read_held_closed_syslog_rows(site, root, held, approval, include_raw=True)
+        if len(rows) != seal.count:
+            raise ValueError("fixed Syslog persisted Facts count changed")
+        return VerifiedFiniteCollectionReadback(task, bound, payload)

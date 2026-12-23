@@ -12,7 +12,7 @@ from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import (
     ClosedSyslogRawRun, _CLOSE_FILE, _CLOSE_LIMIT, _close_payload,
 )
 from netconsole.application.rail_transit.v2_persistent_syslog_segment import (
-    PersistentSyslogSeal, TrustedPersistentSyslogSegment, _pin_segment_directory, _read_held_segment,
+    PersistentSyslogSeal, TrustedPersistentSyslogSegment, _pin_segment_directory, _read_held_segment, _read_held_segment_evidence,
 )
 from netconsole.core.v2_integer_identity import SQLITE_MAX_ID
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _rollback_header
@@ -131,6 +131,36 @@ def _published(rows, verified) -> tuple[PublishedSyslogFact, ...]:
     ) for row, (envelope, _proof) in zip(rows, verified, strict=True))
 
 
+def _verify_closed_marker(root, run, held, slot, closed):
+    marker, marker_id = _pin_raw_object(root, run / _CLOSE_FILE, held)
+    marker_bytes = root.api.read_snapshot(marker, root.api.snapshot_length(marker, _CLOSE_LIMIT))
+    if (
+        marker_id != closed.marker_file_id or sha256(marker_bytes).hexdigest() != closed.marker_sha256
+        or marker_bytes != _close_payload(slot.scope, slot.settings_revision, slot.run_directory_id,
+                                          closed.segments, closed.records, closed.chain_sha256)
+    ):
+        raise ValueError("Syslog run is not the independently approved closed run")
+
+
+def read_held_closed_syslog_rows(site, root, held, approval, *, include_raw=False):
+    """Cold-read one exact closed segment using the caller's already pinned site."""
+    if type(approval) is not TrustedPersistentSyslogHistory or not site.active():
+        raise PermissionError("exact closed Syslog read authority required")
+    slot, seal, closed = approval.slot, approval.seal, approval.close
+    enrollment = slot.reservation.enrollment
+    if (site.site_id, root.volume_id, root.file_id) != (
+        enrollment.site_id, enrollment.approved_root_volume_id, enrollment.approved_root_file_id,
+    ):
+        raise PermissionError("Syslog held root differs from independent evidence")
+    run = _pin_segment_directory(site, root, held, slot)
+    _verify_closed_marker(root, run, held, slot, closed)
+    verified, payload, receipt = _read_held_segment_evidence(root, run, held, slot, seal)
+    rows = _read_verified_syslog_facts(site, _base_rows(slot, seal, verified))
+    if not site.active():
+        raise PermissionError("Syslog History lease ended")
+    return (rows, payload, receipt) if include_raw else rows
+
+
 @contextmanager
 def _held_projection(approval: TrustedPersistentSyslogHistory, *, writer: bool):
     if type(approval) is not TrustedPersistentSyslogHistory:
@@ -145,14 +175,7 @@ def _held_projection(approval: TrustedPersistentSyslogHistory, *, writer: bool):
         if (root.volume_id, root.file_id) != (enrollment.approved_root_volume_id, enrollment.approved_root_file_id):
             raise ValueError("Syslog History root differs from operator receipt")
         run = _pin_segment_directory(site, root, held, slot)
-        marker, marker_id = _pin_raw_object(root, run / _CLOSE_FILE, held)
-        marker_bytes = root.api.read_snapshot(marker, root.api.snapshot_length(marker, _CLOSE_LIMIT))
-        if (
-            marker_id != closed.marker_file_id or sha256(marker_bytes).hexdigest() != closed.marker_sha256
-            or marker_bytes != _close_payload(slot.scope, slot.settings_revision, slot.run_directory_id,
-                                              closed.segments, closed.records, closed.chain_sha256)
-        ):
-            raise ValueError("Syslog run is not the independently approved closed run")
+        _verify_closed_marker(root, run, held, slot, closed)
 
         history = site.directory / "history.sqlite3"
         handle, identity = root.api.open_checked(

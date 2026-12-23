@@ -8,7 +8,7 @@ import sqlite3
 
 from netconsole.core.v2_history_index_scope import history_epoch_millis
 from netconsole.repositories.v2_integer_foundation import (
-    _AC_MESH_LINK_DDL, _MR_MESH_LINK_DDL, _HISTORY_RECEIVED_MS, _SCHEMA_VERSION, _COLLECTION_HISTORY_RAW_LOCATOR_DDL, _QUICK_PING_COMPLETION_EVIDENCE_DDL,
+    _AC_MESH_LINK_DDL, _MR_MESH_LINK_DDL, _HISTORY_RECEIVED_MS, _SCHEMA_VERSION, _COLLECTION_HISTORY_RAW_LOCATOR_DDL, _QUICK_PING_COMPLETION_EVIDENCE_DDL, _SYSLOG_HISTORY_RANGE_DDL,
     _verify_formal_heartbeat_schema, _verify_formal_quick_ping_schema, _verify_formal_syslog_schema, _verify_collection_schema,
 )
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
@@ -36,10 +36,6 @@ _ORDER = {
 # offset-aware metadata reader's received_at expression.  Keep that reader's
 # allowed kinds separate; this is only a stopped, independently backed-up
 # maintenance capability (never part of default collection provisioning).
-_SYSLOG_HISTORY_RANGE_DDL = (
-    "CREATE INDEX syslog_facts_mapped_history_range ON syslog_facts("
-    "device_id,address_id,received_ns,session_id,raw_stream_id,sequence) WHERE mapping_state='MAPPED'"
-)
 _MAINTENANCE_KINDS = {
     **{kind: value[:3] for kind, value in _KINDS.items()},
     "SYSLOG": ("syslog_facts", "syslog_facts_mapped_history_range", _SYSLOG_HISTORY_RANGE_DDL),

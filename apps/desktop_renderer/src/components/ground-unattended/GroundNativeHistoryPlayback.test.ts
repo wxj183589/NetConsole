@@ -6,7 +6,7 @@ import GroundNativeHistoryPlayback from './GroundNativeHistoryPlayback.vue'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 
 const binding = { siteId: '19', launchId: 'a'.repeat(32) }
-const mocks = vi.hoisted(() => ({ ready: vi.fn(), devices: vi.fn(), detail: vi.fn(), index: vi.fn(), scope: vi.fn(), facts: vi.fn(), heartbeat: vi.fn(), enrolledHeartbeat: vi.fn(), nativeHeartbeatFacts: vi.fn(), syslog: vi.fn(), unassociated: vi.fn(), liveSyslog: vi.fn(), runtime: vi.fn(), status: vi.fn(), clipboard: vi.fn(), download: vi.fn() }))
+const mocks = vi.hoisted(() => ({ ready: vi.fn(), devices: vi.fn(), detail: vi.fn(), index: vi.fn(), scope: vi.fn(), facts: vi.fn(), heartbeat: vi.fn(), enrolledHeartbeat: vi.fn(), nativeHeartbeatFacts: vi.fn(), syslog: vi.fn(), enrolledSyslog: vi.fn(), unassociated: vi.fn(), liveSyslog: vi.fn(), runtime: vi.fn(), status: vi.fn(), clipboard: vi.fn(), download: vi.fn() }))
 vi.mock('../../api/v2IntegerCatalog', async original => ({ ...await original<typeof import('../../api/v2IntegerCatalog')>(),
   getIntegerRuntimeReady: mocks.ready, listIntegerCatalogDevices: mocks.devices, getIntegerCatalogDevice: mocks.detail, getIntegerQuickPingHistory: mocks.facts,
 }))
@@ -17,7 +17,7 @@ vi.mock('./QuickPingChart.vue', async () => {
   return { default: defineComponent({ name: 'QuickPingChart', props: { rows: Array, discreteSamples: Boolean, active: Boolean, intervalMs: Number, start: String, end: String },
     setup() { return () => h('div', { 'data-testid': 'actual-probe-chart' }) } }) }
 })
-vi.mock('../../api/v2CopySyslogHistory', () => ({ getCopySyslogHistory: mocks.syslog, getCopyUnassociatedSyslogHistory: mocks.unassociated }))
+vi.mock('../../api/v2CopySyslogHistory', () => ({ getCopySyslogHistory: mocks.syslog, getEnrolledSyslogHistory: mocks.enrolledSyslog, getCopyUnassociatedSyslogHistory: mocks.unassociated }))
 vi.mock('../../api/v2LiveSyslogReplay', () => ({ getLiveSyslogReplay: mocks.liveSyslog }))
 vi.mock('../../platform/runtime', () => ({ downloadBackendResource: mocks.download, getRuntimeConfig: mocks.runtime, onPlatformRuntimeStatusChanged: mocks.status, getPlatformAdapter: () => ({writeClipboardText: mocks.clipboard}) }))
 vi.mock('../table/NcDataTable.vue', async () => {
@@ -654,5 +654,23 @@ it('displays verified enrolled Quick Ping historical facts with original probe a
   expect(wrapper.text()).toContain('历史地址：10.0.0.4')
   expect(wrapper.text()).toContain('已核对原始日志、回执、任务及已提交事实')
   expect(wrapper.text()).not.toContain('未重新验证源站 Raw')
+  wrapper.unmount()
+})
+
+it('uses enrolled Syslog History across pages without copy or per-segment approval', async () => {
+  mocks.ready.mockResolvedValue({ ...wire, status:'ready', profile:'persistent-readonly', model:'netconsole-v2-integer',schema_version:1,enrolled_history_read:true })
+  const cursor = {received_ns:'1797811200000000000',session_id:1,raw_stream_id:1,sequence:1}
+  mocks.enrolledSyslog.mockResolvedValueOnce({items:[],has_more:true,next_cursor:cursor,evidence:'ENROLLED_TASKS_RAW_FACTS_RECONCILED'})
+    .mockResolvedValueOnce({items:[],has_more:false,next_cursor:null,evidence:'ENROLLED_TASKS_RAW_FACTS_RECONCILED'})
+  const wrapper = open(); await flushPromises()
+  wrapper.findAllComponents({name:'ElSelect'})[0]!.vm.$emit('update:modelValue','SYSLOG')
+  wrapper.findAllComponents({name:'ElSelect'})[1]!.vm.$emit('update:modelValue','17'); await flushPromises()
+  wrapper.findAllComponents({name:'ElSelect'})[2]!.vm.$emit('update:modelValue','13')
+  wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]); await flushPromises()
+  await wrapper.findAll('button').find(item=>item.text()==='查询回放')!.trigger('click'); await flushPromises()
+  expect(wrapper.text()).toContain('已核对原始日志、回执、停止证明、任务及已提交映射事实')
+  await wrapper.findAll('button').find(item=>item.text()==='下一页')!.trigger('click'); await flushPromises()
+  expect(mocks.enrolledSyslog.mock.calls[1]?.[1]).toMatchObject({after:cursor})
+  expect(mocks.syslog).not.toHaveBeenCalled(); expect(mocks.liveSyslog).not.toHaveBeenCalled()
   wrapper.unmount()
 })

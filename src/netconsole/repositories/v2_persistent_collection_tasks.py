@@ -525,6 +525,26 @@ def read_completed_heartbeat_raw_binding(
     if role not in _ROLES or type(receipt_sha256) is not str or not _HEX64.fullmatch(receipt_sha256):
         raise ValueError("invalid exact Heartbeat Raw selection")
     locator = f"heartbeat/run-{run_id}/{sequence}.raw"
+    return _read_completed_raw_binding(
+        site, operation="HEARTBEAT", locator=locator, source_id=source_id, generation_id=generation_id,
+        device_id=device_id,address_id=address_id,role=role,fact_count=1,receipt_sha256=receipt_sha256,
+    )
+
+
+def read_completed_syslog_raw_binding(site, *, run_id, session_id, raw_stream_id, segment_id, fact_count, receipt_sha256):
+    _require_collection_read_domains(site, "history", "tasks")
+    for value in (run_id, session_id, raw_stream_id, segment_id):
+        require_id(value)
+    if type(fact_count) is not int or not 1 <= fact_count <= 64 or type(receipt_sha256) is not str or not _HEX64.fullmatch(receipt_sha256):
+        raise ValueError("invalid exact Syslog segment selection")
+    return _read_completed_raw_binding(
+        site, operation="SYSLOG", locator=f"syslog/run-{run_id}-session-{session_id}-stream-{raw_stream_id}/{segment_id}.raw",
+        source_id=None,generation_id=None,device_id=None,address_id=None,role=None,
+        fact_count=fact_count,receipt_sha256=receipt_sha256,
+    )
+
+
+def _read_completed_raw_binding(site, *, operation, locator, source_id, generation_id, device_id, address_id, role, fact_count, receipt_sha256):
     with closing(site._open("history")) as db:
         db.execute("BEGIN")
         _verify_collection_schema(db, "history")
@@ -559,22 +579,22 @@ def read_completed_heartbeat_raw_binding(
                 # work budget until explicitly stopped/backed-up maintenance.
                 rows = db.execute(
                     f"SELECT {columns} FROM collection_history_index INDEXED BY collection_history_target_time "
-                    "WHERE operation='HEARTBEAT' AND device_id=? AND address_id=? AND raw_locator=? LIMIT 2",
-                    (device_id, address_id, locator),
+                    "WHERE operation=? AND device_id IS ? AND address_id IS ? AND raw_locator=? LIMIT 2",
+                    (operation, device_id, address_id, locator),
                 ).fetchall()
         finally:
             db.set_progress_handler(None, 0)
     if len(rows) != 1:
-        raise PermissionError("exact unique Heartbeat Raw/History binding required")
+        raise PermissionError("exact unique committed Raw/History binding required")
     item = CollectionHistoryItem(*rows[0])
     if (
         (item.site_id, item.operation, item.source_id, item.generation_id, item.device_id, item.address_id,
          item.role, item.outcome, item.fact_count, item.raw_receipt_sha256)
-        != (site.site_id, "HEARTBEAT", source_id, generation_id, device_id, address_id, role, "OBSERVED", 1, receipt_sha256)
+        != (site.site_id, operation, source_id, generation_id, device_id, address_id, role, "OBSERVED", fact_count, receipt_sha256)
         or any(type(value) is not str or not _HEX32.fullmatch(value) for value in (item.raw_file_id, item.receipt_file_id))
         or item.raw_file_id == item.receipt_file_id
     ):
-        raise PermissionError("Heartbeat committed Raw provenance differs")
+        raise PermissionError("committed Raw provenance differs")
     with closing(site._open("tasks")) as db:
         db.execute("BEGIN")
         _verify_collection_schema(db, "tasks")
@@ -589,7 +609,7 @@ def read_completed_heartbeat_raw_binding(
         "COMPLETED",item.observed_at_ns,item.outcome,item.fact_count,item.raw_receipt_sha256,item.raw_file_id,
         item.receipt_file_id,item.raw_locator,
     )] or not site.active():
-        raise PermissionError("Heartbeat committed Tasks and History binding differs")
+        raise PermissionError("committed Tasks and History binding differs")
     return item
 
 

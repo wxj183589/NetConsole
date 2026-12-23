@@ -227,3 +227,72 @@ def install_persistent_history_index_route(
                      "probe_sequence": encode_id(row[10]) if row[10] else 0,
                      "outcome": row[11], "rtt_ms": row[12], "timeout_ms": row[13]},
         }
+
+
+    @app.get(f"{_PATH}/syslog-facts")
+    def syslog_facts(
+        request: Request, response: Response, site_id: str, requested_launch_id: str,
+        device_id: str, address_id: str, received_from_ns: str, received_before_ns: str,
+        after_received_ns: str | None = None, after_session_id: str | None = None,
+        after_raw_stream_id: str | None = None, after_sequence: str | None = None,
+        limit: int = Query(32, ge=1, le=64),
+    ):
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+        if (site_id, requested_launch_id) != (str(enrollment.site_id), launch_id):
+            raise HTTPException(409, "persistent V2 History scope changed", headers=_NO_STORE)
+        keys = [key for key, _ in request.query_params.multi_items()]
+        if len(keys) != len(set(keys)) or set(keys) - {
+            "site_id", "requested_launch_id", "device_id", "address_id", "received_from_ns",
+            "received_before_ns", "after_received_ns", "after_session_id", "after_raw_stream_id",
+            "after_sequence", "limit",
+        }:
+            raise HTTPException(400, "invalid enrolled Syslog Facts query", headers=_NO_STORE)
+        if runtime_admission is None:
+            raise HTTPException(403, "enrolled History runtime required", headers=_NO_STORE)
+        try:
+            device, address = _id(device_id), _id(address_id)
+            start, end = (_id(value, zero=True) for value in (received_from_ns, received_before_ns))
+            if not 0 <= start < end or end-start > 31*86_400*10**9:
+                raise ValueError("invalid Syslog time range")
+            after = None
+            cursor = (after_received_ns, after_session_id, after_raw_stream_id, after_sequence)
+            if any(value is not None for value in cursor):
+                if any(value is None for value in cursor):
+                    raise ValueError("all Syslog cursor fields required")
+                after = (_id(cursor[0], zero=True), *(_id(value) for value in cursor[1:]))
+        except (TypeError, ValueError):
+            raise HTTPException(400, "invalid enrolled Syslog Facts scope", headers=_NO_STORE) from None
+        if not lease_active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        from netconsole.backend.v2_product_runtime_syslog_history import read_enrolled_syslog_page
+        try:
+            rows, more = read_enrolled_syslog_page(
+                runtime_admission, device_id=device, address_id=address, received_from_ns=start,
+                received_before_ns=end, after=after, limit=limit,
+            )
+        except PermissionError:
+            raise HTTPException(403, "exact committed Syslog evidence required", headers=_NO_STORE) from None
+        except (OSError, RuntimeError, TypeError, ValueError, DatabaseError):
+            raise HTTPException(503, "Syslog Raw/Facts evidence unavailable", headers=_NO_STORE) from None
+        if not lease_active():
+            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        response.headers.update(_NO_STORE)
+
+        def cursor_for(row):
+            return dict(zip(("received_ns", "session_id", "raw_stream_id", "sequence"),
+                            (str(row[8]), *(encode_id(value) for value in row[:3])), strict=True))
+
+        return {
+            "model": "netconsole-v2-integer", "schema_version": 1,
+            "site_id": encode_id(enrollment.site_id), "launch_id": launch_id,
+            "device_id": encode_id(device), "address_id": encode_id(address),
+            "received_from_ns": str(start), "received_before_ns": str(end),
+            "evidence": "ENROLLED_TASKS_RAW_FACTS_RECONCILED", "coverage": "MAPPED_COMMITTED_FACTS_ONLY",
+            "items": [{**cursor_for(row), "run_id": encode_id(row[3]), "segment_id": encode_id(row[4]),
+                       "transport": row[5], "source_ip": row[6], "source_port": row[7],
+                       "parse_state": row[12], "format": row[13], "priority": row[14], "message": row[15],
+                       "reported_time_text": row[16], "device_time_with_offset": row[17],
+                       "device_id": encode_id(row[18]), "address_id": encode_id(row[19]), "mapping_state": row[20]} for row in rows],
+            "has_more": more, "next_cursor": cursor_for(rows[-1]) if more else None,
+        }
