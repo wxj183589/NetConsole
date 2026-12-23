@@ -39,14 +39,15 @@ function retry(){
 async function exportObservations(){
   if(exporting.value||!visible)return
   const generation=exportGeneration
-  const request=meshObservationDownloadRequest({...props.target},{ac:props.ac,peer:props.peer})
+  const failed=()=>t('ground.history.export_failed', '导出未完成，可重试。')
   exporting.value=true;exportNotice.value=''
   try{
+    const request=meshObservationDownloadRequest({...props.target},{ac:props.ac,peer:props.peer})
     const result=await downloadBackendResource(request)
     if(!visible||generation!==exportGeneration)return
     exportNotice.value=result.status==='saved'?'已保存选定范围全部已核证命令观测及原始回显。':
-      result.status==='cancelled'?'已取消保存。':result.status==='started'?'已发起保存，尚未确认完成。':result.error||'导出未完成。'
-  }catch(error){if(visible&&generation===exportGeneration)exportNotice.value=error instanceof Error?error.message:'导出未完成。'}
+      result.status==='cancelled'?'已取消保存。':result.status==='started'?'已发起保存，尚未确认完成。':failed()
+  }catch{if(visible&&generation===exportGeneration)exportNotice.value=failed()}
   finally{exporting.value=false}
 }
 watch(()=>[props.target,props.ac,props.peer],()=>{exportGeneration++;exportNotice.value='';stop();commands.value=[];loaded.value=false;next.value=null;index.value=0;cursors.value=[undefined];emit('markers',[]);void load()},{immediate:true})
@@ -64,7 +65,7 @@ defineExpose({stop,restart:()=>load(),loading})
   <el-button @click="load()">重新读取 {{ac?'AC':'MR'}}</el-button>
   <el-button :disabled="exporting" :loading="exporting" @click="exportObservations">导出所选范围全部{{peer?'回传':'本机'}}观测及原始回显</el-button>
   <p>导出需停止采集，最多256个完整命令、16384条观测、32 MiB；超过上限不保存部分文件。</p>
-  <p v-if="exportNotice" role="status">{{exportNotice}}</p>
+  <p v-if="exporting || exportNotice" role="status" data-testid="mesh-observation-export-status">{{ exporting ? t('ground.history.export_pending', '导出仍在进行。如已打开保存对话框，请先完成或取消。') : exportNotice }}</p>
   <div v-for="item in commands" :key="key(item)" :class="{focused:focused===key(item)}">
     <details :open="focused===key(item)"><summary>{{stamp(item.received_ns)}} · {{item.observed_address}} · 来源 {{item.source_id}} / 代次 {{item.generation_id}} · {{item.observations.length}} 条真实观测</summary>
       <p v-if="item.terminal_at_ns">原接收时间见标题，任务终态记录：{{stamp(item.terminal_at_ns)}}</p>
