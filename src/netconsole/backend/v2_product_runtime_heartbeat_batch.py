@@ -34,7 +34,7 @@ class ProductHeartbeatBatch:
             if self._owners and not self._running:
                 status = "DRAIN_UNCONFIRMED"
             elif self._running:
-                status = "RUNNING"
+                status = "RUNNING" if any(row["state"]=="RUNNING" for row in rows) else "QUEUED"
             elif complete:
                 status = "COMPLETED" if all(row["state"] == "COMPLETED" for row in rows) else "PARTIAL"
             elif self._stop.is_set() and rows:
@@ -83,7 +83,7 @@ class ProductHeartbeatBatch:
         observed=sum(task["outcome"]=="OBSERVED" and task["fact_count"]==1 for task in tasks)
         raw_only=sum(task["outcome"]=="RAW_ONLY" for task in tasks)
         unobserved=sum(task["outcome"]=="CANCELLED" for task in tasks)
-        failed=sum(task["outcome"] in {"FAILED","DRAIN_UNCONFIRMED"} for task in tasks)
+        failed=sum(task["outcome"] in {"FAILED","DRAIN_UNCONFIRMED"} or (task["outcome"]=="OBSERVED" and task["fact_count"]!=1) for task in tasks)
         pending=sum(task["outcome"] is None for task in tasks)
         counts = dict(run_id=evidence["run_id"],task_count=len(tasks),observed=observed,
                       raw_only=raw_only,unobserved=unobserved,failed=failed,pending=pending)

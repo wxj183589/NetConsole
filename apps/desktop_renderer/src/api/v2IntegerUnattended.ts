@@ -34,7 +34,7 @@ export interface IntegerUnattendedStatus {
   heartbeat_batch?: {
     active: boolean
     round: number
-    state: 'READY'|'RUNNING'|'COMPLETED'|'PARTIAL'|'CANCELLED'|'FAILED'|'DRAIN_UNCONFIRMED'
+    state: 'READY'|'QUEUED'|'RUNNING'|'COMPLETED'|'PARTIAL'|'CANCELLED'|'FAILED'|'DRAIN_UNCONFIRMED'
     complete_windows: boolean
     items: Array<{
       device_id: IntegerWireId; address_id: IntegerWireId; address:string|null; role:'PRIMARY'|'BACKUP'|null
@@ -97,14 +97,23 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
   const hbBatch = result.heartbeat_batch
   if (hbBatch !== undefined) {
     const count = (value:number|null)=>value===null || Number.isSafeInteger(value) && value>=0 && value<=64
+    const balanced = (item: NonNullable<IntegerUnattendedStatus['heartbeat_batch']>['items'][number])=>{
+      const metrics=[item.observed,item.raw_only,item.unobserved,item.failed,item.pending]
+      if (item.task_count===null) return metrics.every(value=>value===null) && !['COMPLETED','PARTIAL'].includes(item.state)
+      if (item.run_id===null || metrics.some(value=>value===null) || metrics.reduce<number>((sum,value)=>sum+(value??0),0)!==item.task_count) return false
+      if (['NOT_STARTED','QUEUED'].includes(item.state)) return false
+      if (item.state==='COMPLETED') return item.observed===item.task_count && item.observed>0
+      if (item.state==='PARTIAL') return !!item.observed && item.observed<item.task_count && item.failed===0 && item.pending===0
+      return true
+    }
     if (!hbBatch || typeof hbBatch.active !== 'boolean' || !Number.isSafeInteger(hbBatch.round) || hbBatch.round<0
-      || !['READY','RUNNING','COMPLETED','PARTIAL','CANCELLED','FAILED','DRAIN_UNCONFIRMED'].includes(hbBatch.state)
+      || !['READY','QUEUED','RUNNING','COMPLETED','PARTIAL','CANCELLED','FAILED','DRAIN_UNCONFIRMED'].includes(hbBatch.state)
       || typeof hbBatch.complete_windows !== 'boolean' || !Array.isArray(hbBatch.items) || hbBatch.items.length>64
       || hbBatch.items.some(item=>!item || integerQuickPingIdText(item.device_id)===null || integerQuickPingIdText(item.address_id)===null
         || !(item.address===null || typeof item.address==='string') || !(item.role===null || item.role==='PRIMARY' || item.role==='BACKUP')
         || !['NOT_STARTED','QUEUED','RUNNING','COMPLETED','PARTIAL','CANCELLED','UNCONFIRMED','DRAIN_UNCONFIRMED'].includes(item.state)
         || !(item.reason===null || typeof item.reason==='string') || !(item.run_id===null || integerQuickPingIdText(item.run_id)!==null)
-        || ![item.task_count,item.observed,item.raw_only,item.unobserved,item.failed,item.pending].every(count))
+        || ![item.task_count,item.observed,item.raw_only,item.unobserved,item.failed,item.pending].every(count) || !balanced(item))
       || new Set(hbBatch.items.map(item=>String(item.device_id)+'/'+String(item.address_id))).size!==hbBatch.items.length
       || (hbBatch.complete_windows && (!hbBatch.items.length || hbBatch.items.some(item=>!['COMPLETED','PARTIAL'].includes(item.state))))
       || (result.state==='DRAINED' && hbBatch.active)) throw new Error('Heartbeat 多地址状态未确认')
