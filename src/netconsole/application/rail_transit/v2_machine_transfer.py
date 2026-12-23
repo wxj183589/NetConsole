@@ -3253,6 +3253,13 @@ def import_machine_return(
         else:
             bindings = _validate_import_bindings(site, source_id, generation_id, resources, checkpoint.record["bindings"])
             _apply_machine_metadata(site, bindings, resources, verify_only=True)
+        # The formal Main/owner path must prove the Static successor before it
+        # is allowed to publish any local Tasks/History.  Duplicate imports
+        # already use this validator; first imports need the same readback.
+        bindings = _validate_import_bindings(
+            site, source_id, generation_id, resources,
+            [[remote, local] for remote, local in sorted(bindings.items())],
+        )
         publication = _IntegerPublicationSite(site)
         host = _ReadOnlySite(site.directory, site.site_id, __import__("threading").Event())
         completed = checkpoint.record["tasks"]

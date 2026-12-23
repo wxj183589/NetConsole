@@ -3211,6 +3211,89 @@ def test_machine_transfer_rejects_malformed_ledger_before_next_revision_writes(i
     assert not duplicate.imported and duplicate.device_bindings == resumed.device_bindings
 
 
+def test_catalog_child_import_reads_back_static_increment_before_four_store_publish(isolated):
+    from io import StringIO
+    from types import SimpleNamespace
+
+    from netconsole.backend import v2_persistent_catalog_child as child
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+
+    (isolated / "host").mkdir()
+    site = foundation.initialize_integer_site(isolated / "host", 501)
+    source = site.register_source("peer")
+    generation = site.enroll_source_generation(source)
+    destination = SimpleNamespace(canonical_root=isolated / "exchange")
+    resource = _resource(10, "returned AC", "ac", "192.0.2.10")
+    first_payload = b"formal-ac-resource-one"
+    second_payload = b"formal-ac-resource-two"
+    first_fact = _fact(
+        7101, 10, "AC_FIT_AP_RESOURCES", "192.0.2.10", [{"ap": "AP-01", "online": True}],
+        "raw/7101.bin", first_payload, 30,
+    )
+    second_fact = _fact(
+        7102, 10, "AC_FIT_AP_RESOURCES", "192.0.2.10", [{"ap": "AP-01", "online": False}],
+        "raw/7102.bin", second_payload, 40,
+    )
+    first_package = destination.canonical_root / "revision-one.zip"
+    export_machine_return(
+        first_package, site_id=501, source_id=source, generation_id=generation,
+        base_revision=0, revision=1, resources=[resource], facts=[first_fact],
+        raw={first_fact["raw_member"]: first_payload},
+    )
+    second_package = destination.canonical_root / "revision-two.zip"
+    export_machine_return(
+        second_package, site_id=501, source_id=source, generation_id=generation,
+        base_revision=1, revision=2, resources=[{**resource, "expected_revision": 1}], facts=[second_fact],
+        raw={second_fact["raw_member"]: second_payload},
+    )
+
+    class Session:
+        def mutate(self, operation):
+            return operation(site)
+
+    class WriteOwner:
+        def open(self):
+            from contextlib import nullcontext
+            return nullcontext(Session())
+
+    def run_import(filename):
+        output = StringIO()
+        assert child._machine_import_command(
+            {"command": "import-machine-transfer", "request_id": "a" * 32,
+             "site_id": 501, "launch_id": "b" * 32, "filename": filename},
+            destination=destination, write_owner=WriteOwner(), site_id=501, launch_id="b" * 32,
+            source_id=source, generation_id=generation, output=output,
+        )
+        return json.loads(output.getvalue())["status"]
+
+    assert run_import("revision-one.zip") == "imported"
+    assert run_import("revision-two.zip") == "imported"
+    mapped = site.resolve_source_device(SourceDeviceKey(source, generation, 10))
+    assert mapped is not None
+    with closing(site._open("static")) as db:
+        assert db.execute(
+            "SELECT name,kind FROM devices WHERE device_id=?", (mapped,)
+        ).fetchone() == ("returned AC", "ac")
+        assert db.execute(
+            "SELECT role,address FROM management_addresses WHERE device_id=? ORDER BY address_id", (mapped,)
+        ).fetchall() == [("PRIMARY", "192.0.2.10")]
+    view = _ReadOnlySite(site.directory, site.site_id, __import__("threading").Event())
+    with closing(site._open("history")) as db:
+        tasks = [row[0] for row in db.execute(
+            "SELECT task_id FROM collection_history_index WHERE operation='AC_FIT_AP_RESOURCES' ORDER BY task_id"
+        ).fetchall()]
+        assert len(tasks) == 2
+        assert db.execute("SELECT COUNT(*) FROM fit_ap_resource_facts WHERE task_id IN (?,?)", tasks).fetchone() == (2,)
+    assert [read_collection_raw_evidence(view, task)[1] for task in tasks] == [first_payload, second_payload]
+    with closing(site._open("tasks")) as db:
+        assert db.execute(
+            "SELECT COUNT(*) FROM tasks t JOIN collection_admissions c USING(task_id) "
+            "WHERE c.operation='AC_FIT_AP_RESOURCES' AND t.state='COMPLETED'"
+        ).fetchone() == (2,)
+
+
 def test_retired_ac_keeps_machine_return_evidence_but_hides_dynamic_current(isolated):
     from threading import Event
     from types import SimpleNamespace
