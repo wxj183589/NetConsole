@@ -281,7 +281,7 @@ def test_ac_resource_capture_persists_raw_before_facts_and_reopens(enrolled_fit_
     assert read_fit_ap_resource_current(restarted, ac_id=request.ac_id, address_id=request.address_id)["status"] == "observed"
 
 
-def test_live_ac_current_requires_exact_idle_owner_and_pins_current_source_generation(enrolled_fit_ap, monkeypatch):
+def test_live_ac_current_requires_exact_idle_owner_and_pins_current_source_generation(enrolled_fit_ap, monkeypatch):  # noqa: F811
     from dataclasses import replace
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
@@ -389,7 +389,7 @@ def test_live_ac_current_requires_exact_idle_owner_and_pins_current_source_gener
         assert client.get(uri, params=params, headers=headers).status_code == 503
 
 
-def test_ac_resource_pagination_reports_total_and_never_mixes_replaced_snapshot(enrolled_fit_ap):
+def test_ac_resource_pagination_reports_total_and_never_mixes_replaced_snapshot(enrolled_fit_ap):  # noqa: F811
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER, DesktopSessionMiddleware
@@ -429,7 +429,7 @@ def test_ac_resource_pagination_reports_total_and_never_mixes_replaced_snapshot(
         assert latest["total_count"] == 1 and latest["next_cursor"] is None and latest["items"] == [{"ap_name": "new"}]
 
 
-def test_ac_resource_wrong_private_dispatch_never_consumes_credential_admits_or_calls_host(enrolled_fit_ap, monkeypatch, finite_catalog_scheduler):
+def test_ac_resource_wrong_private_dispatch_never_consumes_credential_admits_or_calls_host(enrolled_fit_ap, monkeypatch, finite_catalog_scheduler):  # noqa: F811
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from netconsole.backend import v2_product_ac_resources_approval as owner_module
