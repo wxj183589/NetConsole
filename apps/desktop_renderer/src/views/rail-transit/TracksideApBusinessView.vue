@@ -43,7 +43,7 @@ import type { SwitchLldpAssociation, SwitchLldpPage } from '../../api/v2SwitchLl
 import { getFitApOpticalPage } from '../../api/v2FitApOptical'
 import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
 import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
-import { getOpticalBatch, stopOpticalBatch, type OpticalBatchStatus } from '../../api/v2OpticalBatch'
+import { getOpticalBatch, startOpticalBatch, stopOpticalBatch, type OpticalBatchStatus } from '../../api/v2OpticalBatch'
 import { getTracksideApBusinessPage, getTracksideApInventorySummary, getTracksideApPlacement, getTracksideApSelection } from '../../api/v2TracksideAp'
 import { TRACKSIDE_AP_COLUMNS, TRACKSIDE_OPTICAL_EVIDENCE_LABELS, TRACKSIDE_ASSOCIATION_EVIDENCE_LABELS, countTracksidePageEvidence, tracksideApDisplayValue, tracksideApId, tracksideApPageTsv, tracksideApOpticalFactTsv,tracksideApWorkbookQuery } from '../../api/v2TracksideApScope'
 import type { TracksideApBusinessPage as NativeTracksidePage, TracksideApBusinessRow as NativeTracksideRow, TracksideApFilters, TracksideApInventorySummary, TracksideApOpticalFactExportRow, TracksideApPlacement, TracksideApOrganization, TracksideApSelection, TracksideApSelectionRole } from '../../api/v2TracksideApScope'
@@ -537,8 +537,8 @@ async function pollNativeOpticalBatch(scope: NonNullable<typeof nativeScope.valu
   } finally { if (batchPollController === controller) batchPollController = undefined }
 }
 async function runNativeOpticalBatch(targets: NativeApSelectionTarget[]) {
-  const scope = nativeScope.value, start = getPlatformAdapter().startV2OpticalBatch
-  if (!scope || !nativeOpticalBatchAvailable.value || !start || nativeBatchBusy.value || nativeCollectionBusy.value
+  const scope = nativeScope.value
+  if (!scope || !nativeOpticalBatchAvailable.value || nativeBatchBusy.value || nativeCollectionBusy.value
     || nativeOpticalReviewBusy.value || !targets.length || targets.length > 1000) return
   const key=nativeScopeKey.value,revision=++nativeBatchRevision
   invalidateNativeOpticalReview()
@@ -548,7 +548,7 @@ async function runNativeOpticalBatch(targets: NativeApSelectionTarget[]) {
   nativeBatchResults.value = targets.map(target => ({target,state:'waiting',status:'等待批量确认'}))
   nativeBatchNotice.value = '请确认所选管理地址及使用本机保存凭据，不再逐台输入。'
   try {
-    const result = await start(targets.map(t => ({device_id:t.deviceId,address_id:t.addressId,ac_id:t.acId,role:t.role,address:t.address})))
+    const result = await startOpticalBatch(targets.map(t => ({device_id:t.deviceId,address_id:t.addressId,ac_id:t.acId,role:t.role,address:t.address})))
     if (revision !== nativeBatchRevision || key !== nativeScopeKey.value || !pageActive.value) return
     if (result.status === 'accepted') {
       currentNativeBatchId.value = result.batchId
