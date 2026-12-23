@@ -252,29 +252,30 @@ class PersistentCatalogWriteOwner:
                     grant_id=None if grant_identity is None else grant_identity.file_id,
                     dependent_ids=dependent_ids, additive_verify=additive_verify,
                 )
-                yield session
-                if runtime is not None and session.receipt != self.receipt:
-                    try:
-                        runtime.accept_static_successor(self.receipt, session.receipt)
-                    except BaseException as exc:
-                        session.stop_unaccepted_successor()
-                        raise PersistentCatalogWriteBlocked(
-                            "ordinary metadata writer stopped after an unconfirmed successor"
-                        ) from exc
-                # Independently verify and release the retained dependent
-                # roster/receipt/marker handles before releasing the native
-                # primary guard. On an uncertain postcheck, block only the
-                # exact published primary marker; never rewrite a dependent.
                 try:
-                    dependencies.close()
-                except BaseException as exc:
+                    yield session
+                finally:
                     if runtime is not None and session.receipt != self.receipt:
-                        session.stop_unaccepted_successor()
-                        raise PersistentCatalogWriteBlocked(
-                            "ordinary metadata writer stopped after unconfirmed dependent postcheck"
-                        ) from exc
-                    raise
-
+                        try:
+                            runtime.accept_static_successor(self.receipt, session.receipt)
+                        except BaseException as exc:
+                            session.stop_unaccepted_successor()
+                            raise PersistentCatalogWriteBlocked(
+                                "ordinary metadata writer stopped after an unconfirmed successor"
+                            ) from exc
+                    # Independently verify and release the retained dependent
+                    # roster/receipt/marker handles before releasing the native
+                    # primary guard. On an uncertain postcheck, block only the
+                    # exact published primary marker; never rewrite a dependent.
+                    try:
+                        dependencies.close()
+                    except BaseException as exc:
+                        if runtime is not None and session.receipt != self.receipt:
+                            session.stop_unaccepted_successor()
+                            raise PersistentCatalogWriteBlocked(
+                                "ordinary metadata writer stopped after unconfirmed dependent postcheck"
+                            ) from exc
+                        raise
 
 @dataclass(slots=True)
 class PersistentCatalogWriteSession:
@@ -333,9 +334,9 @@ class PersistentCatalogWriteSession:
                 self._failed = True
                 return False
 
-    def mutate(self, operation, *, device_metadata=False):
+    def mutate(self, operation, *, device_metadata=False, managed_transfer=False):
         """Run one DB transaction and publish its generation under one native gate."""
-        if not callable(operation) or type(device_metadata) is not bool:
+        if not callable(operation) or type(device_metadata) is not bool or type(managed_transfer) is not bool:
             raise TypeError("persistent Catalog mutation requires a callable and exact metadata intent")
         with self._lock:
             self._ensure_open()
@@ -374,7 +375,7 @@ class PersistentCatalogWriteSession:
                     self._verify_dependent_namespace()
                     return result
                 except BaseException as exc:
-                    if device_metadata and not committed:
+                    if (device_metadata or managed_transfer) and not committed:
                         # A SQLite commit may finish before an operation raises.
                         # Only independently unchanged Static may remain READY.
                         try:

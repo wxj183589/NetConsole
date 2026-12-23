@@ -884,3 +884,66 @@ def test_ordinary_unused_organization_removal_keeps_exportable_highwater(admitte
         with site._open("static") as db:
             assert db.execute("SELECT org_id FROM organizations WHERE org_id=?",(unused,)).fetchone() is None
             assert db.execute("SELECT seq FROM sqlite_sequence WHERE name='organizations'").fetchone()[0]>highest
+
+
+@pytest.mark.parametrize("raw_failure",[False,True])
+def test_peer_static_successor_survives_later_raw_failure_and_exact_retry(admitted,monkeypatch,raw_failure):
+    from contextlib import closing
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer
+    from test_v2_machine_transfer import _resource, _fact
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+    owner=admitted.owner
+    with owner.metadata_writer().open(runtime=owner) as session:
+        def enroll(site):
+            peer=site.register_source("peer")
+            return peer,site.enroll_source_generation(peer)
+        peer,generation=session.mutate(enroll)
+    # Source generation enrollment is independent and existing Static digest
+    # intentionally excludes machine-local source internals.
+    old=owner.static_receipt
+    package=old.root.parent/"peer.zip"
+    data=b"switch inventory original"
+    resource=_resource(99,"new switch","switch","192.0.2.99",ports=["Gi1/0/1"])
+    fact=_fact(701,99,"SWITCH_PORT_INVENTORY","192.0.2.99",
+        [{"interface_name":"Gi1/0/1","status":"up"}],"raw/701.bin",data,200)
+    transfer.export_machine_return(package,site_id=old.site_id,source_id=peer,generation_id=generation,
+        base_revision=0,revision=1,resources=[resource],facts=[fact],raw={"raw/701.bin":data})
+    fault_point="_write_raw" if raw_failure else "_address_id"
+    original=getattr(transfer,fault_point)
+    monkeypatch.setattr(transfer,fault_point,lambda *a,**kw: (_ for _ in ()).throw(OSError("simulated later Raw failure")))
+    with pytest.raises(OSError,match="later Raw failure"):
+        with owner.metadata_writer().open(runtime=owner) as session:
+            transfer.import_machine_return(session.site,package,source_id=peer,generation_id=generation,
+                static_stage=lambda fn:session.mutate(fn,managed_transfer=True))
+    assert owner.static_receipt!=old
+    assert json.loads(admitted.marker.read_bytes())["state"]=="READY"
+    reopened=admitted.admission()
+    assert reopened.static_receipt==owner.static_receipt
+    pending=admitted.site.directory/"raw"/"machine-transfer"/"import-pending.json"
+    checkpoint=json.loads(pending.read_bytes())
+    mapped=checkpoint["bindings"][0][1]
+    with reopened.hold_site() as (site,_,__):
+        with closing(site._open("static")) as db:
+            assert db.execute("SELECT device_id,name FROM devices WHERE device_id=?",(mapped,)).fetchone()==(mapped,"new switch")
+    monkeypatch.setattr(transfer,fault_point,original)
+    if raw_failure:
+        # Known unfinished task admission remains safely stopped until
+        # exact task recovery can independently reconcile it.
+        before=pending.read_bytes()
+        with pytest.raises(ValueError,match="exact unfinished task blocked"):
+            with reopened.metadata_writer().open(runtime=reopened) as session:
+                transfer.import_machine_return(session.site,package,source_id=peer,generation_id=generation,
+                    static_stage=lambda fn:session.mutate(fn,managed_transfer=True))
+        assert pending.read_bytes()==before
+        assert reopened.static_receipt==owner.static_receipt
+        return
+    monkeypatch.setattr(transfer,"_resource_bindings",lambda *a:pytest.fail("Static identity replayed"))
+    with reopened.metadata_writer().open(runtime=reopened) as session:
+        report=transfer.import_machine_return(session.site,package,source_id=peer,generation_id=generation,
+            static_stage=lambda fn:session.mutate(fn,managed_transfer=True))
+    assert dict(report.device_bindings)=={99:mapped}
+    assert not pending.exists()
+    with reopened.metadata_writer().open(runtime=reopened) as session:
+        repeat=transfer.import_machine_return(session.site,package,source_id=peer,generation_id=generation,
+            static_stage=lambda fn:session.mutate(fn,managed_transfer=True))
+    assert not repeat.imported and repeat.task_bindings==report.task_bindings

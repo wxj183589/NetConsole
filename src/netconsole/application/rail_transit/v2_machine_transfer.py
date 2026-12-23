@@ -1978,9 +1978,11 @@ def _check_completed_return(site, host, package_id, fact, payload, record, *, so
 
 def import_machine_return(
     site, package_path: Path, *, source_id: int, generation_id: int, allowed_operations: frozenset[str] = _BASE_RETURN_OPERATIONS,
-    expected_package_id=None,
+    expected_package_id=None, static_stage=None,
 ) -> MachineImportReport:
     """Apply one slave return to a host with local integer IDs and idempotency."""
+    if static_stage is not None and not callable(static_stage):
+        raise TypeError("machine transfer Static stage must be the private writer callback")
     source_id, generation_id = _positive(source_id, "source_id"), _positive(generation_id, "generation_id")
     package_id, manifest, resources, facts, raw = _read_package(package_path)
     if expected_package_id is not None and package_id != expected_package_id:
@@ -2032,9 +2034,16 @@ def import_machine_return(
     _preflight_machine_metadata(site, source_id, generation_id, resources)
     with _hold_import_checkpoint(ledger_path, ledger, manifest, package_id) as checkpoint:
         if checkpoint.record["bindings"] is None:
-            bindings = _resource_bindings(site, source_id, generation_id, resources)
-            _apply_machine_metadata(site, bindings, resources)
-            checkpoint.update(bindings=[[remote, local] for remote, local in sorted(bindings.items())])
+            def publish_resources(candidate):
+                # Exact candidate is the same stopped-site owner throughout;
+                # checkpoint must be durable before the Static successor.
+                if candidate is not site:
+                    raise PermissionError("machine transfer Static writer site differs")
+                linked = _resource_bindings(candidate, source_id, generation_id, resources)
+                _apply_machine_metadata(candidate, linked, resources)
+                checkpoint.update(bindings=[[remote, local] for remote, local in sorted(linked.items())])
+                return linked
+            bindings = static_stage(publish_resources) if static_stage is not None and resources else publish_resources(site)
         else:
             bindings = _validate_import_bindings(site, source_id, generation_id, resources, checkpoint.record["bindings"])
             _apply_machine_metadata(site, bindings, resources, verify_only=True)

@@ -724,9 +724,9 @@ def _runtime_collection_transfer_command(message, *, runtime, destination, site_
                 or message["launch_id"] != launch_id or not runtime.matches(runtime.enrollment,launch_id)
                 or runtime.enrollment.site_id != site_id):
             raise PermissionError("runtime collection transfer scope declined")
-        with runtime.hold_site(static_write=not export, exclusive=True) as (site, root, held), runtime.hold_local_source(site) as identity:
-            candidate = PersistentIntegerSite(runtime.enrollment.root,site.site_id)
-            if export:
+        if export:
+            with runtime.hold_site(exclusive=True) as (site, root, held), runtime.hold_local_source(site) as identity:
+                candidate = PersistentIntegerSite(runtime.enrollment.root,site.site_id)
                 # The elected local machine source is protected independently
                 # of any peer source in Static. No message-supplied IDs.
                 @contextmanager
@@ -749,24 +749,31 @@ def _runtime_collection_transfer_command(message, *, runtime, destination, site_
                     capture_syslog_return=capture,hold_syslog_return=nullcontext,
                     capture_mr_mesh_return=capture,hold_mr_mesh_return=nullcontext)
                 status = json.loads(buffered.getvalue())["status"]
-            else:
-                path = destination.canonical_root/filename
-                # Pin the selected file against replacement during preflight and
-                # commit. The manifest chooses among pre-enrolled peer sources;
-                # it never creates one, authorizes another operation, or accepts
-                # this machine's own local source return.
-                handle,_ = _pin_raw_object(destination,path,held)
+        else:
+            path = destination.canonical_root/filename
+            # Keep precisely the user selected package pinned while the
+            # ordinary enrolled writer owns the exclusive stopped-site guard.
+            with ExitStack() as package_held:
+                handle,_ = _pin_raw_object(destination,path,package_held)
                 destination.api.snapshot_length(handle,16*1024*1024)
                 package,manifest,_resources,facts,_raw = _read_package(path)
                 source,generation = manifest["source_id"],manifest["generation_id"]
-                if (manifest["site_id"] != site_id or source == identity.source_id or not facts
-                        or any(fact["operation"] != operation for fact in facts)):
+                if manifest["site_id"] != site_id or not facts or any(fact["operation"] != operation for fact in facts):
                     raise PermissionError("selected package is not an enrolled peer collection return")
-                with closing(site._open("static")) as db:
-                    if db.execute("SELECT 1 FROM source_generations WHERE source_id=? AND generation_id=? AND generation_id=(SELECT max(generation_id) FROM source_generations WHERE source_id=?)", (source,generation,source)).fetchone() is None:
-                        raise PermissionError("selected peer generation is not currently enrolled")
-                import_machine_return(candidate,path,source_id=source,generation_id=generation,
-                    allowed_operations=frozenset({operation}),expected_package_id=package)
+                with runtime.metadata_writer().open(runtime=runtime) as session:
+                    candidate=session.site
+                    from threading import Event
+                    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+                    proof_site = _ReadOnlySite(candidate.directory,candidate.site_id,Event())
+                    with runtime.hold_local_source(proof_site) as identity:
+                        if source == identity.source_id or not running():
+                            raise PermissionError("selected peer is local or current runtime stopped")
+                        with closing(candidate._open("static")) as db:
+                            if db.execute("SELECT 1 FROM source_generations WHERE source_id=? AND generation_id=? AND generation_id=(SELECT max(generation_id) FROM source_generations WHERE source_id=?)", (source,generation,source)).fetchone() is None:
+                                raise PermissionError("selected peer generation is not currently enrolled")
+                        import_machine_return(candidate,path,source_id=source,generation_id=generation,
+                            allowed_operations=frozenset({operation}),expected_package_id=package,
+                            static_stage=lambda operation: session.mutate(operation,managed_transfer=True))
         _event(output,event,request_id=request_id,status=status if export else "imported")
     except MachineMetadataUpgradeRequired:
         _event(output,event,request_id=request_id,status="metadata_upgrade_required")
