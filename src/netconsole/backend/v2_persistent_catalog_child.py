@@ -267,10 +267,18 @@ def _machine_filename(value: object) -> str:
 
 def _machine_resources(site: PersistentIntegerSite) -> list[dict[str, object]]:
     from netconsole.repositories.v2_static_resource_pack import UnsupportedStaticMetadataTransfer
+    from netconsole.repositories.v2_integer_foundation import _DEVICE_METADATA_DDL, _verify_exact_table
+    from netconsole.application.rail_transit.v2_machine_transfer import _normalize_resource_metadata
+    metadata = {}
     with closing(site._open("static")) as db:
         db.execute("BEGIN")
         if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device_metadata'").fetchone():
-            raise UnsupportedStaticMetadataTransfer("machine resource delta does not contain device metadata; use full Static snapshot")
+            _verify_exact_table(db,"device_metadata",_DEVICE_METADATA_DDL,"Static device archive metadata")
+            for row in db.execute("SELECT m.device_id,m.vendor,m.model,m.serial,m.source,m.updated_at_ns,d.retired FROM device_metadata m JOIN devices d ON d.device_id=m.device_id"):
+                if row[-1]:
+                    raise UnsupportedStaticMetadataTransfer("retired device metadata requires full Static snapshot; no source field omitted")
+                metadata[row[0]] = _normalize_resource_metadata(dict(zip(
+                    ("vendor","model","serial","source","updated_at_ns"),row[1:-1],strict=True)))
         devices = db.execute(
             "SELECT device_id,name,kind,org_id,retired FROM devices WHERE retired=0 ORDER BY device_id",
         ).fetchall()
@@ -293,6 +301,7 @@ def _machine_resources(site: PersistentIntegerSite) -> list[dict[str, object]]:
             "name": name, "kind": kind, "org_id": org_id,
             "primary_address": addresses.get((device_id, "PRIMARY")), "backup_address": addresses.get((device_id, "BACKUP")),
             "controller_local_id": controllers.get(device_id), "ports": ports.get(device_id, []),
+            **({"device_metadata": metadata[device_id]} if device_id in metadata else {}),
         })
     return resources
 
@@ -345,6 +354,8 @@ def _machine_export_delta(destination, site_id: int, source_id: int, generation_
         old, new = previous.get(local_id), current_by_id.get(local_id)
         if old == new:
             continue
+        if old is not None and "device_metadata" in old and new is not None and "device_metadata" not in new:
+            raise ValueError("machine transfer confirmed device metadata disappeared; no implicit deletion")
         if new is None:
             changes.append({
                 "op": "retire", "local_id": local_id, "expected_revision": previous_revision,

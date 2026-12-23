@@ -1103,3 +1103,95 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
     assert document["summary"]=={"items":2,"facts":2,"complete_committed_range":True}
     assert {item["facts"][0]["mapping_state"] for item in document["items"]}=={"MAPPED","UNMAPPED"}
     assert all(item["origin"]=="MACHINE_RETURN" and item["raw"]["encoding"]=="MACHINE_RETURN_CONTAINER" for item in document["items"])
+
+
+def test_confirmed_archive_metadata_versioned_actual_export_and_host_conflict_preflight(isolated):
+    from netconsole.backend import v2_persistent_catalog_child as child
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer
+    from types import SimpleNamespace
+    from io import StringIO
+    for name in ("sender","host","exchange"):
+        (isolated/name).mkdir()
+    sender=foundation.initialize_integer_site(isolated/"sender",510)
+    host=foundation.initialize_integer_site(isolated/"host",510)
+    source=host.register_source("site-source")
+    generation=host.enroll_source_generation(source)
+    host.register_device("host existing",kind="other")
+    remote=sender.save_device("remote-device",kind="switch",primary_address="192.0.2.50")
+    meta={"vendor":"Vendor","model":"Model","serial":"SN-1","source":"USER_CONFIRMED","updated_at_ns":100}
+    with closing(sender._open("static",writable=True)) as db,db:
+        db.execute(foundation._DEVICE_METADATA_DDL)
+        db.execute("INSERT INTO device_metadata VALUES(?,?,?,?,?,?)",(remote,*meta.values()))
+    destination=SimpleNamespace(canonical_root=isolated/"exchange")
+    launch="a"*32; result=StringIO()
+    assert child._machine_export_command({"command":"export-machine-transfer","request_id":"b"*32,"site_id":510,"launch_id":launch,"filename":"return.zip"},
+        destination=destination,site=sender,site_id=510,launch_id=launch,source_id=source,generation_id=generation,output=result)
+    package=destination.canonical_root/"return.zip"
+    assert package.exists(),result.getvalue()
+    _,manifest,resources,_,_=transfer._read_package(package)
+    assert manifest["schema"]==2 and resources[0]["device_metadata"]==meta
+    before=(host.directory/"static.sqlite3").read_bytes()
+    with pytest.raises(ValueError,match="not enabled"):
+        import_machine_return(host,package,source_id=source,generation_id=generation)
+    assert (host.directory/"static.sqlite3").read_bytes()==before
+    with closing(host._open("static",writable=True)) as db,db:
+        db.execute(foundation._DEVICE_METADATA_DDL)
+    report=import_machine_return(host,package,source_id=source,generation_id=generation)
+    mapped=dict(report.device_bindings)[remote]
+    assert mapped!=remote
+    with closing(host._open("static")) as db:
+        assert transfer._archive_metadata_record(db,mapped)==meta
+    assert not import_machine_return(host,package,source_id=source,generation_id=generation).imported
+    # Older legal schema-1 source changes never implicitly erase archive fields.
+    legacy=destination.canonical_root/"legacy.zip"
+    export_machine_return(legacy,site_id=510,source_id=source,generation_id=generation,base_revision=1,revision=2,
+                          resources=[_resource(remote,"renamed","switch","192.0.2.50")],facts=[],raw={})
+    assert transfer._read_package(legacy)[1]["schema"]==1
+    import_machine_return(host,legacy,source_id=source,generation_id=generation)
+    conflict=destination.canonical_root/"conflict.zip"
+    export_machine_return(conflict,site_id=510,source_id=source,generation_id=generation,base_revision=2,revision=3,
+                          resources=[_resource(77,"must not write","other","192.0.2.77"),
+                                     {**_resource(remote,"conflict","switch","192.0.2.50"),
+                                      "device_metadata":{**meta,"model":"different","updated_at_ns":999}}],facts=[],raw={})
+    before=(host.directory/"static.sqlite3").read_bytes()
+    with pytest.raises(ValueError,match="conflicting independently"):
+        import_machine_return(host,conflict,source_id=source,generation_id=generation)
+    assert (host.directory/"static.sqlite3").read_bytes()==before
+    with closing(host._open("static")) as db:
+        assert transfer._archive_metadata_record(db,mapped)==meta
+    with pytest.raises(ValueError,match="user confirmed"):
+        transfer._normalize_resource({**_resource(remote,"bad","switch","192.0.2.50"),
+            "device_metadata":{**meta,"source":"GUESSED"}})
+
+
+def test_archive_metadata_import_interruption_preserves_exact_source_and_refuses_changed_checkpoint(isolated,monkeypatch):
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer
+    (isolated/"host").mkdir()
+    host=foundation.initialize_integer_site(isolated/"host",511)
+    source=host.register_source("site-source"); generation=host.enroll_source_generation(source)
+    with closing(host._open("static",writable=True)) as db,db:
+        db.execute(foundation._DEVICE_METADATA_DDL)
+    metadata={"vendor":"Vendor","model":None,"serial":None,"source":"USER_CONFIRMED","updated_at_ns":121}
+    package=isolated/"exchange"/"metadata.zip"
+    export_machine_return(package,site_id=511,source_id=source,generation_id=generation,base_revision=0,revision=1,
+                          resources=[{**_resource(99,"remote","switch","192.0.2.99"),"device_metadata":metadata}],facts=[],raw={})
+    original=transfer._write_ledger
+    monkeypatch.setattr(transfer,"_write_ledger",lambda *a: (_ for _ in ()).throw(OSError("interrupted ledger")))
+    with pytest.raises(OSError,match="interrupted ledger"):
+        import_machine_return(host,package,source_id=source,generation_id=generation)
+    pending=host.directory/"raw"/"machine-transfer"/"import-pending.json"
+    mapped=json.loads(pending.read_bytes())["bindings"][0][1]
+    with closing(host._open("static")) as db:
+        assert transfer._archive_metadata_record(db,mapped)==metadata
+    monkeypatch.setattr(transfer,"_write_ledger",original)
+    monkeypatch.setattr(transfer,"_resource_bindings",lambda *a:pytest.fail("replayed existing identity"))
+    with closing(host._open("static",writable=True)) as db,db:
+        db.execute("UPDATE device_metadata SET model='host edit' WHERE device_id=?",(mapped,))
+    prior=pending.read_bytes()
+    with pytest.raises(ValueError,match="conflicting independently"):
+        import_machine_return(host,package,source_id=source,generation_id=generation)
+    assert pending.read_bytes()==prior
+    with closing(host._open("static",writable=True)) as db,db:
+        db.execute("UPDATE device_metadata SET model=NULL WHERE device_id=?",(mapped,))
+    result=import_machine_return(host,package,source_id=source,generation_id=generation)
+    assert dict(result.device_bindings)=={99:mapped} and not pending.exists()

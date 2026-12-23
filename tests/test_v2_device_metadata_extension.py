@@ -81,8 +81,7 @@ def test_metadata_extension_verified_backup_full_snapshot_and_cold_readback(admi
     with pytest.raises(ValueError,match="does not contain"):
         _resource_rows(payload,site_id=old.site_id)
     from netconsole.backend.v2_persistent_catalog_child import _machine_resources
-    with pytest.raises(ValueError,match="does not contain"):
-        _machine_resources(site)
+    assert _machine_resources(site)[0]["device_metadata"]["source"]=="USER_CONFIRMED"
     # Exact full snapshot import into a clean isolated root, not a history migration.
     target=old.root.parent/"metadata-import"
     target.mkdir()

@@ -123,8 +123,21 @@ def _zip_info(name: str) -> ZipInfo:
     return info
 
 
+def _normalize_resource_metadata(value):
+    if type(value) is not dict or set(value) != {"vendor","model","serial","source","updated_at_ns"}:
+        raise ValueError("invalid confirmed machine device archive metadata")
+    if value["source"] != "USER_CONFIRMED":
+        raise ValueError("machine device archive metadata must be user confirmed")
+    for key in ("vendor","model","serial"):
+        field = value[key]
+        if field is not None and (type(field) is not str or not 1 <= len(field) <= 255 or
+                field != field.strip() or any(ord(c) < 32 or ord(c) == 127 for c in field)):
+            raise ValueError("invalid machine device archive text")
+    return {**value, "updated_at_ns": _positive(value["updated_at_ns"], "metadata updated_at_ns")}
+
+
 def _normalize_resource(item: object) -> dict[str, object]:
-    if type(item) is not dict or set(item) != _RESOURCE_KEYS:
+    if type(item) is not dict or set(item) not in (_RESOURCE_KEYS, _RESOURCE_KEYS | {"device_metadata"}):
         raise ValueError("invalid V2 machine resource change")
     _reject_uuid_fields(item)
     op = item["op"]
@@ -135,9 +148,13 @@ def _normalize_resource(item: object) -> dict[str, object]:
     if type(expected) is not int or expected < 0:
         raise ValueError("invalid resource expected revision")
     if op == "retire":
+        if "device_metadata" in item:
+            raise ValueError("retirement cannot mutate device archive metadata")
         if any(item[key] is not None for key in ("name", "kind", "org_id", "primary_address", "backup_address", "controller_local_id")) or item["ports"] != []:
             raise ValueError("retire resource must not carry mutable fields")
         return {**item, "local_id": local_id, "expected_revision": expected}
+    if "device_metadata" in item:
+        item = {**item, "device_metadata": _normalize_resource_metadata(item["device_metadata"])}
     name = item["name"]
     if type(name) is not str or not 1 <= len(name.strip()) <= 255 or "\0" in name:
         raise ValueError("invalid resource name")
@@ -991,6 +1008,8 @@ def _planned_machine_return(*, site_id, source_id, generation_id, base_revision,
     if type(facts) is not list or len(facts) > MAX_FACTS or not (resources or facts):
         raise ValueError("machine transfer requires a bounded resource or Fact delta")
     normalized_resources = [_normalize_resource(item) for item in resources]
+    if len({item["local_id"] for item in normalized_resources}) != len(normalized_resources):
+        raise ValueError("machine transfer contains duplicate resource identities")
     normalized_facts = [_normalize_fact(item) for item in facts]
     if (
         len({item["remote_task_id"] for item in normalized_facts}) != len(normalized_facts)
@@ -1020,7 +1039,7 @@ def _planned_machine_return(*, site_id, source_id, generation_id, base_revision,
         raise ValueError("machine transfer contains unreferenced Raw")
     raw_items.sort()
     manifest = _canonical({
-        "kind": "netconsole-v2-machine-transfer", "schema": 1, "site_id": site_id,
+        "kind": "netconsole-v2-machine-transfer", "schema": 2 if any("device_metadata" in row for row in normalized_resources) else 1, "site_id": site_id,
         "source_id": source_id, "generation_id": generation_id, "base_revision": base_revision,
         "revision": revision, "resource_count": len(normalized_resources), "fact_count": len(normalized_facts),
     })
@@ -1091,7 +1110,7 @@ def _read_package(path: Path) -> tuple[str, dict, list[dict], list[dict], dict[s
             manifest, resources, facts = json.loads(manifest_raw), json.loads(resources_raw), json.loads(facts_raw)
         except (UnicodeDecodeError, json.JSONDecodeError, RecursionError) as exc:
             raise ValueError("machine transfer JSON is invalid") from exc
-        if type(manifest) is not dict or set(manifest) != _MANIFEST_KEYS or manifest.get("kind") != "netconsole-v2-machine-transfer" or manifest.get("schema") != 1:
+        if type(manifest) is not dict or set(manifest) != _MANIFEST_KEYS or manifest.get("kind") != "netconsole-v2-machine-transfer" or type(manifest.get("schema")) is not int or manifest["schema"] not in (1,2):
             raise ValueError("unrecognized V2 machine transfer manifest")
         _reject_uuid_fields(manifest)
         manifest = {**manifest, "site_id": _positive(manifest["site_id"], "manifest site_id"),
@@ -1104,6 +1123,10 @@ def _read_package(path: Path) -> tuple[str, dict, list[dict], list[dict], dict[s
         if type(facts) is not list or len(facts) != manifest["fact_count"] or len(facts) > MAX_FACTS or not (resources or facts):
             raise ValueError("machine transfer fact count is invalid")
         resources = [_normalize_resource(item) for item in resources]
+        if len({item["local_id"] for item in resources}) != len(resources):
+            raise ValueError("machine transfer contains duplicate resource identities")
+        if manifest["schema"] != (2 if any("device_metadata" in item for item in resources) else 1):
+            raise ValueError("machine transfer metadata version does not match the resources")
         facts = [_normalize_fact(item) for item in facts]
         if (
             len({item["remote_task_id"] for item in facts}) != len(facts)
@@ -1300,6 +1323,57 @@ def _device_address_conflict(site, address: str, local_id: int | None = None) ->
         row = db.execute("SELECT device_id FROM management_addresses WHERE address=?", (address,)).fetchone()
     if row is not None and row[0] != local_id:
         raise ValueError("incoming resource address conflicts with a different host device")
+
+
+def _archive_metadata_record(db, device_id):
+    row = db.execute("SELECT vendor,model,serial,source,updated_at_ns FROM device_metadata WHERE device_id=?", (device_id,)).fetchone()
+    return None if row is None else _normalize_resource_metadata(dict(zip(
+        ("vendor","model","serial","source","updated_at_ns"), row, strict=True)))
+
+
+def _preflight_machine_metadata(site, source_id, generation_id, resources):
+    """Before any resource write, require host table and no competing confirmation."""
+    selected = [item for item in resources if "device_metadata" in item]
+    if not selected:
+        return
+    from netconsole.repositories.v2_integer_foundation import _DEVICE_METADATA_DDL, _verify_exact_table
+    with closing(site._open("static")) as db:
+        db.execute("BEGIN")
+        if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device_metadata'").fetchone() is None:
+            raise ValueError("host device archive extension is not enabled; configure it safely before import")
+        _verify_exact_table(db,"device_metadata",_DEVICE_METADATA_DDL,"Static device archive metadata")
+        mapped_metadata = {}
+        for item in selected:
+            mapped = site.resolve_source_device(SourceDeviceKey(source_id,generation_id,item["local_id"]))
+            if mapped is not None:
+                if mapped in mapped_metadata and mapped_metadata[mapped] != item["device_metadata"]:
+                    raise ValueError("conflicting source mappings for device archive metadata; no import applied")
+                mapped_metadata[mapped] = item["device_metadata"]
+                previous = _archive_metadata_record(db,mapped)
+                if previous is not None and previous != item["device_metadata"]:
+                    raise ValueError("conflicting independently confirmed device archive metadata; no import applied")
+
+
+def _apply_machine_metadata(site, bindings, resources, *, verify_only=False):
+    """Single metadata transaction after independently mapped resource IDs."""
+    selected = [item for item in resources if "device_metadata" in item]
+    if not selected:
+        return
+    from netconsole.repositories.v2_integer_foundation import _DEVICE_METADATA_DDL, _verify_exact_table
+    with closing(site._open("static", writable=not verify_only)) as db, db:
+        db.execute("BEGIN" if verify_only else "BEGIN IMMEDIATE")
+        _verify_exact_table(db,"device_metadata",_DEVICE_METADATA_DDL,"Static device archive metadata")
+        for item in selected:
+            mapped = bindings[item["local_id"]]
+            expected = item["device_metadata"]
+            previous = _archive_metadata_record(db,mapped)
+            if previous is None and not verify_only:
+                db.execute("INSERT INTO device_metadata(device_id,vendor,model,serial,source,updated_at_ns) VALUES(?,?,?,?,?,?)",
+                           (mapped,*(expected[k] for k in ("vendor","model","serial","source","updated_at_ns"))))
+            elif previous != expected:
+                raise ValueError("machine device archive conflict or completed metadata changed")
+            if _archive_metadata_record(db,mapped) != expected:
+                raise ValueError("machine device archive readback differs")
 
 
 def _resource_bindings(site, source_id: int, generation_id: int, resources: list[dict[str, object]]) -> dict[int, int]:
@@ -1807,12 +1881,15 @@ def import_machine_return(
     }
     if any(fact["remote_task_id"] in already_returned for fact in facts):
         raise ValueError("machine transfer task was already returned in an earlier revision")
+    _preflight_machine_metadata(site, source_id, generation_id, resources)
     with _hold_import_checkpoint(ledger_path, ledger, manifest, package_id) as checkpoint:
         if checkpoint.record["bindings"] is None:
             bindings = _resource_bindings(site, source_id, generation_id, resources)
+            _apply_machine_metadata(site, bindings, resources)
             checkpoint.update(bindings=[[remote, local] for remote, local in sorted(bindings.items())])
         else:
             bindings = _validate_import_bindings(site, source_id, generation_id, resources, checkpoint.record["bindings"])
+            _apply_machine_metadata(site, bindings, resources, verify_only=True)
         publication = _IntegerPublicationSite(site)
         host = _ReadOnlySite(site.directory, site.site_id, __import__("threading").Event())
         completed = checkpoint.record["tasks"]
