@@ -294,7 +294,7 @@ def test_switch_port_capture_keeps_all_raw_multi_neighbor_reports_without_last_w
     assert duplicate["neighbor_mac"] == "0011.2233.4455"
 
 
-def test_live_switch_port_current_uses_only_exact_idle_owner_and_pinned_dynamic(switch_site, monkeypatch):
+def test_live_switch_port_current_uses_only_exact_idle_owner_and_pinned_dynamic(switch_site, monkeypatch, finite_catalog_scheduler):
     from contextlib import contextmanager
     from dataclasses import replace
     from types import SimpleNamespace
@@ -354,7 +354,7 @@ def test_live_switch_port_current_uses_only_exact_idle_owner_and_pinned_dynamic(
                                  evidence="a"*64, ports=({"interface_name": "GE1/0/1", "link_status": "UP"},))
     app = FastAPI()
     app.add_middleware(DesktopSessionMiddleware, token=token)
-    install_persistent_switch_ports_route(app, static_only, launch, owner=owner)
+    install_persistent_switch_ports_route(app, static_only, launch, owner=owner, scheduler=finite_catalog_scheduler)
     params = {"site_id": str(site.site_id), "requested_launch_id": launch,
               "device_id": str(device_id), "address_id": str(address_id)}
     headers = {DESKTOP_SESSION_HEADER: token}

@@ -388,7 +388,7 @@ def test_live_ac_current_requires_exact_idle_owner_and_pins_current_source_gener
     with TestClient(no_owner) as client:
         assert client.get(uri, params=params, headers=headers).status_code == 503
 
-def test_ac_resource_wrong_private_dispatch_never_consumes_credential_admits_or_calls_host(enrolled_fit_ap, monkeypatch):
+def test_ac_resource_wrong_private_dispatch_never_consumes_credential_admits_or_calls_host(enrolled_fit_ap, monkeypatch, finite_catalog_scheduler):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from netconsole.backend import v2_product_ac_resources_approval as owner_module
@@ -434,7 +434,7 @@ def test_ac_resource_wrong_private_dispatch_never_consumes_credential_admits_or_
     live = _ReadOnlySite(site.directory, site.site_id, Event(), domains=("static",))
     app = FastAPI()
     app.add_middleware(DesktopSessionMiddleware, token=token)
-    install_persistent_ac_resource_route(app, live, launch, owner=owner)
+    install_persistent_ac_resource_route(app, live, launch, owner=owner, scheduler=finite_catalog_scheduler)
     params = {"site_id": str(site.site_id), "requested_launch_id": launch,
               "ac_id": str(ac_id), "address_id": str(address)}
     headers = {DESKTOP_SESSION_HEADER: token}

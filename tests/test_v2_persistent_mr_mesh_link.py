@@ -454,7 +454,7 @@ def formal_mr_owner(native_mr, monkeypatch, tmp_path):
     return site, slot, raw, receipt_file, events, record, host, bind
 
 
-def test_formal_mr_owner_route_exact_scope_durable_completion_and_no_replay(formal_mr_owner):
+def test_formal_mr_owner_route_exact_scope_durable_completion_and_no_replay(formal_mr_owner, finite_catalog_scheduler):
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
     from netconsole.backend.v2_persistent_mr_mesh_link import install_persistent_mr_mesh_collect_route
@@ -468,7 +468,7 @@ def test_formal_mr_owner_route_exact_scope_durable_completion_and_no_replay(form
         return await call_next(request)
 
     view = _ReadOnlySite(site.directory, site.site_id, Event())
-    install_persistent_mr_mesh_collect_route(app, view, "a"*32, owner=owner)
+    install_persistent_mr_mesh_collect_route(app, view, "a"*32, owner=owner, scheduler=finite_catalog_scheduler)
     client = TestClient(app)
     url = "/api/v2/integer/catalog/mr-mesh-link/collect"
     params = {"site_id": "8", "requested_launch_id": "a"*32,
