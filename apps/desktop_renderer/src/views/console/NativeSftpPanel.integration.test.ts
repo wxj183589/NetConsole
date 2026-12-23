@@ -2,11 +2,12 @@
 import { mount, flushPromises } from '@vue/test-utils'
 import { defineComponent } from 'vue'
 import { expect,it,vi } from 'vitest'
-const m=vi.hoisted(()=>({api:vi.fn(),download:vi.fn(),upload:vi.fn(),launch:'a'.repeat(32)}))
+const m=vi.hoisted(()=>({api:vi.fn(),download:vi.fn(),upload:vi.fn(),mkdir:vi.fn(),prompt:vi.fn(),launch:'a'.repeat(32)}))
 vi.mock('../../platform/runtime',()=>({
   getRuntimeConfig:()=>({v2RuntimeTerminal:true,integerPersistentReadOnly:{siteId:'7',launchId:m.launch}}),
-  getPlatformAdapter:()=>({downloadV2NativeSftp:m.download,uploadV2NativeSftp:m.upload}),
+  getPlatformAdapter:()=>({downloadV2NativeSftp:m.download,uploadV2NativeSftp:m.upload,mkdirV2NativeSftp:m.mkdir}),
 }))
+vi.mock('element-plus',async original=>({...await original<typeof import('element-plus')>(),ElMessageBox:{prompt:m.prompt}}))
 vi.mock('../../api/client',()=>({apiRequest:m.api}))
 import NativeSftpPanel from './NativeSftpPanel.vue'
 import SftpFileTable from './SftpFileTable.vue'
@@ -44,5 +45,24 @@ it('uses original mature file table and exact native SSH scope for browse then s
     await flushPromises()
     expect(m.upload).toHaveBeenCalledExactlyOnceWith({handle:'9',remoteDirectory:'/home'})
     expect(wrapper.text()).toContain('远程新文件已上传并校验')
+    m.prompt.mockResolvedValue({value:'new dir'})
+    m.mkdir.mockResolvedValue({status:'created'})
+    await wrapper.findAll('button').find(button=>button.text()==='新建目录')!.trigger('click')
+    await flushPromises()
+    expect(m.mkdir).toHaveBeenCalledExactlyOnceWith({handle:'9',remoteDirectory:'/home',name:'new dir'})
+    expect(wrapper.text()).toContain('远程新目录已创建并确认')
+    m.prompt.mockRejectedValueOnce('cancel')
+    await wrapper.findAll('button').find(button=>button.text()==='新建目录')!.trigger('click')
+    await flushPromises()
+    expect(m.mkdir).toHaveBeenCalledTimes(1)
+    let finishPrompt!:(value:{value:string})=>void
+    m.prompt.mockImplementationOnce(()=>new Promise(resolve=>{finishPrompt=resolve}))
+    await wrapper.findAll('button').find(button=>button.text()==='新建目录')!.trigger('click')
+    await wrapper.setProps({scope:{siteId:'8',launchId:'d'.repeat(32)}})
+    finishPrompt({value:'stale dir'})
+    await flushPromises()
+    expect(m.mkdir).toHaveBeenCalledTimes(1)
+
+
   }finally{wrapper.unmount()}
 })

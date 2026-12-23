@@ -122,3 +122,14 @@ export async function uploadNativeSftp(scope:NativeTerminalScope,handle:number|s
   if(!['uploaded','cancelled','exists','failed','unconfirmed'].includes(result.status))throw new Error('文件上传未确认')
   return result.status
 }
+
+export async function mkdirNativeSftp(scope:NativeTerminalScope,handle:number|string,remoteDirectory:string,name:string) {
+  ensureScope(scope)
+  if(!validId(handle))throw new Error('终端连接无效')
+  const action=getPlatformAdapter().mkdirV2NativeSftp
+  if(!action)throw new Error('原生SFTP新建目录不可用')
+  const result=await action({handle:String(handle),remoteDirectory,name})
+  ensureScope(scope)
+  if(!['created','cancelled','exists','failed','unconfirmed'].includes(result.status))throw new Error('目录创建未确认')
+  return result.status
+}

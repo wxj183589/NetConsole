@@ -117,6 +117,14 @@ def install_persistent_terminal_routes(app:FastAPI,site,launch_id,*,owner:Produc
             **_NO_STORE,"X-NetConsole-Content-Sha256":result.sha256,
         })
 
+    @app.post(path+"/{handle}/sftp/mkdir")
+    def sftp_mkdir(request:Request,response:Response,site_id:str,requested_launch_id:str,handle:str):
+        check(request,response,site_id,requested_launch_id)
+        if request.headers.get("content-length") not in (None,"0") or "transfer-encoding" in request.headers:
+            raise HTTPException(400,"private directory action takes no renderer body",headers=_NO_STORE)
+        result=perform(lambda:owner.create_sftp_directory(request.headers.get("x-netconsole-sftp-mkdir-request"),_id(handle)))
+        return {**binding,**result}
+
     @app.post(path+"/{handle}/sftp/upload")
     async def sftp_upload(request:Request,response:Response,site_id:str,requested_launch_id:str,handle:str):
         from netconsole.application.rail_transit.v2_native_sftp import MAX_UPLOAD_BYTES

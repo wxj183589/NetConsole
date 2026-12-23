@@ -26,6 +26,7 @@ import { bindCatalogWindowTitle, catalogCollectorSourcePreparationMenu, catalogN
 import { promptFitApCredential } from './fit-ap-credential-dialog'
 import { saveNativeSftpDownload } from '../../scripts/persistent-sftp-download.mjs'
 import { uploadNativeSftpFile } from '../../scripts/persistent-sftp-upload.mjs'
+import { createNativeSftpDirectory } from '../../scripts/persistent-sftp-directory.mjs'
 import { saveNativeConfigExport, validateNativeConfigExport } from '../../scripts/persistent-config-export.mjs'
 import { BackendDownloadManager } from './backend-download'
 import { GrantedPathRegistry } from './path-access'
@@ -47,6 +48,7 @@ const localSshChannel = 'netconsole:v2-catalog:configure-ssh'
 const nativeTerminalChannel = 'netconsole:v2-catalog:native-terminal'
 const nativeSftpDownloadChannel = 'netconsole:v2-catalog:sftp-download'
 const nativeSftpUploadChannel = 'netconsole:v2-catalog:sftp-upload'
+const nativeSftpDirectoryChannel = 'netconsole:v2-catalog:sftp-mkdir'
 const nativeConfigExportChannel = 'netconsole:v2-catalog:config-export'
 type ProductNativeCollectionOperation = V2NativeCollectionOperation | 'switch-port-inventory'
 type ProductNativeCollectionRequest = Omit<V2NativeCollectionRequest, 'operation'> & {
@@ -1175,6 +1177,21 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
     try{return {status:await pending}}
     finally{if(fileActionPending===pending)fileActionPending=undefined}
   })
+  ipcMain.handle(nativeSftpDirectoryChannel,async(event,value:unknown)=>{
+    requireShell(event)
+    if(surface!=='product'||owned.copyReadonly||!owned.runtimeTerminalEnabled||!owned.prepareRuntimeSftpDirectory||fileActionBusy())
+      throw new Error('当前产品 SFTP 目录新建不可用')
+    const request=value as {handle:string;remoteDirectory:string;name:string}
+    if(!request||typeof request!=='object'||Object.keys(request).sort().join(',')!=='handle,name,remoteDirectory'
+      ||typeof request.handle!=='string'||typeof request.remoteDirectory!=='string'||typeof request.name!=='string')throw new Error('SFTP 目录选择无效')
+    const pending=createNativeSftpDirectory({owned,handle:request.handle,remoteDirectory:request.remoteDirectory,name:request.name,isCurrent,
+      confirm:async({remotePath,address,role})=>(await dialog.showMessageBox(window,{type:'question',title:'新建远程目录',
+        message:`SSH ${address}（${role==='PRIMARY'?'主管理地址':'备用管理地址'}）`,detail:`将在所选远程路径新建一个目录：\n${remotePath}\n不会创建父目录、覆盖、删除或改名。`,
+        buttons:['取消','确认新建'],defaultId:0,cancelId:0})).response===1})
+    fileActionPending=pending
+    try{return {status:await pending}}
+    finally{if(fileActionPending===pending)fileActionPending=undefined}
+  })
   ipcMain.handle(nativeSftpUploadChannel,async(event,value:unknown)=>{
     requireShell(event)
     if(surface!=='product'||owned.copyReadonly||!owned.runtimeTerminalEnabled||!owned.prepareRuntimeSftpUpload||fileActionBusy())
@@ -1261,6 +1278,7 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
     ipcMain.removeHandler(nativeTerminalChannel)
     ipcMain.removeHandler(nativeSftpDownloadChannel)
     ipcMain.removeHandler(nativeSftpUploadChannel)
+    ipcMain.removeHandler(nativeSftpDirectoryChannel)
     ipcMain.removeHandler(nativeConfigExportChannel)
     ipcMain.removeHandler(DESKTOP_IPC.downloadBackendResource)
     ipcMain.removeHandler(DESKTOP_IPC.writeClipboardText)

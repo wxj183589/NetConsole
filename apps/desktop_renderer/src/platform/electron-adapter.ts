@@ -46,6 +46,7 @@ export function createElectronAdapter(bridge: NetConsoleDesktopBridge): Platform
       if(!bridge.exportV2ConfigSnapshot)throw new Error('V2 配置导出不可用')
       return bridge.exportV2ConfigSnapshot(request)
     },
+    mkdirV2NativeSftp: async request=>{if(!bridge.mkdirV2NativeSftp)throw new Error("V2 SFTP新建目录不可用");return bridge.mkdirV2NativeSftp(request)},
     uploadV2NativeSftp: async request => {
       if (!bridge.uploadV2NativeSftp) throw new Error("V2 SFTP 上传不可用")
       return bridge.uploadV2NativeSftp(request)

@@ -82,6 +82,8 @@ class ProductRuntimeTerminal:
         self._stopping = False
         self._sftp_uploads = {}
         self._sftp_upload_seen = set()
+        self._sftp_directories={}
+        self._sftp_directory_seen=set()
 
     def selection(self, device_id, address_id, protocol):
         require_id(device_id); require_id(address_id)
@@ -270,6 +272,43 @@ class ProductRuntimeTerminal:
             except NativeSftpUploadUnconfirmed:
                 return {"status":"unconfirmed"}
 
+    def prepare_sftp_directory(self,request_id,handle,directory,name):
+        if type(request_id) is not str or re.fullmatch("[a-f0-9]{32}",request_id) is None:
+            raise ValueError("private directory request invalid")
+        session=self._session(handle)
+        with session.lock:
+            if not decide_pressure(self._sample(),self._budget).may_start_capture or self.selection(session.selection.device_id,session.selection.address_id,session.selection.protocol)!=session.selection:
+                raise PermissionError("native SFTP directory session changed")
+            target=self._sftp(session).upload_target(directory,name)
+            with self._lock:
+                now=monotonic()
+                self._sftp_directories={key:value for key,value in self._sftp_directories.items() if value[0]>now}
+                if self._stopping or request_id in self._sftp_directory_seen or len(self._sftp_directory_seen)>=10000 or len(self._sftp_directories)>=8:
+                    raise PermissionError("private SFTP directory unavailable")
+                self._sftp_directory_seen.add(request_id)
+                self._sftp_directories[request_id]=(now+30,handle,session.selection,directory,name,target)
+            return {"target":target,"session":session.snapshot()}
+
+    def create_sftp_directory(self,request_id,handle):
+        from netconsole.application.rail_transit.v2_native_sftp import NativeSftpDirectoryUnconfirmed
+        if type(request_id) is not str or re.fullmatch("[a-f0-9]{32}",request_id) is None:
+            raise PermissionError("private SFTP directory approval required")
+        with self._lock:prepared=self._sftp_directories.pop(request_id,None)
+        if prepared is None or prepared[0]<=monotonic() or prepared[1]!=handle:
+            raise PermissionError("private SFTP directory approval unavailable or expired")
+        session=self._session(handle)
+        with session.lock:
+            if (not decide_pressure(self._sample(),self._budget).may_start_capture or prepared[2]!=session.selection
+                or self.selection(session.selection.device_id,session.selection.address_id,session.selection.protocol)!=session.selection):
+                raise PermissionError("native SFTP directory exact session changed")
+            try:
+                browser=self._sftp(session)
+                if browser.upload_target(prepared[3],prepared[4])!=prepared[5]:
+                    raise PermissionError("native SFTP directory target changed")
+                return browser.create_directory(prepared[3],prepared[4],session.stop)
+            except FileExistsError:return {"status":"exists"}
+            except NativeSftpDirectoryUnconfirmed:return {"status":"unconfirmed"}
+
     def _close_locked(self,session):
         session.stop.set()
         session.state="CLOSING"
@@ -283,6 +322,7 @@ class ProductRuntimeTerminal:
         with self._lock:
             self._sessions.pop(session.handle,None)
             self._sftp_uploads={key:value for key,value in self._sftp_uploads.items() if value[1]!=session.handle}
+            self._sftp_directories={key:value for key,value in self._sftp_directories.items() if value[1]!=session.handle}
         return True
 
     def close(self,handle):
@@ -310,6 +350,7 @@ class ProductRuntimeTerminal:
         with self._lock:
             self._stopping=True
             self._sftp_uploads.clear()
+            self._sftp_directories.clear()
             sessions=list(self._sessions.values())
         for session in sessions:
             session.stop.set()
@@ -398,7 +439,7 @@ def runtime_terminal_private_command(message, *, requests, site_id, launch_id, r
     if type(message) is not dict:
         return False
     command=message.get("command")
-    if command not in {"prepare-runtime-terminal","provide-runtime-terminal-credential","cancel-runtime-terminal","runtime-terminal-use-saved","prepare-runtime-sftp-upload"}:
+    if command not in {"prepare-runtime-terminal","provide-runtime-terminal-credential","cancel-runtime-terminal","runtime-terminal-use-saved","prepare-runtime-sftp-upload","prepare-runtime-sftp-directory"}:
         return False
     request_id=message.get("request_id")
     if type(request_id) is not str or re.fullmatch("[a-f0-9]{32}",request_id) is None:
@@ -407,13 +448,22 @@ def runtime_terminal_private_command(message, *, requests, site_id, launch_id, r
     event={"prepare-runtime-terminal":"runtime-terminal-prepare",
            "provide-runtime-terminal-credential":"runtime-terminal-open",
            "cancel-runtime-terminal":"runtime-terminal-cancel","runtime-terminal-use-saved":"runtime-terminal-open",
-           "prepare-runtime-sftp-upload":"runtime-sftp-upload-prepare"}[command]
+           "prepare-runtime-sftp-upload":"runtime-sftp-upload-prepare","prepare-runtime-sftp-directory":"runtime-sftp-directory-prepare"}[command]
     result={"event":event,"request_id":request_id,"status":"failed"}
     try:
         if (type(requests) is not ProductTerminalPrivateRequests or not running()
                 or requests.owner.admission.launch_id!=launch_id or requests.owner.admission.enrollment.site_id!=site_id):
             raise PermissionError("native terminal private launch changed")
-        if command=="prepare-runtime-sftp-upload":
+        if command=="prepare-runtime-sftp-directory":
+            if (message.keys()!={"command","request_id","site_id","launch_id","handle","directory","name"}
+                  or (message["site_id"],message["launch_id"])!=(str(site_id),launch_id)
+                  or type(message["handle"]) is not str or re.fullmatch("[1-9][0-9]{0,18}",message["handle"]) is None):
+                raise PermissionError("private SFTP directory request scope differs")
+            try:
+                result["scope"]=requests.owner.prepare_sftp_directory(request_id,require_id(int(message["handle"])),message["directory"],message["name"])
+                result["status"]="prepared"
+            except FileExistsError:result["status"]="exists"
+        elif command=="prepare-runtime-sftp-upload":
             if (message.keys()!={"command","request_id","site_id","launch_id","handle","directory","name","length","digest"}
                     or (message["site_id"],message["launch_id"])!=(str(site_id),launch_id)
                     or type(message["handle"]) is not str or re.fullmatch("[1-9][0-9]{0,18}",message["handle"]) is None):

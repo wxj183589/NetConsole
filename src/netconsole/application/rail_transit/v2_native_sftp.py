@@ -42,6 +42,10 @@ class NativeSftpUploadUnconfirmed(RuntimeError):
     """Exclusive creation began; preserve any partial new remote file."""
 
 
+class NativeSftpDirectoryUnconfirmed(RuntimeError):
+    """Remote mkdir acknowledgement/readback uncertain; do not clean or retry."""
+
+
 class NativeSftpBrowser:
     """The server may only be accessed through the already approved SSH owner."""
 
@@ -133,6 +137,31 @@ class NativeSftpBrowser:
         else:
             raise FileExistsError("remote upload destination already exists")
         return target
+
+    def create_directory(self,directory,name,stop):
+        """Exact CREATE_NEW mkdir operation; no recursive creation/rename/delete."""
+        if stop.is_set():raise InterruptedError("native SFTP mkdir stopped before creation")
+        target=self.upload_target(directory,name)
+        parent=posixpath.dirname(target)
+        original=self._sftp.lstat(parent)
+        if not stat.S_ISDIR(original.st_mode) or self._path(parent)!=parent or stop.is_set():
+            raise PermissionError("remote directory scope changed")
+        acknowledged=False
+        try:
+            # SFTP MKDIR never opens or replaces an existing path; server must
+            # acknowledge creation. Only one child of the selected parent.
+            self._sftp.mkdir(target,mode=0o700)
+            acknowledged=True
+            if stop.is_set() or self._path(parent)!=parent or self._path(target)!=target or not stat.S_ISDIR(self._sftp.lstat(target).st_mode):
+                raise RuntimeError("remote mkdir readback unconfirmed")
+            return {"status":"created","remote_path":target}
+        except BaseException as exc:
+            if not acknowledged and isinstance(exc,OSError) and exc.errno==errno.EEXIST:
+                raise FileExistsError("remote directory already exists") from None
+            # Generic SFTP failure or disconnection can follow successful
+            # remote mutation. Never delete or auto-repeat an uncertain mkdir.
+            raise NativeSftpDirectoryUnconfirmed("remote directory creation unconfirmed") from None
+
 
     def upload(self,directory,name,data,expected_digest,stop):
         """Exclusive new remote file only, followed by independently read digest.

@@ -119,6 +119,32 @@ def test_native_sftp_real_ssh_sidecar_browse_download_and_close(tmp_path,ordinar
             race=client.post(upload_path,params=params,headers=upload_headers|{"x-netconsole-sftp-request":"e"*32},content=data)
             assert race.status_code==200 and race.json()["status"]=="exists"
             assert (home/"race.bin").read_bytes()==b"existing after authorization"
+            mkdir_path=path+"/mkdir"
+            def prepare_directory(request_id,name="directory",directory="/home",handle="1"):
+                assert runtime_terminal_private_command({"command":"prepare-runtime-sftp-directory","request_id":request_id,
+                    "site_id":str(site.site_id),"launch_id":ordinary.launch,"handle":handle,
+                    "directory":directory,"name":name},requests=requests,site_id=site.site_id,
+                    launch_id=ordinary.launch,running=lambda:True,output=output)
+                return json.loads(output.getvalue().splitlines()[-1])
+            assert client.post(mkdir_path,params=params,headers=headers).status_code==403
+            assert prepare_directory("1"*32,"../escape")["status"]=="failed"
+            assert prepare_directory("2"*32,directory="/outside")["status"]=="failed"
+            assert prepare_directory("3"*32,name="sub")["status"]=="exists"
+            assert prepare_directory("4"*32)["scope"]["target"]=="/home/directory"
+            result=client.post(mkdir_path,params=params,headers=headers|{"x-netconsole-sftp-mkdir-request":"4"*32})
+            assert result.status_code==200 and result.json()["status"]=="created" and (home/"directory").is_dir()
+            assert client.get(path,params=params|{"remote_path":"/home/directory"},headers=headers).json()["items"]==[]
+            assert client.post(mkdir_path,params=params,headers=headers|{"x-netconsole-sftp-mkdir-request":"4"*32}).status_code==403
+            assert prepare_directory("5"*32,"raced-directory")["status"]=="prepared"
+            (home/"raced-directory").mkdir();(home/"raced-directory"/"sentinel").write_bytes(b"preserve")
+            result=client.post(mkdir_path,params=params,headers=headers|{"x-netconsole-sftp-mkdir-request":"5"*32})
+            assert result.status_code==200 and result.json()["status"]=="exists"
+            assert (home/"raced-directory"/"sentinel").read_bytes()==b"preserve"
+            assert prepare_directory("6"*32,"wrong-session")["status"]=="prepared"
+            wrong=mkdir_path.replace("/1/sftp/","/2/sftp/")
+            assert client.post(wrong,params=params,headers=headers|{"x-netconsole-sftp-mkdir-request":"6"*32}).status_code==403
+            assert not (home/"wrong-session").exists()
+
 
             assert client.delete("/api/v2/integer/terminal/sessions/1",params=params,headers=headers).json()["status"]=="closed"
             assert client.get(path,params=params|{"remote_path":""},headers=headers).status_code==403
@@ -127,3 +153,24 @@ def test_native_sftp_real_ssh_sidecar_browse_download_and_close(tmp_path,ordinar
         assert owner.shutdown_drained
         thread.join(4)
     assert not thread.is_alive() and not errors
+
+
+def test_native_sftp_directory_lost_ack_preserves_remote_new_directory(tmp_path):
+    import posixpath
+    from types import SimpleNamespace
+    from netconsole.application.rail_transit.v2_native_sftp import NativeSftpDirectoryUnconfirmed
+    root=tmp_path/"home";root.mkdir()
+    class LostAck:
+        def normalize(self,path):return "/home" if path=="." else posixpath.normpath(path)
+        def lstat(self,path):
+            result=(tmp_path/path.lstrip("/")).lstat()
+            return SimpleNamespace(st_mode=result.st_mode)
+        def mkdir(self,path,mode):
+            selected=tmp_path/path.lstrip("/")
+            selected.mkdir(mode=mode)
+            (selected/"sentinel").write_bytes(b"remote acknowledgement lost")
+            raise OSError("synthetic lost acknowledgement")
+    browser=NativeSftpBrowser(LostAck())
+    with pytest.raises(NativeSftpDirectoryUnconfirmed):
+        browser.create_directory("/home","new",Event())
+    assert (root/"new"/"sentinel").read_bytes()==b"remote acknowledgement lost"

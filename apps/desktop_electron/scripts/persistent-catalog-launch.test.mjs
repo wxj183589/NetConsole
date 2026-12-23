@@ -964,6 +964,10 @@ input.on('line',line=>{
    const valid=msg.site_id==='8'&&msg.launch_id===initial.launch_id&&msg.handle==='2'&&msg.directory==='/home'&&msg.name==='new.bin'&&msg.length===3&&msg.digest==='a'.repeat(64)
    emit({event:'runtime-sftp-upload-prepare',request_id:msg.request_id,status:valid?'prepared':'failed',
      ...(valid?{scope:{target:'/home/new.bin',session:{session_handle:2,device_id:9,address_id:6,role:'BACKUP',address:'192.0.2.1',protocol:'SSH',state:'OPEN'}}}:{})})
+ }else if(msg.command==='prepare-runtime-sftp-directory'){
+   const valid=msg.site_id==='8'&&msg.launch_id===initial.launch_id&&msg.handle==='2'&&msg.directory==='/home'&&msg.name==='new dir'
+   emit({event:'runtime-sftp-directory-prepare',request_id:msg.request_id,status:valid?'prepared':'failed',
+      ...(valid?{scope:{target:'/home/new dir',session:{session_handle:2,device_id:9,address_id:6,role:'BACKUP',address:'192.0.2.1',protocol:'SSH',state:'OPEN'}}}:{})})
  }else if(msg.command==='prepare-runtime-terminal'){
    const valid=msg.site_id==='8'&&msg.launch_id===initial.launch_id&&msg.device_id==='9'&&msg.address_id==='6'&&['SSH','TELNET'].includes(msg.protocol)
    if(!valid){emit({event:'runtime-terminal-prepare',request_id:msg.request_id,status:'failed'});return}
@@ -1075,6 +1079,9 @@ input.on('line',line=>{
     const savedTerminal=await owned.prepareRuntimeTerminal('9','6','SSH')
     assert.deepEqual(await savedTerminal.useSaved('a'.repeat(64)),{session_handle:2,device_id:9,address_id:6,role:'BACKUP',address:'192.0.2.1',protocol:'SSH',state:'OPEN'})
     assert.equal(await owned.prepareRuntimeSftpUpload('1','/home','new.bin',3,'a'.repeat(64)),'failed')
+    const directory=await owned.prepareRuntimeSftpDirectory('2','/home','new dir')
+    assert.equal(directory.scope.target,'/home/new dir');assert.match(directory.requestId,/^[0-9a-f]{32}$/)
+
     const upload=await owned.prepareRuntimeSftpUpload('2','/home','new.bin',3,'a'.repeat(64))
     assert.match(upload.requestId,/^[a-f0-9]{32}$/)
     assert.equal(upload.scope.target,'/home/new.bin')
