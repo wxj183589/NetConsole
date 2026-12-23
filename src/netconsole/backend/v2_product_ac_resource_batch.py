@@ -41,7 +41,11 @@ def parse_targets(items):
             require_id(int(value))
         if item["role"] not in ("PRIMARY", "BACKUP") or type(item["address"]) is not str:
             raise ValueError("exact AC management address required")
-        if str(ip_address(item["address"])) != item["address"]:
+        try:
+            canonical_address = str(ip_address(item["address"]))
+        except ValueError as exc:
+            raise ValueError("exact AC management address required") from exc
+        if canonical_address != item["address"]:
             raise ValueError("exact AC management address required")
         result.append(AcResourceBatchTarget(**item))
     if len({(item.ac_id, item.address_id) for item in result}) != len(result):
@@ -56,7 +60,7 @@ class ProductAcResourceBatch:
 
     def __init__(self, coordinator, scheduler, lease_active):
         self.coordinator, self.scheduler, self.lease_active = coordinator, scheduler, lease_active
-        self.runtime = coordinator._admission
+        self.runtime = coordinator._admission if coordinator is not None else None
         self._lock = RLock()
         self._stop = Event()
         self._active = False
