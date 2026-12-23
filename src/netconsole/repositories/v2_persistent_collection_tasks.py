@@ -234,23 +234,44 @@ def bind_existing_collection_task(
     return CollectionAdmission(values[0], task, values[1], operation, values[2], values[3], values[4], values[5], role)
 
 
-def transition_collection_task(site: _ReadOnlySite, admission: CollectionAdmission, *, expected: str, state: str) -> None:
+def _require_admission_identity(site: _ReadOnlySite, admission: CollectionAdmission) -> None:
     if type(admission) is not CollectionAdmission or admission.site_id != site.site_id:
         raise ValueError("collection task is outside the active site")
+    _positive(admission.site_id, "site_id")
+    _positive(admission.task_id, "task_id")
+    _positive(admission.session_id, "session_id")
+    _validate_scope(
+        site, admission.operation, admission.session_id, admission.source_id, admission.generation_id,
+        admission.device_id, admission.address_id, admission.role,
+    )
+
+
+def _require_committed_admission(db: sqlite3.Connection, admission: CollectionAdmission) -> None:
+    # Check the persisted target and the session's owning task/source inside
+    # the transaction. A stale admission must not terminalize another target
+    # merely because its integer task ID happens to be valid in this site.
+    row = db.execute(
+        """SELECT ca.task_id,ca.session_id,ca.operation,ca.source_id,ca.generation_id,
+                  ca.device_id,ca.address_id,ca.role,s.task_id,s.source_id,s.generation_id
+           FROM collection_admissions AS ca JOIN sessions AS s USING(session_id)
+           WHERE ca.task_id=?""", (admission.task_id,),
+    ).fetchone()
+    if row != (
+        admission.task_id, admission.session_id, admission.operation, admission.source_id,
+        admission.generation_id, admission.device_id, admission.address_id, admission.role,
+        admission.task_id, admission.source_id, admission.generation_id,
+    ):
+        raise ValueError("collection task scope changed")
+
+
+def transition_collection_task(site: _ReadOnlySite, admission: CollectionAdmission, *, expected: str, state: str) -> None:
+    _require_admission_identity(site, admission)
     if expected not in {"ADMITTED", "DISPATCH_CLAIMED", "RUNNING"} or state not in {
         "DISPATCH_CLAIMED", "RUNNING", "COMPLETED", "RAW_ONLY", "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED",
     }:
         raise ValueError("invalid collection task transition")
     with _tasks_transaction(site) as db:
-        row = db.execute(
-            "SELECT task_id,session_id,operation,source_id,generation_id,device_id,address_id,role "
-            "FROM collection_admissions WHERE task_id=?", (admission.task_id,),
-        ).fetchone()
-        if row != (
-            admission.task_id, admission.session_id, admission.operation, admission.source_id,
-            admission.generation_id, admission.device_id, admission.address_id, admission.role,
-        ):
-            raise ValueError("collection task scope changed")
+        _require_committed_admission(db, admission)
         if db.execute("UPDATE tasks SET state=? WHERE task_id=? AND state=?", (state, admission.task_id, expected)).rowcount != 1:
             raise ValueError("collection task state changed")
         if state == "RUNNING":
@@ -266,6 +287,7 @@ def finish_collection_task(
     receipt_file_id: str | None = None, raw_locator: str | None = None, error_code: str | None = None,
     observed_at_ns: int | None = None, advance_task_state: bool = True,
 ) -> None:
+    _require_admission_identity(site, admission)
     if outcome not in {"OBSERVED", "RAW_ONLY", "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED"}:
         raise ValueError("invalid collection task outcome")
     if fact_count is not None and (type(fact_count) is not int or fact_count < 0):
@@ -285,6 +307,7 @@ def finish_collection_task(
     state = {"OBSERVED": "COMPLETED", "RAW_ONLY": "RAW_ONLY", "FAILED": "FAILED",
              "CANCELLED": "CANCELLED", "DRAIN_UNCONFIRMED": "DRAIN_UNCONFIRMED"}[outcome]
     with _tasks_history_transaction(site) as db:
+        _require_committed_admission(db, admission)
         existing = db.execute(
             """SELECT task_id,session_id,site_id,operation,source_id,generation_id,device_id,address_id,role,
                observed_at_ns,outcome,fact_count,raw_receipt_sha256,raw_file_id,receipt_file_id,raw_locator

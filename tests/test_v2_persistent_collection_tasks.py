@@ -1,4 +1,5 @@
 from contextlib import closing
+from dataclasses import replace
 import hashlib
 import json
 import sqlite3
@@ -158,3 +159,51 @@ def test_site_level_syslog_admission_keeps_device_scope_empty_and_replays_raw(co
     assert page[0].device_id is None and page[0].address_id is None and page[0].outcome == "RAW_ONLY"
     from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw
     assert read_collection_raw(view, admission.task_id)[1] == payload
+
+
+@pytest.mark.parametrize("changed", [
+    {"site_id": 2}, {"session_id": 999}, {"operation": "FIT_AP_OPTICAL"},
+    {"source_id": 999}, {"generation_id": 999}, {"device_id": 999},
+    {"address_id": 999}, {"role": "BACKUP"},
+])
+@pytest.mark.parametrize("advance_task_state", [True, False])
+def test_collection_finish_rejects_mismatched_scope_without_publishing(collection_site, changed, advance_task_state):
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    admission = admit_collection_task(
+        view, operation="SWITCH_LLDP", session_id=9001, source_id=2, generation_id=3,
+        device_id=4, address_id=5, role="PRIMARY", admitted_at_ns=20,
+    )
+    transition_collection_task(view, admission, expected="ADMITTED", state="RUNNING")
+    wrong = replace(admission, **changed)
+
+    with pytest.raises(ValueError, match="outside the active site|scope changed"):
+        finish_collection_task(view, wrong, outcome="OBSERVED", fact_count=1,
+                               observed_at_ns=21, advance_task_state=advance_task_state)
+
+    assert read_collection_history(view, operation="SWITCH_LLDP", device_id=4, address_id=5) == ()
+    with closing(sqlite3.connect(collection_site.directory / "history.sqlite3")) as db:
+        assert db.execute("SELECT COUNT(*) FROM collection_history_index").fetchone() == (0,)
+    with closing(sqlite3.connect(collection_site.directory / "tasks.sqlite3")) as db:
+        assert db.execute("SELECT state,outcome,completed_at_ns FROM tasks JOIN collection_admissions USING(task_id)").fetchone() == ("RUNNING", None, None)
+
+    # A valid completion remains possible after the failed attempt.
+    finish_collection_task(view, admission, outcome="OBSERVED", fact_count=1, observed_at_ns=22)
+    page = read_collection_history(view, operation="SWITCH_LLDP", device_id=4, address_id=5)
+    assert len(page) == 1 and page[0].task_id == admission.task_id
+
+
+def test_collection_finish_rejects_changed_session_binding(collection_site):
+    view = _ReadOnlySite(collection_site.directory, 1, Event())
+    admission = admit_collection_task(
+        view, operation="SWITCH_LLDP", session_id=9001, source_id=2, generation_id=3,
+        device_id=4, address_id=5, role="PRIMARY", admitted_at_ns=20,
+    )
+    transition_collection_task(view, admission, expected="ADMITTED", state="RUNNING")
+    with closing(sqlite3.connect(collection_site.directory / "tasks.sqlite3")) as db, db:
+        db.execute("UPDATE sessions SET generation_id=99 WHERE session_id=?", (admission.session_id,))
+
+    with pytest.raises(ValueError, match="scope changed"):
+        finish_collection_task(view, admission, outcome="OBSERVED", fact_count=1, observed_at_ns=21)
+    assert read_collection_history(view, operation="SWITCH_LLDP", device_id=4, address_id=5) == ()
+    with closing(sqlite3.connect(collection_site.directory / "tasks.sqlite3")) as db:
+        assert db.execute("SELECT state,outcome FROM tasks JOIN collection_admissions USING(task_id)").fetchone() == ("RUNNING", None)
