@@ -419,12 +419,24 @@ def test_ac_resource_pagination_reports_total_and_never_mixes_replaced_snapshot(
         last_page = client.get(uri, params=continuation, headers=headers).json()
         assert last_page["total_count"] == 1001 and last_page["items"] == items[-1:] and last_page["next_cursor"] is None
         assert first_page["items"] + last_page["items"] == items
+        from openpyxl import load_workbook
+        from io import BytesIO
+        export={key:value for key,value in params.items() if key!="limit"}|{"role":"PRIMARY","address":"192.0.2.13",
+            **{key:str(first_page[key]) for key in ("source_id","generation_id","observed_at_ns","evidence")}}
+        response=client.get(uri+"/export",params=export,headers=headers)
+        assert response.status_code==200,response.text[:100]
+        workbook=load_workbook(BytesIO(response.content),read_only=True)
+        rows=list(workbook["AC采集资源快照"].values)
+        assert len(rows)==1002 and rows[-1][0]=="AP-1000"
+        workbook.close()
+
         assert client.get(uri, params=params | {"cursor": "invalid"}, headers=headers).status_code == 400
         assert client.get(uri, params=params | {"other_scope": "1"}, headers=headers).status_code == 400
         publish_fit_ap_resource_snapshot(view, **(first | {
             "task_id": 93, "session_id": 94, "observed_at_ns": 102, "evidence": "b"*64, "resources": [{"ap_name": "new"}],
         }))
         assert client.get(uri, params=continuation, headers=headers).status_code == 409
+        assert client.get(uri+"/export",params=export,headers=headers).status_code==409
         latest = client.get(uri, params=params, headers=headers).json()
         assert latest["total_count"] == 1 and latest["next_cursor"] is None and latest["items"] == [{"ap_name": "new"}]
 

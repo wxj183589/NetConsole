@@ -38,3 +38,48 @@ def build_fit_ap_inventory_workbook(catalog,ac_id,*,mode,search=None,org_id=None
     if not catalog.site.active():raise PermissionError("FIT-AP report lease ended")
     if data.tell()>MAX_BYTES:raise OverflowError("FIT-AP workbook exceeds byte limit")
     return data.getvalue()
+
+
+_OBSERVATION_COLUMNS=(
+    ("ap_name","AP 名称"),("ap_mac","AP MAC"),("ap_ip","报告 AP IP"),
+    ("ap_model","报告 AP 型号"),("serial_number","报告序列号"),
+    ("ap_state","报告 AP 状态"),("online_status","报告在线状态"),("online","报告在线（布尔）"),
+    ("radio_count","报告 Radio 数"),("radio1_status","Radio 1 状态"),("radio1_channel","Radio 1 信道"),
+    ("radio1_power","Radio 1 功率"),("radio2_status","Radio 2 状态"),("radio2_channel","Radio 2 信道"),
+    ("radio2_power","Radio 2 功率"),
+)
+
+
+def build_fit_ap_observation_workbook(current,*,site_name,ac_name,role,address):
+    """Independent Current snapshot. Never infer a Static AP identity or join by name/MAC."""
+    if current["status"]!="observed":raise PermissionError("AC current observation absent")
+    items=current["items"]
+    if len(items)>MAX_ROWS:raise OverflowError("AC observation exceeds workbook row limit")
+    book=Workbook();sheet=book.active;sheet.title="AC采集资源快照"
+    _literal(sheet,[label for _,label in _OBSERVATION_COLUMNS])
+    for item in items:
+        values=[]
+        for field,_ in _OBSERVATION_COLUMNS:
+            value=item.get(field)
+            if value is not None and type(value) not in (str,int,float,bool):
+                raise ValueError("AC snapshot field is not a supported scalar")
+            if type(value) is str and len(value)>32767:raise ValueError("AC snapshot field exceeds XLSX cell")
+            values.append(value)
+        _literal(sheet,values)
+    sheet.freeze_panes="A2";sheet.auto_filter.ref=sheet.dimensions
+    for cell in sheet[1]:cell.font=Font(bold=True)
+    apply_worksheet_autofit(sheet)
+    note=book.create_sheet("导出说明")
+    _literal(note,["项目","范围及数据完整性"])
+    for pair in (
+        ("局点",site_name),("采集 AC",ac_name),("采集管理地址",address),("地址角色",role),
+        ("采集时间（Unix ns）",str(current["observed_at_ns"])),
+        ("来源编号/代次",f'{current["source_id"]}/{current["generation_id"]}'),
+        ("本次 Current 观测证据",current["evidence"]),("观测记录数",len(items)),
+        ("范围","本次已登记 AC 指定管理地址完整 Current 快照；不是当前在线探测"),
+        ("关联","不与 Static 的 AP 身份猜测合并。不覆盖基础资源。采集未返回的字段为空白。"),
+        ("原始数据","本工作簿是已提交 Current Facts 视图，不代替原始日志或现场验证。")):_literal(note,pair)
+    apply_worksheet_autofit(note)
+    data=BytesIO();book.save(data);book.close()
+    if data.tell()>MAX_BYTES:raise OverflowError("AC observation exceeds workbook byte limit")
+    return data.getvalue()

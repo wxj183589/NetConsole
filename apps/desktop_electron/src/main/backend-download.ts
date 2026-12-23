@@ -535,7 +535,7 @@ function downloadRouteCategory(apiPath: string): string {
   if (apiPath.startsWith('/api/config-collection/')) return 'config_collection'
   if (apiPath.startsWith('/api/rail-transit/mesh-analysis/')) return 'mesh_analysis'
   if (/^\/api\/v2\/integer\/collection-history\/[1-9][0-9]{0,18}\/raw$/.test(apiPath)) return 'v2_collection_raw'
-  if (apiPath === '/api/v2/integer/catalog/fit-ap-inventory/export') return 'v2_fit_ap_inventory'
+  if (apiPath === '/api/v2/integer/catalog/fit-ap-inventory/export' || apiPath === '/api/v2/integer/catalog/ac-fit-ap-resources/export') return 'v2_fit_ap_inventory'
   if (apiPath === '/api/v2/integer/catalog/device-archive/export') return 'v2_device_archive'
   if (apiPath === '/api/v2/integer/unattended/history/export') return 'v2_unattended_history'
   if (apiPath === '/api/v2/integer/history-index/wmesh-event-export') return 'v2_wmesh_event'

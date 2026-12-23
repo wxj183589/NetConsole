@@ -38,6 +38,59 @@ def install_persistent_fit_ap_resources_route(
                 or runtime_owner.live_static_enrollment.catalog.root / str(site.site_id) != site.directory):
             raise ValueError("runtime AC resource owner differs from authenticated Catalog scope")
 
+    def exact_current(ac,address):
+        if not site.active():
+            raise HTTPException(503,"persistent V2 lease ended",headers=_NO_STORE)
+        try:
+            if runtime_owner is not None and "dynamic" not in site.domains:
+                return runtime_owner.read_current(ac_id=ac,address_id=address)
+            if owner is not None and "dynamic" not in site.domains:
+                return owner.read_current(ac_id=ac,address_id=address)
+            return read_fit_ap_resource_current(site,ac_id=ac,address_id=address)
+        except PermissionError:
+            raise HTTPException(403,"operator AC resource read scope required",headers=_NO_STORE) from None
+        except LookupError:
+            raise HTTPException(404,"AC resource target is not enrolled",headers=_NO_STORE) from None
+        except (OSError,sqlite3.DatabaseError,TypeError,ValueError,RuntimeError):
+            raise HTTPException(503,"AC resource Current is unavailable",headers=_NO_STORE) from None
+
+    @app.get("/api/v2/integer/catalog/ac-fit-ap-resources/export")
+    def export_current(request:Request,site_id:str,requested_launch_id:str,ac_id:str,address_id:str,role:str,
+                       address:str,source_id:str,generation_id:str,observed_at_ns:str,evidence:str):
+        if getattr(request.state,"desktop_session_authenticated",False) is not True:
+            raise HTTPException(401,"desktop session required",headers=_NO_STORE)
+        if (site_id,requested_launch_id)!=(str(site.site_id),launch_id):
+            raise HTTPException(409,"AC observation export scope changed",headers=_NO_STORE)
+        keys=[key for key,_ in request.query_params.multi_items()]
+        if set(keys)!={"site_id","requested_launch_id","ac_id","address_id","role","address","source_id","generation_id","observed_at_ns","evidence"} or len(keys)!=len(set(keys)):
+            raise HTTPException(400,"exact AC observation export scope required",headers=_NO_STORE)
+        if role not in {"PRIMARY","BACKUP"} or re.fullmatch("[a-f0-9]{64}",evidence) is None:
+            raise HTTPException(400,"invalid AC observation export scope",headers=_NO_STORE)
+        ac,endpoint=_id(ac_id),_id(address_id)
+        expected=(_id(source_id),_id(generation_id),_id(observed_at_ns),evidence)
+        current=exact_current(ac,endpoint)
+        if current.get("status")!="observed" or (current["source_id"],current["generation_id"],current["observed_at_ns"],current["evidence"])!=expected:
+            raise HTTPException(409,"AC observation changed; refresh before export",headers=_NO_STORE)
+        try:
+            from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
+            from netconsole.repositories.v2_integer_catalog import IntegerCatalog
+            from netconsole.application.rail_transit.v2_fit_ap_inventory_export import build_fit_ap_observation_workbook
+            target=preview_runtime_target(site,ac,endpoint)
+            catalog=IntegerCatalog(site)
+            detail,profile=catalog.get_device(ac,limit=1),catalog.get_site_profile()
+            if (target.kind,target.role,target.address)!=("ac",role,address) or detail is None:
+                raise PermissionError("AC observation address changed")
+            payload=build_fit_ap_observation_workbook(current,site_name=None if profile is None else profile.display_name,ac_name=detail.device.name,role=role,address=address)
+            if not site.active():raise PermissionError("AC observation lease ended")
+        except OverflowError:
+            raise HTTPException(413,"AC observation workbook exceeds limits",headers=_NO_STORE) from None
+        except PermissionError:
+            raise HTTPException(409,"AC observation target changed",headers=_NO_STORE) from None
+        except (OSError,sqlite3.DatabaseError,ValueError,TypeError,RuntimeError):
+            raise HTTPException(503,"AC observation workbook unavailable",headers=_NO_STORE) from None
+        return Response(payload,media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",headers={**_NO_STORE,
+            "Content-Disposition":'attachment; filename="netconsole-v2-ac-observation.xlsx"',"Content-Length":str(len(payload))})
+
     @app.get("/api/v2/integer/catalog/ac-fit-ap-resources")
     def ac_fit_ap_resources(
         request: Request, response: Response, site_id: str, requested_launch_id: str,
@@ -58,21 +111,7 @@ def install_persistent_fit_ap_resources_route(
         # FastAPI has already validated the bounded limit; identity and site
         # checks remain explicit because this route is also exposed in copies.
         ac, address = _id(ac_id), _id(address_id)
-        if not site.active():
-            raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
-        try:
-            if runtime_owner is not None and "dynamic" not in site.domains:
-                current = runtime_owner.read_current(ac_id=ac,address_id=address)
-            elif owner is not None and "dynamic" not in site.domains:
-                current = owner.read_current(ac_id=ac, address_id=address)
-            else:
-                current = read_fit_ap_resource_current(site, ac_id=ac, address_id=address)
-        except PermissionError:
-            raise HTTPException(403, "operator AC resource read scope required", headers=_NO_STORE) from None
-        except LookupError:
-            raise HTTPException(404, "AC resource target is not enrolled", headers=_NO_STORE) from None
-        except (OSError, sqlite3.DatabaseError, TypeError, ValueError, RuntimeError):
-            raise HTTPException(503, "AC resource Current is unavailable", headers=_NO_STORE) from None
+        current=exact_current(ac,address)
         total = len(current["items"])
         offset = 0 if requested is None else int(requested[2])
         observation = None

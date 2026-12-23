@@ -118,6 +118,22 @@ def test_ordinary_ac_resources_raw_first_exact_current_and_cancel(ordinary,enrol
             assert history.status_code==200 and str(history.json()["items"][0]["task_id"])==task_id
             response=client.get(f"/api/v2/integer/collection-history/{task_id}/raw",params=query,headers=headers)
             assert response.status_code==200 and json.loads(response.content)==_OUTPUTS
+            current=client.get(path,params=params,headers=headers).json()
+            from openpyxl import load_workbook
+            from io import BytesIO
+            export_query=params|{"role":"BACKUP","address":"192.0.2.45",
+                **{key:str(current[key]) for key in ("source_id","generation_id","observed_at_ns","evidence")}}
+            exported=client.get(path+"/export",params=export_query,headers=headers)
+            assert exported.status_code==200,exported.text[:100]
+            workbook=load_workbook(BytesIO(exported.content),read_only=True)
+            data=list(workbook["AC采集资源快照"].values)[1]
+            assert data[0]=="AP-01" and data[2]=="192.0.2.41"
+            note=dict(workbook["导出说明"].values)
+            assert note["采集管理地址"]=="192.0.2.45" and note["地址角色"]=="BACKUP"
+            assert note["本次 Current 观测证据"]==current["evidence"]
+            workbook.close()
+            assert client.get(path+"/export",params=export_query|{"evidence":"0"*64},headers=headers).status_code==409
+            assert client.get(path+"/export",params=export_query|{"role":"PRIMARY"},headers=headers).status_code==409
             assert client.get(path,params=params,headers=headers).json()["items"][0]["ap_name"]=="AP-01"
             assert calls==[*capture.FIT_AP_RESOURCE_COMMANDS,"closed"]
             reject=True

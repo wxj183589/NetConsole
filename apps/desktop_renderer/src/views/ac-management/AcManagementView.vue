@@ -267,6 +267,27 @@ const nativeReportSelection=ref<InventoryDevice[]>([])
 const nativeReportBusy=ref(false)
 const nativeReportScope=computed(()=>[nativeKey.value,nativeController.value?.device_id,nativeApSearchApplied.value,nativeApOrgApplied.value].join(':'))
 watch(nativeReportScope,()=>{nativeReportSelection.value=[]},{flush:'sync'})
+async function exportNativeAcObservation(){
+  const scope=nativeScope.value,controller=nativeController.value,address=nativeAcResourceAddress.value,current=nativeAcResourceCurrent.value
+  if(!scope||!controller||!address||!current||nativeReportBusy.value||nativeAcResourceBusy.value||current.status!=='observed'
+      ||current.source_id===null||current.generation_id===null||!current.observed_at_ns||!current.evidence
+      ||String(current.site_id)!==scope.siteId||current.launch_id!==scope.launchId||nativeId(current.ac_id)!==nativeId(controller.device_id)
+      ||nativeId(current.address_id)!==nativeId(address.address_id))return
+  nativeReportBusy.value=true
+  const key=nativeReportScope.value
+  try{
+    const result=await downloadBackendResource({apiPath:'/api/v2/integer/catalog/ac-fit-ap-resources/export',
+      query:{site_id:scope.siteId,requested_launch_id:scope.launchId,ac_id:nativeId(current.ac_id),address_id:nativeId(current.address_id),
+        role:address.role,address:address.address,source_id:nativeId(current.source_id),generation_id:nativeId(current.generation_id),
+        observed_at_ns:current.observed_at_ns,evidence:current.evidence},
+      suggestedName:'NetConsole-V2-AC采集资源快照-'+exportTimestamp()+'.xlsx',filters:[{name:'Excel 工作簿',extensions:['xlsx']}]})
+    if(key!==nativeReportScope.value)return
+    if(result.status==='saved')ElMessage.success('已保存完整 AC 采集快照，非 Static 基础资源。')
+    else if(result.status==='started')ElMessage.info('已请求下载所选采集快照。')
+    else if(result.status==='failed')ElMessage.error('采集快照可能已更新或导出失败，请刷新后选择新文件名。')
+  }catch{if(key===nativeReportScope.value)ElMessage.error('采集快照导出失败')}
+  finally{nativeReportBusy.value=false}
+}
 async function exportNativeApInventory(mode:'filtered'|'selected'|'all'){
   const scope=nativeScope.value,controller=nativeController.value,detail=nativeControllerDetail.value
   if(!scope||!controller||!detail||nativeReportBusy.value||nativeApBusy.value||nativeId(detail.device.device_id)!==nativeId(controller.device_id))return
@@ -1550,6 +1571,7 @@ function formatBytes(value: number): string {
           <span v-else>当前 AC/FIT-AP 资源快照：本页 {{ nativeAcResourceCurrent.items.length }} / {{ nativeAcResourceCurrent.total_count }} 条 · 第 {{ nativeAcResourceCursors.length }} 页 · </span>
           {{ nativeObservationTime(nativeAcResourceCurrent.observed_at_ns || '') }}
           <span v-if="nativeAcResourceAddress"> · {{ nativeAcResourceAddress.role === 'PRIMARY' ? '主管理' : '备用' }} {{ nativeAcResourceAddress.address }}</span>
+          <el-button :disabled="nativeReportBusy||nativeAcResourceBusy||!nativeAcResourceAddress" @click="exportNativeAcObservation">导出本次完整采集快照 Excel</el-button>
           <el-button v-if="nativeAcResourceCursors.length > 1" :disabled="nativeAcResourceCollectionBusy"
             @click="nativeControllerDetail && readNativeAcResource(nativeControllerDetail, nativeAcResourceCursors.slice(0,-1))">上一页资源</el-button>
           <el-button v-if="nativeAcResourceCurrent.next_cursor !== null" :disabled="nativeAcResourceCollectionBusy"
