@@ -6,7 +6,7 @@ import sqlite3
 from fastapi import FastAPI, HTTPException, Request, Response
 
 from netconsole.backend.v2_product_ac_resources_approval import ProductAcResourceOwner
-from netconsole.backend.v2_persistent_collection_admission import run_catalog_collection
+from netconsole.backend.v2_product_runtime_ssh_drain import run_native_finite_ssh_collection
 from netconsole.core.v2_collection_scheduler import CollectionScheduler
 from netconsole.core.v2_integer_identity import encode_id, require_id
 
@@ -70,13 +70,37 @@ def install_persistent_ac_resource_route(
             return {
                 "site_id": encode_id(site.site_id), "launch_id": launch_id,
                 "ac_id": encode_id(ac), "address_id": encode_id(address),
-                **run_catalog_collection(
-                    scheduler, operation="AC_FIT_AP_RESOURCES", site_id=site.site_id,
-                    device_id=ac, lease_active=site.active,
-                    run=(lambda: runtime_owner.run(ac,address,dispatch_id=dispatch_id)) if use_runtime else (lambda: owner.run(dispatch_id=dispatch_id)),
-                ),
+                **run_native_finite_ssh_collection(scheduler,site=site,operation="AC_FIT_AP_RESOURCES",
+                    device_id=ac,address_id=address,dispatch_id=dispatch_id,
+                    runtime_owner=runtime_owner if use_runtime else None,fixed_owner=None if use_runtime else owner),
             }
         except PermissionError:
             raise HTTPException(403, "operator AC resource approval unavailable", headers=_NO_STORE) from None
         except (OSError, sqlite3.DatabaseError, TypeError, ValueError, RuntimeError):
             raise HTTPException(503, "AC resource collection did not publish Current", headers=_NO_STORE) from None
+
+    @app.post("/api/v2/integer/catalog/ac-fit-ap-resources/collect/recover")
+    def recover_ac_resources(request: Request, response: Response, site_id: str, requested_launch_id: str,
+                             ac_id: str,address_id: str) -> dict:
+        response.headers.update(_NO_STORE)
+        if getattr(request.state,"desktop_session_authenticated",False) is not True:
+            raise HTTPException(401,"desktop session required",headers=_NO_STORE)
+        if (site_id,requested_launch_id)!=(str(site.site_id),launch_id):
+            raise HTTPException(409,"persistent V2 AC resource scope changed",headers=_NO_STORE)
+        if (sorted(k for k,_ in request.query_params.multi_items())!=["ac_id","address_id","requested_launch_id","site_id"]
+                or request.headers.get("content-length") not in (None,"0") or "transfer-encoding" in request.headers):
+            raise HTTPException(400,"exact AC resource recovery scope required",headers=_NO_STORE)
+        ac,address=_id(ac_id),_id(address_id)
+        ticket=request.headers.get("x-netconsole-ac-resource-request")
+        if runtime_owner is None or not runtime_owner.has_request(ticket):
+            raise HTTPException(403,"exact AC resource recovery unavailable",headers=_NO_STORE)
+        if not site.active():
+            raise HTTPException(503,"persistent V2 lease ended",headers=_NO_STORE)
+        try:
+            confirmed=runtime_owner.recover_exact(ac,address,ticket)
+        except PermissionError:
+            raise HTTPException(403,"original AC resource recovery scope differs",headers=_NO_STORE) from None
+        except (OSError,sqlite3.DatabaseError,TypeError,ValueError,RuntimeError):
+            confirmed=False
+        return {"site_id":encode_id(site.site_id),"launch_id":launch_id,"ac_id":encode_id(ac),
+                "address_id":encode_id(address),"status":"drained" if confirmed else "unconfirmed"}

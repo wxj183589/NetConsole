@@ -170,11 +170,11 @@ class RuntimeFiniteSshDrainCoordinator:
 
 
 
-def run_native_switch_collection(scheduler, *, site, operation, device_id, address_id, dispatch_id,
+def run_native_finite_ssh_collection(scheduler, *, site, operation, device_id, address_id, dispatch_id,
                                  runtime_owner=None, fixed_owner=None):
-    """Shared verified LLDP/ports finite route; exact private owner and fence."""
+    """Shared verified finite SSH route; exact private owner and fence."""
     if (runtime_owner is None) == (fixed_owner is None):
-        raise PermissionError("one exact finite switch owner required")
+        raise PermissionError("one exact finite SSH owner required")
     key = f"{site.site_id}:{device_id}"
 
     def capture():

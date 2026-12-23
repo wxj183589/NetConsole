@@ -115,7 +115,7 @@ def run_catalog_collection(
 
     admission, future = scheduler.submit(
         job_id, f"{site_id}:{device_id}", dispatch, estimated_raw_bytes=_RAW_LIMIT,
-        exclusive=operation != "QUICK_PING" and not (runtime_shared_owner and operation in {"SWITCH_LLDP","SWITCH_PORT_INVENTORY"}),
+        exclusive=operation != "QUICK_PING" and not (runtime_shared_owner and operation in {"SWITCH_LLDP","SWITCH_PORT_INVENTORY","AC_FIT_AP_RESOURCES"}),
         dependency_keys=dependency_keys,
     )
     if admission != ScheduleAdmission.ACCEPTED or future is None:

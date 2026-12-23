@@ -5,7 +5,7 @@ import sqlite3
 
 from fastapi import FastAPI, HTTPException, Request, Response
 
-from netconsole.backend.v2_product_runtime_ssh_drain import run_native_switch_collection
+from netconsole.backend.v2_product_runtime_ssh_drain import run_native_finite_ssh_collection
 from netconsole.core.v2_collection_scheduler import CollectionScheduler
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.backend.v2_product_switch_ports_approval import ProductSwitchPortOwner
@@ -134,7 +134,7 @@ def install_persistent_switch_ports_route(
             return {
                 "site_id": encode_id(site.site_id), "launch_id": launch_id,
                 "device_id": encode_id(device), "address_id": encode_id(address),
-                **run_native_switch_collection(
+                **run_native_finite_ssh_collection(
                     scheduler,site=site,operation="SWITCH_PORT_INVENTORY",device_id=device,address_id=address,
                     dispatch_id=dispatch_id,runtime_owner=runtime_owner if use_runtime else None,
                     fixed_owner=owner if not use_runtime else None,

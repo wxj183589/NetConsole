@@ -8,12 +8,13 @@ from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import I
 from netconsole.backend.v2_product_ac_resources_approval import ProductAcResourceOwner
 from netconsole.backend.v2_product_fit_ap_credentials import PendingAcResourceCredential
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
+from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainOwner, RuntimeFiniteSshDrainCoordinator
 from netconsole.core.v2_integer_identity import encode_id
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task,
 )
 from netconsole.repositories.v2_persistent_fit_ap_resources import (
-    _qualify, read_fit_ap_resource_current, _FIT_AP_RESOURCE_CURRENT_DDL, _FIT_AP_RESOURCE_FACTS_DDL,
+    _qualify, _ac_transaction_guard, read_fit_ap_resource_current, _FIT_AP_RESOURCE_CURRENT_DDL, _FIT_AP_RESOURCE_FACTS_DDL,
 )
 from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target
 
@@ -33,12 +34,13 @@ class RuntimeAcResourceBinding:
                 slot.receipt_file_id)
 
 
-class RuntimeAcResourceOwner(ProductAcResourceOwner):
+class RuntimeAcResourceOwner(RuntimeFiniteSshDrainOwner, ProductAcResourceOwner):
     """Actual source provenance and durable admission replace per-operation grant files."""
 
     def __init__(self, runtime, binding, *, budget, sample):
         self._runtime_admission, self._runtime_binding = runtime, binding
         self._cancelled_unstarted = False
+        self._initialize_runtime_drain()
         super().__init__(runtime._selection, runtime._receipt, runtime.launch_id,
                          credential_provider=PendingAcResourceCredential(runtime.launch_id,binding.slot),
                          budget=budget,sample=sample)
@@ -96,25 +98,6 @@ class RuntimeAcResourceOwner(ProductAcResourceOwner):
         capture=self._runtime_binding.slot.capture
         self._assert_target(self._runtime_admission.resolve_target(capture.ac_id,capture.address_id,"AC_FIT_AP_RESOURCES"))
 
-    def request_shutdown(self):
-        super().request_shutdown()
-        if not self._lock.acquire(blocking=False):
-            return
-        try:
-            if not self._used and not self._cancelled_unstarted:
-                try:
-                    with self._runtime_admission.hold_site() as (site,_,__):
-                        item=self._runtime_binding.admission
-                        status=read_collection_task(site,item.task_id)
-                        if status is not None and status.state=="ADMITTED":
-                            finish_collection_task(site,item,outcome="CANCELLED",error_code="owner_stopped_before_dispatch")
-                            self._cancelled_unstarted=True
-                except (OSError,RuntimeError,ValueError,DatabaseError):
-                    self._close_unconfirmed=True
-                    raise
-        finally:
-            self._lock.release()
-
     @property
     def unattended_state(self):
         state=super().unattended_state
@@ -145,11 +128,11 @@ def qualify_runtime_ac_resource(site):
         ("dynamic","fit_ap_resource_current",_FIT_AP_RESOURCE_CURRENT_DDL),
         ("history","fit_ap_resource_facts",_FIT_AP_RESOURCE_FACTS_DDL),
     ):
-        with closing(site._open(domain)) as db:
+        with _ac_transaction_guard(site), closing(site._open(domain)) as db:
             _qualify(db,site.site_id,domain,table,ddl)
 
 
-class ProductRuntimeAcResourceCoordinator(ProductRuntimeFiniteCoordinator):
+class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, ProductRuntimeFiniteCoordinator):
     operations=frozenset({"AC_FIT_AP_RESOURCES"})
 
     def _make_owner(self,device_id,address_id):

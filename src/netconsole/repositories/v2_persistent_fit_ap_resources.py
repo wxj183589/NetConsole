@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from contextlib import closing
+from contextlib import closing, nullcontext
 import json
 import re
 import sqlite3
@@ -11,7 +11,7 @@ from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_foundation import (
     _FIT_AP_RESOURCE_CURRENT_DDL, _FIT_AP_RESOURCE_FACTS_DDL, _SCHEMA_VERSION,
 )
-from netconsole.repositories.v2_persistent_catalog import _no_live_journals
+from netconsole.repositories.v2_persistent_catalog import _no_live_journals, _ReadOnlySite
 
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _MAX_RESOURCES_BYTES = 4 * 1024 * 1024
@@ -68,8 +68,12 @@ def _has_current_source(static: sqlite3.Connection, ac_id: int, source_id: int, 
     ).fetchone() is not None
 
 
+def _ac_transaction_guard(site):
+    return site.transaction_guard() if isinstance(site, _ReadOnlySite) else nullcontext()
+
+
 def _target(site, ac_id: int, address_id: int, source_id: int, generation_id: int) -> None:
-    with closing(site._open("static")) as static:
+    with _ac_transaction_guard(site), closing(site._open("static")) as static:
         static.execute("BEGIN")
         _require_target(static, ac_id, address_id)
         if not _has_current_source(static, ac_id, source_id, generation_id):
@@ -95,72 +99,73 @@ def publish_fit_ap_resource_snapshot(
     observed_at_ns = require_id(observed_at_ns)
     evidence = _evidence(evidence)
     payload = _resources_json(resources)
-    _target(site, ac_id, address_id, source_id, generation_id)
-    history_path = site.directory / "history.sqlite3"
-    dynamic_path = site.directory / "dynamic.sqlite3"
-    _no_live_journals(history_path)
-    _no_live_journals(dynamic_path)
-    history_row = (task_id, session_id, site_id, ac_id, address_id, source_id, generation_id,
-                   observed_at_ns, evidence, payload)
-    with closing(sqlite3.connect(history_path.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
-        db.execute("PRAGMA trusted_schema=OFF")
-        db.execute("PRAGMA synchronous=FULL")
-        if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
-            raise ValueError("FIT-AP resource History requires DELETE rollback journal mode")
-        db.execute("ATTACH DATABASE ? AS dynamic_db", (dynamic_path.as_uri() + "?mode=rw",))
-        try:
-            _qualify(db, site_id, "history", "fit_ap_resource_facts", _FIT_AP_RESOURCE_FACTS_DDL)
-            _qualify(
-                db, site_id, "dynamic", "fit_ap_resource_current", _FIT_AP_RESOURCE_CURRENT_DDL,
-                schema="dynamic_db",
-            )
-            if db.execute("PRAGMA dynamic_db.journal_mode").fetchone() != ("delete",):
-                raise ValueError("FIT-AP resource Dynamic requires DELETE rollback journal mode")
-            db.execute("BEGIN IMMEDIATE")
-            prior_fact = db.execute(
-                "SELECT task_id,session_id,site_id,ac_id,address_id,source_id,generation_id,observed_at_ns,evidence,resources_json "
-                "FROM fit_ap_resource_facts WHERE task_id=?", (task_id,),
-            ).fetchone()
-            if prior_fact is not None and prior_fact != history_row:
-                if prior_fact[7] >= observed_at_ns:
+    with _ac_transaction_guard(site):
+        _target(site, ac_id, address_id, source_id, generation_id)
+        history_path = site.directory / "history.sqlite3"
+        dynamic_path = site.directory / "dynamic.sqlite3"
+        _no_live_journals(history_path)
+        _no_live_journals(dynamic_path)
+        history_row = (task_id, session_id, site_id, ac_id, address_id, source_id, generation_id,
+                       observed_at_ns, evidence, payload)
+        with closing(sqlite3.connect(history_path.as_uri() + "?mode=rw", uri=True, isolation_level=None, timeout=0)) as db:
+            db.execute("PRAGMA trusted_schema=OFF")
+            db.execute("PRAGMA synchronous=FULL")
+            if db.execute("PRAGMA journal_mode").fetchone() != ("delete",):
+                raise ValueError("FIT-AP resource History requires DELETE rollback journal mode")
+            db.execute("ATTACH DATABASE ? AS dynamic_db", (dynamic_path.as_uri() + "?mode=rw",))
+            try:
+                _qualify(db, site_id, "history", "fit_ap_resource_facts", _FIT_AP_RESOURCE_FACTS_DDL)
+                _qualify(
+                    db, site_id, "dynamic", "fit_ap_resource_current", _FIT_AP_RESOURCE_CURRENT_DDL,
+                    schema="dynamic_db",
+                )
+                if db.execute("PRAGMA dynamic_db.journal_mode").fetchone() != ("delete",):
+                    raise ValueError("FIT-AP resource Dynamic requires DELETE rollback journal mode")
+                db.execute("BEGIN IMMEDIATE")
+                prior_fact = db.execute(
+                    "SELECT task_id,session_id,site_id,ac_id,address_id,source_id,generation_id,observed_at_ns,evidence,resources_json "
+                    "FROM fit_ap_resource_facts WHERE task_id=?", (task_id,),
+                ).fetchone()
+                if prior_fact is not None and prior_fact != history_row:
+                    if prior_fact[7] >= observed_at_ns:
+                        raise ValueError("FIT-AP resource Current is stale or conflicts at the same timestamp")
+                    raise ValueError("FIT-AP resource History evidence differs from the existing task")
+                prior_current = db.execute(
+                    "SELECT ac_id,address_id,source_id,generation_id,observed_at_ns,evidence,resources_json "
+                    "FROM dynamic_db.fit_ap_resource_current WHERE ac_id=? AND address_id=?", (ac_id, address_id),
+                ).fetchone()
+                current_row = (ac_id, address_id, source_id, generation_id, observed_at_ns, evidence, payload)
+                if (
+                    prior_current is not None and prior_current != current_row
+                    and (prior_current[4] >= observed_at_ns or (
+                        source_id == prior_current[2] and generation_id < prior_current[3]
+                    ))
+                ):
                     raise ValueError("FIT-AP resource Current is stale or conflicts at the same timestamp")
-                raise ValueError("FIT-AP resource History evidence differs from the existing task")
-            prior_current = db.execute(
-                "SELECT ac_id,address_id,source_id,generation_id,observed_at_ns,evidence,resources_json "
-                "FROM dynamic_db.fit_ap_resource_current WHERE ac_id=? AND address_id=?", (ac_id, address_id),
-            ).fetchone()
-            current_row = (ac_id, address_id, source_id, generation_id, observed_at_ns, evidence, payload)
-            if (
-                prior_current is not None and prior_current != current_row
-                and (prior_current[4] >= observed_at_ns or (
-                    source_id == prior_current[2] and generation_id < prior_current[3]
-                ))
-            ):
-                raise ValueError("FIT-AP resource Current is stale or conflicts at the same timestamp")
-            if prior_current != current_row:
-                db.execute(
-                    """INSERT INTO dynamic_db.fit_ap_resource_current
-                       (observation_id,ac_id,address_id,source_id,generation_id,observed_at_ns,evidence,resources_json)
-                       VALUES (NULL,?,?,?,?,?,?,?)
-                       ON CONFLICT(ac_id,address_id) DO UPDATE SET source_id=excluded.source_id,
-                         generation_id=excluded.generation_id,observed_at_ns=excluded.observed_at_ns,
-                         evidence=excluded.evidence,resources_json=excluded.resources_json""",
-                    current_row,
-                )
-            if prior_fact is None:
-                db.execute(
-                    """INSERT INTO fit_ap_resource_facts
-                       (observation_id,task_id,session_id,site_id,ac_id,address_id,source_id,generation_id,
-                        observed_at_ns,evidence,resources_json)
-                       VALUES (NULL,?,?,?,?,?,?,?,?,?,?)""", history_row,
-                )
-            db.execute("COMMIT")
-        except BaseException:
-            if db.in_transaction:
-                db.execute("ROLLBACK")
-            raise
-        finally:
-            db.execute("DETACH DATABASE dynamic_db")
+                if prior_current != current_row:
+                    db.execute(
+                        """INSERT INTO dynamic_db.fit_ap_resource_current
+                           (observation_id,ac_id,address_id,source_id,generation_id,observed_at_ns,evidence,resources_json)
+                           VALUES (NULL,?,?,?,?,?,?,?)
+                           ON CONFLICT(ac_id,address_id) DO UPDATE SET source_id=excluded.source_id,
+                             generation_id=excluded.generation_id,observed_at_ns=excluded.observed_at_ns,
+                             evidence=excluded.evidence,resources_json=excluded.resources_json""",
+                        current_row,
+                    )
+                if prior_fact is None:
+                    db.execute(
+                        """INSERT INTO fit_ap_resource_facts
+                           (observation_id,task_id,session_id,site_id,ac_id,address_id,source_id,generation_id,
+                            observed_at_ns,evidence,resources_json)
+                           VALUES (NULL,?,?,?,?,?,?,?,?,?,?)""", history_row,
+                    )
+                db.execute("COMMIT")
+            except BaseException:
+                if db.in_transaction:
+                    db.execute("ROLLBACK")
+                raise
+            finally:
+                db.execute("DETACH DATABASE dynamic_db")
     return len(resources)
 
 
@@ -169,7 +174,7 @@ def read_fit_ap_resource_current(site, *, ac_id: int, address_id: int) -> dict:
     ac_id, address_id = require_id(ac_id), require_id(address_id)
     if not site.active():
         raise ValueError("FIT-AP resource Current lease ended")
-    with closing(site._open("static")) as static:
+    with _ac_transaction_guard(site), closing(site._open("static")) as static:
         static.execute("PRAGMA trusted_schema=OFF")
         static.execute("PRAGMA query_only=ON")
         static.execute("BEGIN")
@@ -212,7 +217,7 @@ def verify_fit_ap_resource_fact(
         require_id(task_id),require_id(session_id),require_id(site.site_id),require_id(ac_id),require_id(address_id),
         require_id(source_id),require_id(generation_id),require_id(observed_at_ns),_evidence(evidence),_resources_json(resources),
     )
-    with closing(site._open("history")) as db:
+    with _ac_transaction_guard(site), closing(site._open("history")) as db:
         _qualify(db,site.site_id,"history","fit_ap_resource_facts",_FIT_AP_RESOURCE_FACTS_DDL)
         row=db.execute(
             """SELECT task_id,session_id,site_id,ac_id,address_id,source_id,generation_id,

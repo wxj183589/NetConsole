@@ -15,6 +15,7 @@ const mocks = vi.hoisted(() => ({
   runtimeCollectionOperations: [] as string[],
   nativeCollectionScopes: [] as Array<{ operation: 'fit-ap' | 'switch-lldp' | 'ac-fit-ap-resources'; deviceId: string; addressId: string }>,
   requestNativeCollection: vi.fn(),
+  recoverNativeCollection: vi.fn(),
   listInventory: vi.fn(),
   getInventoryDetail: vi.fn(),
   getNativeOptical: vi.fn(),
@@ -41,7 +42,7 @@ vi.mock('vue-router', () => ({
 vi.mock('../../platform/runtime', () => ({
   getRuntimeConfig: () => ({ hostType: mocks.hostType, integerPersistentReadOnly: mocks.nativeBinding, v2NativeCollectionScopes: mocks.nativeCollectionScopes, v2RuntimeCollectionOperations: mocks.runtimeCollectionOperations }),
   onPlatformRuntimeStatusChanged: () => () => undefined,
-  getPlatformAdapter: () => ({ openExternalUrl: mocks.openExternalUrl, writeClipboardText: mocks.nativeClipboard }),
+  getPlatformAdapter: () => ({ openExternalUrl: mocks.openExternalUrl, writeClipboardText: mocks.nativeClipboard, recoverV2NativeCollection:mocks.recoverNativeCollection }),
 }))
 vi.mock('../../platform/v2NativeCollection', async importOriginal => ({
   ...await importOriginal<typeof import('../../platform/v2NativeCollection')>(),
@@ -708,6 +709,26 @@ it('uses the mature AC route against exact native Catalog pages, with associatio
     expect(wrapper.get('[data-testid="native-ac-resource-current"]').text()).toContain('备用 192.0.2.9')
     const acAddressSelect = wrapper.find('select[data-native-select="选择 AC 资源管理地址"]')
     expect((acAddressSelect.element as HTMLSelectElement).value).toBe('99')
+    mocks.requestNativeCollection.mockResolvedValueOnce({status:'unconfirmed'})
+    mocks.recoverNativeCollection.mockReset().mockResolvedValueOnce({status:'unconfirmed'}).mockResolvedValueOnce({status:'drained'})
+    await findButton('采集 AC/FIT-AP 资源').trigger('click')
+    await flushPromises()
+    expect(findButton('采集 AC/FIT-AP 资源')).toBeUndefined()
+    await acAddressSelect.setValue('1')
+    await flushPromises()
+    expect(findButton('确认上次 AC 采集退出')).toBeUndefined()
+    expect(findButton('采集 AC/FIT-AP 资源')).toBeUndefined()
+    await acAddressSelect.setValue('99')
+    await flushPromises()
+    await findButton('确认上次 AC 采集退出').trigger('click')
+    await flushPromises()
+    expect(findButton('采集 AC/FIT-AP 资源')).toBeUndefined()
+    await findButton('确认上次 AC 采集退出').trigger('click')
+    await flushPromises()
+    expect(mocks.recoverNativeCollection).toHaveBeenCalledTimes(2)
+    expect(mocks.recoverNativeCollection).toHaveBeenCalledWith({operation:'ac-fit-ap-resources',deviceId:ac.device_id,addressId:'99'})
+    expect(wrapper.text()).toContain('原失败结果保持不变')
+    expect(findButton('采集 AC/FIT-AP 资源')).toBeDefined()
     mocks.getNativeAcResourceCurrent.mockRejectedValueOnce(new Error('primary scope not approved'))
     await acAddressSelect.setValue('1')
     await flushPromises()

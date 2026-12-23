@@ -135,6 +135,7 @@ class ProductAcResourceOwner:
         self._budget, self._sample = budget, sample
         self._stop, self._lock, self._used = Event(), Lock(), False
         self._close_unconfirmed = False
+        self._exit_probe = None
         self._last_task_id: int | None = None
         self._readback: ExactFiniteCollectionReadback | None = None
 
@@ -235,9 +236,9 @@ class ProductAcResourceOwner:
                 receipt_file_id=grant.slot.receipt_file_id, raw_locator=locator,
                 observed_at_ns=witness.observed_at_ns, error_code=error_code,
             )
-        if outcome in {"OBSERVED", "RAW_ONLY"}:
+        if outcome in {"OBSERVED", "RAW_ONLY", "DRAIN_UNCONFIRMED"}:
             self._readback = ExactFiniteCollectionReadback(
-                admission, index_ids, outcome, count, witness.receipt_sha256,
+                admission, index_ids, "FAILED" if outcome == "DRAIN_UNCONFIRMED" else outcome, count, witness.receipt_sha256,
                 grant.slot.raw_directory_id, grant.slot.raw_file_id, grant.slot.receipt_file_id, locator,
             )
         return {
@@ -307,11 +308,18 @@ class ProductAcResourceOwner:
                         raise InterruptedError("AC resource stopped before analysis publication")
                     count = publish_approved_ac_resources(projection, task_id=admission.task_id)
                 except HostFitApSshCloseUnconfirmed as exc:
+                    self._exit_probe = exc.take_exit_probe()
                     self._close_unconfirmed = True
                     if projection is not None:
                         retained = AcResourceRawWitness(projection.observed_at_ns,projection.receipt_sha256)
                     if retained is not None:
-                        self._record_raw(grant,admission,index_ids,"DRAIN_UNCONFIRMED",retained,error_code=type(exc).__name__)
+                        self._record_raw(grant,admission,index_ids,"DRAIN_UNCONFIRMED",retained,error_code="HOST_CLOSE_UNCONFIRMED")
+                    else:
+                        with _reserve_persistent_v2_collector(
+                            grant.slot.reservation,approved_static_file_id=grant.slot.static_file_id,
+                        ) as task_site:
+                            finish_collection_task(task_site,admission,outcome="DRAIN_UNCONFIRMED",
+                                error_code="HOST_CLOSE_UNCONFIRMED",observed_at_ns=time_ns())
                     raise
                 except AcResourceRawOnly as exc:
                     result = self._record_raw(grant,admission,index_ids,"RAW_ONLY",exc.witness,error_code=type(exc).__name__)

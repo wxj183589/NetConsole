@@ -796,7 +796,7 @@ async function presentPersistentCatalog(
     const request=value as Record<string,unknown>
     const valid=(v:unknown):v is string=>typeof v==='string'&&/^[1-9][0-9]{0,18}$/.test(v)&&BigInt(v)<=9223372036854775807n
     if(Object.keys(request).sort().join(',')!=='addressId,deviceId,operation'||!valid(request.deviceId)||!valid(request.addressId)
-      || (request.operation!=='fit-ap'&&request.operation!=='switch-lldp'&&request.operation!=='switch-port-inventory')||!owned.runtimeCollectionOperations?.includes(request.operation)) return {status:'unconfirmed'}
+      || (request.operation!=='fit-ap'&&request.operation!=='switch-lldp'&&request.operation!=='switch-port-inventory'&&request.operation!=='ac-fit-ap-resources')||!owned.runtimeCollectionOperations?.includes(request.operation)) return {status:'unconfirmed'}
     const deviceId=request.deviceId,addressId=request.addressId
     const confirmed=await nativeCollectionScope.recover(deviceId,{operation:request.operation,addressId})
     return {status:confirmed?'drained':'unconfirmed'}

@@ -1471,9 +1471,9 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
         (leaf / f"{domain}.sqlite3").write_bytes((full / f"{domain}.sqlite3").read_bytes())
     with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
         db.executescript("""
-            INSERT INTO devices(device_id,name,kind) VALUES (11,'synthetic switch','switch'),(33,'second','switch');
+            INSERT INTO devices(device_id,name,kind) VALUES (11,'synthetic switch','switch'),(33,'second','switch'),(44,'synthetic AC','ac');
             INSERT INTO management_addresses VALUES (21,11,'PRIMARY','192.0.2.1'),
-                (22,11,'BACKUP','127.0.0.1'),(23,33,'PRIMARY','127.0.0.2');
+                (22,11,'BACKUP','127.0.0.1'),(23,33,'PRIMARY','127.0.0.2'),(24,44,'PRIMARY','127.0.0.3');
         """)
         if mode == "peer":
             db.executescript("""
@@ -1543,7 +1543,7 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
     def protected(path):
         assert path == control
         yield SimpleNamespace(api=Driver(), acl=SimpleNamespace(check=lambda *_a, **_k: None),
-                              volume_id=enrollment.approved_root_volume_id, file_id="c"*32)
+                              volume_id=enrollment.approved_root_volume_id, file_id="c"*32,canonical_root=control)
     monkeypatch.setattr(source_profile, "_protected_profile", protected)
     monkeypatch.setattr(source_profile, "_write_marker_handle", lambda path, data: path.write_bytes(data))
     selection = ApprovedCatalogSelection(
@@ -1661,7 +1661,7 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
             return None if unconfirmed_exit.is_set() else 0
 
     def spawn(target, count, elapsed):
-        assert target in {"127.0.0.1","192.0.2.1","127.0.0.2"} and count == 4 and guard in exclusive
+        assert target in {"127.0.0.1","192.0.2.1","127.0.0.2","127.0.0.3"} and count == 4 and guard in exclusive
         spawned.append(target)
         return Child(target)
 
@@ -2352,13 +2352,104 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
                 item,payload,_receipt=read_collection_raw_evidence(leased,partial_id)
                 assert item.outcome=="RAW_ONLY" and item.raw_locator
                 assert [entry["output"] for entry in json.loads(payload)["commands"]]==[_INTERFACE]
+        # Independent AC resource inventory overlaps Quick Ping without
+        # permitting two operations targeting the same controller/address.
+        from netconsole.application.rail_transit import v2_persistent_ac_resources as ac_raw
+        from netconsole.application.rail_transit import v2_persistent_fit_ap_resources as ac_commands
+        from netconsole.backend import v2_product_ac_resources_approval as ac_owner
+        from netconsole.backend.v2_product_runtime_ac_resources import ProductRuntimeAcResourceCoordinator
+        from test_v2_product_runtime_ac_resources import _OUTPUTS
+        for module in (ac_raw,ac_owner):
+            monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
+        for module in (ac_raw,ac_commands):
+            monkeypatch.setattr(module,"runtime_mode",lambda:desktop.RuntimeMode.DESKTOP)
+        ac_writer=ac_raw._publish_approved_empty_pair
+        monkeypatch.setattr(ac_raw,"_publish_approved_empty_pair",lambda *a,**kw:ac_writer(*a,**kw,write_and_flush=lambda p,d:p.write_bytes(d)))
+        ac_entered,ac_close_pending,ac_closed=Event(),Event(),Event()
+        class AcHost:
+            host="127.0.0.3"
+            def send_command_timing(self,command,**kwargs):
+                assert guard in exclusive
+                if command==ac_commands.FIT_AP_RESOURCE_COMMANDS[0]:
+                    ac_entered.set();assert overlap_release.wait(4)
+                return _OUTPUTS[command]
+        @contextmanager
+        def ac_session(slot,*,credential_provider,**kwargs):
+            assert credential_provider(slot).slot==slot
+            yield AcHost()
+            if ac_close_pending.is_set():
+                from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
+                raise HostFitApSshCloseUnconfirmed("synthetic retained AC transport",ac_closed.is_set)
+        monkeypatch.setattr(ac_owner,"open_native_ac_resource_ssh_session",ac_session)
+        ac=ProductRuntimeAcResourceCoordinator(reopened,"AC_FIT_AP_RESOURCES",budget=budget,
+            sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
+        ac_channel=StringIO()
+        def ac_private(message):
+            assert runtime_finite_private_command(message,coordinators={"AC_FIT_AP_RESOURCES":ac},
+                site_id=enrollment.site_id,launch_id=reopened.launch_id,running=lambda:True,output=ac_channel)
+            return json.loads(ac_channel.getvalue().splitlines()[-1])
+        def prepare_ac(request_id):
+            selected=ac_private({"command":"prepare-runtime-collection","operation":"ac-fit-ap-resources","request_id":request_id,
+                "site_id":str(enrollment.site_id),"launch_id":reopened.launch_id,"device_id":"44","address_id":"24"})
+            assert selected["status"]=="prepared"
+            assert ac_private({"command":"provide-ac-fit-ap-resources-credential","request_id":request_id,"scope":selected["scope"],
+                "port":22,"username":"fixture","password":"synthetic"})["status"]=="accepted"
+        ac_token="d"*32
+        prepare_ac(ac_token)
+        overlap_release.clear();overlap_entered.clear();overlap_qp.set()
+        with catalog.open_v2_persistent_catalog(enrollment,session_token=token,launch_id=reopened.launch_id,
+                runtime_admission=reopened,live_static_enrollment=reopened.live_static_enrollment,
+                runtime_finite_owners={"AC_FIT_AP_RESOURCES":ac}) as app, TestClient(app) as client:
+            ac_path="/api/v2/integer/catalog/ac-fit-ap-resources"
+            ac_query={"site_id":params["site_id"],"requested_launch_id":reopened.launch_id,"ac_id":"44","address_id":"24"}
+            ac_headers={**headers,"x-netconsole-ac-resource-request":ac_token}
+            same_ac={"device_id":"44","address_id":"24"}
+            ac_http=[];qp_http=[]
+            ac_thread=Thread(target=lambda:ac_http.append(client.post(ac_path+"/collect",params=ac_query,headers=ac_headers)))
+            qp_thread=Thread(target=lambda:qp_http.append(client.post(base+"/start",params=qp_query,headers=headers,json=chosen)))
+            ac_thread.start()
+            try:
+                assert ac_entered.wait(3)
+                rejected=client.post(base+"/start",params=qp_query,headers=headers,json=same_ac)
+                assert rejected.status_code==503 and "ALREADY_ACTIVE" in rejected.text,rejected.text
+                assert client.post(ac_path+"/collect",params=ac_query,headers=ac_headers).status_code==503
+                qp_thread.start()
+                assert overlap_entered.wait(3) and exclusive=={guard}
+                assert client.get("/api/v2/integer/ready",headers=headers).json()["collection_finite_budget"]["dispatched_slots"]==2
+            finally:
+                overlap_release.set();ac_thread.join(4)
+                if qp_thread.ident is not None:qp_thread.join(4)
+                overlap_qp.clear()
+            assert ac_http[0].status_code==200 and ac_http[0].json()["count"]==1,ac_http[0].text
+            assert qp_http[0].status_code==200 and qp_http[0].json()["facts"]==3
+            ac_proof=ac.read_collection_evidence(int(ac_http[0].json()["task_id"]))
+            assert json.loads(ac_proof.payload)==_OUTPUTS and ac_proof.task.state=="COMPLETED"
+            assert client.get(ac_path,params=ac_query,headers=headers).json()["items"][0]["ap_name"]=="AP-01"
+            new_token="e"*32;prepare_ac(new_token);ac_close_pending.set()
+            failed_headers={**headers,"x-netconsole-ac-resource-request":new_token}
+            assert client.post(ac_path+"/collect",params=ac_query,headers=failed_headers).status_code==503
+            failed=ac.task_snapshot()["tasks"][0];assert failed["state"]=="DRAIN_UNCONFIRMED"
+            assert not reopened.collector_guard_drained
+            assert client.post(base+"/start",params=qp_query,headers=headers,json=same_ac).status_code==503
+            assert client.post(ac_path+"/collect/recover",params=ac_query,headers=failed_headers).json()["status"]=="unconfirmed"
+            assert client.post(ac_path+"/collect/recover",params={**ac_query,"address_id":"23"},headers=failed_headers).status_code==403
+            assert client.post(ac_path+"/collect/recover",params=ac_query,headers=headers).status_code==403
+            ac_closed.set();ac_close_pending.clear()
+            assert client.post(ac_path+"/collect/recover",params=ac_query,headers=failed_headers).json()["status"]=="drained"
+            proof=ac.read_collection_evidence(int(failed["task_id"]))
+            assert proof.task.state=="FAILED" and json.loads(proof.payload)==_OUTPUTS
+            assert client.get(f"/api/v2/integer/collection-history/{failed['task_id']}/raw",params=raw_query,headers=headers).content==proof.payload
+            assert reopened.collector_guard_drained
+            again=client.post(base+"/start",params=qp_query,headers=headers,json=same_ac)
+            assert again.status_code==200 and again.json()["facts"]==3,again.text
+            assert client.post("/api/v2/integer/unattended/stop",params=qp_query,headers=headers).json()["state"]=="DRAINED"
     with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
         db.execute("INSERT INTO source_generations VALUES (?,2)", (local_source,))
     db.close()
     assert reopened.local_source_state() == "BLOCKED"
     with pytest.raises(PermissionError):
         reopened.allocate_target(11,22)
-    assert len(spawned) == (18 if mode == "fresh" else 3) and not exclusive
+    assert len(spawned) == (20 if mode == "fresh" else 3) and not exclusive
 
 
 def test_enrolled_quick_ping_completion_reopens_original_native_proof(facts_trial):

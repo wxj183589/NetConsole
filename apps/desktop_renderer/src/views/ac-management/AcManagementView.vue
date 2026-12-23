@@ -209,6 +209,14 @@ const nativeAcResourceBusy = ref(false)
 const nativeAcResourceError = ref('')
 const nativeAcResourceCollectionBusy = ref(false)
 const nativeAcResourceCollectionError = ref('')
+const nativeAcUncertain = ref<Record<string,string>>({})
+const nativeAcPending = ref<Record<string,string>>({})
+const nativeAcRecoverBusy = ref(false)
+const nativeAcOwnerKey = computed(() => nativeScope.value && nativeControllerDetail.value
+  ? `${nativeScope.value.siteId}:${nativeScope.value.launchId}:${nativeId(nativeControllerDetail.value.device.device_id)}` : '')
+const nativeAcUncertainAddress = computed(() => nativeAcUncertain.value[nativeAcOwnerKey.value] || '')
+const nativeAcPendingAddress = computed(() => nativeAcPending.value[nativeAcOwnerKey.value] || '')
+function ordinaryAcResources(): boolean { return Boolean(getRuntimeConfig().v2RuntimeCollectionOperations?.includes('ac-fit-ap-resources')) }
 let nativeAcResourceRequest: AbortController | undefined
 const nativeApDetail = ref<InventoryDetail>()
 const nativeOpticalPage = ref<FitApOpticalPage>()
@@ -683,7 +691,7 @@ function selectNativeAcResourceAddress(addressId: string): void {
 async function collectNativeAcFitApResources(addressId: IntegerWireId): Promise<void> {
   const scope = nativeScope.value
   const detail = nativeControllerDetail.value
-  if (!scope || !detail || detail.device.retired || !nativeController.value || nativeController.value.retired || nativeAcResourceCollectionBusy.value) return
+  if (!scope || !detail || detail.device.retired || !nativeController.value || nativeController.value.retired || nativeAcResourceCollectionBusy.value || nativeAcUncertainAddress.value || nativeAcPendingAddress.value) return
   const deviceId = nativeId(detail.device.device_id)
   const targetAddressId = nativeId(addressId)
   if (nativeAcResourceAddressId.value !== targetAddressId || !canRequestV2NativeCollection('ac-fit-ap-resources', deviceId, targetAddressId)) {
@@ -693,10 +701,17 @@ async function collectNativeAcFitApResources(addressId: IntegerWireId): Promise<
   const key = nativeKey.value
   const stillCurrent = () => key === nativeKey.value && nativeController.value !== undefined
     && nativeId(nativeController.value.device_id) === deviceId && nativeAcResourceAddressId.value === targetAddressId
+  const ownerKey=nativeAcOwnerKey.value
+  const ordinary=ordinaryAcResources()
+  if(ordinary)nativeAcPending.value[ownerKey]=targetAddressId
   nativeAcResourceCollectionBusy.value = true
   nativeAcResourceCollectionError.value = ''
   try {
-    const result = await requestV2NativeCollection({ operation: 'ac-fit-ap-resources', deviceId, addressId: targetAddressId })
+    const result = await requestV2NativeCollection({ operation: 'ac-fit-ap-resources', deviceId, addressId: targetAddressId }).catch(cause=>{
+      if(ordinary)nativeAcUncertain.value[ownerKey]=targetAddressId
+      throw cause
+    })
+    if(ordinary&&result.status==='unconfirmed')nativeAcUncertain.value[ownerKey]=targetAddressId
     if (!stillCurrent()) return
     if (result.status === 'observed') ElMessage.success('AC/FIT-AP 资源已采集并发布到 V2 当前事实；原始数据已保存。')
     else if (result.status === 'raw_only') ElMessage.warning('AC/FIT-AP 资源原始数据已保存，但当前事实尚未发布。')
@@ -706,8 +721,29 @@ async function collectNativeAcFitApResources(addressId: IntegerWireId): Promise<
   } catch (cause) {
     if (stillCurrent()) nativeAcResourceCollectionError.value = cause instanceof Error ? cause.message : 'AC/FIT-AP 资源采集失败。'
   } finally {
+    if(ordinary&&nativeAcPending.value[ownerKey]===targetAddressId)delete nativeAcPending.value[ownerKey]
     if (stillCurrent()) nativeAcResourceCollectionBusy.value = false
   }
+}
+async function recoverNativeAcResources(): Promise<void> {
+  const key=nativeAcOwnerKey.value, scope=nativeScope.value, detail=nativeControllerDetail.value
+  const address=nativeAcUncertainAddress.value
+  if(!scope||!detail||!address||address!==nativeAcResourceAddressId.value||nativeAcRecoverBusy.value||!ordinaryAcResources())return
+  const adapter=getPlatformAdapter()
+  if(!adapter.recoverV2NativeCollection)return
+  nativeAcRecoverBusy.value=true
+  try {
+    const proof=await adapter.recoverV2NativeCollection({operation:'ac-fit-ap-resources',deviceId:nativeId(detail.device.device_id),addressId:address})
+    if(proof.status==='drained'&&nativeAcUncertain.value[key]===address){
+      delete nativeAcUncertain.value[key]
+      if(nativeAcOwnerKey.value===key){
+        nativeAcResourceCollectionError.value='已确认上次原生采集退出；原失败结果保持不变，可重新发起采集。'
+        nativeAcResourceHistoryRevision.value+=1
+        await readNativeAcResource(detail)
+      }
+    }else if(nativeAcOwnerKey.value===key)nativeAcResourceCollectionError.value='原生退出仍未确认，不会重新启动采集。'
+  }catch{if(nativeAcOwnerKey.value===key)nativeAcResourceCollectionError.value='原生退出确认失败，请稍后再试。'}
+  finally{nativeAcRecoverBusy.value=false}
 }
 function invalidateNativeAc(): void {
   nativeAcRequest?.abort()
@@ -1452,10 +1488,13 @@ function formatBytes(value: number): string {
             <el-button v-if="nativeAcResourceAddress" :disabled="nativeAcResourceBusy || nativeAcResourceCollectionBusy"
               @click="readNativeAcResource(nativeControllerDetail)">重新读取 AC 资源首页</el-button>
             <el-button
-              v-if="nativeAcResourceAddress && canRequestV2NativeCollection('ac-fit-ap-resources', nativeId(nativeControllerDetail.device.device_id), nativeId(nativeAcResourceAddress.address_id))"
+              v-if="nativeAcResourceAddress && !nativeAcUncertainAddress && !nativeAcPendingAddress && canRequestV2NativeCollection('ac-fit-ap-resources', nativeId(nativeControllerDetail.device.device_id), nativeId(nativeAcResourceAddress.address_id))"
               link type="primary" :loading="nativeAcResourceCollectionBusy" :disabled="nativeAcResourceCollectionBusy"
               @click="collectNativeAcFitApResources(nativeAcResourceAddress.address_id)"
             >采集 AC/FIT-AP 资源</el-button>
+            <el-button v-if="nativeAcUncertainAddress && nativeAcUncertainAddress===nativeAcResourceAddressId"
+              :disabled="nativeAcRecoverBusy" @click="recoverNativeAcResources">确认上次 AC 采集退出</el-button>
+            <p v-if="nativeAcUncertainAddress && nativeAcUncertainAddress!==nativeAcResourceAddressId">请切回原采集地址确认退出。</p>
             <p v-if="nativeControllerDetail.addresses.has_more">首批地址已显示，更多地址尚未读取。</p>
             <el-alert v-if="nativeAcResourceCollectionError" :title="nativeAcResourceCollectionError" type="warning" :closable="false" />
             <V2CollectionHistoryPanel
