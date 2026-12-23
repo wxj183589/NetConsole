@@ -43,8 +43,8 @@ class _RuntimeMeshAuthority:
             self._runtime_admission._selection, self._runtime_admission._receipt, self._runtime_admission.launch_id,
         ):
             raise PermissionError("native runtime Mesh-Link launch changed")
-        self._runtime_admission.require_current()
-        yield self._runtime_binding
+        with self._runtime_admission.hold_identity():
+            yield self._runtime_binding
 
     @property
     def pending(self):

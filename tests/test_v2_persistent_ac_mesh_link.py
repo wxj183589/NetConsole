@@ -7,6 +7,7 @@ from contextlib import closing, contextmanager
 import os
 from dataclasses import replace
 from hashlib import sha256
+from pathlib import Path
 from threading import Event
 from types import SimpleNamespace
 
@@ -707,8 +708,8 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
     site,old_slot,old_raw,old_receipt,events,host=native_ac
     old_enrollment=old_slot.reservation.enrollment
     rootpath=old_enrollment.root
-    control_dir=tmp_path/"runtime-control"
-    control_dir.mkdir()
+    # The protected control read is replaced below; use a distinct canonical profile ID.
+    control_dir=Path("/isolated-runtime-control")
     receipt=ApprovedCatalogReceipt(rootpath,old_enrollment.approved_root_volume_id,old_enrollment.approved_root_file_id,
         site.site_id,_SCHEMA_VERSION,old_enrollment.approved_snapshot_sha256,old_enrollment.approved_ready_marker_sha256)
     selection=ApprovedCatalogSelection(TrustedCatalogReceiptLocation(control_dir,"a"*16,"9"*32),site.site_id)
