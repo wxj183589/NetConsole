@@ -44,7 +44,8 @@ import { getHealth } from '../../api/client'
 import { getWorkspaceWindowTitleContext } from '../../workspace/runtime'
 import { listRecentOnlineMrSessions } from '../../api/onlineMr'
 import type { OnlineMrSessionSummary } from '../../types/onlineMr'
-import { listGroundPingTargets, listGroundQuickPing, listGroundRuns } from '../../api/groundUnattended'
+import { listGroundPingTargets, listGroundQuickPing, listGroundRuns, startGroundHistoryExport } from '../../api/groundUnattended'
+import { submitExportAfterDestinationSelected } from '../../composables/useUserSelectedExport'
 import { listMeshAnalysisSessions } from '../../api/meshAnalysis'
 import type { GroundPingTarget, GroundQuickPingRun, GroundRun } from '../../types/groundUnattended'
 import type { MeshAnalysisSession } from '../../types/meshAnalysis'
@@ -636,6 +637,29 @@ function buildQuery(): HistoryV2Query {
   }
 }
 
+async function exportGroundFacts(format: 'csv' | 'json'): Promise<void> {
+  if (activeTab.value !== 'ground' || (sourceMode.value !== 'business' && sourceMode.value !== 'fleet')) return
+  const siteId = activeSiteContext.value?.siteId
+  const runId = businessSessionId.value
+  const selectedTargetIp = sourceMode.value === 'fleet' ? fleetTarget.value?.target_ip : targetIp.value
+  if (!siteId || !runId || !selectedTargetIp) return
+
+  const query = buildQuery()
+  const filters: Record<string, string> = {
+    run_id: runId,
+    data_type: sourceMode.value === 'fleet' ? 'heartbeat' : 'quick_ping',
+    start_at: query.start_time,
+    end_at: query.end_time,
+    sort_order: 'asc',
+  }
+  await submitExportAfterDestinationSelected({
+    action: format === 'json' ? 'rail.history_v2_facts_json' : 'rail.history_v2_facts',
+    suggestedName: `${runId}_history_facts.${format}`,
+    context: { siteId, runId, targetIp: selectedTargetIp, dataType: filters.data_type },
+    submit: () => startGroundHistoryExport(filters, siteId, format, { targetIp: selectedTargetIp }),
+  })
+}
+
 function setQuickRange(value: Exclude<RangeKey, 'custom'>): void {
   range.value = value
   timeRangeOpen.value = false
@@ -848,7 +872,7 @@ function formatTime(value: string): string {
           <el-input v-if="sourceMode === 'business' && activeTab === 'mesh' && businessSessionId" v-model="peerApMac" class="compact-mr" aria-label="MESH 对端 AP MAC" placeholder="对端 AP MAC" @change="reloadObject" /><el-input-number v-if="sourceMode === 'business' && activeTab === 'mesh' && businessSessionId" v-model="meshRadio" :min="1" :max="64" :precision="0" aria-label="本端 Radio" placeholder="Radio" @change="reloadObject" />
           <el-input v-if="activeTab === 'ground' && sourceMode === 'archive'" v-model="archiveTargetDraft" class="archive-target-ip" aria-label="归档 Ping 目标 IP" placeholder="目标 IP（留空看总览）" clearable maxlength="64" @keydown.enter.prevent="selectArchiveTarget(archiveTargetDraft)" @change="selectArchiveTarget" @clear="selectArchiveTarget('')" />
           <strong class="module-context">{{ item.label }}</strong><el-select v-if="activeTab === 'ground' || activeTab === 'mesh'" v-model="sourceMode" class="compact-resolution" aria-label="数据源"><el-option :label="activeTab === 'ground' ? 'Quick Ping' : 'MESH 会话'" value="business" /><el-option v-if="activeTab === 'ground'" label="Heartbeat / Fleet Ping" value="fleet" /><el-option label="合成只读" value="synthetic" /><el-option :label="activeTab === 'ground' ? 'Ground 归档' : 'AC Mesh-Link 归档'" value="archive" /></el-select><el-popover :visible="timeRangeOpen && activeTab === item.key" placement="bottom-start" :width="360" trigger="click" @update:visible="timeRangeOpen = $event"><template #reference><el-button size="small" class="time-range-trigger">时间：{{ activeRangeLabel }}</el-button></template><div class="time-range-popover"><div class="time-range-options"><el-button v-for="quick in quickRanges" :key="quick.key" size="small" :type="range === quick.key ? 'primary' : 'default'" @click="setQuickRange(quick.key)">{{ quick.label }}</el-button></div><el-date-picker :model-value="customRange" type="datetimerange" value-format="YYYY-MM-DDTHH:mm:ss.SSS[Z]" range-separator="至" start-placeholder="自定义开始" end-placeholder="自定义结束" size="small" class="custom-range-picker" @update:model-value="setCustomRange" /></div></el-popover><el-input v-if="activeTab === 'syslog' || ((activeTab === 'ground' || activeTab === 'mesh') && (sourceMode === 'archive' || sourceMode === 'synthetic'))" v-model="mrId" class="compact-mr" aria-label="MR" placeholder="设备 UUID" @change="reloadObject"><template #prepend>MR</template></el-input><el-select v-if="activeTab !== 'syslog' && (!(activeTab === 'ground' || activeTab === 'mesh') || (sourceMode !== 'business' && sourceMode !== 'fleet'))" v-model="resolution" class="compact-resolution" aria-label="分辨率" @change="load"><el-option label="原始" value="raw" /><el-option label="1 分钟" value="1m" /><el-option label="5 分钟" value="5m" /><el-option label="1 小时" value="1h" /></el-select>
-          <template #actions><el-checkbox v-if="(sourceMode === 'business' || sourceMode === 'fleet') && (activeTab === 'ground' || activeTab === 'mesh')" v-model="overlaySyslog" @change="load(true)">叠加设备 Syslog</el-checkbox><el-button type="primary" size="small" :loading="loading" @click="load()">查询</el-button><el-button v-if="loading" size="small" @click="cancelLoad">取消</el-button><el-button v-if="result?.next_cursor && !result.page_info && (sourceMode === 'fleet' || activeTab === 'syslog')" size="small" :disabled="loading" @click="load(true, true)">继续读取</el-button><el-button size="small" :icon="Refresh" @click="jumpToLatest">最新</el-button><el-radio-group v-if="activeTab === 'online-mr'" v-model="mode" size="small"><el-radio-button value="history">历史</el-radio-button><el-radio-button value="live">Live</el-radio-button></el-radio-group></template>
+          <template #actions><el-dropdown v-if="activeTab === 'ground' && (sourceMode === 'business' || sourceMode === 'fleet') && businessSessionId && (sourceMode === 'fleet' ? !!fleetTarget?.target_ip : !!targetIp)" @command="(format: 'csv' | 'json') => exportGroundFacts(format)"><el-button size="small">导出事实</el-button><template #dropdown><el-dropdown-menu><el-dropdown-item command="csv">CSV 事实明细</el-dropdown-item><el-dropdown-item command="json">JSON 事实明细</el-dropdown-item></el-dropdown-menu></template></el-dropdown><el-checkbox v-if="(sourceMode === 'business' || sourceMode === 'fleet') && (activeTab === 'ground' || activeTab === 'mesh')" v-model="overlaySyslog" @change="load(true)">叠加设备 Syslog</el-checkbox><el-button type="primary" size="small" :loading="loading" @click="load()">查询</el-button><el-button v-if="loading" size="small" @click="cancelLoad">取消</el-button><el-button v-if="result?.next_cursor && !result.page_info && (sourceMode === 'fleet' || activeTab === 'syslog')" size="small" :disabled="loading" @click="load(true, true)">继续读取</el-button><el-button size="small" :icon="Refresh" @click="jumpToLatest">最新</el-button><el-radio-group v-if="activeTab === 'online-mr'" v-model="mode" size="small"><el-radio-button value="history">历史</el-radio-button><el-radio-button value="live">Live</el-radio-button></el-radio-group></template>
         </V2QueryToolbar>
         <V2StatusStrip v-if="result" :items="qualityItems" aria-label="历史数据质量状态" />
         <div v-if="result?.business_context" class="history-business-context" aria-label="轨道交通业务上下文">

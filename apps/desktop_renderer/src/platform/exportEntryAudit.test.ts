@@ -36,6 +36,7 @@ const COORDINATED_EXPORTS: CoordinatedExportEntry[] = [
   entry('views/rail-transit/RailApDesignView.vue', ['rail.ap_design_workbook'], ['startRailDesignExport']),
   entry('views/rail-transit/OnlineMrAnalysisView.vue', ['rail.online_mr_report'], ['exportOnlineMrReport']),
   entry('views/rail-transit/TimelinePage.vue', ['rail.ground_history'], ['startGroundHistoryExport']),
+  entry('views/rail-transit/RailHistoryV2View.vue', ['rail.history_v2_facts', 'rail.history_v2_facts_json'], ['startGroundHistoryExport']),
   entry('components/ground-unattended/GroundHistoryPlayback.vue', ['rail.ground_history', 'rail.ground_history_json', 'rail.ground_archive_syslog'], ['startGroundHistoryExport']),
   entry('views/rail-transit/VehicleMrOnlineView.vue',
     ['rail.vehicle_history', 'rail.vehicle_mapping_template'],
