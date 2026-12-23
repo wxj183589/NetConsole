@@ -197,32 +197,63 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
 
 
 @pytest.mark.parametrize("additive", [False, True])
-def test_runtime_syslog_and_heartbeat_share_only_current_launch_guard(monkeypatch, tmp_path, enrolled, additive):
-    """Two independently admitted native owners really persist while both are active.
+def test_unattended_start_three_native_sources_share_only_current_launch_guard(monkeypatch, tmp_path, enrolled, additive):
+    """Three independently admitted native owners really persist while all are active.
 
     Socket ingress and SQLite are real; Windows handle/child mechanics use the
     established controlled fixture. A non-runtime caller stays excluded by
     the physical guard throughout the overlap.
     """
     from threading import Event
+    from concurrent.futures import ThreadPoolExecutor
+    import json
     from netconsole.application.rail_transit import (
         v2_integer_persistent_collector_lease as collector,
         v2_persistent_heartbeat_desktop as adapter,
+        v2_persistent_quick_ping_facts as qp_facts, v2_persistent_quick_ping_raw as qp_raw,
+        v2_persistent_quick_ping_runner as qp_runner, v2_persistent_quick_ping_raw_provision as qp_provision,
+        v2_persistent_quick_ping_native as qp_native,
     )
     from test_v2_product_heartbeat_approval import _Child
     from test_v2_persistent_heartbeat import _STAMP
+    from test_v2_persistent_collector_lease import _RAW_TIME
+    from netconsole.backend import electron_integer_quick_ping as qp_desktop
 
     owned, leaf, control, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled, additive=additive)
     primary = owned.enrollment.root / "8"
     primary_before = {path.name:path.read_bytes() for path in primary.glob("*.sqlite3")} if additive else {}
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
-    for module in (raw, history, segment):
+    for module in (raw, history, segment, qp_facts, qp_raw, qp_runner, qp_provision):
         monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
-    for module in (raw, evidence):
+    for module in (raw, evidence, qp_raw, qp_provision):
         monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
     monkeypatch.setattr(segment, "_publish_approved_empty_pair", lambda *a, **kw: pair._publish_approved_empty_pair(
         *a, **kw, write_and_flush=lambda path, data: path.write_bytes(data)))
     monkeypatch.setattr(evidence, "_protected_profile", protected)
+
+    monkeypatch.setattr(qp_desktop, "runtime_mode", lambda: qp_desktop.RuntimeMode.DESKTOP)
+    monkeypatch.setattr(qp_native, "runtime_mode", lambda: qp_desktop.RuntimeMode.DESKTOP)
+    qp_entered, release_qp = Event(), Event()
+    spawned = []
+    class QuickChild:
+        def __init__(self, target):
+            self.target = target
+        def records(self):
+            for i in range(3):
+                yield (json.dumps({"resp":{"host":self.target,"seq":i,"size":72,"rtt":.1}})+"\n").encode(), _RAW_TIME, 100
+                if i == 0:
+                    qp_entered.set()
+                    assert release_qp.wait(8)
+            yield (json.dumps({"summary":{"host":self.target,"xmt":3,"rcv":3,"loss":0}})+"\n").encode(), "2026-12-21T00:01:01.123+08:00", 100
+        def request_stop(self):
+            release_qp.set()
+        def finish(self):
+            return 0
+    def spawn(target, count, elapsed):
+        assert target in {"127.0.0.1","192.0.2.3"} and count == 4
+        spawned.append(target)
+        return QuickChild(target)
+    monkeypatch.setattr(qp_native,"_spawn_desktop",spawn)
 
     entered, next_probe, second_probe = Event(), Event(), Event()
 
@@ -236,7 +267,7 @@ def test_runtime_syslog_and_heartbeat_share_only_current_launch_guard(monkeypatc
                 _STAMP, kwargs["timeout_ms"],
             )
             (entered if seq == 1 else second_probe).set()
-        assert kwargs["stop_event"].wait(5)
+        assert kwargs["stop_event"].wait(10)
         return iter(())
 
     monkeypatch.setattr(adapter, "run_fping_v5_json", fping)
@@ -257,31 +288,54 @@ def test_runtime_syslog_and_heartbeat_share_only_current_launch_guard(monkeypatc
         assert client.post(url+"runtime/local-source",params=scope,headers=headers,json=chosen).status_code == 200
         original = client.get(url+"syslog/config",params=scope,headers=headers).json()["saved_listener"]
         settings = {**config.as_settings(), "expected_revision":original["revision"]}
-        assert client.put(url+"syslog/config",params=scope,headers=headers,json=settings).status_code == 200
-        started = client.post(url+"syslog/reopen",params=scope,headers=headers)
-        assert started.status_code == 200, started.text
+        saved = client.put(url+"syslog/config",params=scope,headers=headers,json=settings)
+        assert saved.status_code == 200
+        selection = {"quick_ping_targets":[chosen,{"device_id":"33","address_id":"23"}],
+                     "heartbeat_target":chosen,"syslog":True,"syslog_revision":saved.json()["saved_listener"]["revision"]}
+        endpoint = url+"unattended/start"
+        assert client.post(endpoint,params=scope,json=selection).status_code == 401
+        assert client.post(endpoint,params=scope,headers=headers,json=selection|{"quick_ping_targets":[chosen,chosen]}).status_code == 400
+        assert client.post(endpoint,params=scope,headers=headers,json=selection|{"heartbeat_target":{"device_id":"11","address_id":"23"}}).status_code == 403
+        assert client.post(endpoint,params=scope,headers=headers,json=selection|{"syslog_revision":"f"*64}).status_code == 409
+        assert not spawned and not list(control.glob("*-allocated.proof"))
+        assert client.get(url+"unattended/status",params=scope,headers=headers).json()["aggregate_start_available"]
         address = ("127.0.0.1", config.port)
-        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
-            udp.sendto(b"<34>Dec 22 12:00:00 host concurrent-udp",address)
-        hb = client.post(url+"heartbeat/start",params=scope,headers=headers,json=chosen)
-        assert hb.status_code == 202, hb.text
-        assert entered.wait(3)
-        status = client.get(url+"unattended/status",params=scope,headers=headers).json()
-        assert status["owners"]["heartbeat"]["state"] == status["owners"]["syslog"]["state"] == "RUNNING"
-        with pytest.raises((PermissionError,OSError)):
-            with collector._reserve_persistent_v2_collector(physical_only):
-                pytest.fail("outside same-launch runtime unexpectedly acquired physical guard")
-        with socket.create_connection(address,timeout=2) as tcp:
-            data = b"<34>Dec 22 12:00:00 host concurrent-tcp"
-            tcp.sendall(str(len(data)).encode()+b" "+data)
-        def task_runs():
-            payload = client.get(url+"unattended/tasks",params=scope,headers=headers).json()
-            return {row["owner"]:row for row in payload["other_runs"]}
-        _wait(lambda: len(task_runs()["syslog"]["tasks"]) == 2)
-        next_probe.set()
-        assert second_probe.wait(3)
-        assert client.get(url+"heartbeat/status",params=scope,headers=headers).json()["state"] == "RUNNING"
-        assert client.get(url+"syslog/status",params=scope,headers=headers).json()["state"] == "RUNNING"
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(client.post,endpoint,params=scope,headers=headers,json=selection)
+            try:
+                assert entered.wait(4) and qp_entered.wait(4), "actual native owners did not overlap"
+                status = client.get(url+"unattended/status",params=scope,headers=headers).json()
+                assert status["owners"]["heartbeat"]["state"] == status["owners"]["syslog"]["state"] == "RUNNING"
+                assert status["owners"]["quick_ping"]["state"] in {"RUNNING","BUSY"}
+                batch_live = client.get(url+"quick-ping/batch/status",params=scope,headers=headers).json()
+                assert any(item["state"]=="RUNNING" for item in batch_live["items"])
+                assert client.post(endpoint,params=scope,headers=headers,json=selection).status_code == 409
+                with pytest.raises((PermissionError,OSError)):
+                    with collector._reserve_persistent_v2_collector(physical_only):
+                        pytest.fail("outside same-launch runtime unexpectedly acquired physical guard")
+                with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
+                    udp.sendto(b"<34>Dec 22 12:00:00 host concurrent-udp",address)
+                with socket.create_connection(address,timeout=2) as tcp:
+                    data = b"<34>Dec 22 12:00:00 host concurrent-tcp"
+                    tcp.sendall(str(len(data)).encode()+b" "+data)
+                def task_runs():
+                    payload = client.get(url+"unattended/tasks",params=scope,headers=headers).json()
+                    return {row["owner"]:row for row in payload["other_runs"]}
+                _wait(lambda: len(task_runs()["syslog"]["tasks"]) == 2)
+                next_probe.set()
+                assert second_probe.wait(3)
+                assert client.get(url+"heartbeat/status",params=scope,headers=headers).json()["state"] == "RUNNING"
+                assert client.get(url+"syslog/status",params=scope,headers=headers).json()["state"] == "RUNNING"
+            finally:
+                next_probe.set()
+                release_qp.set()
+            started = future.result(timeout=10)
+        assert started.status_code == 202, started.text
+        assert {item["owner"]:item["status"] for item in started.json()["start_results"]} == {
+            "quick_ping":"ACCEPTED","heartbeat":"ACCEPTED","syslog":"ACCEPTED"}
+        assert set(spawned) == {"127.0.0.1","192.0.2.3"}
+        completed = client.get(url+"quick-ping/batch/status",params=scope,headers=headers).json()
+        assert completed["status"] == "completed" and len(completed["items"]) == 2
         assert client.post(url+"unattended/stop",params=scope,headers=headers).status_code == 200
         result = client.get(url+"unattended/status",params=scope,headers=headers).json()
         assert result["state"] == "DRAINED" and result["terminal_for_launch"]
@@ -297,6 +351,11 @@ def test_runtime_syslog_and_heartbeat_share_only_current_launch_guard(monkeypatc
         assert heartbeat_facts.status_code == 200, heartbeat_facts.text
         assert heartbeat_facts.json()["count"] == 2
         assert {row["address_id"] for row in heartbeat_facts.json()["facts"]} == {22}
+        for item in completed["items"]:
+            assert item["facts"]==3 and item["persisted_state"]=="COMPLETED"
+            prior = client.get(url+"quick-ping/batch/history",params=scope|{"task_id":item["task_id"],"session_id":item["session_id"]},headers=headers)
+            assert prior.status_code==200,prior.text
+            assert len(prior.json()["facts"])==3
         # The terminal launch deliberately closes its live Syslog command
         # surface. Read the durable independent History instead of reopening
         # an owner just to get an in-memory view.

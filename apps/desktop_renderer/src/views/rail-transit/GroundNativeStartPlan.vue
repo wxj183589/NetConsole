@@ -1,0 +1,165 @@
+<script setup lang="ts">
+import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { ElButton, ElCheckbox, ElInput, ElOption, ElSelect, ElTag } from 'element-plus'
+import { getIntegerCatalogDevice, integerQuickPingIdText, listIntegerCatalogDevices } from '../../api/v2IntegerCatalog'
+import type { IntegerCatalogDevice, IntegerWireId } from '../../api/v2IntegerCatalog'
+import { getIntegerSyslogConfig } from '../../api/v2IntegerSyslog'
+import type { IntegerSyslogSavedListener } from '../../api/v2IntegerSyslog'
+import { startIntegerUnattended } from '../../api/v2IntegerUnattended'
+import type { IntegerUnattendedScope, IntegerUnattendedStartResult } from '../../api/v2IntegerUnattended'
+
+const props = defineProps<{ scope?: IntegerUnattendedScope; available: boolean }>()
+const emit = defineEmits<{ pending: [value: boolean]; changed: [] }>()
+type Address = {id: string; role: 'PRIMARY' | 'BACKUP'; address: string}
+type Selected = {device_id: string; address_id: string; label: string}
+const open = ref(false), loading = ref(false), addressLoading = ref(false), starting = ref(false)
+const search = ref(''), devices = ref<IntegerCatalogDevice[]>([]), next = ref<IntegerWireId | null>(null)
+const deviceId = ref(''), addresses = ref<Address[]>([]), addressId = ref('')
+const pingTargets = ref<Selected[]>([]), heartbeat = ref<Selected>()
+const useSyslog = ref(false), listener = ref<IntegerSyslogSavedListener>(), error = ref(''), message = ref('')
+const result = ref<IntegerUnattendedStartResult['start_results']>([])
+const reviewRequired = ref(false)
+let catalogRequest: AbortController | undefined, addressRequest: AbortController | undefined, startRequest: AbortController | undefined
+const scopeKey = computed(() => props.scope ? String(props.scope.siteId)+'/'+props.scope.launchId : '')
+const selected = computed<Selected | undefined>(() => {
+  const device = devices.value.find(row => integerQuickPingIdText(row.device_id) === deviceId.value)
+  const address = addresses.value.find(row => row.id === addressId.value)
+  return device && address ? {device_id:deviceId.value,address_id:address.id,label:device.name+' · '+(address.role === 'PRIMARY' ? '主' : '备')+' '+address.address} : undefined
+})
+const pingContains = computed(() => !!selected.value && pingTargets.value.some(row => row.device_id===selected.value!.device_id && row.address_id===selected.value!.address_id))
+const canStart = computed(() => props.available && !starting.value && !reviewRequired.value && !loading.value && !addressLoading.value
+  && (pingTargets.value.length > 0 || !!heartbeat.value || useSyslog.value) && (!useSyslog.value || !!listener.value))
+function matches(scope: IntegerUnattendedScope, response: {site_id:IntegerWireId;launch_id:string}) {
+  return String(scope.siteId) === String(response.site_id) && scope.launchId === response.launch_id
+    && scopeKey.value===String(scope.siteId)+'/'+scope.launchId
+}
+async function loadDevices(append=false) {
+  const scope=props.scope
+  if (!scope) return
+  catalogRequest?.abort()
+  const request=catalogRequest=new AbortController()
+  loading.value=true;error.value='';listener.value=undefined
+  if (!append) { devices.value=[]; next.value=null; deviceId.value=''; addresses.value=[]; addressId.value='' }
+  try {
+    const page=await listIntegerCatalogDevices(String(scope.siteId),{limit:100,afterId:append ? next.value ?? undefined : undefined,
+      search:search.value.trim() ? {field:'name',value:search.value.trim()} : undefined,signal:request.signal})
+    if (request!==catalogRequest || !matches(scope,page)) return
+    if (!Array.isArray(page.items) || page.items.some(row=>integerQuickPingIdText(row.device_id)===null)) throw new Error('设备目录不可用')
+    devices.value=[...(append ? devices.value : []),...page.items.filter(row=>!row.retired)]
+    next.value=page.has_more ? page.next_cursor : null
+    const saved=await getIntegerSyslogConfig(String(scope.siteId),scope.launchId,request.signal)
+    if (request!==catalogRequest || !matches(scope,saved)) return
+    const config=saved.saved_listener
+    if (!config || !/^[a-f0-9]{64}$/.test(config.revision) || typeof config.address!=='string'
+      || !Number.isInteger(config.port) || config.port<1 || config.port>65535
+      || typeof config.tcp_enabled!=='boolean' || typeof config.udp_enabled!=='boolean'
+      || !(config.tcp_enabled || config.udp_enabled)) throw new Error('监听配置不可用')
+    listener.value=config
+  } catch { if (request===catalogRequest && !request.signal.aborted) error.value='设备或 Syslog 配置未能读取，请刷新。' }
+  finally { if (request===catalogRequest) { loading.value=false;catalogRequest=undefined } }
+}
+watch(deviceId, async value=>{
+  addressRequest?.abort(); addresses.value=[];addressId.value='';addressLoading.value=false
+  const scope=props.scope
+  if (!value || !scope) return
+  const request=addressRequest=new AbortController()
+  addressLoading.value=true
+  try {
+    const detail=await getIntegerCatalogDevice(String(scope.siteId),value,{signal:request.signal})
+    if (request!==addressRequest || !matches(scope,detail) || deviceId.value!==value) return
+    if (integerQuickPingIdText(detail.device.device_id)!==value || detail.device.retired || !Array.isArray(detail.addresses.items)) throw new Error('设备地址未确认')
+    addresses.value=detail.addresses.items.flatMap(item=>{
+      const id=integerQuickPingIdText(item.address_id)
+      return id && (item.role==='PRIMARY'||item.role==='BACKUP') && typeof item.address==='string' && item.address
+        ? [{id,role:item.role,address:item.address}] : []
+    })
+    if (addresses.value.length===1) addressId.value=addresses.value[0]!.id
+    if (detail.addresses.has_more) error.value='地址列表仅显示首批，未显示的地址请在对应采集页面选择。'
+  } catch {if(request===addressRequest && !request.signal.aborted) error.value='当前设备管理地址读取失败。'}
+  finally {if(request===addressRequest){addressLoading.value=false;addressRequest=undefined}}
+})
+function reset() {
+  catalogRequest?.abort();addressRequest?.abort();startRequest?.abort()
+  catalogRequest=undefined;addressRequest=undefined;startRequest=undefined
+  devices.value=[];next.value=null;deviceId.value='';addressId.value='';addresses.value=[]
+  pingTargets.value=[];heartbeat.value=undefined;listener.value=undefined;useSyslog.value=false
+  result.value=[];error.value='';message.value='';open.value=false;loading.value=false;addressLoading.value=false;reviewRequired.value=false
+  starting.value=false;emit('pending',false)
+}
+watch(scopeKey,reset)
+onBeforeUnmount(reset)
+function addPing() {
+  if (selected.value && !pingContains.value && pingTargets.value.length<64) pingTargets.value.push({...selected.value})
+}
+function setHeartbeat() { if(selected.value) heartbeat.value={...selected.value} }
+function wire(target: Selected) { return {device_id:target.device_id,address_id:target.address_id} }
+async function start() {
+  const scope=props.scope
+  if (!scope || !canStart.value) return
+  const request=startRequest=new AbortController()
+  starting.value=true;reviewRequired.value=true;emit('pending',true);result.value=[];error.value='';message.value='正在提交所选采集业务，快速 Ping 批次运行期间仍可停止并排空。'
+  try {
+    const response=await startIntegerUnattended(scope,{quick_ping_targets:pingTargets.value.map(wire),
+      heartbeat_target:heartbeat.value ? wire(heartbeat.value):null,syslog:useSyslog.value,
+      syslog_revision:useSyslog.value ? listener.value!.revision:null},request.signal)
+    if(startRequest!==request || !matches(scope,response)) return
+    result.value=response.start_results
+    message.value='已收到各业务结果；请以统一状态及实际持久化结果为准。'
+  } catch {
+    if(startRequest===request && !request.signal.aborted) {
+      error.value='本次启动未确认；请先查看统一状态，不要重复提交。'
+      message.value=''
+    }
+  } finally {
+    if(startRequest===request){startRequest=undefined;starting.value=false;emit('pending',false);emit('changed')}
+  }
+}
+function showConfiguration() { open.value=!open.value;if(open.value) void loadDevices() }
+function newSelection(){pingTargets.value=[];heartbeat.value=undefined;useSyslog.value=false;result.value=[];message.value='';reviewRequired.value=false;void loadDevices()}
+const sourceNames={quick_ping:'快速 Ping',heartbeat:'Heartbeat',syslog:'Syslog'}
+const resultNames={ACCEPTED:'已受理（以实际状态为准）',PARTIAL:'部分启动或完成',CANCELLED:'已取消',NOT_STARTED:'未启动',UNCONFIRMED:'未确认，请核对状态'}
+</script>
+
+<template>
+  <div class="ground-plan">
+    <el-button :disabled="!available || starting" @click="showConfiguration">统一采集配置</el-button>
+    <section v-if="open" aria-label="统一采集配置">
+      <div class="ground-plan-row">
+        <el-input v-model="search" placeholder="按设备名称搜索" :disabled="starting" @keyup.enter="loadDevices()" />
+        <el-button :disabled="starting || loading" @click="loadDevices()">搜索 / 刷新</el-button>
+        <el-select v-model="deviceId" filterable placeholder="选择设备" :disabled="starting || loading" data-testid="ground-plan-devices">
+          <el-option v-for="device in devices" :key="String(device.device_id)" :label="device.name" :value="integerQuickPingIdText(device.device_id) ?? ''" />
+        </el-select>
+        <el-button v-if="next !== null" :disabled="starting || loading" @click="loadDevices(true)">更多设备</el-button>
+        <el-select v-model="addressId" placeholder="选择主管理或备用地址" :disabled="starting || addressLoading" data-testid="ground-plan-addresses">
+          <el-option v-for="address in addresses" :key="address.id" :label="(address.role==='PRIMARY'?'主 ':'备 ')+address.address" :value="address.id"/>
+        </el-select>
+        <el-button :disabled="starting || !selected || pingContains || pingTargets.length>=64" @click="addPing">加入快速 Ping</el-button>
+        <el-button :disabled="starting || !selected" @click="setHeartbeat">设为 Heartbeat</el-button>
+      </div>
+      <div class="ground-plan-row"><strong>快速 Ping（{{pingTargets.length}}/64）</strong>
+        <el-tag v-for="(target,index) in pingTargets" :key="target.device_id+'/'+target.address_id" :closable="!starting" @close="pingTargets.splice(index,1)">{{target.label}}</el-tag>
+      </div>
+      <div class="ground-plan-row"><strong>Heartbeat</strong>
+        <el-tag v-if="heartbeat" :closable="!starting" @close="heartbeat=undefined">{{heartbeat.label}}</el-tag><span v-else>未选择窗口目标</span>
+      </div>
+      <div class="ground-plan-row">
+        <el-checkbox v-model="useSyslog" :disabled="starting || !listener">同时启动 Syslog</el-checkbox>
+        <span v-if="listener">{{listener.address}}:{{listener.port}} · {{[listener.tcp_enabled?'TCP':'',listener.udp_enabled?'UDP':''].filter(Boolean).join(' / ')}}</span>
+        <span v-else>尚未读取已保存的监听配置</span>
+      </div>
+      <el-button type="primary" :loading="starting" :disabled="!canStart" data-testid="ground-plan-start" @click="start">启动所选采集业务</el-button>
+      <el-button v-if="reviewRequired && !starting" :disabled="!available" @click="newSelection">重新选择新任务</el-button>
+    </section>
+    <p v-if="message" role="status">{{message}}</p><p v-if="error" role="alert">{{error}}</p>
+    <div v-for="item in result" :key="item.owner">{{sourceNames[item.owner]}} · {{resultNames[item.status]}}</div>
+  </div>
+</template>
+
+<style scoped>
+.ground-plan { display: grid; gap: 6px; }
+.ground-plan > section { border:1px solid var(--nc-border);border-radius:6px;padding:8px;display:grid;gap:8px; }
+.ground-plan-row { display:flex;flex-wrap:wrap;align-items:center;gap:8px; }
+.ground-plan-row :deep(.el-input),.ground-plan-row :deep(.el-select) { width:230px; }
+.ground-plan > p { margin:0; }
+</style>

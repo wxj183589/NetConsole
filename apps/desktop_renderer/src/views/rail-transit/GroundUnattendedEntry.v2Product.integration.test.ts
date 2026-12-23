@@ -20,6 +20,9 @@ const runtime = vi.hoisted(() => ({
   stopResults: [] as Array<'DRAIN_PENDING' | 'DRAINED' | 'DRAIN_FAILED'>,
   stopGate: undefined as Promise<void> | undefined,
   failTasks: false,
+  aggregateAvailable: false,
+  planBody: undefined as unknown,
+  startGate: undefined as Promise<void> | undefined,
 }))
 vi.mock('../../router/v2ProductGuard', () => ({ isV2ProductMode: () => runtime.product }))
 vi.mock('../../platform/runtime', async importOriginal => ({
@@ -65,7 +68,7 @@ function aggregateSnapshot() {
   const drained = state === 'DRAINED', failed = state === 'DRAIN_FAILED'
   const activeOwner = { configured: true, state: drained || failed ? 'STOPPED' : 'RUNNING', drain: drained || failed ? 'DRAINED' : 'UNCONFIRMED' }
   const readyOwner = { ...activeOwner, state: drained || failed ? 'STOPPED' : 'READY' }
-  return { ...binding, state, availability: 'ALL_CONFIGURED', terminal_for_launch: state !== 'OPEN', aggregate_start_available: false,
+  return { ...binding, state, availability: 'ALL_CONFIGURED', terminal_for_launch: state !== 'OPEN', aggregate_start_available: runtime.aggregateAvailable && state === 'OPEN',
     owners: {
       quick_ping: activeOwner, heartbeat: activeOwner,
       syslog: failed ? { ...activeOwner, drain: 'FINALIZATION_FAILED' } : activeOwner,
@@ -89,6 +92,13 @@ function installTransport() {
       case 'unattended/tasks': return runtime.failTasks ? response({ detail: 'Task evidence unavailable' }, 403) : response({
         ...aggregateSnapshot(), coverage: 'CURRENT_HOST_BOUND_ONLY', quick_ping_task: { status: 'NOT_BOUND', task: null }, other_runs: runtime.taskRuns,
       })
+      case 'unattended/start': {
+        runtime.planBody = JSON.parse(String(options.body))
+        await runtime.startGate
+        return response({...aggregateSnapshot(),start_results:[
+          {owner:'heartbeat',status:'ACCEPTED'},{owner:'syslog',status:'PARTIAL'},{owner:'quick_ping',status:'ACCEPTED'},
+        ]},202)
+      }
       case 'unattended/stop': {
         await runtime.stopGate
         runtime.drainState = runtime.stopResults.shift() || 'DRAINED'
@@ -137,7 +147,9 @@ async function openPage(tab: string, routed = false) {
         ElButton: { props: ['disabled', 'loading'], emits: ['click'], template: '<button :disabled="disabled" @click="$emit(\'click\')"><slot /></button>' },
         ElTag: { template: '<span><slot /></span>' },
         ElAlert: { props: ['title'], template: '<div role="alert">{{title}}</div>' },
-        ElSelect: { template: '<div><slot /></div>' }, ElOption: true, ElDatePicker: true,
+        ElSelect: { name:'ElSelect', template: '<div><slot /></div>' }, ElOption: true, ElDatePicker: true,
+        ElInput: { template:'<input />' },
+        ElCheckbox: { props:['modelValue','disabled'], emits:['update:modelValue'], template:`<label><input type="checkbox" :checked="modelValue" :disabled="disabled" @change="$emit('update:modelValue',$event.target.checked)"/><slot/></label>` },
       },
     },
   })
@@ -156,6 +168,7 @@ beforeEach(() => {
   runtime.requests.length = 0
   runtime.taskRuns = []
   runtime.drainState = 'OPEN'; runtime.stopResults = []; runtime.stopGate = undefined; runtime.failTasks = false
+  runtime.aggregateAvailable=false;runtime.planBody=undefined;runtime.startGate=undefined
   runtime.listeners.clear()
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: siteId, display_name: 'Synthetic site', revision: launchId })
@@ -200,6 +213,38 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       expect(wrapper.get('[data-testid="v2-unattended-history-feedback"]').text()).not.toContain('Task ')
 
     } finally { wrapper.unmount() }
+  })
+
+  it('starts selected current Catalog addresses and saved listener through one native plan while stop stays available', async () => {
+    runtime.aggregateAvailable=true
+    let release!:()=>void
+    runtime.startGate=new Promise<void>(resolve=>{release=resolve})
+    const wrapper=await openPage('heartbeat')
+    try {
+      await vi.waitFor(()=>expect(wrapper.find('.ground-plan').exists()).toBe(true))
+      const plan=wrapper.get('.ground-plan')
+      await plan.findAll('button').find(button=>button.text()==='统一采集配置')!.trigger('click')
+      await flushPromises()
+      const selector=wrapper.getComponent({name:'GroundNativeStartPlan'})
+      selector.findComponent({name:'ElSelect'}).vm.$emit('update:modelValue','4')
+      await flushPromises()
+      expect(plan.text()).toContain('5514')
+      await plan.findAll('button').find(button=>button.text()==='加入快速 Ping')!.trigger('click')
+      await plan.findAll('button').find(button=>button.text()==='设为 Heartbeat')!.trigger('click')
+      await plan.get('input[type="checkbox"]').setValue(true)
+      expect(plan.text()).toContain('已登记检测设备 · 主 192.0.2.10')
+      await plan.get('[data-testid="ground-plan-start"]').trigger('click')
+      await vi.waitFor(()=>expect(runtime.planBody).toEqual({quick_ping_targets:[{device_id:'4',address_id:'5'}],
+        heartbeat_target:{device_id:'4',address_id:'5'},syslog:true,syslog_revision:listener.revision}))
+      expect(wrapper.get('[data-testid="v2-unattended-stop"]').attributes('disabled')).toBeUndefined()
+      expect(countPath('/unattended/start')).toBe(1)
+      expect(countPath('/heartbeat/start')).toBe(0)
+      expect(countPath('/syslog/reopen')).toBe(0)
+      release();await flushPromises()
+      expect(plan.text()).toContain('Syslog · 部分启动或完成')
+      expect(plan.get('[data-testid="ground-plan-start"]').attributes('disabled')).toBeDefined()
+      assertNoLegacy()
+    } finally { release();wrapper.unmount() }
   })
 
   it('opens the V2 History/Raw replay route from the formal unattended entry', async () => {

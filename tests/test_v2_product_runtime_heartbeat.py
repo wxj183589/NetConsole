@@ -92,6 +92,9 @@ def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False):
         def snapshot_chunks(self, path, length):
             yield self.read_snapshot(path, length)
 
+        def rewind(self, _path):
+            pass
+
     @contextmanager
     def pin(path):
         assert path == enrollment.root

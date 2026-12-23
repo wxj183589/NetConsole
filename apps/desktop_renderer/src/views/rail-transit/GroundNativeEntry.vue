@@ -4,6 +4,7 @@
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { t } from '../../i18n/runtime'
+import GroundNativeStartPlan from './GroundNativeStartPlan.vue'
 import { provideGroundContext } from './useGroundUnattended'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
@@ -36,6 +37,7 @@ let unattendedTimer: ReturnType<typeof setInterval> | undefined
 let removeUnattendedRuntimeListener: (() => void) | undefined
 const unattendedRuntimeAvailable = ref(true)
 const unattendedStopRequestedFor = ref('')
+const aggregatePending = ref(false)
 function unattendedScope() {
   const scope = getRuntimeConfig().integerPersistentReadOnly
   const site = activeSiteContext.value
@@ -132,9 +134,10 @@ async function openHistoryReplay(): Promise<void> {
 }
 const unattendedCanStop = computed(() => unattendedBusy.value === ''
   && ['OPEN', 'DRAIN_PENDING'].includes(unattendedStatus.value?.state || ''))
+const aggregateScope = computed(() => unattendedScope())
 const unattendedStartBlocked = computed(() => {
   const status = unattendedStatus.value
-  return unattendedBusy.value === 'stop' || status?.state !== 'OPEN'
+  return aggregatePending.value || unattendedBusy.value === 'stop' || status?.state !== 'OPEN'
     || unattendedStopRequestedFor.value === `${status.site_id}/${status.launch_id}`
 })
 const unattendedStateLabel = computed(() => {
@@ -228,6 +231,9 @@ async function changeTab(tab: string | number) {
       <span v-if="unattendedStatus?.state === 'DRAIN_FAILED'">排空或持久化终态未确认成功；不可重新启动此运行。</span>
       <button type="button" data-testid="v2-unattended-open-replay" @click="openHistoryReplay">打开 History / Raw 回放</button>
     </div>
+    <GroundNativeStartPlan v-if="unattendedStatus?.aggregate_start_available || aggregatePending"
+      :scope="aggregateScope" :available="!!unattendedStatus?.aggregate_start_available && unattendedBusy !== 'stop'"
+      @pending="aggregatePending=$event" @changed="refreshUnattended"/>
     <div v-if="ownerRows.length" class="v2-unattended-owners" data-testid="v2-unattended-owner-status" aria-label="当前各业务真实采集状态">
       <span v-for="owner in ownerRows" :key="owner.key" :data-owner="owner.key">
         {{ owner.label }} · {{ owner.state }}<template v-if="unattendedStatus?.terminal_for_launch"> · {{ owner.drain }}</template>

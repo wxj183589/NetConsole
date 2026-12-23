@@ -1851,7 +1851,8 @@ def open_v2_persistent_catalog(
             )
             return {
                 "state": state, "terminal_for_launch": stopping,
-                "aggregate_start_available": False,
+                "aggregate_start_available": (runtime_admission is not None and state == "OPEN"
+                    and runtime_admission.local_source_state() == "READY"),
                 "availability": (
                     "EMPTY" if configured_count == 0 else
                     "PARTIAL" if configured_count < len(configured) else "ALL_CONFIGURED"
@@ -2020,9 +2021,93 @@ def open_v2_persistent_catalog(
                 "coverage": "CURRENT_HOST_BOUND_ONLY",
             }
 
+        aggregate_start_lock = Lock()
+
+        def start_unattended_plan(response, site_id, requested_launch, targets, heartbeat, syslog_revision):
+            """Use existing admitted owners; never launch a duplicate scheduler or hidden test route."""
+            if runtime_admission is None or not aggregate_start_lock.acquire(blocking=False):
+                raise HTTPException(409, "unattended start unavailable or already pending", headers=_NO_STORE)
+            try:
+                if quick_ping_stopping.is_set() or not site.active():
+                    raise HTTPException(409, "unattended launch is stopping", headers=_NO_STORE)
+                if runtime_admission.local_source_state() != "READY":
+                    raise HTTPException(403, "initialize current local collector source first", headers=_NO_STORE)
+                # No allocations or native process/socket starts occur until
+                # every selected target, saved settings and owner readiness
+                # have passed preflight. Individual owner starts still
+                # independently revalidate current authority afterwards.
+                try:
+                    for target in targets:
+                        runtime_admission.preview_target(target.device_id, target.address_id)
+                    if heartbeat is not None:
+                        runtime_admission.preview_target(*heartbeat)
+                    if syslog_revision is not None:
+                        with runtime_admission.hold_site() as (selected_site, _, __), selected_site.transaction_guard():
+                            address, port, tcp, udp = read_native_syslog_listener_settings(selected_site)
+                            config = SyslogListenerConfig(address, port, tcp, udp)
+                            if syslog_listener_revision(selected_site.site_id, config) != syslog_revision:
+                                raise ValueError("saved Syslog configuration changed")
+                except PermissionError:
+                    raise HTTPException(403, "unattended selected target unavailable", headers=_NO_STORE) from None
+                except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
+                    raise HTTPException(409, "unattended selected configuration unavailable", headers=_NO_STORE) from None
+                if targets:
+                    with quick_ping_lock:
+                        if runtime_quick_ping_batch.busy or quick_ping_application is not None or runtime_quick_ping_request.locked():
+                            raise HTTPException(409, "Quick Ping owner is already admitted", headers=_NO_STORE)
+                if heartbeat is not None and heartbeat_owner.status()["drained"] is not True:
+                    raise HTTPException(409, "Heartbeat owner is already admitted", headers=_NO_STORE)
+                if syslog_revision is not None:
+                    with syslog_lock:
+                        if syslog_application is not None and not syslog_application.shutdown_resources_released:
+                            raise HTTPException(409, "Syslog owner is already admitted", headers=_NO_STORE)
+
+                results = []
+                def attempt(name, action):
+                    # A failure in a later owner never hides earlier admitted
+                    # work; explicit status and aggregate drain remain usable.
+                    if quick_ping_stopping.is_set():
+                        results.append({"owner": name, "status": "NOT_STARTED"})
+                        return
+                    try:
+                        result = action()
+                        result_state = result.get("state", result.get("status"))
+                        accepted = result_state in {"running", "completed", "RUNNING", "COMPLETED"}
+                        state = ("PARTIAL" if result_state in {"partial", "PARTIAL"} else
+                                 "CANCELLED" if result_state in {"cancelled", "CANCELLED"} else
+                                 "ACCEPTED" if accepted else "UNCONFIRMED")
+                        results.append({"owner": name, "status": state})
+                    except (HTTPException, OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
+                        results.append({"owner": name, "status": "UNCONFIRMED"})
+
+                if heartbeat is not None:
+                    attempt("heartbeat", lambda: heartbeat_owner.start(heartbeat))
+                if syslog_revision is not None:
+                    def start_saved_syslog():
+                        with syslog_application_for(response, site_id, requested_launch) as application:
+                            application.refresh_idle_config()
+                            if application.saved_revision != syslog_revision:
+                                raise ValueError("saved Syslog configuration changed before start")
+                            _syslog_address(application.reopen())
+                            return syslog_status(application)
+                    attempt("syslog", start_saved_syslog)
+                # The existing batch endpoint waits for its native scheduler
+                # jobs; start the persistent sources first so they actually
+                # overlap with Quick Ping rather than waiting for its result.
+                if targets:
+                    attempt("quick_ping", lambda: start_quick_ping_batch(
+                        response, site_id, requested_launch, {"targets": [
+                            {"device_id": str(target.device_id), "address_id": str(target.address_id)} for target in targets
+                        ]},
+                    ))
+                return results
+            finally:
+                aggregate_start_lock.release()
+
         install_persistent_unattended_routes(
             app, binding, lease_active=site.active, snapshot=unattended_snapshot, drain=probe_shutdown,
             tasks_snapshot=unattended_tasks_snapshot,
+            start_plan=start_unattended_plan if runtime_admission is not None else None,
         )
         def product_probe_shutdown():
             result = probe_shutdown()

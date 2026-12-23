@@ -119,7 +119,7 @@ onBeforeUnmount(reset)
 <template>
   <section class="integer-unattended" aria-label="V2 无人值守">
     <h2>无人值守 · 统一状态与停止</h2>
-    <p>仅观察当前 Host 会话已绑定的采集所有者。各业务仍需独立启动；当前不提供统一启动或自动续跑。</p>
+    <p>仅观察当前会话已绑定的采集业务。{{ status?.aggregate_start_available ? "统一启动请在地面无人值守工作区配置所选业务。" : "当前各业务需独立启动。" }} 不提供自动续跑。</p>
     <div class="controls">
       <button type="button" data-testid="unattended-refresh" :disabled="Boolean(busy)" @click="perform('status')">刷新状态</button>
       <button type="button" data-testid="unattended-tasks" :disabled="Boolean(busy)" @click="perform('tasks')">读取当前任务记录</button>

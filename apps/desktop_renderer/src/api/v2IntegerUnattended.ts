@@ -30,11 +30,11 @@ export interface IntegerUnattendedStatus {
   state: typeof STATES[number]
   availability: typeof AVAILABILITY[number]
   terminal_for_launch: boolean
-  aggregate_start_available: false
+  aggregate_start_available: boolean
   owners: Record<UnattendedOwner, IntegerUnattendedOwnerStatus>
 }
 
-function scopePath(scope: IntegerUnattendedScope, operation: 'status' | 'stop' | 'tasks'): string {
+function scopePath(scope: IntegerUnattendedScope, operation: 'status' | 'stop' | 'tasks' | 'start'): string {
   const siteId = String(scope.siteId)
   if ((typeof scope.siteId === 'number' && !Number.isSafeInteger(scope.siteId))
     || !validIntegerId(siteId) || siteId !== siteId.trim()
@@ -48,7 +48,7 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
   if (!result || result.model !== 'netconsole-v2-integer' || result.schema_version !== 1
     || integerQuickPingIdText(result.site_id) !== String(scope.siteId) || result.launch_id !== scope.launchId
     || !STATES.includes(result.state) || !AVAILABILITY.includes(result.availability)
-    || typeof result.terminal_for_launch !== 'boolean' || result.aggregate_start_available !== false
+    || typeof result.terminal_for_launch !== 'boolean' || typeof result.aggregate_start_available !== 'boolean'
     || !result.owners || Object.keys(result.owners).length !== UNATTENDED_OWNERS.length) {
     throw new Error('Host 返回的无人值守状态或作用域无效')
   }
@@ -64,7 +64,7 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
     if (owner.configured) configured++
   }
   const availability = configured === 0 ? 'EMPTY' : configured === UNATTENDED_OWNERS.length ? 'ALL_CONFIGURED' : 'PARTIAL'
-  if (result.availability !== availability || (configured === 0) !== (result.state === 'EMPTY')
+  if ((result.aggregate_start_available && (result.state !== 'OPEN' || !result.owners.quick_ping.configured || !result.owners.heartbeat.configured || !result.owners.syslog.configured)) || result.availability !== availability || (configured === 0) !== (result.state === 'EMPTY')
     || (result.state !== 'EMPTY' && result.terminal_for_launch !== (result.state !== 'OPEN'))
     || (result.state === 'DRAINED' && UNATTENDED_OWNERS.some(name => {
       const owner = result.owners[name]
@@ -162,5 +162,34 @@ export async function getIntegerUnattendedTasks(
     }
     owners.add(run.owner)
   }
+  return result
+}
+
+export interface IntegerUnattendedSelection {
+  quick_ping_targets: Array<{ device_id: string; address_id: string }>
+  heartbeat_target: { device_id: string; address_id: string } | null
+  syslog: boolean
+  syslog_revision: string | null
+}
+export interface IntegerUnattendedStartResult extends IntegerUnattendedStatus {
+  start_results: Array<{
+    owner: 'quick_ping' | 'heartbeat' | 'syslog'
+    status: 'ACCEPTED' | 'PARTIAL' | 'CANCELLED' | 'NOT_STARTED' | 'UNCONFIRMED'
+  }>
+}
+export async function startIntegerUnattended(scope: IntegerUnattendedScope, selection: IntegerUnattendedSelection, signal?: AbortSignal) {
+  const targetValid = (target: {device_id:string;address_id:string}) => validIntegerId(target.device_id) && validIntegerId(target.address_id)
+  const targets = selection.quick_ping_targets
+  if (targets.length > 64 || targets.some(target => !targetValid(target))
+    || new Set(targets.map(target => target.device_id+'/'+target.address_id)).size !== targets.length
+    || (selection.heartbeat_target !== null && !targetValid(selection.heartbeat_target))
+    || (selection.syslog ? !selection.syslog_revision || !/^[a-f0-9]{64}$/.test(selection.syslog_revision) : selection.syslog_revision !== null)
+    || (!targets.length && selection.heartbeat_target === null && !selection.syslog)) throw new Error('请选择有效的无人值守业务及管理地址')
+  const result = await apiRequest<IntegerUnattendedStartResult>(scopePath(scope, 'start'), {method:'POST', body:JSON.stringify(selection), signal, coalesce:false})
+  validate(scope, result)
+  const expected = new Set([...(targets.length ? ['quick_ping'] : []), ...(selection.heartbeat_target ? ['heartbeat'] : []), ...(selection.syslog ? ['syslog'] : [])])
+  if (!Array.isArray(result.start_results) || result.start_results.length !== expected.size ||
+      result.start_results.some(item => !expected.delete(item.owner) || !['ACCEPTED','PARTIAL','CANCELLED','NOT_STARTED','UNCONFIRMED'].includes(item.status)) || expected.size)
+    throw new Error('无人值守各业务启动结果未确认')
   return result
 }
