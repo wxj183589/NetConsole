@@ -2189,6 +2189,8 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
                 error=db.execute("SELECT error_code FROM collection_admissions WHERE task_id=?",(int(uncertain_task["task_id"]),)).fetchone()[0]
                 assert error.startswith("HOST_CLOSE_UNCONFIRMED;CONFIRMED_")
             assert reopened.collector_guard_drained
+            verified_failed_raw=client.get(f"/api/v2/integer/collection-history/{uncertain_task['task_id']}/raw",params=raw_query,headers=headers)
+            assert verified_failed_raw.status_code==200 and verified_failed_raw.content==payload
             assert private({"command":"cancel-runtime-collection","operation":"switch-lldp","request_id":"1"*32,
                 "site_id":str(enrollment.site_id),"launch_id":reopened.launch_id})["status"]=="cancelled"
             final=client.post(base+"/start",params=qp_query,headers=headers,json=other)

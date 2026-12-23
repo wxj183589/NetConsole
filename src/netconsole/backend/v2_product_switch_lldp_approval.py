@@ -358,6 +358,14 @@ class ProductSwitchLldpOwner:
                             observed_at_ns=witness.observed_at_ns if witness is not None else time_ns(),
                             **raw_evidence,
                         )
+                    if witness is not None:
+                        # Dormant until the exact native close proof becomes
+                        # durably FAILED; never claim Current/Facts publication.
+                        self._readback = ExactFiniteCollectionReadback(
+                            admission,index_ids,"FAILED",None,witness.receipt_sha256,
+                            grant.slot.raw_directory_id,grant.slot.raw_file_id,grant.slot.receipt_file_id,
+                            f"switch_lldp/session-{grant.slot.session_id}/1.raw",
+                        )
                     raise
                 except BaseException as exc:
                     with _reserve_persistent_v2_collector(

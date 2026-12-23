@@ -14,7 +14,7 @@ from netconsole.repositories.v2_persistent_collection_tasks import (
 
 _RAW_LIMIT = 4 * 1024 * 1024
 _RECEIPT_LIMIT = 4096
-_TERMINAL_STATE = {"OBSERVED": "COMPLETED", "RAW_ONLY": "RAW_ONLY", "CANCELLED": "CANCELLED"}
+_TERMINAL_STATE = {"OBSERVED": "COMPLETED", "RAW_ONLY": "RAW_ONLY", "CANCELLED": "CANCELLED", "FAILED": "FAILED"}
 
 
 def pin_collection_indexes(root, site, held: ExitStack, *, forbidden_ids, expected=None) -> tuple[str, str]:
@@ -71,6 +71,7 @@ def read_exact_finite_collection(
     if (
         type(proof) is not ExactFiniteCollectionReadback or proof.admission.site_id != site.site_id
         or proof.outcome not in _TERMINAL_STATE
+        or proof.outcome == "FAILED" and proof.count is not None
     ):
         raise PermissionError("finite collection readback differs from active owner scope")
     admission = proof.admission

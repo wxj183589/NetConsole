@@ -140,8 +140,10 @@ class RuntimeSwitchLldpOwner(ProductSwitchLldpOwner):
                         if (task is None or history is None or task.state != "FAILED" or history.outcome != "FAILED"
                                 or task.session_id != item.session_id or history.session_id != item.session_id):
                             return False
-                    self._parked_guard.close()
                     scheduler,key = self._parked_scheduler
+                    if not scheduler.owns_parked_device(key,self):
+                        return False
+                    self._parked_guard.close()
                     if not scheduler.release_parked_device(key,self):
                         return False
                     self._parked_guard = None

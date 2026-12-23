@@ -235,6 +235,11 @@ class CollectionScheduler:
             self._parked_devices[device_key] = (owner, job.estimated_bytes, (job.device_key, *job.dependency_keys))
             self._condition.notify_all()
 
+    def owns_parked_device(self, device_key: str, owner: object) -> bool:
+        with self._condition:
+            prior = self._parked_devices.get(device_key)
+            return prior is not None and prior[0] is owner
+
     def release_parked_device(self, device_key: str, owner: object) -> bool:
         """Only the exact previously parked owner may report proven exit."""
         with self._condition:
