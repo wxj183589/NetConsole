@@ -126,3 +126,18 @@ it('verifies the eighth owner and exact finite MR session without inventing a Gr
   vi.stubGlobal('fetch', vi.fn(async () => json(wrongDrain)))
   await expect(getIntegerUnattendedStatus(scope)).rejects.toThrow('Host')
 })
+
+it('validates ordinary optical host session and rejects cross-operation evidence', async () => {
+  const snapshot = { ...ready, coverage: 'CURRENT_HOST_BOUND_ONLY',
+    owners: { ...ready.owners, fit_ap_optical: { configured: true, state: 'ATTEMPTED', drain: 'NOT_PROBED' } },
+    quick_ping_task: { status: 'NOT_BOUND', task: null },
+    other_runs: [{ owner:'fit_ap_optical', identity_origin:'HOST_BOUND_SESSION', run_id:null,
+      session_id:'9007199254740999', tasks_binding:'READ',
+      tasks:[{task_id:99,session_id:'9007199254740999',operation:'FIT_AP_OPTICAL',state:'COMPLETED',outcome:'OBSERVED',fact_count:1}] }],
+  }
+  vi.stubGlobal('fetch', vi.fn(async () => json(snapshot)))
+  expect((await getIntegerUnattendedTasks(scope)).other_runs[0]?.tasks[0]?.operation).toBe('FIT_AP_OPTICAL')
+  const wrong = { ...snapshot, other_runs:[{...snapshot.other_runs[0],tasks:[{...snapshot.other_runs[0]!.tasks[0],operation:'AC_MESH_LINK'}]}] }
+  vi.stubGlobal('fetch',vi.fn(async()=>json(wrong)))
+  await expect(getIntegerUnattendedTasks(scope)).rejects.toThrow('Host')
+})

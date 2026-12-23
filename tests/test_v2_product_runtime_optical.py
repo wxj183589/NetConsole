@@ -35,10 +35,18 @@ def ordinary(enrolled_fit_ap, monkeypatch, tmp_path):  # noqa: F811
     control_dir = tmp_path / "ordinary-control"
     control_dir.mkdir()
     (site.directory / admission_module._GUARD).touch()
-    source = keys[0].source_id
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
     name = "local-collector:fixture"
-    with closing(site._open("static", writable=True)) as db, db:
-        db.execute("UPDATE sources SET name=? WHERE source_id=?", (name, source))
+    source = site.register_source(name)
+    generation = site.enroll_source_generation(source)
+    # Distinct local collector, not the existing peer source. The related AC
+    # is bound already (it has no management address in this fixture), and
+    # the initial profile was registered against the other AP. The actual
+    # selected AP has no local binding until runtime allocation.
+    with closing(site._open("static")) as db:
+        other_ap = db.execute("SELECT device_id FROM management_addresses WHERE address_id=?", (other_address,)).fetchone()[0]
+    site.bind_source_device(SourceDeviceKey(source,generation,1),old.request.ac_id)
+    site.bind_source_device(SourceDeviceKey(source,generation,2),other_ap)
     identity = lambda path: sha256(str(path).encode()).digest()[:16]
     receipt = ApprovedCatalogReceipt(
         enrollment.root, enrollment.approved_root_volume_id, enrollment.approved_root_file_id,
@@ -115,10 +123,10 @@ def ordinary(enrolled_fit_ap, monkeypatch, tmp_path):  # noqa: F811
 
     launch = "a" * 32
     initial = admission_module.ProductRuntimeAdmission(selection, receipt, launch)
-    profile_path = control_dir / profile._FILENAME
-    profile_path.write_bytes(profile._wire(profile._metadata(initial) | {
-        "source_id": source, "generation_id": keys[0].generation_id, "name": name,
-    }))
+    profile_path = control_dir / profile.profile_filename(site.site_id)
+    profile_path.write_bytes(profile._payload(initial, profile.LocalSourceIdentity(
+        source,generation,name,other_ap,other_address,2,"COMMITTED",
+    )))
     runtime = admission_module.ProductRuntimeAdmission(selection, receipt, launch)
     payload = (
         b"GigabitEthernet1/0/2 transceiver diagnostic information:\r\n"
@@ -252,4 +260,50 @@ def test_ordinary_optical_failed_parse_retains_raw_without_masquerading_as_obser
             assert client.get(path, params=params, headers=headers).json()["items"] == []
     assert f.calls == ["display transceiver diagnosis interface", "closed"]
     f.coordinator.request_shutdown()
+    assert f.coordinator.shutdown_drained
+
+
+def test_runtime_optical_mounted_catalog_shared_scheduler_and_exact_task_evidence(ordinary, monkeypatch):
+    from netconsole.backend import v2_persistent_catalog as product
+    f=ordinary
+    @contextmanager
+    def live_scope(enrollment, **kwargs):
+        view=_ReadOnlySite(f.site.directory,f.site.site_id,Event(),domains=("static",))
+        try: yield view
+        finally: view.closed.set()
+    monkeypatch.setattr(product,"open_pinned_live_static_catalog_scope",live_scope)
+    token="synthetic-runtime-optical-session-token"
+    scope={"site_id":str(f.site.site_id),"launch_id":f.launch}
+    query={"site_id":str(f.site.site_id),"requested_launch_id":f.launch}
+    params={**query,"fit_ap_id":str(f.ap),"address_id":str(f.backup)}
+    headers={DESKTOP_SESSION_HEADER:token}
+    dispatch="f"*32
+    with product.open_v2_persistent_catalog(f.runtime.enrollment,session_token=token,launch_id=f.launch,
+        live_static_enrollment=f.runtime.live_static_enrollment,runtime_admission=f.runtime,
+        runtime_finite_owners={"FIT_AP_OPTICAL":f.coordinator}) as app:
+        client=TestClient(app)
+        status=client.get("/api/v2/integer/unattended/status",params=scope,headers=headers).json()
+        assert status["owners"]["fit_ap_optical"]["configured"] is True
+        prepared=f.private({"command":"prepare-runtime-collection","operation":"fit-ap","request_id":dispatch,
+            "site_id":scope["site_id"],"launch_id":f.launch,"device_id":str(f.ap),"address_id":str(f.backup)})
+        assert prepared["status"]=="prepared"
+        assert f.private({"command":"provide-fit-ap-credential","request_id":dispatch,"scope":prepared["scope"],
+            "port":22,"username":"fixture","password":"synthetic"})["status"]=="accepted"
+        result=client.post("/api/v2/integer/catalog/fit-ap-optical/collect",params=params,
+            headers={**headers,"x-netconsole-optical-request":dispatch})
+        assert result.status_code==200 and result.json()["status"]=="observed"
+        task_id=str(result.json()["task_id"])
+        snapshot=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()
+        assert snapshot["other_runs"][0]["owner"]=="fit_ap_optical"
+        assert snapshot["other_runs"][0]["tasks"][0]["operation"]=="FIT_AP_OPTICAL"
+        assert str(snapshot["other_runs"][0]["tasks"][0]["task_id"])==task_id
+        exact=client.get(f"/api/v2/integer/collection-tasks/{task_id}",params=query,headers=headers)
+        assert exact.status_code==200 and exact.json()["state"]=="COMPLETED"
+        history=client.get("/api/v2/integer/collection-history",params={**query,"operation":"FIT_AP_OPTICAL",
+            "device_id":str(f.ap),"address_id":str(f.backup)},headers=headers)
+        assert history.status_code==200 and str(history.json()["items"][0]["task_id"])==task_id
+        raw=client.get(f"/api/v2/integer/collection-history/{task_id}/raw",params=query,headers=headers)
+        assert raw.status_code==200 and raw.content==f.payload
+        stop=client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers)
+        assert stop.status_code==200 and stop.json()["owners"]["fit_ap_optical"]["drain"]=="DRAINED"
     assert f.coordinator.shutdown_drained

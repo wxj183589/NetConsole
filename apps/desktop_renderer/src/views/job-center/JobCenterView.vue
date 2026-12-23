@@ -132,8 +132,8 @@ const v2TaskRows = computed<V2TaskRow[]>(() => {
   })
   for (const run of snapshot.other_runs) {
     for (const task of run.tasks) rows.push({
-      taskId: String(task.task_id), label: task.operation === 'AC_MESH_LINK' ? 'AC Mesh-Link' : task.operation === 'MR_MESH_LINK' ? 'MR Mesh-Link' : task.operation === 'HEARTBEAT' ? 'Heartbeat' : 'Syslog',
-      state: task.state, result: task.outcome || 'NOT_COMPLETED', replayRaw: !['MR_MESH_LINK', 'AC_MESH_LINK'].includes(task.operation) || task.outcome === 'OBSERVED' || task.outcome === 'RAW_ONLY',
+      taskId: String(task.task_id), label: task.operation === 'FIT_AP_OPTICAL' ? 'FIT-AP 光衰' : task.operation === 'AC_MESH_LINK' ? 'AC Mesh-Link' : task.operation === 'MR_MESH_LINK' ? 'MR Mesh-Link' : task.operation === 'HEARTBEAT' ? 'Heartbeat' : 'Syslog',
+      state: task.state, result: task.outcome || 'NOT_COMPLETED', replayRaw: !['MR_MESH_LINK', 'AC_MESH_LINK', 'FIT_AP_OPTICAL'].includes(task.operation) || task.outcome === 'OBSERVED' || task.outcome === 'RAW_ONLY',
     })
   }
   return rows
