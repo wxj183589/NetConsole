@@ -115,7 +115,11 @@ function lossLabel(loss: Record<string, number | string>): string {
 
 function validateReadback(result: IntegerSyslogReadback): IntegerSyslogReadback {
   requireScope(result)
-  if (!Array.isArray(result.readback) || result.count !== result.readback.length) {
+  if (!Array.isArray(result.readback) || result.count !== result.readback.length
+    || (result.coverage !== undefined && (
+      result.coverage !== 'LATEST_COMMITTED_PREVIEW' || !Number.isSafeInteger(result.total_count)
+      || result.total_count! < result.count || result.has_more !== (result.total_count! > result.count)
+    ))) {
     throw new Error('Syslog Readback 数量与内容不一致，未显示结果')
   }
   return result
@@ -376,7 +380,7 @@ onBeforeUnmount(() => {
       <header><h2>最近日志</h2><span v-if="readback">{{ readback.count }} 条</span></header>
         <p v-if="readbackState === 'loading'" role="status">正在读取最近日志…</p>
         <p v-if="readbackError" class="error" data-testid="integer-syslog-readback-error" role="alert">{{ readbackError }}</p>
-        <p v-if="readback" data-testid="integer-syslog-readback">最近读取 {{ readback.count }} 条日志。</p>
+        <p v-if="readback" data-testid="integer-syslog-readback">最近读取 {{ readback.count }} 条日志。<template v-if="readback.coverage === 'LATEST_COMMITTED_PREVIEW' && readback.has_more">已确认共 {{ readback.total_count }} 条；完整记录请使用历史查询。</template></p>
         <p v-else-if="readbackState === 'ready'">没有可显示的日志。</p>
       </section>
     </template>

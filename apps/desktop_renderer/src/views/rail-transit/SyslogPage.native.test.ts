@@ -197,7 +197,7 @@ describe('mature Syslog native page', () => {
       receipt_file_bytes:789, close_marker_bytes:0, closed:false}
     nativeApi.status.mockResolvedValue(enrolled)
     nativeApi.reopen.mockResolvedValue({...enrolled, storage, state:'RUNNING', runtime_admission:false})
-    nativeApi.stop.mockResolvedValue({...enrolled, state:'STOPPED', storage:{...storage, close_marker_bytes:321, closed:true}})
+    nativeApi.stop.mockResolvedValue({...enrolled, state:'STOPPED', confirmed_facts:3, storage:{...storage, close_marker_bytes:321, closed:true}})
     const wrapper = shallowMount(SyslogPage)
     try {
       await flushPromises()
@@ -214,6 +214,7 @@ describe('mature Syslog native page', () => {
       const stoppedPanel = wrapper.get('[data-testid="mature-syslog-sealed-storage"]')
       expect(stoppedPanel.text()).toContain('Raw 已封存')
       expect(stoppedPanel.text()).toContain('封存标记 321 B')
+      expect(stoppedPanel.text()).toContain('已确认结构化事实 3 条')
       setActiveSiteContext({site_id:'99',display_name:'Other site',revision:'r2'})
       await flushPromises()
       expect(wrapper.find('[data-testid="mature-syslog-sealed-storage"]').exists()).toBe(false)

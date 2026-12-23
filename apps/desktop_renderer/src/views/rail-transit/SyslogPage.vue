@@ -465,7 +465,7 @@ function changeCategoryPageSize(page: { page: number }): void {
     <p v-if="nativeRecoveryMessage" data-testid="mature-syslog-finalization-recovery">{{ nativeRecoveryMessage }}</p>
     <div v-if="nativeRunStorage" data-testid="mature-syslog-sealed-storage">
       <p><strong>本次采集已确认落盘</strong> · {{ nativeRunStorage.closed ? 'Raw 已封存' : 'Raw 已验证前缀' }}</p>
-      <p>日志 {{ nativeRunStorage.sealed_records }} 条 / {{ nativeRunStorage.sealed_segments }} 段 · 消息 {{ nativeRunStorage.message_payload_bytes }} B</p>
+      <p>日志 {{ nativeRunStorage.sealed_records }} 条 / {{ nativeRunStorage.sealed_segments }} 段 · 消息 {{ nativeRunStorage.message_payload_bytes }} B<span v-if="Number.isSafeInteger(nativeStatus?.confirmed_facts) && (nativeStatus?.confirmed_facts ?? -1) >= 0"> · 已确认结构化事实 {{ nativeStatus?.confirmed_facts }} 条</span></p>
       <p>Raw 文件 {{ nativeRunStorage.raw_file_bytes }} B · 回执 {{ nativeRunStorage.receipt_file_bytes }} B · 封存标记 {{ nativeRunStorage.close_marker_bytes }} B</p>
       <p class="muted">仅统计本次已验证的逻辑文件字节，非局点总空间、物理磁盘占用或完整历史。</p>
     </div>
