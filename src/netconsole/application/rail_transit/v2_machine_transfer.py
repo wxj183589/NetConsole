@@ -2327,6 +2327,12 @@ def _check_completed_return(site, host, package_id, fact, payload, record, *, so
                 source_id=source_id, generation_id=generation_id, stamp=fact["observed_at_ns"],
                 evidence=fact["raw_sha256"], ports=fact["items"],
             )
+        elif fact["operation"] == "AC_FIT_AP_RESOURCES":
+            _ensure_completed_fit_ap_resource_current(
+                site, task_id=task, session_id=session, target=target, address_id=address_id,
+                source_id=source_id, generation_id=generation_id, stamp=fact["observed_at_ns"],
+                evidence=fact["raw_sha256"], resources=fact["items"],
+            )
 
 
 def _ensure_completed_lldp_current(
@@ -2426,6 +2432,59 @@ def _ensure_completed_switch_port_current(
         _qualify(db, site.site_id, "switch_port_current", _CURRENT_COLUMNS, "dynamic")
         if db.execute(_CURRENT_READ, (target, address_id)).fetchone() != expected:
             raise ValueError("machine transfer completed switch port Current readback differs; no replay")
+
+
+def _ensure_completed_fit_ap_resource_current(
+    site, *, task_id, session_id, target, address_id, source_id, generation_id, stamp, evidence, resources,
+):
+    """Restore an active imported AC resource Current without replaying a task."""
+    from netconsole.repositories.v2_persistent_fit_ap_resources import (
+        _FIT_AP_RESOURCE_CURRENT_DDL, _has_current_source, _qualify, _resources_json,
+    )
+
+    with closing(site._open("static")) as db:
+        enrolled = db.execute(
+            "SELECT 1 FROM devices d JOIN management_addresses a USING(device_id) "
+            "WHERE d.device_id=? AND d.kind='ac' AND d.retired=0 AND a.address_id=?",
+            (target, address_id),
+        ).fetchone()
+        active_source = enrolled is not None and _has_current_source(
+            db, target, source_id, generation_id,
+        )
+    if not active_source:
+        return
+
+    current_read = (
+        "SELECT ac_id,address_id,source_id,generation_id,observed_at_ns,evidence,resources_json "
+        "FROM fit_ap_resource_current WHERE ac_id=? AND address_id=?"
+    )
+    expected = (
+        target, address_id, source_id, generation_id, stamp, evidence, _resources_json(resources),
+    )
+    with closing(site._open("dynamic")) as db:
+        _qualify(
+            db, site.site_id, "dynamic", "fit_ap_resource_current",
+            _FIT_AP_RESOURCE_CURRENT_DDL,
+        )
+        prior = db.execute(current_read, (target, address_id)).fetchone()
+    if prior is not None and prior[4] == stamp and prior != expected:
+        raise ValueError("machine transfer completed FIT-AP resource Current differs; no replay")
+    if prior is not None and prior[4] >= stamp:
+        if not _HEX64.fullmatch(prior[5] or ""):
+            raise ValueError("machine transfer completed FIT-AP resource Current evidence is invalid")
+        return
+    publish_fit_ap_resource_snapshot(
+        _IntegerPublicationSite(site), task_id=task_id, session_id=session_id, ac_id=target,
+        address_id=address_id, source_id=source_id, generation_id=generation_id,
+        observed_at_ns=stamp, evidence=evidence, resources=resources,
+    )
+    with closing(site._open("dynamic")) as db:
+        _qualify(
+            db, site.site_id, "dynamic", "fit_ap_resource_current",
+            _FIT_AP_RESOURCE_CURRENT_DDL,
+        )
+        if db.execute(current_read, (target, address_id)).fetchone() != expected:
+            raise ValueError("machine transfer completed FIT-AP resource Current readback differs; no replay")
 
 
 def _resume_unfinished_quick_ping_return(site, host, package_id, fact, payload, record, *, source_id, generation_id):
