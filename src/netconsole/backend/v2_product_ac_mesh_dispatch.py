@@ -138,7 +138,7 @@ class HostAcMeshDispatch:
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("AC Mesh-Link dispatch still busy")
         try:
-            if self._stop.is_set() or type(outcome) is not AcMeshDispatchOutcome or outcome is not self._outcome:
+            if type(outcome) is not AcMeshDispatchOutcome or outcome is not self._outcome:
                 raise PermissionError("AC Mesh-Link completion witness does not belong to this dispatch")
             count = verify_ac_mesh_completion(outcome.projection)
             if count != outcome.observations:

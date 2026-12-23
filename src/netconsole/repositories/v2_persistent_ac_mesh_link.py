@@ -6,6 +6,7 @@ import sqlite3
 
 from netconsole.core.v2_integer_identity import SourceDeviceKey, require_id
 from netconsole.repositories.v2_integer_foundation import _AC_MESH_LINK_DDL, _SCHEMA_VERSION
+from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite, _no_live_journals
 
 # Exact schema must be pre-provisioned; neither reading nor publishing creates it.
@@ -67,6 +68,26 @@ def exact_ac_mesh_task_state(site: _ReadOnlySite, request: IntegerAcMeshTarget, 
     if row is None or type(row[0]) is not str:
         raise PermissionError("AC Mesh-Link approved task and session identity changed")
     return row[0]
+
+
+def read_exact_ac_mesh_task(site: _ReadOnlySite, request: IntegerAcMeshTarget, task_id: int, session_id: int):
+    address = current_ac_mesh_address(site, request)
+    if address is None:
+        raise PermissionError("AC Mesh-Link source or management address changed")
+    state = exact_ac_mesh_task_state(site, request, task_id, session_id)
+    status = read_collection_task(site, task_id)
+    if status is None or (status.session_id, status.operation, status.state) != (session_id, "AC_MESH_LINK", state):
+        raise PermissionError("AC Mesh-Link exact task readback changed")
+    return address, status
+
+
+def current_ac_mesh_scope(site: _ReadOnlySite, request: IntegerAcMeshTarget, task_id: int, session_id: int,
+                          *, preclaim=False):
+    address, status = read_exact_ac_mesh_task(site, request, task_id, session_id)
+    allowed = {"ADMITTED"} if preclaim else {"DISPATCH_CLAIMED", "RUNNING", "COMPLETED"}
+    if status.state not in allowed:
+        raise PermissionError("AC Mesh-Link approved task/session state changed")
+    return address, status.state
 
 
 def _qualify(db, site_id):

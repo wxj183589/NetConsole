@@ -450,3 +450,137 @@ def test_other_operation_or_address_admission_prevents_acquisition(native_ac):
         with closing(site._open("tasks",writable=True)) as db,db:
             db.execute(f"UPDATE collection_admissions SET {field}=? WHERE task_id=11",(correct,))
     assert not events and not host.calls and raw.read_bytes()==receipt.read_bytes()==b""
+
+
+@pytest.fixture
+def formal_ac_owner(native_ac, monkeypatch, tmp_path):
+    from netconsole.backend import v2_product_ac_mesh_approval as owner_module
+    site, slot, raw, receipt_file, events, host = native_ac
+    with closing(site._open("tasks",writable=True)) as db,db:
+        db.execute("UPDATE tasks SET state='ADMITTED' WHERE task_id=11")
+    enrollment=slot.reservation.enrollment
+    control=tmp_path/"protected-ac-operator"
+    control.mkdir()
+    selection=SimpleNamespace(location=SimpleNamespace(directory=control,volume_id="a"*16,file_id="9"*32))
+    receipt=SimpleNamespace(root=enrollment.root,site_id=enrollment.site_id,
+        ready_marker_sha256=enrollment.approved_ready_marker_sha256,root_volume_id=enrollment.approved_root_volume_id,
+        root_file_id=enrollment.approved_root_file_id,static_snapshot_sha256=enrollment.approved_snapshot_sha256)
+    record={
+        "kind":owner_module._KIND,"schema":1,"site_id":str(receipt.site_id),"root_volume_id":receipt.root_volume_id,
+        "root_file_id":receipt.root_file_id,"ready_marker_sha256":receipt.ready_marker_sha256,
+        "static_snapshot_sha256":receipt.static_snapshot_sha256,"launch_id":"b"*32,
+        "source_id":slot.target.source.source_id,"generation_id":slot.target.source.generation_id,
+        "local_device_id":slot.target.source.local_device_id,"device_id":slot.target.ac_id,
+        "address_id":slot.target.address_id,"role":slot.target.role,"address":slot.address,
+        "task_id":slot.task_id,"session_id":slot.session_id,"sequence":slot.sequence,
+        "guard_file_id":slot.reservation.guard_file_id,"static_file_id":slot.static_file_id,
+        "tasks_file_id":slot.tasks_file_id,"history_file_id":slot.history_file_id,
+        "raw_directory_id":slot.directory_id,"raw_file_id":slot.raw_file_id,"receipt_file_id":slot.receipt_file_id,
+    }
+    @contextmanager
+    def hold(selection_arg,receipt_arg,*,filename,kind,fields):
+        assert selection_arg is selection and receipt_arg is receipt
+        assert filename=="product-ac-mesh-link-approval.json" and kind==owner_module._KIND and set(record)==fields
+        yield dict(record),None
+    old_reserve=mesh._reserve_persistent_v2_collector
+    @contextmanager
+    def reserve(approved,**pins):
+        assert approved==slot.reservation
+        with old_reserve(slot.reservation,**pins) as view:
+            yield view
+    monkeypatch.setattr(owner_module,"_hold_product_grant",hold)
+    monkeypatch.setattr(owner_module,"_reserve_persistent_v2_collector",reserve)
+    monkeypatch.setattr(owner_module,"pin_persistent_windows_root",mesh.pin_persistent_windows_root)
+    monkeypatch.setattr(mesh,"_reserve_persistent_v2_collector",reserve)
+    budget=ResourceBudget()
+    def bind():
+        return owner_module.bind_product_ac_mesh_owner(selection,receipt,"b"*32,session=host,budget=budget,
+            sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
+    return site,slot,raw,receipt_file,events,host,bind
+
+
+def test_separate_ac_owner_claims_and_completes_exact_task_once(formal_ac_owner):
+    site,slot,raw,receipt,events,host,bind=formal_ac_owner
+    owner=bind()
+    assert owner is not None and owner.task_snapshot()["tasks"][0]["state"]=="ADMITTED"
+    result=owner.run()
+    assert result["status"]=="observed" and result["count"]==1
+    assert owner.task_snapshot()["tasks"][0]["state"]=="COMPLETED"
+    assert raw.read_bytes()==_RESPONSE.encode() and events==["1.raw","1.receipt"] and len(host.calls)==1
+    with pytest.raises(PermissionError,match="attempted"):
+        owner.run()
+    with pytest.raises(PermissionError,match="task/session"):
+        bind().run()
+    owner.request_shutdown()
+    assert owner.shutdown_drained
+
+
+def test_separate_ac_owner_retains_raw_only_on_stop_and_persists_cancel(formal_ac_owner):
+    site,slot,raw,receipt,events,host,bind=formal_ac_owner
+    owner=bind()
+    send=host.send_command_timing
+    def stop_after_response(*args,**kwargs):
+        text=send(*args,**kwargs)
+        owner.request_shutdown()
+        return text
+    host.send_command_timing=stop_after_response
+    result=owner.run()
+    assert result["status"]=="raw_only" and owner.shutdown_drained
+    assert owner.task_snapshot()["tasks"][0]["state"]=="RAW_ONLY"
+    assert raw.read_bytes()==_RESPONSE.encode() and events==["1.raw","1.receipt"] and len(host.calls)==1
+    with closing(site._open("history")) as db:
+        assert db.execute("SELECT outcome,fact_count FROM collection_history_index WHERE task_id=11").fetchone()==("RAW_ONLY",None)
+
+
+def test_ac_local_prepare_uses_separate_grant_and_new_scope(native_ac, monkeypatch, tmp_path):
+    import json
+    from hashlib import sha256
+    from netconsole.backend import v2_product_ac_mesh_prepare as prep
+    from netconsole.backend import v2_product_mr_mesh_prepare as shared
+    site,slot,*_=native_ac
+    control_dir=tmp_path/"operator-ac-control"
+    control_dir.mkdir()
+    root=SimpleNamespace(api=SimpleNamespace(snapshot_length=lambda p,limit:p.stat().st_size,
+        read_snapshot=lambda p,n:p.read_bytes()[:n]))
+    control=SimpleNamespace(canonical_root=control_dir,api=root.api)
+    record={
+        "kind":prep.approval._KIND,"schema":1,"site_id":str(slot.target.site_id),
+        "root_volume_id":"a"*16,"root_file_id":"b"*32,"ready_marker_sha256":"a"*64,
+        "static_snapshot_sha256":"c"*64,"launch_id":"b"*32,
+        "source_id":str(slot.target.source.source_id),"generation_id":str(slot.target.source.generation_id),
+        "local_device_id":str(slot.target.source.local_device_id),"device_id":str(slot.target.ac_id),
+        "address_id":str(slot.target.address_id),"role":slot.target.role,"address":slot.address,
+        "sequence":1,"guard_file_id":"d"*32,"static_file_id":"e"*32,"tasks_file_id":"7"*32,
+        "history_file_id":"8"*32,
+    }
+    @contextmanager
+    def scope(operator,target):
+        assert target==slot.target
+        view=_ReadOnlySite(site.directory,site.site_id,Event())
+        try:
+            yield control,root,view,site.directory/"raw",dict(record),set(),lambda:None
+        finally:
+            view.closed.set()
+    def pin(_root,path,_stack,**kwargs):
+        assert path.exists()
+        return path,sha256(str(path).encode()).hexdigest()[:32]
+    def create(_root,path,_stack,forbidden):
+        with path.open("xb"):
+            pass
+        return pin(_root,path,_stack)
+    monkeypatch.setattr(prep,"_scope",scope)
+    monkeypatch.setattr(shared,"_pin_raw_object",pin)
+    monkeypatch.setattr(shared,"_create_file",create)
+    monkeypatch.setattr(shared,"_write_marker_handle",lambda handle,payload:handle.write_bytes(payload))
+    reviews=[]
+    with pytest.raises(PermissionError,match="explicit operator"):
+        prep.confirm_fixed_product_ac_mesh(control_dir,slot.target,review=reviews.append,confirm=lambda:False)
+    assert not (control_dir/prep.approval._FILENAME).exists()
+    assert prep.confirm_fixed_product_ac_mesh(control_dir,slot.target,review=reviews.append,confirm=lambda:True)=="b"*32
+    grant=json.loads((control_dir/prep.approval._FILENAME).read_bytes())
+    assert grant["kind"] != shared.approval._KIND and not (control_dir/shared.approval._FILENAME).exists()
+    assert grant["task_id"]!=str(slot.task_id) and grant["session_id"]!=str(slot.session_id)
+    folder=site.directory/"raw"/"ac_mesh_link"/f"session-{grant['session_id']}"
+    assert (folder/"1.raw").read_bytes()==(folder/"1.receipt").read_bytes()==b""
+    with closing(site._open("tasks")) as db:
+        assert db.execute("SELECT operation FROM collection_admissions WHERE task_id=?",(grant["task_id"],)).fetchone()==("AC_MESH_LINK",)

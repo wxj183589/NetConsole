@@ -126,24 +126,24 @@ class PendingMrMeshCredential(_PendingCollectorCredential):
         }, HostMrMeshSshCredential)
 
 
-class ProductMrMeshOwner:
-    """One formal MR command, using an independently supplied, exact Host session."""
+class _ProductMeshOwner:
+    """Shared finite Mesh-Link lifecycle; concrete owners supply independent grants and transports."""
 
-    def __init__(self, selection, receipt, launch_id, *, session: MrMeshHostSession | None = None,
-                 credential_provider: HostMrMeshCredentialProvider | None = None,
+    def __init__(self, selection, receipt, launch_id, *, session=None,
+                 credential_provider=None,
                  budget: ResourceBudget, sample: Callable[[], ResourceSample]):
         if (session is None) == (credential_provider is None) or (
             credential_provider is not None and not callable(credential_provider)
         ):
-            raise ValueError("MR Mesh-Link requires exactly one trusted Host session source")
+            raise ValueError("Mesh-Link requires exactly one trusted Host session source")
         if type(budget) is not ResourceBudget or not callable(sample):
-            raise ValueError("MR Mesh-Link owner needs typed resource evidence")
-        with _hold_mr_grant(selection, receipt, launch_id) as binding:
+            raise ValueError("Mesh-Link owner needs typed resource evidence")
+        with self._hold_grant(selection, receipt, launch_id) as binding:
             if session is not None and (
                 getattr(session, "host", None) != binding.slot.address
                 or not callable(getattr(session, "send_command_timing", None))
             ):
-                raise PermissionError("MR Mesh-Link owner session differs from approved endpoint")
+                raise PermissionError("Mesh-Link owner session differs from approved endpoint")
             self._binding = binding
         self._selection, self._receipt = selection, receipt
         self._session, self._credential_provider, self._budget, self._sample = session, credential_provider, budget, sample
@@ -171,7 +171,7 @@ class ProductMrMeshOwner:
 
     def request_shutdown(self):
         self._stop.set()
-        if type(self._credential_provider) is PendingMrMeshCredential:
+        if type(self._credential_provider) is self._pending_type:
             self._credential_provider.discard()
         dispatch = self._dispatch
         if dispatch is not None:
@@ -194,11 +194,11 @@ class ProductMrMeshOwner:
                 # persisted ADMITTED row that can no longer be dispatched.
                 slot = self._binding.slot
                 try:
-                    with _hold_mr_grant(self._selection, self._receipt, self._binding.launch_id) as grant:
+                    with self._hold_grant(self._selection, self._receipt, self._binding.launch_id) as grant:
                         if grant != self._binding:
                             return False
                         with self._reserve() as site:
-                            address, task = read_exact_mr_mesh_task(site, slot.target, slot.task_id, slot.session_id)
+                            address, task = self._read_task(site, slot.target, slot.task_id, slot.session_id)
                             if address != slot.address:
                                 return False
                             if task.state == "ADMITTED":
@@ -234,11 +234,11 @@ class ProductMrMeshOwner:
         if not self._lock.acquire(blocking=False):
             return snapshot
         try:
-            with _hold_mr_grant(self._selection, self._receipt, self._binding.launch_id) as grant:
+            with self._hold_grant(self._selection, self._receipt, self._binding.launch_id) as grant:
                 if grant != self._binding:
                     return snapshot
                 with self._reserve() as site:
-                    address, task = read_exact_mr_mesh_task(site, slot.target, slot.task_id, slot.session_id)
+                    address, task = self._read_task(site, slot.target, slot.task_id, slot.session_id)
                     if address != slot.address or task.state not in {
                         "ADMITTED", "DISPATCH_CLAIMED", "RUNNING", "COMPLETED", "RAW_ONLY",
                         "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED",
@@ -257,41 +257,41 @@ class ProductMrMeshOwner:
 
     def _revalidate(self):
         try:
-            with _hold_mr_grant(self._selection, self._receipt, self._binding.launch_id) as current:
+            with self._hold_grant(self._selection, self._receipt, self._binding.launch_id) as current:
                 return current
         except (OSError, RuntimeError, TypeError, ValueError):
             return None
 
     def _reserve(self):
-        return reserve_mr_mesh_scope(self._binding.slot)
+        return self._reserve_scope(self._binding.slot)
 
     def _admission(self) -> CollectionAdmission:
         slot = self._binding.slot
         key = slot.target.source
         return CollectionAdmission(
-            slot.target.site_id, slot.task_id, slot.session_id, "MR_MESH_LINK",
-            key.source_id, key.generation_id, slot.target.device_id, slot.target.address_id, slot.target.role,
+            slot.target.site_id, slot.task_id, slot.session_id, self._operation,
+            key.source_id, key.generation_id, self._device_id(slot.target), slot.target.address_id, slot.target.role,
         )
 
     def run(self, *, dispatch_id: str | None = None) -> dict:
         if not self._lock.acquire(blocking=False):
-            raise RuntimeError("MR Mesh-Link product owner already running")
+            raise RuntimeError("Mesh-Link product owner already running")
         try:
             if self._used or self._stop.is_set():
-                raise PermissionError("MR Mesh-Link product owner already attempted or stopping")
-            if type(self._credential_provider) is PendingMrMeshCredential and not self._credential_provider.authorized(dispatch_id):
-                raise PermissionError("MR Mesh-Link requires exact private credential dispatch")
-            with _hold_mr_grant(self._selection, self._receipt, self._binding.launch_id) as current:
+                raise PermissionError("Mesh-Link product owner already attempted or stopping")
+            if type(self._credential_provider) is self._pending_type and not self._credential_provider.authorized(dispatch_id):
+                raise PermissionError("Mesh-Link requires exact private credential dispatch")
+            with self._hold_grant(self._selection, self._receipt, self._binding.launch_id) as current:
                 if current != self._binding:
-                    raise PermissionError("MR Mesh-Link product approval changed")
+                    raise PermissionError("Mesh-Link product approval changed")
                 slot = current.slot
                 admission = self._admission()
                 with self._reserve() as site:
-                    address, _ = current_mr_mesh_scope(
+                    address, _ = self._validate_scope(
                         site, slot.target, slot.task_id, slot.session_id, preclaim=True,
                     )
                     if address != slot.address or self._stop.is_set():
-                        raise PermissionError("MR Mesh-Link approved scope changed or stopped")
+                        raise PermissionError("Mesh-Link approved scope changed or stopped")
                     # Durable task claim is the one-use witness, not an in-memory flag.
                     transition_collection_task(site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
                     self._used = True
@@ -299,13 +299,13 @@ class ProductMrMeshOwner:
                     transition_collection_task(site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
                 try:
                     session_context = nullcontext(self._session) if self._session is not None else (
-                        open_native_mr_mesh_ssh_session(
+                        self._open_session(
                             slot, credential_provider=self._credential_provider, budget=self._budget,
                             sample=self._sample, stop=self._stop,
                         )
                     )
                     with session_context as session:
-                        dispatch = HostMrMeshDispatch(
+                        dispatch = self._new_dispatch(
                             current, session=session, revalidate=self._revalidate, budget=self._budget, sample=self._sample,
                         )
                         self._dispatch = dispatch
@@ -316,7 +316,7 @@ class ProductMrMeshOwner:
                     # A closure failure can follow already committed observations. Preserve
                     # them and do not claim a terminal result / successful resource drain.
                     raise
-                except MrMeshDispatchUnconfirmed as exc:
+                except self._retained_errors as exc:
                     # A publication/analysis failure cannot erase captured Raw.
                     # Do not overwrite earlier OBSERVED evidence if publication partly completed.
                     with self._reserve() as site:
@@ -324,7 +324,7 @@ class ProductMrMeshOwner:
                             site, admission, outcome="RAW_ONLY",
                             raw_receipt_sha256=exc.projection.receipt_sha256, raw_file_id=slot.raw_file_id,
                             receipt_file_id=slot.receipt_file_id,
-                            raw_locator=f"mr_mesh_link/session-{slot.session_id}/{slot.sequence}.raw",
+                            raw_locator=f"{self._raw_domain}/session-{slot.session_id}/{slot.sequence}.raw",
                             error_code=type(exc).__name__, observed_at_ns=exc.projection.received_ns,
                         )
                     self._terminal_unconfirmed = False
@@ -342,15 +342,16 @@ class ProductMrMeshOwner:
                     self._terminal_unconfirmed = False
                     raise
                 # Verify actual committed observations rather than a successful send-only acknowledgement.
-                count = dispatch.verify_owner_completed(outcome)
+                count = self._verify_before_finish(dispatch, outcome)
                 with self._reserve() as site:
                     finish_collection_task(
                         site, admission, outcome="OBSERVED", fact_count=count,
                         raw_receipt_sha256=outcome.projection.receipt_sha256, raw_file_id=slot.raw_file_id,
                         receipt_file_id=slot.receipt_file_id,
-                        raw_locator=f"mr_mesh_link/session-{slot.session_id}/{slot.sequence}.raw",
+                        raw_locator=f"{self._raw_domain}/session-{slot.session_id}/{slot.sequence}.raw",
                         observed_at_ns=outcome.projection.received_ns,
                     )
+                self._verify_after_finish(dispatch, outcome)
                 self._terminal_unconfirmed = False
                 return {
                     "status": "observed", "task_id": encode_id(slot.task_id), "session_id": encode_id(slot.session_id),
@@ -358,6 +359,52 @@ class ProductMrMeshOwner:
                 }
         finally:
             self._lock.release()
+
+
+
+class ProductMrMeshOwner(_ProductMeshOwner):
+    """One finite exact MR command from its own independent protected grant."""
+    _operation = "MR_MESH_LINK"
+    _raw_domain = "mr_mesh_link"
+    _pending_type = PendingMrMeshCredential
+    _retained_errors = (MrMeshDispatchUnconfirmed,)
+
+    @staticmethod
+    def _hold_grant(*args):
+        return _hold_mr_grant(*args)
+
+    @staticmethod
+    def _reserve_scope(slot):
+        return reserve_mr_mesh_scope(slot)
+
+    @staticmethod
+    def _read_task(*args):
+        return read_exact_mr_mesh_task(*args)
+
+    @staticmethod
+    def _validate_scope(*args, **kwargs):
+        return current_mr_mesh_scope(*args, **kwargs)
+
+    @staticmethod
+    def _device_id(target):
+        return target.device_id
+
+    @staticmethod
+    def _open_session(*args, **kwargs):
+        return open_native_mr_mesh_ssh_session(*args, **kwargs)
+
+    @staticmethod
+    def _new_dispatch(*args, **kwargs):
+        return HostMrMeshDispatch(*args, **kwargs)
+
+    @staticmethod
+    def _verify_before_finish(dispatch, outcome):
+        return dispatch.verify_owner_completed(outcome)
+
+    @staticmethod
+    def _verify_after_finish(dispatch, outcome):
+        # The MR dispatcher independent readback already proved its rows above.
+        pass
 
 
 def bind_product_mr_mesh_owner(selection, receipt, launch_id, *, session=None, credential_provider=None, budget, sample):

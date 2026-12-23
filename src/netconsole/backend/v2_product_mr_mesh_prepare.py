@@ -42,12 +42,12 @@ _MODES = ("--preview-run", "--confirm-run", "--preview-recovery", "--confirm-rec
 
 
 @contextmanager
-def _scope(operator, target):
-    if type(target) is not IntegerMrMeshTarget:
-        raise PermissionError("explicit MR Mesh-Link target required")
+def _scope_for_mesh(operator, target, *, target_type, module, qualify, current_address, device_id):
+    if type(target) is not target_type:
+        raise PermissionError("explicit Mesh-Link target required")
     with _primary_control(operator) as (selection, receipt, control, control_ids, recheck_control):
         if target.site_id != receipt.site_id:
-            raise PermissionError("MR Mesh-Link exact original-site scope required")
+            raise PermissionError("Mesh-Link exact original-site scope required")
         enrollment = TrustedV2CatalogEnrollment(
             receipt.root, receipt.site_id, receipt.ready_marker_sha256, receipt.root_volume_id,
             receipt.root_file_id, receipt.static_snapshot_sha256,
@@ -64,7 +64,7 @@ def _scope(operator, target):
                 or ticket["static_snapshot_sha256"] != receipt.static_snapshot_sha256
                 or (root.volume_id, root.file_id) != (receipt.root_volume_id, receipt.root_file_id)
             ):
-                raise PermissionError("MR Mesh-Link launch or DATA root differs from enrollment")
+                raise PermissionError("Mesh-Link launch or DATA root differs from enrollment")
             launch._require_current(ticket)
             forbidden = {root.file_id, *control_ids}
             def pin(path, *, directory=False, guard=False, writer=False):
@@ -72,12 +72,12 @@ def _scope(operator, target):
                     h, identity = root.api.open_checked(path, held, directory=False, read_control=True, pinned_index=True)
                     root.acl.check(h, protected=False)
                     if f"{int(identity.volume):016x}" != root.volume_id:
-                        raise PermissionError("MR Mesh-Link database crossed its approved volume")
+                        raise PermissionError("Mesh-Link database crossed its approved volume")
                     f_id = bytes(identity.file_id).hex()
                 else:
                     h, f_id = _pin_raw_object(root, path, held, directory=directory, write=guard)
                 if f_id in forbidden:
-                    raise PermissionError("MR Mesh-Link protected identity aliases DATA")
+                    raise PermissionError("Mesh-Link protected identity aliases DATA")
                 forbidden.add(f_id)
                 return h, f_id
 
@@ -89,7 +89,7 @@ def _scope(operator, target):
             ready, _ = pin(directory / "ready")
             guard, guard_id = pin(directory / _GUARD, guard=True)
             if root.api.snapshot_length(ready, 0) != 0 or root.api.snapshot_length(guard, 0) != 0:
-                raise PermissionError("MR Mesh-Link requires unchanged empty ready and collector guard")
+                raise PermissionError("Mesh-Link requires unchanged empty ready and collector guard")
             raw_layer = directory / "raw"
             pin(raw_layer, directory=True)
             db_ids = {}
@@ -101,18 +101,18 @@ def _scope(operator, target):
             site = _ReadOnlySite(directory, receipt.site_id, Event())
             held.callback(site.closed.set)
             with closing(site._open("history")) as db:
-                _qualify(db, site.site_id)
-            address = current_mr_mesh_address(site, target)
+                qualify(db, site.site_id)
+            address = current_address(site, target)
             endpoint = ip_address(address)
             if str(endpoint) != address or endpoint.is_unspecified or endpoint.is_multicast or address == "255.255.255.255":
-                raise ValueError("MR Mesh-Link current management address is not a usable literal")
+                raise ValueError("Mesh-Link current management address is not a usable literal")
             record = {
-                "kind": approval._KIND, "schema": 1, "site_id": str(receipt.site_id),
+                "kind": module._KIND, "schema": 1, "site_id": str(receipt.site_id),
                 "root_volume_id": root.volume_id, "root_file_id": root.file_id,
                 "ready_marker_sha256": receipt.ready_marker_sha256,
                 "static_snapshot_sha256": receipt.static_snapshot_sha256, "launch_id": launch_id,
                 "source_id": encode_id(target.source.source_id), "generation_id": encode_id(target.source.generation_id),
-                "local_device_id": encode_id(target.source.local_device_id), "device_id": encode_id(target.device_id),
+                "local_device_id": encode_id(target.source.local_device_id), "device_id": encode_id(device_id),
                 "address_id": encode_id(target.address_id), "role": target.role, "address": address,
                 "sequence": 1, "guard_file_id": guard_id, "static_file_id": db_ids["static"],
                 "tasks_file_id": db_ids["tasks"], "history_file_id": db_ids["history"],
@@ -122,17 +122,24 @@ def _scope(operator, target):
                 recheck_control()
                 launch._require_current(ticket)
                 _absent(control, selection.location.directory / f"product-native-launch-{launch_id}-consumed.proof")
-                _absent(control, selection.location.directory / approval._FILENAME)
-                if current_mr_mesh_address(site, target) != address:
-                    raise PermissionError("MR Mesh-Link target changed since operator review")
+                _absent(control, selection.location.directory / module._FILENAME)
+                if current_address(site, target) != address:
+                    raise PermissionError("Mesh-Link target changed since operator review")
 
             recheck()
             yield control, root, site, raw_layer, record, forbidden, recheck
 
+@contextmanager
+def _scope(operator, target):
+    with _scope_for_mesh(operator, target, target_type=IntegerMrMeshTarget, module=approval,
+                         qualify=_qualify, current_address=current_mr_mesh_address,
+                         device_id=target.device_id if type(target) is IntegerMrMeshTarget else None) as scope:
+        yield scope
 
-def _description(record):
+
+def _description(record, *, label="MR"):
     keys = ("site_id", "launch_id", "source_id", "generation_id", "local_device_id", "device_id", "address_id", "role", "address")
-    return "MR Mesh-Link command only; no device connection or collection during preparation.\n" + json.dumps(
+    return f"{label} Mesh-Link command only; no device connection or collection during preparation.\n" + json.dumps(
         {key: record[key] for key in keys}, ensure_ascii=True, sort_keys=True,
     )
 
@@ -142,19 +149,19 @@ def preview_fixed_product_mr_mesh(operator, target):
         return _description(record)
 
 
-def confirm_fixed_product_mr_mesh(operator, target, *, review, confirm):
-    with _scope(operator, target) as (control, root, site, raw_layer, record, forbidden, recheck):
-        review(_description(record))
+def _confirm_fixed_mesh(operator, target, *, review, confirm, scope, module, label, operation, raw_domain, device_id):
+    with scope(operator, target) as (control, root, site, raw_layer, record, forbidden, recheck):
+        review(_description(record, label=label))
         if confirm() is not True:
-            raise PermissionError("explicit operator MR Mesh-Link approval required")
+            raise PermissionError("explicit operator Mesh-Link approval required")
         recheck()
         task = admit_collection_task(
-            site, operation="MR_MESH_LINK", session_id=None, source_id=target.source.source_id,
-            generation_id=target.source.generation_id, device_id=target.device_id,
+            site, operation=operation, session_id=None, source_id=target.source.source_id,
+            generation_id=target.source.generation_id, device_id=device_id,
             address_id=target.address_id, role=target.role,
         )
         # No task or slot reuse; partial preparation preserves evidence, never overwrites it.
-        domain = raw_layer / "mr_mesh_link"
+        domain = raw_layer / raw_domain
         try:
             domain.mkdir()
         except FileExistsError:
@@ -162,13 +169,13 @@ def confirm_fixed_product_mr_mesh(operator, target, *, review, confirm):
         with ExitStack() as held:
             _, domain_id = _pin_raw_object(root, domain, held, directory=True)
             if domain_id in forbidden:
-                raise PermissionError("MR Mesh-Link Raw container identity aliases DATA")
+                raise PermissionError("Mesh-Link Raw container identity aliases DATA")
             forbidden.add(domain_id)
             folder = domain / f"session-{task.session_id}"
             folder.mkdir()
             _, directory_id = _pin_raw_object(root, folder, held, directory=True)
             if directory_id in forbidden:
-                raise PermissionError("MR Mesh-Link Raw folder identity aliases DATA")
+                raise PermissionError("Mesh-Link Raw folder identity aliases DATA")
             forbidden.add(directory_id)
             files = (folder / "1.raw", folder / "1.receipt")
             ids = []
@@ -181,21 +188,28 @@ def confirm_fixed_product_mr_mesh(operator, target, *, review, confirm):
             for path, file_id in zip(files, ids, strict=True):
                 h, pinned_id = _pin_raw_object(root, path, held)
                 if pinned_id != file_id or root.api.snapshot_length(h, 0) != 0:
-                    raise PermissionError("MR Mesh-Link Raw allocation readback unconfirmed")
+                    raise PermissionError("Mesh-Link Raw allocation readback unconfirmed")
             record.update(task_id=encode_id(task.task_id), session_id=encode_id(task.session_id),
                           raw_directory_id=directory_id, raw_file_id=ids[0], receipt_file_id=ids[1])
             payload = json.dumps(record, sort_keys=True, separators=(",", ":")).encode("utf-8")
-            if record.keys() != approval._FIELDS or len(payload) > _MAX_PRODUCT_GRANT:
-                raise ValueError("MR Mesh-Link grant exact scope exceeds fixed contract")
+            if record.keys() != module._FIELDS or len(payload) > _MAX_PRODUCT_GRANT:
+                raise ValueError("Mesh-Link grant exact scope exceeds fixed contract")
             recheck()
-            grant_path = control.canonical_root / approval._FILENAME
+            grant_path = control.canonical_root / module._FILENAME
             with ExitStack() as writers:
                 handle, file_id = _create_file(control, grant_path, writers, forbidden)
                 _write_marker_handle(handle, payload)
             handle, reopened = _pin_raw_object(control, grant_path, held)
             if file_id != reopened or control.api.read_snapshot(handle, control.api.snapshot_length(handle, len(payload))) != payload:
-                raise PermissionError("MR Mesh-Link grant flush/readback unconfirmed")
+                raise PermissionError("Mesh-Link grant flush/readback unconfirmed")
         return record["launch_id"]
+
+
+
+def confirm_fixed_product_mr_mesh(operator, target, *, review, confirm):
+    return _confirm_fixed_mesh(operator, target, review=review, confirm=confirm, scope=_scope, module=approval,
+                               label="MR", operation="MR_MESH_LINK", raw_domain="mr_mesh_link",
+                               device_id=target.device_id if type(target) is IntegerMrMeshTarget else None)
 
 
 @contextmanager
