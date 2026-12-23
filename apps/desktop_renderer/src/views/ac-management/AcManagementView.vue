@@ -882,7 +882,10 @@ async function startNativeAcResourceBatch(): Promise<void> {
     } else if (result.status === 'cancelled') {
       nativeAcBatchError.value = 'AC/FIT-AP 批量采集已取消，未自动重试。'
     } else if (result.status === 'unconfirmed') {
-      nativeAcBatchError.value = 'AC/FIT-AP 批量采集结果未确认，请读取批量状态后再决定下一步。'
+      nativeAcBatchError.value = 'AC/FIT-AP 批量采集结果未确认，正在读取正式批次状态。'
+      // The IPC start result is not the ownership authority. Re-read the
+      // scoped backend batch before exposing stop/recovery to the operator.
+      await refreshNativeAcBatch()
     } else {
       nativeAcBatchError.value = 'AC/FIT-AP 批量采集未启动，未提交任何目标。'
     }

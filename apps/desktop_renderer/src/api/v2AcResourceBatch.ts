@@ -48,7 +48,10 @@ function check(scope: BatchScope, value: AcResourceBatchStatus, expectedBatchId?
       || (item.fact_count !== null && (!Number.isSafeInteger(item.fact_count) || item.fact_count < 0))
       || (item.raw_receipt_sha256 !== null && !/^[0-9a-f]{64}$/.test(item.raw_receipt_sha256))) throw new Error('AC/FIT-AP 批量结果无效')
     if (['observed', 'raw_only'].includes(item.state)
-      && (!item.task_id || !item.session_id || typeof item.raw_receipt_sha256 !== 'string')) throw new Error('AC/FIT-AP 批量持久证据无效')
+      && (!item.task_id || !item.session_id || typeof item.raw_receipt_sha256 !== 'string'
+        || (item.state === 'observed'
+          ? !Number.isSafeInteger(item.fact_count) || item.fact_count < 0
+          : item.fact_count !== null))) throw new Error('AC/FIT-AP 批量持久证据无效')
     seen.add(String(item.ac_id))
   }
   return value
