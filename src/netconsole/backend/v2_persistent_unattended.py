@@ -61,23 +61,30 @@ def install_persistent_unattended_routes(
         if start_plan is None:
             raise HTTPException(403, "ordinary enrolled unattended start required", headers=_NO_STORE)
         try:
-            targets, heartbeat, revision, period = parse_unattended_selection(payload)
+            targets, heartbeat, heartbeat_targets, revision, period = parse_unattended_selection(payload)
         except (ValueError, TypeError):
             raise HTTPException(400, "select valid unattended businesses and addresses", headers=_NO_STORE) from None
-        results = start_plan(response, site_id, launch_id, targets, heartbeat, revision, period)
+        results = start_plan(response, site_id, launch_id, targets, heartbeat, heartbeat_targets, revision, period)
         return {**binding, **snapshot(), "start_results": results}
 
 
 def parse_unattended_selection(payload):
     """Validate the entire operator selection before calling any collector."""
-    required = {"quick_ping_targets", "heartbeat_target", "syslog", "syslog_revision"}
-    if type(payload) is not dict or set(payload) not in (required, required | {"period_seconds"}):
+    required = {"quick_ping_targets", "syslog", "syslog_revision"}
+    if (type(payload) is not dict or set(payload) - {"heartbeat_target","heartbeat_targets","period_seconds"} != required
+        or ("heartbeat_target" in payload) == ("heartbeat_targets" in payload)):
         raise ValueError("exact source selection required")
     raw_targets = payload["quick_ping_targets"]
     if type(raw_targets) is not list:
         raise ValueError("invalid Quick Ping selection")
     targets = tuple() if not raw_targets else parse_quick_ping_batch({"targets": raw_targets})
-    heartbeat = payload["heartbeat_target"]
+    heartbeat_targets = ()
+    if "heartbeat_targets" in payload:
+        raw_heartbeat = payload["heartbeat_targets"]
+        if type(raw_heartbeat) is not list:
+            raise ValueError("invalid Heartbeat target list")
+        heartbeat_targets = parse_quick_ping_batch({"targets":raw_heartbeat}) if raw_heartbeat else ()
+    heartbeat = payload.get("heartbeat_target")
     if heartbeat is not None:
         if type(heartbeat) is not dict or set(heartbeat) != {"device_id", "address_id"} or not all(
             type(value) is str and re.fullmatch("[1-9][0-9]{0,18}", value) for value in heartbeat.values()
@@ -87,12 +94,12 @@ def parse_unattended_selection(payload):
     syslog, revision = payload["syslog"], payload["syslog_revision"]
     if type(syslog) is not bool or (syslog and (type(revision) is not str or not re.fullmatch("[a-f0-9]{64}", revision))) or (not syslog and revision is not None):
         raise ValueError("explicit saved Syslog settings revision required")
-    if not targets and heartbeat is None and not syslog:
+    if not targets and heartbeat is None and not heartbeat_targets and not syslog:
         raise ValueError("at least one source must be selected")
     period = payload.get("period_seconds")
-    if period is not None and (type(period) is not int or not 1 <= period <= 3600 or not (targets or heartbeat is not None)):
+    if period is not None and (type(period) is not int or not 1 <= period <= 3600 or not (targets or heartbeat is not None or heartbeat_targets)):
         raise ValueError("continued finite rounds require a bounded interval")
-    return targets, heartbeat, revision, period
+    return targets, heartbeat, heartbeat_targets, revision, period
 
 class UnattendedCycleOwner:
     """One launch-bound bounded continuation, not another collection scheduler.

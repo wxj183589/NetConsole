@@ -15,12 +15,12 @@ type Selected = {device_id: string; address_id: string; label: string}
 const open = ref(false), loading = ref(false), addressLoading = ref(false), starting = ref(false)
 const search = ref(''), devices = ref<IntegerCatalogDevice[]>([]), next = ref<IntegerWireId | null>(null)
 const deviceId = ref(''), addresses = ref<Address[]>([]), addressId = ref('')
-const pingTargets = ref<Selected[]>([]), heartbeat = ref<Selected>()
+const pingTargets = ref<Selected[]>([]), heartbeatTargets = ref<Selected[]>([])
 const useSyslog = ref(false), listener = ref<IntegerSyslogSavedListener>(), error = ref(''), message = ref('')
 const result = ref<IntegerUnattendedStartResult['start_results']>([])
 const reviewRequired = ref(false)
 const repeat = ref(true), periodSeconds = ref(5)
-const finiteSelected = computed(() => pingTargets.value.length > 0 || !!heartbeat.value)
+const finiteSelected = computed(() => pingTargets.value.length > 0 || heartbeatTargets.value.length > 0)
 const validPeriod = computed(() => Number.isInteger(periodSeconds.value) && periodSeconds.value>=1 && periodSeconds.value<=3600)
 let catalogRequest: AbortController | undefined, addressRequest: AbortController | undefined, startRequest: AbortController | undefined
 const scopeKey = computed(() => props.scope ? String(props.scope.siteId)+'/'+props.scope.launchId : '')
@@ -29,6 +29,7 @@ const selected = computed<Selected | undefined>(() => {
   const address = addresses.value.find(row => row.id === addressId.value)
   return device && address ? {device_id:deviceId.value,address_id:address.id,label:device.name+' · '+(address.role === 'PRIMARY' ? '主' : '备')+' '+address.address} : undefined
 })
+const heartbeatContains = computed(() => !!selected.value && heartbeatTargets.value.some(row=>row.device_id===selected.value!.device_id && row.address_id===selected.value!.address_id))
 const pingContains = computed(() => !!selected.value && pingTargets.value.some(row => row.device_id===selected.value!.device_id && row.address_id===selected.value!.address_id))
 const canStart = computed(() => props.available && !starting.value && !reviewRequired.value && !loading.value && !addressLoading.value
   && (finiteSelected.value || useSyslog.value) && (!useSyslog.value || !!listener.value)
@@ -86,7 +87,7 @@ function reset() {
   catalogRequest?.abort();addressRequest?.abort();startRequest?.abort()
   catalogRequest=undefined;addressRequest=undefined;startRequest=undefined
   devices.value=[];next.value=null;deviceId.value='';addressId.value='';addresses.value=[]
-  pingTargets.value=[];heartbeat.value=undefined;listener.value=undefined;useSyslog.value=false
+  pingTargets.value=[];heartbeatTargets.value=[];listener.value=undefined;useSyslog.value=false
   result.value=[];error.value='';message.value='';open.value=false;loading.value=false;addressLoading.value=false;reviewRequired.value=false;repeat.value=true;periodSeconds.value=5
   starting.value=false;emit('pending',false)
 }
@@ -95,7 +96,7 @@ onBeforeUnmount(reset)
 function addPing() {
   if (selected.value && !pingContains.value && pingTargets.value.length<64) pingTargets.value.push({...selected.value})
 }
-function setHeartbeat() { if(selected.value) heartbeat.value={...selected.value} }
+function addHeartbeat() { if(selected.value && !heartbeatContains.value && heartbeatTargets.value.length<64) heartbeatTargets.value.push({...selected.value}) }
 function wire(target: Selected) { return {device_id:target.device_id,address_id:target.address_id} }
 async function start() {
   const scope=props.scope
@@ -104,7 +105,7 @@ async function start() {
   starting.value=true;reviewRequired.value=true;emit('pending',true);result.value=[];error.value='';message.value='正在提交所选采集业务，快速 Ping 批次运行期间仍可停止并排空。'
   try {
     const response=await startIntegerUnattended(scope,{quick_ping_targets:pingTargets.value.map(wire),
-      heartbeat_target:heartbeat.value ? wire(heartbeat.value):null,syslog:useSyslog.value,
+      heartbeat_targets:heartbeatTargets.value.map(wire),syslog:useSyslog.value,
       syslog_revision:useSyslog.value ? listener.value!.revision:null,
       ...(finiteSelected.value && repeat.value ? {period_seconds:periodSeconds.value}: {})},request.signal)
     if(startRequest!==request || !matches(scope,response)) return
@@ -120,7 +121,7 @@ async function start() {
   }
 }
 function showConfiguration() { open.value=!open.value;if(open.value) void loadDevices() }
-function newSelection(){pingTargets.value=[];heartbeat.value=undefined;useSyslog.value=false;result.value=[];message.value='';reviewRequired.value=false;void loadDevices()}
+function newSelection(){pingTargets.value=[];heartbeatTargets.value=[];useSyslog.value=false;result.value=[];message.value='';reviewRequired.value=false;void loadDevices()}
 const sourceNames={quick_ping:'快速 Ping',heartbeat:'Heartbeat',syslog:'Syslog'}
 const resultNames={ACCEPTED:'已受理（以实际状态为准）',PARTIAL:'部分启动或完成',CANCELLED:'已取消',NOT_STARTED:'未启动',UNCONFIRMED:'未确认，请核对状态',QUEUED:'已提交续轮，等候实际采集'}
 </script>
@@ -140,13 +141,14 @@ const resultNames={ACCEPTED:'已受理（以实际状态为准）',PARTIAL:'部�
           <el-option v-for="address in addresses" :key="address.id" :label="(address.role==='PRIMARY'?'主 ':'备 ')+address.address" :value="address.id"/>
         </el-select>
         <el-button :disabled="starting || !selected || pingContains || pingTargets.length>=64" @click="addPing">加入快速 Ping</el-button>
-        <el-button :disabled="starting || !selected" @click="setHeartbeat">设为 Heartbeat</el-button>
+        <el-button :disabled="starting || !selected || heartbeatContains || heartbeatTargets.length>=64" @click="addHeartbeat">加入 Heartbeat</el-button>
       </div>
       <div class="ground-plan-row"><strong>快速 Ping（{{pingTargets.length}}/64）</strong>
         <el-tag v-for="(target,index) in pingTargets" :key="target.device_id+'/'+target.address_id" :closable="!starting" @close="pingTargets.splice(index,1)">{{target.label}}</el-tag>
       </div>
-      <div class="ground-plan-row"><strong>Heartbeat</strong>
-        <el-tag v-if="heartbeat" :closable="!starting" @close="heartbeat=undefined">{{heartbeat.label}}</el-tag><span v-else>未选择窗口目标</span>
+      <div class="ground-plan-row"><strong>Heartbeat（{{heartbeatTargets.length}}/64）</strong>
+        <el-tag v-for="(target,index) in heartbeatTargets" :key="target.device_id+'/'+target.address_id" :closable="!starting" @close="heartbeatTargets.splice(index,1)">{{target.label}}</el-tag>
+        <span>Heartbeat 不同设备在共享预算内并行，同设备主备依次，快速 Ping 与多地址 Heartbeat 分批执行。</span>
       </div>
       <div class="ground-plan-row">
         <el-checkbox v-model="useSyslog" :disabled="starting || !listener">同时启动 Syslog</el-checkbox>

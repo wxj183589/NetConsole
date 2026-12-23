@@ -110,7 +110,7 @@ def prepare_runtime_heartbeat(runtime, device_id, address_id):
         raise PermissionError("Heartbeat preparation requires trusted parent admission")
     runtime.allocate_target(device_id, address_id, "HEARTBEAT")
     p = runtime.pins
-    with runtime.hold_site() as (site, root, held), runtime.hold_local_source(site) as identity, hold_profile(runtime) as (control, _, local, file_id):
+    with runtime.hold_site() as (site, root, held), site.transaction_guard(), runtime.hold_local_source(site) as identity, hold_profile(runtime) as (control, _, local, file_id):
         if local != identity or file_id != runtime._local_profile_id:
             raise PermissionError("Heartbeat local source changed during allocation")
         with site.transaction_guard():

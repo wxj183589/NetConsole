@@ -34,6 +34,7 @@ from netconsole.backend.v2_persistent_ac_resources import install_persistent_ac_
 from netconsole.backend.v2_persistent_mr_mesh_link import install_persistent_mr_mesh_collect_route
 from netconsole.backend.v2_product_mr_mesh_approval import ProductMrMeshOwner
 from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+from netconsole.backend.v2_product_runtime_heartbeat_batch import ProductHeartbeatBatch
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
 from netconsole.backend.v2_product_ac_mesh_approval import ProductAcMeshOwner
 from netconsole.backend.v2_persistent_ac_mesh_link import install_persistent_ac_mesh_collect_route
@@ -450,9 +451,16 @@ def open_v2_persistent_catalog(
         quick_ping_session_id = None
         syslog_stopping = Event()
 
+        runtime_heartbeat_batch = (
+            ProductHeartbeatBatch(runtime_admission, collection_scheduler,
+                                  lambda: site.active() and not quick_ping_stopping.is_set())
+            if runtime_admission is not None else None
+        )
         heartbeat_owner = install_persistent_heartbeat_routes(
             app, enrollment, launch_id, lease_active=site.active, factory=heartbeat_application_factory,
             runtime_admission=runtime_admission,
+            start_available=lambda: (runtime_heartbeat_batch is None or not runtime_heartbeat_batch.busy)
+                and not unattended_cycles.active and not aggregate_start_lock.locked(),
         )
         install_persistent_heartbeat_history_route(
             app, enrollment, launch_id, lease_active=site.active, reader=heartbeat_history_reader,
@@ -776,6 +784,8 @@ def open_v2_persistent_catalog(
                     pass
             syslog_stopping.set()
             heartbeat_owner.request_shutdown()
+            if runtime_heartbeat_batch is not None:
+                runtime_heartbeat_batch.request_shutdown()
             if owner is not None:
                 request_stop = getattr(owner, "request_stop", None)
                 if callable(request_stop):
@@ -1709,6 +1719,8 @@ def open_v2_persistent_catalog(
                 finally:
                     syslog_lock.release()
             heartbeat_closed = heartbeat_owner.close()
+            if runtime_heartbeat_batch is not None:
+                heartbeat_closed = runtime_heartbeat_batch.shutdown_drained() and heartbeat_closed
             optical_closed = (fit_ap_optical_owner is None or fit_ap_optical_owner.shutdown_drained) and (runtime_optical is None or runtime_optical.shutdown_drained)
             switch_closed = (switch_lldp_owner is None or switch_lldp_owner.shutdown_drained) and (runtime_switch_lldp is None or runtime_switch_lldp.shutdown_drained)
             switch_port_closed = (switch_port_owner is None or switch_port_owner.shutdown_drained) and (runtime_switch_ports is None or runtime_switch_ports.shutdown_drained)
@@ -1851,9 +1863,15 @@ def open_v2_persistent_catalog(
                     syslog_lock.release()
             else:
                 syslog = "BUSY"
+            hb_state = heartbeat_owner.unattended_state if configured["heartbeat"] else "NOT_STARTED"
+            hb_batch_state = runtime_heartbeat_batch.snapshot() if runtime_heartbeat_batch is not None else None
+            if hb_batch_state is not None and hb_batch_state["state"] != "READY" and hb_state not in {"RUNNING","BUSY"}:
+                hb_state = hb_batch_state["state"]
+                if hb_state == "CANCELLED":
+                    hb_state = "STOPPED"
             states = {
                 "quick_ping": ping, "syslog": syslog,
-                "heartbeat": heartbeat_owner.unattended_state if configured["heartbeat"] else "NOT_STARTED",
+                "heartbeat": hb_state,
                 "fit_ap_optical": runtime_mesh_state(runtime_optical, fit_ap_optical_owner, "FIT_AP_OPTICAL",
                     fit_ap_optical_owner.request.fit_ap_id if fit_ap_optical_owner is not None else None),
                 "switch_lldp": runtime_mesh_state(runtime_switch_lldp, switch_lldp_owner, "SWITCH_LLDP",
@@ -1880,8 +1898,8 @@ def open_v2_persistent_catalog(
             return {
                 "state": state, "terminal_for_launch": stopping,
                 "aggregate_start_available": (runtime_admission is not None and state == "OPEN"
-                    and not unattended_cycles.active and runtime_admission.local_source_state() == "READY"),
-                **({"cycle": unattended_cycles.snapshot()} if runtime_admission is not None else {}),
+                    and not unattended_cycles.active and not runtime_heartbeat_batch.busy and runtime_admission.local_source_state() == "READY"),
+                **({"cycle": unattended_cycles.snapshot(), "heartbeat_batch": hb_batch_state} if runtime_admission is not None else {}),
                 "availability": (
                     "EMPTY" if configured_count == 0 else
                     "PARTIAL" if configured_count < len(configured) else "ALL_CONFIGURED"
@@ -2052,7 +2070,7 @@ def open_v2_persistent_catalog(
 
         aggregate_start_lock = Lock()
 
-        def start_unattended_plan(response, site_id, requested_launch, targets, heartbeat, syslog_revision, period):
+        def start_unattended_plan(response, site_id, requested_launch, targets, heartbeat, heartbeat_targets, syslog_revision, period):
             """Use existing admitted owners; never launch a duplicate scheduler or hidden test route."""
             if runtime_admission is None or not aggregate_start_lock.acquire(blocking=False):
                 raise HTTPException(409, "unattended start unavailable or already pending", headers=_NO_STORE)
@@ -2072,6 +2090,8 @@ def open_v2_persistent_catalog(
                         runtime_admission.preview_target(target.device_id, target.address_id)
                     if heartbeat is not None:
                         runtime_admission.preview_target(*heartbeat)
+                    for hb_target in heartbeat_targets:
+                        runtime_admission.preview_target(hb_target.device_id,hb_target.address_id)
                     if syslog_revision is not None:
                         with runtime_admission.hold_site() as (selected_site, _, __), selected_site.transaction_guard():
                             address, port, tcp, udp = read_native_syslog_listener_settings(selected_site)
@@ -2086,7 +2106,7 @@ def open_v2_persistent_catalog(
                     with quick_ping_lock:
                         if runtime_quick_ping_batch.busy or quick_ping_application is not None or runtime_quick_ping_request.locked():
                             raise HTTPException(409, "Quick Ping owner is already admitted", headers=_NO_STORE)
-                if heartbeat is not None and heartbeat_owner.status()["drained"] is not True:
+                if (heartbeat is not None or heartbeat_targets) and (runtime_heartbeat_batch.busy or heartbeat_owner.status()["drained"] is not True):
                     raise HTTPException(409, "Heartbeat owner is already admitted", headers=_NO_STORE)
                 if syslog_revision is not None:
                     with syslog_lock:
@@ -2161,6 +2181,21 @@ def open_v2_persistent_catalog(
                             except (HTTPException, OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
                                 outcomes.append({"owner":"quick_ping","status":"UNCONFIRMED"})
                                 fault = fault or "QUICK_PING_ROUND_INCOMPLETE"
+                        if heartbeat_targets:
+                            if quick_ping_stopping.is_set():
+                                outcomes.append({"owner":"heartbeat","status":"CANCELLED"})
+                            else:
+                                try:
+                                    result = runtime_heartbeat_batch.run(heartbeat_targets)
+                                    state = result["state"]
+                                    outcomes.append({"owner":"heartbeat","status":(
+                                        "COMPLETED" if state=="COMPLETED" else "PARTIAL" if result["complete_windows"]
+                                        else "CANCELLED" if state=="CANCELLED" else "UNCONFIRMED")})
+                                    if not result["complete_windows"] and not quick_ping_stopping.is_set():
+                                        fault=fault or "HEARTBEAT_WINDOW_FAILED"
+                                except (OSError,RuntimeError,TypeError,ValueError,sqlite3.DatabaseError,HTTPException):
+                                    outcomes.append({"owner":"heartbeat","status":"UNCONFIRMED"})
+                                    fault=fault or "HEARTBEAT_WINDOW_FAILED"
                         if heartbeat_started:
                             try:
                                 deadline = monotonic() + 45.0
@@ -2194,7 +2229,7 @@ def open_v2_persistent_catalog(
                                 fault = fault or "HEARTBEAT_WINDOW_FAILED"
                         return outcomes, fault
 
-                    names = (["heartbeat"] if heartbeat is not None else []) + (["quick_ping"] if targets else [])
+                    names = (["heartbeat"] if heartbeat is not None or heartbeat_targets else []) + (["quick_ping"] if targets else [])
                     try:
                         unattended_cycles.start(period, execute_round)
                         results.extend({"owner":name,"status":"QUEUED"} for name in names)
@@ -2215,6 +2250,8 @@ def open_v2_persistent_catalog(
                             {"device_id": str(target.device_id), "address_id": str(target.address_id)} for target in targets
                         ]},
                     ))
+                if heartbeat_targets:
+                    attempt("heartbeat",lambda:runtime_heartbeat_batch.run(heartbeat_targets))
                 return results
             finally:
                 aggregate_start_lock.release()

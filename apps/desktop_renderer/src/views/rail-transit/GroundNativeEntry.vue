@@ -149,6 +149,8 @@ const unattendedStateLabel = computed(() => {
   }
   return ({ EMPTY: '未配置', DRAIN_PENDING: '停止中', DRAINED: '已停止', DRAIN_FAILED: '停止失败' } as Record<string, string>)[status?.state || ''] || '未读取'
 })
+const heartbeatBatchLabel = (state:string)=>({NOT_STARTED:'未启动',QUEUED:'排队',RUNNING:'采集中',COMPLETED:'已完成',
+  PARTIAL:'已结束部分窗口',CANCELLED:'已取消',UNCONFIRMED:'未确认',DRAIN_UNCONFIRMED:'排空未确认'} as Record<string,string>)[state] || '未确认'
 const cycleStateLabel = computed(() => ({
   IDLE:'未启动',RUNNING:'本轮采集中',WAITING:'等候下一轮',STOPPING:'停止并排空中',STOPPED:'已停止',FAILED:'续轮暂停',
 }[unattendedStatus.value?.cycle?.state || 'IDLE']))
@@ -248,6 +250,13 @@ async function changeTab(tab: string | number) {
       <span>已尝试 {{ unattendedStatus.cycle.rounds_started }} 轮 · 已结束 {{ unattendedStatus.cycle.rounds_completed }} 轮 · 轮间等待 {{ unattendedStatus.cycle.period_seconds }} 秒</span>
       <span v-for="item in unattendedStatus.cycle.last_results" :key="item.owner">{{unattendedOwnerLabel(item.owner)}} · {{cycleResultLabel(item.status)}}</span>
       <span v-if="unattendedStatus.cycle.fault">停止新轮次：{{ cycleFaultLabel }}</span>
+    </div>
+    <div v-if="unattendedStatus?.heartbeat_batch?.items.length" class="v2-unattended-history" data-testid="v2-heartbeat-batch">
+      <strong>Heartbeat 当前轮各管理地址</strong>
+      <span v-for="item in unattendedStatus.heartbeat_batch.items" :key="String(item.device_id)+'/'+String(item.address_id)">
+        {{item.role==='PRIMARY'?'主 ':item.role==='BACKUP'?'备 ':''}}{{item.address || '尚未读取地址'}} · {{heartbeatBatchLabel(item.state)}}
+        · 已观测 {{item.observed ?? '—'}} · 待采 {{item.pending ?? '—'}} · 仅原始 {{item.raw_only ?? '—'}} · 未观测槽位 {{item.unobserved ?? '—'}} · 失败 {{item.failed ?? '—'}}
+      </span>
     </div>
     <div v-if="ownerRows.length" class="v2-unattended-owners" data-testid="v2-unattended-owner-status" aria-label="当前各业务真实采集状态">
       <span v-for="owner in ownerRows" :key="owner.key" :data-owner="owner.key">

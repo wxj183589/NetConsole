@@ -394,11 +394,12 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
         assert {path.name:path.read_bytes() for path in primary.glob("*.sqlite3")} == primary_before
 
 
-@pytest.mark.parametrize("disk_hold", [True, False])
-def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(monkeypatch, tmp_path, enrolled, disk_hold):
+@pytest.mark.parametrize("disk_hold,multi_hb,cancel_multi", [(True,False,False),(False,False,False),(False,True,False),(False,True,True)])
+def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(monkeypatch, tmp_path, enrolled, disk_hold,multi_hb,cancel_multi):
     """Two real native persisted rounds, one continuous Syslog socket owner."""
     import json
     from time import monotonic, sleep
+    from threading import Barrier, Lock, Event
     from netconsole.application.rail_transit import (
         v2_integer_persistent_collector_lease as collector,
         v2_persistent_heartbeat_desktop as adapter,
@@ -424,11 +425,32 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
     monkeypatch.setattr(qp_desktop,"runtime_mode",lambda:qp_desktop.RuntimeMode.DESKTOP)
     monkeypatch.setattr(qp_native,"runtime_mode",lambda:qp_desktop.RuntimeMode.DESKTOP)
     heartbeat_runs, ping_runs = [], []
+    simultaneous=Barrier(2)
+    active_devices=set()
+    active_lock=Lock()
+    entered_both=Event()
+    persisted_hb=0
     def fping(**kwargs):
-        heartbeat_runs.append(kwargs["target"])
-        kwargs["process_observer"](_Child())
-        kwargs["persist_timed_output"](b'{"resp":{"host":"127.0.0.1","seq":1,"rtt":4.25}}',_STAMP,kwargs["timeout_ms"])
-        return iter(())
+        nonlocal persisted_hb
+        target=kwargs["target"]
+        device=33 if target=="192.0.2.3" else 11
+        with active_lock:
+            assert device not in active_devices, "same device native Heartbeat overlap"
+            active_devices.add(device)
+            heartbeat_runs.append(target)
+        try:
+            kwargs["process_observer"](_Child())
+            if multi_hb and target in {"192.0.2.1","192.0.2.3"}:
+                simultaneous.wait(timeout=5)
+            kwargs["persist_timed_output"](json.dumps({"resp":{"host":target,"seq":1,"rtt":4.25}}).encode(),_STAMP,kwargs["timeout_ms"])
+            with active_lock:
+                persisted_hb+=1
+                if persisted_hb==2:entered_both.set()
+            if cancel_multi:
+                assert kwargs["stop_event"].wait(10)
+            return iter(())
+        finally:
+            with active_lock:active_devices.remove(device)
     monkeypatch.setattr(adapter,"run_fping_v5_json",fping)
     class QuickChild:
         def __init__(self,target):self.target=target
@@ -464,7 +486,9 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
         original=client.get(url+"syslog/config",params=scope,headers=headers).json()["saved_listener"]
         saved=client.put(url+"syslog/config",params=scope,headers=headers,json={**config.as_settings(),"expected_revision":original["revision"]})
         assert saved.status_code==200
-        selection={"quick_ping_targets":[chosen,{"device_id":"33","address_id":"23"}],"heartbeat_target":chosen,
+        hb_targets=[{"device_id":"11","address_id":"21"},chosen,{"device_id":"33","address_id":"23"}]
+        selection={"quick_ping_targets":[chosen,{"device_id":"33","address_id":"23"}],
+                   **({"heartbeat_targets":hb_targets} if multi_hb else {"heartbeat_target":chosen}),
                    "syslog":True,"syslog_revision":saved.json()["saved_listener"]["revision"],"period_seconds":2}
         endpoint=url+"unattended/start"
         assert client.post(endpoint,params=scope,headers=headers,json=selection|{"period_seconds":0}).status_code==400
@@ -473,6 +497,22 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
         assert {row["owner"]:row["status"] for row in started.json()["start_results"]}=={
             "heartbeat":"QUEUED","quick_ping":"QUEUED","syslog":"ACCEPTED"}
         assert client.post(endpoint,params=scope,headers=headers,json=selection).status_code==409
+        if cancel_multi:
+            assert entered_both.wait(8)
+            live=client.get(url+"unattended/status",params=scope,headers=headers).json()
+            assert sum(row["state"]=="RUNNING" for row in live["heartbeat_batch"]["items"])==2
+            with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
+                udp.sendto(b"<34>Dec 22 12:00:00 host cancel-window",("127.0.0.1",config.port))
+            first=client.post(url+"unattended/stop",params=scope,headers=headers)
+            assert first.status_code in {200,202},first.text
+            _wait(lambda:client.post(url+"unattended/stop",params=scope,headers=headers).status_code==200)
+            terminal=client.get(url+"unattended/status",params=scope,headers=headers).json()
+            assert terminal["state"]=="DRAINED" and not terminal["cycle"]["active"]
+            rows=terminal["heartbeat_batch"]["items"]
+            assert sum(row["observed"]==1 for row in rows)==2
+            assert any(row["state"]=="NOT_STARTED" and row["run_id"] is None for row in rows)
+            assert sorted(heartbeat_runs)==["192.0.2.1","192.0.2.3"]
+            return
         def waiting_for(rounds):
             deadline=monotonic()+10
             while monotonic()<deadline:
@@ -489,9 +529,16 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
             batch=client.get(url+"quick-ping/batch/status",params=scope,headers=headers).json()
             assert batch["status"]=="completed" and len(batch["items"])==2
             completed.extend((item["task_id"],item["session_id"]) for item in batch["items"])
-            heartbeat=client.get(url+"heartbeat/facts",params=scope,headers=headers).json()
-            assert heartbeat["count"]==1
-            heartbeat_ids.append(heartbeat["run_id"])
+            if multi_hb:
+                hb_items=observed["heartbeat_batch"]["items"]
+                assert len(hb_items)==3 and observed["heartbeat_batch"]["complete_windows"]
+                assert all(row["state"]=="PARTIAL" and row["observed"]==1 and row["unobserved"]==15 for row in hb_items)
+                assert {row["role"] for row in hb_items}=={"PRIMARY","BACKUP"}
+                heartbeat_ids.extend(row["run_id"] for row in hb_items)
+            else:
+                heartbeat=client.get(url+"heartbeat/facts",params=scope,headers=headers).json()
+                assert heartbeat["count"]==1
+                heartbeat_ids.append(heartbeat["run_id"])
             with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
                 udp.sendto(f"<34>Dec 22 12:00:00 host round-{idx}".encode(),("127.0.0.1",config.port))
             with pytest.raises((PermissionError,OSError)):
@@ -511,8 +558,9 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
         assert terminal["cycle"]["rounds_completed"]==2
         if not disk_hold:
             assert terminal["cycle"]["state"]=="STOPPED" and terminal["cycle"]["rounds_started"]==2
-        assert len(set(completed))==4 and len(set(heartbeat_ids))==2
-        assert heartbeat_runs==["127.0.0.1"]*2 and sorted(ping_runs)==["127.0.0.1"]*2+["192.0.2.3"]*2
+        assert len(set(completed))==4 and len(set(heartbeat_ids))==(6 if multi_hb else 2)
+        assert sorted(heartbeat_runs)==(sorted(["127.0.0.1","192.0.2.1","192.0.2.3"]*2) if multi_hb else ["127.0.0.1"]*2)
+        assert sorted(ping_runs)==["127.0.0.1"]*2+["192.0.2.3"]*2
         with collector._reserve_persistent_v2_collector(external):pass
         assert len(list(control.glob("syslog-runtime-*-closed.proof")))==1
     # Cold read all four real previous native tasks from a fresh launch,
@@ -526,3 +574,12 @@ def test_unattended_continues_real_windows_and_batches_then_respects_disk_hold(m
                 "prior_launch_id":owned.launch_id,"task_id":task,"session_id":session,"limit":3},headers=headers)
             assert history_result.status_code==200,history_result.text
             assert len(history_result.json()["facts"])==3
+        if multi_hb:
+            for target in hb_targets:
+                result=client.get(url+"unattended/history/export",params={
+                    "site_id":scope["site_id"],"requested_launch_id":reopened.launch_id,"operation":"HEARTBEAT",
+                    "from_at":"2026-01-01T04:00:00.000Z","before_at":"2026-01-01T04:00:01.000Z",
+                    **target,
+                },headers=headers)
+                assert result.status_code==200,result.text
+                assert result.json()["summary"]=={"items":2,"facts":2,"complete_committed_range":True}

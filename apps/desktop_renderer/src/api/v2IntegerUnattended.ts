@@ -31,6 +31,18 @@ export interface IntegerUnattendedStatus {
   availability: typeof AVAILABILITY[number]
   terminal_for_launch: boolean
   aggregate_start_available: boolean
+  heartbeat_batch?: {
+    active: boolean
+    round: number
+    state: 'READY'|'RUNNING'|'COMPLETED'|'PARTIAL'|'CANCELLED'|'FAILED'|'DRAIN_UNCONFIRMED'
+    complete_windows: boolean
+    items: Array<{
+      device_id: IntegerWireId; address_id: IntegerWireId; address:string|null; role:'PRIMARY'|'BACKUP'|null
+      state: 'NOT_STARTED'|'QUEUED'|'RUNNING'|'COMPLETED'|'PARTIAL'|'CANCELLED'|'UNCONFIRMED'|'DRAIN_UNCONFIRMED'
+      reason:string|null; run_id:IntegerWireId|null; task_count:number|null; observed:number|null
+      raw_only:number|null; unobserved:number|null; failed:number|null; pending:number|null
+    }>
+  }
   cycle?: {
     active: boolean
     state: 'IDLE' | 'RUNNING' | 'WAITING' | 'STOPPING' | 'STOPPED' | 'FAILED'
@@ -81,6 +93,21 @@ function validate(scope: IntegerUnattendedScope, result: IntegerUnattendedStatus
     }))
     || (result.state === 'DRAIN_FAILED' && !UNATTENDED_OWNERS.some(name => result.owners[name].drain === 'FINALIZATION_FAILED'))) {
     throw new Error('Host 返回的无人值守终止状态不一致')
+  }
+  const hbBatch = result.heartbeat_batch
+  if (hbBatch !== undefined) {
+    const count = (value:number|null)=>value===null || Number.isSafeInteger(value) && value>=0 && value<=64
+    if (!hbBatch || typeof hbBatch.active !== 'boolean' || !Number.isSafeInteger(hbBatch.round) || hbBatch.round<0
+      || !['READY','RUNNING','COMPLETED','PARTIAL','CANCELLED','FAILED','DRAIN_UNCONFIRMED'].includes(hbBatch.state)
+      || typeof hbBatch.complete_windows !== 'boolean' || !Array.isArray(hbBatch.items) || hbBatch.items.length>64
+      || hbBatch.items.some(item=>!item || integerQuickPingIdText(item.device_id)===null || integerQuickPingIdText(item.address_id)===null
+        || !(item.address===null || typeof item.address==='string') || !(item.role===null || item.role==='PRIMARY' || item.role==='BACKUP')
+        || !['NOT_STARTED','QUEUED','RUNNING','COMPLETED','PARTIAL','CANCELLED','UNCONFIRMED','DRAIN_UNCONFIRMED'].includes(item.state)
+        || !(item.reason===null || typeof item.reason==='string') || !(item.run_id===null || integerQuickPingIdText(item.run_id)!==null)
+        || ![item.task_count,item.observed,item.raw_only,item.unobserved,item.failed,item.pending].every(count))
+      || new Set(hbBatch.items.map(item=>String(item.device_id)+'/'+String(item.address_id))).size!==hbBatch.items.length
+      || (hbBatch.complete_windows && (!hbBatch.items.length || hbBatch.items.some(item=>!['COMPLETED','PARTIAL'].includes(item.state))))
+      || (result.state==='DRAINED' && hbBatch.active)) throw new Error('Heartbeat 多地址状态未确认')
   }
   const cycle = result.cycle
   if (cycle !== undefined && (!cycle || typeof cycle.active !== 'boolean'
@@ -188,7 +215,8 @@ export async function getIntegerUnattendedTasks(
 
 export interface IntegerUnattendedSelection {
   quick_ping_targets: Array<{ device_id: string; address_id: string }>
-  heartbeat_target: { device_id: string; address_id: string } | null
+  heartbeat_target?: { device_id: string; address_id: string } | null
+  heartbeat_targets?: Array<{device_id:string;address_id:string}>
   syslog: boolean
   syslog_revision: string | null
   period_seconds?: number
@@ -202,16 +230,19 @@ export interface IntegerUnattendedStartResult extends IntegerUnattendedStatus {
 export async function startIntegerUnattended(scope: IntegerUnattendedScope, selection: IntegerUnattendedSelection, signal?: AbortSignal) {
   const targetValid = (target: {device_id:string;address_id:string}) => validIntegerId(target.device_id) && validIntegerId(target.address_id)
   const targets = selection.quick_ping_targets
+  const heartbeatTargets = selection.heartbeat_targets ?? (selection.heartbeat_target ? [selection.heartbeat_target] : [])
   if (targets.length > 64 || targets.some(target => !targetValid(target))
     || new Set(targets.map(target => target.device_id+'/'+target.address_id)).size !== targets.length
-    || (selection.heartbeat_target !== null && !targetValid(selection.heartbeat_target))
+    || (selection.heartbeat_target === undefined) === (selection.heartbeat_targets === undefined)
+    || heartbeatTargets.length>64 || heartbeatTargets.some(target=>!targetValid(target))
+    || new Set(heartbeatTargets.map(target=>target.device_id+'/'+target.address_id)).size!==heartbeatTargets.length
     || (selection.syslog ? !selection.syslog_revision || !/^[a-f0-9]{64}$/.test(selection.syslog_revision) : selection.syslog_revision !== null)
     || (selection.period_seconds !== undefined && (!Number.isInteger(selection.period_seconds) || selection.period_seconds < 1
-      || selection.period_seconds > 3600 || (!targets.length && !selection.heartbeat_target)))
-    || (!targets.length && selection.heartbeat_target === null && !selection.syslog)) throw new Error('请选择有效的无人值守业务及管理地址')
+      || selection.period_seconds > 3600 || (!targets.length && !heartbeatTargets.length)))
+    || (!targets.length && !heartbeatTargets.length && !selection.syslog)) throw new Error('请选择有效的无人值守业务及管理地址')
   const result = await apiRequest<IntegerUnattendedStartResult>(scopePath(scope, 'start'), {method:'POST', body:JSON.stringify(selection), signal, coalesce:false})
   validate(scope, result)
-  const expected = new Set([...(targets.length ? ['quick_ping'] : []), ...(selection.heartbeat_target ? ['heartbeat'] : []), ...(selection.syslog ? ['syslog'] : [])])
+  const expected = new Set([...(targets.length ? ['quick_ping'] : []), ...(heartbeatTargets.length ? ['heartbeat'] : []), ...(selection.syslog ? ['syslog'] : [])])
   if (!Array.isArray(result.start_results) || result.start_results.length !== expected.size ||
       result.start_results.some(item => !expected.delete(item.owner) || !['ACCEPTED','PARTIAL','CANCELLED','NOT_STARTED','UNCONFIRMED','QUEUED'].includes(item.status)) || expected.size)
     throw new Error('无人值守各业务启动结果未确认')

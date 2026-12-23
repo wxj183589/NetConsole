@@ -200,7 +200,7 @@ class _HeartbeatProductOwner:
 
 def install_persistent_heartbeat_routes(
     app: FastAPI, enrollment: TrustedV2CatalogEnrollment, launch_id: str, *,
-    lease_active: Callable[[], bool], factory: ProductHeartbeatFactory | None, runtime_admission=None,
+    lease_active: Callable[[], bool], factory: ProductHeartbeatFactory | None, runtime_admission=None, start_available=lambda: True,
 ) -> _HeartbeatProductOwner:
     if factory is not None and (
         type(factory) is not ProductHeartbeatFactory or not factory.matches(enrollment, launch_id)
@@ -242,6 +242,8 @@ def install_persistent_heartbeat_routes(
     @app.post(f"{_PATH}/start", status_code=202)
     def start(request: Request, response: Response, site_id: str, launch_id: str, payload: object = Body(None)) -> dict:
         require_scope(request, response, site_id, launch_id)
+        if not start_available():
+            raise HTTPException(409,"Heartbeat batch owner already active",headers=_NO_STORE)
         selection = None
         if runtime_admission is not None:
             if type(payload) is not dict or set(payload) != {"device_id", "address_id"}:
