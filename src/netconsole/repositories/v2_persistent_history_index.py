@@ -8,7 +8,9 @@ from netconsole.core.v2_history_index_scope import (
 )
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_integer_foundation import (
-    _HEARTBEAT_HISTORY_RANGE_DDL, _HISTORY_RECEIVED_MS, _QUICK_PING_HISTORY_RANGE_DDL,
+    _AC_MESH_HISTORY_RANGE_DDL, _AC_MESH_LINK_DDL, _COLLECTION_HISTORY_LOOKUP_DDL,
+    _HEARTBEAT_HISTORY_RANGE_DDL, _HISTORY_RECEIVED_MS, _MR_MESH_HISTORY_RANGE_DDL,
+    _MR_MESH_LINK_DDL, _QUICK_PING_HISTORY_RANGE_DDL, _verify_collection_schema,
     _verify_formal_heartbeat_schema, _verify_formal_quick_ping_schema,
 )
 
@@ -20,6 +22,12 @@ _KINDS = {
     "HEARTBEAT": ("heartbeat_facts", "heartbeat_history_range", _HEARTBEAT_HISTORY_RANGE_DDL,
                   "run_id", "sequence", "NULL", "NULL"),
 }
+_MESH_KINDS = {
+    "AC_MESH_LINK": ("ac_mesh_link_observations", "ac_mesh_link_history_range", _AC_MESH_LINK_DDL,
+                     _AC_MESH_HISTORY_RANGE_DDL, "ac_id"),
+    "MR_MESH_LINK": ("mr_mesh_link_observations", "mr_mesh_link_history_range", _MR_MESH_LINK_DDL,
+                     _MR_MESH_HISTORY_RANGE_DDL, "device_id"),
+}
 
 
 class HistoryIndexUnavailable(ValueError):
@@ -28,6 +36,63 @@ class HistoryIndexUnavailable(ValueError):
 
 class HistoryIndexCursorInvalid(ValueError):
     """A requested cursor does not identify committed metadata in this scope."""
+
+
+@dataclass(frozen=True, slots=True)
+class MeshHistoryIndexSelection:
+    operation: str
+    device_id: int
+    address_id: int
+    role: str
+    source_id: int
+    generation_id: int
+    received_from_ns: int
+    received_before_ns: int
+
+    def __post_init__(self):
+        for value in (self.device_id, self.address_id, self.source_id, self.generation_id):
+            require_id(value)
+        if (
+            self.operation not in _MESH_KINDS or self.role not in {"PRIMARY", "BACKUP"}
+            or type(self.received_from_ns) is not int or type(self.received_before_ns) is not int
+            or not 0 <= self.received_from_ns < self.received_before_ns
+            or self.received_before_ns - self.received_from_ns > 31 * 86_400 * 1_000_000_000
+        ):
+            raise ValueError("exact bounded integer Mesh History scope required")
+
+
+@dataclass(frozen=True, slots=True)
+class MeshHistoryIndexCursor:
+    received_ns: int
+    task_id: int
+
+    def validate(self, selection: MeshHistoryIndexSelection) -> None:
+        require_id(self.task_id)
+        if not type(self.received_ns) is int or not selection.received_from_ns <= self.received_ns < selection.received_before_ns:
+            raise ValueError("Mesh History cursor outside exact selected range")
+
+
+@dataclass(frozen=True, slots=True)
+class MeshHistoryIndexItem:
+    task_id: int
+    session_id: int
+    site_id: int
+    operation: str
+    source_id: int
+    generation_id: int
+    device_id: int
+    address_id: int
+    role: str
+    received_ns: int
+    sequence: int
+    fact_count: int
+    raw_receipt_sha256: str
+    raw_file_id: str
+    receipt_file_id: str
+    raw_locator: str
+
+    def cursor(self) -> MeshHistoryIndexCursor:
+        return MeshHistoryIndexCursor(self.received_ns, self.task_id)
 
 
 @dataclass(frozen=True, slots=True)
@@ -157,3 +222,104 @@ def read_history_index(site, selection, *, after=None, limit=32):
         if not site.active():
             raise HistoryIndexUnavailable("persistent History metadata lease ended during read")
         return page
+
+
+def _verify_mesh_index(db, selection):
+    table, index, table_ddl, index_ddl, _id_column = _MESH_KINDS[selection.operation]
+    _verify_collection_schema(db, "history")
+    table_row = db.execute("SELECT type,tbl_name,sql FROM sqlite_schema WHERE name=?", (table,)).fetchone()
+    index_row = db.execute("SELECT type,tbl_name,sql FROM sqlite_schema WHERE name=?", (index,)).fetchone()
+    lookup_row = db.execute(
+        "SELECT type,tbl_name,sql FROM sqlite_schema WHERE name='collection_history_target_time'",
+    ).fetchone()
+    if (
+        table_row is None or table_row[:2] != ("table", table)
+        or " ".join((table_row[2] or "").split()) != " ".join(table_ddl.split())
+        or index_row is None or index_row[:2] != ("index", table)
+        or " ".join((index_row[2] or "").split()) != " ".join(index_ddl.split())
+        or lookup_row is None or lookup_row[:2] != ("index", "collection_history_index")
+        or " ".join((lookup_row[2] or "").split()) != " ".join(_COLLECTION_HISTORY_LOOKUP_DDL.split())
+    ):
+        raise HistoryIndexUnavailable("exact Mesh History metadata indexes are not provisioned")
+
+
+def read_mesh_history_index(site, selection, *, after=None, limit=32):
+    """Read exact integer Mesh Facts with their committed Tasks/Raw binding."""
+    if type(selection) is not MeshHistoryIndexSelection:
+        raise ValueError("exact typed Mesh History selection required")
+    if after is not None and type(after) is not MeshHistoryIndexCursor:
+        raise ValueError("exact typed Mesh History cursor required")
+    if type(limit) is not int or not 1 <= limit <= _MAX_PAGE:
+        raise ValueError("bounded Mesh History page required")
+    if not site.active() or not {"history", "tasks"}.issubset(site.domains):
+        raise PermissionError("Mesh History requires pinned Tasks and History domains")
+    if after is not None:
+        after.validate(selection)
+    table, index, _table_ddl, _index_ddl, id_column = _MESH_KINDS[selection.operation]
+    observation = (
+        f"SELECT session_id,MIN(sequence) AS sequence,MIN(received_ns) AS received_ns,"
+        f"MAX(received_ns) AS max_received_ns,COUNT(*) AS observation_count,"
+        f"COUNT(DISTINCT sequence) AS sequence_count,MIN({id_column}) AS min_device_id,"
+        f"MAX({id_column}) AS max_device_id,MIN(address_id) AS min_address_id,"
+        f"MAX(address_id) AS max_address_id,MIN(source_id) AS min_source_id,"
+        f"MAX(source_id) AS max_source_id,MIN(generation_id) AS min_generation_id,"
+        f"MAX(generation_id) AS max_generation_id FROM {table} INDEXED BY {index} "
+        "GROUP BY session_id"
+    )
+    columns = (
+        "c.task_id,c.session_id,c.site_id,c.operation,c.source_id,c.generation_id,c.device_id,"
+        "c.address_id,c.role,o.received_ns,o.sequence,o.observation_count,o.sequence_count,"
+        "o.min_device_id,o.max_device_id,o.min_address_id,o.max_address_id,o.min_source_id,"
+        "o.max_source_id,o.min_generation_id,o.max_generation_id,o.received_ns,o.max_received_ns,"
+        "c.outcome,c.fact_count,c.raw_receipt_sha256,c.raw_file_id,c.receipt_file_id,c.raw_locator"
+    )
+    source = (
+        f"FROM collection_history_index AS c INDEXED BY collection_history_target_time "
+        f"JOIN ({observation}) AS o ON o.session_id=c.session_id "
+        "WHERE c.operation=? AND c.device_id=? AND c.address_id=? AND c.role=? "
+        "AND c.source_id=? AND c.generation_id=? AND c.outcome='OBSERVED' "
+        "AND o.sequence_count=1 AND o.received_ns>=? AND o.received_ns<?"
+    )
+    args = (
+        selection.operation, selection.device_id, selection.address_id, selection.role,
+        selection.source_id, selection.generation_id, selection.received_from_ns, selection.received_before_ns,
+    )
+    with site.transaction_guard(), closing(site._open("history")) as db:
+        db.execute("PRAGMA trusted_schema=OFF")
+        db.execute("BEGIN")
+        _verify_mesh_index(db, selection)
+        if after is not None:
+            exact = db.execute(
+                f"SELECT {columns} {source} AND o.received_ns=? AND c.task_id=? LIMIT 2",
+                (*args, after.received_ns, after.task_id),
+            ).fetchall()
+            if len(exact) != 1:
+                raise HistoryIndexCursorInvalid("Mesh History cursor is not committed in the selected scope")
+            source += " AND (o.received_ns,c.task_id)>(?,?)"
+            args += (after.received_ns, after.task_id)
+        rows = db.execute(
+            f"SELECT {columns} {source} ORDER BY o.received_ns,c.task_id LIMIT ?", (*args, limit + 1),
+        ).fetchall()
+    items = []
+    for row in rows:
+        if (
+            row[11] != row[24] or row[12] != 1 or row[9] != row[22]
+            or (row[13], row[14], row[15], row[16], row[17], row[18], row[19], row[20])
+            != (row[6], row[6], row[7], row[7], row[4], row[4], row[5], row[5])
+            or type(row[25]) is not str or len(row[25]) != 64
+            or type(row[26]) is not str or len(row[26]) != 32
+            or type(row[27]) is not str or len(row[27]) != 32
+            or type(row[28]) is not str or not row[28]
+        ):
+            raise HistoryIndexUnavailable("Mesh Facts or Raw/History references differ")
+        items.append(MeshHistoryIndexItem(*row[:11], row[24], row[25], row[26], row[27], row[28]))
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_task
+    for item in items:
+        status = read_collection_task(site, item.task_id)
+        if status is None or (
+            status.session_id, status.operation, status.state, status.outcome, status.fact_count
+        ) != (item.session_id, item.operation, "COMPLETED", "OBSERVED", item.fact_count):
+            raise HistoryIndexUnavailable("Mesh Tasks and History references differ")
+    if not site.active():
+        raise HistoryIndexUnavailable("persistent Mesh History lease ended during read")
+    return tuple(items[:limit]), len(items) > limit

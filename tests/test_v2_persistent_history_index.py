@@ -20,7 +20,8 @@ from netconsole.core.v2_history_index_scope import HistoryIndexCursor, HistoryIn
 from netconsole.repositories.v2_integer_foundation import _HISTORY_RECEIVED_MS, _build_integer_site
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.repositories.v2_persistent_history_index import (
-    HistoryIndexCursorInvalid, HistoryIndexUnavailable, read_history_index,
+    HistoryIndexCursorInvalid, HistoryIndexUnavailable, MeshHistoryIndexSelection,
+    read_history_index, read_mesh_history_index,
 )
 from test_v2_product_heartbeat_approval import _product_fixture
 
@@ -67,6 +68,43 @@ def _seed(path, *, both=True):
                            (_qp(run, seq-1, stamp) for run, seq, stamp in observations))
             db.execute("INSERT INTO quick_ping_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                        _qp(13, 0, "2026-12-22T00:00:00.001+00:00", address=3, role="BACKUP"))
+
+
+def test_mesh_history_index_reconciles_facts_raw_and_tasks(tmp_path):
+    folder = tmp_path / "12"
+    folder.mkdir()
+    _build_integer_site(folder, 12, include_formal_ac_mesh=True)
+    path = folder / "history.sqlite3"
+    receipt_sha, raw_file, receipt_file = "a" * 64, "b" * 32, "c" * 32
+    with closing(sqlite3.connect(folder / "tasks.sqlite3")) as db, db:
+        db.execute("INSERT INTO tasks(state) VALUES ('COMPLETED')")
+        db.execute("INSERT INTO sessions(task_id,source_id,generation_id) VALUES (1,4,5)")
+        db.execute(
+            "INSERT INTO collection_admissions VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (1, 1, "AC_MESH_LINK", 4, 5, 7, 8, "BACKUP", 100, 200, 300, "OBSERVED", 1,
+             receipt_sha, raw_file, receipt_file, "ac_mesh_link/session-1/9.raw", None),
+        )
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute(
+            "INSERT INTO collection_history_index VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (1, 1, 12, "AC_MESH_LINK", 4, 5, 7, 8, "BACKUP", 300, "OBSERVED", 1,
+             receipt_sha, raw_file, receipt_file, "ac_mesh_link/session-1/9.raw"),
+        )
+        db.execute(
+            "INSERT INTO ac_mesh_link_observations VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            (1, 9, 1, 7, 8, 4, 5, 123_456_789_000, "09:00:00", "AP-01", "MR-02",
+             "00:11:22:33:44:55", "66:77:88:99:aa:bb", "Forwarding", -52, 1, 2, "d" * 64),
+        )
+    site = _ReadOnlySite(folder, 12, Event())
+    selection = MeshHistoryIndexSelection(
+        "AC_MESH_LINK", 7, 8, "BACKUP", 4, 5, 123_456_789_000, 123_456_790_000,
+    )
+    page, more = read_mesh_history_index(site, selection)
+    assert not more and len(page) == 1
+    item = page[0]
+    assert (item.task_id, item.session_id, item.sequence, item.fact_count) == (1, 1, 9, 1)
+    assert item.raw_locator == "ac_mesh_link/session-1/9.raw"
+    assert read_mesh_history_index(site, selection, after=item.cursor()) == ((), False)
 
 
 @pytest.mark.parametrize("kind", ["HEARTBEAT", "QUICK_PING"])
