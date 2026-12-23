@@ -58,6 +58,7 @@ function snapshot() {
       ac_fit_ap_resources: { configured: true, state: 'READY', drain: 'UNCONFIRMED' },
       mr_mesh_link: { configured: true, state: 'ATTEMPTED', drain: 'NOT_PROBED' },
       ac_mesh_link: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
+      config_snapshot: { configured: false, state: 'NOT_CONFIGURED', drain: 'NOT_CONFIGURED' },
     },
     coverage: 'CURRENT_HOST_BOUND_ONLY',
     quick_ping_task: {

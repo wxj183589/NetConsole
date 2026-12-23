@@ -1,8 +1,13 @@
-from contextlib import closing
+from contextlib import closing,contextmanager
 from io import StringIO
 import json
 
 import pytest
+from threading import Event
+from fastapi.testclient import TestClient
+from netconsole.backend import v2_persistent_catalog as product
+from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.backend.desktop_session import DESKTOP_SESSION_HEADER
 
 from netconsole.application.rail_transit import v2_config_snapshot_capture as capture
 from netconsole.backend import v2_product_runtime_config_snapshot as owner_module
@@ -54,22 +59,51 @@ def test_runtime_config_exact_private_prepare_raw_facts_and_rejected_capture(ord
     with pytest.raises(PermissionError):
         owner.run(device,primary,dispatch_id="b"*32)
     assert not sessions
-    first=owner.run(device,backup,dispatch_id="b"*32)
-    assert first["outcome"]=="OBSERVED" and first["fact_count"]==2
-    assert sessions==["open","closed"] and commands==[cmd for _,cmd in capture.CONFIG_COMMANDS]
-    evidence=owner.read_collection_evidence(int(first["task_id"]))
-    assert evidence.task.state=="COMPLETED"
-    assert [record["output"] for record in json.loads(evidence.payload)["commands"]]==results
+    @contextmanager
+    def live_scope(enrollment,**kwargs):
+        view=_ReadOnlySite(site.directory,site.site_id,Event(),domains=("static",))
+        try:yield view
+        finally:view.closed.set()
+    monkeypatch.setattr(product,"open_pinned_live_static_catalog_scope",live_scope)
+    params={"site_id":str(site.site_id),"requested_launch_id":f.launch,"device_id":str(device),"address_id":str(backup)}
+    headers={DESKTOP_SESSION_HEADER:"b"*32}
+    path="/api/v2/integer/catalog/config-snapshot"
+    with product.open_v2_persistent_catalog(f.runtime.enrollment,session_token="b"*32,launch_id=f.launch,
+        live_static_enrollment=f.runtime.live_static_enrollment,runtime_admission=f.runtime,
+        runtime_finite_owners={"CONFIG_SNAPSHOT":owner}) as app:
+      with TestClient(app) as client:
+        assert client.post(path+"/collect",params=params,headers=headers).status_code==403
+        assert client.post(path+"/collect",params=params|{"address_id":str(primary)},headers=headers|{"x-netconsole-config-snapshot-request":"b"*32}).status_code==403
+        assert not sessions
+        response=client.post(path+"/collect",params=params,headers=headers|{"x-netconsole-config-snapshot-request":"b"*32})
+        assert response.status_code==200,response.text
+        first=response.json()
+        assert first["status"]=="observed" and first["count"]==2
+        assert client.get(path,params=params,headers=headers).json()["items"][0]["task_id"]==first["task_id"]
+        body=client.get(path+"/"+first["task_id"],params=params,headers=headers).json()
+        assert "SYNTHETIC" in body["running"] and "SAVED" in body["saved"]
+        assert client.get(path+"/"+first["task_id"],params=params|{"address_id":str(primary)},headers=headers).status_code==503
+        task_scope={"site_id":str(site.site_id),"launch_id":f.launch}
+        snapshot=client.get("/api/v2/integer/unattended/tasks",params=task_scope,headers=headers).json()
+        assert snapshot["other_runs"][0]["owner"]=="config_snapshot"
+        # Cold owner object has no current-launch retained results, yet exact selected persistent snapshots remain available.
+        cold=owner_module.ProductRuntimeConfigSnapshotCoordinator(f.runtime,"CONFIG_SNAPSHOT",budget=budget,
+            sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
+        assert cold.snapshot_content(device,backup,int(first["task_id"]))["running"]==body["running"]
+        results[1]="% Unrecognized command"
+        prepare("c"*32)
+        response=client.post(path+"/collect",params=params,headers=headers|{"x-netconsole-config-snapshot-request":"c"*32})
+        assert response.status_code==200,response.text
+        second=response.json()
+        assert second["status"]=="raw_only" and second["count"] is None
+        assert client.get(path+"/"+second["task_id"],params=params,headers=headers).status_code==503
+        evidence=owner.read_collection_evidence(int(second["task_id"]))
+        assert [record["output"] for record in json.loads(evidence.payload)["commands"]]==results
+        assert owner.read_collection_evidence(int(first["task_id"])).task.state=="COMPLETED"
+
+    assert sessions==["open","closed","open","closed"] and commands==[cmd for _,cmd in capture.CONFIG_COMMANDS]*2
     with closing(site._open("history")) as db:
         assert db.execute("SELECT config_type FROM config_snapshot_facts ORDER BY config_type").fetchall()==[("running",),("saved",)]
-    results[1]="% Unrecognized command"
-    prepare("c"*32)
-    second=owner.run(device,backup,dispatch_id="c"*32)
-    assert second["outcome"]=="RAW_ONLY" and second["fact_count"]==0
-    evidence=owner.read_collection_evidence(int(second["task_id"]))
-    assert [record["output"] for record in json.loads(evidence.payload)["commands"]]==results
-    with closing(site._open("history")) as db:
-        assert db.execute("SELECT count(*) FROM config_snapshot_facts").fetchone()==(2,)
     assert "synthetic" not in output.getvalue()
     owner.request_shutdown()
     assert owner.shutdown_drained

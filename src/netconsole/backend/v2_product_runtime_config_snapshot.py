@@ -1,5 +1,4 @@
 """Native ordinary read-only configuration collection, one exact credential scope."""
-from contextlib import closing
 from dataclasses import dataclass, asdict, field
 from hashlib import sha256
 import json
@@ -188,7 +187,7 @@ class RuntimeConfigSnapshotOwner:
                             outcome = "DRAIN_UNCONFIRMED"
                 if outcome == "OBSERVED" and self._stop.is_set():
                     outcome = "RAW_ONLY"
-                count = 2 if outcome == "OBSERVED" else (0 if proof else None)
+                count = 2 if outcome == "OBSERVED" else None
                 kwargs = dict(outcome=outcome,fact_count=count)
                 if proof:
                     kwargs.update(raw_receipt_sha256=proof[0],raw_file_id=b.raw_file_id,
@@ -202,7 +201,8 @@ class RuntimeConfigSnapshotOwner:
                 if proof and outcome in {"OBSERVED","RAW_ONLY"}:
                     self._proof = ExactFiniteCollectionReadback(a,ids,outcome,count,proof[0],b.raw_directory_id,b.raw_file_id,b.receipt_file_id,b.locator)
                 self._drained = not self._unconfirmed
-                return {"task_id":str(a.task_id),"session_id":str(a.session_id),"outcome":outcome,"fact_count":count}
+                return {"task_id":str(a.task_id),"session_id":str(a.session_id),"outcome":outcome,"fact_count":count,
+                        "raw_receipt_sha256":proof[0] if proof else None}
         except Exception:
             self._unconfirmed = True
             raise
@@ -223,8 +223,8 @@ class RuntimeConfigSnapshotOwner:
                     forbidden_ids={b.raw_directory_id,b.raw_file_id,b.receipt_file_id})
                 if proof.outcome == "OBSERVED":
                     facts,_ = project_config_snapshots(b.target,evidence.item.observed_at_ns,evidence.payload)
-                    with site.transaction_guard(), closing(site._open("history")) as db:
-                        rows=tuple(db.execute("SELECT * FROM config_snapshot_facts WHERE task_id=? ORDER BY config_type",(task_id,)))
+                    from netconsole.repositories.v2_persistent_config_snapshots import read_config_snapshot_facts
+                    rows=read_config_snapshot_facts(site,task_id)
                     a=proof.admission
                     if rows != tuple((a.task_id,a.session_id,a.site_id,a.source_id,a.generation_id,a.device_id,a.address_id,
                         a.role,evidence.item.observed_at_ns,f.kind,sha256(evidence.payload).hexdigest(),
@@ -261,3 +261,43 @@ class ProductRuntimeConfigSnapshotCoordinator(ProductRuntimeFiniteCoordinator):
             except BaseException as exc:
                 finish_collection_task(site,admission,outcome="FAILED",error_code=type(exc).__name__)
                 raise
+
+
+    def snapshot_history(self,device_id,address_id):
+        from netconsole.repositories.v2_persistent_config_snapshots import list_config_snapshot_tasks
+        from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
+        with self._admission.hold_site() as (site,_,__):
+            if preview_runtime_target(site,device_id,address_id).kind not in {"switch","ac"}:
+                raise PermissionError("configuration history requires registered H3C selected target")
+            return list_config_snapshot_tasks(site,device_id,address_id)
+
+    def snapshot_content(self,device_id,address_id,task_id):
+        from netconsole.repositories.v2_persistent_config_snapshots import read_config_snapshot_raw
+        from netconsole.repositories.v2_product_runtime_targets import preview_runtime_target
+        runtime=self._admission
+        with runtime.hold_site() as (site,root,held):
+            current=preview_runtime_target(site,device_id,address_id)
+            if current.kind not in {"switch","ac"}:
+                raise PermissionError("configuration readback requires registered H3C target")
+            # Keep both database identities and immutable Raw file handles
+            # across exact historical body projection, including cold launch.
+            pin_collection_indexes(root,site,held,forbidden_ids={runtime.pins.static_file_id,runtime.pins.dynamic_file_id},
+                expected=(runtime.pins.tasks_file_id,runtime.pins.history_file_id))
+            item,payload,receipt,rows=read_config_snapshot_raw(site,task_id,device_id,address_id)
+            folder=site.directory/"raw"/"config_snapshot"/f"session-{item.session_id}"
+            _pin_raw_object(root,folder,held,directory=True)
+            raw_handle,raw_id=_pin_raw_object(root,folder/"1.raw",held)
+            receipt_handle,receipt_id=_pin_raw_object(root,folder/"1.receipt",held)
+            if ((raw_id,receipt_id)!=(item.raw_file_id,item.receipt_file_id)
+                    or root.api.read_snapshot(raw_handle,root.api.snapshot_length(raw_handle,4*1024*1024))!=payload
+                    or root.api.read_snapshot(receipt_handle,root.api.snapshot_length(receipt_handle,4096))!=receipt):
+                raise PermissionError("configuration historical native Raw pin differs")
+            target=IntegerConfigSnapshotTarget(**json.loads(payload)["scope"])
+            if (target.site_id,target.source_id,target.generation_id,target.device_id,target.address_id,target.role,target.address)!=(
+                    site.site_id,item.source_id,item.generation_id,device_id,address_id,item.role,current.address):
+                raise PermissionError("configuration historical Raw target differs")
+            facts,texts=project_config_snapshots(target,item.observed_at_ns,payload)
+            if rows != tuple((task_id,item.session_id,site.site_id,item.source_id,item.generation_id,device_id,address_id,
+                item.role,item.observed_at_ns,row.kind,sha256(payload).hexdigest(),row.body_sha256,row.body_bytes,row.body_lines) for row in facts):
+                raise PermissionError("configuration historical Facts differ from Raw proof")
+            return {"observed_at_ns":str(item.observed_at_ns),"running":texts["running"],"saved":texts["saved"]}

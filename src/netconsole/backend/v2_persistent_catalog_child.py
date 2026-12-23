@@ -1128,6 +1128,20 @@ def serve_from_parent(
                     # identities cannot prove a writable selected-site runtime.
                     pass
 
+        if runtime_admission is not None:
+            from netconsole.backend.v2_product_runtime_config_snapshot import ProductRuntimeConfigSnapshotCoordinator
+            from netconsole.repositories.v2_config_snapshot_schema import require_config_snapshot_schema
+            try:
+                with runtime_admission.hold_site() as (native_site, _, __):
+                    require_config_snapshot_schema(native_site)
+                runtime_finite_owners["CONFIG_SNAPSHOT"] = ProductRuntimeConfigSnapshotCoordinator(
+                    runtime_admission, "CONFIG_SNAPSHOT", budget=ResourceBudget(),
+                    sample=lambda: ResourceSample(disk_usage(receipt.root).free),
+                )
+            except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
+                # Existing sites stay operable; only configuration collection awaits explicit stopped upgrade.
+                pass
+
         if private_credential is not None and (host_approval is None or host_approval.fit_ap_optical_owner is None):
             private_credential.discard()
         if prompt_credential is not None and (host_approval is None or host_approval.fit_ap_optical_owner is None):
@@ -1533,7 +1547,7 @@ def serve_from_parent(
                 **({"local_ssh_configuration": True} if local_ssh is not None else {}),
                 **({"runtime_terminal_enabled": True} if runtime_terminal is not None else {}),
                 **({"runtime_collection_operations": [
-                    name for operation, name in (("AC_MESH_LINK", "ac-mesh-link"), ("MR_MESH_LINK", "mr-mesh-link"), ("FIT_AP_OPTICAL", "fit-ap"), ("AC_FIT_AP_RESOURCES", "ac-fit-ap-resources"), ("SWITCH_LLDP", "switch-lldp"), ("SWITCH_PORT_INVENTORY", "switch-port-inventory"))
+                    name for operation, name in (("AC_MESH_LINK", "ac-mesh-link"), ("MR_MESH_LINK", "mr-mesh-link"), ("FIT_AP_OPTICAL", "fit-ap"), ("AC_FIT_AP_RESOURCES", "ac-fit-ap-resources"), ("SWITCH_LLDP", "switch-lldp"), ("SWITCH_PORT_INVENTORY", "switch-port-inventory"), ("CONFIG_SNAPSHOT", "config-snapshot"))
                     if operation in runtime_finite_owners
                 ]} if runtime_finite_owners else {}))
             Thread(target=stop, name="v2-catalog-owned-control", daemon=True).start()

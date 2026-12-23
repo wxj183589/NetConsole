@@ -112,7 +112,7 @@ export function validateRuntimeConfig(value: DesktopRuntimeConfig): DesktopRunti
     const runtimeOperations = value.v2RuntimeCollectionOperations
     if (value.v2OpticalBatch !== undefined && (value.v2OpticalBatch !== true || !value.v2LocalSshConfiguration || !runtimeOperations?.includes('fit-ap'))) throw new Error('无效的 V2 AP 批量能力')
     if (runtimeOperations !== undefined && (!Array.isArray(runtimeOperations) || new Set(runtimeOperations).size !== runtimeOperations.length
-      || runtimeOperations.some(operation => !['fit-ap','switch-lldp','switch-port-inventory','ac-fit-ap-resources','mr-mesh-link','ac-mesh-link'].includes(operation)))) {
+      || runtimeOperations.some(operation => !['fit-ap','switch-lldp','switch-port-inventory','ac-fit-ap-resources','mr-mesh-link','ac-mesh-link','config-snapshot'].includes(operation)))) {
       throw new Error('Electron 返回了无效的 V2 普通采集能力')
     }
     if (value.integerTest !== undefined || !persistent || typeof persistent.siteId !== 'string'
@@ -145,7 +145,7 @@ function validateNativeCollectionScopes(
     throw new Error('Electron 返回了无效的 V2 原生采集范围')
   }
   return value.map(item => {
-    if (!item || !['fit-ap', 'switch-lldp', 'switch-port-inventory', 'ac-fit-ap-resources', 'mr-mesh-link', 'ac-mesh-link'].includes(item.operation)
+    if (!item || !['fit-ap', 'switch-lldp', 'switch-port-inventory', 'ac-fit-ap-resources', 'mr-mesh-link', 'ac-mesh-link', 'config-snapshot'].includes(item.operation)
       || !/^[1-9][0-9]{0,18}$/.test(item.deviceId) || !/^[1-9][0-9]{0,18}$/.test(item.addressId)) {
       throw new Error('Electron 返回了无效的 V2 原生采集范围')
     }

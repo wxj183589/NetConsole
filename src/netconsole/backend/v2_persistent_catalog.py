@@ -324,7 +324,7 @@ def open_v2_persistent_catalog(
             raise PermissionError("native terminal requires the exact product runtime admission")
     runtime_finite = dict(runtime_finite_owners or {})
     if runtime_finite and (runtime_admission is None or any(
-        operation not in {"MR_MESH_LINK", "AC_MESH_LINK", "FIT_AP_OPTICAL", "AC_FIT_AP_RESOURCES", "SWITCH_LLDP", "SWITCH_PORT_INVENTORY"} or not isinstance(owner, ProductRuntimeFiniteCoordinator)
+        operation not in {"MR_MESH_LINK", "AC_MESH_LINK", "FIT_AP_OPTICAL", "AC_FIT_AP_RESOURCES", "SWITCH_LLDP", "SWITCH_PORT_INVENTORY", "CONFIG_SNAPSHOT"} or not isinstance(owner, ProductRuntimeFiniteCoordinator)
         or owner.operation != operation or not owner.matches(enrollment, launch_id)
         or owner.live_static_enrollment != live_static_enrollment
         for operation, owner in runtime_finite.items()
@@ -336,6 +336,7 @@ def open_v2_persistent_catalog(
     runtime_ac_resources = runtime_finite.get("AC_FIT_AP_RESOURCES")
     runtime_switch_lldp = runtime_finite.get("SWITCH_LLDP")
     runtime_switch_ports = runtime_finite.get("SWITCH_PORT_INVENTORY")
+    runtime_config_snapshot = runtime_finite.get("CONFIG_SNAPSHOT")
     if quick_ping_history is not None and (
         type(quick_ping_history) is not TrustedQuickPingHistoryReader
         or not quick_ping_history.matches(enrollment, launch_id)
@@ -851,6 +852,8 @@ def open_v2_persistent_catalog(
         install_persistent_switch_ports_route(app, site, launch_id, owner=switch_port_owner, scheduler=collection_scheduler, runtime_owner=runtime_switch_ports)
         install_persistent_mr_mesh_collect_route(app, site, launch_id, owner=mr_mesh_owner, scheduler=collection_scheduler, runtime_owner=runtime_mr)
         install_persistent_ac_mesh_collect_route(app, site, launch_id, owner=ac_mesh_owner, scheduler=collection_scheduler, runtime_owner=runtime_ac)
+        from netconsole.backend.v2_persistent_config_snapshot import install_persistent_config_snapshot_routes
+        install_persistent_config_snapshot_routes(app, site, launch_id, owner=runtime_config_snapshot, scheduler=collection_scheduler)
         install_persistent_trackside_ap_route(app, site, launch_id)
         install_persistent_syslog_history_route(
             app, enrollment, launch_id, lease_active=site.active, reader=syslog_history_reader,
@@ -1817,6 +1820,7 @@ def open_v2_persistent_catalog(
             )
             mr_mesh_closed = mr_mesh_closed and (runtime_mr is None or runtime_mr.shutdown_drained)
             ac_mesh_closed = ac_mesh_closed and (runtime_ac is None or runtime_ac.shutdown_drained)
+            config_closed = runtime_config_snapshot is None or runtime_config_snapshot.shutdown_drained
             drain_observations.update(
                 quick_ping="DRAINED" if ping_closed else "UNCONFIRMED",
                 syslog="DRAINED" if syslog_closed else ("FINALIZATION_FAILED" if syslog_released else "UNCONFIRMED"),
@@ -1827,6 +1831,7 @@ def open_v2_persistent_catalog(
                 ac_fit_ap_resources="DRAINED" if ac_resource_closed else "UNCONFIRMED",
                 mr_mesh_link="DRAINED" if mr_mesh_closed else "UNCONFIRMED",
                 ac_mesh_link="DRAINED" if ac_mesh_closed else "UNCONFIRMED",
+                config_snapshot="DRAINED" if config_closed else "UNCONFIRMED",
             )
             if not ping_closed:
                 shutdown_error = "Quick Ping owner exit remains unconfirmed"
@@ -1846,6 +1851,8 @@ def open_v2_persistent_catalog(
                 shutdown_error = "MR Mesh-Link owner drain remains unconfirmed"
             elif not ac_mesh_closed:
                 shutdown_error = "AC Mesh-Link owner drain remains unconfirmed"
+            elif not config_closed:
+                shutdown_error = "configuration owner drain remains unconfirmed"
             if collection_scheduler is not None and (collection_scheduler.active_count or collection_scheduler.pending_count):
                 shutdown_error = "finite collection scheduler drain remains unconfirmed"
                 return "pending"
@@ -1855,7 +1862,7 @@ def open_v2_persistent_catalog(
             if runtime_admission is not None and not runtime_admission.collector_guard_drained:
                 shutdown_error = "native runtime collector guard release remains unconfirmed"
                 return "pending"
-            if not ac_mesh_closed or not mr_mesh_closed or not ping_closed or not (syslog_closed or syslog_released) or not heartbeat_closed or not optical_closed or not switch_closed or not switch_port_closed or not ac_resource_closed:
+            if not config_closed or not ac_mesh_closed or not mr_mesh_closed or not ping_closed or not (syslog_closed or syslog_released) or not heartbeat_closed or not optical_closed or not switch_closed or not switch_port_closed or not ac_resource_closed:
                 return "pending"
             shutdown_result = "closed" if syslog_closed else "failed"
             return shutdown_result
@@ -1879,6 +1886,7 @@ def open_v2_persistent_catalog(
             "ac_fit_ap_resources": ac_resource_owner is not None or runtime_ac_resources is not None,
             "mr_mesh_link": mr_mesh_owner is not None or runtime_mr is not None,
             "ac_mesh_link": ac_mesh_owner is not None or runtime_ac is not None,
+            "config_snapshot": runtime_config_snapshot is not None,
         }
 
         def finite_owner_state(owner, operation: str, device_id: int) -> str:
@@ -1964,6 +1972,7 @@ def open_v2_persistent_catalog(
                     mr_mesh_owner.request.device_id if mr_mesh_owner is not None else None),
                 "ac_mesh_link": runtime_mesh_state(runtime_ac, ac_mesh_owner, "AC_MESH_LINK",
                     ac_mesh_owner.request.ac_id if ac_mesh_owner is not None else None),
+                "config_snapshot": runtime_mesh_state(runtime_config_snapshot, None, "CONFIG_SNAPSHOT", None),
             }
             stopping = quick_ping_stopping.is_set()
             result = shutdown_result
@@ -2120,6 +2129,12 @@ def open_v2_persistent_catalog(
                     "session_id": runtime_ac_resource_tasks["session_id"],
                     "tasks_binding": runtime_ac_resource_tasks["status"],
                     "tasks": runtime_ac_resource_tasks["tasks"],
+                })
+            config_tasks = runtime_config_snapshot.task_snapshot() if runtime_config_snapshot is not None else None
+            if config_tasks is not None:
+                runs.append({
+                    "owner": "config_snapshot", "identity_origin": "HOST_BOUND_SESSION", "run_id": None,
+                    "session_id": config_tasks["session_id"], "tasks_binding": config_tasks["status"], "tasks": config_tasks["tasks"],
                 })
             mr_tasks = runtime_mr.task_snapshot() if runtime_mr is not None else (mr_mesh_owner.task_snapshot() if mr_mesh_owner is not None else None)
             if mr_tasks is not None:
