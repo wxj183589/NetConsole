@@ -886,7 +886,7 @@ def test_ordinary_unused_organization_removal_keeps_exportable_highwater(admitte
             assert db.execute("SELECT seq FROM sqlite_sequence WHERE name='organizations'").fetchone()[0]>highest
 
 
-@pytest.mark.parametrize("raw_failure",[False,True])
+@pytest.mark.parametrize("raw_failure",[False,True,"tampered_raw","after_raw"])
 def test_peer_static_successor_survives_later_raw_failure_and_exact_retry(admitted,monkeypatch,raw_failure):
     from contextlib import closing
     from netconsole.application.rail_transit import v2_machine_transfer as transfer
@@ -910,7 +910,13 @@ def test_peer_static_successor_survives_later_raw_failure_and_exact_retry(admitt
         base_revision=0,revision=1,resources=[resource],facts=[fact],raw={"raw/701.bin":data})
     fault_point="_write_raw" if raw_failure else "_address_id"
     original=getattr(transfer,fault_point)
-    monkeypatch.setattr(transfer,fault_point,lambda *a,**kw: (_ for _ in ()).throw(OSError("simulated later Raw failure")))
+    def interrupt(*args,**kwargs):
+        if raw_failure in {"tampered_raw","after_raw"}:
+            locator,digest=original(*args,**kwargs)
+            if raw_failure=="tampered_raw":
+                (admitted.site.directory/"raw"/locator).write_bytes(b"corrupt partial Raw")
+        raise OSError("simulated later Raw failure")
+    monkeypatch.setattr(transfer,fault_point,interrupt)
     with pytest.raises(OSError,match="later Raw failure"):
         with owner.metadata_writer().open(runtime=owner) as session:
             transfer.import_machine_return(session.site,package,source_id=peer,generation_id=generation,
@@ -926,9 +932,7 @@ def test_peer_static_successor_survives_later_raw_failure_and_exact_retry(admitt
         with closing(site._open("static")) as db:
             assert db.execute("SELECT device_id,name FROM devices WHERE device_id=?",(mapped,)).fetchone()==(mapped,"new switch")
     monkeypatch.setattr(transfer,fault_point,original)
-    if raw_failure:
-        # Known unfinished task admission remains safely stopped until
-        # exact task recovery can independently reconcile it.
+    if raw_failure=="tampered_raw":
         before=pending.read_bytes()
         with pytest.raises(ValueError,match="exact unfinished task blocked"):
             with reopened.metadata_writer().open(runtime=reopened) as session:
@@ -937,11 +941,14 @@ def test_peer_static_successor_survives_later_raw_failure_and_exact_retry(admitt
         assert pending.read_bytes()==before
         assert reopened.static_receipt==owner.static_receipt
         return
+    original_task=checkpoint["inflight"][1] if raw_failure else None
     monkeypatch.setattr(transfer,"_resource_bindings",lambda *a:pytest.fail("Static identity replayed"))
     with reopened.metadata_writer().open(runtime=reopened) as session:
         report=transfer.import_machine_return(session.site,package,source_id=peer,generation_id=generation,
             static_stage=lambda fn:session.mutate(fn,managed_transfer=True))
     assert dict(report.device_bindings)=={99:mapped}
+    if original_task is not None:
+        assert dict(report.task_bindings)=={701:original_task}
     assert not pending.exists()
     with reopened.metadata_writer().open(runtime=reopened) as session:
         repeat=transfer.import_machine_return(session.site,package,source_id=peer,generation_id=generation,

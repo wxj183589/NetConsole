@@ -912,7 +912,7 @@ def test_private_runtime_quick_ping_transfer_selected_peer(monkeypatch,tmp_path,
         assert action(sender,"import-quick-ping-transfer","quick.zip")=="failed"
     host_tmp=tmp_path/"host-product";host_tmp.mkdir()
     host_fixture=enrolled_fixture.__wrapped__(monkeypatch,host_tmp)
-    host,_leaf,_control,_pin,_=runtime_site_fixture(monkeypatch,host_tmp,host_fixture)
+    host,_leaf,_control,_pin,_=runtime_site_fixture(monkeypatch,host_tmp,host_fixture,writable_receipt=True)
     target_site=foundation.PersistentIntegerSite(host.enrollment.root,host.enrollment.site_id)
     peer=target_site.register_source("sender")
     generation=target_site.enroll_source_generation(peer)
@@ -1056,14 +1056,15 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
     assert action(sender,"import-syslog-transfer","syslog.zip")=="failed"
     receiver_tmp=tmp_path/"receiver";receiver_tmp.mkdir()
     receiver_fixture=enrolled_fixture.__wrapped__(monkeypatch,receiver_tmp)
-    receiver,_leaf,_control,_pin,host_protected=runtime_site_fixture(monkeypatch,receiver_tmp,receiver_fixture)
+    receiver,_leaf,_control,_pin,host_protected=runtime_site_fixture(monkeypatch,receiver_tmp,receiver_fixture,writable_receipt=True)
     for module in (controls,replay,evidence): monkeypatch.setattr(module,"_protected_profile",host_protected)
     recipient=foundation.PersistentIntegerSite(receiver.enrollment.root,receiver.enrollment.site_id)
     registered=recipient.register_source("sender")
     gen=recipient.enroll_source_generation(registered)
     recipient.bind_source_device(SourceDeviceKey(registered,gen,11),11)
     recipient.bind_source_device(SourceDeviceKey(registered,gen,33),33)
-    recipient.save_device("host-known-unmapped",kind="switch",primary_address="127.0.0.2")
+    with receiver.metadata_writer().open(runtime=receiver) as session:
+        session.mutate(lambda site:site.save_device("host-known-unmapped",kind="switch",primary_address="127.0.0.2"))
     receiver.register_local_source(11,21)
     assert receiver.resolve_target(11,21).source_id!=registered
     assert action(receiver,"import-heartbeat-transfer","syslog.zip")=="failed"
@@ -1302,12 +1303,13 @@ def test_mr_mesh_return_verifies_original_command_and_host_positive_observations
     from netconsole.backend import v2_persistent_catalog as catalog
     receiver_tmp=tmp_path/"mr-runtime-receiver";receiver_tmp.mkdir()
     receiver_fixture=enrolled_fixture.__wrapped__(monkeypatch,receiver_tmp)
-    runtime,_leaf,_control,_pin,_protected=runtime_site_fixture(monkeypatch,receiver_tmp,receiver_fixture)
+    runtime,_leaf,_control,_pin,_protected=runtime_site_fixture(monkeypatch,receiver_tmp,receiver_fixture,writable_receipt=True)
     recipient=foundation.PersistentIntegerSite(runtime.enrollment.root,runtime.enrollment.site_id)
     assert recipient.register_source("sender")==source
     assert recipient.enroll_source_generation(source)==generation
-    with runtime.hold_site(static_write=True,exclusive=True):
-        imported=transfer.import_machine_return(recipient,package,source_id=source,generation_id=generation,allowed_operations=operation)
+    with runtime.metadata_writer().open(runtime=runtime) as session:
+        imported=transfer.import_machine_return(session.site,package,source_id=source,generation_id=generation,allowed_operations=operation,
+            static_stage=lambda fn: session.mutate(fn,managed_transfer=True))
     view=_ReadOnlySite(recipient.directory,recipient.site_id,Event())
     bound,_,_=read_collection_raw_evidence(view,imported.task_bindings[0][1])
     token="a"*32

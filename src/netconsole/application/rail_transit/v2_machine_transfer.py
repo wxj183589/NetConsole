@@ -1976,6 +1976,54 @@ def _check_completed_return(site, host, package_id, fact, payload, record, *, so
             raise ValueError("machine transfer completed immutable Facts differ; no replay")
 
 
+def _resume_unfinished_switch_return(site,host,publication,package_id,fact,payload,record,*,source_id,generation_id):
+    """Only a checkpoint-proven switch task may resume before terminal publish.
+
+    An unknown admission, inconsistent scope, partial/changed Raw bytes or
+    non-idempotent existing Facts remains blocked; never allocate another ID.
+    """
+    from netconsole.repositories.v2_persistent_collection_tasks import CollectionAdmission, read_collection_history_task, _read_bounded
+    if fact["operation"]!="SWITCH_PORT_INVENTORY" or record[0]!=fact["remote_task_id"]:
+        raise ValueError("exact unfinished task recovery not available for this operation")
+    remote,task,session=record
+    target=site.resolve_source_device(SourceDeviceKey(source_id,generation_id,fact["device_local_id"]))
+    if target is None:
+        raise ValueError("unfinished switch return source mapping differs")
+    address_id=_address_id(site,target,fact["role"],fact["address"])
+    with closing(host._open("static")) as static:
+        if static.execute("SELECT max(generation_id) FROM source_generations WHERE source_id=?",(source_id,)).fetchone()!=(generation_id,):
+            raise ValueError("unfinished switch return source generation differs")
+    with closing(host._open("tasks")) as db:
+        _verify_collection_schema(db,"tasks")
+        row=db.execute(
+            "SELECT t.state,s.source_id,s.generation_id,c.session_id,c.operation,c.source_id,c.generation_id,c.device_id,c.address_id,c.role,"
+            "c.admitted_at_ns,c.completed_at_ns,c.outcome,c.fact_count,c.raw_receipt_sha256,c.raw_file_id,c.receipt_file_id,c.raw_locator "
+            "FROM tasks t JOIN sessions s USING(task_id) JOIN collection_admissions c ON c.task_id=t.task_id AND c.session_id=s.session_id "
+            "WHERE t.task_id=? AND s.session_id=?",(task,session)).fetchall()
+    if (len(row)!=1 or row[0][0] not in {"ADMITTED","RUNNING"}
+            or row[0][1:]!=(source_id,generation_id,session,fact["operation"],source_id,generation_id,target,address_id,
+                            fact["role"],fact["observed_at_ns"],None,None,None,None,None,None,None)
+            or read_collection_history_task(host,task) is not None):
+        raise ValueError("unfinished switch return exact admission or History differs")
+    locator,receipt=_returned_raw_evidence(package_id,fact,payload)
+    path=site.directory/"raw"/locator
+    for candidate,expected,limit in ((path,payload,MAX_RAW_BYTES),(path.with_suffix(".receipt"),receipt,4096)):
+        if candidate.resolve()!=candidate.absolute() or candidate.is_symlink():
+            raise ValueError("unfinished switch return Raw path redirected")
+        if candidate.exists() and (not candidate.is_file() or _read_bounded(candidate,limit)!=expected):
+            raise ValueError("unfinished switch return existing Raw evidence differs")
+    admission=CollectionAdmission(site.site_id,task,session,fact["operation"],source_id,generation_id,target,address_id,fact["role"])
+    if row[0][0]=="ADMITTED":
+        transition_collection_task(host,admission,expected="ADMITTED",state="RUNNING")
+    locator,receipt_sha=_write_raw(site,package_id,fact,payload)
+    count=publish_switch_port_snapshot(publication,task_id=task,session_id=session,device_id=target,address_id=address_id,
+        source_id=source_id,generation_id=generation_id,observed_at_ns=fact["observed_at_ns"],evidence=fact["raw_sha256"],ports=fact["items"])
+    finish_collection_task(host,admission,outcome="OBSERVED",fact_count=count,raw_receipt_sha256=receipt_sha,
+        raw_file_id=sha256(locator.encode()).hexdigest()[:32],receipt_file_id=sha256(receipt_sha.encode()).hexdigest()[:32],
+        raw_locator=locator,observed_at_ns=fact["observed_at_ns"])
+    _check_completed_return(site,host,package_id,fact,payload,record,source_id=source_id,generation_id=generation_id)
+
+
 def import_machine_return(
     site, package_path: Path, *, source_id: int, generation_id: int, allowed_operations: frozenset[str] = _BASE_RETURN_OPERATIONS,
     expected_package_id=None, static_stage=None,
@@ -2069,8 +2117,12 @@ def import_machine_return(
             try:
                 _check_completed_return(site, host, package_id, fact, raw[fact["raw_member"]], inflight,
                                         source_id=source_id, generation_id=generation_id)
-            except (ValueError, LookupError, OSError) as exc:
-                raise ValueError("machine transfer previous import is unconfirmed; exact unfinished task blocked") from exc
+            except (ValueError, LookupError, OSError):
+                try:
+                    _resume_unfinished_switch_return(site,host,publication,package_id,fact,raw[fact["raw_member"]],inflight,
+                        source_id=source_id,generation_id=generation_id)
+                except (ValueError,LookupError,OSError) as exc:
+                    raise ValueError("machine transfer previous import is unconfirmed; exact unfinished task blocked") from exc
             checkpoint.update(tasks=completed + [inflight], inflight=None)
             completed = checkpoint.record["tasks"]
         task_bindings = [(row[0], row[1]) for row in completed]

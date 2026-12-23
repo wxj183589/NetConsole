@@ -25,7 +25,7 @@ from test_v2_product_heartbeat_approval import _Child
 from test_v2_persistent_heartbeat import _STAMP, seed_runtime_heartbeat_catalog, assert_runtime_heartbeat_counts
 
 
-def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False):
+def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False, writable_receipt=False):
     reservation, leaf, guard, _, exclusive = enrolled
     enrollment = reservation.enrollment
     if additive:
@@ -100,7 +100,7 @@ def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False):
         assert path == enrollment.root
         yield SimpleNamespace(api=Driver(), acl=SimpleNamespace(check=lambda *_a, **_k: None),
                               volume_id=enrollment.approved_root_volume_id,
-                              file_id=enrollment.approved_root_file_id)
+                              file_id=enrollment.approved_root_file_id, canonical_root=enrollment.root)
 
     for module in (runtime, collector, heartbeat):
         monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
@@ -131,7 +131,50 @@ def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False):
         3, enrollment.approved_snapshot_sha256, enrollment.approved_ready_marker_sha256,
         enrollment.primary_site_id, enrollment.approved_primary_marker_sha256,
     )
-    monkeypatch.setattr(runtime, "read_approved_catalog_receipt", lambda *_a, **_k: receipt)
+    if writable_receipt:
+        assert not additive, "primary writable fixture; additive uses its independent test fixture"
+        from netconsole.backend import v2_persistent_catalog_writer as writer, v2_product_primary_anchor as primary_anchor
+        from netconsole.repositories import v2_integer_foundation as foundation, v2_persistent_catalog as repository
+        from netconsole.storage import v2_persistent_bootstrap as storage_bootstrap
+        from netconsole.application.rail_transit import v2_integer_persistent_bootstrap as bootstrap
+        persistent=foundation.PersistentIntegerSite(enrollment.root,enrollment.site_id)
+        line=persistent.register_organization("synthetic line","line")
+        persistent.register_site_profile("synthetic receiver",line)
+        persistent.set_syslog_settings()
+        digest=hashlib.sha256(writer._static_snapshot(persistent)).hexdigest()
+        marker=enrollment.root/collector._ROOT_MARKER
+        marker.write_bytes(bootstrap._marker_bytes(bootstrap.IntegerPersistentBootstrapPin(
+            enrollment.approved_root_volume_id,enrollment.approved_root_file_id,enrollment.site_id,digest),state="READY"))
+        receipt_path=control/"catalog-enrollment.json"
+        receipt_path.write_bytes(json.dumps({"kind":"netconsole-v2-catalog-enrollment","schema":1,"site_id":enrollment.site_id,
+            "state":"READY","root":str(enrollment.root),"site_schema":foundation._SCHEMA_VERSION,
+            "root_volume_id":enrollment.approved_root_volume_id,"root_file_id":enrollment.approved_root_file_id,
+            "static_snapshot_sha256":digest,"ready_marker_sha256":hashlib.sha256(marker.read_bytes()).hexdigest()},
+            sort_keys=True,separators=(",",":")).encode())
+        class Acl:
+            def check(self,*_args,**_kwargs): pass
+        for module in (writer,controls,repository):
+            monkeypatch.setattr(module,"_Win32",Driver)
+            monkeypatch.setattr(module,"_PrivateCaptureAcl",Acl)
+        for module in (writer,storage_bootstrap):
+            monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
+        for module in (writer,controls,primary_anchor):
+            monkeypatch.setattr(module,"_protected_profile",protected)
+        actual_parse=controls._parse
+        def parse(raw,location,expected_site_id,expected_site_schema,**kw):
+            value=json.loads(raw)
+            assert value["root"]==str(enrollment.root)
+            value["root"]=str(enrollment.root.anchor)+"synthetic-data-root"
+            fake=json.dumps(value,sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()
+            return replace(actual_parse(fake,location,expected_site_id,expected_site_schema,**kw),root=enrollment.root)
+        monkeypatch.setattr(controls,"_parse",parse)
+        monkeypatch.setattr(writer,"_parse",parse)
+        monkeypatch.setattr(writer,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+        monkeypatch.setattr(primary_anchor,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+        monkeypatch.setattr(runtime,"read_approved_catalog_receipt",controls.read_approved_catalog_receipt)
+        receipt=controls.read_approved_catalog_receipt(selection.location,expected_site_id=enrollment.site_id,expected_site_schema=foundation._SCHEMA_VERSION)
+    else:
+        monkeypatch.setattr(runtime, "read_approved_catalog_receipt", lambda *_a, **_k: receipt)
     launch = "a"*32
     owned = runtime.ProductRuntimeAdmission(selection, receipt, launch)
 
@@ -399,7 +442,7 @@ def test_private_runtime_heartbeat_transfer_selected_peer_roundtrip(monkeypatch,
     host_tmp.mkdir()
     from test_v2_persistent_collector_lease import enrolled as enrolled_fixture
     host_enrolled=enrolled_fixture.__wrapped__(monkeypatch,host_tmp)
-    host,host_leaf,host_control,host_pin,_=runtime_site_fixture(monkeypatch,host_tmp,host_enrolled)
+    host,host_leaf,host_control,host_pin,_=runtime_site_fixture(monkeypatch,host_tmp,host_enrolled,writable_receipt=True)
     monkeypatch.setattr(storage,"pin_persistent_windows_root",host_pin)
     host_site=PersistentIntegerSite(host.enrollment.root,host.enrollment.site_id)
     peer=host_site.register_source("sender")
