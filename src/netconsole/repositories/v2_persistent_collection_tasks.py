@@ -327,6 +327,15 @@ def finish_collection_task(
             if db.execute("UPDATE tasks SET state='COMPLETED' WHERE task_id=? AND state='RAW_ONLY'", (admission.task_id,)).rowcount != 1:
                 raise ValueError("collection task RAW_ONLY promotion changed")
             return
+        if current in {("ADMITTED",), ("DISPATCH_CLAIMED",)} and state in {
+            "FAILED", "CANCELLED", "DRAIN_UNCONFIRMED",
+        }:
+            if db.execute(
+                "UPDATE tasks SET state=? WHERE task_id=? AND state=?",
+                (state, admission.task_id, current[0]),
+            ).rowcount != 1:
+                raise ValueError("collection task early terminal transition changed")
+            return
         if current != ("RUNNING",) or db.execute(
             "UPDATE tasks SET state=? WHERE task_id=? AND state='RUNNING'", (state, admission.task_id),
         ).rowcount != 1:
