@@ -13,6 +13,7 @@ from threading import BoundedSemaphore, Event
 from time import monotonic, time_ns
 
 from netconsole.core.v2_collection_resources import Pressure, ResourceAction
+from netconsole.core.v2_collection_scheduler import CollectionScheduler
 from netconsole.core.v2_identity_contract import (
     MAX_SAFE_INTEGER,
     CaptureFormat,
@@ -211,6 +212,19 @@ class CollectionEngine:
             raise ValueError("explicit collection Limits required")
         self.limits = limits
         self._slots = BoundedSemaphore(limits.concurrent)
+
+    def create_scheduler(
+        self, *, max_queue: int = 128, aging_seconds: float = 1.0,
+        resource_probe: Callable[[], Pressure] | None = None,
+    ) -> CollectionScheduler:
+        """Create the only shared admission path for asynchronous V2 jobs."""
+        return CollectionScheduler(
+            max_active=self.limits.concurrent,
+            max_queue=max_queue,
+            raw_budget_bytes=self.limits.concurrent * self.limits.max_response_bytes,
+            aging_seconds=aging_seconds,
+            resource_probe=resource_probe,
+        )
 
     def execute(
         self,
