@@ -13,6 +13,7 @@ export function runMachineTransferImport(options: {
   confirm?: (filename: string) => Promise<boolean>
   heartbeat?: boolean
   quickPing?: boolean
+  syslog?: boolean
 }): Promise<MachineTransferImportResult | 'unavailable' | 'cancelled' | 'outside'>
 
 export function runMachineReturnExport(options: {
@@ -24,4 +25,5 @@ export function runMachineReturnExport(options: {
   optical?: boolean
   heartbeat?: boolean
   quickPing?: boolean
+  syslog?: boolean
 }): Promise<MachineTransferExportResult | 'cancelled' | 'unavailable' | 'outside'>

@@ -929,3 +929,177 @@ def test_private_runtime_quick_ping_transfer_selected_peer(monkeypatch,tmp_path,
             result,origin=facts_owner.read_enrolled_quick_ping_completion(site,root,held,task_id=i,session_id=i,
                 capture_launch_id=sender.launch_id,include_origin=True)
             assert origin=="MACHINE_RETURN" and result[2]==address and len(result[1])==3
+
+
+def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(monkeypatch,tmp_path,enrolled):
+    from threading import Event
+    import socket
+    from fastapi.testclient import TestClient
+    from netconsole.application.rail_transit import (
+        v2_machine_transfer as transfer,v2_persistent_syslog_raw_run as raw,
+        v2_persistent_syslog_history as history,v2_persistent_syslog_segment as segment,
+        v2_persistent_raw_pair as pair,
+    )
+    from netconsole.backend import v2_persistent_catalog as catalog,v2_product_syslog_evidence as evidence,v2_product_runtime_syslog_history as replay
+    from netconsole.storage import v2_catalog_operator_receipt as controls
+    from netconsole.application.rail_transit.v2_integer_syslog_desktop import SyslogListenerConfig
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+    from netconsole.repositories.v2_persistent_syslog_facts import read_stopped_copy_syslog_facts,read_stopped_copy_unassociated_syslog_facts
+    from test_v2_product_runtime_heartbeat import runtime_site_fixture
+    from test_v2_product_runtime_syslog import _port,_wait
+    sender,leaf,control,pin,protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","desktop")
+    for module in (raw,history,segment):
+        monkeypatch.setattr(module,"pin_persistent_windows_root",pin)
+    for module in (raw,evidence):
+        monkeypatch.setattr(module,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    monkeypatch.setattr(segment,"_publish_approved_empty_pair",lambda *a,**kw:pair._publish_approved_empty_pair(*a,**kw,write_and_flush=lambda path,data:path.write_bytes(data)))
+    for module in (evidence,replay,controls):
+        monkeypatch.setattr(module,"_protected_profile",protected)
+    sender.register_local_source(11,22)
+    target=sender.resolve_target(11,22); enrollment=sender.enrollment; token="a"*32
+    params={"site_id":str(enrollment.site_id),"launch_id":sender.launch_id}
+    headers={"x-netconsole-session":token};url="/api/v2/integer/syslog"
+    config=SyslogListenerConfig("127.0.0.1",_port(),True,True)
+    with catalog.open_v2_persistent_catalog(enrollment,session_token=token,launch_id=sender.launch_id,
+             runtime_admission=sender,live_static_enrollment=sender.live_static_enrollment) as app,TestClient(app) as client:
+        original=client.get(url+"/config",params=params,headers=headers).json()["saved_listener"]
+        assert client.put(url+"/config",params=params,headers=headers,json={**config.as_settings(),"expected_revision":original["revision"]}).status_code==200
+        assert client.post(url+"/reopen",params=params,headers=headers).status_code==200
+        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
+            udp.bind(("127.0.0.2",0))
+            udp.sendto(b"<34>Dec 22 12:00:00 host unknown",("127.0.0.1",config.port))
+        with socket.create_connection(("127.0.0.1",config.port),timeout=2) as tcp:
+            data=b"<34>Dec 22 12:00:00 host mapped"
+            tcp.sendall(str(len(data)).encode()+b" "+data)
+        _wait(lambda: len(next(row for row in client.get("/api/v2/integer/unattended/tasks",params=params,headers=headers).json()["other_runs"] if row["owner"]=="syslog")["tasks"])==2)
+        assert client.post(url+"/stop",params=params,headers=headers).status_code==200
+    with sender.hold_site(exclusive=True) as (site,root,held):
+        facts,raws,ids=transfer.capture_machine_return_syslog(sender,site,root,source_id=target.source_id,
+                   generation_id=target.generation_id,exported_task_ids=[])
+        assert transfer.capture_machine_return_syslog(sender,site,root,source_id=target.source_id,
+                   generation_id=target.generation_id,exported_task_ids=ids)==([],{},set())
+    assert len(facts)==len(raws)==2
+    assert {row["mapping_state"] for fact in facts for row in fact["items"]}=={"MAPPED","UNMAPPED"}
+    root=tmp_path/"host";root.mkdir()
+    host=foundation.PersistentIntegerSite(root,enrollment.site_id);host.directory.mkdir()
+    foundation._build_integer_site(host.directory,host.site_id,include_formal_syslog=True)
+    peer=host.register_source("sender")
+    generation=host.enroll_source_generation(peer)
+    assert (peer,generation)==(target.source_id,target.generation_id)
+    host.save_device("host-known-but-source-unknown",kind="switch",primary_address="127.0.0.2")
+    res=_resource(11,"sender","switch","192.0.2.1");res["backup_address"]="127.0.0.1"
+    package=tmp_path/"syslog-return.zip"
+    report=transfer.export_machine_return(package,site_id=host.site_id,source_id=peer,generation_id=generation,
+                         base_revision=0,revision=1,resources=[res],facts=facts,raw=raws)
+    scope=frozenset({"SYSLOG"})
+    with pytest.raises(PermissionError):
+        transfer.import_machine_return(host,package,source_id=peer,generation_id=generation)
+    finished=transfer.finish_collection_task
+    def interrupt_after_complete(*args,**kwargs):
+        finished(*args,**kwargs)
+        raise OSError("terminal interrupted")
+    monkeypatch.setattr(transfer,"finish_collection_task",interrupt_after_complete)
+    with pytest.raises(OSError,match="terminal interrupted"):
+        transfer.import_machine_return(host,package,source_id=peer,generation_id=generation,allowed_operations=scope)
+    monkeypatch.setattr(transfer,"finish_collection_task",finished)
+    result=transfer.import_machine_return(host,package,source_id=peer,generation_id=generation,allowed_operations=scope)
+    assert result.imported and result.package_id==report.package_id
+    mapped=dict(result.device_bindings)[11];assert mapped!=11
+    view=_ReadOnlySite(host.directory,host.site_id,Event())
+    for fact in facts:
+        task=dict(result.task_bindings)[fact["remote_task_id"]]
+        bound,raw_bytes,receipt=read_collection_raw_evidence(view,task)
+        assert raw_bytes==raws[fact["raw_member"]] and bound.operation=="SYSLOG" and bound.device_id is None
+        saved=json.loads(receipt)["host_mapping"]
+        from contextlib import ExitStack
+        from types import SimpleNamespace
+        source_pin=sender.pins.reservation.enrollment
+        with pin(source_pin.root) as source_root,ExitStack() as imported_pins:
+            receiver_pin=SimpleNamespace(api=source_root.api,acl=source_root.acl,volume_id=source_root.volume_id,file_id="e"*32)
+            verified,full,container,wrapper=transfer.read_imported_syslog_segment(view,receiver_pin,imported_pins,
+                run_id=bound.session_id,session_id=bound.session_id,stream_id=bound.session_id,segment_id=1)
+            assert verified==bound and container==raw_bytes and wrapper==receipt and full[0][-3:]==tuple(saved[0])
+        original=fact["items"][0]
+        if original["mapping_state"]=="UNMAPPED":
+            assert saved==[[None,None,"UNMAPPED"]]
+            rows,_=read_stopped_copy_unassociated_syslog_facts(view,source_ip="127.0.0.2",mapping_state="UNMAPPED",
+                received_from_ns=original["received_ns"],received_before_ns=original["received_ns"]+1,limit=10)
+            assert len(rows)==1 and rows[0][-3:]==(None,None,"UNMAPPED")
+        else:
+            assert saved[0][0]==mapped
+            rows,_=read_stopped_copy_syslog_facts(view,device_id=mapped,address_id=saved[0][1],
+                    received_from_ns=original["received_ns"],received_before_ns=original["received_ns"]+1,limit=10)
+            assert len(rows)==1 and rows[0][-1]=="MAPPED"
+    duplicate=transfer.import_machine_return(host,package,source_id=peer,generation_id=generation,allowed_operations=scope)
+    assert not duplicate.imported and duplicate.task_bindings==result.task_bindings
+    # The private product transport must choose the source from protected
+    # runtime identity or the verified peer package, never renderer IDs.
+    from io import StringIO
+    from types import SimpleNamespace
+    from netconsole.backend import v2_persistent_catalog_child as child,v2_product_runtime_admission as runtime
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+    from test_v2_persistent_collector_lease import enrolled as enrolled_fixture
+    exchange=tmp_path/"approved-exchange";exchange.mkdir()
+    with pin(enrollment.root) as source_root:
+        destination=SimpleNamespace(canonical_root=exchange,api=source_root.api,acl=source_root.acl,
+                                    volume_id=source_root.volume_id,file_id="f"*32)
+    def action(owner,kind,name):
+        command={"command":kind,"request_id":"4"*32,"site_id":owner.enrollment.site_id,"launch_id":owner.launch_id,"filename":name}
+        out=StringIO()
+        assert child._runtime_collection_transfer_command(command,runtime=owner,destination=destination,site_id=owner.enrollment.site_id,
+                  launch_id=owner.launch_id,running=lambda:True,output=out)
+        return json.loads(out.getvalue())["status"]
+    assert action(sender,"export-syslog-transfer","syslog.zip")=="saved"
+    assert action(sender,"export-syslog-transfer","again.zip")=="unchanged"
+    assert action(sender,"import-syslog-transfer","syslog.zip")=="failed"
+    receiver_tmp=tmp_path/"receiver";receiver_tmp.mkdir()
+    receiver_fixture=enrolled_fixture.__wrapped__(monkeypatch,receiver_tmp)
+    receiver,_leaf,_control,_pin,host_protected=runtime_site_fixture(monkeypatch,receiver_tmp,receiver_fixture)
+    for module in (controls,replay,evidence): monkeypatch.setattr(module,"_protected_profile",host_protected)
+    recipient=foundation.PersistentIntegerSite(receiver.enrollment.root,receiver.enrollment.site_id)
+    registered=recipient.register_source("sender")
+    gen=recipient.enroll_source_generation(registered)
+    recipient.bind_source_device(SourceDeviceKey(registered,gen,11),11)
+    recipient.bind_source_device(SourceDeviceKey(registered,gen,33),33)
+    recipient.save_device("host-known-unmapped",kind="switch",primary_address="127.0.0.2")
+    receiver.register_local_source(11,21)
+    assert receiver.resolve_target(11,21).source_id!=registered
+    assert action(receiver,"import-heartbeat-transfer","syslog.zip")=="failed"
+    assert action(receiver,"import-syslog-transfer","syslog.zip")=="imported"
+    assert action(receiver,"import-syslog-transfer","syslog.zip")=="imported"
+    reopened=runtime.ProductRuntimeAdmission(receiver._selection,receiver._receipt,"b"*32)
+    low=min(row["received_ns"] for fact in facts for row in fact["items"])
+    high=max(row["received_ns"] for fact in facts for row in fact["items"])+1
+    rows,more,origins=replay.read_enrolled_syslog_page(reopened,device_id=11,address_id=22,
+                          received_from_ns=low,received_before_ns=high,include_origins=True)
+    assert len(rows)==1 and not more and origins==("MACHINE_RETURN",) and rows[0][15]=="mapped"
+    # Mature HTTP replay exposes distinct provenance for mapped and unknown
+    # results after reopen, without inventing a host mapping for 127.0.0.2.
+    with catalog.open_v2_persistent_catalog(reopened.enrollment,session_token=token,launch_id=reopened.launch_id,
+            runtime_admission=reopened,live_static_enrollment=reopened.live_static_enrollment) as app,TestClient(app) as client:
+        window={"site_id":str(reopened.enrollment.site_id),"requested_launch_id":reopened.launch_id,
+                "received_from_ns":str(low),"received_before_ns":str(high)}
+        mapped_response=client.get("/api/v2/integer/history-index/syslog-facts",params=window|{"device_id":"11","address_id":"22"},headers=headers)
+        assert mapped_response.status_code==200,mapped_response.text
+        assert mapped_response.json()["items"][0]["origin"]=="MACHINE_RETURN"
+        path="/api/v2/integer/history-index/syslog-unassociated-facts"
+        query=window|{"source_ip":"127.0.0.2","mapping_state":"UNMAPPED"}
+        assert client.get(path,params=query).status_code==401
+        unknown=client.get(path,params=query,headers=headers)
+        assert unknown.status_code==200,unknown.text
+        assert len(unknown.json()["items"])==1
+        unknown_row=unknown.json()["items"][0]
+        assert unknown_row["origin"]=="MACHINE_RETURN" and unknown_row["device_id"] is None and unknown_row["address_id"] is None
+    from datetime import UTC,datetime,timedelta
+    from netconsole.backend import v2_unattended_history_export as export
+    epoch=datetime(1970,1,1,tzinfo=UTC)
+    with export.build_enrolled_unattended_history_export(reopened,operation="SYSLOG",
+             from_at=(epoch+timedelta(milliseconds=low//1_000_000)).isoformat(timespec="milliseconds"),
+             before_at=(epoch+timedelta(milliseconds=high//1_000_000+1)).isoformat(timespec="milliseconds"),
+             device_id=None,address_id=None) as exported:
+        document=json.load(exported)
+    assert document["summary"]=={"items":2,"facts":2,"complete_committed_range":True}
+    assert {item["facts"][0]["mapping_state"] for item in document["items"]}=={"MAPPED","UNMAPPED"}
+    assert all(item["origin"]=="MACHINE_RETURN" and item["raw"]["encoding"]=="MACHINE_RETURN_CONTAINER" for item in document["items"])

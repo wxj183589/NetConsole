@@ -6,7 +6,7 @@ import GroundNativeHistoryPlayback from './GroundNativeHistoryPlayback.vue'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 
 const binding = { siteId: '19', launchId: 'a'.repeat(32) }
-const mocks = vi.hoisted(() => ({ ready: vi.fn(), devices: vi.fn(), detail: vi.fn(), index: vi.fn(), scope: vi.fn(), facts: vi.fn(), heartbeat: vi.fn(), enrolledHeartbeat: vi.fn(), nativeHeartbeatFacts: vi.fn(), syslog: vi.fn(), enrolledSyslog: vi.fn(), unassociated: vi.fn(), liveSyslog: vi.fn(), runtime: vi.fn(), status: vi.fn(), clipboard: vi.fn(), download: vi.fn() }))
+const mocks = vi.hoisted(() => ({ ready: vi.fn(), devices: vi.fn(), detail: vi.fn(), index: vi.fn(), scope: vi.fn(), facts: vi.fn(), heartbeat: vi.fn(), enrolledHeartbeat: vi.fn(), nativeHeartbeatFacts: vi.fn(), syslog: vi.fn(), enrolledSyslog: vi.fn(), unassociated: vi.fn(), enrolledUnassociated:vi.fn(), liveSyslog: vi.fn(), runtime: vi.fn(), status: vi.fn(), clipboard: vi.fn(), download: vi.fn() }))
 vi.mock('../../api/v2IntegerCatalog', async original => ({ ...await original<typeof import('../../api/v2IntegerCatalog')>(),
   getIntegerRuntimeReady: mocks.ready, listIntegerCatalogDevices: mocks.devices, getIntegerCatalogDevice: mocks.detail, getIntegerQuickPingHistory: mocks.facts,
 }))
@@ -17,7 +17,7 @@ vi.mock('./QuickPingChart.vue', async () => {
   return { default: defineComponent({ name: 'QuickPingChart', props: { rows: Array, discreteSamples: Boolean, active: Boolean, intervalMs: Number, start: String, end: String },
     setup() { return () => h('div', { 'data-testid': 'actual-probe-chart' }) } }) }
 })
-vi.mock('../../api/v2CopySyslogHistory', () => ({ getCopySyslogHistory: mocks.syslog, getEnrolledSyslogHistory: mocks.enrolledSyslog, getCopyUnassociatedSyslogHistory: mocks.unassociated }))
+vi.mock('../../api/v2CopySyslogHistory', () => ({ getCopySyslogHistory: mocks.syslog, getEnrolledSyslogHistory: mocks.enrolledSyslog, getCopyUnassociatedSyslogHistory: mocks.unassociated, getEnrolledUnassociatedSyslogHistory: mocks.enrolledUnassociated }))
 vi.mock('../../api/v2LiveSyslogReplay', () => ({ getLiveSyslogReplay: mocks.liveSyslog }))
 vi.mock('../../platform/runtime', () => ({ downloadBackendResource: mocks.download, getRuntimeConfig: mocks.runtime, onPlatformRuntimeStatusChanged: mocks.status, getPlatformAdapter: () => ({writeClipboardText: mocks.clipboard}) }))
 vi.mock('../table/NcDataTable.vue', async () => {
@@ -595,6 +595,21 @@ it('refuses an oversized unassociated page and hides stale clipboard completion 
   resolveCopy({success:true}); await flushPromises()
   expect(wrapper.find('[aria-label="整站副本未关联 Syslog"]').exists()).toBe(false)
   expect(wrapper.text()).not.toContain('已复制当前页')
+  wrapper.unmount()
+})
+
+it('queries enrolled original unknown-source rows without stopped-copy or remapping', async () => {
+  mocks.ready.mockResolvedValue({...wire,status:'ready',profile:'persistent-readonly',model:'netconsole-v2-integer',schema_version:1,enrolled_history_read:true})
+  mocks.enrolledUnassociated.mockResolvedValue({items:[],has_more:false,next_cursor:null,evidence:'ENROLLED_TASKS_RAW_FACTS_RECONCILED'})
+  const wrapper=open();await flushPromises()
+  wrapper.findAllComponents({name:'ElSelect'})[0]!.vm.$emit('update:modelValue','SYSLOG')
+  wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]);await flushPromises()
+  await wrapper.findAll('button').find(item=>item.text()==='查询未关联来源')!.trigger('click');await flushPromises()
+  wrapper.findAllComponents({name:'ElInput'}).at(-1)!.vm.$emit('update:modelValue','192.0.2.5');await flushPromises()
+  await wrapper.findAll('button').find(item=>item.text()==='查询未关联日志')!.trigger('click');await flushPromises()
+  expect(mocks.enrolledUnassociated).toHaveBeenCalledWith({...binding,sourceIp:'192.0.2.5',mappingState:'UNMAPPED',from:'2026-12-21T00:00:00.000Z',before:'2026-12-22T00:00:00.000Z'},expect.objectContaining({limit:32,signal:expect.anything()}))
+  expect(mocks.unassociated).not.toHaveBeenCalled()
+  expect(wrapper.text()).toContain('不补配设备或地址 ID')
   wrapper.unmount()
 })
 

@@ -115,3 +115,19 @@ test('Quick Ping return does not reuse Heartbeat permission or broaden import sc
   assert.equal(await runMachineTransferImport({owned:qp,isCurrent:()=>true,choose:select,confirm,quickPing:true}),'imported')
   assert.deepEqual(calls,['quick.zip','quick.zip'])
 })
+
+
+test('Syslog return selects only the confirmed Syslog action', async () => {
+  const calls=[]
+  const qp={...owned, exportMachineQuickPingReturn:async()=>assert.fail('wrong exporter'),importMachineQuickPingReturn:async()=>assert.fail('wrong importer')}
+  const choose=async()=>({canceled:false,filePath:'D:\\exchange\\syslog.zip'})
+  const select=async()=>({canceled:false,filePaths:['D:\\exchange\\syslog.zip']})
+  const confirm=async()=>true
+  assert.equal(await runMachineReturnExport({owned:qp,isCurrent:()=>true,choose,confirm,syslog:true}),'unavailable')
+  const logs={...qp,exportMachineSyslogReturn:async name=>{calls.push(name);return 'saved'},importMachineSyslogReturn:async name=>{calls.push(name);return 'imported'}}
+  assert.equal(await runMachineReturnExport({owned:logs,isCurrent:()=>true,choose,confirm,syslog:true,quickPing:true}),'unavailable')
+  assert.equal(await runMachineReturnExport({owned:logs,isCurrent:()=>true,choose,confirm,syslog:true}),'saved')
+  assert.equal(await runMachineTransferImport({owned:logs,isCurrent:()=>true,choose:select,syslog:true}),'unavailable')
+  assert.equal(await runMachineTransferImport({owned:logs,isCurrent:()=>true,choose:select,confirm,syslog:true}),'imported')
+  assert.deepEqual(calls,['syslog.zip','syslog.zip'])
+})

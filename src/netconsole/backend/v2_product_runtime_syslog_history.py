@@ -51,8 +51,8 @@ def _runtime_run_evidence(runtime, control, held, site, run_id, session_id, stre
     return evidence, evidence.read_close(static_file_id=pins.static_file_id, history_file_id=pins.history_file_id)
 
 
-def read_enrolled_syslog_page(runtime, *, device_id, address_id, received_from_ns, received_before_ns,
-                              after=None, limit=32):
+def read_enrolled_syslog_page(runtime, *, device_id=None, address_id=None, source_ip=None, mapping_state=None, received_from_ns, received_before_ns,
+                              after=None, limit=32, include_origins=False):
     """Bounded mapped page; every returned segment has independent native Raw and terminal Tasks proof."""
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
     # Syslog persists address ID, but not role. Verify exact current
@@ -64,15 +64,24 @@ def read_enrolled_syslog_page(runtime, *, device_id, address_id, received_from_n
         location = runtime._selection.location
         if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
             raise PermissionError("Syslog CONTROL profile identity changed")
-        detail = IntegerCatalog(site).get_device(device_id, after_address_id=address_id-1 or None, limit=1)
-        if detail is None or len(detail.addresses.items) != 1 or detail.addresses.items[0].address_id != address_id:
-            raise PermissionError("Syslog selected address is not registered for this device")
-        rows, more = read_stopped_copy_syslog_facts(
-            site, device_id=device_id, address_id=address_id, received_from_ns=received_from_ns,
-            received_before_ns=received_before_ns, after=after, limit=limit, max_work=2000,
-        )
+        if source_ip is not None or mapping_state is not None:
+            from netconsole.repositories.v2_persistent_syslog_facts import read_stopped_copy_unassociated_syslog_facts
+            if device_id is not None or address_id is not None:
+                raise ValueError("cannot mix associated and unassociated Syslog selection")
+            rows, more = read_stopped_copy_unassociated_syslog_facts(site,source_ip=source_ip,mapping_state=mapping_state,
+                received_from_ns=received_from_ns,received_before_ns=received_before_ns,after=after,limit=limit,max_work=2000)
+        else:
+            if device_id is None or address_id is None: raise ValueError("exact mapped Syslog selection required")
+            detail = IntegerCatalog(site).get_device(device_id, after_address_id=address_id-1 or None, limit=1)
+            if detail is None or len(detail.addresses.items) != 1 or detail.addresses.items[0].address_id != address_id:
+                raise PermissionError("Syslog selected address is not registered for this device")
+            rows, more = read_stopped_copy_syslog_facts(
+                site, device_id=device_id, address_id=address_id, received_from_ns=received_from_ns,
+                received_before_ns=received_before_ns, after=after, limit=limit, max_work=2000,
+            )
         runs = {}
         groups = {}
+        origins = {}
         for row in rows:
             session_id, stream_id, _sequence, run_id, segment_id = row[:5]
             groups.setdefault((run_id, session_id, stream_id, segment_id), []).append(row)
@@ -80,19 +89,27 @@ def read_enrolled_syslog_page(runtime, *, device_id, address_id, received_from_n
             run_id, session_id, stream_id, segment_id = key
             run = key[:3]
             if selected:
-                if run not in runs:
-                    runs[run] = _runtime_run_evidence(runtime, control, proofs, site, *run)
-                evidence, closed = runs[run]
-                _bound, full, _payload, _receipt = read_enrolled_syslog_segment(
-                    runtime, site, root, evidence, closed, run_id, session_id, stream_id, segment_id,
-                )
+                from netconsole.application.rail_transit.v2_machine_transfer import read_imported_syslog_segment
+                with ExitStack() as imported_pins:
+                    imported=read_imported_syslog_segment(site,root,imported_pins,run_id=run_id,session_id=session_id,stream_id=stream_id,segment_id=segment_id)
+                if imported is not None:
+                    _bound,full,_payload,_receipt=imported
+                    origins[key]="MACHINE_RETURN"
+                else:
+                    if run not in runs:
+                        runs[run] = _runtime_run_evidence(runtime, control, proofs, site, *run)
+                    evidence, closed = runs[run]
+                    _bound, full, _payload, _receipt = read_enrolled_syslog_segment(
+                        runtime, site, root, evidence, closed, run_id, session_id, stream_id, segment_id,
+                    )
+                    origins[key]="NATIVE_CAPTURE"
                 # Compare only selected rows and release the full segment
                 # before opening the next one. No accumulated Raw or Facts.
                 by_sequence = {item[2]: (*item[:12], *item[13:]) for item in full}
                 if any(by_sequence.get(row[2]) != row for row in selected):
                     raise ValueError("selected Syslog row differs from original Raw projection")
                 del full, by_sequence
-        return rows, more
+        return (rows,more,tuple(origins[(row[3],row[0],row[1],row[4])] for row in rows)) if include_origins else (rows,more)
 
 
 

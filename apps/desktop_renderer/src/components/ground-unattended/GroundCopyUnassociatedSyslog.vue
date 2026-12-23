@@ -5,10 +5,10 @@ import type { NcTableColumn } from '../table/NcTableColumn'
 import { formatBusinessDateTime } from '../../utils/dateTime'
 import { getPlatformAdapter } from '../../platform/runtime'
 import { historyPageClipboard } from './nativeHistoryPageClipboard'
-import { getCopyUnassociatedSyslogHistory, type CopySyslogCursor, type UnassociatedSyslogFact,
+import { getCopyUnassociatedSyslogHistory, getEnrolledUnassociatedSyslogHistory, type CopySyslogCursor, type UnassociatedSyslogFact,
   type UnassociatedSyslogPage, type UnassociatedSyslogSelection, type UnassociatedSyslogState } from '../../api/v2CopySyslogHistory'
 
-const props = defineProps<{ scope: {siteId: string; launchId: string}; range: Date[] }>()
+const props = defineProps<{ scope: {siteId: string; launchId: string}; range: Date[]; enrolled?: boolean }>()
 const sourceIp = ref('')
 const mappingState = ref<UnassociatedSyslogState>('UNMAPPED')
 const page = ref<UnassociatedSyslogPage>()
@@ -32,6 +32,7 @@ function clear() {
   loading.value = false; error.value = ''; copyNotice.value = ''
 }
 watch(selection,clear,{flush:'sync'})
+watch(() => props.enrolled,clear,{flush:'sync'})
 onBeforeUnmount(clear)
 async function readPage(index: number, after?: CopySyslogCursor) {
   const requested = selection.value
@@ -39,7 +40,8 @@ async function readPage(index: number, after?: CopySyslogCursor) {
   const owner = pending = new AbortController()
   loading.value = true; page.value = undefined; error.value = ''; copyNotice.value = ''
   try {
-    const result = await getCopyUnassociatedSyslogHistory(requested,{after,limit:32,signal:owner.signal})
+    const reader = props.enrolled ? getEnrolledUnassociatedSyslogHistory : getCopyUnassociatedSyslogHistory
+    const result = await reader(requested,{after,limit:32,signal:owner.signal})
     if (owner.signal.aborted || pending !== owner || selection.value !== requested) return
     page.value = result; pageNumber.value = index; cursors.value[index] = after; cursors.value.splice(index+1)
   } catch { if (pending === owner && !owner.signal.aborted) error.value = '副本未关联日志读取失败；请核实实际来源 IP、保存状态和时间范围。' }
@@ -58,7 +60,7 @@ async function copyCurrentPage() {
     text = historyPageClipboard(
       ['证据', '接收时间 (UTC+8)', '实际来源 IP', '来源端口', '协议', '保存关联状态', '设备时间（原偏移）', '解析状态', '消息'],
       currentPage.items.map(row => [
-        '整站副本已提交未关联事实', format(row.received_ns), row.source_ip, row.source_port, row.transport,
+        currentPage.evidence === 'ENROLLED_TASKS_RAW_FACTS_RECONCILED' ? (row.origin === 'MACHINE_RETURN' ? '其他电脑回传已核对' : '本机原生已核对') : '整站副本已提交未关联事实', format(row.received_ns), row.source_ip, row.source_port, row.transport,
         row.mapping_state === 'UNMAPPED' ? '未关联' : '多重匹配未关联',
         row.device_time_with_offset ?? '未确认', row.parse_state === 'PARSED' ? '已解析' : '未解释',
         row.message ?? '未解析消息',
@@ -81,6 +83,7 @@ const columns: NcTableColumn<UnassociatedSyslogFact>[] = [
   {key:'source_ip',label:'实际来源 IP',valueType:'ip'},
   {key:'source_port',label:'来源端口'},
   {key:'transport',label:'协议'},
+  {key:'origin',label:'采集来源',displayValue:row=>row.origin==='MACHINE_RETURN'?'其他电脑回传':row.origin==='NATIVE_CAPTURE'?'本机原生采集':'已保存事实'},
   {key:'mapping_state',label:'保存关联状态',displayValue:row=>row.mapping_state === 'UNMAPPED' ? '未关联' : '多重匹配未关联'},
   {key:'device_time_with_offset',label:'设备时间（原偏移）',displayValue:row=>row.device_time_with_offset ?? '未确认'},
   {key:'parse_state',label:'解析状态',displayValue:row=>row.parse_state === 'PARSED' ? '已解析' : '未解释'},
@@ -91,7 +94,8 @@ const rowKey = (row:UnassociatedSyslogFact) => `${row.received_ns}:${row.session
 
 <template>
   <section aria-label="整站副本未关联 Syslog" class="copy-unassociated">
-    <p>只读已核验整站副本中的已提交日志，按实际来源 IP 和原保存关联状态查询；不补配设备或地址 ID，不推断角色，不重新核验源站 Raw。</p>
+    <p v-if="enrolled">按实际来源 IP 和原保存关联状态核验原始封段、任务及事实；其他电脑回传记录保留原来的未关联状态，不补配设备或地址 ID。</p>
+    <p v-else>只读已核验整站副本中的已提交日志，按实际来源 IP 和原保存关联状态查询；不补配设备或地址 ID，不推断角色，不重新核验源站 Raw。</p>
     <div class="copy-controls">
       <el-input v-model="sourceIp" aria-label="实际来源 IP" maxlength="45" placeholder="实际来源 IP（精确匹配）" />
       <el-select v-model="mappingState" aria-label="保存关联状态"><el-option label="未关联" value="UNMAPPED" /><el-option label="多重匹配未关联" value="AMBIGUOUS" /></el-select>

@@ -28,6 +28,7 @@ export interface CopySyslogObservation extends CopySyslogCursor {
   message: string | null
   reported_time_text: string | null
   device_time_with_offset: string | null
+  origin?: 'NATIVE_CAPTURE' | 'MACHINE_RETURN'
 }
 export interface MappedSyslogFact extends CopySyslogObservation {
   device_id: IntegerWireId
@@ -81,6 +82,7 @@ export function assertMappedSyslogFact(row: MappedSyslogFact, selection: SyslogR
 function assertCopySyslogObservation(row: CopySyslogObservation): void {
   if (!row || !integerQuickPingIdText(row.run_id) || !integerQuickPingIdText(row.segment_id) || (row.transport !== 'TCP' && row.transport !== 'UDP')
       || typeof row.source_ip !== 'string' || !row.source_ip.length || row.source_ip.length > 64 || /\s|[\x00-\x1f]/.test(row.source_ip)
+      || (row.origin !== undefined && row.origin !== 'NATIVE_CAPTURE' && row.origin !== 'MACHINE_RETURN')
       || !Number.isInteger(row.source_port) || row.source_port < 1 || row.source_port > 65535 || (row.parse_state !== 'PARSED' && row.parse_state !== 'UNINTERPRETED')
       || (row.priority !== null && (!Number.isInteger(row.priority) || row.priority < 0 || row.priority > 191))
       || [row.format, row.message, row.reported_time_text, row.device_time_with_offset].some(value => value !== null && typeof value !== 'string')) throw new Error('Syslog 事实无效或映射不匹配')
@@ -145,9 +147,15 @@ export interface UnassociatedSyslogPage extends Omit<CopySyslogPage, 'device_id'
   items: UnassociatedSyslogFact[]
 }
 
-export async function getCopyUnassociatedSyslogHistory(selection: UnassociatedSyslogSelection, options: {
+export function getCopyUnassociatedSyslogHistory(selection: UnassociatedSyslogSelection, options: SyslogPageOptions = {}) {
+  return getVerifiedUnassociatedSyslogHistory(selection, options, 'MANIFEST_BOUND_COMMITTED_FACTS')
+}
+export function getEnrolledUnassociatedSyslogHistory(selection: UnassociatedSyslogSelection, options: SyslogPageOptions = {}) {
+  return getVerifiedUnassociatedSyslogHistory(selection, options, 'ENROLLED_TASKS_RAW_FACTS_RECONCILED')
+}
+async function getVerifiedUnassociatedSyslogHistory(selection: UnassociatedSyslogSelection, options: {
   after?: CopySyslogCursor; limit?: number; signal?: AbortSignal
-} = {}): Promise<UnassociatedSyslogPage> {
+}, evidence: UnassociatedSyslogPage['evidence']): Promise<UnassociatedSyslogPage> {
   const {after, limit = 32, signal} = options
   const from = syslogHistoryDateNs(selection.from), before = syslogHistoryDateNs(selection.before)
   if (!validIntegerId(selection.siteId) || !/^[0-9a-f]{32}$/.test(selection.launchId)
@@ -165,7 +173,7 @@ export async function getCopyUnassociatedSyslogHistory(selection: UnassociatedSy
   if (!page || page.model !== 'netconsole-v2-integer' || page.schema_version !== 1 || integerQuickPingIdText(page.site_id) !== selection.siteId
       || page.launch_id !== selection.launchId || page.source_ip !== selection.sourceIp || page.mapping_state !== selection.mappingState
       || page.received_from_ns !== String(from) || page.received_before_ns !== String(before)
-      || page.evidence !== 'MANIFEST_BOUND_COMMITTED_FACTS' || page.coverage !== 'UNASSOCIATED_COMMITTED_FACTS_ONLY'
+      || page.evidence !== evidence || page.coverage !== 'UNASSOCIATED_COMMITTED_FACTS_ONLY'
       || !Array.isArray(page.items) || page.items.length > limit || typeof page.has_more !== 'boolean') throw new Error('副本未关联 Syslog 范围或证据不匹配')
   for (const row of page.items) {
     assertCopySyslogObservation(row)

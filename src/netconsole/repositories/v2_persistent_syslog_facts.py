@@ -77,9 +77,18 @@ def _read_verified_syslog_facts(site, base: tuple[tuple, ...]) -> tuple[tuple, .
         return _read_exact(db, key, base, required=True)
 
 
-def _publish_verified_syslog_facts(site, history, base: tuple[tuple, ...]) -> tuple[tuple, ...]:
+def _publish_verified_syslog_facts(site, history, base: tuple[tuple, ...], *, mapped_rows=None) -> tuple[tuple, ...]:
     """Commit one verified segment, or return its exact prior immutable projection."""
     key = _check_scope(base)
+    if mapped_rows is not None:
+        if type(mapped_rows) is not tuple or tuple(row[:-3] for row in mapped_rows) != base:
+            raise ValueError("imported Syslog mapping differs from verified Raw projection")
+        for row in mapped_rows:
+            device,address,state=row[-3:]
+            if state=="MAPPED":
+                require_id(device);require_id(address)
+            elif state not in {"UNMAPPED","AMBIGUOUS"} or device is not None or address is not None:
+                raise ValueError("invalid immutable imported Syslog mapping")
     if not site.active() or history != site.directory / "history.sqlite3":
         raise ValueError("Syslog Facts History is outside the held site")
     _no_live_journals(history)
@@ -97,8 +106,10 @@ def _publish_verified_syslog_facts(site, history, base: tuple[tuple, ...]) -> tu
             _verify_formal_syslog_schema(db, "history")
             rows = _read_exact(db, key, base, required=False)
             if not rows:
-                rows = _map_approved_static(site, base)
+                rows = _map_approved_static(site, base) if mapped_rows is None else mapped_rows
                 db.executemany(_INSERT, rows)
+            elif mapped_rows is not None and rows != mapped_rows:
+                raise ValueError("imported Syslog saved mapping changed")
             db.execute("COMMIT")
         except BaseException:
             if db.in_transaction:
@@ -182,7 +193,7 @@ def read_stopped_copy_syslog_facts(site, *, device_id, address_id, received_from
 
 
 def read_stopped_copy_unassociated_syslog_facts(site, *, source_ip, mapping_state,
-                                                received_from_ns, received_before_ns, after=None, limit=32):
+                                                received_from_ns, received_before_ns, after=None, limit=32, max_work=None):
     """Read exactly one observed source and persisted no-identity state from a whole-site copy."""
     if (type(source_ip) is not str or "%" in source_ip or str(ip_address(source_ip)) != source_ip
             or mapping_state not in ("UNMAPPED", "AMBIGUOUS")):
@@ -190,7 +201,7 @@ def read_stopped_copy_unassociated_syslog_facts(site, *, source_ip, mapping_stat
     return _read_copy_syslog_scoped(
         site, _COPY_UNASSOCIATED_SCOPE, (source_ip, mapping_state),
         lambda row: row[6] == source_ip and row[-3:] == (None, None, mapping_state),
-        received_from_ns, received_before_ns, after, limit,
+        received_from_ns, received_before_ns, after, limit, max_work=max_work,
     )
 
 

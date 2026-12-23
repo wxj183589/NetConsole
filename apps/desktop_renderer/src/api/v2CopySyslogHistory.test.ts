@@ -1,5 +1,5 @@
 import { afterEach, expect, it, vi } from 'vitest'
-import { getCopySyslogHistory, getEnrolledSyslogHistory, getCopyUnassociatedSyslogHistory, type UnassociatedSyslogSelection, type SyslogReplaySelection, type CopySyslogPage } from './v2CopySyslogHistory'
+import { getCopySyslogHistory, getEnrolledSyslogHistory, getCopyUnassociatedSyslogHistory, getEnrolledUnassociatedSyslogHistory, type UnassociatedSyslogSelection, type SyslogReplaySelection, type CopySyslogPage } from './v2CopySyslogHistory'
 
 const selection: SyslogReplaySelection = { siteId: '9007199254740993', launchId: 'e'.repeat(32), kind: 'SYSLOG', deviceId: '9007199254740994', addressId: '17', from: '2026-12-21T00:00:00.000Z', before: '2026-12-22T00:00:00.000Z' }
 const from = String(BigInt(Date.parse(selection.from)) * 1_000_000n)
@@ -53,4 +53,14 @@ it('enrolled Syslog accepts only native Tasks/Raw/Facts reconciliation evidence'
   expect((await getEnrolledSyslogHistory(selection, {limit:1})).items).toEqual([row])
   vi.stubGlobal('fetch', vi.fn(async () => json(page)))
   await expect(getEnrolledSyslogHistory(selection, {limit:1})).rejects.toThrow('Syslog')
+})
+
+
+it('verifies enrolled unassociated return provenance without inventing device/address IDs', async () => {
+  const returned={...unassociatedRow,origin:'MACHINE_RETURN'}
+  vi.stubGlobal('fetch',vi.fn(async()=>json({...unassociatedPage,evidence:'ENROLLED_TASKS_RAW_FACTS_RECONCILED',items:[returned]})))
+  expect((await getEnrolledUnassociatedSyslogHistory(unassociatedSelection,{limit:1})).items).toEqual([returned])
+  await expect(getCopyUnassociatedSyslogHistory(unassociatedSelection,{limit:1})).rejects.toThrow('Syslog')
+  vi.stubGlobal('fetch',vi.fn(async()=>json({...unassociatedPage,evidence:'ENROLLED_TASKS_RAW_FACTS_RECONCILED',items:[{...returned,device_id:17}]})))
+  await expect(getEnrolledUnassociatedSyslogHistory(unassociatedSelection,{limit:1})).rejects.toThrow('Syslog')
 })

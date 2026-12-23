@@ -486,6 +486,7 @@ const syslogColumns: NcTableColumn<MappedSyslogFact>[] = [
   { key: 'received_ns', label: '接收时间 (UTC+8)', valueType: 'datetime', displayValue: row => formatNs(row.received_ns) },
   { key: 'source_ip', label: '实际来源 IP', valueType: 'ip' },
   { key: 'transport', label: '协议' },
+  { key: 'origin', label: '采集来源', displayValue: row => row.origin === 'MACHINE_RETURN' ? '其他电脑回传' : row.origin === 'NATIVE_CAPTURE' ? '本机原生采集' : '已保存事实' },
   { key: 'device_time_with_offset', label: '设备时间（原偏移）', displayValue: row => row.device_time_with_offset ?? '未确认' },
   { key: 'parse_state', label: '解析状态', displayValue: row => row.parse_state === 'PARSED' ? '已解析' : '未解释' },
   { key: 'message', label: '消息', valueType: 'description', showOverflowTooltip: true, displayValue: row => row.message ?? '未解析消息' },
@@ -558,7 +559,7 @@ async function copyCurrentPage() {
 }
 watch(kind, value => { if (value !== 'SYSLOG') unassociatedMode.value = false }, {flush:'sync'})
 function toggleUnassociatedMode() {
-  if (!stoppedCopy.value || !scope.value || kind.value !== 'SYSLOG') return
+  if (!pagedSyslog.value || !scope.value || kind.value !== 'SYSLOG') return
   clearHistory(); unassociatedMode.value = !unassociatedMode.value
 }
 watch(deviceId, value => { if (!prefilling) { approvedPrefilled.value = false; void loadDevice(value) } }, { flush: 'sync' })
@@ -576,7 +577,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
     <div class="playback-toolbar">
       <span>{{ siteName }}</span>
       <el-select v-model="kind" aria-label="采集来源"><el-option label="快速 Ping" value="QUICK_PING" /><el-option label="Heartbeat" value="HEARTBEAT" /><el-option label="Syslog" value="SYSLOG" /></el-select>
-      <el-button v-if="stoppedCopy && kind === 'SYSLOG'" @click="toggleUnassociatedMode">{{ unassociatedMode ? '返回已关联设备' : '查询未关联来源' }}</el-button>
+      <el-button v-if="pagedSyslog && kind === 'SYSLOG'" @click="toggleUnassociatedMode">{{ unassociatedMode ? '返回已关联设备' : '查询未关联来源' }}</el-button>
       <template v-if="!unassociatedMode">
       <el-input v-model="deviceSearch" maxlength="100" clearable placeholder="设备名称" aria-label="搜索设备" @keyup.enter="searchDevices" @clear="searchDevices" />
       <el-button :disabled="catalogLoading || !scope" @click="searchDevices">搜索设备</el-button>
@@ -591,7 +592,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <el-button v-if="exportSelection" :disabled="catalogLoading || exporting || (exportSelection.operation === 'SYSLOG' && !syslogSiteExportConfirmed)" :loading="exporting" @click="exportV2History">{{ exportSelection.operation === 'SYSLOG' ? '导出整站 Syslog Raw/Facts' : '导出 V2 Raw/Facts' }}</el-button>
       <el-button v-if="canRestoreQueriedRange" :disabled="loading" @click="restoreQueriedRange">返回上次查询区间</el-button>
     </div>
-    <GroundCopyUnassociatedSyslog v-if="unassociatedMode && stoppedCopy && scope" :scope="scope" :range="range" />
+    <GroundCopyUnassociatedSyslog v-if="unassociatedMode && pagedSyslog && scope" :scope="scope" :range="range" :enrolled="enrolledHistory" />
     <label v-if="exportSelection?.operation === 'SYSLOG'" class="playback-boundary">
       <input v-model="syslogSiteExportConfirmed" type="checkbox" data-testid="confirm-site-syslog-export" :disabled="exporting" />
       确认导出 {{ siteName }} 所选时间范围内整站已对账的 Syslog Raw/Facts，不限当前回放所选设备、地址或可见页。
@@ -647,7 +648,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
     </section>
     <section v-if="syslogPage" aria-label="Syslog 历史时间轴" class="playback-results">
       <p v-if="syslogPage.evidence === 'MANIFEST_BOUND_COMMITTED_FACTS'" class="playback-boundary">整站副本已验证清单内的已提交 Syslog 事实，仅枚举选定设备与地址的已保存映射；不包含未知映射，不推断历史地址角色或无线事件，未重新验证源站 Raw。</p>
-      <p v-else-if="syslogPage.evidence === 'ENROLLED_TASKS_RAW_FACTS_RECONCILED'" class="playback-boundary">已核对原始日志、回执、停止证明、任务及已提交映射事实。仅查询选定设备、地址和接收时间，不包含未知映射或推断无线事件。</p>
+      <p v-else-if="syslogPage.evidence === 'ENROLLED_TASKS_RAW_FACTS_RECONCILED'" class="playback-boundary">已核对原始日志、回执、停止证明、任务及已提交映射事实。回传记录核对原始源站封段及本机映射，不是本机原生采集。仅查询选定设备、地址和接收时间，不包含未知映射或推断无线事件。</p>
       <p v-else class="playback-boundary">仅读取当前独立批准的一个已关段 Syslog 段（最多 64 条），并按保存的设备/地址身份、接收时间筛选；不代表整站历史，无匹配不代表没有其他事件。</p>
       <NcDataTable table-id="ground-native-syslog" route-key="rail.ground-history-playback" :data="visibleSyslogItems" :columns="pageSyslogColumns" :row-key="syslogRowKey" max-height="360" empty-text="当前条件没有匹配的已提交事实" auto-height><template #cell-actions="{row}"><el-button link type="primary" @click.stop="focusObservation(syslogRowKey(row))">定位时间</el-button></template></NcDataTable>
       <div class="timeline-controls"><el-button :disabled="loading || copying || !syslogPage.items.length" @click="copyCurrentPage">{{ focusedObservationKey ? '复制当前可见记录' : '复制当前页' }}</el-button><el-button :disabled="loading || pageNumber === 0" @click="readPage(pageNumber - 1, cursors[pageNumber - 1])">上一页</el-button><span>第 {{ pageNumber + 1 }} 页</span><el-button :disabled="loading || !syslogPage.has_more || syslogPage.next_cursor === null" @click="readPage(pageNumber + 1, syslogPage.next_cursor ?? undefined)">下一页</el-button></div>

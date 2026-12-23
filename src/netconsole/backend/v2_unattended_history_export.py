@@ -296,6 +296,7 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
         }
         if bound.raw_locator.startswith("machine-transfer/"):
             item["origin"] = "MACHINE_RETURN"
+            if operation=="SYSLOG": item["raw"]["encoding"]="MACHINE_RETURN_CONTAINER"
         emit_item(item, len(rows))
 
     try:
@@ -396,10 +397,15 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
                             if segment_key not in seen:
                                 # Keep only one native proof and Raw segment in memory.
                                 with ExitStack() as proofs:
-                                    evidence,closed = _runtime_run_evidence(runtime,control,proofs,site,run,session,stream)
-                                    bound,rows,payload,receipt = read_enrolled_syslog_segment(
-                                        runtime,site,root,evidence,closed,run,session,stream,segment,
-                                    )
+                                    from netconsole.application.rail_transit.v2_machine_transfer import read_imported_syslog_segment
+                                    imported=read_imported_syslog_segment(site,root,proofs,run_id=run,session_id=session,stream_id=stream,segment_id=segment)
+                                    if imported is not None:
+                                        bound,rows,payload,receipt=imported
+                                    else:
+                                        evidence,closed = _runtime_run_evidence(runtime,control,proofs,site,run,session,stream)
+                                        bound,rows,payload,receipt = read_enrolled_syslog_segment(
+                                            runtime,site,root,evidence,closed,run,session,stream,segment,
+                                        )
                                     if any(not start <= fact[8] < end for fact in rows):
                                         raise ValueError("所选时间范围截断 Syslog 原始封段，请扩大至完整封段范围")
                                     emit(site,bound,rows,payload,receipt,_SYSLOG_FIELDS)

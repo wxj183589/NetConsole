@@ -42,7 +42,8 @@ _OPTICAL_RETURN_OPERATIONS = frozenset({"FIT_AP_OPTICAL"})
 _HEARTBEAT_RETURN_OPERATIONS = frozenset({"HEARTBEAT"})
 _RECEIPT_RETURN_OPERATIONS = _LLDP_RETURN_OPERATIONS | _OPTICAL_RETURN_OPERATIONS | _HEARTBEAT_RETURN_OPERATIONS
 _QUICK_PING_RETURN_OPERATIONS = frozenset({"QUICK_PING"})
-_OPERATIONS = _BASE_RETURN_OPERATIONS | _RECEIPT_RETURN_OPERATIONS | _QUICK_PING_RETURN_OPERATIONS
+_SYSLOG_RETURN_OPERATIONS = frozenset({"SYSLOG"})
+_OPERATIONS = _BASE_RETURN_OPERATIONS | _RECEIPT_RETURN_OPERATIONS | _QUICK_PING_RETURN_OPERATIONS | _SYSLOG_RETURN_OPERATIONS
 _RETURN_OPERATIONS = {
     "AC_FIT_AP_RESOURCES": ("fit_ap_resource_facts", "ac_id", "resources_json", "ac_fit_ap_resources", "ac-fit-ap-resources"),
     "SWITCH_PORT_INVENTORY": ("switch_port_facts", "device_id", "ports_json", "switch_port_inventory", "switch-port-inventory"),
@@ -50,6 +51,7 @@ _RETURN_OPERATIONS = {
     "FIT_AP_OPTICAL": (None, "device_id", None, "fit_ap_optical", "fit-ap-optical"),
     "HEARTBEAT": (None, "device_id", None, "heartbeat", "heartbeat-timed-output"),
     "QUICK_PING": (None, "device_id", None, "quick_ping", "quick-ping-machine-return"),
+    "SYSLOG": (None, None, None, "syslog", "syslog-machine-return"),
 }
 _MAX_EXPORT_TASK_LEDGER = 100_000
 _MANIFEST_KEYS = frozenset({
@@ -159,7 +161,7 @@ def _normalize_fact(item: object) -> dict[str, object]:
     if type(item) is not dict:
         raise ValueError("invalid V2 machine collection result")
     receipt_bound = item.get("operation") in _RECEIPT_RETURN_OPERATIONS
-    extra = {"source_receipt", "source_receipt_sha256", "terminal_at_ns"} if receipt_bound else ({"completion_proof_sha256"} if item.get("operation")=="QUICK_PING" else set())
+    extra = {"source_receipt", "source_receipt_sha256", "terminal_at_ns"} if receipt_bound else ({"completion_proof_sha256"} if item.get("operation")=="QUICK_PING" else {"segment_proof_sha256","terminal_at_ns"} if item.get("operation")=="SYSLOG" else set())
     if item.keys() != _FACT_KEYS | extra:
         raise ValueError("invalid V2 machine collection result")
     _reject_uuid_fields(item)
@@ -167,7 +169,10 @@ def _normalize_fact(item: object) -> dict[str, object]:
     if operation not in _OPERATIONS:
         raise ValueError("unsupported V2 returned collection operation")
     role = item["role"]
-    if role not in {"PRIMARY", "BACKUP"}:
+    if operation=="SYSLOG":
+        if any(item[key] is not None for key in ("role","address","device_local_id")):
+            raise ValueError("site-wide returned Syslog cannot declare a target or role")
+    elif role not in {"PRIMARY", "BACKUP"}:
         raise ValueError("invalid returned collection role")
     raw_member = _safe_member(item["raw_member"])
     if not raw_member.startswith("raw/") or not raw_member.endswith(".bin"):
@@ -186,13 +191,17 @@ def _normalize_fact(item: object) -> dict[str, object]:
         raise ValueError("returned collection requires exact source receipt")
     if receipt_bound:
         _positive(item["terminal_at_ns"], "collection terminal timestamp")
+    if operation == "SYSLOG":
+        if type(item["segment_proof_sha256"]) is not str or not _HEX64.fullmatch(item["segment_proof_sha256"]):
+            raise ValueError("Syslog return requires exact segment proof digest")
+        _positive(item["terminal_at_ns"],"Syslog terminal timestamp")
     if operation == "QUICK_PING" and (type(item["completion_proof_sha256"]) is not str or not _HEX64.fullmatch(item["completion_proof_sha256"])):
         raise ValueError("Quick Ping return requires exact original completion proof digest")
     return {
         **item,
         "remote_task_id": _positive(item["remote_task_id"], "remote task_id"),
         "remote_session_id": _positive(item["remote_session_id"], "remote session_id"),
-        "device_local_id": _positive(item["device_local_id"], "fact device_local_id"),
+        "device_local_id": None if operation=="SYSLOG" else _positive(item["device_local_id"], "fact device_local_id"),
         "address": _address(item["address"], "fact address"),
         "observed_at_ns": _positive(item["observed_at_ns"], "fact observed_at_ns"),
         "items": items,
@@ -784,6 +793,160 @@ def capture_machine_return_quick_ping(site,root,*,source_id,generation_id,export
     return facts,raw,selected
 
 
+_SYSLOG_RETURN_FIELDS=("session_id","raw_stream_id","sequence","run_id","segment_id","transport","source_ip",
+    "source_port","received_ns","raw_size","raw_sha256","receipt_sha256","parser","parse_state","format","priority",
+    "message","reported_time_text","device_time_with_offset","device_id","address_id","mapping_state")
+
+
+def _verified_return_syslog(fact,payload,*,site_id,source_id,generation_id):
+    """Validate source allocation, sealed segment, acknowledged close and exact parsed Facts."""
+    import base64
+    from types import SimpleNamespace
+    from netconsole.application.rail_transit.v2_persistent_syslog_segment import PersistentSyslogSeal,_decode
+    from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import ClosedSyslogRawRun,_close_payload
+    from netconsole.application.rail_transit.v2_persistent_syslog_history import _base_rows
+    from netconsole.services.ground_unattended.integer_syslog_ingress import IntegerSyslogRawAdmission
+    packet=json.loads(payload)
+    if type(packet) is not dict or packet.keys()!={"allocation","segment","closed","raw","receipt","facts"} or _canonical(packet)!=payload or packet["facts"]!=fact["items"]:
+        raise ValueError("Syslog returned Raw container invalid")
+    try:
+        allocation=packet["allocation"]; segment=packet["segment"]; closed=ClosedSyslogRawRun(**packet["closed"])
+        if type(allocation) is not dict or allocation.keys()!={"kind","schema","site_id","launch_id","run_id","source_id","generation_id","revision"}:
+            raise ValueError("invalid original allocation")
+        if (allocation["kind"]!="netconsole-v2-runtime-syslog-allocation" or type(allocation["schema"]) is not int or allocation["schema"]!=1
+                or (allocation["site_id"],allocation["source_id"],allocation["generation_id"])!=(str(site_id),str(source_id),str(generation_id))
+                or not _HEX32.fullmatch(allocation["launch_id"]) or not _HEX64.fullmatch(allocation["revision"])):
+            raise ValueError("Syslog returned source allocation differs")
+        if type(segment) is not dict or segment.keys()!={"scope","revision","segment_id","first_sequence","raw_layer_id","directory_id","raw_id","receipt_id","seal"}:
+            raise ValueError("invalid original segment proof")
+        scope=IntegerSyslogRawAdmission(*segment["scope"])
+        if (scope.site_id,scope.run_id,scope.session_id,scope.raw_stream_id)!=(site_id,int(allocation["run_id"]),int(allocation["run_id"]),int(allocation["run_id"])):
+            raise ValueError("Syslog returned native run scope differs")
+        if str(scope.run_id)!=allocation["run_id"] or segment["revision"]!=allocation["revision"]:
+            raise ValueError("Syslog original run identity differs")
+        ids=[segment[key] for key in ("raw_layer_id","directory_id","raw_id","receipt_id")]+[closed.marker_file_id]
+        if any(type(value) is not str or not _HEX32.fullmatch(value) for value in ids) or len(set(ids))!=len(ids):
+            raise ValueError("Syslog segment native IDs alias")
+        seal=PersistentSyslogSeal(**segment["seal"]); number=require_id(segment["segment_id"]); first=require_id(segment["first_sequence"])
+        if (closed.run_directory_id!=segment["directory_id"] or type(closed.segments) is not int or type(closed.records) is not int
+                or not 1<=number<=closed.segments<=closed.records or not _HEX64.fullmatch(closed.chain_sha256)
+                or (number==1 and first!=1) or first<number or first+seal.count-1>closed.records-(closed.segments-number)
+                or (number==closed.segments and first+seal.count-1!=closed.records)
+                or sha256(_close_payload(scope,segment["revision"],closed.run_directory_id,closed.segments,closed.records,closed.chain_sha256)).hexdigest()!=closed.marker_sha256
+                or sha256(_canonical({"allocation":allocation,"segment":segment,"closed":packet["closed"]})).hexdigest()!=fact["segment_proof_sha256"]):
+            raise ValueError("Syslog closed witness differs")
+        raw=base64.b64decode(packet["raw"],validate=True); receipt=base64.b64decode(packet["receipt"],validate=True)
+    except (TypeError,KeyError,ValueError,AttributeError) as exc:
+        raise ValueError("Syslog original segment proof invalid") from exc
+    slot=SimpleNamespace(scope=scope,settings_revision=segment["revision"],segment_id=number,first_sequence=first)
+    verified=_decode(slot,seal,raw,receipt)
+    base=_base_rows(slot,seal,verified)
+    if len(fact["items"])!=len(base) or sha256(payload).hexdigest()!=fact["raw_sha256"]:
+        raise ValueError("Syslog returned Fact count differs")
+    rows=[]
+    for item,expected in zip(fact["items"],base,strict=True):
+        if item.keys()!=set(_SYSLOG_RETURN_FIELDS):
+            raise ValueError("invalid source Syslog Fact shape")
+        row=tuple(item[key] for key in _SYSLOG_RETURN_FIELDS)
+        if row[:-3]!=expected:
+            raise ValueError("Syslog returned Fact differs from original segment")
+        if row[-1]=="MAPPED":
+            require_id(row[-3]);require_id(row[-2])
+        elif row[-1] not in {"UNMAPPED","AMBIGUOUS"} or row[-3] is not None or row[-2] is not None:
+            raise ValueError("Syslog returned source identity was not originally mapped")
+        rows.append(row)
+    if min(row[8] for row in rows)!=fact["observed_at_ns"] or fact["terminal_at_ns"]<max(row[8] for row in rows):
+        raise ValueError("Syslog original receive/terminal clocks differ")
+    return tuple(rows),raw,receipt,packet
+
+
+def capture_machine_return_syslog(runtime,site,root,*,source_id,generation_id,exported_task_ids):
+    """Use original retained native seals, no current-IP-only historical reconstruction."""
+    import base64
+    from netconsole.storage.v2_catalog_operator_receipt import _protected_profile
+    from netconsole.backend.v2_product_runtime_syslog_history import _runtime_run_evidence,read_enrolled_syslog_segment
+    from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+    seen=_return_task_ids(exported_task_ids); facts=[]; raw={}; selected=set(); budget=0
+    location=runtime._selection.location
+    with _protected_profile(location.directory) as control:
+        if (control.volume_id,control.file_id)!=(location.volume_id,location.file_id): raise PermissionError("Syslog return allocation profile changed")
+        # Select current-source tasks before applying the package item cap.
+        # Otherwise >MAX_FACTS older-generation segments would starve every
+        # later valid run. Bound scan work rather than silently omitting data.
+        pending=[]; scan=0; previous_run=None; allocation=None
+        with closing(site._open("history")) as db:
+            _verify_collection_schema(db,"history")
+            rows=db.execute("SELECT task_id,session_id,raw_locator FROM collection_history_index WHERE operation='SYSLOG' AND outcome='OBSERVED' ORDER BY task_id")
+            try:
+                for task,session,locator in rows:
+                    scan+=1
+                    if scan>_MAX_EXPORT_TASK_LEDGER*2:
+                        raise ValueError("Syslog return history exceeds bounded selection; existing committed range not fully scanned")
+                    if task in seen or (type(locator) is str and locator.startswith("machine-transfer/")): continue
+                    match=re.fullmatch(r"syslog/run-([1-9][0-9]*)-session-([1-9][0-9]*)-stream-([1-9][0-9]*)/([1-9][0-9]*)\.raw",locator or "")
+                    if match is None: raise ValueError("Syslog returned native locator invalid")
+                    run,native_session,stream,number=map(int,match.groups())
+                    if run!=previous_run:
+                        with ExitStack() as one:
+                            handle,_=_pin_raw_object(control,location.directory/f"syslog-runtime-site-{site.site_id}-run-{run}-allocated.proof",one)
+                            body=control.api.read_snapshot(handle,control.api.snapshot_length(handle,4096))
+                            allocation=json.loads(body)
+                        if (type(allocation) is not dict or allocation.get("kind")!="netconsole-v2-runtime-syslog-allocation"
+                                or allocation.get("site_id")!=str(site.site_id) or allocation.get("run_id")!=str(run)
+                                or any(type(allocation.get(key)) is not str or re.fullmatch(r"[1-9][0-9]{0,18}",allocation[key]) is None for key in ("source_id","generation_id"))):
+                            raise ValueError("Syslog return allocation scope invalid")
+                        previous_run=run
+                    if (allocation["source_id"],allocation["generation_id"])!=(str(source_id),str(generation_id)):
+                        continue
+                    pending.append((task,session,run,native_session,stream,number))
+                    if len(pending)>=MAX_FACTS: break
+            finally: rows.close()
+        for task,terminal_session,run,session,stream,number in pending:
+            if len(seen)+len(selected)>=_MAX_EXPORT_TASK_LEDGER:
+                if not facts: raise ValueError("machine return task ledger full")
+                break
+            with ExitStack() as proofs:
+                path=location.directory/f"syslog-runtime-site-{site.site_id}-run-{run}-allocated.proof"
+                handle,_=_pin_raw_object(control,path,proofs)
+                body=control.api.read_snapshot(handle,control.api.snapshot_length(handle,4096))
+                allocation=json.loads(body)
+                if type(allocation) is not dict: raise ValueError("Syslog return original allocation invalid")
+                # Skip independently recorded other generation; never claim its observations as this source.
+                if (allocation.get("source_id"),allocation.get("generation_id"))!=(str(source_id),str(generation_id)):
+                    continue
+                evidence,closed=_runtime_run_evidence(runtime,control,proofs,site,run,session,stream)
+                retained=evidence.read(number)
+                bound,full,payload,receipt=read_enrolled_syslog_segment(runtime,site,root,evidence,closed,run,session,stream,number)
+                if (bound.task_id,bound.session_id)!=(task,terminal_session):
+                    raise PermissionError("Syslog return terminal identity differs")
+                slot=retained.slot
+                proof={"allocation":allocation,"segment":{"scope":[site.site_id,run,session,stream],"revision":slot.settings_revision,
+                      "segment_id":number,"first_sequence":slot.first_sequence,"raw_layer_id":slot.raw_layer_id,
+                      "directory_id":slot.run_directory_id,"raw_id":slot.raw_file_id,"receipt_id":slot.receipt_file_id,
+                      "seal":asdict(retained.seal)},"closed":asdict(closed)}
+            # A previously mapped address must still carry the original source
+            # IP in that exact source-side address ID, otherwise decline rather
+            # than invent a new association. Unmapped/ambiguous stay unchanged.
+            with closing(site._open("static")) as db:
+                for row in full:
+                    if row[-1]=="MAPPED" and db.execute("SELECT address FROM management_addresses WHERE device_id=? AND address_id=?",(row[-3],row[-2])).fetchone()!=(row[6],):
+                        raise PermissionError("Syslog original source address no longer has exact matching identity")
+            items=[dict(zip(_SYSLOG_RETURN_FIELDS,row,strict=True)) for row in full]
+            container=_canonical({**proof,"raw":base64.b64encode(payload).decode("ascii"),"receipt":base64.b64encode(receipt).decode("ascii"),"facts":items})
+            member=f"raw/{task}.bin"
+            fact=_normalize_fact({"remote_task_id":task,"remote_session_id":terminal_session,"operation":"SYSLOG",
+                  "device_local_id":None,"address":None,"role":None,"observed_at_ns":min(row[8] for row in full),
+                  "terminal_at_ns":bound.observed_at_ns,"items":items,
+                  "raw_member":member,"raw_sha256":sha256(container).hexdigest(),"segment_proof_sha256":sha256(_canonical(proof)).hexdigest()})
+            _verified_return_syslog(fact,container,site_id=site.site_id,source_id=source_id,generation_id=generation_id)
+            size=len(container)+len(_canonical(fact))+256
+            if len(container)>MAX_RAW_BYTES or budget+size>MAX_TRANSFER_BYTES-MAX_RAW_BYTES:
+                if not facts: raise ValueError("Syslog return segment exceeds package bound")
+                break
+            budget+=size;facts.append(fact);raw[member]=container;selected.add(task)
+    return facts,raw,selected
+
+
 def _package_digest(manifest: bytes, resources: bytes, facts: bytes, raw: list[tuple[str, bytes]]) -> str:
     digest = sha256()
     for value in (manifest, resources, facts):
@@ -848,6 +1011,8 @@ def _planned_machine_return(*, site_id, source_id, generation_id, base_revision,
             _verified_return_heartbeat(fact,payload,site_id=site_id,source_id=source_id,generation_id=generation_id)
         if fact["operation"] == "QUICK_PING":
             _verified_return_quick_ping(fact,payload,site_id=site_id,source_id=source_id,generation_id=generation_id)
+        if fact["operation"] == "SYSLOG":
+            _verified_return_syslog(fact,payload,site_id=site_id,source_id=source_id,generation_id=generation_id)
         raw_items.append((member, payload))
     if len({name for name, _ in raw_items}) != len(raw_items):
         raise ValueError("returned Raw members must be unique")
@@ -964,6 +1129,8 @@ def _read_package(path: Path) -> tuple[str, dict, list[dict], list[dict], dict[s
                 _verified_return_heartbeat(fact,payload,site_id=manifest["site_id"],source_id=manifest["source_id"],generation_id=manifest["generation_id"])
             if fact["operation"] == "QUICK_PING":
                 _verified_return_quick_ping(fact,payload,site_id=manifest["site_id"],source_id=manifest["source_id"],generation_id=manifest["generation_id"])
+            if fact["operation"] == "SYSLOG":
+                _verified_return_syslog(fact,payload,site_id=manifest["site_id"],source_id=manifest["source_id"],generation_id=manifest["generation_id"])
             raw[name] = payload
         if set(names) != required | set(raw):
             raise ValueError("machine transfer contains unreferenced Raw")
@@ -1188,7 +1355,7 @@ def _resource_bindings(site, source_id: int, generation_id: int, resources: list
     return result
 
 
-def _returned_raw_evidence(package_id, fact, payload):
+def _returned_raw_evidence(package_id, fact, payload, *, syslog_mapping=None):
     stem = f"{package_id[:16]}-{fact['remote_task_id']}"
     locator = f"machine-transfer/{stem}.raw"
     kind = _RETURN_OPERATIONS[fact["operation"]][4]
@@ -1198,14 +1365,18 @@ def _returned_raw_evidence(package_id, fact, payload):
                         remote_terminal_at_ns=fact["terminal_at_ns"])
     if fact["operation"] == "QUICK_PING":
         metadata.update(completion_proof_sha256=fact["completion_proof_sha256"], remote_session_id=fact["remote_session_id"])
+    if fact["operation"] == "SYSLOG":
+        if type(syslog_mapping) is not list or len(syslog_mapping)!=len(fact["items"]):
+            raise ValueError("Syslog returned wrapper requires exact persisted host mapping")
+        metadata.update(segment_proof_sha256=fact["segment_proof_sha256"],remote_session_id=fact["remote_session_id"],remote_terminal_at_ns=fact["terminal_at_ns"],host_mapping=syslog_mapping)
     receipt = _canonical(metadata)
     if len(receipt) > 4096:
         raise ValueError("machine transfer receipt exceeds its bounded size")
     return locator, receipt
 
 
-def _write_raw(site, package_id: str, fact: dict[str, object], payload: bytes) -> tuple[str, str]:
-    locator, receipt = _returned_raw_evidence(package_id, fact, payload)
+def _write_raw(site, package_id: str, fact: dict[str, object], payload: bytes, *, syslog_mapping=None) -> tuple[str, str]:
+    locator, receipt = _returned_raw_evidence(package_id, fact, payload,syslog_mapping=syslog_mapping)
     raw_path = site.directory / "raw" / locator
     raw_path.parent.mkdir(parents=True, exist_ok=True)
     receipt_path = raw_path.with_suffix(".receipt")
@@ -1389,12 +1560,148 @@ def verify_imported_quick_ping_completion(site,root,held,*,target,probes,rows,pr
     return target,probes,meta["address"],rows,original,original_pairs
 
 
+def _next_syslog_return_session(host):
+    from netconsole.repositories.v2_persistent_syslog_facts import read_native_syslog_high_water
+    high=read_native_syslog_high_water(host)
+    with closing(host._open("tasks")) as db:
+        high=max(high,db.execute("SELECT COALESCE(MAX(session_id),0) FROM sessions").fetchone()[0])
+        prior=db.execute("SELECT seq FROM sqlite_sequence WHERE name='sessions'").fetchone()
+        if prior is not None: high=max(high,prior[0])
+    capture=host.directory/"raw"/"syslog"
+    if capture.exists():
+        if capture.resolve()!=capture.absolute() or not capture.is_dir():
+            raise ValueError("Syslog native Raw range redirected")
+        for path in capture.iterdir():
+            match=re.fullmatch(r"run-([1-9][0-9]*)-session-([1-9][0-9]*)-stream-([1-9][0-9]*)",path.name)
+            if match: high=max(high,*(require_id(int(value)) for value in match.groups()))
+    return require_id(high+1)
+
+
+def _mapped_syslog_return_rows(host,fact,payload,*,session,source_id,generation_id,receipt_sha,saved_mapping=None):
+    original,_raw,_receipt,_packet=_verified_return_syslog(fact,payload,site_id=host.site_id,source_id=source_id,generation_id=generation_id)
+    result=[]; mappings={}
+    if saved_mapping is not None and (type(saved_mapping) is not list or len(saved_mapping)!=len(original)):
+        raise ValueError("returned Syslog persisted mapping invalid")
+    with closing(host._open("static")) as db:
+        for i,row in enumerate(original,1):
+            if row[-1]=="MAPPED":
+                if saved_mapping is not None:
+                    identity=tuple(saved_mapping[i-1])
+                    if (len(identity)!=3 or identity[2]!="MAPPED"
+                            or db.execute("SELECT device_id FROM source_device_bindings WHERE source_id=? AND generation_id=? AND local_device_id=?",
+                                          (source_id,generation_id,row[-3])).fetchone()!=(identity[0],)
+                            or db.execute("SELECT device_id FROM management_addresses WHERE address_id=?",(identity[1],)).fetchone()!=(identity[0],)):
+                        raise PermissionError("returned Syslog durable historical mapping differs")
+                    require_id(identity[0]);require_id(identity[1])
+                else:
+                    key=(row[-3],row[-2],row[6])
+                    if key not in mappings:
+                        mapping=db.execute("SELECT a.device_id,a.address_id FROM source_device_bindings b "
+                            "JOIN management_addresses a USING(device_id) WHERE b.source_id=? AND b.generation_id=? "
+                            "AND b.local_device_id=? AND a.address=? LIMIT 2",(source_id,generation_id,row[-3],row[6])).fetchall()
+                        if len(mapping)!=1:
+                            raise PermissionError("returned Syslog originally mapped device/address has no unique host binding")
+                        mappings[key]=(*mapping[0],"MAPPED")
+                    identity=mappings[key]
+            else:
+                identity=(None,None,row[-1])
+                if saved_mapping is not None and saved_mapping[i-1]!=list(identity):
+                    raise ValueError("returned Syslog unknown source mapping was changed")
+            result.append((session,session,i,session,1,*row[5:11],receipt_sha,*row[12:19],*identity))
+    return tuple(result)
+
+
+def _check_completed_syslog_return(host,package_id,fact,payload,record,*,source_id,generation_id):
+    from netconsole.repositories.v2_persistent_syslog_facts import _read_verified_syslog_facts
+    remote,task,session=record
+    bound,raw,receipt=read_collection_raw_evidence(host,task)
+    mapping=json.loads(receipt).get("host_mapping")
+    expected_locator,expected_receipt=_returned_raw_evidence(package_id,fact,payload,syslog_mapping=mapping)
+    if ((bound.session_id,bound.operation,bound.source_id,bound.generation_id,bound.device_id,bound.address_id,bound.role,
+         bound.observed_at_ns,bound.outcome,bound.fact_count,bound.raw_locator)!=(session,"SYSLOG",None,None,None,None,None,
+         fact["terminal_at_ns"],"OBSERVED",len(fact["items"]),expected_locator)
+            or raw!=payload or receipt!=expected_receipt):
+        raise ValueError("returned Syslog terminal Raw differs")
+    from netconsole.repositories.v2_persistent_collection_tasks import _read_completed_raw_binding
+    _read_completed_raw_binding(host,operation="SYSLOG",locator=expected_locator,source_id=None,generation_id=None,device_id=None,address_id=None,
+                                role=None,fact_count=len(fact["items"]),receipt_sha256=bound.raw_receipt_sha256)
+    rows=_mapped_syslog_return_rows(host,fact,payload,session=session,source_id=source_id,generation_id=generation_id,receipt_sha=bound.raw_receipt_sha256,saved_mapping=mapping)
+    if _read_verified_syslog_facts(host,tuple(row[:-3] for row in rows))!=rows:
+        raise ValueError("returned Syslog saved mapped Facts differ")
+
+
+def read_imported_syslog_segment(site,root,held,*,run_id,session_id,stream_id,segment_id):
+    """Exact mapped host segment; never infer a local native Syslog allocation."""
+    from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+    from netconsole.repositories.v2_persistent_collection_tasks import _read_completed_raw_binding
+    from netconsole.repositories.v2_persistent_syslog_facts import _read_verified_syslog_facts
+    if not run_id==session_id==stream_id or segment_id!=1:
+        return None
+    require_id(session_id)
+    with site.transaction_guard(),closing(site._open("history")) as db:
+        _verify_collection_schema(db,"history")
+        selected=db.execute("SELECT task_id,raw_locator,raw_receipt_sha256,fact_count FROM collection_history_index "
+                            "WHERE session_id=? AND operation='SYSLOG' LIMIT 2",(session_id,)).fetchall()
+    if len(selected)!=1 or type(selected[0][1]) is not str or not selected[0][1].startswith("machine-transfer/"):
+        return None
+    task,locator,digest,count=selected[0]
+    match=re.fullmatch(r"machine-transfer/([a-f0-9]{16})-([1-9][0-9]{0,18})\.raw",locator)
+    if match is None: raise PermissionError("imported Syslog locator invalid")
+    prefix,remote=match[1],require_id(int(match[2]))
+    bound=_read_completed_raw_binding(site,operation="SYSLOG",locator=locator,source_id=None,generation_id=None,
+                  device_id=None,address_id=None,role=None,fact_count=count,receipt_sha256=digest)
+    if (bound.task_id,bound.session_id)!=(task,session_id) or not 1<=count<=64:
+        raise PermissionError("imported Syslog terminal scope differs")
+    folder=site.directory/"raw"/"machine-transfer"
+    _pin_raw_object(root,folder,held,directory=True)
+    path=site.directory/"raw"/locator
+    raw_handle,_=_pin_raw_object(root,path,held)
+    receipt_handle,_=_pin_raw_object(root,path.with_suffix(".receipt"),held)
+    payload=root.api.read_snapshot(raw_handle,root.api.snapshot_length(raw_handle,MAX_RAW_BYTES))
+    receipt=root.api.read_snapshot(receipt_handle,root.api.snapshot_length(receipt_handle,4096))
+    if sha256(receipt).hexdigest()!=digest or (bound.raw_file_id,bound.receipt_file_id)!=(sha256(locator.encode()).hexdigest()[:32],sha256(digest.encode()).hexdigest()[:32]):
+        raise ValueError("imported Syslog wrapper identity differs")
+    try:
+        meta=json.loads(receipt);packet=json.loads(payload)
+        source=require_id(int(packet["allocation"]["source_id"]));generation=require_id(int(packet["allocation"]["generation_id"]))
+        items=packet["facts"]
+        if type(items) is not list or len(items)!=count or meta["remote_terminal_at_ns"]!=bound.observed_at_ns:
+            raise ValueError("imported Syslog original facts or terminal clock differs")
+        fact={"remote_task_id":remote,"remote_session_id":meta["remote_session_id"],"operation":"SYSLOG",
+              "device_local_id":None,"address":None,"role":None,"observed_at_ns":min(row["received_ns"] for row in items),
+              "terminal_at_ns":bound.observed_at_ns,"items":items,"raw_member":f"raw/{remote}.bin",
+              "raw_sha256":sha256(payload).hexdigest(),"segment_proof_sha256":meta["segment_proof_sha256"]}
+        mapping=meta["host_mapping"]
+    except (TypeError,KeyError,ValueError) as exc:
+        raise ValueError("imported Syslog original proof invalid") from exc
+    ledger_handle,_=_pin_raw_object(root,folder/"import-ledger.json",held)
+    ledger=root.api.read_snapshot(ledger_handle,root.api.snapshot_length(ledger_handle,MAX_TRANSFER_BYTES))
+    value=json.loads(ledger)
+    if type(value) is not dict or value.keys()!={"schema","packages"} or value["schema"]!=1 or type(value["packages"]) is not list or _canonical(value)!=ledger:
+        raise ValueError("imported Syslog package ledger invalid")
+    matches=[entry for entry in value["packages"] if type(entry) is dict and type(entry.get("package_id")) is str
+             and _HEX64.fullmatch(entry["package_id"]) and entry["package_id"].startswith(prefix)
+             and (entry.get("source_id"),entry.get("generation_id"))==(source,generation)
+             and type(entry.get("task_bindings")) is list and [remote,task] in entry["task_bindings"]]
+    if len(matches)!=1: raise PermissionError("imported Syslog package not reconciled")
+    if _returned_raw_evidence(matches[0]["package_id"],fact,payload,syslog_mapping=mapping)!=(locator,receipt):
+        raise ValueError("imported Syslog wrapper differs from its original segment")
+    rows=_mapped_syslog_return_rows(site,fact,payload,session=session_id,source_id=source,generation_id=generation,
+                                    receipt_sha=digest,saved_mapping=mapping)
+    if _read_verified_syslog_facts(site,tuple(row[:-3] for row in rows))!=rows or not site.active():
+        raise ValueError("imported Syslog persisted Facts differ")
+    return bound,rows,payload,receipt
+
+
 def _check_completed_return(site, host, package_id, fact, payload, record, *, source_id, generation_id):
     remote, task, session = record
     if _positive(remote, "checkpoint remote task") != fact["remote_task_id"]:
         raise ValueError("machine transfer checkpoint task differs")
     _positive(task, "host task")
     _positive(session, "host session")
+    if fact["operation"]=="SYSLOG":
+        _check_completed_syslog_return(host,package_id,fact,payload,record,source_id=source_id,generation_id=generation_id)
+        return
     target = site.resolve_source_device(SourceDeviceKey(source_id, generation_id, fact["device_local_id"]))
     if target is None:
         raise ValueError("machine transfer checkpoint target is missing")
@@ -1479,6 +1786,10 @@ def import_machine_return(
             if not _has_completion_evidence(db): raise PermissionError("Quick Ping returned proof storage is not provisioned")
         with closing(site._open("tasks")) as db:
             _verify_formal_quick_ping_schema(db,"tasks")
+    if any(fact["operation"]=="SYSLOG" for fact in facts):
+        from netconsole.repositories.v2_integer_foundation import _verify_formal_syslog_schema
+        with closing(site._open("history")) as db:
+            _verify_formal_syslog_schema(db,"history")
     ledger_path = _ledger_path(site)
     ledger = _read_ledger(ledger_path)
     same = next((item for item in ledger if item["package_id"] == package_id), None)
@@ -1530,6 +1841,31 @@ def import_machine_return(
             completed = checkpoint.record["tasks"]
         task_bindings = [(row[0], row[1]) for row in completed]
         for fact in facts[len(completed):]:
+            if fact["operation"]=="SYSLOG":
+                from netconsole.repositories.v2_persistent_syslog_facts import _publish_verified_syslog_facts
+                session=_next_syslog_return_session(host)
+                body=raw[fact["raw_member"]]
+                projection=_mapped_syslog_return_rows(host,fact,body,session=session,source_id=source_id,generation_id=generation_id,receipt_sha="")
+                mapping=[list(row[-3:]) for row in projection]
+                expected_locator,expected_receipt=_returned_raw_evidence(package_id,fact,body,syslog_mapping=mapping)
+                receipt_sha=sha256(expected_receipt).hexdigest()
+                rows=tuple((*row[:11],receipt_sha,*row[12:]) for row in projection)
+                checkpoint.update(inflight=[fact["remote_task_id"],None,None])
+                admission=admit_collection_task(host,operation="SYSLOG",session_id=session,source_id=None,generation_id=None,
+                    device_id=None,address_id=None,role=None,admitted_at_ns=fact["observed_at_ns"])
+                exact=[fact["remote_task_id"],admission.task_id,admission.session_id]
+                checkpoint.update(inflight=exact)
+                transition_collection_task(host,admission,expected="ADMITTED",state="RUNNING")
+                locator,observed_sha=_write_raw(site,package_id,fact,body,syslog_mapping=mapping)
+                if (locator,observed_sha)!=(expected_locator,receipt_sha): raise ValueError("returned Syslog wrapper changed")
+                stored=_publish_verified_syslog_facts(host,host.directory/"history.sqlite3",tuple(row[:-3] for row in rows),mapped_rows=rows)
+                if stored!=rows: raise ValueError("returned Syslog immutable Facts differ")
+                finish_collection_task(host,admission,outcome="OBSERVED",fact_count=len(rows),raw_receipt_sha256=receipt_sha,
+                    raw_file_id=sha256(locator.encode()).hexdigest()[:32],receipt_file_id=sha256(receipt_sha.encode()).hexdigest()[:32],
+                    raw_locator=locator,observed_at_ns=fact["terminal_at_ns"])
+                checkpoint.update(tasks=checkpoint.record["tasks"]+[exact],inflight=None)
+                task_bindings.append((fact["remote_task_id"],admission.task_id))
+                continue
             target = bindings.get(fact["device_local_id"]) or site.resolve_source_device(SourceDeviceKey(source_id, generation_id, fact["device_local_id"]))
             if target is None:
                 raise ValueError("returned fact references an unknown source device")
