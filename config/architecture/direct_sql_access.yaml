@@ -1,11 +1,12 @@
 [
   {"path": "scripts/dev/v2_history_sqlite_benchmark.py", "classification": "TEST_ONLY", "owner": "v2-history", "reason": "Synthetic benchmark opens only disposable SQLite files under its benchmark run root."},
   {"path": "scripts/maintenance/ensure_v2_collection_schema.py", "classification": "MIGRATION_TOOL", "owner": "v2-collection", "reason": "Explicit additive V2 schema maintenance against a caller-selected enrolled store with backup and identity checks."},
-  {"path": "src/netconsole/repositories/v2_persistent_collection_tasks.py", "classification": "REPOSITORY_REQUIRED", "owner": "v2-tasks", "reason": "Canonical integer V2 Tasks repository transaction; opens only the authenticated site Tasks store."},
+  {"path": "src/netconsole/repositories/v2_persistent_collection_tasks.py", "classification": "REPOSITORY_REQUIRED", "owner": "v2-tasks", "reason": "Canonical integer V2 Tasks/History transactions and read-only evidence under the admitted authenticated domain lease."},
   {"path": "src/netconsole/repositories/v2_persistent_fit_ap_resources.py", "classification": "REPOSITORY_REQUIRED", "owner": "v2-fit-ap", "reason": "Canonical integer V2 History readback for FIT-AP resource facts under the approved site lease."},
   {"path": "src/netconsole/repositories/v2_persistent_switch_ports.py", "classification": "REPOSITORY_REQUIRED", "owner": "v2-switch", "reason": "Canonical integer V2 Dynamic/History switch-port transaction under the approved site lease."},
   {"path": "tests/test_v2_collection_schema_migration.py", "classification": "TEST_ONLY", "owner": "test", "reason": "Synthetic V2 schema migration fixtures only."},
   {"path": "tests/test_v2_persistent_collection_tasks.py", "classification": "TEST_ONLY", "owner": "test", "reason": "Synthetic V2 Tasks fixtures only."},
+  {"path": "tests/test_v2_unattended_history_export.py", "classification": "TEST_ONLY", "owner": "storage", "reason": "Isolated synthetic V2 Tasks/History/Raw export fixtures and deliberate missing/corrupt Facts checks; no existing DATA access."},
   {"path": "tests/test_v2_persistent_switch_ports.py", "classification": "TEST_ONLY", "owner": "test", "reason": "Synthetic V2 switch-port fixtures only."},
   {"path": "tests/test_v2_product_fit_ap_optical_approval.py", "classification": "TEST_ONLY", "owner": "test", "reason": "Synthetic FIT-AP optical approval fixtures only."},
   {"path": "tests/test_v2_product_switch_lldp_approval.py", "classification": "TEST_ONLY", "owner": "test", "reason": "Synthetic switch LLDP approval fixtures only."},
