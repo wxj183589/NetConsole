@@ -683,7 +683,7 @@ async function presentPersistentCatalog(
   const requireShell = (event: IpcMainInvokeEvent) => {
     if (!shellScope.allowed(event) || !isCurrent()) throw new Error('Untrusted V2 product shell')
   }
-  const requestNativeCollection = async (request: ProductNativeCollectionRequest, captureStarted?: () => void): Promise<V2NativeCollectionResult> => {
+  const requestNativeCollection = async (request: ProductNativeCollectionRequest, captureStarted?: (recover?: () => Promise<boolean>) => void): Promise<V2NativeCollectionResult> => {
     if (owned.runtimeCollectionOperations?.includes(request.operation) && owned.prepareRuntimeCollection) {
       const prepared = await owned.prepareRuntimeCollection(request.operation, request.deviceId, request.addressId)
       if (typeof prepared === 'string') return { status: prepared }
@@ -708,7 +708,7 @@ async function presentPersistentCatalog(
         return { status: cancelled === 'cancelled' && credentials !== 'unconfirmed' ? 'failed' : 'unconfirmed' }
       }
       const capture = prepared.collect()
-      captureStarted?.()
+      captureStarted?.(prepared.recover ? () => prepared.recover!() : undefined)
       const status = await capture
       // A non-success HTTP after dispatch does not prove that the native
       // owner never admitted a task or has already drained its resources.
@@ -818,11 +818,11 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
     const ordinary = owned.runtimeCollectionOperations?.includes(request.operation) && owned.prepareRuntimeCollection
     if (fileActionPending || (!ordinary && fileActionBusy())) throw new Error('已有 V2 凭据或文件操作正在执行')
     if (ordinary) {
-      const admission = nativeCollectionScope.reserve(request.deviceId)
+      const admission = nativeCollectionScope.reserve(request.deviceId,{operation:request.operation,addressId:request.addressId})
       let pending: Promise<V2NativeCollectionResult>
       let status: V2NativeCollectionResult['status'] = 'unconfirmed'
-      pending = requestNativeCollection(request, () => {
-        admission.captureStarted()
+      pending = requestNativeCollection(request, recover => {
+        admission.captureStarted(recover)
         // The private child prompt/credential protocol is still single-flight.
         // Its HTTP collection now has its own exact per-device ownership.
         if (fileActionPending === pending) fileActionPending = undefined

@@ -6,10 +6,11 @@ export function createPersistentShellScope<E extends { senderFrame?: { url: stri
 
 export function createPersistentNativeCollectionScope(limit?: number): {
   busyForFile(): boolean
-  reserve(deviceId: string): {
+  reserve(deviceId: string, context?: {operation: string; addressId: string}): {
     attach(pending: Promise<unknown>): void
-    captureStarted(): void
+    captureStarted(proveExit?: () => Promise<boolean>): void
     finish(status: unknown): void
   }
+  recover(deviceId: string, context: {operation: string; addressId: string}): Promise<boolean>
   drainHttp(): Promise<void>
 }

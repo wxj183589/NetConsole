@@ -88,3 +88,33 @@ test('a confirmed pre-dispatch rejection releases its slot, but failed HTTP is n
   assert.equal(scope.busyForFile(), true)
   assert.throws(() => scope.reserve('11'), /设备采集/)
 })
+
+test('only the original exact token-bound recovery closure clears its uncertain device', async () => {
+  const scope = createPersistentNativeCollectionScope()
+  const context = {operation:'fit-ap',addressId:'22'}
+  const admitted = scope.reserve('11',context)
+  let calls = 0, confirm, waitForProof = false
+  admitted.captureStarted(async () => {
+    calls++
+    return waitForProof ? new Promise(resolve=>{confirm=resolve}) : false
+  })
+  admitted.finish('unconfirmed')
+  assert.equal(await scope.recover('11',{operation:'fit-ap',addressId:'23'}),false)
+  assert.equal(await scope.recover('11',{operation:'switch-lldp',addressId:'22'}),false)
+  assert.equal(calls,0)
+  assert.equal(await scope.recover('11',context),false)
+  assert.equal(scope.busyForFile(),true)
+  waitForProof = true
+  const recovery = scope.recover('11',context)
+  await Promise.resolve()
+  assert.equal(await scope.recover('11',context),false)
+  let drained = false
+  const waiting = scope.drainHttp().then(()=>{drained=true})
+  assert.equal(drained,false)
+  confirm(true)
+  assert.equal(await recovery,true)
+  await waiting
+  assert.equal(scope.busyForFile(),false)
+  const retry = scope.reserve('11',context)
+  retry.finish('failed')
+})
