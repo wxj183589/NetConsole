@@ -16,9 +16,10 @@ vi.mock('../../platform/runtime', async original => ({
 vi.mock('../../api/client', async original => ({ ...await original<typeof import('../../api/client')>(), apiRequest: vi.fn() }))
 const api = vi.mocked(apiRequest)
 
-afterEach(() => { clearSiteContext(); setSiteContextMode('legacy'); vi.resetAllMocks() })
+afterEach(() => { vi.useRealTimers(); clearSiteContext(); setSiteContextMode('legacy'); vi.resetAllMocks() })
 
 it('opens the formal MR Mesh-Link desktop path, collects through Electron, and reads reconciled History', async () => {
+  vi.useFakeTimers()
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: binding.siteId, revision: binding.launchId, display_name: 'fixture' })
   runtime.collect.mockResolvedValue({ status: 'observed' })
@@ -102,6 +103,10 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
     expect(wrapper.text()).toContain('AP-1')
     expect(wrapper.get('[data-testid="mr-mesh-current-task-evidence"]').text()).toContain(`Task 51 · Session 52 · RUNNING · Facts — · Raw receipt SHA-256 ${'b'.repeat(64)}`)
     expect(vm.native.canCollect.value).toBe(true)
+    const callsBeforeAutoRefresh = api.mock.calls.length
+    await vi.advanceTimersByTimeAsync(10_000)
+    await flushPromises()
+    expect(api.mock.calls.length).toBeGreaterThan(callsBeforeAutoRefresh)
     await vm.native.collect()
     await flushPromises()
     expect(runtime.collect).toHaveBeenCalledWith({ operation: 'mr-mesh-link', deviceId: '31', addressId: '41' })
