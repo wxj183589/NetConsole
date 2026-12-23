@@ -7,9 +7,19 @@ vi.mock('../../api/client',()=>({apiRequest:m.request}))
 vi.mock('../../platform/runtime',()=>({getRuntimeConfig:()=>({integerPersistentReadOnly:m.scope}),onPlatformRuntimeStatusChanged:()=>()=>undefined,downloadBackendResource:m.download}))
 vi.mock('../../components/feedback/useConfirm',()=>({useConfirm:()=>({confirm:m.confirm})}))
 it('registers confirmed native vehicle home and reads actual vehicle/list without fabricating station sequence',async()=>{
-  const data={site_id:8,launch_id:m.scope.launchId,stations:[{org_id:1,name:'A'},{org_id:2,name:'B'}],segments:[{segment_id:3,from_station:'A',to_station:'B',direction:'UP'}],homes:[{org_id:4,name:'Depot',kind:'depot',parent_org_id:null}],vehicles:[]}
+  const data={site_id:8,launch_id:m.scope.launchId,stations:[{org_id:1,name:'A'},{org_id:2,name:'B'}],segments:[{segment_id:3,from_station:'A',to_station:'B',direction:'UP'}],homes:[{org_id:4,name:'Depot',kind:'depot',parent_org_id:null as number|null}],vehicles:[] as {vehicle_id:number;fleet_code:string;home_org_id:number|null;home_name:string|null}[]}
   m.confirm.mockResolvedValue(true)
-  m.request.mockImplementation(async(path:string,options?:{method?:string})=>path.includes('/ready')?{site_id:8,launch_id:m.scope.launchId,status:'ready',rail_vehicle_create_enabled:true,rail_vehicle_edit_enabled:true}:options?.method==='PUT'?{...data,vehicle_id:6,vehicles:[{vehicle_id:6,fleet_code:'Train-A-corrected',home_org_id:null,home_name:null}]}:options?.method==='POST'?{...data,vehicle_id:6,vehicles:[{vehicle_id:6,fleet_code:'Train-A',home_org_id:4,home_name:'Depot'}]}:data)
+  let current={...data}
+  m.request.mockImplementation(async(path:string,options?:{method?:string;body?:string})=>{
+    if(path.includes('/ready'))return {site_id:8,launch_id:m.scope.launchId,status:'ready',rail_vehicle_create_enabled:true,rail_vehicle_edit_enabled:true}
+    if(path.includes('/organizations/4/rename')){const payload=JSON.parse(options?.body||'{}');current={...current,homes:current.homes.map(row=>row.org_id===4?{...row,name:payload.name}:row)};return {site_id:8,launch_id:m.scope.launchId,org_id:4}}
+    if(path.includes('/organizations/1/rename')){const payload=JSON.parse(options?.body||'{}');current={...current,stations:current.stations.map(row=>row.org_id===1?{...row,name:payload.name}:row)};return {site_id:8,launch_id:m.scope.launchId,org_id:1}}
+    if(path.includes('/organizations/4/retire')){current={...current,homes:[]};return {site_id:8,launch_id:m.scope.launchId,org_id:4,retired:true}}
+    if(path.includes('/rail-placement/segments')){current={...current,segments:[...current.segments,{segment_id:7,from_station:'A',to_station:'B',direction:'UP'}]};return {value:{},segment:{segment_id:'7',from_org_id:'1',to_org_id:'2',direction:'UP'}}}
+    if(options?.method==='POST'){current={...current,vehicles:[{vehicle_id:6,fleet_code:'Train-A',home_org_id:4,home_name:'Depot'}]};return {...current,vehicle_id:6}}
+    if(options?.method==='PUT'){current={...current,vehicles:[{vehicle_id:6,fleet_code:'Train-A-corrected',home_org_id:null,home_name:null}]};return {...current,vehicle_id:6}}
+    return current
+  })
   const wrapper=mount(Workspace,{global:{stubs:{ElButton:{props:['disabled'],template:'<button :disabled="disabled"><slot/></button>'},ElAlert:{props:['title'],template:'<p>{{title}}</p>'},
     ElTabs:{template:'<section><slot/></section>'},ElTabPane:{template:'<section><slot/></section>'},
     ElInput:{props:['modelValue'],emits:['update:modelValue'],template:'<input :value="modelValue" @input="$emit(\'update:modelValue\',$event.target.value)"/>'},
@@ -34,5 +44,17 @@ it('registers confirmed native vehicle home and reads actual vehicle/list withou
   await wrapper.get('[data-testid="rail-export-vehicles"]').trigger('click');await flushPromises()
   expect(m.download).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({apiPath:'/api/v2/integer/catalog/rail-base-data/export',query:{site_id:'8',requested_launch_id:m.scope.launchId,category:'vehicles'}}))
   expect(wrapper.text()).toContain('已保存当前局点车辆基础信息')
+  await wrapper.findAll('button').find(b=>b.text()==='修改名称')!.trigger('click');await flushPromises()
+  const orgInput=wrapper.findAll('input').at(-1)!;await orgInput.setValue('A-renamed')
+  await wrapper.findAll('button').find(b=>b.text()==='保存名称')!.trigger('click');await flushPromises()
+  expect(m.request).toHaveBeenCalledWith(expect.stringContaining('/organizations/4/rename?site_id=8'),expect.objectContaining({method:'PUT'}))
+  expect(wrapper.text()).toContain('A-renamed')
+  await wrapper.find('input[placeholder="起点站整数 ID"]').setValue('1')
+  await wrapper.find('input[placeholder="终点站整数 ID"]').setValue('2')
+  await wrapper.findAll('button').find(b=>b.text()==='登记区间')!.trigger('click');await flushPromises()
+  expect(m.request.mock.calls.some(([path,options])=>String(path).includes('/rail-placement/segments?')&&options?.method==='POST')).toBe(true)
+  await wrapper.findAll('button').find(b=>b.text()==='安全退役')!.trigger('click');await flushPromises()
+  expect(m.request).toHaveBeenCalledWith(expect.stringContaining('/organizations/4/retire?site_id=8'),expect.objectContaining({method:'DELETE'}))
+  expect(wrapper.text()).not.toContain('Depot')
   wrapper.unmount()
 })
