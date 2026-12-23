@@ -1,19 +1,15 @@
 <script setup lang="ts">
-import { onBeforeUnmount, onMounted, ref, computed, watch } from 'vue'
+import { inject, onBeforeUnmount, onMounted, ref, computed, watch } from 'vue'
+import { routeLocationKey } from 'vue-router'
 import TerminalPane from './TerminalPane.vue'
 import NativeSftpPanel from './NativeSftpPanel.vue'
-import { getRuntimeConfig } from '../../platform/runtime'
+import { currentNativeConsoleScope as scope } from '../../composables/useNativeDeviceConsole'
 import { activeSiteContext } from '../../stores/siteContext'
 import { listIntegerInventory, getIntegerInventoryDetail, type InventoryDevice, type InventoryDetail } from '../../api/v2DeviceInventory'
 import { openNativeTerminal, closeNativeTerminal, releaseNativeSftp, type NativeTerminalScope, type NativeTerminalViewSession } from '../../api/v2NativeTerminal'
 
 const props=withDefaults(defineProps<{workspaceVisible?:boolean}>(),{workspaceVisible:true})
-const runtime=()=>getRuntimeConfig()
-const scope = ():NativeTerminalScope|undefined => {
-  const cfg=runtime(), value=cfg.integerPersistentReadOnly
-  if (cfg.v2RuntimeTerminal!==true || !value || activeSiteContext.value?.siteId!==value.siteId) return
-  return {siteId:value.siteId,launchId:value.launchId}
-}
+const route = inject(routeLocationKey, undefined)
 const same=(value:NativeTerminalScope) => scope()?.siteId===value.siteId && scope()?.launchId===value.launchId
 const available=ref(false)
 const devices=ref<InventoryDevice[]>([])
@@ -25,7 +21,7 @@ const cursor=ref<string|number|null>(null)
 const loading=ref(false)
 const opening=ref(false)
 const error=ref('')
-const tabs=ref<Array<{id:string;scope:NativeTerminalScope;session:NativeTerminalViewSession;closing:boolean}>>([])
+const tabs=ref<Array<{id:string;scope:NativeTerminalScope;session:NativeTerminalViewSession;closing:boolean;disconnected:boolean}>>([])
 const activeTab=ref('')
 const sftpTab=ref('')
 const sftpBusy=ref(false),sftpClosing=ref(false)
@@ -53,43 +49,62 @@ async function load(append=false) {
   } catch { if (!call.signal.aborted && same(current)) error.value='设备列表读取失败' }
   finally { if (request===call) loading.value=false }
 }
-async function selectDevice(device:InventoryDevice) {
+async function selectDevice(deviceId: string, preferredAddress?: string, preferredRole?: 'PRIMARY' | 'BACKUP') {
   const current=scope()
-  if (!current || device.retired) return
+  if (!current) return
   detailRequest?.abort()
   const call=detailRequest=new AbortController()
   selected.value=undefined;selectedAddress.value='';error.value=''
   try {
-    const detail=await getIntegerInventoryDetail(current.siteId,String(device.device_id),{signal:call.signal})
+    const detail=await getIntegerInventoryDetail(current.siteId,deviceId,{signal:call.signal})
     if (disposed || call.signal.aborted || detailRequest!==call || !same(current)) return
     if (String(detail.site_id)!==current.siteId || detail.launch_id!==current.launchId
-      ||String(detail.device.device_id)!==String(device.device_id)||detail.device.retired) throw new Error('设备范围已变化')
+      ||String(detail.device.device_id)!==deviceId||detail.device.retired) throw new Error('设备范围已变化')
     selected.value=detail
-    const first=detail.addresses.items.find(item=>item.role==='PRIMARY') || detail.addresses.items[0]
-    selectedAddress.value=first?String(first.address_id):''
+    const management = detail.addresses.items.filter(item => item.role === 'PRIMARY' || item.role === 'BACKUP')
+    const address = preferredAddress ? management.find(item => String(item.address_id) === preferredAddress)
+      : preferredRole ? management.find(item => item.role === preferredRole)
+      : management.find(item => item.role === 'PRIMARY') ?? management[0]
+    selectedAddress.value = address ? String(address.address_id) : ''
+    if (!address) error.value = '所选管理地址不可用，请核对设备资料后选择地址'
   } catch { if (!call.signal.aborted && same(current)) error.value='管理地址读取失败' }
 }
-const addresses=computed(()=>selected.value?.addresses.items||[])
+const addresses = computed(() => selected.value?.addresses.items.filter(item => item.role === 'PRIMARY' || item.role === 'BACKUP') ?? [])
+const routeTarget = computed(() => {
+  if (route?.name !== 'device-console' || !props.workspaceVisible) return
+  const current = scope()
+  const { site_id, terminal_launch, terminal_device, terminal_address, terminal_role } = route.query
+  if (!current || site_id !== current.siteId || terminal_launch !== current.launchId
+    || typeof terminal_device !== 'string' || !/^[1-9]\d{0,18}$/.test(terminal_device)) return
+  if (terminal_address !== undefined && (typeof terminal_address !== 'string' || !/^[1-9]\d{0,18}$/.test(terminal_address))) return
+  const address = typeof terminal_address === 'string' ? terminal_address : undefined
+  const role: 'PRIMARY' | 'BACKUP' | undefined = terminal_role === 'PRIMARY' || terminal_role === 'BACKUP' ? terminal_role : undefined
+  return { deviceId: terminal_device, address, role }
+})
 async function connect() {
   const current=scope(), device=selected.value?.device
   if (!current || !device || device.retired || opening.value
     || !addresses.value.some(item=>String(item.address_id)===selectedAddress.value)) return
-  const pair={deviceId:String(device.device_id),addressId:selectedAddress.value,protocol:protocol.value}
+  await openSession(current, String(device.device_id), selectedAddress.value, protocol.value, device.name)
+}
+async function openSession(current: NativeTerminalScope, deviceId: string, addressId: string, protocol: 'SSH' | 'TELNET', deviceName: string) {
   opening.value=true;error.value=''
   try {
-    const result=await openNativeTerminal(current,pair)
+    const result=await openNativeTerminal(current,{ deviceId, addressId, protocol })
     if (result.status==='opened') {
       if (disposed || !same(current)) {
-        await closeNativeTerminal(current,result.session.session_handle).catch(()=>undefined);return
+        await drainSession(current, String(result.session.session_handle)).catch(()=>undefined);return false
       }
       const id=String(result.session.session_handle)
-      tabs.value.push({id,scope:current,session:{...result.session,deviceName:device.name},closing:false})
+      tabs.value.push({id,scope:current,session:{...result.session,deviceName},closing:false,disconnected:false})
       activeTab.value=id
+      return true
     } else if (result.status!=='cancelled' && same(current)) {
       error.value=result.status==='unconfirmed'?'连接状态未确认，请勿自动重试':'终端连接未成功'
     }
   } catch { if (same(current)) error.value='设备连接未确认' }
   finally { opening.value=false }
+  return false
 }
 async function selectSftp(next:string) {
   if(sftpBusy.value||sftpClosing.value||disposed)return
@@ -110,32 +125,55 @@ async function selectSftp(next:string) {
   }catch{if(closing===sftpCloseGeneration&&sftpTab.value===previous&&same(tab.scope))error.value='SFTP 通道释放未确认，请再次尝试关闭'}
   finally{if(closing===sftpCloseGeneration)sftpClosing.value=false}
 }
-async function closeTab(id:string) {
+async function closeTab(id: string, keepTab = false): Promise<boolean> {
   const tab=tabs.value.find(item=>item.id===id)
-  if (!tab || tab.closing) return
+  if (tab?.disconnected) {
+    if (!keepTab) removeTab(id)
+    return true
+  }
+  if (!tab || tab.closing) return false
   tab.closing=true
   try {
-    let result=await closeNativeTerminal(tab.scope,id)
-    for(let attempt=0;result==='drain_pending' && attempt<10;attempt++){
-      await new Promise(resolve=>setTimeout(resolve,250))
-      if (!same(tab.scope)) return
-      result=await closeNativeTerminal(tab.scope,id)
+    if (!await drainSession(tab.scope, id)) {
+      error.value='终端尚未释放，请再次尝试关闭'
+      return false
     }
-    if(result!=='closed') {error.value='终端尚未释放，请再次尝试关闭';return}
-    tabs.value=tabs.value.filter(item=>item.id!==id)
+    tab.disconnected = true
     if(sftpTab.value===id){sftpCloseGeneration++;sftpTab.value='';sftpBusy.value=false;sftpClosing.value=false}
-    if(activeTab.value===id) activeTab.value=tabs.value.at(-1)?.id||''
-  } catch {error.value='终端关闭未确认'}
+    if (!keepTab) removeTab(id)
+    return true
+  } catch {error.value='终端关闭未确认'; return false}
   finally {tab.closing=false}
+}
+async function drainSession(current: NativeTerminalScope, id: string) {
+  for (let attempt = 0; attempt <= 10 && same(current); attempt++) {
+    if (await closeNativeTerminal(current, id) === 'closed') return true
+    await new Promise(resolve => setTimeout(resolve, 250))
+  }
+  return false
+}
+function removeTab(id: string) {
+  tabs.value = tabs.value.filter(item => item.id !== id)
+  if (activeTab.value === id) activeTab.value = tabs.value.at(-1)?.id || ''
+}
+async function reconnect(tab: (typeof tabs.value)[number]) {
+  if (opening.value || !same(tab.scope) || !tab.disconnected) return
+  const { device_id, address_id, protocol, deviceName } = tab.session
+  if (await openSession(tab.scope, String(device_id), String(address_id), protocol, deviceName)) removeTab(tab.id)
 }
 function discard() {
   request?.abort();detailRequest?.abort()
   sftpCloseGeneration++
   const previous=tabs.value
   tabs.value=[];activeTab.value='';sftpTab.value='';sftpBusy.value=false;sftpClosing.value=false;selected.value=undefined;selectedAddress.value='';devices.value=[];cursor.value=null
-  for(const tab of previous) void closeNativeTerminal(tab.scope,tab.id).catch(()=>undefined)
+  for (const tab of previous) {
+    if (!tab.disconnected) void drainSession(tab.scope, tab.id).catch(() => undefined)
+  }
 }
-watch(()=>activeSiteContext.value?.revision,()=>{discard();void load()})
+watch(() => activeSiteContext.value?.revision, () => { discard(); void load() })
+watch(routeTarget, target => {
+  if (target) void selectDevice(target.deviceId, target.address, target.role)
+}, { immediate: true })
 onMounted(()=>void load())
 onBeforeUnmount(()=>{disposed=true;discard()})
 </script>
@@ -147,7 +185,9 @@ onBeforeUnmount(()=>{disposed=true;discard()})
       <span>SSH / Telnet</span>
       <span v-if="!available">当前局点未提供原生终端连接</span>
       <span v-else>当前 {{ tabs.length }} 个会话</span>
-      <button v-if="selectedSession?.session.protocol==='SSH'" :disabled="sftpBusy||sftpClosing" @click="selectSftp(sftpTab===activeTab?'':activeTab)">SFTP</button>
+      <button v-if="selectedSession?.disconnected" :disabled="opening" @click="reconnect(selectedSession)">重新连接</button>
+      <button v-else-if="selectedSession" :disabled="selectedSession.closing || sftpBusy" @click="closeTab(selectedSession.id, true)">断开连接</button>
+      <button v-if="selectedSession?.session.protocol==='SSH' && !selectedSession.disconnected" :disabled="sftpBusy||sftpClosing" @click="selectSftp(sftpTab===activeTab?'':activeTab)">SFTP</button>
     </header>
     <div class="native-console-body">
       <aside class="native-console-sidebar">
@@ -158,7 +198,7 @@ onBeforeUnmount(()=>{disposed=true;discard()})
         <div class="native-console-devices" aria-label="局点设备">
           <button v-for="device in devices" :key="String(device.device_id)" class="native-console-device"
             :class="{selected:selected?.device.device_id===device.device_id}" :disabled="device.retired"
-            @click="selectDevice(device)">
+            @click="selectDevice(String(device.device_id))">
             <strong>{{ device.name }}</strong><small>{{ device.primary_address || device.backup_address || '未登记管理地址' }}</small>
           </button>
           <button v-if="cursor!==null" :disabled="loading" @click="load(true)">更多设备</button>
@@ -181,7 +221,8 @@ onBeforeUnmount(()=>{disposed=true;discard()})
         <div v-if="!tabs.length" class="terminal-empty-state"><strong>选择设备连接控制台</strong><span>使用当前局点管理地址；连接凭据不保存。</span></div>
         <div v-for="tab in tabs" v-show="activeTab===tab.id" :key="tab.id" class="terminal-grid__pane" :class="{'with-sftp':sftpTab===tab.id}">
           <div class="terminal-pane__header">{{tab.session.deviceName}} · {{tab.session.address}} · {{tab.session.protocol}}</div>
-          <TerminalPane :session="tab.session" :native-scope="tab.scope" :active="activeTab===tab.id" :closing="tab.closing" :workspace-visible="props.workspaceVisible" @notice="error=$event"/>
+          <div v-if="tab.disconnected" class="terminal-empty-state">终端已断开</div>
+          <TerminalPane v-else :session="tab.session" :native-scope="tab.scope" :active="activeTab===tab.id" :closing="tab.closing" :workspace-visible="props.workspaceVisible" @notice="error=$event"/>
           <NativeSftpPanel v-if="sftpTab===tab.id && tab.session.protocol==='SSH'" :scope="tab.scope" :session="tab.session" :closing="sftpClosing" @busy="sftpBusy=$event" @close="selectSftp('')"/>
         </div>
       </div>

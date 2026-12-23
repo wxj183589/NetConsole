@@ -1,5 +1,6 @@
 // @vitest-environment happy-dom
 import { mount, flushPromises } from '@vue/test-utils'
+import { createMemoryHistory, createRouter } from 'vue-router'
 import { vi, it, expect, afterEach } from 'vitest'
 import { setActiveSiteContext, setSiteContextMode, clearSiteContext } from '../../stores/siteContext'
 
@@ -49,16 +50,20 @@ it('uses mature xterm pane for integer selected backup Telnet, receives output, 
     if(path.includes('/terminal/sessions/1?')&&options.method==='DELETE')return {...binding,status:'closed'}
     throw new Error('unexpected '+path)
   })
-  const wrapper=mount(ConsoleEntry)
+  const router = createRouter({ history: createMemoryHistory(), routes: [
+    { path: '/console', name: 'device-console', component: ConsoleEntry },
+  ] })
+  await router.push({ name: 'device-console', query: {
+    site_id: m.site, terminal_launch: m.launch, terminal_device: device.device_id, terminal_role: 'BACKUP',
+  } })
+  const wrapper=mount(ConsoleEntry,{global:{plugins:[router]}})
   try {
     await flushPromises()
     expect(wrapper.find('[data-testid="legacy-terminal"]').exists()).toBe(false)
     setSiteContextMode('v2-product')
     await flushPromises()
-    await wrapper.get('.native-console-device').trigger('click')
-    await flushPromises()
     const fields=wrapper.findAll('select')
-    await fields[0]!.setValue('12')
+    expect((fields[0]!.element as HTMLSelectElement).value).toBe('12')
     await fields[1]!.setValue('TELNET')
     await wrapper.findAll('button').find(button=>button.text()==='连接控制台')!.trigger('click')
     await flushPromises()
@@ -70,11 +75,28 @@ it('uses mature xterm pane for integer selected backup Telnet, receives output, 
     await flushPromises()
     expect(m.api.mock.calls.some(([url,opts])=>url.includes('/1/input?')&&JSON.parse(opts.body).data==='show interface\r')).toBe(true)
     expect(m.api.mock.calls.some(([url,opts])=>url.includes('/1/resize?')&&JSON.parse(opts.body).cols===90)).toBe(true)
-    await wrapper.get('[aria-label="关闭终端"]').trigger('click')
+    const button = (label: string) => wrapper.findAll('button').find(item => item.text() === label)!
+    await button('断开连接').trigger('click')
     await flushPromises()
     expect(wrapper.find('.terminal-host').exists()).toBe(false)
     expect(m.api.mock.calls.some(([url,opts])=>url.includes('/terminal/sessions/1?')&&opts.method==='DELETE')).toBe(true)
     expect(m.disposed).toBe(1)
+    const first = await m.open.mock.results[0]!.value
+    m.open.mockResolvedValueOnce({ ...first, session: { ...first.session, session_handle: 2 } })
+    m.api.mockImplementation(async (url: string, opts?: RequestInit) => {
+      if (url.includes('/2/output?')) return { ...binding, sequence: 0, data: '' }
+      if (url.includes('/terminal/sessions/2?') && opts?.method === 'DELETE') return { ...binding, status: 'closed' }
+      throw new Error('unexpected ' + url)
+    })
+    await button('重新连接').trigger('click')
+    await flushPromises()
+    expect(m.open).toHaveBeenNthCalledWith(2, { deviceId: device.device_id, addressId: '12', protocol: 'TELNET' })
+    expect(wrapper.find('.terminal-host').exists()).toBe(true)
+    expect(wrapper.findAll('[aria-label="关闭终端"]')).toHaveLength(1)
+    await wrapper.get('[aria-label="关闭终端"]').trigger('click')
+    await flushPromises()
+    expect(wrapper.find('.terminal-host').exists()).toBe(false)
+    expect(m.api.mock.calls.some(([url, opts]) => url.includes('/terminal/sessions/2?') && opts.method === 'DELETE')).toBe(true)
   } finally {wrapper.unmount()}
 })
 

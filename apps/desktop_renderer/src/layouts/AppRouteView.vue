@@ -32,6 +32,8 @@ import type { Component } from 'vue'
 
 import { useWorkspaceStore } from '../stores/workspace'
 import { CURRENT_SITE_CHANGED_EVENT } from '../workspace/site-switch'
+import { siteContextMode } from '../stores/siteContext'
+import { isV2ProductMode } from '../router/v2ProductGuard'
 import { failedRoute, routeLoading } from '../router/routeLoading'
 import { t } from '../i18n/runtime'
 
@@ -45,6 +47,13 @@ function clearOldSiteConsole() { consoleGeneration.value++; consoleOpened.value 
 onMounted(() => window.addEventListener(CURRENT_SITE_CHANGED_EVENT, clearOldSiteConsole))
 onBeforeUnmount(() => window.removeEventListener(CURRENT_SITE_CHANGED_EVENT, clearOldSiteConsole))
 watch(isConsoleRoute, value => { if (value) consoleOpened.value = true })
+// The V2 console is shared by the console workspace tabs. Drain it when the
+// last tab closes; navigation to another still-open workspace keeps it alive.
+watch(() => workspace.tabs.some(tab => tab.routeName === 'device-console'), hasConsoleTab => {
+  if (!hasConsoleTab && (siteContextMode.value === 'v2-product' || isV2ProductMode())) {
+    consoleOpened.value = false
+  }
+})
 const cachedRouteComponents = new Map<string, Component>()
 const cachedKeys = computed(() => new Set(
   workspace.cachedTabs.map(tab => `${String(tab.routeName)}:${tab.cacheKey}`),

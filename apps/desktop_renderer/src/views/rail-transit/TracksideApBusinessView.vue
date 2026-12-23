@@ -33,6 +33,7 @@ import { t } from '../../i18n/runtime'
 import { useUserSelectedExport } from '../../composables/useUserSelectedExport'
 import { useExternalTerminalLauncher } from '../../composables/useExternalTerminalLauncher'
 import { useDeviceConsoleTab } from '../../composables/useDeviceConsoleTab'
+import { currentNativeConsoleScope, openNativeDeviceConsole, type NativeDeviceConsoleTarget } from '../../composables/useNativeDeviceConsole'
 import { downloadBackendResource,getPlatformAdapter, getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../platform/v2NativeCollection'
 import { activeSiteContext, siteContextMode, siteContextState } from '../../stores/siteContext'
@@ -223,6 +224,28 @@ const nativeScope = computed(() => {
     || !context || context.siteId !== scope.siteId || context.revision !== scope.launchId) return undefined
   return scope
 })
+function openNativeTracksideConsole(target: NativeDeviceConsoleTarget) {
+  if (!nativeScope.value) return
+  return openNativeDeviceConsole(nativeScope.value, target).catch(() => { ElMessage.error('无法打开控制台工作区') })
+}
+const nativeConsoleMenu: NcDataTableContextMenuItem<NativeTracksideRow>[] = [{
+  key: 'native-switch-console',
+  label: '打开交换机控制台',
+  visible: ({ columnKey }) => (columnKey === 'device_name' || columnKey === 'interface_name')
+    && isFeatureEnabled('module.console') && Boolean(currentNativeConsoleScope()),
+  disabled: ({ row }) => row.switch_device_id == null || row.switch_address_id == null,
+  action: ({ row }) => {
+    if (row.switch_device_id != null && row.switch_address_id != null) {
+      return openNativeTracksideConsole({ deviceId: row.switch_device_id, addressId: row.switch_address_id })
+    }
+  },
+}, {
+  key: 'native-ap-console',
+  label: '打开 AP 控制台',
+  visible: ({ columnKey }) => (columnKey === 'ap_name' || columnKey === 'ap_mac')
+    && isFeatureEnabled('module.console') && Boolean(currentNativeConsoleScope()),
+  action: ({ row }) => openNativeTracksideConsole({ deviceId: row.fit_ap_id }),
+}]
 const nativeScopeKey = computed(() => nativeScope.value ? `${nativeScope.value.siteId}:${nativeScope.value.launchId}:${nativeRuntimeRevision.value}` : '')
 const nativePage = ref<NativeTracksidePage>()
 const nativeOpticalFilter = ref<NativeTracksideRow['ap_optical_state'] | ''>('')
@@ -2710,7 +2733,7 @@ onBeforeUnmount(() => {
       </div>
       <div class="business-table-host">
         <NcDataTable v-loading="nativeLoading" :key="nativeScopeKey" table-id="trackside-ap-business" route-key="/rail-transit/trackside-ap-business"
-          :data="nativeVisibleRows" :columns="nativeColumns" :row-key="nativeRowKey" class="business-table" height="100%" :empty-text="nativeLoading ? '正在查询…' : nativePage?.items.length ? '本页没有匹配当前事实筛选的 AP' : '当前范围暂无 AP 资源'">
+          :data="nativeVisibleRows" :columns="nativeColumns" :context-menu-items="nativeConsoleMenu" :row-key="nativeRowKey" class="business-table" height="100%" :empty-text="nativeLoading ? '正在查询…' : nativePage?.items.length ? '本页没有匹配当前事实筛选的 AP' : '当前范围暂无 AP 资源'">
           <template #cell-ap_name="{ row }">
             <el-checkbox :model-value="nativeSelectedApIds.has(String(row.fit_ap_id))"
               :aria-label="`选择 ${row.ap_name}`"
