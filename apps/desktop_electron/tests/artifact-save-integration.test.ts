@@ -32,9 +32,10 @@ afterEach(async () => {
 })
 
 describe('artifact save bridge integration', () => {
-  it.each(['legacy CSV', 'native V2 JSON', 'native Quick Ping JSON', 'native multi-address JSON', 'native WMESH event JSON', 'native Mesh observation JSON', 'native device archive CSV'] as const)('writes and verifies a real file through Preload bridge, Main IPC and download manager (%s)', async (variant) => {
+  it.each(['legacy CSV', 'native V2 JSON', 'native Quick Ping JSON', 'native multi-address JSON', 'native combined probe JSON', 'native WMESH event JSON', 'native Mesh observation JSON', 'native device archive CSV'] as const)('writes and verifies a real file through Preload bridge, Main IPC and download manager (%s)', async (variant) => {
     const native = variant !== 'legacy CSV'
-    const multi = variant === 'native multi-address JSON'
+    const combined = variant === 'native combined probe JSON'
+    const multi = variant === 'native multi-address JSON' || combined
     const quickPing = variant === 'native Quick Ping JSON' || multi
     const wmesh = variant === 'native WMESH event JSON'
     const mesh = variant === 'native Mesh observation JSON'
@@ -123,7 +124,7 @@ describe('artifact save bridge integration', () => {
         from_at:'2026-12-21T00:00:00.000Z',before_at:'2026-12-22T00:00:00.000Z',event_type:'WMESH_ALL',mac:'0200-0000-0001',mac_field:'PEER',format:'json'},suggestedName:'netconsole-v2-wmesh-events.json',
     } : native ? {
       apiPath: '/api/v2/integer/unattended/history/export',
-      query: { site_id:'19',requested_launch_id:'a'.repeat(32),operation:quickPing ? 'QUICK_PING' : 'SYSLOG',from_at:'2026-12-21T00:00:00.000Z',
+      query: { site_id:'19',requested_launch_id:'a'.repeat(32),operation:combined ? 'PROBE_COMBINED' : quickPing ? 'QUICK_PING' : 'SYSLOG',from_at:'2026-12-21T00:00:00.000Z',
         before_at:'2026-12-22T00:00:00.000Z',format:'json', ...(multi ? {targets:'[["17","13"],["17","14"]]'} : quickPing ? {device_id:'17',address_id:'14'} : {}) },
       suggestedName:quickPing ? 'netconsole-v2-unattended-quick_ping.json' : 'netconsole-v2-unattended-syslog.json',
     } : {
@@ -187,6 +188,7 @@ it('rejects ambiguous, oversized, or widened native multi-address history scopes
     {targets:JSON.stringify(Array.from({length:17},(_,i)=>['17',String(i+1)]))},
     {targets:'[["17","13"]]',device_id:'17'}, {targets:'[["17","13"]]',operation:'SYSLOG'},
     {targets:'[["17","9223372036854775808"]]'},
+    {operation:'PROBE_COMBINED',device_id:'17',address_id:'13'},
   ]
   for(const query of malformed) expect(()=>validatePersistentArtifactRequest(request(query),scope)).toThrow('invalid native V2 unattended export scope')
 })

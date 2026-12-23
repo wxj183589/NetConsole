@@ -42,3 +42,11 @@ it('encodes only explicit distinct multi-address QP/HB targets and never widens 
   expect(()=>v2UnattendedHistoryDownloadRequest({...base,operation:'QUICK_PING',targets:[targets[0]!,targets[0]!]})).toThrow('多地址')
   expect(()=>v2UnattendedHistoryDownloadRequest({...base,operation:'QUICK_PING',targets,deviceId:'17'})).toThrow('多地址')
 })
+
+it('makes a single combined probe request requiring explicit address pairs, without site-wide Syslog',()=>{
+  const targets=[{deviceId:'17',addressId:'13'},{deviceId:'17',addressId:'14'}]
+  expect(v2UnattendedHistoryDownloadRequest({...base,operation:'PROBE_COMBINED',targets}).query).toEqual({
+    site_id:base.siteId,requested_launch_id:base.launchId,operation:'PROBE_COMBINED',format:'json',from_at:base.from,before_at:base.before,
+    targets:'[["17","13"],["17","14"]]'})
+  expect(()=>v2UnattendedHistoryDownloadRequest({...base,operation:'PROBE_COMBINED',deviceId:'17',addressId:'13'})).toThrow('明确选择')
+})

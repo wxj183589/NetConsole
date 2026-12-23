@@ -97,10 +97,9 @@ const multiQueryTargets=computed(() => {
 function queryMulti(){clearHistory();if(multiQueryTargets.value.length)multiQueryOpen.value=true}
 async function exportMultiHistory(combinedProbes=false){
   const requested=multiExportSelection.value
-  if(!requested||!visible||exporting.value||catalogLoading.value||combinedProbes&&!multiOtherProbe.value)return
+  if(!requested||!visible||exporting.value||catalogLoading.value)return
   const generation=exportGeneration
-  const includeOther=multiOtherProbe.value
-  const stillCurrent=()=>visible&&exportGeneration===generation&&multiExportSelection.value===requested&&(!combinedProbes||multiOtherProbe.value===includeOther)
+  const stillCurrent=()=>visible&&exportGeneration===generation&&multiExportSelection.value===requested
     && trustedScope()?.siteId===requested.siteId&&trustedScope()?.launchId===requested.launchId
   if(!stillCurrent())return
   exporting.value=true;exportNotice.value=''
@@ -713,7 +712,7 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       </template>
       <el-button v-if="multiTargets.length" :disabled="!multiExportSelection || catalogLoading" @click="queryMulti">查询多地址时间轴</el-button>
       <el-button v-if="multiTargets.length" :disabled="!multiExportSelection || catalogLoading || exporting" :loading="exporting" @click="exportMultiHistory(false)">导出所选多地址 Raw/Facts</el-button>
-      <el-button v-if="multiTargets.length && multiOtherProbe" :disabled="!multiExportSelection || catalogLoading || exporting" :loading="exporting" @click="exportMultiHistory(true)">联合导出快速 Ping + Heartbeat</el-button>
+      <el-button v-if="multiTargets.length" :disabled="!multiExportSelection || catalogLoading || exporting" :loading="exporting" @click="exportMultiHistory(true)">联合导出快速 Ping + Heartbeat</el-button>
       <p v-if="multiTargets.length">先停止采集再导出。全部范围统一核验证据；不会将已显示页或部分成功记录冒充完整导出。无事实记录不代表丢包；工程归属不代表历史位置。</p>
     </section>
     <GroundNativeMultiAddressHistory v-if="multiQueryOpen && multiQueryTargets.length" :targets="multiQueryTargets" @detail="readHistoryFact" @nearby="showNearbyLogs" @clear-detail="clearFacts();clearNearbyLogs()" />

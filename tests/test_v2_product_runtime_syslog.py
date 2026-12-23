@@ -351,7 +351,7 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
                 raise AssertionError("concurrent listener did not submit its second message")
             kwargs["persist_timed_output"](
                 f'{{"resp":{{"host":"127.0.0.1","seq":{seq},"rtt":12.25}}}}'.encode(),
-                _STAMP, kwargs["timeout_ms"],
+                _RAW_TIME, kwargs["timeout_ms"],
             )
             (entered if seq == 1 else second_probe).set()
         assert kwargs["stop_event"].wait(15)
@@ -455,6 +455,31 @@ def test_unattended_start_three_native_sources_share_only_current_launch_guard(m
             assert heartbeat_facts.status_code == 200, heartbeat_facts.text
             assert heartbeat_facts.json()["count"] == 2
             assert {row["address_id"] for row in heartbeat_facts.json()["facts"]} == {22}
+            combined_params={"site_id":scope["site_id"],"requested_launch_id":scope["launch_id"],
+                "operation":"PROBE_COMBINED","from_at":"2026-12-20T16:01:00.000Z","before_at":"2026-12-20T16:01:02.000Z",
+                "targets":json.dumps([["11","22"],["33","23"]])}
+            combined=client.get(url+"unattended/history/export",params=combined_params,headers=headers)
+            assert combined.status_code==200,combined.text
+            assert int(combined.headers["content-length"])==len(combined.content)
+            doc=combined.json()
+            assert doc["operations"]==["QUICK_PING","HEARTBEAT"] and doc["coverage_scope"]=="EXPLICIT_PROBE_TARGETS_ONLY"
+            assert doc["summary"]=={"items":4,"facts":8,"complete_committed_range":True,"targets":[
+                {"operation":"QUICK_PING","device_id":11,"address_id":22,"facts":3},
+                {"operation":"QUICK_PING","device_id":33,"address_id":23,"facts":3},
+                {"operation":"HEARTBEAT","device_id":11,"address_id":22,"facts":2},
+                {"operation":"HEARTBEAT","device_id":33,"address_id":23,"facts":0}]}
+            assert {item["task"]["operation"] for item in doc["items"]}=={"QUICK_PING","HEARTBEAT"}
+            missing=client.get(url+"unattended/history/export",params={k:v for k,v in combined_params.items() if k!="targets"},headers=headers)
+            assert missing.status_code==400 and "content-disposition" not in missing.headers
+            raw_path=next((leaf/"raw"/"heartbeat").glob("run-*/1.raw"))
+            original_bytes=raw_path.read_bytes()
+            raw_path.write_bytes(original_bytes+b"corrupt")
+            try:
+                rejected=client.get(url+"unattended/history/export",params=combined_params,headers=headers)
+                assert rejected.status_code>=400 and "content-disposition" not in rejected.headers
+            finally:
+                raw_path.write_bytes(original_bytes)
+            assert client.get(url+"unattended/history/export",params=combined_params,headers=headers).content==combined.content
         for item in completed["items"]:
             prior = client.get(url+"quick-ping/batch/history",params=scope|{"task_id":item["task_id"],"session_id":item["session_id"]},headers=headers)
             if cancel_batch:

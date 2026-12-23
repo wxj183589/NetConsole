@@ -899,3 +899,18 @@ it('passes actual additional selected sources into multi-address timeline and ne
   expect(wrapper.find('[aria-label="同地址附近 Syslog"]').exists()).toBe(false)
   wrapper.unmount()
 })
+
+it('exports both verified probe sources together only after an explicit combined export click',async()=>{
+  mocks.ready.mockResolvedValue({...wire,status:'ready',profile:'persistent-readonly',model:'netconsole-v2-integer',schema_version:1,enrolled_history_read:true})
+  const wrapper=open();await flushPromises()
+  wrapper.findAllComponents({name:'ElSelect'})[1]!.vm.$emit('update:modelValue','17');await flushPromises()
+  wrapper.findAllComponents({name:'ElSelect'})[2]!.vm.$emit('update:modelValue','13');await flushPromises()
+  const button=(label:string)=>wrapper.findAll('button').find(item=>item.text()===label)!
+  await button('加入多地址范围').trigger('click')
+  wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]);await flushPromises()
+  await button('联合导出快速 Ping + Heartbeat').trigger('click');await flushPromises()
+  expect(mocks.download).toHaveBeenCalledOnce()
+  expect(mocks.download.mock.calls[0]?.[0].query).toMatchObject({operation:'PROBE_COMBINED',targets:'[["17","13"]]'})
+  expect(wrapper.text()).toContain('Quick Ping + Heartbeat 联合 Raw/Facts 对账文件已保存')
+  wrapper.unmount()
+})
