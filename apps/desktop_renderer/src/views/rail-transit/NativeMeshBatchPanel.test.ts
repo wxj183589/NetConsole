@@ -1,0 +1,76 @@
+// @vitest-environment happy-dom
+import { defineComponent } from 'vue'
+import { flushPromises, shallowMount } from '@vue/test-utils'
+import { afterEach, expect, it, vi } from 'vitest'
+import { clearSiteContext, setActiveSiteContext, setSiteContextMode } from '../../stores/siteContext'
+import NativeMeshBatchPanel from './NativeMeshBatchPanel.vue'
+
+const mocks = vi.hoisted(() => ({
+  getDetail: vi.fn(),
+  start: vi.fn(),
+}))
+vi.mock('../../api/v2IntegerCatalog', async original => ({
+  ...await original<typeof import('../../api/v2IntegerCatalog')>(),
+  getIntegerCatalogDevice: mocks.getDetail,
+}))
+vi.mock('../../api/v2MeshBatch', async original => ({
+  ...await original<typeof import('../../api/v2MeshBatch')>(),
+  startMeshBatch: mocks.start,
+}))
+vi.mock('../../platform/runtime', async original => ({
+  ...await original<typeof import('../../platform/runtime')>(),
+  getRuntimeConfig: () => ({ integerPersistentReadOnly: { siteId: '41', launchId: 'a'.repeat(32) } }),
+}))
+
+const ElSelect = defineComponent({
+  props: { modelValue: { type: [String, Array], default: undefined } },
+  emits: ['update:modelValue'],
+  template: '<div><slot /></div>',
+})
+const ElButton = defineComponent({
+  props: { disabled: Boolean, loading: Boolean },
+  emits: ['click'],
+  template: '<button :disabled="disabled" @click="$emit(\'click\')"><slot /></button>',
+})
+const ElOption = defineComponent({ props: { label: String }, template: '<span>{{ label }}</span>' })
+const ElTag = defineComponent({ template: '<span><slot /></span>' })
+
+afterEach(() => {
+  clearSiteContext(); setSiteContextMode('legacy'); vi.resetAllMocks()
+})
+
+it('resolves selected AC targets in bounded waves and submits one batch with per-target statuses', async () => {
+  setSiteContextMode('v2-product')
+  setActiveSiteContext({ site_id: '41', revision: 'a'.repeat(32), display_name: 'fixture' })
+  mocks.getDetail.mockImplementation(async (_site: string, id: string) => ({
+    site_id: '41', launch_id: 'a'.repeat(32),
+    device: { device_id: id, name: `AC-${id}`, kind: 'ac', retired: false },
+    addresses: { items: [{ address_id: `${Number(id) + 20}`, role: 'PRIMARY', address: `192.0.2.${id}` }], has_more: false, next_cursor: null },
+  }))
+  mocks.start.mockResolvedValue({ status: 'partial', items: [
+    { device_id: '1', address_id: '21', role: 'PRIMARY', address: '192.0.2.1', status: 'observed' },
+    { device_id: '2', address_id: '22', role: 'PRIMARY', address: '192.0.2.2', status: 'raw_only' },
+  ] })
+  const wrapper = shallowMount(NativeMeshBatchPanel, {
+    props: {
+      operation: 'ac-mesh-link', kind: 'ac', runtimeMode: true,
+      devices: [{ device_id: '1', name: 'AC-1', kind: 'ac', org_id: null, retired: false }, { device_id: '2', name: 'AC-2', kind: 'ac', org_id: null, retired: false }],
+    },
+    global: { stubs: { ElSelect, ElButton, ElOption, ElAlert: true, ElTag } },
+  })
+  try {
+    const selects = wrapper.findAllComponents(ElSelect)
+    await selects[0]!.vm.$emit('update:modelValue', ['1', '2'])
+    await flushPromises()
+    expect(mocks.getDetail).toHaveBeenCalledTimes(2)
+    expect(wrapper.findAllComponents(ElSelect)).toHaveLength(3)
+    await wrapper.find('[data-testid="native-mesh-batch-start"]').trigger('click')
+    await flushPromises()
+    expect(mocks.start).toHaveBeenCalledExactlyOnceWith({ operation: 'ac-mesh-link', targets: [
+      { device_id: '1', address_id: '21', role: 'PRIMARY', address: '192.0.2.1' },
+      { device_id: '2', address_id: '22', role: 'PRIMARY', address: '192.0.2.2' },
+    ] })
+    expect(wrapper.text()).toContain('observed')
+    expect(wrapper.text()).toContain('raw_only')
+  } finally { wrapper.unmount() }
+})

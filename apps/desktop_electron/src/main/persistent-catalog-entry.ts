@@ -12,6 +12,9 @@ import {
   type V2SwitchBatchRequest,
   type V2SwitchBatchResult,
   type V2SwitchBatchTarget,
+  type V2MeshBatchRequest,
+  type V2MeshBatchResult,
+  type V2MeshBatchTarget,
   type WorkspaceWindowSnapshot,
 } from '../shared/bridge'
 import { validateClipboardText, validateRendererReadyReport, validateWorkspaceWindowSnapshot } from '../shared/validation'
@@ -37,6 +40,7 @@ import { GrantedPathRegistry } from './path-access'
 import { validatePersistentArtifactRequest } from './persistent-artifact-download'
 import { installWindowSecurity, isTrustedRendererSender, secureWebPreferences } from './security'
 import { runSwitchBatchInWaves } from './switch-batch'
+import { runMeshBatchInWaves } from './mesh-batch'
 
 /** Both source and packaged launchers use the fixed per-user operator authority.
  *  The packaged launcher receives only the fixed package-owned Backend path. */
@@ -50,6 +54,7 @@ const configBatchChannel = 'netconsole:v2-catalog:config-batch'
 const opticalBatchChannel = 'netconsole:v2-catalog:optical-batch'
 const acResourceBatchChannel = 'netconsole:v2-catalog:ac-resource-batch'
 const switchBatchChannel = 'netconsole:v2-catalog:switch-batch'
+const meshBatchChannel = 'netconsole:v2-catalog:mesh-batch'
 const recoverNativeCollectionChannel = 'netconsole:v2-catalog:recover-collection'
 const localSshChannel = 'netconsole:v2-catalog:configure-ssh'
 const nativeTerminalChannel = 'netconsole:v2-catalog:native-terminal'
@@ -1219,6 +1224,58 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
     try { return await pending }
     finally { if (fileActionPending === pending) fileActionPending = undefined }
   })
+  ipcMain.handle(meshBatchChannel, async (event, value: unknown): Promise<V2MeshBatchResult> => {
+    requireShell(event)
+    if (surface !== 'product' || owned.copyReadonly || fileActionPending || !value || typeof value !== 'object') {
+      return { status: 'failed', items: [] }
+    }
+    const request = value as Record<string, unknown>
+    if (Object.keys(request).sort().join(',') !== 'operation,targets'
+      || (request.operation !== 'mr-mesh-link' && request.operation !== 'ac-mesh-link')
+      || !owned.runtimeCollectionOperations?.includes(request.operation as V2NativeCollectionOperation)
+      || !Array.isArray(request.targets) || request.targets.length < 1 || request.targets.length > 64) {
+      return { status: 'failed', items: [] }
+    }
+    const validId = (id: unknown): id is string => typeof id === 'string'
+      && /^[1-9][0-9]{0,18}$/.test(id) && BigInt(id) <= 9223372036854775807n
+    const targets: V2MeshBatchTarget[] = []
+    const devices = new Set<string>()
+    for (const candidate of request.targets) {
+      if (!candidate || typeof candidate !== 'object'
+        || Object.keys(candidate).sort().join(',') !== 'address,address_id,device_id,role'
+        || !validId(candidate.device_id) || !validId(candidate.address_id)
+        || devices.has(candidate.device_id) || !['PRIMARY', 'BACKUP'].includes(candidate.role as string)
+        || typeof candidate.address !== 'string' || candidate.address.length > 45
+        || !/^[0-9a-fA-F:.]+$/.test(candidate.address)) {
+        return { status: 'failed', items: [] }
+      }
+      devices.add(candidate.device_id as string)
+      targets.push({
+        device_id: candidate.device_id as string,
+        address_id: candidate.address_id as string,
+        role: candidate.role as V2MeshBatchTarget['role'],
+        address: candidate.address as string,
+      })
+    }
+    const operation = request.operation as V2MeshBatchRequest['operation']
+    const pending = (async (): Promise<V2MeshBatchResult> => {
+      const choice = await dialog.showMessageBox(window, {
+        type: 'question', title: operation === 'mr-mesh-link' ? 'MR Mesh-Link 批量采集' : 'AC Mesh-Link 批量采集',
+        message: `当前局点已选 ${targets.length} 个 ${operation === 'mr-mesh-link' ? 'MR' : 'AC'} 目标`,
+        detail: `Renderer 将一次提交这些目标；每个目标仍由现有正式 native owner、Scheduler、Raw/Facts/Tasks/History 链路独立负责。
+仅使用所选管理地址的本机加密 SSH 凭据，不自动替换地址；批次按每波最多 2 个目标有界执行。
+${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PRIMARY' ? '主用' : '备用'}`).join('\n')}${targets.length > 20 ? `\n另有 ${targets.length - 20} 个目标。` : ''}`,
+        buttons: ['使用所选地址并采集', '取消'], defaultId: 1, cancelId: 1,
+      })
+      if (!isCurrent() || choice.response !== 0) return { status: 'failed', items: [] }
+      return runMeshBatchInWaves(targets, target => runOrdinaryNativeCollection({
+        operation, deviceId: target.device_id, addressId: target.address_id,
+      }))
+    })()
+    fileActionPending = pending
+    try { return await pending }
+    finally { if (fileActionPending === pending) fileActionPending = undefined }
+  })
   ipcMain.handle(localSshChannel, async (event, value: unknown) => {
     requireShell(event)
     if (surface !== 'product' || owned.copyReadonly || !owned.localSshStatus || !owned.saveLocalSsh || !owned.resetLocalSsh
@@ -1436,6 +1493,7 @@ ${targets.slice(0, 20).map(target => `${target.address} · ${target.role === 'PR
     ipcMain.removeHandler(nativeCollectionChannel)
     ipcMain.removeHandler(opticalBatchChannel)
     ipcMain.removeHandler(switchBatchChannel)
+    ipcMain.removeHandler(meshBatchChannel)
     ipcMain.removeHandler(configBatchChannel)
     ipcMain.removeHandler(recoverNativeCollectionChannel)
     ipcMain.removeHandler(localSshChannel)
