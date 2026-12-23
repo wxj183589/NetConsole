@@ -2707,9 +2707,7 @@ def _ensure_completed_mr_mesh_history(host, rows):
     with closing(host._open("history")) as db:
         _qualify(db, host.site_id)
         existing = tuple(db.execute(_READ, rows[0][:2]).fetchall())
-    if existing and existing != rows:
-        read_mr_mesh_observations(host, rows)
-    if not existing:
+    if existing != rows:
         if publish_mr_mesh_observations(host, rows) != len(rows):
             raise ValueError("MR Mesh-Link History recovery count differs")
     read_mr_mesh_observations(host, rows)
@@ -2724,9 +2722,7 @@ def _ensure_completed_ac_mesh_history(host, rows):
     with closing(host._open("history")) as db:
         _qualify(db, host.site_id)
         existing = tuple(db.execute(_READ, rows[0][:2]).fetchall())
-    if existing and existing != rows:
-        read_ac_mesh_observations(host, rows)
-    if not existing:
+    if existing != rows:
         if publish_ac_mesh_observations(host, rows) != len(rows):
             raise ValueError("AC Mesh-Link History recovery count differs")
     read_ac_mesh_observations(host, rows)

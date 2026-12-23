@@ -172,7 +172,7 @@ def test_duplicate_machine_import_recovers_missing_ac_history_but_rejects_partia
             "UPDATE ac_mesh_link_observations SET rssi=? WHERE session_id=? AND sequence=? AND ordinal=?",
             (-99, local_session, 1, 1),
         )
-    with pytest.raises(ValueError, match="committed observations differ"):
+    with pytest.raises(ValueError, match="response identity conflicts"):
         transfer.import_machine_return(
             receiver, package, source_id=source, generation_id=generation, allowed_operations=scope,
         )
