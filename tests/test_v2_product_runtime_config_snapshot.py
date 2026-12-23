@@ -47,6 +47,13 @@ def test_runtime_config_exact_private_prepare_raw_facts_and_rejected_capture(ord
         shutil.copyfile(site.directory/name,backup/name)
     upgrade_stopped_config_schema(stopped,backup_root=backup,recheck_stopped=lambda:True)
     require_config_snapshot_schema(stopped)
+    # New native launch owns the already-upgraded SAME old site; do not
+    # reuse the prior runtime's in-memory admission state.
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    old_runtime=f.runtime
+    f.launch="e"*32
+    f.runtime=ProductRuntimeAdmission(old_runtime._selection,old_runtime._receipt,f.launch)
+    assert f.runtime.local_source_state()=="READY"
     device=site.register_device("Config switch",kind="switch")
     primary=site.register_management_address(device,"PRIMARY","192.0.2.81")
     backup=site.register_management_address(device,"BACKUP","192.0.2.82")
@@ -133,3 +140,21 @@ def test_runtime_config_exact_private_prepare_raw_facts_and_rejected_capture(ord
     assert "synthetic" not in output.getvalue()
     owner.request_shutdown()
     assert owner.shutdown_drained
+
+    # Actual cold native Catalog launch after first capture: a fresh runtime
+    # and authentic session token, same persisted site and selected identity.
+    cold_launch="f"*32
+    cold_runtime=ProductRuntimeAdmission(f.runtime._selection,f.runtime._receipt,cold_launch)
+    cold_owner=owner_module.ProductRuntimeConfigSnapshotCoordinator(cold_runtime,"CONFIG_SNAPSHOT",budget=budget,
+        sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
+    with product.open_v2_persistent_catalog(cold_runtime.enrollment,session_token="d"*32,launch_id=cold_launch,
+        live_static_enrollment=cold_runtime.live_static_enrollment,runtime_admission=cold_runtime,
+        runtime_finite_owners={"CONFIG_SNAPSHOT":cold_owner}) as reopened:
+      with TestClient(reopened) as client:
+        reopened_params=params|{"requested_launch_id":cold_launch}
+        reopened_headers={DESKTOP_SESSION_HEADER:"d"*32}
+        history=client.get(path,params=reopened_params,headers=reopened_headers)
+        assert history.status_code==200,history.text
+        assert {row["outcome"] for row in history.json()["items"]}=={"OBSERVED","RAW_ONLY"}
+        payload=client.get(path+"/"+first["task_id"],params=reopened_params,headers=reopened_headers)
+        assert payload.status_code==200 and payload.json()["running"]==body["running"]
