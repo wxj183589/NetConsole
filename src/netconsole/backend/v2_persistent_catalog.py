@@ -1026,11 +1026,18 @@ def open_v2_persistent_catalog(
                     headers=_NO_STORE,
                 ) from exc
 
-        from netconsole.repositories.v2_persistent_rail_placement import read_rail_placements, add_rail_placement, register_rail_placement_segment
+        from netconsole.repositories.v2_persistent_rail_placement import (
+            read_rail_placements,
+            add_rail_placement,
+            register_rail_placement_segment,
+            replace_rail_placement,
+            remove_rail_placement,
+        )
 
-        def rail_placement_scope(request, response, site_id, requested_launch_id):
+        def rail_placement_scope(request, response, site_id, requested_launch_id, extra_query_keys=()):
             scope(site_id,response)
-            if requested_launch_id != launch_id or sorted(key for key,_ in request.query_params.multi_items()) != ["requested_launch_id","site_id"]:
+            expected_keys=sorted(["requested_launch_id","site_id",*extra_query_keys])
+            if requested_launch_id != launch_id or sorted(key for key,_ in request.query_params.multi_items()) != expected_keys:
                 raise HTTPException(409,"rail placement scope changed",headers=_NO_STORE)
 
         @app.get("/api/v2/integer/catalog/rail-placement")
@@ -1064,6 +1071,49 @@ def open_v2_persistent_catalog(
             except (ValueError,LookupError):
                 raise HTTPException(400,"registered active AP and station segment required",headers=_NO_STORE) from None
             return {**binding,"created":created,**data}
+
+        @app.patch("/api/v2/integer/catalog/rail-placement")
+        def patch_rail_placement(request: Request,response: Response,site_id: str,requested_launch_id: str,payload: object=Body(...)):
+            rail_placement_scope(request,response,site_id,requested_launch_id)
+            writer=write_scope(site_id,response,metadata=True)
+            if writer is not runtime_metadata:
+                raise HTTPException(403,"ordinary engineering writer unavailable",headers=_NO_STORE)
+            required={"device_id","expected_segment_id","replacement_device_id","replacement_segment_id"}
+            if type(payload) is not dict or set(payload)!=required or any(type(v) is not str for v in payload.values()):
+                raise HTTPException(422,"exact previous and replacement AP interval association required",headers=_NO_STORE)
+            try:
+                old_device=_optional_id(payload["device_id"])
+                old_segment=_optional_id(payload["expected_segment_id"])
+                new_device=_optional_id(payload["replacement_device_id"])
+                new_segment=_optional_id(payload["replacement_segment_id"])
+                mutate(writer,lambda current:replace_rail_placement(current,old_device,old_segment,new_device,new_segment))
+                with runtime_metadata.hold_site() as (current,_,__):
+                    data=read_rail_placements(current)
+                old_pair={"device_id":encode_id(old_device),"segment_id":encode_id(old_segment)}
+                new_pair={"device_id":encode_id(new_device),"segment_id":encode_id(new_segment)}
+                if (old_pair != new_pair and old_pair in data["placements"]) or new_pair not in data["placements"]:
+                    raise ValueError("rail placement replacement readback mismatch")
+            except ValueError as exc:
+                raise HTTPException(409,"rail placement changed or replacement is invalid",headers=_NO_STORE) from exc
+            return {**binding,**data}
+
+        @app.delete("/api/v2/integer/catalog/rail-placement")
+        def delete_rail_placement(request: Request,response: Response,site_id: str,requested_launch_id: str,device_id: str,segment_id: str):
+            rail_placement_scope(request,response,site_id,requested_launch_id,("device_id","segment_id"))
+            writer=write_scope(site_id,response,metadata=True)
+            if writer is not runtime_metadata:
+                raise HTTPException(403,"ordinary engineering writer unavailable",headers=_NO_STORE)
+            try:
+                ap_identity,segment_identity=_optional_id(device_id),_optional_id(segment_id)
+                removed=mutate(writer,lambda current:remove_rail_placement(current,ap_identity,segment_identity))
+                with runtime_metadata.hold_site() as (current,_,__):
+                    data=read_rail_placements(current)
+                pair={"device_id":encode_id(ap_identity),"segment_id":encode_id(segment_identity)}
+                if pair in data["placements"]:
+                    raise ValueError("rail placement removal readback mismatch")
+            except ValueError as exc:
+                raise HTTPException(409,"rail placement changed or removal could not be verified",headers=_NO_STORE) from exc
+            return {**binding,"removed":removed,**data}
 
         @app.post("/api/v2/integer/catalog/rail-placement/segments")
         def create_rail_placement_segment(request: Request,response: Response,site_id: str,requested_launch_id: str,payload: object=Body(...)):

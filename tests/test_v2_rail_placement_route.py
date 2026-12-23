@@ -91,3 +91,33 @@ def test_rail_placement_explicit_registered_segment_and_cold_read(admitted):
 
 
     assert all(p.read_bytes()==old for p,old in untouched.items())
+
+
+def test_rail_placement_replace_and_remove_exact_references(admitted):
+    owner=admitted.owner
+    with owner.metadata_writer().open(runtime=owner) as session:
+        start=session.mutate(lambda s:s.register_organization("A","station",admitted.line))
+        end=session.mutate(lambda s:s.register_organization("B","station",admitted.line))
+        ap=session.mutate(lambda s:s.save_device("AP1",kind="fit_ap",org_id=start,primary_address="192.0.2.31"))
+        other_ap=session.mutate(lambda s:s.save_device("AP2",kind="fit_ap",org_id=end,primary_address="192.0.2.32"))
+        segment=session.mutate(lambda s:s.register_rail_segment(start,end,"UP"))
+        other_segment=session.mutate(lambda s:s.register_rail_segment(end,start,"DOWN"))
+    headers={"x-netconsole-session":"a"*32}
+    path="/api/v2/integer/catalog/rail-placement"
+    scope={"site_id":"8","requested_launch_id":owner.launch_id}
+    with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,
+        runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app,TestClient(app) as client:
+        first={"device_id":str(ap),"segment_id":str(segment)}
+        assert client.put(path,params=scope,headers=headers,json=first).status_code==200
+        replacement={"device_id":str(ap),"expected_segment_id":str(segment),
+                     "replacement_device_id":str(other_ap),"replacement_segment_id":str(other_segment)}
+        moved=client.patch(path,params=scope,headers=headers,json=replacement)
+        assert moved.status_code==200,moved.text
+        assert moved.json()["placements"]==[{"device_id":other_ap,"segment_id":other_segment}]
+        assert client.patch(path,params=scope,headers=headers,json=replacement).status_code==409
+        assert client.delete(path,params=scope|{"device_id":str(other_ap),"segment_id":str(other_segment)},headers=headers).status_code==200
+        assert client.delete(path,params=scope|{"device_id":str(other_ap),"segment_id":str(other_segment)},headers=headers).json()["removed"] is False
+        current=client.get(path,params=scope,headers=headers).json()
+        assert current["placements"]==[]
+        assert [row["device_id"] for row in current["aps"]]==[ap,other_ap]
+        assert [row["segment_id"] for row in current["segments"]]==[segment,other_segment]

@@ -2,17 +2,19 @@
 import { computed, onMounted, onBeforeUnmount, ref, shallowRef } from 'vue'
 import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
 import { getIntegerRuntimeReady } from '../../api/v2IntegerCatalog'
-import { getRailPlacement, addRailPlacement, registerRailSegment, type RailPlacement, type RailPlacementScope } from '../../api/v2RailPlacement'
+import { useConfirm } from '../../components/feedback/useConfirm'
+import { getRailPlacement, addRailPlacement, removeRailPlacement, replaceRailPlacement, registerRailSegment, type RailPlacement, type RailPlacementScope } from '../../api/v2RailPlacement'
 import RailPlacementImportDialog from "./RailPlacementImportDialog.vue"
-import RailApDesignRecordTable from '../../components/rail-transit/RailApDesignRecordTable.vue'
-import type { DesignField } from '../../components/rail-transit/railApDesignFields'
 
+const {confirm}=useConfirm()
 const data=shallowRef<RailPlacement>()
 const scope=shallowRef<RailPlacementScope>()
 const importOpen=ref(false)
 const editable=ref(false),busy=ref(false),error=ref(''),notice=ref('')
 const station=ref(''),direction=ref(''),segment=ref(''),ap=ref('')
 const showRegister=ref(false),startStation=ref(''),endStation=ref(''),newDirection=ref('')
+const editingPlacement=shallowRef<{device_id:string;segment_id:string}>()
+const replacementAp=ref(''),replacementSegment=ref('')
 let request:AbortController|undefined
 let unsubscribe:(()=>void)|undefined
 function clear() {
@@ -20,6 +22,7 @@ function clear() {
   request?.abort();request=undefined;data.value=undefined;scope.value=undefined;editable.value=false;busy.value=false
   station.value='';direction.value='';segment.value='';ap.value='';notice.value=''
   showRegister.value=false;startStation.value='';endStation.value='';newDirection.value=''
+  editingPlacement.value=undefined;replacementAp.value='';replacementSegment.value=''
 }
 function matches(current:RailPlacementScope) {
   const active=getRuntimeConfig().integerPersistentReadOnly
@@ -60,7 +63,6 @@ const rows=computed<Row[]>(()=> {
     return s?[{name:apNames.value.get(p.device_id)||'',interval:segmentNames.value.get(p.segment_id)||'',direction:directionLabel(s.direction),key:`${p.device_id}:${p.segment_id}`}]:[]
   })
 })
-const fields:DesignField<Row>[]=[{key:'name',label:'AP 名称'},{key:'interval',label:'已确认区间'},{key:'direction',label:'方向'}]
 const already=computed(()=>data.value?.placements.some(p=>p.device_id===ap.value&&p.segment_id===segment.value))
 async function save() {
   const current=scope.value
@@ -70,6 +72,39 @@ async function save() {
     const value=await addRailPlacement(current,ap.value,segment.value)
     if(scope.value!==current||!matches(current)) return
     data.value=value;notice.value='已保存并重新读取工程关联'
+  } catch(cause) {if(scope.value===current) error.value=String(cause)}
+  finally {if(scope.value===current)busy.value=false}
+}
+function beginEditPlacement(row:Row) {
+  const [deviceId,segmentId]=row.key.split(':')
+  if(!editable.value||busy.value||!data.value||!data.value.aps.some(a=>a.device_id===deviceId)||!data.value.segments.some(s=>s.segment_id===segmentId)) return
+  editingPlacement.value={device_id:deviceId!,segment_id:segmentId!}
+  replacementAp.value=deviceId!
+  replacementSegment.value=segmentId!
+}
+function cancelEditPlacement() {editingPlacement.value=undefined;replacementAp.value='';replacementSegment.value=''}
+async function saveEditPlacement() {
+  const current=scope.value,prior=editingPlacement.value,deviceId=replacementAp.value,segmentId=replacementSegment.value
+  if(!current||!prior||!matches(current)||!editable.value||busy.value||!data.value?.aps.some(a=>a.device_id===deviceId)||!data.value.segments.some(s=>s.segment_id===segmentId)) return
+  busy.value=true;error.value='';notice.value=''
+  try {
+    const value=await replaceRailPlacement(current,prior.device_id,prior.segment_id,deviceId,segmentId)
+    if(scope.value!==current||!matches(current)) return
+    data.value=value;cancelEditPlacement();notice.value='布点关联已更新并重新读取'
+  } catch(cause) {if(scope.value===current) error.value=String(cause)}
+  finally {if(scope.value===current)busy.value=false}
+}
+async function removePlacement(row:Row) {
+  const current=scope.value,[deviceId,segmentId]=row.key.split(':')
+  if(!current||!matches(current)||!editable.value||busy.value||!data.value?.placements.some(p=>p.device_id===deviceId&&p.segment_id===segmentId)) return
+  if(!await confirm({type:'WARNING',title:'移除 AP 布点关联',message:`仅移除「${row.name}」与「${row.interval}」的工程关联；不会删除 AP 或区间。`,confirmText:'确认移除'})) return
+  if(scope.value!==current||!matches(current)) return
+  busy.value=true;error.value='';notice.value=''
+  try {
+    const value=await removeRailPlacement(current,deviceId!,segmentId!)
+    if(scope.value!==current||!matches(current)) return
+    data.value=value;if(editingPlacement.value?.device_id===deviceId&&editingPlacement.value.segment_id===segmentId)cancelEditPlacement()
+    notice.value='布点关联已移除，AP 与区间资源已保留'
   } catch(cause) {if(scope.value===current) error.value=String(cause)}
   finally {if(scope.value===current)busy.value=false}
 }
@@ -115,7 +150,24 @@ onBeforeUnmount(()=>{unsubscribe?.();clear()})
       </div>
       <p v-if="!editable">当前局点仅允许读取工程关联。</p>
       <p v-if="already">所选 AP 与区间已关联。</p>
-      <RailApDesignRecordTable table-id="ap-design-native-associations" title="已保存区间布点" :rows="rows" :fields="fields" :editable="false" :row-key="(row:Row)=>row.key"/>
+      <div v-if="editingPlacement" class="placement-controls" data-testid="placement-editor">
+        <strong>修改既有布点关联</strong>
+        <label>改为 AP <select v-model="replacementAp" :disabled="busy"><option v-for="a in data.aps" :key="a.device_id" :value="a.device_id">{{apLabel(a)}}</option></select></label>
+        <label>改为区间 <select v-model="replacementSegment" :disabled="busy"><option v-for="s in data.segments" :key="s.segment_id" :value="s.segment_id">{{segmentNames.get(s.segment_id)}}</option></select></label>
+        <el-button type="primary" :disabled="busy" @click="saveEditPlacement">保存关联修改</el-button>
+        <el-button :disabled="busy" @click="cancelEditPlacement">取消</el-button>
+      </div>
+      <section class="association-list" aria-label="已保存区间布点">
+        <h3>已保存区间布点</h3>
+        <p v-if="!rows.length">当前筛选范围内没有已保存布点关联。</p>
+        <div v-for="row in rows" :key="row.key" class="association-row">
+          <span>{{row.name}} · {{row.interval}} · {{row.direction}}</span>
+          <div v-if="editable" class="heading-actions">
+            <el-button :disabled="busy" @click="beginEditPlacement(row)">修改关联</el-button>
+            <el-button type="danger" plain :disabled="busy" @click="removePlacement(row)">移除关联</el-button>
+          </div>
+        </div>
+      </section>
     </template>
   </section>
 </template>
@@ -124,4 +176,7 @@ onBeforeUnmount(()=>{unsubscribe?.();clear()})
 .design-header,.placement-controls{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
 .placement-controls label{display:flex;gap:6px;align-items:center}
 .placement-controls select{max-width:320px;color:var(--nc-text-primary);background:var(--nc-surface)}
+.association-list{display:flex;flex-direction:column;gap:8px;min-width:0}
+.association-list h3{margin:0;font-size:14px}
+.association-row{display:flex;justify-content:space-between;align-items:center;gap:10px;padding:8px 10px;border-bottom:1px solid var(--nc-divider)}
 </style>
