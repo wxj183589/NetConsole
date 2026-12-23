@@ -128,6 +128,8 @@ type V2TaskRow = {
   label: string
   state: string
   result: string
+  factCount?: number | null
+  rawReceiptSha256?: string | null
   replayRaw: boolean
   sessionId?: string
   operation?: string
@@ -139,21 +141,23 @@ const v2TaskRows = computed<V2TaskRow[]>(() => {
   const rows: V2TaskRow[] = []
   const quickPing = snapshot.quick_ping_task.task
   if (quickPing) rows.push({
-    taskId: String(quickPing.task_id), label: 'Quick Ping',
+    taskId: String(quickPing.task_id), sessionId: String(quickPing.session_id), label: 'Quick Ping',
     state: quickPing.persisted_state,
     result: quickPing.fact_evidence === 'VERIFIED' ? '结果已验证' : quickPing.fact_evidence === 'UNCONFIRMED' ? '结果未确认' : '尚未完成',
+    factCount: quickPing.verified_facts, rawReceiptSha256: quickPing.raw_receipt_sha256,
     replayRaw: false,
   })
-  for(const task of snapshot.quick_ping_batch_tasks||[])rows.push({taskId:String(task.task_id),sessionId:String(task.session_id),operation:task.operation,label:"Quick Ping",state:task.state,result:task.native_outcome,replayRaw:false,cancelable:task.individual_cancel_available})
-  for(const task of snapshot.optical_tasks||[])rows.push({taskId:String(task.task_id),sessionId:String(task.session_id),operation:task.operation,label:'FIT-AP 光衰',state:task.state,result:task.outcome||'NOT_COMPLETED',replayRaw:task.outcome==='OBSERVED'||task.outcome==='RAW_ONLY',cancelable:task.individual_cancel_available})
-  for(const task of snapshot.switch_port_tasks||[])rows.push({taskId:String(task.task_id),sessionId:String(task.session_id),operation:task.operation,label:'交换机端口 · '+task.target.address+(task.target.role==='BACKUP'?'（备用）':'（主用）'),state:task.state,result:task.outcome||'NOT_COMPLETED',replayRaw:task.outcome==='OBSERVED'||task.outcome==='RAW_ONLY',cancelable:task.individual_cancel_available})
+  for(const task of snapshot.quick_ping_batch_tasks||[])rows.push({taskId:String(task.task_id),sessionId:String(task.session_id),operation:task.operation,label:"Quick Ping",state:task.state,result:task.native_outcome,factCount:task.fact_count,rawReceiptSha256:task.raw_receipt_sha256,replayRaw:false,cancelable:task.individual_cancel_available})
+  for(const task of snapshot.optical_tasks||[])rows.push({taskId:String(task.task_id),sessionId:String(task.session_id),operation:task.operation,label:'FIT-AP 光衰',state:task.state,result:task.outcome||'NOT_COMPLETED',factCount:task.fact_count,rawReceiptSha256:task.raw_receipt_sha256,replayRaw:task.outcome==='OBSERVED'||task.outcome==='RAW_ONLY',cancelable:task.individual_cancel_available})
+  for(const task of snapshot.switch_port_tasks||[])rows.push({taskId:String(task.task_id),sessionId:String(task.session_id),operation:task.operation,label:'交换机端口 · '+task.target.address+(task.target.role==='BACKUP'?'（备用）':'（主用）'),state:task.state,result:task.outcome||'NOT_COMPLETED',factCount:task.fact_count,rawReceiptSha256:task.raw_receipt_sha256,replayRaw:task.outcome==='OBSERVED'||task.outcome==='RAW_ONLY',cancelable:task.individual_cancel_available})
   for (const run of snapshot.other_runs) {
     for (const task of run.tasks) {
       if(task.operation==='FIT_AP_OPTICAL'&&snapshot.optical_tasks?.some(row=>String(row.task_id)===String(task.task_id)))continue
       if(task.operation==='SWITCH_PORT_INVENTORY'&&snapshot.switch_port_tasks?.some(row=>String(row.task_id)===String(task.task_id)))continue
       rows.push({
       taskId: String(task.task_id),sessionId:String(task.session_id),operation:task.operation,cancelable:task.individual_cancel_available===true, label: task.operation === 'FIT_AP_OPTICAL' ? 'FIT-AP 光衰' : task.operation === 'AC_MESH_LINK' ? 'AC Mesh-Link' : task.operation === 'MR_MESH_LINK' ? 'MR Mesh-Link' : task.operation === 'HEARTBEAT' ? 'Heartbeat' : task.operation==='SWITCH_LLDP'?'交换机 LLDP':task.operation==='SWITCH_PORT_INVENTORY'?'交换机端口':task.operation==='AC_FIT_AP_RESOURCES'?'AC/FIT-AP 资源':task.operation==='CONFIG_SNAPSHOT'?'配置采集':'Syslog',
-      state: task.state, result: task.outcome || 'NOT_COMPLETED', replayRaw: !['MR_MESH_LINK', 'AC_MESH_LINK', 'FIT_AP_OPTICAL'].includes(task.operation) || task.outcome === 'OBSERVED' || task.outcome === 'RAW_ONLY',
+      state: task.state, result: task.outcome || 'NOT_COMPLETED', factCount: task.fact_count, rawReceiptSha256: task.raw_receipt_sha256,
+      replayRaw: !['MR_MESH_LINK', 'AC_MESH_LINK', 'FIT_AP_OPTICAL'].includes(task.operation) || task.outcome === 'OBSERVED' || task.outcome === 'RAW_ONLY',
     })
     }
   }
@@ -646,10 +650,14 @@ function residentProgressLabel(task: TaskItem): string {
               <el-button link type="danger" :loading="v2SyslogStopping" :disabled="v2SyslogStopping" data-testid="v2-syslog-run-stop" @click="stopV2SyslogRun">停止并归档 Syslog</el-button>
             </p>
             <table v-if="v2TaskRows.length" class="v2-task-table">
-              <thead><tr><th>任务</th><th>状态</th><th>结果</th><th>历史证据</th></tr></thead>
+              <thead><tr><th>任务</th><th>Task</th><th>Session</th><th>状态</th><th>Facts</th><th>Raw receipt SHA-256</th><th>结果</th><th>历史证据</th></tr></thead>
               <tbody><tr v-for="row in v2TaskRows" :key="row.taskId">
                 <td>{{ row.label }}</td>
+                <td>Task {{ row.taskId }}</td>
+                <td>Session {{ row.sessionId ?? '—' }}</td>
                 <td><NcStatusTag :status="row.state" :label="row.state" /></td>
+                <td>Facts {{ row.factCount ?? '—' }}</td>
+                <td>Raw receipt SHA-256 {{ row.rawReceiptSha256 ?? '—' }}</td>
                 <td>{{ row.result }} <el-button v-if="row.cancelable" link type="danger" :disabled="!!v2IndividualStopping" :loading="v2IndividualStopping===row.taskId" data-testid="v2-finite-task-stop" @click="stopV2FiniteTask(row)">停止此任务</el-button></td>
                 <td><el-button v-if="row.replayRaw" link type="primary" :loading="v2RawDownloading === row.taskId" @click="replayV2Raw(row)">回放 Raw</el-button><span v-else>专用 Facts</span></td>
               </tr></tbody>

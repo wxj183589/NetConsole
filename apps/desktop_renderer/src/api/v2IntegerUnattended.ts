@@ -159,13 +159,14 @@ export interface IntegerUnattendedTaskEvidence {
   persisted_state: 'ADMITTED' | 'DISPATCH_CLAIMED' | 'COMPLETED' | 'PREPARATION_ABANDONED'
   fact_evidence: 'NOT_COMPLETED' | 'UNCONFIRMED' | 'VERIFIED'
   verified_facts: 3 | null
+  raw_receipt_sha256?: string | null
 }
 export interface IntegerUnattendedTasks extends IntegerUnattendedStatus {
   coverage: 'CURRENT_HOST_BOUND_ONLY'
   heartbeat_batch_windows?: Array<{run_id:IntegerWireId;address:string;role:'PRIMARY'|'BACKUP';state:string;individual_stop_available:boolean}>
-  switch_port_tasks?: Array<{task_id:IntegerWireId;session_id:IntegerWireId;operation:'SWITCH_PORT_INVENTORY';state:string;outcome:string|null;fact_count:number|null;individual_cancel_available:boolean;target:{address:string;role:'PRIMARY'|'BACKUP'}}>
-  optical_tasks?: Array<{task_id:IntegerWireId;session_id:IntegerWireId;operation:'FIT_AP_OPTICAL';state:string;outcome:string|null;fact_count:number|null;individual_cancel_available:boolean}>
-  quick_ping_batch_tasks?: Array<{task_id:IntegerWireId;session_id:IntegerWireId;operation:'QUICK_PING';state:'ADMITTED'|'DISPATCH_CLAIMED'|'COMPLETED'|'PREPARATION_ABANDONED';native_outcome:string;individual_cancel_available:boolean}>
+  switch_port_tasks?: Array<{task_id:IntegerWireId;session_id:IntegerWireId;operation:'SWITCH_PORT_INVENTORY';state:string;outcome:string|null;fact_count:number|null;raw_receipt_sha256?:string|null;individual_cancel_available:boolean;target:{address:string;role:'PRIMARY'|'BACKUP'}}>
+  optical_tasks?: Array<{task_id:IntegerWireId;session_id:IntegerWireId;operation:'FIT_AP_OPTICAL';state:string;outcome:string|null;fact_count:number|null;raw_receipt_sha256?:string|null;individual_cancel_available:boolean}>
+  quick_ping_batch_tasks?: Array<{task_id:IntegerWireId;session_id:IntegerWireId;operation:'QUICK_PING';state:'ADMITTED'|'DISPATCH_CLAIMED'|'COMPLETED'|'PREPARATION_ABANDONED';native_outcome:string;fact_count?:number|null;raw_receipt_sha256?:string|null;individual_cancel_available:boolean}>
   quick_ping_task: {
     status: 'NOT_BOUND' | 'NOT_AUTHORIZED' | 'BUSY' | 'UNAVAILABLE' | 'READ'
     task: IntegerUnattendedTaskEvidence | null
@@ -185,6 +186,7 @@ export interface IntegerUnattendedTasks extends IntegerUnattendedStatus {
       state: 'ADMITTED' | 'DISPATCH_CLAIMED' | 'RUNNING' | 'COMPLETED' | 'RAW_ONLY' | 'FAILED' | 'CANCELLED' | 'DRAIN_UNCONFIRMED'
       outcome: 'OBSERVED' | 'RAW_ONLY' | 'FAILED' | 'CANCELLED' | 'DRAIN_UNCONFIRMED' | null
       fact_count: number | null
+      raw_receipt_sha256?: string | null
       individual_cancel_available?: boolean
     }>
   }>

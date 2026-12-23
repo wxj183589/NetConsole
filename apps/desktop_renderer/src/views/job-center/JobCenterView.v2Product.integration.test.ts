@@ -72,7 +72,7 @@ function snapshot() {
       task: { task_id: '9', session_id: '10', persisted_state: 'COMPLETED', fact_evidence: 'VERIFIED', verified_facts: 3 },
     },
     other_runs: [{ owner: 'heartbeat', identity_origin: 'HOST_BOUND_RUN', run_id: '11', session_id: null, tasks_binding: 'READ', tasks: [
-      { task_id: '12', session_id: '13', operation: 'HEARTBEAT', state: 'COMPLETED', outcome: 'OBSERVED', fact_count: 1 },
+      { task_id: '12', session_id: '13', operation: 'HEARTBEAT', state: 'COMPLETED', outcome: 'OBSERVED', fact_count: 1, raw_receipt_sha256: 'd'.repeat(64) },
     ] }, { owner: 'mr_mesh_link', identity_origin: 'HOST_BOUND_SESSION', run_id: null, session_id: '15', tasks_binding: 'READ', tasks: [
       { task_id: '14', session_id: '15', operation: 'MR_MESH_LINK', state: 'RAW_ONLY', outcome: 'RAW_ONLY', fact_count: null },
     ] }, { owner: 'ac_fit_ap_resources', identity_origin: 'HOST_BOUND_SESSION', run_id: null, session_id: '17', tasks_binding: 'READ', tasks: [
@@ -118,6 +118,10 @@ describe('JobCenterView V2 product integration', () => {
     expect(wrapper.text()).toContain('MR Mesh-Link')
     expect(wrapper.text()).toContain('交换机端口')
     expect(wrapper.text()).toContain('AC/FIT-AP 资源')
+    expect(wrapper.text()).toContain('Task 12')
+    expect(wrapper.text()).toContain('Session 13')
+    expect(wrapper.text()).toContain('Facts 1')
+    expect(wrapper.text()).toContain(`Raw receipt SHA-256 ${'d'.repeat(64)}`)
     expect(wrapper.text()).toContain('回放 Raw')
     expect(wrapper.text()).not.toContain(scope.launchId)
     const resources = wrapper.get('[data-testid="v2-collection-resource-budget"]').text()
