@@ -88,6 +88,34 @@ def test_slave_return_creates_missing_fit_ap_maps_ids_persists_raw_facts_and_is_
     assert (receiver.directory / "raw" / "machine-transfer").exists()
     second = import_machine_return(receiver, package, source_id=source, generation_id=generation)
     assert not second.imported and second.task_bindings == first.task_bindings
+    # A completed package must reconcile the exact immutable evidence again.
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer
+    raw_file=next((receiver.directory/"raw"/"machine-transfer").glob("*.raw"))
+    original=raw_file.read_bytes();raw_file.write_bytes(original+b"tampered")
+    try:
+        with pytest.raises((PermissionError,ValueError)):
+            import_machine_return(receiver,package,source_id=source,generation_id=generation)
+    finally:
+        raw_file.write_bytes(original)
+    with closing(receiver._open("history",writable=True)) as db,db:
+        original=db.execute("SELECT resources_json FROM fit_ap_resource_facts WHERE task_id=?",(local_task,)).fetchone()[0]
+        changed=json.loads(original);changed[0]["ap_name"]="tampered"
+        db.execute("UPDATE fit_ap_resource_facts SET resources_json=? WHERE task_id=?",(json.dumps(changed),local_task))
+    try:
+        with pytest.raises(ValueError,match="immutable Facts differ"):
+            import_machine_return(receiver,package,source_id=source,generation_id=generation)
+    finally:
+        with closing(receiver._open("history",writable=True)) as db,db:
+            db.execute("UPDATE fit_ap_resource_facts SET resources_json=? WHERE task_id=?",(original,local_task))
+    ledger=transfer._ledger_path(receiver);original=ledger.read_bytes()
+    data=json.loads(original);data["packages"][0]["task_bindings"][0][1]=999999
+    ledger.write_bytes(transfer._canonical(data))
+    try:
+        with pytest.raises(ValueError,match="session proof"):
+            import_machine_return(receiver,package,source_id=source,generation_id=generation)
+    finally:
+        ledger.write_bytes(original)
+    assert not import_machine_return(receiver,package,source_id=source,generation_id=generation).imported
 
 
 def test_machine_transfer_revision_conflict_and_switch_fact_return(isolated):
@@ -1655,7 +1683,8 @@ def test_ac_mesh_return_verifies_original_command_and_host_positive_observations
         assert result.content==payload and result.headers["x-netconsole-raw-payload-sha256"]==sha256(payload).hexdigest()
 
 
-def test_private_runtime_lldp_return_reopens_peer_current(monkeypatch,tmp_path,enrolled):
+@pytest.mark.parametrize("stage",["normal","before_raw","after_facts"])
+def test_private_runtime_lldp_return_reopens_peer_current(monkeypatch,tmp_path,enrolled,stage):
     from io import StringIO
     from types import SimpleNamespace
     from netconsole.backend import v2_persistent_catalog_child as child
@@ -1706,6 +1735,33 @@ def test_private_runtime_lldp_return_reopens_peer_current(monkeypatch,tmp_path,e
     assert receiver.resolve_target(11,21).source_id!=source
     prior=receiver.static_receipt
     assert action(receiver,"import-ac-mesh-transfer")=="failed"
+    if stage!="normal":
+        helper="_write_raw" if stage=="before_raw" else "finish_collection_task"
+        original=getattr(transfer,helper)
+        def fail(*_a,**_k):
+            raise OSError("injected interruption")
+        monkeypatch.setattr(transfer,helper,fail)
+        assert action(receiver,"import-lldp-transfer")=="failed"
+        monkeypatch.setattr(transfer,helper,original)
+        marker=recipient.directory/"raw"/"machine-transfer"/"import-pending.json"
+        pending=marker.read_bytes()
+        checkpoint=json.loads(pending)["inflight"]
+        assert checkpoint[1] and checkpoint[2]
+        receiver=ProductRuntimeAdmission(receiver._selection,receiver._receipt,"c"*32)
+        if stage=="after_facts":
+
+            with closing(recipient._open("dynamic",writable=True)) as db,db:
+                original=db.execute("SELECT evidence FROM switch_lldp_current").fetchone()[0]
+                db.execute("UPDATE switch_lldp_current SET evidence=?",("f"*64,))
+            try:
+                assert action(receiver,"import-lldp-transfer")=="failed" and marker.read_bytes()==pending
+            finally:
+                with closing(recipient._open("dynamic",writable=True)) as db,db:
+                    db.execute("UPDATE switch_lldp_current SET evidence=?",(original,))
+        assert action(receiver,"import-lldp-transfer")=="imported"
+        ledger=json.loads(transfer._ledger_path(recipient).read_bytes())
+        assert checkpoint[:2] in ledger["packages"][0]["task_bindings"]
+        assert not marker.exists()
     assert action(receiver,"import-lldp-transfer")=="imported"
     assert action(receiver,"import-lldp-transfer")=="imported"
     assert receiver.static_receipt!=prior
@@ -1741,7 +1797,8 @@ def test_private_runtime_lldp_return_reopens_peer_current(monkeypatch,tmp_path,e
 
 
 
-def test_private_runtime_optical_return_reopens_peer_current(monkeypatch,tmp_path,enrolled):
+@pytest.mark.parametrize("stage",["normal","before_raw","after_facts"])
+def test_private_runtime_optical_return_reopens_peer_current(monkeypatch,tmp_path,enrolled,stage):
     from io import StringIO
     from types import SimpleNamespace
     from netconsole.backend import v2_persistent_catalog_child as child
@@ -1820,6 +1877,33 @@ def test_private_runtime_optical_return_reopens_peer_current(monkeypatch,tmp_pat
     assert receiver.resolve_target(11,21).source_id!=source
     prior=receiver.static_receipt
     assert action(receiver,"import-ac-mesh-transfer")=="failed"
+    if stage!="normal":
+        helper="_write_raw" if stage=="before_raw" else "finish_collection_task"
+        original=getattr(transfer,helper)
+        def fail(*_a,**_k):
+            raise OSError("injected interruption")
+        monkeypatch.setattr(transfer,helper,fail)
+        assert action(receiver,"import-optical-transfer")=="failed"
+        monkeypatch.setattr(transfer,helper,original)
+        marker=recipient.directory/"raw"/"machine-transfer"/"import-pending.json"
+        pending=marker.read_bytes()
+        checkpoint=json.loads(pending)["inflight"]
+        assert checkpoint[1] and checkpoint[2]
+        receiver=ProductRuntimeAdmission(receiver._selection,receiver._receipt,"c"*32)
+        if stage=="after_facts":
+
+            with closing(recipient._open("dynamic",writable=True)) as db,db:
+                original=db.execute("SELECT evidence FROM fit_ap_optical_current").fetchone()[0]
+                db.execute("UPDATE fit_ap_optical_current SET evidence=?",("f"*64,))
+            try:
+                assert action(receiver,"import-optical-transfer")=="failed" and marker.read_bytes()==pending
+            finally:
+                with closing(recipient._open("dynamic",writable=True)) as db,db:
+                    db.execute("UPDATE fit_ap_optical_current SET evidence=?",(original,))
+        assert action(receiver,"import-optical-transfer")=="imported"
+        ledger=json.loads(transfer._ledger_path(recipient).read_bytes())
+        assert checkpoint[:2] in ledger["packages"][0]["task_bindings"]
+        assert not marker.exists()
     assert action(receiver,"import-optical-transfer")=="imported"
     assert action(receiver,"import-optical-transfer")=="imported"
     assert receiver.static_receipt!=prior
@@ -1868,7 +1952,8 @@ def test_opaque_v2_resource_raw_is_not_reprojection_evidence():
         _verify_native_base_return_projection(fact,b'{"kind":"switch-port-inventory"}',site_id=8,source_id=1,generation_id=1)
 
 
-def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,enrolled):
+@pytest.mark.parametrize("stage",["normal","before_raw","after_facts"])
+def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,enrolled,stage):
     from io import StringIO
     from types import SimpleNamespace
     from fastapi.testclient import TestClient
@@ -1921,6 +2006,34 @@ def test_private_runtime_base_return_reopens_both_current(monkeypatch,tmp_path,e
     receiver.register_local_source(11,21)
     prior=receiver.static_receipt
     assert action(receiver,"import-lldp-transfer")=="failed"
+    if stage!="normal":
+        helper="_write_raw" if stage=="before_raw" else "finish_collection_task"
+        original=getattr(transfer,helper)
+        def fail(*_a,**_k):
+            raise OSError("injected interruption")
+        monkeypatch.setattr(transfer,helper,fail)
+        assert action(receiver,"import-base-collection-transfer")=="failed"
+        monkeypatch.setattr(transfer,helper,original)
+        marker=recipient.directory/"raw"/"machine-transfer"/"import-pending.json"
+        pending=marker.read_bytes()
+        checkpoint=json.loads(pending)["inflight"]
+        assert checkpoint[1] and checkpoint[2]
+        receiver=ProductRuntimeAdmission(receiver._selection,receiver._receipt,"c"*32)
+        if stage=="after_facts":
+
+            with closing(recipient._open("history",writable=True)) as db,db:
+                original=db.execute("SELECT resources_json FROM fit_ap_resource_facts WHERE task_id=?",(checkpoint[1],)).fetchone()[0]
+                changed=json.loads(original);changed[0]["ap_name"]="tampered"
+                db.execute("UPDATE fit_ap_resource_facts SET resources_json=? WHERE task_id=?",(json.dumps(changed),checkpoint[1]))
+            try:
+                assert action(receiver,"import-base-collection-transfer")=="failed" and marker.read_bytes()==pending
+            finally:
+                with closing(recipient._open("history",writable=True)) as db,db:
+                    db.execute("UPDATE fit_ap_resource_facts SET resources_json=? WHERE task_id=?",(original,checkpoint[1]))
+        assert action(receiver,"import-base-collection-transfer")=="imported"
+        ledger=json.loads(transfer._ledger_path(recipient).read_bytes())
+        assert checkpoint[:2] in ledger["packages"][0]["task_bindings"]
+        assert not marker.exists()
     assert action(receiver,"import-base-collection-transfer")=="imported"
     assert receiver.static_receipt!=prior
     assert action(receiver,"import-base-collection-transfer")=="imported"
