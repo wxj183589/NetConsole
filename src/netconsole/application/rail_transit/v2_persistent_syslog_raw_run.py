@@ -156,12 +156,13 @@ class _PersistentSyslogRawRun:
             )
             admission = None
             if self._collection_enabled:
-                admission = admit_collection_task(
-                    self._collection_site, operation="SYSLOG", session_id=None,
-                    source_id=None, generation_id=None, device_id=None, address_id=None, role=None,
-                )
-                transition_collection_task(self._collection_site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
-                transition_collection_task(self._collection_site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
+                with self._collection_site.transaction_guard():
+                    admission = admit_collection_task(
+                        self._collection_site, operation="SYSLOG", session_id=None,
+                        source_id=None, generation_id=None, device_id=None, address_id=None, role=None,
+                    )
+                    transition_collection_task(self._collection_site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
+                    transition_collection_task(self._collection_site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
                 self._collection_tasks.append({
                     "task_id": admission.task_id, "session_id": admission.session_id,
                     "operation": admission.operation, "state": "RUNNING", "outcome": None,
@@ -279,7 +280,8 @@ class _PersistentSyslogRawRun:
                 )
 
     def _finish_collection_entry(self, admission, *, outcome, fact_count=None, **kwargs):
-        finish_collection_task(self._collection_site, admission, outcome=outcome, fact_count=fact_count, **kwargs)
+        with self._collection_site.transaction_guard():
+            finish_collection_task(self._collection_site, admission, outcome=outcome, fact_count=fact_count, **kwargs)
         states = {
             "OBSERVED": "COMPLETED", "RAW_ONLY": "RAW_ONLY", "FAILED": "FAILED",
             "DRAIN_UNCONFIRMED": "DRAIN_UNCONFIRMED",
@@ -302,22 +304,23 @@ def _pin_collection_indexes(root, site, held, forbidden):
         return None  # Explicit Raw-only fixture; no fabricated Tasks/History.
     if present != (True, True):
         raise PermissionError("Syslog collection Tasks/History pair incomplete")
-    identities = []
-    for path in paths:
-        _no_live_journals(path)
-        handle, identity = root.api.open_checked(path, held, directory=False, read_control=True, pinned_index=True)
-        root.acl.check(handle, protected=False)
-        file_id = bytes(identity.file_id).hex()
-        if f"{int(identity.volume):016x}" != root.volume_id or file_id in {*forbidden, *identities}:
-            raise PermissionError("Syslog collection index aliases a native object")
-        _rollback_header(next(root.api.snapshot_chunks(handle, root.api.snapshot_length(handle, 1 << 50)), b""))
-        identities.append(file_id)
+    with site.transaction_guard():
+        identities = []
+        for path in paths:
+            _no_live_journals(path)
+            handle, identity = root.api.open_checked(path, held, directory=False, read_control=True, pinned_index=True)
+            root.acl.check(handle, protected=False)
+            file_id = bytes(identity.file_id).hex()
+            if f"{int(identity.volume):016x}" != root.volume_id or file_id in {*forbidden, *identities}:
+                raise PermissionError("Syslog collection index aliases a native object")
+            _rollback_header(next(root.api.snapshot_chunks(handle, root.api.snapshot_length(handle, 1 << 50)), b""))
+            identities.append(file_id)
     return tuple(identities)
 
 
 @contextmanager
 def open_persistent_syslog_raw_run(approval: TrustedPersistentSyslogRawRun):
-    """Pin the sole collector and create one fresh run; never resume an existing run.
+    """Pin the approved collector and create one fresh run; never resume an existing run.
 
     Normal callers drain ingress and explicitly close before releasing the
     lease. If preparation, persistence or closure fails, preserve all objects;

@@ -113,7 +113,9 @@ def prepare_runtime_heartbeat(runtime, device_id, address_id):
     with runtime.hold_site() as (site, root, held), runtime.hold_local_source(site) as identity, hold_profile(runtime) as (control, _, local, file_id):
         if local != identity or file_id != runtime._local_profile_id:
             raise PermissionError("Heartbeat local source changed during allocation")
-        target = resolve_runtime_target(site, device_id, address_id, source_id=identity.source_id, generation_id=identity.generation_id)
+        with site.transaction_guard():
+            target = resolve_runtime_target(site, device_id, address_id, source_id=identity.source_id, generation_id=identity.generation_id)
+            high = read_native_heartbeat_high_water(site)
         layer = site.directory / "raw"
         base = layer / "heartbeat"
         try:
@@ -130,14 +132,14 @@ def prepare_runtime_heartbeat(runtime, device_id, address_id):
         # restore. CREATE_NEW also rejects any occupied partial old run.
         proof_pattern = re.compile(rf"heartbeat-runtime-site-{site.site_id}-run-([1-9][0-9]*)-allocated\.proof")
         raw_pattern = re.compile(r"run-([1-9][0-9]*)")
-        high = read_native_heartbeat_high_water(site)
         for directory, pattern in ((base, raw_pattern), (control.canonical_root, proof_pattern)):
             for entry in directory.iterdir():
                 match = pattern.fullmatch(entry.name)
                 if match:
                     high = max(high, require_id(int(match[1])))
         run_id = require_id(high + 1)
-        require_unused_native_heartbeat_run(site, run_id)
+        with site.transaction_guard():
+            require_unused_native_heartbeat_run(site, run_id)
         allocation = control.canonical_root / f"heartbeat-runtime-site-{site.site_id}-run-{run_id}-allocated.proof"
         _write_proof(control, allocation, dict(kind="netconsole-v2-runtime-heartbeat-allocation", schema=1,
                      launch_id=runtime.launch_id, site_id=str(site.site_id), run_id=str(run_id),

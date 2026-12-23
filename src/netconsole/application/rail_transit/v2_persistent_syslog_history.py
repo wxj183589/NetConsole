@@ -177,21 +177,20 @@ def _held_projection(approval: TrustedPersistentSyslogHistory, *, writer: bool):
         run = _pin_segment_directory(site, root, held, slot)
         _verify_closed_marker(root, run, held, slot, closed)
 
-        history = site.directory / "history.sqlite3"
-        handle, identity = root.api.open_checked(
-            history, held, directory=False, read_control=True, pinned_index=writer, snapshot_reader=not writer,
-        )
-        root.acl.check(handle, protected=False)
-        if f"{int(identity.volume):016x}" != root.volume_id or bytes(identity.file_id).hex() != approval.history_file_id:
-            raise ValueError("Syslog History differs from the independently approved native file")
-        _no_live_journals(history)
-        _rollback_header(next(root.api.snapshot_chunks(handle, root.api.snapshot_length(handle, 1 << 50)), b""))
-        if not site.active():
-            raise ValueError("Syslog History collector lease closed")
-        verified = _read_held_segment(root, run, held, slot, seal)
-        yield site, history, _base_rows(slot, seal, verified), verified
-
-
+        with site.transaction_guard():
+            history = site.directory / "history.sqlite3"
+            handle, identity = root.api.open_checked(
+                history, held, directory=False, read_control=True, pinned_index=writer or site.runtime_shared, snapshot_reader=not writer and not site.runtime_shared,
+            )
+            root.acl.check(handle, protected=False)
+            if f"{int(identity.volume):016x}" != root.volume_id or bytes(identity.file_id).hex() != approval.history_file_id:
+                raise ValueError("Syslog History differs from the independently approved native file")
+            _no_live_journals(history)
+            _rollback_header(next(root.api.snapshot_chunks(handle, root.api.snapshot_length(handle, 1 << 50)), b""))
+            if not site.active():
+                raise ValueError("Syslog History collector lease closed")
+            verified = _read_held_segment(root, run, held, slot, seal)
+            yield site, history, _base_rows(slot, seal, verified), verified
 def publish_closed_syslog_history(approval: TrustedPersistentSyslogHistory) -> tuple[PublishedSyslogFact, ...]:
     """Write one verified closed segment, without opening a listener or changing Tasks.
 

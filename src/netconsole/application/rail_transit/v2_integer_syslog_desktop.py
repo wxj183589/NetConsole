@@ -112,7 +112,8 @@ class _NativeRunHandoff:
             if self._collection_index_ids is not None and self._collection_index_ids[1] != self.approval.history_file_id:
                 raise PermissionError("Syslog current History file differs from approved identity")
             if self.approval.before_listen is not None:
-                self.approval.before_listen(self.writer._collection_site)
+                with self.writer._collection_site.transaction_guard():
+                    self.approval.before_listen(self.writer._collection_site)
         except BaseException:
             self.stop_failed = True
             self.release_uncertain = True
@@ -188,19 +189,20 @@ class _NativeRunHandoff:
             if (root.volume_id, root.file_id) != (raw.reservation.enrollment.approved_root_volume_id,
                                                   raw.reservation.enrollment.approved_root_file_id):
                 raise PermissionError("Syslog root identity changed before task completion")
-            if raw_run._pin_collection_indexes(root, site, held, {root.file_id, raw.reservation.guard_file_id,
-                    raw.raw_layer_id, self.approval.static_file_id}) != self._collection_index_ids:
-                raise PermissionError("Syslog Tasks/History identities changed before completion")
-            finish_collection_task(
-                site, admission, outcome="OBSERVED", fact_count=fact_count,
-                raw_receipt_sha256=segment.seal.receipt_sha256, raw_file_id=segment.slot.raw_file_id,
-                receipt_file_id=segment.slot.receipt_file_id,
-                raw_locator=f"syslog/run-{segment.slot.scope.run_id}-session-{segment.slot.scope.session_id}-stream-{segment.slot.scope.raw_stream_id}/{segment.slot.segment_id}.raw",
-            )
-            completed = read_collection_task(site, admission.task_id)
-            if completed is None or completed.state != "COMPLETED" or completed.outcome != "OBSERVED" or completed.fact_count != fact_count or completed.completed_at_ns is None:
-                raise ValueError("Syslog completed task cold readback unconfirmed")
-            return completed.completed_at_ns
+            with site.transaction_guard():
+                if raw_run._pin_collection_indexes(root, site, held, {root.file_id, raw.reservation.guard_file_id,
+                        raw.raw_layer_id, self.approval.static_file_id}) != self._collection_index_ids:
+                    raise PermissionError("Syslog Tasks/History identities changed before completion")
+                finish_collection_task(
+                    site, admission, outcome="OBSERVED", fact_count=fact_count,
+                    raw_receipt_sha256=segment.seal.receipt_sha256, raw_file_id=segment.slot.raw_file_id,
+                    receipt_file_id=segment.slot.receipt_file_id,
+                    raw_locator=f"syslog/run-{segment.slot.scope.run_id}-session-{segment.slot.scope.session_id}-stream-{segment.slot.scope.raw_stream_id}/{segment.slot.segment_id}.raw",
+                )
+                completed = read_collection_task(site, admission.task_id)
+                if completed is None or completed.state != "COMPLETED" or completed.outcome != "OBSERVED" or completed.fact_count != fact_count or completed.completed_at_ns is None:
+                    raise ValueError("Syslog completed task cold readback unconfirmed")
+                return completed.completed_at_ns
 
     def closed_collection_entries(self, *, task_id=None, after=0, before=None, limit=100, after_task_id=None):
         if self.closed is None or self.stop_failed or self._collection_index_ids is None:

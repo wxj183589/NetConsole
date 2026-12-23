@@ -45,13 +45,15 @@ class ProductRuntimeSyslog:
         self._held = None
         self._run = None
         with runtime.hold_site() as (site, _, __):
-            self._config = _listener(site)
+            with site.transaction_guard():
+                self._config = _listener(site)
 
     def refresh_idle_config(self):
         with self._lock:
             if self._held is None:
                 with self._runtime.hold_site() as (site, _, __):
-                    self._config = _listener(site)
+                    with site.transaction_guard():
+                        self._config = _listener(site)
 
     @property
     def state(self):
@@ -109,10 +111,11 @@ class ProductRuntimeSyslog:
             with runtime.hold_site(static_write=True) as (site, _, __):
                 def confirm(old):
                     return old is not None and syslog_listener_revision(site.site_id, old) == expected_revision
-                config = save_stopped_syslog_settings(
-                    site.directory, site.site_id, config, confirm=confirm,
-                    before_commit=runtime._check_receipt,
-                )
+                with site.transaction_guard():
+                    config = save_stopped_syslog_settings(
+                        site.directory, site.site_id, config, confirm=confirm,
+                        before_commit=runtime._check_receipt,
+                    )
             self._config = config
             return config
 
@@ -121,11 +124,12 @@ class ProductRuntimeSyslog:
         with runtime.hold_site() as (site, root, held), runtime.hold_local_source(site) as identity, hold_profile(runtime) as (control, _, local, profile_id):
             if identity != local or profile_id != runtime._local_profile_id:
                 raise PermissionError("Syslog current local source provenance changed")
-            config = _listener(site)
+            with site.transaction_guard():
+                config = _listener(site)
+                high = read_native_syslog_high_water(site)
             revision = syslog_listener_revision(site.site_id, config)
             if config != self._config:
                 raise PermissionError("saved Syslog listener changed; refresh current configuration")
-            high = read_native_syslog_high_water(site)
             proof_pattern = re.compile(rf"syslog-runtime-site-{site.site_id}-run-([1-9][0-9]*)-allocated\.proof")
             for entry in control.canonical_root.iterdir():
                 match = proof_pattern.fullmatch(entry.name)
@@ -142,7 +146,8 @@ class ProductRuntimeSyslog:
                     if match:
                         high = max(high, *(require_id(int(value)) for value in match.groups()))
             run_id = require_id(high + 1)
-            require_unused_native_syslog_scope(site, run_id, run_id, run_id)
+            with site.transaction_guard():
+                require_unused_native_syslog_scope(site, run_id, run_id, run_id)
             # The independent marker reserves all three integers; an interrupted
             # prepare never recycles them on subsequent starts or DATA restore.
             path = control.canonical_root / f"syslog-runtime-site-{site.site_id}-run-{run_id}-allocated.proof"
@@ -158,13 +163,15 @@ class ProductRuntimeSyslog:
 
         def preflight():
             with runtime.hold_site() as (site, _, __), runtime.hold_local_source(site) as current:
-                if current != identity or _listener(site) != config:
-                    raise PermissionError("Syslog local source or saved listener changed")
-                require_unused_native_syslog_scope(site, run_id, run_id, run_id)
+                with site.transaction_guard():
+                    if current != identity or _listener(site) != config:
+                        raise PermissionError("Syslog local source or saved listener changed")
+                    require_unused_native_syslog_scope(site, run_id, run_id, run_id)
             evidence.verify_binding(raw, runtime.launch_id)
         def before_listen(site):
-            # Now the actual Raw owner holds the exclusive collector guard;
-            # no settings update or competing site writer can interleave.
+            # The actual Raw owner holds a same-runtime collector sublease.
+            # The caller also holds the short transaction gate: listener
+            # settings and native provenance cannot change during this check.
             if _listener(site) != config:
                 raise PermissionError("saved Syslog listener changed before binding")
             require_unused_native_syslog_scope(site, run_id, run_id, run_id)
@@ -185,6 +192,12 @@ class ProductRuntimeSyslog:
             resources = ExitStack()
             try:
                 resources.enter_context(self._runtime.hold_identity(verify_exit=False))
+                # Keep the same approved site guard pinned from owner
+                # admission through Raw close AND every subsequent Facts
+                # promotion. The native writer releases its own sublease
+                # before cold verification; a copier must not slip into
+                # that interval even if this was the last live owner.
+                resources.enter_context(self._runtime.hold_site())
                 resources.enter_context(hold_profile(self._runtime))
                 self._owner, self._run, self._held = owner, raw, resources
                 if self._stopping.is_set():

@@ -40,6 +40,21 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
         monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
     monkeypatch.setattr(segment, "_publish_approved_empty_pair", lambda *a, **kw: pair._publish_approved_empty_pair(*a, **kw, write_and_flush=lambda path,data:path.write_bytes(data)))
     monkeypatch.setattr(evidence, "_protected_profile", protected)
+    from netconsole.application.rail_transit import (
+        v2_integer_persistent_collector_lease as collector,
+        v2_integer_syslog_desktop as desktop,
+    )
+    physical_only = collector.ApprovedV2CollectorReservation(owned.enrollment, owned.pins.reservation.guard_file_id)
+    project = desktop.publish_closed_syslog_history
+    def project_under_guard(approval):
+        # The rolling Raw writer has released its own lease by this point.
+        # The ordinary Syslog owner must still bar unrelated site copies
+        # until all already-received records have committed their Facts.
+        with pytest.raises((PermissionError,OSError)):
+            with collector._reserve_persistent_v2_collector(physical_only):
+                pytest.fail("physical guard released before Syslog Facts promotion")
+        return project(approval)
+    monkeypatch.setattr(desktop, "publish_closed_syslog_history", project_under_guard)
     first = SyslogListenerConfig("127.0.0.1", _port(), True, True)
     token = "a"*32
     headers = {"x-netconsole-session": token}
@@ -179,3 +194,129 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
         raw_path.write_bytes(original)
         corrupt_runtime_syslog_test_raw_binding(leaf)
         assert client.get(endpoint,params=params,headers=headers).status_code == 403
+
+
+@pytest.mark.parametrize("additive", [False, True])
+def test_runtime_syslog_and_heartbeat_share_only_current_launch_guard(monkeypatch, tmp_path, enrolled, additive):
+    """Two independently admitted native owners really persist while both are active.
+
+    Socket ingress and SQLite are real; Windows handle/child mechanics use the
+    established controlled fixture. A non-runtime caller stays excluded by
+    the physical guard throughout the overlap.
+    """
+    from threading import Event
+    from netconsole.application.rail_transit import (
+        v2_integer_persistent_collector_lease as collector,
+        v2_persistent_heartbeat_desktop as adapter,
+    )
+    from test_v2_product_heartbeat_approval import _Child
+    from test_v2_persistent_heartbeat import _STAMP
+
+    owned, leaf, control, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled, additive=additive)
+    primary = owned.enrollment.root / "8"
+    primary_before = {path.name:path.read_bytes() for path in primary.glob("*.sqlite3")} if additive else {}
+    monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
+    for module in (raw, history, segment):
+        monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
+    for module in (raw, evidence):
+        monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+    monkeypatch.setattr(segment, "_publish_approved_empty_pair", lambda *a, **kw: pair._publish_approved_empty_pair(
+        *a, **kw, write_and_flush=lambda path, data: path.write_bytes(data)))
+    monkeypatch.setattr(evidence, "_protected_profile", protected)
+
+    entered, next_probe, second_probe = Event(), Event(), Event()
+
+    def fping(**kwargs):
+        kwargs["process_observer"](_Child())
+        for seq in (1, 2):
+            if seq == 2 and not next_probe.wait(5):
+                raise AssertionError("concurrent listener did not submit its second message")
+            kwargs["persist_timed_output"](
+                f'{{"resp":{{"host":"127.0.0.1","seq":{seq},"rtt":12.25}}}}'.encode(),
+                _STAMP, kwargs["timeout_ms"],
+            )
+            (entered if seq == 1 else second_probe).set()
+        assert kwargs["stop_event"].wait(5)
+        return iter(())
+
+    monkeypatch.setattr(adapter, "run_fping_v5_json", fping)
+    token = "a"*32
+    headers = {"x-netconsole-session": token}
+    scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
+    chosen = {"device_id":"11", "address_id":"22"}
+    url = "/api/v2/integer/"
+    config = SyslogListenerConfig("127.0.0.1", _port(), True, True)
+    physical_only = collector.ApprovedV2CollectorReservation(
+        owned.enrollment, owned.pins.reservation.guard_file_id,
+    )
+
+    with catalog.open_v2_persistent_catalog(
+        owned.enrollment, session_token=token, launch_id=owned.launch_id,
+        runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment,
+    ) as app, TestClient(app) as client:
+        assert client.post(url+"runtime/local-source",params=scope,headers=headers,json=chosen).status_code == 200
+        original = client.get(url+"syslog/config",params=scope,headers=headers).json()["saved_listener"]
+        settings = {**config.as_settings(), "expected_revision":original["revision"]}
+        assert client.put(url+"syslog/config",params=scope,headers=headers,json=settings).status_code == 200
+        started = client.post(url+"syslog/reopen",params=scope,headers=headers)
+        assert started.status_code == 200, started.text
+        address = ("127.0.0.1", config.port)
+        with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
+            udp.sendto(b"<34>Dec 22 12:00:00 host concurrent-udp",address)
+        hb = client.post(url+"heartbeat/start",params=scope,headers=headers,json=chosen)
+        assert hb.status_code == 202, hb.text
+        assert entered.wait(3)
+        status = client.get(url+"unattended/status",params=scope,headers=headers).json()
+        assert status["owners"]["heartbeat"]["state"] == status["owners"]["syslog"]["state"] == "RUNNING"
+        with pytest.raises((PermissionError,OSError)):
+            with collector._reserve_persistent_v2_collector(physical_only):
+                pytest.fail("outside same-launch runtime unexpectedly acquired physical guard")
+        with socket.create_connection(address,timeout=2) as tcp:
+            data = b"<34>Dec 22 12:00:00 host concurrent-tcp"
+            tcp.sendall(str(len(data)).encode()+b" "+data)
+        def task_runs():
+            payload = client.get(url+"unattended/tasks",params=scope,headers=headers).json()
+            return {row["owner"]:row for row in payload["other_runs"]}
+        _wait(lambda: len(task_runs()["syslog"]["tasks"]) == 2)
+        next_probe.set()
+        assert second_probe.wait(3)
+        assert client.get(url+"heartbeat/status",params=scope,headers=headers).json()["state"] == "RUNNING"
+        assert client.get(url+"syslog/status",params=scope,headers=headers).json()["state"] == "RUNNING"
+        assert client.post(url+"unattended/stop",params=scope,headers=headers).status_code == 200
+        result = client.get(url+"unattended/status",params=scope,headers=headers).json()
+        assert result["state"] == "DRAINED" and result["terminal_for_launch"]
+        assert result["owners"]["heartbeat"]["drain"] == result["owners"]["syslog"]["drain"] == "DRAINED"
+        # Both owners finalized real durable business records; no terminal
+        # aggregate claim can be inferred merely from their child exit.
+        runs = task_runs()
+        hb_tasks, syslog_tasks = runs["heartbeat"]["tasks"], runs["syslog"]["tasks"]
+        assert sum(task["outcome"] == "OBSERVED" and task["fact_count"] == 1 for task in hb_tasks) == 2
+        assert len(syslog_tasks) == 2 and all(task["outcome"] == "OBSERVED" for task in syslog_tasks)
+        assert len({str(task["task_id"]) for task in hb_tasks + syslog_tasks}) == len(hb_tasks)+len(syslog_tasks)
+        heartbeat_facts = client.get(url+"heartbeat/facts",params=scope,headers=headers)
+        assert heartbeat_facts.status_code == 200, heartbeat_facts.text
+        assert heartbeat_facts.json()["count"] == 2
+        assert {row["address_id"] for row in heartbeat_facts.json()["facts"]} == {22}
+        # The terminal launch deliberately closes its live Syslog command
+        # surface. Read the durable independent History instead of reopening
+        # an owner just to get an in-memory view.
+        from netconsole.backend import v2_product_runtime_syslog_history as replay
+        monkeypatch.setattr(replay, "_protected_profile", protected)
+        low, high = runtime_syslog_test_receive_bounds(leaf)
+        syslog_facts = client.get(url+"history-index/syslog-facts",params={
+            "site_id":scope["site_id"],"requested_launch_id":scope["launch_id"],
+            "device_id":"11","address_id":"22","received_from_ns":str(low),
+            "received_before_ns":str(high+1),"limit":2,
+        },headers=headers)
+        assert syslog_facts.status_code == 200, syslog_facts.text
+        assert {row["transport"] for row in syslog_facts.json()["items"]} == {"TCP","UDP"}
+        assert {row["device_id"] for row in syslog_facts.json()["items"]} == {11}
+        assert client.post(url+"heartbeat/start",params=scope,headers=headers,json=chosen).status_code == 503
+        with collector._reserve_persistent_v2_collector(physical_only) as quiescent:
+            assert quiescent.active()
+        assert len(list(control.glob("heartbeat-runtime-*-slot-*.proof"))) == 2
+        assert len(list(control.glob("syslog-runtime-*-closed.proof"))) == 1
+    assert len(list((leaf/"raw"/"heartbeat").glob("run-*/*.raw"))) == 16
+    assert len(list((leaf/"raw"/"syslog").glob("run-*/*.raw"))) == 2
+    if additive:
+        assert {path.name:path.read_bytes() for path in primary.glob("*.sqlite3")} == primary_before

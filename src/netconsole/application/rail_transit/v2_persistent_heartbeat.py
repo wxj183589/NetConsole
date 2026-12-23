@@ -168,16 +168,17 @@ def _held(slot, *, writer):
             raise PermissionError("Heartbeat Raw directories differ from approved identity")
         history = site.directory / "history.sqlite3"
         handle, identity = root.api.open_checked(
-            history, held, directory=False, read_control=True, pinned_index=writer, snapshot_reader=not writer,
+            history, held, directory=False, read_control=True, pinned_index=writer or site.runtime_shared, snapshot_reader=not writer and not site.runtime_shared,
         )
         root.acl.check(handle, protected=False)
         if f"{int(identity.volume):016x}" != root.volume_id or bytes(identity.file_id).hex() != slot.history_file_id:
             raise PermissionError("Heartbeat History differs from independently approved identity")
-        _no_live_journals(history)
-        length = root.api.snapshot_length(handle, 1 << 50)
-        _rollback_header(next(root.api.snapshot_chunks(handle, length), b""))
-        with closing(site._open("history")) as db:
-            _verify_formal_heartbeat_schema(db)
+        with site.transaction_guard():
+            _no_live_journals(history)
+            length = root.api.snapshot_length(handle, 1 << 50)
+            _rollback_header(next(root.api.snapshot_chunks(handle, length), b""))
+            with closing(site._open("history")) as db:
+                _verify_formal_heartbeat_schema(db)
         yield site, root, folder, history, held
 
 
@@ -219,10 +220,11 @@ def persist_heartbeat_native_slot(slot, payload: bytes, received_at: str, timeou
     if runtime_mode() is not RuntimeMode.DESKTOP or type(slot) is not TrustedHeartbeatNativeSlot:
         raise PermissionError("Heartbeat requires independently approved Desktop native slot")
     with _held(slot, writer=True) as (site, root, folder, history, _held_pins):
-        require_current_heartbeat_target(site, slot)
-        return _persist_held_heartbeat_slot(
-            site, root, folder, history, slot, payload, received_at, timeout_ms,
-        )
+        with site.transaction_guard():
+            require_current_heartbeat_target(site, slot)
+            return _persist_held_heartbeat_slot(
+                site, root, folder, history, slot, payload, received_at, timeout_ms,
+            )
 
 
 def read_heartbeat_native_slot(approval):
@@ -231,8 +233,9 @@ def read_heartbeat_native_slot(approval):
         raise PermissionError("Heartbeat requires independent Desktop History approval")
     slot = approval.slot
     with _held(slot, writer=False) as (site, root, folder, _history, held):
-        expected = _cold_project(root, folder, held, slot, approval.seal)
-        return read_native_heartbeat_fact(site, slot.scope()[:2], expected)
+        with site.transaction_guard():
+            expected = _cold_project(root, folder, held, slot, approval.seal)
+            return read_native_heartbeat_fact(site, slot.scope()[:2], expected)
 
 
 def read_heartbeat_native_slots(approvals):
@@ -264,8 +267,9 @@ def read_heartbeat_native_slots(approvals):
     if len(set(identities)) != len(identities):
         raise PermissionError("Heartbeat History slot identities alias")
     with _held(first, writer=False) as (site, root, folder, _history, held):
-        selection = tuple(
-            (approval.slot.scope()[:2], _cold_project(root, folder, held, approval.slot, approval.seal))
-            for approval in approvals
-        )
-        return read_native_heartbeat_facts(site, selection)
+        with site.transaction_guard():
+            selection = tuple(
+                (approval.slot.scope()[:2], _cold_project(root, folder, held, approval.slot, approval.seal))
+                for approval in approvals
+            )
+            return read_native_heartbeat_facts(site, selection)
