@@ -154,12 +154,28 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
         assert all(base64.b64decode(item["raw"]["payload_base64"]).startswith(b"NCSYSLOG\x01") for item in document["items"])
         assert document["interval"]["time_basis"] == "RECEIVED_AT"
         assert "RAW_ONLY_OR_MISSING_NOT_ENUMERATED" in document["coverage"]
+        export_endpoint="/api/v2/integer/unattended/history/export"
+        query={"site_id":params["site_id"],"requested_launch_id":reopened.launch_id,
+               "operation":"SYSLOG","from_at":start,"before_at":end}
+        assert client.get(export_endpoint,params=query).status_code==401
+        assert client.get(export_endpoint,params=query|{"requested_launch_id":"c"*32},headers=headers).status_code==409
+        assert client.get(export_endpoint,params=query|{"device_id":"11","address_id":"22"},headers=headers).status_code==409
+        # No renderer filesystem path is accepted; existing Main Save chooses it.
+        assert client.get(export_endpoint,params=query|{"path":"anything"},headers=headers).status_code==400
+        response=client.get(export_endpoint,params=query,headers=headers)
+        assert response.status_code==200,response.text
+        assert response.headers["cache-control"]=="no-store"
+        assert response.headers["content-disposition"]=='attachment; filename="netconsole-v2-unattended-syslog.json"'
+        assert int(response.headers["content-length"])==len(response.content)
+        assert response.json()==document
         with pytest.raises(ValueError,match="整站范围"):
             export.build_enrolled_unattended_history_export(reopened,**(selection|{"device_id":11,"address_id":22}))
         raw_path.write_bytes(original + b"x")
         with pytest.raises(ValueError):
             export.build_enrolled_unattended_history_export(reopened,**selection)
         assert client.get(endpoint,params=params,headers=headers).status_code == 503
+        denied=client.get(export_endpoint,params=query,headers=headers)
+        assert denied.status_code==409 and "content-disposition" not in denied.headers
         raw_path.write_bytes(original)
         corrupt_runtime_syslog_test_raw_binding(leaf)
         assert client.get(endpoint,params=params,headers=headers).status_code == 403

@@ -3,11 +3,14 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager, nullcontext
 from dataclasses import asdict
 from hashlib import sha256
+import os
 import re
 import sqlite3
 from threading import Event, Lock
 
 from fastapi import Body, FastAPI, HTTPException, Query, Request, Response
+from fastapi.responses import StreamingResponse
+from starlette.background import BackgroundTask
 
 from netconsole.application.rail_transit.v2_integer_syslog_desktop import IntegerSyslogDesktopRuntime
 from netconsole.application.rail_transit.v2_persistent_quick_ping_facts import (PublishedQuickPingCompletion, read_enrolled_quick_ping_completion)
@@ -64,7 +67,9 @@ from netconsole.repositories.v2_persistent_catalog import (
 from netconsole.repositories.v2_persistent_collection_tasks import (
     read_collection_history, read_collection_raw, read_collection_raw_evidence, read_collection_task,
 )
-from netconsole.backend.v2_unattended_history_export import build_v2_unattended_history_export
+from netconsole.backend.v2_unattended_history_export import (
+    build_enrolled_unattended_history_export, build_v2_unattended_history_export, iter_enrolled_export,
+)
 from netconsole.backend.v2_persistent_catalog_writer import (
     PersistentCatalogWriteBlocked, PersistentCatalogWriteOwner, PersistentCatalogWriteSession,
 )
@@ -632,6 +637,51 @@ def open_v2_persistent_catalog(
                 raise HTTPException(400, "invalid V2 unattended export query", headers=_NO_STORE)
             if format != "json":
                 raise HTTPException(400, "V2 无人值守导出仅支持 JSON", headers=_NO_STORE)
+            if runtime_admission is not None:
+                spool = None
+                try:
+                    # Build and verify the whole selected committed range before
+                    # sending headers. The spool belongs to this request, never
+                    # a site DATA path or a renderer-chosen destination.
+                    spool = build_enrolled_unattended_history_export(
+                        runtime_admission, operation=operation, from_at=from_at, before_at=before_at,
+                        device_id=_optional_id(device_id), address_id=_optional_id(address_id),
+                    )
+                    if not site.active():
+                        raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+                    size = os.fstat(spool.fileno()).st_size
+                    return StreamingResponse(
+                        iter_enrolled_export(spool), media_type="application/json",
+                        headers={**_NO_STORE,
+                                 "Content-Disposition": f'attachment; filename="netconsole-v2-unattended-{operation.lower()}.json"',
+                                 "Content-Length": str(size)},
+                        background=BackgroundTask(spool.close),
+                    )
+                except HTTPException:
+                    if spool is not None:
+                        spool.close()
+                    raise
+                except LookupError as exc:
+                    if spool is not None:
+                        spool.close()
+                    raise HTTPException(404, str(exc), headers=_NO_STORE) from None
+                except PermissionError:
+                    if spool is not None:
+                        spool.close()
+                    raise HTTPException(403, "enrolled V2 export scope or native evidence unavailable", headers=_NO_STORE) from None
+                except ValueError as exc:
+                    if spool is not None:
+                        spool.close()
+                    raise HTTPException(409, str(exc), headers=_NO_STORE) from None
+                except (OSError, RuntimeError, sqlite3.DatabaseError, TypeError):
+                    if spool is not None:
+                        spool.close()
+                    raise HTTPException(503, "enrolled V2 History export unavailable", headers=_NO_STORE) from None
+                except BaseException:
+                    if spool is not None:
+                        spool.close()
+                    raise
+
             try:
                 payload = build_v2_unattended_history_export(
                     site, operation=operation, from_at=from_at, before_at=before_at,

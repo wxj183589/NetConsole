@@ -196,6 +196,21 @@ def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_pat
             assert row["run_id"]==ids[-1] and row["tasks_binding"]=="READ"
             assert any(task["outcome"]=="OBSERVED" and task["fact_count"]==1 for task in row["tasks"])
         assert ids[1]>ids[0]
+        export = "/api/v2/integer/unattended/history/export"
+        selection = {"site_id":params["site_id"],"requested_launch_id":launch,"operation":"HEARTBEAT",
+                     "from_at":"2026-01-01T04:00:00.000Z","before_at":"2026-01-01T04:00:01.000Z",**chosen}
+        assert client.get(export,params=selection).status_code == 401
+        assert client.get(export,params=selection|{"site_id":"999"},headers=headers).status_code==409
+        assert client.get(export,params=selection|{"address_id":"23"},headers=headers).status_code==403
+        result=client.get(export,params=selection,headers=headers)
+        assert result.status_code==200, result.text
+        assert int(result.headers["content-length"])==len(result.content)
+        assert result.headers["content-disposition"]=='attachment; filename="netconsole-v2-unattended-heartbeat.json"'
+        document=result.json()
+        assert document["coverage"]=="COMMITTED_FACTS_ONLY_RAW_ONLY_OR_MISSING_NOT_ENUMERATED"
+        assert document["summary"]=={"items":2,"facts":2,"complete_committed_range":True}
+        assert all(item["facts"][0]["role"]=="BACKUP" and item["facts"][0]["outcome"]=="REPLY" for item in document["items"])
+        assert client.get(export,params=selection|{"from_at":"2026-01-02T04:00:00.000Z","before_at":"2026-01-02T04:00:01.000Z"},headers=headers).status_code==404
         assert client.post("/api/v2/integer/unattended/stop",params=params,headers=headers).status_code==200
     assert_runtime_heartbeat_counts(leaf)
     assert len(list(control.glob("heartbeat-runtime-site-*-run-*-slot-*.proof")))==2
