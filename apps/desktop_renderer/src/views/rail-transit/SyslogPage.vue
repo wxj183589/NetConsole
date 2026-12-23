@@ -6,7 +6,7 @@ import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import {
   getIntegerSyslogConfig, getIntegerSyslogHistory, getIntegerSyslogHistoryScope, getIntegerSyslogStatus,
-  reopenIntegerSyslog, stopIntegerSyslog,
+  reopenIntegerSyslog, saveIntegerSyslogConfig, stopIntegerSyslog,
   type IntegerSyslogConfig, type IntegerSyslogHistoryFact, type IntegerSyslogHistoryPage,
   type IntegerSyslogHistoryScope, type IntegerSyslogHistoryScopeDiscovery, type IntegerSyslogStatus,
 } from '../../api/v2IntegerSyslog'
@@ -33,9 +33,12 @@ const nativeStatus = ref<IntegerSyslogStatus>()
 const nativeConfig = ref<IntegerSyslogConfig>()
 const nativeStatusCurrent = ref(false)
 const nativeMayNeedStop = ref(false)
-const nativeBusy = ref<'status' | 'start' | 'stop' | ''>('')
+const nativeBusy = ref<'status' | 'start' | 'stop' | 'save' | ''>('')
 const nativeError = ref('')
 const nativeConfigError = ref('')
+const nativeDraft = ref<{address:string;port:number;tcp_enabled:boolean;udp_enabled:boolean}>()
+const nativeConfigEditable = computed(() => nativeStatusCurrent.value && nativeStatus.value?.runtime_owner === true
+  && !nativeMayNeedStop.value && ['READY','STOPPED'].includes(nativeStatus.value.state) && !nativeBusy.value && !props.nativeStartBlocked)
 const nativeHistory = ref<IntegerSyslogHistoryFact[]>([])
 const nativeHistoryScope = ref<IntegerSyslogHistoryScope>()
 const nativeHistoryState = ref<'idle' | 'loading' | 'ready' | 'unavailable' | 'failed'>('idle')
@@ -52,7 +55,9 @@ const nativeStatusLabel = computed(() => !nativeStatusCurrent.value
   ? (nativeStatus.value || nativeMayNeedStop.value ? '未确认' : '未读取')
   : ({ READY: '就绪', RUNNING: '运行中', PARTIAL: '部分监听', STOPPED: '已停止', UNAVAILABLE: '不可用' } as Record<string, string>)[nativeStatus.value?.state || ''] || '未确认')
 const nativeCanStart = computed(() => !props.nativeStartBlocked && !nativeBusy.value && nativeStatusCurrent.value
-  && !nativeMayNeedStop.value && nativeStatus.value?.state === 'READY')
+  && !nativeMayNeedStop.value && !nativeDraft.value && (nativeStatus.value?.runtime_owner === true
+    ? nativeStatus.value.runtime_admission === true && ['READY','STOPPED'].includes(nativeStatus.value.state)
+    : nativeStatus.value?.state === 'READY'))
 const nativeCanStop = computed(() => !nativeBusy.value && nativeMayNeedStop.value)
 const nativeProtocols = computed(() => [
   { key: 'tcp', label: 'TCP', enabled: nativeStatus.value?.saved_listener.tcp_enabled ?? nativeConfig.value?.saved_listener.tcp_enabled ?? false,
@@ -65,7 +70,7 @@ const nativeProtocolSummary = computed(() => {
   const active = nativeProtocols.value.filter((protocol) => protocol.address !== null).map((protocol) => protocol.label)
   return active.length === 2 ? 'TCP / UDP 均监听' : active.length ? `部分协议监听：${active.join(' / ')}` : '无协议监听'
 })
-const nativeSavedListener = computed(() => nativeConfig.value?.saved_listener || nativeStatus.value?.saved_listener)
+const nativeSavedListener = computed(() => nativeStatus.value?.runtime_owner === true ? nativeStatus.value.saved_listener : nativeConfig.value?.saved_listener || nativeStatus.value?.saved_listener)
 const nativeDeviceOptions = computed(() => Array.from(new Set(nativeHistory.value
   .map((fact) => fact.device_id === null ? '' : String(fact.device_id)).filter(Boolean))).sort((a, b) => a.localeCompare(b, undefined, { numeric: true })))
 const nativeVisibleHistory = computed(() => nativeDeviceId.value === 'all'
@@ -209,7 +214,7 @@ async function initializeNative(): Promise<void> {
   nativeRequest?.abort(); nativeHistoryRequest?.abort()
   const request = nativeRequest = new AbortController()
   if (nativeScope.value?.siteId !== scope.siteId || nativeScope.value?.launchId !== scope.launchId) nativeMayNeedStop.value = false
-  nativeScope.value = scope; nativeStatus.value = undefined; nativeConfig.value = undefined; nativeStatusCurrent.value = false
+  nativeScope.value = scope; nativeStatus.value = undefined; nativeConfig.value = undefined; nativeDraft.value = undefined; nativeStatusCurrent.value = false
   nativeBusy.value = 'status'; nativeError.value = ''; nativeConfigError.value = ''; nativeHistory.value = []; nativeHistoryScope.value = undefined
   nativeHistoryState.value = 'idle'; nativeHistoryError.value = ''; nativeHistoryHasMore.value = false; nativeHistoryCursor.value = null; nativeDeviceId.value = 'all'
   try {
@@ -236,6 +241,45 @@ async function initializeNative(): Promise<void> {
   } finally {
     if (nativeRequest === request) { nativeRequest = undefined; nativeBusy.value = '' }
   }
+}
+
+function editNativeConfig(): void {
+  const saved = nativeSavedListener.value
+  if (!nativeConfigEditable.value || !saved) return
+  nativeDraft.value = {address:saved.address,port:saved.port,tcp_enabled:saved.tcp_enabled,udp_enabled:saved.udp_enabled}
+}
+async function saveNativeConfig(): Promise<void> {
+  const scope = nativeScope.value, saved = nativeSavedListener.value, draft = nativeDraft.value
+  if (!scope || !saved || !draft || !nativeConfigEditable.value || !isCurrentNativeScope(scope)) return
+  const config = {...draft}
+  if (!config.address.trim() || !Number.isInteger(config.port) || config.port < 1 || config.port > 65535 || !(config.tcp_enabled || config.udp_enabled)) {
+    nativeConfigError.value = '请输入有效监听地址、1～65535 端口及至少一种协议。'; return
+  }
+  const generation = nativeGeneration
+  nativeRequest?.abort()
+  const request = nativeRequest = new AbortController()
+  nativeBusy.value = 'save'; nativeConfigError.value = ''
+  try {
+    const result = requireNativeBinding(await saveIntegerSyslogConfig(scope.siteId, scope.launchId, config, saved.revision, request.signal), scope)
+    if (request.signal.aborted || generation !== nativeGeneration || !isCurrentNativeScope(scope)) return
+    if (result.model !== 'netconsole-v2-integer' || result.schema_version !== 1
+      || result.saved_listener.address !== config.address || result.saved_listener.port !== config.port
+      || result.saved_listener.tcp_enabled !== config.tcp_enabled || result.saved_listener.udp_enabled !== config.udp_enabled
+      || !/^[0-9a-f]{64}$/.test(result.saved_listener.revision)) throw new Error('监听配置保存结果不匹配')
+    nativeConfig.value = result
+    nativeStatusCurrent.value = false
+    const status = await getIntegerSyslogStatus(scope.siteId, scope.launchId, request.signal)
+    if (request.signal.aborted || generation !== nativeGeneration || !isCurrentNativeScope(scope)) return
+    if (status.saved_listener.revision !== result.saved_listener.revision || status.runtime_owner !== true)
+      throw new Error('当前监听配置尚未重新确认')
+    applyNativeStatus(status, scope)
+    nativeDraft.value = undefined
+  } catch {
+    if (generation === nativeGeneration && !request.signal.aborted && isCurrentNativeScope(scope)) {
+      nativeStatusCurrent.value = false
+      nativeConfigError.value = '监听配置保存尚未确认，请刷新状态后核对。不会自动启动监听。'
+    }
+  } finally { if (nativeRequest === request) { nativeRequest = undefined; nativeBusy.value = '' } }
 }
 
 async function performNative(operation: 'status' | 'start' | 'stop'): Promise<void> {
@@ -377,12 +421,23 @@ function changeCategoryPageSize(page: { page: number }): void {
     <span v-else>等待读取状态</span>
   </div>
   <section v-if="nativeConfig || nativeStatus" class="native-syslog-card" aria-label="Syslog 监听配置">
-    <header><h3>监听配置</h3><span class="muted">Host 只读配置</span></header>
+    <header><h3>监听配置</h3><span class="muted">{{ nativeStatus?.runtime_owner ? "停止排空后可配置" : "Host 只读配置" }}</span></header>
     <div class="native-syslog-config">
       <span>地址 / 端口 <b>{{ nativeSavedListener ? nativeSavedAddressLabel(nativeSavedListener) : '—' }}</b></span>
       <span>TCP <b>{{ nativeProtocols[0].enabled ? '已启用' : '已禁用' }}</b></span>
       <span>UDP <b>{{ nativeProtocols[1].enabled ? '已启用' : '已禁用' }}</b></span>
     </div>
+    <template v-if="nativeStatus?.runtime_owner === true">
+      <el-button v-if="!nativeDraft" :disabled="!nativeConfigEditable" data-testid="mature-syslog-edit-config" @click="editNativeConfig">编辑监听配置</el-button>
+      <div v-else class="native-syslog-config" data-testid="mature-syslog-config-editor">
+        <el-input v-model="nativeDraft.address" placeholder="监听地址" :disabled="Boolean(nativeBusy)" />
+        <el-input-number v-model="nativeDraft.port" :min="1" :max="65535" controls-position="right" :disabled="Boolean(nativeBusy)" />
+        <el-checkbox v-model="nativeDraft.tcp_enabled" :disabled="Boolean(nativeBusy)">TCP 接收</el-checkbox>
+        <el-checkbox v-model="nativeDraft.udp_enabled" :disabled="Boolean(nativeBusy)">UDP 接收</el-checkbox>
+        <el-button type="primary" :disabled="!nativeConfigEditable" :loading="nativeBusy === 'save'" data-testid="mature-syslog-save-config" @click="saveNativeConfig">保存配置</el-button>
+        <el-button :disabled="Boolean(nativeBusy)" @click="nativeDraft = undefined">取消</el-button>
+      </div>
+    </template>
     <table class="native-syslog-table" data-testid="mature-syslog-protocols">
       <thead><tr><th>协议</th><th>配置</th><th>实际状态</th><th>实际地址</th></tr></thead>
       <tbody><tr v-for="protocol in nativeProtocols" :key="protocol.key">

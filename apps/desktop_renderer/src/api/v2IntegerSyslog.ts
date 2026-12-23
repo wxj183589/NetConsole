@@ -26,6 +26,8 @@ export interface IntegerSyslogStatus {
   tcp_address: IntegerSyslogAddress | null
   udp_address: IntegerSyslogAddress | null
   loss: Record<string, number | string>
+  runtime_owner?: boolean
+  runtime_admission?: boolean
 }
 
 export interface IntegerSyslogConfig {
@@ -106,6 +108,19 @@ export function getIntegerSyslogConfig(siteId: string, launchId: string, signal?
   return apiRequest<IntegerSyslogConfig>(
     `/api/v2/integer/syslog/config?${scopedParams(siteId, launchId)}`,
     readOptions(signal),
+  )
+}
+
+export function saveIntegerSyslogConfig(
+  siteId: string, launchId: string, config: Omit<IntegerSyslogSavedListener, 'revision'>, expectedRevision: string, signal?: AbortSignal,
+): Promise<IntegerSyslogConfig> {
+  if (!/^[0-9a-f]{64}$/.test(expectedRevision) || typeof config.address !== 'string'
+    || !Number.isInteger(config.port) || config.port < 1 || config.port > 65535
+    || typeof config.tcp_enabled !== 'boolean' || typeof config.udp_enabled !== 'boolean'
+    || !(config.tcp_enabled || config.udp_enabled)) throw new Error('请输入有效地址、端口及至少一种协议')
+  return apiRequest<IntegerSyslogConfig>(
+    `/api/v2/integer/syslog/config?${scopedParams(siteId, launchId)}`,
+    { method:'PUT', body:JSON.stringify({...config, expected_revision:expectedRevision}), ...(signal ? {signal}:{}), coalesce:false },
   )
 }
 

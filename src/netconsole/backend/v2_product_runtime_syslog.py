@@ -1,0 +1,252 @@
+"""Ordinary authenticated product Syslog over the existing rolling Raw owner."""
+from contextlib import ExitStack, closing
+from dataclasses import replace
+import re
+from threading import Event, RLock
+
+from netconsole.application.rail_transit.v2_integer_syslog_desktop import (
+    IntegerSyslogDesktopRuntime, TrustedIntegerSyslogDesktopApproval, syslog_listener_revision,
+)
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import TrustedPersistentSyslogRawRun
+from netconsole.backend.v2_product_local_source import hold_profile
+from netconsole.backend.v2_product_runtime_heartbeat import _write_proof
+from netconsole.backend.v2_product_syslog_evidence import ProtectedSyslogSegmentEvidence
+from netconsole.core.v2_integer_identity import require_id
+from netconsole.repositories.v2_persistent_syslog_facts import (
+    read_native_syslog_listener_settings, require_unused_native_syslog_scope,
+)
+from netconsole.repositories.v2_persistent_syslog_settings import save_stopped_syslog_settings
+from netconsole.services.ground_unattended.integer_syslog_ingress import IntegerSyslogRawAdmission
+from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
+
+
+def _listener(site):
+    address, port, tcp, udp = read_native_syslog_listener_settings(site)
+    return SyslogListenerConfig(address, port, tcp, udp)
+
+
+class ProductRuntimeSyslog:
+    """One site-level TCP+UDP owner, each explicit start creates a new run.
+
+    GET/status never allocates a run or binds any socket. Saving config
+    requires stopped-site native guard and the current revision. The mature
+    GUI may stop/drain, save, then explicitly start a fresh run.
+    """
+
+    def __init__(self, runtime):
+        from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+        if type(runtime) is not ProductRuntimeAdmission:
+            raise PermissionError("ordinary Syslog requires trusted parent admission")
+        self._runtime = runtime
+        self._lock = RLock()
+        self._stopping = Event()
+        self._owner = None
+        self._held = None
+        self._run = None
+        with runtime.hold_site() as (site, _, __):
+            self._config = _listener(site)
+
+    def refresh_idle_config(self):
+        with self._lock:
+            if self._held is None:
+                with self._runtime.hold_site() as (site, _, __):
+                    self._config = _listener(site)
+
+    @property
+    def state(self):
+        return self._owner.state if self._owner is not None else "READY"
+
+    @property
+    def address(self):
+        return self._owner.address if self._owner is not None else None
+
+    @property
+    def tcp_address(self):
+        return self._owner.tcp_address if self._owner is not None else None
+
+    @property
+    def udp_address(self):
+        return self._owner.udp_address if self._owner is not None else None
+
+    @property
+    def saved_listener(self):
+        return self._config
+
+    @property
+    def saved_revision(self):
+        return syslog_listener_revision(self._runtime.enrollment.site_id, self._config)
+
+    @property
+    def loss_snapshot(self):
+        return self._owner.loss_snapshot if self._owner is not None else {}
+
+    @property
+    def shutdown_resources_released(self):
+        return self._held is None and (self._owner is None or self._owner.shutdown_resources_released)
+
+    @property
+    def runtime_admission(self):
+        return not self._stopping.is_set() and self._held is None and self._runtime.local_source_state() == "READY"
+
+    @property
+    def current_scope(self):
+        return self._run.scope if self._run is not None else None
+
+    def readback(self):
+        return self._owner.readback() if self._owner is not None else ()
+
+    def collection_tasks(self):
+        return self._owner.collection_tasks() if self._owner is not None else ()
+
+    def save_config(self, config, expected_revision):
+        # Do not stop another live or unresolved owner just because settings
+        # were edited. GUI controls ordered stop, confirmation and fresh start.
+        with self._lock:
+            if self._held is not None or self._stopping.is_set():
+                raise RuntimeError("Syslog must be stopped and drained before changing settings")
+            runtime = self._runtime
+            with runtime.hold_site(static_write=True) as (site, _, __):
+                def confirm(old):
+                    return old is not None and syslog_listener_revision(site.site_id, old) == expected_revision
+                config = save_stopped_syslog_settings(
+                    site.directory, site.site_id, config, confirm=confirm,
+                    before_commit=runtime._check_receipt,
+                )
+            self._config = config
+            return config
+
+    def _prepare(self):
+        runtime, p = self._runtime, self._runtime.pins
+        with runtime.hold_site() as (site, root, held), runtime.hold_local_source(site) as identity, hold_profile(runtime) as (control, _, local, profile_id):
+            if identity != local or profile_id != runtime._local_profile_id:
+                raise PermissionError("Syslog current local source provenance changed")
+            config = _listener(site)
+            revision = syslog_listener_revision(site.site_id, config)
+            if config != self._config:
+                raise PermissionError("saved Syslog listener changed; refresh current configuration")
+            with closing(site._open("history")) as db:
+                high = max(db.execute("SELECT COALESCE(MAX(run_id),0),COALESCE(MAX(session_id),0),COALESCE(MAX(raw_stream_id),0) FROM syslog_facts").fetchone())
+            proof_pattern = re.compile(rf"syslog-runtime-site-{site.site_id}-run-([1-9][0-9]*)-allocated\.proof")
+            for entry in control.canonical_root.iterdir():
+                match = proof_pattern.fullmatch(entry.name)
+                if match:
+                    high = max(high, require_id(int(match[1])))
+            raw_folder = site.directory / "raw" / "syslog"
+            try:
+                _pin_raw_object(root, raw_folder, held, directory=True)
+            except FileNotFoundError:
+                pass
+            else:
+                for entry in raw_folder.iterdir():
+                    match = re.fullmatch(r"run-([1-9][0-9]*)-session-([1-9][0-9]*)-stream-([1-9][0-9]*)", entry.name)
+                    if match:
+                        high = max(high, *(require_id(int(value)) for value in match.groups()))
+            run_id = require_id(high + 1)
+            require_unused_native_syslog_scope(site, run_id, run_id, run_id)
+            # The independent marker reserves all three integers; an interrupted
+            # prepare never recycles them on subsequent starts or DATA restore.
+            path = control.canonical_root / f"syslog-runtime-site-{site.site_id}-run-{run_id}-allocated.proof"
+            _write_proof(control, path, dict(kind="netconsole-v2-runtime-syslog-allocation", schema=1,
+                         site_id=str(site.site_id), launch_id=runtime.launch_id, run_id=str(run_id),
+                         source_id=str(identity.source_id), generation_id=str(identity.generation_id),
+                         revision=revision), {control.file_id, profile_id, root.file_id, p.raw_layer_id,
+                         p.reservation.guard_file_id, p.static_file_id, p.history_file_id, p.tasks_file_id, p.dynamic_file_id})
+            raw = TrustedPersistentSyslogRawRun(p.reservation,
+                IntegerSyslogRawAdmission(site.site_id, run_id, run_id, run_id), revision, p.raw_layer_id)
+        evidence = ProtectedSyslogSegmentEvidence(raw, runtime._selection.location, runtime.launch_id, runtime_namespace=True)
+        evidence.verify_binding(raw, runtime.launch_id)
+
+        def preflight():
+            with runtime.hold_site() as (site, _, __), runtime.hold_local_source(site) as current:
+                if current != identity or _listener(site) != config:
+                    raise PermissionError("Syslog local source or saved listener changed")
+                require_unused_native_syslog_scope(site, run_id, run_id, run_id)
+            evidence.verify_binding(raw, runtime.launch_id)
+        def before_listen(site):
+            # Now the actual Raw owner holds the exclusive collector guard;
+            # no settings update or competing site writer can interleave.
+            if _listener(site) != config:
+                raise PermissionError("saved Syslog listener changed before binding")
+            require_unused_native_syslog_scope(site, run_id, run_id, run_id)
+            with runtime.hold_local_source(site) as current:
+                if current != identity:
+                    raise PermissionError("Syslog local source changed before binding")
+        native = replace(evidence.make_handoff(runtime._receipt, static_file_id=p.static_file_id, history_file_id=p.history_file_id),
+                         before_start=preflight, before_listen=before_listen)
+        return raw, IntegerSyslogDesktopRuntime(TrustedIntegerSyslogDesktopApproval(
+            runtime.enrollment.site_id, run_id, config, revision, native,
+        ))
+
+    def reopen(self):
+        with self._lock:
+            if self._stopping.is_set() or self._held is not None:
+                raise RuntimeError("Syslog prior run not confirmed stopped")
+            raw, owner = self._prepare()
+            resources = ExitStack()
+            try:
+                resources.enter_context(self._runtime.hold_identity(verify_exit=False))
+                resources.enter_context(hold_profile(self._runtime))
+                self._owner, self._run, self._held = owner, raw, resources
+                if self._stopping.is_set():
+                    owner.request_shutdown()
+                    raise RuntimeError("Syslog shutdown requested")
+                return owner.start()
+            except BaseException:
+                if self._owner is owner:
+                    try:
+                        owner.stop()
+                    finally:
+                        if owner.shutdown_resources_released:
+                            resources.close()
+                            self._held = None
+                else:
+                    resources.close()
+                raise
+
+    def stop(self):
+        with self._lock:
+            if self._owner is None:
+                return True
+            if self._held is None:
+                # Confirmed earlier resource release, but do not claim an
+                # unsuccessful Raw close was an archived run.
+                return self._owner.stop()
+            try:
+                return self._owner.stop()
+            finally:
+                if self._owner.shutdown_resources_released:
+                    self._held.close()
+                    self._held = None
+
+    def request_shutdown(self):
+        self._stopping.set()
+        if self._owner is not None:
+            self._owner.request_shutdown()
+
+
+def install_runtime_syslog_settings_route(app, *, application_for, binding):
+    """Use the product Catalog's authenticated exact site/launch owner scope."""
+    from fastapi import Body, HTTPException, Response
+
+    @app.put("/api/v2/integer/syslog/config")
+    def save_runtime_syslog_settings(response: Response, site_id: str, launch_id: str, payload: object = Body(...)):
+        headers = {"Cache-Control": "no-store"}
+        response.headers.update(headers)
+        if type(payload) is not dict or set(payload) != {"address", "port", "tcp_enabled", "udp_enabled", "expected_revision"}:
+            raise HTTPException(400, "explicit Syslog configuration and revision required", headers=headers)
+        expected = payload["expected_revision"]
+        if type(expected) is not str or re.fullmatch("[0-9a-f]{64}", expected) is None:
+            raise HTTPException(400, "invalid Syslog settings revision", headers=headers)
+        try:
+            config = SyslogListenerConfig.from_settings({key:payload[key] for key in ("address","port","tcp_enabled","udp_enabled")})
+        except (ValueError, TypeError):
+            raise HTTPException(400, "invalid Syslog listener configuration", headers=headers) from None
+        with application_for(response, site_id, launch_id) as owner:
+            if type(owner) is not ProductRuntimeSyslog:
+                raise HTTPException(403, "ordinary runtime Syslog settings unavailable", headers=headers)
+            try:
+                saved = owner.save_config(config, expected)
+            except (OSError, RuntimeError, ValueError, TypeError):
+                raise HTTPException(409, "Syslog configuration stopped-state or revision not confirmed", headers=headers) from None
+            return {**binding, "saved_listener": {**saved.as_settings(), "revision": owner.saved_revision}}

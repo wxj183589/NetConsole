@@ -49,7 +49,7 @@ class ProtectedSyslogSegmentEvidence:
     No directory or backlog is created in memory and no record can be reused.
     """
 
-    def __init__(self, raw: TrustedPersistentSyslogRawRun, location: TrustedCatalogReceiptLocation, launch_id: str):
+    def __init__(self, raw: TrustedPersistentSyslogRawRun, location: TrustedCatalogReceiptLocation, launch_id: str, *, runtime_namespace: bool = False):
         if type(raw) is not TrustedPersistentSyslogRawRun or type(location) is not TrustedCatalogReceiptLocation:
             raise ValueError("independently approved Syslog evidence location required")
         if not _hex(launch_id, 32):
@@ -57,6 +57,10 @@ class ProtectedSyslogSegmentEvidence:
         self._raw = raw
         self._location = location
         self._launch = launch_id
+        if type(runtime_namespace) is not bool:
+            raise ValueError("invalid runtime proof namespace")
+        self._prefix = (f"syslog-runtime-site-{raw.scope.site_id}-run-{raw.scope.run_id}-{launch_id}"
+                        if runtime_namespace else f"syslog-{launch_id}")
 
     def _file(self, batch):
         raw = self._raw
@@ -84,7 +88,7 @@ class ProtectedSyslogSegmentEvidence:
         })
         if len(data) > _LIMIT:
             raise ValueError("Syslog segment evidence exceeds bounded native proof")
-        name = f"syslog-{self._launch}-{slot.segment_id}.proof"
+        name = f"{self._prefix}-{slot.segment_id}.proof"
         return self._location.directory / name, data
 
     def retain(self, batch: PersistedSyslogBatch) -> None:
@@ -119,7 +123,7 @@ class ProtectedSyslogSegmentEvidence:
     def read(self, segment_id: int) -> RetainedSyslogSegment:
         """Recover one exact Host proof; neither list nor trust the Raw directory."""
         location, raw = self._location, self._raw
-        name = f"syslog-{self._launch}-{require_id(segment_id)}.proof"
+        name = f"{self._prefix}-{require_id(segment_id)}.proof"
         with _protected_profile(location.directory) as profile, ExitStack() as read:
             if (profile.volume_id, profile.file_id) != (location.volume_id, location.file_id):
                 raise PermissionError("Syslog evidence profile identity changed")
@@ -174,7 +178,7 @@ class ProtectedSyslogSegmentEvidence:
         })
         if len(data) > _LIMIT:
             raise ValueError("closed Syslog evidence exceeds bounded native proof")
-        return self._location.directory / f"syslog-{self._launch}-closed.proof", data, set(ids) | pinned
+        return self._location.directory / f"{self._prefix}-closed.proof", data, set(ids) | pinned
 
     def retain_close(self, witness: ClosedSyslogRawRun, static_file_id: str, history_file_id: str) -> None:
         path, data, forbidden = self._closed_file(witness, static_file_id, history_file_id)
@@ -191,7 +195,7 @@ class ProtectedSyslogSegmentEvidence:
         with _protected_profile(location.directory) as profile, ExitStack() as read:
             if (profile.volume_id, profile.file_id) != (location.volume_id, location.file_id):
                 raise PermissionError("Syslog evidence profile identity changed")
-            handle, file_id = _pin_raw_object(profile, location.directory / f"syslog-{self._launch}-closed.proof", read)
+            handle, file_id = _pin_raw_object(profile, location.directory / f"{self._prefix}-closed.proof", read)
             data = profile.api.read_snapshot(handle, profile.api.snapshot_length(handle, _LIMIT))
         value = json.loads(data)
         if type(value) is not dict or not {"directory_id", "marker_id", "marker_sha256",

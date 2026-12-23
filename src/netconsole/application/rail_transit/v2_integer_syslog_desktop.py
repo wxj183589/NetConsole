@@ -61,6 +61,7 @@ class NativeSyslogDesktopHandoff:
     retain_close: Callable[[ClosedSyslogRawRun, str, str], None] | None = None
     before_start: Callable[[], None] | None = None
     project_after_close: bool = False
+    before_listen: Callable[[_ReadOnlySite], None] | None = None
 
     def __post_init__(self) -> None:
         if type(self.raw) is not TrustedPersistentSyslogRawRun or not callable(self.retain):
@@ -69,6 +70,8 @@ class NativeSyslogDesktopHandoff:
             raise TypeError("invalid Syslog closed proof receiver")
         if self.before_start is not None and not callable(self.before_start):
             raise TypeError("invalid Syslog launch preflight")
+        if self.before_listen is not None and not callable(self.before_listen):
+            raise TypeError("invalid Syslog guarded listener preflight")
         if type(self.project_after_close) is not bool:
             raise TypeError("invalid Syslog Facts projection mode")
         ids = (self.static_file_id, self.history_file_id)
@@ -101,10 +104,13 @@ class _NativeRunHandoff:
             if self.approval.before_start is not None:
                 self.approval.before_start()
             self.writer = self.resources.enter_context(open_persistent_syslog_raw_run(self.approval.raw))
+            if self.approval.before_listen is not None:
+                self.approval.before_listen(self.writer._collection_site)
         except BaseException:
             self.stop_failed = True
             self.release_uncertain = True
             self.resources.close()
+            self.writer = None
             self.release_uncertain = False
             raise
 

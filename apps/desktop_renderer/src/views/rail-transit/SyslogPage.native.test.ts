@@ -6,7 +6,7 @@ import { clearSiteContext, setActiveSiteContext } from '../../stores/siteContext
 import SyslogPage from './SyslogPage.vue'
 
 const nativeApi = vi.hoisted(() => ({
-  config: vi.fn(), status: vi.fn(), historyScope: vi.fn(), history: vi.fn(), reopen: vi.fn(), stop: vi.fn(),
+  config: vi.fn(), save: vi.fn(), status: vi.fn(), historyScope: vi.fn(), history: vi.fn(), reopen: vi.fn(), stop: vi.fn(),
 }))
 const runtime = vi.hoisted(() => ({
   config: {} as { integerPersistentReadOnly?: { siteId: string; launchId: string } },
@@ -17,6 +17,7 @@ const context = vi.hoisted(() => ({ current: {} as Record<string, unknown> }))
 vi.mock('./useGroundUnattended', () => ({ useGroundContext: () => context.current }))
 vi.mock('../../api/v2IntegerSyslog', () => ({
   getIntegerSyslogConfig: nativeApi.config,
+  saveIntegerSyslogConfig: nativeApi.save,
   getIntegerSyslogStatus: nativeApi.status,
   getIntegerSyslogHistoryScope: nativeApi.historyScope,
   getIntegerSyslogHistory: nativeApi.history,
@@ -79,6 +80,34 @@ beforeEach(() => {
 afterEach(() => { runtime.config = {}; runtime.listener = undefined; clearSiteContext(); vi.resetAllMocks() })
 
 describe('mature Syslog native page', () => {
+  it('edits one saved listener port only after actual runtime drain and does not hide a restart', async () => {
+    const listener = {...savedListener, revision:'a'.repeat(64)}
+    const enrolled = {...readyStatus, saved_listener:listener, runtime_owner:true, runtime_admission:true}
+    const changed = {...listener, port:6514, tcp_enabled:true, udp_enabled:false, revision:'b'.repeat(64)}
+    nativeApi.status.mockResolvedValueOnce(enrolled).mockResolvedValueOnce({...enrolled,saved_listener:changed})
+    nativeApi.config.mockResolvedValue({...binding,saved_listener:listener})
+    nativeApi.save.mockResolvedValue({...binding,saved_listener:changed})
+    nativeApi.reopen.mockResolvedValue({...enrolled,saved_listener:changed,state:'RUNNING',runtime_admission:false,tcp_address:{host:'0.0.0.0',port:6514},udp_address:null})
+    const wrapper = shallowMount(SyslogPage)
+    try {
+      await flushPromises()
+      const vm = wrapper.vm as unknown as { nativeDraft:{port:number;tcp_enabled:boolean;udp_enabled:boolean}|undefined; nativeConfigEditable:boolean;
+        nativeCanStart:boolean;editNativeConfig:()=>void;saveNativeConfig:()=>Promise<void>;performNative:(operation:'start'|'stop')=>Promise<void> }
+      expect(vm.nativeConfigEditable).toBe(true)
+      vm.editNativeConfig()
+      vm.nativeDraft!.port = 6514; vm.nativeDraft!.udp_enabled = false
+      expect(vm.nativeCanStart).toBe(false)
+      await vm.saveNativeConfig()
+      expect(nativeApi.save).toHaveBeenCalledExactlyOnceWith(scope.siteId,scope.launchId,{address:'0.0.0.0',port:6514,tcp_enabled:true,udp_enabled:false},listener.revision,expect.any(AbortSignal))
+      expect(nativeApi.reopen).not.toHaveBeenCalled()
+      expect(vm.nativeCanStart).toBe(true)
+      await vm.performNative('start')
+      expect(nativeApi.reopen).toHaveBeenCalledOnce()
+      expect(vm.nativeConfigEditable).toBe(false)
+      vm.editNativeConfig()
+      expect(vm.nativeDraft).toBeUndefined()
+    } finally { wrapper.unmount() }
+  })
   it('uses trusted native TCP/UDP status, start/stop and authorized History with device filtering', async () => {
     const wrapper = shallowMount(SyslogPage)
     await flushPromises()

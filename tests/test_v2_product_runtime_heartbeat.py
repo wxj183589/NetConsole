@@ -23,7 +23,7 @@ from test_v2_product_heartbeat_approval import _Child
 from test_v2_persistent_heartbeat import _STAMP
 
 
-def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_path, enrolled):
+def runtime_site_fixture(monkeypatch, tmp_path, enrolled):
     reservation, leaf, guard, _, exclusive = enrolled
     tasks = leaf / "tasks.sqlite3"
     enrollment = reservation.enrollment
@@ -114,6 +114,12 @@ def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_pat
     launch = "a"*32
     owned = runtime.ProductRuntimeAdmission(selection, receipt, launch)
 
+    return owned, leaf, control, pin, protected
+
+
+def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_path, enrolled):
+    owned, leaf, control, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+    enrollment, launch = owned.enrollment, owned.launch_id
     from fastapi import FastAPI
     from netconsole.backend.v2_persistent_catalog import DesktopSessionMiddleware
     token = "a"*32
