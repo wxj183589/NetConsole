@@ -654,6 +654,38 @@ describe('Ground unattended page loading behavior', () => {
     wrapper.unmount()
   })
 
+  it('updates the packet chart subtitle when automatic refresh is turned off or paused', async () => {
+    api.getGroundStatus.mockResolvedValue({ ...status(), state: 'RUNNING', service_state: 'RUNNING', active_run_id: 'run-active', active_run_state: 'RUNNING' })
+    api.getGroundPingSeries.mockResolvedValue(pingSeries([pingPoint('sample', '2026-07-30T08:00:02+08:00', 1)]))
+    const wrapper = mountPage()
+    try {
+      await flushPromises()
+      const view = wrapper.vm as unknown as {
+        showPingSeries: (row: ReturnType<typeof pingTarget>) => Promise<void>
+        pingAutoRefresh: boolean
+        pingPaused: boolean
+      }
+      await view.showPingSeries(pingTarget())
+      await flushPromises()
+      const subtitle = () => wrapper.get('[window-id="ground-ping-series"]').attributes('subtitle')
+      expect(subtitle()).toContain('实时增量')
+      view.pingAutoRefresh = false
+      await wrapper.vm.$nextTick()
+      expect(subtitle()).toContain('自动刷新已关闭')
+      expect(subtitle()).not.toContain('实时增量')
+      view.pingAutoRefresh = true
+      view.pingPaused = true
+      await wrapper.vm.$nextTick()
+      expect(subtitle()).toContain('实时刷新已暂停')
+      view.pingPaused = false
+      await wrapper.vm.$nextTick()
+      expect(subtitle()).toContain('实时增量')
+      await view.showPingSeries(pingTarget({ run_id: 'run-historical' }))
+      await flushPromises()
+      expect(subtitle()).toContain('历史静态数据')
+    } finally { wrapper.unmount() }
+  })
+
   it('merges incremental Ping samples without duplicates and sorts late samples', async () => {
     api.getGroundStatus.mockResolvedValue({
       ...status(),

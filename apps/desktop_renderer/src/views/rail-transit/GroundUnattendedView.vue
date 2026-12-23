@@ -204,7 +204,7 @@ function openQuickPing(mrId: string) {
     <NcFloatingWindow
       v-model="pingWindowOpen"
       :title="selectedPingTarget ? `${selectedPingTarget.train_no || selectedPingTarget.train_id} · ${selectedPingTarget.mr_name || selectedPingTarget.mr_position_code} · ${selectedPingTarget.target_ip}` : t('ground.v2.heartbeat_packet_chart', '心跳检测逐包曲线')"
-      :subtitle="selectedPingTarget ? `运行日期 ${selectedPingTarget.run_date || selectedRun?.run_date || '—'} · ${selectedPingHistorical ? '历史静态数据' : !pingInitialLoadSucceeded ? '首次查询未完成' : pingPaused ? '实时刷新已暂停' : '实时增量'} · ${groundStatusLabel(pingAvailability)}` : ''"
+      :subtitle="selectedPingTarget ? `运行日期 ${selectedPingTarget.run_date || selectedRun?.run_date || '—'} · ${selectedPingHistorical ? '历史静态数据' : !pingInitialLoadSucceeded ? '首次查询未完成' : pingPaused ? '实时刷新已暂停' : !pingAutoRefresh ? t('ground.heartbeat_auto_refresh_off', '自动刷新已关闭') : '实时增量'} · ${groundStatusLabel(pingAvailability)}` : ''"
       window-id="ground-ping-series"
       route-key="rail-ground-unattended"
       @close="handlePingDialogClosed"
