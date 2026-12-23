@@ -167,7 +167,7 @@ describe('QuickPingPage', () => {
     enableNative()
     nativeApi.ready.mockResolvedValueOnce({ ...nativeTarget, status: 'ready', quick_ping_local_source_setup: true })
       .mockResolvedValueOnce({ ...nativeTarget, status: 'ready', quick_ping_runtime_admission: true })
-    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel').mockResolvedValueOnce('confirm')
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockRejectedValueOnce('cancel').mockResolvedValueOnce('confirm' as never)
     nativeApi.setup.mockResolvedValue({ ...nativeTarget, status: 'registered' })
     const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: true } })
     try {
@@ -196,7 +196,7 @@ describe('QuickPingPage', () => {
     enableNative()
     nativeApi.ready.mockResolvedValue({ ...nativeTarget, status: 'ready', quick_ping_local_source_setup: true })
     nativeApi.setup.mockRejectedValueOnce(new Error('source conflict'))
-    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValueOnce('confirm')
+    const confirm = vi.spyOn(ElMessageBox, 'confirm').mockResolvedValueOnce('confirm' as never)
     const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: true } })
     try {
       await flushPromises()
