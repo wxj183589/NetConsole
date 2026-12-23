@@ -161,6 +161,40 @@ describe('QuickPingPage', () => {
     } finally { wrapper.unmount() }
   })
 
+  it('allows an explicitly chosen second runtime detection only after exact terminal drain is read back', async () => {
+    enableNative()
+    nativeApi.ready.mockResolvedValue({ ...nativeTarget, status: 'ready', quick_ping_runtime_admission: true })
+    const completed = { ...nativeTarget, status: 'completed', task_id: 101, session_id: 202, completion_witness: 'PERSISTED' }
+    nativeApi.start.mockResolvedValueOnce(completed).mockResolvedValueOnce({ ...completed, task_id: 102, session_id: 203 })
+    nativeApi.history.mockResolvedValueOnce(nativeVerifiedHistory()).mockResolvedValueOnce({ ...nativeVerifiedHistory(), task_id: 102, session_id: 203 })
+    const wrapper = shallowMount(QuickPingPage, { props: { trains: [], active: true } })
+    try {
+      await flushPromises()
+      const vm = wrapper.vm as unknown as { nativeAddressId: string; nativeCanStart: boolean; nativeState: string; nativeFacts: unknown[];
+        loadNativeDevice: (id:string) => Promise<void>; startNative: () => Promise<void>; prepareNextNative: () => Promise<void> }
+      await vm.loadNativeDevice('11')
+      vm.nativeAddressId = '22'; await flushPromises()
+      await vm.startNative()
+      expect(vm.nativeFacts).toHaveLength(3)
+      expect(wrapper.find('[data-testid="native-quick-ping-next"]').exists()).toBe(true)
+      nativeApi.status.mockResolvedValueOnce({ ...completed, status: 'drain_unconfirmed', drain_unconfirmed: true })
+      await vm.prepareNextNative()
+      expect(vm.nativeFacts).toHaveLength(3)
+      expect(vm.nativeCanStart).toBe(false)
+      nativeApi.status.mockResolvedValueOnce(completed)
+      await vm.prepareNextNative()
+      expect(vm.nativeCanStart).toBe(true)
+      expect(vm.nativeFacts).toEqual([])
+      expect(nativeApi.start).toHaveBeenCalledTimes(1) // preparing isn't collecting
+      await vm.startNative()
+      expect(nativeApi.start).toHaveBeenCalledTimes(2)
+      expect(nativeApi.history).toHaveBeenLastCalledWith(nativeScope.siteId, nativeScope.launchId, '102', '203', expect.objectContaining({ limit: 3 }))
+      expect(vm.nativeState).toBe('已完成')
+      expect(vm.nativeFacts).toHaveLength(3)
+      expect(api.start).not.toHaveBeenCalled()
+    } finally { wrapper.unmount() }
+  })
+
   it('rejects stale/mismatched selection previews and never submits a task until the exact selected runtime target is verified', async () => {
     enableNative()
     nativeApi.ready.mockResolvedValue({ ...nativeTarget, status: 'ready', quick_ping_runtime_admission: true })

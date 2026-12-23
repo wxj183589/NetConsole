@@ -68,6 +68,8 @@ const nativeCanStart = computed(() => {
 })
 const nativeCanStop = computed(() => Boolean(nativeScope.value && ['检测中', '停止未确认'].includes(nativeState.value)))
 const nativeSelectionLocked = computed(() => nativeState.value !== '未开始')
+const nativeCanPrepareNext = computed(() => nativeRuntimeAdmission.value && !props.nativeStartBlocked && !nativeLoading.value
+  && ['已完成', '已完成，结果待确认', '已取消', '失败'].includes(nativeState.value))
 const nativeProbeChart = computed(() => nativeHistoryState.value === 'verified' && nativeApprovedTarget.value
   ? completeQuickPingProbeChart(nativeFacts.value, nativeApprovedTarget.value.role === 'PRIMARY' ? '主用' : '备用', nativeApprovedTarget.value.address)
   : undefined)
@@ -444,6 +446,45 @@ async function retryNativeHistory(): Promise<void> {
   }
   if (nativeApprovedTarget.value && exactNativeScope(scope)) await readNativeHistory(nativeTaskId.value, nativeSessionId.value)
 }
+
+// Preparing another user-selected detection is a read-only lifecycle check.
+// It does not retry or re-submit the old operation, and never clears storage.
+async function prepareNextNative(): Promise<void> {
+  const scope = nativeScope.value
+  if (!scope || !exactNativeScope(scope) || !nativeCanPrepareNext.value) return
+  const generation = nativeGeneration, oldTask = nativeTaskId.value, oldSession = nativeSessionId.value
+  nativeController?.abort()
+  nativeHistoryController?.abort(); nativeHistoryRequest += 1
+  const controller = nativeController = new AbortController()
+  nativeLoading.value = true; nativeError.value = ''
+  const current = () => generation === nativeGeneration && nativeController === controller
+    && !controller.signal.aborted && exactNativeScope(scope)
+  try {
+    const status = await getIntegerQuickPingStatus(scope.siteId, scope.launchId, controller.signal)
+    if (!current()) return
+    if (String(status.site_id) !== scope.siteId || status.launch_id !== scope.launchId
+      || status.model !== 'netconsole-v2-integer' || status.schema_version !== 1
+      || status.drain_unconfirmed === true || !['completed', 'cancelled', 'failed'].includes(status.status)
+      || (oldTask && String(status.task_id) !== oldTask) || (oldSession && String(status.session_id) !== oldSession)) {
+      throw new Error('当前快速检测仍未确认排空或任务已经变化。')
+    }
+    // Only the local display is reset. Earlier Task/History/Raw stay durable.
+    nativeApprovedTarget.value = undefined
+    clearPreview()
+    nativeFacts.value = []; nativeHistoryState.value = 'idle'; nativeCompletionWitness.value = undefined
+    nativeTaskId.value = ''; nativeSessionId.value = ''
+    nativeState.value = '未开始'
+    nativeHistoryRange.value = []
+    nativeStartReady.value = true
+    // Recheck the retained catalog selection in the new admission cycle.
+    await previewNativeTarget()
+  } catch (cause) {
+    if (current()) nativeError.value = nativeErrorText(cause, '尚未确认上一项检测排空，请重新核对后再开始下一项。')
+  } finally {
+    if (nativeController === controller) nativeLoading.value = false
+  }
+}
+
 async function startNative(): Promise<void> {
   const scope = nativeScope.value
   if (!scope || !exactNativeScope(scope) || !nativeCanStart.value || nativeLoading.value) {
@@ -476,6 +517,8 @@ async function startNative(): Promise<void> {
     if (String(started.site_id) !== scope.siteId || started.launch_id !== scope.launchId) {
       throw new Error('Quick Ping 结果与当前局点不匹配')
     }
+    if (started.task_id !== undefined) nativeTaskId.value = String(started.task_id)
+    if (started.session_id !== undefined) nativeSessionId.value = String(started.session_id)
     if (started.status === 'cancelled') {
       nativeState.value = '已取消'
       nativeError.value = '检测已取消，已保留已经确认的原始证据。'
@@ -538,6 +581,8 @@ async function stopNative(): Promise<void> {
     if (String(stopped.site_id) !== scope.siteId || stopped.launch_id !== scope.launchId) {
       throw new Error('Quick Ping 停止结果与当前局点不匹配')
     }
+    if (stopped.task_id !== undefined) nativeTaskId.value = String(stopped.task_id)
+    if (stopped.session_id !== undefined) nativeSessionId.value = String(stopped.session_id)
     if (stopped.status === 'cancelled') {
       nativeState.value = '已取消'
       nativeError.value = '检测已取消，已保留已经确认的原始证据。'
@@ -944,6 +989,7 @@ onBeforeUnmount(() => {
           <el-option v-for="address in nativeAddresses" :key="String(address.address_id)" :label="`${address.role === 'PRIMARY' ? '主用' : '备用'} · ${address.address}`" :value="String(address.address_id)" />
         </el-select>
         <el-button type="primary" :loading="nativeLoading" :disabled="!nativeCanStart" @click="startNative">开始检测</el-button>
+        <el-button v-if="nativeCanPrepareNext" data-testid="native-quick-ping-next" @click="prepareNextNative">开始下一次检测</el-button>
         <el-button type="danger" plain :loading="nativeState === '正在停止'" :disabled="!nativeCanStop" @click="stopNative">停止检测</el-button>
       </div>
       <div class="selected-targets">
