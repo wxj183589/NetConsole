@@ -55,7 +55,6 @@ from netconsole.core.test_storage import safe_path
 from netconsole.core.v2_integer_identity import decode_id
 from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
 from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
-from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
 from netconsole.storage.v2_catalog_operator_receipt import (
     ApprovedCatalogSelection, TrustedCatalogReceiptLocation, _hex, read_approved_catalog_receipt, read_fixed_catalog_roster, read_fixed_catalog_selection,
 )
@@ -694,6 +693,7 @@ def serve_from_parent(
     approved_launch = None
     additive_runtime_launch = None
     additive_runtime_selection = None
+    verified_primary_anchor = None
     shutdown_confirmed = False
     catalog_successor = None
     catalog_successor_is_runtime = False
@@ -779,11 +779,14 @@ def serve_from_parent(
                     )
                     if (
                         candidate.primary_site_id != site_id
-                        or candidate.primary_ready_marker_sha256 != receipt.ready_marker_sha256
                         or (candidate.root, candidate.root_volume_id, candidate.root_file_id)
                         != (receipt.root, receipt.root_volume_id, receipt.root_file_id)
                     ):
                         raise ValueError("Catalog choice is not anchored to the approved primary DATA root")
+                    if candidate.primary_ready_marker_sha256 != receipt.ready_marker_sha256:
+                        from netconsole.backend.v2_product_primary_anchor import verify_primary_anchor_successor
+
+                        verified_primary_anchor = verify_primary_anchor_successor(selection, receipt, candidate)
                     receipt, site_id = candidate, selected_id
                     additive_runtime_selection = ApprovedCatalogSelection(alternative, selected_id, True)
         else:
@@ -803,11 +806,9 @@ def serve_from_parent(
                 or request["return_origin_binding"] != copy_origin_binding(receipt)
             ):
                 raise PermissionError("original local READY scope changed during copy return")
-        enrollment = TrustedV2CatalogEnrollment(
-            receipt.root, receipt.site_id, receipt.ready_marker_sha256,
-            receipt.root_volume_id, receipt.root_file_id, receipt.static_snapshot_sha256,
-            receipt.primary_site_id, receipt.primary_ready_marker_sha256,
-        )
+        from netconsole.backend.v2_product_primary_anchor import enrollment_for_receipt
+
+        enrollment = enrollment_for_receipt(receipt, verified_primary_anchor=verified_primary_anchor)
         host_approval: CatalogHostApproval | None = None
         if host_approval_supplier is not None and site_id == selection.site_id:
             host_approval = host_approval_supplier.supply(selection)
@@ -966,14 +967,16 @@ def serve_from_parent(
             from netconsole.backend.v2_product_launch_rotation import stage_first_additive_runtime_launch
 
             token = request["session_token"]
+            anchor_options = ({"verified_primary_anchor": verified_primary_anchor}
+                              if verified_primary_anchor is not None else {})
             if type(token) is str and 32 <= len(token) <= 256 and re.fullmatch("[A-Za-z0-9_-]+", token):
                 try:
                     launch = consume_product_native_launch(additive_runtime_selection, receipt)
                     if launch is None:
                         try:
-                            fresh = rotate_stopped_product_native_launch(additive_runtime_selection, receipt)
+                            fresh = rotate_stopped_product_native_launch(additive_runtime_selection, receipt, **anchor_options)
                         except FileNotFoundError:
-                            fresh = stage_first_additive_runtime_launch(additive_runtime_selection, receipt)
+                            fresh = stage_first_additive_runtime_launch(additive_runtime_selection, receipt, **anchor_options)
                         launch = consume_product_native_launch(additive_runtime_selection, receipt)
                         if launch != fresh:
                             raise PermissionError("additive native launch publication differs")
@@ -981,7 +984,7 @@ def serve_from_parent(
                         raise PermissionError("additive native launch unavailable")
                     additive_runtime_launch = launch
                     request["launch_id"] = launch
-                    runtime_admission = ProductRuntimeAdmission(additive_runtime_selection, receipt, launch)
+                    runtime_admission = ProductRuntimeAdmission(additive_runtime_selection, receipt, launch, **anchor_options)
                     live_catalog = runtime_admission.live_static_enrollment
                 except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
                     # Retain read-only registered Catalog if lifecycle or native
