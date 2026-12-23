@@ -44,8 +44,8 @@ import { getFitApOpticalPage } from '../../api/v2FitApOptical'
 import type { FitApOpticalPage } from '../../api/v2FitApOpticalScope'
 import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
 import { getTracksideApBusinessPage, getTracksideApInventorySummary } from '../../api/v2TracksideAp'
-import { TRACKSIDE_AP_COLUMNS, TRACKSIDE_OPTICAL_EVIDENCE_LABELS, TRACKSIDE_ASSOCIATION_EVIDENCE_LABELS, countTracksidePageEvidence, tracksideApDisplayValue, tracksideApId, tracksideApPageTsv } from '../../api/v2TracksideApScope'
-import type { TracksideApBusinessPage as NativeTracksidePage, TracksideApBusinessRow as NativeTracksideRow, TracksideApFilters, TracksideApInventorySummary } from '../../api/v2TracksideApScope'
+import { TRACKSIDE_AP_COLUMNS, TRACKSIDE_OPTICAL_EVIDENCE_LABELS, TRACKSIDE_ASSOCIATION_EVIDENCE_LABELS, countTracksidePageEvidence, tracksideApDisplayValue, tracksideApId, tracksideApPageTsv, tracksideApOpticalFactTsv } from '../../api/v2TracksideApScope'
+import type { TracksideApBusinessPage as NativeTracksidePage, TracksideApBusinessRow as NativeTracksideRow, TracksideApFilters, TracksideApInventorySummary, TracksideApOpticalFactExportRow } from '../../api/v2TracksideApScope'
 import { getActiveSite } from '../../api/siteStorage'
 import type { NcDataTableContextMenuItem } from '../../components/table/NcDataTableContextMenu'
 import {
@@ -262,9 +262,122 @@ const nativeRuntimeOptical = computed(() => {
   nativeRuntimeRevision.value
   return Boolean(nativeScope.value && getRuntimeConfig().v2RuntimeCollectionOperations?.includes('fit-ap'))
 })
+type NativeOpticalReviewState = 'waiting' | 'reading' | 'observed' | 'partial' | 'absent' | 'unavailable' | 'not_read'
+const nativeOpticalReview = ref<{ target: NativeApSelectionTarget; state: NativeOpticalReviewState; rows: TracksideApOpticalFactExportRow[] }[]>([])
+const nativeOpticalReviewBusy = ref(false)
+const nativeOpticalReviewStopped = ref(false)
+let nativeOpticalReviewController: AbortController | undefined
+const nativeOpticalReviewFacts = computed(() => nativeOpticalReview.value.flatMap(result => result.rows))
+const nativeOpticalReviewCounts = computed(() => ({
+  targets: nativeOpticalReview.value.length,
+  partial: nativeOpticalReview.value.filter(result => result.state === 'partial').length,
+  absent: nativeOpticalReview.value.filter(result => result.state === 'absent').length,
+  unavailable: nativeOpticalReview.value.filter(result => result.state === 'unavailable' || result.state === 'not_read').length,
+}))
+const nativeOpticalReviewLabels: Record<NativeOpticalReviewState, string> = {
+  waiting: '待读取', reading: '正在读取', observed: '已读取当前事实', partial: '已读取本页（还有记录）',
+  absent: '无当前已核实事实', unavailable: '当前事实不可读取或范围变化', not_read: '未读取',
+}
+function invalidateNativeOpticalReview(): void {
+  nativeOpticalReviewController?.abort()
+  nativeOpticalReviewController = undefined
+  nativeOpticalReviewBusy.value = false
+  nativeOpticalReviewStopped.value = false
+  nativeOpticalReview.value = []
+}
+function stopNativeOpticalReview(): void {
+  if (!nativeOpticalReviewController) return
+  nativeOpticalReviewStopped.value = true
+  nativeOpticalReviewController.abort()
+}
+async function recheckNativeOpticalTarget(scope: { siteId: string; launchId: string }, target: NativeApSelectionTarget, signal?: AbortSignal): Promise<string> {
+  const detail = await getIntegerCatalogDevice(scope.siteId, target.deviceId, signal ? { signal } : {})
+  const address = detail.addresses.items.find(item => String(item.address_id) === target.addressId)
+  if (String(detail.site_id) !== scope.siteId || detail.launch_id !== scope.launchId
+    || String(detail.device.device_id) !== target.deviceId || detail.device.kind !== 'fit_ap' || detail.device.retired
+    || String(detail.controller_id) !== target.acId || address?.role !== target.role || address.address !== target.address) {
+    throw new Error('当前 AP 管理地址或 AC 关联已变化')
+  }
+  return detail.device.name
+}
+async function queryNativeSelectedOptical(): Promise<void> {
+  const scope = nativeScope.value
+  const key = nativeScopeKey.value
+  if (!scope || !nativeSelectionChecked.value || !nativeSelectionTargets.value.length
+    || nativeOpticalReviewBusy.value || nativeSelectionBusy.value || nativeBatchBusy.value || nativeCollectionBusy.value) return
+  invalidateNativeOpticalReview()
+  const controller = nativeOpticalReviewController = new AbortController()
+  const targets = [...nativeSelectionTargets.value]
+  const current = () => controller === nativeOpticalReviewController && key === nativeScopeKey.value && pageActive.value
+  const isCurrent = () => current() && !controller.signal.aborted
+  nativeOpticalReviewBusy.value = true
+  nativeOpticalReview.value = targets.map(target => ({ target, state: 'waiting' as const, rows: [] }))
+  try {
+    // Native Current pins the whole-site guard. Sequential exact addresses
+    // avoid concurrent lease contention; each target gets only one bounded
+    // page rather than silently walking a possibly changing Current cursor.
+    for (const [index, target] of targets.entries()) {
+      if (!isCurrent()) break
+      const entry = nativeOpticalReview.value[index]
+      entry.state = 'reading'
+      try {
+        const verifyTarget = () => recheckNativeOpticalTarget(scope, target, controller.signal)
+        const name = await verifyTarget()
+        if (!isCurrent()) break
+        const page = await getFitApOpticalPage(
+          { ...scope, fitApId: target.deviceId, addressId: target.addressId }, { signal: controller.signal },
+        )
+        if (!isCurrent()) break
+        if (String(page.site_id) !== scope.siteId || page.launch_id !== scope.launchId
+          || String(page.fit_ap_id) !== target.deviceId || String(page.address_id) !== target.addressId
+          || !Array.isArray(page.items) || page.items.length > 40 || (page.next_cursor !== null && !page.items.length)) {
+          throw new Error('光衰范围已变化')
+        }
+        const interfaces = new Set<string>()
+        const rows = page.items.map(item => {
+          if (tracksideApId(item.ac_id) !== target.acId || typeof item.interface !== 'string'
+            || !item.interface.trim() || item.interface.length > 80 || interfaces.has(item.interface)
+            || typeof item.observed_at_ns !== 'string'
+            || (item.rx_dbm !== null && (typeof item.rx_dbm !== 'number' || !Number.isFinite(item.rx_dbm)))
+            || (item.tx_dbm !== null && (typeof item.tx_dbm !== 'number' || !Number.isFinite(item.tx_dbm)))) {
+            throw new Error('光衰事实无效')
+          }
+          interfaces.add(item.interface)
+          tracksideApId(item.source_id)
+          tracksideApId(item.generation_id)
+          tracksideApId(item.observed_at_ns)
+          return { name, address: target.address, role: target.role, interface: item.interface,
+            observed_at_ns: item.observed_at_ns, rx_dbm: item.rx_dbm, tx_dbm: item.tx_dbm }
+        })
+        // Never label prior-address observations using an unverified address
+        // after a concurrent Static edit or AC relation change.
+        if (await verifyTarget() !== name) throw new Error('AP 名称已变化')
+        if (!isCurrent()) break
+        entry.rows = rows
+        entry.state = !rows.length ? 'absent' : page.next_cursor === null ? 'observed' : 'partial'
+      } catch {
+        if (!isCurrent()) break
+        entry.state = 'unavailable'
+      }
+    }
+  } finally {
+    if (current()) {
+      for (const entry of nativeOpticalReview.value) {
+        if (entry.state === 'reading' || entry.state === 'waiting') entry.state = 'not_read'
+      }
+      nativeOpticalReviewBusy.value = false
+      nativeOpticalReviewController = undefined
+    }
+  }
+}
+async function copyNativeOpticalReview(): Promise<void> {
+  if (!nativeScope.value || nativeOpticalReviewBusy.value || !nativeOpticalReviewFacts.value.length || !pageActive.value) return
+  await copyText(tracksideApOpticalFactTsv(nativeOpticalReviewFacts.value))
+}
 let nativeSelectionController: AbortController | undefined
 const nativeSelectedApIds = computed(() => new Set(nativeSelectedApRows.value.map(row => String(row.fit_ap_id))))
 function invalidateNativeSelectionCheck(): void {
+  invalidateNativeOpticalReview()
   nativeSelectionController?.abort()
   nativeSelectionController = undefined
   nativeSelectionBusy.value = false
@@ -278,7 +391,7 @@ function invalidateNativeSelectionCheck(): void {
   }
 }
 function toggleNativeSelectedAp(row: NativeTracksideRow, checked: boolean): void {
-  if (!nativeScope.value || nativeSelectionBusy.value || nativeBatchBusy.value) return
+  if (!nativeScope.value || nativeSelectionBusy.value || nativeBatchBusy.value || nativeOpticalReviewBusy.value) return
   const id = tracksideApId(row.fit_ap_id)
   const current = nativeVisibleRows.value.find(item => tracksideApId(item.fit_ap_id) === id)
   if (!current) return
@@ -289,7 +402,7 @@ function toggleNativeSelectedAp(row: NativeTracksideRow, checked: boolean): void
   }
 }
 function selectNativeVisibleAp(): void {
-  if (!nativeScope.value || nativeSelectionBusy.value || nativeBatchBusy.value || nativeLoading.value) return
+  if (!nativeScope.value || nativeSelectionBusy.value || nativeBatchBusy.value || nativeOpticalReviewBusy.value || nativeLoading.value) return
   const missing = nativeVisibleRows.value.filter(row => !nativeSelectedApIds.value.has(String(row.fit_ap_id)))
   if (nativeSelectedApRows.value.length + missing.length > NATIVE_AP_SELECTION_LIMIT) {
     ElMessage.warning(`当前最多选择 ${NATIVE_AP_SELECTION_LIMIT} 个 AP，请先移除部分目标；未修改选择。`)
@@ -308,7 +421,7 @@ function clearNativeSelectedAp(): void {
   nativeSelectedApRows.value = []
 }
 function removeNativeSelectedAp(id: string): void {
-  if (nativeBatchBusy.value) return
+  if (nativeBatchBusy.value || nativeOpticalReviewBusy.value) return
   invalidateNativeSelectionCheck()
   nativeSelectedApRows.value = nativeSelectedApRows.value.filter(item => String(item.fit_ap_id) !== id)
 }
@@ -316,7 +429,7 @@ watch(nativeSelectionRole, invalidateNativeSelectionCheck, { flush: 'sync' })
 async function checkNativeSelectedAp(): Promise<void> {
   const scope = nativeScope.value
   const key = nativeScopeKey.value
-  if (!scope || nativeSelectionBusy.value || nativeBatchBusy.value || !nativeSelectedApRows.value.length || !pageActive.value) return
+  if (!scope || nativeSelectionBusy.value || nativeBatchBusy.value || nativeOpticalReviewBusy.value || !nativeSelectedApRows.value.length || !pageActive.value) return
   invalidateNativeSelectionCheck()
   const controller = nativeSelectionController = new AbortController()
   const rows = [...nativeSelectedApRows.value]
@@ -366,8 +479,9 @@ async function checkNativeSelectedAp(): Promise<void> {
 async function runNativeSelectedAp(): Promise<void> {
   const scope = nativeScope.value
   const scopeKey = nativeScopeKey.value
-  if (!scope || !nativeRuntimeOptical.value || nativeBatchBusy.value || nativeCollectionBusy.value
+  if (!scope || !nativeRuntimeOptical.value || nativeBatchBusy.value || nativeCollectionBusy.value || nativeOpticalReviewBusy.value
     || !nativeSelectionChecked.value || !nativeSelectionTargets.value.length || nativeSelectionFailures.value.length) return
+  invalidateNativeOpticalReview()
   const targets = [...nativeSelectionTargets.value]
   const revision = ++nativeBatchRevision
   const current = () => revision === nativeBatchRevision && scopeKey === nativeScopeKey.value && pageActive.value
@@ -393,17 +507,16 @@ async function runNativeSelectedAp(): Promise<void> {
       try {
         // Check displayed endpoint and relation before requesting any new
         // native prompt. The child rechecks the exact current native target.
-        const detail = await getIntegerCatalogDevice(scope.siteId, target.deviceId)
-        if (!current() || nativeBatchStop.value) break
-        const address = detail.addresses.items.find(item => String(item.address_id) === target.addressId)
-        if (String(detail.site_id) !== scope.siteId || detail.launch_id !== scope.launchId
-          || String(detail.device.device_id) !== target.deviceId || detail.device.kind !== 'fit_ap' || detail.device.retired
-          || String(detail.controller_id) !== target.acId || address?.role !== target.role || address.address !== target.address) {
+        try {
+          await recheckNativeOpticalTarget(scope, target)
+        } catch {
+          if (!current()) return
           entry.state = 'not_submitted'
-          entry.status = '目标已变化，未采集'
+          entry.status = '目标未能核实，未采集'
           nativeBatchStop.value = true
           break
         }
+        if (!current() || nativeBatchStop.value) break
         if (!canRequestV2NativeCollection('fit-ap', target.deviceId, target.addressId)) {
           entry.state = 'not_submitted'
           entry.status = '正式运行时采集入口不可用'
@@ -762,7 +875,7 @@ async function collectNativeFitApOptical(): Promise<void> {
   const row = nativeDetailRow.value
   const key = nativeScopeKey.value
   const addressId = nativeOpticalAddress.value
-  if (nativeCollectionBusy.value || !key || !row || !addressId || !nativeDetail.value
+  if (nativeCollectionBusy.value || nativeOpticalReviewBusy.value || !key || !row || !addressId || !nativeDetail.value
     || !nativeOpticalAddresses.value.some(address => String(address.address_id) === addressId)
     || nativeDetail.value.controller_id === null || String(nativeDetail.value.controller_id) !== String(row.ac_id)) return
   const isCurrent = () => key === nativeScopeKey.value && pageActive.value && nativeDetailVisible.value
@@ -804,7 +917,7 @@ async function collectNativeFitApOptical(): Promise<void> {
 async function collectNativeSwitchLldp(): Promise<void> {
   const row = nativeDetailRow.value
   const key = nativeScopeKey.value
-  if (nativeCollectionBusy.value || !key || !row || row.switch_device_id == null || row.switch_address_id == null) return
+  if (nativeCollectionBusy.value || nativeOpticalReviewBusy.value || !key || !row || row.switch_device_id == null || row.switch_address_id == null) return
   const deviceId = String(row.switch_device_id)
   const addressId = String(row.switch_address_id)
   const isCurrent = () => key === nativeScopeKey.value && pageActive.value && nativeDetailVisible.value
@@ -833,7 +946,7 @@ async function collectNativeSwitchLldp(): Promise<void> {
 async function collectNativeSwitchPort(): Promise<void> {
   const row = nativeDetailRow.value
   const key = nativeScopeKey.value
-  if (nativeCollectionBusy.value || !key || row?.switch_device_id == null || row.switch_address_id == null) return
+  if (nativeCollectionBusy.value || nativeOpticalReviewBusy.value || !key || row?.switch_device_id == null || row.switch_address_id == null) return
   const deviceId = tracksideApId(row.switch_device_id)
   const addressId = tracksideApId(row.switch_address_id)
   if (!canRequestV2NativeCollection('switch-port-inventory', deviceId, addressId)) {
@@ -2408,7 +2521,7 @@ onBeforeUnmount(() => {
           <template #cell-ap_name="{ row }">
             <el-checkbox :model-value="nativeSelectedApIds.has(String(row.fit_ap_id))"
               :aria-label="`选择 ${row.ap_name}`"
-              :disabled="nativeSelectionBusy || nativeBatchBusy || (!nativeSelectedApIds.has(String(row.fit_ap_id)) && nativeSelectedApRows.length >= NATIVE_AP_SELECTION_LIMIT)"
+              :disabled="nativeSelectionBusy || nativeBatchBusy || nativeOpticalReviewBusy || (!nativeSelectedApIds.has(String(row.fit_ap_id)) && nativeSelectedApRows.length >= NATIVE_AP_SELECTION_LIMIT)"
               @update:model-value="toggleNativeSelectedAp(row, $event === true)" />
             <el-button link type="primary" @click="openNativeDetail(row)">{{ row.ap_name }}</el-button>
           </template>
@@ -2417,24 +2530,45 @@ onBeforeUnmount(() => {
       <section v-if="nativeSelectedApRows.length" class="content-card" aria-label="待采集 AP">
         <div class="actions">
           <strong>已选择 {{ nativeSelectedApRows.length }} 个 AP（最多 {{ NATIVE_AP_SELECTION_LIMIT }} 个，可跨页及站点筛选选择）</strong>
-          <el-select v-model="nativeSelectionRole" placeholder="选择管理地址角色" :disabled="nativeSelectionBusy || nativeBatchBusy">
+          <el-select v-model="nativeSelectionRole" placeholder="选择管理地址角色" :disabled="nativeSelectionBusy || nativeBatchBusy || nativeOpticalReviewBusy">
             <el-option label="主管理地址" value="PRIMARY" />
             <el-option label="备用管理地址" value="BACKUP" />
           </el-select>
-          <el-button :loading="nativeSelectionBusy" :disabled="nativeLoading || nativeBatchBusy" @click="checkNativeSelectedAp">核对采集目标</el-button>
-          <el-button :disabled="nativeBatchBusy" @click="clearNativeSelectedAp">清空选择</el-button>
+          <el-button :loading="nativeSelectionBusy" :disabled="nativeLoading || nativeBatchBusy || nativeOpticalReviewBusy" @click="checkNativeSelectedAp">核对采集目标</el-button>
+          <el-button :disabled="nativeBatchBusy || nativeOpticalReviewBusy" @click="clearNativeSelectedAp">清空选择</el-button>
         </div>
         <div v-for="row in nativeSelectedApRows" :key="String(row.fit_ap_id)">
           {{ row.ap_name }} · {{ row.site || '未确认站点' }}
-          <el-button link :disabled="nativeSelectionBusy || nativeBatchBusy" @click="removeNativeSelectedAp(String(row.fit_ap_id))">移除</el-button>
+          <el-button link :disabled="nativeSelectionBusy || nativeBatchBusy || nativeOpticalReviewBusy" @click="removeNativeSelectedAp(String(row.fit_ap_id))">移除</el-button>
         </div>
         <template v-if="nativeSelectionChecked">
           <p role="status">已核实 {{ nativeSelectionTargets.length }} 个目标，{{ nativeSelectionFailures.length }} 个目标待核查。核对基础资料不代表已经批准采集。</p>
           <p v-for="target in nativeSelectionTargets" :key="target.deviceId">{{ target.name }} · {{ target.address }}</p>
           <p v-for="failure in nativeSelectionFailures" :key="`${failure.name}:${failure.reason}`">{{ failure.name }}：{{ failure.reason }}</p>
+          <el-button :loading="nativeOpticalReviewBusy" :disabled="nativeBatchBusy || nativeCollectionBusy || !nativeSelectionTargets.length"
+            @click="queryNativeSelectedOptical">查询已核实地址当前光衰</el-button>
           <el-button v-if="nativeRuntimeOptical" type="primary"
-            :disabled="nativeCollectionBusy || nativeSelectionFailures.length > 0 || !nativeSelectionTargets.length" @click="runNativeSelectedAp">采集所选光衰</el-button>
+            :disabled="nativeCollectionBusy || nativeOpticalReviewBusy || nativeSelectionFailures.length > 0 || !nativeSelectionTargets.length" @click="runNativeSelectedAp">采集所选光衰</el-button>
         </template>
+        <section v-if="nativeOpticalReview.length" aria-label="已选地址光衰查询">
+          <strong>已选地址当前光衰（只读）</strong>
+          <p>查询 {{ nativeOpticalReviewCounts.targets }} 个已核实地址；实际返回 {{ nativeOpticalReviewFacts.length }} 条观测。
+            {{ nativeOpticalReviewCounts.partial }} 个地址还有记录；{{ nativeOpticalReviewCounts.absent }} 个无观测；
+            {{ nativeOpticalReviewCounts.unavailable }} 个未读或不可读取。不是完整全站快照；不推断缺失光衰或在线状态。</p>
+          <p v-if="nativeOpticalReviewStopped" role="status">查询已停止，仅保留已核实返回事实。</p>
+          <el-button v-if="nativeOpticalReviewBusy" @click="stopNativeOpticalReview">停止查询</el-button>
+          <el-button :disabled="nativeOpticalReviewBusy || !nativeOpticalReviewFacts.length" @click="copyNativeOpticalReview">复制已读取光衰事实</el-button>
+          <div v-for="entry in nativeOpticalReview" :key="entry.target.deviceId">
+            <p>{{ entry.target.name }} · {{ entry.target.address }}：{{ nativeOpticalReviewLabels[entry.state] }}</p>
+            <table v-if="entry.rows.length" class="optical-review-table">
+              <thead><tr><th>接口</th><th>收光(dBm)</th><th>发光(dBm)</th><th>观测时间</th></tr></thead>
+              <tbody><tr v-for="row in entry.rows" :key="row.interface">
+                <td>{{ row.interface }}</td><td>{{ opticalPower(row.rx_dbm) }}</td><td>{{ opticalPower(row.tx_dbm) }}</td>
+                <td>{{ nativeTime(row.observed_at_ns) }}</td>
+              </tr></tbody>
+            </table>
+          </div>
+        </section>
         <el-button v-if="nativeBatchBusy" :disabled="nativeBatchStop" @click="stopNativeSelectedAp">当前目标结束后停止</el-button>
         <p v-if="nativeBatchNotice" role="status">{{ nativeBatchNotice }}</p>
         <p v-if="nativeBatchResults.length" role="status" data-testid="native-ap-batch-counts">
@@ -2457,7 +2591,7 @@ onBeforeUnmount(() => {
       <div class="pagination">
         <span>第 {{ nativeCursors.length }} 页 · 本页显示 {{ nativePage ? nativeVisibleRows.length : '—' }} / {{ nativePage?.items.length ?? '—' }} 条</span>
         <div class="actions">
-          <el-button :disabled="nativeLoading || nativeSelectionBusy || nativeBatchBusy || !nativeScope || !nativeVisibleRows.length" @click="selectNativeVisibleAp">选择本页 AP</el-button>
+          <el-button :disabled="nativeLoading || nativeSelectionBusy || nativeBatchBusy || nativeOpticalReviewBusy || !nativeScope || !nativeVisibleRows.length" @click="selectNativeVisibleAp">选择本页 AP</el-button>
           <el-button :disabled="nativeLoading || !nativeScope || !nativeVisibleRows.length" @click="copyNativePage">{{ nativeOpticalFilter || nativeAssociationFilter ? '复制本页筛选结果' : '复制本页表格' }}</el-button>
           <el-button :disabled="nativeLoading || !nativeScope || nativeCursors.length <= 1" @click="loadNativeRows(nativeCursors.slice(0, -1))">上一页</el-button>
           <el-button :disabled="nativeLoading || !nativeScope || nativePage?.next_cursor == null" @click="nativePage?.next_cursor != null && loadNativeRows([...nativeCursors, nativePage.next_cursor])">下一页</el-button>
@@ -2471,14 +2605,14 @@ onBeforeUnmount(() => {
         <p v-else>没有可确认的当前 LLDP 关联，不推断设备离线。</p>
         <p v-if="nativeDetailRow.switch_port_observed_at_ns">已核实交换机端口观测：链路 {{ nativeDetailRow.link_status ?? '未知' }} · 收光 {{ opticalPower(nativeDetailRow.switch_rx_power) }} dBm · {{ nativeTime(nativeDetailRow.switch_port_observed_at_ns) }}。不代表 AP 在线。</p>
 
-        <el-button v-if="nativeDetailRow.switch_device_id != null && nativeDetailRow.switch_address_id != null && canRequestV2NativeCollection('switch-port-inventory', String(nativeDetailRow.switch_device_id), String(nativeDetailRow.switch_address_id))" type="primary" :loading="nativeCollectionBusy" :disabled="nativeCollectionBusy" @click="collectNativeSwitchPort">采集交换机端口</el-button>
+        <el-button v-if="nativeDetailRow.switch_device_id != null && nativeDetailRow.switch_address_id != null && canRequestV2NativeCollection('switch-port-inventory', String(nativeDetailRow.switch_device_id), String(nativeDetailRow.switch_address_id))" type="primary" :loading="nativeCollectionBusy" :disabled="nativeCollectionBusy || nativeOpticalReviewBusy" @click="collectNativeSwitchPort">采集交换机端口</el-button>
         <V2CollectionHistoryPanel
           v-if="nativeHistorySiteId && nativeDetailRow.switch_device_id != null && nativeDetailRow.switch_address_id != null && (nativeDetailRow.switch_port_observed_at_ns || canRequestV2NativeCollection('switch-port-inventory', String(nativeDetailRow.switch_device_id), String(nativeDetailRow.switch_address_id)))"
           :key="`trackside-switch-port-${nativeDetailRow.switch_device_id}-${nativeDetailRow.switch_address_id}-${nativeSwitchPortHistoryRevision}`"
           :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="SWITCH_PORT_INVENTORY"
           :device-id="nativeDetailRow.switch_device_id" :address-id="nativeDetailRow.switch_address_id" />
         <el-button v-if="nativeDetailRow.switch_address_id != null" :disabled="nativeLldpLoading" @click="loadNativeLldp()">查看交换机 LLDP</el-button>
-        <el-button v-if="nativeDetailRow.switch_device_id != null && nativeDetailRow.switch_address_id != null && canRequestV2NativeCollection('switch-lldp', String(nativeDetailRow.switch_device_id), String(nativeDetailRow.switch_address_id))" type="primary" :loading="nativeCollectionBusy" :disabled="nativeCollectionBusy" @click="collectNativeSwitchLldp">采集当前 LLDP</el-button>
+        <el-button v-if="nativeDetailRow.switch_device_id != null && nativeDetailRow.switch_address_id != null && canRequestV2NativeCollection('switch-lldp', String(nativeDetailRow.switch_device_id), String(nativeDetailRow.switch_address_id))" type="primary" :loading="nativeCollectionBusy" :disabled="nativeCollectionBusy || nativeOpticalReviewBusy" @click="collectNativeSwitchLldp">采集当前 LLDP</el-button>
         <p v-else-if="nativeDetailRow.association_state === 'reported_ip_match'">有已验证关联，但未确认唯一观测地址，不能打开交换机邻居。</p>
         <el-alert v-if="nativeLldpError" :title="nativeLldpError" type="warning" :closable="false" />
         <template v-if="nativeLldpPage">
@@ -2520,7 +2654,7 @@ onBeforeUnmount(() => {
               <el-option v-for="address in nativeOpticalAddresses" :key="String(address.address_id)" :value="String(address.address_id)" :label="`${address.role === 'PRIMARY' ? '主管理' : '备用'} · ${address.address}`" />
             </el-select>
             <el-button :disabled="!nativeOpticalAddress || nativeOpticalLoading || nativeDetail.controller_id === null" @click="loadNativeOptical()">刷新光衰</el-button>
-            <el-button v-if="nativeOpticalAddress && canRequestV2NativeCollection('fit-ap', String(nativeDetailRow.fit_ap_id), nativeOpticalAddress)" type="primary" :loading="nativeCollectionBusy" :disabled="nativeCollectionBusy" @click="collectNativeFitApOptical">采集当前光衰</el-button>
+            <el-button v-if="nativeOpticalAddress && canRequestV2NativeCollection('fit-ap', String(nativeDetailRow.fit_ap_id), nativeOpticalAddress)" type="primary" :loading="nativeCollectionBusy" :disabled="nativeCollectionBusy || nativeOpticalReviewBusy" @click="collectNativeFitApOptical">采集当前光衰</el-button>
             <span v-if="nativeDetail.addresses.has_more">当前仅显示首批管理地址。</span>
           </div>
           <p v-if="!nativeOpticalAddresses.length">没有可用管理地址。</p>

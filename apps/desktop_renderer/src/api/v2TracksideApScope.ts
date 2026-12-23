@@ -196,3 +196,36 @@ export function countTracksidePageEvidence(rows: TracksideApBusinessRow[]) {
   }
   return { optical, association }
 }
+
+// A selected-address read is not a coherent whole-site snapshot. Export only
+// actual returned Current rows, with per-row witnessed time, exact displayed
+// management address and role. Null powers stay unknown; never fake zero.
+export interface TracksideApOpticalFactExportRow {
+  name: string
+  address: string
+  role: 'PRIMARY' | 'BACKUP'
+  interface: string
+  observed_at_ns: string
+  rx_dbm: number | null
+  tx_dbm: number | null
+}
+
+export function tracksideApOpticalFactTsv(rows: readonly TracksideApOpticalFactExportRow[]): string {
+  const headings = ['AP名称', '管理地址角色', '管理地址', '接口', '收光(dBm)', '发光(dBm)', '观测时间(UTC)', '观测时间戳(ns，文本)']
+  const power = (value: number | null) => {
+    if (value === null) return '未知'
+    if (!Number.isFinite(value)) throw new Error('光衰读数无效')
+    return String(value)
+  }
+  return [
+    headings.join('\t'),
+    ...rows.map(row => {
+      const stamp = tracksideApId(row.observed_at_ns)
+      const time = new Date(Number(BigInt(stamp) / 1000000n))
+      // Explicit text prevents spreadsheets rounding a 19-digit exact ns.
+      return [spreadsheetText(row.name), row.role === 'PRIMARY' ? '主管理' : '备用',
+        spreadsheetText(row.address), spreadsheetText(row.interface), power(row.rx_dbm), power(row.tx_dbm),
+        time.toISOString(), `'${stamp}`].join('\t')
+    }),
+  ].join('\r\n')
+}
