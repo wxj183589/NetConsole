@@ -202,14 +202,11 @@ class IntegerPersistentAddSiteOperator:
         snapshot = preflight_static_snapshot(self._snapshot, expected_site_id=site_id)
         if not snapshot.records.get("site_profile"):
             raise ValueError("additive V2 site requires a verified Static site profile")
-        primary_bytes = _marker_bytes(self._pin.primary, state="READY")
-        if hashlib.sha256(primary_bytes).hexdigest() != self._pin.primary_ready_marker_sha256:
-            raise ValueError("primary READY bytes do not match the independently approved digest")
         with _open_persistent_root(self._root, candidate) as admission, ExitStack() as held:
             root = admission.canonical_root
             primary_directory = root / str(self._pin.primary.site_id_int)
             target = root / str(site_id)
-            _read_additive_receipt(admission, root / PERSISTENT_MARKER_NAME, held, primary_bytes)
+            _pin_actual_primary_ready(admission, root / PERSISTENT_MARKER_NAME, held, self._pin)
             _pin_additive_directory(admission, primary_directory, held)
             _read_additive_receipt(admission, primary_directory / "ready", held, b"")
             _require_absent(target)
@@ -287,6 +284,36 @@ def _pin_additive_directory(admission: HeldPrivateWindowsDirectory, directory: P
     admission.acl.check(handle, protected=False)
     if int(identity.volume) != int(admission.volume_id, 16):
         raise ValueError("additive V2 directory crossed the approved DATA volume")
+    return identity
+
+
+def _pin_actual_primary_ready(admission, marker, held, pin):
+    """Pin actual primary generation (including optional catalog_generation).
+
+    Never reconstruct mutable marker bytes from a snapshot digest: the
+    independently approved receipt is authoritative and the same native
+    no-delete/read-only handle remains held through additive publication.
+    """
+    from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment, _ready_marker
+
+    safe_path(marker)
+    handle, identity = admission.api.open_checked(
+        marker, held, directory=False, read_control=True, snapshot_reader=True,
+    )
+    admission.acl.check(handle, protected=False)
+    if f"{int(identity.volume):016x}" != admission.volume_id:
+        raise ValueError("primary READY marker crossed approved volume")
+    raw = admission.api.read_snapshot(handle, admission.api.snapshot_length(handle, _MARKER_READ_LIMIT))
+    if hashlib.sha256(raw).hexdigest() != pin.primary_ready_marker_sha256:
+        raise ValueError("primary READY marker bytes differ from independently approved digest")
+    primary = pin.primary
+    enrollment = TrustedV2CatalogEnrollment(
+        admission.canonical_root, primary.site_id_int, pin.primary_ready_marker_sha256,
+        primary.root_volume_id, primary.root_file_id, primary.static_snapshot_sha256,
+    )
+    _ready_marker(enrollment, raw, admission.volume_id, admission.file_id)
+    if json.dumps(json.loads(raw), sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode() != raw:
+        raise ValueError("primary READY marker is not canonical")
     return identity
 
 

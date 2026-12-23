@@ -5,7 +5,7 @@ A new primary generation is accepted only through an exact, independently
 pinned chain of successfully published primary metadata successors. No secondary
 file, database, identity, or enrollment is rewritten.
 """
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 import json
 
@@ -202,52 +202,123 @@ def primary_dependent_ids(root, primary_site_id):
 
 
 def validate_primary_dependents(primary_selection, primary_receipt):
-    """Authorize only known roster dependents before changing primary metadata.
+    """Read-only readiness check; writer must use held variant below."""
+    with hold_primary_dependents(primary_selection, primary_receipt) as ids:
+        return ids
 
-    Caller compares this exact ID set under its exclusive native primary
-    marker writer. Any new/unregistered/partially staged site blocks the edit.
-    The additive marker and receipt remain immutable; only the primary can
-    publish a new forward generation edge.
+
+@contextmanager
+def hold_primary_dependents(primary_selection, primary_receipt):
+    """Retain roster, each additive receipt/directory/READY native pin through write.
+
+    Primary READY and primary receipt read pins are deliberately *not* retained
+    across yield. The existing writer needs exclusive primary handles to
+    publish the next generation. Secondary objects remain no-delete/read-only
+    pinned until publication and the caller compares the numeric site set
+    under the exclusive primary marker writer.
     """
     from netconsole.repositories.v2_persistent_catalog import _ready_marker, _MAX_MARKER, _ADDITIVE_MARKER
     from netconsole.storage.v2_catalog_operator_receipt import read_fixed_catalog_roster
     from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 
+    _scope(primary_selection, primary_receipt)
     ids = primary_dependent_ids(primary_receipt.root, primary_receipt.site_id)
+    operator = primary_selection.location.directory.parent
+    roster_path = operator / "catalog-site-roster.json"
     if not ids:
-        return ids
-    roster = read_fixed_catalog_roster(primary_selection.location.directory.parent, primary_receipt.site_id)
-    if ids != frozenset(roster):
-        raise PermissionError("primary dependent site differs from protected roster")
-    _read_receipt(primary_selection, primary_receipt)
-    with pin_persistent_windows_root(primary_receipt.root) as root, ExitStack() as held:
+        try:
+            roster_path.lstat()
+        except FileNotFoundError:
+            yield ids
+            if primary_dependent_ids(primary_receipt.root, primary_receipt.site_id) != ids:
+                raise PermissionError("primary dependent namespace changed while writing")
+            try:
+                roster_path.lstat()
+            except FileNotFoundError:
+                return
+            raise PermissionError("protected roster appeared while primary metadata was writing")
+        # A present roster without corresponding DATA is not an empty site
+        # root. Continue into protected roster verification and reject mismatch.
+    with _protected_profile(operator) as authority, pin_persistent_windows_root(primary_receipt.root) as root, ExitStack() as held:
+        roster_handle, roster_id = _pin_raw_object(authority, roster_path, held)
+        if roster_id == authority.file_id:
+            raise PermissionError("protected roster aliases operator profile")
+        roster_bytes = authority.api.read_snapshot(roster_handle, authority.api.snapshot_length(roster_handle, _LIMIT))
+        roster = read_fixed_catalog_roster(operator, primary_receipt.site_id)
+        if ids != frozenset(roster):
+            raise PermissionError("primary dependent site differs from protected roster")
         if (root.volume_id, root.file_id) != (primary_receipt.root_volume_id, primary_receipt.root_file_id):
             raise PermissionError("primary dependent root changed")
-        primary_marker, primary_id = _pin_raw_object(root, primary_receipt.root / ".netconsole-v2-persistent", held)
-        primary_enrollment = enrollment_for_receipt(primary_receipt)
-        _ready_marker(primary_enrollment, root.api.read_snapshot(
-            primary_marker, root.api.snapshot_length(primary_marker, _MAX_MARKER),
-        ), root.volume_id, root.file_id)
-        native_ids = {root.file_id, primary_id}
-        for site_id in sorted(ids):
-            receipt = read_approved_catalog_receipt(
-                roster[site_id], expected_site_id=site_id,
-                expected_site_schema=primary_receipt.site_schema, additive=True,
-            )
-            proof = verify_primary_anchor_successor(primary_selection, primary_receipt, receipt)
-            enrollment = enrollment_for_receipt(receipt, verified_primary_anchor=proof)
-            directory = receipt.root / str(site_id)
-            _, directory_id = _pin_raw_object(root, directory, held, directory=True)
-            marker, marker_id = _pin_raw_object(root, directory / _ADDITIVE_MARKER, held)
-            ready, ready_id = _pin_raw_object(root, directory / "ready", held)
-            if len({directory_id, marker_id, ready_id}) != 3 or native_ids & {directory_id, marker_id, ready_id}:
-                raise PermissionError("dependent site aliases another native identity")
-            native_ids.update((directory_id, marker_id, ready_id))
-            if root.api.snapshot_length(ready, 0) != 0:
-                raise PermissionError("dependent site ready marker changed")
-            _ready_marker(enrollment, root.api.read_snapshot(marker, root.api.snapshot_length(marker, _MAX_MARKER)),
-                          root.volume_id, root.file_id)
-        if primary_dependent_ids(primary_receipt.root, primary_receipt.site_id) != ids:
-            raise PermissionError("primary dependent namespace changed during preflight")
         _read_receipt(primary_selection, primary_receipt)
-    return ids
+        with ExitStack() as primary_read:
+            primary_marker, primary_id = _pin_raw_object(
+                root, primary_receipt.root / ".netconsole-v2-persistent", primary_read,
+            )
+            primary_enrollment = enrollment_for_receipt(primary_receipt)
+            _ready_marker(primary_enrollment, root.api.read_snapshot(
+                primary_marker, root.api.snapshot_length(primary_marker, _MAX_MARKER),
+            ), root.volume_id, root.file_id)
+            native_ids = {(root.volume_id, root.file_id), (root.volume_id, primary_id),
+                          (authority.volume_id, authority.file_id), (authority.volume_id, roster_id)}
+            dependents = []
+            for site_id in sorted(ids):
+                receipt_control = held.enter_context(_protected_profile(roster[site_id].directory))
+                if (receipt_control.volume_id, receipt_control.file_id) != (
+                    roster[site_id].volume_id, roster[site_id].file_id,
+                ):
+                    raise PermissionError("dependent CONTROL native identity changed")
+                receipt_path = roster[site_id].directory / "catalog-enrollment.json"
+                receipt_handle, receipt_id = _pin_raw_object(receipt_control, receipt_path, held)
+                receipt_bytes = receipt_control.api.read_snapshot(
+                    receipt_handle, receipt_control.api.snapshot_length(receipt_handle, _LIMIT),
+                )
+                receipt = read_approved_catalog_receipt(
+                    roster[site_id], expected_site_id=site_id,
+                    expected_site_schema=primary_receipt.site_schema, additive=True,
+                )
+                proof = verify_primary_anchor_successor(primary_selection, primary_receipt, receipt)
+                enrollment = enrollment_for_receipt(receipt, verified_primary_anchor=proof)
+                directory = receipt.root / str(site_id)
+                _, directory_id = _pin_raw_object(root, directory, held, directory=True)
+                marker, marker_id = _pin_raw_object(root, directory / _ADDITIVE_MARKER, held)
+                ready, ready_id = _pin_raw_object(root, directory / "ready", held)
+                objects = {(root.volume_id, directory_id), (root.volume_id, marker_id), (root.volume_id, ready_id),
+                           (receipt_control.volume_id, receipt_control.file_id), (receipt_control.volume_id, receipt_id)}
+                if len(objects) != 5 or native_ids & objects:
+                    raise PermissionError("dependent site aliases another native identity")
+                native_ids.update(objects)
+                if root.api.snapshot_length(ready, 0) != 0:
+                    raise PermissionError("dependent site ready marker changed")
+                marker_bytes = root.api.read_snapshot(marker, root.api.snapshot_length(marker, _MAX_MARKER))
+                _ready_marker(enrollment, marker_bytes, root.volume_id, root.file_id)
+                dependents.append((directory, directory_id, marker_id, ready_id, marker_bytes,
+                                   receipt_control, receipt_path, receipt_id, receipt_bytes, receipt))
+            if primary_dependent_ids(primary_receipt.root, primary_receipt.site_id) != ids:
+                raise PermissionError("primary dependent namespace changed during preflight")
+            _read_receipt(primary_selection, primary_receipt)
+        # Primary READY snapshot handle has now been released; secondary
+        # handles and protected roster stay pinned while writer publishes.
+        yield ids
+        if primary_dependent_ids(primary_receipt.root, primary_receipt.site_id) != ids:
+            raise PermissionError("primary dependent namespace changed while writing")
+        with ExitStack() as verify:
+            roster_again, current_roster_id = _pin_raw_object(authority, roster_path, verify)
+            if (current_roster_id != roster_id or authority.api.read_snapshot(
+                roster_again, authority.api.snapshot_length(roster_again, _LIMIT),
+            ) != roster_bytes or read_fixed_catalog_roster(operator, primary_receipt.site_id) != roster):
+                raise PermissionError("protected dependent roster changed while writing")
+            for directory, directory_id, marker_id, ready_id, marker_bytes, control, path, receipt_id, receipt_bytes, receipt in dependents:
+                _, actual_dir = _pin_raw_object(root, directory, verify, directory=True)
+                marker, actual_marker = _pin_raw_object(root, directory / _ADDITIVE_MARKER, verify)
+                ready, actual_ready = _pin_raw_object(root, directory / "ready", verify)
+                source, actual_receipt = _pin_raw_object(control, path, verify)
+                if ((actual_dir, actual_marker, actual_ready, actual_receipt)
+                        != (directory_id, marker_id, ready_id, receipt_id)
+                        or root.api.read_snapshot(marker, root.api.snapshot_length(marker, _MAX_MARKER)) != marker_bytes
+                        or root.api.snapshot_length(ready, 0) != 0
+                        or control.api.read_snapshot(source, control.api.snapshot_length(source, _LIMIT)) != receipt_bytes
+                        or read_approved_catalog_receipt(
+                            roster[receipt.site_id], expected_site_id=receipt.site_id,
+                            expected_site_schema=primary_receipt.site_schema, additive=True,
+                        ) != receipt):
+                    raise PermissionError("dependent native identity changed while writing")

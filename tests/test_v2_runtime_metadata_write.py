@@ -109,7 +109,7 @@ def admitted(tmp_path,monkeypatch):
         return runtime.ProductRuntimeAdmission(selection,receipt,"a"*32)
     runtime_owner=admission()
     return SimpleNamespace(root=root,control=control,site=site,device=device,line=line,marker=marker,
-        receipt_path=receipt_path,owner=runtime_owner,admission=admission,guard=guard,locks=locks,selection=selection)
+        receipt_path=receipt_path,owner=runtime_owner,admission=admission,guard=guard,locks=locks,selection=selection,Native=Native,Acl=Acl)
 
 
 def test_enrolled_product_metadata_edit_no_grant_and_restart_preserves_ids(admitted):
@@ -266,7 +266,21 @@ def test_primary_metadata_successor_chain_preserves_additive_original_anchor(adm
 
     # Protected roster is a distinct authority. This fixture emulates only
     # native receipt/roster IO while using actual selected marker and files.
-    location=controls.TrustedCatalogReceiptLocation(admitted.control.parent/"secondary-control",old.root_volume_id,"6"*32)
+    operator=admitted.control.parent
+    sibling_control=operator/"secondary-control"
+    sibling_control.mkdir()
+    location=controls.TrustedCatalogReceiptLocation(sibling_control,old.root_volume_id,"6"*32)
+    roster_file=operator/"catalog-site-roster.json"
+    roster_file.write_text(json.dumps({"sites":[9]}),encoding="utf-8")
+    sibling_receipt=sibling_control/"catalog-enrollment.json"
+    sibling_receipt.write_text(json.dumps({"site":9,"anchor":secondary.ready_marker_sha256}),encoding="utf-8")
+    @contextmanager
+    def profile(path):
+        native_ids={operator:"7"*32,admitted.control:admitted.selection.location.file_id,sibling_control:location.file_id}
+        assert path in native_ids
+        yield SimpleNamespace(canonical_root=path,volume_id=old.root_volume_id,file_id=native_ids[path],
+                              api=admitted.Native(),acl=admitted.Acl())
+    monkeypatch.setattr(primary_anchor,"_protected_profile",profile)
     monkeypatch.setattr(controls,"read_fixed_catalog_roster",lambda *_:{})
     with pytest.raises(PermissionError,match="roster"):
         primary_anchor.validate_primary_dependents(admitted.selection,current)
@@ -279,6 +293,32 @@ def test_primary_metadata_successor_chain_preserves_additive_original_anchor(adm
         return read_receipt(candidate,**kwargs)
     monkeypatch.setattr(primary_anchor,"read_approved_catalog_receipt",roster_receipt)
     assert primary_anchor.validate_primary_dependents(admitted.selection,current)==frozenset({9})
+    # The primary writer can acquire its exclusive marker while additive
+    # markers and protected receipt/roster remain read-pinned. Emulated
+    # native sharing rejects a competing writer to those exact identities.
+    from contextlib import ExitStack
+    with primary_anchor.hold_primary_dependents(admitted.selection,current) as held_ids:
+        assert held_ids==frozenset({9})
+        with ExitStack() as held:
+            admitted.Native().open_checked(admitted.marker,held,directory=False,read_control=True,raw_writer=True)
+            for blocked in (roster_file,sibling_receipt,destination/repo_catalog._ADDITIVE_MARKER,destination/"ready"):
+                with pytest.raises(PermissionError,match="sharing"):
+                    admitted.Native().open_checked(blocked,held,directory=False,read_control=True,raw_writer=True)
+        assert admitted.locks[destination]
+    # POSIX can rename despite the emulated Windows pin; independent return
+    # recheck must still reject a same-numeric-ID replacement.
+    import shutil
+    detached=admitted.root/"secondary-old"
+    with pytest.raises(PermissionError,match="identity changed"):
+        with primary_anchor.hold_primary_dependents(admitted.selection,current):
+            destination.rename(detached)
+            shutil.copytree(detached,destination)
+    shutil.rmtree(destination)
+    detached.rename(destination)
+    destination.rename(detached)
+    with pytest.raises(PermissionError,match="roster"):
+        primary_anchor.validate_primary_dependents(admitted.selection,current)
+    detached.rename(destination)
     unknown=admitted.root/"10";unknown.mkdir()
     with pytest.raises(PermissionError,match="roster"):
         primary_anchor.validate_primary_dependents(admitted.selection,current)

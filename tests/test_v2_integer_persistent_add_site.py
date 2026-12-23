@@ -798,3 +798,18 @@ def test_owner_pipe_imports_only_after_explicit_request(prepared, tmp_path, monk
         if inbox_state != "missing":
             assert (inbox / "Static.json").read_bytes() == tampered
     assert not operator.exists()
+
+
+def test_additive_import_reads_actual_versioned_primary_marker(prepared):
+    root,pin,_=prepared
+    marker=root/bootstrap.PERSISTENT_MARKER_NAME
+    current=json.loads(marker.read_bytes())
+    current["catalog_generation"]=7
+    actual=json.dumps(current,sort_keys=True,separators=(",",":")).encode()
+    marker.write_bytes(actual)
+    current_pin=bootstrap.IntegerPersistentAddSitePin(pin.primary,pin.candidate,hashlib.sha256(actual).hexdigest())
+    before=_tree_bytes(root)
+    result=bootstrap.IntegerPersistentAddSiteOperator(root,current_pin,_snapshot(2)).construct()
+    assert json.loads(result.marker.read_bytes())["primary_ready_marker_sha256"]==current_pin.primary_ready_marker_sha256
+    assert marker.read_bytes()==actual
+    assert {key:(root/key).read_bytes() for key in before}==before
