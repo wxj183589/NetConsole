@@ -784,6 +784,11 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
     if before_session_id is not None:
         _positive(before_session_id, "before_session_id")
     items = []
+    qp_targets = []
+    from netconsole.repositories.v2_persistent_quick_ping_admission import AdmittedQuickPing, QuickPingAdmission
+    from netconsole.repositories.v2_persistent_quick_ping_facts import read_task_page_quick_ping_facts
+
+    _require_collection_read_domains(site, "history")
     with site.transaction_guard(), closing(site._open("tasks")) as db:
         db.execute("BEGIN")
         _verify_collection_schema(db, "tasks")
@@ -822,6 +827,9 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
             items.append(dict(session_id=sid, task_id=tid, operation=op, state=persisted, device_id=device,
                               address_id=address, role=role, admitted_at_ns=admitted, completed_at_ns=completed,
                               outcome=outcome, fact_count=facts))
+            if qi is not None and persisted == "COMPLETED":
+                qp_targets.append((AdmittedQuickPing(site.site_id, qi, tid, sid),
+                                   QuickPingAdmission(site.site_id, qi, source, generation, device, address, role)))
         # Current labels are descriptive only, not historical snapshots or remapping.
         targets = tuple(dict.fromkeys((item["device_id"], item["address_id"], item["role"])
                                       for item in items if item["device_id"] is not None))
@@ -840,6 +848,16 @@ def read_persisted_task_page(site, *, operation=None, state=None, before_session
         for item in items:
             name, address = labels.get((item["device_id"], item["address_id"], item["role"]), (None, None))
             item.update(device_name=name, current_address=address)
+    qp_evidence = read_task_page_quick_ping_facts(site, qp_targets)
+    for item in items:
+        evidence = qp_evidence.get(item["session_id"]) if item["operation"] == "QUICK_PING" else None
+        item.update(first_probe_received_at=None, last_probe_received_at=None, quick_ping_fact_evidence=None)
+        if item["operation"] == "QUICK_PING" and item["state"] == "COMPLETED":
+            item["quick_ping_fact_evidence"] = "UNAVAILABLE"
+            if evidence is not None:
+                count, first, last = evidence
+                item.update(fact_count=count, first_probe_received_at=first, last_probe_received_at=last,
+                            quick_ping_fact_evidence="COMMITTED_HISTORY")
     if not site.active():
         raise ValueError("persistent Tasks lease ended during query")
     return items, rows[limit-1][0] if len(rows) > limit else None

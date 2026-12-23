@@ -359,9 +359,32 @@ def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_pat
         assert len(hb)>=2 and len(qp)==2
         assert len([r for r in hb if r["outcome"]=="OBSERVED" and r["fact_count"]==1])==2
         assert all(r["current_address"]=="127.0.0.1" for r in hb)
-        assert all(r["state"]=="COMPLETED" and r["fact_count"] is None for r in qp)
+        assert all(r["state"]=="COMPLETED" and r["fact_count"]==3 and
+                   r["quick_ping_fact_evidence"]=="COMMITTED_HISTORY" and r["first_probe_received_at"]==_RAW_TIME
+                   and r["last_probe_received_at"]==_RAW_TIME and r["admitted_at_ns"] is None
+                   and r["completed_at_ns"] is None for r in qp),qp
         filtered=client.get(path,params=query|{"operation":"QUICK_PING","state":"COMPLETED"},headers=headers).json()
         assert set(r["task_id"] for r in filtered["items"])==set(r["task_id"] for r in qp)
+        # Fault injection only in this fixture: one committed session loses a
+        # probe fact. The page must not report a guessed count/time and must
+        # preserve the independent valid session.
+        import sqlite3
+        with sqlite3.connect(leaf/"history.sqlite3") as db:
+            damaged = db.execute("SELECT * FROM quick_ping_facts WHERE session_id=? AND probe_sequence=0",
+                                 (qp[0]["session_id"],)).fetchone()
+            db.execute("DELETE FROM quick_ping_facts WHERE session_id=? AND probe_sequence=0",
+                       (qp[0]["session_id"],))
+        try:
+            page=client.get(path,params=query|{"operation":"QUICK_PING"},headers=headers)
+            assert page.status_code==200,page.text
+            by_session={r["session_id"]:r for r in page.json()["items"]}
+            missing=by_session[qp[0]["session_id"]]
+            assert missing["quick_ping_fact_evidence"]=="UNAVAILABLE" and missing["fact_count"] is None
+            assert missing["first_probe_received_at"] is None and missing["last_probe_received_at"] is None
+            assert by_session[qp[1]["session_id"]]["fact_count"]==3
+        finally:
+            with sqlite3.connect(leaf/"history.sqlite3") as db:
+                db.execute("INSERT INTO quick_ping_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",damaged)
     assert_runtime_heartbeat_counts(leaf)
     assert len(list(control.glob("heartbeat-runtime-site-*-run-*-slot-*.proof")))==2
     assert len(list((leaf/"raw"/"heartbeat").glob("run-*/1.raw")))==2

@@ -102,6 +102,11 @@ def _read_published_facts(
         db.execute("PRAGMA trusted_schema=OFF")
         _verify_formal_quick_ping_schema(db, "history")
         rows = tuple(db.execute(_SELECT, (admitted.session_id,)).fetchall())
+    return _validate_published_facts(rows, admitted, target, launch_id,
+                                     expected_facts_sha256=expected_facts_sha256)
+
+
+def _validate_published_facts(rows, admitted, target, launch_id, *, expected_facts_sha256=None):
     if len(rows) != 3:
         raise ValueError("completed Quick Ping History has incomplete probe facts")
     scope = (admitted.site_id, admitted.task_id, target.source_id, target.generation_id,
@@ -131,6 +136,62 @@ def _read_published_facts(
     if expected_facts_sha256 is not None and _facts_content_sha256(rows) != expected_facts_sha256:
         raise ValueError("published Quick Ping History differs from independently approved Facts digest")
     return tuple(results)
+
+
+def read_task_page_quick_ping_facts(site, targets):
+    """Bounded committed Facts projection, not a fresh Raw/proof verification.
+
+    Only exact persisted COMPLETED Tasks from the selected page may enter.
+    Missing/conflicting History remains unavailable to the caller.
+    """
+    if not site.active() or len(targets) > 100:
+        raise ValueError("invalid Quick Ping task page lease")
+    if not targets:
+        return {}
+    by_session = {admitted.session_id: (admitted, target) for admitted, target in targets}
+    if len(by_session) != len(targets):
+        raise ValueError("duplicate Quick Ping task session")
+    rows = {session: [] for session in by_session}
+    evidence_by_session = {}
+    with site.transaction_guard(), closing(site._open("history")) as db:
+        db.execute("BEGIN")
+        if db.execute("SELECT 1 FROM sqlite_schema WHERE name='quick_ping_facts'").fetchone() is None:
+            return {}
+        _verify_formal_quick_ping_schema(db, "history")
+        placeholders = ",".join("?" for _ in by_session)
+        for row in db.execute("SELECT * FROM quick_ping_facts WHERE session_id IN (" + placeholders +
+                              ") ORDER BY session_id,probe_sequence", tuple(by_session)):
+            rows[row[0]].append(row)
+        has_evidence = _has_completion_evidence(db)
+        if has_evidence:
+            evidence_by_session = {row[0]: row[1:] for row in db.execute(
+                "SELECT session_id,task_id,launch_id,facts_sha256 FROM quick_ping_completion_evidence "
+                "WHERE session_id IN (" + placeholders + ")", tuple(by_session))}
+    results = {}
+    for session, (admitted, target) in by_session.items():
+        saved = tuple(rows[session])
+        if not saved:
+            continue
+        launch = saved[0][-1]
+        try:
+            if not isinstance(launch, str) or re.fullmatch("[a-f0-9]{32}", launch) is None:
+                raise ValueError("invalid original Quick Ping launch")
+            evidence = evidence_by_session.get(session)
+            if has_evidence and (evidence is None or evidence[:2] != (admitted.task_id, launch)):
+                raise ValueError("missing committed Quick Ping completion binding")
+            probes = _validate_published_facts(saved, admitted, target, launch,
+                                               expected_facts_sha256=evidence[2] if evidence else None)
+            times = [datetime.fromisoformat(probe.received_at) for probe in probes]
+            first = probes[min(range(len(times)), key=times.__getitem__)].received_at
+            last = probes[max(range(len(times)), key=times.__getitem__)].received_at
+            results[session] = (len(probes), first, last)
+        except (ValueError, TypeError):
+            # A damaged or incomplete individual History row cannot invent
+            # a count or timestamp, or suppress other valid task records.
+            continue
+    if not site.active():
+        raise PermissionError("Quick Ping task page lease ended")
+    return results
 
 
 def read_completed_quick_ping_facts(
