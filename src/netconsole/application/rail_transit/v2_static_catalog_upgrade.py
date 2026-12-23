@@ -1,10 +1,11 @@
-"""Versioned additive-only complete V2 Static upgrade.
+"""Versioned complete native V2 Static upgrade.
 
 Both peers must have the exact preceding canonical Static snapshot. A standard
-first-site snapshot is not an upgrade instruction. No existing record, ID,
-source binding, history, task, or Raw is overwritten or deleted.
+first-site snapshot is not an upgrade instruction. Existing allocated identities, associations, source bindings, history,
+tasks and Raw are retained. Schema 2 permits explicit safe label updates
+and monotonic retirement; schema 1 remains strictly additive.
 """
-from contextlib import closing
+from contextlib import closing, ExitStack
 from hashlib import sha256
 import json
 import re
@@ -34,7 +35,7 @@ def _row_key(table,row,columns):
     return (row[columns[0]],row[columns[1]]) if table=="fit_ap_segments" else (row[columns[0]],)
 
 
-def compare_additive_static(base:bytes,target:bytes,*,site_id:int):
+def compare_static_upgrade(base:bytes,target:bytes,*,site_id:int,allow_existing:bool):
     previous=preflight_static_snapshot(base,expected_site_id=site_id)
     following=preflight_static_snapshot(target,expected_site_id=site_id)
     if not previous.records.get("site_profile") or set(previous.records)!=set(following.records):
@@ -45,18 +46,34 @@ def compare_additive_static(base:bytes,target:bytes,*,site_id:int):
             continue
         old={_row_key(table,row,columns):row for row in previous.records[table]}
         new={_row_key(table,row,columns):row for row in following.records[table]}
-        if any(new.get(key)!=row for key,row in old.items()):
-            raise ValueError("Static upgrade cannot modify or omit an existing resource")
+        if any(key not in new for key in old):
+            raise ValueError("Static upgrade cannot omit an existing resource")
+        for key,row in old.items():
+            after=new[key]
+            if after==row:
+                continue
+            if allow_existing and table=="organizations" and {**row,"name":after["name"]}==after:
+                if any(retired["org_id"]==row["org_id"] for retired in previous.records.get("organization_retirements",())):
+                    raise ValueError("retired organization cannot be renamed")
+                delta.setdefault("organization_renames",[]).append(after)
+            elif allow_existing and table=="devices" and not row["retired"] and {**row,"name":after["name"]}==after:
+                delta.setdefault("device_renames",[]).append(after)
+            elif allow_existing and table=="devices" and not row["retired"] and after["retired"] and {**row,"retired":after["retired"]}==after:
+                delta.setdefault("device_retirements",[]).append(after)
+            else:
+                raise ValueError("Static upgrade cannot modify an existing identity, association or protected resource")
         delta[table]=[row for key,row in new.items() if key not in old]
-        if table in _FIXED and delta[table]:
+        if table in _FIXED and delta[table] and not (allow_existing and table=="organization_retirements"):
             raise ValueError("Static upgrade cannot alter existing site configuration or retirement history")
         if table in _ALLOCATED and any(row[columns[0]]<=max((key[0] for key in old),default=0) for row in delta[table]):
             raise ValueError("Static upgrade cannot fill historical integer ID gaps")
     new_devices={row["device_id"] for row in delta.get("devices",())}
     seen_orgs=set()
+    renamed_orgs={row["org_id"] for row in delta.get("organization_renames",())}
     for row in previous.records["organizations"]:
-        seen_orgs.add((row["parent_org_id"],row["kind"],row["name"]))
-    for row in delta.get("organizations",()):
+        if row["org_id"] not in renamed_orgs:
+            seen_orgs.add((row["parent_org_id"],row["kind"],row["name"]))
+    for row in [*delta.get("organizations",()),*delta.get("organization_renames",())]:
         key=(row["parent_org_id"],row["kind"],row["name"])
         if key in seen_orgs:
             raise ValueError("Static upgrade new organization duplicates an existing business identity")
@@ -67,8 +84,9 @@ def compare_additive_static(base:bytes,target:bytes,*,site_id:int):
     def device_key(row):
         return (row["kind"],row["org_id"],row["name"],
                 addresses[row["device_id"]].get("PRIMARY"),addresses[row["device_id"]].get("BACKUP"))
-    identities={device_key(row) for row in previous.records["devices"]}
-    for row in delta.get("devices",()):
+    renamed_devices={row["device_id"] for row in delta.get("device_renames",())}
+    identities={device_key(row) for row in previous.records["devices"] if row["device_id"] not in renamed_devices}
+    for row in [*delta.get("devices",()),*delta.get("device_renames",())]:
         key=device_key(row)
         if key in identities:
             raise ValueError("Static upgrade new device duplicates an existing business identity")
@@ -86,14 +104,42 @@ def compare_additive_static(base:bytes,target:bytes,*,site_id:int):
         if key in roles:
             raise ValueError("Static upgrade requires unique management address roles")
         roles.add(key)
+    final_devices={row["device_id"]:row for row in following.records["devices"]}
+    retired_devices={row["device_id"] for row in delta.get("device_retirements",())}
+    if (any(final_devices[row["ac_id"]]["retired"] for row in delta.get("fit_ap_ac",()))
+        or any(final_devices[row["device_id"]]["retired"] for table in ("management_addresses","ports")
+               for row in delta.get(table,()))):
+        raise ValueError("Static upgrade cannot attach new resources to retired devices")
+    if any(row["ac_id"] in retired_devices and not final_devices[row["fit_ap_id"]]["retired"]
+           for row in following.records["fit_ap_ac"]):
+        raise ValueError("current FIT-AP association must be reconciled before retiring AC")
+    retired_orgs={row["org_id"] for row in delta.get("organization_retirements",())}
+    old_orgs={row["org_id"]:row for row in previous.records["organizations"]}
+    if any(org not in old_orgs or old_orgs[org]["kind"]=="line" or old_orgs[org]["parent_org_id"] is None
+           or org in renamed_orgs for org in retired_orgs):
+        raise ValueError("organization retirement must retain existing non-line identity and label")
+    if retired_orgs and (any(row["parent_org_id"] in retired_orgs for row in following.records["organizations"])
+        or any(row["org_id"] in retired_orgs for row in following.records["devices"])
+        or any(row["home_org_id"] in retired_orgs for row in following.records.get("vehicles",()))
+        or any(row["from_org_id"] in retired_orgs or row["to_org_id"] in retired_orgs for row in following.records.get("rail_segments",()))):
+        raise ValueError("organization is referenced and must be retained")
     if not any(delta.values()):
         raise ValueError("Static upgrade contains no new resources")
     return previous,following,delta
 
 
+def compare_additive_static(base:bytes,target:bytes,*,site_id:int):
+    return compare_static_upgrade(base,target,site_id=site_id,allow_existing=False)
+
+
 def create_static_upgrade(base:bytes,target:bytes,*,site_id:int)->bytes:
-    compare_additive_static(base,target,site_id=site_id)
-    raw=_canonical({"kind":_KIND,"schema":1,"site_id":encode_id(site_id),
+    try:
+        compare_additive_static(base,target,site_id=site_id)
+        schema=1
+    except ValueError:
+        compare_static_upgrade(base,target,site_id=site_id,allow_existing=True)
+        schema=2
+    raw=_canonical({"kind":_KIND,"schema":schema,"site_id":encode_id(site_id),
         "base_snapshot_sha256":sha256(base).hexdigest(),"target_snapshot_sha256":sha256(target).hexdigest(),
         "target":json.loads(target)})
     if len(raw)>MAX_UPGRADE_BYTES:
@@ -111,7 +157,7 @@ def read_static_upgrade(raw:bytes,*,site_id:int):
     except (ValueError,TypeError,UnicodeError,RecursionError) as exc:
         raise ValueError("invalid Static version upgrade package") from exc
     if (type(value) is not dict or set(value)!=_FIELDS or value["kind"]!=_KIND
-        or type(value["schema"]) is not int or value["schema"]!=1 or decode_id(value["site_id"])!=site_id
+        or type(value["schema"]) is not int or value["schema"] not in (1,2) or decode_id(value["site_id"])!=site_id
         or any(type(value[key]) is not str or not re.fullmatch(r"[0-9a-f]{64}",value[key])
                for key in ("base_snapshot_sha256","target_snapshot_sha256"))):
         raise ValueError("exact versioned Static upgrade for selected site required")
@@ -140,13 +186,23 @@ def apply_static_upgrade(site,raw:bytes,*,expected_base:str):
     base=_static_snapshot(site)
     if sha256(base).hexdigest()!=base_digest or base_digest!=expected_base:
         raise ValueError("Static upgrade requires the exact preceding enrolled snapshot")
-    previous,following,delta=compare_additive_static(base,target,site_id=site_id)
-    with closing(site._open("static",writable=True)) as db,db:
+    previous,following,delta=compare_static_upgrade(base,target,site_id=site_id,allow_existing=json.loads(raw)["schema"]==2)
+    with ExitStack() as held,closing(site._open("static",writable=True)) as db,db:
         db.execute("PRAGMA foreign_keys=ON")
         db.execute("PRAGMA synchronous=FULL")
         db.execute("BEGIN IMMEDIATE")
         db.execute("PRAGMA defer_foreign_keys=ON")
         _verify_rows(db,previous.records)
+        if delta.get("organization_retirements"):
+            # Same exact conservative native evidence rule as ordinary
+            # retirement. Hold the rollback readers until Static commits.
+            site._hold_no_collection_evidence(held)
+        for row in delta.get("organization_renames",()):
+            db.execute("UPDATE organizations SET name=? WHERE org_id=?",(row["name"],row["org_id"]))
+        for row in delta.get("device_renames",()):
+            db.execute("UPDATE devices SET name=? WHERE device_id=?",(row["name"],row["device_id"]))
+        for row in delta.get("device_retirements",()):
+            db.execute("UPDATE devices SET retired=1 WHERE device_id=? AND retired=0",(row["device_id"],))
         highwater=dict(db.execute("SELECT name,seq FROM sqlite_sequence"))
         for table,columns,_ in _projections():
             rows=delta.get(table,())

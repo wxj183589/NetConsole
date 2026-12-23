@@ -106,7 +106,7 @@ export interface OwnedPersistentCatalog {
   readonly importStaticSnapshot?: () => Promise<StaticCatalogImportStatus>
   readonly exportSelectedStatic?: (path: string) => Promise<StaticExportResult>
   readonly exportSelectedStaticUpgrade?: (basePath: string,path: string) => Promise<StaticExportResult>
-  readonly previewSelectedStaticUpgrade?: (path: string) => Promise<StaticCatalogImportStatus | Readonly<{previewId:string;preview:Readonly<{site_id:string;base_snapshot_sha256:string;target_snapshot_sha256:string;counts:Readonly<Record<string,number>>}>}>>
+  readonly previewSelectedStaticUpgrade?: (path: string) => Promise<StaticCatalogImportStatus | Readonly<{previewId:string;preview:Readonly<{site_id:string;base_snapshot_sha256:string;target_snapshot_sha256:string;counts:Readonly<Record<string,number>>;review?:ReadonlyArray<readonly [string,string,string]>}>}>>
   readonly applySelectedStaticUpgrade?: (previewId: string) => Promise<StaticCatalogImportStatus>
   readonly previewSelectedStatic?: (path: string) => Promise<StaticCatalogImportStatus | Readonly<{ previewId: string; preview: StaticCatalogImportPreview }>>
   readonly importSelectedStatic?: (previewId: string) => Promise<StaticCatalogImportStatus>

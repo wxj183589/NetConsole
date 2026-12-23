@@ -119,12 +119,13 @@ class SelectedStaticUpgrade:
     base_snapshot_sha256: str
     target_snapshot_sha256: str
     counts: tuple[tuple[str,int],...]
+    review: tuple[tuple[str,str,str],...] = ()
 
 
 @contextmanager
 def _read_selected_upgrade(path,*,operator,runtime,capture):
     from netconsole.application.rail_transit.v2_static_catalog_upgrade import (
-        MAX_UPGRADE_BYTES,read_static_upgrade,compare_additive_static,
+        MAX_UPGRADE_BYTES,read_static_upgrade,compare_static_upgrade,
     )
     with _selected_parent(path,operator=operator,data_root=runtime.enrollment.root) as (parent,filename),ExitStack() as held:
         handle,identity=parent.api.open_checked(parent.canonical_root/filename,held,directory=False,read_control=True,snapshot_reader=True)
@@ -137,9 +138,19 @@ def _read_selected_upgrade(path,*,operator,runtime,capture):
         base=capture()
         if sha256(base).hexdigest()!=base_digest or runtime.static_receipt.static_snapshot_sha256!=base_digest:
             raise ValueError("selected upgrade base does not match the current exact enrolled Static")
-        _,_,delta=compare_additive_static(base,target,site_id=site_id)
+        previous,_,delta=compare_static_upgrade(base,target,site_id=site_id,allow_existing=json.loads(raw)["schema"]==2)
+        old_orgs={row["org_id"]:row for row in previous.records["organizations"]}
+        old_devices={row["device_id"]:row for row in previous.records["devices"]}
+        review=[]
+        for key in ("organization_renames","device_renames","device_retirements","organization_retirements"):
+            for after in delta.get(key,()):
+                if len(review)>=8:break
+                before=old_orgs[after["org_id"]] if key.startswith("organization") else old_devices[after["device_id"]]
+                item=(key,before["name"],after.get("name",before["name"]))
+                if len(json.dumps([*review,item],ensure_ascii=True))<=4000:
+                    review.append(item)
         preview=SelectedStaticUpgrade(path,parent.volume_id,parent.file_id,bytes(identity.file_id).hex(),
-            sha256(raw).hexdigest(),site_id,base_digest,target_digest,tuple(sorted((table,len(rows)) for table,rows in delta.items() if rows)))
+            sha256(raw).hexdigest(),site_id,base_digest,target_digest,tuple(sorted((table,len(rows)) for table,rows in delta.items() if rows)),tuple(review))
         yield preview,raw
 
 

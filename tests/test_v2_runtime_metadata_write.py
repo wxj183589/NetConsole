@@ -1269,9 +1269,45 @@ def test_exact_full_static_version_upgrade_adds_resources_and_keeps_real_history
             session.mutate(lambda site:apply_static_upgrade(site,package,expected_base=reopened.static_receipt.static_snapshot_sha256),managed_transfer=True)
         with pytest.raises(ValueError,match="versioned Static"):
             session.mutate(lambda site:apply_static_upgrade(site,target,expected_base=reopened.static_receipt.static_snapshot_sha256),managed_transfer=True)
-    source.save_device("changed old name",kind="switch",device_id=admitted.device)
-    with pytest.raises(ValueError,match="modify or omit"):
-        create_static_upgrade(base,writer._static_snapshot(source),site_id=8)
+    # Version 2 explicitly carries safe labels and retirement, but an exact
+    # schema1 envelope is still additive only. All existing source identities
+    # and immutable historical records remain associated with the same IDs.
+    with closing(source._open("static",writable=True)) as db,db:
+        db.execute("UPDATE devices SET name=? WHERE device_id=?",("changed old name",admitted.device))
+        db.execute("UPDATE organizations SET name=? WHERE org_id=?",("renamed station",station))
+        db.execute("UPDATE devices SET retired=1 WHERE device_id=?",(new_device,))
+    evolved=writer._static_snapshot(source)
+    evolved_package=create_static_upgrade(target,evolved,site_id=8)
+    assert json.loads(evolved_package)["schema"]==2
+    legacy=json.loads(evolved_package);legacy["schema"]=1
+    from netconsole.application.rail_transit.v2_static_catalog_upgrade import _canonical
+    with reopened.metadata_writer().open(runtime=reopened) as session:
+        with pytest.raises(ValueError,match="cannot modify"):
+            session.mutate(lambda site:apply_static_upgrade(site,_canonical(legacy),expected_base=reopened.static_receipt.static_snapshot_sha256),managed_transfer=True)
+    evolved_path=download/"evolved.json";evolved_path.write_bytes(evolved_package)
+    actions=_SelectedStaticActions(operator=admitted.control.parent,receipt=reopened.static_receipt,
+        capture=lambda:writer._static_snapshot(foundation.PersistentIntegerSite(admitted.root,8)),verify_owner=lambda:True,runtime=reopened)
+    owner=reopened
+    preview=command("preview-selected-static-upgrade",path=str(evolved_path))
+    assert preview["status"]=="preview",preview
+    assert preview["preview"]["counts"]=={"organization_renames":1,"device_renames":1,"device_retirements":1}
+    assert ["device_renames","before","changed old name"] in preview["preview"]["review"]
+    assert command("apply-selected-static-upgrade",preview_id=preview["preview_id"])["status"]=="imported"
+    assert command("apply-selected-static-upgrade",preview_id=preview["preview_id"])["status"]=="failed"
+    assert owner.static_receipt.static_snapshot_sha256==sha256(evolved).hexdigest()
+    again=admitted.admission()
+    with again.hold_site() as (site,_,__):
+        with closing(site._open("static")) as db:
+            assert db.execute("SELECT device_id,name,retired FROM devices ORDER BY device_id").fetchall()==[
+                (admitted.device,"changed old name",0),(new_device,"new switch",1)]
+            assert db.execute("SELECT name FROM organizations WHERE org_id=?",(station,)).fetchone()==("renamed station",)
+            assert db.execute("SELECT device_id FROM source_device_bindings WHERE source_id=? AND generation_id=? AND local_device_id=88",(peer,generation)).fetchone()==(admitted.device,)
+    assert all(p.read_bytes()==value for p,value in before.items())
+    # A different management address or device kind is not a metadata change.
+    with closing(source._open("static",writable=True)) as db,db:
+        db.execute("UPDATE management_addresses SET address=? WHERE device_id=? AND role='PRIMARY'",("192.0.2.24",new_device))
+    with pytest.raises(ValueError,match="cannot modify"):
+        create_static_upgrade(evolved,writer._static_snapshot(source),site_id=8)
 
 
 def test_version_upgrade_respects_hidden_sqlite_highwater_and_rolls_back_all_resources(admitted):
@@ -1297,3 +1333,68 @@ def test_version_upgrade_respects_hidden_sqlite_highwater_and_rolls_back_all_res
         assert db.execute("SELECT 1 FROM organizations WHERE org_id=?",(station,)).fetchone() is None
     assert owner.static_receipt==prior
     assert writer._static_snapshot(admitted.site)==base
+
+
+
+@pytest.mark.parametrize("history_present",[False,True])
+def test_version_upgrade_preserves_org_retirement_identity_and_rejects_prior_history(admitted,history_present):
+    from netconsole.application.rail_transit.v2_static_catalog_upgrade import create_static_upgrade,apply_static_upgrade
+    from contextlib import closing
+    owner=admitted.owner
+    with owner.metadata_writer().open(runtime=owner) as session:
+        seeded=session.mutate(lambda site:site.register_managed_organization("already retired","station",admitted.line))
+        session.mutate(lambda site:site.retire_unused_organization(seeded,expected_name="already retired",expected_kind="station",expected_parent_id=admitted.line),organization_retirement=True)
+        target_org=session.mutate(lambda site:site.register_managed_organization("to retire","station",admitted.line))
+    base=writer._static_snapshot(admitted.site)
+    source_root=admitted.root.parent/"source-retirement-upgrade";source_root.mkdir()
+    source=foundation.initialize_integer_site_from_snapshot(source_root,8,base)
+    source.retire_unused_organization(target_org,expected_name="to retire",expected_kind="station",expected_parent_id=admitted.line)
+    target=writer._static_snapshot(source)
+    package=create_static_upgrade(base,target,site_id=8)
+    assert json.loads(package)["schema"]==2
+    if history_present:
+        with closing(admitted.site._open("history",writable=True)) as db,db:
+            db.execute("INSERT INTO device_events(device_id,session_id,observed_at_ns,event_kind) VALUES (?,1,123,'before')",(admitted.device,))
+    files={p:p.read_bytes() for p in [admitted.site.directory/f"{domain}.sqlite3" for domain in ("dynamic","tasks","history")]}
+    prior=owner.static_receipt
+    with owner.metadata_writer().open(runtime=owner) as session:
+        if history_present:
+            with pytest.raises(ValueError):
+                session.mutate(lambda site:apply_static_upgrade(site,package,expected_base=prior.static_snapshot_sha256),managed_transfer=True)
+        else:
+            assert session.mutate(lambda site:apply_static_upgrade(site,package,expected_base=prior.static_snapshot_sha256),managed_transfer=True)=={"organization_retirements":1}
+    assert all(p.read_bytes()==data for p,data in files.items())
+    restarted=admitted.admission()
+    with restarted.hold_site() as (site,_,__):
+        with closing(site._open("static")) as db:
+            assert db.execute("SELECT org_id FROM organizations WHERE org_id=?",(target_org,)).fetchone()==(target_org,)
+            rows=db.execute("SELECT org_id FROM organization_retirements ORDER BY org_id").fetchall()
+            assert rows==([(seeded,)] if history_present else [(seeded,),(target_org,)])
+    assert writer._static_snapshot(admitted.site)==(base if history_present else target)
+
+
+def test_version_upgrade_refuses_live_ap_controller_retirement_deletion_and_revival(admitted):
+    from netconsole.application.rail_transit.v2_static_catalog_upgrade import create_static_upgrade
+    from contextlib import closing
+    root=admitted.root.parent/"unsafe-upgrade-source";root.mkdir()
+    source=foundation.initialize_integer_site_from_snapshot(root,8,writer._static_snapshot(admitted.site))
+    controller=source.save_device("Controller",kind="ac",org_id=admitted.line,primary_address="192.0.2.61")
+    ap=source.save_device("FIT AP",kind="fit_ap",org_id=admitted.line,primary_address="192.0.2.62")
+    source.enroll_fit_ap(ap,controller)
+    empty=source.register_managed_organization("unused", "station", admitted.line)
+    base=writer._static_snapshot(source)
+    with closing(source._open("static",writable=True)) as db,db:
+        db.execute("UPDATE devices SET retired=1 WHERE device_id=?",(controller,))
+    with pytest.raises(ValueError,match="current FIT-AP"):
+        create_static_upgrade(base,writer._static_snapshot(source),site_id=8)
+    with closing(source._open("static",writable=True)) as db,db:
+        db.execute("UPDATE devices SET retired=0 WHERE device_id=?",(controller,))
+        db.execute("UPDATE devices SET retired=1 WHERE device_id=?",(ap,))
+    retired=writer._static_snapshot(source)
+    assert json.loads(create_static_upgrade(base,retired,site_id=8))["schema"]==2
+    with pytest.raises(ValueError,match="cannot modify"):
+        create_static_upgrade(retired,base,site_id=8)
+    with closing(source._open("static",writable=True)) as db,db:
+        db.execute("DELETE FROM organizations WHERE org_id=?",(empty,))
+    with pytest.raises(ValueError,match="cannot omit"):
+        create_static_upgrade(retired,writer._static_snapshot(source),site_id=8)

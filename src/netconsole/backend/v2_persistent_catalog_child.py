@@ -183,7 +183,7 @@ class _SelectedStaticActions:
                 self.upgrade_preview=(request_id,preview,self.runtime.static_receipt)
                 fields={"preview_id":request_id,"preview":{"site_id":str(preview.site_id),
                     "base_snapshot_sha256":preview.base_snapshot_sha256,"target_snapshot_sha256":preview.target_snapshot_sha256,
-                    "counts":dict(preview.counts)}}
+                    "counts":dict(preview.counts),**({"review":preview.review} if preview.review else {})}}
                 result="preview"
             else:
                 if previous is None or previous[0]!=message["preview_id"] or previous[2]!=self.runtime.static_receipt:
