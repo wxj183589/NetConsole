@@ -47,14 +47,19 @@ describe('History V2 business sources', () => {
 
   it('uses the Fleet Ping query identity and keeps probe state separate from RTT and device role', async () => {
     vi.mocked(listGroundPingSamples).mockResolvedValue({ items: [
-      { sample_id: 'p1', mr_id: 'mr-cw', train_id: 'train-b', train_no: '102', mr_position_code: 'CW', target_ip: '192.0.2.21', ts: start, ok: false, rtt_display_ms: null, loss_percent: 100, connection_state: 'OFFLINE', state_effective_at: start },
+      { sample_id: 'p1', mr_id: 'mr-cw', train_id: 'train-b', train_no: '102', mr_position_code: 'CW', target_ip: '192.0.2.21', ts: start, ok: false, rtt_display_ms: null, loss_percent: 100, connection_state: 'OFFLINE', state_effective_at: '2026-12-10T00:00:05.000Z' },
     ], total: 1, total_exact: true, page: 1, page_size: 200 } as unknown as Awaited<ReturnType<typeof listGroundPingSamples>>)
     const result = await fleetPingHistoryAdapter.query({
       ...query, session_id: 'fleet-run', mr_id: 'mr-cw', target_ip: '192.0.2.21', query_identity: 'source-key', metric: ['ping_rtt', 'ping_loss'],
     })
     expect(listGroundPingSamples).toHaveBeenCalledWith(expect.objectContaining({ expected_site_id: 'site-a', mr_id: 'mr-cw', query_identity: 'source-key' }), expect.anything())
     expect(result.points.map((entry) => entry.value)).toEqual([null, 100])
-    expect(result.events[0]?.event_type).toBe('OFFLINE')
+    expect(result.events[0]).toMatchObject({
+      event_type: 'OFFLINE',
+      timestamp: '2026-12-10T00:00:05.000Z',
+      time_semantic: 'event_time',
+      raw_ref: 'p1',
+    })
     expect(result.business_context?.device_role).toBe('CW')
   })
 

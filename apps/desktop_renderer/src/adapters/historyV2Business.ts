@@ -116,7 +116,7 @@ export const fleetPingHistoryAdapter: HistoryV2Adapter = {
       result.events.push({
         event_id: JSON.stringify([query.session_id, query.mr_id, query.target_ip, row.connection_state, stateTime]),
         timestamp: stateTime, event_type: row.connection_state, label: row.connection_state === 'RECOVERED' ? 'Heartbeat 探测恢复' : 'Heartbeat 探测不可达',
-        source_id: source, severity: row.connection_state === 'RECOVERED' ? 'info' : 'warning', time_semantic: 'sample_time',
+        source_id: source, severity: row.connection_state === 'RECOVERED' ? 'info' : 'warning', time_semantic: 'event_time',
         raw_ref: row.sample_id, details: { target_ip: row.target_ip, mr_id: row.mr_id, ap: row.current_ap_name, station: row.station, section: row.section },
       })
     }
