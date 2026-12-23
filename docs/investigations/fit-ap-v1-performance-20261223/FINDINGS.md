@@ -1,13 +1,13 @@
 # 问题清单与证据
 
-基线：`main@eba91c7`（v1.5.30）。行号均指该提交。测试环境与局限见 [README.md](README.md)。
+基线：`main@eba91c7`（v1.5.30）。行号均指该提交，数据均为修复前。N15 已在本分支修复（见 N15 一节）。测试环境与局限见 [README.md](README.md)。
 
 级别：**P0** = 结果丢失/缺失或任务结论错误，正常使用即可触发；**P1** = 规模场景下的显著性能或正确性问题；**P2/P3** = 次要。
 状态：**已复现**（测试中实际观察到）／**源码确认**（读代码确认路径，未单独复现或量化）／**待验证**。
 
 | ID | 级别 | 状态 | 问题 | 旧编号 |
 |----|------|------|------|--------|
-| N15 | P0 | 已复现 | 交换机与 AC 并行分支竞态，整台 AC 的 AP 光衰被跳过 | 新 |
+| N15 | P0 | 已复现 · 本分支已修复 | 交换机与 AC 并行分支竞态，整台 AC 的 AP 光衰被跳过 | 新 |
 | N01 | P0 | 已复现 | 停止超过约 3 s（关闭应用约 2 s）即强杀 Worker，当前 AC 的全部结果丢失 | F02/F09 |
 | N02 | P1 | 已复现 | 失败 AP 过多时终态帧超过 1 MiB，任务被判为协议损坏 | 新 |
 | N16/N04 | P1 | 已复现 | 缺索引 + 逐 AP 全表扫描，读放大随规模平方增长 | F08 |
@@ -27,7 +27,7 @@
 
 ---
 
-## N15 · P0 · 已复现：并行分支竞态导致整台 AC 的 AP 光衰被跳过
+## N15 · P0 · 已复现、已修复：并行分支竞态导致整台 AC 的 AP 光衰被跳过
 
 **现象**：任务结果 `PARTIAL_SUCCESS`、`failed_count=1`，AC 失败原因是 `AP Identity sources changed while the index was being built`，该 AC 下**全部** AP 不采集光衰。界面上只表现为 1 个失败项。
 
@@ -60,6 +60,20 @@
 2. 更彻底：两分支都结束后再做一次重建，或发现 revision 变化时有限次重试。
 
 实验补丁做了第 1 步的前半部分。在捕获实际触发的 2000 AP 运行中，业务表与未触发竞态的基线逐行一致。
+
+**后续修复（本分支，晚于上述基线数据）**：没有采用延后重建（索引会保持过期，消费端按约定一律 unresolved），而是改在仓库层：`repositories/ap_identity_repository.py` 发布时发现来源 revision 变化，就在同一个 `BEGIN IMMEDIATE` 事务内重读来源并重建一次，不再抛异常。代价是冲突时写锁覆盖一次完整构建，其他写入方按 busy_timeout（10 s）排队。N09 所说的末尾那次重建走同一方法，也不会再因 revision 变化报错；一个任务重建两次的开销仍在。验证结果见下。
+
+验证（Linux 沙箱、假设备）：
+
+- 回归测试 `tests/test_ap_identity_index.py::test_rebuild_survives_sources_committed_while_it_is_building`：修复前报同一错误，修复后通过；另一条测试确认无冲突时仍只构建一次。
+- `race_proof.py`：修复前 AC 采集失败，修复后成功（构建 2 次）。
+- 2000 AP、带时延：8 次 0 失败，其中 6 次发生冲突并走加锁重建（修复前 4/8 失败）。
+- 2000 AP、零延迟：5 次 0 失败，5 次都发生冲突；重建总耗时 0.8–1.1 s（含作废的第一次）。
+- 与无冲突对照组（未修改代码，让 AC 晚于交换机返回）逐行比较 6 张业务表（含 `ap_identity_entities`），差异为 0。
+- 5000 AP / 250 台交换机（未加索引）：SUCCESS，冲突 1 次，重建总耗时 2.2 s，无 `database is locked`。
+- 全量 pytest（6621 项，Linux / Python 3.11）：5905 通过、663 失败、48 跳过、5 项排除（2 项既有基线、3 项伪装 Windows 的用例）。663 项失败在未修改代码上同样失败，其中 4 项只在相同执行顺序下复现（测试串扰）。
+
+AOCI 索引中 `ap_identity_repository.py` 条目仍写“漂移即整体失败”，需用 AOCI 工具维护（本环境没有该工具）。
 
 ---
 
@@ -202,7 +216,7 @@
 ## P3 简述
 
 - **N07**：单 AP 日志文件名只含 AP 名（`h3c_ac_collect_service.py:2799`，`write_text`/`"w"`），重试覆盖首轮；归档 ZIP 内仍按 `attempt` 保留。
-- **N09**：`h3c_ac_collect_service.py:703` 与 `trackside_ap_update_job.py:85` 各做一次重建（5000 AP 每次约 1.5 s）。末尾那次无异常保护；若届时有其他任务写源表，整个更新任务可能在数据已落库后报失败（与 N15 同机制，**未复现**）。
+- **N09**：`h3c_ac_collect_service.py:703` 与 `trackside_ap_update_job.py:85` 各做一次重建（5000 AP 每次约 1.5 s）。末尾那次无异常保护；若届时有其他任务写源表，整个更新任务可能在数据已落库后报失败（与 N15 同机制，**未复现**；该异常路径已随 N15 修复消除，两次重建仍在）。
 - **N10**：`_enable_fit_ap_console`（`h3c_ac_collect_service.py:2653`）不占共享许可，命令之间不检查取消（超时可达 30 s）。
 - **N12**：`/plan/online-status` 在请求线程内重建快照，频繁变更时可能返回 `TRACKSIDE_AP_SNAPSHOT_UNSTABLE`；UI 测试中耗时 ≤0.24 s（5000 AP 首次），未见问题。
 - **N13**：`repositories/device_fact_repository.py:764` 在 `BEGIN IMMEDIATE` 内执行 `DeviceIdentityResolver.resolve_batch`，延长写锁。

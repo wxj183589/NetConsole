@@ -7,7 +7,7 @@
 ## 结论
 
 1. v1.5.30 的 11 个 FIT-AP 修复提交都在 `main` 上，未发现尚未合入的 V1 修复分支。
-2. **两个 P0 会让用户拿不到结果**：
+2. **两个 P0 会让用户拿不到结果**（N15 已在本分支修复，下面数据为修复前）：
    - **N15**：交换机与 AC 并行分支竞态，整台 AC 的 AP 光衰被跳过。接近真实时延（2000 AP）下 8 次命中 4 次。
    - **N01**：停止任务后在途 AP 超过约 3 s（关闭应用时约 2 s）即强杀 Worker，当前 AC 已完成的结果全部丢失。
 3. **读放大**：5000 AP 单次任务读取 331 GB、耗时 369 s；实验补丁（索引 + 两处 SQL 改写）降到 8.5 GB、170 s，业务表逐行一致。
@@ -21,7 +21,7 @@
 
 | 顺序 | 问题 | 改动量 | 说明 |
 |------|------|--------|------|
-| 1 | N15（含 N09） | 很小 | 捕获/重试 Identity 重建，或两分支结束后再重建 |
+| ~~1~~ | N15（含 N09 的异常风险） | 已修复 | 发布时来源已变化则在写事务内重建一次 |
 | 2 | N01 | 中 | Worker 内增量落库；取消时中断在途连接 |
 | 3 | N02 | 小 | 终态帧只带计数与前 N 条失败 |
 | 4 | N16/N04 | 中 | 索引 + SQL 改写 + 迁移与边界测试 |
@@ -37,7 +37,7 @@
 - 测试补丁仅在测试进程内生效：Linux 下的内置工具目录查找；Raw 最小剩余空间设为 1 GB。
 - 合成回显比真实设备小；没有 `ap_extension_points` 和组织主数据；部分运行与其他小任务重叠。
 - **未覆盖**：真实设备、Windows/Electron 端到端、多 AC、多任务并发、长稳。
-- 回归：`tests/test_raw_capture.py`、`test_trackside_ap_web.py`、`test_ac_management.py`、`test_task_socket_snapshot_mode.py` 共 362 项通过（产品代码未修改）。
+- 复核阶段未改产品代码，`tests/test_raw_capture.py`、`test_trackside_ap_web.py`、`test_ac_management.py`、`test_task_socket_snapshot_mode.py` 共 362 项通过。之后的 N15 修复单独验证（见 [FINDINGS.md](FINDINGS.md) N15）。
 
 ## 基准结果
 
@@ -82,5 +82,5 @@
 ## 文件
 
 - [FINDINGS.md](FINDINGS.md)：问题清单与 F01–F13 对照
-- [experiment.patch](experiment.patch)：实验补丁（**不要直接合入**，仅用于量化；缺迁移、边界测试，且索引需按正式 schema 方式添加）
+- [experiment.patch](experiment.patch)：实验补丁（**不要直接合入**，仅用于量化；缺迁移、边界测试，且索引需按正式 schema 方式添加；其中 N15 的异常捕获已被正式修复取代）
 - [harness/](harness/README.md)：复现脚本

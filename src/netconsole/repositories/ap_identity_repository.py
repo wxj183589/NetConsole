@@ -9,6 +9,7 @@ from netconsole.repositories.rail_device_engineering_repository import device_en
 from netconsole.repositories.rail_ap_engineering_repository import engineering_read_source
 from time import monotonic
 
+from netconsole.core import app_logger
 from netconsole.core.database import Database
 from netconsole.core.fit_ap_serial_identity import fit_ap_serial_identity_key
 from netconsole.models.ap_identity_index import (
@@ -46,13 +47,14 @@ class ApIdentityRepository:
         built_at = _now()
         with self.database.connect_readonly() as connection:
             connection.execute("BEGIN")
-            source_revision = self._source_revision(connection, site_id=site_id)
-            base_rows = self._load_base_rows(connection)
-            ac_rows = self._load_ac_rows(connection)
+            source_revision, base_rows, ac_rows = self._load_sources(
+                connection, site_id=site_id
+            )
             connection.commit()
         build = builder(base_rows, ac_rows, site_id=site_id)
         diagnostics = _build_diagnostics(build)
         build_duration_ms = round((monotonic() - started) * 1000, 3)
+        rebuilt_under_write_lock = False
         with self.database.connect() as connection:
             connection.execute("BEGIN IMMEDIATE")
             try:
@@ -61,9 +63,16 @@ class ApIdentityRepository:
                     site_id=site_id,
                 )
                 if current_source_revision != source_revision:
-                    raise RuntimeError(
-                        "AP Identity sources changed while the index was being built"
+                    # Collectors commit sources concurrently, e.g. switch LLDP while
+                    # the AC branch publishes.  Rebuild once under this write lock:
+                    # other writers wait, so the index cannot go stale again.
+                    source_revision, base_rows, ac_rows = self._load_sources(
+                        connection, site_id=site_id
                     )
+                    build = builder(base_rows, ac_rows, site_id=site_id)
+                    diagnostics = _build_diagnostics(build)
+                    build_duration_ms = round((monotonic() - started) * 1000, 3)
+                    rebuilt_under_write_lock = True
                 state_row = connection.execute(
                     """
                     SELECT revision
@@ -89,6 +98,11 @@ class ApIdentityRepository:
             except Exception:
                 connection.rollback()
                 raise
+        if rebuilt_under_write_lock:
+            app_logger.log_info(
+                "AP_IDENTITY_INDEX_REBUILT_UNDER_WRITE_LOCK",
+                f"site_id={site_id}; reason={reason}; build_ms={build_duration_ms}",
+            )
         return ApIdentityBuildResult(
             site_id=site_id,
             revision=revision,
@@ -133,6 +147,19 @@ class ApIdentityRepository:
             ).fetchone()
             source_revision = self._source_revision(connection, site_id=site_id)
         return (_index_state_with_projection_version(state), source_revision)
+
+    def _load_sources(
+        self,
+        connection: sqlite3.Connection,
+        *,
+        site_id: str,
+    ) -> tuple[int, list[dict[str, object]], list[dict[str, object]]]:
+        """Read the source revision and rows inside the caller's transaction."""
+        return (
+            self._source_revision(connection, site_id=site_id),
+            self._load_base_rows(connection),
+            self._load_ac_rows(connection),
+        )
 
     @staticmethod
     def _source_revision(

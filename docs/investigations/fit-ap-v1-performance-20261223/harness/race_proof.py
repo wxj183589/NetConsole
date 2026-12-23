@@ -1,4 +1,7 @@
-"""Deterministic reproduction: one switch LLDP commit during AC identity build => AC resource run fails."""
+"""Deterministic reproduction: one switch LLDP commit during the AC identity build.
+
+Before the N15 fix the AC resource run fails ("sources changed"); after it, it succeeds.
+"""
 import os, sys, shutil, json
 from pathlib import Path
 
@@ -30,8 +33,12 @@ neighbors = facts.list_lldp_neighbors(str(switch.device_uuid))
 original = query_service.build_ap_identity_index
 
 def run(inject: bool):
+    builds = []
     def builder(*args, **kwargs):
-        if inject:  # what a concurrent switch persist does while the AC branch builds the index
+        builds.append(1)
+        # What a concurrent switch persist does while the AC branch builds the index.  Only the
+        # first (unlocked) build can be overtaken: the fixed code rebuilds under the write lock.
+        if inject and len(builds) == 1:
             facts.replace_lldp_neighbors(str(switch.device_uuid), [dict(n) for n in neighbors])
         return original(*args, **kwargs)
     query_service.build_ap_identity_index = builder
@@ -39,7 +46,7 @@ def run(inject: bool):
                                       paths=paths, refresh_ac_overview=False)
     return {"concurrent_lldp_commit": inject, "success": result.success, "error": result.error_message,
             "fit_ap_rows_in_db": len(AcRepository(database).list_fit_ap_resources_with_metadata(str(ac.device_uuid))),
-            "neighbors_rewritten": len(neighbors) if inject else 0}
+            "neighbors_rewritten": len(neighbors) if inject else 0, "index_builds": len(builds)}
 
 for inject in (False, True):
     print(json.dumps(run(inject), ensure_ascii=False))

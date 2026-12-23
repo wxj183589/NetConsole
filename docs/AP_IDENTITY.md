@@ -243,6 +243,12 @@ source revision。
 alias、冲突和状态；构建失败保留旧索引，不在普通 GET 中执行重建、
 checkpoint 或其他补写。
 
+索引默认在写锁外构建。发布时若发现来源 revision 已被并发写入推进（例如轨旁
+更新中交换机分支正在提交 LLDP，AC 分支同时发布索引），不整体放弃，而是在发布
+用的 `BEGIN IMMEDIATE` 事务内重读来源并重建一次。此时写事务包含一次完整构建，
+其他写入方按 busy_timeout 排队，并记录
+`AP_IDENTITY_INDEX_REBUILT_UNDER_WRITE_LOCK` 日志。
+
 ## 8. 消费端契约
 
 匹配结果保留以下关键证据：

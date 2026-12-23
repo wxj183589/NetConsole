@@ -10,8 +10,10 @@ while [ "$i" -le "$2" ]; do
     --timeout 800 --port "$3" --cancel-after 75 --env NC_FAKE_SW_CMD_MS=2000 --env NC_FAKE_AC_CMD_MS=2000 \
     --env NC_FAKE_CONNECT_MS=500 --env NC_FAKE_JITTER_PCT=50 > "$ROOT/n15lat-$i.json" 2>&1
   today=$(date -u +%Y-%m-%d)
-  race=$(cat "$ROOT"/run-n15lat/data/runtime/logs/app*.log | grep "^$today" | grep -c "AC_COLLECT_FAILED.*sources changed")
-  echo "attempt $i race=$race"
+  logs=$(cat "$ROOT"/run-n15lat/data/runtime/logs/app*.log | grep "^$today")
+  race=$(echo "$logs" | grep -c "AC_COLLECT_FAILED.*sources changed")
+  locked=$(echo "$logs" | grep -c "AP_IDENTITY_INDEX_REBUILT_UNDER_WRITE_LOCK")
+  echo "attempt $i race=$race locked_rebuild=$locked"
   rm -rf "$ROOT/run-n15lat/data"
   i=$((i + 1))
 done
