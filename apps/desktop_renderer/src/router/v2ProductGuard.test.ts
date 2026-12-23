@@ -57,6 +57,9 @@ describe('V2 product route guard', () => {
     expect(enforceV2ProductRoute({
       name: 'ground-unattended', query: { tab: 'ac-mesh-link' }, meta: {}, hash: '',
     } as never, true)).toBeUndefined()
+    expect(enforceV2ProductRoute({
+      name: 'ground-unattended', query: { tab: 'mr-mesh-link' }, meta: {}, hash: '',
+    } as never, true)).toBeUndefined()
   })
 
   it('fails closed for unsupported V2 ground tabs', () => {
