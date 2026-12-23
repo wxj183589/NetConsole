@@ -1,4 +1,4 @@
-import { app, BrowserWindow, dialog, ipcMain, Menu, type IpcMainInvokeEvent } from 'electron'
+import { app, BrowserWindow, clipboard, dialog, ipcMain, Menu, type IpcMainInvokeEvent } from 'electron'
 import {
   DESKTOP_IPC,
   type V2NativeCollectionOperation,
@@ -10,7 +10,7 @@ import {
   type V2OpticalBatchResult,
   type WorkspaceWindowSnapshot,
 } from '../shared/bridge'
-import { validateRendererReadyReport, validateWorkspaceWindowSnapshot } from '../shared/validation'
+import { validateClipboardText, validateRendererReadyReport, validateWorkspaceWindowSnapshot } from '../shared/validation'
 import { createPersistentShellScope, createPersistentNativeCollectionScope } from '../../scripts/persistent-shell-scope.mjs'
 import { resolveDesktopBackgroundColor } from './config'
 import { existsSync, lstatSync, realpathSync } from 'node:fs'
@@ -862,6 +862,14 @@ async function presentPersistentCatalog(
   const requireShell = (event: IpcMainInvokeEvent) => {
     if (!shellScope.allowed(event) || !isCurrent()) throw new Error('Untrusted V2 product shell')
   }
+  ipcMain.handle(DESKTOP_IPC.writeClipboardText,(event,value:unknown)=>{
+    requireShell(event)
+    if(surface!=='product')return {success:false,error:'当前窗口不支持剪贴板写入'}
+    try{
+      clipboard.writeText(validateClipboardText(value))
+      return {success:true}
+    }catch{return {success:false,error:'无法写入系统剪贴板'}}
+  })
   const nativeArtifactDownloads=new BackendDownloadManager({
     backend:{getRuntimeInfo:()=>({baseUrl:owned.baseUrl,apiToken:owned.token})},dialog:{
       showSaveDialog:(_window,options)=>dialog.showSaveDialog(window,options),
@@ -1249,6 +1257,7 @@ ${targets.slice(0,20).map(t => `${t.address} · ${t.role === 'PRIMARY' ? '主管
     ipcMain.removeHandler(nativeSftpUploadChannel)
     ipcMain.removeHandler(nativeConfigExportChannel)
     ipcMain.removeHandler(DESKTOP_IPC.downloadBackendResource)
+    ipcMain.removeHandler(DESKTOP_IPC.writeClipboardText)
     for (const shellChannel of shellChannels) ipcMain.removeHandler(shellChannel)
     removeStatus()
     workspaceSnapshot = null
