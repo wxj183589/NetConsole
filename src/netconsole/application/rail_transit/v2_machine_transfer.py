@@ -62,6 +62,9 @@ _MANIFEST_KEYS = frozenset({
     "kind", "schema", "site_id", "source_id", "generation_id", "base_revision", "revision",
     "resource_count", "fact_count",
 })
+_LEDGER_ENTRY_KEYS = frozenset({
+    "package_id", "source_id", "generation_id", "revision", "device_bindings", "task_bindings",
+})
 _RESOURCE_KEYS = frozenset({
     "op", "local_id", "expected_revision", "name", "kind", "org_id", "primary_address",
     "backup_address", "controller_local_id", "ports",
@@ -1408,7 +1411,32 @@ def _read_ledger(path: Path) -> list[dict[str, object]]:
         raise ValueError("machine transfer import ledger is invalid") from exc
     if type(value) is not dict or set(value) != {"schema", "packages"} or value["schema"] != 1 or type(value["packages"]) is not list:
         raise ValueError("machine transfer import ledger is invalid")
-    return value["packages"]
+    packages = value["packages"]
+    seen_packages = set()
+    for entry in packages:
+        if type(entry) is not dict or set(entry) != _LEDGER_ENTRY_KEYS:
+            raise ValueError("machine transfer import ledger entry is invalid")
+        if type(entry["package_id"]) is not str or _HEX64.fullmatch(entry["package_id"]) is None:
+            raise ValueError("machine transfer import ledger package identity is invalid")
+        if entry["package_id"] in seen_packages:
+            raise ValueError("machine transfer import ledger contains duplicate package identity")
+        seen_packages.add(entry["package_id"])
+        _positive(entry["source_id"], "ledger source_id")
+        _positive(entry["generation_id"], "ledger generation_id")
+        _positive(entry["revision"], "ledger revision")
+        for field in ("device_bindings", "task_bindings"):
+            bindings = entry[field]
+            if type(bindings) is not list or any(type(pair) is not list or len(pair) != 2 for pair in bindings):
+                raise ValueError(f"machine transfer import ledger {field} are invalid")
+            remote_ids = set()
+            local_ids = set()
+            for remote, local in bindings:
+                remote, local = _positive(remote, f"ledger {field} remote identity"), _positive(local, f"ledger {field} host identity")
+                if remote in remote_ids or local in local_ids:
+                    raise ValueError(f"machine transfer import ledger {field} contain duplicate identity")
+                remote_ids.add(remote)
+                local_ids.add(local)
+    return packages
 
 
 def _write_ledger(path: Path, packages: list[dict[str, object]]) -> None:

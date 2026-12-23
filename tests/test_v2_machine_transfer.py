@@ -3110,6 +3110,107 @@ def test_machine_transfer_stale_package_leaves_no_residue_then_valid_revision_re
         ).fetchall() == [("PRIMARY", "192.0.2.10"), ("BACKUP", "192.0.2.11")]
 
 
+def test_machine_transfer_next_revision_keeps_raw_facts_tasks_history_and_ledger_bound(isolated):
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+
+    (isolated / "host").mkdir()
+    site = foundation.initialize_integer_site(isolated / "host", 501)
+    source = site.register_source("peer")
+    generation = site.enroll_source_generation(source)
+    resource = _resource(10, "returned AC", "ac", "192.0.2.10")
+    first_payload = b"ac-resource-revision-one"
+    second_payload = b"ac-resource-revision-two"
+    first_fact = _fact(
+        7001, 10, "AC_FIT_AP_RESOURCES", "192.0.2.10", [{"ap": "AP-01", "online": True}],
+        "raw/7001.bin", first_payload, 30,
+    )
+    second_fact = _fact(
+        7002, 10, "AC_FIT_AP_RESOURCES", "192.0.2.10", [{"ap": "AP-01", "online": False}],
+        "raw/7002.bin", second_payload, 40,
+    )
+    first_package = isolated / "revision-one.zip"
+    export_machine_return(
+        first_package, site_id=501, source_id=source, generation_id=generation,
+        base_revision=0, revision=1, resources=[resource], facts=[first_fact],
+        raw={first_fact["raw_member"]: first_payload},
+    )
+    first = import_machine_return(site, first_package, source_id=source, generation_id=generation)
+    second_package = isolated / "revision-two.zip"
+    export_machine_return(
+        second_package, site_id=501, source_id=source, generation_id=generation,
+        base_revision=1, revision=2, resources=[{**resource, "expected_revision": 1}], facts=[second_fact],
+        raw={second_fact["raw_member"]: second_payload},
+    )
+    second = import_machine_return(site, second_package, source_id=source, generation_id=generation)
+    assert second.imported and dict(second.device_bindings) == dict(first.device_bindings)
+
+    view = _ReadOnlySite(site.directory, site.site_id, __import__("threading").Event())
+    first_task = dict(first.task_bindings)[7001]
+    second_task = dict(second.task_bindings)[7002]
+    first_bound, first_raw, _ = read_collection_raw_evidence(view, first_task)
+    second_bound, second_raw, _ = read_collection_raw_evidence(view, second_task)
+    assert first_raw == first_payload and second_raw == second_payload
+    assert first_bound.raw_locator != second_bound.raw_locator
+    with closing(site._open("tasks")) as tasks, closing(site._open("history")) as history:
+        assert tasks.execute(
+            "SELECT COUNT(*) FROM collection_admissions WHERE operation='AC_FIT_AP_RESOURCES'"
+        ).fetchone() == (2,)
+        assert history.execute(
+            "SELECT COUNT(*) FROM fit_ap_resource_facts WHERE task_id IN (?,?)", (first_task, second_task)
+        ).fetchone() == (2,)
+        assert history.execute(
+            "SELECT COUNT(*) FROM collection_history_index WHERE task_id IN (?,?) AND raw_locator IS NOT NULL",
+            (first_task, second_task),
+        ).fetchone() == (2,)
+    ledger_path = site.directory / "raw" / "machine-transfer" / "import-ledger.json"
+    ledger = json.loads(ledger_path.read_bytes())
+    assert [entry["revision"] for entry in ledger["packages"]] == [1, 2]
+    assert ledger["packages"][1]["task_bindings"] == [[7002, second_task]]
+    before = ledger_path.read_bytes()
+    duplicate = import_machine_return(site, second_package, source_id=source, generation_id=generation)
+    assert not duplicate.imported and duplicate.task_bindings == second.task_bindings
+    assert ledger_path.read_bytes() == before
+
+
+def test_machine_transfer_rejects_malformed_ledger_before_next_revision_writes(isolated):
+    (isolated / "host").mkdir()
+    site = foundation.initialize_integer_site(isolated / "host", 501)
+    source = site.register_source("peer")
+    generation = site.enroll_source_generation(source)
+    resource = _resource(10, "returned switch", "switch", "192.0.2.10")
+    first_package = isolated / "revision-one.zip"
+    export_machine_return(
+        first_package, site_id=501, source_id=source, generation_id=generation,
+        base_revision=0, revision=1, resources=[resource], facts=[], raw={},
+    )
+    first = import_machine_return(site, first_package, source_id=source, generation_id=generation)
+    ledger_path = site.directory / "raw" / "machine-transfer" / "import-ledger.json"
+    valid_ledger = ledger_path.read_bytes()
+    malformed = json.loads(valid_ledger)
+    malformed["packages"][0]["task_bindings"] = None
+    ledger_path.write_bytes(json.dumps(malformed, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode())
+
+    next_package = isolated / "revision-two.zip"
+    export_machine_return(
+        next_package, site_id=501, source_id=source, generation_id=generation,
+        base_revision=1, revision=2,
+        resources=[{**resource, "expected_revision": 1, "name": "renamed switch"}], facts=[], raw={},
+    )
+    before_static = (site.directory / "static.sqlite3").read_bytes()
+    with pytest.raises(ValueError, match="ledger.*invalid"):
+        import_machine_return(site, next_package, source_id=source, generation_id=generation)
+    assert (site.directory / "static.sqlite3").read_bytes() == before_static
+    assert ledger_path.read_bytes() != valid_ledger
+    assert not (site.directory / "raw" / "machine-transfer" / "import-pending.json").exists()
+
+    ledger_path.write_bytes(valid_ledger)
+    resumed = import_machine_return(site, next_package, source_id=source, generation_id=generation)
+    assert resumed.imported and dict(resumed.device_bindings) == dict(first.device_bindings)
+    duplicate = import_machine_return(site, next_package, source_id=source, generation_id=generation)
+    assert not duplicate.imported and duplicate.device_bindings == resumed.device_bindings
+
+
 def test_retired_ac_keeps_machine_return_evidence_but_hides_dynamic_current(isolated):
     from threading import Event
     from types import SimpleNamespace
