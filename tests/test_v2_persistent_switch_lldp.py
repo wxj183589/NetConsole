@@ -35,7 +35,10 @@ def native_switch(enrolled_fit_ap, monkeypatch):  # noqa: F811 - pytest resolves
     scope.mkdir(parents=True)
     raw, receipt = scope / "1.raw", scope / "1.receipt"
     dynamic = site.directory / "dynamic.sqlite3"
-    identities = {scope: b"s"*16, raw: b"r"*16, receipt: b"i"*16, dynamic: b"d"*16}
+    identities = {
+        scope: b"s"*16, raw: b"r"*16, receipt: b"i"*16, dynamic: b"d"*16,
+        site.directory / "tasks.sqlite3": b"t"*16, site.directory / "history.sqlite3": b"h"*16,
+    }
     enrollment = target.reservation.enrollment
 
     class Driver:

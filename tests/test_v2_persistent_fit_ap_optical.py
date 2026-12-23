@@ -27,7 +27,10 @@ def native_optics(enrolled_fit_ap, monkeypatch):  # noqa: F811 - pytest resolves
         b"Temp.(C) Voltage(V) Bias(mA) RX power(dBm) TX power(dBm)\r\n"
         b"43       3.31       6.10     -7.55         -6.09\r\n"
     )
-    identities = {scope: b"s"*16, raw: b"r"*16, receipt: b"i"*16, dynamic: b"d"*16}
+    identities = {
+        scope: b"s"*16, raw: b"r"*16, receipt: b"i"*16, dynamic: b"d"*16,
+        site.directory / "tasks.sqlite3": b"t"*16, site.directory / "history.sqlite3": b"h"*16,
+    }
     enrollment = target.reservation.enrollment
 
     class Driver:

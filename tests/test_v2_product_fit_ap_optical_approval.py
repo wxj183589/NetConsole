@@ -349,6 +349,31 @@ def test_actual_product_factory_child_and_catalog_optical_post(optical_product_c
             assert response.status_code == 200 and response.json()["status"] == "observed"
             result = client.get(_PATH, params=f.params, headers=_HEADERS)
             assert result.status_code == 200 and result.json()["items"][0]["rx_dbm"] == -7.55
+            task_id = response.json()["task_id"]
+            scope = {"site_id": f.params["site_id"], "requested_launch_id": _LAUNCH}
+            task_path = f"/api/v2/integer/collection-tasks/{task_id}"
+            raw_path = f"/api/v2/integer/collection-history/{task_id}/raw"
+            history_path = "/api/v2/integer/collection-history"
+            history_scope = scope | {
+                "operation": "FIT_AP_OPTICAL", "device_id": f.params["fit_ap_id"],
+                "address_id": f.params["address_id"],
+            }
+            assert client.get(task_path, params=scope, headers=_HEADERS).json()["state"] == "COMPLETED"
+            history = client.get(history_path, params=history_scope, headers=_HEADERS)
+            assert history.status_code == 200 and len(history.json()["items"]) == 1
+            assert client.get(raw_path, params=scope, headers=_HEADERS).content == f.payload
+            # Tampered Raw bytes cannot be accepted as a committed Task or
+            # History result, even with the same enrolled native file identity.
+            original = f.raw.read_bytes()
+            try:
+                f.raw.write_bytes(b"tampered synthetic Raw")
+                assert client.get(task_path, params=scope, headers=_HEADERS).status_code == 503
+                assert client.get(history_path, params=history_scope, headers=_HEADERS).status_code == 503
+                assert client.get(raw_path, params=scope, headers=_HEADERS).status_code == 503
+            finally:
+                f.raw.write_bytes(original)
+            app.state.request_quick_ping_shutdown()
+            assert client.get(task_path, params=scope, headers=_HEADERS).status_code == 403
         app.state.request_quick_ping_shutdown()
         assert app.state.probe_owned_shutdown() == "closed"
 

@@ -428,7 +428,7 @@ def switch_product_child(protected_switch, monkeypatch, tmp_path):
     return f, exercise
 
 
-def test_actual_product_child_switch_loopback_finite_post_get_and_shutdown(switch_product_child, simulated_switch):
+def test_actual_product_child_switch_loopback_finite_post_get_and_shutdown(switch_product_child, simulated_switch, monkeypatch):
     f, exercise = switch_product_child
     port, commands, done = simulated_switch
     asked = []
@@ -451,6 +451,60 @@ def test_actual_product_child_switch_loopback_finite_post_get_and_shutdown(switc
             assert response.json()["count"] == 1
             result = client.get(_PATH, params=f.params, headers=_HEADERS)
             assert result.status_code == 200 and len(result.json()["items"]) == 1
+            # Follow the actual Electron caller's Tasks -> History -> Raw read
+            # sequence while the formal Catalog owns only a Static lease.
+            task_id = response.json()["task_id"]
+            scope = {"site_id": f.params["site_id"], "requested_launch_id": _LAUNCH}
+            task_path = f"/api/v2/integer/collection-tasks/{task_id}"
+            raw_path = f"/api/v2/integer/collection-history/{task_id}/raw"
+            history_path = "/api/v2/integer/collection-history"
+            history_scope = f.params | {"operation": "SWITCH_LLDP"}
+            task = client.get(task_path, params=scope, headers=_HEADERS)
+            assert task.status_code == 200 and task.json()["state"] == "COMPLETED"
+            history = client.get(history_path, params=history_scope, headers=_HEADERS)
+            assert history.status_code == 200 and len(history.json()["items"]) == 1
+            item = history.json()["items"][0]
+            assert str(item["task_id"]) == str(task_id) and item["outcome"] == "OBSERVED"
+            raw = client.get(raw_path, params=scope, headers=_HEADERS)
+            assert raw.status_code == 200 and raw.content == f.raw.read_bytes()
+            assert client.get(task_path, params=scope).status_code == 401
+            unrelated = str(int(task_id) + 1)
+            assert client.get(f"/api/v2/integer/collection-tasks/{unrelated}", params=scope,
+                              headers=_HEADERS).status_code == 403
+            assert client.get(f"/api/v2/integer/collection-history/{unrelated}/raw", params=scope,
+                              headers=_HEADERS).status_code == 403
+            assert client.get(history_path, params=history_scope | {"device_id": "99"},
+                              headers=_HEADERS).status_code == 403
+            assert client.get(history_path, params=history_scope | {"operation": "FIT_AP_OPTICAL"},
+                              headers=_HEADERS).status_code == 403
+            after = str(int(item["observed_at_ns"]) + 1)
+            assert client.get(history_path, params=history_scope | {"after_observed_at_ns": after},
+                              headers=_HEADERS).json()["items"] == []
+
+            # Existing bytes alone are not authority after a domain identity
+            # replacement; force the synthetic NTFS driver to return another
+            # identity on reopen and ensure all readback fails closed.
+            original_pin = product.pin_persistent_windows_root
+
+            @contextmanager
+            def changed_index(path):
+                with original_pin(path) as root:
+                    original_open = root.api.open_checked
+
+                    def open_changed(candidate, *args, **kwargs):
+                        handle, identity = original_open(candidate, *args, **kwargs)
+                        if candidate.name == "tasks.sqlite3":
+                            identity = SimpleNamespace(volume=identity.volume, file_id=b"z"*16)
+                        return handle, identity
+
+                    root.api.open_checked = open_changed
+                    yield root
+
+            with monkeypatch.context() as changed:
+                changed.setattr(product, "pin_persistent_windows_root", changed_index)
+                assert client.get(task_path, params=scope, headers=_HEADERS).status_code == 403
+                assert client.get(history_path, params=history_scope, headers=_HEADERS).status_code == 403
+                assert client.get(raw_path, params=scope, headers=_HEADERS).status_code == 403
         app.state.request_quick_ping_shutdown()
         assert app.state.probe_owned_shutdown() == "closed"
 

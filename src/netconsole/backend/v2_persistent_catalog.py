@@ -358,6 +358,38 @@ def open_v2_persistent_catalog(
             app, enrollment, launch_id, lease_active=site.active, reader=history_index_reader,
         )
 
+        def live_finite_task_evidence(task_id: int):
+            if not site.active():
+                raise RuntimeError("persistent V2 lease ended")
+            exact_readers = (fit_ap_optical_owner, switch_lldp_owner, switch_port_owner, ac_resource_owner)
+            matches = [owner for owner in exact_readers if owner is not None and owner.last_task_id == task_id]
+            if len(matches) != 1:
+                raise PermissionError("live collection readback requires an exact finite owner Task")
+            try:
+                return matches[0].read_collection_evidence(task_id)
+            except (ValueError, sqlite3.DatabaseError):
+                raise RuntimeError("finite collection evidence unavailable") from None
+
+        def live_finite_history(operation: str, device: int, address: int):
+            # A live Static lease is not a site-wide History grant. Only this
+            # launch's finite approved owner's own exact result may be read.
+            bindings = (
+                ("FIT_AP_OPTICAL", fit_ap_optical_owner, "fit_ap_id"),
+                ("SWITCH_LLDP", switch_lldp_owner, "device_id"),
+                ("SWITCH_PORT_INVENTORY", switch_port_owner, "device_id"),
+                ("AC_FIT_AP_RESOURCES", ac_resource_owner, "ac_id"),
+            )
+            matches = [
+                owner for name, owner, field in bindings if name == operation and owner is not None
+                and (getattr(owner.request, field), owner.request.address_id) == (device, address)
+            ]
+            if len(matches) != 1:
+                raise PermissionError("live collection History requires the exact finite owner scope")
+            owner = matches[0]
+            if owner.last_task_id is None:
+                return ()
+            return (live_finite_task_evidence(owner.last_task_id).item,)
+
         @app.get("/api/v2/integer/collection-history")
         def collection_history(
             request: Request, response: Response, site_id: str, requested_launch_id: str, operation: str,
@@ -390,10 +422,24 @@ def open_v2_persistent_catalog(
                     raise ValueError
                 if operation != "SYSLOG" and (device is None or address is None):
                     raise ValueError
-                items = read_collection_history(
-                    site, operation=operation, device_id=device, address_id=address,
-                    after_observed_at_ns=after, before_observed_at_ns=before, limit=limit,
-                )
+                if after:
+                    require_id(after)
+                if before is not None and require_id(before) <= after:
+                    raise ValueError
+                if "history" in site.domains:
+                    items = read_collection_history(
+                        site, operation=operation, device_id=device, address_id=address,
+                        after_observed_at_ns=after, before_observed_at_ns=before, limit=limit,
+                    )
+                else:
+                    items = tuple(
+                        item for item in live_finite_history(operation, device, address)
+                        if item.observed_at_ns >= after and (before is None or item.observed_at_ns < before)
+                    )
+            except PermissionError:
+                raise HTTPException(403, "finite collection History readback not approved", headers=_NO_STORE) from None
+            except (OSError, RuntimeError):
+                raise HTTPException(503, "collection History evidence unavailable", headers=_NO_STORE) from None
             except (TypeError, ValueError, sqlite3.DatabaseError):
                 raise HTTPException(400, "invalid collection History scope", headers=_NO_STORE) from None
             if not site.active():
@@ -419,11 +465,16 @@ def open_v2_persistent_catalog(
             if task is None:
                 raise HTTPException(400, "invalid collection task identity", headers=_NO_STORE)
             try:
-                status = read_collection_task(site, task)
-            except (OSError, sqlite3.DatabaseError, TypeError, ValueError):
+                status = (read_collection_task(site, task) if "tasks" in site.domains
+                          else live_finite_task_evidence(task).task)
+            except PermissionError:
+                raise HTTPException(403, "finite collection Tasks readback not approved", headers=_NO_STORE) from None
+            except (OSError, RuntimeError, sqlite3.DatabaseError, TypeError, ValueError):
                 raise HTTPException(503, "collection task state unavailable", headers=_NO_STORE) from None
             if status is None:
                 raise HTTPException(404, "collection task not found", headers=_NO_STORE)
+            if not site.active():
+                raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
             payload = asdict(status)
             for key in ("task_id", "session_id"):
                 payload[key] = encode_id(payload[key])
@@ -444,11 +495,19 @@ def open_v2_persistent_catalog(
             if task is None:
                 raise HTTPException(400, "invalid collection Raw task identity", headers=_NO_STORE)
             try:
-                item, payload = read_collection_raw(site, task)
+                if "history" in site.domains:
+                    item, payload = read_collection_raw(site, task)
+                else:
+                    evidence = live_finite_task_evidence(task)
+                    item, payload = evidence.item, evidence.payload
+            except PermissionError:
+                raise HTTPException(403, "finite collection Raw readback not approved", headers=_NO_STORE) from None
             except LookupError:
                 raise HTTPException(404, "collection Raw evidence not found", headers=_NO_STORE) from None
-            except (OSError, sqlite3.DatabaseError, TypeError, ValueError):
+            except (OSError, RuntimeError, sqlite3.DatabaseError, TypeError, ValueError):
                 raise HTTPException(503, "collection Raw evidence unavailable", headers=_NO_STORE) from None
+            if not site.active():
+                raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
             headers = dict(_NO_STORE)
             if item.raw_receipt_sha256 is not None:
                 headers.update({

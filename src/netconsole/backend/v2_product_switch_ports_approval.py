@@ -25,6 +25,9 @@ from netconsole.application.rail_transit.v2_switch_host_session import (
     H3cSwitchSession, HostSwitchCredentialProvider, open_native_switch_ssh_session,
 )
 from netconsole.backend.v2_product_fit_ap_credentials import PendingSwitchPortCredential
+from netconsole.backend.v2_product_finite_collection_readback import (
+    ExactFiniteCollectionReadback, pin_collection_indexes, read_exact_finite_collection,
+)
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.core.v2_integer_identity import decode_id, encode_id
 from netconsole.repositories.v2_persistent_catalog import TrustedLiveStaticCatalogEnrollment, TrustedV2CatalogEnrollment
@@ -139,6 +142,7 @@ class ProductSwitchPortOwner:
         self._stop, self._lock, self._used = Event(), Lock(), False
         self._close_unconfirmed = False
         self._last_task_id: int | None = None
+        self._readback: ExactFiniteCollectionReadback | None = None
 
     @property
     def live_static_enrollment(self):
@@ -205,7 +209,11 @@ class ProductSwitchPortOwner:
                 and not self._credential_provider.authorized(dispatch_id)
             ):
                 raise PermissionError("switch port owner already used or stopping")
-            with _hold_native_grant(self._selection, self._receipt, self._grant.launch) as grant, _protected_profile(grant.location.directory) as evidence:
+            with (
+                _hold_native_grant(self._selection, self._receipt, self._grant.launch) as grant,
+                _protected_profile(grant.location.directory) as evidence,
+                ExitStack() as index_hold,
+            ):
                 if grant != self._grant or (evidence.volume_id, evidence.file_id) != (grant.location.volume_id, grant.location.file_id):
                     raise PermissionError("switch port independent approval changed")
                 target = grant.slot.target
@@ -214,6 +222,15 @@ class ProductSwitchPortOwner:
                         current = _read_current_switch_address(static, grant.host_slot.request)
                     if current != (target.approved_address,):
                         raise PermissionError("switch port target role or identity no longer matches Static")
+                    enrollment = grant.slot.reservation.enrollment
+                    index_root = index_hold.enter_context(pin_persistent_windows_root(enrollment.root))
+                    if (index_root.volume_id, index_root.file_id) != (
+                        enrollment.approved_root_volume_id, enrollment.approved_root_file_id,
+                    ):
+                        raise PermissionError("finite collection index root differs from approval")
+                    index_ids = pin_collection_indexes(
+                        index_root, task_site, index_hold, forbidden_ids=grant.data_ids,
+                    )
                     admission = admit_collection_task(
                         task_site, operation="SWITCH_PORT_INVENTORY", session_id=grant.slot.session_id,
                         source_id=target.source_id, generation_id=target.generation_id,
@@ -242,6 +259,11 @@ class ProductSwitchPortOwner:
                             raw_locator=f"switch_port_inventory/session-{grant.slot.session_id}/1.raw",
                             observed_at_ns=time_ns(),
                         )
+                    self._readback = ExactFiniteCollectionReadback(
+                        admission, index_ids, "OBSERVED", count, projection.receipt_sha256,
+                        grant.slot.raw_directory_id, grant.slot.raw_file_id, grant.slot.receipt_file_id,
+                        f"switch_port_inventory/session-{grant.slot.session_id}/1.raw",
+                    )
                     return {"status": "observed", "task_id": encode_id(admission.task_id),
                             "session_id": encode_id(grant.slot.session_id), "count": count,
                             "raw_receipt_sha256": projection.receipt_sha256}
@@ -280,6 +302,38 @@ class ProductSwitchPortOwner:
                     if identity != slot.dynamic_file_id:
                         raise PermissionError("switch port Current Dynamic differs from approval")
                     return read_switch_port_current(site, device_id=device_id, address_id=address_id)
+        finally:
+            self._lock.release()
+
+
+    def read_collection_evidence(self, task_id: int):
+        if not self._lock.acquire(blocking=False):
+            raise RuntimeError("finite collection owner has not drained")
+        try:
+            proof = self._readback
+            if (
+                proof is None or proof.admission.task_id != task_id
+                or self._stop.is_set() or self._close_unconfirmed
+            ):
+                raise PermissionError("finite collection readback requires exact current owner result")
+            with _hold_native_grant(self._selection, self._receipt, self._grant.launch) as grant:
+                if grant != self._grant:
+                    raise PermissionError("finite collection readback grant changed")
+                enrollment = grant.slot.reservation.enrollment
+                with (
+                    _reserve_persistent_v2_collector(
+                        grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id,
+                    ) as site,
+                    pin_persistent_windows_root(enrollment.root) as root,
+                    ExitStack() as held,
+                ):
+                    if (root.volume_id, root.file_id) != (
+                        enrollment.approved_root_volume_id, enrollment.approved_root_file_id,
+                    ):
+                        raise PermissionError("finite collection readback root differs from approval")
+                    return read_exact_finite_collection(
+                        root, site, held, proof=proof, forbidden_ids=grant.data_ids,
+                    )
         finally:
             self._lock.release()
 
