@@ -188,6 +188,20 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
         with self._lock:
             return self._get(dispatch).owner.task_snapshot()
 
+    def control_snapshot(self, scheduler):
+        with self._lock:
+            items = tuple(self._prepared.values())
+        if not items:
+            return None
+        rows = []
+        for item in items:
+            try:
+                rows.append(self._control_status(item, scheduler))
+            except (OSError, RuntimeError, ValueError, DatabaseError):
+                continue
+        latest = items[-1].owner._drain_admission()
+        return {"session_id": encode_id(latest.session_id), "status": "READ" if rows else "UNAVAILABLE", "tasks": rows}
+
     def read_batch_evidence(self, dispatch):
         with self._lock:
             owner = self._get(dispatch).owner
