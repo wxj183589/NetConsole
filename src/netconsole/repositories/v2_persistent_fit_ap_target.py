@@ -39,7 +39,7 @@ def _read_current_fit_ap_address(site: _ReadOnlySite, request: IntegerFitApReque
     source_id, generation_id = request.target.source_id, request.target.generation_id
     # A single statement observes the parent, both bindings and the address in
     # the same Static snapshot. A historical binding must not admit a new run.
-    with closing(site._open("static")) as db, closing(db.execute(
+    with site.transaction_guard(), closing(site._open("static")) as db, closing(db.execute(
         """SELECT a.address
            FROM fit_ap_ac AS relation
            JOIN devices AS ap ON ap.device_id=relation.fit_ap_id

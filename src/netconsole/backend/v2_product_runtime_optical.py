@@ -60,7 +60,7 @@ class RuntimeFitApOpticalOwner(ProductFitApOpticalOwner):
         ):
             raise PermissionError("runtime optical launch changed")
         from netconsole.backend.v2_product_local_source import hold_profile
-        with self._runtime_admission.hold_identity(), hold_profile(self._runtime_admission) as (_, __, identity, file_id):
+        with self._runtime_admission.hold_site(), hold_profile(self._runtime_admission) as (_, __, identity, file_id):
             target = self._runtime_binding.slot.capture.target.target
             if identity is None or identity.state != "COMMITTED" or file_id != self._runtime_admission._local_profile_id or (
                 identity.source_id, identity.generation_id
@@ -162,26 +162,88 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
             raise RuntimeError("optical batch already attached")
         self.batch = ProductOpticalBatch(self,scheduler,lease_active)
 
+    def _blocked_previous(self):
+        from netconsole.backend.v2_product_runtime_mesh import _TERMINAL
+        for item in self._prepared.values():
+            snapshot = item.owner.task_snapshot()
+            if (snapshot["status"] != "READ" or len(snapshot["tasks"]) != 1
+                or snapshot["tasks"][0]["state"] not in _TERMINAL
+                or item.owner.unattended_state in {"BUSY","DRAIN_UNCONFIRMED","NOT_STARTED"}):
+                return True
+        return False
+
     def start_batch(self, request_id, targets):
         with self._lock:
-            if self.batch is None or self._stopping:
-                raise PermissionError("optical batch unavailable")
-            latest = self._latest()
-            if latest and latest.unattended_state in {"BUSY","DRAIN_UNCONFIRMED","NOT_STARTED"}:
-                raise RuntimeError("optical owner not drained")
+            if self.batch is None or self._stopping or self._blocked_previous():
+                raise PermissionError("optical batch unavailable or prior owner not drained")
             self.batch.start(request_id,targets)
 
     def prepare(self, device_id, address_id, request_id):
         with self._lock:
-            if self.batch is not None and self.batch.busy:
+            if self.batch is not None and (self.batch.busy or self.batch.snapshot()["status"] == "drain_unconfirmed"):
                 raise RuntimeError("optical batch owns finite dispatch")
+            if self._blocked_previous():
+                raise RuntimeError("optical owner not drained")
             return super().prepare(device_id,address_id,request_id)
 
-    def prepare_batch_target(self, device_id,address_id,request_id):
+    def prepare_batch_target(self, device_id,address_id,request_id,expected_ac_id):
+        from netconsole.backend.v2_product_runtime_mesh import _MAX_RETAINED, _Prepared, _TERMINAL
+        from netconsole.storage.v2_catalog_operator_receipt import _hex
+        from netconsole.core.v2_integer_identity import require_id
+        require_id(device_id);require_id(address_id);require_id(expected_ac_id)
         with self._lock:
-            if self.batch is None or not self.batch.busy:
-                raise PermissionError("optical batch not active")
-            return super().prepare(device_id,address_id,request_id)
+            if self.batch is None or not self.batch.busy or self._stopping or not _hex(request_id,32) or request_id in self._seen_requests:
+                raise PermissionError("optical batch not active or duplicate dispatch")
+            for item in self._prepared.values():
+                owner = item.owner
+                if owner.unattended_state in {"BUSY","NOT_STARTED","DRAIN_UNCONFIRMED"} and (
+                    item.device_id == device_id or owner._runtime_binding.slot.capture.target.ac_id == expected_ac_id):
+                    raise RuntimeError("same optical AC or target already owns a native task")
+            if len(self._prepared) >= _MAX_RETAINED:
+                stale_id = next((key for key,item in self._prepared.items()
+                    if item.owner.unattended_state not in {"BUSY","NOT_STARTED","DRAIN_UNCONFIRMED"}
+                    and (snapshot:=item.owner.task_snapshot())["status"] == "READ"
+                    and len(snapshot["tasks"]) == 1 and snapshot["tasks"][0]["state"] in _TERMINAL),None)
+                if stale_id is None:
+                    raise RuntimeError("optical owner retention full")
+                del self._prepared[stale_id]
+            self._seen_requests.add(request_id)
+            owner = self._make_owner(device_id,address_id)
+            self._prepared[request_id] = _Prepared(request_id,owner,device_id,address_id)
+            if owner._runtime_binding.slot.capture.target.ac_id != expected_ac_id:
+                owner.request_shutdown()
+                raise PermissionError("optical controller changed before native admission")
+            return owner.pending.scope
+
+    def batch_task_snapshot(self, dispatch):
+        with self._lock:
+            owner = self._get(dispatch).owner
+        return owner.task_snapshot()
+
+    def read_batch_evidence(self, dispatch):
+        import json
+        from netconsole.application.rail_transit.v2_persistent_fit_ap import _fit_ap_optical_rows
+        from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import _power
+        from netconsole.repositories.v2_persistent_collection_tasks import read_collection_raw_evidence
+        from netconsole.repositories.v2_persistent_fit_ap_optical import verify_optical_current_rows
+        with self._lock:
+            owner = self._get(dispatch).owner
+        proof = owner.read_collection_evidence(owner.last_task_id)
+        if proof.item.outcome == "OBSERVED":
+            request=owner._runtime_binding.slot.capture.target
+            with self._admission.hold_site() as (site,_,__):
+                item,payload,receipt=read_collection_raw_evidence(site,owner.last_task_id)
+                if (item,payload)!=(proof.item,proof.payload):
+                    raise PermissionError("optical batch Raw evidence changed")
+                stamp=json.loads(receipt)["observed_at_ns"]
+                rows=tuple((request.fit_ap_id,request.address_id,row["optical_interface_normalized"],
+                            request.ac_id,request.target.source_id,request.target.generation_id,stamp,
+                            _power(row["rx_power"]),_power(row["tx_power"]),item.raw_receipt_sha256)
+                           for row in _fit_ap_optical_rows(payload))
+                if len(rows) != item.fact_count:
+                    raise PermissionError("optical batch Current count differs")
+                verify_optical_current_rows(site,rows)
+        return proof
 
     def request_shutdown(self):
         if self.batch is not None:
@@ -194,7 +256,7 @@ class ProductRuntimeOpticalCoordinator(ProductRuntimeFiniteCoordinator):
 
     @staticmethod
     def _controller_identity(site, ap):
-        with closing(site._open("static")) as db:
+        with site.transaction_guard(), closing(site._open("static")) as db:
             controllers = db.execute(
                 """SELECT ac.device_id FROM fit_ap_ac r
                    JOIN devices ac ON ac.device_id=r.ac_id AND ac.kind='ac' AND ac.retired=0

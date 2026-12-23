@@ -220,17 +220,18 @@ def publish_native_fit_ap_optical(
         root.acl.check(handle, protected=False)
         if f"{int(identity.volume):016x}" != root.volume_id or bytes(identity.file_id).hex() != approval.dynamic_file_id:
             raise ValueError("FIT-AP optical native Dynamic differs from approval")
-        _no_live_journals(dynamic)
-        length = root.api.snapshot_length(handle, 1 << 50)
-        _rollback_header(next(root.api.snapshot_chunks(handle, length), b""))
-        if stop is not None and stop.is_set():
-            raise NativeFitApOpticalDeferred(approval)
-        if not _publish_verified_fit_ap_optical(site, tuple((
-            request.fit_ap_id, request.address_id, row["optical_interface_normalized"], request.ac_id,
-            request.target.source_id, request.target.generation_id, stamp, _power(row["rx_power"]),
-            _power(row["tx_power"]), approval.receipt_sha256,
-        ) for row in rows), stop=stop):
-            raise NativeFitApOpticalDeferred(approval)
+        with site.transaction_guard():
+            _no_live_journals(dynamic)
+            length = root.api.snapshot_length(handle, 1 << 50)
+            _rollback_header(next(root.api.snapshot_chunks(handle, length), b""))
+            if stop is not None and stop.is_set():
+                raise NativeFitApOpticalDeferred(approval)
+            if not _publish_verified_fit_ap_optical(site, tuple((
+                request.fit_ap_id, request.address_id, row["optical_interface_normalized"], request.ac_id,
+                request.target.source_id, request.target.generation_id, stamp, _power(row["rx_power"]),
+                _power(row["tx_power"]), approval.receipt_sha256,
+            ) for row in rows), stop=stop):
+                raise NativeFitApOpticalDeferred(approval)
         return len(rows)
 
 

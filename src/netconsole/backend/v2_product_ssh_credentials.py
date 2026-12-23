@@ -66,7 +66,8 @@ class ProductSshCredentialStore:
         runtime = self._runtime
         receipt, location = runtime.static_receipt, runtime._selection.location
         with runtime.hold_site() as (site, _, __):
-            detail = IntegerCatalog(site).get_device(device_id, after_address_id=address_id - 1 or None, limit=1)
+            with site.transaction_guard():
+                detail = IntegerCatalog(site).get_device(device_id, after_address_id=address_id - 1 or None, limit=1)
             target = detail.addresses.items[0] if detail is not None and detail.addresses.items else None
             if (detail is None or detail.device.retired or target is None or target.address_id != address_id
                     or target.role not in {"PRIMARY", "BACKUP"} or str(ip_address(target.address)) != target.address):

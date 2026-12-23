@@ -1,6 +1,6 @@
 """One explicitly selected FIT-AP group, using the existing finite Task and SSH owners."""
 from dataclasses import dataclass, asdict
-from concurrent.futures import CancelledError, TimeoutError
+from concurrent.futures import CancelledError, wait, FIRST_COMPLETED
 from ipaddress import ip_address
 from sqlite3 import DatabaseError
 from threading import Event, RLock, Thread
@@ -64,8 +64,8 @@ class ProductOpticalBatch:
         self._group = None
         self._status = "idle"
         self._rows = []
-        self._pending = None
-        self._dispatch = None
+        self._pending = {}
+        self._dispatch = {}
 
     @property
     def busy(self):
@@ -99,10 +99,10 @@ class ProductOpticalBatch:
             if group is not None and self._group != group:
                 raise PermissionError("optical group scope changed")
             self._stop.set()
-            pending, dispatch = self._pending, self._dispatch
-        if pending is not None:
-            self.scheduler.cancel_pending(*pending)
-        if dispatch is not None:
+            pending, dispatches = list(self._pending.values()), list(self._dispatch.values())
+        for job, future, _ in pending:
+            self.scheduler.cancel_pending(job,future)
+        for dispatch in dispatches:
             try:
                 self.coordinator.cancel(dispatch)
             except (OSError, RuntimeError, ValueError, DatabaseError):
@@ -119,7 +119,8 @@ class ProductOpticalBatch:
     def _validate_target(self, target):
         # Same current registered relation and exact selected role/address.
         with self.runtime.hold_site() as (site, _, __):
-            detail = IntegerCatalog(site).get_device(int(target.device_id), limit=500)
+            with site.transaction_guard():
+                detail = IntegerCatalog(site).get_device(int(target.device_id), limit=500)
             if (detail is None or detail.device.kind != "fit_ap" or detail.device.retired
                 or detail.controller_id != int(target.ac_id) or detail.addresses.has_more):
                 raise PermissionError("optical target relationship changed")
@@ -155,11 +156,7 @@ class ProductOpticalBatch:
                 return
             with self._lock:
                 self._status = "running"
-            for index, target in enumerate(targets):
-                if self._stop.is_set() or not self.lease_active():
-                    break
-                if not self._submit(index,target,keys[index],store):
-                    break
+            self._run_waves(targets,keys,store)
         except (OSError, RuntimeError, ValueError, DatabaseError):
             pass
         finally:
@@ -177,8 +174,78 @@ class ProductOpticalBatch:
                     self._status = "cancelled"
                 else:
                     self._status = "partial"
-                self._pending = self._dispatch = None
+                self._pending.clear()
+                self._dispatch.clear()
                 self._active = False
+
+    def _run_waves(self,targets,keys,store):
+        remaining=list(range(len(targets)))
+        active={}
+        halted=False
+        try:
+            while remaining or active:
+                if self._stop.is_set() or not self.lease_active():
+                    halted=True
+                # Distinct AC/target groups only. Retain admitted futures,
+                # regardless of later admission failure.
+                while not halted and remaining and len(active)<2:
+                    acs={targets[i].ac_id for i in active}
+                    pos=next((p for p,i in enumerate(remaining) if targets[i].ac_id not in acs),None)
+                    if pos is None:
+                        break
+                    index=remaining.pop(pos)
+                    queued=self._submit(index,targets[index],keys[index],store)
+                    if queued is None:
+                        halted=True
+                        break
+                    active[index]=queued
+                if not active:
+                    break
+                # Stop expired/unsubmitted work only. Running owners continue
+                # until native closure, preserving every durable receipt.
+                for index,(job,future,deadline) in tuple(active.items()):
+                    if self._stop.is_set() or monotonic()>=deadline:
+                        self.scheduler.cancel_pending(job,future)
+                wait([future for _,future,_ in active.values()],timeout=.05,return_when=FIRST_COMPLETED)
+                for index,(job,future,_) in tuple(active.items()):
+                    if not future.done():
+                        continue
+                    try:
+                        if not future.result():
+                            halted=True
+                    except CancelledError:
+                        self._change(index,state="not_submitted",reason="stopped_or_expired_before_dispatch")
+                        halted=True
+                    except (OSError,RuntimeError,ValueError,DatabaseError):
+                        # Scheduler resource rejection before command is not
+                        # a started Task. A native dispatch exception remains
+                        # unconfirmed, never converted to a clean idle slot.
+                        with self._lock:
+                            state=self._rows[index]["state"]
+                        self._change(index,state="not_submitted" if state=="queued" else "drain_unconfirmed",
+                                     reason="resource_or_dispatch_unconfirmed")
+                        halted=True
+                    finally:
+                        del active[index]
+                        with self._lock:
+                            self._pending.pop(index,None)
+                if halted:
+                    for job,future,_ in active.values():
+                        self.scheduler.cancel_pending(job,future)
+        finally:
+            # A coordinator exception must never abandon an already admitted
+            # native task. Signal cancellation and join exact futures.
+            for index,(job,future,_) in active.items():
+                self.scheduler.cancel_pending(job,future)
+                try:
+                    future.result()
+                except (CancelledError,OSError,RuntimeError,ValueError,DatabaseError):
+                    with self._lock:
+                        if self._rows[index]["state"] in ("running","preparing"):
+                            self._rows[index].update(state="drain_unconfirmed",reason="group_exception")
+                finally:
+                    with self._lock:
+                        self._pending.pop(index,None)
 
     def _submit(self, index, target, key, store):
         device, address = self._ids(target)
@@ -189,28 +256,16 @@ class ProductOpticalBatch:
                 return False
             return self._capture(index,target,key,store)
         self._change(index,state="queued")
-        admission, future = self.scheduler.submit(job, f"{self.runtime.enrollment.site_id}:{device}", run, estimated_raw_bytes=_RAW_LIMIT, exclusive=True)
+        admission, future = self.scheduler.submit(job, f"{self.runtime.enrollment.site_id}:{device}", run, estimated_raw_bytes=_RAW_LIMIT)
         if admission != ScheduleAdmission.ACCEPTED or future is None:
             self._change(index,state="not_submitted",reason="scheduler_unavailable")
-            return False
+            return None
+        queued=(job,future,deadline)
         with self._lock:
-            self._pending = (job,future)
+            self._pending[index]=queued
         if self._stop.is_set():
             self.scheduler.cancel_pending(job,future)
-        try:
-            try:
-                return future.result(timeout=max(0,deadline-monotonic()))
-            except TimeoutError:
-                if self.scheduler.cancel_pending(job,future):
-                    self._change(index,state="not_submitted",reason="queue_expired")
-                    return False
-                return future.result()
-        except CancelledError:
-            self._change(index,state="not_submitted",reason="stopped_before_dispatch")
-            return False
-        finally:
-            with self._lock:
-                self._pending = None
+        return queued
 
     def _capture(self,index,target,key,store):
         dispatch = token_hex(16)
@@ -220,10 +275,10 @@ class ProductOpticalBatch:
             if self._credential_key(store,target)[0] != key or self._stop.is_set():
                 raise PermissionError("optical selected credential changed")
             self._change(index,state="preparing")
-            scope = self.coordinator.prepare_batch_target(device,address,dispatch)
+            scope = self.coordinator.prepare_batch_target(device,address,dispatch,int(target.ac_id))
             prepared = True
             with self._lock:
-                self._dispatch = dispatch
+                self._dispatch[index] = dispatch
             if (scope.get("fit_ap_id"),scope.get("address_id"),scope.get("ac_id"),scope.get("role"),scope.get("address")) != (
                 target.device_id,target.address_id,target.ac_id,target.role,target.address
             ) or not self.lease_active():
@@ -239,9 +294,9 @@ class ProductOpticalBatch:
                 self.coordinator.run(device,address,dispatch_id=dispatch)
             except NativeFitApOpticalDeferred:
                 pass
-            task = self.coordinator.latest_task_id(device,address)
-            proof = self.coordinator.read_collection_evidence(task)
+            proof = self.coordinator.read_batch_evidence(dispatch)
             item = proof.item
+            task = item.task_id
             if item.outcome not in ("OBSERVED","RAW_ONLY") or (item.device_id,item.address_id,item.role) != (device,address,target.role):
                 raise PermissionError("optical exact terminal evidence differs")
             self._change(index,state=item.outcome.lower(),task_id=str(task),session_id=str(item.session_id),
@@ -250,7 +305,7 @@ class ProductOpticalBatch:
         except (OSError, RuntimeError, ValueError, DatabaseError):
             state, facts = "failed", {}
             if prepared:
-                snapshot = self.coordinator.task_snapshot()
+                snapshot = self.coordinator.batch_task_snapshot(dispatch)
                 task = snapshot["tasks"][0] if snapshot and snapshot["status"] == "READ" and len(snapshot["tasks"]) == 1 else None
                 if task:
                     facts = {"task_id":task["task_id"],"session_id":task["session_id"]}
@@ -269,7 +324,7 @@ class ProductOpticalBatch:
             return False
         finally:
             with self._lock:
-                self._dispatch = None
+                self._dispatch.pop(index,None)
 
 
 def optical_batch_private_command(message, *, coordinator, site_id, launch_id, running, output):
