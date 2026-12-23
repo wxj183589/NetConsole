@@ -16,10 +16,12 @@ from netconsole.application.rail_transit import v2_persistent_history_index as a
 from netconsole.backend import v2_persistent_history_index as backend
 from netconsole.backend import v2_product_history_index_approval as host
 from netconsole.backend.desktop_session import DesktopSessionMiddleware
-from netconsole.core.v2_history_index_scope import HistoryIndexSelection, history_epoch_millis
+from netconsole.core.v2_history_index_scope import HistoryIndexCursor, HistoryIndexSelection, history_epoch_millis
 from netconsole.repositories.v2_integer_foundation import _HISTORY_RECEIVED_MS, _build_integer_site
 from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
-from netconsole.repositories.v2_persistent_history_index import HistoryIndexUnavailable, read_history_index
+from netconsole.repositories.v2_persistent_history_index import (
+    HistoryIndexCursorInvalid, HistoryIndexUnavailable, read_history_index,
+)
 from test_v2_product_heartbeat_approval import _product_fixture
 
 _START = "2026-12-22T00:00:00.000Z"
@@ -245,3 +247,101 @@ def test_history_timestamp_parts_refuse_ambiguous_or_invalid_time(value):
     for derive in (_history_timestamp_parts, history_epoch_millis, history_utc_millis):
         with pytest.raises(ValueError):
             derive(value)
+
+
+@pytest.mark.parametrize("kind", ["HEARTBEAT", "QUICK_PING"])
+def test_history_index_cursor_cannot_skip_malformed_committed_metadata(tmp_path, kind):
+    folder = tmp_path / "12"
+    folder.mkdir()
+    _build_integer_site(folder, 12, include_formal_quick_ping=True, include_formal_heartbeat=True)
+    path = folder / "history.sqlite3"
+    _seed(path)
+    # For Heartbeat the SQL expression accepts an explicit-looking but invalid
+    # -00:00 offset. For Quick Ping the schema length check accepts a non-hex
+    # launch id. Ordinary readback refuses these rows, so a fabricated cursor
+    # naming either one must not bypass that same validation.
+    with closing(sqlite3.connect(path)) as db, db:
+        if kind == "HEARTBEAT":
+            db.execute("UPDATE heartbeat_facts SET received_at=? WHERE run_id=9 AND sequence=1",
+                       ("2026-12-22T00:00:00.000-00:00",))
+        else:
+            db.execute("UPDATE quick_ping_facts SET launch_id=? WHERE session_id=9 AND probe_sequence=0", ("g" * 32,))
+    before = path.read_bytes()
+    site = _ReadOnlySite(folder, 12, Event())
+    selection = _selection(kind)
+    with pytest.raises(ValueError):
+        read_history_index(site, selection, limit=2)
+    cursor = HistoryIndexCursor(_START, 9, 1 if kind == "HEARTBEAT" else 0)
+    with pytest.raises(HistoryIndexCursorInvalid, match="not a committed selected observation"):
+        read_history_index(site, selection, after=cursor, limit=2)
+    assert path.read_bytes() == before
+
+
+def test_history_index_does_not_return_page_if_lease_ends_after_query(tmp_path, monkeypatch):
+    from netconsole.repositories import v2_persistent_history_index as repository
+
+    folder = tmp_path / "12"
+    folder.mkdir()
+    _build_integer_site(folder, 12, include_formal_heartbeat=True)
+    path = folder / "history.sqlite3"
+    _seed(path, both=False)
+    site = _ReadOnlySite(folder, 12, Event())
+    query = repository._read_page
+
+    def end_lease(*args):
+        result = query(*args)
+        site.closed.set()
+        return result
+
+    monkeypatch.setattr(repository, "_read_page", end_lease)
+    with pytest.raises(HistoryIndexUnavailable, match="lease ended"):
+        read_history_index(site, _selection())
+
+
+@pytest.mark.parametrize("kind", ["HEARTBEAT", "QUICK_PING"])
+def test_dense_equal_time_history_continuation_seeks_integer_suffix(tmp_path, monkeypatch, kind):
+    # Deep pages within one timestamp are a different workload from wide
+    # time-window index benchmarks. Count SQLite VM instruction callbacks,
+    # not wall time, to verify the query does not scan the old tie prefix.
+    folder = tmp_path / "12"
+    folder.mkdir()
+    _build_integer_site(folder, 12, include_formal_heartbeat=True, include_formal_quick_ping=True)
+    path = folder / "history.sqlite3"
+    stamp = "2026-12-22T00:00:00.000+00:00"
+    later = "2026-12-22T00:00:00.001+00:00"
+    with closing(sqlite3.connect(path)) as db, db:
+        if kind == "HEARTBEAT":
+            db.executemany("INSERT INTO heartbeat_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                           (_hb(i, 1, stamp if i <= 20_000 else later) for i in range(1, 20_003)))
+        else:
+            db.executemany("INSERT INTO quick_ping_facts VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                           (_qp(i, 0, stamp if i <= 20_000 else later) for i in range(1, 20_003)))
+        db.execute("ANALYZE")
+    before = path.read_bytes()
+    site = _ReadOnlySite(folder, 12, Event())
+    callbacks = 0
+    original_open = _ReadOnlySite._open
+
+    def count_step():
+        nonlocal callbacks
+        callbacks += 1
+        return 0
+
+    def instrumented_open(self, store):
+        db = original_open(self, store)
+        db.set_progress_handler(count_step, 100)
+        return db
+
+    monkeypatch.setattr(_ReadOnlySite, "_open", instrumented_open)
+    selection = _selection(kind)
+    cursor = HistoryIndexCursor(_START, 19_990, 1 if kind == "HEARTBEAT" else 0)
+    page, more = read_history_index(site, selection, after=cursor, limit=8)
+    assert more and [item.collection_id for item in page] == list(range(19_991, 19_999))
+    assert callbacks < 100  # generous 10k VM step cap; old range filter takes >300k
+    callbacks = 0
+    last, more = read_history_index(site, selection, after=page[-1].cursor(), limit=4)
+    assert not more and [item.collection_id for item in last] == [19_999, 20_000, 20_001, 20_002]
+    assert [item.received_utc for item in last] == [_START, _START, "2026-12-22T00:00:00.001Z", "2026-12-22T00:00:00.001Z"]
+    assert callbacks < 100
+    assert read_history_index(site, selection, after=last[-1].cursor()) == ((), False)
+    assert path.read_bytes() == before

@@ -72,54 +72,73 @@ def _item_from_row(row):
     return HistoryIndexItem(*row[:9], utc, *row[10:])
 
 
+def _validate_item(row, site_id, selection):
+    item = _item_from_row(row)
+    for value in (item.collection_id, item.site_id, item.source_id, item.generation_id,
+                  item.device_id, item.address_id):
+        require_id(value)
+    if item.task_id is not None:
+        require_id(item.task_id)
+    item.cursor().validate(selection)
+    if (
+        item.site_id != site_id or (item.device_id, item.address_id, item.role)
+        != (selection.device_id, selection.address_id, selection.role)
+        or (selection.kind == "QUICK_PING" and (
+            item.task_id is None or type(item.capture_launch_id) is not str
+            or len(item.capture_launch_id) != 32 or any(c not in "0123456789abcdef" for c in item.capture_launch_id)
+        ))
+    ):
+        raise ValueError("committed History metadata differs from approved target or time")
+    return item
+
+
 def _read_page(db, site_id, selection, after, limit):
     _verify_index(db, selection)
     table, index, _ddl, key, seq, task, launch = _KINDS[selection.kind]
+    columns = (f"{key},{seq},site_id,source_id,generation_id,device_id,address_id,role,"
+               f"received_at,{_HISTORY_RECEIVED_MS},{task},{launch}")
     source = f"FROM {table} INDEXED BY {index} WHERE device_id=? AND address_id=? AND role=?"
     args = (selection.device_id, selection.address_id, selection.role)
     # No silent omission of timestamps SQLite cannot normalize for this target.
     if db.execute(f"SELECT 1 {source} AND {_HISTORY_RECEIVED_MS} IS NULL LIMIT 1", args).fetchone():
         raise HistoryIndexUnavailable("selected History has unindexable receive timestamps")
-    window = f" AND {_HISTORY_RECEIVED_MS}>=? AND {_HISTORY_RECEIVED_MS}<?"
     start, end = (history_epoch_millis(value) for value in (selection.received_from, selection.received_before))
-    bounds = (*args, start, end)
+    comparison = ">="
+    rows = []
     if after is not None:
         after.validate(selection)
         cursor = (history_epoch_millis(after.received_utc), after.collection_id, after.sequence)
-        if db.execute(
-            f"SELECT site_id {source} AND ({_HISTORY_RECEIVED_MS},{key},{seq})=(?,?,?) LIMIT 2",
+        cursor_rows = db.execute(
+            f"SELECT {columns} {source} AND ({_HISTORY_RECEIVED_MS},{key},{seq})=(?,?,?) LIMIT 2",
             (*args, *cursor),
-        ).fetchall() != [(site_id,)]:
-            raise HistoryIndexCursorInvalid("History cursor is not a committed selected observation")
-        window += f" AND ({_HISTORY_RECEIVED_MS},{key},{seq})>(?,?,?)"
-        # Seek the expression index at the cursor's timestamp, not the
-        # beginning of the original window; tie-break by exact integer IDs.
-        bounds = (*args, cursor[0], end, *cursor)
-    rows = db.execute(
-        f"SELECT {key},{seq},site_id,source_id,generation_id,device_id,address_id,role,"
-        f"received_at,{_HISTORY_RECEIVED_MS},{task},{launch} {source}{window}"
-        f" ORDER BY {_HISTORY_RECEIVED_MS},{key},{seq} LIMIT ?", (*bounds, limit + 1),
-    ).fetchall()
-    items = []
-    for row in rows:
-        item = _item_from_row(row)
-        for value in (item.collection_id, item.site_id, item.source_id, item.generation_id,
-                      item.device_id, item.address_id):
-            require_id(value)
-        if item.task_id is not None:
-            require_id(item.task_id)
-        item.cursor().validate(selection)
-        if (
-            item.site_id != site_id or (item.device_id, item.address_id, item.role)
-            != (selection.device_id, selection.address_id, selection.role)
-            or (selection.kind == "QUICK_PING" and (
-                item.task_id is None or type(item.capture_launch_id) is not str
-                or len(item.capture_launch_id) != 32 or any(c not in "0123456789abcdef" for c in item.capture_launch_id)
-            ))
-        ):
-            raise ValueError("committed History metadata differs from approved target or time")
-        items.append(item)
-    return tuple(items[:limit]), len(items) > limit
+        ).fetchall()
+        try:
+            # The expression key alone is not evidence that a persisted row
+            # would have passed first-page validation. SQLite may normalize
+            # unsupported timestamp text; an invalid capture identity must
+            # not be skipped by fabricating a cursor for that key either.
+            if len(cursor_rows) != 1 or _validate_item(cursor_rows[0], site_id, selection).cursor() != after:
+                raise ValueError("History cursor differs from committed selected observation")
+        except (TypeError, ValueError, OverflowError):
+            raise HistoryIndexCursorInvalid("History cursor is not a committed selected observation") from None
+        # SQLite's expression-index range search cannot directly seek the
+        # trailing integer tuple under a timestamp range condition. For a
+        # dense equal-time group, that can repeatedly scan the entire group
+        # prefix. First seek the same-ms suffix with equality on the time
+        # expression (no temporary sort), then fill from later milliseconds.
+        rows = db.execute(
+            f"SELECT {columns} {source} AND {_HISTORY_RECEIVED_MS}=? AND ({key},{seq})>(?,?)"
+            f" ORDER BY {key},{seq} LIMIT ?", (*args, *cursor, limit + 1),
+        ).fetchall()
+        start, comparison = cursor[0], ">"
+    remaining = limit + 1 - len(rows)
+    if remaining:
+        rows.extend(db.execute(
+            f"SELECT {columns} {source} AND {_HISTORY_RECEIVED_MS}{comparison}? AND {_HISTORY_RECEIVED_MS}<?"
+            f" ORDER BY {_HISTORY_RECEIVED_MS},{key},{seq} LIMIT ?", (*args, start, end, remaining),
+        ).fetchall())
+    items = tuple(_validate_item(row, site_id, selection) for row in rows)
+    return items[:limit], len(items) > limit
 
 
 def read_history_index(site, selection, *, after=None, limit=32):
@@ -131,4 +150,7 @@ def read_history_index(site, selection, *, after=None, limit=32):
     with closing(site._open("history")) as db:
         db.execute("PRAGMA trusted_schema=OFF")
         db.execute("BEGIN")
-        return _read_page(db, site.site_id, selection, after, limit)
+        page = _read_page(db, site.site_id, selection, after, limit)
+        if not site.active():
+            raise HistoryIndexUnavailable("persistent History metadata lease ended during read")
+        return page
