@@ -851,3 +851,28 @@ it('retains two explicitly selected addresses for one exact multi-address save, 
   expect(wrapper.find('[aria-label="多地址连续时间范围导出"]').exists()).toBe(false)
   wrapper.unmount()
 })
+
+it('merges two independently queried addresses by actual received time and preserves original detail target',async()=>{
+  mocks.ready.mockResolvedValue({...wire,status:'ready',profile:'persistent-readonly',model:'netconsole-v2-integer',schema_version:1,enrolled_history_read:true})
+  mocks.detail.mockResolvedValue({...wire,device,addresses:{items:[{address_id:13,address:'10.0.0.3',role:'BACKUP'},{address_id:14,address:'10.0.0.4',role:'PRIMARY'}],has_more:false,next_cursor:null}})
+  mocks.index.mockImplementation(async selection=>({items:[{...row,address_id:Number(selection.addressId),role:selection.role,
+    received_utc:selection.addressId==='13'?'2026-12-21T00:00:00.123Z':'2026-12-21T00:00:00.001Z',
+    received_at:selection.addressId==='13'?row.received_at:'2026-12-21T08:00:00.001+08:00'}],has_more:false,next_cursor:null}))
+  const wrapper=open();await flushPromises()
+  wrapper.findAllComponents({name:'ElSelect'})[1]!.vm.$emit('update:modelValue','17');await flushPromises()
+  wrapper.findAllComponents({name:'ElSelect'})[2]!.vm.$emit('update:modelValue','13');await flushPromises()
+  const button=(label:string)=>wrapper.findAll('button').find(item=>item.text()===label)!
+  await button('加入多地址范围').trigger('click')
+  wrapper.findAllComponents({name:'ElSelect'})[2]!.vm.$emit('update:modelValue','14');await flushPromises()
+  await button('加入多地址范围').trigger('click')
+  wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]);await flushPromises()
+  await button('查询多地址时间轴').trigger('click');await flushPromises()
+  expect(mocks.index).toHaveBeenCalledTimes(2)
+  const axis=wrapper.get('[aria-label="多地址接收时间轴"]')
+  expect(axis.findAll('li').map(r=>r.text())).toEqual([expect.stringContaining('10.0.0.4'),expect.stringContaining('10.0.0.3')])
+  await axis.findAll('li')[1]!.get('button').trigger('click');await flushPromises()
+  expect(mocks.facts).toHaveBeenCalledWith('19',binding.launchId,'6','8',expect.objectContaining({priorLaunchId:row.capture_launch_id}))
+  siteContextState.value='switching';await flushPromises()
+  expect(wrapper.find('[aria-label="多地址接收时间轴"]').exists()).toBe(false)
+  wrapper.unmount()
+})
