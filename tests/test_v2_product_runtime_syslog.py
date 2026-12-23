@@ -160,6 +160,38 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
         assert events["MESH_ACTIVELINK_SWITCH"]["peer_radio_mac"]=="0200-0000-00a1"
         assert events[None]["state"]=="UNSUPPORTED"
         assert all(item["origin"]=="NATIVE_CAPTURE" for item in items)
+        from datetime import UTC, datetime
+        import base64
+        from hashlib import sha256
+        export_scope={"site_id":params["site_id"],"requested_launch_id":params["requested_launch_id"],
+                      "device_id":"11","address_id":"22","role":"BACKUP",
+                      "from_at":datetime.fromtimestamp(low//1_000_000 / 1000,UTC).isoformat(timespec="milliseconds").replace("+00:00","Z"),
+                      "before_at":datetime.fromtimestamp((high//1_000_000+1)/1000,UTC).isoformat(timespec="milliseconds").replace("+00:00","Z"),
+                      "event_type":"WMESH_ALL","format":"json"}
+        path="/api/v2/integer/history-index/wmesh-event-export"
+        data=client.get(path,params=export_scope,headers=headers)
+        assert data.status_code==200,data.text
+        assert int(data.headers["content-length"])==len(data.content)
+        doc=data.json()
+        assert doc["summary"]=={"scanned_committed_rows":4,"matched_rows":3,"complete_selected_committed_range":True}
+        assert {row["radio_event"]["event_type"] for row in doc["items"]}=={"MESH_LINKUP","MESH_LINKDOWN","MESH_ACTIVELINK_SWITCH"}
+        assert {base64.b64decode(row["original_payload_base64"]) for row in doc["items"]}=={datagrams[0],datagrams[1],streams[0]}
+        assert all(sha256(base64.b64decode(row["original_payload_base64"])).hexdigest()==row["raw_sha256"] for row in doc["items"])
+        filtered=client.get(path,params=export_scope|{"event_type":"MESH_LINKUP","mac":"0200-0000-0001","mac_field":"PEER"},headers=headers)
+        assert filtered.status_code==200 and filtered.json()["summary"]["matched_rows"]==1
+        assert client.get(path,params=export_scope|{"role":"PRIMARY"},headers=headers).status_code==403
+        assert client.get(path,params=export_scope|{"device_id":"99"},headers=headers).status_code==403
+        from netconsole.backend import v2_wmesh_event_export as wmesh_export
+        with monkeypatch.context() as patch:
+            patch.setattr(wmesh_export,"_PAGE",2)
+            paged=client.get(path,params=export_scope,headers=headers)
+            assert paged.status_code==200 and paged.content==data.content
+            patch.setattr(wmesh_export,"_MAX_SCAN",2)
+            assert client.get(path,params=export_scope,headers=headers).status_code==409
+            patch.setattr(wmesh_export,"_MAX_SCAN",4096)
+            patch.setattr(wmesh_export,"_MAX_BYTES",100)
+            assert client.get(path,params=export_scope,headers=headers).status_code==409
+
         raw_path = leaf/"raw"/"syslog"/f"run-{run_ids[0]}-session-{run_ids[0]}-stream-{run_ids[0]}"/"1.raw"
         original = raw_path.read_bytes()
         from datetime import UTC, datetime, timedelta

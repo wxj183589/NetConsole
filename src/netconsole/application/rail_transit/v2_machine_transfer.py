@@ -1003,7 +1003,7 @@ _SYSLOG_RETURN_FIELDS=("session_id","raw_stream_id","sequence","run_id","segment
     "message","reported_time_text","device_time_with_offset","device_id","address_id","mapping_state")
 
 
-def _verified_return_syslog(fact,payload,*,site_id,source_id,generation_id,include_radio_events=False):
+def _verified_return_syslog(fact,payload,*,site_id,source_id,generation_id,include_radio_events=False,include_original_payloads=False):
     """Validate source allocation, sealed segment, acknowledged close and exact parsed Facts."""
     import base64
     from types import SimpleNamespace
@@ -1066,7 +1066,10 @@ def _verified_return_syslog(fact,payload,*,site_id,source_id,generation_id,inclu
         from netconsole.services.local_network_services.v2_syslog_radio_event import classify_verified_syslog_radio_event
         events=tuple(classify_verified_syslog_radio_event(envelope.payload,parsed=row[13]=="PARSED")
                      for row,(envelope,_proof) in zip(rows,verified,strict=True))
-        return tuple(rows),raw,receipt,packet,events
+        result=(tuple(rows),raw,receipt,packet,events)
+        if include_original_payloads:
+            result+=(tuple(envelope.payload for envelope,_proof in verified),)
+        return result
     return tuple(rows),raw,receipt,packet
 
 
@@ -2056,8 +2059,8 @@ def _next_syslog_return_session(host):
     return require_id(high+1)
 
 
-def _mapped_syslog_return_rows(host,fact,payload,*,session,source_id,generation_id,receipt_sha,saved_mapping=None,include_radio_events=False):
-    verified=_verified_return_syslog(fact,payload,site_id=host.site_id,source_id=source_id,generation_id=generation_id,include_radio_events=include_radio_events)
+def _mapped_syslog_return_rows(host,fact,payload,*,session,source_id,generation_id,receipt_sha,saved_mapping=None,include_radio_events=False,include_original_payloads=False):
+    verified=_verified_return_syslog(fact,payload,site_id=host.site_id,source_id=source_id,generation_id=generation_id,include_radio_events=include_radio_events,include_original_payloads=include_original_payloads)
     original=verified[0]
     result=[]; mappings={}
     if saved_mapping is not None and (type(saved_mapping) is not list or len(saved_mapping)!=len(original)):
@@ -2088,7 +2091,7 @@ def _mapped_syslog_return_rows(host,fact,payload,*,session,source_id,generation_
                 if saved_mapping is not None and saved_mapping[i-1]!=list(identity):
                     raise ValueError("returned Syslog unknown source mapping was changed")
             result.append((session,session,i,session,1,*row[5:11],receipt_sha,*row[12:19],*identity))
-    return (tuple(result),verified[-1]) if include_radio_events else tuple(result)
+    return (tuple(result),*verified[4:]) if include_radio_events else tuple(result)
 
 
 def _check_completed_syslog_return(host,package_id,fact,payload,record,*,source_id,generation_id):
@@ -2110,7 +2113,7 @@ def _check_completed_syslog_return(host,package_id,fact,payload,record,*,source_
         raise ValueError("returned Syslog saved mapped Facts differ")
 
 
-def read_imported_syslog_segment(site,root,held,*,run_id,session_id,stream_id,segment_id,include_radio_events=False):
+def read_imported_syslog_segment(site,root,held,*,run_id,session_id,stream_id,segment_id,include_radio_events=False,include_original_payloads=False):
     """Exact mapped host segment; never infer a local native Syslog allocation."""
     from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
     from netconsole.repositories.v2_persistent_collection_tasks import _read_completed_raw_binding
@@ -2167,11 +2170,11 @@ def read_imported_syslog_segment(site,root,held,*,run_id,session_id,stream_id,se
     if _returned_raw_evidence(matches[0]["package_id"],fact,payload,syslog_mapping=mapping)!=(locator,receipt):
         raise ValueError("imported Syslog wrapper differs from its original segment")
     projected=_mapped_syslog_return_rows(site,fact,payload,session=session_id,source_id=source,generation_id=generation,
-                                    receipt_sha=digest,saved_mapping=mapping,include_radio_events=include_radio_events)
-    rows,events=projected if include_radio_events else (projected,None)
+                                    receipt_sha=digest,saved_mapping=mapping,include_radio_events=include_radio_events,include_original_payloads=include_original_payloads)
+    rows=projected[0] if include_radio_events else projected
     if _read_verified_syslog_facts(site,tuple(row[:-3] for row in rows))!=rows or not site.active():
         raise ValueError("imported Syslog persisted Facts differ")
-    return (bound,rows,payload,receipt,events) if include_radio_events else (bound,rows,payload,receipt)
+    return (bound,rows,payload,receipt,*projected[1:]) if include_radio_events else (bound,rows,payload,receipt)
 
 
 def _check_completed_return(site, host, package_id, fact, payload, record, *, source_id, generation_id):

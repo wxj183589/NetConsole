@@ -228,6 +228,11 @@ export class BackendDownloadManager {
         )) {
           throw new DownloadFailure('FILE_INTEGRITY_MISMATCH', '设备档案文件长度或格式未能核实。')
         }
+        if (route === 'v2_wmesh_event' && (
+          !response.headers.has('content-length') || exactSize === undefined || exactSize > 32 * 1024 * 1024
+          || response.headers.get('content-type')?.split(';',1)[0].trim().toLowerCase() !== 'application/json'
+        )) throw new DownloadFailure('FILE_INTEGRITY_MISMATCH','事件导出文件长度或格式未能核实。')
+
       } catch (cause) {
         await response.body.cancel().catch(() => undefined)
         throw cause
@@ -501,6 +506,7 @@ function downloadRouteCategory(apiPath: string): string {
   if (apiPath.startsWith('/api/rail-transit/mesh-analysis/')) return 'mesh_analysis'
   if (apiPath === '/api/v2/integer/catalog/device-archive/export') return 'v2_device_archive'
   if (apiPath === '/api/v2/integer/unattended/history/export') return 'v2_unattended_history'
+  if (apiPath === '/api/v2/integer/history-index/wmesh-event-export') return 'v2_wmesh_event'
   return 'api'
 }
 

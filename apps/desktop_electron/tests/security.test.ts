@@ -278,3 +278,12 @@ it('only admits the bounded native archive CSV endpoint and exact site/launch/fi
   }
   expect(() => validateBackendDownloadRequest({...valid,suggestedName:'archive.json'})).toThrow()
 })
+
+it('accepts only bounded exact selected WMESH event range downloads',()=>{
+  const query={site_id:'19',requested_launch_id:'a'.repeat(32),device_id:'17',address_id:'14',role:'BACKUP',from_at:'2026-12-21T00:00:00.000Z',before_at:'2026-12-22T00:00:00.000Z',event_type:'WMESH_ALL',format:'json',mac:'0200-0000-0001'}
+  const request={apiPath:'/api/v2/integer/history-index/wmesh-event-export',query,suggestedName:'events.json'}
+  expect(validateBackendDownloadRequest(request)).toMatchObject({query})
+  for(const invalid of [{...query,device_id:''},{...query,role:'ALL'},{...query,before_at:'2026-12-23T00:00:00.000Z'},{...query,mac:'0200'},{...query,event_type:'MR_LOG'},{...query,scope:'site'}])
+    expect(()=>validateBackendDownloadRequest({...request,query:invalid})).toThrow()
+  expect(()=>validateBackendDownloadRequest({...request,suggestedName:'events.csv'})).toThrow()
+})

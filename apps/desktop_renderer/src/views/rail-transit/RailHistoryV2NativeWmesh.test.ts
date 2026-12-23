@@ -7,12 +7,12 @@ import RailHistoryV2View from './RailHistoryV2View.vue'
 import GroundArchiveWmeshSwitches from './GroundArchiveWmeshSwitches.vue'
 
 const binding = { siteId: '41', launchId: 'a'.repeat(32) }
-const runtime = vi.hoisted(() => ({ binding: undefined as { siteId: string; launchId: string } | undefined, clipboard: vi.fn(async (_text: string) => ({ success: true })), collect: vi.fn(async (_request: unknown) => ({ status: 'observed' as const })), mrApproved: false }))
+const runtime = vi.hoisted(() => ({ binding: undefined as { siteId: string; launchId: string } | undefined, download:vi.fn(async (_request:unknown)=>({status:'saved' as const})), clipboard: vi.fn(async (_text: string) => ({ success: true })), collect: vi.fn(async (_request: unknown) => ({ status: 'observed' as const })), mrApproved: false }))
 vi.mock('../../platform/runtime', async original => ({
   ...await original<typeof import('../../platform/runtime')>(), getRuntimeConfig: () => ({ integerPersistentReadOnly: runtime.binding, hostType: runtime.binding ? 'electron' : 'browser',
     v2NativeCollectionScopes: runtime.mrApproved ? [{ operation: 'mr-mesh-link', deviceId: '21', addressId: '23' }] : [],
   }),
-  getPlatformRuntimeStatus: () => ({ state: 'ready' }), getPlatformAdapter: () => ({ writeClipboardText: runtime.clipboard, requestV2NativeCollection: runtime.collect }), onPlatformRuntimeStatusChanged: () => () => undefined,
+  downloadBackendResource:runtime.download,getPlatformRuntimeStatus: () => ({ state: 'ready' }), getPlatformAdapter: () => ({ writeClipboardText: runtime.clipboard, requestV2NativeCollection: runtime.collect }), onPlatformRuntimeStatusChanged: () => () => undefined,
 }))
 vi.mock('../../api/client', async original => ({ ...await original<typeof import('../../api/client')>(), apiRequest: vi.fn(), getHealth: vi.fn() }))
 const api = vi.mocked(apiRequest)
@@ -277,6 +277,10 @@ it('reads ordinary enrolled WMESH histories by exact mapped address and bounded 
     expect(wrapper.text()).toContain('仅筛选本页')
     await vm.readEnrolledEvents(true);await flushPromises()
     expect(wrapper.text()).toContain('日志页 2')
+    runtime.download.mockResolvedValueOnce({status:'saved'})
+    await wrapper.get('[data-testid="native-wmesh-export-range"]').trigger('click');await flushPromises()
+    expect(runtime.download).toHaveBeenCalledWith(expect.objectContaining({apiPath:'/api/v2/integer/history-index/wmesh-event-export',query:{site_id:'41',requested_launch_id:binding.launchId,device_id:'21',address_id:'23',role:'BACKUP',from_at:'2026-12-22T00:00:00.000Z',before_at:'2026-12-22T00:01:00.000Z',event_type:'MESH_ACTIVELINK_SWITCH',format:'json'}}))
+    expect(wrapper.text()).toContain('已保存全部选定范围内已提交并核证的匹配事件及其原始报文')
     expect(wrapper.findAll('details')).toHaveLength(1)
     expect(api.mock.calls.some(call=>call[0].includes('/syslog/history/scope'))).toBe(false)
   }finally{wrapper.unmount()}

@@ -1,10 +1,11 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { apiRequest } from '../../api/client'
-import { getRuntimeConfig, getPlatformRuntimeStatus, getPlatformAdapter } from '../../platform/runtime'
+import { getRuntimeConfig, getPlatformRuntimeStatus, getPlatformAdapter, downloadBackendResource } from '../../platform/runtime'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 import { getIntegerCatalogDevice, listIntegerCatalogDevices, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail, type IntegerWireId } from '../../api/v2IntegerCatalog'
 import { getIntegerSyslogHistory, getIntegerSyslogHistoryScope } from '../../api/v2IntegerSyslog'
+import { wmeshEventDownloadRequest } from '../../api/v2WmeshEventExport'
 import { getEnrolledSyslogHistory, type CopySyslogCursor } from '../../api/v2CopySyslogHistory'
 import { getV2CollectionHistory, getV2ImportedMrMeshHistory, getV2CollectionHistoryRawEvidence, type V2CollectionHistoryItem } from '../../api/v2CollectionHistory'
 import { approvedWmeshScope, isWireId, isWmeshLinkQuery, nativeWmeshEvidenceCsv, nativeWmeshMac, selectNativeWmeshHistory, filterNativeWmeshRows, type NativeWmeshRow, validWmeshWindow, wmeshReceivedTime, wmeshReceivedUtc, type NativeWmeshBinding, type NativeWmeshEventType, type NativeWmeshMacField } from './nativeWmeshHistory'
@@ -49,6 +50,8 @@ const nativeRows = ref<NativeWmeshRow[] | null>(null)
 const enrolledEventPage=ref(false)
 const eventCursor=ref<CopySyslogCursor|null>(null)
 const eventPageNumber=ref(0)
+const eventExporting=ref(false)
+const eventExportNotice=ref('')
 const nativeMrMeshHistory = ref<V2CollectionHistoryItem[] | null>(null)
 const importedMrMesh = ref(false)
 const importedMrMeshCursor = ref<{observed_at_ns:string;task_id:string}|null>(null)
@@ -82,7 +85,7 @@ const nativeSelection = computed(() => {
     } : null
 })
 function resetNativeHistory() {
-  nativeHistoryRequest?.abort(); nativeRows.value = null; enrolledEventPage.value=false;eventCursor.value=null;eventPageNumber.value=0; nativeError.value = ''; copyStatus.value = ''; loading.value = false
+  nativeHistoryRequest?.abort(); nativeRows.value = null; eventExportNotice.value=''; enrolledEventPage.value=false;eventCursor.value=null;eventPageNumber.value=0; nativeError.value = ''; copyStatus.value = ''; loading.value = false
   nativeMrMeshHistory.value = null; importedMrMesh.value = false; importedMrMeshCursor.value = null; nativeMrMeshHistoryError.value = ''; nativeMrMeshHistoryLoading.value = false; nativeMrMeshRaw.value = null; nativeMrMeshCollectStatus.value = ''
 }
 function currentBinding(key: NativeWmeshBinding) {
@@ -164,6 +167,18 @@ async function readEnrolledEvents(next=false) {
     eventCursor.value=response.next_cursor;eventPageNumber.value=next?eventPageNumber.value+1:1
   }catch(cause){if(!signal.aborted&&currentBinding(key))nativeError.value=cause instanceof Error?cause.message:'当前局点历史不可读。'}
   finally{if(!signal.aborted&&currentBinding(key))loading.value=false}
+}
+async function exportSelectedEvents() {
+  const key=props.nativeScope, selected=nativeSelection.value
+  if(!key||!selected||eventExporting.value||!currentBinding(key))return
+  eventExporting.value=true;eventExportNotice.value=''
+  try{
+    const result=await downloadBackendResource(wmeshEventDownloadRequest(key,selected))
+    if(!currentBinding(key)||nativeSelection.value!==selected)return
+    eventExportNotice.value=result.status==='saved'?'已保存全部选定范围内已提交并核证的匹配事件及其原始报文。':
+      result.status==='cancelled'?'已取消导出。':result.status==='started'?'已发起保存，尚未确认完成。':result.error||'事件导出未完成。'
+  }catch(cause){if(currentBinding(key)&&nativeSelection.value===selected)eventExportNotice.value=cause instanceof Error?cause.message:'事件导出未完成。'}
+  finally{eventExporting.value=false}
 }
 function stopEventRead(){nativeHistoryRequest?.abort();loading.value=false;nativeError.value='已停止本页查询。'}
 function eventRowKey(row:NativeWmeshRow){return 'session_id' in row?`${row.session_id}:${row.raw_stream_id}:${row.sequence}`:String(row.sequence)}
@@ -361,6 +376,7 @@ async function readSwitches() {
         <el-input v-model="nativeKeyword" clearable :maxlength="256" aria-label="日志内容搜索" placeholder="日志关键字（可选）" @keydown.enter.prevent="readNativeSwitches" />
         <button type="button" data-testid="native-wmesh-read" :disabled="!nativeSelection || loading || nativeCatalogLoading" @click="readNativeSwitches">读取可视窗口的 {{ eventType === 'MR_LOG' || eventType === 'IFNET_PHY_UPDOWN' ? eventLabels[eventType] : 'WMESH ' + eventLabels[eventType] }}</button>
         <button type="button" data-testid="native-wmesh-enrolled" :disabled="!nativeSelection || loading || nativeCatalogLoading" @click="readEnrolledEvents()">查询当前局点已提交事件</button>
+        <button type="button" data-testid="native-wmesh-export-range" :disabled="!nativeSelection || eventExporting || nativeCatalogLoading" @click="exportSelectedEvents">导出选定时间范围全部匹配事件及原始报文</button>
         <button v-if="nativeMrMeshCanCollect()" type="button" data-testid="native-mr-mesh-collect" :disabled="nativeMrMeshCollecting || nativeCatalogLoading" @click="collectNativeMrMesh">采集所选 MR Mesh-Link</button>
         <button type="button" data-testid="native-mr-mesh-history" :disabled="!nativeSelection || nativeMrMeshHistoryLoading || nativeCatalogLoading" @click="readNativeMrMeshHistory">读取 V2 MR Mesh-Link 历史</button>
         <button type="button" data-testid="imported-mr-mesh-history" :disabled="!nativeSelection || nativeMrMeshHistoryLoading || nativeCatalogLoading" @click="readImportedMrMeshHistory()">读取其他电脑回传 MR 历史（当前时间范围）</button>
@@ -370,6 +386,8 @@ async function readSwitches() {
       <p v-if="nativeScope && !validWmeshWindow(startTime, endTime)">请选择 24 小时以内的有效接收时间窗口。</p>
       <p v-if="loading || nativeCatalogLoading" role="status">正在读取切换证据或设备目录…</p>
       <p v-if="nativeError" role="alert">{{ nativeError }}</p>
+      <p v-if="nativeScope && nativeSelection">完整范围导出只包含当前选定设备及管理地址已提交的匹配事件，并保留本机/回传来源与原始报文；需停止采集。单次最多扫描4096条日志、文件32 MiB；超限不保存部分结果。</p>
+      <p v-if="eventExportNotice" role="status">{{eventExportNotice}}</p>
       <el-button v-if="loading && enrolledEventPage" @click="stopEventRead">停止事件查询</el-button>
       <div v-if="enrolledEventPage && nativeRows" role="status">当前已核证日志页 {{eventPageNumber}}；事件类型、MAC、关键字仅筛选本页，不代表全部时间区间。
         <el-button :disabled="loading || !eventCursor" @click="readEnrolledEvents(true)">下一批已提交日志</el-button>

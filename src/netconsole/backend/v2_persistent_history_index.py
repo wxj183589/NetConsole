@@ -87,6 +87,10 @@ def install_persistent_history_index_route(
     ):
         raise ValueError("History metadata reader does not match active Catalog scope")
 
+    if runtime_admission is not None:
+        from netconsole.backend.v2_wmesh_event_export import install_wmesh_event_export
+        install_wmesh_event_export(app,runtime_admission,lease_active=lease_active)
+
     @app.get(_SCOPE_PATH)
     def history_scope(request: Request, response: Response, site_id: str, requested_launch_id: str) -> dict:
         """Discover an already approved bounded metadata range; never mint read authority."""

@@ -16,7 +16,7 @@ from netconsole.services.ground_unattended.integer_syslog_ingress import Integer
 from netconsole.storage.v2_catalog_operator_receipt import _protected_profile
 
 
-def _runtime_run_evidence(runtime, control, held, site, run_id, session_id, stream_id):
+def _runtime_run_evidence(runtime, control, held, site, run_id, session_id, stream_id, *, include_source=False):
     # Ordinary runtime allocation uses equal separately scoped integers. Never
     # infer a legacy/independently staged run's grant from a matching filename.
     if (session_id, stream_id) != (run_id, run_id):
@@ -48,19 +48,30 @@ def _runtime_run_evidence(runtime, control, held, site, run_id, session_id, stre
     )
     evidence = ProtectedSyslogSegmentEvidence(raw, location, value["launch_id"], runtime_namespace=True)
     evidence.verify_binding(raw, value["launch_id"])
-    return evidence, evidence.read_close(static_file_id=pins.static_file_id, history_file_id=pins.history_file_id)
+    result=(evidence,evidence.read_close(static_file_id=pins.static_file_id,history_file_id=pins.history_file_id))
+    return (*result,(value["source_id"],value["generation_id"])) if include_source else result
 
 
 def read_enrolled_syslog_page(runtime, *, device_id=None, address_id=None, source_ip=None, mapping_state=None, received_from_ns, received_before_ns,
                               after=None, limit=32, include_origins=False, include_radio_events=False):
     """Bounded mapped page; every returned segment has independent native Raw and terminal Tasks proof."""
     from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
-    # Syslog persists address ID, but not role. Verify exact current
-    # device/address relationship without reconstructing prior role or IP.
-    from netconsole.repositories.v2_integer_catalog import IntegerCatalog
     if type(runtime) is not ProductRuntimeAdmission:
         raise PermissionError("trusted enrolled runtime required")
-    with runtime.hold_site() as (site, root, _held), _protected_profile(runtime._selection.location.directory) as control, ExitStack() as proofs:
+    with runtime.hold_site() as (site,root,_held):
+        return read_held_enrolled_syslog_page(runtime,site,root,device_id=device_id,address_id=address_id,
+            source_ip=source_ip,mapping_state=mapping_state,received_from_ns=received_from_ns,received_before_ns=received_before_ns,
+            after=after,limit=limit,include_origins=include_origins,include_radio_events=include_radio_events)
+
+
+def read_held_enrolled_syslog_page(runtime,site,root,*,device_id=None,address_id=None,source_ip=None,mapping_state=None,
+                                  received_from_ns,received_before_ns,after=None,limit=32,include_origins=False,
+                                  include_radio_events=False,include_original_payloads=False):
+    """Same bounded exact reader under caller-held native lease; export keeps one stopped lease across every page."""
+    from netconsole.repositories.v2_integer_catalog import IntegerCatalog
+    if not site.active() or include_original_payloads and not include_radio_events:
+        raise PermissionError("exact active Syslog history scope required")
+    with _protected_profile(runtime._selection.location.directory) as control, ExitStack() as proofs:
         location = runtime._selection.location
         if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
             raise PermissionError("Syslog CONTROL profile identity changed")
@@ -83,6 +94,7 @@ def read_enrolled_syslog_page(runtime, *, device_id=None, address_id=None, sourc
         groups = {}
         origins = {}
         radio = {}
+        originals={}
         for row in rows:
             session_id, stream_id, _sequence, run_id, segment_id = row[:5]
             groups.setdefault((run_id, session_id, stream_id, segment_id), []).append(row)
@@ -92,22 +104,29 @@ def read_enrolled_syslog_page(runtime, *, device_id=None, address_id=None, sourc
             if selected:
                 from netconsole.application.rail_transit.v2_machine_transfer import read_imported_syslog_segment
                 with ExitStack() as imported_pins:
-                    imported=read_imported_syslog_segment(site,root,imported_pins,run_id=run_id,session_id=session_id,stream_id=stream_id,segment_id=segment_id,include_radio_events=include_radio_events)
+                    imported=read_imported_syslog_segment(site,root,imported_pins,run_id=run_id,session_id=session_id,stream_id=stream_id,segment_id=segment_id,include_radio_events=include_radio_events,include_original_payloads=include_original_payloads)
                 if imported is not None:
                     _bound,full,_payload,_receipt=imported[:4]
                     events=imported[4] if include_radio_events else None
                     origins[key]="MACHINE_RETURN"
+                    if include_original_payloads:
+                        payloads=imported[5]
+                        allocation=json.loads(_payload)["allocation"]
+                        source=(allocation["source_id"],allocation["generation_id"])
                 else:
                     if run not in runs:
-                        runs[run] = _runtime_run_evidence(runtime, control, proofs, site, *run)
-                    evidence, closed = runs[run]
+                        runs[run] = _runtime_run_evidence(runtime, control, proofs, site, *run,include_source=include_original_payloads)
+                    evidence, closed = runs[run][:2]
                     native = read_enrolled_syslog_segment(
                         runtime, site, root, evidence, closed, run_id, session_id, stream_id, segment_id,
-                        include_radio_events=include_radio_events,
+                        include_radio_events=include_radio_events,include_original_payloads=include_original_payloads,
                     )
                     _bound, full, _payload, _receipt = native[:4]
                     events=native[4] if include_radio_events else None
                     origins[key]="NATIVE_CAPTURE"
+                    if include_original_payloads:
+                        payloads=native[5]
+                        source=runs[run][2]
                 # Compare only selected rows and release the full segment
                 # before opening the next one. No accumulated Raw or Facts.
                 by_sequence = {item[2]: (*item[:12], *item[13:]) for item in full}
@@ -116,17 +135,22 @@ def read_enrolled_syslog_page(runtime, *, device_id=None, address_id=None, sourc
                 if include_radio_events:
                     by_event={item[2]:event for item,event in zip(full,events,strict=True)}
                     for row in selected: radio[row[:5]]=by_event[row[2]]
+                if include_original_payloads:
+                    raw_by_sequence={item[2]:payload for item,payload in zip(full,payloads,strict=True)}
+                    for row in selected: originals[row[:5]]=(raw_by_sequence[row[2]],source)
                 del full, by_sequence
         result=(rows,more)
         if include_origins:
             result+= (tuple(origins[(row[3],row[0],row[1],row[4])] for row in rows),)
         if include_radio_events:
             result+= (tuple(radio[row[:5]] for row in rows),)
+        if include_original_payloads:
+            result+=(tuple(originals[row[:5]] for row in rows),)
         return result
 
 
 
-def read_enrolled_syslog_segment(runtime, site, root, evidence, closed, run_id, session_id, stream_id, segment_id, *, include_radio_events=False):
+def read_enrolled_syslog_segment(runtime, site, root, evidence, closed, run_id, session_id, stream_id, segment_id, *, include_radio_events=False,include_original_payloads=False):
     """One exact closed segment under the caller's trusted runtime guard."""
     retained = evidence.read(segment_id)
     approval = TrustedPersistentSyslogHistory(
@@ -139,7 +163,7 @@ def read_enrolled_syslog_segment(runtime, site, root, evidence, closed, run_id, 
     if (bound.raw_file_id,bound.receipt_file_id) != (retained.slot.raw_file_id,retained.slot.receipt_file_id):
         raise PermissionError("Syslog terminal Tasks Raw identity differs from native proof")
     with ExitStack() as segment_pins:
-        result = read_held_closed_syslog_rows(site, root, segment_pins, approval, include_raw=True, include_radio_events=include_radio_events)
+        result = read_held_closed_syslog_rows(site, root, segment_pins, approval, include_raw=True, include_radio_events=include_radio_events,include_original_payloads=include_original_payloads)
     return (bound,*result)
 
 

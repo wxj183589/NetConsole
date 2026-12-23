@@ -1107,6 +1107,19 @@ def test_syslog_return_actual_closed_native_segment_preserves_unknown_mapping(mo
         radio=mapped_response.json()["items"][0]["radio_event"]
         assert radio["event_type"]=="MESH_ACTIVELINK_SWITCH" and radio["peer_mac"]=="0200-0000-0002"
         assert radio["previous_peer_radio_mac"]=="0200-0000-00a1" and radio["reported_rssi"]==56
+        from datetime import UTC,datetime
+        import base64
+        scope={"site_id":window["site_id"],"requested_launch_id":window["requested_launch_id"],"device_id":"11","address_id":"22",
+               "role":"BACKUP","event_type":"WMESH_ALL","from_at":datetime.fromtimestamp(low//1_000_000/1000,UTC).isoformat(timespec="milliseconds").replace("+00:00","Z"),
+               "before_at":datetime.fromtimestamp((high//1_000_000+1)/1000,UTC).isoformat(timespec="milliseconds").replace("+00:00","Z"),"format":"json"}
+        event_export=client.get("/api/v2/integer/history-index/wmesh-event-export",params=scope,headers=headers)
+        assert event_export.status_code==200,event_export.text
+        doc=event_export.json()
+        returned,=doc["items"]
+        assert returned["origin"]=="MACHINE_RETURN" and returned["source_id"]==str(registered)
+        assert base64.b64decode(returned["original_payload_base64"])==data
+        assert doc["summary"]["scanned_committed_rows"]==1
+
         path="/api/v2/integer/history-index/syslog-unassociated-facts"
         query=window|{"source_ip":"127.0.0.2","mapping_state":"UNMAPPED"}
         assert client.get(path,params=query).status_code==401
