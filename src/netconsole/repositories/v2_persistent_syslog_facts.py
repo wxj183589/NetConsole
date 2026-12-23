@@ -6,7 +6,7 @@ import sqlite3
 import re
 
 from netconsole.core.v2_integer_identity import require_id
-from netconsole.repositories.v2_integer_foundation import _verify_formal_syslog_schema, _SYSLOG_SITE_RANGE_DDL
+from netconsole.repositories.v2_integer_foundation import _verify_formal_syslog_schema, _SYSLOG_SITE_RANGE_DDL, _SYSLOG_HISTORY_RANGE_DDL
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
 
 _MAX_BATCH = 64
@@ -168,10 +168,8 @@ _COPY_COLUMNS = (
     "source_port,received_ns,raw_size,raw_sha256,receipt_sha256,parse_state,"
     "format,priority,message,reported_time_text,device_time_with_offset,device_id,address_id,mapping_state"
 )
-_COPY_SCOPE = (
-    " FROM syslog_facts WHERE device_id=? AND address_id=? AND mapping_state='MAPPED'"
-    " AND received_ns>=? AND received_ns<?"
-)
+_COPY_MAPPED_IDENTITY = " FROM syslog_facts WHERE device_id=? AND address_id=? AND mapping_state='MAPPED'"
+_COPY_SCOPE = _COPY_MAPPED_IDENTITY + " AND received_ns>=? AND received_ns<?"
 
 
 _COPY_UNASSOCIATED_SCOPE = (
@@ -226,6 +224,16 @@ def _read_copy_syslog_scoped(site, scope, identity, matches, received_from_ns, r
                 return int(callbacks > max_work or not site.active())
             db.set_progress_handler(check_progress, 1000)
         where = scope
+        mapped_index = False
+        if scope == _COPY_SCOPE:
+            index = db.execute("SELECT type,tbl_name,sql FROM sqlite_schema WHERE name='syslog_facts_mapped_history_range'").fetchone()
+            if index is not None:
+                if (index[:2] != ("index", "syslog_facts")
+                        or " ".join((index[2] or "").split()) != " ".join(_SYSLOG_HISTORY_RANGE_DDL.split())):
+                    raise ValueError("mapped Syslog History index differs from canonical V2 contract")
+                mapped_index = True
+                where = scope.replace("FROM syslog_facts", "FROM syslog_facts INDEXED BY syslog_facts_mapped_history_range", 1)
+        rows = []
         if after is not None:
             if (type(after) is not tuple or len(after) != 4
                     or type(after[0]) is not int or not received_from_ns <= after[0] < received_before_ns):
@@ -236,13 +244,33 @@ def _read_copy_syslog_scoped(site, scope, identity, matches, received_from_ns, r
                           " AND (received_ns,session_id,raw_stream_id,sequence)=(?,?,?,?) LIMIT 2",
                           (*params, *after)).fetchall() != [(1,)]:
                 raise PermissionError("copied Syslog cursor is not a committed selected observation")
-            where += " AND (received_ns,session_id,raw_stream_id,sequence)>(?,?,?,?)"
-            # Preserve strict tie-breaking and optional mapped index seek.
-            params = (*identity, after[0], received_before_ns, *after)
-        rows = tuple(db.execute(
-            "SELECT " + _COPY_COLUMNS + where +
-            " ORDER BY received_ns,session_id,raw_stream_id,sequence LIMIT ?", (*params, limit + 1),
-        ))
+            if mapped_index:
+                # A combined range/tuple predicate seeks only the receive-time
+                # prefix on SQLite's composite index. For equal-ns groups it
+                # rescans all previously delivered integer identities. Seek
+                # the same-ns suffix directly then fill from later timestamps.
+                identity_scope = _COPY_MAPPED_IDENTITY.replace(
+                    "FROM syslog_facts", "FROM syslog_facts INDEXED BY syslog_facts_mapped_history_range", 1,
+                )
+                rows = db.execute(
+                    "SELECT " + _COPY_COLUMNS + identity_scope
+                    + " AND received_ns=? AND (session_id,raw_stream_id,sequence)>(?,?,?)"
+                    + " ORDER BY session_id,raw_stream_id,sequence LIMIT ?",
+                    (*identity, *after, limit + 1),
+                ).fetchall()
+                where = identity_scope + " AND received_ns>? AND received_ns<?"
+                params = (*identity, after[0], received_before_ns)
+            else:
+                # Old read-only copies without the optional mapped index and
+                # exact unassociated scopes retain the existing bounded path.
+                where += " AND (received_ns,session_id,raw_stream_id,sequence)>(?,?,?,?)"
+                params = (*identity, after[0], received_before_ns, *after)
+        remaining = limit + 1 - len(rows)
+        if remaining:
+            rows.extend(db.execute(
+                "SELECT " + _COPY_COLUMNS + where +
+                " ORDER BY received_ns,session_id,raw_stream_id,sequence LIMIT ?", (*params, remaining),
+            ))
         for row in rows:
             for value in row[:5]:
                 require_id(value)
@@ -254,7 +282,7 @@ def _read_copy_syslog_scoped(site, scope, identity, matches, received_from_ns, r
                 raise ValueError("copied Syslog Fact differs from selected committed scope")
         if not site.active():
             raise ValueError("stopped copy lease ended")
-        return rows[:limit], len(rows) > limit
+        return tuple(rows[:limit]), len(rows) > limit
 
 
 def read_site_syslog_export_keys(site, *, received_from_ns, received_before_ns, after=None, limit=64):

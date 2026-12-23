@@ -713,3 +713,34 @@ def test_syslog_site_receive_keyset_seeks_dense_equal_time_suffix(tmp_path):
                                               after=rows[-1][:4],limit=4)
     assert [row[3] for row in tail] == [20003] and not more
     assert path.read_bytes() == before
+
+
+def test_mapped_syslog_dense_equal_ns_seek_respects_native_work_budget_and_exact_cursor(tmp_path):
+    from threading import Event
+    from netconsole.repositories.v2_persistent_syslog_facts import read_stopped_copy_syslog_facts
+
+    folder = tmp_path/"site"
+    folder.mkdir()
+    _build_integer_site(folder,12,include_formal_syslog=True)
+    path = folder/"history.sqlite3"
+    with closing(sqlite3.connect(path)) as db, db:
+        db.executemany("INSERT INTO syslog_facts VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",(
+            (1,2,i,3,1,"TCP","192.0.2.1",514,100 if i<=20_000 else 101,3,
+             "a"*64,"b"*64,"test","PARSED","RFC5424",5,"test",None,None,4,5 if i!=20_002 else 6,"MAPPED")
+            for i in range(1,20_005)
+        ))
+        raw = db.execute("SELECT sequence FROM syslog_facts WHERE device_id=4 AND address_id=5 AND mapping_state='MAPPED'"
+                         " AND received_ns>=100 AND received_ns<102 AND (received_ns,session_id,raw_stream_id,sequence)>(100,1,2,19998)"
+                         " ORDER BY received_ns,session_id,raw_stream_id,sequence").fetchall()
+        assert raw == [(19999,),(20000,),(20001,),(20003,),(20004,)]
+    site=_ReadOnlySite(folder,12,Event())
+    before=path.read_bytes()
+    args=dict(device_id=4,address_id=5,received_from_ns=100,received_before_ns=102,limit=4,max_work=10)
+    rows,more=read_stopped_copy_syslog_facts(site,after=(100,1,2,19998),**args)
+    assert [row[2] for row in rows]==[19999,20000,20001,20003] and more
+    assert [row[8] for row in rows]==[100,100,101,101]
+    tail,more=read_stopped_copy_syslog_facts(site,after=(rows[-1][8],*rows[-1][:3]),**args)
+    assert [row[2] for row in tail]==[20004] and not more
+    with pytest.raises(PermissionError,match="not a committed selected observation"):
+        read_stopped_copy_syslog_facts(site,after=(101,1,2,20002),**args)
+    assert path.read_bytes()==before
