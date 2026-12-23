@@ -94,12 +94,14 @@ export async function getV2CollectionHistoryRaw(
 /** Verified evidence binds the returned payload hash to the authenticated backend's committed receipt. */
 export async function getV2CollectionHistoryRawEvidence(
   scope: { siteId: string; launchId: string }, taskId: string, receiptDigest: string, signal?: AbortSignal,
+  importedMr?: {deviceId: string; addressId: string},
 ): Promise<Uint8Array> {
   if (!/^[0-9a-f]{64}$/.test(receiptDigest)) throw new Error('未登记 Raw 收据摘要，不读取该证据。')
   const runtime = getRuntimeConfig()
   const response = await fetch(resolveApiUrl(
-    `/api/v2/integer/collection-history/${encodeURIComponent(taskId)}/raw?${new URLSearchParams({
+    `/api/v2/integer/${importedMr ? 'history-index/mr-mesh-return' : 'collection-history'}/${encodeURIComponent(taskId)}/raw?${new URLSearchParams({
       site_id: scope.siteId, requested_launch_id: scope.launchId,
+      ...(importedMr ? {device_id:importedMr.deviceId,address_id:importedMr.addressId} : {}),
     })}`,
   ), {
     signal, redirect: 'error',
@@ -119,4 +121,19 @@ export async function getV2CollectionHistoryRawEvidence(
   const actual = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join('')
   if (actual !== payloadHash) throw new Error('Raw SHA-256 校验不匹配，未显示证据。')
   return new Uint8Array(payload)
+}
+
+export interface V2ImportedMrMeshPage extends Omit<V2CollectionHistoryPage, 'evidence'> {
+  evidence: 'MACHINE_RETURN_RECONCILED'
+  next_cursor: { observed_at_ns: string; task_id: string } | null
+}
+
+export function getV2ImportedMrMeshHistory(
+  scope: { siteId: string; launchId: string; deviceId: string; addressId: string },
+  range: { afterObservedAtNs: string; beforeObservedAtNs: string; afterTaskId?: string; signal?: AbortSignal },
+): Promise<V2ImportedMrMeshPage> {
+  const params = new URLSearchParams({site_id:scope.siteId,requested_launch_id:scope.launchId,
+    device_id:scope.deviceId,address_id:scope.addressId,after_observed_at_ns:range.afterObservedAtNs,before_observed_at_ns:range.beforeObservedAtNs})
+  if (range.afterTaskId) params.set('after_task_id',range.afterTaskId)
+  return apiRequest<V2ImportedMrMeshPage>(`/api/v2/integer/history-index/mr-mesh-return?${params}`,{signal:range.signal,coalesce:false})
 }

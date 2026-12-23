@@ -1294,3 +1294,34 @@ def test_mr_mesh_return_verifies_original_command_and_host_positive_observations
     with pytest.raises(ValueError,match="Facts differ"):
         transfer.export_machine_return(tmp_path/"invalid-mr.zip",site_id=sender.site_id,source_id=source,generation_id=generation,
                                       base_revision=1,revision=2,resources=[],facts=bad,raw=raws)
+    # Reopen a separately enrolled recipient and read the actual authenticated
+    # mature History route, not the generic unprotected fixture reader.
+    from fastapi.testclient import TestClient
+    from test_v2_persistent_collector_lease import enrolled as enrolled_fixture
+    from test_v2_product_runtime_heartbeat import runtime_site_fixture
+    from netconsole.backend import v2_persistent_catalog as catalog
+    receiver_tmp=tmp_path/"mr-runtime-receiver";receiver_tmp.mkdir()
+    receiver_fixture=enrolled_fixture.__wrapped__(monkeypatch,receiver_tmp)
+    runtime,_leaf,_control,_pin,_protected=runtime_site_fixture(monkeypatch,receiver_tmp,receiver_fixture)
+    recipient=foundation.PersistentIntegerSite(runtime.enrollment.root,runtime.enrollment.site_id)
+    assert recipient.register_source("sender")==source
+    assert recipient.enroll_source_generation(source)==generation
+    with runtime.hold_site(static_write=True,exclusive=True):
+        imported=transfer.import_machine_return(recipient,package,source_id=source,generation_id=generation,allowed_operations=operation)
+    view=_ReadOnlySite(recipient.directory,recipient.site_id,Event())
+    bound,_,_=read_collection_raw_evidence(view,imported.task_bindings[0][1])
+    token="a"*32
+    with catalog.open_v2_persistent_catalog(runtime.enrollment,session_token=token,launch_id=runtime.launch_id,
+            runtime_admission=runtime,live_static_enrollment=runtime.live_static_enrollment) as app, TestClient(app) as client:
+        url="/api/v2/integer/history-index/mr-mesh-return"
+        params={"site_id":str(runtime.enrollment.site_id),"requested_launch_id":runtime.launch_id,
+                "device_id":str(bound.device_id),"address_id":str(bound.address_id)}
+        headers={"x-netconsole-session":token}
+        assert client.get(url,params=params|{"after_observed_at_ns":str(bound.observed_at_ns-1),"before_observed_at_ns":str(bound.observed_at_ns+1)}).status_code==401
+        result=client.get(url,params=params|{"after_observed_at_ns":str(bound.observed_at_ns-1),"before_observed_at_ns":str(bound.observed_at_ns+1)},headers=headers)
+        assert result.status_code==200,result.text
+        assert result.json()["evidence"]=="MACHINE_RETURN_RECONCILED"
+        assert len(result.json()["items"])==1 and result.json()["items"][0]["task_id"]==str(bound.task_id)
+        result=client.get(f"{url}/{bound.task_id}/raw",params=params,headers=headers)
+        assert result.status_code==200,result.text
+        assert result.content==payload and result.headers["x-netconsole-raw-payload-sha256"]==sha256(payload).hexdigest()
