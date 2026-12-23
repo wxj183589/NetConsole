@@ -70,6 +70,12 @@ export function retireDeviceSelection(siteId:string,launchId:string,targets:Devi
 
 export interface DeviceImportRow {line:number;name:string;kind:string;primary_address:string;backup_address:string|null}
 export interface DeviceImportPreview {site_id:IntegerWireId;launch_id:string;rows:DeviceImportRow[];errors:{line:number;message:string}[];preview_digest:string|null}
+export function readDeviceImportWorkbook(siteId:string,launchId:string,file:File) {
+  const params=new URLSearchParams({site_id:siteId,requested_launch_id:launchId,filename:file.name})
+  return apiRequest<{site_id:IntegerWireId;launch_id:string;text:string}>(`/api/v2/integer/catalog/devices/batch-create/workbook?${params}`,{
+    method:'POST',headers:{'Content-Type':'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet'},body:file,coalesce:false,
+  })
+}
 export function previewDeviceBatchImport(siteId:string,launchId:string,text:string,destination:DeviceBatchDestination|null) {
   const params=new URLSearchParams({site_id:siteId,requested_launch_id:launchId})
   return apiRequest<DeviceImportPreview>(`/api/v2/integer/catalog/devices/batch-create/preview?${params}`,{method:'POST',body:JSON.stringify({text,destination}),coalesce:false})
