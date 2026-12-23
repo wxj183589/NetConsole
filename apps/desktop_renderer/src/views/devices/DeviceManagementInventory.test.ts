@@ -526,7 +526,7 @@ describe('mature inventory write authorization', () => {
     await clickText(wrapper, '退役'); await flushPromises()
     expect(m.retire).not.toHaveBeenCalled()
     m.retire.mockResolvedValueOnce({site_id:8,launch_id:launch,device_id:highId,retired:true})
-    m.detail.mockResolvedValueOnce({...previous,device:{...device,retired:true}})
+    m.detail.mockResolvedValueOnce({...previous,addresses:{...previous.addresses,items:[...previous.addresses.items, {address_id:4,role:"BACKUP",address:device.backup_address}]}}).mockResolvedValueOnce({...previous,device:{...device,retired:true}})
     await clickText(wrapper, '退役'); await flushPromises()
     expect(m.retire).toHaveBeenCalledWith('8',highId)
     expect(m.detail.mock.lastCall?.[1]).toBe(highId)
@@ -534,6 +534,20 @@ describe('mature inventory write authorization', () => {
     wrapper.unmount()
   })
 
+
+  it('ordinary enrolled retirement uses its own capability and confirms historical identity', async () => {
+    m.ready.mockResolvedValue({ ...ready, write_enabled: false, metadata_edit_enabled: true, device_retire_enabled: true })
+    const wrapper = open(); await flushPromises()
+    await clickText(wrapper, '详情'); await flushPromises()
+    const previous = await m.detail.mock.results[0].value
+    m.retire.mockResolvedValueOnce({site_id:8,launch_id:launch,device_id:highId,retired:true})
+    m.detail.mockResolvedValueOnce({...previous,addresses:{...previous.addresses,items:[...previous.addresses.items, {address_id:4,role:"BACKUP",address:device.backup_address}]}}).mockResolvedValueOnce({...previous,device:{...device,retired:true}})
+    await clickText(wrapper, '退役'); await flushPromises()
+    expect(m.confirm).toHaveBeenCalled()
+    expect(m.retire).toHaveBeenCalledWith('8',highId)
+    expect(m.success).toHaveBeenCalledWith('设备已退役，历史身份保留')
+    wrapper.unmount()
+  })
 
   const second = { ...device, device_id: '9007199254740994', name: 'Second switch' }
   function batchFixture() {

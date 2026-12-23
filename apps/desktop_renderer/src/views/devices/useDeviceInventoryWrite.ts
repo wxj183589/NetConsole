@@ -5,7 +5,7 @@ import { getIntegerInventoryDetail, type InventoryDevice } from '../../api/v2Dev
 import { apiErrorDetail } from '../../api/client'
 import { getRuntimeConfig } from '../../platform/runtime'
 import { useConfirm } from '../../components/feedback/useConfirm'
-import { identity, inventoryWriteReady, inventoryDeviceCreateReady } from './deviceInventoryIdentity'
+import { identity, inventoryWriteReady, inventoryDeviceCreateReady, inventoryDeviceRetireReady } from './deviceInventoryIdentity'
 import type { InventoryScope } from './useDeviceInventory'
 
 type Permission = 'create' | 'update' | 'retire'
@@ -76,9 +76,10 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
       const full = inventoryWriteReady(result, site, launch)
       const update = inventoryWriteReady(result, site, launch, true)
       ordinaryCreate.value = !full && inventoryDeviceCreateReady(result, site, launch)
-      if (!update && !ordinaryCreate.value) return false
+      const retire = full || inventoryDeviceRetireReady(result, site, launch)
+      if (!update && !ordinaryCreate.value && !retire) return false
       metadataOnly.value = !full
-      capability.value = { create: full || ordinaryCreate.value, update, retire: full }
+      capability.value = { create: full || ordinaryCreate.value, update, retire }
       addressCorrectionAuthorized.value = full && result.address_correction_enabled === true
       return true
     } catch { return false }
@@ -264,6 +265,16 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
         confirmText: '确认退役', width: 'min(720px, calc(100vw - 32px))' })) return
       if (!active(site, launch, stamp)) return
       if (!await refreshCapability() || !active(site, launch, stamp) || !capability.value.retire) throw new Error('当前运行范围未授权退役')
+      const beforeRequest = readbackRequest = new AbortController()
+      const before = await getIntegerInventoryDetail(site, id, { signal: beforeRequest.signal })
+      if (!active(site, launch, stamp) || beforeRequest.signal.aborted) return
+      verifyBinding(before, site, launch)
+      if (identity(before.device.device_id) !== id || before.device.retired || before.device.name !== row.name
+        || before.device.kind !== row.kind || identity(before.device.org_id) !== identity(row.org_id)
+        || comparableAddress(before.addresses.items.find(item => item.role === 'PRIMARY')?.address ?? null) !== comparableAddress(row.primary_address)
+        || comparableAddress(before.addresses.items.find(item => item.role === 'BACKUP')?.address ?? null) !== comparableAddress(row.backup_address)) {
+        throw new Error('所选设备已变更，请核对当前资料')
+      }
       dispatched = true
       const result = await retireIntegerCatalogDevice(site, id)
       wrote = true
@@ -279,7 +290,7 @@ export function useDeviceInventoryWrite(scope: InventoryScope, reload: () => Pro
       if (active(site, launch, stamp)) ElMessage.success('设备已退役，历史身份保留')
     } catch (cause) {
       if (!active(site, launch, stamp)) return
-      const uncertain = wrote || (dispatched && ![400, 401, 403, 404, 409, 422].includes(apiErrorDetail(cause).status ?? 0))
+      const uncertain = wrote || (dispatched && ![400, 401, 403, 404, 422].includes(apiErrorDetail(cause).status ?? 0))
       ElMessage.warning(uncertain ? '退役结果或真实读回未确认；请刷新核对，不要重复提交。'
         : cause instanceof Error ? cause.message : '设备退役失败')
       if (uncertain) await reload()

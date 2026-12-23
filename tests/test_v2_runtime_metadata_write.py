@@ -132,7 +132,7 @@ def test_enrolled_product_metadata_edit_no_grant_and_restart_preserves_ids(admit
         path=f"{base}/{admitted.device}"
         assert client.put(path,params=params,json=payload).status_code==401
         assert client.post(base,params=params,headers=headers,json={**payload,"primary_address":None,"backup_address":None}).status_code==400
-        assert client.delete(path,params=params,headers=headers).status_code==405
+        assert client.delete(path,params={"site_id":"9"},headers=headers).status_code==409
         assert client.put(path,params=params,headers=headers,json={**payload,"kind":"mr"}).status_code==400
         assert client.put(path,params=params,headers=headers,json={**payload,"primary_address":"192.0.2.2","backup_address":None}).status_code==403
         response=client.put(path,params=params,headers=headers,json=payload)
@@ -554,7 +554,7 @@ def test_enrolled_product_managed_device_creation_http_and_restart(admitted):
         readback=client.get(path,params=params,headers=headers)
         assert readback.status_code==200,readback.text
         assert client.post(base,params=params,headers=headers,json=payload).status_code==400
-        assert client.delete(path,params=params,headers=headers).status_code==405
+        assert client.delete(path,params={"site_id":"9"},headers=headers).status_code==409
     assert not (admitted.control/"product-catalog-write-approval.json").exists()
     restarted=admitted.admission()
     with restarted.hold_site() as (site,_,__):
@@ -563,3 +563,41 @@ def test_enrolled_product_managed_device_creation_http_and_restart(admitted):
                 (admitted.device,"before",admitted.line),(device_id,"new switch",admitted.line)]
             assert db.execute("SELECT device_id,address FROM management_addresses ORDER BY address_id").fetchall()==[
                 (admitted.device,"192.0.2.1"),(device_id,"192.0.2.22")]
+
+def test_enrolled_retire_preserves_integer_references_and_history(admitted):
+    owner=admitted.owner
+    headers={"x-netconsole-session":"a"*32}
+    base="/api/v2/integer/catalog/devices"
+    path=f"{base}/{admitted.device}"
+    params={"site_id":"8"}
+    previous=owner.static_receipt
+    from contextlib import closing
+    with closing(admitted.site._open("history",writable=True)) as db, db:
+        db.execute("INSERT INTO device_events(device_id,session_id,observed_at_ns,event_kind) VALUES (?,1,123,?)",
+                   (admitted.device,"kept"))
+    (admitted.site.directory/"raw"/"preserved.bin").write_bytes(b"isolated historical raw")
+    nonstatic={file: file.read_bytes() for file in admitted.site.directory.glob("*.sqlite3")
+               if file.name!="static.sqlite3"}
+    with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,
+        runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app, TestClient(app) as client:
+        assert client.get("/api/v2/integer/ready",headers=headers).json()["device_retire_enabled"]
+        assert client.delete(path,params=params).status_code==401
+        assert client.delete(path,params={"site_id":"9"},headers=headers).status_code==409
+        with owner.hold_site():
+            assert client.delete(path,params=params,headers=headers).status_code==409
+        assert owner.static_receipt==previous
+        reply=client.delete(path,params=params,headers=headers)
+        assert reply.status_code==200,reply.text
+        assert reply.json()["retired"] is True
+        assert client.delete(path,params=params,headers=headers).status_code==404
+        assert client.get(path,params=params,headers=headers).status_code==200
+    restarted=admitted.admission()
+    with restarted.hold_site() as (site,_,__):
+        with site._open("static") as db:
+            assert db.execute("SELECT device_id,name,retired FROM devices").fetchall()==[(admitted.device,"before",1)]
+        with site._open("static") as db:
+            assert db.execute("SELECT address_id,device_id,address FROM management_addresses").fetchall()==[
+                (1,admitted.device,"192.0.2.1")]
+    assert owner.static_receipt!=previous
+    assert all(path.read_bytes()==before for path,before in nonstatic.items())
+    assert (admitted.site.directory/"raw"/"preserved.bin").read_bytes()==b"isolated historical raw"

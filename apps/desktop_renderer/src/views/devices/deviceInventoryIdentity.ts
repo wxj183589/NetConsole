@@ -60,3 +60,8 @@ export function inventoryOrganizationRenameReady(value: unknown, site: string, l
 export function inventoryDeviceCreateReady(value: unknown, site: string, launch: string): boolean {
   return inventoryScopedReady(value, site, launch) && value.device_create_enabled === true
 }
+
+
+export function inventoryDeviceRetireReady(value: unknown, site: string, launch: string): boolean {
+  return inventoryScopedReady(value, site, launch) && value.device_retire_enabled === true
+}

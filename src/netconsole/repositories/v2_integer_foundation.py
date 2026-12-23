@@ -1254,6 +1254,24 @@ class IntegerSite:
             raise ValueError("expected a current V2 device")
         return row[0]
 
+    def retire_managed_device(self, device_id: int) -> bool:
+        """Retire without deleting identity, addresses, ports or collected evidence.
+
+        A current AC cannot disappear underneath a current associated AP.
+        The operator must first reconcile the current associations.
+        """
+        device_id = require_id(device_id)
+        with closing(self._open("static", writable=True)) as connection, connection:
+            connection.execute("BEGIN IMMEDIATE")
+            if connection.execute(
+                """SELECT 1 FROM fit_ap_ac r JOIN devices d ON r.fit_ap_id=d.device_id
+                   WHERE r.ac_id=? AND d.retired=0 LIMIT 1""", (device_id,),
+            ).fetchone() is not None:
+                raise ValueError("current FIT-AP association must be reconciled before retiring AC")
+            return bool(connection.execute(
+                "UPDATE devices SET retired=1 WHERE device_id=? AND retired=0", (device_id,),
+            ).rowcount)
+
     def retire_device(self, device_id: int) -> bool:
         with closing(self._open("static", writable=True)) as connection, connection:
             return bool(connection.execute(

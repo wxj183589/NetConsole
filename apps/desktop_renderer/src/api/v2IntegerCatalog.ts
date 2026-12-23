@@ -14,6 +14,8 @@ export interface IntegerRuntimeReady {
   metadata_edit_enabled?: boolean
   /** Ordinary product may allocate a new device with a primary address. */
   device_create_enabled?: boolean
+  /** Ordinary protected retirement preserves historical identity. */
+  device_retire_enabled?: boolean
   /** Exact ordinary organization rename, never organization creation, move or deletion. */
   organization_rename_enabled?: boolean
   /** Host permits a no-evidence correction request; the writer still proves eligibility. */

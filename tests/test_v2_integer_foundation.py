@@ -776,3 +776,20 @@ def test_ordinary_create_allocates_independent_device_and_address_ids_without_gu
             (4,third,"PRIMARY","2001:db8::1"),(5,fourth,"PRIMARY","192.0.2.6")]
         assert db.execute("SELECT count(*) FROM source_device_bindings").fetchone()==(0,)
     assert other.export_static_snapshot()==before
+
+
+def test_managed_ac_retirement_refuses_current_ap_preserves_retired_relations(isolated):
+    site=foundation.initialize_integer_site(isolated,1)
+    ac=site.create_managed_device("ac",kind="ac",org_id=None,primary_address="192.0.2.1")
+    ap=site.create_managed_device("ap",kind="fit_ap",org_id=None,primary_address="192.0.2.2")
+    site.enroll_fit_ap(ap,ac)
+    port=site.register_port(ac,"port1")
+    with pytest.raises(ValueError,match="current FIT-AP"):
+        site.retire_managed_device(ac)
+    assert site.retire_managed_device(ap)
+    assert site.retire_managed_device(ac)
+    with site._open("static") as db:
+        assert db.execute("SELECT fit_ap_id,ac_id FROM fit_ap_ac").fetchall()==[(ap,ac)]
+        assert db.execute("SELECT port_id,device_id FROM ports").fetchall()==[(port,ac)]
+        assert db.execute("SELECT device_id FROM management_addresses ORDER BY address_id").fetchall()==[(ac,),(ap,)]
+    assert site.register_device("fresh") > ap

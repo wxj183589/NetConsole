@@ -789,6 +789,7 @@ def open_v2_persistent_catalog(
                 "write_enabled": write_enabled,
                 "metadata_edit_enabled": write_enabled or ordinary_static_write,
                 "device_create_enabled": ordinary_static_write,
+                "device_retire_enabled": ordinary_static_write,
                 "organization_rename_enabled": ordinary_static_write,
                 "address_correction_enabled": write_enabled and address_correction_scope,
                 **({
@@ -1401,10 +1402,11 @@ def open_v2_persistent_catalog(
 
         @app.delete("/api/v2/integer/catalog/devices/{device_id}")
         def retire_device(response: Response, site_id: str, device_id: str) -> dict:
-            writer = write_scope(site_id, response)
+            writer = write_scope(site_id, response, metadata=True)
             try:
                 identity = _optional_id(device_id)
-                if identity is None or not mutate(writer, lambda site: site.retire_device(identity)):
+                if identity is None or not mutate(writer, lambda site: site.retire_managed_device(identity)
+                                                  if writer is runtime_metadata else site.retire_device(identity)):
                     raise HTTPException(404, "persistent V2 device not found or already retired", headers=_NO_STORE)
             except HTTPException:
                 raise
@@ -1484,6 +1486,8 @@ def open_v2_persistent_catalog(
                 route for route in app.router.routes if route.path not in write_paths
                 or (runtime_metadata is not None and route.path == "/api/v2/integer/catalog/devices"
                     and "POST" in route.methods)
+                or (runtime_metadata is not None and route.path == "/api/v2/integer/catalog/devices/{device_id}"
+                    and "DELETE" in route.methods)
                 or (runtime_metadata is not None and route.path in {
                     "/api/v2/integer/catalog/devices/{device_id}",
                     "/api/v2/integer/catalog/organizations/{org_id}/rename",
