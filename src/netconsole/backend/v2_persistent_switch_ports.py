@@ -25,9 +25,9 @@ def _id(value: str) -> int:
 
 def install_persistent_switch_ports_route(
     app: FastAPI, site, launch_id: str, *, owner: ProductSwitchPortOwner | None = None,
-    scheduler: CollectionScheduler | None = None,
+    scheduler: CollectionScheduler | None = None, runtime_owner=None,
 ) -> None:
-    if owner is not None and type(scheduler) is not CollectionScheduler:
+    if (owner is not None or runtime_owner is not None) and type(scheduler) is not CollectionScheduler:
         raise ValueError("Host collection owner requires the shared Catalog scheduler")
     if owner is not None and (
         type(owner) is not ProductSwitchPortOwner or owner.request.site_id != site.site_id
@@ -37,6 +37,13 @@ def install_persistent_switch_ports_route(
         raise ValueError("switch port owner differs from authenticated Catalog scope")
     """Install only the read path; collection admission remains a shared integration point."""
 
+    if runtime_owner is not None:
+        from netconsole.backend.v2_product_runtime_switch_ports import ProductRuntimeSwitchPortCoordinator
+        if (type(runtime_owner) is not ProductRuntimeSwitchPortCoordinator
+                or not runtime_owner.matches(runtime_owner.live_static_enrollment.catalog, launch_id)
+                or runtime_owner.live_static_enrollment.catalog.root / str(site.site_id) != site.directory):
+            raise ValueError("runtime switch port owner differs from authenticated Catalog scope")
+
     @app.get("/api/v2/integer/catalog/switch-port-inventory")
     def switch_port_inventory(
         request: Request, response: Response, site_id: str, requested_launch_id: str,
@@ -45,9 +52,9 @@ def install_persistent_switch_ports_route(
         response.headers.update(_NO_STORE)
         if getattr(request.state, "desktop_session_authenticated", False) is not True:
             raise HTTPException(401, "desktop session required", headers=_NO_STORE)
-        if sorted(key for key, _ in request.query_params.multi_items()) != [
+        if (sorted(key for key, _ in request.query_params.multi_items()) != [
             "address_id", "device_id", "requested_launch_id", "site_id",
-        ]:
+        ] or request.headers.get("content-length") not in (None,"0") or "transfer-encoding" in request.headers):
             raise HTTPException(400, "switch port accepts only exact scope", headers=_NO_STORE)
         if site_id != str(site.site_id) or requested_launch_id != launch_id:
             raise HTTPException(409, "persistent V2 switch port scope changed", headers=_NO_STORE)
@@ -55,7 +62,9 @@ def install_persistent_switch_ports_route(
         if not site.active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
         try:
-            if owner is not None and "dynamic" not in site.domains:
+            if runtime_owner is not None and "dynamic" not in site.domains:
+                current = runtime_owner.read_current(device_id=device, address_id=address)
+            elif owner is not None and "dynamic" not in site.domains:
                 current = owner.read_current(device_id=device, address_id=address)
             else:
                 current = read_switch_port_current(site, device_id=device, address_id=address)
@@ -76,20 +85,21 @@ def install_persistent_switch_ports_route(
         device_id: str, address_id: str,
     ) -> dict:
         response.headers.update(_NO_STORE)
-        if owner is None:
-            raise HTTPException(403, "operator switch port approval unavailable", headers=_NO_STORE)
-        if sorted(key for key, _ in request.query_params.multi_items()) != [
+        if getattr(request.state, "desktop_session_authenticated", False) is not True:
+            raise HTTPException(401, "desktop session required", headers=_NO_STORE)
+        if (sorted(key for key, _ in request.query_params.multi_items()) != [
             "address_id", "device_id", "requested_launch_id", "site_id",
-        ]:
+        ] or request.headers.get("content-length") not in (None,"0") or "transfer-encoding" in request.headers):
             raise HTTPException(400, "switch port accepts only exact scope", headers=_NO_STORE)
         if site_id != str(site.site_id) or requested_launch_id != launch_id:
             raise HTTPException(409, "persistent V2 switch port scope changed", headers=_NO_STORE)
         device, address = _id(device_id), _id(address_id)
-        if (device, address) != (owner.request.device_id, owner.request.address_id):
+        dispatch_id = request.headers.get("x-netconsole-switch-port-request")
+        use_runtime = runtime_owner is not None and runtime_owner.has_request(dispatch_id)
+        if not use_runtime and (owner is None or (device, address) != (owner.request.device_id, owner.request.address_id)):
             raise HTTPException(403, "switch port target differs from approved scope", headers=_NO_STORE)
         if not site.active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
-        dispatch_id = request.headers.get("x-netconsole-switch-port-request")
         try:
             return {
                 "site_id": encode_id(site.site_id), "launch_id": launch_id,
@@ -97,7 +107,7 @@ def install_persistent_switch_ports_route(
                 **run_catalog_collection(
                     scheduler, operation="SWITCH_PORT_INVENTORY", site_id=site.site_id,
                     device_id=device, lease_active=site.active,
-                    run=lambda: owner.run(dispatch_id=dispatch_id),
+                    run=(lambda: runtime_owner.run(device,address,dispatch_id=dispatch_id)) if use_runtime else (lambda: owner.run(dispatch_id=dispatch_id)),
                 ),
             }
         except PermissionError:

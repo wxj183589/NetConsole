@@ -510,3 +510,19 @@ def test_switch_port_owner_admits_exact_approved_backup_role_and_rejects_changed
         assert db.execute("SELECT device_id,address_id,role,outcome FROM collection_admissions").fetchall() == [(device, backup, "BACKUP", "FAILED")]
     with closing(site._open("history")) as db:
         assert db.execute("SELECT device_id,address_id,role,outcome FROM collection_history_index").fetchall() == [(device, backup, "BACKUP", "FAILED")]
+
+def test_switch_port_raw_callback_preserves_completed_command_when_stop_arrives(switch_site, monkeypatch):
+    monkeypatch.setattr(ports,"runtime_mode",lambda:RuntimeMode.DESKTOP)
+    stop=Event(); retained=[]
+    class StoppingSession(Session):
+        def send_command_timing(self,command,**options):
+            value=super().send_command_timing(command,**options)
+            stop.set()
+            return value
+    host=StoppingSession({ports._COMMANDS[0]:_INTERFACE})
+    with pytest.raises(InterruptedError):
+        ports.capture_h3c_switch_ports(_target(switch_site),session=host,budget=ResourceBudget(),
+            sample=_sample,stop=stop,persist_raw=lambda payload,stamp:retained.append((payload,stamp)))
+    assert len(retained)==1 and len(host.calls)==1
+    body=json.loads(retained[0][0])
+    assert body["observed_at_ns"]==retained[0][1] and [item["output"] for item in body["commands"]]==[_INTERFACE]

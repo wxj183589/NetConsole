@@ -15,14 +15,14 @@ from netconsole.application.rail_transit.v2_integer_persistent_collector_lease i
 )
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object, _publish_approved_empty_pair
 from netconsole.application.rail_transit.v2_persistent_switch_ports import (
-    H3cSwitchPortSession, IntegerSwitchPortCapture, capture_h3c_switch_ports,
+    H3cSwitchPortSession, IntegerSwitchPortCapture, capture_h3c_switch_ports, parse_switch_port_outputs, _COMMANDS, _reject_cli_error, _raw_envelope,
 )
 from netconsole.core.runtime_environment import runtime_mode
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.core.v2_collection_resources import ResourceBudget, ResourceSample
 from netconsole.core.v2_integer_identity import require_id
 from netconsole.repositories.v2_persistent_catalog import _no_live_journals
-from netconsole.repositories.v2_persistent_switch_ports import publish_switch_port_snapshot
+from netconsole.repositories.v2_persistent_switch_ports import publish_switch_port_snapshot, read_switch_port_facts
 from netconsole.storage.v2_persistent_bootstrap import pin_persistent_windows_root
 
 _RAW_LIMIT = 4 * 1024 * 1024
@@ -73,6 +73,18 @@ class ApprovedSwitchPortProjection(ApprovedSwitchPortSlot):
             or type(self.ports) is not tuple
         ):
             raise ValueError("switch port capture projection is invalid")
+
+
+@dataclass(frozen=True, slots=True)
+class SwitchPortRawWitness:
+    observed_at_ns: int
+    receipt_sha256: str
+
+
+class SwitchPortRawOnly(RuntimeError):
+    def __init__(self, witness):
+        super().__init__("switch port Raw retained without complete projection")
+        self.witness = witness
 
 
 def _pin_folder(root, site, slot, held):
@@ -128,16 +140,29 @@ def capture_approved_switch_ports(
                                      receipt_file_id=slot.receipt_file_id,
                                      payload=None, receipt=None, payload_limit=_RAW_LIMIT,
                                      receipt_limit=_RECEIPT_LIMIT)
-        capture = capture_h3c_switch_ports(slot.target, session=session, budget=budget, sample=sample, stop=stop)
-        receipt = _receipt(slot.target, slot.session_id, capture.raw_payload, capture.observed_at_ns)
-        _publish_approved_empty_pair(root, folder, sequence=1, raw_file_id=slot.raw_file_id,
-                                     receipt_file_id=slot.receipt_file_id,
-                                     payload=capture.raw_payload, receipt=receipt,
-                                     payload_limit=_RAW_LIMIT, receipt_limit=_RECEIPT_LIMIT)
+        witness = None
+        def persist(payload, stamp):
+            nonlocal witness
+            receipt = _receipt(slot.target, slot.session_id, payload, stamp)
+            _publish_approved_empty_pair(root, folder, sequence=1, raw_file_id=slot.raw_file_id,
+                                         receipt_file_id=slot.receipt_file_id,
+                                         payload=payload, receipt=receipt,
+                                         payload_limit=_RAW_LIMIT, receipt_limit=_RECEIPT_LIMIT)
+            witness = SwitchPortRawWitness(stamp, sha256(receipt).hexdigest())
+        try:
+            capture = capture_h3c_switch_ports(
+                slot.target, session=session, budget=budget, sample=sample, stop=stop, persist_raw=persist,
+            )
+        except BaseException as exc:
+            if witness is not None:
+                raise SwitchPortRawOnly(witness) from exc
+            raise
+        if witness is None or witness.observed_at_ns != capture.observed_at_ns:
+            raise ValueError("switch port Raw receipt was not confirmed")
         return ApprovedSwitchPortProjection(
             slot.reservation, slot.target, slot.session_id, slot.dynamic_file_id,
             slot.raw_directory_id, slot.raw_file_id, slot.receipt_file_id, slot.static_file_id,
-            capture.observed_at_ns, capture.raw_sha256, sha256(receipt).hexdigest(),
+            capture.observed_at_ns, capture.raw_sha256, witness.receipt_sha256,
             capture.raw_payload, capture.ports,
         )
 
@@ -174,13 +199,40 @@ def publish_approved_switch_ports(projection: ApprovedSwitchPortProjection, *, t
         if f"{int(identity.volume):016x}" != root.volume_id or bytes(identity.file_id).hex() != projection.dynamic_file_id:
             raise ValueError("switch port Dynamic differs from approval")
         _no_live_journals(dynamic)
-        return publish_switch_port_snapshot(
+        count = publish_switch_port_snapshot(
             site, task_id=task_id, session_id=projection.session_id,
             device_id=projection.target.device_id, address_id=projection.target.address_id,
             source_id=projection.target.source_id, generation_id=projection.target.generation_id,
             observed_at_ns=projection.observed_at_ns, evidence=projection.raw_sha256,
             ports=list(projection.ports),
         )
+        verify_switch_port_readback(site, projection.target, task_id, projection.session_id,
+                                    projection.observed_at_ns, payload, count)
+        return count
+
+
+def verify_switch_port_readback(site, target, task_id, session_id, stamp, payload, count):
+    body = json.loads(payload)
+    commands = body.get("commands") if type(body) is dict else None
+    if type(commands) is not list or len(commands) != len(_COMMANDS):
+        raise ValueError("switch port retained Raw is not a complete observation")
+    outputs = {}
+    for command, entry in zip(_COMMANDS, commands, strict=True):
+        if type(entry) is not dict or entry.get("command") != command or type(entry.get("output")) is not str:
+            raise ValueError("switch port Raw command sequence differs")
+        _reject_cli_error(command, entry["output"])
+        outputs[command] = entry["output"]
+    if _raw_envelope(target, stamp, outputs) != payload:
+        raise ValueError("switch port retained Raw scope/digest differs")
+    ports = parse_switch_port_outputs(outputs)
+    expected = {
+        "task_id": task_id, "session_id": session_id, "site_id": target.site_id,
+        "device_id": target.device_id, "address_id": target.address_id, "source_id": target.source_id,
+        "generation_id": target.generation_id, "observed_at_ns": str(stamp),
+        "evidence": sha256(payload).hexdigest(), "items": list(ports),
+    }
+    if count != len(ports) or read_switch_port_facts(site, task_id=task_id) != expected:
+        raise ValueError("switch port immutable Facts differ from retained Raw")
 
 
 __all__ = ["ApprovedSwitchPortSlot", "ApprovedSwitchPortProjection", "capture_approved_switch_ports", "publish_approved_switch_ports"]

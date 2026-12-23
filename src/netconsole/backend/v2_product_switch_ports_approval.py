@@ -16,11 +16,13 @@ from netconsole.application.rail_transit.v2_integer_persistent_collector_lease i
 from netconsole.application.rail_transit.v2_integer_trackside_switch import IntegerTracksideSwitchRequest, _read_current_switch_address
 from netconsole.application.rail_transit.v2_persistent_switch_port_capture import (
     ApprovedSwitchPortSlot, capture_approved_switch_ports, publish_approved_switch_ports,
+    SwitchPortRawOnly, SwitchPortRawWitness, verify_switch_port_readback,
 )
 from netconsole.application.rail_transit.v2_persistent_switch_ports import IntegerSwitchPortCapture
 from netconsole.application.rail_transit.v2_persistent_switch_lldp import ApprovedSwitchLldpSlot
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import _create_file
+from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
 from netconsole.application.rail_transit.v2_switch_host_session import (
     H3cSwitchSession, HostSwitchCredentialProvider, open_native_switch_ssh_session,
 )
@@ -132,7 +134,7 @@ class ProductSwitchPortOwner:
             raise ValueError("switch port owner requires exactly one Host session source")
         if type(budget) is not ResourceBudget or not callable(sample):
             raise ValueError("switch port owner requires typed Host resource evidence")
-        with _hold_native_grant(selection, receipt, launch_id) as grant:
+        with self._hold_grant(selection, receipt, launch_id) as grant:
             if session is not None and getattr(session, "host", None) != grant.slot.target.approved_address:
                 raise PermissionError("switch port Host session differs from approved endpoint")
             self._grant = grant
@@ -200,6 +202,47 @@ class ProductSwitchPortOwner:
             if reopened != identity or profile.api.read_snapshot(handle, profile.api.snapshot_length(handle, len(body))) != body:
                 raise ValueError("switch port consumption proof unconfirmed")
 
+    def _hold_grant(self, selection, receipt, launch):
+        return _hold_native_grant(selection, receipt, launch)
+
+    @contextmanager
+    def _hold_evidence(self, grant):
+        with _protected_profile(grant.location.directory) as evidence:
+            if (evidence.volume_id, evidence.file_id) != (grant.location.volume_id, grant.location.file_id):
+                raise PermissionError("switch port independent approval changed")
+            yield evidence
+
+    def _expected_index_ids(self):
+        return None
+
+    def _admit_task(self, site, grant):
+        target = grant.slot.target
+        return admit_collection_task(
+            site, operation="SWITCH_PORT_INVENTORY", session_id=grant.slot.session_id,
+            source_id=target.source_id, generation_id=target.generation_id,
+            device_id=target.device_id, address_id=target.address_id, role=grant.host_slot.request.role,
+        )
+
+    def _revalidate_analysis(self):
+        return None
+
+    def _record_raw(self, grant, admission, index_ids, outcome, witness, *, count=None, error_code=None):
+        locator = f"switch_port_inventory/session-{grant.slot.session_id}/1.raw"
+        with _reserve_persistent_v2_collector(grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id) as site:
+            finish_collection_task(
+                site, admission, outcome=outcome, fact_count=count, error_code=error_code,
+                raw_receipt_sha256=witness.receipt_sha256, raw_file_id=grant.slot.raw_file_id,
+                receipt_file_id=grant.slot.receipt_file_id, raw_locator=locator,
+                observed_at_ns=witness.observed_at_ns,
+            )
+        self._readback = ExactFiniteCollectionReadback(
+            admission, index_ids, outcome, count, witness.receipt_sha256,
+            grant.slot.raw_directory_id, grant.slot.raw_file_id, grant.slot.receipt_file_id, locator,
+        )
+        return {"status": "observed" if outcome == "OBSERVED" else "raw_only",
+                "task_id": encode_id(admission.task_id), "session_id": encode_id(grant.slot.session_id),
+                "count": count, "raw_receipt_sha256": witness.receipt_sha256}
+
     def run(self, *, dispatch_id: str | None = None):
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("switch port owner already running")
@@ -210,11 +253,11 @@ class ProductSwitchPortOwner:
             ):
                 raise PermissionError("switch port owner already used or stopping")
             with (
-                _hold_native_grant(self._selection, self._receipt, self._grant.launch) as grant,
-                _protected_profile(grant.location.directory) as evidence,
+                self._hold_grant(self._selection, self._receipt, self._grant.launch) as grant,
+                self._hold_evidence(self._grant) as evidence,
                 ExitStack() as index_hold,
             ):
-                if grant != self._grant or (evidence.volume_id, evidence.file_id) != (grant.location.volume_id, grant.location.file_id):
+                if grant != self._grant:
                     raise PermissionError("switch port independent approval changed")
                 target = grant.slot.target
                 with _reserve_persistent_v2_collector(grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id) as task_site:
@@ -229,17 +272,16 @@ class ProductSwitchPortOwner:
                     ):
                         raise PermissionError("finite collection index root differs from approval")
                     index_ids = pin_collection_indexes(
-                        index_root, task_site, index_hold, forbidden_ids=grant.data_ids,
+                        index_root, task_site, index_hold, forbidden_ids=grant.data_ids, expected=self._expected_index_ids(),
                     )
-                    admission = admit_collection_task(
-                        task_site, operation="SWITCH_PORT_INVENTORY", session_id=grant.slot.session_id,
-                        source_id=target.source_id, generation_id=target.generation_id,
-                        device_id=target.device_id, address_id=target.address_id, role=grant.host_slot.request.role,
-                    )
+                    admission = self._admit_task(task_site, grant)
                     self._last_task_id = admission.task_id
+                    self._used = True
+                    self._close_unconfirmed = True
                     transition_collection_task(task_site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
                     transition_collection_task(task_site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
-                self._used = True
+                projection = None
+                retained = None
                 try:
                     self._claim(grant, evidence)
                     if self._session is not None:
@@ -249,31 +291,43 @@ class ProductSwitchPortOwner:
                             grant.host_slot, credential_provider=self._credential_provider,
                             budget=self._budget, sample=self._sample, stop=self._stop,
                         ) as session:
-                            projection = capture_approved_switch_ports(grant.slot, session=session, budget=self._budget, sample=self._sample, stop=self._stop)
+                            try:
+                                projection = capture_approved_switch_ports(grant.slot, session=session, budget=self._budget, sample=self._sample, stop=self._stop)
+                            except SwitchPortRawOnly as exc:
+                                retained = exc.witness
+                                raise
+                    self._revalidate_analysis()
+                    if self._stop.is_set():
+                        raise InterruptedError("switch port stopped before projection")
                     count = publish_approved_switch_ports(projection, task_id=admission.task_id)
-                    with _reserve_persistent_v2_collector(grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id) as task_site:
-                        finish_collection_task(
-                            task_site, admission, outcome="OBSERVED", fact_count=count,
-                            raw_receipt_sha256=projection.receipt_sha256, raw_file_id=grant.slot.raw_file_id,
-                            receipt_file_id=grant.slot.receipt_file_id,
-                            raw_locator=f"switch_port_inventory/session-{grant.slot.session_id}/1.raw",
-                            observed_at_ns=time_ns(),
-                        )
-                    self._readback = ExactFiniteCollectionReadback(
-                        admission, index_ids, "OBSERVED", count, projection.receipt_sha256,
-                        grant.slot.raw_directory_id, grant.slot.raw_file_id, grant.slot.receipt_file_id,
-                        f"switch_port_inventory/session-{grant.slot.session_id}/1.raw",
-                    )
-                    return {"status": "observed", "task_id": encode_id(admission.task_id),
-                            "session_id": encode_id(grant.slot.session_id), "count": count,
-                            "raw_receipt_sha256": projection.receipt_sha256}
+                except HostFitApSshCloseUnconfirmed as exc:
+                    if projection is not None:
+                        retained = SwitchPortRawWitness(projection.observed_at_ns,projection.receipt_sha256)
+                    if retained is not None:
+                        self._record_raw(grant,admission,index_ids,"DRAIN_UNCONFIRMED",retained,error_code=type(exc).__name__)
+                    raise
+                except SwitchPortRawOnly as exc:
+                    result = self._record_raw(grant,admission,index_ids,"RAW_ONLY",exc.witness,error_code=type(exc).__name__)
+                    self._close_unconfirmed = False
+                    return result
                 except BaseException as exc:
+                    if projection is not None:
+                        result = self._record_raw(grant,admission,index_ids,"RAW_ONLY",
+                                                  SwitchPortRawWitness(projection.observed_at_ns,projection.receipt_sha256),
+                                                  error_code=type(exc).__name__)
+                        self._close_unconfirmed = False
+                        return result
                     with _reserve_persistent_v2_collector(grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id) as task_site:
                         finish_collection_task(
                             task_site, admission, outcome="CANCELLED" if self._stop.is_set() else "FAILED",
                             error_code="cancelled" if self._stop.is_set() else type(exc).__name__, observed_at_ns=time_ns(),
                         )
+                    self._close_unconfirmed = False
                     raise
+                result = self._record_raw(grant,admission,index_ids,"OBSERVED",
+                    SwitchPortRawWitness(projection.observed_at_ns,projection.receipt_sha256),count=count)
+                self._close_unconfirmed = False
+                return result
         finally:
             self._lock.release()
 
@@ -287,7 +341,7 @@ class ProductSwitchPortOwner:
         try:
             if self._stop.is_set() or self._close_unconfirmed:
                 raise RuntimeError("switch port owner stopping or drain unconfirmed")
-            with _hold_native_grant(self._selection, self._receipt, self._grant.launch) as grant:
+            with self._hold_grant(self._selection, self._receipt, self._grant.launch) as grant:
                 if grant != self._grant:
                     raise PermissionError("switch port independent approval changed")
                 slot = grant.slot
@@ -316,7 +370,7 @@ class ProductSwitchPortOwner:
                 or self._stop.is_set() or self._close_unconfirmed
             ):
                 raise PermissionError("finite collection readback requires exact current owner result")
-            with _hold_native_grant(self._selection, self._receipt, self._grant.launch) as grant:
+            with self._hold_grant(self._selection, self._receipt, self._grant.launch) as grant:
                 if grant != self._grant:
                     raise PermissionError("finite collection readback grant changed")
                 enrollment = grant.slot.reservation.enrollment
@@ -331,9 +385,13 @@ class ProductSwitchPortOwner:
                         enrollment.approved_root_volume_id, enrollment.approved_root_file_id,
                     ):
                         raise PermissionError("finite collection readback root differs from approval")
-                    return read_exact_finite_collection(
+                    evidence = read_exact_finite_collection(
                         root, site, held, proof=proof, forbidden_ids=grant.data_ids,
                     )
+                    if proof.outcome == "OBSERVED":
+                        verify_switch_port_readback(site, grant.slot.target, proof.admission.task_id, grant.slot.session_id,
+                                                    evidence.item.observed_at_ns, evidence.payload, proof.count)
+                    return evidence
         finally:
             self._lock.release()
 

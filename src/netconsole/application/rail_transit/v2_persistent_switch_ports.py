@@ -144,6 +144,8 @@ def _reject_cli_error(command: str, output: str) -> None:
 def _raw_envelope(target: IntegerSwitchPortCapture, stamp: int, outputs: Mapping[str, str]) -> bytes:
     commands = []
     for command in _COMMANDS:
+        if command not in outputs:
+            continue
         raw = outputs[command].encode("utf-8", errors="strict")
         commands.append({
             "command": command,
@@ -162,7 +164,7 @@ def _raw_envelope(target: IntegerSwitchPortCapture, stamp: int, outputs: Mapping
 
 def capture_h3c_switch_ports(
     target: IntegerSwitchPortCapture, *, session: H3cSwitchPortSession,
-    budget: ResourceBudget, sample: Callable[[], ResourceSample], stop: Event,
+    budget: ResourceBudget, sample: Callable[[], ResourceSample], stop: Event, persist_raw=None,
 ) -> SwitchPortCapture:
     """Capture bounded H3C port evidence without opening or closing a session."""
     if runtime_mode() is not RuntimeMode.DESKTOP or type(target) is not IntegerSwitchPortCapture:
@@ -171,24 +173,36 @@ def capture_h3c_switch_ports(
         raise PermissionError("switch port session differs from the approved endpoint")
     if type(budget) is not ResourceBudget or type(stop) is not Event or not callable(sample):
         raise ValueError("switch port capture requires typed resource evidence and stop signal")
+    if persist_raw is not None and not callable(persist_raw):
+        raise ValueError("switch port Raw persistence callback invalid")
     outputs: dict[str, str] = {}
-    for command in _COMMANDS:
-        if stop.is_set():
-            raise InterruptedError("switch port capture cancelled")
-        if not decide_pressure(sample(), budget).may_start_capture:
-            raise RuntimeError("switch port capture held by resource budget")
-        output = session.send_command_timing(
-            command, read_timeout=30, last_read=2, strip_prompt=False, strip_command=False,
-        )
-        if type(output) is not str or len(output.encode("utf-8")) > _COMMAND_LIMIT:
-            raise ValueError(f"H3C switch command output exceeds its byte bound: {command}")
-        _reject_cli_error(command, output)
-        outputs[command] = output
-    if stop.is_set():
-        raise InterruptedError("switch port capture cancelled")
+    payload = b""
+    stamp = 0
+    try:
+        for command in _COMMANDS:
+            if stop.is_set():
+                raise InterruptedError("switch port capture cancelled")
+            if not decide_pressure(sample(), budget).may_start_capture:
+                raise RuntimeError("switch port capture held by resource budget")
+            output = session.send_command_timing(
+                command, read_timeout=30, last_read=2, strip_prompt=False, strip_command=False,
+            )
+            if type(output) is not str or len(output.encode("utf-8")) > _COMMAND_LIMIT:
+                raise ValueError(f"H3C switch command output exceeds its byte bound: {command}")
+            candidate = {**outputs, command: output}
+            candidate_stamp = require_id(time_ns())
+            bounded = _raw_envelope(target, candidate_stamp, candidate)
+            outputs, payload, stamp = candidate, bounded, candidate_stamp
+            _reject_cli_error(command, output)
+    except BaseException:
+        if payload and persist_raw is not None:
+            persist_raw(payload, stamp)
+        raise
+    if persist_raw is not None:
+        persist_raw(payload, stamp)
+    if stop.is_set() or not decide_pressure(sample(), budget).may_start_analysis:
+        raise InterruptedError("switch port capture cancelled or analysis deferred after read")
     ports = parse_switch_port_outputs(outputs)
-    stamp = require_id(time_ns())
-    payload = _raw_envelope(target, stamp, outputs)
     return SwitchPortCapture(target, stamp, payload, sha256(payload).hexdigest(), ports)
 
 
