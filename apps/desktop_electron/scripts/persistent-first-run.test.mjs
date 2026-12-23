@@ -16,10 +16,11 @@ function fixture(mode='created'){
       while(buffer.includes('\n')){
         const i=buffer.indexOf('\n'),message=JSON.parse(buffer.slice(0,i));buffer=buffer.slice(i+1)
         requests.push(message)
-        if(message.command==='preview-first-import'){
+        if(message.command==='preview-first-import'||message.command==='preview-first-empty'){
+          const blank=message.command==='preview-first-empty'
           child.stdout.write(JSON.stringify({event:'preview',preview_id:'a'.repeat(32),preview:{
-            site_id:55,display_name:'Imported line',devices:1,organizations:2,
-            source_snapshot_sha256:'1'.repeat(64),installed_snapshot_sha256:'2'.repeat(64),
+            site_id:blank?1:55,display_name:blank?message.display_name:'Imported line',devices:blank?0:1,organizations:blank?1:2,
+            source_snapshot_sha256:blank?null:'1'.repeat(64),installed_snapshot_sha256:'2'.repeat(64),
             target:'D:\\Business\\NetConsoleData-v2',
           }})+'\n')
         }else{
@@ -53,4 +54,18 @@ test('cancel is not approval and failed publication is unconfirmed, never automa
   const failed=fixture('failed')
   assert.equal(await runPersistentFirstImport(failed.approval,{...failed.options,confirm:async()=>true}),'unconfirmed')
   assert.equal(failed.requests.length,2)
+})
+
+test('blank first site needs only a name, exact folder and confirmation, not a package',async()=>{
+  const {approval,options,requests}=fixture()
+  const {choosePackage,...rest}=options
+  assert.equal(await runPersistentFirstImport(approval,{...rest,chooseName:async()=> 'Blank first line',confirm:async offer=>{
+    assert.equal(offer.site_id,1);assert.equal(offer.devices,0);assert.equal(offer.organizations,1)
+    assert.equal(offer.source_snapshot_sha256,null);return true
+  }}),'created')
+  assert.deepEqual(requests,[{command:'preview-first-empty',data_parent:'D:\\Business',display_name:'Blank first line'},
+    {command:'confirm-first-import',preview_id:'a'.repeat(32)}])
+  const both=fixture()
+  assert.equal(await runPersistentFirstImport(both.approval,{...both.options,chooseName:async()=> 'Blank first line',confirm:async()=>true}),'failed')
+  assert.equal(both.requests.length,0)
 })

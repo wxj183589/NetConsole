@@ -18,8 +18,10 @@ from netconsole.storage import v2_catalog_operator_receipt as controls
 from netconsole.application.rail_transit import v2_integer_persistent_collector_lease as collector
 
 
-@pytest.mark.parametrize("schema6",[False,True])
+@pytest.mark.parametrize("schema6",[False,True,"empty"])
 def test_first_run_requires_confirmation_preserves_source_and_cold_native_launch(tmp_path,monkeypatch,schema6):
+    empty=schema6=="empty"
+    site_id=1 if empty else 55
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE","test")
     monkeypatch.setenv("NETCONSOLE_ALLOW_PRODUCTION_WRITE","0")
     monkeypatch.delenv("NETCONSOLE_DEV_REAL_DATA",raising=False)
@@ -31,7 +33,7 @@ def test_first_run_requires_confirmation_preserves_source_and_cold_native_launch
     source.register_site_profile("First imported line",line)
     source.register_organization("Station","station",line)
     device=source.save_device("Switch",kind="switch",org_id=line,primary_address="192.0.2.55")
-    if schema6:
+    if schema6 is True:
         source.set_syslog_settings()
         blank=source.register_organization("Retired node","other",line)
         source.retire_unused_organization(blank,expected_name="Retired node",expected_kind="other",expected_parent_id=line)
@@ -99,31 +101,36 @@ def test_first_run_requires_confirmation_preserves_source_and_cold_native_launch
         body["root"]=str(Path(target.anchor)/"synthetic-first-run-data")
         return replace(original_parse(first._canonical(body),location,expected_site_id,expected_site_schema,**kwargs),root=target)
     monkeypatch.setattr(controls,"_parse",parse)
-    def command(follow):
-        request={"command":"preview-first-import","data_parent":str(destination),"package":str(package)}
+    def command(follow,override=None):
+        request=override or ({"command":"preview-first-empty","data_parent":str(destination),"display_name":"Blank first line"} if empty else {"command":"preview-first-import","data_parent":str(destination),"package":str(package)})
         control=StringIO(json.dumps(request)+"\n"+json.dumps(follow)+"\n");out=StringIO()
         result=first.serve_first_run(control,out,operator=operator)
         return result,[json.loads(row) for row in out.getvalue().splitlines()]
+    if empty:
+        status,events=command({}, {"command":"preview-first-empty","data_parent":str(destination),"display_name":"Blank first line","package":str(package)})
+        assert status!=0 and [e["event"] for e in events]==["failed"]
+        assert not operator.exists() and not target.exists()
     status,events=command({"command":"cancel-first-import","preview_id":"a"*32})
     assert status==0 and [e["event"] for e in events]==["preview","cancelled"]
     assert not operator.exists() and not target.exists()
     status,events=command({"command":"confirm-first-import","preview_id":"a"*32})
     assert status==0,events
     assert [e["event"] for e in events]==["preview","created"]
-    assert events[0]["preview"]["source_snapshot_sha256"]==sha256(raw).hexdigest()
-    assert (events[0]["preview"]["installed_snapshot_sha256"]==sha256(raw).hexdigest()) is schema6
+    assert events[0]["preview"]["source_snapshot_sha256"]==(None if empty else sha256(raw).hexdigest())
+    assert (events[0]["preview"]["installed_snapshot_sha256"]==sha256(raw).hexdigest()) is (schema6 is True)
     assert package.read_bytes()==raw
     assert json.loads((operator/"first-run-pending.json").read_bytes())["state"]=="COMMITTED"
+    assert json.loads((operator/"site-create-highwater.json").read_bytes())["last_site_id"]==site_id
     selection=controls.read_fixed_catalog_selection(operator)
-    receipt=controls.read_approved_catalog_receipt(selection.location,expected_site_id=55,expected_site_schema=3)
+    receipt=controls.read_approved_catalog_receipt(selection.location,expected_site_id=site_id,expected_site_schema=3)
     first.verify_first_run_completion(operator,receipt)
     launch=native.consume_product_native_launch(selection,receipt)
     reopened=runtime.ProductRuntimeAdmission(selection,receipt,launch)
     with reopened.hold_site() as (site,_,__):
         with closing(site._open("static")) as db:
-            assert db.execute("SELECT display_name FROM site_profile").fetchone()==("First imported line",)
-            assert db.execute("SELECT name FROM devices").fetchall()==[("Switch",)]
-            if schema6:
+            assert db.execute("SELECT display_name FROM site_profile").fetchone()==(("Blank first line" if empty else "First imported line"),)
+            assert db.execute("SELECT name FROM devices").fetchall()==([] if empty else [("Switch",)])
+            if schema6 is True:
                 assert db.execute("SELECT source FROM device_metadata").fetchall()==[("USER_CONFIRMED",)]
                 assert db.execute("SELECT org_id FROM organization_retirements").fetchall()==[(blank,)]
         for domain in ("dynamic","tasks","history"):
@@ -142,9 +149,9 @@ def test_first_run_requires_confirmation_preserves_source_and_cold_native_launch
     status,events=command({"command":"confirm-first-import","preview_id":"a"*32})
     assert status!=0 and [e["event"] for e in events]==["preview","failed"]
     assert json.loads((operator/"first-run-pending.json").read_bytes())["state"]=="PENDING"
-    assert (target/"55"/"static.sqlite3").exists()
+    assert (target/str(site_id)/"static.sqlite3").exists()
     selection=controls.read_fixed_catalog_selection(operator)
-    receipt=controls.read_approved_catalog_receipt(selection.location,expected_site_id=55,expected_site_schema=3)
+    receipt=controls.read_approved_catalog_receipt(selection.location,expected_site_id=site_id,expected_site_schema=3)
     with pytest.raises(PermissionError,match="completion"):
         first.verify_first_run_completion(operator,receipt)
     retained={path:path.read_bytes() for path in target.rglob("*") if path.is_file()}

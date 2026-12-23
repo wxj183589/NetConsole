@@ -3,6 +3,21 @@ import { ipcRenderer } from 'electron'
 // This isolated preload belongs only to the fixed, script-free credential
 // dialog. Nothing is exposed to the page's main world or product renderer.
 window.addEventListener('DOMContentLoaded', () => {
+  const siteForm=document.querySelector<HTMLFormElement>('#first-site-name')
+  const siteName=document.querySelector<HTMLInputElement>('#site-name')
+  if (siteForm && siteName) {
+    siteForm.addEventListener('submit',event=>{
+      event.preventDefault()
+      if (!event.isTrusted||!siteForm.reportValidity()) return
+      const value=siteName.value.trim()
+      if (!value.length||value.length>255||/[\u0000-\u001f\u007f]/u.test(value)) return
+      siteForm.querySelector('button')!.disabled=true
+      void ipcRenderer.invoke('netconsole:v2-first-site:name',value).catch(()=>{
+        siteForm.querySelector('button')!.disabled=false
+      })
+    })
+    return
+  }
   const form = document.querySelector<HTMLFormElement>('#credential')
   const username = document.querySelector<HTMLInputElement>('#username')
   const password = document.querySelector<HTMLInputElement>('#password')

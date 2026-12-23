@@ -79,6 +79,28 @@ def first_import_preview(operator:Path,parent:Path,package:Path):
             yield offer, selected, raw, op_parent, data_parent, target
 
 
+@contextmanager
+def first_empty_preview(operator:Path,parent:Path,name:str):
+    from netconsole.backend.v2_product_site_create import _snapshot
+    if (operator.name!="NetConsole-V2-Operator" or not operator.is_absolute() or not parent.is_absolute()
+        or type(name) is not str or name!=name.strip() or not 1<=len(name)<=255
+        or any(ord(c)<32 or ord(c)==127 for c in name)):
+        raise ValueError("explicit valid first site name and local parent required")
+    target=parent/"NetConsoleData-v2"
+    if target.is_relative_to(operator) or operator.is_relative_to(target):
+        raise PermissionError("first DATA and operator must be independent")
+    _absent(operator); _absent(target)
+    with pin_selected_windows_directory(operator.parent) as op_parent, pin_selected_windows_directory(parent) as data_parent:
+        if (op_parent.canonical_root!=operator.parent or data_parent.canonical_root!=parent
+            or op_parent.acl._owner!=data_parent.acl._owner):
+            raise PermissionError("local first-run parents or owner changed")
+        raw=_snapshot(1,name)
+        digest=sha256(raw).hexdigest()
+        offer={"display_name":name,"site_id":1,"devices":0,"organizations":1,
+               "source_snapshot_sha256":None,"installed_snapshot_sha256":digest,"target":str(target)}
+        yield offer,None,raw,op_parent,data_parent,target
+
+
 def _construct_first(operator,offer,raw,op_parent,data_parent,target):
     _absent(operator); _absent(target)
     _create_native_directory(operator,op_parent.acl._owner)
@@ -115,6 +137,10 @@ def _construct_first(operator,offer,raw,op_parent,data_parent,target):
         approved=read_approved_catalog_receipt(selection.location,expected_site_id=site_id,expected_site_schema=result.site_schema)
         if approved.ready_marker_sha256!=result.ready_marker_sha256 or approved.static_snapshot_sha256!=digest:
             raise PermissionError("first enrollment readback differs")
+        _write_verified(authority,operator/"site-create-highwater.json",_canonical({
+            "kind":"netconsole-v2-site-create-highwater","schema":1,
+            "root_volume_id":result.root_volume_id,"root_file_id":result.root_file_id,
+            "last_site_id":encode_id(site_id)}),forbidden)
         # The user explicitly confirmed creating and opening this first new
         # product. Only the ordinary single native launch ticket is staged.
         stage_fixed_product_native_launch(operator,review=lambda *_:None,confirm=lambda:True)
@@ -138,6 +164,7 @@ def verify_first_run_completion(operator,receipt):
         if (type(value) is not dict or set(value)!=keys or value["kind"]!="netconsole-v2-first-run-pending"
             or type(value["schema"]) is not int or value["schema"]!=1 or value["state"]!="COMMITTED"
             or value["target"]!=str(receipt.root) or int(value["site_id"])!=receipt.site_id
+            or value["source_snapshot_sha256"] is None and (receipt.site_id!=1 or value["devices"]!=0 or value["organizations"]!=1)
             or _canonical(value)!=pending[1]):
             raise PermissionError("first-run completion was not confirmed; preserve existing evidence")
 
@@ -145,10 +172,16 @@ def verify_first_run_completion(operator,receipt):
 def serve_first_run(control,output,*,operator):
     try:
         request=_line(control)
-        if (type(request) is not dict or set(request)!={"command","data_parent","package"} or request["command"]!="preview-first-import"
-            or not all(type(request[key]) is str for key in ("data_parent","package"))):
+        if type(request) is not dict:
             raise ValueError("exact first-run preview request required")
-        with first_import_preview(operator,Path(request["data_parent"]),Path(request["package"])) as (offer,selected,raw,op_parent,data_parent,target):
+        command=request.get("command")
+        if command=="preview-first-import" and set(request)=={"command","data_parent","package"} and all(type(request[k]) is str for k in ("data_parent","package")):
+            context=first_import_preview(operator,Path(request["data_parent"]),Path(request["package"]))
+        elif command=="preview-first-empty" and set(request)=={"command","data_parent","display_name"} and all(type(request[k]) is str for k in ("data_parent","display_name")):
+            context=first_empty_preview(operator,Path(request["data_parent"]),request["display_name"])
+        else:
+            raise ValueError("exact mutually exclusive first-run preview required")
+        with context as (offer,selected,raw,op_parent,data_parent,target):
             preview=token_hex(16)
             _event(output,"preview",preview_id=preview,preview=offer)
             follow=_line(control)
