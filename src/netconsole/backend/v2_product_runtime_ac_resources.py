@@ -176,6 +176,9 @@ class ProductRuntimeAcResourceCoordinator(RuntimeFiniteSshDrainCoordinator, Prod
             capture = owner._runtime_binding.slot.capture
             if (capture.role, capture.approved_address) != (expected_role, expected_address):
                 owner.request_shutdown()
+                with self._admission.hold_site() as (site, _, __):
+                    finish_collection_task(site, owner._runtime_binding.admission,
+                                           outcome="FAILED", error_code="TARGET_CHANGED_BEFORE_DISPATCH")
                 raise PermissionError("AC management address changed before native admission")
             self._prepared[request_id] = _Prepared(request_id, owner, device_id, address_id)
             return owner.pending.scope
