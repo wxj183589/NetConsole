@@ -51,7 +51,9 @@ from netconsole.repositories.v2_persistent_catalog import (
     TrustedLiveStaticCatalogEnrollment, TrustedV2CatalogEnrollment, open_pinned_catalog_scope,
     open_pinned_live_static_catalog_scope,
 )
-from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history, read_collection_raw, read_collection_task
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    read_collection_history, read_collection_raw, read_collection_raw_evidence, read_collection_task,
+)
 from netconsole.backend.v2_unattended_history_export import build_v2_unattended_history_export
 from netconsole.backend.v2_persistent_catalog_writer import (
     PersistentCatalogWriteBlocked, PersistentCatalogWriteOwner, PersistentCatalogWriteSession,
@@ -461,7 +463,7 @@ def open_v2_persistent_catalog(
                     site, operation=operation, from_at=from_at, before_at=before_at,
                     device_id=_optional_id(device_id), address_id=_optional_id(address_id),
                     read_history=read_collection_history, read_task=read_collection_task,
-                    read_raw=read_collection_raw,
+                    read_raw=read_collection_raw_evidence,
                 )
             except LookupError as exc:
                 raise HTTPException(404, str(exc), headers=_NO_STORE) from None

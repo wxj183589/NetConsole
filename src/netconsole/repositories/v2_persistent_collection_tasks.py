@@ -27,6 +27,8 @@ _HEX32 = re.compile(r"[0-9a-f]{32}")
 _HEX64 = re.compile(r"[0-9a-f]{64}")
 _COLLECTION_RAW_MAX_BYTES = 4 * 1024 * 1024
 _COLLECTION_RECEIPT_MAX_BYTES = 4096
+# Syslog segments carry metadata for up to 64 records per receipt.
+_COLLECTION_SYSLOG_RECEIPT_MAX_BYTES = 32 * 1024
 
 
 @dataclass(frozen=True, slots=True)
@@ -449,8 +451,8 @@ def _read_bounded(path: Path, limit: int) -> bytes:
     return data
 
 
-def read_collection_raw(site: _ReadOnlySite, task_id: int) -> tuple[CollectionHistoryItem, bytes]:
-    """Read one indexed Raw payload after validating its committed receipt."""
+def read_collection_raw_evidence(site: _ReadOnlySite, task_id: int) -> tuple[CollectionHistoryItem, bytes, bytes]:
+    """Read one indexed Raw payload and its digest-verified committed receipt."""
     if not isinstance(site, _ReadOnlySite) or not site.active():
         raise ValueError("persistent collection History lease is not active")
     task_id = _positive(task_id, "task_id")
@@ -488,7 +490,9 @@ def read_collection_raw(site: _ReadOnlySite, task_id: int) -> tuple[CollectionHi
     if (not receipt_path.is_relative_to(raw_root) or receipt_path.resolve() != receipt_path
             or not receipt_path.is_file()):
         raise ValueError("collection History Raw receipt is missing or redirected")
-    receipt = _read_bounded(receipt_path, _COLLECTION_RECEIPT_MAX_BYTES)
+    receipt_limit = (_COLLECTION_SYSLOG_RECEIPT_MAX_BYTES if item.operation == "SYSLOG"
+                     else _COLLECTION_RECEIPT_MAX_BYTES)
+    receipt = _read_bounded(receipt_path, receipt_limit)
     if sha256(receipt).hexdigest() != item.raw_receipt_sha256:
         raise ValueError("collection History Raw receipt digest differs")
     payload = _read_bounded(raw_path, _COLLECTION_RAW_MAX_BYTES)
@@ -498,7 +502,7 @@ def read_collection_raw(site: _ReadOnlySite, task_id: int) -> tuple[CollectionHi
     if item.operation == "SYSLOG":
         if not isinstance(metadata, dict) or metadata.get("raw_sha256") != sha256(payload).hexdigest():
             raise ValueError("collection History Syslog payload differs from its receipt")
-        return item, payload
+        return item, payload, receipt
     expected_kind = {
         "FIT_AP_OPTICAL": "fit-ap-optical", "SWITCH_LLDP": "switch-lldp",
         "AC_MESH_LINK": "ac-mesh-link-v9", "MR_MESH_LINK": "mr-mesh-link-command",
@@ -508,4 +512,10 @@ def read_collection_raw(site: _ReadOnlySite, task_id: int) -> tuple[CollectionHi
     }[item.operation]
     if not isinstance(metadata, dict) or metadata.get("kind") != expected_kind or metadata.get("raw_sha256") != sha256(payload).hexdigest():
         raise ValueError("collection History Raw payload differs from its receipt")
+    return item, payload, receipt
+
+
+def read_collection_raw(site: _ReadOnlySite, task_id: int) -> tuple[CollectionHistoryItem, bytes]:
+    """Read one indexed Raw payload without changing the existing caller contract."""
+    item, payload, _receipt = read_collection_raw_evidence(site, task_id)
     return item, payload

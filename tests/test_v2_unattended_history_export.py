@@ -1,68 +1,191 @@
-from dataclasses import dataclass
+from contextlib import closing
+from dataclasses import replace
+from hashlib import sha256
+from threading import Event
+from types import SimpleNamespace
 import base64
 import json
+import sqlite3
 
 import pytest
 
+from netconsole.application.rail_transit.v2_persistent_heartbeat import _receipt, _project
+from netconsole.application.rail_transit.v2_persistent_syslog_segment import _encode_records, _decode, PersistentSyslogSeal
+from netconsole.application.rail_transit.v2_persistent_syslog_history import _base_rows
 from netconsole.backend.v2_unattended_history_export import build_v2_unattended_history_export
-from netconsole.repositories.v2_persistent_collection_tasks import CollectionHistoryItem, CollectionTaskStatus
+from netconsole.repositories import v2_integer_foundation as foundation
+from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+from netconsole.repositories.v2_persistent_collection_tasks import (
+    admit_collection_task, finish_collection_task, read_collection_history,
+    read_collection_task, read_collection_raw_evidence, transition_collection_task,
+)
+from netconsole.repositories.v2_persistent_heartbeat_facts import publish_native_heartbeat_fact
+from netconsole.repositories.v2_persistent_syslog_facts import _publish_verified_syslog_facts
+from netconsole.services.ground_unattended.integer_syslog_ingress import (
+    IntegerSyslogRawAdmission, IntegerSyslogEnvelope, IntegerSyslogTransport,
+)
+
+_OBSERVED = 1_800_000_000_000_000_000
 
 
-@dataclass(frozen=True)
-class _Site:
-    site_id: int = 19
+@pytest.fixture
+def site(tmp_path):
+    folder = tmp_path / "19"
+    folder.mkdir()
+    foundation._build_integer_site(folder, 19, include_formal_heartbeat=True, include_formal_syslog=True)
+    return _ReadOnlySite(folder, 19, Event())
 
 
-def _history(*, outcome="OBSERVED", fact_count=2):
-    return CollectionHistoryItem(
-        101, 202, 19, "HEARTBEAT", 3, 4, 17, 13, "PRIMARY", 1_800_000_000_000_000_000,
-        outcome, fact_count, "receipt-digest", "raw-file", "receipt-file", "raw/heartbeat.json",
+def _seed(site, operation, *, publish=True):
+    if operation == "HEARTBEAT":
+        scope = (111, 222, site.site_id, 3, 4, 17, 13, "PRIMARY", "192.0.2.1")
+        slot = SimpleNamespace(scope=lambda: scope, target=scope[-1])
+        payload = b'{"resp":{"host":"192.0.2.1","seq":9,"rtt":2.5}}'
+        stamp = "2027-01-15T08:00:00.000+08:00"
+        receipt, seal = _receipt(slot, payload, stamp, 200)
+        row = _project(slot, payload, stamp, 200, seal)
+        locator = "heartbeat/run-111/222.raw"
+        if publish:
+            publish_native_heartbeat_fact(site, site.directory / "history.sqlite3", scope[:2], row)
+        count = 1
+        target = dict(source_id=3, generation_id=4, device_id=17, address_id=13, role="PRIMARY")
+    else:
+        scope = IntegerSyslogRawAdmission(site.site_id, 111, 222, 333)
+        # 64 long IPv6 observations produce a valid native receipt large enough
+        # to catch the previous (non-Syslog) 4 KiB receipt limit in formal export.
+        messages = tuple(IntegerSyslogEnvelope(
+            site.site_id, scope.run_id, scope.session_id, scope.raw_stream_id, seq,
+            f"<13>Jan 15 00:00:01 switch audit-{seq}".encode(), "2001:db8:ffff:ffff:ffff:ffff:ffff:ffff",
+            514, IntegerSyslogTransport.TCP if seq % 2 else IntegerSyslogTransport.UDP, _OBSERVED + seq,
+        ) for seq in range(1, 65))
+        revision = "a" * 64
+        payload, receipt = _encode_records(scope, revision, 1, 1, messages)
+        assert len(receipt) > 4096
+        seal = PersistentSyslogSeal(len(messages), sha256(payload).hexdigest(), sha256(receipt).hexdigest())
+        slot = SimpleNamespace(scope=scope, settings_revision=revision, segment_id=1, first_sequence=1)
+        locator = "syslog/run-111-session-222-stream-333/1.raw"
+        if publish:
+            rows = _base_rows(slot, seal, _decode(slot, seal, payload, receipt))
+            _publish_verified_syslog_facts(site, site.directory / "history.sqlite3", rows)
+        count = 64
+        target = dict(source_id=None, generation_id=None, device_id=None, address_id=None, role=None)
+
+    path = site.directory / "raw" / locator
+    path.parent.mkdir(parents=True)
+    path.write_bytes(payload)
+    path.with_suffix(".receipt").write_bytes(receipt)
+    admission = admit_collection_task(site, operation=operation, session_id=None, admitted_at_ns=_OBSERVED-1, **target)
+    transition_collection_task(site, admission, expected="ADMITTED", state="RUNNING")
+    finish_collection_task(
+        site, admission, outcome="OBSERVED", fact_count=count, raw_receipt_sha256=sha256(receipt).hexdigest(),
+        raw_file_id="b"*32, receipt_file_id="c"*32, raw_locator=locator, observed_at_ns=_OBSERVED,
     )
+    return admission, payload, receipt
 
 
-def _task(row, *, state="COMPLETED", outcome="OBSERVED", fact_count=2):
-    return CollectionTaskStatus(row.task_id, row.session_id, row.operation, state, outcome, fact_count, row.observed_at_ns)
+def _build(site, operation="HEARTBEAT", **overrides):
+    kwargs = dict(operation=operation, from_at="2027-01-15T00:00:00Z", before_at="2027-01-16T00:00:00Z",
+                  device_id=17 if operation == "HEARTBEAT" else None, address_id=13 if operation == "HEARTBEAT" else None,
+                  read_history=read_collection_history, read_task=read_collection_task, read_raw=read_collection_raw_evidence)
+    kwargs.update(overrides)
+    return build_v2_unattended_history_export(site, **kwargs)
 
 
-def _build(row=None, task=None, raw=b'{"heartbeat":true}'):
-    row = row or _history()
-    task = task or _task(row)
-    return build_v2_unattended_history_export(
-        _Site(), operation="HEARTBEAT", from_at="2027-01-15T00:00:00Z", before_at="2027-01-16T00:00:00Z",
-        device_id=17, address_id=13,
-        read_history=lambda *_a, **_k: (row,), read_task=lambda *_a, **_k: task,
-        read_raw=lambda *_a, **_k: (row, raw),
-    )
-
-
-def test_export_reconciles_tasks_history_and_raw_and_keeps_raw_payload():
-    payload = json.loads(_build())
+@pytest.mark.parametrize("operation,count", [("HEARTBEAT", 1), ("SYSLOG", 64)])
+def test_export_reconciles_actual_tasks_history_raw_receipt_and_facts(site, operation, count):
+    admission, raw, receipt = _seed(site, operation)
+    payload = json.loads(_build(site, operation))
     assert payload["evidence"] == "V2_TASKS_HISTORY_RAW_FACTS_RECONCILED"
     assert payload["interval"]["end_inclusive"] is False
-    assert payload["items"][0]["task"]["state"] == "COMPLETED"
-    assert base64.b64decode(payload["items"][0]["raw"]["payload_base64"]) == b'{"heartbeat":true}'
+    item = payload["items"][0]
+    assert item["task"]["state"] == "COMPLETED" and item["task"]["task_id"] == admission.task_id
+    assert base64.b64decode(item["raw"]["payload_base64"]) == raw
+    assert base64.b64decode(item["raw"]["receipt_base64"]) == receipt
+    assert len(item["facts"]) == count
+    assert all(fact["receipt_sha256"] == sha256(receipt).hexdigest() for fact in item["facts"])
+    if operation == "HEARTBEAT":
+        assert item["facts"][0]["rtt_ms"] == 2.5
+    else:
+        assert [fact["sequence"] for fact in item["facts"]] == list(range(1, 65))
+        assert item["facts"][0]["mapping_state"] == "UNMAPPED"
+        assert item["facts"][0]["transport"] == "TCP"
+        assert item["facts"][1]["transport"] == "UDP"
 
 
-@pytest.mark.parametrize("row,task", [
-    (_history(outcome="RAW_ONLY"), _task(_history(outcome="RAW_ONLY"), outcome="RAW_ONLY")),
-    (_history(), _task(_history(), state="RAW_ONLY")),
-    (_history(fact_count=2), _task(_history(fact_count=2), fact_count=1)),
+@pytest.mark.parametrize("operation", ["HEARTBEAT", "SYSLOG"])
+def test_export_rejects_missing_facts_despite_matching_tasks_history_and_raw(site, operation):
+    _seed(site, operation, publish=False)
+    with pytest.raises(ValueError, match="实际 Facts"):
+        _build(site, operation)
+
+
+@pytest.mark.parametrize("operation, mutation", [
+    ("HEARTBEAT", "UPDATE heartbeat_facts SET rtt_ms=4.5"),
+    ("HEARTBEAT", "UPDATE heartbeat_facts SET address_id=999"),
+    ("SYSLOG", "UPDATE syslog_facts SET message='tampered' WHERE sequence=1"),
+    ("SYSLOG", "DELETE FROM syslog_facts WHERE sequence=1"),
 ])
-def test_export_rejects_incomplete_tasks_or_facts(row, task):
-    with pytest.raises(ValueError, match="不完整|不一致"):
-        _build(row, task)
+def test_export_rejects_actual_fact_mismatch_even_when_metadata_counts_match(site, operation, mutation):
+    _seed(site, operation)
+    with closing(sqlite3.connect(site.directory / "history.sqlite3")) as db, db:
+        db.execute(mutation)
+    with pytest.raises(ValueError, match="实际 Facts"):
+        _build(site, operation)
 
 
-def test_export_rejects_invalid_or_oversized_scope():
+@pytest.mark.parametrize("change", [{"state":"RAW_ONLY"}, {"fact_count":99}, {"session_id":999}])
+def test_export_rejects_inconsistent_task(site, change):
+    _seed(site, "HEARTBEAT")
+    with pytest.raises(ValueError, match="不一致"):
+        _build(site, read_task=lambda *args: replace(read_collection_task(*args), **change))
+
+
+def test_export_rejects_raw_only_even_if_facts_are_present(site):
+    _seed(site, "HEARTBEAT")
+    with closing(sqlite3.connect(site.directory / "history.sqlite3")) as db, db:
+        db.execute("UPDATE collection_history_index SET outcome='RAW_ONLY'")
+    with pytest.raises(ValueError, match="不完整"):
+        _build(site)
+
+
+def test_export_rejects_invalid_scope(site):
     with pytest.raises(ValueError, match="非空"):
-        build_v2_unattended_history_export(
-            _Site(), operation="HEARTBEAT", from_at="2027-01-16T00:00:00Z", before_at="2027-01-15T00:00:00Z",
-            device_id=17, address_id=13, read_history=lambda *_a, **_k: (), read_task=lambda *_a, **_k: None,
-            read_raw=lambda *_a, **_k: (None, b""),
-        )
+        _build(site, from_at="2027-01-16T00:00:00Z", before_at="2027-01-15T00:00:00Z")
     with pytest.raises(ValueError, match="Syslog"):
-        build_v2_unattended_history_export(
-            _Site(), operation="SYSLOG", from_at="2027-01-15T00:00:00Z", before_at="2027-01-16T00:00:00Z",
-            device_id=17, address_id=13, read_history=lambda *_a, **_k: (), read_task=lambda *_a, **_k: None,
-            read_raw=lambda *_a, **_k: (None, b""),
-        )
+        _build(site, "SYSLOG", device_id=17, address_id=13)
+
+
+def test_formal_catalog_export_route_requires_committed_facts(site, monkeypatch):
+    # Exercise actual authenticated product route/SQLite; only native Windows
+    # Catalog lease acquisition is replaced by the isolated synthetic lease.
+    from contextlib import contextmanager
+    from fastapi.testclient import TestClient
+    from netconsole.backend import v2_persistent_catalog as backend
+
+    _seed(site, "HEARTBEAT")
+
+    @contextmanager
+    def held(_enrollment):
+        yield site
+
+    monkeypatch.setattr(backend, "open_pinned_catalog_scope", held)
+    token = "synthetic-desktop-session-export-12345"
+    launch = "a" * 32
+    request = {"site_id": str(site.site_id), "requested_launch_id": launch,
+               "operation": "HEARTBEAT", "device_id": "17", "address_id": "13",
+               "from_at": "2027-01-15T00:00:00Z", "before_at": "2027-01-16T00:00:00Z"}
+    enrollment = backend.TrustedV2CatalogEnrollment(site.directory.parent, site.site_id, "b" * 64)
+    endpoint = "/api/v2/integer/unattended/history/export"
+    with backend.open_v2_persistent_catalog(enrollment, session_token=token, launch_id=launch) as app, TestClient(app) as client:
+        assert client.get(endpoint, params=request).status_code == 401
+        headers = {"x-netconsole-session": token}
+        assert client.get(endpoint, params={**request, "site_id":"20"}, headers=headers).status_code == 409
+        response = client.get(endpoint, params=request, headers=headers)
+        assert response.status_code == 200
+        assert response.json()["items"][0]["facts"][0]["rtt_ms"] == 2.5
+        assert response.headers["content-disposition"].startswith("attachment;")
+        with closing(sqlite3.connect(site.directory / "history.sqlite3")) as db, db:
+            db.execute("DELETE FROM heartbeat_facts")
+        rejected = client.get(endpoint, params=request, headers=headers)
+        assert rejected.status_code == 409
+        assert "content-disposition" not in rejected.headers
