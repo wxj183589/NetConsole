@@ -4,6 +4,7 @@ import { useRoute } from 'vue-router'
 import { ElMessage } from 'element-plus'
 import { Refresh, View } from '@element-plus/icons-vue'
 
+import PersistentTaskHistory from './PersistentTaskHistory.vue'
 import NcStatusTag from '../../components/NcStatusTag.vue'
 import NcDataTable from '../../components/table/NcDataTable.vue'
 import NcMultiValueFilter from '../../components/table/NcMultiValueFilter.vue'
@@ -614,7 +615,7 @@ function residentProgressLabel(task: TaskItem): string {
         <aside class="job-filters" aria-label="任务范围">
           <strong>当前授权范围</strong>
           <p>仅显示当前桌面已授权局点的真实采集状态。</p>
-          <p>历史任务筛选、定时计划和创建设备任务尚未接通。</p>
+          <p>定时计划和创建设备任务尚未接通。</p>
         </aside>
         <div class="content-card job-table-card">
           <div class="job-toolbar">
@@ -661,6 +662,8 @@ function residentProgressLabel(task: TaskItem): string {
               </tr></tbody>
             </table>
           </template>
+          <PersistentTaskHistory v-if="v2Scope && siteContextState==='ready' && String(activeSiteContext?.siteId)===String(v2Scope.siteId)"
+            :key="String(v2Scope.siteId)+':'+v2Scope.launchId" :site-id="String(v2Scope.siteId)" :launch-id="v2Scope.launchId" />
         </div>
       </div>
     </template>

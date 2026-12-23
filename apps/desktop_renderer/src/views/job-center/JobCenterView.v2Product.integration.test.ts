@@ -273,6 +273,30 @@ describe('JobCenterView V2 product integration', () => {
     wrapper.unmount()
   })
 
+  it('reads persisted history independently, filters and advances empty pages without stop authority', async () => {
+    const wrapper=mount(JobCenterView,{global:{stubs:{'el-button':ButtonStub,'el-alert':true,'el-skeleton':true}}})
+    await flushPromises()
+    const page={site_id:scope.siteId,launch_id:scope.launchId,items:[],next_cursor:30}
+    mocks.apiRequest.mockResolvedValueOnce(page).mockResolvedValueOnce({...page,next_cursor:null,items:[{
+      session_id:29,task_id:28,operation:'QUICK_PING',state:'COMPLETED',device_id:11,address_id:22,role:'BACKUP',
+      device_name:'测试设备',current_address:'127.0.0.1',admitted_at_ns:null,completed_at_ns:null,outcome:null,fact_count:null,
+    }]})
+    const history=wrapper.get('[data-testid="v2-task-history"]')
+    await history.find('select').setValue('QUICK_PING')
+    await history.get('[data-testid="v2-task-history-query"]').trigger('click')
+    await flushPromises()
+    expect(history.text()).toContain('可继续查询下一页')
+    await history.get('[data-testid="v2-task-history-next"]').trigger('click')
+    await flushPromises()
+    expect(mocks.apiRequest.mock.calls[1][0]).toContain('before_session_id=30')
+    expect(history.text()).toContain('测试设备')
+    expect(history.text()).toContain('127.0.0.1')
+    expect(history.text()).not.toContain('Facts 0')
+    expect(history.text()).not.toContain('停止此任务')
+    expect(mocks.stopIntegerUnattended).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('stops through the trusted V2 drain contract without falling back to legacy tasks', async () => {
     const wrapper = mount(JobCenterView, { global: { stubs: { 'el-button': ButtonStub, 'el-alert': true, 'el-skeleton': true } } })
     await flushPromises()

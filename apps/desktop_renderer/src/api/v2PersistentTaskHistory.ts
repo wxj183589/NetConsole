@@ -1,0 +1,57 @@
+import { apiRequest } from './client'
+import { integerQuickPingIdText, validIntegerId, type IntegerWireId } from './v2IntegerCatalog'
+
+export const taskHistoryOperations = {
+  QUICK_PING: 'Quick Ping', HEARTBEAT: 'Heartbeat', SYSLOG: 'Syslog', FIT_AP_OPTICAL: '轨旁 AP 光衰',
+  SWITCH_LLDP: '交换机 LLDP', SWITCH_PORT_INVENTORY: '交换机端口', AC_FIT_AP_RESOURCES: 'AC / FIT-AP',
+  AC_MESH_LINK: 'AC MESH', MR_MESH_LINK: 'MR MESH', CONFIG_SNAPSHOT: '配置采集',
+}
+export const taskHistoryStates = {
+  ADMITTED: '已接纳', DISPATCH_CLAIMED: '已取得执行权', PREPARATION_ABANDONED: '准备已放弃',
+  RUNNING: '记录为运行中', COMPLETED: '已完成', RAW_ONLY: '仅原始数据', FAILED: '失败',
+  CANCELLED: '已取消', DRAIN_UNCONFIRMED: '排空未确认',
+}
+type Operation = keyof typeof taskHistoryOperations
+type State = keyof typeof taskHistoryStates
+export interface PersistedTaskRow {
+  session_id: IntegerWireId; task_id: IntegerWireId; operation: Operation; state: State
+  device_id: IntegerWireId | null; address_id: IntegerWireId | null; role: 'PRIMARY' | 'BACKUP' | null
+  device_name: string | null; current_address: string | null
+  admitted_at_ns: IntegerWireId | null; completed_at_ns: IntegerWireId | null
+  outcome: string | null; fact_count: number | null
+}
+interface Result { site_id: string; launch_id: string; items: PersistedTaskRow[]; next_cursor: IntegerWireId | null }
+export async function readPersistedTaskHistory(scope: {siteId: string; launchId: string}, options: {
+  operation: Operation | ''; state: State | ''; cursor: IntegerWireId | null; signal: AbortSignal
+}): Promise<Result> {
+  if (!validIntegerId(scope.siteId) || !/^[a-f0-9]{32}$/.test(scope.launchId)) throw Error('局点范围无效')
+  const params = new URLSearchParams({site_id:scope.siteId, requested_launch_id:scope.launchId, limit:'50'})
+  if (options.operation) params.set('operation', options.operation)
+  if (options.state) params.set('state', options.state)
+  if (options.cursor !== null) params.set('before_session_id', String(options.cursor))
+  const page = await apiRequest<Result>('/api/v2/integer/tasks/history?' + params, {signal:options.signal, coalesce:false})
+  options.signal.throwIfAborted()
+  if (!page || page.site_id !== scope.siteId || page.launch_id !== scope.launchId || !Array.isArray(page.items) || page.items.length > 50)
+    throw Error('历史任务局点或分页无效')
+  let previous = options.cursor === null ? null : BigInt(options.cursor)
+  for (const row of page.items) {
+    const id = integerQuickPingIdText(row.session_id)
+    if (!id || previous !== null && BigInt(id) >= previous || !integerQuickPingIdText(row.task_id)
+      || !Object.hasOwn(taskHistoryOperations,row.operation) || !Object.hasOwn(taskHistoryStates,row.state)
+      || options.operation && row.operation !== options.operation || options.state && row.state !== options.state
+      || row.device_id !== null && !integerQuickPingIdText(row.device_id)
+      || row.address_id !== null && !integerQuickPingIdText(row.address_id)
+      || row.role !== null && !['PRIMARY','BACKUP'].includes(row.role)
+      || row.admitted_at_ns !== null && !integerQuickPingIdText(row.admitted_at_ns)
+      || row.completed_at_ns !== null && !integerQuickPingIdText(row.completed_at_ns)
+      || row.fact_count !== null && (!Number.isSafeInteger(row.fact_count) || row.fact_count < 0))
+      throw Error('历史任务证据无效')
+    previous = BigInt(id)
+  }
+  if (page.next_cursor !== null) {
+    const cursor = integerQuickPingIdText(page.next_cursor)
+    if (!cursor || previous !== null && BigInt(cursor) > previous ||
+      options.cursor !== null && BigInt(cursor) >= BigInt(options.cursor)) throw Error('历史任务游标无效')
+  }
+  return page
+}

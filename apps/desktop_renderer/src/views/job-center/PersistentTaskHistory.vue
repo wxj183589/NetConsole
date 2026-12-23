@@ -1,0 +1,93 @@
+<script setup lang="ts">
+import { onBeforeUnmount, onDeactivated, ref } from 'vue'
+import { apiErrorDetail } from '../../api/client'
+import { readPersistedTaskHistory, taskHistoryOperations, taskHistoryStates, type PersistedTaskRow } from '../../api/v2PersistentTaskHistory'
+import type { IntegerWireId } from '../../api/v2IntegerCatalog'
+
+const props = defineProps<{siteId: string; launchId: string}>()
+const operation = ref<keyof typeof taskHistoryOperations | ''>('')
+const state = ref<keyof typeof taskHistoryStates | ''>('')
+const rows = ref<PersistedTaskRow[]>([])
+const next = ref<IntegerWireId | null>(null)
+const cursors = ref<(IntegerWireId | null)[]>([null])
+const loaded = ref(false)
+const loading = ref(false)
+const error = ref('')
+let active: AbortController | undefined
+function reset() {
+  active?.abort()
+  active = undefined
+  rows.value = []; next.value = null; cursors.value = [null]
+  loading.value = false; loaded.value = false; error.value = ''
+}
+async function query(cursor:IntegerWireId | null, direction:'first'|'next'|'previous') {
+  active?.abort()
+  const controller = new AbortController()
+  active = controller
+  loading.value = true
+  error.value = ''
+  try {
+    const page = await readPersistedTaskHistory(props,{operation:operation.value,state:state.value,cursor,signal:controller.signal})
+    if (active !== controller) return
+    rows.value = page.items
+    next.value = page.next_cursor
+    loaded.value = true
+    if (direction === 'first') cursors.value = [null]
+    else if (direction === 'next') cursors.value.push(cursor)
+    else cursors.value.pop()
+  } catch (cause) {
+    if (active === controller && !controller.signal.aborted) {
+      rows.value = []; next.value = null; loaded.value = false
+      error.value = apiErrorDetail(cause).message || '历史任务读取失败，请重新查询。'
+    }
+  } finally {
+    if (active === controller) loading.value = false
+  }
+}
+function displayTime(ns:IntegerWireId | null) {
+  if (ns === null) return '—'
+  const value = new Date(Number(BigInt(ns)/1000000n))
+  return Number.isNaN(value.getTime()) ? '—' : value.toLocaleString()
+}
+onBeforeUnmount(reset)
+onDeactivated(reset)
+</script>
+
+<template>
+  <section class="persisted-task-history" data-testid="v2-task-history">
+    <h3>历史任务</h3>
+    <p>读取当前局点持久化任务，包含软件重启前的记录。持久状态不代表当前运行；仅当前任务区支持停止。</p>
+    <p>设备名称和地址为当前登记信息，不是历史地址快照。每页检查最多 50 个会话，筛选后可能为空。</p>
+    <div class="history-controls">
+      <label>业务 <select v-model="operation" :disabled="loading" @change="reset">
+        <option value="">全部</option><option v-for="(label,key) in taskHistoryOperations" :key="key" :value="key">{{label}}</option>
+      </select></label>
+      <label>持久状态 <select v-model="state" :disabled="loading" @change="reset">
+        <option value="">全部</option><option v-for="(label,key) in taskHistoryStates" :key="key" :value="key">{{label}}</option>
+      </select></label>
+      <el-button data-testid="v2-task-history-query" :loading="loading" @click="query(null,'first')">查询</el-button>
+      <el-button :disabled="loading || cursors.length===1" @click="query(cursors[cursors.length-2],'previous')">上一页</el-button>
+      <el-button data-testid="v2-task-history-next" :disabled="loading || next===null" @click="query(next,'next')">下一页</el-button>
+    </div>
+    <el-alert v-if="error" :title="error" type="warning" :closable="false" />
+    <table v-if="rows.length" class="history-table">
+      <thead><tr><th>采集业务</th><th>设备 / 地址</th><th>持久状态</th><th>提交结果</th><th>接纳时间</th><th>完成时间</th></tr></thead>
+      <tbody><tr v-for="row in rows" :key="String(row.session_id)">
+        <td>{{taskHistoryOperations[row.operation]}}</td>
+        <td>{{row.device_name || (row.device_id === null ? '局点' : '无当前设备登记')}}<span v-if="row.current_address"> · {{row.current_address}}</span>
+          <span v-if="row.role"> · {{row.role==='BACKUP'?'备用':'主用'}}</span></td>
+        <td>{{taskHistoryStates[row.state]}}</td><td>{{row.outcome || '—'}}<span v-if="row.fact_count!==null"> · Facts {{row.fact_count}}</span></td>
+        <td>{{displayTime(row.admitted_at_ns)}}</td><td>{{displayTime(row.completed_at_ns)}}</td>
+      </tr></tbody>
+    </table>
+    <p v-else-if="loaded">本页没有匹配记录。{{next!==null?'可继续查询下一页。':''}}</p>
+  </section>
+</template>
+
+<style scoped>
+.persisted-task-history { margin-top: 24px; border-top: 1px solid var(--el-border-color); padding-top: 16px; }
+.history-controls { display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin:12px 0; }
+.history-controls select { margin-left:5px; font:inherit; color:var(--el-text-color-primary); background:var(--el-fill-color-blank); border:1px solid var(--el-border-color); padding:4px; }
+.history-table { width:100%; border-collapse:collapse; text-align:left; }
+.history-table th,.history-table td { padding:8px; border-bottom:1px solid var(--el-border-color); }
+</style>
