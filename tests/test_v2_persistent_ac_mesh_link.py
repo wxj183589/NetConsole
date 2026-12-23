@@ -717,7 +717,7 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
     selection=ApprovedCatalogSelection(TrustedCatalogReceiptLocation(control_dir,"a"*16,"9"*32),site.site_id)
     # Match native pins without relying on the preexisting fixture's old reservation object.
     @contextmanager
-    def runtime_reserve(approved,*,approved_static_file_id,approved_tasks_file_id):
+    def runtime_reserve(approved,*,approved_static_file_id,approved_tasks_file_id,native_static_write=False):
         assert approved.enrollment==old_enrollment and approved_static_file_id==old_slot.static_file_id
         assert approved_tasks_file_id==old_slot.tasks_file_id
         view=_ReadOnlySite(site.directory,site.site_id,Event())
@@ -729,6 +729,19 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
     monkeypatch.setattr(runtime,"pin_persistent_windows_root",mesh.pin_persistent_windows_root)
     monkeypatch.setattr(runtime,"_reserve_persistent_v2_collector",runtime_reserve)
     monkeypatch.setattr(runtime,"_write_marker_handle",lambda handle,payload:handle.write_bytes(payload))
+    # A distinct local source with a protected profile, not the peer source
+    # already used by the fixture's old fixed task. The target binding is
+    # deliberately absent until the normal runtime admission creates it.
+    local_name="local-collector:fixture"
+    local_source=site.register_source(local_name)
+    local_generation=site.enroll_source_generation(local_source)
+    @contextmanager
+    def local_profile(_runtime):
+        yield None,None,runtime.LocalSourceIdentity(local_source,local_generation,local_name,
+            old_slot.target.ac_id if hasattr(old_slot.target,"ac_id") else old_slot.target.device_id,
+            old_slot.target.address_id,1,"COMMITTED"),"c"*32
+    monkeypatch.setattr(runtime,"hold_profile",local_profile)
+
     monkeypatch.setattr(mesh,"_reserve_persistent_v2_collector",runtime_reserve)
     monkeypatch.setattr(approvals,"_reserve_persistent_v2_collector",runtime_reserve)
     monkeypatch.setattr(approvals,"pin_persistent_windows_root",mesh.pin_persistent_windows_root)
@@ -791,6 +804,8 @@ def test_runtime_ac_mesh_ordinary_parent_admits_new_tasks_without_external_grant
         result=client.post(path+"/collect",params=params,headers={**headers,"x-netconsole-ac-mesh-request":dispatch})
         assert result.status_code==200 and result.json()["status"]=="observed"
         assert str(result.json()["task_id"])!=str(old_slot.task_id)
+        with closing(site._open("tasks")) as db:
+            assert db.execute("SELECT source_id FROM collection_admissions WHERE task_id=?",(result.json()["task_id"],)).fetchone()==(local_source,)
         assert client.get(path+"/observations",params=params,headers=headers).json()["items"][0]["peer_name"]=="MR-02"
         task_id=str(result.json()["task_id"])
         exact=client.get(f"/api/v2/integer/collection-tasks/{task_id}",params={"site_id":"8","requested_launch_id":launch},headers=headers)

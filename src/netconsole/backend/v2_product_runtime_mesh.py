@@ -43,8 +43,25 @@ class _RuntimeMeshAuthority:
             self._runtime_admission._selection, self._runtime_admission._receipt, self._runtime_admission.launch_id,
         ):
             raise PermissionError("native runtime Mesh-Link launch changed")
+        from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target
+        slot = self._runtime_binding.slot
+
+        def require_local_source():
+            with self._runtime_admission.hold_site() as (site, _, __), self._runtime_admission.hold_local_source(site) as identity:
+                selected = resolve_runtime_target(
+                    site, self._device_id(slot.target), slot.target.address_id,
+                    source_id=identity.source_id, generation_id=identity.generation_id,
+                )
+                key = slot.target.source
+                if (selected.source_id,selected.generation_id,selected.local_device_id,selected.role,selected.address) != (
+                    key.source_id,key.generation_id,key.local_device_id,slot.target.role,slot.address,
+                ):
+                    raise PermissionError("runtime Mesh-Link local provenance changed")
+
         with self._runtime_admission.hold_identity():
+            require_local_source()
             yield self._runtime_binding
+            require_local_source()
 
     @property
     def pending(self):
@@ -220,10 +237,15 @@ class ProductRuntimeMeshCoordinator(ProductRuntimeFiniteCoordinator):
         ac = self.operation == "AC_MESH_LINK"
         raw_domain = "ac_mesh_link" if ac else "mr_mesh_link"
         p = self._admission.pins
-        with self._admission.hold_site() as (site, root, held):
-            selected = resolve_runtime_target(site, device_id, address_id)
-            if selected.kind != ("ac" if ac else "mr"):
-                raise PermissionError("runtime Mesh-Link target has the wrong native device kind")
+        preview = self._admission.preview_target(device_id,address_id)
+        if preview.kind != ("ac" if ac else "mr"):
+            raise PermissionError("runtime Mesh-Link target has the wrong native device kind")
+        allocated = self._admission.allocate_target(device_id,address_id,self.operation)
+        with self._admission.hold_site() as (site, root, held), self._admission.hold_local_source(site) as identity:
+            selected = resolve_runtime_target(site, device_id, address_id, source_id=identity.source_id,
+                                              generation_id=identity.generation_id)
+            if selected != allocated or selected.kind != preview.kind:
+                raise PermissionError("runtime Mesh-Link target or local provenance changed after allocation")
             with closing(site._open("history")) as db:
                 (qualify_ac if ac else qualify_mr)(db, site.site_id)
             target = (IntegerAcMeshTarget if ac else IntegerMrMeshTarget)(
@@ -260,7 +282,7 @@ class ProductRuntimeMeshCoordinator(ProductRuntimeFiniteCoordinator):
     def read_current_observation(self, device_id:int, address_id:int):
         if self.operation != "AC_MESH_LINK":
             raise PermissionError("not an AC Mesh-Link observation owner")
-        target = self._admission.resolve_target(device_id,address_id,self.operation)
+        target = self._admission.preview_target(device_id,address_id)
         if target.kind != "ac":
             raise PermissionError("runtime AC Mesh-Link target kind changed")
         with self._lock:

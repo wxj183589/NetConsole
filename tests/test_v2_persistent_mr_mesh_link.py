@@ -1055,7 +1055,7 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
         site.site_id,_SCHEMA_VERSION,enrollment.approved_snapshot_sha256,enrollment.approved_ready_marker_sha256)
     selection=ApprovedCatalogSelection(TrustedCatalogReceiptLocation(Path("/isolated-runtime-control"),"a"*16,"9"*32),site.site_id)
     @contextmanager
-    def reserve(approved,*,approved_static_file_id,approved_tasks_file_id):
+    def reserve(approved,*,approved_static_file_id,approved_tasks_file_id,native_static_write=False):
         assert approved.enrollment==enrollment and approved_static_file_id==old_slot.static_file_id
         assert approved_tasks_file_id==old_slot.tasks_file_id
         view=_ReadOnlySite(site.directory,site.site_id,Event())
@@ -1067,6 +1067,19 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
     monkeypatch.setattr(runtime,"pin_persistent_windows_root",mesh.pin_persistent_windows_root)
     monkeypatch.setattr(runtime,"_reserve_persistent_v2_collector",reserve)
     monkeypatch.setattr(runtime,"_write_marker_handle",lambda handle,payload:handle.write_bytes(payload))
+    # A distinct local source with a protected profile, not the peer source
+    # already used by the fixture's old fixed task. The target binding is
+    # deliberately absent until the normal runtime admission creates it.
+    local_name="local-collector:fixture"
+    local_source=site.register_source(local_name)
+    local_generation=site.enroll_source_generation(local_source)
+    @contextmanager
+    def local_profile(_runtime):
+        yield None,None,runtime.LocalSourceIdentity(local_source,local_generation,local_name,
+            old_slot.target.ac_id if hasattr(old_slot.target,"ac_id") else old_slot.target.device_id,
+            old_slot.target.address_id,1,"COMMITTED"),"c"*32
+    monkeypatch.setattr(runtime,"hold_profile",local_profile)
+
     for module in (mesh, approvals, dispatch):
         monkeypatch.setattr(module,"_reserve_persistent_v2_collector",reserve)
     monkeypatch.setattr(approvals,"pin_persistent_windows_root",mesh.pin_persistent_windows_root)
@@ -1114,6 +1127,8 @@ def test_runtime_mr_mesh_ordinary_target_own_task_and_raw_no_external_grant(nati
             headers={"x-netconsole-mr-mesh-request":dispatch_id})
         assert result.status_code==200 and result.json()["status"]=="observed" and result.json()["count"]==2
         assert result.json()["task_id"]!=old_slot.task_id and host.calls==1 and events==["1.raw","1.receipt"]
+        with closing(site._open("tasks")) as db:
+            assert db.execute("SELECT source_id FROM collection_admissions WHERE task_id=?",(result.json()["task_id"],)).fetchone()==(local_source,)
         assert old_raw.read_bytes()==old_receipt.read_bytes()==b""
         assert owner.task_snapshot()["tasks"][0]["state"]=="COMPLETED"
     finally:
