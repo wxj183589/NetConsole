@@ -901,6 +901,73 @@ def test_checkpoint_before_admission_restarts_without_duplicate_task(isolated, m
         assert db.execute("SELECT count(*) FROM collection_history_index").fetchone() == (1,)
 
 
+def test_quick_ping_checkpoint_recovers_exact_admission_after_checkpoint_gap(monkeypatch, tmp_path, facts_trial):
+    from threading import Event
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+
+    facts_owner, authority, tasks, _history, _paths, proof = facts_trial
+    assert facts_owner.publish_completed_quick_ping_facts(
+        authority, proof(losses=(1,), sequences=(2, 0, 1)), current_launch_id=authority.launch_id,
+    ) == 3
+    enrollment = authority.start.scope.reservation.enrollment
+    request = authority.start.scope.approved_request
+    source = _ReadOnlySite(tasks.parent, enrollment.site_id, Event())
+    with facts_owner.pin_persistent_windows_root(enrollment.root) as root:
+        facts, raw, _ = transfer.capture_machine_return_quick_ping(
+            source, root, source_id=request.source_id, generation_id=request.generation_id, exported_task_ids=[],
+        )
+    host_root = tmp_path / "quick-ping-admission-gap-host"
+    host_root.mkdir()
+    host = foundation.PersistentIntegerSite(host_root, enrollment.site_id)
+    host.directory.mkdir()
+    foundation._build_integer_site(host.directory, enrollment.site_id, include_formal_quick_ping=True)
+    for i in range(request.source_id):
+        peer = host.register_source(f"peer-{i}")
+    for _ in range(request.generation_id):
+        generation = host.enroll_source_generation(peer)
+    host.save_device("existing host device", kind="switch")
+    resource = _resource(request.device_id, "sender switch", "switch", "192.0.2.77")
+    resource["backup_address"] = "127.0.0.1"
+    package = tmp_path / "quick-ping-admission-gap.zip"
+    transfer.export_machine_return(
+        package, site_id=host.site_id, source_id=peer, generation_id=generation,
+        base_revision=0, revision=1, resources=[resource], facts=facts, raw=raw,
+    )
+    real_update = transfer._ImportCheckpoint.update
+
+    def crash_after_admission(self, **changes):
+        if changes.get("inflight", [None, None, None])[1] is not None:
+            raise OSError("crash before Quick Ping admission checkpoint binding")
+        return real_update(self, **changes)
+
+    monkeypatch.setattr(transfer._ImportCheckpoint, "update", crash_after_admission)
+    with pytest.raises(OSError, match="admission checkpoint"):
+        transfer.import_machine_return(
+            host, package, source_id=peer, generation_id=generation, allowed_operations=frozenset({"QUICK_PING"}),
+        )
+    marker = host.directory / "raw" / "machine-transfer" / "import-pending.json"
+    checkpoint = json.loads(marker.read_bytes())
+    assert checkpoint["inflight"] == [facts[0]["remote_task_id"], None, None]
+    with closing(host._open("tasks")) as db:
+        assert db.execute("SELECT count(*) FROM quick_ping_admissions").fetchone() == (1,)
+        assert db.execute("SELECT count(*) FROM tasks").fetchone() == (1,)
+
+    monkeypatch.setattr(transfer._ImportCheckpoint, "update", real_update)
+    restarted = foundation.PersistentIntegerSite(host_root, enrollment.site_id)
+    result = transfer.import_machine_return(
+        restarted, package, source_id=peer, generation_id=generation, allowed_operations=frozenset({"QUICK_PING"}),
+    )
+    assert result.imported and result.task_bindings[0][0] == facts[0]["remote_task_id"]
+    assert not marker.exists()
+    with closing(restarted._open("tasks")) as db:
+        assert db.execute("SELECT count(*) FROM quick_ping_admissions").fetchone() == (1,)
+        assert db.execute("SELECT state FROM tasks").fetchone() == ("COMPLETED",)
+    with closing(restarted._open("history")) as db:
+        assert db.execute("SELECT count(*) FROM quick_ping_facts").fetchone() == (3,)
+        assert db.execute("SELECT count(*) FROM quick_ping_completion_evidence").fetchone() == (1,)
+
+
 def test_completed_ac_resource_import_recovers_missing_history_raw_binding(isolated):
     from threading import Event
     from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
