@@ -253,8 +253,9 @@ class ProductOpticalBatch:
                     index=remaining.pop(pos)
                     queued=self._submit(index,targets[index],keys[index],store)
                     if queued is None:
-                        halted=True
-                        break
+                        # Keep independent FIT-AP targets eligible after one
+                        # target's scheduler admission is rejected.
+                        continue
                     active[index]=queued
                 if not active:
                     break
@@ -269,13 +270,11 @@ class ProductOpticalBatch:
                         continue
                     try:
                         if not future.result():
-                            halted=True
+                            continue
                     except CancelledError:
                         self._change(index,state="not_submitted",reason="stopped_or_expired_before_dispatch")
-                        halted=True
                     except CollectionPrelaunchResourceBlocked:
                         self._change(index,state="not_submitted",reason="resource_prelaunch_blocked")
-                        halted=True
                     except (OSError,RuntimeError,ValueError,DatabaseError):
                         # Scheduler resource rejection before command is not
                         # a started Task. A native dispatch exception remains
@@ -284,7 +283,6 @@ class ProductOpticalBatch:
                             state=self._rows[index]["state"]
                         self._change(index,state="not_submitted" if state=="queued" else "drain_unconfirmed",
                                      reason="resource_or_dispatch_unconfirmed")
-                        halted=True
                     finally:
                         del active[index]
                         with self._lock:
