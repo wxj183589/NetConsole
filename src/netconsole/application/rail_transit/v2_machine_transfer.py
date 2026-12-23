@@ -203,6 +203,8 @@ def _normalize_fact(item: object) -> dict[str, object]:
             raise ValueError("site-wide returned Syslog cannot declare a target or role")
     elif role not in {"PRIMARY", "BACKUP"}:
         raise ValueError("invalid returned collection role")
+    elif item["address"] is None:
+        raise ValueError("returned collection requires an exact management address")
     raw_member = _safe_member(item["raw_member"])
     if not raw_member.startswith("raw/") or not raw_member.endswith(".bin"):
         raise ValueError("returned Raw member must be under raw/")
@@ -1218,7 +1220,7 @@ def _planned_machine_return(*, site_id, source_id, generation_id, base_revision,
     for fact in normalized_facts:
         member = fact["raw_member"]
         payload = raw.get(member)
-        if type(payload) is not bytes or len(payload) > MAX_RAW_BYTES or sha256(payload).hexdigest() != fact["raw_sha256"]:
+        if type(payload) is not bytes or not payload or len(payload) > MAX_RAW_BYTES or sha256(payload).hexdigest() != fact["raw_sha256"]:
             raise ValueError("returned Raw payload does not match its fact")
         if fact["operation"] == "SWITCH_LLDP":
             _verified_return_lldp(fact, payload, site_id=site_id, source_id=source_id, generation_id=generation_id)
@@ -1341,7 +1343,7 @@ def _read_package(path: Path) -> tuple[str, dict, list[dict], list[dict], dict[s
             if name in raw or name not in names:
                 raise ValueError("machine transfer fact Raw member is missing or duplicated")
             payload = archive.read(name)
-            if len(payload) > MAX_RAW_BYTES or sha256(payload).hexdigest() != fact["raw_sha256"]:
+            if not payload or len(payload) > MAX_RAW_BYTES or sha256(payload).hexdigest() != fact["raw_sha256"]:
                 raise ValueError("machine transfer Raw digest mismatch")
             if fact["operation"] == "SWITCH_LLDP":
                 _verified_return_lldp(

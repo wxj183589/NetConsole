@@ -40,6 +40,26 @@ def _fact(task, local_id, operation, address, items, raw_name, payload, observed
     }
 
 
+@pytest.mark.parametrize("mutation,match", [
+    (lambda fact: fact.update(address=None), "exact management address"),
+    (lambda fact: fact.update(raw_sha256=sha256(b"").hexdigest()), "Raw payload"),
+])
+def test_machine_transfer_rejects_unreplayable_fact_boundary(isolated, mutation, match):
+    package = isolated / "exchange" / "invalid.zip"
+    payload = b"native response"
+    fact = _fact(7001, 91, "SWITCH_PORT_INVENTORY", "192.0.2.91", [], "raw/7001.bin", payload, 10)
+    raw = {"raw/7001.bin": payload}
+    mutation(fact)
+    if fact["raw_sha256"] == sha256(b"").hexdigest():
+        raw["raw/7001.bin"] = b""
+    with pytest.raises(ValueError, match=match):
+        export_machine_return(
+            package, site_id=501, source_id=11, generation_id=3, base_revision=0, revision=1,
+            resources=[_resource(91, "switch", "switch", "192.0.2.91")], facts=[fact], raw=raw,
+        )
+    assert not package.exists()
+
+
 def test_slave_return_creates_missing_fit_ap_maps_ids_persists_raw_facts_and_is_idempotent(isolated):
     (isolated / "sender").mkdir()
     (isolated / "receiver").mkdir()
