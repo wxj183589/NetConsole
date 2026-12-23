@@ -1452,3 +1452,46 @@ def test_product_site_rename_formal_scope_duplicate_sibling_and_cold_persistence
             assert db.execute("SELECT site_id,display_name,line_org_id FROM site_profile").fetchone()==(selected,"Renamed exact site",1)
             assert db.execute("SELECT name FROM organizations WHERE org_id=1").fetchone()==(("second line" if additive else "line"),)
     assert all(p.read_bytes()==data for p,data in before.items())
+
+
+def test_native_database_health_only_stopped_exact_scope_readonly_with_visible_issues(admitted,monkeypatch):
+    from contextlib import closing
+    from netconsole.repositories import v2_persistent_site_health as health
+    owner=admitted.owner
+    path="/api/v2/integer/catalog/site-storage/health"
+    params={"site_id":"8","requested_launch_id":owner.launch_id}
+    headers={"x-netconsole-session":"a"*32}
+    before={p:p.read_bytes() for p in admitted.site.directory.rglob("*") if p.is_file()}
+    with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,
+            runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app,TestClient(app) as client:
+        assert client.get("/api/v2/integer/ready",headers=headers).json()["site_health_check_enabled"]
+        assert client.post(path,params=params,json={"confirmed":True}).status_code==401
+        assert client.post(path,params=params,headers=headers,json={"confirmed":False}).status_code==422
+        assert client.post(path,params={**params,"site_id":"9"},headers=headers,json={"confirmed":True}).status_code==409
+        with owner.hold_site():
+            assert client.post(path,params=params,headers=headers,json={"confirmed":True}).status_code==409
+        response=client.post(path,params=params,headers=headers,json={"confirmed":True})
+        assert response.status_code==200,response.text
+        assert response.json()["scope"]=="SQLITE_STRUCTURE_AND_LOCAL_FOREIGN_KEYS_ONLY"
+        assert response.json()["databases"]==[{"domain":domain,"bytes":(admitted.site.directory/f"{domain}.sqlite3").stat().st_size,"status":"OK"}
+            for domain in ("static","dynamic","tasks","history")]
+        assert all(p.read_bytes()==data for p,data in before.items())
+        # Simulated actively unresolved durable task prevents maintenance even
+        # if the actual native OS guard has been released.
+        with closing(admitted.site._open("tasks",writable=True)) as db,db:
+            db.execute("INSERT INTO tasks(state) VALUES ('DRAIN_UNCONFIRMED')")
+        assert client.post(path,params=params,headers=headers,json={"confirmed":True}).status_code==409
+        # Separate synthetic corruption: only report the observed local FK issue.
+        with closing(admitted.site._open("tasks",writable=True)) as db,db:
+            db.execute("PRAGMA foreign_keys=OFF")
+            db.execute("UPDATE tasks SET state='COMPLETED',parent_task_id=999999")
+        corrupted=(admitted.site.directory/"tasks.sqlite3").read_bytes()
+        response=client.post(path,params=params,headers=headers,json={"confirmed":True})
+        assert response.status_code==200,response.text
+        assert {r["domain"]:r["status"] for r in response.json()["databases"]}=={
+            "static":"OK","dynamic":"OK","tasks":"ISSUES","history":"OK"}
+        assert (admitted.site.directory/"tasks.sqlite3").read_bytes()==corrupted
+        monkeypatch.setattr(health,"_TOTAL_SECONDS",0)
+        response=client.post(path,params=params,headers=headers,json={"confirmed":True})
+        assert response.status_code==200
+        assert all(row["status"]=="TIMEOUT" for row in response.json()["databases"])

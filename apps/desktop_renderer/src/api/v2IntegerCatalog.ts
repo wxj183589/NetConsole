@@ -32,6 +32,7 @@ export interface IntegerRuntimeReady {
   organization_create_enabled?: boolean
   site_create_enabled?: boolean
   site_rename_enabled?: boolean
+  site_health_check_enabled?: boolean
   organization_retire_unused_enabled?: boolean
   /** Host permits a no-evidence correction request; the writer still proves eligibility. */
   address_correction_enabled?: boolean
@@ -475,4 +476,17 @@ export function renameIntegerProductSite(site:string,launch:string,expectedName:
     `/api/v2/integer/catalog/site-profile/rename?${params}`,{
       method:'PUT',body:JSON.stringify({display_name:displayName,expected_name:expectedName,confirmed:true}),coalesce:false,
     })
+}
+
+export interface IntegerSiteDatabaseHealthResult {
+  site_id:IntegerWireId
+  launch_id:string
+  scope:'SQLITE_STRUCTURE_AND_LOCAL_FOREIGN_KEYS_ONLY'
+  databases:Array<{domain:'static'|'dynamic'|'tasks'|'history';bytes:number;status:'OK'|'ISSUES'|'TIMEOUT'|'UNCONFIRMED'}>
+}
+export function checkIntegerSiteDatabaseHealth(site:string,launch:string):Promise<IntegerSiteDatabaseHealthResult> {
+  const params=new URLSearchParams({site_id:site,requested_launch_id:launch})
+  return apiRequest<IntegerSiteDatabaseHealthResult>(`/api/v2/integer/catalog/site-storage/health?${params}`,{
+    method:'POST',body:JSON.stringify({confirmed:true}),coalesce:false,
+  })
 }

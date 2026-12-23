@@ -965,6 +965,7 @@ def open_v2_persistent_catalog(
                 "organization_rename_enabled": ordinary_static_write,
                 "organization_create_enabled": ordinary_static_write,
                 "site_rename_enabled": ordinary_static_write,
+                "site_health_check_enabled": runtime_admission is not None,
                 "site_create_enabled": ordinary_static_write and runtime_metadata.static_receipt.primary_site_id is None if runtime_metadata is not None else False,
                 "organization_retire_unused_enabled": ordinary_static_write,
                 "address_correction_enabled": write_enabled and address_correction_scope,
@@ -1962,6 +1963,26 @@ def open_v2_persistent_catalog(
             except ValueError as exc:
                 raise HTTPException(400, str(exc), headers=_NO_STORE) from exc
             return {**binding, "device_id": encode_id(identity), "retired": True}
+
+        @app.post("/api/v2/integer/catalog/site-storage/health")
+        def check_site_storage_health(request: Request,response: Response,site_id: str,requested_launch_id: str,
+                                      payload: object=Body(...)) -> dict:
+            scope(site_id,response)
+            if (runtime_admission is None or requested_launch_id!=launch_id
+                    or sorted(key for key,_ in request.query_params.multi_items())!=["requested_launch_id","site_id"]):
+                raise HTTPException(409,"database health requires exact active native scope",headers=_NO_STORE)
+            if type(payload) is not dict or payload!={"confirmed":True} or payload["confirmed"] is not True:
+                raise HTTPException(422,"explicit read-only database check required",headers=_NO_STORE)
+            from netconsole.backend.v2_product_site_health import check_stopped_database_health
+            def idle():
+                budget=collection_scheduler.budget_snapshot() if collection_scheduler is not None else {}
+                return (not any(budget.get(key,0) for key in ("dispatched_slots","pending_tickets","parked_native_slots"))
+                        and not unattended_cycles.active and site.active())
+            try:
+                databases=check_stopped_database_health(runtime_admission,idle)
+            except (OSError,ValueError,RuntimeError,sqlite3.DatabaseError) as exc:
+                raise HTTPException(409,"database health scope not confirmed; stop and drain collection first",headers=_NO_STORE) from exc
+            return {**binding,"scope":"SQLITE_STRUCTURE_AND_LOCAL_FOREIGN_KEYS_ONLY","databases":databases}
 
         @app.put("/api/v2/integer/catalog/site-profile/rename")
         def rename_product_site_profile(request: Request,response: Response,site_id: str,requested_launch_id: str,

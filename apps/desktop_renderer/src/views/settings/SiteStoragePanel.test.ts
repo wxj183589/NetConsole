@@ -1505,6 +1505,31 @@ describe('mature site storage in V2 product', () => {
     expect(api.updateSite).not.toHaveBeenCalled()
     expect(wrapper.text()).not.toContain(siteA)
   })
+  it('performs only an explicit scoped database health check and shows timeout/issue without claiming Raw completeness',async()=>{
+    setSiteContextMode('v2-product')
+    bind(siteA,launchA,'杭州9号线')
+    vi.mocked(integer.getIntegerRuntimeReady).mockResolvedValue({
+      model:'netconsole-v2-integer',schema_version:1,status:'ready',profile:'persistent-readonly',
+      site_id:siteA,launch_id:launchA,site_health_check_enabled:true,
+    })
+    vi.spyOn(ElMessageBox,'confirm').mockResolvedValueOnce('confirm' as never)
+    vi.mocked(integer.checkIntegerSiteDatabaseHealth).mockResolvedValue({site_id:siteA,launch_id:launchA,
+      scope:'SQLITE_STRUCTURE_AND_LOCAL_FOREIGN_KEYS_ONLY',databases:[
+        {domain:'static',bytes:4096,status:'OK'},{domain:'dynamic',bytes:4096,status:'OK'},
+        {domain:'tasks',bytes:8192,status:'ISSUES'},{domain:'history',bytes:8192,status:'TIMEOUT'},
+      ]})
+    const wrapper=mountPanel({global:{directives:{loading:()=>undefined}}})
+    await flushPromises()
+    expect(integer.checkIntegerSiteDatabaseHealth).not.toHaveBeenCalled()
+    await wrapper.get('[data-testid="check-product-databases"]').trigger('click')
+    await flushPromises()
+    expect(integer.checkIntegerSiteDatabaseHealth).toHaveBeenCalledWith(siteA,launchA)
+    const report=wrapper.get('[data-testid="product-db-health"]').text()
+    expect(report).toContain('发现结构或外键问题（未修复）')
+    expect(report).toContain('检查超时（未验收）')
+    expect(report).toContain('不是 Raw 或整站历史完整性验收')
+    expect(api.auditSite).not.toHaveBeenCalled()
+  })
   it('disables refresh while rebinding and drops an old delayed profile even if its previous binding still exists', async () => {
     setSiteContextMode('v2-product')
     bind(siteA, launchA, '杭州9号线')

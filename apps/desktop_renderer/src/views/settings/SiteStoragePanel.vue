@@ -6,7 +6,7 @@ import { ArrowDown, MoreFilled } from '@element-plus/icons-vue'
 import { activateSite, applySiteCleanup, applySiteRetention, auditSite, createSite, exportSite, exportLightweightBundle, getDataRoot, getLatestSiteAudit, getLatestSiteRetention, getSiteReturnImportReceipt, importSite, inspectSitePackage, listSites, migrateDataRoot, migrateSite, preflightSiteActivation, prepareSiteCleanup, rebuildDemoSite, scanSiteRetention, trashSite, updateSite, validateDataRoot, type DataRootSnapshot, type SiteCollectionReturnAuthority, type SiteConflictChoice, type SiteConflictResolution, type SitePackageInspection, type SitePackageType, type SiteRecord, type SiteRetentionCandidate, type SiteRetentionReport, type SiteReturnLldpCounts } from '../../api/siteStorage'
 import { ApiRequestError, apiErrorDetail } from '../../api/client'
 import { getPlatformAdapter, getRuntimeConfig, getPlatformRuntimeStatus, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
-import { createIntegerProductSite, renameIntegerProductSite, getIntegerCatalogSiteProfile, getIntegerRuntimeReady } from '../../api/v2IntegerCatalog'
+import { createIntegerProductSite, renameIntegerProductSite, checkIntegerSiteDatabaseHealth, type IntegerSiteDatabaseHealthResult, getIntegerCatalogSiteProfile, getIntegerRuntimeReady } from '../../api/v2IntegerCatalog'
 import { identity } from '../devices/deviceInventoryIdentity'
 import { getTask } from '../../api/tasks'
 import { changeTerminalMigrationDisplay, previewTerminalMigrationDisplay, type TerminalMigrationDisplay } from '../../api/terminal'
@@ -233,7 +233,8 @@ const selectedRetentionBytes = computed(() => selectedRetentionCandidates.value.
 // a V2 site through legacy API or manufacture a roster from arbitrary IDs.
 const productMode = ref(Boolean(getRuntimeConfig().integerPersistentReadOnly)
   || siteContextMode.value === 'v2-product')
-const productSite = ref<{ siteId: string; launchId: string; displayName: string; canCreate:boolean; canRename:boolean }>()
+const productSite = ref<{ siteId: string; launchId: string; displayName: string; canCreate:boolean; canRename:boolean; canHealthCheck:boolean }>()
+const productHealth=ref<IntegerSiteDatabaseHealthResult['databases']>()
 const productRuntimeReady = ref(getPlatformRuntimeStatus().state === 'ready')
 let productRead: AbortController | undefined
 let stopRuntimeStatus: (() => void) | undefined
@@ -241,6 +242,7 @@ function clearProductSite(): void {
   productRead?.abort()
   productRead = undefined
   productSite.value = undefined
+  productHealth.value=undefined
   loading.value = false
   error.value = ''
 }
@@ -272,7 +274,7 @@ async function reloadProductSite(): Promise<void> {
       || identity(profile.site_id) !== binding.siteId || profile.launch_id !== binding.launchId
       || identity(profile.site_profile.site_id) !== binding.siteId
       || !profile.site_profile.display_name.trim()) throw new Error('局点已变更，请重新读取')
-    productSite.value = { ...binding, displayName: profile.site_profile.display_name, canCreate:ready.site_create_enabled === true,canRename:ready.site_rename_enabled===true }
+    productSite.value = { ...binding, displayName: profile.site_profile.display_name, canCreate:ready.site_create_enabled === true,canRename:ready.site_rename_enabled===true,canHealthCheck:ready.site_health_check_enabled===true }
   } catch {
     if (!request.signal.aborted) error.value = '当前局点读取失败，请刷新或检查局点菜单'
   } finally {
@@ -357,6 +359,34 @@ async function focus(): Promise<void> {
   panelRoot.value?.scrollIntoView?.({ behavior: 'smooth', block: 'start' })
   panelRoot.value?.focus({ preventScroll: true })
 }
+
+async function checkProductDatabases():Promise<void>{
+  const previous=productSite.value
+  if(!previous?.canHealthCheck||busy.value||!productRuntimeReady.value)return
+  if(!await confirmAction({type:'WARNING',title:'检查当前局点数据库',message:'确认已停止并排空当前局点所有采集任务？',
+    detail:'仅检查四库 SQLite 结构与本地外键，不检查 Raw 或历史数据的完整性。不自动停止采集、不修复或删除数据。大库可能超时。',
+    confirmText:'开始只读检查'}))return
+  const binding=getRuntimeConfig().integerPersistentReadOnly
+  if(!productRuntimeReady.value||binding?.siteId!==previous.siteId||binding.launchId!==previous.launchId)return
+  busy.value=true;productHealth.value=undefined
+  try{
+    const result=await checkIntegerSiteDatabaseHealth(previous.siteId,previous.launchId)
+    const current=getRuntimeConfig().integerPersistentReadOnly
+    if(!productRuntimeReady.value||current?.siteId!==previous.siteId||current.launchId!==previous.launchId)return
+    if(identity(result.site_id)!==previous.siteId||result.launch_id!==previous.launchId||
+      result.scope!=='SQLITE_STRUCTURE_AND_LOCAL_FOREIGN_KEYS_ONLY'||!Array.isArray(result.databases)||
+      result.databases.map(row=>row.domain).join(',')!=='static,dynamic,tasks,history'||
+      result.databases.some(row=>!Number.isSafeInteger(row.bytes)||row.bytes<=0||!['OK','ISSUES','TIMEOUT','UNCONFIRMED'].includes(row.status)))
+      throw new Error('健康检查回执未确认')
+    productHealth.value=result.databases
+  }catch{
+    const current=getRuntimeConfig().integerPersistentReadOnly
+    if(current?.siteId===previous.siteId&&current.launchId===previous.launchId)
+      ElMessage.warning('数据库检查未确认，请先停止并排空采集，再重新检查；未修改数据。')
+  }finally{busy.value=false}
+}
+const healthStatusLabels={OK:'结构与本地外键正常',ISSUES:'发现结构或外键问题（未修复）',TIMEOUT:'检查超时（未验收）',UNCONFIRMED:'检查未确认'}
+const healthDomainLabels={static:'Static 静态库',dynamic:'Dynamic 动态库',tasks:'Tasks 任务库',history:'History 历史库'}
 
 async function renameProductSite():Promise<void>{
   const previous=productSite.value
@@ -1346,6 +1376,7 @@ function displayValue(value: unknown): string { if (value === null || value === 
     <div class="panel-heading">
       <div><h2>局点与数据管理</h2><p>当前局点使用 V2 独立业务数据。</p></div>
       <div class="actions">
+        <el-button v-if="productSite?.canHealthCheck" data-testid="check-product-databases" :disabled="busy || !productRuntimeReady" @click="checkProductDatabases">检查数据库</el-button>
         <el-button v-if="productSite?.canRename" data-testid="rename-product-site" :disabled="busy || !productRuntimeReady" @click="renameProductSite">重命名局点</el-button>
         <el-button v-if="productSite?.canCreate" data-testid="create-product-site" :disabled="busy || !productRuntimeReady" @click="newProductSite">新建局点</el-button>
         <el-button data-testid="refresh-product-site" :loading="loading" :disabled="!productRuntimeReady" @click="reloadProductSite">刷新当前局点</el-button>
@@ -1369,6 +1400,10 @@ function displayValue(value: unknown): string { if (value === null || value === 
       description="菜单由程序核验可用局点，切换后重新打开对应业务数据。当前页仅显示已核验的当前局点。"
       type="info" :closable="false" show-icon style="margin-top:16px"
     />
+    <section v-if="productHealth" class="site-facts" data-testid="product-db-health">
+      <p>仅限 SQLite 结构及本地外键；不是 Raw 或整站历史完整性验收。</p>
+      <p v-for="row in productHealth" :key="row.domain">{{ healthDomainLabels[row.domain] }} · {{ formatBytes(row.bytes) }} · {{ healthStatusLabels[row.status] }}</p>
+    </section>
     <p class="product-storage-note">基础资料导入、导出及停止后复制整站 Data，请使用窗口顶部“文件”菜单中已开放的操作。</p>
   </section>
   <section
