@@ -294,7 +294,8 @@ function applyV2ResourceStatus(ready: IntegerRuntimeReady): void {
   if (budget && [budget.dispatched_slots,budget.pending_tickets,budget.max_active_slots,budget.max_admitted_tickets,
     budget.reserved_raw_bytes,budget.raw_budget_bytes].every(count)
     && budget.max_active_slots > 0 && budget.dispatched_slots <= budget.max_active_slots
-    && budget.dispatched_slots + budget.pending_tickets <= budget.max_admitted_tickets
+    && (budget.parked_native_slots === undefined || count(budget.parked_native_slots))
+    && budget.dispatched_slots + budget.pending_tickets + (budget.parked_native_slots || 0) <= budget.max_admitted_tickets
     && budget.reserved_raw_bytes <= budget.raw_budget_bytes && typeof budget.admission_closed === 'boolean') v2Budget.value = budget
   const resource = ready.collection_disk_resources
   if (resource && (resource.free_bytes === null || count(resource.free_bytes))
@@ -564,7 +565,7 @@ function residentProgressLabel(task: TaskItem): string {
           <el-alert v-if="v2Error" :title="v2Error" type="warning" :closable="false" show-icon />
           <div v-if="v2Budget || v2Resources" data-testid="v2-collection-resource-budget" class="v2-collection-budget">
             <strong>{{ v2ResourceLabel }}</strong>
-            <span v-if="v2Budget">调度槽位 {{ v2Budget.dispatched_slots }}/{{ v2Budget.max_active_slots }} · 等待 {{ v2Budget.pending_tickets }} · 接纳上限 {{ v2Budget.max_admitted_tickets }} · Raw 预留 {{ mib(v2Budget.reserved_raw_bytes) }}/{{ mib(v2Budget.raw_budget_bytes) }}{{ v2Budget.admission_closed ? ' · 已停止新增' : '' }}</span>
+            <span v-if="v2Budget">调度槽位 {{ v2Budget.dispatched_slots }}/{{ v2Budget.max_active_slots }} · 等待 {{ v2Budget.pending_tickets }}<template v-if="v2Budget.parked_native_slots"> · 停止未确认 {{ v2Budget.parked_native_slots }}</template> · 接纳上限 {{ v2Budget.max_admitted_tickets }} · Raw 预留 {{ mib(v2Budget.reserved_raw_bytes) }}/{{ mib(v2Budget.raw_budget_bytes) }}{{ v2Budget.admission_closed ? ' · 已停止新增' : '' }}</span>
             <span v-if="v2Resources">数据盘可用 {{ mib(v2Resources.free_bytes) }} · 主机 CPU {{ v2Resources.host_cpu_percent == null ? '未确认' : v2Resources.host_cpu_percent.toFixed(1) + '%' }} · 后端常驻内存 {{ mib(v2Resources.backend_rss_bytes) }}</span>
             <small>调度槽位和等待项不是已持久化任务；资源不足时仅阻止新增，已接收数据仍需排空。</small>
           </div>

@@ -158,6 +158,7 @@ class ProductQuickPingBatch:
                 except Exception:
                     continue
                 self._record_persisted(application, row)
+                self._scheduler.release_parked_device(f"{self._runtime.enrollment.site_id}:{row.device_id}", application)
                 with self._lock:
                     self._active.pop(key, None)
                     row.state, row.reason = "FAILED_UNCONFIRMED", "DRAIN_CONFIRMED_AFTER_FAILURE"
@@ -367,6 +368,7 @@ class ProductQuickPingBatch:
                             drained = False
                         self._update(row,raw_records=application.raw_records)
                         if not drained:
+                            self._scheduler.park_device(f"{self._runtime.enrollment.site_id}:{row.device_id}", application)
                             self._update(row,state="DRAIN_UNCONFIRMED",reason="NATIVE_EXIT_UNCONFIRMED")
                             self.request_stop()
                         else:

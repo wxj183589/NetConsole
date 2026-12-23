@@ -96,6 +96,7 @@ class CatalogCollectionNotStarted(HTTPException):
 def run_catalog_collection(
     scheduler: CollectionScheduler, *, operation: str, site_id: int, device_id: int,
     lease_active: Callable[[], bool], run: Callable[[], dict], runtime_shared_owner: bool = False,
+    dependency_keys: tuple[str,...] = (),
 ) -> dict:
     """Dispatch only after route and Host scope validation; join started work.
 
@@ -115,6 +116,7 @@ def run_catalog_collection(
     admission, future = scheduler.submit(
         job_id, f"{site_id}:{device_id}", dispatch, estimated_raw_bytes=_RAW_LIMIT,
         exclusive=operation != "QUICK_PING" and not (runtime_shared_owner and operation == "SWITCH_LLDP"),
+        dependency_keys=dependency_keys,
     )
     if admission != ScheduleAdmission.ACCEPTED or future is None:
         raise CatalogCollectionNotStarted(f"collection admission unavailable: {admission}", admission=admission)

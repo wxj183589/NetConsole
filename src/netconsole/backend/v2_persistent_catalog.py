@@ -1103,6 +1103,9 @@ def open_v2_persistent_catalog(
             except Exception:
                 return False
             if confirmed:
+                if runtime_admission is not None and type(application) is IntegerQuickPingDesktopApplication:
+                    request = application.approval.start.scope.approved_request
+                    collection_scheduler.release_parked_device(f"{site.site_id}:{request.device_id}", application)
                 quick_ping_application = None
             return confirmed
 
@@ -1281,6 +1284,8 @@ def open_v2_persistent_catalog(
                     drain_confirmed = release_quick_ping()
                     if not drain_confirmed:
                         quick_ping_state = "DRAIN_UNCONFIRMED"
+                        if runtime_admission is not None and selected is not None:
+                            collection_scheduler.park_device(f"{site.site_id}:{selected[0]}", application)
                     quick_ping_done.set()
             if not drain_confirmed:
                 raise HTTPException(503, "Quick Ping drain is not confirmed", headers=_NO_STORE)
@@ -1320,6 +1325,7 @@ def open_v2_persistent_catalog(
 
         @app.post("/api/v2/integer/quick-ping/stop")
         def stop_quick_ping(response: Response, site_id: str, launch_id: str) -> dict:
+            nonlocal quick_ping_state
             scope(site_id, response)
             if launch_id != binding["launch_id"]:
                 raise HTTPException(409, "persistent V2 launch scope changed", headers=_NO_STORE)
@@ -1332,6 +1338,13 @@ def open_v2_persistent_catalog(
                     runtime_quick_ping_cancel.set()
                     if application is None and runtime_quick_ping_request.locked():
                         raise HTTPException(409, "Quick Ping queued request cancellation is pending", headers=_NO_STORE)
+            if state == "DRAIN_UNCONFIRMED" and application is not None and runtime_admission is not None:
+                with quick_ping_lock:
+                    if quick_ping_application is application and release_quick_ping():
+                        # Only actual native exit evidence releases the
+                        # shared device fence. The prior result remains
+                        # failed/unconfirmed, never upgraded to completed.
+                        quick_ping_state = "FAILED"
             if state == "RUNNING" and application is not None:
                 request_stop = getattr(application, "request_stop", None)
                 if not callable(request_stop):

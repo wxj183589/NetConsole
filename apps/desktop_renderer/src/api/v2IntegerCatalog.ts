@@ -29,7 +29,7 @@ export interface IntegerRuntimeReady {
   quick_ping_batch_supported?: boolean
   quick_ping_batch_admission?: boolean
   /** Scheduler reservation slots, not actual durable Task states. */
-  collection_finite_budget?: { dispatched_slots: number; pending_tickets: number; max_active_slots: number; max_admitted_tickets: number; reserved_raw_bytes: number; raw_budget_bytes: number; admission_closed: boolean }
+  collection_finite_budget?: { dispatched_slots: number; pending_tickets: number; parked_native_slots?: number; max_active_slots: number; max_admitted_tickets: number; reserved_raw_bytes: number; raw_budget_bytes: number; admission_closed: boolean }
   collection_disk_resources?: { free_bytes: number|null; finite_raw_headroom_bytes: number; minimum_remaining_bytes: number; host_cpu_percent?: number|null; backend_rss_bytes?: number|null; action: string; reasons: string[] }
   /** Backend proved an unused enrolled site is eligible for initial local provenance setup. */
   quick_ping_local_source_setup?: boolean

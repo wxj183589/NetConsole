@@ -297,3 +297,45 @@ def test_formal_resource_probe_reads_current_backend_resident_and_host_counter(t
     assert type(second["backend_rss_bytes"]) is int and second["backend_rss_bytes"] > 0
     assert second["free_bytes"] > 0
     assert not list(tmp_path.iterdir())
+
+
+def test_native_unconfirmed_owner_parks_device_dependency_and_raw_until_exact_confirmed_exit():
+    from netconsole.core.v2_collection_scheduler import CollectionScheduler
+
+    entered, park, exclusive_started = Event(), Event(), Event()
+    token = object()
+    scheduler = CollectionScheduler(max_active=2, max_queue=4, raw_budget_bytes=16)
+    try:
+        def run(_):
+            entered.set()
+            assert park.wait(3)
+            scheduler.park_device("site:AP", token)
+
+        _, owner = scheduler.submit("optical", "site:AP", run,
+                                    dependency_keys=("site:AC",), estimated_raw_bytes=4)
+        assert entered.wait(2)
+        assert scheduler.submit("same-ap","site:AP",lambda _:None)[0] == ScheduleAdmission.ALREADY_ACTIVE
+        assert scheduler.submit("same-ac","site:AC",lambda _:None)[0] == ScheduleAdmission.ALREADY_ACTIVE
+        park.set()
+        owner.result(2)
+        snapshot = scheduler.budget_snapshot()
+        assert snapshot["dispatched_slots"] == 0 and snapshot["parked_native_slots"] == 1
+        assert snapshot["reserved_raw_bytes"] == 4
+        assert scheduler.submit("same-ap","site:AP",lambda _:None)[0] == ScheduleAdmission.DRAIN_UNCONFIRMED
+        assert scheduler.submit("same-ac","site:AC",lambda _:None)[0] == ScheduleAdmission.DRAIN_UNCONFIRMED
+        assert not scheduler.release_parked_device("site:AC",token)
+        assert not scheduler.release_parked_device("site:AP",object())
+        # An unconfirmed owner does not stop other proven independent shared
+        # work, even if an exclusive request must still wait for full drain.
+        _, barrier=scheduler.submit("barrier","site:B",lambda _:exclusive_started.set(),exclusive=True,priority=100)
+        _, independent=scheduler.submit("independent","site:C",lambda _:"done",estimated_raw_bytes=4)
+        assert independent.result(2)=="done" and not exclusive_started.is_set()
+        assert scheduler.release_parked_device("site:AP",token)
+        barrier.result(2)
+        assert exclusive_started.is_set()
+        accepted, retry=scheduler.submit("retry","site:AC",lambda _:"confirmed")
+        assert accepted==ScheduleAdmission.ACCEPTED and retry.result(2)=="confirmed"
+        assert scheduler.budget_snapshot()["reserved_raw_bytes"]==0
+    finally:
+        park.set()
+        scheduler.shutdown()

@@ -224,6 +224,11 @@ class ProductRuntimeSwitchLldpCoordinator(ProductRuntimeFiniteCoordinator):
                 finish_collection_task(site, admitted, outcome="FAILED", error_code=type(exc).__name__)
             raise
 
+    def parked_dispatch(self, device_id, address_id, dispatch_id):
+        with self._lock:
+            owner = self._get(dispatch_id, device_id, address_id).owner
+        return owner if owner.unattended_state == "DRAIN_UNCONFIRMED" else None
+
     def cancel_rejected(self, device_id, address_id, dispatch_id):
         with self._lock:
             selected = self._get(dispatch_id, device_id, address_id).owner

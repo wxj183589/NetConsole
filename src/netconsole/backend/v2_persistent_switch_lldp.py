@@ -126,13 +126,27 @@ def install_persistent_switch_lldp_route(
             raise HTTPException(403, "operator switch LLDP approval required", headers=_NO_STORE)
         if not site.active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
+        def capture():
+            if use_runtime:
+                try:
+                    return runtime_owner.run(switch, address, dispatch_id=dispatch_id)
+                finally:
+                    parked = runtime_owner.parked_dispatch(switch, address, dispatch_id)
+                    if parked is not None:
+                        scheduler.park_device(f"{site.site_id}:{switch}", parked)
+            try:
+                return owner.run(dispatch_id=dispatch_id)
+            finally:
+                if owner.unattended_state == "DRAIN_UNCONFIRMED":
+                    scheduler.park_device(f"{site.site_id}:{switch}", owner)
+
         try:
             return {
                 "site_id": encode_id(site.site_id), "launch_id": launch_id, "device_id": encode_id(switch),
                 "address_id": encode_id(address), **run_catalog_collection(
                     scheduler, operation="SWITCH_LLDP", site_id=site.site_id,
                     device_id=switch, lease_active=site.active, runtime_shared_owner=use_runtime,
-                    run=(lambda: runtime_owner.run(switch, address, dispatch_id=dispatch_id)) if use_runtime else (lambda: owner.run(dispatch_id=dispatch_id)),
+                    run=capture,
                 ),
             }
         except CatalogCollectionNotStarted as exc:

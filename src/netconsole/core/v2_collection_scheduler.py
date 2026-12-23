@@ -18,6 +18,7 @@ class ScheduleAdmission(str):
     SATURATED = "SATURATED"
     RESOURCE_HOLD = "RESOURCE_HOLD"
     RESOURCE_STOP = "RESOURCE_STOP"
+    DRAIN_UNCONFIRMED = "DRAIN_UNCONFIRMED"
     STOPPED = "STOPPED"
 
 
@@ -42,6 +43,7 @@ class _Job:
     stop: Event
     estimated_bytes: int
     exclusive: bool = False
+    dependency_keys: tuple[str,...] = ()
     submitted_at: float = field(default_factory=monotonic)
     ticket: int = 0
 
@@ -78,6 +80,7 @@ class CollectionScheduler:
         self._queues: dict[str, deque[_Job]] = {}
         self._jobs: dict[str, _Job] = {}
         self._active_devices: set[str] = set()
+        self._parked_devices: dict[str, tuple[object,int,tuple[str,...]]] = {}
         self._active_exclusive = False
         self._reserved_bytes = 0
         self._ticket = 0
@@ -100,6 +103,7 @@ class CollectionScheduler:
         priority: int = 50,
         estimated_raw_bytes: int = 0,
         exclusive: bool = False,
+        dependency_keys: tuple[str,...] = (),
     ) -> tuple[str, Future[object] | None]:
         if not isinstance(job_id, str) or not job_id.strip():
             raise ValueError("job_id is required")
@@ -113,6 +117,11 @@ class CollectionScheduler:
             raise ValueError("estimated raw bytes exceed the scheduler budget")
         if type(exclusive) is not bool:
             raise ValueError("exclusive scheduler admission must be boolean")
+        if (type(dependency_keys) is not tuple or len(dependency_keys) > 4
+                or any(type(key) is not str or not key.strip() or len(key) > 128 for key in dependency_keys)
+                or len(set(dependency_keys)) != len(dependency_keys) or device_key in dependency_keys):
+            raise ValueError("exact distinct scheduler dependency keys required")
+        keys = {device_key, *dependency_keys}
         pressure = self._pressure()
         if pressure is ResourceAction.STOP_CAPTURE:
             return ScheduleAdmission.RESOURCE_STOP, None
@@ -121,15 +130,20 @@ class CollectionScheduler:
         with self._condition:
             if self._closed:
                 return ScheduleAdmission.STOPPED, None
+            if any(keys.intersection(parked[2]) for parked in self._parked_devices.values()):
+                return ScheduleAdmission.DRAIN_UNCONFIRMED, None
             if job_id in self._jobs:
                 return ScheduleAdmission.ALREADY_ACTIVE, None
-            if device_key in self._active_devices or device_key in self._queues:
+            if any(keys.intersection((job.device_key, *job.dependency_keys)) for job in self._jobs.values()):
                 return ScheduleAdmission.ALREADY_ACTIVE, None
-            if len(self._jobs) >= self.max_queue or self._reserved_bytes + estimated_raw_bytes > self.raw_budget_bytes:
+            parked = self._parked_idle_locked()
+            if len(self._jobs) + len(parked) >= self.max_queue or (
+                self._reserved_bytes + sum(value[1] for value in parked) + estimated_raw_bytes > self.raw_budget_bytes
+            ):
                 return ScheduleAdmission.SATURATED, None
             future: Future[object] = Future()
             self._ticket += 1
-            job = _Job(job_id, device_key, priority, run, future, Event(), estimated_raw_bytes, exclusive=exclusive, ticket=self._ticket)
+            job = _Job(job_id, device_key, priority, run, future, Event(), estimated_raw_bytes, exclusive=exclusive, dependency_keys=dependency_keys, ticket=self._ticket)
             self._jobs[job_id] = job
             self._queues[device_key] = deque((job,))
             self._reserved_bytes += estimated_raw_bytes
@@ -201,6 +215,36 @@ class CollectionScheduler:
                 return None
             return "QUEUED" if job.device_key in self._queues else "RUNNING"
 
+    def _parked_idle_locked(self):
+        """Retained native reservations not already accounted by a worker."""
+        return tuple(value for key, value in self._parked_devices.items() if key not in self._active_devices)
+
+    def park_device(self, device_key: str, owner: object) -> None:
+        """Before worker return, fence exact device and Raw until proven exit."""
+        if owner is None:
+            raise ValueError("native drain owner token required")
+        with self._condition:
+            prior = self._parked_devices.get(device_key)
+            if prior is not None:
+                if prior[0] is not owner:
+                    raise PermissionError("a different native owner already parked this device")
+                return
+            if device_key not in self._active_devices:
+                raise RuntimeError("cannot park a device after its scheduler worker released")
+            job = next(job for job in self._jobs.values() if job.device_key == device_key)
+            self._parked_devices[device_key] = (owner, job.estimated_bytes, (job.device_key, *job.dependency_keys))
+            self._condition.notify_all()
+
+    def release_parked_device(self, device_key: str, owner: object) -> bool:
+        """Only the exact previously parked owner may report proven exit."""
+        with self._condition:
+            prior = self._parked_devices.get(device_key)
+            if prior is None or prior[0] is not owner:
+                return False
+            self._parked_devices.pop(device_key)
+            self._condition.notify_all()
+            return True
+
     def budget_snapshot(self) -> dict:
         """Atomic scheduler reservation counts, not persisted or running Task evidence."""
         with self._condition:
@@ -209,7 +253,8 @@ class CollectionScheduler:
                 "pending_tickets": len(self._jobs) - len(self._active_devices),
                 "max_active_slots": self.max_active,
                 "max_admitted_tickets": self.max_queue,
-                "reserved_raw_bytes": self._reserved_bytes,
+                "parked_native_slots": len(self._parked_idle_locked()),
+                "reserved_raw_bytes": self._reserved_bytes + sum(value[1] for value in self._parked_idle_locked()),
                 "raw_budget_bytes": self.raw_budget_bytes,
                 "admission_closed": self._closed,
             }
@@ -243,7 +288,11 @@ class CollectionScheduler:
     def _pick(self) -> _Job | None:
         now = monotonic()
         candidates = [queue[0] for device, queue in self._queues.items() if device not in self._active_devices and queue]
-        if not candidates or self._active_exclusive:
+        if self._parked_devices:
+            # An uncertain native owner prohibits a global-exclusive job,
+            # but must not starve a proven independent shared device.
+            candidates = [job for job in candidates if not job.exclusive]
+        if not candidates or self._active_exclusive or len(self._active_devices) + len(self._parked_idle_locked()) >= self.max_active:
             return None
         def score(job: _Job) -> tuple[float, float, int]:
             age_bonus = min(100.0, (now - job.submitted_at) / self.aging_seconds * 25.0)
@@ -251,7 +300,7 @@ class CollectionScheduler:
         candidate = max(candidates, key=score)
         # A selected exclusive job is a drain barrier, not a competing
         # worker: do not let newer shared jobs keep it waiting forever.
-        if candidate.exclusive and self._active_devices:
+        if candidate.exclusive and (self._active_devices or self._parked_devices):
             return None
         return candidate
 

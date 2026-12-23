@@ -2026,10 +2026,16 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
             assert final["status"]=="drain_unconfirmed" and batch.busy
             assert final["items"][0]["task_id"]==12 and final["items"][1]["task_id"] is None
             assert not batch.shutdown_drained()
+            parked_key=f"{enrollment.site_id}:{chosen['device_id']}"
+            assert scheduler.budget_snapshot()["parked_native_slots"]==1
+            assert scheduler.submit("same-unconfirmed",parked_key,lambda _:"bad")[0]=="DRAIN_UNCONFIRMED"
             with pytest.raises(RuntimeError,match="already owns"):
                 batch.start({"targets":[chosen]})
             unconfirmed_exit.clear()
             assert batch.shutdown_drained() and not batch.busy
+            assert scheduler.budget_snapshot()["parked_native_slots"]==0
+            admission,retry=scheduler.submit("same-after-confirmation",parked_key,lambda _:"released")
+            assert admission=="ACCEPTED" and retry.result(2)=="released"
         with sqlite3.connect(tasks) as db:
             assert db.execute("SELECT task_id,state FROM tasks ORDER BY task_id").fetchall()==[
                 *[(i,"COMPLETED") for i in range(1,6)],(6,"DISPATCH_CLAIMED"),(7,"DISPATCH_CLAIMED"),(8,"COMPLETED"),(9,"COMPLETED"),(10,"COMPLETED"),(11,"DISPATCH_CLAIMED"),(12,"DISPATCH_CLAIMED")]
@@ -2124,6 +2130,30 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
             # Resource-aware sibling run proves exact two independent owners
             # can drain without releasing another owner's physical guard.
             assert reopened.collector_guard_drained and not exclusive
+            unconfirmed_exit.set()
+            parked=client.post(base+"/start",params=qp_query,headers=headers,json=chosen)
+            assert parked.status_code==503 and "drain" in parked.text
+            parked_status=client.get(base+"/status",params=qp_query,headers=headers).json()
+            assert parked_status["status"]=="drain_unconfirmed"
+            active_budget=client.get("/api/v2/integer/ready",headers=headers).json()["collection_finite_budget"]
+            assert active_budget["parked_native_slots"]==1 and active_budget["reserved_raw_bytes"]==4*1024**2
+            same_private_id="e"*32
+            same_scope=private({"command":"prepare-runtime-collection","operation":"switch-lldp","request_id":same_private_id,
+                "site_id":str(enrollment.site_id),"launch_id":reopened.launch_id,"device_id":"11","address_id":"22"})
+            assert same_scope["status"]=="prepared"
+            assert private({"command":"provide-switch-lldp-credential","request_id":same_private_id,"scope":same_scope["scope"],
+                "port":22,"username":"fixture","password":"synthetic"})["status"]=="accepted"
+            blocked=client.post(lldp_path+"/collect",params={**lldp_query,"device_id":"11","address_id":"22"},
+                headers={**headers,"x-netconsole-switch-request":same_private_id})
+            assert blocked.status_code==503 and "DRAIN_UNCONFIRMED" in blocked.text
+            assert lldp.task_snapshot()["tasks"][0]["state"]=="CANCELLED"
+            unconfirmed_exit.clear()
+            confirmed=client.post(base+"/stop",params=qp_query,headers=headers)
+            assert confirmed.status_code==200 and confirmed.json()["status"]=="failed"
+            ready_again=client.get("/api/v2/integer/ready",headers=headers).json()["collection_finite_budget"]
+            assert ready_again["parked_native_slots"]==0 and ready_again["reserved_raw_bytes"]==0
+            renewed=client.post(base+"/start",params=qp_query,headers=headers,json=chosen)
+            assert renewed.status_code==200 and renewed.json()["facts"]==3
             stopped=client.post("/api/v2/integer/unattended/stop",params=qp_query,headers=headers)
             assert stopped.status_code==200 and stopped.json()["state"]=="DRAINED"
     with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
@@ -2132,7 +2162,7 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
     assert reopened.local_source_state() == "BLOCKED"
     with pytest.raises(PermissionError):
         reopened.allocate_target(11,22)
-    assert len(spawned) == (13 if mode == "fresh" else 3) and not exclusive
+    assert len(spawned) == (15 if mode == "fresh" else 3) and not exclusive
 
 
 def test_enrolled_quick_ping_completion_reopens_original_native_proof(facts_trial):
