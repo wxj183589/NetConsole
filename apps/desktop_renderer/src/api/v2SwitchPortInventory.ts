@@ -4,15 +4,7 @@ import {
 } from './v2SwitchPortInventoryScope'
 import type { SwitchPortInventoryPage, SwitchPortInventoryScope } from './v2SwitchPortInventoryScope'
 import type { V2NativeCollectionResult } from '../../../desktop_electron/src/shared/bridge'
-import { getPlatformAdapter, getRuntimeConfig } from '../platform/runtime'
-
-type SwitchPortNativeCollectionRequest = {
-  readonly operation: 'switch-port-inventory'
-  readonly deviceId: string
-  readonly addressId: string
-}
-
-type SwitchPortNativeCollectionScope = SwitchPortNativeCollectionRequest
+import { canRequestV2NativeCollection, requestV2NativeCollection } from '../platform/v2NativeCollection'
 
 export async function getSwitchPortInventory(
   scope: SwitchPortInventoryScope, signal?: AbortSignal,
@@ -24,13 +16,8 @@ export async function getSwitchPortInventory(
   return page
 }
 
-function approvedScopes(): readonly SwitchPortNativeCollectionScope[] | undefined {
-  return getRuntimeConfig().v2NativeCollectionScopes as readonly SwitchPortNativeCollectionScope[] | undefined
-}
-
 export function canRequestSwitchPortInventory(deviceId: string, addressId: string): boolean {
-  return approvedScopes()?.some(scope => scope.operation === 'switch-port-inventory'
-    && scope.deviceId === deviceId && scope.addressId === addressId) === true
+  return canRequestV2NativeCollection('switch-port-inventory', deviceId, addressId)
 }
 
 export async function requestSwitchPortInventoryCollection(
@@ -39,8 +26,5 @@ export async function requestSwitchPortInventoryCollection(
   if (!canRequestSwitchPortInventory(deviceId, addressId)) {
     throw new Error('当前交换机端口采集范围未获批准')
   }
-  const action = getPlatformAdapter().requestV2NativeCollection as unknown as
-    ((request: SwitchPortNativeCollectionRequest) => Promise<V2NativeCollectionResult>) | undefined
-  if (!action) throw new Error('当前产品未提供交换机端口 V2 原生采集入口')
-  return action({ operation: 'switch-port-inventory', deviceId, addressId })
+  return requestV2NativeCollection({ operation: 'switch-port-inventory', deviceId, addressId })
 }

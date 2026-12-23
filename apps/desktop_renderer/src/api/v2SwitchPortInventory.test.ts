@@ -32,6 +32,19 @@ describe('V2 switch port native collection adapter', () => {
     })
   })
 
+  it('uses ordinary runtime exact integer selection without pre-staged fixed scope', async () => {
+    mocks.getRuntimeConfig.mockReturnValue({ v2RuntimeCollectionOperations: ['switch-port-inventory'] })
+    mocks.collect.mockResolvedValue({status:'observed'})
+    mocks.getPlatformAdapter.mockReturnValue({ requestV2NativeCollection: mocks.collect })
+    expect(canRequestSwitchPortInventory('9007199254740995','12')).toBe(true)
+    expect(canRequestSwitchPortInventory('0','12')).toBe(false)
+    expect(canRequestSwitchPortInventory('9','9223372036854775808')).toBe(false)
+    await requestSwitchPortInventoryCollection('9007199254740995','12')
+    expect(mocks.collect).toHaveBeenCalledExactlyOnceWith({
+      operation:'switch-port-inventory',deviceId:'9007199254740995',addressId:'12',
+    })
+  })
+
   it('rejects an unapproved target before crossing the Electron adapter', async () => {
     mocks.getRuntimeConfig.mockReturnValue({ v2NativeCollectionScopes: [
       { operation: 'switch-lldp', deviceId: '9', addressId: '12' },
