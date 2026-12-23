@@ -7,8 +7,22 @@ import { canRequestV2NativeCollection, requestV2NativeCollection } from '../../p
 
 interface Target { deviceId: string; addressId: string; name: string; address: string; role: string }
 interface Observation { received_ns: string; device_clock: string | null; local_ap_name: string; peer_name: string; peer_mac: string; local_mac: string; reported_state: string; rssi: number | null; rx_packets: string; tx_packets: string }
+export interface NativeAcMeshEvidence { task_id: string | null; session_id: string | null; fact_count: number | null; raw_receipt_sha256: string | null }
+type NativeAcMeshCollectionResult = { status: 'observed' | 'raw_only' | 'failed' | 'unconfirmed'; task_id?: string | number; session_id?: string | number; fact_count?: number | null; count?: number | null; raw_receipt_sha256?: string }
+function evidenceId(value: unknown): string | null {
+  if (typeof value === 'number') return Number.isSafeInteger(value) && value > 0 ? String(value) : null
+  if (typeof value !== 'string' || !/^[1-9][0-9]{0,18}$/.test(value)) return null
+  const id = BigInt(value)
+  return id <= 9_223_372_036_854_775_807n ? value : null
+}
+function evidenceFacts(value: unknown): number | null {
+  return Number.isSafeInteger(value) && (value as number) >= 0 ? value as number : null
+}
+function evidenceDigest(value: unknown): string | null {
+  return typeof value === 'string' && /^[0-9a-f]{64}$/i.test(value) ? value.toLowerCase() : null
+}
 export function useNativeAcMeshObservation(enabled: () => boolean, blocked: () => boolean) {
-  const target = ref<Target>(), observations = ref<Observation[] | null>(null), error = ref(''), feedback = ref('')
+  const target = ref<Target>(), observations = ref<Observation[] | null>(null), evidence = ref<NativeAcMeshEvidence | null>(null), error = ref(''), feedback = ref('')
   const busy = ref(false), loading = ref(false), consumed = ref(false), runtimeRevision = ref(0)
   const controllers = ref<IntegerCatalogDevice[]>([]), addresses = ref<IntegerCatalogDeviceDetail['addresses']['items']>([])
   const controllerId = ref(''), addressId = ref(''), search = ref(''), cursor = ref<IntegerWireId | null>(null), catalogLoading = ref(false), catalogError = ref('')
@@ -87,7 +101,7 @@ export function useNativeAcMeshObservation(enabled: () => boolean, blocked: () =
     && scope.value.deviceId === snapshot.deviceId && scope.value.addressId === snapshot.addressId
   function reset() {
     generation++; request?.abort(); request = undefined
-    target.value = undefined; observations.value = null; error.value = ''; feedback.value = ''; busy.value = false; loading.value = false; consumed.value = false
+    target.value = undefined; observations.value = null; evidence.value = null; error.value = ''; feedback.value = ''; busy.value = false; loading.value = false; consumed.value = false
   }
   async function loadTarget() {
     reset()
@@ -139,11 +153,18 @@ export function useNativeAcMeshObservation(enabled: () => boolean, blocked: () =
     if (!snapshot || !selected || !canCollect.value) return
     busy.value = true; error.value = ''; feedback.value = ''
     try {
-      const result = await requestV2NativeCollection({ operation: 'ac-mesh-link', deviceId: selected.deviceId, addressId: selected.addressId })
+      const result = await requestV2NativeCollection({ operation: 'ac-mesh-link', deviceId: selected.deviceId, addressId: selected.addressId }) as NativeAcMeshCollectionResult
       if (!same(snapshot, revision)) return
       consumed.value = true
       feedback.value = result.status === 'observed' ? '已确认持久化观测' : result.status === 'raw_only' ? '仅保留原始数据，未确认解析' : '采集结果未确认，请核对任务中心'
       await loadObservations()
+      if (!same(snapshot, revision)) return
+      evidence.value = {
+        task_id: evidenceId(result.task_id),
+        session_id: evidenceId(result.session_id),
+        fact_count: evidenceFacts(result.fact_count ?? result.count ?? (result.status === 'observed' ? observations.value?.length : null)),
+        raw_receipt_sha256: evidenceDigest(result.raw_receipt_sha256),
+      }
     } catch (cause) { if (same(snapshot, revision)) { consumed.value = true; error.value = String(cause) } }
     finally { if (same(snapshot, revision)) busy.value = false }
   }
@@ -151,5 +172,5 @@ export function useNativeAcMeshObservation(enabled: () => boolean, blocked: () =
   watch(() => { const value = scope.value; return value ? [value.siteId,value.launchId,value.deviceId,value.addressId].join('/') : '' }, () => { void loadTarget() }, { immediate: true })
   const remove = onPlatformRuntimeStatusChanged(() => { runtimeRevision.value++ })
   onBeforeUnmount(() => { remove(); resetCatalog(); reset() })
-  return { target, observations, error, feedback, busy, loading, canCollect, collect, loadObservations, runtimeMode, controllers, addresses, controllerId, addressId, search, cursor, catalogLoading, catalogError, loadControllers, selectController }
+  return { target, observations, evidence, error, feedback, busy, loading, canCollect, collect, loadObservations, runtimeMode, controllers, addresses, controllerId, addressId, search, cursor, catalogLoading, catalogError, loadControllers, selectController }
 }

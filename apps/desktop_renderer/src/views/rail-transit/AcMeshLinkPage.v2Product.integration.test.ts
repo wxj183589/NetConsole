@@ -21,7 +21,7 @@ afterEach(() => { clearSiteContext(); setSiteContextMode('legacy'); vi.resetAllM
 it('uses actual AC name and backup address, one exact collection and observed rows without legacy queries or invented grouping', async () => {
   setSiteContextMode('v2-product')
   setActiveSiteContext({ site_id: binding.siteId, revision: binding.launchId, display_name: 'fixture' })
-  runtime.collect.mockResolvedValue({status:'observed'})
+  runtime.collect.mockResolvedValue({status:'observed', task_id:'51', session_id:'61', raw_receipt_sha256:'a'.repeat(64)})
   let read = 0
   api.mockImplementation(async path => {
     if (path.startsWith('/api/v2/integer/catalog/devices/21?')) return {
@@ -50,10 +50,13 @@ it('uses actual AC name and backup address, one exact collection and observed ro
     expect(runtime.collect).toHaveBeenCalledWith({operation:'ac-mesh-link',deviceId:'21',addressId:'23'})
     expect(wrapper.get('.facts').text()).toContain('MR-2')
     expect(wrapper.get('.facts').text()).toContain('.123456789Z')
+    expect(wrapper.get('[data-testid="native-ac-mesh-evidence"]').text()).toContain('Task 51 · Session 61 · Facts 1')
+    expect(wrapper.get('[data-testid="native-ac-mesh-evidence"]').text()).toContain(`Raw receipt SHA-256 ${'a'.repeat(64)}`)
     expect(collect.attributes('disabled')).toBeDefined()
     setActiveSiteContext({site_id:'42',revision:'b'.repeat(32)})
     await flushPromises()
     expect(wrapper.find('.facts').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="native-ac-mesh-evidence"]').exists()).toBe(false)
     expect(wrapper.text()).not.toContain('AC-West')
     expect(api.mock.calls.every(([path]) => path.startsWith('/api/v2/integer/'))).toBe(true)
   } finally { wrapper.unmount() }
