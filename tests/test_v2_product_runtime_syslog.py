@@ -1,6 +1,7 @@
 """Ordinary product Syslog dual-protocol sockets, native Raw/Facts and restart."""
 import socket
 import sqlite3
+import pytest
 
 from fastapi.testclient import TestClient
 
@@ -25,8 +26,11 @@ def _port():
         return port
 
 
-def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch, tmp_path, enrolled):
-    owned, leaf, control, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+@pytest.mark.parametrize("additive", [False, True])
+def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch, tmp_path, enrolled, additive):
+    owned, leaf, control, pin, protected = runtime_site_fixture(monkeypatch, tmp_path, enrolled, additive=additive)
+    primary = owned.enrollment.root / "8"
+    primary_before = {path.name:path.read_bytes() for path in primary.glob("*.sqlite3")} if additive else {}
     monkeypatch.setenv("NETCONSOLE_RUNTIME_MODE", "desktop")
     for module in (raw, history, segment):
         monkeypatch.setattr(module, "pin_persistent_windows_root", pin)
@@ -52,7 +56,7 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
         original = client.get(url+"/config",params=scope,headers=headers).json()["saved_listener"]
         payload = {**first.as_settings(),"expected_revision":original["revision"]}
         assert client.put(url+"/config",params=scope,json=payload).status_code == 401
-        assert client.put(url+"/config",params={**scope,"site_id":"9"},headers=headers,json=payload).status_code == 409
+        assert client.put(url+"/config",params={**scope,"site_id":"10"},headers=headers,json=payload).status_code == 409
         saved = client.put(url+"/config",params=scope,headers=headers,json=payload)
         assert saved.status_code==200, saved.text
         assert saved.json()["saved_listener"]["port"]==first.port
@@ -97,3 +101,5 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
         assert db.execute("SELECT count(*) FROM syslog_facts").fetchone() == (4,)
         assert db.execute("SELECT count(*) FROM collection_history_index WHERE operation='SYSLOG' AND outcome='OBSERVED'").fetchone() == (4,)
     assert len(list(control.glob("syslog-runtime-*-closed.proof"))) == 2
+    if additive:
+        assert {path.name:path.read_bytes() for path in primary.glob("*.sqlite3")} == primary_before

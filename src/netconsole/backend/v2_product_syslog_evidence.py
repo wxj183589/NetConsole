@@ -28,15 +28,16 @@ from netconsole.storage.v2_catalog_operator_receipt import (
 _LIMIT = 2048
 
 
-def verify_native_syslog_enrollment(raw: TrustedPersistentSyslogRawRun, receipt: ApprovedCatalogReceipt) -> None:
+def verify_native_syslog_enrollment(raw: TrustedPersistentSyslogRawRun, receipt: ApprovedCatalogReceipt, *, runtime_namespace: bool = False) -> None:
     enrollment = raw.reservation.enrollment
     if (
-        receipt.primary_site_id is not None
+        (receipt.primary_site_id is not None and not runtime_namespace)
         or (enrollment.root, enrollment.site_id, enrollment.approved_root_volume_id,
             enrollment.approved_root_file_id, enrollment.approved_snapshot_sha256,
-            enrollment.approved_ready_marker_sha256)
+            enrollment.approved_ready_marker_sha256, enrollment.primary_site_id, enrollment.approved_primary_marker_sha256)
         != (receipt.root, receipt.site_id, receipt.root_volume_id, receipt.root_file_id,
-            receipt.static_snapshot_sha256, receipt.ready_marker_sha256)
+            receipt.static_snapshot_sha256, receipt.ready_marker_sha256, receipt.primary_site_id,
+            receipt.primary_ready_marker_sha256)
     ):
         raise PermissionError("native Syslog run enrollment differs from exact product Catalog receipt")
 
@@ -59,6 +60,7 @@ class ProtectedSyslogSegmentEvidence:
         self._launch = launch_id
         if type(runtime_namespace) is not bool:
             raise ValueError("invalid runtime proof namespace")
+        self._runtime_namespace = runtime_namespace
         self._prefix = (f"syslog-runtime-site-{raw.scope.site_id}-run-{raw.scope.run_id}-{launch_id}"
                         if runtime_namespace else f"syslog-{launch_id}")
 
@@ -219,7 +221,7 @@ class ProtectedSyslogSegmentEvidence:
         static_file_id: str, history_file_id: str, publish: bool = False,
     ) -> tuple[PublishedSyslogFact, ...]:
         """Cold Host-only projection; the native History repository rechecks Raw and its close marker."""
-        verify_native_syslog_enrollment(self._raw, receipt)
+        verify_native_syslog_enrollment(self._raw, receipt, runtime_namespace=self._runtime_namespace)
         close = self.read_close(static_file_id=static_file_id, history_file_id=history_file_id)
         segment = self.read(segment_id)
         approval = TrustedPersistentSyslogHistory(segment.slot, segment.seal, close, static_file_id, history_file_id)
@@ -229,7 +231,7 @@ class ProtectedSyslogSegmentEvidence:
     def make_handoff(
         self, receipt: ApprovedCatalogReceipt, *, static_file_id: str, history_file_id: str,
     ) -> NativeSyslogDesktopHandoff:
-        verify_native_syslog_enrollment(self._raw, receipt)
+        verify_native_syslog_enrollment(self._raw, receipt, runtime_namespace=self._runtime_namespace)
         return NativeSyslogDesktopHandoff(
             self._raw, static_file_id, history_file_id, self.retain, self.retain_close,
             project_after_close=True,

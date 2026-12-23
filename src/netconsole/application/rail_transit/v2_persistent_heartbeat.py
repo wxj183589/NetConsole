@@ -64,8 +64,11 @@ class TrustedHeartbeatNativeSlot:
             self.raw_file_id, self.receipt_file_id, self.reservation.guard_file_id,
             enrollment.approved_root_file_id,
         )
-        if (enrollment.primary_site_id is not None
-                or any(type(value) is not str or re.fullmatch("[0-9a-f]{32}", value) is None for value in identities)
+        # A secondary site's ordinary parent enrollment already carries its
+        # independently validated primary anchor. The actual native collector
+        # guard rechecks both markers; fixed operator grant readers remain
+        # primary-only. Do not reject a valid admitted secondary slot here.
+        if (any(type(value) is not str or re.fullmatch("[0-9a-f]{32}", value) is None for value in identities)
                 or len(set(identities)) != len(identities)
                 or self.role not in ("PRIMARY", "BACKUP") or type(self.target) is not str):
             raise ValueError("Heartbeat requires distinct approved native objects and exact address role")

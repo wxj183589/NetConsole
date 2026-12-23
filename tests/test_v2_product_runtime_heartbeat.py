@@ -1,5 +1,8 @@
 """Ordinary product Heartbeat: actual HTTP, native owner and SQLite; Linux pin/child emulation."""
 from contextlib import contextmanager
+from dataclasses import replace
+import json
+import pytest
 import hashlib
 import sqlite3
 from threading import Event
@@ -23,10 +26,30 @@ from test_v2_product_heartbeat_approval import _Child
 from test_v2_persistent_heartbeat import _STAMP
 
 
-def runtime_site_fixture(monkeypatch, tmp_path, enrolled):
+def runtime_site_fixture(monkeypatch, tmp_path, enrolled, *, additive=False):
     reservation, leaf, guard, _, exclusive = enrolled
-    tasks = leaf / "tasks.sqlite3"
     enrollment = reservation.enrollment
+    if additive:
+        primary_marker = enrollment.root / collector._ROOT_MARKER
+        marker = json.loads(primary_marker.read_bytes())
+        primary_raw = json.dumps(marker, sort_keys=True, separators=(",", ":")).encode()
+        primary_marker.write_bytes(primary_raw)
+        primary_digest = hashlib.sha256(primary_raw).hexdigest()
+        leaf = enrollment.root / "9"
+        leaf.mkdir()
+        _build_integer_site(leaf, 9, include_formal_quick_ping=True,
+                            include_formal_syslog=True, include_formal_heartbeat=True,
+                            include_formal_ac_mesh=True, include_formal_mr_mesh=True)
+        guard = leaf / collector._GUARD
+        guard.touch()
+        selected = dict(marker, kind="netconsole-v2-site-ready", site_id=9,
+                        primary_ready_marker_sha256=primary_digest)
+        raw_marker = json.dumps(selected, sort_keys=True, separators=(",", ":")).encode()
+        (leaf / ".netconsole-v2-site-ready").write_bytes(raw_marker)
+        enrollment = replace(enrollment, site_id=9, approved_ready_marker_sha256=hashlib.sha256(raw_marker).hexdigest(),
+                             primary_site_id=8, approved_primary_marker_sha256=primary_digest)
+        reservation = collector.ApprovedV2CollectorReservation(enrollment, (b"q"*16).hex())
+    tasks = leaf / "tasks.sqlite3"
     # Use the complete official fresh-site schema, not the older QP-only test fixture.
     full = tmp_path / "full-synthetic-site"
     full.mkdir()
@@ -105,10 +128,12 @@ def runtime_site_fixture(monkeypatch, tmp_path, enrolled):
     monkeypatch.setattr(source_profile, "_write_marker_handle", lambda path, data: path.write_bytes(data))
     selection = ApprovedCatalogSelection(
         TrustedCatalogReceiptLocation(control, enrollment.approved_root_volume_id, "c"*32), enrollment.site_id,
+        additive=additive,
     )
     receipt = ApprovedCatalogReceipt(
         enrollment.root, enrollment.approved_root_volume_id, enrollment.approved_root_file_id, enrollment.site_id,
         3, enrollment.approved_snapshot_sha256, enrollment.approved_ready_marker_sha256,
+        enrollment.primary_site_id, enrollment.approved_primary_marker_sha256,
     )
     monkeypatch.setattr(runtime, "read_approved_catalog_receipt", lambda *_a, **_k: receipt)
     launch = "a"*32
@@ -126,9 +151,12 @@ def runtime_site_fixture(monkeypatch, tmp_path, enrolled):
     return owned, leaf, control, pin, protected
 
 
-def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_path, enrolled):
-    owned, leaf, control, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
+@pytest.mark.parametrize("additive", [False, True])
+def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_path, enrolled, additive):
+    owned, leaf, control, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled, additive=additive)
     enrollment, launch = owned.enrollment, owned.launch_id
+    primary = enrollment.root / "8"
+    primary_before = {path.name: path.read_bytes() for path in primary.glob("*.sqlite3")} if additive else {}
     token = "a"*32
     headers = {"x-netconsole-session": token}
     params = {"site_id": str(enrollment.site_id), "launch_id": launch}
@@ -181,3 +209,5 @@ def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_pat
         assert db.execute("SELECT count(*) FROM collection_history_index WHERE outcome='OBSERVED'").fetchone()==(2,)
     assert len(list(control.glob("heartbeat-runtime-site-*-run-*-slot-*.proof")))==2
     assert len(list((leaf/"raw"/"heartbeat").glob("run-*/1.raw")))==2
+    if additive:
+        assert {path.name: path.read_bytes() for path in primary.glob("*.sqlite3")} == primary_before
