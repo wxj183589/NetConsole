@@ -30,6 +30,7 @@ from netconsole.services.config_text import (
     clean_h3c_device_text,
     compare_config_text,
     compare_named_config_text,
+    extract_config_center_body,
     extract_h3c_configuration_body,
     has_complete_config_body,
     has_confirmed_h3c_config_response,
@@ -47,6 +48,7 @@ __all__ = [
     "clean_config_for_diff",
     "compare_config_text",
     "compare_named_config_text",
+    "extract_config_center_body",
     "extract_h3c_configuration_body",
     "structure_diff",
 ]

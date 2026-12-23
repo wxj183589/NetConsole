@@ -17,11 +17,42 @@ from netconsole.services.config_lifecycle_service import (
     compare_named_config_text,
     clean_config_for_diff,
     device_config_dir_name,
+    extract_config_center_body,
     extract_h3c_configuration_body,
     run_batch_config_download,
     safe_device_name,
 )
 from netconsole.services.netmiko_connection import ConnectionTarget
+
+
+def test_config_center_body_uses_display_version_to_final_hash_without_changing_legacy(tmp_path):
+    raw = """<SW>
+display version
+H3C Comware
+#
+interface GigabitEthernet1/0/1
+ return
+#
+<SW>"""
+
+    assert extract_config_center_body(raw) == """display version
+H3C Comware
+#
+interface GigabitEthernet1/0/1
+ return
+#"""
+    assert extract_h3c_configuration_body(raw) == """#
+interface GigabitEthernet1/0/1
+ return"""
+
+
+def test_config_center_body_falls_back_when_boundaries_are_missing():
+    raw = """<SW>
+display current-configuration
+sysname SW-01
+<SW>"""
+
+    assert extract_config_center_body(raw) == "sysname SW-01"
 
 
 def test_config_snapshot_storage_uses_required_site_device_structure(tmp_path):
