@@ -1538,3 +1538,116 @@ def test_private_runtime_lldp_return_reopens_peer_current(monkeypatch,tmp_path,e
         result=client.get(url,params=params,headers={"x-netconsole-session":token})
         assert result.status_code==200,result.text
         assert result.json()["items"]==current["items"] and result.json()["observed_at_ns"]=="100"
+
+
+def test_private_runtime_optical_return_reopens_peer_current(monkeypatch,tmp_path,enrolled):
+    from io import StringIO
+    from types import SimpleNamespace
+    from netconsole.backend import v2_persistent_catalog_child as child
+    from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+    from netconsole.storage import v2_persistent_bootstrap as storage
+    from netconsole.repositories.v2_persistent_collection_tasks import read_collection_history,read_collection_raw_evidence
+    from netconsole.repositories.v2_persistent_fit_ap_optical import read_fit_ap_optical_current
+    from netconsole.core.v2_integer_identity import SourceDeviceKey
+    from test_v2_product_runtime_heartbeat import runtime_site_fixture
+    from test_v2_persistent_collector_lease import enrolled as enrolled_fixture
+    sender,_leaf,_control,pin,_protected=runtime_site_fixture(monkeypatch,tmp_path,enrolled)
+    site=foundation.PersistentIntegerSite(sender.enrollment.root,sender.enrollment.site_id)
+    from netconsole.application.rail_transit.v2_persistent_fit_ap import FitApOpticalCapture
+    from netconsole.application.rail_transit.v2_persistent_fit_ap_optical import _fit_ap_optical_receipt
+    from netconsole.repositories.v2_persistent_fit_ap_target import IntegerFitApRequest
+    from netconsole.repositories.v2_persistent_fit_ap_optical import _publish_verified_fit_ap_optical
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.repositories.v2_persistent_collection_tasks import admit_collection_task,transition_collection_task,finish_collection_task
+    from netconsole.application.rail_transit.v2_machine_transfer import _address_id,_optical_return_rows
+    from threading import Event
+    ac=site.save_device("new AC",kind="ac",primary_address="192.0.2.77")
+    new_device=site.save_device("new FIT-AP",kind="fit_ap",primary_address="192.0.2.78",backup_address="192.0.2.79")
+    site.enroll_fit_ap(new_device,ac)
+    sender.register_local_source(ac,_address_id(site,ac,"PRIMARY","192.0.2.77"))
+    selected=sender.resolve_target(ac,_address_id(site,ac,"PRIMARY","192.0.2.77"))
+    source,generation=selected.source_id,selected.generation_id
+    site.bind_source_device(SourceDeviceKey(source,generation,new_device),new_device)
+    address=_address_id(site,new_device,"BACKUP","192.0.2.79")
+    payload=(b"GigabitEthernet1/0/2 transceiver diagnostic information:\r\n"
+             b"Current diagnostic parameters:\r\n"
+             b"Temp.(C) Voltage(V) Bias(mA) RX power(dBm) TX power(dBm)\r\n"
+             b"43       3.31       6.10     -7.55         -6.09\r\n")
+    view=_ReadOnlySite(site.directory,site.site_id,Event())
+    fixture=admit_collection_task(view,operation="FIT_AP_OPTICAL",session_id=None,source_id=source,generation_id=generation,
+        device_id=new_device,address_id=address,role="BACKUP",admitted_at_ns=100)
+    transition_collection_task(view,fixture,expected="ADMITTED",state="RUNNING")
+    request=IntegerFitApRequest(site.site_id,SourceDeviceKey(source,generation,selected.local_device_id),SourceDeviceKey(source,generation,new_device),
+        ac,new_device,address,"BACKUP")
+    capture=FitApOpticalCapture(request,fixture.session_id,1)
+    receipt=_fit_ap_optical_receipt(capture,"192.0.2.79",payload,100)
+    locator=f"fit_ap_optical/session-{fixture.session_id}/1.raw"
+    raw_path=site.directory/"raw"/locator;raw_path.parent.mkdir(parents=True,exist_ok=True)
+    raw_path.write_bytes(payload);raw_path.with_suffix(".receipt").write_bytes(receipt)
+    digest=sha256(receipt).hexdigest()
+    observations=_optical_return_rows(payload)
+    _publish_verified_fit_ap_optical(view,tuple((new_device,address,row["interface"],ac,source,generation,100,row["rx_dbm"],row["tx_dbm"],digest) for row in observations))
+    finish_collection_task(view,fixture,outcome="OBSERVED",fact_count=len(observations),raw_receipt_sha256=digest,
+        raw_file_id=sha256(str(raw_path).encode()).hexdigest()[:32],receipt_file_id=sha256(str(raw_path.with_suffix(".receipt")).encode()).hexdigest()[:32],
+        raw_locator=locator,observed_at_ns=110)
+    exchange=tmp_path/"optical-exchange";exchange.mkdir()
+    with pin(sender.enrollment.root) as root:
+        destination=SimpleNamespace(canonical_root=exchange,api=root.api,acl=root.acl,volume_id=root.volume_id,file_id="f"*32)
+    monkeypatch.setattr(storage,"pin_persistent_windows_root",pin)
+    def action(owner,command,filename="optical.zip"):
+        message={"command":command,"request_id":"4"*32,"site_id":owner.enrollment.site_id,"launch_id":owner.launch_id,"filename":filename}
+        out=StringIO()
+        assert child._runtime_collection_transfer_command(message,runtime=owner,destination=destination,site_id=owner.enrollment.site_id,
+            launch_id=owner.launch_id,running=lambda:True,output=out)
+        return json.loads(out.getvalue())["status"]
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer
+    with sender.hold_site(exclusive=True) as (view,root,held), transfer.native_machine_return_raw_reader(site,root_volume_id=root.volume_id,root_file_id=root.file_id) as reader:
+        facts,_,_=transfer.capture_machine_return_facts(view,source_id=source,generation_id=generation,exported_task_ids=[],read_raw_pair=reader,operations=frozenset({"FIT_AP_OPTICAL"}))
+        assert len(facts)==1
+    assert action(sender,"export-optical-transfer")=="saved"
+    assert action(sender,"export-optical-transfer","again.zip")=="unchanged"
+    assert action(sender,"import-optical-transfer")=="failed"
+    receiver_tmp=tmp_path/"optical-receiver";receiver_tmp.mkdir()
+    recipient_fixture=enrolled_fixture.__wrapped__(monkeypatch,receiver_tmp)
+    receiver,_leaf,_control,_pin,_protected=runtime_site_fixture(monkeypatch,receiver_tmp,recipient_fixture,writable_receipt=True)
+    recipient=foundation.PersistentIntegerSite(receiver.enrollment.root,receiver.enrollment.site_id)
+    assert recipient.register_source("sender")==source
+    assert recipient.enroll_source_generation(source)==generation
+    recipient.bind_source_device(SourceDeviceKey(source,generation,11),11)
+    recipient.bind_source_device(SourceDeviceKey(source,generation,33),33)
+    receiver.register_local_source(11,21)
+    assert receiver.resolve_target(11,21).source_id!=source
+    prior=receiver.static_receipt
+    assert action(receiver,"import-ac-mesh-transfer")=="failed"
+    assert action(receiver,"import-optical-transfer")=="imported"
+    assert action(receiver,"import-optical-transfer")=="imported"
+    assert receiver.static_receipt!=prior
+    host=ProductRuntimeAdmission(receiver._selection,receiver._receipt,"b"*32)
+    target=recipient.resolve_source_device(SourceDeviceKey(source,generation,new_device))
+    assert target is not None
+    with host.hold_site() as (site,root,held):
+        from netconsole.application.rail_transit.v2_machine_transfer import _address_id
+        address=_address_id(recipient,target,"BACKUP","192.0.2.79")
+        item,=read_collection_history(site,operation="FIT_AP_OPTICAL",device_id=target,address_id=address)
+        bound,data,wrapper=read_collection_raw_evidence(site,item.task_id)
+        assert data==payload and json.loads(wrapper)["source_receipt"].encode()==receipt and bound.fact_count==1
+        rows,next_cursor=read_fit_ap_optical_current(site,fit_ap_id=target,address_id=address,limit=100,after="")
+        assert len(rows)==1 and next_cursor is None
+        assert rows[0][5]==-7.55 and rows[0][1]==recipient.resolve_source_device(SourceDeviceKey(source,generation,ac))
+    from fastapi.testclient import TestClient
+    from netconsole.backend import v2_persistent_catalog as catalog
+    from netconsole.backend.v2_product_runtime_optical import ProductRuntimeOpticalCoordinator
+    from netconsole.core.v2_collection_resources import ResourceBudget,ResourceSample
+    budget=ResourceBudget()
+    coordinator=ProductRuntimeOpticalCoordinator(host,"FIT_AP_OPTICAL",budget=budget,
+        sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
+    token="a"*32
+    with catalog.open_v2_persistent_catalog(host.enrollment,session_token=token,launch_id=host.launch_id,
+          runtime_admission=host,live_static_enrollment=host.live_static_enrollment,runtime_finite_owners={"FIT_AP_OPTICAL":coordinator}) as app,TestClient(app) as client:
+        url="/api/v2/integer/catalog/fit-ap-optical"
+        params={"site_id":str(host.enrollment.site_id),"requested_launch_id":host.launch_id,
+                "fit_ap_id":str(target),"address_id":str(address)}
+        assert client.get(url,params=params).status_code==401
+        result=client.get(url,params=params,headers={"x-netconsole-session":token})
+        assert result.status_code==200,result.text
+        assert len(result.json()["items"])==1 and result.json()["items"][0]["rx_dbm"]==-7.55

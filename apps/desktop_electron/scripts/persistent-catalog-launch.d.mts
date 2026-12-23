@@ -125,6 +125,8 @@ export interface OwnedPersistentCatalog {
   readonly importMachineAcMeshReturn?: (filename: string) => Promise<MachineTransferImportResult>
   readonly exportMachineRuntimeLldpReturn?: (filename: string) => Promise<MachineTransferExportResult>
   readonly importMachineRuntimeLldpReturn?: (filename: string) => Promise<MachineTransferImportResult>
+  readonly exportMachineRuntimeOpticalReturn?: (filename: string) => Promise<MachineTransferExportResult>
+  readonly importMachineRuntimeOpticalReturn?: (filename: string) => Promise<MachineTransferImportResult>
   readonly importMachineTransfer?: (filename: string) => Promise<MachineTransferImportResult>
   readonly exportTracksideApWorkbook?: (filename: string) => Promise<StaticExportResult>
   readonly stoppedSiteCopyTarget?: string

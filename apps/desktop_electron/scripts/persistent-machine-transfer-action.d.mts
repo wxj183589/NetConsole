@@ -17,6 +17,7 @@ export function runMachineTransferImport(options: {
   mrMesh?: boolean
   acMesh?: boolean
   runtimeLldp?: boolean
+  runtimeOptical?: boolean
 }): Promise<MachineTransferImportResult | 'unavailable' | 'cancelled' | 'outside'>
 
 export function runMachineReturnExport(options: {
@@ -32,4 +33,5 @@ export function runMachineReturnExport(options: {
   mrMesh?: boolean
   acMesh?: boolean
   runtimeLldp?: boolean
+  runtimeOptical?: boolean
 }): Promise<MachineTransferExportResult | 'cancelled' | 'unavailable' | 'outside'>
