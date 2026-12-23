@@ -14,9 +14,9 @@ from netconsole.application.rail_transit import (
 )
 from netconsole.backend import v2_product_runtime_admission as runtime, v2_product_runtime_heartbeat as runtime_hb
 from netconsole.backend import v2_persistent_catalog as catalog
-from netconsole.backend.v2_persistent_heartbeat import install_persistent_heartbeat_routes
 from netconsole.core.runtime_mode import RuntimeMode
 from netconsole.repositories.v2_integer_foundation import _build_integer_site
+from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
 from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt, ApprovedCatalogSelection, TrustedCatalogReceiptLocation
 from test_v2_persistent_collector_lease import enrolled
 from test_v2_product_heartbeat_approval import _Child
@@ -114,21 +114,27 @@ def runtime_site_fixture(monkeypatch, tmp_path, enrolled):
     launch = "a"*32
     owned = runtime.ProductRuntimeAdmission(selection, receipt, launch)
 
+    @contextmanager
+    def live(candidate, *, hold_files=True):
+        assert candidate == owned.live_static_enrollment and not hold_files
+        closed = Event()
+        try:
+            yield _ReadOnlySite(leaf, enrollment.site_id, closed, ("static",))
+        finally:
+            closed.set()
+    monkeypatch.setattr(catalog, "open_pinned_live_static_catalog_scope", live)
     return owned, leaf, control, pin, protected
 
 
 def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_path, enrolled):
     owned, leaf, control, _, _ = runtime_site_fixture(monkeypatch, tmp_path, enrolled)
     enrollment, launch = owned.enrollment, owned.launch_id
-    from fastapi import FastAPI
-    from netconsole.backend.v2_persistent_catalog import DesktopSessionMiddleware
     token = "a"*32
     headers = {"x-netconsole-session": token}
     params = {"site_id": str(enrollment.site_id), "launch_id": launch}
     chosen = {"device_id": "11", "address_id": "22"}
     base = "/api/v2/integer/heartbeat"
     # The ordinary trusted runtime profile is established once, not a task grant.
-    owned.register_local_source(11, 22)
     entered = Event()
     def fping(**kwargs):
         assert kwargs["target"] == "127.0.0.1"
@@ -138,10 +144,13 @@ def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_pat
         assert kwargs["stop_event"].wait(3)
         return iter(())
     monkeypatch.setattr(adapter, "run_fping_v5_json", fping)
-    app = FastAPI()
-    app.add_middleware(DesktopSessionMiddleware, token=token)
-    owner = install_persistent_heartbeat_routes(app,enrollment,launch,lease_active=lambda:True,factory=None,runtime_admission=owned)
-    with TestClient(app) as client:
+    with catalog.open_v2_persistent_catalog(enrollment, session_token=token, launch_id=launch,
+            runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment) as app, TestClient(app) as client:
+        assert client.get("/api/v2/integer/ready",headers=headers).json()["heartbeat_runtime_admission"] is False
+        initial = client.get("/api/v2/integer/unattended/tasks",params=params,headers=headers).json()
+        assert initial["owners"]["heartbeat"]["configured"] and initial["other_runs"] == []
+        assert client.post("/api/v2/integer/runtime/local-source",params=params,headers=headers,json=chosen).status_code==200
+        assert client.get("/api/v2/integer/ready",headers=headers).json()["heartbeat_runtime_admission"] is True
         assert client.get(base+"/status",params=params).status_code == 401
         ready = client.get(base+"/status", params=params, headers=headers).json()
         assert ready["state"]=="READY" and ready["run_id"] is None and ready["runtime_admission"] is True
@@ -161,9 +170,12 @@ def test_runtime_heartbeat_actual_native_owner_and_two_runs(monkeypatch, tmp_pat
             assert stopped.json()["drained"]
             facts=client.get(base+"/facts",params=params,headers=headers).json()
             assert facts["count"]==1 and facts["facts"][0]["address_id"]==22
-            assert owner.task_snapshot()["status"]=="READ"
+            tasks = client.get("/api/v2/integer/unattended/tasks",params=params,headers=headers).json()
+            row = next(row for row in tasks["other_runs"] if row["owner"]=="heartbeat")
+            assert row["run_id"]==ids[-1] and row["tasks_binding"]=="READ"
+            assert any(task["outcome"]=="OBSERVED" and task["fact_count"]==1 for task in row["tasks"])
         assert ids[1]>ids[0]
-    assert owner.close()
+        assert client.post("/api/v2/integer/unattended/stop",params=params,headers=headers).status_code==200
     with sqlite3.connect(leaf/"history.sqlite3") as db:
         assert db.execute("SELECT count(*) FROM heartbeat_facts").fetchone()==(2,)
         assert db.execute("SELECT count(*) FROM collection_history_index WHERE outcome='OBSERVED'").fetchone()==(2,)

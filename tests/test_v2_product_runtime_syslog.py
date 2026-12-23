@@ -1,10 +1,7 @@
 """Ordinary product Syslog dual-protocol sockets, native Raw/Facts and restart."""
-from contextlib import contextmanager
 import socket
 import sqlite3
 
-import pytest
-from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 
 from netconsole.application.rail_transit import (
@@ -14,8 +11,7 @@ from netconsole.application.rail_transit import (
     v2_persistent_raw_pair as pair,
 )
 from netconsole.backend import v2_product_syslog_evidence as evidence
-from netconsole.backend.v2_product_runtime_syslog import ProductRuntimeSyslog, install_runtime_syslog_settings_route
-from netconsole.backend.v2_persistent_catalog import DesktopSessionMiddleware
+from netconsole.backend import v2_persistent_catalog as catalog
 from netconsole.services.local_network_services.syslog_listener_config import SyslogListenerConfig
 from test_v2_product_runtime_heartbeat import runtime_site_fixture, enrolled  # noqa: F401
 from test_v2_product_heartbeat_approval import _wait
@@ -38,57 +34,63 @@ def test_runtime_syslog_two_real_dual_protocol_runs_and_saved_config(monkeypatch
         monkeypatch.setattr(module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
     monkeypatch.setattr(segment, "_publish_approved_empty_pair", lambda *a, **kw: pair._publish_approved_empty_pair(*a, **kw, write_and_flush=lambda path,data:path.write_bytes(data)))
     monkeypatch.setattr(evidence, "_protected_profile", protected)
-    owned.register_local_source(11, 22)
-    owner = ProductRuntimeSyslog(owned)
-    assert owner.state == "READY" and owner.current_scope is None
-    assert not list(control.glob("syslog-runtime*"))
     first = SyslogListenerConfig("127.0.0.1", _port(), True, True)
-    token = "a" * 32
+    token = "a"*32
     headers = {"x-netconsole-session": token}
     scope = {"site_id": str(owned.enrollment.site_id), "launch_id": owned.launch_id}
-    app = FastAPI()
-    app.add_middleware(DesktopSessionMiddleware, token=token)
-    @contextmanager
-    def application_for(response, site_id, launch_id):
-        if {"site_id":site_id,"launch_id":launch_id} != scope:
-            raise HTTPException(409)
-        yield owner
-    install_runtime_syslog_settings_route(app, application_for=application_for,
-        binding={"model":"netconsole-v2-integer","schema_version":1, **scope})
-    with TestClient(app) as client:
-        payload = {**first.as_settings(),"expected_revision":owner.saved_revision}
-        url = "/api/v2/integer/syslog/config"
-        assert client.put(url,params=scope,json=payload).status_code == 401
-        assert client.put(url,params={**scope,"site_id":"9"},headers=headers,json=payload).status_code == 409
-        response = client.put(url,params=scope, headers=headers,json=payload)
-        assert response.status_code == 200, response.text
-        assert response.json()["saved_listener"] == {**first.as_settings(),"revision":owner.saved_revision}
-        assert client.put(url,params=scope,headers=headers,json=payload).status_code == 409
-    with pytest.raises(PermissionError):
-        owner.save_config(SyslogListenerConfig("127.0.0.1", _port()), "a"*64)
+    url = "/api/v2/integer/syslog"
     run_ids = []
-    try:
+    with catalog.open_v2_persistent_catalog(owned.enrollment, session_token=token, launch_id=owned.launch_id,
+            runtime_admission=owned, live_static_enrollment=owned.live_static_enrollment) as app, TestClient(app) as client:
+        assert client.get(url+"/status",params=scope).status_code == 401
+        initial = client.get(url+"/status",params=scope,headers=headers).json()
+        assert initial["runtime_owner"] and not initial["runtime_admission"] and initial["state"]=="READY"
+        assert not list(control.glob("syslog-runtime*"))
+        assert client.post("/api/v2/integer/runtime/local-source", params=scope,headers=headers,
+                           json={"device_id":"11","address_id":"22"}).status_code == 200
+        assert client.get(url+"/status",params=scope,headers=headers).json()["runtime_admission"] is True
+        original = client.get(url+"/config",params=scope,headers=headers).json()["saved_listener"]
+        payload = {**first.as_settings(),"expected_revision":original["revision"]}
+        assert client.put(url+"/config",params=scope,json=payload).status_code == 401
+        assert client.put(url+"/config",params={**scope,"site_id":"9"},headers=headers,json=payload).status_code == 409
+        saved = client.put(url+"/config",params=scope,headers=headers,json=payload)
+        assert saved.status_code==200, saved.text
+        assert saved.json()["saved_listener"]["port"]==first.port
+        assert client.put(url+"/config",params=scope,headers=headers,json=payload).status_code==409
         for idx in range(2):
             config = SyslogListenerConfig("127.0.0.1", _port(), True, True)
-            owner.save_config(config, owner.saved_revision)
-            address = owner.reopen()
-            run_ids.append(owner.current_scope.run_id)
-            assert owner.tcp_address == owner.udp_address == address == ("127.0.0.1",config.port)
-            with pytest.raises(RuntimeError):
-                owner.save_config(first, owner.saved_revision)
-            with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as udp:
-                udp.sendto(f"<34>Dec 22 12:00:00 host UDP-{idx}".encode(), address)
-            with socket.create_connection(address, timeout=2) as tcp:
-                payload = f"<34>Dec 22 12:00:00 host TCP-{idx}".encode()
-                tcp.sendall(str(len(payload)).encode()+b" "+payload)
-            _wait(lambda: len(owner.collection_tasks()) == 2)
-            assert owner.stop() and owner.shutdown_resources_released
-            rows = owner.readback()
-            assert {row["transport"] for row in rows} == {"UDP", "TCP"}
-            assert all(row["device_id"] == 11 for row in rows)
-        assert run_ids[1] > run_ids[0]
-    finally:
-        owner.stop()
+            status=client.get(url+"/status",params=scope,headers=headers).json()
+            payload={**config.as_settings(),"expected_revision":status["saved_listener"]["revision"]}
+            saved=client.put(url+"/config",params=scope,headers=headers,json=payload)
+            assert saved.status_code==200,saved.text
+            started=client.post(url+"/reopen",params=scope,headers=headers)
+            assert started.status_code==200,started.text
+            state=started.json()
+            address=("127.0.0.1",config.port)
+            assert state["tcp_address"]==state["udp_address"]=={"host":"127.0.0.1","port":config.port}
+            assert not state["runtime_admission"]
+            assert client.put(url+"/config",params=scope,headers=headers,json={**payload,"expected_revision":saved.json()["saved_listener"]["revision"]}).status_code==409
+            with socket.socket(socket.AF_INET,socket.SOCK_DGRAM) as udp:
+                udp.sendto(f"<34>Dec 22 12:00:00 host UDP-{idx}".encode(),address)
+            with socket.create_connection(address,timeout=2) as tcp:
+                data=f"<34>Dec 22 12:00:00 host TCP-{idx}".encode()
+                tcp.sendall(str(len(data)).encode()+b" "+data)
+            def task_run():
+                rows=client.get("/api/v2/integer/unattended/tasks",params=scope,headers=headers).json()["other_runs"]
+                return next(row for row in rows if row["owner"]=="syslog")
+            _wait(lambda: len(task_run()["tasks"])==2)
+            stopped=client.post(url+"/stop",params=scope,headers=headers)
+            assert stopped.status_code==200,stopped.text
+            assert stopped.json()["runtime_admission"] and stopped.json()["state"]=="STOPPED"
+            rows=client.get(url+"/readback",params=scope,headers=headers).json()["readback"]
+            assert {row["transport"] for row in rows}=={"UDP","TCP"}
+            assert all(row["device_id"]==11 for row in rows)
+            current=task_run()
+            run_ids.append(current["run_id"])
+            assert current["tasks_binding"]=="READ"
+            assert all(task["outcome"]=="OBSERVED" and task["fact_count"]==1 for task in current["tasks"])
+        assert run_ids[1]>run_ids[0]
+        assert client.post("/api/v2/integer/unattended/stop",params=scope,headers=headers).status_code==200
     with sqlite3.connect(leaf/"history.sqlite3") as db:
         assert db.execute("SELECT count(*) FROM syslog_facts").fetchone() == (4,)
         assert db.execute("SELECT count(*) FROM collection_history_index WHERE operation='SYSLOG' AND outcome='OBSERVED'").fetchone() == (4,)
