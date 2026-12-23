@@ -1419,8 +1419,8 @@ def test_bounded_stop_preserves_all_buffered_raw_without_claiming_completion(bou
     assert owner.release_after_confirmed_exit()
 
 
-@pytest.mark.parametrize("peer_only", [False, True])
-def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_run(enrolled, monkeypatch, peer_only, tmp_path):
+@pytest.mark.parametrize("mode", ["fresh", "peer", "interrupted"])
+def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_run(enrolled, monkeypatch, mode, tmp_path):
     """Real selected-product HTTP, native pin/child boundaries emulated on Linux."""
     from threading import Event
     from fastapi.testclient import TestClient
@@ -1453,7 +1453,7 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
             INSERT INTO management_addresses VALUES (21,11,'PRIMARY','192.0.2.1'),
                 (22,11,'BACKUP','127.0.0.1'),(23,33,'PRIMARY','192.0.2.3');
         """)
-        if peer_only:
+        if mode == "peer":
             db.executescript("""
                 INSERT INTO sources VALUES (7,'imported peer');
                 INSERT INTO source_generations VALUES (7,1);
@@ -1568,32 +1568,43 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
     ) as app, TestClient(app) as client:
         ready = client.get("/api/v2/integer/ready", headers=headers).json()
         assert ready["quick_ping_runtime_admission"] is False
-        assert ready["quick_ping_local_source_setup"] is not peer_only
+        assert ready["quick_ping_local_source_setup"] is True
         chosen = {"device_id": "11", "address_id": "22"}
         setup = "/api/v2/integer/runtime/local-source"
         assert client.post(setup, params=params, json=chosen).status_code == 401
-        if peer_only:
+        assert client.post(base + "/start", params=params, headers=headers, json=chosen).status_code == 403
+        assert not spawned
+        assert not (control / source_profile.profile_filename(enrollment.site_id)).exists()
+        if mode == "interrupted":
+            actual_finish = runtime.finish_profile
+
+            def fail_finish(*_args):
+                raise OSError("simulated interruption after SQLite commit")
+
+            monkeypatch.setattr(runtime, "finish_profile", fail_finish)
             assert client.post(setup, params=params, headers=headers, json=chosen).status_code == 409
             assert client.post(base + "/start", params=params, headers=headers, json=chosen).status_code == 403
-            assert not spawned
-            assert not (control / source_profile._FILENAME).exists()
-            return
+            monkeypatch.setattr(runtime, "finish_profile", actual_finish)
         response = client.post(setup, params=params, headers=headers, json=chosen)
         assert response.status_code == 200, response.text
         assert client.get("/api/v2/integer/ready", headers=headers).json()["quick_ping_runtime_admission"] is True
         assert client.post(setup, params=params, headers=headers, json=chosen).status_code == 409
         # Another machine's matching peer binding cannot override local provenance.
+        local_source = 8 if mode == "peer" else 1
         with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
-            db.executescript("""
-                INSERT INTO sources VALUES (7,'imported peer');
-                INSERT INTO source_generations VALUES (7,1);
-                INSERT INTO source_device_bindings VALUES (7,1,8,11),(7,1,9,33);
-            """)
+            if mode != "peer":
+                db.executescript("""
+                    INSERT INTO sources VALUES (7,'imported peer');
+                    INSERT INTO source_generations VALUES (7,1);
+                    INSERT INTO source_device_bindings VALUES (7,1,8,11),(7,1,9,33);
+                """)
+            else:
+                db.execute("INSERT INTO source_device_bindings VALUES (7,1,9,33)")
         db.close()
         assert client.post(base + "/start", params=params, json=chosen).status_code == 401
         assert client.post(base + "/start", params=params, headers=headers, json={"device_id": "11", "address_id": "23"}).status_code == 403
         allocated = owned.allocate_target(33, 23)
-        assert (allocated.source_id, allocated.local_device_id) == (1, 2)
+        assert (allocated.source_id, allocated.local_device_id) == (local_source, 2)
         preview = client.get(base + "/target", params={**params, **chosen}, headers=headers)
         assert preview.json()["role"] == "BACKUP" and preview.json()["address"] == "127.0.0.1"
         assert not spawned
@@ -1618,13 +1629,13 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
         identities[tasks] = task_file_id
     with sqlite3.connect(tasks) as db:
         assert db.execute("SELECT state FROM tasks ORDER BY task_id").fetchall() == [("COMPLETED",), ("COMPLETED",)]
-        assert db.execute("SELECT source_id,generation_id FROM sessions ORDER BY session_id").fetchall() == [(1,1),(1,1)]
+        assert db.execute("SELECT source_id,generation_id FROM sessions ORDER BY session_id").fetchall() == [(local_source,1),(local_source,1)]
     assert not exclusive
     reopened = runtime.ProductRuntimeAdmission(selection, receipt, "b"*32)
     assert reopened.local_source_state() == "READY"
-    assert reopened.resolve_target(33,23).source_id == 1
+    assert reopened.resolve_target(33,23).source_id == local_source
     with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
-        db.execute("INSERT INTO source_generations VALUES (1,2)")
+        db.execute("INSERT INTO source_generations VALUES (?,2)", (local_source,))
     db.close()
     assert reopened.local_source_state() == "BLOCKED"
     with pytest.raises(PermissionError):

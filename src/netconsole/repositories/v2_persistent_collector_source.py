@@ -299,7 +299,7 @@ def require_fresh_local_source_site(site) -> None:
             raise PermissionError("local source initialization requires unused data layers")
 
 
-def write_local_source_binding(site, *, source, device_id, address_id, source_name=None):
+def write_local_source_binding(site, *, source, device_id, address_id, source_name=None, before_commit=None):
     """Atomic source mapping mutation under caller-held native guard/index pin.
 
     The mapping tables are local provenance, deliberately excluded from the
@@ -315,9 +315,18 @@ def write_local_source_binding(site, *, source, device_id, address_id, source_na
         try:
             _validate(db, site.site_id, "static")
             if source is None:
-                result = initialize_local_collector_binding(
-                    db, site.site_id, trusted_source_name=source_name, device_id=device_id, address_id=address_id,
+                # Explicit protected local setup always allocates a new source,
+                # never adopts a peer. Preserve prior rows and histories.
+                if not isinstance(source_name, str) or not source_name.startswith("local-collector:") or len(source_name)>255:
+                    raise ValueError("invalid trusted local source name")
+                if before_commit is None:
+                    raise ValueError("new local source requires durable protected intent before commit")
+                new_source = require_id(db.execute("INSERT INTO sources(name) VALUES (?)", (source_name,)).lastrowid)
+                db.execute("INSERT INTO source_generations VALUES (?,1)", (new_source,))
+                result = ensure_local_collector_binding(
+                    db, site.site_id, source_id=new_source, generation_id=1, device_id=device_id, address_id=address_id,
                 )
+                before_commit(result)
             else:
                 result = ensure_local_collector_binding(
                     db, site.site_id, source_id=source[0], generation_id=source[1], device_id=device_id, address_id=address_id,

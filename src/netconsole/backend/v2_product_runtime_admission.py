@@ -21,7 +21,7 @@ from netconsole.application.rail_transit.v2_persistent_quick_ping_raw_provision 
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingDesktopApplication
 from netconsole.backend.v2_product_local_source import (
-    LocalSourceIdentity, hold_profile, local_source_name, publish_first_profile,
+    LocalSourceIdentity, hold_profile, local_source_name, begin_profile, finish_profile,
 )
 from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
 from netconsole.repositories.v2_persistent_catalog import (
@@ -29,7 +29,7 @@ from netconsole.repositories.v2_persistent_catalog import (
 )
 from netconsole.repositories.v2_product_runtime_targets import (admit_runtime_quick_ping, resolve_runtime_target, preview_runtime_target)
 from netconsole.repositories.v2_persistent_collector_source import (
-    read_local_source_identity, require_fresh_local_source_site, write_local_source_binding,
+    read_local_source_identity, write_local_source_binding,
 )
 from netconsole.storage.v2_catalog_operator_receipt import (
     ApprovedCatalogReceipt, ApprovedCatalogSelection, _hex, read_approved_catalog_receipt,
@@ -132,7 +132,7 @@ class ProductRuntimeAdmission:
     @contextmanager
     def hold_local_source(self, site):
         with hold_profile(self) as (_, __, identity, file_id):
-            if (identity is None or file_id != self._local_profile_id
+            if (identity is None or identity.state != "COMMITTED" or file_id != self._local_profile_id
                     or not read_local_source_identity(site, identity.source_id, identity.generation_id, identity.name)):
                 raise PermissionError("current machine-local source provenance unavailable")
             yield identity
@@ -144,29 +144,56 @@ class ProductRuntimeAdmission:
                 if identity is None:
                     if self._local_profile_id is not None:
                         return "BLOCKED"
-                    require_fresh_local_source_site(site)
                     return "SETUP_REQUIRED"
                 if file_id == self._local_profile_id and read_local_source_identity(
                     site, identity.source_id, identity.generation_id, identity.name,
                 ):
-                    return "READY"
+                    if identity.state == "COMMITTED":
+                        return "READY"
+                    if self._pending_source_matches(site, identity):
+                        return "SETUP_REQUIRED"
         except (OSError, ValueError, RuntimeError, TypeError, DatabaseError):
             pass
         return "BLOCKED"
 
+    @staticmethod
+    def _pending_source_matches(site, identity):
+        try:
+            target = resolve_runtime_target(site, identity.device_id, identity.address_id,
+                                            source_id=identity.source_id, generation_id=identity.generation_id)
+            return target.local_device_id == identity.local_device_id and read_local_source_identity(
+                site, identity.source_id, identity.generation_id, identity.name,
+            )
+        except (OSError, ValueError, RuntimeError):
+            return False
+
     def register_local_source(self, device_id, address_id):
-        """Explicit one-time selected-site setup, never invoked by task start."""
+        """Explicit distinct machine-local source registration; no peer adoption."""
         with self.hold_site(static_write=True) as (site, _, __), hold_profile(self) as (control, path, existing, file_id):
-            if existing is not None or self._local_profile_id is not None:
-                raise PermissionError("local source already registered; cannot overwrite")
-            require_fresh_local_source_site(site)
+            if existing is not None:
+                if (existing.state != "PENDING" or file_id != self._local_profile_id
+                        or (device_id, address_id) != (existing.device_id, existing.address_id)
+                        or not self._pending_source_matches(site, existing)):
+                    raise PermissionError("local source exists or pending commit unconfirmed")
+                finish_profile(self, control, path, existing, file_id)
+                return
+            if self._local_profile_id is not None:
+                raise PermissionError("local source provenance removed; cannot recreate")
             preview_runtime_target(site, device_id, address_id)
             name = local_source_name()
-            binding = write_local_source_binding(site, source=None, source_name=name, device_id=device_id, address_id=address_id)
-            identity = LocalSourceIdentity(binding.source_id, binding.generation_id, name)
-            if not read_local_source_identity(site, identity.source_id, identity.generation_id, identity.name):
+            pending = None
+
+            def before_commit(binding):
+                nonlocal pending
+                pending = LocalSourceIdentity(binding.source_id, binding.generation_id, name,
+                                              binding.device_id, binding.address_id, binding.local_device_id, "PENDING")
+                self._local_profile_id = begin_profile(self, control, path, pending)
+
+            write_local_source_binding(site, source=None, source_name=name, device_id=device_id,
+                                       address_id=address_id, before_commit=before_commit)
+            if pending is None or not self._pending_source_matches(site, pending):
                 raise PermissionError("local source database identity not committed")
-            self._local_profile_id = publish_first_profile(self, control, path, identity)
+            finish_profile(self, control, path, pending, self._local_profile_id)
 
     def preview_target(self, device_id, address_id):
         with self.hold_site() as (site, _, __):
