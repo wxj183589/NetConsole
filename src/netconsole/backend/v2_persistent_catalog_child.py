@@ -761,6 +761,7 @@ def _machine_import_command(
         ):
             raise ValueError("machine transfer import owner scope declined")
         path = destination.canonical_root / filename
+        expected_package_id, *_ = _read_package(path)
         with ExitStack() as held:
             operations = frozenset({"AC_FIT_AP_RESOURCES", "SWITCH_PORT_INVENTORY"})
             if callable(hold_return):
@@ -784,6 +785,7 @@ def _machine_import_command(
             with write_owner.open() as session:
                 session.mutate(lambda site: import_machine_return(
                     site, path, source_id=source_id, generation_id=generation_id, allowed_operations=operations,
+                    expected_package_id=expected_package_id,
                 ))
         result = "imported"
     except MachineMetadataUpgradeRequired:

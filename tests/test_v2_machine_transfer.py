@@ -2174,6 +2174,121 @@ def test_ac_mesh_return_verifies_original_command_and_host_positive_observations
         assert result.content==payload and result.headers["x-netconsole-raw-payload-sha256"]==sha256(payload).hexdigest()
 
 
+@pytest.mark.parametrize(
+    "fixture_name,operation,flag,marker_schema",
+    [("native_mr", "MR_MESH_LINK", "include_mr_mesh_results", 8),
+     ("native_ac", "AC_MESH_LINK", "include_ac_mesh_results", 9)],
+)
+def test_catalog_child_mesh_machine_return_schema_roundtrip(request,tmp_path,monkeypatch,fixture_name,operation,flag,marker_schema):
+    from contextlib import ExitStack,contextmanager
+    from io import StringIO
+    from threading import Event
+    from types import SimpleNamespace
+    from netconsole.backend import v2_persistent_catalog_child as child
+    from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+    from netconsole.repositories.v2_persistent_catalog import _ReadOnlySite
+    from netconsole.repositories.v2_persistent_collection_tasks import (
+        bind_existing_collection_task,read_collection_raw_evidence,read_collection_task,transition_collection_task,
+    )
+    from netconsole.application.rail_transit import v2_machine_transfer as transfer
+
+    fixture=request.getfixturevalue(fixture_name)
+    if operation=="MR_MESH_LINK":
+        sender,slot,raw,receipt,_events,confirmed=fixture
+        from netconsole.application.rail_transit import v2_persistent_mr_mesh_link as mesh
+        assert mesh.project_mr_mesh(confirmed())==2
+    else:
+        sender,slot,raw,receipt,_events,host_session=fixture
+        from netconsole.application.rail_transit import v2_persistent_ac_mesh_link as mesh
+        assert mesh.publish_ac_mesh(_capture(slot,host_session),stop=Event())==1
+    source=slot.target.source.source_id
+    generation=slot.target.source.generation_id
+    remote_device=slot.target.device_id if operation=="MR_MESH_LINK" else slot.target.ac_id
+    sender_view=_ReadOnlySite(sender.directory,sender.site_id,Event())
+    admission=bind_existing_collection_task(
+        sender_view,task_id=slot.task_id,session_id=slot.session_id,operation=operation,
+        source_id=source,generation_id=generation,device_id=remote_device,
+        address_id=slot.target.address_id,role=slot.target.role,
+    )
+    transition_collection_task(sender_view,admission,expected="DISPATCH_CLAIMED",state="COMPLETED")
+    with mesh.pin_persistent_windows_root(slot.reservation.enrollment.root) as root:
+        def native_read(item):
+            with ExitStack() as held:
+                data,data_id=_pin_raw_object(root,raw,held)
+                index,index_id=_pin_raw_object(root,receipt,held)
+                assert (data_id,index_id)==(item.raw_file_id,item.receipt_file_id)
+                return (
+                    root.api.read_snapshot(data,root.api.snapshot_length(data,transfer.MAX_RAW_BYTES)),
+                    root.api.read_snapshot(index,root.api.snapshot_length(index,4096)),
+                )
+        facts,raw_payloads,selected=transfer.capture_machine_return_facts(
+            sender_view,source_id=source,generation_id=generation,exported_task_ids=[],
+            read_raw_pair=native_read,operations=frozenset({operation}),
+        )
+    assert len(facts)==1 and selected=={slot.task_id}
+    exchange=tmp_path/"catalog-child-mesh-exchange";exchange.mkdir()
+    destination=SimpleNamespace(canonical_root=exchange)
+    @contextmanager
+    def captured(_previous):
+        yield facts,raw_payloads,selected
+    @contextmanager
+    def approved():
+        yield
+    marker={}
+    original_write=child._write_machine_export_state
+    def observe_marker(*args,**kwargs):
+        marker.update(json.loads((exchange/"machine-transfer-export-pending.json").read_bytes()))
+        return original_write(*args,**kwargs)
+    monkeypatch.setattr(child,"_write_machine_export_state",observe_marker)
+    output=StringIO()
+    command={"command":"export-machine-transfer","request_id":"1"*32,"site_id":sender.site_id,
+             "launch_id":"a"*32,"filename":f"{operation.lower()}.zip",flag:True}
+    capture_name="capture_mr_mesh_return" if operation=="MR_MESH_LINK" else "capture_ac_mesh_return"
+    hold_name="hold_mr_mesh_return" if operation=="MR_MESH_LINK" else "hold_ac_mesh_return"
+    assert child._machine_export_command(
+        command,destination=destination,site=sender,site_id=sender.site_id,launch_id="a"*32,
+        source_id=source,generation_id=generation,output=output,**{capture_name:captured,hold_name:approved},
+    )
+    assert json.loads(output.getvalue())["status"]=="saved"
+    marker_key="mr_mesh_results" if operation=="MR_MESH_LINK" else "ac_mesh_results"
+    assert marker["schema"]==marker_schema and marker[marker_key] is True
+    package=exchange/command["filename"]
+    package_id,manifest,resources,returned_facts,returned_raw=transfer._read_package(package)
+    assert manifest["site_id"]==sender.site_id and manifest["fact_count"]==1
+    resource=next(item for item in resources if item["local_id"]==remote_device)
+    with closing(sender._open("static")) as db:
+        expected_addresses=dict(db.execute(
+            "SELECT role,address FROM management_addresses WHERE device_id=?",(remote_device,),
+        ).fetchall())
+    assert resource["primary_address"]==expected_addresses.get("PRIMARY")
+    assert resource["backup_address"]==expected_addresses.get("BACKUP")
+    assert len(resources)>=1 and returned_facts[0]["operation"]==operation
+    assert returned_raw[returned_facts[0]["raw_member"]]==raw_payloads[returned_facts[0]["raw_member"]]
+
+    host_root=tmp_path/"catalog-child-mesh-host";host_root.mkdir()
+    host=foundation.PersistentIntegerSite(host_root,sender.site_id);host.directory.mkdir()
+    foundation._build_integer_site(host.directory,host.site_id,include_formal_mr_mesh=operation=="MR_MESH_LINK",include_formal_ac_mesh=operation=="AC_MESH_LINK")
+    assert host.register_source("sender")==source and host.enroll_source_generation(source)==generation
+    host.save_device("unrelated host device",kind="switch")
+    imported=transfer.import_machine_return(host,package,source_id=source,generation_id=generation,allowed_operations=frozenset({operation}))
+    mapped=dict(imported.device_bindings)[remote_device]
+    assert imported.imported and mapped not in {None,remote_device}
+    with closing(host._open("static")) as db:
+        assert dict(db.execute(
+            "SELECT role,address FROM management_addresses WHERE device_id=?",(mapped,),
+        ).fetchall())==expected_addresses
+    for role,address in expected_addresses.items():
+        assert transfer._address_id(host,mapped,role,address)>0
+    view=_ReadOnlySite(host.directory,host.site_id,Event())
+    bound,payload,wrapper=read_collection_raw_evidence(view,dict(imported.task_bindings)[facts[0]["remote_task_id"]])
+    assert payload==raw_payloads[facts[0]["raw_member"]] and read_collection_task(view,bound.task_id).state=="COMPLETED"
+    with closing(host._open("history")) as db:
+        table="mr_mesh_link_observations" if operation=="MR_MESH_LINK" else "ac_mesh_link_observations"
+        assert db.execute(f"SELECT COUNT(*) FROM {table} WHERE session_id=?",(bound.session_id,)).fetchone()[0]==facts[0]["items"].__len__()
+    duplicate=transfer.import_machine_return(host,package,source_id=source,generation_id=generation,allowed_operations=frozenset({operation}))
+    assert not duplicate.imported and duplicate.task_bindings==imported.task_bindings
+
+
 @pytest.mark.parametrize("stage",["normal","before_raw","after_facts"])
 def test_private_runtime_lldp_return_reopens_peer_current(monkeypatch,tmp_path,enrolled,stage):
     from io import StringIO
