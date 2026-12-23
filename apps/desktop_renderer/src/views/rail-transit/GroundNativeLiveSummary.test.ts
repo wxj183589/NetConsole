@@ -1,0 +1,128 @@
+// @vitest-environment happy-dom
+import { enableAutoUnmount, flushPromises, mount } from '@vue/test-utils'
+import { afterEach, beforeEach, expect, it, vi } from 'vitest'
+import type { IntegerUnattendedLiveTarget } from '../../api/v2IntegerUnattended'
+import GroundNativeLiveSummary from './GroundNativeLiveSummary.vue'
+
+const { request } = vi.hoisted(() => ({ request: vi.fn() }))
+vi.mock('../../api/client', async (original) => ({
+  ...await original<typeof import('../../api/client')>(), apiRequest: request,
+}))
+
+const scope = { siteId: '9', launchId: 'a'.repeat(32) }
+const targets: IntegerUnattendedLiveTarget[] = Array.from({ length: 5 }, (_, index) => ({
+  device_id: index + 1, address_id: index + 10, address: `192.0.2.${index + 10}`,
+  role: index === 1 ? 'BACKUP' : 'PRIMARY', kind: index === 1 ? 'HEARTBEAT' : 'QUICK_PING',
+}))
+const end = 1_800_000_000_000
+const query = (url: string) => new URL(url, 'http://localhost').searchParams
+const calls = (operation: string) => request.mock.calls.filter(([url]) => url.includes(`/${operation}?`))
+
+function reply(url: string) {
+  const params = query(url)
+  const windowEnd = Number(params.get('anchor_end_ms') ?? end)
+  const start = windowEnd - 1000 * Number(params.get('window_seconds'))
+  const base = {
+    model: 'netconsole-v2-integer', schema_version: 1, site_id: Number(params.get('site_id')),
+    launch_id: params.get('launch_id'), coverage: 'COMMITTED_LOCAL_SOURCE_FACTS_ONLY', start_ms: start, end_ms: windowEnd,
+  }
+  if (params.has('group_page')) {
+    const page = Number(params.get('group_page'))
+    return { ...base, group_page: page, group_total: targets.length, more_groups: page === 1,
+      groups: targets.slice((page - 1) * 4, page * 4).map((target) => ({ ...target,
+        sources: [{ kind: target.kind, status: 'READY', observed: 0, lost: 0, event_total: 0, events: [] }],
+      })),
+    }
+  }
+  const target = targets.find((item) => String(item.address_id) === params.get('address_id'))!
+  const page = Number(params.get('event_page'))
+  return { ...base, ...target, bucket_ms: 5000,
+    buckets: Array.from({ length: (windowEnd - start) / 5000 }, (_, index) => ({
+      start_ms: start + index * 5000, observed: index === 0 ? 65 : 0, lost: index === 0 ? 65 : 0,
+      mean_rtt_ms: null, loss_percent: index === 0 ? 100 : null,
+    })),
+    observed: 65, lost: 65, event_total: 65, event_page: page, more_events: page === 1,
+    events: Array.from({ length: page === 1 ? 64 : 1 }, (_, index) => ({
+      first_ms: start + index, last_loss_ms: start + index, recovered_ms: null, lost: 1,
+    })),
+  }
+}
+
+const open = () => mount(GroundNativeLiveSummary, {
+  props: { scope, targets, active: true },
+  global: { stubs: { ElSelect: true, ElOption: true, GroundPingChart: true,
+    ElButton: { props: ['disabled'], template: '<button :disabled="disabled"><slot /></button>' },
+  } },
+})
+const button = (view: ReturnType<typeof open>, text: string) => view.findAll('button').find((item) => item.text() === text)!
+
+enableAutoUnmount(afterEach)
+beforeEach(() => request.mockReset().mockImplementation(async (url: string) => reply(url)))
+afterEach(() => vi.useRealTimers())
+
+it('下钻到另一个地址和业务时只发送同窗请求，明确返回实时后才解锁', async () => {
+  vi.useFakeTimers({ toFake: ['setInterval', 'clearInterval'] })
+  const view = open()
+  await flushPromises()
+  request.mockClear()
+  await view.findAll('[data-testid="ground-live-address-group"]')[1]!.get('button').trigger('click')
+  await flushPromises()
+
+  const drilldown = calls('live-summary')
+  expect(drilldown).toHaveLength(1)
+  expect(Object.fromEntries(query(drilldown[0]![0]))).toMatchObject({
+    site_id: scope.siteId, launch_id: scope.launchId, kind: 'HEARTBEAT', address_id: '11',
+    window_seconds: '300', event_page: '1', anchor_end_ms: String(end),
+  })
+  expect(view.get('[data-testid="ground-live-pinned"]').text()).toContain('第 1 页')
+  await vi.advanceTimersByTimeAsync(5000)
+  expect(calls('live-summary')).toHaveLength(1)
+  expect(calls('live-loss-groups')).toHaveLength(1)
+
+  await button(view, '返回实时 / 刷新').trigger('click')
+  await flushPromises()
+  expect(calls('live-summary')).toHaveLength(2)
+  expect(query(calls('live-summary')[1]![0]).has('anchor_end_ms')).toBe(false)
+  expect(view.find('[data-testid="ground-live-pinned"]').exists()).toBe(false)
+})
+
+it('趋势和分组第二页失败时不显示空数据，并能原样重试查询', async () => {
+  const view = open()
+  await flushPromises()
+  for (const [label, operation, retry] of [
+    ['下一页', 'live-summary', 'ground-live-retry'],
+    ['下一批IP', 'live-loss-groups', 'ground-live-group-retry'],
+  ]) {
+    request.mockRejectedValueOnce(new Error('temporarily unavailable'))
+    await button(view, label!).trigger('click')
+    await flushPromises()
+    const failed = calls(operation!).at(-1)!
+    expect(query(failed[0]).get('anchor_end_ms')).toBe(String(end))
+    expect(query(failed[0]).get(operation === 'live-summary' ? 'event_page' : 'group_page')).toBe('2')
+    expect(view.get('[role="alert"]').text()).toContain('丢包')
+    expect(view.find(operation === 'live-summary' ? '[data-testid="ground-live-count"]' : '[data-testid="ground-live-address-group"]').exists()).toBe(false)
+
+    await view.get(`[data-testid="${retry}"]`).trigger('click')
+    await flushPromises()
+    expect(calls(operation!).at(-1)![0]).toBe(failed[0])
+    expect(view.find('[role="alert"]').exists()).toBe(false)
+  }
+})
+
+it('切离时取消固定窗口请求，重新激活时恢复同一窗口并忽略旧结果', async () => {
+  const view = open()
+  await flushPromises()
+  let finish!: (value: ReturnType<typeof reply>) => void
+  request.mockImplementationOnce(() => new Promise((resolve) => { finish = resolve }))
+  await view.findAll('[data-testid="ground-live-address-group"]')[1]!.get('button').trigger('click')
+  const [url, options] = calls('live-summary').at(-1)!
+  await view.setProps({ active: false })
+  expect(options.signal.aborted).toBe(true)
+  await view.setProps({ active: true })
+  await flushPromises()
+  expect(calls('live-summary').at(-1)![0]).toBe(url)
+  finish({ ...reply(url), events: [] })
+  await flushPromises()
+  expect(view.find('[role="alert"]').exists()).toBe(false)
+  expect(view.get('[data-testid="ground-live-count"]').text()).toContain('已观测 65 条')
+})
