@@ -897,6 +897,7 @@ def open_v2_persistent_catalog(
                 "write_enabled": write_enabled,
                 "metadata_edit_enabled": write_enabled or ordinary_static_write,
                 "device_archive_metadata_edit_enabled": ordinary_static_write,
+                "rail_placement_edit_enabled": ordinary_static_write,
                 "device_create_enabled": ordinary_static_write,
                 "device_retire_enabled": ordinary_static_write,
                 "device_backup_add_enabled": ordinary_static_write,
@@ -950,6 +951,45 @@ def open_v2_persistent_catalog(
                     409, "persistent V2 Catalog write stopped; approval or generation requires recovery",
                     headers=_NO_STORE,
                 ) from exc
+
+        from netconsole.repositories.v2_persistent_rail_placement import read_rail_placements, add_rail_placement
+
+        def rail_placement_scope(request, response, site_id, requested_launch_id):
+            scope(site_id,response)
+            if requested_launch_id != launch_id or sorted(key for key,_ in request.query_params.multi_items()) != ["requested_launch_id","site_id"]:
+                raise HTTPException(409,"rail placement scope changed",headers=_NO_STORE)
+
+        @app.get("/api/v2/integer/catalog/rail-placement")
+        def get_rail_placement(request: Request,response: Response,site_id: str,requested_launch_id: str):
+            rail_placement_scope(request,response,site_id,requested_launch_id)
+            try:
+                if runtime_metadata is not None:
+                    with runtime_metadata.hold_site() as (current,_,__):
+                        data=read_rail_placements(current)
+                else:
+                    data=read_rail_placements(site)
+            except (ValueError,OSError,sqlite3.DatabaseError):
+                raise HTTPException(503,"registered rail placement unavailable",headers=_NO_STORE) from None
+            return {**binding,**data}
+
+        @app.put("/api/v2/integer/catalog/rail-placement")
+        def put_rail_placement(request: Request,response: Response,site_id: str,requested_launch_id: str,payload: object=Body(...)):
+            rail_placement_scope(request,response,site_id,requested_launch_id)
+            writer=write_scope(site_id,response,metadata=True)
+            if writer is not runtime_metadata:
+                raise HTTPException(403,"ordinary engineering writer unavailable",headers=_NO_STORE)
+            if type(payload) is not dict or set(payload)!={"device_id","segment_id"} or any(type(v) is not str for v in payload.values()):
+                raise HTTPException(422,"explicit registered AP and segment required",headers=_NO_STORE)
+            try:
+                device_id,segment_id=_optional_id(payload["device_id"]),_optional_id(payload["segment_id"])
+                created=mutate(writer,lambda current:add_rail_placement(current,device_id,segment_id))
+                with runtime_metadata.hold_site() as (current,_,__):
+                    data=read_rail_placements(current)
+                if {"device_id":encode_id(device_id),"segment_id":encode_id(segment_id)} not in data["placements"]:
+                    raise ValueError("rail placement readback mismatch")
+            except (ValueError,LookupError):
+                raise HTTPException(400,"registered active AP and station segment required",headers=_NO_STORE) from None
+            return {**binding,"created":created,**data}
 
         # Shared with the private owned Desktop save action, never bound to a
         # renderer-supplied path or separate storage scope.

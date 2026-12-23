@@ -4,7 +4,7 @@ import { getRuntimeConfig } from '../platform/runtime'
 
 // These original business routes now have concrete integer-native product branches.
 const V2_PRODUCT_ROUTES = new Set([
-  'device-management', 'device-archives', 'ac-controllers', 'rail-transit-infrastructure', 'rail-trackside-ap-business',
+  'device-management', 'device-archives', 'ac-controllers', 'rail-transit-infrastructure', 'rail-trackside-ap-business', 'rail-transit-ap-design',
   'ground-unattended-replay', 'rail-history-v2', 'site-storage', 'tasks', 'system-settings',
   'v2-product-unavailable',
 ])

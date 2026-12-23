@@ -1,5 +1,8 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, shallowRef, watch } from 'vue'
+import RailApNativePlacement from './RailApNativePlacement.vue'
+import { getRuntimeConfig } from '../../platform/runtime'
+import { siteContextMode } from '../../stores/siteContext'
 import NcFloatingWindow from '../../components/workspace/NcFloatingWindow.vue'
 import { onBeforeRouteLeave } from 'vue-router'
 import { ElMessage, ElMessageBox } from 'element-plus'
@@ -33,6 +36,7 @@ import { isFeatureEnabled, isFeatureVisible } from '../../features'
 import { useUserSelectedExport } from '../../composables/useUserSelectedExport'
 import { formatRailChainage, formatRailDesignChainage } from '../../utils/railChainage'
 
+const nativeProduct = computed(() => Boolean(getRuntimeConfig().integerPersistentReadOnly) || siteContextMode.value === 'v2-product')
 const statusNames = { draft: '草稿', published: '已发布', archived: '已归档' } as const
 const auxiliaryCategories: Record<string, string> = {
   stabling: '存车线及折返线', turnback: '存车线及折返线',
@@ -982,7 +986,7 @@ watch([address, projectionData, projectionAttempt, mode], ([target, data, attemp
 // Invalidate synchronously on transitions, including A → B → A in one tick.
 watch([siteId, () => activeSiteContext.value?.revision, workspace, () => workspace.value?.version.revision, mode],
   invalidateWorkbookPreview, { flush: 'sync' })
-watch(siteId, loadProjects, { immediate: true })
+watch(siteId, (site) => { if (!nativeProduct.value) void loadProjects(site) }, { immediate: true })
 watch(address, target => {
   planningController?.abort()
   planningSummary.value = undefined
@@ -997,6 +1001,7 @@ watch(address, target => {
   })
 })
 onMounted(() => {
+  if (nativeProduct.value) return
   if (!siteId.value) void loadSite()
   window.addEventListener(BEFORE_SITE_SWITCH_EVENT, beforeSiteSwitch)
 })
@@ -1011,7 +1016,8 @@ onBeforeRouteLeave(mayLeave)
 </script>
 
 <template>
-  <section class="rail-ap-design" data-testid="rail-ap-design-page">
+  <RailApNativePlacement v-if="nativeProduct" />
+  <section v-else class="rail-ap-design" data-testid="rail-ap-design-page">
     <header class="design-header">
       <h2>{{ label('AP 布点设计') }}</h2>
       <div v-if="siteId" class="design-projects">

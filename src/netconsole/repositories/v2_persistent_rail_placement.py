@@ -1,0 +1,57 @@
+"""Native engineering placement of registered FIT-APs on registered rail segments."""
+from contextlib import closing
+
+from netconsole.repositories.v2_integer_foundation import require_id, encode_id
+
+_MAX = 5000
+
+
+def read_rail_placements(site) -> dict:
+    if not site.active():
+        raise ValueError("rail placement scope ended")
+    with closing(site._open("static")) as db:
+        db.execute("PRAGMA query_only=ON")
+        db.execute("BEGIN")
+        stations = db.execute("SELECT org_id,name FROM organizations WHERE kind='station' ORDER BY org_id LIMIT ?", (_MAX+1,)).fetchall()
+        segments = db.execute("SELECT segment_id,from_org_id,to_org_id,direction FROM rail_segments ORDER BY segment_id LIMIT ?", (_MAX+1,)).fetchall()
+        aps = db.execute("SELECT d.device_id,d.name,o.name,ac.name FROM devices d             LEFT JOIN organizations o ON o.org_id=d.org_id             LEFT JOIN fit_ap_ac link ON link.fit_ap_id=d.device_id             LEFT JOIN devices ac ON ac.device_id=link.ac_id             WHERE d.kind='fit_ap' AND d.retired=0 ORDER BY d.device_id LIMIT ?", (_MAX+1,)).fetchall()
+        assignments = db.execute("""SELECT f.fit_ap_id,f.segment_id FROM fit_ap_segments f
+            JOIN devices d ON d.device_id=f.fit_ap_id WHERE d.kind='fit_ap' AND d.retired=0
+            ORDER BY f.fit_ap_id,f.segment_id LIMIT ?""", (_MAX*4+1,)).fetchall()
+        if max(len(stations),len(segments),len(aps))>_MAX or len(assignments)>_MAX*4:
+            raise ValueError("rail placement scope exceeds bounded engineering workspace")
+        station_ids={r[0] for r in stations}
+        segment_ids={r[0] for r in segments}
+        if any(a not in station_ids or b not in station_ids for _,a,b,_ in segments) or any(s not in segment_ids for _,s in assignments):
+            raise ValueError("rail placement contains invalid references")
+    if not site.active():
+        raise ValueError("rail placement scope ended")
+    return {"stations":[{"org_id":encode_id(i),"name":n} for i,n in stations],
+            "segments":[{"segment_id":encode_id(i),"from_org_id":encode_id(a),"to_org_id":encode_id(b),"direction":d} for i,a,b,d in segments],
+            "aps":[{"device_id":encode_id(i),"name":n,"organization":o,"controller":a} for i,n,o,a in aps],
+            "placements":[{"device_id":encode_id(i),"segment_id":encode_id(s)} for i,s in assignments]}
+
+
+def add_rail_placement(site, device_id: int, segment_id: int) -> bool:
+    """Add one explicit association; never overwrite other existing placement."""
+    device_id,segment_id=require_id(device_id),require_id(segment_id)
+    with closing(site._open("static",writable=True)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        if site._require_current_device(db,device_id)!="fit_ap":
+            raise ValueError("placement requires an active FIT-AP")
+        if db.execute("""SELECT 1 FROM rail_segments s
+            JOIN organizations a ON a.org_id=s.from_org_id AND a.kind='station'
+            JOIN organizations b ON b.org_id=s.to_org_id AND b.kind='station'
+            WHERE segment_id=?""",(segment_id,)).fetchone() is None:
+            raise ValueError("registered station segment required")
+        if any(db.execute(sql).fetchone()[0]>limit for sql,limit in (
+            ("SELECT count(*) FROM organizations WHERE kind='station'",_MAX),
+            ("SELECT count(*) FROM rail_segments",_MAX),
+            ("SELECT count(*) FROM devices WHERE kind='fit_ap' AND retired=0",_MAX),
+        )):
+            raise ValueError("rail placement workspace limit exceeded")
+        if db.execute("SELECT 1 FROM fit_ap_segments WHERE fit_ap_id=? AND segment_id=?",(device_id,segment_id)).fetchone():
+            return False
+        if db.execute("SELECT count(*) FROM fit_ap_segments f JOIN devices d ON d.device_id=f.fit_ap_id WHERE d.kind='fit_ap' AND d.retired=0").fetchone()[0]>=_MAX*4:
+            raise ValueError("rail placement workspace limit exceeded")
+        return db.execute("INSERT INTO fit_ap_segments VALUES (?,?) ON CONFLICT DO NOTHING",(device_id,segment_id)).rowcount==1

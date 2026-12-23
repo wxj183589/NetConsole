@@ -1,0 +1,98 @@
+<script setup lang="ts">
+import { computed, onMounted, onBeforeUnmount, ref, shallowRef } from 'vue'
+import { getRuntimeConfig, onPlatformRuntimeStatusChanged } from '../../platform/runtime'
+import { getIntegerRuntimeReady } from '../../api/v2IntegerCatalog'
+import { getRailPlacement, addRailPlacement, type RailPlacement, type RailPlacementScope } from '../../api/v2RailPlacement'
+import RailApDesignRecordTable from '../../components/rail-transit/RailApDesignRecordTable.vue'
+import type { DesignField } from '../../components/rail-transit/railApDesignFields'
+
+const data=shallowRef<RailPlacement>()
+const scope=shallowRef<RailPlacementScope>()
+const editable=ref(false),busy=ref(false),error=ref(''),notice=ref('')
+const station=ref(''),direction=ref(''),segment=ref(''),ap=ref('')
+let request:AbortController|undefined
+let unsubscribe:(()=>void)|undefined
+function clear() {
+  request?.abort();request=undefined;data.value=undefined;scope.value=undefined;editable.value=false;busy.value=false
+  station.value='';direction.value='';segment.value='';ap.value='';notice.value=''
+}
+function matches(current:RailPlacementScope) {
+  const active=getRuntimeConfig().integerPersistentReadOnly
+  return active?.siteId===current.siteId&&active.launchId===current.launchId
+}
+async function load() {
+  clear();error.value=''
+  const active=getRuntimeConfig().integerPersistentReadOnly
+  if(!active) {error.value='工程局点未就绪';return}
+  const current={siteId:active.siteId,launchId:active.launchId}
+  const controller=request=new AbortController()
+  try {
+    const ready=await getIntegerRuntimeReady(controller.signal)
+    if(String(ready.site_id)!==current.siteId||ready.launch_id!==current.launchId||ready.status!=='ready') throw new Error('工程局点已变化')
+    const result=await getRailPlacement(current,controller.signal)
+    if(controller.signal.aborted||!matches(current)) return
+    scope.value=current;data.value=result;editable.value=ready.rail_placement_edit_enabled===true
+  } catch(cause) {if(!controller.signal.aborted) error.value=String(cause)}
+}
+const stationNames=computed(()=>new Map(data.value?.stations.map(s=>[s.org_id,s.name])))
+function apLabel(a:RailPlacement['aps'][number]) {return [a.name,a.organization,a.controller].filter(Boolean).join(' · ')}
+const apNames=computed(()=>new Map(data.value?.aps.map(a=>[a.device_id,apLabel(a)])))
+const ambiguousAps=computed(()=>{
+  const labels=new Map<string,number>()
+  for(const a of data.value?.aps||[]) labels.set(apLabel(a),(labels.get(apLabel(a))||0)+1)
+  return new Set([...labels].filter(([,count])=>count>1).map(([label])=>label))
+})
+const segments=computed(()=>data.value?.segments.filter(s=>!station.value||s.from_org_id===station.value||s.to_org_id===station.value)||[])
+const directions=computed(()=>[...new Set(segments.value.map(s=>s.direction))])
+const filtered=computed(()=>segments.value.filter(s=>!direction.value||s.direction===direction.value))
+const segmentNames=computed(()=>new Map((data.value?.segments||[]).map(s=>[s.segment_id,`${stationNames.value.get(s.from_org_id)} → ${stationNames.value.get(s.to_org_id)} · ${s.direction}`])))
+type Row={name:string;interval:string;direction:string;key:string}
+const rows=computed<Row[]>(()=> {
+  const bySegment=new Map(filtered.value.map(s=>[s.segment_id,s]))
+  return (data.value?.placements||[]).flatMap(p=> {
+    const s=bySegment.get(p.segment_id)
+    return s?[{name:apNames.value.get(p.device_id)||'',interval:segmentNames.value.get(p.segment_id)||'',direction:s.direction,key:`${p.device_id}:${p.segment_id}`}]:[]
+  })
+})
+const fields:DesignField<Row>[]=[{key:'name',label:'AP 名称'},{key:'interval',label:'已确认区间'},{key:'direction',label:'方向'}]
+const already=computed(()=>data.value?.placements.some(p=>p.device_id===ap.value&&p.segment_id===segment.value))
+async function save() {
+  const current=scope.value
+  if(!current||!matches(current)||!editable.value||busy.value||already.value||!ap.value||ambiguousAps.value.has(apNames.value.get(ap.value)||'')||!filtered.value.some(s=>s.segment_id===segment.value)) return
+  busy.value=true;error.value='';notice.value=''
+  try {
+    const value=await addRailPlacement(current,ap.value,segment.value)
+    if(scope.value!==current||!matches(current)) return
+    data.value=value;notice.value='已保存并重新读取工程关联'
+  } catch(cause) {if(scope.value===current) error.value=String(cause)}
+  finally {if(scope.value===current)busy.value=false}
+}
+onMounted(()=>{unsubscribe=onPlatformRuntimeStatusChanged(status=>{if(status.state==='ready')void load();else clear()});void load()})
+onBeforeUnmount(()=>{unsubscribe?.();clear()})
+</script>
+<template>
+  <section class="native-rail-placement" aria-label="AP 布点设计">
+    <header class="design-header"><h2>AP 布点设计 · 区间工程关联</h2><el-button :disabled="busy" @click="load">刷新</el-button></header>
+    <p>仅使用当前局点已登记的站、区间、方向及 AP。CAD 坐标、里程、工程版本与自动布点尚未接管，不推算缺失资料。</p>
+    <el-alert v-if="error" :title="error" type="error" :closable="false"/>
+    <el-alert v-if="notice" :title="notice" type="success" :closable="false"/>
+    <template v-if="data">
+      <div class="placement-controls">
+        <label>车站 <select v-model="station" :disabled="busy" @change="direction='';segment=''"><option value="">所有车站</option><option v-for="s in data.stations" :key="s.org_id" :value="s.org_id">{{s.name}}</option></select></label>
+        <label>方向 <select v-model="direction" :disabled="busy" @change="segment=''"><option value="">所有方向</option><option v-for="d in directions" :key="d" :value="d">{{d}}</option></select></label>
+        <label>区间 <select v-model="segment" :disabled="busy"><option value="">请选择已登记区间</option><option v-for="s in filtered" :key="s.segment_id" :value="s.segment_id">{{segmentNames.get(s.segment_id)}}</option></select></label>
+        <label>AP <select v-model="ap" :disabled="busy"><option value="">请选择已登记 AP</option><option v-for="a in data.aps" :key="a.device_id" :value="a.device_id" :disabled="ambiguousAps.has(apLabel(a))">{{apLabel(a)}}{{ambiguousAps.has(apLabel(a)) ? "（身份待核对）" : ""}}</option></select></label>
+        <el-button v-if="editable" type="primary" :disabled="busy||!segment||!ap||already" @click="save">确认新增区间布点关联</el-button>
+      </div>
+      <p v-if="!editable">当前局点仅允许读取工程关联。</p>
+      <p v-if="already">所选 AP 与区间已关联。</p>
+      <RailApDesignRecordTable table-id="ap-design-native-associations" title="已保存区间布点" :rows="rows" :fields="fields" :editable="false" :row-key="(row:Row)=>row.key"/>
+    </template>
+  </section>
+</template>
+<style scoped>
+.native-rail-placement{display:flex;flex-direction:column;gap:8px;min-height:0;height:100%;overflow:auto}
+.design-header,.placement-controls{display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.placement-controls label{display:flex;gap:6px;align-items:center}
+.placement-controls select{max-width:320px;color:var(--nc-text-primary);background:var(--nc-surface)}
+</style>
