@@ -7,10 +7,10 @@ import { routerKey } from 'vue-router'
 import { ApiRequestError } from '../../api/client'
 
 const m = vi.hoisted(() => ({ list: vi.fn(), detail: vi.fn(), organizations: vi.fn(),
-  lldp: vi.fn(), lldpStatus: vi.fn(), lldpCollect: vi.fn(), optical: vi.fn(), nativeCollect: vi.fn(), configureSsh: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
+  lldp: vi.fn(), lldpStatus: vi.fn(), lldpCollect: vi.fn(), optical: vi.fn(), nativeCollect: vi.fn(), configureSsh: vi.fn(), ready: vi.fn(), create: vi.fn(), update: vi.fn(), retire: vi.fn(),moveBatch:vi.fn(),retireSelection:vi.fn(), routePush: vi.fn(), runtime: vi.fn(), confirm: vi.fn(), success: vi.fn(), warning: vi.fn() }))
 vi.mock('../../api/v2SwitchLldp', () => ({ getSwitchLldpPage: m.lldp, getSwitchLldpCollectionStatus: m.lldpStatus, collectSwitchLldp: m.lldpCollect }))
 vi.mock('../../api/v2FitApOptical', () => ({ getFitApOpticalPage: m.optical }))
-vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail }))
+vi.mock('../../api/v2DeviceInventory', () => ({ listIntegerInventory: m.list, getIntegerInventoryDetail: m.detail,moveDeviceOrganizations:m.moveBatch,retireDeviceSelection:m.retireSelection }))
 vi.mock('../../api/v2IntegerCatalog', () => ({
   listIntegerCatalogOrganizations: m.organizations, getIntegerRuntimeReady: m.ready,
   createIntegerCatalogDevice: m.create, updateIntegerCatalogDevice: m.update, retireIntegerCatalogDevice: m.retire,
@@ -671,6 +671,25 @@ describe('mature inventory write authorization', () => {
     const wrapper = open(); await flushPromises()
     await chooseBatch(wrapper)
     expect(m.retire).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
+  it('uses precise ordinary atomic batch organization and retirement UI',async()=>{
+    const second={...device,device_id:'9007199254740994',name:'Second switch'}
+    m.ready.mockResolvedValue({...ready,metadata_edit_enabled:true,device_retire_enabled:true,device_batch_retire_enabled:true,device_batch_organization_enabled:true})
+    m.list.mockResolvedValue(page([device,second],null))
+    m.moveBatch.mockReset().mockResolvedValue({site_id:8,launch_id:launch,device_ids:[highId,second.device_id],changed_ids:[highId,second.device_id],org_id:1})
+    const wrapper=open();await flushPromises()
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click');await flushPromises()
+    wrapper.findComponent('[data-testid="inventory-batch-destination"]').vm.$emit('update:modelValue','1');await flushPromises()
+    await wrapper.get('[data-testid="inventory-batch-organization"]').trigger('click');await flushPromises()
+    expect(m.moveBatch).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('已独立读回 2 台')
+    m.retireSelection.mockReset().mockResolvedValue({site_id:8,launch_id:launch,device_ids:[highId,second.device_id],retired:true})
+    await wrapper.get('[data-testid="select-current-page"]').trigger('click');await flushPromises()
+    await clickText(wrapper,'批量退役');await flushPromises()
+    expect(m.retireSelection).toHaveBeenCalledTimes(1)
+    expect(wrapper.text()).toContain('已独立读回 2 台退役')
     wrapper.unmount()
   })
 

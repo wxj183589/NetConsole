@@ -1,0 +1,42 @@
+from contextlib import closing
+from fastapi.testclient import TestClient
+from netconsole.backend import v2_persistent_catalog as catalog
+from test_v2_runtime_metadata_write import admitted  # noqa:F401
+
+def test_atomic_move_retire_preserves_resources_and_rejects_scope(admitted):
+    owner=admitted.owner
+    with owner.metadata_writer().open(runtime=owner) as session:
+        station=session.mutate(lambda s:s.register_organization("Station","station",admitted.line))
+        ac=session.mutate(lambda s:s.create_managed_device("AC",kind="ac",org_id=admitted.line,primary_address="192.0.2.10",backup_address=None))
+        ap=session.mutate(lambda s:s.save_device("AP",kind="fit_ap",org_id=admitted.line))
+        session.mutate(lambda s:s.enroll_fit_ap(ap,ac))
+        session.mutate(lambda s:s.register_port(ac,"GE1"))
+    def row(i,n,k,a):return {"device_id":str(i),"name":n,"kind":k,"org_id":str(admitted.line),"primary_address":a,"backup_address":None}
+    targets=[row(admitted.device,"before","switch","192.0.2.1"),row(ac,"AC","ac","192.0.2.10"),row(ap,"AP","fit_ap",None)]
+    dest={"org_id":str(station),"name":"Station","kind":"station","parent_org_id":str(admitted.line)}
+    headers={"x-netconsole-session":"a"*32};scope={"site_id":"8","requested_launch_id":owner.launch_id};base="/api/v2/integer/catalog/devices/"
+    with owner.hold_site() as (s,_,__):
+        with closing(s._open("static")) as db:
+            preserved={t:db.execute(f"SELECT * FROM {t}").fetchall() for t in ("management_addresses","ports","fit_ap_ac","fit_ap_segments")}
+    before={p:p.read_bytes() for p in admitted.site.directory.glob("*.sqlite3") if p.name!="static.sqlite3"}
+    with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app,TestClient(app) as c:
+        assert c.post(base+"batch-organization",params=scope,json={"targets":targets,"destination":dest}).status_code==401
+        assert c.post(base+"batch-organization",params=scope,headers=headers,json={"targets":[targets[0],targets[1]|{"name":"stale"}],"destination":dest}).status_code==409
+        assert c.post(base+"batch-retire",params=scope,headers=headers,json={"targets":targets[:2]}).status_code==409
+        with owner.hold_site() as (s,_,__):
+            with closing(s._open("static")) as db:
+                assert db.execute("SELECT org_id,retired FROM devices ORDER BY device_id").fetchall()==[(admitted.line,0)]*3
+        result=c.post(base+"batch-organization",params=scope,headers=headers,json={"targets":targets,"destination":dest})
+        assert result.status_code==200,result.text
+        assert result.json()["changed_ids"]==[admitted.device,ac,ap]
+        targets=[r|{"org_id":str(station)} for r in targets]
+        assert c.post(base+"batch-retire",params=scope|{"requested_launch_id":"b"*32},headers=headers,json={"targets":targets}).status_code==409
+        result=c.post(base+"batch-retire",params=scope,headers=headers,json={"targets":targets})
+        assert result.status_code==200,result.text
+        assert result.json()["retired"] is True
+    restarted=admitted.admission()
+    with restarted.hold_site() as (s,_,__):
+        with closing(s._open("static")) as db:
+            assert db.execute("SELECT org_id,retired FROM devices ORDER BY device_id").fetchall()==[(station,1)]*3
+            for t,rows in preserved.items():assert db.execute(f"SELECT * FROM {t}").fetchall()==rows
+    assert all(p.read_bytes()==raw for p,raw in before.items())
