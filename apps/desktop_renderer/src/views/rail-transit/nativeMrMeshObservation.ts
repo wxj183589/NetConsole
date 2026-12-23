@@ -98,6 +98,7 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
   let catalogGeneration = 0
   let request: AbortController | undefined
   let generation = 0
+  let autoRefreshTimer: ReturnType<typeof setInterval> | undefined
 
   const binding = computed(() => {
     if (!enabled()) return undefined
@@ -183,6 +184,7 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
     && scope.value.deviceId === snapshot.deviceId && scope.value.addressId === snapshot.addressId
 
   function reset() {
+    if (autoRefreshTimer !== undefined) { clearInterval(autoRefreshTimer); autoRefreshTimer = undefined }
     generation++; request?.abort(); request = undefined
     target.value = undefined; observations.value = null; error.value = ''; feedback.value = ''; busy.value = false; loading.value = false
     consumed.value = false; historyItems.value = []; historyLoading.value = false; currentTask.value = null; taskError.value = ''
@@ -206,6 +208,7 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
       target.value = { deviceId: snapshot.deviceId, addressId: snapshot.addressId, name: detail.device.name, address: item.address, role: item.role }
       await loadHistory()
       await refreshCurrentTask()
+      startAutoRefresh()
     } catch (cause) {
       if (same(snapshot, revision) && !controller.signal.aborted) error.value = String(cause)
     } finally {
@@ -335,6 +338,16 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
     }
   }
 
+  async function refreshReadback() {
+    if (!runtimeMode.value || !target.value || busy.value || loading.value || historyLoading.value || taskLoading.value) return
+    await Promise.all([loadHistory(), refreshCurrentTask()])
+  }
+
+  function startAutoRefresh() {
+    if (!runtimeMode.value || autoRefreshTimer !== undefined) return
+    autoRefreshTimer = setInterval(() => { void refreshReadback() }, 10_000)
+  }
+
   const canCollect = computed(() => !!target.value && !!scope.value && observations.value !== null && !error.value
     && !blocked() && !busy.value && !consumed.value && !recoveryAvailable.value
     && canRequestV2NativeCollection(operation, target.value.deviceId, target.value.addressId))
@@ -377,5 +390,5 @@ export function useNativeMrMeshObservation(enabled: () => boolean, blocked: () =
   onBeforeUnmount(() => { remove(); resetCatalog(); reset() })
   return { target, observations, error, feedback, busy, loading, canCollect, collect, loadHistory, refreshAfterBatch, runtimeMode, devices, addresses,
     deviceId, addressId, search, cursor, catalogLoading, catalogError, loadDevices, selectDevice, historyItems, historyLoading,
-    currentTask, taskLoading, taskError, stopCurrentTask, recoveryAvailable, recoverCurrent, rawLoading, rawError, rawEvidence, loadRaw }
+    currentTask, taskLoading, taskError, stopCurrentTask, recoveryAvailable, recoverCurrent, rawLoading, rawError, rawEvidence, loadRaw, refreshReadback }
 }
