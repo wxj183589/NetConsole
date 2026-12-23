@@ -3,7 +3,7 @@
 from collections.abc import Callable, Iterator
 from concurrent.futures import CancelledError, TimeoutError
 from contextlib import contextmanager
-from threading import Event
+from threading import Event, Lock
 from pathlib import Path
 from shutil import disk_usage
 from time import monotonic
@@ -12,6 +12,7 @@ from fastapi import HTTPException
 
 from netconsole.core.v2_collection_scheduler import CollectionScheduler, ScheduleAdmission, CollectionPrelaunchResourceBlocked
 from netconsole.core.v2_collection_resources import Pressure, ResourceAction, ResourceBudget, ResourceSample, decide_pressure
+from netconsole.services.v2_collection_resource_probe import _cpu_ticks, _cpu_percent, _rss_bytes
 
 _RAW_LIMIT = 4 * 1024 * 1024
 _RAW_BUDGET = 4 * _RAW_LIMIT
@@ -35,20 +36,46 @@ def catalog_disk_resource_status(data_root: Path) -> dict:
     }
 
 
-def _disk_pressure(data_root: Path) -> Pressure:
-    observed = catalog_disk_resource_status(data_root)
-    return Pressure(ResourceAction(observed["action"]), tuple(observed["reasons"]))
+class CatalogRuntimeResourceProbe:
+    """One selected volume; host CPU deltas and current backend RSS, no tree claims."""
+    def __init__(self, data_root: Path):
+        self.data_root = data_root
+        self._prior_cpu = None
+        self._lock = Lock()
+
+    def status(self) -> dict:
+        with self._lock:
+            observed = catalog_disk_resource_status(self.data_root)
+            ticks = _cpu_ticks()
+            cpu = _cpu_percent(ticks, self._prior_cpu)
+            self._prior_cpu = ticks
+            rss = _rss_bytes()
+            observed.update(host_cpu_percent=cpu, backend_rss_bytes=rss)
+            if observed["free_bytes"] is not None:
+                pressure = decide_pressure(ResourceSample(
+                    max(0, observed["free_bytes"] - _RAW_BUDGET), cpu_percent=cpu, rss_bytes=rss,
+                ), _DISK_BUDGET)
+                observed.update(action=pressure.action.value, reasons=list(pressure.reasons))
+            return observed
+
+    def __call__(self) -> Pressure:
+        observed = self.status()
+        return Pressure(ResourceAction(observed["action"]), tuple(observed["reasons"]))
 
 
 @contextmanager
-def open_catalog_collection_scheduler(*, runtime_shared: bool = False, data_root: Path | None = None) -> Iterator[CollectionScheduler]:
+def open_catalog_collection_scheduler(*, runtime_shared: bool = False, data_root: Path | None = None,
+                                      resource_probe: CatalogRuntimeResourceProbe | None = None) -> Iterator[CollectionScheduler]:
     # Legacy grants keep one finite worker. The enrolled parent-native
     # broker supports two device owners, independent Raw slots, and a short
     # SQLite transaction gate. Unconverted finite owners retain an exclusive
     # scheduler barrier until their full native writer path is verified.
+    if resource_probe is not None and (type(resource_probe) is not CatalogRuntimeResourceProbe or resource_probe.data_root != data_root):
+        raise ValueError("formal resource probe differs from selected native volume")
+    probe = resource_probe if resource_probe is not None else CatalogRuntimeResourceProbe(data_root) if data_root is not None else None
     scheduler = CollectionScheduler(max_active=2 if runtime_shared else 1, max_queue=4,
                                     raw_budget_bytes=_RAW_BUDGET,
-                                    resource_probe=(lambda: _disk_pressure(data_root)) if data_root is not None else None)
+                                    resource_probe=probe)
     try:
         yield scheduler
     finally:

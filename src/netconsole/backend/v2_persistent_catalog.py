@@ -25,7 +25,7 @@ from netconsole.backend.electron_integer_quick_ping import IntegerQuickPingDeskt
 from netconsole.backend.v2_product_quick_ping_batch import ProductQuickPingBatch
 from netconsole.application.rail_transit.v2_persistent_quick_ping_runner import QuickPingStopped
 from netconsole.backend.v2_persistent_collection_admission import (
-    catalog_collection_job_id, open_catalog_collection_scheduler, run_catalog_collection, catalog_disk_resource_status,
+    catalog_collection_job_id, open_catalog_collection_scheduler, run_catalog_collection, CatalogRuntimeResourceProbe,
 )
 from netconsole.backend.v2_persistent_fit_ap_optical import install_persistent_fit_ap_optical_route
 from netconsole.backend.v2_persistent_fit_ap_resources import install_persistent_fit_ap_resources_route
@@ -412,6 +412,7 @@ def open_v2_persistent_catalog(
         # independently pinned Tasks and History objects.
         lease = open_pinned_live_static_catalog_scope(live_static_enrollment, **pin_options)
     finite_owners = (fit_ap_optical_owner, switch_lldp_owner, switch_port_owner, ac_resource_owner, mr_mesh_owner, ac_mesh_owner)
+    collection_resources = CatalogRuntimeResourceProbe(runtime_admission.enrollment.root) if runtime_admission is not None else None
     with lease as site, (
         runtime_admission.hold_identity(verify_exit=False) if runtime_admission is not None else nullcontext()
     ), (
@@ -420,6 +421,7 @@ def open_v2_persistent_catalog(
         open_catalog_collection_scheduler(
             runtime_shared=runtime_admission is not None,
             data_root=runtime_admission.enrollment.root if runtime_admission is not None else None,
+            resource_probe=collection_resources,
         ) if runtime_admission is not None or any(owner is not None for owner in finite_owners) else nullcontext()
     ) as collection_scheduler:
         app = FastAPI(docs_url=None, redoc_url=None, openapi_url=None, redirect_slashes=False)
@@ -864,7 +866,7 @@ def open_v2_persistent_catalog(
                 "address_correction_enabled": write_enabled and address_correction_scope,
                 **({
                     "enrolled_history_read": True,
-                    "collection_disk_resources": catalog_disk_resource_status(runtime_admission.enrollment.root),
+                    "collection_disk_resources": collection_resources.status(),
                     "quick_ping_runtime_admission": source_state == "READY",
                     "quick_ping_batch_supported": runtime_quick_ping_batch is not None,
                     "quick_ping_batch_admission": source_state == "READY",

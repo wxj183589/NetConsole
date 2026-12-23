@@ -1893,6 +1893,11 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
                 assert parallel_entered.wait(3), active_targets
                 running_status=client.get(batch_path+"/status",params=batch_params,headers=headers).json()
                 assert [r["state"] for r in running_status["items"]]==["RUNNING","RUNNING"]
+                resource_snapshot = client.get("/api/v2/integer/ready",headers=headers).json()["collection_disk_resources"]
+                assert resource_snapshot["free_bytes"] > 0
+                assert resource_snapshot["backend_rss_bytes"] is None or resource_snapshot["backend_rss_bytes"] > 0
+                assert resource_snapshot["host_cpu_percent"] is None or 0 <= resource_snapshot["host_cpu_percent"] <= 100
+                print("synthetic two-device native product resource snapshot", resource_snapshot)
                 assert client.post(base+"/start",params=batch_params,headers=headers,json=q).status_code==409
                 assert client.post(batch_path+"/stop",params=batch_params,headers=headers).status_code==200
                 running.join(2)

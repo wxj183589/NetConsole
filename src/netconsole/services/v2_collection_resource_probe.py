@@ -43,7 +43,23 @@ class PipelineSignals:
 
 
 def _cpu_ticks() -> tuple[int, int] | None:
-    """Host-wide Linux CPU counters; guest counters are already included in user/nice."""
+    """Host CPU counters; Windows kernel time includes idle time."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+            call = kernel.GetSystemTimes
+            call.argtypes = [ctypes.POINTER(wintypes.FILETIME)] * 3
+            call.restype = wintypes.BOOL
+            idle, system, user = (wintypes.FILETIME() for _ in range(3))
+            if not call(ctypes.byref(idle), ctypes.byref(system), ctypes.byref(user)):
+                return None
+            def ticks(value):
+                return (int(value.dwHighDateTime) << 32) | int(value.dwLowDateTime)
+            return ticks(system) + ticks(user), ticks(idle)
+        except (OSError, AttributeError, ValueError):
+            return None
     if sys.platform != "linux":
         return None
     try:
@@ -60,7 +76,32 @@ def _cpu_ticks() -> tuple[int, int] | None:
 
 
 def _rss_bytes() -> int | None:
-    """Current process resident pages; never label peak RSS as current."""
+    """Current backend resident working set; never label a peak as current."""
+    if sys.platform == "win32":
+        try:
+            import ctypes
+            from ctypes import wintypes
+            class ProcessMemoryCounters(ctypes.Structure):
+                _fields_ = [
+                    ("cb", wintypes.DWORD), ("PageFaultCount", wintypes.DWORD),
+                    ("PeakWorkingSetSize", ctypes.c_size_t), ("WorkingSetSize", ctypes.c_size_t),
+                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t), ("QuotaPagedPoolUsage", ctypes.c_size_t),
+                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t), ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+                    ("PagefileUsage", ctypes.c_size_t), ("PeakPagefileUsage", ctypes.c_size_t),
+                ]
+            memory = ProcessMemoryCounters()
+            memory.cb = ctypes.sizeof(memory)
+            current = ctypes.WinDLL("kernel32", use_last_error=True).GetCurrentProcess
+            current.argtypes = []
+            current.restype = wintypes.HANDLE
+            sample = ctypes.WinDLL("psapi", use_last_error=True).GetProcessMemoryInfo
+            sample.argtypes = [wintypes.HANDLE, ctypes.POINTER(ProcessMemoryCounters), wintypes.DWORD]
+            sample.restype = wintypes.BOOL
+            if not sample(current(), ctypes.byref(memory), memory.cb):
+                return None
+            return int(memory.WorkingSetSize) or None
+        except (OSError, AttributeError, ValueError):
+            return None
     if sys.platform != "linux":
         return None
     try:

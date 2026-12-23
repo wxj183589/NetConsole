@@ -259,3 +259,37 @@ def test_formal_disk_headroom_rejects_new_or_waiting_capture_without_interruptin
             assert measured
         finally:
             release.set()
+
+
+def test_formal_resource_probe_labels_observed_cpu_rss_and_soft_pressure(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from netconsole.backend import v2_persistent_collection_admission as formal
+
+    monkeypatch.setattr(formal, "disk_usage", lambda root: SimpleNamespace(free=2 * 1024**3))
+    ticks = iter(((1000, 800), (1100, 810), None))
+    rss = iter((None, 600 * 1024**2, None))
+    monkeypatch.setattr(formal, "_cpu_ticks", lambda: next(ticks))
+    monkeypatch.setattr(formal, "_rss_bytes", lambda: next(rss))
+    probe = formal.CatalogRuntimeResourceProbe(tmp_path)
+    first, second, third = [probe.status() for _ in range(3)]
+    assert first["host_cpu_percent"] is None and first["backend_rss_bytes"] is None
+    assert second["host_cpu_percent"] == 90 and second["backend_rss_bytes"] == 600 * 1024**2
+    assert second["action"] == "DEFER_ANALYSIS" and set(second["reasons"]) == {"CPU_SOFT", "RSS_SOFT"}
+    assert third["host_cpu_percent"] is None and third["backend_rss_bytes"] is None
+
+
+def test_formal_resource_probe_reads_current_backend_resident_and_host_counter(tmp_path):
+    import sys
+    import pytest
+    from netconsole.backend import v2_persistent_collection_admission as formal
+    if sys.platform not in ("linux", "win32"):
+        pytest.skip("native current resident/CPU counters not supplied on this platform")
+    probe = formal.CatalogRuntimeResourceProbe(tmp_path)
+    first = probe.status()
+    sleep(.15)
+    second = probe.status()
+    assert first["host_cpu_percent"] is None
+    assert isinstance(second["host_cpu_percent"], (int, float)) and 0 <= second["host_cpu_percent"] <= 100
+    assert type(second["backend_rss_bytes"]) is int and second["backend_rss_bytes"] > 0
+    assert second["free_bytes"] > 0
+    assert not list(tmp_path.iterdir())
