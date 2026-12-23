@@ -170,6 +170,46 @@ it('plays the actual receive-time cursor only to the verified page frontier, wai
   }finally{wrapper.unmount();vi.useRealTimers()}
 })
 
+it('replays from the end with one click only after a successful first page',async()=>{
+  vi.useFakeTimers({toFake:['setInterval','clearInterval','performance']})
+  const start=Date.parse(binding.from)
+  const target={...targets[0]!,before:new Date(start+200).toISOString()}
+  const empty={items:[],has_more:false,next_cursor:null}
+  request.mockReset().mockResolvedValue(empty)
+  const wrapper=mount(GroundNativeMultiAddressHistory,{props:{targets:[target]},global:{stubs:{ElButton:button,ElSlider:true,ElSelect:true,ElOption:true}}})
+  try{
+    await flushPromises()
+    const click=(label:string)=>wrapper.findAll('button').find(b=>b.text()===label)!.trigger('click')
+    const clock=()=>wrapper.get('[data-testid="native-replay-clock"]').text()
+    await click('播放回放');await vi.advanceTimersByTimeAsync(200)
+    expect(clock()).toContain('到达范围终点')
+    let finish!:(value:typeof empty)=>void
+    request.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+    await click('播放回放')
+    expect(request.mock.calls[1]?.[0]).toMatchObject({from:target.from,before:target.before})
+    expect(clock()).toContain('游标等待')
+    finish(empty);await flushPromises()
+    expect(clock()).toContain('播放中')
+    await vi.advanceTimersByTimeAsync(200)
+    expect(clock()).toContain('到达范围终点')
+
+    request.mockRejectedValueOnce(new Error('archive temporarily unavailable'))
+    await click('播放回放');await flushPromises()
+    expect(wrapper.get('[role="alert"]').text()).toContain('读取失败')
+    expect(clock()).not.toContain('播放中')
+    await click('重试当前读取');await flushPromises()
+    expect(clock()).toContain('已暂停')
+    await click('播放回放');await vi.advanceTimersByTimeAsync(200)
+    request.mockImplementationOnce(()=>new Promise(resolve=>{finish=resolve}))
+    await click('播放回放')
+    const signal=request.mock.calls.at(-1)![1].signal as AbortSignal
+    await wrapper.setProps({targets:[{...target,before:new Date(start+300).toISOString()}]})
+    expect(signal.aborted).toBe(true)
+    finish(empty);await flushPromises()
+    expect(clock()).toContain('已暂停')
+  }finally{wrapper.unmount();vi.useRealTimers()}
+})
+
 it('stops a playing cursor on failed continuation and retains the previously verified page',async()=>{
   vi.useFakeTimers({toFake:['setInterval','clearInterval','performance']})
   const start=Date.parse(binding.from),when=new Date(start+100).toISOString()
