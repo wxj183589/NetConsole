@@ -61,8 +61,17 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
     if (path.startsWith('/api/v2/integer/history-index/mr-mesh?')) {
       const query = new URL(path, 'http://localhost').searchParams
       expect(query.get('role')).toBe('PRIMARY')
+      if (query.has('after_ns')) {
+        expect(query.get('after_ns')).toBe('1797897600123456789')
+        expect(query.get('after_task_id')).toBe('51')
+        return { site_id: '41', launch_id: binding.launchId, device_id: '31', address_id: '41', role: 'PRIMARY', operation: 'MR_MESH_LINK',
+          evidence: 'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED', has_more: false, next_cursor: null,
+          items: [{ task_id: '52', session_id: '53', received_ns: '1797897601123456789', observations: [{ peer_name: 'AP-2',
+            peer_mac: '00:11:22:33:44:66', bssid: '66:77:88:99:aa:bc', interface: 'WLAN1', reported_link_state: 'UP', rssi: -54,
+            radio_mode: '11ac', reported_online_time: '2d' }] }] }
+      }
       return { site_id: '41', launch_id: binding.launchId, device_id: '31', address_id: '41', role: 'PRIMARY', operation: 'MR_MESH_LINK',
-        evidence: 'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED', has_more: false,
+        evidence: 'NATIVE_LOCAL_SOURCE_TASKS_RAW_FACTS_RECONCILED', has_more: true, next_cursor: { received_ns: '1797897600123456789', task_id: '51' },
         items: [{ task_id: '51', session_id: '52', received_ns: '1797897600123456789', observations: [{ peer_name: 'AP-1',
           peer_mac: '00:11:22:33:44:55', bssid: '66:77:88:99:aa:bb', interface: 'WLAN0', reported_link_state: 'UP', rssi: -52,
           radio_mode: '11ac', reported_online_time: '1d' }] }] }
@@ -95,12 +104,19 @@ it('opens the formal MR Mesh-Link desktop path, collects through Electron, and r
       selectDevice: (value: string) => Promise<void>; collect: () => Promise<void>; loadRaw: (item: unknown) => Promise<void>
       stopCurrentTask: () => Promise<void>; recoverCurrent: () => Promise<void>; canCollect: { value: boolean }
       currentTask: { value: { taskId: string; individualCancelAvailable: boolean } | null }; historyItems: { value: unknown[] }
-      rawEvidence: { value: { text: string } | null }; recoveryAvailable: { value: boolean }
+      rawEvidence: { value: { text: string } | null }; recoveryAvailable: { value: boolean }; historyHasMore: { value: boolean }
+      observations: { value: Array<{ peer_name: string }> }; loadMoreHistory: () => Promise<void>
     } }
     await vm.native.selectDevice('31')
     await flushPromises()
     expect(wrapper.text()).toContain('MR-CT')
     expect(wrapper.text()).toContain('AP-1')
+    expect(wrapper.find('[data-testid="mr-mesh-history-next"]').exists()).toBe(true)
+    await vm.native.loadMoreHistory()
+    await flushPromises()
+    expect(vm.native.observations.value.map(row => row.peer_name)).toEqual(['AP-1', 'AP-2'])
+    expect(vm.native.historyHasMore.value).toBe(false)
+    expect(wrapper.find('[data-testid="mr-mesh-history-next"]').exists()).toBe(false)
     expect(wrapper.get('[data-testid="mr-mesh-current-task-evidence"]').text()).toContain(`Task 51 · Session 52 · RUNNING · Facts — · Raw receipt SHA-256 ${'b'.repeat(64)}`)
     expect(vm.native.canCollect.value).toBe(true)
     const callsBeforeAutoRefresh = api.mock.calls.length
