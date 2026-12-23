@@ -167,7 +167,7 @@ afterEach(() => {
 })
 
 describe('GroundUnattendedEntry V2 product integration — actual mature native pages', () => {
-  it('shows persisted Heartbeat and Syslog task outcomes returned by the formal V2 Tasks caller', async () => {
+  it('shows persisted Heartbeat, Syslog and AC resource task outcomes returned by the formal V2 Tasks caller', async () => {
     runtime.taskRuns = [
       { owner: 'heartbeat', identity_origin: 'HOST_BOUND_RUN', run_id: 7, session_id: null, tasks_binding: 'READ', tasks: [
         { task_id: 8, session_id: 9, operation: 'HEARTBEAT', state: 'COMPLETED', outcome: 'OBSERVED', fact_count: 1 },
@@ -175,12 +175,16 @@ describe('GroundUnattendedEntry V2 product integration — actual mature native 
       { owner: 'syslog', identity_origin: 'HOST_BOUND_RUN', run_id: 10, session_id: 11, tasks_binding: 'READ', tasks: [
         { task_id: 12, session_id: 11, operation: 'SYSLOG', state: 'RAW_ONLY', outcome: 'RAW_ONLY', fact_count: 0 },
       ] },
+      { owner: 'ac_fit_ap_resources', identity_origin: 'HOST_BOUND_SESSION', run_id: null, session_id: 15, tasks_binding: 'READ', tasks: [
+        { task_id: 14, session_id: 15, operation: 'AC_FIT_AP_RESOURCES', state: 'COMPLETED', outcome: 'OBSERVED', fact_count: 1 },
+      ] },
     ]
     const wrapper = await openPage('heartbeat')
     try {
       await vi.waitFor(() => expect(wrapper.find('[data-testid="v2-unattended-history-feedback"]').exists()).toBe(true))
       expect(wrapper.get('[data-testid="v2-unattended-history-feedback"]').text()).toContain('Heartbeat Task 8 · 已完成 · 事实已观测 · Facts 1')
       expect(wrapper.get('[data-testid="v2-unattended-history-feedback"]').text()).toContain('Syslog Task 12 · 仅原始数据 · 仅保留原始数据 · Facts 0')
+      expect(wrapper.get('[data-testid="v2-unattended-history-feedback"]').text()).toContain('AC/FIT-AP 资源 Task 14 · 已完成 · 事实已观测 · Facts 1')
     } finally { wrapper.unmount() }
   })
 
