@@ -818,6 +818,15 @@ function openNativeAcBatchHistory(item: AcResourceBatchStatus['items'][number]):
   }
 }
 
+function refreshNativeAcCurrentAfterBatch(result: AcResourceBatchStatus): void {
+  if (!['completed', 'cancelled', 'partial', 'failed'].includes(result.status)) return
+  const detail = nativeControllerDetail.value
+  const addressId = nativeAcResourceAddressId.value
+  if (!detail || !addressId || !result.items.some(item => String(item.ac_id) === nativeId(detail.device.device_id)
+    && String(item.address_id) === addressId)) return
+  void readNativeAcResource(detail)
+}
+
 async function refreshNativeAcBatch(expectedBatchId?: string): Promise<void> {
   const scope = nativeScope.value
   if (!scope || !nativeAcBatchSupported.value) return
@@ -830,6 +839,7 @@ async function refreshNativeAcBatch(expectedBatchId?: string): Promise<void> {
     nativeAcBatchStatus.value = result
     nativeAcBatchError.value = ''
     clearNativeAcBatchTimer()
+    refreshNativeAcCurrentAfterBatch(result)
     if (['preflight', 'running', 'drain_unconfirmed'].includes(result.status) && result.batch_id !== null) {
       nativeAcBatchTimer = setTimeout(() => { void refreshNativeAcBatch(result.batch_id || undefined) }, 1000)
     }
