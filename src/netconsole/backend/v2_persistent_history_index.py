@@ -90,6 +90,8 @@ def install_persistent_history_index_route(
     if runtime_admission is not None:
         from netconsole.backend.v2_wmesh_event_export import install_wmesh_event_export
         install_wmesh_event_export(app,runtime_admission,lease_active=lease_active)
+        from netconsole.backend.v2_history_location_scope import install_history_location_scope
+        install_history_location_scope(app,runtime_admission,lease_active=lease_active)
 
     @app.get(_SCOPE_PATH)
     def history_scope(request: Request, response: Response, site_id: str, requested_launch_id: str) -> dict:

@@ -23,10 +23,17 @@ import HistoryV2TimeNavigator from '../charts/HistoryV2TimeNavigator.vue'
 import { historyObservationKey, syslogObservationKey, observationPageMarkers, observationMarkerDomain, observedPageWindow, aroundObservedTime, sameReplayTarget, type ReplayTimeWindow } from './nativeHistoryPageNavigation'
 import { nearbyHistoryDisplay, nearbyHistorySelection, nearbySyslogSelection, nearbySyslogDelta } from './nativeHistoryNeighbors'
 import { v2UnattendedHistoryDownloadRequest } from '../../api/v2UnattendedExport'
+import {readHistoryLocations,readHistoryLocationDevices,historyLocationKey,type HistoryLocation} from '../../api/v2HistoryLocationScope'
 
 type Scope = { siteId: string; launchId: string }
 const scope = ref<Scope>()
 const devices = ref<IntegerCatalogDevice[]>([])
+const locationChoices=ref<HistoryLocation[]>()
+const locationKey=ref('')
+const locationLoading=ref(false)
+const locationError=ref('')
+let locationRequest:AbortController|undefined
+const location=computed(()=>locationChoices.value?.find(item=>historyLocationKey(item)===locationKey.value))
 const deviceNext = ref<IntegerWireId | null>(null)
 const deviceSearch = ref('')
 const activeDeviceSearch = ref('')
@@ -188,6 +195,7 @@ function clearHistory() {
   clearFacts()
 }
 function reset() {
+  locationRequest?.abort();locationRequest=undefined;locationChoices.value=undefined;locationKey.value='';locationLoading.value=false;locationError.value=''
   priorQueriedRange.value = undefined
   catalogRequest?.abort(); catalogRequest = undefined; scope.value = undefined; stoppedCopy.value = false; enrolledHistory.value = false; unassociatedMode.value = false; approvedPrefilled.value = false; range.value = []; if (kind.value === 'SYSLOG') kind.value = 'QUICK_PING'; devices.value = []; deviceNext.value = null
   deviceSearch.value = ''; activeDeviceSearch.value = ''; devicePage.value = 0; deviceCursors.value = [undefined]
@@ -198,7 +206,10 @@ async function loadDevices(expected: Scope, after?: IntegerWireId, index = 0) {
   catalogRequest?.abort(); const controller = catalogRequest = new AbortController()
   catalogLoading.value = true; error.value = ''; devices.value = []; deviceNext.value = null
   try {
-    const result = await listIntegerCatalogDevices(expected.siteId, { afterId: after, limit: 100, signal: controller.signal, ...(activeDeviceSearch.value ? { search: { field: 'name', value: activeDeviceSearch.value } as const } : {}) })
+    const selected=location.value
+    const result = selected ? await readHistoryLocationDevices(expected,selected,{afterId:after,name:activeDeviceSearch.value||undefined,signal:controller.signal})
+      : await listIntegerCatalogDevices(expected.siteId, { afterId: after, limit: 100, signal: controller.signal, ...(activeDeviceSearch.value ? { search: { field: 'name', value: activeDeviceSearch.value } as const } : {}) })
+    if(selected!==location.value)return
     if (catalogRequest !== controller || !current(expected, controller)) return
     if (!scopeMatches(result, expected) || !Array.isArray(result.items) || result.items.length > 100
       || typeof result.has_more !== 'boolean' || result.items.some(item => !integerQuickPingIdText(item.device_id) || typeof item.name !== 'string')
@@ -276,6 +287,29 @@ async function exportV2History(): Promise<void> {
   } catch (cause) {
     if (exportStillCurrent(requested, generation)) exportNotice.value = cause instanceof Error ? cause.message : String(cause)
   } finally { exporting.value = false }
+}
+async function loadLocationChoices(){
+  const expected=scope.value
+  if(!expected||!enrolledHistory.value||locationLoading.value)return
+  locationRequest?.abort();const controller=locationRequest=new AbortController()
+  locationLoading.value=true;locationError.value=''
+  try{
+    const result=await readHistoryLocations(expected,controller.signal)
+    if(locationRequest!==controller||!current(expected,controller))return
+    locationChoices.value=result
+    if(locationKey.value&&!result.some(item=>historyLocationKey(item)===locationKey.value)){
+      locationError.value='原选工程登记已变化，请重新选择。';locationKey.value='';deviceId.value='';devices.value=[];clearHistory()
+    }
+  }catch{if(locationRequest===controller&&current(expected,controller))locationError.value='工程登记暂不可读，未自动扩大到其他位置。'}
+  finally{if(locationRequest===controller)locationLoading.value=false}
+}
+async function selectLocation(){
+  const expected=scope.value
+  if(!expected)return
+  deviceId.value='';clearHistory();approvedPrefilled.value=false;deviceCursors.value=[undefined];devicePage.value=0
+  activeDeviceSearch.value=deviceSearch.value.trim()
+  if(locationKey.value&&!location.value){devices.value=[];locationError.value='未核实工程登记。';return}
+  await loadDevices(expected)
 }
 async function searchDevices() {
   const binding = scope.value
@@ -593,6 +627,11 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       <el-select v-model="kind" aria-label="采集来源"><el-option label="快速 Ping" value="QUICK_PING" /><el-option label="Heartbeat" value="HEARTBEAT" /><el-option label="Syslog" value="SYSLOG" /></el-select>
       <el-button v-if="pagedSyslog && kind === 'SYSLOG'" @click="toggleUnassociatedMode">{{ unassociatedMode ? '返回已关联设备' : '查询未关联来源' }}</el-button>
       <template v-if="!unassociatedMode">
+      <el-button v-if="enrolledHistory" :loading="locationLoading" :disabled="locationLoading" @click="loadLocationChoices">工程位置筛选</el-button>
+      <el-select v-if="locationChoices && enrolledHistory" v-model="locationKey" aria-label="登记车站或区间" filterable @change="selectLocation">
+        <el-option label="不限当前工程位置" value="" />
+        <el-option v-for="item in locationChoices" :key="historyLocationKey(item)" :label="item.label" :value="historyLocationKey(item)" />
+      </el-select>
       <el-input v-model="deviceSearch" maxlength="100" clearable placeholder="设备名称" aria-label="搜索设备" @keyup.enter="searchDevices" @clear="searchDevices" />
       <el-button :disabled="catalogLoading || !scope" @click="searchDevices">搜索设备</el-button>
       <el-select v-model="deviceId" filterable :disabled="catalogLoading || !scope" placeholder="选择设备" aria-label="设备"><el-option v-for="device in devices" :key="String(device.device_id)" :value="String(device.device_id)" :label="device.name + (device.retired ? '（已退役）' : '')" /></el-select>
@@ -614,6 +653,8 @@ onBeforeUnmount(() => { visible = false; removeListener?.(); reset() })
       确认导出 {{ siteName }} 所选时间范围内整站已对账的 Syslog Raw/Facts，不限当前回放所选设备、地址或可见页。
     </label>
     <p v-if="enrolledHistory && exportSelection" class="playback-boundary">按实际接收时间导出全部选定范围内已提交且原始证据完整的事实；不代表枚举未提交或缺失记录。Syslog 原始封段及快速 Ping 完整运行不可拆分，若边界截断，请扩大时间范围后重试。超出文件或记录上限时不会保存部分结果。</p>
+    <p v-if="locationError" role="alert">{{locationError}}</p>
+    <p v-if="locationChoices" class="playback-boundary">工程位置筛选依据当前登记关系：车站仅筛选该组织树内设备；区间仅筛选明确登记的 FIT-AP。{{location ? '当前选择：'+location.label+'。' : ''}}选择后继续指定一台实际设备、管理地址及接收时间窗；不是整站/区间所有设备的历史汇总或批量导出。当前工程归属不是历史时刻位置，不推断车辆、邻站或历史漫游关系；未登记设备不自动纳入。</p>
     <p v-if="approvedPrefilled" class="playback-boundary">已选定当前局点独立登记的历史范围，可直接查询或搜索其他设备；实际查询仍按已批准范围核验。</p>
     <p class="playback-boundary">历史回放只读已落盘数据；时间选择器按本机时区，列表以北京时间显示，时间范围最长 31 天，结束时间不含在查询内。索引仅列出已提交事实，不枚举仅原始输出或缺失记录，不能据此推断丢包、在线状态或历史 IP。</p>
     <el-alert v-if="error" :title="error" type="error" :closable="false" />

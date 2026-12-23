@@ -10,6 +10,10 @@ def test_rail_placement_explicit_registered_segment_and_cold_read(admitted):
         start=session.mutate(lambda s:s.register_organization("A","station",admitted.line))
         end=session.mutate(lambda s:s.register_organization("B","station",admitted.line))
         ap=session.mutate(lambda s:s.save_device("AP1",kind="fit_ap",org_id=start))
+        child=session.mutate(lambda s:s.register_organization("机房","other",start))
+        switch=session.mutate(lambda s:s.save_device("SW-A",kind="switch",org_id=child))
+        unplaced=session.mutate(lambda s:s.save_device("AP2",kind="fit_ap",org_id=end))
+        other=session.mutate(lambda s:s.save_device("SW-B",kind="switch",org_id=end))
     headers={"x-netconsole-session":"a"*32}
     path="/api/v2/integer/catalog/rail-placement"
     scope={"site_id":"8","requested_launch_id":owner.launch_id}
@@ -41,4 +45,28 @@ def test_rail_placement_explicit_registered_segment_and_cold_read(admitted):
     with catalog.open_v2_persistent_catalog(restarted.enrollment,session_token="a"*32,launch_id=restarted.launch_id,
         runtime_admission=restarted,live_static_enrollment=restarted.live_static_enrollment) as app,TestClient(app) as client:
         assert client.get(path,params=scope,headers=headers).json()["placements"]==[{"device_id":ap,"segment_id":segment}]
+        choices="/api/v2/integer/history-index/locations"
+        devices="/api/v2/integer/history-index/location-devices"
+        assert client.get(choices,params=scope).status_code==401
+        assert client.get(choices,params=scope|{"site_id":"999"},headers=headers).status_code==409
+        selected=client.get(choices,params=scope,headers=headers)
+        assert selected.status_code==200,selected.text
+        assert selected.json()["evidence"]=="CURRENT_REGISTERED_ENGINEERING_ONLY"
+        assert selected.json()["segments"]==[{"segment_id":segment,"from_org_id":start,"to_org_id":end,"direction":"UP"}]
+        station=scope|{"kind":"STATION","location_id":str(start),"limit":1}
+        page=client.get(devices,params=station,headers=headers)
+        assert page.status_code==200,page.text
+        assert [row["device_id"] for row in page.json()["items"]]==[ap]
+        assert page.json()["has_more"] is True and page.json()["next_cursor"]==ap
+        next_page=client.get(devices,params=station|{"after_id":str(ap)},headers=headers)
+        assert next_page.status_code==200 and [row["device_id"] for row in next_page.json()["items"]]==[switch]
+        assert not next_page.json()["has_more"]
+        assert client.get(devices,params=station|{"after_id":str(unplaced)},headers=headers).status_code==400
+        assert client.get(devices,params=station|{"name":"SW"},headers=headers).json()["items"][0]["device_id"]==switch
+        interval=client.get(devices,params=scope|{"kind":"SEGMENT","location_id":str(segment)},headers=headers)
+        assert interval.status_code==200,interval.text
+        assert [row["device_id"] for row in interval.json()["items"]]==[ap]
+        assert all(row["device_id"] not in {unplaced,other,switch} for row in interval.json()["items"])
+        assert client.get(devices,params=scope|{"kind":"STATION","location_id":str(admitted.line)},headers=headers).status_code==403
+
     assert all(p.read_bytes()==old for p,old in untouched.items())

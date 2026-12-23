@@ -6,11 +6,12 @@ import GroundNativeHistoryPlayback from './GroundNativeHistoryPlayback.vue'
 import { activeSiteContext, siteContextState } from '../../stores/siteContext'
 
 const binding = { siteId: '19', launchId: 'a'.repeat(32) }
-const mocks = vi.hoisted(() => ({ mr: vi.fn(), ready: vi.fn(), devices: vi.fn(), detail: vi.fn(), index: vi.fn(), scope: vi.fn(), facts: vi.fn(), heartbeat: vi.fn(), enrolledHeartbeat: vi.fn(), nativeHeartbeatFacts: vi.fn(), syslog: vi.fn(), enrolledSyslog: vi.fn(), unassociated: vi.fn(), enrolledUnassociated:vi.fn(), liveSyslog: vi.fn(), runtime: vi.fn(), status: vi.fn(), clipboard: vi.fn(), download: vi.fn() }))
+const mocks = vi.hoisted(() => ({ mr: vi.fn(), locations:vi.fn(),locationDevices:vi.fn(),ready: vi.fn(), devices: vi.fn(), detail: vi.fn(), index: vi.fn(), scope: vi.fn(), facts: vi.fn(), heartbeat: vi.fn(), enrolledHeartbeat: vi.fn(), nativeHeartbeatFacts: vi.fn(), syslog: vi.fn(), enrolledSyslog: vi.fn(), unassociated: vi.fn(), enrolledUnassociated:vi.fn(), liveSyslog: vi.fn(), runtime: vi.fn(), status: vi.fn(), clipboard: vi.fn(), download: vi.fn() }))
 vi.mock('../../api/v2IntegerCatalog', async original => ({ ...await original<typeof import('../../api/v2IntegerCatalog')>(),
   getIntegerRuntimeReady: mocks.ready, listIntegerCatalogDevices: mocks.devices, getIntegerCatalogDevice: mocks.detail, getIntegerQuickPingHistory: mocks.facts,
 }))
 vi.mock('../../api/v2IntegerHistoryIndex', async original => ({ ...await original<typeof import('../../api/v2IntegerHistoryIndex')>(), getIntegerHistoryIndex: mocks.index, getIntegerHistoryIndexScope: mocks.scope, getCopyHeartbeatFact: mocks.heartbeat, getEnrolledHeartbeatFact: mocks.enrolledHeartbeat }))
+vi.mock('../../api/v2HistoryLocationScope', async original=>({...await original<typeof import('../../api/v2HistoryLocationScope')>(),readHistoryLocations:mocks.locations,readHistoryLocationDevices:mocks.locationDevices}))
 vi.mock('../../api/v2NativeMrHistory', async original => ({...await original<typeof import('../../api/v2NativeMrHistory')>(),getNativeMrHistory:mocks.mr}))
 vi.mock('../../api/v2IntegerHeartbeat', async original => ({ ...await original<typeof import('../../api/v2IntegerHeartbeat')>(), getIntegerHeartbeatFacts: mocks.nativeHeartbeatFacts }))
 vi.mock('./QuickPingChart.vue', async () => {
@@ -31,7 +32,7 @@ const wire = { site_id: 19, launch_id: binding.launchId }
 const device = { device_id: 17, name: '站控设备', kind: 'switch', org_id: null, retired: false }
 const row = { session_id: 8, run_id: null, sequence: 0, task_id: 6, capture_launch_id: 'b'.repeat(32), source_id: 4, generation_id: 5,
   device_id: 17, address_id: 13, role: 'BACKUP', received_at: '2026-12-21T08:00:00.123+08:00', received_utc: '2026-12-21T00:00:00.123Z' }
-const select = defineComponent({ name: 'ElSelect', props: ['modelValue'], emits: ['update:modelValue'], setup(_, { slots }) { return () => h('div', slots.default?.()) } })
+const select = defineComponent({ name: 'ElSelect', props: ['modelValue'], emits: ['update:modelValue','change'], setup(_, { slots }) { return () => h('div', slots.default?.()) } })
 const input = defineComponent({ name: 'ElInput', props: ['modelValue'], emits: ['update:modelValue'], setup() { return () => h('div') } })
 const picker = defineComponent({ name: 'ElDatePicker', props: ['modelValue'], emits: ['update:modelValue'], setup() { return () => h('div') } })
 const button = defineComponent({ props: { disabled: Boolean }, emits: ['click'], setup(props, { emit, slots }) { return () => h('button', { disabled: props.disabled, onClick: (event: MouseEvent) => emit('click', event) }, slots.default?.()) } })
@@ -802,4 +803,30 @@ it.each(['mr','ac'])('uses the actual %s node history lane with preserved report
   await wrapper.findAll('button').find(item=>item.text()==='导出所选范围全部本机观测及原始回显')!.trigger('click');await flushPromises()
   expect(mocks.download.mock.calls.at(-1)?.[0].query.origin).toBe('NATIVE_CAPTURE')
   wrapper.unmount()
+})
+
+it('uses actual registered segment device candidates then the exact native address history query without inferring historical location',async()=>{
+ const candidate={...device,kind:'fit_ap',name:'AP-可信'}
+ mocks.ready.mockResolvedValue({...wire,status:'ready',profile:'persistent-readonly',model:'netconsole-v2-integer',schema_version:1,enrolled_history_read:true})
+ mocks.locations.mockResolvedValue([{kind:'STATION',id:'1',label:'车站 · A'},{kind:'SEGMENT',id:'8',label:'区间 · A → B · 上行'}])
+ mocks.locationDevices.mockResolvedValue({...wire,kind:'SEGMENT',location_id:8,evidence:'CURRENT_REGISTERED_ENGINEERING_ONLY',items:[candidate],has_more:false,next_cursor:null})
+ mocks.detail.mockResolvedValue({...wire,device:candidate,addresses:{items:[{address_id:13,address:'10.0.0.3',role:'BACKUP'}],has_more:false,next_cursor:null}})
+ const wrapper=open();await flushPromises()
+ await wrapper.findAll('button').find(button=>button.text()==='工程位置筛选')!.trigger('click');await flushPromises()
+ const location=wrapper.findAllComponents({name:'ElSelect'}).find(select=>select.attributes('aria-label')==='登记车站或区间')!
+ location.vm.$emit('update:modelValue','SEGMENT/8');location.vm.$emit('change','SEGMENT/8');await flushPromises()
+ expect(mocks.locationDevices).toHaveBeenCalledWith(binding,{kind:'SEGMENT',id:'8',label:'区间 · A → B · 上行'},expect.objectContaining({signal:expect.anything()}))
+ expect(wrapper.text()).toContain('当前选择：区间 · A → B · 上行')
+ expect(wrapper.text()).toContain('当前工程归属不是历史时刻位置')
+ const selectors=wrapper.findAllComponents({name:'ElSelect'})
+ selectors.find(select=>select.attributes('aria-label')==='设备')!.vm.$emit('update:modelValue','17');await flushPromises()
+ selectors.find(select=>select.attributes('aria-label')==='管理地址')!.vm.$emit('update:modelValue','13')
+ wrapper.findComponent({name:'ElDatePicker'}).vm.$emit('update:modelValue',[new Date('2026-12-21T00:00:00Z'),new Date('2026-12-22T00:00:00Z')]);await flushPromises()
+ await wrapper.findAll('button').find(button=>button.text()==='查询回放')!.trigger('click');await flushPromises()
+ expect(mocks.index).toHaveBeenCalledWith({...binding,deviceId:'17',addressId:'13',kind:'QUICK_PING',role:'BACKUP',from:'2026-12-21T00:00:00.000Z',before:'2026-12-22T00:00:00.000Z'},expect.objectContaining({signal:expect.anything()}))
+ const oldIndexCalls=mocks.index.mock.calls.length
+ location.vm.$emit('update:modelValue','STATION/1');location.vm.$emit('change','STATION/1');await flushPromises()
+ expect(wrapper.find('[aria-label="历史时间轴"]').exists()).toBe(false)
+ expect(mocks.index.mock.calls.length).toBe(oldIndexCalls)
+ wrapper.unmount()
 })
