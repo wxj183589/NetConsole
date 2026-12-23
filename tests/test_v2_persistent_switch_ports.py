@@ -390,7 +390,7 @@ def test_live_switch_port_current_uses_only_exact_idle_owner_and_pinned_dynamic(
         assert client.get(uri, params=params, headers=headers).status_code == 503
 
 
-def test_switch_port_owner_admits_exact_approved_backup_role_and_rejects_changed_grant_before_io(switch_site, monkeypatch):
+def test_switch_port_owner_admits_exact_approved_backup_role_and_rejects_changed_grant_before_io(switch_site, monkeypatch, finite_catalog_scheduler):
     from contextlib import contextmanager
     from dataclasses import replace
     from types import SimpleNamespace
@@ -415,7 +415,8 @@ def test_switch_port_owner_admits_exact_approved_backup_role_and_rejects_changed
     slot = ApprovedSwitchPortSlot(reservation, target, 12, "1"*32, "2"*32, "3"*32, "4"*32, "5"*32)
     host_slot = ApprovedSwitchLldpSlot(reservation, request, target.approved_address, 12, "1"*32, "2"*32, "3"*32, "4"*32, static_file_id="5"*32)
     location = SimpleNamespace(directory=site.directory.parent, volume_id="f"*16, file_id="f"*32)
-    grant = SimpleNamespace(slot=slot, host_slot=host_slot, location=location, launch="a"*32)
+    grant = SimpleNamespace(slot=slot, host_slot=host_slot, location=location, launch="a"*32,
+                            data_ids={"1"*32, "2"*32, "3"*32, "4"*32, "5"*32})
     latest_grant = grant
     calls = []
     token = "b"*32
@@ -448,17 +449,39 @@ def test_switch_port_owner_admits_exact_approved_backup_role_and_rejects_changed
         calls.append("capture")
         raise RuntimeError("synthetic stop before actual I/O")
 
+    class PinnedIndexDriver:
+        def open_checked(self, path, _stack, **options):
+            assert options["pinned_index"] is True
+            assert path in (site.directory / "tasks.sqlite3", site.directory / "history.sqlite3")
+            selected = "6"*32 if path.name == "tasks.sqlite3" else "7"*32
+            return path, SimpleNamespace(volume=int(enrollment.approved_root_volume_id, 16),
+                                         file_id=bytes.fromhex(selected))
+
+        def snapshot_length(self, handle, limit):
+            return min(handle.stat().st_size, limit)
+
+        def read_snapshot(self, handle, size):
+            with handle.open("rb") as stream:
+                return stream.read(size)
+
+    @contextmanager
+    def pin(root):
+        assert root == enrollment.root
+        yield SimpleNamespace(api=PinnedIndexDriver(), acl=SimpleNamespace(check=lambda *_a, **_k: None),
+                              volume_id=enrollment.approved_root_volume_id, file_id=enrollment.approved_root_file_id)
+
     monkeypatch.setattr(owner_module, "_hold_native_grant", hold)
     monkeypatch.setattr(owner_module, "_protected_profile", profile)
     monkeypatch.setattr(owner_module, "_reserve_persistent_v2_collector", reserve)
     monkeypatch.setattr(owner_module, "capture_approved_switch_ports", capture_boundary)
+    monkeypatch.setattr(owner_module, "pin_persistent_windows_root", pin)
     monkeypatch.setattr(owner_module.ProductSwitchPortOwner, "_claim", lambda *_: calls.append("claim"))
     owner = owner_module.ProductSwitchPortOwner(None, None, grant.launch, session=Session(),
                                                 budget=ResourceBudget(), sample=_sample)
     view = replace(site, domains=("static",))
     app = FastAPI()
     app.add_middleware(DesktopSessionMiddleware, token=token)
-    install_persistent_switch_ports_route(app, view, grant.launch, owner=owner)
+    install_persistent_switch_ports_route(app, view, grant.launch, owner=owner, scheduler=finite_catalog_scheduler)
     params = {"site_id": str(site.site_id), "requested_launch_id": grant.launch,
               "device_id": str(device), "address_id": str(backup)}
     headers = {DESKTOP_SESSION_HEADER: token}
