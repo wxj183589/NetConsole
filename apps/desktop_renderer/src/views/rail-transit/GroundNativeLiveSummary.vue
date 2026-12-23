@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import {computed,nextTick,onBeforeUnmount,onMounted,ref,watch} from 'vue'
+import {computed,onBeforeUnmount,onMounted,ref,watch} from 'vue'
 import { ElButton, ElOption, ElSelect } from 'element-plus'
+import { t } from '../../i18n/runtime'
 import GroundPingChart from '../../components/ground-unattended/GroundPingChart.vue'
 import {readLiveLossGroups,liveLossGroupKey,type LiveLossGroups} from '../../api/v2UnattendedLiveGroups'
 import {getIntegerUnattendedLiveSummary,liveTargetKey} from '../../api/v2IntegerUnattended'
@@ -18,7 +19,12 @@ const chart=computed(()=>summary.value?{buckets:summary.value.buckets,start_ms:s
 let request:AbortController|undefined
 let timer:ReturnType<typeof setInterval>|undefined
 const label=(item:IntegerUnattendedLiveTarget)=>`${item.kind==='QUICK_PING'?'快速 Ping':'Heartbeat'} · ${item.role==='PRIMARY'?'主':'备'} ${item.address}`
-function clear(){request?.abort();request=undefined;summary.value=undefined;loading.value=false;error.value='';eventPage.value=1;anchorEnd.value=undefined}
+function setTrendQuery(key:string,end?:number){
+  request?.abort();request=undefined
+  loading.value=false;summary.value=undefined;error.value=''
+  selectedKey.value=key;eventPage.value=1;anchorEnd.value=end
+  void refresh()
+}
 async function refresh(){
   const scope=props.scope,item=target.value
   if(!scope||!item||!props.active||loading.value)return
@@ -54,18 +60,15 @@ function changeGroupPage(delta:number){
   groupAnchor.value=grouped.value.end_ms;groupPage.value+=delta;grouped.value=undefined;void refreshGroups()
 }
 function liveGroups(){clearGroups();void refreshGroups()}
-async function selectGroup(group:LiveLossGroups['groups'][number],kind:IntegerUnattendedLiveTarget['kind']){
+function selectGroup(group:LiveLossGroups['groups'][number],kind:IntegerUnattendedLiveTarget['kind']){
   const match=props.targets.find(item=>liveLossGroupKey(item)===liveLossGroupKey(group)&&item.kind===kind)
-  const end=grouped.value?.end_ms,key=scopeKey.value
-  if(match&&end!==undefined){selectedKey.value=liveTargetKey(match);await nextTick();if(scopeKey.value!==key||selectedKey.value!==liveTargetKey(match))return;clear();anchorEnd.value=end;void refresh()}
+  const end=grouped.value?.end_ms
+  if(match&&end!==undefined)setTrendQuery(liveTargetKey(match),end)
 }
-watch([selectedKey,windowSeconds],()=>{clear();void refresh()})
-watch(windowSeconds,()=>{clearGroups();void refreshGroups()})
-watch([scopeKey,targetListKey],()=>{
-  clear();clearGroups();void refreshGroups()
+watch([scopeKey,targetListKey,windowSeconds],()=>{
+  clearGroups();void refreshGroups()
   const next=props.targets.some(item=>liveTargetKey(item)===selectedKey.value)?selectedKey.value:props.targets[0]?liveTargetKey(props.targets[0]):''
-  if(next!==selectedKey.value)selectedKey.value=next
-  else void refresh()
+  setTrendQuery(next)
 },{immediate:true})
 watch(()=>props.active,value=>{
   if(!value){request?.abort();request=undefined;loading.value=false;groupRequest?.abort();groupRequest=undefined;groupLoading.value=false}
@@ -79,7 +82,6 @@ function page(delta:number){
   summary.value=undefined
   void refresh()
 }
-function live(){anchorEnd.value=undefined;eventPage.value=1;summary.value=undefined;void refresh()}
 onMounted(()=>{timer=setInterval(()=>{if(props.active&&anchorEnd.value===undefined)void refresh();if(props.active&&groupAnchor.value===undefined)void refreshGroups()},5000)})
 onBeforeUnmount(()=>{request?.abort();groupRequest?.abort();if(timer)clearInterval(timer)})
 const stamp=(value:number|null)=>value===null?'未观察到恢复':new Date(value).toLocaleString()
@@ -89,14 +91,18 @@ const stamp=(value:number|null)=>value===null?'未观察到恢复':new Date(valu
   <section v-if="targets.length" class="live-summary" aria-label="无人值守实时趋势">
     <header class="live-toolbar">
       <strong>管理地址实时趋势</strong>
-      <el-select v-model="selectedKey" filterable aria-label="按采集业务和管理地址查看" data-testid="ground-live-target">
+      <el-select :model-value="selectedKey" filterable aria-label="按采集业务和管理地址查看" data-testid="ground-live-target" @update:model-value="setTrendQuery($event)">
         <el-option v-for="item in targets" :key="liveTargetKey(item)" :label="label(item)" :value="liveTargetKey(item)"/>
       </el-select>
       <el-select v-model="windowSeconds" aria-label="趋势时间范围"><el-option v-for="seconds in [60,180,300,600]" :key="seconds" :label="seconds/60+' 分钟'" :value="seconds"/></el-select>
-      <el-button :loading="loading" :disabled="loading" @click="live">返回实时 / 刷新</el-button>
+      <el-button :loading="loading && anchorEnd === undefined" :disabled="loading && anchorEnd === undefined" @click="setTrendQuery(selectedKey)">返回实时 / 刷新</el-button>
     </header>
     <p class="boundary">当前局点、本机采集来源及所选地址最近完整 5 秒桶的已提交事实；可能包含同地址先前运行。缺少样本表示未观察，不等同丢包。完整原始证据请通过历史回放查看。</p>
-    <p v-if="error" role="alert">{{error}}</p>
+    <p v-if="anchorEnd!==undefined" data-testid="ground-live-pinned">固定时间范围 · 截至 {{stamp(anchorEnd)}} · 第 {{eventPage}} 页</p>
+    <div v-if="error" class="live-toolbar">
+      <p role="alert">{{error}}</p>
+      <el-button v-if="anchorEnd!==undefined" data-testid="ground-live-retry" @click="refresh">{{ t('common.retry', '重试') }}</el-button>
+    </div>
     <template v-if="summary">
       <p data-testid="ground-live-count">已观测 {{summary.observed}} 条 · 未收到回复 {{summary.lost}} 条 · 丢包率 {{summary.observed?((summary.lost/summary.observed)*100).toFixed(1)+'%':'未观察'}}</p>
       <GroundPingChart :series="null" :summary="chart"/>
@@ -111,14 +117,17 @@ const stamp=(value:number|null)=>value===null?'未观察到恢复':new Date(valu
         <div v-if="summary.more_events||eventPage>1" class="live-toolbar">
           <el-button :disabled="loading||eventPage<=1" @click="page(-1)">上一页</el-button><span>第 {{eventPage}} 页</span>
           <el-button :disabled="loading||!summary.more_events" @click="page(1)">下一页</el-button>
-          <span v-if="anchorEnd!==undefined">正在查看固定时间范围</span>
         </div>
       </details>
     </template>
     <section aria-label="按IP分组的实时丢包事件" class="address-groups">
       <header class="live-toolbar"><strong>按 IP 分组丢包事件</strong><el-button :disabled="groupLoading" @click="liveGroups">返回最新分组</el-button></header>
       <p class="boundary">每页最多4个管理地址；同一地址快速 Ping 与 Heartbeat 分别显示，当前窗口最近4组实际未回复事件。点击业务查看完整事件页及真实趋势图。没有观测或读取失败不表示无丢包。</p>
-      <p v-if="groupError" role="alert">{{groupError}}</p>
+      <div v-if="groupError" class="live-toolbar">
+        <p role="alert">{{groupError}}</p>
+        <el-button v-if="groupAnchor!==undefined" data-testid="ground-live-group-retry" @click="refreshGroups">{{ t('common.retry', '重试') }}</el-button>
+      </div>
+      <p v-if="groupAnchor!==undefined">固定时间窗口 · 截至 {{stamp(groupAnchor)}} · 第 {{groupPage}} 页</p>
       <p v-if="groupLoading" role="status">正在核对多个地址已提交观测。</p>
       <template v-if="grouped">
         <details v-for="group in grouped.groups" :key="liveLossGroupKey(group)" open class="loss-events" data-testid="ground-live-address-group">
@@ -137,7 +146,7 @@ const stamp=(value:number|null)=>value===null?'未观察到恢复':new Date(valu
             </template>
           </div>
         </details>
-        <div class="live-toolbar"><el-button :disabled="groupLoading||groupPage<=1" @click="changeGroupPage(-1)">上一批IP</el-button><span>第 {{groupPage}} 页 · {{grouped.group_total}} 个地址</span><el-button :disabled="groupLoading||!grouped.more_groups" @click="changeGroupPage(1)">下一批IP</el-button><span v-if="groupAnchor!==undefined">固定时间窗口</span></div>
+        <div class="live-toolbar"><el-button :disabled="groupLoading||groupPage<=1" @click="changeGroupPage(-1)">上一批IP</el-button><span>第 {{groupPage}} 页 · {{grouped.group_total}} 个地址</span><el-button :disabled="groupLoading||!grouped.more_groups" @click="changeGroupPage(1)">下一批IP</el-button></div>
       </template>
     </section>
   </section>
