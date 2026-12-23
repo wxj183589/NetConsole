@@ -23,7 +23,7 @@ def _id(value: str) -> int:
 
 
 def install_persistent_fit_ap_resources_route(
-    app: FastAPI, site, launch_id: str, *, owner: ProductAcResourceOwner | None = None,
+    app: FastAPI, site, launch_id: str, *, owner: ProductAcResourceOwner | None = None, runtime_owner=None,
 ) -> None:
     if owner is not None and (
         type(owner) is not ProductAcResourceOwner or owner.request.site_id != site.site_id
@@ -31,6 +31,13 @@ def install_persistent_fit_ap_resources_route(
         or owner.live_static_enrollment.catalog.root / str(site.site_id) != site.directory
     ):
         raise ValueError("AC resource owner differs from authenticated Catalog scope")
+    if runtime_owner is not None:
+        from netconsole.backend.v2_product_runtime_ac_resources import ProductRuntimeAcResourceCoordinator
+        if (type(runtime_owner) is not ProductRuntimeAcResourceCoordinator
+                or not runtime_owner.matches(runtime_owner.live_static_enrollment.catalog,launch_id)
+                or runtime_owner.live_static_enrollment.catalog.root / str(site.site_id) != site.directory):
+            raise ValueError("runtime AC resource owner differs from authenticated Catalog scope")
+
     @app.get("/api/v2/integer/catalog/ac-fit-ap-resources")
     def ac_fit_ap_resources(
         request: Request, response: Response, site_id: str, requested_launch_id: str,
@@ -54,7 +61,9 @@ def install_persistent_fit_ap_resources_route(
         if not site.active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
         try:
-            if owner is not None and "dynamic" not in site.domains:
+            if runtime_owner is not None and "dynamic" not in site.domains:
+                current = runtime_owner.read_current(ac_id=ac,address_id=address)
+            elif owner is not None and "dynamic" not in site.domains:
                 current = owner.read_current(ac_id=ac, address_id=address)
             else:
                 current = read_fit_ap_resource_current(site, ac_id=ac, address_id=address)

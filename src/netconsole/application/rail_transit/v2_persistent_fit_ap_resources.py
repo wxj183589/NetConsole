@@ -147,7 +147,7 @@ def capture_native_ac_fit_ap_resources(
     # post-capture cancellation decision, even for a rejected device command.
     if persist_raw is not None:
         persist_raw(payload, observed_at_ns)
-    if stop.is_set():
-        raise InterruptedError("AC resource capture cancelled after read")
+    if stop.is_set() or not decide_pressure(sample(), budget).may_start_analysis:
+        raise InterruptedError("AC resource capture cancelled or analysis deferred after read")
     rows = _resource_rows(outputs, capture.ac_id, observed_at_ns)
     return AcResourceCaptureProjection(capture, observed_at_ns, payload, sha256(payload).hexdigest(), rows)

@@ -109,8 +109,8 @@ def _read_current_address(site, capture: IntegerAcResourceCapture) -> str:
         row = static.execute(
             """SELECT a.address FROM management_addresses AS a
                JOIN devices AS d USING(device_id)
-               WHERE a.address_id=? AND a.device_id=? AND d.kind='ac' AND d.retired=0""",
-            (capture.address_id, capture.ac_id),
+               WHERE a.address_id=? AND a.device_id=? AND a.role=? AND d.kind='ac' AND d.retired=0""",
+            (capture.address_id, capture.ac_id, capture.role),
         ).fetchone()
     if row is None or type(row[0]) is not str:
         raise LookupError("AC resource target is not enrolled")

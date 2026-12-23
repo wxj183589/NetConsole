@@ -24,9 +24,9 @@ def _id(value: str) -> int:
 
 def install_persistent_ac_resource_route(
     app: FastAPI, site, launch_id: str, *, owner: ProductAcResourceOwner | None = None,
-    scheduler: CollectionScheduler | None = None,
+    scheduler: CollectionScheduler | None = None, runtime_owner=None,
 ) -> None:
-    if owner is not None and type(scheduler) is not CollectionScheduler:
+    if (owner is not None or runtime_owner is not None) and type(scheduler) is not CollectionScheduler:
         raise ValueError("Host collection owner requires the shared Catalog scheduler")
     if owner is not None and (
         type(owner) is not ProductAcResourceOwner or owner.request.site_id != site.site_id
@@ -34,6 +34,13 @@ def install_persistent_ac_resource_route(
         or owner.live_static_enrollment.catalog.root / str(site.site_id) != site.directory
     ):
         raise ValueError("AC resource owner differs from authenticated Catalog scope")
+
+    if runtime_owner is not None:
+        from netconsole.backend.v2_product_runtime_ac_resources import ProductRuntimeAcResourceCoordinator
+        if (type(runtime_owner) is not ProductRuntimeAcResourceCoordinator
+                or not runtime_owner.matches(runtime_owner.live_static_enrollment.catalog,launch_id)
+                or runtime_owner.live_static_enrollment.catalog.root / str(site.site_id) != site.directory):
+            raise ValueError("runtime AC resource owner differs from authenticated Catalog scope")
 
     @app.post("/api/v2/integer/catalog/ac-fit-ap-resources/collect")
     def collect_ac_resources(
@@ -53,11 +60,12 @@ def install_persistent_ac_resource_route(
         ):
             raise HTTPException(400, "AC resource collection accepts only exact scope, no payload", headers=_NO_STORE)
         ac, address = _id(ac_id), _id(address_id)
-        if owner is None or (ac, address) != (owner.request.ac_id, owner.request.address_id):
+        dispatch_id = request.headers.get("x-netconsole-ac-resource-request")
+        use_runtime = runtime_owner is not None and runtime_owner.has_request(dispatch_id)
+        if not use_runtime and (owner is None or (ac, address) != (owner.request.ac_id, owner.request.address_id)):
             raise HTTPException(403, "operator AC resource approval required", headers=_NO_STORE)
         if not site.active():
             raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
-        dispatch_id = request.headers.get("x-netconsole-ac-resource-request")
         try:
             return {
                 "site_id": encode_id(site.site_id), "launch_id": launch_id,
@@ -65,7 +73,7 @@ def install_persistent_ac_resource_route(
                 **run_catalog_collection(
                     scheduler, operation="AC_FIT_AP_RESOURCES", site_id=site.site_id,
                     device_id=ac, lease_active=site.active,
-                    run=lambda: owner.run(dispatch_id=dispatch_id),
+                    run=(lambda: runtime_owner.run(ac,address,dispatch_id=dispatch_id)) if use_runtime else (lambda: owner.run(dispatch_id=dispatch_id)),
                 ),
             }
         except PermissionError:

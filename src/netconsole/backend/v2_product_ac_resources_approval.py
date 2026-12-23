@@ -11,6 +11,7 @@ from threading import Event, Lock
 from time import time_ns
 
 from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
+from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
 from netconsole.application.rail_transit.v2_ac_resource_host_session import (
     HostAcResourceCredentialProvider, open_native_ac_resource_ssh_session,
 )
@@ -18,7 +19,7 @@ from netconsole.application.rail_transit.v2_integer_persistent_collector_lease i
     ApprovedV2CollectorReservation, _reserve_persistent_v2_collector,
 )
 from netconsole.application.rail_transit.v2_persistent_ac_resources import (
-    ApprovedAcResourceSlot, H3cAcResourceSession, capture_approved_ac_resources,
+    AcResourceRawOnly, AcResourceRawWitness, ApprovedAcResourceSlot, H3cAcResourceSession, capture_approved_ac_resources,
     publish_approved_ac_resources,
 )
 from netconsole.application.rail_transit.v2_persistent_fit_ap_resources import IntegerAcResourceCapture
@@ -125,7 +126,7 @@ class ProductAcResourceOwner:
             raise ValueError("AC resource owner requires exactly one Host session source")
         if type(budget) is not ResourceBudget or not callable(sample):
             raise ValueError("AC resource owner requires typed Host resource evidence")
-        with _hold_native_grant(selection, receipt, launch_id) as grant:
+        with self._hold_grant(selection, receipt, launch_id) as grant:
             if session is not None and session.host != grant.slot.capture.approved_address:
                 raise PermissionError("AC resource Host session differs from approved endpoint")
             self._grant = grant
@@ -200,6 +201,51 @@ class ProductAcResourceOwner:
             if reopened != identity or profile.api.read_snapshot(handle, profile.api.snapshot_length(handle, len(body))) != body:
                 raise ValueError("AC resource consumption proof unconfirmed")
 
+    @staticmethod
+    def _hold_grant(selection, receipt, launch_id):
+        return _hold_native_grant(selection, receipt, launch_id)
+
+    @contextmanager
+    def _hold_evidence(self, grant):
+        with _protected_profile(grant.location.directory) as evidence:
+            if (evidence.volume_id,evidence.file_id) != (grant.location.volume_id,grant.location.file_id):
+                raise PermissionError("AC resource evidence differs from approval")
+            yield evidence
+
+    def _admit_task(self, site, grant):
+        capture = grant.slot.capture
+        return admit_collection_task(
+            site, operation="AC_FIT_AP_RESOURCES", session_id=grant.slot.session_id,
+            source_id=capture.source_id, generation_id=capture.generation_id,
+            device_id=capture.ac_id, address_id=capture.address_id, role=capture.role,
+        )
+
+    def _revalidate_analysis(self):
+        return None
+
+    def _expected_index_ids(self):
+        return None
+
+    def _record_raw(self, grant, admission, index_ids, outcome, witness, count=None, error_code=None):
+        locator = f"ac_fit_ap_resources/session-{grant.slot.session_id}/1.raw"
+        with _reserve_persistent_v2_collector(grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id) as site:
+            finish_collection_task(
+                site, admission, outcome=outcome, fact_count=count,
+                raw_receipt_sha256=witness.receipt_sha256, raw_file_id=grant.slot.raw_file_id,
+                receipt_file_id=grant.slot.receipt_file_id, raw_locator=locator,
+                observed_at_ns=witness.observed_at_ns, error_code=error_code,
+            )
+        if outcome in {"OBSERVED", "RAW_ONLY"}:
+            self._readback = ExactFiniteCollectionReadback(
+                admission, index_ids, outcome, count, witness.receipt_sha256,
+                grant.slot.raw_directory_id, grant.slot.raw_file_id, grant.slot.receipt_file_id, locator,
+            )
+        return {
+            "status": "observed" if outcome == "OBSERVED" else "raw_only",
+            "task_id": encode_id(admission.task_id), "session_id": encode_id(grant.slot.session_id),
+            "count": count, "raw_receipt_sha256": witness.receipt_sha256,
+        }
+
     def run(self, *, dispatch_id: str | None = None) -> dict:
         if not self._lock.acquire(blocking=False):
             raise RuntimeError("AC resource owner already running")
@@ -210,11 +256,11 @@ class ProductAcResourceOwner:
             ):
                 raise PermissionError("AC resource owner already used, stopping, or dispatch unavailable")
             with (
-                _hold_native_grant(self._selection, self._receipt, self._grant.launch) as grant,
-                _protected_profile(self._grant.location.directory) as evidence,
+                self._hold_grant(self._selection, self._receipt, self._grant.launch) as grant,
+                self._hold_evidence(grant) as evidence,
                 ExitStack() as index_hold,
             ):
-                if grant != self._grant or (evidence.volume_id, evidence.file_id) != (grant.location.volume_id, grant.location.file_id):
+                if grant != self._grant:
                     raise PermissionError("AC resource independent approval changed")
                 capture = grant.slot.capture
                 with _reserve_persistent_v2_collector(
@@ -227,17 +273,17 @@ class ProductAcResourceOwner:
                     ):
                         raise PermissionError("finite collection index root differs from approval")
                     index_ids = pin_collection_indexes(
-                        index_root, task_site, index_hold, forbidden_ids=grant.data_ids,
+                        index_root, task_site, index_hold, forbidden_ids=grant.data_ids, expected=self._expected_index_ids(),
                     )
-                    admission = admit_collection_task(
-                        task_site, operation="AC_FIT_AP_RESOURCES", session_id=grant.slot.session_id,
-                        source_id=capture.source_id, generation_id=capture.generation_id,
-                        device_id=capture.ac_id, address_id=capture.address_id, role=capture.role,
-                    )
+                    admission = self._admit_task(task_site, grant)
                     self._last_task_id = admission.task_id
+                    self._used = True
+                    self._close_unconfirmed = True
                     transition_collection_task(task_site, admission, expected="ADMITTED", state="DISPATCH_CLAIMED")
                     transition_collection_task(task_site, admission, expected="DISPATCH_CLAIMED", state="RUNNING")
-                self._used = True
+                projection = None
+                retained = None
+                count = None
                 try:
                     self._claim(grant, evidence)
                     if self._session is not None:
@@ -249,32 +295,34 @@ class ProductAcResourceOwner:
                             grant.slot, credential_provider=self._credential_provider,
                             budget=self._budget, sample=self._sample, stop=self._stop,
                         ) as session:
-                            projection = capture_approved_ac_resources(
-                                grant.slot, session=session, budget=self._budget, sample=self._sample, stop=self._stop,
-                            )
+                            try:
+                                projection = capture_approved_ac_resources(
+                                    grant.slot, session=session, budget=self._budget, sample=self._sample, stop=self._stop,
+                                )
+                            except AcResourceRawOnly as exc:
+                                retained = exc.witness
+                                raise
+                    self._revalidate_analysis()
+                    if self._stop.is_set():
+                        raise InterruptedError("AC resource stopped before analysis publication")
                     count = publish_approved_ac_resources(projection, task_id=admission.task_id)
-                    result = {
-                        "status": "observed", "task_id": encode_id(admission.task_id),
-                        "session_id": encode_id(grant.slot.session_id), "count": count,
-                        "raw_receipt_sha256": projection.receipt_sha256,
-                    }
-                    with _reserve_persistent_v2_collector(
-                        grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id,
-                    ) as task_site:
-                        finish_collection_task(
-                            task_site, admission, outcome="OBSERVED", fact_count=count,
-                            raw_receipt_sha256=projection.receipt_sha256, raw_file_id=grant.slot.raw_file_id,
-                            receipt_file_id=grant.slot.receipt_file_id,
-                            raw_locator=f"ac_fit_ap_resources/session-{grant.slot.session_id}/1.raw",
-                            observed_at_ns=time_ns(),
-                        )
-                    self._readback = ExactFiniteCollectionReadback(
-                        admission, index_ids, "OBSERVED", count, projection.receipt_sha256,
-                        grant.slot.raw_directory_id, grant.slot.raw_file_id, grant.slot.receipt_file_id,
-                        f"ac_fit_ap_resources/session-{grant.slot.session_id}/1.raw",
-                    )
+                except HostFitApSshCloseUnconfirmed as exc:
+                    self._close_unconfirmed = True
+                    if projection is not None:
+                        retained = AcResourceRawWitness(projection.observed_at_ns,projection.receipt_sha256)
+                    if retained is not None:
+                        self._record_raw(grant,admission,index_ids,"DRAIN_UNCONFIRMED",retained,error_code=type(exc).__name__)
+                    raise
+                except AcResourceRawOnly as exc:
+                    result = self._record_raw(grant,admission,index_ids,"RAW_ONLY",exc.witness,error_code=type(exc).__name__)
+                    self._close_unconfirmed = False
                     return result
                 except BaseException as exc:
+                    if projection is not None:
+                        witness = AcResourceRawWitness(projection.observed_at_ns,projection.receipt_sha256)
+                        result = self._record_raw(grant,admission,index_ids,"RAW_ONLY",witness,error_code=type(exc).__name__)
+                        self._close_unconfirmed = False
+                        return result
                     with _reserve_persistent_v2_collector(
                         grant.slot.reservation, approved_static_file_id=grant.slot.static_file_id,
                     ) as task_site:
@@ -282,7 +330,13 @@ class ProductAcResourceOwner:
                             task_site, admission, outcome="CANCELLED" if self._stop.is_set() else "FAILED",
                             error_code="cancelled" if self._stop.is_set() else type(exc).__name__, observed_at_ns=time_ns(),
                         )
+                    self._close_unconfirmed = False
                     raise
+                witness = AcResourceRawWitness(projection.observed_at_ns,projection.receipt_sha256)
+                result = self._record_raw(grant,admission,index_ids,"OBSERVED",witness,count=count)
+                self._close_unconfirmed = False
+                return result
+
         finally:
             self._lock.release()
 
@@ -296,7 +350,7 @@ class ProductAcResourceOwner:
         try:
             if self._stop.is_set() or self._close_unconfirmed:
                 raise RuntimeError("AC resource owner stopping or drain unconfirmed")
-            with _hold_native_grant(self._selection, self._receipt, self._grant.launch) as grant:
+            with self._hold_grant(self._selection, self._receipt, self._grant.launch) as grant:
                 if grant != self._grant:
                     raise PermissionError("AC resource independent approval changed")
                 slot = grant.slot
@@ -324,7 +378,7 @@ class ProductAcResourceOwner:
                 or self._stop.is_set() or self._close_unconfirmed
             ):
                 raise PermissionError("finite collection readback requires exact current owner result")
-            with _hold_native_grant(self._selection, self._receipt, self._grant.launch) as grant:
+            with self._hold_grant(self._selection, self._receipt, self._grant.launch) as grant:
                 if grant != self._grant:
                     raise PermissionError("finite collection readback grant changed")
                 enrollment = grant.slot.reservation.enrollment
