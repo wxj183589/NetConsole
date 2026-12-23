@@ -1419,7 +1419,7 @@ def test_bounded_stop_preserves_all_buffered_raw_without_claiming_completion(bou
     assert owner.release_after_confirmed_exit()
 
 
-@pytest.mark.parametrize("mode", ["fresh", "peer", "interrupted"])
+@pytest.mark.parametrize("mode", ["fresh", "peer", "interrupted", "additive"])
 def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_run(enrolled, monkeypatch, mode, tmp_path):
     """Real selected-product HTTP, native pin/child boundaries emulated on Linux."""
     from threading import Event
@@ -1437,8 +1437,30 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
     )
 
     reservation, leaf, guard, _, exclusive = enrolled
-    tasks = leaf / "tasks.sqlite3"
     enrollment = reservation.enrollment
+    primary_before = None
+    if mode == "additive":
+        primary_path = enrollment.root / collector._ROOT_MARKER
+        marker = json.loads(primary_path.read_bytes())
+        marker["site_id"] = enrollment.site_id
+        primary_raw = json.dumps(marker, sort_keys=True, separators=(",", ":")).encode()
+        primary_path.write_bytes(primary_raw)
+        primary_digest = hashlib.sha256(primary_raw).hexdigest()
+        primary_before = _snapshot(leaf)
+        leaf = enrollment.root / "9"
+        leaf.mkdir()
+        _build_integer_site(leaf, 9, include_formal_quick_ping=True, include_formal_syslog=True,
+                            include_formal_heartbeat=True, include_formal_ac_mesh=True, include_formal_mr_mesh=True)
+        guard = leaf / collector._GUARD
+        guard.touch()
+        secondary_marker = dict(marker, kind="netconsole-v2-site-ready", site_id=9,
+                                primary_ready_marker_sha256=primary_digest)
+        raw_marker = json.dumps(secondary_marker, sort_keys=True, separators=(",", ":")).encode()
+        (leaf / ".netconsole-v2-site-ready").write_bytes(raw_marker)
+        enrollment = replace(enrollment, site_id=9, approved_ready_marker_sha256=hashlib.sha256(raw_marker).hexdigest(),
+                             primary_site_id=8, approved_primary_marker_sha256=primary_digest)
+        reservation = collector.ApprovedV2CollectorReservation(enrollment, (b"q"*16).hex())
+    tasks = leaf / "tasks.sqlite3"
     # Use the complete official fresh-site schema, not the older QP-only test fixture.
     full = tmp_path / "full-synthetic-site"
     full.mkdir()
@@ -1480,6 +1502,7 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
 
         def create_empty_raw_slot(self, path, stack):
             path.touch(exist_ok=False)
+            identities[path] = hashlib.sha256(f"{path}:{len(identities)}".encode()).hexdigest()[:32]
             return self.open_checked(path, stack, directory=False, read_control=True)
 
         def snapshot_length(self, path, limit):
@@ -1493,6 +1516,9 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
 
         def snapshot_chunks(self, path, length):
             yield self.read_snapshot(path, length)
+
+        def rewind(self, _path):
+            pass
 
     @contextmanager
     def pin(path):
@@ -1522,13 +1548,26 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
     monkeypatch.setattr(source_profile, "_write_marker_handle", lambda path, data: path.write_bytes(data))
     selection = ApprovedCatalogSelection(
         TrustedCatalogReceiptLocation(control, enrollment.approved_root_volume_id, "c"*32), enrollment.site_id,
+        additive=mode == "additive",
     )
     receipt = ApprovedCatalogReceipt(
         enrollment.root, enrollment.approved_root_volume_id, enrollment.approved_root_file_id, enrollment.site_id,
         3, enrollment.approved_snapshot_sha256, enrollment.approved_ready_marker_sha256,
+        enrollment.primary_site_id, enrollment.approved_primary_marker_sha256,
     )
     monkeypatch.setattr(runtime, "read_approved_catalog_receipt", lambda *_a, **_k: receipt)
     launch = "a"*32
+    if mode == "additive":
+        from netconsole.backend import v2_product_native_launch as launch_module, v2_product_launch_rotation as rotation
+        monkeypatch.setattr(launch_module, "_protected_profile", protected)
+        monkeypatch.setattr(launch_module, "read_approved_catalog_receipt", lambda *_a, **_k: receipt)
+        monkeypatch.setattr(launch_module, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+        monkeypatch.setattr(rotation, "_protected_profile", protected)
+        monkeypatch.setattr(rotation, "pin_persistent_windows_root", pin)
+        monkeypatch.setattr(rotation, "_write_marker_handle", lambda path, data: path.write_bytes(data))
+        launch = rotation.stage_first_additive_runtime_launch(selection, receipt)
+        assert launch_module.consume_product_native_launch(selection, receipt) == launch
+        assert launch_module.consume_product_native_launch(selection, receipt) is None
     owned = runtime.ProductRuntimeAdmission(selection, receipt, launch)
 
     @contextmanager
@@ -1631,7 +1670,36 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
         assert db.execute("SELECT state FROM tasks ORDER BY task_id").fetchall() == [("COMPLETED",), ("COMPLETED",)]
         assert db.execute("SELECT source_id,generation_id FROM sessions ORDER BY session_id").fetchall() == [(local_source,1),(local_source,1)]
     assert not exclusive
-    reopened = runtime.ProductRuntimeAdmission(selection, receipt, "b"*32)
+    if mode == "additive":
+        launch_module.persist_product_native_launch_closed(selection, receipt, launch)
+        assert (control / f"product-native-launch-{launch}-closed.proof").is_file()
+        assert _snapshot(enrollment.root / "8") == primary_before
+        assert (enrollment.root / collector._ROOT_MARKER).read_bytes() == primary_raw
+        @contextmanager
+        def rename_ticket(_control, path):
+            if not path.is_file():
+                raise FileNotFoundError(path)
+            yield path, identities[path]
+
+        def move_ticket(path, target):
+            path.rename(target)
+            identities[target] = identities.pop(path)
+
+        monkeypatch.setattr(rotation, "_rename_ticket", rename_ticket)
+        monkeypatch.setattr(rotation, "_move_ticket", move_ticket)
+        next_launch = rotation.rotate_stopped_product_native_launch(selection, receipt)
+        assert next_launch != launch
+        assert launch_module.consume_product_native_launch(selection, receipt) == next_launch
+        # Primary root marker drift must reject an otherwise valid additive
+        # protected ticket / local source before native collection.
+        primary_path.write_bytes(primary_raw + b" ")
+        with pytest.raises(ValueError):
+            runtime.ProductRuntimeAdmission(selection, receipt, next_launch)
+        primary_path.write_bytes(primary_raw)
+        reopened = runtime.ProductRuntimeAdmission(selection, receipt, next_launch)
+        launch_module.persist_product_native_launch_closed(selection, receipt, next_launch)
+    else:
+        reopened = runtime.ProductRuntimeAdmission(selection, receipt, "b"*32)
     assert reopened.local_source_state() == "READY"
     assert reopened.resolve_target(33,23).source_id == local_source
     with sqlite3.connect(tasks.parent / "static.sqlite3") as db:

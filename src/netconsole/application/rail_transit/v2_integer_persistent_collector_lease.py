@@ -10,7 +10,7 @@ from threading import Event
 
 from netconsole.repositories.v2_integer_catalog import IntegerCatalog
 from netconsole.repositories.v2_persistent_catalog import (
-    _MAX_MARKER,
+    _MAX_MARKER, _ADDITIVE_MARKER,
     _ReadOnlySite,
     _no_live_journals,
     _ready_marker,
@@ -83,10 +83,23 @@ def _reserve_persistent_v2_collector(
 
         marker, marker_id = pin(enrollment.root / _ROOT_MARKER)
         raw = root.api.read_snapshot(marker, root.api.snapshot_length(marker, _MAX_MARKER))
-        _ready_marker(enrollment, raw, root.volume_id, root.file_id)
+        _ready_marker(enrollment, raw, root.volume_id, root.file_id, primary=enrollment.primary_site_id is not None)
 
         directory = enrollment.root / str(enrollment.site_id)
+        if enrollment.primary_site_id is not None:
+            primary = enrollment.root / str(enrollment.primary_site_id)
+            pin(primary, directory=True)
+            primary_ready, _ = pin(primary / "ready")
+            if root.api.snapshot_length(primary_ready, 0) != 0:
+                raise ValueError("primary site readiness changed")
         _, site_file_id = pin(directory, directory=True)
+        if enrollment.primary_site_id is not None:
+            selected_marker, selected_marker_id = pin(directory / _ADDITIVE_MARKER)
+            _ready_marker(enrollment, root.api.read_snapshot(
+                selected_marker, root.api.snapshot_length(selected_marker, _MAX_MARKER),
+            ), root.volume_id, root.file_id)
+            if selected_marker_id in {marker_id, site_file_id}:
+                raise PermissionError("additive marker aliases primary marker")
         ready, ready_id = pin(directory / "ready")
         if root.api.snapshot_length(ready, 1) != 0:
             raise ValueError("invalid collector site readiness file")
@@ -174,7 +187,6 @@ class TrustedQuickPingApproval:
         if (
             type(self.reservation) is not ApprovedV2CollectorReservation
             or type(self.approved_request) is not QuickPingAdmission
-            or self.reservation.enrollment.primary_site_id is not None
             or self.reservation.enrollment.site_id != self.approved_request.site_id
             or type(self.tasks_file_id) is not str
             or re.fullmatch("[0-9a-f]{32}", self.tasks_file_id) is None

@@ -103,7 +103,6 @@ class TrustedQuickPingCompletedReadApproval:
             type(self.reservation) is not ApprovedV2CollectorReservation
             or type(self.request) is not QuickPingAdmission
             or type(self.admitted) is not AdmittedQuickPing
-            or self.reservation.enrollment.primary_site_id is not None
             or self.reservation.enrollment.site_id != self.request.site_id
             or (self.admitted.site_id, self.admitted.admission_id) != (self.request.site_id, self.request.admission_id)
             or any(type(value) is not str or re.fullmatch("[0-9a-f]{32}", value) is None

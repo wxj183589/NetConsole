@@ -1,6 +1,6 @@
 """Consume one independently staged product launch, never issue collector authority."""
 
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import replace
 from hashlib import sha256
 import json
@@ -9,7 +9,7 @@ from time import time
 from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
 from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import _create_file
-from netconsole.storage.v2_catalog_operator_receipt import ApprovedCatalogReceipt, ApprovedCatalogSelection, _hex
+from netconsole.storage.v2_catalog_operator_receipt import (ApprovedCatalogReceipt, ApprovedCatalogSelection, _hex, _protected_profile, read_approved_catalog_receipt)
 from netconsole.storage.v2_host_operator_approval import _hold_product_grant
 
 _FILENAME = "product-native-launch-intent.json"
@@ -23,6 +23,39 @@ _LIMIT = 2048
 
 def _canonical(value: dict) -> bytes:
     return json.dumps(value, sort_keys=True, separators=(",", ":")).encode("utf-8")
+
+
+@contextmanager
+def _hold_launch_record(selection, receipt):
+    """Read one native launch record for an independently enrolled site.
+
+    Only the launch lifecycle accepts additive receipts. Existing operation
+    grant readers keep their original explicit primary-only constraints.
+    """
+    if not selection.additive:
+        with _hold_product_grant(selection, receipt, filename=_FILENAME, kind=_KIND, fields=_FIELDS) as result:
+            yield result
+        return
+    if (type(selection) is not ApprovedCatalogSelection or type(receipt) is not ApprovedCatalogReceipt
+            or selection.site_id != receipt.site_id or receipt.primary_site_id is None
+            or read_approved_catalog_receipt(selection.location, expected_site_id=receipt.site_id,
+                                            expected_site_schema=receipt.site_schema, additive=True) != receipt):
+        raise PermissionError("additive native launch enrollment differs")
+    with _protected_profile(selection.location.directory) as control, ExitStack() as held:
+        if (control.volume_id, control.file_id) != (selection.location.volume_id, selection.location.file_id):
+            raise PermissionError("additive native launch CONTROL identity changed")
+        handle, identity = _pin_raw_object(control, selection.location.directory / _FILENAME, held)
+        if identity in {control.file_id, receipt.root_file_id}:
+            raise PermissionError("additive native launch identity aliases enrollment")
+        raw = control.api.read_snapshot(handle, control.api.snapshot_length(handle, _LIMIT))
+        record = json.loads(raw)
+        if (type(record) is not dict or record.keys() != _FIELDS or _canonical(record) != raw
+                or record["kind"] != _KIND or record["schema"] != 1
+                or record["site_id"] != str(receipt.site_id)
+                or record["root_volume_id"] != receipt.root_volume_id or record["root_file_id"] != receipt.root_file_id
+                or record["ready_marker_sha256"] != receipt.ready_marker_sha256):
+            raise PermissionError("additive native launch scope changed")
+        yield record, control
 
 
 def _require_current(record: dict) -> None:
@@ -54,7 +87,7 @@ def _closed_bytes(receipt, launch, record, consumed):
     })
 
 
-def _catalog_successor_closed_bytes(receipt, launch, record, consumed, successor):
+def _catalog_successor_closed_bytes(receipt, launch, record, consumed, successor, *, runtime_successor=False):
     """Prove the exact prior consumed ticket and the verified final generation."""
     if (
         type(successor) is not ApprovedCatalogReceipt
@@ -67,13 +100,14 @@ def _catalog_successor_closed_bytes(receipt, launch, record, consumed, successor
         raise PermissionError("Catalog successor differs from exact original identity or generation")
     return _canonical({
         **json.loads(_closed_bytes(receipt, launch, record, consumed)),
-        "kind": "netconsole-v2-product-native-launch-catalog-successor-closed-proof",
+        "kind": ("netconsole-v2-product-native-launch-runtime-successor-closed-proof" if runtime_successor else
+                 "netconsole-v2-product-native-launch-catalog-successor-closed-proof"),
         "successor_ready_marker_sha256": successor.ready_marker_sha256,
         "successor_static_snapshot_sha256": successor.static_snapshot_sha256,
     })
 
 
-def _hold_catalog_successor(control, selection, successor, held):
+def _hold_catalog_successor(control, selection, successor, held, *, runtime_successor=False):
     """Pin the independently protected current enrollment and write grant."""
     from netconsole.backend.v2_persistent_catalog_writer import _GRANT, _MAX_MARKER, _RECEIPT, _parse_grant
     from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
@@ -81,8 +115,8 @@ def _hold_catalog_successor(control, selection, successor, held):
 
     profile = selection.location.directory
     receipt_handle, receipt_id = _pin_raw_object(control, profile / _RECEIPT, held)
-    grant_handle, grant_id = _pin_raw_object(control, profile / _GRANT, held)
-    if len({control.file_id, successor.root_file_id, receipt_id, grant_id}) != 4:
+    identities = {control.file_id, successor.root_file_id, receipt_id}
+    if len(identities) != 3:
         raise PermissionError("Catalog successor control identities alias")
     current = _parse(
         control.api.read_snapshot(receipt_handle, control.api.snapshot_length(receipt_handle, _MAX_MARKER)),
@@ -90,19 +124,24 @@ def _hold_catalog_successor(control, selection, successor, held):
     )
     if current != successor:
         raise PermissionError("Catalog successor receipt changed after native publication")
+    if runtime_successor:
+        return {receipt_id}
+    grant_handle, grant_id = _pin_raw_object(control, profile / _GRANT, held)
+    if grant_id in identities:
+        raise PermissionError("Catalog successor write grant aliases identity")
     _parse_grant(control.api.read_snapshot(
         grant_handle, control.api.snapshot_length(grant_handle, _MAX_MARKER),
     ), successor)
     return {receipt_id, grant_id}
 
 
-def persist_product_native_launch_closed(selection, receipt, launch_id, *, catalog_successor=None):
+def persist_product_native_launch_closed(selection, receipt, launch_id, *, catalog_successor=None, runtime_successor=False):
     """Private managed Host callback after positive owned shutdown and lease exit.
 
     No operator command or renderer route issues this proof. A missing,
     malformed or incomplete consumed marker must never certify clean closure.
     """
-    with _hold_product_grant(selection, receipt, filename=_FILENAME, kind=_KIND, fields=_FIELDS) as (
+    with _hold_launch_record(selection, receipt) as (
         record, control,
     ), ExitStack() as readers:
         if (
@@ -122,8 +161,10 @@ def persist_product_native_launch_closed(selection, receipt, launch_id, *, catal
         if catalog_successor is None:
             data = _closed_bytes(receipt, launch_id, record, consumed)
         else:
-            data = _catalog_successor_closed_bytes(receipt, launch_id, record, consumed, catalog_successor)
-            current_ids = _hold_catalog_successor(control, selection, catalog_successor, readers)
+            data = _catalog_successor_closed_bytes(receipt, launch_id, record, consumed, catalog_successor,
+                                                    runtime_successor=runtime_successor)
+            current_ids = _hold_catalog_successor(control, selection, catalog_successor, readers,
+                                                  runtime_successor=runtime_successor)
             if forbidden & current_ids:
                 raise PermissionError("Catalog successor identities alias previous launch")
             forbidden.update(current_ids)
@@ -149,7 +190,7 @@ def consume_product_native_launch(
     """
     try:
         with (
-            _hold_product_grant(selection, receipt, filename=_FILENAME, kind=_KIND, fields=_FIELDS) as (
+            _hold_launch_record(selection, receipt) as (
                 record, control,
             ),
             ExitStack() as readers,

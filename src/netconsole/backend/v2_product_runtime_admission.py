@@ -52,13 +52,14 @@ class ProductRuntimeAdmission:
 
     def __init__(self, selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, launch_id: str):
         if (type(selection) is not ApprovedCatalogSelection or type(receipt) is not ApprovedCatalogReceipt
-                or selection.additive or receipt.primary_site_id is not None or selection.site_id != receipt.site_id
+                or selection.additive != (receipt.primary_site_id is not None) or selection.site_id != receipt.site_id
                 or not _hex(launch_id, 32)):
             raise PermissionError("ordinary runtime admission requires enrolled primary site and trusted parent")
         self._selection, self._receipt, self.launch_id = selection, receipt, launch_id
         self.enrollment = TrustedV2CatalogEnrollment(
             receipt.root, receipt.site_id, receipt.ready_marker_sha256, receipt.root_volume_id,
             receipt.root_file_id, receipt.static_snapshot_sha256,
+            receipt.primary_site_id, receipt.primary_ready_marker_sha256,
         )
         self._check_receipt()
         with pin_persistent_windows_root(receipt.root) as root, ExitStack() as held:
@@ -96,6 +97,7 @@ class ProductRuntimeAdmission:
     def _check_receipt(self):
         if read_approved_catalog_receipt(
             self._selection.location, expected_site_id=self.enrollment.site_id, expected_site_schema=_SCHEMA_VERSION,
+            additive=self._selection.additive,
         ) != self._receipt:
             raise PermissionError("native runtime enrollment changed")
 

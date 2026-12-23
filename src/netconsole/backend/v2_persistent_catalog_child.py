@@ -57,7 +57,7 @@ from netconsole.repositories.v2_integer_foundation import _SCHEMA_VERSION
 from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
 from netconsole.repositories.v2_persistent_catalog import TrustedV2CatalogEnrollment
 from netconsole.storage.v2_catalog_operator_receipt import (
-    TrustedCatalogReceiptLocation, _hex, read_approved_catalog_receipt, read_fixed_catalog_roster, read_fixed_catalog_selection,
+    ApprovedCatalogSelection, TrustedCatalogReceiptLocation, _hex, read_approved_catalog_receipt, read_fixed_catalog_roster, read_fixed_catalog_selection,
 )
 from netconsole.storage.v2_host_operator_approval import (
     CatalogHostApproval, TrustedCatalogHostApprovalSupplier,
@@ -692,8 +692,11 @@ def serve_from_parent(
     ac_mesh_prompt = None
     runtime_finite_owners = {}
     approved_launch = None
+    additive_runtime_launch = None
+    additive_runtime_selection = None
     shutdown_confirmed = False
     catalog_successor = None
+    catalog_successor_is_runtime = False
     copy_action = None
     copy_request_id = None
     copy_reader_scope = None
@@ -754,6 +757,8 @@ def serve_from_parent(
                 selection.location, expected_site_id=site_id, expected_site_schema=_SCHEMA_VERSION,
                 additive=selection.additive,
             )
+            if selection.additive:
+                additive_runtime_selection = selection
             roster = {}
             if not selection.additive:
                 try:
@@ -780,6 +785,7 @@ def serve_from_parent(
                     ):
                         raise ValueError("Catalog choice is not anchored to the approved primary DATA root")
                     receipt, site_id = candidate, selected_id
+                    additive_runtime_selection = ApprovedCatalogSelection(alternative, selected_id, True)
         else:
             location = TrustedCatalogReceiptLocation(
                 _path(request["control_directory"]), request["control_volume_id"], request["control_file_id"],
@@ -807,7 +813,7 @@ def serve_from_parent(
             host_approval = host_approval_supplier.supply(selection)
         runtime_admission = None
         live_catalog = None
-        if product_approval_provider is not None and site_id == selection.site_id:
+        if product_approval_provider is not None and site_id == selection.site_id and not selection.additive:
             renewed_identity = False
             # Do not spend one-use launch authority on a malformed parent
             # session. The ordinary owner still enforces its session contract.
@@ -947,6 +953,33 @@ def serve_from_parent(
                 except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
                     # Missing native guard or unconfirmed storage is a real
                     # prerequisite, never silently authorize a different site.
+                    pass
+
+        if product_approval_provider is not None and additive_runtime_selection is not None:
+            from netconsole.backend.v2_product_runtime_admission import ProductRuntimeAdmission
+            from netconsole.backend.v2_product_launch_rotation import stage_first_additive_runtime_launch
+
+            token = request["session_token"]
+            if type(token) is str and 32 <= len(token) <= 256 and re.fullmatch("[A-Za-z0-9_-]+", token):
+                try:
+                    launch = consume_product_native_launch(additive_runtime_selection, receipt)
+                    if launch is None:
+                        try:
+                            fresh = rotate_stopped_product_native_launch(additive_runtime_selection, receipt)
+                        except FileNotFoundError:
+                            fresh = stage_first_additive_runtime_launch(additive_runtime_selection, receipt)
+                        launch = consume_product_native_launch(additive_runtime_selection, receipt)
+                        if launch != fresh:
+                            raise PermissionError("additive native launch publication differs")
+                    if launch is None:
+                        raise PermissionError("additive native launch unavailable")
+                    additive_runtime_launch = launch
+                    request["launch_id"] = launch
+                    runtime_admission = ProductRuntimeAdmission(additive_runtime_selection, receipt, launch)
+                    live_catalog = runtime_admission.live_static_enrollment
+                except (OSError, ValueError, RuntimeError, TypeError, sqlite3.DatabaseError):
+                    # Retain read-only registered Catalog if lifecycle or native
+                    # identities cannot prove a writable selected-site runtime.
                     pass
 
         if private_credential is not None and (host_approval is None or host_approval.fit_ap_optical_owner is None):
@@ -1341,6 +1374,7 @@ def serve_from_parent(
                     capture = getattr(app.state, "capture_catalog_successor", None)
                     if shutdown_confirmed and approved_launch is not None and callable(capture):
                         catalog_successor = capture()
+                        catalog_successor_is_runtime = bool(getattr(app.state, "catalog_successor_is_runtime", False))
             if not server.started:
                 _event(output, failed)
                 return 1
@@ -1354,10 +1388,16 @@ def serve_from_parent(
                 if catalog_successor is not None:
                     persist_product_native_launch_closed(
                         selection, receipt, approved_launch, catalog_successor=catalog_successor,
+                        **({"runtime_successor": True} if catalog_successor_is_runtime else {}),
                     )
                 else:
                     persist_product_native_launch_closed(selection, receipt, approved_launch)
                 close_proof_saved = True
+            except (OSError, RuntimeError, ValueError, TypeError):
+                pass
+        if additive_runtime_launch is not None and shutdown_confirmed:
+            try:
+                persist_product_native_launch_closed(additive_runtime_selection, receipt, additive_runtime_launch)
             except (OSError, RuntimeError, ValueError, TypeError):
                 pass
         if copy_request_id is not None:

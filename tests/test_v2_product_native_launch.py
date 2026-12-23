@@ -147,6 +147,10 @@ def test_managed_product_child_emits_verified_launch_correlation(monkeypatch, tm
     # This older mocked child has no native stopped DATA authority. Real
     # renewal and close proofs are exercised by the managed subprocess test.
     monkeypatch.setattr(child, "rotate_stopped_product_native_launch", missing)
+    # This handoff-only fixture deliberately has no pinned runtime DATA scope.
+    # Runtime selected-site admission is exercised with real SQLite separately.
+    from netconsole.backend import v2_product_runtime_admission as runtime
+    monkeypatch.setattr(runtime, "ProductRuntimeAdmission", missing)
     seen = []
 
     @contextmanager

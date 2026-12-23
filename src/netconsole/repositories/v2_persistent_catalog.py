@@ -250,7 +250,6 @@ class TrustedLiveStaticCatalogEnrollment:
     def __post_init__(self) -> None:
         if (
             type(self.catalog) is not TrustedV2CatalogEnrollment
-            or self.catalog.primary_site_id is not None
             or self.catalog.approved_root_volume_id is None
             or self.catalog.approved_root_file_id is None
             or self.catalog.approved_snapshot_sha256 is None

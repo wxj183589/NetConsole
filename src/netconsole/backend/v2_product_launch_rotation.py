@@ -17,7 +17,7 @@ from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import _cr
 from netconsole.backend import v2_product_native_launch as native
 from netconsole.core.v2_integer_identity import decode_id
 from netconsole.repositories.v2_persistent_catalog import (
-    TrustedV2CatalogEnrollment, _MARKER, _MAX_MARKER, _ReadOnlySite,
+    TrustedV2CatalogEnrollment, _MARKER, _ADDITIVE_MARKER, _MAX_MARKER, _ReadOnlySite,
     _no_live_journals, _ready_marker, _rollback_header,
 )
 from netconsole.repositories.v2_persistent_quick_ping_admission import _require_completed_facts_scope
@@ -44,18 +44,29 @@ def _absent(control, path):
 def _stopped_data(receipt):
     enrollment = TrustedV2CatalogEnrollment(
         receipt.root, receipt.site_id, receipt.ready_marker_sha256, receipt.root_volume_id,
-        receipt.root_file_id, receipt.static_snapshot_sha256,
+        receipt.root_file_id, receipt.static_snapshot_sha256, receipt.primary_site_id, receipt.primary_ready_marker_sha256,
     )
     with pin_persistent_windows_root(receipt.root) as root, ExitStack() as held:
         if (root.volume_id, root.file_id) != (receipt.root_volume_id, receipt.root_file_id):
             raise PermissionError("rotation DATA enrollment changed")
         # All formal Catalog sessions hold the root marker read-pin. These
         # two exclusive write-capable exclusion handles only READ bytes.
-        marker, marker_id = _pin_raw_object(root, receipt.root / _MARKER, held, write=True)
+        marker, marker_id = _pin_raw_object(root, receipt.root / _MARKER, held, write=receipt.primary_site_id is None)
         _ready_marker(enrollment, root.api.read_snapshot(marker, root.api.snapshot_length(marker, _MAX_MARKER)),
-                      root.volume_id, root.file_id)
+                      root.volume_id, root.file_id, primary=receipt.primary_site_id is not None)
         leaf = receipt.root / str(receipt.site_id)
         _, leaf_id = _pin_raw_object(root, leaf, held, directory=True)
+        if receipt.primary_site_id is not None:
+            primary = receipt.root / str(receipt.primary_site_id)
+            _pin_raw_object(root, primary, held, directory=True)
+            ready, _ = _pin_raw_object(root, primary / "ready", held)
+            if root.api.snapshot_length(ready, 0) != 0:
+                raise PermissionError("primary site readiness changed")
+            selected, selected_id = _pin_raw_object(root, leaf / _ADDITIVE_MARKER, held, write=True)
+            _ready_marker(enrollment, root.api.read_snapshot(selected, root.api.snapshot_length(selected, _MAX_MARKER)),
+                          root.volume_id, root.file_id)
+            if selected_id in {marker_id, leaf_id}:
+                raise PermissionError("selected marker aliases primary")
         guard, guard_id = _pin_raw_object(root, leaf / PERSISTENT_COLLECTOR_GUARD_NAME, held, write=True)
         ready, ready_id = _pin_raw_object(root, leaf / "ready", held)
         if (
@@ -219,7 +230,7 @@ def rotate_stopped_product_native_launch(selection, receipt):
     """
     if (
         type(selection) is not ApprovedCatalogSelection or type(receipt) is not ApprovedCatalogReceipt
-        or selection.additive or receipt.primary_site_id is not None or selection.site_id != receipt.site_id
+        or selection.additive != (receipt.primary_site_id is not None) or selection.site_id != receipt.site_id
         or receipt.root.is_relative_to(selection.location.directory)
         or selection.location.directory.is_relative_to(receipt.root)
     ):
@@ -234,6 +245,8 @@ def rotate_stopped_product_native_launch(selection, receipt):
             raw = control.api.read_snapshot(handle, control.api.snapshot_length(handle, native._LIMIT))
             record, previous = _ticket_predecessor(raw, receipt)
             advanced = previous != receipt
+            if selection.additive and advanced:
+                raise PermissionError("additive catalog successor not yet supported")
             old = record["launch_id"]
             consumed_path = profile / f"product-native-launch-{old}-consumed.proof"
             closed_path = profile / f"product-native-launch-{old}-closed.proof"
@@ -246,8 +259,12 @@ def rotate_stopped_product_native_launch(selection, receipt):
                 _absent(control, closed_path)
             else:
                 closed, closed_id = _read(control, closed_path, held)
+                runtime_successor = advanced and closed == native._catalog_successor_closed_bytes(
+                    previous, old, record, consumed, receipt, runtime_successor=True,
+                )
                 expected_closed = (
-                    native._catalog_successor_closed_bytes(previous, old, record, consumed, receipt)
+                    native._catalog_successor_closed_bytes(previous, old, record, consumed, receipt,
+                                                           runtime_successor=runtime_successor)
                     if advanced else native._closed_bytes(receipt, old, record, consumed)
                 )
                 if consumed != native._consumed_bytes(previous, old, record) or closed != expected_closed or len(
@@ -256,7 +273,7 @@ def rotate_stopped_product_native_launch(selection, receipt):
                     raise PermissionError("old consumed launch closure unconfirmed")
                 forbidden.update((consumed_id, closed_id))
                 if advanced:
-                    current_ids = native._hold_catalog_successor(control, selection, receipt, held)
+                    current_ids = native._hold_catalog_successor(control, selection, receipt, held, runtime_successor=runtime_successor)
                     if forbidden & current_ids:
                         raise PermissionError("Catalog successor control aliases prior launch")
                     forbidden.update(current_ids)
@@ -269,7 +286,8 @@ def rotate_stopped_product_native_launch(selection, receipt):
                     receipt.static_snapshot_sha256
                 ):
                     raise PermissionError("Catalog successor Static differs from verified final generation")
-            _spent_grants(selection, receipt, control, held, site, old)
+            if not selection.additive:
+                _spent_grants(selection, receipt, control, held, site, old)
             archive = profile / f"product-native-launch-{old}-retired.json"
             _absent(control, archive)
             fresh = token_hex(16)
@@ -299,4 +317,45 @@ def rotate_stopped_product_native_launch(selection, receipt):
         readback, new_readback_id = _read(control, ticket, held)
         if readback != replacement or new_id != new_readback_id:
             raise PermissionError("new launch ticket identity changed")
+        return fresh
+
+def stage_first_additive_runtime_launch(selection, receipt):
+    """Trusted Product child startup after protected roster selection.
+
+    Never overwrite or recreate an uncertain prior launch. Guard and both
+    READY markers are verified before any protected ticket publication.
+    """
+    if (not selection.additive or receipt.primary_site_id is None or selection.site_id != receipt.site_id):
+        raise PermissionError("first additive runtime launch requires explicit protected roster entry")
+    profile = selection.location.directory
+    with _protected_profile(profile) as control, ExitStack() as held:
+        if (control.volume_id, control.file_id) != (selection.location.volume_id, selection.location.file_id):
+            raise PermissionError("additive launch CONTROL identity changed")
+        ticket = profile / native._FILENAME
+        _absent(control, ticket)
+        # A missing ticket with any earlier launch evidence is ambiguous,
+        # not permission to regenerate a session.
+        if any(profile.glob("product-native-launch-*")):
+            raise PermissionError("additive native launch predecessor evidence exists")
+        stopped = held.enter_context(ExitStack())
+        stopped.enter_context(_stopped_data(receipt))
+        fresh = token_hex(16)
+        issued = int(time())
+        record = dict(kind=native._KIND, schema=1, site_id=str(receipt.site_id),
+                      root_volume_id=receipt.root_volume_id, root_file_id=receipt.root_file_id,
+                      ready_marker_sha256=receipt.ready_marker_sha256, static_snapshot_sha256=receipt.static_snapshot_sha256,
+                      launch_id=fresh, issued_at_unix=issued, expires_at_unix=issued+900)
+        payload = native._canonical(record)
+        with ExitStack() as writer:
+            handle, identity = _create_file(control, ticket, writer, {control.file_id, receipt.root_file_id})
+            _write_marker_handle(handle, payload)
+            control.api.rewind(handle)
+            if control.api.read_snapshot(handle, control.api.snapshot_length(handle, native._LIMIT)) != payload:
+                raise PermissionError("first additive launch write unconfirmed")
+            # Do not let a second child consume the ticket while our own
+            # startup guard is still held.
+            stopped.close()
+        raw, actual = _read(control, ticket, held)
+        if identity != actual or raw != payload:
+            raise PermissionError("first additive launch publication unconfirmed")
         return fresh
