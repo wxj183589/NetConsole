@@ -217,6 +217,23 @@ describe('ConfigCollectionView mounted workflow', () => {
     Reflect.deleteProperty(window, 'netconsoleDesktop')
   })
 
+  it('supports collapsing only the device selection panel', async () => {
+    const wrapper = await mountView()
+    const toggle = wrapper.get('button[aria-controls="config-device-selection"]')
+    expect(toggle.attributes('aria-expanded')).toBe('true')
+    expect(source).toContain('v-show="!devicePanelCollapsed"')
+
+    await toggle.trigger('click')
+    expect(toggle.attributes('aria-expanded')).toBe('false')
+    expect(toggle.text()).toContain('展开设备选择')
+    expect(wrapper.find('.snapshot-card').exists()).toBe(true)
+
+    await toggle.trigger('click')
+    expect(toggle.attributes('aria-expanded')).toBe('true')
+    expect(toggle.text()).toContain('收起设备选择')
+    wrapper.unmount()
+  })
+
   it('将未知快照大小显示为缺失值', async () => {
     api.listConfigSnapshots.mockImplementation((deviceId: number) => Promise.resolve(
       deviceId === deviceA.id ? [{ ...snapshotA, size_bytes: null }] : [snapshotB],
