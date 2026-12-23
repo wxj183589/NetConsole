@@ -131,3 +131,22 @@ def test_native_trackside_excel_create_new_preserves_original(inventory, control
         assert workbook["轨旁AP业务"].max_row == result.row_count + 1
     finally:
         workbook.close()
+
+
+def test_workbook_retains_native_switch_link_rx_and_independent_timestamp(inventory):
+    from test_v2_persistent_trackside_ap import publish_trackside_switch_port
+
+    _, scope, *_ = inventory
+    publish_trackside_switch_port(inventory, ports=[{
+        "interface_name": "GE1/0/1", "link_status": "UP", "rx_power": "-2.10",
+    }])
+    result = export.build_trackside_ap_workbook(scope, launch_id=_LAUNCH)
+    workbook = load_workbook(BytesIO(result.data), data_only=True)
+    try:
+        row = list(workbook["轨旁AP业务"].values)[1]
+        assert (row[4], row[7], row[8], row[11]) == ("UP", -2.1, "未知", "103")
+        evidence = list(workbook["观测证据"].values)
+        assert evidence[0][-1] == "交换机端口观测时间（Unix ns）"
+        assert evidence[1][-3:] == ("100", "101", "103")
+    finally:
+        workbook.close()

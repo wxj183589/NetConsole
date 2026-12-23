@@ -255,3 +255,81 @@ def test_exact_switch_detail_identity_disambiguates_management_address_observati
     _publish_verified_switch_lldp(scope, (switch, backup, source, generation, 102, "c"*64, data))
     newest = read_trackside_ap_business(scope)["items"][0]
     assert newest["switch_address_id"] == backup and newest["lldp_observed_at_ns"] == "102"
+
+
+def publish_trackside_switch_port(inventory, *, ports, stamp=103, task=901, backup=False):
+    from netconsole.repositories.v2_persistent_switch_ports import publish_switch_port_snapshot
+
+    site, scope, ap, _, _, _, source, *_ = inventory
+    current = next(row for row in read_trackside_ap_business(scope)["items"] if row["fit_ap_id"] == ap)
+    switch = current["switch_device_id"]
+    address = current["switch_address_id"]
+    if backup:
+        address = site.register_management_address(switch, "BACKUP", "192.0.2.99")
+    with closing(site._open("static")) as db:
+        generation = db.execute("SELECT max(generation_id) FROM source_generations WHERE source_id=?", (source,)).fetchone()[0]
+    return publish_switch_port_snapshot(
+        scope, task_id=task, session_id=task + 1, device_id=switch, address_id=address,
+        source_id=source, generation_id=generation, observed_at_ns=stamp, evidence="d"*64, ports=ports,
+    )
+
+
+def test_current_native_port_fact_projects_only_exact_unique_verified_switch_address_and_interface(inventory):
+    site, scope, ap, missing, *_ = inventory
+    rows = [
+        {"interface_name": "GigabitEthernet1/0/1", "link_status": "UP", "rx_power": "0",
+         "neighbor_ip": "192.0.2.21", "neighbor_mac": "aabb.ccdd.eeff"},
+        {"interface_name": "GigabitEthernet1/0/2", "link_status": "DOWN", "rx_power": "-99"},
+    ]
+    assert publish_trackside_switch_port(inventory, ports=rows) == 2
+    # A newer snapshot at another management address must never supply this row.
+    publish_trackside_switch_port(inventory, ports=[rows[0] | {"rx_power": "-55"}], backup=True, stamp=105, task=903)
+    before = {p.name: p.read_bytes() for p in site.directory.glob("*.sqlite3")}
+    app = FastAPI()
+    app.add_middleware(DesktopSessionMiddleware, token=_TOKEN)
+    install_persistent_trackside_ap_route(app, scope, _LAUNCH)
+    with TestClient(app) as client:
+        result = client.get(_PATH, params={"site_id": str(site.site_id), "requested_launch_id": _LAUNCH},
+                            headers={DESKTOP_SESSION_HEADER: _TOKEN})
+        assert result.status_code == 200
+        current, absent = result.json()["items"]
+        assert current["fit_ap_id"] == ap and absent["fit_ap_id"] == missing
+        assert (current["link_status"], current["switch_rx_power"], current["switch_port_observed_at_ns"]) == ("UP", 0, "103")
+        assert (current["updated_at"], current["lldp_observed_at_ns"], current["ap_optical_observed_at_ns"]) == ("103", "100", "101")
+        assert current["switch_optical_status"] is None
+        assert absent["link_status"] is absent["switch_rx_power"] is absent["switch_port_observed_at_ns"] is None
+    assert before == {p.name: p.read_bytes() for p in site.directory.glob("*.sqlite3")}
+
+
+@pytest.mark.parametrize("ports,stamp", [
+    ([{"interface_name": "GE1/0/1", "link_status": "UP", "rx_power": "-4.5"}], 99),
+    ([{"interface_name": "GE1/0/2", "link_status": "UP", "rx_power": "-4.5"}], 103),
+    ([{"interface_name": "GE1/0/1", "link_status": "UP", "rx_power": "-4.5", "neighbor_ip": "192.0.2.22"}], 103),
+    ([{"interface_name": "GE1/0/1", "link_status": "UP", "rx_power": "-4.5", "neighbor_mac": "11:22:33:44:55:66"}], 103),
+    ([{"interface_name": "GE1/0/1", "link_status": "UP"}, {"interface_name": "GigabitEthernet1/0/1", "link_status": "DOWN"}], 103),
+])
+def test_current_switch_port_projection_rejects_stale_wrong_interface_peer_or_alias_collision(inventory, ports, stamp):
+    _, scope, *_ = inventory
+    publish_trackside_switch_port(inventory, ports=ports, stamp=stamp)
+    row = read_trackside_ap_business(scope)["items"][0]
+    assert row["link_status"] is row["switch_rx_power"] is row["switch_port_observed_at_ns"] is None
+    assert row["association_state"] == "reported_ip_match" and row["ap_rx_power"] == -7.5
+    assert row["updated_at"] == "101"
+
+
+def test_switch_port_invalid_power_generation_and_missing_snapshot_never_fake_current_data(inventory):
+    site, scope, _, _, _, _, source, *_ = inventory
+    publish_trackside_switch_port(inventory, ports=[{
+        "interface_name": "GE1/0/1", "link_status": "DOWN", "rx_power": "-12", "status": "no_module",
+    }])
+    row = read_trackside_ap_business(scope)["items"][0]
+    assert (row["link_status"], row["switch_rx_power"], row["switch_port_observed_at_ns"]) == ("DOWN", None, "103")
+    # A malformed optional snapshot must not invalidate separate verified AP/LLDP data.
+    with closing(site._open("dynamic", writable=True)) as db, db:
+        db.execute("UPDATE switch_port_current SET ports_json='{}'")
+    row = read_trackside_ap_business(scope)["items"][0]
+    assert row["link_status"] is row["switch_rx_power"] is None
+    assert row["association_state"] == "reported_ip_match" and row["ap_rx_power"] == -7.5
+    site.enroll_source_generation(source)
+    row = read_trackside_ap_business(scope)["items"][0]
+    assert row["switch_port_observed_at_ns"] is None and row["association_state"] == "not_observed"

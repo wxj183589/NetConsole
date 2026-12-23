@@ -20,6 +20,7 @@ export interface TracksideApBusinessRow {
   ap_optical_state: 'observed' | 'rx_unavailable' | 'ambiguous' | 'not_observed' | 'unavailable'
   lldp_observed_at_ns: string | null
   ap_optical_observed_at_ns: string | null
+  switch_port_observed_at_ns?: string | null
   site: string | null
   device_name: string | null
   switch_vendor: string | null
@@ -106,6 +107,8 @@ export function assertTracksideApPage(
   for (const row of page.items) {
     if (!row) throw new Error('轨旁 AP 记录无效')
     const current = BigInt(tracksideApId(row.fit_ap_id))
+    const portTime = row.switch_port_observed_at_ns ?? null
+    const observedPort = row.link_status !== null || row.switch_rx_power !== null
     if (row.ac_id !== null) tracksideApId(row.ac_id)
     if (row.switch_device_id != null) tracksideApId(row.switch_device_id)
     if (row.switch_address_id != null) tracksideApId(row.switch_address_id)
@@ -121,7 +124,15 @@ export function assertTracksideApPage(
       || ![row.site, row.device_name, row.switch_vendor, row.interface_name, row.link_status, row.ap_mac,
         row.switch_optical_status, row.ap_optical_status].every(nullableText)
       || ![row.switch_rx_power, row.ap_rx_power].every(nullablePower)
-      || row.switch_vendor !== null || row.link_status !== null || row.switch_rx_power !== null
+      || row.switch_vendor !== null
+      || (row.link_status !== null && !['UP', 'DOWN', 'ADM', 'STBY'].includes(row.link_status))
+      || !timestamp(portTime)
+      || (observedPort ? (
+        portTime === null || row.association_state !== 'reported_ip_match' || row.switch_address_id == null
+        || !timestamp(row.lldp_observed_at_ns) || row.lldp_observed_at_ns === null
+        || BigInt(portTime) < BigInt(row.lldp_observed_at_ns)
+        || !timestamp(row.updated_at) || row.updated_at === null || BigInt(row.updated_at) < BigInt(portTime)
+      ) : portTime !== null)
       || row.switch_optical_status !== null || row.ap_optical_status !== null
       || ![row.updated_at, row.lldp_observed_at_ns, row.ap_optical_observed_at_ns].every(timestamp)
       || (row.association_state === 'reported_ip_match'

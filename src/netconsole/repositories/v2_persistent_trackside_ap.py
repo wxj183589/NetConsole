@@ -14,11 +14,16 @@ import sqlite3
 from netconsole.core.v2_integer_identity import encode_id, require_id
 from netconsole.repositories.v2_persistent_fit_ap_optical import _qualify as _qualify_optical
 from netconsole.repositories.v2_persistent_switch_lldp import _qualify as _qualify_lldp
+from netconsole.repositories.v2_persistent_switch_ports import (
+    _CURRENT_COLUMNS as _SWITCH_PORT_COLUMNS, _qualify as _qualify_ports, _read_ports,
+)
+from netconsole.utils.interface_normalize import normalize_interface_name
 
 _MAX_PAGE = 40
 _MAX_EVIDENCE = 1000
 _MAX_ADDRESSES = 512
 _PROOF = re.compile(r"[a-f0-9]{64}")
+_POWER = re.compile(r"[-+]?\d+(?:\.\d+)?")
 _MAC = re.compile(r"(?:[a-fA-F0-9]{2}[:-]){5}[a-fA-F0-9]{2}|(?:[a-fA-F0-9]{4}[-.]){2}[a-fA-F0-9]{4}|[a-fA-F0-9]{12}")
 
 
@@ -74,6 +79,68 @@ def _approved_addresses(static, ids):
         ), _MAX_EVIDENCE))
         if len(result) > _MAX_EVIDENCE:
             raise ValueError("trackside AP address scope exceeds bounded read")
+    return result
+
+
+def _switch_port_evidence(dynamic, site_id, candidates, ambiguous, is_current_switch):
+    """Read only the exact LLDP-selected switch addresses, never a site-wide port scan.
+
+    Port Current is independent of LLDP. Do not attach an older observation to
+    a newer neighbor relation, or an observation that explicitly reports a
+    different peer. The port's physical link and Rx are not AP reachability.
+    """
+    targets = {}
+    for ap, matches in candidates.items():
+        if ap in ambiguous or len(matches) != 1:
+            continue
+        (switch, interface, mac), (stamp, peer, address) = next(iter(matches.items()))
+        if address is not None:
+            targets.setdefault((switch, address), []).append((ap, interface, mac, stamp, peer))
+    if not targets:
+        return {}
+
+    _qualify_ports(dynamic, site_id, "switch_port_current", _SWITCH_PORT_COLUMNS, "dynamic")
+    pairs = sorted(targets)
+    rows = _bounded(dynamic.execute(
+        f"""SELECT device_id,address_id,source_id,generation_id,observed_at_ns,evidence,ports_json
+            FROM switch_port_current
+            WHERE (device_id,address_id) IN ({','.join('(?,?)' for _ in pairs)})""",
+        tuple(value for pair in pairs for value in pair),
+    ), len(pairs))
+    result = {}
+    for row in rows:
+        if not is_current_switch(row):
+            continue
+        # Normalize the same physical interface spelling as both H3C parsers.
+        # An alias collision is not a unique observation.
+        by_interface = defaultdict(list)
+        for port in _read_ports(row[6]):
+            by_interface[normalize_interface_name(port["interface_name"]).casefold()].append(port)
+        for ap, interface, mac, lldp_stamp, peer in targets[row[:2]]:
+            matches = by_interface.get(normalize_interface_name(interface).casefold(), [])
+            if len(matches) != 1 or row[4] < lldp_stamp:
+                continue
+            port = matches[0]
+            if port.get("neighbor_ip") and port["neighbor_ip"] != peer.get("neighbor_ip"):
+                continue
+            reported_mac = port.get("neighbor_mac")
+            if reported_mac and mac and (
+                not _MAC.fullmatch(reported_mac) or not _MAC.fullmatch(mac)
+                or re.sub(r"[^0-9a-f]", "", reported_mac.lower()) != re.sub(r"[^0-9a-f]", "", mac.lower())
+            ):
+                continue
+            link = port.get("link_status")
+            if link not in {"UP", "DOWN", "ADM", "STBY"}:
+                link = None
+            raw_rx = port.get("rx_power")
+            rx = float(raw_rx) if (
+                type(raw_rx) is str and _POWER.fullmatch(raw_rx)
+                and port.get("status") != "no_module"
+            ) else None
+            if rx is not None and not math.isfinite(rx):
+                rx = None
+            if link is not None or rx is not None:
+                result[ap] = row[4], link, rx
     return result
 
 
@@ -175,7 +242,13 @@ def _read_current(static, dynamic, site_id, page):
             and (ap, address) in addresses and (ap, source, generation) in bindings and (ac, source, generation) in bindings
         ):
             reported_optical[ap].append((stamp, rx))
-    return devices, candidates, ambiguous, reported_optical, len([row for row in zero if is_current_switch(row)])
+    try:
+        switch_ports = _switch_port_evidence(dynamic, site_id, candidates, ambiguous, is_current_switch)
+    except (OSError, ValueError, sqlite3.DatabaseError):
+        # An unavailable port snapshot does not invalidate separate LLDP and
+        # AP optical observations.
+        switch_ports = {}
+    return devices, candidates, ambiguous, reported_optical, len([row for row in zero if is_current_switch(row)]), switch_ports
 
 
 def _validate_inventory_filters(ap_name: str | None, station: str | None, station_id: int | None) -> None:
@@ -247,14 +320,14 @@ def read_trackside_ap_business(
         ).fetchall()
         page = rows[:limit]
         facts_available = "dynamic" in site.domains
-        devices, candidates, ambiguous, optical, zero_count = {}, {}, set(), {}, None
+        devices, candidates, ambiguous, optical, zero_count, switch_ports = {}, {}, set(), {}, None, {}
         if facts_available:
             try:
                 with closing(site._open("dynamic")) as dynamic:
                     dynamic.execute("PRAGMA trusted_schema=OFF")
                     dynamic.execute("PRAGMA query_only=ON")
                     dynamic.execute("BEGIN")
-                    devices, candidates, ambiguous, optical, zero_count = _read_current(static, dynamic, site.site_id, page)
+                    devices, candidates, ambiguous, optical, zero_count, switch_ports = _read_current(static, dynamic, site.site_id, page)
             except (OSError, ValueError, sqlite3.DatabaseError):
                 # A failed or unverified Dynamic read is not evidence of zero.
                 # Preserve the available Static inventory without claiming facts.
@@ -277,10 +350,10 @@ def read_trackside_ap_business(
                 mac = reported_mac if reported_mac is not None and _MAC.fullmatch(reported_mac) else None
             if optical_state in {"observed", "rx_unavailable"}:
                 optical_time, rx = optics[0]
-            times = [stamp for stamp in (lldp_time, optical_time) if stamp is not None]
-            # The mature 12 visible fields retain their exact semantics. The
-            # current V2 facts do not prove vendor, link state, switch power or
-            # either optical threshold verdict; those fields are explicitly null.
+            port_time, link, switch_rx = switch_ports.get(ap, (None, None, None)) if facts_available else (None, None, None)
+            times = [stamp for stamp in (lldp_time, optical_time, port_time) if stamp is not None]
+            # Keep independent observation timestamps: physical port status
+            # does not prove AP reachability or threshold alarm state.
             items.append({
                 "fit_ap_id": encode_id(ap), "ac_id": None if ac is None else encode_id(ac),
                 "switch_device_id": None if switch_id is None else encode_id(switch_id),
@@ -289,8 +362,9 @@ def read_trackside_ap_business(
                 "association_state": association, "ap_optical_state": optical_state,
                 "lldp_observed_at_ns": None if lldp_time is None else str(lldp_time),
                 "ap_optical_observed_at_ns": None if optical_time is None else str(optical_time),
+                "switch_port_observed_at_ns": None if port_time is None else str(port_time),
                 "site": org, "device_name": switch_name, "switch_vendor": None, "interface_name": interface,
-                "link_status": None, "ap_mac": mac, "ap_name": name, "switch_rx_power": None,
+                "link_status": link, "ap_mac": mac, "ap_name": name, "switch_rx_power": switch_rx,
                 "switch_optical_status": None, "ap_rx_power": rx, "ap_optical_status": None,
                 "updated_at": str(max(times)) if times else None,
             })

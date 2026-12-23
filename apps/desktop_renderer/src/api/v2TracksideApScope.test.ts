@@ -51,3 +51,22 @@ it('copies only 12 real business columns with numeric power, exact time and safe
   expect(lines[2][9]).toBe('-3.5')
   expect(tsv).not.toContain(row.fit_ap_id)
 })
+
+it('requires exact LLDP switch/address scope and independent non-older timestamp for switch-side facts', () => {
+  const row: TracksideApBusinessPage['items'][number] = {
+    fit_ap_id: 5, ac_id: 3, switch_device_id: 7, switch_address_id: 9,
+    planning_state: 'not_recorded', association_state: 'reported_ip_match', ap_optical_state: 'not_observed',
+    lldp_observed_at_ns: '101', switch_port_observed_at_ns: '102', ap_optical_observed_at_ns: null,
+    site: 'TEST', device_name: 'switch', switch_vendor: null, interface_name: 'GE1/0/1', link_status: 'UP',
+    ap_mac: null, ap_name: 'AP', switch_rx_power: 0, switch_optical_status: null, ap_rx_power: null,
+    ap_optical_status: null, updated_at: '102',
+  }
+  const current: TracksideApBusinessPage = { ...page, facts_status: 'available', verified_zero_switch_observations: 0, items: [row] }
+  expect(() => assertTracksideApPage(scope, current)).not.toThrow()
+  for (const bad of [
+    { ...row, switch_port_observed_at_ns: null }, { ...row, switch_port_observed_at_ns: '100' },
+    { ...row, switch_address_id: null }, { ...row, link_status: 'arbitrary' },
+    { ...row, updated_at: '101' }, { ...row, switch_rx_power: null, link_status: null },
+  ]) expect(() => assertTracksideApPage(scope, { ...current, items: [bad] })).toThrow()
+  expect(tracksideApPageTsv([row]).split('\r\n')[1].split('\t').slice(4, 8)).toEqual(['UP', '未知', 'AP', '0'])
+})

@@ -806,6 +806,54 @@ describe('TracksideApBusinessView mounted behavior', () => {
     wrapper.unmount()
   })
 
+  it('collects only the approved exact switch-port target in native AP detail and rereads current evidence', async () => {
+    const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
+    const row: NativeRow = {
+      fit_ap_id: '9007199254740995', ac_id: 3, planning_state: 'not_recorded',
+      switch_device_id: '9007199254740997', switch_address_id: '9007199254740998',
+      association_state: 'reported_ip_match', ap_optical_state: 'not_observed',
+      lldp_observed_at_ns: '100', ap_optical_observed_at_ns: null,
+      site: 'TEST station', device_name: 'TEST switch', switch_vendor: null, interface_name: 'GE1/0/1',
+      link_status: null, ap_mac: 'aa:bb:cc:dd:ee:ff', ap_name: 'TEST AP', switch_rx_power: null,
+      switch_optical_status: null, ap_rx_power: null, ap_optical_status: null, updated_at: '100',
+    }
+    const page: NativePage = { site_id: scope.siteId, launch_id: scope.launchId, items: [row], next_cursor: null,
+      facts_status: 'available', verified_zero_switch_observations: 0 }
+    const afterRow: NativeRow = { ...row, link_status: 'UP', switch_rx_power: 0, switch_port_observed_at_ns: '102', updated_at: '102' }
+    nativeApi.getTracksideApBusinessPage.mockResolvedValueOnce(page).mockResolvedValue({ ...page, items: [afterRow] })
+    nativeApi.getIntegerCatalogDevice.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId,
+      device: { device_id: row.fit_ap_id, name: row.ap_name, kind: 'fit_ap', retired: false, org_id: 1 },
+      controller_id: 3, addresses: { items: [], has_more: false, next_cursor: null }, ports: { items: [], has_more: false, next_cursor: null } })
+    nativeApi.listIntegerCatalogOrganizations.mockResolvedValue({ site_id: scope.siteId, launch_id: scope.launchId, items: [], has_more: false })
+    platformMocks.v2NativeCollectionScopes = [{ operation: 'switch-port-inventory', deviceId: String(row.switch_device_id), addressId: String(row.switch_address_id) }]
+    platformMocks.hostType = 'electron'
+    platformMocks.runtimeBinding = scope
+    platformMocks.requestV2NativeCollection.mockResolvedValue({ status: 'observed' })
+    setSiteContextMode('v2-product')
+    setActiveSiteContext({ site_id: scope.siteId, revision: scope.launchId })
+    const wrapper = mount(TracksideApBusinessView, { global: { directives: { loading: () => undefined }, stubs: {
+      ...ElementStubs, NcDataTable: NcDataTableStub, NcMultiValueFilter: NcMultiValueFilterStub,
+      V2CollectionHistoryPanel: defineComponent({ props: { operation: String }, template: '<div>{{ operation }}</div>' }),
+      NcFloatingWindow: defineComponent({ props: { modelValue: Boolean, title: String }, template: '<div v-if="modelValue"><h2>{{ title }}</h2><slot /></div>' }),
+    } } })
+    await flushPromises()
+    await buttons(wrapper, 'TEST AP')[0].trigger('click')
+    await flushPromises()
+    expect(buttons(wrapper, '采集当前 LLDP')).toHaveLength(0)
+    expect(wrapper.text()).not.toContain('已核实交换机端口观测：链路 UP')
+    await buttons(wrapper, '采集交换机端口')[0].trigger('click')
+    await flushPromises()
+    expect(platformMocks.requestV2NativeCollection).toHaveBeenCalledExactlyOnceWith({
+      operation: 'switch-port-inventory', deviceId: String(row.switch_device_id), addressId: String(row.switch_address_id),
+    })
+    expect(nativeApi.getTracksideApBusinessPage).toHaveBeenCalledTimes(2)
+    expect(wrapper.text()).toContain('已核实交换机端口观测：链路 UP · 收光 0 dBm')
+    expect(wrapper.text()).toContain('SWITCH_PORT_INVENTORY')
+    expect(api.startTracksideApUpdate).not.toHaveBeenCalled()
+    expect(api.listTracksideApBusiness).not.toHaveBeenCalled()
+    wrapper.unmount()
+  })
+
   it('opens native AP business detail and re-reads persisted optical and LLDP evidence when returning from the native menus', async () => {
     const scope = { siteId: '9007199254740993', launchId: 'a'.repeat(32) }
     const row: NativeRow = {

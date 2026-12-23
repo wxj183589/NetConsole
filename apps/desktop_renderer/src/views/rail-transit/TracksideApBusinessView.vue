@@ -278,6 +278,7 @@ const nativeLldpError = ref('')
 const nativeCollectionBusy = ref(false)
 const nativeCollectionError = ref('')
 const nativeLldpHistoryRevision = ref(0)
+const nativeSwitchPortHistoryRevision = ref(0)
 const nativeHistorySiteId = computed(() => nativeScope.value?.siteId || '')
 const nativeHistoryLaunchId = computed(() => nativeScope.value?.launchId || '')
 const nativeLldpOpened = ref(false)
@@ -544,6 +545,32 @@ async function collectNativeSwitchLldp(): Promise<void> {
     await refreshNativeBusinessAfterCollection()
   } catch (cause) {
     nativeCollectionError.value = cause instanceof Error ? cause.message : '交换机 LLDP 采集失败。'
+  } finally {
+    nativeCollectionBusy.value = false
+  }
+}
+async function collectNativeSwitchPort(): Promise<void> {
+  const row = nativeDetailRow.value
+  const key = nativeScopeKey.value
+  if (nativeCollectionBusy.value || !key || row?.switch_device_id == null || row.switch_address_id == null) return
+  const deviceId = tracksideApId(row.switch_device_id)
+  const addressId = tracksideApId(row.switch_address_id)
+  if (!canRequestV2NativeCollection('switch-port-inventory', deviceId, addressId)) {
+    nativeCollectionError.value = '当前交换机端口不在已批准的一次采集范围内。'
+    return
+  }
+  nativeCollectionBusy.value = true
+  nativeCollectionError.value = ''
+  try {
+    const result = await requestV2NativeCollection({ operation: 'switch-port-inventory', deviceId, addressId })
+    if (key !== nativeScopeKey.value || !pageActive.value) return
+    if (result.status === 'observed') ElMessage.success('交换机端口原始数据已保存，当前事实已发布。')
+    else if (result.status === 'raw_only') ElMessage.warning('交换机端口原始数据已保存，但当前事实尚未发布。')
+    else throw new Error(result.status === 'unconfirmed' ? '采集结果尚未确认，请勿重复操作。' : '交换机端口采集失败，未发布当前事实。')
+    nativeSwitchPortHistoryRevision.value += 1
+    await refreshNativeBusinessAfterCollection()
+  } catch (cause) {
+    if (key === nativeScopeKey.value && pageActive.value) nativeCollectionError.value = cause instanceof Error ? cause.message : '交换机端口采集失败。'
   } finally {
     nativeCollectionBusy.value = false
   }
@@ -2045,7 +2072,7 @@ onBeforeUnmount(() => {
       </div>
     </header>
     <section class="scope-summary">
-      <span>包含已登记 FIT-AP 及已验证事实，不要求区间规划。</span>
+      <span>包含已登记 FIT-AP 及已验证事实，不要求区间规划。交换机端口链路及收光为独立观测，不代表 AP 在线率。</span>
       <span>在 AP 详情页对已批准目标执行单任务采集，Excel 导出使用「文件」菜单。返回后读取实际发布的数据；全站批量更新、工程编辑、在线统计和 WPS 同步仍不可用。</span>
     </section>
     <section class="kpi-strip" data-testid="native-trackside-inventory-summary">
@@ -2106,6 +2133,14 @@ onBeforeUnmount(() => {
         <p>站点：{{ nativeDetailRow.site || '未知' }} · {{ nativeDetailRow.planning_state === 'segment_recorded' ? '已登记区间资料' : '未登记区间资料' }}</p>
         <p v-if="nativeDetailRow.association_state === 'reported_ip_match'">已验证 LLDP 关联：{{ nativeDetailRow.device_name }} / {{ nativeDetailRow.interface_name }} · MAC {{ nativeDetailRow.ap_mac || '未知' }}</p>
         <p v-else>没有可确认的当前 LLDP 关联，不推断设备离线。</p>
+        <p v-if="nativeDetailRow.switch_port_observed_at_ns">已核实交换机端口观测：链路 {{ nativeDetailRow.link_status ?? '未知' }} · 收光 {{ opticalPower(nativeDetailRow.switch_rx_power) }} dBm · {{ nativeTime(nativeDetailRow.switch_port_observed_at_ns) }}。不代表 AP 在线。</p>
+
+        <el-button v-if="nativeDetailRow.switch_device_id != null && nativeDetailRow.switch_address_id != null && canRequestV2NativeCollection('switch-port-inventory', String(nativeDetailRow.switch_device_id), String(nativeDetailRow.switch_address_id))" type="primary" :loading="nativeCollectionBusy" :disabled="nativeCollectionBusy" @click="collectNativeSwitchPort">采集交换机端口</el-button>
+        <V2CollectionHistoryPanel
+          v-if="nativeHistorySiteId && nativeDetailRow.switch_device_id != null && nativeDetailRow.switch_address_id != null && (nativeDetailRow.switch_port_observed_at_ns || canRequestV2NativeCollection('switch-port-inventory', String(nativeDetailRow.switch_device_id), String(nativeDetailRow.switch_address_id)))"
+          :key="`trackside-switch-port-${nativeDetailRow.switch_device_id}-${nativeDetailRow.switch_address_id}-${nativeSwitchPortHistoryRevision}`"
+          :site-id="nativeHistorySiteId" :launch-id="nativeHistoryLaunchId" operation="SWITCH_PORT_INVENTORY"
+          :device-id="nativeDetailRow.switch_device_id" :address-id="nativeDetailRow.switch_address_id" />
         <el-button v-if="nativeDetailRow.switch_address_id != null" :disabled="nativeLldpLoading" @click="loadNativeLldp()">查看交换机 LLDP</el-button>
         <el-button v-if="nativeDetailRow.switch_device_id != null && nativeDetailRow.switch_address_id != null && canRequestV2NativeCollection('switch-lldp', String(nativeDetailRow.switch_device_id), String(nativeDetailRow.switch_address_id))" type="primary" :loading="nativeCollectionBusy" :disabled="nativeCollectionBusy" @click="collectNativeSwitchLldp">采集当前 LLDP</el-button>
         <p v-else-if="nativeDetailRow.association_state === 'reported_ip_match'">有已验证关联，但未确认唯一观测地址，不能打开交换机邻居。</p>
