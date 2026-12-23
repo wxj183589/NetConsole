@@ -26,7 +26,7 @@ def _canonical(value: dict) -> bytes:
 
 
 @contextmanager
-def _hold_launch_record(selection, receipt):
+def _hold_launch_record(selection, receipt, *, current_receipt=None):
     """Read one native launch record for an independently enrolled site.
 
     Only the launch lifecycle accepts additive receipts. Existing operation
@@ -36,10 +36,14 @@ def _hold_launch_record(selection, receipt):
         with _hold_product_grant(selection, receipt, filename=_FILENAME, kind=_KIND, fields=_FIELDS) as result:
             yield result
         return
+    current_receipt = receipt if current_receipt is None else current_receipt
     if (type(selection) is not ApprovedCatalogSelection or type(receipt) is not ApprovedCatalogReceipt
+            or type(current_receipt) is not ApprovedCatalogReceipt
+            or replace(receipt,ready_marker_sha256=current_receipt.ready_marker_sha256,
+                       static_snapshot_sha256=current_receipt.static_snapshot_sha256)!=current_receipt
             or selection.site_id != receipt.site_id or receipt.primary_site_id is None
             or read_approved_catalog_receipt(selection.location, expected_site_id=receipt.site_id,
-                                            expected_site_schema=receipt.site_schema, additive=True) != receipt):
+                                            expected_site_schema=receipt.site_schema, additive=True) != current_receipt):
         raise PermissionError("additive native launch enrollment differs")
     with _protected_profile(selection.location.directory) as control, ExitStack() as held:
         if (control.volume_id, control.file_id) != (selection.location.volume_id, selection.location.file_id):
@@ -95,7 +99,7 @@ def _catalog_successor_closed_bytes(receipt, launch, record, consumed, successor
                    static_snapshot_sha256=successor.static_snapshot_sha256) != successor
         or not _hex(successor.ready_marker_sha256, 64) or not _hex(successor.static_snapshot_sha256, 64)
         or successor.ready_marker_sha256 == receipt.ready_marker_sha256
-        or successor.static_snapshot_sha256 == receipt.static_snapshot_sha256
+        or not runtime_successor and successor.static_snapshot_sha256 == receipt.static_snapshot_sha256
     ):
         raise PermissionError("Catalog successor differs from exact original identity or generation")
     return _canonical({
@@ -120,12 +124,14 @@ def _hold_catalog_successor(control, selection, successor, held, *, runtime_succ
         raise PermissionError("Catalog successor control identities alias")
     current = _parse(
         control.api.read_snapshot(receipt_handle, control.api.snapshot_length(receipt_handle, _MAX_MARKER)),
-        selection.location, selection.site_id, _SCHEMA_VERSION,
+        selection.location, selection.site_id, _SCHEMA_VERSION, additive=selection.additive,
     )
     if current != successor:
         raise PermissionError("Catalog successor receipt changed after native publication")
     if runtime_successor:
         return {receipt_id}
+    if selection.additive:
+        raise PermissionError("additive Catalog successor requires confirmed runtime writer")
     grant_handle, grant_id = _pin_raw_object(control, profile / _GRANT, held)
     if grant_id in identities:
         raise PermissionError("Catalog successor write grant aliases identity")
@@ -141,7 +147,9 @@ def persist_product_native_launch_closed(selection, receipt, launch_id, *, catal
     No operator command or renderer route issues this proof. A missing,
     malformed or incomplete consumed marker must never certify clean closure.
     """
-    with _hold_launch_record(selection, receipt) as (
+    if selection.additive and catalog_successor is not None and not runtime_successor:
+        raise PermissionError("additive Catalog close requires confirmed runtime successor")
+    with _hold_launch_record(selection, receipt, **({"current_receipt":catalog_successor} if selection.additive and catalog_successor is not None else {})) as (
         record, control,
     ), ExitStack() as readers:
         if (

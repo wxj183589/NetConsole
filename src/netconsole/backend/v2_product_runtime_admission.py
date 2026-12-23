@@ -274,15 +274,13 @@ class ProductRuntimeAdmission:
 
     @contextmanager
     def hold_static_mutation(self):
-        """Primary-only exact native writer reservation without pinning READY read-only.
+        """Exact selected-site native writer reservation without pinning READY read-only.
 
         The normal collector reservation pins READY against writes, so it
         cannot publish a Static generation. Keep the same exact index/root
         identity checks and exclusive native guard, but let the catalog
         writer hold the marker's own exclusive writable handle.
         """
-        if self._receipt.primary_site_id is not None or self._selection.additive:
-            raise PermissionError("ordinary metadata mutation requires the enrolled primary")
         with self.hold_identity(verify_exit=False), pin_persistent_windows_root(self.enrollment.root) as root, ExitStack() as held:
             self._check_root(root)
             directory = self.enrollment.root / str(self.enrollment.site_id)
@@ -299,7 +297,7 @@ class ProductRuntimeAdmission:
             yield
 
     def accept_static_successor(self, previous, successor):
-        """Renew only a fully published and independently re-read primary generation."""
+        """Renew only the selected fully published and independently re-read generation."""
         from hashlib import sha256
         from netconsole.backend.v2_persistent_catalog_writer import _static_snapshot
         from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
@@ -308,27 +306,34 @@ class ProductRuntimeAdmission:
         if (
             previous != self._receipt or type(successor) is not ApprovedCatalogReceipt
             or (successor.root, successor.root_volume_id, successor.root_file_id, successor.site_id,
-                successor.site_schema, successor.primary_site_id) != (
+                successor.site_schema, successor.primary_site_id, successor.primary_ready_marker_sha256) != (
                 previous.root, previous.root_volume_id, previous.root_file_id, previous.site_id,
-                previous.site_schema, None)
+                previous.site_schema, previous.primary_site_id, previous.primary_ready_marker_sha256)
             or read_approved_catalog_receipt(
                 self._selection.location, expected_site_id=previous.site_id, expected_site_schema=_SCHEMA_VERSION,
+                additive=self._selection.additive,
             ) != successor
         ):
             raise PermissionError("ordinary metadata successor enrollment differs")
-        renewed = TrustedV2CatalogEnrollment(
-            successor.root, successor.site_id, successor.ready_marker_sha256, successor.root_volume_id,
-            successor.root_file_id, successor.static_snapshot_sha256,
-        )
-        with pin_persistent_windows_root(successor.root) as root, ExitStack() as held:
+        renewed = replace(self.enrollment, approved_ready_marker_sha256=successor.ready_marker_sha256,
+                          approved_snapshot_sha256=successor.static_snapshot_sha256)
+        from contextlib import nullcontext
+        from netconsole.backend.v2_persistent_catalog_writer import hold_additive_writer_anchor
+        from netconsole.repositories.v2_persistent_catalog import _ADDITIVE_MARKER
+        anchor_context = hold_additive_writer_anchor(self._selection,successor,renewed) if self._selection.additive else nullcontext()
+        with anchor_context, pin_persistent_windows_root(successor.root) as root, ExitStack() as held:
             self._check_root(root)
-            marker, _ = _pin_raw_object(root, successor.root / ".netconsole-v2-persistent", held)
+            selected_marker = successor.root / str(successor.site_id) / _ADDITIVE_MARKER if self._selection.additive else successor.root / ".netconsole-v2-persistent"
+            marker, _ = _pin_raw_object(root, selected_marker, held)
             raw = root.api.read_snapshot(marker, root.api.snapshot_length(marker, _MAX_MARKER))
             _ready_marker(renewed, raw, root.volume_id, root.file_id)
+            if self._pin_index(root,successor.root/str(successor.site_id)/"static.sqlite3",held)!=self.pins.static_file_id:
+                raise PermissionError("ordinary metadata successor native Static identity differs")
             if sha256(_static_snapshot(PersistentIntegerSite(successor.root, successor.site_id))).hexdigest() != successor.static_snapshot_sha256:
                 raise PermissionError("ordinary metadata successor Static digest differs")
-        from netconsole.backend.v2_product_primary_anchor import publish_primary_static_successor
-        publish_primary_static_successor(self._selection, previous, successor)
+        if not self._selection.additive:
+            from netconsole.backend.v2_product_primary_anchor import publish_primary_static_successor
+            publish_primary_static_successor(self._selection, previous, successor)
         self._receipt = successor
         self.enrollment = renewed
         guard_id = self.pins.reservation.guard_file_id
@@ -337,13 +342,15 @@ class ProductRuntimeAdmission:
         ))
 
     def metadata_writer(self):
-        from netconsole.backend.v2_persistent_catalog_writer import PersistentCatalogWriteOwner
+        from netconsole.backend.v2_persistent_catalog_writer import PersistentCatalogWriteOwner, hold_additive_writer_anchor
         from netconsole.backend.v2_product_primary_anchor import validate_primary_dependents
 
-        if self._receipt.primary_site_id is not None or self._selection.additive:
-            raise PermissionError("ordinary metadata mutation requires enrolled primary")
         try:
-            validate_primary_dependents(self._selection, self._receipt)
+            if self._selection.additive:
+                with hold_additive_writer_anchor(self._selection,self._receipt,self.enrollment):
+                    pass
+            else:
+                validate_primary_dependents(self._selection, self._receipt)
         except (OSError, ValueError, RuntimeError) as exc:
             raise PermissionError("primary dependent site proof unavailable") from exc
         return PersistentCatalogWriteOwner(self.enrollment, self._selection, self._receipt, self.launch_id)

@@ -151,7 +151,6 @@ def _ticket_predecessor(raw, receipt):
         )
         if (
             previous.ready_marker_sha256 == receipt.ready_marker_sha256
-            or previous.static_snapshot_sha256 == receipt.static_snapshot_sha256
         ):
             raise PermissionError("Catalog predecessor generation is not a verified successor")
         return _ticket(raw, previous), previous
@@ -243,8 +242,6 @@ def rotate_stopped_product_native_launch(selection, receipt, *, verified_primary
             raw = control.api.read_snapshot(handle, control.api.snapshot_length(handle, native._LIMIT))
             record, previous = _ticket_predecessor(raw, receipt)
             advanced = previous != receipt
-            if selection.additive and advanced:
-                raise PermissionError("additive catalog successor not yet supported")
             old = record["launch_id"]
             consumed_path = profile / f"product-native-launch-{old}-consumed.proof"
             closed_path = profile / f"product-native-launch-{old}-closed.proof"
@@ -260,6 +257,8 @@ def rotate_stopped_product_native_launch(selection, receipt, *, verified_primary
                 runtime_successor = advanced and closed == native._catalog_successor_closed_bytes(
                     previous, old, record, consumed, receipt, runtime_successor=True,
                 )
+                if advanced and selection.additive and not runtime_successor:
+                    raise PermissionError("additive Catalog rotation requires runtime successor proof")
                 expected_closed = (
                     native._catalog_successor_closed_bytes(previous, old, record, consumed, receipt,
                                                            runtime_successor=runtime_successor)

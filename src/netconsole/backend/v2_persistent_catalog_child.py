@@ -1532,7 +1532,7 @@ def serve_from_parent(
                         result = probe()
                     shutdown_confirmed = result == "closed"
                     capture = getattr(app.state, "capture_catalog_successor", None)
-                    if shutdown_confirmed and approved_launch is not None and callable(capture):
+                    if shutdown_confirmed and (approved_launch is not None or additive_runtime_launch is not None) and callable(capture):
                         catalog_successor = capture()
                         catalog_successor_is_runtime = bool(getattr(app.state, "catalog_successor_is_runtime", False))
             if not server.started:
@@ -1557,7 +1557,8 @@ def serve_from_parent(
                 pass
         if additive_runtime_launch is not None and shutdown_confirmed:
             try:
-                persist_product_native_launch_closed(additive_runtime_selection, receipt, additive_runtime_launch)
+                persist_product_native_launch_closed(additive_runtime_selection, receipt, additive_runtime_launch,
+                    **({"catalog_successor":catalog_successor,"runtime_successor":True} if catalog_successor is not None and catalog_successor_is_runtime else {}))
             except (OSError, RuntimeError, ValueError, TypeError):
                 pass
         if copy_request_id is not None:

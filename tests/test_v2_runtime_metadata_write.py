@@ -664,3 +664,107 @@ def test_additive_writer_anchor_holds_primary_and_roster_without_locking_selecte
         finally: unknown.rmdir()
         verify()
     assert all(path.read_bytes()==raw for path,raw in before.items())
+
+
+def _additive_runtime(admitted, monkeypatch):
+    from netconsole.backend import v2_product_native_launch as native, v2_product_launch_rotation as rotation
+    secondary, marker, roster, _ = _registered_secondary(admitted,monkeypatch)
+    operator=admitted.control.parent
+    secondary_control=operator/"catalog-control-9"
+    selection=controls.ApprovedCatalogSelection(
+        controls.TrustedCatalogReceiptLocation(secondary_control,secondary.root_volume_id,"6"*32),9,True)
+    (operator/"catalog-selection.json").write_bytes(b"isolated primary selection")
+    monkeypatch.setattr(controls,"read_fixed_catalog_selection",lambda *_:admitted.selection)
+    for module in (writer,local_source,native,rotation):
+        monkeypatch.setattr(module,"_protected_profile",primary_anchor._protected_profile)
+    monkeypatch.setattr(rotation,"pin_persistent_windows_root",writer.pin_persistent_windows_root)
+    monkeypatch.setattr(native,"_write_marker_handle",lambda p,b:p.write_bytes(b))
+    monkeypatch.setattr(rotation,"_write_marker_handle",lambda p,b:p.write_bytes(b))
+    from contextlib import ExitStack
+    @contextmanager
+    def rename_pin(control,path):
+        with ExitStack() as held:
+            yield native._pin_raw_object(control,path,held)
+    monkeypatch.setattr(rotation,"_rename_ticket",rename_pin)
+    monkeypatch.setattr(rotation,"_move_ticket",lambda path,archive:path.rename(archive))
+    with admitted.owner.metadata_writer().open(runtime=admitted.owner) as session:
+        session.mutate(lambda site:site.save_device("primary advanced",kind="switch",org_id=admitted.line,device_id=admitted.device))
+    proof=primary_anchor.verify_primary_anchor_successor(admitted.selection,admitted.owner.static_receipt,secondary)
+    assert proof.current_marker_sha256!=secondary.primary_ready_marker_sha256
+    launch=rotation.stage_first_additive_runtime_launch(selection,secondary,verified_primary_anchor=proof)
+    assert native.consume_product_native_launch(selection,secondary)==launch
+    owner=runtime.ProductRuntimeAdmission(selection,secondary,launch,verified_primary_anchor=proof)
+    return SimpleNamespace(owner=owner,original=secondary,marker=marker,roster=roster,selection=selection,
+                           control=secondary_control,proof=proof,native=native,rotation=rotation,launch=launch)
+
+
+def test_secondary_http_generation_roundtrip_and_real_native_cold_rotation(admitted,monkeypatch):
+    f=_additive_runtime(admitted,monkeypatch)
+    before={p:p.read_bytes() for p in [admitted.marker,admitted.receipt_path,f.roster,
+        *[p for p in admitted.site.directory.rglob("*") if p.is_file()]]}
+    original=f.owner.static_receipt
+    path="/api/v2/integer/catalog/devices/1"
+    params={"site_id":"9"}
+    headers={"x-netconsole-session":"a"*32}
+    payload={"name":"secondary changed","kind":"other","org_id":None}
+    history=f.owner.enrollment.root/"9"/"history.sqlite3"
+    history_before=history.read_bytes()
+    with catalog.open_v2_persistent_catalog(f.owner.enrollment,session_token="a"*32,launch_id=f.launch,
+            runtime_admission=f.owner,live_static_enrollment=f.owner.live_static_enrollment) as app, TestClient(app) as client:
+        assert client.get("/api/v2/integer/ready",headers=headers).json()["metadata_edit_enabled"]
+        assert client.put(path,params={"site_id":"8"},headers=headers,json=payload).status_code==409
+        with f.owner.hold_site():
+            assert client.put(path,params=params,headers=headers,json=payload).status_code==409
+        markers=[]
+        for name,generation in (("secondary changed",1),("second device",2),("second device",2)):
+            reply=client.put(path,params=params,headers=headers,json={**payload,"name":name})
+            assert reply.status_code==200,reply.text
+            value=json.loads(f.marker.read_bytes())
+            assert value["catalog_generation"]==generation
+            assert value["primary_ready_marker_sha256"]==original.primary_ready_marker_sha256
+            markers.append(f.owner.static_receipt.ready_marker_sha256)
+        assert markers[0]!=markers[1] and markers[1]==markers[2] and original.ready_marker_sha256 not in markers
+        assert f.owner.static_receipt.static_snapshot_sha256==original.static_snapshot_sha256
+        assert app.state.probe_owned_shutdown()=="closed"
+        successor=app.state.capture_catalog_successor()
+        assert successor==f.owner.static_receipt and successor!=original
+    f.native.persist_product_native_launch_closed(f.selection,original,f.launch,catalog_successor=successor,runtime_successor=True)
+    fresh=f.rotation.rotate_stopped_product_native_launch(f.selection,successor,verified_primary_anchor=f.proof)
+    assert fresh!=f.launch and f.native.consume_product_native_launch(f.selection,successor)==fresh
+    restarted=runtime.ProductRuntimeAdmission(f.selection,successor,fresh,verified_primary_anchor=f.proof)
+    with restarted.hold_site() as (site,_,__):
+        with site._open("static") as db:
+            assert db.execute("SELECT device_id,name FROM devices").fetchall()==[(1,"second device")]
+    assert history.read_bytes()==history_before
+    assert all(p.read_bytes()==raw for p,raw in before.items())
+
+def test_secondary_uncertain_receipt_publication_stops_only_exact_selected_marker(admitted,monkeypatch):
+    f=_additive_runtime(admitted,monkeypatch)
+    before={p:p.read_bytes() for p in [admitted.marker,admitted.receipt_path,f.roster,
+        *[p for p in admitted.site.directory.rglob("*") if p.is_file()]]}
+    receipt_path=f.control/"catalog-enrollment.json"
+    old_receipt=receipt_path.read_bytes()
+    old_marker=admitted.marker.read_bytes()
+    def uncertain(path,raw):
+        if path==receipt_path:
+            raise OSError("synthetic additive receipt publication failure")
+        path.write_bytes(raw)
+    monkeypatch.setattr(writer,"_write_marker_handle",uncertain)
+    headers={"x-netconsole-session":"a"*32}
+    payload={"name":"preserved committed secondary","kind":"other","org_id":None}
+    with catalog.open_v2_persistent_catalog(f.owner.enrollment,session_token="a"*32,launch_id=f.launch,
+            runtime_admission=f.owner,live_static_enrollment=f.owner.live_static_enrollment) as app, TestClient(app) as client:
+        response=client.put("/api/v2/integer/catalog/devices/1",params={"site_id":"9"},headers=headers,json=payload)
+        assert response.status_code==409
+        assert json.loads(f.marker.read_bytes())["state"]=="INCOMPLETE"
+        assert receipt_path.read_bytes()==old_receipt
+        secondary=foundation.PersistentIntegerSite(admitted.root,9)
+        assert secondary.device(1)==(1,"preserved committed secondary",False)
+        assert not client.get("/api/v2/integer/ready",headers=headers).json()["metadata_edit_enabled"]
+        assert app.state.probe_owned_shutdown()=="closed"
+        with pytest.raises((OSError, ValueError, RuntimeError)):
+            app.state.capture_catalog_successor()
+    assert all(p.read_bytes()==raw for p,raw in before.items())
+    assert admitted.marker.read_bytes()==old_marker
+    with pytest.raises((OSError, ValueError, RuntimeError)):
+        f.rotation.rotate_stopped_product_native_launch(f.selection,f.original,verified_primary_anchor=f.proof)

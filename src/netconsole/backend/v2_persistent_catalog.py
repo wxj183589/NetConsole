@@ -2129,10 +2129,10 @@ def open_v2_persistent_catalog(
         elif runtime_metadata is not None:
             original_runtime_receipt = runtime_metadata.static_receipt
             def capture_runtime_catalog_successor():
-                if shutdown_result != "closed" or runtime_metadata.static_receipt == original_runtime_receipt:
+                if shutdown_result != "closed":
                     return None
                 with runtime_metadata.hold_site():
-                    return runtime_metadata.static_receipt
+                    return runtime_metadata.static_receipt if runtime_metadata.static_receipt != original_runtime_receipt else None
 
             app.state.capture_catalog_successor = capture_runtime_catalog_successor
             app.state.catalog_successor_is_runtime = True
