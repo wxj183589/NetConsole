@@ -520,6 +520,33 @@ it('drills from a real selected receipt time, but never retains previous range a
   wrapper.unmount()
 })
 
+it('keeps an explicit return to the previous interval when the narrowed V2 query fails', async () => {
+  const approved = { ...binding, kind: 'QUICK_PING', deviceId: '17', addressId: '13', role: 'BACKUP', from: '2026-12-21T00:00:00.000Z', before: '2026-12-21T00:15:00.000Z' }
+  mocks.scope.mockResolvedValue(approved)
+  mocks.index.mockResolvedValue({ items: [row], has_more: false, next_cursor: null })
+  const wrapper = open()
+  try {
+    await flushPromises()
+    const click = (label: string) => wrapper.findAll('button').find(item => item.text() === label)!.trigger('click')
+    await click('查询回放'); await flushPromises()
+    await wrapper.get('[aria-label="定位第 1 条已提交记录"]').trigger('click'); await flushPromises()
+    mocks.index.mockRejectedValueOnce(new Error('range unavailable'))
+    await click('查询记录前后30秒'); await flushPromises()
+    expect(mocks.index).toHaveBeenCalledTimes(2)
+    expect(mocks.index.mock.calls[1]?.[0]).toEqual({ ...approved, before: '2026-12-21T00:00:30.123Z' })
+    expect(wrapper.text()).toContain('当前历史范围未获批准或暂不可读')
+    expect(wrapper.find('[aria-label="定位第 1 条已提交记录"]').exists()).toBe(false)
+
+    await click('返回上次查询区间'); await flushPromises()
+    expect(mocks.index).toHaveBeenCalledTimes(3)
+    expect(mocks.index.mock.calls[2]?.[0]).toEqual(approved)
+    expect(wrapper.text()).not.toContain('当前历史范围未获批准或暂不可读')
+    expect(wrapper.find('[aria-label="定位第 1 条已提交记录"]').exists()).toBe(true)
+  } finally {
+    wrapper.unmount()
+  }
+})
+
 it('offers unassociated source only inside verified copy and clears pending results on site switch', async () => {
   mocks.ready.mockResolvedValue({...wire,status:'ready',profile:'persistent-readonly',model:'netconsole-v2-integer',schema_version:1,stopped_copy_readonly:true})
   const cursor = {received_ns:'1797811200000000001',session_id:1,raw_stream_id:2,sequence:3}

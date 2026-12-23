@@ -465,7 +465,12 @@ async function readPage(index: number, after?: HistoryCursor | CopySyslogCursor)
     pageNumber.value = index
     cursors.value[index] = after
     cursors.value.splice(index + 1)
-  } catch { if (historyRequest === controller && current(requested, controller)) { priorQueriedRange.value = undefined; error.value = '当前历史范围未获批准或暂不可读。未改用旧历史。' } }
+  } catch {
+    if (historyRequest === controller && current(requested, controller)) {
+      // Keep the explicit return action; do not fetch or display the previous range automatically.
+      error.value = '当前历史范围未获批准或暂不可读。未改用旧历史。'
+    }
+  }
   finally { if (historyRequest === controller) loading.value = false }
 }
 function query() {
