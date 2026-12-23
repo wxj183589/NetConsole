@@ -1071,7 +1071,12 @@ it('submits multiple AC resource targets once and stops the owned batch through 
     await wrapper.get('[data-testid="native-ac-resource-batch-stop"]').trigger('click')
     await flushPromises()
     expect(mocks.stopAcResourceBatch).toHaveBeenCalledExactlyOnceWith(scope, 'b'.repeat(32), expect.any(AbortSignal))
-    expect(wrapper.get('[data-testid="native-ac-resource-batch-results"]').text()).toContain('已取消')
+    const stoppedResults = wrapper.get('[data-testid="native-ac-resource-batch-results"]').text()
+    expect(stoppedResults).toContain('已取消')
+    expect(stoppedResults).toContain('51')
+    expect(stoppedResults).toContain('61')
+    expect(stoppedResults).toContain('4')
+    expect(stoppedResults).toContain('c'.repeat(64))
   } finally {
     wrapper.unmount()
     setSiteContextMode('legacy')

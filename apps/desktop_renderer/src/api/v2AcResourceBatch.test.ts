@@ -16,7 +16,9 @@ describe('AC/FIT-AP resource batch status API', () => {
   it('keeps the exact integer scope and batch identity for status and stop', async () => {
     mocks.apiRequest.mockResolvedValueOnce(running).mockResolvedValueOnce({ ...running, status: 'cancelled', items: [{ ...item, state: 'cancelled' }] })
     await expect(getAcResourceBatch(scope)).resolves.toEqual(running)
-    await expect(stopAcResourceBatch(scope, batchId)).resolves.toMatchObject({ status: 'cancelled', batch_id: batchId })
+    const stopped = await stopAcResourceBatch(scope, batchId)
+    expect(stopped).toMatchObject({ status: 'cancelled', batch_id: batchId })
+    expect(stopped.items[0]).toMatchObject({ task_id: '51', session_id: '52', fact_count: 4, raw_receipt_sha256: 'c'.repeat(64) })
     const [statusPath, statusOptions] = mocks.apiRequest.mock.calls[0]!
     expect(statusPath).toBe(`/api/v2/integer/catalog/ac-fit-ap-resources/batch/status?site_id=${scope.siteId}&requested_launch_id=${scope.launchId}`)
     expect(statusOptions).toEqual({ signal: undefined, coalesce: false })
