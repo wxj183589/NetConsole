@@ -1318,15 +1318,23 @@ def open_v2_persistent_catalog(
                 "loss": dict(loss),
                 **({"runtime_owner": True, "runtime_admission": application.runtime_admission,
                     "storage": application.storage_snapshot,
+                    "confirmed_facts": application.confirmed_fact_count,
                     "finalization_recovery": application.finalization_recovery}
                    if type(application) is ProductRuntimeSyslog else {}),
             }
 
-        def syslog_readback(application) -> list[dict[str, object]]:
-            facts = application.readback()
+        def syslog_readback(application):
+            if type(application) is ProductRuntimeSyslog:
+                facts, total = application.readback_summary()
+                if type(total) is not int or total < len(facts):
+                    raise ValueError("invalid native Syslog readback total")
+                metadata = {"total_count":total,"has_more":total>len(facts),"coverage":"LATEST_COMMITTED_PREVIEW"}
+            else:
+                facts = application.readback()
+                metadata = {}
             if not isinstance(facts, tuple) or any(not isinstance(item, dict) for item in facts):
                 raise ValueError("invalid trusted Syslog readback")
-            return [dict(item) for item in facts]
+            return [dict(item) for item in facts], metadata
 
         def static_saved_listener() -> dict[str, object]:
             address, port, tcp_enabled, udp_enabled = read_native_syslog_listener_settings(site)
@@ -1366,22 +1374,22 @@ def open_v2_persistent_catalog(
             require_runtime_syslog_request(request)
             with syslog_application_for(response, site_id, launch_id) as application:
                 try:
-                    facts = syslog_readback(application)
+                    facts, metadata = syslog_readback(application)
                 except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
                     raise HTTPException(503, "integer Syslog Facts unavailable", headers=_NO_STORE) from None
             response.headers.update(_NO_STORE)
-            return {**binding, "facts": facts, "count": len(facts)}
+            return {**binding, "facts": facts, "count": len(facts), **metadata}
 
         @app.get("/api/v2/integer/syslog/readback")
         def syslog_readback_route(request: Request, response: Response, site_id: str, launch_id: str) -> dict:
             require_runtime_syslog_request(request)
             with syslog_application_for(response, site_id, launch_id) as application:
                 try:
-                    readback = syslog_readback(application)
+                    readback, metadata = syslog_readback(application)
                 except (OSError, RuntimeError, TypeError, ValueError, sqlite3.DatabaseError):
                     raise HTTPException(503, "integer Syslog readback unavailable", headers=_NO_STORE) from None
             response.headers.update(_NO_STORE)
-            return {**binding, "readback": readback, "count": len(readback)}
+            return {**binding, "readback": readback, "count": len(readback), **metadata}
 
         @app.post("/api/v2/integer/syslog/stop")
         def syslog_stop(request: Request, response: Response, site_id: str, launch_id: str) -> dict:

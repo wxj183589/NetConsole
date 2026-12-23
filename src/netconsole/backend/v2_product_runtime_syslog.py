@@ -106,8 +106,17 @@ class ProductRuntimeSyslog:
     def current_scope(self):
         return self._run.scope if self._run is not None else None
 
+    def readback_summary(self):
+        owner = self._owner
+        return owner.readback_summary() if owner is not None else ((), 0)
+
     def readback(self):
-        return self._owner.readback() if self._owner is not None else ()
+        return self.readback_summary()[0]
+
+    @property
+    def confirmed_fact_count(self):
+        owner = self._owner
+        return owner.confirmed_fact_count if owner is not None else 0
 
     def collection_tasks(self):
         return self._owner.collection_tasks() if self._owner is not None else ()
