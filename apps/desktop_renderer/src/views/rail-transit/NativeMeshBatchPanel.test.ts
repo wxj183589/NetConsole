@@ -8,6 +8,7 @@ import NativeMeshBatchPanel from './NativeMeshBatchPanel.vue'
 const mocks = vi.hoisted(() => ({
   getDetail: vi.fn(),
   start: vi.fn(),
+  recover: vi.fn(),
 }))
 vi.mock('../../api/v2IntegerCatalog', async original => ({
   ...await original<typeof import('../../api/v2IntegerCatalog')>(),
@@ -20,6 +21,7 @@ vi.mock('../../api/v2MeshBatch', async original => ({
 vi.mock('../../platform/runtime', async original => ({
   ...await original<typeof import('../../platform/runtime')>(),
   getRuntimeConfig: () => ({ integerPersistentReadOnly: { siteId: '41', launchId: 'a'.repeat(32) } }),
+  getPlatformAdapter: () => ({ recoverV2NativeCollection: mocks.recover }),
 }))
 
 const ElSelect = defineComponent({
@@ -108,5 +110,42 @@ it('opens the exact MR target in the formal History and Raw path with task ident
     expect(wrapper.text()).toContain('Task 51 · Session 52')
     expect(wrapper.text()).toContain(`Raw ${'c'.repeat(64)}`)
     expect(wrapper.get('[data-testid="history-stub"]').text()).toContain('MR_MESH_LINK 31 41 PRIMARY')
+  } finally { wrapper.unmount() }
+})
+
+it.each([
+  ['ac-mesh-link', 'ac', '1', '21', '192.0.2.1'],
+  ['mr-mesh-link', 'mr', '31', '41', '192.0.2.41'],
+] as const)('confirms %s unconfirmed target drain without retrying', async (operation, kind, deviceId, addressId, address) => {
+  setSiteContextMode('v2-product')
+  setActiveSiteContext({ site_id: '41', revision: 'a'.repeat(32), display_name: 'fixture' })
+  mocks.getDetail.mockResolvedValue({
+    site_id: '41', launch_id: 'a'.repeat(32),
+    device: { device_id: deviceId, name: `${kind}-${deviceId}`, kind, retired: false },
+    addresses: { items: [{ address_id: addressId, role: 'PRIMARY', address }], has_more: false, next_cursor: null },
+  })
+  mocks.start.mockResolvedValue({ status: 'unconfirmed', items: [{
+    device_id: deviceId, address_id: addressId, role: 'PRIMARY', address, status: 'unconfirmed',
+    task_id: '71', session_id: '81', raw_receipt_sha256: 'd'.repeat(64),
+  }] })
+  mocks.recover.mockResolvedValue({ status: 'drained' })
+  const wrapper = shallowMount(NativeMeshBatchPanel, {
+    props: { operation, kind, runtimeMode: true,
+      devices: [{ device_id: deviceId, name: `${kind}-${deviceId}`, kind, org_id: null, retired: false }] },
+    global: { stubs: { ElSelect, ElButton, ElOption, ElAlert: true, ElTag, V2CollectionHistoryPanel: HistoryStub } },
+  })
+  try {
+    await wrapper.findAllComponents(ElSelect)[0]!.vm.$emit('update:modelValue', [deviceId])
+    await flushPromises()
+    await wrapper.find('[data-testid="native-mesh-batch-start"]').trigger('click')
+    await flushPromises()
+    await wrapper.find('[data-testid="native-mesh-batch-recover"]').trigger('click')
+    await flushPromises()
+
+    expect(mocks.recover).toHaveBeenCalledExactlyOnceWith({ operation, deviceId, addressId })
+    expect(mocks.start).toHaveBeenCalledOnce()
+    expect(wrapper.findAllComponents(ElTag).some(tag => tag.text() === 'failed')).toBe(true)
+    expect(wrapper.text()).toContain('Task 71 · Session 81')
+    expect(wrapper.text()).toContain('Raw ' + 'd'.repeat(64))
   } finally { wrapper.unmount() }
 })

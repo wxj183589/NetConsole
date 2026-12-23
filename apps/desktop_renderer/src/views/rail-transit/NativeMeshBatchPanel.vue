@@ -3,7 +3,7 @@ import { computed, ref, watch } from 'vue'
 import { getIntegerCatalogDevice, validIntegerId, type IntegerCatalogDevice, type IntegerCatalogDeviceDetail } from '../../api/v2IntegerCatalog'
 import { startMeshBatch, type V2MeshBatchItemResult, type V2MeshBatchOperation } from '../../api/v2MeshBatch'
 import { activeSiteContext } from '../../stores/siteContext'
-import { getRuntimeConfig } from '../../platform/runtime'
+import { getPlatformAdapter, getRuntimeConfig } from '../../platform/runtime'
 import V2CollectionHistoryPanel from '../devices/V2CollectionHistoryPanel.vue'
 
 const props = withDefaults(defineProps<{
@@ -18,6 +18,7 @@ const addressByDevice = ref<Record<string, string>>({})
 const details = ref<Record<string, IntegerCatalogDeviceDetail>>({})
 const items = ref<V2MeshBatchItemResult[]>([])
 const historyTarget = ref<V2MeshBatchItemResult>()
+const recoveryKey = ref('')
 const resolving = ref(false), busy = ref(false), error = ref(''), feedback = ref('')
 let generation = 0
 let request: AbortController | undefined
@@ -56,6 +57,30 @@ function clearSelectionState() {
 
 function openHistory(item: V2MeshBatchItemResult) {
   if (item.status === 'observed' || item.status === 'raw_only') historyTarget.value = item
+}
+
+async function recover(item: V2MeshBatchItemResult): Promise<void> {
+  if (item.status !== 'unconfirmed' || recoveryKey.value) return
+  const key = `${item.device_id}:${item.address_id}`
+  const adapter = getPlatformAdapter()
+  if (!adapter.recoverV2NativeCollection) {
+    feedback.value = '当前桌面未提供原生排空确认，请通过任务中心停止并核对。'
+    return
+  }
+  recoveryKey.value = key
+  try {
+    const proof = await adapter.recoverV2NativeCollection({
+      operation: props.operation, deviceId: item.device_id, addressId: item.address_id,
+    })
+    if (proof.status !== 'drained') {
+      feedback.value = `${item.address} 仍未确认排空，禁止自动重试。`
+      return
+    }
+    items.value = items.value.map(current => current === item ? { ...current, status: 'failed' as const } : current)
+    feedback.value = `${item.address} 已确认上次采集排空；原 Task/Session/Raw 结果保持不变，可重新发起批量采集。`
+  } finally {
+    recoveryKey.value = ''
+  }
 }
 
 async function loadSelectedDetails(ids: readonly string[]) {
@@ -168,6 +193,7 @@ watch(() => props.devices, () => {
         <span>{{ deviceName(item.device_id) }} · {{ item.address }} · {{ item.role }} · Task {{ item.task_id ?? '—' }} · Session {{ item.session_id ?? '—' }} · Raw {{ item.raw_receipt_sha256 ?? '—' }}</span>
         <el-tag :type="item.status === 'observed' ? 'success' : item.status === 'raw_only' ? 'warning' : 'danger'">{{ item.status }}</el-tag>
         <el-button v-if="item.status === 'observed' || item.status === 'raw_only'" link size="small" data-testid="native-mesh-batch-history" @click="openHistory(item)">读取该目标 History / Raw</el-button>
+        <el-button v-else-if="item.status === 'unconfirmed'" link size="small" data-testid="native-mesh-batch-recover" :disabled="recoveryKey !== ''" @click="recover(item)">确认该目标排空</el-button>
       </div>
     </div>
     <section v-if="historyTarget && historyScope" class="mesh-batch-history" data-testid="native-mesh-batch-history-panel">
