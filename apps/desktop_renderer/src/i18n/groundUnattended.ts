@@ -6,6 +6,7 @@ export const groundUnattendedEn: Record<string, string> = {
   "ground.wmesh.next_failed": "Could not load the next batch. The current page is unchanged; you can retry.",
   "ground.wmesh.read_failed": "Could not read history for the current site. Please retry.",
   "ground.wmesh.next_cancelled": "Stopped loading the next batch. The current page is unchanged.",
+  "ground.history.page_loading": "Loading page {page}…",
   "ground.history.export_pending": "The export is still in progress. If a Save dialog is open, complete or cancel it first.",
   "ground.history.export_failed": "The export did not complete. You can retry.",
   "ground.resident.title": "Resident Heartbeat",

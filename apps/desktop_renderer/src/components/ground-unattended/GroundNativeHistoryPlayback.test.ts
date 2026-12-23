@@ -512,8 +512,13 @@ it('retries the failed history page with its original cursor and clears the retr
   const first = { items: [row], has_more: true, next_cursor: cursor }
   const second = { items: [{ ...row, sequence: 1 }], has_more: false, next_cursor: null }
   mocks.scope.mockResolvedValue(selected)
-  mocks.index.mockResolvedValueOnce(first).mockRejectedValueOnce(new Error('page unavailable'))
-    .mockResolvedValueOnce(second).mockRejectedValueOnce(new Error('previous page unavailable'))
+  let resolveFirst!: (result: typeof first) => void
+  let rejectNext!: (error: Error) => void
+  let resolveRetry!: (result: typeof second) => void
+  mocks.index.mockImplementationOnce(() => new Promise(resolve => { resolveFirst = resolve }))
+    .mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectNext = reject }))
+    .mockImplementationOnce(() => new Promise(resolve => { resolveRetry = resolve }))
+    .mockRejectedValueOnce(new Error('previous page unavailable'))
   const wrapper = open()
   try {
     await flushPromises()
@@ -522,11 +527,22 @@ it('retries the failed history page with its original cursor and clears the retr
       await flushPromises()
     }
     const retry = '[data-testid="native-history-page-retry"]'
+    const loading = () => wrapper.get('[data-testid="native-history-page-loading"]').text()
     await click('查询回放')
+    expect(loading()).toBe('正在读取第 1 页…')
+    resolveFirst(first); await flushPromises()
+    expect(loading()).toBe('')
     await click('下一页')
+    expect(loading()).toBe('正在读取第 2 页…')
     expect(wrapper.find('[aria-label="定位第 1 条已提交记录"]').exists()).toBe(false)
+    rejectNext(new Error('page unavailable')); await flushPromises()
+    expect(loading()).toBe('')
     expect(mocks.index).toHaveBeenCalledTimes(2)
     await wrapper.get(retry).trigger('click'); await flushPromises()
+    expect(loading()).toBe('正在读取第 2 页…')
+    expect(wrapper.find(retry).exists()).toBe(false)
+    resolveRetry(second); await flushPromises()
+    expect(loading()).toBe('')
     expect(mocks.index).toHaveBeenCalledTimes(3)
     expect(mocks.index.mock.calls.slice(1).map(([scope, options]) => [scope, options.after])).toEqual([[selected, cursor], [selected, cursor]])
     expect(wrapper.text()).toContain('第 2 页')
