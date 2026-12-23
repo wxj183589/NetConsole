@@ -38,6 +38,11 @@ export interface IntegerSyslogStatus {
   udp_address: IntegerSyslogAddress | null
   loss: Record<string, number | string>
   storage?: IntegerSyslogRunStorage | Record<string, never>
+  finalization_recovery?: {
+    state: 'NOT_CHECKED' | 'NONE' | 'RECOVERED' | 'PARTIAL' | 'UNCONFIRMED'
+    promoted_segments: number
+    missing_facts_segments?: number
+  }
   runtime_owner?: boolean
   runtime_admission?: boolean
 }

@@ -220,6 +220,28 @@ describe('mature Syslog native page', () => {
     } finally { wrapper.unmount() }
   })
 
+  it.each([
+    ['RECOVERED', '上次归档已恢复 1 段'],
+    ['PARTIAL', '其他未确认段仍保留原始数据'],
+    ['UNCONFIRMED', '不将缺少证据的记录视为已恢复'],
+  ])('shows prior finalization recovery %s independently from current run', async (state, text) => {
+    const enrolled = {...readyStatus,runtime_owner:true,runtime_admission:true}
+    nativeApi.status.mockResolvedValue(enrolled)
+    nativeApi.reopen.mockResolvedValue({...enrolled,state:'RUNNING',runtime_admission:false,
+      finalization_recovery:{state,promoted_segments:state==='UNCONFIRMED'?0:1}})
+    const wrapper=shallowMount(SyslogPage)
+    try {
+      await flushPromises()
+      expect(wrapper.find('[data-testid="mature-syslog-finalization-recovery"]').exists()).toBe(false)
+      const vm=wrapper.vm as unknown as {performNative:(operation:'start'|'stop')=>Promise<void>}
+      await vm.performNative('start')
+      expect(wrapper.get('[data-testid="mature-syslog-finalization-recovery"]').text()).toContain(text)
+      setActiveSiteContext({site_id:'99',display_name:'Other site',revision:'r2'})
+      await flushPromises()
+      expect(wrapper.find('[data-testid="mature-syslog-finalization-recovery"]').exists()).toBe(false)
+    } finally { wrapper.unmount() }
+  })
+
   it('does not call native APIs when Host scope and active site disagree', async () => {
     setActiveSiteContext({ site_id: '99', display_name: 'Wrong site', revision: 'r1' })
     const wrapper = shallowMount(SyslogPage)

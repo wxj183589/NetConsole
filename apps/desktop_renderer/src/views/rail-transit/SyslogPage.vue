@@ -77,6 +77,15 @@ const nativeRunStorage = computed(() => {
     storage.raw_file_bytes, storage.receipt_file_bytes, storage.close_marker_bytes]
   return counts.every(value => Number.isSafeInteger(value) && value >= 0) ? storage : undefined
 })
+const nativeRecoveryMessage = computed(() => {
+  const recovery = nativeStatusCurrent.value && nativeStatus.value?.runtime_owner === true
+    ? nativeStatus.value.finalization_recovery : undefined
+  if (!recovery || !Number.isSafeInteger(recovery.promoted_segments) || recovery.promoted_segments < 0) return ''
+  if (recovery.state === 'RECOVERED') return `上次归档已恢复 ${recovery.promoted_segments} 段原有事实的任务状态。`
+  if (recovery.state === 'PARTIAL') return `上次归档仅恢复 ${recovery.promoted_segments} 段，其他未确认段仍保留原始数据。`
+  if (recovery.state === 'UNCONFIRMED') return '上次归档尚未确认；保留原始数据，不将缺少证据的记录视为已恢复。'
+  return ''
+})
 const nativeSavedListener = computed(() => nativeStatus.value?.runtime_owner === true ? nativeStatus.value.saved_listener : nativeConfig.value?.saved_listener || nativeStatus.value?.saved_listener)
 const nativeDeviceOptions = computed(() => Array.from(new Set(nativeHistory.value
   .map((fact) => fact.device_id === null ? '' : String(fact.device_id)).filter(Boolean))).sort((a, b) => a.localeCompare(b, undefined, { numeric: true })))
@@ -453,6 +462,7 @@ function changeCategoryPageSize(page: { page: number }): void {
       </tr></tbody>
     </table>
     <p class="muted">{{ nativeProtocolSummary }} · 丢失/容量证据：{{ nativeStatusCurrent ? nativeLossLabel(nativeStatus?.loss || {}) : '未确认' }}</p>
+    <p v-if="nativeRecoveryMessage" data-testid="mature-syslog-finalization-recovery">{{ nativeRecoveryMessage }}</p>
     <div v-if="nativeRunStorage" data-testid="mature-syslog-sealed-storage">
       <p><strong>本次采集已确认落盘</strong> · {{ nativeRunStorage.closed ? 'Raw 已封存' : 'Raw 已验证前缀' }}</p>
       <p>日志 {{ nativeRunStorage.sealed_records }} 条 / {{ nativeRunStorage.sealed_segments }} 段 · 消息 {{ nativeRunStorage.message_payload_bytes }} B</p>
