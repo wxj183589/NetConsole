@@ -197,10 +197,13 @@ def test_runtime_scheduler_two_devices_and_exclusive_barrier():
             _, two = scheduler.submit("two", "site:2", second)
             assert first_started.wait(2) and second_started.wait(2)
             assert scheduler.active_count == 2
+            budget = scheduler.budget_snapshot()
+            assert budget["dispatched_slots"] == budget["max_active_slots"] == 2
+            assert budget["pending_tickets"] == 0 and not budget["admission_closed"]
             assert scheduler.submit("same-device", "site:1", lambda _: None)[0] == ScheduleAdmission.ALREADY_ACTIVE
             _, barrier = scheduler.submit("barrier", "site:3", exclusive, exclusive=True, priority=100)
             _, later = scheduler.submit("later", "site:4", lambda _: later_started.set())
-            assert scheduler.pending_count == 2 and not exclusive_started.is_set()
+            assert scheduler.budget_snapshot()["pending_tickets"] == 2 and not exclusive_started.is_set()
             release.set()
             one.result(2); two.result(2)
             assert exclusive_started.wait(2)
@@ -208,6 +211,7 @@ def test_runtime_scheduler_two_devices_and_exclusive_barrier():
             exclusive_release.set()
             barrier.result(2); later.result(2)
             assert later_started.is_set()
+            assert scheduler.budget_snapshot()["dispatched_slots"] == scheduler.budget_snapshot()["pending_tickets"] == 0
         finally:
             release.set()
             exclusive_release.set()

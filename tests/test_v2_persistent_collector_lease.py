@@ -1893,7 +1893,12 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
                 assert parallel_entered.wait(3), active_targets
                 running_status=client.get(batch_path+"/status",params=batch_params,headers=headers).json()
                 assert [r["state"] for r in running_status["items"]]==["RUNNING","RUNNING"]
-                resource_snapshot = client.get("/api/v2/integer/ready",headers=headers).json()["collection_disk_resources"]
+                ready_snapshot = client.get("/api/v2/integer/ready",headers=headers).json()
+                resource_snapshot = ready_snapshot["collection_disk_resources"]
+                budget = ready_snapshot["collection_finite_budget"]
+                assert budget["dispatched_slots"] == budget["max_active_slots"] == 2
+                assert budget["pending_tickets"] == 0 and budget["reserved_raw_bytes"] == 8*1024**2
+                assert budget["max_admitted_tickets"] == 4 and budget["raw_budget_bytes"] == 16*1024**2
                 assert resource_snapshot["free_bytes"] > 0
                 assert resource_snapshot["backend_rss_bytes"] is None or resource_snapshot["backend_rss_bytes"] > 0
                 assert resource_snapshot["host_cpu_percent"] is None or 0 <= resource_snapshot["host_cpu_percent"] <= 100

@@ -17,6 +17,7 @@ import { taskStatusLabel } from '../../utils/taskStatus'
 import { formatTaskDateTime } from '../../utils/dateTime'
 import { cancelDeviceTaskSchedule, deviceMaintenanceTask, listDeviceTaskSchedules, deviceTaskLabels, type DeviceTaskKind, type DeviceTaskSchedule } from '../../api/deviceOperations'
 import { getIntegerUnattendedTasks, stopIntegerUnattended, type IntegerUnattendedTasks, type UnattendedOwner } from '../../api/v2IntegerUnattended'
+import { getIntegerRuntimeReady, type IntegerRuntimeReady } from '../../api/v2IntegerCatalog'
 import { downloadBackendResource } from '../../platform/runtime'
 import { isFeatureEnabled } from '../../features'
 import { t } from '../../i18n/runtime'
@@ -93,6 +94,15 @@ let searchTimer: ReturnType<typeof setTimeout> | undefined
 let pageActive = false
 let pendingTaskId = ''
 const v2Snapshot = ref<IntegerUnattendedTasks>()
+const v2Budget = ref<IntegerRuntimeReady['collection_finite_budget']>()
+const v2Resources = ref<IntegerRuntimeReady['collection_disk_resources']>()
+const v2ResourceLabel = computed(() => ({
+  NORMAL: '资源正常', DEFER_ANALYSIS: '资源偏紧，优先采集落地',
+  STOP_CAPTURE: '资源不足或未确认，暂停新增采集',
+  HOLD_NEW_CAPTURE: '资源暂不可用，等待新增采集',
+} as Record<string,string>)[v2Resources.value?.action || ''] || '资源尚未核实')
+const mib = (bytes: number | null | undefined) => bytes == null ? '未确认' : (bytes / 1024**2).toFixed(1) + ' MiB'
+
 const v2Loading = ref(false)
 const v2Stopping = ref(false)
 const v2Error = ref('')
@@ -234,7 +244,7 @@ function activatePage(): void {
 }
 
 function startPolling(): void {
-  if (!pageActive || pollingTimer !== undefined || document.hidden) return
+  if (!pageActive || pollingTimer !== undefined || v2PollingTimer !== undefined || document.hidden) return
   if (v2Product) {
     void refreshV2Tasks()
     v2PollingTimer = setInterval(() => { void refreshV2Tasks() }, 5000)
@@ -252,6 +262,9 @@ function stopPolling(): void {
   clearInterval(v2PollingTimer)
   v2PollingTimer = undefined
   v2RequestVersion += 1
+  v2Loading.value = false
+  v2Budget.value = undefined
+  v2Resources.value = undefined
   clearTimeout(searchTimer)
   searchTimer = undefined
   taskQuery.cancel()
@@ -259,14 +272,37 @@ function stopPolling(): void {
 
 function v2ScopeReady(): boolean {
   if (!v2Scope) {
+    v2Snapshot.value = undefined; v2Budget.value = undefined; v2Resources.value = undefined
     v2Error.value = '当前版本未提供可用的任务范围，任务中心暂不可用。'
     return false
   }
   if (siteContextState.value !== 'ready' || String(activeSiteContext.value?.siteId || '') !== String(v2Scope.siteId)) {
+    v2Snapshot.value = undefined; v2Budget.value = undefined; v2Resources.value = undefined
     v2Error.value = '当前局点与桌面授权范围不一致，任务中心暂不可用。'
     return false
   }
   return true
+}
+
+function applyV2ResourceStatus(ready: IntegerRuntimeReady): void {
+  v2Budget.value = undefined
+  v2Resources.value = undefined
+  if (!v2Scope || ready.model !== 'netconsole-v2-integer' || ready.schema_version !== 1
+    || ready.status !== 'ready' || String(ready.site_id) !== String(v2Scope.siteId) || ready.launch_id !== v2Scope.launchId) return
+  const count = (v: unknown): v is number => typeof v === 'number' && Number.isSafeInteger(v) && v >= 0
+  const budget = ready.collection_finite_budget
+  if (budget && [budget.dispatched_slots,budget.pending_tickets,budget.max_active_slots,budget.max_admitted_tickets,
+    budget.reserved_raw_bytes,budget.raw_budget_bytes].every(count)
+    && budget.max_active_slots > 0 && budget.dispatched_slots <= budget.max_active_slots
+    && budget.dispatched_slots + budget.pending_tickets <= budget.max_admitted_tickets
+    && budget.reserved_raw_bytes <= budget.raw_budget_bytes && typeof budget.admission_closed === 'boolean') v2Budget.value = budget
+  const resource = ready.collection_disk_resources
+  if (resource && (resource.free_bytes === null || count(resource.free_bytes))
+    && count(resource.finite_raw_headroom_bytes) && count(resource.minimum_remaining_bytes)
+    && (resource.backend_rss_bytes == null || count(resource.backend_rss_bytes))
+    && (resource.host_cpu_percent == null || typeof resource.host_cpu_percent === 'number' && Number.isFinite(resource.host_cpu_percent)
+      && resource.host_cpu_percent >= 0 && resource.host_cpu_percent <= 100)
+    && ['NORMAL','DEFER_ANALYSIS','STOP_CAPTURE','HOLD_NEW_CAPTURE'].includes(resource.action)) v2Resources.value = resource
 }
 
 async function refreshV2Tasks(): Promise<void> {
@@ -275,8 +311,16 @@ async function refreshV2Tasks(): Promise<void> {
   v2Loading.value = true
   v2Error.value = ''
   try {
-    const next = await getIntegerUnattendedTasks(v2Scope!)
-    if (version === v2RequestVersion) v2Snapshot.value = next
+    // Use the existing task center refresh cadence; scheduler reservations
+    // are an independent live snapshot, never materialize them as task rows.
+    const [tasks, ready] = await Promise.allSettled([
+      getIntegerUnattendedTasks(v2Scope!), getIntegerRuntimeReady(),
+    ])
+    if (version !== v2RequestVersion || !v2ScopeReady()) return
+    if (ready.status === 'fulfilled') applyV2ResourceStatus(ready.value)
+    else { v2Budget.value = undefined; v2Resources.value = undefined }
+    if (tasks.status === 'rejected') throw tasks.reason
+    v2Snapshot.value = tasks.value
   } catch (cause) {
     if (version === v2RequestVersion) {
       v2Snapshot.value = undefined
@@ -518,6 +562,12 @@ function residentProgressLabel(task: TaskItem): string {
             </div>
           </div>
           <el-alert v-if="v2Error" :title="v2Error" type="warning" :closable="false" show-icon />
+          <div v-if="v2Budget || v2Resources" data-testid="v2-collection-resource-budget" class="v2-collection-budget">
+            <strong>{{ v2ResourceLabel }}</strong>
+            <span v-if="v2Budget">调度槽位 {{ v2Budget.dispatched_slots }}/{{ v2Budget.max_active_slots }} · 等待 {{ v2Budget.pending_tickets }} · 接纳上限 {{ v2Budget.max_admitted_tickets }} · Raw 预留 {{ mib(v2Budget.reserved_raw_bytes) }}/{{ mib(v2Budget.raw_budget_bytes) }}{{ v2Budget.admission_closed ? ' · 已停止新增' : '' }}</span>
+            <span v-if="v2Resources">数据盘可用 {{ mib(v2Resources.free_bytes) }} · 主机 CPU {{ v2Resources.host_cpu_percent == null ? '未确认' : v2Resources.host_cpu_percent.toFixed(1) + '%' }} · 后端常驻内存 {{ mib(v2Resources.backend_rss_bytes) }}</span>
+            <small>调度槽位和等待项不是已持久化任务；资源不足时仅阻止新增，已接收数据仍需排空。</small>
+          </div>
           <el-skeleton v-if="v2Loading && !v2Snapshot" class="job-error" :rows="4" aria-label="正在加载任务" />
           <template v-else>
             <table v-if="v2TaskRows.length" class="v2-task-table">
@@ -667,6 +717,8 @@ function residentProgressLabel(task: TaskItem): string {
 .job-pagination { display: flex; align-items: center; justify-content: flex-end; padding: 8px; gap: 8px; }
 .job-center :deep(.task-inline-context .task-detail-content) { padding: 12px; }
 .readonly-alert, .context-alert { margin-bottom: 16px; }
+.v2-collection-budget { display: grid; gap: 4px; padding: 10px 12px; margin-bottom: 10px; border: 1px solid var(--nc-border); border-radius: 8px; }
+.v2-collection-budget span, .v2-collection-budget small { color: var(--nc-text-secondary); }
 .job-metrics { display: grid; grid-template-columns: repeat(7, minmax(0, 1fr)); gap: 10px; margin-bottom: 12px; }
 .job-metrics article { padding: 10px 14px; background: var(--nc-bg-panel); border: 1px solid var(--nc-border); border-top: 3px solid var(--nc-border-strong); border-radius: 10px; }
 .job-metrics article.active { border-top-color: var(--nc-primary); }

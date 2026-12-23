@@ -868,6 +868,7 @@ def open_v2_persistent_catalog(
                 **({
                     "enrolled_history_read": True,
                     "collection_disk_resources": collection_resources.status(),
+                    "collection_finite_budget": collection_scheduler.budget_snapshot(),
                     "quick_ping_runtime_admission": source_state == "READY",
                     "quick_ping_batch_supported": runtime_quick_ping_batch is not None,
                     "quick_ping_batch_admission": source_state == "READY",

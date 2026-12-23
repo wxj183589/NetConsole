@@ -8,6 +8,7 @@ const scope = { siteId: '41', launchId: 'a'.repeat(32) }
 const mocks = vi.hoisted(() => ({
   getRuntimeConfig: vi.fn(),
   getIntegerUnattendedTasks: vi.fn(),
+  getIntegerRuntimeReady: vi.fn(),
   stopIntegerUnattended: vi.fn(),
   downloadBackendResource: vi.fn(),
   apiRequest: vi.fn(),
@@ -23,6 +24,7 @@ vi.mock('../../api/v2IntegerUnattended', () => ({
   getIntegerUnattendedTasks: mocks.getIntegerUnattendedTasks,
   stopIntegerUnattended: mocks.stopIntegerUnattended,
 }))
+vi.mock('../../api/v2IntegerCatalog', async original => ({ ...await original<typeof import('../../api/v2IntegerCatalog')>(), getIntegerRuntimeReady: mocks.getIntegerRuntimeReady }))
 vi.mock('../../api/client', () => ({
   apiRequest: mocks.apiRequest,
   apiErrorDetail: () => ({ message: '' }),
@@ -81,6 +83,13 @@ describe('JobCenterView V2 product integration', () => {
     vi.clearAllMocks()
     mocks.getRuntimeConfig.mockReturnValue({ hostType: 'electron', integerPersistentReadOnly: scope })
     mocks.getIntegerUnattendedTasks.mockResolvedValue(snapshot())
+    mocks.getIntegerRuntimeReady.mockResolvedValue({
+      model:'netconsole-v2-integer',schema_version:1,site_id:scope.siteId,launch_id:scope.launchId,status:'ready',
+      collection_finite_budget:{dispatched_slots:2,pending_tickets:1,max_active_slots:2,max_admitted_tickets:4,
+        reserved_raw_bytes:12*1024**2,raw_budget_bytes:16*1024**2,admission_closed:false},
+      collection_disk_resources:{free_bytes:2*1024**3,finite_raw_headroom_bytes:16*1024**2,minimum_remaining_bytes:128*1024**2,
+        host_cpu_percent:12,backend_rss_bytes:150*1024**2,action:'NORMAL',reasons:[]},
+    })
     mocks.stopIntegerUnattended.mockResolvedValue({ ...snapshot(), state: 'DRAIN_PENDING', terminal_for_launch: true })
     mocks.confirm.mockResolvedValue(true)
     setSiteContextMode('v2-product')
@@ -104,6 +113,25 @@ describe('JobCenterView V2 product integration', () => {
     expect(wrapper.text()).toContain('AC/FIT-AP 资源')
     expect(wrapper.text()).toContain('回放 Raw')
     expect(wrapper.text()).not.toContain(scope.launchId)
+    const resources = wrapper.get('[data-testid="v2-collection-resource-budget"]').text()
+    expect(resources).toContain('调度槽位 2/2')
+    expect(resources).toContain('等待 1')
+    expect(resources).toContain('Raw 预留 12.0 MiB/16.0 MiB')
+    expect(resources).toContain('后端常驻内存 150.0 MiB')
+    expect(resources).toContain('不是已持久化任务')
+    wrapper.unmount()
+  })
+
+  it('retains task evidence when the independent resource scope is unconfirmed', async () => {
+    mocks.getIntegerRuntimeReady.mockResolvedValue({
+      model:'netconsole-v2-integer',schema_version:1,site_id:scope.siteId,launch_id:'b'.repeat(32),status:'ready',
+      collection_finite_budget:{dispatched_slots:1,pending_tickets:1,max_active_slots:2,max_admitted_tickets:4,
+        reserved_raw_bytes:4,raw_budget_bytes:16,admission_closed:false},
+    })
+    const wrapper = mount(JobCenterView, { global: { stubs: { 'el-button': ButtonStub, 'el-alert': true, 'el-skeleton': true } } })
+    await flushPromises()
+    expect(wrapper.find('[data-testid="v2-collection-resource-budget"]').exists()).toBe(false)
+    expect(wrapper.text()).toContain('结果已验证')
     wrapper.unmount()
   })
 

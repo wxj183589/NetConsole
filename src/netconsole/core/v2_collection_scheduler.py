@@ -201,6 +201,19 @@ class CollectionScheduler:
                 return None
             return "QUEUED" if job.device_key in self._queues else "RUNNING"
 
+    def budget_snapshot(self) -> dict:
+        """Atomic scheduler reservation counts, not persisted or running Task evidence."""
+        with self._condition:
+            return {
+                "dispatched_slots": len(self._active_devices),
+                "pending_tickets": len(self._jobs) - len(self._active_devices),
+                "max_active_slots": self.max_active,
+                "max_admitted_tickets": self.max_queue,
+                "reserved_raw_bytes": self._reserved_bytes,
+                "raw_budget_bytes": self.raw_budget_bytes,
+                "admission_closed": self._closed,
+            }
+
     @property
     def active_count(self) -> int:
         with self._condition:
