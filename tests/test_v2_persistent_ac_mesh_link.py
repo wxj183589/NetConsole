@@ -49,6 +49,10 @@ def native_ac(tmp_path, monkeypatch):
     with closing(site._open("tasks", writable=True)) as db, db:
         db.execute("INSERT INTO tasks(task_id,state) VALUES (11,'DISPATCH_CLAIMED')")
         db.execute("INSERT INTO sessions(session_id,task_id,source_id,generation_id) VALUES (12,11,?,?)", (source, generation))
+        db.execute(
+            """INSERT INTO collection_admissions(task_id,session_id,operation,source_id,generation_id,device_id,address_id,role,admitted_at_ns)
+            VALUES (11,12,'AC_MESH_LINK',?,?,?,?,'BACKUP',1)""", (source,generation,ac,address),
+        )
     enrollment = TrustedV2CatalogEnrollment(run, 8, "a"*64, "a"*16, "b"*32, "c"*64)
     reservation = ApprovedV2CollectorReservation(enrollment, "d"*32)
     target = mesh.IntegerAcMeshTarget(8, key, ac, address, "BACKUP")
@@ -432,3 +436,17 @@ def test_private_dispatch_exposes_retained_proof_not_false_success_when_projecti
         assert db.execute("SELECT count(*) FROM ac_mesh_link_observations").fetchone() == (0,)
     with pytest.raises(PermissionError, match="attempted"):
         dispatch.run()
+
+
+
+def test_other_operation_or_address_admission_prevents_acquisition(native_ac):
+    site, slot, raw, receipt, events, host = native_ac
+    for field, wrong, correct in (("operation","MR_MESH_LINK","AC_MESH_LINK"), ("address_id",999,slot.target.address_id),
+                                  ("role","PRIMARY",slot.target.role)):
+        with closing(site._open("tasks",writable=True)) as db,db:
+            db.execute(f"UPDATE collection_admissions SET {field}=? WHERE task_id=11",(wrong,))
+        with pytest.raises(PermissionError,match="task and session"):
+            _capture(slot,host)
+        with closing(site._open("tasks",writable=True)) as db,db:
+            db.execute(f"UPDATE collection_admissions SET {field}=? WHERE task_id=11",(correct,))
+    assert not events and not host.calls and raw.read_bytes()==receipt.read_bytes()==b""

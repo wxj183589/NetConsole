@@ -70,10 +70,12 @@ class AcMeshSlot:
 class AcMeshProjection:
     slot: AcMeshSlot
     receipt_sha256: str
+    received_ns: int
 
     def __post_init__(self):
         if type(self.slot) is not AcMeshSlot or type(self.receipt_sha256) is not str or not re.fullmatch("[0-9a-f]{64}", self.receipt_sha256):
             raise ValueError("AC Mesh-Link requires independently retained exact Raw receipt")
+        require_id(self.received_ns)
 
 
 class AcMeshAnalysisDeferred(RuntimeError):
@@ -108,7 +110,7 @@ def _held_scope(slot, *, capture=False):
             root.volume_id, root.file_id) != (enrollment.approved_root_volume_id, enrollment.approved_root_file_id):
             raise PermissionError("AC Mesh-Link approved target or current source generation changed")
         state = exact_ac_mesh_task_state(site, slot.target, slot.task_id, slot.session_id)
-        if state not in {"DISPATCH_CLAIMED", "COMPLETED"} or (capture and state != "DISPATCH_CLAIMED"):
+        if state not in {"DISPATCH_CLAIMED", "RUNNING", "COMPLETED"} or (capture and state not in {"DISPATCH_CLAIMED", "RUNNING"}):
             raise PermissionError("AC Mesh-Link task lifecycle does not permit this operation")
         layer = site.directory / "raw"
         domain = layer / "ac_mesh_link"
@@ -158,7 +160,7 @@ def capture_ac_mesh(slot: AcMeshSlot, *, session: AcMeshHostSession, budget: Res
         receipt = _receipt(slot, payload, received_ns)
         # Even a racing stop after receiving output must first persist that output.
         publish(payload, receipt)
-        return AcMeshProjection(slot, sha256(receipt).hexdigest())
+        return AcMeshProjection(slot, sha256(receipt).hexdigest(), received_ns)
 
 
 def _rows(projection, payload, received_ns):
@@ -213,11 +215,11 @@ def _verified_history(projection, *, write):
             raise ValueError("AC Mesh-Link Raw receipt is empty or changed")
         fields = json.loads(receipt)
         stamp = require_id(fields.get("received_ns") if type(fields) is dict else None)
-        if receipt != _receipt(slot, payload, stamp):
+        if stamp != projection.received_ns or receipt != _receipt(slot, payload, stamp):
             raise ValueError("AC Mesh-Link Raw bytes or exact scope changed")
         history = site.directory / "history.sqlite3"
         handle, identity = root.api.open_checked(history, held, directory=False, read_control=True,
-                                                 pinned_index=write and state == 'DISPATCH_CLAIMED',
+                                                 pinned_index=write and state in {'DISPATCH_CLAIMED', 'RUNNING'},
                                                  snapshot_reader=not write or state == 'COMPLETED')
         root.acl.check(handle, protected=False)
         if f"{int(identity.volume):016x}" != root.volume_id or bytes(identity.file_id).hex() != slot.history_file_id:

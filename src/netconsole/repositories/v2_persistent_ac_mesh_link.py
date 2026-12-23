@@ -58,8 +58,11 @@ def exact_ac_mesh_task_state(site: _ReadOnlySite, request: IntegerAcMeshTarget, 
     with closing(site._open("tasks")) as db:
         row = db.execute(
             """SELECT t.state FROM tasks AS t JOIN sessions AS s ON s.task_id=t.task_id
-               WHERE t.task_id=? AND s.session_id=? AND s.source_id=? AND s.generation_id=?""",
-            (task_id, session_id, request.source.source_id, request.source.generation_id),
+               JOIN collection_admissions ca ON ca.task_id=t.task_id AND ca.session_id=s.session_id
+               WHERE t.task_id=? AND s.session_id=? AND s.source_id=? AND s.generation_id=?
+                 AND ca.operation='AC_MESH_LINK' AND ca.source_id=s.source_id AND ca.generation_id=s.generation_id
+                 AND ca.device_id=? AND ca.address_id=? AND ca.role=?""",
+            (task_id, session_id, request.source.source_id, request.source.generation_id, request.ac_id, request.address_id, request.role),
         ).fetchone()
     if row is None or type(row[0]) is not str:
         raise PermissionError("AC Mesh-Link approved task and session identity changed")
