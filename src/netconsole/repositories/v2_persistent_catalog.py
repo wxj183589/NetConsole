@@ -44,6 +44,7 @@ class TrustedV2CatalogEnrollment:
     approved_snapshot_sha256: str | None = None
     primary_site_id: int | None = None
     approved_primary_marker_sha256: str | None = None
+    approved_primary_current_marker_sha256: str | None = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.root, Path) or not self.root.is_absolute() or ".." in self.root.parts:
@@ -65,13 +66,18 @@ class TrustedV2CatalogEnrollment:
                 or not all(values)
             ):
                 raise ValueError("additive Catalog enrollment requires an independently pinned primary scope")
+        if self.approved_primary_current_marker_sha256 is not None and (
+            self.primary_site_id is None or not _hex(self.approved_primary_current_marker_sha256, 64)
+            or self.approved_primary_current_marker_sha256 == self.approved_ready_marker_sha256
+        ):
+            raise ValueError("primary successor anchor requires an approved additive enrollment")
 
 
 def _ready_marker(
     enrollment: TrustedV2CatalogEnrollment, raw: bytes, volume: str, root_id: str, *, primary: bool = False,
 ) -> None:
     additive = enrollment.primary_site_id is not None and not primary
-    digest = enrollment.approved_primary_marker_sha256 if primary else enrollment.approved_ready_marker_sha256
+    digest = (enrollment.approved_primary_current_marker_sha256 or enrollment.approved_primary_marker_sha256) if primary else enrollment.approved_ready_marker_sha256
     site_id = enrollment.primary_site_id if primary else enrollment.site_id
     if digest is None or len(raw) > _MAX_MARKER or not compare_digest(hashlib.sha256(raw).hexdigest(), digest):
         raise ValueError("persistent V2 enrollment pin mismatch")
@@ -86,8 +92,13 @@ def _ready_marker(
 
     marker = json.loads(raw.decode("utf-8"), object_pairs_hook=unique)
     extra_fields = {"primary_ready_marker_sha256"} if additive else set()
+    if type(marker) is dict and "catalog_generation" in marker:
+        extra_fields.add("catalog_generation")
     if (
         type(marker) is not dict or marker.keys() != _MARKER_KEYS | extra_fields
+        or ("catalog_generation" in marker and (
+            type(marker["catalog_generation"]) is not int or not 1 <= marker["catalog_generation"] <= (1 << 63) - 1
+        ))
         or marker["kind"] != ("netconsole-v2-site-ready" if additive else "netconsole-v2-persistent")
         or marker["profile"] != "integer-v2"
         or (additive and marker["primary_ready_marker_sha256"] != enrollment.approved_primary_marker_sha256)

@@ -41,11 +41,9 @@ def _absent(control, path):
 
 
 @contextmanager
-def _stopped_data(receipt):
-    enrollment = TrustedV2CatalogEnrollment(
-        receipt.root, receipt.site_id, receipt.ready_marker_sha256, receipt.root_volume_id,
-        receipt.root_file_id, receipt.static_snapshot_sha256, receipt.primary_site_id, receipt.primary_ready_marker_sha256,
-    )
+def _stopped_data(receipt, *, verified_primary_anchor=None):
+    from netconsole.backend.v2_product_primary_anchor import enrollment_for_receipt
+    enrollment = enrollment_for_receipt(receipt, verified_primary_anchor=verified_primary_anchor)
     with pin_persistent_windows_root(receipt.root) as root, ExitStack() as held:
         if (root.volume_id, root.file_id) != (receipt.root_volume_id, receipt.root_file_id):
             raise PermissionError("rotation DATA enrollment changed")
@@ -222,7 +220,7 @@ def _spent_grants(selection, receipt, control, held, site, old_launch):
     _require_completed_facts_scope(site, approval.start.scope.approved_request, approval.start.approved_admission)
 
 
-def rotate_stopped_product_native_launch(selection, receipt):
+def rotate_stopped_product_native_launch(selection, receipt, *, verified_primary_anchor=None):
     """Only from fixed trusted Product startup; generate identity, never collection permission.
 
     A prior consumed ticket requires its exact durable close proof. Pending
@@ -277,7 +275,7 @@ def rotate_stopped_product_native_launch(selection, receipt):
                     if forbidden & current_ids:
                         raise PermissionError("Catalog successor control aliases prior launch")
                     forbidden.update(current_ids)
-            site = stopped.enter_context(_stopped_data(receipt))
+            site = stopped.enter_context(_stopped_data(receipt, **({"verified_primary_anchor": verified_primary_anchor} if verified_primary_anchor is not None else {})))
             if advanced:
                 from netconsole.backend.v2_persistent_catalog_writer import _static_snapshot
                 from netconsole.repositories.v2_integer_foundation import PersistentIntegerSite
@@ -319,7 +317,7 @@ def rotate_stopped_product_native_launch(selection, receipt):
             raise PermissionError("new launch ticket identity changed")
         return fresh
 
-def stage_first_additive_runtime_launch(selection, receipt):
+def stage_first_additive_runtime_launch(selection, receipt, *, verified_primary_anchor=None):
     """Trusted Product child startup after protected roster selection.
 
     Never overwrite or recreate an uncertain prior launch. Guard and both
@@ -338,7 +336,7 @@ def stage_first_additive_runtime_launch(selection, receipt):
         if any(profile.glob("product-native-launch-*")):
             raise PermissionError("additive native launch predecessor evidence exists")
         stopped = held.enter_context(ExitStack())
-        stopped.enter_context(_stopped_data(receipt))
+        stopped.enter_context(_stopped_data(receipt, **({"verified_primary_anchor": verified_primary_anchor} if verified_primary_anchor is not None else {})))
         fresh = token_hex(16)
         issued = int(time())
         record = dict(kind=native._KIND, schema=1, site_id=str(receipt.site_id),

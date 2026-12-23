@@ -15,6 +15,7 @@ from netconsole.backend import v2_persistent_catalog as catalog
 from netconsole.backend import v2_persistent_catalog_writer as writer
 from netconsole.backend import v2_product_runtime_admission as runtime
 from netconsole.backend import v2_product_local_source as local_source
+from netconsole.backend import v2_product_primary_anchor as primary_anchor
 from netconsole.repositories import v2_integer_foundation as foundation
 from netconsole.repositories import v2_persistent_catalog as repo_catalog
 from netconsole.storage import v2_catalog_operator_receipt as controls
@@ -61,6 +62,9 @@ def admitted(tmp_path,monkeypatch):
             active.append(kind)
             stack.callback(active.remove,kind)
             return path,SimpleNamespace(volume=int(volume,16),file_id=path.stat().st_ino.to_bytes(16,"little"))
+        def create_empty_raw_slot(self,path,stack):
+            path.touch(exist_ok=False)
+            return self.open_checked(path,stack,directory=False,read_control=True,raw_writer=True)
         def snapshot_length(self,path,limit):
             size=path.stat().st_size
             if size>limit: raise ValueError("native snapshot limit")
@@ -82,7 +86,7 @@ def admitted(tmp_path,monkeypatch):
         monkeypatch.setattr(module,"pin_persistent_windows_root",root_pin)
     from netconsole.storage import v2_persistent_bootstrap as storage_bootstrap
     monkeypatch.setattr(storage_bootstrap,"pin_persistent_windows_root",root_pin)
-    for module in (writer,controls,local_source):
+    for module in (writer,controls,local_source,primary_anchor):
         monkeypatch.setattr(module,"_protected_profile",control_pin)
     for module in (writer,controls,repo_catalog):
         monkeypatch.setattr(module,"_Win32",Native)
@@ -99,12 +103,13 @@ def admitted(tmp_path,monkeypatch):
     monkeypatch.setattr(controls,"_parse",parse)
     monkeypatch.setattr(writer,"_parse",parse)
     monkeypatch.setattr(writer,"_write_marker_handle",lambda path,data:path.write_bytes(data))
+    monkeypatch.setattr(primary_anchor,"_write_marker_handle",lambda path,data:path.write_bytes(data))
     def admission():
         receipt=controls.read_approved_catalog_receipt(location,expected_site_id=8,expected_site_schema=foundation._SCHEMA_VERSION)
         return runtime.ProductRuntimeAdmission(selection,receipt,"a"*32)
     runtime_owner=admission()
     return SimpleNamespace(root=root,control=control,site=site,device=device,line=line,marker=marker,
-        receipt_path=receipt_path,owner=runtime_owner,admission=admission,guard=guard,locks=locks)
+        receipt_path=receipt_path,owner=runtime_owner,admission=admission,guard=guard,locks=locks,selection=selection)
 
 
 def test_enrolled_product_metadata_edit_no_grant_and_restart_preserves_ids(admitted):
@@ -198,3 +203,63 @@ def test_exact_organization_rename_uses_enrolled_native_guard_and_successor(admi
                 (admitted.line,"Renamed line","line",None)]
             assert db.execute("SELECT device_id,org_id FROM devices").fetchall()==[(admitted.device,admitted.line)]
             assert db.execute("SELECT line_org_id FROM site_profile").fetchall()==[(admitted.line,)]
+
+
+def test_primary_metadata_successor_chain_preserves_additive_original_anchor(admitted, monkeypatch):
+    """Primary actual mutation + independently anchored secondary data; no rebase writes."""
+    owner = admitted.owner
+    old = owner.static_receipt
+    # Build an independently initialized secondary in staging; its original
+    # anchor is the current primary receipt. Existing writer still blocks
+    # numeric dependent sites until this proof chain is wired at parent.
+    staging = admitted.root.parent / "secondary-staging"
+    staging.mkdir()
+    second = foundation.initialize_integer_site(staging,9)
+    second_device = second.register_device("second")
+    (second.directory / collector._GUARD).touch()
+    secondary_raw = json.dumps({
+        "kind":"netconsole-v2-site-ready","schema":1,"profile":"integer-v2","state":"READY",
+        "site_id":9,"site_schema":3,"root_volume_id":old.root_volume_id,"root_file_id":old.root_file_id,
+        "static_snapshot_sha256":"9"*64,"primary_ready_marker_sha256":old.ready_marker_sha256,
+    },sort_keys=True,separators=(",",":")).encode()
+    (second.directory / repo_catalog._ADDITIVE_MARKER).write_bytes(secondary_raw)
+    secondary = controls.ApprovedCatalogReceipt(
+        old.root,old.root_volume_id,old.root_file_id,9,old.site_schema,"9"*64,sha256(secondary_raw).hexdigest(),
+        old.site_id,old.ready_marker_sha256,
+    )
+    headers={"x-netconsole-session":"a"*32}
+    path=f"/api/v2/integer/catalog/devices/{admitted.device}"
+    with catalog.open_v2_persistent_catalog(owner.enrollment,session_token="a"*32,launch_id=owner.launch_id,
+            runtime_admission=owner,live_static_enrollment=owner.live_static_enrollment) as app, TestClient(app) as client:
+        for name in ("second primary revision","third primary revision"):
+            result=client.put(path,params={"site_id":"8"},headers=headers,json={
+                "name":name,"kind":"switch","org_id":admitted.line,
+            })
+            assert result.status_code==200,result.text
+    current=owner.static_receipt
+    assert current.ready_marker_sha256 != old.ready_marker_sha256
+    assert len(list(admitted.control.glob("primary-static-successor-*.json")))==2
+    before={p.relative_to(second.directory):p.read_bytes() for p in second.directory.rglob("*") if p.is_file()}
+    destination=admitted.root/"9"
+    second.directory.rename(destination)
+    # Verify through the actual protected chain; plain old digest still fails.
+    with pytest.raises(ValueError,match="pin mismatch"):
+        with repo_catalog.open_pinned_catalog_scope(primary_anchor.enrollment_for_receipt(secondary)):
+            pass
+    proof=primary_anchor.verify_primary_anchor_successor(admitted.selection,current,secondary)
+    assert proof.original_marker_sha256==old.ready_marker_sha256
+    assert proof.current_marker_sha256==current.ready_marker_sha256
+    enrollment=primary_anchor.enrollment_for_receipt(secondary,verified_primary_anchor=proof)
+    with repo_catalog.open_pinned_catalog_scope(enrollment) as site:
+        with site._open("static") as db:
+            assert db.execute("SELECT device_id,name FROM devices").fetchall()==[(second_device,"second")]
+    assert {p.relative_to(destination):p.read_bytes() for p in destination.rglob("*") if p.is_file()}==before
+    edge=admitted.control/f"primary-static-successor-{old.ready_marker_sha256}.json"
+    original=edge.read_bytes()
+    edge.write_bytes(b"{}")
+    with pytest.raises((ValueError,PermissionError)):
+        primary_anchor.verify_primary_anchor_successor(admitted.selection,current,secondary)
+    edge.write_bytes(original)
+    wrong=replace(secondary,root_file_id="f"*32)
+    with pytest.raises(PermissionError):
+        primary_anchor.verify_primary_anchor_successor(admitted.selection,current,wrong)

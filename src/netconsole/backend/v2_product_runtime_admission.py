@@ -50,17 +50,14 @@ class RuntimeSitePins:
 class ProductRuntimeAdmission:
     """Created only after the actual protected parent launch was consumed."""
 
-    def __init__(self, selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, launch_id: str):
+    def __init__(self, selection: ApprovedCatalogSelection, receipt: ApprovedCatalogReceipt, launch_id: str, *, verified_primary_anchor=None):
         if (type(selection) is not ApprovedCatalogSelection or type(receipt) is not ApprovedCatalogReceipt
                 or selection.additive != (receipt.primary_site_id is not None) or selection.site_id != receipt.site_id
                 or not _hex(launch_id, 32)):
             raise PermissionError("ordinary runtime admission requires enrolled primary site and trusted parent")
         self._selection, self._receipt, self.launch_id = selection, receipt, launch_id
-        self.enrollment = TrustedV2CatalogEnrollment(
-            receipt.root, receipt.site_id, receipt.ready_marker_sha256, receipt.root_volume_id,
-            receipt.root_file_id, receipt.static_snapshot_sha256,
-            receipt.primary_site_id, receipt.primary_ready_marker_sha256,
-        )
+        from netconsole.backend.v2_product_primary_anchor import enrollment_for_receipt
+        self.enrollment = enrollment_for_receipt(receipt, verified_primary_anchor=verified_primary_anchor)
         self._check_receipt()
         with pin_persistent_windows_root(receipt.root) as root, ExitStack() as held:
             self._check_root(root)
@@ -325,6 +322,8 @@ class ProductRuntimeAdmission:
             _ready_marker(renewed, raw, root.volume_id, root.file_id)
             if sha256(_static_snapshot(PersistentIntegerSite(successor.root, successor.site_id))).hexdigest() != successor.static_snapshot_sha256:
                 raise PermissionError("ordinary metadata successor Static digest differs")
+        from netconsole.backend.v2_product_primary_anchor import publish_primary_static_successor
+        publish_primary_static_successor(self._selection, previous, successor)
         self._receipt = successor
         self.enrollment = renewed
         self.pins = replace(self.pins, reservation=ApprovedV2CollectorReservation(renewed, self.pins.reservation.guard_file_id))
