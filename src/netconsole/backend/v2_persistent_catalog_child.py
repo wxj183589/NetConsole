@@ -197,7 +197,7 @@ class _SelectedStaticActions:
                 else:
                     selected = preview_selected_static(path, operator=self.operator, primary=self.receipt)
                     self.preview = (request_id, selected, self.receipt)
-                    fields = {"preview_id": request_id, "preview": asdict(selected.preview) | {"site_id": str(selected.preview.site_id)}}
+                    fields = {"preview_id": request_id, "preview": {key:value for key,value in asdict(selected.preview).items() if value is not None} | {"site_id": str(selected.preview.site_id)}}
                     result = "preview"
         except FileExistsError:
             result = "exists"
@@ -266,7 +266,11 @@ def _machine_filename(value: object) -> str:
 
 
 def _machine_resources(site: PersistentIntegerSite) -> list[dict[str, object]]:
+    from netconsole.repositories.v2_static_resource_pack import UnsupportedStaticMetadataTransfer
     with closing(site._open("static")) as db:
+        db.execute("BEGIN")
+        if db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device_metadata'").fetchone():
+            raise UnsupportedStaticMetadataTransfer("machine resource delta does not contain device metadata; use full Static snapshot")
         devices = db.execute(
             "SELECT device_id,name,kind,org_id,retired FROM devices WHERE retired=0 ORDER BY device_id",
         ).fetchall()
@@ -1229,7 +1233,7 @@ def serve_from_parent(
                     approved_import = read_static_catalog_import_approval(operator, receipt)
                     if str(approved_import.target_site_id) not in site_choices:
                         verified = approved_import.preview(receipt.root)
-                        import_preview = asdict(verified) | {"site_id": str(verified.site_id)}
+                        import_preview = {key:value for key,value in asdict(verified).items() if value is not None} | {"site_id": str(verified.site_id)}
                         import_approval = approved_import
                 except (OSError, ValueError, RuntimeError, TypeError):
                     # No independent approval does not affect read-only operation.

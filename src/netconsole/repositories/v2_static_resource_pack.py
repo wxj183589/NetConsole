@@ -55,8 +55,14 @@ def _digest(snapshot: bytes, *, site_id: int) -> str:
     return sha256(snapshot).hexdigest()
 
 
+class UnsupportedStaticMetadataTransfer(ValueError):
+    """Incremental machine resource format cannot carry the new metadata extension."""
+
+
 def _resource_rows(snapshot: bytes, *, site_id: int) -> dict[tuple[str, int], dict[str, object]]:
     parsed = preflight_static_snapshot(snapshot, expected_site_id=site_id)
+    if "device_metadata" in parsed.records:
+        raise UnsupportedStaticMetadataTransfer("machine resource delta does not contain the V2 device metadata extension; use full Static snapshot")
     devices = {row["device_id"]: row for row in parsed.records.get("devices", ())}
     associations = {row["fit_ap_id"]: row["ac_id"] for row in parsed.records.get("fit_ap_ac", ())}
     resources: dict[tuple[str, int], dict[str, object]] = {}

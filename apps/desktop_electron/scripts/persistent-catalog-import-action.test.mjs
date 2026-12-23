@@ -82,3 +82,12 @@ test('ordinary chooser preview requires exact confirmation and current session; 
     confirm: async () => { current = false; return true } }), 'unavailable')
   assert.deepEqual(calls, [path, path, previewId, path])
 })
+
+test('schema-5 full Static preview explicitly counts confirmed device metadata; legacy preview stays exact',()=>{
+  const complete={...summary,snapshot_schema:5,device_metadata:3}
+  assert.equal(validateStaticImportPreview(complete,summary.site_id).device_metadata,3)
+  assert.throws(()=>validateStaticImportPreview({...summary,snapshot_schema:5},summary.site_id))
+  assert.throws(()=>validateStaticImportPreview({...complete,device_metadata:complete.devices+1},summary.site_id))
+  assert.throws(()=>validateStaticImportPreview({...summary,device_metadata:3},summary.site_id))
+  assert.equal(validateStaticImportPreview(summary,summary.site_id).snapshot_schema,4)
+})

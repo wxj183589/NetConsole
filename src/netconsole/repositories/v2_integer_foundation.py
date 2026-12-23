@@ -29,6 +29,19 @@ _QUICK_PING_ADMISSION_DDL = """CREATE TABLE quick_ping_admissions (
     address_id INTEGER NOT NULL CHECK(address_id > 0),
     role TEXT NOT NULL CHECK(role IN ('PRIMARY','BACKUP'))
 ) STRICT"""
+# Optional, independently published V2 Static extension. Never auto-create on startup.
+_DEVICE_METADATA_DDL = """CREATE TABLE device_metadata (
+    device_id INTEGER PRIMARY KEY REFERENCES devices(device_id),
+    vendor TEXT CHECK(vendor IS NULL OR length(vendor) BETWEEN 1 AND 255),
+    model TEXT CHECK(model IS NULL OR length(model) BETWEEN 1 AND 255),
+    serial TEXT CHECK(serial IS NULL OR length(serial) BETWEEN 1 AND 255),
+    source TEXT NOT NULL CHECK(source='USER_CONFIRMED'),
+    updated_at_ns INTEGER NOT NULL CHECK(updated_at_ns>0)
+) STRICT"""
+_STATIC_METADATA_PROJECTIONS = (
+    ("device_metadata",("device_id","vendor","model","serial","source","updated_at_ns"),(0,5)),
+)
+
 _QUICK_PING_FACTS_DDL = """CREATE TABLE quick_ping_facts (
     session_id INTEGER NOT NULL CHECK(session_id > 0),
     probe_sequence INTEGER NOT NULL CHECK(probe_sequence BETWEEN 0 AND 2),
@@ -732,6 +745,7 @@ class IntegerSite:
 
     def export_static_snapshot(
         self, *, include_rail: bool = False, include_site_profile: bool = False, include_collection_config: bool = False,
+        include_device_metadata: bool = False,
     ) -> bytes:
         """Export a single Static transaction; include_rail selects the versioned rail extension.
 
@@ -739,16 +753,19 @@ class IntegerSite:
         The original five-table endpoint remains unchanged. The rail extension
         preserves explicit station and FIT-AP associations without inference.
         """
-        if any(type(flag) is not bool for flag in (include_rail, include_site_profile, include_collection_config)):
+        if any(type(flag) is not bool for flag in (include_rail, include_site_profile, include_collection_config, include_device_metadata)):
             raise ValueError("snapshot feature flags must be booleans")
+        include_collection_config = include_collection_config or include_device_metadata
         include_site_profile = include_site_profile or include_collection_config
         include_rail = include_rail or include_site_profile
-        schema = 4 if include_collection_config else (3 if include_site_profile else (2 if include_rail else 1))
+        schema = 5 if include_device_metadata else (4 if include_collection_config else (3 if include_site_profile else (2 if include_rail else 1)))
         projections = _STATIC_EXPORT_PROJECTIONS + (_STATIC_RAIL_PROJECTIONS if include_rail else ())
         if include_site_profile:
             projections += _STATIC_SITE_PROJECTIONS
         if include_collection_config:
             projections += _STATIC_COLLECTION_PROJECTIONS
+        if include_device_metadata:
+            projections += _STATIC_METADATA_PROJECTIONS
         # Writer approval digests bind canonical bytes, not an in-memory
         # record graph.  Emit exact sorted-key JSON in bounded row chunks,
         # retaining the one Static read transaction and all size/ID checks.
@@ -784,6 +801,11 @@ class IntegerSite:
                 "SELECT 1 FROM sqlite_schema WHERE type='table' AND name='syslog_settings'"
             ).fetchone() != (1,):
                 raise ValueError("site does not have the collection settings snapshot schema")
+            metadata_present=db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device_metadata'").fetchone() is not None
+            if metadata_present != include_device_metadata:
+                raise ValueError("Static device metadata extension requires exact schema-5 export scope")
+            if metadata_present:
+                _verify_exact_table(db,"device_metadata",_DEVICE_METADATA_DDL,"Static device metadata")
             for table_index, (table, columns, integer_ids) in enumerate(sorted(projections)):
                 if table_index:
                     append(b",")
@@ -1552,9 +1574,11 @@ def _build_integer_site(
                 connection.execute(_HEARTBEAT_TEST_HISTORY_DDL)
             if snapshot is not None and domain == "static":
                 connection.execute("PRAGMA defer_foreign_keys=ON")
+                if "device_metadata" in snapshot.records:
+                    connection.execute(_DEVICE_METADATA_DDL)
                 projections = (
                     _STATIC_EXPORT_PROJECTIONS + _STATIC_RAIL_PROJECTIONS
-                    + _STATIC_SITE_PROJECTIONS + _STATIC_COLLECTION_PROJECTIONS
+                    + _STATIC_SITE_PROJECTIONS + _STATIC_COLLECTION_PROJECTIONS + _STATIC_METADATA_PROJECTIONS
                 )
                 for table, columns, _integer_ids in projections:
                     if table not in snapshot.records:

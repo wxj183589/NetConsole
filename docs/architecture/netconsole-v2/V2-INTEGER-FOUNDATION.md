@@ -32,3 +32,11 @@ Static 快照 schema 3 继续加入一份与局点整数 ID 及线路组织绑�
 Static 快照 schema 4 可显式纳入该局点的 Syslog 监听配置：一个 IPv4 地址、一个 TCP/UDP 共用端口和两个协议开关。新局点首导只写 Static 配置，不创建会话、不开 Socket、不继承采集授权，也不触碰 Raw 或历史。旧版本导出保持原样；已有局点升级和实际任务启停另行验收。
 
 源代码开发运行可显式启动整数后端：`python -m netconsole.backend.electron_runtime --dev-mode --v2-integer-runtime --host 127.0.0.1 --port 0`。仅接受已初始化隔离 TEST 局点、禁采集、不创建数据根、不加载旧库。父进程经 stdin 交付短期会话和局点／启动标识，使用进程公告的回环端口访问鉴权 ready、health、只读 Static 快照及现有 Vue readiness 所需的健康/局点上下文接口。Electron 主进程在显式 TEST 参数和可信 Vite origin 下复用一个隐藏 BrowserWindow，通过既有 Preload IPC 传递内存令牌并加载现有 Vue 根路由；不改变默认启动模式、数据根或旧 UUID 入口。当前切片仅完成代码与定向契约验证，真实 Electron/native GUI、真实数据和 Windows 现场验收仍待后续授权。
+
+## V2 设备档案：Static 扩展与可恢复首写
+
+厂商、型号、序列号为独立可空人工确认属性，按当前设备整数 ID 保存于可选 `device_metadata` 表；来源 `USER_CONFIRMED` 与服务端更新时间同时持久化。没有记录即未知，不能从名称、IP、UUID 或历史数据猜测。四库基础 schema 3 不变；正式首次保存前已有局点不进行自动 DDL。
+
+原生选中局点独占 writer 在扩展首次写入前验证关闭态 Static 完整性和外键，保留受控 CONTROL 中 `device-metadata-before-<site>-<READY SHA>.sqlite3` 原始完整镜像及同名 JSON 证据（长度、SHA-256、原文件 ID、原 READY / receipt），重新读取核对后才允许事务建立与写入扩展。既有备份仅可精确重用，部分、不匹配或无独立原生身份的证据阻止升级；原有记录、来源映射及整数高水位均不丢弃。如提交或发布结果不明确，只将受影响局点停止在 INCOMPLETE，不自动覆盖。恢复必须使用已关闭排空的独立局点副本，核查镜像摘要、证据和 SQLite 完整性、原整数身份；先保全当前可能已提交的数据，禁止根据旧备份直接回滚已消耗的身份或覆盖正式 DATA / receipt。自动恢复不在本轮范围。
+
+完整 Static 快照 schema 5 必须包含档案扩展、来源及更新时间，首次导入保留原整数 ID，并验证所有外键和规范字节；V2 schema 1–4 原合法快照仍可读取（不含该扩展）。机器设备增量目前不承载这项新扩展，若含档案扩展则明确拒绝增量导出并指向完整 Static 快照，不得产生看似完整却遗漏档案属性的包。所有密码、控制授权和历史数据继续不进入 Static 轻量包。

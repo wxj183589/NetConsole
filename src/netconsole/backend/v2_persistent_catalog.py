@@ -908,12 +908,14 @@ def open_v2_persistent_catalog(
                 raise HTTPException(503, "persistent V2 lease ended", headers=_NO_STORE)
             return write_session
 
-        def mutate(write_session, operation):
+        def mutate(write_session, operation, *, device_metadata=False):
+            if device_metadata and write_session is not runtime_metadata:
+                raise HTTPException(403,"device metadata requires ordinary native runtime writer",headers=_NO_STORE)
             try:
                 if write_session is runtime_metadata:
                     owner = runtime_metadata.metadata_writer()
                     with owner.open(runtime=runtime_metadata) as session:
-                        return session.mutate(operation)
+                        return session.mutate(operation,device_metadata=device_metadata)
                 return write_session.mutate(operation)
             except (PersistentCatalogWriteBlocked, OSError, sqlite3.DatabaseError) as exc:
                 raise HTTPException(

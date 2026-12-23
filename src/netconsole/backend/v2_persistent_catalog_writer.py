@@ -26,6 +26,7 @@ from netconsole.storage.v2_windows_capture_probe import _Win32
 
 _MARKER = ".netconsole-v2-persistent"
 _MAX_MARKER = 4096
+_MAX_DEVICE_METADATA_BACKUP = 128 * 1024 * 1024
 _HEX32 = re.compile(r"[0-9a-f]{32}")
 _RECEIPT = "catalog-enrollment.json"
 _GRANT = "product-catalog-write-approval.json"
@@ -332,10 +333,10 @@ class PersistentCatalogWriteSession:
                 self._failed = True
                 return False
 
-    def mutate(self, operation):
+    def mutate(self, operation, *, device_metadata=False):
         """Run one DB transaction and publish its generation under one native gate."""
-        if not callable(operation):
-            raise TypeError("persistent Catalog mutation requires a callable")
+        if not callable(operation) or type(device_metadata) is not bool:
+            raise TypeError("persistent Catalog mutation requires a callable and exact metadata intent")
         with self._lock:
             self._ensure_open()
             with ExitStack() as writing:
@@ -359,21 +360,97 @@ class PersistentCatalogWriteSession:
                     raise PermissionError("persistent Catalog database changed outside the approved writer")
                 # Refuse an exhausted generation before the business write.
                 require_id(self.marker_value.get("catalog_generation", 0) + 1)
+                metadata_before = self._metadata_extension_present()
+                if device_metadata and not metadata_before:
+                    self._backup_before_device_metadata(marker_raw,receipt_raw)
                 committed = False
                 try:
                     result = operation(self.site)
                     committed = True
+                    if not metadata_before and self._metadata_extension_present() and not device_metadata:
+                        raise PermissionError("unapproved Static device metadata extension publication")
                     self._verify_dependent_namespace()
                     self._publish_generation(marker_handle, receipt_handle, grant_handle)
                     self._verify_dependent_namespace()
                     return result
                 except BaseException as exc:
+                    if device_metadata and not committed:
+                        # A SQLite commit may finish before an operation raises.
+                        # Only independently unchanged Static may remain READY.
+                        try:
+                            committed = hashlib.sha256(_static_snapshot(self.site)).hexdigest() != self.receipt.static_snapshot_sha256
+                        except BaseException:
+                            committed = True
                     if committed:
                         self._stop_after_uncertain_commit(marker_handle)
                         raise PersistentCatalogWriteBlocked(
                             "persistent Catalog write stopped after an uncertain publication"
                         ) from exc
                     raise
+
+    def _metadata_extension_present(self):
+        from netconsole.repositories.v2_integer_foundation import _DEVICE_METADATA_DDL,_verify_exact_table
+        with closing(self.site._open("static")) as db:
+            present=db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='device_metadata'").fetchone() is not None
+            if present:
+                _verify_exact_table(db,"device_metadata",_DEVICE_METADATA_DDL,"Static device metadata")
+            return present
+
+    def _backup_before_device_metadata(self, marker_raw, receipt_raw):
+        """First extension upgrade only: preserve exact closed Static and authority bytes.
+
+        The current marker/receipt and site guard are already held exclusively.
+        No automatic restore or overwrite; any ambiguous existing evidence blocks
+        the new upgrade while preserving the prior site.
+        """
+        from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+        from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import _create_file
+        static=self.site.directory/"static.sqlite3"
+        with ExitStack() as held:
+            handle, file_id=_pin_raw_object(self.root,static,held)
+            if file_id!=bytes(self.static_id.file_id).hex():
+                raise PermissionError("device metadata backup Static identity changed")
+            _no_live_journals(static)
+            with closing(self.site._open("static")) as db:
+                if db.execute("PRAGMA quick_check").fetchall()!=[("ok",)] or db.execute("PRAGMA foreign_key_check").fetchone() is not None:
+                    raise PermissionError("device metadata backup original Static integrity failed")
+            length=self.root.api.snapshot_length(handle,_MAX_DEVICE_METADATA_BACKUP)
+            raw=self.root.api.read_snapshot(handle,length)
+            if len(raw)!=length:
+                raise PermissionError("device metadata backup source readback incomplete")
+            _rollback_header(raw)
+            _no_live_journals(static)
+        stem=f"device-metadata-before-{self.receipt.site_id}-{self.receipt.ready_marker_sha256}"
+        backup=self.control.canonical_root/(stem+".sqlite3")
+        proof=self.control.canonical_root/(stem+".json")
+        forbidden={self.control.file_id,self.root.file_id,file_id,bytes(self.marker_id.file_id).hex(),
+                   bytes(self.receipt_id).hex()}
+        def exact_file(path,payload,limit,*,allow_create=True):
+            with ExitStack() as reading:
+                try:
+                    reader,identity=_pin_raw_object(self.control,path,reading)
+                except FileNotFoundError:
+                    if not allow_create:
+                        raise PermissionError("device metadata backup evidence exists but source image missing")
+                    with ExitStack() as writing:
+                        out,created=_create_file(self.control,path,writing,forbidden)
+                        _write_marker_handle(out,payload)
+                    reader,identity=_pin_raw_object(self.control,path,reading)
+                    if created!=identity:
+                        raise PermissionError("device metadata backup native identity changed")
+                if identity in forbidden or self.control.api.read_snapshot(reader,self.control.api.snapshot_length(reader,limit))!=payload:
+                    raise PermissionError("device metadata backup differs from exact approved image")
+                forbidden.add(identity)
+                return identity
+        # Never recreate a missing image underneath an already-issued proof.
+        proof_exists=proof.exists()
+        backup_id=exact_file(backup,raw,_MAX_DEVICE_METADATA_BACKUP,allow_create=not proof_exists)
+        evidence=json.dumps({"kind":"netconsole-v2-device-metadata-before","schema":1,
+            "site_id":str(self.receipt.site_id),"static_file_id":file_id,"backup_file_id":backup_id,
+            "backup_bytes":length,"backup_sha256":hashlib.sha256(raw).hexdigest(),
+            "marker":marker_raw.decode("utf-8"),"receipt":receipt_raw.decode("utf-8")},
+            sort_keys=True,separators=(",",":"),ensure_ascii=False).encode()
+        exact_file(proof,evidence,2*_MAX_MARKER+2048)
 
     def refresh_generation(self) -> str:
         """Publish a pre-committed generation through the same stopped-on-failure gate."""
@@ -418,6 +495,7 @@ class PersistentCatalogWriteSession:
             include_rail={"rail_segments", "fit_ap_segments"} <= names,
             include_site_profile={"site_profile", "vehicles"} <= names,
             include_collection_config="syslog_settings" in names,
+            include_device_metadata="device_metadata" in names,
         )
         digest = hashlib.sha256(snapshot).hexdigest()
         if digest == self.receipt.static_snapshot_sha256:
@@ -613,6 +691,7 @@ def _static_snapshot(site: PersistentIntegerSite) -> bytes:
         include_rail={"rail_segments", "fit_ap_segments"} <= names,
         include_site_profile={"site_profile", "vehicles"} <= names,
         include_collection_config="syslog_settings" in names,
+            include_device_metadata="device_metadata" in names,
     )
 
 
