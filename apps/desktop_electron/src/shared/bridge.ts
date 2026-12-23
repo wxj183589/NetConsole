@@ -53,6 +53,7 @@ export interface V2NativeCollectionResult {
   readonly status: 'observed' | 'raw_only' | 'failed' | 'unconfirmed'
   readonly task_id?: string | number
   readonly session_id?: string | number
+  readonly fact_count?: number | null
   readonly raw_receipt_sha256?: string
 }
 
@@ -71,6 +72,8 @@ export interface V2SwitchBatchItemResult extends V2SwitchBatchTarget {
   readonly status: V2NativeCollectionResult['status']
   readonly task_id?: V2NativeCollectionResult['task_id']
   readonly session_id?: V2NativeCollectionResult['session_id']
+  readonly fact_count?: V2NativeCollectionResult['fact_count']
+  readonly raw_receipt_sha256?: V2NativeCollectionResult['raw_receipt_sha256']
 }
 export type V2SwitchBatchResult = {
   readonly status: 'completed' | 'partial' | 'failed' | 'unconfirmed'

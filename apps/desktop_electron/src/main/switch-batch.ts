@@ -5,7 +5,10 @@ import type {
   V2SwitchBatchTarget,
 } from '../shared/bridge'
 
-type RunSwitchTarget = (target: V2SwitchBatchTarget) => Promise<Pick<V2NativeCollectionResult, 'status' | 'task_id' | 'session_id'>>
+type RunSwitchTarget = (target: V2SwitchBatchTarget) => Promise<Pick<V2NativeCollectionResult, 'status' | 'task_id' | 'session_id' | 'fact_count' | 'raw_receipt_sha256'> & {
+  /** Native switch owners currently call this field `count`; normalize it here. */
+  readonly count?: number | null
+}>
 
 function terminalStatus(items: readonly V2SwitchBatchItemResult[], total: number): V2SwitchBatchResult['status'] {
   if (items.some(item => item.status === 'unconfirmed')) return 'unconfirmed'
@@ -27,7 +30,11 @@ export async function runSwitchBatchInWaves(
     const results = await Promise.all(wave.map(async target => {
       try {
         const result = await runTarget(target)
-        return { ...target, ...result } satisfies V2SwitchBatchItemResult
+        return {
+          ...target,
+          ...result,
+          fact_count: result.fact_count ?? result.count ?? null,
+        } satisfies V2SwitchBatchItemResult
       } catch {
         return { ...target, status: 'failed' } satisfies V2SwitchBatchItemResult
       }

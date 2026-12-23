@@ -3,17 +3,10 @@ import { computed, ref } from 'vue'
 
 import { getIntegerCatalogDevice } from '../../api/v2IntegerCatalog'
 import { startSwitchBatch, type V2SwitchBatchItemResult, type V2SwitchBatchOperation, type V2SwitchBatchResult, type V2SwitchBatchTarget } from '../../api/v2SwitchBatch'
-import { getRuntimeConfig } from '../../platform/runtime'
+import { getPlatformAdapter, getRuntimeConfig } from '../../platform/runtime'
 import V2CollectionHistoryPanel from './V2CollectionHistoryPanel.vue'
 
 type SwitchRow = { device_id: string; name: string; kind: string; state: string }
-type SwitchBatchEvidenceItem = V2SwitchBatchItemResult & {
-  readonly fact_count?: number | null
-  readonly raw_receipt_sha256?: string | null
-}
-type SwitchBatchEvidenceResult = Omit<V2SwitchBatchResult, 'items'> & {
-  readonly items: readonly SwitchBatchEvidenceItem[]
-}
 
 const props = defineProps<{
   siteId: string
@@ -25,8 +18,9 @@ const selectedIds = ref<string[]>([])
 const operation = ref<V2SwitchBatchOperation>('switch-port-inventory')
 const state = ref<'idle' | 'loading' | 'completed' | 'partial' | 'failed' | 'unconfirmed'>('idle')
 const message = ref('')
-const result = ref<SwitchBatchEvidenceResult>()
+const result = ref<V2SwitchBatchResult>()
 const historyTarget = ref<V2SwitchBatchItemResult>()
+const recoveryKey = ref('')
 
 const switchRows = computed(() => props.rows.filter(row => row.kind === 'switch' && row.state !== '已退役'))
 const canStart = computed(() => getRuntimeConfig().v2SwitchBatch === true && selectedIds.value.length > 0 && state.value !== 'loading')
@@ -59,7 +53,7 @@ async function start(): Promise<void> {
       }
     })
     const current = await startSwitchBatch({ operation: operation.value, targets })
-    result.value = current as SwitchBatchEvidenceResult
+    result.value = current
     state.value = current.status
     message.value = current.status === 'completed'
       ? `已完成 ${current.items.length} 台交换机采集。`
@@ -71,6 +65,35 @@ async function start(): Promise<void> {
   } catch (cause) {
     state.value = 'failed'
     message.value = cause instanceof Error ? cause.message : '交换机批量采集失败'
+  }
+}
+
+async function recover(item: V2SwitchBatchItemResult): Promise<void> {
+  if (item.status !== 'unconfirmed' || recoveryKey.value) return
+  const key = `${item.device_id}:${item.address_id}`
+  const adapter = getPlatformAdapter()
+  if (!adapter.recoverV2NativeCollection) {
+    message.value = '当前桌面未提供原生排空确认，请通过任务中心停止并核对。'
+    return
+  }
+  recoveryKey.value = key
+  try {
+    const proof = await adapter.recoverV2NativeCollection({
+      operation: operation.value, deviceId: item.device_id, addressId: item.address_id,
+    })
+    if (proof.status !== 'drained') {
+      message.value = `${item.address} 仍未确认排空，禁止自动重试。`
+      return
+    }
+    const items = result.value?.items.map(current => current === item ? { ...current, status: 'failed' as const } : current) ?? []
+    const hasUnconfirmed = items.some(current => current.status === 'unconfirmed')
+    const hasSuccess = items.some(current => current.status === 'observed' || current.status === 'raw_only')
+    const nextStatus = hasUnconfirmed ? 'unconfirmed' : hasSuccess ? 'partial' : 'failed'
+    result.value = result.value ? { ...result.value, status: nextStatus, items } : result.value
+    state.value = nextStatus
+    message.value = `${item.address} 已确认上次采集排空；原结果保持不变，可重新发起批量采集。`
+  } finally {
+    recoveryKey.value = ''
   }
 }
 
@@ -109,6 +132,7 @@ function openHistory(item: V2SwitchBatchItemResult): void {
       <li v-for="item in result.items" :key="`${item.device_id}:${item.address_id}`">
         <span>{{ item.address }}：{{ item.status === 'observed' ? '已发布' : item.status === 'raw_only' ? '已保存原始数据' : item.status === 'unconfirmed' ? '未确认' : '失败' }} · Task {{ item.task_id ?? '—' }} · Session {{ item.session_id ?? '—' }} · Facts {{ item.fact_count ?? '—' }} · Raw receipt SHA-256 {{ item.raw_receipt_sha256 ?? '—' }}</span>
         <button v-if="item.status === 'observed' || item.status === 'raw_only'" type="button" data-testid="native-switch-batch-history" @click="openHistory(item)">读取该目标 History / Raw</button>
+        <button v-else-if="item.status === 'unconfirmed'" type="button" data-testid="native-switch-batch-recover" :disabled="recoveryKey !== ''" @click="recover(item)">确认该目标排空</button>
       </li>
     </ul>
     <section v-if="historyTarget" data-testid="native-switch-batch-history-panel">
