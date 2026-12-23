@@ -5,7 +5,6 @@ import sqlite3
 
 from fastapi import HTTPException,Request,Response
 
-from netconsole.backend.v2_persistent_collection_admission import run_catalog_collection
 from netconsole.backend.v2_product_runtime_config_snapshot import ProductRuntimeConfigSnapshotCoordinator
 from netconsole.core.v2_collection_scheduler import CollectionScheduler
 from netconsole.core.v2_integer_identity import require_id
@@ -63,8 +62,7 @@ def install_persistent_config_snapshot_routes(app,site,launch_id,*,owner,schedul
         if not owner.has_request(dispatch):
             raise HTTPException(403,"configuration private dispatch required",headers=_NO_STORE)
         try:
-            result=run_catalog_collection(scheduler,operation="CONFIG_SNAPSHOT",site_id=site.site_id,device_id=device,
-                lease_active=site.active,run=lambda:owner.run(device,address,dispatch_id=dispatch))
+            result=owner.run_scheduled(scheduler,device,address,dispatch,site.active)
         except PermissionError:
             raise HTTPException(403,"configuration prepared target or credential differs",headers=_NO_STORE) from None
         except (OSError,sqlite3.DatabaseError,ValueError,RuntimeError):

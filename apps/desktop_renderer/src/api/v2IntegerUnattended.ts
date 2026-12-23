@@ -222,7 +222,7 @@ export async function getIntegerUnattendedTasks(
         || !['ADMITTED', 'DISPATCH_CLAIMED', 'RUNNING', 'COMPLETED', 'RAW_ONLY', 'FAILED', 'CANCELLED', 'DRAIN_UNCONFIRMED'].includes(task.state)
         || !(task.outcome === null || ['OBSERVED', 'RAW_ONLY', 'FAILED', 'CANCELLED', 'DRAIN_UNCONFIRMED'].includes(task.outcome))
         || !(task.fact_count === null || Number.isSafeInteger(task.fact_count) && task.fact_count >= 0)
-        || (task.individual_cancel_available !== undefined && (typeof task.individual_cancel_available !== 'boolean' || !['MR_MESH_LINK','AC_MESH_LINK','AC_FIT_AP_RESOURCES','SWITCH_LLDP','SWITCH_PORT_INVENTORY'].includes(task.operation))))) {
+        || (task.individual_cancel_available !== undefined && (typeof task.individual_cancel_available !== 'boolean' || !['MR_MESH_LINK','AC_MESH_LINK','AC_FIT_AP_RESOURCES','SWITCH_LLDP','SWITCH_PORT_INVENTORY','CONFIG_SNAPSHOT'].includes(task.operation))))) {
       throw new Error('Host 返回的运行标识或 Tasks 关联无效')
     }
     owners.add(run.owner)
@@ -233,7 +233,7 @@ export async function getIntegerUnattendedTasks(
 export async function cancelIntegerFiniteTask(scope:IntegerUnattendedScope, task:{taskId:string;sessionId:string;operation:string},signal?:AbortSignal){
   const siteId=String(scope.siteId)
   scopePath(scope,'tasks')
-  if(!validIntegerId(task.taskId)||!validIntegerId(task.sessionId)||!['QUICK_PING','MR_MESH_LINK','AC_MESH_LINK','AC_FIT_AP_RESOURCES','SWITCH_LLDP','SWITCH_PORT_INVENTORY'].includes(task.operation))throw new Error('无效的当前有限采集任务')
+  if(!validIntegerId(task.taskId)||!validIntegerId(task.sessionId)||!['QUICK_PING','MR_MESH_LINK','AC_MESH_LINK','AC_FIT_AP_RESOURCES','SWITCH_LLDP','SWITCH_PORT_INVENTORY','CONFIG_SNAPSHOT'].includes(task.operation))throw new Error('无效的当前有限采集任务')
   const query=new URLSearchParams({site_id:siteId,launch_id:scope.launchId,session_id:task.sessionId,operation:task.operation})
   const result=await apiRequest<{site_id:IntegerWireId;launch_id:string;task_id:IntegerWireId;session_id:IntegerWireId;operation:string;state:string;drain:'DRAINED'|'DRAIN_PENDING'}>(
     `/api/v2/integer/unattended/tasks/${encodeURIComponent(task.taskId)}/cancel?${query}`,{method:'POST',signal,coalesce:false})

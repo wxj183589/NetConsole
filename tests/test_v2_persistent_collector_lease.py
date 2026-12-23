@@ -2632,6 +2632,81 @@ def test_normal_product_quick_ping_selects_target_allocates_and_reads_durable_ru
             confirmed=client.post(cancel_path,params=cancel_scope,headers=headers)
             assert confirmed.status_code==200 and confirmed.json()["drain"]=="DRAINED"
             assert confirmed.json()["native_outcome"]=="FAILED_UNCONFIRMED" and reopened.collector_guard_drained
+        # Configuration owner remains globally exclusive, including native
+        # close uncertainty. Task Center reads its exact held Tasks view, not
+        # an unauthorized independent guard. No sibling collection is started.
+        from netconsole.application.rail_transit import v2_config_snapshot_capture as cfg_capture
+        from netconsole.backend import v2_product_runtime_config_snapshot as cfg_module
+        from test_v2_config_snapshot_capture import _RUNNING,_SAVED
+        monkeypatch.setattr(cfg_capture,"runtime_mode",lambda:desktop.RuntimeMode.DESKTOP)
+        writer=cfg_module._publish_approved_empty_pair
+        monkeypatch.setattr(cfg_module,"_publish_approved_empty_pair",lambda *a,**kw:writer(*a,**kw,write_and_flush=lambda p,d:p.write_bytes(d)))
+        cfg_entered,cfg_release,cfg_close_pending,cfg_closed=Event(),Event(),Event(),Event()
+        class ConfigHost:
+            host="127.0.0.3"
+            def send_command_timing(self,command,**kwargs):
+                assert exclusive=={guard}
+                if command==cfg_capture.CONFIG_COMMANDS[0][1]:cfg_entered.set();assert cfg_release.wait(4)
+                return _RUNNING if command==cfg_capture.CONFIG_COMMANDS[0][1] else _SAVED
+        monkeypatch.setattr(cfg_module,"_open_direct",lambda *a,**kw:(ConfigHost(),object()))
+        def cfg_close(*args):
+            if cfg_close_pending.is_set():
+                from netconsole.application.rail_transit.v2_fit_ap_host_session import HostFitApSshCloseUnconfirmed
+                raise HostFitApSshCloseUnconfirmed("synthetic delayed config native closure",cfg_closed.is_set)
+        monkeypatch.setattr(cfg_module,"_close_owned",cfg_close)
+        cfg=cfg_module.ProductRuntimeConfigSnapshotCoordinator(reopened,"CONFIG_SNAPSHOT",budget=budget,sample=lambda:ResourceSample(budget.disk_soft_bytes+1))
+        cfg_channel=StringIO()
+        def cfg_private(message):
+            assert runtime_finite_private_command(message,coordinators={"CONFIG_SNAPSHOT":cfg},site_id=enrollment.site_id,
+                launch_id=reopened.launch_id,running=lambda:True,output=cfg_channel)
+            return json.loads(cfg_channel.getvalue().splitlines()[-1])
+        def prepare_cfg(request_id):
+            selected=cfg_private({"command":"prepare-runtime-collection","operation":"config-snapshot","request_id":request_id,
+                "site_id":str(enrollment.site_id),"launch_id":reopened.launch_id,"device_id":"44","address_id":"24"})
+            assert selected["status"]=="prepared"
+            assert cfg_private({"command":"provide-config-snapshot-credential","request_id":request_id,"scope":selected["scope"],
+                "port":22,"username":"fixture","password":"synthetic"})["status"]=="accepted"
+        prepare_cfg("a"*32)
+        with catalog.open_v2_persistent_catalog(enrollment,session_token=token,launch_id=reopened.launch_id,
+                runtime_admission=reopened,live_static_enrollment=reopened.live_static_enrollment,
+                runtime_finite_owners={"CONFIG_SNAPSHOT":cfg}) as app, TestClient(app) as client:
+            cfg_url="/api/v2/integer/catalog/config-snapshot/collect"
+            cfg_query={"site_id":params["site_id"],"requested_launch_id":reopened.launch_id,"device_id":"44","address_id":"24"}
+            cfg_headers={**headers,"x-netconsole-config-snapshot-request":"a"*32}
+            replies=[];worker=Thread(target=lambda:replies.append(client.post(cfg_url,params=cfg_query,headers=cfg_headers)))
+            worker.start()
+            try:
+                assert cfg_entered.wait(3)
+                row=next(run for run in client.get("/api/v2/integer/unattended/tasks",params=qp_query,headers=headers).json()["other_runs"] if run["owner"]=="config_snapshot")["tasks"][0]
+                assert row["state"]=="RUNNING" and row["individual_cancel_available"]
+                path=f"/api/v2/integer/unattended/tasks/{row['task_id']}/cancel"
+                cancel_params={**qp_query,"session_id":str(row["session_id"]),"operation":"CONFIG_SNAPSHOT"}
+                pending=client.post(path,params=cancel_params,headers=headers)
+                assert pending.status_code==202 and pending.json()["drain"]=="DRAIN_PENDING"
+                assert exclusive=={guard}
+            finally:cfg_release.set();worker.join(4)
+            assert replies[0].status_code==200 and replies[0].json()["status"]=="raw_only",replies[0].text
+            assert client.post(path,params=cancel_params,headers=headers).json()["state"]=="RAW_ONLY"
+            assert not exclusive
+            prepare_cfg("b"*32);cfg_close_pending.set()
+            cfg_headers={**headers,"x-netconsole-config-snapshot-request":"b"*32}
+            assert client.post(cfg_url,params=cfg_query,headers=cfg_headers).status_code==503
+            failed=cfg.task_snapshot()["tasks"][0]
+            assert failed["state"]=="DRAIN_UNCONFIRMED" and exclusive=={guard}
+            with pytest.raises(PermissionError):
+                with reopened.hold_site(exclusive=True):pass
+            path=f"/api/v2/integer/unattended/tasks/{failed['task_id']}/cancel"
+            cancel_params={**qp_query,"session_id":str(failed["session_id"]),"operation":"CONFIG_SNAPSHOT"}
+            assert client.post(path,params=cancel_params,headers=headers).status_code==202
+            assert exclusive=={guard}
+            cfg_closed.set();cfg_close_pending.clear()
+            confirmed=client.post(path,params=cancel_params,headers=headers)
+            assert confirmed.status_code==200 and confirmed.json()["state"]=="FAILED",confirmed.text
+            proof=cfg.read_collection_evidence(int(failed["task_id"]))
+            assert proof.task.state=="FAILED" and [row["output"] for row in json.loads(proof.payload)["commands"]]==[_RUNNING,_SAVED]
+            assert not exclusive
+            with sqlite3.connect(leaf/"history.sqlite3") as db:
+                assert db.execute("SELECT count(*) FROM config_snapshot_facts").fetchone()[0]==0
     with sqlite3.connect(tasks.parent / "static.sqlite3") as db:
         db.execute("INSERT INTO source_generations VALUES (?,2)", (local_source,))
     db.close()

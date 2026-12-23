@@ -155,10 +155,13 @@ class RuntimeFiniteSshDrainCoordinator:
     def _control_status(self, item, scheduler):
         owner=item.owner
         admission=owner._drain_admission()
-        with self._admission.hold_site() as (site,_,__):
-            task=read_collection_task(site,admission.task_id)
-            if task is None or (task.session_id,task.operation)!=(admission.session_id,admission.operation):
-                raise PermissionError("exact persisted finite task unavailable")
+        if hasattr(owner,"read_control_task"):
+            task=owner.read_control_task()
+        else:
+            with self._admission.hold_site() as (site,_,__):
+                task=read_collection_task(site,admission.task_id)
+        if task is None or (task.session_id,task.operation)!=(admission.session_id,admission.operation):
+            raise PermissionError("exact persisted finite task unavailable")
         key=catalog_collection_job_id(self.operation,admission.site_id,item.device_id)
         active=scheduler.owns_job(key,owner)
         cancelable=active or task.state in {"ADMITTED","DISPATCH_CLAIMED","RUNNING","DRAIN_UNCONFIRMED"}

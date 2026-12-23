@@ -1,5 +1,8 @@
 """Native ordinary read-only configuration collection, one exact credential scope."""
 from dataclasses import dataclass, asdict, field
+from contextlib import ExitStack
+from sqlite3 import DatabaseError
+from time import time_ns
 from hashlib import sha256
 import json
 from threading import Event, Lock
@@ -7,7 +10,7 @@ from threading import Event, Lock
 from netconsole.application.rail_transit.v2_config_snapshot_capture import (
     IntegerConfigSnapshotTarget, capture_config_snapshots, project_config_snapshots,
 )
-from netconsole.application.rail_transit.v2_fit_ap_host_session import _open_direct, _close_owned
+from netconsole.application.rail_transit.v2_fit_ap_host_session import _open_direct, _close_owned, HostFitApSshCloseUnconfirmed
 from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object, _publish_approved_empty_pair
 from netconsole.backend.v2_product_fit_ap_credentials import _PendingCollectorCredential
 from netconsole.backend.v2_product_finite_collection_readback import (
@@ -15,9 +18,11 @@ from netconsole.backend.v2_product_finite_collection_readback import (
 )
 from netconsole.backend.v2_product_runtime_admission import provision_finite_raw
 from netconsole.backend.v2_product_runtime_mesh import ProductRuntimeFiniteCoordinator
+from netconsole.backend.v2_product_runtime_ssh_drain import RuntimeFiniteSshDrainCoordinator, run_native_finite_ssh_collection
 from netconsole.repositories.v2_config_snapshot_schema import require_config_snapshot_schema
 from netconsole.repositories.v2_persistent_collection_tasks import (
     CollectionAdmission, admit_collection_task, finish_collection_task, read_collection_task, transition_collection_task,
+    confirm_collection_drain, read_collection_history_task,
 )
 from netconsole.repositories.v2_product_runtime_targets import resolve_runtime_target
 
@@ -60,7 +65,63 @@ class RuntimeConfigSnapshotOwner:
         self._stop, self._lock = Event(), Lock()
         self._used = self._drained = self._unconfirmed = False
         self._proof = None
+        self._site_lock=Lock()
+        self._active_site=None
+        self._parked_guard=None
+        self._parked_scheduler=None
+        self._exit_probe=None
         self.pending = _PendingCollectorCredential(binding.target, _scope(binding.target, runtime.launch_id), _Credential)
+
+    def _drain_admission(self):
+        return self._runtime_binding.admission
+
+    def read_control_task(self):
+        with self._site_lock:
+            if self._active_site is not None:
+                site,_,__=self._active_site
+                return read_collection_task(site,self.last_task_id)
+        with self._runtime.hold_site() as (site,_,__):
+            return read_collection_task(site,self.last_task_id)
+
+    def bind_parked_scheduler(self,scheduler,key):
+        with self._site_lock:
+            if self._parked_guard is None:
+                if not self._unconfirmed:raise RuntimeError("configuration native ownership was not retained")
+            self._parked_scheduler=(scheduler,key)
+
+    def recover_drain(self):
+        if not self._lock.acquire(blocking=False):return False
+        try:
+            if not self._unconfirmed:return self._drained
+            with self._site_lock:
+                if self._parked_guard is None or self._active_site is None or self._parked_scheduler is None or self._exit_probe is None:
+                    return False
+                if not self._exit_probe():return False
+                site,root,held=self._active_site
+                a=self._runtime_binding.admission
+                scheduler,key=self._parked_scheduler
+                if not scheduler.owns_parked_device(key,self):return False
+                try:
+                    confirm_collection_drain(site,a,confirmed_at_ns=time_ns())
+                    task=read_collection_task(site,a.task_id);history=read_collection_history_task(site,a.task_id)
+                    if task is None or history is None or task.state!="FAILED" or history.outcome!="FAILED":return False
+                    if self._proof is not None:
+                        b=self._runtime_binding
+                        with ExitStack() as readheld:
+                            read_exact_finite_collection(root,site,readheld,proof=self._proof,
+                                forbidden_ids={b.raw_directory_id,b.raw_file_id,b.receipt_file_id})
+                    self._parked_guard.close()
+                    if not scheduler.release_parked_device(key,self):return False
+                    self._parked_guard=self._active_site=self._parked_scheduler=self._exit_probe=None
+                    self._unconfirmed=False;self._drained=True
+                    return True
+                except (OSError,RuntimeError,ValueError,DatabaseError):return False
+        finally:self._lock.release()
+
+    def cancel_unstarted_after_rejection(self):
+        if self._used:return False
+        self.request_shutdown()
+        return self.shutdown_drained
 
     @property
     def last_task_id(self):
@@ -78,6 +139,7 @@ class RuntimeConfigSnapshotOwner:
 
     @property
     def shutdown_drained(self):
+        if self._stop.is_set() and self._unconfirmed:self.recover_drain()
         return self._stop.is_set() and self._drained and not self._lock.locked() and not self._unconfirmed
 
     def accepts_pending_credential(self, binding, pending):
@@ -87,14 +149,13 @@ class RuntimeConfigSnapshotOwner:
         a = self._runtime_binding.admission
         if self._lock.locked():
             return {"session_id": str(a.session_id), "status": "UNAVAILABLE", "tasks": []}
-        with self._runtime.hold_site() as (site, _, __):
-            task = read_collection_task(site, a.task_id)
-            if task is None:
-                raise RuntimeError("configuration task missing")
-            return {"session_id": str(a.session_id), "status": "READ", "tasks": [{
-                "task_id": str(a.task_id), "session_id": str(a.session_id), "operation": a.operation,
-                "state": task.state, "outcome": task.outcome, "fact_count":task.fact_count,
-            }]}
+        task = self.read_control_task()
+        if task is None:
+            raise RuntimeError("configuration task missing")
+        return {"session_id": str(a.session_id), "status": "READ", "tasks": [{
+            "task_id": str(a.task_id), "session_id": str(a.session_id), "operation": a.operation,
+            "state": task.state, "outcome": task.outcome, "fact_count":task.fact_count,
+        }]}
 
     def request_shutdown(self):
         self._stop.set()
@@ -128,12 +189,15 @@ class RuntimeConfigSnapshotOwner:
         b = self._runtime_binding
         target, a = b.target, b.admission
         proof = None
+        native_held=ExitStack()
         try:
             if self._used or self._stop.is_set() or not self.pending.authorized(dispatch_id):
                 raise PermissionError("configuration private dispatch no longer valid")
             self._used = True
             credential = self.pending(target)
-            with self._runtime.hold_site(exclusive=True) as (site, root, held), self._runtime.hold_local_source(site) as identity:
+            site,root,held=native_held.enter_context(self._runtime.hold_site(exclusive=True))
+            with self._site_lock:self._active_site=(site,root,held)
+            with self._runtime.hold_local_source(site) as identity:
                 self._validate_target(site, identity)
                 require_config_snapshot_schema(site)
                 current = read_collection_task(site, a.task_id)
@@ -175,14 +239,16 @@ class RuntimeConfigSnapshotOwner:
                     outcome = "OBSERVED"
                 except Exception as exc:
                     outcome = "RAW_ONLY" if proof else ("CANCELLED" if self._stop.is_set() else "FAILED")
-                    if self._unconfirmed or "CloseUnconfirmed" in type(exc).__name__:
+                    if isinstance(exc,HostFitApSshCloseUnconfirmed):self._exit_probe=exc.take_exit_probe()
+                    if self._unconfirmed or isinstance(exc,HostFitApSshCloseUnconfirmed):
                         self._unconfirmed = True
                         outcome = "DRAIN_UNCONFIRMED"
                 finally:
                     if owned is not None:
                         try:
                             _close_owned(session,owned)
-                        except Exception:
+                        except Exception as exc:
+                            if isinstance(exc,HostFitApSshCloseUnconfirmed):self._exit_probe=exc.take_exit_probe()
                             self._unconfirmed = True
                             outcome = "DRAIN_UNCONFIRMED"
                 if outcome == "OBSERVED" and self._stop.is_set():
@@ -196,19 +262,26 @@ class RuntimeConfigSnapshotOwner:
                     kwargs.update(config_facts=tuple((f.kind,f.body_sha256,f.body_bytes,f.body_lines) for f in facts),
                                   config_raw_sha256=sha256(payload).hexdigest())
                 else:
-                    kwargs["error_code"]="configuration_capture_incomplete"
+                    kwargs["error_code"]="HOST_CLOSE_UNCONFIRMED" if outcome=="DRAIN_UNCONFIRMED" and self._exit_probe is not None else "configuration_capture_incomplete"
                 finish_collection_task(site,a,**kwargs)
-                if proof and outcome in {"OBSERVED","RAW_ONLY"}:
-                    self._proof = ExactFiniteCollectionReadback(a,ids,outcome,count,proof[0],b.raw_directory_id,b.raw_file_id,b.receipt_file_id,b.locator)
+                if proof and outcome in {"OBSERVED","RAW_ONLY","DRAIN_UNCONFIRMED"}:
+                    self._proof = ExactFiniteCollectionReadback(a,ids,"FAILED" if outcome=="DRAIN_UNCONFIRMED" else outcome,count,proof[0],b.raw_directory_id,b.raw_file_id,b.receipt_file_id,b.locator)
                 self._drained = not self._unconfirmed
+                if self._unconfirmed:raise RuntimeError("configuration native drain unconfirmed")
                 return {"task_id":str(a.task_id),"session_id":str(a.session_id),"outcome":outcome,"fact_count":count,
                         "raw_receipt_sha256":proof[0] if proof else None}
         except Exception:
             self._unconfirmed = True
             raise
         finally:
-            self.pending.discard()
-            self._lock.release()
+            try:
+                with self._site_lock:
+                    if self._unconfirmed and self._active_site is not None:self._parked_guard=native_held
+                    else:
+                        native_held.close();self._active_site=None
+            finally:
+                self.pending.discard()
+                self._lock.release()
 
     def read_collection_evidence(self, task_id):
         if not self._lock.acquire(blocking=False):
@@ -235,7 +308,16 @@ class RuntimeConfigSnapshotOwner:
             self._lock.release()
 
 
-class ProductRuntimeConfigSnapshotCoordinator(ProductRuntimeFiniteCoordinator):
+class ProductRuntimeConfigSnapshotCoordinator(RuntimeFiniteSshDrainCoordinator, ProductRuntimeFiniteCoordinator):
+    def run_scheduled(self,scheduler,device_id,address_id,dispatch_id,lease_active):
+        # Both individual product collection and a bounded group enter the same
+        # original exclusive scheduler slot and park the exact native owner.
+        from types import SimpleNamespace
+        if not callable(lease_active):raise TypeError("configuration scheduler requires active Catalog scope")
+        scope=SimpleNamespace(site_id=self._admission.enrollment.site_id,active=lease_active)
+        return run_native_finite_ssh_collection(scheduler,site=scope,operation=self.operation,
+            device_id=device_id,address_id=address_id,dispatch_id=dispatch_id,runtime_owner=self)
+
     operations = frozenset({"CONFIG_SNAPSHOT"})
 
     def _make_owner(self, device_id, address_id):

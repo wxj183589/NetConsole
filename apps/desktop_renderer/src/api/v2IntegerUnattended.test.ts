@@ -206,3 +206,12 @@ it('Quick Ping native exit does not imply completed persisted task',async()=>{
   vi.stubGlobal('fetch',vi.fn(async()=>json(drained)))
   expect(await cancelIntegerFiniteTask(scope,task)).toEqual(drained)
 })
+
+
+it('supports exact config task native drain without treating unresolved close as terminal',async()=>{
+  const task={taskId:'26',sessionId:'27',operation:'CONFIG_SNAPSHOT'}
+  const pending={site_id:scope.siteId,launch_id:scope.launchId,task_id:26,session_id:27,operation:task.operation,state:'DRAIN_UNCONFIRMED',drain:'DRAIN_PENDING'}
+  vi.stubGlobal('fetch',vi.fn().mockResolvedValueOnce(json(pending,202)).mockResolvedValueOnce(json({...pending,drain:'DRAINED'})))
+  expect(await cancelIntegerFiniteTask(scope,task)).toEqual(pending)
+  await expect(cancelIntegerFiniteTask(scope,task)).rejects.toThrow('未确认')
+})

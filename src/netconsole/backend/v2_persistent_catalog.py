@@ -2256,7 +2256,7 @@ def open_v2_persistent_catalog(
                     "tasks_binding": runtime_ac_resource_tasks["status"],
                     "tasks": runtime_ac_resource_tasks["tasks"],
                 })
-            config_tasks = runtime_config_snapshot.task_snapshot() if runtime_config_snapshot is not None else None
+            config_tasks = runtime_config_snapshot.control_snapshot(collection_scheduler) if runtime_config_snapshot is not None else None
             if config_tasks is not None:
                 runs.append({
                     "owner": "config_snapshot", "identity_origin": "HOST_BOUND_SESSION", "run_id": None,
