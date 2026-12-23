@@ -1,0 +1,150 @@
+"""Machine-private V2 SSH configuration (not a collection authorization).
+
+Only the first-party parent/child owner may call these methods. The exact
+registered current address is resolved while native site and CONTROL pins
+remain held. Passwords never enter Static, the renderer, exchange or logs.
+"""
+from base64 import b64decode, b64encode
+from contextlib import ExitStack, contextmanager
+from dataclasses import dataclass, field
+from ipaddress import ip_address
+import json
+
+from netconsole.application.rail_transit.v2_integer_persistent_bootstrap import _write_marker_handle
+from netconsole.application.rail_transit.v2_persistent_raw_pair import _pin_raw_object
+from netconsole.application.rail_transit.v2_persistent_syslog_raw_run import _create_file
+from netconsole.core.v2_integer_identity import require_id
+from netconsole.core.windows_dpapi import protect_windows_data, unprotect_windows_data
+from netconsole.storage.v2_catalog_operator_receipt import _protected_profile
+from netconsole.repositories.v2_integer_catalog import IntegerCatalog
+
+_MAX = 32768
+
+
+def _wire(value):
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+
+
+@dataclass(frozen=True, slots=True)
+class SshConfiguration:
+    port: int
+    username: str = field(repr=False)
+    password: str = field(repr=False)
+
+    def __post_init__(self):
+        if (type(self.port) is not int or not 1 <= self.port <= 65535
+                or type(self.username) is not str or not 1 <= len(self.username) <= 255
+                or type(self.password) is not str or not 1 <= len(self.password) <= 1024
+                or any(c in self.username + self.password for c in "\0\r\n")):
+            raise ValueError("invalid SSH configuration")
+
+
+def _encode_config(config):
+    return _wire({"port": config.port, "username": config.username, "password": config.password})
+
+
+def _decode_config(raw):
+    try:
+        value = json.loads(raw)
+        if type(value) is not dict or set(value) != {"port", "username", "password"} or _wire(value) != raw:
+            raise ValueError
+        return SshConfiguration(**value)
+    except (ValueError, TypeError, UnicodeError):
+        raise PermissionError("local SSH configuration unreadable") from None
+
+
+class ProductSshCredentialStore:
+    def __init__(self, runtime):
+        self._runtime = runtime
+
+    @contextmanager
+    def _hold(self, device_id, address_id):
+        device_id, address_id = require_id(device_id), require_id(address_id)
+        runtime = self._runtime
+        receipt, location = runtime.static_receipt, runtime._selection.location
+        with runtime.hold_site() as (site, _, __):
+            detail = IntegerCatalog(site).get_device(device_id, after_address_id=address_id - 1 or None, limit=1)
+            target = detail.addresses.items[0] if detail is not None and detail.addresses.items else None
+            if (detail is None or detail.device.retired or target is None or target.address_id != address_id
+                    or target.role not in {"PRIMARY", "BACKUP"} or str(ip_address(target.address)) != target.address):
+                raise PermissionError("current exact SSH target unavailable")
+            scope = {
+                "kind": "netconsole-v2-local-ssh-credential", "schema": 1,
+                "site_id": str(receipt.site_id), "device_id": str(device_id), "address_id": str(address_id),
+                "device_kind": detail.device.kind, "role": target.role, "address": target.address,
+                "root_volume_id": receipt.root_volume_id, "root_file_id": receipt.root_file_id,
+                "static_file_id": runtime.pins.static_file_id,
+                "control_volume_id": location.volume_id, "control_file_id": location.file_id,
+            }
+            with _protected_profile(location.directory) as control:
+                if (control.volume_id, control.file_id) != (location.volume_id, location.file_id):
+                    raise PermissionError("local SSH CONTROL identity changed")
+                path = location.directory / f"local-ssh-credential-{receipt.site_id}-{device_id}-{address_id}.json"
+                yield control, path, scope
+
+    @staticmethod
+    def _read(control, handle):
+        return control.api.read_snapshot(handle, control.api.snapshot_length(handle, _MAX))
+
+    @staticmethod
+    def _decode(raw, scope):
+        try:
+            record = json.loads(raw)
+            if (type(record) is not dict or set(record) != {"scope", "ciphertext"}
+                    or record["scope"] != scope or _wire(record) != raw):
+                raise ValueError
+            if record["ciphertext"] is None:
+                return None
+            cipher = b64decode(record["ciphertext"], validate=True)
+            if not cipher:
+                raise ValueError
+            return _decode_config(unprotect_windows_data(cipher, _wire(scope)))
+        except (ValueError, TypeError, RuntimeError, OSError, UnicodeError):
+            raise PermissionError("local SSH configuration unreadable") from None
+
+    def resolve(self, device_id, address_id):
+        """Private use only; this is not a network connection or admission grant."""
+        with self._hold(device_id, address_id) as (control, path, scope), ExitStack() as held:
+            try:
+                handle, _ = _pin_raw_object(control, path, held)
+            except FileNotFoundError:
+                return None
+            return self._decode(self._read(control, handle), scope)
+
+    def configured(self, device_id, address_id):
+        return self.resolve(device_id, address_id) is not None
+
+    def save(self, device_id, address_id, configuration, *, replace_existing=False):
+        if type(configuration) is not SshConfiguration or type(replace_existing) is not bool:
+            raise ValueError("explicit valid SSH configuration required")
+        self._write(device_id, address_id, configuration, replace_existing=replace_existing)
+
+    def reset(self, device_id, address_id):
+        """Explicitly discard the encrypted payload; do not delete a protected path."""
+        self._write(device_id, address_id, None, replace_existing=True)
+
+    def _write(self, device_id, address_id, config, *, replace_existing):
+        with self._hold(device_id, address_id) as (control, path, scope):
+            cipher = None if config is None else b64encode(
+                protect_windows_data(_encode_config(config), _wire(scope))).decode("ascii")
+            raw = _wire({"scope": scope, "ciphertext": cipher})
+            if not 1 <= len(raw) <= _MAX:
+                raise ValueError("local SSH configuration size rejected")
+            with ExitStack() as held:
+                try:
+                    handle, identity = _pin_raw_object(control, path, held, write=True)
+                except FileNotFoundError:
+                    if config is None:
+                        return
+                    handle, identity = _create_file(
+                        control, path, held, {control.file_id, scope["static_file_id"]})
+                else:
+                    if not replace_existing and self._decode(self._read(control, handle), scope) is not None:
+                        raise PermissionError("explicit SSH configuration replacement required")
+                _write_marker_handle(handle, raw)
+            with ExitStack() as held:
+                handle, actual = _pin_raw_object(control, path, held)
+                if actual != identity or self._read(control, handle) != raw:
+                    raise PermissionError("local SSH configuration write readback unconfirmed")
+                if self._decode(raw, scope) != config:
+                    raise PermissionError("local SSH configuration write readback unconfirmed")
