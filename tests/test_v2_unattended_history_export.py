@@ -234,3 +234,7 @@ def test_enrolled_syslog_export_refuses_cut_original_segment_without_attachment(
     spool = export.build_enrolled_unattended_history_export(runtime,**(selection|{"before_at":end}))
     doc = json.loads(b"".join(export.iter_enrolled_export(spool)))
     assert spool.closed and doc["summary"] == {"items":1,"facts":64,"complete_committed_range":True}
+    monkeypatch.setattr(native_replay,"read_enrolled_syslog_segment",
+                        lambda *_: (replace(bound, outcome="RAW_ONLY"), rows, payload, receipt))
+    with pytest.raises(ValueError, match="已提交 Facts"):
+        export.build_enrolled_unattended_history_export(runtime,**(selection|{"before_at":end}))

@@ -300,7 +300,7 @@ def build_enrolled_unattended_history_export(runtime, *, operation, from_at, bef
 
     def emit(site, bound, rows, payload, receipt, fields):
         task = read_collection_task(site, bound.task_id)
-        if (task is None or task.state != "COMPLETED" or task.outcome != "OBSERVED"
+        if (bound.outcome != "OBSERVED" or task is None or task.state != "COMPLETED" or task.outcome != "OBSERVED"
                 or task.completed_at_ns != bound.observed_at_ns or task.fact_count != len(rows)
                 or bound.fact_count != len(rows) or hashlib.sha256(receipt).hexdigest() != bound.raw_receipt_sha256
                 or not site.active()):
