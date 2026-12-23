@@ -78,3 +78,10 @@ export function createDeviceBatchImport(siteId:string,launchId:string,text:strin
   const params=new URLSearchParams({site_id:siteId,requested_launch_id:launchId})
   return apiRequest<{site_id:IntegerWireId;launch_id:string;rows:(DeviceImportRow&{device_id:IntegerWireId})[]}>(`/api/v2/integer/catalog/devices/batch-create?${params}`,{method:'POST',body:JSON.stringify({text,destination,preview_digest:previewDigest}),coalesce:false})
 }
+
+export function addRegisteredDevicePort(siteId:string,launchId:string,deviceId:string,deviceName:string,deviceKind:string,expectedOrgId:string|null,portName:string){
+  const params=new URLSearchParams({site_id:siteId,requested_launch_id:launchId})
+  return apiRequest<{site_id:IntegerWireId;launch_id:string;device_id:IntegerWireId;port_id:IntegerWireId;name:string}>(
+    `/api/v2/integer/catalog/devices/${encodeURIComponent(deviceId)}/ports?${params}`,{method:'POST',body:JSON.stringify({device_name:deviceName,device_kind:deviceKind,expected_org_id:expectedOrgId,port_name:portName}),coalesce:false},
+  )
+}

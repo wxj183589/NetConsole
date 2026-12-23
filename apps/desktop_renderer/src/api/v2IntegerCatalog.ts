@@ -24,6 +24,7 @@ export interface IntegerRuntimeReady {
   device_batch_organization_enabled?: boolean
   device_batch_retire_enabled?: boolean
   device_batch_create_enabled?: boolean
+  device_port_create_enabled?: boolean
   /** Existing primary may retain identity while a previously absent backup is enrolled. */
   device_backup_add_enabled?: boolean
   device_primary_add_enabled?: boolean

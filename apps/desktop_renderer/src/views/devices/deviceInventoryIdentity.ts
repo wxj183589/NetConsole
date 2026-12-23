@@ -95,3 +95,6 @@ export function inventoryDeviceBatchRetireReady(value:unknown,site:string,launch
 export function inventoryDeviceBatchCreateReady(value:unknown,site:string,launch:string):boolean {
   return inventoryScopedReady(value,site,launch)&&value.device_batch_create_enabled===true
 }
+export function inventoryPortCreateReady(value:unknown,site:string,launch:string):boolean {
+  return inventoryScopedReady(value,site,launch)&&value.device_port_create_enabled===true
+}

@@ -8,6 +8,7 @@ import type { NcTableColumn } from '../../components/table/NcTableColumn'
 import DeviceGroupPanel from './DeviceGroupPanel.vue'
 import DevicePaneDivider from './DevicePaneDivider.vue'
 import DeviceBatchImportDialog from './DeviceBatchImportDialog.vue'
+import DevicePortRegistration from './DevicePortRegistration.vue'
 import DeviceInventoryFacts from './DeviceInventoryFacts.vue'
 import { deviceDensityOptions, deviceLayoutKey, devicePaneLimits, readDeviceLayout } from './deviceLayout'
 import { loadUiPreference, readUiPreference, saveUiPreference } from '../../platform/uiPreferences'
@@ -420,6 +421,7 @@ function moreDetail(part: 'addresses' | 'ports' | 'fit_aps') {
                 <p v-if="!detail.ports.items.length">暂无端口资料</p>
                 <ul class="inventory-related-list"><li v-for="port in detail.ports.items" :key="String(port.port_id)">{{ port.name }}</li></ul>
                 <el-button v-if="detail.ports.has_more" link :disabled="detailLoading" @click="moreDetail('ports')">加载更多端口</el-button>
+                <DevicePortRegistration :site-id="expectedSiteId" :launch-id="expectedLaunchId" :detail="detail" :disabled="busy||detailLoading" @created="()=>detail&&showDetail(detail.device)"/>
               </section>
               <section v-if="detail.device.kind === 'ac'" class="device-detail-section"><h3>关联 FIT-AP</h3>
                 <p v-if="!detail.fit_aps.items.length">暂无关联 FIT-AP</p>
