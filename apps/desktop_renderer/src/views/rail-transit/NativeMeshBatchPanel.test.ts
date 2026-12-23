@@ -93,7 +93,7 @@ it('opens the exact MR target in the formal History and Raw path with task ident
     addresses: { items: [{ address_id: '41', role: 'PRIMARY', address: '192.0.2.41' }], has_more: false, next_cursor: null },
   })
   const target = { device_id: '31', address_id: '41', role: 'PRIMARY' as const, address: '192.0.2.41' }
-  mocks.start.mockResolvedValue({ status: 'partial', items: [{ ...target, status: 'raw_only' as const, task_id: '51', session_id: '52' }] })
+  mocks.start.mockResolvedValue({ status: 'partial', items: [{ ...target, status: 'raw_only' as const, task_id: '51', session_id: '52', raw_receipt_sha256: 'c'.repeat(64) }] })
   const wrapper = shallowMount(NativeMeshBatchPanel, {
     props: { operation: 'mr-mesh-link', kind: 'mr', runtimeMode: true,
       devices: [{ device_id: '31', name: 'MR-31', kind: 'mr', org_id: null, retired: false }] },
@@ -106,6 +106,7 @@ it('opens the exact MR target in the formal History and Raw path with task ident
     await flushPromises()
     await wrapper.find('[data-testid="native-mesh-batch-history"]').trigger('click')
     expect(wrapper.text()).toContain('Task 51 · Session 52')
+    expect(wrapper.text()).toContain(`Raw ${'c'.repeat(64)}`)
     expect(wrapper.get('[data-testid="history-stub"]').text()).toContain('MR_MESH_LINK 31 41 PRIMARY')
   } finally { wrapper.unmount() }
 })
