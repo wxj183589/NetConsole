@@ -953,6 +953,7 @@ def open_v2_persistent_catalog(
                 "metadata_edit_enabled": write_enabled or ordinary_static_write,
                 "device_archive_metadata_edit_enabled": ordinary_static_write,
                 "rail_placement_edit_enabled": ordinary_static_write,
+                "rail_vehicle_create_enabled": ordinary_static_write,
                 "device_create_enabled": ordinary_static_write,
                 "device_retire_enabled": ordinary_static_write,
                 "device_batch_organization_enabled": ordinary_static_write,
@@ -1094,6 +1095,44 @@ def open_v2_persistent_catalog(
             except ValueError as exc:
                 raise HTTPException(400,str(exc),headers=_NO_STORE) from None
             return {**binding,**result}
+
+        @app.get("/api/v2/integer/catalog/rail-base-data")
+        def get_rail_base_data(request:Request,response:Response,site_id:str,requested_launch_id:str):
+            rail_placement_scope(request,response,site_id,requested_launch_id)
+            from netconsole.repositories.v2_persistent_rail_base_data import read_rail_base_data
+            try:
+                if runtime_metadata is not None:
+                    with runtime_metadata.hold_site() as (current,_,__):data=read_rail_base_data(current)
+                else:data=read_rail_base_data(site)
+            except (ValueError,OSError,sqlite3.DatabaseError):
+                raise HTTPException(503,"registered rail base data unavailable",headers=_NO_STORE) from None
+            return {**binding,**data}
+
+        @app.post("/api/v2/integer/catalog/rail-base-data/vehicles")
+        def add_rail_vehicle(request:Request,response:Response,site_id:str,requested_launch_id:str,payload:object=Body(...)):
+            rail_placement_scope(request,response,site_id,requested_launch_id)
+            writer=write_scope(site_id,response,metadata=True)
+            if writer is not runtime_metadata:
+                raise HTTPException(403,"ordinary vehicle base-data writer unavailable",headers=_NO_STORE)
+            if type(payload) is not dict or set(payload)!={"fleet_code","home"} or type(payload["fleet_code"]) is not str:
+                raise HTTPException(422,"explicit fleet code and optional registered home required",headers=_NO_STORE)
+            from netconsole.repositories.v2_persistent_rail_base_data import read_rail_base_data,add_registered_vehicle
+            from netconsole.repositories.v2_persistent_device_batch import _id,BatchScopeChanged
+            try:
+                home=payload["home"]
+                if home is not None:
+                    if type(home) is not dict or set(home)!={"org_id","name","kind","parent_org_id"} or type(home["name"]) is not str or home["kind"] not in ("depot","parking_yard"):
+                        raise ValueError("exact registered depot or parking yard required")
+                    home=(_id(home["org_id"]),home["name"],home["kind"],_id(home["parent_org_id"],True))
+                identity=mutate(writer,lambda current:add_registered_vehicle(current,payload["fleet_code"],home))
+                with runtime_metadata.hold_site() as (current,_,__):data=read_rail_base_data(current)
+                if not any(r["vehicle_id"]==encode_id(identity) and r["fleet_code"]==payload["fleet_code"].strip() and r["home_org_id"]==(None if home is None else encode_id(home[0])) for r in data["vehicles"]):
+                    raise BatchScopeChanged("vehicle readback mismatch")
+            except BatchScopeChanged as exc:
+                raise HTTPException(409,str(exc),headers=_NO_STORE) from None
+            except ValueError as exc:
+                raise HTTPException(400,str(exc),headers=_NO_STORE) from None
+            return {**binding,"vehicle_id":encode_id(identity),**data}
 
         # Shared with the private owned Desktop save action, never bound to a
         # renderer-supplied path or separate storage scope.

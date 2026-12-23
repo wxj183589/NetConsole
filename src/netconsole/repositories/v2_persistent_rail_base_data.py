@@ -1,0 +1,35 @@
+"""Native site-scoped rail base resources: no inferred station order or vehicle facts."""
+from contextlib import closing
+from netconsole.core.v2_integer_identity import encode_id
+from netconsole.repositories.v2_integer_foundation import _name
+from netconsole.repositories.v2_persistent_rail_placement import _active_station_ids
+from netconsole.repositories.v2_persistent_device_batch import _validate_destination,BatchScopeChanged
+
+_MAX=5000
+
+def read_rail_base_data(site):
+    with closing(site._open("static")) as db:
+        db.execute("PRAGMA query_only=ON");db.execute("BEGIN")
+        homes=db.execute("SELECT org_id,name,kind,parent_org_id FROM organizations WHERE kind IN ('depot','parking_yard') ORDER BY org_id LIMIT ?",(_MAX+1,)).fetchall()
+        stations=db.execute("SELECT org_id,name,parent_org_id FROM organizations WHERE kind='station' ORDER BY org_id LIMIT ?",(_MAX+1,)).fetchall()
+        segments=db.execute("SELECT segment_id,from_org_id,to_org_id,direction FROM rail_segments ORDER BY segment_id LIMIT ?",(_MAX+1,)).fetchall()
+        vehicles=db.execute("SELECT vehicle_id,fleet_code,home_org_id FROM vehicles ORDER BY vehicle_id LIMIT ?",(_MAX+1,)).fetchall()
+        if max(map(len,(homes,stations,segments,vehicles)))>_MAX:raise ValueError("rail base-data workspace limit exceeded")
+        ids=_active_station_ids(db,tuple(r[0] for r in homes+stations))
+        homes=[r for r in homes if r[0] in ids];stations=[r for r in stations if r[0] in ids]
+        names={r[0]:r[1] for r in stations};home_names={r[0]:r[1] for r in homes}
+        if any(a not in names or b not in names for _,a,b,_ in segments) or any(h is not None and h not in home_names for _,_,h in vehicles):raise ValueError("rail resource references invalid")
+    return {"stations":[{"org_id":encode_id(i),"name":n} for i,n,_ in stations],
+        "segments":[{"segment_id":encode_id(i),"from_station":names[a],"to_station":names[b],"direction":d} for i,a,b,d in segments],
+        "homes":[{"org_id":encode_id(i),"name":n,"kind":k,"parent_org_id":None if p is None else encode_id(p)} for i,n,k,p in homes],
+        "vehicles":[{"vehicle_id":encode_id(i),"fleet_code":code,"home_org_id":None if h is None else encode_id(h),"home_name":home_names.get(h)} for i,code,h in vehicles]}
+
+def add_registered_vehicle(site,fleet_code,home):
+    code=_name(fleet_code)
+    if len(code)>80 or any(ord(c)<32 or ord(c)==127 for c in code):raise ValueError("vehicle fleet code invalid")
+    with closing(site._open("static")) as db:
+        target=_validate_destination(db,home)
+        if home is not None and home[2] not in ("depot","parking_yard"):raise ValueError("vehicle home must be a depot or parking yard")
+        if db.execute("SELECT 1 FROM vehicles WHERE fleet_code=?",(code,)).fetchone():raise BatchScopeChanged("vehicle fleet code already registered")
+        if db.execute("SELECT count(*) FROM vehicles").fetchone()[0]>=_MAX:raise ValueError("rail base-data workspace limit exceeded")
+    return site.register_vehicle(code,home_org_id=target)
